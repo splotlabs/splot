@@ -111,40 +111,38 @@ mod continuation_tests {
         let hb = reparsed_structure.header_bytes.unwrap() as usize;
         assert_eq!(&bytes[hb..], tile_bytes);
     }
+    fn continuation_error(
+        writer: &mut BitWriter,
+        recorded: Option<&RecordedFrameHeaderBits>,
+        header_present: bool,
+        start: u32,
+        tile_num: u32,
+    ) -> WriteError {
+        write_tile_group_continuation_obu(
+            writer,
+            recorded,
+            header_present,
+            two_tile_layout(),
+            1,
+            &structure(true, start, start),
+            &last_tile_framing(tile_num, 1),
+            &[&[0]],
+            false,
+        )
+        .unwrap_err()
+    }
     #[test]
     fn rejects_non_byte_aligned_writer() {
         let mut writer = BitWriter::new();
         writer.write_bit(1).unwrap(); // now mid-byte
         let recorded = recorded_header(0b1, 1);
-        let err = write_tile_group_continuation_obu(
-            &mut writer,
-            Some(&recorded),
-            true,
-            two_tile_layout(),
-            1,
-            &structure(true, 1, 1),
-            &last_tile_framing(1, 1),
-            &[&[0x00][..]],
-            false,
-        )
-        .unwrap_err();
+        let err = continuation_error(&mut writer, Some(&recorded), true, 1, 1);
         assert!(matches!(err, WriteError::WriterNotByteAligned));
     }
     #[test]
     fn rejects_frame_header_copy_gate_flag_without_bits() {
         let mut writer = BitWriter::new();
-        let err = write_tile_group_continuation_obu(
-            &mut writer,
-            None,
-            true,
-            two_tile_layout(),
-            1,
-            &structure(true, 1, 1),
-            &last_tile_framing(1, 1),
-            &[&[0x00][..]],
-            false,
-        )
-        .unwrap_err();
+        let err = continuation_error(&mut writer, None, true, 1, 1);
         assert!(
             matches!(err, WriteError::NonCanonicalTileGroup { what } if what == "frame_header_copy_gate")
         );
@@ -154,18 +152,7 @@ mod continuation_tests {
     fn rejects_frame_header_copy_gate_bits_without_flag() {
         let recorded = recorded_header(0b1, 1);
         let mut writer = BitWriter::new();
-        let err = write_tile_group_continuation_obu(
-            &mut writer,
-            Some(&recorded),
-            false,
-            two_tile_layout(),
-            1,
-            &structure(true, 1, 1),
-            &last_tile_framing(1, 1),
-            &[&[0x00][..]],
-            false,
-        )
-        .unwrap_err();
+        let err = continuation_error(&mut writer, Some(&recorded), false, 1, 1);
         assert!(
             matches!(err, WriteError::NonCanonicalTileGroup { what } if what == "frame_header_copy_gate")
         );
@@ -176,18 +163,7 @@ mod continuation_tests {
         let empty = recorded_header(0, 0);
         assert_eq!(empty.num_frame_header_bits(), 0);
         let mut writer = BitWriter::new();
-        let err = write_tile_group_continuation_obu(
-            &mut writer,
-            Some(&empty),
-            true,
-            two_tile_layout(),
-            1,
-            &structure(true, 1, 1),
-            &last_tile_framing(1, 1),
-            &[&[0x00][..]],
-            false,
-        )
-        .unwrap_err();
+        let err = continuation_error(&mut writer, Some(&empty), true, 1, 1);
         assert!(
             matches!(err, WriteError::NonCanonicalTileGroup { what } if what == "empty_frame_header_copy")
         );
@@ -197,18 +173,7 @@ mod continuation_tests {
     fn rejects_continuation_starting_at_tile_zero() {
         let recorded = recorded_header(0b1, 1);
         let mut writer = BitWriter::new();
-        let err = write_tile_group_continuation_obu(
-            &mut writer,
-            Some(&recorded),
-            true,
-            two_tile_layout(),
-            1,
-            &structure(true, 0, 0),
-            &last_tile_framing(0, 1),
-            &[&[0x00][..]],
-            false,
-        )
-        .unwrap_err();
+        let err = continuation_error(&mut writer, Some(&recorded), true, 0, 0);
         assert!(
             matches!(err, WriteError::NonCanonicalTileGroup { what } if what == "continuation_tg_start_zero")
         );
@@ -218,18 +183,7 @@ mod continuation_tests {
     fn rejects_framing_tile_number_mismatch() {
         let recorded = recorded_header(0b1, 1);
         let mut writer = BitWriter::new();
-        let err = write_tile_group_continuation_obu(
-            &mut writer,
-            Some(&recorded),
-            true,
-            two_tile_layout(),
-            1,
-            &structure(true, 1, 1),
-            &last_tile_framing(0, 1), // tile_num 0 != derived tg_start + 0 == 1
-            &[&[0x00][..]],
-            false,
-        )
-        .unwrap_err();
+        let err = continuation_error(&mut writer, Some(&recorded), true, 1, 0);
         assert!(
             matches!(err, WriteError::NonCanonicalTileGroup { what } if what == "framing_tile_number")
         );

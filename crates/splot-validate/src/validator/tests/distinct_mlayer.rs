@@ -423,12 +423,7 @@ pub(in crate::validator::tests) fn seq_header_obu_monotonic(
     seq_header_id: u32,
     monotonic: bool,
 ) -> Vec<u8> {
-    let payload = seq_header_payload_monotonic(seq_header_id, monotonic);
-    if xlayer == 0 {
-        annex_b_obu(0x04, &payload)
-    } else {
-        annex_b_obu_with_header(&layer_obu_header(1, 0, 0, xlayer), &payload)
-    }
+    seq_header_obu_ptl(xlayer, seq_header_id, 0, 0, false, monotonic)
 }
 
 pub(in crate::validator::tests) fn cmvs_two_layer_stream(

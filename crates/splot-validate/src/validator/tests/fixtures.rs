@@ -367,10 +367,14 @@ pub(in crate::validator::tests) fn sequence_header_obu_for_xlayer(
     max_mlayer_id: u32,
 ) -> Vec<u8> {
     let payload = sequence_header_payload(max_tlayer_id, max_mlayer_id);
+    sequence_obu(xlayer, &payload)
+}
+
+pub(in crate::validator::tests) fn sequence_obu(xlayer: u8, payload: &[u8]) -> Vec<u8> {
     if xlayer == 0 {
-        annex_b_obu(0x04, &payload)
+        annex_b_obu(0x04, payload)
     } else {
-        annex_b_obu_with_header(&layer_obu_header(1, 0, 0, xlayer), &payload)
+        annex_b_obu_with_header(&layer_obu_header(1, 0, 0, xlayer), payload)
     }
 }
 

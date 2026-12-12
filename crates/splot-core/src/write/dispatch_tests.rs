@@ -181,6 +181,20 @@ mod tests {
         assert_eq!(writer.bit_len(), 0);
     }
     #[test]
+    fn complete_obu_restores_prior_bytes_when_payload_fails() {
+        let header = header_for(ObuType::BufferRemovalTiming);
+        let payload = ParsedObu::BufferRemovalTiming(BufferRemovalTiming::ExtendedLayer {
+            br_time: 512,
+        });
+        let mut writer = BitWriter::new();
+        writer.write_le(&[0xAA, 0x55]).unwrap();
+        assert_eq!(
+            write_complete_obu(&mut writer, &header, &payload, &[]),
+            Err(WriteError::ValueOutOfRange { descriptor: "rg", value: 512 })
+        );
+        assert_eq!(writer.into_bytes(), [0xAA, 0x55]);
+    }
+    #[test]
     fn complete_obu_rejects_unaligned_writer() {
         let header = read_obu_header_from_slice(&[0x08], ByteOffset::new(0)).unwrap();
         let mut writer = BitWriter::new();

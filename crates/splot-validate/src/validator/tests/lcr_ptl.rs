@@ -48,7 +48,7 @@ pub(in crate::validator::tests) struct SeqRep {
     pub(in crate::validator::tests) cropping: Option<(u32, u32, u32, u32)>,
 }
 
-pub(in crate::validator::tests) fn seq_header_rep_payload_bytes(p: SeqRep) -> Vec<u8> {
+pub(in crate::validator::tests) fn seq_header_rep_obu(xlayer: u8, p: SeqRep) -> Vec<u8> {
     let mut bits = Bits::default();
     crate::validator::tests::fixtures::tbits! { bits; uvlc(p.seq_header_id), zeros(11) }
     crate::validator::tests::fixtures::tbits! { bits; uvlc(p.chroma_format_idc) }
@@ -66,20 +66,7 @@ pub(in crate::validator::tests) fn seq_header_rep_payload_bytes(p: SeqRep) -> Ve
     }
     bits.zeros(3);
     append_non_single_child_configs(&mut bits);
-    bits.into_bytes()
-}
-
-pub(in crate::validator::tests) fn seq_header_rep_payload(p: SeqRep) -> Vec<u8> {
-    annex_b_obu(0x04, &seq_header_rep_payload_bytes(p))
-}
-
-pub(in crate::validator::tests) fn seq_header_rep_obu_for_xlayer(xlayer: u8, p: SeqRep) -> Vec<u8> {
-    let payload = seq_header_rep_payload_bytes(p);
-    if xlayer == 0 {
-        annex_b_obu(0x04, &payload)
-    } else {
-        annex_b_obu_with_header(&layer_obu_header(1, 0, 0, xlayer), &payload)
-    }
+    sequence_obu(xlayer, &bits.into_bytes())
 }
 
 pub(in crate::validator::tests) fn local_lcr_obu_with_ptl(
@@ -185,35 +172,36 @@ pub(in crate::validator::tests) fn global_lcr_obu_with_ptl(
     )
 }
 
+const LEVEL_8: SeqPtl = SeqPtl {
+    seq_header_id: 0,
+    seq_lcr_id: 5,
+    profile: 0,
+    level: 8,
+    tier: 0,
+    max_mlayer_id: 0,
+};
+
 #[test]
 fn lcr_ptl_batch_1() {
     {
         let data = obus![
             temporal_delimiter_obu(),
             local_lcr_obu_with_ptl(0, 5, 0, 4, 0, 1),
-            seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
-                profile: 0,
-                level: 8,
-                tier: 0,
-                max_mlayer_id: 0,
-            }),
+            seq_header_ptl_payload(LEVEL_8),
             frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
-        assert_err(&validate(&data), "lcr/ptl-level-exceeds-max");
+        let report = validate(&data);
+        assert_err(&report, "lcr/ptl-level-exceeds-max");
+        assert_err_count(&report, "lcr/ptl-level-exceeds-max", 1);
     }
     {
         let data = obus![
             temporal_delimiter_obu(),
             local_lcr_obu_with_ptl(0, 5, 1, 31, 0, 7),
             seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
                 profile: 3,
                 level: 0,
-                tier: 0,
-                max_mlayer_id: 0,
+                ..LEVEL_8
             }),
             frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
@@ -224,12 +212,9 @@ fn lcr_ptl_batch_1() {
             temporal_delimiter_obu(),
             local_lcr_obu_with_ptl(0, 5, 0, 31, 0, 7),
             seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
-                profile: 0,
                 level: 5,
                 tier: 1,
-                max_mlayer_id: 0,
+                ..LEVEL_8
             }),
             frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
@@ -240,12 +225,9 @@ fn lcr_ptl_batch_1() {
             temporal_delimiter_obu(),
             local_lcr_obu_with_ptl(0, 5, 0, 31, 0, 1),
             seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
-                profile: 0,
                 level: 0,
-                tier: 0,
                 max_mlayer_id: 1,
+                ..LEVEL_8
             }),
             frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
@@ -256,12 +238,11 @@ fn lcr_ptl_batch_1() {
             temporal_delimiter_obu(),
             local_lcr_obu_with_ptl(0, 5, 2, 5, 1, 2),
             seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
                 profile: 2,
                 level: 5,
                 tier: 1,
                 max_mlayer_id: 1,
+                ..LEVEL_8
             }),
             frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
@@ -279,12 +260,9 @@ fn lcr_ptl_batch_1() {
             temporal_delimiter_obu(),
             local_lcr_obu(0, 0, 5, None),
             seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
                 profile: 4,
                 level: 20,
-                tier: 0,
-                max_mlayer_id: 0,
+                ..LEVEL_8
             })
         ];
         assert_no_errs(
@@ -296,20 +274,13 @@ fn lcr_ptl_batch_1() {
         let mut data = temporal_delimiter_obu();
         data.extend(local_lcr_obu_with_ptl(0, 5, 0, 4, 0, 1));
         data.extend(seq_header_ptl_payload(SeqPtl {
-            seq_header_id: 0,
             seq_lcr_id: 0,
-            profile: 0,
             level: 0,
-            tier: 0,
-            max_mlayer_id: 0,
+            ..LEVEL_8
         }));
         data.extend(seq_header_ptl_payload(SeqPtl {
             seq_header_id: 1,
-            seq_lcr_id: 5,
-            profile: 0,
-            level: 8,
-            tier: 0,
-            max_mlayer_id: 0,
+            ..LEVEL_8
         }));
         assert_no_err(&validate(&data), "lcr/ptl-level-exceeds-max");
         data.extend(frame_obu_direct_seq_ref(CLK_HEADER, 1));
@@ -319,14 +290,7 @@ fn lcr_ptl_batch_1() {
         let data = obus![
             temporal_delimiter_obu(),
             global_lcr_obu_with_ptl(5, 0, 0, 4, 0, 1),
-            seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
-                profile: 0,
-                level: 8,
-                tier: 0,
-                max_mlayer_id: 0,
-            }),
+            seq_header_ptl_payload(LEVEL_8),
             frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
         assert_err(&validate(&data), "lcr/ptl-level-exceeds-max");
@@ -334,40 +298,10 @@ fn lcr_ptl_batch_1() {
     {
         let data = obus![
             temporal_delimiter_obu(),
-            local_lcr_obu_with_ptl(0, 5, 0, 4, 0, 1),
-            seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
-                profile: 0,
-                level: 8,
-                tier: 0,
-                max_mlayer_id: 0,
-            }),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        assert_err_count(&validate(&data), "lcr/ptl-level-exceeds-max", 1);
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
             local_lcr_obu_with_ptl(0, 5, 0, 31, 0, 7),
-            seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
-                profile: 0,
-                level: 8,
-                tier: 0,
-                max_mlayer_id: 0,
-            }),
+            seq_header_ptl_payload(LEVEL_8),
             local_lcr_obu_with_ptl(0, 5, 0, 4, 0, 7),
-            seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
-                profile: 0,
-                level: 8,
-                tier: 0,
-                max_mlayer_id: 0,
-            }),
+            seq_header_ptl_payload(LEVEL_8),
             frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
         assert_err_count(&validate(&data), "lcr/ptl-level-exceeds-max", 1);
@@ -381,14 +315,7 @@ fn lcr_ptl_diagnostic_points_at_lcr_obu() {
     let seq_start = (td.len() + lcr.len()) as u64;
     let mut data = td;
     data.extend(lcr);
-    data.extend(seq_header_ptl_payload(SeqPtl {
-        seq_header_id: 0,
-        seq_lcr_id: 5,
-        profile: 0,
-        level: 8,
-        tier: 0,
-        max_mlayer_id: 0,
-    }));
+    data.extend(seq_header_ptl_payload(LEVEL_8));
     data.extend(frame_obu_direct_seq_ref(CLK_HEADER, 0));
     let report = validate(&data);
     let offsets: Vec<_> = report
@@ -404,18 +331,12 @@ fn lcr_ptl_diagnostic_points_at_lcr_obu() {
 
 #[test]
 fn lcr_ptl_batch_2() {
+    use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
     {
         let data = obus![
             temporal_delimiter_obu(),
             local_lcr_obu_with_ptl(0, 5, 0, 4, 0, 1),
-            seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
-                profile: 0,
-                level: 8,
-                tier: 0,
-                max_mlayer_id: 0,
-            }),
+            seq_header_ptl_payload(LEVEL_8),
             frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
         assert!(
@@ -424,22 +345,7 @@ fn lcr_ptl_batch_2() {
         );
         let options = ext_hls_empty();
         assert_no_err(&validate_opts(&data, &options), "lcr/ptl-level-exceeds-max");
-    }
-    {
-        use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
-        let data = obus![
-            temporal_delimiter_obu(),
-            local_lcr_obu_with_ptl(0, 5, 0, 4, 0, 1),
-            seq_header_ptl_payload(SeqPtl {
-                seq_header_id: 0,
-                seq_lcr_id: 5,
-                profile: 0,
-                level: 8,
-                tier: 0,
-                max_mlayer_id: 0,
-            }),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
+
         let options = ValidationOptions {
             external_hls: ExternalHlsMode::Provided(
                 ExternalHlsSet::new().with_operating_point_set(0, 3),

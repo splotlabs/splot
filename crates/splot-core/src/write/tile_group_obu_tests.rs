@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod obu_tests {
     use super::*;
+    use super::tests::structure;
     use crate::bitio::BitReader;
     use crate::headers::frame::{
         FrameHeaderParseStatus, FrameType, init_core_from_prefix,
@@ -52,22 +53,34 @@ mod obu_tests {
         );
         (core, seq)
     }
-    fn single_tile_structure() -> TileGroupStructure {
-        TileGroupStructure {
-            tile_start_and_end_present_flag: false,
-            tg_start: 0,
-            tg_end: 0,
-            outcome: TileGroupStructureOutcome::Complete,
-            header_bytes: None,
-            payload_size: None,
-        }
+    fn single_tile_error(
+        writer: &mut BitWriter,
+        core: &FrameHeaderCore,
+        seq: &SequenceHeader,
+        structure: &TileGroupStructure,
+        is_first_tile_group: bool,
+    ) -> WriteError {
+        let tile = [0; 4];
+        let framing = parse_tile_group_framing(&tile, 0, 0, 1, false);
+        write_tile_group_obu(
+            writer,
+            core,
+            seq,
+            None,
+            true,
+            structure,
+            &framing,
+            &[&tile],
+            is_first_tile_group,
+        )
+        .unwrap_err()
     }
     #[test]
     fn whole_obu_round_trips_stage_by_stage() {
         let (core, seq) = valid_core();
         let layout = TileGroupLayout::new(1, 1, 0, 0);
         assert_eq!(layout.num_tiles, 1);
-        let structure = single_tile_structure();
+        let structure = structure(false, 0, 0);
         let tile_bytes: Vec<u8> = (0u8..5).map(|b| b.wrapping_mul(37)).collect();
         let framing = parse_tile_group_framing(&tile_bytes, 0, 0, 1, false);
         assert_eq!(framing.defect, None);
@@ -134,23 +147,9 @@ mod obu_tests {
     #[test]
     fn reject_continuation_unsupported() {
         let (core, seq) = valid_core();
-        let structure = single_tile_structure();
-        let tile_bytes = vec![0u8; 4];
-        let framing = parse_tile_group_framing(&tile_bytes, 0, 0, 1, false);
-        let tile_data: &[&[u8]] = &[&tile_bytes];
+        let structure = structure(false, 0, 0);
         let mut writer = BitWriter::new();
-        let err = write_tile_group_obu(
-            &mut writer,
-            &core,
-            &seq,
-            None,
-            true,
-            &structure,
-            &framing,
-            tile_data,
-            false, // is_first_tile_group == false
-        )
-        .unwrap_err();
+        let err = single_tile_error(&mut writer, &core, &seq, &structure, false);
         assert_eq!(
             err,
             WriteError::NonCanonicalTileGroup {
@@ -162,24 +161,10 @@ mod obu_tests {
     #[test]
     fn reject_unaligned_writer() {
         let (core, seq) = valid_core();
-        let structure = single_tile_structure();
-        let tile_bytes = vec![0u8; 4];
-        let framing = parse_tile_group_framing(&tile_bytes, 0, 0, 1, false);
-        let tile_data: &[&[u8]] = &[&tile_bytes];
+        let structure = structure(false, 0, 0);
         let mut writer = BitWriter::new();
         writer.write_bit(1).unwrap(); // one stray bit -> not byte-aligned
-        let err = write_tile_group_obu(
-            &mut writer,
-            &core,
-            &seq,
-            None,
-            true,
-            &structure,
-            &framing,
-            tile_data,
-            true,
-        )
-        .unwrap_err();
+        let err = single_tile_error(&mut writer, &core, &seq, &structure, true);
         assert_eq!(err, WriteError::WriterNotByteAligned);
         assert_eq!(writer.bit_len(), 1, "stray bit unchanged; composer wrote nothing");
     }
@@ -187,23 +172,9 @@ mod obu_tests {
     fn reject_not_tile_group_obu() {
         let (mut core, seq) = valid_core();
         core.obu_type = ObuType::RegularSef; // is_tile_group() == false
-        let structure = single_tile_structure();
-        let tile_bytes = vec![0u8; 4];
-        let framing = parse_tile_group_framing(&tile_bytes, 0, 0, 1, false);
-        let tile_data: &[&[u8]] = &[&tile_bytes];
+        let structure = structure(false, 0, 0);
         let mut writer = BitWriter::new();
-        let err = write_tile_group_obu(
-            &mut writer,
-            &core,
-            &seq,
-            None,
-            true,
-            &structure,
-            &framing,
-            tile_data,
-            true,
-        )
-        .unwrap_err();
+        let err = single_tile_error(&mut writer, &core, &seq, &structure, true);
         assert_eq!(
             err,
             WriteError::NonCanonicalTileGroup {
@@ -215,25 +186,9 @@ mod obu_tests {
     #[test]
     fn reject_first_tg_start_not_zero() {
         let (core, seq) = valid_core();
-        let mut structure = single_tile_structure();
-        structure.tg_start = 1;
-        structure.tg_end = 1;
-        let tile_bytes = vec![0u8; 4];
-        let framing = parse_tile_group_framing(&tile_bytes, 0, 0, 1, false);
-        let tile_data: &[&[u8]] = &[&tile_bytes];
+        let structure = structure(false, 1, 1);
         let mut writer = BitWriter::new();
-        let err = write_tile_group_obu(
-            &mut writer,
-            &core,
-            &seq,
-            None,
-            true,
-            &structure,
-            &framing,
-            tile_data,
-            true,
-        )
-        .unwrap_err();
+        let err = single_tile_error(&mut writer, &core, &seq, &structure, true);
         assert_eq!(
             err,
             WriteError::NonCanonicalTileGroup {
@@ -250,23 +205,9 @@ mod obu_tests {
     fn reject_missing_tile_info() {
         let (mut core, seq) = valid_core();
         core.tile_info = None;
-        let structure = single_tile_structure();
-        let tile_bytes = vec![0u8; 4];
-        let framing = parse_tile_group_framing(&tile_bytes, 0, 0, 1, false);
-        let tile_data: &[&[u8]] = &[&tile_bytes];
+        let structure = structure(false, 0, 0);
         let mut writer = BitWriter::new();
-        let err = write_tile_group_obu(
-            &mut writer,
-            &core,
-            &seq,
-            None,
-            true,
-            &structure,
-            &framing,
-            tile_data,
-            true,
-        )
-        .unwrap_err();
+        let err = single_tile_error(&mut writer, &core, &seq, &structure, true);
         assert_eq!(
             err,
             WriteError::NonCanonicalTileGroup {
@@ -282,8 +223,8 @@ mod obu_tests {
     #[test]
     fn reject_framing_range_mismatch() {
         let (core, seq) = valid_core();
-        let structure = single_tile_structure(); // tg_start == tg_end == 0 -> expects 1 tile
-        let region: Vec<u8> = vec![0x02, 10, 11, 12, 20, 21, 22, 23];
+        let structure = structure(false, 0, 0); // tg_start == tg_end == 0 -> expects 1 tile
+        let region = [0x02, 10, 11, 12, 20, 21, 22, 23];
         let framing = parse_tile_group_framing(&region, 0, 1, 1, false);
         assert_eq!(framing.tiles.len(), 2);
         let tile_data: &[&[u8]] = &[&region[1..4], &region[4..8]];
@@ -316,23 +257,9 @@ mod obu_tests {
     fn frame_header_sub_writer_reject_propagates() {
         let (mut core, seq) = valid_core();
         core.status = FrameHeaderParseStatus::ActivationFieldsOnly;
-        let structure = single_tile_structure();
-        let tile_bytes = vec![0u8; 4];
-        let framing = parse_tile_group_framing(&tile_bytes, 0, 0, 1, false);
-        let tile_data: &[&[u8]] = &[&tile_bytes];
+        let structure = structure(false, 0, 0);
         let mut writer = BitWriter::new();
-        let err = write_tile_group_obu(
-            &mut writer,
-            &core,
-            &seq,
-            None,
-            true,
-            &structure,
-            &framing,
-            tile_data,
-            true,
-        )
-        .unwrap_err();
+        let err = single_tile_error(&mut writer, &core, &seq, &structure, true);
         assert_eq!(
             err,
             WriteError::NonCanonicalFrameHeader { what: "status" }
@@ -342,24 +269,10 @@ mod obu_tests {
     #[test]
     fn structure_sub_writer_reject_propagates() {
         let (core, seq) = valid_core();
-        let mut structure = single_tile_structure();
+        let mut structure = structure(false, 0, 0);
         structure.outcome = TileGroupStructureOutcome::Truncated;
-        let tile_bytes = vec![0u8; 4];
-        let framing = parse_tile_group_framing(&tile_bytes, 0, 0, 1, false);
-        let tile_data: &[&[u8]] = &[&tile_bytes];
         let mut writer = BitWriter::new();
-        let err = write_tile_group_obu(
-            &mut writer,
-            &core,
-            &seq,
-            None,
-            true,
-            &structure,
-            &framing,
-            tile_data,
-            true,
-        )
-        .unwrap_err();
+        let err = single_tile_error(&mut writer, &core, &seq, &structure, true);
         assert_eq!(
             err,
             WriteError::NonCanonicalTileGroup {
@@ -371,7 +284,7 @@ mod obu_tests {
     #[test]
     fn payload_sub_writer_reject_propagates() {
         let (core, seq) = valid_core();
-        let structure = single_tile_structure();
+        let structure = structure(false, 0, 0);
         let framing = TileGroupFraming {
             tiles: vec![TileFraming {
                 tile_num: 0,

@@ -34,32 +34,29 @@ pub fn write_complete_obu(
     payload: &ParsedObu,
     passthrough: &[u8],
 ) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-    if !obu_type_matches_payload(header.obu_type, payload) {
-        return Err(WriteError::ObuTypePayloadMismatch {
-            payload: payload.syntax_name(),
-        });
-    }
-    if let ParsedObu::AtlasSegment(atlas) = payload
-        && atlas.mode.requires_global_scope()
-        && !header.extended_layer_id.is_global()
-    {
-        return Err(WriteError::NonCanonicalAtlasSegment {
-            what: "multistream_requires_global_xlayer",
-        });
-    }
-    let mut scratch = BitWriter::new();
-    write_obu_header(&mut scratch, header)?;
-    write_obu_payload_inner(
-        &mut scratch,
-        payload,
-        header.obu_type.is_extensible_obu(),
-        header.extended_layer_id,
-        passthrough,
-    )?;
-    writer.append(&scratch)
+    writer.draft_aligned(|writer| {
+        if !obu_type_matches_payload(header.obu_type, payload) {
+            return Err(WriteError::ObuTypePayloadMismatch {
+                payload: payload.syntax_name(),
+            });
+        }
+        if let ParsedObu::AtlasSegment(atlas) = payload
+            && atlas.mode.requires_global_scope()
+            && !header.extended_layer_id.is_global()
+        {
+            return Err(WriteError::NonCanonicalAtlasSegment {
+                what: "multistream_requires_global_xlayer",
+            });
+        }
+        write_obu_header(writer, header)?;
+        write_obu_payload_inner(
+            writer,
+            payload,
+            header.obu_type.is_extensible_obu(),
+            header.extended_layer_id,
+            passthrough,
+        )
+    })
 }
 
 /// Writes one OBU payload — the typed body plus the § 5.2.1 / § 6.2.1 OBU tail — the inverse of one [`crate::obu::dispatch_obu_payload`] arm followed by [`crate::obu::finish_obu_payload`]. The OBU header is [`write_obu_header`] / [`write_complete_obu`]; the Annex B size prefix is [`crate::write::write_annexb_obu`].
@@ -72,13 +69,15 @@ pub fn write_obu_payload(
     is_extensible: bool,
     passthrough: &[u8],
 ) -> WriteResult<()> {
-    write_obu_payload_inner(
-        writer,
-        payload,
-        is_extensible,
-        ExtendedLayerId::from_bits(0),
-        passthrough,
-    )
+    writer.draft_aligned(|writer| {
+        write_obu_payload_inner(
+            writer,
+            payload,
+            is_extensible,
+            ExtendedLayerId::from_bits(0),
+            passthrough,
+        )
+    })
 }
 
 fn write_obu_payload_inner(
@@ -88,90 +87,64 @@ fn write_obu_payload_inner(
     obu_xlayer_id: ExtendedLayerId,
     passthrough: &[u8],
 ) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-    let mut scratch = BitWriter::new();
     match payload {
         ParsedObu::TemporalDelimiter => {
-            reject_meta(!passthrough.is_empty(), "temporal_delimiter_passthrough")?;
+            return reject_meta(!passthrough.is_empty(), "temporal_delimiter_passthrough");
         }
         ParsedObu::SequenceHeader(header) => {
             reject_seq(!passthrough.is_empty(), "sequence_header_passthrough")?;
-            write_sequence_header(&mut scratch, header)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_sequence_header(writer, header)?;
         }
         ParsedObu::Padding(padding) => {
-            write_padding_payload(&mut scratch, padding, passthrough)?;
+            return write_padding_payload(writer, padding, passthrough);
         }
         ParsedObu::MetadataShort(obu) => {
-            write_metadata_short_obu(&mut scratch, obu, passthrough)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_metadata_short_obu(writer, obu, passthrough)?;
         }
         ParsedObu::MetadataGroup(obu) => {
-            write_metadata_group_obu_flat(&mut scratch, obu, obu_xlayer_id, passthrough)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_metadata_group_obu_flat(writer, obu, obu_xlayer_id, passthrough)?;
         }
         ParsedObu::BufferRemovalTiming(brt) => {
             reject_brt(!passthrough.is_empty(), "passthrough")?;
-            write_buffer_removal_timing(&mut scratch, brt)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_buffer_removal_timing(writer, brt)?;
         }
         ParsedObu::Msdo(msdo) => {
             reject_msdo(!passthrough.is_empty(), "passthrough")?;
-            write_msdo(&mut scratch, msdo)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_msdo(writer, msdo)?;
         }
         ParsedObu::OperatingPointSet(ops) => {
             reject_ops(!passthrough.is_empty(), "passthrough")?;
-            write_operating_point_set(&mut scratch, ops, obu_xlayer_id)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_operating_point_set(writer, ops, obu_xlayer_id)?;
         }
         ParsedObu::ContentInterpretation(ci) => {
             reject_ci(!passthrough.is_empty(), "passthrough")?;
-            write_content_interpretation(&mut scratch, ci)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_content_interpretation(writer, ci)?;
         }
         ParsedObu::FilmGrain(fg) => {
             reject_fg(!passthrough.is_empty(), "passthrough")?;
-            write_film_grain(&mut scratch, fg)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_film_grain(writer, fg)?;
         }
         ParsedObu::AtlasSegment(atlas) => {
             reject_atlas(!passthrough.is_empty(), "passthrough")?;
-            write_atlas_segment(&mut scratch, atlas)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_atlas_segment(writer, atlas)?;
         }
         ParsedObu::MultiFrameHeader(mfh) => {
             reject_mfh(!passthrough.is_empty(), "passthrough")?;
-            write_multi_frame_header(&mut scratch, mfh)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_multi_frame_header(writer, mfh)?;
         }
         ParsedObu::LayerConfigurationRecord(record) => {
             reject_lcr(!passthrough.is_empty(), "passthrough")?;
-            write_layer_config_record(&mut scratch, record, obu_xlayer_id)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_layer_config_record(writer, record, obu_xlayer_id)?;
         }
         ParsedObu::QuantizationMatrix(qm) => {
             reject_qm(!passthrough.is_empty(), "passthrough")?;
-            write_quantizer_matrix(&mut scratch, qm)?;
-            write_generic_tail(&mut scratch, is_extensible)?;
+            write_quantizer_matrix(writer, qm)?;
         }
     }
-    writer.append(&scratch)
-}
-
-fn write_generic_tail(scratch: &mut BitWriter, is_extensible: bool) -> WriteResult<()> {
     if is_extensible {
-        scratch.write_bit(0)?;
+        writer.write_bit(0)?;
     }
-    let nb_bits = bits_to_byte_boundary(scratch.bit_len());
-    scratch.write_trailing_bits(nb_bits)
-}
-
-fn bits_to_byte_boundary(bit_len: u64) -> u64 {
-    let rem = bit_len % 8;
-    if rem == 0 { 8 } else { 8 - rem }
+    writer.write_trailing_bits(8 - writer.bit_len() % 8)
 }
 
 fn write_padding_payload(

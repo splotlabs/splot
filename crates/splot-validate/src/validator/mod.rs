@@ -135,7 +135,7 @@ impl Validator {
         data: &[u8],
         options: &ValidationOptions,
     ) -> ValidationReport {
-        validate_bytes_with_options(data, options)
+        streaming::validate_slice_with_options(data, options)
     }
 
     /// Validates a forward-only `Read` stream (raw Annex B or IVF-wrapped Annex B), bounding peak input memory to a single temporal unit instead of the whole file.
@@ -227,7 +227,7 @@ pub(super) fn ivf_warning_diagnostic(warning: &IvfWarning) -> Diagnostic {
     )
 }
 
-/// Observes one OBU into the validator context and runs the stateless checks over it using a single payload parse. Shared by the in-memory and streaming paths.
+/// Parse the payload once for both stateful and stateless checks.
 pub(super) fn process_obu(
     context: &mut ValidatorContext,
     obu: &ObuEnvelope<'_>,
@@ -237,8 +237,4 @@ pub(super) fn process_obu(
     let mut parsed = ParsedObuPayload::parse(obu);
     context.observe_obu(obu, &mut parsed, options, report);
     run_obu_checks(obu, &parsed, report);
-}
-
-fn validate_bytes_with_options(data: &[u8], options: &ValidationOptions) -> ValidationReport {
-    streaming::validate_slice_with_options(data, options)
 }
