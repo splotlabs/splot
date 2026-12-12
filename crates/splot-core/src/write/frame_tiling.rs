@@ -5,7 +5,7 @@
 
 use crate::bitio::BitReader;
 use crate::headers::frame::{FrameSize, TileInfo, uniform_eligible};
-use crate::headers::sequence::{SequenceHeader, SuperblockSize};
+use crate::headers::sequence::SequenceHeader;
 use crate::span::ByteOffset;
 #[cfg(test)]
 use crate::tile::TileParams;
@@ -15,11 +15,7 @@ use crate::tile::{
 };
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult, reject_fh};
-use crate::write::seq_tile::{compute_tile_grid, write_tile_params};
-
-fn branch_sb_shift2(uniform: bool, seq_sb_size: SuperblockSize, sb_size: SuperblockSize) -> u32 {
-    mi_width_log2(if uniform { seq_sb_size } else { sb_size }).min(31)
-}
+use crate::write::seq_tile::{compute_tile_grid, valid_tile_starts, write_tile_params};
 
 /// Writes `tile_info()` (AV2 v1.0.0 § 5.18.7.2), the inverse of [`crate::headers::frame::parse_tile_info`].
 ///
@@ -80,17 +76,12 @@ pub fn write_tile_info(
                 .ok_or(WriteError::NonCanonicalFrameHeader {
                     what: "reuse_tile_info",
                 })?;
-            let (sr, sc): (&[u32], &[u32]) = if sp.uniform_spacing {
-                (&[], &[])
-            } else {
-                (&tile.seq_sb_row_starts, &tile.seq_sb_col_starts)
-            };
             let reused = reuse_tile_params(ReuseTileParamsInput {
                 uniform_spacing: sp.uniform_spacing,
-                seq_sb_row_starts: sr,
+                seq_sb_row_starts: &tile.seq_sb_row_starts,
                 seq_tile_rows: sp.tile_rows,
                 seq_tile_rows_log2: sp.tile_rows_log2,
-                seq_sb_col_starts: sc,
+                seq_sb_col_starts: &tile.seq_sb_col_starts,
                 seq_tile_cols: sp.tile_cols,
                 seq_tile_cols_log2: sp.tile_cols_log2,
                 seq_sb_size,
@@ -98,7 +89,7 @@ pub fn write_tile_info(
                 mi_cols,
                 mi_rows,
             });
-            let shift2 = branch_sb_shift2(sp.uniform_spacing, seq_sb_size, sb_size);
+            let shift2 = reused.sb_shift2;
             reject_fh(
                 info.tile_cols != reused.tile_cols
                     || info.tile_rows != reused.tile_rows
@@ -124,15 +115,20 @@ pub fn write_tile_info(
                 seq_tier: seq.general.seq_tier,
                 seq_level_idx: seq.general.seq_level_idx,
             };
-            let layout = if is_bridge {
-                parse_tile_layout(&mut BitReader::new(&[], ByteOffset::new(0)), input).map_err(
-                    |_| WriteError::NonCanonicalFrameHeader {
+            let (cols, rows, shift2) = if is_bridge {
+                let layout = parse_tile_layout(&mut BitReader::new(&[], ByteOffset::new(0)), input)
+                    .map_err(|_| WriteError::NonCanonicalFrameHeader {
                         what: "tile_params_level",
-                    },
-                )?
+                    })?;
+                reject_fh(*params != layout.params, "tile_params_summary")?;
+                (layout.sb_col_starts, layout.sb_row_starts, layout.sb_shift2)
             } else {
                 reject_fh(compute_tile_grid(&input).is_none(), "tile_params_level")?;
-                let shift2 = branch_sb_shift2(params.uniform_spacing, seq_sb_size, sb_size);
+                let shift2 = mi_width_log2(if params.uniform_spacing {
+                    input.uniform_sb_size
+                } else {
+                    input.sb_size
+                });
                 let (sb_col_starts, sb_row_starts) = (
                     drop_last_shifted(&info.mi_col_starts, shift2),
                     drop_last_shifted(&info.mi_row_starts, shift2),
@@ -150,25 +146,18 @@ pub fn write_tile_info(
                     reject_fh(!valid_tile_starts(&sb_col_starts, sb_cols), "mi_col_starts")?;
                     reject_fh(!valid_tile_starts(&sb_row_starts, sb_rows), "mi_row_starts")?;
                 }
-                let mut scratch = BitWriter::new();
-                write_tile_params(&mut scratch, params, &sb_col_starts, &sb_row_starts, &input)?;
-                w.append(&scratch)?;
-                let bytes = scratch.into_bytes();
-                parse_tile_layout(&mut BitReader::new(&bytes, ByteOffset::new(0)), input).map_err(
-                    |_| WriteError::NonCanonicalFrameHeader {
-                        what: "tile_params_level",
-                    },
-                )?
+                // The writer checks the grid, spacing, counts, coverage and log2 values.
+                // Compare the original MI starts below to catch rounding and a wrong end.
+                write_tile_params(w, params, &sb_col_starts, &sb_row_starts, &input)?;
+                (sb_col_starts, sb_row_starts, shift2)
             };
-            let shift2 = layout.sb_shift2.min(31);
             reject_fh(
-                *params != layout.params
-                    || info.tile_cols != layout.params.tile_cols
-                    || info.tile_rows != layout.params.tile_rows
-                    || info.tile_cols_log2 != layout.params.tile_cols_log2
-                    || info.tile_rows_log2 != layout.params.tile_rows_log2
-                    || !starts_eq(&info.mi_col_starts, &layout.sb_col_starts, shift2, mi_cols)
-                    || !starts_eq(&info.mi_row_starts, &layout.sb_row_starts, shift2, mi_rows),
+                info.tile_cols != params.tile_cols
+                    || info.tile_rows != params.tile_rows
+                    || info.tile_cols_log2 != params.tile_cols_log2
+                    || info.tile_rows_log2 != params.tile_rows_log2
+                    || !starts_eq(&info.mi_col_starts, &cols, shift2, mi_cols)
+                    || !starts_eq(&info.mi_row_starts, &rows, shift2, mi_rows),
                 "tile_params_summary",
             )?;
         }
@@ -199,13 +188,6 @@ fn drop_last_shifted(starts: &[u32], sb_shift2: u32) -> TileStarts {
     let mut out = TileStarts::default();
     out.extend_within(body.iter().map(|&mi| mi >> sb_shift2));
     out
-}
-
-fn valid_tile_starts(starts: &[u32], bound: u32) -> bool {
-    !starts.is_empty()
-        && starts[0] == 0
-        && starts.last().is_some_and(|&last| last < bound)
-        && starts.windows(2).all(|w| w[1] > w[0])
 }
 
 fn starts_eq(actual: &[u32], sb_starts: &[u32], sb_shift2: u32, end: u32) -> bool {
