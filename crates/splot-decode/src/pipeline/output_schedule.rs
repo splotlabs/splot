@@ -86,8 +86,7 @@ impl<'a> EmissionQueue<'a> {
 
     pub(super) fn finish_input_error(&mut self, frames: &FrameStore) -> Result<()> {
         if !self.failed && matches!(self.progress, OutputProgress::Independent) {
-            self.progress = OutputProgress::BeforeRead;
-            self.drain_settled(frames)?;
+            self.flush(frames)?;
         }
         Ok(())
     }

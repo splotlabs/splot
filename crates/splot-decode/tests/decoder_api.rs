@@ -737,6 +737,22 @@ fn a_full_decoder_takes_the_same_unit_once_pictures_are_taken() {
 }
 
 #[test]
+fn a_grained_key_picture_precedes_a_later_input_error() {
+    let mut decoder = decoder(2, 2);
+    for data in [&units(FILM_GRAIN)[0][..], &[0x01, 0x08, 0x05, 0x10]] {
+        assert_eq!(
+            decoder.send_data(data, DataProps::default()).unwrap(),
+            SendStatus::Accepted
+        );
+    }
+    decoder.drain();
+    let picture = decoder.get_picture().unwrap().unwrap();
+    assert_eq!(pictures_to_raw(&[picture]), batch_raw(FILM_GRAIN));
+    let error = decoder.get_picture().unwrap_err();
+    assert!(!matches!(error, DecodeError::State { .. }), "{error}");
+}
+
+#[test]
 fn a_decode_error_is_returned_once_then_the_session_reports_failure() {
     let mut decoder = decoder(2, 2);
     assert_eq!(

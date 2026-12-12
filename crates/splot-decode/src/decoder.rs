@@ -615,7 +615,7 @@ fn run_driver_session(launch: DriverLaunch) {
             &mut units,
             &options,
             &session,
-            crate::pipeline::OutputProgress::Buffered,
+            crate::pipeline::OutputProgress::Independent,
             |_| Ok(()),
             |frame, samples, pool| {
                 guard.0.push_picture(Picture::new(
