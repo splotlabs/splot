@@ -561,7 +561,7 @@ fearless_simd::kernel!(
     }
 );
 
-pub(in crate::subpel_mc) mod dot;
+pub(crate) mod dot;
 mod kernels;
 
 mod mla {

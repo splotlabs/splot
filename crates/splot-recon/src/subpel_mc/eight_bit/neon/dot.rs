@@ -12,7 +12,7 @@ use super::{ByteOut, Compound, Programs, Strip, Strips, Windows};
 use core::arch::aarch64::{int8x16_t, int32x4_t, uint8x16_t};
 use fearless_simd::Neon;
 
-pub(in crate::subpel_mc) trait Job {
+pub(crate) trait Job {
     type Output;
 
     #[cfg(test)]
@@ -36,7 +36,7 @@ mod selection {
 
     #[inline(always)]
     #[expect(clippy::inline_always, reason = "one dispatch per kernel call")]
-    pub(in crate::subpel_mc) fn run<J: Job>(t: Neon, job: J) -> J::Output {
+    pub(crate) fn run<J: Job>(t: Neon, job: J) -> J::Output {
         select(families(), || job.usdot_wins()).run(t, job)
     }
 
@@ -205,7 +205,7 @@ mod selection {
 
     #[cfg(test)]
     #[derive(Clone, Copy)]
-    pub(in crate::subpel_mc) struct FamilyInfo {
+    pub(crate) struct FamilyInfo {
         callable: &'static str,
         pub(in crate::subpel_mc) variant: &'static str,
         pub(in crate::subpel_mc) isa: &'static str,
@@ -219,11 +219,11 @@ mod selection {
     }
 
     #[cfg(test)]
-    pub(in crate::subpel_mc) struct DirectFamily<const CAP: u8>(());
+    pub(crate) struct DirectFamily<const CAP: u8>(());
 
     #[cfg(test)]
     impl<const CAP: u8> DirectFamily<CAP> {
-        pub(in crate::subpel_mc) fn admit(job: &impl Job) -> Option<(Self, FamilyInfo)> {
+        pub(crate) fn admit(job: &impl Job) -> Option<(Self, FamilyInfo)> {
             (CAP <= job.direct_rank() && select(CAP, || true).0 == Self::FAMILY)
                 .then(|| (Self(()), info_for(job, Self::FAMILY)))
         }
@@ -233,7 +233,7 @@ mod selection {
             clippy::unused_self,
             reason = "the receiver proves CPU feature admission"
         )]
-        pub(in crate::subpel_mc) fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
+        pub(crate) fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
             SelectedFamily(Self::FAMILY).run(t, job)
         }
     }
@@ -243,7 +243,7 @@ mod selection {
         info_for(job, select(families(), || job.usdot_wins()).0)
     }
 }
-pub(super) use selection::run;
+pub(crate) use selection::run;
 #[cfg(test)]
 pub(in crate::subpel_mc) use selection::{
     DirectFamily, FamilyInfo, NEON_FAMILIES, NEON_SHARED_FAMILY, family_info, for_each_registered,
@@ -284,6 +284,40 @@ pub(super) fn usdot_lane<const L: usize>(
         );
     }
     acc
+}
+
+impl Job for crate::warp_prediction::WarpSums<'_, '_> {
+    type Output = [[int32x4_t; 2]; 8];
+
+    #[cfg(test)]
+    const CALLABLE: &'static str = "warp.byte.neon";
+
+    #[inline]
+    fn usdot_wins(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        1
+    }
+
+    #[inline]
+    fn mla(self, t: Neon) -> Self::Output {
+        self.baseline(t)
+    }
+
+    /// Safety: caller verified dotprod.
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn sdot(self, t: Neon) -> Self::Output {
+        self.dot(t)
+    }
+
+    /// Safety: caller verified i8mm.
+    #[target_feature(enable = "neon,dotprod,i8mm")]
+    unsafe fn usdot(self, t: Neon) -> Self::Output {
+        self.dot(t)
+    }
 }
 
 impl<O: ByteOut> Job for Strip<'_, '_, O> {
@@ -529,7 +563,7 @@ std::thread_local! {
 }
 
 #[cfg(test)]
-pub(in crate::subpel_mc) fn with_family_cap<T>(cap: u8, test: impl FnOnce() -> T) -> T {
+pub(crate) fn with_family_cap<T>(cap: u8, test: impl FnOnce() -> T) -> T {
     struct Restore<'a>(&'a core::cell::Cell<u8>, u8);
 
     impl Drop for Restore<'_> {

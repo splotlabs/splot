@@ -42,6 +42,15 @@ fn fill_plane(len: usize, max: u16, kind: usize, seed: &mut u32) -> Vec<u16> {
 
 #[test]
 fn warp_sections_clipped_blocks_and_models_match_oracle() {
+    #[cfg(target_arch = "aarch64")]
+    for cap in [0, 1] {
+        crate::subpel_mc::dot::with_family_cap(cap, sections_match_oracle);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    sections_match_oracle();
+}
+
+fn sections_match_oracle() {
     assert_eq!(WARPED_FILTERS.len(), 449);
     assert_eq!(warped_filter_row(0).len(), WARP_FILTER_TAPS);
     assert!(warp_shear_is_valid(IDENTITY_WARP_PARAMS));

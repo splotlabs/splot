@@ -30,7 +30,7 @@ const fn rows(even_odd: bool) -> [[u8; WARP_FILTER_TAPS]; 512] {
 }
 
 static EVEN_ODD: [[u8; WARP_FILTER_TAPS]; 512] = rows(true);
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static NATURAL: [[u8; WARP_FILTER_TAPS]; 512] = rows(false);
 
 const _: () = {
@@ -555,9 +555,12 @@ mod avx2 {
 }
 
 #[cfg(target_arch = "aarch64")]
-mod neon {
-    use super::{EVEN_ODD, Placed, WARPED_TAPS, WARPEDDIFF_PREC_BITS, Window, key, sections, tap};
+pub(super) mod neon {
+    use super::{
+        EVEN_ODD, NATURAL, Placed, WARPED_TAPS, WARPEDDIFF_PREC_BITS, Window, key, sections, tap,
+    };
     use crate::PlaneSlice;
+    use crate::subpel_mc::dot;
     use crate::warp_prediction::{INTER_ROUND0, INTER_ROUND1_NON_COMPOUND};
     use core::arch::aarch64::*;
     use fearless_simd::{Neon, SimdBase, SimdCombine, SimdInto, i16x8, i32x4, u8x16};
@@ -591,7 +594,7 @@ mod neon {
         ) -> [[i32; 8]; 8] {
             let shift = vdupq_n_s32(-(round1 as i32));
             let mut out = [[0i32; 8]; 8];
-            for (out, [low, high]) in out.iter_mut().zip(sums(t, window, shear, phases)) {
+            for (out, [low, high]) in out.iter_mut().zip(dot::run(t, Sums(window, shear, phases))) {
                 let low: i32x4<Neon> = vrshlq_s32(low, shift).simd_into(t);
                 let high: i32x4<Neon> = vrshlq_s32(high, shift).simd_into(t);
                 low.combine(high).store_array(out);
@@ -611,7 +614,10 @@ mod neon {
             const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
             let (_, shear, _, stride) = placed;
             sections(reference, placed, output, |window, phases, target| {
-                for (row, [low, high]) in sums(t, window, shear, phases).into_iter().enumerate() {
+                for (row, [low, high]) in dot::run(t, Sums(window, shear, phases))
+                    .into_iter()
+                    .enumerate()
+                {
                     let words = vcombine_u16(
                         vqrshrun_n_s32::<ROUND1>(low),
                         vqrshrun_n_s32::<ROUND1>(high),
@@ -628,36 +634,85 @@ mod neon {
         }
     );
 
+    const fn window(first: usize) -> [u8; 16] {
+        let mut out = [0; 16];
+        let mut lane = 0;
+        while lane < 16 {
+            out[lane] = (first + lane / 4 + lane % 4) as u8;
+            lane += 1;
+        }
+        out
+    }
+
+    const WINDOWS: [[u8; 16]; 3] = [window(0), window(4), window(8)];
+
+    pub(crate) struct Sums<'a, 'w>(&'a Window<'w>, [i32; 4], [i32; 2]);
+
+    impl Sums<'_, '_> {
+        #[inline]
+        pub(crate) fn baseline(self, t: Neon) -> [[int32x4_t; 2]; 8] {
+            let Self(window, shear, phases) = self;
+            mla_sums(t, window, shear, phases)
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon,dotprod")]
+        pub(crate) fn dot(self, t: Neon) -> [[int32x4_t; 2]; 8] {
+            let Self(window, shear, phases) = self;
+            vertical(
+                t,
+                sdot_rows(t, window, shear[0], shear[1], phases[0]),
+                shear,
+                phases[1],
+            )
+        }
+    }
+
+    fearless_simd::kernel!(
+        #[inline]
+        fn mla_sums(
+            t: Neon,
+            window: &Window<'_>,
+            shear: [i32; 4],
+            phases: [i32; 2],
+        ) -> [[int32x4_t; 2]; 8] {
+            vertical(
+                t,
+                mla_rows(t, window, shear[0], shear[1], phases[0]),
+                shear,
+                phases[1],
+            )
+        }
+    );
+
+    #[inline]
+    fn step(shear: i32) -> u32 {
+        (shear << (23 - WARPEDDIFF_PREC_BITS)) as u32
+    }
+
     #[inline]
     #[target_feature(enable = "neon")]
-    fn sums(
+    fn filter(table: &[[u8; 8]; 512], [first, column_step]: [u32; 2], column: u32) -> int8x8_t {
+        vcreate_s8(tap(table, first.wrapping_add(column.wrapping_mul(column_step))) as u64)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn horizontal(
         t: Neon,
         window: &Window<'_>,
-        [alpha, beta, gamma, delta]: [i32; 4],
-        [sx4, sy4]: [i32; 2],
-    ) -> [[int32x4_t; 2]; 8] {
+        [alpha, beta]: [i32; 2],
+        sx4: i32,
+        row_sums: impl Fn(int8x16_t, [u32; 2]) -> [int32x4_t; 2],
+    ) -> [int16x8_t; 15] {
         const ROUND0: i32 = INTER_ROUND0 as i32;
-        let step = |shear: i32| (shear << (23 - WARPEDDIFF_PREC_BITS)) as u32;
-        let columns: [uint8x16_t; 4] = COLUMN_PAIRS.map(|lanes| u8x16::load_array(t, lanes).into());
-        let (sign, bias) = (vdupq_n_u8(0x80), vdupq_n_s32(128 * 128));
+        let sign = vdupq_n_u8(0x80);
         let (column_step, row_step) = (step(alpha), step(beta));
         let mut row_key =
             core::hint::black_box(key(sx4.wrapping_sub(7 * beta).wrapping_sub(4 * alpha)));
-        let horizontal: [int16x8_t; 15] = core::array::from_fn(|row| {
+        core::array::from_fn(|row| {
             let first = row_key;
             row_key = row_key.wrapping_add(row_step);
-            let filter = |column: u32| {
-                let key = first.wrapping_add(column.wrapping_mul(column_step));
-                vcreate_s8(tap(&EVEN_ODD, key) as u64)
-            };
-            let taps: [int8x16_t; 4] = if alpha == 0 {
-                [vcombine_s8(filter(0), filter(0)); 4]
-            } else {
-                core::array::from_fn(|pair| {
-                    let column = 2 * pair as u32;
-                    vcombine_s8(filter(column), filter(column + 1))
-                })
-            };
             let source: uint8x16_t = window
                 .rows
                 .get(window.column + row * window.stride..)
@@ -666,15 +721,76 @@ mod neon {
                     u8x16::load_array_ref(t, bytes).into()
                 });
             let source = vreinterpretq_s8_u8(veorq_u8(source, sign));
+            let [low, high] = row_sums(source, [first, column_step]);
+            vcombine_s16(vqrshrn_n_s32::<ROUND0>(low), vqrshrn_n_s32::<ROUND0>(high))
+        })
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn mla_rows(t: Neon, window: &Window<'_>, alpha: i32, beta: i32, sx4: i32) -> [int16x8_t; 15] {
+        let columns: [uint8x16_t; 4] = COLUMN_PAIRS.map(|lanes| u8x16::load_array(t, lanes).into());
+        let bias = vdupq_n_s32(128 * 128);
+        horizontal(t, window, [alpha, beta], sx4, |source, keys| {
+            let filter = |column| filter(&EVEN_ODD, keys, column);
+            let taps: [int8x16_t; 4] = if alpha == 0 {
+                [vcombine_s8(filter(0), filter(0)); 4]
+            } else {
+                core::array::from_fn(|pair| {
+                    let column = 2 * pair as u32;
+                    vcombine_s8(filter(column), filter(column + 1))
+                })
+            };
             let pairs: [int16x8_t; 4] = core::array::from_fn(|pair| {
                 let bytes = vqtbl1q_s8(source, columns[pair]);
                 let low = vmull_s8(vget_low_s8(bytes), vget_low_s8(taps[pair]));
                 vpaddq_s16(low, vmull_high_s8(bytes, taps[pair]))
             });
-            let low = vpadalq_s16(bias, vpaddq_s16(pairs[0], pairs[1]));
-            let high = vpadalq_s16(bias, vpaddq_s16(pairs[2], pairs[3]));
-            vcombine_s16(vqrshrn_n_s32::<ROUND0>(low), vqrshrn_n_s32::<ROUND0>(high))
-        });
+            [
+                vpadalq_s16(bias, vpaddq_s16(pairs[0], pairs[1])),
+                vpadalq_s16(bias, vpaddq_s16(pairs[2], pairs[3])),
+            ]
+        })
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,dotprod")]
+    fn sdot_rows(t: Neon, window: &Window<'_>, alpha: i32, beta: i32, sx4: i32) -> [int16x8_t; 15] {
+        let windows: [uint8x16_t; 3] = WINDOWS.map(|lanes| u8x16::load_array(t, lanes).into());
+        let bias = vdupq_n_s32(128 * 128);
+        horizontal(t, window, [alpha, beta], sx4, |source, keys| {
+            let filter = |column| filter(&NATURAL, keys, column);
+            let words = vreinterpretq_s32_s8;
+            let taps: [[int8x16_t; 2]; 2] = if alpha == 0 {
+                let taps = words(vcombine_s8(filter(0), filter(0)));
+                [[vdupq_laneq_s32::<0>(taps), vdupq_laneq_s32::<1>(taps)]
+                    .map(|taps| vreinterpretq_s8_s32(taps)); 2]
+            } else {
+                [0, 4].map(|first| {
+                    let (near, far) = (
+                        words(vcombine_s8(filter(first), filter(first + 1))),
+                        words(vcombine_s8(filter(first + 2), filter(first + 3))),
+                    );
+                    [vuzp1q_s32(near, far), vuzp2q_s32(near, far)]
+                        .map(|taps| vreinterpretq_s8_s32(taps))
+                })
+            };
+            let bytes = windows.map(|lanes| vqtbl1q_s8(source, lanes));
+            [0, 1].map(|half| {
+                let sum = vdotq_s32(bias, bytes[half], taps[half][0]);
+                vdotq_s32(sum, bytes[half + 1], taps[half][1])
+            })
+        })
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn vertical(
+        t: Neon,
+        horizontal: [int16x8_t; 15],
+        [_, _, gamma, delta]: [i32; 4],
+        sy4: i32,
+    ) -> [[int32x4_t; 2]; 8] {
         let rows: [[int16x8_t; 2]; 14] = core::array::from_fn(|row| {
             let (a, b) = (horizontal[row], horizontal[row + 1]);
             [vzip1q_s16(a, b), vzip2q_s16(a, b)]

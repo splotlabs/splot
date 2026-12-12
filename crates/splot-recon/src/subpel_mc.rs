@@ -42,6 +42,8 @@ use block::Sink;
 #[cfg(test)]
 pub(crate) use cell::subpel_compound_cells;
 pub use cell::{CompoundCells, subpel_compound_cells_with};
+#[cfg(target_arch = "aarch64")]
+pub(crate) use eight_bit::neon::dot;
 use filters::{NUM_FILTER_TYPES, NUM_PHASES, NUM_TAPS, SUBPEL_FILTERS};
 pub use fullpel_u8::{UnscaledPut, subpel_compound_block_with, subpel_put_block_with};
 #[cfg(test)]
