@@ -230,6 +230,7 @@ impl RetainedDecode {
             }
         }
         self.frames.count = 0;
+        self.frames.retained_bytes = 0;
         self.frames.reserved = None;
     }
 }
@@ -246,6 +247,7 @@ pub(crate) struct FrameEntry {
 pub(crate) struct FrameStore {
     pub(super) entries: Vec<FrameEntry>,
     count: usize,
+    pub(super) retained_bytes: u64,
     reserved: Option<usize>,
     pub(super) detach_held: bool,
 }
@@ -264,6 +266,7 @@ impl FrameStore {
                 })
                 .collect(),
             count: 0,
+            retained_bytes: 0,
             reserved: None,
             detach_held: false,
         }
@@ -287,20 +290,15 @@ impl FrameStore {
     pub(crate) fn len(&self) -> usize {
         self.count
     }
-    pub(super) fn has_space(&mut self) -> bool {
-        self.reserved.is_some() || self.entries.iter_mut().any(FrameEntry::available)
+    pub(super) fn try_reserve(&mut self) -> Option<usize> {
+        if self.reserved.is_none() {
+            self.reserved = self.entries.iter_mut().position(FrameEntry::available);
+        }
+        self.reserved
     }
     pub(super) fn reserve(&mut self) -> Result<usize> {
-        if let Some(index) = self.reserved {
-            return Ok(index);
-        }
-        let index = self
-            .entries
-            .iter_mut()
-            .position(FrameEntry::available)
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        self.reserved = Some(index);
-        Ok(index)
+        self.try_reserve()
+            .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into())
     }
     pub(super) fn take_retired(&mut self) -> Result<Option<super::inflight::PipelineFrameSlot>> {
         let index = self.reserve()?;
@@ -379,6 +377,7 @@ impl From<Vec<Option<PipelineFrame>>> for FrameStore {
                     retired: None,
                 })
                 .collect(),
+            retained_bytes: 0,
             reserved: None,
             detach_held: false,
         }
