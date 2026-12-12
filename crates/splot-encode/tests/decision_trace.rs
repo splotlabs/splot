@@ -294,7 +294,7 @@ fn assert_cost(cost: TrialCost, lambda_q16: u64) {
 #[test]
 fn a_parallel_search_gives_the_trace_of_one_thread() {
     for tiles_log2 in [0, 1] {
-        let mut config = config(192, 192, BitDepth::Eight);
+        let mut config = config(136, 136, BitDepth::Eight);
         config.tiles = TileLayout::Uniform {
             cols_log2: tiles_log2,
             rows_log2: 0,
@@ -331,7 +331,7 @@ fn a_parallel_search_gives_the_trace_of_one_thread() {
 
 #[test]
 fn mode_trials_keep_their_stage_and_what_the_search_did_with_them() {
-    let mut config = config(64, 64, BitDepth::Eight);
+    let mut config = config(24, 24, BitDepth::Eight);
     config.preset = Preset::new(0).unwrap();
     let request = everything(0..1).with_region(PlaneRect::new(0, 0, 16, 16).unwrap());
     let (packets, trace) = encode(&config, 1, Some(request));

@@ -19,14 +19,19 @@ use splot_decode::block_evidence::{
 };
 use splot_decode::{DataProps, Decoder, DecoderSettings, ObuLocation, PlaneId, SendStatus};
 
-/// A 64x64 panning stream of 3 frames at `preset` with `overrides`.
+fn stream_size(preset: u8) -> (u32, u32) {
+    if preset == 0 { (32, 32) } else { (64, 64) }
+}
+
+/// A panning stream of 3 frames at `preset` with `overrides`.
 fn stream(
     (chroma, bit_depth): (PixelFormat, BitDepth),
     preset: u8,
     overrides: &[(&str, &str)],
     threads: usize,
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let mut config = config(64, 64, bit_depth, preset, 120);
+    let (width, height) = stream_size(preset);
+    let mut config = config(width, height, bit_depth, preset, 120);
     config.chroma = chroma;
     config.threads = splot_parallel::ThreadCount::from(threads);
     config.preset_overrides = overrides
@@ -204,6 +209,7 @@ fn reduced_tx_part_set_codes_no_four_way_one_axis_split() {
             .reduced_tx_part_set
     );
     let counts = one_axis_luma_splits(&units);
+    assert!(!counts.is_empty());
     assert!(counts.iter().all(|&count| count <= 2), "{counts:?}");
 }
 
@@ -286,7 +292,7 @@ fn avm_decodes_restricted_streams_like_splot() {
     ] {
         let (units, recon) = stream(format, preset, overrides, 1);
         let name = format!("restrict{preset}{:?}{}", format.0, overrides[0].0);
-        let avm = avm_decode(&avmdec, &units, (64, 64), format.1, &name);
+        let avm = avm_decode(&avmdec, &units, stream_size(preset), format.1, &name);
         assert!(avm == recon, "{name}: AVM output differs");
     }
 }

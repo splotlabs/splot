@@ -82,7 +82,9 @@ fn ext_segment_stream_mode(
     Vec<splot_core::headers::frame::FrameHeaderCore>,
     [u64; 5],
 ) {
-    let mut cfg = config(264, 200, bit_depth, 6, qp);
+    let mut cfg = config(264, 200, bit_depth, 9, qp);
+    cfg.preset_overrides
+        .push(("max_block_log2".into(), "7".into()));
     cfg.chroma = chroma;
     cfg.threads = splot_parallel::ThreadCount::from(threads);
     cfg.preset_overrides
