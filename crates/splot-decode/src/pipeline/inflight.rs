@@ -495,7 +495,7 @@ impl InflightRing {
             .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
     }
 
-    pub(crate) fn keep_frame_planes(&mut self, mut slot: PipelineFrameSlot) -> PipelineFrameSlot {
+    pub(crate) fn keep_frame_planes(&self, mut slot: PipelineFrameSlot) -> PipelineFrameSlot {
         let pool = Some(self.buffers.planes());
         match &mut slot {
             PipelineFrameSlot::Eight(slot) => {
