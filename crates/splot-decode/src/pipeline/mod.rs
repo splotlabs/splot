@@ -888,7 +888,6 @@ fn commit_coded_frame(
     reclaim_unowned_frames(frames, xlayers, emission_queue, ring)
 }
 
-#[expect(clippy::too_many_arguments)]
 fn observe_global_and_cmvs(
     xlayers: &mut XLayerTable,
     prefix_obus: &[ObuEnvelope<'_>],
