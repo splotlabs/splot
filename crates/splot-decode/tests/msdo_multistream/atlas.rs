@@ -49,7 +49,7 @@ fn atlas_snapshots_follow_the_key_activation_and_keep_the_native_samples() {
             )
             .unwrap();
             let report = context(threads, 3)
-                .decode_hash_report_reader(ChunkedReader::new(source, 7), DecodeOptions::DEFAULT)
+                .decode_hash_report_reader(ChunkedReader::new(source, &[7]), DecodeOptions::DEFAULT)
                 .unwrap();
             let (native, layers) = raw_all_and_by_xlayer(&pics);
             for (xlayer, expected) in per_stream {
@@ -572,7 +572,7 @@ fn sequence_header_binds_its_lcr_before_a_later_local_record() {
         }
         let pictures = stream_decode(&bytes, &DecoderSettings::default()).unwrap();
         let report = context(2, 2)
-            .decode_hash_report_reader(ChunkedReader::new(&bytes, 3), DecodeOptions::DEFAULT)
+            .decode_hash_report_reader(ChunkedReader::new(&bytes, &[3]), DecodeOptions::DEFAULT)
             .unwrap();
         assert_eq!(
             sha256_hex(&raw_all_and_by_xlayer(&pictures).0),
@@ -640,7 +640,7 @@ fn local_record_with_id_zero_fails_at_its_obu() {
     for error in [
         stream_decode(&bytes, &DecoderSettings::default()).unwrap_err(),
         context(2, 2)
-            .decode_hash_report_reader(ChunkedReader::new(&bytes, 3), DecodeOptions::DEFAULT)
+            .decode_hash_report_reader(ChunkedReader::new(&bytes, &[3]), DecodeOptions::DEFAULT)
             .unwrap_err(),
     ] {
         let DecodeError::MalformedSource { issue } = error else {

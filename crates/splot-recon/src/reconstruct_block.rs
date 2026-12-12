@@ -14,28 +14,6 @@ use crate::secondary_transform::{
 };
 use crate::{ReconSample, Result};
 
-#[cfg(test)]
-pub(crate) fn reconstruct_transform_block_residual<T: ReconSample>(
-    prediction: &[T],
-    quant: &[i32],
-    dequant_params: &DequantBlockParams,
-    transform: &InverseTransform2dOuter,
-    dequant_scratch: &mut [i32],
-    residual_scratch: &mut [i32],
-    out: &mut [T],
-) -> Result<()> {
-    reconstruct_transform_block_residual_with(
-        crate::test_backend(),
-        prediction,
-        quant,
-        dequant_params,
-        transform,
-        dequant_scratch,
-        residual_scratch,
-        out,
-    )
-}
-
 /// Reconstructs one transform block from its decoded quantized coefficients using `backend`.
 #[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
@@ -160,6 +138,7 @@ mod tests {
 
     #[test]
     fn reconstruct_zero_dc_prefix_secondary_and_backend_parity() {
+        let backend = crate::test_backend();
         for (log2, n_adj, n_out) in [(2u32, 16usize, 16usize), (6, 1024, 4096)] {
             let tx = InverseTransform2dOuter::resolve(
                 0,
@@ -175,7 +154,8 @@ mod tests {
             let pred: Vec<u8> = (0..n_out).map(|i| 100 + (i as u8 % 11)).collect();
             let (mut dq, mut res, mut out) =
                 (vec![0i32; n_adj], vec![0i32; n_out], vec![0u8; n_out]);
-            reconstruct_transform_block_residual(
+            reconstruct_transform_block_residual_with(
+                backend,
                 &pred,
                 &vec![0; n_adj],
                 &p,
@@ -189,7 +169,8 @@ mod tests {
             for dc in [200i32, -200] {
                 let mut q = vec![0i32; n_adj];
                 q[0] = dc;
-                reconstruct_transform_block_residual(
+                reconstruct_transform_block_residual_with(
+                    backend,
                     &vec![128u8; n_out],
                     &q,
                     &p,
@@ -209,7 +190,8 @@ mod tests {
         let tx2 =
             InverseTransform2dOuter::resolve(0, 2, 2, false, false, BitDepth::Eight, None).unwrap();
         assert!(matches!(
-            reconstruct_transform_block_residual(
+            reconstruct_transform_block_residual_with(
+                backend,
                 &[50u8; 16],
                 &[0; 16],
                 &dq_params(4, 4, 100, BitDepth::Eight),
@@ -259,12 +241,13 @@ mod tests {
                         vec![0u16; samples],
                         vec![0u16; samples],
                     );
-                    reconstruct_transform_block_residual(
-                        &pred, &dense, &p, &tx, &mut dq, &mut res, &mut want,
+                    reconstruct_transform_block_residual_with(
+                        backend, &pred, &dense, &p, &tx, &mut dq, &mut res, &mut want,
                     )
                     .unwrap();
                     dq.fill(i32::MIN);
-                    reconstruct_transform_block_residual(
+                    reconstruct_transform_block_residual_with(
+                        backend,
                         &pred,
                         &dense[..=last],
                         &p,
@@ -304,7 +287,7 @@ mod tests {
                     }
                     let (mut fast, mut slow) = (vec![7; w * h], vec![0; w * h]);
                     let len = dequantize_with_secondary_and_backend(
-                        crate::test_backend(),
+                        backend,
                         crate::KernelSelection::default(),
                         &p,
                         &quant,
@@ -315,7 +298,7 @@ mod tests {
                     let coded =
                         crate::dequant_process::dequantize_block(&p, &quant, &mut slow).unwrap();
                     let slen = crate::secondary_transform::secondary_inverse_transform_prefix_with(
-                        crate::test_backend(),
+                        backend,
                         crate::KernelSelection::default(),
                         &mut slow,
                         coded,
@@ -357,7 +340,7 @@ mod tests {
             vec![0u8; 64],
         );
         reconstruct_transform_block_residual_with_secondary_and_backend(
-            crate::test_backend(),
+            backend,
             crate::KernelSelection::default(),
             &pred,
             &quant,
@@ -393,7 +376,7 @@ mod tests {
             ..p
         };
         let la = dequantize_with_secondary_and_backend(
-            crate::test_backend(),
+            backend,
             crate::KernelSelection::default(),
             &qp,
             &quant,

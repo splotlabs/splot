@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Streaming `Decoder` tests: the pictures must match the batch raw output,
+//! Streaming `Decoder` tests compare pictures with the raw batch output.
 
 #![expect(clippy::unwrap_used, clippy::panic)]
 
+mod common;
+
+use common::{ChunkedReader, pictures_to_raw};
 use std::sync::{Arc, Mutex};
 
 use splot_core::annexb::parse_annex_b_obus;
@@ -156,31 +159,6 @@ fn decode(
     decoder.drain();
     pictures.extend(core::iter::from_fn(|| decoder.get_picture().unwrap()));
     pictures
-}
-
-fn raw(picture: &Picture, out: &mut Vec<u8>) {
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        match picture.plane(plane) {
-            Some(PictureSamples::Eight(plane)) => {
-                plane
-                    .visible_rows()
-                    .for_each(|row| out.extend_from_slice(row));
-            }
-            Some(PictureSamples::Ten(plane)) => plane
-                .visible_rows()
-                .flatten()
-                .for_each(|sample| out.extend_from_slice(&sample.to_le_bytes())),
-            None => {}
-        }
-    }
-}
-
-fn raw_of(pictures: &[Picture]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for picture in pictures {
-        raw(picture, &mut out);
-    }
-    out
 }
 
 fn batch_raw(bytes: &[u8]) -> Vec<u8> {
@@ -340,7 +318,7 @@ fn coded_frame_observer_reports_hidden_frames_and_tile_group_continuations() {
             .collect::<Vec<_>>()
     };
     assert_eq!(pictures.len(), 2);
-    assert!(raw_of(&pictures) == batch_raw(BRIDGE));
+    assert!(pictures_to_raw(&pictures) == batch_raw(BRIDGE));
     let actual = core::mem::take(&mut *events.lock().unwrap());
     let frames = actual
         .iter()
@@ -374,7 +352,7 @@ fn coded_frame_observer_reports_hidden_frames_and_tile_group_continuations() {
     });
     let actual = core::mem::take(&mut *events.lock().unwrap());
     assert_eq!(pictures.len(), 3);
-    assert!(raw_of(&pictures) == batch_raw(fixture));
+    assert!(pictures_to_raw(&pictures) == batch_raw(fixture));
     assert_eq!(actual.len(), 6);
     for (index, (pair, picture)) in actual.chunks_exact(2).zip(pictures.iter()).enumerate() {
         let provenance = picture.provenance();
@@ -574,7 +552,7 @@ fn pictures_match_the_batch_raw_output_at_every_width_and_depth() {
             let pictures = decode(&mut decoder(threads, frame_delay), &units, |_| {
                 DataProps::default()
             });
-            let actual = raw_of(&pictures);
+            let actual = pictures_to_raw(&pictures);
             assert!(
                 actual == expected,
                 "{threads} threads at depth {frame_delay} diverged from the batch output"
@@ -607,7 +585,7 @@ fn skipped_film_grain_is_left_out_and_applied_on_request() {
                 .iter()
                 .all(|p| p.film_grain_state() == splot_decode::FilmGrainState::Pending)
         );
-        assert!(raw_of(&pictures) == clean);
+        assert!(pictures_to_raw(&pictures) == clean);
         let (pictures, applied) = std::thread::spawn(move || {
             let applied = with_film_grain(&pictures);
             for (original, applied) in pictures.iter().zip(&applied) {
@@ -623,15 +601,18 @@ fn skipped_film_grain_is_left_out_and_applied_on_request() {
                 .iter()
                 .all(|p| p.film_grain_state() == splot_decode::FilmGrainState::Applied)
         );
-        assert!(raw_of(&applied) == grained);
-        assert!(raw_of(&pictures) == clean, "the grain changed its source");
+        assert!(pictures_to_raw(&applied) == grained);
+        assert!(
+            pictures_to_raw(&pictures) == clean,
+            "the grain changed its source"
+        );
         let reapplied = with_film_grain(&applied);
         assert!(
             reapplied
                 .iter()
                 .all(|p| p.film_grain_state() == splot_decode::FilmGrainState::Applied)
         );
-        assert!(raw_of(&reapplied) == grained);
+        assert!(pictures_to_raw(&reapplied) == grained);
     }
 }
 
@@ -684,7 +665,7 @@ fn held_pictures_neither_stall_the_decoder_nor_change_its_output() {
         .take(8 * sequence.len())
         .cloned()
         .collect();
-    let expected = raw_of(&decode(&mut decoder(1, 1), &units, |_| {
+    let expected = pictures_to_raw(&decode(&mut decoder(1, 1), &units, |_| {
         DataProps::default()
     }));
     for (threads, frame_delay) in [(1, 1), (4, 4)] {
@@ -703,7 +684,7 @@ fn held_pictures_neither_stall_the_decoder_nor_change_its_output() {
             assert_eq!(provenance.sequence_header.offset.get(), 3);
         }
         assert!(
-            raw_of(&held) == expected,
+            pictures_to_raw(&held) == expected,
             "held pictures changed the output"
         );
     }
@@ -814,7 +795,7 @@ fn wait_picture_gives_the_pictures_of_the_units_sent_without_more_input() {
         let (_, serial) = decode_waiting(&mut decoder(1, 1), &units);
         for (threads, frame_delay) in [(2, 2), (4, 1), (4, 4), (8, 8)] {
             let (pictures, counts) = decode_waiting(&mut decoder(threads, frame_delay), &units);
-            assert_eq!(raw_of(&with_film_grain(&pictures)), expected);
+            assert_eq!(pictures_to_raw(&with_film_grain(&pictures)), expected);
             assert_eq!(
                 counts, serial,
                 "threads={threads} frame_delay={frame_delay}"
@@ -838,7 +819,7 @@ fn flush_starts_a_new_session_mid_stream_and_after_an_error() {
         decoder.flush();
         assert!(decoder.wait_picture().unwrap().is_none());
         assert_eq!(
-            raw_of(&decode(&mut decoder, &units, |_| DataProps::default())),
+            pictures_to_raw(&decode(&mut decoder, &units, |_| DataProps::default())),
             expected
         );
         decoder.flush();
@@ -846,7 +827,7 @@ fn flush_starts_a_new_session_mid_stream_and_after_an_error() {
         assert!(decoder.wait_picture().is_err());
         decoder.flush();
         assert_eq!(
-            raw_of(&decode(&mut decoder, &units, |_| DataProps::default())),
+            pictures_to_raw(&decode(&mut decoder, &units, |_| DataProps::default())),
             expected
         );
     }
@@ -920,36 +901,13 @@ fn decoder_validates_simd_policy_once_and_retains_it_across_flush() {
     #[cfg(target_arch = "aarch64")]
     assert_eq!(initial, SelectedBackend::Neon);
     let first = decode(&mut decoder, &expected_units, |_| DataProps::default());
-    assert_eq!(raw_of(&with_film_grain(&first)), expected);
+    assert_eq!(pictures_to_raw(&with_film_grain(&first)), expected);
     assert_eq!(decoder.selected_backend(), initial);
     decoder.flush();
     assert_eq!(decoder.selected_backend(), initial);
     let second = decode(&mut decoder, &expected_units, |_| DataProps::default());
-    assert_eq!(raw_of(&with_film_grain(&second)), expected);
+    assert_eq!(pictures_to_raw(&with_film_grain(&second)), expected);
     assert_eq!(decoder.selected_backend(), initial);
-}
-
-struct ChunkedSliceReader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-    pattern: &'a [usize],
-    step: usize,
-}
-
-impl std::io::Read for ChunkedSliceReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.offset >= self.bytes.len() || buf.is_empty() {
-            return Ok(0);
-        }
-        let max_chunk = self.pattern[self.step % self.pattern.len()];
-        self.step += 1;
-        let count = (self.bytes.len() - self.offset)
-            .min(buf.len())
-            .min(max_chunk);
-        buf[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
-        self.offset += count;
-        Ok(count)
-    }
 }
 
 #[test]
@@ -998,7 +956,6 @@ fn bru_inactive_and_refresh_vectors_match_batch_and_chunked_streaming() {
         ),
     ];
     for (name, bytes, expected_frames, inactive_pair) in bru_fixtures {
-        let units = units(bytes);
         let expected = batch_raw(bytes);
         let frame_bytes = expected.len() / expected_frames;
         assert_eq!(frame_bytes * expected_frames, expected.len(), "{name}");
@@ -1018,44 +975,7 @@ fn bru_inactive_and_refresh_vectors_match_batch_and_chunked_streaming() {
                 );
             }
         }
-        for threads in [1, 3, 12] {
-            let context =
-                DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(threads))).unwrap();
-            let mut batch_out = Vec::new();
-            context
-                .decode_raw_bytes(bytes, DecodeOptions::default(), &mut batch_out)
-                .unwrap();
-            assert_eq!(batch_out, expected, "{name} batch at {threads} threads");
-            let mut chunked_out = Vec::new();
-            let reader = ChunkedSliceReader {
-                bytes,
-                offset: 0,
-                pattern: &[1, 3, 7, 13, 2],
-                step: 0,
-            };
-            context
-                .decode_raw_reader(reader, DecodeOptions::default(), &mut chunked_out)
-                .unwrap();
-            assert_eq!(chunked_out, expected, "{name} chunked at {threads} threads");
-            let mut dec = decoder(threads, threads.min(4));
-            let pics = decode(&mut dec, &units, |_| DataProps::default());
-            assert_eq!(pics.len(), expected_frames, "{name}");
-            assert_eq!(
-                raw_of(&pics),
-                expected,
-                "{name} stream at {threads} threads"
-            );
-            dec.flush();
-            dec.drain();
-            assert!(dec.get_picture().unwrap().is_none());
-            dec.flush();
-            let pics_again = decode(&mut dec, &units, |_| DataProps::default());
-            assert_eq!(
-                raw_of(&pics_again),
-                expected,
-                "{name} repeated flush/drain at {threads} threads"
-            );
-        }
+        assert_bru_batch_chunked_streaming(name, bytes, &expected, expected_frames, "BRU");
     }
 }
 
@@ -1093,23 +1013,23 @@ fn bru_inactive_film_grain_does_not_mutate_reference_or_double_apply() {
         )
         .unwrap();
         let clean_pics = decode(&mut clean_dec, &units, |_| DataProps::default());
-        assert_eq!(raw_of(&clean_pics), skipped);
+        assert_eq!(pictures_to_raw(&clean_pics), skipped);
         assert!(clean_pics.iter().all(Picture::has_film_grain));
         let applied_pics = with_film_grain(&clean_pics);
-        assert_eq!(raw_of(&applied_pics), grained_expected);
+        assert_eq!(pictures_to_raw(&applied_pics), grained_expected);
         assert_eq!(
-            raw_of(&clean_pics),
+            pictures_to_raw(&clean_pics),
             skipped,
             "applying grain to emitted bru_inactive picture mutated its source samples"
         );
         assert_eq!(
-            raw_of(&with_film_grain(&applied_pics)),
+            pictures_to_raw(&with_film_grain(&applied_pics)),
             grained_expected,
             "re-applying grain double-applied grain"
         );
         let mut grained_dec = decoder(threads, threads.min(4));
         let grained_pics = decode(&mut grained_dec, &units, |_| DataProps::default());
-        assert_eq!(raw_of(&grained_pics), grained_expected);
+        assert_eq!(pictures_to_raw(&grained_pics), grained_expected);
     }
 }
 
@@ -1138,48 +1058,46 @@ fn stream_decode_until_error(decoder: &mut Decoder, units: &[Vec<u8>]) -> bool {
     }
 }
 
-fn assert_bru_batch_chunked_streaming(fixtures: &[(&str, &[u8])], kind: &str) {
-    for &(name, bytes) in fixtures {
-        let stream_units = units(bytes);
-        let expected = batch_raw(bytes);
-        for threads in [1, 3, 12] {
-            let context =
-                DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(threads))).unwrap();
-            let mut batch_out = Vec::new();
-            context
-                .decode_raw_bytes(bytes, DecodeOptions::default(), &mut batch_out)
-                .unwrap();
-            assert_eq!(batch_out, expected, "{name} batch at {threads} threads");
-            let mut chunked_out = Vec::new();
-            let reader = ChunkedSliceReader {
-                bytes,
-                offset: 0,
-                pattern: &[1, 3, 7, 13, 2],
-                step: 0,
-            };
-            context
-                .decode_raw_reader(reader, DecodeOptions::default(), &mut chunked_out)
-                .unwrap();
-            assert_eq!(chunked_out, expected, "{name} chunked at {threads} threads");
-            let mut dec = decoder(threads, threads.min(4));
-            let pics = decode(&mut dec, &stream_units, |_| DataProps::default());
-            assert_eq!(pics.len(), 6, "{name}");
-            assert_eq!(
-                raw_of(&pics),
-                expected,
-                "{name} stream at {threads} threads"
-            );
-            dec.flush();
-            dec.drain();
-            assert!(dec.get_picture().unwrap().is_none());
-            dec.flush();
-            let pics_again = decode(&mut dec, &stream_units, |_| DataProps::default());
-            assert_eq!(
-                raw_of(&pics_again),
-                expected,
-                "{name} ({kind}) repeated flush/drain at {threads} threads"
-            );
-        }
+fn assert_bru_batch_chunked_streaming(
+    name: &str,
+    bytes: &[u8],
+    expected: &[u8],
+    expected_frames: usize,
+    kind: &str,
+) {
+    let stream_units = units(bytes);
+    for threads in [1, 3, 12] {
+        let context =
+            DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(threads))).unwrap();
+        let mut batch_out = Vec::new();
+        context
+            .decode_raw_bytes(bytes, DecodeOptions::default(), &mut batch_out)
+            .unwrap();
+        assert_eq!(batch_out, expected, "{name} batch at {threads} threads");
+        let mut chunked_out = Vec::new();
+        let reader = ChunkedReader::new(bytes, &[1, 3, 7, 13, 2]);
+        context
+            .decode_raw_reader(reader, DecodeOptions::default(), &mut chunked_out)
+            .unwrap();
+        assert_eq!(chunked_out, expected, "{name} chunked at {threads} threads");
+        let mut dec = decoder(threads, threads.min(4));
+        let pics = decode(&mut dec, &stream_units, |_| DataProps::default());
+        assert_eq!(pics.len(), expected_frames, "{name}");
+        assert_eq!(
+            pictures_to_raw(&pics),
+            expected,
+            "{name} stream at {threads} threads"
+        );
+        dec.flush();
+        dec.drain();
+        assert!(dec.get_picture().unwrap().is_none());
+        dec.flush();
+        let pics_again = decode(&mut dec, &stream_units, |_| DataProps::default());
+        assert_eq!(
+            pictures_to_raw(&pics_again),
+            expected,
+            "{name} ({kind}) repeated flush/drain at {threads} threads"
+        );
     }
 }
 
@@ -1201,7 +1119,7 @@ fn assert_bru_flush_recovery(cases: &[(&str, &[u8])], kind: &str) {
             let intact_units = units(bytes);
             let recovered = decode(&mut dec, &intact_units, |_| DataProps::default());
             assert_eq!(
-                raw_of(&recovered),
+                pictures_to_raw(&recovered),
                 batch_raw(bytes),
                 "{name}: decoder must recover cleanly after flush at {threads} threads"
             );
@@ -1230,7 +1148,9 @@ fn bru_lr_vectors_match_batch_and_chunked_streaming_and_recover_on_flush() {
         batch_raw(BRU_LR_MULTITILE_ISOLATED_8BIT),
         "multitile cross-tile and isolated BRU+LR streams must produce distinct pixels"
     );
-    assert_bru_batch_chunked_streaming(&bru_lr_fixtures, "BRU+LR");
+    for (name, bytes) in bru_lr_fixtures {
+        assert_bru_batch_chunked_streaming(name, bytes, &batch_raw(bytes), 6, "BRU+LR");
+    }
     assert_bru_flush_recovery(
         &[
             ("pcwiener-truncated", BRU_LR_PCWIENER_8BIT),
@@ -1251,7 +1171,9 @@ fn bru_gdf_vectors_match_batch_and_chunked_streaming_and_recover_on_flush() {
         ("syn-bru-gdf-lr-8bit", BRU_GDF_LR_8BIT),
         ("syn-bru-gdf-multitile-8bit", BRU_GDF_MULTITILE_8BIT),
     ];
-    assert_bru_batch_chunked_streaming(&bru_gdf_fixtures, "BRU+GDF");
+    for (name, bytes) in bru_gdf_fixtures {
+        assert_bru_batch_chunked_streaming(name, bytes, &batch_raw(bytes), 6, "BRU+GDF");
+    }
     assert_bru_flush_recovery(
         &[
             ("gdf-block-8bit-truncated", BRU_GDF_BLOCK_8BIT),
@@ -1274,7 +1196,9 @@ fn bru_local_intrabc_vectors_match_batch_and_chunked_streaming_and_recover_on_fl
         ("syn-bru-local-intrabc-lr-8bit", BRU_LOCAL_INTRABC_LR_8BIT),
         ("syn-bru-local-intrabc-gdf-8bit", BRU_LOCAL_INTRABC_GDF_8BIT),
     ];
-    assert_bru_batch_chunked_streaming(&bru_intrabc_fixtures, "BRU+local-IntraBC");
+    for (name, bytes) in bru_intrabc_fixtures {
+        assert_bru_batch_chunked_streaming(name, bytes, &batch_raw(bytes), 6, "BRU+local-IntraBC");
+    }
     assert_bru_flush_recovery(
         &[
             ("local-intrabc-8bit-truncated", BRU_LOCAL_INTRABC_8BIT),

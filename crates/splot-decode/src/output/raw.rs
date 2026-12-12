@@ -9,10 +9,10 @@ use std::io::Write;
 
 use splot_recon::{DecodedFrame, DecodedFrameHashInput, ReconSample};
 
-use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
 use crate::output::film_grain::GrainPlanes;
+use crate::{DecodeOptions, PictureFrame};
 
 pub(crate) fn write_raw_stream_from_plan(
     source: &mut dyn UnitSource,
@@ -27,20 +27,20 @@ pub(crate) fn write_raw_stream_from_plan(
         options,
         session,
         |_| Ok(()),
-        |output| {
+        |output, pool| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
             let frame = output.ready_frame()?;
-            spare.write_display(
-                session,
+            match spare.display(
+                session.backend().backend(),
                 &frame,
                 output.output_grain(options),
-                &mut *writer,
-                |writer, display| write_raw_frame(display, writer),
-                |writer, display| write_raw_frame(display, writer),
-            )
+                pool,
+            )? {
+                PictureFrame::Eight(display) => write_raw_frame(display, writer),
+                PictureFrame::Ten(display) => write_raw_frame(display, writer),
+            }
         },
-    )?;
-    Ok(())
+    )
 }
 
 pub(crate) fn discard_raw_stream_from_plan(
@@ -54,19 +54,18 @@ pub(crate) fn discard_raw_stream_from_plan(
         options,
         session,
         |_| Ok(()),
-        |output| {
-            let grain = output.output_grain(options);
-            spare.write_display(
-                session,
-                &output.ready_frame()?,
-                grain,
-                &mut (),
-                |(), _| Ok(()),
-                |(), _| Ok(()),
-            )
+        |output, pool| {
+            if let Some(grain) = output.output_grain(options) {
+                spare.display(
+                    session.backend().backend(),
+                    &output.ready_frame()?,
+                    Some(grain),
+                    pool,
+                )?;
+            }
+            Ok(())
         },
-    )?;
-    Ok(())
+    )
 }
 
 fn write_raw_frame<T: ReconSample>(

@@ -101,27 +101,25 @@ pub(crate) struct CrateManifestInfo {
     pub direct_deps: Vec<String>,
 }
 
-pub(crate) struct SourceLine {
-    pub path: String,
+pub(crate) struct SourceLine<'a> {
+    pub path: &'a str,
     pub line_no: usize,
-    pub text: String,
+    pub text: &'a str,
     pub in_test: bool,
 }
 
-pub(crate) fn evaluate_concurrency_policy(
-    crates: &[CrateManifestInfo],
-    sources: &[SourceLine],
-) -> Vec<String> {
+fn check_dependencies(crates: &[CrateManifestInfo]) -> Vec<String> {
     let mut violations: Vec<String> = Vec::new();
     for krate in crates {
         for dep in &krate.direct_deps {
-            if is_banned_runtime_crate(dep) {
+            let banned = is_banned_runtime_crate(dep);
+            if banned {
                 violations.push(format!(
                     "{}: must not depend on banned runtime crate `{dep}`",
                     krate.name
                 ));
             }
-            if krate.name == CORE_CRATE && (dep == PARALLEL_CRATE || is_banned_runtime_crate(dep)) {
+            if krate.name == CORE_CRATE && (dep == PARALLEL_CRATE || banned) {
                 violations.push(format!(
                     "{}: must remain runtime-free but depends on `{dep}`",
                     krate.name
@@ -135,69 +133,88 @@ pub(crate) fn evaluate_concurrency_policy(
             }
         }
     }
+    violations
+}
+
+fn check_source(sources: &[SourceLine]) -> Vec<String> {
+    let mut violations = Vec::new();
     for line in sources {
-        let where_at = format!("{}:{}", line.path, line.line_no);
+        let path = line.path;
+        let number = line.line_no;
         if let Some(needle) = STD_MPSC_NEEDLES.iter().find(|n| line.text.contains(**n)) {
             violations.push(format!(
-                "{where_at}: `std::sync::mpsc` (`{needle}`) is banned"
+                "{path}:{number}: `std::sync::mpsc` (`{needle}`) is banned"
             ));
         }
         if !line.in_test
             && !line.path.starts_with(PARALLEL_SRC_PREFIX)
-            && let Some(needle) = thread_spawn_needle(&line.text)
+            && let Some(needle) = thread_spawn_needle(line.text)
         {
             violations.push(format!(
-                "{where_at}: OS-thread spawning (`{needle}`) is banned outside `{PARALLEL_CRATE}` and tests"
+                "{path}:{number}: OS-thread spawning (`{needle}`) is banned outside `{PARALLEL_CRATE}` and tests"
             ));
         }
     }
-    violations.sort();
-    violations.dedup();
     violations
 }
 
 pub(crate) fn check_concurrency_policy(root: &Path) -> Result<()> {
-    let crates = collect_crate_manifest_info(root)?;
-    let sources = collect_source_lines(root)?;
-    let violations = evaluate_concurrency_policy(&crates, &sources);
-    crate::util::report_policy_violations("check-concurrency-policy", &violations)
+    let mut violations = check_dependencies(&collect_crate_manifest_info(root)?);
+    crate::util::visit_crate_sources(
+        root,
+        |_| true,
+        |path, text| {
+            violations.extend(check_source(&scan_source_lines(path, text)));
+        },
+    )?;
+    crate::util::report_policy_violations("check-concurrency-policy", violations)
 }
 
 pub(crate) fn collect_crate_manifest_info(root: &Path) -> Result<Vec<CrateManifestInfo>> {
-    let root_manifest = crate::read_manifest(&root.join("Cargo.toml"))?;
+    let root_manifest: toml::Table = crate::util::load_toml(&root.join("Cargo.toml"))?;
     let workspace_deps = crate::workspace_dep_names(&root_manifest);
+    let members = root_manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("members"))
+        .and_then(toml::Value::as_array)
+        .context("workspace manifest has no members array")?
+        .iter()
+        .map(|value| value.as_str().context("workspace member is not a string"))
+        .collect::<Result<Vec<_>>>()?;
     let mut crates = Vec::new();
-    for member in crate::workspace_members(root)? {
-        let manifest_path = root.join(&member).join("Cargo.toml");
-        let manifest = crate::read_manifest(&manifest_path)?;
+    for member in members {
+        let manifest_path = root.join(member).join("Cargo.toml");
+        let manifest: toml::Table = crate::util::load_toml(&manifest_path)?;
         let name = manifest
             .get("package")
             .and_then(|package| package.get("name"))
             .and_then(toml::Value::as_str)
             .map(str::to_owned)
             .with_context(|| format!("{} has no [package].name", manifest_path.display()))?;
-        let direct_deps = direct_dependency_names(
-            &manifest,
-            &workspace_deps,
-            &["dependencies", "dev-dependencies", "build-dependencies"],
-        );
+        let direct_deps = direct_dependency_names(&manifest, &workspace_deps);
         crates.push(CrateManifestInfo { name, direct_deps });
     }
     Ok(crates)
 }
 
-pub(crate) fn direct_dependency_names(
+fn direct_dependency_names(
     manifest: &toml::Table,
     workspace_deps: &HashMap<String, String>,
-    table_names: &[&str],
 ) -> Vec<String> {
     let mut names = Vec::new();
-    collect_dependency_names(manifest, workspace_deps, table_names, &mut names);
-    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
-        for target in targets.values() {
-            if let Some(table) = target.as_table() {
-                collect_dependency_names(table, workspace_deps, table_names, &mut names);
+    let mut collect = |parent: &toml::Table| {
+        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(table) = parent.get(section).and_then(toml::Value::as_table) {
+                for (key, value) in table {
+                    names.push(crate::resolved_dep_name(key, value, workspace_deps));
+                }
             }
+        }
+    };
+    collect(manifest);
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values().filter_map(toml::Value::as_table) {
+            collect(target);
         }
     }
     names.sort();
@@ -205,129 +222,44 @@ pub(crate) fn direct_dependency_names(
     names
 }
 
-fn collect_dependency_names(
-    parent: &toml::Table,
-    workspace_deps: &HashMap<String, String>,
-    table_names: &[&str],
-    names: &mut Vec<String>,
-) {
-    for table_name in table_names {
-        if let Some(table) = parent.get(*table_name).and_then(toml::Value::as_table) {
-            for (key, value) in table {
-                names.push(crate::resolved_dep_name(key, value, workspace_deps));
-            }
-        }
-    }
-}
-
-pub(crate) fn collect_source_lines(root: &Path) -> Result<Vec<SourceLine>> {
-    let crates_dir = root.join("crates");
-    let mut sources = Vec::new();
-    if !crates_dir.is_dir() {
-        return Ok(sources);
-    }
-    for path in crate::feature_status::collect_files(&crates_dir, &["rs"])? {
-        let display = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let file_in_tests = is_test_source_file(&display);
-        let contents = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        scan_source_text(&display, &contents, file_in_tests, &mut sources);
-    }
-    sources.sort_by(|a, b| (a.path.as_str(), a.line_no).cmp(&(b.path.as_str(), b.line_no)));
-    Ok(sources)
-}
-
-fn is_test_source_file(display: &str) -> bool {
-    display.contains("/tests/") || display.ends_with("/tests.rs") || display.ends_with("_tests.rs")
-}
-
-fn scan_source_text(
-    display: &str,
-    contents: &str,
-    file_in_tests: bool,
-    sources: &mut Vec<SourceLine>,
-) {
-    for line in scan_source_lines(contents, file_in_tests) {
-        if line.text.trim_start().starts_with("//") {
-            continue;
-        }
-        sources.push(SourceLine {
-            path: display.to_owned(),
-            line_no: line.line_no,
-            text: line.text,
-            in_test: line.in_test,
-        });
-    }
-}
-
-struct ScannedLine {
-    line_no: usize,
-    text: String,
-    in_test: bool,
-}
-
-fn scan_source_lines(contents: &str, file_in_tests: bool) -> Vec<ScannedLine> {
+pub(crate) fn scan_source_lines<'a>(path: &'a str, contents: &'a str) -> Vec<SourceLine<'a>> {
+    let test_file =
+        path.contains("/tests/") || path.ends_with("/tests.rs") || path.ends_with("_tests.rs");
     let mut out = Vec::new();
-    let mut pending_cfg_test = false;
-    let mut in_cfg_test = false;
-    let mut depth: i32 = 0;
-    for (index, raw) in contents.lines().enumerate() {
-        let line = raw.to_owned();
-        let trimmed = line.trim();
-        if in_cfg_test {
-            depth += brace_delta(&line);
-            out.push(ScannedLine {
-                line_no: index + 1,
-                text: line,
-                in_test: true,
-            });
-            if depth <= 0 {
-                in_cfg_test = false;
-                depth = 0;
-            }
-            continue;
-        }
-        let cfg_test_prefix = trimmed.starts_with("#[cfg(test)]")
-            || (trimmed.starts_with("#[cfg(all(test,") && trimmed.contains("))]"));
-        if cfg_test_prefix {
-            pending_cfg_test = true;
-        }
-        if pending_cfg_test {
-            let item = if cfg_test_prefix {
+    let mut pending = false;
+    let mut depth = 0;
+    for (index, text) in contents.lines().enumerate() {
+        let trimmed = text.trim();
+        let mut in_test = test_file || depth > 0;
+        if depth > 0 {
+            depth += brace_delta(text);
+        } else {
+            let item = if trimmed.starts_with("#[cfg(test)]")
+                || (trimmed.starts_with("#[cfg(all(test,") && trimmed.contains("))]"))
+            {
+                pending = true;
                 trimmed
                     .split_once(']')
                     .map_or(trimmed, |(_, rest)| rest.trim_start())
             } else {
                 trimmed
             };
-            if item.contains('{') {
-                pending_cfg_test = false;
-                depth = brace_delta(&line);
-                let one_liner = depth <= 0;
-                in_cfg_test = !one_liner;
-                if one_liner {
-                    depth = 0;
-                }
-                out.push(ScannedLine {
-                    line_no: index + 1,
-                    text: line,
-                    in_test: true,
-                });
-                continue;
-            }
-            if item.ends_with(';') {
-                pending_cfg_test = false;
+            if pending && item.contains('{') {
+                pending = false;
+                depth = brace_delta(text);
+                in_test = true;
+            } else if item.ends_with(';') {
+                pending = false;
             }
         }
-        out.push(ScannedLine {
-            line_no: index + 1,
-            text: line,
-            in_test: file_in_tests,
-        });
+        if !trimmed.starts_with("//") {
+            out.push(SourceLine {
+                path,
+                line_no: index + 1,
+                text,
+                in_test,
+            });
+        }
     }
     out
 }
@@ -349,11 +281,11 @@ mod tests {
         }
     }
 
-    fn line(text: &str, in_test: bool) -> SourceLine {
+    fn line(text: &str, in_test: bool) -> SourceLine<'_> {
         SourceLine {
-            path: "crates/x/src/lib.rs".to_owned(),
+            path: "crates/x/src/lib.rs",
             line_no: 1,
-            text: text.to_owned(),
+            text,
             in_test,
         }
     }
@@ -369,7 +301,7 @@ mod tests {
         ] {
             assert!(is_banned_runtime_crate(banned));
             let crates = [krate(PARALLEL_CRATE, &[banned, "thiserror"])];
-            let violations = evaluate_concurrency_policy(&crates, &[]);
+            let violations = check_dependencies(&crates);
             assert!(violations.iter().any(|v| v.contains(banned)));
         }
     }
@@ -395,7 +327,7 @@ mod tests {
             assert!(is_banned_runtime_crate(banned));
             let crates = [krate("splot-decode", &[banned])];
             assert!(
-                evaluate_concurrency_policy(&crates, &[])
+                check_dependencies(&crates)
                     .iter()
                     .any(|v| v.contains(banned))
             );
@@ -406,9 +338,9 @@ mod tests {
 
     #[test]
     fn core_and_validate_reject_splot_parallel() {
-        let core_v = evaluate_concurrency_policy(&[krate(CORE_CRATE, &[PARALLEL_CRATE])], &[]);
+        let core_v = check_dependencies(&[krate(CORE_CRATE, &[PARALLEL_CRATE])]);
         assert!(core_v.iter().any(|v| v.contains("runtime-free")));
-        let val_v = evaluate_concurrency_policy(&[krate(VALIDATE_CRATE, &[PARALLEL_CRATE])], &[]);
+        let val_v = check_dependencies(&[krate(VALIDATE_CRATE, &[PARALLEL_CRATE])]);
         assert!(val_v.iter().any(|v| v.contains("single-threaded")));
     }
 
@@ -422,7 +354,7 @@ mod tests {
                 &["splot-core", "splot-parallel", "thiserror"],
             ),
         ];
-        assert!(evaluate_concurrency_policy(&crates, &[]).is_empty());
+        assert!(check_dependencies(&crates).is_empty());
     }
 
     #[test]
@@ -432,7 +364,7 @@ mod tests {
             "    use std::sync::{mpsc};",
             "    let (tx, rx) = mpsc::sync_channel(4);",
         ] {
-            let violations = evaluate_concurrency_policy(&[], &[line(code, false)]);
+            let violations = check_source(&[line(code, false)]);
             assert!(violations.iter().any(|v| v.contains("mpsc")));
         }
     }
@@ -446,15 +378,15 @@ mod tests {
             "    use std::thread as t;",
             "    use std::thread::{self, spawn};",
         ] {
-            assert!(!evaluate_concurrency_policy(&[], &[line(code, false)]).is_empty());
-            assert!(evaluate_concurrency_policy(&[], &[line(code, true)]).is_empty());
+            assert!(!check_source(&[line(code, false)]).is_empty());
+            assert!(check_source(&[line(code, true)]).is_empty());
             let in_parallel = SourceLine {
-                path: "crates/splot-parallel/src/pool.rs".to_owned(),
+                path: "crates/splot-parallel/src/pool.rs",
                 line_no: 1,
-                text: code.to_owned(),
+                text: code,
                 in_test: false,
             };
-            assert!(evaluate_concurrency_policy(&[], &[in_parallel]).is_empty());
+            assert!(check_source(&[in_parallel]).is_empty());
         }
     }
 
@@ -466,17 +398,13 @@ mod tests {
         .unwrap();
         let mut workspace_deps = HashMap::new();
         workspace_deps.insert("rt".to_owned(), "tokio".to_owned());
-        let deps = direct_dependency_names(
-            &manifest,
-            &workspace_deps,
-            &["dependencies", "dev-dependencies", "build-dependencies"],
-        );
+        let deps = direct_dependency_names(&manifest, &workspace_deps);
         let crates = [CrateManifestInfo {
             name: "splot-decode".to_owned(),
             direct_deps: deps,
         }];
         assert!(
-            evaluate_concurrency_policy(&crates, &[])
+            check_dependencies(&crates)
                 .iter()
                 .any(|v| v.contains("tokio"))
         );
@@ -485,21 +413,18 @@ mod tests {
     #[test]
     fn cfg_test_regions_and_test_files_are_exempt() {
         let contents = "fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn h() { thread::spawn(|| ()); }\n}\n#[cfg(test)]\nfn h2() { thread::spawn(|| ()); }\n";
-        let scanned = scan_source_lines(contents, false);
+        let scanned = scan_source_lines("crates/x/src/lib.rs", contents);
         assert!(
             scanned
                 .iter()
                 .filter(|l| l.text.contains("thread::spawn"))
                 .all(|l| l.in_test)
         );
-        let mut sources = Vec::new();
-        scan_source_text(
+        let sources = scan_source_lines(
             "crates/x/src/tests.rs",
             "fn h() { std::thread::spawn(|| ()); }\n",
-            is_test_source_file("crates/x/src/tests.rs"),
-            &mut sources,
         );
-        assert!(evaluate_concurrency_policy(&[], &sources).is_empty());
+        assert!(check_source(&sources).is_empty());
     }
 
     #[test]

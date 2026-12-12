@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::util::{is_valid_feature_id, load_toml, md_escape};
+use crate::util::{count_by, is_valid_feature_id, load_toml, md_escape, write_report};
 
 /// Repo-relative path of the canonical matrix.
 const MATRIX_PATH: &str = "docs/IMPLEMENTATION-MATRIX.toml";
@@ -341,21 +341,11 @@ pub(crate) fn run_feature_status(
         StatusFormat::Json => render_json(&matrix, &features)?,
         StatusFormat::Markdown => render_markdown(&matrix, &features),
     };
-    if let Some(path) = output {
-        std::fs::write(&path, &rendered)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        eprintln!(
-            "feature-status: wrote {} feature(s) to {}",
-            features.len(),
-            path.display()
-        );
-    } else {
-        print!("{rendered}");
-        if !rendered.ends_with('\n') {
-            println!();
-        }
-    }
-    Ok(())
+    write_report(
+        &rendered,
+        output,
+        format_args!("feature-status: wrote {} feature(s) to", features.len()),
+    )
 }
 
 /// Abbreviates a status for compact display.
@@ -369,64 +359,43 @@ fn abbrev(status: &str) -> &str {
 
 /// Renders the aligned plain-text table.
 fn render_table(features: &[&Feature]) -> String {
-    let mut header: Vec<String> = vec![
-        "ID".to_owned(),
-        "Name".to_owned(),
-        "Category".to_owned(),
-        "Kind".to_owned(),
-    ];
-    for (label, _) in TABLE_COLUMNS {
-        header.push((*label).to_owned());
-    }
-    header.push("Module".to_owned());
-    let mut rows: Vec<Vec<String>> = vec![header];
+    let mut header = vec!["ID", "Name", "Category", "Kind"];
+    header.extend(TABLE_COLUMNS.iter().map(|(label, _)| *label));
+    header.push("Module");
+    let mut widths = vec![0; header.len()];
+    let mut rows = vec![header];
     for f in features {
-        let mut row = vec![
-            f.id.clone(),
-            f.name.clone(),
-            f.category.clone(),
-            f.kind.clone(),
-        ];
+        let mut row: Vec<&str> = vec![&f.id, &f.name, &f.category, &f.kind];
         for (_, stage) in TABLE_COLUMNS {
-            row.push(abbrev(f.status.get(stage).unwrap_or("?")).to_owned());
+            row.push(abbrev(f.status.get(stage).unwrap_or("?")));
         }
-        row.push(f.module.clone());
+        row.push(&f.module);
         rows.push(row);
     }
-    let columns = rows.first().map_or(0, Vec::len);
-    let mut widths = vec![0usize; columns];
     for row in &rows {
-        for (i, cell) in row.iter().enumerate() {
-            if cell.chars().count() > widths[i] {
-                widths[i] = cell.chars().count();
-            }
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
         }
     }
     let mut out = String::new();
+    let mut line = String::new();
     for (r, row) in rows.iter().enumerate() {
-        let mut line = String::new();
+        line.clear();
         for (i, cell) in row.iter().enumerate() {
             if i > 0 {
                 line.push_str(" | ");
             }
-            let pad = widths[i].saturating_sub(cell.chars().count());
-            line.push_str(cell);
-            for _ in 0..pad {
-                line.push(' ');
-            }
+            let _ = write!(line, "{cell:<width$}", width = widths[i]);
         }
         let _ = writeln!(out, "{}", line.trim_end());
         if r == 0 {
-            let mut sep = String::new();
             for (i, width) in widths.iter().enumerate() {
                 if i > 0 {
-                    sep.push_str("-+-");
+                    out.push_str("-+-");
                 }
-                for _ in 0..*width {
-                    sep.push('-');
-                }
+                out.extend(std::iter::repeat_n('-', *width));
             }
-            let _ = writeln!(out, "{}", sep.trim_end());
+            out.push('\n');
         }
     }
     if features.is_empty() {
@@ -522,17 +491,7 @@ pub(crate) fn run_spec_coverage(
         CoverageFormat::Text => coverage_text(&matrix),
         CoverageFormat::Markdown => coverage_markdown(&matrix, &load_mirror_index(root)),
     };
-    if let Some(path) = output {
-        std::fs::write(&path, &report)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        eprintln!("spec-coverage: wrote {}", path.display());
-    } else {
-        print!("{report}");
-        if !report.ends_with('\n') {
-            println!();
-        }
-    }
-    Ok(())
+    write_report(&report, output, "spec-coverage: wrote")
 }
 
 /// Implements `cargo xtask writer-coverage`.
@@ -546,17 +505,7 @@ pub(crate) fn run_writer_coverage(
         CoverageFormat::Text => writer_coverage_text(&matrix),
         CoverageFormat::Markdown => writer_coverage_markdown(&matrix),
     };
-    if let Some(path) = output {
-        std::fs::write(&path, &report)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        eprintln!("writer-coverage: wrote {}", path.display());
-    } else {
-        print!("{report}");
-        if !report.ends_with('\n') {
-            println!();
-        }
-    }
-    Ok(())
+    write_report(&report, output, "writer-coverage: wrote")
 }
 
 /// The writable features: every `bitstream-syntax` feature whose `write` stage is in scope, plus every feature with a landed writer (`write` `done` / `partial`). Sorted by spec section then id so the rendered document is deterministic.
@@ -570,36 +519,22 @@ fn writer_rows(matrix: &Matrix) -> Vec<&Feature> {
                     || matches!(f.status.write.as_str(), "done" | "partial"))
         })
         .collect();
-    rows.sort_by(|a, b| {
-        writer_section_sort_key(a)
-            .cmp(&writer_section_sort_key(b))
-            .then(a.id.cmp(&b.id))
+    rows.sort_by_cached_key(|&f| {
+        let section = f.spec_sections.first().map_or("", String::as_str);
+        let numbers = section
+            .split('.')
+            .map(|p| p.parse().unwrap_or(u32::MAX))
+            .collect::<Vec<_>>();
+        (numbers, section, &f.id)
     });
     rows
-}
-
-/// A numeric-aware sort key for a feature's first spec section (`"5.13"` -> `[5, 13]`); a non-numeric component (a lettered annex such as `"B"`) and a missing section both sort last.
-fn writer_section_sort_key(f: &Feature) -> (Vec<u32>, String) {
-    match f.spec_sections.first() {
-        Some(s) if !s.is_empty() => (
-            s.split('.')
-                .map(|p| p.parse().unwrap_or(u32::MAX))
-                .collect(),
-            s.clone(),
-        ),
-        _ => (vec![u32::MAX], String::new()),
-    }
 }
 
 /// A one-line-per-status text summary of the writer surface.
 fn writer_coverage_text(matrix: &Matrix) -> String {
     let rows = writer_rows(matrix);
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for f in &rows {
-        *counts.entry(f.status.write.as_str()).or_insert(0) += 1;
-    }
     let mut out = format!("writer coverage: {} writable feature(s)\n", rows.len());
-    for (status, n) in &counts {
+    for (status, n) in count_by(&rows, |f| f.status.write.as_str()) {
         let _ = writeln!(out, "  {status}: {n}");
     }
     out
@@ -646,13 +581,9 @@ fn writer_coverage_markdown(matrix: &Matrix) -> String {
          written yet, `pending` waiting on external proof, `blocked` blocked, `exp` experimental."
     );
     let _ = writeln!(out);
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for f in &rows {
-        *counts.entry(f.status.write.as_str()).or_insert(0) += 1;
-    }
     let _ = writeln!(out, "| Write status | Features |");
     let _ = writeln!(out, "|---|---:|");
-    for (status, n) in &counts {
+    for (status, n) in count_by(&rows, |f| f.status.write.as_str()) {
         let _ = writeln!(out, "| `{}` | {} |", abbrev(status), n);
     }
     let _ = writeln!(out);
@@ -675,18 +606,6 @@ fn writer_coverage_markdown(matrix: &Matrix) -> String {
         );
     }
     out
-}
-
-/// Counts features by a key projection, sorted by key.
-fn count_by<'a>(
-    matrix: &'a Matrix,
-    key: impl Fn(&'a Feature) -> &'a str,
-) -> BTreeMap<&'a str, usize> {
-    let mut map = BTreeMap::new();
-    for f in &matrix.feature {
-        *map.entry(key(f)).or_insert(0) += 1;
-    }
-    map
 }
 
 /// Counts, per stage, how many features have that stage `done`.
@@ -763,12 +682,12 @@ fn coverage_text(matrix: &Matrix) -> String {
     let _ = writeln!(out, "{} feature(s) total.", matrix.feature.len());
     let _ = writeln!(out);
     let _ = writeln!(out, "By category:");
-    for (key, n) in count_by(matrix, |f| f.category.as_str()) {
+    for (key, n) in count_by(&matrix.feature, |f| f.category.as_str()) {
         let _ = writeln!(out, "  {key:<14} {n}");
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "By kind:");
-    for (key, n) in count_by(matrix, |f| f.kind.as_str()) {
+    for (key, n) in count_by(&matrix.feature, |f| f.kind.as_str()) {
         let _ = writeln!(out, "  {key:<20} {n}");
     }
     let _ = writeln!(out);

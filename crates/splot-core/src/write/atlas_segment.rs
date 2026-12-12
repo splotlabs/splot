@@ -10,7 +10,7 @@ use crate::headers::atlas_segment::{
     insert_atlas_input_stream_id,
 };
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult, err_atlas as non_canonical};
+use crate::write::error::{WriteResult, err_atlas as non_canonical};
 
 const ATLAS_SEGMENT_ID_BITS: u32 = 3;
 const INPUT_STREAM_ID_BITS: u32 = 5;
@@ -23,30 +23,27 @@ const MAX_ATLAS_ROWS: u32 = 64;
 /// Writes an `atlas_segment_info_obu()` body (AV2 v1.0.0 § 5.9), the inverse of [`crate::headers::atlas_segment::parse_atlas_segment`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
-/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+/// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_atlas_segment(writer: &mut BitWriter, atlas: &AtlasSegment) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-    if !mode_matches_info(atlas.mode, &atlas.mode_info) {
-        return Err(non_canonical("mode_info_variant"));
-    }
-    let derived_num_segments = derive_num_segments(&atlas.mode_info)?;
-    if atlas.num_segments != derived_num_segments {
-        return Err(non_canonical("num_segments"));
-    }
-    let mut scratch = BitWriter::new();
-    scratch.write_bits_u8(atlas.atlas_segment_id, ATLAS_SEGMENT_ID_BITS)?;
-    scratch.write_uvlc(atlas.mode.idc())?;
-    match &atlas.mode_info {
-        AtlasModeInfo::Enhanced(info) => write_enhanced_atlas_info(&mut scratch, info)?,
-        AtlasModeInfo::Basic(info) => write_basic_info(&mut scratch, info)?,
-        AtlasModeInfo::Single(info) => write_single_info(&mut scratch, *info)?,
-        AtlasModeInfo::Multistream(info) => write_multistream_info(&mut scratch, info, false)?,
-        AtlasModeInfo::MultistreamAlpha(info) => write_multistream_info(&mut scratch, info, true)?,
-    }
-    write_label_segment_info(&mut scratch, &atlas.label, derived_num_segments)?;
-    writer.append(&scratch)
+    writer.draft_aligned(|writer| {
+        if !mode_matches_info(atlas.mode, &atlas.mode_info) {
+            return Err(non_canonical("mode_info_variant"));
+        }
+        let derived_num_segments = derive_num_segments(&atlas.mode_info)?;
+        if atlas.num_segments != derived_num_segments {
+            return Err(non_canonical("num_segments"));
+        }
+        writer.write_bits_u8(atlas.atlas_segment_id, ATLAS_SEGMENT_ID_BITS)?;
+        writer.write_uvlc(atlas.mode.idc())?;
+        match &atlas.mode_info {
+            AtlasModeInfo::Enhanced(info) => write_enhanced_atlas_info(writer, info)?,
+            AtlasModeInfo::Basic(info) => write_basic_info(writer, info)?,
+            AtlasModeInfo::Single(info) => write_single_info(writer, *info)?,
+            AtlasModeInfo::Multistream(info) => write_multistream_info(writer, info, false)?,
+            AtlasModeInfo::MultistreamAlpha(info) => write_multistream_info(writer, info, true)?,
+        }
+        write_label_segment_info(writer, &atlas.label, derived_num_segments)
+    })
 }
 
 fn mode_matches_info(mode: AtlasSegmentMode, info: &AtlasModeInfo) -> bool {

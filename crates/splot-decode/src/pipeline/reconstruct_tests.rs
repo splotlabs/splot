@@ -25,9 +25,6 @@ impl IntraEdgeAvailability {
     }
 }
 
-/// An `all_zero` (`txb_skip`) luma block: reconstruction writes the bare
-/// §7.13.2 prediction (zero residual), the only kind these cardinal
-/// rect/transpose guards exercise.
 fn all_zero_luma_block() -> LumaCoeffBlock {
     LumaCoeffBlock {
         eob: 0,
@@ -45,30 +42,30 @@ fn all_zero_luma_block() -> LumaCoeffBlock {
     }
 }
 
-#[test]
-fn inter_secondary_transform_applies_parsed_sec_tx_type() {
-    let mut quant = vec![0; 32 * 16];
+fn secondary_transform_block(
+    most_probable_stx_set: Option<u8>,
+) -> (LumaCoeffBlock, [i32; 32 * 16]) {
+    let mut quant = [0; 32 * 16];
     quant[0] = 1;
     quant[33] = 1;
     quant[64] = 1;
     quant[96] = 2;
     let block = LumaCoeffBlock {
         eob: 7,
-        scan_order: false,
-        #[cfg(feature = "block-evidence")]
-        coding: crate::bitstream::tile_payload::CoefficientCoding::Ordinary,
-        quant_start: 0,
         quant_len: quant.len() as u16,
-        zero_tail: 0,
         intra_ist: Some(crate::bitstream::tile_payload::IntraIstSyntax {
             sec_tx_type: 3,
-            most_probable_stx_set: None,
+            most_probable_stx_set,
         }),
-        cctx_type: None,
-        plane_tx_type: 0,
         use_tcq: true,
-        lossless: false,
+        ..all_zero_luma_block()
     };
+    (block, quant)
+}
+
+#[test]
+fn inter_secondary_transform_applies_parsed_sec_tx_type() {
+    let (block, quant) = secondary_transform_block(None);
     let reconstruct = |block: CoeffBlock<'_>| {
         let mut workspace =
             new_general_intra_workspace::<u8>(64, 16, BitDepth::Eight, PixelFormat::Yuv420)
@@ -109,28 +106,7 @@ fn inter_secondary_transform_applies_parsed_sec_tx_type() {
 
 #[test]
 fn cardinal_mrl_luma_applies_intra_secondary_transform() {
-    let mut quant = vec![0; 32 * 16];
-    quant[0] = 1;
-    quant[33] = 1;
-    quant[64] = 1;
-    quant[96] = 2;
-    let block = LumaCoeffBlock {
-        eob: 7,
-        scan_order: false,
-        #[cfg(feature = "block-evidence")]
-        coding: crate::bitstream::tile_payload::CoefficientCoding::Ordinary,
-        quant_start: 0,
-        quant_len: quant.len() as u16,
-        zero_tail: 0,
-        intra_ist: Some(crate::bitstream::tile_payload::IntraIstSyntax {
-            sec_tx_type: 3,
-            most_probable_stx_set: Some(5),
-        }),
-        cctx_type: None,
-        plane_tx_type: 0,
-        use_tcq: true,
-        lossless: false,
-    };
+    let (block, quant) = secondary_transform_block(Some(5));
     let reconstruct = |block: CoeffBlock<'_>| {
         let mut workspace =
             new_general_intra_workspace::<u8>(32, 16, BitDepth::Eight, PixelFormat::Yuv420)
@@ -174,21 +150,12 @@ fn cardinal_mrl_luma_applies_intra_secondary_transform() {
 
 #[test]
 fn inter_residual_reconstruction_clips_bottom_edge_overhang() {
-    let mut quant = vec![0; 16];
+    let mut quant = [0; 16];
     quant[0] = 1;
     let block = LumaCoeffBlock {
         eob: 1,
-        scan_order: false,
-        #[cfg(feature = "block-evidence")]
-        coding: crate::bitstream::tile_payload::CoefficientCoding::Ordinary,
-        quant_start: 0,
         quant_len: quant.len() as u16,
-        zero_tail: 0,
-        intra_ist: None,
-        cctx_type: None,
-        plane_tx_type: 0,
-        use_tcq: false,
-        lossless: false,
+        ..all_zero_luma_block()
     };
     let mut full =
         new_general_intra_workspace::<u8>(8, 8, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
@@ -273,21 +240,12 @@ fn intra_residual_error_does_not_publish_or_lose_scratch_storage() {
         )
         .unwrap();
     let prediction_allocation = prediction.as_ptr();
-    let mut quant = vec![0; 15];
+    let mut quant = [0; 15];
     quant[0] = 1;
     let block = LumaCoeffBlock {
         eob: 1,
-        scan_order: false,
-        #[cfg(feature = "block-evidence")]
-        coding: crate::bitstream::tile_payload::CoefficientCoding::Ordinary,
-        quant_start: 0,
         quant_len: quant.len() as u16,
-        zero_tail: 0,
-        intra_ist: None,
-        cctx_type: None,
-        plane_tx_type: 0,
-        use_tcq: false,
-        lossless: false,
+        ..all_zero_luma_block()
     };
 
     let result = crate::test_support::with_auto_backend!(backend => {
@@ -342,7 +300,7 @@ fn intra_residual_error_does_not_publish_or_lose_scratch_storage() {
 /// whose every row carries the pattern (so its bottom row `edge_y` does too).
 fn lay_above_row(ws: &mut CurrentFrameWorkspace<u8>, edge_y: usize, log2_w: u8, pattern: &[u8]) {
     let width = 1usize << log2_w;
-    let samples: Vec<u8> = (0..4).flat_map(|_| pattern.iter().copied()).collect();
+    let samples = pattern.repeat(4);
     let size = IntraRectBlockSize::new(log2_w, 2).unwrap();
     ws.write_rect_block_with(test_backend(), PlaneId::Y, 0, edge_y - 3, size, &samples)
         .unwrap();
@@ -357,9 +315,7 @@ fn lay_left_col(ws: &mut CurrentFrameWorkspace<u8>, edge_x: usize, log2_h: u8, p
     let height = 1usize << log2_h;
     let mut samples = vec![0u8; 4 * height];
     for (row, &v) in pattern.iter().enumerate() {
-        for col in 0..4 {
-            samples[row * 4 + col] = v;
-        }
+        samples[row * 4..row * 4 + 4].fill(v);
     }
     let size = IntraRectBlockSize::new(2, log2_h).unwrap();
     ws.write_rect_block_with(test_backend(), PlaneId::Y, edge_x - 3, 0, size, &samples)
@@ -2018,44 +1974,26 @@ fn ref_paeth(left: i32, above: i32, top_left: i32) -> u8 {
     u8::try_from(v).unwrap()
 }
 
-/// §7.13.2.2: Paeth over 8x16 with asymmetric edges and a distinct diagonal
-/// corner checks stride, orientation and corner selection against ref_paeth.
-#[test]
-fn rect_paeth_8x16_uses_above_left_and_distinct_corner() {
+fn paeth_8x16_workspace() -> (CurrentFrameWorkspace<u8>, [u8; 8 * 16]) {
     let mut ws =
         new_general_intra_workspace::<u8>(64, 64, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
-
-    let above: Vec<u8> = (0..8).map(|j| 30 + 7 * j as u8).collect();
-    let above_block: Vec<u8> = (0..4).flat_map(|_| above.iter().copied()).collect();
+    let above: [u8; 8] = std::array::from_fn(|j| 30 + 7 * j as u8);
     ws.write_rect_block_with(
         test_backend(),
         PlaneId::Y,
         16,
         12,
         IntraRectBlockSize::new(3, 2).unwrap(),
-        &above_block,
+        &above.repeat(4),
     )
     .unwrap();
 
-    let corner: u8 = 200;
-    let left: Vec<u8> = (0..16).map(|i| 40 + 5 * i as u8).collect();
-    let mut left_block = vec![0u8; 4 * 32];
-    for col in 0..4 {
-        left_block[15 * 4 + col] = corner;
-        for (i, &v) in left.iter().enumerate() {
-            left_block[(16 + i) * 4 + col] = v;
-        }
-    }
-    ws.write_rect_block_with(
-        test_backend(),
-        PlaneId::Y,
-        12,
-        0,
-        IntraRectBlockSize::new(2, 5).unwrap(),
-        &left_block,
-    )
-    .unwrap();
-
+    let corner = 200;
+    let left: [u8; 16] = std::array::from_fn(|i| 40 + 5 * i as u8);
+    let mut column = [0; 32];
+    column[15] = corner;
+    column[16..].copy_from_slice(&left);
+    lay_left_col(&mut ws, 15, 5, &column);
     assert_eq!(ws.reconstructed_sample(PlaneId::Y, 15, 15).unwrap(), corner);
     assert_eq!(
         ws.reconstructed_sample(PlaneId::Y, 16, 15).unwrap(),
@@ -2066,6 +2004,22 @@ fn rect_paeth_8x16_uses_above_left_and_distinct_corner() {
         left[0]
     );
 
+    let mut paeth_pred = [0u8; 8 * 16];
+    for (i, &left_i) in left.iter().enumerate() {
+        for (j, &above_j) in above.iter().enumerate() {
+            paeth_pred[i * 8 + j] =
+                ref_paeth(i32::from(left_i), i32::from(above_j), i32::from(corner));
+        }
+    }
+
+    (ws, paeth_pred)
+}
+
+/// §7.13.2.2: Paeth over 8x16 with asymmetric edges and a distinct diagonal
+/// corner checks stride, orientation and corner selection against ref_paeth.
+#[test]
+fn rect_paeth_8x16_uses_above_left_and_distinct_corner() {
+    let (mut ws, prediction) = paeth_8x16_workspace();
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_general_intra_luma_paeth_neighbour_block_into(
             backend,
@@ -2083,12 +2037,11 @@ fn rect_paeth_8x16_uses_above_left_and_distinct_corner() {
     })
     .unwrap();
 
-    for (i, &left_i) in left.iter().enumerate() {
-        for (j, &above_j) in above.iter().enumerate() {
-            let want = ref_paeth(i32::from(left_i), i32::from(above_j), i32::from(corner));
+    for i in 0..16 {
+        for j in 0..8 {
             assert_eq!(
                 ws.reconstructed_sample(PlaneId::Y, 16 + j, 16 + i).unwrap(),
-                want,
+                prediction[i * 8 + j],
                 "PAETH 8x16 sample (col {j}, row {i}) must be Paeth(left[{i}], above[{j}], corner)"
             );
         }
@@ -2143,48 +2096,7 @@ fn rect_paeth_8x16_top_edge_synthesizes_above_from_left() {
 /// reconstruct_general_intra_coeff_block_rect_with_prediction_into.
 #[test]
 fn rect_paeth_8x16_adds_residual_onto_the_paeth_prediction() {
-    let mut ws =
-        new_general_intra_workspace::<u8>(64, 64, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
-
-    let above: Vec<u8> = (0..8).map(|j| 30 + 7 * j as u8).collect();
-    let above_block: Vec<u8> = (0..4).flat_map(|_| above.iter().copied()).collect();
-    ws.write_rect_block_with(
-        test_backend(),
-        PlaneId::Y,
-        16,
-        12,
-        IntraRectBlockSize::new(3, 2).unwrap(),
-        &above_block,
-    )
-    .unwrap();
-
-    let corner: u8 = 200;
-    let left: Vec<u8> = (0..16).map(|i| 40 + 5 * i as u8).collect();
-    let mut left_block = vec![0u8; 4 * 32];
-    for col in 0..4 {
-        left_block[15 * 4 + col] = corner;
-        for (i, &v) in left.iter().enumerate() {
-            left_block[(16 + i) * 4 + col] = v;
-        }
-    }
-    ws.write_rect_block_with(
-        test_backend(),
-        PlaneId::Y,
-        12,
-        0,
-        IntraRectBlockSize::new(2, 5).unwrap(),
-        &left_block,
-    )
-    .unwrap();
-
-    let mut paeth_pred = vec![0u8; 8 * 16];
-    for (i, &left_i) in left.iter().enumerate() {
-        for (j, &above_j) in above.iter().enumerate() {
-            paeth_pred[i * 8 + j] =
-                ref_paeth(i32::from(left_i), i32::from(above_j), i32::from(corner));
-        }
-    }
-
+    let (mut ws, paeth_pred) = paeth_8x16_workspace();
     let mut quant = vec![0i32; 128];
     quant[0] = -96;
     quant[1] = 41;
@@ -2192,17 +2104,10 @@ fn rect_paeth_8x16_adds_residual_onto_the_paeth_prediction() {
     quant[9] = 12;
     let block = LumaCoeffBlock {
         eob: 10,
-        scan_order: false,
-        #[cfg(feature = "block-evidence")]
-        coding: crate::bitstream::tile_payload::CoefficientCoding::Ordinary,
-        quant_start: 0,
         quant_len: quant.len() as u16,
-        zero_tail: 0,
-        intra_ist: None,
-        cctx_type: None,
         plane_tx_type: 3, // ADST_ADST
         use_tcq: true,
-        lossless: false,
+        ..all_zero_luma_block()
     };
 
     let mut want = Vec::new();
@@ -2247,7 +2152,7 @@ fn rect_paeth_8x16_adds_residual_onto_the_paeth_prediction() {
                 want[i * 8 + j],
                 "PAETH+residual 8x16 sample (col {j}, row {i}) must be Clip1(paethPred + residual)"
             );
-            if u32::from(got) != u32::from(paeth_pred[i * 8 + j]) {
+            if got != paeth_pred[i * 8 + j] {
                 differs_from_prediction = true;
             }
         }

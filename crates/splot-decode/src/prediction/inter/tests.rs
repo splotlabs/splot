@@ -31,7 +31,9 @@ use crate::bitstream::tile_payload::{
 };
 use crate::error::{DecodeError, DecodeHeaderStateError, Result};
 use crate::pipeline::frame_engine::finish::finish_walked_frame;
-use crate::pipeline::{PipelineDecodedFrame, decode_frames_from_plan};
+use crate::pipeline::{
+    PipelineDecodedFrame, decode_frames_from_plan, decode_frames_from_plan_on_threads,
+};
 use crate::{
     DecodeContext, DecodeLimitName, DecodeLimitThreshold, DecodeLimits, DecodeOptions,
     DecodeStreamPlan,
@@ -181,26 +183,7 @@ pub(super) fn decode_fixture(bytes: &[u8]) -> Vec<PipelineDecodedFrame> {
 
 fn decode_fixture_on_threads(bytes: &[u8], threads: usize) -> Vec<PipelineDecodedFrame> {
     let options = DecodeOptions::default();
-    decode_fixture_with_options(bytes, &options, threads).expect("decode")
-}
-
-fn decode_fixture_with_options(
-    bytes: &[u8],
-    options: &DecodeOptions,
-    threads: usize,
-) -> Result<Vec<PipelineDecodedFrame>> {
-    crate::pipeline::decode_frames_from_plan_on_threads(bytes, options, threads)
-}
-
-fn decode_frames_from_plan_on_pool(
-    bytes: &[u8],
-    options: &DecodeOptions,
-) -> Result<Vec<PipelineDecodedFrame>> {
-    decode_frames_from_plan(bytes, options)
-}
-
-fn decode_frames() -> Vec<PipelineDecodedFrame> {
-    decode_fixture(TWO_FRAME_INTER_FIXTURE)
+    decode_frames_from_plan_on_threads(bytes, &options, threads).expect("decode")
 }
 
 fn fixture_sequence_and_quantization(bytes: &[u8]) -> (SequenceHeader, QuantizationParams) {
@@ -246,10 +229,6 @@ fn parse_ivf_fixture<'a>(bytes: &'a [u8], name: &str) -> ParsedIvfBitstream<'a> 
     parsed
 }
 
-fn parse_multiref_fixture() -> ParsedIvfBitstream<'static> {
-    parse_ivf_fixture(MULTIREF_FIXTURE, "multiref")
-}
-
 fn write_repacked_ivf_header(bytes: &mut Vec<u8>, header: &IvfHeader) {
     write_ivf_header(bytes, header).expect("write repacked IVF header");
 }
@@ -258,15 +237,9 @@ fn write_repacked_ivf_frame(bytes: &mut Vec<u8>, pts: u64, payload: &[u8]) {
     write_ivf_frame(bytes, pts, payload).expect("write repacked IVF record");
 }
 
-fn write_original_ivf_frames(bytes: &mut Vec<u8>, frames: &[ParsedIvfFrame<'_>]) {
-    for frame in frames {
-        write_repacked_ivf_frame(bytes, frame.frame.pts, frame.frame.payload);
-    }
-}
-
 fn decode_inter_frame_after_quantization_mutation(
     bytes: &[u8],
-    mutate: impl FnOnce(&mut QuantizationParams) + Send,
+    mutate: impl FnOnce(&mut QuantizationParams),
 ) -> Result<SharedFrame<u8>> {
     decode_inter_frame_after_core_mutation(bytes, move |core| {
         mutate(
@@ -277,130 +250,31 @@ fn decode_inter_frame_after_quantization_mutation(
     })
 }
 
-fn decode_inter_frame_after_core_mutation(
-    bytes: &[u8],
-    mutate: impl FnOnce(&mut FrameHeaderCore) + Send,
-) -> Result<SharedFrame<u8>> {
-    decode_inter_frame_after_core_mutation_inner(bytes, mutate)
+struct InterFixture<'a> {
+    sequence: SequenceHeader,
+    core: FrameHeaderCore,
+    candidate: &'a crate::DecodePlannedObu,
+    envelope: splot_core::annexb::ObuEnvelope<'a>,
+    state: super::InterReferenceState<u8>,
 }
 
-fn decode_inter_frame_after_core_mutation_inner(
+fn parse_inter_fixture<'a>(
     bytes: &[u8],
-    mutate: impl FnOnce(&mut FrameHeaderCore),
-) -> Result<SharedFrame<u8>> {
-    let options = DecodeOptions::default();
-    let plan = plan_fixture(bytes, &options);
-    let parsed = parse_ivf_fixture(bytes, "inter");
+    options: &DecodeOptions,
+    plan: &'a DecodeStreamPlan,
+    parsed: &'a ParsedIvfBitstream<'a>,
+    key_obus: &[splot_core::annexb::ObuEnvelope<'_>],
+) -> Result<InterFixture<'a>> {
     let header = parsed.header.expect("fixture carries an IVF header");
-    let first_ivf_frame = parsed.frames.first().expect("fixture carries a key frame");
     let [_, sequence_envelope, key_envelope] =
-        crate::pipeline::require_minimal_obu_order(first_ivf_frame.obus.as_slice())?;
+        crate::pipeline::require_minimal_obu_order(key_obus)?;
     let sequence = crate::pipeline::parse_sequence(sequence_envelope)?;
 
     let mut candidates = plan.frame_candidates_all();
     let key_candidate = candidates.next().expect("fixture has a key candidate");
     let key_frame = crate::pipeline::decode_key_frame(
         bytes,
-        &options,
-        key_candidate,
-        key_envelope,
-        &sequence,
-        crate::pipeline::PipelineFrameRate::from_ivf_header(header),
-        None,
-    )?;
-    let key_core = crate::pipeline::parse_frame_core(key_envelope, &sequence)?;
-    let num_ref_frames = usize::from(
-        sequence
-            .inter
-            .as_ref()
-            .expect("fixture sequence has inter config")
-            .num_ref_frames,
-    );
-    let mut reference = crate::reference::buffer::RuntimeReferenceBuffer::new(num_ref_frames)?;
-    let update = crate::pipeline::frame_ref_update_from_core(
-        &key_core,
-        key_envelope.offset,
-        key_envelope.header.embedded_layer_id,
-        key_envelope.header.temporal_layer_id,
-    )?;
-    reference.update(0, &update, crate::pipeline::is_key_or_switch(&key_core));
-    let frames = vec![Some(key_frame)];
-
-    let inter_candidate = candidates.next().expect("fixture has an inter candidate");
-    let (record, inter_frame) = parsed
-        .frames
-        .iter()
-        .enumerate()
-        .find(|(_, frame)| {
-            frame
-                .obus
-                .iter()
-                .any(|obu| obu.offset == inter_candidate.offset())
-        })
-        .expect("fixture carries the inter frame record");
-    let (prefix, inter_envelope) =
-        crate::pipeline::ivf_inter_envelope(&inter_frame.obus, record, inter_candidate)?;
-    let inter_state = std::sync::Arc::new(reference.state::<u8>(&frames.into())?);
-    let first_picture_in_tu = prefix
-        .iter()
-        .any(|obu| obu.header.obu_type == splot_core::types::ObuType::TemporalDelimiter);
-    let mut core = super::parse_inter_frame_core(
-        inter_envelope,
-        &sequence,
-        &inter_state,
-        first_picture_in_tu,
-        None,
-        None,
-    )?;
-    mutate(&mut core);
-    super::validate_inter_frame_core(&core, &sequence)?;
-    let mut products = super::FrameProductWriters::fresh().expect("fresh product writers");
-    let walk = crate::test_support::with_auto_backend!(backend => {
-        crate::pipeline::frame_engine::walk_frame(
-            backend,
-            &mut super::InterDecodeScratch::default(),
-            inter_candidate,
-            bytes.into(),
-            inter_envelope,
-            std::sync::Arc::new(core),
-            &sequence,
-            &options,
-            &crate::pipeline::frame_engine::FrameSetup::Inter(&inter_state),
-            BitDepth::Eight,
-            &mut products,
-        )
-    })?;
-    let crate::pipeline::frame_engine::finish::WalkStage::Pending(walked) = walk.stage else {
-        panic!("inter fixture unexpectedly completed without its filter phase");
-    };
-    let (slot, writer) = crate::pipeline::inflight::RefFrameSlot::pending(walked.info())?;
-    finish_walked_frame(walked, writer)?;
-    slot.ready()
-}
-
-pub(super) fn parse_inter_core_for_validation(
-    bytes: &[u8],
-) -> Result<(SequenceHeader, FrameHeaderCore, ByteOffset)> {
-    parse_inter_core_for_validation_inner(bytes)
-}
-
-fn parse_inter_core_for_validation_inner(
-    bytes: &[u8],
-) -> Result<(SequenceHeader, FrameHeaderCore, ByteOffset)> {
-    let options = DecodeOptions::default();
-    let plan = plan_fixture(bytes, &options);
-    let parsed = parse_ivf_fixture(bytes, "inter");
-    let header = parsed.header.expect("fixture carries an IVF header");
-    let first_ivf_frame = parsed.frames.first().expect("fixture carries a key frame");
-    let [_, sequence_envelope, key_envelope] =
-        crate::pipeline::require_minimal_obu_order(&first_ivf_frame.obus[..3])?;
-    let sequence = crate::pipeline::parse_sequence(sequence_envelope)?;
-
-    let mut candidates = plan.frame_candidates_all();
-    let key_candidate = candidates.next().expect("fixture has a key candidate");
-    let key_frame = crate::pipeline::decode_key_frame(
-        bytes,
-        &options,
+        options,
         key_candidate,
         key_envelope,
         &sequence,
@@ -451,7 +325,59 @@ fn parse_inter_core_for_validation_inner(
         None,
         None,
     )?;
-    Ok((sequence, core, inter_envelope.offset))
+    Ok(InterFixture {
+        sequence,
+        core,
+        candidate: inter_candidate,
+        envelope: inter_envelope,
+        state: inter_state,
+    })
+}
+
+fn decode_inter_frame_after_core_mutation(
+    bytes: &[u8],
+    mutate: impl FnOnce(&mut FrameHeaderCore),
+) -> Result<SharedFrame<u8>> {
+    let options = DecodeOptions::default();
+    let plan = plan_fixture(bytes, &options);
+    let parsed = parse_ivf_fixture(bytes, "inter");
+    let key = parsed.frames.first().expect("fixture carries a key frame");
+    let mut fixture = parse_inter_fixture(bytes, &options, &plan, &parsed, &key.obus)?;
+    mutate(&mut fixture.core);
+    super::validate_inter_frame_core(&fixture.core, &fixture.sequence)?;
+    let mut products = super::FrameProductWriters::fresh().expect("fresh product writers");
+    let walk = crate::test_support::with_auto_backend!(backend => {
+        crate::pipeline::frame_engine::walk_frame(
+            backend,
+            &mut super::InterDecodeScratch::default(),
+            fixture.candidate,
+            bytes.into(),
+            fixture.envelope,
+            std::sync::Arc::new(fixture.core),
+            &fixture.sequence,
+            &options,
+            &crate::pipeline::frame_engine::FrameSetup::Inter(&fixture.state),
+            BitDepth::Eight,
+            &mut products,
+        )
+    })?;
+    let crate::pipeline::frame_engine::finish::WalkStage::Pending(walked) = walk.stage else {
+        panic!("inter fixture unexpectedly completed without its filter phase");
+    };
+    let (slot, writer) = crate::pipeline::inflight::RefFrameSlot::pending(walked.info())?;
+    finish_walked_frame(walked, writer)?;
+    slot.ready()
+}
+
+pub(super) fn parse_inter_core_for_validation(
+    bytes: &[u8],
+) -> Result<(SequenceHeader, FrameHeaderCore, ByteOffset)> {
+    let options = DecodeOptions::default();
+    let plan = plan_fixture(bytes, &options);
+    let parsed = parse_ivf_fixture(bytes, "inter");
+    let key = parsed.frames.first().expect("fixture carries a key frame");
+    let fixture = parse_inter_fixture(bytes, &options, &plan, &parsed, &key.obus[..3])?;
+    Ok((fixture.sequence, fixture.core, fixture.envelope.offset))
 }
 
 fn unsupported_reason(error: DecodeError) -> &'static str {
@@ -674,97 +600,82 @@ fn intrabc_residual_keeps_adst_when_inter_ddt_is_enabled() {
 
 #[test]
 fn inter_frame_validation_admits_lossless_header_tools() {
-    {
-        let run = || -> Result<()> {
-            let (mut sequence, mut core, _) =
-                parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE)?;
-            sequence
-                .inter
-                .as_mut()
-                .expect("fixture sequence has inter config")
-                .enable_tip = true;
-            core.inter
-                .as_mut()
-                .expect("fixture inter core has control region")
-                .tip_frame_mode = Some(TipFrameMode::AsRef);
+    let (mut sequence, mut core, _) =
+        parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).expect("inter core");
+    sequence
+        .inter
+        .as_mut()
+        .expect("fixture sequence has inter config")
+        .enable_tip = true;
+    core.inter
+        .as_mut()
+        .expect("fixture inter core has control region")
+        .tip_frame_mode = Some(TipFrameMode::AsRef);
 
-            let quant = core
-                .quantization_params
-                .as_mut()
-                .expect("fixture inter core has quantization params");
-            quant.base_q_idx = 0;
-            let lossless = core
-                .lossless_info
-                .as_mut()
-                .expect("fixture inter core has lossless facts");
-            lossless.lossless_array.fill(true);
-            lossless.coded_lossless = true;
-            lossless.has_lossless_segment = true;
-            lossless.allow_tcq = false;
-            lossless.allow_parity_hiding = false;
+    let quant = core
+        .quantization_params
+        .as_mut()
+        .expect("fixture inter core has quantization params");
+    quant.base_q_idx = 0;
+    let lossless = core
+        .lossless_info
+        .as_mut()
+        .expect("fixture inter core has lossless facts");
+    lossless.lossless_array.fill(true);
+    lossless.coded_lossless = true;
+    lossless.has_lossless_segment = true;
+    lossless.allow_tcq = false;
+    lossless.allow_parity_hiding = false;
 
-            super::validate_inter_frame_core(&core, &sequence)
-        };
-        run()
-    }
-    .expect("lossless inter headers should reach block-specific gates");
+    super::validate_inter_frame_core(&core, &sequence)
+        .expect("lossless inter headers should reach block-specific gates");
 }
 
 #[test]
 fn inter_frame_validation_admits_active_gdf_header_tool() {
-    {
-        let run = || -> Result<()> {
-            let (sequence, mut core, _) = parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE)?;
-            let gdf = core
-                .gdf_params
-                .as_mut()
-                .expect("fixture inter core has GDF params");
-            gdf.gdf_frame_enable = true;
-            gdf.gdf_per_block = Some(false);
-            gdf.gdf_pic_qc_idx = Some(0);
-            gdf.gdf_pic_scale_idx = Some(0);
+    let (sequence, mut core, _) =
+        parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).expect("inter core");
+    let gdf = core
+        .gdf_params
+        .as_mut()
+        .expect("fixture inter core has GDF params");
+    gdf.gdf_frame_enable = true;
+    gdf.gdf_per_block = Some(false);
+    gdf.gdf_pic_qc_idx = Some(0);
+    gdf.gdf_pic_scale_idx = Some(0);
 
-            super::validate_inter_frame_core(&core, &sequence)
-        };
-        run()
-    }
-    .expect("active inter GDF headers should reach block-specific gates");
+    super::validate_inter_frame_core(&core, &sequence)
+        .expect("active inter GDF headers should reach block-specific gates");
 }
 
 #[test]
 fn inter_frame_validation_admits_delta_q_and_rejects_missing_params() {
-    {
-        let run = || -> Result<()> {
-            let (sequence, mut core, _) = parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE)?;
-            let delta_q = core
-                .delta_q_params
-                .as_mut()
-                .expect("fixture inter core has delta-Q params");
-            delta_q.delta_q_present = true;
-            delta_q.delta_q_res = 2;
+    let (sequence, mut core, _) =
+        parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).expect("inter core");
+    let delta_q = core
+        .delta_q_params
+        .as_mut()
+        .expect("fixture inter core has delta-Q params");
+    delta_q.delta_q_present = true;
+    delta_q.delta_q_res = 2;
 
-            super::validate_inter_frame_core(&core, &sequence)
-                .expect("active delta-Q is handled by the inter block walk");
+    super::validate_inter_frame_core(&core, &sequence)
+        .expect("active delta-Q is handled by the inter block walk");
 
-            core.delta_q_params = None;
-            let error = super::validate_inter_frame_core(&core, &sequence)
-                .expect_err("missing delta-Q params must stay fail-closed");
-            assert!(matches!(
-                error,
-                DecodeError::HeaderState {
-                    source: DecodeHeaderStateError::IncompleteInterFrameTools
-                }
-            ));
-            Ok(())
-        };
-        run()
-    }
-    .unwrap();
+    core.delta_q_params = None;
+    let error = super::validate_inter_frame_core(&core, &sequence)
+        .expect_err("missing delta-Q params must stay fail-closed");
+    assert!(matches!(
+        error,
+        DecodeError::HeaderState {
+            source: DecodeHeaderStateError::IncompleteInterFrameTools
+        }
+    ));
 }
 
 #[test]
 fn two_frame_inter_fixture_decodes_both_frames_bit_exact() {
-    let frames = decode_frames();
+    let frames = decode_fixture(TWO_FRAME_INTER_FIXTURE);
     assert_eq!(
         frames.len(),
         2,
@@ -798,7 +709,7 @@ fn multi_tile_inter_fixture_enforces_tile_count_limit() {
     let options = DecodeOptions::new(
         DecodeLimits::default().with_max_tile_count(DecodeLimitThreshold::Max(1)),
     );
-    let Err(error) = decode_fixture_with_options(MULTI_TILE_LR_FIXTURE, &options, 1) else {
+    let Err(error) = decode_frames_from_plan(MULTI_TILE_LR_FIXTURE, &options) else {
         panic!("two tile columns must exceed a one-tile resource limit");
     };
     let DecodeError::Limit { source } = error else {
@@ -983,7 +894,7 @@ fn partitioned_intra_prediction_inter_fixture_decodes_avm_bit_exact() {
 
 #[test]
 fn inter_frame_is_a_bit_exact_copy_of_the_key_frame() {
-    let frames = decode_frames();
+    let frames = decode_fixture(TWO_FRAME_INTER_FIXTURE);
     let key = frames[0].frame();
     let inter = frames[1].frame();
     assert_eq!(key.y().samples(), inter.y().samples(), "luma copy");
@@ -1039,7 +950,7 @@ fn subpel_fixture_per_frame_hash_is_stable() {
 
 #[test]
 fn two_frame_inter_fixture_per_frame_hash_is_stable() {
-    let frames = decode_frames();
+    let frames = decode_fixture(TWO_FRAME_INTER_FIXTURE);
     let hashes = frame_hashes(&frames);
     assert_eq!(hashes[0], hashes[1], "inter frame hash == key frame hash");
 }
@@ -1306,58 +1217,23 @@ fn mvorder_fixture_per_frame_hash_is_stable() {
 const MULTIREF_FIXTURE: &[u8] =
     include_bytes!("../../../../../tests/conformance/vectors/valid/syn-3frame-multiref-64x64.ivf");
 
-fn repack_multiref_first_inter_into_leading_ivf_record() -> Vec<u8> {
-    let parsed = parse_multiref_fixture();
-    assert!(!parsed.frames.is_empty());
-    assert_eq!(parsed.frames.len(), 3);
-    assert_eq!(parsed.frames[1].obus.len(), 2);
-
-    let first_inter_td_end = obu_end_in_ivf_payload(&parsed.frames[1], 0);
-    let first_inter_payload = parsed.frames[1].frame.payload;
-
-    let mut leading_payload = Vec::new();
-    leading_payload.extend_from_slice(parsed.frames[0].frame.payload);
-    leading_payload.extend_from_slice(&first_inter_payload[first_inter_td_end..]);
-
-    let mut header = parsed.header.expect("source fixture has an IVF header");
-    header.frame_count = 2;
-
-    let mut bytes = Vec::new();
-    write_repacked_ivf_header(&mut bytes, &header);
-    write_repacked_ivf_frame(&mut bytes, parsed.frames[0].frame.pts, &leading_payload);
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[2].frame.pts,
-        parsed.frames[2].frame.payload,
-    );
-
-    bytes
+fn parse_multiref_fixture() -> (IvfHeader, [ParsedIvfFrame<'static>; 3]) {
+    let parsed = parse_ivf_fixture(MULTIREF_FIXTURE, "multiref");
+    let header = parsed.header.expect("multiref fixture has an IVF header");
+    let frames = parsed
+        .frames
+        .try_into()
+        .expect("expected three IVF records");
+    (header, frames)
 }
 
-fn repack_multiref_last_two_frames_into_one_ivf_record() -> Vec<u8> {
-    let parsed = parse_multiref_fixture();
-    assert_eq!(parsed.frames.len(), 3);
-
-    let mut header = parsed.header.expect("multiref fixture has an IVF header");
-    header.frame_count = 2;
-
+fn repack_multiref(mut header: IvfHeader, records: &[(u64, &[u8])]) -> Vec<u8> {
+    header.frame_count = u32::try_from(records.len()).unwrap();
     let mut bytes = Vec::new();
     write_repacked_ivf_header(&mut bytes, &header);
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[0].frame.pts,
-        parsed.frames[0].frame.payload,
-    );
-
-    let mut grouped_inter_payload = Vec::new();
-    grouped_inter_payload.extend_from_slice(parsed.frames[1].frame.payload);
-    grouped_inter_payload.extend_from_slice(parsed.frames[2].frame.payload);
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[1].frame.pts,
-        &grouped_inter_payload,
-    );
-
+    for &(pts, payload) in records {
+        write_repacked_ivf_frame(&mut bytes, pts, payload);
+    }
     bytes
 }
 
@@ -1372,150 +1248,11 @@ fn obu_end_in_ivf_payload(frame: &ParsedIvfFrame<'_>, obu_index: usize) -> usize
     .expect("OBU payload-relative end fits usize")
 }
 
-fn repack_multiref_first_inter_td_separate_from_tile_group() -> Vec<u8> {
-    let parsed = parse_multiref_fixture();
-    assert_eq!(parsed.frames.len(), 3);
-    assert_eq!(parsed.frames[1].obus.len(), 2);
-
-    let mut header = parsed.header.expect("multiref fixture has an IVF header");
-    header.frame_count = 3;
-
-    let first_inter_td_end = obu_end_in_ivf_payload(&parsed.frames[1], 0);
-    let first_inter_payload = parsed.frames[1].frame.payload;
-
-    let mut bytes = Vec::new();
-    write_repacked_ivf_header(&mut bytes, &header);
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[0].frame.pts,
-        parsed.frames[0].frame.payload,
-    );
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[1].frame.pts,
-        &first_inter_payload[..first_inter_td_end],
-    );
-
-    let mut record_leading_tile_group_payload = Vec::new();
-    record_leading_tile_group_payload.extend_from_slice(&first_inter_payload[first_inter_td_end..]);
-    record_leading_tile_group_payload.extend_from_slice(parsed.frames[2].frame.payload);
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[2].frame.pts,
-        &record_leading_tile_group_payload,
-    );
-
-    bytes
-}
-
-fn repack_multiref_first_inter_with_extra_sequence_header() -> Vec<u8> {
-    let parsed = parse_multiref_fixture();
-    assert_eq!(parsed.frames.len(), 3);
-    assert_eq!(parsed.frames[0].obus.len(), 3);
-
-    let mut header = parsed.header.expect("multiref fixture has an IVF header");
-    header.frame_count = 3;
-
-    let sequence_start = obu_end_in_ivf_payload(&parsed.frames[0], 0);
-    let sequence_end = obu_end_in_ivf_payload(&parsed.frames[0], 1);
-    let sequence_obu = &parsed.frames[0].frame.payload[sequence_start..sequence_end];
-
-    let mut state_prefixed_inter_payload = Vec::new();
-    state_prefixed_inter_payload.extend_from_slice(sequence_obu);
-    state_prefixed_inter_payload.extend_from_slice(parsed.frames[1].frame.payload);
-
-    let mut bytes = Vec::new();
-    write_repacked_ivf_header(&mut bytes, &header);
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[0].frame.pts,
-        parsed.frames[0].frame.payload,
-    );
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[1].frame.pts,
-        &state_prefixed_inter_payload,
-    );
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[2].frame.pts,
-        parsed.frames[2].frame.payload,
-    );
-
-    bytes
-}
-
-fn repack_multiref_first_inter_with_trailing_sequence_header() -> Vec<u8> {
-    let parsed = parse_multiref_fixture();
-    assert_eq!(parsed.frames.len(), 3);
-    assert_eq!(parsed.frames[0].obus.len(), 3);
-
-    let mut header = parsed.header.expect("multiref fixture has an IVF header");
-    header.frame_count = 3;
-
-    let sequence_start = obu_end_in_ivf_payload(&parsed.frames[0], 0);
-    let sequence_end = obu_end_in_ivf_payload(&parsed.frames[0], 1);
-    let sequence_obu = &parsed.frames[0].frame.payload[sequence_start..sequence_end];
-
-    let mut state_trailing_inter_payload = Vec::new();
-    state_trailing_inter_payload.extend_from_slice(parsed.frames[1].frame.payload);
-    state_trailing_inter_payload.extend_from_slice(sequence_obu);
-
-    let mut bytes = Vec::new();
-    write_repacked_ivf_header(&mut bytes, &header);
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[0].frame.pts,
-        parsed.frames[0].frame.payload,
-    );
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[1].frame.pts,
-        &state_trailing_inter_payload,
-    );
-    write_repacked_ivf_frame(
-        &mut bytes,
-        parsed.frames[2].frame.pts,
-        parsed.frames[2].frame.payload,
-    );
-
-    bytes
-}
-
-fn append_multiref_third_frame_as_fourth_ivf_record() -> Vec<u8> {
-    let parsed = parse_multiref_fixture();
-    assert_eq!(parsed.frames.len(), 3);
-
-    let mut header = parsed.header.expect("multiref fixture has an IVF header");
-    header.frame_count = 4;
-
-    let mut bytes = Vec::new();
-    write_repacked_ivf_header(&mut bytes, &header);
-    write_original_ivf_frames(&mut bytes, &parsed.frames);
-    write_repacked_ivf_frame(&mut bytes, 3, parsed.frames[2].frame.payload);
-
-    bytes
-}
-
-fn append_future_state_record_after_fourth_multiref_candidate() -> Vec<u8> {
-    let parsed = parse_multiref_fixture();
-    assert_eq!(parsed.frames.len(), 3);
-    assert_eq!(parsed.frames[0].obus.len(), 3);
-
-    let mut header = parsed.header.expect("multiref fixture has an IVF header");
-    header.frame_count = 5;
-
-    let sequence_start = obu_end_in_ivf_payload(&parsed.frames[0], 0);
-    let sequence_end = obu_end_in_ivf_payload(&parsed.frames[0], 1);
-    let sequence_obu = &parsed.frames[0].frame.payload[sequence_start..sequence_end];
-
-    let mut bytes = Vec::new();
-    write_repacked_ivf_header(&mut bytes, &header);
-    write_original_ivf_frames(&mut bytes, &parsed.frames);
-    write_repacked_ivf_frame(&mut bytes, 3, parsed.frames[2].frame.payload);
-    write_repacked_ivf_frame(&mut bytes, 4, sequence_obu);
-
-    bytes
+fn multiref_sequence_obu<'a>(key: &ParsedIvfFrame<'a>) -> &'a [u8] {
+    assert_eq!(key.obus.len(), 3);
+    let start = obu_end_in_ivf_payload(key, 0);
+    let end = obu_end_in_ivf_payload(key, 1);
+    &key.frame.payload[start..end]
 }
 
 const COMPOUND_AVERAGE_FIXTURE: &[u8] = include_bytes!(
@@ -1562,9 +1299,26 @@ fn multiref_fixture_decodes_three_frames_bit_exact() {
 #[test]
 fn multiref_fixture_decodes_repacked_frame_units() {
     let original = decode_fixture(MULTIREF_FIXTURE);
+    let (header, [key, first, last]) = parse_multiref_fixture();
+    assert_eq!(first.obus.len(), 2);
+    let tile = &first.frame.payload[obu_end_in_ivf_payload(&first, 0)..];
+    let grouped_inter = [first.frame.payload, last.frame.payload].concat();
+    let grouped_key = [key.frame.payload, tile].concat();
     for repacked in [
-        repack_multiref_last_two_frames_into_one_ivf_record(),
-        repack_multiref_first_inter_into_leading_ivf_record(),
+        repack_multiref(
+            header,
+            &[
+                (key.frame.pts, key.frame.payload),
+                (first.frame.pts, &grouped_inter),
+            ],
+        ),
+        repack_multiref(
+            header,
+            &[
+                (key.frame.pts, &grouped_key),
+                (last.frame.pts, last.frame.payload),
+            ],
+        ),
     ] {
         let grouped = decode_fixture(&repacked);
 
@@ -1591,9 +1345,22 @@ fn multiref_fixture_decodes_repacked_frame_units() {
 
 #[test]
 fn multiref_fixture_rejects_when_inter_tile_group_starts_ivf_record() {
-    let repacked = repack_multiref_first_inter_td_separate_from_tile_group();
+    let (header, [key, first, last]) = parse_multiref_fixture();
+    assert_eq!(first.obus.len(), 2);
+    let (delimiter, tile) = first
+        .frame
+        .payload
+        .split_at(obu_end_in_ivf_payload(&first, 0));
+    let repacked = repack_multiref(
+        header,
+        &[
+            (key.frame.pts, key.frame.payload),
+            (first.frame.pts, delimiter),
+            (last.frame.pts, &[tile, last.frame.payload].concat()),
+        ],
+    );
     let options = DecodeOptions::default();
-    let Err(error) = decode_frames_from_plan_on_pool(&repacked, &options) else {
+    let Err(error) = decode_frames_from_plan(&repacked, &options) else {
         panic!("record-leading tile group must fail closed");
     };
     assert_eq!(unsupported_reason(error), "unexpected_inter_obu_order");
@@ -1601,7 +1368,16 @@ fn multiref_fixture_rejects_when_inter_tile_group_starts_ivf_record() {
 
 #[test]
 fn multiref_runtime_rejects_state_obu_before_following_inter_candidate() {
-    let repacked = repack_multiref_first_inter_with_extra_sequence_header();
+    let (header, [key, first, last]) = parse_multiref_fixture();
+    let payload = [multiref_sequence_obu(&key), first.frame.payload].concat();
+    let repacked = repack_multiref(
+        header,
+        &[
+            (key.frame.pts, key.frame.payload),
+            (first.frame.pts, &payload),
+            (last.frame.pts, last.frame.payload),
+        ],
+    );
     let options = DecodeOptions::default();
     let plan = plan_fixture(&repacked, &options);
     assert_eq!(
@@ -1609,7 +1385,7 @@ fn multiref_runtime_rejects_state_obu_before_following_inter_candidate() {
         3,
         "test fixture must retain the key plus two inter frame candidates"
     );
-    let Err(error) = decode_frames_from_plan_on_pool(&repacked, &options) else {
+    let Err(error) = decode_frames_from_plan(&repacked, &options) else {
         panic!("extra state before a following inter candidate must fail closed");
     };
     assert_eq!(unsupported_reason(error), "unexpected_inter_obu_order");
@@ -1617,7 +1393,16 @@ fn multiref_runtime_rejects_state_obu_before_following_inter_candidate() {
 
 #[test]
 fn multiref_runtime_rejects_state_obu_after_inter_candidate_before_next_frame() {
-    let repacked = repack_multiref_first_inter_with_trailing_sequence_header();
+    let (header, [key, first, last]) = parse_multiref_fixture();
+    let payload = [first.frame.payload, multiref_sequence_obu(&key)].concat();
+    let repacked = repack_multiref(
+        header,
+        &[
+            (key.frame.pts, key.frame.payload),
+            (first.frame.pts, &payload),
+            (last.frame.pts, last.frame.payload),
+        ],
+    );
     let options = DecodeOptions::default();
     let plan = plan_fixture(&repacked, &options);
     assert_eq!(
@@ -1625,7 +1410,7 @@ fn multiref_runtime_rejects_state_obu_after_inter_candidate_before_next_frame() 
         3,
         "test fixture must retain the key plus two inter frame candidates"
     );
-    let Err(error) = decode_frames_from_plan_on_pool(&repacked, &options) else {
+    let Err(error) = decode_frames_from_plan(&repacked, &options) else {
         panic!("state after one inter candidate and before the next must fail closed");
     };
     assert_eq!(unsupported_reason(error), "unexpected_inter_obu_order");
@@ -1633,7 +1418,16 @@ fn multiref_runtime_rejects_state_obu_after_inter_candidate_before_next_frame() 
 
 #[test]
 fn four_frame_multiref_decodes_without_total_refs_gate() {
-    let four_frame = append_multiref_third_frame_as_fourth_ivf_record();
+    let (header, [key, first, last]) = parse_multiref_fixture();
+    let four_frame = repack_multiref(
+        header,
+        &[
+            (key.frame.pts, key.frame.payload),
+            (first.frame.pts, first.frame.payload),
+            (last.frame.pts, last.frame.payload),
+            (3, last.frame.payload),
+        ],
+    );
     let options = DecodeOptions::default();
     let plan = plan_fixture(&four_frame, &options);
     assert_eq!(
@@ -1641,13 +1435,23 @@ fn four_frame_multiref_decodes_without_total_refs_gate() {
         4,
         "test fixture must exercise the former total frame-count gate"
     );
-    decode_frames_from_plan_on_pool(&four_frame, &options)
+    decode_frames_from_plan(&four_frame, &options)
         .expect("fourth multiref frame should decode after widening NumTotalRefs support");
 }
 
 #[test]
 fn multiref_runtime_does_not_preflight_future_ivf_records_after_decodable_fourth_frame() {
-    let future_state = append_future_state_record_after_fourth_multiref_candidate();
+    let (header, [key, first, last]) = parse_multiref_fixture();
+    let future_state = repack_multiref(
+        header,
+        &[
+            (key.frame.pts, key.frame.payload),
+            (first.frame.pts, first.frame.payload),
+            (last.frame.pts, last.frame.payload),
+            (3, last.frame.payload),
+            (4, multiref_sequence_obu(&key)),
+        ],
+    );
     let options = DecodeOptions::default();
     let plan = plan_fixture(&future_state, &options);
     assert_eq!(
@@ -1655,7 +1459,7 @@ fn multiref_runtime_does_not_preflight_future_ivf_records_after_decodable_fourth
         4,
         "test fixture keeps the malformed state-only IVF record after the fourth candidate"
     );
-    decode_frames_from_plan_on_pool(&future_state, &options).expect(
+    decode_frames_from_plan(&future_state, &options).expect(
         "malformed state-only IVF record after the fourth candidate should not be preflighted",
     );
 }
@@ -1667,7 +1471,7 @@ fn multiref_runtime_enforces_cumulative_output_frame_limit() {
             .limits()
             .with_max_output_frames(DecodeLimitThreshold::Max(2)),
     );
-    let Err(error) = decode_fixture_with_options(MULTIREF_FIXTURE, &options, 1) else {
+    let Err(error) = decode_frames_from_plan(MULTIREF_FIXTURE, &options) else {
         panic!("three-frame multiref fixture must exceed max_output_frames=2");
     };
     let DecodeError::Limit { source } = error else {
@@ -1686,7 +1490,7 @@ fn multiref_runtime_enforces_cumulative_reference_store_byte_limit() {
             .limits()
             .with_max_reference_store_bytes(DecodeLimitThreshold::Max(12_288)),
     );
-    let Err(error) = decode_fixture_with_options(MULTIREF_FIXTURE, &options, 1) else {
+    let Err(error) = decode_frames_from_plan(MULTIREF_FIXTURE, &options) else {
         panic!("three-frame multiref fixture must exceed two retained frame byte budget");
     };
     let DecodeError::Limit { source } = error else {

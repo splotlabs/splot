@@ -316,9 +316,14 @@ fn digest_line(name: &str) -> String {
             crate::pipeline::DecodeSession::new(core::num::NonZeroUsize::MIN, None, backend);
         let mut source =
             crate::bitstream::byte_stream::ReaderUnits::new(bytes.as_slice(), options.limits());
-        let decoded =
-            crate::pipeline::emit_frames(&mut source, &options, &session, |_| Ok(()), |_| Ok(()))
-                .is_ok();
+        let decoded = crate::pipeline::emit_frames(
+            &mut source,
+            &options,
+            &session,
+            |_| Ok(()),
+            |_, _| Ok(()),
+        )
+        .is_ok();
         (RECORDER.take().unwrap(), decoded)
     })
     .unwrap();

@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! End-to-end forced-backend parity, lifecycle, and fail-closed
+//! Forced SIMD backend parity, lifecycle, and error handling.
 
 #![expect(clippy::unwrap_used)]
 
+mod common;
+
+use common::{append_picture_raw, pictures_to_raw};
 use splot_core::stream_reader::{StreamUnit, TemporalUnitReader};
 use splot_decode::{
     DataProps, DecodeContext, DecodeError, DecodeHashReport, DecodeOptions, DecodeRuntimeConfig,
-    Decoder, DecoderSettings, FrameDelay, Picture, PictureSamples, PlaneId, SelectedBackend,
-    SendStatus, SimdPolicy, ThreadCount,
+    Decoder, DecoderSettings, FrameDelay, Picture, SelectedBackend, SendStatus, SimdPolicy,
+    ThreadCount,
 };
 
 const FIXTURES: &[(&str, &[u8])] = &[
@@ -144,31 +147,6 @@ fn collect_context_outputs(ctx: &DecodeContext, bytes: &[u8]) -> ContextOutputs 
     ContextOutputs { hash, raw, y4m }
 }
 
-fn append_raw_picture(picture: &Picture, out: &mut Vec<u8>) {
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        match picture.plane(plane) {
-            Some(PictureSamples::Eight(plane)) => {
-                plane
-                    .visible_rows()
-                    .for_each(|row| out.extend_from_slice(row));
-            }
-            Some(PictureSamples::Ten(plane)) => plane
-                .visible_rows()
-                .flatten()
-                .for_each(|sample| out.extend_from_slice(&sample.to_le_bytes())),
-            None => {}
-        }
-    }
-}
-
-fn raw_from_pictures(pictures: &[Picture]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for picture in pictures {
-        append_raw_picture(picture, &mut out);
-    }
-    out
-}
-
 fn decode_streaming_into(decoder: &mut Decoder, units: &[Vec<u8>], mut emit: impl FnMut(Picture)) {
     for unit in units {
         while decoder.send_data(unit, DataProps::default()).unwrap() == SendStatus::Full {
@@ -293,7 +271,7 @@ fn frozen_ewouth_streaming_parity() {
                 let mut decoder = frozen_stream_decoder(threads, policy, backend, &label);
                 decode_streaming_into(&mut decoder, &units, |picture| {
                     raw.clear();
-                    append_raw_picture(&picture, &mut raw);
+                    append_picture_raw(&picture, &mut raw);
                     sink.write_all(&raw).unwrap();
                     frames += 1;
                     bytes += raw.len() as u64;
@@ -382,14 +360,14 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
                 .unwrap();
                 assert_eq!(decoder.selected_backend(), expected_backend, "{label}");
                 let pass1 = decode_streaming(&mut decoder, &units);
-                assert_eq!(raw_from_pictures(&pass1), expected.raw, "stream1 {label}");
+                assert_eq!(pictures_to_raw(&pass1), expected.raw, "stream1 {label}");
                 assert_eq!(decoder.selected_backend(), expected_backend, "{label}");
                 decoder.flush();
                 assert_eq!(decoder.selected_backend(), expected_backend, "{label}");
                 let pass2 = decode_streaming(&mut decoder, &units);
-                assert_eq!(raw_from_pictures(&pass2), expected.raw, "stream2 {label}");
+                assert_eq!(pictures_to_raw(&pass2), expected.raw, "stream2 {label}");
                 assert_eq!(
-                    raw_from_pictures(&pass1),
+                    pictures_to_raw(&pass1),
                     expected.raw,
                     "pictures retained across reuse {label}"
                 );
@@ -412,7 +390,7 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
                     let skipped = decode_streaming(&mut no_grain_decoder, &units);
                     drop(no_grain_decoder);
                     assert_ne!(
-                        raw_from_pictures(&skipped),
+                        pictures_to_raw(&skipped),
                         expected.raw,
                         "skipped grain must change the output {label}"
                     );
@@ -421,7 +399,7 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
                         .map(|p| p.apply_film_grain().unwrap())
                         .collect();
                     assert_eq!(
-                        raw_from_pictures(&applied),
+                        pictures_to_raw(&applied),
                         expected.raw,
                         "reapplied grain {label}"
                     );
@@ -525,7 +503,7 @@ fn concurrent_multi_context_and_decoder_sessions_preserve_parity() {
                         .unwrap();
                         assert_eq!(decoder.selected_backend(), expected_backend, "{label}");
                         let pics = decode_streaming(&mut decoder, units);
-                        assert_eq!(raw_from_pictures(&pics), expected.raw, "stream {label}");
+                        assert_eq!(pictures_to_raw(&pics), expected.raw, "stream {label}");
                         assert_eq!(decoder.selected_backend(), expected_backend, "{label}");
                     });
                 }
@@ -564,7 +542,7 @@ fn malformed_input_and_early_drop_preserve_backend_and_recover() {
             assert_eq!(decoder.selected_backend(), expected_backend, "{label}");
             let recovered = decode_streaming(&mut decoder, &multiref_units);
             assert_eq!(
-                raw_from_pictures(&recovered),
+                pictures_to_raw(&recovered),
                 multiref_expected.raw,
                 "recovered {label}"
             );
@@ -610,7 +588,7 @@ fn malformed_input_and_early_drop_preserve_backend_and_recover() {
             "live flush {policy}"
         );
         let full = decode_streaming(&mut fresh, &opfl_units);
-        assert_eq!(raw_from_pictures(&full), opfl_expected.raw);
+        assert_eq!(pictures_to_raw(&full), opfl_expected.raw);
         assert_eq!(fresh.selected_backend(), expected_backend);
     }
 }

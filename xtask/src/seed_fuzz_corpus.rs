@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The fuzz-corpus seeding task (`cargo xtask seed-fuzz-corpus`).
-//!
-//! Materializes the curated `fuzz/corpus/<target>/` seed inputs that the CI fuzz-smoke matrix relies on, from the committed `tests/fixtures/*.av2` corpus and the `tests/conformance/vectors/**/*.ivf` AVM streams.
-//!
-//! Each fuzz target consumes a small leading config prefix before the bitstream, so the seeds prepend the matching prefix to a fixture or conformance vector, embed a few hand-tuned minimal payloads, synthesize IVF wrappers, and de-wrap IVF frames into raw OBU streams. Every helper documents the exact layout it reproduces.
+//! Prepare fuzz inputs from committed fixtures and conformance vectors.
+//! Each target needs its own configuration bytes and bitstream container.
 
 use std::path::{Path, PathBuf};
 
@@ -29,10 +26,6 @@ const RUNTIME_TARGETS: [&str; 3] = [
     "decode_runtime_y4m_bytes",
 ];
 
-/// Seeds the entire `fuzz/corpus/` tree under `root`, returning a one-line summary. Mirrors `.github/workflows/ci.yml`'s former seeding step exactly.
-///
-/// # Errors
-/// Returns an error if the fuzz target set cannot be enumerated or any seed file cannot be written.
 pub(crate) fn run_seed_fuzz_corpus(root: &Path) -> Result<()> {
     let targets = fuzz_targets(root)?;
     let summary = seed_corpus(root, &targets)?;
@@ -58,10 +51,11 @@ struct Seed {
     bytes: Vec<u8>,
 }
 
-/// Seeds every `fuzz/corpus/<target>/` directory from the committed fixtures and conformance vectors. `targets` is the full fuzz target set (every target's directory receives a raw copy of each fixture, matching the former `for target in $(cargo fuzz list)` loop).
 fn seed_corpus(root: &Path, targets: &[String]) -> Result<SeedSummary> {
-    let fixtures = load_fixtures(root)?;
-    let conformance = load_conformance(root)?;
+    let dir = root.join("tests").join("fixtures");
+    let fixtures = load_seeds(&dir, &dir, "av2", false)?;
+    let vectors = root.join("tests").join("conformance").join("vectors");
+    let conformance = load_seeds(root, &vectors, "ivf", true)?;
     for target in targets {
         let dir = corpus_dir(root, target);
         std::fs::create_dir_all(&dir)
@@ -71,15 +65,32 @@ fn seed_corpus(root: &Path, targets: &[String]) -> Result<SeedSummary> {
         }
     }
     seed_static(root)?;
-    seed_fixtures(root, &fixtures)?;
-    seed_conformance(root, &conformance)?;
+    for fixture in &fixtures {
+        let name = &fixture.name;
+        seed_prefixed(root, fixture, "", &format!("fixture-{name}"))?;
+        write_seed(
+            root,
+            "parse_ivf",
+            &format!("ivf-{name}"),
+            &ivf_wrap(&fixture.bytes),
+        )?;
+    }
+    for vector in &conformance {
+        let name = format!("conf-{}", vector.name);
+        write_seed(root, "parse_ivf", &name, &vector.bytes)?;
+        seed_prefixed(root, vector, "conf-", &name)?;
+        if let Some(obu) = ivf_dewrap(&vector.bytes) {
+            let tag = format!("{name}.obu");
+            write_seed(root, "parse_obu", &tag, &obu)?;
+            write_seed(root, "parse_bitstream", &tag, &obu)?;
+        }
+    }
     Ok(SeedSummary {
         fixtures: fixtures.len(),
         conformance: conformance.len(),
     })
 }
 
-/// Writes the hand-tuned, input-independent seeds: minimal valid payloads for the symbol-decoder, tile-payload, decode-runtime, and recon targets. The byte layouts are transcribed verbatim from the former workflow `printf` seeds.
 fn seed_static(root: &Path) -> Result<()> {
     write_seed(
         root,
@@ -124,79 +135,28 @@ fn seed_static(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Seeds the per-fixture derivatives: config-prefixed copies for the validator, planner, and decode-runtime targets, plus a synthesized IVF wrapper for `parse_ivf`.
-fn seed_fixtures(root: &Path, fixtures: &[Seed]) -> Result<()> {
-    for fixture in fixtures {
-        let name = &fixture.name;
-        let bytes = &fixture.bytes;
+fn seed_prefixed(root: &Path, seed: &Seed, tag: &str, plan_name: &str) -> Result<()> {
+    for (mode, prefix) in [
+        ("strict", VALIDATE_STRICT_PREFIX),
+        ("hls", VALIDATE_HLS_PREFIX),
+    ] {
         write_seed(
             root,
             "validate_bytes",
-            &format!("strict-{name}"),
-            &prefixed(VALIDATE_STRICT_PREFIX, bytes),
+            &format!("{tag}{mode}-{}", seed.name),
+            &prefixed(prefix, &seed.bytes),
         )?;
-        write_seed(
-            root,
-            "validate_bytes",
-            &format!("hls-{name}"),
-            &prefixed(VALIDATE_HLS_PREFIX, bytes),
-        )?;
-        write_seed(
-            root,
-            "decode_plan_bytes",
-            &format!("fixture-{name}"),
-            &prefixed(DECODE_PLAN_PREFIX, bytes),
-        )?;
-        for target in RUNTIME_TARGETS {
-            write_seed(
-                root,
-                target,
-                &format!("raw-{name}"),
-                &prefixed(RUNTIME_RAW_PREFIX, bytes),
-            )?;
-        }
-        write_seed(root, "parse_ivf", &format!("ivf-{name}"), &ivf_wrap(bytes))?;
     }
-    Ok(())
-}
-
-/// Seeds the conformance-vector derivatives: config-prefixed copies for the validator, planner, and decode-runtime targets, plus de-wrapped raw OBU streams for `parse_obu` and `parse_bitstream`.
-fn seed_conformance(root: &Path, conformance: &[Seed]) -> Result<()> {
-    for vector in conformance {
-        let name = &vector.name;
-        let bytes = &vector.bytes;
-        write_seed(root, "parse_ivf", &format!("conf-{name}"), bytes)?;
-        write_seed(
-            root,
-            "validate_bytes",
-            &format!("conf-strict-{name}"),
-            &prefixed(VALIDATE_STRICT_PREFIX, bytes),
-        )?;
-        write_seed(
-            root,
-            "validate_bytes",
-            &format!("conf-hls-{name}"),
-            &prefixed(VALIDATE_HLS_PREFIX, bytes),
-        )?;
-        write_seed(
-            root,
-            "decode_plan_bytes",
-            &format!("conf-{name}"),
-            &prefixed(DECODE_PLAN_PREFIX, bytes),
-        )?;
-        for target in RUNTIME_TARGETS {
-            write_seed(
-                root,
-                target,
-                &format!("conf-raw-{name}"),
-                &prefixed(RUNTIME_RAW_PREFIX, bytes),
-            )?;
-        }
-        if let Some(obu) = ivf_dewrap(bytes) {
-            let tag = format!("conf-{name}.obu");
-            write_seed(root, "parse_obu", &tag, &obu)?;
-            write_seed(root, "parse_bitstream", &tag, &obu)?;
-        }
+    write_seed(
+        root,
+        "decode_plan_bytes",
+        plan_name,
+        &prefixed(DECODE_PLAN_PREFIX, &seed.bytes),
+    )?;
+    let raw = prefixed(RUNTIME_RAW_PREFIX, &seed.bytes);
+    let name = format!("{tag}raw-{}", seed.name);
+    for target in RUNTIME_TARGETS {
+        write_seed(root, target, &name, &raw)?;
     }
     Ok(())
 }
@@ -244,30 +204,10 @@ fn ivf_dewrap(data: &[u8]) -> Option<Vec<u8>> {
     Some(obu)
 }
 
-/// Loads `tests/fixtures/*.av2`, sorted by path, naming each seed by its basename (matching the former `basename "$f"`).
-fn load_fixtures(root: &Path) -> Result<Vec<Seed>> {
-    let dir = root.join("tests").join("fixtures");
-    let mut paths = list_files(&dir, "av2")?;
-    paths.sort();
-    paths
-        .into_iter()
-        .map(|path| {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let bytes = std::fs::read(&path)
-                .with_context(|| format!("failed to read {}", path.display()))?;
-            Ok(Seed { name, bytes })
-        })
-        .collect()
-}
-
-/// Loads `tests/conformance/vectors/**/*.ivf`, sorted by path, naming each seed by its repo-relative path with `/` replaced by `-` (matching the former shell `tr '/' '-'` and Python `path.replace("/", "-")`).
-fn load_conformance(root: &Path) -> Result<Vec<Seed>> {
-    let dir = root.join("tests").join("conformance").join("vectors");
+/// Fixture names use the basename. Vector names include their path from the repository root.
+fn load_seeds(root: &Path, dir: &Path, ext: &str, recursive: bool) -> Result<Vec<Seed>> {
     let mut paths = Vec::new();
-    list_files_recursive(&dir, "ivf", &mut paths)?;
+    list_files(dir, ext, recursive, &mut paths)?;
     paths.sort();
     paths
         .into_iter()
@@ -298,26 +238,7 @@ fn write_seed(root: &Path, target: &str, name: &str, bytes: &[u8]) -> Result<()>
     std::fs::write(&path, bytes).with_context(|| format!("failed to write {}", path.display()))
 }
 
-/// Returns the immediate `*.ext` files under `dir`, or an empty vec if `dir` does not exist.
-fn list_files(dir: &Path, ext: &str) -> Result<Vec<PathBuf>> {
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut files = Vec::new();
-    for entry in
-        std::fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))?
-    {
-        let entry = entry.with_context(|| format!("failed to read entry in {}", dir.display()))?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some(ext) {
-            files.push(path);
-        }
-    }
-    Ok(files)
-}
-
-/// Recursively collects `*.ext` files under `dir` into `out`; a missing `dir` is a no-op.
-fn list_files_recursive(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result<()> {
+fn list_files(dir: &Path, ext: &str, recursive: bool, files: &mut Vec<PathBuf>) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
@@ -326,10 +247,10 @@ fn list_files_recursive(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result
     {
         let entry = entry.with_context(|| format!("failed to read entry in {}", dir.display()))?;
         let path = entry.path();
-        if path.is_dir() {
-            list_files_recursive(&path, ext, out)?;
+        if recursive && path.is_dir() {
+            list_files(&path, ext, true, files)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
-            out.push(path);
+            files.push(path);
         }
     }
     Ok(())

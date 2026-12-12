@@ -4,10 +4,9 @@
 //! Per-frame film grain model slot updates (`--film-grain-update`, `fgm_id`
 //! `0..=7`, § 5.14, § 5.18.10.1, § 7.3.8.8).
 
+use super::grain_streams::{decode_pictures, encode_packets, encode_units, grain_updates};
 use super::*;
-use crate::encoder::{Encoder, Packet};
-use splot_core::types::ObuType;
-use splot_decode::{DataProps, Decoder, DecoderSettings, SendStatus};
+use crate::test_support::{decode_with_options, frames_up_to, output_tlayers};
 
 /// A flat mid-gray frame with seeded noise of half-range `half_range` (on the
 /// 8-bit scale) and optional causal AR filter (`0.55 * left + 0.30 * up`).
@@ -55,71 +54,11 @@ fn scaled_noise_frame(
     SourceFrame::new(config, u64::from(seed), planes).unwrap()
 }
 
-/// Encodes `frames` through [`Encoder`] with `config` and returns packets.
-fn encode_packets(config: &Config, frames: Vec<SourceFrame>) -> Vec<Packet> {
-    let mut encoder = Encoder::new(config.clone()).unwrap();
-    for frame in frames {
-        encoder.send_frame(frame).unwrap();
-    }
-    encoder.flush().unwrap();
-    let mut packets = Vec::new();
-    while let Some(packet) = encoder.receive_packet().unwrap() {
-        packets.push(packet);
-    }
-    packets
-}
-
-/// Encodes `frames` through [`Encoder`] with `config` and returns packet units.
-fn encode_frames(config: &Config, frames: Vec<SourceFrame>) -> Vec<Vec<u8>> {
-    encode_packets(config, frames)
-        .into_iter()
-        .map(|packet| packet.data)
-        .collect()
-}
-
-/// Collects `(tlayer, updated_slot)` for every `OBU_FILM_GRAIN` in `units`.
 fn grain_obu_updates(units: &[Vec<u8>]) -> Vec<(u8, u8)> {
-    use splot_core::bitio::BitReader;
-    use splot_core::headers::film_grain::parse_film_grain;
-    use splot_core::span::ByteOffset;
-
-    let bytes = units.concat();
-    let parsed = splot_core::annexb::parse_annex_b_obus_partial(&bytes);
-    assert!(parsed.error.is_none());
-    let mut obu_updates = Vec::new();
-    for obu in &parsed.obus {
-        if obu.header.obu_type == ObuType::FilmGrain {
-            let mut reader = BitReader::new(obu.payload, ByteOffset::new(0));
-            let fg = parse_film_grain(&mut reader).unwrap();
-            for update in fg.models {
-                obu_updates.push((obu.header.temporal_layer_id.get(), update.slot));
-            }
-        }
-    }
-    obu_updates
-}
-
-/// Temporal layer of each output frame in display order, from the last frame
-/// OBU of each packet.
-fn output_tlayers(packets: &[Packet]) -> Vec<u8> {
-    let mut by_pts: Vec<(u64, u8)> = packets
-        .iter()
-        .map(|packet| {
-            let parsed = splot_core::annexb::parse_annex_b_obus_partial(&packet.data);
-            let last = parsed
-                .obus
-                .iter()
-                .rev()
-                .find(|obu| {
-                    let t = obu.header.obu_type;
-                    t.is_tile_group() || t.is_tip_frame() || t.is_sef()
-                })
-                .unwrap();
-            (packet.pts, last.header.temporal_layer_id.get())
-        })
-        .collect();
-    by_pts.sort_unstable();
-    by_pts.into_iter().map(|(_, tlayer)| tlayer).collect()
+    grain_updates(units)
+        .into_iter()
+        .map(|(layer, update)| (layer, update.slot))
+        .collect()
 }
 
 /// Time-varying noise sequence: low -> low -> clean -> high -> high ->
@@ -178,7 +117,7 @@ fn grain_slot_update_populates_reuses_skips_clean_and_evicts_lru() {
     cfg.film_grain = true;
     cfg.film_grain_update = true;
     let frame_count = 10usize;
-    let units = encode_frames(&cfg, varying_noise_frames(&cfg));
+    let units = encode_units(&cfg, varying_noise_frames(&cfg));
     let obu_updates = grain_obu_updates(&units);
     let unique_slots: std::collections::BTreeSet<u8> =
         obu_updates.iter().map(|&(_, slot)| slot).collect();
@@ -186,16 +125,7 @@ fn grain_slot_update_populates_reuses_skips_clean_and_evicts_lru() {
         unique_slots.len() >= 2,
         "expected multiple fgm_id slots updated, got {obu_updates:?}"
     );
-    let mut skip_decoder =
-        Decoder::new(DecoderSettings::default().with_skip_film_grain(true)).unwrap();
-    let mut skipped = Vec::new();
-    for unit in &units {
-        while skip_decoder.send_data(unit, DataProps::default()).unwrap() == SendStatus::Full {
-            skipped.extend(core::iter::from_fn(|| skip_decoder.get_picture().unwrap()));
-        }
-    }
-    skip_decoder.drain();
-    skipped.extend(core::iter::from_fn(|| skip_decoder.get_picture().unwrap()));
+    let skipped = decode_pictures(&units, true);
     assert_eq!(skipped.len(), frame_count);
     let noisy_frames = skipped.iter().filter(|pic| pic.has_film_grain()).count();
     let clean_frames = skipped.iter().filter(|pic| !pic.has_film_grain()).count();
@@ -219,7 +149,7 @@ fn grain_slot_update_populates_reuses_skips_clean_and_evicts_lru() {
         let mut tcfg = cfg.clone();
         tcfg.threads = splot_parallel::ThreadCount::from(threads);
         assert_eq!(
-            encode_frames(&tcfg, varying_noise_frames(&tcfg)),
+            encode_units(&tcfg, varying_noise_frames(&tcfg)),
             units,
             "threads={threads}"
         );
@@ -235,7 +165,7 @@ fn grain_slot_update_populates_reuses_skips_clean_and_evicts_lru() {
         lru_cfg.keyint = core::num::NonZeroU32::new(30).unwrap();
         lru_cfg.film_grain = true;
         lru_cfg.film_grain_update = true;
-        let lru_units = encode_frames(&lru_cfg, ten_regime_frames(&lru_cfg));
+        let lru_units = encode_units(&lru_cfg, ten_regime_frames(&lru_cfg));
         let lru_updates = grain_obu_updates(&lru_units);
         let slots_seen: std::collections::BTreeSet<u8> =
             lru_updates.iter().map(|&(_, slot)| slot).collect();
@@ -255,7 +185,7 @@ fn grain_slot_update_populates_reuses_skips_clean_and_evicts_lru() {
         assert_eq!(decoded.len(), frame_count * frame_bytes);
         let mut tcfg = lru_cfg.clone();
         tcfg.threads = splot_parallel::ThreadCount::from(2);
-        assert_eq!(encode_frames(&tcfg, ten_regime_frames(&tcfg)), lru_units);
+        assert_eq!(encode_units(&tcfg, ten_regime_frames(&tcfg)), lru_units);
     }
 }
 
@@ -292,20 +222,10 @@ fn grain_slot_update_respects_temporal_layers_and_open_loop_keys() {
         let selection = splot_decode::TemporalLayerSelection::Target(
             splot_core::types::TemporalLayerId::from_bits(max_layer),
         );
-        let ctx = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(
-            splot_parallel::ThreadCount::from(1),
-        ))
-        .unwrap();
         let options =
             splot_decode::DecodeOptions::default().with_temporal_layer_selection(selection);
-        let mut out = Vec::new();
-        ctx.decode_raw_bytes(&stream, options, &mut out).unwrap();
-        let expected: Vec<u8> = full
-            .chunks_exact(frame_bytes)
-            .zip(&tlayers)
-            .filter(|&(_, &tlayer)| tlayer <= max_layer)
-            .flat_map(|(frame, _)| frame.iter().copied())
-            .collect();
+        let out = decode_with_options(&stream, &options);
+        let expected = frames_up_to(&full, &tlayers, max_layer);
         assert_eq!(
             out.len(),
             expected.len(),
@@ -320,19 +240,19 @@ fn grain_slot_update_respects_temporal_layers_and_open_loop_keys() {
     );
     let mut tcfg = cfg.clone();
     tcfg.threads = splot_parallel::ThreadCount::from(2);
-    assert_eq!(encode_frames(&tcfg, varying_noise_frames(&tcfg)), units);
+    assert_eq!(encode_units(&tcfg, varying_noise_frames(&tcfg)), units);
 
     let mut olk_cfg = config(128, 96, BitDepth::Eight, 6, 120);
     olk_cfg.keyint = core::num::NonZeroU32::new(4).unwrap();
     olk_cfg.film_grain = true;
     olk_cfg.film_grain_update = true;
     olk_cfg.preset_overrides = vec![("open_loop_key".to_owned(), "1".to_owned())];
-    let olk_units = encode_frames(&olk_cfg, varying_noise_frames(&olk_cfg));
+    let olk_units = encode_units(&olk_cfg, varying_noise_frames(&olk_cfg));
     assert_eq!(decode(&olk_units.concat()).len(), frame_count * frame_bytes);
     let mut olk_t2 = olk_cfg.clone();
     olk_t2.threads = splot_parallel::ThreadCount::from(2);
     assert_eq!(
-        encode_frames(&olk_t2, varying_noise_frames(&olk_t2)),
+        encode_units(&olk_t2, varying_noise_frames(&olk_t2)),
         olk_units
     );
 }
@@ -396,7 +316,7 @@ fn avm_decodes_grain_slot_update_like_splot() {
         } else {
             varying_noise_frames(&cfg)
         };
-        let units = encode_frames(&cfg, frames);
+        let units = encode_units(&cfg, frames);
         let splot = decode(&units.concat());
         let avm = avm_decode(&avmdec, &units, (128, 96), bit_depth, name);
         assert!(avm == splot, "{name}: AVM output differs");

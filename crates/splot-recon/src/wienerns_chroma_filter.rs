@@ -220,24 +220,6 @@ where
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn wiener_ns_filter_chroma_block_padded_into<O: ReconSample, T: ReconSample>(
-    output: &mut [O],
-    params: &WienerNsChromaFilter<'_>,
-    chroma: (&[&[T]], usize),
-    luma: Option<(&[&[T]], usize)>,
-    scratch: &mut WienerNsChromaScratch,
-) -> Result<()> {
-    wiener_ns_filter_chroma_block_padded_into_with(
-        crate::test_backend(),
-        output,
-        params,
-        chroma,
-        luma,
-        scratch,
-    )
-}
-
 /// Applies chroma Wiener NS filtering from padded `(chroma_rows, col)` and optional luma rows.
 #[inline]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]

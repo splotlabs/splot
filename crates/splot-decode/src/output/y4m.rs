@@ -10,11 +10,11 @@ use std::io::Write;
 use splot_core::ivf::IvfHeader;
 use splot_recon::{BitDepth, DecodedFrame, ReconSample, Y4mError, Y4mFrameRate, Y4mWriter};
 
-use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
 use crate::output::film_grain::GrainPlanes;
 use crate::pipeline::PipelineDecodedFrame;
+use crate::{DecodeOptions, PictureFrame};
 
 pub(crate) fn write_y4m_stream_to_writer(
     source: &mut dyn UnitSource,
@@ -33,7 +33,7 @@ pub(crate) fn write_y4m_stream_to_writer(
         options,
         session,
         |header| preflight_y4m_source(header, frame_rate_override),
-        |output| {
+        |output, pool| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
             let rate = output.frame_rate;
             let frame_rate = || {
@@ -46,16 +46,19 @@ pub(crate) fn write_y4m_stream_to_writer(
                 PipelineDecodedFrame::Ten(_) => BitDepth::Ten,
             };
             ensure_y4m_sample_bit_depth(&mut sample_bit_depth, bit_depth)?;
-            let grain = output.output_grain(options);
-            let mut y4m = (&mut writer, &mut target);
-            spare.write_display(
-                session,
+            match spare.display(
+                session.backend().backend(),
                 &frame,
-                grain,
-                &mut y4m,
-                |(writer, target), display| write_y4m_frame(writer, target, display, frame_rate),
-                |(writer, target), display| write_y4m_frame(writer, target, display, frame_rate),
-            )
+                output.output_grain(options),
+                pool,
+            )? {
+                PictureFrame::Eight(display) => {
+                    write_y4m_frame(&mut writer, &mut target, display, frame_rate)
+                }
+                PictureFrame::Ten(display) => {
+                    write_y4m_frame(&mut writer, &mut target, display, frame_rate)
+                }
+            }
         },
     )?;
     let mut writer = writer.ok_or_else(|| {
@@ -89,7 +92,7 @@ fn write_y4m_frame<'w, T: ReconSample>(
     frame: &DecodedFrame<T>,
     frame_rate: impl FnOnce() -> std::result::Result<Y4mFrameRate, Y4mError>,
 ) -> Result<()> {
-    let mut active = if let Some(active) = writer.take() {
+    let active = if let Some(active) = writer.as_mut() {
         active
     } else {
         let output = output.take().ok_or_else(|| {
@@ -99,10 +102,10 @@ fn write_y4m_frame<'w, T: ReconSample>(
             )
         })?;
         let frame_rate = frame_rate().map_err(map_y4m_writer_error)?;
-        Y4mWriter::from_frame(output, frame, frame_rate).map_err(map_y4m_writer_error)?
+        writer
+            .insert(Y4mWriter::from_frame(output, frame, frame_rate).map_err(map_y4m_writer_error)?)
     };
     active.write_frame(frame).map_err(map_y4m_writer_error)?;
-    *writer = Some(active);
     Ok(())
 }
 
@@ -113,12 +116,6 @@ fn map_y4m_writer_error(source: Y4mError) -> DecodeOutputError {
         }
         source => DecodeOutputError::y4m(DecodeOutputOperation::SerializeY4m, source),
     }
-}
-
-fn preflight_y4m_header(header: IvfHeader) -> Result<()> {
-    Y4mFrameRate::new(header.timebase_denominator, header.timebase_numerator)
-        .map_err(|source| DecodeOutputError::y4m(DecodeOutputOperation::SerializeY4m, source))?;
-    Ok(())
 }
 
 fn preflight_y4m_source(
@@ -134,7 +131,9 @@ fn preflight_y4m_source(
             "Y4M output for raw Annex B requires a caller-provided frame rate",
         )
     })?;
-    preflight_y4m_header(header)
+    Y4mFrameRate::new(header.timebase_denominator, header.timebase_numerator)
+        .map_err(map_y4m_writer_error)?;
+    Ok(())
 }
 
 #[cfg(test)]

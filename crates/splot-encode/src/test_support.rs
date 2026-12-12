@@ -3,12 +3,40 @@
 
 //! Decoder oracles and helpers shared by the encoder tests.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
-use splot_decode::{DecodeContext, DecodeOptions, DecodeRuntimeConfig};
+use crate::encoder::{CodedFrame, FrameCoder};
+use crate::gop::{GopFrame, GopPlanner, GopStep};
+use crate::intra_frame::IntraFrameCoder;
+use crate::{Config, Encoder, Packet, PixelFormat, Preset, RateControlMode, SourceFrame};
+use crate::{Result, grain};
+use splot_core::headers::frame::FrameSize;
+use splot_core::types::{ExtendedLayerId, ObuType};
+use splot_decode::{DecodeContext, DecodeOptions, DecodeRuntimeConfig, OperatingPointSelection};
 use splot_parallel::ThreadCount;
 use splot_recon::BitDepth;
+
+pub(crate) fn encode_units(
+    config: &Config,
+    frames: impl IntoIterator<Item = SourceFrame>,
+) -> Vec<Vec<u8>> {
+    let mut enc = Encoder::new(config.clone()).unwrap();
+    let mut packets = Vec::new();
+    for frame in frames {
+        enc.send_frame(frame).unwrap();
+        while let Some(pkt) = enc.receive_packet().unwrap() {
+            packets.push(pkt.data);
+        }
+    }
+    enc.flush().unwrap();
+    while let Some(pkt) = enc.receive_packet().unwrap() {
+        packets.push(pkt.data);
+    }
+    packets
+}
 
 /// Planes as the decoder's raw output: `u8` samples at 8 bits, little-endian
 /// `u16` samples otherwise.
@@ -28,13 +56,318 @@ pub(crate) fn raw_bytes<'a>(
     out
 }
 
+type LayeredRecons = BTreeMap<(u64, u8), Vec<u8>>;
+
+/// Records encoder recon bytes keyed by `(display_index, mlayer_id)`.
+struct LayeredRecording {
+    coder: IntraFrameCoder,
+    bit_depth: BitDepth,
+    recons: Arc<Mutex<LayeredRecons>>,
+}
+
+impl FrameCoder for LayeredRecording {
+    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
+        let coded = self.coder.encode_wave(wave)?;
+        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
+            let recon = raw_bytes(frame.recon.iter().map(Vec::as_slice), self.bit_depth);
+            self.recons
+                .lock()
+                .unwrap()
+                .insert((plan.display_index, plan.mlayer.get()), recon);
+        }
+        Ok(coded)
+    }
+
+    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
+        self.coder.commit(frame)
+    }
+
+    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
+        self.coder.start_wave(first)
+    }
+
+    fn show_existing_frame(
+        &mut self,
+        slot: u32,
+        order_hint: Option<u32>,
+        flags: crate::gop::ShowExistingFlags,
+        display_index: u64,
+    ) -> Result<Vec<u8>> {
+        self.coder
+            .show_existing_frame(slot, order_hint, flags, display_index)
+    }
+
+    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
+        self.coder.set_block_importance(importance);
+    }
+
+    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
+        self.coder.pool()
+    }
+
+    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
+        self.coder.set_open_loop_motion(motion);
+    }
+
+    fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
+        self.coder.start_sequence(first)
+    }
+
+    fn start_grain_wave(&mut self) {
+        self.coder.start_grain_wave();
+    }
+
+    fn prepare_frame_grain(&mut self, input: grain::GrainInput<'_>, plan: &GopFrame) -> Result<()> {
+        self.coder.prepare_frame_grain(input, plan)
+    }
+
+    fn prepare_sef_grain(
+        &mut self,
+        input: grain::GrainInput<'_>,
+        slot: u32,
+        leading: bool,
+    ) -> Result<()> {
+        self.coder.prepare_sef_grain(input, slot, leading)
+    }
+
+    fn set_decision_trace(&mut self, spec: Option<crate::trace::FrameSpec>) {
+        self.coder.set_decision_trace(spec);
+    }
+}
+
+pub(crate) fn encode_layers(
+    cfg: &Config,
+    frames: impl IntoIterator<Item = SourceFrame>,
+) -> (Vec<Packet>, LayeredRecons) {
+    let recons = Arc::default();
+    let coder = LayeredRecording {
+        coder: IntraFrameCoder::new(cfg).unwrap(),
+        bit_depth: cfg.bit_depth,
+        recons: Arc::clone(&recons),
+    };
+    let mut encoder = Encoder::with_coder(cfg.clone(), Box::new(coder)).unwrap();
+    let mut packets = Vec::new();
+    for frame in frames {
+        encoder.send_frame(frame).unwrap();
+        while let Some(packet) = encoder.receive_packet().unwrap() {
+            packets.push(packet);
+        }
+    }
+    encoder.flush().unwrap();
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        packets.push(packet);
+    }
+    let layers = std::mem::take(&mut *recons.lock().unwrap());
+    (packets, layers)
+}
+
+pub(crate) fn encode_base_layer(
+    cfg: &Config,
+    frames: impl IntoIterator<Item = SourceFrame>,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let (packets, layers) = encode_layers(cfg, frames);
+    let units = packets.into_iter().map(|packet| packet.data).collect();
+    let base = layers
+        .into_iter()
+        .filter_map(|((_, layer), bytes)| (layer == 0).then_some(bytes))
+        .collect();
+    (units, base)
+}
+
+/// Rich moving test pattern so inter prediction, motion search, and all loop filters engage.
+pub(crate) fn moving_frames(config: &Config, count: usize) -> Vec<SourceFrame> {
+    let sizes = config.plane_sizes().unwrap();
+    let max_val = u32::from(config.bit_depth.max_sample());
+    let shift = config.bit_depth.bits() - 8;
+    (0..count)
+        .map(|f| {
+            let mut planes: [Vec<u16>; 3] = Default::default();
+            for (p, (out, &size)) in planes.iter_mut().zip(&sizes).enumerate() {
+                let (w, h) = (size.width(), size.height());
+                out.reserve(w * h);
+                for y in 0..h {
+                    for x in 0..w {
+                        let sx = x.wrapping_add(f * 3) as u32;
+                        let sy = y.wrapping_add(f * 2) as u32;
+                        let wave =
+                            ((sx * 7 + sy * 11 + (sx ^ sy) * 3 + (p as u32) * 37) % 220) + 16;
+                        out.push(((wave << shift).min(max_val)) as u16);
+                    }
+                }
+            }
+            SourceFrame::new(config, f as u64, planes).unwrap()
+        })
+        .collect()
+}
+
+pub(crate) struct EncodedRun {
+    pub(crate) units: Vec<Vec<u8>>,
+    pub(crate) recons: Vec<Vec<u8>>,
+    pub(crate) dims: Vec<(u32, u32)>,
+}
+
+/// Encodes `frames` with `IntraFrameCoder` directly in IPPP coding order so we capture
+/// exact per-frame encoder reconstructions alongside the Annex B units.
+pub(crate) fn encode_ippp_with_recon(
+    config: &Config,
+    frames: &[SourceFrame],
+    qp: u16,
+) -> EncodedRun {
+    let mut coder = IntraFrameCoder::new(config).unwrap();
+    let mut planner = GopPlanner::new(config.keyint, 1);
+    let mut units = Vec::new();
+    let mut recons = Vec::new();
+    let mut dims = Vec::new();
+    for (idx, frame) in frames.iter().enumerate() {
+        let steps = planner.plan(1).unwrap();
+        let &[GopStep::Code(mut plan)] = steps.as_slice() else {
+            panic!("expected single IPPP code step");
+        };
+        let (width, height) = config
+            .scheduled_dimensions(idx as u64)
+            .unwrap_or((config.width, config.height));
+        let resized;
+        let coded_source = if (width, height) != (config.width, config.height) {
+            resized = frame.resized_to(width, height, config).unwrap();
+            &resized
+        } else {
+            frame
+        };
+        let bridges = if config.bridge_frames {
+            coder
+                .emit_bridges(&mut plan, FrameSize::new(width, height), 0)
+                .unwrap()
+        } else {
+            Vec::new()
+        };
+        let mut coded = coder
+            .encode_wave(&[(coded_source, plan, qp)])
+            .unwrap()
+            .pop()
+            .unwrap();
+        coder.commit(&mut coded).unwrap();
+        recons.push(raw_bytes(
+            coded.recon.iter().map(Vec::as_slice),
+            config.bit_depth,
+        ));
+        units.push(if bridges.is_empty() {
+            coded.temporal_unit
+        } else {
+            let mut unit = bridges;
+            unit.extend(coded.temporal_unit);
+            unit
+        });
+        dims.push((width, height));
+    }
+    EncodedRun {
+        units,
+        recons,
+        dims,
+    }
+}
+
+/// Builds a config with all in-loop filters (deblock, CDEF, CCSO, GDF, LR) enabled.
+pub(crate) fn all_filters_config(
+    width: u32,
+    height: u32,
+    bit_depth: BitDepth,
+    chroma: PixelFormat,
+    schedule: Vec<u8>,
+) -> Config {
+    let mut config = Config::new(width, height);
+    config.bit_depth = bit_depth;
+    config.chroma = chroma;
+    config.preset = Preset::new(9).unwrap();
+    config.rate_control = RateControlMode::ConstantQp { qp: 100 };
+    config.resize_schedule = schedule;
+    config.preset_overrides = vec![
+        ("mini_gop_size".to_owned(), "1".to_owned()),
+        ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
+        ("loop_filter_search".to_owned(), "1".to_owned()),
+        ("cdef_strengths".to_owned(), "2".to_owned()),
+        ("ccso_candidates".to_owned(), "1".to_owned()),
+        ("gdf_candidates".to_owned(), "1".to_owned()),
+        ("lr_unit_sizes".to_owned(), "1".to_owned()),
+        ("wiener_ns".to_owned(), "1".to_owned()),
+        ("wiener_ns_chroma".to_owned(), "1".to_owned()),
+        ("mv_prediction".to_owned(), "true".to_owned()),
+        ("compound_candidates".to_owned(), "2".to_owned()),
+        ("warp".to_owned(), "1".to_owned()),
+    ];
+    config
+}
+
+pub(crate) fn check_resize_threads(base: &Config) -> Vec<u8> {
+    let frames = moving_frames(base, 6);
+    let encode = |threads: usize| {
+        let mut cfg = base.clone();
+        cfg.threads = ThreadCount::from(threads);
+        encode_units(&cfg, frames.clone()).concat()
+    };
+    let stream = encode(1);
+    for threads in [2, 8] {
+        assert_eq!(
+            stream,
+            encode(threads),
+            "1 vs {threads} threads must be byte-identical"
+        );
+    }
+    stream
+}
+
 /// The raw splot-decode output of an Annex B stream.
 pub(crate) fn decode(annexb: &[u8]) -> Vec<u8> {
+    decode_with_options(annexb, &DecodeOptions::default())
+}
+
+pub(crate) fn decode_with_options(annexb: &[u8], options: &DecodeOptions) -> Vec<u8> {
     let ctx = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1))).unwrap();
     let mut out = Vec::new();
-    ctx.decode_raw_bytes(annexb, DecodeOptions::default(), &mut out)
-        .unwrap();
+    ctx.decode_raw_bytes(annexb, *options, &mut out).unwrap();
     out
+}
+
+pub(crate) const fn codes_frame(obu_type: ObuType) -> bool {
+    obu_type.is_tile_group() || obu_type.is_tip_frame() || obu_type.is_sef()
+}
+
+pub(crate) fn decode_local_op(units: &[u8], op_index: u8) -> Vec<u8> {
+    let selection = OperatingPointSelection::Local {
+        xlayer_id: ExtendedLayerId::from_bits(0),
+        ops_id: 0,
+        op_index,
+    };
+    let options = DecodeOptions::default().with_operating_point_selection(selection);
+    decode_with_options(units, &options)
+}
+
+/// Display order follows packet timestamps. The last frame OBU gives the output layer.
+pub(crate) fn output_tlayers(packets: &[Packet]) -> Vec<u8> {
+    let mut by_pts: Vec<(u64, u8)> = packets
+        .iter()
+        .map(|packet| {
+            let parsed = splot_core::annexb::parse_annex_b_obus_partial(&packet.data);
+            assert!(parsed.error.is_none());
+            let last = parsed
+                .obus
+                .iter()
+                .rfind(|obu| codes_frame(obu.header.obu_type))
+                .unwrap();
+            (packet.pts, last.header.temporal_layer_id.get())
+        })
+        .collect();
+    by_pts.sort_unstable();
+    by_pts.into_iter().map(|(_, tlayer)| tlayer).collect()
+}
+
+pub(crate) fn frames_up_to(expected: &[u8], tlayers: &[u8], n: u8) -> Vec<u8> {
+    let frame_bytes = expected.len() / tlayers.len();
+    expected
+        .chunks(frame_bytes)
+        .zip(tlayers)
+        .filter(|&(_, &tlayer)| tlayer <= n)
+        .flat_map(|(frame, _)| frame.iter().copied())
+        .collect()
 }
 
 /// Runs `check` on every case in order; `cargo test` already runs tests across
@@ -87,22 +420,28 @@ pub(crate) fn avm_decode(
 pub(crate) fn avm_decode_with_args(
     avmdec: &Path,
     units: &[Vec<u8>],
-    (width, height): (u32, u32),
+    size: (u32, u32),
     bit_depth: BitDepth,
     name: &str,
     extra_args: &[&str],
 ) -> Vec<u8> {
+    let ivf = avm_ivf(units, size);
+    run_avm(avmdec, name, "ivf", &ivf, Some(bit_depth), extra_args)
+}
+
+pub(crate) fn avm_decode_annexb(
+    avmdec: &Path,
+    annexb: &[u8],
+    bit_depth: BitDepth,
+    name: &str,
+    extra_args: &[&str],
+) -> Vec<u8> {
+    run_avm(avmdec, name, "obu", annexb, Some(bit_depth), extra_args)
+}
+
+fn avm_ivf(units: &[Vec<u8>], (width, height): (u32, u32)) -> Vec<u8> {
     let delimiter = crate::headers::encode_temporal_delimiter_obu().unwrap();
-    let mut records: Vec<Vec<u8>> = Vec::new();
-    for unit in units {
-        match records.last_mut() {
-            Some(record) if !unit.starts_with(&delimiter) => record.extend_from_slice(unit),
-            _ => records.push(unit.clone()),
-        }
-    }
-    let units = records.as_slice();
-    let work = std::env::temp_dir().join(format!("splot-encode-avm-{}", std::process::id()));
-    std::fs::create_dir_all(&work).unwrap();
+    let records = || units.chunk_by(|_, next| !next.starts_with(&delimiter));
     let mut ivf = Vec::new();
     splot_core::ivf::write_ivf_header(
         &mut ivf,
@@ -112,28 +451,50 @@ pub(crate) fn avm_decode_with_args(
             height as u16,
             30,
             1,
-            units.len() as u32,
+            records().count() as u32,
         ),
     )
     .unwrap();
-    for (pts, unit) in units.iter().enumerate() {
-        splot_core::ivf::write_ivf_frame(&mut ivf, pts as u64, unit).unwrap();
+    for (pts, record) in records().enumerate() {
+        let data = match record {
+            [unit] => unit,
+            _ => &record.concat(),
+        };
+        splot_core::ivf::write_ivf_frame(&mut ivf, pts as u64, data).unwrap();
     }
-    let input = work.join(format!("{name}.ivf"));
+    ivf
+}
+
+fn run_avm(
+    avmdec: &Path,
+    name: &str,
+    extension: &str,
+    bytes: &[u8],
+    bit_depth: Option<BitDepth>,
+    extra_args: &[&str],
+) -> Vec<u8> {
+    let work = std::env::temp_dir().join(format!("splot-encode-avm-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let input = work.join(format!("{name}.{extension}"));
     let output = work.join(format!("{name}.yuv"));
-    std::fs::write(&input, &ivf).unwrap();
-    let status = Command::new(avmdec)
-        .arg(&input)
-        .arg("--rawvideo")
-        .arg(format!("--output-bit-depth={}", bit_depth.bits()))
+    std::fs::write(&input, bytes).unwrap();
+    let mut command = Command::new(avmdec);
+    command.arg(&input).arg("--rawvideo");
+    if let Some(depth) = bit_depth {
+        command.arg(format!("--output-bit-depth={}", depth.bits()));
+    }
+    let out = command
         .args(extra_args)
         .arg("-o")
         .arg(&output)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success(), "avmdec failed on {name}");
+    assert!(
+        out.status.success(),
+        "avmdec failed on {name} {extra_args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::fs::read(&output).unwrap()
 }
 
@@ -219,46 +580,8 @@ pub(crate) fn avm_decode_segments(
     name: &str,
 ) -> Vec<Vec<u8>> {
     assert!(!frames.is_empty(), "{name}: empty frame layout list");
-    let delimiter = crate::headers::encode_temporal_delimiter_obu().unwrap();
-    let mut records: Vec<Vec<u8>> = Vec::new();
-    for unit in units {
-        match records.last_mut() {
-            Some(record) if !unit.starts_with(&delimiter) => record.extend_from_slice(unit),
-            _ => records.push(unit.clone()),
-        }
-    }
-    let work = std::env::temp_dir().join(format!("splot-encode-avm-{}", std::process::id()));
-    std::fs::create_dir_all(&work).unwrap();
-    let mut ivf = Vec::new();
-    splot_core::ivf::write_ivf_header(
-        &mut ivf,
-        &splot_core::ivf::IvfHeader::new(
-            *b"AV02",
-            frames[0].width as u16,
-            frames[0].height as u16,
-            30,
-            1,
-            records.len() as u32,
-        ),
-    )
-    .unwrap();
-    for (pts, unit) in records.iter().enumerate() {
-        splot_core::ivf::write_ivf_frame(&mut ivf, pts as u64, unit).unwrap();
-    }
-    let input = work.join(format!("{name}.ivf"));
-    let output = work.join(format!("{name}.yuv"));
-    std::fs::write(&input, &ivf).unwrap();
-    let status = Command::new(avmdec)
-        .arg(&input)
-        .arg("--rawvideo")
-        .arg("-o")
-        .arg(&output)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success(), "avmdec failed on {name}");
-    let raw = std::fs::read(&output).unwrap();
+    let ivf = avm_ivf(units, (frames[0].width, frames[0].height));
+    let raw = run_avm(avmdec, name, "ivf", &ivf, None, &[]);
     let expected: usize = frames.iter().map(|f| f.byte_len()).sum();
     assert_eq!(
         raw.len(),

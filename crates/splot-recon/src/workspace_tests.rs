@@ -29,7 +29,7 @@ fn workspace_allocates_planes_writes_reads_and_freezes() {
     assert_eq!(ws.plane(PlaneId::V).unwrap().storage_size(), sz(8, 8));
 
     let patch: Vec<u16> = (0..16).map(|i| 100 + i).collect();
-    ws.write_rect(PlaneId::Y, rc(4, 4, 4, 4), &patch, 4)
+    ws.write_rect_with(crate::test_backend(), PlaneId::Y, rc(4, 4, 4, 4), &patch, 4)
         .unwrap();
     for r in 0..4 {
         for c in 0..4 {
@@ -59,6 +59,7 @@ fn workspace_allocates_planes_writes_reads_and_freezes() {
 
 #[test]
 fn workspace_rejects_invalid_geometry_and_out_of_range_samples() {
+    let backend = crate::test_backend();
     let mono = info(BitDepth::Eight, PixelFormat::Monochrome, 8, 8);
     let mut ws = CurrentFrameWorkspace::<u8>::new(mono, 128).unwrap();
     assert!(matches!(
@@ -70,11 +71,11 @@ fn workspace_rejects_invalid_geometry_and_out_of_range_samples() {
         Err(ReconError::WorkspaceRectOutOfBounds { .. })
     ));
     assert!(matches!(
-        ws.write_rect(PlaneId::Y, rc(0, 0, 4, 4), &[0; 16], 3),
+        ws.write_rect_with(backend, PlaneId::Y, rc(0, 0, 4, 4), &[0; 16], 3),
         Err(ReconError::StrideTooSmall { .. })
     ));
     assert!(matches!(
-        ws.write_rect(PlaneId::Y, rc(0, 0, 4, 4), &[0; 8], 4),
+        ws.write_rect_with(backend, PlaneId::Y, rc(0, 0, 4, 4), &[0; 8], 4),
         Err(ReconError::BufferLengthMismatch { .. })
     ));
     assert!(matches!(
@@ -92,7 +93,7 @@ fn workspace_rejects_invalid_geometry_and_out_of_range_samples() {
     ));
     let mut ws10 = CurrentFrameWorkspace::<u16>::new(fi10, 0).unwrap();
     assert!(matches!(
-        ws10.write_rect(PlaneId::Y, rc(0, 0, 2, 2), &[0, 0, 1024, 0], 2),
+        ws10.write_rect_with(backend, PlaneId::Y, rc(0, 0, 2, 2), &[0, 0, 1024, 0], 2),
         Err(ReconError::SampleOutOfRange { .. })
     ));
 }
@@ -153,29 +154,17 @@ fn residual_blocks_clipped_by_the_frame_edge_add_column_aligned() {
 
 #[test]
 fn surfaces_frame_rect_and_owned_rect_support_writes_and_residuals() {
+    let backend = crate::test_backend();
     let fi = info(BitDepth::Eight, PixelFormat::Yuv420, 16, 16);
     let mut ws = CurrentFrameWorkspace::<u8>::new(fi, 10).unwrap();
     {
         let mut s = CurrentFrameSurface::Frame(&mut ws);
-        s.write_u16_rect_with(
-            crate::test_backend(),
-            PlaneId::Y,
-            rc(0, 0, 4, 4),
-            &[20; 16],
-            4,
-        )
-        .unwrap();
-        s.add_residual_rect_block(PlaneId::Y, 0, 0, block(2, 2), &[5; 16])
+        s.write_u16_rect_with(backend, PlaneId::Y, rc(0, 0, 4, 4), &[20; 16], 4)
             .unwrap();
-        s.add_constant_residual_rect_block_with(
-            crate::test_backend(),
-            PlaneId::Y,
-            0,
-            0,
-            block(2, 2),
-            -3,
-        )
-        .unwrap();
+        s.add_residual_rect_block_with(backend, PlaneId::Y, 0, 0, block(2, 2), &[5; 16])
+            .unwrap();
+        s.add_constant_residual_rect_block_with(backend, PlaneId::Y, 0, 0, block(2, 2), -3)
+            .unwrap();
     }
     assert_eq!(ws.reconstructed_sample(PlaneId::Y, 0, 0).unwrap(), 22);
 
@@ -184,9 +173,9 @@ fn surfaces_frame_rect_and_owned_rect_support_writes_and_residuals() {
             .unwrap();
     {
         let mut s = CurrentFrameSurface::OwnedRect(&mut owned);
-        s.write_rect(PlaneId::Y, rc(0, 0, 4, 4), &[50; 16], 4)
+        s.write_rect_with(backend, PlaneId::Y, rc(0, 0, 4, 4), &[50; 16], 4)
             .unwrap();
-        s.add_residual_rect_block(PlaneId::Y, 0, 0, block(2, 2), &[10; 16])
+        s.add_residual_rect_block_with(backend, PlaneId::Y, 0, 0, block(2, 2), &[10; 16])
             .unwrap();
         assert_eq!(
             s.rect_rows(PlaneId::Y, rc(0, 0, 4, 1)).unwrap().next(),
@@ -216,10 +205,10 @@ fn surfaces_frame_rect_and_owned_rect_support_writes_and_residuals() {
     .unwrap();
     {
         let mut s = CurrentFrameSurface::Rect(&mut rect_target);
-        s.write_rect(PlaneId::Y, rc(0, 8, 4, 4), &[33; 16], 4)
+        s.write_rect_with(backend, PlaneId::Y, rc(0, 8, 4, 4), &[33; 16], 4)
             .unwrap();
         assert!(matches!(
-            s.write_rect(PlaneId::Y, rc(0, 0, 4, 4), &[1; 16], 4),
+            s.write_rect_with(backend, PlaneId::Y, rc(0, 0, 4, 4), &[1; 16], 4),
             Err(ReconError::InvalidBounds { .. })
         ));
     }

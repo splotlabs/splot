@@ -99,11 +99,7 @@ pub(in crate::validator::tests) fn seq_header_obu_lcr_ref(
         seq_lcr_id,
         0,
     );
-    if xlayer == 0 {
-        annex_b_obu(0x04, &payload)
-    } else {
-        annex_b_obu_with_header(&layer_obu_header(1, 0, 0, xlayer), &payload)
-    }
+    sequence_obu(xlayer, &payload)
 }
 
 pub(in crate::validator::tests) fn lcr_msdo_stream(

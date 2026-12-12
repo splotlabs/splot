@@ -277,6 +277,21 @@ mod tests {
         }
     }
     #[test]
+    fn metadata_unit_preserves_partial_byte_on_size_error() {
+        let mut unit = hdr_cll_group_unit().unit.unwrap();
+        unit.payload_size = 3;
+        let mut writer = BitWriter::new();
+        writer.write_bits(0xA, 4).unwrap();
+        assert_eq!(
+            write_metadata_unit(&mut writer, &unit, &[]),
+            Err(WriteError::NonCanonicalMetadata { what: "payload_overflows_size" })
+        );
+        assert_eq!(writer.bit_len(), 4);
+        unit.payload_size = 4;
+        write_metadata_unit(&mut writer, &unit, &[]).unwrap();
+        assert_eq!(writer.into_bytes(), [0xA1, 0x23, 0x45, 0x67, 0x80]);
+    }
+    #[test]
     fn short_and_payload_reject_non_canonical_before_write() {
         let mut bad_layer = short_obu(MetadataType::HdrCll, 1, None, true);
         bad_layer.muh_layer_idc = 8;

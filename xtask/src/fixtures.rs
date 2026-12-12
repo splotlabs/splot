@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
+use crate::conformance::Expect;
 use crate::util::{run_git, sha256_hex};
 
 /// The canonical parse-error rule id: the sole `diagnostics` entry a `parse-error` fixture's `expect` arm must contain.
@@ -53,23 +54,6 @@ enum Category {
     ParseError,
 }
 
-/// The expected validation outcome. `expect = "clean"` deserializes from the bare string; `expect = { diagnostics = [...] }` from the table.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum Expect {
-    /// `expect = "clean"`: the validator must report zero errors.
-    Clean(CleanTag),
-    /// `expect = { diagnostics = [rule_id, ...] }`: the exact error rule-id set.
-    Diagnostics { diagnostics: Vec<String> },
-}
-
-/// The literal `"clean"` string tag for [`Expect::Clean`].
-#[derive(Debug, Deserialize)]
-enum CleanTag {
-    #[serde(rename = "clean")]
-    Clean,
-}
-
 /// Returns `true` when `s` is exactly 64 lowercase hex characters.
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64
@@ -81,9 +65,9 @@ fn is_sha256_hex(s: &str) -> bool {
 fn validate_metadata(entry: &FixtureEntry) -> Vec<String> {
     let mut problems = Vec::new();
     let label = if entry.name.is_empty() {
-        entry.path.clone()
+        &entry.path
     } else {
-        entry.name.clone()
+        &entry.name
     };
     if entry.name.is_empty() {
         problems.push(format!(
@@ -116,7 +100,7 @@ fn validate_metadata(entry: &FixtureEntry) -> Vec<String> {
             "fixture `{label}`: empty `diagnostics` set; use `expect = \"clean\"` instead"
         ));
     }
-    if let Some(problem) = category_expect_consistency(&label, entry.category, &entry.expect) {
+    if let Some(problem) = category_expect_consistency(label, entry.category, &entry.expect) {
         problems.push(problem);
     }
     problems
@@ -233,6 +217,7 @@ fn short(hash: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conformance::CleanTag;
     fn entry(category: Category, expect: Expect) -> FixtureEntry {
         FixtureEntry {
             name: "x".to_owned(),

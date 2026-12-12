@@ -18,10 +18,9 @@ use splot_recon::{BitDepth, PixelFormat};
 
 use super::*;
 use crate::config::{Config, RateControlMode, TileLayout};
-use crate::encoder::Encoder;
 use crate::error::Error;
 use crate::preset::Preset;
-use crate::test_support::{assert_same_samples, avm_decode, avm_decoder, decode};
+use crate::test_support::{assert_same_samples, avm_decode, avm_decoder, decode, encode_units};
 
 /// Independent brute-force § 7.2 `bru_region_valid()` checker for tests.
 fn bru_region_valid_reference(sb_rows: usize, sb_cols: usize, modes: &[BruMode]) -> bool {
@@ -248,22 +247,6 @@ fn patch_luma_rect(
     SourceFrame::new(config, pts, planes).unwrap()
 }
 
-fn encode_frames(config: &Config, frames: impl IntoIterator<Item = SourceFrame>) -> Vec<Vec<u8>> {
-    let mut enc = Encoder::new(config.clone()).unwrap();
-    let mut packets = Vec::new();
-    for frame in frames {
-        enc.send_frame(frame).unwrap();
-        while let Some(pkt) = enc.receive_packet().unwrap() {
-            packets.push(pkt.data);
-        }
-    }
-    enc.flush().unwrap();
-    while let Some(pkt) = enc.receive_packet().unwrap() {
-        packets.push(pkt.data);
-    }
-    packets
-}
-
 /// Summary of parsed BRU syntax across a stream's coded frames.
 #[derive(Debug)]
 struct ParsedBruFrame {
@@ -380,7 +363,7 @@ fn bru_inactive_and_partial_active_roundtrip_and_validate() {
     let f4 = make_frame(&config, 4, 77); // full-frame change -> use_bru = 0
     let f5 = patch_luma_rect(&config, &f4, 5, (128, 80, 64, 64), 80); // bottom-right border SB -> bru_inactive = 0
 
-    let units = encode_frames(&config, [f0, f1, f2, f3, f4, f5]);
+    let units = encode_units(&config, [f0, f1, f2, f3, f4, f5]);
     assert_eq!(units.len(), 6);
 
     let (enable_bru, parsed) = inspect_bru_stream(&units);
@@ -448,7 +431,7 @@ fn bru_multi_tile_emits_both_active_and_inactive_tiles_and_is_thread_determinist
         [f0, f1, f2, f3]
     };
 
-    let units_1 = encode_frames(&config, make_clip(&config));
+    let units_1 = encode_units(&config, make_clip(&config));
     let (enable_bru, parsed) = inspect_bru_stream(&units_1);
     assert!(enable_bru);
     assert_eq!(parsed[1].use_bru, Some(true));
@@ -467,7 +450,7 @@ fn bru_multi_tile_emits_both_active_and_inactive_tiles_and_is_thread_determinist
     for threads in [2usize, 8] {
         let mut cfg = config.clone();
         cfg.threads = ThreadCount::from(threads);
-        let units_n = encode_frames(&cfg, make_clip(&cfg));
+        let units_n = encode_units(&cfg, make_clip(&cfg));
         assert_eq!(
             units_n, units_1,
             "BRU bitstream must be identical on {threads} threads"
@@ -486,7 +469,7 @@ fn bru_10bit_and_444_with_all_loop_filters_and_lossless() {
     let f0 = make_frame(&cfg10, 0, 11);
     let f1 = patch_luma_rect(&cfg10, &f0, 1, (0, 0, 48, 48), 90);
     let f2 = patch_luma_rect(&cfg10, &f0, 2, (0, 0, 48, 48), 90);
-    let units10 = encode_frames(&cfg10, [f0, f1, f2]);
+    let units10 = encode_units(&cfg10, [f0, f1, f2]);
     let (enable_bru, parsed) = inspect_bru_stream(&units10);
     assert!(enable_bru);
     assert_eq!(parsed[1].bru_inactive, Some(false));
@@ -504,7 +487,7 @@ fn bru_10bit_and_444_with_all_loop_filters_and_lossless() {
     let f0 = make_frame(&cfg444, 0, 17);
     let f1 = patch_luma_rect(&cfg444, &f0, 1, (0, 0, 48, 48), 85);
     let f2 = patch_luma_rect(&cfg444, &f0, 2, (0, 0, 48, 48), 85);
-    let units444 = encode_frames(&cfg444, [f0, f1, f2]);
+    let units444 = encode_units(&cfg444, [f0, f1, f2]);
     let annexb444: Vec<u8> = units444.iter().flatten().copied().collect();
     let dec444 = decode(&annexb444);
     assert_eq!(dec444.len(), 3 * (192 * 128 * 3));
@@ -521,7 +504,7 @@ fn bru_10bit_and_444_with_all_loop_filters_and_lossless() {
         .into_iter()
         .flat_map(|f| f.planes().iter().flat_map(|p| p.iter().map(|&v| v as u8)))
         .collect();
-    let units_ll = encode_frames(&cfg_ll, [f0, f1, f2]);
+    let units_ll = encode_units(&cfg_ll, [f0, f1, f2]);
     let annexb_ll: Vec<u8> = units_ll.iter().flatten().copied().collect();
     let dec_ll = decode(&annexb_ll);
     assert_same_samples(&dec_ll, &expected, "lossless-bru");
@@ -536,7 +519,7 @@ fn bru_single_ref_and_4px_border_and_segmentation_roundtrip() {
     let f0 = make_frame(&cfg, 0, 11);
     let f1 = patch_luma_rect(&cfg, &f0, 1, (124, 124, 8, 8), 90);
     let f2 = patch_luma_rect(&cfg, &f1, 2, (0, 0, 32, 32), 85);
-    let units = encode_frames(&cfg, [f0, f1, f2]);
+    let units = encode_units(&cfg, [f0, f1, f2]);
     let (enable_bru, parsed) = inspect_bru_stream(&units);
     assert!(enable_bru);
     assert_eq!(parsed[1].use_bru, Some(false));
@@ -554,7 +537,7 @@ fn bru_single_ref_and_4px_border_and_segmentation_roundtrip() {
     let s0 = make_frame(&seg, 0, 17);
     let s1 = patch_luma_rect(&seg, &s0, 1, (0, 0, 48, 48), 95);
     let s2 = patch_luma_rect(&seg, &s1, 2, (64, 64, 48, 48), 80);
-    let seg_units = encode_frames(&seg, [s0, s1, s2]);
+    let seg_units = encode_units(&seg, [s0, s1, s2]);
     let (_, seg_parsed) = inspect_bru_stream(&seg_units);
     assert_eq!(seg_parsed[1].use_bru, Some(true));
     assert_eq!(seg_parsed[1].bru_inactive, Some(false));
@@ -581,7 +564,7 @@ fn avm_oracle_bru_8bit_420_single_and_multi_tile() {
     let f3 = patch_luma_rect(&cfg, &f0, 3, (0, 0, 48, 48), 90);
     let f4 = make_frame(&cfg, 4, 77);
     let f5 = patch_luma_rect(&cfg, &f4, 5, (128, 80, 64, 64), 80);
-    let units = encode_frames(&cfg, [f0, f1, f2, f3, f4, f5]);
+    let units = encode_units(&cfg, [f0, f1, f2, f3, f4, f5]);
     let annexb: Vec<u8> = units.iter().flatten().copied().collect();
     let splot = decode(&annexb);
     let avm = avm_decode(
@@ -605,7 +588,7 @@ fn avm_oracle_bru_8bit_420_single_and_multi_tile() {
     let f1 = patch_luma_rect(&mt, &f0, 1, (8, 8, 40, 40), 100);
     let f2 = patch_luma_rect(&mt, &f0, 2, (8, 8, 40, 40), 100);
     let f3 = patch_luma_rect(&mt, &f1, 3, (192, 192, 48, 48), 95);
-    let units = encode_frames(&mt, [f0, f1, f2, f3]);
+    let units = encode_units(&mt, [f0, f1, f2, f3]);
     let annexb: Vec<u8> = units.iter().flatten().copied().collect();
     let splot = decode(&annexb);
     let avm = avm_decode(
@@ -625,7 +608,7 @@ fn avm_oracle_bru_8bit_420_single_and_multi_tile() {
     let f1 = make_frame(&wide, 1, 9);
     let f2 = patch_luma_rect(&wide, &f0, 2, (0, 0, 48, 48), 90);
     let f3 = patch_luma_rect(&wide, &f0, 3, (0, 0, 48, 48), 90);
-    let units = encode_frames(&wide, [f0, f1, f2, f3]);
+    let units = encode_units(&wide, [f0, f1, f2, f3]);
     let avm = avm_decode(
         &avmdec,
         &units,
@@ -664,7 +647,7 @@ fn avm_oracle_bru_10bit_and_444_with_loop_filters() {
     let f1 = patch_luma_rect(&cfg10, &f0, 1, (0, 0, 48, 48), 90);
     let f2 = patch_luma_rect(&cfg10, &f0, 2, (0, 0, 48, 48), 90);
     let f3 = patch_luma_rect(&cfg10, &f1, 3, (128, 64, 48, 48), 70);
-    let units10 = encode_frames(&cfg10, [f0, f1, f2, f3]);
+    let units10 = encode_units(&cfg10, [f0, f1, f2, f3]);
     let annexb10: Vec<u8> = units10.iter().flatten().copied().collect();
     let splot10 = decode(&annexb10);
     let avm10 = avm_decode(
@@ -685,7 +668,7 @@ fn avm_oracle_bru_10bit_and_444_with_loop_filters() {
     let f0 = make_frame(&cfg444, 0, 17);
     let f1 = patch_luma_rect(&cfg444, &f0, 1, (0, 0, 48, 48), 85);
     let f2 = patch_luma_rect(&cfg444, &f0, 2, (0, 0, 48, 48), 85);
-    let units444 = encode_frames(&cfg444, [f0, f1, f2]);
+    let units444 = encode_units(&cfg444, [f0, f1, f2]);
     let annexb444: Vec<u8> = units444.iter().flatten().copied().collect();
     let splot444 = decode(&annexb444);
     let avm444 = avm_decode(

@@ -241,14 +241,14 @@ pub enum FilmGrainState {
 /// A decoded picture.
 #[derive(Debug)]
 pub struct Picture {
-    samples: Option<Samples>,
+    samples: Option<PipelineDecodedFrame>,
     info: DecodedFrameInfo,
     props: DataProps,
     provenance: PictureProvenance,
     content_interpretation: Option<ContentInterpretation>,
     metadata: Option<Arc<[MetadataUnit]>>,
     atlas: Vec<crate::AtlasAssociation>,
-    pool: Option<Arc<PlanePool>>,
+    pool: Arc<PlanePool>,
     has_film_grain: bool,
     /// The grain the stream signals for this picture and the samples lack.
     pending_grain: Option<ActiveFilmGrain>,
@@ -259,13 +259,7 @@ pub struct Picture {
     backend: SimdBackend,
 }
 
-#[derive(Debug)]
-enum Samples {
-    Eight(SharedFrame<u8>),
-    Ten(SharedFrame<u16>),
-}
-
-impl Samples {
+impl PipelineDecodedFrame {
     fn info(&self) -> DecodedFrameInfo {
         match self {
             Self::Eight(frame) => frame.info(),
@@ -277,7 +271,7 @@ impl Samples {
         &self,
         backend: SimdBackend,
         grain: Option<&ActiveFilmGrain>,
-        pool: Option<&Arc<PlanePool>>,
+        pool: &Arc<PlanePool>,
     ) -> Result<Self> {
         Ok(match self {
             Self::Eight(f) => Self::Eight(display(backend, f.share(), grain, pool)?),
@@ -317,18 +311,17 @@ pub enum PictureSamples<'a> {
 impl Picture {
     fn new(
         frame: &PipelineFrame,
-        session: &DecodeSession,
+        backend: SimdBackend,
+        pool: &Arc<PlanePool>,
         options: &DecodeOptions,
     ) -> Result<Self> {
-        let backend = session.backend().backend();
-        let pool = session.planes();
         let grain = frame.output_grain(options);
         let samples = match frame.ready_frame()? {
             PipelineDecodedFrame::Eight(frame) => {
-                Samples::Eight(display(backend, frame, grain, pool.as_ref())?)
+                PipelineDecodedFrame::Eight(display(backend, frame, grain, pool)?)
             }
             PipelineDecodedFrame::Ten(frame) => {
-                Samples::Ten(display(backend, frame, grain, pool.as_ref())?)
+                PipelineDecodedFrame::Ten(display(backend, frame, grain, pool)?)
             }
         };
         let metadata = &frame.output_effects.metadata;
@@ -348,7 +341,7 @@ impl Picture {
             content_interpretation: frame.output_effects.content_interpretation,
             atlas: frame.output_effects.atlas.clone(),
             metadata: (!metadata.is_empty()).then(|| Arc::from(metadata.as_slice())),
-            pool,
+            pool: Arc::clone(pool),
             has_film_grain: frame.display_grain.is_some(),
             pending_grain: match grain {
                 Some(_) => None,
@@ -377,16 +370,12 @@ impl Picture {
         let samples = self
             .samples
             .as_ref()
-            .map(|s| {
-                s.apply_grain(
-                    self.backend,
-                    self.pending_grain.as_ref(),
-                    self.pool.as_ref(),
-                )
-            })
+            .map(|s| s.apply_grain(self.backend, self.pending_grain.as_ref(), &self.pool))
             .transpose()?;
         Ok(Self {
-            info: samples.as_ref().map_or(self.info, Samples::info),
+            info: samples
+                .as_ref()
+                .map_or(self.info, PipelineDecodedFrame::info),
             samples,
             props: self.props,
             provenance: self.provenance,
@@ -434,8 +423,8 @@ impl Picture {
     #[must_use]
     pub fn decoded_frame(&self) -> Option<PictureFrame<'_>> {
         Some(match self.samples.as_ref()? {
-            Samples::Eight(frame) => PictureFrame::Eight(frame.get()),
-            Samples::Ten(frame) => PictureFrame::Ten(frame.get()),
+            PipelineDecodedFrame::Eight(frame) => PictureFrame::Eight(frame.get()),
+            PipelineDecodedFrame::Ten(frame) => PictureFrame::Ten(frame.get()),
         })
     }
 
@@ -443,8 +432,12 @@ impl Picture {
     #[must_use]
     pub fn plane(&self, plane: PlaneId) -> Option<PictureSamples<'_>> {
         Some(match self.samples.as_ref()? {
-            Samples::Eight(frame) => PictureSamples::Eight(frame.plane(plane)?.as_plane_ref()),
-            Samples::Ten(frame) => PictureSamples::Ten(frame.plane(plane)?.as_plane_ref()),
+            PipelineDecodedFrame::Eight(frame) => {
+                PictureSamples::Eight(frame.plane(plane)?.as_plane_ref())
+            }
+            PipelineDecodedFrame::Ten(frame) => {
+                PictureSamples::Ten(frame.plane(plane)?.as_plane_ref())
+            }
         })
     }
 
@@ -463,12 +456,12 @@ impl Picture {
 
 impl Drop for Picture {
     fn drop(&mut self) {
-        let (Some(samples), Some(pool)) = (self.samples.take(), self.pool.as_ref()) else {
+        let Some(samples) = self.samples.take() else {
             return;
         };
         match samples {
-            Samples::Eight(frame) => recycle(frame, pool),
-            Samples::Ten(frame) => recycle(frame, pool),
+            PipelineDecodedFrame::Eight(frame) => recycle(frame, &self.pool),
+            PipelineDecodedFrame::Ten(frame) => recycle(frame, &self.pool),
         }
     }
 }
@@ -478,12 +471,12 @@ fn display<T: ReconSample>(
     backend: SimdBackend,
     frame: SharedFrame<T>,
     grain: Option<&ActiveFilmGrain>,
-    pool: Option<&Arc<PlanePool>>,
+    pool: &Arc<PlanePool>,
 ) -> Result<SharedFrame<T>> {
     let Some(grain) = grain else {
         return Ok(frame);
     };
-    let spare = FramePlaneSamples::default().with_pool(pool);
+    let spare = FramePlaneSamples::default().with_pool(Some(pool));
     let grained = crate::output::film_grain::apply(backend, frame.get(), grain, spare)?;
     Ok(SharedFrame::new(grained))
 }
@@ -667,10 +660,13 @@ fn run_driver_session(launch: DriverLaunch) {
             &options,
             &session,
             |_| Ok(()),
-            |frame| {
-                guard
-                    .0
-                    .push_picture(Picture::new(frame, &session, &options)?);
+            |frame, pool| {
+                guard.0.push_picture(Picture::new(
+                    frame,
+                    session.backend().backend(),
+                    pool,
+                    &options,
+                )?);
                 Ok(())
             },
         );

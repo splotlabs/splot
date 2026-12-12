@@ -180,12 +180,8 @@ impl<T: ReconSample> RefFrameSlot<T> {
 
     fn alias(&self) -> Self {
         Self {
-            cell: Arc::clone(&self.cell),
-            progress: self.progress.clone(),
-            progressive: self.progressive,
             aliased: true,
-            info: self.info,
-            shell: None,
+            ..self.share()
         }
     }
 

@@ -322,23 +322,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn write_rect(
-        &mut self,
-        plane: PlaneId,
-        rect: PlaneRect,
-        samples: &[T],
-        row_stride_samples: usize,
-    ) -> Result<()> {
-        self.write_rect_with(
-            crate::test_backend(),
-            plane,
-            rect,
-            samples,
-            row_stride_samples,
-        )
-    }
-
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn resolve_plane_target_mut(
@@ -528,19 +511,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
             samples,
             size.width(),
         )
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn add_residual_rect_block(
-        &mut self,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        size: IntraRectBlockSize,
-        residual: &[i32],
-    ) -> Result<()> {
-        self.add_residual_rect_block_with(crate::test_backend(), plane, x, y, size, residual)
     }
 
     /// Adds a contiguous signed residual block directly to reconstructed samples using caller-selected `backend`.
@@ -858,23 +828,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         target.fill_rect(rect, sample)
     }
 
-    #[cfg(test)]
-    pub(crate) fn write_rect(
-        &mut self,
-        plane: PlaneId,
-        rect: PlaneRect,
-        samples: &[T],
-        row_stride_samples: usize,
-    ) -> Result<()> {
-        self.write_rect_with(
-            crate::test_backend(),
-            plane,
-            rect,
-            samples,
-            row_stride_samples,
-        )
-    }
-
     /// Writes a checked rectangular region in `plane` from row-strided samples using caller-selected `backend`.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn write_rect_with(
@@ -941,19 +894,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             }
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn write_rect_block(
-        &mut self,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        size: IntraRectBlockSize,
-        samples: &[T],
-    ) -> Result<()> {
-        let rect = checked_sample_block_rect(plane, x, y, size, samples.len())?;
-        self.write_rect(plane, rect, samples, size.width())
     }
 
     /// Writes a contiguous rectangular prediction block into `plane` using caller-selected `backend`.

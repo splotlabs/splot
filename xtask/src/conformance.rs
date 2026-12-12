@@ -37,7 +37,7 @@ struct VectorEntry {
 /// The expected validation outcome for a vector. `expect = "clean"` deserializes from the bare string; `expect = { diagnostics = [...] }` from the table.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum Expect {
+pub(crate) enum Expect {
     /// `expect = "clean"`: the validator must report zero errors.
     Clean(CleanTag),
     /// `expect = { diagnostics = [rule_id, ...] }`: the validator must emit exactly this set of error rule ids.
@@ -46,7 +46,7 @@ enum Expect {
 
 /// The literal `"clean"` string tag for [`Expect::Clean`].
 #[derive(Debug, Deserialize)]
-enum CleanTag {
+pub(crate) enum CleanTag {
     #[serde(rename = "clean")]
     Clean,
 }
@@ -84,7 +84,7 @@ pub(crate) fn run_conformance(root: &Path) -> Result<()> {
         );
     }
     let splot_bin = build_splot_binary(root, false)?;
-    let mut failures: Vec<String> = Vec::new();
+    let mut failures = 0usize;
     eprintln!(
         "conformance: validating {} committed vector(s) (no AVM)",
         manifest.vector.len()
@@ -94,7 +94,7 @@ pub(crate) fn run_conformance(root: &Path) -> Result<()> {
         let got = validate_vector(&splot_bin, &vector_path)
             .with_context(|| format!("failed to validate committed vector {}", entry.path))?;
         let label = entry.description.lines().next().unwrap_or("").trim();
-        match check_entry(entry, &got) {
+        match check_entry(&entry.expect, &got) {
             Ok(()) => eprintln!(
                 "  PASS  {}  [{}]  — {label}",
                 entry.path,
@@ -102,21 +102,21 @@ pub(crate) fn run_conformance(root: &Path) -> Result<()> {
             ),
             Err(reason) => {
                 eprintln!("  FAIL  {}  — {reason}", entry.path);
-                failures.push(format!("{}: {reason}", entry.path));
+                failures += 1;
             }
         }
     }
-    if failures.is_empty() {
+    if failures == 0 {
         eprintln!("conformance: ok ({} vector(s))", manifest.vector.len());
         Ok(())
     } else {
-        bail!("conformance: {} vector(s) failed", failures.len())
+        bail!("conformance: {failures} vector(s) failed")
     }
 }
 
 /// Compares the validator's emitted error rule ids for one vector against the manifest's expectation. Returns `Err(reason)` describing the mismatch.
-fn check_entry(entry: &VectorEntry, got: &BTreeSet<String>) -> Result<(), String> {
-    match &entry.expect {
+fn check_entry(expect: &Expect, got: &BTreeSet<String>) -> Result<(), String> {
+    match expect {
         Expect::Clean(CleanTag::Clean) => {
             if got.is_empty() {
                 Ok(())
@@ -128,8 +128,8 @@ fn check_entry(entry: &VectorEntry, got: &BTreeSet<String>) -> Result<(), String
             if diagnostics.is_empty() {
                 return Err("empty `diagnostics` set; use `expect = \"clean\"` instead".to_owned());
             }
-            let want: BTreeSet<String> = diagnostics.iter().cloned().collect();
-            if *got == want {
+            let want: BTreeSet<_> = diagnostics.iter().collect();
+            if got.iter().eq(want.iter().copied()) {
                 Ok(())
             } else {
                 Err(format!("expected diagnostics {want:?}, got {got:?}"))
@@ -230,33 +230,25 @@ fn validate_vector(splot_bin: &Path, vector: &Path) -> Result<BTreeSet<String>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn clean_entry() -> VectorEntry {
-        VectorEntry {
-            path: "vectors/valid/x.ivf".to_owned(),
-            description: "d".to_owned(),
-            expect: Expect::Clean(CleanTag::Clean),
+    const CLEAN: Expect = Expect::Clean(CleanTag::Clean);
+
+    fn diags(ids: &[&str]) -> Expect {
+        Expect::Diagnostics {
+            diagnostics: ids.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
-    fn diag_entry(ids: &[&str]) -> VectorEntry {
-        VectorEntry {
-            path: "vectors/invalid/x.ivf".to_owned(),
-            description: "d".to_owned(),
-            expect: Expect::Diagnostics {
-                diagnostics: ids.iter().map(|s| (*s).to_owned()).collect(),
-            },
-        }
-    }
+
     fn ids(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
     #[test]
     fn clean_passes_with_no_errors_and_fails_with_errors() {
-        assert!(check_entry(&clean_entry(), &ids(&[])).is_ok());
-        assert!(check_entry(&clean_entry(), &ids(&["ivf/truncated-frame-payload"])).is_err());
+        assert!(check_entry(&CLEAN, &ids(&[])).is_ok());
+        assert!(check_entry(&CLEAN, &ids(&["ivf/truncated-frame-payload"])).is_err());
     }
     #[test]
     fn diagnostics_set_equality() {
-        let entry = diag_entry(&["ivf/truncated-frame-payload"]);
+        let entry = diags(&["ivf/truncated-frame-payload"]);
         assert!(check_entry(&entry, &ids(&["ivf/truncated-frame-payload"])).is_ok());
         assert!(check_entry(&entry, &ids(&[])).is_err());
         assert!(
@@ -269,7 +261,7 @@ mod tests {
     }
     #[test]
     fn empty_diagnostics_set_is_rejected() {
-        assert!(check_entry(&diag_entry(&[]), &ids(&[])).is_err());
+        assert!(check_entry(&diags(&[]), &ids(&[])).is_err());
     }
     #[test]
     fn manifest_parses_both_expect_arms() -> Result<()> {
@@ -297,10 +289,5 @@ expect = { diagnostics = ["ivf/truncated-frame-payload"] }
             Expect::Clean(_) => bail!("second entry should be a diagnostics arm"),
         }
         Ok(())
-    }
-    #[test]
-    fn committed_negative_id_matches_manifest() {
-        let entry = diag_entry(&["ivf/truncated-frame-payload"]);
-        assert!(check_entry(&entry, &ids(&["ivf/truncated-frame-payload"])).is_ok());
     }
 }

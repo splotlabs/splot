@@ -109,7 +109,6 @@ pub(crate) struct DecodeSession {
     rows: Option<Arc<DecoderRowScheduler>>,
     retained: Mutex<Option<RetainedDecode>>,
     detach_held: bool,
-    planes: Mutex<Option<Arc<splot_recon::PlanePool>>>,
 }
 
 impl core::fmt::Debug for DecodeSession {
@@ -139,7 +138,6 @@ impl DecodeSession {
             rows,
             retained: Mutex::new(None),
             detach_held: false,
-            planes: Mutex::new(None),
         }
     }
     pub(crate) fn detaching_held(
@@ -170,27 +168,19 @@ impl DecodeSession {
     pub(crate) fn rows(&self) -> Option<&DecoderRowScheduler> {
         self.rows.as_deref()
     }
-    pub(crate) fn threads(&self) -> usize {
-        self.rows.as_ref().map_or(1, |rows| rows.threads())
-    }
-    pub(crate) fn planes(&self) -> Option<Arc<splot_recon::PlanePool>> {
-        self.planes.lock().clone()
-    }
     pub(crate) const fn frame_delay(&self) -> NonZeroUsize {
         self.frame_delay
     }
-    pub(super) fn take(&self, depth: NonZeroUsize) -> RetainedDecode {
-        let width = self.threads();
-        let mut retained = match self.retained.lock().take() {
-            Some(retained)
-                if retained.ring.capacity() == depth.get() && retained.width == width =>
-            {
-                retained
-            }
-            _ => RetainedDecode::new(depth, width, self.kernels),
-        };
+    pub(super) fn take(&self) -> RetainedDecode {
+        if let Some(retained) = self.retained.lock().take() {
+            return retained;
+        }
+        let width = self.rows().map_or(1, DecoderRowScheduler::threads);
+        let depth = self
+            .frame_delay
+            .min(NonZeroUsize::new(width).unwrap_or(NonZeroUsize::MIN));
+        let mut retained = RetainedDecode::new(depth, width, self.kernels);
         retained.frames.detach_held = self.detach_held;
-        *self.planes.lock() = Some(Arc::clone(retained.ring.planes()));
         retained
     }
     pub(super) fn keep(&self, retained: RetainedDecode) {
@@ -207,7 +197,6 @@ impl DecodeSession {
 }
 
 pub(super) struct RetainedDecode {
-    width: usize,
     pub(super) ring: InflightRing,
     pub(super) pools: RowPools,
     pub(super) frames: FrameStore,
@@ -218,7 +207,6 @@ impl RetainedDecode {
     fn new(depth: NonZeroUsize, width: usize, kernels: splot_recon::KernelSelection) -> Self {
         let buffers = DecodeBuffers::with_kernels(kernels);
         Self {
-            width,
             pools: RowPools::new(depth.get(), width, &buffers),
             ring: InflightRing::new(depth, buffers, width),
             frames: FrameStore::new(depth.get()),
@@ -423,7 +411,7 @@ mod tests {
                 continue;
             };
             let session = DecodeSession::new(NonZeroUsize::MIN, None, backend);
-            let retained = session.take(NonZeroUsize::MIN);
+            let retained = session.take();
             let selected = splot_recon::KernelSelection::of(backend);
             assert_eq!(retained.ring.kernels(), selected, "{policy:?}");
         }

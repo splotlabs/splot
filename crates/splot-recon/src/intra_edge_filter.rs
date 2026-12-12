@@ -15,15 +15,6 @@ const INTRA_EDGE_TAPS: usize = 5;
 pub(crate) const INTRA_EDGE_KERNEL: [[i32; INTRA_EDGE_TAPS]; INTRA_EDGE_KERNELS] =
     [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
 
-#[cfg(test)]
-pub(crate) fn apply_intra_edge_filter<T: ReconSample>(
-    edge: &mut [T],
-    sz: usize,
-    strength: u8,
-) -> Result<()> {
-    apply_intra_edge_filter_with(crate::test_backend(), edge, sz, strength)
-}
-
 /// AV2 §7.13.2.18 Intra edge filter process using caller-selected `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn apply_intra_edge_filter_with<T: ReconSample>(

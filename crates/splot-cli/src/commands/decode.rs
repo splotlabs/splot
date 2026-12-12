@@ -13,15 +13,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result};
 use clap::{Args, ValueEnum};
-use serde::Serialize;
+use serde::ser::SerializeMap as _;
+use serde::{Serialize, Serializer};
+use splot_core::hls_state::ops::{MAX_OP_INDEX, MAX_OPS_ID};
 use splot_core::span::ByteOffset;
 use splot_core::stream_reader::DEFAULT_MAX_UNIT_BYTES;
 use splot_decode::{
-    DecodeContext, DecodeDiagnostic, DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeError,
-    DecodeHashEntry, DecodeHashFrame, DecodeHashReport, DecodeOptions, DecodeOutputError,
-    DecodeOutputOperation, DecodeRuntimeConfig, EmbeddedLayerId, EmbeddedLayerSelection,
-    ExtendedLayerId, ExtendedLayerSelection, ExternalAtlases, OperatingPointSelection,
-    TemporalLayerId, TemporalLayerSelection, Y4mFrameRate,
+    DecodeContext, DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeError, DecodeHashEntry,
+    DecodeHashFrame, DecodeHashReport, DecodeOptions, DecodeOutputError, DecodeOutputOperation,
+    DecodeRuntimeConfig, EmbeddedLayerId, EmbeddedLayerSelection, ExtendedLayerId,
+    ExtendedLayerSelection, ExternalAtlases, OperatingPointSelection, TemporalLayerId,
+    TemporalLayerSelection, Y4mFrameRate,
 };
 use splot_parallel::{FrameDelay, ThreadCount};
 
@@ -250,8 +252,8 @@ fn parse_operating_point(value: &str) -> core::result::Result<OperatingPointSele
             if scope.eq_ignore_ascii_case("global") =>
         {
             Ok(OperatingPointSelection::Global {
-                ops_id: parse_u8_bounded(ops_id, 15, "ops_id")?,
-                op_index: parse_u8_bounded(op_index, 6, "op_index")?,
+                ops_id: parse_u8_bounded(ops_id, MAX_OPS_ID, "ops_id")?,
+                op_index: parse_u8_bounded(op_index, MAX_OP_INDEX, "op_index")?,
             })
         }
         (Some(scope), Some(xlayer), Some(ops_id), Some(op_index), None)
@@ -260,8 +262,8 @@ fn parse_operating_point(value: &str) -> core::result::Result<OperatingPointSele
             let xlayer_id = parse_u8_bounded(xlayer, 30, "extended layer")?;
             Ok(OperatingPointSelection::Local {
                 xlayer_id: ExtendedLayerId::from_bits(xlayer_id),
-                ops_id: parse_u8_bounded(ops_id, 15, "ops_id")?,
-                op_index: parse_u8_bounded(op_index, 6, "op_index")?,
+                ops_id: parse_u8_bounded(ops_id, MAX_OPS_ID, "ops_id")?,
+                op_index: parse_u8_bounded(op_index, MAX_OP_INDEX, "op_index")?,
             })
         }
         _ => Err(
@@ -284,40 +286,6 @@ fn parse_y4m_frame_rate(value: &str) -> core::result::Result<Y4mFrameRate, Strin
     Y4mFrameRate::new(numerator, denominator).map_err(|error| error.to_string())
 }
 
-#[derive(Debug)]
-enum DecodeOutputTarget<'a> {
-    Y4m { path: &'a Path },
-    Raw { path: &'a Path },
-    Hash,
-    Null,
-}
-
-impl DecodeOutputTarget<'_> {
-    fn format(&self) -> DecodeOutputFormat {
-        match self {
-            Self::Y4m { .. } => DecodeOutputFormat::Y4m,
-            Self::Raw { .. } => DecodeOutputFormat::Raw,
-            Self::Hash => DecodeOutputFormat::Hash,
-            Self::Null => DecodeOutputFormat::Null,
-        }
-    }
-}
-
-impl DecodeArgs {
-    fn output_target(&self) -> Option<DecodeOutputTarget<'_>> {
-        match (
-            self.output_format.unwrap_or(DecodeOutputFormat::Y4m),
-            self.output.as_deref(),
-        ) {
-            (DecodeOutputFormat::Y4m, Some(path)) => Some(DecodeOutputTarget::Y4m { path }),
-            (DecodeOutputFormat::Raw, Some(path)) => Some(DecodeOutputTarget::Raw { path }),
-            (DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw, None) => None,
-            (DecodeOutputFormat::Hash, _) => Some(DecodeOutputTarget::Hash),
-            (DecodeOutputFormat::Null, _) => Some(DecodeOutputTarget::Null),
-        }
-    }
-}
-
 fn render_text_diagnostic(
     report: &DecodeDiagnosticReport,
     output_format: DecodeOutputFormat,
@@ -326,7 +294,11 @@ fn render_text_diagnostic(
     let diagnostic = &report.diagnostic;
     writeln!(err, "rule_id: {}", diagnostic.rule_id)?;
     writeln!(err, "severity: {}", diagnostic.severity)?;
-    writeln!(err, "spec_section: {}", spec_section_text(diagnostic))?;
+    writeln!(
+        err,
+        "spec_section: {}",
+        diagnostic.spec_section.unwrap_or_default()
+    )?;
     writeln!(err, "message: {}", diagnostic.message)?;
     writeln!(err, "output_format: {}", output_format.as_str())?;
     match &report.details {
@@ -375,10 +347,6 @@ fn render_text_diagnostic(
     err.flush()
 }
 
-fn spec_section_text(diagnostic: &DecodeDiagnostic) -> &'static str {
-    diagnostic.spec_section.unwrap_or_default()
-}
-
 struct OptDisplay<T>(Option<T>);
 
 impl<T: core::fmt::Display> core::fmt::Display for OptDisplay<T> {
@@ -390,112 +358,71 @@ impl<T: core::fmt::Display> core::fmt::Display for OptDisplay<T> {
     }
 }
 
-#[derive(Serialize)]
-struct DecodeDiagnosticJson<'a> {
-    rule_id: &'a str,
-    severity: &'a str,
-    spec_section: &'a str,
-    message: &'a str,
-    output_format: &'a str,
-    detail_kind: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source_issue_kind: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parser_rule_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parser_message: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    limit_name: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    limit: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    actual: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unit: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unsupported_reason: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output_operation: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output_source_kind: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output_source_message: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    obu_type: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    byte_offset: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bit_offset: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ivf_frame_index: Option<usize>,
-}
+struct DecodeDiagnosticJson<'a>(&'a DecodeDiagnosticReport, DecodeOutputFormat);
 
-impl<'a> DecodeDiagnosticJson<'a> {
-    fn new(report: &'a DecodeDiagnosticReport, output_format: DecodeOutputFormat) -> Self {
-        let diagnostic = &report.diagnostic;
-        let mut json = Self {
-            rule_id: diagnostic.rule_id,
-            severity: diagnostic.severity.as_str(),
-            spec_section: spec_section_text(diagnostic),
-            message: diagnostic.message,
-            output_format: output_format.as_str(),
-            detail_kind: "",
-            source_issue_kind: None,
-            parser_rule_id: None,
-            parser_message: None,
-            limit_name: None,
-            limit: None,
-            actual: None,
-            unit: None,
-            unsupported_reason: None,
-            output_operation: None,
-            output_source_kind: None,
-            output_source_message: None,
-            obu_type: None,
-            byte_offset: None,
-            bit_offset: None,
-            ivf_frame_index: None,
-        };
-        match &report.details {
+impl Serialize for DecodeDiagnosticJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let diagnostic = &self.0.diagnostic;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("rule_id", diagnostic.rule_id)?;
+        map.serialize_entry("severity", diagnostic.severity.as_str())?;
+        map.serialize_entry("spec_section", diagnostic.spec_section.unwrap_or_default())?;
+        map.serialize_entry("message", diagnostic.message)?;
+        map.serialize_entry("output_format", self.1.as_str())?;
+        match &self.0.details {
             DecodeDiagnosticDetails::MalformedSource(details) => {
-                json.detail_kind = "malformed_source";
-                json.source_issue_kind = Some(details.source_issue_kind);
-                json.parser_rule_id = details.parser_rule_id;
-                json.parser_message = Some(&details.parser_message);
-                json.byte_offset = details.byte_offset;
-                json.ivf_frame_index = details.frame_index;
+                map.serialize_entry("detail_kind", "malformed_source")?;
+                map.serialize_entry("source_issue_kind", details.source_issue_kind)?;
+                if let Some(id) = details.parser_rule_id {
+                    map.serialize_entry("parser_rule_id", id)?;
+                }
+                map.serialize_entry("parser_message", &details.parser_message)?;
+                if let Some(offset) = details.byte_offset {
+                    map.serialize_entry("byte_offset", &offset)?;
+                }
+                if let Some(index) = details.frame_index {
+                    map.serialize_entry("ivf_frame_index", &index)?;
+                }
             }
             DecodeDiagnosticDetails::ResourceLimit(details) => {
-                json.detail_kind = "resource_limit";
-                json.limit_name = Some(details.limit_name);
-                json.limit = details.limit;
-                json.actual = details.actual;
-                json.unit = Some(details.unit);
-                json.byte_offset = details.byte_offset;
-                json.bit_offset = details.bit_offset;
+                map.serialize_entry("detail_kind", "resource_limit")?;
+                map.serialize_entry("limit_name", details.limit_name)?;
+                if let Some(limit) = details.limit {
+                    map.serialize_entry("limit", &limit)?;
+                }
+                if let Some(actual) = details.actual {
+                    map.serialize_entry("actual", &actual)?;
+                }
+                map.serialize_entry("unit", details.unit)?;
+                if let Some(offset) = details.byte_offset {
+                    map.serialize_entry("byte_offset", &offset)?;
+                }
+                if let Some(offset) = details.bit_offset {
+                    map.serialize_entry("bit_offset", &offset)?;
+                }
             }
             DecodeDiagnosticDetails::UnsupportedStructure(details) => {
-                json.detail_kind = "unsupported_structure";
-                json.unsupported_reason = Some(details.unsupported_reason);
-                json.obu_type = Some(details.obu_type);
-                json.byte_offset = Some(details.byte_offset);
+                map.serialize_entry("detail_kind", "unsupported_structure")?;
+                map.serialize_entry("unsupported_reason", details.unsupported_reason)?;
+                map.serialize_entry("obu_type", details.obu_type)?;
+                map.serialize_entry("byte_offset", &details.byte_offset)?;
             }
             DecodeDiagnosticDetails::UnsupportedFeature(details) => {
-                json.detail_kind = "unsupported_feature";
-                json.unsupported_reason = Some(details.unsupported_reason);
-                json.byte_offset = details.byte_offset;
+                map.serialize_entry("detail_kind", "unsupported_feature")?;
+                map.serialize_entry("unsupported_reason", details.unsupported_reason)?;
+                if let Some(offset) = details.byte_offset {
+                    map.serialize_entry("byte_offset", &offset)?;
+                }
             }
             DecodeDiagnosticDetails::OutputError(details) => {
-                json.detail_kind = "output_error";
-                json.output_operation = Some(details.operation);
-                json.output_source_kind = Some(details.source_kind);
-                json.output_source_message = Some(&details.source_message);
+                map.serialize_entry("detail_kind", "output_error")?;
+                map.serialize_entry("output_operation", details.operation)?;
+                map.serialize_entry("output_source_kind", details.source_kind)?;
+                map.serialize_entry("output_source_message", &details.source_message)?;
             }
-            _ => {
-                json.detail_kind = "unknown";
-            }
+            _ => map.serialize_entry("detail_kind", "unknown")?,
         }
-        json
+        map.end()
     }
 }
 
@@ -505,7 +432,8 @@ struct DecodeHashReportJson<'a> {
     contract_version: u32,
     selected_output_variants: Vec<&'static str>,
     selected_thread_policy: &'a str,
-    frames: Vec<DecodeHashFrameJson<'a>>,
+    #[serde(serialize_with = "serialize_frames")]
+    frames: &'a [DecodeHashFrame],
 }
 
 impl<'a> DecodeHashReportJson<'a> {
@@ -519,7 +447,7 @@ impl<'a> DecodeHashReportJson<'a> {
                 .map(|variant| variant.as_str())
                 .collect(),
             selected_thread_policy: &report.selected_thread_policy,
-            frames: report.frames.iter().map(DecodeHashFrameJson::new).collect(),
+            frames: &report.frames,
         }
     }
 }
@@ -543,27 +471,29 @@ struct DecodeHashFrameJson<'a> {
     pixel_format: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     atlas: Option<PictureAtlasView<'a>>,
-    hashes: Vec<DecodeHashEntryJson<'a>>,
+    #[serde(serialize_with = "serialize_hashes")]
+    hashes: &'a [DecodeHashEntry],
 }
 
-impl<'a> DecodeHashFrameJson<'a> {
-    fn new(frame: &'a DecodeHashFrame) -> Self {
-        Self {
-            output_index: frame.output_index,
-            visible_luma_left: frame.visible_luma_left,
-            visible_luma_top: frame.visible_luma_top,
-            visible_luma_width: frame.visible_luma_width,
-            visible_luma_height: frame.visible_luma_height,
-            chroma_left: frame.chroma_left,
-            chroma_top: frame.chroma_top,
-            chroma_width: frame.chroma_width,
-            chroma_height: frame.chroma_height,
-            bit_depth: frame.bit_depth,
-            pixel_format: frame.pixel_format.as_str(),
-            atlas: PictureAtlasView::of(frame),
-            hashes: frame.hashes.iter().map(DecodeHashEntryJson::new).collect(),
-        }
-    }
+fn serialize_frames<S: Serializer>(
+    frames: &[DecodeHashFrame],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(frames.iter().map(|frame| DecodeHashFrameJson {
+        output_index: frame.output_index,
+        visible_luma_left: frame.visible_luma_left,
+        visible_luma_top: frame.visible_luma_top,
+        visible_luma_width: frame.visible_luma_width,
+        visible_luma_height: frame.visible_luma_height,
+        chroma_left: frame.chroma_left,
+        chroma_top: frame.chroma_top,
+        chroma_width: frame.chroma_width,
+        chroma_height: frame.chroma_height,
+        bit_depth: frame.bit_depth,
+        pixel_format: frame.pixel_format.as_str(),
+        atlas: PictureAtlasView::of(frame),
+        hashes: &frame.hashes,
+    }))
 }
 
 #[derive(Serialize)]
@@ -574,15 +504,16 @@ struct DecodeHashEntryJson<'a> {
     digest_hex: &'a str,
 }
 
-impl<'a> DecodeHashEntryJson<'a> {
-    fn new(entry: &'a DecodeHashEntry) -> Self {
-        Self {
-            variant: entry.variant.as_str(),
-            algorithm_id: entry.algorithm_id,
-            byte_stream_id: entry.byte_stream_id,
-            digest_hex: &entry.digest_hex,
-        }
-    }
+fn serialize_hashes<S: Serializer>(
+    hashes: &[DecodeHashEntry],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(hashes.iter().map(|entry| DecodeHashEntryJson {
+        variant: entry.variant.as_str(),
+        algorithm_id: entry.algorithm_id,
+        byte_stream_id: entry.byte_stream_id,
+        digest_hex: &entry.digest_hex,
+    }))
 }
 
 fn render_hash_report(report: &DecodeHashReport, json: bool) -> Result<()> {
@@ -643,10 +574,7 @@ fn render_hash_report(report: &DecodeHashReport, json: bool) -> Result<()> {
 /// # Errors
 /// Returns an error if input cannot be read, the decode context cannot be constructed, the worker pool fails, or JSON serialization fails.
 pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
-    let target = args
-        .output_target()
-        .context("decode output target was not resolved")?;
-    let output_format = target.format();
+    let output_format = args.output_format.unwrap_or(DecodeOutputFormat::Y4m);
     if args.frame_rate.is_some() && output_format != DecodeOutputFormat::Y4m {
         anyhow::bail!("--frame-rate is only valid with Y4M output");
     }
@@ -670,7 +598,8 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         .with_embedded_layer_selection(embedded_layer_selection)
         .with_extended_layer_selection(extended_layer_selection)
         .with_operating_point_selection(args.operating_point.unwrap_or_default());
-    let input = open_decode_input(&args.input)
+    let input = File::open(&args.input)
+        .map(BufReader::new)
         .with_context(|| format!("failed to read input file: {}", args.input.display()))?;
     let context = DecodeContext::new(
         DecodeRuntimeConfig::new(args.threads).with_frame_delay(args.frame_delay),
@@ -680,29 +609,43 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     } else {
         context.with_external_atlases(read_external_atlases(&args.external_atlas)?)
     };
-    let stdout_carries_output = matches!(
-        target,
-        DecodeOutputTarget::Y4m { path } | DecodeOutputTarget::Raw { path } if is_stdout_path(path)
-    );
-    let Some(report) =
-        decode_to_target(&context, &target, input, &args.input, &options, args.json)?
-    else {
+    let output = args.output.as_deref();
+    let result = match (output_format, output) {
+        (DecodeOutputFormat::Null, _) => context.decode_discard_reader(input, options),
+        (DecodeOutputFormat::Hash, _) => match context.decode_hash_report_reader(input, options) {
+            Ok(report) => {
+                render_hash_report(&report, args.json)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(error) => Err(error),
+        },
+        (DecodeOutputFormat::Raw, Some(path)) if cfg!(unix) && path == Path::new("/dev/null") => {
+            context.decode_discard_reader(input, options)
+        }
+        (DecodeOutputFormat::Raw, Some(path)) => publish_output(path, RAW_OUTPUT, |writer| {
+            context.decode_raw_reader(input, options, writer)
+        }),
+        (DecodeOutputFormat::Y4m, Some(path)) => publish_output(path, Y4M_OUTPUT, |writer| {
+            context.decode_y4m_reader(input, options, writer)
+        }),
+        (DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw, None) => {
+            anyhow::bail!("decode output target was not resolved");
+        }
+    };
+    let Err(error) = result else {
         return Ok(ExitCode::SUCCESS);
     };
+    let report = decode_report_from_error(&error, &args.input)?;
     if args.json {
-        let view = DecodeDiagnosticJson::new(&report, output_format);
-        if stdout_carries_output {
-            let mut err = BufWriter::new(io::stderr().lock());
-            serde_json::to_writer_pretty(&mut err, &view)
-                .context("failed to serialize decode diagnostic")?;
-            writeln!(err)?;
-            err.flush()?;
+        let view = DecodeDiagnosticJson(&report, output_format);
+        if matches!(
+            output_format,
+            DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw
+        ) && output.is_some_and(is_stdout_path)
+        {
+            write_json_diagnostic(io::stderr().lock(), &view)?;
         } else {
-            let mut out = BufWriter::new(io::stdout().lock());
-            serde_json::to_writer_pretty(&mut out, &view)
-                .context("failed to serialize decode diagnostic")?;
-            writeln!(out)?;
-            out.flush()?;
+            write_json_diagnostic(io::stdout().lock(), &view)?;
         }
     } else {
         render_text_diagnostic(&report, output_format)?;
@@ -710,65 +653,13 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     Ok(ExitCode::from(1))
 }
 
-/// Decodes `input` into `target`; a decode failure comes back as its report.
-fn decode_to_target(
-    context: &DecodeContext,
-    target: &DecodeOutputTarget<'_>,
-    input: BufReader<File>,
-    input_path: &Path,
-    options: &DecodeOptions,
-    json: bool,
-) -> Result<Option<DecodeDiagnosticReport>> {
-    match target {
-        DecodeOutputTarget::Null => match context.decode_discard_reader(input, *options) {
-            Ok(()) => Ok(None),
-            Err(error) => decode_report_from_error(&error, input_path).map(Some),
-        },
-        DecodeOutputTarget::Hash => match context.decode_hash_report_reader(input, *options) {
-            Ok(report) => {
-                render_hash_report(&report, json)?;
-                Ok(None)
-            }
-            Err(error) => decode_report_from_error(&error, input_path).map(Some),
-        },
-        DecodeOutputTarget::Y4m { path } => {
-            match decode_y4m_to_file(context, input, options, path) {
-                Ok(()) => Ok(None),
-                Err(error) => decode_report_from_error(&error, input_path).map(Some),
-            }
-        }
-        DecodeOutputTarget::Raw { path } => {
-            match decode_raw_to_file(context, input, options, path) {
-                Ok(()) => Ok(None),
-                Err(error) => decode_report_from_error(&error, input_path).map(Some),
-            }
-        }
-    }
-}
-
-fn decode_y4m_to_file(
-    context: &DecodeContext,
-    input: BufReader<File>,
-    options: &DecodeOptions,
-    path: &Path,
-) -> core::result::Result<(), DecodeError> {
-    publish_output(path, Y4M_OUTPUT, |writer| {
-        context.decode_y4m_reader(input, *options, writer)
-    })
-}
-
-fn decode_raw_to_file(
-    context: &DecodeContext,
-    input: BufReader<File>,
-    options: &DecodeOptions,
-    path: &Path,
-) -> core::result::Result<(), DecodeError> {
-    if cfg!(unix) && path == Path::new("/dev/null") {
-        return context.decode_discard_reader(input, *options);
-    }
-    publish_output(path, RAW_OUTPUT, |writer| {
-        context.decode_raw_reader(input, *options, writer)
-    })
+fn write_json_diagnostic(writer: impl io::Write, view: &DecodeDiagnosticJson<'_>) -> Result<()> {
+    let mut out = BufWriter::new(writer);
+    serde_json::to_writer_pretty(&mut out, view)
+        .context("failed to serialize decode diagnostic")?;
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -853,10 +744,20 @@ fn publish_output_with<E: From<DecodeError>>(
         return write_stream_output(file, artifact, write, ignore_stream_error);
     }
     let (parent, final_name) = output_parent_and_name(path, artifact)?;
-    let mut output = AtomicOutput::new(parent, final_name, artifact);
+    let mut output = AtomicOutput {
+        parent,
+        final_name,
+        artifact,
+        temp: None,
+        write_error: None,
+    };
     if let Err(error) = write(&mut output) {
-        let error = output.take_write_error().map_or(error, E::from);
-        return Err(output.cleanup(error));
+        let error = output.write_error.map_or(error, E::from);
+        if let Some((file, path)) = output.temp {
+            drop(file);
+            return Err(cleanup_temp_file(&path, artifact, error));
+        }
+        return Err(error);
     }
     output.finish().map_err(E::from)
 }
@@ -865,30 +766,21 @@ struct AtomicOutput<'a> {
     parent: &'a Path,
     final_name: &'a OsStr,
     artifact: OutputArtifact,
-    file: Option<BufWriter<File>>,
-    temp_path: Option<PathBuf>,
+    temp: Option<(BufWriter<File>, PathBuf)>,
     write_error: Option<DecodeError>,
 }
 
-impl<'a> AtomicOutput<'a> {
-    fn new(parent: &'a Path, final_name: &'a OsStr, artifact: OutputArtifact) -> Self {
-        Self {
-            parent,
-            final_name,
-            artifact,
-            file: None,
-            temp_path: None,
-            write_error: None,
-        }
-    }
-
-    fn ensure_file(&mut self) -> core::result::Result<(), DecodeError> {
-        if self.file.is_none() {
-            let (file, temp_path) = create_temp_file(self.parent, self.final_name, self.artifact)?;
-            self.file = Some(BufWriter::new(file));
-            self.temp_path = Some(temp_path);
-        }
-        Ok(())
+impl AtomicOutput<'_> {
+    fn open_on_first_write(&mut self) -> Result<&mut BufWriter<File>, DecodeError> {
+        let (file, _) = match self.temp {
+            Some(ref mut temp) => temp,
+            None => self.temp.insert(create_temp_file(
+                self.parent,
+                self.final_name,
+                self.artifact,
+            )?),
+        };
+        Ok(file)
     }
 
     fn remember_write_error(&mut self, error: DecodeError) -> io::Error {
@@ -897,41 +789,26 @@ impl<'a> AtomicOutput<'a> {
         io::Error::other(message)
     }
 
-    fn take_write_error(&mut self) -> Option<DecodeError> {
-        self.write_error.take()
-    }
-
-    fn cleanup<E: From<DecodeError>>(mut self, error: E) -> E {
-        self.file.take();
-        match self.temp_path.take() {
-            Some(path) => cleanup_temp_file(&path, self.artifact, error),
-            None => error,
-        }
-    }
-
-    fn finish(mut self) -> core::result::Result<(), DecodeError> {
-        if let Err(error) = self.ensure_file() {
-            return Err(self.cleanup(error));
-        }
-        let flush_result = self.file.as_mut().map(BufWriter::flush);
-        if let Some(Err(source)) = flush_result {
-            let error = output_io(self.artifact.flush_temp_operation, source);
-            return Err(self.cleanup(error));
-        }
-        let sync_result = self.file.as_ref().map(|file| file.get_ref().sync_all());
-        if let Some(Err(source)) = sync_result {
-            let error = output_io(self.artifact.sync_temp_operation, source);
-            return Err(self.cleanup(error));
-        }
-        self.file.take();
-        let temp_path = self.temp_path.take().ok_or_else(|| {
-            output_io(
-                self.artifact.create_temp_operation,
-                io::Error::other("temporary output path is unavailable"),
-            )
-        })?;
-        let final_path = self.parent.join(self.final_name);
-        replace_output(&temp_path, &final_path, self.artifact)?;
+    fn finish(self) -> Result<(), DecodeError> {
+        let (mut file, path) = match self.temp {
+            Some(temp) => temp,
+            None => create_temp_file(self.parent, self.final_name, self.artifact)?,
+        };
+        let result = file
+            .flush()
+            .map_err(|source| output_io(self.artifact.flush_temp_operation, source))
+            .and_then(|()| {
+                file.get_ref()
+                    .sync_all()
+                    .map_err(|source| output_io(self.artifact.sync_temp_operation, source))
+            });
+        drop(file);
+        result
+            .and_then(|()| {
+                fs::rename(&path, self.parent.join(self.final_name))
+                    .map_err(|source| output_io(self.artifact.rename_operation, source))
+            })
+            .map_err(|error| cleanup_temp_file(&path, self.artifact, error))?;
         sync_parent_directory_best_effort(self.parent);
         Ok(())
     }
@@ -939,33 +816,20 @@ impl<'a> AtomicOutput<'a> {
 
 impl io::Write for AtomicOutput<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if let Err(error) = self.ensure_file() {
-            return Err(self.remember_write_error(error));
-        }
-        let result = self
-            .file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("temporary output file is unavailable"))?
-            .write(bytes);
-        result.map_err(|source| {
-            let error = output_io(self.artifact.write_temp_operation, source);
-            self.remember_write_error(error)
-        })
+        let operation = self.artifact.write_temp_operation;
+        self.open_on_first_write()
+            .and_then(|file| {
+                file.write(bytes)
+                    .map_err(|source| output_io(operation, source))
+            })
+            .map_err(|error| self.remember_write_error(error))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Err(error) = self.ensure_file() {
-            return Err(self.remember_write_error(error));
-        }
-        let result = self
-            .file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("temporary output file is unavailable"))?
-            .flush();
-        result.map_err(|source| {
-            let error = output_io(self.artifact.flush_temp_operation, source);
-            self.remember_write_error(error)
-        })
+        let operation = self.artifact.flush_temp_operation;
+        self.open_on_first_write()
+            .and_then(|file| file.flush().map_err(|source| output_io(operation, source)))
+            .map_err(|error| self.remember_write_error(error))
     }
 }
 
@@ -989,16 +853,6 @@ fn write_stream_output<E: From<DecodeError>>(
 
 fn is_stdout_path(path: &Path) -> bool {
     matches!(path.to_str(), Some("-" | "/dev/stdout"))
-}
-
-fn replace_output(
-    temp_path: &Path,
-    final_path: &Path,
-    artifact: OutputArtifact,
-) -> core::result::Result<(), DecodeError> {
-    fs::rename(temp_path, final_path)
-        .map_err(|source| output_io(artifact.rename_operation, source))
-        .map_err(|error| cleanup_temp_file(temp_path, artifact, error))
 }
 
 fn output_parent_and_name(
@@ -1031,7 +885,7 @@ fn create_temp_file(
     parent: &Path,
     final_name: &OsStr,
     artifact: OutputArtifact,
-) -> core::result::Result<(File, PathBuf), DecodeError> {
+) -> Result<(BufWriter<File>, PathBuf), DecodeError> {
     let nonce = OUTPUT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut last_collision = None;
     for attempt in 0..64 {
@@ -1045,7 +899,7 @@ fn create_temp_file(
             .create_new(true)
             .open(&temp_path)
         {
-            Ok(file) => return Ok((file, temp_path)),
+            Ok(file) => return Ok((BufWriter::new(file), temp_path)),
             Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
                 last_collision = Some(source);
             }
@@ -1117,11 +971,6 @@ pub(super) fn read_external_atlases(paths: &[PathBuf]) -> Result<ExternalAtlases
             .with_context(|| format!("Invalid external atlas {}.", path.display()))?;
     }
     Ok(atlases)
-}
-
-/// Read the input once in stream order, including pipes and FIFOs.
-fn open_decode_input(path: &Path) -> io::Result<BufReader<File>> {
-    Ok(BufReader::new(File::open(path)?))
 }
 
 fn decode_report_from_error(error: &DecodeError, input: &Path) -> Result<DecodeDiagnosticReport> {

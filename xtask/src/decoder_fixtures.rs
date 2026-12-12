@@ -52,8 +52,7 @@ struct Capability {
     spec_sections: Vec<String>,
 }
 
-/// `cargo xtask decoder-fixtures verify` — metadata-integrity gate (no decode).
-pub(crate) fn run_verify(root: &Path) -> Result<()> {
+fn load_fixtures(root: &Path) -> Result<(Manifest, Taxonomy)> {
     let manifest: Manifest = load_toml(&root.join(MANIFEST))?;
     if manifest.schema_version != 2 {
         bail!(
@@ -62,6 +61,12 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
         );
     }
     let taxonomy: Taxonomy = load_toml(&root.join(TAXONOMY))?;
+    Ok((manifest, taxonomy))
+}
+
+/// `cargo xtask decoder-fixtures verify` — metadata-integrity gate (no decode).
+pub(crate) fn run_verify(root: &Path) -> Result<()> {
+    let (manifest, taxonomy) = load_fixtures(root)?;
     if manifest.fixture.is_empty() {
         bail!("{MANIFEST} has no fixtures");
     }
@@ -131,14 +136,7 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
 
 /// `cargo xtask decoder-fixtures coverage`.
 pub(crate) fn run_coverage(root: &Path) -> Result<()> {
-    let manifest: Manifest = load_toml(&root.join(MANIFEST))?;
-    if manifest.schema_version != 2 {
-        bail!(
-            "{MANIFEST}: expected schema_version 2, got {}",
-            manifest.schema_version
-        );
-    }
-    let taxonomy: Taxonomy = load_toml(&root.join(TAXONOMY))?;
+    let (manifest, taxonomy) = load_fixtures(root)?;
     let rendered = render_coverage(&manifest, &taxonomy);
     let path = root.join(COVERAGE_DOC);
     if let Some(parent) = path.parent() {
@@ -155,6 +153,9 @@ fn render_coverage(manifest: &Manifest, taxonomy: &Taxonomy) -> String {
         for feature in &fx.features {
             by_feature.entry(feature).or_default().push(&fx.id);
         }
+    }
+    for fixtures in by_feature.values_mut() {
+        fixtures.sort_unstable();
     }
     let mut out = String::new();
     out.push_str("<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->\n");
@@ -186,8 +187,6 @@ fn render_coverage(manifest: &Manifest, taxonomy: &Taxonomy) -> String {
             "not covered"
         };
         *counts.entry(state).or_default() += 1;
-        let mut fixtures = fixtures.to_vec();
-        fixtures.sort_unstable();
         let cell = if fixtures.is_empty() {
             "—".to_owned()
         } else {

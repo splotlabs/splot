@@ -270,6 +270,7 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
 
 fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
+    let backend = crate::test_backend();
     let coeffs_with_luma: [i16; WIENER_NS_CHROMA_COEFFS] = [
         3, -2, 5, -1, 4, -3, 2, -2, 3, -1, 1, -1, 2, -2, 1, -1, 2, -1,
     ];
@@ -316,7 +317,8 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                         let mut ref_out = vec![T::default(); h * stride];
                         let mut got_out = vec![T::default(); h * stride];
                         reference_chroma(&mut ref_out, &params, &crows, &lrows);
-                        wiener_ns_filter_chroma_block_padded_into(
+                        wiener_ns_filter_chroma_block_padded_into_with(
+                            backend,
                             &mut got_out,
                             &params,
                             (&crows, 0),
@@ -331,7 +333,7 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                         if pass_luma {
                             got_out.fill(T::default());
                             wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
-                                crate::test_backend(),
+                                backend,
                                 &mut got_out,
                                 &params,
                                 (&crows, 0),
@@ -356,6 +358,7 @@ fn wiener_ns_chroma_matches_scalar_oracle_across_depths_subsampling_and_patterns
 
 #[test]
 fn wiener_ns_chroma_rejects_invalid_inputs() {
+    let backend = crate::test_backend();
     let mut scratch = WienerNsChromaScratch::default();
     let coeffs = [1i16; WIENER_NS_CHROMA_COEFFS];
     let row = vec![1024u16; 32];
@@ -377,7 +380,8 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
     };
     let mut out = vec![0u16; 16];
     assert!(matches!(
-        wiener_ns_filter_chroma_block_padded_into(
+        wiener_ns_filter_chroma_block_padded_into_with(
+            backend,
             &mut out,
             &params,
             (&rows, 0),
@@ -391,7 +395,8 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
         ..params
     };
     assert!(matches!(
-        wiener_ns_filter_chroma_block_padded_into(
+        wiener_ns_filter_chroma_block_padded_into_with(
+            backend,
             &mut out,
             &bad_ds,
             (&rows, 0),
@@ -401,7 +406,8 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
         Err(ReconError::InvalidParameter { .. })
     ));
     assert!(matches!(
-        wiener_ns_filter_chroma_block_padded_into(
+        wiener_ns_filter_chroma_block_padded_into_with(
+            backend,
             &mut out,
             &params,
             (&rows[..2], 0),
@@ -416,18 +422,12 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
     };
     let luma = vec![255u16; 32];
     let eight_bit_rows = vec![luma.as_slice(); 32];
-    wiener_ns_chroma_luma_window_with(
-        crate::test_backend(),
-        &luma_eight,
-        &eight_bit_rows,
-        &mut scratch,
-    )
-    .unwrap();
+    wiener_ns_chroma_luma_window_with(backend, &luma_eight, &eight_bit_rows, &mut scratch).unwrap();
     let chroma = vec![0u16; 32];
     let chroma_rows = vec![chroma.as_slice(); 32];
     assert!(matches!(
         wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
-            crate::test_backend(),
+            backend,
             &mut out,
             &params,
             (&chroma_rows, 0),

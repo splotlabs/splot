@@ -82,11 +82,13 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
     params: [SubpelPredictParams; 2],
     bd: BitDepth,
 ) {
+    let backend = crate::test_backend();
     let views = planes.map(|p| PlaneSlice::from_strided(p, stride, w, h).unwrap());
     let size = [params[0].w, params[0].h];
     let expected: [Vec<u16>; 2] = [0, 1].map(|i| {
         let mut win = vec![0u16; size[0] * size[1]];
-        subpel_predict_block_strided_into(&views[i], &params[i], &mut win, size[0]).unwrap();
+        subpel_predict_block_strided_into_with(backend, &views[i], &params[i], &mut win, size[0])
+            .unwrap();
         win.truncate(size[0] * (size[1] - 1));
         win
     });
@@ -104,7 +106,8 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
         };
         let mut windows = [[P::default(); REFINEMV_SEARCH_AREA]; 2];
         assert_eq!(
-            refinemv_search_windows(
+            refinemv_search_windows_with(
+                backend,
                 [&views[0], &views[1]],
                 [&params[0], &params[1]],
                 allow_center,
@@ -128,7 +131,7 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
     for (view, (params, exp)) in views.iter().zip(params.iter().zip(&expected)) {
         let plan = refinemv_window::plan(view, params, lanes).unwrap();
         let mut win = [P::default(); REFINEMV_SEARCH_AREA];
-        refinemv_window::predict_window(crate::test_backend(), view, &plan, size, &mut win);
+        refinemv_window::predict_window(backend, view, &plan, size, &mut win);
         assert!(
             win[..exp.len()]
                 .iter()
@@ -208,6 +211,7 @@ fn search_windows_match_the_general_prediction_and_search() {
 
 #[test]
 fn search_windows_ties_extremes_and_contract_rejections() {
+    let backend = crate::test_backend();
     let geom = [40, 40, 40];
     for (bits, max) in [(BitDepth::Eight, 255u16), (BitDepth::Ten, 1023)] {
         let (flat, full, zero, noise) = (
@@ -237,7 +241,8 @@ fn search_windows_ties_extremes_and_contract_rejections() {
             for (allow_center, offset) in [(true, (0, 0)), (false, (-2, -2))] {
                 let mut wins = [[0u16; REFINEMV_SEARCH_AREA]; 2];
                 assert_eq!(
-                    refinemv_search_windows(
+                    refinemv_search_windows_with(
+                        backend,
                         [&views[0], &views[1]],
                         [&params[0], &params[1]],
                         allow_center,
@@ -286,7 +291,8 @@ fn search_windows_ties_extremes_and_contract_rejections() {
         },
     ] {
         assert_eq!(
-            refinemv_search_windows(
+            refinemv_search_windows_with(
+                backend,
                 [&bv, &bv],
                 [&params, &case],
                 true,
@@ -296,7 +302,8 @@ fn search_windows_ties_extremes_and_contract_rejections() {
             None
         );
         assert_eq!(
-            refinemv_search_windows(
+            refinemv_search_windows_with(
+                backend,
                 [&wv, &wv],
                 [&case, &params],
                 true,
@@ -308,7 +315,8 @@ fn search_windows_ties_extremes_and_contract_rejections() {
     }
     let low = window_params([24, 24], [6, 10], [3, 9], [40, 40], BitDepth::Eight);
     assert_eq!(
-        refinemv_search_windows(
+        refinemv_search_windows_with(
+            backend,
             [&bv, &partial],
             [&params, &low],
             true,
@@ -318,7 +326,8 @@ fn search_windows_ties_extremes_and_contract_rejections() {
         None
     );
     assert_eq!(
-        refinemv_search_windows(
+        refinemv_search_windows_with(
+            backend,
             [&wv, &wv],
             [&params, &params],
             true,
@@ -328,7 +337,8 @@ fn search_windows_ties_extremes_and_contract_rejections() {
         None
     );
     assert_eq!(
-        refinemv_search_windows(
+        refinemv_search_windows_with(
+            backend,
             [&bv, &bv],
             [&params, &params],
             true,
@@ -338,7 +348,8 @@ fn search_windows_ties_extremes_and_contract_rejections() {
         None
     );
     assert!(
-        refinemv_search_windows(
+        refinemv_search_windows_with(
+            backend,
             [&bv, &bv],
             [&params, &params],
             true,

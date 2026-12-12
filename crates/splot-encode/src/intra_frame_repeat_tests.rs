@@ -11,7 +11,6 @@ use splot_core::headers::frame::{FrameHeaderParseInput, parse_frame_header_core}
 use splot_core::headers::sequence::parse_sequence_header;
 use splot_core::span::ByteOffset;
 use splot_core::types::ObuType;
-use splot_decode::{DataProps, Decoder, DecoderSettings, SendStatus};
 
 /// Content indices with repeats right after the key frame, a run of two, a
 /// repeat before the key frame at 8 and one at it, and one at the end.
@@ -251,17 +250,8 @@ fn grainy_frame(config: &Config, index: u32) -> SourceFrame {
 
 /// The decoded pictures of `units`, with grain or without it.
 fn pictures(units: &[Vec<u8>], skip_grain: bool) -> Vec<Vec<u8>> {
-    let settings = DecoderSettings::default().with_skip_film_grain(skip_grain);
-    let mut decoder = Decoder::new(settings).unwrap();
-    let mut out = Vec::new();
-    for unit in units {
-        while decoder.send_data(unit, DataProps::default()).unwrap() == SendStatus::Full {
-            out.extend(core::iter::from_fn(|| decoder.get_picture().unwrap()));
-        }
-    }
-    decoder.drain();
-    out.extend(core::iter::from_fn(|| decoder.get_picture().unwrap()));
-    out.iter()
+    grain_streams::decode_pictures(units, skip_grain)
+        .iter()
         .map(|picture| grain_streams::picture_bytes(core::slice::from_ref(picture)))
         .collect()
 }

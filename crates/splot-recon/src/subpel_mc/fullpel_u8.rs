@@ -292,10 +292,17 @@ mod tests {
 
     #[test]
     fn single_u8_validation_and_negative_bounds_clamping() -> Result<()> {
+        let backend = crate::test_backend();
         let ten_v = PlaneSlice::from_contiguous(&[512u16; 16], 4, 4)?;
         let mut out = [0xa5u8; 5];
         assert_eq!(
-            subpel_predict_block_strided_into(&ten_v, &params(BitDepth::Ten), &mut out, 3),
+            subpel_predict_block_strided_into_with(
+                backend,
+                &ten_v,
+                &params(BitDepth::Ten),
+                &mut out,
+                3
+            ),
             Err(ReconError::SampleTypeUnsupportedBitDepth {
                 sample_type: "u8",
                 bit_depth: BitDepth::Ten
@@ -316,7 +323,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                subpel_predict_block_strided_into(&view, &bad, &mut out, 3),
+                subpel_predict_block_strided_into_with(backend, &view, &bad, &mut out, 3),
                 Err(ReconError::InvalidBounds { .. })
             ));
         }
@@ -332,7 +339,7 @@ mod tests {
             ..params(BitDepth::Eight)
         };
         let mut out4 = [u8::MAX; 4];
-        subpel_predict_block_strided_into(&view, &neg_full, &mut out4, 2)?;
+        subpel_predict_block_strided_into_with(backend, &view, &neg_full, &mut out4, 2)?;
         assert_eq!(out4, [samples[0]; 4]);
 
         let neg_filt = SubpelPredictParams {
@@ -351,8 +358,8 @@ mod tests {
             ..neg_filt
         };
         let (mut exp, mut act) = ([u16::MAX; 4], [u8::MAX; 4]);
-        subpel_predict_block_strided_into(&view, &norm, &mut exp, 2)?;
-        subpel_predict_block_strided_into(&view, &neg_filt, &mut act, 2)?;
+        subpel_predict_block_strided_into_with(backend, &view, &norm, &mut exp, 2)?;
+        subpel_predict_block_strided_into_with(backend, &view, &neg_filt, &mut act, 2)?;
         assert_eq!(act.map(u16::from), exp);
         Ok(())
     }

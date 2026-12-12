@@ -8,7 +8,9 @@ use crate::headers::film_grain::{
     chroma_subsampling,
 };
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult, err_fg as non_canonical};
+#[cfg(test)]
+use crate::write::error::WriteError;
+use crate::write::error::{WriteResult, err_fg as non_canonical};
 
 const UPDATE_FLAGS_BITS: u32 = 8;
 const NUM_POINTS_BITS: u32 = 4;
@@ -27,32 +29,30 @@ const COEF_WIDTH_MAX: u32 = 8;
 /// Writes a `film_grain_obu()` body (AV2 v1.0.0 § 5.14), the inverse of [`crate::headers::film_grain::parse_film_grain`]. The OBU header and the `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
-/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+/// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_film_grain(writer: &mut BitWriter, fg: &FilmGrainObu) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-    let (sub_x, sub_y) = chroma_subsampling(fg.chroma_idc);
-    let monochrome = fg.chroma_idc == CHROMA_FORMAT_400;
-    if fg.sub_x != sub_x || fg.sub_y != sub_y || fg.monochrome != monochrome {
-        return Err(non_canonical("chroma_subsampling"));
-    }
-    if fg.models.len() != fg.update_flags.count_ones() as usize {
-        return Err(non_canonical("slot_update_flags"));
-    }
-    let mut scratch = BitWriter::new();
-    scratch.write_bits_u8(fg.update_flags, UPDATE_FLAGS_BITS)?;
-    scratch.write_uvlc(fg.chroma_idc)?;
-    let expected_slots = (0..MAX_FILM_GRAIN)
-        .filter(|&slot| fg.update_flags & (1u8 << slot) != 0)
-        .map(|slot| slot as u8);
-    for (update, expected_slot) in fg.models.iter().zip(expected_slots) {
-        if update.slot != expected_slot {
+    writer.draft_aligned(|writer| {
+        let (sub_x, sub_y) = chroma_subsampling(fg.chroma_idc);
+        let monochrome = fg.chroma_idc == CHROMA_FORMAT_400;
+        if fg.sub_x != sub_x || fg.sub_y != sub_y || fg.monochrome != monochrome {
+            return Err(non_canonical("chroma_subsampling"));
+        }
+        if fg.models.len() != fg.update_flags.count_ones() as usize {
             return Err(non_canonical("slot_update_flags"));
         }
-        write_film_grain_model(&mut scratch, &update.model, monochrome)?;
-    }
-    writer.append(&scratch)
+        writer.write_bits_u8(fg.update_flags, UPDATE_FLAGS_BITS)?;
+        writer.write_uvlc(fg.chroma_idc)?;
+        let expected_slots = (0..MAX_FILM_GRAIN)
+            .filter(|&slot| fg.update_flags & (1u8 << slot) != 0)
+            .map(|slot| slot as u8);
+        for (update, expected_slot) in fg.models.iter().zip(expected_slots) {
+            if update.slot != expected_slot {
+                return Err(non_canonical("slot_update_flags"));
+            }
+            write_film_grain_model(writer, &update.model, monochrome)?;
+        }
+        Ok(())
+    })
 }
 
 fn write_film_grain_model(

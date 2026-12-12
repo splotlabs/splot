@@ -460,6 +460,32 @@ fn dispatcher_blends_compound_modes_and_sub8x8_chroma() {
 }
 
 #[test]
+fn compound_warp_blends_both_lists_at_luma_and_chroma_sizes() {
+    let (depth, format) = (BitDepth::Ten, PixelFormat::Yuv420);
+    let frame = |y, u, v| frame_for(depth, format, 8, 8, vec![y; 64], vec![u; 16], vec![v; 16]);
+    let first = frame(40u16, 300, 900);
+    let second = frame(760, 600, 300);
+    let block = InterBlockParams::compound_average(
+        ReferenceSamples::settled(&first),
+        ReferenceSamples::settled(&second),
+        McBlockRect::from_luma_rect(0, 0, 8, 8),
+        MotionVector::ZERO,
+        MotionVector::ZERO,
+        InterpolationFilter::EightTap,
+        CompoundBlend::default(),
+    );
+    let warp = Some(IDENTITY_WARP_PARAMS);
+    for models in [[warp, None], [None, warp], [warp, warp]] {
+        let mut ws = workspace_for(depth, format, 8, 8);
+        dispatch(&mut ws, block.with_compound_warp(models));
+        let decoded = ws.freeze().unwrap();
+        assert_eq!(visible_samples(&decoded, PlaneId::Y), [400; 64]);
+        assert_eq!(visible_samples(&decoded, PlaneId::U), [450; 16]);
+        assert_eq!(visible_samples(&decoded, PlaneId::V), [600; 16]);
+    }
+}
+
+#[test]
 fn single_reference_u8_frame_and_band_surfaces_match_across_chroma_formats_and_edges() {
     for format in [
         PixelFormat::Yuv420,

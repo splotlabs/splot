@@ -23,30 +23,28 @@ use splot_decode::{
 
 pub(crate) struct ChunkedReader<'a> {
     bytes: &'a [u8],
-    offset: usize,
-    chunk_size: usize,
+    pattern: &'a [usize],
+    step: usize,
 }
 
 impl<'a> ChunkedReader<'a> {
-    pub(crate) const fn new(bytes: &'a [u8], chunk_size: usize) -> Self {
+    pub(crate) const fn new(bytes: &'a [u8], pattern: &'a [usize]) -> Self {
         Self {
             bytes,
-            offset: 0,
-            chunk_size,
+            pattern,
+            step: 0,
         }
     }
 }
 
 impl Read for ChunkedReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let remaining = &self.bytes[self.offset..];
-        if remaining.is_empty() || buf.is_empty() {
+        if self.bytes.is_empty() || buf.is_empty() {
             return Ok(0);
         }
-        let n = remaining.len().min(buf.len()).min(self.chunk_size);
-        buf[..n].copy_from_slice(&remaining[..n]);
-        self.offset += n;
-        Ok(n)
+        let limit = buf.len().min(self.pattern[self.step % self.pattern.len()]);
+        self.step += 1;
+        self.bytes.read(&mut buf[..limit])
     }
 }
 

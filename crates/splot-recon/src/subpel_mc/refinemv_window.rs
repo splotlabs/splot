@@ -9,25 +9,6 @@ use super::*;
 /// The samples of the largest search window, `(16 + 8) x (16 + 8)`.
 pub const REFINEMV_SEARCH_AREA: usize = 24 * 24;
 
-#[cfg(test)]
-#[must_use]
-pub(crate) fn refinemv_search_windows<T: ReconSample, P: ReconSample>(
-    views: [&PlaneSlice<'_, T>; 2],
-    params: [&SubpelPredictParams; 2],
-    allow_center: bool,
-    bit_depth: BitDepth,
-    windows: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
-) -> Option<(i32, i32)> {
-    refinemv_search_windows_with(
-        crate::test_backend(),
-        views,
-        params,
-        allow_center,
-        bit_depth,
-        windows,
-    )
-}
-
 /// Builds the bilinear § 7.13.3.6 search windows of one refine-MV unit of both references and runs the SAD search on them using caller-selected `backend`.
 #[must_use]
 pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(

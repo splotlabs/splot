@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Integration tests.
-
-use super::header_state::repack_frame_obu;
+use super::header_state::{
+    assert_corrupt_bru_payload, assert_truncated_bru_payload, repack_frame_obu,
+};
 use super::*;
+use splot_core::types::ObuType;
 use splot_core::write::{BitWriter, write_annexb_obu};
 
 #[test]
@@ -138,6 +139,38 @@ fn bru_gdf_vectors_exercise_partial_bru_gdf_modes_lr_and_reference_consumers() {
     }
 }
 
+fn assert_missing_bru_reference(fixture: &[u8], kind: &str) {
+    let parsed = parse_ivf_fixture(fixture, kind);
+    let mut header = parsed.header.expect("fixture has IVF header");
+    header.frame_count = u32::try_from(parsed.frames.len() - 1).unwrap();
+    let mut missing_ref = Vec::new();
+    write_repacked_ivf_header(&mut missing_ref, &header);
+    for (idx, frame) in parsed.frames.iter().enumerate().skip(1) {
+        let mut writer = BitWriter::new();
+        if idx == 1 {
+            for seq in &parsed.frames[0].obus {
+                if matches!(
+                    seq.header.obu_type,
+                    ObuType::TemporalDelimiter | ObuType::SequenceHeader
+                ) {
+                    write_annexb_obu(&mut writer, &seq.header, seq.payload).unwrap();
+                }
+            }
+        }
+        for envelope in &frame.obus {
+            if idx == 1 && envelope.header.obu_type == ObuType::TemporalDelimiter {
+                continue;
+            }
+            write_annexb_obu(&mut writer, &envelope.header, envelope.payload).unwrap();
+        }
+        write_repacked_ivf_frame(&mut missing_ref, frame.frame.pts, &writer.into_bytes());
+    }
+    assert!(
+        crate::pipeline::decode_frames_from_plan(&missing_ref, &DecodeOptions::default()).is_err(),
+        "missing reference key frame for {kind} stream must fail closed"
+    );
+}
+
 #[test]
 fn bru_gdf_corrupt_truncated_and_missing_ref_fail_closed() {
     for fixture in [
@@ -152,69 +185,69 @@ fn bru_gdf_corrupt_truncated_and_missing_ref_fail_closed() {
         include_bytes!("../../../../../../tests/conformance/vectors/valid/syn-bru-gdf-lr-8bit.ivf")
             .as_slice(),
     ] {
-        let truncated =
-            repack_frame_obu(fixture, 3, |payload| payload[..payload.len() / 2].to_vec());
-        let err = crate::pipeline::decode_frames_from_plan(&truncated, &DecodeOptions::default())
-            .err()
-            .expect("truncated BRU+GDF tile payload must fail");
-        assert!(
-            matches!(err, DecodeError::MalformedSource { .. }),
-            "expected MalformedSource for truncated BRU+GDF tile payload, got {err}"
-        );
-
-        let flipped = repack_frame_obu(fixture, 3, |payload| {
-            let mut copy = payload.to_vec();
-            let last = copy.len() - 1;
-            copy[last] ^= 0xFF;
-            if last > 2 {
-                copy[last - 2] ^= 0x5A;
-            }
-            copy
-        });
-        assert!(
-            crate::pipeline::decode_frames_from_plan(&flipped, &DecodeOptions::default()).is_err(),
-            "corrupted BRU+GDF tile payload must fail closed without panicking"
-        );
-
-        let parsed = parse_ivf_fixture(fixture, "bru gdf missing ref");
-        let mut header = parsed.header.expect("fixture has IVF header");
-        header.frame_count = u32::try_from(parsed.frames.len() - 1).unwrap();
-        let mut missing_ref = Vec::new();
-        write_repacked_ivf_header(&mut missing_ref, &header);
-        let mut first_seq_obus = Vec::new();
-        for envelope in &parsed.frames[0].obus {
-            if matches!(
-                envelope.header.obu_type,
-                splot_core::types::ObuType::TemporalDelimiter
-                    | splot_core::types::ObuType::SequenceHeader
-            ) {
-                first_seq_obus.push(envelope);
-            }
-        }
-        for (idx, frame) in parsed.frames.iter().enumerate().skip(1) {
-            let mut writer = BitWriter::new();
-            if idx == 1 {
-                for seq in &first_seq_obus {
-                    write_annexb_obu(&mut writer, &seq.header, seq.payload).unwrap();
-                }
-            }
-            for envelope in &frame.obus {
-                if idx == 1
-                    && envelope.header.obu_type == splot_core::types::ObuType::TemporalDelimiter
-                {
-                    continue;
-                }
-                write_annexb_obu(&mut writer, &envelope.header, envelope.payload).unwrap();
-            }
-            write_repacked_ivf_frame(&mut missing_ref, frame.frame.pts, &writer.into_bytes());
-        }
-        assert!(
-            crate::pipeline::decode_frames_from_plan(&missing_ref, &DecodeOptions::default())
-                .is_err(),
-            "missing reference key frame for BRU+GDF stream must fail closed"
-        );
+        assert_truncated_bru_payload(fixture, "BRU+GDF");
+        assert_corrupt_bru_payload(fixture, "BRU+GDF");
+        assert_missing_bru_reference(fixture, "BRU+GDF");
     }
 }
+
+const MULTITILE_FIXTURE: &[u8] = include_bytes!(
+    "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-multitile-8bit.ivf"
+);
+
+struct LocalIntrabcFixture {
+    name: &'static str,
+    bytes: &'static [u8],
+    expect_lr: bool,
+    expect_gdf: bool,
+    is_multitile: bool,
+}
+
+const LOCAL_INTRABC_FIXTURES: [LocalIntrabcFixture; 5] = [
+    LocalIntrabcFixture {
+        name: "syn-bru-local-intrabc-8bit",
+        bytes: include_bytes!(
+            "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-8bit.ivf"
+        ),
+        expect_lr: false,
+        expect_gdf: false,
+        is_multitile: false,
+    },
+    LocalIntrabcFixture {
+        name: "syn-bru-local-intrabc-10bit",
+        bytes: include_bytes!(
+            "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-10bit.ivf"
+        ),
+        expect_lr: false,
+        expect_gdf: false,
+        is_multitile: false,
+    },
+    LocalIntrabcFixture {
+        name: "syn-bru-local-intrabc-multitile-8bit",
+        bytes: MULTITILE_FIXTURE,
+        expect_lr: false,
+        expect_gdf: false,
+        is_multitile: true,
+    },
+    LocalIntrabcFixture {
+        name: "syn-bru-local-intrabc-lr-8bit",
+        bytes: include_bytes!(
+            "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-lr-8bit.ivf"
+        ),
+        expect_lr: true,
+        expect_gdf: false,
+        is_multitile: false,
+    },
+    LocalIntrabcFixture {
+        name: "syn-bru-local-intrabc-gdf-8bit",
+        bytes: include_bytes!(
+            "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-gdf-8bit.ivf"
+        ),
+        expect_lr: false,
+        expect_gdf: true,
+        is_multitile: false,
+    },
+];
 
 #[test]
 fn bru_local_intrabc_vectors_exercise_mixed_bru_modes_same_frame_intrabc_lr_gdf_and_refs() {
@@ -222,101 +255,49 @@ fn bru_local_intrabc_vectors_exercise_mixed_bru_modes_same_frame_intrabc_lr_gdf_
     use crate::{DecodeContext, DecodeRuntimeConfig, ThreadCount};
 
     const BRU_SUPPORT: u8 = 1;
-    let fixtures: [(&str, &[u8], bool, bool); 5] = [
-        (
-            "syn-bru-local-intrabc-8bit",
-            include_bytes!(
-                "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-8bit.ivf"
-            ),
-            false,
-            false,
-        ),
-        (
-            "syn-bru-local-intrabc-10bit",
-            include_bytes!(
-                "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-10bit.ivf"
-            ),
-            false,
-            false,
-        ),
-        (
-            "syn-bru-local-intrabc-multitile-8bit",
-            include_bytes!(
-                "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-multitile-8bit.ivf"
-            ),
-            false,
-            false,
-        ),
-        (
-            "syn-bru-local-intrabc-lr-8bit",
-            include_bytes!(
-                "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-lr-8bit.ivf"
-            ),
-            true,
-            false,
-        ),
-        (
-            "syn-bru-local-intrabc-gdf-8bit",
-            include_bytes!(
-                "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-gdf-8bit.ivf"
-            ),
-            false,
-            true,
-        ),
-    ];
-
-    for (name, bytes, expect_lr, expect_gdf) in fixtures {
+    for LocalIntrabcFixture {
+        name,
+        bytes,
+        expect_lr,
+        expect_gdf,
+        ..
+    } in LOCAL_INTRABC_FIXTURES
+    {
         let (headers, audits) =
             crate::pipeline::collect_bru_lr_audit(bytes, &DecodeOptions::default()).unwrap_or_else(
                 |err| panic!("{name}: BRU+local IntraBC audit decode failed: {err}"),
             );
         assert_eq!(headers.len(), audits.len(), "{name}: header/audit mismatch");
 
-        let matching: Vec<_> = audits
-            .iter()
-            .enumerate()
-            .filter(|(_, audit)| {
-                let inactive_sbs = audit
+        let Some(first_idx) = audits.iter().position(|audit| {
+            let has_mode = |mode| {
+                audit
                     .superblock_modes
                     .iter()
-                    .filter(|(_, _, mode)| *mode == Some(BRU_INACTIVE))
-                    .count();
-                let support_sbs = audit
-                    .superblock_modes
-                    .iter()
-                    .filter(|(_, _, mode)| *mode == Some(BRU_SUPPORT))
-                    .count();
-                let active_sbs = audit
-                    .superblock_modes
-                    .iter()
-                    .filter(|(_, _, mode)| *mode == Some(BRU_ACTIVE))
-                    .count();
-                let lr_matches = !expect_lr || audit.lr_uses_lr;
-                let gdf_matches = !expect_gdf
-                    || (audit.gdf_frame_enable
-                        && audit.gdf_per_block
-                        && audit.gdf_enabled_units > 0
-                        && audit.gdf_enabled_units < audit.gdf_total_units);
-                audit.use_bru
-                    && !audit.bru_inactive
-                    && audit.allow_intrabc
-                    && audit.allow_local_intrabc
-                    && !audit.allow_global_intrabc
-                    && audit.intrabc_block_count > 0
-                    && inactive_sbs > 0
-                    && support_sbs > 0
-                    && active_sbs > 0
-                    && lr_matches
-                    && gdf_matches
-            })
-            .map(|(index, _)| index)
-            .collect();
-        assert!(
-            !matching.is_empty(),
-            "{name}: expected partial-BRU frame with mixed BRU modes and local IntraBC (lr={expect_lr}, gdf={expect_gdf}); audits={audits:#?}"
-        );
-
-        let first_idx = matching[0];
+                    .any(|&(_, _, value)| value == Some(mode))
+            };
+            let lr_matches = !expect_lr || audit.lr_uses_lr;
+            let gdf_matches = !expect_gdf
+                || (audit.gdf_frame_enable
+                    && audit.gdf_per_block
+                    && audit.gdf_enabled_units > 0
+                    && audit.gdf_enabled_units < audit.gdf_total_units);
+            audit.use_bru
+                && !audit.bru_inactive
+                && audit.allow_intrabc
+                && audit.allow_local_intrabc
+                && !audit.allow_global_intrabc
+                && audit.intrabc_block_count > 0
+                && has_mode(BRU_INACTIVE)
+                && has_mode(BRU_SUPPORT)
+                && has_mode(BRU_ACTIVE)
+                && lr_matches
+                && gdf_matches
+        }) else {
+            panic!(
+                "{name}: expected partial BRU with mixed modes and local IntraBC (lr={expect_lr}, gdf={expect_gdf}). Audits={audits:#?}"
+            );
+        };
         assert!(
             first_idx + 1 < headers.len(),
             "{name}: missing post-BRU consumer frame"
@@ -368,55 +349,21 @@ fn bru_local_intrabc_invalid_vectors_and_truncated_streams_fail_closed() {
     use crate::filters::wienerns_lr::intrabc_records::IntrabcInfo;
     use crate::prediction::inter::MotionVector;
 
-    const MULTITILE_FIXTURE: &[u8] = include_bytes!(
-        "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-multitile-8bit.ivf"
-    );
-
-    for (name, fixture, is_multitile) in [
-        (
-            "syn-bru-local-intrabc-8bit",
-            include_bytes!(
-                "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-8bit.ivf"
-            )
-            .as_slice(),
-            false,
-        ),
-        (
-            "syn-bru-local-intrabc-10bit",
-            include_bytes!(
-                "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-10bit.ivf"
-            )
-            .as_slice(),
-            false,
-        ),
-        (
-            "syn-bru-local-intrabc-multitile-8bit",
-            MULTITILE_FIXTURE,
-            true,
-        ),
-        (
-            "syn-bru-local-intrabc-lr-8bit",
-            include_bytes!(
-                "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-lr-8bit.ivf"
-            )
-            .as_slice(),
-            false,
-        ),
-        (
-            "syn-bru-local-intrabc-gdf-8bit",
-            include_bytes!(
-                "../../../../../../tests/conformance/vectors/valid/syn-bru-local-intrabc-gdf-8bit.ivf"
-            )
-            .as_slice(),
-            false,
-        ),
-    ] {
+    for LocalIntrabcFixture {
+        name,
+        bytes: fixture,
+        is_multitile,
+        ..
+    } in LOCAL_INTRABC_FIXTURES
+    {
         let truncated = repack_frame_obu(fixture, 3, |payload| {
             payload[..payload.len().saturating_sub(8)].to_vec()
         });
         let err = crate::pipeline::decode_frames_from_plan(&truncated, &DecodeOptions::default())
             .err()
-            .unwrap_or_else(|| panic!("{name}: truncated BRU+local IntraBC tile payload must fail"));
+            .unwrap_or_else(|| {
+                panic!("{name}: truncated BRU+local IntraBC tile payload must fail")
+            });
         if is_multitile {
             assert!(
                 matches!(
@@ -432,57 +379,8 @@ fn bru_local_intrabc_invalid_vectors_and_truncated_streams_fail_closed() {
             );
         }
 
-        let flipped = repack_frame_obu(fixture, 3, |payload| {
-            let mut copy = payload.to_vec();
-            let last = copy.len() - 1;
-            copy[last] ^= 0xFF;
-            if last > 2 {
-                copy[last - 2] ^= 0x5A;
-            }
-            copy
-        });
-        assert!(
-            crate::pipeline::decode_frames_from_plan(&flipped, &DecodeOptions::default()).is_err(),
-            "corrupted BRU+local IntraBC tile payload must fail closed without panicking"
-        );
-
-        let parsed = parse_ivf_fixture(fixture, "bru local intrabc missing ref");
-        let mut header = parsed.header.expect("fixture has IVF header");
-        header.frame_count = u32::try_from(parsed.frames.len() - 1).unwrap();
-        let mut missing_ref = Vec::new();
-        write_repacked_ivf_header(&mut missing_ref, &header);
-        let mut first_seq_obus = Vec::new();
-        for envelope in &parsed.frames[0].obus {
-            if matches!(
-                envelope.header.obu_type,
-                splot_core::types::ObuType::TemporalDelimiter
-                    | splot_core::types::ObuType::SequenceHeader
-            ) {
-                first_seq_obus.push(envelope);
-            }
-        }
-        for (idx, frame) in parsed.frames.iter().enumerate().skip(1) {
-            let mut writer = BitWriter::new();
-            if idx == 1 {
-                for seq in &first_seq_obus {
-                    write_annexb_obu(&mut writer, &seq.header, seq.payload).unwrap();
-                }
-            }
-            for envelope in &frame.obus {
-                if idx == 1
-                    && envelope.header.obu_type == splot_core::types::ObuType::TemporalDelimiter
-                {
-                    continue;
-                }
-                write_annexb_obu(&mut writer, &envelope.header, envelope.payload).unwrap();
-            }
-            write_repacked_ivf_frame(&mut missing_ref, frame.frame.pts, &writer.into_bytes());
-        }
-        assert!(
-            crate::pipeline::decode_frames_from_plan(&missing_ref, &DecodeOptions::default())
-                .is_err(),
-            "missing reference key frame for BRU+local IntraBC stream must fail closed"
-        );
+        assert_corrupt_bru_payload(fixture, name);
+        assert_missing_bru_reference(fixture, name);
     }
 
     let (_, mut core) = fixture_sequence_and_key_core(MULTITILE_FIXTURE);

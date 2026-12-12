@@ -5,7 +5,9 @@
 
 use crate::headers::buffer_removal_timing::BufferRemovalTiming;
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult, reject_brt};
+#[cfg(test)]
+use crate::write::error::WriteError;
+use crate::write::error::{WriteResult, reject_brt};
 
 const BR_OPS_ID_BITS: u32 = 4;
 const BR_OPS_COUNT_BITS: u32 = 3;
@@ -14,43 +16,41 @@ const BR_TIME_RG_ORDER: u32 = 4;
 /// Writes a `buffer_removal_timing_obu()` body (AV2 v1.0.0 § 5.12), the inverse of [`crate::headers::buffer_removal_timing::parse_buffer_removal_timing`]. The OBU header and the `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
-/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+/// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_buffer_removal_timing(
     writer: &mut BitWriter,
     brt: &BufferRemovalTiming,
 ) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-    let mut scratch = BitWriter::new();
-    match brt {
-        BufferRemovalTiming::ExtendedLayer { br_time } => {
-            scratch.write_bit(0)?;
-            scratch.write_rg(*br_time, BR_TIME_RG_ORDER)?;
-        }
-        BufferRemovalTiming::OperatingPointSet {
-            br_ops_id,
-            br_ops_cnt,
-            op_times,
-        } => {
-            reject_brt(op_times.len() != usize::from(*br_ops_cnt), "op_count")?;
-            scratch.write_bit(1)?;
-            scratch.write_bits_u8(*br_ops_id, BR_OPS_ID_BITS)?;
-            scratch.write_bits_u8(*br_ops_cnt, BR_OPS_COUNT_BITS)?;
-            for (i, op) in op_times.iter().enumerate() {
-                reject_brt(usize::from(op.index) != i, "op_index")?;
-                reject_brt(
-                    op.decoder_model_present != op.br_time_op.is_some(),
-                    "op_decoder_model_flag",
-                )?;
-                scratch.write_flag(op.decoder_model_present)?;
-                if let Some(br_time_op) = op.br_time_op {
-                    scratch.write_rg(br_time_op, BR_TIME_RG_ORDER)?;
+    writer.draft_aligned(|writer| {
+        match brt {
+            BufferRemovalTiming::ExtendedLayer { br_time } => {
+                writer.write_bit(0)?;
+                writer.write_rg(*br_time, BR_TIME_RG_ORDER)?;
+            }
+            BufferRemovalTiming::OperatingPointSet {
+                br_ops_id,
+                br_ops_cnt,
+                op_times,
+            } => {
+                reject_brt(op_times.len() != usize::from(*br_ops_cnt), "op_count")?;
+                writer.write_bit(1)?;
+                writer.write_bits_u8(*br_ops_id, BR_OPS_ID_BITS)?;
+                writer.write_bits_u8(*br_ops_cnt, BR_OPS_COUNT_BITS)?;
+                for (i, op) in op_times.iter().enumerate() {
+                    reject_brt(usize::from(op.index) != i, "op_index")?;
+                    reject_brt(
+                        op.decoder_model_present != op.br_time_op.is_some(),
+                        "op_decoder_model_flag",
+                    )?;
+                    writer.write_flag(op.decoder_model_present)?;
+                    if let Some(br_time_op) = op.br_time_op {
+                        writer.write_rg(br_time_op, BR_TIME_RG_ORDER)?;
+                    }
                 }
             }
         }
-    }
-    writer.append(&scratch)
+        Ok(())
+    })
 }
 
 #[cfg(test)]

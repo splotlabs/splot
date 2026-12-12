@@ -76,11 +76,7 @@ pub(in crate::validator::tests) fn seq_header_obu_ptl(
 ) -> Vec<u8> {
     let payload =
         seq_header_payload_ptl(seq_header_id, profile_idc, level_idx, tier_high, monotonic);
-    if xlayer == 0 {
-        annex_b_obu(0x04, &payload)
-    } else {
-        annex_b_obu_with_header(&layer_obu_header(1, 0, 0, xlayer), &payload)
-    }
+    sequence_obu(xlayer, &payload)
 }
 
 #[test]

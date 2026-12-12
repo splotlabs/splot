@@ -92,11 +92,7 @@ pub(in crate::validator::tests) fn celu_seq_header_obu(
         ..FrameCoreSeq::base()
     };
     let payload = frame_core_seq_payload(seq);
-    if xlayer == 0 {
-        annex_b_obu(0x04, &payload)
-    } else {
-        annex_b_obu_with_header(&layer_obu_header(1, 0, 0, xlayer), &payload)
-    }
+    sequence_obu(xlayer, &payload)
 }
 
 #[test]

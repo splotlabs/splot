@@ -234,65 +234,44 @@ pub enum WriteError {
 pub type WriteResult<T> = core::result::Result<T, WriteError>;
 
 macro_rules! non_canonical_guard {
-    ($err:ident, $reject:ident, $ensure:ident, $variant:ident) => {
+    ($variant:ident, $err:ident, $reject:ident $(, $ensure:ident)?) => {
         #[inline]
-        #[allow(dead_code)]
         pub(super) const fn $err(what: &'static str) -> WriteError {
             WriteError::$variant { what }
         }
         #[inline]
-        #[allow(dead_code)]
         pub(super) fn $reject(cond: bool, what: &'static str) -> WriteResult<()> {
             if cond { Err($err(what)) } else { Ok(()) }
         }
-        #[inline]
-        #[allow(dead_code)]
-        pub(super) fn $ensure(cond: bool, what: &'static str) -> WriteResult<()> {
-            if cond { Ok(()) } else { Err($err(what)) }
-        }
+        $(
+            #[inline]
+            pub(super) fn $ensure(cond: bool, what: &'static str) -> WriteResult<()> {
+                $reject(!cond, what)
+            }
+        )?
     };
 }
 
-non_canonical_guard!(err_seq, reject_seq, ensure_seq, NonCanonicalSequenceValue);
-non_canonical_guard!(err_fh, reject_fh, ensure_fh, NonCanonicalFrameHeader);
-non_canonical_guard!(err_tg, reject_tg, ensure_tg, NonCanonicalTileGroup);
-non_canonical_guard!(err_meta, reject_meta, ensure_meta, NonCanonicalMetadata);
+non_canonical_guard!(NonCanonicalSequenceValue, err_seq, reject_seq, ensure_seq);
+non_canonical_guard!(NonCanonicalFrameHeader, err_fh, reject_fh, ensure_fh);
+non_canonical_guard!(NonCanonicalTileGroup, err_tg, reject_tg);
+non_canonical_guard!(NonCanonicalMetadata, err_meta, reject_meta, ensure_meta);
+non_canonical_guard!(NonCanonicalBufferRemovalTiming, err_brt, reject_brt);
+non_canonical_guard!(NonCanonicalMsdo, err_msdo, reject_msdo);
 non_canonical_guard!(
-    err_brt,
-    reject_brt,
-    ensure_brt,
-    NonCanonicalBufferRemovalTiming
-);
-non_canonical_guard!(err_msdo, reject_msdo, ensure_msdo, NonCanonicalMsdo);
-non_canonical_guard!(
+    NonCanonicalOperatingPointSet,
     err_ops,
     reject_ops,
-    ensure_ops,
-    NonCanonicalOperatingPointSet
+    ensure_ops
 );
+non_canonical_guard!(NonCanonicalMultiFrameHeader, err_mfh, reject_mfh);
+non_canonical_guard!(NonCanonicalContentInterpretation, err_ci, reject_ci);
+non_canonical_guard!(NonCanonicalAtlasSegment, err_atlas, reject_atlas);
 non_canonical_guard!(
-    err_mfh,
-    reject_mfh,
-    ensure_mfh,
-    NonCanonicalMultiFrameHeader
-);
-non_canonical_guard!(
-    err_ci,
-    reject_ci,
-    ensure_ci,
-    NonCanonicalContentInterpretation
-);
-non_canonical_guard!(
-    err_atlas,
-    reject_atlas,
-    ensure_atlas,
-    NonCanonicalAtlasSegment
-);
-non_canonical_guard!(
+    NonCanonicalLayerConfigRecord,
     err_lcr,
     reject_lcr,
-    ensure_lcr,
-    NonCanonicalLayerConfigRecord
+    ensure_lcr
 );
-non_canonical_guard!(err_fg, reject_fg, ensure_fg, NonCanonicalFilmGrain);
-non_canonical_guard!(err_qm, reject_qm, ensure_qm, NonCanonicalQuantizationMatrix);
+non_canonical_guard!(NonCanonicalFilmGrain, err_fg, reject_fg);
+non_canonical_guard!(NonCanonicalQuantizationMatrix, err_qm, reject_qm);

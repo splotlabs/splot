@@ -3,6 +3,7 @@
 
 use super::oracle::{middle_oracle, one_sided_oracle};
 use super::*;
+use crate::intra_edge_filter::{INTRA_EDGE_KERNEL, apply_intra_edge_filter_with};
 
 fn rect(lw: u8, lh: u8) -> IntraRectBlockSize {
     IntraRectBlockSize::new(lw, lh).unwrap()
@@ -30,6 +31,7 @@ pub(super) fn fill_edge(len: usize, max: u16, kind: usize, seed: &mut u64) -> Ve
 
 #[test]
 fn one_sided_bilinear_and_idif_match_oracle() {
+    let backend = crate::test_backend();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let shapes = [
         (2, 2),
@@ -42,11 +44,10 @@ fn one_sided_bilinear_and_idif_match_oracle() {
         (5, 4),
         (6, 4),
     ];
-    let angles: Vec<_> = (3..90)
+    let angles = (3..90)
         .chain(181..=267)
-        .filter_map(|p| IntraDirectionalAngle::try_from_p_angle(p).ok())
-        .collect();
-    for (ai, &angle) in angles.iter().enumerate() {
+        .filter_map(|p| IntraDirectionalAngle::try_from_p_angle(p).ok());
+    for (ai, angle) in angles.enumerate() {
         let (lw, lh) = shapes[ai % shapes.len()];
         let size = rect(lw, lh);
         let (w, h) = (size.width(), size.height());
@@ -62,8 +63,10 @@ fn one_sided_bilinear_and_idif_match_oracle() {
             } else {
                 IntraDirectionalAngleEdges::left(&edge)
             };
-            predict_intra_directional_angle_rect_into(bd, size, angle, edges, &mut out, stride)
-                .unwrap();
+            predict_intra_directional_angle_rect_into_with(
+                backend, bd, size, angle, edges, &mut out, stride,
+            )
+            .unwrap();
             for r in 0..h {
                 assert_eq!(&out[r * stride..r * stride + w], &want[r * w..(r + 1) * w]);
             }
@@ -75,8 +78,10 @@ fn one_sided_bilinear_and_idif_match_oracle() {
                 } else {
                     IntraDirectionalAngleEdges::left(&e8)
                 };
-                predict_intra_directional_angle_rect_into(bd, size, angle, edges8, &mut o8, stride)
-                    .unwrap();
+                predict_intra_directional_angle_rect_into_with(
+                    backend, bd, size, angle, edges8, &mut o8, stride,
+                )
+                .unwrap();
                 for r in 0..h {
                     let row: Vec<u16> = o8[r * stride..r * stride + w]
                         .iter()
@@ -93,24 +98,19 @@ fn one_sided_bilinear_and_idif_match_oracle() {
                 let iedge = fill_edge(idif_len, max, (kind + mrl) % 4, &mut seed);
                 let want = one_sided_oracle(bd, size, angle, &iedge, true, mrl);
                 let mut out = vec![0u16; stride * h];
+                let ie = if angle.uses_above_edge() {
+                    IntraDirectionalAngleIdifEdges::above(&iedge)
+                } else {
+                    IntraDirectionalAngleIdifEdges::left(&iedge)
+                };
                 if mrl == 0 {
-                    let ie = if angle.uses_above_edge() {
-                        IntraDirectionalAngleIdifEdges::above(&iedge)
-                    } else {
-                        IntraDirectionalAngleIdifEdges::left(&iedge)
-                    };
-                    predict_intra_directional_angle_rect_one_sided_idif_into(
-                        bd, size, angle, ie, &mut out, stride,
+                    predict_intra_directional_angle_rect_one_sided_idif_into_with(
+                        backend, bd, size, angle, ie, &mut out, stride,
                     )
                     .unwrap();
                 } else {
-                    let ie = if angle.uses_above_edge() {
-                        IntraDirectionalAngleIdifEdges::above(&iedge)
-                    } else {
-                        IntraDirectionalAngleIdifEdges::left(&iedge)
-                    };
-                    predict_intra_directional_angle_rect_one_sided_idif_mrl_into(
-                        bd, size, angle, ie, mrl, &mut out, stride,
+                    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with(
+                        backend, bd, size, angle, ie, mrl, &mut out, stride,
                     )
                     .unwrap();
                 }
@@ -124,6 +124,7 @@ fn one_sided_bilinear_and_idif_match_oracle() {
 
 #[test]
 fn middle_bilinear_and_idif_match_oracle() {
+    let backend = crate::test_backend();
     let mut seed = 0x517c_c1b7_2722_0a95u64;
     let shapes = [
         (2, 2),
@@ -135,10 +136,8 @@ fn middle_bilinear_and_idif_match_oracle() {
         (4, 4),
         (5, 4),
     ];
-    let angles: Vec<_> = (91..180)
-        .filter_map(|p| IntraMiddleDirectionalAngle::try_from_p_angle(p).ok())
-        .collect();
-    for (ai, &angle) in angles.iter().enumerate() {
+    let angles = (91..180).filter_map(|p| IntraMiddleDirectionalAngle::try_from_p_angle(p).ok());
+    for (ai, angle) in angles.enumerate() {
         let (lw, lh) = shapes[ai % shapes.len()];
         let size = rect(lw, lh);
         let (w, h) = (size.width(), size.height());
@@ -150,7 +149,8 @@ fn middle_bilinear_and_idif_match_oracle() {
             let above = fill_edge(w + 1, max, (kind + 1) % 4, &mut seed);
             let want = middle_oracle(bd, size, angle, &left, &above, false, 0);
             let mut out = vec![0u16; stride * h];
-            predict_intra_middle_directional_angle_rect_into(
+            predict_intra_middle_directional_angle_rect_into_with(
+                backend,
                 bd,
                 size,
                 angle,
@@ -166,7 +166,8 @@ fn middle_bilinear_and_idif_match_oracle() {
                 let l8: Vec<u8> = left.iter().map(|&v| v as u8).collect();
                 let a8: Vec<u8> = above.iter().map(|&v| v as u8).collect();
                 let mut o8 = vec![0u8; stride * h];
-                predict_intra_middle_directional_angle_rect_into(
+                predict_intra_middle_directional_angle_rect_into_with(
+                    backend,
                     bd,
                     size,
                     angle,
@@ -193,7 +194,7 @@ fn middle_bilinear_and_idif_match_oracle() {
                 let mut out = vec![0u16; stride * h];
                 if mrl == 0 {
                     predict_intra_middle_directional_angle_rect_idif_into_with(
-                        crate::test_backend(),
+                        backend,
                         bd,
                         size,
                         angle,
@@ -204,7 +205,7 @@ fn middle_bilinear_and_idif_match_oracle() {
                     .unwrap();
                 } else {
                     predict_intra_middle_directional_angle_rect_idif_mrl_into_with(
-                        crate::test_backend(),
+                        backend,
                         bd,
                         size,
                         angle,
@@ -225,6 +226,7 @@ fn middle_bilinear_and_idif_match_oracle() {
 
 #[test]
 fn directional_validation_and_edge_filter_invariants() {
+    let backend = crate::test_backend();
     for p in [0, 90, 91, 135, 180, 270] {
         assert!(IntraDirectionalAngle::try_from_p_angle(p).is_err());
     }
@@ -234,41 +236,41 @@ fn directional_validation_and_edge_filter_invariants() {
     let s4 = rect(2, 2);
     let mut o8 = [0u8; 16];
     let mut o16 = [0u16; 16];
-    assert!(
-        predict_intra_directional_angle_rect_into(
+    let above = IntraDirectionalAngleEdges::above(&[1u8; 8]);
+    for (depth, edges, len, stride) in [
+        (
             BitDepth::Eight,
-            s4,
-            IntraDirectionalAngle::D45,
             IntraDirectionalAngleEdges::left(&[1; 8]),
-            &mut o8,
-            4
-        )
-        .is_err()
-    );
-    assert!(
-        predict_intra_directional_angle_rect_into(
+            16,
+            4,
+        ),
+        (
             BitDepth::Eight,
-            s4,
-            IntraDirectionalAngle::D45,
             IntraDirectionalAngleEdges::above(&[1; 7]),
-            &mut o8,
-            4
-        )
-        .is_err()
-    );
+            16,
+            4,
+        ),
+        (BitDepth::Ten, above, 16, 4),
+        (BitDepth::Eight, above, 15, 4),
+        (BitDepth::Eight, above, 16, 3),
+    ] {
+        assert!(
+            predict_intra_directional_angle_rect_into_with(
+                backend,
+                depth,
+                s4,
+                IntraDirectionalAngle::D45,
+                edges,
+                &mut o8[..len],
+                stride,
+            )
+            .is_err(),
+            "{depth:?} {edges:?} len={len} stride={stride}"
+        );
+    }
     assert!(
-        predict_intra_directional_angle_rect_into(
-            BitDepth::Ten,
-            s4,
-            IntraDirectionalAngle::D45,
-            IntraDirectionalAngleEdges::above(&[1u8; 8]),
-            &mut o8,
-            4
-        )
-        .is_err()
-    );
-    assert!(
-        predict_intra_directional_angle_rect_into(
+        predict_intra_directional_angle_rect_into_with(
+            backend,
             BitDepth::Eight,
             s4,
             IntraDirectionalAngle::D45,
@@ -279,29 +281,8 @@ fn directional_validation_and_edge_filter_invariants() {
         .is_err()
     );
     assert!(
-        predict_intra_directional_angle_rect_into(
-            BitDepth::Eight,
-            s4,
-            IntraDirectionalAngle::D45,
-            IntraDirectionalAngleEdges::above(&[1; 8]),
-            &mut o8[..15],
-            4
-        )
-        .is_err()
-    );
-    assert!(
-        predict_intra_directional_angle_rect_into(
-            BitDepth::Eight,
-            s4,
-            IntraDirectionalAngle::D45,
-            IntraDirectionalAngleEdges::above(&[1; 8]),
-            &mut o8,
-            3
-        )
-        .is_err()
-    );
-    assert!(
-        predict_intra_directional_angle_rect_one_sided_idif_into(
+        predict_intra_directional_angle_rect_one_sided_idif_into_with(
+            backend,
             BitDepth::Eight,
             s4,
             IntraDirectionalAngle::D203,
@@ -312,7 +293,8 @@ fn directional_validation_and_edge_filter_invariants() {
         .is_err()
     );
     assert!(
-        predict_intra_middle_directional_angle_rect_into(
+        predict_intra_middle_directional_angle_rect_into_with(
+            backend,
             BitDepth::Eight,
             s4,
             IntraMiddleDirectionalAngle::D135,
@@ -323,7 +305,8 @@ fn directional_validation_and_edge_filter_invariants() {
         .is_err()
     );
     assert!(
-        predict_intra_middle_directional_angle_rect_into(
+        predict_intra_middle_directional_angle_rect_into_with(
+            backend,
             BitDepth::Eight,
             s4,
             IntraMiddleDirectionalAngle::D135,
@@ -335,7 +318,7 @@ fn directional_validation_and_edge_filter_invariants() {
     );
     assert!(
         predict_intra_middle_directional_angle_rect_idif_into_with(
-            crate::test_backend(),
+            backend,
             BitDepth::Eight,
             s4,
             IntraMiddleDirectionalAngle::D135,
@@ -358,7 +341,7 @@ fn directional_validation_and_edge_filter_invariants() {
         for strength in 0..=3u8 {
             let src: Vec<u16> = (0..sz + 2).map(|i| ((i * 73 + 11) % 1024) as u16).collect();
             let mut got = src.clone();
-            apply_intra_edge_filter(&mut got, sz, strength).unwrap();
+            apply_intra_edge_filter_with(backend, &mut got, sz, strength).unwrap();
             let mut want = src.clone();
             if strength > 0 && sz >= 2 {
                 let k = INTRA_EDGE_KERNEL[usize::from(strength - 1)];
@@ -377,6 +360,6 @@ fn directional_validation_and_edge_filter_invariants() {
         }
     }
     let mut e = [1u8; 4];
-    assert!(apply_intra_edge_filter(&mut e, 5, 1).is_err());
-    assert!(apply_intra_edge_filter(&mut e, 4, 4).is_err());
+    assert!(apply_intra_edge_filter_with(backend, &mut e, 5, 1).is_err());
+    assert!(apply_intra_edge_filter_with(backend, &mut e, 4, 4).is_err());
 }

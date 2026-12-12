@@ -414,6 +414,7 @@ fn check_portable(
     vertical: bool,
     bd: BitDepth,
 ) {
+    let backend = crate::test_backend();
     let max = bd.max_sample() as i16;
     #[cfg(target_arch = "x86_64")]
     let Some(simd) = fearless_simd::Level::baseline().as_sse4_2() else {
@@ -443,7 +444,7 @@ fn check_portable(
                 max,
                 portable::ramp_step,
             );
-            dispatch_u16_chunk::<true>(crate::test_backend(), &mut disp, stride, start, chunk, max);
+            dispatch_u16_chunk::<true>(backend, &mut disp, stride, start, chunk, max);
         } else {
             portable_chunk::<_, u16, false>(
                 simd,
@@ -454,14 +455,7 @@ fn check_portable(
                 max,
                 portable::ramp_step,
             );
-            dispatch_u16_chunk::<false>(
-                crate::test_backend(),
-                &mut disp,
-                stride,
-                start,
-                chunk,
-                max,
-            );
+            dispatch_u16_chunk::<false>(backend, &mut disp, stride, start, chunk, max);
         }
         assert_eq!(port, disp);
         if bd == BitDepth::Eight {
@@ -492,7 +486,40 @@ fn check_portable(
     }
 }
 
+fn check_edges(
+    wide: &mut [u16],
+    stride: usize,
+    first: usize,
+    edges: &[DeblockEdge],
+    vertical: bool,
+    bd: BitDepth,
+    expected: &[u16],
+) {
+    let backend = crate::test_backend();
+    if bd == BitDepth::Eight {
+        let mut narrow: Vec<u8> = wide.iter().map(|&v| v as u8).collect();
+        if vertical {
+            deblock_vertical_edges_with(backend, &mut narrow, stride, first, edges, bd).unwrap();
+        } else {
+            deblock_horizontal_edges_with(backend, &mut narrow, stride, first, edges, bd).unwrap();
+        }
+        assert!(
+            narrow
+                .iter()
+                .map(|&v| u16::from(v))
+                .eq(expected.iter().copied())
+        );
+    }
+    if vertical {
+        deblock_vertical_edges_with(backend, wide, stride, first, edges, bd).unwrap();
+    } else {
+        deblock_horizontal_edges_with(backend, wide, stride, first, edges, bd).unwrap();
+    }
+    assert_eq!(wide, expected);
+}
+
 fn check_runs(bd: BitDepth, seed: u64, widths: &mut [usize; REACH + 1]) {
+    let backend = crate::test_backend();
     let (max, mut noise) = (i32::from(bd.max_sample()), Noise(seed));
     for n in [1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 23] {
         for vertical in [true, false] {
@@ -529,13 +556,6 @@ fn check_runs(bd: BitDepth, seed: u64, widths: &mut [usize; REACH + 1]) {
                 };
                 widths[reference(&mut exp, q0, ac, al, e, bd)] += 1;
             }
-            let mut wide = orig.clone();
-            if vertical {
-                deblock_vertical_edges::<u16>(&mut wide, stride, first, &edges, bd).unwrap();
-            } else {
-                deblock_horizontal_edges::<u16>(&mut wide, stride, first, &edges, bd).unwrap();
-            }
-            assert_eq!(wide, exp);
             if vertical {
                 let es = 4;
                 let grid: Vec<_> = (0..n * es)
@@ -562,7 +582,7 @@ fn check_runs(bd: BitDepth, seed: u64, widths: &mut [usize; REACH + 1]) {
                 }
                 let mut band = orig.clone();
                 deblock_vertical_edge_band_with(
-                    crate::test_backend(),
+                    backend,
                     &mut band,
                     stride,
                     first,
@@ -576,7 +596,7 @@ fn check_runs(bd: BitDepth, seed: u64, widths: &mut [usize; REACH + 1]) {
                 if bd == BitDepth::Eight {
                     let mut narrow: Vec<u8> = orig.iter().map(|&v| v as u8).collect();
                     deblock_vertical_edge_band_with(
-                        crate::test_backend(),
+                        backend,
                         &mut narrow,
                         stride,
                         first,
@@ -594,16 +614,8 @@ fn check_runs(bd: BitDepth, seed: u64, widths: &mut [usize; REACH + 1]) {
                     );
                 }
             }
-            if bd == BitDepth::Eight {
-                let mut narrow: Vec<u8> = orig.iter().map(|&v| v as u8).collect();
-                if vertical {
-                    deblock_vertical_edges::<u8>(&mut narrow, stride, first, &edges, bd).unwrap();
-                } else {
-                    deblock_horizontal_edges::<u8>(&mut narrow, stride, first, &edges, bd).unwrap();
-                }
-                assert!(narrow.iter().map(|&v| u16::from(v)).eq(exp.iter().copied()));
-            }
             check_portable(&orig, stride, first, &edges, vertical, bd);
+            check_edges(&mut orig, stride, first, &edges, vertical, bd, &exp);
         }
     }
 }
@@ -632,7 +644,7 @@ fn edge_runs_and_still_chunks_match_spec_primitives() {
                 } else {
                     (count * LINES + 20, 18, REACH * (count * LINES + 20) + 8)
                 };
-                let orig: Vec<u16> = (0..stride * rows)
+                let mut orig: Vec<u16> = (0..stride * rows)
                     .map(|i| {
                         let (x, y) = (i % stride, i / stride);
                         let (ac, al) = if vertical {
@@ -657,24 +669,7 @@ fn edge_runs_and_still_chunks_match_spec_primitives() {
                     };
                     reference(&mut exp, q0, ac, al, e, bd);
                 }
-                let mut wide = orig.clone();
-                if vertical {
-                    deblock_vertical_edges::<u16>(&mut wide, stride, first, &edges, bd).unwrap();
-                } else {
-                    deblock_horizontal_edges::<u16>(&mut wide, stride, first, &edges, bd).unwrap();
-                }
-                assert_eq!(wide, exp);
-                if bd == BitDepth::Eight {
-                    let mut narrow: Vec<u8> = orig.iter().map(|&v| v as u8).collect();
-                    if vertical {
-                        deblock_vertical_edges::<u8>(&mut narrow, stride, first, &edges, bd)
-                            .unwrap();
-                    } else {
-                        deblock_horizontal_edges::<u8>(&mut narrow, stride, first, &edges, bd)
-                            .unwrap();
-                    }
-                    assert!(narrow.iter().map(|&v| u16::from(v)).eq(exp.iter().copied()));
-                }
+                check_edges(&mut orig, stride, first, &edges, vertical, bd, &exp);
             }
         }
     }
@@ -682,6 +677,7 @@ fn edge_runs_and_still_chunks_match_spec_primitives() {
 
 #[test]
 fn small_step_packing_bounds_and_from_words_invariants() {
+    let backend = crate::test_backend();
     for (&neg, &pos) in NEG.iter().flat_map(|n| POS.iter().map(move |p| (n, p))) {
         if neg > pos {
             continue;
@@ -743,9 +739,11 @@ fn small_step_packing_bounds_and_from_words_invariants() {
 
     let edge = [DeblockEdge::new(9, 9, 1, 1, false, false).unwrap()];
     let (mut s8, mut s16) = (vec![0u8; 32 * 20], vec![0u16; 32 * 20]);
-    assert!(deblock_vertical_edges(&mut s8, 32, 8, &edge, BitDepth::Eight).is_ok());
-    assert!(deblock_vertical_edges(&mut s16, 32, 8, &edge, BitDepth::Ten).is_ok());
-    assert!(deblock_horizontal_edges(&mut s8, 32, 8 * 32, &edge, BitDepth::Eight).is_ok());
+    assert!(deblock_vertical_edges_with(backend, &mut s8, 32, 8, &edge, BitDepth::Eight).is_ok());
+    assert!(deblock_vertical_edges_with(backend, &mut s16, 32, 8, &edge, BitDepth::Ten).is_ok());
+    assert!(
+        deblock_horizontal_edges_with(backend, &mut s8, 32, 8 * 32, &edge, BitDepth::Eight).is_ok()
+    );
     for (st, first, bd) in [
         (32, 7, BitDepth::Eight),
         (32, 25, BitDepth::Eight),
@@ -753,10 +751,13 @@ fn small_step_packing_bounds_and_from_words_invariants() {
         (32, 32 * 17 + 8, BitDepth::Eight),
         (32, 8, BitDepth::Ten),
     ] {
-        assert!(deblock_vertical_edges(&mut s8, st, first, &edge, bd).is_err());
+        assert!(deblock_vertical_edges_with(backend, &mut s8, st, first, &edge, bd).is_err());
     }
     for (st, first) in [(32, 7 * 32), (32, 8 * 32 + 29), (32, 13 * 32), (2, 32)] {
-        assert!(deblock_horizontal_edges(&mut s8, st, first, &edge, BitDepth::Eight).is_err());
+        assert!(
+            deblock_horizontal_edges_with(backend, &mut s8, st, first, &edge, BitDepth::Eight)
+                .is_err()
+        );
     }
 
     baseline_simd!(simd => {

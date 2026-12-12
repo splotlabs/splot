@@ -64,17 +64,6 @@ macro_rules! run_gather {
 }
 
 impl CdefLumaSegment {
-    #[cfg(test)]
-    pub(crate) fn gather<T: crate::ReconSample>(
-        &mut self,
-        samples: &[T],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        self.gather_with(crate::test_backend(), samples, width, stride, origin)
-    }
-
     /// Copies the tap rows of the segment whose first block starts at column `origin.0`, row `origin.1` of `samples` using `backend`.
     pub fn gather_with<T: crate::ReconSample>(
         &mut self,
@@ -182,18 +171,6 @@ impl Default for CdefPairSegment {
 }
 
 impl CdefPairSegment {
-    #[cfg(test)]
-    pub(crate) fn gather<T: crate::ReconSample>(
-        &mut self,
-        u: &[T],
-        v: &[T],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        self.gather_with(crate::test_backend(), u, v, width, stride, origin)
-    }
-
     /// Gathers the two chroma planes `u` and `v` using `backend`.
     pub fn gather_with<T: crate::ReconSample>(
         &mut self,
@@ -1152,24 +1129,6 @@ pub type CdefSegmentOutput<'a, T> = (
     (&'a mut [T], usize),
     Option<(&'a CdefPairSegment, [(&'a mut [T], usize); 2])>,
 );
-
-#[cfg(test)]
-pub(crate) fn cdef_filter_segment<T: crate::ReconSample>(
-    segment: &CdefLumaSegment,
-    unit: &CdefUnitFilters,
-    blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
-    fill_flat: [bool; 3],
-    output: CdefSegmentOutput<'_, T>,
-) -> bool {
-    cdef_filter_segment_with(
-        crate::test_backend(),
-        segment,
-        unit,
-        blocks,
-        fill_flat,
-        output,
-    )
-}
 
 /// Variant of `cdef_filter_segment_with` using the caller's startup-selected SIMD backend `backend`.
 #[inline(never)]

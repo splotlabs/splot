@@ -174,24 +174,6 @@ const fn chunk_writes(reach: usize) -> usize {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn deblock_vertical_edges<T: ReconSample>(
-    samples: &mut [T],
-    stride: usize,
-    first: usize,
-    edges: &[DeblockEdge],
-    bit_depth: BitDepth,
-) -> Result<()> {
-    deblock_vertical_edges_with(
-        crate::test_backend(),
-        samples,
-        stride,
-        first,
-        edges,
-        bit_depth,
-    )
-}
-
 /// Filters the vertical edges (§ 7.17.1 pass 0) of `edges.len()` segments stacked down one column using caller-selected `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn deblock_vertical_edges_with<T: ReconSample>(
@@ -307,24 +289,6 @@ fn band_lanes<S: Simd, E: EdgeSample>(
         let runs = (column_edges, segments, edge_stride);
         run_with_simd::<_, E, true>(simd, samples, stride, first, runs, max_sample, step);
     }
-}
-
-#[cfg(test)]
-pub(crate) fn deblock_horizontal_edges<T: ReconSample>(
-    samples: &mut [T],
-    stride: usize,
-    first: usize,
-    edges: &[DeblockEdge],
-    bit_depth: BitDepth,
-) -> Result<()> {
-    deblock_horizontal_edges_with(
-        crate::test_backend(),
-        samples,
-        stride,
-        first,
-        edges,
-        bit_depth,
-    )
 }
 
 /// Filters the horizontal edges (§ 7.17.1 pass 1) of `edges.len()` segments side by side along one row using caller-selected `backend`.

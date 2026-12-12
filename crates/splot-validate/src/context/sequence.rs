@@ -145,26 +145,28 @@ impl ValidatorContext {
         if external_declares_sequence_header(options) {
             return;
         }
-        let mut pending: Vec<(ByteOffset, u8, Vec<OpsExplicitEntry>)> = Vec::new();
-        for bucket in [xlayer, GLOBAL_XLAYER_ID] {
-            for record in self.ops.records_for(bucket) {
-                let relevant: Vec<OpsExplicitEntry> = record
-                    .explicit_entries
-                    .iter()
-                    .filter(|entry| entry.xlayer_id == xlayer)
-                    .cloned()
-                    .collect();
-                if !relevant.is_empty() {
-                    pending.push((
-                        record.offset.unwrap_or(activation_offset),
-                        record.ops_id,
-                        relevant,
-                    ));
+        let records = self
+            .ops
+            .records_for(xlayer)
+            .chain(self.ops.records_for(GLOBAL_XLAYER_ID));
+        for record in records {
+            for entry in &record.explicit_entries {
+                if entry.xlayer_id != xlayer {
+                    continue;
                 }
+                let Some((id, general)) = self.agreement_activation_for(xlayer) else {
+                    continue;
+                };
+                Self::check_ops_entry(
+                    &mut self.dep_emitted,
+                    record.offset.unwrap_or(activation_offset),
+                    record.ops_id,
+                    entry,
+                    id,
+                    &general,
+                    report,
+                );
             }
-        }
-        for (offset, ops_id, entries) in pending {
-            self.check_ops_entries_against_active(offset, ops_id, &entries, options, report);
         }
         self.check_substream_max_ceilings(xlayer, options, report);
         self.note_annex_a_iop_activation(xlayer, activation_offset, options);

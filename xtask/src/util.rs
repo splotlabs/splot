@@ -49,6 +49,24 @@ pub(crate) fn load_toml<T: DeserializeOwned>(path: &Path) -> Result<T> {
     toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
 }
 
+pub(crate) fn write_report(
+    report: &str,
+    output: Option<std::path::PathBuf>,
+    message: impl Display,
+) -> Result<()> {
+    if let Some(path) = output {
+        std::fs::write(&path, report)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        eprintln!("{message} {}", path.display());
+    } else {
+        print!("{report}");
+        if !report.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
 /// Escapes pipe delimiters for a Markdown table cell.
 pub(crate) fn md_escape(cell: &str) -> String {
     cell.replace('|', "\\|")
@@ -78,13 +96,38 @@ pub(crate) fn count_by<'a, T, K: Ord>(
     counts
 }
 
-/// Reports the outcome of a policy gate, failing with a summary when non-empty.
-pub(crate) fn report_policy_violations<V: Display>(gate: &str, violations: &[V]) -> Result<()> {
+/// Read each selected source file once. The visitor borrows the text for this file only.
+pub(crate) fn visit_crate_sources(
+    root: &Path,
+    include: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(&str, &str),
+) -> Result<()> {
+    let crates = root.join("crates");
+    if !crates.is_dir() {
+        return Ok(());
+    }
+    for path in crate::feature_status::collect_files(&crates, &["rs"])? {
+        let display = crate::feature_status::display_path(root, &path).replace('\\', "/");
+        if include(&display) {
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            visit(&display, &contents);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn report_policy_violations<V: Display + Ord>(
+    gate: &str,
+    mut violations: Vec<V>,
+) -> Result<()> {
+    violations.sort();
+    violations.dedup();
     if violations.is_empty() {
         eprintln!("{gate}: ok");
         Ok(())
     } else {
-        for violation in violations {
+        for violation in &violations {
             eprintln!("{violation}");
         }
         bail!("{gate}: {} violation(s)", violations.len())
@@ -116,16 +159,6 @@ pub(crate) fn is_valid_feature_id(s: &str) -> bool {
         }
     }
     count >= 1
-}
-
-/// Splits `value` into whitespace- and delimiter-separated tokens, trimming trailing punctuation and dropping empties.
-pub(crate) fn tokenized(value: &str) -> Vec<String> {
-    value
-        .split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '<' | '>'))
-        .map(|token| token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '.')))
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 /// Returns `true` if `token` looks like a Windows drive-letter absolute path (for example `C:\` or `C:/`).
