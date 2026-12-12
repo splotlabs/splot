@@ -53,6 +53,7 @@ pub use frame_lifecycle::{
     deblock_quant_deltas, derive_visible_luma_rect, frame_ref_update_from_core, is_key_or_switch,
 };
 use output_effects::{FrameOutputEffects, OutputEffectState};
+pub(crate) use output_schedule::OutputProgress;
 use output_schedule::*;
 pub use runtime_support::malformed_tile_payload;
 pub(crate) use runtime_support::{
@@ -121,6 +122,7 @@ pub(crate) fn collect_frames_from_plan<R: Send>(
             &mut source,
             options,
             &session,
+            OutputProgress::Buffered,
             |_| Ok(()),
             |frame, _| {
                 collected.push(collect(frame)?);
@@ -160,6 +162,7 @@ pub(crate) fn collect_bru_lr_audit(
                 &mut source,
                 options,
                 &session,
+                OutputProgress::Buffered,
                 |_| Ok(()),
                 |frame, _| {
                     if let Some(header) = frame.ccso_header.as_ref() {
@@ -182,6 +185,7 @@ pub(crate) fn emit_frames(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
     session: &DecodeSession,
+    progress: OutputProgress,
     preflight: impl FnOnce(Option<IvfHeader>) -> Result<()> + Send,
     mut emit: impl FnMut(&PipelineFrame, PipelineDecodedFrame) -> Result<()> + Send,
 ) -> Result<()> {
@@ -201,7 +205,7 @@ pub(crate) fn emit_frames(
         &mut retained,
         session,
         &mut preflight,
-        &mut emit,
+        EmissionQueue::new(session, progress, &mut emit),
     );
     session.keep(retained);
     decoded
@@ -647,7 +651,7 @@ fn drive_frames(
     retained: &mut frame_store::RetainedDecode,
     session: &DecodeSession,
     preflight: &mut dyn FnMut(Option<IvfHeader>) -> Result<()>,
-    emit: &mut EmitFrame<'_>,
+    emission_queue: EmissionQueue<'_>,
 ) -> Result<()> {
     let frame_store::RetainedDecode {
         ring,
@@ -660,7 +664,7 @@ fn drive_frames(
         source,
         options,
         preflight,
-        emit,
+        emission_queue,
         session,
         ring,
         pools,
@@ -1000,7 +1004,7 @@ fn decode_frames_in_order(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
     preflight: &mut dyn FnMut(Option<IvfHeader>) -> Result<()>,
-    emit: &mut EmitFrame<'_>,
+    mut emission_queue: EmissionQueue<'_>,
     session: &DecodeSession,
     ring: &mut inflight::InflightRing,
     pools: &mut frame_tasks::RowPools,
@@ -1068,7 +1072,6 @@ fn decode_frames_in_order(
     };
     let frame_rate = stream.frame_rate();
     let mut pending_first = Some((key_candidate, leading_unit));
-    let mut emission_queue = EmissionQueue::new(session, emit);
     let mut retained_frame_bytes = 0;
     loop {
         if !frames.has_space() {

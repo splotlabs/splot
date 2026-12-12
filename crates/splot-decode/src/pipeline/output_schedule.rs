@@ -18,14 +18,20 @@ use super::frame_tasks::GrainTask;
 use super::{DecodeSession, PipelineDecodedFrame};
 use std::sync::Arc;
 
-pub(super) type EmitFrame<'a> = dyn FnMut(&PipelineFrame, PipelineDecodedFrame) -> Result<()> + 'a;
+type EmitFrame<'a> = dyn FnMut(&PipelineFrame, PipelineDecodedFrame) -> Result<()> + 'a;
 
 struct PendingOutput {
     index: usize,
     grain: Option<Arc<GrainTask>>,
 }
 
+pub(crate) enum OutputProgress {
+    BeforeRead,
+    Buffered,
+}
+
 pub(super) struct EmissionQueue<'a> {
+    progress: OutputProgress,
     pending: std::collections::VecDeque<PendingOutput>,
     session: &'a DecodeSession,
     emit: &'a mut EmitFrame<'a>,
@@ -48,10 +54,15 @@ impl Drop for EmissionQueue<'_> {
 }
 
 impl<'a> EmissionQueue<'a> {
-    pub(super) fn new(session: &'a DecodeSession, emit: &'a mut EmitFrame<'a>) -> Self {
+    pub(super) fn new(
+        session: &'a DecodeSession,
+        progress: OutputProgress,
+        emit: &'a mut EmitFrame<'a>,
+    ) -> Self {
         Self {
             pending: std::collections::VecDeque::new(),
             session,
+            progress,
             emit,
         }
     }
@@ -77,7 +88,7 @@ impl<'a> EmissionQueue<'a> {
             }
             frame.wait_settled()?;
             let samples = if let Some(task) = &entry.grain {
-                if !wait && !task.done() {
+                if !wait && matches!(self.progress, OutputProgress::Buffered) && !task.done() {
                     break;
                 }
                 if let Some(rows) = self.session.rows() {
@@ -633,26 +644,50 @@ mod tests {
         )
     }
 
-    #[test]
-    fn dropping_the_queue_cancels_grain_before_its_source_settles() {
+    fn grain_frame() -> PipelineFrame {
         let mut frame = settled_frame(8, FrameOutputEffects::empty()).unwrap();
-        let (slot, writer) =
-            crate::pipeline::inflight::RefFrameSlot::pending(frame.frame.info()).unwrap();
-        frame.frame = PipelineFrameSlot::Eight(slot);
         frame.display_grain = Some(crate::pipeline::ActiveFilmGrain {
             model: Arc::default(),
             grain_seed: 1,
         });
-        let frames = FrameStore::from(vec![Some(frame)]);
+        frame
+    }
+
+    fn parallel_session() -> DecodeSession {
         let threads = core::num::NonZeroUsize::new(2).unwrap();
         let backend = test_session().backend();
-        let session = DecodeSession::new(
+        DecodeSession::new(
             threads,
             crate::pipeline::row_scheduler(threads, backend).unwrap(),
             backend,
-        );
+        )
+    }
+
+    #[test]
+    fn a_settled_grained_frame_reaches_the_writer_before_the_next_read() {
+        let frames = FrameStore::from(vec![Some(grain_frame())]);
+        let session = parallel_session();
+        let mut emitted = false;
+        let mut emit = |_: &PipelineFrame, _| {
+            emitted = true;
+            Ok(())
+        };
+        let mut queue = EmissionQueue::new(&session, OutputProgress::BeforeRead, &mut emit);
+        charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]).unwrap();
+        drop(queue);
+        assert!(emitted);
+    }
+
+    #[test]
+    fn dropping_the_queue_cancels_grain_before_its_source_settles() {
+        let mut frame = grain_frame();
+        let (slot, writer) =
+            crate::pipeline::inflight::RefFrameSlot::pending(frame.frame.info()).unwrap();
+        frame.frame = PipelineFrameSlot::Eight(slot);
+        let frames = FrameStore::from(vec![Some(frame)]);
+        let session = parallel_session();
         let mut emit = |_: &PipelineFrame, _| panic!("unsettled frame emitted");
-        let mut queue = EmissionQueue::new(&session, &mut emit);
+        let mut queue = EmissionQueue::new(&session, OutputProgress::Buffered, &mut emit);
         charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]).unwrap();
         let task = Arc::clone(queue.pending[0].grain.as_ref().unwrap());
         assert!(!task.done());
@@ -679,7 +714,7 @@ mod tests {
             widths.push(frame.frame.info().coded_luma_size().width());
             Ok(())
         };
-        let mut queue = EmissionQueue::new(&session, &mut emit);
+        let mut queue = EmissionQueue::new(&session, OutputProgress::Buffered, &mut emit);
         let result = charge_emitted_outputs(
             &options,
             &frames,
@@ -783,7 +818,7 @@ mod tests {
         scheduler.pending[0] = Some((0, 0));
         let session = test_session();
         let mut emit = |_: &PipelineFrame, _| Ok(());
-        let queue = EmissionQueue::new(&session, &mut emit);
+        let queue = EmissionQueue::new(&session, OutputProgress::Buffered, &mut emit);
         let mut ring = crate::pipeline::inflight::InflightRing::new(
             core::num::NonZeroUsize::MIN,
             crate::support::decode_buffers::DecodeBuffers::new(),

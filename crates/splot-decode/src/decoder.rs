@@ -618,6 +618,7 @@ fn run_driver_session(launch: DriverLaunch) {
             &mut units,
             &options,
             &session,
+            crate::pipeline::OutputProgress::Buffered,
             |_| Ok(()),
             |frame, samples| {
                 guard

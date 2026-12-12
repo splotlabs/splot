@@ -320,6 +320,7 @@ fn digest_line(name: &str) -> String {
             &mut source,
             &options,
             &session,
+            crate::pipeline::OutputProgress::Buffered,
             |_| Ok(()),
             |_, _| Ok(()),
         )

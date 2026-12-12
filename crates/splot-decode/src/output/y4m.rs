@@ -30,6 +30,7 @@ pub(crate) fn write_y4m_stream_to_writer(
         source,
         options,
         session,
+        crate::pipeline::OutputProgress::BeforeRead,
         |header| preflight_y4m_source(header, frame_rate_override),
         |output, frame| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;

@@ -40,6 +40,7 @@ fn decode_hash_frames(
         source,
         &options.with_skip_film_grain(true),
         session,
+        crate::pipeline::OutputProgress::Buffered,
         |_| Ok(()),
         |output, frame| {
             completed.push(hash_pipeline_frame(output, frame, emitted));
