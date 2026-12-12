@@ -26,7 +26,7 @@ fn next_luma(ring: &InflightRing, info: DecodedFrameInfo) -> *const u8 {
 
 #[test]
 fn a_retired_frame_leaves_its_sample_buffers_in_the_pool() {
-    let mut ring = InflightRing::new(nz(1), test_plane_pool(), 1);
+    let ring = InflightRing::new(nz(1), test_plane_pool(), 1);
     let info = decoded_frame(128, 128).info();
     let frame = splot_recon::CurrentFrameWorkspace::<u8>::new(info, 0)
         .expect("workspace")
@@ -63,7 +63,7 @@ fn a_slot_another_owner_still_holds_is_not_the_driver_s_to_retire() {
 
 #[test]
 fn a_frame_a_reader_still_holds_keeps_its_own_sample_buffers() {
-    let mut ring = InflightRing::new(nz(1), test_plane_pool(), 1);
+    let ring = InflightRing::new(nz(1), test_plane_pool(), 1);
     let frame = SharedFrame::new(decoded_frame(128, 128));
     let info = frame.get().info();
     let reader = frame.share();

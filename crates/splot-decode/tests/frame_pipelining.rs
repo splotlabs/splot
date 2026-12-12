@@ -408,6 +408,16 @@ fn deep_pipeline_shrinks_to_the_reference_store_limit() {
             panic!("{threads} workers below the depth-one peak gave {error}");
         };
         assert_eq!(source.name(), DecodeLimitName::MaxReferenceStoreBytes);
+        let recovered = collect_raw(
+            &decoder,
+            ORDER_HINT_WRAP,
+            &reference_store_capped(SERIAL_PEAK),
+        )
+        .unwrap();
+        assert_eq!(
+            recovered, expected,
+            "reuse after limit at {threads} workers"
+        );
     }
 }
 
