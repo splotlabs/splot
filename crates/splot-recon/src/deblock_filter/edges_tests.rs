@@ -189,7 +189,7 @@ fn time_edges<T: ReconSample>(depth: BitDepth) {
             deblock_vertical_edges_with
         };
         let first = REACH * across;
-        let native = isa == "avx2" && (across == STRIDE || depth == BitDepth::Eight);
+        let native = isa == "avx2";
         for (kind, run) in [
             ("restore", &uniform),
             ("disabled", &disabled),
@@ -384,7 +384,7 @@ fn time_deblock<const VERTICAL: bool>() {
             } else {
                 portable!(u16);
                 #[cfg(target_arch = "x86_64")]
-                if !VERTICAL && let Some(token) = backend.avx2_token() {
+                if let Some(token) = backend.avx2_token() {
                     register!(
                         u16,
                         "native",
@@ -392,7 +392,13 @@ fn time_deblock<const VERTICAL: bool>() {
                         KernelSource::NativeSimd("avx2"),
                         "restore-and-filter",
                         expected,
-                        |out| horizontal_words_avx2(token, out, stride, first, runs, max as i16)
+                        |out| {
+                            if VERTICAL {
+                                band_words_avx2(token, out, stride, first, runs, live, max as i16);
+                            } else {
+                                words_avx2::<false>(token, out, stride, first, runs, max as i16);
+                            }
+                        }
                     );
                 }
             }
