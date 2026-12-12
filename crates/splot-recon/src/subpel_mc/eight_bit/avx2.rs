@@ -11,8 +11,6 @@ use crate::PlaneSlice;
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, i32x4, i32x8, u8x16, u8x32, u16x16};
 
-pub(in crate::subpel_mc) mod cell;
-
 pub(in crate::subpel_mc) fn fits<T>(block: &Block<'_, T>) -> bool {
     block.w >= 16 || (block.h.is_multiple_of(2) && (block.w == 4 || block.w >= 8))
 }
@@ -274,28 +272,29 @@ impl RowStart for u32 {
     }
 }
 
+// The four-pixel strips accept full vertical filters. A square four-pixel
+// cell is narrow on both axes. Both paths use the same tap-pair key.
 macro_rules! shapes {
-    ($key:expr, $narrow:literal, $call:ident) => {
-        if $narrow {
-            shapes!(@ $key, $call, [
-                0 0 0, 1 0 1, 2 0 2, 3 0 3, 4 0 4, 5 1 0, 6 1 1, 7 1 2, 8 1 3, 9 1 4,
-                10 2 0, 11 2 1, 12 2 2, 13 2 3, 14 2 4
-            ])
-        } else {
-            shapes!(@ $key, $call, [
-                0 0 0, 1 0 1, 2 0 2, 3 0 3, 4 0 4, 5 1 0, 6 1 1, 7 1 2, 8 1 3, 9 1 4,
-                10 2 0, 11 2 1, 12 2 2, 13 2 3, 14 2 4, 15 3 0, 16 3 1, 17 3 2, 18 3 3,
-                19 3 4, 20 4 0, 21 4 1, 22 4 2, 23 4 3, 24 4 4
-            ])
-        }
+    ($key:expr, $max_h:expr, $max_v:expr, $call:ident, $decline:expr) => {
+        shapes!(@ $key, $max_h, $max_v, $call, $decline, [
+            0 0 0, 1 0 1, 2 0 2, 3 0 3, 4 0 4, 5 1 0, 6 1 1, 7 1 2, 8 1 3, 9 1 4,
+            10 2 0, 11 2 1, 12 2 2, 13 2 3, 14 2 4, 15 3 0, 16 3 1, 17 3 2, 18 3 3,
+            19 3 4, 20 4 0, 21 4 1, 22 4 2, 23 4 3, 24 4 4
+        ])
     };
-    (@ $key:expr, $call:ident, [$($k:literal $h:literal $v:literal),*]) => {
-        match $key {
-            $($k => $call!($h, $v),)*
-            _ => {}
+    (@ $key:expr, $max_h:expr, $max_v:expr, $call:ident, $decline:expr,
+        [$($k:literal $h:literal $v:literal),*]) => {
+        {
+            let fits = |h, v| h <= $max_h && v <= $max_v;
+            match $key {
+                $($k if fits($h, $v) => $call!($h, $v),)*
+                _ => $decline,
+            }
         }
     };
 }
+
+pub(in crate::subpel_mc) mod cell;
 
 fearless_simd::kernel!(
     #[inline]
@@ -362,7 +361,7 @@ fn strips<O: LaneOut>(t: Avx2, block: &Block<'_, u8>, out: &mut O) {
         };
     }
     match block.w {
-        4 => shapes!(key, true, narrow),
+        4 => shapes!(key, 2, 4, narrow, ()),
         w if w < 16 => {
             let last = w - 8;
             for col in (0..=last).step_by(last.max(1)) {
@@ -376,10 +375,10 @@ fn strips<O: LaneOut>(t: Avx2, block: &Block<'_, u8>, out: &mut O) {
                         pair_block::<$h, $v, 8, Cols<'_, O>>(t, &part, &mut Cols(out, col))
                     };
                 }
-                shapes!(key, false, eight);
+                shapes!(key, 4, 4, eight, ());
             }
         }
-        _ => shapes!(key, false, strip),
+        _ => shapes!(key, 4, 4, strip, ()),
     }
 }
 
