@@ -232,11 +232,7 @@ pub fn write_lossless_info(
             segmentation.segmentation_enabled,
         )?;
         let count = usize::from(max_segments).min(MAX_SEGMENTS);
-        let (base_y_dc, base_uv_dc, base_uv_ac) = (
-            i64::from(seq.base_y_dc_delta_q()),
-            i64::from(seq.base_uv_dc_delta_q()),
-            i64::from(seq.base_uv_ac_delta_q()),
-        );
+        let deltas_non_positive = quantization.deltas_non_positive(seq, *delta_q);
         let qm_index_bits = ceil_log2(u32::from(qm.pic_qm_num_minus_1) + 1);
         let coded_domain = (1usize << qm_index_bits).min(MAX_PIC_QM_NUM);
         let (mut coded_lossless, mut has_lossless_segment) = (true, false);
@@ -249,13 +245,7 @@ pub fn write_lossless_info(
         {
             let qindex =
                 get_qindex_ignore_delta_q(seq, quantization.base_q_idx, segmentation, seg_id);
-            let lossless = qindex == 0
-                && !delta_q.delta_q_present
-                && i64::from(quantization.delta_q_y_dc) + base_y_dc <= 0
-                && i64::from(quantization.delta_q_u_dc) + base_uv_dc <= 0
-                && i64::from(quantization.delta_q_v_dc) + base_uv_dc <= 0
-                && i64::from(quantization.delta_q_u_ac) + base_uv_ac <= 0
-                && i64::from(quantization.delta_q_v_ac) + base_uv_ac <= 0;
+            let lossless = qindex == 0 && deltas_non_positive;
             ensure_fh(stored_lossless == lossless, "lossless_array")?;
             if lossless {
                 has_lossless_segment = true;

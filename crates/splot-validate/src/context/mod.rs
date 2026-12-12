@@ -12,9 +12,10 @@ use splot_core::error::{Error, TileParamsErrorKind};
 use splot_core::headers::content_interpretation::ContentInterpretation;
 use splot_core::headers::film_grain::{FilmGrainObu, FilmGrainScalingPoint, MAX_FILM_GRAIN};
 use splot_core::headers::frame::{
-    CCSO_BAND_NUM, CcsoParams, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus,
-    FrameHeaderPrefix, FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState, SetupQmParams,
-    TileInfo, TipFrameMode, is_key_or_switch, parse_frame_header_core, parse_frame_header_prefix,
+    CCSO_BAND_NUM, CcsoParams, FrameHeaderCore, FrameHeaderParseStatus, FrameHeaderPrefix,
+    FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState, SetupQmParams, TileInfo,
+    TipFrameMode, init_core_from_prefix, is_key_or_switch, parse_core_body_in_layers,
+    parse_frame_header_prefix,
 };
 use splot_core::headers::layer_config_record::{
     LayerConfigurationRecord, LcrGlobalInfo, LcrRepInfo,
@@ -159,7 +160,8 @@ impl ValidatorContext {
             }
             ObservedFrame::default()
         } else {
-            let observed = self.observe_frame_bearing_obu(obu, options, report);
+            let observed =
+                self.observe_frame_bearing_obu(obu, first_picture_in_tu, options, report);
             self.validate_active_sequence_limits(obu, options, report);
             observed
         };
@@ -254,7 +256,8 @@ impl ValidatorContext {
         self.commit_annex_a_iop_pending(self.cvs.tu_index, options, report);
         self.flush_annex_a_iop_window(options, report);
         self.complete_msdo_temporal_unit(report);
-        self.complete_rap_replay_tu(self.cvs.tu_index, options, report);
+        self.rap_replay
+            .complete_temporal_unit(self.cvs.tu_index, options, report);
         for x in 0u8..32 {
             if self.scan_type.scopes[usize::from(x)].is_some() {
                 self.flush_scan_type_scope(ExtendedLayerId::from_bits(x), u64::MAX, report);
