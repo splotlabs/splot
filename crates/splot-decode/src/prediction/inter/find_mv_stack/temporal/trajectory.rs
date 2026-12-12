@@ -667,9 +667,9 @@ impl TrajectoryBand<'_> {
         }
     }
 
-    fn positions_at_slot(&self, slot: usize) -> Option<TrajectoryPositions> {
+    fn positions_at_slot(&self, slot: usize) -> Option<&TrajectoryPositions> {
         let slots = self.positions.get(slot)?;
-        (slots.epoch == self.epoch && slots.mask != 0).then_some(*slots)
+        (slots.epoch == self.epoch && slots.mask != 0).then_some(slots)
     }
 
     #[cfg(test)]
@@ -678,7 +678,7 @@ impl TrajectoryBand<'_> {
     }
 
     #[cfg(test)]
-    fn positions_at(&self, reference: usize, at: Position) -> Option<TrajectoryPositions> {
+    fn positions_at(&self, reference: usize, at: Position) -> Option<&TrajectoryPositions> {
         self.positions_at_slot(self.position_slot(reference, self.band_index(at.0, at.1)?)?)
     }
 
@@ -829,18 +829,18 @@ impl TrajectoryBand<'_> {
         while mask != 0 {
             let phase = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let Some(&packed) = slots.phases.get(phase) else {
+            let Some(&packed) = self.positions[slot].phases.get(phase) else {
                 break;
             };
             let trajectory = (packed.y as usize, packed.x as usize);
-            let bounds = self.position_bounds(trajectory);
-            if column.is_some_and(|x8| x8 < bounds.2 || x8 >= bounds.3) {
-                continue;
-            }
             let Some(traj_index) = self.band_index(trajectory.0, trajectory.1) else {
                 continue;
             };
             if self.trajectory_mv(to, traj_index).is_some() {
+                continue;
+            }
+            let bounds = self.position_bounds(trajectory);
+            if column.is_some_and(|x8| x8 < bounds.2 || x8 >= bounds.3) {
                 continue;
             }
             let Some(from_mv) = self.trajectory_mv(from, traj_index) else {
