@@ -1011,23 +1011,21 @@ fn fill_stripe<S: Simd>(
     templates: &GrainTemplates,
     grain_range: (i32, i32),
 ) {
-    let mut rng = GrainRng::new(grain.grain_seed);
-    let luma_rand = (luma_num * (luma_size >> 1)) >> 3;
-    rng.register ^= (((luma_rand * 37 + 178) & 255) as u16) << 8;
-    rng.register ^= ((luma_rand * 173 + 105) & 255) as u16;
+    let luma_rand = luma_num * (luma_size >> 4);
+    let mut register = grain.grain_seed
+        ^ ((((luma_rand * 37 + 178) & 255) as u16) << 8)
+        ^ ((luma_rand * 173 + 105) & 255) as u16;
     let step = luma_size >> 1;
     let half_width = geometry.widths[0].div_ceil(2);
     let block_size = usize::from(grain.model.film_grain_block_size);
     let mut block_x = 0usize;
     while block_x < half_width {
-        let offset_y = (rng.get(9) * (3 - block_size)) >> 6;
-        for _ in 0..3 {
-            let _ = rng.get(1);
-        }
-        let offset_x = (rng.get(9) * (3 - block_size)) >> 6;
-        for _ in 0..3 {
-            let _ = rng.get(1);
-        }
+        let mut offset = || {
+            register = advance_four(register);
+            (usize::from((register >> 4) & 511) * (3 - block_size)) >> 6
+        };
+        let offset_y = offset();
+        let offset_x = offset();
         for plane in (0..stripe.plane_count).filter(|&plane| active[plane]) {
             fill_stripe_plane(
                 simd,
@@ -1206,10 +1204,16 @@ fn round2(value: i32, shift: u8) -> i32 {
     crate::math::round2_i32(value, u32::from(shift))
 }
 
+fn advance_four(r: u16) -> u16 {
+    (r >> 4) | ((r ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) << 12)
+}
+
+#[cfg(test)]
 struct GrainRng {
     register: u16,
 }
 
+#[cfg(test)]
 impl GrainRng {
     const fn new(seed: u16) -> Self {
         Self { register: seed }

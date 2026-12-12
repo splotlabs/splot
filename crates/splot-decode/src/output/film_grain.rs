@@ -3,70 +3,67 @@
 
 //! AV2 § 7.21.7 display film-grain output adapter.
 
+use crate::pipeline::{ActiveFilmGrain, PipelineDecodedFrame, PipelineFrame};
+use crate::{DecodeOptions, Result};
+use splot_core::simd::SimdBackend;
+use splot_recon::{FramePlaneSamples, PlanePool, ReconSample, SharedFrame};
 use std::sync::Arc;
 
-use splot_core::simd::SimdBackend;
-use splot_recon::{DecodedFrame, FramePlaneSamples, PlanePool, ReconSample};
-
-use crate::pipeline::{ActiveFilmGrain, PipelineDecodedFrame};
-use crate::{PictureFrame, Result};
-
-/// Keep the last grained frame at each bit depth to reuse its planes.
-#[derive(Default)]
-pub(crate) struct GrainPlanes {
-    eight: Option<DecodedFrame<u8>>,
-    ten: Option<DecodedFrame<u16>>,
-}
-
-impl GrainPlanes {
-    pub(crate) fn display<'a>(
-        &'a mut self,
+impl PipelineDecodedFrame {
+    pub(crate) fn apply_grain(
+        &self,
         backend: SimdBackend,
-        frame: &'a PipelineDecodedFrame,
         grain: Option<&ActiveFilmGrain>,
         pool: &Arc<PlanePool>,
-    ) -> Result<PictureFrame<'a>> {
-        Ok(match frame {
-            PipelineDecodedFrame::Eight(frame) => {
-                PictureFrame::Eight(display(backend, frame, grain, &mut self.eight, pool)?)
-            }
-            PipelineDecodedFrame::Ten(frame) => {
-                PictureFrame::Ten(display(backend, frame, grain, &mut self.ten, pool)?)
-            }
+    ) -> Result<Self> {
+        Ok(match self {
+            Self::Eight(f) => Self::Eight(display(backend, f, grain, pool)?),
+            Self::Ten(f) => Self::Ten(display(backend, f, grain, pool)?),
         })
+    }
+
+    pub(super) fn recycle_display(
+        self,
+        output: &PipelineFrame,
+        options: &DecodeOptions,
+        pool: &Arc<PlanePool>,
+    ) {
+        if output.output_grain(options).is_some() {
+            self.recycle(pool);
+        }
+    }
+
+    pub(crate) fn recycle(self, pool: &Arc<PlanePool>) {
+        match self {
+            Self::Eight(frame) => recycle(frame, pool),
+            Self::Ten(frame) => recycle(frame, pool),
+        }
     }
 }
 
-fn display<'a, T: ReconSample>(
+fn display<T: ReconSample>(
     backend: SimdBackend,
-    frame: &'a DecodedFrame<T>,
+    frame: &SharedFrame<T>,
     grain: Option<&ActiveFilmGrain>,
-    previous: &'a mut Option<DecodedFrame<T>>,
     pool: &Arc<PlanePool>,
-) -> Result<&'a DecodedFrame<T>> {
+) -> Result<SharedFrame<T>> {
     let Some(grain) = grain else {
-        return Ok(frame);
+        return Ok(frame.share());
     };
-    let spare = previous
-        .take()
-        .map(DecodedFrame::into_plane_samples)
-        .unwrap_or_default();
-    Ok(previous.insert(apply(backend, frame, grain, spare.with_pool(Some(pool)))?))
-}
-
-/// Applies `grain` to `frame` into `spare` using `backend`.
-pub(crate) fn apply<T: ReconSample>(
-    backend: SimdBackend,
-    frame: &DecodedFrame<T>,
-    grain: &ActiveFilmGrain,
-    spare: FramePlaneSamples<T>,
-) -> Result<DecodedFrame<T>> {
-    Ok(splot_recon::apply_film_grain_into_with(
+    let spare = FramePlaneSamples::default().with_pool(Some(pool));
+    let grained = splot_recon::apply_film_grain_into_with(
         backend,
         splot_recon::KernelSelection::default(),
-        frame,
+        frame.get(),
         &grain.model,
         grain.grain_seed,
         spare,
-    )?)
+    )?;
+    Ok(SharedFrame::new(grained))
+}
+
+fn recycle<T: ReconSample>(frame: SharedFrame<T>, pool: &Arc<PlanePool>) {
+    if let Some(frame) = frame.into_inner() {
+        frame.into_plane_samples().with_pool(Some(pool)).release();
+    }
 }

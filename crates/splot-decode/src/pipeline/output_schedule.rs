@@ -8,60 +8,134 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
-use splot_recon::BitDepth;
+use splot_recon::{BitDepth, PlanePool};
 
 use crate::error::Result;
 use crate::support::pipeline_limits::{checked_add, decoded_frame_storage_budget};
 use crate::{DecodeLimitName, DecodeOptions};
 
-#[derive(Default)]
-pub(super) struct EmissionQueue {
-    pending: std::collections::VecDeque<usize>,
+use super::frame_tasks::GrainTask;
+use super::{DecodeSession, PipelineDecodedFrame};
+use std::sync::Arc;
+
+type EmitFrame<'a> =
+    dyn FnMut(&PipelineFrame, PipelineDecodedFrame, &Arc<PlanePool>) -> Result<()> + 'a;
+
+struct PendingOutput {
+    index: usize,
+    grain: Option<Arc<GrainTask>>,
 }
 
-impl EmissionQueue {
+pub(crate) enum OutputProgress {
+    BeforeRead,
+    Independent,
+    Buffered,
+}
+
+impl OutputProgress {
+    pub(crate) fn writer(options: &DecodeOptions) -> Self {
+        if options.independent_input() {
+            Self::Independent
+        } else {
+            Self::BeforeRead
+        }
+    }
+}
+
+pub(super) struct EmissionQueue<'a> {
+    progress: OutputProgress,
+    failed: bool,
+    pending: std::collections::VecDeque<PendingOutput>,
+    session: &'a DecodeSession,
+    pool: Arc<PlanePool>,
+    emit: &'a mut EmitFrame<'a>,
+}
+
+impl Drop for EmissionQueue<'_> {
+    fn drop(&mut self) {
+        let Some(rows) = self.session.rows() else {
+            return;
+        };
+        let tasks = self.pending.iter().filter_map(|entry| entry.grain.as_ref());
+        for task in tasks.clone() {
+            task.cancel_pending();
+        }
+        for task in tasks {
+            rows.wait(|| task.done());
+            drop(task.take());
+        }
+    }
+}
+
+impl<'a> EmissionQueue<'a> {
+    pub(super) fn new(
+        session: &'a DecodeSession,
+        pool: Arc<PlanePool>,
+        progress: OutputProgress,
+        emit: &'a mut EmitFrame<'a>,
+    ) -> Self {
+        Self {
+            pending: std::collections::VecDeque::new(),
+            session,
+            pool,
+            progress,
+            failed: false,
+            emit,
+        }
+    }
+
+    pub(super) fn finish_input_error(&mut self, frames: &FrameStore) -> Result<()> {
+        if !self.failed && matches!(self.progress, OutputProgress::Independent) {
+            self.flush(frames)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn holds(&self, frame_index: usize) -> bool {
-        self.pending.contains(&frame_index)
+        self.pending.iter().any(|entry| entry.index == frame_index)
     }
 
-    fn push(&mut self, frame_index: usize) {
-        self.pending.push_back(frame_index);
-    }
-    pub(super) fn drain_settled(
-        &mut self,
-        frames: &FrameStore,
-        emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
-    ) -> Result<()> {
-        self.drain(frames, emit, false)
-    }
-    pub(super) fn flush(
-        &mut self,
-        frames: &FrameStore,
-        emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
-    ) -> Result<()> {
-        self.drain(frames, emit, true)
+    pub(super) fn drain_settled(&mut self, frames: &FrameStore) -> Result<()> {
+        self.drain(frames, usize::MAX)
     }
 
-    fn drain(
-        &mut self,
-        frames: &FrameStore,
-        emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
-        wait: bool,
-    ) -> Result<()> {
-        while let Some(&frame_index) = self.pending.front() {
-            let frame = frames.get(frame_index).ok_or_else(missing_display_frame)?;
+    pub(super) fn flush(&mut self, frames: &FrameStore) -> Result<()> {
+        self.drain(frames, 0)
+    }
+
+    fn drain(&mut self, frames: &FrameStore, max_pending: usize) -> Result<()> {
+        let result = self.emit_ready(frames, max_pending);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn emit_ready(&mut self, frames: &FrameStore, max_pending: usize) -> Result<()> {
+        while let Some(entry) = self.pending.front() {
+            let wait = self.pending.len() > max_pending;
+            let frame = frames.get(entry.index).ok_or_else(missing_display_frame)?;
             if !wait && !frame.frame.is_terminal() {
                 break;
             }
             frame.wait_settled()?;
-            emit(frame)?;
+            let samples = if let Some(task) = &entry.grain {
+                if !wait && !matches!(self.progress, OutputProgress::BeforeRead) && !task.done() {
+                    break;
+                }
+                if let Some(rows) = self.session.rows() {
+                    rows.wait(|| task.done());
+                }
+                task.take().ok_or_else(missing_display_frame)??
+            } else {
+                frame.ready_frame()?
+            };
+            (self.emit)(frame, samples, &self.pool)?;
             self.pending.pop_front();
         }
         Ok(())
     }
 }
 
-fn missing_display_frame() -> crate::error::DecodeError {
+pub(super) fn missing_display_frame() -> crate::error::DecodeError {
     unsupported(
         "displayed_frame_index_unavailable",
         None,
@@ -73,9 +147,8 @@ pub(super) fn charge_emitted_outputs(
     options: &DecodeOptions,
     frames: &FrameStore,
     emitted_count: usize,
-    queue: &mut EmissionQueue,
+    queue: &mut EmissionQueue<'_>,
     newly: &[usize],
-    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
 ) -> Result<()> {
     if !newly.is_empty() {
         let requested = options
@@ -88,13 +161,48 @@ pub(super) fn charge_emitted_outputs(
             if (first_new + offset) as u64 >= requested {
                 break;
             }
-            queue.drain_settled(frames, emit)?;
+            queue.drain_settled(frames)?;
             let frame = frames.get(frame_index).ok_or_else(missing_display_frame)?;
-            frame.validate_output_effects()?;
-            queue.push(frame_index);
+            if let Err(error) = frame.validate_output_effects() {
+                queue.flush(frames)?;
+                return Err(error);
+            }
+            let grain = match (frame.output_grain(options), queue.session.rows()) {
+                (None, _) => None,
+                (Some(grain), Some(rows))
+                    if options.limits().max_reference_store_bytes()
+                        == crate::DecodeLimitThreshold::Unlimited =>
+                {
+                    let depth = queue.session.frame_delay().get().min(rows.threads());
+                    if queue.pending.len() >= depth {
+                        queue.drain(frames, depth - 1)?;
+                    }
+                    Some(GrainTask::schedule(
+                        rows,
+                        frame,
+                        grain,
+                        Arc::clone(&queue.pool),
+                    ))
+                }
+                (Some(grain), _) => {
+                    queue.flush(frames)?;
+                    frame.wait_settled()?;
+                    let samples = frame.ready_frame()?.apply_grain(
+                        queue.session.backend().backend(),
+                        Some(grain),
+                        &queue.pool,
+                    )?;
+                    (queue.emit)(frame, samples, &queue.pool)?;
+                    continue;
+                }
+            };
+            queue.pending.push_back(PendingOutput {
+                index: frame_index,
+                grain,
+            });
         }
     }
-    queue.drain_settled(frames, emit)
+    queue.drain_settled(frames)
 }
 
 pub(super) fn output_frame_limit_reached(
@@ -558,6 +666,106 @@ mod tests {
         }];
         effects
     }
+    fn test_session() -> DecodeSession {
+        DecodeSession::new(
+            core::num::NonZeroUsize::MIN,
+            None,
+            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap(),
+        )
+    }
+
+    fn grain_frame() -> PipelineFrame {
+        let mut frame = settled_frame(8, FrameOutputEffects::empty()).unwrap();
+        frame.display_grain = Some(crate::pipeline::ActiveFilmGrain {
+            model: Arc::default(),
+            grain_seed: 1,
+        });
+        frame
+    }
+
+    fn parallel_session() -> DecodeSession {
+        let threads = core::num::NonZeroUsize::new(2).unwrap();
+        let backend = test_session().backend();
+        DecodeSession::new(
+            threads,
+            crate::pipeline::row_scheduler(threads, backend).unwrap(),
+            backend,
+        )
+    }
+
+    #[test]
+    fn a_settled_grained_frame_reaches_the_writer_before_the_next_read() {
+        let frames = FrameStore::from(vec![Some(grain_frame())]);
+        let session = parallel_session();
+        let mut emitted = false;
+        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| {
+            emitted = true;
+            Ok(())
+        };
+        let mut queue = EmissionQueue::new(
+            &session,
+            Arc::default(),
+            OutputProgress::writer(&DecodeOptions::default()),
+            &mut emit,
+        );
+        charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]).unwrap();
+        drop(queue);
+        assert!(emitted);
+    }
+
+    #[test]
+    fn independent_input_failure_preserves_settled_output_without_retrying_a_writer() {
+        for fail in [false, true] {
+            let frames = FrameStore::from(vec![Some(grain_frame())]);
+            let session = parallel_session();
+            let mut attempts = 0;
+            let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| {
+                attempts += 1;
+                if fail {
+                    Err(missing_display_frame())
+                } else {
+                    Ok(())
+                }
+            };
+            let mut queue = EmissionQueue::new(
+                &session,
+                Arc::default(),
+                OutputProgress::writer(&DecodeOptions::default().with_independent_input(true)),
+                &mut emit,
+            );
+            let result =
+                charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]);
+            let finished = queue.finish_input_error(&frames);
+            assert_eq!(result.and(finished).is_err(), fail);
+            drop(queue);
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[test]
+    fn dropping_the_queue_cancels_grain_before_its_source_settles() {
+        let mut frame = grain_frame();
+        let (slot, writer) =
+            crate::pipeline::inflight::RefFrameSlot::pending(frame.frame.info()).unwrap();
+        frame.frame = PipelineFrameSlot::Eight(slot);
+        let frames = FrameStore::from(vec![Some(frame)]);
+        let session = parallel_session();
+        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| panic!("unsettled frame emitted");
+        let mut queue = EmissionQueue::new(
+            &session,
+            Arc::default(),
+            OutputProgress::Buffered,
+            &mut emit,
+        );
+        charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]).unwrap();
+        let task = Arc::clone(queue.pending[0].grain.as_ref().unwrap());
+        assert!(!task.done());
+        drop(queue);
+        assert!(task.done());
+        drop(writer);
+        assert!(frames.get(0).unwrap().frame.is_sole_handle());
+    }
+
     #[test]
     fn a_refused_frame_does_not_suppress_the_frames_scheduled_ahead_of_it()
     -> core::result::Result<(), &'static str> {
@@ -569,20 +777,27 @@ mod tests {
         let mut scheduler = OutputScheduler::new(2);
         scheduler.emitted = vec![0, 1];
         scheduler.emitted_count = 2;
-        let mut queue = EmissionQueue::default();
+        let session = test_session();
         let mut widths = Vec::new();
+        let mut emit = |frame: &PipelineFrame, _, _: &Arc<PlanePool>| {
+            widths.push(frame.frame.info().coded_luma_size().width());
+            Ok(())
+        };
+        let mut queue = EmissionQueue::new(
+            &session,
+            Arc::default(),
+            OutputProgress::Buffered,
+            &mut emit,
+        );
         let result = charge_emitted_outputs(
             &options,
             &frames,
             scheduler.emitted_count,
             &mut queue,
             &[0, 1],
-            &mut |frame| {
-                widths.push(frame.frame.info().coded_luma_size().width());
-                Ok(())
-            },
         );
         assert!(result.is_err(), "the refused frame still fails the stream");
+        drop(queue);
         assert_eq!(
             widths,
             vec![8],
@@ -677,7 +892,14 @@ mod tests {
             )
             .unwrap();
         layers.get_mut(id).unwrap().scheduler.pending[0] = Some((0, 0));
-        let queue = EmissionQueue::default();
+        let session = test_session();
+        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| Ok(());
+        let queue = EmissionQueue::new(
+            &session,
+            Arc::default(),
+            OutputProgress::Buffered,
+            &mut emit,
+        );
         let ring = crate::pipeline::inflight::InflightRing::new(
             core::num::NonZeroUsize::MIN,
             crate::support::decode_buffers::DecodeBuffers::new(),
@@ -721,13 +943,23 @@ mod tests {
             crate::support::decode_buffers::DecodeBuffers::new(),
             1,
         );
-        let mut queue = EmissionQueue::default();
-        queue.push(1);
+        let session = test_session();
+        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| Ok(());
+        let mut queue = EmissionQueue::new(
+            &session,
+            Arc::default(),
+            OutputProgress::Buffered,
+            &mut emit,
+        );
+        queue.pending.push_back(PendingOutput {
+            index: 1,
+            grain: None,
+        });
         crate::pipeline::reclaim_unowned_frames(&mut frames, &mut layers, &queue, &ring).unwrap();
         assert!(frames.get(0).is_some());
         assert_eq!(frames.retained_bytes, source_bytes);
 
-        queue.drain_settled(&frames, &mut |_| Ok(())).unwrap();
+        queue.drain_settled(&frames).unwrap();
         crate::pipeline::reclaim_unowned_frames(&mut frames, &mut layers, &queue, &ring).unwrap();
         assert!(frames.entries.iter().all(|entry| entry.frame.is_none()));
         assert_eq!(frames.retained_bytes, 0);

@@ -150,7 +150,7 @@ impl DecodeContext {
         options: DecodeOptions,
         writer: W,
     ) -> Result<()> {
-        self.decode_raw_reader(bytes, options, writer)
+        self.decode_raw_reader(bytes, options.with_independent_input(true), writer)
     }
 
     /// Decodes the supported envelope and streams raw sample bytes.
@@ -181,7 +181,7 @@ impl DecodeContext {
         options: DecodeOptions,
         writer: W,
     ) -> Result<()> {
-        self.decode_y4m_reader(bytes, options, writer)
+        self.decode_y4m_reader(bytes, options.with_independent_input(true), writer)
     }
 
     /// Decodes the supported envelope and streams a Y4M stream.

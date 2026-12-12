@@ -22,8 +22,7 @@ use splot_core::span::ByteOffset;
 use splot_core::types::TemporalLayerId;
 use splot_parallel::{FrameDelay, ThreadCount};
 use splot_recon::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, PixelFormat, PlaneId, PlanePool,
-    PlaneRef, ReconSample, SharedFrame,
+    BitDepth, DecodedFrame, DecodedFrameInfo, PixelFormat, PlaneId, PlanePool, PlaneRef,
 };
 
 use crate::bitstream::byte_stream::{SourceUnit, UnitBytes, UnitSource, fill_buffer};
@@ -266,18 +265,6 @@ impl PipelineDecodedFrame {
             Self::Ten(frame) => frame.info(),
         }
     }
-
-    fn apply_grain(
-        &self,
-        backend: SimdBackend,
-        grain: Option<&ActiveFilmGrain>,
-        pool: &Arc<PlanePool>,
-    ) -> Result<Self> {
-        Ok(match self {
-            Self::Eight(f) => Self::Eight(display(backend, f.share(), grain, pool)?),
-            Self::Ten(f) => Self::Ten(display(backend, f.share(), grain, pool)?),
-        })
-    }
 }
 
 macro_rules! picture_getters {
@@ -311,21 +298,14 @@ pub enum PictureSamples<'a> {
 impl Picture {
     fn new(
         frame: &PipelineFrame,
+        samples: PipelineDecodedFrame,
         backend: SimdBackend,
         pool: &Arc<PlanePool>,
         options: &DecodeOptions,
-    ) -> Result<Self> {
+    ) -> Self {
         let grain = frame.output_grain(options);
-        let samples = match frame.ready_frame()? {
-            PipelineDecodedFrame::Eight(frame) => {
-                PipelineDecodedFrame::Eight(display(backend, frame, grain, pool)?)
-            }
-            PipelineDecodedFrame::Ten(frame) => {
-                PipelineDecodedFrame::Ten(display(backend, frame, grain, pool)?)
-            }
-        };
         let metadata = &frame.output_effects.metadata;
-        Ok(Self {
+        Self {
             frame_type: frame
                 .ccso_header
                 .as_ref()
@@ -347,7 +327,7 @@ impl Picture {
                 Some(_) => None,
                 None => frame.display_grain.clone(),
             },
-        })
+        }
     }
 
     /// Film-grain state of this picture's current samples.
@@ -459,31 +439,7 @@ impl Drop for Picture {
         let Some(samples) = self.samples.take() else {
             return;
         };
-        match samples {
-            PipelineDecodedFrame::Eight(frame) => recycle(frame, &self.pool),
-            PipelineDecodedFrame::Ten(frame) => recycle(frame, &self.pool),
-        }
-    }
-}
-
-/// The displayed form of `frame`: grain goes into planes from the decoder's pool, which the picture gives them back to when the caller drops it.
-fn display<T: ReconSample>(
-    backend: SimdBackend,
-    frame: SharedFrame<T>,
-    grain: Option<&ActiveFilmGrain>,
-    pool: &Arc<PlanePool>,
-) -> Result<SharedFrame<T>> {
-    let Some(grain) = grain else {
-        return Ok(frame);
-    };
-    let spare = FramePlaneSamples::default().with_pool(Some(pool));
-    let grained = crate::output::film_grain::apply(backend, frame.get(), grain, spare)?;
-    Ok(SharedFrame::new(grained))
-}
-
-fn recycle<T: ReconSample>(frame: SharedFrame<T>, pool: &Arc<PlanePool>) {
-    if let Some(frame) = frame.into_inner() {
-        frame.into_plane_samples().with_pool(Some(pool)).release();
+        samples.recycle(&self.pool);
     }
 }
 
@@ -659,14 +615,16 @@ fn run_driver_session(launch: DriverLaunch) {
             &mut units,
             &options,
             &session,
+            crate::pipeline::OutputProgress::Independent,
             |_| Ok(()),
-            |frame, pool| {
+            |frame, samples, pool| {
                 guard.0.push_picture(Picture::new(
                     frame,
+                    samples,
                     session.backend().backend(),
                     pool,
                     &options,
-                )?);
+                ));
                 Ok(())
             },
         );

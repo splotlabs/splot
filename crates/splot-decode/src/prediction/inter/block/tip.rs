@@ -456,26 +456,6 @@ impl TipBlockPlan {
             mvs,
         }
     }
-
-    fn temporal_record(
-        &self,
-        frame: &TipFramePlan,
-        rect: &mc::McBlockRect,
-        stored_mvs: [MotionVector; 2],
-    ) -> TemporalMotionBlock {
-        TemporalMotionBlock::new(
-            rect.luma_y / 4,
-            rect.luma_x / 4,
-            rect.luma_w.div_ceil(4),
-            rect.luma_h.div_ceil(4),
-            self.frame_mi_rows,
-            self.frame_mi_cols,
-            frame.current_order_hint,
-            frame.ref_order_hints,
-            stored_mvs,
-            [None, None],
-        )
-    }
 }
 
 impl TipFramePlan {
@@ -788,7 +768,10 @@ fn push_batch_records(
         })
     };
     let columns = plan.columns;
-    for row_start in (0..plan.unit_count).step_by(columns.max(1)) {
+    let size = plan.unit_size / 4;
+    let x = plan.batch_rect.luma_x / 4;
+    let y = plan.batch_rect.luma_y / 4;
+    for (row, row_start) in (0..plan.unit_count).step_by(columns.max(1)).enumerate() {
         let mut run = (row_start, stored(row_start)?);
         for index in row_start + 1..=row_start + columns {
             let next = if index < row_start + columns {
@@ -799,9 +782,18 @@ fn push_batch_records(
             if next == Some(run.1) {
                 continue;
             }
-            let mut rect = plan.unit_rect(run.0);
-            rect.luma_w = (index - run.0) * plan.unit_size;
-            records.push(plan.temporal_record(frame, &rect, run.1));
+            records.push(TemporalMotionBlock::new(
+                y + row * size,
+                x + (run.0 - row_start) * size,
+                (index - run.0) * size,
+                size,
+                plan.frame_mi_rows,
+                plan.frame_mi_cols,
+                frame.current_order_hint,
+                frame.ref_order_hints,
+                run.1,
+                [None, None],
+            ));
             if let Some(mvs) = next {
                 run = (index, mvs);
             }

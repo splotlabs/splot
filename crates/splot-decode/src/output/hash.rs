@@ -24,11 +24,12 @@ pub(crate) fn decode_hash_report_from_plan(
     let mut completed = Vec::new();
     crate::pipeline::emit_frames(
         source,
-        options,
+        &options.with_skip_film_grain(true),
         session,
+        crate::pipeline::OutputProgress::Buffered,
         |_| Ok(()),
-        |output, _| {
-            completed.push(hash_pipeline_frame(output, completed.len() as u64)?);
+        |output, frame, _| {
+            completed.push(hash_pipeline_frame(output, frame, completed.len() as u64));
             Ok(())
         },
     )?;
@@ -41,12 +42,13 @@ pub(crate) fn decode_hash_report_from_plan(
 /// Hashes one emitted frame, recording `emitted` as its report row index.
 fn hash_pipeline_frame(
     output: &crate::pipeline::PipelineFrame,
+    frame: PipelineDecodedFrame,
     emitted: u64,
-) -> Result<DecodeHashFrame> {
-    Ok(match output.ready_frame()? {
+) -> DecodeHashFrame {
+    match frame {
         PipelineDecodedFrame::Eight(frame) => hash_frame_from_decoded(frame.get(), emitted, output),
         PipelineDecodedFrame::Ten(frame) => hash_frame_from_decoded(frame.get(), emitted, output),
-    })
+    }
 }
 
 fn hash_frame_from_decoded<T: ReconSample>(

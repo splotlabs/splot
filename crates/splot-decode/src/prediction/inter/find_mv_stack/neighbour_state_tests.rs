@@ -320,8 +320,9 @@ fn digest_line(name: &str) -> String {
             &mut source,
             &options,
             &session,
+            crate::pipeline::OutputProgress::Buffered,
             |_| Ok(()),
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         )
         .is_ok();
         (RECORDER.take().unwrap(), decoded)

@@ -52,7 +52,16 @@ fn decode_raw_skip_film_grain_leaves_the_grain_out() {
         .unwrap();
     let skipped = decode(&["--skip-film-grain"]);
     assert_eq!(skipped, expected);
-    assert_ne!(skipped, decode(&[]));
+    let grained = decode(&[]);
+    assert_ne!(skipped, grained);
+    let stream = common::decode_file(
+        "raw",
+        &input,
+        std::path::Path::new("-"),
+        &["--threads", "3"],
+    );
+    assert!(stream.status.success());
+    assert_eq!(stream.stdout, grained);
 }
 
 #[cfg(unix)]

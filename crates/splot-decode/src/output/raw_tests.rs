@@ -468,3 +468,42 @@ fn caller_writer_io_error_maps_to_raw_output_diagnostic() {
     assert_eq!(details.source_kind, "io");
     assert!(details.source_message.contains("closed writer"));
 }
+
+#[test]
+fn queued_grain_survives_writer_failure_and_context_reuse() {
+    for (input, avm_raw_sha256) in [
+        (
+            &include_bytes!(
+                "../../../../tests/conformance/vectors/valid/syn-bru-inactive-filmgrain-8bit.ivf"
+            )[..],
+            "8d29f35416c17ac8fc27f7448022d03e9e50b177d48f96810e4facc2ca5f2e3e",
+        ),
+        (
+            &include_bytes!(
+                "../../../../tests/conformance/vectors/valid/syn-3frame-filmgrain-inter-64x64-10bit.ivf"
+            )[..],
+            "e03fa2fe0bd341f21282ede12d527aea2066d00ab9603728a3acb31836f54b5b",
+        ),
+    ] {
+        let expected = collect_raw(&context(ThreadCount::from(1usize)), input).unwrap();
+        assert_eq!(
+            crate::test_support::sha256::sha256_hex(&expected),
+            avm_raw_sha256
+        );
+        let decoder = context(ThreadCount::from(3usize));
+        let error = decoder
+            .decode_raw_bytes(input, DecodeOptions::default(), &mut [0u8; 1][..])
+            .unwrap_err();
+        assert!(matches!(error, DecodeError::Output { .. }));
+        assert_eq!(collect_raw(&decoder, input).unwrap(), expected);
+        let options = DecodeOptions::new(
+            DecodeLimits::default()
+                .with_max_reference_store_bytes(DecodeLimitThreshold::Max(expected.len() as u64)),
+        );
+        let mut bounded = Vec::new();
+        decoder
+            .decode_raw_bytes(input, options, &mut bounded)
+            .unwrap();
+        assert_eq!(bounded, expected);
+    }
+}
