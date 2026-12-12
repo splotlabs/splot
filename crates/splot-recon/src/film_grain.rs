@@ -1021,7 +1021,6 @@ fn fill_stripe<S: Simd>(
     let mut block_x = 0usize;
     while block_x < half_width {
         let mut offset = || {
-            // § 7.21.7.5 consumes the first nine-bit draw and skips three clocks.
             register = advance_four(register);
             (usize::from((register >> 4) & 511) * (3 - block_size)) >> 6
         };
@@ -1205,7 +1204,6 @@ fn round2(value: i32, shift: u8) -> i32 {
     crate::math::round2_i32(value, u32::from(shift))
 }
 
-// The highest feedback tap is bit 12, so four clocks depend only on the input.
 fn advance_four(r: u16) -> u16 {
     (r >> 4) | ((r ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) << 12)
 }
