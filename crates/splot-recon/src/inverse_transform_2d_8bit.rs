@@ -233,29 +233,6 @@ fn add_tile_u16<S: Simd>(
 }
 
 #[inline]
-fn add_constant_u16<S: Simd>(
-    simd: S,
-    dst: &mut [u16],
-    (w, h, stride): (usize, usize, usize),
-    (residual, max): (i32, i16),
-) {
-    let residual = i16x8::splat(simd, residual as i16);
-    for row in dst.chunks_mut(stride.max(1)).take(h) {
-        let Some(row) = row.get_mut(..w) else {
-            continue;
-        };
-        for out in row.as_chunks_mut::<8>().0 {
-            let pred = u16x8::load_array(simd, *out).bitcast::<i16x8<S>>();
-            let sum = simd
-                .saturating_add_i16x8(pred, residual)
-                .max(i16x8::splat(simd, 0))
-                .min(i16x8::splat(simd, max));
-            *out = sum.bitcast::<u16x8<S>>().into();
-        }
-    }
-}
-
-#[inline]
 fn add_u16x8<S: Simd>(simd: S, pred: [u16; 8], res: i16x8<S>, max: i16) -> [u16; 8] {
     let pred = u16x8::load_array(simd, pred).bitcast::<i16x8<S>>();
     let sum = simd
@@ -424,7 +401,13 @@ impl InverseTransformAdd {
         #[cfg(target_arch = "aarch64")]
         if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst)) {
             if let Some(residual) = self.flat_residual(coeffs, dequant, bit_depth) {
-                neon::add_flat_words(token, self, residual, (words, stride, bit_depth));
+                crate::reconstruct::add_constant_u16_rows_with(
+                    backend,
+                    words,
+                    (0, stride, w, h),
+                    residual,
+                    bit_depth.max_sample(),
+                );
                 return true;
             }
             let (input, block) = ((coeffs, w, dequant), (words, stride, bit_depth));
@@ -704,10 +687,13 @@ impl InverseTransformAdd {
             && input.1 == w
             && let Some(value) = self.flat_residual(input.0, t.dequant, t.bit_depth)
         {
-            let geometry = (w, self.h(), stride);
-            splot_core::with_simd!(backend, simd => {
-                add_constant_u16(simd, dst, geometry, (value, max));
-            });
+            crate::reconstruct::add_constant_u16_rows_with(
+                backend,
+                dst,
+                (0, stride, w, self.h()),
+                value,
+                t.bit_depth.max_sample(),
+            );
             return true;
         }
         if !run::<false>(backend, t, input, tile, rows) {
@@ -1536,7 +1522,7 @@ mod tests {
                 bit_depth: BitDepth::Eight,
             };
             let scan = crate::coefficient_scan_slice(w, h, sec.primary_scan_class).unwrap();
-            for (prefix, denom) in [(0, 1), (1, 2), (7, 3), (sec.n, 8)] {
+            for (prefix, denom) in [(0, 1), (1, 2), (7, 4), (sec.n, 8)] {
                 let compact: Vec<_> = (0..prefix).map(|i| i as i32 * 7 - 31).collect();
                 let mut raster = vec![0; w * h];
                 for (&value, &pos) in compact.iter().zip(scan) {

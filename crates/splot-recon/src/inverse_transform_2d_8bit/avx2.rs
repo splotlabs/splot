@@ -1177,23 +1177,30 @@ fn rows_saturated(t: Avx2, pairs: &[i32; 16 * PAIR], mask: u32, w: usize) -> boo
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn add_words(t: Avx2, out: &mut [u16], res: __m128i, max: __m128i) {
-    let clip = |pred: __m128i| {
-        _mm_min_epi16(
-            _mm_max_epi16(_mm_adds_epi16(pred, res), _mm_setzero_si128()),
+fn add_words(t: Avx2, out: &mut [u16], res: __m256i, max: __m256i) {
+    let clip = |pred: __m256i| {
+        _mm256_min_epi16(
+            _mm256_max_epi16(_mm256_adds_epi16(pred, res), _mm256_setzero_si256()),
             max,
         )
     };
-    if let Some(out) = out.first_chunk_mut::<8>() {
+    if let Some(out) = out.first_chunk_mut::<16>() {
+        let sum: fearless_simd::u16x16<Avx2> =
+            clip(fearless_simd::u16x16::load_array_ref(t, out).into()).simd_into(t);
+        sum.store_array(out);
+    } else if let Some(out) = out.first_chunk_mut::<8>() {
+        let pred = fearless_simd::u16x8::load_array_ref(t, out).into();
         let sum: fearless_simd::u16x8<Avx2> =
-            clip(fearless_simd::u16x8::load_array_ref(t, out).into()).simd_into(t);
+            _mm256_castsi256_si128(clip(_mm256_castsi128_si256(pred))).simd_into(t);
         sum.store_array(out);
     } else if let Some(out) = out.first_chunk_mut::<4>() {
         let pred = out
             .iter()
             .rev()
             .fold(0, |bits, &p| bits << 16 | i64::from(p));
-        let sum = _mm_cvtsi128_si64(clip(_mm_cvtsi64_si128(pred)));
+        let sum = _mm_cvtsi128_si64(_mm256_castsi256_si128(clip(_mm256_castsi128_si256(
+            _mm_cvtsi64_si128(pred),
+        ))));
         *out = core::array::from_fn(|lane| (sum >> (16 * lane)) as u16);
     }
 }
@@ -1205,12 +1212,12 @@ fn add_block_words(
     (w, h): (usize, usize),
     (dst, stride): (&mut [u16], usize),
     max: i16,
-    res: impl Fn(usize, usize) -> __m128i,
+    res: impl Fn(usize, usize) -> __m256i,
 ) {
-    let max = _mm_set1_epi16(max);
+    let max = _mm256_set1_epi16(max);
     for (r, row) in dst.chunks_mut(stride.max(1)).take(h).enumerate() {
-        for c in 0..(w / 8).max(1) {
-            let Some(out) = row.get_mut(8 * c..w) else {
+        for c in 0..w.div_ceil(16) {
+            let Some(out) = row.get_mut(16 * c..w) else {
                 return;
             };
             add_words(t, out, res(r, c), max);
@@ -1601,7 +1608,7 @@ fearless_simd::kernel!(
         let (w, h) = (shape.w(), shape.h());
         let max = bit_depth.max_sample() as i16;
         if let Some(value) = shape.flat_residual(coeffs, dequant, bit_depth) {
-            let flat = _mm_set1_epi16(value as i16);
+            let flat = _mm256_set1_epi16(value as i16);
             add_block_words(t, (w, h), (dst, stride), max, |_, _| flat);
             return true;
         }
@@ -1628,7 +1635,7 @@ fearless_simd::kernel!(
         };
         cols::<TILE>(t, shape, pairs, mask, sinks);
         add_block_words(t, (w, h.min(32)), (dst, stride), max, |r, c| {
-            load4(t, tile, r * TILE_ROW + 4 * c)
+            load8(t, tile, r * TILE_ROW + 8 * c)
         });
         true
     }

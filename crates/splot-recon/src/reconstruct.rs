@@ -8,14 +8,6 @@ use fearless_simd::{
     i32x8, u8x16, u16x8, u16x16, u32x4, u32x8, u64x2,
 };
 
-#[cfg(target_arch = "x86_64")]
-use core::arch::x86_64::{
-    __m128i, __m256i, _mm_adds_epi16, _mm_cvtepu8_epi16, _mm_min_epu8, _mm_packs_epi32,
-    _mm_packus_epi16, _mm256_adds_epi16, _mm256_castsi256_si128, _mm256_cvtepu8_epi16,
-    _mm256_extracti128_si256, _mm256_packs_epi32, _mm256_packus_epi16, _mm256_permute4x64_epi64,
-};
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::{Avx2, SimdInto as _};
 use splot_core::simd::SimdBackend;
 
 use crate::intra_dc_math::validate_sample_type;
@@ -101,16 +93,12 @@ pub(crate) fn add_block_residual_into_rows_with<T: ReconSample>(
             }
         });
     } else if let (Some(prediction), Some(out)) = (T::u8_slice(prediction), T::u8_slice_mut(out)) {
-        #[cfg(target_arch = "x86_64")]
-        let avx2 = backend.avx2_token();
         splot_core::with_simd!(backend, simd => {
             for row in 0..height {
                 let source = row * width;
                 let target = row * out_stride;
                 add_residual_u8_lanes(
                     simd,
-                    #[cfg(target_arch = "x86_64")]
-                    avx2,
                     Some(&prediction[source..source + width]),
                     &residual[source..source + width],
                     max,
@@ -217,8 +205,6 @@ fn add_residual_slice<T: ReconSample>(
         splot_core::with_simd!(backend, simd => {
             add_residual_u8_lanes(
                 simd,
-                #[cfg(target_arch = "x86_64")]
-                backend.avx2_token(),
                 pred,
                 residual,
                 max,
@@ -298,14 +284,10 @@ pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
             });
         });
     } else if let Some(samples) = T::u8_slice_mut(samples) {
-        #[cfg(target_arch = "x86_64")]
-        let avx2 = backend.avx2_token();
         splot_core::with_simd!(backend, simd => {
             run_rows!(simd, samples, |src: &[i32], dst: &mut [u8]| {
                 add_residual_u8_lanes(
                     simd,
-                    #[cfg(target_arch = "x86_64")]
-                    avx2,
                     None,
                     src,
                     max,
@@ -378,7 +360,6 @@ fn add_residual_u16_tail<S: Simd>(
 #[inline(always)]
 fn add_residual_u8_lanes<S: Simd>(
     simd: S,
-    #[cfg(target_arch = "x86_64")] avx2: Option<Avx2>,
     prediction: Option<&[u8]>,
     residual: &[i32],
     max: i32,
@@ -401,14 +382,7 @@ fn add_residual_u8_lanes<S: Simd>(
                 ) else {
                     break;
                 };
-                let value = clip_add_u8(
-                    simd,
-                    #[cfg(target_arch = "x86_64")]
-                    avx2,
-                    pred,
-                    res,
-                    max,
-                );
+                let value = clip_add_u8(simd, pred, res, max);
                 slot.copy_from_slice(&value); // splot-copy-ok: one residual lane group
                 done += $lanes;
             }
@@ -425,14 +399,7 @@ fn add_residual_u8_lanes<S: Simd>(
         let (mut pred, mut res) = ([0u8; 4], [0i32; 4]);
         pred[..n].copy_from_slice(source); // splot-copy-ok: zero-padded lane group
         res[..n].copy_from_slice(&residual[done..len]); // splot-copy-ok: zero-padded lane group
-        let sum = clip_add_u8(
-            simd,
-            #[cfg(target_arch = "x86_64")]
-            avx2,
-            &pred,
-            &res,
-            max,
-        );
+        let sum = clip_add_u8(simd, &pred, &res, max);
         out[done..len].copy_from_slice(&sum[..n]); // splot-copy-ok: the group's own lanes
     }
 }
@@ -522,43 +489,11 @@ fn add_constant_rows<T: Copy + Default, const LANES: usize>(
 #[inline]
 fn clip_add_u8<S: Simd, const LANES: usize>(
     simd: S,
-    #[cfg(target_arch = "x86_64")] avx2: Option<Avx2>,
     prediction: &[u8; LANES],
     residual: &[i32; LANES],
     max: i32,
 ) -> [u8; LANES] {
     let (pred, res) = (&prediction[..], &residual[..]);
-    #[cfg(target_arch = "x86_64")]
-    if let (Some(token), Ok(pred), Some((lo, hi))) =
-        (avx2, <&[u8; 16]>::try_from(pred), res.split_at_checked(8))
-    {
-        let sum = clip_add_u8x16_avx2(
-            token,
-            u8x16::from_slice(token, pred).into(),
-            i32x8::from_slice(token, lo).into(),
-            i32x8::from_slice(token, hi).into(),
-            u8x16::splat(token, max as u8).into(),
-        );
-        let sum: u8x16<Avx2> = sum.simd_into(token);
-        let mut out = [0u8; LANES];
-        out.copy_from_slice(&sum.as_slice()[..LANES]); // splot-copy-ok: one residual lane group
-        return out;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if let (Some(token), Ok(pred), Ok(res)) =
-        (avx2, <[u8; 8]>::try_from(pred), <&[i32; 8]>::try_from(res))
-    {
-        let sum = clip_add_u8x8_avx2(
-            token,
-            u64x2::from_slice(token, &[u64::from_le_bytes(pred), 0]).into(),
-            i32x8::from_slice(token, res).into(),
-            u8x16::splat(token, max as u8).into(),
-        );
-        let sum: u8x16<Avx2> = sum.simd_into(token);
-        let mut out = [0u8; LANES];
-        out.copy_from_slice(&sum.as_slice()[..LANES]); // splot-copy-ok: one residual lane group
-        return out;
-    }
     let (pred, res) = if let (Ok(pred), Some((lo, hi))) =
         (<&[u8; 16]>::try_from(pred), res.split_at_checked(8))
     {
@@ -593,42 +528,6 @@ fn clip_add_u8<S: Simd, const LANES: usize>(
     out.copy_from_slice(&sum[..LANES]); // splot-copy-ok: one residual lane group
     out
 }
-
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
-    #[inline]
-    fn clip_add_u8x16_avx2(
-        token: Avx2,
-        prediction: __m128i,
-        lo: __m256i,
-        hi: __m256i,
-        max: __m128i,
-    ) -> __m128i {
-        let residual = _mm256_permute4x64_epi64::<0xd8>(_mm256_packs_epi32(lo, hi));
-        let sum = _mm256_adds_epi16(_mm256_cvtepu8_epi16(prediction), residual);
-        let packed = _mm256_packus_epi16(sum, sum);
-        let packed = _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0x08>(packed));
-        _mm_min_epu8(packed, max)
-    }
-);
-
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
-    #[inline]
-    fn clip_add_u8x8_avx2(
-        token: Avx2,
-        prediction: __m128i,
-        residual: __m256i,
-        max: __m128i,
-    ) -> __m128i {
-        let residual = _mm_packs_epi32(
-            _mm256_castsi256_si128(residual),
-            _mm256_extracti128_si256::<1>(residual),
-        );
-        let sum = _mm_adds_epi16(_mm_cvtepu8_epi16(prediction), residual);
-        _mm_min_epu8(_mm_packus_epi16(sum, sum), max)
-    }
-);
 
 #[inline]
 fn add_residual_lanes<S: Simd, const LANES: usize>(
@@ -768,23 +667,11 @@ mod tests {
             let descriptor = format!(
                 r#"{{"version":1,"parity":true,"bit_depth":8,"pixels_per_call":{N},"output":"returned-array"}}"#
             );
-            #[cfg(target_arch = "x86_64")]
-            let avx2 = host.backend().avx2_token();
-            #[cfg(not(target_arch = "x86_64"))]
-            let avx2: Option<()> = None;
             splot_core::with_simd!(host.backend(), simd => {
-                for (variant, token) in [("generic", None), ("native", avx2)] {
-                    if variant == "native" && token.is_none() {
-                        continue;
-                    }
-                    let source = if token.is_some() {
-                        KernelSource::NativeSimd("avx2")
-                    } else {
-                        KernelSource::generic(host.backend().kind().as_str())
-                    };
-                    let label = format!("{id}/{variant}");
+                {
+                    let label = format!("{id}/generic");
                     let implementation = format!(
-                        "residual.clip-add-u8x{N}.{variant}.{}",
+                        "residual.clip-add-u8x{N}.generic.{}",
                         host.backend().kind()
                     );
                     let fixture = Fixture {
@@ -796,7 +683,7 @@ mod tests {
                         requested_policy: policy.as_str(),
                         resolved_backend: host.name(),
                         implementation: &implementation,
-                        source,
+                        source: KernelSource::generic(host.backend().kind().as_str()),
                         production_dispatch: false,
                     };
                     checked_case(
@@ -806,8 +693,6 @@ mod tests {
                         |()| {
                             clip_add_u8(
                                 simd,
-                                #[cfg(target_arch = "x86_64")]
-                                token,
                                 black_box(&prediction),
                                 black_box(&residual),
                                 255,

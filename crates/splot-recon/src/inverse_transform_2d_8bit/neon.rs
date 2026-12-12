@@ -299,49 +299,49 @@ fn dequantize<const DENOM: bool>(v: int32x4_t, q2_8: uint32x4_t, denom: int32x4_
 
 macro_rules! load_chunks {
     ($t:ident, $coeffs:expr, $mode:expr, $sink:expr, |$a:ident, $b:ident, $dc:ident| $f:expr) => {{
-        let (coeffs, (first, skip)): (&[i32], (bool, bool)) = ($coeffs, $mode);
+        let (coeffs, first): (&[i32], bool) = ($coeffs, $mode);
         let full = coeffs.as_chunks::<8>().0;
-        let quiet = |(a, b): (int32x4_t, int32x4_t)| {
-            skip && vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(a, b))) == 0
-        };
         for (i, lanes) in full.iter().enumerate() {
             let (($a, $b), $dc) = (split8($t, lanes), first && i == 0);
-            if !quiet(($a, $b)) {
-                $sink(i, $f);
-            }
+            $sink(i, $f);
         }
         if coeffs.len() % 8 == 0 {
             full.len()
         } else {
             let i = full.len();
             let (($a, $b), $dc) = (load_tail($t, coeffs, 8 * i), first && i == 0);
-            if !quiet(($a, $b)) {
-                $sink(i, $f);
-            }
+            $sink(i, $f);
             i + 1
         }
     }};
 }
 
+/// Returns the chunk count and the lane maxima of `|input|`, which reach `i16::MAX` where an input saturated.
 #[inline]
 #[target_feature(enable = "neon")]
-fn load_prefix<const SKIP: bool>(
+fn load_prefix(
     t: Neon,
     coeffs: &[i32],
     (dequant, rescale): (Option<FlatDequant>, bool),
     first: bool,
     mut sink: impl FnMut(usize, int16x8_t),
-) -> usize {
-    let first = (first, SKIP);
+) -> (usize, int16x8_t) {
     let narrow = |a, b| vqmovn_high_s32(vqmovn_s32(a), b);
+    let mut largest = vdupq_n_s16(0);
+    let mut fit = |v: int16x8_t| {
+        largest = vmaxq_s16(largest, vqabsq_s16(v));
+        v
+    };
+    let rescaled = |v| vqrdmulhq_n_s16(v, 2896 * 8);
     let Some(dq) = dequant else {
-        return if rescale {
-            load_chunks!(t, coeffs, first, sink, |a, b, _dc| {
-                vqrdmulhq_n_s16(narrow(a, b), 2896 * 8)
-            })
+        let chunks = if rescale {
+            load_chunks!(t, coeffs, first, sink, |a, b, _dc| rescaled(fit(narrow(
+                a, b
+            ))))
         } else {
-            load_chunks!(t, coeffs, first, sink, |a, b, _dc| narrow(a, b))
+            load_chunks!(t, coeffs, first, sink, |a, b, _dc| fit(narrow(a, b)))
         };
+        return (chunks, largest);
     };
     let ac = vdupq_n_u32(dq.ac << 8);
     let dc = vsetq_lane_u32::<0>(dq.dc << 8, ac);
@@ -349,21 +349,22 @@ fn load_prefix<const SKIP: bool>(
     macro_rules! dequant {
         ($denom:literal, $a:ident, $b:ident, $first:ident) => {{
             let a = dequantize::<$denom>($a, if $first { dc } else { ac }, denom);
-            narrow(a, dequantize::<$denom>($b, ac, denom))
+            fit(narrow(a, dequantize::<$denom>($b, ac, denom)))
         }};
     }
-    match (rescale, dq.denom_shift != 0) {
+    let chunks = match (rescale, dq.denom_shift != 0) {
         (true, true) => load_chunks!(t, coeffs, first, sink, |a, b, dc| {
-            vqrdmulhq_n_s16(dequant!(true, a, b, dc), 2896 * 8)
+            rescaled(dequant!(true, a, b, dc))
         }),
         (true, false) => load_chunks!(t, coeffs, first, sink, |a, b, dc| {
-            vqrdmulhq_n_s16(dequant!(false, a, b, dc), 2896 * 8)
+            rescaled(dequant!(false, a, b, dc))
         }),
         (false, true) => load_chunks!(t, coeffs, first, sink, |a, b, dc| dequant!(true, a, b, dc)),
         (false, false) => {
             load_chunks!(t, coeffs, first, sink, |a, b, dc| dequant!(false, a, b, dc))
         }
-    }
+    };
+    (chunks, largest)
 }
 
 macro_rules! load_rows {
@@ -375,22 +376,26 @@ macro_rules! load_rows {
             &mut Half,
         ) = ($input, $load, $geometry, $out);
         if in_w == w {
-            let chunks =
-                load_prefix::<false>($t, coeffs, load, true, |i, v| put16($t, out, 8 * i, v));
+            let (chunks, largest) =
+                load_prefix($t, coeffs, load, true, |i, v| put16($t, out, 8 * i, v));
             for i in chunks..(coded * w).div_ceil(8) {
                 put16($t, out, 8 * i, vdupq_n_s16(0));
             }
+            largest
         } else {
+            let mut largest = vdupq_n_s16(0);
             for r in 0..coded {
                 let row = coeffs.get(r * in_w..).unwrap_or_default();
                 let row = row.get(..in_w).unwrap_or(row);
-                let chunks = load_prefix::<false>($t, row, load, r == 0, |i, v| {
+                let (chunks, row_largest) = load_prefix($t, row, load, r == 0, |i, v| {
                     put16($t, out, r * w + 8 * i, v);
                 });
+                largest = vmaxq_s16(largest, row_largest);
                 for i in chunks..w / 8 {
                     put16($t, out, r * w + 8 * i, vdupq_n_s16(0));
                 }
             }
+            largest
         }
     }};
 }
@@ -489,36 +494,6 @@ fn words(t: Neon, dst: &mut [u16], max: uint16x8_t) -> impl Add + '_ {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn inputs_fit(t: Neon, coeffs: &[i32], dequant: Option<FlatDequant>) -> bool {
-    let (chunks, rest) = coeffs.as_chunks::<8>();
-    let magnitude = |(a, b): (int32x4_t, int32x4_t)| {
-        vmaxq_u32(
-            vreinterpretq_u32_s32(vabsq_s32(a)),
-            vreinterpretq_u32_s32(vabsq_s32(b)),
-        )
-    };
-    let mut largest = if rest.is_empty() {
-        vdupq_n_u32(0)
-    } else {
-        magnitude(load_tail(t, coeffs, 8 * chunks.len()))
-    };
-    for chunk in chunks {
-        largest = vmaxq_u32(largest, magnitude(split8(t, chunk)));
-    }
-    let largest = u64::from(vmaxvq_u32(largest));
-    let level = match dequant {
-        Some(dq) => {
-            let dc = coeffs.first().map_or(0, |c| u64::from(c.unsigned_abs()));
-            let product = (largest * u64::from(dq.ac)).max(dc * u64::from(dq.dc));
-            (product + 4) >> (3 + dq.denom_shift)
-        }
-        None => largest,
-    };
-    i16::try_from(level).is_ok()
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
 fn add_constant(t: Neon, dst: &mut [u8], (w, h, stride): (usize, usize, usize), residual: i32) {
     let (up, down) = (
         vdupq_n_u8(residual.clamp(0, 255) as u8),
@@ -610,18 +585,6 @@ fn transform<const WORDS: bool, D, A: Add>(
             add(at / w * stride + at % w, None, v);
         }
     };
-    if let (false, Pass::Identity(row_scale), Pass::Identity(col_scale), true) =
-        (WORDS, row, col, in_w == w)
-    {
-        let load = (dequant, shape.rescale);
-        load_prefix::<true>(t, coeffs, load, true, |i, v| {
-            packed(
-                8 * i,
-                scale(scale(v, row_scale, row_shift), col_scale, col_shift),
-            );
-        });
-        return Ok(());
-    }
     if (w, h, in_w) == (8, 8, 8) {
         let shifts = (row_shift, col_shift);
         return block8::<WORDS>(
@@ -640,28 +603,46 @@ fn transform<const WORDS: bool, D, A: Add>(
     } else {
         coded
     };
-    load_rows!(
+    let largest = load_rows!(
         t,
         (coeffs, in_w),
         (dequant, shape.rescale),
         (coded, w),
         inputs
     );
+    if WORDS && !unsaturated(&[largest]) {
+        return Err(0);
+    }
+    if let (Pass::Identity(row_scale), Pass::Identity(col_scale)) = (row, col) {
+        let (largest, shift) = (i32::from(vmaxvq_s16(largest)), shape.row_shift);
+        if WORDS
+            && (largest * i32::from(row_scale) + (1 << (shift - 1))) >> shift > i32::from(i16::MAX)
+        {
+            return Err(0);
+        }
+        for at in (0..coded * w).step_by(8) {
+            let y = scale(get16(t, inputs, at), row_scale, row_shift);
+            packed(at, scale(y, col_scale, col_shift));
+        }
+        return Ok(());
+    }
     let geometry = (coded, w);
     if let (false, Pass::Identity(col_scale)) = (WORDS, col) {
         row_pass(t, row, geometry, inputs, |r, k, [lo, hi]| {
             let y = narrow(lo, hi, row_shift);
             packed(r * w + 8 * k, scale(y, col_scale, col_shift));
-            true
         });
         return Ok(());
     }
-    let whole = row_pass(t, row, geometry, inputs, |r, k, [lo, hi]| {
+    let mut largest = largest;
+    row_pass(t, row, geometry, inputs, |r, k, [lo, hi]| {
         let y = narrow(lo, hi, row_shift);
         put16(t, rows, r * w + 8 * k, y);
-        !WORDS || unsaturated(&[y])
+        if WORDS {
+            largest = vmaxq_s16(largest, vqabsq_s16(y));
+        }
     });
-    if !whole {
+    if WORDS && !unsaturated(&[largest]) {
         return Err(coded);
     }
     for r in coded..coded.next_multiple_of(4).min(h) {
@@ -695,9 +676,12 @@ fn small<const WORDS: bool>(
     let shift = |s: u8| vdupq_n_s32(-i32::from(s));
     let shifts = (shift(shape.row_shift), shift(shape.col_shift));
     let mut x = [vdupq_n_s16(0); 4];
-    load_prefix::<false>(t, coeffs, (dequant, shape.rescale), true, |i, v| {
+    let (_, largest) = load_prefix(t, coeffs, (dequant, shape.rescale), true, |i, v| {
         x[i % 4] = v;
     });
+    if WORDS && !unsaturated(&[largest]) {
+        return false;
+    }
     if shape.h() == 4 && w == 4 {
         let Some([top, bottom]) = block4x4::<WORDS>(t, passes, [x[0], x[1]], shifts) else {
             return false;
@@ -750,35 +734,6 @@ fearless_simd::kernel!(
 
 fearless_simd::kernel!(
     #[inline(never)]
-    pub(super) fn add_flat_words(
-        t: Neon,
-        shape: InverseTransformAdd,
-        residual: i32,
-        target: (&mut [u16], usize, BitDepth),
-    ) {
-        let (dst, stride, bit_depth) = target;
-        let (w, h) = (shape.w(), shape.h());
-        let (v, max) = (
-            vdupq_n_s16(residual as i16),
-            vdupq_n_u16(bit_depth.max_sample()),
-        );
-        if w == 4 {
-            let mut add = words(t, dst, max);
-            for r in (0..h).step_by(2) {
-                add(r * stride, Some(stride), v);
-            }
-            return;
-        }
-        for row in dst.chunks_mut(stride.max(1)).take(h) {
-            for out in row.get_mut(..w).unwrap_or_default().as_chunks_mut::<8>().0 {
-                clip_words(t, out, v, max);
-            }
-        }
-    }
-);
-
-fearless_simd::kernel!(
-    #[inline(never)]
     pub(super) fn add_words(
         t: Neon,
         shape: InverseTransformAdd,
@@ -789,9 +744,6 @@ fearless_simd::kernel!(
         let ((coeffs, in_w, dequant), (dst, stride, bit_depth)) = (input, target);
         let (w, h) = (shape.w(), shape.h());
         let max = vdupq_n_u16(bit_depth.max_sample());
-        if !inputs_fit(t, coeffs, dequant) {
-            return Err(0);
-        }
         if in_w == w && w * h <= 32 {
             let add = words(t, dst, max);
             return small::<true>(t, shape, (coeffs, dequant), add, stride)
@@ -844,15 +796,13 @@ fearless_simd::kernel!(
     ) -> bool {
         let (coeffs, dequant) = input;
         let (w, h) = (shape.w(), shape.h());
-        if !inputs_fit(t, coeffs, dequant) {
-            return false;
-        }
         if coeffs.is_empty() {
             dst.fill(0);
             return true;
         }
         if matches!(shape.passes.1, Pass::Identity(_)) {
-            dst.fill(0);
+            let coded = coeffs.len().div_ceil(w).min(h);
+            dst.get_mut(coded * w..).unwrap_or_default().fill(0);
         }
         let bound = 1i16 << bit_depth.bits();
         let (min, max) = (vdupq_n_s16(-bound), vdupq_n_s16(bound - 1));
@@ -897,7 +847,6 @@ fearless_simd::kernel!(
                     i32x4::<Neon>::simd_from(t, v).store_array(out);
                 }
             }
-            true
         });
     }
 );

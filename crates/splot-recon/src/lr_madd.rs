@@ -810,9 +810,28 @@ pub(crate) mod by_lane {
             .iter()
             .rposition(|&weight| weight != 0)
             .map_or(0, |last| last + 1);
+        let narrow = size_of::<T>() == 1
+            && (0..4).all(|group| {
+                let (mut positive, mut negative) = (0, 0);
+                for (j, &weight) in class.0[..pairs].iter().enumerate() {
+                    if narrow_group(j) == group {
+                        positive += i32::from(weight).max(0);
+                        negative -= i32::from(weight).min(0);
+                    }
+                }
+                positive.max(negative) * 2 * i32::from(u8::MAX) <= i32::from(i16::MAX)
+            });
         macro_rules! variant {
             ($used:literal) => {
-                run::<F, T, O, $used, ROWS, REACH>(t, window, rows, span, class, output, max_sample)
+                if narrow {
+                    run::<F, T, O, $used, true, ROWS, REACH>(
+                        t, window, rows, span, class, output, max_sample,
+                    )
+                } else {
+                    run::<F, T, O, $used, false, ROWS, REACH>(
+                        t, window, rows, span, class, output, max_sample,
+                    )
+                }
             };
         }
         match used {
@@ -824,25 +843,42 @@ pub(crate) mod by_lane {
         }
     }
 
+    /// The i16 sum that byte tap pair `j` joins in a narrow group: the snake
+    /// order puts the largest § 7.20.3 weights, the first taps, in different sums.
+    const fn narrow_group(j: usize) -> usize {
+        if (j / 4).is_multiple_of(2) {
+            j % 4
+        } else {
+            3 - j % 4
+        }
+    }
+
     macro_rules! pair_term {
-        ($F:ty, $used:expr, $j:literal, $load:ident, $hide:ident, $tap:ident, $low:ident, $high:ident, $acc:ident) => {
+        ($F:ty, $used:expr, $narrow:expr, [$($j:literal)*], $load:ident, $hide:ident, $tap:ident, $low:ident, $high:ident, $acc:ident, $groups:ident) => {$(
             if $j < <$F>::TAPS.len() && $j < $used {
                 const L: i32 = $j % 8;
+                const G: usize = narrow_group($j);
                 let (dy, dx) = <$F>::TAPS[$j];
                 let (p, q) = (($tap(dy), $tap(dx)), ($tap(-dy), $tap(-dx)));
                 let (a, b) = ($load(p.0, p.1), $load(q.0, q.1));
-                let [s0, s1] = $hide([vaddq_s16(a[0], b[0]), vaddq_s16(a[1], b[1])]);
+                let sums = [vaddq_s16(a[0], b[0]), vaddq_s16(a[1], b[1])];
+                let [s0, s1] = if $narrow { sums } else { $hide(sums) };
                 let w = if $j < 8 { $low } else { $high };
-                $acc[0] = vmlal_laneq_s16::<L>($acc[0], vget_low_s16(s0), w[0]);
-                $acc[1] = vmlal_high_laneq_s16::<L>($acc[1], s0, w[1]);
-                $acc[2] = vmlal_laneq_s16::<L>($acc[2], vget_low_s16(s1), w[2]);
-                $acc[3] = vmlal_high_laneq_s16::<L>($acc[3], s1, w[3]);
+                if $narrow {
+                    $groups[G][0] = vmlaq_laneq_s16::<L>($groups[G][0], s0, w[0]);
+                    $groups[G][1] = vmlaq_laneq_s16::<L>($groups[G][1], s1, w[0]);
+                } else {
+                    $acc[0] = vmlal_laneq_s16::<L>($acc[0], vget_low_s16(s0), w[0]);
+                    $acc[1] = vmlal_high_laneq_s16::<L>($acc[1], s0, w[1]);
+                    $acc[2] = vmlal_laneq_s16::<L>($acc[2], vget_low_s16(s1), w[2]);
+                    $acc[3] = vmlal_high_laneq_s16::<L>($acc[3], s1, w[3]);
+                }
             }
-        };
+        )*};
     }
 
     macro_rules! group16 {
-        ($F:ty, $used:expr, ($load:expr, $hide:expr), $low:expr, $high:expr, $center:expr, $max:expr) => {{
+        ($F:ty, $used:expr, $narrow:expr, ($load:expr, $hide:expr), $low:expr, $high:expr, $center:expr, $max:expr) => {{
             let (load, hide) = ($load, $hide);
             let (low, high, center): (&[int16x8_t; 4], &[int16x8_t; 4], int16x8_t) =
                 ($low, $high, $center);
@@ -854,22 +890,21 @@ pub(crate) mod by_lane {
                 vmull_laneq_s16::<2>(vget_low_s16(m1), center),
                 vmull_high_laneq_s16::<3>(m1, center),
             ];
-            pair_term!($F, $used, 0, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 1, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 2, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 3, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 4, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 5, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 6, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 7, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 8, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 9, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 10, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 11, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 12, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 13, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 14, load, hide, tap, low, high, acc);
-            pair_term!($F, $used, 15, load, hide, tap, low, high, acc);
+            let mut groups = [[vdupq_n_s16(0); 2]; 4];
+            pair_term!(
+                $F, $used, $narrow, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15],
+                load, hide, tap, low, high, acc, groups
+            );
+            if $narrow {
+                for half in 0..2 {
+                    let [g0, g1, g2, g3] = groups.map(|group| group[half]);
+                    let pair = |a, b| vaddl_s16(vget_low_s16(a), vget_low_s16(b));
+                    let low = vaddq_s32(pair(g0, g1), pair(g2, g3));
+                    let high = vaddq_s32(vaddl_high_s16(g0, g1), vaddl_high_s16(g2, g3));
+                    acc[2 * half] = vaddq_s32(acc[2 * half], low);
+                    acc[2 * half + 1] = vaddq_s32(acc[2 * half + 1], high);
+                }
+            }
             let narrow =
                 |a, b| vminq_u16(vqrshrun_high_n_s32::<7>(vqrshrun_n_s32::<7>(a), b), $max);
             [narrow(acc[0], acc[1]), narrow(acc[2], acc[3])]
@@ -921,6 +956,7 @@ pub(crate) mod by_lane {
         T: LumaSimdSource,
         O: Store,
         const USED: usize,
+        const NARROW: bool,
         const ROWS: usize,
         const REACH: usize,
     >(
@@ -968,7 +1004,7 @@ pub(crate) mod by_lane {
                 };
                 let load = |row: usize, col: usize| lanes(t, &group, (row, col));
                 let hide = |lanes| T::hide(t, lanes, pad);
-                let values = group16!(F, USED, (load, hide), &low, &high, center, max);
+                let values = group16!(F, USED, NARROW, (load, hide), &low, &high, center, max);
                 O::store16(t, values.map(|half| u16x8::simd_from(t, half)), target);
             }
         }
@@ -1021,7 +1057,7 @@ pub(crate) mod by_lane {
                 };
                 let load = |row: usize, at: usize| lanes(t, group, (row, at));
                 let hide = |lanes| T::hide(t, lanes, pad);
-                let values = group16!(F, 16, (load, hide), &low, &high, center, max);
+                let values = group16!(F, 16, false, (load, hide), &low, &high, center, max);
                 O::store16(t, values.map(|half| u16x8::simd_from(t, half)), target);
             }
             col += 16;
@@ -1305,6 +1341,49 @@ mod backend_tests {
                     for c in 0..width {
                         let want = scalar(&padded, (r, c), &class, max_sample);
                         assert_eq!(out[r * stride + c], want, "case {case} {fill:?} ({c}, {r})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn byte_rows_match_scalar_at_the_narrow_sum_bound() {
+        let backend = crate::test_backend();
+        let (width, rows, stride) = (32usize, 3usize, 34usize);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            [0, 255, (state >> 8) as u8][(state % 3) as usize]
+        };
+        for taps in [[64, -64, 64, -64], [-64, 64, -64, 64], [65, -65, 64, 64]] {
+            for center in [i16::MAX, i16::MIN, 128] {
+                let lanes = core::array::from_fn(|j| taps.get(j).copied().unwrap_or(0));
+                let class: LaneClass = (lanes, center);
+                let bytes: Vec<Vec<u8>> = (0..rows + 2)
+                    .map(|_| (0..width + 2).map(|_| next()).collect())
+                    .collect();
+                let window: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+                let mut out = vec![0u8; rows * stride];
+                assert!(filter_run::<SmallTaps, u8, u8, 3, 18>(
+                    backend,
+                    &window,
+                    rows,
+                    (0, width),
+                    Classes::Uniform(&class),
+                    (&mut out, stride),
+                    255,
+                ));
+                let padded: Vec<Vec<u16>> = bytes
+                    .iter()
+                    .map(|row| row.iter().map(|&v| u16::from(v)).collect())
+                    .collect();
+                for r in 0..rows {
+                    for c in 0..width {
+                        let want = scalar(&padded, (r, c), &class, 255);
+                        assert_eq!(u16::from(out[r * stride + c]), want, "{taps:?} ({c}, {r})");
                     }
                 }
             }

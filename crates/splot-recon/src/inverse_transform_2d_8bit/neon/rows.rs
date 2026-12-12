@@ -122,7 +122,6 @@ macro_rules! row_loop {
         let (coded, w): (usize, usize) = $geometry;
         let rows: &Half = $rows;
         let step = if w == 4 { 2 } else { 1 };
-        let mut whole = true;
         for r in (0..coded).step_by(step) {
             let x: [int16x8_t; $n] = core::array::from_fn(|k| get16($t, rows, r * w + 8 * k));
             let zero = vdupq_n_s16(0);
@@ -137,13 +136,9 @@ macro_rules! row_loop {
                 $kernel
             };
             for k in 0..$n {
-                whole &= $put(r, k, [sums[2 * k], sums[2 * k + 1]]);
-            }
-            if !whole {
-                break;
+                $put(r, k, [sums[2 * k], sums[2 * k + 1]]);
             }
         }
-        whole
     }};
 }
 
@@ -154,8 +149,8 @@ pub(super) fn row_pass(
     pass: Pass,
     geometry: (usize, usize),
     rows: &Half,
-    mut put: impl FnMut(usize, usize, [int32x4_t; 2]) -> bool,
-) -> bool {
+    mut put: impl FnMut(usize, usize, [int32x4_t; 2]),
+) {
     match (pass, geometry.1) {
         (Pass::Identity(s), 4 | 8) => row_loop!(t, geometry, rows, put, |x: 1| scaled(x, s)),
         (Pass::Identity(s), 16) => row_loop!(t, geometry, rows, put, |x: 2| scaled(x, s)),
@@ -165,7 +160,7 @@ pub(super) fn row_pass(
         (Pass::Sixteen(k), _) => row_loop!(t, geometry, rows, put, |x: 2| sixteen!(t, k, x)),
         (Pass::Dct(8), _) => row_loop!(t, geometry, rows, put, |x: 1| dct8!(t, &DCT_TABLES, x)),
         (Pass::Dct(16), _) => {
-            row_loop!(t, geometry, rows, put, |x: 2| dct16!(t, &DCT_TABLES, x))
+            row_loop!(t, geometry, rows, put, |x: 2| dct16!(t, &DCT_TABLES, x));
         }
         (Pass::Dct(_), _) => row_loop!(t, geometry, rows, put, |x: 4| dct32!(t, tables(), x)),
     }

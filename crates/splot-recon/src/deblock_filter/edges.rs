@@ -265,6 +265,11 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
         }
         band::<u8>(backend, samples, stride, first, runs, live, max_sample);
     } else if let Some(samples) = T::u16_slice_mut(samples) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(token) = backend.avx2_token() {
+            band_words_avx2(token, samples, stride, first, runs, live, max_sample);
+            return Ok(());
+        }
         band::<u16>(backend, samples, stride, first, runs, live, max_sample);
     } else {
         return Err(too_short(first, samples.len()));
@@ -360,7 +365,7 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
     } else if let Some(samples) = T::u16_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = backend.avx2_token() {
-            horizontal_words_avx2(token, samples, stride, first, runs, max_sample);
+            words_avx2::<false>(token, samples, stride, first, runs, max_sample);
             return Ok(());
         }
         splot_core::with_simd!(backend, simd => {
@@ -387,12 +392,14 @@ trait EdgeSample: Copy + Default {
         samples: &[Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
     ) -> [i16x8<S>; 8];
     fn store_columns<S: Simd>(
         simd: S,
         samples: &mut [Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
         columns: [i16x8<S>; 8],
     );
 }
@@ -421,14 +428,15 @@ impl EdgeSample for u8 {
         samples: &[Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
     ) -> [i16x8<S>; 8] {
         let columns = portable::transpose_bytes(
             simd,
             [
-                line_pair(simd, samples, stride, [lines[0], lines[2]]),
-                line_pair(simd, samples, stride, [lines[1], lines[3]]),
-                line_pair(simd, samples, stride, [lines[4], lines[6]]),
-                line_pair(simd, samples, stride, [lines[5], lines[7]]),
+                line_pair(simd, samples, stride, at, [lines[0], lines[2]]),
+                line_pair(simd, samples, stride, at, [lines[1], lines[3]]),
+                line_pair(simd, samples, stride, at, [lines[4], lines[6]]),
+                line_pair(simd, samples, stride, at, [lines[5], lines[7]]),
             ],
         );
         let mut out = [i16x8::splat(simd, 0); 8];
@@ -446,6 +454,7 @@ impl EdgeSample for u8 {
         samples: &mut [Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
         columns: [i16x8<S>; 8],
     ) {
         let narrow = |a: i16x8<S>, b: i16x8<S>| simd.narrow_u16x8(a.bitcast(), b.bitcast());
@@ -461,23 +470,26 @@ impl EdgeSample for u8 {
         );
         for (k, bytes) in rows.into_iter().enumerate() {
             let bytes = bytes.to_array();
-            let (a, b) = (
-                lines[2 * k] * stride + REACH / 2,
-                lines[2 * k + 1] * stride + REACH / 2,
-            );
-            samples[a..a + 8].copy_from_slice(&bytes[..8]); // splot-copy-ok: a vector half into one line
-            samples[b..b + 8].copy_from_slice(&bytes[8..]); // splot-copy-ok: a vector half into one line
+            let (a, b) = (lines[2 * k] * stride, lines[2 * k + 1] * stride);
+            samples[a..a + ROWS][at..at + 8].copy_from_slice(&bytes[..8]); // splot-copy-ok: a vector half into one line
+            samples[b..b + ROWS][at..at + 8].copy_from_slice(&bytes[8..]); // splot-copy-ok: a vector half into one line
         }
     }
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn line_pair<S: Simd>(simd: S, samples: &[u8], stride: usize, pair: [usize; 2]) -> u8x16<S> {
+fn line_pair<S: Simd>(
+    simd: S,
+    samples: &[u8],
+    stride: usize,
+    at: usize,
+    pair: [usize; 2],
+) -> u8x16<S> {
     let mut bytes = [0; LANES];
     for (half, line) in bytes.chunks_exact_mut(8).zip(pair) {
-        let at = line * stride + REACH / 2;
-        half.copy_from_slice(&samples[at..at + 8]); // splot-copy-ok: one line into a vector half
+        let line = &samples[line * stride..line * stride + ROWS];
+        half.copy_from_slice(&line[at..at + 8]); // splot-copy-ok: one line into a vector half
     }
     u8x16::from_slice(simd, &bytes)
 }
@@ -504,11 +516,12 @@ impl EdgeSample for u16 {
         samples: &[Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
     ) -> [i16x8<S>; 8] {
         let mut rows = [i16x8::splat(simd, 0); 8];
         for (row, &line) in rows.iter_mut().zip(lines) {
-            let at = line * stride + REACH / 2;
-            *row = u16x8::from_slice(simd, &samples[at..at + 8]).bitcast();
+            let line = &samples[line * stride..line * stride + ROWS];
+            *row = u16x8::from_slice(simd, &line[at..at + 8]).bitcast();
         }
         portable::transpose8(simd, rows)
     }
@@ -520,13 +533,14 @@ impl EdgeSample for u16 {
         samples: &mut [Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
         columns: [i16x8<S>; 8],
     ) {
         for (values, &line) in portable::transpose8(simd, columns).into_iter().zip(lines) {
-            let at = line * stride + REACH / 2;
+            let line = &mut samples[line * stride..line * stride + ROWS];
             values
                 .bitcast::<u16x8<S>>()
-                .store_slice(&mut samples[at..at + 8]);
+                .store_slice(&mut line[at..at + 8]);
         }
     }
 }
@@ -553,8 +567,35 @@ fn run_with_simd<S: Simd, E: EdgeSample, const VERTICAL: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
+fn band_words_avx2(
+    token: fearless_simd::Avx2,
+    samples: &mut [u16],
+    stride: usize,
+    first: usize,
+    (edges, segments, edge_stride): (&[DeblockEdge], usize, usize),
+    live: &[bool],
+    max_sample: i16,
+) {
+    for (column, _) in live.iter().enumerate().filter(|(_, live)| **live) {
+        let runs = (
+            edges.get(column..).unwrap_or_default(),
+            segments,
+            edge_stride,
+        );
+        words_avx2::<true>(
+            token,
+            samples,
+            stride,
+            first + LINES * column,
+            runs,
+            max_sample,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
-fn horizontal_words_avx2(
+fn words_avx2<const VERTICAL: bool>(
     token: fearless_simd::Avx2,
     samples: &mut [u16],
     stride: usize,
@@ -562,20 +603,20 @@ fn horizontal_words_avx2(
     runs: (&[DeblockEdge], usize, usize),
     max_sample: i16,
 ) {
-    run_chunks::<u16, false>(
+    run_chunks::<u16, VERTICAL>(
         samples,
         stride,
         first,
         runs,
         |samples, stride, at, chunk| {
-            horizontal_u16_avx2(token, samples, stride, at, chunk, max_sample);
+            words_chunk_avx2::<VERTICAL>(token, samples, stride, at, chunk, max_sample);
         },
     );
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn horizontal_u16_avx2(
+fn words_chunk_avx2<const VERTICAL: bool>(
     token: fearless_simd::Avx2,
     samples: &mut [u16],
     stride: usize,
@@ -584,7 +625,7 @@ fn horizontal_u16_avx2(
     max_sample: i16,
 ) {
     let packed = chunk.map(|edge| edge.0 as i64);
-    avx2::horizontal_u16(
+    avx2::chunk_u16::<VERTICAL>(
         token,
         samples,
         stride,
@@ -605,8 +646,8 @@ fn dispatch_u16_chunk<const VERTICAL: bool>(
     max_sample: i16,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if !VERTICAL && let Some(token) = backend.avx2_token() {
-        horizontal_u16_avx2(token, samples, stride, first, edges, max_sample);
+    if let Some(token) = backend.avx2_token() {
+        words_chunk_avx2::<VERTICAL>(token, samples, stride, first, edges, max_sample);
         return;
     }
     splot_core::with_simd!(backend, simd => {
@@ -707,12 +748,12 @@ fn portable_chunk<S: Simd, E: EdgeSample, const VERTICAL: bool>(
         let Ok(stride) = u32::try_from(stride).map(|stride| stride as usize) else {
             return;
         };
-        let Some(samples) = samples.get_mut(origin..) else {
+        let Some(samples) = samples
+            .get_mut(origin..)
+            .and_then(|samples| samples.get_mut(..(ROWS - 1) * stride + ROWS))
+        else {
             return;
         };
-        if samples.len() < (ROWS - 1) * stride + ROWS {
-            return;
-        }
         let chunk = (samples, stride, edges, max_sample, step);
         match edges
             .iter()
@@ -756,7 +797,7 @@ fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: us
                 return;
             }
         }
-        let Some((width, ramp)) = decide(simd, &rows, edges, WIDEST) else {
+        let Some((width, ramp)) = decide(simd, |j| rows[j], edges, WIDEST) else {
             return;
         };
         let narrow = width <= REACH / 2;
@@ -784,21 +825,21 @@ fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: us
         }
         return;
     }
-    let (mut halves, mut sides) = ([[zero; ROWS]; 2], [zero; ROWS]);
+    let mut halves = [[zero; ROWS]; 2];
     for j in REACH - read..REACH + read {
         (halves[0][j], halves[1][j]) = simd.split_i16x16(E::load16(simd, samples, j * stride));
     }
     if still(simd, &halves[0]) && still(simd, &halves[1]) {
         return;
     }
-    for j in REACH - read..REACH + read {
-        sides[j] = portable::sides(simd, halves[0][j], halves[1][j]);
-    }
-    let Some((width, ramp)) = decide(simd, &sides, edges, WIDEST) else {
+    let sides = {
+        #[inline(always)]
+        |j: usize| portable::sides(simd, halves[0][j], halves[1][j])
+    };
+    let Some((width, ramp)) = decide(simd, sides, edges, WIDEST) else {
         return;
     };
     let ramp = HALF_SEGMENTS.map(|segments| ramp.spread(simd, &segments));
-    let step = portable::ramp_step;
     if filter::<S, WIDEST, 2>(simd, &mut halves, ramp, width, max_sample, step) {
         let [low, high] = halves;
         for j in 0..WIDEST {
@@ -885,6 +926,7 @@ mod portable {
 
     impl<S: Simd, F: Fn(S, i16x8<S>, i16x8<S>) -> i16x8<S> + Copy> Step<S> for F {}
 
+    #[cfg(any(test, not(target_arch = "aarch64")))]
     #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn ramp_step<S: Simd>(simd: S, delta: i16x8<S>, weight: i16x8<S>) -> i16x8<S> {
@@ -974,23 +1016,20 @@ mod portable {
         rows: &mut [i16x8<S>; ROWS],
         wide: bool,
     ) {
-        let zero = i16x8::splat(simd, 0);
-        let (mut low, mut high) = ([zero; 8], [zero; 8]);
+        let mut block = {
+            #[inline(always)]
+            |at: usize| {
+                let columns = E::load_columns(simd, samples, stride, lines, at);
+                for (row, values) in rows[at..].iter_mut().zip(columns) {
+                    *row = values;
+                }
+            }
+        };
         if wide {
-            for (k, &line) in lines.iter().enumerate() {
-                (low[k], high[k]) = simd.split_i16x16(E::load16(simd, samples, line * stride));
-            }
-            let (low, high) = (transpose8(simd, low), transpose8(simd, high));
-            for (j, (low, high)) in low.into_iter().zip(high).enumerate() {
-                (rows[j], rows[REACH + j]) = (low, high);
-            }
+            block(0);
+            block(REACH);
         } else {
-            for (row, values) in rows[REACH / 2..]
-                .iter_mut()
-                .zip(E::load_columns(simd, samples, stride, lines))
-            {
-                *row = values;
-            }
+            block(REACH / 2);
         }
     }
 
@@ -1004,19 +1043,18 @@ mod portable {
         rows: &[i16x8<S>; ROWS],
         wide: bool,
     ) {
-        let block = |at: usize| core::array::from_fn(|k| rows[at + k]);
-        if wide {
-            let (low, high) = (transpose8(simd, block(0)), transpose8(simd, block(REACH)));
-            for (k, &line) in lines.iter().enumerate() {
-                E::store16(
-                    simd,
-                    samples,
-                    line * stride,
-                    simd.combine_i16x8(low[k], high[k]),
-                );
+        let mut block = {
+            #[inline(always)]
+            |at: usize| {
+                let columns = core::array::from_fn(|k| rows[at + k]);
+                E::store_columns(simd, samples, stride, lines, at, columns);
             }
+        };
+        if wide {
+            block(0);
+            block(REACH);
         } else {
-            E::store_columns(simd, samples, stride, lines, block(REACH / 2));
+            block(REACH / 2);
         }
     }
 
@@ -1048,7 +1086,7 @@ mod portable {
     #[inline(always)]
     pub(super) fn decide<S: Simd>(
         simd: S,
-        sides: &[i16x8<S>; ROWS],
+        sides: impl Fn(usize) -> i16x8<S>,
         edges: &[DeblockEdge; SEGMENTS],
         widest: usize,
     ) -> Option<(usize, Ramp<S>)> {
@@ -1070,7 +1108,7 @@ mod portable {
             let flags = pick(&field(6, 7));
             let e = {
                 #[inline(always)]
-                |j: isize| sides[(REACH as isize + j) as usize]
+                |j: isize| sides((REACH as isize + j) as usize)
             };
             let splat = {
                 #[inline(always)]
@@ -1256,7 +1294,7 @@ mod neon {
 mod avx2 {
     use core::arch::x86_64::*;
 
-    use fearless_simd::{SimdBase, SimdFrom, kernel, u16x16};
+    use fearless_simd::{SimdBase, SimdFrom, kernel, u16x8, u16x16};
 
     use super::avx2_u8::MAX_STRIDE;
     use super::{CLAMP, Q_FIRST, RAMP, REACH, ROWS};
@@ -1467,11 +1505,65 @@ mod avx2 {
         }
     );
 
+    kernel!(
+        #[inline(always)]
+        fn load_halves(token: Avx2, samples: &[u16], low: usize, high: usize) -> __m256i {
+            let half =
+                |at: usize| -> __m128i { u16x8::from_slice(token, &samples[at..at + 8]).into() };
+            _mm256_set_m128i(half(high), half(low))
+        }
+    );
+
+    kernel!(
+        #[inline(always)]
+        fn store_halves(
+            token: Avx2,
+            samples: &mut [u16],
+            lines: (usize, usize),
+            x: __m256i,
+            max: __m256i,
+        ) {
+            let (low, high) = lines;
+            let clipped = _mm256_min_epi16(_mm256_max_epi16(x, _mm256_setzero_si256()), max);
+            u16x8::simd_from(token, _mm256_castsi256_si128(clipped))
+                .store_slice(&mut samples[low..low + 8]);
+            u16x8::simd_from(token, _mm256_extracti128_si256::<1>(clipped))
+                .store_slice(&mut samples[high..high + 8]);
+        }
+    );
+
+    kernel!(
+        #[inline(always)]
+        fn transpose_halves(token: Avx2, x: [__m256i; 8]) -> [__m256i; 8] {
+            let a = [0, 2, 4, 6].map(|k| {
+                [
+                    _mm256_unpacklo_epi16(x[k], x[k + 1]),
+                    _mm256_unpackhi_epi16(x[k], x[k + 1]),
+                ]
+            });
+            let b = [0, 2].map(|k| {
+                [
+                    _mm256_unpacklo_epi32(a[k][0], a[k + 1][0]),
+                    _mm256_unpackhi_epi32(a[k][0], a[k + 1][0]),
+                    _mm256_unpacklo_epi32(a[k][1], a[k + 1][1]),
+                    _mm256_unpackhi_epi32(a[k][1], a[k + 1][1]),
+                ]
+            });
+            core::array::from_fn(|k| {
+                if k % 2 == 0 {
+                    _mm256_unpacklo_epi64(b[0][k / 2], b[1][k / 2])
+                } else {
+                    _mm256_unpackhi_epi64(b[0][k / 2], b[1][k / 2])
+                }
+            })
+        }
+    );
+
     macro_rules! chunk_kernel {
         ($name:ident, $reach:expr) => {
             kernel!(
                 #[inline]
-                fn $name(
+                fn $name<const VERTICAL: bool>(
                     token: Avx2,
                     samples: &mut [u16],
                     stride: usize,
@@ -1481,7 +1573,11 @@ mod avx2 {
                 ) {
                     let max = _mm256_set1_epi16(max_sample);
                     let mut rows = [_mm256_setzero_si256(); ROWS];
-                    let origin = first - REACH * stride;
+                    let origin = if VERTICAL {
+                        first - REACH
+                    } else {
+                        first - REACH * stride
+                    };
                     let Some(samples) =
                         samples.get_mut(origin..origin + (ROWS - 1) * stride + ROWS)
                     else {
@@ -1490,10 +1586,47 @@ mod avx2 {
                     if stride > MAX_STRIDE {
                         return;
                     }
-                    for j in REACH - $reach..REACH + $reach {
-                        rows[j] = load_u16(token, samples, j * stride);
+                    let blocks: &[usize] = if $reach == 3 {
+                        &[REACH / 2]
+                    } else {
+                        &[0, REACH]
+                    };
+                    let halves =
+                        |line: usize, at: usize| (line * stride + at, (line + 8) * stride + at);
+                    if VERTICAL {
+                        for &at in blocks {
+                            let lines = core::array::from_fn(|line| {
+                                let (low, high) = halves(line, at);
+                                load_halves(token, samples, low, high)
+                            });
+                            for (row, column) in
+                                rows[at..].iter_mut().zip(transpose_halves(token, lines))
+                            {
+                                *row = column;
+                            }
+                        }
+                    } else {
+                        for j in REACH - $reach..REACH + $reach {
+                            rows[j] = load_u16(token, samples, j * stride);
+                        }
                     }
                     if !filter_rows!(token, rows, packed, $reach) {
+                        return;
+                    }
+                    if VERTICAL {
+                        let stores: &[usize] = if $reach == REACH {
+                            &[0, REACH]
+                        } else {
+                            &[REACH / 2]
+                        };
+                        for &at in stores {
+                            let columns = core::array::from_fn(|k| rows[at + k]);
+                            for (line, values) in
+                                transpose_halves(token, columns).into_iter().enumerate()
+                            {
+                                store_halves(token, samples, halves(line, at), values, max);
+                            }
+                        }
                         return;
                     }
                     let writes = super::chunk_writes($reach);
@@ -1506,7 +1639,7 @@ mod avx2 {
     }
 
     #[inline]
-    pub(super) fn horizontal_u16(
+    pub(super) fn chunk_u16<const VERTICAL: bool>(
         token: fearless_simd::Avx2,
         samples: &mut [u16],
         stride: usize,
@@ -1519,9 +1652,9 @@ mod avx2 {
         chunk_kernel!(middle, 5);
         chunk_kernel!(wide, REACH);
         match reach {
-            3 => narrow(token, samples, stride, first, packed, max_sample),
-            5 => middle(token, samples, stride, first, packed, max_sample),
-            _ => wide(token, samples, stride, first, packed, max_sample),
+            3 => narrow::<VERTICAL>(token, samples, stride, first, packed, max_sample),
+            5 => middle::<VERTICAL>(token, samples, stride, first, packed, max_sample),
+            _ => wide::<VERTICAL>(token, samples, stride, first, packed, max_sample),
         }
     }
 }

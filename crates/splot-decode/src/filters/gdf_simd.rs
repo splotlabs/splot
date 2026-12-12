@@ -725,10 +725,31 @@ struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
 impl RowSink for ErrorRows<'_> {
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn row<S: Simd>(&mut self, _simd: S, row: usize, pos: &[u16; 16], _block: &GdfBlock) {
+    fn row<S: Simd>(&mut self, simd: S, row: usize, pos: &[u16; 16], _block: &GdfBlock) {
         if let Some(errors) = self.0.get_mut(row) {
-            for (error, &pos) in errors.iter_mut().zip(pos) {
-                *error = self.1[usize::from(pos)];
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                _ = simd;
+                for (error, &pos) in errors.iter_mut().zip(pos) {
+                    *error = self.1[usize::from(pos)];
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            let pos = u16x16::from_slice(simd, pos).bitcast::<fearless_simd::u64x4<S>>();
+            #[cfg(target_arch = "aarch64")]
+            for (errors, pos) in errors
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(pos.as_chunks::<2>().0)
+            {
+                let word = pos.iter().rev().fold(0u64, |word, &lanes| {
+                    (0..4).rev().fold(word, |word, lane| {
+                        word << 8
+                            | u64::from(self.1[usize::from((lanes >> (16 * lane)) as u16)] as u8)
+                    })
+                });
+                *errors = word.to_le_bytes().map(|byte| byte as i8);
             }
         }
     }

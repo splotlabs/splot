@@ -229,9 +229,7 @@ fn sample_lanes<S: Simd, T: ReconSample>(simd: S, span: &[T], at: usize) -> u16x
         let bytes = u64x2::load_array(simd, [u64::from_le_bytes(*samples), 0]);
         return bytes.bitcast::<u8x16<S>>().widen().0;
     }
-    u16x8::from_fn(simd, |lane| {
-        span.get(at + lane).map_or(0, |sample| sample.to_u16())
-    })
+    u16x8::splat(simd, 0)
 }
 
 #[expect(clippy::inline_always)]

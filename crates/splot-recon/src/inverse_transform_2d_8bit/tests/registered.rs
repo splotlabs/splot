@@ -627,14 +627,5 @@ fn kernel_timing_neon_small_flat_add() {
                 true
             },
         );
-        add_workload(
-            "neon",
-            work,
-            ("transform.neon.add-flat-words", neon_source),
-            |_, dst, _| {
-                neon::add_flat_words(token, shape, black_box(value), (dst, stride, depth));
-                true
-            },
-        );
     }
 }

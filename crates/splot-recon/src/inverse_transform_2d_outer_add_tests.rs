@@ -213,14 +213,16 @@ fn fused_and_deep_add_match_residual_path() {
                     bit_depth: bd,
                     qm: None,
                 };
+                let wraps_past_24_bits = [(1 << 22) + 1, i32::MAX, i32::MIN];
                 for (mag, quiet) in [3, 900, 8191, 32_767, 32_768, 131_071]
                     .into_iter()
+                    .chain(wraps_past_24_bits)
                     .flat_map(|m| [(m, 0), (m, 2 * w)])
                 {
                     let quant: Vec<i32> = (0..w * h.min(3))
                         .map(|at| {
                             let m = if at < quiet { 3 } else { mag };
-                            if at % 3 == 2 { -m } else { m }
+                            if at % 3 == 2 { m.wrapping_neg() } else { m }
                         })
                         .collect();
                     run_case(&p, &dq, &quant, &pred, stride, true, table, "deep");

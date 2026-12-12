@@ -517,21 +517,14 @@ fearless_simd::kernel!(
     #[inline]
     fn full_line_avx2(token: Avx2, window: &[u8], pair01: i16, pair23: i16, out: &mut [u8]) {
         use core::arch::x86_64::{
-            __m256i, _mm256_adds_epi16, _mm256_maddubs_epi16, _mm256_mulhrs_epi16,
-            _mm256_packus_epi16, _mm256_set1_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+            __m128i, __m256i, _mm256_adds_epi16, _mm256_castsi256_si128, _mm256_extracti128_si256,
+            _mm256_maddubs_epi16, _mm256_mulhrs_epi16, _mm256_packus_epi16, _mm256_set_m128i,
+            _mm256_set1_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
         };
         let taps01 = _mm256_set1_epi16(pair01);
         let taps23 = _mm256_set1_epi16(pair23);
         let round = _mm256_set1_epi16(256);
-        let chunk = |at: usize| -> [u8; 32] {
-            macro_rules! load {
-                ($tap:expr) => {{
-                    let lanes: __m256i =
-                        u8x32::from_slice(token, &window[at + $tap..at + $tap + 32]).into();
-                    lanes
-                }};
-            }
-            let (x0, x1, x2, x3) = (load!(0), load!(1), load!(2), load!(3));
+        let filter = |[x0, x1, x2, x3]: [__m256i; 4]| -> u8x32<fearless_simd::Avx2> {
             let low = _mm256_adds_epi16(
                 _mm256_maddubs_epi16(_mm256_unpacklo_epi8(x0, x1), taps01),
                 _mm256_maddubs_epi16(_mm256_unpacklo_epi8(x2, x3), taps23),
@@ -547,9 +540,35 @@ fearless_simd::kernel!(
                     _mm256_mulhrs_epi16(high, round),
                 ),
             )
-            .into()
         };
-        store_chunks::<u8, 32>(out, chunk);
+        let len = out.len();
+        if len < 32 {
+            let tail = len - 16;
+            let (first, second) = (&window[..19], &window[tail..tail + 19]);
+            let half = |lanes: &[u8], tap: usize| -> __m128i {
+                u8x16::from_slice(token, &lanes[tap..tap + 16]).into()
+            };
+            let packed: __m256i = filter(
+                [0, 1, 2, 3].map(|tap| _mm256_set_m128i(half(second, tap), half(first, tap))),
+            )
+            .into();
+            let head = u8x16::simd_from(token, _mm256_castsi256_si128(packed));
+            let last = u8x16::simd_from(token, _mm256_extracti128_si256::<1>(packed));
+            if let Some(lanes) = out.first_chunk_mut::<16>() {
+                *lanes = head.into();
+            }
+            if let Some(lanes) = out.last_chunk_mut::<16>() {
+                *lanes = last.into();
+            }
+            return;
+        }
+        store_chunks::<u8, 32>(out, |at| {
+            filter(
+                [0, 1, 2, 3]
+                    .map(|tap| u8x32::from_slice(token, &window[at + tap..at + tap + 32]).into()),
+            )
+            .into()
+        });
     }
 );
 
@@ -558,31 +577,50 @@ fearless_simd::kernel!(
     #[inline]
     fn short_line_avx2(token: Avx2, window: &[u8], pair01: i16, pair23: i16, out: &mut [u8]) {
         use core::arch::x86_64::{
-            __m128i, _mm_adds_epi16, _mm_maddubs_epi16, _mm_mulhrs_epi16, _mm_packus_epi16,
-            _mm_set1_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+            __m128i, _mm_adds_epi16, _mm_cvtsi128_si64, _mm_extract_epi64, _mm_maddubs_epi16,
+            _mm_mulhrs_epi16, _mm_packus_epi16, _mm_set1_epi16, _mm_unpackhi_epi8,
+            _mm_unpacklo_epi8, _mm_unpacklo_epi64,
         };
-        macro_rules! load {
-            ($tap:expr) => {{
-                let lanes: __m128i = u8x16::from_slice(token, &window[$tap..$tap + 16]).into();
-                lanes
-            }};
-        }
         let (taps01, taps23) = (_mm_set1_epi16(pair01), _mm_set1_epi16(pair23));
-        let (x0, x1, x2, x3) = (load!(0), load!(1), load!(2), load!(3));
-        let low = _mm_adds_epi16(
-            _mm_maddubs_epi16(_mm_unpacklo_epi8(x0, x1), taps01),
-            _mm_maddubs_epi16(_mm_unpacklo_epi8(x2, x3), taps23),
-        );
-        let high = _mm_adds_epi16(
-            _mm_maddubs_epi16(_mm_unpackhi_epi8(x0, x1), taps01),
-            _mm_maddubs_epi16(_mm_unpackhi_epi8(x2, x3), taps23),
-        );
         let round = _mm_set1_epi16(256);
-        let packed = u8x16::simd_from(
-            token,
-            _mm_packus_epi16(_mm_mulhrs_epi16(low, round), _mm_mulhrs_epi16(high, round)),
-        );
-        let bytes: [u8; 16] = packed.into();
+        let filter = |[x0, x1, x2, x3]: [__m128i; 4]| -> __m128i {
+            let low = _mm_adds_epi16(
+                _mm_maddubs_epi16(_mm_unpacklo_epi8(x0, x1), taps01),
+                _mm_maddubs_epi16(_mm_unpacklo_epi8(x2, x3), taps23),
+            );
+            let high = _mm_adds_epi16(
+                _mm_maddubs_epi16(_mm_unpackhi_epi8(x0, x1), taps01),
+                _mm_maddubs_epi16(_mm_unpackhi_epi8(x2, x3), taps23),
+            );
+            _mm_packus_epi16(_mm_mulhrs_epi16(low, round), _mm_mulhrs_epi16(high, round))
+        };
+        let half = |lanes: &[u8], tap: usize| -> __m128i {
+            u8x16::from_slice(token, &lanes[tap..tap + 16]).into()
+        };
+        let first = &window[..19];
+        let whole = || -> [u8; 16] {
+            u8x16::simd_from(token, filter([0, 1, 2, 3].map(|tap| half(first, tap)))).into()
+        };
+        if let Some(lanes) = out.first_chunk_mut::<16>() {
+            *lanes = whole();
+            return;
+        }
+        let len = out.len();
+        if len > 8 {
+            let tail = len - 8;
+            let second = &window[tail..tail + 19];
+            let packed = filter(
+                [0, 1, 2, 3].map(|tap| _mm_unpacklo_epi64(half(first, tap), half(second, tap))),
+            );
+            if let Some(lanes) = out.first_chunk_mut::<8>() {
+                *lanes = _mm_cvtsi128_si64(packed).to_le_bytes();
+            }
+            if let Some(lanes) = out.last_chunk_mut::<8>() {
+                *lanes = _mm_extract_epi64::<1>(packed).to_le_bytes();
+            }
+            return;
+        }
+        let bytes = whole();
         store_chunks::<u8, 16>(out, |_| bytes);
     }
 );

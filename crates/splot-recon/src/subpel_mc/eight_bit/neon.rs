@@ -254,13 +254,16 @@ impl<P: Pred> ByteOut for Average<'_, P, u8> {
 macro_rules! strip_shapes {
     ($key:expr, $f:ident::<$o:ident> $args:tt) => {
         strip_shapes!(@ $key, $f $o $args, [
-            0 0 0 8, 1 0 1 8, 2 0 2 8, 3 0 3 8, 4 0 4 8, 5 2 0 8, 6 2 1 8, 7 2 2 8, 8 2 3 8,
-            9 2 4 8, 10 4 0 8, 11 4 1 8, 12 4 2 8, 13 4 3 8, 14 4 4 8, 15 0 0 16, 16 0 1 16,
-            17 0 2 16, 18 0 3 16, 19 0 4 16, 20 2 0 16, 25 4 0 16
+            0 0 8, 1 1 8, 2 2 8, 3 3 8, 4 4 8, 15 0 16, 16 1 16, 17 2 16, 18 3 16, 19 4 16
+        ], [
+            5 2 0 8, 6 2 1 8, 7 2 2 8, 8 2 3 8, 9 2 4 8, 10 4 0 8, 11 4 1 8, 12 4 2 8, 13 4 3 8,
+            14 4 4 8, 20 2 0 16, 25 4 0 16
         ])
     };
-    (@ $key:expr, $f:ident $o:ident $args:tt, [$($k:literal $hh:literal $vv:literal $n:literal),*]) => {
+    (@ $key:expr, $f:ident $o:ident $args:tt, [$($k0:literal $v0:literal $n0:literal),*],
+        [$($k:literal $hh:literal $vv:literal $n:literal),*]) => {
         match $key {
+            $($k0 => super::mla::$f::<0, $v0, $n0, $o> $args,)*
             $($k => $f::<$hh, $vv, $n, $o> $args,)*
             _ => {}
         }
@@ -269,11 +272,12 @@ macro_rules! strip_shapes {
 
 macro_rules! pair_shapes {
     ($key:expr, $f:ident::<$o:ident> $args:tt) => {
-        pair_shapes!(@ $key, $f $o $args,
-            [0 0 0, 1 0 1, 2 0 2, 3 0 3, 4 0 4, 5 2 0, 6 2 1, 7 2 2, 8 2 3, 9 2 4])
+        pair_shapes!(@ $key, $f $o $args, [0 0, 1 1, 2 2, 3 3, 4 4], [5 2 0, 6 2 1, 7 2 2, 8 2 3, 9 2 4])
     };
-    (@ $key:expr, $f:ident $o:ident $args:tt, [$($k:literal $hh:literal $vv:literal),*]) => {
+    (@ $key:expr, $f:ident $o:ident $args:tt, [$($k0:literal $v0:literal),*],
+        [$($k:literal $hh:literal $vv:literal),*]) => {
         match $key {
+            $($k0 => super::mla::$f::<0, $v0, $o> $args,)*
             $($k => $f::<$hh, $vv, $o> $args,)*
             _ => {}
         }
@@ -283,17 +287,19 @@ macro_rules! pair_shapes {
 macro_rules! cells {
     ($h:expr, $v:expr, $c:expr, $args:tt) => {
         if W == 4 {
-            cells!(@ 3 * $h + $v, $c, $args, [0 0 0, 1 0 1, 2 0 2, 3 1 0, 4 1 1, 5 1 2, 6 2 0, 7 2 1, 8 2 2])
+            cells!(@ 3 * $h + $v, $c, $args, [0 0, 1 1, 2 2], [3 1 0, 4 1 1, 5 1 2, 6 2 0, 7 2 1, 8 2 2])
         } else {
-            cells!(@ 5 * $h + $v, $c, $args, [
-                0 0 0, 1 0 1, 2 0 2, 3 0 3, 4 0 4, 5 1 0, 6 1 1, 7 1 2, 8 1 3, 9 1 4, 10 2 0,
-                11 2 1, 12 2 2, 13 2 3, 14 2 4, 15 3 0, 16 3 1, 17 3 2, 18 3 3, 19 3 4, 20 4 0,
-                21 4 1, 22 4 2, 23 4 3, 24 4 4
+            cells!(@ 5 * $h + $v, $c, $args, [0 0, 1 1, 2 2, 3 3, 4 4], [
+                5 1 0, 6 1 1, 7 1 2, 8 1 3, 9 1 4, 10 2 0, 11 2 1, 12 2 2, 13 2 3, 14 2 4, 15 3 0,
+                16 3 1, 17 3 2, 18 3 3, 19 3 4, 20 4 0, 21 4 1, 22 4 2, 23 4 3, 24 4 4
             ])
         }
     };
-    (@ $key:expr, $c:expr, $args:tt, [$($k:literal $hh:literal $vv:literal),*]) => {
+    (@ $key:expr, $c:expr, $args:tt, [$($k0:literal $v0:literal),*],
+        [$($k:literal $hh:literal $vv:literal),*]) => {
         match ($key, $c) {
+            $(($k0, false) => super::mla::cell_groups::<W, 0, $v0, false> $args,)*
+            $(($k0, true) => super::mla::cell_groups::<W, 0, $v0, true> $args,)*
             $(($k, false) => cell_groups::<W, $hh, $vv, false> $args,)*
             $(($k, true) => cell_groups::<W, $hh, $vv, true> $args,)*
             _ => [vdupq_n_s16(0); W],
@@ -555,30 +561,26 @@ fearless_simd::kernel!(
     }
 );
 
-pub(in crate::subpel_mc) mod dot;
+pub(crate) mod dot;
 mod kernels;
 
 mod mla {
     use super::*;
-    use super::{mla_line as hline, pair_sums as hpair, row_sums_of as hrow, weights as taps};
+    use super::{mla_line as hline, mla_row as hrow, pair_sums as hpair, weights as taps};
 
     super::kernels::kernels!("neon");
 }
 
 mod usdot {
     use super::*;
-    use super::{
-        dot_pair_sums as hpair, dot_taps as taps, usdot_line as hline, usdot_row_sums as hrow,
-    };
+    use super::{dot_pair_sums as hpair, dot_taps as taps, usdot_line as hline, usdot_row as hrow};
 
     super::kernels::kernels!("neon,dotprod,i8mm");
 }
 
 mod sdot {
     use super::*;
-    use super::{
-        dot_line as hline, dot_pair_sums as hpair, dot_row_sums as hrow, dot_taps as taps,
-    };
+    use super::{dot_line as hline, dot_pair_sums as hpair, dot_row as hrow, dot_taps as taps};
 
     super::kernels::kernels!("neon,dotprod");
 }
@@ -625,8 +627,8 @@ fn dot_windows<const K: usize>() -> uint8x16_t {
 
 #[inline]
 #[target_feature(enable = "neon,dotprod")]
-fn dot_row_sums<const P: usize>(bytes: uint8x16_t, taps: int8x16_t) -> int16x8_t {
-    dot_line::<P, 8>(bytes, bytes, taps, 0)[0]
+fn dot_row<const P: usize>(bytes: uint8x16_t, taps: int8x16_t) -> int16x8_t {
+    vshrq_n_s16::<2>(dot_line::<P, 8>(bytes, bytes, taps, 2)[0])
 }
 
 #[inline]
@@ -691,8 +693,8 @@ fn dot_pair_sums(a: uint8x8_t, b: uint8x8_t, taps: int8x16_t, bias: i32) -> int1
 
 #[inline]
 #[target_feature(enable = "neon,i8mm")]
-fn usdot_row_sums<const P: usize>(bytes: uint8x16_t, taps: int8x16_t) -> int16x8_t {
-    usdot_line::<P, 8>(bytes, bytes, taps, 0)[0]
+fn usdot_row<const P: usize>(bytes: uint8x16_t, taps: int8x16_t) -> int16x8_t {
+    vshrq_n_s16::<2>(usdot_line::<P, 8>(bytes, bytes, taps, 2)[0])
 }
 
 #[inline]
@@ -703,7 +705,8 @@ fn usdot_line<const P: usize, const N: usize>(
     taps: int8x16_t,
     bias: i32,
 ) -> [int16x8_t; 2] {
-    let bias = vdupq_n_s32(bias);
+    // The packing drops the high half, which keeps the bias out of `movi` range and in a register.
+    let bias = vdupq_n_s32(bias | 1 << 16);
     let windows = [dot_windows::<0>(), dot_windows::<1>(), dot_windows::<2>()];
     let a = windows.map(|window| vqtbl1q_u8(a, window));
     let sum = |first: uint8x16_t, second: uint8x16_t| {
@@ -997,6 +1000,12 @@ pub(in crate::subpel_mc) fn sums32<const P: usize>(
         vmull_high_laneq_s16::<0>(x, weights),
     );
     neon_tap_sums!(P, first, tap, weights, mac)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn mla_row<const P: usize>(bytes: uint8x16_t, weights: int16x8_t) -> int16x8_t {
+    vrshrq_n_s16::<2>(row_sums_of::<P>(bytes, weights))
 }
 
 #[inline]
