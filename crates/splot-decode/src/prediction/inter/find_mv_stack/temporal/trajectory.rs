@@ -8,7 +8,7 @@ use super::{MotionVector, REFMVS_LIMIT, project_no_constraint};
 use super::{allocate_temporal_grid, temporal_grid_index};
 
 type Position = (usize, usize);
-type PhasePositions = [PackedPosition; 3];
+type PhasePositions = [u32; 3];
 
 const MAX_TRAJECTORY_REFERENCES: usize = 7;
 
@@ -48,31 +48,6 @@ impl PackedTrajectoryMv {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct PackedPosition {
-    y: u16,
-    x: u16,
-}
-
-impl PackedPosition {
-    const INVALID: Self = Self {
-        y: u16::MAX,
-        x: u16::MAX,
-    };
-
-    fn new(position: Position) -> Option<Self> {
-        Some(Self {
-            y: u16::try_from(position.0).ok()?,
-            x: u16::try_from(position.1).ok()?,
-        })
-    }
-
-    #[cfg(test)]
-    fn unpack(self) -> Option<Position> {
-        (self != Self::INVALID).then_some((self.y as usize, self.x as usize))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C, align(16))]
 pub(super) struct TrajectoryPositions {
     phases: PhasePositions,
@@ -82,16 +57,17 @@ pub(super) struct TrajectoryPositions {
 
 impl TrajectoryPositions {
     #[cfg(test)]
-    pub(super) fn phase_positions(self, epoch: u8) -> [Option<Position>; 3] {
+    pub(super) fn phase_positions(self, epoch: u8, width: usize) -> [Option<Position>; 3] {
         core::array::from_fn(|i| {
-            (self.epoch == epoch && self.mask & (1 << i) != 0)
-                .then(|| self.phases[i].unpack())
-                .flatten()
+            (self.epoch == epoch && self.mask & (1 << i) != 0).then(|| {
+                let index = self.phases[i] as usize;
+                (index / width, index % width)
+            })
         })
     }
 
     const EMPTY: Self = Self {
-        phases: [PackedPosition::INVALID; 3],
+        phases: [0; 3],
         mask: 0,
         epoch: 0,
     };
@@ -690,10 +666,7 @@ impl TrajectoryBand<'_> {
             .and_then(PackedTrajectoryMv::unpack)
     }
 
-    fn set_position_slot(&mut self, slot: usize, phase: usize, position: Position) {
-        let Some(position) = PackedPosition::new(position) else {
-            return;
-        };
+    fn set_position_slot(&mut self, slot: usize, phase: usize, index: u32) {
         let epoch = self.epoch;
         if let Some(cell) = self.positions.get_mut(slot) {
             if cell.epoch != epoch {
@@ -701,7 +674,7 @@ impl TrajectoryBand<'_> {
                 cell.mask = 0;
             }
             if let Some(slot) = cell.phases.get_mut(phase) {
-                *slot = position;
+                *slot = index;
                 cell.mask |= 1 << phase;
             }
         }
@@ -709,12 +682,12 @@ impl TrajectoryBand<'_> {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn set_position(&mut self, reference: usize, at: Position, phase: usize, position: Position) {
+    fn set_position(&mut self, reference: usize, at: Position, phase: usize, index: u32) {
         if let Some(slot) = self
             .band_index(at.0, at.1)
             .and_then(|index| self.position_slot(reference, index))
         {
-            self.set_position_slot(slot, phase, position);
+            self.set_position_slot(slot, phase, index);
         }
     }
 
@@ -829,35 +802,40 @@ impl TrajectoryBand<'_> {
         while mask != 0 {
             let phase = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let Some(&packed) = self.positions[slot].phases.get(phase) else {
+            let Some(&index) = self.positions[slot].phases.get(phase) else {
                 break;
             };
-            let trajectory = (packed.y as usize, packed.x as usize);
-            let Some(traj_index) = self.band_index(trajectory.0, trajectory.1) else {
-                continue;
-            };
+            let traj_index = index as usize;
             if self.trajectory_mv(to, traj_index).is_some() {
-                continue;
-            }
-            let bounds = self.position_bounds(trajectory);
-            if column.is_some_and(|x8| x8 < bounds.2 || x8 >= bounds.3) {
                 continue;
             }
             let Some(from_mv) = self.trajectory_mv(from, traj_index) else {
                 continue;
             };
-            let to_mv = self.set_field_at(to, traj_index, add_mv(from_mv, delta));
-            if to_mv.row.unsigned_abs().max(to_mv.col.unsigned_abs()) < 64 {
+            let to_mv = add_mv(from_mv, delta);
+            let stationary = to_mv.row.unsigned_abs().max(to_mv.col.unsigned_abs()) < 64;
+            let (base, width) = (self.row_base, self.width8);
+            let position = || (base + traj_index / width, traj_index % width);
+            if let Some(x8) = column {
+                let bounds = self.position_bounds(position());
+                if x8 < bounds.2 || x8 >= bounds.3 {
+                    continue;
+                }
+            }
+            let to_mv = self.set_field_at(to, traj_index, to_mv);
+            if stationary {
                 if let Some(slot) = self.position_slot(to, traj_index) {
-                    self.set_position_slot(slot, phase, trajectory);
+                    self.set_position_slot(slot, phase, index);
                 }
                 continue;
             }
+            let trajectory = position();
+            let bounds = self.position_bounds(trajectory);
             if let Some(position) = self
                 .sampled_position(trajectory.0, trajectory.1, to_mv)
                 .filter(|&position| Self::position_allowed(position, bounds))
             {
-                self.set_position(to, position, phase, trajectory);
+                self.set_position(to, position, phase, index);
             }
         }
     }
@@ -929,7 +907,10 @@ impl TrajectoryBand<'_> {
             return;
         }
         let phase = self.phase(position.1);
-        self.set_position_slot(source_slot, phase, position);
+        let Ok(cell) = u32::try_from(index) else {
+            return;
+        };
+        self.set_position_slot(source_slot, phase, cell);
         self.set_field_at(
             source,
             index,
@@ -943,7 +924,7 @@ impl TrajectoryBand<'_> {
         };
         self.set_field_at(end, index, end_mv());
         if let Some(end_slot) = end_slot {
-            self.set_position_slot(end_slot, phase, position);
+            self.set_position_slot(end_slot, phase, cell);
         }
     }
 }
@@ -980,11 +961,15 @@ mod tests {
     fn trajectory_storage_stays_compact() {
         assert_eq!(std::mem::size_of::<MotionVector>(), 8);
         assert_eq!(std::mem::size_of::<PackedTrajectoryMv>(), 4);
-        assert_eq!(std::mem::size_of::<PackedPosition>(), 4);
         assert_eq!(std::mem::size_of::<PhasePositions>(), 12);
         assert_eq!(std::mem::size_of::<TrajectoryPositions>(), 16);
         assert_eq!(
-            PackedPosition::new((8191, 8191)).and_then(PackedPosition::unpack),
+            TrajectoryPositions {
+                phases: [8192 * 8192 - 1, 0, 0],
+                mask: 1,
+                epoch: 1
+            }
+            .phase_positions(1, 8192)[0],
             Some((8191, 8191))
         );
     }
@@ -1126,7 +1111,7 @@ mod tests {
             let mut band = grids.next_band(scratch).unwrap();
             assert_eq!(band.positions_at(0, (0, 0)), None, "round {round}");
             if round == 0 {
-                band.set_position(0, (0, 0), 1, (0, 0));
+                band.set_position(0, (0, 0), 1, 0);
                 let mask = band.positions_at(0, (0, 0)).map(|slots| slots.mask);
                 assert_eq!(mask, Some(0b10));
             }
@@ -1139,11 +1124,7 @@ mod tests {
         let source_index = temporal_grid_index(state.width8, state.height8, 1, 2).unwrap();
         state.whole_band().unwrap();
         state.scratch.positions[source_index] = TrajectoryPositions {
-            phases: [
-                PackedPosition::new((1, 1)).unwrap(),
-                PackedPosition::INVALID,
-                PackedPosition::new((1, 3)).unwrap(),
-            ],
+            phases: [source_index as u32 - 1, 0, source_index as u32 + 1],
             mask: 0b101,
             epoch: state.scratch.epoch,
         };

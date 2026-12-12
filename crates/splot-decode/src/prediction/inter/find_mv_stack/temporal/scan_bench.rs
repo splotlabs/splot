@@ -147,7 +147,7 @@ fn project_field(source: &TemporalMotionField, prepared: &TemporalProjectionSour
                                 (mv.is_some() && j == phase).then_some((y, x))
                             });
                             assert_eq!(
-                                slot.phase_positions(history.scratch.epoch),
+                                slot.phase_positions(history.scratch.epoch, WIDTH),
                                 positions,
                                 "{label} phase ({reference},{y},{x})"
                             );
