@@ -325,7 +325,7 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
     for &(name, bytes) in FIXTURES {
         let units = extract_units(bytes);
         let expected = collect_context_outputs(&auto_ctx, bytes);
-        for &threads in &[1usize, 3, 8] {
+        let check = |threads: usize| {
             let delay = threads.min(4);
             let mut thread_expected: Option<ContextOutputs> = None;
             for &(policy, expected_backend) in &policies {
@@ -405,7 +405,12 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
                     );
                 }
             }
-        }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| check(1));
+            scope.spawn(|| check(3));
+            check(8);
+        });
     }
 }
 
