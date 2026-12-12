@@ -153,6 +153,30 @@ fn residual_blocks_clipped_by_the_frame_edge_add_column_aligned() {
 }
 
 #[test]
+fn invalid_chroma_origin_returns_an_error_without_retargeting() {
+    let fi = info(BitDepth::Eight, PixelFormat::Yuv420, 16, 16);
+    let kernels = crate::KernelSelection::default();
+    let original = rc(0, 0, 4, 4);
+    let mut owned = OwnedFrameRect::<u8>::new(fi, kernels, original, 7).unwrap();
+    for rect in [rc(20, 0, 4, 4), rc(0, 20, 4, 4)] {
+        for error in [
+            owned.retarget(rect),
+            owned.reshape(fi, kernels, rect),
+            CurrentFrameRect::<u8>::from_bands(fi, kernels, rect, [None, None, None]).map(drop),
+        ] {
+            assert!(matches!(
+                error,
+                Err(ReconError::WorkspaceRectOutOfBounds {
+                    plane: PlaneId::Y,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(owned.luma_rect(), original);
+    }
+}
+
+#[test]
 fn surfaces_frame_rect_and_owned_rect_support_writes_and_residuals() {
     let backend = crate::test_backend();
     let fi = info(BitDepth::Eight, PixelFormat::Yuv420, 16, 16);

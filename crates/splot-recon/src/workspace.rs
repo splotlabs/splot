@@ -155,7 +155,7 @@ pub(crate) struct CurrentFramePlaneRect<'a, T: ReconSample> {
 impl<T: ReconSample> CurrentFramePlaneRect<'_, T> {
     fn rect_rows(&self, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> {
         ensure_rect_in_storage(self.plane, self.storage_size, rect)?;
-        ensure_surface_rect(self.plane, self.rect, rect)?;
+        ensure_surface_rect(self.rect, rect)?;
         let local = PlaneRect::new(
             rect.x(),
             rect.y() - self.rect.y(),
@@ -197,7 +197,7 @@ fn contiguous_span<T>(
     Ok((target, stride))
 }
 
-fn ensure_surface_rect(_plane: PlaneId, band: PlaneRect, rect: PlaneRect) -> Result<()> {
+fn ensure_surface_rect(band: PlaneRect, rect: PlaneRect) -> Result<()> {
     if rect_is_within(rect, band) {
         Ok(())
     } else {
@@ -338,7 +338,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
             }
             Self::Rect(surface) => {
                 let target = surface.plane_mut(plane)?;
-                ensure_surface_rect(target.plane, target.rect, rect)?;
+                ensure_surface_rect(target.rect, rect)?;
                 (
                     &mut target.samples[..],
                     target.stride,
@@ -348,7 +348,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
             }
             Self::OwnedRect(surface) => {
                 let (region, samples) = surface.plane_region_mut(plane)?;
-                ensure_surface_rect(region.plane, region.rect, rect)?;
+                ensure_surface_rect(region.rect, rect)?;
                 (
                     samples,
                     region.rect.width(),
@@ -473,7 +473,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         let [u, v] = [surface.u.as_mut()?, surface.v.as_mut()?]
             .map(|target| (&mut target.samples[..], target.stride, 0, target.rect));
         let span = |(samples, stride, x0, band): (_, _, usize, PlaneRect)| {
-            ensure_surface_rect(PlaneId::U, band, rect).ok()?;
+            ensure_surface_rect(band, rect).ok()?;
             contiguous_span(samples, stride, rect.x() - x0, rect.y() - band.y(), rect).ok()
         };
         Some([span(u)?, span(v)?])
@@ -507,7 +507,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         self.write_rect_with(
             backend,
             plane,
-            checked_sample_block_rect(plane, x, y, size, samples.len())?,
+            checked_sample_block_rect(x, y, size, samples.len())?,
             samples,
             size.width(),
         )
@@ -525,7 +525,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         size: IntraRectBlockSize,
         residual: &[i32],
     ) -> Result<()> {
-        let rect = checked_sample_block_rect(plane, x, y, size, residual.len())?;
+        let rect = checked_sample_block_rect(x, y, size, residual.len())?;
         let source_stride = size.width();
         let mut target = self.residual_rect_target(plane, rect)?;
         target.add_rows(backend, residual, source_stride, 0, 0);
@@ -647,14 +647,17 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 }
 
-pub(crate) fn subsampled_rect(
+pub(crate) fn chroma_region(
+    info: DecodedFrameInfo,
     rect: PlaneRect,
-    shift_x: u8,
-    shift_y: u8,
-    storage: PlaneSize,
-) -> Result<PlaneRect> {
-    let scale_x = 1usize << shift_x;
-    let scale_y = 1usize << shift_y;
+) -> Result<Option<(PlaneSize, PlaneRect)>> {
+    let format = info.pixel_format();
+    let luma = info.storage_luma_size();
+    let Some(storage) = format.chroma_size(luma)? else {
+        return Ok(None);
+    };
+    let scale_x = 1usize << format.subsampling_x();
+    let scale_y = 1usize << format.subsampling_y();
     let right = rect
         .x()
         .checked_add(rect.width())
@@ -669,12 +672,20 @@ pub(crate) fn subsampled_rect(
         })?;
     let x = rect.x() / scale_x;
     let y = rect.y() / scale_y;
-    PlaneRect::new(
+    if x > storage.width() || y > storage.height() {
+        return Err(ReconError::WorkspaceRectOutOfBounds {
+            plane: PlaneId::Y,
+            storage: luma.into(),
+            rect: rect.into(),
+        });
+    }
+    let chroma = PlaneRect::new(
         x,
         y,
         right.div_ceil(scale_x).min(storage.width()) - x,
         bottom.div_ceil(scale_y).min(storage.height()) - y,
-    )
+    )?;
+    Ok(Some((storage, chroma)))
 }
 
 const MAX_INTRA_PREDICTION_SAMPLES: usize = 64 * 64;
@@ -910,7 +921,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         self.write_rect_with(
             backend,
             plane,
-            checked_sample_block_rect(plane, x, y, size, samples.len())?,
+            checked_sample_block_rect(x, y, size, samples.len())?,
             samples,
             size.width(),
         )
@@ -1413,7 +1424,6 @@ fn chroma_plane_geometry(
 }
 
 fn checked_sample_block_rect(
-    _plane: PlaneId,
     x: usize,
     y: usize,
     size: IntraRectBlockSize,
@@ -1425,7 +1435,7 @@ fn checked_sample_block_rect(
             actual,
         });
     }
-    PlaneRect::new(x, y, size.width(), size.height())
+    block_rect(x, y, size)
 }
 
 fn block_rect(x: usize, y: usize, size: IntraRectBlockSize) -> Result<PlaneRect> {

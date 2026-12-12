@@ -5,8 +5,8 @@
 
 use super::{
     CurrentFramePlane, CurrentFramePlaneRect, CurrentFrameRect, CurrentFrameWorkspace,
-    IntraPredictionScratch, block_rect, chroma_plane_geometry, ensure_rect_in_storage,
-    subsampled_rect,
+    IntraPredictionScratch, block_rect, chroma_plane_geometry, chroma_region,
+    ensure_rect_in_storage,
 };
 use crate::{
     BitDepth, DecodedFrameInfo, IntraRectBlockSize, PlaneId, PlaneMut, PlaneRect, PlaneSize,
@@ -166,19 +166,7 @@ impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
         [y, u, v]: [Option<(&'storage mut [T], usize)>; 3],
     ) -> Result<Self> {
         let luma = info.storage_luma_size();
-        let chroma = chroma_plane_geometry(info.pixel_format(), luma, info.visible_luma_rect())?
-            .map(|(size, _)| size);
-        let chroma_rect = chroma
-            .map(|size| {
-                let format = info.pixel_format();
-                subsampled_rect(
-                    luma_rect,
-                    format.subsampling_x(),
-                    format.subsampling_y(),
-                    size,
-                )
-            })
-            .transpose()?;
+        let chroma = chroma_region(info, luma_rect)?;
         let band =
             |plane, storage_size: PlaneSize, rect: PlaneRect, band: (&'storage mut [T], _)| {
                 let (samples, stride) = band;
@@ -209,7 +197,7 @@ impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
             luma_rect,
             y.ok_or_else(|| missing(PlaneId::Y))?,
         )?;
-        let (u, v) = match (chroma.zip(chroma_rect), u, v) {
+        let (u, v) = match (chroma, u, v) {
             (None, None, None) => (None, None),
             (Some((size, rect)), Some(u), Some(v)) => (
                 Some(band(PlaneId::U, size, rect, u)?),
