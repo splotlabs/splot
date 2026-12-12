@@ -103,15 +103,17 @@ jobs:
           persist-credentials: false
       - *rust
       - *cargo-cache
-      # The C example and doctests reuse the test build.
+      # Keep optimizations, overflow checks and debug assertions. Skip debug
+      # information for the codec in CI test binaries only.
       - &test-profile
-        name: Configure the decoder test build
+        name: Configure the test build
         run: |
           cat >> "$HOME/.cargo/config.toml" <<'EOF'
-          profile.dev.package.splot-core.opt-level = 0
-          profile.dev.package.splot-parallel.opt-level = 0
-          profile.dev.package.splot-recon.opt-level = 0
-          profile.dev.package.splot-decode.opt-level = 0
+          profile.dev.package.splot-core.debug = 0
+          profile.dev.package.splot-parallel.debug = 0
+          profile.dev.package.splot-recon.debug = 0
+          profile.dev.package.splot-decode.debug = 0
+          profile.dev.package.splot-encode.debug = 0
           EOF
       - run: cargo xtask ci --only tests --exclude-tests splot-encode --exclude-tests splot-cli
 
@@ -162,7 +164,12 @@ jobs:
 
       - *test-profile
       - name: Test
-        run: cargo test --locked -p splot-core -p splot-recon -p splot-decode --lib --test simd_backend_parity
+        run: >-
+          cargo test --locked -p splot-core -p splot-recon -p splot-decode --lib --test simd_backend_parity
+          --config 'profile.dev.package.splot-core.opt-level=0'
+          --config 'profile.dev.package.splot-parallel.opt-level=0'
+          --config 'profile.dev.package.splot-recon.opt-level=0'
+          --config 'profile.dev.package.splot-decode.opt-level=0'
 
       # Checkout gives the sources new mtimes, so workspace crates compile again. Keep third-party artifacts only.
       - name: Remove workspace artifacts before the cache save
@@ -188,6 +195,7 @@ jobs:
       - *checkout
       - *rust
       - *cargo-cache
+      - *test-profile
       - run: cargo test -p splot-cli --all-targets --locked
 
   build-encoder-tests:
@@ -200,6 +208,7 @@ jobs:
       - *checkout
       - *rust
 
+      - *test-profile
       - name: Build encoder tests
         env:
           PROFILE: ${{ matrix.profile }}
@@ -229,7 +238,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - *checkout
 
@@ -393,13 +402,14 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       groups: ${{ steps.list.outputs.groups }}
+      pairs: ${{ steps.list.outputs.pairs }}
     steps:
       - *checkout
       # One job per group of required features: it builds the splot crates once.
       - id: list
         name: Group the fuzz targets by required features
         run: |
-          groups=$(python3 -c '
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
           import json, sys, tomllib
           group_of = {("core",): "core,validate", ("validate",): "core,validate", ("recon",): "recon", ("decode",): "decode,encode", ("encode",): "decode,encode"}
           with open("fuzz/Cargo.toml", "rb") as f:
@@ -410,16 +420,15 @@ jobs:
               if key not in group_of:
                   sys.exit("fuzz target %s: no CI group for required-features %s" % (b["name"], list(key)))
               groups.setdefault(group_of[key], []).append(b["name"])
-          print(json.dumps([{"features": g, "targets": " ".join(t)} for g, t in groups.items()]))
-          ')
-          echo "groups=$groups" >> "$GITHUB_OUTPUT"
-          echo "Fuzz groups: $groups"
+          print("groups=" + json.dumps([{"features": g, "targets": " ".join(t)} for g, t in groups.items()]))
+          print("pairs=" + json.dumps([
+              {"features": g, "targets": " ".join(t[i:i+2])}
+              for g, t in groups.items() for i in range(0, len(t), 2)
+          ]))
+          PYTHON
 
-  fuzz:
-    name: fuzz (${{ matrix.features }})
+  fuzz-build:
     needs: fuzz-list
-    env:
-      CARGO_PROFILE_RELEASE_LTO: "off"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -444,29 +453,55 @@ jobs:
 
       # Force GNU: AddressSanitizer cannot link the static musl default.
       # RUSTFLAGS restores `.cargo/config.toml`'s x86-64-v3 baseline (which `cargo-fuzz` overrides).
-      # Build and run use the same flags and `RUSTFLAGS`, else `fuzz run` builds again.
       - name: Build the targets of this group
         env:
           FEATURES: ${{ matrix.features }}
           RUSTFLAGS: -C target-cpu=x86-64-v3
         run: cargo +nightly fuzz build --no-default-features --features "$FEATURES" --codegen-units 16 --disable-branch-folding=false --target x86_64-unknown-linux-gnu
 
-      # Every target runs, so that one crash does not hide another.
-      # Concurrent targets get 90 seconds to offset lower execution rates.
-      - name: Fuzz each target of this group (per-target smoke)
+      - name: Collect the instrumented binaries and seed corpora
         env:
-          FEATURES: ${{ matrix.features }}
           TARGETS: ${{ matrix.targets }}
-          RUSTFLAGS: -C target-cpu=x86-64-v3
         run: |
+          read -r -a targets <<< "$TARGETS"
+          tar -cf fuzz.tar -C fuzz/target/x86_64-unknown-linux-gnu/release "${targets[@]}" -C "$GITHUB_WORKSPACE/fuzz" "${targets[@]/#/corpus/}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.features }}
+          path: fuzz.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # Keep two targets per runner so each target gets the full smoke budget.
+  fuzz:
+    name: fuzz (${{ matrix.targets }})
+    needs: [fuzz-list, fuzz-build]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.fuzz-list.outputs.pairs) }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzz-${{ matrix.features }}
+
+      - name: Fuzz each target (per-target smoke)
+        env:
+          TARGETS: ${{ matrix.targets }}
+          ASAN_OPTIONS: detect_odr_violation=0
+        run: |
+          mkdir fuzz
+          tar -xf fuzz.tar -C fuzz
           read -r -a fuzz_targets <<< "$TARGETS"
           # shellcheck disable=SC2016
-          printf '%s\n' "${fuzz_targets[@]}" | xargs -r -n 1 -P "$(nproc)" bash -o pipefail -c '
+          printf '%s\n' "${fuzz_targets[@]}" | xargs -r -n 1 -P 2 bash -o pipefail -c '
             target=$1
             echo "=== fuzz $target ==="
-            if ! cargo +nightly fuzz run "$target" --no-default-features --features "$FEATURES" \
-              --codegen-units 16 --disable-branch-folding=false --target x86_64-unknown-linux-gnu -- \
-              -max_total_time=90 -timeout=10 -rss_limit_mb=2048 2>&1 |
+            mkdir -p "fuzz/artifacts/$target" || exit 1
+            if ! "fuzz/$target" "-artifact_prefix=$PWD/fuzz/artifacts/$target/" \
+              -max_total_time=90 -timeout=10 -rss_limit_mb=2048 "$PWD/fuzz/corpus/$target" 2>&1 |
               while IFS= read -r line || [[ -n "$line" ]]; do
                 printf "[%s] %s\n" "$target" "$line"
               done
@@ -480,7 +515,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-artifacts-${{ matrix.features }}
+          name: fuzz-artifacts-${{ strategy.job-index }}
           path: fuzz/artifacts/**
           if-no-files-found: ignore
 
@@ -626,10 +661,23 @@ jobs:
           path: ~/perf-bin/splot
           key: perf-splot-${{ steps.perf-base.outputs.sha }}
 
-      - name: Decode instruction counts, head against base
+      # Decode uses the first allowed CPU. The three encoder samples use the last three.
+      - name: Check decode and encode instruction counts
         run: |
           if [ "$GITHUB_EVENT_NAME" = push ]; then set -- --report-only; fi
-          cargo xtask perf --base HEAD^1 --base-bin ~/perf-bin/splot "$@"
+          cargo xtask perf --base HEAD^1 --base-bin ~/perf-bin/splot "$@" &
+          decode=$!
+          if (( $(nproc) < 4 )); then
+            wait "$decode"
+            cargo xtask encode-perf --runs 1 --parallel
+          else
+            cargo xtask encode-perf --runs 1 --parallel &
+            encode=$!
+            status=0
+            wait "$decode" || status=1
+            wait "$encode" || status=1
+            exit "$status"
+          fi
 
       - name: Keep the head binary as the next base
         if: github.event_name == 'push'
@@ -641,6 +689,3 @@ jobs:
         with:
           path: ~/perf-bin/splot
           key: perf-splot-${{ github.sha }}
-
-      - name: Encode instruction-count regression gate
-        run: cargo xtask encode-perf --runs 1 --parallel

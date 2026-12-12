@@ -294,7 +294,10 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
         bail!("encode-perf --bless requires DynamoRIO; set DYNAMORIO_HOME to a release");
     }
     let client = match &dynamorio {
-        Some((home, drrun)) => Some((drrun.clone(), perf::build_client(root, home)?)),
+        Some((home, drrun)) => Some((
+            drrun.clone(),
+            perf::build_client(root, home, &work.join("perf-client"))?,
+        )),
         None => None,
     };
     let mut regressions = Vec::new();
