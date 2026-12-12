@@ -241,19 +241,7 @@ fn user_qm_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 }
 
 fn encode_packets(cfg: &Config, frames: u32) -> Vec<Vec<u8>> {
-    let mut enc = Encoder::new(cfg.clone()).unwrap();
-    let mut out = Vec::new();
-    for i in 0..frames {
-        enc.send_frame(panning_frame(cfg, i)).unwrap();
-        while let Some(pkt) = enc.receive_packet().unwrap() {
-            out.push(pkt.data);
-        }
-    }
-    enc.flush().unwrap();
-    while let Some(pkt) = enc.receive_packet().unwrap() {
-        out.push(pkt.data);
-    }
-    out
+    crate::test_support::encode_units(cfg, (0..frames).map(|i| panning_frame(cfg, i)))
 }
 
 /// Multi-key-frame stream (`keyint = 2`, 4 frames): `reset_qm()` runs at each

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::FrameHash;
-use crate::test_support::avm_decode_with_args;
+use crate::test_support::{avm_decode_with_args, encode_base_layer};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::atlas_segment::{
@@ -47,103 +47,13 @@ fn panning_source(cfg: &Config, index: u32) -> SourceFrame {
     SourceFrame::new(cfg, u64::from(index), planes).unwrap()
 }
 
-struct Recording {
-    coder: IntraFrameCoder,
-    bit_depth: BitDepth,
-    recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>>,
-}
-
-impl FrameCoder for Recording {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            if plan.mlayer == EmbeddedLayerId::BASE {
-                let bytes = recon_bytes(frame, self.bit_depth);
-                self.recons
-                    .lock()
-                    .unwrap()
-                    .insert(plan.display_index, bytes);
-            }
-        }
-        Ok(coded)
-    }
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
-        self.coder.set_block_importance(importance);
-    }
-    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
-        self.coder.pool()
-    }
-    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
-        self.coder.set_open_loop_motion(motion);
-    }
-    fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
-        self.coder.start_sequence(first)
-    }
-    fn start_grain_wave(&mut self) {
-        self.coder.start_grain_wave();
-    }
-    fn prepare_frame_grain(&mut self, input: grain::GrainInput<'_>, plan: &GopFrame) -> Result<()> {
-        self.coder.prepare_frame_grain(input, plan)
-    }
-    fn prepare_sef_grain(
-        &mut self,
-        input: grain::GrainInput<'_>,
-        slot: u32,
-        leading: bool,
-    ) -> Result<()> {
-        self.coder.prepare_sef_grain(input, slot, leading)
-    }
-    fn set_decision_trace(&mut self, spec: Option<crate::trace::FrameSpec>) {
-        self.coder.set_decision_trace(spec);
-    }
-}
-
 fn encode_and_record(cfg: &Config, frames: u32) -> (Vec<Vec<u8>>, Vec<u8>) {
     let mut cfg = cfg.clone();
     if cfg.threads == ThreadCount::Auto {
         cfg.threads = ThreadCount::from(1);
     }
-    let recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>> = Arc::default();
-    let coder = Recording {
-        coder: IntraFrameCoder::new(&cfg).unwrap(),
-        bit_depth: cfg.bit_depth,
-        recons: Arc::clone(&recons),
-    };
-    let mut encoder = Encoder::with_coder(cfg.clone(), Box::new(coder)).unwrap();
-    let mut units = Vec::new();
-    for i in 0..frames {
-        encoder.send_frame(panning_source(&cfg, i)).unwrap();
-        while let Some(pkt) = encoder.receive_packet().unwrap() {
-            units.push(pkt.data);
-        }
-    }
-    encoder.flush().unwrap();
-    while let Some(pkt) = encoder.receive_packet().unwrap() {
-        units.push(pkt.data);
-    }
-    let recon: Vec<u8> = recons
-        .lock()
-        .unwrap()
-        .values()
-        .flat_map(|v| v.iter().copied())
-        .collect();
-    (units, recon)
+    let (units, recons) = encode_base_layer(&cfg, (0..frames).map(|i| panning_source(&cfg, i)));
+    (units, recons.concat())
 }
 
 fn decode_selected(

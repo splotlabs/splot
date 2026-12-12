@@ -4,7 +4,7 @@
 //! Film grain (§ 5.14, § 5.18.10, § 7.21.7) in key and inter frames.
 
 use super::*;
-use crate::encoder::Encoder;
+use crate::encoder::{Encoder, Packet};
 use splot_core::types::ObuType;
 use splot_decode::{DataProps, Decoder, DecoderSettings, Picture, PictureSamples, SendStatus};
 use splot_recon::apply_film_grain;
@@ -185,6 +185,69 @@ fn a_420_chroma_plane_without_points_gets_no_grain() {
     }
 }
 
+pub(super) fn encode_packets(
+    config: &Config,
+    frames: impl IntoIterator<Item = SourceFrame>,
+) -> Vec<Packet> {
+    let mut encoder = Encoder::new(config.clone()).unwrap();
+    for frame in frames {
+        encoder.send_frame(frame).unwrap();
+    }
+    encoder.flush().unwrap();
+    let mut packets = Vec::new();
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        packets.push(packet);
+    }
+    packets
+}
+
+pub(super) fn encode_units(
+    config: &Config,
+    frames: impl IntoIterator<Item = SourceFrame>,
+) -> Vec<Vec<u8>> {
+    encode_packets(config, frames)
+        .into_iter()
+        .map(|packet| packet.data)
+        .collect()
+}
+
+pub(super) fn decode_pictures(units: &[Vec<u8>], skip_grain: bool) -> Vec<Picture> {
+    let mut decoder =
+        Decoder::new(DecoderSettings::default().with_skip_film_grain(skip_grain)).unwrap();
+    let mut pictures = Vec::new();
+    for unit in units {
+        while decoder.send_data(unit, DataProps::default()).unwrap() == SendStatus::Full {
+            pictures.extend(core::iter::from_fn(|| decoder.get_picture().unwrap()));
+        }
+    }
+    decoder.drain();
+    pictures.extend(core::iter::from_fn(|| decoder.get_picture().unwrap()));
+    pictures
+}
+
+pub(super) fn grain_updates(
+    units: &[Vec<u8>],
+) -> Vec<(u8, splot_core::headers::film_grain::FilmGrainSlotUpdate)> {
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::film_grain::parse_film_grain;
+    use splot_core::span::ByteOffset;
+
+    let bytes = units.concat();
+    let parsed = splot_core::annexb::parse_annex_b_obus_partial(&bytes);
+    assert!(parsed.error.is_none());
+    let mut obu_updates = Vec::new();
+    for obu in &parsed.obus {
+        if obu.header.obu_type == ObuType::FilmGrain {
+            let mut reader = BitReader::new(obu.payload, ByteOffset::new(0));
+            let fg = parse_film_grain(&mut reader).unwrap();
+            for update in fg.models {
+                obu_updates.push((obu.header.temporal_layer_id.get(), update));
+            }
+        }
+    }
+    obu_updates
+}
+
 /// The visible samples of `pictures` as the decoder's raw output.
 pub(super) fn picture_bytes(pictures: &[Picture]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -207,7 +270,7 @@ pub(super) fn picture_bytes(pictures: &[Picture]) -> Vec<u8> {
     out
 }
 
-fn with_grain(pictures: &[Picture]) -> Vec<Picture> {
+pub(super) fn with_grain(pictures: &[Picture]) -> Vec<Picture> {
     pictures
         .iter()
         .map(|picture| picture.apply_film_grain().unwrap())
@@ -228,17 +291,7 @@ fn skipped_grain_decodes_to_the_recon_and_applies_later() {
         config.chroma = chroma;
         let name = format!("{chroma:?} {bit_depth:?}");
         let (units, grained, recon) = grain_stream(config, 1, true, grainy_frame);
-        let mut decoder =
-            Decoder::new(DecoderSettings::default().with_skip_film_grain(true)).unwrap();
-        let mut clean = Vec::new();
-        for unit in &units {
-            while decoder.send_data(unit, DataProps::default()).unwrap() == SendStatus::Full {
-                clean.extend(core::iter::from_fn(|| decoder.get_picture().unwrap()));
-            }
-        }
-        decoder.drain();
-        clean.extend(core::iter::from_fn(|| decoder.get_picture().unwrap()));
-        drop(decoder);
+        let clean = decode_pictures(&units, true);
         assert!(clean.iter().all(Picture::has_film_grain), "{name}");
         assert_same_samples(&picture_bytes(&clean), &recon, &name);
 
@@ -256,9 +309,8 @@ fn skipped_grain_decodes_to_the_recon_and_applies_later() {
 fn mini_gop_units(on: bool, noisy: bool) -> Vec<Vec<u8>> {
     let mut config = config(72, 40, BitDepth::Eight, 6, 120);
     config.film_grain = on;
-    let mut encoder = Encoder::new(config.clone()).unwrap();
-    for index in 0..9 {
-        let frame = if noisy {
+    let frames = (0..9).map(|index| {
+        if noisy {
             grainy_frame(&config, 31 + index)
         } else {
             let sizes = config.plane_sizes().unwrap();
@@ -272,15 +324,9 @@ fn mini_gop_units(on: bool, noisy: bool) -> Vec<Vec<u8>> {
                     .collect()
             });
             SourceFrame::new(&config, u64::from(index), planes).unwrap()
-        };
-        encoder.send_frame(frame).unwrap();
-    }
-    encoder.flush().unwrap();
-    let mut units = Vec::new();
-    while let Some(packet) = encoder.receive_packet().unwrap() {
-        units.push(packet.data);
-    }
-    units
+        }
+    });
+    encode_units(&config, frames)
 }
 
 /// Every output frame of a mini-GOP stream, show-existing frames included,

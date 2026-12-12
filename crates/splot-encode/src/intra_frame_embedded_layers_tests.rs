@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::gop::GopPlanner;
+use crate::test_support::{avm_decode_annexb, decode_local_op, decode_with_options, encode_layers};
 use crate::{FrameHash, Packet};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
@@ -12,95 +13,11 @@ use splot_core::headers::layer_config_record::{
 use splot_core::headers::operating_point_set::{OpsMlayerSource, parse_operating_point_set};
 use splot_core::headers::sequence::{ProfileIdc, Tier, parse_sequence_header};
 use splot_core::obu::finish_obu_payload;
-use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
-use splot_decode::{
-    DecodeContext, DecodeOptions, DecodeRuntimeConfig, EmbeddedLayerSelection,
-    OperatingPointSelection,
-};
+use splot_core::types::{EmbeddedLayerId, ObuType};
+use splot_decode::{DecodeOptions, EmbeddedLayerSelection};
 use splot_parallel::ThreadCount;
-use std::path::Path;
-use std::process::{Command, Stdio};
 
 const FRAMES: u32 = 8;
-
-type LayeredRecons = Arc<Mutex<BTreeMap<(u64, u8), Vec<u8>>>>;
-
-/// Records encoder recon bytes keyed by `(display_index, mlayer_id)`.
-struct LayeredRecording {
-    coder: IntraFrameCoder,
-    bit_depth: BitDepth,
-    recons: LayeredRecons,
-}
-
-impl FrameCoder for LayeredRecording {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            let recon = recon_bytes(frame, self.bit_depth);
-            self.recons
-                .lock()
-                .unwrap()
-                .insert((plan.display_index, plan.mlayer.get()), recon);
-        }
-        Ok(coded)
-    }
-
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: crate::gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-
-    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
-        self.coder.set_block_importance(importance);
-    }
-
-    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
-        self.coder.pool()
-    }
-
-    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
-        self.coder.set_open_loop_motion(motion);
-    }
-
-    fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
-        self.coder.start_sequence(first)
-    }
-
-    fn start_grain_wave(&mut self) {
-        self.coder.start_grain_wave();
-    }
-
-    fn prepare_frame_grain(&mut self, input: grain::GrainInput<'_>, plan: &GopFrame) -> Result<()> {
-        self.coder.prepare_frame_grain(input, plan)
-    }
-
-    fn prepare_sef_grain(
-        &mut self,
-        input: grain::GrainInput<'_>,
-        slot: u32,
-        leading: bool,
-    ) -> Result<()> {
-        self.coder.prepare_sef_grain(input, slot, leading)
-    }
-
-    fn set_decision_trace(&mut self, spec: Option<crate::trace::FrameSpec>) {
-        self.coder.set_decision_trace(spec);
-    }
-}
 
 struct LayeredOutput {
     packets: Vec<Packet>,
@@ -111,28 +28,8 @@ struct LayeredOutput {
 }
 
 fn encode_layered(cfg: &Config, frames: u32) -> LayeredOutput {
-    let recons = Arc::default();
-    let coder = LayeredRecording {
-        coder: IntraFrameCoder::new(cfg).unwrap(),
-        bit_depth: cfg.bit_depth,
-        recons: Arc::clone(&recons),
-    };
-    let mut encoder = Encoder::with_coder(cfg.clone(), Box::new(coder)).unwrap();
-    let mut packets = Vec::new();
-    let mut sources = Vec::new();
-    for index in 0..frames {
-        let src = panning_frame(cfg, index);
-        sources.push(src.clone());
-        encoder.send_frame(src).unwrap();
-        while let Some(packet) = encoder.receive_packet().unwrap() {
-            packets.push(packet);
-        }
-    }
-    encoder.flush().unwrap();
-    while let Some(packet) = encoder.receive_packet().unwrap() {
-        packets.push(packet);
-    }
-    let map = recons.lock().unwrap();
+    let sources: Vec<_> = (0..frames).map(|index| panning_frame(cfg, index)).collect();
+    let (packets, map) = encode_layers(cfg, sources.iter().cloned());
     let ml0_recon: Vec<u8> = map
         .iter()
         .filter(|&(&(_, m), _)| m == 0)
@@ -157,24 +54,10 @@ fn encode_layered(cfg: &Config, frames: u32) -> LayeredOutput {
 }
 
 fn decode_with_selection(annexb: &[u8], selection: EmbeddedLayerSelection) -> Vec<u8> {
-    let ctx = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1))).unwrap();
-    let options = DecodeOptions::default().with_embedded_layer_selection(selection);
-    let mut out = Vec::new();
-    ctx.decode_raw_bytes(annexb, options, &mut out).unwrap();
-    out
-}
-
-fn decode_local_op(annexb: &[u8], op_index: u8) -> Vec<u8> {
-    let ctx = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1))).unwrap();
-    let selection = OperatingPointSelection::Local {
-        xlayer_id: ExtendedLayerId::from_bits(0),
-        ops_id: 0,
-        op_index,
-    };
-    let options = DecodeOptions::default().with_operating_point_selection(selection);
-    let mut out = Vec::new();
-    ctx.decode_raw_bytes(annexb, options, &mut out).unwrap();
-    out
+    decode_with_options(
+        annexb,
+        &DecodeOptions::default().with_embedded_layer_selection(selection),
+    )
 }
 
 fn strip_enhancement_obus(annexb: &[u8]) -> Vec<u8> {
@@ -585,33 +468,6 @@ fn embedded_layers_metadata_and_frame_hash_tag_mlayer() {
         &out.all_recon,
         "meta+hash ALL",
     );
-}
-
-fn avm_decode_annexb(
-    avmdec: &Path,
-    annexb: &[u8],
-    bit_depth: BitDepth,
-    name: &str,
-    extra_args: &[&str],
-) -> Vec<u8> {
-    let work = std::env::temp_dir().join(format!("splot-encode-avm-{}", std::process::id()));
-    std::fs::create_dir_all(&work).unwrap();
-    let input = work.join(format!("{name}.obu"));
-    let output = work.join(format!("{name}.yuv"));
-    std::fs::write(&input, annexb).unwrap();
-    let status = Command::new(avmdec)
-        .arg(&input)
-        .arg("--rawvideo")
-        .arg(format!("--output-bit-depth={}", bit_depth.bits()))
-        .args(extra_args)
-        .arg("-o")
-        .arg(&output)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success(), "avmdec failed on {name}");
-    std::fs::read(&output).unwrap()
 }
 
 /// AVM decodes raw Annex B `.obu` embedded-layer streams with `--all-layers`,
