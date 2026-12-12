@@ -102,6 +102,7 @@ struct FrameTracker {
     done: AtomicBool,
 }
 
+#[derive(Clone)]
 struct ActiveFrame<W> {
     work: W,
     tracker: Arc<FrameTracker>,
@@ -237,24 +238,6 @@ impl<W: FrameWork + Clone> Core<W> {
         }
     }
 
-    fn refresh_snapshot(
-        &self,
-        epoch: &mut u64,
-        cached: &mut Option<LiveList<W>>,
-    ) -> Option<LiveList<W>> {
-        let now = self.list_epoch.0.load(Ordering::Acquire);
-        if *epoch != now || cached.is_none() {
-            let old = cached.take();
-            self.drop_list(old);
-            let table = self.table.0.lock();
-            *epoch = self.list_epoch.0.load(Ordering::Acquire);
-            if !table.live.is_empty() {
-                *cached = Some(Arc::clone(&table.live));
-            }
-        }
-        cached.clone()
-    }
-
     #[inline]
     fn take_handoff(&self) -> Option<ClaimedJob<W>> {
         if self.handoff_len.0.load(Ordering::Acquire) == 0 {
@@ -275,7 +258,16 @@ impl<W: FrameWork + Clone> Core<W> {
         epoch: &mut u64,
         cached: &mut Option<LiveList<W>>,
     ) -> Option<ClaimedJob<W>> {
-        let live = self.refresh_snapshot(epoch, cached)?;
+        let now = self.list_epoch.0.load(Ordering::Acquire);
+        if *epoch != now || cached.is_none() {
+            self.drop_list(cached.take());
+            let table = self.table.0.lock();
+            *epoch = self.list_epoch.0.load(Ordering::Acquire);
+            if !table.live.is_empty() {
+                *cached = Some(Arc::clone(&table.live));
+            }
+        }
+        let live = cached.as_deref()?;
         let picked = live
             .iter()
             .find_map(|entry| entry.work.claim_critical().map(|c| (entry, c)))
@@ -328,10 +320,7 @@ impl<W: FrameWork + Clone> Core<W> {
     fn push_frame(&self, frame: W) {
         let old = self.edit_live(4, |table, vec| {
             let tracker = Self::take_tracker(&mut table.spares);
-            vec.extend(table.live.iter().map(|e| ActiveFrame {
-                work: e.work.clone(),
-                tracker: Arc::clone(&e.tracker),
-            }));
+            vec.extend_from_slice(&table.live);
             vec.push(ActiveFrame {
                 work: frame,
                 tracker,
@@ -351,10 +340,7 @@ impl<W: FrameWork + Clone> Core<W> {
                 if Self::entry_retirable(entry) {
                     retired_trackers.push(Arc::clone(&entry.tracker));
                 } else {
-                    vec.push(ActiveFrame {
-                        work: entry.work.clone(),
-                        tracker: Arc::clone(&entry.tracker),
-                    });
+                    vec.push(entry.clone());
                 }
             }
             true

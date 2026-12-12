@@ -3,7 +3,6 @@
 
 //! A one-shot completion slot for pipeline hand-off.
 
-use parking_lot::{Condvar, Mutex};
 use std::sync::OnceLock;
 use std::sync::atomic::{Ordering, fence};
 
@@ -11,13 +10,6 @@ use std::sync::atomic::{Ordering, fence};
 #[derive(Debug)]
 pub struct CompletionCell<V> {
     value: OnceLock<V>,
-    wait: OnceLock<CompletionWait>,
-}
-
-#[derive(Debug)]
-struct CompletionWait {
-    parked: Mutex<usize>,
-    cond: Condvar,
 }
 
 impl<V> CompletionCell<V> {
@@ -26,7 +18,6 @@ impl<V> CompletionCell<V> {
     pub const fn new() -> Self {
         Self {
             value: OnceLock::new(),
-            wait: OnceLock::new(),
         }
     }
 
@@ -38,9 +29,6 @@ impl<V> CompletionCell<V> {
     /// Clears a retired publication while exclusive access excludes every reader.
     pub fn reset(&mut self) {
         self.value.take();
-        if let Some(wait) = self.wait.get_mut() {
-            *wait.parked.get_mut() = 0;
-        }
     }
 
     /// Creates an already completed cell.
@@ -48,7 +36,6 @@ impl<V> CompletionCell<V> {
     pub fn completed(value: V) -> Self {
         Self {
             value: OnceLock::from(value),
-            wait: OnceLock::new(),
         }
     }
 
@@ -60,12 +47,6 @@ impl<V> CompletionCell<V> {
         self.value.set(value)?;
         fence(Ordering::SeqCst);
         crate::wake::wake_bound_one(true);
-        if let Some(wait) = self.wait.get() {
-            let parked = wait.parked.lock();
-            if *parked != 0 {
-                wait.cond.notify_all();
-            }
-        }
         Ok(())
     }
 
@@ -86,23 +67,7 @@ impl<V> CompletionCell<V> {
     /// Parks the caller until the value is published.
     #[must_use]
     pub fn wait(&self) -> &V {
-        if let Some(value) = self.value.get() {
-            return value;
-        }
-        let wait = self.wait.get_or_init(|| CompletionWait {
-            parked: Mutex::new(0),
-            cond: Condvar::new(),
-        });
-        fence(Ordering::SeqCst);
-        let mut parked = wait.parked.lock();
-        loop {
-            if let Some(value) = self.value.get() {
-                return value;
-            }
-            *parked += 1;
-            wait.cond.wait(&mut parked);
-            *parked -= 1;
-        }
+        self.value.wait()
     }
 }
 
@@ -136,6 +101,25 @@ mod tests {
         assert_eq!(*cell.wait(), 3);
         thread.join().unwrap();
     }
+    #[test]
+    fn all_waiters_observe_the_same_publication_after_reuse() {
+        let mut cell = CompletionCell::new();
+        for value in 1..=4 {
+            let ready = std::sync::Barrier::new(5);
+            std::thread::scope(|waiters| {
+                for _ in 0..4 {
+                    waiters.spawn(|| {
+                        ready.wait();
+                        assert_eq!(*cell.wait(), value);
+                    });
+                }
+                ready.wait();
+                cell.set(value).unwrap();
+            });
+            cell.reset();
+        }
+    }
+
     #[test]
     fn reset_clears_a_retired_value() {
         let mut cell = CompletionCell::completed(1);

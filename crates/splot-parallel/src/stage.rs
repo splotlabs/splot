@@ -246,12 +246,6 @@ impl ParallelStage {
             return;
         }
         self.rows.store(rows, Ordering::Relaxed);
-        if rows == 0 {
-            self.claims.0.count.store(0, Ordering::Release);
-            self.done.0.count.store(0, Ordering::Release);
-            self.init.store(STAGE_READY, Ordering::Release);
-            return;
-        }
         let words = rows.div_ceil(64);
         if rows <= INLINE_CAPACITY {
             for w in 0..words {
@@ -271,16 +265,8 @@ impl ParallelStage {
         self.init.store(STAGE_READY, Ordering::Release);
     }
 
-    /// Clears the stage for a new frame.
+    /// Clears the stage for a new frame. [`Self::set_rows`] initializes the masks before the next claim.
     pub fn reset(&mut self) {
-        let rows = *self.rows.get_mut();
-        if rows <= INLINE_CAPACITY {
-            let words = rows.div_ceil(64);
-            for w in 0..words {
-                *self.claims.0.inline[w].get_mut() = 0;
-                *self.done.0.inline[w].get_mut() = 0;
-            }
-        }
         self.overflow.take();
         *self.claims.0.count.get_mut() = 0;
         *self.done.0.count.get_mut() = 0;
@@ -294,9 +280,6 @@ impl ParallelStage {
             return None;
         }
         let rows = self.rows.load(Ordering::Relaxed);
-        if rows == 0 {
-            return Some((&[], &[]));
-        }
         let words = rows.div_ceil(64);
         if rows <= INLINE_CAPACITY {
             Some((&self.claims.0.inline[..words], &self.done.0.inline[..words]))
@@ -448,16 +431,24 @@ mod tests {
 
     #[test]
     fn bitmask_parallel_stage_handles_large_row_counts_and_retries() {
-        for count in [3usize, 64, 65, 256, 300] {
-            let mut stage = ParallelStage::new();
+        let mut stage = ParallelStage::new();
+        for count in [3usize, 64, 65, 256, 0, 1, 257, 65, 300] {
             assert!(stage.is_finished());
+            assert!(!stage.is_done(0));
             stage.set_rows(count);
+            if count == 0 {
+                assert!(stage.is_finished());
+                assert_eq!(stage.claim(|_| true), None);
+                stage.reset();
+                continue;
+            }
             assert!(!stage.is_finished());
             assert_eq!(stage.claim(|r| r != 0), None);
             assert_eq!(stage.claim(|_| true), Some(0));
             stage.retry(0);
             assert!(!stage.is_done(0));
             for expected in 0..count {
+                assert!(!stage.is_done(expected));
                 assert_eq!(stage.claim(|_| true), Some(expected));
                 stage.finish(expected);
                 assert!(stage.is_done(expected));
