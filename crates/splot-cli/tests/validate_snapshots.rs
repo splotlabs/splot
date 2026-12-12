@@ -5,21 +5,10 @@
 
 #![expect(clippy::expect_used)]
 
-use std::path::Path;
-use std::process::Command;
+mod common;
 
 fn validate(fixture: &str, extra: &[&str]) -> (Option<i32>, String) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(fixture);
-    let mut args = vec!["validate"];
-    args.extend_from_slice(extra);
-    let path = path.to_str().expect("fixture path is UTF-8");
-    args.push(path);
-    let out = Command::new(env!("CARGO_BIN_EXE_splot"))
-        .args(&args)
-        .output()
-        .expect("failed to run the splot binary");
+    let out = common::validate(fixture, extra);
     (
         out.status.code(),
         String::from_utf8(out.stdout).expect("validate stdout is valid UTF-8"),

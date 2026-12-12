@@ -6,25 +6,9 @@
 #![expect(clippy::expect_used)]
 
 mod common;
-use common::{splot, temp_input};
+use common::{fixture, splot, temp_input, validate};
 
-use std::path::{Path, PathBuf};
-use std::process::Output;
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
-}
-
-fn validate(fixture_name: &str, extra: &[&str]) -> Output {
-    let path = fixture(fixture_name);
-    let path = path.to_str().expect("fixture path is valid UTF-8");
-    let mut args = vec!["validate"];
-    args.extend_from_slice(extra);
-    args.push(path);
-    splot(&args)
-}
+use std::path::Path;
 
 fn inspect_json(path: &Path) -> serde_json::Value {
     let out = splot(&[
