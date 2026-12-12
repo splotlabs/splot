@@ -42,10 +42,10 @@ use splot_core::types::{
     EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
 };
 
-use crate::celu::{CeluRole, CodedExtendedLayerTracker, FrameFacts, Leadingness};
+use crate::celu::{CeluRole, CodedExtendedLayerTracker, FrameFacts};
 use crate::checks::ParsedObuPayload;
 use crate::diagnostic::{Diagnostic, ValidationReport};
-use crate::frame_unit::{FrameBoundary, FrameUnitSegmenter, SegRole, type_decided_output};
+use crate::frame_unit::{FrameBoundary, FrameUnitSegmenter, SegRole};
 use crate::options::{ExternalHlsMode, ValidationOptions};
 use crate::{MLayerSet, XLayerSet};
 use splot_core::level::{
@@ -144,24 +144,32 @@ impl ValidatorContext {
             }
         }
         self.annex_a_iop.note_xlayer(obu.header.extended_layer_id);
-        if matches!(
-            obu.header.obu_type,
-            ObuType::LeadingTileGroup | ObuType::LeadingSef | ObuType::LeadingTip
-        ) {
+        if obu.header.obu_type.is_leading_frame() {
             self.rap_replay
                 .note_leading_frame(obu.header.extended_layer_id);
         }
-        let observed_frame = if obu.header.obu_type == ObuType::SequenceHeader {
+        let frame_bearing = is_frame_bearing(obu.header.obu_type);
+        let is_first_tile_group = Self::frame_is_first_tile_group(obu);
+        let core = if obu.header.obu_type == ObuType::SequenceHeader {
             if let ParsedObuPayload::SequenceHeader(Ok(seq)) = parsed
                 && seq.tail.as_ref().is_none_or(Result::is_ok)
                 && let Some(sequence) = seq.header.take()
             {
                 self.observe_sequence_header(obu, *sequence, options, report);
             }
-            ObservedFrame::default()
+            None
         } else {
-            let observed =
-                self.observe_frame_bearing_obu(obu, first_picture_in_tu, options, report);
+            let observed = if frame_bearing {
+                self.observe_frame_bearing_obu(
+                    obu,
+                    first_picture_in_tu,
+                    is_first_tile_group,
+                    options,
+                    report,
+                )
+            } else {
+                None
+            };
             self.validate_active_sequence_limits(obu, options, report);
             observed
         };
@@ -206,21 +214,20 @@ impl ValidatorContext {
             }
             _ => {}
         }
-        let frame_bearing = is_frame_bearing(obu.header.obu_type);
         if frame_bearing {
             self.reset_coded_frame_window(obu.header.extended_layer_id);
         }
-        let role = self.seg_role_for(obu, &observed_frame);
+        let core = core.as_ref();
+        let role = self.seg_role_for(obu, is_first_tile_group, core);
         let boundary = self.frame_unit.observe(obu, role, report);
-        self.observe_frame_header_copy(obu, observed_frame.core.as_ref(), boundary, report);
+        self.observe_frame_header_copy(obu, core, boundary, report);
         let celu_role = if frame_bearing {
-            let (facts, bits) = self.frame_celu_facts(obu, observed_frame.core.as_ref(), boundary);
-            if !obu.header.extended_layer_id.is_global() {
-                match facts.boundary {
-                    FrameBoundary::OpensNewUnit => self.celu.note_order_hint_bits(bits, obu.offset),
-                    FrameBoundary::ContinuesUnit => {}
-                    FrameBoundary::Ambiguous => self.celu.note_order_hint_bits(None, obu.offset),
-                }
+            let facts = self.frame_celu_facts(obu, core, role, boundary);
+            if !obu.header.extended_layer_id.is_global()
+                && facts.boundary == FrameBoundary::OpensNewUnit
+            {
+                self.celu
+                    .note_order_hint_bits(facts.order_hint_bits, obu.offset);
             }
             CeluRole::Frame(facts)
         } else {
@@ -228,13 +235,7 @@ impl ValidatorContext {
         };
         self.celu.observe(obu, celu_role, report);
         if frame_bearing {
-            self.observe_reference_state(
-                obu,
-                first_picture_in_tu,
-                observed_frame.core.as_ref(),
-                boundary,
-                report,
-            );
+            self.observe_reference_state(obu, first_picture_in_tu, core, boundary, report);
             if !obu.header.extended_layer_id.is_global() {
                 self.embedded_layer_first_picture_seen
                     [usize::from(obu.header.extended_layer_id.get())]
@@ -268,7 +269,7 @@ impl ValidatorContext {
         self.celu.set_doh_flag_active(
             self.doh_constraint_flag_active_for_completed_tu(cmvs_window_before_completion),
         );
-        self.celu.finish(report);
+        self.celu.reset_temporal_unit(report);
         self.resolve_ci_first_celu_for_tu(self.cvs.tu_index, options, report);
         self.commit_pending_ref_update();
     }

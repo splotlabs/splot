@@ -5,12 +5,6 @@
 
 use super::*;
 
-#[derive(Default)]
-pub(super) struct ObservedFrame {
-    pub(super) is_first_tile_group: Option<bool>,
-    pub(super) core: Option<FrameHeaderCore>,
-}
-
 pub(super) fn frame_header_unavailable_mfh(cur_mfh_id: MfhId, obu: &ObuEnvelope<'_>) -> Diagnostic {
     Diagnostic::error(
         "hls/unavailable-multi-frame-header",
@@ -34,13 +28,10 @@ impl ValidatorContext {
         &mut self,
         obu: &ObuEnvelope<'_>,
         first_picture_in_tu: bool,
+        is_first_tile_group: Option<bool>,
         options: &ValidationOptions,
         report: &mut ValidationReport,
-    ) -> ObservedFrame {
-        if !is_frame_bearing(obu.header.obu_type) {
-            return ObservedFrame::default();
-        }
-        let is_first_tile_group = Self::frame_is_first_tile_group(obu);
+    ) -> Option<FrameHeaderCore> {
         self.frames_seen_in_tu.insert(obu.header.extended_layer_id);
         let mut reader = BitReader::new(obu.payload, obu.payload_offset());
         let obu_type = obu.header.obu_type;
@@ -50,23 +41,14 @@ impl ValidatorContext {
                 .and_then(|group| group.frame_header)
         } else {
             parse_frame_header_prefix(&mut reader, obu_type, Some(first_picture_in_tu)).ok()
-        };
-        let Some(prefix) = prefix else {
-            return ObservedFrame {
-                is_first_tile_group,
-                core: None,
-            };
-        };
+        }?;
         let resolved = self
             .hls
             .resolve_frame_header_reference(&prefix, obu, options, report);
         self.note_frame_rap_references(&prefix, resolved, obu.header.extended_layer_id, obu.offset);
         let Some(seq_id) = resolved else {
             self.apply_qm_reset_for_frame(obu, first_picture_in_tu, None, None);
-            return ObservedFrame {
-                is_first_tile_group,
-                core: None,
-            };
+            return None;
         };
         let xlayer = obu.header.extended_layer_id;
         if prefix.is_key_frame && !xlayer.is_global() {
@@ -114,7 +96,7 @@ impl ValidatorContext {
         }
         self.check_monotonic_output_order_agreement(xlayer, obu.offset, options, report);
         self.check_seq_buffer_delay_sum(obu.header.extended_layer_id, obu.offset, options, report);
-        let prelim_role = Self::prelim_seg_role_for_frame(obu.header.obu_type, is_first_tile_group);
+        let prelim_role = frame_seg_role(obu_type, is_first_tile_group, None);
         if self.frame_unit.commits_pending_ref_update(obu, prelim_role) {
             self.commit_pending_ref_update();
             self.reference_state.prepare_for_frame(
@@ -125,10 +107,7 @@ impl ValidatorContext {
         }
         let Some(active_sequence) = self.hls.sequence_header(xlayer, seq_id) else {
             self.apply_qm_reset_for_frame(obu, first_picture_in_tu, Some(seq_id), None);
-            return ObservedFrame {
-                is_first_tile_group,
-                core: None,
-            };
+            return None;
         };
         let mut core = init_core_from_prefix(&prefix, obu_type, first_picture_in_tu);
         let parsed = if active_sequence.is_core_ready() {
@@ -181,10 +160,7 @@ impl ValidatorContext {
             qm_mask &= qm_mask - 1;
             self.note_rap_reference(RapHlsKey::QmLevel { xlayer, level }, xlayer, obu.offset);
         }
-        ObservedFrame {
-            is_first_tile_group,
-            core: parsed.is_ok().then_some(core),
-        }
+        parsed.is_ok().then_some(core)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -783,20 +759,4 @@ pub(super) fn is_frame_bearing(obu_type: ObuType) -> bool {
         || obu_type.is_sef()
         || obu_type.is_tip_frame()
         || obu_type == ObuType::BridgeFrame
-}
-
-pub(super) fn frame_leadingness(obu_type: ObuType) -> Leadingness {
-    match obu_type {
-        ObuType::LeadingTileGroup | ObuType::LeadingSef | ObuType::LeadingTip => {
-            Leadingness::Leading
-        }
-        ObuType::OpenLoopKey
-        | ObuType::RegularTileGroup
-        | ObuType::RegularTip
-        | ObuType::RegularSef
-        | ObuType::Switch
-        | ObuType::RasFrame
-        | ObuType::BridgeFrame => Leadingness::Regular,
-        _ => Leadingness::Indeterminate,
-    }
 }

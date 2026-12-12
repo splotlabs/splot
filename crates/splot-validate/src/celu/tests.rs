@@ -27,55 +27,32 @@ fn frame_with(
     output: Option<bool>,
     order_hint: Option<u32>,
     order_hint_bits: Option<u32>,
-    leadingness: Leadingness,
 ) -> (ObuType, CeluRole) {
     (
         obu_type,
         CeluRole::Frame(FrameFacts {
-            obu_type,
             boundary,
             output,
             order_hint,
             order_hint_bits,
-            leadingness,
         }),
     )
 }
 
-fn opens(
-    ty: ObuType,
-    output: Option<bool>,
-    hint: Option<u32>,
-    lead: Leadingness,
-) -> (ObuType, CeluRole) {
-    frame_with(ty, FrameBoundary::OpensNewUnit, output, hint, None, lead)
+fn opens(ty: ObuType, output: Option<bool>, hint: Option<u32>) -> (ObuType, CeluRole) {
+    frame_with(ty, FrameBoundary::OpensNewUnit, output, hint, None)
 }
 
-fn cont(
-    ty: ObuType,
-    output: Option<bool>,
-    hint: Option<u32>,
-    lead: Leadingness,
-) -> (ObuType, CeluRole) {
-    frame_with(ty, FrameBoundary::ContinuesUnit, output, hint, None, lead)
+fn cont(ty: ObuType, output: Option<bool>, hint: Option<u32>) -> (ObuType, CeluRole) {
+    frame_with(ty, FrameBoundary::ContinuesUnit, output, hint, None)
 }
 
-fn ambig(
-    ty: ObuType,
-    output: Option<bool>,
-    hint: Option<u32>,
-    lead: Leadingness,
-) -> (ObuType, CeluRole) {
-    frame_with(ty, FrameBoundary::Ambiguous, output, hint, None, lead)
+fn ambig(ty: ObuType, output: Option<bool>, hint: Option<u32>) -> (ObuType, CeluRole) {
+    frame_with(ty, FrameBoundary::Ambiguous, output, hint, None)
 }
 
 fn out_frame(hint: u32) -> (ObuType, CeluRole) {
-    opens(
-        ObuType::RegularTileGroup,
-        Some(true),
-        Some(hint),
-        Leadingness::Regular,
-    )
+    opens(ObuType::RegularTileGroup, Some(true), Some(hint))
 }
 
 fn out_frame_bits(hint: u32, bits: u32) -> (ObuType, CeluRole) {
@@ -85,34 +62,23 @@ fn out_frame_bits(hint: u32, bits: u32) -> (ObuType, CeluRole) {
         Some(true),
         Some(hint),
         Some(bits),
-        Leadingness::Regular,
     )
 }
 
 fn non_out(ty: ObuType) -> (ObuType, CeluRole) {
-    opens(ty, Some(false), Some(0), Leadingness::Regular)
+    opens(ty, Some(false), Some(0))
 }
 
 fn clk(output: bool) -> (ObuType, CeluRole) {
-    opens(
-        ObuType::ClosedLoopKey,
-        Some(output),
-        Some(0),
-        Leadingness::Indeterminate,
-    )
+    opens(ObuType::ClosedLoopKey, Some(output), Some(0))
 }
 
 fn olk() -> (ObuType, CeluRole) {
-    opens(
-        ObuType::OpenLoopKey,
-        Some(true),
-        Some(0),
-        Leadingness::Regular,
-    )
+    opens(ObuType::OpenLoopKey, Some(true), Some(0))
 }
 
 fn lead(ty: ObuType) -> (ObuType, CeluRole) {
-    opens(ty, Some(true), Some(0), Leadingness::Leading)
+    opens(ty, Some(true), Some(0))
 }
 
 fn has(report: &ValidationReport, rule: &str) -> bool {
@@ -169,14 +135,9 @@ fn in_unit_order_and_output_slot_grammar() {
     );
     let qm = (ObuType::QuantizationMatrix, CeluRole::FrameInterior);
     let meta = (ObuType::MetadataShort, CeluRole::FrameInterior);
-    let unk = opens(ObuType::RegularTileGroup, None, None, Leadingness::Regular);
-    let tip_out = opens(
-        ObuType::RegularTip,
-        Some(true),
-        Some(0),
-        Leadingness::Regular,
-    );
-    let tip_amb = ambig(ObuType::RegularTip, None, None, Leadingness::Regular);
+    let unk = opens(ObuType::RegularTileGroup, None, None);
+    let tip_out = opens(ObuType::RegularTip, Some(true), Some(0));
+    let tip_amb = ambig(ObuType::RegularTip, None, None);
     let tip_non = non_out(ObuType::RegularTip);
     let tg_non = non_out(ObuType::RegularTileGroup);
     let cases: &[(&str, &[Step], bool)] = &[
@@ -296,27 +257,12 @@ fn output_presence_and_non_output_without_output_rules() {
     );
     let pad = (ObuType::Padding, CeluRole::Padding);
     let tg_non = non_out(ObuType::RegularTileGroup);
-    let tg_unk = opens(ObuType::RegularTileGroup, None, None, Leadingness::Regular);
+    let tg_unk = opens(ObuType::RegularTileGroup, None, None);
     let tip_non = non_out(ObuType::RegularTip);
-    let tip_amb_unk = ambig(ObuType::RegularTip, None, None, Leadingness::Regular);
-    let tip_amb_non = ambig(
-        ObuType::RegularTip,
-        Some(false),
-        Some(0),
-        Leadingness::Regular,
-    );
-    let br_non = opens(
-        ObuType::BridgeFrame,
-        Some(false),
-        None,
-        Leadingness::Regular,
-    );
-    let br_amb = ambig(
-        ObuType::BridgeFrame,
-        Some(false),
-        None,
-        Leadingness::Regular,
-    );
+    let tip_amb_unk = ambig(ObuType::RegularTip, None, None);
+    let tip_amb_non = ambig(ObuType::RegularTip, Some(false), Some(0));
+    let br_non = opens(ObuType::BridgeFrame, Some(false), None);
+    let br_amb = ambig(ObuType::BridgeFrame, Some(false), None);
     let cases: &[(&str, &[Step], &str, bool)] = &[
         (
             "no output unit",
@@ -406,30 +352,15 @@ fn output_presence_and_non_output_without_output_rules() {
 
 #[test]
 fn intra_celu_order_hint_key_leading_and_ci_rules() {
-    let out_unk_hint = opens(
-        ObuType::RegularTileGroup,
-        Some(true),
-        None,
-        Leadingness::Regular,
-    );
+    let out_unk_hint = opens(ObuType::RegularTileGroup, Some(true), None);
     let ci = (
         ObuType::ContentInterpretation,
         CeluRole::ContentInterpretation,
     );
     let tip_non = non_out(ObuType::RegularTip);
-    let tip_amb_non = ambig(
-        ObuType::RegularTip,
-        Some(false),
-        Some(0),
-        Leadingness::Regular,
-    );
-    let tip_amb_unk = ambig(ObuType::RegularTip, None, None, Leadingness::Regular);
-    let clk_amb = ambig(
-        ObuType::ClosedLoopKey,
-        Some(true),
-        Some(0),
-        Leadingness::Indeterminate,
-    );
+    let tip_amb_non = ambig(ObuType::RegularTip, Some(false), Some(0));
+    let tip_amb_unk = ambig(ObuType::RegularTip, None, None);
+    let clk_amb = ambig(ObuType::ClosedLoopKey, Some(true), Some(0));
     let cases: &[(&str, &[Step], bool, &str, bool)] = &[
         (
             "different order_hint",
@@ -481,16 +412,7 @@ fn intra_celu_order_hint_key_leading_and_ci_rules() {
             "clk opener then olk continuation",
             &[
                 (0, 0, clk(true)),
-                (
-                    0,
-                    0,
-                    cont(
-                        ObuType::OpenLoopKey,
-                        Some(true),
-                        Some(0),
-                        Leadingness::Indeterminate,
-                    ),
-                ),
+                (0, 0, cont(ObuType::OpenLoopKey, Some(true), Some(0))),
             ],
             false,
             "celu/clk-olk-mixed",
@@ -590,16 +512,7 @@ fn intra_celu_order_hint_key_leading_and_ci_rules() {
             "leading opener then regular continuation",
             &[
                 (0, 0, lead(ObuType::LeadingTileGroup)),
-                (
-                    0,
-                    0,
-                    cont(
-                        ObuType::RegularTileGroup,
-                        Some(true),
-                        Some(0),
-                        Leadingness::Regular,
-                    ),
-                ),
+                (0, 0, cont(ObuType::RegularTileGroup, Some(true), Some(0))),
             ],
             false,
             "celu/leading-frame-mix",
@@ -628,12 +541,7 @@ fn intra_celu_order_hint_key_leading_and_ci_rules() {
 
 #[test]
 fn doh_cross_celu_order_hint_and_bits_rules() {
-    let out_unk_hint = opens(
-        ObuType::RegularTileGroup,
-        Some(true),
-        None,
-        Leadingness::Regular,
-    );
+    let out_unk_hint = opens(ObuType::RegularTileGroup, Some(true), None);
     let tg_non = non_out(ObuType::RegularTileGroup);
     let cases: &[(&str, bool, &[DohStep], bool, bool)] = &[
         (

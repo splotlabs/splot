@@ -25,19 +25,10 @@ pub(crate) enum CeluRole {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameFacts {
-    pub obu_type: ObuType,
     pub boundary: FrameBoundary,
     pub output: Option<bool>,
     pub order_hint: Option<u32>,
     pub order_hint_bits: Option<u32>,
-    pub leadingness: Leadingness,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Leadingness {
-    Leading,
-    Regular,
-    Indeterminate,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,9 +48,7 @@ struct EmbeddedLayerState {
     saw_output_unit: bool,
     saw_nonoutput_unit: bool,
     output_class_unknown: bool,
-    output_slot_consumed: bool,
     output_slot_grammar_reported: bool,
-    output_presence_poisoned: bool,
 }
 
 #[derive(Debug, Default)]
@@ -253,16 +242,11 @@ impl CodedExtendedLayerTracker {
 
     fn record_leadingness(
         celu: &mut CeluState,
-        leadingness: Leadingness,
         obu: &ObuEnvelope<'_>,
         report: &mut ValidationReport,
     ) {
-        let leading = match leadingness {
-            Leadingness::Leading => Some(true),
-            Leadingness::Regular => Some(false),
-            Leadingness::Indeterminate => None,
-        };
-        if let Some(is_leading) = leading {
+        let is_leading = obu.header.obu_type.is_leading_frame();
+        if is_leading || obu.header.obu_type.is_regular_frame() {
             match celu.leading {
                 None => celu.leading = Some(is_leading),
                 Some(prev) if prev != is_leading && !celu.leading_mismatch_reported => {
@@ -309,16 +293,16 @@ impl CodedExtendedLayerTracker {
     ) {
         if facts.boundary != FrameBoundary::OpensNewUnit {
             Self::note_embedded_layer_ordering(celu, embedded, obu, report);
-            Self::record_clk_olk_identity(celu, facts.obu_type, obu, report);
-            Self::record_leadingness(celu, facts.leadingness, obu, report);
+            Self::record_clk_olk_identity(celu, obu.header.obu_type, obu, report);
+            Self::record_leadingness(celu, obu, report);
             if facts.boundary == FrameBoundary::Ambiguous && facts.output != Some(false) {
-                celu.embedded_mut(embedded).output_presence_poisoned = true;
+                celu.embedded_mut(embedded).output_class_unknown = true;
             }
             return;
         }
         {
             let layer = celu.embedded_mut(embedded);
-            if layer.output_slot_consumed && !layer.output_slot_grammar_reported {
+            if layer.saw_output_unit && !layer.output_slot_grammar_reported {
                 layer.output_slot_grammar_reported = true;
                 report.err(
                     "celu/in-unit-order",
@@ -332,16 +316,15 @@ impl CodedExtendedLayerTracker {
             }
         }
         Self::note_embedded_layer_ordering(celu, embedded, obu, report);
-        let is_clk = facts.obu_type == ObuType::ClosedLoopKey;
-        let is_olk = facts.obu_type == ObuType::OpenLoopKey;
-        Self::record_clk_olk_identity(celu, facts.obu_type, obu, report);
+        let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
+        let is_olk = obu.header.obu_type == ObuType::OpenLoopKey;
+        Self::record_clk_olk_identity(celu, obu.header.obu_type, obu, report);
         let layer = celu.embedded_mut(embedded);
         let unit_index = layer.units_opened;
         layer.units_opened = layer.units_opened.saturating_add(1);
         match facts.output {
             Some(true) => {
                 layer.saw_output_unit = true;
-                layer.output_slot_consumed = true;
             }
             Some(false) => layer.saw_nonoutput_unit = true,
             None => layer.output_class_unknown = true,
@@ -375,7 +358,7 @@ impl CodedExtendedLayerTracker {
                 ),
             );
         }
-        Self::record_leadingness(celu, facts.leadingness, obu, report);
+        Self::record_leadingness(celu, obu, report);
         if facts.output == Some(true) {
             match facts.order_hint {
                 Some(order_hint) => match celu.output_order_hint {
@@ -404,7 +387,7 @@ impl CodedExtendedLayerTracker {
             if l.saw_output_unit || l.saw_nonoutput_unit {
                 has_decided_unit = true;
             }
-            if l.saw_output_unit || l.output_class_unknown || l.output_presence_poisoned {
+            if l.saw_output_unit || l.output_class_unknown {
                 all_without_output = false;
             }
         }
@@ -423,11 +406,7 @@ impl CodedExtendedLayerTracker {
             let Some(layer) = celu.embedded[usize::from(embedded.get())].as_ref() else {
                 continue;
             };
-            if layer.saw_nonoutput_unit
-                && !layer.saw_output_unit
-                && !layer.output_class_unknown
-                && !layer.output_presence_poisoned
-            {
+            if layer.saw_nonoutput_unit && !layer.saw_output_unit && !layer.output_class_unknown {
                 report.err(
                     "celu/non-output-without-output",
                     "7.3.6",
@@ -501,9 +480,6 @@ impl CodedExtendedLayerTracker {
         self.active_xlayers.clear();
         self.doh = DohTuAccumulator::default();
         self.doh_flag_active = false;
-    }
-    pub(crate) fn finish(&mut self, report: &mut ValidationReport) {
-        self.reset_temporal_unit(report);
     }
 }
 
