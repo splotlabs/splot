@@ -254,7 +254,8 @@ impl ValidatorContext {
         self.commit_annex_a_iop_pending(self.cvs.tu_index, options, report);
         self.flush_annex_a_iop_window(options, report);
         self.complete_msdo_temporal_unit(report);
-        self.complete_rap_replay_tu(self.cvs.tu_index, options, report);
+        self.rap_replay
+            .complete_temporal_unit(self.cvs.tu_index, options, report);
         for x in 0u8..32 {
             if self.scan_type.scopes[usize::from(x)].is_some() {
                 self.flush_scan_type_scope(ExtendedLayerId::from_bits(x), u64::MAX, report);
