@@ -267,6 +267,8 @@ pub(crate) struct EncodePerfOptions {
     pub(crate) bless: bool,
     /// Print the SIMD sample share instead of the speed table.
     pub(crate) coverage: bool,
+    /// Use a separate CPU and output file for each DynamoRIO sample.
+    pub(crate) parallel: bool,
     /// Wall-time runs per row; the fastest is kept.
     pub(crate) runs: usize,
 }
@@ -285,11 +287,17 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
     let baseline_path = root.join(BASELINE_REL);
     let mut baseline: Baseline = crate::util::load_toml(&baseline_path)?;
     let dynamorio = perf::dynamorio();
+    if options.parallel && dynamorio.is_none() {
+        bail!("encode-perf --parallel requires DynamoRIO. Set DYNAMORIO_HOME to a release.");
+    }
     if options.bless && dynamorio.is_none() {
         bail!("encode-perf --bless requires DynamoRIO; set DYNAMORIO_HOME to a release");
     }
     let client = match &dynamorio {
-        Some((home, drrun)) => Some((drrun.clone(), perf::build_client(root, home)?)),
+        Some((home, drrun)) => Some((
+            drrun.clone(),
+            perf::build_client(root, home, &work.join("perf-client"))?,
+        )),
         None => None,
     };
     let mut regressions = Vec::new();
@@ -325,7 +333,17 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
             let base = row.as_ref().map_or(0, |row| row.ir_stable);
             let (count, delta) = match &client {
                 Some((drrun, lib)) => {
-                    let measured = perf::measure_instructions(drrun, lib, &splot, &args)?;
+                    let measured = if options.parallel {
+                        perf::measure_parallel(drrun, lib, &splot, |cpu| {
+                            encode_args(
+                                preset,
+                                &input,
+                                &output.with_extension(format!("{cpu}.ivf")),
+                            )
+                        })?
+                    } else {
+                        perf::min(&perf::measure_runs(drrun, lib, &splot, &args)?)?
+                    };
                     let delta =
                         (base != 0).then(|| (measured as f64 - base as f64) / base as f64 * 100.0);
                     (Some(measured), delta)

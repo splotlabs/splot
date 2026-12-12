@@ -445,27 +445,33 @@ fn avm_decodes_lossless_fsc_to_the_source() {
     check_lossless_with_avm(panning_frame, &FSC, "lossless-fsc");
 }
 
-/// The screen preset enables palette, DPCM, FSC and local IntraBC.
-/// Check the default lossless transform (2) and the 4x4 choice (1).
 #[test]
 fn screen_lossless_row_decodes_to_the_source_on_any_thread_count() {
+    check_screen_lossless(&[]);
+}
+
+#[test]
+fn screen_lossless_row_4x4_decodes_to_the_source_on_any_thread_count() {
+    check_screen_lossless(INTRABC_4X4);
+}
+
+/// The screen preset enables palette, DPCM, FSC and local IntraBC.
+fn check_screen_lossless(overrides: &[(&str, &str)]) {
     each_case(CASES, |case| {
-        for overrides in SCREEN_SETTINGS {
-            let name = format!("{case:?} {overrides:?}");
-            crate::tile_writer::CODED_INTRABC.set(0);
-            crate::tile_writer::LOSSLESS_PALETTE_CODED.set(0);
-            let (units, source) = lossless_stream_of(TEXT, case, 1, 8, overrides);
-            let intrabc = crate::tile_writer::CODED_INTRABC.get();
-            let palette = crate::tile_writer::LOSSLESS_PALETTE_CODED.get();
-            assert!(
-                intrabc > 0 && palette > 0,
-                "{name}: screen lossless row expected IntraBC and palette, got {intrabc} and {palette}"
-            );
-            assert_same_samples(&decode(&units.concat()), &source, &name);
-            for threads in [2, 8] {
-                let other = lossless_stream_of(TEXT, case, threads, 8, overrides).0;
-                assert_eq!(other, units, "{name} {threads}");
-            }
+        let name = format!("{case:?} {overrides:?}");
+        crate::tile_writer::CODED_INTRABC.set(0);
+        crate::tile_writer::LOSSLESS_PALETTE_CODED.set(0);
+        let (units, source) = lossless_stream_of(TEXT, case, 1, 8, overrides);
+        let intrabc = crate::tile_writer::CODED_INTRABC.get();
+        let palette = crate::tile_writer::LOSSLESS_PALETTE_CODED.get();
+        assert!(
+            intrabc > 0 && palette > 0,
+            "{name}: screen lossless row expected IntraBC and palette, got {intrabc} and {palette}"
+        );
+        assert_same_samples(&decode(&units.concat()), &source, &name);
+        for threads in [2, 8] {
+            let other = lossless_stream_of(TEXT, case, threads, 8, overrides).0;
+            assert_eq!(other, units, "{name} {threads}");
         }
     });
 }

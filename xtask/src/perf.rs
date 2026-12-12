@@ -3,7 +3,7 @@
 
 //! The decode instruction-count gate (`cargo xtask perf --base <rev>`).
 //!
-//! Builds the `splot` binary of the working tree (head) and of the base revision (in a git worktree), decodes the pinned EwoutH sample [`STREAMS`] with both under DynamoRIO, and compares the executed-instruction counts. Both counts come from the same job, tool and CPU, so no baseline is checked in. DynamoRIO decodes every instruction the release build emits (AVX2 included), and the count is a stable proxy for decode CPU work, unlike wall-clock time. The counting client (`xtask/perf-client`, built with CMake against the release) counts only the `splot` binary, because glibc picks its string functions per CPU, and adds each block's count with one atomic 64-bit add, so threads cannot lose updates. The decode discards its output, because the frame hash dispatches on CPU features. It runs single-threaded with one frame in flight, pinned to one CPU (`taskset`), so the idle pool worker does not spin on a second CPU while the main thread works; spins only add to the count, and each binary keeps the smallest of [`RUNS`]. The spread of the base runs is the A/A noise of the job.
+//! Builds the `splot` binary of the working tree (head) and of the base revision (in a git worktree), decodes the pinned EwoutH sample [`STREAMS`] with both under DynamoRIO, and compares the executed-instruction counts. Both counts come from the same job, tool and CPU, so no baseline is checked in. DynamoRIO decodes every instruction the release build emits (AVX2 included), and the count is a stable proxy for decode CPU work, unlike wall-clock time. The counting client (`xtask/perf-client`, built with CMake against the release) counts only the `splot` binary, because glibc picks its string functions per CPU, and counts each thread separately. Each thread adds its total to the process count at exit. The decode discards its output, because the frame hash dispatches on CPU features. It runs single-threaded with one frame in flight, pinned to one CPU (`taskset`), so the idle pool worker does not spin on a second CPU while the main thread works; spins only add to the count, and each binary keeps the smallest of [`RUNS`]. The spread of the base runs is the A/A noise of the job.
 //!
 //! A commit trailer `Perf-Accept: <stream|all> +X% <reason>` in `<base>..HEAD` raises the limit of that stream to X% (see [`parse_accept`]).
 //!
@@ -12,7 +12,7 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
@@ -72,18 +72,17 @@ pub(crate) fn dynamorio() -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Builds the counting client in `xtask/perf-client` against the DynamoRIO release at `home` and returns the path of its shared library.
-pub(crate) fn build_client(root: &Path, home: &Path) -> Result<PathBuf> {
-    let build = root.join("target").join("perf-client");
+pub(crate) fn build_client(root: &Path, home: &Path, build: &Path) -> Result<PathBuf> {
     let mut configure = Command::new("cmake");
     configure
         .arg("-S")
         .arg(root.join("xtask").join("perf-client"))
         .arg("-B")
-        .arg(&build)
+        .arg(build)
         .arg(format!("-DDynamoRIO_DIR={}", home.join("cmake").display()))
         .arg("-DCMAKE_BUILD_TYPE=Release");
     let mut compile = Command::new("cmake");
-    compile.arg("--build").arg(&build);
+    compile.arg("--build").arg(build);
     for command in [&mut configure, &mut compile] {
         let output = command
             .output()
@@ -147,7 +146,7 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
             head.display()
         );
     }
-    let client = build_client(root, &home)?;
+    let client = build_client(root, &home, &root.join("target/perf-client"))?;
     let mut rows = Vec::new();
     for (name, file, frames) in STREAMS {
         let mut args: Vec<OsString> = [
@@ -262,50 +261,119 @@ fn build_base(root: &Path, sha: &str) -> Result<PathBuf> {
     crate::conformance::build_splot_binary(&tree, true)
 }
 
-/// Runs `splot` with `args` under the counting client [`RUNS`] times and returns the smallest executed-instruction count.
-pub(crate) fn measure_instructions(
+fn allowed_cpus() -> Result<Vec<usize>> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let list = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .context("Missing Linux CPU affinity list")?;
+    parse_cpus(list.trim())
+}
+
+fn parse_cpus(list: &str) -> Result<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for range in list.split(',') {
+        let (start, end) = range.split_once('-').unwrap_or((range, range));
+        cpus.extend(start.parse::<usize>()?..=end.parse()?);
+    }
+    if cpus.is_empty() {
+        bail!("No CPUs are available for the instruction counter.");
+    }
+    Ok(cpus)
+}
+
+/// Keep the same CPU for all base and head measurements.
+pub(crate) fn measure_runs(
     drrun: &Path,
     client: &Path,
     splot: &Path,
     args: &[OsString],
+) -> Result<Vec<u64>> {
+    let cpu = allowed_cpus()?[0];
+    (0..RUNS)
+        .map(|_| {
+            let output = count_command(drrun, client, splot, args, cpu).output()?;
+            instruction_count(&output, args)
+        })
+        .collect()
+}
+
+/// Return the lowest count after all samples exit. Each sample needs a distinct output path.
+pub(crate) fn measure_parallel(
+    drrun: &Path,
+    client: &Path,
+    splot: &Path,
+    args_for_run: impl Fn(usize) -> Vec<OsString>,
 ) -> Result<u64> {
-    min(&measure_runs(drrun, client, splot, args)?)
-}
-
-/// Runs `splot` with `args` under the counting client [`RUNS`] times and returns every executed-instruction count.
-fn measure_runs(drrun: &Path, client: &Path, splot: &Path, args: &[OsString]) -> Result<Vec<u64>> {
-    let mut counts = Vec::with_capacity(RUNS);
-    for _ in 0..RUNS {
-        let output = Command::new("taskset")
-            .args(["--cpu-list", "0"])
-            .arg(drrun)
-            .arg("-c")
-            .arg(client)
-            .arg("--")
-            .arg(splot)
-            .args(args)
-            .output()
-            .context("failed to spawn taskset with drrun")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            let tail = lines[lines.len().saturating_sub(40)..].join("\n");
-            bail!(
-                "DynamoRIO run failed for {args:?} ({}):\n{tail}",
-                output.status
-            );
-        }
-        let count = parse_inscount(&String::from_utf8_lossy(&output.stdout))
-            .with_context(|| format!("inscount output for {args:?}"))?;
-        if count == 0 {
-            bail!("DynamoRIO counted 0 instructions for {args:?}");
-        }
-        counts.push(count);
+    let cpus = allowed_cpus()?;
+    if cpus.len() < RUNS {
+        return min(&measure_runs(drrun, client, splot, &args_for_run(cpus[0]))?);
     }
-    Ok(counts)
+    let children: Vec<_> = cpus
+        .into_iter()
+        .rev()
+        .take(RUNS)
+        .map(|cpu| {
+            let args = args_for_run(cpu);
+            let child = count_command(drrun, client, splot, &args, cpu)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+            (args, child)
+        })
+        .collect();
+    let results: Vec<_> = children
+        .into_iter()
+        .map(|(args, child)| {
+            let output = child
+                .context("failed to spawn taskset with drrun")?
+                .wait_with_output()?;
+            instruction_count(&output, &args)
+        })
+        .collect();
+    min(&results.into_iter().collect::<Result<Vec<_>>>()?)
 }
 
-fn min(counts: &[u64]) -> Result<u64> {
+fn count_command(
+    drrun: &Path,
+    client: &Path,
+    splot: &Path,
+    args: &[OsString],
+    cpu: usize,
+) -> Command {
+    let mut command = Command::new("taskset");
+    command
+        .arg("--cpu-list")
+        .arg(cpu.to_string())
+        .arg(drrun)
+        .arg("-thread_private")
+        .arg("-c")
+        .arg(client)
+        .arg("--")
+        .arg(splot)
+        .args(args);
+    command
+}
+
+fn instruction_count(output: &Output, args: &[OsString]) -> Result<u64> {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
+        let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+        bail!(
+            "DynamoRIO run failed for {args:?} ({}):\n{tail}",
+            output.status
+        );
+    }
+    let count = parse_inscount(&String::from_utf8_lossy(&output.stdout))
+        .with_context(|| format!("inscount output for {args:?}"))?;
+    if count == 0 {
+        bail!("DynamoRIO counted 0 instructions for {args:?}");
+    }
+    Ok(count)
+}
+
+pub(crate) fn min(counts: &[u64]) -> Result<u64> {
     counts
         .iter()
         .copied()
@@ -466,6 +534,12 @@ fn judge(rows: &[Row], accepts: &[Accept]) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::{Accept, Row, Verdict, judge, parse_accept, parse_inscount, spread_pct};
+    #[test]
+    fn cpu_affinity_can_be_sparse_or_restricted_to_one_cpu() {
+        assert_eq!(super::parse_cpus("2,4-6,9").unwrap(), [2, 4, 5, 6, 9]);
+        assert_eq!(super::parse_cpus("5").unwrap(), [5]);
+        assert!(super::parse_cpus("").is_err());
+    }
     #[test]
     fn parses_the_results_line_among_decode_output() {
         let text = "frame.hash: abc\nInstrumentation results: 21219322 instructions executed\n";
