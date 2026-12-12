@@ -12,7 +12,7 @@ use splot_recon::{DecodedFrame, DecodedFrameHashInput, ReconSample};
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
-use crate::output::film_grain::GrainPlanes;
+use crate::pipeline::PipelineDecodedFrame;
 
 pub(crate) fn write_raw_stream_from_plan(
     source: &mut dyn UnitSource,
@@ -20,27 +20,22 @@ pub(crate) fn write_raw_stream_from_plan(
     session: &crate::pipeline::DecodeSession,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let mut spare = GrainPlanes::default();
     let mut seen_xlayer = None;
     crate::pipeline::emit_frames(
         source,
         options,
         session,
         |_| Ok(()),
-        |output| {
+        |output, frame| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
-            let frame = output.ready_frame()?;
-            spare.write_display(
-                session,
-                &frame,
-                output.output_grain(options),
-                &mut *writer,
-                |writer, display| write_raw_frame(display, writer),
-                |writer, display| write_raw_frame(display, writer),
-            )
+            match &frame {
+                PipelineDecodedFrame::Eight(f) => write_raw_frame(f.get(), writer)?,
+                PipelineDecodedFrame::Ten(f) => write_raw_frame(f.get(), writer)?,
+            }
+            frame.recycle_display(output, options, session);
+            Ok(())
         },
-    )?;
-    Ok(())
+    )
 }
 
 pub(crate) fn discard_raw_stream_from_plan(
@@ -48,25 +43,16 @@ pub(crate) fn discard_raw_stream_from_plan(
     options: &DecodeOptions,
     session: &crate::pipeline::DecodeSession,
 ) -> Result<()> {
-    let mut spare = GrainPlanes::default();
     crate::pipeline::emit_frames(
         source,
         options,
         session,
         |_| Ok(()),
-        |output| {
-            let grain = output.output_grain(options);
-            spare.write_display(
-                session,
-                &output.ready_frame()?,
-                grain,
-                &mut (),
-                |(), _| Ok(()),
-                |(), _| Ok(()),
-            )
+        |output, frame| {
+            frame.recycle_display(output, options, session);
+            Ok(())
         },
-    )?;
-    Ok(())
+    )
 }
 
 fn write_raw_frame<T: ReconSample>(

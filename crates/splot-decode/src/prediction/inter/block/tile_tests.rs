@@ -223,8 +223,7 @@ fn corrupted_tile_payload_error(bytes: &[u8], threads: usize) -> crate::DecodeEr
     corrupted[last] ^= u8::MAX;
     let options = crate::DecodeOptions::default();
     crate::pipeline::decode_frames_from_plan_on_threads(&corrupted, &options, threads)
-        .err()
-        .expect("planner-valid tile payload corruption must fail during decode")
+        .expect_err("planner-valid tile payload corruption must fail during decode")
 }
 
 #[test]

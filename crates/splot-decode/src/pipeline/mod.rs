@@ -122,7 +122,7 @@ pub(crate) fn collect_frames_from_plan<R: Send>(
             options,
             &session,
             |_| Ok(()),
-            |frame| {
+            |frame, _| {
                 collected.push(collect(frame)?);
                 Ok(())
             },
@@ -161,7 +161,7 @@ pub(crate) fn collect_bru_lr_audit(
                 options,
                 &session,
                 |_| Ok(()),
-                |frame| {
+                |frame, _| {
                     if let Some(header) = frame.ccso_header.as_ref() {
                         frames.push(BruLrAuditFrame {
                             header: Arc::clone(header),
@@ -183,7 +183,7 @@ pub(crate) fn emit_frames(
     options: &DecodeOptions,
     session: &DecodeSession,
     preflight: impl FnOnce(Option<IvfHeader>) -> Result<()> + Send,
-    mut emit: impl FnMut(&PipelineFrame) -> Result<()> + Send,
+    mut emit: impl FnMut(&PipelineFrame, PipelineDecodedFrame) -> Result<()> + Send,
 ) -> Result<()> {
     let mut preflight = Some(preflight);
     let mut preflight = |header| match preflight.take() {
@@ -225,7 +225,7 @@ impl FrameRetention for XLayerTable {
 fn reclaim_unowned_frames(
     frames: &mut FrameStore,
     xlayers: &mut XLayerTable,
-    emission: &output_schedule::EmissionQueue,
+    emission: &EmissionQueue<'_>,
     ring: &mut inflight::InflightRing,
     retained_frame_bytes: &mut u64,
 ) -> Result<()> {
@@ -235,7 +235,7 @@ fn reclaim_unowned_frames(
 pub(in crate::pipeline) fn reclaim_unowned_frames_with(
     frames: &mut FrameStore,
     retention: &mut impl FrameRetention,
-    emission: &output_schedule::EmissionQueue,
+    emission: &EmissionQueue<'_>,
     ring: &mut inflight::InflightRing,
     retained_frame_bytes: &mut u64,
 ) -> Result<()> {
@@ -304,14 +304,12 @@ pub(in crate::pipeline) fn reclaim_unowned_frames_with(
 #[expect(clippy::too_many_arguments)]
 fn admit_within_reference_store(
     mut check: impl FnMut(&XLayerTable, u64) -> Result<()>,
-    options: &DecodeOptions,
     rows: Option<&DecoderRowScheduler>,
     pools: &mut frame_tasks::RowPools,
     ring: &mut inflight::InflightRing,
     frames: &mut FrameStore,
     xlayers: &mut XLayerTable,
-    emission: &mut output_schedule::EmissionQueue,
-    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
+    emission: &mut EmissionQueue<'_>,
     retained_frame_bytes: &mut u64,
 ) -> Result<()> {
     let mut drained = false;
@@ -320,7 +318,7 @@ fn admit_within_reference_store(
             Err(crate::DecodeError::Limit { .. }) if !drained => {}
             Ok(()) => {
                 if ring.reserve(pools) {
-                    emission.drain_settled(frames, emit)?;
+                    emission.drain_settled(frames)?;
                     pools.retire_idle();
                     reclaim_unowned_frames(frames, xlayers, emission, ring, retained_frame_bytes)?;
                 }
@@ -332,16 +330,11 @@ fn admit_within_reference_store(
             if let Some(rows) = rows {
                 pools.drain(rows);
             }
+            emission.flush(frames)?;
             drained = true;
+        } else {
+            emission.drain_settled(frames)?;
         }
-        charge_emitted_outputs(
-            options,
-            frames,
-            xlayers.total_emitted_count(),
-            emission,
-            &[],
-            emit,
-        )?;
         pools.retire_idle();
         reclaim_unowned_frames(frames, xlayers, emission, ring, retained_frame_bytes)?;
     }
@@ -654,7 +647,7 @@ fn drive_frames(
     retained: &mut frame_store::RetainedDecode,
     session: &DecodeSession,
     preflight: &mut dyn FnMut(Option<IvfHeader>) -> Result<()>,
-    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
+    emit: &mut EmitFrame<'_>,
 ) -> Result<()> {
     let frame_store::RetainedDecode {
         ring,
@@ -781,8 +774,7 @@ fn drain_pending_cmvs_flushed(
     options: &DecodeOptions,
     frames: &FrameStore,
     xlayers: &mut XLayerTable,
-    emission_queue: &mut output_schedule::EmissionQueue,
-    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
+    emission_queue: &mut EmissionQueue<'_>,
 ) -> Result<()> {
     let flushed = xlayers.take_pending_cmvs_flushed();
     if flushed.is_empty() {
@@ -794,7 +786,6 @@ fn drain_pending_cmvs_flushed(
         xlayers.total_emitted_count(),
         emission_queue,
         &flushed,
-        emit,
     )
 }
 
@@ -828,8 +819,7 @@ fn admit_core_within_reference_store(
     ring: &mut inflight::InflightRing,
     frames: &mut FrameStore,
     xlayers: &mut XLayerTable,
-    emission_queue: &mut output_schedule::EmissionQueue,
-    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
+    emission_queue: &mut EmissionQueue<'_>,
     retained_frame_bytes: &mut u64,
 ) -> Result<()> {
     admit_within_reference_store(
@@ -843,14 +833,12 @@ fn admit_core_within_reference_store(
                 offset,
             )
         },
-        options,
         rows,
         pools,
         ring,
         frames,
         xlayers,
         emission_queue,
-        emit,
         retained_frame_bytes,
     )
 }
@@ -875,8 +863,7 @@ fn commit_coded_frame(
     ring: &mut inflight::InflightRing,
     frames: &mut FrameStore,
     xlayers: &mut XLayerTable,
-    emission_queue: &mut output_schedule::EmissionQueue,
-    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
+    emission_queue: &mut EmissionQueue<'_>,
     session: &DecodeSession,
     retained_frame_bytes: &mut u64,
 ) -> Result<()> {
@@ -926,7 +913,6 @@ fn commit_coded_frame(
         total_emitted,
         emission_queue,
         newly_refresh,
-        emit,
     )?;
     let trigger_immediate = {
         let layer = xlayers.active_mut(xlayer, envelope.offset)?;
@@ -965,7 +951,6 @@ fn commit_coded_frame(
             total_emitted,
             emission_queue,
             newly_immediate,
-            emit,
         )?;
     }
     #[cfg(feature = "block-evidence")]
@@ -980,7 +965,6 @@ fn commit_coded_frame(
     reclaim_unowned_frames(frames, xlayers, emission_queue, ring, retained_frame_bytes)
 }
 
-#[expect(clippy::too_many_arguments)]
 fn observe_global_and_cmvs(
     xlayers: &mut XLayerTable,
     prefix_obus: &[ObuEnvelope<'_>],
@@ -988,8 +972,7 @@ fn observe_global_and_cmvs(
     checked_rap_flags: Option<(bool, bool)>,
     options: &DecodeOptions,
     frames: &FrameStore,
-    emission_queue: &mut output_schedule::EmissionQueue,
-    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
+    emission_queue: &mut EmissionQueue<'_>,
 ) -> Result<()> {
     let check_cmvs_end = xlayers.has_active_cmvs()
         && prefix_obus
@@ -1009,7 +992,7 @@ fn observe_global_and_cmvs(
     };
     let global_lcr = global_lcr_activation(xlayers, unit, prefix_obus, tu_has_clk)?;
     xlayers.observe_global_obus(prefix_obus, false, tu_has_rap, tu_has_clk, global_lcr)?;
-    drain_pending_cmvs_flushed(options, frames, xlayers, emission_queue, emit)
+    drain_pending_cmvs_flushed(options, frames, xlayers, emission_queue)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1017,7 +1000,7 @@ fn decode_frames_in_order(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
     preflight: &mut dyn FnMut(Option<IvfHeader>) -> Result<()>,
-    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
+    emit: &mut EmitFrame<'_>,
     session: &DecodeSession,
     ring: &mut inflight::InflightRing,
     pools: &mut frame_tasks::RowPools,
@@ -1085,12 +1068,12 @@ fn decode_frames_in_order(
     };
     let frame_rate = stream.frame_rate();
     let mut pending_first = Some((key_candidate, leading_unit));
-    let mut emission_queue = output_schedule::EmissionQueue::default();
+    let mut emission_queue = EmissionQueue::new(session, emit);
     let mut retained_frame_bytes = 0;
     loop {
         if !frames.has_space() {
             ring.harvest_all(pools);
-            emission_queue.flush(frames, emit)?;
+            emission_queue.flush(frames)?;
             let mut reclaim = || {
                 pools.retire_idle();
                 reclaim_unowned_frames(
@@ -1124,13 +1107,13 @@ fn decode_frames_in_order(
         } else {
             let found = stream.candidate(
                 obu_storage,
-                &mut || emission_queue.flush(frames, emit),
+                &mut || emission_queue.flush(frames),
                 &mut |unit, skipped, has_rap, has_clk| {
                     let global_lcr = global_lcr_activation(&xlayers, unit, skipped, has_clk)?;
                     xlayers.observe_skipped(skipped, has_rap, has_clk, global_lcr)
                 },
             )?;
-            drain_pending_cmvs_flushed(options, frames, &mut xlayers, &mut emission_queue, emit)?;
+            drain_pending_cmvs_flushed(options, frames, &mut xlayers, &mut emission_queue)?;
             if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                 break;
             }
@@ -1155,7 +1138,6 @@ fn decode_frames_in_order(
                 options,
                 frames,
                 &mut emission_queue,
-                emit,
             )?;
             xlayers.note_celu_order(candidate_xlayer, next_candidate.offset())?;
             xlayers.observe_other_non_global_prefix(prefix_obus, candidate_xlayer)?;
@@ -1190,7 +1172,6 @@ fn decode_frames_in_order(
                     options,
                     frames,
                     &mut emission_queue,
-                    emit,
                 )?;
                 if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                     *obu_storage = recycle(obu_buffer);
@@ -1296,7 +1277,6 @@ fn decode_frames_in_order(
                     total_emitted,
                     &mut emission_queue,
                     &flushed,
-                    emit,
                 )?;
                 if output_frame_limit_reached(options, total_emitted) {
                     *obu_storage = recycle(obu_buffer);
@@ -1395,14 +1375,7 @@ fn decode_frames_in_order(
                     layer.scheduler.on_immediate(frame_index, sef_ordering);
                 }
                 let (newly, total_emitted) = xlayers.newly_and_total(candidate_xlayer);
-                charge_emitted_outputs(
-                    options,
-                    frames,
-                    total_emitted,
-                    &mut emission_queue,
-                    newly,
-                    emit,
-                )?;
+                charge_emitted_outputs(options, frames, total_emitted, &mut emission_queue, newly)?;
                 reclaim_unowned_frames(
                     frames,
                     &mut xlayers,
@@ -1440,7 +1413,6 @@ fn decode_frames_in_order(
                     options,
                     frames,
                     &mut emission_queue,
-                    emit,
                 )?;
                 if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                     *obu_storage = recycle(obu_buffer);
@@ -1530,7 +1502,6 @@ fn decode_frames_in_order(
                     total_emitted,
                     &mut emission_queue,
                     &flushed,
-                    emit,
                 )?;
                 if output_frame_limit_reached(options, total_emitted) {
                     *obu_storage = recycle(obu_buffer);
@@ -1576,7 +1547,6 @@ fn decode_frames_in_order(
                             total_emitted,
                             &mut emission_queue,
                             &emitted,
-                            emit,
                         )?;
                         if output_frame_limit_reached(options, total_emitted) {
                             *obu_storage = recycle(obu_buffer);
@@ -1648,7 +1618,6 @@ fn decode_frames_in_order(
                         frames,
                         &mut xlayers,
                         &mut emission_queue,
-                        emit,
                         &mut retained_frame_bytes,
                     )?;
                     let layer = xlayers.active_mut(candidate_xlayer, inter_envelope.offset)?;
@@ -1846,7 +1815,6 @@ fn decode_frames_in_order(
                     frames,
                     &mut xlayers,
                     &mut emission_queue,
-                    emit,
                     session,
                     &mut retained_frame_bytes,
                 )?;
@@ -1921,7 +1889,6 @@ fn decode_frames_in_order(
                     options,
                     frames,
                     &mut emission_queue,
-                    emit,
                 )?;
                 if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                     *obu_storage = recycle(obu_buffer);
@@ -1992,7 +1959,6 @@ fn decode_frames_in_order(
                         total_emitted,
                         &mut emission_queue,
                         &flushed,
-                        emit,
                     )?;
                     if output_frame_limit_reached(options, total_emitted) {
                         *obu_storage = recycle(obu_buffer);
@@ -2077,7 +2043,6 @@ fn decode_frames_in_order(
                         xlayers.total_emitted_count(),
                         &mut emission_queue,
                         &flushed,
-                        emit,
                     )?;
                     if let Some(layer) = xlayers.get_mut(candidate_xlayer) {
                         layer.reference = key_reference;
@@ -2119,7 +2084,6 @@ fn decode_frames_in_order(
                     frames,
                     &mut xlayers,
                     &mut emission_queue,
-                    emit,
                     &mut retained_frame_bytes,
                 )?;
                 let frame_index = frames.len();
@@ -2179,7 +2143,6 @@ fn decode_frames_in_order(
                     frames,
                     &mut xlayers,
                     &mut emission_queue,
-                    emit,
                     session,
                     &mut retained_frame_bytes,
                 )?;
@@ -2210,11 +2173,10 @@ fn decode_frames_in_order(
                 xlayers.total_emitted_count(),
                 &mut emission_queue,
                 &flushed,
-                emit,
             )?;
         }
     }
-    emission_queue.flush(frames, emit)?;
+    emission_queue.flush(frames)?;
     ring.harvest_all(pools);
     reclaim_unowned_frames(
         frames,
