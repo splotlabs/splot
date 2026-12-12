@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## [0.6.0](https://github.com/splotlabs/splot/compare/v0.5.0...v0.6.0) - 2026-12-12
+
+### Other
+
+- *(recon)* maximize ARM and x86 SIMD kernel speed, deduplicate multi-version kernels ([#2368](https://github.com/splotlabs/splot/pull/2368))
+- deep slop, duplication, and wasted-work cleanup ([#2369](https://github.com/splotlabs/splot/pull/2369))
+- *(recon)* finish missing-docs cleanup; per-file audit ledger ([#2371](https://github.com/splotlabs/splot/pull/2371))
+- *(encode)* reuse identical streams and reduce encoder CI work ([#2373](https://github.com/splotlabs/splot/pull/2373))
+
 ## [0.5.0](https://github.com/splotlabs/splot/compare/v0.4.0...v0.5.0) - 2026-12-10
 
 ### Added
