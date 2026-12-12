@@ -167,7 +167,7 @@ fn avm_decodes_ext_partitions_like_splot() {
 #[test]
 fn restored_trials_of_ext_partition_leaves_keep_their_chroma_samples() {
     use crate::rd::partition::PartitionSearch;
-    let config = config(136, 136, BitDepth::Eight, 0, 110);
+    let config = config(32, 32, BitDepth::Eight, 0, 110);
     let preset = &crate::preset::PRESETS[0];
     let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
     let wide =

@@ -167,14 +167,15 @@ jobs:
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-  # Distribute adjacent encoder tests across runners. The CLI job also runs both crates' doctests.
+  # Each shard builds both encoder test targets. Reuse the first build for
+  # encoder doctests. The CLI is binary-only and uses different decoder features.
   test-encode:
     name: ${{ matrix.shard == 'cli' && 'test-cli' || format('test-encode ({0})', matrix.shard) }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, cli]
+        shard: [1, 2, cli]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -210,11 +211,13 @@ jobs:
           (( ${#tests[@]} > 0 ))
           cargo "${cargo_args[@]}" -- --exact "${tests[@]}"
 
-      - name: Test splot-cli and encoder doctests
+      - name: Test encoder documentation
+        if: matrix.shard == 1
+        run: cargo test -p splot-encode --doc --locked
+
+      - name: Test splot-cli
         if: matrix.shard == 'cli'
-        run: |
-          cargo test -p splot-cli --all-targets --locked
-          cargo test -p splot-cli -p splot-encode --doc --locked
+        run: cargo test -p splot-cli --all-targets --locked
 
   decode-release:
     runs-on: ubuntu-latest
