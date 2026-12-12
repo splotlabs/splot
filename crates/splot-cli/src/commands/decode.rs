@@ -601,12 +601,6 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     let input = File::open(&args.input)
         .map(BufReader::new)
         .with_context(|| format!("failed to read input file: {}", args.input.display()))?;
-    let options = options.with_independent_input(
-        matches!(
-            output_format,
-            DecodeOutputFormat::Raw | DecodeOutputFormat::Y4m
-        ) && input.get_ref().metadata().is_ok_and(|info| info.is_file()),
-    );
     let context = DecodeContext::new(
         DecodeRuntimeConfig::new(args.threads).with_frame_delay(args.frame_delay),
     )?;
@@ -628,12 +622,16 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         (DecodeOutputFormat::Raw, Some(path)) if cfg!(unix) && path == Path::new("/dev/null") => {
             context.decode_discard_reader(input, options)
         }
-        (DecodeOutputFormat::Raw, Some(path)) => publish_output(path, RAW_OUTPUT, |writer| {
-            context.decode_raw_reader(input, options, writer)
-        }),
-        (DecodeOutputFormat::Y4m, Some(path)) => publish_output(path, Y4M_OUTPUT, |writer| {
-            context.decode_y4m_reader(input, options, writer)
-        }),
+        (DecodeOutputFormat::Raw, Some(path)) => {
+            publish_output(path, RAW_OUTPUT, &options, |writer, options| {
+                context.decode_raw_reader(input, options, writer)
+            })
+        }
+        (DecodeOutputFormat::Y4m, Some(path)) => {
+            publish_output(path, Y4M_OUTPUT, &options, |writer, options| {
+                context.decode_y4m_reader(input, options, writer)
+            })
+        }
         (DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw, None) => {
             anyhow::bail!("decode output target was not resolved");
         }
@@ -711,9 +709,16 @@ const RAW_OUTPUT: OutputArtifact = OutputArtifact {
 fn publish_output(
     path: &Path,
     artifact: OutputArtifact,
-    write: impl FnOnce(&mut (dyn io::Write + Send)) -> core::result::Result<(), DecodeError>,
+    options: &DecodeOptions,
+    write: impl FnOnce(
+        &mut (dyn io::Write + Send),
+        DecodeOptions,
+    ) -> core::result::Result<(), DecodeError>,
 ) -> core::result::Result<(), DecodeError> {
-    publish_output_with(path, artifact, write, |error| {
+    let decode = |writer: &mut (dyn io::Write + Send), published_on_success| {
+        write(writer, options.with_independent_input(published_on_success))
+    };
+    publish_output_with(path, artifact, decode, |error| {
         matches!(error, DecodeError::Output {
             source: DecodeOutputError::Io { source, .. },
         } if source.kind() == io::ErrorKind::BrokenPipe)
@@ -724,7 +729,8 @@ pub(super) fn publish_composite(
     path: &Path,
     write: impl FnOnce(&mut (dyn io::Write + Send)) -> Result<()>,
 ) -> Result<()> {
-    publish_output_with(path, RAW_OUTPUT, write, |error| {
+    let composite = |writer: &mut (dyn io::Write + Send), _| write(writer);
+    publish_output_with(path, RAW_OUTPUT, composite, |error| {
         error.chain().any(|cause| {
             cause
                 .downcast_ref::<io::Error>()
@@ -736,7 +742,7 @@ pub(super) fn publish_composite(
 fn publish_output_with<E: From<DecodeError>>(
     path: &Path,
     artifact: OutputArtifact,
-    write: impl FnOnce(&mut (dyn io::Write + Send)) -> Result<(), E>,
+    write: impl FnOnce(&mut (dyn io::Write + Send), bool) -> Result<(), E>,
     ignore_stream_error: impl FnOnce(&E) -> bool,
 ) -> Result<(), E> {
     if is_stdout_path(path) {
@@ -757,7 +763,7 @@ fn publish_output_with<E: From<DecodeError>>(
         temp: None,
         write_error: None,
     };
-    if let Err(error) = write(&mut output) {
+    if let Err(error) = write(&mut output, true) {
         let error = output.write_error.map_or(error, E::from);
         if let Some((file, path)) = output.temp {
             drop(file);
@@ -842,11 +848,11 @@ impl io::Write for AtomicOutput<'_> {
 fn write_stream_output<E: From<DecodeError>>(
     output: impl io::Write + Send,
     artifact: OutputArtifact,
-    write: impl FnOnce(&mut (dyn io::Write + Send)) -> Result<(), E>,
+    write: impl FnOnce(&mut (dyn io::Write + Send), bool) -> Result<(), E>,
     ignore_error: impl FnOnce(&E) -> bool,
 ) -> Result<(), E> {
     let mut output = BufWriter::new(output);
-    let result = write(&mut output).and_then(|()| {
+    let result = write(&mut output, false).and_then(|()| {
         output
             .flush()
             .map_err(|source| E::from(output_io(artifact.write_stream_operation, source)))
