@@ -1601,13 +1601,8 @@ impl StripeChain<'_> {
     }
 
     fn plane_subsampling(&self, plane_id: PlaneId) -> (usize, usize) {
-        match plane_id {
-            PlaneId::Y => (0, 0),
-            PlaneId::U | PlaneId::V => (
-                usize::from(self.pixel_format.subsampling_x()),
-                usize::from(self.pixel_format.subsampling_y()),
-            ),
-        }
+        let (sx, sy) = self.pixel_format.plane_subsampling(plane_id);
+        (usize::from(sx), usize::from(sy))
     }
 
     #[expect(clippy::too_many_arguments)]

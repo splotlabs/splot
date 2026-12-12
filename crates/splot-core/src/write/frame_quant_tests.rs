@@ -3,19 +3,17 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::test_bits::reader_at_zero;
     use super::*;
-    use crate::bitio::BitReader;
+    
     use crate::headers::frame::{
         QmSetLevels, parse_delta_q_params, parse_lossless_info, parse_quantization_params,
         parse_setup_qm_params, read_delta_q,
     };
     use crate::headers::sequence::BitDepthIdc;
-    use crate::span::ByteOffset;
+    
     use crate::test_bits::Bits;
     use crate::test_support::{base_seq, seg_params};
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
-    }
     fn quant_params(base_q_idx: u32) -> QuantizationParams {
         QuantizationParams {
             base_q_idx, delta_q_y_dc: 0, delta_q_u_dc: 0, delta_q_u_ac: 0,
@@ -31,7 +29,7 @@ mod tests {
             let mut w = BitWriter::new();
             write_read_delta_q(&mut w, value).unwrap();
             assert_eq!(w.bit_len(), if value == 0 { 1 } else { 8 });
-            assert_eq!(read_delta_q(&mut reader(&w.into_bytes())).unwrap(), value);
+            assert_eq!(read_delta_q(&mut reader_at_zero(&w.into_bytes())).unwrap(), value);
         }
         for bad in [64, -65, i32::MAX, i32::MIN] {
             let mut w = BitWriter::new();
@@ -43,12 +41,12 @@ mod tests {
     fn quantization_params_round_trip_and_rejects() {
         let roundtrip = |bits: Bits, seq: &SequenceHeader, tip: bool| {
             let data = bits.into_bytes();
-            let mut rd = reader(&data);
+            let mut rd = reader_at_zero(&data);
             let params = parse_quantization_params(&mut rd, seq, tip).unwrap();
             let mut w = BitWriter::new();
             write_quantization_params(&mut w, &params, seq, tip).unwrap();
             assert_eq!(w.bit_len(), rd.consumed_bits());
-            assert_eq!(parse_quantization_params(&mut reader(&w.into_bytes()), seq, tip).unwrap(), params);
+            assert_eq!(parse_quantization_params(&mut reader_at_zero(&w.into_bytes()), seq, tip).unwrap(), params);
         };
         let mut b = Bits::default(); b.f(100, 8);
         roundtrip(b, &base_seq(), false);
@@ -90,12 +88,12 @@ mod tests {
         let mut qm = qm_disabled();
         let mut w = BitWriter::new();
         write_setup_qm_params(&mut w, &qm, &seq_qm, false).unwrap();
-        assert_eq!(parse_setup_qm_params(&mut reader(&w.into_bytes()), &seq_qm, false).unwrap(), qm);
+        assert_eq!(parse_setup_qm_params(&mut reader_at_zero(&w.into_bytes()), &seq_qm, false).unwrap(), qm);
         qm.using_qmatrix = true;
         qm.levels[0] = QmSetLevels { qm_y: 3, qm_u: 4, qm_v: 5 };
         let mut w = BitWriter::new();
         write_setup_qm_params(&mut w, &qm, &seq_qm, false).unwrap();
-        assert_eq!(parse_setup_qm_params(&mut reader(&w.into_bytes()), &seq_qm, false).unwrap(), qm);
+        assert_eq!(parse_setup_qm_params(&mut reader_at_zero(&w.into_bytes()), &seq_qm, false).unwrap(), qm);
         let mut bad_qm = qm;
         bad_qm.levels[1].qm_y = 1;
         let mut w = BitWriter::new();
@@ -106,7 +104,7 @@ mod tests {
         ] {
             let mut w = BitWriter::new();
             write_delta_q_params(&mut w, &dq, base_q).unwrap();
-            assert_eq!(parse_delta_q_params(&mut reader(&w.into_bytes()), base_q).unwrap(), dq);
+            assert_eq!(parse_delta_q_params(&mut reader_at_zero(&w.into_bytes()), base_q).unwrap(), dq);
         }
         for (base_q, dq) in [
             (0, DeltaQParams { delta_q_present: true, delta_q_res: 0 }),
@@ -118,10 +116,10 @@ mod tests {
         }
         let (seg, seq, qp, qm_off) = (seg_params(false), base_seq(), quant_params(0), qm_disabled());
         let dq = DeltaQParams { delta_q_present: false, delta_q_res: 0 };
-        let info = parse_lossless_info(&mut reader(&[]), &seq, &qp, &qm_off, &dq, &seg, 8).unwrap();
+        let info = parse_lossless_info(&mut reader_at_zero(&[]), &seq, &qp, &qm_off, &dq, &seg, 8).unwrap();
         let mut w = BitWriter::new();
         write_lossless_info(&mut w, &info, &seq, &qp, &qm_off, &dq, &seg, 8).unwrap();
-        assert_eq!(parse_lossless_info(&mut reader(&w.into_bytes()), &seq, &qp, &qm_off, &dq, &seg, 8).unwrap(), info);
+        assert_eq!(parse_lossless_info(&mut reader_at_zero(&w.into_bytes()), &seq, &qp, &qm_off, &dq, &seg, 8).unwrap(), info);
         let mut bad_info = info;
         bad_info.coded_lossless = !bad_info.coded_lossless;
         let mut w = BitWriter::new();

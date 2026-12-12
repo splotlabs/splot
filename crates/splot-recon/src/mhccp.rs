@@ -632,10 +632,7 @@ mod tests {
     use crate::math::round2_i32;
 
     fn lcg(state: &mut u64) -> u32 {
-        *state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (*state >> 33) as u32
+        crate::lcg_next(state) as u32
     }
 
     /// Q3 luma of `CflRef[0]` value `v`, with random fraction bits.

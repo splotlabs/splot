@@ -99,15 +99,13 @@ impl<'a, T: ReconSample> DecodedFrameHashInput<'a, T> {
     }
 
     /// Returns the exact number of bytes that `Self::write_to` will emit.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn byte_len(&self) -> Result<usize> {
         visible_byte_len(self.frame.info())
     }
 
     /// Writes canonical decoded output sample bytes to `writer`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn write_to<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
         let bit_depth = self.frame.bit_depth();
         for plane in self.planes() {
@@ -154,8 +152,7 @@ impl<'a, T: ReconSample> DecodedFrameHashInput<'a, T> {
 }
 
 /// Returns the exact number of canonical decoded-output sample bytes a frame described by `info` serializes to.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn visible_byte_len(info: DecodedFrameInfo) -> Result<usize> {
     let bps = bytes_per_sample(info.bit_depth());
     let luma = info.visible_luma_rect().size();
@@ -188,8 +185,7 @@ const fn bytes_per_sample(bit_depth: BitDepth) -> usize {
 }
 
 /// Writes the visible plane in raw output order.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
     bit_depth: BitDepth,
     plane: crate::PlaneRef<'_, T>,

@@ -47,37 +47,59 @@ const WIENER_FILTERS_420: [[[u16; 2]; 2]; 2] = [[[1, 1], [1, 1]], [[2, 0], [2, 0
 
 /// Caller-resolved parameters for AV2 § 7.20.3 chroma Wiener NS filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub struct WienerNsChromaFilter<'a> {
+    /// Block origin x in chroma-plane samples.
     pub x: usize,
+    /// Block origin y in chroma-plane samples.
     pub y: usize,
+    /// Block width in samples.
     pub width: usize,
+    /// Block height in samples.
     pub height: usize,
+    /// Stride of the output rows in samples.
     pub output_stride: usize,
+    /// Sample bit depth.
     pub bit_depth: BitDepth,
+    /// Chroma Wiener NS coefficients.
     pub coeffs: &'a [i16; WIENER_NS_CHROMA_COEFFS],
+    /// Horizontal chroma subsampling shift.
     pub subsampling_x: u8,
+    /// Vertical chroma subsampling shift.
     pub subsampling_y: u8,
+    /// First luma column of the source area.
     pub luma_start_x: usize,
+    /// Last luma column of the source area (inclusive).
     pub luma_end_x: usize,
+    /// Frame height in mi rows.
     pub mi_rows: usize,
+    /// CFL downsampled-filter index (0..=3).
     pub cfl_ds_filter_index: u8,
 }
 
 /// Subset of `WienerNsChromaFilter` governing § 7.20.3 `get_luma_sample`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub struct WienerNsChromaLumaWindow {
+    /// Block origin x in chroma-plane samples.
     pub x: usize,
+    /// Block origin y in chroma-plane samples.
     pub y: usize,
+    /// Block width in samples.
     pub width: usize,
+    /// Block height in samples.
     pub height: usize,
+    /// Sample bit depth.
     pub bit_depth: BitDepth,
+    /// Horizontal chroma subsampling shift.
     pub subsampling_x: u8,
+    /// Vertical chroma subsampling shift.
     pub subsampling_y: u8,
+    /// First luma column of the source area.
     pub luma_start_x: usize,
+    /// Last luma column of the source area (inclusive).
     pub luma_end_x: usize,
+    /// Frame height in mi rows.
     pub mi_rows: usize,
+    /// CFL downsampled-filter index (0..=3).
     pub cfl_ds_filter_index: u8,
 }
 
@@ -217,9 +239,8 @@ pub(crate) fn wiener_ns_filter_chroma_block_padded_into<O: ReconSample, T: Recon
 }
 
 /// Applies chroma Wiener NS filtering from padded `(chroma_rows, col)` and optional luma rows.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSample>(
     backend: SimdBackend,
     output: &mut [O],
@@ -369,8 +390,7 @@ fn prepare_chroma_padded<T: ReconSample>(
 }
 
 /// The § 7.20.3 `get_luma_sample` value at every position of the padded chroma window.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
     backend: SimdBackend,
     window: &WienerNsChromaLumaWindow,

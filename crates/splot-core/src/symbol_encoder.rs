@@ -6,10 +6,11 @@
 //! This module provides an I/O-free writer for the generic AV2 v1.0.0 § 8.2 symbol-decoder primitive (`docs/spec/av2/1.0.0/08-parsing-process.md#s-8-2`). It deliberately stops before § 8.3 syntax-element CDF selection, tile CDF lifecycle, coefficient syntax, and coded tile traversal.
 
 use crate::error::SymbolCdfErrorKind;
+use crate::headers::frame::size::floor_log2_u32;
 use crate::symbol::{
     CDF_COUNT_SHIFT, CDF_PROB_SCALE, CdfStorage, CdfUpdateMode, CdfValidationMode, EC_PROB_SHIFT,
-    MAX_LITERAL_BITS, RATE_BITS, SYMBOL_RANGE_INIT, Symbol, counted, floor_log2, trusted_rate,
-    update_cdf, validate_cdf_shape,
+    MAX_LITERAL_BITS, RATE_BITS, SYMBOL_RANGE_INIT, Symbol, counted, trusted_rate, update_cdf,
+    validate_cdf_shape,
 };
 use crate::tables::conversion::{PARA_ADJUSTMENT_LIST, PROB_INC};
 use crate::write::{WriteError, WriteResult};
@@ -426,7 +427,7 @@ impl SymbolEncoder {
         symbol: usize,
     ) -> WriteResult<()> {
         let (cur, width) = self.symbol_interval(cdf, n, symbol)?;
-        let bits = SYMBOL_VALUE_BITS - floor_log2(width);
+        let bits = SYMBOL_VALUE_BITS - floor_log2_u32(width);
         self.reserve(u64::from(bits), 1)?;
         self.low = (self.low + u64::from(cur)) << bits;
         self.range = width << bits;

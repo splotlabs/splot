@@ -38,9 +38,8 @@ impl<T: ReconSample> Plane<T> {
     }
 
     /// Creates a plane from owned sample storage.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[expect(clippy::needless_pass_by_value)]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn from_vec(
         storage_size: PlaneSize,
         stride_samples: usize,
@@ -56,8 +55,7 @@ impl<T: ReconSample> Plane<T> {
     }
 
     /// `Self::from_vec` over aligned plane storage, without a copy.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn from_buf(
         storage_size: PlaneSize,
         stride_samples: usize,

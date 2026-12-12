@@ -690,7 +690,7 @@ pub(super) fn check_frame_header_copy(
     ) {
         let structure_start_bit = 2u64.saturating_add(recorded.header_bits.num_frame_header_bits());
         let mut structure_reader = BitReader::new(obu.payload, obu.payload_offset());
-        if skip_bits(&mut structure_reader, structure_start_bit) {
+        if structure_reader.skip_bits(structure_start_bit).is_ok() {
             tile_group_structure_checks(
                 obu,
                 &mut structure_reader,
@@ -701,18 +701,6 @@ pub(super) fn check_frame_header_copy(
             );
         }
     }
-}
-
-pub(super) fn skip_bits(reader: &mut BitReader<'_>, bits: u64) -> bool {
-    let mut remaining = bits;
-    while remaining > 0 {
-        let chunk = remaining.min(32) as u32;
-        if reader.read_bits(chunk).is_err() {
-            return false;
-        }
-        remaining -= u64::from(chunk);
-    }
-    true
 }
 
 impl ValidatorContext {

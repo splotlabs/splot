@@ -52,35 +52,26 @@ impl PlaneScaling {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    pub(crate) fn of_reference(
+    fn of_reference_scaled(
         reference: DecodedFrameInfo,
-        frame: PlaneSize,
         sub_x: u32,
         sub_y: u32,
+        scale_x: i32,
+        scale_y: i32,
     ) -> Self {
-        let coded = reference.coded_luma_size();
-        derive_plane_scaling_from_scale(
-            0,
-            0,
-            0,
-            0,
-            sub_x,
-            sub_y,
-            scale_dimension(coded.width() as i32, frame.width() as i32),
-            scale_dimension(coded.height() as i32, frame.height() as i32),
-            0,
-            0,
-            false,
-        )
-        .with_reference_storage(reference.storage_luma_size(), sub_x, sub_y)
+        derive_plane_scaling_from_scale(0, 0, 0, 0, sub_x, sub_y, scale_x, scale_y, 0, 0, false)
+            .with_reference_storage(reference.storage_luma_size(), sub_x, sub_y)
     }
 
     pub(crate) fn of_reference_planes(reference: DecodedFrameInfo, frame: PlaneSize) -> [Self; 2] {
         let format = reference.pixel_format();
         let (sub_x, sub_y) = (format.subsampling_x() as u32, format.subsampling_y() as u32);
+        let coded = reference.coded_luma_size();
+        let scale_x = scale_dimension(coded.width() as i32, frame.width() as i32);
+        let scale_y = scale_dimension(coded.height() as i32, frame.height() as i32);
         [
-            Self::of_reference(reference, frame, 0, 0),
-            Self::of_reference(reference, frame, sub_x, sub_y),
+            Self::of_reference_scaled(reference, 0, 0, scale_x, scale_y),
+            Self::of_reference_scaled(reference, sub_x, sub_y, scale_x, scale_y),
         ]
     }
 

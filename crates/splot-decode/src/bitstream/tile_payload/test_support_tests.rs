@@ -3,10 +3,11 @@
 
 //! Shared tile-payload test helpers.
 
-use splot_core::symbol::{CdfUpdateMode, Symbol};
+use splot_core::span::ByteOffset;
+use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
 use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 
-use super::cdf::{FrameCdfSubset, TileCdfSelector};
+use super::cdf::{FrameCdfSubset, TileCdfSelector, TileCdfSubset};
 
 pub(crate) fn encode_symbol_sequence(sequence: &[(TileCdfSelector, u8)]) -> Vec<u8> {
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
@@ -21,4 +22,42 @@ pub(crate) fn encode_symbol_sequence(sequence: &[(TileCdfSelector, u8)]) -> Vec<
         .unwrap();
     }
     encoder.finish().unwrap().into_bytes()
+}
+
+pub(crate) fn symbol_decoder(
+    payload: &[u8],
+    base: ByteOffset,
+    mode: CdfUpdateMode,
+) -> SymbolDecoder<'_> {
+    SymbolDecoder::with_base_and_config(
+        payload,
+        base,
+        SymbolDecoderConfig::new().with_cdf_update_mode(mode),
+    )
+    .unwrap()
+}
+
+pub(crate) fn write_symbol(
+    tile: &mut TileCdfSubset,
+    encoder: &mut SymbolEncoder,
+    selector: TileCdfSelector,
+    symbol: u8,
+) {
+    tile.with_row_mut(selector, |row| {
+        encoder.write_symbol_u16(row, Symbol::new(symbol))
+    })
+    .unwrap()
+    .unwrap();
+}
+
+pub(crate) fn try_write_symbol(
+    tile: &mut TileCdfSubset,
+    encoder: &mut SymbolEncoder,
+    selector: TileCdfSelector,
+    symbol: u8,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tile.with_row_mut(selector, |row| {
+        encoder.write_symbol_u16(row, Symbol::new(symbol))
+    })??;
+    Ok(())
 }

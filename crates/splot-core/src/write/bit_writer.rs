@@ -441,10 +441,8 @@ impl BitWriter {
 mod tests {
     use super::*;
     use crate::bitio::BitReader;
-    use crate::span::ByteOffset;
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
-    }
+
+    use crate::test_bits::reader_at_zero;
     #[test]
     fn writes_msb_first_matching_the_reader_doctest() {
         let mut writer = BitWriter::new();
@@ -468,7 +466,7 @@ mod tests {
             w2.write_flag(f).unwrap();
         }
         let w2_bytes = w2.into_bytes();
-        let mut r = reader(&w2_bytes);
+        let mut r = reader_at_zero(&w2_bytes);
         assert!(r.read_flag().unwrap());
         assert!(!r.read_flag().unwrap());
         assert!(r.read_flag().unwrap());
@@ -639,7 +637,11 @@ mod tests {
             let mut writer = BitWriter::new();
             writer.write_ns(value, 5).unwrap();
             let bytes = writer.into_bytes();
-            assert_eq!(reader(&bytes).read_ns(5).unwrap(), value, "ns({value}, 5)");
+            assert_eq!(
+                reader_at_zero(&bytes).read_ns(5).unwrap(),
+                value,
+                "ns({value}, 5)"
+            );
         }
     }
     fn read_tu(r: &mut BitReader<'_>, mx: u32) -> u32 {
@@ -657,7 +659,11 @@ mod tests {
                 let mut writer = BitWriter::new();
                 writer.write_tu(value, mx).unwrap();
                 let bytes = writer.into_bytes();
-                assert_eq!(read_tu(&mut reader(&bytes), mx), value, "tu({value}, {mx})");
+                assert_eq!(
+                    read_tu(&mut reader_at_zero(&bytes), mx),
+                    value,
+                    "tu({value}, {mx})"
+                );
             }
         }
         let mut max = BitWriter::new();
@@ -683,7 +689,7 @@ mod tests {
         dest.write_bits(0b11, 2).unwrap(); // dest starts mid-byte (2 bits)
         dest.append(&scratch).unwrap();
         let bytes = dest.into_bytes();
-        let mut r = reader(&bytes);
+        let mut r = reader_at_zero(&bytes);
         assert_eq!(r.read_bits(2).unwrap(), 0b11);
         assert_eq!(r.read_bit().unwrap(), 1);
         assert_eq!(r.read_bits(3).unwrap(), 0b010);
@@ -707,7 +713,7 @@ mod tests {
             let mut writer = BitWriter::new();
             writer.write_trailing_bits(nb).unwrap();
             let bytes = writer.into_bytes();
-            let mut r = reader(&bytes);
+            let mut r = reader_at_zero(&bytes);
             crate::obu::parse_trailing_bits(&mut r, nb).unwrap();
         }
         let mut one = BitWriter::new();

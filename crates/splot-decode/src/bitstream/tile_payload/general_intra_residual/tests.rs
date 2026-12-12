@@ -3,9 +3,10 @@
 
 //! Unit tests for general intra transform-block coefficient decode helpers.
 
+use crate::bitstream::tile_payload::symbol_decoder;
 use splot_core::segment::MAX_SEGMENTS;
 use splot_core::span::ByteOffset;
-use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoderConfig};
+use splot_core::symbol::{CdfUpdateMode, Symbol};
 use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, TX_WIDTH_LOG2};
 
@@ -13,15 +14,6 @@ use super::*;
 use crate::bitstream::tile_payload::TileCoeffFrameFacts;
 
 const PAYLOAD: [u8; 2] = [0x00, 0x80];
-
-fn symbol_decoder_for_payload(payload: &[u8]) -> SymbolDecoder<'_> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        ByteOffset::new(0),
-        SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Disabled),
-    )
-    .unwrap()
-}
 
 fn tile_cdfs() -> TileCdfSubset {
     crate::bitstream::tile_payload::FrameCdfSubset::from_defaults().tile_copy()
@@ -499,7 +491,7 @@ fn writer_uses_sequence_selected_transform_partition_cdf() {
                 3,
             ),
         ]);
-        let mut symbols = symbol_decoder_for_payload(&payload);
+        let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
         let partition = read_luma_tx_partition_type(
             &mut tile_cdfs(),
             &mut symbols,
@@ -537,7 +529,8 @@ fn sequence_partition_reduction_suppresses_one_axis_four_way_symbol() {
             1,
         ),
     ]);
-    let mut full_symbols = symbol_decoder_for_payload(&full_payload);
+    let mut full_symbols =
+        symbol_decoder(&full_payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     assert_eq!(
         read_luma_tx_partition_type(
             &mut tile_cdfs(),
@@ -562,7 +555,11 @@ fn sequence_partition_reduction_suppresses_one_axis_four_way_symbol() {
         },
         1,
     )]);
-    let mut reduced_symbols = symbol_decoder_for_payload(&reduced_payload);
+    let mut reduced_symbols = symbol_decoder(
+        &reduced_payload,
+        ByteOffset::new(0),
+        CdfUpdateMode::Disabled,
+    );
     assert_eq!(
         read_luma_tx_partition_type(
             &mut tile_cdfs(),
@@ -625,7 +622,7 @@ fn writer_produced_narrow_four_and_five_way_partitions_are_nonconforming() {
             ),
         ];
         let payload = encode_transform_symbols(&sequence);
-        let mut symbols = symbol_decoder_for_payload(&payload);
+        let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
         let mut cdfs = tile_cdfs();
         let block_size = BlockSize::new(block_size_index).unwrap();
         let max_tx_size = LumaTransformPartitionContext::new(block_size).max_tx_size();
@@ -765,7 +762,7 @@ fn assert_missing_luma_context_is_atomic(
 ) {
     let mut cdfs = tile_cdfs();
     let cdfs_before = cdfs.clone();
-    let mut symbols = symbol_decoder_for_payload(&PAYLOAD);
+    let mut symbols = symbol_decoder(&PAYLOAD, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let symbol_count_before = symbols.symbol_count();
     let consumed_bits_before = symbols.consumed_bits();
 
@@ -829,7 +826,7 @@ fn ensure_with_test_payload_fsc_and_policy(
     payload: &[u8],
 ) -> Result<TransformToolResidualMetadata, GeneralIntraResidualError> {
     let mut cdfs = tile_cdfs();
-    let mut symbols = symbol_decoder_for_payload(payload);
+    let mut symbols = symbol_decoder(payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     ensure_transform_tool_residual_handoff(
         &mut cdfs,
         &mut symbols,
@@ -860,7 +857,7 @@ fn lossless_intra_transform_handoff_forces_dct_without_tx_type_or_ist_reads() {
         2,
     );
     let mut cdfs = tile_cdfs();
-    let mut symbols = symbol_decoder_for_payload(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let metadata = ensure_transform_tool_residual_handoff(
         &mut cdfs,
@@ -889,7 +886,7 @@ fn lossless_intra_transform_handoff_forces_dct_without_tx_type_or_ist_reads() {
 fn lossless_fsc_luma_transform_handoff_retains_idtx_without_tx_type_read() {
     let payload = intra_tx_type_set1_payload(TX_8X8, 1);
     let mut cdfs = tile_cdfs();
-    let mut symbols = symbol_decoder_for_payload(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let metadata = ensure_transform_tool_residual_handoff(
         &mut cdfs,
@@ -917,7 +914,7 @@ fn lossless_fsc_luma_transform_handoff_retains_idtx_without_tx_type_read() {
 #[test]
 fn lossless_fsc_chroma_transform_handoff_follows_luma_idtx() {
     let mut cdfs = tile_cdfs();
-    let mut symbols = symbol_decoder_for_payload(&PAYLOAD);
+    let mut symbols = symbol_decoder(&PAYLOAD, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let metadata = ensure_transform_tool_residual_handoff(
         &mut cdfs,
@@ -1123,7 +1120,7 @@ const INTER_SET_EOB: usize = 10;
 fn read_inter_tx_type_from_symbols(tx_set: usize, sequence: &[(TileCdfSelector, u8)]) -> usize {
     let payload = encode_transform_symbols(sequence);
     let mut cdfs = tile_cdfs();
-    let mut symbols = symbol_decoder_for_payload(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     read_active_inter_transform_type(
         &mut cdfs,
         &mut symbols,
@@ -1559,7 +1556,7 @@ fn lossless_chroma_transform_handoff_skips_cctx_read() {
     let facts = input;
     let payload = encode_transform_symbols(&[(TileCdfSelector::CctxType, 1)]);
     let mut cdfs = tile_cdfs();
-    let mut symbols = symbol_decoder_for_payload(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let metadata = ensure_transform_tool_residual_handoff(
         &mut cdfs,
@@ -1592,7 +1589,7 @@ fn chroma_transform_handoff_skips_cctx_read_when_geometry_disallows() {
             [(false, None, 0), (true, Some(1), 1)]
         {
             let mut cdfs = tile_cdfs();
-            let mut symbols = symbol_decoder_for_payload(&payload);
+            let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
             let metadata = ensure_transform_tool_residual_handoff(
                 &mut cdfs,
@@ -1635,7 +1632,7 @@ fn lossless_inter_luma_transform_handoff_reads_tx_type_metadata() {
         let facts = lossless_frame_facts();
         let payload = encode_transform_symbols(&[(TileCdfSelector::LosslessInterTxType, symbol)]);
         let mut cdfs = tile_cdfs();
-        let mut symbols = symbol_decoder_for_payload(&payload);
+        let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
         let metadata = ensure_transform_tool_residual_handoff(
             &mut cdfs,
@@ -1664,7 +1661,7 @@ fn lossless_inter_luma_transform_handoff_reads_tx_type_metadata() {
 fn lossless_inter_luma_transform_handoff_large_tx_implies_idtx_without_symbol() {
     let facts = lossless_frame_facts();
     let mut cdfs = tile_cdfs();
-    let mut symbols = symbol_decoder_for_payload(&[]);
+    let mut symbols = symbol_decoder(&[], ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let metadata = ensure_transform_tool_residual_handoff(
         &mut cdfs,
@@ -1693,7 +1690,7 @@ fn lossless_inter_chroma_transform_handoff_skips_tx_type_metadata() {
     let facts = lossless_frame_facts();
     let payload = encode_transform_symbols(&[(TileCdfSelector::LosslessInterTxType, 1)]);
     let mut cdfs = tile_cdfs();
-    let mut symbols = symbol_decoder_for_payload(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let metadata = ensure_transform_tool_residual_handoff(
         &mut cdfs,

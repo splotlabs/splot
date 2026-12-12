@@ -75,8 +75,7 @@ pub(crate) fn predict_intra_smooth_rect_into<T: ReconSample>(
 }
 
 /// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,
@@ -231,8 +230,7 @@ pub struct IntraSmoothFrameRequest {
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Writes the § 7.13.2.13 prediction of one block in place using `backend`, reading its edges straight from the frame.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn predict_intra_smooth_in_frame_with(
         &mut self,
         backend: SimdBackend,

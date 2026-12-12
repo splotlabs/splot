@@ -30,6 +30,7 @@ pub mod hls_state;
 pub mod ivf;
 pub mod leb128;
 pub mod level;
+pub mod math;
 pub mod obu;
 pub mod segment;
 pub mod simd;

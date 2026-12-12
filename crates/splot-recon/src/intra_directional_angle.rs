@@ -55,8 +55,7 @@ impl IntraDirectionalAngle {
     };
 
     /// Creates a supported one-sided directional angle from an AV2 pAngle.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn try_from_p_angle(p_angle: u16) -> Result<Self> {
         if Self::derivative_for(p_angle).is_some() {
             Ok(Self { p_angle })
@@ -163,8 +162,7 @@ impl IntraMiddleDirectionalAngle {
     };
 
     /// Creates a supported middle directional angle from an AV2 pAngle.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn try_from_p_angle(p_angle: u16) -> Result<Self> {
         if p_angle > ZONE_1_MAX && p_angle < ZONE_3_MIN {
             Ok(Self { p_angle })
@@ -294,8 +292,7 @@ pub(crate) fn predict_intra_directional_angle_rect_into<T: ReconSample>(
 }
 
 /// Writes a supported one-sided AV2 §7.13.2.8 directional prediction into caller storage using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_directional_angle_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,
@@ -338,8 +335,7 @@ pub(crate) fn predict_intra_middle_directional_angle_rect_into<T: ReconSample>(
 }
 
 /// Writes a supported middle AV2 §7.13.2.8 directional prediction into caller storage using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_middle_directional_angle_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,
@@ -365,8 +361,7 @@ pub fn predict_intra_middle_directional_angle_rect_into_with<T: ReconSample>(
 }
 
 /// Writes a supported luma IDIF middle AV2 §7.13.2.8 directional prediction (`enableIdif == 1`) into caller storage using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_middle_directional_angle_rect_idif_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,
@@ -389,9 +384,8 @@ pub fn predict_intra_middle_directional_angle_rect_idif_into_with<T: ReconSample
 }
 
 /// Writes a luma IDIF middle directional prediction with AV2 §5.20.5.5 `MrlIndex` using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,
@@ -444,8 +438,7 @@ pub(crate) fn predict_intra_directional_angle_rect_one_sided_idif_into<T: ReconS
 }
 
 /// Writes a supported luma IDIF one-sided AV2 §7.13.2.8 directional prediction into caller storage using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,
@@ -490,9 +483,8 @@ pub(crate) fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into<T: Re
 }
 
 /// Writes a supported luma IDIF one-sided directional prediction at a §5.20.5.5 `mrl_index` using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,

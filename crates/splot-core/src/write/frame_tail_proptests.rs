@@ -3,16 +3,14 @@
 
 #[cfg(test)]
 mod proptests {
+    use crate::test_bits::reader_at_zero;
     use super::*;
-    use crate::bitio::BitReader;
+    
     use crate::headers::frame::{parse_film_grain_config, parse_intra_tail, read_tx_mode};
-    use crate::span::ByteOffset;
+    
     use proptest::prelude::*;
     fn pack(bits: &[bool]) -> Vec<u8> {
         crate::test_bits::Bits::pack_padded(bits, 8)
-    }
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
     }
     prop_compose! {
         fn arbitrary_input()(
@@ -44,11 +42,11 @@ mod proptests {
         #[test]
         fn tx_mode_round_trips(coded_lossless in any::<bool>(), bit in any::<bool>()) {
             let packed = pack(&[bit]);
-            if let Ok(mode) = read_tx_mode(&mut reader(&packed), coded_lossless) {
+            if let Ok(mode) = read_tx_mode(&mut reader_at_zero(&packed), coded_lossless) {
                 let mut writer = BitWriter::new();
                 write_tx_mode(&mut writer, mode, coded_lossless).unwrap();
                 let written = writer.into_bytes();
-                let reparsed = read_tx_mode(&mut reader(&written), coded_lossless).unwrap();
+                let reparsed = read_tx_mode(&mut reader_at_zero(&written), coded_lossless).unwrap();
                 prop_assert_eq!(reparsed, mode);
             }
         }
@@ -58,11 +56,11 @@ mod proptests {
             bits in proptest::collection::vec(any::<bool>(), 0..32),
         ) {
             let packed = pack(&bits);
-            if let Ok(fg) = parse_film_grain_config(&mut reader(&packed), &input) {
+            if let Ok(fg) = parse_film_grain_config(&mut reader_at_zero(&packed), &input) {
                 let mut writer = BitWriter::new();
                 write_film_grain_config(&mut writer, &fg, &input).unwrap();
                 let written = writer.into_bytes();
-                let reparsed = parse_film_grain_config(&mut reader(&written), &input).unwrap();
+                let reparsed = parse_film_grain_config(&mut reader_at_zero(&written), &input).unwrap();
                 prop_assert_eq!(reparsed, fg);
             }
         }
@@ -72,11 +70,11 @@ mod proptests {
             bits in proptest::collection::vec(any::<bool>(), 0..32),
         ) {
             let packed = pack(&bits);
-            if let Ok(tail) = parse_intra_tail(&mut reader(&packed), &input) {
+            if let Ok(tail) = parse_intra_tail(&mut reader_at_zero(&packed), &input) {
                 let mut writer = BitWriter::new();
                 write_intra_tail(&mut writer, &tail, &input).unwrap();
                 let written = writer.into_bytes();
-                let reparsed = parse_intra_tail(&mut reader(&written), &input).unwrap();
+                let reparsed = parse_intra_tail(&mut reader_at_zero(&written), &input).unwrap();
                 prop_assert_eq!(reparsed, tail);
             }
         }

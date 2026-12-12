@@ -39,8 +39,7 @@ const IBP_INVERSE: [[u16; 16]; 5] = {
 };
 
 /// Writes rectangular AV2 §7.13.2.10 DC prediction with the §7.13.2.12 IBP blend into caller storage using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,

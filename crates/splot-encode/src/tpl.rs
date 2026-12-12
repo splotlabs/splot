@@ -32,11 +32,8 @@ use crate::rd::log2_q8;
 pub(crate) const MAX_TPL_QINDEX_DECREASE: i32 = 32;
 /// The qindex increase per mini-GOP layer below the top one.
 pub(crate) const LAYER_QINDEX_OFFSET: i32 = 2;
-/// The share of its importance decrease a frame keeps, in percent, by mini-GOP
-/// layer (key and base frames first); deeper layers keep the last. Measured
-/// 2026-11-20 (CRF p6 against 100 per layer and offset 3): paris f30 -1.34%,
-/// niklas f30 -0.87%, rush_hour_444 f60 -1.06%, park_joy f10 -0.01%, paris
-/// f10 +0.36%.
+/// The share of its importance decrease a frame keeps, in percent, by mini-
+/// GOP layer (key and base frames first); deeper layers keep the last.
 const LAYER_DECREASE_PERCENT: [i32; 4] = [100, 50, 25, 0];
 /// The smallest complexity a block adds: even a perfect prediction costs
 /// mode and vector bits.

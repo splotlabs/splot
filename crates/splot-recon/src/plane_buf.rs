@@ -83,8 +83,7 @@ impl<T: ReconSample> PlaneBuf<T> {
     }
 
     /// Reserves room for `additional` more samples, reporting allocation failure.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
         let wanted = Self::blocks_for(self.len.saturating_add(additional));
         self.blocks
@@ -102,8 +101,7 @@ impl<T: ReconSample> PlaneBuf<T> {
     }
 
     /// Resizes to `len` samples, filling new ones with `value`, reporting allocation failure.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn try_resize(&mut self, len: usize, value: T) -> Result<(), TryReserveError> {
         if len > self.len {
             if self.blocks.capacity() == 0

@@ -4,7 +4,7 @@
 //! Edge helpers for current-frame workspaces.
 
 use super::CurrentFramePlane;
-use crate::{IntraDcEdges, PlaneRect, ReconError, ReconSample, Result};
+use crate::{PlaneRect, ReconError, ReconSample, Result};
 
 const CURRENT_FRAME_INTRA_EDGE_CAPACITY: usize = 64;
 
@@ -37,11 +37,6 @@ impl<T: ReconSample> CurrentFrameIntraEdges<T> {
     /// Returns above edge samples when they were inside workspace storage.
     pub fn above_samples(&self) -> Option<&[T]> {
         (self.above_len != 0).then(|| &self.above[..self.above_len])
-    }
-
-    /// Borrows the owned edges as DC prediction inputs.
-    pub fn as_dc_edges(&self) -> IntraDcEdges<'_, T> {
-        IntraDcEdges::new(self.left_samples(), self.above_samples())
     }
 }
 

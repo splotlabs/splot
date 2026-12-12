@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::bitstream::tile_payload::symbol_decoder;
 use splot_core::span::ByteOffset;
-use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoderConfig};
+use splot_core::symbol::{CdfUpdateMode, Symbol};
 use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::tables::conversion::{
     NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, TX_HEIGHT, TX_WIDTH,
@@ -29,7 +30,7 @@ fn make_work_unit(payload: &[u8]) -> DecodeTileWorkUnit {
 }
 
 fn symbols_at_block_start(payload: &[u8]) -> SymbolDecoder<'_> {
-    let mut symbols = symbol_decoder(payload);
+    let mut symbols = symbol_decoder(payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let mut cdfs = FrameCdfSubset::from_defaults().tile_copy();
     cdfs.with_row_mut(
         TileCdfSelector::DoSplit {
@@ -41,15 +42,6 @@ fn symbols_at_block_start(payload: &[u8]) -> SymbolDecoder<'_> {
     .unwrap()
     .unwrap();
     symbols
-}
-
-fn symbol_decoder(payload: &[u8]) -> SymbolDecoder<'_> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        ByteOffset::new(0),
-        SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Disabled),
-    )
-    .unwrap()
 }
 
 const SB_N4: usize = 16;
@@ -316,7 +308,7 @@ fn writer_produced_luma_path_truncations_fail_at_exit_without_neighbour_publicat
         let payload = encode_luma_mode_path(path);
         let truncated = &payload[..1];
         let mut work_unit = make_work_unit(truncated);
-        let mut symbols = symbol_decoder(truncated);
+        let mut symbols = symbol_decoder(truncated, ByteOffset::new(0), CdfUpdateMode::Disabled);
         let facts = empty_edges();
         let facts_before = facts.clone();
 
@@ -350,7 +342,7 @@ fn directional_luma_mrl_zero_is_consumed_when_mrls_are_enabled() {
         (TileCdfSelector::MrlIndex { ctx: 0 }, 0),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let facts = empty_edges();
 
     let luma = decode_general_intra_luma_block_mode(
@@ -381,7 +373,7 @@ fn active_mrl_metadata_is_retained_after_mrl_sec_index_is_consumed() {
         (TileCdfSelector::MrlSecIndex { ctx: 0 }, 0),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let facts = empty_edges();
 
     let luma = decode_general_intra_luma_block_mode(
@@ -415,7 +407,7 @@ fn active_fsc_mode_metadata_is_retained() {
         ),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let facts = empty_edges();
 
     let luma = decode_general_intra_luma_block_mode(
@@ -459,7 +451,7 @@ fn mixed_region_fsc_mode_uses_inter_context() {
         ),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let mut facts = empty_edges();
     for pos in [(7, 11), (11, 7)] {
         record_luma(
@@ -495,7 +487,7 @@ fn inactive_palette_y_mode_is_consumed_after_chroma_mode() {
         (TileCdfSelector::PaletteYMode, 0),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let facts = empty_edges();
 
     let modes = decode_general_intra_block_modes(
@@ -556,7 +548,7 @@ fn active_palette_y_mode_accepts_every_size_symbol() {
         }
         let payload = encoder.finish().unwrap().into_bytes();
         let mut work_unit = make_work_unit(&payload);
-        let mut symbols = symbol_decoder(&payload);
+        let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
         let facts = empty_edges();
 
         let modes = decode_general_intra_block_modes(
@@ -608,7 +600,7 @@ fn active_dip_mode_info_reads_flag_transpose_and_mode_after_palette() {
     .unwrap();
     let payload = encoder.finish().unwrap().into_bytes();
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let mut facts = empty_edges();
     for pos in [(7, 11), (11, 7)] {
         record_luma(
@@ -653,7 +645,7 @@ fn luma_only_mode_sequence_skips_chroma_before_dip() {
         (TileCdfSelector::UseDip { ctx: 0 }, 0),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let facts = empty_edges();
 
     let modes = decode_general_intra_block_modes_with_fsc_context(
@@ -689,7 +681,7 @@ fn mrl_symbols_use_retained_neighbour_contexts() {
         (TileCdfSelector::MrlSecIndex { ctx: 1 }, 1),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let mut facts = empty_edges();
     record_luma(
         &mut facts,
@@ -752,7 +744,7 @@ fn active_cfl_chroma_mode_returns_typed_uv_cfl_pred() {
         (TileCdfSelector::CflIndex, 1),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let mode = decode_general_intra_chroma_block_mode(
         &mut work_unit,
@@ -788,7 +780,7 @@ fn active_mhccp_chroma_mode_is_admitted_when_cfl_is_disabled() {
             (TileCdfSelector::CflMhDir { size_group }, symbol),
         ]);
         let mut work_unit = make_work_unit(&payload);
-        let mut symbols = symbol_decoder(&payload);
+        let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
         let mode = decode_general_intra_chroma_block_mode(
             &mut work_unit,
@@ -828,7 +820,7 @@ fn shared_chroma_mhccp_dir_uses_luma_syntax_block_size() {
         ),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let facts = empty_edges();
 
     let modes = decode_general_intra_block_modes_with_fsc_context(
@@ -863,7 +855,7 @@ fn shared_chroma_mhccp_dir_uses_luma_syntax_block_size() {
 fn sdp_chroma_part_cfl_disallowed_reads_uv_mode_without_is_cfl() {
     let payload = encode_symbol_sequence(&[(TileCdfSelector::UvModeCflNotAllowed { ctx: 0 }, 0)]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let mode = decode_general_intra_chroma_block_mode(
         &mut work_unit,
@@ -899,7 +891,7 @@ fn undefined_uv_mode_indices_are_rejected_after_complete_syntax() {
             .unwrap();
         let payload = encoder.finish().unwrap().into_bytes();
         let mut work_unit = make_work_unit(&payload);
-        let mut symbols = symbol_decoder(&payload);
+        let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
         let error = decode_general_intra_chroma_block_mode(
             &mut work_unit,
@@ -934,7 +926,7 @@ fn decode_lossless_chroma_uv_mode_without_is_cfl(
         (TileCdfSelector::UvModeCflNotAllowed { ctx: 0 }, 0),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let mode = decode_general_intra_chroma_block_mode(
         &mut work_unit,
@@ -974,7 +966,7 @@ fn lossless_420_chroma_4x4_reads_cfl_and_mhccp_syntax() {
         (TileCdfSelector::CflMhDir { size_group }, 2),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let mode = decode_general_intra_chroma_block_mode(
         &mut work_unit,
@@ -1093,7 +1085,7 @@ fn read_cfl_alphas_consumes_explicit_sign_and_alpha_contexts() {
         (TileCdfSelector::CflAlpha { ctx: 5 }, 4),
     ]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     let params = read_cfl_alphas(
         &mut work_unit,
@@ -1120,7 +1112,7 @@ fn read_cfl_alphas_consumes_explicit_sign_and_alpha_contexts() {
 fn read_cfl_alphas_empty_payload_fails_exit_symbol_validation() {
     let payload: [u8; 0] = [];
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     read_cfl_alphas(
         &mut work_unit,
@@ -1199,7 +1191,7 @@ fn read_encoded_lossless_tx_size(
         symbol,
     )]);
     let mut work_unit = make_work_unit(&payload);
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
     let tx_size = read_lossless_tx_size(
         &mut work_unit,
         &mut symbols,
@@ -1231,7 +1223,7 @@ fn lossless_inter_tx_size_reads_selected_large_transform_without_fsc() {
 #[test]
 fn lossless_luma_tx_size_skips_intra_non_fsc() {
     let mut work_unit = make_work_unit(&[]);
-    let mut symbols = symbol_decoder(&[]);
+    let mut symbols = symbol_decoder(&[], ByteOffset::new(0), CdfUpdateMode::Disabled);
 
     assert_eq!(
         read_lossless_luma_tx_size(

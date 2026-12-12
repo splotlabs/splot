@@ -558,9 +558,8 @@ impl InverseTransformAdd {
     }
 
     /// Adds the secondary and primary inverse transforms using either row-major coefficients or the active primary-scan prefix, using `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn add_secondary_quant_with<T: ReconSample>(
         self,
         backend: SimdBackend,

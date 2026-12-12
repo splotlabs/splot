@@ -197,11 +197,9 @@ pub(crate) fn parse_intra_tail_with_reader<O: SyntaxObserver>(
 mod tests {
     use super::*;
     use crate::error::Error;
-    use crate::span::ByteOffset;
+
     use crate::test_bits::Bits;
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
-    }
+    use crate::test_bits::reader_at_zero;
     fn base_input() -> FrameTailInput {
         FrameTailInput {
             coded_lossless: false,
@@ -213,7 +211,7 @@ mod tests {
     }
     #[test]
     fn read_tx_mode_lossless_reads_no_bits() {
-        let mut r = reader(&[]);
+        let mut r = reader_at_zero(&[]);
         assert_eq!(read_tx_mode(&mut r, true).unwrap(), TxMode::Only4x4);
         assert_eq!(r.consumed_bits(), 0);
     }
@@ -222,18 +220,18 @@ mod tests {
         let mut select_bits = Bits::default();
         select_bits.bit(1);
         let select = select_bits.into_bytes();
-        let mut r = reader(&select);
+        let mut r = reader_at_zero(&select);
         assert_eq!(read_tx_mode(&mut r, false).unwrap(), TxMode::Select);
         assert_eq!(r.consumed_bits(), 1);
         let mut largest_bits = Bits::default();
         largest_bits.bit(0);
         let largest = largest_bits.into_bytes();
-        let mut r = reader(&largest);
+        let mut r = reader_at_zero(&largest);
         assert_eq!(read_tx_mode(&mut r, false).unwrap(), TxMode::Largest);
     }
     #[test]
     fn read_tx_mode_eof_is_error() {
-        let mut r = reader(&[]);
+        let mut r = reader_at_zero(&[]);
         assert!(matches!(
             read_tx_mode(&mut r, false),
             Err(Error::UnexpectedEof { .. })
@@ -243,7 +241,7 @@ mod tests {
     fn film_grain_config_no_grain_present_infers_apply_grain_zero() {
         let mut input = base_input();
         input.film_grain_params_present = false;
-        let mut r = reader(&[]);
+        let mut r = reader_at_zero(&[]);
         let fg = parse_film_grain_config(&mut r, &input).unwrap();
         assert!(!fg.apply_grain);
         assert_eq!(fg.fgm_id, None);
@@ -255,7 +253,7 @@ mod tests {
         let mut input = base_input();
         input.immediate_output_frame = false;
         input.implicit_output_frame = false;
-        let mut r = reader(&[]);
+        let mut r = reader_at_zero(&[]);
         let fg = parse_film_grain_config(&mut r, &input).unwrap();
         assert!(!fg.apply_grain);
         assert_eq!(r.consumed_bits(), 0);
@@ -267,7 +265,7 @@ mod tests {
         let mut bits = Bits::default();
         crate::test_bits::tbits! { bits; f(5, 3), f(0xBEEF, 16) }
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let fg = parse_film_grain_config(&mut r, &input).unwrap();
         assert!(fg.apply_grain);
         assert_eq!(fg.fgm_id, Some(5));
@@ -280,7 +278,7 @@ mod tests {
         let mut bits = Bits::default();
         crate::test_bits::tbits! { bits; bit(1), f(2, 3), f(0x1234, 16) }
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let fg = parse_film_grain_config(&mut r, &input).unwrap();
         assert!(fg.apply_grain);
         assert_eq!(fg.fgm_id, Some(2));
@@ -293,7 +291,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.bit(0);
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let fg = parse_film_grain_config(&mut r, &input).unwrap();
         assert!(!fg.apply_grain);
         assert_eq!(fg.fgm_id, None);
@@ -305,7 +303,7 @@ mod tests {
         let mut bits = Bits::default();
         crate::test_bits::tbits! { bits; bit(1), f(0, 3), f(0, 8) }
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         assert!(matches!(
             parse_film_grain_config(&mut r, &input),
             Err(Error::UnexpectedEof { .. })
@@ -317,7 +315,7 @@ mod tests {
         let mut bits = Bits::default();
         crate::test_bits::tbits! { bits; bit(1), f(2, 2), bit(1), f(7, 3), f(0xABCD, 16) }
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let tail = parse_intra_tail(&mut r, &input).unwrap();
         assert_eq!(tail.tx_mode, TxMode::Select);
         assert!(!tail.reference_select);
@@ -339,7 +337,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.f(0, 2);
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let tail = parse_intra_tail(&mut r, &input).unwrap();
         assert_eq!(tail.tx_mode, TxMode::Only4x4);
         assert_eq!(tail.reduced_tx_set, 0);
@@ -349,7 +347,7 @@ mod tests {
     #[test]
     fn parse_intra_tail_eof_at_tx_mode_select_is_error() {
         let input = base_input(); // coded_lossless == false
-        let mut empty = reader(&[]);
+        let mut empty = reader_at_zero(&[]);
         assert!(matches!(
             parse_intra_tail(&mut empty, &input),
             Err(Error::UnexpectedEof { .. })
@@ -359,7 +357,7 @@ mod tests {
     fn parse_intra_tail_eof_at_reduced_tx_set_is_error() {
         let mut input = base_input();
         input.coded_lossless = true;
-        let mut empty = reader(&[]);
+        let mut empty = reader_at_zero(&[]);
         assert!(matches!(
             parse_intra_tail(&mut empty, &input),
             Err(Error::UnexpectedEof { .. })

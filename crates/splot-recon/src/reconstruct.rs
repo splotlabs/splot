@@ -24,8 +24,7 @@ pub(crate) fn reconstruct_add_residual<T: ReconSample>(
 }
 
 /// Applies the AV2 § 7.14.3 residual-addition step to a block of predicted samples using `backend`, writing `out`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn reconstruct_add_residual_with<T: ReconSample>(
     backend: SimdBackend,
     prediction: &[T],

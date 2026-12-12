@@ -140,9 +140,8 @@ pub(crate) fn derive_optflow_mv_deltas_into<'a, P: ReconSample>(
 }
 
 /// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     backend: SimdBackend,
     preds: [&[P]; 2],
@@ -393,8 +392,6 @@ fn sample_pair<S: Simd, P: ReconSample>(
 }
 
 /// Derives the § 7.13.3.9 optical-flow delta for an 8x8 eight-bit unit using caller-selected `backend`, returning `Ok(None)` when its SAD falls below `sad_threshold`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[doc(hidden)]
 #[inline]
 pub fn optflow_unit_8x8_u8_with(
@@ -454,8 +451,6 @@ fn unit_8x8<S: Simd>(
 }
 
 /// Derives the § 7.13.3.9 optical-flow delta for an 8x8 `u16` unit using caller-selected `backend`, returning `Ok(None)` when its SAD falls below `sad_threshold`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[doc(hidden)]
 #[inline]
 pub fn optflow_unit_8x8_u16_with(

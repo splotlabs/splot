@@ -16,8 +16,7 @@ impl ReferenceSlot {
     pub const MAX_SLOTS: usize = 16;
 
     /// Creates a reference slot after validating it against `Self::MAX_SLOTS`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn new(index: usize) -> Result<Self> {
         if index < Self::MAX_SLOTS {
             Ok(Self(index))
@@ -43,8 +42,7 @@ pub struct ReferenceFrameStore<F> {
 
 impl<F> ReferenceFrameStore<F> {
     /// Creates an empty reference-frame store with `capacity` slots.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn with_capacity(capacity: usize) -> Result<Self> {
         if capacity == 0 || capacity > ReferenceSlot::MAX_SLOTS {
             return Err(ReconError::InvalidReferenceStoreCapacity {
@@ -96,24 +94,21 @@ impl<F> ReferenceFrameStore<F> {
     }
 
     /// Returns the immutable frame stored in `slot`, if occupied.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn get(&self, slot: ReferenceSlot) -> Result<Option<&F>> {
         self.ensure_slot(slot)?;
         Ok(self.slots[slot.index()].as_ref())
     }
 
     /// Stores `frame` in `slot`, returning the previous frame if the slot was occupied.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn put(&mut self, slot: ReferenceSlot, frame: F) -> Result<Option<F>> {
         self.ensure_slot(slot)?;
         Ok(self.slots[slot.index()].replace(frame))
     }
 
     /// Clears `slot`, returning the stored frame if the slot was occupied.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn take(&mut self, slot: ReferenceSlot) -> Result<Option<F>> {
         self.ensure_slot(slot)?;
         Ok(self.slots[slot.index()].take())

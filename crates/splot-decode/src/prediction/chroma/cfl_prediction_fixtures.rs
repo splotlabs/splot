@@ -164,8 +164,14 @@ pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBacke
             single(&format!("{workload}/rows"), CflBlockKernel::Rows(backend));
         }
 
-        let selected =
-            CflPairKernel::select::<T>(backend, models, luma.len(), width, [(len - 2, stride); 2]);
+        let selected = CflPairKernel::select::<T>(
+            backend,
+            models,
+            luma.len(),
+            width,
+            luma.len() / width.max(1),
+            [(len - 2, stride); 2],
+        );
         let workload = format!("cfl/pair/{max}/{shape}");
         let descriptor = format!(
             r#"{{"version":1,"operation":"cfl-pair","parity":true,{layout},"models":{models:?}}}"#
@@ -199,8 +205,26 @@ pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBacke
                     let [u_kernel, v_kernel] =
                         models.map(|model| CflBlockKernel::select::<T>(level, model, luma.len()));
                     check(label, &fixture, [&mut u, &mut v], want, |[u, v]| {
-                        u_kernel.apply(models[0], &luma, width, u, stride).unwrap();
-                        v_kernel.apply(models[1], &luma, width, v, stride).unwrap();
+                        u_kernel
+                            .apply(
+                                models[0],
+                                &luma,
+                                width,
+                                luma.len() / width.max(1),
+                                u,
+                                stride,
+                            )
+                            .unwrap();
+                        v_kernel
+                            .apply(
+                                models[1],
+                                &luma,
+                                width,
+                                luma.len() / width.max(1),
+                                v,
+                                stride,
+                            )
+                            .unwrap();
                     });
                 }
                 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

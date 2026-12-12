@@ -35,7 +35,6 @@ struct FixtureEntry {
     /// Lowercase hex SHA-256 of the committed bytes.
     sha256: String,
     /// One-line human note.
-    #[expect(dead_code)]
     description: String,
     /// Outcome category.
     category: Category,
@@ -91,6 +90,9 @@ fn validate_metadata(entry: &FixtureEntry) -> Vec<String> {
             "fixture with path `{}` has an empty name",
             entry.path
         ));
+    }
+    if entry.description.trim().is_empty() {
+        problems.push(format!("fixture `{label}` has an empty description"));
     }
     if entry.path.is_empty() {
         problems.push(format!("fixture `{label}` has an empty path"));

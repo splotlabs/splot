@@ -84,13 +84,18 @@ pub const WIENER_NS_CONFIG_Y_PAIRS: [(isize, isize, usize); WIENER_NS_LUMA_COEFF
 
 /// Caller-resolved parameters for AV2 § 7.20.3 luma Wiener NS filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub struct WienerNsLumaFilter<'a> {
+    /// Block width in samples.
     pub width: usize,
+    /// Block height in samples.
     pub height: usize,
+    /// Stride of the output rows in samples.
     pub output_stride: usize,
+    /// Sample bit depth.
     pub bit_depth: BitDepth,
+    /// Per-class luma coefficient sets.
     pub coeffs_by_class: &'a [[i16; WIENER_NS_LUMA_COEFFS]],
+    /// Row-major per-sample subclass ids; `None` selects the uniform layout.
     pub subclasses: Option<&'a [usize]>,
 }
 

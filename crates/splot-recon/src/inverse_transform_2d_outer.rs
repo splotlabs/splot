@@ -60,8 +60,7 @@ pub struct InverseTransform2dOuter {
 
 impl InverseTransform2dOuter {
     /// Resolves the AV2 § 7.15.4 outer parameters from a single transform-block fact set, so the per-pass transform selections, the per-pass shifts, the `PlaneTxType == IDTX` flag, and the stored log2 dimensions are mutually consistent by construction (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-15-4`).
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn resolve(
         plane_tx_type: usize,
         log2_width: u32,
@@ -135,9 +134,8 @@ pub(crate) fn inverse_transform_2d_outer(
 }
 
 /// Applies the AV2 § 7.15.4 outer 2D inverse transform using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn inverse_transform_2d_outer_with(
     backend: SimdBackend,
     params: &InverseTransform2dOuter,
@@ -154,9 +152,8 @@ pub fn inverse_transform_2d_outer_with(
 }
 
 /// `inverse_transform_2d_outer_with` with a caller-supplied 32x32 matrix-transform scratch block, whose contents need not be initialised.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline(never)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     backend: SimdBackend,
     params: &InverseTransform2dOuter,
@@ -219,9 +216,8 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
 }
 
 /// Applies AV2 § 7.15.4 through the adjusted-size residual using `backend`, before the final sample-duplication expansion for a 64-sample transform side.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn inverse_transform_2d_outer_adjusted_with(
     backend: SimdBackend,
     params: &InverseTransform2dOuter,

@@ -65,28 +65,41 @@ const MODE_OFFSETS: [i32; PC_WIENER_NUM_FEATURES] = [-547, -21565, -573, -680];
 
 /// Caller-resolved parameters for AV2 § 7.20.4 skip-filter classification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub struct PcWienerClassifyParams {
+    /// Grid origin x in luma samples.
     pub x: isize,
+    /// Grid origin y in luma samples.
     pub y: isize,
+    /// Sample bit depth.
     pub bit_depth: BitDepth,
+    /// Frame base quantizer index.
     pub base_q_idx: u32,
+    /// First block x (inclusive) this classification covers.
     pub block_start_x: usize,
+    /// End of the covered block-x range.
     pub block_end_x: usize,
+    /// First luma row of the loop-restoration stripe.
     pub luma_stripe_start_y: usize,
+    /// End of the loop-restoration stripe in luma rows.
     pub luma_stripe_end_y: usize,
+    /// First tile row covered.
     pub tile_start_y: usize,
+    /// End of the covered tile-row range.
     pub tile_end_y: usize,
 }
 
 /// Clipped AV2 § 7.20.4 `LrTxSkip` lookup run: grid row `row`, columns `col..col + len`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub struct PcWienerTxSkipRun {
+    /// Run start x in samples, clipped to the covered block range.
     pub x: usize,
+    /// Run start y in samples.
     pub y: usize,
+    /// Grid row of the run.
     pub row: usize,
+    /// First grid column of the run.
     pub col: usize,
+    /// Number of grid columns in the run.
     pub len: usize,
 }
 
@@ -116,13 +129,18 @@ impl Default for PcWienerClassifyScratch {
 
 /// Caller-resolved parameters for AV2 § 7.20.4 PC-Wiener block filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub struct PcWienerFilter<'a> {
+    /// Block width in samples.
     pub width: usize,
+    /// Block height in samples.
     pub height: usize,
+    /// Stride of the output rows in samples.
     pub output_stride: usize,
+    /// Sample bit depth.
     pub bit_depth: BitDepth,
+    /// Index of the PC-Wiener filter set.
     pub filter_set_index: usize,
+    /// Per-cell subclass ids from classification.
     pub subclasses: &'a [u8],
 }
 
@@ -848,8 +866,7 @@ pub const fn pc_wiener_filter_set_index(base_q_idx: u32) -> usize {
 }
 
 /// Returns the full-class to filter-subclass map for one filter configuration.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn pc_wiener_subclass_table(
     num_classes: usize,
     filter_set_index: usize,

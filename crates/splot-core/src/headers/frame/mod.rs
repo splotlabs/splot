@@ -78,7 +78,7 @@ pub use restoration::{
 pub use segmentation::{SegmentationParams, parse_segmentation_params};
 #[cfg(test)]
 pub(crate) use size::parse_frame_size;
-pub use size::{FrameSize, ceil_log2, floor_log2};
+pub use size::{FrameSize, ceil_log2, floor_log2, floor_log2_u32};
 pub use tail::{
     FilmGrainConfig, FrameHeaderTail, FrameTailInput, TxMode, parse_film_grain_config,
     parse_intra_tail, read_tx_mode,

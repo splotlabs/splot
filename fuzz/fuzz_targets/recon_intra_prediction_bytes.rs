@@ -357,7 +357,8 @@ fn run_interior_workspace_case<T: ReconSample>(
     };
     let _ = workspace.write_rect_with(backend, PlaneId::Y, rect, &samples, width);
     if let Ok(edges) = workspace.intra_dc_edges_for_rect(PlaneId::Y, 1, 1, size) {
-        let _ = predict_intra_dc_rect_value(bit_depth, size, edges.as_dc_edges());
+        let dc = IntraDcEdges::new(edges.left_samples(), edges.above_samples());
+        let _ = predict_intra_dc_rect_value(bit_depth, size, dc);
     }
     predict_workspace_dc(backend, &mut workspace, PlaneId::Y, (1, 1), size, bit_depth);
     predict_workspace_dc(backend, &mut workspace, PlaneId::U, (1, 1), size, bit_depth);
@@ -417,7 +418,8 @@ fn predict_workspace_dc<T: ReconSample>(
         return;
     };
     let mut out = vec![T::default(); size.sample_count()];
-    let (dc_edges, stride) = (edges.as_dc_edges(), size.width());
+    let dc_edges = IntraDcEdges::new(edges.left_samples(), edges.above_samples());
+    let stride = size.width();
     let mut run = |predict: &dyn Fn(&mut [T]) -> splot_recon::Result<()>| {
         if predict(&mut out).is_ok() {
             let _ = workspace.write_rect_block_with(backend, plane, x, y, size, &out);

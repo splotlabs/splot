@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::bitstream::tile_payload::{symbol_decoder, write_symbol};
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::span::ByteOffset;
-use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
+use splot_core::symbol::{CdfUpdateMode, SymbolDecoder};
 use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::super::super::cdf::{CoeffCdfSelector, FrameCdfSubset, TileCdfSelector, TileCdfSubset};
@@ -14,28 +15,6 @@ use super::super::{TX_GEOMETRY, read_nonzero_coeff_block_start};
 use super::*;
 
 const TX_4X4: usize = 0;
-
-fn symbol_decoder(payload: &[u8]) -> SymbolDecoder<'_> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        ByteOffset::new(0),
-        SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Enabled),
-    )
-    .unwrap()
-}
-
-fn write_symbol(
-    tile: &mut TileCdfSubset,
-    encoder: &mut SymbolEncoder,
-    selector: TileCdfSelector,
-    symbol: u8,
-) {
-    tile.with_row_mut(selector, |row| {
-        encoder.write_symbol_u16(row, Symbol::new(symbol))
-    })
-    .unwrap()
-    .unwrap();
-}
 
 fn read_start(tile: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>) -> NonZeroCoeffBlockStart {
     read_nonzero_coeff_block_start(tile, symbols, &TX_GEOMETRY[TX_4X4], 0, false).unwrap()
@@ -197,7 +176,7 @@ fn fsc_block_reads_bob_idtx_br_sign_quant_and_commits() {
 fn assert_decodes_fsc_pair(state: &mut TileCoeffContextState) {
     let (payload, expected_tile) = encode_fsc_two_coefficients();
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let mut quant = [0; 16];
 
     let end = decode(state, &mut tile, &mut symbols, &mut quant).unwrap();
@@ -220,7 +199,7 @@ fn assert_decodes_fsc_pair(state: &mut TileCoeffContextState) {
 fn fsc_block_overlong_remainder_fails_and_leaves_the_grid_and_context_clean() {
     let payload = encode_overlong_remainder();
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let mut state = context();
     let before = state.clone();
     let mut quant = [0; 16];
@@ -251,7 +230,7 @@ fn fsc_block_overlong_remainder_fails_and_leaves_the_grid_and_context_clean() {
 fn fsc_block_at_payload_end_decodes_without_panicking_and_cleans_the_grid() {
     let payload = encode_start_only();
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let mut state = context();
     let mut quant = [0; 16];
 

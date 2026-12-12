@@ -56,9 +56,8 @@ pub(crate) fn inverse_transform_2d(
 }
 
 /// Applies the § 7.15.4.1 2D inverse transform using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn inverse_transform_2d_with(
     backend: SimdBackend,
     params: &InverseTransform2d,

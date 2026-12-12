@@ -169,8 +169,7 @@ pub(crate) fn subpel_predict_block_into<T: ReconSample>(
 }
 
 /// Writes one single-reference prediction into contiguous `u16` storage using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn subpel_predict_block_into_with<T: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,
@@ -197,9 +196,8 @@ pub(crate) fn subpel_predict_block_strided_into<T: ReconSample, O: ReconSample>(
 }
 
 /// Writes one single-reference prediction into row-strided `O` storage using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,
@@ -331,8 +329,7 @@ pub(crate) fn subpel_predict_block_compound_intermediate_into<
 }
 
 /// Writes one compound intermediate predictor into strided storage using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn subpel_predict_block_compound_intermediate_into_with<
     T: ReconSample,
     P: CompoundPredictor,
@@ -433,10 +430,9 @@ fn validate_compound_average<P>(
 }
 
 /// Produces and blends the second compound predictor into caller-owned strided `O` output using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn subpel_predict_block_compound_average_strided_into_with<
     T: ReconSample,
     P: CompoundPredictor,
@@ -524,8 +520,6 @@ pub(crate) fn subpel_predict_block_compound_average_fast_validated_strided_into<
 }
 
 /// Fast compound dispatch for unscaled blocks using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[doc(hidden)]
 #[inline]
 #[expect(clippy::too_many_arguments)]

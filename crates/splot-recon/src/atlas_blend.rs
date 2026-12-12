@@ -20,8 +20,7 @@ pub enum AtlasAlphaRow<'a> {
 /// Decoded samples that support atlas composition.
 pub trait AtlasSample: ReconSample {
     /// Blends aligned texture and alpha rows into the destination with Annex D.5 rounding.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     fn blend_atlas_row(
         backend: SimdBackend,
         canvas: &mut [Self],
@@ -30,8 +29,7 @@ pub trait AtlasSample: ReconSample {
     ) -> Result<()>;
 
     /// Resamples one clipped run by selecting the sample at floor(x * source width / target width).
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     fn nearest_atlas_row(
         backend: SimdBackend,
         out: &mut [Self],
@@ -159,11 +157,21 @@ impl<T: IntraLaneSample> AtlasSample for T {
                     }
                 }
             } else {
-                for (group, out) in out.chunks_mut(8).enumerate() {
+                let width = u64::from(width);
+                let delta = u64::from(step) * u64::from(source_width);
+                let (step_q, step_r) = (delta / width, delta % width);
+                let first_num = u64::from(first) * u64::from(source_width);
+                let (mut index, mut rem) = (first_num / width, first_num % width);
+                for out in out.chunks_mut(8) {
                     let mut indices = [0; 8];
-                    for (lane, index) in indices.iter_mut().take(out.len()).enumerate() {
-                        let x = first + (group * 8 + lane) as u32 * step;
-                        *index = (u64::from(x) * u64::from(source_width) / u64::from(width)) as usize;
+                    for slot in indices.iter_mut().take(out.len()) {
+                        *slot = index as usize;
+                        index += step_q;
+                        rem += step_r;
+                        if rem >= width {
+                            rem -= width;
+                            index += 1;
+                        }
                     }
                     let mut value = u8x16::splat(simd, 0);
                     let mut lane = 0;

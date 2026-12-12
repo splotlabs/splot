@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::bitstream::tile_payload::symbol_decoder;
 use splot_core::span::ByteOffset;
-use splot_core::symbol::{CdfUpdateMode, SymbolDecoderConfig};
+use splot_core::symbol::CdfUpdateMode;
 
 use super::super::super::cdf::FrameCdfSubset;
 use super::super::super::coeff_state::DC_CATEGORY_SHIFT;
@@ -35,15 +36,6 @@ fn source_config(
 
 fn entry(scan_index: usize, row: usize, col: usize) -> CoeffScanEntry {
     CoeffScanEntry::new(scan_index, row * 8 + col, row, col)
-}
-
-fn symbol_decoder(payload: &[u8]) -> SymbolDecoder<'_> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        ByteOffset::new(0),
-        SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Enabled),
-    )
-    .unwrap()
 }
 
 #[test]
@@ -101,7 +93,7 @@ fn derives_dc_axis_hidden_and_zero_sources() {
 #[test]
 fn reads_none_and_literal_sources_in_syntax_order() {
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&[0xff, 0x80]);
+    let mut symbols = symbol_decoder(&[0xff, 0x80], ByteOffset::new(0), CdfUpdateMode::Enabled);
     let before = symbols.consumed_bits();
     let none =
         read_preflighted_nonzero_coeff_sign(&mut tile, &mut symbols, CoeffSignReadSource::None)
@@ -114,7 +106,10 @@ fn reads_none_and_literal_sources_in_syntax_order() {
             .unwrap();
     assert_eq!(
         literal,
-        symbol_decoder(&[0xff, 0x80]).read_literal(1).unwrap() != 0
+        symbol_decoder(&[0xff, 0x80], ByteOffset::new(0), CdfUpdateMode::Enabled)
+            .read_literal(1)
+            .unwrap()
+            != 0
     );
     assert!(symbols.consumed_bits() > before);
 }

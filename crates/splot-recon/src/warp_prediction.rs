@@ -96,8 +96,7 @@ pub struct PreparedWarpPrediction {
 
 impl PreparedWarpPrediction {
     /// Validates warp parameters and derives the § 7.13.3.21 shear.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(params: &WarpPredictBlockParams) -> Result<Self> {
         validate_params(params)?;
         Ok(Self {
@@ -107,8 +106,7 @@ impl PreparedWarpPrediction {
     }
 
     /// Returns `Ok(None)` when § 7.13.3.21 setup-shear rejects the model, else `Ok(Some(setup))`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn with_valid_shear(params: &WarpPredictBlockParams) -> Result<Option<Self>> {
         let Ok(shear) = setup_shear(params.warp_params) else {
             return Ok(None);
@@ -121,8 +119,7 @@ impl PreparedWarpPrediction {
     }
 
     /// Writes one 8x8 section using the prepared affine-warp setup and `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn predict_block_into_with<T: ReconSample>(
         &self,
         backend: SimdBackend,
@@ -177,8 +174,7 @@ impl PreparedWarpPrediction {
     }
 
     /// Predicts a compound `width` x `height` block into packed `output` (`width * height` samples) using `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn predict_compound_into_with<T: ReconSample>(
         &self,
         backend: SimdBackend,
@@ -241,8 +237,7 @@ impl PreparedWarpPrediction {
     }
 
     /// Predicts a non-compound `width` x `height` block into strided `output` using `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn predict_clipped_into_with<T: ReconSample>(
         &self,
         backend: SimdBackend,
@@ -566,8 +561,7 @@ pub enum ExtWarpOutput<'a, T: ReconSample> {
 }
 
 /// AV2 § 7.13.3.20 extended block warp over all 4x4 units of a `width` x `height` block in one SIMD dispatch.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn ext_warp_predict_block_with<T: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,
@@ -698,8 +692,7 @@ pub fn ext_warp_predict_block_with<T: ReconSample>(
 }
 
 /// AV2 § 7.13.3.20 extended block warp using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn ext_warp_predict_unit_with<T: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,
@@ -952,8 +945,7 @@ pub(crate) fn warp_predict_block<T: ReconSample>(
 }
 
 /// Writes one AV2 § 7.13.3.19 block-warp prediction into `output` using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn warp_predict_block_into_with<T: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,

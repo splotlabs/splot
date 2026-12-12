@@ -1778,12 +1778,6 @@ fn mask_for_bits(bits: u32) -> u64 {
     if bits == 0 { 0 } else { (1u64 << bits) - 1 }
 }
 
-#[cfg(any(test, feature = "bitstream-writer"))]
-#[inline]
-pub(crate) fn floor_log2(value: u32) -> u32 {
-    u32::BITS - 1 - value.leading_zeros()
-}
-
 /// Applies the AV2 § 8.2.6 adaptation step.
 #[cfg(any(test, feature = "bitstream-writer"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
