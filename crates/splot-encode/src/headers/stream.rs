@@ -1318,25 +1318,14 @@ fn key_frame_header_bits(
         }
         .into());
     }
-    let order_hint_mask = (1u32
-        << u32::from(
-            seq.inter
-                .as_ref()
-                .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                .order_hint_bits,
-        ))
-        - 1;
+    let inter = seq
+        .inter
+        .as_ref()
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+    let order_hint_mask = (1u32 << u32::from(inter.order_hint_bits)) - 1;
     let mut w = BitWriter::with_capacity(64);
     write_mfh_reference(&mut w, seq, tx.multi_frame_header)?;
-    if tx.long_term_id_plus_1
-        >> u32::from(
-            seq.inter
-                .as_ref()
-                .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                .long_term_frame_id_bits,
-        )
-        != 0
-    {
+    if tx.long_term_id_plus_1 >> u32::from(inter.long_term_frame_id_bits) != 0 {
         return Err(WriteError::NonCanonicalFrameHeader {
             what: "long_term_id_plus_1",
         }
@@ -1346,12 +1335,7 @@ fn key_frame_header_bits(
     if !seq.general.single_picture_header_flag {
         w.write_bits(
             tx.long_term_id_plus_1,
-            u32::from(
-                seq.inter
-                    .as_ref()
-                    .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                    .long_term_frame_id_bits,
-            ),
+            u32::from(inter.long_term_frame_id_bits),
         )?;
         w.write_flag(show_frame)?; // immediate_output_frame
         if !show_frame && !seq.general.monotonic_output_order_flag {
@@ -1361,39 +1345,13 @@ fn key_frame_header_bits(
     }
     w.write_bits(
         order_hint & order_hint_mask,
-        u32::from(
-            seq.inter
-                .as_ref()
-                .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                .order_hint_bits,
-        ),
+        u32::from(inter.order_hint_bits),
     )?;
     if !seq.general.single_picture_header_flag && seq.general.max_mlayer_id.get() > 0 {
-        if seq
-            .inter
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-            .enable_short_refresh_frame_flags
-        {
-            w.write_bits(
-                0,
-                ceil_log2(u32::from(
-                    seq.inter
-                        .as_ref()
-                        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                        .num_ref_frames,
-                )),
-            )?;
+        if inter.enable_short_refresh_frame_flags {
+            w.write_bits(0, ceil_log2(u32::from(inter.num_ref_frames)))?;
         } else {
-            w.write_bits(
-                1,
-                u32::from(
-                    seq.inter
-                        .as_ref()
-                        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                        .num_ref_frames,
-                ),
-            )?;
+            w.write_bits(1, u32::from(inter.num_ref_frames))?;
         }
     }
     write_intra_frame_tail(
@@ -1430,46 +1388,28 @@ pub(super) fn write_intra_frame_tail(
             u32::from(seq.general.frame_height_bits.get()),
         )?;
     }
-    if seq
+    let screen = seq
         .screen_content
         .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-        .seq_force_screen_content_tools
-        == 2
-    {
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+    if screen.seq_force_screen_content_tools == 2 {
         w.write_flag(true)?; // allow_screen_content_tools
-        if seq
-            .screen_content
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-            .seq_force_integer_mv
-            == 2
-        {
+        if screen.seq_force_integer_mv == 2 {
             w.write_flag(false)?; // force_integer_mv
         }
     }
+    let inter = seq
+        .inter
+        .as_ref()
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
     let intrabc = IntrabcParams {
         allow_intrabc: tx.allow_intrabc,
         allow_global_intrabc: tx.allow_intrabc.then_some(true),
         allow_local_intrabc: tx.allow_intrabc.then_some(tx.allow_local_intrabc),
-        change_bvp_drl: (tx.allow_intrabc
-            && seq
-                .inter
-                .as_ref()
-                .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                .allow_frame_max_bvp_drl_bits)
-            .then_some(false),
+        change_bvp_drl: (tx.allow_intrabc && inter.allow_frame_max_bvp_drl_bits).then_some(false),
         max_bvp_drl_bits_minus_1: None,
     };
-    write_intrabc_params(
-        w,
-        &intrabc,
-        true,
-        seq.inter
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-            .allow_frame_max_bvp_drl_bits,
-    )?;
+    write_intrabc_params(w, &intrabc, true, inter.allow_frame_max_bvp_drl_bits)?;
     w.write_flag(tx.disable_cdf_update)?;
     write_quant_and_filters(
         w,
@@ -1625,20 +1565,12 @@ pub(super) fn write_quant_and_filters(
         });
     }
     let quant_params = plane_quantization(seq, base_q_idx, tx);
-    let seg_params = segmentation_params(
-        tx.segmentation,
-        seq.segment
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-            .max_segments,
-    )?;
-    let max_segments = usize::from(
-        seq.segment
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-            .max_segments,
-    )
-    .min(MAX_SEGMENTS);
+    let segment = seq
+        .segment
+        .as_ref()
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+    let seg_params = segmentation_params(tx.segmentation, segment.max_segments)?;
+    let max_segments = usize::from(segment.max_segments).min(MAX_SEGMENTS);
     let deltas_non_positive = [
         (quant_params.delta_q_y_dc, seq.base_y_dc_delta_q()),
         (quant_params.delta_q_u_dc, seq.base_uv_dc_delta_q()),
@@ -1661,17 +1593,7 @@ pub(super) fn write_quant_and_filters(
     }
     let (spacing, sb_shift) = write_encoder_tile_info(w, seq, &tiles, frame_is_intra, frame_size)?;
     write_quantization_params(w, &quant_params, seq, false)?;
-    write_inter_segmentation_params(
-        w,
-        &seg_params,
-        (
-            seq.segment
-                .as_ref()
-                .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?,
-            None,
-        ),
-        coded_map,
-    )?;
+    write_inter_segmentation_params(w, &seg_params, (segment, None), coded_map)?;
     let chroma = |level| if seq.num_planes() > 1 { level } else { 0 };
     let qm = match (tx.qm_level, tx.segment_qm) {
         (None, Some(seg_qm)) => {
@@ -1751,34 +1673,15 @@ pub(super) fn write_quant_and_filters(
             }
         }
     }
-    if seq
+    let tq = seq
         .transform_quant_entropy
         .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-        .choose_tcq_per_frame
-        && !lossless
-    {
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+    if tq.choose_tcq_per_frame && !lossless {
         w.write_flag(allow_tcq)?;
     }
-    let allow_tcq = allow_tcq
-        || (seq
-            .transform_quant_entropy
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-            .enable_tcq
-            && !seq
-                .transform_quant_entropy
-                .as_ref()
-                .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                .choose_tcq_per_frame);
-    if seq
-        .transform_quant_entropy
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-        .enable_parity_hiding
-        && !allow_tcq
-        && !lossless
-    {
+    let allow_tcq = allow_tcq || (tq.enable_tcq && !tq.choose_tcq_per_frame);
+    if tq.enable_parity_hiding && !allow_tcq && !lossless {
         w.write_flag(true)?; // allow_parity_hiding
     }
     let [col_starts, row_starts] = spacing.map(|axis| {
@@ -1893,11 +1796,11 @@ fn write_filter_params(
     });
     let mut deblocking = DeblockingFilterParams::new(filters.deblocking, present, delta);
     deblocking.allow_df_sub_pu = filters.deblocking_sub_pu;
-    let df_par_bits_minus_2 = seq
+    let filter = seq
         .filter
         .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-        .df_par_bits_minus_2;
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+    let df_par_bits_minus_2 = filter.df_par_bits_minus_2;
     let sub_pu_coded = seq
         .inter
         .as_ref()
@@ -1920,19 +1823,8 @@ fn write_filter_params(
         gdf_pic_qc_idx: None,
         gdf_pic_scale_idx: None,
     };
-    let per_block = gdf_per_block_is_coded(
-        seq.filter
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?,
-        gdf_geometry,
-    );
-    let single_off = seq.general.single_picture_header_flag
-        && seq
-            .filter
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-            .enable_gdf
-        && !lossless;
+    let per_block = gdf_per_block_is_coded(filter, gdf_geometry);
+    let single_off = seq.general.single_picture_header_flag && filter.enable_gdf && !lossless;
     if single_off && filters.gdf.is_none() && !per_block {
         return Err(WriteError::NonCanonicalFrameHeader {
             what: "gdf_frame_enable",
@@ -1950,11 +1842,7 @@ fn write_filter_params(
     write_gdf_params(w, &gdf, lossless, seq, gdf_geometry)?;
     let single_off = filters.cdef_strengths.is_empty()
         && seq.general.single_picture_header_flag
-        && seq
-            .filter
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-            .enable_cdef
+        && filter.enable_cdef
         && !lossless;
     let (strengths, damping) = if single_off {
         let zero = CdefStrengthSets::from_slice(&[CdefStrengthSet::default()]).ok_or(
@@ -1990,13 +1878,7 @@ fn write_filter_params(
         planes: splot_core::tile::InlineVec::default(),
         loop_restoration_size: default_restoration_size(geometry),
     };
-    if seq
-        .filter
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-        .enable_restoration
-        && !lossless
-    {
+    if filter.enable_restoration && !lossless {
         for plane in 0..num_planes {
             let luma = plane == 0 && filters.lr_luma_unit_size.is_some();
             let wiener = if plane == 0 {
@@ -2037,16 +1919,7 @@ fn write_filter_params(
         lr.loop_restoration_size[1] = size;
         lr.loop_restoration_size[2] = size;
     }
-    write_lr_params_for_inter(
-        w,
-        &lr,
-        (lossless, num_planes),
-        seq.filter
-            .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?,
-        geometry,
-        lr_refs,
-    )
+    write_lr_params_for_inter(w, &lr, (lossless, num_planes), filter, geometry, lr_refs)
 }
 
 /// § 5.18.7.2 `tile_info()` of `tiles` (§ 5.18.7.3 uniform or explicit spacing):
@@ -2064,55 +1937,33 @@ pub(super) fn write_encoder_tile_info(
     frame_size: FrameSize,
 ) -> Result<([TileSpacing; 2], u32), WriteError> {
     let sb_size = seq.frame_sb_size(frame_is_intra);
-    let ([cols, rows], sb_shift) = match reused_tile_layout(seq, sb_size, frame_size) {
-        Some(layout)
-            if !seq
-                .tile
-                .as_ref()
-                .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                .allow_tile_info_change
-                .unwrap_or(false)
-                || tiles.reuse_tile_info =>
-        {
-            if seq
-                .tile
-                .as_ref()
-                .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                .allow_tile_info_change
-                .unwrap_or(false)
-            {
-                w.write_flag(true)?; // reuse_tile_info
+    let ([cols, rows], sb_shift) = match reusable_tile_params(seq, sb_size, frame_size) {
+        Some((params, seq_sb_size, allow_change)) if !allow_change || tiles.reuse_tile_info => {
+            if allow_change {
+                w.write_flag(true)?;
             }
-            (
-                layout,
-                splot_core::tile::mi_width_log2(
-                    seq.partition
-                        .as_ref()
-                        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                        .seq_sb_size(),
-                ),
-            )
+            let layout = [
+                (params.tile_cols_log2, frame_size.width),
+                (params.tile_rows_log2, frame_size.height),
+            ]
+            .map(|(log2, frame)| {
+                splot_core::tile::uniform_spacing(log2, 2 * frame.div_ceil(8), seq_sb_size)
+            });
+            (layout, splot_core::tile::mi_width_log2(seq_sb_size))
         }
-        reused => {
-            if reused.is_some() {
-                w.write_flag(false)?; // reuse_tile_info
+        reusable => {
+            if reusable.is_some() {
+                w.write_flag(false)?;
             }
             write_frame_tile_params(w, seq, tiles, sb_size, frame_size)?
         }
     };
     if cols.count > 1 || rows.count > 1 {
-        if !seq
+        let tq = seq
             .transform_quant_entropy
             .as_ref()
-            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-            .enable_avg_cdf
-            || seq
-                .transform_quant_entropy
-                .as_ref()
-                .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                .avg_cdf_type
-                == 0
-        {
+            .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+        if !tq.enable_avg_cdf || tq.avg_cdf_type == 0 {
             let bits = splot_core::tile::tile_log2(1, cols.count)
                 + splot_core::tile::tile_log2(1, rows.count);
             let middle = cols.count * rows.count / 2;
@@ -2133,14 +1984,12 @@ pub(super) fn write_encoder_tile_info(
     Ok(([cols, rows], sb_shift))
 }
 
-/// The § 5.18.7.4 `reuse_tile_params()` layout of the uniform sequence tiles
-/// when a frame of superblock size `sb_size` is eligible to reuse them
-/// (§ 5.18.7.2), else `None`.
-fn reused_tile_layout(
+/// Sequence tile parameters, superblock size and permission to change an eligible layout (§ 5.18.7.2).
+fn reusable_tile_params(
     seq: &SequenceHeader,
     sb_size: SuperblockSize,
     frame_size: FrameSize,
-) -> Option<[TileSpacing; 2]> {
+) -> Option<(splot_core::tile::TileParams, SuperblockSize, bool)> {
     let tile = seq.tile.as_ref()?;
     let params = tile.params.filter(|_| tile.seq_tile_info_present_flag)?;
     let sb_log2 = splot_core::tile::mi_width_log2(sb_size);
@@ -2156,13 +2005,11 @@ fn reused_tile_layout(
             sbs(frame_size.width),
         );
     let seq_sb_size = seq.partition.as_ref()?.seq_sb_size();
-    eligible.then(|| {
-        [
-            (params.tile_cols_log2, frame_size.width),
-            (params.tile_rows_log2, frame_size.height),
-        ]
-        .map(|(log2, frame)| splot_core::tile::uniform_spacing(log2, mis(frame), seq_sb_size))
-    })
+    eligible.then_some((
+        params,
+        seq_sb_size,
+        tile.allow_tile_info_change.unwrap_or(false),
+    ))
 }
 
 /// The § 5.18.7.3 `tile_params()` bits of `tiles` over a `frame_size` frame of
@@ -2196,13 +2043,8 @@ fn write_frame_tile_params(
             });
         }
         Some(starts) => {
-            let scale = splot_core::tile::mi_width_log2(
-                seq.partition
-                    .as_ref()
-                    .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
-                    .seq_sb_size(),
-            )
-            .saturating_sub(splot_core::tile::mi_width_log2(sb_size));
+            let scale = splot_core::tile::mi_width_log2(input.uniform_sb_size)
+                .saturating_sub(splot_core::tile::mi_width_log2(sb_size));
             let [cols, rows] = starts.map(|axis| {
                 let mut scaled = TileStarts::default();
                 scaled.extend_within(axis.iter().map(|&start| start << scale));
@@ -2233,7 +2075,7 @@ fn write_frame_tile_params(
 /// then `seq` when `with_sequence_header`, then `key_obus`, then the key frame
 /// OBUs of `core` (closed- or open-loop) that carry the `tiles` of the frame
 /// in tile order in `tile_groups` tile groups (see
-/// [`tile_group_ranges`](crate::headers::tile_group_ranges)). The
+/// [`tile_group_ranges`](super::inter_stream::tile_group_ranges)). The
 /// sequence header and key-frame OBUs carry `obu_xlayer_id = xlayer`
 /// (§ 5.2.2); the temporal delimiter stays global (`31`).
 ///
