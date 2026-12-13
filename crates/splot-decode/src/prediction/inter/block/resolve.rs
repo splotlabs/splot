@@ -23,26 +23,6 @@ use crate::block_evidence::{
     BlockCopyMotion, BlockEvidenceTile, BlockEvidenceTree, BlockMotion, BlockMotionPrecision,
 };
 
-impl LeafSlot {
-    pub(super) fn flag_syntax(&self, frame_precision: u8) -> NeighbourFlagSyntax {
-        match self {
-            Self::PendingInter(command) => command.flag_syntax(),
-            Self::PendingIntrabc(block) => {
-                non_inter_flag_syntax(Some(block.residual.is_none()), frame_precision)
-            }
-            Self::Inter(_) | Self::Intrabc(_) | Self::Spent => {
-                non_inter_flag_syntax(None, frame_precision)
-            }
-        }
-    }
-}
-
-fn push_slot(slots: &mut Vec<LeafSlot>, slot: LeafSlot) -> EntryState {
-    let index = slots.len() as u32;
-    slots.push(slot);
-    EntryState::Slot(index)
-}
-
 pub(super) struct PendingIntrabcBlock {
     pub(super) frontier: DecodeBlockFrontier,
     pub(super) n4w: usize,
@@ -64,7 +44,9 @@ pub(super) fn pending_intrabc_leaf(
     slots: &mut Vec<LeafSlot>,
     pending: PendingIntrabcBlock,
 ) -> EntryState {
-    push_slot(slots, LeafSlot::PendingIntrabc(pending))
+    let index = slots.len() as u32;
+    slots.push(LeafSlot::PendingIntrabc(pending));
+    EntryState::Slot(index)
 }
 
 pub(super) fn resolve_parsed_leaves(

@@ -170,7 +170,9 @@ struct TileRecon<T: ReconSample> {
     frontier_rows: usize,
     geometry: Arc<TileGeometry>,
     commit: Mutex<Option<TileCommit<T>>>,
-    surfaces: SurfaceSource<T>,
+    info: splot_recon::DecodedFrameInfo,
+    kernels: splot_recon::KernelSelection,
+    bounds: splot_recon::PlaneRect,
     workers: Arc<InterReconScratchPool<T>>,
     prepass_block_decoded: TileBlockDecodedState,
     motion: MotionFieldUnits,
@@ -190,7 +192,6 @@ pub struct ScheduledTileRecon<T: ReconSample> {
     filter_count: usize,
     frontier: Mutex<ScheduledFrontier<T>>,
     resolve: Mutex<ScheduledResolve>,
-    info: splot_recon::DecodedFrameInfo,
     temporal_plan: TemporalBandPlan,
     parse_progress: Arc<super::ParseProgress>,
     payload: Mutex<Option<crate::bitstream::tile_payload::TilePayloadScratch>>,
@@ -203,7 +204,6 @@ pub struct ScheduledTileWorkspace<T: ReconSample> {
     ordered: Option<Box<deferred_recon::InterReconScratch<T>>>,
     grids: Vec<NeighbourMvGrid>,
     resolve_states: Vec<TileResolveState>,
-    rects: Vec<splot_recon::PlaneRect>,
     motion: Option<MotionFieldUnits>,
     batches: Vec<ReconBatch<T>>,
     filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
@@ -255,59 +255,20 @@ impl<T: ReconSample> ScheduledTileWorkspace<T> {
     }
 }
 
-pub(super) struct SurfaceSource<T: ReconSample> {
-    info: splot_recon::DecodedFrameInfo,
-    kernels: splot_recon::KernelSelection,
-    rects: Vec<splot_recon::PlaneRect>,
-    free: Arc<SpareSurfaces<T>>,
-}
-
-#[derive(Default)]
-pub(super) struct SpareSurfaces<T: ReconSample> {
-    workers: Vec<Mutex<Vec<splot_recon::OwnedFrameRect<T>>>>,
-    pub(super) shared: Mutex<Vec<splot_recon::OwnedFrameRect<T>>>,
-}
-
 const WORKER_SPARE_SURFACES: usize = 2 * RECON_BATCH_UNITS;
 
-impl<T: ReconSample> SpareSurfaces<T> {
-    pub(super) fn new(workers: usize) -> Self {
-        Self {
-            workers: (0..workers).map(|_| Mutex::default()).collect(),
-            shared: Mutex::default(),
-        }
-    }
-
-    fn worker(&self, worker: usize) -> Option<&Mutex<Vec<splot_recon::OwnedFrameRect<T>>>> {
-        self.workers.get(worker.checked_rem(self.workers.len())?)
-    }
-}
-
-impl<T: ReconSample> SurfaceSource<T> {
-    pub(super) fn new(
+impl<T: ReconSample> InterReconScratchPool<T> {
+    pub(super) fn take_surface(
+        &self,
+        worker: usize,
         info: splot_recon::DecodedFrameInfo,
         kernels: splot_recon::KernelSelection,
-        rects: Vec<splot_recon::PlaneRect>,
-        free: Arc<SpareSurfaces<T>>,
-    ) -> Self {
-        Self {
-            info,
-            kernels,
-            rects,
-            free,
-        }
-    }
-
-    pub(super) fn take(
-        &self,
-        unit: usize,
-        worker: usize,
-    ) -> Option<splot_recon::Result<splot_recon::OwnedFrameRect<T>>> {
-        let rect = *self.rects.get(unit)?;
+        rect: splot_recon::PlaneRect,
+    ) -> splot_recon::Result<splot_recon::OwnedFrameRect<T>> {
         let pick = |free: &mut Vec<splot_recon::OwnedFrameRect<T>>| {
             let reusable = free.iter().position(|surface| {
                 let held = surface.luma_rect();
-                surface.info() == self.info
+                surface.info() == info
                     && held.width() == rect.width()
                     && held.height() == rect.height()
             });
@@ -317,53 +278,38 @@ impl<T: ReconSample> SurfaceSource<T> {
             }
         };
         let spare = self
-            .free
             .worker(worker)
-            .and_then(|own| pick(&mut own.lock()))
-            .or_else(|| pick(&mut self.free.shared.lock()));
+            .and_then(|own| pick(&mut own.surfaces.lock()))
+            .or_else(|| pick(&mut self.shared.lock()));
         let Some(mut surface) = spare else {
-            return Some(splot_recon::OwnedFrameRect::new(
-                self.info,
-                self.kernels,
-                rect,
-                T::default(),
-            ));
+            return splot_recon::OwnedFrameRect::new(info, kernels, rect, T::default());
         };
-        let laid_out = if surface.info() == self.info
-            && surface.kernels() == self.kernels
-            && (surface.luma_rect() == rect || surface.retarget(rect).is_ok())
-        {
-            Ok(())
-        } else {
-            surface.reshape(self.info, self.kernels, rect)
-        };
-        Some(laid_out.map(|()| {
-            poison_reused_surface(&mut surface);
-            surface
-        }))
+        if surface.info() != info || surface.kernels() != kernels || surface.luma_rect() != rect {
+            surface.reshape(info, kernels, rect)?;
+        }
+        poison_reused_surface(&mut surface);
+        Ok(surface)
     }
 
-    pub(super) fn give(&self, surface: splot_recon::OwnedFrameRect<T>, worker: usize) {
+    pub(super) fn give_surface(&self, surface: splot_recon::OwnedFrameRect<T>, worker: usize) {
         if let Some(mut own) = self
-            .free
             .worker(worker)
-            .map(|own| own.lock())
+            .map(|own| own.surfaces.lock())
             .filter(|own| own.len() < WORKER_SPARE_SURFACES)
         {
             own.push(surface);
             return;
         }
-        self.free.shared.lock().push(surface);
+        self.shared.lock().push(surface);
     }
 
     #[cfg(test)]
     pub(super) fn free_len(&self) -> usize {
-        self.free.shared.lock().len()
+        self.shared.lock().len()
             + self
-                .free
                 .workers
                 .iter()
-                .map(|own| own.lock().len())
+                .map(|own| own.surfaces.lock().len())
                 .sum::<usize>()
     }
 }
@@ -398,14 +344,17 @@ impl<T: ReconSample> TileRecon<T> {
             let _quantizer_scopes = self.quantizer.install_frame();
             scratch.with_installed(|scratch| {
                 for row in &mut ready {
-                    if !row.row.superblocks.is_empty() {
-                        row.surface = self
-                            .surfaces
-                            .take(row.row.ordinal, worker)
-                            .transpose()
-                            .ok()
-                            .flatten();
+                    if row.row.slots.is_empty() {
+                        continue;
                     }
+                    let Some(sb) = row.row.superblocks.first() else {
+                        continue;
+                    };
+                    let rect = superblock_luma_rect(self.bounds, sb.origin, self.params.sb_h4)?;
+                    row.surface = self
+                        .workers
+                        .take_surface(worker, self.info, self.kernels, rect)
+                        .ok();
                     let tile = self
                         .geometry
                         .tiles
@@ -478,7 +427,7 @@ impl<T: ReconSample> TileRecon<T> {
                         .ok_or_else(invalid_inter_tile_scheduling_state)?;
                     surface.publish_into(workspace)?;
                 }
-                self.surfaces.give(surface, worker);
+                self.workers.give_surface(surface, worker);
             }
             let spent = commit.replay(
                 backend,
@@ -539,7 +488,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             ordered,
             grids: resolve.grids,
             resolve_states: resolve.states,
-            rects: self.recon.surfaces.rects,
             motion: Some(self.recon.motion),
             batches: self.recon.batches,
             filters,
@@ -624,7 +572,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             &self.recon.reference,
             &self.recon.core,
             self.recon.ref_frame_idx.as_slice(),
-            self.info,
+            self.recon.info,
             &self.recon.temporal,
         );
         self.materialize_rows();
@@ -665,7 +613,9 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 return Err(invalid_inter_tile_scheduling_state());
             };
             row.replay_flags(grid, frame_mv_precision(context.core)?)?;
-            row.return_terminal_error()?;
+            if let Some(error) = row.failure.take_terminal() {
+                return Err(error);
+            }
             #[cfg(feature = "block-evidence")]
             let tile_index = row.tile;
             state.resolve_unit(
@@ -788,7 +738,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                     .parse_progress
                     .publish_records(&mut row, self.recon.sequence.general.chroma_format_idc)
                 {
-                    row.record_terminal_error(error);
+                    row.failure.record_terminal(error);
                 }
                 rows.push(ScheduledRow {
                     row,
@@ -808,7 +758,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
 
     fn seal_committed_rows(&self, commit: &mut TileCommit<T>) -> Result<()> {
         let side = self.recon.params.sb_h4.saturating_mul(4).max(1);
-        let height = self.info.storage_luma_size().height();
+        let height = self.recon.info.storage_luma_size().height();
         let end = commit.closed_rows.saturating_mul(side).min(height);
         if end <= commit.sealed_rows {
             commit.handed_rows = commit.closed_rows;
@@ -829,7 +779,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         frontier: &mut ScheduledFrontier<T>,
     ) -> Result<()> {
         let side = self.recon.params.sb_h4.saturating_mul(4).max(1);
-        let height = self.info.storage_luma_size().height();
+        let height = self.recon.info.storage_luma_size().height();
         let end = commit.closed_rows.saturating_mul(side).min(height);
         if end > commit.sealed_rows {
             let ScheduledFrontier {
@@ -932,7 +882,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                     debug_assert!(
                         deblock
                             .data_reach_luma_rows(safe_mi_end.get())
-                            .min(self.info.storage_luma_size().height())
+                            .min(self.recon.info.storage_luma_size().height())
                             <= *sealed_rows,
                         "the frontier read a row the spine had not sealed"
                     );
@@ -1254,15 +1204,13 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
         superblock_row_batches(
             unit_count,
             units_per_row,
-            recon_batch_units(units_per_row, workers.workers()),
+            recon_batch_units(units_per_row, workers.workers.len()),
         ),
     )?;
-    super::superblock_luma_rects_into(
+    let bounds = super::luma_rect(
         &geometry.mi_rows,
         &geometry.mi_cols,
         info.storage_luma_size(),
-        params.sb_h4,
-        &mut reusable.rects,
     )?;
     let mut resolve_states = core::mem::take(&mut reusable.resolve_states);
     resolve_states.truncate(geometry.tiles.len());
@@ -1319,12 +1267,9 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
                 block_decoded_tile: None,
                 decoded_any: false,
             })),
-            surfaces: SurfaceSource::new(
-                info,
-                kernels,
-                core::mem::take(&mut reusable.rects),
-                workers.spare_surfaces(),
-            ),
+            info,
+            kernels,
+            bounds,
             workers,
             prepass_block_decoded,
             motion,
@@ -1354,7 +1299,6 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
             grids: resolve_grids,
             states: resolve_states,
         }),
-        info,
         temporal_plan,
         parse_progress,
         payload: Mutex::new(None),

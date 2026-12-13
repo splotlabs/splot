@@ -43,11 +43,11 @@ fn merge_tile_filter_state(
 }
 
 fn append_lr_records(
-    blocks: &mut Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
-    filters: &mut Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
-    tile_blocks: &mut Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
-    tile_filters: &mut Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
+    frame: &mut crate::filters::wienerns_lr::FrameFilterRecords,
+    tile: &mut crate::bitstream::tile_payload::TileTraversalStorage,
 ) -> Result<()> {
+    let (blocks, filters) = (&mut frame.lr_source_blocks, &mut frame.lr_unit_filters);
+    let (tile_blocks, tile_filters) = (&mut tile.active_source_blocks, &mut tile.unit_filters);
     let filter_base = filters.len();
     for block in tile_blocks.iter() {
         if let Some(index) = block.unit_filter_index
@@ -70,16 +70,12 @@ fn append_lr_records(
         .try_reserve_exact(tile_filters.len())
         .map_err(|_| inter_allocation!("inter LR unit-filter records"))?;
 
-    for block in tile_blocks.iter_mut() {
-        if let Some(index) = block.unit_filter_index {
-            block.unit_filter_index = Some(
-                filter_base
-                    .checked_add(index)
-                    .ok_or(crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState)?,
-            );
+    blocks.extend(tile_blocks.drain(..).map(|mut block| {
+        if let Some(index) = &mut block.unit_filter_index {
+            *index += filter_base;
         }
-    }
-    blocks.append(tile_blocks);
+        block
+    }));
     filters.append(tile_filters);
     Ok(())
 }
@@ -619,7 +615,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         recon_row.tile = self.tile;
         recon_row.full_sb_row = span == WalkSpan::Row;
         recon_row.last_intrabc_sb = None;
-        recon_row.motion_folded = false;
+        recon_row.precomputed = false;
         recon_row.failure = ReconRowFailure::None;
         self.parser_ordinal = self.parser_ordinal.saturating_add(1);
         recon_row.residual_planes.frame = self.frame;
@@ -855,45 +851,12 @@ impl ReconRowEntry {
         }
     }
 
-    fn slot<'a>(&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> {
+    pub(super) fn slot<'a>(&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> {
         slots.get(self.slot_index()?)
     }
 
     pub(super) fn slot_mut<'a>(&self, slots: &'a mut [LeafSlot]) -> Option<&'a mut LeafSlot> {
         slots.get_mut(self.slot_index()?)
-    }
-
-    pub(super) fn command<'a>(&'a self, slots: &'a [LeafSlot]) -> Option<ReconCommandRef<'a>> {
-        if let EntryState::Intra(_) = &self.state {
-            return Some(ReconCommandRef::GeneralIntra);
-        }
-        match self.slot(slots)? {
-            LeafSlot::Inter(command) => Some(ReconCommandRef::Inter(command)),
-            LeafSlot::Intrabc(_) => Some(ReconCommandRef::Intrabc),
-            LeafSlot::PendingInter(_) | LeafSlot::PendingIntrabc(_) | LeafSlot::Spent => None,
-        }
-    }
-
-    pub(super) fn command_mut<'a>(
-        &'a mut self,
-        slots: &'a mut [LeafSlot],
-    ) -> Option<ReconCommandMut<'a>> {
-        let slot = self.slot_mut(slots);
-        if let EntryState::Intra(command) = &mut self.state {
-            return Some(ReconCommandMut::GeneralIntra(command));
-        }
-        match slot? {
-            LeafSlot::Inter(command) => Some(ReconCommandMut::Inter(command)),
-            LeafSlot::Intrabc(command) => Some(ReconCommandMut::Intrabc(command)),
-            LeafSlot::PendingInter(_) | LeafSlot::PendingIntrabc(_) | LeafSlot::Spent => None,
-        }
-    }
-
-    pub(super) fn drop_command(&mut self, slots: &mut [LeafSlot]) {
-        if let Some(slot) = self.slot_mut(slots) {
-            *slot = LeafSlot::Spent;
-        }
-        self.state = EntryState::Spent;
     }
 
     pub(super) fn temporal_clear_record(
@@ -904,10 +867,9 @@ impl ReconRowEntry {
         mi_cols: usize,
         current_order_hint: u32,
     ) -> Option<TemporalMotionBlock> {
-        if !matches!(
-            self.command(slots),
-            Some(ReconCommandRef::GeneralIntra | ReconCommandRef::Intrabc)
-        ) {
+        if !matches!(self.state, EntryState::Intra(_))
+            && !matches!(self.slot(slots), Some(LeafSlot::Intrabc(_)))
+        {
             return None;
         }
         let (mi_row, mi_col, n4w, n4h) = self.publication.luma_tree_block(origin)?;
@@ -973,7 +935,7 @@ pub(crate) struct ReconRow {
     pub(super) filter_records: TileFilterRecords,
     pub(super) full_sb_row: bool,
     pub(super) last_intrabc_sb: Option<usize>,
-    pub(super) motion_folded: bool,
+    pub(super) precomputed: bool,
     failure: ReconRowFailure,
 }
 
@@ -1010,8 +972,9 @@ impl ReconRow {
                 };
                 let slot = entry.slot_mut(&mut self.slots);
                 let syntax = match (&slot, &entry.state) {
-                    (Some(slot @ (LeafSlot::PendingInter(_) | LeafSlot::PendingIntrabc(_))), _) => {
-                        slot.flag_syntax(frame_precision)
+                    (Some(LeafSlot::PendingInter(command)), _) => command.flag_syntax(),
+                    (Some(LeafSlot::PendingIntrabc(block)), _) => {
+                        non_inter_flag_syntax(Some(block.residual.is_none()), frame_precision)
                     }
                     (None, EntryState::Intra(_)) => non_inter_flag_syntax(None, frame_precision),
                     _ => continue,
@@ -1021,21 +984,6 @@ impl ReconRow {
                     command.leaf = leaf;
                 }
             }
-        }
-        Ok(())
-    }
-
-    fn record_terminal_error(&mut self, error: crate::DecodeError) {
-        self.failure.record_terminal(error);
-    }
-
-    fn record_precompute_error(&mut self, index: usize, error: crate::DecodeError) {
-        self.failure.record_precompute(index, error);
-    }
-
-    pub(super) fn return_terminal_error(&mut self) -> Result<()> {
-        if let Some(error) = self.failure.take_terminal() {
-            return Err(error);
         }
         Ok(())
     }
@@ -1139,22 +1087,30 @@ struct ScheduledRow<T: ReconSample> {
     surface_written: bool,
 }
 
+#[derive(Default)]
+struct ReconWorker<T: ReconSample> {
+    scratch: Mutex<deferred_recon::InterReconScratch<T>>,
+    surfaces: Mutex<Vec<splot_recon::OwnedFrameRect<T>>>,
+}
+
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct InterReconScratchPool<T: ReconSample> {
-    workers: Vec<Mutex<deferred_recon::InterReconScratch<T>>>,
-    surfaces: std::sync::OnceLock<std::sync::Arc<admission::SpareSurfaces<T>>>,
+    workers: Vec<ReconWorker<T>>,
+    shared: Mutex<Vec<splot_recon::OwnedFrameRect<T>>>,
 }
 
 impl<T: ReconSample> InterReconScratchPool<T> {
     pub(crate) fn new(workers: usize) -> Self {
         Self {
-            workers: (0..workers.max(1)).map(|_| Mutex::default()).collect(),
-            surfaces: std::sync::OnceLock::new(),
+            workers: (0..workers.max(1))
+                .map(|_| ReconWorker::default())
+                .collect(),
+            shared: Mutex::default(),
         }
     }
 
-    pub(crate) fn workers(&self) -> usize {
-        self.workers.len().max(1)
+    fn worker(&self, worker: usize) -> Option<&ReconWorker<T>> {
+        self.workers.get(worker.checked_rem(self.workers.len())?)
     }
 
     fn with_scratch<R>(
@@ -1162,19 +1118,10 @@ impl<T: ReconSample> InterReconScratchPool<T> {
         worker: usize,
         f: impl FnOnce(&mut deferred_recon::InterReconScratch<T>) -> R,
     ) -> Result<R> {
-        let slot = worker
-            .checked_rem(self.workers.len())
-            .and_then(|slot| self.workers.get(slot))
+        let slot = self
+            .worker(worker)
             .ok_or_else(invalid_inter_tile_scheduling_state)?;
-        Ok(f(&mut slot.lock()))
-    }
-
-    fn spare_surfaces(&self) -> std::sync::Arc<admission::SpareSurfaces<T>> {
-        std::sync::Arc::clone(
-            self.surfaces.get_or_init(|| {
-                std::sync::Arc::new(admission::SpareSurfaces::new(self.workers.len()))
-            }),
-        )
+        Ok(f(&mut slot.scratch.lock()))
     }
 }
 
@@ -1246,97 +1193,71 @@ fn precompute_recon_row<T: ReconSample>(
         };
         let mut skipped_any = false;
         for (offset, entry) in entries.iter_mut().enumerate() {
-            let safe = matches!(
-                entry.command(&row.slots),
-                Some(ReconCommandRef::Inter(command))
-                    if !command.reads_current_frame()
-                        && (!skipped_any
-                            || (command.placed().luma_w() >= 8
-                                && command.placed().luma_h() >= 8
-                                && [
-                                    command.placed().chroma_luma_x(),
-                                    command.placed().chroma_luma_y(),
-                                    command.placed().chroma_luma_w(),
-                                    command.placed().chroma_luma_h(),
-                                ] == [
-                                    command.placed().luma_x(),
-                                    command.placed().luma_y(),
-                                    command.placed().luma_w(),
-                                    command.placed().luma_h(),
-                                ]))
-            );
-            debug_assert!(
-                !safe
-                    || matches!(
-                        entry.command(&row.slots),
-                        Some(ReconCommandRef::Inter(command)) if command.prepass_write_is_contained(
-                            superblock.origin,
-                            sb_h4,
-                            info,
-                            &row.residual_blocks,
-                        )
-                    ),
-                "a superblock's leaves write only inside it"
-            );
-            if !safe {
-                match entry.command_mut(&mut row.slots) {
-                    Some(ReconCommandMut::Inter(command)) => {
-                        let start = row.temporal.len();
-                        let result = scratch.derive_motion_logged(
-                            backend,
-                            command,
-                            surface,
-                            &mut row.temporal,
-                            &shared,
-                        );
-                        if let Err(error) = result {
-                            row.temporal.truncate(start);
-                            row.record_precompute_error(entry_start + offset, error);
-                            break 'superblocks;
-                        }
-                    }
-                    _ => {
-                        if let Some(clear) = entry.temporal_clear_record(
-                            superblock.origin,
-                            &row.slots,
-                            mi_rows,
-                            mi_cols,
-                            current_order_hint,
-                        ) {
-                            row.temporal.push(clear);
-                        }
-                    }
+            let Some(LeafSlot::Inter(command)) = entry.slot(&row.slots) else {
+                if let Some(clear) = entry.temporal_clear_record(
+                    superblock.origin,
+                    &row.slots,
+                    mi_rows,
+                    mi_cols,
+                    current_order_hint,
+                ) {
+                    row.temporal.push(clear);
                 }
                 skipped_any = true;
                 continue;
-            }
-            let Some(ReconCommandMut::Inter(command)) = entry.command_mut(&mut row.slots) else {
-                skipped_any = true;
-                continue;
             };
+            let block = command.placed();
+            let safe = !command.reads_current_frame()
+                && (!skipped_any
+                    || (block.luma_w() >= 8
+                        && block.luma_h() >= 8
+                        && [
+                            block.chroma_luma_x(),
+                            block.chroma_luma_y(),
+                            block.chroma_luma_w(),
+                            block.chroma_luma_h(),
+                        ] == [
+                            block.luma_x(),
+                            block.luma_y(),
+                            block.luma_w(),
+                            block.luma_h(),
+                        ]));
+            debug_assert!(
+                !safe
+                    || command.prepass_write_is_contained(
+                        superblock.origin,
+                        sb_h4,
+                        info,
+                        &row.residual_blocks,
+                    ),
+                "a superblock's leaves write only inside it"
+            );
             let start = row.temporal.len();
-            ready.surface_written = true;
-            let result = {
+            let result = if safe {
+                ready.surface_written = true;
+                entry.state = EntryState::Spent;
                 scratch.reconstruct(
                     backend,
                     command,
                     surface,
                     block_decoded,
-                    &mut row.temporal,
+                    Some(&mut row.temporal),
                     &row.residual_blocks,
                     &row.residual_coeffs,
                     &shared,
                 )
+            } else {
+                skipped_any = true;
+                scratch.derive_motion_logged(backend, command, surface, &mut row.temporal, &shared)
             };
-            entry.drop_command(&mut row.slots);
             if let Err(error) = result {
                 row.temporal.truncate(start);
-                row.record_precompute_error(entry_start + offset, error);
+                row.failure.record_precompute(entry_start + offset, error);
                 break 'superblocks;
             }
         }
     }
-    row.motion_folded = matches!(row.failure, ReconRowFailure::None);
+    row.precomputed = true;
 }
 
 pub(in crate::prediction::inter) struct ParsedTile {
@@ -1355,12 +1276,7 @@ impl ParsedTile {
         if let Some(segment_ids) = segment_ids {
             segment_ids.merge_tile(&output.segment_id_state);
         }
-        append_lr_records(
-            &mut frame_filter_records.lr_source_blocks,
-            &mut frame_filter_records.lr_unit_filters,
-            &mut output.traversal.active_source_blocks,
-            &mut output.traversal.unit_filters,
-        )?;
+        append_lr_records(frame_filter_records, &mut output.traversal)?;
         parse_progress.recycle_traversal(self.output.traversal, None);
         let TileParserOutput {
             cdef_state,
@@ -1387,12 +1303,7 @@ impl ParsedTile {
             tile.mi_row_range().start as usize..tile.mi_row_range().end as usize,
             tile.mi_col_range().start as usize..tile.mi_col_range().end as usize,
         )?;
-        append_lr_records(
-            &mut frame_filter_records.lr_source_blocks,
-            &mut frame_filter_records.lr_unit_filters,
-            &mut output.traversal.active_source_blocks,
-            &mut output.traversal.unit_filters,
-        )?;
+        append_lr_records(frame_filter_records, &mut output.traversal)?;
         let TileParserOutput {
             cdef_state,
             gdf_state,
@@ -1872,53 +1783,18 @@ fn luma_rect(
     )?)
 }
 
-#[cfg(test)]
-fn superblock_luma_rects<T: ReconSample>(
-    mi_rows: &Range<usize>,
-    mi_cols: &Range<usize>,
-    workspace: &CurrentFrameWorkspace<T>,
+fn superblock_luma_rect(
+    bounds: splot_recon::PlaneRect,
+    [row, col]: [usize; 2],
     sb_h4: usize,
-) -> Result<Vec<splot_recon::PlaneRect>> {
-    let mut rects = Vec::new();
-    superblock_luma_rects_into(
-        mi_rows,
-        mi_cols,
-        workspace.plane(PlaneId::Y)?.storage_size(),
-        sb_h4,
-        &mut rects,
-    )?;
-    Ok(rects)
-}
-
-fn superblock_luma_rects_into(
-    mi_rows: &Range<usize>,
-    mi_cols: &Range<usize>,
-    storage: splot_recon::PlaneSize,
-    sb_h4: usize,
-    rects: &mut Vec<splot_recon::PlaneRect>,
-) -> Result<()> {
-    let bounds = luma_rect(mi_rows, mi_cols, storage)?;
-    let side = sb_h4 * 4;
-    let rows = bounds.height().div_ceil(side);
-    let cols = bounds.width().div_ceil(side);
-    let count = rows * cols;
-    rects.clear();
-    rects
-        .try_reserve_exact(count)
-        .map_err(|_| inter_allocation!("inter superblock surfaces"))?;
-    for row in 0..rows {
-        let y = bounds.y() + row * side;
-        for column in 0..cols {
-            let x = bounds.x() + column * side;
-            rects.push(splot_recon::PlaneRect::new(
-                x,
-                y,
-                side.min(bounds.x() + bounds.width() - x),
-                side.min(bounds.y() + bounds.height() - y),
-            )?);
-        }
-    }
-    Ok(())
+) -> splot_recon::Result<splot_recon::PlaneRect> {
+    let (x, y, side) = (col * 4, row * 4, sb_h4 * 4);
+    splot_recon::PlaneRect::new(
+        x,
+        y,
+        side.min((bounds.x() + bounds.width()).saturating_sub(x)),
+        side.min((bounds.y() + bounds.height()).saturating_sub(y)),
+    )
 }
 
 fn no_decoded_block_error() -> crate::DecodeError {
@@ -2096,12 +1972,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
         if let Some(map) = segment_ids.as_deref_mut() {
             map.merge_tile(&output.segment_id_state);
         }
-        append_lr_records(
-            &mut frame_filter_records.lr_source_blocks,
-            &mut frame_filter_records.lr_unit_filters,
-            &mut output.traversal.active_source_blocks,
-            &mut output.traversal.unit_filters,
-        )?;
+        append_lr_records(frame_filter_records, &mut output.traversal)?;
         parse_state.traversal = core::mem::take(&mut output.traversal);
         (cdef_state, gdf_state, ccso_state) =
             (output.cdef_state, output.gdf_state, output.ccso_state);

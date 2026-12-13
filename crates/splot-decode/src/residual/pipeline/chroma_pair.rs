@@ -18,13 +18,6 @@ use crate::prediction::chroma::cfl::reconstruct_general_intra_chroma_cfl_pair_in
 use super::{ResidualPlanePlan, ResidualReconstructionPlan};
 use crate::tile::block_context::FrameTileCtx;
 
-pub(super) fn can_hold_for_cctx_pair(
-    plane: &ResidualPlanePlan,
-    segment_lossless: Option<bool>,
-) -> bool {
-    plane.plane_id == PlaneId::U && !plane.defer_reconstruction && segment_lossless == Some(false)
-}
-
 pub(super) fn cctx_allowed(plane: &ResidualPlanePlan, frame: FrameTileCtx) -> bool {
     if plane.plane_id != PlaneId::U {
         return false;

@@ -57,7 +57,6 @@ pub(super) struct InterReconCommand {
     placed: PlacedInterBlock,
     segment_id: u8,
     qindex: u32,
-    motion_derived: bool,
     kind: InterReconKind,
 }
 
@@ -78,7 +77,6 @@ pub(super) struct InterReconScratch<T: ReconSample> {
     general_intra: crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
     tip: TipReconstructScratch,
     refined: mc::RefinedUnits,
-    pub(super) temporal: Vec<TemporalMotionBlock>,
     interintra: super::interintra::InterIntraScratch<T>,
     mc: super::super::mc::McScratch,
 }
@@ -302,7 +300,6 @@ impl PendingInterCommand {
             placed,
             segment_id: self.segment_id,
             qindex: self.qindex,
-            motion_derived: false,
             kind,
         })
     }
@@ -633,12 +630,11 @@ impl InterReconCommand {
         &self,
         backend: splot_core::simd::SimdBackend,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
-        temporal_records: &mut Vec<TemporalMotionBlock>,
+        records: Option<&mut Vec<TemporalMotionBlock>>,
         residual: (&[InterResidualBlock], &[i32]),
         shared: &ReconShared<'_, T>,
         (tip_scratch, refined): (&mut TipReconstructScratch, &mut mc::RefinedUnits),
     ) -> Result<()> {
-        let records = (!self.motion_derived).then_some(temporal_records);
         if let Some(flags) = self.refined() {
             super::prediction::predict_refined_inter_block(
                 backend,
@@ -693,49 +689,6 @@ impl InterReconCommand {
             shared.bit_depth,
         )
     }
-
-    #[expect(clippy::too_many_arguments)]
-    fn reconstruct_ordered<T: ReconSample>(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-        sink: &mut CurrentFrameSurface<'_, '_, T>,
-        block_decoded: &TileBlockDecodedState,
-        temporal_records: &mut Vec<TemporalMotionBlock>,
-        residual_blocks: &[InterResidualBlock],
-        residual_coeffs: &[i32],
-        shared: &ReconShared<'_, T>,
-        (tip_scratch, refined): (&mut TipReconstructScratch, &mut mc::RefinedUnits),
-        interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
-    ) -> Result<()> {
-        if self.is_tip() || self.refined().is_some() {
-            return self.reconstruct_unit_block(
-                backend,
-                sink,
-                temporal_records,
-                (residual_blocks, residual_coeffs),
-                shared,
-                (tip_scratch, refined),
-            );
-        }
-        if !self.motion_derived {
-            self.derive_motion(
-                backend,
-                sink,
-                temporal_records,
-                shared,
-                (tip_scratch, refined),
-            )?;
-        }
-        self.reconstruct_from_motion(
-            backend,
-            sink,
-            block_decoded,
-            residual_blocks,
-            residual_coeffs,
-            shared,
-            interintra_scratch,
-        )
-    }
 }
 
 impl<T: ReconSample> InterReconScratch<T> {
@@ -758,7 +711,7 @@ impl<T: ReconSample> InterReconScratch<T> {
     pub(super) fn derive_motion_logged(
         &mut self,
         backend: splot_core::simd::SimdBackend,
-        command: &mut InterReconCommand,
+        command: &InterReconCommand,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         temporal_records: &mut Vec<TemporalMotionBlock>,
         shared: &ReconShared<'_, T>,
@@ -769,32 +722,41 @@ impl<T: ReconSample> InterReconScratch<T> {
             temporal_records,
             shared,
             (&mut self.tip, &mut self.refined),
-        )?;
-        command.motion_derived = true;
-        Ok(())
+        )
     }
 
     #[expect(clippy::too_many_arguments)]
     pub(super) fn reconstruct(
         &mut self,
         backend: splot_core::simd::SimdBackend,
-        command: &mut InterReconCommand,
+        command: &InterReconCommand,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         block_decoded: &TileBlockDecodedState,
-        temporal_records: &mut Vec<TemporalMotionBlock>,
+        records: Option<&mut Vec<TemporalMotionBlock>>,
         residual_blocks: &[InterResidualBlock],
         residual_coeffs: &[i32],
         shared: &ReconShared<'_, T>,
     ) -> Result<()> {
-        command.reconstruct_ordered(
+        if command.is_tip() || command.refined().is_some() {
+            return command.reconstruct_unit_block(
+                backend,
+                sink,
+                records,
+                (residual_blocks, residual_coeffs),
+                shared,
+                (&mut self.tip, &mut self.refined),
+            );
+        }
+        if let Some(records) = records {
+            self.derive_motion_logged(backend, command, sink, records, shared)?;
+        }
+        command.reconstruct_from_motion(
             backend,
             sink,
             block_decoded,
-            temporal_records,
             residual_blocks,
             residual_coeffs,
             shared,
-            (&mut self.tip, &mut self.refined),
             &mut self.interintra,
         )
     }
@@ -908,7 +870,6 @@ mod tests {
             },
             segment_id: 0,
             qindex: 0,
-            motion_derived: false,
             kind: super::InterReconKind::Single,
         }
     }
