@@ -554,7 +554,11 @@ fn tiled_ccso<L: ReconSample>(
 
 #[test]
 fn ccso_vector_rows_match_reference_for_every_luma_layout() {
-    let tiles: [Option<(&[u32], &[u32])>; 2] = [None, Some((&[0, 4], &[0, 20, 64]))];
+    let tiles: [Option<(&[u32], &[u32])>; 3] = [
+        None,
+        Some((&[0, 4], &[0, 20, 64])),
+        Some((&[0, 4], &[0, 1, 17, 18, 63, 64])),
+    ];
     for ext_filter in 0..7 {
         let mut planes = vec![
             edge_plane(ext_filter, false, 2, 36),
@@ -769,8 +773,7 @@ fn kernel_timing_ccso() {
                         "copy-only".into()
                     } else {
                         format!(
-                            "ccso.{}.{name}.sub{sub}.{}.{}",
-                            if clipped { "edge-span" } else { "lanes-span" },
+                            "ccso.lanes-span.{name}.sub{sub}.{}.{}",
                             T::TYPE_NAME,
                             backend.kind()
                         )
@@ -797,22 +800,7 @@ fn kernel_timing_ccso() {
                         |out| {
                             black_box(&mut out[active.clone()])
                                 .copy_from_slice(black_box(&original[active.clone()]));
-                            if reset_only {
-                                return (active.start, active.end);
-                            }
-                            if clipped {
-                                ccso_edge_span(
-                                    backend,
-                                    out,
-                                    black_box(&center),
-                                    offsets,
-                                    (active.start, active.end),
-                                    clamp,
-                                    &config,
-                                )
-                                .unwrap();
-                                (active.start, active.end)
-                            } else {
+                            if !reset_only {
                                 ccso_simd_row(
                                     backend,
                                     out,
@@ -823,10 +811,10 @@ fn kernel_timing_ccso() {
                                     clamp,
                                     &config,
                                 )
+                                .unwrap();
                             }
                         },
-                        |out, span| {
-                            assert_eq!(span, (active.start, active.end), "{case}");
+                        |out, ()| {
                             for (x, (&pre, &actual)) in original.iter().zip(out).enumerate() {
                                 let expected = if !reset_only && active.contains(&x) {
                                     tile_ref_sample(

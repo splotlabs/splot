@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use fearless_simd::{Simd, i8x16, i8x32, i16x16, prelude::*, u8x16, u8x32, u16x16};
+use fearless_simd::{Simd, i8x32, i16x16, prelude::*, u8x16, u8x32, u16x16};
 
 use splot_core::headers::frame::{CcsoPlaneParams, FrameHeaderCore, ccso_quant_step};
 use splot_recon::{BitDepth, PlaneId, ReconSample};
@@ -483,7 +483,7 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
                         .ok_or(CcsoError::Workspace)?;
                 }
                 let clamp = (min_luma_x, max_luma_x);
-                let (simd_start, simd_end) = ccso_simd_row(
+                ccso_simd_row(
                     backend,
                     plane_row,
                     center_row,
@@ -492,19 +492,8 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
                     x_end,
                     clamp,
                     config,
-                );
-                for span in [(x, simd_start), (simd_end, x_end)] {
-                    ccso_edge_span(
-                        backend,
-                        plane_row,
-                        center_row,
-                        offset_rows,
-                        span,
-                        clamp,
-                        config,
-                    )
-                    .ok_or(CcsoError::Geometry)?;
-                }
+                )
+                .ok_or(CcsoError::Geometry)?;
                 if lossless_grid.is_some() {
                     lossless_runs(plane_row, true, &mut lossless_saved)
                         .ok_or(CcsoError::Workspace)?;
@@ -515,93 +504,27 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
     Ok(())
 }
 
-const CCSO_EDGE_PAD: usize = 2;
-
-const CCSO_EDGE_LUMA: usize = 2 * (CCSO_EDGE_PAD + CCSO_LANES) + 4;
-
-fn ccso_edge_span<D: ReconSample, L: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    destination: &mut [D],
-    center_row: &[L],
-    offset_rows: Option<(&[L], &[L])>,
-    (start, end): (usize, usize),
-    (min, max): (usize, usize),
-    config: &CcsoPlaneConfig,
-) -> Option<()> {
-    let stage = |row: &[L], origin: isize, out: &mut [L; CCSO_EDGE_LUMA]| -> Option<()> {
-        let (low, high) = (*row.get(min)?, *row.get(max)?);
-        let left = (min as isize - origin).clamp(0, CCSO_EDGE_LUMA as isize) as usize;
-        let inside = row
-            .get(min.max(origin.max(0) as usize)..=max)
-            .unwrap_or_default();
-        let inside = inside.get(..inside.len().min(CCSO_EDGE_LUMA - left))?;
-        out[..left].fill(low);
-        out[left..left + inside.len()].copy_from_slice(inside); // splot-copy-ok: the taps of one CCSO edge group
-        out[left + inside.len()..].fill(high);
-        Some(())
-    };
-    let mut x = start;
-    while x < end {
-        let n = (end - x).min(CCSO_LANES);
-        let origin = (x as isize - CCSO_EDGE_PAD as isize) << config.sub_x;
-        let mut luma = [[L::default(); CCSO_EDGE_LUMA]; 3];
-        let [center, tap0, tap1] = &mut luma;
-        stage(center_row, origin, center)?;
-        if let Some((row0, row1)) = offset_rows {
-            stage(row0, origin, tap0)?;
-            stage(row1, origin, tap1)?;
-        }
-        let mut group = [D::default(); CCSO_EDGE_PAD + CCSO_LANES];
-        let samples = destination.get(x..x + n)?;
-        group[CCSO_EDGE_PAD..CCSO_EDGE_PAD + n].copy_from_slice(samples); // splot-copy-ok: one CCSO edge group
-        let taps = offset_rows.map(|_| (&tap0[..], &tap1[..]));
-        let filtered = ccso_simd_row(
-            backend,
-            &mut group,
-            &center[..],
-            taps,
-            CCSO_EDGE_PAD,
-            CCSO_EDGE_PAD + CCSO_LANES,
-            (0, CCSO_EDGE_LUMA - 1),
-            config,
-        );
-        if filtered != (CCSO_EDGE_PAD, CCSO_EDGE_PAD + CCSO_LANES) {
-            return None;
-        }
-        destination
-            .get_mut(x..x + n)?
-            .copy_from_slice(&group[CCSO_EDGE_PAD..CCSO_EDGE_PAD + n]); // splot-copy-ok: one CCSO edge group
-        x += n;
-    }
-    Some(())
-}
-
 const CCSO_LANES: usize = 16;
+const GROUP: usize = 2 * CCSO_LANES;
 
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn load_lanes<S: Simd, D: ReconSample>(simd: S, samples: &[D]) -> Option<u16x16<S>> {
-    if let Some(bytes) = D::u8_slice(samples) {
-        let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, bytes.get(..CCSO_LANES)?));
-        return Some(simd.combine_u16x8(low, high));
+/// Borrows a complete luma span or replicates the nearest sample at each tile edge.
+fn ccso_taps<'a, L: ReconSample>(
+    row: &'a [L],
+    start: isize,
+    (min, max): (usize, usize),
+    staged: &'a mut [L],
+) -> Option<&'a [L]> {
+    if start >= min as isize && start + staged.len() as isize <= max as isize + 1 {
+        return row.get(start as usize..start as usize + staged.len());
     }
-    Some(u16x16::from_slice(
-        simd,
-        D::u16_slice(samples)?.get(..CCSO_LANES)?,
-    ))
-}
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn store_lanes<S: Simd, D: ReconSample>(lanes: u16x16<S>, samples: &mut [D]) {
-    if let Some(bytes) = D::u8_slice_mut(samples).and_then(|bytes| bytes.get_mut(..CCSO_LANES)) {
-        let (low, high) = lanes.simd.split_u16x16(lanes);
-        lanes.simd.narrow_u16x8(low, high).store_slice(bytes);
-    } else if let Some(samples) =
-        D::u16_slice_mut(samples).and_then(|samples| samples.get_mut(..CCSO_LANES))
-    {
-        lanes.store_slice(samples);
-    }
+    let left = (min as isize - start).clamp(0, staged.len() as isize) as usize;
+    let first = (start.max(min as isize) as usize).min(max + 1);
+    let len = (max + 1 - first).min(staged.len() - left);
+    let inside = row.get(first..first + len)?;
+    staged[..left].fill(*row.get(min)?);
+    staged[left..left + len].copy_from_slice(inside); // splot-copy-ok: one clipped CCSO group
+    staged[left + len..].fill(*row.get(max)?);
+    Some(staged)
 }
 
 #[expect(clippy::inline_always)]
@@ -627,12 +550,12 @@ fn ccso_simd_row<D: ReconSample, L: ReconSample>(
     x_end: usize,
     tile_clamp: (usize, usize),
     config: &CcsoPlaneConfig,
-) -> (usize, usize) {
+) -> Option<()> {
     let args = (destination, center_row, offset_rows, x_start, x_end);
     splot_core::with_simd!(backend, simd => match config.sub_x {
         0 => ccso_lanes_span::<_, D, L, 0>(simd, args, tile_clamp, config),
         1 => ccso_lanes_span::<_, D, L, 1>(simd, args, tile_clamp, config),
-        _ => (x_end, x_end),
+        _ => None,
     })
 }
 
@@ -651,58 +574,15 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
     (destination, center_row, offset_rows, x_start, x_end): CcsoRowArgs<'_, D, L>,
     tile_clamp: (usize, usize),
     config: &CcsoPlaneConfig,
-) -> (usize, usize) {
+) -> Option<()> {
     splot_core::in_scope!(simd, {
-        let (min_luma_x, max_luma_x) = tile_clamp;
-        let (dx0, dx1) = match offset_rows {
-            None => (0, 0),
-            Some(_) => (config.sample_offsets[0].0, config.sample_offsets[1].0),
-        };
-        let min_dx = dx0.min(dx1).min(0);
-        let max_dx = dx0.max(dx1).max(0);
-        let first = ((min_luma_x as isize - min_dx).max(0) as usize)
-            .div_ceil(1 << SUB_X)
-            .max(x_start)
-            .min(x_end);
-        let left_edge = first > x_start && x_end >= x_start + CCSO_LANES;
-        let first = if left_edge {
-            x_start + CCSO_LANES
+        let [dx0, dx1] = if offset_rows.is_some() {
+            config.sample_offsets.map(|(dx, _)| dx)
         } else {
-            first
+            [0; 2]
         };
-        let first_luma = first << SUB_X;
-        let last_tap = max_luma_x as isize - max_dx - ((CCSO_LANES - 1) << SUB_X) as isize;
-        let step = CCSO_LANES << SUB_X;
         let (row0, row1) = offset_rows.unwrap_or((center_row, center_row));
-        let whole_steps = |row: &[L], dx: isize| {
-            row.len().saturating_sub(first_luma.wrapping_add_signed(dx)) / step
-        };
-        let count = ((x_end - first) / CCSO_LANES)
-            .min(match usize::try_from(last_tap - first_luma as isize) {
-                Ok(reach) => reach / step + 1,
-                Err(_) => 0,
-            })
-            .min(whole_steps(center_row, 0))
-            .min(whole_steps(row0, dx0))
-            .min(whole_steps(row1, dx1));
-        let span = {
-            #[inline(always)]
-            |dx: isize| {
-                let start = first_luma.wrapping_add_signed(dx);
-                start..start + count * step
-            }
-        };
-        let (Some(centers), Some(taps0), Some(taps1), Some(outputs)) = (
-            center_row.get(span(0)),
-            row0.get(span(dx0)),
-            row1.get(span(dx1)),
-            destination.get_mut(first..first + count * CCSO_LANES),
-        ) else {
-            return (first, first);
-        };
-        let tables: [u8x16<S>; CCSO_LUT_LEN / 16] = core::array::from_fn(|block| {
-            u8x16::from_slice(simd, &config.offset_lut[16 * block..16 * block + 16])
-        });
+        let step = CCSO_LANES << SUB_X;
         let blocks = config.lut_blocks;
         let (class_weight0, class_weight1) =
             (config.max_edge_interval * config.max_band, config.max_band);
@@ -748,351 +628,137 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                 Some(simd.narrow_u16x8(low, high))
             }
         };
-        let quant_step_u8 = u8x16::splat(simd, config.quant_step.clamp(0, 255) as u8);
-        let index_u8 = {
+        let max_sample = i16x16::splat(simd, config.max_sample as i16);
+        let quant_step = u8x32::splat(simd, config.quant_step.clamp(0, 255) as u8);
+        let band_shift = u32::from(config.band_shift.min(8));
+        let band_mask = u8x32::splat(simd, (0xffu16 >> band_shift) as u8);
+        let bias = u8x32::splat(simd, 0x80);
+        let luma = {
             #[inline(always)]
-            |rows: [&[L]; 3]| -> Option<u8x16<S>> {
-                let [center, row0, row1] = rows;
-                let load = {
-                    #[inline(always)]
-                    |row| ccso_luma::<S, u8x16<S>, SUB_X>(simd, L::u8_slice(row)?)
-                };
-                let centers = load(center)?;
-                let mut index = match config.band_shift {
-                    shift @ 0..8 => centers >> u32::from(shift),
-                    _ => u8x16::splat(simd, 0),
-                };
+            |row: &[L]| ccso_luma::<S, u8x32<S>, SUB_X>(simd, L::u8_slice(row)?)
+        };
+        let wide_index = {
+            #[inline(always)]
+            |centers: &[L], taps0: &[L], taps1: &[L]| -> Option<u8x32<S>> {
+                if L::u8_slice(centers).is_none() {
+                    let half = {
+                        #[inline(always)]
+                        |at: usize| {
+                            index_u16([centers.get(at..)?, taps0.get(at..)?, taps1.get(at..)?])
+                        }
+                    };
+                    return Some(simd.combine_u8x16(half(0)?, half(step)?));
+                }
+                let centers = luma(centers)?;
+                let mut index = (centers.bitcast::<u16x16<S>>() >> band_shift)
+                    .bitcast::<u8x32<S>>()
+                    & band_mask;
                 if offset_rows.is_some() {
-                    index +=
-                        edge_offset!(u8x16, u8, load(row0)?, load(row1)?, centers, quant_step_u8);
+                    let (row0, row1) = (luma(taps0)?, luma(taps1)?);
+                    index += edge_offset!(u8x32, u8, row0, row1, centers, quant_step);
                 }
                 Some(index)
             }
         };
-        let max_sample = i16x16::splat(simd, config.max_sample as i16);
-        let filter = {
+        let add = {
             #[inline(always)]
-            |rows: [&[L]; 3], output: &[D]| -> Option<u16x16<S>> {
-                let index = if L::u8_slice(rows[0]).is_some() {
-                    index_u8(rows)
-                } else {
-                    index_u16(rows)
-                }?;
-                let offset = ccso_lookup(&tables, blocks, index).bitcast::<i8x16<S>>();
-                let offset = simd.widen_i8x32(simd.combine_i8x16(offset, offset)).0;
-                Some(
-                    (load_lanes(simd, output)?.bitcast::<i16x16<S>>() + offset)
+            |offset: u8x32<S>, output: &mut [D; GROUP]| {
+                let offset = offset.bitcast::<i8x32<S>>();
+                if let Some(bytes) = D::u8_slice_mut(output) {
+                    let samples = (u8x32::from_slice(simd, bytes) ^ bias).bitcast::<i8x32<S>>();
+                    (samples.saturating_add(offset).bitcast::<u8x32<S>>() ^ bias)
+                        .store_slice(bytes);
+                    return Some(());
+                }
+                let (low, high) = simd.widen_i8x32(offset);
+                let words = D::u16_slice_mut(output)?;
+                for (output, offset) in words
+                    .as_chunks_mut::<CCSO_LANES>()
+                    .0
+                    .iter_mut()
+                    .zip([low, high])
+                {
+                    let lanes = u16x16::from_slice(simd, output);
+                    let lanes = (lanes.bitcast::<i16x16<S>>() + offset)
                         .max(i16x16::splat(simd, 0))
-                        .min(max_sample)
-                        .bitcast(),
+                        .min(max_sample);
+                    lanes.bitcast::<u16x16<S>>().store_slice(output);
+                }
+                Some(())
+            }
+        };
+        let table = |at: usize| {
+            let t = u8x16::from_slice(simd, &config.offset_lut[at * 16..at * 16 + 16]);
+            simd.combine_u8x16(t, t)
+        };
+        let first_table = table(0);
+        let lookup = |index: u8x32<S>| {
+            let low = index & 15;
+            let mut offset = first_table.swizzle_dyn_within_blocks(low);
+            for block in 1..blocks {
+                let entries = table(block).swizzle_dyn_within_blocks(low);
+                offset = index
+                    .simd_gt((16 * block - 1) as u8)
+                    .select(entries, offset);
+            }
+            offset
+        };
+
+        let (min, max) = tile_clamp;
+        let radius = dx0.unsigned_abs().max(dx1.unsigned_abs());
+        let safe_start = (min + radius).div_ceil(1 << SUB_X);
+        let first = if x_start < safe_start {
+            (x_start + GROUP).max(safe_start).min(x_end)
+        } else {
+            x_start
+        };
+        let reach = (max + 1)
+            .min(center_row.len())
+            .min(row0.len())
+            .min(row1.len());
+        let last = x_end.min(reach.saturating_sub(radius) >> SUB_X);
+        let end = first + (last.saturating_sub(first) / GROUP) * GROUP;
+        if first < end {
+            let range = |dx: isize| {
+                Some(
+                    (first << SUB_X).checked_add_signed(dx)?
+                        ..(end << SUB_X).checked_add_signed(dx)?,
                 )
-            }
-        };
-        let mut x = first;
-        if count >= 2 {
-            let tables = tables.map(|table| simd.combine_u8x16(table, table));
-            let quant_step = u8x32::splat(simd, config.quant_step.clamp(0, 255) as u8);
-            let band_shift = u32::from(config.band_shift.min(8));
-            let band_mask = u8x32::splat(simd, (0xffu16 >> band_shift) as u8);
-            let bias = u8x32::splat(simd, 0x80);
-            let luma = {
-                #[inline(always)]
-                |row: &[L]| ccso_luma::<S, u8x32<S>, SUB_X>(simd, L::u8_slice(row)?)
             };
-            let wide_index = {
-                #[inline(always)]
-                |centers: &[L], taps0: &[L], taps1: &[L]| -> Option<u8x32<S>> {
-                    if L::u8_slice(centers).is_none() {
-                        let half = {
-                            #[inline(always)]
-                            |at: usize| {
-                                index_u16([centers.get(at..)?, taps0.get(at..)?, taps1.get(at..)?])
-                            }
-                        };
-                        return Some(simd.combine_u8x16(half(0)?, half(step)?));
-                    }
-                    let centers = luma(centers)?;
-                    let mut index = (centers.bitcast::<u16x16<S>>() >> band_shift)
-                        .bitcast::<u8x32<S>>()
-                        & band_mask;
-                    if offset_rows.is_some() {
-                        let (row0, row1) = (luma(taps0)?, luma(taps1)?);
-                        index += edge_offset!(u8x32, u8, row0, row1, centers, quant_step);
-                    }
-                    Some(index)
-                }
-            };
-            let wide_lanes = centers
+            let wide_lanes = center_row
+                .get(range(0)?)?
                 .chunks_exact(2 * step)
-                .zip(taps0.chunks_exact(2 * step))
-                .zip(taps1.chunks_exact(2 * step))
-                .zip(outputs.as_chunks_mut::<{ 2 * CCSO_LANES }>().0);
-            let add = {
-                #[inline(always)]
-                |offset: u8x32<S>, output: &mut [D; 2 * CCSO_LANES]| {
-                    let offset = offset.bitcast::<i8x32<S>>();
-                    if let Some(bytes) = D::u8_slice_mut(output) {
-                        let samples = (u8x32::from_slice(simd, bytes) ^ bias).bitcast::<i8x32<S>>();
-                        (samples.saturating_add(offset).bitcast::<u8x32<S>>() ^ bias)
-                            .store_slice(bytes);
-                        return;
-                    }
-                    let (low, high) = simd.widen_i8x32(offset);
-                    let (outputs, _) = output.as_chunks_mut::<CCSO_LANES>();
-                    for (output, offset) in outputs.iter_mut().zip([low, high]) {
-                        let Some(lanes) = load_lanes(simd, output) else {
-                            break;
-                        };
-                        let lanes = (lanes.bitcast::<i16x16<S>>() + offset)
-                            .max(i16x16::splat(simd, 0))
-                            .min(max_sample);
-                        store_lanes(lanes.bitcast(), output);
-                    }
-                }
-            };
-            let chunk = (&tables, wide_index, add);
-            x += match blocks {
-                1 => ccso_wide_chunks::<_, D, L, 1>(wide_lanes, chunk),
-                2 => ccso_wide_chunks::<_, D, L, 2>(wide_lanes, chunk),
-                3 => ccso_wide_chunks::<_, D, L, 3>(wide_lanes, chunk),
-                4 => ccso_wide_chunks::<_, D, L, 4>(wide_lanes, chunk),
-                _ => ccso_wide_chunks::<_, D, L, 5>(wide_lanes, chunk),
-            };
-        }
-        let done = (x - first) / CCSO_LANES * step;
-        let lanes = centers
-            .get(done..)
-            .unwrap_or_default()
-            .chunks_exact(step)
-            .zip(taps0.get(done..).unwrap_or_default().chunks_exact(step))
-            .zip(taps1.get(done..).unwrap_or_default().chunks_exact(step))
-            .zip(
-                outputs
-                    .get_mut(x - first..)
-                    .unwrap_or_default()
-                    .chunks_exact_mut(CCSO_LANES),
-            );
-        for (((centers, taps0), taps1), output) in lanes {
-            let Some(samples) = filter([centers, taps0, taps1], output) else {
-                break;
-            };
-            store_lanes(samples, output);
-            x += CCSO_LANES;
-        }
-        let tail_end = x_end.min(match usize::try_from(max_luma_x as isize - max_dx) {
-            Ok(last) => (last >> SUB_X) + 1,
-            Err(_) => 0,
-        });
-        if tail_end > x
-            && let Some(start) = tail_end.checked_sub(CCSO_LANES)
-            && start <= x
-            && let luma = start << SUB_X
-            && let (Some(centers), Some(taps0), Some(taps1), Some(output)) = (
-                center_row.get(luma..).and_then(|row| row.get(..step)),
-                row0.get(luma.wrapping_add_signed(dx0)..)
-                    .and_then(|row| row.get(..step)),
-                row1.get(luma.wrapping_add_signed(dx1)..)
-                    .and_then(|row| row.get(..step)),
-                destination
-                    .get_mut(start..)
-                    .and_then(|row| row.first_chunk_mut::<CCSO_LANES>()),
-            )
-            && let Some(samples) = filter([centers, taps0, taps1], output)
-        {
-            let done = x - start;
-            let mut lanes = [D::default(); CCSO_LANES];
-            store_lanes(samples, &mut lanes);
-            output[done..].copy_from_slice(&lanes[done..]);
-            x = tail_end;
-        }
-        let edge =
-            |at: usize, staged: &mut [[L; 2 * CCSO_LANES]; 3], output: &[D]| -> Option<u16x16<S>> {
-                let luma = (at << SUB_X) as isize;
-                let [center, tap0, tap1] = staged;
-                let center = edge_taps::<S, L, SUB_X>(simd, center_row, luma, tile_clamp, center)?;
-                let tap0 = edge_taps::<S, L, SUB_X>(simd, row0, luma + dx0, tile_clamp, tap0)?;
-                let tap1 = edge_taps::<S, L, SUB_X>(simd, row1, luma + dx1, tile_clamp, tap1)?;
-                filter([center, tap0, tap1], output.get(at..at + CCSO_LANES)?)
-            };
-        let mut span = (first, x);
-        if x < x_end
-            && x_end >= x_start + CCSO_LANES
-            && x >= first
-            && let at = x_end - CCSO_LANES
-            && let Some(samples) = edge(at, &mut [[L::default(); 2 * CCSO_LANES]; 3], destination)
-            && let Some(output) = destination
-                .get_mut(at..)
-                .and_then(<[D]>::first_chunk_mut::<CCSO_LANES>)
-        {
-            let new = u16x16::from_slice(simd, &CCSO_LANE_INDEX)
-                .simd_ge(u16x16::splat(simd, (x - at) as u16));
-            let samples = new.select(samples, load_lanes(simd, output).unwrap_or(samples));
-            store_lanes(samples, output);
-            span.1 = x_end;
-        }
-        if left_edge
-            && let Some(samples) = edge(
-                x_start,
-                &mut [[L::default(); 2 * CCSO_LANES]; 3],
-                destination,
-            )
-            && let Some(output) = destination
-                .get_mut(x_start..)
-                .and_then(<[D]>::first_chunk_mut::<CCSO_LANES>)
-        {
-            store_lanes(samples, output);
-            span.0 = x_start;
-        }
-        span
-    })
-}
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn ccso_lookup<S: Simd, V: SimdInt<S, Element = u8, ByteVector = V>>(
-    tables: &[V; CCSO_LUT_LEN / 16],
-    blocks: usize,
-    index: V,
-) -> V {
-    let low = index & 15;
-    let mut offset = tables[0].swizzle_dyn_within_blocks(low);
-    for (block, &table) in (1u8..).zip(&tables[1..]) {
-        if usize::from(block) >= blocks {
-            break;
-        }
-        let entries = table.swizzle_dyn_within_blocks(low);
-        offset = index.simd_gt(16 * block - 1).select(entries, offset);
-    }
-    offset
-}
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn ccso_wide_chunks<'a, S: Simd, D: ReconSample, L: ReconSample, const BLOCKS: usize>(
-    chunks: impl Iterator<Item = (((&'a [L], &'a [L]), &'a [L]), &'a mut [D; 2 * CCSO_LANES])>,
-    (tables, index, add): (
-        &[u8x32<S>; CCSO_LUT_LEN / 16],
-        impl Fn(&[L], &[L], &[L]) -> Option<u8x32<S>>,
-        impl Fn(u8x32<S>, &mut [D; 2 * CCSO_LANES]),
-    ),
-) -> usize {
-    let mut done = 0;
-    for (((centers, taps0), taps1), output) in chunks {
-        let Some(index) = index(centers, taps0, taps1) else {
-            break;
-        };
-        add(ccso_lookup(tables, BLOCKS, index), output);
-        done += 2 * CCSO_LANES;
-    }
-    done
-}
-
-const CCSO_LANE_INDEX: [u16; CCSO_LANES] = {
-    let mut lanes = [0; CCSO_LANES];
-    let mut lane = 0;
-    while lane < CCSO_LANES {
-        lanes[lane] = lane as u16;
-        lane += 1;
-    }
-    lanes
-};
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn edge_taps<'a, S: Simd, L: ReconSample, const SUB_X: usize>(
-    simd: S,
-    row: &'a [L],
-    start: isize,
-    (min, max): (usize, usize),
-    staged: &'a mut [L; 2 * CCSO_LANES],
-) -> Option<&'a [L]> {
-    let step = CCSO_LANES << SUB_X;
-    let last = start + ((CCSO_LANES - 1) << SUB_X) as isize;
-    let (min_i, max_i) = (min as isize, max as isize);
-    if start >= min_i && last <= max_i {
-        let start = usize::try_from(start).ok()?;
-        return row.get(start..start + step);
-    }
-    let (left, load, offset) = if start < min_i && last <= max_i {
-        (true, min, start - min_i)
-    } else if start >= min_i && last > max_i {
-        let load = (max + 1).checked_sub(step).filter(|&load| load >= min)?;
-        (false, load, start - load as isize)
-    } else {
-        return None;
-    };
-    let parity = (offset & 1) as usize * SUB_X;
-    let lanes = if left {
-        (parity as isize - offset) >> SUB_X
-    } else {
-        offset >> SUB_X
-    };
-    let lanes = usize::try_from(lanes).ok().filter(|&lanes| lanes <= 3)?;
-    let source = row.get(load..load + step)?;
-    macro_rules! slid {
-        ($ty:ident, $slide:ident, $unzip_low:ident, $unzip_high:ident, $zip_low:ident, $zip_high:ident, $source:expr, $staged:expr, $edge:expr) => {{
-            let loaded = $ty::from_slice(simd, &$source[..CCSO_LANES]);
-            let half = if SUB_X == 0 {
-                loaded
-            } else {
-                let high = $ty::from_slice(simd, &$source[CCSO_LANES..2 * CCSO_LANES]);
-                if parity == 0 {
-                    simd.$unzip_low(loaded, high)
-                } else {
-                    simd.$unzip_high(loaded, high)
-                }
-            };
-            let edge = $ty::splat(simd, $edge);
-            let needed = match (left, lanes) {
-                (true, 1) => simd.$slide::<{ CCSO_LANES - 1 }>(edge, half),
-                (true, 2) => simd.$slide::<{ CCSO_LANES - 2 }>(edge, half),
-                (true, 3) => simd.$slide::<{ CCSO_LANES - 3 }>(edge, half),
-                (true, _) => half,
-                (false, 0) => half,
-                (false, 1) => simd.$slide::<1>(half, edge),
-                (false, 2) => simd.$slide::<2>(half, edge),
-                (false, _) => simd.$slide::<3>(half, edge),
-            };
-            if SUB_X == 0 {
-                needed.store_slice(&mut $staged[..CCSO_LANES]);
-            } else {
-                simd.$zip_low(needed, needed)
-                    .store_slice(&mut $staged[..CCSO_LANES]);
-                simd.$zip_high(needed, needed)
-                    .store_slice(&mut $staged[CCSO_LANES..]);
+                .zip(row0.get(range(dx0)?)?.chunks_exact(2 * step))
+                .zip(row1.get(range(dx1)?)?.chunks_exact(2 * step))
+                .zip(destination.get_mut(first..end)?.as_chunks_mut::<GROUP>().0);
+            for (((centers, tap0), tap1), output) in wide_lanes {
+                add(lookup(wide_index(centers, tap0, tap1)?), output)?;
             }
-        }};
-    }
-    let (low, high) = (*row.get(min)?, *row.get(max)?);
-    let edge = if left { low } else { high };
-    if let (Some(source), Some(staged)) = (L::u8_slice(source), L::u8_slice_mut(&mut staged[..])) {
-        let edge = u8::try_from(edge.to_u16()).ok()?;
-        slid!(
-            u8x16,
-            slide_u8x16,
-            unzip_low_u8x16,
-            unzip_high_u8x16,
-            zip_low_u8x16,
-            zip_high_u8x16,
-            source,
-            staged,
-            edge
-        );
-    } else {
-        let (source, staged) = (L::u16_slice(source)?, L::u16_slice_mut(&mut staged[..])?);
-        slid!(
-            u16x16,
-            slide_u16x16,
-            unzip_low_u16x16,
-            unzip_high_u16x16,
-            zip_low_u16x16,
-            zip_high_u16x16,
-            source,
-            staged,
-            edge.to_u16()
-        );
-    }
-    staged.get(..step)
+        }
+        for (start, stop) in [(x_start, first), (end, x_end)] {
+            for (i, samples) in destination
+                .get_mut(start..stop)?
+                .chunks_mut(GROUP)
+                .enumerate()
+            {
+                let at = ((start + i * GROUP) << SUB_X) as isize;
+                let [a, b, c] = &mut [[L::default(); 2 * GROUP]; 3];
+                let center = ccso_taps(center_row, at, tile_clamp, &mut a[..2 * step])?;
+                let tap0 = ccso_taps(row0, at + dx0, tile_clamp, &mut b[..2 * step])?;
+                let tap1 = ccso_taps(row1, at + dx1, tile_clamp, &mut c[..2 * step])?;
+                let offset = lookup(wide_index(center, tap0, tap1)?);
+                if let Some(output) = samples.first_chunk_mut::<GROUP>() {
+                    add(offset, output)?;
+                } else {
+                    let mut group = [D::default(); GROUP];
+                    group[..samples.len()].copy_from_slice(samples); // splot-copy-ok: one partial CCSO group
+                    add(offset, &mut group)?;
+                    samples.copy_from_slice(&group[..samples.len()]); // splot-copy-ok: one partial CCSO group
+                }
+            }
+        }
+        Some(())
+    })
 }
 
 fn ccso_offset_lut(params: &CcsoPlaneParams) -> Result<[u8; CCSO_LUT_LEN], CcsoError> {
