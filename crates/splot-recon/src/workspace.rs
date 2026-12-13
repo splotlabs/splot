@@ -1128,8 +1128,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         if let Some(pool) = pool
             && samples.capacity() < required_samples
         {
-            // A buffer too small for this frame would be reallocated anyway, so
-            // it goes back to the pool and a frame-sized spare comes out.
+            // Check the pool for a larger plane before reallocating.
             pool.recycle(mem::take(&mut samples));
             samples = pool.take(required_samples);
         }
@@ -1142,8 +1141,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
                 context: "sample buffer",
             })?;
         if let Some(fill) = fill {
-            // A recycled buffer still holds the last frame's samples, which
-            // `try_resize` only overwrites past the end of what it kept.
+            // `try_resize` leaves the previous frame's samples in the retained prefix.
             samples[..recycled.min(required_samples)].fill(fill);
         }
 
