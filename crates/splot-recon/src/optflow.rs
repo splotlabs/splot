@@ -5,6 +5,7 @@ use fearless_simd::{i16x8, i16x16, i32x8, mask16x16, prelude::*, u8x16, u16x8, u
 use splot_core::simd::SimdBackend;
 
 use crate::intra_dc_math::resolve_divisor_32;
+#[cfg(test)]
 use crate::math::round2_signed_i32;
 use crate::{BitDepth, ReconError, ReconSample, Result};
 
@@ -15,7 +16,7 @@ use x86_sums::{rows_8x8_sums, unit_8x8};
 
 const GRADIENT_UNIT: usize = 16;
 const MAX_LS_BITS: u32 = 26;
-const MV_REFINE_PREC_BITS: i32 = 4;
+const MV_REFINE_PREC_BITS: u32 = 4;
 const MV_DELTA_LIMIT: i32 = 1 << MV_REFINE_PREC_BITS;
 
 /// Reusable working storage for optical-flow motion-vector derivation.
@@ -596,33 +597,35 @@ fn edge_round<S: Simd>(magnitude: u16x16<S>, edges: u64) -> u16x16<S> {
 }
 
 fn solve_sums(sums: [i32; 5], distances: [i32; 2]) -> Result<[[i32; 2]; 2]> {
+    const EXACT_BITS: u32 = (MAX_LS_BITS - 2) / 2;
     let [mut su2, mut sv2, mut suv, mut suw, mut svw] = sums;
-    let (b_su2, b_sv2, b_suv, b_suw, b_svw) = (
-        1 + msb(su2 as u32),
-        1 + msb(sv2 as u32),
-        1 + msb(suv.unsigned_abs()),
-        1 + msb(suw.unsigned_abs()),
-        1 + msb(svw.unsigned_abs()),
-    );
-    let max_product_bits = (b_su2 + b_sv2)
-        .max(b_sv2 + b_suw)
-        .max(b_suv + b_svw)
-        .max(b_su2 + b_svw)
-        .max(b_suv + b_suw);
-    let reduction = max_product_bits.saturating_sub(MAX_LS_BITS - 3) >> 1;
-    if reduction != 0 {
-        let bias = 1 << (reduction - 1);
-        [su2, sv2, suv, suw, svw] = sums.map(|v| (v + (v >> 31) + bias) >> reduction);
+    let magnitude =
+        su2 as u32 | sv2 as u32 | suv.unsigned_abs() | suw.unsigned_abs() | svw.unsigned_abs();
+    if magnitude >= 1 << EXACT_BITS {
+        let (b_su2, b_sv2, b_suv, b_suw, b_svw) = (
+            1 + msb(su2 as u32),
+            1 + msb(sv2 as u32),
+            1 + msb(suv.unsigned_abs()),
+            1 + msb(suw.unsigned_abs()),
+            1 + msb(svw.unsigned_abs()),
+        );
+        let max_product_bits = (b_su2 + b_sv2)
+            .max(b_sv2 + b_suw)
+            .max(b_suv + b_svw)
+            .max(b_su2 + b_svw)
+            .max(b_suv + b_suw);
+        let reduction = max_product_bits.saturating_sub(MAX_LS_BITS - 3) >> 1;
+        if reduction != 0 {
+            let bias = 1 << (reduction - 1);
+            [su2, sv2, suv, suw, svw] = sums.map(|v| (v + (v >> 31) + bias) >> reduction);
+        }
     }
     let determinant = su2 * sv2 - suv * suv;
     if determinant <= 0 {
         return Ok([[0; 2]; 2]);
     }
-    let [col_neg, row_neg] = divide_and_round(
-        [sv2 * suw - suv * svw, su2 * svw - suv * suw],
-        determinant,
-        MV_REFINE_PREC_BITS - 1,
-    )?;
+    let [col_neg, row_neg] =
+        divide_and_round([sv2 * suw - suv * svw, su2 * svw - suv * suw], determinant)?;
     let (row, col) = (-row_neg, -col_neg);
     Ok(distances.map(|d| {
         [
@@ -770,39 +773,27 @@ fn unit_sums(raw: [i32; 5], area: i32) -> [i32; 5] {
     [raw[0] + area, raw[1] + area, raw[2], raw[3], raw[4]]
 }
 
-fn divide_and_round(values: [i32; 2], denominator: i32, shift: i32) -> Result<[i32; 2]> {
+/// The reduced product is below 2^24, so the split right shifts of 31 or more in § 7.13.3.12 also round to zero.
+fn divide_and_round(values: [i32; 2], denominator: i32) -> Result<[i32; 2]> {
     let (denominator_shift, inverse) = if denominator == 1 {
-        (0i32, 1i32)
+        (0, 1)
     } else {
-        let (denominator_shift, inverse) = resolve_divisor_32(denominator as u32)?;
-        (i32::from(denominator_shift), i32::from(inverse))
+        resolve_divisor_32(denominator as u32)?
     };
-    let inverse_msb = msb(inverse as u32);
-    let mut result = [0i32; 2];
-    for (output, value) in result.iter_mut().zip(values) {
-        if value == 0 {
-            continue;
-        }
-        let sign = value.signum();
-        let mut magnitude = value.abs();
-        let reduction = (msb(magnitude as u32) + inverse_msb + 4).saturating_sub(MAX_LS_BITS);
-        magnitude = round2_signed_i32(magnitude, reduction);
-        let increase = shift + reduction as i32 - denominator_shift;
-        magnitude = if increase <= -31 {
-            let reduced = round2_signed_i32(magnitude, (-increase - 30) as u32);
-            round2_signed_i32(reduced * inverse, 30)
-        } else if increase >= 0 {
-            magnitude * inverse * (1i32 << increase)
-        } else {
-            round2_signed_i32(magnitude * inverse, (-increase) as u32)
-        };
-        *output = sign * magnitude;
-    }
-    Ok(result)
+    let inverse_msb = msb(u32::from(inverse));
+    let bias = (1u64 << denominator_shift) >> 1;
+    Ok(values.map(|value| {
+        let magnitude = value.unsigned_abs();
+        let reduction = (msb(magnitude) + inverse_msb + 4).saturating_sub(MAX_LS_BITS);
+        let reduced = (magnitude + ((1u32 << reduction) >> 1)) >> reduction;
+        let scaled =
+            (u64::from(reduced) * u64::from(inverse)) << (MV_REFINE_PREC_BITS - 1 + reduction);
+        value.signum() * ((scaled + bias) >> denominator_shift) as i32
+    }))
 }
 
 fn msb(value: u32) -> u32 {
-    u32::BITS - 1 - value.max(1).leading_zeros()
+    u32::BITS - 1 - (value | 1).leading_zeros()
 }
 
 #[cfg(test)]
@@ -813,6 +804,39 @@ mod oracle;
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn optical_flow_precision_and_rounding_boundaries() {
+        for xx in [64, 4095, 4096, 4097, 8192, 65536] {
+            for yy in [64, 4095, 4096, 8192] {
+                for xy in [0, xx.min(yy) - 1, 1 - xx.min(yy)] {
+                    for xd in [0, 1, 4095, -4096, 8193] {
+                        let sums = [xx, yy, xy, xd, -xd];
+                        assert_eq!(
+                            solve_sums(sums, [1, -2]).unwrap(),
+                            oracle::displacement(sums.map(i64::from), [1, -2])
+                        );
+                    }
+                }
+            }
+        }
+        for exponent in 0..31 {
+            for denominator in [1 << exponent, (1 << exponent) | 3, i32::MAX >> exponent] {
+                let reciprocal = oracle::reciprocal(i64::from(denominator));
+                for bit in 0..27 {
+                    for value in [(1 << bit) - 1, 1 << bit, (1 << bit) + 1] {
+                        let pair = [value, -value];
+                        assert_eq!(
+                            divide_and_round(pair, denominator).unwrap(),
+                            pair.map(
+                                |v| oracle::approximate_quotient(i64::from(v), reciprocal) as i32
+                            )
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// The fused kernel matches the per-sample oracle for every block shape
     /// of the non-TIP path (gradient units 8 or 16 wide and high, blocks
