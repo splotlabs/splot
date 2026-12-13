@@ -5,6 +5,8 @@
 
 #![expect(clippy::unwrap_used)]
 
+mod common;
+
 use core::num::NonZeroU64;
 use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
@@ -126,19 +128,23 @@ fn hash_report_matches_depth_one_at_every_capacity() {
     let depth_one = depth_one();
     for (name, fixture) in FIXTURES {
         let expected: Vec<String> = depth_one
-            .decode_hash_report_bytes(fixture, DecodeOptions::default())
+            .decode_frame_report_bytes(fixture, DecodeOptions::default(), common::picture_digest)
             .unwrap()
             .frames
             .into_iter()
-            .map(|frame| frame.hashes[0].digest_hex.clone())
+            .map(|frame| frame.value)
             .collect();
         for depth in [1usize, 2, 4, 64] {
             let actual: Vec<String> = context(4, FrameDelay::from(depth))
-                .decode_hash_report_bytes(fixture, DecodeOptions::default())
+                .decode_frame_report_bytes(
+                    fixture,
+                    DecodeOptions::default(),
+                    common::picture_digest,
+                )
                 .unwrap()
                 .frames
                 .into_iter()
-                .map(|frame| frame.hashes[0].digest_hex.clone())
+                .map(|frame| frame.value)
                 .collect();
             assert_eq!(actual, expected, "{name} diverged at frame delay {depth}");
         }
@@ -363,7 +369,11 @@ fn pipelined_hash_decode_bounds_reference_storage_by_effective_capacity() {
     const DECODED_FRAME: u64 = 12_288;
     const OUTSTANDING_HASH_FRAMES: u64 = 4;
     let depth_one = depth_one()
-        .decode_hash_report_bytes(ORDER_HINT_WRAP, reference_store_capped(SERIAL_PEAK))
+        .decode_frame_report_bytes(
+            ORDER_HINT_WRAP,
+            reference_store_capped(SERIAL_PEAK),
+            common::picture_digest,
+        )
         .unwrap_or_else(|error| panic!("depth-one decode exceeded {SERIAL_PEAK}: {error}"));
     assert_eq!(depth_one.frames.len(), 121);
     for (threads, requested) in [(2usize, 2usize), (2, 3), (3, 2), (3, 3), (8, 2), (8, 3)] {
@@ -373,7 +383,11 @@ fn pipelined_hash_decode_bounds_reference_storage_by_effective_capacity() {
         let retained_slots = effective_capacity + OUTSTANDING_HASH_FRAMES;
         let ceiling = SERIAL_PEAK + DECODED_FRAME * retained_slots;
         let report = decoder
-            .decode_hash_report_bytes(ORDER_HINT_WRAP, reference_store_capped(ceiling))
+            .decode_frame_report_bytes(
+                ORDER_HINT_WRAP,
+                reference_store_capped(ceiling),
+                common::picture_digest,
+            )
             .unwrap_or_else(|error| {
                 panic!("{threads} workers at frame delay {requested} exceeded {ceiling}: {error}")
             });

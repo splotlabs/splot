@@ -8,7 +8,7 @@ use std::{
     num::NonZeroU32,
 };
 
-use crate::{BitDepth, DecodedFrame, DecodedFrameHashInput, PixelFormat, PlaneSize, ReconSample};
+use crate::{BitDepth, DecodedFrame, PixelFormat, PlaneSize, ReconSample};
 
 /// Result alias used by Y4M writer APIs.
 pub type Y4mResult<T> = core::result::Result<T, Y4mError>;
@@ -307,7 +307,7 @@ impl<W: Write> Y4mWriter<W> {
             });
         }
         Y4mFrameHeader::new().write_to(&mut self.writer)?;
-        DecodedFrameHashInput::new(frame).write_to(&mut self.writer)?;
+        frame.write_raw(&mut self.writer)?;
         self.frames_written += 1;
         Ok(())
     }

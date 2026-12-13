@@ -3,7 +3,7 @@
 
 //! `splot-decode` - the AV2 decode driver.
 //!
-//! This crate coordinates parsed AV2 bitstream facts from `splot-core` with reconstruction and output state from `splot-recon`. It owns the structured `decode/unsupported-feature` diagnostic API, local resource-limit policy types, and a bounded raw byte stream planner. It also exposes a [`DecodeContext`]/[`DecodeRuntimeConfig`] pair that owns the decode threads. The stream planners consume either bounded raw bytes or already parsed `splot-core` stream facts; the runtime decodes planned streams to hash, raw, or Y4M byte output, or discards decoded output. [`encoder_syntax`] exposes shared coding-block value types for block evidence and encoder decision traces. Enable the `block-evidence` Cargo feature to capture bounded block records.
+//! This crate coordinates parsed AV2 bitstream facts from `splot-core` with reconstruction and output state from `splot-recon`. It owns the structured `decode/unsupported-feature` diagnostic API, local resource-limit policy types, and a bounded raw byte stream planner. It also exposes a [`DecodeContext`]/[`DecodeRuntimeConfig`] pair that owns the decode threads. The stream planners consume either bounded raw bytes or already parsed `splot-core` stream facts; the runtime decodes planned streams to frame reports, raw samples or Y4M output, or discards decoded output. [`encoder_syntax`] exposes shared coding-block value types for block evidence and encoder decision traces. Enable the `block-evidence` Cargo feature to capture bounded block records.
 //!
 //! Feature tracking: `INFRA-DECODER-CRATE-SCAFFOLDING`, `DECODE-UNSUPPORTED-DIAGNOSTIC-API`, `DECODE-LIMITS-RUNTIME-API`, `DECODE-STREAM-STATE-PLANNER`, `DECODE-BYTE-STREAM-PLANNER`, `DECODE-MINIMAL-TIER-RUNTIME-SUCCESS`, `DECODE-GENERAL-INTRA-FRAME-FRONTIER`, `DECODE-MINIMAL-RAW-RUNTIME-OUTPUT`, `DECODE-Y4M-RUNTIME-OUTPUT`.
 //!
@@ -59,7 +59,6 @@ mod filters;
 #[doc(hidden)]
 #[path = "../../../fuzz/decode_tile_payload_harness.rs"]
 pub mod fuzzing;
-pub mod hash_report;
 mod output;
 mod pipeline;
 #[doc(hidden)]
@@ -93,12 +92,7 @@ pub use diagnostic::{
 pub use error::DecoderStateError;
 pub use error::{DecodeError, DecodeHeaderStateError, DecodeReferenceStateError, Result};
 pub use error::{DecodeOutputError, DecodeOutputOperation, DecodeUnsupportedFeature};
-pub use hash_report::{
-    DECODE_HASH_REPORT_BYTE_STREAM_ID, DECODE_HASH_REPORT_CONTRACT_ID,
-    DECODE_HASH_REPORT_CONTRACT_VERSION, DECODE_HASH_REPORT_HASH_ALGORITHM_ID,
-    DECODE_HASH_REPORT_RAW_INTERMEDIATE_OUTPUT_VARIANT, DECODE_HASH_REPORT_SHA256_DIGEST_HEX_LEN,
-    DecodeHashEntry, DecodeHashFrame, DecodeHashReport, DecodeOutputVariant,
-};
+pub use output::report::{DecodeFrameReport, DecodeFrameSummary};
 pub use pipeline::atlas::{AtlasAssociation, AtlasLayout, ExternalAtlases};
 pub use reference::observation::{
     ReferenceFrameEvent, ReferenceMapping, ReferenceMappingOrigin, ReferencePicture,

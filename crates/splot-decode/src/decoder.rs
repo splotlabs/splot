@@ -259,6 +259,13 @@ pub struct Picture {
 }
 
 impl PipelineDecodedFrame {
+    pub(crate) fn as_picture_frame(&self) -> PictureFrame<'_> {
+        match self {
+            Self::Eight(frame) => PictureFrame::Eight(frame),
+            Self::Ten(frame) => PictureFrame::Ten(frame),
+        }
+    }
+
     fn info(&self) -> DecodedFrameInfo {
         match self {
             Self::Eight(frame) => frame.info(),
@@ -284,6 +291,16 @@ pub enum PictureFrame<'a> {
     Eight(&'a DecodedFrame<u8>),
     /// Ten-bit decoded samples and their geometry.
     Ten(&'a DecodedFrame<u16>),
+}
+
+impl PictureFrame<'_> {
+    /// Visits the visible raw sample bytes in plane order without copying the frame.
+    pub fn for_each_visible_byte_chunk(self, visit: impl FnMut(&[u8])) {
+        match self {
+            Self::Eight(frame) => frame.for_each_visible_byte_chunk(visit),
+            Self::Ten(frame) => frame.for_each_visible_byte_chunk(visit),
+        }
+    }
 }
 
 /// The samples of one picture plane, cropped to the visible area.
@@ -402,10 +419,9 @@ impl Picture {
     /// Borrows the decoded frame without a copy.
     #[must_use]
     pub fn decoded_frame(&self) -> Option<PictureFrame<'_>> {
-        Some(match self.samples.as_ref()? {
-            PipelineDecodedFrame::Eight(frame) => PictureFrame::Eight(frame.get()),
-            PipelineDecodedFrame::Ten(frame) => PictureFrame::Ten(frame.get()),
-        })
+        self.samples
+            .as_ref()
+            .map(PipelineDecodedFrame::as_picture_frame)
     }
 
     /// The visible samples of `plane`, or `None` for a chroma plane of a monochrome picture.

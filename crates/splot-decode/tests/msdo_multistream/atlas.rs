@@ -49,7 +49,11 @@ fn atlas_snapshots_follow_the_key_activation_and_keep_the_native_samples() {
             )
             .unwrap();
             let report = context(threads, 3)
-                .decode_hash_report_reader(ChunkedReader::new(source, &[7]), DecodeOptions::DEFAULT)
+                .decode_frame_report_reader(
+                    ChunkedReader::new(source, &[7]),
+                    DecodeOptions::DEFAULT,
+                    common::picture_digest,
+                )
                 .unwrap();
             let (native, layers) = raw_all_and_by_xlayer(&pics);
             for (xlayer, expected) in per_stream {
@@ -123,7 +127,7 @@ fn optional_global_and_required_local_have_distinct_outcomes() {
         global.scope.is_global() && global.atlas_id == 5 && global.layout.is_none()
     }));
     let error = context(1, 1)
-        .decode_hash_report_bytes(&no_local, DecodeOptions::DEFAULT)
+        .decode_frame_report_bytes(&no_local, DecodeOptions::DEFAULT, common::picture_digest)
         .unwrap_err();
     let DecodeError::MalformedSource { issue } = error else {
         panic!("{error:?}");
@@ -177,7 +181,7 @@ fn external_atlas_supports_random_access_and_flush() {
         let rap = &bytes[offset..];
         let ctx = context(1, 1);
         let err = ctx
-            .decode_hash_report_bytes(rap, DecodeOptions::DEFAULT)
+            .decode_frame_report_bytes(rap, DecodeOptions::DEFAULT, common::picture_digest)
             .unwrap_err();
         let DecodeError::MalformedSource { issue } = err else {
             panic!("{err:?}");
@@ -194,7 +198,7 @@ fn external_atlas_supports_random_access_and_flush() {
         );
         let external_ctx = ctx.with_external_atlases(external.clone());
         let expected = external_ctx
-            .decode_hash_report_bytes(rap, DecodeOptions::DEFAULT)
+            .decode_frame_report_bytes(rap, DecodeOptions::DEFAULT, common::picture_digest)
             .unwrap();
         let mut decoder =
             Decoder::new_with_external_atlases(DecoderSettings::default(), external).unwrap();
@@ -258,10 +262,11 @@ fn atlas_label_lookup_uses_the_inverse_map_and_reports_missing_labels() {
     }
     let ctx = context(1, 1);
     let first = ctx
-        .decode_hash_report_bytes(
+        .decode_frame_report_bytes(
             &changed,
             DecodeOptions::DEFAULT
                 .with_extended_layer_selection(ExtendedLayerSelection::OutputMask(1 << 3)),
+            common::picture_digest,
         )
         .unwrap();
     assert_eq!(
@@ -269,7 +274,7 @@ fn atlas_label_lookup_uses_the_inverse_map_and_reports_missing_labels() {
         Some(1)
     );
     let error = ctx
-        .decode_hash_report_bytes(&changed, DecodeOptions::DEFAULT)
+        .decode_frame_report_bytes(&changed, DecodeOptions::DEFAULT, common::picture_digest)
         .unwrap_err();
     let DecodeError::MalformedSource { issue } = error else {
         panic!("{error:?}");
@@ -309,7 +314,7 @@ fn reading_atlas_geometry_respects_native_frame_limits_without_allocating_a_canv
         .with_max_frame_width(DecodeLimitThreshold::Max(80))
         .with_max_frame_height(DecodeLimitThreshold::Max(64));
     let report = context(1, 1)
-        .decode_hash_report_bytes(&bytes, DecodeOptions::new(limits))
+        .decode_frame_report_bytes(&bytes, DecodeOptions::new(limits), common::picture_digest)
         .unwrap();
     assert_eq!(report.frames.len(), 2);
     let layout = report.frames[0].atlas_associations[0]
@@ -439,7 +444,7 @@ fn local_atlas_precedes_the_first_decodable_frame_of_its_stream() {
         );
         let report = context(3, 2)
             .with_external_atlases(external)
-            .decode_hash_report_bytes(&bytes, DecodeOptions::DEFAULT)
+            .decode_frame_report_bytes(&bytes, DecodeOptions::DEFAULT, common::picture_digest)
             .unwrap();
         assert_eq!(report.frames.len(), pictures.len());
         for (frame, picture) in report.frames.iter().zip(&pictures) {
@@ -506,7 +511,11 @@ fn pending_local_lcr_shadows_global_at_the_next_cmvs_boundary() {
             }
         }
         let streaming = stream_decode(&stream, &DecoderSettings::default());
-        let batch = context(3, 2).decode_hash_report_bytes(&stream, DecodeOptions::DEFAULT);
+        let batch = context(3, 2).decode_frame_report_bytes(
+            &stream,
+            DecodeOptions::DEFAULT,
+            common::picture_digest,
+        );
         if include_local {
             let pictures = streaming.unwrap();
             assert_eq!(
@@ -572,7 +581,11 @@ fn sequence_header_binds_its_lcr_before_a_later_local_record() {
         }
         let pictures = stream_decode(&bytes, &DecoderSettings::default()).unwrap();
         let report = context(2, 2)
-            .decode_hash_report_reader(ChunkedReader::new(&bytes, &[3]), DecodeOptions::DEFAULT)
+            .decode_frame_report_reader(
+                ChunkedReader::new(&bytes, &[3]),
+                DecodeOptions::DEFAULT,
+                common::picture_digest,
+            )
             .unwrap();
         assert_eq!(
             sha256_hex(&raw_all_and_by_xlayer(&pictures).0),
@@ -640,7 +653,11 @@ fn local_record_with_id_zero_fails_at_its_obu() {
     for error in [
         stream_decode(&bytes, &DecoderSettings::default()).unwrap_err(),
         context(2, 2)
-            .decode_hash_report_reader(ChunkedReader::new(&bytes, &[3]), DecodeOptions::DEFAULT)
+            .decode_frame_report_reader(
+                ChunkedReader::new(&bytes, &[3]),
+                DecodeOptions::DEFAULT,
+                common::picture_digest,
+            )
             .unwrap_err(),
     ] {
         let DecodeError::MalformedSource { issue } = error else {

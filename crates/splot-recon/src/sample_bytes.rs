@@ -1,22 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Canonical decoded-frame hash input byte serialization and digest computation.
+//! Canonical byte order for visible frame samples.
 
-use std::{
-    fmt,
-    io::{self, Write},
-};
-
-use sha2::{Digest, Sha256};
+use std::io::{self, Write};
 
 use crate::{BitDepth, DecodedFrame, DecodedFrameInfo, Plane, ReconError, ReconSample, Result};
 
-const SHA256_DIGEST_BYTES: usize = 32;
-const BYTE_STREAM_ID: &str = "av2-output-samples-v1";
-const VARIANT_ID: &str = "raw_intermediate_output";
-
-macro_rules! with_hash_simd {
+macro_rules! with_sample_simd {
     ($simd:ident => $body:expr) => {
         if let Some(backend) = crate::auto_backend() {
             splot_core::with_simd!(backend, $simd => $body)
@@ -26,116 +17,32 @@ macro_rules! with_hash_simd {
     };
 }
 
-/// Repository-owned decoded-frame hash digest.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct DecodedFrameHash([u8; SHA256_DIGEST_BYTES]);
-
-impl DecodedFrameHash {
-    /// Stable decoded-frame hash contract identifier.
-    pub const CONTRACT_ID: &'static str = "splot.decoded_frame_hash";
-
-    /// Stable decoded-frame hash contract version.
-    pub const CONTRACT_VERSION: u32 = 1;
-
-    /// Stable digest algorithm identifier.
-    pub const ALGORITHM_ID: &'static str = "splot-dfh-sha256-v1";
-
-    /// Stable digest byte-stream identifier.
-    pub const BYTE_STREAM_ID: &'static str = BYTE_STREAM_ID;
-
-    /// Stable digest variant identifier.
-    pub const VARIANT_ID: &'static str = VARIANT_ID;
-
-    /// Number of raw bytes in the digest.
-    pub const BYTE_LEN: usize = SHA256_DIGEST_BYTES;
-
-    /// Returns the raw 32-byte digest.
-    pub const fn as_bytes(&self) -> &[u8; SHA256_DIGEST_BYTES] {
-        &self.0
-    }
-
-    /// Returns the digest as 64 lowercase hexadecimal characters.
-    pub fn to_hex(&self) -> String {
-        let mut hex = String::with_capacity(2 * Self::BYTE_LEN);
-        hex.extend(self.hex_digits());
-        hex
-    }
-
-    fn hex_digits(&self) -> impl Iterator<Item = char> {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        self.0
-            .iter()
-            .flat_map(|&byte| [byte >> 4, byte & 15].map(|n| char::from(DIGITS[usize::from(n)])))
-    }
-}
-
-impl AsRef<[u8]> for DecodedFrameHash {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_ref()
-    }
-}
-
-impl fmt::Display for DecodedFrameHash {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use fmt::Write;
-        self.hex_digits().try_for_each(|digit| f.write_char(digit))
-    }
-}
-
-/// Canonical byte-stream view used as input to decoded-frame hashes.
-#[derive(Clone, Copy, Debug)]
-pub struct DecodedFrameHashInput<'a, T: ReconSample> {
-    frame: &'a DecodedFrame<T>,
-}
-
-impl<'a, T: ReconSample> DecodedFrameHashInput<'a, T> {
-    /// Repository-owned canonical decoded-output sample byte stream identifier.
-    pub const BYTE_STREAM_ID: &'static str = BYTE_STREAM_ID;
-
-    /// Hash-input variant for raw § 7.21.2 intermediate output samples (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-21-2`).
-    pub const VARIANT_ID: &'static str = VARIANT_ID;
-
-    /// Creates a byte-stream view over `frame`.
-    pub const fn new(frame: &'a DecodedFrame<T>) -> Self {
-        Self { frame }
-    }
-
-    /// Returns the decoded frame used as byte-stream input.
-    pub const fn frame(&self) -> &'a DecodedFrame<T> {
-        self.frame
-    }
-
-    /// Returns the exact number of bytes that `Self::write_to` will emit.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-    pub fn byte_len(&self) -> Result<usize> {
-        visible_byte_len(self.frame.info())
-    }
-
+impl<T: ReconSample> DecodedFrame<T> {
     /// Writes canonical decoded output sample bytes to `writer`.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-    pub fn write_to<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
-        let bit_depth = self.frame.bit_depth();
+    pub fn write_raw<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
+        let bit_depth = self.bit_depth();
         for plane in self.planes() {
             write_visible_plane(bit_depth, plane.as_plane_ref(), writer)?;
         }
         Ok(())
     }
 
-    /// Computes the repository-owned `splot-dfh-sha256-v1` digest.
-    pub fn compute_hash(&self) -> DecodedFrameHash {
-        let mut hasher = Sha256::new();
-        let bit_depth = self.frame.bit_depth();
+    /// Visits visible Y, U and V samples in raw output order, without stride or padding.
+    /// Eight-bit samples occupy one byte. Ten-bit samples occupy two little-endian bytes.
+    pub fn for_each_visible_byte_chunk(&self, mut visit: impl FnMut(&[u8])) {
+        let bit_depth = self.bit_depth();
         if bit_depth == BitDepth::Eight && T::u8_slice(&[]).is_some() {
             for plane in self.planes() {
                 for row in plane.visible_rows() {
                     if let Some(bytes) = T::u8_slice(row) {
-                        hasher.update(bytes);
+                        visit(bytes);
                     }
                 }
             }
-            return DecodedFrameHash(hasher.finalize().into());
+            return;
         }
-        with_hash_simd!(simd => {
+        with_sample_simd!(simd => {
             let bytes_per_sample = bytes_per_sample(bit_depth);
             let mut chunk = [0u8; 4096];
             for plane in self.planes() {
@@ -143,18 +50,15 @@ impl<'a, T: ReconSample> DecodedFrameHashInput<'a, T> {
                     for samples in row.chunks(chunk.len() / bytes_per_sample) {
                         let filled = &mut chunk[..samples.len() * bytes_per_sample];
                         fill_sample_bytes_simd(simd, bit_depth, samples, filled);
-                        hasher.update(filled);
+                        visit(filled);
                     }
                 }
             }
         });
-        DecodedFrameHash(hasher.finalize().into())
     }
 
-    fn planes(&self) -> impl Iterator<Item = &'a Plane<T>> {
-        [Some(self.frame.y()), self.frame.u(), self.frame.v()]
-            .into_iter()
-            .flatten()
+    fn planes(&self) -> impl Iterator<Item = &Plane<T>> {
+        [Some(self.y()), self.u(), self.v()].into_iter().flatten()
     }
 }
 
@@ -182,7 +86,7 @@ pub fn visible_byte_len(info: DecodedFrameInfo) -> Result<usize> {
     Ok(total)
 }
 
-const BYTE_LEN_OVERFLOW_CONTEXT: &str = "decoded frame hash input byte length";
+const BYTE_LEN_OVERFLOW_CONTEXT: &str = "decoded frame byte length";
 
 const fn bytes_per_sample(bit_depth: BitDepth) -> usize {
     match bit_depth {
@@ -217,7 +121,7 @@ pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
         }
         return writer.write_all(&batch[..filled]);
     }
-    with_hash_simd!(simd => {
+    with_sample_simd!(simd => {
         for row in plane.visible_rows() {
             for samples in row.chunks(batch.len() / bytes_per_sample) {
                 let len = samples.len() * bytes_per_sample;
@@ -447,7 +351,7 @@ pub fn for_each_sample_byte_chunk<T: ReconSample>(
     }
     let bytes_per_sample = bytes_per_sample(bit_depth);
     let mut chunk = [0u8; CHUNK_BYTES];
-    with_hash_simd!(simd => {
+    with_sample_simd!(simd => {
         for samples in samples.chunks(chunk.len() / bytes_per_sample) {
             let filled = &mut chunk[..samples.len() * bytes_per_sample];
             fill_sample_bytes_simd(simd, bit_depth, samples, filled);
@@ -494,42 +398,25 @@ mod tests {
     }
 
     fn emit<T: ReconSample>(f: &DecodedFrame<T>) -> Vec<u8> {
-        let inp = DecodedFrameHashInput::new(f);
         let mut out = Vec::new();
-        inp.write_to(&mut out).unwrap();
-        assert_eq!(inp.byte_len().unwrap(), out.len());
-        assert_eq!(inp.compute_hash().as_ref(), Sha256::digest(&out).as_slice());
+        f.write_raw(&mut out).unwrap();
+        assert_eq!(visible_byte_len(f.info()).unwrap(), out.len());
+        let mut remaining = out.as_slice();
+        f.for_each_visible_byte_chunk(|chunk| {
+            remaining = remaining.strip_prefix(chunk).unwrap();
+        });
+        assert!(remaining.is_empty());
         out
     }
 
     #[test]
-    fn contracts_digests_and_plane_layouts_match_golden_vectors() {
-        assert_eq!(
-            (
-                DecodedFrameHash::CONTRACT_ID,
-                DecodedFrameHash::CONTRACT_VERSION,
-                DecodedFrameHash::ALGORITHM_ID,
-                DecodedFrameHash::BYTE_STREAM_ID,
-                DecodedFrameHash::VARIANT_ID,
-                DecodedFrameHash::BYTE_LEN,
-                DecodedFrameHashInput::<u8>::BYTE_STREAM_ID,
-                DecodedFrameHashInput::<u8>::VARIANT_ID,
-            ),
-            (
-                "splot.decoded_frame_hash",
-                1,
-                "splot-dfh-sha256-v1",
-                "av2-output-samples-v1",
-                "raw_intermediate_output",
-                32,
-                "av2-output-samples-v1",
-                "raw_intermediate_output",
-            )
-        );
+    fn visible_plane_layouts_match_golden_vectors() {
         let row: Vec<_> = (0..4097).map(|i| (i % 251) as u8).collect();
-        let mut hasher = Sha256::new();
-        for_each_sample_byte_chunk(BitDepth::Eight, &row, |c| hasher.update(c));
-        assert_eq!(hasher.finalize(), Sha256::digest(&row));
+        let mut remaining = row.as_slice();
+        for_each_sample_byte_chunk(BitDepth::Eight, &row, |chunk| {
+            remaining = remaining.strip_prefix(chunk).unwrap();
+        });
+        assert!(remaining.is_empty());
 
         let mono = mk_frame(
             7,
@@ -551,28 +438,12 @@ mod tests {
             ),
         );
         assert_eq!(emit(&mono), [101, 102, 111, 112]);
-        let h = DecodedFrameHashInput::new(&mono).compute_hash();
-        assert_eq!(
-            h.to_hex(),
-            "224a16a96e1b0b8b96ee83ec8146eed4144a1fabeb478cceb9ca26cb22e6ed0f"
-        );
-        assert_eq!(
-            (h.as_bytes().len(), h.as_ref(), h.to_string()),
-            (32, h.as_bytes().as_slice(), h.to_hex())
-        );
-
-        for (bd, v, want_bytes, want_hex) in [
-            (
-                BitDepth::Eight,
-                vec![1u16, 2, 255],
-                vec![1u8, 2, 255],
-                "0526d0e18ea19dfaad9d79166bec1e18d6221ef6b1830385fe9bf67022ed5f96",
-            ),
+        for (bd, v, want_bytes) in [
+            (BitDepth::Eight, vec![1u16, 2, 255], vec![1u8, 2, 255]),
             (
                 BitDepth::Ten,
                 vec![1u16, 0x0102, 1023],
                 vec![1u8, 0, 2, 1, 255, 3],
-                "2ac60eed0d8e830b4c8807c24809d6e4511cada2c1457a89fa1cc03ca00efd72",
             ),
         ] {
             let f = mk_frame(
@@ -584,10 +455,6 @@ mod tests {
                 FramePlanes::new(mk_plane(sz(3, 1), 3, rc(0, 0, 3, 1), v), None, None),
             );
             assert_eq!(emit(&f), want_bytes);
-            assert_eq!(
-                DecodedFrameHashInput::new(&f).compute_hash().to_hex(),
-                want_hex
-            );
         }
 
         let f10 = mk_frame(
@@ -603,10 +470,6 @@ mod tests {
             ),
         );
         assert_eq!(emit(&f10), [1, 0, 2, 1, 255, 1, 255, 3, 33, 0, 1, 2]);
-        assert_eq!(
-            DecodedFrameHashInput::new(&f10).compute_hash().to_hex(),
-            "a6f36b1a26e02def03117c77bac50366d6a7c77e37bcb874fd5dcbcd34eee99c"
-        );
 
         let f_odd = mk_frame(
             11,
@@ -623,10 +486,6 @@ mod tests {
         assert_eq!(
             emit(&f_odd),
             [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 20, 21, 22, 23]
-        );
-        assert_eq!(
-            DecodedFrameHashInput::new(&f_odd).compute_hash().to_hex(),
-            "93d30f9d5c5bca8daf2ecaef55337ac84ba835d871b199bd5c581fcd53dff922"
         );
 
         for (fmt, cw, u, v, want) in [
@@ -691,17 +550,14 @@ mod tests {
                 None,
             ),
         );
-        assert_eq!(
-            DecodedFrameHashInput::new(&compact).compute_hash(),
-            DecodedFrameHashInput::new(&padded).compute_hash()
-        );
+        assert_eq!(emit(&compact), emit(&padded));
 
         let mut w = Writer {
             fail: false,
             writes: 0,
             bytes: Vec::new(),
         };
-        DecodedFrameHashInput::new(&f10).write_to(&mut w).unwrap();
+        f10.write_raw(&mut w).unwrap();
         assert_eq!(
             (w.writes, w.bytes),
             (3, vec![1, 0, 2, 1, 255, 1, 255, 3, 33, 0, 1, 2])
@@ -712,10 +568,7 @@ mod tests {
             bytes: Vec::new(),
         };
         assert_eq!(
-            DecodedFrameHashInput::new(&compact)
-                .write_to(&mut fw)
-                .unwrap_err()
-                .kind(),
+            compact.write_raw(&mut fw).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
     }

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::test_support::MINIMAL_FIXTURE;
+use crate::test_support::sha256::picture_digest;
 use splot_parallel::ThreadCount;
 
 #[test]
@@ -40,7 +41,7 @@ fn discard_output_decodes_supported_fixture() {
 #[test]
 fn rejected_prefix_preserves_the_warm_record_buffer() {
     let ctx = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-    let decode = |options| ctx.decode_hash_report_bytes(MINIMAL_FIXTURE, options);
+    let decode = |options| ctx.decode_frame_report_bytes(MINIMAL_FIXTURE, options, picture_digest);
     let expected = decode(DecodeOptions::default()).unwrap();
     let capacity = ctx.session.envelope_capacity();
     assert!(capacity > 0);

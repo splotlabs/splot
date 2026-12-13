@@ -366,10 +366,10 @@ tests = [
     "crates/splot-decode/src/residual/pipeline/tests.rs::active_mrl_directional_plan_uses_transform_unit_wide_angle_mapping",
     "crates/splot-decode/src/residual/pipeline/tests.rs::mrl_chunk_rows_use_transform_local_superblock_boundary",
     "crates/splot-decode/src/residual/pipeline/tests.rs::four_way_partition_clipped_to_one_unit_keeps_unit_reconstruction_and_deblock_geometry",
-    "crates/splot-decode/src/output/hash_tests.rs::reduced_tx_partition_fixtures_match_reference_output_hashes_at_one_and_eight_threads",
-    "crates/splot-decode/src/output/hash_tests.rs::reduced_tx_partition_fixtures_eof_fail_closed",
-    "crates/splot-decode/src/output/hash_tests.rs::directional_tx_partition_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/hash_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::reduced_tx_partition_fixtures_match_reference_output_hashes_at_one_and_eight_threads",
+    "crates/splot-decode/src/output/report_tests.rs::reduced_tx_partition_fixtures_eof_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::directional_tx_partition_fixture_matches_reference_output_hash",
+    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -522,8 +522,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/output/hash_tests.rs::rect_noedge_d113follow_chroma_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/hash_tests.rs::partition_symbol_mutation_fails_closed_at_exit_symbol",
+    "crates/splot-decode/src/output/report_tests.rs::rect_noedge_d113follow_chroma_fixture_matches_reference_output_hash",
+    "crates/splot-decode/src/output/report_tests.rs::partition_symbol_mutation_fails_closed_at_exit_symbol",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -577,8 +577,8 @@ tests = [
     "crates/splot-decode/src/residual/pipeline/tests.rs::oversized_explicit_chroma_ref_is_chunked_in_spec_read_order",
     "crates/splot-decode/src/residual/pipeline/tests.rs::every_av2_block_shape_maps_to_valid_luma_and_chroma_chunk_tx_sizes",
     "crates/splot-decode/src/residual/pipeline/tests.rs::plans_no_chunk_that_starts_outside_the_frame",
-    "crates/splot-decode/src/output/hash_tests.rs::rect_chroma_chunks_444_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/hash_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::rect_chroma_chunks_444_fixture_matches_reference_output_hash",
+    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -637,8 +637,8 @@ tests = [
     "crates/splot-decode/src/prediction/inter/mc_tests.rs::dispatcher_copies_reference_planes_across_formats_extents_and_modes",
     "crates/splot-decode/src/prediction/inter/bawp_tests.rs::inter_bawp_uses_full_resolution_444_chroma_geometry",
     "crates/splot-decode/src/prediction/inter/block_tests.rs::interintra_chroma_planes_follow_non420_subsampling",
-    "crates/splot-decode/src/output/hash_tests.rs::inter_444_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/hash_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::inter_444_fixture_matches_reference_output_hash",
+    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -804,13 +804,13 @@ tests = [
     "fuzz/decode_tile_payload_harness.rs",
     "crates/splot-decode/src/bitstream/tile_payload/tests.rs",
     "crates/splot-decode/src/bitstream/tile_payload/tile_frontier.rs::tests",
-    "crates/splot-decode/src/output/hash.rs::tests::tile_payload_byte_mutations_return_typed_results",
+    "crates/splot-decode/src/output/report.rs::tests::tile_payload_byte_mutations_return_typed_results",
 ]
 commands = [
     "cargo check --manifest-path fuzz/Cargo.toml --bins --locked",
     "cargo xtask check-fuzz-targets",
     "cargo test -p splot-decode tile_payload --locked",
-    "cargo test -p splot-decode output::hash --locked",
+    "cargo test -p splot-decode output::report --locked",
     "cargo +nightly fuzz run tile_payload_decode_bytes (local/nightly; CI fuzz smoke runs every target)",
 ]
 fixtures = [
@@ -2868,7 +2868,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/metadata.rs::tests", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_truncated_observer_is_silent", "crates/splot-core/src/write/metadata_tests.rs::tests", "crates/splot-decode/src/pipeline/output_effects.rs::tests::metadata_persistence_cancel_scoping_and_cvs_pruning", "crates/splot-decode/src/pipeline/output_effects.rs::tests::brt_classification_duplicate_and_malformed_cases", "crates/splot-decode/src/pipeline/output_effects.rs::tests::ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr", "crates/splot-decode/src/output/hash_tests.rs::output_effect_single_frame_fixtures_match_reference_hashes"]
+tests = ["crates/splot-core/src/headers/metadata.rs::tests", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_truncated_observer_is_silent", "crates/splot-core/src/write/metadata_tests.rs::tests", "crates/splot-decode/src/pipeline/output_effects.rs::tests::metadata_persistence_cancel_scoping_and_cvs_pruning", "crates/splot-decode/src/pipeline/output_effects.rs::tests::brt_classification_duplicate_and_malformed_cases", "crates/splot-decode/src/pipeline/output_effects.rs::tests::ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr", "crates/splot-decode/src/output/report_tests.rs::output_effect_single_frame_fixtures_match_reference_hashes"]
 commands = ["cargo test -p splot-core metadata", "cargo test -p splot-validate metadata", "cargo test -p splot-decode output_effect --locked"]
 fixtures = ["tests/fixtures/metadata-short.av2", "tests/fixtures/metadata-group.av2"]
 diagnostics = ["metadata/unit-payload-underflow", "metadata/short-layer-idc-out-of-range", "metadata/group-unit-count-too-large", "metadata/group-header-underflow", "metadata/group-reserved-bits-nonzero", "metadata/group-xlayer-map-global-bit-set", "metadata/group-mlayer-map-below-obu-mlayer", "metadata/temporal-point-info-not-short", "metadata/timecode-seconds-out-of-range", "metadata/timecode-minutes-out-of-range", "metadata/timecode-hours-out-of-range", "metadata/scan-type-pic-struct-reserved", "metadata/persistence-idc-reserved", "metadata/group-layer-idc-reserved", "metadata/hdr-cll-repeat-content-differs", "metadata/hdr-mdcv-repeat-content-differs", "metadata/scan-type-ci-scan-type-mismatch", "metadata/scan-type-ci-scan-type-unestablished", "metadata/scan-type-equal-picture-interval-required", "metadata/scan-type-pic-struct-group-inconsistent"]
@@ -2964,7 +2964,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/metadata.rs::tests", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_semantics_batch_1", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::cancel_unknown_type_emits_nothing", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_truncated_observer_is_silent", "crates/splot-decode/src/pipeline/output_effects.rs::tests::metadata_persistence_cancel_scoping_and_cvs_pruning", "crates/splot-decode/src/pipeline/output_effects.rs::tests::brt_classification_duplicate_and_malformed_cases", "crates/splot-decode/src/pipeline/output_effects.rs::tests::ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr", "crates/splot-decode/src/output/hash_tests.rs::output_effect_single_frame_fixtures_match_reference_hashes"]
+tests = ["crates/splot-core/src/headers/metadata.rs::tests", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_semantics_batch_1", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::cancel_unknown_type_emits_nothing", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_truncated_observer_is_silent", "crates/splot-decode/src/pipeline/output_effects.rs::tests::metadata_persistence_cancel_scoping_and_cvs_pruning", "crates/splot-decode/src/pipeline/output_effects.rs::tests::brt_classification_duplicate_and_malformed_cases", "crates/splot-decode/src/pipeline/output_effects.rs::tests::ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr", "crates/splot-decode/src/output/report_tests.rs::output_effect_single_frame_fixtures_match_reference_hashes"]
 commands = ["cargo test -p splot-core metadata", "cargo test -p splot-validate metadata", "cargo test -p splot-decode output_effect --locked"]
 fixtures = ["tests/fixtures/metadata-group.av2"]
 diagnostics = ["metadata/group-unit-count-too-large", "metadata/group-header-underflow", "metadata/group-reserved-bits-nonzero", "metadata/group-xlayer-map-global-bit-set", "metadata/group-mlayer-map-below-obu-mlayer", "metadata/persistence-idc-reserved", "metadata/group-layer-idc-reserved"]
@@ -8166,7 +8166,7 @@ module = "fuzz/fuzz_targets/decode_runtime_hash_bytes.rs"
 change_id = "decode-runtime-hash-fuzz"
 owner = "conformance"
 risk = "medium"
-notes = "Fuzzes DecodeContext::decode_hash_report_bytes with finite limits, one thread, arbitrary bytes, and bounded minimal-fixture mutations. The unchanged minimal fixture receives hash-report shape assertions; other inputs exercise successful returns or typed errors without panics. This target is not an exhaustive output oracle."
+notes = "The decode_runtime_hash_bytes target calls DecodeContext::decode_frame_report_bytes with bounded input and one worker. It checks geometry and a test-only SHA-256 digest for the unmodified minimal fixture."
 
 [feature.status]
 mapped = "done"
@@ -8183,12 +8183,12 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "fuzz/fuzz_targets/decode_runtime_hash_bytes.rs",
-    "crates/splot-decode/src/output/hash.rs::tests",
+    "crates/splot-decode/src/output/report.rs::tests",
 ]
 commands = [
     "cargo check --manifest-path fuzz/Cargo.toml --bins --locked",
     "cargo xtask check-fuzz-targets",
-    "cargo test -p splot-decode output::hash --locked",
+    "cargo test -p splot-decode output::report --locked",
     "cargo +nightly fuzz run decode_runtime_hash_bytes (local/nightly; CI fuzz smoke runs every target)",
 ]
 fixtures = [
@@ -8371,7 +8371,7 @@ module = "fuzz/fuzz_targets/recon_frame_hash_bytes.rs"
 change_id = "recon-frame-hash-fuzz"
 owner = "conformance"
 risk = "medium"
-notes = "Fuzzes decoded-frame hash serialization/computation across bit depths, formats, crops, and padding. It checks byte lengths, digest helpers, and invariance to invisible padding and output indices. Bitstream metadata-hash verification is outside this target."
+notes = "The recon_frame_hash_bytes target compares the visible byte count, chunks and raw writes with expected sample bytes across bit depths, formats, crops and padding. It checks writer errors and excludes output indices and padding."
 
 [feature.status]
 mapped = "done"
@@ -8388,12 +8388,12 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "fuzz/fuzz_targets/recon_frame_hash_bytes.rs",
-    "crates/splot-recon/src/hash_input.rs::tests",
+    "crates/splot-recon/src/sample_bytes.rs::tests",
 ]
 commands = [
     "cargo check --manifest-path fuzz/Cargo.toml --bins --locked",
     "cargo xtask check-fuzz-targets",
-    "cargo test -p splot-recon hash --locked",
+    "cargo test -p splot-recon sample_bytes --locked",
     "cargo +nightly fuzz run recon_frame_hash_bytes (local/nightly; CI fuzz smoke runs every target)",
 ]
 fixtures = [
@@ -9675,11 +9675,11 @@ sources = [
     "docs/spec/av2/1.0.0/07-decoding-process.md#s-7-21-2",
 ]
 crate = "splot-recon"
-module = "crates/splot-recon/src/hash_input.rs"
+module = "crates/splot-recon/src/sample_bytes.rs"
 change_id = "recon-hash-input-serialization"
 owner = "decoder"
 risk = "medium"
-notes = "DecodedFrameHashInput serializes visible Y/U/V rows, or Y alone for monochrome, using one byte per 8-bit sample and little-endian two-byte 10-bit samples. Stride and padding are excluded; digest computation is tracked by RECON-FRAME-HASH-DIGEST."
+notes = "DecodedFrame::for_each_visible_byte_chunk and write_raw emit visible Y, U and V samples in order. Monochrome frames contain only Y. Each 8-bit sample occupies one byte. Each 10-bit sample occupies two little-endian bytes. The CLI computes the digest in RECON-FRAME-HASH-DIGEST."
 
 [feature.status]
 mapped = "done"
@@ -9694,7 +9694,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-recon/src/hash_input.rs::tests"]
+tests = ["crates/splot-recon/src/sample_bytes.rs::tests"]
 commands = [
     "cargo test -p splot-recon --locked",
     "cargo clippy -p splot-recon --all-targets --locked -- -D warnings",
@@ -9702,7 +9702,7 @@ commands = [
     "cargo xtask check-decoder-support",
 ]
 fixtures = [
-    "crates/splot-recon/src/hash_input.rs",
+    "crates/splot-recon/src/sample_bytes.rs",
     "crates/splot-recon/src/lib.rs",
 ]
 diagnostics = []
@@ -9717,12 +9717,12 @@ sources = [
     "docs/spec/av2/1.0.0/06-syntax-structures-semantics.md#s-6-16-13",
     "docs/spec/av2/1.0.0/07-decoding-process.md#s-7-21-2",
 ]
-crate = "splot-recon"
-module = "crates/splot-recon/src/hash_input.rs"
+crate = "splot-cli"
+module = "crates/splot-cli/src/commands/decode/hash.rs"
 change_id = "recon-frame-hash-digest"
 owner = "decoder"
 risk = "medium"
-notes = "Computes splot-dfh-sha256-v1 with sha2 over DecodedFrameHashInput's visible raw-intermediate sample stream. Frame metadata, dimensions, output index and container bytes are excluded; this digest is separate from AV2 metadata MD5 verification."
+notes = "The CLI computes splot-dfh-sha256-v1 over visible raw intermediate samples before film grain synthesis. It excludes stride, padding, output index and metadata. AV2 metadata MD5 verification is separate."
 
 [feature.status]
 mapped = "done"
@@ -9737,18 +9737,18 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-recon/src/hash_input.rs::tests"]
+tests = ["crates/splot-cli/src/commands/decode/hash.rs::tests", "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_for_minimal_fixture"]
 commands = [
-    "cargo test -p splot-recon --locked",
-    "cargo clippy -p splot-recon --all-targets --locked -- -D warnings",
+    "cargo test -p splot-cli --locked",
+    "cargo clippy -p splot-cli --all-targets --locked -- -D warnings",
     "cargo xtask check-dependency-direction",
     "cargo xtask check-concurrency-policy",
     "cargo xtask check-decoder-support",
 ]
 fixtures = [
-    "crates/splot-recon/src/hash_input.rs",
-    "crates/splot-recon/src/lib.rs",
-    "crates/splot-recon/Cargo.toml",
+    "crates/splot-recon/src/sample_bytes.rs",
+    "crates/splot-cli/src/commands/decode/hash.rs",
+    "crates/splot-cli/Cargo.toml",
 ]
 diagnostics = []
 
@@ -11923,7 +11923,7 @@ sources = [
     "docs/spec/av2/1.0.0/09-additional-tables/09-02-conversion-tables.md#s-9-2",
 ]
 crate = "splot-decode"
-module = "crates/splot-decode/src/output/hash.rs"
+module = "crates/splot-decode/src/output/report.rs"
 change_id = "decode-minimal-tier-runtime-success"
 owner = "decoder"
 risk = "high"
@@ -11944,17 +11944,17 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/pipeline/mod.rs::tests::empty_ivf_decodes_to_empty_frame_set",
-    "crates/splot-decode/src/output/hash.rs::tests::empty_ivf_decodes_to_deterministic_empty_hash_report",
-    "crates/splot-decode/src/output/hash.rs::tests::truncated_empty_ivf_fails_as_malformed_source",
-    "crates/splot-decode/src/output/hash.rs::tests::standalone_open_loop_key_matches_expected_output_hash",
-    "crates/splot-decode/src/output/hash.rs::tests::minimal_fixture_decodes_to_hash_report",
-    "crates/splot-decode/src/output/hash.rs::tests::zero_ivf_timebase_does_not_block_hash_output",
-    "crates/splot-decode/src/output/hash.rs::tests::hash_report_records_resolved_thread_count",
-    "crates/splot-decode/src/output/hash.rs::tests::raw_annex_b_payload_decodes_to_hash_report",
-    "crates/splot-decode/src/output/hash.rs::tests::tile_trace_mismatch_fails_closed_as_unsupported",
-    "crates/splot-decode/src/output/hash.rs::tests::tile_payload_byte_mutations_return_typed_results",
-    "crates/splot-decode/src/output/hash.rs::tests::long_hash_decode_keeps_reference_storage_bounded",
-    "crates/splot-decode/src/output/hash.rs::tests::decoded_hash_is_deterministic_across_thread_policies",
+    "crates/splot-decode/src/output/report.rs::tests::empty_ivf_decodes_to_deterministic_empty_hash_report",
+    "crates/splot-decode/src/output/report.rs::tests::truncated_empty_ivf_fails_as_malformed_source",
+    "crates/splot-decode/src/output/report.rs::tests::standalone_open_loop_key_matches_expected_output_hash",
+    "crates/splot-decode/src/output/report.rs::tests::minimal_fixture_decodes_to_hash_report",
+    "crates/splot-decode/src/output/report.rs::tests::zero_ivf_timebase_does_not_block_hash_output",
+    "crates/splot-decode/src/output/report.rs::tests::hash_report_records_resolved_thread_count",
+    "crates/splot-decode/src/output/report.rs::tests::raw_annex_b_payload_decodes_to_hash_report",
+    "crates/splot-decode/src/output/report.rs::tests::tile_trace_mismatch_fails_closed_as_unsupported",
+    "crates/splot-decode/src/output/report.rs::tests::tile_payload_byte_mutations_return_typed_results",
+    "crates/splot-decode/src/output/report.rs::tests::long_hash_decode_keeps_reference_storage_bounded",
+    "crates/splot-decode/src/output/report.rs::tests::decoded_hash_is_deterministic_across_thread_policies",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_for_minimal_fixture",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_creates_no_implicit_output_file",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_leaves_existing_output_path_untouched",
@@ -12929,8 +12929,8 @@ tests = [
     "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::inter_partition_reader_uses_sequence_selected_reduced_cdf",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::inter_reduced_partition_set_suppresses_one_axis_four_way_symbol",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::writer_produced_inter_narrow_four_and_five_way_partitions_are_malformed",
-    "crates/splot-decode/src/output/hash_tests.rs::reduced_tx_partition_fixtures_match_reference_output_hashes_at_one_and_eight_threads",
-    "crates/splot-decode/src/output/hash_tests.rs::reduced_tx_partition_fixtures_eof_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::reduced_tx_partition_fixtures_match_reference_output_hashes_at_one_and_eight_threads",
+    "crates/splot-decode/src/output/report_tests.rs::reduced_tx_partition_fixtures_eof_fail_closed",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::selectable_tx_grid_records_observed_luma_only_block_8x32_region",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::selectable_tx_grid_rejects_empty_transform_dimensions",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records.rs::tests::tx_skip_grid_retention_preserves_skip_flag_for_nonzero_eob_record",
@@ -15360,7 +15360,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/pipeline/frame_lifecycle.rs::crop_tests",
-    "crates/splot-decode/src/output/hash.rs::tests::crop_window_fixture_reports_and_hashes_only_visible_samples",
+    "crates/splot-decode/src/output/report.rs::tests::crop_window_fixture_reports_and_hashes_only_visible_samples",
 ]
 commands = [
     "cargo test -p splot-decode crop_window --locked",
@@ -16888,7 +16888,7 @@ perf = "not-applicable"
 tests = [
     "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::q80_10bit_intra_frame_reconstructs_flat_planes",
     "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::q80_10bit_intra_frame_hash_is_stable",
-    "crates/splot-decode/src/output/hash_tests.rs::ten_bit_d45_fixtures_match_reference_output_hashes",
+    "crates/splot-decode/src/output/report_tests.rs::ten_bit_d45_fixtures_match_reference_output_hashes",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -17185,11 +17185,11 @@ tests = [
     "crates/splot-decode/src/prediction/inter/block/warp_tests.rs::maximum_av2_local_least_squares_state_remains_total",
     "crates/splot-decode/src/prediction/inter/block/warp_tests.rs::every_warp_delta_add_overflow_is_typed",
     "crates/splot-decode/src/prediction/inter/block/warp_tests.rs::rotzoom_negation_overflow_is_typed",
-    "crates/splot-decode/src/output/hash.rs::tests::standalone_open_loop_key_matches_expected_output_hash",
-    "crates/splot-decode/src/output/hash.rs::tests::bridge_celu_matches_expected_output_hashes",
-    "crates/splot-decode/src/output/hash.rs::tests::scaled_bridge_matches_expected_output_hashes",
+    "crates/splot-decode/src/output/report.rs::tests::standalone_open_loop_key_matches_expected_output_hash",
+    "crates/splot-decode/src/output/report.rs::tests::bridge_celu_matches_expected_output_hashes",
+    "crates/splot-decode/src/output/report.rs::tests::scaled_bridge_matches_expected_output_hashes",
     "crates/splot-decode/src/prediction/inter/bridge.rs::tests::bridge_reconstruction_preserves_mi_padding_for_later_references",
-    "crates/splot-decode/src/output/hash.rs::tests::single_picture_bridge_matches_expected_output_hashes",
+    "crates/splot-decode/src/output/report.rs::tests::single_picture_bridge_matches_expected_output_hashes",
     "crates/splot-decode/src/pipeline/mod_tests.rs::in_band_long_term_prelude_accepts_hidden_clk_then_olk_in_sequential_slots",
     "crates/splot-decode/src/pipeline/mod_tests.rs::in_band_long_term_prelude_rejects_missing_or_visible_reference",
     "crates/splot-decode/src/pipeline/mod_tests.rs::in_band_long_term_prelude_rejects_overwritten_slot_and_clk_after_olk",
@@ -17743,9 +17743,9 @@ tests = [
     "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::single_ref_ctx_no_neighbour_is_one",
     "crates/splot-decode/src/reference/buffer.rs::tests::refresh_rules_cover_key_inter_and_multi_slot_updates",
     "crates/splot-decode/src/reference/buffer.rs::tests::retention_bounds_and_reference_state_error_paths",
-    "crates/splot-decode/src/output/hash.rs::tests::long_hash_decode_keeps_reference_storage_bounded",
-    "crates/splot-decode/src/output/hash.rs::tests::long_hash_decode_rejects_live_store_cap_below_peak",
-    "crates/splot-decode/src/output/hash.rs::tests::requested_hash_output_limit_emits_one_frame",
+    "crates/splot-decode/src/output/report.rs::tests::long_hash_decode_keeps_reference_storage_bounded",
+    "crates/splot-decode/src/output/report.rs::tests::long_hash_decode_rejects_live_store_cap_below_peak",
+    "crates/splot-decode/src/output/report.rs::tests::requested_hash_output_limit_emits_one_frame",
     "crates/splot-decode/src/prediction/inter/tests.rs::resolve_cdf_load_models_choose_resolution_and_load_decision",
     "crates/splot-decode/src/prediction/inter/tests.rs::choose_primary_ref_frame_skips_non_inter_slots",
     "crates/splot-decode/src/prediction/inter/tests.rs::choose_primary_ref_frame_ranks_two_inter_slots_by_qp_diff",
@@ -20469,7 +20469,7 @@ tests = [
 commands = [
     "cargo test -p splot-decode tile_payload::cdf --locked",
     "cargo test -p splot-decode tile_payload::tile_frontier --locked",
-    "cargo test -p splot-decode output::hash --locked",
+    "cargo test -p splot-decode output::report --locked",
     "cargo test -p splot-decode output::y4m --locked",
     "cargo xtask check-decoder-support",
     "cargo xtask check-feature-status",
@@ -20811,13 +20811,13 @@ perf = "not-applicable"
 tests = [
     "crates/splot-decode/src/bitstream/tile_payload/mi_size_state.rs::tests",
     "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::luma_skip_fixture_decodes_skip_branch_through_general_path",
-    "crates/splot-decode/src/output/hash.rs::tests::minimal_fixture_decodes_to_hash_report",
+    "crates/splot-decode/src/output/report.rs::tests::minimal_fixture_decodes_to_hash_report",
     "crates/splot-decode/src/output/raw.rs::tests::minimal_fixture_decodes_to_exact_raw_bytes",
     "crates/splot-decode/src/output/y4m.rs::tests::minimal_fixture_decodes_to_exact_y4m_bytes",
 ]
 commands = [
     "cargo test -p splot-decode tile_payload --locked",
-    "cargo test -p splot-decode output::hash --locked",
+    "cargo test -p splot-decode output::report --locked",
     "cargo test -p splot-decode output::raw --locked",
     "cargo test -p splot-decode output::y4m --locked",
     "cargo xtask check-decoder-support",
@@ -21068,7 +21068,7 @@ module = "crates/splot-cli/src/commands/decode.rs"
 change_id = "decode-hash-output-cli-contract"
 owner = "cli"
 risk = "medium"
-notes = "--output-format hash emits deterministic decoded-frame hashes; null decodes requested frames, film grain included, without hashing or serialization. Neither requires an output file. -o alone selects Y4M; raw and Y4M require a path. All modes use the supported decoder runtime."
+notes = "--output-format hash computes SHA-256 in the CLI before film grain synthesis. The null mode decodes requested frames with film grain and discards them. Neither mode requires an output file. The -o option alone selects Y4M. Raw and Y4M require a path. All modes use the supported decoder runtime."
 
 [feature.status]
 mapped = "done"
@@ -21084,6 +21084,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
+    "crates/splot-cli/tests/decode_cli.rs::hash_reports_identify_the_format_and_match_visible_samples_before_grain",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_output_format_emits_unsupported_text_without_output_path",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_output_format_missing_input_is_operational_error",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_output_format_json_emits_same_diagnostic",
@@ -21643,8 +21644,8 @@ tests = [
     "crates/splot-decode/src/filters/gdf.rs::tests::per_block_grid_selects_units_by_restoration_stripe_row",
     "crates/splot-decode/src/filters/gdf.rs::tests::per_block_grid_rejects_invalid_shape_and_values",
     "crates/splot-decode/src/filters/gdf.rs::tests::disabled_gdf_unit_copies_base_samples",
-    "crates/splot-decode/src/output/hash_tests.rs::per_block_gdf_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/hash_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::per_block_gdf_fixture_matches_reference_output_hash",
+    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -21695,8 +21696,8 @@ perf = "not-applicable"
 tests = [
     "crates/splot-decode/src/filters/gdf.rs::tests::stripe_row_switches_before_the_next_sixty_four_pixel_band",
     "crates/splot-decode/src/filters/gdf.rs::tests::tile_axis_bounds_select_the_containing_tile",
-    "crates/splot-decode/src/output/hash_tests.rs::multi_tile_gdf_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/hash_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::multi_tile_gdf_fixture_matches_reference_output_hash",
+    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -21749,8 +21750,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/output/hash_tests.rs::reference_scaling_fixture_matches_reference_output_hashes",
-    "crates/splot-decode/src/output/hash_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::reference_scaling_fixture_matches_reference_output_hashes",
+    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
     "crates/splot-decode/src/prediction/inter/mv_scaling_tests.rs::scaled_reference_uses_spec_ratio_and_independent_axis_steps",
     "crates/splot-decode/src/prediction/inter/mv_scaling_tests.rs::reference_scale_detection_uses_rounded_spec_scale",
     "crates/splot-decode/src/prediction/inter/mc_tests.rs::compound_blend_weighted_rows_and_scaled_implicit_mask",
@@ -21761,7 +21762,7 @@ tests = [
 commands = [
     "cargo test -p splot-decode reference_scaling --locked",
     "cargo test -p splot-decode mv_scaling --locked",
-    "cargo test -p splot-decode output::hash::tests::reference_scaling_fixture_matches_reference_output_hashes --locked",
+    "cargo test -p splot-decode output::report::tests::reference_scaling_fixture_matches_reference_output_hashes --locked",
     "cargo test -p splot-recon scaled_ext_warp_identity_samples_the_reference_at_scaled_steps --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
@@ -21820,8 +21821,8 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs::layer_scopes_msdo_and_invalid_selections",
-    "crates/splot-decode/src/output/hash_tests.rs::output_effect_single_frame_fixtures_match_reference_hashes",
-    "crates/splot-decode/src/output/hash_tests.rs::content_interpretation_fixture_decodes_both_frames",
+    "crates/splot-decode/src/output/report_tests.rs::output_effect_single_frame_fixtures_match_reference_hashes",
+    "crates/splot-decode/src/output/report_tests.rs::content_interpretation_fixture_decodes_both_frames",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::resolve_block_qm_limits_user_matrix_to_eight_by_eight",
     "crates/splot-decode/src/pipeline/output_effects.rs::tests::metadata_persistence_cancel_scoping_and_cvs_pruning",
     "crates/splot-decode/src/pipeline/output_effects.rs::tests::brt_classification_duplicate_and_malformed_cases",

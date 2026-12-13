@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::test_support::sha256::picture_digest;
 use std::io;
 
 use splot_core::bitio::BitReader;
@@ -300,11 +301,15 @@ fn higher_declared_temporal_layer_decodes_selected_base_layer_to_reference_outpu
     assert_eq!(sequence.general.max_tlayer_id.get(), 1);
     assert_eq!(sequence.general.max_mlayer_id.get(), 0);
     let report = context
-        .decode_hash_report_bytes(TEMPORAL_LAYER_DECLARATION_FIXTURE, DecodeOptions::default())
+        .decode_frame_report_bytes(
+            TEMPORAL_LAYER_DECLARATION_FIXTURE,
+            DecodeOptions::default(),
+            picture_digest,
+        )
         .unwrap();
     assert_eq!(report.frames.len(), 1);
     assert_eq!(
-        report.frames[0].hashes[0].digest_hex,
+        report.frames[0].value,
         TEMPORAL_LAYER_DECLARATION_AVM_DIGEST
     );
     let mut raw = Vec::new();
@@ -337,11 +342,11 @@ fn non_base_temporal_layer_is_selected_by_default_and_filtered_under_base_only()
     assert_eq!(unselected.len(), 1);
     assert_eq!(unselected[0].header().temporal_layer_id.get(), 1);
     let base_report = context
-        .decode_hash_report_bytes(TEMPORAL_LAYER_STREAM_FIXTURE, base_options)
+        .decode_frame_report_bytes(TEMPORAL_LAYER_STREAM_FIXTURE, base_options, picture_digest)
         .unwrap();
     assert_eq!(base_report.frames.len(), 1);
     assert_eq!(
-        base_report.frames[0].hashes[0].digest_hex,
+        base_report.frames[0].value,
         TEMPORAL_LAYER_STREAM_BASE_AVM_DIGEST
     );
     let mut base_raw = Vec::new();
@@ -354,11 +359,15 @@ fn non_base_temporal_layer_is_selected_by_default_and_filtered_under_base_only()
     assert_eq!(all_plan.obu_count(), 5);
     assert_eq!(all_plan.frame_candidate_count(), 2);
     let all_report = context
-        .decode_hash_report_bytes(TEMPORAL_LAYER_STREAM_FIXTURE, DecodeOptions::default())
+        .decode_frame_report_bytes(
+            TEMPORAL_LAYER_STREAM_FIXTURE,
+            DecodeOptions::default(),
+            picture_digest,
+        )
         .unwrap();
     assert_eq!(all_report.frames.len(), 2);
     assert_eq!(
-        all_report.frames[0].hashes[0].digest_hex,
+        all_report.frames[0].value,
         TEMPORAL_LAYER_STREAM_BASE_AVM_DIGEST
     );
     let mut all_raw = Vec::new();

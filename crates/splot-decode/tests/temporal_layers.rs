@@ -195,7 +195,7 @@ fn verify_selection_digests(
 ) {
     let options = DecodeOptions::default().with_temporal_layer_selection(selection);
     let report = context(1, 2)
-        .decode_hash_report_bytes(bytes, options)
+        .decode_frame_report_bytes(bytes, options, common::picture_digest)
         .unwrap();
     let expected: Vec<(&str, u8)> = expected_all
         .iter()
@@ -209,7 +209,7 @@ fn verify_selection_digests(
     );
     for (frame, &(digest, _tl)) in report.frames.iter().zip(&expected) {
         assert_eq!(
-            frame.hashes[0].digest_hex, digest,
+            frame.value, digest,
             "digest mismatch for {selection:?} at output_index {}",
             frame.output_index
         );
@@ -449,12 +449,12 @@ fn output_frame_limits_do_not_charge_suppressed_prerequisite_frames() {
     )
     .with_temporal_layer_selection(TemporalLayerSelection::OutputMask(0b1000));
     let report = context(1, 2)
-        .decode_hash_report_bytes(TLAYER4_SPARSE, options)
+        .decode_frame_report_bytes(TLAYER4_SPARSE, options, common::picture_digest)
         .unwrap();
     assert_eq!(report.frames.len(), 1);
-    assert_eq!(report.frames[0].hashes[0].digest_hex, SPARSE_DIGESTS[3].0);
+    assert_eq!(report.frames[0].value, SPARSE_DIGESTS[3].0);
     let limited_report = context(1, 2)
-        .decode_hash_report_bytes(TLAYER4_SPARSE, limited_options)
+        .decode_frame_report_bytes(TLAYER4_SPARSE, limited_options, common::picture_digest)
         .unwrap();
     assert_eq!(limited_report, report);
     let err_options = DecodeOptions::new(
@@ -462,7 +462,11 @@ fn output_frame_limits_do_not_charge_suppressed_prerequisite_frames() {
     )
     .with_temporal_layer_selection(TemporalLayerSelection::OutputMask(0b0101));
     assert!(matches!(
-        context(1, 2).decode_hash_report_bytes(TLAYER4_SPARSE, err_options),
+        context(1, 2).decode_frame_report_bytes(
+            TLAYER4_SPARSE,
+            err_options,
+            common::picture_digest
+        ),
         Err(DecodeError::Limit { .. })
     ));
     let pics = stream_decode_with_settings(
@@ -491,7 +495,11 @@ fn reject_invalid_temporal_selection_and_excess_obu_tlayer_id() {
             Err(DecodeError::InvalidTemporalSelection { .. })
         ));
         assert!(matches!(
-            context(1, 1).decode_hash_report_bytes(TLAYER2_DEP_8BIT, options),
+            context(1, 1).decode_frame_report_bytes(
+                TLAYER2_DEP_8BIT,
+                options,
+                common::picture_digest
+            ),
             Err(DecodeError::InvalidTemporalSelection { .. })
         ));
         assert!(matches!(
@@ -514,7 +522,11 @@ fn reject_invalid_temporal_selection_and_excess_obu_tlayer_id() {
     assert!(bumped);
     let excess_annex_b = excess_writer.into_bytes();
     assert!(matches!(
-        context(1, 2).decode_hash_report_bytes(&excess_annex_b, DecodeOptions::default()),
+        context(1, 2).decode_frame_report_bytes(
+            &excess_annex_b,
+            DecodeOptions::default(),
+            common::picture_digest
+        ),
         Err(DecodeError::MalformedSource { .. })
     ));
     assert!(matches!(
@@ -538,7 +550,11 @@ fn reject_inter_and_sef_references_violating_tlayer_dependency_map() {
     assert!(retagged);
     let bad_inter = bad_inter_writer.into_bytes();
     assert!(matches!(
-        context(1, 2).decode_hash_report_bytes(&bad_inter, DecodeOptions::default()),
+        context(1, 2).decode_frame_report_bytes(
+            &bad_inter,
+            DecodeOptions::default(),
+            common::picture_digest
+        ),
         Err(DecodeError::MalformedSource { .. })
     ));
     let obus = parse_annex_b_obus(TLAYER4_SPARSE).unwrap();
@@ -583,7 +599,11 @@ fn reject_inter_and_sef_references_violating_tlayer_dependency_map() {
         write_obu(&mut candidate_writer, obus[0].header, obus[0].payload);
         write_obu(&mut candidate_writer, hdr, &sef_payload);
         let candidate = candidate_writer.into_bytes();
-        match context(1, 2).decode_hash_report_bytes(&candidate, DecodeOptions::default()) {
+        match context(1, 2).decode_frame_report_bytes(
+            &candidate,
+            DecodeOptions::default(),
+            common::picture_digest,
+        ) {
             Ok(_) | Err(DecodeError::ReferenceState { .. }) => accepted_slots.push(slot),
             Err(DecodeError::MalformedSource { .. }) => rejected_slots.push(slot),
             Err(other) => panic!("unexpected error for slot {slot}: {other:?}"),
@@ -630,15 +650,20 @@ fn truncated_tl1_continuation_tile_group_fails_closed_recovers_on_flush_and_pass
     );
     assert!(
         context(1, 2)
-            .decode_hash_report_bytes(&truncated_annex_b, DecodeOptions::default())
+            .decode_frame_report_bytes(
+                &truncated_annex_b,
+                DecodeOptions::default(),
+                common::picture_digest
+            )
             .is_err()
     );
     assert!(
         context(1, 2)
-            .decode_hash_report_bytes(
+            .decode_frame_report_bytes(
                 &truncated_annex_b,
                 DecodeOptions::default()
                     .with_temporal_layer_selection(TemporalLayerSelection::OutputMask(0b0010)),
+                common::picture_digest
             )
             .is_err()
     );
