@@ -77,7 +77,6 @@ pub struct OwnedFrameRect<T: ReconSample> {
     samples: Vec<T>,
     y: OwnedFramePlaneRect,
     u: Option<OwnedFramePlaneRect>,
-    v: Option<OwnedFramePlaneRect>,
 }
 
 impl<T: ReconSample + fmt::Debug> fmt::Debug for OwnedFrameRect<T> {
@@ -88,7 +87,7 @@ impl<T: ReconSample + fmt::Debug> fmt::Debug for OwnedFrameRect<T> {
             .field("samples", &&self.samples[..self.active_len()])
             .field("y", &self.y)
             .field("u", &self.u)
-            .field("v", &self.v)
+            .field("v", &self.v())
             .finish()
     }
 }
@@ -99,7 +98,6 @@ impl<T: ReconSample + PartialEq> PartialEq for OwnedFrameRect<T> {
             && self.kernels == other.kernels
             && self.y == other.y
             && self.u == other.u
-            && self.v == other.v
             && self.samples[..self.active_len()] == other.samples[..other.active_len()]
     }
 }
@@ -113,20 +111,24 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     ) -> Result<(OwnedFramePlaneRect, Option<OwnedFramePlaneRect>)> {
         let chroma = chroma_region(info, luma_rect)?;
         let y = OwnedFramePlaneRect::new(PlaneId::Y, info.storage_luma_size(), luma_rect, 0)?;
-        let u = chroma
-            .map(|(size, rect)| OwnedFramePlaneRect::new(PlaneId::U, size, rect, y.end()))
-            .transpose()?;
-        Ok((y, u))
+        Ok((y, Self::chroma(y, chroma)?))
     }
 
-    fn set_regions(&mut self, y: OwnedFramePlaneRect, u: Option<OwnedFramePlaneRect>) {
-        self.y = y;
-        self.u = u;
-        self.v = u.map(|u| OwnedFramePlaneRect {
+    fn chroma(
+        y: OwnedFramePlaneRect,
+        chroma: Option<(PlaneSize, PlaneRect)>,
+    ) -> Result<Option<OwnedFramePlaneRect>> {
+        chroma
+            .map(|(size, rect)| OwnedFramePlaneRect::new(PlaneId::U, size, rect, y.end()))
+            .transpose()
+    }
+
+    fn v(&self) -> Option<OwnedFramePlaneRect> {
+        self.u.map(|u| OwnedFramePlaneRect {
             plane: PlaneId::V,
             start: u.end(),
             ..u
-        });
+        })
     }
 
     /// Allocates one tightly packed rectangular reconstruction target for a decode that selected `kernels`.
@@ -137,16 +139,15 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         luma_rect: PlaneRect,
         fill: T,
     ) -> Result<Self> {
+        let y = OwnedFramePlaneRect::new(PlaneId::Y, info.storage_luma_size(), luma_rect, 0)?;
         let mut rect = Self {
             info,
             kernels,
             samples: Vec::new(),
-            y: OwnedFramePlaneRect::new(PlaneId::Y, info.storage_luma_size(), luma_rect, 0)?,
-            u: None,
-            v: None,
+            y,
+            u: Self::chroma(y, chroma_region(info, luma_rect)?)?,
         };
-        rect.reshape(info, kernels, luma_rect)?;
-        rect.fill(fill);
+        rect.grow(rect.active_len(), fill)?;
         Ok(rect)
     }
 
@@ -172,7 +173,7 @@ impl<T: ReconSample> OwnedFrameRect<T> {
                 rect: luma_rect.into(),
             });
         }
-        self.set_regions(y, u);
+        (self.y, self.u) = (y, u);
         Ok(())
     }
 
@@ -185,7 +186,8 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         Self::sample_count(self.y, self.u)
     }
 
-    /// Lays this rectangle out over another one, keeping the sample storage.
+    /// Reuses storage for a new rectangle. Retained samples keep their previous values.
+    /// Write or fill the active region before reading its samples.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn reshape(
         &mut self,
@@ -194,7 +196,14 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         luma_rect: PlaneRect,
     ) -> Result<()> {
         let (y, u) = Self::regions(info, luma_rect)?;
-        let total = Self::sample_count(y, u);
+        self.grow(Self::sample_count(y, u), T::default())?;
+        self.info = info;
+        self.kernels = kernels;
+        (self.y, self.u) = (y, u);
+        Ok(())
+    }
+
+    fn grow(&mut self, total: usize, fill: T) -> Result<()> {
         let prev_len = self.samples.len();
         if prev_len < total {
             self.samples
@@ -203,11 +212,8 @@ impl<T: ReconSample> OwnedFrameRect<T> {
                     plane: PlaneId::Y,
                     context: "owned rectangle samples",
                 })?;
-            self.samples.resize(total, T::default());
+            self.samples.resize(total, fill);
         }
-        self.info = info;
-        self.kernels = kernels;
-        self.set_regions(y, u);
         Ok(())
     }
 
@@ -223,11 +229,11 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     }
 
     pub(super) fn plane_storage_size(&self, plane: PlaneId) -> Result<PlaneSize> {
-        Ok(select_plane(plane, &self.y, self.u.as_ref(), self.v.as_ref())?.storage_size)
+        Ok(select_plane(plane, self.y, self.u, self.v())?.storage_size)
     }
 
     pub(super) fn rect_rows(&self, plane: PlaneId, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> {
-        let region = *select_plane(plane, &self.y, self.u.as_ref(), self.v.as_ref())?;
+        let region = select_plane(plane, self.y, self.u, self.v())?;
         ensure_rect_in_storage(region.plane, region.storage_size, rect)?;
         region.ensure_rect(rect)?;
         let local = PlaneRect::new(
@@ -249,21 +255,21 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         &mut self,
         plane: PlaneId,
     ) -> Result<(OwnedFramePlaneRect, &mut [T])> {
-        let region = *select_plane(plane, &self.y, self.u.as_ref(), self.v.as_ref())?;
+        let region = select_plane(plane, self.y, self.u, self.v())?;
         Ok((region, &mut self.samples[region.start..region.end()]))
     }
 
     pub(super) fn chroma_rects_mut(&mut self, rect: PlaneRect) -> Option<[(&mut [T], usize); 2]> {
-        let (u, v) = (self.u?, self.v?);
+        let u = self.u?;
         if clamp_rect_to_storage(PlaneId::U, u.storage_size, rect).ok()? != rect {
             return None;
         }
         u.ensure_rect(rect).ok()?;
-        let (head, tail) = self.samples.split_at_mut_checked(v.start)?;
+        let (head, tail) = self.samples.split_at_mut_checked(u.end())?;
         let (x, y, stride) = (rect.x() - u.rect.x(), rect.y() - u.rect.y(), u.rect.width());
         Some([
             contiguous_span(head.get_mut(u.start..u.end())?, stride, x, y, rect).ok()?,
-            contiguous_span(tail.get_mut(..v.len)?, stride, x, y, rect).ok()?,
+            contiguous_span(tail.get_mut(..u.len)?, stride, x, y, rect).ok()?,
         ])
     }
 
@@ -273,7 +279,7 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         for (region, target) in [
             (Some(self.y), Some(&mut workspace.y)),
             (self.u, workspace.u.as_mut()),
-            (self.v, workspace.v.as_mut()),
+            (self.v(), workspace.v.as_mut()),
         ] {
             if let (Some(region), Some(target)) = (region, target) {
                 publish_plane_into(region, &self.samples[region.start..region.end()], target)?;

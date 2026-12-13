@@ -303,10 +303,40 @@ fn packed_rectangles_publish_each_row_at_the_workspace_stride() {
         let mut owned =
             OwnedFrameRect::new(fi, crate::KernelSelection::default(), rect, 9).unwrap();
         let samples: Vec<_> = (0..width * 8).map(|i| (i % 1023 + 1) as u16).collect();
-        CurrentFrameSurface::OwnedRect(&mut owned)
+        let mut surface = CurrentFrameSurface::OwnedRect(&mut owned);
+        surface
             .write_rect_with(crate::test_backend(), PlaneId::Y, rect, &samples, width)
             .unwrap();
+        let chroma = rc(4, 2, width / 2, 4);
+        let planes = [(PlaneId::U, 31), (PlaneId::V, 83)];
+        for (plane, value) in planes {
+            assert!(
+                surface
+                    .rect_rows(plane, chroma)
+                    .unwrap()
+                    .flatten()
+                    .all(|&v| v == 9)
+            );
+            surface
+                .write_rect_with(
+                    crate::test_backend(),
+                    plane,
+                    chroma,
+                    &vec![value; width * 2],
+                    width / 2,
+                )
+                .unwrap();
+        }
         owned.publish_into(&mut ws).unwrap();
+        for (plane, value) in planes {
+            assert_eq!(ws.reconstructed_sample(plane, 4, 2).unwrap(), value);
+            assert_eq!(ws.reconstructed_sample(plane, 5, 3).unwrap(), value);
+            assert_eq!(
+                ws.reconstructed_sample(plane, 3 + width / 2, 5).unwrap(),
+                value
+            );
+            assert_eq!(ws.reconstructed_sample(plane, 4 + width / 2, 5).unwrap(), 0);
+        }
         for (row, expected) in samples.chunks_exact(width).enumerate() {
             for (col, &sample) in expected.iter().enumerate() {
                 assert_eq!(

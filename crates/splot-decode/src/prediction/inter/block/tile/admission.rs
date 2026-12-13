@@ -291,6 +291,7 @@ impl<T: ReconSample> TileRecon<T> {
         backend: splot_core::simd::SimdBackend,
         index: usize,
         worker: usize,
+        commit: &splot_parallel::Stage,
         parse_progress: &super::ParseProgress,
     ) -> Result<()> {
         let batch = self
@@ -311,6 +312,10 @@ impl<T: ReconSample> TileRecon<T> {
             let _quantizer_scopes = self.quantizer.install_frame();
             scratch.with_installed(|scratch| {
                 for row in &mut ready {
+                    // Commit waits for precompute to return these rows, then writes the suffix in place.
+                    if commit.next() == index {
+                        break;
+                    }
                     if row.row.slots.is_empty() {
                         continue;
                     }
@@ -505,9 +510,10 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         backend: splot_core::simd::SimdBackend,
         index: usize,
         worker: usize,
+        commit: &splot_parallel::Stage,
     ) -> Result<()> {
         self.recon
-            .precompute(backend, index, worker, &self.parse_progress)
+            .precompute(backend, index, worker, commit, &self.parse_progress)
     }
 
     pub(crate) fn batch_ready(&self, index: usize) -> bool {
