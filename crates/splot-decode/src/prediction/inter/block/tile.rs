@@ -1257,6 +1257,7 @@ fn precompute_recon_row<T: ReconSample>(
         return;
     };
     let mut surface = CurrentFrameSurface::OwnedRect(surface);
+    let temporal_capacity = ready.row.temporal.capacity();
     ready.surface_written = precompute_recon_row_on_surface(
         backend,
         &mut ready.row,
@@ -1277,6 +1278,11 @@ fn precompute_recon_row<T: ReconSample>(
         residual_use_ddt,
         bit_depth,
     );
+    if ready.row.temporal.capacity() != temporal_capacity
+        && let Some(lease) = &mut ready.lease
+    {
+        lease.account_growth(&ready.row);
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
