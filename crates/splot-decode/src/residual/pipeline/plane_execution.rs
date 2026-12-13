@@ -28,7 +28,8 @@ use crate::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_core::headers::sequence::ChromaFormatIdc;
 
 pub(crate) struct ParsedGeneralIntraResidual {
-    planes: Range<u32>,
+    start: u32,
+    count: u8,
     pair_chroma: bool,
 }
 
@@ -160,7 +161,9 @@ impl ResidualPlaneArena {
         };
         input.for_each_plane(block_ctx, &mut parse)?;
         Ok(ParsedGeneralIntraResidual {
-            planes: start..self.plane_count()?,
+            start,
+            count: u8::try_from(self.plane_count()? - start)
+                .map_err(|_| ResidualPlanError::InvalidGeometry)?,
             pair_chroma: segment_lossless == Some(false),
         })
     }
@@ -455,6 +458,11 @@ impl ResidualPlanePlan {
 }
 
 impl ParsedGeneralIntraResidual {
+    fn range(&self) -> Range<usize> {
+        let start = self.start as usize;
+        start..start + usize::from(self.count)
+    }
+
     #[cfg(feature = "block-evidence")]
     pub(crate) fn visit_transform_units(
         &self,
@@ -462,7 +470,7 @@ impl ParsedGeneralIntraResidual {
         mut visit: impl FnMut(DecodedTransformUnit<'_>),
     ) {
         let mut cctx_u = None;
-        for plane in &arena.planes[self.planes.start as usize..self.planes.end as usize] {
+        for plane in &arena.planes[self.range()] {
             let plane_id = plane.plane.plane_id;
             match &plane.kind {
                 ParsedResidualPlaneKind::Single { coeffs, .. } => {
@@ -515,34 +523,33 @@ impl ParsedGeneralIntraResidual {
             frame,
         } = arena;
         let frame = *frame;
-        let range = self.planes.start as usize..self.planes.end as usize;
-        let planes = planes.get(range).unwrap_or_default();
+        let planes = planes.get(self.range()).unwrap_or_default();
         let mut deferred = false;
         for after_luma in [false, true] {
-            let mut pending_u = None;
-            for plane in planes {
+            let mut pending = planes.iter().peekable();
+            while let Some(plane) = pending.next() {
                 if plane.plane.defer_reconstruction != after_luma {
                     deferred = true;
                     continue;
                 }
                 if (self.pair_chroma || after_luma) && plane.plane.plane_id != PlaneId::Y {
-                    if plane.plane.plane_id == PlaneId::U {
-                        pending_u = Some(plane);
-                        continue;
-                    }
-                    let u = pending_u.take().ok_or(
-                        GeneralIntraResidualError::InvalidReconstructionState {
+                    if plane.plane.plane_id != PlaneId::U {
+                        return Err(GeneralIntraResidualError::InvalidReconstructionState {
                             context: "CCTX pending U plane",
-                        },
-                    )?;
+                        });
+                    }
+                    let v = pending.next_if(|next| {
+                        next.plane.plane_id == PlaneId::V
+                            && next.plane.defer_reconstruction == after_luma
+                    });
                     reconstruct_chroma_pair(
                         backend,
                         frame,
                         scratch,
                         workspace,
                         block_decoded,
-                        u,
-                        Some(plane),
+                        plane,
+                        v,
                         coeffs_arena,
                         qindex,
                         intra_edge,
@@ -563,21 +570,6 @@ impl ParsedGeneralIntraResidual {
                         palette_maps,
                     )?;
                 }
-            }
-            if let Some(u) = pending_u {
-                reconstruct_chroma_pair(
-                    backend,
-                    frame,
-                    scratch,
-                    workspace,
-                    block_decoded,
-                    u,
-                    None,
-                    coeffs_arena,
-                    qindex,
-                    intra_edge,
-                    luma_context,
-                )?;
             }
             if !deferred {
                 break;
