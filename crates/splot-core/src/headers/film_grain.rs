@@ -133,133 +133,176 @@ pub fn parse_film_grain(reader: &mut BitReader<'_>) -> Result<FilmGrainObu> {
 pub(crate) fn parse_film_grain_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<FilmGrainObu> {
+    let mut models = Vec::new();
+    let (update_flags, chroma_idc) = read_updates(sr, &mut models)?;
+    let (sub_x, sub_y) = chroma_subsampling(chroma_idc);
+    Ok(FilmGrainObu {
+        update_flags,
+        chroma_idc,
+        sub_x,
+        sub_y,
+        monochrome: chroma_idc == CHROMA_FORMAT_400,
+        models,
+    })
+}
+
+/// Reads the complete OBU before the decoder publishes any slot.
+/// Only the returned prefix contains updates for this OBU.
+///
+/// # Errors
+/// Returns the same errors as [`parse_film_grain`]. On error, discard the contents of `storage`.
+#[doc(hidden)]
+pub fn parse_film_grain_updates<'a>(
+    reader: &mut BitReader<'_>,
+    storage: &'a mut Vec<FilmGrainSlotUpdate>,
+) -> Result<&'a mut [FilmGrainSlotUpdate]> {
+    let (flags, _) = SyntaxReader::with_noop(reader, |sr| read_updates(sr, storage))?;
+    Ok(&mut storage[..flags.count_ones() as usize])
+}
+
+fn read_updates<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    models: &mut Vec<FilmGrainSlotUpdate>,
+) -> Result<(u8, u32)> {
     sr.in_struct("film_grain_obu", Some("5.14"), |sr| {
-        let update_flags = sr.read_bits_u8("fgm_update_flags", 8)?;
+        let flags = sr.read_bits_u8("fgm_update_flags", 8)?;
         let chroma_idc = sr.read_uvlc("fgm_chroma_format_idc")?;
-        let monochrome = chroma_idc == CHROMA_FORMAT_400;
-        let (sub_x, sub_y) = chroma_subsampling(chroma_idc);
-        let mut models = Vec::with_capacity(update_flags.count_ones() as usize);
-        for slot in 0..MAX_FILM_GRAIN {
-            if update_flags & (1 << slot) == 0 {
-                continue;
-            }
-            let model =
-                sr.in_loop_item("slot", slot, |sr| parse_film_grain_model(sr, monochrome))?;
-            models.push(FilmGrainSlotUpdate {
-                slot: slot as u8,
-                model,
+        let count = flags.count_ones() as usize;
+        if models.len() < count {
+            models.resize_with(count, || FilmGrainSlotUpdate {
+                slot: 0,
+                model: FilmGrainModel::default(),
             });
         }
-        Ok(FilmGrainObu {
-            update_flags,
-            chroma_idc,
-            sub_x,
-            sub_y,
-            monochrome,
-            models,
-        })
+        let slots = (0..MAX_FILM_GRAIN).filter(|slot| flags & (1 << slot) != 0);
+        for (slot, update) in slots.zip(models) {
+            update.slot = slot as u8;
+            sr.in_loop_item("slot", slot, |sr| {
+                parse_film_grain_model(sr, chroma_idc == CHROMA_FORMAT_400, &mut update.model)
+            })?;
+        }
+        Ok((flags, chroma_idc))
     })
 }
 
 fn read_scaling_points<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
+    points: &mut Vec<FilmGrainScalingPoint>,
     count_name: &'static str,
     value_name: &'static str,
     scaling_name: &'static str,
-) -> Result<(u8, Vec<FilmGrainScalingPoint>)> {
+) -> Result<u8> {
+    points.clear();
     let num_points = sr.read_bits_u8(count_name, 4)?;
     if num_points == 0 {
-        return Ok((0, Vec::new()));
+        return Ok(0);
     }
     let bits_incr = sr.read_bits("point_value_increment_bits_minus_1", 3)? + 1;
     let bits_scal = sr.read_bits("point_scaling_bits_minus_5", 2)? + 5;
-    let mut points = Vec::with_capacity(num_points as usize);
+    points.reserve_exact(num_points as usize);
     let mut value = 0u32;
     for i in 0..num_points {
         let point = sr.in_loop_item("i", usize::from(i), |sr| {
             let increment = sr.read_bits(value_name, bits_incr)?;
-            value = if i == 0 { increment } else { value + increment };
+            value += increment;
             let scaling = sr.read_bits(scaling_name, bits_scal)?;
             Ok(FilmGrainScalingPoint { value, scaling })
         })?;
         points.push(point);
     }
-    Ok((num_points, points))
+    Ok(num_points)
 }
 
 fn read_ar_coeffs<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
+    coeffs: &mut Vec<i32>,
+    present: bool,
     coeff_name: &'static str,
     count: usize,
-) -> Result<Vec<i32>> {
+) -> Result<()> {
+    coeffs.clear();
+    if !present {
+        return Ok(());
+    }
     let bits_coef = sr.read_bits("bits_per_coeff_minus_5", 2)? + 5;
     let midpoint = 1i32 << (bits_coef - 1);
-    let mut coeffs = Vec::with_capacity(count);
+    coeffs.reserve_exact(count);
     for i in 0..count {
         let raw = sr.in_loop_item("i", i, |sr| sr.read_bits(coeff_name, bits_coef))? as i32;
         coeffs.push(raw - midpoint);
     }
-    Ok(coeffs)
+    Ok(())
 }
 
 fn parse_film_grain_model<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     monochrome: bool,
-) -> Result<FilmGrainModel> {
+    model: &mut FilmGrainModel,
+) -> Result<()> {
     sr.in_struct("film_grain_model", Some("5.18.10.2"), |sr| {
-        let chroma_scaling_from_luma =
+        model.chroma_scaling_from_luma =
             sr.read_flag_or(!monochrome, "chroma_scaling_from_luma", "monochrome", false)?;
-        let (num_y_points, point_y) = read_scaling_points(
+        model.num_y_points = read_scaling_points(
             sr,
+            &mut model.point_y,
             "num_y_points",
             "point_y_value_increment",
             "point_y_scaling",
         )?;
-        let (num_cb_points, point_cb, num_cr_points, point_cr) =
-            if monochrome || chroma_scaling_from_luma {
-                sr.inferred_u64s(
-                    "monochrome || chroma_scaling_from_luma",
-                    &[("num_cb_points", 0), ("num_cr_points", 0)],
-                );
-                (0, Vec::new(), 0, Vec::new())
-            } else {
-                let (num_cb, cb) = read_scaling_points(
-                    sr,
-                    "num_cb_points",
-                    "point_cb_value_increment",
-                    "point_cb_scaling",
-                )?;
-                let (num_cr, cr) = read_scaling_points(
-                    sr,
-                    "num_cr_points",
-                    "point_cr_value_increment",
-                    "point_cr_scaling",
-                )?;
-                (num_cb, cb, num_cr, cr)
-            };
-        let grain_scaling_minus_8 = sr.read_bits_u8("grain_scaling_minus_8", 2)?;
-        let ar_coeff_lag = sr.read_bits_u8("ar_coeff_lag", 2)?;
-        let num_pos_luma = 2 * (ar_coeff_lag as usize) * (ar_coeff_lag as usize + 1);
-        let mut num_pos_chroma = num_pos_luma;
-        let ar_coeffs_y = if num_y_points > 0 {
-            num_pos_chroma = num_pos_luma + 1;
-            read_ar_coeffs(sr, "ar_coeffs_y_plus_128", num_pos_luma)?
+        if monochrome || model.chroma_scaling_from_luma {
+            sr.inferred_u64s(
+                "monochrome || chroma_scaling_from_luma",
+                &[("num_cb_points", 0), ("num_cr_points", 0)],
+            );
+            model.point_cb.clear();
+            model.point_cr.clear();
+            model.num_cb_points = 0;
+            model.num_cr_points = 0;
         } else {
-            Vec::new()
-        };
-        let ar_coeffs_cb = if chroma_scaling_from_luma || num_cb_points > 0 {
-            read_ar_coeffs(sr, "ar_coeffs_cb_plus_128", num_pos_chroma)?
-        } else {
-            Vec::new()
-        };
-        let ar_coeffs_cr = if chroma_scaling_from_luma || num_cr_points > 0 {
-            read_ar_coeffs(sr, "ar_coeffs_cr_plus_128", num_pos_chroma)?
-        } else {
-            Vec::new()
-        };
-        let ar_coeff_shift_minus_6 = sr.read_bits_u8("ar_coeff_shift_minus_6", 2)?;
-        let grain_scale_shift = sr.read_bits_u8("grain_scale_shift", 2)?;
-        let (cb_mult, cb_luma_mult, cb_offset) = if num_cb_points > 0 {
+            model.num_cb_points = read_scaling_points(
+                sr,
+                &mut model.point_cb,
+                "num_cb_points",
+                "point_cb_value_increment",
+                "point_cb_scaling",
+            )?;
+            model.num_cr_points = read_scaling_points(
+                sr,
+                &mut model.point_cr,
+                "num_cr_points",
+                "point_cr_value_increment",
+                "point_cr_scaling",
+            )?;
+        }
+        model.grain_scaling_minus_8 = sr.read_bits_u8("grain_scaling_minus_8", 2)?;
+        model.ar_coeff_lag = sr.read_bits_u8("ar_coeff_lag", 2)?;
+        let lag = usize::from(model.ar_coeff_lag);
+        let luma = 2 * lag * (lag + 1);
+        let chroma = luma + usize::from(model.num_y_points > 0);
+        read_ar_coeffs(
+            sr,
+            &mut model.ar_coeffs_y,
+            model.num_y_points > 0,
+            "ar_coeffs_y_plus_128",
+            luma,
+        )?;
+        read_ar_coeffs(
+            sr,
+            &mut model.ar_coeffs_cb,
+            model.chroma_scaling_from_luma || model.num_cb_points > 0,
+            "ar_coeffs_cb_plus_128",
+            chroma,
+        )?;
+        read_ar_coeffs(
+            sr,
+            &mut model.ar_coeffs_cr,
+            model.chroma_scaling_from_luma || model.num_cr_points > 0,
+            "ar_coeffs_cr_plus_128",
+            chroma,
+        )?;
+        model.ar_coeff_shift_minus_6 = sr.read_bits_u8("ar_coeff_shift_minus_6", 2)?;
+        model.grain_scale_shift = sr.read_bits_u8("grain_scale_shift", 2)?;
+        (model.cb_mult, model.cb_luma_mult, model.cb_offset) = if model.num_cb_points > 0 {
             let mult = sr.read_bits_u8("cb_mult", 8)?;
             let luma_mult = sr.read_bits_u8("cb_luma_mult", 8)?;
             let offset = sr.read_bits("cb_offset", 9)? as u16;
@@ -271,7 +314,7 @@ fn parse_film_grain_model<O: SyntaxObserver>(
             );
             (None, None, None)
         };
-        let (cr_mult, cr_luma_mult, cr_offset) = if num_cr_points > 0 {
+        (model.cr_mult, model.cr_luma_mult, model.cr_offset) = if model.num_cr_points > 0 {
             let mult = sr.read_bits_u8("cr_mult", 8)?;
             let luma_mult = sr.read_bits_u8("cr_luma_mult", 8)?;
             let offset = sr.read_bits("cr_offset", 9)? as u16;
@@ -283,41 +326,16 @@ fn parse_film_grain_model<O: SyntaxObserver>(
             );
             (None, None, None)
         };
-        let overlap_flag = sr.read_flag("overlap_flag")?;
-        let clip_to_restricted_range = sr.read_flag("clip_to_restricted_range")?;
-        let mc_identity = sr.read_flag_or(
-            clip_to_restricted_range,
+        model.overlap_flag = sr.read_flag("overlap_flag")?;
+        model.clip_to_restricted_range = sr.read_flag("clip_to_restricted_range")?;
+        model.mc_identity = sr.read_flag_or(
+            model.clip_to_restricted_range,
             "mc_identity",
             "!clip_to_restricted_range",
             false,
         )?;
-        let film_grain_block_size = sr.read_flag("film_grain_block_size")?;
-        Ok(FilmGrainModel {
-            chroma_scaling_from_luma,
-            num_y_points,
-            point_y,
-            num_cb_points,
-            point_cb,
-            num_cr_points,
-            point_cr,
-            grain_scaling_minus_8,
-            ar_coeff_lag,
-            ar_coeffs_y,
-            ar_coeffs_cb,
-            ar_coeffs_cr,
-            ar_coeff_shift_minus_6,
-            grain_scale_shift,
-            cb_mult,
-            cb_luma_mult,
-            cb_offset,
-            cr_mult,
-            cr_luma_mult,
-            cr_offset,
-            overlap_flag,
-            clip_to_restricted_range,
-            mc_identity,
-            film_grain_block_size,
-        })
+        model.film_grain_block_size = sr.read_flag("film_grain_block_size")?;
+        Ok(())
     })
 }
 
@@ -372,6 +390,32 @@ mod tests {
         assert!(model.clip_to_restricted_range);
         assert!(model.mc_identity);
     }
+    #[test]
+    fn reused_model_clears_omitted_fields_after_a_short_read() {
+        let mut storage = vec![FilmGrainSlotUpdate {
+            slot: 1,
+            model: FilmGrainModel {
+                point_cb: vec![FilmGrainScalingPoint::new(1, 2)],
+                ar_coeffs_y: vec![1],
+                ar_coeffs_cb: vec![2],
+                ar_coeffs_cr: vec![3],
+                cb_mult: Some(5),
+                cr_offset: Some(7),
+                ..FilmGrainModel::default()
+            },
+        }];
+        let mut bits = Bits::default();
+        crate::test_bits::tbits! { bits; f(4, 8), uvlc(CHROMA_FORMAT_400), f(0, 4), f(0, 2), f(0, 2), f(0, 2), f(0, 2), raw("0000") }
+        let bytes = bits.into_bytes();
+        let mut truncated = BitReader::new(&bytes[..2], ByteOffset::new(0));
+        assert!(parse_film_grain_updates(&mut truncated, &mut storage).is_err());
+        let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
+        let updates = parse_film_grain_updates(&mut reader, &mut storage).unwrap();
+        assert_eq!(updates, parse(&bytes).unwrap().models);
+        assert_eq!(updates[0].model, FilmGrainModel::default());
+        assert_eq!(updates[0].slot, 2);
+    }
+
     #[test]
     fn film_grain_zero_update_flags_parses_with_no_models() {
         let mut bits = Bits::default();

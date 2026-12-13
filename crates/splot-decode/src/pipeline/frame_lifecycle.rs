@@ -3,18 +3,23 @@
 
 //! Frame parsing, retained state, and lifecycle handoffs.
 
+use std::sync::Arc;
+
 use super::{unsupported, unsupported_at, unsupported_feature_at};
 
 use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
 
-use splot_core::headers::film_grain::{FilmGrainModel, MAX_FILM_GRAIN, parse_film_grain};
+use splot_core::headers::film_grain::{
+    FilmGrainModel, FilmGrainSlotUpdate, MAX_FILM_GRAIN, parse_film_grain_updates,
+};
 use splot_core::headers::frame::{
     FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
     ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{
-    ChromaFormatIdc, CroppingWindow, ProfileIdc, SequenceHeader, parse_sequence_header,
+    ChromaFormatIdc, CroppingWindow, MAX_REF_FRAMES, ProfileIdc, SequenceHeader,
+    parse_sequence_header,
 };
 use splot_core::hls::MultiFrameHeaderRecord;
 use splot_core::ivf::IvfHeader;
@@ -52,7 +57,7 @@ pub(crate) enum PipelineDecodedFrame {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ActiveFilmGrain {
-    pub(crate) model: std::sync::Arc<FilmGrainModel>,
+    pub(crate) model: Arc<FilmGrainModel>,
     pub(crate) grain_seed: u16,
 }
 
@@ -77,7 +82,7 @@ pub struct PipelineFrame {
     pub(crate) output_effects: super::output_effects::FrameOutputEffects,
     pub(crate) frame_cdfs: inter::FrameCdfHandle,
     pub(crate) motion_field: inter::MotionFieldHandle,
-    pub(crate) ccso_header: Option<std::sync::Arc<FrameHeaderCore>>,
+    pub(crate) ccso_header: Option<Arc<FrameHeaderCore>>,
     pub(crate) ccso_grid: inter::CcsoGridHandle,
     pub(crate) segment_ids: inter::SegmentIdMapHandle,
     pub(crate) frame_rate: PipelineFrameRate,
@@ -170,22 +175,22 @@ fn mismatched_slot_storage(frame: &PipelineFrameSlot) -> DecodeError {
     }
 }
 
-#[derive(Clone)]
 struct FilmGrainSlot {
-    model: std::sync::Arc<FilmGrainModel>,
+    model: Arc<FilmGrainModel>,
     embedded_layer_id: EmbeddedLayerId,
     temporal_layer_id: TemporalLayerId,
 }
 
+#[derive(Default)]
 pub(super) struct FilmGrainSlots {
+    updates: Vec<FilmGrainSlotUpdate>,
+    retired: Vec<Arc<FilmGrainModel>>,
     models: [Option<FilmGrainSlot>; MAX_FILM_GRAIN],
 }
 
 impl FilmGrainSlots {
     pub(super) fn new() -> Self {
-        Self {
-            models: std::array::from_fn(|_| None),
-        }
+        Self::default()
     }
 
     #[cfg(test)]
@@ -235,7 +240,7 @@ impl FilmGrainSlots {
             });
         }
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-        let film_grain = parse_film_grain(&mut reader).map_err(|_| {
+        let updates = parse_film_grain_updates(&mut reader, &mut self.updates).map_err(|_| {
             unsupported_feature_at(
                 "film_grain_obu_parse",
                 envelope.offset,
@@ -243,21 +248,32 @@ impl FilmGrainSlots {
                 "5.14",
             )
         })?;
-        for update in film_grain.models {
-            let slot = usize::from(update.slot);
-            let Some(target) = self.models.get_mut(slot) else {
-                return Err(unsupported_feature_at(
-                    "film_grain_slot_out_of_range",
-                    envelope.offset,
-                    "film_grain_obu updated a model slot outside MAX_FILM_GRAIN",
-                    "5.14",
-                ));
-            };
-            *target = Some(FilmGrainSlot {
-                model: std::sync::Arc::new(update.model),
+        for update in updates {
+            let slot = self.models[usize::from(update.slot)].get_or_insert_with(|| FilmGrainSlot {
+                model: Arc::default(),
                 embedded_layer_id: envelope.header.embedded_layer_id,
                 temporal_layer_id: envelope.header.temporal_layer_id,
             });
+            slot.embedded_layer_id = envelope.header.embedded_layer_id;
+            slot.temporal_layer_id = envelope.header.temporal_layer_id;
+            if *slot.model == update.model {
+                continue;
+            }
+            // A reference or delayed output can still own the old model.
+            if Arc::strong_count(&slot.model) > 1
+                && let Some(spare) = self.retired.iter_mut().find(|m| Arc::strong_count(m) == 1)
+            {
+                core::mem::swap(spare, &mut slot.model);
+            }
+            if let Some(model) = Arc::get_mut(&mut slot.model) {
+                core::mem::swap(model, &mut update.model);
+            } else {
+                let next = Arc::new(core::mem::take(&mut update.model));
+                let old = core::mem::replace(&mut slot.model, next);
+                if self.retired.len() < MAX_REF_FRAMES {
+                    self.retired.push(old);
+                }
+            }
         }
         Ok(())
     }
@@ -907,6 +923,69 @@ mod film_grain_layer_tests {
     use splot_core::bitio::BitReader;
     use splot_core::headers::sequence::parse_sequence_header;
     use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
+    #[test]
+    fn changed_and_truncated_updates_keep_live_grain_snapshots() {
+        use splot_core::write::{BitWriter, write_film_grain};
+        const INPUT: &[u8] = include_bytes!(
+            "../../../../tests/conformance/vectors/valid/syn-filmgrain-intra-64x64.ivf"
+        );
+        let (sequence, core) = fixture_sequence_and_key_core(INPUT);
+        let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(INPUT) else {
+            panic!("fixture is IVF");
+        };
+        let obu = *parsed.frames[0]
+            .obus
+            .iter()
+            .find(|o| o.header.obu_type == ObuType::FilmGrain)
+            .unwrap();
+        let mut slots = FilmGrainSlots::new();
+        let snapshot = |slots: &FilmGrainSlots| {
+            slots
+                .active_for_core(obu, &core, &sequence, obu.offset)
+                .unwrap()
+                .unwrap()
+        };
+        slots.update_from_obu(obu, &sequence).unwrap();
+        let first = snapshot(&slots);
+        let original = (*first.model).clone();
+        let mut parsed =
+            splot_core::headers::parse_film_grain(&mut BitReader::new(obu.payload, obu.offset))
+                .unwrap();
+        for update in &mut parsed.models {
+            update.model.overlap_flag ^= true;
+        }
+        let mut writer = BitWriter::new();
+        write_film_grain(&mut writer, &parsed).unwrap();
+        let bytes = writer.into_bytes();
+        let changed = ObuEnvelope {
+            payload: &bytes,
+            ..obu
+        };
+        slots.update_from_obu(changed, &sequence).unwrap();
+        let second = snapshot(&slots);
+        assert_ne!(*second.model, original);
+        assert_eq!(*first.model, original);
+        let address = Arc::as_ptr(&first.model);
+        drop(first);
+        assert!(
+            slots
+                .update_from_obu(
+                    ObuEnvelope {
+                        payload: &bytes[..bytes.len() / 2],
+                        ..obu
+                    },
+                    &sequence
+                )
+                .is_err()
+        );
+        assert_eq!(snapshot(&slots), second);
+        slots.update_from_obu(obu, &sequence).unwrap();
+        let third = snapshot(&slots);
+        assert_eq!(*third.model, original);
+        assert_eq!(Arc::as_ptr(&third.model), address);
+        assert_ne!(*second.model, original);
+    }
+
     #[test]
     fn active_film_grain_slot_rejects_disallowed_temporal_layer_dependency() {
         const FGM_FIXTURE: &[u8] = include_bytes!(
