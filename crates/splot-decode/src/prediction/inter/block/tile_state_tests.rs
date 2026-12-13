@@ -198,8 +198,11 @@ fn invalid_loop_restoration_index_is_typed_and_fail_atomic() {
         active_source_blocks: vec![lr_source_block(Some(0), 1), lr_source_block(Some(1), 2)],
         unit_filters: vec![lr_unit_filter(1)],
     };
+    let source_blocks = tile.active_source_blocks.clone();
+    let unit_filters = tile.unit_filters.clone();
     let error = append_lr_records(&mut frame, &mut tile).unwrap_err();
-    assert_eq!(tile.active_source_blocks[0].unit_filter_index, Some(0));
+    assert_eq!(tile.active_source_blocks, source_blocks);
+    assert_eq!(tile.unit_filters, unit_filters);
     assert!(matches!(
         error,
         crate::DecodeError::HeaderState {
@@ -263,20 +266,42 @@ fn superblock_surfaces_follow_raster_order_and_clip_the_frame_edge()
     Ok(())
 }
 
-fn surface_scratch(
+fn surface_storage(surface: &mut splot_recon::OwnedFrameRect<u8>) -> *const u8 {
+    let rect = surface.luma_rect();
+    splot_recon::CurrentFrameSurface::OwnedRect(surface)
+        .rect_rows(PlaneId::Y, rect)
+        .unwrap()
+        .next()
+        .unwrap()
+        .as_ptr()
+}
+
+fn check_shared_surfaces(
     info: splot_recon::DecodedFrameInfo,
+    spare_rects: &[splot_recon::PlaneRect],
     rects: &[splot_recon::PlaneRect],
-) -> splot_recon::Result<InterReconScratchPool<u8>> {
-    let surfaces = rects
-        .iter()
-        .copied()
-        .map(|rect| {
-            splot_recon::OwnedFrameRect::new(info, splot_recon::KernelSelection::default(), rect, 0)
-        })
-        .collect::<splot_recon::Result<Vec<_>>>()?;
+) -> splot_recon::Result<()> {
+    let kernels = splot_recon::KernelSelection::default();
     let spares = InterReconScratchPool::new(1);
-    *spares.shared.lock() = surfaces;
-    Ok(spares)
+    let mut storage = Vec::new();
+    for &rect in spare_rects {
+        let mut surface = splot_recon::OwnedFrameRect::new(info, kernels, rect, 0)?;
+        storage.push(surface_storage(&mut surface));
+        spares.shared.lock().push(surface);
+    }
+    for &rect in rects {
+        let mut surface = spares.take_surface(0, info, kernels, rect)?;
+        assert_eq!(surface.luma_rect(), rect);
+        let address = surface_storage(&mut surface);
+        let index = storage
+            .iter()
+            .position(|&ptr| ptr == address)
+            .expect("reused surface");
+        storage.swap_remove(index);
+    }
+    assert!(storage.is_empty());
+    assert_eq!(spares.free_len(), 0);
+    Ok(())
 }
 
 #[test]
@@ -288,14 +313,7 @@ fn workers_reuse_all_shared_surfaces_in_raster_order()
         splot_recon::PlaneRect::new(0, 0, 128, 16)?,
         splot_recon::PlaneRect::new(128, 0, 128, 16)?,
     ];
-    let scratch = surface_scratch(info, &rects)?;
-
-    for rect in rects {
-        let surface =
-            scratch.take_surface(0, info, splot_recon::KernelSelection::default(), rect)?;
-        assert_eq!(surface.luma_rect(), rect);
-    }
-    assert_eq!(scratch.free_len(), 0);
+    check_shared_surfaces(info, &rects, &rects)?;
     Ok(())
 }
 
@@ -311,14 +329,16 @@ fn a_returned_surface_is_retargeted_rather_than_reallocated()
 
     let source = InterReconScratchPool::<u8>::new(1);
     let kernels = splot_recon::KernelSelection::default();
-    let first = source.take_surface(0, info, kernels, equal_sized[0])?;
+    let mut first = source.take_surface(0, info, kernels, equal_sized[0])?;
     assert_eq!(first.luma_rect(), equal_sized[0]);
+    let storage = surface_storage(&mut first);
     source.give_surface(first, 0);
     assert_eq!(source.free_len(), 1);
 
-    let second = source.take_surface(0, info, kernels, equal_sized[1])?;
+    let mut second = source.take_surface(0, info, kernels, equal_sized[1])?;
 
     assert_eq!(second.luma_rect(), equal_sized[1]);
+    assert_eq!(surface_storage(&mut second), storage);
     assert_eq!(
         source.free_len(),
         0,
@@ -340,18 +360,7 @@ fn a_stale_recycled_surface_layout_is_laid_out_over()
         splot_recon::PlaneRect::new(0, 16, 128, 16)?,
         splot_recon::PlaneRect::new(128, 16, 128, 16)?,
     ];
-    let source = surface_scratch(info, &stale_rects)?;
-    for rect in rects {
-        let surface =
-            source.take_surface(0, info, splot_recon::KernelSelection::default(), rect)?;
-        assert_eq!(surface.luma_rect(), rect);
-    }
-
-    assert_eq!(
-        source.free_len(),
-        0,
-        "every stale surface must be reshaped into the new layout, not replaced"
-    );
+    check_shared_surfaces(info, &stale_rects, &rects)?;
     Ok(())
 }
 
