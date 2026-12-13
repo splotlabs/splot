@@ -344,23 +344,18 @@ impl ReferenceHeaderState {
         if self.saved_gm.is_none() && is_identity {
             return;
         }
-        let mut table = self
-            .saved_gm
-            .as_deref()
-            .copied()
-            .unwrap_or([(IDENTITY_GLOBAL_MOTION.1, IDENTITY_GLOBAL_MOTION.2); MAX_REF_FRAMES]);
         let bound = self.active_len();
-        let mut first = true;
-        for (i, entry) in table[..bound].iter_mut().enumerate() {
-            if (refresh_frame_flags >> i) & 1 != 1 {
-                continue;
-            }
-            if !is_key_or_switch || first {
+        let table = self.saved_gm.get_or_insert_with(|| {
+            Arc::new([(IDENTITY_GLOBAL_MOTION.1, IDENTITY_GLOBAL_MOTION.2); MAX_REF_FRAMES])
+        });
+        for (i, entry) in Arc::make_mut(table)[..bound].iter_mut().enumerate() {
+            if (refresh_frame_flags >> i) & 1 != 0 {
                 *entry = (order_hints, gm_params);
+                if is_key_or_switch {
+                    break;
+                }
             }
-            first = false;
         }
-        self.saved_gm = Some(Arc::new(table));
     }
 
     /// Applies § 5.18.2 CLK reset: invalidates `0..num_ref_frames`, clears upper slots, and resets counters.
