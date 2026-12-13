@@ -224,6 +224,7 @@ impl<W: FrameWork + Clone> Core<W> {
         Arc::new(FrameTracker::default())
     }
 
+    /// The last reader must wake the driver even if concurrent readers all saw a shared list.
     fn drop_list(&self, list: Option<LiveList<W>>) {
         let Some(mut old) = list else { return };
         if let Some(vec) = Arc::get_mut(&mut old) {
@@ -233,7 +234,6 @@ impl<W: FrameWork + Clone> Core<W> {
                 table.spare = Some(old);
             }
         } else if Arc::into_inner(old).is_none() {
-            // Concurrent releases can all see a shared list. Only the last wakes the driver.
             return;
         }
         self.driver.wake();
@@ -337,7 +337,6 @@ impl<W: FrameWork + Clone> Core<W> {
             }
             for entry in table.live.iter() {
                 if Self::entry_retirable(entry) {
-                    // take_tracker checks for exclusive access after workers release old lists.
                     if table.spares.len() < MAX_SPARE_TRACKERS {
                         table.spares.push(Arc::clone(&entry.tracker));
                     }
