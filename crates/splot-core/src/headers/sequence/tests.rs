@@ -681,6 +681,25 @@ fn sequence_header_composite_parses_tile_params() {
 }
 
 #[test]
+fn repeated_sequence_reuses_only_matching_tile_starts() {
+    let mut bits = Bits::default();
+    push_still_picture_header_until_tile(&mut bits, 0, false);
+    bits.raw("1010");
+    let data = bits.into_bytes();
+    let reader = || BitReader::new(&data, ByteOffset::new(0));
+    let mut first = parse_sequence_header(&mut reader()).unwrap();
+    first.tile.as_mut().unwrap().seq_sb_row_starts = std::sync::Arc::from([0, 1]);
+    let second = parse_sequence_header_reusing(&mut reader(), Some(&first)).unwrap();
+    let (a, b) = (first.tile.unwrap(), second.tile.unwrap());
+    assert!(std::sync::Arc::ptr_eq(
+        &a.seq_sb_col_starts,
+        &b.seq_sb_col_starts
+    ));
+    assert_eq!(&*a.seq_sb_row_starts, &[0, 1]);
+    assert_eq!(&*b.seq_sb_row_starts, &[0]);
+}
+
+#[test]
 fn sequence_tile_config_records_non_uniform_start_arrays() {
     let input = TileParamsInput {
         frame_width: 128,

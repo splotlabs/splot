@@ -19,7 +19,7 @@ use splot_core::headers::frame::{
 };
 use splot_core::headers::sequence::{
     ChromaFormatIdc, CroppingWindow, MAX_REF_FRAMES, ProfileIdc, SequenceHeader,
-    parse_sequence_header,
+    parse_sequence_header_reusing,
 };
 use splot_core::hls::MultiFrameHeaderRecord;
 use splot_core::ivf::IvfHeader;
@@ -365,13 +365,22 @@ fn film_grain_config_for_core(core: &FrameHeaderCore) -> Option<FilmGrainConfig>
 }
 
 pub(crate) fn parse_sequence(envelope: ObuEnvelope<'_>) -> Result<SequenceHeader> {
+    parse_sequence_reusing(envelope, None)
+}
+
+pub(super) fn parse_sequence_reusing(
+    envelope: ObuEnvelope<'_>,
+    previous: Option<&SequenceHeader>,
+) -> Result<SequenceHeader> {
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-    parse_sequence_header(&mut reader).map_err(|error| DecodeError::MalformedSource {
-        issue: DecodeSourceIssue::sequence_header_parse(
-            envelope.offset,
-            "5.4.1",
-            error.to_string(),
-        ),
+    parse_sequence_header_reusing(&mut reader, previous).map_err(|error| {
+        DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::sequence_header_parse(
+                envelope.offset,
+                "5.4.1",
+                error.to_string(),
+            ),
+        }
     })
 }
 

@@ -1823,7 +1823,10 @@ fn decode_unit<'a>(
                 let (key_sequence, key_sequence_offset, sequence_location) = if let Some(envelope) =
                     key_sequence_envelope
                 {
-                    let parsed = parse_sequence(envelope)?;
+                    let previous = xlayers
+                        .available_sequence(candidate_xlayer)
+                        .map(|(sequence, _)| sequence);
+                    let parsed = frame_lifecycle::parse_sequence_reusing(envelope, previous)?;
                     validate_sequence(&parsed, envelope.offset)?;
                     (parsed, envelope.offset, location(envelope.offset))
                 } else if let Some((sequence, location)) =

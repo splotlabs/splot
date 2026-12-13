@@ -830,11 +830,24 @@ impl SequenceHeader {
 /// # Errors
 /// Returns typed [`Error`] values for EOF, malformed descriptors, or local § 6.4 conformance violations.
 pub fn parse_sequence_header(reader: &mut BitReader<'_>) -> Result<SequenceHeader> {
-    SyntaxReader::with_noop(reader, |sr| parse_sequence_header_with_reader(sr))
+    parse_sequence_header_reusing(reader, None)
+}
+
+/// Parses a sequence header and shares identical tile starts with the previous header.
+///
+/// # Errors
+/// Returns the same errors as [`parse_sequence_header`].
+#[doc(hidden)]
+pub fn parse_sequence_header_reusing(
+    reader: &mut BitReader<'_>,
+    previous: Option<&SequenceHeader>,
+) -> Result<SequenceHeader> {
+    SyntaxReader::with_noop(reader, |sr| parse_sequence_header_with_reader(sr, previous))
 }
 
 pub(crate) fn parse_sequence_header_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
+    previous: Option<&SequenceHeader>,
 ) -> Result<SequenceHeader> {
     sr.in_struct("sequence_header_obu", Some("5.4.1"), |sr| {
         let general = parse_sequence_header_general_with_reader(sr)?;
@@ -871,7 +884,11 @@ pub(crate) fn parse_sequence_header_with_reader<O: SyntaxObserver>(
             seq_tier: general.seq_tier,
             seq_level_idx: general.seq_level_idx,
         };
-        let tile = child_configs::parse_sequence_tile_config_with_reader(sr, tile_params_input)?;
+        let tile = child_configs::parse_sequence_tile_config_with_reader(
+            sr,
+            tile_params_input,
+            previous.and_then(|seq| seq.tile.as_ref()),
+        )?;
         let unimplemented_at = tile.unimplemented_at();
         let film_grain_params_present = if unimplemented_at.is_none() {
             Some(sr.read_flag("film_grain_params_present")?)

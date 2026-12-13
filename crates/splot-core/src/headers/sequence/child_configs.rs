@@ -918,13 +918,14 @@ pub fn parse_sequence_tile_config(
     tile_params_input: TileParamsInput,
 ) -> Result<SequenceTileConfig> {
     SyntaxReader::with_noop(reader, |sr| {
-        parse_sequence_tile_config_with_reader(sr, tile_params_input)
+        parse_sequence_tile_config_with_reader(sr, tile_params_input, None)
     })
 }
 
 pub(crate) fn parse_sequence_tile_config_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     tile_params_input: TileParamsInput,
+    previous: Option<&SequenceTileConfig>,
 ) -> Result<SequenceTileConfig> {
     sr.in_struct("sequence_tile_config", Some("5.4.2"), |sr| {
         let seq_tile_info_present_flag = sr.read_flag("seq_tile_info_present_flag")?;
@@ -947,12 +948,18 @@ pub(crate) fn parse_sequence_tile_config_with_reader<O: SyntaxObserver>(
                 ),
                 Err(error) => return Err(error),
             };
+        let starts = |values: &[u32], prior: Option<&std::sync::Arc<[u32]>>| {
+            prior
+                .filter(|old| old.as_ref() == values)
+                .cloned()
+                .unwrap_or_else(|| std::sync::Arc::from(values))
+        };
         Ok(SequenceTileConfig {
             seq_tile_info_present_flag: true,
             allow_tile_info_change: Some(allow_tile_info_change),
             params,
-            seq_sb_col_starts: std::sync::Arc::from(&*seq_sb_col_starts),
-            seq_sb_row_starts: std::sync::Arc::from(&*seq_sb_row_starts),
+            seq_sb_col_starts: starts(&seq_sb_col_starts, previous.map(|p| &p.seq_sb_col_starts)),
+            seq_sb_row_starts: starts(&seq_sb_row_starts, previous.map(|p| &p.seq_sb_row_starts)),
         })
     })
 }
