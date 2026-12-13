@@ -18,7 +18,8 @@ use crate::bitstream::tile_payload::{
     DecodeTilePayloadPlan, DecodeTileWorkUnit, FrameQuantizerSnapshot,
 };
 use crate::filters::wienerns_lr::FrameFilterRecords;
-use parking_lot::{Mutex, RwLock};
+use block::TileJobSlot;
+use parking_lot::RwLock;
 
 pub(super) struct InterWalkPrologue<'payload> {
     pub(super) tile_plan: DecodeTilePayloadPlan<'payload>,
@@ -588,18 +589,21 @@ impl PendingInterWalk {
     }
 
     pub(crate) fn into_tile_jobs(mut self) -> Result<TileParseJobs> {
-        let mut tiles = Vec::new();
+        let mut tiles = self.parse_progress.jobs.lock();
         tiles
             .try_reserve_exact(self.work_units.len())
             .map_err(|_| inter_allocation!("inter tile parse rows"))?;
         let (sb_h4, mi_cols) = (self.sb_h4, self.mi_cols);
         tiles.extend(self.work_units.drain(..).map(|tile| {
             let chunk_units = tile_chunk_units(tile.mi_col_range(), mi_cols, sb_h4);
-            Mutex::new(Some(TileJobSlot::Unstarted(tile, chunk_units)))
+            Some(TileJobSlot::Unstarted(tile, chunk_units))
         }));
+        let count = tiles.len();
+        drop(tiles);
         Ok(TileParseJobs {
-            tiles,
+            count,
             rest: RwLock::new(Some(TileWalkRest {
+                completed: 0,
                 unit: self.unit,
                 parser: self.parser,
                 work_units: self.work_units,
@@ -628,16 +632,6 @@ pub(crate) fn tile_chunk_units(
     core::num::NonZeroUsize::new(sb_cols).unwrap_or(core::num::NonZeroUsize::MIN)
 }
 
-enum TileJobSlot {
-    Unstarted(DecodeTileWorkUnit, core::num::NonZeroUsize),
-    Paused(
-        DecodeTileWorkUnit,
-        core::num::NonZeroUsize,
-        block::PausedTile,
-    ),
-    Done(DecodeTileWorkUnit),
-}
-
 /// Outcome of one scheduled tile parse step.
 #[expect(clippy::large_enum_variant)]
 pub enum TileParseOutcome {
@@ -648,7 +642,7 @@ pub enum TileParseOutcome {
 
 /// A multi-tile frame's § 8.2 pass as one scheduler row per tile.
 pub struct TileParseJobs {
-    tiles: Vec<Mutex<Option<TileJobSlot>>>,
+    count: usize,
     rest: RwLock<Option<TileWalkRest>>,
     core: Arc<FrameHeaderCore>,
     sequence: Arc<SequenceHeader>,
@@ -658,6 +652,7 @@ pub struct TileParseJobs {
 }
 
 struct TileWalkRest {
+    completed: usize,
     unit: UnitBytes,
     parser: InterFrameParser,
     work_units: Vec<DecodeTileWorkUnit>,
@@ -668,21 +663,20 @@ struct TileWalkRest {
 
 impl TileParseJobs {
     pub(crate) fn len(&self) -> usize {
-        self.tiles.len()
+        self.count
     }
 
     #[cfg(test)]
     pub(crate) fn initial_chunk_units(&self, index: usize) -> Option<usize> {
-        match self.tiles.get(index)?.lock().as_ref()? {
+        match self.parse_progress.jobs.lock().get(index)?.as_ref()? {
             TileJobSlot::Unstarted(_, chunk_units) => Some(chunk_units.get()),
-            TileJobSlot::Paused(..) | TileJobSlot::Done(_) => None,
+            TileJobSlot::Paused(..) | TileJobSlot::Done(..) | TileJobSlot::Segments(_) => None,
         }
     }
 
     pub(crate) fn fail(&self) {
-        self.rest.write().take();
-        for slot in &self.tiles {
-            slot.lock().take();
+        if self.rest.write().take().is_some() {
+            self.parse_progress.jobs.lock().clear();
         }
     }
 
@@ -693,8 +687,13 @@ impl TileParseJobs {
     ) -> Result<TileParseOutcome> {
         let invalid = block::invalid_inter_tile_scheduling_state;
         let _quantizer_scopes = self.quantizer.install_frame();
-        let slot = self.tiles.get(index).ok_or_else(invalid)?;
-        let taken = slot.lock().take().ok_or_else(invalid)?;
+        let taken = self
+            .parse_progress
+            .jobs
+            .lock()
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or_else(invalid)?;
         let (tile, chunk_units, step) = match taken {
             TileJobSlot::Unstarted(mut tile, chunk_units) => {
                 let span = tile.tile_byte_span();
@@ -718,7 +717,7 @@ impl TileParseJobs {
                         &self.core,
                         self.previous_segment_ids.as_ref(),
                         &self.parse_progress,
-                        (index, self.tiles.len()),
+                        (index, self.count),
                         chunk_units,
                         continue_parsing,
                     )
@@ -751,7 +750,7 @@ impl TileParseJobs {
                 drop(unit);
                 (tile, chunk_units, step)
             }
-            TileJobSlot::Done(_) => return Err(invalid()),
+            TileJobSlot::Done(..) | TileJobSlot::Segments(_) => return Err(invalid()),
         };
         match step? {
             block::TileParseStep::Paused(paused) => {
@@ -759,7 +758,12 @@ impl TileParseJobs {
                 if guard.is_none() {
                     return Err(invalid());
                 }
-                *slot.lock() = Some(TileJobSlot::Paused(tile, chunk_units, paused));
+                *self
+                    .parse_progress
+                    .jobs
+                    .lock()
+                    .get_mut(index)
+                    .ok_or_else(invalid)? = Some(TileJobSlot::Paused(tile, chunk_units, paused));
                 Ok(TileParseOutcome::Paused)
             }
             block::TileParseStep::Finished(parsed) => {
@@ -767,26 +771,25 @@ impl TileParseJobs {
                 let Some(rest_inner) = rest.as_mut() else {
                     return Err(invalid());
                 };
-                *slot.lock() = Some(TileJobSlot::Done(tile));
-                if !rest_inner.parser.keep_tile(index, parsed)? {
+                *self
+                    .parse_progress
+                    .jobs
+                    .lock()
+                    .get_mut(index)
+                    .ok_or_else(invalid)? = Some(TileJobSlot::Done(tile, parsed));
+                rest_inner.completed += 1;
+                if rest_inner.completed < self.count {
                     return Ok(TileParseOutcome::TileDone);
                 }
                 let TileWalkRest {
-                    unit: _,
-                    mut parser,
+                    parser,
                     mut work_units,
-                    mut records,
+                    records,
                     products,
                     mut payload_scratch,
+                    ..
                 } = rest.take().ok_or_else(invalid)?;
                 drop(rest);
-                for slot in &self.tiles {
-                    match slot.lock().take() {
-                        Some(TileJobSlot::Done(tile)) => work_units.push(tile),
-                        _ => return Err(invalid()),
-                    }
-                }
-                parser.merge_tiles(&work_units, &self.parse_progress, &mut records)?;
                 let parse = parser.finish(
                     &mut work_units,
                     records,

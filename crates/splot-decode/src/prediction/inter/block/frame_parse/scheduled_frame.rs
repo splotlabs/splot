@@ -376,6 +376,7 @@ mod tests {
             crate::prediction::inter::frame_walk::tile_chunk_units(32..64, 48, 32).get(),
             1
         );
+        let slots = progress_cont.jobs.lock().as_ptr();
         let mut deferred_cont = None;
         for tile in 0..jobs_cont.len() {
             if let TileParseOutcome::FrameDone(done) = jobs_cont.parse_tile(tile, || true)? {
@@ -386,11 +387,13 @@ mod tests {
             .ok_or("missing cont frame")?
             .publish_products()?;
 
+        assert!(progress_cont.jobs.lock().is_empty());
+        assert_eq!(progress_cont.jobs.lock().as_ptr(), slots);
         let buffers_step = DecodeBuffers::new();
         let (progress_step, jobs_step) = start_jobs(&buffers_step, unit)?;
         let mut paused = 0usize;
         let mut deferred_step = None;
-        for tile in 0..jobs_step.len() {
+        for tile in (0..jobs_step.len()).rev() {
             loop {
                 match jobs_step.parse_tile(tile, || false)? {
                     TileParseOutcome::Paused => paused += 1,

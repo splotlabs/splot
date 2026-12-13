@@ -46,7 +46,6 @@ impl CcsoState {
             .ok_or_else(selectable_state_error)?;
         let window = self.window.tile(&mi_rows, &mi_cols, unit_mi);
         let len = window.len().ok_or_else(selectable_state_error)?;
-        let mut out = [Vec::new(), Vec::new(), Vec::new()];
         for (i, plane) in [
             splot_recon::PlaneId::Y,
             splot_recon::PlaneId::U,
@@ -55,7 +54,7 @@ impl CcsoState {
         .into_iter()
         .enumerate()
         {
-            let mut b = core::mem::take(&mut spare_blocks[i]);
+            let b = &mut spare_blocks[i];
             b.clear();
             b.try_reserve_exact(len)
                 .map_err(|_| ccso_allocation_error(plane))?;
@@ -67,14 +66,13 @@ impl CcsoState {
                     .ok_or_else(selectable_state_error)?;
                 b.extend_from_slice(slice);
             }
-            out[i] = b;
         }
         Ok(Self {
             active: self.active,
             shift: self.shift,
             plane_enabled: self.plane_enabled,
             sb_reuse: self.sb_reuse,
-            blocks: out,
+            blocks: spare_blocks,
             window,
             reuse_offset: self.reuse_offset,
         })
