@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(cont.ordinal, step.ordinal);
         assert_eq!(cont.tile, step.tile);
         assert_eq!(cont.full_sb_row, step.full_sb_row);
-        assert_eq!(cont.last_intrabc_sb, step.last_intrabc_sb);
+        assert_eq!(cont.intrabc_end, step.intrabc_end);
         assert_eq!(cont.superblocks.len(), step.superblocks.len());
         for (c_sb, s_sb) in cont.superblocks.iter().zip(&step.superblocks) {
             assert_eq!(c_sb.origin, s_sb.origin);

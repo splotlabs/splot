@@ -613,8 +613,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         });
         recon_row.tile = self.tile;
         recon_row.full_sb_row = span == WalkSpan::Row;
-        recon_row.last_intrabc_sb = None;
-        recon_row.precomputed = false;
+        recon_row.intrabc_end = 0;
         recon_row.failure = ReconRowFailure::None;
         self.parser_ordinal = self.parser_ordinal.saturating_add(1);
         recon_row.residual_planes.frame = self.frame;
@@ -680,10 +679,10 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                         )
                 })
             {
-                if block_context.sink.sb_has_intrabc {
-                    row.last_intrabc_sb = Some(row.superblocks.len());
-                }
                 row.superblocks.push(superblock);
+                if block_context.sink.sb_has_intrabc {
+                    row.intrabc_end = row.superblocks.len();
+                }
             }
             if let Some(modes) = &context.params.bru_modes {
                 modes.set(origin[0], origin[1], walk.bru_mode());
@@ -777,13 +776,19 @@ impl TileResolveState {
         if row.superblocks.is_empty() {
             return Ok(());
         }
-        let ibc_local = if row.local_ibc_sb_end() > 0 {
+        let local_ibc_end = if row.full_sb_row {
+            row.intrabc_end
+        } else {
+            row.superblocks.len()
+        };
+        let ibc_local = if local_ibc_end > 0 {
             self.ibc_local.ensure_active()?
         } else {
             None
         };
         resolve_parsed_leaves(
             row,
+            local_ibc_end,
             &mut MvResolutionState {
                 #[cfg(feature = "block-evidence")]
                 evidence: context
@@ -933,8 +938,7 @@ pub(crate) struct ReconRow {
     pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
     pub(super) filter_records: TileFilterRecords,
     pub(super) full_sb_row: bool,
-    pub(super) last_intrabc_sb: Option<usize>,
-    pub(super) precomputed: bool,
+    pub(super) intrabc_end: usize,
     failure: ReconRowFailure,
 }
 
@@ -943,15 +947,6 @@ impl ReconRow {
     pub(crate) fn with_owner(mut self, owner: std::sync::Weak<DecodeBuffers>) -> Self {
         self.owner = owner;
         self
-    }
-
-    #[inline]
-    pub(super) fn local_ibc_sb_end(&self) -> usize {
-        if self.full_sb_row {
-            self.last_intrabc_sb.map_or(0, |last| last + 1)
-        } else {
-            self.superblocks.len()
-        }
     }
 
     pub(super) fn replay_flags(
@@ -1185,7 +1180,7 @@ fn precompute_recon_row<T: ReconSample>(
         current_order_hint,
         ..
     } = *context.params;
-    'superblocks: for superblock in &row.superblocks {
+    'superblocks: for superblock in &mut row.superblocks {
         let entry_start = superblock.entries.start;
         let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else {
             break;
@@ -1247,7 +1242,14 @@ fn precompute_recon_row<T: ReconSample>(
                 )
             } else {
                 skipped_any = true;
-                scratch.derive_motion_logged(backend, command, surface, &mut row.temporal, &shared)
+                scratch.predict(
+                    backend,
+                    command,
+                    surface,
+                    None,
+                    Some(&mut row.temporal),
+                    &shared,
+                )
             };
             if let Err(error) = result {
                 row.temporal.truncate(start);
@@ -1255,8 +1257,10 @@ fn precompute_recon_row<T: ReconSample>(
                 break 'superblocks;
             }
         }
+        if !skipped_any {
+            superblock.entries.end = entry_start;
+        }
     }
-    row.precomputed = true;
 }
 
 pub(in crate::prediction::inter) struct ParsedTile {
@@ -1927,14 +1931,12 @@ pub(super) fn decode_tiles<T: ReconSample>(
                     &row.residual_blocks,
                     context.sequence.general.chroma_format_idc,
                 )?;
-                if row.ordinal != parsed {
-                    return Err(invalid_inter_tile_scheduling_state());
-                }
                 pixel_commit::replay_recon_row::<T, true>(
                     backend,
                     row,
                     &mut parsed,
                     &mut decoded_any,
+                    true,
                     scratch,
                     Some(&mut workspace),
                     &mut block_decoded,
