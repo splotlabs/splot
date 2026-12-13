@@ -551,7 +551,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             context.sequence,
             context.core,
             context.params.limits,
-            core::mem::take(&mut parse.traversal),
+            parse.traversal.unwrap_or_default(),
         )
         .map_err(|error| {
             map_inter_multiblock_error(
@@ -705,7 +705,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                 coeff_ctx: self.coeff_ctx,
                 luma_tx_types: self.luma_tx_types,
                 intrabc_state: self.intrabc_state,
-                traversal: crate::bitstream::tile_payload::TileTraversalStorage::default(),
+                traversal: None,
                 spent_filters: None,
             },
         )
@@ -1181,21 +1181,12 @@ impl<T: ReconSample> Default for InterReconScratchPool<T> {
 type TileFilters = (CdefState, GdfState, CcsoState);
 
 #[derive(Default)]
-pub(crate) struct TileParsePool {
-    states: Vec<TileParseState>,
-    finished: Vec<(
-        crate::bitstream::tile_payload::TileTraversalStorage,
-        Option<TileFilters>,
-    )>,
-}
-
-#[derive(Default)]
-pub(super) struct TileParseState {
+pub(crate) struct TileParseState {
     intrabc_state: TileIntrabcPreludeState,
     luma_tx_types: InterLumaTxTypeMap,
     mv_grid: NeighbourMvGrid,
     coeff_ctx: TileCoeffContextState,
-    traversal: crate::bitstream::tile_payload::TileTraversalStorage,
+    traversal: Option<crate::bitstream::tile_payload::TileTraversalStorage>,
     pub(super) spent_filters: Option<TileFilters>,
 }
 
@@ -1448,9 +1439,7 @@ impl ParsedTile {
             &mut output.traversal.active_source_blocks,
             &mut output.traversal.unit_filters,
         )?;
-        if let Some(mut pool) = parse_progress.parse_states() {
-            pool.finished.push((self.output.traversal, None));
-        }
+        parse_progress.recycle_traversal(self.output.traversal, None);
         let TileParserOutput {
             cdef_state,
             gdf_state,
@@ -1489,10 +1478,7 @@ impl ParsedTile {
             segment_id_state,
             traversal,
         } = output;
-        if let Some(mut pool) = parse_progress.parse_states() {
-            pool.finished
-                .push((traversal, Some((cdef_state, gdf_state, ccso_state))));
-        }
+        parse_progress.recycle_traversal(traversal, Some((cdef_state, gdf_state, ccso_state)));
         Ok((self.unit_count, segment_id_state))
     }
 }
@@ -1772,18 +1758,28 @@ impl ParseProgress {
     }
 
     pub(super) fn take_parse_state(&self) -> TileParseState {
-        let Some(mut pool) = self.parse_states() else {
-            return TileParseState::default();
-        };
-        let mut state = pool.states.pop().unwrap_or_default();
-        if let Some((traversal, filters)) = pool.finished.pop() {
-            state.traversal = traversal;
-            state.spent_filters = filters;
-        }
-        state
+        self.parse_states()
+            .and_then(|mut states| states.pop())
+            .unwrap_or_default()
     }
 
-    fn parse_states(&self) -> Option<parking_lot::MutexGuard<'_, TileParsePool>> {
+    fn recycle_traversal(
+        &self,
+        traversal: crate::bitstream::tile_payload::TileTraversalStorage,
+        filters: Option<TileFilters>,
+    ) {
+        if let Some(mut states) = self.parse_states()
+            && let Some(spare) = states
+                .iter_mut()
+                .rev()
+                .find(|state| state.traversal.is_none())
+        {
+            spare.traversal = Some(traversal);
+            spare.spent_filters = filters;
+        }
+    }
+
+    fn parse_states(&self) -> Option<parking_lot::MutexGuard<'_, Vec<TileParseState>>> {
         self.buffers
             .as_deref()
             .map(|shared| shared.parse_states.lock())
@@ -1930,8 +1926,8 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             .ok_or_else(invalid_inter_tile_scheduling_state)?;
         let unit_count = self.parser_ordinal;
         let (output, state) = self.into_output();
-        if let Some(mut pool) = parse_progress.parse_states() {
-            pool.states.push(state);
+        if let Some(mut states) = parse_progress.parse_states() {
+            states.push(state);
         }
         Ok(ParsedTile { unit_count, output })
     }
@@ -2203,7 +2199,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
             &mut output.traversal.active_source_blocks,
             &mut output.traversal.unit_filters,
         )?;
-        parse_state.traversal = core::mem::take(&mut output.traversal);
+        parse_state.traversal = Some(core::mem::take(&mut output.traversal));
         (cdef_state, gdf_state, ccso_state) =
             (output.cdef_state, output.gdf_state, output.ccso_state);
     }
