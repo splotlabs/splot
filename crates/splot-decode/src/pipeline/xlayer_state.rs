@@ -566,17 +566,19 @@ impl XLayerTable {
         sequence_location: crate::ObuLocation,
         num_ref_frames: usize,
         discard_leading_frames: bool,
+        grain: &mut Vec<FilmGrainSlots>,
     ) -> Result<()> {
-        let (mut output_effect_state, mut film_grain_slots) = self.take_layer_hls(xlayer);
-        Self::apply_non_global_prefix(
+        let (mut output_effect_state, mut film_grain_slots) = self.take_layer_hls(xlayer, grain);
+        let reference = Self::apply_non_global_prefix(
             prefix_obus,
             xlayer,
             &sequence,
             &mut output_effect_state,
             &mut film_grain_slots,
-        )?;
-        self.validate_xlayer_lcr(xlayer, &sequence, sequence_offset, true)?;
-        let reference = RuntimeReferenceBuffer::new(num_ref_frames)?;
+        )
+        .and_then(|()| self.validate_xlayer_lcr(xlayer, &sequence, sequence_offset, true))
+        .and_then(|()| RuntimeReferenceBuffer::new(num_ref_frames))
+        .inspect_err(|_| core::mem::take(&mut film_grain_slots).retire(grain))?;
         let scheduler = OutputScheduler::new(num_ref_frames);
         let mut prelude = InBandLongTermPrelude::default();
         prelude.begin_frame(true);
@@ -675,9 +677,19 @@ impl XLayerTable {
                     .map(|layer| &mut layer.output_effect_state),
             )
     }
-    pub(super) fn take_layer_hls(
+    pub(super) fn retire_grain(self, grain: &mut Vec<FilmGrainSlots>) {
+        for layer in self.first.into_iter().chain(self.rest) {
+            layer.film_grain_slots.retire(grain);
+        }
+        for layer in self.retired {
+            layer.film_grain_slots.retire(grain);
+        }
+    }
+
+    fn take_layer_hls(
         &mut self,
         xlayer: ExtendedLayerId,
+        grain: &mut Vec<FilmGrainSlots>,
     ) -> (OutputEffectState, FilmGrainSlots) {
         if let Some(index) = self
             .retired
@@ -689,7 +701,7 @@ impl XLayerTable {
         }
         let mut effects = OutputEffectState::new_for_xlayer(xlayer);
         self.global.sync_effects(&mut effects);
-        (effects, FilmGrainSlots::new())
+        (effects, grain.pop().unwrap_or_default())
     }
     pub(super) fn is_discarding_leading_frames(&self, xlayer: ExtendedLayerId) -> bool {
         self.get(xlayer)
@@ -1579,6 +1591,66 @@ mod tests {
     use super::XLayerTable;
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::types::ObuType;
+    #[test]
+    fn grain_storage_survives_layer_retirement_and_failed_activation() {
+        use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
+
+        let input = include_bytes!(
+            "../../../../tests/conformance/vectors/valid/syn-filmgrain-intra-64x64.ivf"
+        );
+        let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(input) else {
+            panic!("fixture is IVF");
+        };
+        let mut grain = *ivf.frames[0]
+            .obus
+            .iter()
+            .find(|env| env.header.obu_type == ObuType::FilmGrain)
+            .unwrap();
+        let (sequence, _) =
+            crate::prediction::inter::test_support::fixture_sequence_and_key_core(input);
+        let location = crate::PictureProvenance::TEST.sequence_header;
+        let mut layers = XLayerTable::new(crate::ExternalAtlases::default(), false);
+        let mut spares = Vec::new();
+        for id in 0..2 {
+            grain.header.extended_layer_id = super::ExtendedLayerId::from_bits(id);
+            layers
+                .init_layer(
+                    grain.header.extended_layer_id,
+                    &[grain],
+                    sequence.clone(),
+                    location.offset,
+                    location,
+                    1,
+                    false,
+                    &mut spares,
+                )
+                .unwrap();
+            if id == 0 {
+                layers.retired.push(layers.first.take().unwrap().into());
+            }
+        }
+        layers.retire_grain(&mut spares);
+        assert_eq!(spares.len(), 2);
+
+        let mut retry = XLayerTable::new(crate::ExternalAtlases::default(), false);
+        grain.payload = &[];
+        assert!(
+            retry
+                .init_layer(
+                    grain.header.extended_layer_id,
+                    &[grain],
+                    sequence,
+                    location.offset,
+                    location,
+                    1,
+                    false,
+                    &mut spares
+                )
+                .is_err()
+        );
+        assert_eq!(spares.len(), 2);
+    }
+
     #[test]
     fn only_an_msdo_at_a_random_access_point_selects_mode_one() {
         let stream = include_bytes!(

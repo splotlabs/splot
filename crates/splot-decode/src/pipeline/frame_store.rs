@@ -209,6 +209,7 @@ pub(super) struct RetainedDecode {
     pub(super) pools: RowPools,
     pub(super) frames: FrameStore,
     pub(super) input_scratch: crate::bitstream::byte_stream::InputScratch,
+    pub(super) grain: Vec<super::frame_lifecycle::FilmGrainSlots>,
 }
 
 impl RetainedDecode {
@@ -219,6 +220,7 @@ impl RetainedDecode {
             ring: InflightRing::new(depth, buffers, width),
             frames: FrameStore::new(depth.get()),
             input_scratch: crate::bitstream::byte_stream::InputScratch::default(),
+            grain: Vec::new(),
         }
     }
 

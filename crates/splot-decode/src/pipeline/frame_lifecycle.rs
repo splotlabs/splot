@@ -19,7 +19,7 @@ use splot_core::headers::frame::{
 };
 use splot_core::headers::sequence::{
     ChromaFormatIdc, CroppingWindow, MAX_REF_FRAMES, ProfileIdc, SequenceHeader,
-    parse_sequence_header,
+    parse_sequence_header_reusing,
 };
 use splot_core::hls::MultiFrameHeaderRecord;
 use splot_core::ivf::IvfHeader;
@@ -189,8 +189,17 @@ pub(super) struct FilmGrainSlots {
 }
 
 impl FilmGrainSlots {
-    pub(super) fn new() -> Self {
-        Self::default()
+    pub(super) fn retire(mut self, grain: &mut Vec<Self>) {
+        for slot in &mut self.models {
+            if let Some(slot) = slot.take()
+                && self.retired.len() < MAX_REF_FRAMES
+            {
+                self.retired.push(slot.model);
+            }
+        }
+        if !self.retired.is_empty() || self.updates.capacity() != 0 {
+            grain.push(self);
+        }
     }
 
     #[cfg(test)]
@@ -250,7 +259,7 @@ impl FilmGrainSlots {
         })?;
         for update in updates {
             let slot = self.models[usize::from(update.slot)].get_or_insert_with(|| FilmGrainSlot {
-                model: Arc::default(),
+                model: self.retired.pop().unwrap_or_default(),
                 embedded_layer_id: envelope.header.embedded_layer_id,
                 temporal_layer_id: envelope.header.temporal_layer_id,
             });
@@ -365,13 +374,22 @@ fn film_grain_config_for_core(core: &FrameHeaderCore) -> Option<FilmGrainConfig>
 }
 
 pub(crate) fn parse_sequence(envelope: ObuEnvelope<'_>) -> Result<SequenceHeader> {
+    parse_sequence_reusing(envelope, None)
+}
+
+pub(super) fn parse_sequence_reusing(
+    envelope: ObuEnvelope<'_>,
+    previous: Option<&SequenceHeader>,
+) -> Result<SequenceHeader> {
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-    parse_sequence_header(&mut reader).map_err(|error| DecodeError::MalformedSource {
-        issue: DecodeSourceIssue::sequence_header_parse(
-            envelope.offset,
-            "5.4.1",
-            error.to_string(),
-        ),
+    parse_sequence_header_reusing(&mut reader, previous).map_err(|error| {
+        DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::sequence_header_parse(
+                envelope.offset,
+                "5.4.1",
+                error.to_string(),
+            ),
+        }
     })
 }
 
@@ -937,7 +955,7 @@ mod film_grain_layer_tests {
             .iter()
             .find(|o| o.header.obu_type == ObuType::FilmGrain)
             .unwrap();
-        let mut slots = FilmGrainSlots::new();
+        let mut slots = FilmGrainSlots::default();
         let snapshot = |slots: &FilmGrainSlots| {
             slots
                 .active_for_core(obu, &core, &sequence, obu.offset)
@@ -983,6 +1001,18 @@ mod film_grain_layer_tests {
         assert_eq!(*third.model, original);
         assert_eq!(Arc::as_ptr(&third.model), address);
         assert_ne!(*second.model, original);
+        let mut grain = Vec::new();
+        slots.retire(&mut grain);
+        let mut slots = grain.pop().unwrap();
+        assert!(
+            slots
+                .active_for_core(obu, &core, &sequence, obu.offset)
+                .is_err()
+        );
+        assert_eq!(*third.model, original);
+        drop(third);
+        slots.update_from_obu(obu, &sequence).unwrap();
+        assert_eq!(Arc::as_ptr(&snapshot(&slots).model), address);
     }
 
     #[test]
@@ -1024,7 +1054,7 @@ mod film_grain_layer_tests {
             .copied()
             .expect("fixture carries key frame OBU");
         fgm_envelope.header.temporal_layer_id = TemporalLayerId::from_bits(1);
-        let mut slots = FilmGrainSlots::new();
+        let mut slots = FilmGrainSlots::default();
         slots.update_from_obus(&[fgm_envelope], &sequence).unwrap();
         frame_envelope.header.temporal_layer_id = TemporalLayerId::from_bits(1);
         assert!(
@@ -1077,7 +1107,7 @@ mod film_grain_layer_tests {
             .copied()
             .expect("fixture carries key frame OBU");
         fgm_envelope.header.embedded_layer_id = EmbeddedLayerId::from_bits(2);
-        let mut bad_slots = FilmGrainSlots::new();
+        let mut bad_slots = FilmGrainSlots::default();
         assert!(matches!(
             bad_slots.update_from_obus(&[fgm_envelope], &sequence),
             Err(DecodeError::MalformedSource { issue })
@@ -1086,7 +1116,7 @@ mod film_grain_layer_tests {
                     && issue.message().contains("exceeds max_mlayer_id")
         ));
         fgm_envelope.header.embedded_layer_id = EmbeddedLayerId::from_bits(1);
-        let mut slots = FilmGrainSlots::new();
+        let mut slots = FilmGrainSlots::default();
         slots.update_from_obus(&[fgm_envelope], &sequence).unwrap();
         frame_envelope.header.embedded_layer_id = EmbeddedLayerId::from_bits(1);
         assert!(

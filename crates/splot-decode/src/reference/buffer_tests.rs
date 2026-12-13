@@ -85,6 +85,30 @@ fn pipeline_frame(width: usize, height: usize) -> PipelineFrame {
 }
 
 #[test]
+fn reset_reuses_only_exclusive_motion_tables_and_clears_the_other_slots() {
+    let mut buffer = RuntimeReferenceBuffer::new(8).unwrap();
+    let mut update = inter_update();
+    update.saved_gm.0[0] = 77;
+    buffer.update(0, &update, false);
+    let first = Arc::as_ptr(buffer.header.saved_gm.as_ref().unwrap());
+    buffer.restart(RuntimeReferenceBuffer::new(4).unwrap());
+    buffer.update(1, &key_update(), true);
+    assert!(buffer.header.saved_gm.is_none());
+    update.refresh_frame_flags = 1;
+    update.saved_gm.0[0] = 11;
+    buffer.update(2, &update, false);
+    let snapshot = buffer.header.saved_gm.clone().unwrap();
+    assert_eq!(Arc::as_ptr(&snapshot), first);
+    assert_eq!(snapshot[0], update.saved_gm);
+    assert_eq!(snapshot[1], key_update().saved_gm);
+    buffer.restart(RuntimeReferenceBuffer::new(8).unwrap());
+    update.saved_gm.0[0] = 22;
+    buffer.update(3, &update, false);
+    assert_eq!(snapshot[0].0[0], 11);
+    assert_eq!(buffer.header.saved_gm.unwrap()[0].0[0], 22);
+}
+
+#[test]
 fn refresh_rules_cover_key_inter_and_multi_slot_updates() {
     let mut update = key_update();
     update.refresh_frame_flags = (1 << 2) | (1 << 5);

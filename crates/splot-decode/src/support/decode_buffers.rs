@@ -15,7 +15,7 @@ use crate::prediction::inter::{
 };
 
 const MAX_POOLED_ITEMS: usize = 16;
-const MAX_POOLED_BYTES: usize = 16 << 20;
+pub(crate) const MAX_POOLED_BYTES: usize = 16 << 20;
 pub(crate) const MAX_POOL_TOTAL_BYTES: usize = 32 << 20;
 const MAX_POOLED_UNITS: usize = 1024;
 pub(crate) const MAX_UNIT_BYTES: usize = 2 << 20;

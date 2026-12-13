@@ -201,6 +201,14 @@ pub(crate) fn emit_frames(
     let pool = Arc::clone(retained.ring.planes());
     retained.begin();
     let mut queue = EmissionQueue::new(session, pool, progress, &mut emit);
+    let extended_layers_filtered = !matches!(
+        options.extended_layer_selection(),
+        crate::ExtendedLayerSelection::All
+    ) || matches!(
+        options.operating_point_selection(),
+        crate::OperatingPointSelection::Global { .. }
+    );
+    let mut xlayers = XLayerTable::new(session.external_atlases.clone(), extended_layers_filtered);
     let decoded = decode_frames_in_order(
         source,
         options,
@@ -208,8 +216,10 @@ pub(crate) fn emit_frames(
         &mut queue,
         session,
         &mut retained,
-    )
-    .or_else(|error| {
+        &mut xlayers,
+    );
+    xlayers.retire_grain(&mut retained.grain);
+    let decoded = decoded.or_else(|error| {
         queue.finish_input_error(&retained.frames)?;
         Err(error)
     });
@@ -219,6 +229,7 @@ pub(crate) fn emit_frames(
         retained.pools.drain(rows);
     }
     retained.pools.retire_idle();
+    retained.input_scratch.trim_idle();
     let result = retained.ring.take_failure().map_or(decoded, Err);
     session.keep(retained);
     result
@@ -920,17 +931,10 @@ fn decode_frames_in_order(
     emission_queue: &mut EmissionQueue<'_>,
     session: &DecodeSession,
     retained: &mut frame_store::RetainedDecode,
+    xlayers: &mut XLayerTable,
 ) -> Result<()> {
     options.validate_selections()?;
     let mut scan = CandidateScan::new(options);
-    let extended_layers_filtered = !matches!(
-        options.extended_layer_selection(),
-        crate::ExtendedLayerSelection::All
-    ) || matches!(
-        options.operating_point_selection(),
-        crate::OperatingPointSelection::Global { .. }
-    );
-    let mut xlayers = XLayerTable::new(session.external_atlases.clone(), extended_layers_filtered);
     let mut skipped: Vec<UnitBytes> = Vec::new();
     let mut leading = true;
     let mut eof = ByteOffset::new(0);
@@ -955,124 +959,121 @@ fn decode_frames_in_order(
             if leading {
                 return Err(missing_candidate());
             }
-            drain_pending_cmvs_flushed(options, &retained.frames, &mut xlayers, emission_queue)?;
+            drain_pending_cmvs_flushed(options, &retained.frames, xlayers, emission_queue)?;
             break;
         };
         let bytes = input.bytes.view();
         eof = ByteOffset::new(bytes.end());
         let mut obus = recycle(core::mem::take(&mut retained.input_scratch.obus));
-        let mut cursor = unit_obus(bytes);
-        let first = match scan_record_prefix(
-            &mut scan,
-            &mut cursor,
-            input.ivf_frame,
-            options.limits(),
-            record == 0,
-            &mut obus,
-        ) {
-            Ok(first) => first,
-            Err(error) => {
-                retained.input_scratch.obus = recycle(obus);
-                return Err(error);
-            }
-        };
-        let filter = scan.layer_filter();
-        if first.is_none() {
-            if record != 0 {
-                drop(cursor);
-                retained.input_scratch.obus = recycle(obus);
-                skipped.push(input.bytes);
-                continue;
-            }
-            if let Some((rap, clk)) = skipped_leading_unit(filter, &mut obus)? {
-                xlayers.observe_global_obus(&obus, true, rap, clk, None)?;
-                retained.input_scratch.obus = recycle(obus);
-                continue;
-            }
-        }
         let mut selected = recycle(core::mem::take(&mut retained.input_scratch.selected));
-        if !skipped.is_empty() {
-            let mut original = Vec::new();
-            for unit in &skipped {
-                original.clear();
-                runtime_obus(unit_obus(unit.view()), &mut original)?;
-                let (rap, clk) = check_unit(&original, None)?;
-                let prefix = if filter_record(filter, &original, &mut selected)? {
-                    &selected
-                } else {
-                    &original
-                };
-                let global_lcr = global_lcr_activation(&xlayers, &original, prefix, clk)?;
-                xlayers.observe_skipped(prefix, rap, clk, global_lcr)?;
-            }
-            selected = recycle(selected);
-            skipped.clear();
-        }
-        let tail = obus.len();
-        let count_reserved_obus = runtime_obus(cursor.clone(), &mut obus)?;
-        let checked_rap = if record == 0 {
-            None
-        } else {
-            Some(check_unit(
-                &obus,
-                first.as_ref().map(DecodePlannedObu::obu_type),
-            )?)
-        };
-        let filtered = filter_record(filter, &obus, &mut selected)?;
-        if leading {
-            require_inter_frame_units(&obus, 1, "unexpected_leading_obu_after_key")?;
-            let prefix = if filtered { &selected } else { &obus };
-            if let Err(error) = require_leading_frame_unit(prefix) {
-                if filter.extended_filtering_disabled() {
-                    return Err(error);
+        let skipped_record = (|| -> Result<bool> {
+            let mut cursor = unit_obus(bytes);
+            let first = scan_record_prefix(
+                &mut scan,
+                &mut cursor,
+                input.ivf_frame,
+                options.limits(),
+                record == 0,
+                &mut obus,
+            )?;
+            let filter = scan.layer_filter();
+            if first.is_none() {
+                if record != 0 {
+                    return Ok(true);
                 }
-                validate_tu_multistream_order(&obus)?;
-                if find_multistream_leading_rap_unit(&obus).is_none() {
-                    return Err(error);
+                if let Some((rap, clk)) = skipped_leading_unit(filter, &mut obus)? {
+                    xlayers.observe_global_obus(&obus, true, rap, clk, None)?;
+                    return Ok(false);
                 }
             }
-            preflight(source.ivf_header())?;
-        } else {
-            drain_pending_cmvs_flushed(options, &retained.frames, &mut xlayers, emission_queue)?;
-            if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                retained.input_scratch.obus = recycle(obus);
-                retained.input_scratch.selected = recycle(selected);
-                break;
+            if !skipped.is_empty() {
+                let mut original = Vec::new();
+                let mut selection = recycle(core::mem::take(&mut selected));
+                let observed = skipped.iter().try_for_each(|unit| {
+                    original.clear();
+                    runtime_obus(unit_obus(unit.view()), &mut original)?;
+                    let (rap, clk) = check_unit(&original, None)?;
+                    let prefix = if filter_record(filter, &original, &mut selection)? {
+                        &selection
+                    } else {
+                        &original
+                    };
+                    let global_lcr = global_lcr_activation(xlayers, &original, prefix, clk)?;
+                    xlayers.observe_skipped(prefix, rap, clk, global_lcr)
+                });
+                selected = recycle(selection);
+                observed?;
+                skipped.clear();
             }
-        }
-        let first = first.ok_or_else(missing_candidate)?;
-        let mut cached = obus[tail..].iter().copied().map(Ok);
-        let rest = core::iter::from_fn(|| {
-            if count_reserved_obus {
-                cursor.next()
+            let tail = obus.len();
+            let count_reserved_obus = runtime_obus(cursor.clone(), &mut obus)?;
+            let checked_rap = if record == 0 {
+                None
             } else {
-                cached.next()
+                Some(check_unit(
+                    &obus,
+                    first.as_ref().map(DecodePlannedObu::obu_type),
+                )?)
+            };
+            let filtered = filter_record(filter, &obus, &mut selected)?;
+            if leading {
+                require_inter_frame_units(&obus, 1, "unexpected_leading_obu_after_key")?;
+                let prefix = if filtered { &selected } else { &obus };
+                if let Err(error) = require_leading_frame_unit(prefix) {
+                    if filter.extended_filtering_disabled() {
+                        return Err(error);
+                    }
+                    validate_tu_multistream_order(&obus)?;
+                    if find_multistream_leading_rap_unit(&obus).is_none() {
+                        return Err(error);
+                    }
+                }
+                preflight(source.ivf_header())?;
+            } else {
+                drain_pending_cmvs_flushed(options, &retained.frames, xlayers, emission_queue)?;
+                if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
+                    return Ok(false);
+                }
             }
-        });
-        let frame_rate = source.ivf_header().map_or(
-            PipelineFrameRate::ANNEX_B_DEFAULT,
-            PipelineFrameRate::from_ivf_header,
-        );
-        decode_unit(
-            &input,
-            &obus,
-            &mut selected,
-            filtered,
-            first,
-            rest,
-            &mut scan,
-            checked_rap,
-            leading,
-            frame_rate,
-            options,
-            emission_queue,
-            session,
-            retained,
-            &mut xlayers,
-        )?;
+            let first = first.ok_or_else(missing_candidate)?;
+            let mut cached = obus[tail..].iter().copied().map(Ok);
+            let rest = core::iter::from_fn(|| {
+                if count_reserved_obus {
+                    cursor.next()
+                } else {
+                    cached.next()
+                }
+            });
+            let frame_rate = source.ivf_header().map_or(
+                PipelineFrameRate::ANNEX_B_DEFAULT,
+                PipelineFrameRate::from_ivf_header,
+            );
+            decode_unit(
+                &input,
+                &obus,
+                &mut selected,
+                filtered,
+                first,
+                rest,
+                &mut scan,
+                checked_rap,
+                leading,
+                frame_rate,
+                options,
+                emission_queue,
+                session,
+                retained,
+                xlayers,
+            )?;
+            leading = false;
+            Ok(false)
+        })();
         retained.input_scratch.obus = recycle(obus);
         retained.input_scratch.selected = recycle(selected);
-        leading = false;
+        if skipped_record? {
+            skipped.push(input.bytes);
+            continue;
+        }
         if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
             break;
         }
@@ -1101,9 +1102,7 @@ fn decode_frames_in_order(
     }
     emission_queue.flush(frames)?;
     ring.harvest_all(pools);
-    reclaim_unowned_frames(frames, &mut xlayers, emission_queue, ring)?;
-    retained.input_scratch.trim_idle();
-    Ok(())
+    reclaim_unowned_frames(frames, xlayers, emission_queue, ring)
 }
 
 #[expect(
@@ -1471,6 +1470,7 @@ fn decode_unit<'a>(
                         location(sequence_envelope.offset),
                         num_ref_frames,
                         false,
+                        &mut retained.grain,
                     )?;
                     frames.ensure_capacity_for_layers(xlayers.len(), ring.capacity());
                 }
@@ -1823,7 +1823,10 @@ fn decode_unit<'a>(
                 let (key_sequence, key_sequence_offset, sequence_location) = if let Some(envelope) =
                     key_sequence_envelope
                 {
-                    let parsed = parse_sequence(envelope)?;
+                    let previous = xlayers
+                        .available_sequence(candidate_xlayer)
+                        .map(|(sequence, _)| sequence);
+                    let parsed = frame_lifecycle::parse_sequence_reusing(envelope, previous)?;
                     validate_sequence(&parsed, envelope.offset)?;
                     (parsed, envelope.offset, location(envelope.offset))
                 } else if let Some((sequence, location)) =
@@ -1884,6 +1887,7 @@ fn decode_unit<'a>(
                         sequence_location,
                         key_num_ref_frames,
                         !starts_new_sequence,
+                        &mut retained.grain,
                     )?;
                     frames.ensure_capacity_for_layers(xlayers.len(), ring.capacity());
                 } else {
@@ -2017,7 +2021,7 @@ fn decode_unit<'a>(
                         &flushed,
                     )?;
                     if let Some(layer) = xlayers.get_mut(candidate_xlayer) {
-                        layer.reference = key_reference;
+                        layer.reference.restart(key_reference);
                     }
                     reclaim_unowned_frames(frames, xlayers, emission_queue, ring)?;
                     if output_frame_limit_reached(options, xlayers.total_emitted_count()) {

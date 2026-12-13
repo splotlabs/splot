@@ -255,3 +255,22 @@ fn input_scratch_trim_idle_drops_extra_oversized_buffers_after_drain() {
         .count();
     assert_eq!(oversized, 1);
 }
+
+#[test]
+fn idle_scratch_discards_outlier_records_and_envelopes_but_keeps_live_input() {
+    let capacity = crate::support::decode_buffers::MAX_POOLED_BYTES + 1;
+    let mut scratch = InputScratch::default();
+    let live = Arc::new(Vec::with_capacity(capacity));
+    scratch.records.push(Arc::clone(&live));
+    scratch
+        .obus
+        .reserve(oversize_threshold(0) / size_of::<ObuEnvelope<'_>>() + 1);
+    scratch.selected.reserve(8);
+    scratch.trim_idle();
+    assert_eq!(scratch.obus.capacity(), 0);
+    assert!(scratch.selected.capacity() >= 8);
+    assert!(live.capacity() >= capacity);
+    drop(live);
+    scratch.trim_idle();
+    assert_eq!(scratch.records[0].capacity(), 0);
+}

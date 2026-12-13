@@ -235,7 +235,7 @@ fn dispatch_obu_payload_impl<'a, O: SyntaxObserver>(
             Ok(PayloadStatus::Parsed(ParsedObu::TemporalDelimiter))
         }
         ObuType::SequenceHeader => {
-            let sequence_header = parse_sequence_header_with_reader(&mut sr)?;
+            let sequence_header = parse_sequence_header_with_reader(&mut sr, None)?;
             if let Some(feature) = sequence_header.unimplemented_at {
                 return Ok(PayloadStatus::Unimplemented { feature, payload });
             }
