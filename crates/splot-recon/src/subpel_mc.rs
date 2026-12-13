@@ -203,7 +203,7 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
             return Ok(());
         }
         if let Some(view) = reference.as_u8()
-            && block::with_block(backend, &window, &view, params.bounds(), 0, |block| {
+            && block::with_block(backend, &window, view, params.bounds(), 0, |block| {
                 eight_bit::put(backend, block, out, output_stride);
             })
             .is_some()
@@ -537,7 +537,7 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u8) {
         block::compound_emulated(
             backend,
-            [&first, &second],
+            [first, second],
             windows,
             bounds,
             clip,
@@ -547,7 +547,7 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     } else if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u16) {
         block::compound_emulated(
             backend,
-            [&first, &second],
+            [first, second],
             windows,
             bounds,
             clip,
@@ -613,7 +613,7 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
     if let ([Some(first), Some(second)], Some(output)) =
         (references.map(PlaneSlice::as_u8), O::u8_slice_mut(output))
     {
-        let references = [&first, &second];
+        let references = [first, second];
         return cell::compound_at(
             backend, references, interp, size, placements, clip, output, stride,
         );
@@ -625,7 +625,7 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
     };
     cell::compound_at(
         backend,
-        [&first, &second],
+        [first, second],
         interp,
         size,
         placements,

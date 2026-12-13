@@ -255,7 +255,7 @@ fn put_emulated<T: ReconSample>(
     stride: usize,
 ) -> bool {
     if let (Some(view), Some(output)) = (view.as_u8(), T::u8_slice_mut(&mut *output)) {
-        return block::with_block(backend, &window, &view, bounds, 0, |block| {
+        return block::with_block(backend, &window, view, bounds, 0, |block| {
             super::eight_bit::put(backend, block, output, stride);
         })
         .is_some();
@@ -263,7 +263,7 @@ fn put_emulated<T: ReconSample>(
     let (Some(view), Some(output)) = (view.as_u16(), T::u16_slice_mut(output)) else {
         return false;
     };
-    block::with_block(backend, &window, &view, bounds, 0, |block| {
+    block::with_block(backend, &window, view, bounds, 0, |block| {
         put_wide(backend, block, output, stride, max);
     })
     .is_some()
