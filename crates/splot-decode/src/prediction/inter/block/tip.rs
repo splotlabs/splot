@@ -1405,6 +1405,89 @@ mod tests {
     }
 
     #[test]
+    fn lower_tip_strip_waits_for_the_upper_strip_after_reuse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::prediction::inter::{
+            FrameDecodeGeometry, MotionFieldHandle, ReferenceMetadata, test_support,
+        };
+        use splot_core::headers::frame::{
+            RefSlotFacts, RefSlotState, ReferenceHeaderState, TipGlobalMv,
+        };
+        let (sequence, mut core) =
+            test_support::fixture_sequence_and_key_core(TIP_FAMILIES_FIXTURE);
+        core.frame_is_intra = Some(false);
+        core.frame_type = Some(FrameType::Inter);
+        core.frame_size.as_mut().unwrap().width = 512;
+        core.order_hint = Some(2);
+        let inter = core.inter.get_or_insert_with(InterControl::default);
+        inter.ref_frame_idx = [0, 1].into_iter().collect();
+        inter.tip_frame_mode = Some(TipFrameMode::AsOutput);
+        inter.allow_tip_hole_fill = Some(false);
+        inter.tip_global_mv = Some(TipGlobalMv::default());
+        let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Eight, false)?;
+        let layout = geometry.motion_layout();
+        let mut reference = ReferenceMetadata {
+            header_state: ReferenceHeaderState::empty(2),
+            ..Default::default()
+        };
+        let hints = [1, 3];
+        reference.ref_motion_fields = super::RefSlots::from_iter_checked(
+            hints.into_iter().enumerate().map(|(slot, hint)| {
+                reference.header_state.slots[slot] =
+                    RefSlotState::Valid(RefSlotFacts::minimal(512, 64, hint));
+                let handle = MotionFieldHandle::pending_with_layout(layout);
+                handle.publish_metadata(geometry.motion_field_header(&[Some(hint)]).metadata());
+                Some(handle)
+            }),
+        )
+        .unwrap();
+        let mut spares = None;
+        for _ in 0..2 {
+            let handle = MotionFieldHandle::pending_with_layout(layout);
+            let progress =
+                crate::pipeline::frame_progress::FrameProgress::<u8>::new(geometry.info())?;
+            let stages = crate::test_support::with_auto_backend!(backend => {
+                super::TipOutputStages::init(
+                    backend,
+                    spares,
+                    super::Arc::new(progress),
+                    &sequence,
+                    &core,
+                    &reference,
+                    geometry,
+                    super::ByteOffset::new(0),
+                    Some(handle.clone()),
+                )
+            })?;
+            assert_eq!(stages.output.rows, [(0, 32), (32, 64)]);
+            let record = |strip: usize| {
+                super::TemporalMotionBlock::new(
+                    strip * 8,
+                    0,
+                    2,
+                    2,
+                    16,
+                    128,
+                    2,
+                    [Some(hints[strip]), None],
+                    [super::MotionVector::ZERO; 2],
+                    [None, None],
+                )
+            };
+            stages.fold(1, &[record(1)])?;
+            assert!(handle.band_publication(0).is_none());
+            assert!(handle.field().is_none());
+            stages.fold(0, &[record(0)])?;
+            assert!(handle.band(0).is_some());
+            let field = handle.field().unwrap();
+            assert_eq!(field.stored_cell(0, 0).unwrap()[0], 0);
+            assert_eq!(field.stored_cell(4, 0).unwrap()[0], 1);
+            spares = Some(stages.finish()?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tip_reference_unit_size_follows_refinement_and_large_block_gates() {
         assert_eq!(prediction_unit_size(64, 32, false), 16);
         assert_eq!(prediction_unit_size(8, 32, false), 8);
