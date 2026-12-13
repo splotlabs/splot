@@ -1247,7 +1247,14 @@ fn precompute_recon_row<T: ReconSample>(
                 )
             } else {
                 skipped_any = true;
-                scratch.derive_motion_logged(backend, command, surface, &mut row.temporal, &shared)
+                scratch.predict(
+                    backend,
+                    command,
+                    surface,
+                    None,
+                    Some(&mut row.temporal),
+                    &shared,
+                )
             };
             if let Err(error) = result {
                 row.temporal.truncate(start);

@@ -520,175 +520,6 @@ impl InterReconCommand {
             shared.current_order_hint,
         )
     }
-
-    fn derive_motion<T: ReconSample>(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        sink: &mut CurrentFrameSurface<'_, '_, T>,
-        temporal_records: &mut Vec<TemporalMotionBlock>,
-        shared: &ReconShared<'_, T>,
-        (tip_scratch, refined): (&mut TipReconstructScratch, &mut mc::RefinedUnits),
-    ) -> Result<()> {
-        if self.is_tip() {
-            let frame = shared.tip(sink.info())?;
-            tip::predict_block(
-                backend,
-                tip_scratch,
-                sink,
-                Some(temporal_records),
-                false,
-                &self.placed,
-                frame,
-                shared.temporal_context,
-                (shared.reference, &shared.held),
-                shared.tile_offset,
-            )?;
-            return Ok(());
-        }
-        if let Some(flags) = self.refined() {
-            return super::prediction::predict_refined_inter_block(
-                backend,
-                sink,
-                refined,
-                &self.placed,
-                flags,
-                (
-                    (shared.ref_frame_idx, shared.ref_facts, &shared.held),
-                    shared.reference,
-                ),
-                false,
-                shared.tile_offset,
-                |units| self.compound_records(backend, temporal_records, shared, Some(units)),
-            );
-        }
-        if let InterReconKind::Compound { .. } = self.kind {
-            return self.compound_records(backend, temporal_records, shared, None);
-        }
-        temporal_records.push(self.single_temporal_record(shared));
-        Ok(())
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn reconstruct_from_motion<T: ReconSample>(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        sink: &mut CurrentFrameSurface<'_, '_, T>,
-        block_decoded: &TileBlockDecodedState,
-        residual_blocks: &[InterResidualBlock],
-        residual_coeffs: &[i32],
-        shared: &ReconShared<'_, T>,
-        interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
-    ) -> Result<()> {
-        let lists = (shared.ref_frame_idx, shared.ref_facts, &shared.held);
-        match &mut *sink {
-            CurrentFrameSurface::Frame(workspace)
-                if self.placed.block.interintra.is_some() || self.placed.block.bawp.enabled =>
-            {
-                super::prediction::reconstruct_placed_inter_block(
-                    backend,
-                    interintra_scratch,
-                    workspace,
-                    &self.placed,
-                    block_decoded,
-                    lists,
-                    shared.reference,
-                    shared.bit_depth,
-                    super::sequence_enables_ibp(shared.sequence),
-                    shared.tile_offset,
-                )?;
-            }
-            surface => super::prediction::reconstruct_pure_inter_block(
-                backend,
-                surface,
-                &self.placed,
-                lists,
-                shared.reference,
-                shared.tile_offset,
-            )?,
-        }
-        #[cfg(feature = "block-evidence")]
-        super::prediction::capture_inter_prediction(sink, &self.placed);
-        if let Some(residual) = self.placed.block.residual.as_ref() {
-            let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
-            super::super::add_inter_residual_to_workspace(
-                backend,
-                sink,
-                residual,
-                residual_blocks,
-                residual_coeffs,
-                self.qindex,
-                shared.luma_use_tcq,
-                shared.residual_use_ddt,
-                shared.bit_depth,
-            )?;
-        }
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn reconstruct_unit_block<T: ReconSample>(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        sink: &mut CurrentFrameSurface<'_, '_, T>,
-        records: Option<&mut Vec<TemporalMotionBlock>>,
-        residual: (&[InterResidualBlock], &[i32]),
-        shared: &ReconShared<'_, T>,
-        (tip_scratch, refined): (&mut TipReconstructScratch, &mut mc::RefinedUnits),
-    ) -> Result<()> {
-        if let Some(flags) = self.refined() {
-            super::prediction::predict_refined_inter_block(
-                backend,
-                sink,
-                refined,
-                &self.placed,
-                flags,
-                (
-                    (shared.ref_frame_idx, shared.ref_facts, &shared.held),
-                    shared.reference,
-                ),
-                true,
-                shared.tile_offset,
-                |units| {
-                    records.map_or(Ok(()), |records| {
-                        self.compound_records(backend, records, shared, Some(units))
-                    })
-                },
-            )?;
-        } else {
-            let frame = shared.tip(sink.info())?;
-            tip::predict_block(
-                backend,
-                tip_scratch,
-                sink,
-                records,
-                true,
-                &self.placed,
-                frame,
-                shared.temporal_context,
-                (shared.reference, &shared.held),
-                shared.tile_offset,
-            )?;
-        }
-        #[cfg(feature = "block-evidence")]
-        if !self.is_tip() {
-            super::prediction::capture_inter_prediction(sink, &self.placed);
-        }
-        let Some(block_residual) = self.placed.block.residual.as_ref() else {
-            return Ok(());
-        };
-        let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
-        super::super::add_inter_residual_to_workspace(
-            backend,
-            sink,
-            block_residual,
-            residual.0,
-            residual.1,
-            self.qindex,
-            shared.luma_use_tcq,
-            shared.residual_use_ddt,
-            shared.bit_depth,
-        )
-    }
 }
 
 impl<T: ReconSample> InterReconScratch<T> {
@@ -708,21 +539,86 @@ impl<T: ReconSample> InterReconScratch<T> {
         &mut self.general_intra
     }
 
-    pub(super) fn derive_motion_logged(
+    /// Without a decoded-block map the prepass needs only the motion records.
+    pub(super) fn predict(
         &mut self,
         backend: splot_core::simd::SimdBackend,
         command: &InterReconCommand,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
-        temporal_records: &mut Vec<TemporalMotionBlock>,
+        block_decoded: Option<&TileBlockDecodedState>,
+        records: Option<&mut Vec<TemporalMotionBlock>>,
         shared: &ReconShared<'_, T>,
     ) -> Result<()> {
-        command.derive_motion(
-            backend,
-            sink,
-            temporal_records,
-            shared,
-            (&mut self.tip, &mut self.refined),
-        )
+        if command.is_tip() {
+            let frame = shared.tip(sink.info())?;
+            return tip::predict_block(
+                backend,
+                &mut self.tip,
+                sink,
+                records,
+                block_decoded.is_some(),
+                &command.placed,
+                frame,
+                shared.temporal_context,
+                (shared.reference, &shared.held),
+                shared.tile_offset,
+            );
+        }
+        if let Some(flags) = command.refined() {
+            return super::prediction::predict_refined_inter_block(
+                backend,
+                sink,
+                &mut self.refined,
+                &command.placed,
+                flags,
+                (
+                    (shared.ref_frame_idx, shared.ref_facts, &shared.held),
+                    shared.reference,
+                ),
+                block_decoded.is_some(),
+                shared.tile_offset,
+                |units| {
+                    records.map_or(Ok(()), |records| {
+                        command.compound_records(backend, records, shared, Some(units))
+                    })
+                },
+            );
+        }
+        if let Some(records) = records {
+            if let InterReconKind::Compound { .. } = command.kind {
+                command.compound_records(backend, records, shared, None)?;
+            } else {
+                records.push(command.single_temporal_record(shared));
+            }
+        }
+        let Some(block_decoded) = block_decoded else {
+            return Ok(());
+        };
+        let lists = (shared.ref_frame_idx, shared.ref_facts, &shared.held);
+        match &mut *sink {
+            CurrentFrameSurface::Frame(workspace) if command.reads_current_frame() => {
+                super::prediction::reconstruct_placed_inter_block(
+                    backend,
+                    &mut self.interintra,
+                    workspace,
+                    &command.placed,
+                    block_decoded,
+                    lists,
+                    shared.reference,
+                    shared.bit_depth,
+                    super::sequence_enables_ibp(shared.sequence),
+                    shared.tile_offset,
+                )
+            }
+            surface => super::prediction::reconstruct_pure_inter_block(
+                backend,
+                surface,
+                &command.placed,
+                lists,
+                shared.reference,
+                shared.tile_offset,
+            ),
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -737,27 +633,25 @@ impl<T: ReconSample> InterReconScratch<T> {
         residual_coeffs: &[i32],
         shared: &ReconShared<'_, T>,
     ) -> Result<()> {
-        if command.is_tip() || command.refined().is_some() {
-            return command.reconstruct_unit_block(
-                backend,
-                sink,
-                records,
-                (residual_blocks, residual_coeffs),
-                shared,
-                (&mut self.tip, &mut self.refined),
-            );
+        self.predict(backend, command, sink, Some(block_decoded), records, shared)?;
+        #[cfg(feature = "block-evidence")]
+        if !command.is_tip() {
+            super::prediction::capture_inter_prediction(sink, &command.placed);
         }
-        if let Some(records) = records {
-            self.derive_motion_logged(backend, command, sink, records, shared)?;
-        }
-        command.reconstruct_from_motion(
+        let Some(residual) = command.placed.block.residual.as_ref() else {
+            return Ok(());
+        };
+        let _segment_scope = FrameQmSegmentScope::install(usize::from(command.segment_id));
+        super::super::add_inter_residual_to_workspace(
             backend,
             sink,
-            block_decoded,
+            residual,
             residual_blocks,
             residual_coeffs,
-            shared,
-            &mut self.interintra,
+            command.qindex,
+            shared.luma_use_tcq,
+            shared.residual_use_ddt,
+            shared.bit_depth,
         )
     }
 }
