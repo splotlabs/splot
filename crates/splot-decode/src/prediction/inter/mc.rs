@@ -1034,7 +1034,7 @@ fn predict_compound_average_pred0_into<T: ReconSample>(
 #[derive(Default)]
 pub(crate) struct McScratch {
     compound_predictions: [Vec<i32>; 2],
-    samples: [crate::support::reusable_scratch::ErasedVecSlot; 2],
+    samples: crate::support::reusable_scratch::ReusableVecs,
 }
 
 struct McInstallGuard<'a> {
@@ -1085,8 +1085,8 @@ std::thread_local! {
     static MC_INSTALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COMPOUND_PREDICTION_BUFFERS: std::cell::Cell<Option<[Vec<i32>; 2]>> =
         const { std::cell::Cell::new(None) };
-    static MC_SAMPLES_RECYCLER: std::cell::RefCell<[crate::support::reusable_scratch::ErasedVecSlot; 2]> =
-        const { std::cell::RefCell::new([None, None]) };
+    static MC_SAMPLES_RECYCLER: std::cell::RefCell<crate::support::reusable_scratch::ReusableVecs> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn with_compound_predictions<R>(predict: impl FnOnce(&mut [Vec<i32>; 2]) -> R) -> R {

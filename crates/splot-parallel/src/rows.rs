@@ -108,15 +108,13 @@ struct ActiveFrame<W> {
     tracker: Arc<FrameTracker>,
 }
 
-const MAX_SPARE_TRACKERS: usize = 64;
-
 type LiveList<W> = Arc<Vec<ActiveFrame<W>>>;
 type ParkedList<W> = Line<Mutex<(u64, Option<LiveList<W>>)>>;
 type ClaimedJob<W> = (W, Claim, Arc<FrameTracker>);
 
 struct FrameTable<W> {
     live: LiveList<W>,
-    spare: Option<LiveList<W>>,
+    spare_lists: Vec<LiveList<W>>,
     spares: Vec<Arc<FrameTracker>>,
 }
 
@@ -163,7 +161,7 @@ impl<W: FrameWork + Clone> Core<W> {
             list_epoch: Line(AtomicU64::new(1)),
             table: Line(Mutex::new(FrameTable {
                 live: Arc::new(Vec::with_capacity(workers.max(4))),
-                spare: None,
+                spare_lists: Vec::new(),
                 spares: Vec::with_capacity(workers.max(4)),
             })),
             handoff: Line(Mutex::new(VecDeque::with_capacity(workers.max(4)))),
@@ -233,10 +231,7 @@ impl<W: FrameWork + Clone> Core<W> {
         let Some(mut old) = list else { return };
         if let Some(vec) = Arc::get_mut(&mut old) {
             vec.clear();
-            let mut table = self.table.0.lock();
-            if table.spare.is_none() {
-                table.spare = Some(old);
-            }
+            self.table.0.lock().spare_lists.push(old);
         } else if Arc::into_inner(old).is_none() {
             return;
         }
@@ -293,8 +288,8 @@ impl<W: FrameWork + Clone> Core<W> {
     ) -> LiveList<W> {
         let cap = table.live.len() + cap_extra;
         let mut next = table
-            .spare
-            .take()
+            .spare_lists
+            .pop()
             .unwrap_or_else(|| Arc::new(Vec::with_capacity(cap)));
         build(table, Arc::make_mut(&mut next));
         let old = core::mem::replace(&mut table.live, next);
@@ -344,9 +339,7 @@ impl<W: FrameWork + Clone> Core<W> {
         let old = self.replace_live(&mut table, 0, |table, vec| {
             for entry in table.live.iter() {
                 if Self::entry_retirable(entry) {
-                    if table.spares.len() < MAX_SPARE_TRACKERS {
-                        table.spares.push(Arc::clone(&entry.tracker));
-                    }
+                    table.spares.push(Arc::clone(&entry.tracker));
                 } else {
                     vec.push(entry.clone());
                 }
@@ -597,7 +590,7 @@ impl<W: FrameWork + Clone + 'static> Drop for RowScheduler<W> {
         self.core.handoff_len.0.store(0, Ordering::Release);
         let mut table = self.core.table.0.lock();
         table.live = Arc::new(Vec::new());
-        table.spare = None;
+        table.spare_lists.clear();
     }
 }
 

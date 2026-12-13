@@ -10,7 +10,7 @@ use splot_recon::{
 
 fn reset_mc_tls() {
     COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
+    MC_SAMPLES_RECYCLER.with(|slot| slot.borrow_mut().clear());
 }
 
 fn dispatch<T: ReconSample + Send>(

@@ -181,8 +181,6 @@ impl InterFilterInputs {
     }
 }
 
-const MAX_SPARE_FILTER_RECORDS: usize = 16;
-
 #[derive(Default)]
 pub struct InterDecodeScratch<T: ReconSample> {
     tile: Option<tile::TileDecodeScratch<T>>,
@@ -235,9 +233,7 @@ impl<T: ReconSample> InterDecodeScratch<T> {
         &mut self,
         records: crate::filters::wienerns_lr::FrameFilterRecords,
     ) {
-        if self.frame_filter_records.len() < MAX_SPARE_FILTER_RECORDS {
-            self.frame_filter_records.push(records);
-        }
+        self.frame_filter_records.push(records);
     }
 }
 

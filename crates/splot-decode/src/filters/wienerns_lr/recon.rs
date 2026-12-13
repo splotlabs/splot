@@ -127,9 +127,6 @@ type ClaimedStripe<'a, T> = (
     crate::pipeline::frame_progress::DirectStripeTarget<T>,
 );
 
-/// Maximum retired fringe buffers retained per decode pool.
-const MAX_SPARE_FRINGES: usize = 64;
-
 /// The terminal freeze's result: the frame of a private sink, or `None` once a
 /// slot writer settled it, plus the records handed back to the scratch.
 pub(crate) type FrozenFrame<T> = Result<(Option<DecodedFrame<T>>, super::FrameFilterRecords)>;
@@ -862,7 +859,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
 
     fn give_spare_planes(&self, samples: splot_recon::FramePlaneSamples<T>) {
         let mut windows = self.spare_windows().lock();
-        if windows.len() < MAX_SPARE_FRINGES && windows.try_reserve(1).is_ok() {
+        if windows.try_reserve(1).is_ok() {
             windows.push(T::retire_planes(samples));
         }
     }
