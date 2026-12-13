@@ -885,7 +885,14 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             } else {
                 (&*high, source.x(), low, dst_local_y * stride + target.x())
             };
-            copy_disjoint_rect(src_buf, src_base, dst_buf, dst_base, stride, width, height);
+            copy_disjoint_rect(
+                &src_buf[src_base..],
+                stride,
+                &mut dst_buf[dst_base..],
+                stride,
+                width,
+                height,
+            );
             return Ok(());
         }
         let reverse = target.y() >= source.y();
@@ -1121,8 +1128,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         if let Some(pool) = pool
             && samples.capacity() < required_samples
         {
-            // A buffer too small for this frame would be reallocated anyway, so
-            // it goes back to the pool and a frame-sized spare comes out.
+            // Check the pool for a larger plane before reallocating.
             pool.recycle(mem::take(&mut samples));
             samples = pool.take(required_samples);
         }
@@ -1135,8 +1141,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
                 context: "sample buffer",
             })?;
         if let Some(fill) = fill {
-            // A recycled buffer still holds the last frame's samples, which
-            // `try_resize` only overwrites past the end of what it kept.
+            // `try_resize` leaves the previous frame's samples in the retained prefix.
             samples[..recycled.min(required_samples)].fill(fill);
         }
 
@@ -1559,24 +1564,19 @@ fn copy_into_rect<T, S>(
 #[inline(always)]
 fn copy_disjoint_rect<T: ReconSample>(
     src: &[T],
-    src_base: usize,
+    src_stride: usize,
     dst: &mut [T],
-    dst_base: usize,
-    stride: usize,
+    dst_stride: usize,
     width: usize,
     height: usize,
 ) {
     macro_rules! fixed {
         ($n:literal) => {
             for row in 0..height {
-                if let (Some(s), Some(d)) = (
-                    src.get(src_base + row * stride..)
-                        .and_then(<[T]>::first_chunk::<$n>),
-                    dst.get_mut(dst_base + row * stride..)
-                        .and_then(<[T]>::first_chunk_mut::<$n>),
-                ) {
-                    *d = *s;
-                }
+                let s = row * src_stride;
+                let d = row * dst_stride;
+                // splot-copy-ok: dispatch once per rectangle so row copies have a constant size.
+                dst[d..d + $n].copy_from_slice(&src[s..s + $n]);
             }
         };
     }
@@ -1587,10 +1587,12 @@ fn copy_disjoint_rect<T: ReconSample>(
         16 => fixed!(16),
         32 => fixed!(32),
         64 => fixed!(64),
+        128 => fixed!(128),
+        256 => fixed!(256),
         _ => {
             for row in 0..height {
-                let s = src_base + row * stride;
-                let d = dst_base + row * stride;
+                let s = row * src_stride;
+                let d = row * dst_stride;
                 copy_row_samples(&mut dst[d..d + width], &src[s..s + width]);
             }
         }

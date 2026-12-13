@@ -293,3 +293,33 @@ fn band_workspace_and_intra_edges_behave_as_expected() {
     let raw_y = frame2.into_plane_samples().take(PlaneId::Y);
     assert_eq!(raw_y[0], 99);
 }
+
+#[test]
+fn packed_rectangles_publish_each_row_at_the_workspace_stride() {
+    let fi = info(BitDepth::Ten, PixelFormat::Yuv420, 288, 16);
+    for width in [32, 64, 128, 256, 268] {
+        let rect = rc(8, 4, width, 8);
+        let mut ws = CurrentFrameWorkspace::<u16>::new(fi, 0).unwrap();
+        let mut owned =
+            OwnedFrameRect::new(fi, crate::KernelSelection::default(), rect, 9).unwrap();
+        let samples: Vec<_> = (0..width * 8).map(|i| (i % 1023 + 1) as u16).collect();
+        CurrentFrameSurface::OwnedRect(&mut owned)
+            .write_rect_with(crate::test_backend(), PlaneId::Y, rect, &samples, width)
+            .unwrap();
+        owned.publish_into(&mut ws).unwrap();
+        for (row, expected) in samples.chunks_exact(width).enumerate() {
+            for (col, &sample) in expected.iter().enumerate() {
+                assert_eq!(
+                    ws.reconstructed_sample(PlaneId::Y, col + 8, row + 4)
+                        .unwrap(),
+                    sample
+                );
+            }
+            assert_eq!(
+                ws.reconstructed_sample(PlaneId::Y, width + 8, row + 4)
+                    .unwrap(),
+                0
+            );
+        }
+    }
+}

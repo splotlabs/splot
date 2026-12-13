@@ -57,16 +57,16 @@ fn publish_plane_into<T: ReconSample>(
     }
     target.ensure_rect(region.rect)?;
     let first_row = region.rect.y() - target.origin_y;
-    let stride = region.rect.width();
-    for row in 0..region.rect.height() {
-        let source = row * stride;
-        let target_start = (first_row + row) * target.stride_samples() + region.rect.x();
-        let target_end = target_start + stride;
-        copy_row_samples(
-            &mut target.samples[target_start..target_end],
-            &samples[source..source + stride],
-        );
-    }
+    let stride = target.stride_samples();
+    let start = first_row * stride + region.rect.x();
+    copy_disjoint_rect(
+        samples,
+        region.rect.width(),
+        &mut target.samples[start..],
+        stride,
+        region.rect.width(),
+        region.rect.height(),
+    );
     Ok(())
 }
 
