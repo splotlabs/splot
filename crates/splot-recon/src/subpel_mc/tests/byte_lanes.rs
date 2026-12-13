@@ -707,14 +707,19 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth, widths
         .iter()
         .flat_map(|t| widths.iter().map(move |w| (t, w)))
     {
-        let samples: Vec<T> = texture[..w * rh]
-            .iter()
-            .map(|&s| T::try_from_u16(s).unwrap())
-            .collect();
-        let view = PlaneSlice::from_contiguous(&samples, w, rh).unwrap();
-        let white = vec![T::try_from_u16(max).unwrap(); w * rh];
-        let black = vec![T::default(); w * rh];
-        let other = [&white, &black].map(|src| PlaneSlice::from_contiguous(src, w, rh).unwrap());
+        let samples = |src: &[u16]| {
+            src[..w * rh]
+                .iter()
+                .map(|&s| T::try_from_u16(s).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let first = samples(texture);
+        let view = PlaneSlice::from_contiguous(&first, w, rh).unwrap();
+        let other_sources = [&textures[0][..], &textures[1][..]];
+        let second = other_sources.map(samples);
+        let other = second
+            .each_ref()
+            .map(|src| PlaneSlice::from_contiguous(src, w, rh).unwrap());
         for interp in FILTERS {
             for size in [4usize, 8] {
                 for forward in [8i16, 3, 16] {
@@ -723,6 +728,7 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth, widths
                         vec![T::default(); 16 * size * st],
                         vec![T::default(); 16 * size * st],
                     );
+                    let mut other_want = vec![T::default(); st * (st + 1)];
                     for phase in 0..256i32 {
                         let mut pl = |ph: i32| -> CellPlacement {
                             let (x, y) = (
@@ -740,30 +746,38 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth, widths
                             )
                         };
                         let pls = [pl(phase), pl((phase * 7 + 3) % 256)];
-                        let [p0, p1] = pls.map(|([sx, sy], [fx, fy, lx, ly])| {
-                            reference_subpel_compound(
-                                texture,
-                                w,
-                                rh,
-                                &SubpelPredictParams {
-                                    start_x: sx,
-                                    start_y: sy,
-                                    first_x: fx,
-                                    first_y: fy,
-                                    last_x: lx,
-                                    last_y: ly,
-                                    bit_depth: bd,
-                                    ..full_pel_params(interp, size, size, 0, 0, w as i32, rh as i32)
-                                },
-                            )
-                        });
                         let [row, col] =
                             [(phase as usize / 16) * size, (phase as usize % 16) * size];
+                        let predict = |sources: [&[u16]; 2], target: &mut [T], stride: usize| {
+                            let [p0, p1] = [0, 1].map(|i| {
+                                let ([sx, sy], [fx, fy, lx, ly]) = pls[i];
+                                reference_subpel_compound(
+                                    sources[i],
+                                    w,
+                                    rh,
+                                    &SubpelPredictParams {
+                                        start_x: sx,
+                                        start_y: sy,
+                                        first_x: fx,
+                                        first_y: fy,
+                                        last_x: lx,
+                                        last_y: ly,
+                                        bit_depth: bd,
+                                        ..full_pel_params(
+                                            interp, size, size, 0, 0, w as i32, rh as i32,
+                                        )
+                                    },
+                                )
+                            });
+                            let at = row * stride + col;
+                            for (i, (&a, &b)) in p0.iter().zip(&p1).enumerate() {
+                                target[at + i / size * stride + i % size] =
+                                    T::try_from_u16(blend_sample(a, b, bd, forward)).unwrap();
+                            }
+                        };
+                        predict([texture, texture], &mut want, st);
+                        predict(other_sources, &mut other_want, st + 1);
                         let at = row * st + col;
-                        for (i, (&a, &b)) in p0.iter().zip(&p1).enumerate() {
-                            want[at + i / size * st + i % size] =
-                                T::try_from_u16(blend_sample(a, b, bd, forward)).unwrap();
-                        }
                         let mut placed = vec![T::default(); size * size];
                         assert!(subpel_compound_cell(
                             [&view; 2],
@@ -778,41 +792,34 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth, widths
                             assert_eq!(s, want[at + i / size * st + i % size]);
                         }
                         assert!(prog.push([row, col], pls));
-                        if prog.len() == 256 {
-                            assert_eq!(
-                                subpel_compound_cells_with(
-                                    crate::test_backend(),
-                                    [Some((&[view, view], &mut got[..], st)), None],
-                                    interp,
-                                    size,
-                                    &mut prog,
-                                    (forward, bd)
-                                )[0],
-                                [u64::MAX; 4]
-                            );
-                            assert_eq!(got, want);
-                            got.fill(T::default());
-                            let mut paired = vec![T::default(); st * (st + 1)];
-                            let written = subpel_compound_cells_with(
-                                crate::test_backend(),
-                                [
-                                    Some((&[view, view], &mut got, st)),
-                                    Some((&other, &mut paired, st + 1)),
-                                ],
-                                interp,
-                                size,
-                                &mut prog,
-                                (forward, bd),
-                            );
-                            assert_eq!(written, [[u64::MAX; 4]; 2]);
-                            let expected = blend_sample(i32::from(max) << 4, 0, bd, forward);
-                            for row in paired.chunks_exact(st + 1) {
-                                assert!(row[..st].iter().all(|v| v.to_u16() == expected));
-                                assert_eq!(row[st], T::default());
-                            }
-                            prog.clear();
-                        }
                     }
+                    assert_eq!(
+                        subpel_compound_cells_with(
+                            crate::test_backend(),
+                            [Some((&[view, view], &mut got[..], st)), None],
+                            interp,
+                            size,
+                            &mut prog,
+                            (forward, bd)
+                        )[0],
+                        [u64::MAX; 4]
+                    );
+                    assert_eq!(got, want);
+                    got.fill(T::default());
+                    let mut paired = vec![T::default(); st * (st + 1)];
+                    let written = subpel_compound_cells_with(
+                        crate::test_backend(),
+                        [
+                            Some((&[view, view], &mut got, st)),
+                            Some((&other, &mut paired, st + 1)),
+                        ],
+                        interp,
+                        size,
+                        &mut prog,
+                        (forward, bd),
+                    );
+                    assert_eq!(written, [[u64::MAX; 4]; 2]);
+                    assert_eq!(paired, other_want);
                     assert_eq!(got, want);
                 }
             }
