@@ -238,40 +238,81 @@ fn corrupted_multi_tile_payload_has_the_same_error_across_worker_widths() {
 }
 
 #[test]
-fn only_idle_parsers_retain_merged_tile_storage() {
+fn merged_tiles_reuse_storage_even_while_the_parser_is_busy() {
     use crate::bitstream::tile_payload::TileTraversalStorage;
     let buffers = crate::support::decode_buffers::DecodeBuffers::new();
     let mut progress = ParseProgress::default();
     assert!(progress.reset(&buffers));
-    buffers.parse_states.lock().push(TileParseState::default());
-    let mut storage = TileTraversalStorage::default();
-    storage.active_source_blocks.reserve(1);
-    let allocation = storage.active_source_blocks.as_ptr();
-    progress.recycle_traversal(storage, None);
-    progress.recycle_traversal(TileTraversalStorage::default(), None);
-    let first = progress.take_parse_state().traversal.unwrap();
-    assert_eq!(first.active_source_blocks.as_ptr(), allocation);
-    assert!(progress.take_parse_state().traversal.is_none());
+    let mut addresses = Vec::new();
+    for _ in 0..8 {
+        let mut storage = TileTraversalStorage::default();
+        storage.active_source_blocks.reserve(1);
+        addresses.push(storage.active_source_blocks.as_ptr());
+        progress.recycle_traversal(storage, None);
+    }
+    for address in addresses.into_iter().rev() {
+        let stored = progress.take_parse_state().traversal;
+        assert_eq!(stored.active_source_blocks.as_ptr(), address);
+    }
+    assert_eq!(
+        progress
+            .take_parse_state()
+            .traversal
+            .active_source_blocks
+            .capacity(),
+        0
+    );
 }
 
 #[test]
-fn published_row_capacity_limits_parse_ahead_until_retirement() {
-    use crate::support::decode_buffers::{DecodeBuffers, MAX_POOL_TOTAL_BYTES, MAX_UNIT_BYTES};
-    let buffers = DecodeBuffers::new();
+fn rows_survive_bursts_above_the_old_byte_and_count_limits() {
+    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
+    let mut rows = Vec::new();
+    for index in 0..1032 {
+        let mut row = buffers.checkout_unit_buffers();
+        row.reserve_for_test(if index < 17 {
+            (2 << 20) / size_of::<i32>() + 1
+        } else {
+            64
+        });
+        rows.push(row);
+    }
+    let addresses: Vec<_> = rows
+        .iter()
+        .map(|row| row.residual_coeffs.as_ptr())
+        .collect();
+    for row in rows {
+        buffers.give_unit_buffers(row);
+    }
+    assert_eq!(buffers.live_units(), 0);
+    for address in addresses.into_iter().rev() {
+        assert_eq!(
+            buffers
+                .take_unit_buffers()
+                .unwrap()
+                .residual_coeffs
+                .as_ptr(),
+            address
+        );
+    }
+    assert!(buffers.take_unit_buffers().is_none());
+}
+
+#[test]
+fn cancelled_large_rows_release_all_pending_buffers() {
+    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
     let mut progress = super::ParseProgress::default();
     assert!(progress.reset(&buffers));
-    let count = MAX_POOL_TOTAL_BYTES / MAX_UNIT_BYTES;
-    progress.reserve(count).unwrap();
-    for index in 0..count {
-        let (mut row, lease) = progress.take_row_buffers();
+    progress.reserve(16).unwrap();
+    for index in 0..16 {
+        let mut row = progress.take_row_buffers();
         row.ordinal = index;
-        row.reserve_for_test(MAX_UNIT_BYTES / size_of::<i32>());
-        assert!(!buffers.unit_budget_full(usize::MAX));
-        progress.publish_row(row, lease).unwrap();
+        row.reserve_for_test((2 << 20) / size_of::<i32>());
+        progress.publish_row(row).unwrap();
     }
-    assert!(buffers.unit_budget_full(usize::MAX));
+    assert_eq!(buffers.live_units(), 16);
     drop(progress.take_row(0).unwrap());
-    assert!(!buffers.unit_budget_full(usize::MAX));
+    assert_eq!(buffers.live_units(), 15);
     progress.fail();
     assert_eq!(buffers.live_units(), 0);
 }
@@ -294,11 +335,10 @@ fn committed_unit_buffers_return_to_the_decode_pool() {
     frames[0].return_row_buffers(spent);
     for cycle in 0..128 {
         let frame = &frames[cycle % 2];
-        let (unit, lease) = frame.take_row_buffers();
+        let unit = frame.take_row_buffers();
         assert_eq!(unit.residual_coeffs.as_ptr(), retained);
         assert!(buffers.take_unit_buffers().is_none());
         frame.return_row_buffers(unit);
-        drop(lease);
     }
 }
 
@@ -313,8 +353,8 @@ fn failed_frame_rows_left_unclaimed_do_not_pin_the_parse_slot() {
         ..Default::default()
     };
     progress.reserve(2).expect("parsed rows");
-    progress.publish_row(row(0), None).expect("first unit");
-    progress.publish_row(row(1), None).expect("second unit");
+    progress.publish_row(row(0)).expect("first unit");
+    progress.publish_row(row(1)).expect("second unit");
     let claimed = progress.take_row(0).expect("published row");
     assert!(progress.reset(&buffers));
     drop(claimed);
@@ -335,23 +375,23 @@ fn out_of_order_units_publish_only_their_contiguous_prefix() {
     };
     progress.reserve(5).expect("parsed rows");
     for (ordinal, watermark) in [(0, 1), (2, 1), (1, 3), (3, 4), (4, 5)] {
-        progress.publish_row(row(ordinal), None).expect("unit slot");
+        progress.publish_row(row(ordinal)).expect("unit slot");
         assert_eq!(progress.cell().current(), watermark);
     }
     assert!(progress.take_row(0).is_some());
     assert!(
-        progress.publish_row(row(0), None).is_err(),
+        progress.publish_row(row(0)).is_err(),
         "a claimed slot stays closed"
     );
     assert!(
-        progress.publish_row(row(3), None).is_err(),
+        progress.publish_row(row(3)).is_err(),
         "a unit publishes once"
     );
     assert!(
-        progress.publish_row(row(5), None).is_err(),
+        progress.publish_row(row(5)).is_err(),
         "no slot past the frame"
     );
-    assert_eq!(progress.take_row(2).map(|(row, _)| row.tile), Some(0));
+    assert_eq!(progress.take_row(2).map(|row| row.tile), Some(0));
 }
 
 #[test]
@@ -481,7 +521,7 @@ fn resolved_record_publication_keeps_the_unit_capacity() {
             .publish_records(&mut row, ChromaFormatIdc::Yuv420)
             .expect("publish records");
         records = core::mem::take(&mut row.filter_records);
-        progress.publish_row(row, None).expect("unit slot");
+        progress.publish_row(row).expect("unit slot");
         assert!(records.tx_skip_records.is_empty());
         assert_eq!(records.tx_skip_records.as_ptr(), storage);
         assert!(records.deblock_blocks.capacity() >= 32);
@@ -565,12 +605,11 @@ fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
     progress.return_row_buffers(first);
     progress.return_row_buffers(second);
 
-    let (popped_second, second_lease) = progress.take_row_buffers();
+    let popped_second = progress.take_row_buffers();
     assert_eq!(popped_second.residual_coeffs.as_ptr(), second_ptr);
-    drop(second_lease);
 
     for _ in 0..64 {
-        let (popped, lease) = progress.take_row_buffers();
+        let popped = progress.take_row_buffers();
         assert_eq!(
             (
                 popped.residual_coeffs.as_ptr(),
@@ -598,6 +637,5 @@ fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
             first_caps
         );
         progress.return_row_buffers(popped);
-        drop(lease);
     }
 }

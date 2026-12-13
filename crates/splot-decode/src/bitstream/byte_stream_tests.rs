@@ -240,25 +240,29 @@ fn reader_units_bounds_oversized_keyframe_buffers_during_inter_frames() {
 }
 
 #[test]
-fn input_scratch_trim_idle_drops_extra_oversized_buffers_after_drain() {
+fn idle_scratch_tracks_record_demand_and_releases_outliers_after_drain() {
     let keyframe = vec![0xAA; 512 * 1024];
     let mut scratch = InputScratch::default();
     let live_a = fill_buffer(&mut scratch.records, &keyframe);
     let live_b = fill_buffer(&mut scratch.records, &keyframe);
     assert_eq!(scratch.records.len(), 2);
     drop((live_a, live_b));
+    scratch.last_record_bytes = keyframe.len();
     scratch.trim_idle();
-    let oversized = scratch
-        .records
-        .iter()
-        .filter(|buf| buf.capacity() >= keyframe.len())
-        .count();
-    assert_eq!(oversized, 1);
+    assert!(
+        scratch
+            .records
+            .iter()
+            .all(|buf| buf.capacity() >= keyframe.len())
+    );
+    scratch.last_record_bytes = 128;
+    scratch.trim_idle();
+    assert!(scratch.records.iter().all(|buf| buf.capacity() == 0));
 }
 
 #[test]
 fn idle_scratch_discards_outlier_records_and_envelopes_but_keeps_live_input() {
-    let capacity = crate::support::decode_buffers::MAX_POOLED_BYTES + 1;
+    let capacity = (16 << 20) + 1;
     let mut scratch = InputScratch::default();
     let live = Arc::new(Vec::with_capacity(capacity));
     scratch.records.push(Arc::clone(&live));

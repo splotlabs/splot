@@ -2176,23 +2176,33 @@ fn banded_trajectory_scratch_and_fields_return_to_decode_buffers() {
 fn temporal_motion_field_retire_bands_recycles_without_double_recycle_on_drop() {
     let buffers = crate::support::decode_buffers::DecodeBuffers::new();
     let pool = Arc::clone(buffers.temporal_cells());
-    let mut field = TemporalMotionField::new_with_metadata_in(
-        32,
-        32,
-        true,
-        (128, 128),
-        &[Some(1)],
-        Some(Arc::clone(&pool)),
-    )
-    .unwrap();
-    let ptr = field.contiguous_cells().as_ptr();
-    field.retire_bands();
-    let recycled = pool.take().unwrap();
-    assert_eq!(recycled.as_ptr(), ptr);
-    assert!(pool.take().is_none());
-
-    drop(field);
-    assert!(pool.take().is_none());
+    let mut fields: Vec<_> = (0..32)
+        .map(|_| {
+            TemporalMotionField::new_with_metadata_in(
+                32,
+                32,
+                true,
+                (128, 128),
+                &[Some(1)],
+                Some(Arc::clone(&pool)),
+            )
+            .unwrap()
+        })
+        .collect();
+    let addresses: Vec<_> = fields
+        .iter()
+        .map(|field| field.contiguous_cells().as_ptr())
+        .collect();
+    for field in &mut fields {
+        field.retire_bands();
+    }
+    for address in addresses.into_iter().rev() {
+        let recycled = pool.lock().pop().unwrap();
+        assert_eq!(recycled.as_ptr(), address);
+    }
+    assert!(pool.lock().is_empty());
+    drop(fields);
+    assert!(pool.lock().is_empty());
 }
 
 #[test]
@@ -2231,7 +2241,7 @@ fn banded_projection_returns_scratch_and_fields_on_error() {
     });
     assert!(result.is_err());
     assert!(buffers.take_trajectory_fields().is_some());
-    assert!(buffers.take_trajectory_scratch().capacity_bytes() > 0);
+    assert!(buffers.take_trajectory_scratch().positions.capacity() > 0);
 }
 
 #[test]

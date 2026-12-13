@@ -11,7 +11,7 @@ use super::{
     MotionVector, MvBlockContext, NeighbourCell, NeighbourMvGrid, RelativeProbe, TIP_REF_FRAME,
     WarpSubMvWalk,
 };
-use crate::support::decode_buffers::{BufferPool, DecodeBuffers, TemporalCellPool};
+use crate::support::decode_buffers::{DecodeBuffers, TemporalCellPool};
 use band::BandCells;
 pub use band::TemporalMotionBand;
 pub use band_plan::{BandTrajectoriesGuard, TemporalBandPlan, TemporalMvView};
@@ -116,7 +116,7 @@ fn allocate_temporal_grid<T>(
     mi_rows: usize,
     mi_cols: usize,
     fill: T,
-    pool: Option<&BufferPool<Vec<T>>>,
+    pool: Option<&parking_lot::Mutex<Vec<Vec<T>>>>,
 ) -> Option<(usize, usize, Vec<T>)>
 where
     T: Clone + Send + 'static,
@@ -125,7 +125,7 @@ where
     let height8 = mi_rows.div_ceil(2);
     let cells = width8.checked_mul(height8)?;
     let mut grid = match pool {
-        Some(pool) => pool.take().unwrap_or_default(),
+        Some(pool) => pool.lock().pop().unwrap_or_default(),
         None => crate::support::reusable_scratch::take_pooled_vec(cells),
     };
     grid.try_reserve_exact(cells).ok()?;
@@ -140,10 +140,9 @@ fn recycle_temporal_motion_cells(
     match pool {
         Some(pool) => {
             cells.clear();
-            let bytes = cells
-                .capacity()
-                .saturating_mul(core::mem::size_of::<StoredTemporalCell>());
-            pool.give(cells, bytes);
+            if cells.capacity() != 0 {
+                pool.lock().push(cells);
+            }
         }
         None => crate::support::reusable_scratch::recycle_pooled_vec(cells),
     }

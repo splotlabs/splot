@@ -963,6 +963,7 @@ fn decode_frames_in_order(
             break;
         };
         let bytes = input.bytes.view();
+        retained.input_scratch.last_record_bytes = bytes.bytes().len();
         eof = ByteOffset::new(bytes.end());
         let mut obus = recycle(core::mem::take(&mut retained.input_scratch.obus));
         let mut selected = recycle(core::mem::take(&mut retained.input_scratch.selected));
@@ -1567,6 +1568,8 @@ fn decode_unit<'a>(
                         },
                         ivf_frame_index,
                     )?;
+                    inter_state.header_state.saved_gm = None;
+                    inter_state.header_state.lr_frame_filter_taps = None;
                     if initializing_layer {
                         layer.in_band_long_term_prelude.validate_required(
                             &inter_core,
@@ -2029,9 +2032,11 @@ fn decode_unit<'a>(
                     }
                 }
                 if !initializing_layer && let Some(layer) = xlayers.get_mut(candidate_xlayer) {
-                    layer.sequence = key_sequence;
+                    if layer.sequence != key_sequence {
+                        layer.sequence = key_sequence;
+                        layer.shared_sequence = None;
+                    }
                     layer.sequence_location = sequence_location;
-                    layer.shared_sequence = None;
                 }
                 xlayers
                     .observe_suffix_for_xlayer(frame_suffix(obus, position), candidate_xlayer)?;

@@ -62,6 +62,9 @@ impl RuntimeReferenceBuffer {
             .or_else(|| self.motion_spare.take());
         if self.len() == next.len() {
             next.lr_frame_filter_spares = core::mem::take(&mut self.lr_frame_filter_spares);
+            if let Some(taps) = self.header.lr_frame_filter_taps.take() {
+                next.lr_frame_filter_spares.push(taps);
+            }
         }
         *self = next;
     }
@@ -308,24 +311,30 @@ fn set_lr_frame_filter_taps(
     slot: usize,
     update: &FrameRefUpdate<'_>,
 ) {
-    let table = table
-        .get_or_insert_with(|| core::iter::repeat_n(NO_LR_FRAME_FILTER_TAPS, slot_count).collect());
-    if Arc::get_mut(table).is_none() {
-        let free = spares
-            .iter()
-            .position(|spare| Arc::strong_count(spare) == 1 && spare.len() == table.len());
-        let fresh = match free.map(|index| spares.swap_remove(index)) {
-            Some(mut spare) => {
-                if let Some(taps) = Arc::get_mut(&mut spare) {
-                    taps.copy_from_slice(table);
-                }
-                spare
+    if table.as_mut().and_then(Arc::get_mut).is_none() {
+        let free = spares.iter_mut().enumerate().find_map(|(index, spare)| {
+            let taps = Arc::get_mut(spare).filter(|taps| taps.len() == slot_count)?;
+            if let Some(old) = table.as_deref() {
+                taps.copy_from_slice(old);
+            } else {
+                taps.fill(NO_LR_FRAME_FILTER_TAPS);
             }
-            None => Arc::from(&**table),
+            Some(index)
+        });
+        let fresh = match (free, table.as_deref()) {
+            (Some(index), _) => spares.swap_remove(index),
+            (None, Some(old)) => Arc::from(old),
+            (None, None) => core::iter::repeat_n(NO_LR_FRAME_FILTER_TAPS, slot_count).collect(),
         };
-        spares.push(core::mem::replace(table, fresh));
+        if let Some(previous) = table.replace(fresh) {
+            spares.push(previous);
+        }
     }
-    if let Some(taps) = Arc::get_mut(table).and_then(|taps| taps.get_mut(slot)) {
+    if let Some(taps) = table
+        .as_mut()
+        .and_then(Arc::get_mut)
+        .and_then(|taps| taps.get_mut(slot))
+    {
         for (plane, bank) in taps.iter_mut().zip(update.lr_banks) {
             plane.truncate(0);
             if let Some(bank) = bank {

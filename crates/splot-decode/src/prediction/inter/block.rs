@@ -6,7 +6,7 @@ use std::sync::Arc;
 pub(crate) use tile::TileWalkParams;
 pub(crate) use tile::publish_tile_geometry;
 pub(crate) use tile::{
-    InterReconScratchPool, ParseProgress, ReconRow, TileParseState,
+    InterReconScratchPool, ParseProgress, ReconRow, TileParsePool,
     invalid_inter_tile_scheduling_state,
 };
 
@@ -181,8 +181,6 @@ impl InterFilterInputs {
     }
 }
 
-const MAX_SPARE_FILTER_RECORDS: usize = 16;
-
 #[derive(Default)]
 pub struct InterDecodeScratch<T: ReconSample> {
     tile: Option<tile::TileDecodeScratch<T>>,
@@ -235,9 +233,7 @@ impl<T: ReconSample> InterDecodeScratch<T> {
         &mut self,
         records: crate::filters::wienerns_lr::FrameFilterRecords,
     ) {
-        if self.frame_filter_records.len() < MAX_SPARE_FILTER_RECORDS {
-            self.frame_filter_records.push(records);
-        }
+        self.frame_filter_records.push(records);
     }
 }
 

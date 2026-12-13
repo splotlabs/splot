@@ -33,11 +33,9 @@ thread_local! {
         std::cell::RefCell::new(WienerNsLumaScratch::default());
     static WIENER_NS_CHROMA_SCRATCH: std::cell::RefCell<WienerNsChromaScratch> =
         std::cell::RefCell::new(WienerNsChromaScratch::default());
-    static LR_SOURCE_SCRATCH: std::cell::Cell<Option<Box<LrSourceScratch>>> =
-        const { std::cell::Cell::new(None) };
+    static LR_SOURCE_SCRATCH: std::cell::RefCell<LrSourceScratch> =
+        std::cell::RefCell::new(LrSourceScratch::default());
 }
-
-const MAX_RETAINED_LR_SCRATCH_ELEMENTS: usize = 64 * 1024;
 
 #[derive(Default)]
 struct LrSourceScratch {
@@ -161,20 +159,6 @@ impl<'a, T: ReconSample> LrFrame<'a, T> {
     }
 }
 
-impl LrSourceScratch {
-    fn is_bounded(&self) -> bool {
-        [
-            self.primary.capacity(),
-            self.secondary.capacity(),
-            self.primary8.capacity(),
-            self.secondary8.capacity(),
-            self.cell_subclasses.capacity(),
-        ]
-        .into_iter()
-        .all(|capacity| capacity <= MAX_RETAINED_LR_SCRATCH_ELEMENTS)
-    }
-}
-
 fn lr_window_error(error: ReconError) -> crate::error::DecodeError {
     match error {
         ReconError::WorkspaceAllocationFailed { .. } => error.into(),
@@ -189,17 +173,6 @@ fn lr_plane_window_error(error: &ReconError, plane: PlaneId) -> crate::error::De
         }
         _ => super::lr_pipeline_state_error(),
     }
-}
-
-fn with_lr_source_scratch<R>(f: impl FnOnce(&mut LrSourceScratch) -> R) -> R {
-    LR_SOURCE_SCRATCH.with(|slot| {
-        let mut scratch = slot.take().unwrap_or_default();
-        let result = f(&mut scratch);
-        if scratch.is_bounded() {
-            slot.set(Some(scratch));
-        }
-        result
-    })
 }
 
 /// The frame filter bank's coefficients, one entry per class.
@@ -1313,7 +1286,7 @@ impl StripeChain<'_> {
         let block_y = usize_to_isize_recon(clipped.y, "chroma LR block y")
             .map_err(|_| super::lr_pipeline_state_error())?;
         let mi_rows = self.luma_height.div_ceil(MI_SIZE);
-        with_lr_source_scratch(|scratch| -> Result<()> {
+        with_reusable_scratch(&LR_SOURCE_SCRATCH, |scratch| -> Result<()> {
             let LrSourceScratch {
                 primary,
                 secondary,
@@ -1456,7 +1429,7 @@ impl StripeChain<'_> {
             LumaLrKind::PcWiener { .. } => PC_WIENER_FILTER_TAP_RADIUS,
             LumaLrKind::WienerNonsep { .. } => WIENER_NS_LUMA_TAP_RADIUS,
         };
-        with_lr_source_scratch(|scratch| -> Result<()> {
+        with_reusable_scratch(&LR_SOURCE_SCRATCH, |scratch| -> Result<()> {
             let LrSourceScratch {
                 primary,
                 primary8,

@@ -17,19 +17,10 @@ impl<T: Send + 'static> PooledVec for Vec<T> {
     }
 }
 
-pub(crate) type ErasedVecSlot = Option<Box<dyn PooledVec>>;
-
-/// Retained per-thread frame- and tile-sized cell buffers, keyed by cell type.
-///
-/// Decoding rebuilds the same handful of area-sized grids for every tile and every frame -- the frontier cursor's MI grids, the coalesced MI-size store, the frame segment-id map, the temporal motion field. Each is one allocation of tens to hundreds of kilobytes whose contents are overwritten anyway, so they are taken from here and returned on drop.
-const POOLED_VEC_SLOTS: usize = 32;
-
-/// Buffers larger than this are let go rather than held for the process's life.
-const MAX_POOLED_VEC_CELLS: usize = 1 << 24;
+pub(crate) type ReusableVecs = Vec<Box<dyn PooledVec>>;
 
 thread_local! {
-    static POOLED_VECS: RefCell<[ErasedVecSlot; POOLED_VEC_SLOTS]> =
-        const { RefCell::new([const { None }; POOLED_VEC_SLOTS]) };
+    static POOLED_VECS: RefCell<ReusableVecs> = const { RefCell::new(Vec::new()) };
 }
 
 /// Takes a spare buffer of `T` holding at least `cells` but not twice that, or else the largest smaller spare, or else the smallest larger one.
@@ -41,7 +32,7 @@ pub(crate) fn take_pooled_vec<T: Send + 'static>(cells: usize) -> Vec<T> {
             slots
                 .borrow_mut()
                 .iter_mut()
-                .filter_map(|slot| (slot.as_deref_mut()? as &mut dyn Any).downcast_mut::<Vec<T>>())
+                .filter_map(|slot| (slot.as_mut() as &mut dyn Any).downcast_mut::<Vec<T>>())
                 .filter(|spare| spare.capacity() > 0)
                 .min_by_key(|spare| match spare.capacity() {
                     capacity if capacity >= cells && capacity / 2 <= cells => (0, capacity),
@@ -56,18 +47,16 @@ pub(crate) fn take_pooled_vec<T: Send + 'static>(cells: usize) -> Vec<T> {
 
 /// Offers `cells` back to this thread's spare set.
 pub(crate) fn recycle_pooled_vec<T: Send + 'static>(mut cells: Vec<T>) {
-    if cells.capacity() == 0 || cells.capacity() > MAX_POOLED_VEC_CELLS {
+    if cells.capacity() == 0 {
         return;
     }
     cells.clear();
     let _ = POOLED_VECS.try_with(|slots| recycle_reusable_vec(slots, &mut cells));
 }
 
-pub(crate) fn take_reusable_vec<T: Send + 'static, const N: usize>(
-    cell: &RefCell<[ErasedVecSlot; N]>,
-) -> Vec<T> {
+pub(crate) fn take_reusable_vec<T: Send + 'static>(cell: &RefCell<ReusableVecs>) -> Vec<T> {
     let mut samples = Vec::new();
-    if let Some(cached) = cell.borrow_mut().iter_mut().flatten().find_map(|slot| {
+    if let Some(cached) = cell.borrow_mut().iter_mut().find_map(|slot| {
         (slot.as_mut() as &mut dyn Any)
             .downcast_mut::<Vec<T>>()
             .filter(|samples| samples.capacity() > 0)
@@ -77,25 +66,24 @@ pub(crate) fn take_reusable_vec<T: Send + 'static, const N: usize>(
     samples
 }
 
-pub(crate) fn recycle_reusable_vec<T: Send + 'static, const N: usize>(
-    cell: &RefCell<[ErasedVecSlot; N]>,
+pub(crate) fn recycle_reusable_vec<T: Send + 'static>(
+    cell: &RefCell<ReusableVecs>,
     samples: &mut Vec<T>,
 ) {
     if samples.capacity() == 0 {
         return;
     }
     let mut slots = cell.borrow_mut();
-    if let Some(cached) = slots.iter_mut().flatten().find_map(|slot| {
+    if let Some(cached) = slots.iter_mut().find_map(|slot| {
         (slot.as_mut() as &mut dyn Any)
             .downcast_mut::<Vec<T>>()
             .filter(|samples| samples.capacity() == 0)
     }) {
         std::mem::swap(samples, cached);
-    } else if let Some(slot) = slots
-        .iter_mut()
-        .find(|slot| slot.as_ref().is_none_or(|entry| entry.is_empty_capacity()))
-    {
-        *slot = Some(Box::new(std::mem::take(samples)));
+    } else if let Some(slot) = slots.iter_mut().find(|slot| slot.is_empty_capacity()) {
+        *slot = Box::new(std::mem::take(samples));
+    } else {
+        slots.push(Box::new(std::mem::take(samples)));
     }
 }
 
@@ -136,11 +124,11 @@ mod tests {
     #[test]
     fn drained_tombstone_slots_are_reclaimed_by_other_types() {
         let reused_capacity = std::thread::spawn(|| {
-            for _ in 0..super::POOLED_VEC_SLOTS {
+            for _ in 0..64 {
                 recycle_pooled_vec(Vec::<u16>::with_capacity(64));
             }
-            for _ in 0..super::POOLED_VEC_SLOTS {
-                let _ = take_pooled_vec::<u16>(64);
+            for _ in 0..64 {
+                assert!(take_pooled_vec::<u16>(64).capacity() >= 64);
             }
             recycle_pooled_vec(Vec::<u32>::with_capacity(128));
             take_pooled_vec::<u32>(128).capacity()

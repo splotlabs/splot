@@ -191,25 +191,6 @@ pub(crate) struct OwnedDeblockRecords {
     pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
 }
 
-/// Capacity cap for recycled streamed deblock record buffers: large enough that
-/// steady-state 1080p/4K frames never churn allocator magazines, while still
-/// trimming pathological multi-megabyte bursts.
-const MAX_STREAMED_DEBLOCK_CAP: usize = 65_536;
-
-/// Clears streamed deblock record buffers and trims runaway capacity from an
-/// earlier whole-frame parse burst so recycled slots stay bounded.
-pub(crate) fn clear_streamed_deblock_records(
-    blocks: &mut Vec<DeblockBlock>,
-    chroma: &mut ChromaDeblockRecords,
-) {
-    for buf in [blocks, chroma] {
-        buf.clear();
-        if buf.capacity() > MAX_STREAMED_DEBLOCK_CAP * 2 {
-            buf.shrink_to(MAX_STREAMED_DEBLOCK_CAP);
-        }
-    }
-}
-
 impl OwnedDeblockRecords {
     /// Takes a frame's deblock storage; `clear_records` empties the record
     /// lists for streamed split-frame decoding.
@@ -219,7 +200,7 @@ impl OwnedDeblockRecords {
     ) -> Self {
         let buffers = records.buffers.clone();
         let mut grids = core::mem::take(&mut records.deblock_grids);
-        if grids.capacity_bytes() == 0
+        if !grids.has_storage()
             && let Some(pool) = &buffers
         {
             grids = pool.take_deblock_grids();
@@ -234,7 +215,8 @@ impl OwnedDeblockRecords {
         };
         if clear_records {
             storage.has_sub_pu = [false; 2];
-            clear_streamed_deblock_records(&mut storage.blocks, &mut storage.chroma);
+            storage.blocks.clear();
+            storage.chroma.clear();
         }
         storage
     }
@@ -706,7 +688,8 @@ impl FrameDeblock {
         self.release_grids(&mut grids);
         let mut records = core::mem::take(&mut self.records);
         if self.streamed {
-            clear_streamed_deblock_records(&mut records.blocks, &mut records.chroma);
+            records.blocks.clear();
+            records.chroma.clear();
         }
         if let Some(buffers) = records.buffers.take() {
             buffers.give_deblock_grids(grids);

@@ -1215,7 +1215,7 @@ fn switchable_luma_dispatches_mixed_units_from_one_snapshot() {
     let mut pc_block = block(0, 0, 0);
     pc_block.restoration_type = crate::bitstream::tile_payload::LrUnitRestorationType::PcWiener;
     let wiener_ns_block = block(0, 8, 0);
-    with_lr_source_scratch(|scratch| {
+    with_reusable_scratch(&LR_SOURCE_SCRATCH, |scratch| {
         scratch.cell_subclasses.resize(32, u8::MAX);
     });
     let mixed_luma = apply_luma_lr(
@@ -1762,24 +1762,15 @@ fn lr_source_rows_reuse_storage_after_an_error() {
 }
 
 #[test]
-fn lr_source_scratch_does_not_retain_oversized_buffers() {
-    LR_SOURCE_SCRATCH.with(|slot| slot.set(None));
-    with_lr_source_scratch(|scratch| {
-        scratch
-            .primary
-            .try_reserve_exact(MAX_RETAINED_LR_SCRATCH_ELEMENTS + 1)
-            .unwrap();
-    });
-    LR_SOURCE_SCRATCH.with(|slot| assert!(slot.take().is_none()));
-
-    let allocation = with_lr_source_scratch(|scratch| {
-        scratch.primary.try_reserve_exact(16).unwrap();
+fn lr_source_scratch_reuses_large_buffers_across_smaller_requests() {
+    let allocation = with_reusable_scratch(&LR_SOURCE_SCRATCH, |scratch| {
+        scratch.primary.try_reserve_exact(65_537).unwrap();
         scratch.primary.as_ptr()
     });
-    with_lr_source_scratch(|scratch| {
+    with_reusable_scratch(&LR_SOURCE_SCRATCH, |scratch| {
+        scratch.primary.try_reserve_exact(16).unwrap();
         assert_eq!(scratch.primary.as_ptr(), allocation);
     });
-    LR_SOURCE_SCRATCH.with(|slot| slot.set(None));
 }
 
 #[test]

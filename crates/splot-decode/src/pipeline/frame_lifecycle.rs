@@ -18,8 +18,7 @@ use splot_core::headers::frame::{
     ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{
-    ChromaFormatIdc, CroppingWindow, MAX_REF_FRAMES, ProfileIdc, SequenceHeader,
-    parse_sequence_header_reusing,
+    ChromaFormatIdc, CroppingWindow, ProfileIdc, SequenceHeader, parse_sequence_header_reusing,
 };
 use splot_core::hls::MultiFrameHeaderRecord;
 use splot_core::ivf::IvfHeader;
@@ -191,9 +190,7 @@ pub(super) struct FilmGrainSlots {
 impl FilmGrainSlots {
     pub(super) fn retire(mut self, grain: &mut Vec<Self>) {
         for slot in &mut self.models {
-            if let Some(slot) = slot.take()
-                && self.retired.len() < MAX_REF_FRAMES
-            {
+            if let Some(slot) = slot.take() {
                 self.retired.push(slot.model);
             }
         }
@@ -278,9 +275,7 @@ impl FilmGrainSlots {
             } else {
                 let next = Arc::new(core::mem::take(&mut update.model));
                 let old = core::mem::replace(&mut slot.model, next);
-                if self.retired.len() < MAX_REF_FRAMES {
-                    self.retired.push(old);
-                }
+                self.retired.push(old);
             }
         }
         Ok(())

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-pub(crate) use block::{ParseProgress, ReconRow, TileParseState};
+pub(crate) use block::{ParseProgress, ReconRow, TileParsePool};
 use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
 use std::sync::Arc;
@@ -1343,7 +1343,6 @@ impl ReferenceMetadata {
 
     fn retire_handles(&mut self) {
         self.ref_frame_info = Default::default();
-        self.header_state.lr_frame_filter_taps = None;
         self.ref_frame_cdfs = RefSlots::default();
         self.ref_ccso_headers = RefSlots::default();
         self.ref_ccso_unit_grids = RefSlots::default();
@@ -2354,8 +2353,8 @@ pub use frame_products::{
 };
 pub use frame_walk::FrameDecodeGeometry;
 pub(crate) use frame_walk::{
-    DeferredInterWalk, InterFrameStart, InterWalkEarly, PendingInterWalk, TileParseJobs,
-    TileParseOutcome, splittable_inter_frame,
+    DeferredInterWalk, InterFrameStart, InterWalkEarly, TileParseJobs, TileParseOutcome,
+    splittable_inter_frame,
 };
 use layer_dependencies::{
     validate_inter_layer_dependencies, validate_obu_layer_ids, validate_sef_layer_dependency,

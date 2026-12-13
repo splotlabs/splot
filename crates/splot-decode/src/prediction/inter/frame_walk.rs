@@ -676,17 +676,7 @@ impl TileParseJobs {
 
     pub(crate) fn fail(&self) {
         if self.rest.write().take().is_some() {
-            self.clear_jobs();
-        }
-    }
-
-    fn clear_jobs(&self) {
-        use crate::support::decode_buffers::{MAX_UNIT_BYTES, capacity_bytes};
-        let mut jobs = self.parse_progress.jobs.lock();
-        if capacity_bytes(&jobs) > MAX_UNIT_BYTES {
-            *jobs = Vec::new();
-        } else {
-            jobs.clear();
+            self.parse_progress.jobs.lock().clear();
         }
     }
 
@@ -771,16 +761,16 @@ impl TileParseJobs {
                     ..
                 } = rest.take().ok_or_else(invalid)?;
                 drop(rest);
-                let parse = parser.finish(
-                    &mut work_units,
-                    records,
-                    &self.core,
-                    self.previous_segment_ids.as_ref(),
-                    &self.parse_progress,
-                    products,
-                );
-                self.clear_jobs();
-                let parse = parse?;
+                let parse = parser
+                    .finish(
+                        &mut work_units,
+                        records,
+                        &self.core,
+                        self.previous_segment_ids.as_ref(),
+                        &self.parse_progress,
+                        products,
+                    )
+                    .inspect_err(|_| self.parse_progress.jobs.lock().clear())?;
                 crate::bitstream::tile_payload::retire_work_units(
                     &mut work_units,
                     &mut payload_scratch,
@@ -874,7 +864,6 @@ fn scheduled_recon_band<T: ReconSample>(
     spare: &mut Option<CurrentFrameWorkspace<T>>,
 ) -> Result<Option<CurrentFrameWorkspace<T>>> {
     if !block::global_intrabc_enabled(intrabc) {
-        *spare = None;
         return Ok(None);
     }
     Ok(Some(CurrentFrameWorkspace::new_band(
@@ -934,5 +923,12 @@ mod tests {
             .expect("global intrabc")
             .expect("global intrabc allocates full band");
         assert_eq!(band.info(), info);
+        spare = Some(band);
+        assert!(
+            scheduled_recon_band(None, info, KernelSelection::default(), &mut spare)
+                .expect("borrowed rows")
+                .is_none()
+        );
+        assert!(spare.is_some());
     }
 }
