@@ -85,12 +85,12 @@ impl<F: Fn(CodedFrameEvent) + Send + Sync> DecodeObserver for CodedFrameObserver
             }),
         });
         if header.obu_type.is_tile_group() {
-            for group in tile_group_continuations(bytes, candidate) {
+            for (_, group) in tile_group_continuations(bytes, candidate) {
                 (self.0)(CodedFrameEvent::Continuation {
                     coded: provenance.coded,
                     obu: ObuLocation {
                         user_data: provenance.coded.user_data,
-                        offset: ByteOffset::new(group.offset().get() - bytes.base()),
+                        offset: ByteOffset::new(group.offset.get() - bytes.base()),
                     },
                 });
             }
@@ -185,6 +185,14 @@ impl DecodeSession {
     }
     pub(super) fn keep(&self, retained: RetainedDecode) {
         *self.retained.lock() = Some(retained);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn envelope_capacity(&self) -> usize {
+        self.retained
+            .lock()
+            .as_ref()
+            .map_or(0, |state| state.input_scratch.obus.capacity())
     }
 
     #[cfg(test)]

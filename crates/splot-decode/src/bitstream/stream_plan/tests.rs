@@ -584,11 +584,13 @@ fn replanned(
     let mut scan = CandidateScan::new(&DecodeOptions::default());
     let (mut candidates, mut continuations) = (Vec::new(), Vec::new());
     for &(bytes, frame) in units {
+        let mut obus = crate::bitstream::byte_stream::unit_obus(bytes);
         while let Some(candidate) = scan
-            .next(bytes, frame, crate::DecodeLimits::default())
+            .next(&mut obus, frame, crate::DecodeLimits::default())
             .unwrap()
         {
-            continuations.extend(tile_group_continuations(bytes, &candidate));
+            continuations
+                .extend(tile_group_continuations(bytes, &candidate).map(|(group, _)| group));
             candidates.push(candidate);
         }
     }
@@ -680,7 +682,7 @@ fn embedded_and_extended_layer_planning_and_filtering() {
         tile_group_continuations(embedded.as_slice().into(), all_plan.obus().nth(3).unwrap())
             .collect();
     assert_eq!(conts.len(), 1);
-    assert_eq!(conts[0].header().embedded_layer_id.get(), 1);
+    assert_eq!(conts[0].1.header.embedded_layer_id.get(), 1);
     let base_plan = plan_both(
         &embedded,
         &DecodeOptions::default().with_embedded_layer_selection(EmbeddedLayerSelection::BASE_ONLY),

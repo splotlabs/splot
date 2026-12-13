@@ -1557,13 +1557,33 @@ pub(crate) fn parse_validated_inter_frame_core<'a>(
     resolve_mfh: impl FnOnce(MfhId) -> Result<&'a MultiFrameHeaderRecord>,
     frame_index: Option<usize>,
 ) -> Result<FrameHeaderCore> {
-    let mut core = parse_inter_frame_activation(
+    let core = parse_inter_frame_activation(
         envelope,
         sequence,
         reference,
         first_picture_in_tu,
         frame_index,
     )?;
+    resolve_inter_frame_core(
+        core,
+        envelope,
+        sequence,
+        reference,
+        first_picture_in_tu,
+        resolve_mfh,
+        frame_index,
+    )
+}
+
+pub(crate) fn resolve_inter_frame_core<'a>(
+    mut core: FrameHeaderCore,
+    envelope: ObuEnvelope<'_>,
+    sequence: &SequenceHeader,
+    reference: &ReferenceMetadata,
+    first_picture_in_tu: bool,
+    resolve_mfh: impl FnOnce(MfhId) -> Result<&'a MultiFrameHeaderRecord>,
+    frame_index: Option<usize>,
+) -> Result<FrameHeaderCore> {
     if !core.cur_mfh_id.is_zero() {
         let record = resolve_mfh(core.cur_mfh_id)?;
         core = parse_inter_or_sef_core(

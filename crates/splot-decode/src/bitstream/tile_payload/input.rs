@@ -511,8 +511,8 @@ pub(crate) fn plan_derived_tile_payload_boundary_with_scratch<'payload>(
     let super::TilePayloadScratch {
         framing,
         work_units,
-        continuation_work_units: _,
         tile_cdfs,
+        ..
     } = scratch;
     let boundary_input = TilePayloadBoundaryInput::new(
         payload,
@@ -530,15 +530,7 @@ pub(crate) fn plan_derived_tile_payload_boundary_with_scratch<'payload>(
 
     let mut plan =
         super::plan_tile_payload_boundary_with_storage(&boundary_input, work_units, tile_cdfs)?;
-    let base = payload_base
-        .get()
-        .checked_sub(input.input_bytes.base())
-        .and_then(|base| usize::try_from(base).ok())
-        .ok_or(DecodeLimitError::HostAllocationTooLarge {
-            name: DecodeLimitName::MaxTilePayloadBytes,
-            actual: payload_base.get(),
-        })?;
-    plan.rebase_payload(input.input_bytes.bytes(), base)?;
+    plan.payload = input.input_bytes;
     if input.facts.use_bru {
         plan.set_bru_tile_actives(&bru_tile_actives);
     }

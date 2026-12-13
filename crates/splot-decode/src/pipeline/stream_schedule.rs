@@ -3,233 +3,72 @@
 
 //! Runtime stream and frame-unit scheduling.
 
-use super::{PipelineFrameRate, unsupported, unsupported_at};
+use super::{unsupported, unsupported_at};
 
 use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{FrameHeaderPrefix, parse_frame_header_prefix};
 use splot_core::headers::sequence::SequenceHeaderId;
 use splot_core::hls::{MfhId, parse_multi_frame_header};
-use splot_core::ivf::IvfHeader;
 use splot_core::span::ByteOffset;
 use splot_core::types::{GLOBAL_XLAYER_ID, ObuType};
 
-use crate::bitstream::byte_stream::{SourceUnit, UnitBytes, UnitSource, recycle, runtime_obus};
+use crate::DecodePlannedObu;
 use crate::bitstream::stream_plan::{
-    ActiveLayerFilter, CandidateScan, DecodeSourceIssue, is_tile_group_continuation,
+    ActiveLayerFilter, DecodeSourceIssue, is_coded_frame_obu, is_tile_group_continuation,
 };
 use crate::error::{DecodeError, Result};
 use crate::support::missing_capability_message;
-use crate::{DecodeLimits, DecodeOptions, DecodePlannedObu};
 
-type OnSkippedTuFn<'a> = dyn FnMut(&UnitBytes, &[ObuEnvelope<'_>], bool, bool) -> Result<()> + 'a;
-
-pub(super) struct RuntimeStream<'a> {
-    source: &'a mut dyn UnitSource,
-    buffers: &'a mut Vec<std::sync::Arc<Vec<u8>>>,
-    limits: DecodeLimits,
-    current: Option<SourceUnit>,
-    checked_rap_flags: Option<(bool, bool)>,
-    record: usize,
-    scan: CandidateScan,
+pub(super) fn skipped_leading_unit(
+    filter: &ActiveLayerFilter,
+    obus: &mut Vec<ObuEnvelope<'_>>,
+) -> Result<Option<(bool, bool)>> {
+    if filter.extended_filtering_disabled()
+        || !obus
+            .first()
+            .is_some_and(|env| env.header.obu_type == ObuType::TemporalDelimiter)
+    {
+        return Ok(None);
+    }
+    let mut saw_frame = false;
+    for env in obus
+        .iter()
+        .filter(|env| is_coded_frame_obu(env.header.obu_type))
+    {
+        if filter.is_xlayer_selected(env.header.extended_layer_id) {
+            return Ok(None);
+        }
+        saw_frame = true;
+    }
+    if !saw_frame {
+        return Ok(None);
+    }
+    let flags = check_unit(obus, None)?;
+    obus.retain(|env| filter.is_obu_selected(env.header));
+    Ok(Some(flags))
 }
 
-impl<'a> RuntimeStream<'a> {
-    pub(super) fn new(
-        source: &'a mut dyn UnitSource,
-        buffers: &'a mut Vec<std::sync::Arc<Vec<u8>>>,
-        options: &DecodeOptions,
-    ) -> Self {
-        Self {
-            source,
-            buffers,
-            limits: options.limits(),
-            current: None,
-            checked_rap_flags: None,
-            record: 0,
-            scan: CandidateScan::new(options),
-        }
-    }
-    pub(super) const fn layer_filter(&self) -> &ActiveLayerFilter {
-        self.scan.layer_filter()
-    }
-    pub(super) fn ivf_header(&self) -> Option<IvfHeader> {
-        self.source.ivf_header()
-    }
-    pub(super) fn frame_rate(&self) -> PipelineFrameRate {
-        self.ivf_header().map_or(
-            PipelineFrameRate::ANNEX_B_DEFAULT,
-            PipelineFrameRate::from_ivf_header,
-        )
-    }
-    pub(super) fn props(&self) -> crate::DataProps {
-        self.current
-            .as_ref()
-            .map_or_else(crate::DataProps::default, |unit| unit.props)
-    }
-
-    fn advance(&mut self, settle: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
-        while self.source.await_input() {
-            settle()?;
-        }
-        let Some(unit) = self.source.next_unit(self.buffers)? else {
-            return Ok(false);
-        };
-        self.checked_rap_flags = None;
-        if self.current.replace(unit).is_some() {
-            self.record += 1;
-        }
-        Ok(true)
-    }
-    pub(super) fn first_unit(&mut self) -> Result<Option<UnitBytes>> {
-        Ok(self
-            .advance(&mut || Ok(()))?
-            .then(|| self.current.as_ref().map(|unit| unit.bytes.clone()))
-            .flatten())
-    }
-
-    fn next_in_unit(&mut self) -> Result<Option<(DecodePlannedObu, UnitBytes)>> {
-        let Some(unit) = &self.current else {
-            return Ok(None);
-        };
-        Ok(self
-            .scan
-            .next(unit.bytes.view(), unit.ivf_frame, self.limits)?
-            .map(|found| (found, unit.bytes.clone())))
-    }
-    pub(super) fn first_candidate(&mut self) -> Result<Result<DecodePlannedObu>> {
-        Ok(self
-            .next_in_unit()?
-            .map(|(candidate, _)| candidate)
-            .ok_or_else(|| {
-                unsupported(
-                    "missing_frame_candidate",
-                    None,
-                    "decode runtime requires one selected key frame candidate",
-                )
-            }))
-    }
-    pub(super) fn skipped_leading_unit<'b>(
-        &self,
-        unit: &'b UnitBytes,
-        buffer: &mut Vec<ObuEnvelope<'b>>,
-    ) -> Result<Option<(bool, bool)>> {
-        let filter = self.scan.layer_filter();
-        if filter.extended_filtering_disabled()
-            || runtime_obus(unit.view(), buffer).is_err()
-            || !buffer
-                .first()
-                .is_some_and(|env| env.header.obu_type == ObuType::TemporalDelimiter)
-        {
-            return Ok(None);
-        }
-        let mut saw_frame = false;
-        for env in buffer
+pub(super) fn filter_record<'a>(
+    filter: &ActiveLayerFilter,
+    obus: &[ObuEnvelope<'a>],
+    storage: &mut Vec<ObuEnvelope<'a>>,
+) -> Result<bool> {
+    let Some(first) = obus
+        .iter()
+        .position(|env| !filter.is_obu_selected(env.header))
+    else {
+        return Ok(false);
+    };
+    storage.clear();
+    for &env in obus[..first].iter().chain(
+        obus[first + 1..]
             .iter()
-            .filter(|env| is_frame_obu(env.header.obu_type))
-        {
-            if filter.is_xlayer_selected(env.header.extended_layer_id) {
-                return Ok(None);
-            }
-            saw_frame = true;
-        }
-        if !saw_frame {
-            return Ok(None);
-        }
-        let flags = check_unit(buffer, None)?;
-        self.retain_selected_obus(buffer);
-        Ok(Some(flags))
+            .filter(|env| filter.is_obu_selected(env.header)),
+    ) {
+        super::store_obu(storage, env)?;
     }
-
-    pub(super) fn rap_flags(&self, unit: &UnitBytes) -> Result<(bool, bool)> {
-        if let Some(flags) = self.checked_rap_flags {
-            return Ok(flags);
-        }
-        let mut obus = Vec::new();
-        runtime_obus(unit.view(), &mut obus)?;
-        validate_tu_multistream_order(&obus)
-    }
-
-    pub(super) fn has_unfiltered_multistream_rap(&self, unit: &UnitBytes) -> Result<bool> {
-        if self.scan.layer_filter().extended_filtering_disabled() {
-            return Ok(false);
-        }
-        let mut obus = Vec::new();
-        runtime_obus(unit.view(), &mut obus)?;
-        validate_tu_multistream_order(&obus)?;
-        Ok(find_multistream_leading_rap_unit(&obus).is_some())
-    }
-    pub(super) fn candidate(
-        &mut self,
-        storage: &mut Vec<ObuEnvelope<'static>>,
-        settle: &mut dyn FnMut() -> Result<()>,
-        on_skipped: &mut OnSkippedTuFn<'_>,
-    ) -> Result<Option<(DecodePlannedObu, UnitBytes)>> {
-        let mut skipped: Vec<UnitBytes> = Vec::new();
-        let mut fresh = false;
-        loop {
-            if let Some((candidate, unit)) = self.next_in_unit()? {
-                for skipped in &skipped {
-                    let mut obus = recycle(core::mem::take(storage));
-                    runtime_obus(skipped.view(), &mut obus)?;
-                    let (rap, clk) = check_unit(&obus, None)?;
-                    self.retain_selected_obus(&mut obus);
-                    let result = on_skipped(skipped, &obus, rap, clk);
-                    *storage = recycle(obus);
-                    result?;
-                }
-                if fresh {
-                    let mut obus = recycle(core::mem::take(storage));
-                    runtime_obus(unit.view(), &mut obus)?;
-                    self.checked_rap_flags = Some(check_unit(&obus, Some(candidate.obu_type()))?);
-                    *storage = recycle(obus);
-                }
-                return Ok(Some((candidate, unit)));
-            }
-            if fresh && let Some(unit) = &self.current {
-                skipped.push(unit.bytes.clone());
-            }
-            if !self.advance(settle)? {
-                let eof_offset = self.current.as_ref().map_or(ByteOffset::new(0), |unit| {
-                    ByteOffset::new(unit.bytes.view().end())
-                });
-                self.scan.finish_eof(eof_offset)?;
-                return Ok(None);
-            }
-            fresh = true;
-        }
-    }
-    pub(super) fn obus<'s, 'u>(
-        &self,
-        unit: &'u UnitBytes,
-        buffer: &'s mut Vec<ObuEnvelope<'u>>,
-    ) -> Result<&'s [ObuEnvelope<'u>]> {
-        runtime_obus(unit.view(), buffer)?;
-        self.retain_selected_obus(buffer);
-        Ok(buffer)
-    }
-    pub(super) fn leading_obus<'s, 'u>(
-        &self,
-        unit: &'u UnitBytes,
-        buffer: &'s mut Vec<ObuEnvelope<'u>>,
-    ) -> Result<&'s [ObuEnvelope<'u>]> {
-        runtime_obus(unit.view(), buffer)?;
-        require_inter_frame_units(buffer, 1, "unexpected_leading_obu_after_key")?;
-        self.retain_selected_obus(buffer);
-        Ok(buffer)
-    }
-
-    fn retain_selected_obus(&self, buffer: &mut Vec<ObuEnvelope<'_>>) {
-        let filter = self.scan.layer_filter();
-        buffer.retain(|envelope| filter.is_obu_selected(envelope.header));
-    }
-    pub(super) fn inter_envelope<'o>(
-        &self,
-        obus: &'o [ObuEnvelope<'o>],
-        candidate: &DecodePlannedObu,
-    ) -> Result<(&'o [ObuEnvelope<'o>], ObuEnvelope<'o>)> {
-        ivf_inter_envelope(obus, self.record, candidate)
-    }
+    Ok(true)
 }
 
 fn first_unit_frame_is_key(obus: &[ObuEnvelope<'_>]) -> bool {
@@ -254,12 +93,15 @@ fn first_unit_frame_is_key(obus: &[ObuEnvelope<'_>]) -> bool {
         .is_some_and(|envelope| envelope.header.obu_type == ObuType::ClosedLoopKey)
 }
 
-fn check_unit(obus: &[ObuEnvelope<'_>], candidate: Option<ObuType>) -> Result<(bool, bool)> {
+pub(super) fn check_unit(
+    obus: &[ObuEnvelope<'_>],
+    candidate: Option<ObuType>,
+) -> Result<(bool, bool)> {
     let mut leading_sequence = false;
     if candidate == Some(ObuType::ClosedLoopKey) {
         for env in obus {
             let kind = env.header.obu_type;
-            if is_frame_obu(kind) {
+            if is_coded_frame_obu(kind) {
                 leading_sequence &= kind == ObuType::ClosedLoopKey;
                 break;
             }
@@ -274,7 +116,7 @@ fn check_unit(obus: &[ObuEnvelope<'_>], candidate: Option<ObuType>) -> Result<(b
     validate_tu_multistream_order(obus)
 }
 
-fn validate_tu_multistream_order(obus: &[ObuEnvelope<'_>]) -> Result<(bool, bool)> {
+pub(super) fn validate_tu_multistream_order(obus: &[ObuEnvelope<'_>]) -> Result<(bool, bool)> {
     let mut saw_msdo = false;
     let mut saw_after_msdo = false;
     let mut last_celu_xlayer: Option<u8> = None;
@@ -329,58 +171,53 @@ fn validate_tu_multistream_order(obus: &[ObuEnvelope<'_>]) -> Result<(bool, bool
     Ok((has_rap, has_clk))
 }
 
-fn missing_inter_ivf_obu(offset: Option<ByteOffset>) -> crate::DecodeError {
-    unsupported(
-        "missing_inter_ivf_obu",
-        offset,
-        "the planned inter candidate offset was not found in the parsed IVF payloads",
-    )
-}
-
-fn missing_key_ivf_obu(offset: Option<ByteOffset>) -> crate::DecodeError {
-    unsupported(
-        "missing_key_ivf_obu",
-        offset,
-        "the planned key candidate offset was not found in the parsed IVF payloads",
-    )
-}
-
-pub(crate) fn ivf_inter_envelope<'a>(
-    obus: &'a [ObuEnvelope<'a>],
-    record: usize,
+pub(crate) fn frame_position(
+    obus: &[ObuEnvelope<'_>],
     candidate: &DecodePlannedObu,
-) -> Result<(&'a [ObuEnvelope<'a>], ObuEnvelope<'a>)> {
-    let position = obus
-        .iter()
-        .position(|envelope| envelope.offset == candidate.offset())
-        .ok_or_else(|| missing_inter_ivf_obu(Some(candidate.offset())))?;
-    inter_frame_envelope(obus, position, record)
+) -> Result<usize> {
+    obus.binary_search_by_key(&candidate.offset(), |env| env.offset)
+        .map_err(|_| {
+            if candidate.obu_type() == ObuType::ClosedLoopKey {
+                unsupported_at(
+                    "missing_key_ivf_obu",
+                    candidate.offset(),
+                    "the planned key candidate offset was not found in the parsed IVF payloads",
+                )
+            } else {
+                unsupported_at(
+                    "missing_inter_ivf_obu",
+                    candidate.offset(),
+                    "the planned inter candidate offset was not found in the parsed IVF payloads",
+                )
+            }
+        })
 }
 
-fn inter_frame_envelope<'a>(
+pub(crate) fn frame_prefix<'a>(
     obus: &'a [ObuEnvelope<'a>],
     position: usize,
-    record_index: usize,
-) -> Result<(&'a [ObuEnvelope<'a>], ObuEnvelope<'a>)> {
-    let inter_envelope = obus[position];
-    require_inter_frame_obu(inter_envelope, "missing_inter_frame_obu")?;
-    if let Some(start) = prefix_after_previous_inter_frame(position, obus) {
-        return Ok((&obus[start..position], inter_envelope));
-    }
-    if let Some(start) = leading_record_inter_frame_unit_start(record_index, position, obus) {
-        return Ok((&obus[start..position], inter_envelope));
-    }
-    let Some(td_index) = obus[..position]
+) -> Result<&'a [ObuEnvelope<'a>]> {
+    let frame = obus[position];
+    let start = if let Some(previous) = obus[..position]
         .iter()
-        .rposition(|envelope| envelope.header.obu_type == ObuType::TemporalDelimiter)
-    else {
-        return Err(unsupported_at(
-            "missing_inter_temporal_delimiter",
-            inter_envelope.offset,
-            missing_capability_message!("inter.ivf_frame_unit_order"),
-        ));
+        .rposition(|env| is_coded_frame_obu(env.header.obu_type))
+    {
+        skip_frame_suffix_obus(obus, previous + 1)
+    } else if frame.header.obu_type == ObuType::ClosedLoopKey {
+        0
+    } else {
+        obus[..position]
+            .iter()
+            .rposition(|env| env.header.obu_type == ObuType::TemporalDelimiter)
+            .ok_or_else(|| {
+                unsupported_at(
+                    "missing_inter_temporal_delimiter",
+                    frame.offset,
+                    missing_capability_message!("inter.ivf_frame_unit_order"),
+                )
+            })?
     };
-    Ok((&obus[td_index..position], inter_envelope))
+    Ok(&obus[start..position])
 }
 
 pub(super) fn key_frame_activation(envelope: ObuEnvelope<'_>) -> Result<FrameHeaderPrefix> {
@@ -424,28 +261,12 @@ pub(super) fn mfh_sequence_association(
     Ok((id, sequence))
 }
 
-pub(super) fn ivf_key_frame_unit<'a>(
+pub(super) fn key_sequence_envelope<'a>(
     obus: &'a [ObuEnvelope<'a>],
-    candidate: &DecodePlannedObu,
+    position: usize,
     retained_mfh: impl FnOnce(MfhId) -> Option<SequenceHeaderId>,
-) -> Result<(
-    Option<ObuEnvelope<'a>>,
-    &'a [ObuEnvelope<'a>],
-    ObuEnvelope<'a>,
-)> {
-    let position = obus
-        .iter()
-        .position(|envelope| envelope.offset == candidate.offset())
-        .ok_or_else(|| missing_key_ivf_obu(Some(candidate.offset())))?;
+) -> Result<Option<ObuEnvelope<'a>>> {
     let key_envelope = obus[position];
-    if key_envelope.header.obu_type != ObuType::ClosedLoopKey {
-        return Err(unsupported_at(
-            "unexpected_key_obu_order",
-            candidate.offset(),
-            missing_capability_message!("frame.sequence repeated_key_frame_unit"),
-        ));
-    }
-    let start = prefix_after_previous_inter_frame(position, obus).unwrap_or(0);
     let activation = key_frame_activation(key_envelope)?;
     let mut sequence_id = activation.referenced_sequence_header_id;
     if !activation.cur_mfh_id.is_zero() {
@@ -499,34 +320,7 @@ pub(super) fn ivf_key_frame_unit<'a>(
         sequence = Some(*envelope);
         break;
     }
-    Ok((sequence, &obus[start..position], key_envelope))
-}
-
-pub(super) fn leading_record_inter_frame_unit_start(
-    ivf_frame_index: usize,
-    position: usize,
-    obus: &[ObuEnvelope<'_>],
-) -> Option<usize> {
-    if ivf_frame_index != 0 {
-        return None;
-    }
-    let Ok((_, frame_unit_len)) = require_leading_frame_unit(obus) else {
-        return None;
-    };
-    let mut index = frame_unit_len;
-    while index <= position {
-        let unit_start = index;
-        index = skip_frame_prefix_obus(obus, index);
-        let envelope = obus.get(index)?;
-        if !is_frame_obu(envelope.header.obu_type) {
-            return None;
-        }
-        if index == position {
-            return Some(unit_start);
-        }
-        index = skip_frame_suffix_obus(obus, index + 1);
-    }
-    None
+    Ok(sequence)
 }
 
 fn require_key_ivf_obu_order(obus: &[ObuEnvelope<'_>]) -> Result<()> {
@@ -552,8 +346,12 @@ pub(super) fn require_inter_frame_units(
                 missing_capability_message!("inter.ivf_frame_unit_order"),
             ));
         };
-        if envelope.header.obu_type != ObuType::ClosedLoopKey {
-            require_inter_frame_obu(envelope, reason)?;
+        if !is_coded_frame_obu(envelope.header.obu_type) {
+            return Err(unsupported_at(
+                reason,
+                envelope.offset,
+                missing_capability_message!("obu.order minimal_frame_unit"),
+            ));
         }
         index = skip_frame_suffix_obus(obus, index + 1);
     }
@@ -608,12 +406,6 @@ pub(super) fn require_inter_obu_order(obus: &[ObuEnvelope<'_>]) -> Result<()> {
     require_inter_frame_units(obus, 1, REASON)
 }
 
-fn prefix_after_previous_inter_frame(position: usize, obus: &[ObuEnvelope<'_>]) -> Option<usize> {
-    let previous = obus[..position]
-        .iter()
-        .rposition(|envelope| is_frame_obu(envelope.header.obu_type))?;
-    Some(skip_frame_suffix_obus(obus, previous.saturating_add(1)))
-}
 #[cfg(test)]
 pub(crate) fn require_minimal_obu_order<'a>(
     obus: &'a [ObuEnvelope<'a>],
@@ -647,7 +439,7 @@ pub(super) fn require_leading_frame_unit<'a>(
     }
 }
 
-fn find_multistream_leading_rap_unit<'a>(
+pub(super) fn find_multistream_leading_rap_unit<'a>(
     obus: &'a [ObuEnvelope<'a>],
 ) -> Option<[ObuEnvelope<'a>; 3]> {
     let first = *obus.first()?;
@@ -772,26 +564,17 @@ fn minimal_frame_unit_indices(obus: &[ObuEnvelope<'_>]) -> Result<MinimalFrameUn
     })
 }
 
-pub(super) fn suffix_after_candidate<'a>(
+pub(super) fn frame_suffix<'a>(
     obus: &'a [ObuEnvelope<'a>],
-    candidate: &DecodePlannedObu,
-) -> Result<&'a [ObuEnvelope<'a>]> {
-    let position = obus
-        .iter()
-        .position(|envelope| envelope.offset == candidate.offset())
-        .ok_or_else(|| {
-            unsupported_at(
-                "missing_frame_suffix_candidate",
-                candidate.offset(),
-                "planned frame candidate was not found while resolving suffix metadata",
-            )
-        })?;
+    position: usize,
+) -> &'a [ObuEnvelope<'a>] {
+    let header = obus[position].header;
     let mut start = position + 1;
     while obus.get(start).is_some_and(|envelope| {
-        envelope.header.obu_type == candidate.obu_type()
-            && envelope.header.extended_layer_id == candidate.header().extended_layer_id
-            && envelope.header.embedded_layer_id == candidate.header().embedded_layer_id
-            && envelope.header.temporal_layer_id == candidate.header().temporal_layer_id
+        envelope.header.obu_type == header.obu_type
+            && envelope.header.extended_layer_id == header.extended_layer_id
+            && envelope.header.embedded_layer_id == header.embedded_layer_id
+            && envelope.header.temporal_layer_id == header.temporal_layer_id
             && envelope
                 .payload
                 .first()
@@ -800,7 +583,7 @@ pub(super) fn suffix_after_candidate<'a>(
         start += 1;
     }
     let end = skip_frame_suffix_obus(obus, start);
-    Ok(&obus[start..end])
+    &obus[start..end]
 }
 
 pub(super) fn require_obu_type(
@@ -819,34 +602,11 @@ pub(super) fn require_obu_type(
     }
 }
 
-const fn is_inter_frame_obu(obu_type: ObuType) -> bool {
-    obu_type.is_regular_frame() || obu_type.is_leading_frame()
-}
-
-const fn is_frame_obu(obu_type: ObuType) -> bool {
-    is_inter_frame_obu(obu_type) || matches!(obu_type, ObuType::ClosedLoopKey)
-}
-
-pub(super) fn require_inter_frame_obu(
-    envelope: ObuEnvelope<'_>,
-    reason: &'static str,
-) -> Result<()> {
-    if is_inter_frame_obu(envelope.header.obu_type) {
-        Ok(())
-    } else {
-        Err(unsupported_at(
-            reason,
-            envelope.offset,
-            missing_capability_message!("obu.order minimal_frame_unit"),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ExtendedLayerSelection;
-    use crate::bitstream::byte_stream::ReaderUnits;
+    use crate::bitstream::byte_stream::{UnitBytes, runtime_obus, unit_obus};
+    use crate::{DecodeOptions, ExtendedLayerSelection};
     use splot_core::types::ExtendedLayerId;
 
     #[test]
@@ -854,9 +614,7 @@ mod tests {
         let options = DecodeOptions::default().with_extended_layer_selection(
             ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(3)),
         );
-        let mut source = ReaderUnits::new(&[][..], options.limits());
-        let mut buffers = Vec::new();
-        let stream = RuntimeStream::new(&mut source, &mut buffers, &options);
+        let filter = ActiveLayerFilter::from_options(&options);
         let unit = UnitBytes::new(
             vec![
                 1,
@@ -870,8 +628,9 @@ mod tests {
             9,
         );
         let mut obus = Vec::new();
+        runtime_obus(unit_obus(unit.view()), &mut obus).unwrap();
         assert_eq!(
-            stream.skipped_leading_unit(&unit, &mut obus).unwrap(),
+            skipped_leading_unit(&filter, &mut obus).unwrap(),
             Some((true, true))
         );
         assert_eq!(obus.len(), 2);

@@ -21,7 +21,7 @@ use crate::bitstream::stream_plan::{
 use crate::error::{DecodeError, Result};
 use crate::{DecodeLimitName, DecodeLimits, DecodeOptions};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SourceBytes<'a> {
     bytes: &'a [u8],
     base: u64,
@@ -133,6 +133,7 @@ pub(crate) fn recycle<'b>(mut obus: Vec<ObuEnvelope<'_>>) -> Vec<ObuEnvelope<'b>
 pub(crate) struct InputScratch {
     pub(crate) records: Vec<Arc<Vec<u8>>>,
     pub(crate) obus: Vec<ObuEnvelope<'static>>,
+    pub(crate) selected: Vec<ObuEnvelope<'static>>,
 }
 
 impl InputScratch {
@@ -363,26 +364,49 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
     }
 }
 
-pub(crate) fn runtime_obus<'a>(
-    bytes: SourceBytes<'a>,
-    obus: &mut Vec<ObuEnvelope<'a>>,
-) -> Result<()> {
+pub(crate) fn unit_obus(
+    bytes: SourceBytes<'_>,
+) -> impl Iterator<Item = Result<ObuEnvelope<'_>>> + Clone {
     let mut cursor = AnnexBObuCursor::new(bytes.bytes(), ByteOffset::new(bytes.base()));
-    while let Some(envelope) = cursor
-        .next_obu()
-        .map_err(|error| DecodeError::MalformedSource {
-            issue: crate::bitstream::stream_plan::issue_from_core_error(
-                crate::DecodeSourceIssueKind::AnnexBParseError,
-                None,
-                &error,
-            ),
-        })?
-    {
-        if !envelope.header.obu_type.is_reserved() {
-            obus.push(envelope);
+    core::iter::from_fn(move || {
+        cursor
+            .next_obu()
+            .map_err(|error| DecodeError::MalformedSource {
+                issue: crate::bitstream::stream_plan::issue_from_core_error(
+                    crate::DecodeSourceIssueKind::AnnexBParseError,
+                    None,
+                    &error,
+                ),
+            })
+            .transpose()
+    })
+}
+
+pub(crate) fn store_obu<'a>(obus: &mut Vec<ObuEnvelope<'a>>, env: ObuEnvelope<'a>) -> Result<()> {
+    obus.try_reserve(1)
+        .map_err(|_| crate::DecodeLimitError::HostAllocationTooLarge {
+            name: DecodeLimitName::MaxObus,
+            actual: obus.len() as u64 + 1,
+        })?;
+    obus.push(env);
+    Ok(())
+}
+
+/// Keep the visible envelopes and report whether counting requires the original cursor.
+pub(crate) fn runtime_obus<'a>(
+    input: impl Iterator<Item = Result<ObuEnvelope<'a>>>,
+    obus: &mut Vec<ObuEnvelope<'a>>,
+) -> Result<bool> {
+    let mut reserved = false;
+    for env in input {
+        let env = env?;
+        if env.header.obu_type.is_reserved() {
+            reserved = true;
+        } else {
+            store_obu(obus, env)?;
         }
     }
-    Ok(())
+    Ok(reserved)
 }
 
 #[cfg(test)]

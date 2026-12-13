@@ -266,6 +266,51 @@ fn empty_ivf_decodes_to_empty_frame_set() -> std::result::Result<(), Box<dyn std
 }
 
 #[test]
+fn rejected_prefix_does_not_grow_envelope_storage() {
+    let bytes = obu(ObuType::Padding.raw() << 2).repeat(256);
+    let limits =
+        crate::DecodeLimits::unlimited().with_max_obus(crate::DecodeLimitThreshold::Max(128));
+    for capacity in [0, 4] {
+        let mut obus = Vec::with_capacity(capacity);
+        let mut scan = CandidateScan::new(&DecodeOptions::new(limits));
+        let mut cursor = unit_obus(SourceBytes::from(bytes.as_slice()));
+        assert!(matches!(
+            scan_record_prefix(&mut scan, &mut cursor, None, limits, true, &mut obus),
+            Err(DecodeError::Limit { source }) if source.name() == DecodeLimitName::MaxObus
+        ));
+        assert_eq!(obus.capacity(), capacity);
+    }
+}
+
+#[test]
+fn trailing_obus_count_only_when_decode_reaches_them()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(DEFAULT_QM_FIXTURE) else {
+        return Err("expected IVF fixture".into());
+    };
+    for header in [OBU_RESERVED_26, ObuType::Padding.raw() << 2] {
+        let mut payload = ivf.frames[0].frame.payload.to_vec();
+        let count = annexb_obus(&payload).len() as u64;
+        payload.extend([0x02, header, 0x80]);
+        let mut bytes = Vec::new();
+        write_ivf_header(&mut bytes, &IvfHeader::new(*b"AV02", 64, 64, 24, 1, 1))?;
+        write_ivf_frame(&mut bytes, 0, &payload)?;
+        let options = DecodeOptions::new(
+            crate::DecodeLimits::default().with_max_obus(crate::DecodeLimitThreshold::Max(count)),
+        );
+        let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
+        let one = options.with_output_frame_limit(core::num::NonZeroU64::new(1));
+        let report = context.decode_hash_report_bytes(&bytes, one)?;
+        assert_eq!(report.frames[0].hashes[0].digest_hex, DEFAULT_QM_AVM_DIGEST);
+        assert!(matches!(
+            context.decode_hash_report_bytes(&bytes, options),
+            Err(DecodeError::Limit { source }) if source.name() == DecodeLimitName::MaxObus
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn prepared_byte_stream_discards_reserved_obus_from_annex_b_and_ivf()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let reserved_0 = [0x02, 0x00, 0x80];
@@ -281,7 +326,7 @@ fn prepared_byte_stream_discards_reserved_obus_from_annex_b_and_ivf()
     let options = DecodeOptions::default();
     assert_eq!(plan_byte_stream(&payload, &options)?.obu_count(), 5);
     let mut obus = Vec::new();
-    runtime_obus(SourceBytes::from(payload.as_slice()), &mut obus)?;
+    runtime_obus(unit_obus(SourceBytes::from(payload.as_slice())), &mut obus)?;
     assert_eq!(obus.len(), 3);
     assert!(obus.iter().all(|obu| !obu.header.obu_type.is_reserved()));
     let mut ivf_bytes = Vec::new();
@@ -296,7 +341,7 @@ fn prepared_byte_stream_discards_reserved_obus_from_annex_b_and_ivf()
         .next_unit(&mut buffers)?
         .ok_or("missing IVF record")?;
     let mut obus = Vec::new();
-    runtime_obus(unit.bytes.view(), &mut obus)?;
+    runtime_obus(unit_obus(unit.bytes.view()), &mut obus)?;
     let record = 0;
     assert_eq!((record, obus.len()), (0, 3));
     assert!(obus.iter().all(|obu| !obu.header.obu_type.is_reserved()));
@@ -320,7 +365,7 @@ fn leading_frame_unit_allows_ops_before_sequence()
     assert_eq!(sequence.header.obu_type, ObuType::SequenceHeader);
     assert_eq!(key.header.obu_type, ObuType::ClosedLoopKey);
     assert_eq!(frame_unit_len, 4);
-    assert_eq!(leading_record_inter_frame_unit_start(0, 4, &obus), Some(4));
+    assert_eq!(frame_prefix(&obus, 4)?, &obus[4..4]);
     assert!(
         require_inter_frame_units(&obus, frame_unit_len, "unexpected_leading_obu_after_key")
             .is_ok()
@@ -368,7 +413,7 @@ fn leading_frame_unit_allows_film_grain_before_key_and_inter()
     assert_eq!(leading_prefix[3].header.obu_type, ObuType::FilmGrain);
     assert_eq!(key.header.obu_type, ObuType::ClosedLoopKey);
     assert_eq!(frame_unit_len, 5);
-    assert_eq!(leading_record_inter_frame_unit_start(0, 6, &obus), Some(5));
+    assert_eq!(frame_prefix(&obus, 6)?, &obus[5..6]);
     assert!(
         require_inter_frame_units(&obus, frame_unit_len, "unexpected_leading_obu_after_key")
             .is_ok()
@@ -392,8 +437,8 @@ fn leading_annexb_regular_after_key_stops_at_next_temporal_delimiter()
     let obus = annexb_obus(&bytes);
     let (_, frame_unit_len) = require_leading_frame_unit(&obus)?;
     assert_eq!(frame_unit_len, 3);
-    assert_eq!(leading_record_inter_frame_unit_start(0, 4, &obus), Some(3));
-    assert_eq!(leading_record_inter_frame_unit_start(0, 6, &obus), None);
+    assert_eq!(frame_prefix(&obus, 4)?, &obus[3..4]);
+    assert_eq!(frame_prefix(&obus, 6)?, &obus[5..6]);
     assert!(require_inter_obu_order(&obus[5..]).is_ok());
     Ok(())
 }

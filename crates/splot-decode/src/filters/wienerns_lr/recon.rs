@@ -1310,45 +1310,37 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         end: usize,
     ) -> Result<final_filters::CdefOverlap<T>> {
         const CDEF_START_ALIGN: usize = 8;
-        let mut overlap = final_filters::CdefOverlap::default();
         let [above, below] = self.tile_row_fringes((start, end));
         if !above && !below {
-            return Ok(overlap);
+            return Ok(final_filters::CdefOverlap::default());
         }
         let frame_height = self.ranges.last().map_or(0, |&(_, last_end)| last_end);
-        let push_range = |overlap: &mut final_filters::CdefOverlap<T>,
-                          range_start: usize,
-                          range_end: usize|
-         -> Result<()> {
-            let fringe = self.cdef_ccso_range(
-                backend,
-                deblocked,
-                chain,
-                range_start,
-                range_end,
-                None,
-                true,
-            )?;
-            overlap.y.push(fringe.filtered_y);
-            overlap.u.extend(fringe.filtered_u);
-            overlap.v.extend(fringe.filtered_v);
-            Ok(())
+        let fringe = |enabled: bool, from, to| -> Result<_> {
+            if !enabled {
+                return Ok([None, None, None]);
+            }
+            let frame = self.cdef_ccso_range(backend, deblocked, chain, from, to, None, true)?;
+            Ok([Some(frame.filtered_y), frame.filtered_u, frame.filtered_v])
         };
         let back_start = start.saturating_sub(crate::filters::gdf::GDF_READ_RADIUS)
             / CDEF_START_ALIGN
             * CDEF_START_ALIGN;
-        if above && back_start < start {
-            push_range(&mut overlap, back_start, start)?;
-        }
+        let [ay, au, av] = fringe(above && back_start < start, back_start, start)?;
         let forward_start = end / CDEF_START_ALIGN * CDEF_START_ALIGN;
         let forward_end = end
             .saturating_add(crate::filters::gdf::GDF_READ_RADIUS)
             .next_multiple_of(CDEF_START_ALIGN)
             .min(frame_height);
-        if below && forward_end > end && forward_start < forward_end {
-            push_range(&mut overlap, forward_start, forward_end)?;
-        }
-        Ok(overlap)
+        let [by, bu, bv] = fringe(
+            below && forward_end > end && forward_start < forward_end,
+            forward_start,
+            forward_end,
+        )?;
+        Ok([
+            final_filters::PlaneFringes::new(ay, by),
+            final_filters::PlaneFringes::new(au, bu),
+            final_filters::PlaneFringes::new(av, bv),
+        ])
     }
 
     /// Whether no filter changes stripe `(start, end)`, whether none changes
@@ -1594,7 +1586,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 &self.core,
                 frame.deblocked_y,
                 separate_cdef_luma,
-                &cdef_overlap.y,
+                cdef_overlap[PlaneId::Y.index()].rows(),
                 output_luma,
                 chain.gdf_grid,
                 chain.lossless_grid,
@@ -1661,6 +1653,9 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         }
         if let Some(grid) = self.cdef_grid.take() {
             self.filter_records.cdef_grid_values = grid.into_values();
+        }
+        if let Some(grid) = self.gdf_grid.take() {
+            self.filter_records.gdf_grid_values = grid.into_values();
         }
         if let Some(strengths) = self.cdef_strengths.take() {
             self.filter_records.cdef_strengths = strengths;

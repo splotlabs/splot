@@ -214,28 +214,29 @@ impl<W: FrameWork + Clone> Core<W> {
     }
 
     fn take_tracker(spares: &mut Vec<Arc<FrameTracker>>) -> Arc<FrameTracker> {
-        if let Some(mut tracker) = spares.pop()
-            && let Some(inner) = Arc::get_mut(&mut tracker)
-        {
-            *inner.running.get_mut() = 0;
-            *inner.done.get_mut() = false;
-            return tracker;
+        for index in (0..spares.len()).rev() {
+            if let Some(inner) = Arc::get_mut(&mut spares[index]) {
+                *inner.running.get_mut() = 0;
+                *inner.done.get_mut() = false;
+                return spares.swap_remove(index);
+            }
         }
         Arc::new(FrameTracker::default())
     }
 
+    /// The last reader must wake the driver even if concurrent readers all saw a shared list.
     fn drop_list(&self, list: Option<LiveList<W>>) {
-        if let Some(old) = list
-            && let Some(mut vec) = Arc::into_inner(old)
-        {
+        let Some(mut old) = list else { return };
+        if let Some(vec) = Arc::get_mut(&mut old) {
             vec.clear();
             let mut table = self.table.0.lock();
             if table.spare.is_none() {
-                table.spare = Some(Arc::new(vec));
+                table.spare = Some(old);
             }
-            drop(table);
-            self.driver.wake();
+        } else if Arc::into_inner(old).is_none() {
+            return;
         }
+        self.driver.wake();
     }
 
     #[inline]
@@ -290,7 +291,6 @@ impl<W: FrameWork + Clone> Core<W> {
         let mut next = table
             .spare
             .take()
-            .and_then(|mut s| (Arc::get_mut(&mut s).is_some()).then_some(s))
             .unwrap_or_else(|| Arc::new(Vec::with_capacity(cap)));
         let vec = Arc::get_mut(&mut next)?;
         vec.clear();
@@ -331,14 +331,15 @@ impl<W: FrameWork + Clone> Core<W> {
     }
 
     fn retire_finished(&self) {
-        let mut retired_trackers: Vec<Arc<FrameTracker>> = Vec::new();
         let Some(old) = self.edit_live(0, |table, vec| {
             if !Self::slice_has_retirable(&table.live) {
                 return false;
             }
             for entry in table.live.iter() {
                 if Self::entry_retirable(entry) {
-                    retired_trackers.push(Arc::clone(&entry.tracker));
+                    if table.spares.len() < MAX_SPARE_TRACKERS {
+                        table.spares.push(Arc::clone(&entry.tracker));
+                    }
                 } else {
                     vec.push(entry.clone());
                 }
@@ -351,14 +352,6 @@ impl<W: FrameWork + Clone> Core<W> {
             self.sweep_stale_parked();
         }
         self.drop_list(Some(old));
-        if !retired_trackers.is_empty() {
-            let mut table = self.table.0.lock();
-            for tracker in retired_trackers {
-                if table.spares.len() < MAX_SPARE_TRACKERS && Arc::strong_count(&tracker) == 1 {
-                    table.spares.push(tracker);
-                }
-            }
-        }
         self.driver.wake();
     }
 
@@ -642,6 +635,24 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(sched.parked_workers(), target);
+    }
+
+    #[test]
+    fn tracker_reuse_waits_for_the_last_reader() {
+        let held = Arc::new(FrameTracker::default());
+        held.done.store(true, Ordering::Relaxed);
+        let free = Arc::new(FrameTracker::default());
+        let free_ptr = Arc::as_ptr(&free);
+        let held_ptr = Arc::as_ptr(&held);
+        let mut spares = vec![free, Arc::clone(&held)];
+        let first = Core::<Arc<BarrierBurst>>::take_tracker(&mut spares);
+        assert_eq!(Arc::as_ptr(&first), free_ptr);
+        assert!(held.done.load(Ordering::Relaxed));
+        drop(held);
+        let second = Core::<Arc<BarrierBurst>>::take_tracker(&mut spares);
+        assert_eq!(Arc::as_ptr(&second), held_ptr);
+        assert!(!second.done.load(Ordering::Relaxed));
+        assert!(spares.is_empty());
     }
 
     #[test]

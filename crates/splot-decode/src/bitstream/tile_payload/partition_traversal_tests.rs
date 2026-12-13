@@ -135,10 +135,8 @@ pub(crate) fn make_work_unit_at(
         tile_num: 0,
         mi_row_range,
         mi_col_range,
-        payload_range: 0..payload.len(),
         payload_index: 0,
         tile_byte_span: ByteSpan::new(ByteOffset::new(128), payload.len() as u64),
-        tile_size: payload.len() as u64,
         coeff_frame_facts: TileCoeffFrameFacts {
             enable_fsc: false,
             enable_intra_ist: false,

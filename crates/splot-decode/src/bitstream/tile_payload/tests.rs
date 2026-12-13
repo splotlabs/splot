@@ -259,7 +259,11 @@ fn continuation_preserves_distinct_payload_owners_and_offsets() {
     ))
     .unwrap();
 
+    let source = SourceBytes::new(&first_payload, 17);
+    assert!(first.uses_only(source));
+    assert!(!first.uses_only(SourceBytes::new(&first_payload, 18)));
     first.append_continuation(second, &mut Vec::new()).unwrap();
+    assert!(!first.uses_only(source));
     assert_eq!(
         first.resolved_tile_bytes(&first.work_units()[0]),
         Some(&[0x80][..])
@@ -440,7 +444,7 @@ fn malformed_framing_defect_stops_before_symbol_init() {
 #[test]
 fn tile_range_out_of_bounds_is_malformed_not_panic() {
     let payload = [0x80];
-    let error = tile_slice(&payload, 0, 0, 2).unwrap_err();
+    let error = check_tile_range(&payload, 0, 0, 2).unwrap_err();
 
     let TilePayloadBoundaryError::Malformed(TilePayloadMalformed::TileRangeOutOfBounds {
         tile_num,
@@ -460,7 +464,7 @@ fn tile_range_out_of_bounds_is_malformed_not_panic() {
 #[test]
 fn constructed_huge_tile_range_is_rejected_before_slice_indexing() {
     let payload = [0x80];
-    let error = tile_slice(&payload, 0, u64::MAX, 1).unwrap_err();
+    let error = check_tile_range(&payload, 0, u64::MAX, 1).unwrap_err();
     let limit = limit_error(&error);
 
     assert_eq!(limit.name(), DecodeLimitName::MaxTilePayloadBytes);

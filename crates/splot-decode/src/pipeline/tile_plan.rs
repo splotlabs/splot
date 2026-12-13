@@ -47,7 +47,7 @@ pub(crate) fn derive_tile_plan_with<'payload>(
     let mut groups =
         crate::bitstream::stream_plan::tile_group_continuations(bytes, candidate).peekable();
     let has_continuations = groups.peek().is_some();
-    let recorded_header = record_frame_header(envelope, core, has_continuations)?;
+    record_frame_header(envelope, core, has_continuations, &mut scratch.header)?;
     let plan_group = |candidate: &DecodePlannedObu,
                       envelope: ObuEnvelope<'payload>,
                       facts,
@@ -77,25 +77,22 @@ pub(crate) fn derive_tile_plan_with<'payload>(
         TileGroupPositionFacts::new(true, !has_continuations),
         scratch,
     )?;
-    if let Some(header) = recorded_header {
-        while let Some(group) = groups.next() {
-            let envelope = planned_envelope(bytes, &group)?;
-            let bits = continuation_structure_start_bits(envelope, &header)?;
-            core::mem::swap(
-                &mut scratch.work_units,
-                &mut scratch.continuation_work_units,
-            );
-            let continuation = plan_group(
-                &group,
-                envelope,
-                facts.with_tile_group_structure_start_bits(bits),
-                TileGroupPositionFacts::new(false, groups.peek().is_none()),
-                scratch,
-            )?;
-            plan.append_continuation(continuation, &mut scratch.continuation_work_units)
-                .map_err(FrameCandidateTileBoundaryError::from)
-                .map_err(|error| decode_tile_boundary_error(error, envelope.offset))?;
-        }
+    while let Some((group, envelope)) = groups.next() {
+        let bits = continuation_structure_start_bits(envelope, &scratch.header)?;
+        core::mem::swap(
+            &mut scratch.work_units,
+            &mut scratch.continuation_work_units,
+        );
+        let continuation = plan_group(
+            &group,
+            envelope,
+            facts.with_tile_group_structure_start_bits(bits),
+            TileGroupPositionFacts::new(false, groups.peek().is_none()),
+            scratch,
+        )?;
+        plan.append_continuation(continuation, &mut scratch.continuation_work_units)
+            .map_err(FrameCandidateTileBoundaryError::from)
+            .map_err(|error| decode_tile_boundary_error(error, envelope.offset))?;
     }
     Ok(plan)
 }
@@ -128,7 +125,8 @@ fn record_frame_header(
     envelope: ObuEnvelope<'_>,
     core: &FrameHeaderCore,
     continuations: bool,
-) -> Result<Option<RecordedFrameHeaderBits>> {
+    header: &mut RecordedFrameHeaderBits,
+) -> Result<()> {
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
     if reader.read_bit().ok() != Some(1) {
         return Err(unsupported_at(
@@ -144,16 +142,15 @@ fn record_frame_header(
             "first tile-group frame header could not be recorded for continuation validation",
         )
     };
-    if !continuations {
-        return if reader.remaining_bits() < core.consumed_bits {
-            Err(truncated())
-        } else {
-            Ok(None)
-        };
+    if reader.remaining_bits() < core.consumed_bits {
+        return Err(truncated());
     }
-    RecordedFrameHeaderBits::record(&mut reader, core.consumed_bits)
-        .map(Some)
-        .map_err(|_| truncated())
+    if continuations {
+        header
+            .record_into(&mut reader, core.consumed_bits)
+            .map_err(|_| truncated())?;
+    }
+    Ok(())
 }
 
 pub(super) fn continuation_structure_start_bits(
