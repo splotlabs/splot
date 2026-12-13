@@ -278,6 +278,24 @@ fn two_by_two_tile_info() -> TileInfo {
     .unwrap()
 }
 
+fn append_streamed_records(
+    plan: &mut FrameDeblock,
+    luma: Vec<DeblockBlock>,
+    chroma: ChromaDeblockRecords,
+) {
+    let mut records = crate::filters::wienerns_lr::FrameFilterRecords {
+        has_deblock_sub_pu: [
+            luma.iter().any(|b| b.sub_pu_size.is_some()),
+            chroma.iter().any(|b| b.sub_pu_size.is_some()),
+        ],
+        deblock_blocks: luma,
+        chroma_deblock_blocks: chroma,
+        ..Default::default()
+    };
+    plan.append_records(&mut records);
+    assert_eq!(records.has_deblock_sub_pu, [false; 2]);
+}
+
 fn run_streamed_sb_rows(
     plan: &mut FrameDeblock,
     source: &mut FrontierRows<u8>,
@@ -289,17 +307,17 @@ fn run_streamed_sb_rows(
     for sb_row in 0..(mi_rows / 16) {
         let start = sb_row * 16;
         let end = start + 16;
-        let mut lp: Vec<_> = luma
+        let lp: Vec<_> = luma
             .iter()
             .copied()
             .filter(|b| (start..end).contains(&(b.r as usize)))
             .collect();
-        let mut cp: Vec<_> = chroma
+        let cp: Vec<_> = chroma
             .iter()
             .copied()
             .filter(|b| (start..end).contains(&(b.r as usize)))
             .collect();
-        plan.append_records(&mut lp, &mut cp);
+        append_streamed_records(plan, lp, cp);
         advance_plan(
             plan,
             source,
@@ -436,12 +454,12 @@ fn appended_owned_and_tile_boundary_deblock_plans_match_whole_frame() {
     let mut s_act = source_from_workspace(&mut act);
     let mut plan = prepare_plan(&[], &[], mi_rows, mi_cols, params, None, false).unwrap();
     let split = blocks.iter().position(|b| b.r >= 16).unwrap();
-    for ((mut lp, mut cp), adv) in [blocks[..split].to_vec(), blocks[split..].to_vec()]
+    for ((lp, cp), adv) in [blocks[..split].to_vec(), blocks[split..].to_vec()]
         .into_iter()
         .zip(parts)
         .zip([10, 32])
     {
-        plan.append_records(&mut lp, &mut cp);
+        append_streamed_records(&mut plan, lp, cp);
         advance_plan(&mut plan, &mut s_act, adv, BitDepth::Eight);
     }
     copy_rows_to_workspace(&mut s_act, &mut act);

@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Shared frame-plane storage and filter-record capacity hints for one decode.
+//! Shared storage for one decode.
 
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use crate::filters::wienerns_lr::FrameFilterRecordCapacities;
 use crate::prediction::inter::{
     OwnedTrajectoryFields, OwnedTrajectoryScratch, ReconRow, StoredTemporalCell,
     TemporalMotionBlock, TemporalMvContext, TileParsePool,
@@ -39,7 +38,6 @@ pub(crate) struct DecodeBuffers {
     /// The kernels this decode selected at its start; its workspaces carry them to the kernels that have a wider form.
     kernels: splot_recon::KernelSelection,
     planes: Arc<splot_recon::PlanePool>,
-    tile_records: Mutex<FrameFilterRecordCapacities>,
     /// Spent superblock units' row buffers, lent to the next unit parsed.
     units: Mutex<Vec<ReconRow>>,
     pub(crate) parse_states: Mutex<TileParsePool>,
@@ -87,16 +85,6 @@ impl DecodeBuffers {
     /// The frame-sized plane storage, which reconstruction workspaces name so their buffers come home whichever holder releases them last.
     pub(crate) fn planes(&self) -> &Arc<splot_recon::PlanePool> {
         &self.planes
-    }
-
-    /// The record capacities a spent tile reached, for the next tile's set.
-    pub(crate) fn tile_record_capacities(&self) -> FrameFilterRecordCapacities {
-        *self.tile_records.lock()
-    }
-
-    /// Notes the record capacities one spent tile reached.
-    pub(crate) fn note_tile_record_capacities(&self, reached: FrameFilterRecordCapacities) {
-        self.tile_records.lock().cover(reached);
     }
 
     pub(crate) fn take_unit_buffers(&self) -> Option<ReconRow> {

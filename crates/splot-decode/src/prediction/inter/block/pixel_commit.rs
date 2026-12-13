@@ -42,7 +42,6 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
             residual_blocks,
             temporal,
             residual_planes,
-            filter_records,
             ..
         } = row;
         if !superblocks.is_empty() {
@@ -150,7 +149,6 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
         residual_blocks.clear();
         residual_coeffs.clear();
         temporal.clear();
-        filter_records.clear();
         Ok(())
     })();
     if !INTRA_INSTALLED
