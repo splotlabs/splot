@@ -3,6 +3,12 @@
 
 use std::fmt::Write as _;
 
+pub(crate) fn picture_digest(frame: super::PictureFrame<'_>) -> String {
+    let mut bytes = Vec::new();
+    frame.for_each_visible_byte_chunk(|chunk| bytes.extend_from_slice(chunk));
+    sha256_hex(&bytes)
+}
+
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     #[rustfmt::skip]
     const ROUND_K: [u32; 64] = [

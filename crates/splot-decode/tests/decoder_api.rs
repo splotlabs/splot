@@ -20,8 +20,7 @@ use splot_decode::{
     ReferenceMappingOrigin, ReferenceSlotState, SendStatus, ThreadCount, Y4mFrameRate,
 };
 use splot_recon::{
-    DecodedFrame, DecodedFrameHashInput, PlaneSize, ReconSample, Y4mError, Y4mFrameFormat,
-    Y4mStreamHeader, Y4mWriter,
+    DecodedFrame, PlaneSize, ReconSample, Y4mError, Y4mFrameFormat, Y4mStreamHeader, Y4mWriter,
 };
 
 const MULTIREF: &[u8] =
@@ -189,10 +188,10 @@ fn borrowed_frames_match_batch_raw_y4m_and_hash_output() {
         raw: &mut Vec<u8>,
         y4m: &mut Y4mWriter<Vec<u8>>,
     ) -> String {
-        let samples = DecodedFrameHashInput::new(frame);
-        samples.write_to(raw).unwrap();
+        let start = raw.len();
+        frame.write_raw(raw).unwrap();
         y4m.write_frame(frame).unwrap();
-        samples.compute_hash().to_hex()
+        common::sha256_hex(&raw[start..])
     }
     let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
     let rate = Y4mFrameRate::new(24_000, 1001).unwrap();
@@ -231,11 +230,13 @@ fn borrowed_frames_match_batch_raw_y4m_and_hash_output() {
             .unwrap();
         assert_eq!(y4m.into_inner(), expected_y4m);
         if skip_grain {
-            let report = context.decode_hash_report_bytes(fixture, options).unwrap();
+            let report = context
+                .decode_frame_report_bytes(fixture, options, common::picture_digest)
+                .unwrap();
             let expected: Vec<_> = report
                 .frames
                 .iter()
-                .map(|entry| entry.hashes[0].digest_hex.as_str())
+                .map(|entry| entry.value.as_str())
                 .collect();
             assert_eq!(hashes, expected);
         }

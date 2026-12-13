@@ -7,7 +7,7 @@
 
 use std::io::Write;
 
-use splot_recon::{DecodedFrame, DecodedFrameHashInput, ReconSample};
+use splot_recon::{DecodedFrame, ReconSample};
 
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
@@ -61,8 +61,8 @@ fn write_raw_frame<T: ReconSample>(
     frame: &DecodedFrame<T>,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let raw = DecodedFrameHashInput::new(frame);
-    raw.write_to(writer)
+    frame
+        .write_raw(writer)
         .map_err(|source| DecodeOutputError::io(DecodeOutputOperation::WriteRawStream, source))?;
     Ok(())
 }

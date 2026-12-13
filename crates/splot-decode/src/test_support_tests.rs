@@ -8,10 +8,17 @@ use splot_recon::{
     PixelFormat, Plane, PlaneId, PlaneRect, PlaneSize, ReconSample,
 };
 
+use crate::PictureFrame;
 use crate::pipeline::frame_progress::{FrameProgress, FrontierRows};
 
 #[path = "../tests/common/sha256.rs"]
 pub(crate) mod sha256;
+
+pub(crate) fn frame_digest<T: ReconSample>(frame: &DecodedFrame<T>) -> String {
+    let mut bytes = Vec::new();
+    frame.write_raw(&mut bytes).unwrap();
+    sha256::sha256_hex(&bytes)
+}
 
 pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
     splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)

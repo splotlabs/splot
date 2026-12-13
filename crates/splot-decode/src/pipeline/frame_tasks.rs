@@ -1823,6 +1823,7 @@ fn run_filter_stripe<T: SplitSample>(
 mod tests {
     use super::*;
     use crate::test_support::decoded_frame;
+    use crate::test_support::sha256::picture_digest;
     use splot_recon::{ReferenceSlot, SharedFrame};
 
     #[test]
@@ -2011,11 +2012,19 @@ mod tests {
                 .map_or(0, |buffers| buffers.live_units())
         };
         for fixture in [EIGHT_BIT_FIXTURE, TEN_BIT_FIXTURE, TWO_TILE_FIXTURE] {
-            let expected = serial.decode_hash_report_bytes(fixture, DecodeOptions::default())?;
-            let actual = context.decode_hash_report_bytes(fixture, DecodeOptions::default())?;
+            let expected = serial.decode_frame_report_bytes(
+                fixture,
+                DecodeOptions::default(),
+                picture_digest,
+            )?;
+            let actual = context.decode_frame_report_bytes(
+                fixture,
+                DecodeOptions::default(),
+                picture_digest,
+            )?;
             assert_eq!(actual.frames.len(), expected.frames.len());
             for (got, want) in actual.frames.iter().zip(&expected.frames) {
-                assert_eq!(got.hashes[0].digest_hex, want.hashes[0].digest_hex);
+                assert_eq!(got.value, want.value);
             }
             assert_eq!(live_units(&context), 0);
         }
@@ -2024,10 +2033,18 @@ mod tests {
         let held: Vec<_> = (0..64).map(|_| buffers.checkout_unit_buffers()).collect();
         assert_eq!(buffers.live_units(), 64);
         for fixture in [EIGHT_BIT_FIXTURE, TEN_BIT_FIXTURE, TWO_TILE_FIXTURE] {
-            let expected = serial.decode_hash_report_bytes(fixture, DecodeOptions::default())?;
-            let actual = context.decode_hash_report_bytes(fixture, DecodeOptions::default())?;
+            let expected = serial.decode_frame_report_bytes(
+                fixture,
+                DecodeOptions::default(),
+                picture_digest,
+            )?;
+            let actual = context.decode_frame_report_bytes(
+                fixture,
+                DecodeOptions::default(),
+                picture_digest,
+            )?;
             for (got, want) in actual.frames.iter().zip(&expected.frames) {
-                assert_eq!(got.hashes[0].digest_hex, want.hashes[0].digest_hex);
+                assert_eq!(got.value, want.value);
             }
             assert_eq!(live_units(&context), 64);
         }
@@ -2039,11 +2056,15 @@ mod tests {
         corrupted[last] ^= 0xff;
         assert!(
             context
-                .decode_hash_report_bytes(&corrupted, DecodeOptions::default())
+                .decode_frame_report_bytes(&corrupted, DecodeOptions::default(), picture_digest)
                 .is_err()
         );
         assert_eq!(live_units(&context), 0);
-        context.decode_hash_report_bytes(TWO_TILE_FIXTURE, DecodeOptions::default())?;
+        context.decode_frame_report_bytes(
+            TWO_TILE_FIXTURE,
+            DecodeOptions::default(),
+            picture_digest,
+        )?;
         assert_eq!(live_units(&context), 0);
         Ok(())
     }

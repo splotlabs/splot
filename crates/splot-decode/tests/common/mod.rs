@@ -10,7 +10,7 @@ mod sha256;
     unused_imports,
     reason = "The integration tests use different fixture oracles."
 )]
-pub(crate) use sha256::sha256_hex;
+pub(crate) use sha256::{picture_digest, sha256_hex};
 use std::io::{self, Read};
 
 use splot_core::obu::ObuHeader;
@@ -18,7 +18,7 @@ use splot_core::stream_reader::TemporalUnitReader;
 use splot_core::write::{BitWriter, write_annexb_obu};
 use splot_decode::{
     DataProps, DecodeContext, DecodeError, DecodeRuntimeConfig, Decoder, DecoderSettings,
-    FrameDelay, Picture, PictureSamples, PlaneId, SendStatus, ThreadCount,
+    FrameDelay, Picture, PictureFrame, PictureSamples, PlaneId, SendStatus, ThreadCount,
 };
 
 pub(crate) struct ChunkedReader<'a> {

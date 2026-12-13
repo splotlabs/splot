@@ -6,12 +6,12 @@
 use core::num::NonZeroUsize;
 use std::io::Read;
 
-use crate::DecodeHashReport;
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::{ReaderUnits, UnitSource, plan_byte_stream};
 use crate::bitstream::stream_plan::DecodeStreamPlan;
 use crate::error::Result;
 use crate::runtime::DecodeRuntimeConfig;
+use crate::{DecodeFrameReport, PictureFrame};
 
 /// A decode context.
 #[derive(Debug)]
@@ -97,33 +97,39 @@ impl DecodeContext {
         write(&mut source, options, &self.session, writer)
     }
 
-    /// [`Self::decode_hash_report_reader`] over in-memory bytes.
+    /// [`Self::decode_frame_report_reader`] over in-memory bytes.
     ///
     /// # Errors
-    /// See [`Self::decode_hash_report_reader`].
-    pub fn decode_hash_report_bytes(
+    /// See [`Self::decode_frame_report_reader`].
+    pub fn decode_frame_report_bytes<T>(
         &self,
         bytes: &[u8],
         options: DecodeOptions,
-    ) -> Result<DecodeHashReport> {
-        self.decode_hash_report_reader(bytes, options)
+        summarize: impl FnMut(PictureFrame<'_>) -> T,
+    ) -> Result<DecodeFrameReport<T>> {
+        self.decode_frame_report_reader(bytes, options, summarize)
     }
 
-    /// Decodes the supported envelope and returns a deterministic hash report.
+    /// Collects one value per visible output frame before film-grain synthesis.
+    ///
+    /// The callback borrows each frame in output order. A later decode error discards
+    /// the report but cannot undo side effects of earlier callbacks.
     ///
     /// # Errors
-    /// Returns [`crate::DecodeError`] for read failures, malformed sources, unsupported structures, runtime-tier rejections, resource-limit failures, thread failures, or reconstruction model errors.
-    pub fn decode_hash_report_reader<R: Read + Send>(
+    /// Returns a decode error for invalid input, I/O failures, unsupported features or resource limits.
+    pub fn decode_frame_report_reader<R: Read + Send, T>(
         &self,
         mut reader: R,
         options: DecodeOptions,
-    ) -> Result<DecodeHashReport> {
+        summarize: impl FnMut(PictureFrame<'_>) -> T,
+    ) -> Result<DecodeFrameReport<T>> {
         let mut source = ReaderUnits::new(&mut reader, options.limits());
-        crate::output::hash::decode_hash_report_from_plan(
+        crate::output::report::collect(
             &mut source,
             &options,
             self.threads(),
             &self.session,
+            summarize,
         )
     }
 

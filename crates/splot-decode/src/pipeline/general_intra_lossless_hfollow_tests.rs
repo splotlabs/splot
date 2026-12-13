@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use splot_recon::{BitDepth, DecodedFrameHashInput, PixelFormat, PlaneSize};
+use splot_recon::{BitDepth, PixelFormat, PlaneSize};
 
 use super::general_intra_tests::{
     assert_chroma_size, assert_hash, assert_lossless_directional_luma_oracle,
@@ -266,7 +266,7 @@ fn lossless_nondc_chroma_v_leftedge_frame_decodes_to_oracle() {
             "{label}"
         );
         assert_eq!(
-            DecodedFrameHashInput::new(&frame).compute_hash().to_hex(),
+            crate::test_support::frame_digest(&frame),
             "026ab3ce735e8d3c0a4b413ac6ab4c970631908887c1e7b7395cdf4464d72ea5",
             "{label}"
         );
