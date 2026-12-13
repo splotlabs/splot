@@ -7,7 +7,7 @@ use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use splot_core::annexb::ObuEnvelope;
-use splot_core::headers::frame::{FrameHeaderCore, TxMode};
+use splot_core::headers::frame::{FrameHeaderCore, ReferenceHeaderState, TxMode};
 use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
 use splot_core::ivf::IvfHeader;
 use splot_core::span::ByteOffset;
@@ -46,11 +46,12 @@ mod stream_schedule;
 mod tile_plan;
 mod xlayer_state;
 
+#[cfg(test)]
+pub(crate) use frame_lifecycle::parse_frame_core;
 use frame_lifecycle::*;
 pub(crate) use frame_lifecycle::{
     ActiveFilmGrain, PipelineDecodedFrame, PipelineFrame, PipelineFrameRate,
-    effective_allow_screen_content_tools, parse_frame_core, parse_frame_core_with_reference,
-    parse_sequence,
+    effective_allow_screen_content_tools, parse_frame_core_with_reference, parse_sequence,
 };
 pub use frame_lifecycle::{
     deblock_quant_deltas, derive_visible_luma_rect, frame_ref_update_from_core, is_key_or_switch,
@@ -296,48 +297,28 @@ fn parse_key_core_with_effects(
     envelope: ObuEnvelope<'_>,
     sequence: &SequenceHeader,
     effects: &OutputEffectState,
-) -> Result<FrameHeaderCore> {
-    let activation = parse_frame_core(envelope, sequence)?;
-    if activation.cur_mfh_id.is_zero() {
-        if activation.referenced_sequence_header_id != Some(sequence.general.seq_header_id) {
-            return Err(unsupported_feature_at(
-                "sequence_header_unavailable",
-                envelope.offset,
-                "closed-loop key references a sequence header that is not available in-band",
-                "7.3.8.6",
-            ));
-        }
-        return Ok(activation);
-    }
-    let record = effects.resolve_mfh_record(envelope, sequence, activation.cur_mfh_id)?;
-    parse_frame_core_with_mfh(envelope, sequence, Some(record))
-}
-
-fn parse_olk_core_with_effects(
-    envelope: ObuEnvelope<'_>,
-    sequence: &SequenceHeader,
-    reference: &inter::ReferenceMetadata,
-    effects: &OutputEffectState,
     first_picture_in_tu: bool,
+    reference: Option<&ReferenceHeaderState>,
 ) -> Result<FrameHeaderCore> {
-    let activation = parse_frame_core_with_reference(
-        envelope,
-        sequence,
-        None,
-        first_picture_in_tu,
-        Some(&reference.header_state),
-    )?;
-    if activation.cur_mfh_id.is_zero() {
-        return Ok(activation);
+    let parse = |record| {
+        parse_frame_core_with_reference(envelope, sequence, record, first_picture_in_tu, reference)
+    };
+    let activation = parse(None)?;
+    if !activation.cur_mfh_id.is_zero() {
+        let record = effects.resolve_mfh_record(envelope, sequence, activation.cur_mfh_id)?;
+        return parse(Some(record));
     }
-    let record = effects.resolve_mfh_record(envelope, sequence, activation.cur_mfh_id)?;
-    parse_frame_core_with_reference(
-        envelope,
-        sequence,
-        Some(record),
-        first_picture_in_tu,
-        Some(&reference.header_state),
-    )
+    if envelope.header.obu_type == ObuType::ClosedLoopKey
+        && activation.referenced_sequence_header_id != Some(sequence.general.seq_header_id)
+    {
+        return Err(unsupported_feature_at(
+            "sequence_header_unavailable",
+            envelope.offset,
+            "closed-loop key references a sequence header that is not available in-band",
+            "7.3.8.6",
+        ));
+    }
+    Ok(activation)
 }
 
 macro_rules! with_sample_bit_depth {
@@ -1931,16 +1912,18 @@ fn decode_unit<'a>(
                             key_envelope,
                             &key_sequence,
                             &layer.output_effect_state,
+                            true,
+                            None,
                         )?
                     } else {
                         with_sample!(key_sequence, T, {
                             let state = layer.reference.state::<T>(frames)?;
-                            parse_olk_core_with_effects(
+                            parse_key_core_with_effects(
                                 key_envelope,
                                 &key_sequence,
-                                &state,
                                 &layer.output_effect_state,
                                 first_picture_in_tu,
+                                Some(&state.header_state),
                             )?
                         })
                     };

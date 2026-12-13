@@ -498,19 +498,12 @@ fn validate_profile_chroma(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_frame_core(
     envelope: ObuEnvelope<'_>,
     sequence: &SequenceHeader,
 ) -> Result<FrameHeaderCore> {
-    parse_frame_core_with_mfh(envelope, sequence, None)
-}
-
-pub(crate) fn parse_frame_core_with_mfh(
-    envelope: ObuEnvelope<'_>,
-    sequence: &SequenceHeader,
-    mfh_record: Option<&MultiFrameHeaderRecord>,
-) -> Result<FrameHeaderCore> {
-    parse_frame_core_with_reference(envelope, sequence, mfh_record, true, None)
+    parse_frame_core_with_reference(envelope, sequence, None, true, None)
 }
 
 pub(crate) fn parse_frame_core_with_reference(
