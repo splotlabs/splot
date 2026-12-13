@@ -1002,6 +1002,13 @@ const TIP_FINISH: usize = 1;
 const TIP_PROJECT: usize = 2;
 const TIP_BAND: usize = 3;
 
+struct TipWork<T: SplitSample> {
+    core: Arc<FrameHeaderCore>,
+    sequence: Arc<SequenceHeader>,
+    reference: inter::InterReferenceState<T>,
+    stages: inter::TipOutputStages<T>,
+}
+
 pub(crate) struct TipFrame<T: SplitSample> {
     wake: RowWake,
     options: DecodeOptions,
@@ -1011,13 +1018,9 @@ pub(crate) struct TipFrame<T: SplitSample> {
     bands: ParallelStage,
     failed: AtomicBool,
     inputs: Mutex<Option<TipFrameInputs<T>>>,
-    core: OnceLock<Arc<FrameHeaderCore>>,
-    sequence: OnceLock<Arc<SequenceHeader>>,
-    reference: OnceLock<inter::InterReferenceState<T>>,
     entropy: inter::EntropyDependencies,
     motion_deps: RefSlots<Option<inter::MotionFieldHandle>>,
-    band_bounds: OnceLock<Vec<OnceLock<inter::RowReferenceBounds>>>,
-    work: OnceLock<inter::TipOutputStages<T>>,
+    work: OnceLock<TipWork<T>>,
     motion: Mutex<Option<inter::MotionFieldHandle>>,
     finish: Mutex<Option<PendingFinish<T>>>,
 }
@@ -1033,12 +1036,8 @@ impl<T: SplitSample> TipFrame<T> {
             bands: ParallelStage::new(),
             failed: AtomicBool::new(false),
             inputs: Mutex::new(None),
-            core: OnceLock::new(),
-            sequence: OnceLock::new(),
-            reference: OnceLock::new(),
             entropy: inter::EntropyDependencies::default(),
             motion_deps: RefSlots::default(),
-            band_bounds: OnceLock::new(),
             work: OnceLock::new(),
             motion: Mutex::new(None),
             finish: Mutex::new(None),
@@ -1052,23 +1051,17 @@ impl<T: SplitSample> TipFrame<T> {
         self.bands.reset();
         *self.failed.get_mut() = false;
         self.inputs.get_mut().take();
-        self.core.take();
-        self.sequence.take();
-        self.reference.take();
         self.entropy = inter::EntropyDependencies::default();
         self.motion_deps = RefSlots::default();
-        self.band_bounds.take();
         if let Some(work) = self.work.take() {
-            let (output, temporal) = work.into_spares();
-            self.spares.give(temporal, output);
+            let spares = work.stages.into_spares();
+            self.spares.lock().push(spares);
         }
         self.motion.get_mut().take();
         self.finish.get_mut().take();
     }
 
     fn arm(&mut self, mut inputs: TipFrameInputs<T>) {
-        let _ = self.core.set(Arc::clone(&inputs.core));
-        let _ = self.sequence.set(Arc::clone(&inputs.sequence));
         self.entropy = core::mem::take(&mut inputs.entropy);
         self.motion_deps = core::mem::take(&mut inputs.motion_deps);
         *self.motion.get_mut() = Some(inputs.motion.clone());
@@ -1109,9 +1102,10 @@ impl<T: SplitSample> TipFrame<T> {
             &mut products,
         )?;
         let _ = products.settle(cdfs, None, segments);
+        let spares = self.spares.lock().pop();
         let work = inter::TipOutputStages::init(
             backend,
-            &self.spares,
+            spares,
             progress,
             &sequence,
             &core,
@@ -1121,38 +1115,35 @@ impl<T: SplitSample> TipFrame<T> {
             (!self.inline).then_some(motion),
         )?;
         self.bands.set_rows(work.band_count());
-        let gated = if work.projected_bands() == 0 {
-            0
-        } else {
-            work.band_count()
-        };
-        let _ = self
-            .band_bounds
-            .set((0..gated).map(|_| OnceLock::new()).collect());
         self.stages[TIP_PROJECT].set_rows(work.projected_bands());
         let unlocked = if work.projected_bands() == 0 {
             work.band_count()
         } else {
             1
         };
-        let _ = self.reference.set(reference);
-        let _ = self.work.set(work);
+        let _ = self.work.set(TipWork {
+            core,
+            sequence,
+            reference,
+            stages: work,
+        });
         if !self.inline && unlocked > 0 {
             self.wake.notify_many(unlocked);
         }
         Ok(())
     }
 
+    fn work(&self) -> Result<&TipWork<T>> {
+        self.work
+            .get()
+            .ok_or_else(inter::invalid_inter_tile_scheduling_state)
+    }
+
     fn band(&self, backend: SimdBackend, index: usize) -> Result<()> {
-        let (Some(core), Some(sequence), Some(reference), Some(work)) = (
-            self.core.get(),
-            self.sequence.get(),
-            self.reference.get(),
-            self.work.get(),
-        ) else {
-            return Err(inter::invalid_inter_tile_scheduling_state());
-        };
-        if let Some(field) = work.band(backend, index, sequence, core, reference)?
+        let w = self.work()?;
+        if let Some(field) = w
+            .stages
+            .band(backend, index, &w.sequence, &w.core, &w.reference)?
             && let Some(motion) = self.motion.lock().take()
         {
             motion.publish(field);
@@ -1161,56 +1152,31 @@ impl<T: SplitSample> TipFrame<T> {
     }
 
     fn project(&self, backend: SimdBackend, index: usize) -> Result<()> {
-        let (Some(core), Some(bounds), Some(reference), Some(work)) = (
-            self.core.get(),
-            self.band_bounds.get(),
-            self.reference.get(),
-            self.work.get(),
-        ) else {
-            return Err(inter::invalid_inter_tile_scheduling_state());
-        };
-        work.project(backend, index, core, reference, |band, needs| {
-            if let Some(slot) = bounds.get(band) {
-                let _ = slot.set(needs);
-            }
-        })
+        let w = self.work()?;
+        w.stages.project(backend, index, &w.core, &w.reference)
     }
 
     fn finish_frame(&self, backend: SimdBackend) -> Result<()> {
-        let (Some(core), Some(sequence), Some(work)) =
-            (self.core.get(), self.sequence.get(), self.work.get())
-        else {
-            return Err(inter::invalid_inter_tile_scheduling_state());
-        };
+        let w = self.work()?;
         let finish = self
             .finish
             .lock()
             .take()
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        work.check_complete()?;
+        w.stages.check_complete()?;
         if let Some(motion) = self.motion.lock().take() {
             motion.fail();
         }
         finish.freeze_written(|workspace| {
-            inter::deblock_tip_output(backend, workspace, sequence, core)
+            inter::deblock_tip_output(backend, workspace, &w.sequence, &w.core)
         })
     }
 
     fn claim_band(&self) -> Option<Claim> {
-        let (Some(core), Some(bounds), Some(reference)) = (
-            self.core.get(),
-            self.band_bounds.get(),
-            self.reference.get(),
-        ) else {
-            return None;
-        };
-        let ref_frame_idx = core
-            .inter
-            .as_ref()
-            .map_or(&[][..], |inter| inter.ref_frame_idx.as_slice());
+        let w = self.work.get()?;
         let row = self
             .bands
-            .claim(|band| band_admitted(reference, bounds, band, core, ref_frame_idx))?;
+            .claim(|band| w.stages.band_admitted(band, &w.core, &w.reference))?;
         Some(Claim {
             stage: TIP_BAND,
             row,
@@ -1261,9 +1227,9 @@ impl<T: SplitSample> TipFrame<T> {
         if self.failed.load(Ordering::Acquire) {
             return None;
         }
-        let (work, reference) = (self.work.get()?, self.reference.get()?);
+        let w = self.work.get()?;
         if let Some(row) =
-            self.stages[TIP_PROJECT].claim(|band| work.projection_ready(band, reference))
+            self.stages[TIP_PROJECT].claim(|band| w.stages.projection_ready(band, &w.reference))
         {
             return Some(Claim {
                 stage: TIP_PROJECT,
@@ -1309,22 +1275,6 @@ impl<T: SplitSample> TipFrame<T> {
             }
         }
     }
-}
-
-fn band_admitted<T: SplitSample>(
-    reference: &inter::InterReferenceState<T>,
-    bounds: &[OnceLock<inter::RowReferenceBounds>],
-    band: usize,
-    core: &FrameHeaderCore,
-    ref_frame_idx: &[u32],
-) -> bool {
-    if bounds.is_empty() {
-        return true;
-    }
-    bounds
-        .get(band)
-        .and_then(OnceLock::get)
-        .is_some_and(|bound| inter::bounds_satisfied(reference, core, ref_frame_idx, bound))
 }
 
 pub(crate) fn reserve_tip_output<T: SpareFramePlanes>(

@@ -168,34 +168,19 @@ pub struct TipReconstructScratch {
 
 #[derive(Debug, Default)]
 pub(crate) struct TipOutputScratch {
-    bands: Vec<parking_lot::Mutex<TipOutputBand>>,
-    rects: Vec<splot_recon::PlaneRect>,
+    bands: Vec<TipBandSlot>,
     rows: Vec<(usize, usize)>,
     motion: Option<super::temporal::MotionFieldUnits>,
 }
 
-/// The storage TIP output frames of one decode hand back when they finish, shared by every TIP work so the frames in flight bound it, not the slots.
-#[derive(Debug, Default)]
-pub struct TipSpares {
-    temporal: parking_lot::Mutex<Vec<TemporalMvContext>>,
-    output: parking_lot::Mutex<Vec<TipOutputScratch>>,
-}
+/// TIP frames return both buffers together when the last reader releases the task.
+pub(crate) type TipSpares = parking_lot::Mutex<Vec<(TipOutputScratch, TemporalMvContext)>>;
 
-impl TipSpares {
-    pub(crate) fn take(&self) -> (TemporalMvContext, TipOutputScratch) {
-        (
-            self.temporal
-                .lock()
-                .pop()
-                .unwrap_or_else(TemporalMvContext::empty),
-            self.output.lock().pop().unwrap_or_default(),
-        )
-    }
-
-    pub(crate) fn give(&self, temporal: TemporalMvContext, output: TipOutputScratch) {
-        self.temporal.lock().push(temporal);
-        self.output.lock().push(output);
-    }
+#[derive(Debug)]
+struct TipBandSlot {
+    rect: splot_recon::PlaneRect,
+    bounds: std::sync::OnceLock<super::row_gate::RowReferenceBounds>,
+    work: parking_lot::Mutex<TipOutputBand>,
 }
 
 #[derive(Debug, Default)]
@@ -827,10 +812,9 @@ pub(in crate::prediction::inter) fn reconstruct_output<T: ReconSample>(
     let mut lease = crate::support::decode_buffers::DecodeBuffers::lend_temporal(
         decode_scratch.buffers.as_deref(),
     );
-    let spares = TipSpares::default();
-    spares.give(
-        core::mem::replace(&mut lease.temporal, TemporalMvContext::empty()),
+    let spares = (
         core::mem::take(&mut decode_scratch.tip_output),
+        core::mem::replace(&mut lease.temporal, TemporalMvContext::empty()),
     );
     let progress = Arc::new(
         crate::pipeline::frame_progress::FrameProgress::from_workspace(
@@ -845,7 +829,7 @@ pub(in crate::prediction::inter) fn reconstruct_output<T: ReconSample>(
     );
     let stages = TipOutputStages::init(
         backend,
-        &spares,
+        Some(spares),
         Arc::clone(&progress),
         sequence,
         core,
@@ -891,7 +875,7 @@ impl<T: ReconSample> TipOutputStages<T> {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn init(
         backend: splot_core::simd::SimdBackend,
-        spares: &TipSpares,
+        spares: Option<(TipOutputScratch, TemporalMvContext)>,
         progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
         sequence: &SequenceHeader,
         core: &FrameHeaderCore,
@@ -900,7 +884,8 @@ impl<T: ReconSample> TipOutputStages<T> {
         offset: ByteOffset,
         publish: Option<MotionFieldHandle>,
     ) -> Result<Self> {
-        let (mut temporal, mut output) = spares.take();
+        let (mut output, mut temporal) =
+            spares.unwrap_or_else(|| (TipOutputScratch::default(), TemporalMvContext::empty()));
         let info = geometry.info();
         let inter = core
             .inter
@@ -1014,7 +999,6 @@ impl<T: ReconSample> TipOutputStages<T> {
                 residual: None,
             },
         };
-        output.rects.clear();
         output.rows.clear();
         let columns = if publish.is_some() {
             width.div_ceil(band_w)
@@ -1030,20 +1014,22 @@ impl<T: ReconSample> TipOutputStages<T> {
             let band_end = (band_y + band_h).min(height);
             for strip_y in (band_y..band_end).step_by(strip_h) {
                 let strip_end = (strip_y + strip_h).min(band_end);
-                output.rects.push(splot_recon::PlaneRect::new(
-                    0,
-                    strip_y,
-                    width,
-                    strip_end - strip_y,
-                )?);
+                let rect = splot_recon::PlaneRect::new(0, strip_y, width, strip_end - strip_y)?;
+                if let Some(slot) = output.bands.get_mut(output.rows.len()) {
+                    slot.rect = rect;
+                    slot.bounds.take();
+                } else {
+                    output.bands.push(TipBandSlot {
+                        rect,
+                        bounds: std::sync::OnceLock::new(),
+                        work: parking_lot::Mutex::default(),
+                    });
+                }
                 output.rows.push((strip_y, strip_end));
             }
         }
         progress.begin(&output.rows)?; // § 7.10.6 predicts every coded sample of these rows before the freeze
-        let band_count = output.rects.len();
-        if output.bands.len() < band_count {
-            output.bands.resize_with(band_count, Default::default);
-        }
+        let band_count = output.rows.len();
         let mut motion = output.motion.take().unwrap_or_else(|| {
             super::temporal::MotionFieldUnits::new(TemporalMotionField::empty())
         });
@@ -1089,7 +1075,7 @@ impl<T: ReconSample> TipOutputStages<T> {
     }
 
     pub(crate) fn band_count(&self) -> usize {
-        self.output.rects.len()
+        self.output.rows.len()
     }
 
     pub(crate) fn projected_bands(&self) -> usize {
@@ -1110,7 +1096,6 @@ impl<T: ReconSample> TipOutputStages<T> {
         index: usize,
         core: &FrameHeaderCore,
         reference: &InterReferenceState<T>,
-        mut bounds: impl FnMut(usize, super::row_gate::RowReferenceBounds),
     ) -> Result<()> {
         let plan = self
             .plan
@@ -1135,17 +1120,40 @@ impl<T: ReconSample> TipOutputStages<T> {
             &self.temporal,
         );
         let first = index.saturating_mul(self.parts);
-        for (band, rect) in self
+        for band in self
             .output
-            .rects
+            .bands
             .iter()
-            .enumerate()
+            .take(self.band_count())
             .skip(first)
             .take(self.parts)
         {
-            bounds(band, gate.tip_bounds(&rect_placed(&self.placed, *rect)));
+            let _ = band
+                .bounds
+                .set(gate.tip_bounds(&rect_placed(&self.placed, band.rect)));
         }
         Ok(())
+    }
+
+    pub(crate) fn band_admitted(
+        &self,
+        index: usize,
+        core: &FrameHeaderCore,
+        reference: &InterReferenceState<T>,
+    ) -> bool {
+        self.plan.is_none()
+            || self
+                .output
+                .bands
+                .get(index)
+                .and_then(|slot| slot.bounds.get())
+                .is_some_and(|bounds| {
+                    let refs = core
+                        .inter
+                        .as_ref()
+                        .map_or(&[][..], |inter| inter.ref_frame_idx.as_slice());
+                    super::row_gate::bounds_satisfied(reference, core, refs, bounds)
+                })
     }
 
     fn fold(&self, index: usize, records: &mut Vec<TemporalMotionBlock>) -> Result<()> {
@@ -1165,8 +1173,14 @@ impl<T: ReconSample> TipOutputStages<T> {
         core: &FrameHeaderCore,
         reference: &InterReferenceState<T>,
     ) -> Result<Option<TemporalMotionField>> {
-        let (rect, band) = self.band_slot(index)?;
-        let mut band = band.lock();
+        let slot = self
+            .output
+            .bands
+            .get(index)
+            .filter(|_| index < self.band_count())
+            .ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
+        let rect = slot.rect;
+        let mut band = slot.work.lock();
         let mut lease = self
             .progress
             .direct_stripe(index)
@@ -1196,27 +1210,10 @@ impl<T: ReconSample> TipOutputStages<T> {
         )?;
         self.fold(index, &mut band.records)?;
         Ok(
-            (self.folded.load(core::sync::atomic::Ordering::Acquire) == self.output.rects.len())
+            (self.folded.load(core::sync::atomic::Ordering::Acquire) == self.output.rows.len())
                 .then(|| self.motion.take_field())
                 .flatten(),
         )
-    }
-
-    fn band_slot(
-        &self,
-        index: usize,
-    ) -> Result<(splot_recon::PlaneRect, &parking_lot::Mutex<TipOutputBand>)> {
-        let rect = *self
-            .output
-            .rects
-            .get(index)
-            .ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
-        let band = self
-            .output
-            .bands
-            .get(index)
-            .ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
-        Ok((rect, band))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1273,7 +1270,7 @@ impl<T: ReconSample> TipOutputStages<T> {
     }
 
     pub(crate) fn check_complete(&self) -> Result<()> {
-        if self.folded.load(core::sync::atomic::Ordering::Acquire) != self.output.rects.len() {
+        if self.folded.load(core::sync::atomic::Ordering::Acquire) != self.output.rows.len() {
             return Err(DecodeHeaderStateError::IncompleteTipOutput.into());
         }
         Ok(())
