@@ -160,7 +160,7 @@ fn clamped_cells(case: &MotionCase<'_>, token: fearless_simd::Avx2, input: &[u8]
         |output| {
             avx2::cell::program(
                 token,
-                &mut [Some(([view; 2], output, stride)), None],
+                &mut [Some((&[view; 2], output, stride)), None],
                 (usize::from(filter.pass_index(u32::from(windows[0].w))), w),
                 black_box(&cells),
                 (FORWARD, 255),

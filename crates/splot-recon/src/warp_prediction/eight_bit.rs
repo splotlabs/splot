@@ -125,15 +125,15 @@ pub(super) fn section<T: ReconSample>(
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token() {
         let reference = reference.as_u8()?;
-        if let Some(window) = Window::resolve(&reference, origin, projected, params) {
+        if let Some(window) = Window::resolve(reference, origin, projected, params) {
             return Some(avx2::section(token, &window, shear, phases, round1));
         }
-        return avx2::clipped(token, &reference, params, projected, shear, phases, round1);
+        return avx2::clipped(token, reference, params, projected, shear, phases, round1);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(token) = backend.neon_token() {
         let reference = reference.as_u8()?;
-        let window = Window::resolve(&reference, origin, projected, params)?;
+        let window = Window::resolve(reference, origin, projected, params)?;
         return Some(neon::section(token, &window, shear, phases, round1));
     }
     let _ = (backend, reference, shear, phases, origin, params, round1);
@@ -271,16 +271,16 @@ pub(super) fn put_row<T: ReconSample>(
     let (Some(reference), Some(output)) = (reference.as_u8(), T::u8_slice_mut(output)) else {
         return 0;
     };
-    let projection = RowProjection::new(&reference, params);
+    let projection = RowProjection::new(reference, params);
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
     let placed = (&projection, shear, sections, stride);
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token() {
-        return avx2::put_row(token, &reference, placed, output);
+        return avx2::put_row(token, reference, placed, output);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(token) = backend.neon_token() {
-        return neon::put_row(token, &reference, placed, output);
+        return neon::put_row(token, reference, placed, output);
     }
     let _ = (backend, placed, output);
     0

@@ -322,7 +322,7 @@ impl CompoundCells {
 }
 
 type CellPlane<'a, 'b, T, O> = (&'a [PlaneSlice<'b, T>; 2], &'a mut [O], usize);
-pub(super) type Plane<'a, 'b, P> = ([PlaneSlice<'b, P>; 2], &'a mut [P], usize);
+pub(super) type Plane<'a, 'b, P> = CellPlane<'a, 'b, P, P>;
 pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
 pub(super) type Cell = ([u32; 2], [CellPlacement; 2]);
 
@@ -345,7 +345,7 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
         ($as_view:ident, $as_out:ident) => {{
             let planes = planes.each_mut().map(|plane| {
                 let (views, output, stride) = plane.as_mut()?;
-                let views = [views[0].$as_view()?, views[1].$as_view()?];
+                let views = T::$as_view(*views)?;
                 (*stride >= size).then_some((views, O::$as_out(output)?, *stride))
             });
             by_geometry(planes, |planes| {
@@ -354,9 +354,9 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
         }};
     }
     if O::u8_slice(&[]).is_some() {
-        run_depth!(as_u8, u8_slice_mut)
+        run_depth!(planes_u8, u8_slice_mut)
     } else {
-        run_depth!(as_u16, u16_slice_mut)
+        run_depth!(planes_u16, u16_slice_mut)
     }
 }
 
@@ -368,7 +368,7 @@ fn by_geometry<P: CellSample>(
         [Some((first, ..)), Some((second, ..))] => {
             first
                 .iter()
-                .zip(second)
+                .zip(second.iter())
                 .flat_map(|(a, b)| a.geometry().into_iter().zip(b.geometry()))
                 .fold(0, |diff, (a, b)| diff | (a ^ b))
                 == 0
