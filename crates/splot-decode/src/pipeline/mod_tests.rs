@@ -266,6 +266,23 @@ fn empty_ivf_decodes_to_empty_frame_set() -> std::result::Result<(), Box<dyn std
 }
 
 #[test]
+fn rejected_prefix_does_not_grow_envelope_storage() {
+    let bytes = obu(ObuType::Padding.raw() << 2).repeat(256);
+    let limits =
+        crate::DecodeLimits::unlimited().with_max_obus(crate::DecodeLimitThreshold::Max(128));
+    for capacity in [0, 4] {
+        let mut obus = Vec::with_capacity(capacity);
+        let mut scan = CandidateScan::new(&DecodeOptions::new(limits));
+        let mut cursor = unit_obus(SourceBytes::from(bytes.as_slice()));
+        assert!(matches!(
+            scan_record_prefix(&mut scan, &mut cursor, None, limits, true, &mut obus),
+            Err(DecodeError::Limit { source }) if source.name() == DecodeLimitName::MaxObus
+        ));
+        assert_eq!(obus.capacity(), capacity);
+    }
+}
+
+#[test]
 fn trailing_obus_count_only_when_decode_reaches_them()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(DEFAULT_QM_FIXTURE) else {
@@ -309,7 +326,7 @@ fn prepared_byte_stream_discards_reserved_obus_from_annex_b_and_ivf()
     let options = DecodeOptions::default();
     assert_eq!(plan_byte_stream(&payload, &options)?.obu_count(), 5);
     let mut obus = Vec::new();
-    runtime_obus(SourceBytes::from(payload.as_slice()), &mut obus)?;
+    runtime_obus(unit_obus(SourceBytes::from(payload.as_slice())), &mut obus)?;
     assert_eq!(obus.len(), 3);
     assert!(obus.iter().all(|obu| !obu.header.obu_type.is_reserved()));
     let mut ivf_bytes = Vec::new();
@@ -324,7 +341,7 @@ fn prepared_byte_stream_discards_reserved_obus_from_annex_b_and_ivf()
         .next_unit(&mut buffers)?
         .ok_or("missing IVF record")?;
     let mut obus = Vec::new();
-    runtime_obus(unit.bytes.view(), &mut obus)?;
+    runtime_obus(unit_obus(unit.bytes.view()), &mut obus)?;
     let record = 0;
     assert_eq!((record, obus.len()), (0, 3));
     assert!(obus.iter().all(|obu| !obu.header.obu_type.is_reserved()));

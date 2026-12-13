@@ -605,7 +605,7 @@ pub(super) fn require_obu_type(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitstream::byte_stream::{UnitBytes, runtime_obus};
+    use crate::bitstream::byte_stream::{UnitBytes, runtime_obus, unit_obus};
     use crate::{DecodeOptions, ExtendedLayerSelection};
     use splot_core::types::ExtendedLayerId;
 
@@ -628,7 +628,7 @@ mod tests {
             9,
         );
         let mut obus = Vec::new();
-        runtime_obus(unit.view(), &mut obus).unwrap();
+        runtime_obus(unit_obus(unit.view()), &mut obus).unwrap();
         assert_eq!(
             skipped_leading_unit(&filter, &mut obus).unwrap(),
             Some((true, true))

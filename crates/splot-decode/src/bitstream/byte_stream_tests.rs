@@ -11,7 +11,7 @@ fn units(bytes: &[u8], options: &DecodeOptions) -> Result<(Vec<(u64, usize)>, us
     let mut seen = Vec::new();
     while let Some(unit) = source.next_unit(&mut buffers)? {
         let mut obus = Vec::new();
-        runtime_obus(unit.bytes.view(), &mut obus)?;
+        runtime_obus(unit_obus(unit.bytes.view()), &mut obus)?;
         seen.push((unit.bytes.view().base(), obus.len()));
     }
     Ok((seen, buffers.len()))

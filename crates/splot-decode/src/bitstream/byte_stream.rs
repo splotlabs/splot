@@ -392,17 +392,21 @@ pub(crate) fn store_obu<'a>(obus: &mut Vec<ObuEnvelope<'a>>, env: ObuEnvelope<'a
     Ok(())
 }
 
+/// Keep the visible envelopes and report whether counting requires the original cursor.
 pub(crate) fn runtime_obus<'a>(
-    bytes: SourceBytes<'a>,
+    input: impl Iterator<Item = Result<ObuEnvelope<'a>>>,
     obus: &mut Vec<ObuEnvelope<'a>>,
-) -> Result<()> {
-    for env in unit_obus(bytes) {
+) -> Result<bool> {
+    let mut reserved = false;
+    for env in input {
         let env = env?;
-        if !env.header.obu_type.is_reserved() {
+        if env.header.obu_type.is_reserved() {
+            reserved = true;
+        } else {
             store_obu(obus, env)?;
         }
     }
-    Ok(())
+    Ok(reserved)
 }
 
 #[cfg(test)]

@@ -879,6 +879,42 @@ fn observe_global_and_cmvs(
     drain_pending_cmvs_flushed(options, frames, xlayers, emission_queue)
 }
 
+fn scan_record_prefix<'a>(
+    scan: &mut CandidateScan,
+    cursor: &mut (impl Iterator<Item = Result<ObuEnvelope<'a>>> + Clone),
+    ivf_frame: Option<IvfFrameContext>,
+    limits: crate::DecodeLimits,
+    first_record: bool,
+    obus: &mut Vec<ObuEnvelope<'a>>,
+) -> Result<Option<DecodePlannedObu>> {
+    // A rejected prefix must not grow the record buffer. Replay only when
+    // the accepted prefix outgrows the space retained from earlier records.
+    let start = cursor.clone();
+    let mut consumed = 0;
+    let mut overflow = false;
+    let first = scan.next(
+        cursor.by_ref().inspect(|item| {
+            consumed += 1;
+            if let Ok(env) = item
+                && !env.header.obu_type.is_reserved()
+            {
+                if obus.len() < obus.capacity() {
+                    obus.push(*env);
+                } else {
+                    overflow = true;
+                }
+            }
+        }),
+        ivf_frame,
+        limits,
+    )?;
+    if overflow && (first.is_some() || first_record) {
+        obus.clear();
+        runtime_obus(start.take(consumed), obus)?;
+    }
+    Ok(first)
+}
+
 fn decode_frames_in_order(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
@@ -928,16 +964,13 @@ fn decode_frames_in_order(
         eof = ByteOffset::new(bytes.end());
         let mut obus = recycle(core::mem::take(&mut retained.input_scratch.obus));
         let mut cursor = unit_obus(bytes);
-        let first = scan.next(
-            cursor.by_ref().map(|item| {
-                let env = item?;
-                if !env.header.obu_type.is_reserved() {
-                    store_obu(&mut obus, env)?;
-                }
-                Ok(env)
-            }),
+        let first = scan_record_prefix(
+            &mut scan,
+            &mut cursor,
             input.ivf_frame,
             options.limits(),
+            record == 0,
+            &mut obus,
         )?;
         let filter = scan.layer_filter();
         if first.is_none() {
@@ -958,7 +991,7 @@ fn decode_frames_in_order(
             let mut original = Vec::new();
             for unit in &skipped {
                 original.clear();
-                runtime_obus(unit.view(), &mut original)?;
+                runtime_obus(unit_obus(unit.view()), &mut original)?;
                 let (rap, clk) = check_unit(&original, None)?;
                 let prefix = if filter_record(filter, &original, &mut selected)? {
                     &selected
@@ -972,15 +1005,7 @@ fn decode_frames_in_order(
             skipped.clear();
         }
         let tail = obus.len();
-        let mut count_reserved_obus = false;
-        for env in cursor.clone() {
-            let env = env?;
-            if env.header.obu_type.is_reserved() {
-                count_reserved_obus = true;
-            } else {
-                store_obu(&mut obus, env)?;
-            }
-        }
+        let count_reserved_obus = runtime_obus(cursor.clone(), &mut obus)?;
         let checked_rap = if record == 0 {
             None
         } else {
