@@ -3,7 +3,7 @@
 
 //! In-flight frames as row-scheduled stages: a `SplitFrame` per single-tile inter frame, a `TipFrame` per TIP output frame, and a `FinishFrame` for the filter phase of a frame the driver walked itself.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -37,25 +37,6 @@ const PRECOMPUTE: usize = 7;
 const FILTER: usize = 8;
 const TILE: usize = 9;
 const PROJECT: usize = 10;
-const UNSET_SEQ: u64 = u64::MAX;
-
-const fn parse_unit_budget(threads: usize, units_per_row: core::num::NonZeroUsize) -> usize {
-    let rows = if threads > 2 {
-        threads.saturating_mul(6)
-    } else {
-        threads.saturating_add(8)
-    };
-    rows.saturating_mul(units_per_row.get())
-}
-
-#[expect(
-    clippy::large_enum_variant,
-    reason = "ParseState lives inline inside a reusable Arc<SplitFrame> slot"
-)]
-enum ParseState<T: SplitSample> {
-    Armed(SplitFrameInputs<T>),
-    Pending(Box<inter::PendingInterWalk>),
-}
 
 pub(crate) trait SplitSample: SpareFramePlanes + Send + 'static {
     const BIT_DEPTH: BitDepth;
@@ -272,11 +253,6 @@ pub(crate) struct SplitFrameInputs<T: SplitSample> {
 pub(crate) struct SplitFrame<T: SplitSample> {
     wake: RowWake,
     options: DecodeOptions,
-    buffers: Arc<DecodeBuffers>,
-    threads: usize,
-    frame_seq: AtomicU64,
-    units_per_row: core::num::NonZeroUsize,
-    parse_budget: usize,
     stages: [Stage; 7],
     precompute: ParallelStage,
     filter: StripeStage,
@@ -294,7 +270,7 @@ pub(crate) struct SplitFrame<T: SplitSample> {
     closed_rows: AtomicUsize,
     output_ready: AtomicBool,
     failed: AtomicBool,
-    parse_state: Mutex<Option<ParseState<T>>>,
+    inputs: Mutex<Option<SplitFrameInputs<T>>>,
     motion: Mutex<Option<inter::MotionFieldHandle>>,
     entropy: OnceLock<inter::EntropyDependencies>,
     motion_deps: OnceLock<RefSlots<Option<inter::MotionFieldHandle>>>,
@@ -312,30 +288,15 @@ pub(crate) struct SplitFrame<T: SplitSample> {
     filter_shell: Mutex<Option<crate::filters::wienerns_lr::recon::OwnedFilterShell<T>>>,
 }
 
-impl<T: SplitSample> Drop for SplitFrame<T> {
-    fn drop(&mut self) {
-        let _ = self.settle_commit();
-    }
-}
-
 impl<T: SplitSample> SplitFrame<T> {
     fn new(
         wake: RowWake,
         options: &DecodeOptions,
         workers: Arc<inter::InterReconScratchPool<T>>,
-        buffers: Arc<DecodeBuffers>,
-        threads: usize,
     ) -> Self {
-        let threads = threads.max(1);
-        let units_per_row = core::num::NonZeroUsize::MIN;
         Self {
             wake,
             options: *options,
-            buffers,
-            threads,
-            frame_seq: AtomicU64::new(UNSET_SEQ),
-            units_per_row,
-            parse_budget: parse_unit_budget(threads, units_per_row),
             stages: core::array::from_fn(|_| Stage::new(0)),
             precompute: ParallelStage::new(),
             filter: StripeStage::new(),
@@ -353,7 +314,7 @@ impl<T: SplitSample> SplitFrame<T> {
             closed_rows: AtomicUsize::new(0),
             output_ready: AtomicBool::new(false),
             failed: AtomicBool::new(false),
-            parse_state: Mutex::new(None),
+            inputs: Mutex::new(None),
             motion: Mutex::new(None),
             entropy: OnceLock::new(),
             motion_deps: OnceLock::new(),
@@ -373,9 +334,8 @@ impl<T: SplitSample> SplitFrame<T> {
     }
 
     fn reset(&mut self) -> bool {
-        let _ = self.settle_commit();
         self.tile_jobs.take();
-        self.parse_state.get_mut().take();
+        self.inputs.get_mut().take();
         self.motion.get_mut().take();
         self.entropy.take();
         self.motion_deps.take();
@@ -417,13 +377,6 @@ impl<T: SplitSample> SplitFrame<T> {
     }
 
     fn arm(&mut self, mut inputs: SplitFrameInputs<T>) {
-        let (_, mi_cols) = inputs.geometry.mi_dimensions();
-        let units_per_row =
-            core::num::NonZeroUsize::new(mi_cols.div_ceil(inputs.geometry.sb_h4().max(1)))
-                .unwrap_or(core::num::NonZeroUsize::MIN);
-        self.units_per_row = units_per_row;
-        self.parse_budget = parse_unit_budget(self.threads, units_per_row);
-        *self.frame_seq.get_mut() = self.buffers.register_commit();
         *self.motion.get_mut() = Some(inputs.motion.clone());
         let _ = self.entropy.set(core::mem::take(&mut inputs.entropy));
         let _ = self
@@ -434,18 +387,7 @@ impl<T: SplitSample> SplitFrame<T> {
         self.stages[PREPARE].reset(1);
         self.stages[ATTACH].reset(1);
         self.stages[OUTPUT].reset(1);
-        *self.parse_state.get_mut() = Some(ParseState::Armed(inputs));
-    }
-
-    fn settle_commit(&self) -> bool {
-        let seq = self.frame_seq.swap(UNSET_SEQ, Ordering::AcqRel);
-        seq != UNSET_SEQ && self.buffers.complete_commit(seq)
-    }
-
-    fn parse_budget_allows(&self) -> bool {
-        self.buffers
-            .is_oldest_commit(self.frame_seq.load(Ordering::Acquire))
-            || self.buffers.live_units() < self.parse_budget
+        *self.inputs.get_mut() = Some(inputs);
     }
 
     fn notify(&self) {
@@ -458,123 +400,93 @@ impl<T: SplitSample> SplitFrame<T> {
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)
     }
 
-    fn park_pending(&self, pending: Box<inter::PendingInterWalk>) -> bool {
-        let mut slot = self.parse_state.lock();
+    fn parse(&self) -> Result<()> {
         if self.failed.load(Ordering::Acquire) {
-            drop(slot);
-            drop(pending);
-            self.notify();
-            return true;
+            return Ok(());
         }
-        *slot = Some(ParseState::Pending(pending));
-        false
-    }
-
-    fn parse(&self) -> Result<bool> {
-        if self.failed.load(Ordering::Acquire) {
-            return Ok(true);
-        }
-        let state = self
-            .parse_state
+        let SplitFrameInputs {
+            records,
+            candidate,
+            core,
+            sequence,
+            reference,
+            bit_depth,
+            geometry,
+            motion,
+            parse_progress,
+            quantizer,
+            products,
+            unit,
+            entropy: _,
+            motion_deps: _,
+            finish,
+        } = self
+            .inputs
             .lock()
             .take()
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        match state {
-            ParseState::Pending(mut pending) => {
-                if !pending.parse_units_while(self.units_per_row, || {
-                    !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
-                })? {
-                    return Ok(self.park_pending(pending));
+        *self.finish.lock() = Some(finish);
+        let start = inter::InterFrameStart {
+            records,
+            candidate,
+            core,
+            sequence,
+            options: &self.options,
+            reference,
+            bit_depth,
+            geometry,
+            motion,
+            parse_progress,
+            quantizer,
+            products,
+        };
+        let (early, mut pending) = {
+            let mut workspace = self.workspace.lock();
+            start.run(unit, &mut workspace)?
+        };
+        *self.early.lock() = Some(early);
+        self.early_ready.store(true, Ordering::Release);
+        if pending.tiles() > 1 {
+            let jobs = pending.into_tile_jobs()?;
+            let tiles = jobs.len();
+            {
+                let _guard = self.deferred.lock();
+                if self.failed.load(Ordering::Acquire) {
+                    jobs.fail();
+                    return Ok(());
                 }
-                self.parse_finished((*pending).finish()?)?;
-                Ok(true)
+                if self.tile_jobs.set(jobs).is_err() {
+                    return Err(inter::invalid_inter_tile_scheduling_state());
+                }
             }
-            ParseState::Armed(inputs) => {
-                let SplitFrameInputs {
-                    records,
-                    candidate,
-                    core,
-                    sequence,
-                    reference,
-                    bit_depth,
-                    geometry,
-                    motion,
-                    parse_progress,
-                    quantizer,
-                    products,
-                    unit,
-                    entropy: _,
-                    motion_deps: _,
-                    finish,
-                } = inputs;
-                *self.finish.lock() = Some(finish);
-                let start = inter::InterFrameStart {
-                    records,
-                    candidate,
-                    core,
-                    sequence,
-                    options: &self.options,
-                    reference,
-                    bit_depth,
-                    geometry,
-                    motion,
-                    parse_progress,
-                    quantizer,
-                    products,
-                };
-                let (early, mut pending) = {
-                    let mut workspace = self.workspace.lock();
-                    start.run(unit, &mut workspace)?
-                };
-                *self.early.lock() = Some(early);
-                self.early_ready.store(true, Ordering::Release);
-                if pending.tiles() > 1 {
-                    let jobs = pending.into_tile_jobs()?;
-                    let tiles = jobs.len();
-                    {
-                        let _guard = self.deferred.lock();
-                        if self.failed.load(Ordering::Acquire) {
-                            jobs.fail();
-                            return Ok(true);
-                        }
-                        if self.tile_jobs.set(jobs).is_err() {
-                            return Err(inter::invalid_inter_tile_scheduling_state());
-                        }
-                    }
-                    self.tiles.set_rows(tiles);
-                    self.wake.notify_many(tiles.saturating_add(1));
-                    return Ok(true);
-                }
-                self.wake.notify_many(1);
-                if !pending.parse_units_while(self.units_per_row, || {
-                    !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
-                })? {
-                    return Ok(self.park_pending(Box::new(pending)));
-                }
-                self.parse_finished(pending.finish()?)?;
-                Ok(true)
-            }
+            self.tiles.set_rows(tiles);
+            self.wake.notify_many(tiles.saturating_add(1));
+            return Ok(());
         }
+        self.wake.notify_many(1);
+        let (_, mi_cols) = geometry.mi_dimensions();
+        let units_per_row = core::num::NonZeroUsize::new(mi_cols.div_ceil(geometry.sb_h4().max(1)))
+            .unwrap_or(core::num::NonZeroUsize::MIN);
+        if pending.parse_units_while(units_per_row, || !self.failed.load(Ordering::Acquire))? {
+            self.parse_finished(pending.finish()?)?;
+        }
+        Ok(())
     }
 
-    fn parse_tile(&self, tile: usize) -> Result<bool> {
+    fn parse_tile(&self, tile: usize) -> Result<()> {
         if self.failed.load(Ordering::Acquire) {
-            return Ok(true);
+            return Ok(());
         }
         let jobs = self
             .tile_jobs
             .get()
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        match jobs.parse_tile(tile, || {
-            !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
-        })? {
-            inter::TileParseOutcome::Paused => Ok(false),
-            inter::TileParseOutcome::TileDone => Ok(true),
-            inter::TileParseOutcome::FrameDone(deferred) => {
-                self.parse_finished(deferred)?;
-                Ok(true)
-            }
+        if let inter::TileParseOutcome::FrameDone(deferred) =
+            jobs.parse_tile(tile, || !self.failed.load(Ordering::Acquire))?
+        {
+            self.parse_finished(deferred)?;
         }
+        Ok(())
     }
 
     fn parse_finished(&self, mut deferred: inter::DeferredInterWalk) -> Result<()> {
@@ -720,19 +632,12 @@ impl<T: SplitSample> SplitFrame<T> {
 
     fn commit(&self, backend: SimdBackend, batch: usize, worker: usize) -> Result<()> {
         let recon = self.recon_state()?;
-        let blocked = self.buffers.live_units() >= self.parse_budget;
         let progress = recon.commit(backend, batch, worker)?;
-        let oldest_advanced = if progress.recon_complete {
+        if progress.recon_complete {
             *self.scratch.lock() = Some(recon.take_scheduled_scratch()?);
-            self.settle_commit()
-        } else {
-            false
-        };
+        }
         self.closed_rows
             .fetch_max(progress.frontier_rows.end, Ordering::SeqCst);
-        if oldest_advanced || (blocked && self.buffers.live_units() < self.parse_budget) {
-            self.wake.notify_many(1);
-        }
         Ok(())
     }
 
@@ -792,14 +697,14 @@ impl<T: SplitSample> SplitFrame<T> {
         if self.failed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let parse_state = self.parse_state.lock().take();
+        let inputs = self.inputs.lock().take();
         let early = self.early.lock().take();
         let deferred = self.deferred.lock().take();
         let pending_filters = self.pending_filters.lock().take();
         let output_filter = self.output_filter.lock().take();
         let filter_jobs = core::mem::take(&mut *self.filter_jobs.lock());
         drop((
-            parse_state,
+            inputs,
             early,
             deferred,
             pending_filters,
@@ -821,12 +726,11 @@ impl<T: SplitSample> SplitFrame<T> {
         if let Some(finish) = self.finish.lock().take() {
             finish.fail(error);
         }
-        let _ = self.settle_commit();
         self.notify();
     }
 
     fn claim_critical(&self) -> Option<Claim> {
-        if self.failed.load(Ordering::Acquire) || !self.parse_budget_allows() {
+        if self.failed.load(Ordering::Acquire) {
             return None;
         }
         let early = self.early_ready.load(Ordering::Acquire);
@@ -909,7 +813,7 @@ impl<T: SplitSample> SplitFrame<T> {
         loop {
             let mut unlocked = 0usize;
             let outcome = match claim.stage {
-                PARSE => self.parse(),
+                PARSE => self.parse().map(|()| true),
                 PREPARE => self.prepare().map(|count| {
                     unlocked = count;
                     true
@@ -935,7 +839,7 @@ impl<T: SplitSample> SplitFrame<T> {
                     true
                 }),
                 PRECOMPUTE => self.precompute(backend, claim.row, worker).map(|()| true),
-                TILE => self.parse_tile(claim.row),
+                TILE => self.parse_tile(claim.row).map(|()| true),
                 PROJECT => self
                     .recon_state()
                     .and_then(|recon| recon.project(backend, claim.row))
@@ -946,30 +850,21 @@ impl<T: SplitSample> SplitFrame<T> {
                 }
                 _ => self.output().map(|()| true),
             };
-            let completed = matches!(outcome, Ok(true));
-            let finish_stage = !matches!(outcome, Ok(false));
+            let retry = matches!(outcome, Ok(false));
             match claim.stage {
                 PRECOMPUTE => self.precompute.finish(claim.row),
-                TILE if finish_stage => self.tiles.finish(claim.row),
-                TILE => self.tiles.retry(claim.row),
+                TILE => self.tiles.finish(claim.row),
                 PROJECT => self.project.finish(claim.row),
                 FILTER => self.filter.finish(),
-                stage if finish_stage => self.stages[stage].finish(claim.row),
-                stage => self.stages[stage].retry(claim.row),
+                RESOLVE if retry => self.stages[RESOLVE].retry(claim.row),
+                stage => self.stages[stage].finish(claim.row),
             }
             if let Err(error) = outcome {
                 self.fail(error);
                 break;
             }
-            if !completed {
-                let ready_again = match claim.stage {
-                    PARSE | TILE => {
-                        !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
-                    }
-                    RESOLVE => self.resolve_ready(claim.row),
-                    _ => false,
-                };
-                let to_wake = unlocked + usize::from(ready_again);
+            if retry {
+                let to_wake = unlocked + usize::from(self.resolve_ready(claim.row));
                 if to_wake > 0 {
                     self.wake.notify_many(to_wake);
                 }
@@ -1043,7 +938,6 @@ pub(crate) struct SplitFrames<T: SplitSample> {
     parse: Vec<Arc<inter::ParseProgress>>,
     next: usize,
     depth: usize,
-    threads: usize,
     workers: Arc<inter::InterReconScratchPool<T>>,
     buffers: Arc<DecodeBuffers>,
 }
@@ -1057,7 +951,6 @@ impl<T: SplitSample> SplitFrames<T> {
             parse: Vec::new(),
             next: 0,
             depth: depth.max(1),
-            threads,
             workers,
             buffers: Arc::clone(buffers),
         }
@@ -1075,8 +968,6 @@ impl<T: SplitSample> SplitFrames<T> {
                 rows.wake(),
                 options,
                 Arc::clone(&self.workers),
-                Arc::clone(&self.buffers),
-                self.threads,
             )));
             self.parse.push(Arc::default());
         }
@@ -1943,14 +1834,7 @@ mod tests {
         let mut pools = RowPools::new(1, 1, &DecodeBuffers::new());
         let split = &mut u8::pools(&mut pools).split;
         let workers = Arc::clone(&split.workers);
-        let buffers = Arc::clone(&split.buffers);
-        let mut frame = SplitFrame::new(
-            RowWake::detached(),
-            &DecodeOptions::default(),
-            workers,
-            buffers,
-            1,
-        );
+        let mut frame = SplitFrame::new(RowWake::detached(), &DecodeOptions::default(), workers);
         let workspace = frame.workspace.get_mut();
         let _ = workspace
             .install_reference(state)
@@ -2065,64 +1949,26 @@ mod tests {
     }
 
     #[test]
-    fn parse_backpressure_pauses_later_frame_exempts_oldest_and_resumes_on_return() {
-        let buffers = DecodeBuffers::new();
+    fn independent_frames_can_parse_until_their_own_jobs_finish() {
         let workers = Arc::new(inter::InterReconScratchPool::<u8>::new(4));
-        let mut oldest = SplitFrame::new(
+        let mut first = SplitFrame::new(
             RowWake::detached(),
             &DecodeOptions::default(),
             Arc::clone(&workers),
-            Arc::clone(&buffers),
-            4,
         );
-        let mut later = SplitFrame::new(
-            RowWake::detached(),
-            &DecodeOptions::default(),
-            workers,
-            Arc::clone(&buffers),
-            4,
-        );
-        *oldest.frame_seq.get_mut() = buffers.register_commit();
-        oldest.parse_budget = 2;
-        oldest.stages[PARSE].reset(1);
-
-        *later.frame_seq.get_mut() = buffers.register_commit();
-        later.parse_budget = 2;
-        later.stages[PARSE].reset(1);
-        later.tiles.set_rows(3);
-
-        let mut leased = Vec::new();
-        leased.push(buffers.checkout_unit_buffers());
-        leased.push(buffers.checkout_unit_buffers());
-        assert_eq!(buffers.live_units(), 2);
-
-        assert_eq!(
-            oldest.claim_critical(),
-            Some(Claim {
-                stage: PARSE,
-                row: 0
-            }),
-            "oldest uncommitted frame must stay exempt from parse backpressure"
-        );
-        assert!(
-            later.claim_critical().is_none(),
-            "later frame must pause PARSE and TILE when live_units >= parse_budget"
-        );
-
-        let (returned, lease) = leased.pop().expect("leased unit");
-        buffers.give_unit_buffers(returned);
-        drop(lease);
-        assert_eq!(buffers.live_units(), 1);
-        assert_eq!(
-            later.claim_critical(),
-            Some(Claim {
-                stage: PARSE,
-                row: 0
-            }),
-            "later frame must resume PARSE once returned buffers drop live_units below budget"
-        );
-
+        let mut later = SplitFrame::new(RowWake::detached(), &DecodeOptions::default(), workers);
+        for frame in [&mut first, &mut later] {
+            frame.stages[PARSE].reset(1);
+            assert_eq!(
+                frame.claim_critical(),
+                Some(Claim {
+                    stage: PARSE,
+                    row: 0
+                })
+            );
+        }
         later.stages[PARSE].finish(0);
+        later.tiles.set_rows(3);
         assert_eq!(
             later.claim_critical(),
             Some(Claim {
@@ -2130,41 +1976,12 @@ mod tests {
                 row: 0
             })
         );
-        leased.push(buffers.checkout_unit_buffers());
-        assert_eq!(buffers.live_units(), 2);
-        assert!(
-            later.claim_critical().is_none(),
-            "remaining tiles must pause once live_units reaches parse_budget"
-        );
-
-        let (returned, lease) = leased.pop().expect("leased unit");
-        buffers.give_unit_buffers(returned);
-        drop(lease);
-        assert_eq!(
-            later.claim_critical(),
-            Some(Claim {
-                stage: TILE,
-                row: 1
-            }),
-            "remaining tiles must resume once returned buffers free budget"
-        );
-
-        leased.push(buffers.checkout_unit_buffers());
+        first.fail(inter::invalid_inter_tile_scheduling_state());
+        assert!(first.claim_critical().is_none());
+        for row in 1..3 {
+            assert_eq!(later.claim_critical(), Some(Claim { stage: TILE, row }));
+        }
         assert!(later.claim_critical().is_none());
-        oldest.fail(inter::invalid_inter_tile_scheduling_state());
-        assert_eq!(
-            later.claim_critical(),
-            Some(Claim {
-                stage: TILE,
-                row: 2
-            }),
-            "later frame must become exempt immediately when the oldest frame fails"
-        );
-
-        drop(leased);
-        drop(later);
-        drop(oldest);
-        assert_eq!(buffers.live_units(), 0);
     }
 
     #[test]
@@ -2225,6 +2042,8 @@ mod tests {
                 .decode_hash_report_bytes(&corrupted, DecodeOptions::default())
                 .is_err()
         );
+        assert_eq!(live_units(&context), 0);
+        context.decode_hash_report_bytes(TWO_TILE_FIXTURE, DecodeOptions::default())?;
         assert_eq!(live_units(&context), 0);
         Ok(())
     }

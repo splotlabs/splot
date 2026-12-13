@@ -206,8 +206,8 @@ mod tests {
         assert_eq!(progress_step.cell().current(), unit_count);
         assert!(unit_count >= 5);
         for index in 0..unit_count {
-            let (cont, _cont_lease) = progress_cont.take_row(index).ok_or("continuous row")?;
-            let (step, _step_lease) = progress_step.take_row(index).ok_or("resumed row")?;
+            let cont = progress_cont.take_row(index).ok_or("continuous row")?;
+            let step = progress_step.take_row(index).ok_or("resumed row")?;
             assert_rows_match(&cont, &step);
         }
         assert_eq!(buffers_cont.live_units(), 0);
@@ -413,7 +413,7 @@ mod tests {
         }
         assert!(
             paused > 0,
-            "expected multi-tile fixture to suspend under backpressure"
+            "expected multi-tile fixture to suspend when the callback stops parsing"
         );
         deferred_step
             .ok_or("missing stepped frame")?
@@ -422,8 +422,8 @@ mod tests {
         let unit_count = progress_cont.cell().current();
         assert_eq!(progress_step.cell().current(), unit_count);
         for index in 0..unit_count {
-            let (cont, _c) = progress_cont.take_row(index).ok_or("cont row")?;
-            let (step, _s) = progress_step.take_row(index).ok_or("step row")?;
+            let cont = progress_cont.take_row(index).ok_or("cont row")?;
+            let step = progress_step.take_row(index).ok_or("step row")?;
             assert_rows_match(&cont, &step);
         }
         assert_eq!(buffers_cont.live_units(), 0);

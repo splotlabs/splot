@@ -21,6 +21,7 @@ pub use admission::{ScheduledTileRecon, ScheduledTileWorkspace};
 use super::super::MotionFieldHandle;
 use super::temporal::MotionFieldUnits;
 use crate::prediction::TileGridConstructionError;
+use crate::support::decode_buffers::DecodeBuffers;
 use crate::tile::block_context::FrameTileCtx;
 use parking_lot::Mutex;
 
@@ -940,6 +941,8 @@ impl ReconSuperblock {
 
 #[derive(Default)]
 pub(crate) struct ReconRow {
+    #[cfg(test)]
+    owner: std::sync::Weak<DecodeBuffers>,
     pub(super) ordinal: usize,
     pub(super) tile: usize,
     pub(super) superblocks: Vec<ReconSuperblock>,
@@ -957,6 +960,12 @@ pub(crate) struct ReconRow {
 }
 
 impl ReconRow {
+    #[cfg(test)]
+    pub(crate) fn with_owner(mut self, owner: std::sync::Weak<DecodeBuffers>) -> Self {
+        self.owner = owner;
+        self
+    }
+
     #[inline]
     pub(super) fn local_ibc_sb_end(&self) -> usize {
         if self.full_sb_row {
@@ -1112,7 +1121,6 @@ fn superblock_coefficient_capacity(sb_h4: usize, chroma: ChromaFormatIdc) -> Res
 
 struct ReadyReconRow<T: ReconSample> {
     row: ReconRow,
-    lease: Option<crate::support::decode_buffers::LiveUnitLease>,
     tile_offset: ByteOffset,
     surface: Option<splot_recon::OwnedFrameRect<T>>,
     surface_written: bool,
@@ -1195,8 +1203,7 @@ pub(in crate::prediction::inter) struct TileDecodeScratch<T: ReconSample> {
     row_buffers: ReconRow,
     scheduled_rows: admission::ScheduledRowSlots<T>,
     resolve_state: Option<Box<TileResolveState>>,
-    pub(in crate::prediction::inter) buffers:
-        Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
+    pub(in crate::prediction::inter) buffers: Option<std::sync::Arc<DecodeBuffers>>,
 }
 
 impl<T: ReconSample> TileDecodeScratch<T> {
@@ -1528,19 +1535,14 @@ pub(super) struct GeometryTile {
 
 #[derive(Default)]
 struct ParsedRows {
-    slots: Vec<
-        Option<(
-            ReconRow,
-            Option<crate::support::decode_buffers::LiveUnitLease>,
-        )>,
-    >,
+    slots: Vec<Option<ReconRow>>,
     prefix: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct ParseProgress {
     pub(in crate::prediction::inter) jobs: Mutex<Vec<Option<super::frame_parse::TileJobSlot>>>,
-    buffers: Option<Arc<crate::support::decode_buffers::DecodeBuffers>>,
+    buffers: Option<Arc<DecodeBuffers>>,
     finished: splot_parallel::WatermarkCell,
     rows: Mutex<ParsedRows>,
     geometry: Mutex<GeometryState>,
@@ -1556,10 +1558,7 @@ enum GeometryState {
 }
 
 impl ParseProgress {
-    pub(crate) fn reset(
-        &mut self,
-        buffers: &Arc<crate::support::decode_buffers::DecodeBuffers>,
-    ) -> bool {
+    pub(crate) fn reset(&mut self, buffers: &Arc<DecodeBuffers>) -> bool {
         self.jobs.get_mut().clear();
         let rows = self.rows.get_mut();
         rows.slots.clear();
@@ -1588,17 +1587,13 @@ impl ParseProgress {
         true
     }
 
-    pub(super) fn publish_row(
-        &self,
-        row: ReconRow,
-        lease: Option<crate::support::decode_buffers::LiveUnitLease>,
-    ) -> Result<()> {
+    pub(super) fn publish_row(&self, row: ReconRow) -> Result<()> {
         let finished = {
             let mut rows = self.rows.lock();
             let ParsedRows { slots, prefix } = &mut *rows;
             let ordinal = row.ordinal;
             match slots.get_mut(ordinal) {
-                Some(slot @ None) if ordinal >= *prefix => *slot = Some((row, lease)),
+                Some(slot @ None) if ordinal >= *prefix => *slot = Some(row),
                 _ => return Err(invalid_inter_tile_scheduling_state()),
             }
             while slots.get(*prefix).is_some_and(Option::is_some) {
@@ -1627,13 +1622,7 @@ impl ParseProgress {
         )
     }
 
-    pub(super) fn take_row(
-        &self,
-        index: usize,
-    ) -> Option<(
-        ReconRow,
-        Option<crate::support::decode_buffers::LiveUnitLease>,
-    )> {
+    pub(super) fn take_row(&self, index: usize) -> Option<ReconRow> {
         self.rows.lock().slots.get_mut(index).and_then(Option::take)
     }
 
@@ -1716,23 +1705,15 @@ impl ParseProgress {
         self.finished.current() == splot_parallel::WatermarkCell::FAILED
     }
 
-    fn take_row_buffers(
-        &self,
-    ) -> (
-        ReconRow,
-        Option<crate::support::decode_buffers::LiveUnitLease>,
-    ) {
-        match &self.buffers {
-            Some(shared) => {
-                let (buffers, lease) = shared.checkout_unit_buffers();
-                (buffers, Some(lease))
-            }
-            None => (ReconRow::default(), None),
-        }
+    fn take_row_buffers(&self) -> ReconRow {
+        self.buffers
+            .as_ref()
+            .map(DecodeBuffers::checkout_unit_buffers)
+            .unwrap_or_default()
     }
 
     pub(crate) fn kernels(&self) -> splot_recon::KernelSelection {
-        crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref())
+        DecodeBuffers::kernels_of(self.buffers.as_ref())
     }
 
     pub(super) fn return_row_buffers(&self, buffers: ReconRow) {
@@ -1884,7 +1865,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         context: &TileParseContext<'_>,
         parse_progress: &ParseProgress,
     ) -> Result<bool> {
-        let (mut row, lease) = parse_progress.take_row_buffers();
+        let mut row = parse_progress.take_row_buffers();
         let last = self.fill_next_unit(tile, context, &mut row, WalkSpan::Superblock)?;
         if last
             && self
@@ -1896,7 +1877,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             }
             parse_progress.return_row_buffers(row);
         } else {
-            parse_progress.publish_row(row, lease)?;
+            parse_progress.publish_row(row)?;
         }
         Ok(last)
     }

@@ -184,7 +184,6 @@ pub(in crate::prediction::inter::block) fn project_temporal_band(
 enum TileReconRow<T: ReconSample> {
     Unresolved {
         row: ReconRow,
-        lease: Option<crate::support::decode_buffers::LiveUnitLease>,
         surface: Option<splot_recon::OwnedFrameRect<T>>,
     },
     Ready(ReadyReconRow<T>),
@@ -657,7 +656,6 @@ impl<T: ReconSample> TileRecon<T> {
                 &context,
             )?;
             parse_progress.return_row_buffers(spent);
-            drop(ready.lease);
         }
         *self
             .slots
@@ -963,7 +961,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         let prev_submitted = resolve.submitted_batches;
         loop {
             let next = resolve.next;
-            let (mut row, lease, surface) = {
+            let (mut row, surface) = {
                 let Some(slot) = self.recon.pulled_rows(next..next.saturating_add(1)) else {
                     if next < self.recon.unit_count && !self.parse_failed() {
                         awaiting = Some(next.saturating_add(1));
@@ -988,15 +986,12 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 if !final_band && row_end8 > projected_rows.end {
                     break;
                 }
-                let TileReconRow::Unresolved {
-                    row,
-                    lease,
-                    surface,
-                } = core::mem::replace(&mut *slot, TileReconRow::Taken)
+                let TileReconRow::Unresolved { row, surface } =
+                    core::mem::replace(&mut *slot, TileReconRow::Taken)
                 else {
                     break;
                 };
-                (row, lease, surface)
+                (row, surface)
             };
             let ScheduledResolve { grids, states, .. } = &mut *resolve;
             let (Some(grid), Some(state), Some(tile)) = (
@@ -1026,7 +1021,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 next,
                 ReadyReconRow {
                     row,
-                    lease,
                     tile_offset: tile.tile_offset,
                     surface,
                     surface_written: false,
@@ -1147,7 +1141,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             let Some(slot) = self.recon.rows.get(pulled) else {
                 break;
             };
-            let Some((mut row, lease)) = self.parse_progress.take_row(pulled) else {
+            let Some(mut row) = self.parse_progress.take_row(pulled) else {
                 break;
             };
             if let Err(error) = self
@@ -1160,11 +1154,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             if self.parse_failed() {
                 break;
             }
-            *guard = TileReconRow::Unresolved {
-                row,
-                lease,
-                surface: None,
-            };
+            *guard = TileReconRow::Unresolved { row, surface: None };
             drop(guard);
             pulled += 1;
             self.recon.pulled.store(pulled, Ordering::Release);
