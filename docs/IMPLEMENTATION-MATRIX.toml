@@ -9737,7 +9737,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-cli/src/commands/decode/hash.rs::tests", "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_for_minimal_fixture"]
+tests = ["crates/splot-cli/tests/decode_cli.rs::hash_reports_identify_the_format_and_match_visible_samples_before_grain", "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_for_minimal_fixture"]
 commands = [
     "cargo test -p splot-cli --locked",
     "cargo clippy -p splot-cli --all-targets --locked -- -D warnings",
