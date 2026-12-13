@@ -576,8 +576,8 @@ fn record_motion_cells(
     blocks: &[TemporalMotionBlock],
 ) {
     let mut refs = None;
-    for &block in blocks {
-        let resolved = BlockRefs::reuse(&mut refs, &block, hints);
+    for block in blocks {
+        let resolved = BlockRefs::reuse(&mut refs, block, hints);
         let origin = block.mi_row >> 1;
         let start = origin.max(band.start);
         let end = block.row8_end.min(band.end);
@@ -590,22 +590,26 @@ fn record_motion_cells(
         let Some(region) = cells.get_mut(first..end) else {
             continue;
         };
-        let rows = region
-            .chunks_mut(width8)
-            .filter_map(|run| run.get_mut(..cols8.len()));
         if let TemporalBlockMotion::Mvs(mvs) = block.motion {
-            let stored = temporal_cell_from_mvs(&block, resolved, mvs).store();
-            rows.for_each(|run| crate::support::fill_mi_run(run, stored));
+            let stored = temporal_cell_from_mvs(block, resolved, mvs).store();
+            if let [cell] = region {
+                *cell = stored;
+            } else {
+                for run in region.chunks_mut(width8) {
+                    crate::support::fill_mi_run(&mut run[..cols8.len()], stored);
+                }
+            }
             continue;
         }
+        let rows = region.chunks_mut(width8);
         for (i8, run) in rows.enumerate() {
             let mut walks =
                 block
                     .motion
                     .cell_walks(block.mi_row, block.mi_col, start - origin + i8);
-            for slot in run {
+            for slot in &mut run[..cols8.len()] {
                 let mvs = walks.each_mut().map(CellMvWalk::next);
-                *slot = temporal_cell_from_mvs(&block, resolved, mvs).store();
+                *slot = temporal_cell_from_mvs(block, resolved, mvs).store();
             }
         }
     }
@@ -633,34 +637,25 @@ fn temporal_cell_from_mvs(
     refs: BlockRefs,
     mvs: [MotionVector; 2],
 ) -> TemporalMotionCell {
-    let mut stored = [false; 2];
-    let mut cell = TemporalMotionCell::default();
-    for list in [0, 1] {
-        let mv = mvs[list];
-        if block.ref_order_hints[list].is_none()
-            || mv.row.abs() > REFMVS_LIMIT
-            || mv.col.abs() > REFMVS_LIMIT
-        {
-            continue;
-        }
-        stored[list] = true;
-        cell.mvs[list] = compress_tmvp_mv(mv);
-        cell.ref_indices[list] = refs.slots[list];
+    let list = |index: usize| {
+        block.ref_order_hints[index]?;
+        let mv = mvs[index];
+        (mv.row.abs() <= REFMVS_LIMIT && mv.col.abs() <= REFMVS_LIMIT)
+            .then(|| (refs.slots[index], compress_tmvp_mv(mv)))
+    };
+    let ((a, first), (b, second)) = match (list(0), list(1)) {
+        (Some(a), Some(b)) if refs.swap => (b, a),
+        (Some(a), Some(b)) => (a, b),
+        (Some(only), None) | (None, Some(only)) => (only, only),
+        (None, None) => return TemporalMotionCell::default(),
+    };
+    TemporalMotionCell {
+        ref_indices: [a, b],
+        mvs: [first, second],
     }
-    if stored == [true, false] {
-        cell.mvs[1] = cell.mvs[0];
-        cell.ref_indices[1] = cell.ref_indices[0];
-    } else if stored == [false, true] {
-        cell.mvs[0] = cell.mvs[1];
-        cell.ref_indices[0] = cell.ref_indices[1];
-    } else if refs.swap && stored == [true; 2] {
-        cell.mvs.swap(0, 1);
-        cell.ref_indices.swap(0, 1);
-    }
-    cell
 }
 
-fn temporal_lists_swap(block: TemporalMotionBlock) -> bool {
+fn temporal_lists_swap(block: &TemporalMotionBlock) -> bool {
     let [Some(ref0), Some(ref1)] = block.ref_order_hints else {
         return false;
     };
@@ -701,7 +696,7 @@ impl BlockRefs {
                     INVALID_TEMPORAL_REF
                 })
             }),
-            swap: temporal_lists_swap(*block),
+            swap: temporal_lists_swap(block),
         }
     }
 
