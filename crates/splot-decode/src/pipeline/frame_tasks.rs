@@ -162,10 +162,15 @@ impl DecoderWork {
     }
 }
 
+struct GrainInput {
+    source: PipelineFrameSlot,
+    grain: super::ActiveFilmGrain,
+    spare: Option<super::PipelineDecodedFrame>,
+}
+
 pub(crate) struct GrainTask {
     stage: Stage,
-    source: Mutex<Option<PipelineFrameSlot>>,
-    grain: super::ActiveFilmGrain,
+    input: Mutex<Option<GrainInput>>,
     pool: Arc<splot_recon::PlanePool>,
     output: Mutex<Option<Result<super::PipelineDecodedFrame>>>,
 }
@@ -175,15 +180,30 @@ impl GrainTask {
         rows: &DecoderRowScheduler,
         frame: &PipelineFrame,
         grain: &super::ActiveFilmGrain,
-        pool: Arc<splot_recon::PlanePool>,
+        tasks: &mut Vec<Arc<Self>>,
+        display: &mut crate::output::film_grain::DisplayStorage,
     ) -> Arc<Self> {
-        let task = Arc::new(Self {
-            stage: Stage::new(1),
-            source: Mutex::new(Some(frame.frame.alias())),
+        let input = GrainInput {
+            source: frame.frame.alias(),
             grain: grain.clone(),
-            pool,
-            output: Mutex::new(None),
-        });
+            spare: display.spare.take(),
+        };
+        let task = if let Some(slot) = tasks.iter_mut().find(|t| Arc::strong_count(t) == 1)
+            && let Some(task) = Arc::get_mut(slot)
+        {
+            task.stage.reset(1);
+            *task.input.get_mut() = Some(input);
+            Arc::clone(slot)
+        } else {
+            let task = Arc::new(Self {
+                stage: Stage::new(1),
+                input: Mutex::new(Some(input)),
+                pool: Arc::clone(&display.pool),
+                output: Mutex::new(None),
+            });
+            tasks.push(Arc::clone(&task));
+            task
+        };
         rows.push(DecoderWork::Grain(Arc::clone(&task)));
         task
     }
@@ -191,20 +211,26 @@ impl GrainTask {
     fn claim(&self) -> Option<Claim> {
         self.stage
             .claim(|_| {
-                self.source
+                self.input
                     .lock()
                     .as_ref()
-                    .is_some_and(PipelineFrameSlot::is_terminal)
+                    .is_some_and(|input| input.source.is_terminal())
             })
             .map(|row| Claim { stage: OUTPUT, row })
     }
 
     fn run_with_backend(&self, backend: SimdBackend, claim: Claim, _: usize) {
-        let source = self.source.lock().take();
-        let result = source
+        let input = self.input.lock().take();
+        let result = input
             .ok_or_else(super::missing_display_frame)
-            .and_then(|slot| slot.ready())
-            .and_then(|samples| samples.apply_grain(backend, Some(&self.grain), &self.pool));
+            .and_then(|input| {
+                input.source.ready()?.apply_grain(
+                    backend,
+                    Some(&input.grain),
+                    &self.pool,
+                    input.spare,
+                )
+            });
         *self.output.lock() = Some(result);
         self.stage.finish(claim.row);
     }
@@ -215,7 +241,7 @@ impl GrainTask {
 
     pub(super) fn cancel_pending(&self) {
         if let Some(row) = self.stage.claim(|_| true) {
-            self.source.lock().take();
+            self.input.lock().take();
             self.stage.finish(row);
         }
     }

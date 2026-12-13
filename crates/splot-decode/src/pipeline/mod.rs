@@ -194,7 +194,7 @@ pub(crate) fn emit_frames(
     mut emit: impl FnMut(
         &PipelineFrame,
         PipelineDecodedFrame,
-        &Arc<splot_recon::PlanePool>,
+        &mut crate::output::film_grain::DisplayStorage,
     ) -> Result<()>,
 ) -> Result<()> {
     let mut retained = session.take();
