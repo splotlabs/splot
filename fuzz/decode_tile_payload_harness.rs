@@ -7,7 +7,7 @@
 //!
 //! Feature tracking: `CONF-TILE-PAYLOAD-DECODE-FUZZ`.
 
-use splot_core::headers::tile_group::parse_tile_group_framing;
+use splot_core::headers::tile_group::{TileFraming, parse_tile_group_framing};
 use splot_core::span::ByteOffset;
 use splot_core::types::ObuType;
 
@@ -92,7 +92,7 @@ pub fn run_tile_payload_decode_fuzz_case(data: &[u8]) -> TilePayloadFuzzOutcome 
             return typed_error();
         }
     };
-    let boundary = boundary_outcome(&plan);
+    let boundary = boundary_outcome(&plan, &framing.tiles);
     TilePayloadFuzzOutcome {
         boundary,
         typed_error: false,
@@ -145,13 +145,14 @@ fn frame_facts(flags: u8, detail_seed: u8) -> TileFrameFacts {
 
 fn boundary_outcome(
     plan: &crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
+    tiles: &[TileFraming],
 ) -> Option<TilePayloadBoundaryFuzzOutcome> {
-    let [unit] = plan.work_units() else {
+    let ([unit], [declared]) = (plan.work_units(), tiles) else {
         return None;
     };
     Some(TilePayloadBoundaryFuzzOutcome {
         tile_num: unit.tile_num(),
         tile_bytes_len: plan.resolved_tile_bytes(unit)?.len(),
-        tile_size: unit.tile_size(),
+        tile_size: declared.tile_size,
     })
 }
