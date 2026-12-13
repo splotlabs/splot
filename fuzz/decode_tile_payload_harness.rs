@@ -151,7 +151,7 @@ fn boundary_outcome(
     };
     Some(TilePayloadBoundaryFuzzOutcome {
         tile_num: unit.tile_num(),
-        tile_bytes_len: unit.payload_range().len(),
+        tile_bytes_len: plan.resolved_tile_bytes(unit)?.len(),
         tile_size: unit.tile_size(),
     })
 }

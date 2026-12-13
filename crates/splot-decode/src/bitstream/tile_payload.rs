@@ -333,7 +333,7 @@ impl<'a> DecodeTilePayloadPlan<'a> {
         Some((tile.bytes(self.payload, &self.extra_payloads)?, tile))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn resolved_tile_bytes(&self, tile: &DecodeTileWorkUnit) -> Option<&'a [u8]> {
         tile.bytes(self.payload, &self.extra_payloads)
     }
