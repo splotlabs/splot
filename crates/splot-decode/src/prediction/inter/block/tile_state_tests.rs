@@ -250,7 +250,11 @@ fn superblock_tile_unit_capacity_is_exact_at_frame_and_raster_edges() {
 fn superblock_surfaces_follow_raster_order_and_clip_the_frame_edge()
 -> core::result::Result<(), Box<dyn std::error::Error>> {
     let workspace = crate::test_support::yuv420_workspace(129, 16, 0);
-    let rects = superblock_luma_rects(&(0..4), &(0..34), &workspace, 32)?;
+    let bounds = luma_rect(&(0..4), &(0..34), workspace.info().storage_luma_size())?;
+    let rects = [
+        superblock_luma_rect(bounds, [0, 0], 32)?,
+        superblock_luma_rect(bounds, [0, 32], 32)?,
+    ];
 
     assert_eq!(
         rects,
@@ -265,7 +269,7 @@ fn superblock_surfaces_follow_raster_order_and_clip_the_frame_edge()
 fn surface_scratch(
     info: splot_recon::DecodedFrameInfo,
     rects: &[splot_recon::PlaneRect],
-) -> splot_recon::Result<Arc<super::admission::SpareSurfaces<u8>>> {
+) -> splot_recon::Result<InterReconScratchPool<u8>> {
     let surfaces = rects
         .iter()
         .copied()
@@ -273,41 +277,28 @@ fn surface_scratch(
             splot_recon::OwnedFrameRect::new(info, splot_recon::KernelSelection::default(), rect, 0)
         })
         .collect::<splot_recon::Result<Vec<_>>>()?;
-    let spares = super::admission::SpareSurfaces::default();
+    let spares = InterReconScratchPool::new(1);
     *spares.shared.lock() = surfaces;
-    Ok(Arc::new(spares))
-}
-
-fn drain_surface_layout(
-    scratch: Arc<super::admission::SpareSurfaces<u8>>,
-    info: splot_recon::DecodedFrameInfo,
-    rects: &[splot_recon::PlaneRect],
-) -> splot_recon::Result<Vec<splot_recon::PlaneRect>> {
-    let source = super::admission::SurfaceSource::new(
-        info,
-        splot_recon::KernelSelection::default(),
-        rects.to_vec(),
-        scratch,
-    );
-    let mut handed = Vec::new();
-    for unit in 0..rects.len() {
-        let Some(surface) = source.take(unit, 0) else {
-            break;
-        };
-        handed.push(surface?.luma_rect());
-    }
-    Ok(handed)
+    Ok(spares)
 }
 
 #[test]
-fn the_surface_source_hands_out_every_rect_in_raster_order()
+fn workers_reuse_all_shared_surfaces_in_raster_order()
 -> core::result::Result<(), Box<dyn std::error::Error>> {
     let workspace = crate::test_support::yuv420_workspace(256, 16, 0);
     let info = workspace.info();
-    let rects = superblock_luma_rects(&(0..4), &(0..64), &workspace, 32)?;
+    let rects = [
+        splot_recon::PlaneRect::new(0, 0, 128, 16)?,
+        splot_recon::PlaneRect::new(128, 0, 128, 16)?,
+    ];
     let scratch = surface_scratch(info, &rects)?;
 
-    assert_eq!(drain_surface_layout(scratch, info, &rects)?, rects);
+    for rect in rects {
+        let surface =
+            scratch.take_surface(0, info, splot_recon::KernelSelection::default(), rect)?;
+        assert_eq!(surface.luma_rect(), rect);
+    }
+    assert_eq!(scratch.free_len(), 0);
     Ok(())
 }
 
@@ -316,26 +307,19 @@ fn a_returned_surface_is_retargeted_rather_than_reallocated()
 -> core::result::Result<(), Box<dyn std::error::Error>> {
     let workspace = crate::test_support::yuv420_workspace(256, 32, 0);
     let info = workspace.info();
-    let rects = superblock_luma_rects(&(0..8), &(0..64), &workspace, 32)?;
-    let equal_sized: Vec<_> = rects
-        .iter()
-        .copied()
-        .filter(|rect| rect.width() == rects[0].width() && rect.height() == rects[0].height())
-        .collect();
-    assert!(equal_sized.len() >= 2, "need two same-shaped superblocks");
+    let equal_sized = [
+        splot_recon::PlaneRect::new(0, 0, 128, 32)?,
+        splot_recon::PlaneRect::new(128, 0, 128, 32)?,
+    ];
 
-    let source = super::admission::SurfaceSource::<u8>::new(
-        info,
-        splot_recon::KernelSelection::default(),
-        equal_sized.clone(),
-        Arc::default(),
-    );
-    let first = source.take(0, 0).ok_or("a first surface")??;
+    let source = InterReconScratchPool::<u8>::new(1);
+    let kernels = splot_recon::KernelSelection::default();
+    let first = source.take_surface(0, info, kernels, equal_sized[0])?;
     assert_eq!(first.luma_rect(), equal_sized[0]);
-    source.give(first, 0);
+    source.give_surface(first, 0);
     assert_eq!(source.free_len(), 1);
 
-    let second = source.take(1, 0).ok_or("a second surface")??;
+    let second = source.take_surface(0, info, kernels, equal_sized[1])?;
 
     assert_eq!(second.luma_rect(), equal_sized[1]);
     assert_eq!(
@@ -351,18 +335,19 @@ fn a_stale_recycled_surface_layout_is_laid_out_over()
 -> core::result::Result<(), Box<dyn std::error::Error>> {
     let workspace = crate::test_support::yuv420_workspace(256, 32, 0);
     let info = workspace.info();
-    let rects = superblock_luma_rects(&(0..4), &(0..64), &workspace, 32)?;
-    let stale_rects = superblock_luma_rects(&(4..8), &(0..64), &workspace, 32)?;
-    let scratch = surface_scratch(info, &stale_rects)?;
-    let source = super::admission::SurfaceSource::new(
-        info,
-        splot_recon::KernelSelection::default(),
-        rects.clone(),
-        scratch,
-    );
-
-    for unit in 0..rects.len() {
-        source.take(unit, 0).ok_or("a surface")??;
+    let rects = [
+        splot_recon::PlaneRect::new(0, 0, 128, 16)?,
+        splot_recon::PlaneRect::new(128, 0, 128, 16)?,
+    ];
+    let stale_rects = [
+        splot_recon::PlaneRect::new(0, 16, 128, 16)?,
+        splot_recon::PlaneRect::new(128, 16, 128, 16)?,
+    ];
+    let source = surface_scratch(info, &stale_rects)?;
+    for rect in rects {
+        let surface =
+            source.take_surface(0, info, splot_recon::KernelSelection::default(), rect)?;
+        assert_eq!(surface.luma_rect(), rect);
     }
 
     assert_eq!(

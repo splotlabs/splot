@@ -1091,22 +1091,30 @@ struct ScheduledRow<T: ReconSample> {
     surface_written: bool,
 }
 
+#[derive(Default)]
+struct ReconWorker<T: ReconSample> {
+    scratch: Mutex<deferred_recon::InterReconScratch<T>>,
+    surfaces: Mutex<Vec<splot_recon::OwnedFrameRect<T>>>,
+}
+
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct InterReconScratchPool<T: ReconSample> {
-    workers: Vec<Mutex<deferred_recon::InterReconScratch<T>>>,
-    surfaces: std::sync::OnceLock<std::sync::Arc<admission::SpareSurfaces<T>>>,
+    workers: Vec<ReconWorker<T>>,
+    shared: Mutex<Vec<splot_recon::OwnedFrameRect<T>>>,
 }
 
 impl<T: ReconSample> InterReconScratchPool<T> {
     pub(crate) fn new(workers: usize) -> Self {
         Self {
-            workers: (0..workers.max(1)).map(|_| Mutex::default()).collect(),
-            surfaces: std::sync::OnceLock::new(),
+            workers: (0..workers.max(1))
+                .map(|_| ReconWorker::default())
+                .collect(),
+            shared: Mutex::default(),
         }
     }
 
-    pub(crate) fn workers(&self) -> usize {
-        self.workers.len().max(1)
+    fn worker(&self, worker: usize) -> Option<&ReconWorker<T>> {
+        self.workers.get(worker.checked_rem(self.workers.len())?)
     }
 
     fn with_scratch<R>(
@@ -1114,19 +1122,10 @@ impl<T: ReconSample> InterReconScratchPool<T> {
         worker: usize,
         f: impl FnOnce(&mut deferred_recon::InterReconScratch<T>) -> R,
     ) -> Result<R> {
-        let slot = worker
-            .checked_rem(self.workers.len())
-            .and_then(|slot| self.workers.get(slot))
+        let slot = self
+            .worker(worker)
             .ok_or_else(invalid_inter_tile_scheduling_state)?;
-        Ok(f(&mut slot.lock()))
-    }
-
-    fn spare_surfaces(&self) -> std::sync::Arc<admission::SpareSurfaces<T>> {
-        std::sync::Arc::clone(
-            self.surfaces.get_or_init(|| {
-                std::sync::Arc::new(admission::SpareSurfaces::new(self.workers.len()))
-            }),
-        )
+        Ok(f(&mut slot.scratch.lock()))
     }
 }
 
@@ -1799,53 +1798,18 @@ fn luma_rect(
     )?)
 }
 
-#[cfg(test)]
-fn superblock_luma_rects<T: ReconSample>(
-    mi_rows: &Range<usize>,
-    mi_cols: &Range<usize>,
-    workspace: &CurrentFrameWorkspace<T>,
+fn superblock_luma_rect(
+    bounds: splot_recon::PlaneRect,
+    [row, col]: [usize; 2],
     sb_h4: usize,
-) -> Result<Vec<splot_recon::PlaneRect>> {
-    let mut rects = Vec::new();
-    superblock_luma_rects_into(
-        mi_rows,
-        mi_cols,
-        workspace.plane(PlaneId::Y)?.storage_size(),
-        sb_h4,
-        &mut rects,
-    )?;
-    Ok(rects)
-}
-
-fn superblock_luma_rects_into(
-    mi_rows: &Range<usize>,
-    mi_cols: &Range<usize>,
-    storage: splot_recon::PlaneSize,
-    sb_h4: usize,
-    rects: &mut Vec<splot_recon::PlaneRect>,
-) -> Result<()> {
-    let bounds = luma_rect(mi_rows, mi_cols, storage)?;
-    let side = sb_h4 * 4;
-    let rows = bounds.height().div_ceil(side);
-    let cols = bounds.width().div_ceil(side);
-    let count = rows * cols;
-    rects.clear();
-    rects
-        .try_reserve_exact(count)
-        .map_err(|_| inter_allocation!("inter superblock surfaces"))?;
-    for row in 0..rows {
-        let y = bounds.y() + row * side;
-        for column in 0..cols {
-            let x = bounds.x() + column * side;
-            rects.push(splot_recon::PlaneRect::new(
-                x,
-                y,
-                side.min(bounds.x() + bounds.width() - x),
-                side.min(bounds.y() + bounds.height() - y),
-            )?);
-        }
-    }
-    Ok(())
+) -> splot_recon::Result<splot_recon::PlaneRect> {
+    let (x, y, side) = (col * 4, row * 4, sb_h4 * 4);
+    splot_recon::PlaneRect::new(
+        x,
+        y,
+        side.min((bounds.x() + bounds.width()).saturating_sub(x)),
+        side.min((bounds.y() + bounds.height()).saturating_sub(y)),
+    )
 }
 
 fn no_decoded_block_error() -> crate::DecodeError {
