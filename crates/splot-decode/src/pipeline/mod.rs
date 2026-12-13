@@ -879,6 +879,8 @@ fn observe_global_and_cmvs(
     drain_pending_cmvs_flushed(options, frames, xlayers, emission_queue)
 }
 
+/// The prefix is complete for the first record and for records with a candidate.
+/// A rejected prefix leaves the buffer capacity unchanged.
 fn scan_record_prefix<'a>(
     scan: &mut CandidateScan,
     cursor: &mut (impl Iterator<Item = Result<ObuEnvelope<'a>>> + Clone),
@@ -887,8 +889,6 @@ fn scan_record_prefix<'a>(
     first_record: bool,
     obus: &mut Vec<ObuEnvelope<'a>>,
 ) -> Result<Option<DecodePlannedObu>> {
-    // A rejected prefix must not grow the record buffer. Replay only when
-    // the accepted prefix outgrows the space retained from earlier records.
     let start = cursor.clone();
     let mut consumed = 0;
     let mut overflow = false;
