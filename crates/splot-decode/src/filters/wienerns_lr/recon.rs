@@ -1662,6 +1662,9 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         if let Some(grid) = self.cdef_grid.take() {
             self.filter_records.cdef_grid_values = grid.into_values();
         }
+        if let Some(grid) = self.gdf_grid.take() {
+            self.filter_records.gdf_grid_values = grid.into_values();
+        }
         if let Some(strengths) = self.cdef_strengths.take() {
             self.filter_records.cdef_strengths = strengths;
         }

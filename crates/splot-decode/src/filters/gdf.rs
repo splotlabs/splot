@@ -159,6 +159,10 @@ pub struct GdfBlockGrid {
 }
 
 impl GdfBlockGrid {
+    pub(crate) fn into_values(self) -> Vec<u8> {
+        self.values
+    }
+
     pub fn new(block_size: usize, rows: usize, cols: usize, values: Vec<u8>) -> Option<Self> {
         let expected = rows.checked_mul(cols)?;
         if block_size == 0

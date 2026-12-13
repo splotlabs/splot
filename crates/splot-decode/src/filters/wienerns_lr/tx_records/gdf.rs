@@ -33,24 +33,29 @@ impl GdfState {
         spare: Option<Self>,
     ) -> Result<Self> {
         let mut values = spare.map(|s| s.values).unwrap_or_default();
-        values.clear();
         if !self.active {
+            values.clear();
             return Ok(Self {
                 values,
                 ..Self::inactive()
             });
         }
         let window = self.window.tile(&mi_rows, &mi_cols, self.block_size / 4);
+        Ok(Self {
+            window,
+            values: Self::grid_values(window, values)?,
+            ..*self
+        })
+    }
+
+    fn grid_values(window: UnitWindow, mut values: Vec<u8>) -> Result<Vec<u8>> {
         let len = window.len().ok_or_else(gdf_state_error)?;
+        values.clear();
         values
             .try_reserve_exact(len)
             .map_err(|_| gdf_allocation_error())?;
         values.resize(len, 2);
-        Ok(Self {
-            window,
-            values,
-            ..*self
-        })
+        Ok(values)
     }
 
     pub fn new(
@@ -58,6 +63,16 @@ impl GdfState {
         mi_cols: usize,
         sequence: &SequenceHeader,
         core: &FrameHeaderCore,
+    ) -> Result<Self> {
+        Self::new_reusing(mi_rows, mi_cols, sequence, core, &mut Vec::new())
+    }
+
+    pub(crate) fn new_reusing(
+        mi_rows: usize,
+        mi_cols: usize,
+        sequence: &SequenceHeader,
+        core: &FrameHeaderCore,
+        spare: &mut Vec<u8>,
     ) -> Result<Self> {
         if !core
             .gdf_params
@@ -88,14 +103,13 @@ impl GdfState {
             return Err(gdf_state_error());
         }
         let window = UnitWindow::frame(mi_rows.div_ceil(unit_mi), mi_cols.div_ceil(unit_mi));
-        let cells = window.len().ok_or_else(gdf_state_error)?;
         Ok(Self {
             active: true,
             block_size,
             gdf_size4_mask: unit_mi - 1,
             gdf_size4_shift: unit_mi.trailing_zeros(),
             window,
-            values: vec![2; cells],
+            values: Self::grid_values(window, core::mem::take(spare))?,
         })
     }
 

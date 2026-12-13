@@ -142,6 +142,7 @@ pub struct FrameFilterRecords {
     /// from and returns to.
     pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
     pub cdef_grid_values: Vec<u8>,
+    pub(crate) gdf_grid_values: Vec<u8>,
     pub(crate) cdef_strengths: Vec<crate::filters::cdef::CdefFrameParams>,
     pub tx_skip_grid_values: Vec<u8>,
     pub cdef_skip_grid_values: Vec<u8>,

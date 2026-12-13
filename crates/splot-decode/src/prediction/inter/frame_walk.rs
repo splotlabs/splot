@@ -457,7 +457,7 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
                 true,
                 None,
                 &mut products,
-                core::mem::take(&mut records.cdef_grid_values),
+                &mut records,
             )?;
             motion.publish_metadata(block_setup.motion_field_metadata());
             let (parse_setup, params, prelude, motion_field) = block_setup.split();

@@ -321,7 +321,7 @@ pub(crate) fn derive_inter_block_setup(
     deferred_motion: bool,
     cell_pool: Option<Arc<crate::support::decode_buffers::TemporalCellPool>>,
     products: &mut super::FrameProductWriters,
-    cdef_grid_values: Vec<u8>,
+    records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
 ) -> Result<InterBlockSetup> {
     let InterBlockFacts {
         geometry,
@@ -364,9 +364,20 @@ pub(crate) fn derive_inter_block_setup(
             .ok_or(inter_allocation!("inter temporal motion field"))?
     };
     let motion_layout = motion_field.layout();
-    let cdef_state =
-        CdefState::new_reusing(mi_rows, mi_cols, sequence, frame_is_intra, cdef_grid_values)?;
-    let gdf_state = GdfState::new(mi_rows, mi_cols, sequence, core)?;
+    let cdef_state = CdefState::new_reusing(
+        mi_rows,
+        mi_cols,
+        sequence,
+        frame_is_intra,
+        core::mem::take(&mut records.cdef_grid_values),
+    )?;
+    let gdf_state = GdfState::new_reusing(
+        mi_rows,
+        mi_cols,
+        sequence,
+        core,
+        &mut records.gdf_grid_values,
+    )?;
     let ccso_active = sequence
         .filter
         .as_ref()
@@ -547,7 +558,7 @@ pub(crate) fn decode_inter_blocks<T: ReconSample>(
             .as_ref()
             .map(|buffers| Arc::clone(buffers.temporal_cells())),
         products,
-        core::mem::take(&mut records.cdef_grid_values),
+        &mut records,
     )?;
     records.bru_modes.clone_from(&setup.params.bru_modes);
     let InterBlockSetup {
