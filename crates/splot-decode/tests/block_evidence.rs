@@ -5,6 +5,8 @@
 
 #![expect(clippy::unwrap_used)]
 
+mod common;
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,10 +19,9 @@ use splot_decode::block_evidence::{
     BlockReference, BlockTransformId, CompoundMode, InterMode, IntraMode, MotionVector,
 };
 use splot_decode::{
-    DataProps, DecodeError, Decoder, DecoderSettings, FrameDelay, Picture, PictureFrame,
-    SendStatus, ThreadCount,
+    DataProps, DecodeError, Decoder, DecoderSettings, FrameDelay, Picture, SendStatus, ThreadCount,
 };
-use splot_recon::{DecodedFrameHashInput, PixelFormat, PlaneId, PlaneRect};
+use splot_recon::{PixelFormat, PlaneId, PlaneRect};
 
 const TILES: &[u8] =
     include_bytes!("../../../tests/conformance/vectors/valid/syn-2tile-zone1-edge-128x64-q192.ivf");
@@ -91,10 +92,7 @@ fn capture(
 fn picture_hashes(pictures: &[Picture]) -> Vec<String> {
     pictures
         .iter()
-        .map(|picture| match picture.decoded_frame().unwrap() {
-            PictureFrame::Eight(frame) => DecodedFrameHashInput::new(frame).compute_hash().to_hex(),
-            PictureFrame::Ten(frame) => DecodedFrameHashInput::new(frame).compute_hash().to_hex(),
-        })
+        .map(|picture| common::picture_digest(picture.decoded_frame().unwrap()))
         .collect()
 }
 
