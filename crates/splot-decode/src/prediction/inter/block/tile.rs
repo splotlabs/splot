@@ -70,7 +70,6 @@ fn append_lr_records(
         .try_reserve_exact(tile_filters.len())
         .map_err(|_| inter_allocation!("inter LR unit-filter records"))?;
 
-    // Each index is in range and the combined filter count fits after reservation.
     blocks.extend(tile_blocks.drain(..).map(|mut block| {
         if let Some(index) = &mut block.unit_filter_index {
             *index += filter_base;
@@ -1258,7 +1257,6 @@ fn precompute_recon_row<T: ReconSample>(
             }
         }
     }
-    // Replay stops at the first precompute error. Every earlier command has motion.
     row.precomputed = true;
 }
 

@@ -351,7 +351,6 @@ impl<T: ReconSample> TileRecon<T> {
                         continue;
                     };
                     let rect = superblock_luma_rect(self.bounds, sb.origin, self.params.sb_h4)?;
-                    // If scratch allocation fails, ordered replay reconstructs the row.
                     row.surface = self
                         .workers
                         .take_surface(worker, self.info, self.kernels, rect)

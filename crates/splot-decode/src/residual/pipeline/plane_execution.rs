@@ -517,7 +517,6 @@ impl ParsedGeneralIntraResidual {
         let frame = *frame;
         let range = self.planes.start as usize..self.planes.end as usize;
         let planes = planes.get(range).unwrap_or_default();
-        // A multi-chunk CfL block needs all luma samples before its chroma pairs.
         let mut deferred = false;
         for after_luma in [false, true] {
             let mut pending_u = None;
