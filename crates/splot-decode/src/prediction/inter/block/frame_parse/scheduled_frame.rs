@@ -312,35 +312,38 @@ mod tests {
         let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Eight, true)?;
         let unit = UnitBytes::new(Arc::new(MULTITILE_FIXTURE.to_vec()), 0);
 
-        let start_jobs = |buffers: &Arc<DecodeBuffers>, unit: UnitBytes| {
-            let mut progress = ParseProgress::default();
-            assert!(progress.reset(buffers));
-            let parse_progress = Arc::new(progress);
-            let mut workspace = ScheduledTileWorkspace::<u8>::default();
-            let start = InterFrameStart {
-                records: FrameFilterRecords::default(),
-                candidate: candidate.clone(),
-                core: Arc::clone(&core),
-                sequence: Arc::clone(&sequence),
-                options: &options,
-                reference: Arc::new(InterReferenceState::<u8>::empty()?),
-                bit_depth: BitDepth::Eight,
-                geometry,
-                motion: MotionFieldHandle::pending_with_layout(geometry.motion_layout()),
-                parse_progress: Arc::clone(&parse_progress),
-                quantizer: FrameQuantizerSnapshot::capture(),
-                products: FrameProductWriters::fresh().expect("fresh product writers"),
+        let start_jobs =
+            |buffers: &Arc<DecodeBuffers>, unit: UnitBytes, mut progress: ParseProgress| {
+                assert!(progress.reset(buffers));
+                let parse_progress = Arc::new(progress);
+                let mut workspace = ScheduledTileWorkspace::<u8>::default();
+                let start = InterFrameStart {
+                    records: FrameFilterRecords::default(),
+                    candidate: candidate.clone(),
+                    core: Arc::clone(&core),
+                    sequence: Arc::clone(&sequence),
+                    options: &options,
+                    reference: Arc::new(InterReferenceState::<u8>::empty()?),
+                    bit_depth: BitDepth::Eight,
+                    geometry,
+                    motion: MotionFieldHandle::pending_with_layout(geometry.motion_layout()),
+                    parse_progress: Arc::clone(&parse_progress),
+                    quantizer: FrameQuantizerSnapshot::capture(),
+                    products: FrameProductWriters::fresh().expect("fresh product writers"),
+                };
+                let (_early, pending) = start.run(unit, &mut workspace)?;
+                assert!(pending.tiles() > 1);
+                Ok::<_, crate::DecodeError>((parse_progress, pending.into_tile_jobs()?))
             };
-            let (_early, pending) = start.run(unit, &mut workspace)?;
-            assert!(pending.tiles() > 1);
-            Ok::<_, crate::DecodeError>((parse_progress, pending.into_tile_jobs()?))
-        };
 
         let mut damaged = MULTITILE_FIXTURE.to_vec();
         let end = usize::try_from(candidate.offset().get())? + usize::try_from(candidate.size())?;
         damaged[end - 1] ^= u8::MAX;
-        let (progress, jobs) =
-            start_jobs(&DecodeBuffers::new(), UnitBytes::new(Arc::new(damaged), 0))?;
+        let (progress, jobs) = start_jobs(
+            &DecodeBuffers::new(),
+            UnitBytes::new(Arc::new(damaged), 0),
+            ParseProgress::default(),
+        )?;
         let last = jobs.len() - 1;
         let before = progress.cell().current();
         assert!(matches!(
@@ -355,7 +358,8 @@ mod tests {
         ));
 
         let buffers_cont = DecodeBuffers::new();
-        let (progress_cont, jobs_cont) = start_jobs(&buffers_cont, unit.clone())?;
+        let (progress_cont, jobs_cont) =
+            start_jobs(&buffers_cont, unit.clone(), ParseProgress::default())?;
         assert_eq!(jobs_cont.initial_chunk_units(0), Some(4));
         let mut sb128_seq = (*sequence).clone();
         if let Some(partition) = &mut sb128_seq.partition {
@@ -376,6 +380,7 @@ mod tests {
             crate::prediction::inter::frame_walk::tile_chunk_units(32..64, 48, 32).get(),
             1
         );
+        assert_eq!(progress_cont.jobs.lock().len(), jobs_cont.len());
         let slots = progress_cont.jobs.lock().as_ptr();
         let mut deferred_cont = None;
         for tile in 0..jobs_cont.len() {
@@ -390,7 +395,8 @@ mod tests {
         assert!(progress_cont.jobs.lock().is_empty());
         assert_eq!(progress_cont.jobs.lock().as_ptr(), slots);
         let buffers_step = DecodeBuffers::new();
-        let (progress_step, jobs_step) = start_jobs(&buffers_step, unit)?;
+        let (progress_step, jobs_step) =
+            start_jobs(&buffers_step, unit.clone(), ParseProgress::default())?;
         let mut paused = 0usize;
         let mut deferred_step = None;
         for tile in (0..jobs_step.len()).rev() {
@@ -422,6 +428,13 @@ mod tests {
         }
         assert_eq!(buffers_cont.live_units(), 0);
         assert_eq!(buffers_step.live_units(), 0);
+        drop(jobs_cont);
+        let progress = Arc::into_inner(progress_cont).ok_or("tile progress still held")?;
+        let (reused, jobs) = start_jobs(&buffers_cont, unit, progress)?;
+        assert_eq!(reused.jobs.lock().len(), jobs.len());
+        assert_eq!(reused.jobs.lock().as_ptr(), slots);
+        jobs.fail();
+        assert!(reused.jobs.lock().is_empty());
         Ok(())
     }
 }
