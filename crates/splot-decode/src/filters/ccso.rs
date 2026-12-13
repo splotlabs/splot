@@ -735,6 +735,10 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                 add(lookup(wide_index(centers, tap0, tap1)?), output)?;
             }
         }
+        if first == x_start && end == x_end {
+            return Some(());
+        }
+        let [a, b, c] = &mut [[L::default(); 2 * GROUP]; 3];
         for (start, stop) in [(x_start, first), (end, x_end)] {
             for (i, samples) in destination
                 .get_mut(start..stop)?
@@ -742,7 +746,6 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                 .enumerate()
             {
                 let at = ((start + i * GROUP) << SUB_X) as isize;
-                let [a, b, c] = &mut [[L::default(); 2 * GROUP]; 3];
                 let center = ccso_taps(center_row, at, tile_clamp, &mut a[..2 * step])?;
                 let tap0 = ccso_taps(row0, at + dx0, tile_clamp, &mut b[..2 * step])?;
                 let tap1 = ccso_taps(row1, at + dx1, tile_clamp, &mut c[..2 * step])?;

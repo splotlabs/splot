@@ -554,10 +554,11 @@ fn tiled_ccso<L: ReconSample>(
 
 #[test]
 fn ccso_vector_rows_match_reference_for_every_luma_layout() {
-    let tiles: [Option<(&[u32], &[u32])>; 3] = [
-        None,
-        Some((&[0, 4], &[0, 20, 64])),
-        Some((&[0, 4], &[0, 1, 17, 18, 63, 64])),
+    let layouts: [(usize, Option<&[u32]>); 4] = [
+        (256, None),
+        (256, Some(&[0, 20, 64])),
+        (256, Some(&[0, 1, 17, 18, 63, 64])),
+        (260, Some(&[0, 16, 64, 65])),
     ];
     for ext_filter in 0..7 {
         let mut planes = vec![
@@ -570,12 +571,13 @@ fn ccso_vector_rows_match_reference_for_every_luma_layout() {
             CcsoOffsets::from_iter_checked((0..32).map(|i| (i % 8) as u8)).unwrap_or_default();
         planes.push(bo);
         for params in &planes {
-            for tiles in tiles {
+            for (width, columns) in layouts {
+                let tiles = columns.map(|cols| (&[0, 4][..], cols));
                 for sub in [0, 1] {
                     let label = format!("ext_filter {ext_filter} sub {sub} tiles {tiles:?}");
-                    let (actual, expected) = tiled_ccso::<u8>(params, 4, (256, 16), tiles, sub);
-                    assert_luma_matches(&actual, &expected, 256 >> sub, &label);
-                    let (wide, _) = tiled_ccso::<u16>(params, 4, (256, 16), tiles, sub);
+                    let (actual, expected) = tiled_ccso::<u8>(params, 4, (width, 16), tiles, sub);
+                    assert_luma_matches(&actual, &expected, width >> sub, &label);
+                    let (wide, _) = tiled_ccso::<u16>(params, 4, (width, 16), tiles, sub);
                     assert_eq!(wide, actual, "{label}: u16 luma storage");
                 }
             }
