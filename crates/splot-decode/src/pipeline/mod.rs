@@ -201,6 +201,14 @@ pub(crate) fn emit_frames(
     let pool = Arc::clone(retained.ring.planes());
     retained.begin();
     let mut queue = EmissionQueue::new(session, pool, progress, &mut emit);
+    let extended_layers_filtered = !matches!(
+        options.extended_layer_selection(),
+        crate::ExtendedLayerSelection::All
+    ) || matches!(
+        options.operating_point_selection(),
+        crate::OperatingPointSelection::Global { .. }
+    );
+    let mut xlayers = XLayerTable::new(session.external_atlases.clone(), extended_layers_filtered);
     let decoded = decode_frames_in_order(
         source,
         options,
@@ -208,8 +216,10 @@ pub(crate) fn emit_frames(
         &mut queue,
         session,
         &mut retained,
-    )
-    .or_else(|error| {
+        &mut xlayers,
+    );
+    xlayers.retire_grain(&mut retained.grain);
+    let decoded = decoded.or_else(|error| {
         queue.finish_input_error(&retained.frames)?;
         Err(error)
     });
@@ -921,17 +931,10 @@ fn decode_frames_in_order(
     emission_queue: &mut EmissionQueue<'_>,
     session: &DecodeSession,
     retained: &mut frame_store::RetainedDecode,
+    xlayers: &mut XLayerTable,
 ) -> Result<()> {
     options.validate_selections()?;
     let mut scan = CandidateScan::new(options);
-    let extended_layers_filtered = !matches!(
-        options.extended_layer_selection(),
-        crate::ExtendedLayerSelection::All
-    ) || matches!(
-        options.operating_point_selection(),
-        crate::OperatingPointSelection::Global { .. }
-    );
-    let mut xlayers = XLayerTable::new(session.external_atlases.clone(), extended_layers_filtered);
     let mut skipped: Vec<UnitBytes> = Vec::new();
     let mut leading = true;
     let mut eof = ByteOffset::new(0);
@@ -956,7 +959,7 @@ fn decode_frames_in_order(
             if leading {
                 return Err(missing_candidate());
             }
-            drain_pending_cmvs_flushed(options, &retained.frames, &mut xlayers, emission_queue)?;
+            drain_pending_cmvs_flushed(options, &retained.frames, xlayers, emission_queue)?;
             break;
         };
         let bytes = input.bytes.view();
@@ -986,7 +989,7 @@ fn decode_frames_in_order(
             if !skipped.is_empty() {
                 let mut original = Vec::new();
                 let mut selection = recycle(core::mem::take(&mut selected));
-                for unit in &skipped {
+                let observed = skipped.iter().try_for_each(|unit| {
                     original.clear();
                     runtime_obus(unit_obus(unit.view()), &mut original)?;
                     let (rap, clk) = check_unit(&original, None)?;
@@ -995,10 +998,11 @@ fn decode_frames_in_order(
                     } else {
                         &original
                     };
-                    let global_lcr = global_lcr_activation(&xlayers, &original, prefix, clk)?;
-                    xlayers.observe_skipped(prefix, rap, clk, global_lcr)?;
-                }
+                    let global_lcr = global_lcr_activation(xlayers, &original, prefix, clk)?;
+                    xlayers.observe_skipped(prefix, rap, clk, global_lcr)
+                });
                 selected = recycle(selection);
+                observed?;
                 skipped.clear();
             }
             let tail = obus.len();
@@ -1026,12 +1030,7 @@ fn decode_frames_in_order(
                 }
                 preflight(source.ivf_header())?;
             } else {
-                drain_pending_cmvs_flushed(
-                    options,
-                    &retained.frames,
-                    &mut xlayers,
-                    emission_queue,
-                )?;
+                drain_pending_cmvs_flushed(options, &retained.frames, xlayers, emission_queue)?;
                 if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                     return Ok(false);
                 }
@@ -1064,7 +1063,7 @@ fn decode_frames_in_order(
                 emission_queue,
                 session,
                 retained,
-                &mut xlayers,
+                xlayers,
             )?;
             leading = false;
             Ok(false)
@@ -1103,9 +1102,7 @@ fn decode_frames_in_order(
     }
     emission_queue.flush(frames)?;
     ring.harvest_all(pools);
-    reclaim_unowned_frames(frames, &mut xlayers, emission_queue, ring)?;
-    retained.grain = xlayers.retire_grain();
-    Ok(())
+    reclaim_unowned_frames(frames, xlayers, emission_queue, ring)
 }
 
 #[expect(

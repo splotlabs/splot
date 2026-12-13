@@ -895,7 +895,7 @@ mod tests {
                 location,
                 1,
                 false,
-                &mut crate::pipeline::frame_lifecycle::FilmGrainSlots::default(),
+                &mut Vec::new(),
             )
             .unwrap();
         layers.get_mut(id).unwrap().scheduler.pending[0] = Some((0, 0));

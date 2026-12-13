@@ -189,13 +189,16 @@ pub(super) struct FilmGrainSlots {
 }
 
 impl FilmGrainSlots {
-    pub(super) fn retire(&mut self) {
+    pub(super) fn retire(mut self, grain: &mut Vec<Self>) {
         for slot in &mut self.models {
             if let Some(slot) = slot.take()
                 && self.retired.len() < MAX_REF_FRAMES
             {
                 self.retired.push(slot.model);
             }
+        }
+        if !self.retired.is_empty() || self.updates.capacity() != 0 {
+            grain.push(self);
         }
     }
 
@@ -998,7 +1001,9 @@ mod film_grain_layer_tests {
         assert_eq!(*third.model, original);
         assert_eq!(Arc::as_ptr(&third.model), address);
         assert_ne!(*second.model, original);
-        slots.retire();
+        let mut grain = Vec::new();
+        slots.retire(&mut grain);
+        let mut slots = grain.pop().unwrap();
         assert!(
             slots
                 .active_for_core(obu, &core, &sequence, obu.offset)
