@@ -1222,6 +1222,7 @@ mod tests {
             mask: 0b101,
             epoch: state.scratch.epoch,
         };
+        state.set_trajectory_cell(0, 0, 0, MotionVector { row: 4, col: 8 });
         state.set_trajectory_cell(0, 1, 1, MotionVector { row: 8, col: 16 });
         state.set_trajectory_cell(0, 1, 3, MotionVector { row: 24, col: 32 });
 
@@ -1230,6 +1231,7 @@ mod tests {
             .unwrap()
             .check_intersection(0, Some(1), 1, 2, MotionVector::ZERO);
 
+        assert_eq!(state.trajectory_cell(1, 0, 0), None);
         assert_eq!(
             state.trajectory_cell(1, 1, 1),
             Some(MotionVector { row: 8, col: 16 })
