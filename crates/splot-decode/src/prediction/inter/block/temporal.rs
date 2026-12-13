@@ -80,8 +80,7 @@ impl MotionFieldHandle {
         Ok(())
     }
 
-    /// The commit cursor visits each superblock once in raster order.
-    pub(super) fn commit_unit(
+    pub(super) fn commit_ordered_unit(
         &self,
         ordinal: usize,
         units: usize,
@@ -140,7 +139,7 @@ mod tests {
             let field = TemporalMotionField::metadata_only(layout, true, (32, 160), &[Some(0)]);
             handle.begin_units(field, 5, 2).unwrap();
             for index in 0..5 {
-                handle.commit_unit(index, 5, 2, &[]).unwrap();
+                handle.commit_ordered_unit(index, 5, 2, &[]).unwrap();
                 assert_eq!(
                     handle.band(index / 2).is_some(),
                     index % 2 == 1 || index == 4
@@ -203,7 +202,7 @@ mod tests {
         field.set_reference_metadata(true, (8, 8), &[Some(1)]);
         let handle = MotionFieldHandle::pending_with_layout(field.layout());
         handle.begin_units(field, 1, 1).expect("motion units");
-        handle.commit_unit(1, 1, 1, &[]).unwrap();
+        handle.commit_ordered_unit(1, 1, 1, &[]).unwrap();
 
         assert!(handle.field().is_none());
         assert!(handle.band_publication(0).is_some_and(Option::is_none));

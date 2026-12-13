@@ -533,33 +533,7 @@ impl TemporalMotionField {
             TemporalMotionStorage::Contiguous(cells) => cells.as_mut_slice(),
             TemporalMotionStorage::Bands(_) => &mut [],
         };
-        let mut refs = None;
-        for &block in blocks {
-            let resolved = BlockRefs::reuse(&mut refs, &block, &self.ref_order_hints);
-            let Some((rows8, cols8)) = temporal_block_cells8(&block, width8, height8) else {
-                continue;
-            };
-            let first = rows8.start * width8 + cols8.start;
-            let end = (rows8.end - 1) * width8 + cols8.end;
-            let Some(region) = cells.get_mut(first..end) else {
-                continue;
-            };
-            let rows = region
-                .chunks_mut(width8)
-                .filter_map(|run| run.get_mut(..cols8.len()));
-            if let TemporalBlockMotion::Mvs(mvs) = block.motion {
-                let stored = temporal_cell_from_mvs(&block, resolved, mvs).store();
-                rows.for_each(|run| crate::support::fill_mi_run(run, stored));
-                continue;
-            }
-            for (i8, run) in rows.enumerate() {
-                let mut walks = block.motion.cell_walks(block.mi_row, block.mi_col, i8);
-                for slot in run {
-                    let mvs = walks.each_mut().map(CellMvWalk::next);
-                    *slot = temporal_cell_from_mvs(&block, resolved, mvs).store();
-                }
-            }
-        }
+        record_motion_cells(cells, width8, 0..height8, &self.ref_order_hints, blocks);
     }
 
     #[cfg(test)]
@@ -594,50 +568,47 @@ impl TemporalMotionField {
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn visit_temporal_block_cells(
-    block: TemporalMotionBlock,
-    refs: BlockRefs,
+fn record_motion_cells(
+    cells: &mut [StoredTemporalCell],
     width8: usize,
-    height8: usize,
-    mut visit: impl FnMut(usize, Range<usize>, TemporalMotionCell),
+    band: Range<usize>,
+    hints: &[Option<u32>],
+    blocks: &[TemporalMotionBlock],
 ) {
-    let Some((rows8, cols8)) = temporal_block_cells8(&block, width8, height8) else {
-        return;
-    };
-    let (row8_start, row8_end) = (rows8.start, rows8.end);
-    let (col8_start, col8_end) = (cols8.start, cols8.end);
-    if let TemporalBlockMotion::Mvs(mvs) = block.motion {
-        let cell = temporal_cell_from_mvs(&block, refs, mvs);
-        for y8 in row8_start..row8_end {
-            visit(y8, col8_start..col8_end, cell);
+    let mut refs = None;
+    for &block in blocks {
+        let resolved = BlockRefs::reuse(&mut refs, &block, hints);
+        let origin = block.mi_row >> 1;
+        let start = origin.max(band.start);
+        let end = block.row8_end.min(band.end);
+        let cols8 = (block.mi_col >> 1)..block.col8_end.min(width8);
+        if start >= end || cols8.is_empty() {
+            continue;
         }
-        return;
-    }
-    for y8 in row8_start..row8_end {
-        let mut walks = block
-            .motion
-            .cell_walks(block.mi_row, block.mi_col, y8 - row8_start);
-        for x8 in col8_start..col8_end {
-            let mvs = walks.each_mut().map(CellMvWalk::next);
-            let cell = temporal_cell_from_mvs(&block, refs, mvs);
-            visit(y8, x8..x8 + 1, cell);
+        let first = (start - band.start) * width8 + cols8.start;
+        let end = (end - 1 - band.start) * width8 + cols8.end;
+        let Some(region) = cells.get_mut(first..end) else {
+            continue;
+        };
+        let rows = region
+            .chunks_mut(width8)
+            .filter_map(|run| run.get_mut(..cols8.len()));
+        if let TemporalBlockMotion::Mvs(mvs) = block.motion {
+            let stored = temporal_cell_from_mvs(&block, resolved, mvs).store();
+            rows.for_each(|run| crate::support::fill_mi_run(run, stored));
+            continue;
+        }
+        for (i8, run) in rows.enumerate() {
+            let mut walks =
+                block
+                    .motion
+                    .cell_walks(block.mi_row, block.mi_col, start - origin + i8);
+            for slot in run {
+                let mvs = walks.each_mut().map(CellMvWalk::next);
+                *slot = temporal_cell_from_mvs(&block, resolved, mvs).store();
+            }
         }
     }
-}
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn temporal_block_cells8(
-    block: &TemporalMotionBlock,
-    width8: usize,
-    height8: usize,
-) -> Option<(Range<usize>, Range<usize>)> {
-    let row8_start = block.mi_row >> 1;
-    let col8_start = block.mi_col >> 1;
-    let row8_end = block.row8_end.min(height8);
-    let col8_end = block.col8_end.min(width8);
-    (row8_start < row8_end && col8_start < col8_end)
-        .then_some((row8_start..row8_end, col8_start..col8_end))
 }
 
 #[derive(Clone, Copy)]

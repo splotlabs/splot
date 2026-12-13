@@ -7,9 +7,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::{
-    BlockRefs, MotionFieldLayout, StoredTemporalCell, TemporalMotionBlock, TemporalMotionCell,
-    TemporalMotionField, TemporalMotionFieldMetadata, TemporalMotionRows,
-    visit_temporal_block_cells,
+    MotionFieldLayout, StoredTemporalCell, TemporalMotionBlock, TemporalMotionCell,
+    TemporalMotionField, TemporalMotionFieldMetadata, TemporalMotionRows, record_motion_cells,
 };
 
 /// One full-width source superblock row of temporal motion.
@@ -147,21 +146,13 @@ impl TemporalMotionBand {
             .cells
             .owned_mut()
             .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        let mut memo = None;
-        for &block in blocks {
-            let refs = BlockRefs::reuse(&mut memo, &block, &self.metadata.ref_order_hints);
-            visit_temporal_block_cells(block, refs, width8, row_end8, |y8, x8, cell| {
-                let Some(row) = y8.checked_sub(row_base8) else {
-                    return;
-                };
-                let Some(base) = row.checked_mul(width8) else {
-                    return;
-                };
-                if let Some(target) = cells.get_mut(base + x8.start..base + x8.end) {
-                    crate::support::fill_mi_run(target, cell.store());
-                }
-            });
-        }
+        record_motion_cells(
+            cells,
+            width8,
+            row_base8..row_end8,
+            &self.metadata.ref_order_hints,
+            blocks,
+        );
         Ok(())
     }
 }

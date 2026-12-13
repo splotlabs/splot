@@ -412,11 +412,11 @@ impl<T: ReconSample> TileRecon<T> {
                     &mut commit.block_decoded,
                     &shared,
                 )?;
-                // The final empty parse unit closes the tile after all motion bands.
-                if commit.next < self.unit_count {
-                    self.motion.commit_unit(
+                let trailing_unit = self.unit_count - 1;
+                if row.ordinal < trailing_unit {
+                    self.motion.commit_ordered_unit(
                         row.ordinal,
-                        self.unit_count - 1,
+                        trailing_unit,
                         self.units_per_row,
                         &row.temporal,
                     )?;
