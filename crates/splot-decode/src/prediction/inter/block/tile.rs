@@ -43,11 +43,11 @@ fn merge_tile_filter_state(
 }
 
 fn append_lr_records(
-    blocks: &mut Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
-    filters: &mut Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
-    tile_blocks: &mut Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
-    tile_filters: &mut Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
+    frame: &mut crate::filters::wienerns_lr::FrameFilterRecords,
+    tile: &mut crate::bitstream::tile_payload::TileTraversalStorage,
 ) -> Result<()> {
+    let (blocks, filters) = (&mut frame.lr_source_blocks, &mut frame.lr_unit_filters);
+    let (tile_blocks, tile_filters) = (&mut tile.active_source_blocks, &mut tile.unit_filters);
     let filter_base = filters.len();
     for block in tile_blocks.iter() {
         if let Some(index) = block.unit_filter_index
@@ -70,16 +70,13 @@ fn append_lr_records(
         .try_reserve_exact(tile_filters.len())
         .map_err(|_| inter_allocation!("inter LR unit-filter records"))?;
 
-    for block in tile_blocks.iter_mut() {
-        if let Some(index) = block.unit_filter_index {
-            block.unit_filter_index = Some(
-                filter_base
-                    .checked_add(index)
-                    .ok_or(crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState)?,
-            );
+    // Each index is in range and the combined filter count fits after reservation.
+    blocks.extend(tile_blocks.drain(..).map(|mut block| {
+        if let Some(index) = &mut block.unit_filter_index {
+            *index += filter_base;
         }
-    }
-    blocks.append(tile_blocks);
+        block
+    }));
     filters.append(tile_filters);
     Ok(())
 }
@@ -1281,12 +1278,7 @@ impl ParsedTile {
         if let Some(segment_ids) = segment_ids {
             segment_ids.merge_tile(&output.segment_id_state);
         }
-        append_lr_records(
-            &mut frame_filter_records.lr_source_blocks,
-            &mut frame_filter_records.lr_unit_filters,
-            &mut output.traversal.active_source_blocks,
-            &mut output.traversal.unit_filters,
-        )?;
+        append_lr_records(frame_filter_records, &mut output.traversal)?;
         parse_progress.recycle_traversal(self.output.traversal, None);
         let TileParserOutput {
             cdef_state,
@@ -1313,12 +1305,7 @@ impl ParsedTile {
             tile.mi_row_range().start as usize..tile.mi_row_range().end as usize,
             tile.mi_col_range().start as usize..tile.mi_col_range().end as usize,
         )?;
-        append_lr_records(
-            &mut frame_filter_records.lr_source_blocks,
-            &mut frame_filter_records.lr_unit_filters,
-            &mut output.traversal.active_source_blocks,
-            &mut output.traversal.unit_filters,
-        )?;
+        append_lr_records(frame_filter_records, &mut output.traversal)?;
         let TileParserOutput {
             cdef_state,
             gdf_state,
@@ -1987,12 +1974,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
         if let Some(map) = segment_ids.as_deref_mut() {
             map.merge_tile(&output.segment_id_state);
         }
-        append_lr_records(
-            &mut frame_filter_records.lr_source_blocks,
-            &mut frame_filter_records.lr_unit_filters,
-            &mut output.traversal.active_source_blocks,
-            &mut output.traversal.unit_filters,
-        )?;
+        append_lr_records(frame_filter_records, &mut output.traversal)?;
         parse_state.traversal = core::mem::take(&mut output.traversal);
         (cdef_state, gdf_state, ccso_state) =
             (output.cdef_state, output.gdf_state, output.ccso_state);

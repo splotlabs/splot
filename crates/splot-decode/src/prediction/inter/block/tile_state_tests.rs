@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::bitstream::tile_payload::{
-    LrUnitRestorationType, WienerNsLrSourceBlock, WienerNsLrUnitFilter,
+    LrUnitRestorationType, TileTraversalStorage, WienerNsLrSourceBlock, WienerNsLrUnitFilter,
 };
 
 fn assert_invalid_tile_state(error: &crate::DecodeError) {
@@ -140,47 +140,46 @@ fn inter_tile_constructor_allocation_errors_stay_reconstruction_failures() {
 
 #[test]
 fn loop_restoration_records_rebase_each_tile_once_in_append_order() {
-    let mut first_blocks = vec![lr_source_block(Some(0), 0)];
-    let mut first_filters = vec![lr_unit_filter(0)];
-    let first = (first_blocks.as_ptr(), first_filters.as_ptr());
-    let (mut blocks, mut filters) = (Vec::new(), Vec::new());
-    append_lr_records(
-        &mut blocks,
-        &mut filters,
-        &mut first_blocks,
-        &mut first_filters,
-    )
-    .unwrap();
-    assert_eq!((blocks.as_ptr(), filters.as_ptr()), first);
-
-    append_lr_records(
-        &mut blocks,
-        &mut filters,
-        &mut vec![
-            lr_source_block(None, 1),
-            lr_source_block(Some(0), 2),
-            lr_source_block(Some(1), 3),
-        ],
-        &mut vec![lr_unit_filter(1), lr_unit_filter(2)],
-    )
-    .unwrap();
-    append_lr_records(
-        &mut blocks,
-        &mut filters,
-        &mut vec![lr_source_block(Some(0), 4)],
-        &mut vec![lr_unit_filter(3)],
-    )
-    .unwrap();
+    let mut tile = TileTraversalStorage {
+        active_source_blocks: vec![lr_source_block(Some(0), 0)],
+        unit_filters: vec![lr_unit_filter(0)],
+    };
+    let first = (
+        tile.active_source_blocks.as_ptr(),
+        tile.unit_filters.as_ptr(),
+    );
+    let mut frame = crate::filters::wienerns_lr::FrameFilterRecords::default();
+    append_lr_records(&mut frame, &mut tile).unwrap();
+    assert_eq!(
+        (
+            frame.lr_source_blocks.as_ptr(),
+            frame.lr_unit_filters.as_ptr()
+        ),
+        first
+    );
+    tile.active_source_blocks.extend([
+        lr_source_block(None, 1),
+        lr_source_block(Some(0), 2),
+        lr_source_block(Some(1), 3),
+    ]);
+    tile.unit_filters
+        .extend([lr_unit_filter(1), lr_unit_filter(2)]);
+    append_lr_records(&mut frame, &mut tile).unwrap();
+    tile.active_source_blocks.push(lr_source_block(Some(0), 4));
+    tile.unit_filters.push(lr_unit_filter(3));
+    append_lr_records(&mut frame, &mut tile).unwrap();
 
     assert_eq!(
-        blocks
+        frame
+            .lr_source_blocks
             .iter()
             .map(|block| block.unit_filter_index)
             .collect::<Vec<_>>(),
         [Some(0), None, Some(1), Some(2), Some(3)]
     );
     assert_eq!(
-        filters
+        frame
+            .lr_unit_filters
             .iter()
             .map(|filter| filter.unit_col)
             .collect::<Vec<_>>(),
@@ -190,27 +189,25 @@ fn loop_restoration_records_rebase_each_tile_once_in_append_order() {
 
 #[test]
 fn invalid_loop_restoration_index_is_typed_and_fail_atomic() {
-    let mut blocks = vec![lr_source_block(Some(0), 0)];
-    let mut filters = vec![lr_unit_filter(0)];
-    let expected_blocks = blocks.clone();
-    let expected_filters = filters.clone();
-
-    let error = append_lr_records(
-        &mut blocks,
-        &mut filters,
-        &mut vec![lr_source_block(Some(1), 1)],
-        &mut vec![lr_unit_filter(1)],
-    )
-    .unwrap_err();
-
+    let mut frame = crate::filters::wienerns_lr::FrameFilterRecords::default();
+    frame.lr_source_blocks.push(lr_source_block(Some(0), 0));
+    frame.lr_unit_filters.push(lr_unit_filter(0));
+    let expected_blocks = frame.lr_source_blocks.clone();
+    let expected_filters = frame.lr_unit_filters.clone();
+    let mut tile = TileTraversalStorage {
+        active_source_blocks: vec![lr_source_block(Some(0), 1), lr_source_block(Some(1), 2)],
+        unit_filters: vec![lr_unit_filter(1)],
+    };
+    let error = append_lr_records(&mut frame, &mut tile).unwrap_err();
+    assert_eq!(tile.active_source_blocks[0].unit_filter_index, Some(0));
     assert!(matches!(
         error,
         crate::DecodeError::HeaderState {
             source: crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState
         }
     ));
-    assert_eq!(blocks, expected_blocks);
-    assert_eq!(filters, expected_filters);
+    assert_eq!(frame.lr_source_blocks, expected_blocks);
+    assert_eq!(frame.lr_unit_filters, expected_filters);
     assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
 }
 
