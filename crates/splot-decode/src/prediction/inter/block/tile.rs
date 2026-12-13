@@ -1069,30 +1069,13 @@ impl ReconRowFailure {
 
 impl ReconRow {
     pub(crate) fn allocated_bytes(&self) -> usize {
-        self.superblocks
-            .capacity()
-            .saturating_mul(size_of::<ReconSuperblock>())
-            .saturating_add(
-                self.residual_coeffs
-                    .capacity()
-                    .saturating_mul(size_of::<i32>()),
-            )
-            .saturating_add(
-                self.entries
-                    .capacity()
-                    .saturating_mul(size_of::<ReconRowEntry>()),
-            )
-            .saturating_add(self.slots.capacity().saturating_mul(size_of::<LeafSlot>()))
-            .saturating_add(
-                self.residual_blocks
-                    .capacity()
-                    .saturating_mul(size_of::<InterResidualBlock>()),
-            )
-            .saturating_add(
-                self.temporal
-                    .capacity()
-                    .saturating_mul(size_of::<TemporalMotionBlock>()),
-            )
+        use crate::support::decode_buffers::capacity_bytes;
+        capacity_bytes(&self.superblocks)
+            .saturating_add(capacity_bytes(&self.residual_coeffs))
+            .saturating_add(capacity_bytes(&self.entries))
+            .saturating_add(capacity_bytes(&self.slots))
+            .saturating_add(capacity_bytes(&self.residual_blocks))
+            .saturating_add(capacity_bytes(&self.temporal))
             .saturating_add(self.residual_planes.allocated_bytes())
             .saturating_add(self.filter_records.allocated_bytes())
     }

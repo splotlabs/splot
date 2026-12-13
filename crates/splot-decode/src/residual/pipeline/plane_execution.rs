@@ -61,15 +61,10 @@ impl ResidualPlaneArena {
     }
 
     pub(crate) fn allocated_bytes(&self) -> usize {
-        self.planes
-            .capacity()
-            .saturating_mul(size_of::<ParsedResidualPlane>())
-            .saturating_add(
-                self.units
-                    .capacity()
-                    .saturating_mul(size_of::<ParsedTransformUnit>()),
-            )
-            .saturating_add(self.palette_maps.capacity())
+        use crate::support::decode_buffers::capacity_bytes;
+        capacity_bytes(&self.planes)
+            .saturating_add(capacity_bytes(&self.units))
+            .saturating_add(capacity_bytes(&self.palette_maps))
     }
 }
 
