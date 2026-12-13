@@ -340,23 +340,6 @@ fn parse_olk_core_with_effects(
     )
 }
 
-fn parse_inter_core_with_effects(
-    envelope: ObuEnvelope<'_>,
-    sequence: &SequenceHeader,
-    reference: &inter::ReferenceMetadata,
-    effects: &OutputEffectState,
-    first_picture_in_tu: bool,
-    frame_index: Option<usize>,
-) -> Result<FrameHeaderCore> {
-    inter::parse_validated_inter_frame_core(
-        envelope,
-        sequence,
-        reference,
-        first_picture_in_tu,
-        |id| effects.resolve_mfh_record(envelope, sequence, id),
-        frame_index,
-    )
-}
 macro_rules! with_sample_bit_depth {
     ($bit_depth:expr, $t:ident, $body:expr) => {
         match $bit_depth {
@@ -1255,12 +1238,18 @@ fn decode_unit<'a>(
                     let bit_depth = layer.sequence.general.bit_depth_idc;
                     with_sample_bit_depth!(bit_depth, T, {
                         let state = layer.reference.state::<T>(frames)?;
-                        parse_inter_core_with_effects(
+                        inter::parse_validated_inter_frame_core(
                             sef_envelope,
                             &layer.sequence,
                             &state,
-                            &layer.output_effect_state,
                             first_picture_in_tu,
+                            |id| {
+                                layer.output_effect_state.resolve_mfh_record(
+                                    sef_envelope,
+                                    &layer.sequence,
+                                    id,
+                                )
+                            },
                             ivf_frame_index,
                         )?
                     })
@@ -1488,29 +1477,27 @@ fn decode_unit<'a>(
                 layer
                     .reference
                     .prepare_for_frame(next_candidate.obu_type(), first_picture_in_tu);
-                if matches!(
-                    next_candidate.obu_type(),
-                    ObuType::Switch | ObuType::RasFrame
-                ) {
-                    let activation = with_sample_bit_depth!(bit_depth, T, {
-                        let state = layer.reference.state::<T>(frames)?;
-                        inter::parse_inter_frame_activation(
-                            inter_envelope,
-                            &layer.sequence,
-                            &state,
-                            first_picture_in_tu,
-                            ivf_frame_index,
-                        )?
-                    });
-                    if next_candidate.obu_type() == ObuType::RasFrame && layer.decoding_initial_tu {
+                let frame_index = frames.len();
+                let decoded = with_sample_bit_depth!(bit_depth, T, {
+                    let mut inter_state = layer.reference.state::<T>(frames)?;
+                    let mut activation = inter::parse_inter_frame_activation(
+                        inter_envelope,
+                        &layer.sequence,
+                        &inter_state,
+                        first_picture_in_tu,
+                        ivf_frame_index,
+                    )?;
+                    if kind == ObuType::RasFrame && layer.decoding_initial_tu {
                         layer.in_band_long_term_prelude.validate_required(
                             &activation,
                             &layer.reference,
                             inter_envelope.offset,
                         )?;
                     }
-                    let restricted = activation.restricted_prediction_switch;
-                    if restricted == Some(true) {
+                    if matches!(kind, ObuType::Switch | ObuType::RasFrame)
+                        && activation.restricted_prediction_switch == Some(true)
+                    {
+                        drop(inter_state);
                         let presence = layer.sequence.general.mlayer_dependency_map.presence_map();
                         let slots = layer.reference.restrict_references_for_switch(
                             inter_envelope.header.embedded_layer_id,
@@ -1528,23 +1515,35 @@ fn decode_unit<'a>(
                         if output_frame_limit_reached(options, total_emitted) {
                             break;
                         }
+                        let layer = xlayers.active(candidate_xlayer, inter_envelope.offset)?;
+                        inter_state = layer.reference.state::<T>(frames)?;
+                        activation = inter::parse_inter_frame_activation(
+                            inter_envelope,
+                            &layer.sequence,
+                            &inter_state,
+                            first_picture_in_tu,
+                            ivf_frame_index,
+                        )?;
                     }
-                }
-                let frame_index = frames.len();
-                let decoded = with_sample_bit_depth!(bit_depth, T, {
                     let layer = xlayers.active_mut(candidate_xlayer, inter_envelope.offset)?;
                     let order_hint_bits = layer
                         .sequence
                         .inter
                         .as_ref()
                         .map_or(0, |inter| inter.order_hint_bits);
-                    let inter_state = layer.reference.state::<T>(frames)?;
-                    let inter_core = parse_inter_core_with_effects(
+                    let inter_core = inter::resolve_inter_frame_core(
+                        activation,
                         inter_envelope,
                         &layer.sequence,
                         &inter_state,
-                        &layer.output_effect_state,
                         first_picture_in_tu,
+                        |id| {
+                            layer.output_effect_state.resolve_mfh_record(
+                                inter_envelope,
+                                &layer.sequence,
+                                id,
+                            )
+                        },
                         ivf_frame_index,
                     )?;
                     if initializing_layer {
