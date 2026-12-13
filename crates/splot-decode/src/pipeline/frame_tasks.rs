@@ -284,7 +284,6 @@ pub(crate) struct SplitFrame<T: SplitSample> {
     workspace: Mutex<ScheduledTileWorkspace<T>>,
     temporal: Mutex<Arc<inter::TemporalMvContext>>,
     workers: Arc<inter::InterReconScratchPool<T>>,
-    scratch: Mutex<Option<inter::InterDecodeScratch<T>>>,
     filter_shell: Mutex<Option<crate::filters::wienerns_lr::recon::OwnedFilterShell<T>>>,
 }
 
@@ -328,7 +327,6 @@ impl<T: SplitSample> SplitFrame<T> {
             workspace: Mutex::new(ScheduledTileWorkspace::default()),
             temporal: Mutex::new(Arc::new(inter::TemporalMvContext::empty())),
             workers,
-            scratch: Mutex::new(None),
             filter_shell: Mutex::new(None),
         }
     }
@@ -523,12 +521,7 @@ impl<T: SplitSample> SplitFrame<T> {
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?
             .progress_handle();
         drop(finish);
-        let mut scratch = self.scratch.lock().take().unwrap_or_default();
-        if let Some(buffers) = progress.buffers() {
-            scratch.set_decode_buffers(buffers);
-        }
         let (scheduled, pending_filters) = early.prepare_scheduled(
-            scratch,
             &mut self.workspace.lock(),
             &mut self.temporal.lock(),
             Arc::clone(&self.workers),
@@ -536,9 +529,6 @@ impl<T: SplitSample> SplitFrame<T> {
         )?;
         let resolve_len = scheduled.resolve_len();
         let batch_len = scheduled.len();
-        if resolve_len == 0 {
-            self.resolved_batches.store(batch_len, Ordering::Release);
-        }
         self.stages[RESOLVE].set_rows(resolve_len);
         self.project.set_rows(resolve_len);
         self.precompute.set_rows(batch_len);
@@ -554,18 +544,13 @@ impl<T: SplitSample> SplitFrame<T> {
         }
         self.prepared.store(true, Ordering::SeqCst);
         let recon = self.recon_state()?;
-        let project_ready = resolve_len > 0 && recon.resolve_ready(0);
-        let precompute_ready = if resolve_len == 0 {
-            (0..batch_len).filter(|&b| recon.batch_ready(b)).count()
-        } else {
-            0
-        };
+        let project_ready = recon.resolve_ready(0);
         let attach_ready = self.parse_done.load(Ordering::SeqCst)
             && self
                 .entropy
                 .get()
                 .is_none_or(inter::EntropyDependencies::ccso_settled);
-        let unlocked = usize::from(project_ready) + usize::from(attach_ready) + precompute_ready;
+        let unlocked = usize::from(project_ready) + usize::from(attach_ready);
         Ok(unlocked)
     }
 
@@ -632,12 +617,8 @@ impl<T: SplitSample> SplitFrame<T> {
 
     fn commit(&self, backend: SimdBackend, batch: usize, worker: usize) -> Result<()> {
         let recon = self.recon_state()?;
-        let progress = recon.commit(backend, batch, worker)?;
-        if progress.recon_complete {
-            *self.scratch.lock() = Some(recon.take_scheduled_scratch()?);
-        }
-        self.closed_rows
-            .fetch_max(progress.frontier_rows.end, Ordering::SeqCst);
+        let handed_rows = recon.commit(backend, batch, worker)?;
+        self.closed_rows.fetch_max(handed_rows, Ordering::SeqCst);
         Ok(())
     }
 

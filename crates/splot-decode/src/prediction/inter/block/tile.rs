@@ -1025,10 +1025,6 @@ impl ReconRow {
         Ok(())
     }
 
-    fn has_terminal_error(&self) -> bool {
-        matches!(self.failure, ReconRowFailure::Terminal(_))
-    }
-
     fn record_terminal_error(&mut self, error: crate::DecodeError) {
         self.failure.record_terminal(error);
     }
@@ -1137,12 +1133,10 @@ fn superblock_coefficient_capacity(sb_h4: usize, chroma: ChromaFormatIdc) -> Res
         .ok_or_else(|| crate::DecodeHeaderStateError::InvalidBlockGeometry.into())
 }
 
-struct ReadyReconRow<T: ReconSample> {
+struct ScheduledRow<T: ReconSample> {
     row: ReconRow,
-    tile_offset: ByteOffset,
     surface: Option<splot_recon::OwnedFrameRect<T>>,
     surface_written: bool,
-    bounds: row_gate::RowReferenceBounds,
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -1210,22 +1204,7 @@ pub(in crate::prediction::inter) struct TileDecodeScratch<T: ReconSample> {
     parse: TileParseState,
     ordered: Box<deferred_recon::InterReconScratch<T>>,
     row_buffers: ReconRow,
-    scheduled_rows: admission::ScheduledRowSlots<T>,
     resolve_state: Option<Box<TileResolveState>>,
-    pub(in crate::prediction::inter) buffers: Option<std::sync::Arc<DecodeBuffers>>,
-}
-
-impl<T: ReconSample> TileDecodeScratch<T> {
-    fn from_scheduled(ordered: Box<deferred_recon::InterReconScratch<T>>) -> Self {
-        Self {
-            parse: TileParseState::default(),
-            ordered,
-            row_buffers: ReconRow::default(),
-            scheduled_rows: admission::ScheduledRowSlots::default(),
-            resolve_state: None,
-            buffers: None,
-        }
-    }
 }
 
 #[cfg(debug_assertions)]
@@ -1239,7 +1218,8 @@ fn poison_reused_surface<T: ReconSample>(_surface: &mut splot_recon::OwnedFrameR
 
 fn precompute_recon_row<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    ready: &mut ReadyReconRow<T>,
+    ready: &mut ScheduledRow<T>,
+    tile_offset: ByteOffset,
     scratch: &mut deferred_recon::InterReconScratch<T>,
     block_decoded: &TileBlockDecodedState,
     temporal: &TemporalMvContext,
@@ -1249,12 +1229,9 @@ fn precompute_recon_row<T: ReconSample>(
         return;
     };
     let row = &mut ready.row;
-    if row.has_terminal_error() {
-        return;
-    }
     let surface = &mut CurrentFrameSurface::OwnedRect(rect);
     let info = surface.info();
-    let shared = context.recon(ready.tile_offset, temporal);
+    let shared = context.recon(tile_offset, temporal);
     let TileWalkParams {
         mi_rows,
         mi_cols,
@@ -1473,7 +1450,6 @@ pub(crate) struct TileGeometry {
     pub(super) tiles: Vec<GeometryTile>,
 }
 
-#[derive(Clone)]
 pub(super) struct GeometryTile {
     pub(super) tile_offset: ByteOffset,
     pub(super) mi_rows: Range<usize>,

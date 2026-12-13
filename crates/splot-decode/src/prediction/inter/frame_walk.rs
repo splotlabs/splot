@@ -810,7 +810,6 @@ impl DeferredInterWalk {
 impl<T: ReconSample> InterWalkEarly<T> {
     pub(crate) fn prepare_scheduled(
         self,
-        decode_scratch: InterDecodeScratch<T>,
         reusable: &mut block::ScheduledTileWorkspace<T>,
         temporal: &mut Arc<super::find_mv_stack::TemporalMvContext>,
         workers: Arc<block::InterReconScratchPool<T>>,
@@ -833,8 +832,7 @@ impl<T: ReconSample> InterWalkEarly<T> {
             lossless_cells,
         } = self;
         let _quantizer_scopes = quantizer.install_frame();
-        let (reconstruction, pending) = block::prepare_scheduled_recon(
-            decode_scratch,
+        block::prepare_scheduled_recon(
             reusable,
             temporal,
             workers,
@@ -852,8 +850,7 @@ impl<T: ReconSample> InterWalkEarly<T> {
             motion_field,
             deblock,
             lossless_cells,
-        )?;
-        Ok((reconstruction, pending))
+        )
     }
 }
 

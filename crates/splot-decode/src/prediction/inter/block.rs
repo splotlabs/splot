@@ -192,15 +192,6 @@ pub struct InterDecodeScratch<T: ReconSample> {
 }
 
 impl<T: ReconSample> InterDecodeScratch<T> {
-    pub(in crate::prediction::inter) fn with_scheduled_tile(
-        mut self,
-        tile: tile::TileDecodeScratch<T>,
-    ) -> Self {
-        self.buffers.clone_from(&tile.buffers);
-        self.tile = Some(tile);
-        self
-    }
-
     pub(crate) fn take_frame_filter_records(
         &mut self,
     ) -> crate::filters::wienerns_lr::FrameFilterRecords {
@@ -569,8 +560,7 @@ pub(crate) fn decode_inter_blocks<T: ReconSample>(
         crate::support::decode_buffers::DecodeBuffers::lend_temporal(scratch.buffers.as_deref());
     let temporal_context =
         prelude.run(backend, &mut lease.temporal, core, ref_frame_idx, reference)?;
-    let mut tile_scratch = scratch.tile.take().unwrap_or_default();
-    tile_scratch.buffers.clone_from(&scratch.buffers);
+    let tile_scratch = scratch.tile.take().unwrap_or_default();
     let previous = final_segment_ids(
         core,
         super::previous_segment_handle(core, reference),
