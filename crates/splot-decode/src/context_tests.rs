@@ -51,6 +51,13 @@ fn rejected_prefix_preserves_the_warm_record_buffer() {
         Err(crate::DecodeError::Limit { source }) if source.name() == crate::DecodeLimitName::MaxObus
     ));
     assert_eq!(ctx.session.envelope_capacity(), capacity);
+    let limits = crate::DecodeLimits::unlimited()
+        .with_max_reference_store_bytes(crate::DecodeLimitThreshold::Max(1));
+    assert!(matches!(
+        decode(DecodeOptions::new(limits)),
+        Err(crate::DecodeError::Limit { source }) if source.name() == crate::DecodeLimitName::MaxReferenceStoreBytes
+    ));
+    assert_eq!(ctx.session.envelope_capacity(), capacity);
     assert_eq!(decode(DecodeOptions::default()).unwrap(), expected);
 }
 
