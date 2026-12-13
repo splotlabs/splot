@@ -12,11 +12,8 @@ use super::*;
 mod admission;
 #[cfg(feature = "block-evidence")]
 mod evidence;
-pub(super) use admission::project_temporal_band;
-
-use admission::TileCommit;
-pub(super) use admission::prepare_scheduled_tile;
 pub use admission::{ScheduledTileRecon, ScheduledTileWorkspace};
+pub(super) use admission::{prepare_scheduled_tile, project_temporal_band};
 
 use super::super::MotionFieldHandle;
 use super::temporal::MotionFieldUnits;
@@ -192,6 +189,27 @@ pub(super) struct TileDecodeContext<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> TileDecodeContext<'a, T> {
+    fn recon(
+        &self,
+        tile_offset: ByteOffset,
+        temporal: &'a TemporalMvContext,
+    ) -> deferred_recon::ReconShared<'a, T> {
+        deferred_recon::ReconShared::new(
+            tile_offset,
+            temporal,
+            self.reference,
+            (self.ref_frame_idx, &self.params.ref_facts),
+            self.sequence,
+            self.core,
+            self.params.mi_rows,
+            self.params.mi_cols,
+            self.params.current_order_hint,
+            self.params.luma_use_tcq,
+            self.params.residual_use_ddt,
+            self.params.bit_depth,
+        )
+    }
+
     fn parse(&self) -> TileParseContext<'a> {
         self.params.parse_context(
             self.sequence,
@@ -1127,6 +1145,7 @@ struct ReadyReconRow<T: ReconSample> {
     bounds: row_gate::RowReferenceBounds,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct InterReconScratchPool<T: ReconSample> {
     workers: Vec<Mutex<deferred_recon::InterReconScratch<T>>>,
     surfaces: std::sync::OnceLock<std::sync::Arc<admission::SpareSurfaces<T>>>,
@@ -1165,15 +1184,6 @@ impl<T: ReconSample> InterReconScratchPool<T> {
     }
 }
 
-impl<T: ReconSample> Default for InterReconScratchPool<T> {
-    fn default() -> Self {
-        Self {
-            workers: Vec::new(),
-            surfaces: std::sync::OnceLock::new(),
-        }
-    }
-}
-
 type TileFilters = (CdefState, GdfState, CcsoState);
 
 #[derive(Default)]
@@ -1199,7 +1209,6 @@ pub(super) struct TileParseState {
 pub(in crate::prediction::inter) struct TileDecodeScratch<T: ReconSample> {
     parse: TileParseState,
     ordered: Box<deferred_recon::InterReconScratch<T>>,
-    workers: InterReconScratchPool<T>,
     row_buffers: ReconRow,
     scheduled_rows: admission::ScheduledRowSlots<T>,
     resolve_state: Option<Box<TileResolveState>>,
@@ -1211,7 +1220,6 @@ impl<T: ReconSample> TileDecodeScratch<T> {
         Self {
             parse: TileParseState::default(),
             ordered,
-            workers: InterReconScratchPool::default(),
             row_buffers: ReconRow::default(),
             scheduled_rows: admission::ScheduledRowSlots::default(),
             resolve_state: None,
@@ -1229,91 +1237,31 @@ fn poison_reused_surface<T: ReconSample>(surface: &mut splot_recon::OwnedFrameRe
 #[inline(always)]
 fn poison_reused_surface<T: ReconSample>(_surface: &mut splot_recon::OwnedFrameRect<T>) {}
 
-#[expect(clippy::too_many_arguments)]
 fn precompute_recon_row<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     ready: &mut ReadyReconRow<T>,
     scratch: &mut deferred_recon::InterReconScratch<T>,
     block_decoded: &TileBlockDecodedState,
-    temporal_context: &TemporalMvContext,
-    reference: &InterReferenceState<T>,
-    lists: (&[u32], &super::FrameRefFacts),
-    sequence: &SequenceHeader,
-    core: &FrameHeaderCore,
-    sb_h4: usize,
-    mi_rows: usize,
-    mi_cols: usize,
-    current_order_hint: u32,
-    luma_use_tcq: bool,
-    residual_use_ddt: bool,
-    bit_depth: BitDepth,
+    temporal: &TemporalMvContext,
+    context: &TileDecodeContext<'_, T>,
 ) {
-    let Some(surface) = ready.surface.as_mut() else {
+    let Some(rect) = ready.surface.as_mut() else {
         return;
     };
-    let mut surface = CurrentFrameSurface::OwnedRect(surface);
-    ready.surface_written = precompute_recon_row_on_surface(
-        backend,
-        &mut ready.row,
-        ready.tile_offset,
-        &mut surface,
-        scratch,
-        block_decoded,
-        temporal_context,
-        reference,
-        lists,
-        sequence,
-        core,
-        sb_h4,
-        mi_rows,
-        mi_cols,
-        current_order_hint,
-        luma_use_tcq,
-        residual_use_ddt,
-        bit_depth,
-    );
-}
-
-#[expect(clippy::too_many_arguments)]
-fn precompute_recon_row_on_surface<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    row: &mut ReconRow,
-    tile_offset: ByteOffset,
-    surface: &mut CurrentFrameSurface<'_, '_, T>,
-    scratch: &mut deferred_recon::InterReconScratch<T>,
-    block_decoded: &TileBlockDecodedState,
-    temporal_context: &TemporalMvContext,
-    reference: &InterReferenceState<T>,
-    lists: (&[u32], &super::FrameRefFacts),
-    sequence: &SequenceHeader,
-    core: &FrameHeaderCore,
-    sb_h4: usize,
-    mi_rows: usize,
-    mi_cols: usize,
-    current_order_hint: u32,
-    luma_use_tcq: bool,
-    residual_use_ddt: bool,
-    bit_depth: BitDepth,
-) -> bool {
+    let row = &mut ready.row;
     if row.has_terminal_error() {
-        return false;
+        return;
     }
-    let mut surface_written = false;
+    let surface = &mut CurrentFrameSurface::OwnedRect(rect);
     let info = surface.info();
-    let shared = deferred_recon::ReconShared::new(
-        tile_offset,
-        temporal_context,
-        reference,
-        lists,
-        sequence,
-        core,
+    let shared = context.recon(ready.tile_offset, temporal);
+    let TileWalkParams {
         mi_rows,
         mi_cols,
+        sb_h4,
         current_order_hint,
-        luma_use_tcq,
-        residual_use_ddt,
-        bit_depth,
-    );
+        ..
+    } = *context.params;
     'superblocks: for superblock in &row.superblocks {
         let entry_start = superblock.entries.start;
         let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else {
@@ -1390,7 +1338,7 @@ fn precompute_recon_row_on_surface<T: ReconSample>(
                 continue;
             };
             let start = row.temporal.len();
-            surface_written = true;
+            ready.surface_written = true;
             let result = {
                 scratch.reconstruct(
                     backend,
@@ -1412,7 +1360,6 @@ fn precompute_recon_row_on_surface<T: ReconSample>(
         }
     }
     row.motion_folded = matches!(row.failure, ReconRowFailure::None);
-    surface_written
 }
 
 pub(in crate::prediction::inter) struct ParsedTile {
@@ -2009,7 +1956,7 @@ pub(crate) fn invalid_inter_tile_scheduling_state() -> crate::DecodeError {
 #[expect(clippy::too_many_arguments)]
 pub(super) fn decode_tiles<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    scratch: TileDecodeScratch<T>,
+    mut scratch: TileDecodeScratch<T>,
     frame_filter_records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
     plan: &mut crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
     params: &TileWalkParams,
@@ -2029,15 +1976,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
     CurrentFrameWorkspace<T>,
     TileDecodeOutput,
 )> {
-    let TileDecodeScratch {
-        parse: mut parse_state,
-        mut ordered,
-        workers,
-        mut row_buffers,
-        scheduled_rows,
-        buffers,
-        mut resolve_state,
-    } = scratch;
+    let mut parse_state = core::mem::take(&mut scratch.parse);
     let context = params.context(sequence, core, reference, ref_frame_idx);
     let &TileWalkParams {
         mi_rows,
@@ -2054,7 +1993,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
         reference.pixel_reference_gate(super::super::named_pixel_reference_slots(core));
     let coeff_capacity =
         superblock_coefficient_capacity(sb_h4, sequence.general.chroma_format_idc)?;
-    row_buffers.reserve_unit(coeff_capacity)?;
+    scratch.row_buffers.reserve_unit(coeff_capacity)?;
     for index in 0..plan.work_units().len() {
         let (tile_bytes, tile) = plan
             .tile_mut(index)
@@ -2085,55 +2024,86 @@ pub(super) fn decode_tiles<T: ReconSample>(
             frame_filters = Some((cdef_state, gdf_state, ccso_state));
             states
         };
+        let parse = context.parse();
         let mut parser = TileParser::new(
             tile,
             tile_bytes,
-            &context.parse(),
+            &parse,
             tile_cdef,
             tile_gdf,
             tile_ccso,
             parse_state,
             NeighbourGridMode::MotionAndEdges,
         )?;
-        let resolve = resolve_state.get_or_insert_with(Box::default);
+        let resolve = scratch.resolve_state.get_or_insert_with(Box::default);
         resolve.reset_for_tile(
             sequence,
-            context.core,
+            core,
             tile_mi_rows.clone(),
             tile_mi_cols.clone(),
             sb_h4,
         );
-        let mut commit = TileCommit::direct(
-            ordered,
-            workspace,
-            block_decoded,
-            decoded_any,
-            core::mem::take(frame_filter_records),
+        references.wait()?;
+        let temporal_view = temporal_context.view();
+        let shared = context.recon(tile_offset, temporal_context);
+        let row = &mut scratch.row_buffers;
+        let ordered = &mut scratch.ordered;
+        crate::pipeline::general_intra::swap_general_intra_scratch(
+            ordered.general_intra_mut(),
+            &mut workspace,
         );
-        row_buffers = admission::run_ordinary_tile(
-            backend,
-            &mut parser,
-            tile,
-            resolve,
-            tile_offset,
-            unit_count,
-            &context,
-            temporal_context,
-            &references,
-            row_buffers,
-            &motion,
-            &mut commit,
-        )?;
-        let (next_ordered, next_workspace, next_decoded, next_records, spent_block_decoded) =
-            commit.finish_direct()?;
-        ordered = next_ordered;
-        workspace = next_workspace;
-        decoded_any = next_decoded;
-        *frame_filter_records = next_records;
-        let (output, next_parse_state) = parser.into_output();
+        let result = ordered.with_installed(|scratch| {
+            let mut parsed = 0;
+            let mut reached_last = false;
+            while !reached_last && parsed < unit_count {
+                reached_last = parser.fill_next_unit(tile, &parse, row, WalkSpan::Row)?;
+                #[cfg(feature = "block-evidence")]
+                let tile_index = tile.tile_num() as usize;
+                resolve.resolve_unit(
+                    &mut parser.mv_grid,
+                    &context,
+                    &temporal_view,
+                    row,
+                    tile_offset,
+                    #[cfg(feature = "block-evidence")]
+                    tile_index,
+                )?;
+                #[cfg(test)]
+                crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(
+                    &parser.mv_grid,
+                );
+                row.filter_records.publish_into(
+                    frame_filter_records,
+                    &row.residual_blocks,
+                    context.sequence.general.chroma_format_idc,
+                )?;
+                if row.ordinal != parsed {
+                    return Err(invalid_inter_tile_scheduling_state());
+                }
+                pixel_commit::replay_recon_row::<T, true>(
+                    backend,
+                    row,
+                    &mut parsed,
+                    &mut decoded_any,
+                    scratch,
+                    Some(&mut workspace),
+                    &mut block_decoded,
+                    &motion,
+                    &shared,
+                )?;
+            }
+            if !reached_last {
+                return Err(invalid_inter_tile_scheduling_state());
+            }
+            Ok(())
+        });
+        crate::pipeline::general_intra::swap_general_intra_scratch(
+            ordered.general_intra_mut(),
+            &mut workspace,
+        );
+        result?;
+        let (mut output, next_parse_state) = parser.into_output();
         parse_state = next_parse_state;
-        block_decoded = spent_block_decoded;
-        let mut output = output;
         if let Some((mut cdef, mut gdf, mut ccso)) = frame_filters {
             merge_tile_filter_state(
                 &mut cdef,
@@ -2164,16 +2134,9 @@ pub(super) fn decode_tiles<T: ReconSample>(
         return Err(no_decoded_block_error());
     }
 
+    scratch.parse = parse_state;
     Ok((
-        TileDecodeScratch {
-            buffers,
-            parse: parse_state,
-            ordered,
-            workers,
-            row_buffers,
-            scheduled_rows,
-            resolve_state,
-        },
+        scratch,
         workspace,
         TileDecodeOutput {
             cdef_state,
