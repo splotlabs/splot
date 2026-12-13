@@ -16,7 +16,7 @@ prediction/   intra, inter, edge, and chroma prediction selection/glue
 residual/     decode-side residual planning and reconstruction orchestration
 reference/    reference-frame slots and refresh metadata
 filters/      deblock, CDEF, CCSO, and Wiener-NS loop-restoration ordering
-output/       hash, raw, and Y4M serialization over decoded pipeline frames
+output/       frame reports, raw samples and Y4M output from decoded frames
 support/      capability diagnostics and resource-limit helpers
 tile/         block/tile-local context state
 diagnostic/   structured decode diagnostic reporting

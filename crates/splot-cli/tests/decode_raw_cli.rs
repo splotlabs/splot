@@ -451,16 +451,21 @@ fn decode_operating_point_selection_and_conflict_flags() {
             String::from_utf8_lossy(&out.stderr)
         );
         let expected_report = context
-            .decode_hash_report_bytes(
+            .decode_frame_report_bytes(
                 &bytes,
                 splot_decode::DecodeOptions::default().with_operating_point_selection(op),
+                |frame| {
+                    let mut raw = Vec::new();
+                    frame.for_each_visible_byte_chunk(|chunk| raw.extend_from_slice(chunk));
+                    common::sha256_hex(&raw)
+                },
             )
             .unwrap();
         assert_eq!(expected_report.frames.len(), expected_frames);
         let stdout = String::from_utf8_lossy(&out.stdout);
         for frame in &expected_report.frames {
             assert!(
-                stdout.contains(&frame.hashes[0].digest_hex),
+                stdout.contains(&frame.value),
                 "missing frame digest for {flag_val} in stdout: {stdout}"
             );
         }

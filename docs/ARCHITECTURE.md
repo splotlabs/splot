@@ -38,12 +38,10 @@ Gate: `cargo xtask check-dependency-direction`.
 - `splot-validate`: parser output to structured conformance diagnostics.
 - `splot-parallel`: the only approved concurrency runtime surface.
 - `splot-tables`: generated AV2 § 9 table crate, dependency-free.
-- `splot-recon`: frame/plane storage, reference storage, hashes, output
-  serializers, and reconstruction primitives.
-- `splot-decode`: byte planning, pipeline orchestration, decode diagnostics, and
-  narrow supported-tier hash/raw/Y4M output.
+- `splot-recon` stores frames and references, reconstructs samples and writes raw bytes and Y4M.
+- `splot-decode` plans input, runs the pipeline and emits diagnostics, frame reports, raw bytes or Y4M.
 - `splot-encode`: encoder API, Y4M input, IVF output; backs `splot encode`.
-- `splot-cli`: argument parsing, logging, file IO, and presentation.
+- `splot-cli` handles arguments, logs, file I/O, SHA-256 frame hashes and output formatting.
 - `xtask`: repository automation and gates.
 
 ## Encoder

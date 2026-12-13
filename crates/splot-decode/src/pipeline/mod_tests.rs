@@ -4,6 +4,7 @@
 use super::*;
 use crate::bitstream::byte_stream::{SourceBytes, UnitSource, plan_byte_stream, runtime_obus};
 use crate::test_support::empty_avmenc_ivf;
+use crate::test_support::sha256::picture_digest;
 use crate::{DecodeContext, DecodeRuntimeConfig};
 use splot_core::bitio::BitReader;
 use splot_core::headers::tile_group::RecordedFrameHeaderBits;
@@ -91,7 +92,7 @@ fn every_output_adapter_rejects_invalid_frame_effects_in_the_shared_pipeline()
         (
             "hash",
             context
-                .decode_hash_report_bytes(&bytes, DecodeOptions::default())
+                .decode_frame_report_bytes(&bytes, DecodeOptions::default(), picture_digest)
                 .map(drop),
         ),
         (
@@ -247,9 +248,13 @@ fn multiple_tile_groups_decode_bit_exact() -> std::result::Result<(), Box<dyn st
 fn absent_user_qm_data_uses_built_in_matrix() -> std::result::Result<(), Box<dyn std::error::Error>>
 {
     let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
-    let report = context.decode_hash_report_bytes(DEFAULT_QM_FIXTURE, DecodeOptions::default())?;
+    let report = context.decode_frame_report_bytes(
+        DEFAULT_QM_FIXTURE,
+        DecodeOptions::default(),
+        picture_digest,
+    )?;
     assert_eq!(report.frames.len(), 1);
-    assert_eq!(report.frames[0].hashes[0].digest_hex, DEFAULT_QM_AVM_DIGEST);
+    assert_eq!(report.frames[0].value, DEFAULT_QM_AVM_DIGEST);
     Ok(())
 }
 
@@ -300,10 +305,10 @@ fn trailing_obus_count_only_when_decode_reaches_them()
         );
         let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
         let one = options.with_output_frame_limit(core::num::NonZeroU64::new(1));
-        let report = context.decode_hash_report_bytes(&bytes, one)?;
-        assert_eq!(report.frames[0].hashes[0].digest_hex, DEFAULT_QM_AVM_DIGEST);
+        let report = context.decode_frame_report_bytes(&bytes, one, picture_digest)?;
+        assert_eq!(report.frames[0].value, DEFAULT_QM_AVM_DIGEST);
         assert!(matches!(
-            context.decode_hash_report_bytes(&bytes, options),
+            context.decode_frame_report_bytes(&bytes, options, picture_digest),
             Err(DecodeError::Limit { source }) if source.name() == DecodeLimitName::MaxObus
         ));
     }
@@ -454,10 +459,14 @@ fn leading_frame_rejects_misplaced_prefix_metadata()
     bytes.extend([5, 0x20, 0x22, 9, 0, 0x80]);
     let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
     assert_eq!(
-        unsupported_reason(context.decode_hash_report_bytes(&bytes, DecodeOptions::default())),
+        unsupported_reason(context.decode_frame_report_bytes(
+            &bytes,
+            DecodeOptions::default(),
+            picture_digest
+        )),
         Some("unexpected_leading_obu_after_key")
     );
     bytes[metadata_start + 2] |= 0x80;
-    context.decode_hash_report_bytes(&bytes, DecodeOptions::default())?;
+    context.decode_frame_report_bytes(&bytes, DecodeOptions::default(), picture_digest)?;
     Ok(())
 }

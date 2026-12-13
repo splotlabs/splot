@@ -269,8 +269,8 @@ fn predeblocked_filter_tail_matches_the_combined_path() {
     let staged = staged.unwrap();
 
     assert_eq!(
-        splot_recon::DecodedFrameHashInput::new(&staged).compute_hash(),
-        splot_recon::DecodedFrameHashInput::new(&combined).compute_hash(),
+        crate::test_support::frame_digest(&staged),
+        crate::test_support::frame_digest(&combined),
     );
 }
 
@@ -366,13 +366,13 @@ fn multi_stripe_pool_path_matches_off_pool_at_one_and_four_workers() {
     let core = Arc::new(core);
     let (expected, _) = filter_sink(final_filter_sink_10bit(), Arc::clone(&core)).unwrap();
     let expected = expected.unwrap();
-    let expected = splot_recon::DecodedFrameHashInput::new(&expected).compute_hash();
+    let expected = crate::test_support::frame_digest(&expected);
 
     {
         let (actual, _) = filter_sink(final_filter_sink_10bit(), Arc::clone(&core)).unwrap();
         let actual = actual.unwrap();
         assert_eq!(
-            splot_recon::DecodedFrameHashInput::new(&actual).compute_hash(),
+            crate::test_support::frame_digest(&actual),
             expected,
             "stripe task path must match direct filtering"
         );
@@ -414,8 +414,8 @@ fn owned_multi_stripe_u8_direct_output_matches_u16_storage_exactly() {
     let (actual, _) = setup.finish(None).unwrap();
     let actual = actual.unwrap();
     assert_eq!(
-        splot_recon::DecodedFrameHashInput::new(&actual).compute_hash(),
-        splot_recon::DecodedFrameHashInput::new(&expected).compute_hash(),
+        crate::test_support::frame_digest(&actual),
+        crate::test_support::frame_digest(&expected),
     );
 }
 
@@ -472,8 +472,8 @@ fn owned_multi_stripe_10bit_filter_matches_monolithic_and_publishes_contiguously
     let (actual, _) = setup.finish(None).unwrap();
     let actual = actual.unwrap();
     assert_eq!(
-        splot_recon::DecodedFrameHashInput::new(&actual).compute_hash(),
-        splot_recon::DecodedFrameHashInput::new(&expected).compute_hash(),
+        crate::test_support::frame_digest(&actual),
+        crate::test_support::frame_digest(&expected),
     );
 }
 
@@ -627,15 +627,14 @@ fn arc_owned_filter_jobs_join_out_of_order_restore_records_and_freeze_once() {
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        splot_recon::DecodedFrameHashInput::new(&actual).compute_hash(),
-        splot_recon::DecodedFrameHashInput::new(&expected).compute_hash(),
+        crate::test_support::frame_digest(&actual),
+        crate::test_support::frame_digest(&expected),
     );
 }
 
 #[test]
 fn lazy_owned_filter_jobs_are_deterministic_in_reverse_and_save_only_border_fringes() {
-    let unfiltered =
-        splot_recon::DecodedFrameHashInput::new(&unfiltered_reference(128, 128)).compute_hash();
+    let unfiltered = crate::test_support::frame_digest(&unfiltered_reference(128, 128));
     for has_lossless in [false, true] {
         let mut core = bru_lr_core(LrUnitRestorationType::WienerNonsep, 128, &[(0, 32)]);
         core.deblocking_filter_params = None;
@@ -681,7 +680,7 @@ fn lazy_owned_filter_jobs_are_deterministic_in_reverse_and_save_only_border_frin
             }
             drop((rows, progress));
             let (outcome, _) = OwnedFilterSetup::owned_finish(setup).finish(None);
-            splot_recon::DecodedFrameHashInput::new(&outcome.unwrap().0.unwrap()).compute_hash()
+            crate::test_support::frame_digest(&outcome.unwrap().0.unwrap())
         };
 
         let sequential = run_order(&[0, 1, 2]);

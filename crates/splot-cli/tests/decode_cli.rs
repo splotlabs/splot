@@ -373,6 +373,30 @@ fn decode_hash_json_success_for_minimal_fixture() {
 }
 
 #[test]
+fn hash_reports_identify_the_format_and_match_visible_samples_before_grain() {
+    for (name, format) in [
+        ("syn-mono-intra-64x64.ivf", "monochrome"),
+        ("syn-filmgrain-intra-64x64.ivf", "yuv420"),
+        ("syn-crop-intra-64x64-q80.ivf", "yuv420"),
+        ("syn-flat-intra-64x64-10bit-q80.ivf", "yuv420"),
+        ("syn-422-intra-64x64.ivf", "yuv422"),
+        ("syn-444-intra-64x64.ivf", "yuv444"),
+        ("syn-mrl-padded-444-67x67-10bit-q120.ivf", "yuv444"),
+        ("syn-level31-wide-intra-8320x64-q200.ivf", "yuv420"),
+    ] {
+        let report = decode_hash_json(&conformance_vector(name), "1", "1");
+        let raw = common::decoded_fixture(name, "raw", &["--skip-film-grain"]);
+        let frame = &report["frames"][0];
+        assert_eq!(frame["pixel_format"], format, "{name}");
+        assert_eq!(
+            frame["hashes"][0]["digest_hex"],
+            common::sha256_hex(&raw),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn general_intra_fixtures_decode_to_distinct_pinned_hashes() {
     let cases = [
         (

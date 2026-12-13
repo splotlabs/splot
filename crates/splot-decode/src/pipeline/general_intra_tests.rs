@@ -3,12 +3,11 @@
 
 //! General intra decode tests for the minimal-tier.
 
-use splot_recon::{
-    BitDepth, DecodedFrameHashInput, PixelFormat, PlaneSize, ReconSample, SharedFrame,
-};
+use splot_recon::{BitDepth, PixelFormat, PlaneSize, ReconSample, SharedFrame};
 use std::{collections::BTreeSet, fmt::Debug};
 
 use super::*;
+use crate::test_support::frame_digest as frame_hash;
 
 const Q80_FIXTURE: &[u8] =
     include_bytes!("../../../../tests/conformance/vectors/valid/syn-flat-intra-64x64-q80.ivf");
@@ -217,10 +216,6 @@ pub(super) fn assert_chroma_size<T: ReconSample>(
     let size = PlaneSize::new(width, height).unwrap();
     assert_eq!(frame.u().unwrap().visible_size(), size);
     assert_eq!(frame.v().unwrap().visible_size(), size);
-}
-
-fn frame_hash<T: ReconSample>(frame: &DecodedFrame<T>) -> String {
-    DecodedFrameHashInput::new(frame).compute_hash().to_hex()
 }
 
 pub(super) fn assert_hash<T: ReconSample>(frame: &DecodedFrame<T>, expected: &str) {

@@ -5,6 +5,8 @@
 
 #![expect(clippy::unwrap_used)]
 
+mod common;
+
 use core::num::NonZeroU64;
 
 use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
@@ -76,34 +78,28 @@ fn repeated_sequence_with_inter() -> Vec<u8> {
 fn changed_sequence_activates_at_clk_and_matches_reference_output() {
     let input = CROPPED_TRANSITION;
     let report = context()
-        .decode_hash_report_bytes(input, DecodeOptions::default())
+        .decode_frame_report_bytes(input, DecodeOptions::default(), common::picture_digest)
         .unwrap();
     assert_eq!(report.frames.len(), 2);
     assert_eq!(report.frames[0].visible_luma_width, 64);
     assert_eq!(report.frames[0].visible_luma_height, 64);
-    assert_eq!(report.frames[0].hashes[0].digest_hex, FIRST_AVM_DIGEST);
+    assert_eq!(report.frames[0].value, FIRST_AVM_DIGEST);
     assert_eq!(report.frames[1].visible_luma_left, 2);
     assert_eq!(report.frames[1].visible_luma_top, 2);
     assert_eq!(report.frames[1].visible_luma_width, 60);
     assert_eq!(report.frames[1].visible_luma_height, 60);
-    assert_eq!(report.frames[1].hashes[0].digest_hex, CROPPED_AVM_DIGEST);
+    assert_eq!(report.frames[1].value, CROPPED_AVM_DIGEST);
 }
 
 #[test]
 fn following_inter_frame_uses_the_new_sequence_and_references() {
     let input = repeated_sequence_with_inter();
     let report = context()
-        .decode_hash_report_bytes(&input, DecodeOptions::default())
+        .decode_frame_report_bytes(&input, DecodeOptions::default(), common::picture_digest)
         .unwrap();
     assert_eq!(report.frames.len(), 3);
-    assert_eq!(
-        report.frames[1].hashes[0].digest_hex,
-        SECOND_SEQUENCE_KEY_AVM_DIGEST
-    );
-    assert_eq!(
-        report.frames[2].hashes[0].digest_hex,
-        SECOND_SEQUENCE_INTER_AVM_DIGEST
-    );
+    assert_eq!(report.frames[1].value, SECOND_SEQUENCE_KEY_AVM_DIGEST);
+    assert_eq!(report.frames[2].value, SECOND_SEQUENCE_INTER_AVM_DIGEST);
     let mut raw = Vec::new();
     context()
         .decode_raw_bytes(&input, DecodeOptions::default(), &mut raw)
@@ -136,7 +132,11 @@ fn compatible_sequence_change_writes_one_y4m_stream() {
         2
     );
     let report = context()
-        .decode_hash_report_bytes(COMPATIBLE_TRANSITION, DecodeOptions::default())
+        .decode_frame_report_bytes(
+            COMPATIBLE_TRANSITION,
+            DecodeOptions::default(),
+            common::picture_digest,
+        )
         .unwrap();
     assert_eq!(report.frames.len(), 2);
 }
@@ -164,12 +164,12 @@ fn incompatible_sequence_change_leaves_one_streamed_y4m_frame() {
 fn bit_depth_change_matches_reference_raw_and_is_rejected_by_y4m() {
     let annex_b = repeated_sequence_annex_b(TEN_BIT_SECOND);
     let report = context()
-        .decode_hash_report_bytes(&annex_b, DecodeOptions::default())
+        .decode_frame_report_bytes(&annex_b, DecodeOptions::default(), common::picture_digest)
         .unwrap();
     assert_eq!(report.frames.len(), 2);
     assert_eq!(report.frames[0].bit_depth, 8);
     assert_eq!(report.frames[1].bit_depth, 10);
-    assert_eq!(report.frames[1].hashes[0].digest_hex, TEN_BIT_AVM_DIGEST);
+    assert_eq!(report.frames[1].value, TEN_BIT_AVM_DIGEST);
     let mut raw = Vec::new();
     context()
         .decode_raw_bytes(&annex_b, DecodeOptions::default(), &mut raw)
@@ -206,13 +206,13 @@ fn threaded_bit_depth_changes_between_inter_runs_match_serial_decode() {
         extend_with_ivf_payloads(&mut input, ivf);
     }
     let serial = context()
-        .decode_hash_report_bytes(&input, DecodeOptions::default())
+        .decode_frame_report_bytes(&input, DecodeOptions::default(), common::picture_digest)
         .unwrap();
     assert_eq!(serial.frames.len(), 20);
     let decode = std::thread::spawn(move || {
         DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(4usize)))
             .unwrap()
-            .decode_hash_report_bytes(&input, DecodeOptions::default())
+            .decode_frame_report_bytes(&input, DecodeOptions::default(), common::picture_digest)
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !decode.is_finished() && std::time::Instant::now() < deadline {
