@@ -607,7 +607,8 @@ impl<T: SplitSample> SplitFrame<T> {
     }
 
     fn precompute(&self, backend: SimdBackend, batch: usize, worker: usize) -> Result<()> {
-        self.recon_state()?.precompute(backend, batch, worker)
+        self.recon_state()?
+            .precompute(backend, batch, worker, &self.stages[COMMIT])
     }
 
     fn commit(&self, backend: SimdBackend, batch: usize, worker: usize) -> Result<()> {
@@ -779,7 +780,6 @@ impl<T: SplitSample> SplitFrame<T> {
 
     fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, worker: usize) {
         loop {
-            // The next batch can reconstruct in place under the exclusive commit claim.
             if claim.stage == PRECOMPUTE
                 && self.stages[COMMIT]
                     .claim(|batch| batch == claim.row)
