@@ -2333,9 +2333,9 @@ pub mod reference;
 
 pub(crate) use block::{
     InterBlockDecodeOutput, InterBlockFacts, InterFilterInputs, InterFrameParse, InterFrameParser,
-    InterReconScratchPool, PendingFilterAttach, RowReferenceBounds, ScheduledTileRecon,
-    ScheduledTileWorkspace, TipOutputStages, TipSpares, bounds_satisfied, deblock_tip_output,
-    decode_inter_blocks, invalid_inter_tile_scheduling_state,
+    InterReconScratchPool, PendingFilterAttach, ScheduledTileRecon, ScheduledTileWorkspace,
+    TipOutputStages, TipSpares, deblock_tip_output, decode_inter_blocks,
+    invalid_inter_tile_scheduling_state,
 };
 pub use block::{InterDecodeScratch, inter_residual_units};
 pub use compound::CompoundMode;

@@ -616,7 +616,7 @@ pub(super) fn settle_walk_stage<T: super::frame_tasks::SplitSample>(
         frames,
         frame_index,
     )?;
-    pools.push_finish(backend, rows, pending, walked)?;
+    pools.push_finish(backend, rows, pending, walked);
     Ok(slot)
 }
 

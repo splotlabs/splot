@@ -272,9 +272,9 @@ pub(crate) struct SplitFrame<T: SplitSample> {
     failed: AtomicBool,
     inputs: Mutex<Option<SplitFrameInputs<T>>>,
     motion: Mutex<Option<inter::MotionFieldHandle>>,
-    entropy: OnceLock<inter::EntropyDependencies>,
-    motion_deps: OnceLock<RefSlots<Option<inter::MotionFieldHandle>>>,
-    parse_progress: OnceLock<Arc<inter::ParseProgress>>,
+    entropy: inter::EntropyDependencies,
+    motion_deps: RefSlots<Option<inter::MotionFieldHandle>>,
+    parse_progress: Option<Arc<inter::ParseProgress>>,
     early: Mutex<Option<inter::InterWalkEarly<T>>>,
     deferred: Mutex<Option<inter::DeferredInterWalk>>,
     pending_filters: Mutex<Option<inter::PendingFilterAttach<T>>>,
@@ -315,9 +315,9 @@ impl<T: SplitSample> SplitFrame<T> {
             failed: AtomicBool::new(false),
             inputs: Mutex::new(None),
             motion: Mutex::new(None),
-            entropy: OnceLock::new(),
-            motion_deps: OnceLock::new(),
-            parse_progress: OnceLock::new(),
+            entropy: inter::EntropyDependencies::default(),
+            motion_deps: RefSlots::default(),
+            parse_progress: None,
             early: Mutex::new(None),
             deferred: Mutex::new(None),
             pending_filters: Mutex::new(None),
@@ -335,8 +335,8 @@ impl<T: SplitSample> SplitFrame<T> {
         self.tile_jobs.take();
         self.inputs.get_mut().take();
         self.motion.get_mut().take();
-        self.entropy.take();
-        self.motion_deps.take();
+        self.entropy = inter::EntropyDependencies::default();
+        self.motion_deps = RefSlots::default();
         self.parse_progress.take();
         self.early.get_mut().take();
         self.deferred.get_mut().take();
@@ -376,11 +376,9 @@ impl<T: SplitSample> SplitFrame<T> {
 
     fn arm(&mut self, mut inputs: SplitFrameInputs<T>) {
         *self.motion.get_mut() = Some(inputs.motion.clone());
-        let _ = self.entropy.set(core::mem::take(&mut inputs.entropy));
-        let _ = self
-            .motion_deps
-            .set(core::mem::take(&mut inputs.motion_deps));
-        let _ = self.parse_progress.set(Arc::clone(&inputs.parse_progress));
+        self.entropy = core::mem::take(&mut inputs.entropy);
+        self.motion_deps = core::mem::take(&mut inputs.motion_deps);
+        self.parse_progress = Some(Arc::clone(&inputs.parse_progress));
         self.stages[PARSE].reset(1);
         self.stages[PREPARE].reset(1);
         self.stages[ATTACH].reset(1);
@@ -498,12 +496,7 @@ impl<T: SplitSample> SplitFrame<T> {
         *slot = Some(deferred);
         self.parse_done.store(true, Ordering::SeqCst);
         drop(slot);
-        if self.prepared.load(Ordering::SeqCst)
-            && self
-                .entropy
-                .get()
-                .is_none_or(inter::EntropyDependencies::ccso_settled)
-        {
+        if self.prepared.load(Ordering::SeqCst) && self.entropy.ccso_settled() {
             self.wake.notify_many(1);
         }
         Ok(())
@@ -545,11 +538,7 @@ impl<T: SplitSample> SplitFrame<T> {
         self.prepared.store(true, Ordering::SeqCst);
         let recon = self.recon_state()?;
         let project_ready = recon.resolve_ready(0);
-        let attach_ready = self.parse_done.load(Ordering::SeqCst)
-            && self
-                .entropy
-                .get()
-                .is_none_or(inter::EntropyDependencies::ccso_settled);
+        let attach_ready = self.parse_done.load(Ordering::SeqCst) && self.entropy.ccso_settled();
         let unlocked = usize::from(project_ready) + usize::from(attach_ready);
         Ok(unlocked)
     }
@@ -570,10 +559,7 @@ impl<T: SplitSample> SplitFrame<T> {
             .lock()
             .take()
             .unwrap_or_else(|| Arc::new(None));
-        let reused_ccso = self
-            .entropy
-            .get()
-            .map_or([None; 3], inter::EntropyDependencies::reused_ccso);
+        let reused_ccso = self.entropy.reused_ccso();
         deferred.attach_filters(pending, self.recon_state()?, shell, reused_ccso)?;
         self.attached.store(true, Ordering::SeqCst);
         Ok(())
@@ -589,7 +575,7 @@ impl<T: SplitSample> SplitFrame<T> {
         (awaiting == 0
             || self
                 .parse_progress
-                .get()
+                .as_ref()
                 .is_some_and(|parse| parse.cell().current() >= awaiting))
             && band < self.project.next()
     }
@@ -695,7 +681,7 @@ impl<T: SplitSample> SplitFrame<T> {
         if let Some(jobs) = self.tile_jobs.get() {
             jobs.fail();
         }
-        if let Some(parse) = self.parse_progress.get() {
+        if let Some(parse) = self.parse_progress.as_ref() {
             parse.fail();
         }
         if let Some(recon) = self.recon.get() {
@@ -715,12 +701,7 @@ impl<T: SplitSample> SplitFrame<T> {
             return None;
         }
         let early = self.early_ready.load(Ordering::Acquire);
-        if !early
-            && !self
-                .entropy
-                .get()
-                .is_none_or(inter::EntropyDependencies::is_settled)
-        {
+        if !early && !self.entropy.is_settled() {
             return None;
         }
         if let Some(row) = self.stages[PARSE].claim(|_| true) {
@@ -737,21 +718,18 @@ impl<T: SplitSample> SplitFrame<T> {
         let claim = |stage: usize, row: usize| Claim { stage, row };
         if let Some(row) = self.stages[PREPARE].claim(|_| {
             self.early_ready.load(Ordering::Acquire)
-                && self.motion_deps.get().is_none_or(|deps| {
-                    deps.iter()
-                        .flatten()
-                        .all(inter::MotionFieldHandle::metadata_settled)
-                })
+                && self
+                    .motion_deps
+                    .iter()
+                    .flatten()
+                    .all(inter::MotionFieldHandle::metadata_settled)
         }) {
             return Some(claim(PREPARE, row));
         }
         if let Some(row) = self.stages[ATTACH].claim(|_| {
             self.parse_done.load(Ordering::SeqCst)
                 && self.prepared.load(Ordering::SeqCst)
-                && self
-                    .entropy
-                    .get()
-                    .is_none_or(inter::EntropyDependencies::ccso_settled)
+                && self.entropy.ccso_settled()
         }) {
             return Some(claim(ATTACH, row));
         }
@@ -1024,6 +1002,13 @@ const TIP_FINISH: usize = 1;
 const TIP_PROJECT: usize = 2;
 const TIP_BAND: usize = 3;
 
+struct TipWork<T: SplitSample> {
+    core: Arc<FrameHeaderCore>,
+    sequence: Arc<SequenceHeader>,
+    reference: inter::InterReferenceState<T>,
+    stages: inter::TipOutputStages<T>,
+}
+
 pub(crate) struct TipFrame<T: SplitSample> {
     wake: RowWake,
     options: DecodeOptions,
@@ -1033,13 +1018,9 @@ pub(crate) struct TipFrame<T: SplitSample> {
     bands: ParallelStage,
     failed: AtomicBool,
     inputs: Mutex<Option<TipFrameInputs<T>>>,
-    core: OnceLock<Arc<FrameHeaderCore>>,
-    sequence: OnceLock<Arc<SequenceHeader>>,
-    reference: OnceLock<inter::InterReferenceState<T>>,
-    entropy: OnceLock<inter::EntropyDependencies>,
-    motion_deps: OnceLock<RefSlots<Option<inter::MotionFieldHandle>>>,
-    band_bounds: OnceLock<Vec<OnceLock<inter::RowReferenceBounds>>>,
-    work: OnceLock<inter::TipOutputStages<T>>,
+    entropy: inter::EntropyDependencies,
+    motion_deps: RefSlots<Option<inter::MotionFieldHandle>>,
+    work: OnceLock<TipWork<T>>,
     motion: Mutex<Option<inter::MotionFieldHandle>>,
     finish: Mutex<Option<PendingFinish<T>>>,
 }
@@ -1055,47 +1036,34 @@ impl<T: SplitSample> TipFrame<T> {
             bands: ParallelStage::new(),
             failed: AtomicBool::new(false),
             inputs: Mutex::new(None),
-            core: OnceLock::new(),
-            sequence: OnceLock::new(),
-            reference: OnceLock::new(),
-            entropy: OnceLock::new(),
-            motion_deps: OnceLock::new(),
-            band_bounds: OnceLock::new(),
+            entropy: inter::EntropyDependencies::default(),
+            motion_deps: RefSlots::default(),
             work: OnceLock::new(),
             motion: Mutex::new(None),
             finish: Mutex::new(None),
         }
     }
 
-    fn reset(&mut self) -> bool {
+    fn reset(&mut self) {
         for stage in &mut self.stages {
             stage.reset(0);
         }
         self.bands.reset();
         *self.failed.get_mut() = false;
         self.inputs.get_mut().take();
-        self.core.take();
-        self.sequence.take();
-        self.reference.take();
-        self.entropy.take();
-        self.motion_deps.take();
-        self.band_bounds.take();
+        self.entropy = inter::EntropyDependencies::default();
+        self.motion_deps = RefSlots::default();
         if let Some(work) = self.work.take() {
-            let (output, temporal) = work.into_spares();
-            self.spares.give(temporal, output);
+            let spares = work.stages.into_spares();
+            self.spares.lock().push(spares);
         }
         self.motion.get_mut().take();
         self.finish.get_mut().take();
-        true
     }
 
     fn arm(&mut self, mut inputs: TipFrameInputs<T>) {
-        let _ = self.core.set(Arc::clone(&inputs.core));
-        let _ = self.sequence.set(Arc::clone(&inputs.sequence));
-        let _ = self.entropy.set(core::mem::take(&mut inputs.entropy));
-        let _ = self
-            .motion_deps
-            .set(core::mem::take(&mut inputs.motion_deps));
+        self.entropy = core::mem::take(&mut inputs.entropy);
+        self.motion_deps = core::mem::take(&mut inputs.motion_deps);
         *self.motion.get_mut() = Some(inputs.motion.clone());
         self.stages[TIP_INIT].reset(1);
         self.stages[TIP_FINISH].reset(1);
@@ -1134,9 +1102,10 @@ impl<T: SplitSample> TipFrame<T> {
             &mut products,
         )?;
         let _ = products.settle(cdfs, None, segments);
+        let spares = self.spares.lock().pop();
         let work = inter::TipOutputStages::init(
             backend,
-            &self.spares,
+            spares,
             progress,
             &sequence,
             &core,
@@ -1146,38 +1115,35 @@ impl<T: SplitSample> TipFrame<T> {
             (!self.inline).then_some(motion),
         )?;
         self.bands.set_rows(work.band_count());
-        let gated = if work.projected_bands() == 0 {
-            0
-        } else {
-            work.band_count()
-        };
-        let _ = self
-            .band_bounds
-            .set((0..gated).map(|_| OnceLock::new()).collect());
         self.stages[TIP_PROJECT].set_rows(work.projected_bands());
         let unlocked = if work.projected_bands() == 0 {
             work.band_count()
         } else {
             1
         };
-        let _ = self.reference.set(reference);
-        let _ = self.work.set(work);
+        let _ = self.work.set(TipWork {
+            core,
+            sequence,
+            reference,
+            stages: work,
+        });
         if !self.inline && unlocked > 0 {
             self.wake.notify_many(unlocked);
         }
         Ok(())
     }
 
+    fn work(&self) -> Result<&TipWork<T>> {
+        self.work
+            .get()
+            .ok_or_else(inter::invalid_inter_tile_scheduling_state)
+    }
+
     fn band(&self, backend: SimdBackend, index: usize) -> Result<()> {
-        let (Some(core), Some(sequence), Some(reference), Some(work)) = (
-            self.core.get(),
-            self.sequence.get(),
-            self.reference.get(),
-            self.work.get(),
-        ) else {
-            return Err(inter::invalid_inter_tile_scheduling_state());
-        };
-        if let Some(field) = work.band(backend, index, sequence, core, reference)?
+        let w = self.work()?;
+        if let Some(field) = w
+            .stages
+            .band(backend, index, &w.sequence, &w.core, &w.reference)?
             && let Some(motion) = self.motion.lock().take()
         {
             motion.publish(field);
@@ -1186,56 +1152,31 @@ impl<T: SplitSample> TipFrame<T> {
     }
 
     fn project(&self, backend: SimdBackend, index: usize) -> Result<()> {
-        let (Some(core), Some(bounds), Some(reference), Some(work)) = (
-            self.core.get(),
-            self.band_bounds.get(),
-            self.reference.get(),
-            self.work.get(),
-        ) else {
-            return Err(inter::invalid_inter_tile_scheduling_state());
-        };
-        work.project(backend, index, core, reference, |band, needs| {
-            if let Some(slot) = bounds.get(band) {
-                let _ = slot.set(needs);
-            }
-        })
+        let w = self.work()?;
+        w.stages.project(backend, index, &w.core, &w.reference)
     }
 
     fn finish_frame(&self, backend: SimdBackend) -> Result<()> {
-        let (Some(core), Some(sequence), Some(work)) =
-            (self.core.get(), self.sequence.get(), self.work.get())
-        else {
-            return Err(inter::invalid_inter_tile_scheduling_state());
-        };
+        let w = self.work()?;
         let finish = self
             .finish
             .lock()
             .take()
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        work.check_complete()?;
+        w.stages.check_complete()?;
         if let Some(motion) = self.motion.lock().take() {
             motion.fail();
         }
         finish.freeze_written(|workspace| {
-            inter::deblock_tip_output(backend, workspace, sequence, core)
+            inter::deblock_tip_output(backend, workspace, &w.sequence, &w.core)
         })
     }
 
     fn claim_band(&self) -> Option<Claim> {
-        let (Some(core), Some(bounds), Some(reference)) = (
-            self.core.get(),
-            self.band_bounds.get(),
-            self.reference.get(),
-        ) else {
-            return None;
-        };
-        let ref_frame_idx = core
-            .inter
-            .as_ref()
-            .map_or(&[][..], |inter| inter.ref_frame_idx.as_slice());
+        let w = self.work.get()?;
         let row = self
             .bands
-            .claim(|band| band_admitted(reference, bounds, band, core, ref_frame_idx))?;
+            .claim(|band| w.stages.band_admitted(band, &w.core, &w.reference))?;
         Some(Claim {
             stage: TIP_BAND,
             row,
@@ -1269,14 +1210,12 @@ impl<T: SplitSample> TipFrame<T> {
             return None;
         }
         let row = self.stages[TIP_INIT].claim(|_| {
-            self.entropy
-                .get()
-                .is_none_or(inter::EntropyDependencies::is_settled)
-                && self.motion_deps.get().is_none_or(|deps| {
-                    deps.iter()
-                        .flatten()
-                        .all(inter::MotionFieldHandle::metadata_settled)
-                })
+            self.entropy.is_settled()
+                && self
+                    .motion_deps
+                    .iter()
+                    .flatten()
+                    .all(inter::MotionFieldHandle::metadata_settled)
         })?;
         Some(Claim {
             stage: TIP_INIT,
@@ -1288,9 +1227,9 @@ impl<T: SplitSample> TipFrame<T> {
         if self.failed.load(Ordering::Acquire) {
             return None;
         }
-        let (work, reference) = (self.work.get()?, self.reference.get()?);
+        let w = self.work.get()?;
         if let Some(row) =
-            self.stages[TIP_PROJECT].claim(|band| work.projection_ready(band, reference))
+            self.stages[TIP_PROJECT].claim(|band| w.stages.projection_ready(band, &w.reference))
         {
             return Some(Claim {
                 stage: TIP_PROJECT,
@@ -1336,22 +1275,6 @@ impl<T: SplitSample> TipFrame<T> {
             }
         }
     }
-}
-
-fn band_admitted<T: SplitSample>(
-    reference: &inter::InterReferenceState<T>,
-    bounds: &[OnceLock<inter::RowReferenceBounds>],
-    band: usize,
-    core: &FrameHeaderCore,
-    ref_frame_idx: &[u32],
-) -> bool {
-    if bounds.is_empty() {
-        return true;
-    }
-    bounds
-        .get(band)
-        .and_then(OnceLock::get)
-        .is_some_and(|bound| inter::bounds_satisfied(reference, core, ref_frame_idx, bound))
 }
 
 pub(crate) fn reserve_tip_output<T: SpareFramePlanes>(
@@ -1424,7 +1347,7 @@ impl<T: SplitSample> FinishFrame<T> {
         }
     }
 
-    fn reset(&mut self) -> bool {
+    fn reset(&mut self) {
         for stage in &mut self.stages {
             stage.reset(0);
         }
@@ -1436,7 +1359,6 @@ impl<T: SplitSample> FinishFrame<T> {
         self.frontier.get_mut().take();
         self.filter_jobs.get_mut().clear();
         self.filter_error.get_mut().take();
-        true
     }
 
     fn arm(
@@ -1587,24 +1509,24 @@ impl<W> Default for WorkPool<W> {
 }
 
 impl<W> WorkPool<W> {
-    fn reserve(&mut self, make: impl FnOnce() -> W, reset: impl Fn(&mut W) -> bool) -> usize {
-        let idle = self
-            .slots
-            .iter_mut()
-            .position(|slot| Arc::get_mut(slot).is_some_and(&reset));
-        idle.unwrap_or_else(|| {
-            self.slots.push(Arc::new(make()));
-            self.slots.len() - 1
-        })
-    }
-
-    fn arm(&mut self, index: usize, arm: impl FnOnce(&mut W)) -> Result<&Arc<W>> {
-        let slot = self
-            .slots
-            .get_mut(index)
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        arm(Arc::get_mut(slot).ok_or_else(inter::invalid_inter_tile_scheduling_state)?);
-        Ok(slot)
+    fn arm(
+        &mut self,
+        make: impl FnOnce() -> W,
+        reset: fn(&mut W),
+        arm: impl FnOnce(&mut W),
+    ) -> Arc<W> {
+        for slot in &mut self.slots {
+            if let Some(work) = Arc::get_mut(slot) {
+                reset(work);
+                arm(work);
+                return Arc::clone(slot);
+            }
+        }
+        let mut work = make();
+        arm(&mut work);
+        let slot = Arc::new(work);
+        self.slots.push(Arc::clone(&slot));
+        slot
     }
 
     fn drain(&mut self, rows: &DecoderRowScheduler) {
@@ -1650,7 +1572,7 @@ impl<T: SplitSample> SamplePools<T> {
     }
 }
 
-fn release_idle<W>(slots: &mut [Arc<W>], reset: impl Fn(&mut W) -> bool) {
+fn release_idle<W>(slots: &mut [Arc<W>], reset: fn(&mut W)) {
     for work in slots.iter_mut().filter_map(Arc::get_mut) {
         reset(work);
     }
@@ -1713,24 +1635,23 @@ impl RowPools {
         let SamplePools {
             tip, tip_spares, ..
         } = T::pools(self);
-        let spares = Arc::clone(tip_spares);
-        let index = tip.reserve(
+        let slot = tip.arm(
             || {
                 TipFrame::new(
                     rows.map_or_else(RowWake::detached, DecoderRowScheduler::wake),
                     options,
-                    spares,
+                    Arc::clone(tip_spares),
                 )
             },
             TipFrame::reset,
+            |work| {
+                work.options = *options;
+                work.inline = rows.is_none();
+                work.arm(inputs);
+            },
         );
-        let slot = tip.arm(index, |work| {
-            work.options = *options;
-            work.inline = rows.is_none();
-            work.arm(inputs);
-        })?;
         if let Some(rows) = rows {
-            rows.push(T::tip_work(Arc::clone(slot)));
+            rows.push(T::tip_work(slot));
             return Ok(());
         }
         while let Some(claim) = slot.claim_critical().or_else(|| slot.claim()) {
@@ -1749,7 +1670,7 @@ impl RowPools {
         rows: Option<&DecoderRowScheduler>,
         finish: PendingFinish<T>,
         walked: super::frame_engine::finish::WalkedFrame<T>,
-    ) -> Result<()> {
+    ) {
         let pools = T::pools(self);
         let Some(rows) = rows else {
             let frontier =
@@ -1758,14 +1679,14 @@ impl RowPools {
                 Ok(filter) => pools.inline_filter_shell = Some(finish.run_owned_finish(filter)),
                 Err(error) => finish.fail(error),
             }
-            return Ok(());
+            return;
         };
-        let index = pools
-            .finish
-            .reserve(|| FinishFrame::new(rows.wake()), FinishFrame::reset);
-        let slot = pools.finish.arm(index, |work| work.arm(finish, walked))?;
-        rows.push(T::finish_work(Arc::clone(slot)));
-        Ok(())
+        let slot = pools.finish.arm(
+            || FinishFrame::new(rows.wake()),
+            FinishFrame::reset,
+            |work| work.arm(finish, walked),
+        );
+        rows.push(T::finish_work(slot));
     }
 
     pub(crate) fn drain(&mut self, rows: &DecoderRowScheduler) {
