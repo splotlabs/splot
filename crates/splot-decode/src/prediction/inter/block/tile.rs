@@ -613,7 +613,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         });
         recon_row.tile = self.tile;
         recon_row.full_sb_row = span == WalkSpan::Row;
-        recon_row.last_intrabc_sb = None;
+        recon_row.intrabc_end = 0;
         recon_row.failure = ReconRowFailure::None;
         self.parser_ordinal = self.parser_ordinal.saturating_add(1);
         recon_row.residual_planes.frame = self.frame;
@@ -679,10 +679,10 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                         )
                 })
             {
-                if block_context.sink.sb_has_intrabc {
-                    row.last_intrabc_sb = Some(row.superblocks.len());
-                }
                 row.superblocks.push(superblock);
+                if block_context.sink.sb_has_intrabc {
+                    row.intrabc_end = row.superblocks.len();
+                }
             }
             if let Some(modes) = &context.params.bru_modes {
                 modes.set(origin[0], origin[1], walk.bru_mode());
@@ -776,13 +776,19 @@ impl TileResolveState {
         if row.superblocks.is_empty() {
             return Ok(());
         }
-        let ibc_local = if row.local_ibc_sb_end() > 0 {
+        let local_ibc_end = if row.full_sb_row {
+            row.intrabc_end
+        } else {
+            row.superblocks.len()
+        };
+        let ibc_local = if local_ibc_end > 0 {
             self.ibc_local.ensure_active()?
         } else {
             None
         };
         resolve_parsed_leaves(
             row,
+            local_ibc_end,
             &mut MvResolutionState {
                 #[cfg(feature = "block-evidence")]
                 evidence: context
@@ -932,7 +938,7 @@ pub(crate) struct ReconRow {
     pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
     pub(super) filter_records: TileFilterRecords,
     pub(super) full_sb_row: bool,
-    pub(super) last_intrabc_sb: Option<usize>,
+    pub(super) intrabc_end: usize,
     failure: ReconRowFailure,
 }
 
@@ -941,15 +947,6 @@ impl ReconRow {
     pub(crate) fn with_owner(mut self, owner: std::sync::Weak<DecodeBuffers>) -> Self {
         self.owner = owner;
         self
-    }
-
-    #[inline]
-    pub(super) fn local_ibc_sb_end(&self) -> usize {
-        if self.full_sb_row {
-            self.last_intrabc_sb.map_or(0, |last| last + 1)
-        } else {
-            self.superblocks.len()
-        }
     }
 
     pub(super) fn replay_flags(

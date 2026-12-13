@@ -51,44 +51,28 @@ pub(super) fn pending_intrabc_leaf(
 
 pub(super) fn resolve_parsed_leaves(
     row: &mut ReconRow,
+    local_ibc_end: usize,
     state: &mut MvResolutionState<'_>,
 ) -> Result<()> {
-    let local_ibc_end = row.local_ibc_sb_end().min(row.superblocks.len());
-    if state.ibc_local.is_some() && local_ibc_end > 0 {
-        if row.last_intrabc_sb.is_none() && state.sb_h4 == 16 {
-            if let Some(ibc) = state.ibc_local.as_mut() {
-                for superblock in &row.superblocks[..local_ibc_end] {
-                    ibc.record_non_intrabc_sb64(
-                        superblock.origin[0],
-                        superblock.origin[1],
-                        superblock.bru_inactive,
-                    );
-                }
+    let mut remaining = row.superblocks.as_slice();
+    if let Some(ibc) = state.ibc_local.as_mut() {
+        let (local, tail) = remaining
+            .split_at_checked(local_ibc_end)
+            .ok_or_else(super::tile::invalid_inter_tile_scheduling_state)?;
+        if row.intrabc_end == 0 && state.sb_h4 == 16 {
+            for superblock in local {
+                ibc.record_non_intrabc_sb64(
+                    superblock.origin[0],
+                    superblock.origin[1],
+                    superblock.bru_inactive,
+                );
             }
-            return resolve_parsed_leaves_inner::<false>(
-                &row.superblocks,
-                &mut row.entries,
-                &mut row.slots,
-                state,
-            );
+        } else {
+            resolve_parsed_leaves_inner::<true>(local, &mut row.entries, &mut row.slots, state)?;
+            remaining = tail;
         }
-        resolve_parsed_leaves_inner::<true>(
-            &row.superblocks[..local_ibc_end],
-            &mut row.entries,
-            &mut row.slots,
-            state,
-        )?;
-        if local_ibc_end < row.superblocks.len() {
-            resolve_parsed_leaves_inner::<false>(
-                &row.superblocks[local_ibc_end..],
-                &mut row.entries,
-                &mut row.slots,
-                state,
-            )?;
-        }
-        return Ok(());
     }
-    resolve_parsed_leaves_inner::<false>(&row.superblocks, &mut row.entries, &mut row.slots, state)
+    resolve_parsed_leaves_inner::<false>(remaining, &mut row.entries, &mut row.slots, state)
 }
 
 fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(
