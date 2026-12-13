@@ -87,17 +87,15 @@ impl MotionFieldHandle {
         units_per_row: usize,
         records: &[TemporalMotionBlock],
     ) -> crate::Result<()> {
-        if ordinal >= units || units_per_row == 0 {
+        let Some(band) = ordinal
+            .checked_div(units_per_row)
+            .filter(|&band| ordinal < units && band < self.layout().band_count())
+        else {
             self.fail();
-            return Ok(());
-        }
-        let band = ordinal / units_per_row;
+            return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
+        };
         if !records.is_empty() {
             self.fold_band(band, records)?;
-        }
-        if band >= self.layout().band_count() {
-            self.fail();
-            return Ok(());
         }
         let end = ordinal + 1;
         if end == units || end.is_multiple_of(units_per_row) {
@@ -135,6 +133,7 @@ mod tests {
         let field = TemporalMotionField::new(40, 8).expect("field");
         let layout = field.layout();
         let mut handle = MotionFieldHandle::pending_with_layout(layout);
+        let mut storage = None;
         for _ in 0..1200 {
             let field = TemporalMotionField::metadata_only(layout, true, (32, 160), &[Some(0)]);
             handle.begin_units(field, 5, 2).unwrap();
@@ -146,6 +145,8 @@ mod tests {
                 );
                 assert_eq!(handle.field().is_some(), index == 4);
             }
+            let cells = handle.band(0).unwrap().storage_ptr();
+            assert_eq!(*storage.get_or_insert(cells), cells);
             assert!(handle.try_retire());
             handle.reset_layout(layout).expect("reset layout");
             assert!(handle.field().is_none());
@@ -197,14 +198,20 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_unit_settles_the_publication_as_failed() {
-        let mut field = TemporalMotionField::new(2, 2).expect("motion field");
-        field.set_reference_metadata(true, (8, 8), &[Some(1)]);
-        let handle = MotionFieldHandle::pending_with_layout(field.layout());
-        handle.begin_units(field, 1, 1).expect("motion units");
-        handle.commit_ordered_unit(1, 1, 1, &[]).unwrap();
-
-        assert!(handle.field().is_none());
-        assert!(handle.band_publication(0).is_some_and(Option::is_none));
+    fn invalid_unit_returns_an_error_and_fails_the_publication() {
+        for (ordinal, units, stride) in [(1, 1, 1), (0, 1, 0), (1, 2, 1)] {
+            let mut field = TemporalMotionField::new(2, 2).expect("motion field");
+            field.set_reference_metadata(true, (8, 8), &[Some(1)]);
+            let handle = MotionFieldHandle::pending_with_layout(field.layout());
+            handle.begin_units(field, 1, 1).expect("motion units");
+            assert!(matches!(
+                handle.commit_ordered_unit(ordinal, units, stride, &[]),
+                Err(crate::DecodeError::HeaderState {
+                    source: crate::DecodeHeaderStateError::InvalidInterTemporalMotionState
+                })
+            ));
+            assert!(handle.field().is_none());
+            assert!(handle.band_publication(0).is_some_and(Option::is_none));
+        }
     }
 }

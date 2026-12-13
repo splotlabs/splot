@@ -118,6 +118,11 @@ impl TemporalMotionBand {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn storage_ptr(&self) -> *const () {
+        self.cells.cells().as_ptr().cast()
+    }
+
     pub(crate) fn row_end8(&self) -> usize {
         self.row_base8
             .saturating_add(self.cells.cells().len().div_ceil(self.layout.width8.max(1)))
