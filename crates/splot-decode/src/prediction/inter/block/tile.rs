@@ -596,7 +596,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             },
             parser_ordinal: 0,
             numbering: None,
-            tile: 0,
+            tile: tile.tile_num() as usize,
         })
     }
 
@@ -612,7 +612,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             numbering.ordinal(self.parser_ordinal)
         });
         recon_row.tile = self.tile;
-        recon_row.full_sb_row = span == WalkSpan::Row;
         recon_row.intrabc_end = 0;
         recon_row.failure = ReconRowFailure::None;
         self.parser_ordinal = self.parser_ordinal.saturating_add(1);
@@ -671,14 +670,12 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             else {
                 return Ok(false);
             };
-            if let Some(superblock) =
-                ReconSuperblock::new(origin, first..block_context.entries.len()).map(|sb| {
-                    sb.with_allow_extra_ibc_range(walk.allow_extra_ibc_range())
-                        .with_bru_inactive(
-                            walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE,
-                        )
-                })
-            {
+            if let Some(superblock) = ReconSuperblock::new(
+                origin,
+                first..block_context.entries.len(),
+                walk.allow_extra_ibc_range(),
+                walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE,
+            ) {
                 row.superblocks.push(superblock);
                 if block_context.sink.sb_has_intrabc {
                     row.intrabc_end = row.superblocks.len();
@@ -769,18 +766,13 @@ impl TileResolveState {
         grid: &mut NeighbourMvGrid,
         context: &TileDecodeContext<'_, T>,
         temporal_context: &TemporalMvView<'_>,
+        local_ibc_end: usize,
         row: &mut ReconRow,
         tile_offset: ByteOffset,
-        #[cfg(feature = "block-evidence")] tile: usize,
     ) -> Result<()> {
         if row.superblocks.is_empty() {
             return Ok(());
         }
-        let local_ibc_end = if row.full_sb_row {
-            row.intrabc_end
-        } else {
-            row.superblocks.len()
-        };
         let ibc_local = if local_ibc_end > 0 {
             self.ibc_local.ensure_active()?
         } else {
@@ -795,7 +787,7 @@ impl TileResolveState {
                     .params
                     .block_evidence
                     .as_ref()
-                    .and_then(|evidence| evidence.tile(tile))
+                    .and_then(|evidence| evidence.tile(row.tile))
                     .filter(|evidence| evidence.wants_blocks()),
                 grid,
                 ref_mv_bank: &mut self.ref_mv_bank,
@@ -840,7 +832,6 @@ pub(super) enum LeafSlot {
     PendingIntrabc(PendingIntrabcBlock),
     Inter(deferred_recon::InterReconCommand),
     Intrabc(intrabc::IntrabcReconCommand),
-    Spent,
 }
 
 impl ReconRowEntry {
@@ -903,23 +894,18 @@ pub(super) struct ReconSuperblock {
 }
 
 impl ReconSuperblock {
-    fn new(origin: [usize; 2], entries: Range<usize>) -> Option<Self> {
+    fn new(
+        origin: [usize; 2],
+        entries: Range<usize>,
+        allow_extra_ibc_range: bool,
+        bru_inactive: bool,
+    ) -> Option<Self> {
         (!entries.is_empty()).then_some(Self {
             origin,
             entries,
-            allow_extra_ibc_range: false,
-            bru_inactive: false,
+            allow_extra_ibc_range,
+            bru_inactive,
         })
-    }
-
-    const fn with_allow_extra_ibc_range(mut self, allow: bool) -> Self {
-        self.allow_extra_ibc_range = allow;
-        self
-    }
-
-    const fn with_bru_inactive(mut self, bru_inactive: bool) -> Self {
-        self.bru_inactive = bru_inactive;
-        self
     }
 }
 
@@ -937,7 +923,6 @@ pub(crate) struct ReconRow {
     pub(super) temporal: Vec<TemporalMotionBlock>,
     pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
     pub(super) filter_records: TileFilterRecords,
-    pub(super) full_sb_row: bool,
     pub(super) intrabc_end: usize,
     failure: ReconRowFailure,
 }
@@ -1911,16 +1896,13 @@ pub(super) fn decode_tiles<T: ReconSample>(
             let mut reached_last = false;
             while !reached_last && parsed < unit_count {
                 reached_last = parser.fill_next_unit(tile, &parse, row, WalkSpan::Row)?;
-                #[cfg(feature = "block-evidence")]
-                let tile_index = tile.tile_num() as usize;
                 resolve.resolve_unit(
                     &mut parser.mv_grid,
                     &context,
                     &temporal_view,
+                    row.intrabc_end,
                     row,
                     tile_offset,
-                    #[cfg(feature = "block-evidence")]
-                    tile_index,
                 )?;
                 #[cfg(test)]
                 crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(

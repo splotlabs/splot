@@ -606,16 +606,13 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             if let Some(error) = row.failure.take_terminal() {
                 return Err(error);
             }
-            #[cfg(feature = "block-evidence")]
-            let tile_index = row.tile;
             state.resolve_unit(
                 grid,
                 &context,
                 &temporal_view,
+                row.superblocks.len(),
                 row,
                 tile.tile_offset,
-                #[cfg(feature = "block-evidence")]
-                tile_index,
             )?;
             resolve.pending_bounds.merge(row_gate.bounds_for_row(row));
             resolve.next += 1;
