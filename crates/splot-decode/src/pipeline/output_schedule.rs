@@ -16,10 +16,11 @@ use crate::{DecodeLimitName, DecodeOptions};
 
 use super::frame_tasks::GrainTask;
 use super::{DecodeSession, PipelineDecodedFrame};
+use crate::output::film_grain::DisplayStorage;
 use std::sync::Arc;
 
 type EmitFrame<'a> =
-    dyn FnMut(&PipelineFrame, PipelineDecodedFrame, &Arc<PlanePool>) -> Result<()> + 'a;
+    dyn FnMut(&PipelineFrame, PipelineDecodedFrame, &mut DisplayStorage) -> Result<()> + 'a;
 
 struct PendingOutput {
     index: usize,
@@ -47,7 +48,8 @@ pub(super) struct EmissionQueue<'a> {
     failed: bool,
     pending: std::collections::VecDeque<PendingOutput>,
     session: &'a DecodeSession,
-    pool: Arc<PlanePool>,
+    display: DisplayStorage,
+    grain_tasks: Vec<Arc<GrainTask>>,
     emit: &'a mut EmitFrame<'a>,
 }
 
@@ -77,7 +79,8 @@ impl<'a> EmissionQueue<'a> {
         Self {
             pending: std::collections::VecDeque::new(),
             session,
-            pool,
+            display: DisplayStorage { pool, spare: None },
+            grain_tasks: Vec::new(),
             progress,
             failed: false,
             emit,
@@ -128,7 +131,7 @@ impl<'a> EmissionQueue<'a> {
             } else {
                 frame.ready_frame()?
             };
-            (self.emit)(frame, samples, &self.pool)?;
+            (self.emit)(frame, samples, &mut self.display)?;
             self.pending.pop_front();
         }
         Ok(())
@@ -181,7 +184,8 @@ pub(super) fn charge_emitted_outputs(
                         rows,
                         frame,
                         grain,
-                        Arc::clone(&queue.pool),
+                        &mut queue.grain_tasks,
+                        &mut queue.display,
                     ))
                 }
                 (Some(grain), _) => {
@@ -190,9 +194,10 @@ pub(super) fn charge_emitted_outputs(
                     let samples = frame.ready_frame()?.apply_grain(
                         queue.session.backend().backend(),
                         Some(grain),
-                        &queue.pool,
+                        &queue.display.pool,
+                        queue.display.spare.take(),
                     )?;
-                    (queue.emit)(frame, samples, &queue.pool)?;
+                    (queue.emit)(frame, samples, &mut queue.display)?;
                     continue;
                 }
             };
@@ -698,7 +703,7 @@ mod tests {
         let frames = FrameStore::from(vec![Some(grain_frame())]);
         let session = parallel_session();
         let mut emitted = false;
-        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| {
+        let mut emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| {
             emitted = true;
             Ok(())
         };
@@ -719,7 +724,7 @@ mod tests {
             let frames = FrameStore::from(vec![Some(grain_frame())]);
             let session = parallel_session();
             let mut attempts = 0;
-            let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| {
+            let mut emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| {
                 attempts += 1;
                 if fail {
                     Err(missing_display_frame())
@@ -750,7 +755,8 @@ mod tests {
         frame.frame = PipelineFrameSlot::Eight(slot);
         let frames = FrameStore::from(vec![Some(frame)]);
         let session = parallel_session();
-        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| panic!("unsettled frame emitted");
+        let mut emit =
+            |_: &PipelineFrame, _, _: &mut DisplayStorage| panic!("unsettled frame emitted");
         let mut queue = EmissionQueue::new(
             &session,
             Arc::default(),
@@ -779,7 +785,7 @@ mod tests {
         scheduler.emitted_count = 2;
         let session = test_session();
         let mut widths = Vec::new();
-        let mut emit = |frame: &PipelineFrame, _, _: &Arc<PlanePool>| {
+        let mut emit = |frame: &PipelineFrame, _, _: &mut DisplayStorage| {
             widths.push(frame.frame.info().coded_luma_size().width());
             Ok(())
         };
@@ -893,7 +899,7 @@ mod tests {
             .unwrap();
         layers.get_mut(id).unwrap().scheduler.pending[0] = Some((0, 0));
         let session = test_session();
-        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| Ok(());
+        let mut emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| Ok(());
         let queue = EmissionQueue::new(
             &session,
             Arc::default(),
@@ -944,7 +950,7 @@ mod tests {
             1,
         );
         let session = test_session();
-        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| Ok(());
+        let mut emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| Ok(());
         let mut queue = EmissionQueue::new(
             &session,
             Arc::default(),

@@ -350,7 +350,7 @@ impl Picture {
         let samples = self
             .samples
             .as_ref()
-            .map(|s| s.apply_grain(self.backend, self.pending_grain.as_ref(), &self.pool))
+            .map(|s| s.apply_grain(self.backend, self.pending_grain.as_ref(), &self.pool, None))
             .transpose()?;
         Ok(Self {
             info: samples
@@ -586,12 +586,12 @@ fn run_driver_session(shared: &Shared, session: &DecodeSession) {
             session,
             crate::pipeline::OutputProgress::Independent,
             |_| Ok(()),
-            |frame, samples, pool| {
+            |frame, samples, display| {
                 shared.push_picture(Picture::new(
                     frame,
                     samples,
                     session.backend().backend(),
-                    pool,
+                    &display.pool,
                     options,
                 ));
                 Ok(())
