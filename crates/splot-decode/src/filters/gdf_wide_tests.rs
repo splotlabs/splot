@@ -201,43 +201,64 @@ fn sixteen_lanes_match_scalar_samples_for_all_tables_and_classes() {
     }
 }
 
-/// A flat window skips the taps; one sample that the farthest tap of the
-/// last lane reads, one above the rest, does not. Both match the scalar
-/// samples for every table and bit depth, with class gradient biases that
-/// cross error-table digits and with zero biases.
 #[test]
-fn flat_windows_match_scalar_samples() {
+fn flat_and_low_contrast_windows_match_scalar_samples() {
     let stride = 16 + GDF_READ_RADIUS * 2;
     let far = (ORIGIN.1 + 1 + TAP_REACH) * stride + ORIGIN.0 + 15;
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-        for (differ, spread) in [0, 1].into_iter().flat_map(|d| [(d, 1500), (d, 0)]) {
-            let mut samples = vec![bit_depth.max_sample() / 3; stride * (2 + GDF_READ_RADIUS * 2)];
-            samples[far] += differ;
-            for ref_dst_idx in 0..GDF_ALPHA.len() {
-                for qp_idx in 0..GDF_ALPHA[0].len() {
-                    let block = test_block(16, bit_depth, ref_dst_idx, qp_idx);
+        for ref_dst_idx in 0..GDF_ALPHA.len() {
+            for qp_idx in 0..GDF_ALPHA[0].len() {
+                for pix_scale in 1..=4 {
+                    let block = GdfBlock {
+                        pix_scale,
+                        ..test_block(16, bit_depth, ref_dst_idx, qp_idx)
+                    };
                     let params = GdfSymParams::new(&block);
-                    let classes: [GdfClass; 8] = core::array::from_fn(|index| {
-                        let bias = i32::try_from(index * spread).unwrap_or(0);
-                        GdfClass::new((index % 4) as u8, bias)
-                    });
-                    for kernel in KERNELS {
-                        let (actual, expected) = filter_both_ways::<16, 28>(
-                            &samples,
-                            stride,
-                            &block,
-                            &classes,
-                            |window, output| {
-                                crate::test_support::with_auto_backend!(backend => {
-                                    kernel.run(backend, window, output, &classes, &block, &params);
-                                });
-                            },
-                        );
-                        assert_eq!(
-                            actual, expected,
-                            "{bit_depth:?}, differ {differ}, spread {spread}, reference \
-                             {ref_dst_idx}, qp {qp_idx}"
-                        );
+                    let (bound, limit) = simd::zero_limits(&block);
+                    let boundary = bound.max(0) as u16;
+                    let spread = core::array::from_fn(|i| i as i32 * 1500);
+                    let edge = core::array::from_fn(|i| if i < 4 { limit } else { -limit });
+                    let beyond =
+                        core::array::from_fn(|i| if i < 4 { limit + 1 } else { -limit - 1 });
+                    for (range, gradient) in [
+                        (0, [0; 8]),
+                        (0, spread),
+                        (1, [0; 8]),
+                        (1, spread),
+                        (boundary, edge),
+                        (boundary, beyond),
+                        (boundary + 1, edge),
+                    ] {
+                        let base = bit_depth.max_sample() / 3;
+                        let mut samples = vec![base; stride * (2 + GDF_READ_RADIUS * 2)];
+                        if range > 1 {
+                            for (i, sample) in samples.iter_mut().enumerate() {
+                                *sample = base
+                                    + ((i * 73 + i / stride * 29) % (usize::from(range) + 1))
+                                        as u16;
+                            }
+                        }
+                        samples[far] = base + range;
+                        let classes: [GdfClass; 8] = core::array::from_fn(|index| {
+                            GdfClass::new((index % 4) as u8, gradient[index])
+                        });
+                        for kernel in KERNELS {
+                            let (actual, expected) = filter_both_ways::<16, 28>(
+                                &samples,
+                                stride,
+                                &block,
+                                &classes,
+                                |window, output| {
+                                    crate::test_support::with_auto_backend!(backend => {
+                                        kernel.run(backend, window, output, &classes, &block, &params);
+                                    });
+                                },
+                            );
+                            assert_eq!(
+                                actual, expected,
+                                "{bit_depth:?} range={range} gradient={gradient:?} scale={pix_scale} ref={ref_dst_idx} qp={qp_idx}"
+                            );
+                        }
                     }
                 }
             }

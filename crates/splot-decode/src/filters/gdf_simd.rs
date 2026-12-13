@@ -225,6 +225,124 @@ fn error_table(block: &GdfBlock) -> Option<&'static [i8]> {
     }
 }
 
+/// Bounds the absolute weighted sum per unit of sample range. For a center c above
+/// the minimum, a clipped pair lies in `[-2c, 2(range-c)]`. The worst endpoint
+/// gives twice the larger of the positive and negative weight totals. Direction
+/// only permutes the spatial taps.
+const fn pair_bound(weights: &[[i16; 4]]) -> i32 {
+    let (mut total, mut magnitude) = (0, 0);
+    let mut i = 0;
+    while i < weights.len() {
+        let w = weights[i][0] as i32;
+        total += w;
+        magnitude += w.abs();
+        i += 1;
+    }
+    magnitude + total.abs()
+}
+
+/// Smallest range whose weighted bound can reach this signed digit, or one
+/// past the range limit. Uses the same rounding as the filter.
+const fn first_range(digit: i32, bias: i32, step: i32, scale: i32) -> i32 {
+    let base = round2_signed_i32(bias * scale, 15);
+    assert!(base >= -scale && base < scale);
+    if digit == base {
+        return 0;
+    }
+    let direction = if digit < base { -1 } else { 1 };
+    let (mut low, mut high) = (0, LINEAR_RANGE as i32 + 1);
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        let value = round2_signed_i32((bias + direction * step * mid) * scale, 15);
+        if direction * value >= direction * digit {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high
+}
+
+/// Entry n is the first range where all three digits of any lookup with
+/// absolute error above n are reachable. Smaller thresholds include every
+/// larger error. At eight bits, errors up to seven can round to zero.
+#[derive(Clone, Copy)]
+struct ZeroLimits {
+    first_change: [i16; 8],
+    gradient_step: i32,
+}
+
+const ZERO_LIMITS: [[ZeroLimits; 6]; 6] = {
+    let mut tables = [[ZeroLimits {
+        first_change: [LINEAR_RANGE as i16 + 1; 8],
+        gradient_step: 0,
+    }; 6]; 6];
+    let mut i = 0;
+    while i < 36 {
+        let (r, q) = (i / 6, i % 6);
+        let scale = if r == GDF_INTRA_REF_DST { 8 } else { 5 };
+        let radix = (2 * scale) as usize;
+        let weights = &GDF_WEIGHT[r][q];
+
+        let table = &mut tables[r][q];
+        table.gradient_step = pair_bound(weights[2].split_at(GDF_COORDS.len()).1);
+        let limits = &mut table.first_change;
+        let mut ranges = [[0; 16]; 3];
+        let mut axis = 0;
+        while axis < 3 {
+            let (spatial, gradient) = weights[axis].split_at(GDF_COORDS.len());
+            let step = pair_bound(spatial) + pair_bound(gradient);
+            let mut j = 0;
+            while j < radix {
+                ranges[axis][j] = first_range(j as i32 - scale, GDF_BIAS[r][q][axis], step, scale);
+                j += 1;
+            }
+            axis += 1;
+        }
+        let mut pos = 0;
+        while pos < radix * radix * radix {
+            let error = if r == GDF_INTRA_REF_DST {
+                GDF_INTRA_ERROR_I8[q][pos]
+            } else {
+                GDF_INTER_ERROR_I8[r - 1][q][pos]
+            };
+            if error != 0 {
+                let a = ranges[0][pos / radix / radix];
+                let b = ranges[1][pos / radix % radix];
+                let c = ranges[2][pos % radix];
+                let ab = if a > b { a } else { b };
+                let needed = if ab > c { ab } else { c };
+                let at = if error.unsigned_abs() > 8 {
+                    7
+                } else {
+                    error.unsigned_abs() as usize - 1
+                };
+                if needed < limits[at] as i32 {
+                    limits[at] = needed as i16;
+                }
+            }
+            pos += 1;
+        }
+        let mut j = 7;
+        while j > 0 {
+            if limits[j - 1] > limits[j] {
+                limits[j - 1] = limits[j];
+            }
+            j -= 1;
+        }
+        i += 1;
+    }
+    tables
+};
+
+pub(super) fn zero_limits(block: &GdfBlock) -> (i32, i32) {
+    let (r, q) = (block.ref_dst_idx, block.qp_idx);
+    let max_error = ((1 << (11 - block.bit_depth.bits())) - 1) / block.pix_scale;
+    let table = &ZERO_LIMITS[r][q];
+    let bound = i32::from(table.first_change[max_error as usize]) - 1;
+    (bound, bound * table.gradient_step)
+}
+
 pub(super) struct GdfSymParams {
     group_bounds: [u16; 16],
     lane_alpha: [[u16; 8]; GDF_COORDS.len() / 2],
@@ -234,13 +352,20 @@ pub(super) struct GdfSymParams {
     scale: i16,
     #[cfg(target_arch = "x86_64")]
     slot: inlane::SlotParams,
-    keeps_flat: bool,
+    zero_range: i32,
+    zero_gradient: i32,
 }
 
 impl GdfSymParams {
     #[cfg(test)]
     pub(super) fn keeps_flat(&self) -> bool {
-        self.keeps_flat
+        self.zero_range >= 0
+    }
+
+    #[inline]
+    fn unchanged<S: Simd>(&self, range: u16, classes: i32x8<S>) -> bool {
+        i32::from(range) <= self.zero_range
+            && (classes >> 2).abs().simd_le(self.zero_gradient).all_true()
     }
 
     pub(super) fn new(block: &GdfBlock) -> Self {
@@ -252,13 +377,7 @@ impl GdfSymParams {
             5
         };
         let bias = GDF_BIAS[block.ref_dst_idx][block.qp_idx];
-        let flat_pos = bias.into_iter().fold(0, |pos, bias| {
-            let scale = i32::from(scale);
-            let digit = round2_signed_i32(bias * scale, 15).clamp(-scale, scale - 1);
-            pos * 2 * scale + digit + scale
-        });
-        let flat_error = i16::from(errors(block, &[flat_pos as u16; 16])[0]);
-        let rounding = 12 - u32::from(block.bit_depth.bits());
+        let (zero_range, zero_gradient) = zero_limits(block);
         let weight = |sum: usize, k: usize, class: usize| {
             let sum = if sum < 2 { sum ^ (class & 1) } else { sum };
             table[sum][k][class] * 2 * scale
@@ -293,7 +412,8 @@ impl GdfSymParams {
             scale,
             #[cfg(target_arch = "x86_64")]
             slot: inlane::SlotParams::new(block, scale),
-            keeps_flat: round2_signed_i32(i32::from(flat_error) * block.pix_scale, rounding) == 0,
+            zero_range,
+            zero_gradient,
         }
     }
 }
@@ -683,7 +803,7 @@ fn sym_rows_with<S: Simd, W: WindowRows, R: RowSink>(
     let range = window_range(simd, window, CLIP_RANGE, |low, high| {
         simd.reduce_max_u16x16(high) - simd.reduce_min_u16x16(low)
     });
-    if range == 0 && params.keeps_flat && (classes >> 2).simd_eq(i32x8::splat(simd, 0)).all_true() {
+    if params.unchanged(range, classes) {
         let mut sink = sink;
         sink.keep(simd);
         return;
