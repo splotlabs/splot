@@ -300,19 +300,19 @@ fn parse_inter_fixture<'a>(
     let frames = vec![Some(key_frame)];
 
     let inter_candidate = candidates.next().expect("fixture has an inter candidate");
-    let (record, inter_frame) = parsed
+    let inter_frame = parsed
         .frames
         .iter()
-        .enumerate()
-        .find(|(_, frame)| {
+        .find(|frame| {
             frame
                 .obus
                 .iter()
                 .any(|obu| obu.offset == inter_candidate.offset())
         })
         .expect("fixture carries the inter frame record");
-    let (prefix, inter_envelope) =
-        crate::pipeline::ivf_inter_envelope(&inter_frame.obus, record, inter_candidate)?;
+    let position = crate::pipeline::frame_position(&inter_frame.obus, inter_candidate)?;
+    let prefix = crate::pipeline::frame_prefix(&inter_frame.obus, position)?;
+    let inter_envelope = inter_frame.obus[position];
     let inter_state = reference.state::<u8>(&frames.into())?;
     let first_picture_in_tu = prefix
         .iter()

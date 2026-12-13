@@ -64,10 +64,10 @@ pub(crate) use runtime_support::{
     unsupported_with_spec,
 };
 #[cfg(test)]
-pub(crate) use stream_schedule::ivf_inter_envelope;
-#[cfg(test)]
 pub(crate) use stream_schedule::require_minimal_obu_order;
 use stream_schedule::*;
+#[cfg(test)]
+pub(crate) use stream_schedule::{frame_position, frame_prefix};
 use xlayer_state::XLayerTable;
 #[cfg(test)]
 use xlayer_state::{InBandLongTermFrame, InBandLongTermPrelude};
@@ -1054,7 +1054,6 @@ fn decode_frames_in_order(
         );
         decode_unit(
             &input,
-            record,
             &obus,
             first,
             rest,
@@ -1106,7 +1105,6 @@ fn decode_frames_in_order(
 #[expect(clippy::too_many_arguments)]
 fn decode_unit<'a>(
     input: &SourceUnit,
-    record: usize,
     all_obus: &[ObuEnvelope<'a>],
     first: DecodePlannedObu,
     mut rest: impl Iterator<Item = Result<ObuEnvelope<'a>>>,
@@ -1172,71 +1170,70 @@ fn decode_unit<'a>(
         let obus = selected_obus(scan.layer_filter(), all_obus, &mut selected);
         let next_candidate = &next_candidate;
         let candidate_xlayer = next_candidate.header().extended_layer_id;
-        if xlayers.is_discarding_leading_frames(candidate_xlayer)
-            && next_candidate.obu_type().is_leading_frame()
-        {
-            let (prefix_obus, _) = ivf_inter_envelope(obus, record, next_candidate)?;
+        let kind = next_candidate.obu_type();
+        let position = frame_position(obus, next_candidate)?;
+        let envelope = obus[position];
+        let prefix = frame_prefix(obus, position)?;
+        let ivf_frame_index = input.ivf_frame.map(IvfFrameContext::frame_index);
+        if !matches!(kind, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
+            let discard =
+                kind.is_leading_frame() && xlayers.is_discarding_leading_frames(candidate_xlayer);
             observe_global_and_cmvs(
                 xlayers,
-                prefix_obus,
+                prefix,
                 all_obus,
                 checked_rap,
                 options,
                 frames,
                 emission_queue,
             )?;
-            xlayers.note_celu_order(candidate_xlayer, next_candidate.offset())?;
-            xlayers.observe_other_non_global_prefix(prefix_obus, candidate_xlayer)?;
-            if let Some(layer) = xlayers.get_mut(candidate_xlayer) {
-                layer.begin_discarded_leading_frame();
-            }
-            if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
+            if !discard && output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                 break;
             }
-            continue;
+            xlayers.note_celu_order(candidate_xlayer, envelope.offset)?;
+            xlayers.observe_other_non_global_prefix(prefix, candidate_xlayer)?;
+            if discard {
+                if let Some(layer) = xlayers.get_mut(candidate_xlayer) {
+                    layer.begin_discarded_leading_frame();
+                }
+                if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
+                    break;
+                }
+                continue;
+            }
+            if kind != ObuType::RasFrame && !xlayers.contains(candidate_xlayer) {
+                let (rap, _) =
+                    checked_rap.map_or_else(|| validate_tu_multistream_order(all_obus), Ok)?;
+                if xlayers.should_skip_pre_rap_frame(candidate_xlayer, rap) {
+                    xlayers.note_pre_rap_local_lcr(prefix, candidate_xlayer);
+                    continue;
+                }
+                return Err(unsupported_at(
+                    "missing_random_access_frame",
+                    envelope.offset,
+                    "decode runtime requires a closed-loop key, open-loop key, or RAS random-access frame",
+                ));
+            }
         }
+        let emit_allowed = || {
+            scan.layer_filter().is_layer_output_for(
+                candidate_xlayer,
+                envelope.header.embedded_layer_id,
+                envelope.header.temporal_layer_id,
+            )
+        };
         let unit_base = unit.view().base();
         let location = |offset: ByteOffset| ObuLocation {
             user_data: props.user_data,
             offset: ByteOffset::new(offset.get() - unit_base),
         };
         let display = location(next_candidate.offset());
-        match next_candidate.obu_type() {
+        match kind {
             ObuType::LeadingSef | ObuType::RegularSef => {
-                let (sef_prefix_obus, sef_envelope) =
-                    ivf_inter_envelope(obus, record, next_candidate)?;
-                let ivf_frame_index = next_candidate.ivf_frame().map(IvfFrameContext::frame_index);
-                observe_global_and_cmvs(
-                    xlayers,
-                    sef_prefix_obus,
-                    all_obus,
-                    checked_rap,
-                    options,
-                    frames,
-                    emission_queue,
-                )?;
-                if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                    break;
-                }
-                xlayers.note_celu_order(candidate_xlayer, sef_envelope.offset)?;
-                xlayers.observe_other_non_global_prefix(sef_prefix_obus, candidate_xlayer)?;
-                if !xlayers.contains(candidate_xlayer) {
-                    let (tu_has_rap, _) =
-                        checked_rap.map_or_else(|| validate_tu_multistream_order(all_obus), Ok)?;
-                    if xlayers.should_skip_pre_rap_frame(candidate_xlayer, tu_has_rap) {
-                        xlayers.note_pre_rap_local_lcr(sef_prefix_obus, candidate_xlayer);
-                        continue;
-                    }
-                }
-                let Some(layer) = xlayers.get_mut(candidate_xlayer) else {
-                    return Err(unsupported_at(
-                        "missing_random_access_frame",
-                        sef_envelope.offset,
-                        "decode runtime requires a closed-loop key, open-loop key, or RAS random-access frame",
-                    ));
-                };
+                let sef_envelope = envelope;
+                let layer = xlayers.active_mut(candidate_xlayer, envelope.offset)?;
                 XLayerTable::apply_non_global_prefix(
-                    sef_prefix_obus,
+                    prefix,
                     candidate_xlayer,
                     &layer.sequence,
                     &mut layer.output_effect_state,
@@ -1332,10 +1329,8 @@ fn decode_unit<'a>(
                         sef_envelope.offset,
                     )?
                 };
-                xlayers.observe_suffix_for_xlayer(
-                    suffix_after_candidate(obus, next_candidate)?,
-                    candidate_xlayer,
-                )?;
+                xlayers
+                    .observe_suffix_for_xlayer(frame_suffix(obus, position), candidate_xlayer)?;
                 let (sef_frame, ordering) = {
                     let layer = xlayers.active_mut(candidate_xlayer, sef_envelope.offset)?;
                     if derive_order_hint {
@@ -1411,9 +1406,6 @@ fn decode_unit<'a>(
                 let (newly, total_emitted) = xlayers.newly_and_total(candidate_xlayer);
                 charge_emitted_outputs(options, frames, total_emitted, emission_queue, newly)?;
                 reclaim_unowned_frames(frames, xlayers, emission_queue, ring)?;
-                if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                    break;
-                }
             }
             ObuType::LeadingTileGroup
             | ObuType::RegularTileGroup
@@ -1422,44 +1414,12 @@ fn decode_unit<'a>(
             | ObuType::LeadingTip
             | ObuType::RegularTip
             | ObuType::BridgeFrame => {
-                let (inter_prefix_obus, inter_envelope) =
-                    ivf_inter_envelope(obus, record, next_candidate)?;
-                let inter_emit_allowed = scan.layer_filter().is_layer_output_for(
-                    inter_envelope.header.extended_layer_id,
-                    inter_envelope.header.embedded_layer_id,
-                    inter_envelope.header.temporal_layer_id,
-                );
-                let ivf_frame_index = next_candidate.ivf_frame().map(IvfFrameContext::frame_index);
-                observe_global_and_cmvs(
-                    xlayers,
-                    inter_prefix_obus,
-                    all_obus,
-                    checked_rap,
-                    options,
-                    frames,
-                    emission_queue,
-                )?;
-                if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                    break;
-                }
-                xlayers.note_celu_order(candidate_xlayer, inter_envelope.offset)?;
-                xlayers.observe_other_non_global_prefix(inter_prefix_obus, candidate_xlayer)?;
-                let initializing_layer = !xlayers.contains(candidate_xlayer);
+                let inter_envelope = envelope;
+                let inter_emit_allowed = emit_allowed();
+                let initializing_layer =
+                    kind == ObuType::RasFrame && !xlayers.contains(candidate_xlayer);
                 if initializing_layer {
-                    if next_candidate.obu_type() != ObuType::RasFrame {
-                        let (tu_has_rap, _) = checked_rap
-                            .map_or_else(|| validate_tu_multistream_order(all_obus), Ok)?;
-                        if xlayers.should_skip_pre_rap_frame(candidate_xlayer, tu_has_rap) {
-                            xlayers.note_pre_rap_local_lcr(inter_prefix_obus, candidate_xlayer);
-                            continue;
-                        }
-                        return Err(unsupported_at(
-                            "missing_random_access_frame",
-                            inter_envelope.offset,
-                            "decode runtime requires a closed-loop key, open-loop key, or RAS random-access frame",
-                        ));
-                    }
-                    let sequence_envelope = inter_prefix_obus
+                    let sequence_envelope = prefix
                         .iter()
                         .rev()
                         .find(|obu| {
@@ -1491,7 +1451,7 @@ fn decode_unit<'a>(
                     );
                     xlayers.init_layer(
                         candidate_xlayer,
-                        inter_prefix_obus,
+                        prefix,
                         sequence,
                         sequence_envelope.offset,
                         location(sequence_envelope.offset),
@@ -1503,7 +1463,7 @@ fn decode_unit<'a>(
                 let layer = xlayers.active_mut(candidate_xlayer, inter_envelope.offset)?;
                 if !initializing_layer {
                     XLayerTable::apply_non_global_prefix(
-                        inter_prefix_obus,
+                        prefix,
                         candidate_xlayer,
                         &layer.sequence,
                         &mut layer.output_effect_state,
@@ -1784,10 +1744,8 @@ fn decode_unit<'a>(
                             .is_some_and(|inter| inter.enable_tip_explicit_qp);
                     (grain, layer.sequence_location, tip_quantizer_derived)
                 };
-                xlayers.observe_suffix_for_xlayer(
-                    suffix_after_candidate(obus, next_candidate)?,
-                    candidate_xlayer,
-                )?;
+                xlayers
+                    .observe_suffix_for_xlayer(frame_suffix(obus, position), candidate_xlayer)?;
                 let inter_output_effects = xlayers.finish_frame(
                     inter_envelope,
                     initializing_layer,
@@ -1830,25 +1788,20 @@ fn decode_unit<'a>(
                     emission_queue,
                     session,
                 )?;
-                if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                    break;
-                }
             }
             ObuType::ClosedLoopKey | ObuType::OpenLoopKey => {
                 let starts_new_sequence = next_candidate.obu_type() == ObuType::ClosedLoopKey;
-                let (key_sequence_envelope, key_prefix_obus, key_envelope) = if starts_new_sequence
-                {
-                    ivf_key_frame_unit(obus, next_candidate, |id| {
+                let key_envelope = envelope;
+                let key_sequence_envelope = if starts_new_sequence {
+                    key_sequence_envelope(obus, position, |id| {
                         xlayers.available_mfh_sequence(candidate_xlayer, id)
                     })?
                 } else {
-                    let (prefix, frame) = ivf_inter_envelope(obus, record, next_candidate)?;
-                    let sequence_envelope = prefix
+                    prefix
                         .iter()
                         .rev()
                         .find(|obu| obu.header.obu_type == ObuType::SequenceHeader)
-                        .copied();
-                    (sequence_envelope, prefix, frame)
+                        .copied()
                 };
                 let (key_sequence, key_sequence_offset, sequence_location) = if let Some(envelope) =
                     key_sequence_envelope
@@ -1892,7 +1845,7 @@ fn decode_unit<'a>(
                 }
                 observe_global_and_cmvs(
                     xlayers,
-                    key_prefix_obus,
+                    prefix,
                     all_obus,
                     checked_rap,
                     options,
@@ -1903,12 +1856,12 @@ fn decode_unit<'a>(
                     break;
                 }
                 xlayers.note_celu_order(candidate_xlayer, key_envelope.offset)?;
-                xlayers.observe_other_non_global_prefix(key_prefix_obus, candidate_xlayer)?;
+                xlayers.observe_other_non_global_prefix(prefix, candidate_xlayer)?;
                 let initializing_layer = !xlayers.contains(candidate_xlayer);
                 if initializing_layer {
                     xlayers.init_layer(
                         candidate_xlayer,
-                        key_prefix_obus,
+                        prefix,
                         key_sequence.clone(),
                         key_sequence_offset,
                         sequence_location,
@@ -1920,7 +1873,7 @@ fn decode_unit<'a>(
                     {
                         let layer = xlayers.active_mut(candidate_xlayer, key_envelope.offset)?;
                         XLayerTable::apply_non_global_prefix(
-                            key_prefix_obus,
+                            prefix,
                             candidate_xlayer,
                             &key_sequence,
                             &mut layer.output_effect_state,
@@ -2005,7 +1958,7 @@ fn decode_unit<'a>(
                         &key_core,
                         &key_sequence,
                         first_picture_in_tu,
-                        next_candidate.ivf_frame().map(IvfFrameContext::frame_index),
+                        ivf_frame_index,
                     )?;
                     let key_display_grain = layer.film_grain_slots.active_for_core(
                         key_envelope,
@@ -2064,10 +2017,8 @@ fn decode_unit<'a>(
                     layer.sequence_location = sequence_location;
                     layer.shared_sequence = None;
                 }
-                xlayers.observe_suffix_for_xlayer(
-                    suffix_after_candidate(obus, next_candidate)?,
-                    candidate_xlayer,
-                )?;
+                xlayers
+                    .observe_suffix_for_xlayer(frame_suffix(obus, position), candidate_xlayer)?;
                 let key_output_effects = xlayers.finish_frame(
                     key_envelope,
                     true,
@@ -2117,11 +2068,6 @@ fn decode_unit<'a>(
                         }),
                     )?
                 };
-                let key_emit_allowed = scan.layer_filter().is_layer_output_for(
-                    key_envelope.header.extended_layer_id,
-                    key_envelope.header.embedded_layer_id,
-                    key_envelope.header.temporal_layer_id,
-                );
                 commit_coded_frame(
                     key_frame,
                     frame_index,
@@ -2130,7 +2076,7 @@ fn decode_unit<'a>(
                     next_candidate,
                     unit,
                     first_picture_in_tu,
-                    key_emit_allowed,
+                    emit_allowed(),
                     true,
                     false,
                     false,
@@ -2142,9 +2088,6 @@ fn decode_unit<'a>(
                     emission_queue,
                     session,
                 )?;
-                if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                    break;
-                }
             }
             _ => {
                 return Err(unsupported(
@@ -2153,6 +2096,9 @@ fn decode_unit<'a>(
                     "internal invariant violation: non-frame-candidate obu reached the frame decode loop",
                 ));
             }
+        }
+        if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
+            break;
         }
     }
     Ok(())
