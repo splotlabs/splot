@@ -495,6 +495,7 @@ fn resolved_record_publication_keeps_the_unit_capacity() {
     let storage = records.tx_skip_records.as_ptr();
     for cycle in 0..1200 {
         assert!(progress.reset(&buffers));
+        assert_eq!(progress.publication.get_mut().next_batch, 0);
         records.tx_skip_records.push(
             crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord {
                 row: cycle,
@@ -511,8 +512,12 @@ fn resolved_record_publication_keeps_the_unit_capacity() {
             ..Default::default()
         };
         let mut row = row;
-        progress
-            .publish_records(&mut row, ChromaFormatIdc::Yuv420)
+        row.filter_records
+            .publish_into(
+                &mut progress.publication.lock().records,
+                &row.residual_blocks,
+                ChromaFormatIdc::Yuv420,
+            )
             .expect("publish records");
         records = core::mem::take(&mut row.filter_records);
         progress.publish_row(row).expect("unit slot");
@@ -521,7 +526,9 @@ fn resolved_record_publication_keeps_the_unit_capacity() {
         assert!(records.deblock_blocks.capacity() >= 32);
         assert!(records.chroma_deblock_blocks.capacity() >= 32);
         let _delayed_row = progress.take_row(0).expect("published row");
-        let frame = progress.records.lock();
+        let publication = progress.publication.get_mut();
+        publication.next_batch = 1;
+        let frame = &publication.records;
         assert_eq!(frame.tx_skip_records.len(), 1);
         assert_eq!(frame.tx_skip_records[0].row, cycle);
     }

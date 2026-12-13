@@ -424,7 +424,7 @@ pub(in crate::prediction::inter) fn prepare_scheduled_recon<T: ReconSample>(
     let plane_sizes = progress.plane_storage_sizes();
     let filter_count = crate::filters::gdf::stripe_ranges(&core, filter_sink_setup.luma_height)
         .try_fold(0, |count, range| range.map(|_| count + 1))?;
-    let tile = tile::prepare_scheduled_tile(
+    let mut tile = tile::prepare_scheduled_tile(
         reusable,
         workers,
         params.clone(),

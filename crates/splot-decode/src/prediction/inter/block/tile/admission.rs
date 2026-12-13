@@ -131,7 +131,6 @@ pub(crate) struct ScheduledFrameProgress<T: ReconSample> {
 
 struct TileRecon<T: ReconSample> {
     batches: Vec<ReconBatch<T>>,
-    next_batch: Mutex<usize>,
     unit_count: usize,
     units_per_row: usize,
     batch_count: usize,
@@ -642,7 +641,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
     }
 
     pub(in crate::prediction::inter::block) fn arm_deblock(
-        &self,
+        &mut self,
         storage: crate::filters::deblock::OwnedDeblockRecords,
         quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
         lossless_cells: Option<[Vec<bool>; 2]>,
@@ -677,9 +676,8 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                         crate::filters::wienerns_lr::recon::deblock_prepare_error(&error)
                     })?;
             }
-            self.parse_progress.take_deblock_records(deblock);
         }
-        self.frontier.lock().deblock = deblock;
+        self.frontier.get_mut().deblock = deblock;
         Ok(())
     }
 
@@ -710,21 +708,22 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
     }
 
     fn materialize_rows(&self) {
-        let mut next = self.recon.next_batch.lock();
-        if *next == self.recon.batch_count {
+        let mut publication = self.parse_progress.publication.lock();
+        if publication.next_batch == self.recon.batch_count {
             return;
         }
-        'batches: while let Some(batch) = self.recon.batches().get(*next) {
+        'batches: while let Some(batch) = self.recon.batches().get(publication.next_batch) {
             let range = &batch.range;
             let mut rows = batch.rows.lock();
             while rows.len() < range.len() {
                 let Some(mut row) = self.parse_progress.take_row(range.start + rows.len()) else {
                     break 'batches;
                 };
-                if let Err(error) = self
-                    .parse_progress
-                    .publish_records(&mut row, self.recon.sequence.general.chroma_format_idc)
-                {
+                if let Err(error) = row.filter_records.publish_into(
+                    &mut publication.records,
+                    &row.residual_blocks,
+                    self.recon.sequence.general.chroma_format_idc,
+                ) {
                     row.failure.record_terminal(error);
                 }
                 rows.push(ScheduledRow {
@@ -733,9 +732,11 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                     surface_written: false,
                 });
             }
-            *next += 1;
+            publication.next_batch += 1;
+            drop(rows);
+            parking_lot::MutexGuard::bump(&mut publication);
         }
-        drop(next);
+        drop(publication);
         if let Some(mut frontier) = self.frontier.try_lock()
             && let Some(deblock) = frontier.deblock.as_mut()
         {
@@ -1230,7 +1231,6 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
     let tile = ScheduledTileRecon {
         recon: TileRecon {
             batch_count,
-            next_batch: Mutex::new(0),
             unit_count,
             units_per_row,
             batches,

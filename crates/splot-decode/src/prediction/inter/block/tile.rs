@@ -1362,13 +1362,19 @@ struct ParsedRows {
 }
 
 #[derive(Default)]
+struct FilterPublication {
+    next_batch: usize,
+    records: crate::filters::wienerns_lr::FrameFilterRecords,
+}
+
+#[derive(Default)]
 pub(crate) struct ParseProgress {
     pub(in crate::prediction::inter) jobs: Mutex<Vec<Option<super::frame_parse::TileJobSlot>>>,
     buffers: Option<Arc<DecodeBuffers>>,
     finished: splot_parallel::WatermarkCell,
     rows: Mutex<ParsedRows>,
     geometry: Mutex<GeometryState>,
-    records: Mutex<crate::filters::wienerns_lr::FrameFilterRecords>,
+    publication: Mutex<FilterPublication>,
 }
 
 #[derive(Default)]
@@ -1402,7 +1408,9 @@ impl ParseProgress {
             GeometryState::Unpublished => GeometryState::Unpublished,
         };
         self.finished.reset();
-        self.records.get_mut().clear();
+        let publication = self.publication.get_mut();
+        publication.next_batch = 0;
+        publication.records.clear();
         self.buffers = Some(Arc::clone(buffers));
         true
     }
@@ -1425,31 +1433,19 @@ impl ParseProgress {
         Ok(())
     }
 
-    pub(super) fn publish_records(
-        &self,
-        row: &mut ReconRow,
-        chroma_format: ChromaFormatIdc,
-    ) -> Result<()> {
-        row.filter_records.publish_into(
-            &mut self.records.lock(),
-            &row.residual_blocks,
-            chroma_format,
-        )
-    }
-
     pub(super) fn take_row(&self, index: usize) -> Option<ReconRow> {
         self.rows.lock().slots.get_mut(index).and_then(Option::take)
     }
 
     pub(super) fn take_deblock_records(&self, deblock: &mut crate::filters::deblock::FrameDeblock) {
-        deblock.append_records(&mut self.records.lock());
+        deblock.append_records(&mut self.publication.lock().records);
     }
 
     pub(super) fn finish_records(
         &self,
         target: &mut crate::filters::wienerns_lr::FrameFilterRecords,
     ) {
-        let mut records = self.records.lock();
+        let records = &mut self.publication.lock().records;
         debug_assert!(target.tx_skip_records.is_empty());
         debug_assert!(target.deblock_blocks.is_empty() && target.chroma_deblock_blocks.is_empty());
         core::mem::swap(&mut target.tx_skip_records, &mut records.tx_skip_records);
