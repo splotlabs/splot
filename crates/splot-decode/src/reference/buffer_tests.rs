@@ -474,6 +474,32 @@ fn a_held_snapshot_keeps_its_frame_filter_taps_across_a_refresh() {
     let cleared = buf.state::<u8>(&frames).unwrap();
     assert!(taps(&cleared, 1)[0].is_empty());
     assert_eq!(taps(&reused, 1)[0][0], coeffs(7));
+
+    let spare = reused
+        .header_state
+        .lr_frame_filter_taps
+        .as_ref()
+        .unwrap()
+        .as_ptr();
+    drop(reused);
+    buf.restart(RuntimeReferenceBuffer::new(8).unwrap());
+    assert!(buf.header.lr_frame_filter_taps.is_none());
+    update.refresh_frame_flags = 1;
+    update.lr_banks[0] = Some(&banks[0]);
+    buf.update(0, &update, false);
+    let restarted = buf.header.lr_frame_filter_taps.as_ref().unwrap();
+    assert_eq!(restarted.as_ptr(), spare);
+    assert_eq!(restarted[0][0][0], coeffs(5));
+    assert_eq!(restarted[1], NO_LR_FRAME_FILTER_TAPS);
+    assert_eq!(taps(&fresh, 1)[0][0], coeffs(9));
+    assert!(taps(&cleared, 1)[0].is_empty());
+
+    buf.restart(RuntimeReferenceBuffer::new(8).unwrap());
+    update.refresh_frame_flags = 2;
+    buf.update(1, &update, false);
+    let active = buf.header.lr_frame_filter_taps.as_ref().unwrap();
+    assert_eq!(active.as_ptr(), spare);
+    assert_eq!(active[0], NO_LR_FRAME_FILTER_TAPS);
 }
 
 const CCSO_FIXTURE: &[u8] = include_bytes!(

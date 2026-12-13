@@ -332,9 +332,8 @@ impl<T: ReconSample> ScheduledTileWorkspace<T> {
 
     pub(crate) fn install_reference(
         &mut self,
-        mut reference: InterReferenceState<T>,
+        reference: InterReferenceState<T>,
     ) -> Result<Arc<InterReferenceState<T>>> {
-        reference.header_state.saved_gm = None;
         let slot = match &mut self.reference {
             Some(output) => {
                 *Arc::get_mut(output).ok_or_else(invalid_inter_tile_scheduling_state)? = reference;

@@ -1343,7 +1343,6 @@ impl ReferenceMetadata {
 
     fn retire_handles(&mut self) {
         self.ref_frame_info = Default::default();
-        self.header_state.lr_frame_filter_taps = None;
         self.ref_frame_cdfs = RefSlots::default();
         self.ref_ccso_headers = RefSlots::default();
         self.ref_ccso_unit_grids = RefSlots::default();

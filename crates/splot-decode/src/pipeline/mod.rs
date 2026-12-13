@@ -1568,6 +1568,8 @@ fn decode_unit<'a>(
                         },
                         ivf_frame_index,
                     )?;
+                    inter_state.header_state.saved_gm = None;
+                    inter_state.header_state.lr_frame_filter_taps = None;
                     if initializing_layer {
                         layer.in_band_long_term_prelude.validate_required(
                             &inter_core,
