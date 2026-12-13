@@ -11,6 +11,7 @@ use super::super::compound::{
 use super::super::find_mv_stack::TemporalMotionBlock;
 use super::super::mv_scaling::PlaneScaling;
 use super::super::read_mv::apply_inter_mvd_sign_pair;
+use super::temporal::MotionTarget;
 use super::temporal::temporal_ref_order_hint;
 use super::warp::mvd_sign_derivation_block_scope_allowed;
 use super::*;
@@ -841,6 +842,26 @@ pub fn append_compound_temporal_motion(
     mi_cols: usize,
     current_order_hint: u32,
 ) -> Result<()> {
+    write_compound_motion(
+        backend,
+        &mut MotionTarget::Buffered(records),
+        (reference, ref_frame_idx),
+        placed,
+        motion,
+        (mi_rows, mi_cols),
+        current_order_hint,
+    )
+}
+
+pub(super) fn write_compound_motion(
+    backend: splot_core::simd::SimdBackend,
+    target: &mut MotionTarget<'_>,
+    (reference, ref_frame_idx): (&ReferenceMetadata, &[u32]),
+    placed: &PlacedInterBlock,
+    motion: Option<&mc::RefinedUnits>,
+    (mi_rows, mi_cols): (usize, usize),
+    current_order_hint: u32,
+) -> Result<()> {
     let block = &placed.block;
     let Some(ref_frame1) = block.ref_frame1 else {
         return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into());
@@ -856,7 +877,6 @@ pub fn append_compound_temporal_motion(
     };
     let hint0 = temporal_ref_order_hint(reference, ref_frame_idx, block.ref_frame0);
     let hint1 = temporal_ref_order_hint(reference, ref_frame_idx, ref_frame1);
-    let first = records.len();
     for y in (0..placed.luma_h()).step_by(step_h) {
         for x in (0..placed.luma_w()).step_by(step_w) {
             let mvs = if let Some(motion) = motion {
@@ -903,7 +923,12 @@ pub fn append_compound_temporal_motion(
                 mvs,
                 [None, None],
             );
-            TemporalMotionBlock::push_merged(records, first, record);
+            match target {
+                MotionTarget::Buffered(records) => {
+                    TemporalMotionBlock::push_merged(records, x != 0, record);
+                }
+                MotionTarget::Direct(field) => field.record_block(record),
+            }
         }
     }
     Ok(())

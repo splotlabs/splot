@@ -19,13 +19,14 @@ use super::super::{
 use super::super::{
     SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, block_reference_slot,
 };
-use super::compound_path::{FrameRefFacts, append_compound_temporal_motion};
+use super::compound_path::{FrameRefFacts, write_compound_motion};
 #[cfg(feature = "block-evidence")]
 use super::resolve::WarpModelSource;
 use super::resolve::{
     InterBlockSyntax, InterMotionSyntax, MvResolutionState, SingleMotionSyntax,
     predict_by_translation_under_integer_mv, resolve_inter_block,
 };
+use super::temporal::MotionTarget;
 use super::tip::{self, TipReconstructScratch};
 use crate::Result;
 use crate::bitstream::tile_payload::{FrameQmSegmentScope, TileBlockDecodedState};
@@ -501,26 +502,6 @@ impl InterReconCommand {
             _ => None,
         }
     }
-
-    fn compound_records<T: ReconSample>(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        temporal_records: &mut Vec<TemporalMotionBlock>,
-        shared: &ReconShared<'_, T>,
-        motion: Option<&mc::RefinedUnits>,
-    ) -> Result<()> {
-        append_compound_temporal_motion(
-            backend,
-            temporal_records,
-            shared.reference,
-            shared.ref_frame_idx,
-            &self.placed,
-            motion,
-            shared.mi_rows,
-            shared.mi_cols,
-            shared.current_order_hint,
-        )
-    }
 }
 
 impl<T: ReconSample> InterReconScratch<T> {
@@ -547,7 +528,7 @@ impl<T: ReconSample> InterReconScratch<T> {
         command: &InterReconCommand,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         block_decoded: Option<&TileBlockDecodedState>,
-        records: Option<&mut Vec<TemporalMotionBlock>>,
+        records: Option<&mut MotionTarget<'_>>,
         shared: &ReconShared<'_, T>,
     ) -> Result<()> {
         if command.is_tip() {
@@ -565,6 +546,17 @@ impl<T: ReconSample> InterReconScratch<T> {
                 shared.tile_offset,
             );
         }
+        let compound = |target: &mut MotionTarget<'_>, units: Option<&mc::RefinedUnits>| {
+            write_compound_motion(
+                backend,
+                target,
+                (shared.reference, shared.ref_frame_idx),
+                &command.placed,
+                units,
+                (shared.mi_rows, shared.mi_cols),
+                shared.current_order_hint,
+            )
+        };
         if let Some(flags) = command.refined() {
             return super::prediction::predict_refined_inter_block(
                 backend,
@@ -578,16 +570,12 @@ impl<T: ReconSample> InterReconScratch<T> {
                 ),
                 block_decoded.is_some(),
                 shared.tile_offset,
-                |units| {
-                    records.map_or(Ok(()), |records| {
-                        command.compound_records(backend, records, shared, Some(units))
-                    })
-                },
+                |units| records.map_or(Ok(()), |records| compound(records, Some(units))),
             );
         }
         if let Some(records) = records {
             if let InterReconKind::Compound { .. } = command.kind {
-                command.compound_records(backend, records, shared, None)?;
+                compound(records, None)?;
             } else {
                 records.push(command.single_temporal_record(shared));
             }
@@ -629,7 +617,7 @@ impl<T: ReconSample> InterReconScratch<T> {
         command: &InterReconCommand,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         block_decoded: &TileBlockDecodedState,
-        records: Option<&mut Vec<TemporalMotionBlock>>,
+        records: Option<&mut MotionTarget<'_>>,
         residual_blocks: &[InterResidualBlock],
         residual_coeffs: &[i32],
         shared: &ReconShared<'_, T>,

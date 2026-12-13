@@ -823,17 +823,17 @@ fn merged_neighbour_records_write_the_same_field() {
     ];
     let mut merged = Vec::new();
     for block in blocks {
-        TemporalMotionBlock::push_merged(&mut merged, 0, block);
+        TemporalMotionBlock::push_merged(&mut merged, true, block);
     }
     assert_eq!(merged.len(), 2);
     let mut kept = vec![record(0, 2, [mv, MotionVector::ZERO])];
-    TemporalMotionBlock::push_merged(&mut kept, 1, record(2, 2, [mv, MotionVector::ZERO]));
-    TemporalMotionBlock::push_merged(&mut kept, 0, record(4, 1, [mv, MotionVector::ZERO]));
-    TemporalMotionBlock::push_merged(&mut kept, 0, record(5, 2, [mv, MotionVector::ZERO]));
+    TemporalMotionBlock::push_merged(&mut kept, false, record(2, 2, [mv, MotionVector::ZERO]));
+    TemporalMotionBlock::push_merged(&mut kept, true, record(4, 1, [mv, MotionVector::ZERO]));
+    TemporalMotionBlock::push_merged(&mut kept, true, record(5, 2, [mv, MotionVector::ZERO]));
     assert_eq!(
         kept.len(),
         3,
-        "records before `first` and after an odd width stay apart"
+        "records across a leaf boundary or after an odd width stay apart"
     );
 
     let field = |records: &[TemporalMotionBlock]| {

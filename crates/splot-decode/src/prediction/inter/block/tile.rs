@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use splot_recon::{CurrentFrameSurface, PlaneId, ReconError};
 
+use super::temporal::MotionTarget;
 use super::*;
 
 mod admission;
@@ -1220,7 +1221,7 @@ fn precompute_recon_row<T: ReconSample>(
                     command,
                     surface,
                     block_decoded,
-                    Some(&mut row.temporal),
+                    Some(&mut MotionTarget::Buffered(&mut row.temporal)),
                     &row.residual_blocks,
                     &row.residual_coeffs,
                     &shared,
@@ -1232,7 +1233,7 @@ fn precompute_recon_row<T: ReconSample>(
                     command,
                     surface,
                     None,
-                    Some(&mut row.temporal),
+                    Some(&mut MotionTarget::Buffered(&mut row.temporal)),
                     &shared,
                 )
             };
@@ -1909,19 +1910,17 @@ pub(super) fn decode_tiles<T: ReconSample>(
                     &row.residual_blocks,
                     context.sequence.general.chroma_format_idc,
                 )?;
-                pixel_commit::replay_recon_row::<T, true>(
+                pixel_commit::replay_recon_row(
                     backend,
                     row,
                     &mut parsed,
                     &mut decoded_any,
-                    true,
+                    pixel_commit::Commit::Serial(&mut motion_field),
                     scratch,
                     Some(&mut workspace),
                     &mut block_decoded,
                     &shared,
                 )?;
-                motion_field.record_blocks(&row.temporal);
-                row.temporal.clear();
             }
             if !reached_last {
                 return Err(invalid_inter_tile_scheduling_state());

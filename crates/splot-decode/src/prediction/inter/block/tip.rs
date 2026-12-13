@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::temporal::MotionTarget;
 use super::*;
 use crate::DecodeHeaderStateError;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -653,7 +654,7 @@ pub fn predict_block_u16(
         backend,
         scratch,
         sink,
-        records,
+        records.map(MotionTarget::Buffered).as_mut(),
         predict,
         placed,
         frame,
@@ -668,7 +669,7 @@ pub(super) fn predict_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     scratch: &mut TipReconstructScratch,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
-    mut records: Option<&mut Vec<TemporalMotionBlock>>,
+    mut records: Option<&mut MotionTarget<'_>>,
     predict: bool,
     placed: &PlacedInterBlock,
     frame: &TipFramePlan,
@@ -677,7 +678,7 @@ pub(super) fn predict_block<T: ReconSample>(
     tile_offset: ByteOffset,
 ) -> Result<()> {
     let plan = frame.block(placed)?;
-    if let Some(records) = records.as_deref_mut() {
+    if let Some(MotionTarget::Buffered(records)) = records.as_deref_mut() {
         records
             .try_reserve(plan.unit_count)
             .map_err(|_| inter_allocation!("TIP temporal records"))?;
@@ -744,7 +745,7 @@ pub(super) fn predict_block<T: ReconSample>(
 }
 
 fn push_batch_records(
-    records: &mut Vec<TemporalMotionBlock>,
+    records: &mut MotionTarget<'_>,
     plan: &TipBlockPlan,
     frame: &TipFramePlan,
     stored_mvs: impl Fn(usize) -> Option<[MotionVector; 2]>,
@@ -1288,7 +1289,7 @@ impl<T: ReconSample> TipOutputStages<T> {
                 backend,
                 &mut band.scratch,
                 sink,
-                Some(&mut band.records),
+                Some(&mut MotionTarget::Buffered(&mut band.records)),
                 true,
                 &placed,
                 &frame,

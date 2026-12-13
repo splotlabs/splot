@@ -7,17 +7,23 @@ use splot_core::simd::SimdBackend;
 use splot_recon::{CurrentFrameSurface, CurrentFrameWorkspace, ReconSample};
 
 use super::deferred_recon;
+use super::temporal::MotionTarget;
 use super::tile::{EntryState, LeafSlot, ReconRow};
 use crate::Result;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
 
+pub(super) enum Commit<'a> {
+    Serial(&'a mut super::TemporalMotionField),
+    Scheduled { motion_owed: bool },
+}
+
 #[expect(clippy::too_many_arguments)]
-pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
+pub(super) fn replay_recon_row<T: ReconSample>(
     backend: SimdBackend,
     row: &mut ReconRow,
     expected_ordinal: &mut usize,
     decoded_any: &mut bool,
-    motion_owed: bool,
+    commit: Commit<'_>,
     scratch: &mut deferred_recon::InterReconScratch<T>,
     mut workspace: Option<&mut CurrentFrameWorkspace<T>>,
     block_decoded: &mut TileBlockDecodedState,
@@ -26,6 +32,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
     if row.ordinal != *expected_ordinal {
         return Err(super::tile::invalid_inter_tile_scheduling_state());
     }
+    let swap_intra = matches!(commit, Commit::Scheduled { .. });
     let mut has_intra = false;
     let result = (|| {
         *expected_ordinal = expected_ordinal.saturating_add(1);
@@ -40,6 +47,12 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
             residual_planes,
             ..
         } = row;
+        let mut records = match commit {
+            Commit::Serial(field) => Some(MotionTarget::Direct(field)),
+            Commit::Scheduled { motion_owed } => {
+                motion_owed.then_some(MotionTarget::Buffered(temporal))
+            }
+        };
         if !superblocks.is_empty() {
             let workspace = workspace
                 .as_deref_mut()
@@ -64,7 +77,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                     {
                         return Err(error);
                     }
-                    if motion_owed
+                    if let Some(records) = &mut records
                         && let Some(clear) = entry.temporal_clear_record(
                             superblock.origin,
                             slots,
@@ -73,11 +86,11 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                             shared.current_order_hint,
                         )
                     {
-                        temporal.push(clear);
+                        records.push(clear);
                     }
                     match (&entry.state, entry.slot(slots)) {
                         (EntryState::Intra(command), _) => {
-                            if !INTRA_INSTALLED && !has_intra {
+                            if swap_intra && !has_intra {
                                 crate::pipeline::general_intra::swap_general_intra_scratch(
                                     scratch.general_intra_mut(),
                                     workspace,
@@ -105,7 +118,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                             command,
                             &mut CurrentFrameSurface::Frame(workspace),
                             block_decoded,
-                            motion_owed.then_some(&mut *temporal),
+                            records.as_mut(),
                             residual_blocks,
                             residual_coeffs,
                             shared,
@@ -130,7 +143,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
         residual_coeffs.clear();
         Ok(())
     })();
-    if !INTRA_INSTALLED
+    if swap_intra
         && has_intra
         && let Some(workspace) = workspace
     {

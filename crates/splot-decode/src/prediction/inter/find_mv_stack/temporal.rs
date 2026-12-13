@@ -738,8 +738,8 @@ impl TemporalMotionBlock {
         (self.mi_row, self.mi_col)
     }
 
-    pub(crate) fn push_merged(records: &mut Vec<Self>, first: usize, record: Self) {
-        let merged = records.len() > first
+    pub(crate) fn push_merged(records: &mut Vec<Self>, merge_left: bool, record: Self) {
+        let merged = merge_left
             && records
                 .last_mut()
                 .is_some_and(|last| last.extend_right(&record));

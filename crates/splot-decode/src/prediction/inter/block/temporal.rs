@@ -53,6 +53,20 @@ pub fn temporal_motion_block(
     )
 }
 
+pub(super) enum MotionTarget<'a> {
+    Buffered(&'a mut Vec<TemporalMotionBlock>),
+    Direct(&'a mut TemporalMotionField),
+}
+
+impl MotionTarget<'_> {
+    pub(super) fn push(&mut self, block: TemporalMotionBlock) {
+        match self {
+            Self::Buffered(records) => records.push(block),
+            Self::Direct(field) => field.record_block(block),
+        }
+    }
+}
+
 impl MotionFieldHandle {
     pub(super) fn begin_units(
         &self,

@@ -404,12 +404,12 @@ impl<T: ReconSample> TileRecon<T> {
                 }
                 let shared = context.recon(tile.tile_offset, &self.temporal);
                 let row = &mut ready.row;
-                pixel_commit::replay_recon_row::<T, false>(
+                pixel_commit::replay_recon_row(
                     backend,
                     row,
                     &mut commit.next,
                     &mut commit.decoded_any,
-                    motion_owed,
+                    pixel_commit::Commit::Scheduled { motion_owed },
                     scratch,
                     commit.workspace.as_mut(),
                     &mut commit.block_decoded,
@@ -1768,12 +1768,12 @@ mod tests {
         );
 
         let mut empty = super::ReconRow::default();
-        let empty_result = super::pixel_commit::replay_recon_row::<u8, false>(
+        let empty_result = super::pixel_commit::replay_recon_row::<u8>(
             backend,
             &mut empty,
             &mut expected_ordinal,
             &mut decoded_any,
-            true,
+            super::pixel_commit::Commit::Scheduled { motion_owed: true },
             &mut scratch,
             None,
             &mut block_decoded,
@@ -1792,12 +1792,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        let nonempty_result = super::pixel_commit::replay_recon_row::<u8, false>(
+        let nonempty_result = super::pixel_commit::replay_recon_row::<u8>(
             backend,
             &mut nonempty,
             &mut expected_ordinal,
             &mut decoded_any,
-            true,
+            super::pixel_commit::Commit::Scheduled { motion_owed: true },
             &mut scratch,
             None,
             &mut block_decoded,
