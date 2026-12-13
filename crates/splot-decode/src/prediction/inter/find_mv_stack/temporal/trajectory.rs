@@ -48,29 +48,69 @@ impl PackedTrajectoryMv {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(C, align(16))]
-pub(super) struct TrajectoryPositions {
-    phases: PhasePositions,
-    mask: u8,
-    epoch: u8,
+#[repr(align(16))]
+pub(super) enum TrajectoryPositions {
+    Single {
+        epoch: u8,
+        phase: u8,
+        index: u32,
+    },
+    Multiple {
+        epoch: u8,
+        mask: u8,
+        phases: PhasePositions,
+    },
 }
 
 impl TrajectoryPositions {
+    const EMPTY: Self = Self::Single {
+        epoch: 0,
+        phase: 0,
+        index: 0,
+    };
+
+    #[cold]
+    fn insert(&mut self, epoch: u8, phase: usize, index: u32) {
+        if let Self::Single {
+            phase: old,
+            index: previous,
+            ..
+        } = *self
+        {
+            let mut phases = [0; 3];
+            phases[old as usize] = previous;
+            *self = Self::Multiple {
+                epoch,
+                mask: 1 << old,
+                phases,
+            };
+        }
+        if let Self::Multiple { mask, phases, .. } = self {
+            phases[phase] = index;
+            *mask |= 1 << phase;
+        }
+    }
+
+    fn epoch(&self) -> u8 {
+        match *self {
+            Self::Single { epoch, .. } | Self::Multiple { epoch, .. } => epoch,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn phase_positions(self, epoch: u8, width: usize) -> [Option<Position>; 3] {
         core::array::from_fn(|i| {
-            (self.epoch == epoch && self.mask & (1 << i) != 0).then(|| {
-                let index = self.phases[i] as usize;
-                (index / width, index % width)
-            })
+            if self.epoch() != epoch {
+                return None;
+            }
+            let index = match self {
+                Self::Single { phase, index, .. } if i == phase as usize => index,
+                Self::Multiple { mask, phases, .. } if mask & (1 << i) != 0 => phases[i],
+                _ => return None,
+            } as usize;
+            Some((index / width, index % width))
         })
     }
-
-    const EMPTY: Self = Self {
-        phases: [0; 3],
-        mask: 0,
-        epoch: 0,
-    };
 }
 
 #[cfg(test)]
@@ -645,7 +685,7 @@ impl TrajectoryBand<'_> {
 
     fn positions_at_slot(&self, slot: usize) -> Option<&TrajectoryPositions> {
         let slots = self.positions.get(slot)?;
-        (slots.epoch == self.epoch && slots.mask != 0).then_some(slots)
+        (slots.epoch() == self.epoch).then_some(slots)
     }
 
     #[cfg(test)]
@@ -669,13 +709,16 @@ impl TrajectoryBand<'_> {
     fn set_position_slot(&mut self, slot: usize, phase: usize, index: u32) {
         let epoch = self.epoch;
         if let Some(cell) = self.positions.get_mut(slot) {
-            if cell.epoch != epoch {
-                cell.epoch = epoch;
-                cell.mask = 0;
-            }
-            if let Some(slot) = cell.phases.get_mut(phase) {
-                *slot = index;
-                cell.mask |= 1 << phase;
+            if cell.epoch() == epoch
+                && !matches!(*cell, TrajectoryPositions::Single { phase: active, .. } if active as usize == phase)
+            {
+                cell.insert(epoch, phase, index);
+            } else {
+                *cell = TrajectoryPositions::Single {
+                    epoch,
+                    phase: phase as u8,
+                    index,
+                };
             }
         }
     }
@@ -798,45 +841,78 @@ impl TrajectoryBand<'_> {
         let Some(slots) = self.positions_at_slot(slot) else {
             return;
         };
-        let mut mask = slots.mask;
-        while mask != 0 {
-            let phase = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let Some(&index) = self.positions[slot].phases.get(phase) else {
-                break;
-            };
-            let traj_index = index as usize;
-            if self.trajectory_mv(to, traj_index).is_some() {
-                continue;
+        match *slots {
+            TrajectoryPositions::Single { phase, index, .. } => {
+                self.extend_phase(from, to, phase as usize, index, column, delta);
             }
-            let Some(from_mv) = self.trajectory_mv(from, traj_index) else {
-                continue;
-            };
-            let to_mv = add_mv(from_mv, delta);
-            let stationary = to_mv.row.unsigned_abs().max(to_mv.col.unsigned_abs()) < 64;
-            let (base, width) = (self.row_base, self.width8);
-            let position = || (base + traj_index / width, traj_index % width);
-            if let Some(x8) = column {
-                let bounds = self.position_bounds(position());
-                if x8 < bounds.2 || x8 >= bounds.3 {
-                    continue;
-                }
+            TrajectoryPositions::Multiple { mask, phases, .. } => {
+                self.extend_multiple(from, to, mask, phases, column, delta);
             }
-            let to_mv = self.set_field_at(to, traj_index, to_mv);
-            if stationary {
-                if let Some(slot) = self.position_slot(to, traj_index) {
-                    self.set_position_slot(slot, phase, index);
-                }
-                continue;
+        }
+    }
+
+    #[cold]
+    fn extend_multiple(
+        &mut self,
+        from: usize,
+        to: usize,
+        mask: u8,
+        phases: PhasePositions,
+        column: Option<usize>,
+        delta: MotionVector,
+    ) {
+        for (phase, index) in phases.into_iter().enumerate() {
+            if mask & (1 << phase) != 0 {
+                self.extend_phase(from, to, phase, index, column, delta);
             }
-            let trajectory = position();
-            let bounds = self.position_bounds(trajectory);
-            if let Some(position) = self
-                .sampled_position(trajectory.0, trajectory.1, to_mv)
-                .filter(|&position| Self::position_allowed(position, bounds))
-            {
-                self.set_position(to, position, phase, index);
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "keep single-phase extension in the projection loop"
+    )]
+    #[inline(always)]
+    fn extend_phase(
+        &mut self,
+        from: usize,
+        to: usize,
+        phase: usize,
+        index: u32,
+        column: Option<usize>,
+        delta: MotionVector,
+    ) {
+        let traj_index = index as usize;
+        if self.trajectory_mv(to, traj_index).is_some() {
+            return;
+        }
+        let Some(from_mv) = self.trajectory_mv(from, traj_index) else {
+            return;
+        };
+        let to_mv = add_mv(from_mv, delta);
+        let stationary = to_mv.row.unsigned_abs().max(to_mv.col.unsigned_abs()) < 64;
+        let (base, width) = (self.row_base, self.width8);
+        let position = || (base + traj_index / width, traj_index % width);
+        if let Some(x8) = column {
+            let bounds = self.position_bounds(position());
+            if x8 < bounds.2 || x8 >= bounds.3 {
+                return;
             }
+        }
+        let to_mv = self.set_field_at(to, traj_index, to_mv);
+        if stationary {
+            if let Some(slot) = self.position_slot(to, traj_index) {
+                self.set_position_slot(slot, phase, index);
+            }
+            return;
+        }
+        let trajectory = position();
+        let bounds = self.position_bounds(trajectory);
+        if let Some(position) = self
+            .sampled_position(trajectory.0, trajectory.1, to_mv)
+            .filter(|&position| Self::position_allowed(position, bounds))
+        {
+            self.set_position(to, position, phase, index);
         }
     }
 
@@ -964,7 +1040,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PhasePositions>(), 12);
         assert_eq!(std::mem::size_of::<TrajectoryPositions>(), 16);
         assert_eq!(
-            TrajectoryPositions {
+            TrajectoryPositions::Multiple {
                 phases: [8192 * 8192 - 1, 0, 0],
                 mask: 1,
                 epoch: 1
@@ -1112,10 +1188,28 @@ mod tests {
             assert_eq!(band.positions_at(0, (0, 0)), None, "round {round}");
             if round == 0 {
                 band.set_position(0, (0, 0), 1, 0);
-                let mask = band.positions_at(0, (0, 0)).map(|slots| slots.mask);
-                assert_eq!(mask, Some(0b10));
+                assert_eq!(
+                    band.positions_at(0, (0, 0))
+                        .unwrap()
+                        .phase_positions(band.epoch, 1),
+                    [None, Some((0, 0)), None]
+                );
             }
         }
+    }
+
+    #[test]
+    fn colliding_phases_keep_the_latest_position_per_phase() {
+        let mut state = TrajectoryState::new((8, 8), 1, 1, 8).unwrap();
+        let mut band = state.whole_band().unwrap();
+        for (phase, index) in [(2, 1), (2, 2), (1, 3), (0, 4), (2, 5)] {
+            band.set_position(0, (0, 0), phase, index);
+        }
+        let positions = band.positions_at(0, (0, 0)).unwrap();
+        assert_eq!(
+            positions.phase_positions(band.epoch, 4),
+            [Some((1, 0)), Some((0, 3)), Some((1, 1))]
+        );
     }
 
     #[test]
@@ -1123,7 +1217,7 @@ mod tests {
         let mut state = TrajectoryState::new((8, 8), 2, 1, 8).unwrap();
         let source_index = temporal_grid_index(state.width8, state.height8, 1, 2).unwrap();
         state.whole_band().unwrap();
-        state.scratch.positions[source_index] = TrajectoryPositions {
+        state.scratch.positions[source_index] = TrajectoryPositions::Multiple {
             phases: [source_index as u32 - 1, 0, source_index as u32 + 1],
             mask: 0b101,
             epoch: state.scratch.epoch,
