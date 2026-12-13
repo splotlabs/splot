@@ -1273,8 +1273,8 @@ impl CandidateScan {
 /// The tile-group OBUs in `bytes` that continue `candidate`'s coded frame, skipping padding, up to the end of the candidate's IVF frame record.
 pub(crate) fn tile_group_continuations<'a>(
     bytes: SourceBytes<'a>,
-    candidate: &'a DecodePlannedObu,
-) -> impl Iterator<Item = DecodePlannedObu> + 'a {
+    candidate: &DecodePlannedObu,
+) -> impl Iterator<Item = (DecodePlannedObu, ObuEnvelope<'a>)> {
     let end = candidate.ivf_frame.map_or(bytes.end(), |frame| {
         frame
             .frame_payload_offset
@@ -1299,13 +1299,14 @@ pub(crate) fn tile_group_continuations<'a>(
                 && is_tile_group_continuation(envelope)
         })
         .map(move |(offset, envelope)| {
-            DecodePlannedObu::new(
+            let planned = DecodePlannedObu::new(
                 candidate.index + 1 + offset as u64,
                 candidate.source_kind,
                 candidate.ivf_frame,
                 envelope,
                 DecodePlannedObuRole::FrameContinuation,
-            )
+            );
+            (planned, envelope)
         })
 }
 

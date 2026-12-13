@@ -395,18 +395,9 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
                 Some(reusable.initial_cdfs()),
                 &mut payload_scratch,
             )
-            .and_then(|mut prologue| {
-                let valid = (0..prologue.tile_plan.work_units().len()).all(|index| {
-                    prologue
-                        .tile_plan
-                        .tile_mut(index)
-                        .is_some_and(|(bytes, tile)| {
-                            let span = tile.tile_byte_span();
-                            view.get(span.start.get(), span.end().get())
-                                .is_some_and(|own| core::ptr::eq(own, bytes))
-                        })
-                });
-                if !valid {
+            .and_then(|prologue| {
+                // Workers retain only this unit. Planning already checked each tile span.
+                if !prologue.tile_plan.uses_only(view) {
                     prologue.tile_plan.retire_into(&mut payload_scratch);
                     return Err(block::invalid_inter_tile_scheduling_state());
                 }

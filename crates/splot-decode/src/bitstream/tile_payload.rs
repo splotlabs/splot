@@ -321,6 +321,12 @@ impl<'a> DecodeTilePayloadPlan<'a> {
     pub(crate) fn work_units_mut(&mut self) -> &mut [DecodeTileWorkUnit] {
         &mut self.work_units
     }
+    pub(crate) fn uses_only(&self, source: SourceBytes<'_>) -> bool {
+        self.extra_payloads.is_empty()
+            && self.payload.base() == source.base()
+            && core::ptr::eq(self.payload.bytes(), source.bytes())
+    }
+
     /// Work unit `index` and its payload bytes.
     pub(crate) fn tile_mut(&mut self, index: usize) -> Option<(&'a [u8], &mut DecodeTileWorkUnit)> {
         let tile = self.work_units.get_mut(index)?;
@@ -357,10 +363,7 @@ impl<'a> DecodeTilePayloadPlan<'a> {
                 TilePayloadMalformed::NonContiguousTileGroups { expected, actual },
             ));
         }
-        if self.payload.base() != continuation.payload.base()
-            || !core::ptr::eq(self.payload.bytes(), continuation.payload.bytes())
-            || !continuation.extra_payloads.is_empty()
-        {
+        if !continuation.uses_only(self.payload) {
             let payload_base = self.extra_payloads.len().saturating_add(1);
             self.extra_payloads.push(continuation.payload);
             self.extra_payloads.append(&mut continuation.extra_payloads);

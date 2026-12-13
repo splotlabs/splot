@@ -259,7 +259,11 @@ fn continuation_preserves_distinct_payload_owners_and_offsets() {
     ))
     .unwrap();
 
+    let source = SourceBytes::new(&first_payload, 17);
+    assert!(first.uses_only(source));
+    assert!(!first.uses_only(SourceBytes::new(&first_payload, 18)));
     first.append_continuation(second, &mut Vec::new()).unwrap();
+    assert!(!first.uses_only(source));
     assert_eq!(
         first.resolved_tile_bytes(&first.work_units()[0]),
         Some(&[0x80][..])

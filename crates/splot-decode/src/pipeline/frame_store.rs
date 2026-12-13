@@ -85,12 +85,12 @@ impl<F: Fn(CodedFrameEvent) + Send + Sync> DecodeObserver for CodedFrameObserver
             }),
         });
         if header.obu_type.is_tile_group() {
-            for group in tile_group_continuations(bytes, candidate) {
+            for (_, group) in tile_group_continuations(bytes, candidate) {
                 (self.0)(CodedFrameEvent::Continuation {
                     coded: provenance.coded,
                     obu: ObuLocation {
                         user_data: provenance.coded.user_data,
-                        offset: ByteOffset::new(group.offset().get() - bytes.base()),
+                        offset: ByteOffset::new(group.offset.get() - bytes.base()),
                     },
                 });
             }

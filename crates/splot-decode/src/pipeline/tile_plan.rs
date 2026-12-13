@@ -77,8 +77,7 @@ pub(crate) fn derive_tile_plan_with<'payload>(
         TileGroupPositionFacts::new(true, !has_continuations),
         scratch,
     )?;
-    while let Some(group) = groups.next() {
-        let envelope = planned_envelope(bytes, &group)?;
+    while let Some((group, envelope)) = groups.next() {
         let bits = continuation_structure_start_bits(envelope, &scratch.header)?;
         core::mem::swap(
             &mut scratch.work_units,
