@@ -239,15 +239,16 @@ fn corrupted_multi_tile_payload_has_the_same_error_across_worker_widths() {
 
 #[test]
 fn only_idle_parsers_retain_merged_tile_storage() {
+    use crate::bitstream::tile_payload::TileTraversalStorage;
     let buffers = crate::support::decode_buffers::DecodeBuffers::new();
     let mut progress = ParseProgress::default();
     assert!(progress.reset(&buffers));
     buffers.parse_states.lock().push(TileParseState::default());
-    let mut storage = crate::bitstream::tile_payload::TileTraversalStorage::default();
+    let mut storage = TileTraversalStorage::default();
     storage.active_source_blocks.reserve(1);
     let allocation = storage.active_source_blocks.as_ptr();
     progress.recycle_traversal(storage, None);
-    progress.recycle_traversal(Default::default(), None);
+    progress.recycle_traversal(TileTraversalStorage::default(), None);
     let first = progress.take_parse_state().traversal.unwrap();
     assert_eq!(first.active_source_blocks.as_ptr(), allocation);
     assert!(progress.take_parse_state().traversal.is_none());
