@@ -115,7 +115,7 @@ type RunParamsKey = (usize, usize, i32, BitDepth);
 struct GdfScratch {
     source: Vec<u16>,
     class_scratch: ClassScratch,
-    run_params: Option<(RunParamsKey, Box<simd::RunParams>)>,
+    run_params: Option<(RunParamsKey, simd::RunParams)>,
     lossless: (Vec<u8>, Vec<u16>),
 }
 
@@ -569,12 +569,8 @@ fn filter_run_tiles<T: ReconSample>(
     let buffer = |index: usize| index % buffers * area..(index % buffers + 1) * area;
     let params_key = (run.ref_dst_idx, run.qp_idx, run.pix_scale, run.bit_depth);
     let params = match &mut scratch.run_params {
-        Some((key, params)) if *key == params_key => &**params,
-        slot => {
-            &*slot
-                .insert((params_key, Box::new(simd::RunParams::new(run))))
-                .1
-        }
+        Some((key, params)) if *key == params_key => &*params,
+        slot => &slot.insert((params_key, simd::RunParams::new(run))).1,
     };
     for index in 0..tiles {
         let first = if index == 0 { 0 } else { index + ahead };
