@@ -712,6 +712,9 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth, widths
             .map(|&s| T::try_from_u16(s).unwrap())
             .collect();
         let view = PlaneSlice::from_contiguous(&samples, w, rh).unwrap();
+        let white = vec![T::try_from_u16(max).unwrap(); w * rh];
+        let black = vec![T::default(); w * rh];
+        let other = [&white, &black].map(|src| PlaneSlice::from_contiguous(src, w, rh).unwrap());
         for interp in FILTERS {
             for size in [4usize, 8] {
                 for forward in [8i16, 3, 16] {
@@ -787,6 +790,26 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth, widths
                                 )[0],
                                 [u64::MAX; 4]
                             );
+                            assert_eq!(got, want);
+                            got.fill(T::default());
+                            let mut paired = vec![T::default(); st * (st + 1)];
+                            let written = subpel_compound_cells_with(
+                                crate::test_backend(),
+                                [
+                                    Some((&[view, view], &mut got, st)),
+                                    Some((&other, &mut paired, st + 1)),
+                                ],
+                                interp,
+                                size,
+                                &mut prog,
+                                (forward, bd),
+                            );
+                            assert_eq!(written, [[u64::MAX; 4]; 2]);
+                            let expected = blend_sample(i32::from(max) << 4, 0, bd, forward);
+                            for row in paired.chunks_exact(st + 1) {
+                                assert!(row[..st].iter().all(|v| v.to_u16() == expected));
+                                assert_eq!(row[st], T::default());
+                            }
                             prog.clear();
                         }
                     }
