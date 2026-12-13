@@ -615,13 +615,6 @@ impl XLayerTable {
             Err(idx) => self.rest.insert(idx, state),
         }
     }
-    pub(super) fn newly_and_total(&self, xlayer: ExtendedLayerId) -> (&[usize], usize) {
-        let total = self.total_emitted_count();
-        let newly = self
-            .get(xlayer)
-            .map_or(&[][..], |layer| layer.scheduler.newly());
-        (newly, total)
-    }
     pub(super) fn available_sequence(
         &self,
         xlayer: ExtendedLayerId,
@@ -1575,13 +1568,11 @@ impl XLayerTable {
                 .map(|layer| layer.scheduler.emitted_count)
                 .sum::<usize>()
     }
-    pub(super) fn flush_layer(&mut self, layer_pos: usize) -> Vec<usize> {
-        if layer_pos == 0 {
-            self.first
-                .as_mut()
-                .map_or_else(Vec::new, |layer| layer.scheduler.flush_all())
+    pub(super) fn flush_layer(&mut self, layer_pos: usize, newly: &mut Vec<usize>) {
+        if let Some(layer) = self.iter_mut().nth(layer_pos) {
+            layer.scheduler.flush_all(newly);
         } else {
-            self.rest[layer_pos - 1].scheduler.flush_all()
+            newly.clear();
         }
     }
 }
