@@ -554,7 +554,12 @@ fn tiled_ccso<L: ReconSample>(
 
 #[test]
 fn ccso_vector_rows_match_reference_for_every_luma_layout() {
-    let tiles: [Option<(&[u32], &[u32])>; 2] = [None, Some((&[0, 4], &[0, 20, 64]))];
+    let layouts: [(usize, Option<&[u32]>); 4] = [
+        (256, None),
+        (256, Some(&[0, 20, 64])),
+        (256, Some(&[0, 1, 17, 18, 63, 64])),
+        (260, Some(&[0, 16, 64, 65])),
+    ];
     for ext_filter in 0..7 {
         let mut planes = vec![
             edge_plane(ext_filter, false, 2, 36),
@@ -566,12 +571,13 @@ fn ccso_vector_rows_match_reference_for_every_luma_layout() {
             CcsoOffsets::from_iter_checked((0..32).map(|i| (i % 8) as u8)).unwrap_or_default();
         planes.push(bo);
         for params in &planes {
-            for tiles in tiles {
+            for (width, columns) in layouts {
+                let tiles = columns.map(|cols| (&[0, 4][..], cols));
                 for sub in [0, 1] {
                     let label = format!("ext_filter {ext_filter} sub {sub} tiles {tiles:?}");
-                    let (actual, expected) = tiled_ccso::<u8>(params, 4, (256, 16), tiles, sub);
-                    assert_luma_matches(&actual, &expected, 256 >> sub, &label);
-                    let (wide, _) = tiled_ccso::<u16>(params, 4, (256, 16), tiles, sub);
+                    let (actual, expected) = tiled_ccso::<u8>(params, 4, (width, 16), tiles, sub);
+                    assert_luma_matches(&actual, &expected, width >> sub, &label);
+                    let (wide, _) = tiled_ccso::<u16>(params, 4, (width, 16), tiles, sub);
                     assert_eq!(wide, actual, "{label}: u16 luma storage");
                 }
             }
@@ -769,8 +775,7 @@ fn kernel_timing_ccso() {
                         "copy-only".into()
                     } else {
                         format!(
-                            "ccso.{}.{name}.sub{sub}.{}.{}",
-                            if clipped { "edge-span" } else { "lanes-span" },
+                            "ccso.lanes-span.{name}.sub{sub}.{}.{}",
                             T::TYPE_NAME,
                             backend.kind()
                         )
@@ -797,22 +802,7 @@ fn kernel_timing_ccso() {
                         |out| {
                             black_box(&mut out[active.clone()])
                                 .copy_from_slice(black_box(&original[active.clone()]));
-                            if reset_only {
-                                return (active.start, active.end);
-                            }
-                            if clipped {
-                                ccso_edge_span(
-                                    backend,
-                                    out,
-                                    black_box(&center),
-                                    offsets,
-                                    (active.start, active.end),
-                                    clamp,
-                                    &config,
-                                )
-                                .unwrap();
-                                (active.start, active.end)
-                            } else {
+                            if !reset_only {
                                 ccso_simd_row(
                                     backend,
                                     out,
@@ -823,10 +813,10 @@ fn kernel_timing_ccso() {
                                     clamp,
                                     &config,
                                 )
+                                .unwrap();
                             }
                         },
-                        |out, span| {
-                            assert_eq!(span, (active.start, active.end), "{case}");
+                        |out, ()| {
                             for (x, (&pre, &actual)) in original.iter().zip(out).enumerate() {
                                 let expected = if !reset_only && active.contains(&x) {
                                     tile_ref_sample(
