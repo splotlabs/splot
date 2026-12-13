@@ -53,21 +53,22 @@ pub(super) fn filter_record<'a>(
     filter: &ActiveLayerFilter,
     obus: &[ObuEnvelope<'a>],
     storage: &mut Vec<ObuEnvelope<'a>>,
-) -> bool {
+) -> Result<bool> {
     let Some(first) = obus
         .iter()
         .position(|env| !filter.is_obu_selected(env.header))
     else {
-        return false;
+        return Ok(false);
     };
     storage.clear();
-    storage.extend_from_slice(&obus[..first]);
-    storage.extend(
+    for &env in obus[..first].iter().chain(
         obus[first + 1..]
             .iter()
             .filter(|env| filter.is_obu_selected(env.header)),
-    );
-    true
+    ) {
+        super::store_obu(storage, env)?;
+    }
+    Ok(true)
 }
 
 fn first_unit_frame_is_key(obus: &[ObuEnvelope<'_>]) -> bool {

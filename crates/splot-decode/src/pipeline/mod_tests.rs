@@ -266,28 +266,30 @@ fn empty_ivf_decodes_to_empty_frame_set() -> std::result::Result<(), Box<dyn std
 }
 
 #[test]
-fn reserved_tail_counts_only_when_decode_reaches_it()
+fn trailing_obus_count_only_when_decode_reaches_them()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(DEFAULT_QM_FIXTURE) else {
         return Err("expected IVF fixture".into());
     };
-    let mut payload = ivf.frames[0].frame.payload.to_vec();
-    let count = annexb_obus(&payload).len() as u64;
-    payload.extend([0x02, OBU_RESERVED_26, 0x80]);
-    let mut bytes = Vec::new();
-    write_ivf_header(&mut bytes, &IvfHeader::new(*b"AV02", 64, 64, 24, 1, 1))?;
-    write_ivf_frame(&mut bytes, 0, &payload)?;
-    let options = DecodeOptions::new(
-        crate::DecodeLimits::default().with_max_obus(crate::DecodeLimitThreshold::Max(count)),
-    );
-    let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
-    let one = options.with_output_frame_limit(core::num::NonZeroU64::new(1));
-    let report = context.decode_hash_report_bytes(&bytes, one)?;
-    assert_eq!(report.frames[0].hashes[0].digest_hex, DEFAULT_QM_AVM_DIGEST);
-    assert!(matches!(
-        context.decode_hash_report_bytes(&bytes, options),
-        Err(DecodeError::Limit { source }) if source.name() == DecodeLimitName::MaxObus
-    ));
+    for header in [OBU_RESERVED_26, ObuType::Padding.raw() << 2] {
+        let mut payload = ivf.frames[0].frame.payload.to_vec();
+        let count = annexb_obus(&payload).len() as u64;
+        payload.extend([0x02, header, 0x80]);
+        let mut bytes = Vec::new();
+        write_ivf_header(&mut bytes, &IvfHeader::new(*b"AV02", 64, 64, 24, 1, 1))?;
+        write_ivf_frame(&mut bytes, 0, &payload)?;
+        let options = DecodeOptions::new(
+            crate::DecodeLimits::default().with_max_obus(crate::DecodeLimitThreshold::Max(count)),
+        );
+        let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
+        let one = options.with_output_frame_limit(core::num::NonZeroU64::new(1));
+        let report = context.decode_hash_report_bytes(&bytes, one)?;
+        assert_eq!(report.frames[0].hashes[0].digest_hex, DEFAULT_QM_AVM_DIGEST);
+        assert!(matches!(
+            context.decode_hash_report_bytes(&bytes, options),
+            Err(DecodeError::Limit { source }) if source.name() == DecodeLimitName::MaxObus
+        ));
+    }
     Ok(())
 }
 

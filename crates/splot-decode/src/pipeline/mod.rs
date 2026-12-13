@@ -18,7 +18,7 @@ use splot_recon::DecodedFrame;
 
 use crate::DecodeIvfFrameContext as IvfFrameContext;
 use crate::bitstream::byte_stream::{
-    SourceBytes, SourceUnit, UnitBytes, UnitSource, recycle, runtime_obus, unit_obus,
+    SourceBytes, SourceUnit, UnitBytes, UnitSource, recycle, runtime_obus, store_obu, unit_obus,
 };
 use crate::bitstream::stream_plan::CandidateScan;
 use crate::bitstream::tile_payload::{GeneralIntraBlockModeError, GeneralIntraResidualError};
@@ -929,12 +929,12 @@ fn decode_frames_in_order(
         let mut obus = recycle(core::mem::take(&mut retained.input_scratch.obus));
         let mut cursor = unit_obus(bytes);
         let first = scan.next(
-            cursor.by_ref().inspect(|item| {
-                if let Ok(env) = item
-                    && !env.header.obu_type.is_reserved()
-                {
-                    obus.push(*env);
+            cursor.by_ref().map(|item| {
+                let env = item?;
+                if !env.header.obu_type.is_reserved() {
+                    store_obu(&mut obus, env)?;
                 }
+                Ok(env)
             }),
             input.ivf_frame,
             options.limits(),
@@ -960,7 +960,7 @@ fn decode_frames_in_order(
                 original.clear();
                 runtime_obus(unit.view(), &mut original)?;
                 let (rap, clk) = check_unit(&original, None)?;
-                let prefix = if filter_record(filter, &original, &mut selected) {
+                let prefix = if filter_record(filter, &original, &mut selected)? {
                     &selected
                 } else {
                     &original
@@ -978,7 +978,7 @@ fn decode_frames_in_order(
             if env.header.obu_type.is_reserved() {
                 count_reserved_obus = true;
             } else {
-                obus.push(env);
+                store_obu(&mut obus, env)?;
             }
         }
         let checked_rap = if record == 0 {
@@ -989,7 +989,7 @@ fn decode_frames_in_order(
                 first.as_ref().map(DecodePlannedObu::obu_type),
             )?)
         };
-        let filtered = filter_record(filter, &obus, &mut selected);
+        let filtered = filter_record(filter, &obus, &mut selected)?;
         if leading {
             require_inter_frame_units(&obus, 1, "unexpected_leading_obu_after_key")?;
             let prefix = if filtered { &selected } else { &obus };
@@ -1145,7 +1145,7 @@ fn decode_unit<'a>(
                 break;
             }
             if scan.selection_changed() {
-                filtered = filter_record(scan.layer_filter(), all_obus, selected);
+                filtered = filter_record(scan.layer_filter(), all_obus, selected)?;
             }
             found
         };

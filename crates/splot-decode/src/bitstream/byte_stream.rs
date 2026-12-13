@@ -382,6 +382,16 @@ pub(crate) fn unit_obus(
     })
 }
 
+pub(crate) fn store_obu<'a>(obus: &mut Vec<ObuEnvelope<'a>>, env: ObuEnvelope<'a>) -> Result<()> {
+    obus.try_reserve(1)
+        .map_err(|_| crate::DecodeLimitError::HostAllocationTooLarge {
+            name: DecodeLimitName::MaxObus,
+            actual: obus.len() as u64 + 1,
+        })?;
+    obus.push(env);
+    Ok(())
+}
+
 pub(crate) fn runtime_obus<'a>(
     bytes: SourceBytes<'a>,
     obus: &mut Vec<ObuEnvelope<'a>>,
@@ -389,7 +399,7 @@ pub(crate) fn runtime_obus<'a>(
     for env in unit_obus(bytes) {
         let env = env?;
         if !env.header.obu_type.is_reserved() {
-            obus.push(env);
+            store_obu(obus, env)?;
         }
     }
     Ok(())
