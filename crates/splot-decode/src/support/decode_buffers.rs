@@ -20,6 +20,10 @@ pub(crate) const MAX_POOL_TOTAL_BYTES: usize = 32 << 20;
 const MAX_POOLED_UNITS: usize = 1024;
 pub(crate) const MAX_UNIT_BYTES: usize = 2 << 20;
 
+pub(crate) fn capacity_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity().saturating_mul(size_of::<T>())
+}
+
 /// Stores `value` into an empty mutex-guarded slot, failing with `err` if already occupied.
 pub(crate) fn restore_slot<T>(
     slot: &Mutex<Option<T>>,
