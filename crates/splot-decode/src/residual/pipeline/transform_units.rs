@@ -361,7 +361,7 @@ impl ResidualPlanePlan {
     }
 }
 
-pub(super) fn tx_size_log2(
+pub(crate) fn tx_size_log2(
     tx_size: usize,
 ) -> core::result::Result<(u32, u32), GeneralIntraResidualError> {
     let shape = transform_shape(tx_size)?;

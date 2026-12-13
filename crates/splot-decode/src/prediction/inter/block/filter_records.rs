@@ -236,8 +236,9 @@ impl InterDeblockLeaf {
             .blocks(residual_blocks)
             .ok_or(DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
         for block in blocks {
-            let (log2_width, log2_height) = super::super::inter_residual_log2(block)
-                .map_err(|_| super::residual::residual_geometry_error())?;
+            let (log2_width, log2_height) =
+                crate::residual::pipeline::tx_size_log2(usize::from(block.tx_size))
+                    .map_err(|_| super::residual::residual_geometry_error())?;
             match block.plane {
                 ReconPlaneId::Y => {
                     let tx_w4 = (1usize << log2_width) / MI_SIZE;

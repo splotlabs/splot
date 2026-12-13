@@ -32,8 +32,7 @@ use plane_execution::{
 };
 #[cfg(test)]
 use splot_core::tables::conversion::TX_WIDTH_LOG2;
-#[cfg(test)]
-use transform_units::tx_size_log2;
+pub(crate) use transform_units::tx_size_log2;
 
 const CHROMA_PLANES: [PlaneId; 2] = [PlaneId::U, PlaneId::V];
 const CHUNK_64_N4: usize = 16;

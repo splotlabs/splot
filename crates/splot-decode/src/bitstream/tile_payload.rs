@@ -82,7 +82,7 @@ pub(crate) use general_intra_residual::{CoefficientCoding, evidence_dequant_para
 pub(crate) use general_intra_residual::{
     FrameQmScope, FrameQmSegmentScope, FrameQuantizerDeltasScope, FrameQuantizerSnapshot,
     FrameUserQmLevel, FrameUserQmLevels, FrameUserQmScope, LumaTransformPartitionContext,
-    LumaTransformTypeContext, PlaneCoeffBlock, PositionedLumaCoeffBlock, ResidualScratch,
+    LumaTransformTypeContext, PlaneCoeffBlock, PositionedLumaCoeffBlock,
     TransformToolResidualPolicy, add_cctx_pair_residual_in_place_with,
     add_general_intra_coeff_block_residual_in_place_with, current_segment_lossless,
     is_cctx_geometry_allowed, luma_partition_record_fills_block,
