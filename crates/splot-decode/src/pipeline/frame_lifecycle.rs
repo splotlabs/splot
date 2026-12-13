@@ -259,7 +259,6 @@ impl FilmGrainSlots {
             if *slot.model == update.model {
                 continue;
             }
-            // A reference or delayed output can still own the old model.
             if Arc::strong_count(&slot.model) > 1
                 && let Some(spare) = self.retired.iter_mut().find(|m| Arc::strong_count(m) == 1)
             {
