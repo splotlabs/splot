@@ -26,7 +26,7 @@ pub struct InterFrameParse {
 
 /// Resumable entropy state; input bytes are passed per parse step.
 pub struct InterFrameParser {
-    parser: Option<Box<tile::TileParser<splot_core::symbol::SymbolDecoderState>>>,
+    parser: Option<PausedTile>,
     single_parsed: Option<tile::ParsedTile>,
     setup: super::InterParseSetup,
     tiles: usize,
@@ -42,22 +42,28 @@ impl InterFrameParser {
         }
     }
 
-    pub(crate) fn open_tile(
+    pub(in crate::prediction::inter) fn open_tile(
         &self,
         tile: &DecodeTileWorkUnit,
         parse_progress: &tile::ParseProgress,
+        paused: Option<PausedTile>,
     ) -> Result<OpenTile> {
-        let mut parse = parse_progress.take_parse_state();
-        let (cdef, gdf, ccso) = self
-            .setup
-            .filter_states
-            .as_ref()
-            .ok_or_else(tile::invalid_inter_tile_scheduling_state)?;
-        let states = tile::tile_filter_states((cdef, gdf, ccso), tile, parse.spent_filters.take())?;
+        let start = if let Some(paused) = paused {
+            TileStart::Resume(paused)
+        } else {
+            let mut parse = parse_progress.take_parse_state();
+            let (cdef, gdf, ccso) = self
+                .setup
+                .filter_states
+                .as_ref()
+                .ok_or_else(tile::invalid_inter_tile_scheduling_state)?;
+            let states =
+                tile::tile_filter_states((cdef, gdf, ccso), tile, parse.spent_filters.take())?;
+            TileStart::Fresh(states, parse)
+        };
         Ok(OpenTile {
             params: self.setup.params.clone(),
-            states,
-            parse,
+            start,
         })
     }
 
@@ -85,7 +91,7 @@ impl InterFrameParser {
             .parse_context(sequence, core, previous_segment_ids);
         let tile_offset = tile.tile_byte_span().start;
         let parser = if let Some(paused) = self.parser.take() {
-            paused.resume(tile_bytes, tile_offset)?
+            paused.0.resume(tile_bytes, tile_offset)?
         } else {
             let (cdef_state, gdf_state, ccso_state) = self
                 .setup
@@ -112,11 +118,11 @@ impl InterFrameParser {
             chunk_units,
             continue_parsing,
         )? {
-            ParserStep::Paused(paused) => {
+            TileParseStep::Paused(paused) => {
                 self.parser = Some(paused);
                 Ok(false)
             }
-            ParserStep::Finished(parsed) => {
+            TileParseStep::Finished(parsed) => {
                 self.single_parsed = Some(parsed);
                 Ok(true)
             }
@@ -207,8 +213,8 @@ impl InterFrameParser {
 }
 
 #[expect(clippy::large_enum_variant)]
-enum ParserStep {
-    Paused(Box<tile::TileParser<splot_core::symbol::SymbolDecoderState>>),
+pub(in crate::prediction::inter) enum TileParseStep {
+    Paused(PausedTile),
     Finished(tile::ParsedTile),
 }
 
@@ -219,38 +225,39 @@ fn step_scheduled_parser(
     parse_progress: &tile::ParseProgress,
     chunk_units: core::num::NonZeroUsize,
     mut continue_parsing: impl FnMut() -> bool,
-) -> Result<ParserStep> {
+) -> Result<TileParseStep> {
     loop {
         for _ in 0..chunk_units.get() {
             if parser.parse_scheduled_unit(tile, context, parse_progress)? {
                 return parser
                     .finish_scheduled(parse_progress)
-                    .map(ParserStep::Finished);
+                    .map(TileParseStep::Finished);
             }
         }
         if !parser.is_exhausted() && !continue_parsing() {
-            return Ok(ParserStep::Paused(Box::new(parser.suspend())));
+            return Ok(TileParseStep::Paused(PausedTile(Box::new(
+                parser.suspend(),
+            ))));
         }
     }
 }
 
-pub(crate) struct OpenTile {
+pub(in crate::prediction::inter) struct OpenTile {
     params: tile::TileWalkParams,
-    states: (CdefState, GdfState, CcsoState),
-    parse: tile::TileParseState,
+    start: TileStart,
 }
 
-struct PausedTileState {
-    params: tile::TileWalkParams,
-    parser: tile::TileParser<splot_core::symbol::SymbolDecoderState>,
-}
+pub(in crate::prediction::inter) struct PausedTile(
+    Box<tile::TileParser<splot_core::symbol::SymbolDecoderState>>,
+);
 
-pub(crate) struct PausedTile(Box<PausedTileState>);
-
-#[expect(clippy::large_enum_variant)]
-pub(in crate::prediction::inter) enum TileParseStep {
-    Paused(PausedTile),
-    Finished(tile::ParsedTile),
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The parser consumes the tile state on the same stack"
+)]
+enum TileStart {
+    Fresh((CdefState, GdfState, CcsoState), tile::TileParseState),
+    Resume(PausedTile),
 }
 
 #[expect(
@@ -258,8 +265,11 @@ pub(in crate::prediction::inter) enum TileParseStep {
     reason = "The scheduler reuses the slots after each frame"
 )]
 pub(in crate::prediction::inter) enum TileJobSlot {
-    Unstarted(DecodeTileWorkUnit, core::num::NonZeroUsize),
-    Paused(DecodeTileWorkUnit, core::num::NonZeroUsize, PausedTile),
+    Pending(
+        DecodeTileWorkUnit,
+        core::num::NonZeroUsize,
+        Option<PausedTile>,
+    ),
     Done(DecodeTileWorkUnit, tile::ParsedTile),
     Segments(TileSegmentIdState),
 }
@@ -274,78 +284,37 @@ impl OpenTile {
         core: &FrameHeaderCore,
         previous_segment_ids: Option<&SegmentIdMapHandle>,
         parse_progress: &tile::ParseProgress,
-        (index, tiles): (usize, usize),
+        position: (usize, usize),
         chunk_units: core::num::NonZeroUsize,
         continue_parsing: impl FnMut() -> bool,
     ) -> Result<TileParseStep> {
-        let step = {
-            let context = &self
-                .params
-                .parse_context(sequence, core, previous_segment_ids);
-            let (cdef, gdf, ccso) = self.states;
-            let parser = tile::TileParser::scheduled(
+        let context = &self
+            .params
+            .parse_context(sequence, core, previous_segment_ids);
+        let parser = match self.start {
+            TileStart::Fresh((cdef, gdf, ccso), parse) => tile::TileParser::scheduled(
                 tile,
                 tile_bytes,
                 context,
                 cdef,
                 gdf,
                 ccso,
-                self.parse,
+                parse,
                 parse_progress,
-                (index, tiles),
-            )?;
-            step_scheduled_parser(
-                parser,
-                tile,
-                context,
-                parse_progress,
-                chunk_units,
-                continue_parsing,
-            )?
+                position,
+            )?,
+            TileStart::Resume(paused) => {
+                paused.0.resume(tile_bytes, tile.tile_byte_span().start)?
+            }
         };
-        Ok(finish_tile_step(self.params, step))
-    }
-}
-
-impl PausedTile {
-    #[expect(clippy::too_many_arguments)]
-    pub(in crate::prediction::inter) fn parse_chunks_while(
-        self,
-        tile: &mut DecodeTileWorkUnit,
-        tile_bytes: &[u8],
-        sequence: &SequenceHeader,
-        core: &FrameHeaderCore,
-        previous_segment_ids: Option<&SegmentIdMapHandle>,
-        parse_progress: &tile::ParseProgress,
-        chunk_units: core::num::NonZeroUsize,
-        continue_parsing: impl FnMut() -> bool,
-    ) -> Result<TileParseStep> {
-        let PausedTileState { params, parser } = *self.0;
-        let step = {
-            let context = &params.parse_context(sequence, core, previous_segment_ids);
-            let parser = parser.resume(tile_bytes, tile.tile_byte_span().start)?;
-            step_scheduled_parser(
-                parser,
-                tile,
-                context,
-                parse_progress,
-                chunk_units,
-                continue_parsing,
-            )?
-        };
-        Ok(finish_tile_step(params, step))
-    }
-}
-
-fn finish_tile_step(params: tile::TileWalkParams, step: ParserStep) -> TileParseStep {
-    match step {
-        ParserStep::Paused(parser) => {
-            TileParseStep::Paused(PausedTile(Box::new(PausedTileState {
-                params,
-                parser: *parser,
-            })))
-        }
-        ParserStep::Finished(parsed) => TileParseStep::Finished(parsed),
+        step_scheduled_parser(
+            parser,
+            tile,
+            context,
+            parse_progress,
+            chunk_units,
+            continue_parsing,
+        )
     }
 }
 
