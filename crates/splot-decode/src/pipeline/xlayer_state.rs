@@ -566,8 +566,9 @@ impl XLayerTable {
         sequence_location: crate::ObuLocation,
         num_ref_frames: usize,
         discard_leading_frames: bool,
+        grain: &mut FilmGrainSlots,
     ) -> Result<()> {
-        let (mut output_effect_state, mut film_grain_slots) = self.take_layer_hls(xlayer);
+        let (mut output_effect_state, mut film_grain_slots) = self.take_layer_hls(xlayer, grain);
         Self::apply_non_global_prefix(
             prefix_obus,
             xlayer,
@@ -675,9 +676,19 @@ impl XLayerTable {
                     .map(|layer| &mut layer.output_effect_state),
             )
     }
-    pub(super) fn take_layer_hls(
+    pub(super) fn retire_grain(self) -> FilmGrainSlots {
+        let mut slots = self
+            .first
+            .map(|layer| layer.film_grain_slots)
+            .unwrap_or_default();
+        slots.retire();
+        slots
+    }
+
+    fn take_layer_hls(
         &mut self,
         xlayer: ExtendedLayerId,
+        grain: &mut FilmGrainSlots,
     ) -> (OutputEffectState, FilmGrainSlots) {
         if let Some(index) = self
             .retired
@@ -689,7 +700,7 @@ impl XLayerTable {
         }
         let mut effects = OutputEffectState::new_for_xlayer(xlayer);
         self.global.sync_effects(&mut effects);
-        (effects, FilmGrainSlots::new())
+        (effects, core::mem::take(grain))
     }
     pub(super) fn is_discarding_leading_frames(&self, xlayer: ExtendedLayerId) -> bool {
         self.get(xlayer)

@@ -189,8 +189,14 @@ pub(super) struct FilmGrainSlots {
 }
 
 impl FilmGrainSlots {
-    pub(super) fn new() -> Self {
-        Self::default()
+    pub(super) fn retire(&mut self) {
+        for slot in &mut self.models {
+            if let Some(slot) = slot.take()
+                && self.retired.len() < MAX_REF_FRAMES
+            {
+                self.retired.push(slot.model);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -250,7 +256,7 @@ impl FilmGrainSlots {
         })?;
         for update in updates {
             let slot = self.models[usize::from(update.slot)].get_or_insert_with(|| FilmGrainSlot {
-                model: Arc::default(),
+                model: self.retired.pop().unwrap_or_default(),
                 embedded_layer_id: envelope.header.embedded_layer_id,
                 temporal_layer_id: envelope.header.temporal_layer_id,
             });
@@ -946,7 +952,7 @@ mod film_grain_layer_tests {
             .iter()
             .find(|o| o.header.obu_type == ObuType::FilmGrain)
             .unwrap();
-        let mut slots = FilmGrainSlots::new();
+        let mut slots = FilmGrainSlots::default();
         let snapshot = |slots: &FilmGrainSlots| {
             slots
                 .active_for_core(obu, &core, &sequence, obu.offset)
@@ -992,6 +998,16 @@ mod film_grain_layer_tests {
         assert_eq!(*third.model, original);
         assert_eq!(Arc::as_ptr(&third.model), address);
         assert_ne!(*second.model, original);
+        slots.retire();
+        assert!(
+            slots
+                .active_for_core(obu, &core, &sequence, obu.offset)
+                .is_err()
+        );
+        assert_eq!(*third.model, original);
+        drop(third);
+        slots.update_from_obu(obu, &sequence).unwrap();
+        assert_eq!(Arc::as_ptr(&snapshot(&slots).model), address);
     }
 
     #[test]
@@ -1033,7 +1049,7 @@ mod film_grain_layer_tests {
             .copied()
             .expect("fixture carries key frame OBU");
         fgm_envelope.header.temporal_layer_id = TemporalLayerId::from_bits(1);
-        let mut slots = FilmGrainSlots::new();
+        let mut slots = FilmGrainSlots::default();
         slots.update_from_obus(&[fgm_envelope], &sequence).unwrap();
         frame_envelope.header.temporal_layer_id = TemporalLayerId::from_bits(1);
         assert!(
@@ -1086,7 +1102,7 @@ mod film_grain_layer_tests {
             .copied()
             .expect("fixture carries key frame OBU");
         fgm_envelope.header.embedded_layer_id = EmbeddedLayerId::from_bits(2);
-        let mut bad_slots = FilmGrainSlots::new();
+        let mut bad_slots = FilmGrainSlots::default();
         assert!(matches!(
             bad_slots.update_from_obus(&[fgm_envelope], &sequence),
             Err(DecodeError::MalformedSource { issue })
@@ -1095,7 +1111,7 @@ mod film_grain_layer_tests {
                     && issue.message().contains("exceeds max_mlayer_id")
         ));
         fgm_envelope.header.embedded_layer_id = EmbeddedLayerId::from_bits(1);
-        let mut slots = FilmGrainSlots::new();
+        let mut slots = FilmGrainSlots::default();
         slots.update_from_obus(&[fgm_envelope], &sequence).unwrap();
         frame_envelope.header.embedded_layer_id = EmbeddedLayerId::from_bits(1);
         assert!(

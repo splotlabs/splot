@@ -895,6 +895,7 @@ mod tests {
                 location,
                 1,
                 false,
+                &mut Default::default(),
             )
             .unwrap();
         layers.get_mut(id).unwrap().scheduler.pending[0] = Some((0, 0));

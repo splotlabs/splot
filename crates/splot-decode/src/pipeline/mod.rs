@@ -1104,6 +1104,7 @@ fn decode_frames_in_order(
     emission_queue.flush(frames)?;
     ring.harvest_all(pools);
     reclaim_unowned_frames(frames, &mut xlayers, emission_queue, ring)?;
+    retained.grain = xlayers.retire_grain();
     Ok(())
 }
 
@@ -1472,6 +1473,7 @@ fn decode_unit<'a>(
                         location(sequence_envelope.offset),
                         num_ref_frames,
                         false,
+                        &mut retained.grain,
                     )?;
                     frames.ensure_capacity_for_layers(xlayers.len(), ring.capacity());
                 }
@@ -1888,6 +1890,7 @@ fn decode_unit<'a>(
                         sequence_location,
                         key_num_ref_frames,
                         !starts_new_sequence,
+                        &mut retained.grain,
                     )?;
                     frames.ensure_capacity_for_layers(xlayers.len(), ring.capacity());
                 } else {
