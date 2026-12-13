@@ -1627,8 +1627,6 @@ impl ParseProgress {
         &self,
         target: &mut crate::filters::wienerns_lr::FrameFilterRecords,
     ) {
-        // The parser fills only the restoration lists. With deblocking off,
-        // lossless segments can still need the block lists.
         let mut records = self.records.lock();
         debug_assert!(target.tx_skip_records.is_empty());
         debug_assert!(target.deblock_blocks.is_empty() && target.chroma_deblock_blocks.is_empty());
