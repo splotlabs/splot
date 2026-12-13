@@ -56,7 +56,16 @@ impl DecodedFrameHash {
 
     /// Returns the digest as 64 lowercase hexadecimal characters.
     pub fn to_hex(&self) -> String {
-        self.to_string()
+        let mut hex = String::with_capacity(2 * Self::BYTE_LEN);
+        hex.extend(self.hex_digits());
+        hex
+    }
+
+    fn hex_digits(&self) -> impl Iterator<Item = char> {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        self.0
+            .iter()
+            .flat_map(|&byte| [byte >> 4, byte & 15].map(|n| char::from(DIGITS[usize::from(n)])))
     }
 }
 
@@ -68,10 +77,8 @@ impl AsRef<[u8]> for DecodedFrameHash {
 
 impl fmt::Display for DecodedFrameHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        use fmt::Write;
+        self.hex_digits().try_for_each(|digit| f.write_char(digit))
     }
 }
 
