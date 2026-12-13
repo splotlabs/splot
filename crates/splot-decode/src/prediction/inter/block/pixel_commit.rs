@@ -17,16 +17,18 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
     row: &mut ReconRow,
     expected_ordinal: &mut usize,
     decoded_any: &mut bool,
+    motion_owed: bool,
     scratch: &mut deferred_recon::InterReconScratch<T>,
     mut workspace: Option<&mut CurrentFrameWorkspace<T>>,
     block_decoded: &mut TileBlockDecodedState,
     shared: &deferred_recon::ReconShared<'_, T>,
 ) -> Result<()> {
+    if row.ordinal != *expected_ordinal {
+        return Err(super::tile::invalid_inter_tile_scheduling_state());
+    }
     let mut has_intra = false;
     let result = (|| {
         *expected_ordinal = expected_ordinal.saturating_add(1);
-        let row_has_entries = !row.superblocks.is_empty();
-        let motion_owed = !row.precomputed;
         let mut precompute_error = row.take_precompute_error();
         let ReconRow {
             superblocks,
@@ -119,7 +121,7 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
         if let Some((_, error)) = precompute_error {
             return Err(error);
         }
-        *decoded_any |= row_has_entries;
+        *decoded_any |= !superblocks.is_empty();
         residual_planes.clear();
         superblocks.clear();
         entries.clear();

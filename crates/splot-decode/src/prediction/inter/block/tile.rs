@@ -614,7 +614,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         recon_row.tile = self.tile;
         recon_row.full_sb_row = span == WalkSpan::Row;
         recon_row.last_intrabc_sb = None;
-        recon_row.precomputed = false;
         recon_row.failure = ReconRowFailure::None;
         self.parser_ordinal = self.parser_ordinal.saturating_add(1);
         recon_row.residual_planes.frame = self.frame;
@@ -934,7 +933,6 @@ pub(crate) struct ReconRow {
     pub(super) filter_records: TileFilterRecords,
     pub(super) full_sb_row: bool,
     pub(super) last_intrabc_sb: Option<usize>,
-    pub(super) precomputed: bool,
     failure: ReconRowFailure,
 }
 
@@ -1185,7 +1183,7 @@ fn precompute_recon_row<T: ReconSample>(
         current_order_hint,
         ..
     } = *context.params;
-    'superblocks: for superblock in &row.superblocks {
+    'superblocks: for superblock in &mut row.superblocks {
         let entry_start = superblock.entries.start;
         let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else {
             break;
@@ -1262,8 +1260,10 @@ fn precompute_recon_row<T: ReconSample>(
                 break 'superblocks;
             }
         }
+        if !skipped_any {
+            superblock.entries.end = entry_start;
+        }
     }
-    row.precomputed = true;
 }
 
 pub(in crate::prediction::inter) struct ParsedTile {
@@ -1934,14 +1934,12 @@ pub(super) fn decode_tiles<T: ReconSample>(
                     &row.residual_blocks,
                     context.sequence.general.chroma_format_idc,
                 )?;
-                if row.ordinal != parsed {
-                    return Err(invalid_inter_tile_scheduling_state());
-                }
                 pixel_commit::replay_recon_row::<T, true>(
                     backend,
                     row,
                     &mut parsed,
                     &mut decoded_any,
+                    true,
                     scratch,
                     Some(&mut workspace),
                     &mut block_decoded,
