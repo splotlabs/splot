@@ -214,12 +214,12 @@ impl<W: FrameWork + Clone> Core<W> {
     }
 
     fn take_tracker(spares: &mut Vec<Arc<FrameTracker>>) -> Arc<FrameTracker> {
-        if let Some(mut tracker) = spares.pop()
-            && let Some(inner) = Arc::get_mut(&mut tracker)
-        {
-            *inner.running.get_mut() = 0;
-            *inner.done.get_mut() = false;
-            return tracker;
+        for index in (0..spares.len()).rev() {
+            if let Some(inner) = Arc::get_mut(&mut spares[index]) {
+                *inner.running.get_mut() = 0;
+                *inner.done.get_mut() = false;
+                return spares.swap_remove(index);
+            }
         }
         Arc::new(FrameTracker::default())
     }
@@ -635,6 +635,24 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(sched.parked_workers(), target);
+    }
+
+    #[test]
+    fn tracker_reuse_waits_for_the_last_reader() {
+        let held = Arc::new(FrameTracker::default());
+        held.done.store(true, Ordering::Relaxed);
+        let free = Arc::new(FrameTracker::default());
+        let free_ptr = Arc::as_ptr(&free);
+        let held_ptr = Arc::as_ptr(&held);
+        let mut spares = vec![free, Arc::clone(&held)];
+        let first = Core::<Arc<BarrierBurst>>::take_tracker(&mut spares);
+        assert_eq!(Arc::as_ptr(&first), free_ptr);
+        assert!(held.done.load(Ordering::Relaxed));
+        drop(held);
+        let second = Core::<Arc<BarrierBurst>>::take_tracker(&mut spares);
+        assert_eq!(Arc::as_ptr(&second), held_ptr);
+        assert!(!second.done.load(Ordering::Relaxed));
+        assert!(spares.is_empty());
     }
 
     #[test]
