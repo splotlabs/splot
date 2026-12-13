@@ -4,7 +4,6 @@
 //! Inter block filter-record handoff.
 
 use splot_core::headers::sequence::ChromaFormatIdc;
-use splot_core::tables::conversion::{TX_HEIGHT, TX_WIDTH};
 
 use super::tile::TileFilterRecords;
 use super::*;
@@ -170,6 +169,10 @@ impl InterDeblockLeaf {
             chroma_ref.col(),
             super::residual::max_tx_size(chroma_ref.size().index())?,
         );
+        let chroma_size = || {
+            get_plane_residual_size(chroma_ref.size(), 1, sub_x, sub_y)
+                .ok_or_else(super::residual::residual_geometry_error)
+        };
         let Some(residual) = residual else {
             if needs.tx_skip {
                 tx_skip_records.push(WienerNsLrTxSkipTransformRecord::skipped_block(
@@ -179,33 +182,13 @@ impl InterDeblockLeaf {
             if !needs.deblock {
                 return Ok(());
             }
-            let tx_size =
-                super::residual::fixed_inter_residual_tx_size(self.size.index(), lossless)?;
-            let tx_w4 = super::residual::tx_size_dimension(&TX_WIDTH, tx_size)? / MI_SIZE;
-            let tx_h4 = super::residual::tx_size_dimension(&TX_HEIGHT, tx_size)? / MI_SIZE;
-            let [n4h, n4w] = self.size.num_4x4();
-            for row4 in crate::support::step_range(0..n4h, tx_h4) {
-                for col4 in crate::support::step_range(0..n4w, tx_w4) {
-                    let luma = crate::filters::deblock::DeblockBlock {
-                        r: (row + row4) as u16,
-                        c: (col + col4) as u16,
-                        n4w: tx_w4 as u8,
-                        n4h: tx_h4 as u8,
-                        tx: tx_size as u8,
-                        skip: true,
-                        lossless,
-                        qindex,
-                        prediction: luma_prediction,
-                        sub_pu_size,
-                    };
-                    deblock_blocks.push(luma);
-                }
-            }
+            self.record_skipped(deblock_blocks, luma_prediction, self.size, (false, false))?;
             if self.has_chroma {
-                self.record_skipped_chroma(
+                self.record_skipped(
                     chroma_deblock_blocks,
-                    (sub_x, sub_y),
                     chroma_prediction,
+                    chroma_size()?,
+                    (sub_x, sub_y),
                 )?;
             }
             return Ok(());
@@ -213,10 +196,8 @@ impl InterDeblockLeaf {
         let inherited_chroma =
             chroma_ref.row() != row || chroma_ref.col() != col || chroma_ref.size() != self.size;
         if needs.deblock && self.has_chroma && inherited_chroma {
-            let chroma_plane_size = get_plane_residual_size(chroma_ref.size(), 1, sub_x, sub_y)
-                .ok_or_else(super::residual::residual_geometry_error)?;
             let chroma_tx =
-                super::residual::fixed_inter_residual_tx_size(chroma_plane_size.index(), lossless)?;
+                super::residual::fixed_inter_residual_tx_size(chroma_size()?.index(), lossless)?;
             let [chroma_n4h, chroma_n4w] = chroma_ref.size().num_4x4();
             let block = crate::filters::deblock::DeblockBlock {
                 r: chroma_ref.row() as u16,
@@ -236,17 +217,14 @@ impl InterDeblockLeaf {
             .blocks(residual_blocks)
             .ok_or(DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
         for block in blocks {
-            let (log2_width, log2_height) = super::super::inter_residual_log2(block)
-                .map_err(|_| super::residual::residual_geometry_error())?;
+            let tx = super::residual::tx_shape(usize::from(block.tx_size))?;
             match block.plane {
                 ReconPlaneId::Y => {
-                    let tx_w4 = (1usize << log2_width) / MI_SIZE;
-                    let tx_h4 = (1usize << log2_height) / MI_SIZE;
                     let luma = crate::filters::deblock::DeblockBlock {
                         r: block.y / MI_SIZE as u16,
                         c: block.x / MI_SIZE as u16,
-                        n4w: tx_w4 as u8,
-                        n4h: tx_h4 as u8,
+                        n4w: tx.width4() as u8,
+                        n4h: tx.height4() as u8,
                         tx: block.tx_size,
                         skip: false,
                         lossless,
@@ -262,7 +240,7 @@ impl InterDeblockLeaf {
                             usize::from(block.x),
                             usize::from(block.y),
                             usize::from(block.tx_size),
-                            Some((log2_width, log2_height)),
+                            Some(tx),
                             chroma_subsampling,
                             qindex,
                             lossless,
@@ -279,42 +257,33 @@ impl InterDeblockLeaf {
         Ok(())
     }
 
-    fn record_skipped_chroma(
+    fn record_skipped(
         &self,
-        chroma_deblock_blocks: &mut crate::filters::deblock::ChromaDeblockRecords,
-        chroma_subsampling: (bool, bool),
-        chroma_prediction: crate::filters::deblock::DeblockPredictionUnit,
+        records: &mut Vec<crate::filters::deblock::DeblockBlock>,
+        prediction: crate::filters::deblock::DeblockPredictionUnit,
+        size: BlockSize,
+        (sub_x, sub_y): (bool, bool),
     ) -> Result<()> {
-        let (sub_x, sub_y) = chroma_subsampling;
-        let plane_size = get_plane_residual_size(self.chroma_ref.size(), 1, sub_x, sub_y)
-            .ok_or_else(super::residual::residual_geometry_error)?;
-        let chroma_tx =
-            super::residual::fixed_inter_residual_tx_size(plane_size.index(), self.lossless)?;
-        let width = plane_size.width_samples();
-        let height = plane_size.height_samples();
-        let tx_width = super::residual::tx_size_dimension(&TX_WIDTH, chroma_tx)?;
-        let tx_height = super::residual::tx_size_dimension(&TX_HEIGHT, chroma_tx)?;
-        let base_x = (self.chroma_ref.col() >> usize::from(sub_x)) * MI_SIZE;
-        let base_y = (self.chroma_ref.row() >> usize::from(sub_y)) * MI_SIZE;
-        let subsampling = (u32::from(sub_x), u32::from(sub_y));
-        for y in crate::support::step_range(0..height, tx_height) {
-            for x in crate::support::step_range(0..width, tx_width) {
-                if let Some(mut record) =
-                    crate::filters::wienerns_lr::chroma_transform_deblock_block(
-                        base_x + x,
-                        base_y + y,
-                        chroma_tx,
-                        None,
-                        subsampling,
-                        self.qindex,
-                        self.lossless,
-                    )
-                {
-                    record.prediction = chroma_prediction;
-                    record.sub_pu_size = self.sub_pu_size;
-                    record.skip = true;
-                    chroma_deblock_blocks.push(record);
-                }
+        let tx_size = super::residual::fixed_inter_residual_tx_size(size.index(), self.lossless)?;
+        let tx = super::residual::tx_shape(tx_size)?;
+        let (sx, sy) = (usize::from(sub_x), usize::from(sub_y));
+        let row = usize::from(prediction.base_r) >> sy;
+        let col = usize::from(prediction.base_c) >> sx;
+        let [height, width] = size.num_4x4();
+        for y in crate::support::step_range(0..height, tx.height4()) {
+            for x in crate::support::step_range(0..width, tx.width4()) {
+                records.push(crate::filters::deblock::DeblockBlock {
+                    r: ((row + y) << sy) as u16,
+                    c: ((col + x) << sx) as u16,
+                    n4w: (tx.width4() << sx) as u8,
+                    n4h: (tx.height4() << sy) as u8,
+                    tx: tx_size as u8,
+                    skip: true,
+                    lossless: self.lossless,
+                    qindex: self.qindex,
+                    prediction,
+                    sub_pu_size: self.sub_pu_size,
+                });
             }
         }
         Ok(())
@@ -325,11 +294,11 @@ impl InterDeblockLeaf {
 mod tests {
 
     use super::*;
+    use splot_core::tables::conversion::TX_HEIGHT;
 
     #[test]
     fn skipped_64x128_420_chroma_keeps_one_transform_across_luma_chunks() {
         let mut records = crate::filters::deblock::ChromaDeblockRecords::default();
-        let prediction = crate::filters::deblock::DeblockPredictionUnit::new(128, 96, 0);
 
         InterDeblockLeaf::new(
             &DecodeBlockFrontier::shared_leaf(128, 96, BlockSize::new(13).unwrap()),
@@ -338,7 +307,14 @@ mod tests {
             200,
             false,
         )
-        .record_skipped_chroma(&mut records, (true, true), prediction)
+        .record_into(
+            &mut Vec::new(),
+            &mut records,
+            &mut Vec::new(),
+            crate::filters::wienerns_lr::FilterRecordNeeds::ALL,
+            ChromaFormatIdc::Yuv420,
+            &[],
+        )
         .unwrap();
 
         assert_eq!(records.len(), 1);
@@ -347,6 +323,14 @@ mod tests {
         assert_eq!((record.n4h, record.n4w), (32, 16));
         assert!(record.skip);
         assert_eq!(record.qindex, 200);
+        assert_eq!(
+            (record.prediction.base_r, record.prediction.base_c),
+            (128, 96)
+        );
+        assert_eq!(
+            record.sub_pu_size,
+            Some(crate::filters::deblock::DeblockSubPuSize::square(4))
+        );
     }
 
     /// § 5.20.6.1 gives a skipped lossless inter block `TxSize = TX_4X4` and

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::prediction::inter::{
-    OwnedTrajectoryFields, OwnedTrajectoryScratch, ReconRow, StoredTemporalCell,
-    TemporalMotionBlock, TemporalMvContext, TileParsePool,
+    OwnedTrajectoryFields, OwnedTrajectoryScratch, ReconRow, StoredTemporalCell, TemporalMvContext,
+    TileParsePool,
 };
 
 /// Stores `value` into an empty mutex-guarded slot, failing with `err` if already occupied.
@@ -29,9 +29,6 @@ pub(crate) fn restore_slot<T>(
 pub(crate) type TemporalCellPool = Mutex<Vec<Vec<StoredTemporalCell>>>;
 pub(crate) type SegmentIdCellPool = Mutex<Vec<Vec<u8>>>;
 
-/// A frame walk's temporal context and motion records.
-pub(crate) type WalkTemporal = (TemporalMvContext, Vec<TemporalMotionBlock>);
-
 /// The storage one decode's finished work leaves for the work behind it.
 #[derive(Default)]
 pub(crate) struct DecodeBuffers {
@@ -44,7 +41,7 @@ pub(crate) struct DecodeBuffers {
     /// Spent filter stripe windows of every frame: a frame's frontier fills only the few stripes its filters have not run yet.
     pub(crate) filter_windows: Mutex<Vec<splot_recon::RetiredFramePlanes>>,
     /// One walk's temporal state for the whole decode: the inter and TIP output walks take turns, so a copy per walk or lane is memory nobody reads.
-    walk_temporal: Mutex<Option<WalkTemporal>>,
+    walk_temporal: Mutex<Option<TemporalMvContext>>,
     trajectory_scratch: Mutex<Vec<OwnedTrajectoryScratch>>,
     trajectory_fields: Mutex<Vec<OwnedTrajectoryFields>>,
     temporal_cells: Arc<TemporalCellPool>,
@@ -111,14 +108,10 @@ impl DecodeBuffers {
 
     /// Lends the decode's walk temporal state to one walk, or a new one when another walk holds it or there are no decode buffers.
     pub(crate) fn lend_temporal(buffers: Option<&Self>) -> TemporalLease<'_> {
-        let (temporal, records) = buffers
+        let temporal = buffers
             .and_then(|buffers| buffers.walk_temporal.lock().take())
-            .unwrap_or_else(|| (TemporalMvContext::empty(), Vec::new()));
-        TemporalLease {
-            buffers,
-            temporal,
-            records,
-        }
+            .unwrap_or_else(TemporalMvContext::empty);
+        TemporalLease { buffers, temporal }
     }
     pub(crate) fn take_trajectory_scratch(&self) -> OwnedTrajectoryScratch {
         self.trajectory_scratch.lock().pop().unwrap_or_default()
@@ -153,14 +146,13 @@ impl DecodeBuffers {
 pub(crate) struct TemporalLease<'a> {
     buffers: Option<&'a DecodeBuffers>,
     pub(crate) temporal: TemporalMvContext,
-    pub(crate) records: Vec<TemporalMotionBlock>,
 }
 
 impl Drop for TemporalLease<'_> {
     fn drop(&mut self) {
         if let Some(buffers) = self.buffers {
             let temporal = core::mem::replace(&mut self.temporal, TemporalMvContext::empty());
-            *buffers.walk_temporal.lock() = Some((temporal, core::mem::take(&mut self.records)));
+            *buffers.walk_temporal.lock() = Some(temporal);
         }
     }
 }

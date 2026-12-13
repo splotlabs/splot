@@ -10,7 +10,7 @@
 //! §7.13.2.17 intra edge-filter-strength selection and the §7.17 chroma-transform
 //! deblock helper used by the surrounding filter code.
 
-use splot_core::tables::conversion::{TX_HEIGHT_LOG2, TX_WIDTH_LOG2};
+use crate::tile::block_context::TxShape;
 use splot_recon::{BitDepth, CurrentFrameWorkspace, DecodedFrame, PlaneId, ReconSample};
 use std::sync::Arc;
 
@@ -1970,25 +1970,20 @@ pub(crate) fn chroma_transform_deblock_block(
     x: usize,
     y: usize,
     chroma_tx: usize,
-    log2_dimensions: Option<(u32, u32)>,
+    shape: Option<TxShape>,
     (sub_x, sub_y): (u32, u32),
     qindex: u16,
     lossless: bool,
 ) -> Option<crate::filters::deblock::DeblockBlock> {
-    let (log2_w, log2_h) = log2_dimensions.or_else(|| {
-        Some((
-            *TX_WIDTH_LOG2.get(chroma_tx)? as u32,
-            *TX_HEIGHT_LOG2.get(chroma_tx)? as u32,
-        ))
-    })?;
+    let shape = shape.or_else(|| TxShape::from_tx_size(chroma_tx))?;
     let (scale_x, scale_y) = (1usize.checked_shl(sub_x)?, 1usize.checked_shl(sub_y)?);
     let r = (y / MI_SIZE).saturating_mul(scale_y);
     let c = (x / MI_SIZE).saturating_mul(scale_x);
     Some(crate::filters::deblock::DeblockBlock {
         r: r as u16,
         c: c as u16,
-        n4w: (1usize << log2_w >> 2).max(1).saturating_mul(scale_x) as u8,
-        n4h: (1usize << log2_h >> 2).max(1).saturating_mul(scale_y) as u8,
+        n4w: shape.width4().saturating_mul(scale_x) as u8,
+        n4h: shape.height4().saturating_mul(scale_y) as u8,
         tx: chroma_tx as u8,
         skip: false,
         lossless,

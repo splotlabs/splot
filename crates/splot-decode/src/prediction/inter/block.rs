@@ -18,7 +18,7 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::{ChromaFormatIdc, DrlReorder, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
-use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, TX_HEIGHT, TX_WIDTH};
+use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, TX_WIDTH};
 use splot_recon::PlaneId as ReconPlaneId;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, IDENTITY_WARP_PARAMS, InterIntraMode,
@@ -1505,10 +1505,6 @@ fn decode_block(
                     slots,
                     PendingIntrabcBlock {
                         frontier: *frontier,
-                        n4w,
-                        n4h,
-                        mi_rows: params.mi_rows,
-                        mi_cols: params.mi_cols,
                         info,
                         residual,
                         segment_id,
@@ -1636,6 +1632,12 @@ fn decode_block(
         usize::from(segment_id),
         delta_q_state.qindex_u32(),
     );
+    let store_inter = |index| {
+        store(
+            GeneralIntraLeafMode::no_luma_mode(),
+            EntryState::Slot(index),
+        )
+    };
     if skip_mode == 1 {
         return compound_path::decode_skip_mode_inter_block(
             work_unit,
@@ -1646,12 +1648,7 @@ fn decode_block(
             &neighbour_ctx,
             (skip, segment_id, block_qindex),
         )
-        .map(|index| {
-            store(
-                GeneralIntraLeafMode::no_luma_mode(),
-                EntryState::Slot(index),
-            )
-        });
+        .map(store_inter);
     }
     let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
     let tip_frame_mode = params.tip_frame_mode;
@@ -1685,12 +1682,7 @@ fn decode_block(
             n4w,
             n4h,
         )
-        .map(|index| {
-            store(
-                GeneralIntraLeafMode::no_luma_mode(),
-                EntryState::Slot(index),
-            )
-        });
+        .map(store_inter);
     }
 
     let ref_frame0: i8 = if tip_ref {
@@ -1802,12 +1794,7 @@ fn decode_block(
             (n4w, n4h),
             (skip, segment_id, block_qindex),
         )
-        .map(|index| {
-            store(
-                GeneralIntraLeafMode::no_luma_mode(),
-                EntryState::Slot(index),
-            )
-        });
+        .map(store_inter);
     }
 
     let single_mode = if segment_forces_globalmv {
@@ -1973,12 +1960,7 @@ fn decode_block(
         (n4w, n4h),
         (skip, segment_id, block_qindex),
     )
-    .map(|index| {
-        store(
-            GeneralIntraLeafMode::no_luma_mode(),
-            EntryState::Slot(index),
-        )
-    })
+    .map(store_inter)
 }
 
 /// An encoder candidate's block before § 7.12 resolution writes its motion.

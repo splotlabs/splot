@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use splot_core::tables::conversion::TX_HEIGHT;
 
 use crate::bitstream::tile_payload::{encode_symbol_sequence, make_test_work_unit};
 
@@ -45,7 +46,7 @@ fn residual_block_allocation_failure_is_operational() {
 
 #[test]
 fn residual_table_bounds_failure_is_typed_coefficient_state() {
-    let error = tx_size_dimension(&[], 0).unwrap_err();
+    let error = tx_shape(usize::MAX).unwrap_err();
 
     assert!(matches!(
         error,

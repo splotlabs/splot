@@ -25,10 +25,6 @@ use crate::block_evidence::{
 
 pub(super) struct PendingIntrabcBlock {
     pub(super) frontier: DecodeBlockFrontier,
-    pub(super) n4w: usize,
-    pub(super) n4h: usize,
-    pub(super) mi_rows: usize,
-    pub(super) mi_cols: usize,
     pub(super) info: crate::filters::wienerns_lr::intrabc_records::PendingIntrabcInfo,
     pub(super) residual: Option<InterResidual>,
     pub(super) segment_id: u8,
@@ -145,28 +141,16 @@ fn resolve_parsed_leaves_inner<const LOCAL_IBC: bool>(
                         ibc.finish_large_leaf(mi_row, mi_col, n4w, n4h, superblock.bru_inactive);
                     }
                 }
-                LeafSlot::PendingIntrabc(_) => {
-                    let LeafSlot::PendingIntrabc(block) = core::mem::replace(slot, LeafSlot::Spent)
-                    else {
-                        return Err(invalid_inter_tile_scheduling_state());
-                    };
-                    if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() {
-                        ibc.enter_leaf(
-                            block.frontier.r,
-                            block.frontier.c,
-                            block.n4w,
-                            block.n4h,
-                            superblock.bru_inactive,
-                        );
-                    }
+                LeafSlot::PendingIntrabc(block) => {
                     *slot = LeafSlot::Intrabc(resolve_pending_intrabc(
                         block,
                         state,
                         intrabc_sb_h4,
-                        superblock.allow_extra_ibc_range,
+                        superblock,
+                        LOCAL_IBC,
                     )?);
                 }
-                LeafSlot::Inter(_) | LeafSlot::Intrabc(_) | LeafSlot::Spent => {}
+                LeafSlot::Inter(_) | LeafSlot::Intrabc(_) => {}
             }
         }
     }
@@ -178,10 +162,11 @@ pub fn effective_intrabc_sb_h4(sb_h4: usize, frame_is_intra: bool) -> usize {
 }
 
 fn resolve_pending_intrabc(
-    pending: PendingIntrabcBlock,
+    pending: &mut PendingIntrabcBlock,
     state: &mut MvResolutionState<'_>,
     sb_h4: usize,
-    allow_extra_ibc_range: bool,
+    superblock: &super::tile::ReconSuperblock,
+    local_ibc: bool,
 ) -> Result<intrabc::IntrabcReconCommand> {
     use crate::filters::wienerns_lr::intrabc_records::resolve_pending_intrabc_info;
     use crate::filters::wienerns_lr::intrabc_ref_mv_stack::{
@@ -190,12 +175,8 @@ fn resolve_pending_intrabc(
 
     let PendingIntrabcBlock {
         frontier,
-        n4w,
-        n4h,
-        mi_rows,
-        mi_cols,
         info,
-        residual,
+        ref mut residual,
         segment_id,
         qindex,
         luma_use_tcq,
@@ -203,7 +184,11 @@ fn resolve_pending_intrabc(
         subsampling,
         avail_up,
         avail_left,
-    } = pending;
+    } = *pending;
+    let [n4h, n4w] = frontier.b_size.num_4x4();
+    if local_ibc && let Some(ibc) = state.ibc_local.as_mut() {
+        ibc.enter_leaf(frontier.r, frontier.c, n4w, n4h, superblock.bru_inactive);
+    }
     let block = MvBlockContext {
         mi_row: frontier.r,
         mi_col: frontier.c,
@@ -212,8 +197,8 @@ fn resolve_pending_intrabc(
         sb_h4,
         ref_frame0: INTRABC_REF_FRAME,
         ref_frame1: None,
-        mi_rows,
-        mi_cols,
+        mi_rows: state.mi_rows,
+        mi_cols: state.mi_cols,
     };
     let spatial = state
         .grid
@@ -262,7 +247,7 @@ fn resolve_pending_intrabc(
         state.core,
         &frontier,
         (n4w, n4h),
-        (sb_h4, allow_extra_ibc_range),
+        (sb_h4, superblock.allow_extra_ibc_range),
         info,
         state.ibc_local.as_deref(),
         state.tile_offset,
@@ -293,7 +278,7 @@ fn resolve_pending_intrabc(
     }
     let command = intrabc::IntrabcReconCommand::new(
         prediction,
-        residual,
+        residual.take(),
         segment_id,
         qindex,
         luma_use_tcq,

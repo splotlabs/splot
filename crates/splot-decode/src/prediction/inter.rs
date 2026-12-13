@@ -24,7 +24,7 @@ use splot_recon::{
 use crate::bitstream::byte_stream::SourceBytes;
 use crate::bitstream::tile_payload::{
     CoeffBlock, FrameCdfSubset, FrameQuantizerDeltasScope, FrameSegmentIdMap,
-    GeneralIntraResidualError, ResidualScratch, add_cctx_pair_residual_in_place_with,
+    GeneralIntraResidualError, add_cctx_pair_residual_in_place_with,
     reconstruct_inter_coeff_block_residual_rect_into_with, with_residual_scratch,
 };
 use crate::error::{DecodeError, DecodeHeaderStateError, DecodeReferenceStateError};
@@ -967,28 +967,19 @@ pub(crate) fn add_inter_residual_to_workspace<T: ReconSample>(
             if block.cctx_pair_delta < 0 {
                 continue;
             }
-            if block.plane == ReconPlaneId::U
-                && let Some(cctx_type) = block.coeffs.cctx_type().filter(|&kind| kind != 0)
+            let pair = if block.plane == ReconPlaneId::U
+                && let Some(kind) = block.coeffs.cctx_type().filter(|&kind| kind != 0)
             {
-                let v_block = inter_residual_chroma_pair(blocks, index, block)
+                let v = inter_residual_chroma_pair(blocks, index, block)
                     .ok_or(DecodeHeaderStateError::MissingInterResidualCctxPair)?;
-                reconstruct_inter_residual_chroma_cctx_pair(
-                    backend,
-                    sink,
-                    scratch,
-                    [block, v_block],
-                    residual_coeffs,
-                    qindex,
-                    cctx_type,
-                    use_ddt,
-                    bit_depth,
-                )
-                .map_err(|error| inter_residual_reconstruction_error(&error))?;
-                continue;
-            }
-            let (log2_width, log2_height) = inter_residual_log2(block)
-                .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-            if block.coeffs.eob == 0 {
+                Some((v, kind))
+            } else {
+                None
+            };
+            let (log2_width, log2_height) =
+                crate::residual::pipeline::tx_size_log2(usize::from(block.tx_size))
+                    .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+            if block.coeffs.eob == 0 && pair.is_none() {
                 #[cfg(feature = "block-evidence")]
                 crate::block_evidence::stages::skip_inter_residual(
                     block,
@@ -998,21 +989,38 @@ pub(crate) fn add_inter_residual_to_workspace<T: ReconSample>(
             }
             let coeffs = CoeffBlock::new(&block.coeffs, residual_coeffs)
                 .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-            let block_size = IntraRectBlockSize::new(log2_width as u8, log2_height as u8)?;
-            reconstruct_inter_coeff_block_residual_rect_into_with(
-                backend,
-                sink,
-                scratch,
-                coeffs,
-                block.plane,
-                usize::from(block.x),
-                usize::from(block.y),
-                block_size,
-                qindex,
-                block.plane == ReconPlaneId::Y && luma_use_tcq,
-                use_ddt,
-                sample_depth,
-            )
+            let size = IntraRectBlockSize::new(log2_width as u8, log2_height as u8)?;
+            let (x, y) = (usize::from(block.x), usize::from(block.y));
+            if let Some((v, kind)) = pair {
+                let v = CoeffBlock::new(&v.coeffs, residual_coeffs)
+                    .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+                add_cctx_pair_residual_in_place_with(
+                    backend,
+                    sink,
+                    scratch,
+                    [coeffs, v],
+                    (x, y, size),
+                    qindex,
+                    kind,
+                    use_ddt,
+                    bit_depth,
+                )
+            } else {
+                reconstruct_inter_coeff_block_residual_rect_into_with(
+                    backend,
+                    sink,
+                    scratch,
+                    coeffs,
+                    block.plane,
+                    x,
+                    y,
+                    size,
+                    qindex,
+                    block.plane == ReconPlaneId::Y && luma_use_tcq,
+                    use_ddt,
+                    sample_depth,
+                )
+            }
             .map_err(|error| inter_residual_reconstruction_error(&error))?;
         }
         Ok(())
@@ -1067,53 +1075,6 @@ fn is_matching_inter_residual_v_block(u: &InterResidualBlock, v: &InterResidualB
     v.plane == ReconPlaneId::V && u.x == v.x && u.y == v.y && u.tx_size == v.tx_size
 }
 
-#[expect(clippy::too_many_arguments)]
-#[inline(never)]
-fn reconstruct_inter_residual_chroma_cctx_pair<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
-    scratch: &mut ResidualScratch,
-    [u, v]: [&InterResidualBlock; 2],
-    residual_coeffs: &[i32],
-    qindex: u32,
-    cctx_type: usize,
-    use_ddt: bool,
-    bit_depth: BitDepth,
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let (log2_width, log2_height) = inter_residual_log2(u).map_err(|table| {
-        GeneralIntraResidualError::TransformPartitionGeometry {
-            table,
-            index: usize::from(u.tx_size),
-        }
-    })?;
-    let size = splot_recon::IntraRectBlockSize::new(
-        u8::try_from(log2_width).unwrap_or(u8::MAX),
-        u8::try_from(log2_height).unwrap_or(u8::MAX),
-    )?;
-    let coeffs = crate::bitstream::tile_payload::CoeffBlock::new;
-    add_cctx_pair_residual_in_place_with(
-        backend,
-        sink,
-        scratch,
-        [
-            coeffs(&u.coeffs, residual_coeffs)?,
-            coeffs(&v.coeffs, residual_coeffs)?,
-        ],
-        (usize::from(u.x), usize::from(u.y), size),
-        qindex,
-        cctx_type,
-        use_ddt,
-        bit_depth,
-    )
-}
-
-fn inter_residual_log2(
-    block: &InterResidualBlock,
-) -> core::result::Result<(u32, u32), &'static str> {
-    let shape = crate::tile::block_context::TxShape::from_tx_size(usize::from(block.tx_size))
-        .ok_or("Tx_Width_Log2")?;
-    Ok((shape.width_log2(), shape.height_log2()))
-}
 #[derive(Clone, Debug)]
 pub struct InterBlock {
     pub ref_frame0: i8,

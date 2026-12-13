@@ -438,7 +438,8 @@ impl InterReconCommand {
                     let Some(storage) = storage else {
                         return false;
                     };
-                    let Ok((log2_width, log2_height)) = super::super::inter_residual_log2(block)
+                    let Ok((log2_width, log2_height)) =
+                        crate::residual::pipeline::tx_size_log2(usize::from(block.tx_size))
                     else {
                         return false;
                     };

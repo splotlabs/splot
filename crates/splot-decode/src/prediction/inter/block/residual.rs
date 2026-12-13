@@ -51,8 +51,8 @@ impl InterLumaTxTypeMap {
     }
 
     pub fn update(&mut self, row: usize, col: usize, tx_size: usize, tx_type: usize) -> Result<()> {
-        let tx_w4 = tx_size_dimension(&TX_WIDTH, tx_size)? / MI_SIZE;
-        let tx_h4 = tx_size_dimension(&TX_HEIGHT, tx_size)? / MI_SIZE;
+        let tx = tx_shape(tx_size)?;
+        let (tx_w4, tx_h4) = (tx.width4(), tx.height4());
         let tx_type = u8::try_from(tx_type).map_err(|_| residual_geometry_error())?;
         if self.values.is_empty() {
             if tx_type == DCT_DCT as u8 {
@@ -333,8 +333,8 @@ fn read_inter_residual_luma_chunk(
         }
         return Ok(());
     }
-    let tx_w4 = tx_size_dimension(&TX_WIDTH, tx_size)? / MI_SIZE;
-    let tx_h4 = tx_size_dimension(&TX_HEIGHT, tx_size)? / MI_SIZE;
+    let tx = tx_shape(tx_size)?;
+    let (tx_w4, tx_h4) = (tx.width4(), tx.height4());
     let tx_fills_block = tx_w4 == block_n4w && tx_h4 == block_n4h;
     let mut y4 = luma_chunk_y4;
     while y4 < chunk_end_y4 {
@@ -485,8 +485,8 @@ impl InterChromaGroup {
         if subsampling_y && chunk_y + 1 < (block_h4 >> 4).max(1) && !lossless {
             num4x4_h <<= 1;
         }
-        let tx_w4 = tx_size_dimension(&TX_WIDTH, tx_size)? / MI_SIZE;
-        let tx_h4 = tx_size_dimension(&TX_HEIGHT, tx_size)? / MI_SIZE;
+        let tx = tx_shape(tx_size)?;
+        let (tx_w4, tx_h4) = (tx.width4(), tx.height4());
         Ok(Self {
             tx_size,
             cctx_allowed,
@@ -500,7 +500,7 @@ impl InterChromaGroup {
                 (chunk_y << 4) >> usize::from(subsampling_y),
             ),
             extent: (num4x4_w, num4x4_h),
-            step: (tx_w4.max(1), tx_h4.max(1)),
+            step: (tx_w4, tx_h4),
         })
     }
 
@@ -541,8 +541,8 @@ pub fn inter_residual_units(
         frontier.b_size
     };
     let tx_size = max_tx_size(frontier.b_size.index())?;
-    let tx_w4 = (tx_size_dimension(&TX_WIDTH, tx_size)? / MI_SIZE).max(1);
-    let tx_h4 = (tx_size_dimension(&TX_HEIGHT, tx_size)? / MI_SIZE).max(1);
+    let tx = tx_shape(tx_size)?;
+    let (tx_w4, tx_h4) = (tx.width4(), tx.height4());
     let fills = tx_w4 == n4w && tx_h4 == n4h;
     let has_chroma = frontier.has_chroma && chroma != ChromaFormatIdc::Monochrome;
     let mut units = Vec::new();
@@ -717,8 +717,8 @@ pub(crate) fn fixed_inter_residual_tx_size(block_size: usize, lossless: bool) ->
     }
 }
 
-pub(crate) fn tx_size_dimension(values: &[i32], tx_size: usize) -> Result<usize> {
-    table_value_usize(values, tx_size)
+pub(super) fn tx_shape(tx_size: usize) -> Result<crate::tile::block_context::TxShape> {
+    crate::tile::block_context::TxShape::from_tx_size(tx_size).ok_or_else(residual_geometry_error)
 }
 
 fn table_value_usize(values: &[i32], index: usize) -> Result<usize> {
