@@ -225,17 +225,18 @@ impl<W: FrameWork + Clone> Core<W> {
     }
 
     fn drop_list(&self, list: Option<LiveList<W>>) {
-        if let Some(old) = list
-            && let Some(mut vec) = Arc::into_inner(old)
-        {
+        let Some(mut old) = list else { return };
+        if let Some(vec) = Arc::get_mut(&mut old) {
             vec.clear();
             let mut table = self.table.0.lock();
             if table.spare.is_none() {
-                table.spare = Some(Arc::new(vec));
+                table.spare = Some(old);
             }
-            drop(table);
-            self.driver.wake();
+        } else if Arc::into_inner(old).is_none() {
+            // Concurrent releases can all see a shared list. Only the last wakes the driver.
+            return;
         }
+        self.driver.wake();
     }
 
     #[inline]
@@ -290,7 +291,6 @@ impl<W: FrameWork + Clone> Core<W> {
         let mut next = table
             .spare
             .take()
-            .and_then(|mut s| (Arc::get_mut(&mut s).is_some()).then_some(s))
             .unwrap_or_else(|| Arc::new(Vec::with_capacity(cap)));
         let vec = Arc::get_mut(&mut next)?;
         vec.clear();
@@ -331,14 +331,16 @@ impl<W: FrameWork + Clone> Core<W> {
     }
 
     fn retire_finished(&self) {
-        let mut retired_trackers: Vec<Arc<FrameTracker>> = Vec::new();
         let Some(old) = self.edit_live(0, |table, vec| {
             if !Self::slice_has_retirable(&table.live) {
                 return false;
             }
             for entry in table.live.iter() {
                 if Self::entry_retirable(entry) {
-                    retired_trackers.push(Arc::clone(&entry.tracker));
+                    // take_tracker checks for exclusive access after workers release old lists.
+                    if table.spares.len() < MAX_SPARE_TRACKERS {
+                        table.spares.push(Arc::clone(&entry.tracker));
+                    }
                 } else {
                     vec.push(entry.clone());
                 }
@@ -351,14 +353,6 @@ impl<W: FrameWork + Clone> Core<W> {
             self.sweep_stale_parked();
         }
         self.drop_list(Some(old));
-        if !retired_trackers.is_empty() {
-            let mut table = self.table.0.lock();
-            for tracker in retired_trackers {
-                if table.spares.len() < MAX_SPARE_TRACKERS && Arc::strong_count(&tracker) == 1 {
-                    table.spares.push(tracker);
-                }
-            }
-        }
         self.driver.wake();
     }
 
