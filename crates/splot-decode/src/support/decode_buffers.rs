@@ -35,11 +35,27 @@ pub(crate) fn restore_slot<T>(
 }
 
 /// Lease tracking one live superblock unit's row buffers until returned or dropped.
-pub(crate) struct LiveUnitLease(Arc<DecodeBuffers>);
+pub(crate) struct LiveUnitLease {
+    buffers: Arc<DecodeBuffers>,
+    bytes: usize,
+}
+
+impl LiveUnitLease {
+    pub(crate) fn account(&mut self, row: &ReconRow) {
+        debug_assert_eq!(self.bytes, 0);
+        self.bytes = row.allocated_bytes();
+        self.buffers
+            .live_unit_bytes
+            .fetch_add(self.bytes, Ordering::AcqRel);
+    }
+}
 
 impl Drop for LiveUnitLease {
     fn drop(&mut self) {
-        self.0.live_units.fetch_sub(1, Ordering::AcqRel);
+        self.buffers
+            .live_unit_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+        self.buffers.live_units.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -151,6 +167,7 @@ pub(crate) struct DecodeBuffers {
     units: BufferPool<ReconRow>,
     /// Superblock units currently checked out across in-flight frames.
     live_units: AtomicUsize,
+    live_unit_bytes: AtomicUsize,
     active_commits: ActiveCommitTracker,
     pub(crate) parse_states: Mutex<Vec<TileParseState>>,
     /// Spent filter stripe windows of every frame: a frame's frontier fills only the few stripes its filters have not run yet.
@@ -218,12 +235,23 @@ impl DecodeBuffers {
     pub(crate) fn checkout_unit_buffers(self: &Arc<Self>) -> (ReconRow, LiveUnitLease) {
         let buffers = self.take_unit_buffers().unwrap_or_default();
         self.live_units.fetch_add(1, Ordering::AcqRel);
-        (buffers, LiveUnitLease(Arc::clone(self)))
+        (
+            buffers,
+            LiveUnitLease {
+                buffers: Arc::clone(self),
+                bytes: 0,
+            },
+        )
     }
 
     /// Number of checked-out superblock unit buffers not yet committed or dropped.
     pub(crate) fn live_units(&self) -> usize {
         self.live_units.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn unit_budget_full(&self, count: usize) -> bool {
+        self.live_units() >= count
+            || self.live_unit_bytes.load(Ordering::Acquire) >= MAX_POOL_TOTAL_BYTES
     }
 
     /// Registers one in-flight split frame in decode order for backpressure exemption.
@@ -359,6 +387,24 @@ mod tests {
         }
         assert_eq!(count, MAX_POOLED_UNITS);
     }
+    #[test]
+    fn published_row_capacity_limits_parse_ahead_until_retirement() {
+        let buffers = DecodeBuffers::new();
+        let mut leases = Vec::new();
+        for _ in 0..MAX_POOL_TOTAL_BYTES / MAX_UNIT_BYTES {
+            assert!(!buffers.unit_budget_full(MAX_POOLED_UNITS));
+            let (mut row, mut lease) = buffers.checkout_unit_buffers();
+            row.reserve_for_test(MAX_UNIT_BYTES / size_of::<i32>());
+            lease.account(&row);
+            leases.push((row, lease));
+        }
+        assert!(buffers.unit_budget_full(MAX_POOLED_UNITS));
+        leases.pop();
+        assert!(!buffers.unit_budget_full(MAX_POOLED_UNITS));
+        drop(leases);
+        assert_eq!(buffers.live_unit_bytes.load(Ordering::Acquire), 0);
+    }
+
     #[test]
     fn live_units_track_checkout_return_and_drop_without_leaking() {
         let buffers = DecodeBuffers::new();

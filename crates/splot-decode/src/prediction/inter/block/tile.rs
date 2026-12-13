@@ -1912,7 +1912,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         context: &TileParseContext<'_>,
         parse_progress: &ParseProgress,
     ) -> Result<bool> {
-        let (mut row, lease) = parse_progress.take_row_buffers();
+        let (mut row, mut lease) = parse_progress.take_row_buffers();
         let last = self.fill_next_unit(tile, context, &mut row, WalkSpan::Superblock)?;
         if last
             && self
@@ -1924,6 +1924,9 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             }
             parse_progress.return_row_buffers(row);
         } else {
+            if let Some(lease) = &mut lease {
+                lease.account(&row);
+            }
             parse_progress.publish_row(row, lease)?;
         }
         Ok(last)
