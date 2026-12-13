@@ -23,29 +23,6 @@ const NARROW_ROWS: [u8; 32] = {
     out
 };
 
-macro_rules! by_key {
-    ($key:expr, 8, $put:literal, $c:expr, $f:ident $args:tt) => {
-        by_key!(@ $key, 8, $put, $c, $f $args, [
-            0 0 0, 1 0 1, 2 0 2, 3 0 3, 4 0 4, 5 1 0, 6 1 1, 7 1 2, 8 1 3, 9 1 4,
-            10 2 0, 11 2 1, 12 2 2, 13 2 3, 14 2 4, 15 3 0, 16 3 1, 17 3 2, 18 3 3,
-            19 3 4, 20 4 0, 21 4 1, 22 4 2, 23 4 3, 24 4 4
-        ])
-    };
-    ($key:expr, 4, $put:literal, $c:expr, $f:ident $args:tt) => {
-        by_key!(@ $key, 4, $put, $c, $f $args, [
-            0 0 0, 1 0 1, 2 0 2, 5 1 0, 6 1 1, 7 1 2, 10 2 0, 11 2 1, 12 2 2
-        ])
-    };
-    (@ $key:expr, $w:literal, $put:literal, $c:expr, $f:ident $args:tt,
-        [$($k:literal $h:literal $v:literal),*]) => {
-        match ($key, $c) {
-            $(($k, false) => Some($f::<$w, G, $h, $v, $put, false> $args),)*
-            $(($k, true) => Some($f::<$w, G, $h, $v, $put, true> $args),)*
-            _ => None,
-        }
-    };
-}
-
 #[derive(Clone, Copy)]
 struct Reads {
     base: u32,
@@ -56,7 +33,10 @@ struct Reads {
 }
 
 impl Reads {
-    fn of(block: &Block<'_, u8>) -> Option<Self> {
+    fn of(block: &Block<'_, u8>, size: usize) -> Option<Self> {
+        if block.w != size || !is_cell(size, block.h, block.horizontal, block.vertical) {
+            return None;
+        }
         u32::try_from(block.source.len()).ok()?;
         let stride = u32::try_from(block.stride)
             .ok()
@@ -143,11 +123,7 @@ fn row_offsets(t: Avx2, top: i32, [first, last]: [i32; 2], stride: u32) -> [u32;
     out
 }
 
-fn key(horizontal: Option<&Taps>, vertical: Option<&Taps>) -> usize {
-    5 * horizontal.map_or(0, |taps| taps.count) + vertical.map_or(0, |taps| taps.count)
-}
-
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2")]
 fn groups<const W: usize, const G: usize, const PUT: bool>(
     t: Avx2,
@@ -155,15 +131,25 @@ fn groups<const W: usize, const G: usize, const PUT: bool>(
     (reads, clamped): (&Reads, bool),
     horizontal: Option<&Taps>,
     vertical: Option<&Taps>,
-) -> Option<[__m256i; G]> {
-    let key = key(horizontal, vertical);
-    let taps = [horizontal.unwrap_or(&SKIPPED), vertical.unwrap_or(&SKIPPED)];
-    match (W, PUT) {
-        (8, false) => by_key!(key, 8, false, clamped, predict(t, source, reads, taps)),
-        (8, true) => by_key!(key, 8, true, clamped, predict(t, source, reads, taps)),
-        (_, false) => by_key!(key, 4, false, clamped, predict(t, source, reads, taps)),
-        (_, true) => by_key!(key, 4, true, clamped, predict(t, source, reads, taps)),
+) -> [__m256i; G] {
+    let taps = (horizontal.unwrap_or(&SKIPPED), vertical.unwrap_or(&SKIPPED));
+    let key = 5 * taps.0.count + taps.1.count;
+    macro_rules! cell {
+        ($h:literal, $v:literal) => {
+            if !PUT && clamped {
+                predict::<W, G, $h, $v, PUT, true>(t, source, reads, taps)
+            } else {
+                predict::<W, G, $h, $v, PUT, false>(t, source, reads, taps)
+            }
+        };
     }
+    shapes!(
+        key,
+        W / 2,
+        W / 2,
+        cell,
+        unreachable!("invalid subpel cell filter")
+    )
 }
 
 #[inline]
@@ -211,17 +197,17 @@ fn compound_blocks<const W: usize, const G: usize>(
     let first = groups::<W, G, false>(
         t,
         blocks[0].source,
-        (&Reads::of(blocks[0])?, false),
+        (&Reads::of(blocks[0], W)?, false),
         blocks[0].horizontal,
         blocks[0].vertical,
-    )?;
+    );
     let second = groups::<W, G, false>(
         t,
         blocks[1].source,
-        (&Reads::of(blocks[1])?, false),
+        (&Reads::of(blocks[1], W)?, false),
         blocks[1].horizontal,
         blocks[1].vertical,
-    )?;
+    );
     store_average!(t, W, [first, second], forward, output, stride);
     Some(())
 }
@@ -257,20 +243,16 @@ fearless_simd::kernel!(
         output: &mut [u8],
         stride: usize,
     ) -> bool {
-        let Some(reads) = Reads::of(block) else {
+        let Some(reads) = Reads::of(block, size) else {
             return false;
         };
         let (source, h, v) = (block.source, block.horizontal, block.vertical);
         if size == 4 {
-            let Some([values]) = groups::<4, 1, true>(t, source, (&reads, false), h, v) else {
-                return false;
-            };
+            let [values] = groups::<4, 1, true>(t, source, (&reads, false), h, v);
             store_rows::<4, usize>(t, output, 0, stride, values);
             return true;
         }
-        let Some(groups) = groups::<8, 4, true>(t, source, (&reads, false), h, v) else {
-            return false;
-        };
+        let groups = groups::<8, 4, true>(t, source, (&reads, false), h, v);
         for (group, values) in groups.into_iter().enumerate() {
             store_rows::<8, usize>(t, output, 2 * group * stride, stride, values);
         }
@@ -287,13 +269,13 @@ fn window_groups<const W: usize, const G: usize>(
     bounds: [i32; 4],
 ) -> Option<[__m256i; G]> {
     let (reads, clamped) = reads::<W>(t, window, view.geometry(), bounds)?;
-    groups::<W, G, false>(
+    Some(groups::<W, G, false>(
         t,
         view.samples(),
         (&reads, clamped),
         window.horizontal,
         window.vertical,
-    )
+    ))
 }
 
 fearless_simd::kernel!(
@@ -394,7 +376,7 @@ fn run_program<const W: usize, const G: usize>(
             ) else {
                 continue;
             };
-            let (Some(a), Some(b)) = (
+            let (a, b) = (
                 groups::<W, G, false>(
                     t,
                     views[0].samples(),
@@ -409,9 +391,7 @@ fn run_program<const W: usize, const G: usize>(
                     windows[1].horizontal,
                     windows[1].vertical,
                 ),
-            ) else {
-                continue;
-            };
+            );
             store_average!(t, W, [a, b], forward, output, out_stride);
             written[index / 64 % 4] |= 1 << (index % 64);
         }
@@ -448,8 +428,10 @@ fn rows_of<'a, const C: bool>(
     if stride < 16 {
         return None;
     }
-    let window = source.get(reads.base as usize..)?;
-    let (body, last) = window.split_at_checked((rows - 1) * stride)?;
+    let base = reads.base as usize;
+    let end = (rows - 1) * stride;
+    let window = source.get(base..base + end + 16)?;
+    let (body, last) = window.split_at_checked(end)?;
     let mut out = [last.first_chunk::<16>()?; 16];
     for (slot, row) in out.iter_mut().zip(body.chunks_exact(stride)) {
         *slot = row.first_chunk::<16>()?;
@@ -470,7 +452,7 @@ fn predict<
     t: Avx2,
     source: &[u8],
     reads: &Reads,
-    [horizontal, vertical]: [&Taps; 2],
+    (horizontal, vertical): (&Taps, &Taps),
 ) -> [__m256i; G] {
     let per = 16 / W;
     let rows = if V > 0 { W + 2 * V - 1 } else { W };

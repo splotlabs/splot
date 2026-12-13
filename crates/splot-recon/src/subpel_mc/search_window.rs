@@ -5,6 +5,10 @@
 
 use super::*;
 
+const fn window_reach(width: usize) -> usize {
+    if width == 24 { 31 } else { 16 }
+}
+
 #[must_use]
 pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
     backend: SimdBackend,
@@ -28,7 +32,7 @@ pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
     {
         return false;
     }
-    let reach = if w == 24 { 31 } else { 16 };
+    let reach = window_reach(w);
     let (source, stride, origin) = if [params.first_x, params.last_x, params.first_y, params.last_y]
         == [x0 + 1, x0 + w as i32 - 1, y0 + 1, y0 + h as i32 - 1]
         && x0 + 1 >= 0
@@ -370,17 +374,20 @@ pub(super) mod avx2 {
                 _mm256_setzero_si256(),
             )
         };
+        let (origin, stride) = (origin as usize, stride as usize);
+        let reach = super::window_reach(W);
+        let source = source.get(origin..origin + (H - 2) * stride + reach)?;
         let horizontal = |row: usize| -> Option<[__m256i; 2]> {
-            let at = origin + row as u32 * stride;
+            let at = row * stride;
             let half = |bytes: &[u8; 16]| -> __m256i {
                 _mm256_broadcastsi128_si256(u8x16::load_array_ref(t, bytes).into())
             };
             if W != 24 {
-                let low = half(lanes_at::<_, 16>(source, at)?);
+                let low = half(source.get(at..at + 16)?.first_chunk::<16>()?);
                 let low = _mm256_maddubs_epi16(_mm256_shuffle_epi8(low, low_pairs), weights);
                 return Some([low, low]);
             }
-            let bytes = lanes_at::<_, 31>(source, at)?;
+            let bytes = source.get(at..at + 31)?.first_chunk::<31>()?;
             let (low, high) = (half(bytes.first_chunk()?), half(bytes.last_chunk()?));
             Some([
                 _mm256_maddubs_epi16(_mm256_shuffle_epi8(low, low_pairs), weights),
