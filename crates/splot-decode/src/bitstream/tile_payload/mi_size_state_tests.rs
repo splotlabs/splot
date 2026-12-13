@@ -33,6 +33,28 @@ impl TileMiSizeState {
 }
 
 #[test]
+fn snapshots_reuse_retired_neighbour_lines() {
+    let mut state = new_state(16, 16);
+    state.palettes.push(LumaPalette::from_size_symbol(
+        Symbol::new(0),
+        [11, 17, 0, 0, 0, 0, 0, 0],
+    ));
+    let buffers = |s: &TileMiSizeState| {
+        (
+            s.above.as_ptr(),
+            s.above_facts.as_ptr(),
+            s.palettes.as_ptr(),
+        )
+    };
+    let retired = buffers(&state.clone());
+    let mut next = state.clone();
+    assert_eq!(buffers(&next), retired);
+    assert_eq!(next, state);
+    next.palettes.clear();
+    assert_eq!(state.palettes.len(), 1);
+}
+
+#[test]
 fn initializes_both_planes_with_clear_context_sentinel() {
     let state = new_state(2, 3);
 

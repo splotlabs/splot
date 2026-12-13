@@ -80,7 +80,7 @@ impl UvEdges {
 /// Every read and write stays inside the current superblock row, which each
 /// row start clears, so the left lines hold one superblock row indexed by the
 /// row modulo `SB_ROW_SPAN`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct TileMiSizeState {
     origin_row: usize,
     origin_col: usize,
@@ -559,8 +559,25 @@ fn checked_mul_usize(
         })
 }
 
-/// Returns the store to the per-thread MI-grid pool; the frontier cursor
-/// drops this state at the end of every tile.
+/// Encoder rollback takes a snapshot for each trial. Its buffers must come
+/// from the same pool that receives them on drop.
+impl Clone for TileMiSizeState {
+    fn clone(&self) -> Self {
+        fn copy_line<T: Copy + Send + 'static>(source: &[T]) -> Vec<T> {
+            let mut line = take_pooled_vec(source.len());
+            line.extend_from_slice(source);
+            line
+        }
+
+        Self {
+            above: copy_line(&self.above),
+            above_facts: copy_line(&self.above_facts),
+            palettes: copy_line(&self.palettes),
+            ..*self
+        }
+    }
+}
+
 impl Drop for TileMiSizeState {
     fn drop(&mut self) {
         recycle_pooled_vec(core::mem::take(&mut self.above));
