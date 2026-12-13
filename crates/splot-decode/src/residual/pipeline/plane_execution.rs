@@ -28,7 +28,8 @@ use crate::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_core::headers::sequence::ChromaFormatIdc;
 
 pub(crate) struct ParsedGeneralIntraResidual {
-    planes: core::ops::Range<u32>,
+    planes: Range<u32>,
+    pair_chroma: bool,
 }
 
 pub(crate) struct ResidualPlaneArena {
@@ -64,7 +65,6 @@ impl ResidualPlaneArena {
 pub(crate) struct ParsedResidualPlane {
     pub(super) plane: ResidualPlanePlan,
     pub(super) kind: ParsedResidualPlaneKind,
-    pub(super) cctx_role: CctxRole,
 }
 
 pub(super) enum ParsedResidualPlaneKind {
@@ -88,13 +88,6 @@ fn unit_range(start: usize, end: usize) -> Result<Range<u32>, GeneralIntraResidu
         })
     };
     Ok(index(start)?..index(end)?)
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum CctxRole {
-    None,
-    HoldU,
-    PairV,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -128,7 +121,6 @@ impl ResidualPlaneArena {
     ) -> Result<ParsedGeneralIntraResidual, ResidualParseError> {
         let start = self.plane_count()?;
         let mut u_nonzero = false;
-        let mut pending_u = false;
         let segment_lossless = current_segment_lossless(work_unit);
         let Self {
             planes,
@@ -137,16 +129,8 @@ impl ResidualPlaneArena {
             frame,
         } = self;
         let frame = *frame;
-        let mut parse = |mut plane: ResidualPlanePlan| -> Result<(), ResidualParseError> {
+        let mut parse = |plane: ResidualPlanePlan| -> Result<(), ResidualParseError> {
             let eob_u_nonzero = plane.plane_id == PlaneId::V && u_nonzero;
-            let (role, pass_eob_u_nonzero) =
-                if chroma_pair::can_hold_for_cctx_pair(&plane, segment_lossless) {
-                    (CctxRole::HoldU, false)
-                } else if plane.plane_id == PlaneId::V && !plane.defer_reconstruction && pending_u {
-                    (CctxRole::PairV, eob_u_nonzero)
-                } else {
-                    (CctxRole::None, eob_u_nonzero)
-                };
             let plane_palette_map = (plane.plane_id == PlaneId::Y)
                 .then_some(luma_palette_map)
                 .flatten();
@@ -161,25 +145,15 @@ impl ResidualPlaneArena {
                 plane_palette_map,
                 transform_tool_residual_policy,
                 segment_lossless,
-                pass_eob_u_nonzero,
+                eob_u_nonzero,
                 deblock,
                 coeffs_arena,
                 units,
                 palette_maps,
             )?;
-            plane.defer_reconstruction |= role != CctxRole::None;
-            let parsed = ParsedResidualPlane {
-                plane,
-                kind,
-                cctx_role: role,
-            };
-            if plane.plane_id == PlaneId::U && role != CctxRole::PairV {
+            let parsed = ParsedResidualPlane { plane, kind };
+            if plane.plane_id == PlaneId::U {
                 u_nonzero = parsed.u_nonzero(units);
-            }
-            match role {
-                CctxRole::HoldU => pending_u = true,
-                CctxRole::PairV => pending_u = false,
-                CctxRole::None => {}
             }
             planes.push(parsed);
             Ok(())
@@ -187,6 +161,7 @@ impl ResidualPlaneArena {
         input.for_each_plane(block_ctx, &mut parse)?;
         Ok(ParsedGeneralIntraResidual {
             planes: start..self.plane_count()?,
+            pair_chroma: segment_lossless == Some(false),
         })
     }
 }
@@ -542,20 +517,25 @@ impl ParsedGeneralIntraResidual {
         let frame = *frame;
         let range = self.planes.start as usize..self.planes.end as usize;
         let planes = planes.get(range).unwrap_or_default();
-        let mut pending_u = None;
+        // A multi-chunk CfL block needs all luma samples before its chroma pairs.
         let mut deferred = false;
-        for plane in planes {
-            match plane.cctx_role {
-                CctxRole::HoldU => {
-                    pending_u = Some(plane);
+        for after_luma in [false, true] {
+            let mut pending_u = None;
+            for plane in planes {
+                if plane.plane.defer_reconstruction != after_luma {
+                    deferred = true;
                     continue;
                 }
-                CctxRole::PairV => {
-                    let Some(u) = pending_u.take() else {
-                        return Err(GeneralIntraResidualError::InvalidReconstructionState {
+                if (self.pair_chroma || after_luma) && plane.plane.plane_id != PlaneId::Y {
+                    if plane.plane.plane_id == PlaneId::U {
+                        pending_u = Some(plane);
+                        continue;
+                    }
+                    let u = pending_u.take().ok_or(
+                        GeneralIntraResidualError::InvalidReconstructionState {
                             context: "CCTX pending U plane",
-                        });
-                    };
+                        },
+                    )?;
                     reconstruct_chroma_pair(
                         backend,
                         frame,
@@ -569,58 +549,40 @@ impl ParsedGeneralIntraResidual {
                         intra_edge,
                         luma_context,
                     )?;
-                    continue;
+                } else {
+                    plane.reconstruct(
+                        backend,
+                        frame,
+                        scratch,
+                        workspace,
+                        block_decoded,
+                        coeffs_arena,
+                        qindex,
+                        intra_edge,
+                        luma_context,
+                        units,
+                        palette_maps,
+                    )?;
                 }
-                CctxRole::None => {}
             }
-            if plane.plane.defer_reconstruction {
-                deferred = true;
-            } else {
-                plane.reconstruct(
+            if let Some(u) = pending_u {
+                reconstruct_chroma_pair(
                     backend,
                     frame,
                     scratch,
                     workspace,
                     block_decoded,
+                    u,
+                    None,
                     coeffs_arena,
                     qindex,
                     intra_edge,
                     luma_context,
-                    units,
-                    palette_maps,
                 )?;
             }
-        }
-        if let Some(u) = pending_u {
-            reconstruct_chroma_pair(
-                backend,
-                frame,
-                scratch,
-                workspace,
-                block_decoded,
-                u,
-                None,
-                coeffs_arena,
-                qindex,
-                intra_edge,
-                luma_context,
-            )?;
-        }
-        if deferred {
-            reconstruct_deferred_planes(
-                backend,
-                frame,
-                scratch,
-                workspace,
-                block_decoded,
-                planes,
-                qindex,
-                intra_edge,
-                luma_context,
-                coeffs_arena,
-                units,
-                palette_maps,
-            )?;
+            if !deferred {
+                break;
+            }
         }
         Ok(())
     }
@@ -782,80 +744,6 @@ fn reconstruct_chroma_pair<T: ReconSample>(
         intra_edge,
         luma_context,
     )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn reconstruct_deferred_planes<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    frame: FrameTileCtx,
-    scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    block_decoded: &mut TileBlockDecodedState,
-    planes: &[ParsedResidualPlane],
-    qindex: u32,
-    intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,
-    luma_context: LumaTransformTypeContext,
-    coeffs_arena: &[i32],
-    units: &[ParsedTransformUnit],
-    palette_maps: &[u8],
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let mut pending_u = None;
-    for plane in planes
-        .iter()
-        .filter(|plane| plane.cctx_role == CctxRole::None && plane.plane.defer_reconstruction)
-    {
-        if plane.plane.plane_id == PlaneId::U {
-            pending_u = Some(plane);
-            continue;
-        }
-        if plane.plane.plane_id == PlaneId::V
-            && let Some(u) = pending_u.take()
-        {
-            reconstruct_chroma_pair(
-                backend,
-                frame,
-                scratch,
-                workspace,
-                block_decoded,
-                u,
-                Some(plane),
-                coeffs_arena,
-                qindex,
-                intra_edge,
-                luma_context,
-            )?;
-            continue;
-        }
-        plane.reconstruct(
-            backend,
-            frame,
-            scratch,
-            workspace,
-            block_decoded,
-            coeffs_arena,
-            qindex,
-            intra_edge,
-            luma_context,
-            units,
-            palette_maps,
-        )?;
-    }
-    if let Some(u) = pending_u {
-        reconstruct_chroma_pair(
-            backend,
-            frame,
-            scratch,
-            workspace,
-            block_decoded,
-            u,
-            None,
-            coeffs_arena,
-            qindex,
-            intra_edge,
-            luma_context,
-        )?;
-    }
-    Ok(())
 }
 
 pub(super) fn chroma_angle_delta_uv(

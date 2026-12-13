@@ -23,13 +23,12 @@ use crate::bitstream::tile_payload::{
 #[cfg(test)]
 use plan::MAX_RESIDUAL_PLANES;
 pub use plan::ResidualPlanInput;
-#[cfg(test)]
-use plane_execution::{
-    CctxRole, ParsedResidualPlane, ParsedResidualPlaneKind, ParsedTransformUnit,
-    chroma_angle_delta_uv,
-};
 pub(crate) use plane_execution::{
     ParsedGeneralIntraResidual, ResidualParseError, ResidualPlaneArena,
+};
+#[cfg(test)]
+use plane_execution::{
+    ParsedResidualPlane, ParsedResidualPlaneKind, ParsedTransformUnit, chroma_angle_delta_uv,
 };
 #[cfg(test)]
 use splot_core::tables::conversion::TX_WIDTH_LOG2;

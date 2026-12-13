@@ -699,7 +699,6 @@ fn lossless_v_handoff_uses_final_u_unit_flag() {
     let parsed = |units| ParsedResidualPlane {
         plane,
         kind: ParsedResidualPlaneKind::Lossless(units),
-        cctx_role: CctxRole::None,
     };
 
     assert!(!parsed(1..3).u_nonzero(&[unit(true), unit(false), unit(true)]));
@@ -729,7 +728,6 @@ fn single_luma_chunk_publication_exposes_top_right_to_later_chunk() {
             coeffs: empty_luma_coeffs(),
             palette_color_map: None,
         },
-        cctx_role: CctxRole::None,
     };
     let mut block_decoded =
         TileBlockDecodedState::new(3, 1, 1, 32, 32, 32).expect("block-decoded state");
@@ -1007,7 +1005,6 @@ fn four_way_partition_clipped_to_one_unit_keeps_unit_reconstruction_and_deblock_
     let parsed = ParsedResidualPlane {
         plane,
         kind: ParsedResidualPlaneKind::PartitionedLuma(0..1),
-        cctx_role: CctxRole::None,
     };
     assert_eq!(deblock_blocks.len(), 1);
     assert_eq!(
