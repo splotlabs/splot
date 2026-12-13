@@ -363,7 +363,7 @@ impl InterFrameParse {
             return Err(tile::invalid_inter_tile_scheduling_state());
         }
         let lossless_grid = tile.take_deblock_records();
-        parse_progress.append_records(&mut records);
+        parse_progress.finish_records(&mut records);
         let (filter_setup, _) = filter_sink_setup.deferred_filter_setup(
             info,
             plane_sizes,

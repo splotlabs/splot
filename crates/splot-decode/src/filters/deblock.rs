@@ -578,21 +578,18 @@ impl FrameDeblock {
     /// may still be needed).
     pub(crate) fn append_records(
         &mut self,
-        blocks: &mut Vec<DeblockBlock>,
-        chroma: &mut ChromaDeblockRecords,
+        records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
     ) {
+        let blocks = &mut records.deblock_blocks;
+        let chroma = &mut records.chroma_deblock_blocks;
+        let [luma_sub_pu, chroma_sub_pu] = core::mem::take(&mut records.has_deblock_sub_pu);
         if let Some(lossless) = self.lossless.as_mut() {
             lossless.paint_luma(blocks);
             lossless.paint_chroma(chroma);
         }
         let luma_active = self.luma_active();
-        if self.filter.allow_df_sub_pu
-            && !self.has_sub_pu
-            && ((luma_active && blocks.iter().any(|b| b.sub_pu_size.is_some()))
-                || (self.chroma.is_some() && chroma.iter().any(|b| b.sub_pu_size.is_some())))
-        {
-            self.has_sub_pu = true;
-        }
+        self.has_sub_pu |= self.filter.allow_df_sub_pu
+            && ((luma_active && luma_sub_pu) || (self.chroma.is_some() && chroma_sub_pu));
         let painted = !self.has_sub_pu && self.facts_initialized;
         if painted {
             let extent = (self.mi_rows, self.grid.cell_cols);

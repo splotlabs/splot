@@ -164,64 +164,7 @@ pub(crate) struct FilterStripeLists {
     pub(crate) lifecycles: Vec<recon::StripeLifecycle>,
 }
 
-/// The capacities one tile's spent frame-sized record lists reached.
-///
-/// A tile publishes its units into a fresh set, so without this the lists climb
-/// the growth ladder again for a tile the decode has already sized. The deblock
-/// lists are left out: the frontier drains them as the parse fills them.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct FrameFilterRecordCapacities {
-    tx_skip_records: usize,
-    lr_source_blocks: usize,
-    lr_unit_filters: usize,
-}
-
-impl FrameFilterRecordCapacities {
-    /// Grows every hint to cover `other` as well.
-    pub(crate) fn cover(&mut self, other: Self) {
-        self.tx_skip_records = self.tx_skip_records.max(other.tx_skip_records);
-        self.lr_source_blocks = self.lr_source_blocks.max(other.lr_source_blocks);
-        self.lr_unit_filters = self.lr_unit_filters.max(other.lr_unit_filters);
-    }
-}
-
 impl FrameFilterRecords {
-    pub(crate) fn capacities(&self) -> FrameFilterRecordCapacities {
-        FrameFilterRecordCapacities {
-            tx_skip_records: self.tx_skip_records.capacity(),
-            lr_source_blocks: self.lr_source_blocks.capacity(),
-            lr_unit_filters: self.lr_unit_filters.capacity(),
-        }
-    }
-
-    pub(crate) fn reserve_from(&mut self, hint: FrameFilterRecordCapacities) {
-        let _ = self.tx_skip_records.try_reserve_exact(hint.tx_skip_records);
-        let _ = self
-            .lr_source_blocks
-            .try_reserve_exact(hint.lr_source_blocks);
-        let _ = self.lr_unit_filters.try_reserve_exact(hint.lr_unit_filters);
-    }
-
-    pub(crate) fn append(&mut self, other: &mut Self) {
-        self.deblock_blocks
-            .reserve_exact(other.deblock_blocks.len());
-        self.tx_skip_records
-            .reserve_exact(other.tx_skip_records.len());
-        self.lr_source_blocks
-            .reserve_exact(other.lr_source_blocks.len());
-        self.lr_unit_filters
-            .reserve_exact(other.lr_unit_filters.len());
-        self.deblock_blocks.append(&mut other.deblock_blocks);
-        self.chroma_deblock_blocks
-            .append(&mut other.chroma_deblock_blocks);
-        self.has_deblock_sub_pu[0] |= other.has_deblock_sub_pu[0];
-        self.has_deblock_sub_pu[1] |= other.has_deblock_sub_pu[1];
-        other.has_deblock_sub_pu = [false; 2];
-        self.tx_skip_records.append(&mut other.tx_skip_records);
-        self.lr_source_blocks.append(&mut other.lr_source_blocks);
-        self.lr_unit_filters.append(&mut other.lr_unit_filters);
-    }
-
     pub(crate) fn clear(&mut self) {
         self.deblock_blocks.clear();
         self.chroma_deblock_blocks.clear();

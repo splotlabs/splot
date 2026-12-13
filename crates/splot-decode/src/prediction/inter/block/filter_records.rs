@@ -9,7 +9,7 @@ use splot_core::tables::conversion::{TX_HEIGHT, TX_WIDTH};
 use super::tile::TileFilterRecords;
 use super::*;
 use crate::bitstream::tile_payload::ChromaRefGeometry;
-use crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord;
+use crate::filters::wienerns_lr::{FrameFilterRecords, WienerNsLrTxSkipTransformRecord};
 
 /// One inter leaf's deblock and tx-skip geometry, which the parse queues and the in-order resolve expands, so the record building leaves the parse.
 pub struct InterDeblockLeaf {
@@ -83,83 +83,54 @@ impl TileFilterRecords {
 
     pub(super) fn publish_into(
         &mut self,
-        deblock_blocks: &mut Vec<crate::filters::deblock::DeblockBlock>,
-        chroma_deblock_blocks: &mut crate::filters::deblock::ChromaDeblockRecords,
-        has_sub_pu: &mut [bool; 2],
-        tx_skip_records: &mut Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
+        frame: &mut FrameFilterRecords,
         residual_blocks: &[InterResidualBlock],
         chroma_format: ChromaFormatIdc,
     ) -> Result<()> {
         let mut published = [0; 3];
         for &(marks, ref leaf) in &self.inter_leaves {
             if published != marks {
-                self.copy_parsed(
-                    published..marks,
-                    deblock_blocks,
-                    chroma_deblock_blocks,
-                    tx_skip_records,
-                );
+                self.copy_parsed(published..marks, frame);
                 published = marks;
             }
-            let track_sub_pu = leaf.sub_pu_size.is_some()
-                && (!has_sub_pu[0] || !has_sub_pu[1])
-                && self.needs.deblock;
-            let before = [deblock_blocks.len(), chroma_deblock_blocks.len()];
+            let before = [
+                frame.deblock_blocks.len(),
+                frame.chroma_deblock_blocks.len(),
+            ];
             leaf.record_into(
-                deblock_blocks,
-                chroma_deblock_blocks,
-                tx_skip_records,
+                &mut frame.deblock_blocks,
+                &mut frame.chroma_deblock_blocks,
+                &mut frame.tx_skip_records,
                 self.needs,
                 chroma_format,
                 residual_blocks,
             )?;
-            if track_sub_pu {
-                has_sub_pu[0] |= deblock_blocks.len() > before[0];
-                has_sub_pu[1] |= chroma_deblock_blocks.len() > before[1];
+            if leaf.sub_pu_size.is_some() {
+                frame.has_deblock_sub_pu[0] |= frame.deblock_blocks.len() > before[0];
+                frame.has_deblock_sub_pu[1] |= frame.chroma_deblock_blocks.len() > before[1];
             }
         }
-        if published == [0; 3] {
-            deblock_blocks.append(&mut self.deblock_blocks);
-            chroma_deblock_blocks.append(&mut self.chroma_deblock_blocks);
-            tx_skip_records.append(&mut self.tx_skip_records);
-        } else {
-            self.copy_parsed(
-                published..self.marks(),
-                deblock_blocks,
-                chroma_deblock_blocks,
-                tx_skip_records,
-            );
-            self.deblock_blocks.clear();
-            self.chroma_deblock_blocks.clear();
-            self.tx_skip_records.clear();
+        let end = self.marks();
+        if published != end {
+            self.copy_parsed(published..end, frame);
         }
-        self.inter_leaves.clear();
-        Ok(())
-    }
-
-    pub(super) fn clear(&mut self) {
         self.deblock_blocks.clear();
         self.chroma_deblock_blocks.clear();
         self.tx_skip_records.clear();
         self.inter_leaves.clear();
+        Ok(())
     }
 
-    fn copy_parsed(
-        &self,
-        range: core::ops::Range<[u32; 3]>,
-        deblock_blocks: &mut Vec<crate::filters::deblock::DeblockBlock>,
-        chroma_deblock_blocks: &mut crate::filters::deblock::ChromaDeblockRecords,
-        tx_skip_records: &mut Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
-    ) {
+    fn copy_parsed(&self, range: core::ops::Range<[u32; 3]>, frame: &mut FrameFilterRecords) {
         let span = |index: usize| range.start[index] as usize..range.end[index] as usize;
         if let Some(blocks) = self.deblock_blocks.get(span(0)) {
-            deblock_blocks.extend_from_slice(blocks);
+            frame.deblock_blocks.extend_from_slice(blocks);
         }
         if let Some(blocks) = self.chroma_deblock_blocks.get(span(1)) {
-            chroma_deblock_blocks.extend_from_slice(blocks);
+            frame.chroma_deblock_blocks.extend_from_slice(blocks);
         }
         if let Some(records) = self.tx_skip_records.get(span(2)) {
-            tx_skip_records.extend_from_slice(records);
+            frame.tx_skip_records.extend_from_slice(records);
         }
     }
 }
@@ -453,6 +424,28 @@ mod tests {
     }
 
     #[test]
+    fn sub_pu_flags_follow_the_planes_that_received_records() {
+        let mut unit = TileFilterRecords::default();
+        let size = BlockSize::new(BLOCK_8X8).unwrap();
+        let mut leaf = DecodeBlockFrontier::shared_leaf(0, 0, size);
+        let mut frame = FrameFilterRecords::default();
+        for chroma in [false, true] {
+            leaf.has_chroma = chroma;
+            unit.defer_inter_leaf(
+                &leaf,
+                None,
+                Some(crate::filters::deblock::DeblockSubPuSize::square(4)),
+                40,
+                false,
+            );
+            unit.publish_into(&mut frame, &[], ChromaFormatIdc::Yuv420)
+                .unwrap();
+            assert_eq!(frame.has_deblock_sub_pu, [true, chroma]);
+            assert_eq!(frame.chroma_deblock_blocks.is_empty(), !chroma);
+        }
+    }
+
+    #[test]
     fn skip_only_filter_preserves_order_across_coded_and_skipped_blocks() {
         let size = BlockSize::new(BLOCK_8X8).unwrap();
         let mut unit = TileFilterRecords::default();
@@ -474,16 +467,9 @@ mod tests {
             let leaf = DecodeBlockFrontier::shared_leaf(0, col, size);
             unit.defer_inter_leaf(&leaf, residual, None, 40, false);
         }
-        let mut frame = TileFilterRecords::default();
-        unit.publish_into(
-            &mut frame.deblock_blocks,
-            &mut frame.chroma_deblock_blocks,
-            &mut [false; 2],
-            &mut frame.tx_skip_records,
-            &[block],
-            ChromaFormatIdc::Yuv420,
-        )
-        .unwrap();
+        let mut frame = FrameFilterRecords::default();
+        unit.publish_into(&mut frame, &[block], ChromaFormatIdc::Yuv420)
+            .unwrap();
         let records: Vec<_> = frame
             .tx_skip_records
             .iter()
@@ -550,8 +536,10 @@ mod tests {
         parsed(&mut unit, 99);
         parsed(&mut expected, 99);
 
-        let mut frame = TileFilterRecords::default();
-        parsed(&mut frame, 7);
+        let mut frame = FrameFilterRecords::default();
+        let mut prefix = TileFilterRecords::default();
+        parsed(&mut prefix, 7);
+        prefix.publish_into(&mut frame, &[], chroma).unwrap();
         let mut want = TileFilterRecords::default();
         parsed(&mut want, 7);
         want.deblock_blocks.append(&mut expected.deblock_blocks);
@@ -559,15 +547,7 @@ mod tests {
             .append(&mut expected.chroma_deblock_blocks);
         want.tx_skip_records.append(&mut expected.tx_skip_records);
         let capacity = unit.deblock_blocks.capacity();
-        unit.publish_into(
-            &mut frame.deblock_blocks,
-            &mut frame.chroma_deblock_blocks,
-            &mut [false; 2],
-            &mut frame.tx_skip_records,
-            &[],
-            chroma,
-        )
-        .unwrap();
+        unit.publish_into(&mut frame, &[], chroma).unwrap();
 
         assert_eq!(frame.deblock_blocks, want.deblock_blocks);
         assert_eq!(frame.tx_skip_records, want.tx_skip_records);

@@ -1580,9 +1580,7 @@ impl ParseProgress {
             GeometryState::Unpublished => GeometryState::Unpublished,
         };
         self.finished.reset();
-        let records = self.records.get_mut();
-        records.clear();
-        records.reserve_from(buffers.tile_record_capacities());
+        self.records.get_mut().clear();
         self.buffers = Some(Arc::clone(buffers));
         true
     }
@@ -1610,13 +1608,8 @@ impl ParseProgress {
         row: &mut ReconRow,
         chroma_format: ChromaFormatIdc,
     ) -> Result<()> {
-        let mut records = self.records.lock();
-        let records = &mut *records;
         row.filter_records.publish_into(
-            &mut records.deblock_blocks,
-            &mut records.chroma_deblock_blocks,
-            &mut records.has_deblock_sub_pu,
-            &mut records.tx_skip_records,
+            &mut self.records.lock(),
             &row.residual_blocks,
             chroma_format,
         )
@@ -1627,26 +1620,27 @@ impl ParseProgress {
     }
 
     pub(super) fn take_deblock_records(&self, deblock: &mut crate::filters::deblock::FrameDeblock) {
-        let mut records = self.records.lock();
-        let records = &mut *records;
-        deblock.append_records(
-            &mut records.deblock_blocks,
-            &mut records.chroma_deblock_blocks,
-        );
+        deblock.append_records(&mut self.records.lock());
     }
 
-    pub(super) fn append_records(
+    pub(super) fn finish_records(
         &self,
         target: &mut crate::filters::wienerns_lr::FrameFilterRecords,
     ) {
+        // The parser fills only the restoration lists. With deblocking off,
+        // lossless segments can still need the block lists.
         let mut records = self.records.lock();
-        if let Some(buffers) = target.buffers.as_ref() {
-            buffers.note_tile_record_capacities(records.capacities());
+        debug_assert!(target.tx_skip_records.is_empty());
+        debug_assert!(target.deblock_blocks.is_empty() && target.chroma_deblock_blocks.is_empty());
+        core::mem::swap(&mut target.tx_skip_records, &mut records.tx_skip_records);
+        if !records.deblock_blocks.is_empty() || !records.chroma_deblock_blocks.is_empty() {
+            core::mem::swap(&mut target.deblock_blocks, &mut records.deblock_blocks);
+            core::mem::swap(
+                &mut target.chroma_deblock_blocks,
+                &mut records.chroma_deblock_blocks,
+            );
+            target.has_deblock_sub_pu = core::mem::take(&mut records.has_deblock_sub_pu);
         }
-        if target.tx_skip_records.is_empty() {
-            core::mem::swap(&mut target.tx_skip_records, &mut records.tx_skip_records);
-        }
-        target.append(&mut records);
     }
 
     pub(super) fn reserve(&self, capacity: usize) -> Result<()> {

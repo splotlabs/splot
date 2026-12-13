@@ -757,12 +757,8 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(
                     &parser.mv_grid,
                 );
-                let records = &mut commit.frame_filter_records;
                 row.filter_records.publish_into(
-                    &mut records.deblock_blocks,
-                    &mut records.chroma_deblock_blocks,
-                    &mut records.has_deblock_sub_pu,
-                    &mut records.tx_skip_records,
+                    &mut commit.frame_filter_records,
                     &row.residual_blocks,
                     context.sequence.general.chroma_format_idc,
                 )?;
