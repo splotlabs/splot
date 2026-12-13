@@ -67,7 +67,7 @@ impl<T: ReconSample> TileCommit<T> {
         motion: &MotionFieldUnits,
         temporal: &TemporalMvContext,
         context: &TileDecodeContext<'_, T>,
-    ) -> Result<ReconRowBuffers> {
+    ) -> Result<ReconRow> {
         row.return_terminal_error()?;
         if row.ordinal != self.next {
             return Err(invalid_inter_tile_scheduling_state());
@@ -99,7 +99,7 @@ impl<T: ReconSample> TileCommit<T> {
                 motion,
                 &shared,
             )?;
-            Ok(row.into_buffers())
+            Ok(row)
         })
     }
 
@@ -325,34 +325,25 @@ impl<T: ReconSample> ScheduledTileWorkspace<T> {
         self.initial_cdfs
             .as_mut()
             .is_none_or(|cdfs| Arc::get_mut(cdfs).is_some())
-            && self.identities_reusable()
+            && self
+                .reference
+                .as_mut()
+                .is_none_or(|reference| Arc::get_mut(reference).is_some())
     }
 
-    pub(crate) fn identities_reusable(&mut self) -> bool {
-        self.reference
-            .as_mut()
-            .is_none_or(|reference| Arc::get_mut(reference).is_some())
-    }
-
-    pub(crate) fn install_identities(
+    pub(crate) fn install_reference(
         &mut self,
-        core: Arc<FrameHeaderCore>,
-        reference: InterReferenceState<T>,
-    ) -> Result<(Arc<FrameHeaderCore>, Arc<InterReferenceState<T>>)> {
-        if !self.identities_reusable() {
-            return Err(invalid_inter_tile_scheduling_state());
-        }
-        if let Some(output) = self.reference.as_mut() {
-            *Arc::get_mut(output).ok_or_else(invalid_inter_tile_scheduling_state)? = reference;
-        } else {
-            self.reference = Some(Arc::new(reference));
-        }
-        let reference = self
-            .reference
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or_else(invalid_inter_tile_scheduling_state)?;
-        Ok((core, reference))
+        mut reference: InterReferenceState<T>,
+    ) -> Result<Arc<InterReferenceState<T>>> {
+        reference.header_state.saved_gm = None;
+        let slot = match &mut self.reference {
+            Some(output) => {
+                *Arc::get_mut(output).ok_or_else(invalid_inter_tile_scheduling_state)? = reference;
+                output
+            }
+            None => self.reference.insert(Arc::new(reference)),
+        };
+        Ok(Arc::clone(slot))
     }
 
     pub(crate) fn retire_reference_handles(&mut self) -> bool {
@@ -720,10 +711,10 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
     context: &TileDecodeContext<'_, T>,
     temporal: &TemporalMvContext,
     references: &crate::prediction::inter::PixelReferenceGate<'_, T>,
-    buffers: ReconRowBuffers,
+    mut row: ReconRow,
     motion: &MotionFieldUnits,
     commit: &mut TileCommit<T>,
-) -> Result<ReconRowBuffers> {
+) -> Result<ReconRow> {
     references.wait()?;
     let parse = context.parse();
     let temporal_view = temporal.view();
@@ -748,7 +739,6 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 workspace,
             );
         }
-        let mut row = ReconRow::from_buffers(buffers);
         let result = (|| {
             let mut parsed = 0;
             let mut reached_last = false;
@@ -807,7 +797,7 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 workspace,
             );
         }
-        result.map(|()| row.into_buffers())
+        result.map(|()| row)
     })
 }
 

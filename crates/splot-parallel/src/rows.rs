@@ -194,17 +194,21 @@ impl<W: FrameWork + Clone> Core<W> {
                 claimed = 1;
             }
         } else if need_scan > 1 {
-            let mut batch = Vec::with_capacity(need_scan.min(8));
-            for _ in 0..need_scan {
-                let Some(job) = self.scan_live(epoch, cached) else {
+            let mut ready = (0..need_scan)
+                .map_while(|_| self.scan_live(epoch, cached))
+                .fuse();
+            while claimed < need_scan {
+                let batch: [_; 8] = core::array::from_fn(|_| ready.next());
+                let count = batch.iter().take_while(|job| job.is_some()).count();
+                if count == 0 {
                     break;
-                };
-                batch.push(job);
-            }
-            claimed = batch.len();
-            if claimed > 0 {
-                self.handoff.0.lock().extend(batch);
-                self.handoff_len.0.fetch_add(claimed, Ordering::Release);
+                }
+                self.handoff.0.lock().extend(batch.into_iter().flatten());
+                self.handoff_len.0.fetch_add(count, Ordering::Release);
+                claimed += count;
+                if count < 8 {
+                    break;
+                }
             }
         }
         let to_wake = unmatched_queued.min(budget).saturating_add(claimed);
@@ -281,27 +285,21 @@ impl<W: FrameWork + Clone> Core<W> {
         Some((entry.work.clone(), claim, Arc::clone(&entry.tracker)))
     }
 
-    fn edit_live(
+    fn replace_live(
         &self,
+        table: &mut FrameTable<W>,
         cap_extra: usize,
-        build: impl FnOnce(&mut FrameTable<W>, &mut Vec<ActiveFrame<W>>) -> bool,
-    ) -> Option<LiveList<W>> {
-        let mut table = self.table.0.lock();
+        build: impl FnOnce(&mut FrameTable<W>, &mut Vec<ActiveFrame<W>>),
+    ) -> LiveList<W> {
         let cap = table.live.len() + cap_extra;
         let mut next = table
             .spare
             .take()
             .unwrap_or_else(|| Arc::new(Vec::with_capacity(cap)));
-        let vec = Arc::get_mut(&mut next)?;
-        vec.clear();
-        if !build(&mut table, vec) {
-            vec.clear();
-            table.spare = Some(next);
-            return None;
-        }
+        build(table, Arc::make_mut(&mut next));
         let old = core::mem::replace(&mut table.live, next);
         self.list_epoch.0.fetch_add(1, Ordering::SeqCst);
-        Some(old)
+        old
     }
 
     fn sweep_stale_parked(&self) {
@@ -318,23 +316,32 @@ impl<W: FrameWork + Clone> Core<W> {
     }
 
     fn push_frame(&self, frame: W) {
-        let old = self.edit_live(4, |table, vec| {
-            let tracker = Self::take_tracker(&mut table.spares);
+        let mut table = self.table.0.lock();
+        let entry = ActiveFrame {
+            work: frame,
+            tracker: Self::take_tracker(&mut table.spares),
+        };
+        if let Some(live) = Arc::get_mut(&mut table.live) {
+            live.push(entry);
+            self.list_epoch.0.fetch_add(1, Ordering::SeqCst);
+            drop(table);
+            self.driver.wake();
+            return;
+        }
+        let old = self.replace_live(&mut table, 4, |table, vec| {
             vec.extend_from_slice(&table.live);
-            vec.push(ActiveFrame {
-                work: frame,
-                tracker,
-            });
-            true
+            vec.push(entry);
         });
-        self.drop_list(old);
+        drop(table);
+        self.drop_list(Some(old));
     }
 
     fn retire_finished(&self) {
-        let Some(old) = self.edit_live(0, |table, vec| {
-            if !Self::slice_has_retirable(&table.live) {
-                return false;
-            }
+        let mut table = self.table.0.lock();
+        if !Self::slice_has_retirable(&table.live) {
+            return;
+        }
+        let old = self.replace_live(&mut table, 0, |table, vec| {
             for entry in table.live.iter() {
                 if Self::entry_retirable(entry) {
                     if table.spares.len() < MAX_SPARE_TRACKERS {
@@ -344,10 +351,8 @@ impl<W: FrameWork + Clone> Core<W> {
                     vec.push(entry.clone());
                 }
             }
-            true
-        }) else {
-            return;
-        };
+        });
+        drop(table);
         if Arc::strong_count(&old) > 1 {
             self.sweep_stale_parked();
         }
@@ -653,6 +658,24 @@ mod tests {
         assert_eq!(Arc::as_ptr(&second), held_ptr);
         assert!(!second.done.load(Ordering::Relaxed));
         assert!(spares.is_empty());
+    }
+
+    #[test]
+    fn ready_handoff_stops_at_the_last_claim_across_batches() {
+        let core = Core::new(1);
+        let work = Arc::new(BarrierBurst {
+            stage: ParallelStage::new(),
+            barrier: Arc::new(Barrier::new(1)),
+            ran: AtomicUsize::new(0),
+        });
+        work.stage.set_rows(19);
+        core.push_frame(work);
+        core.dispatch_ready(23, 0, &mut 0, &mut None);
+        assert_eq!(core.handoff_len.0.load(Ordering::Acquire), 19);
+        for row in 0..19 {
+            assert_eq!(core.take_handoff().unwrap().1.row, row);
+        }
+        assert!(core.take_handoff().is_none());
     }
 
     #[test]

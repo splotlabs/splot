@@ -551,7 +551,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             context.sequence,
             context.core,
             context.params.limits,
-            core::mem::take(&mut parse.traversal),
+            parse.traversal.unwrap_or_default(),
         )
         .map_err(|error| {
             map_inter_multiblock_error(
@@ -705,7 +705,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                 coeff_ctx: self.coeff_ctx,
                 luma_tx_types: self.luma_tx_types,
                 intrabc_state: self.intrabc_state,
-                traversal: crate::bitstream::tile_payload::TileTraversalStorage::default(),
+                traversal: None,
                 spent_filters: None,
             },
         )
@@ -939,7 +939,7 @@ impl ReconSuperblock {
 }
 
 #[derive(Default)]
-pub(super) struct ReconRow {
+pub(crate) struct ReconRow {
     pub(super) ordinal: usize,
     pub(super) tile: usize,
     pub(super) superblocks: Vec<ReconSuperblock>,
@@ -966,32 +966,6 @@ impl ReconRow {
         }
     }
 
-    pub(super) fn from_buffers(buffers: ReconRowBuffers) -> Self {
-        Self {
-            superblocks: buffers.superblocks,
-            residual_coeffs: buffers.residual_coeffs,
-            entries: buffers.entries,
-            slots: buffers.slots,
-            residual_blocks: buffers.residual_blocks,
-            temporal: buffers.temporal,
-            residual_planes: buffers.residual_planes,
-            filter_records: buffers.filter_records,
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn into_buffers(self) -> ReconRowBuffers {
-        ReconRowBuffers {
-            superblocks: self.superblocks,
-            residual_coeffs: self.residual_coeffs,
-            entries: self.entries,
-            slots: self.slots,
-            residual_blocks: self.residual_blocks,
-            temporal: self.temporal,
-            residual_planes: self.residual_planes,
-            filter_records: self.filter_records,
-        }
-    }
     pub(super) fn replay_flags(
         &mut self,
         grid: &mut NeighbourMvGrid,
@@ -1093,44 +1067,15 @@ impl ReconRowFailure {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct ReconRowBuffers {
-    pub(super) superblocks: Vec<ReconSuperblock>,
-    pub(super) residual_coeffs: Vec<i32>,
-    pub(super) entries: Vec<ReconRowEntry>,
-    pub(super) slots: Vec<LeafSlot>,
-    pub(super) residual_blocks: Vec<InterResidualBlock>,
-    pub(super) temporal: Vec<TemporalMotionBlock>,
-    pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
-    pub(super) filter_records: TileFilterRecords,
-}
-
-impl ReconRowBuffers {
+impl ReconRow {
     pub(crate) fn allocated_bytes(&self) -> usize {
-        self.superblocks
-            .capacity()
-            .saturating_mul(size_of::<ReconSuperblock>())
-            .saturating_add(
-                self.residual_coeffs
-                    .capacity()
-                    .saturating_mul(size_of::<i32>()),
-            )
-            .saturating_add(
-                self.entries
-                    .capacity()
-                    .saturating_mul(size_of::<ReconRowEntry>()),
-            )
-            .saturating_add(self.slots.capacity().saturating_mul(size_of::<LeafSlot>()))
-            .saturating_add(
-                self.residual_blocks
-                    .capacity()
-                    .saturating_mul(size_of::<InterResidualBlock>()),
-            )
-            .saturating_add(
-                self.temporal
-                    .capacity()
-                    .saturating_mul(size_of::<TemporalMotionBlock>()),
-            )
+        use crate::support::decode_buffers::capacity_bytes;
+        capacity_bytes(&self.superblocks)
+            .saturating_add(capacity_bytes(&self.residual_coeffs))
+            .saturating_add(capacity_bytes(&self.entries))
+            .saturating_add(capacity_bytes(&self.slots))
+            .saturating_add(capacity_bytes(&self.residual_blocks))
+            .saturating_add(capacity_bytes(&self.temporal))
             .saturating_add(self.residual_planes.allocated_bytes())
             .saturating_add(self.filter_records.allocated_bytes())
     }
@@ -1233,14 +1178,16 @@ impl<T: ReconSample> Default for InterReconScratchPool<T> {
     }
 }
 
+type TileFilters = (CdefState, GdfState, CcsoState);
+
 #[derive(Default)]
 pub(crate) struct TileParseState {
     intrabc_state: TileIntrabcPreludeState,
     luma_tx_types: InterLumaTxTypeMap,
     mv_grid: NeighbourMvGrid,
     coeff_ctx: TileCoeffContextState,
-    traversal: crate::bitstream::tile_payload::TileTraversalStorage,
-    pub(super) spent_filters: Option<(CdefState, GdfState, CcsoState)>,
+    traversal: Option<crate::bitstream::tile_payload::TileTraversalStorage>,
+    pub(super) spent_filters: Option<TileFilters>,
 }
 
 #[derive(Default)]
@@ -1248,7 +1195,7 @@ pub(in crate::prediction::inter) struct TileDecodeScratch<T: ReconSample> {
     parse: TileParseState,
     ordered: Box<deferred_recon::InterReconScratch<T>>,
     workers: InterReconScratchPool<T>,
-    row_buffers: ReconRowBuffers,
+    row_buffers: ReconRow,
     scheduled_rows: admission::ScheduledRowSlots<T>,
     resolve_state: Option<Box<TileResolveState>>,
     pub(in crate::prediction::inter) buffers:
@@ -1261,7 +1208,7 @@ impl<T: ReconSample> TileDecodeScratch<T> {
             parse: TileParseState::default(),
             ordered,
             workers: InterReconScratchPool::default(),
-            row_buffers: ReconRowBuffers::default(),
+            row_buffers: ReconRow::default(),
             scheduled_rows: admission::ScheduledRowSlots::default(),
             resolve_state: None,
             buffers: None,
@@ -1301,6 +1248,7 @@ fn precompute_recon_row<T: ReconSample>(
         return;
     };
     let mut surface = CurrentFrameSurface::OwnedRect(surface);
+    let temporal_capacity = ready.row.temporal.capacity();
     ready.surface_written = precompute_recon_row_on_surface(
         backend,
         &mut ready.row,
@@ -1321,6 +1269,11 @@ fn precompute_recon_row<T: ReconSample>(
         residual_use_ddt,
         bit_depth,
     );
+    if ready.row.temporal.capacity() != temporal_capacity
+        && let Some(lease) = &mut ready.lease
+    {
+        lease.account_growth(&ready.row);
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1464,7 +1417,7 @@ fn precompute_recon_row_on_surface<T: ReconSample>(
     surface_written
 }
 
-pub(super) struct ParsedTile {
+pub(in crate::prediction::inter) struct ParsedTile {
     unit_count: usize,
     output: TileParserOutput,
 }
@@ -1486,15 +1439,7 @@ impl ParsedTile {
             &mut output.traversal.active_source_blocks,
             &mut output.traversal.unit_filters,
         )?;
-        if let Some(mut states) = parse_progress.parse_states()
-            && !states.is_empty()
-        {
-            let index = states
-                .iter()
-                .rposition(|state| state.traversal.active_source_blocks.capacity() == 0)
-                .unwrap_or(states.len() - 1);
-            states[index].traversal = core::mem::take(&mut output.traversal);
-        }
+        parse_progress.recycle_traversal(self.output.traversal, None);
         let TileParserOutput {
             cdef_state,
             gdf_state,
@@ -1510,8 +1455,7 @@ impl ParsedTile {
         parse_progress: &ParseProgress,
         (cdef, gdf, ccso): &mut (CdefState, GdfState, CcsoState),
         frame_filter_records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
-        segment_ids: &mut Vec<TileSegmentIdState>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, TileSegmentIdState)> {
         let mut output = self.output;
         merge_tile_filter_state(
             cdef,
@@ -1534,23 +1478,8 @@ impl ParsedTile {
             segment_id_state,
             traversal,
         } = output;
-        segment_ids
-            .try_reserve(1)
-            .map_err(|_| inter_allocation!("inter tile segment ids"))?;
-        segment_ids.push(segment_id_state);
-        let Some(mut states) = parse_progress.parse_states() else {
-            return Ok(self.unit_count);
-        };
-        if let Some(spare) = states
-            .iter()
-            .position(|state| state.spent_filters.is_none())
-        {
-            let mut state = states.swap_remove(spare);
-            state.traversal = traversal;
-            state.spent_filters = Some((cdef_state, gdf_state, ccso_state));
-            states.push(state);
-        }
-        Ok(self.unit_count)
+        parse_progress.recycle_traversal(traversal, Some((cdef_state, gdf_state, ccso_state)));
+        Ok((self.unit_count, segment_id_state))
     }
 }
 
@@ -1619,6 +1548,7 @@ struct ParsedRows {
 
 #[derive(Default)]
 pub(crate) struct ParseProgress {
+    pub(in crate::prediction::inter) jobs: Mutex<Vec<Option<super::frame_parse::TileJobSlot>>>,
     buffers: Option<Arc<crate::support::decode_buffers::DecodeBuffers>>,
     finished: splot_parallel::WatermarkCell,
     rows: Mutex<ParsedRows>,
@@ -1639,6 +1569,7 @@ impl ParseProgress {
         &mut self,
         buffers: &Arc<crate::support::decode_buffers::DecodeBuffers>,
     ) -> bool {
+        self.jobs.get_mut().clear();
         let rows = self.rows.get_mut();
         rows.slots.clear();
         rows.prefix = 0;
@@ -1673,8 +1604,11 @@ impl ParseProgress {
     pub(super) fn publish_row(
         &self,
         row: ReconRow,
-        lease: Option<crate::support::decode_buffers::LiveUnitLease>,
+        mut lease: Option<crate::support::decode_buffers::LiveUnitLease>,
     ) -> Result<()> {
+        if let Some(lease) = &mut lease {
+            lease.account_growth(&row);
+        }
         let finished = {
             let mut rows = self.rows.lock();
             let ParsedRows { slots, prefix } = &mut *rows;
@@ -1753,10 +1687,6 @@ impl ParseProgress {
         Ok(())
     }
 
-    fn recycle_unpublished(&self, row: ReconRow) {
-        self.return_row_buffers(row.into_buffers());
-    }
-
     pub(super) fn publish_geometry(
         &self,
         fill: impl FnOnce(&mut TileGeometry) -> Result<()>,
@@ -1805,7 +1735,7 @@ impl ParseProgress {
     fn take_row_buffers(
         &self,
     ) -> (
-        ReconRowBuffers,
+        ReconRow,
         Option<crate::support::decode_buffers::LiveUnitLease>,
     ) {
         match &self.buffers {
@@ -1813,7 +1743,7 @@ impl ParseProgress {
                 let (buffers, lease) = shared.checkout_unit_buffers();
                 (buffers, Some(lease))
             }
-            None => (ReconRowBuffers::default(), None),
+            None => (ReconRow::default(), None),
         }
     }
 
@@ -1821,7 +1751,7 @@ impl ParseProgress {
         crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref())
     }
 
-    pub(super) fn return_row_buffers(&self, buffers: ReconRowBuffers) {
+    pub(super) fn return_row_buffers(&self, buffers: ReconRow) {
         if let Some(shared) = &self.buffers {
             shared.give_unit_buffers(buffers);
         }
@@ -1831,6 +1761,22 @@ impl ParseProgress {
         self.parse_states()
             .and_then(|mut states| states.pop())
             .unwrap_or_default()
+    }
+
+    fn recycle_traversal(
+        &self,
+        traversal: crate::bitstream::tile_payload::TileTraversalStorage,
+        filters: Option<TileFilters>,
+    ) {
+        if let Some(mut states) = self.parse_states()
+            && let Some(spare) = states
+                .iter_mut()
+                .rev()
+                .find(|state| state.traversal.is_none())
+        {
+            spare.traversal = Some(traversal);
+            spare.spent_filters = filters;
+        }
     }
 
     fn parse_states(&self) -> Option<parking_lot::MutexGuard<'_, Vec<TileParseState>>> {
@@ -1954,8 +1900,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         context: &TileParseContext<'_>,
         parse_progress: &ParseProgress,
     ) -> Result<bool> {
-        let (row_set, lease) = parse_progress.take_row_buffers();
-        let mut row = ReconRow::from_buffers(row_set);
+        let (mut row, lease) = parse_progress.take_row_buffers();
         let last = self.fill_next_unit(tile, context, &mut row, WalkSpan::Superblock)?;
         if last
             && self
@@ -1965,7 +1910,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             if !row.superblocks.is_empty() {
                 return Err(invalid_inter_tile_scheduling_state());
             }
-            parse_progress.recycle_unpublished(row);
+            parse_progress.return_row_buffers(row);
         } else {
             parse_progress.publish_row(row, lease)?;
         }
@@ -2254,7 +2199,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
             &mut output.traversal.active_source_blocks,
             &mut output.traversal.unit_filters,
         )?;
-        parse_state.traversal = core::mem::take(&mut output.traversal);
+        parse_state.traversal = Some(core::mem::take(&mut output.traversal));
         (cdef_state, gdf_state, ccso_state) =
             (output.cdef_state, output.gdf_state, output.ccso_state);
     }

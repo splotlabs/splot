@@ -6,7 +6,7 @@ use std::sync::Arc;
 pub(crate) use tile::TileWalkParams;
 pub(crate) use tile::publish_tile_geometry;
 pub(crate) use tile::{
-    InterReconScratchPool, ParseProgress, ReconRowBuffers, TileParseState,
+    InterReconScratchPool, ParseProgress, ReconRow, TileParseState,
     invalid_inter_tile_scheduling_state,
 };
 
@@ -2191,7 +2191,7 @@ pub mod filter_records;
 mod frame_parse;
 pub use frame_parse::{InterFrameParse, InterFrameParser, PendingFilterAttach};
 pub(in crate::prediction::inter) use frame_parse::{
-    PausedTile, TileParseStep, prepare_scheduled_recon,
+    TileJobSlot, TileParseStep, prepare_scheduled_recon,
 };
 pub use tile::{ScheduledTileRecon, ScheduledTileWorkspace};
 mod bawp_syntax;

@@ -238,6 +238,45 @@ fn corrupted_multi_tile_payload_has_the_same_error_across_worker_widths() {
 }
 
 #[test]
+fn only_idle_parsers_retain_merged_tile_storage() {
+    use crate::bitstream::tile_payload::TileTraversalStorage;
+    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
+    let mut progress = ParseProgress::default();
+    assert!(progress.reset(&buffers));
+    buffers.parse_states.lock().push(TileParseState::default());
+    let mut storage = TileTraversalStorage::default();
+    storage.active_source_blocks.reserve(1);
+    let allocation = storage.active_source_blocks.as_ptr();
+    progress.recycle_traversal(storage, None);
+    progress.recycle_traversal(TileTraversalStorage::default(), None);
+    let first = progress.take_parse_state().traversal.unwrap();
+    assert_eq!(first.active_source_blocks.as_ptr(), allocation);
+    assert!(progress.take_parse_state().traversal.is_none());
+}
+
+#[test]
+fn published_row_capacity_limits_parse_ahead_until_retirement() {
+    use crate::support::decode_buffers::{DecodeBuffers, MAX_POOL_TOTAL_BYTES, MAX_UNIT_BYTES};
+    let buffers = DecodeBuffers::new();
+    let mut progress = super::ParseProgress::default();
+    assert!(progress.reset(&buffers));
+    let count = MAX_POOL_TOTAL_BYTES / MAX_UNIT_BYTES;
+    progress.reserve(count).unwrap();
+    for index in 0..count {
+        let (mut row, lease) = progress.take_row_buffers();
+        row.ordinal = index;
+        row.reserve_for_test(MAX_UNIT_BYTES / size_of::<i32>());
+        assert!(!buffers.unit_budget_full(usize::MAX));
+        progress.publish_row(row, lease).unwrap();
+    }
+    assert!(buffers.unit_budget_full(usize::MAX));
+    drop(progress.take_row(0).unwrap());
+    assert!(!buffers.unit_budget_full(usize::MAX));
+    progress.fail();
+    assert_eq!(buffers.live_units(), 0);
+}
+
+#[test]
 fn committed_unit_buffers_return_to_the_decode_pool() {
     use crate::support::decode_buffers::DecodeBuffers;
 
@@ -249,7 +288,7 @@ fn committed_unit_buffers_return_to_the_decode_pool() {
     for frame in &mut frames {
         assert!(frame.reset(&buffers));
     }
-    let mut spent = super::ReconRowBuffers::default();
+    let mut spent = super::ReconRow::default();
     spent.residual_coeffs.reserve_exact(1024);
     let retained = spent.residual_coeffs.as_ptr();
     frames[0].return_row_buffers(spent);
@@ -395,7 +434,7 @@ fn superblock_coefficients_reserve_plane_coverage_once() {
     ] {
         let capacity = superblock_coefficient_capacity(16, chroma).expect("coefficient bound");
         assert_eq!(capacity, samples);
-        let mut row = ReconRowBuffers::default();
+        let mut row = ReconRow::default();
         row.reserve_unit(capacity).expect("reserve coefficients");
         assert!(row.entries.capacity() >= capacity / 16);
         assert!(row.residual_blocks.capacity() >= capacity / 16);
@@ -486,7 +525,7 @@ fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
     let mut progress = super::ParseProgress::default();
     assert!(progress.reset(&buffers));
 
-    let mut first = super::ReconRowBuffers::default();
+    let mut first = super::ReconRow::default();
     first.residual_coeffs.reserve_exact(16_384);
     first.entries.reserve_exact(1024);
     first.slots.reserve_exact(1024);
@@ -519,7 +558,7 @@ fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
         first.filter_records.tx_skip_records.capacity(),
     );
 
-    let mut second = super::ReconRowBuffers::default();
+    let mut second = super::ReconRow::default();
     second.residual_coeffs.reserve_exact(4096);
     let second_ptr = second.residual_coeffs.as_ptr();
 
