@@ -668,7 +668,7 @@ fn slot_rows_with<W: WindowRows, R: RowSink>(
         lane_range(simd, low, high)
     });
     let flat = range == 0;
-    if flat && params.keeps_flat && (classes >> 2).simd_eq(i32x8::splat(simd, 0)).all_true() {
+    if params.unchanged(range, classes) {
         sink.keep(simd);
         return;
     }
