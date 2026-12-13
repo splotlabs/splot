@@ -89,9 +89,8 @@ pub(crate) struct PlaneFacts {
 }
 
 impl PlaneFacts {
-    pub(super) fn capacity_bytes(&self) -> usize {
-        (self.keys.capacity() + self.info.capacity() + self.qindex.capacity())
-            .saturating_mul(size_of::<u16>())
+    pub(super) fn has_storage(&self) -> bool {
+        self.keys.capacity() != 0 || self.info.capacity() != 0 || self.qindex.capacity() != 0
     }
 
     /// Marks every cell of a `rows` by `cols` plane uncovered.

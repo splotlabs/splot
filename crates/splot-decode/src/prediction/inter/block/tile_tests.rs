@@ -255,23 +255,54 @@ fn only_idle_parsers_retain_merged_tile_storage() {
 }
 
 #[test]
-fn published_row_capacity_limits_parse_ahead_until_retirement() {
-    use crate::support::decode_buffers::{DecodeBuffers, MAX_POOL_TOTAL_BYTES, MAX_UNIT_BYTES};
-    let buffers = DecodeBuffers::new();
+fn rows_survive_bursts_above_the_old_byte_and_count_limits() {
+    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
+    let mut rows = Vec::new();
+    for index in 0..1032 {
+        let (mut row, lease) = buffers.checkout_unit_buffers();
+        row.reserve_for_test(if index < 17 {
+            (2 << 20) / size_of::<i32>() + 1
+        } else {
+            64
+        });
+        rows.push((row, lease));
+    }
+    let addresses: Vec<_> = rows
+        .iter()
+        .map(|(row, _)| row.residual_coeffs.as_ptr())
+        .collect();
+    for (row, _) in rows {
+        buffers.give_unit_buffers(row);
+    }
+    assert_eq!(buffers.live_units(), 0);
+    for address in addresses.into_iter().rev() {
+        assert_eq!(
+            buffers
+                .take_unit_buffers()
+                .unwrap()
+                .residual_coeffs
+                .as_ptr(),
+            address
+        );
+    }
+    assert!(buffers.take_unit_buffers().is_none());
+}
+
+#[test]
+fn cancelled_large_rows_release_all_pending_leases() {
+    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
     let mut progress = super::ParseProgress::default();
     assert!(progress.reset(&buffers));
-    let count = MAX_POOL_TOTAL_BYTES / MAX_UNIT_BYTES;
-    progress.reserve(count).unwrap();
-    for index in 0..count {
+    progress.reserve(16).unwrap();
+    for index in 0..16 {
         let (mut row, lease) = progress.take_row_buffers();
         row.ordinal = index;
-        row.reserve_for_test(MAX_UNIT_BYTES / size_of::<i32>());
-        assert!(!buffers.unit_budget_full(usize::MAX));
+        row.reserve_for_test((2 << 20) / size_of::<i32>());
         progress.publish_row(row, lease).unwrap();
     }
-    assert!(buffers.unit_budget_full(usize::MAX));
+    assert_eq!(buffers.live_units(), 16);
     drop(progress.take_row(0).unwrap());
-    assert!(!buffers.unit_budget_full(usize::MAX));
+    assert_eq!(buffers.live_units(), 15);
     progress.fail();
     assert_eq!(buffers.live_units(), 0);
 }

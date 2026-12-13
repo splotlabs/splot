@@ -666,7 +666,7 @@ impl FrameSegmentIdMap {
             self.cells = self
                 .cell_pool
                 .as_deref()
-                .and_then(crate::support::decode_buffers::BufferPool::take)
+                .and_then(|pool| pool.lock().pop())
                 .unwrap_or_else(|| crate::support::reusable_scratch::take_pooled_vec(count));
         }
     }
@@ -679,9 +679,8 @@ impl FrameSegmentIdMap {
             return;
         }
         if let Some(pool) = self.cell_pool.as_deref() {
-            let cap = cells.capacity();
             cells.clear();
-            pool.give(cells, cap);
+            pool.lock().push(cells);
         } else {
             recycle_pooled_vec(cells);
         }

@@ -131,6 +131,7 @@ pub(crate) fn recycle<'b>(mut obus: Vec<ObuEnvelope<'_>>) -> Vec<ObuEnvelope<'b>
 
 #[derive(Default)]
 pub(crate) struct InputScratch {
+    pub(crate) last_record_bytes: usize,
     pub(crate) records: Vec<Arc<Vec<u8>>>,
     pub(crate) obus: Vec<ObuEnvelope<'static>>,
     pub(crate) selected: Vec<ObuEnvelope<'static>>,
@@ -138,9 +139,16 @@ pub(crate) struct InputScratch {
 
 impl InputScratch {
     pub(crate) fn trim_idle(&mut self) {
-        trim_excess_oversized_buffers(&mut self.records, 0);
+        let limit = oversize_threshold(self.last_record_bytes);
+        for record in &mut self.records {
+            if record.capacity() > limit
+                && let Some(bytes) = Arc::get_mut(record)
+            {
+                *bytes = Vec::new();
+            }
+        }
         for list in [&mut self.obus, &mut self.selected] {
-            if list.capacity() > oversize_threshold(0) / size_of::<ObuEnvelope<'_>>() {
+            if list.capacity() > limit / size_of::<ObuEnvelope<'_>>() {
                 *list = Vec::new();
             }
         }
@@ -208,10 +216,6 @@ fn trim_excess_oversized_buffers(buffers: &mut [Arc<Vec<u8>>], active_len: usize
             has_live_oversized = true;
             continue;
         };
-        if active_len == 0 && capacity > crate::support::decode_buffers::MAX_POOLED_BYTES {
-            *stored = Vec::new();
-            continue;
-        }
         if !has_live_oversized && kept_free.is_none_or(|(_, prev_cap)| capacity > prev_cap) {
             if let Some((prev, _)) = kept_free.replace((index, capacity))
                 && let Some(prev_stored) = Arc::get_mut(&mut buffers[prev])

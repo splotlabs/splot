@@ -445,10 +445,12 @@ mod tests {
         assert_eq!(reused.jobs.lock().len(), jobs.len());
         assert_eq!(reused.jobs.lock().as_ptr(), slots);
         let bytes = size_of_val(&reused.jobs.lock()[0]);
-        let limit = crate::support::decode_buffers::MAX_UNIT_BYTES;
+        let limit = 2 << 20;
         reused.jobs.lock().reserve_exact(limit / bytes + 1);
+        let large = reused.jobs.lock().as_ptr();
         jobs.fail();
-        assert_eq!(reused.jobs.lock().capacity(), 0);
+        assert!(reused.jobs.lock().is_empty());
+        assert_eq!(reused.jobs.lock().as_ptr(), large);
         Ok(())
     }
 }

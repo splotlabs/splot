@@ -419,12 +419,6 @@ pub struct OwnedTrajectoryScratch {
 }
 
 impl OwnedTrajectoryScratch {
-    pub(crate) fn capacity_bytes(&self) -> usize {
-        self.positions
-            .capacity()
-            .saturating_mul(core::mem::size_of::<TrajectoryPositions>())
-    }
-
     pub(super) fn reset(&mut self, cells: usize, reference_count: usize) -> Option<()> {
         let total = cells.checked_mul(reference_count)?;
         self.epoch = self.epoch.wrapping_add(1);
@@ -449,12 +443,6 @@ pub struct OwnedTrajectoryFields {
 }
 
 impl OwnedTrajectoryFields {
-    pub(crate) fn capacity_bytes(&self) -> usize {
-        self.cells
-            .capacity()
-            .saturating_mul(core::mem::size_of::<PackedTrajectoryMv>())
-    }
-
     pub(crate) fn clear(&mut self) {
         self.cells.clear();
         self.rows.reference_count = 0;

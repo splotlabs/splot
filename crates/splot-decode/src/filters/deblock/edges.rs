@@ -226,22 +226,13 @@ const fn size_code(size: u32) -> u32 {
 }
 
 impl PassEdges {
-    pub(super) fn capacity_bytes(&self) -> usize {
-        self.edges
-            .capacity()
-            .saturating_mul(size_of::<DeblockEdge>())
-            .saturating_add(
-                (self.controls[0].0.capacity()
-                    + self.controls[1].0.capacity()
-                    + self.marks.capacity())
-                .saturating_mul(size_of::<u16>()),
-            )
-            .saturating_add(self.seen.capacity().saturating_mul(size_of::<(
-                MiCell,
-                MiCell,
-                DeblockEdge,
-            )>()))
-            .saturating_add(self.live.capacity() + self.repeat.capacity())
+    pub(super) fn has_storage(&self) -> bool {
+        self.edges.capacity() != 0
+            || self.controls.iter().any(|c| c.0.capacity() != 0)
+            || self.marks.capacity() != 0
+            || self.seen.capacity() != 0
+            || self.live.capacity() != 0
+            || self.repeat.capacity() != 0
     }
 
     /// This storage for the next frame, whose tiles may differ.

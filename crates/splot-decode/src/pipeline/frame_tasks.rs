@@ -445,7 +445,7 @@ impl<T: SplitSample> SplitFrame<T> {
     fn parse_budget_allows(&self) -> bool {
         self.buffers
             .is_oldest_commit(self.frame_seq.load(Ordering::Acquire))
-            || !self.buffers.unit_budget_full(self.parse_budget)
+            || self.buffers.live_units() < self.parse_budget
     }
 
     fn notify(&self) {
@@ -720,7 +720,7 @@ impl<T: SplitSample> SplitFrame<T> {
 
     fn commit(&self, backend: SimdBackend, batch: usize, worker: usize) -> Result<()> {
         let recon = self.recon_state()?;
-        let blocked = self.buffers.unit_budget_full(self.parse_budget);
+        let blocked = self.buffers.live_units() >= self.parse_budget;
         let progress = recon.commit(backend, batch, worker)?;
         let oldest_advanced = if progress.recon_complete {
             *self.scratch.lock() = Some(recon.take_scheduled_scratch()?);
@@ -730,7 +730,7 @@ impl<T: SplitSample> SplitFrame<T> {
         };
         self.closed_rows
             .fetch_max(progress.frontier_rows.end, Ordering::SeqCst);
-        if oldest_advanced || (blocked && !self.buffers.unit_budget_full(self.parse_budget)) {
+        if oldest_advanced || (blocked && self.buffers.live_units() < self.parse_budget) {
             self.wake.notify_many(1);
         }
         Ok(())

@@ -676,17 +676,7 @@ impl TileParseJobs {
 
     pub(crate) fn fail(&self) {
         if self.rest.write().take().is_some() {
-            self.clear_jobs();
-        }
-    }
-
-    fn clear_jobs(&self) {
-        use crate::support::decode_buffers::{MAX_UNIT_BYTES, capacity_bytes};
-        let mut jobs = self.parse_progress.jobs.lock();
-        if capacity_bytes(&jobs) > MAX_UNIT_BYTES {
-            *jobs = Vec::new();
-        } else {
-            jobs.clear();
+            self.parse_progress.jobs.lock().clear();
         }
     }
 
@@ -771,16 +761,16 @@ impl TileParseJobs {
                     ..
                 } = rest.take().ok_or_else(invalid)?;
                 drop(rest);
-                let parse = parser.finish(
-                    &mut work_units,
-                    records,
-                    &self.core,
-                    self.previous_segment_ids.as_ref(),
-                    &self.parse_progress,
-                    products,
-                );
-                self.clear_jobs();
-                let parse = parse?;
+                let parse = parser
+                    .finish(
+                        &mut work_units,
+                        records,
+                        &self.core,
+                        self.previous_segment_ids.as_ref(),
+                        &self.parse_progress,
+                        products,
+                    )
+                    .inspect_err(|_| self.parse_progress.jobs.lock().clear())?;
                 crate::bitstream::tile_payload::retire_work_units(
                     &mut work_units,
                     &mut payload_scratch,

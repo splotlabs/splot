@@ -140,13 +140,11 @@ pub(crate) struct DeblockGridStorage {
 }
 
 impl DeblockGridStorage {
-    pub(crate) fn capacity_bytes(&self) -> usize {
-        (self.cells.capacity() + self.chroma.capacity())
-            .saturating_mul(size_of::<MiCell>())
-            .saturating_add(self.facts[0].capacity_bytes())
-            .saturating_add(self.facts[1].capacity_bytes())
-            .saturating_add(self.edges[0].capacity_bytes())
-            .saturating_add(self.edges[1].capacity_bytes())
+    pub(crate) fn has_storage(&self) -> bool {
+        self.cells.capacity() != 0
+            || self.chroma.capacity() != 0
+            || self.facts.iter().any(PlaneFacts::has_storage)
+            || self.edges.iter().any(super::edges::PassEdges::has_storage)
     }
 }
 

@@ -963,6 +963,7 @@ fn decode_frames_in_order(
             break;
         };
         let bytes = input.bytes.view();
+        retained.input_scratch.last_record_bytes = bytes.bytes().len();
         eof = ByteOffset::new(bytes.end());
         let mut obus = recycle(core::mem::take(&mut retained.input_scratch.obus));
         let mut selected = recycle(core::mem::take(&mut retained.input_scratch.selected));

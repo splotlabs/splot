@@ -144,16 +144,6 @@ impl TileFilterRecords {
         self.inter_leaves.clear();
     }
 
-    pub(super) fn allocated_bytes(&self) -> usize {
-        use crate::support::decode_buffers::capacity_bytes;
-        self.deblock_blocks
-            .capacity()
-            .saturating_add(self.chroma_deblock_blocks.capacity())
-            .saturating_mul(size_of::<crate::filters::deblock::DeblockBlock>())
-            .saturating_add(capacity_bytes(&self.tx_skip_records))
-            .saturating_add(capacity_bytes(&self.inter_leaves))
-    }
-
     fn copy_parsed(
         &self,
         range: core::ops::Range<[u32; 3]>,

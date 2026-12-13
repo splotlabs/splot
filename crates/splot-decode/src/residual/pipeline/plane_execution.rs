@@ -59,13 +59,6 @@ impl ResidualPlaneArena {
         self.units.clear();
         self.palette_maps.clear();
     }
-
-    pub(crate) fn allocated_bytes(&self) -> usize {
-        use crate::support::decode_buffers::capacity_bytes;
-        capacity_bytes(&self.planes)
-            .saturating_add(capacity_bytes(&self.units))
-            .saturating_add(capacity_bytes(&self.palette_maps))
-    }
 }
 
 pub(crate) struct ParsedResidualPlane {

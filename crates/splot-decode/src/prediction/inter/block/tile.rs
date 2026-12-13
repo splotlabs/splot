@@ -1068,18 +1068,6 @@ impl ReconRowFailure {
 }
 
 impl ReconRow {
-    pub(crate) fn allocated_bytes(&self) -> usize {
-        use crate::support::decode_buffers::capacity_bytes;
-        capacity_bytes(&self.superblocks)
-            .saturating_add(capacity_bytes(&self.residual_coeffs))
-            .saturating_add(capacity_bytes(&self.entries))
-            .saturating_add(capacity_bytes(&self.slots))
-            .saturating_add(capacity_bytes(&self.residual_blocks))
-            .saturating_add(capacity_bytes(&self.temporal))
-            .saturating_add(self.residual_planes.allocated_bytes())
-            .saturating_add(self.filter_records.allocated_bytes())
-    }
-
     pub(super) fn reserve_unit(&mut self, coefficients: usize) -> Result<()> {
         self.residual_coeffs
             .try_reserve_exact(coefficients.saturating_sub(self.residual_coeffs.len()))
@@ -1248,7 +1236,6 @@ fn precompute_recon_row<T: ReconSample>(
         return;
     };
     let mut surface = CurrentFrameSurface::OwnedRect(surface);
-    let temporal_capacity = ready.row.temporal.capacity();
     ready.surface_written = precompute_recon_row_on_surface(
         backend,
         &mut ready.row,
@@ -1269,11 +1256,6 @@ fn precompute_recon_row<T: ReconSample>(
         residual_use_ddt,
         bit_depth,
     );
-    if ready.row.temporal.capacity() != temporal_capacity
-        && let Some(lease) = &mut ready.lease
-    {
-        lease.account_growth(&ready.row);
-    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1592,10 +1574,8 @@ impl ParseProgress {
         self.finished.reset();
         let records = self.records.get_mut();
         records.clear();
-        crate::filters::deblock::clear_streamed_deblock_records(
-            &mut records.deblock_blocks,
-            &mut records.chroma_deblock_blocks,
-        );
+        records.deblock_blocks.clear();
+        records.chroma_deblock_blocks.clear();
         records.reserve_from(buffers.tile_record_capacities());
         self.buffers = Some(Arc::clone(buffers));
         true
@@ -1604,11 +1584,8 @@ impl ParseProgress {
     pub(super) fn publish_row(
         &self,
         row: ReconRow,
-        mut lease: Option<crate::support::decode_buffers::LiveUnitLease>,
+        lease: Option<crate::support::decode_buffers::LiveUnitLease>,
     ) -> Result<()> {
-        if let Some(lease) = &mut lease {
-            lease.account_growth(&row);
-        }
         let finished = {
             let mut rows = self.rows.lock();
             let ParsedRows { slots, prefix } = &mut *rows;
