@@ -1205,19 +1205,6 @@ pub(in crate::prediction::inter) struct TileDecodeScratch<T: ReconSample> {
     ordered: Box<deferred_recon::InterReconScratch<T>>,
     row_buffers: ReconRow,
     resolve_state: Option<Box<TileResolveState>>,
-    pub(in crate::prediction::inter) buffers: Option<std::sync::Arc<DecodeBuffers>>,
-}
-
-impl<T: ReconSample> TileDecodeScratch<T> {
-    fn from_scheduled(ordered: Box<deferred_recon::InterReconScratch<T>>) -> Self {
-        Self {
-            parse: TileParseState::default(),
-            ordered,
-            row_buffers: ReconRow::default(),
-            resolve_state: None,
-            buffers: None,
-        }
-    }
 }
 
 #[cfg(debug_assertions)]

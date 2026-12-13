@@ -395,7 +395,6 @@ pub struct PendingFilterAttach<T: ReconSample> {
 
 #[expect(clippy::too_many_arguments)]
 pub(in crate::prediction::inter) fn prepare_scheduled_recon<T: ReconSample>(
-    scratch: InterDecodeScratch<T>,
     reusable: &mut tile::ScheduledTileWorkspace<T>,
     temporal: &mut Arc<TemporalMvContext>,
     workers: Arc<tile::InterReconScratchPool<T>>,
@@ -414,12 +413,9 @@ pub(in crate::prediction::inter) fn prepare_scheduled_recon<T: ReconSample>(
     deblock: Option<crate::filters::deblock::OwnedDeblockRecords>,
     lossless_cells: Option<[Vec<bool>; 2]>,
 ) -> Result<(tile::ScheduledTileRecon<T>, PendingFilterAttach<T>)> {
-    let mut parked = scratch;
-    let mut tile = parked.tile.take().unwrap_or_default();
-    tile.buffers.clone_from(&parked.buffers);
     let context =
         Arc::get_mut(temporal).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-    if let Some(buffers) = &parked.buffers {
+    if let Some(buffers) = progress.buffers() {
         context.set_decode_buffers(buffers);
     }
     let temporal_plan =
@@ -429,8 +425,6 @@ pub(in crate::prediction::inter) fn prepare_scheduled_recon<T: ReconSample>(
     let filter_count = crate::filters::gdf::stripe_ranges(&core, filter_sink_setup.luma_height)
         .try_fold(0, |count, range| range.map(|_| count + 1))?;
     let tile = tile::prepare_scheduled_tile(
-        tile,
-        parked,
         reusable,
         workers,
         params.clone(),

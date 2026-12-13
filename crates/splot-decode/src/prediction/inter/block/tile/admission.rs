@@ -58,11 +58,6 @@ impl<T: ReconSample> TileCommit<T> {
     }
 }
 
-struct CommittedBatch<T: ReconSample> {
-    state: TileCommit<T>,
-    terminal: bool,
-}
-
 struct ScheduledFrontier<T: ReconSample> {
     sealed: Option<crate::pipeline::frame_progress::FrontierRows<T>>,
     sealed_rows: usize,
@@ -166,13 +161,7 @@ pub(crate) struct ScheduledFrameProgress<T: ReconSample> {
     pub(crate) handed_rows: usize,
 }
 
-pub(crate) struct ScheduledCommitProgress {
-    pub(crate) frontier_rows: core::ops::Range<usize>,
-    pub(crate) recon_complete: bool,
-}
-
 struct TileRecon<T: ReconSample> {
-    buffers: Option<Arc<crate::support::decode_buffers::DecodeBuffers>>,
     batches: Vec<ReconBatch<T>>,
     next_batch: Mutex<usize>,
     unit_count: usize,
@@ -181,8 +170,7 @@ struct TileRecon<T: ReconSample> {
     frontier_rows: usize,
     geometry: Arc<TileGeometry>,
     commit: Mutex<Option<TileCommit<T>>>,
-    scratch: Mutex<Option<TileDecodeScratch<T>>>,
-    parked: Mutex<Option<super::super::InterDecodeScratch<T>>>,
+    surfaces: SurfaceSource<T>,
     workers: Arc<InterReconScratchPool<T>>,
     prepass_block_decoded: TileBlockDecodedState,
     motion: MotionFieldUnits,
@@ -201,15 +189,10 @@ pub struct ScheduledTileRecon<T: ReconSample> {
     recon: TileRecon<T>,
     filter_count: usize,
     frontier: Mutex<ScheduledFrontier<T>>,
-    spare_band: Mutex<(
-        Option<CurrentFrameWorkspace<T>>,
-        splot_recon::IntraPredictionScratch<T>,
-    )>,
     resolve: Mutex<ScheduledResolve>,
     info: splot_recon::DecodedFrameInfo,
     temporal_plan: TemporalBandPlan,
     parse_progress: Arc<super::ParseProgress>,
-    pending_surfaces: Arc<SurfaceSource<T>>,
     payload: Mutex<Option<crate::bitstream::tile_payload::TilePayloadScratch>>,
 }
 
@@ -217,10 +200,10 @@ pub struct ScheduledTileRecon<T: ReconSample> {
 #[derive(Default)]
 pub struct ScheduledTileWorkspace<T: ReconSample> {
     pub(crate) payload: crate::bitstream::tile_payload::TilePayloadScratch,
-    prepass_block_decoded: TileBlockDecodedState,
+    ordered: Option<Box<deferred_recon::InterReconScratch<T>>>,
     grids: Vec<NeighbourMvGrid>,
     resolve_states: Vec<TileResolveState>,
-    surfaces: Option<Arc<SurfaceSource<T>>>,
+    rects: Vec<splot_recon::PlaneRect>,
     motion: Option<MotionFieldUnits>,
     batches: Vec<ReconBatch<T>>,
     filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
@@ -315,18 +298,6 @@ impl<T: ReconSample> SurfaceSource<T> {
         }
     }
 
-    pub(super) fn reset(
-        &mut self,
-        info: splot_recon::DecodedFrameInfo,
-        kernels: splot_recon::KernelSelection,
-        free: Arc<SpareSurfaces<T>>,
-    ) -> &mut Vec<splot_recon::PlaneRect> {
-        self.info = info;
-        self.kernels = kernels;
-        self.free = free;
-        &mut self.rects
-    }
-
     pub(super) fn take(
         &self,
         unit: usize,
@@ -407,7 +378,6 @@ impl<T: ReconSample> TileRecon<T> {
         backend: splot_core::simd::SimdBackend,
         index: usize,
         worker: usize,
-        surfaces: &SurfaceSource<T>,
         parse_progress: &super::ParseProgress,
     ) -> Result<()> {
         let batch = self
@@ -429,7 +399,8 @@ impl<T: ReconSample> TileRecon<T> {
             scratch.with_installed(|scratch| {
                 for row in &mut ready {
                     if !row.row.superblocks.is_empty() {
-                        row.surface = surfaces
+                        row.surface = self
+                            .surfaces
                             .take(row.row.ordinal, worker)
                             .transpose()
                             .ok()
@@ -465,9 +436,8 @@ impl<T: ReconSample> TileRecon<T> {
         backend: splot_core::simd::SimdBackend,
         index: usize,
         parse_progress: &super::ParseProgress,
-        surfaces: &SurfaceSource<T>,
         worker: usize,
-    ) -> Result<CommittedBatch<T>> {
+    ) -> Result<TileCommit<T>> {
         let mut commit = take_active_commit(&self.commit)?;
         let slot = self
             .batches()
@@ -508,7 +478,7 @@ impl<T: ReconSample> TileRecon<T> {
                         .ok_or_else(invalid_inter_tile_scheduling_state)?;
                     surface.publish_into(workspace)?;
                 }
-                surfaces.give(surface, worker);
+                self.surfaces.give(surface, worker);
             }
             let spent = commit.replay(
                 backend,
@@ -532,26 +502,7 @@ impl<T: ReconSample> TileRecon<T> {
             return Err(no_decoded_block_error());
         }
         commit.closed_rows = closed_rows;
-        Ok(CommittedBatch {
-            state: commit,
-            terminal,
-        })
-    }
-
-    fn finish_commit(
-        &self,
-        commit: TileCommit<T>,
-    ) -> (
-        Option<CurrentFrameWorkspace<T>>,
-        splot_recon::IntraPredictionScratch<T>,
-    ) {
-        let mut scratch = TileDecodeScratch::from_scheduled(commit.ordered);
-        scratch.buffers.clone_from(&self.buffers);
-        *self.scratch.lock() = Some(scratch);
-        (
-            (!commit.lent).then_some(commit.workspace).flatten(),
-            commit.intra_prediction_scratch,
-        )
+        Ok(commit)
     }
 }
 
@@ -574,13 +525,21 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         let mut filters = core::mem::take(&mut self.frontier.get_mut().spare_filters);
         filters.clear();
         let carry = core::mem::take(&mut self.frontier.get_mut().carry);
-        let (recon_band, intra_prediction_scratch) = self.spare_band.into_inner();
+        let commit = self
+            .recon
+            .commit
+            .into_inner()
+            .filter(|c| c.next == self.recon.unit_count);
+        let (ordered, recon_band, intra_prediction_scratch) = commit
+            .map_or_else(Default::default, |c| {
+                (Some(c.ordered), c.workspace, c.intra_prediction_scratch)
+            });
         *reusable = ScheduledTileWorkspace {
             payload: self.payload.into_inner().unwrap_or_default(),
-            prepass_block_decoded: self.recon.prepass_block_decoded,
+            ordered,
             grids: resolve.grids,
             resolve_states: resolve.states,
-            surfaces: Some(self.pending_surfaces),
+            rects: self.recon.surfaces.rects,
             motion: Some(self.recon.motion),
             batches: self.recon.batches,
             filters,
@@ -615,13 +574,8 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         index: usize,
         worker: usize,
     ) -> Result<()> {
-        self.recon.precompute(
-            backend,
-            index,
-            worker,
-            &self.pending_surfaces,
-            &self.parse_progress,
-        )
+        self.recon
+            .precompute(backend, index, worker, &self.parse_progress)
     }
 
     pub(crate) fn batch_ready(&self, index: usize) -> bool {
@@ -1114,57 +1068,30 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         })
     }
 
-    pub(crate) fn take_scheduled_scratch(&self) -> Result<super::super::InterDecodeScratch<T>> {
-        let tile = self
-            .recon
-            .scratch
-            .lock()
-            .take()
-            .ok_or_else(invalid_inter_tile_scheduling_state)?;
-        let parked = self.recon.parked.lock().take().unwrap_or_default();
-        Ok(parked.with_scheduled_tile(tile))
-    }
-
     pub(crate) fn commit(
         &self,
         backend: splot_core::simd::SimdBackend,
         index: usize,
         worker: usize,
-    ) -> Result<ScheduledCommitProgress> {
-        let mut committed = self.recon.commit_batch(
-            backend,
-            index,
-            &self.parse_progress,
-            &self.pending_surfaces,
-            worker,
-        )?;
-        let handed = committed.state.handed_rows;
-        if committed.state.closed_rows > handed {
-            self.seal_committed_rows(&mut committed.state)?;
+    ) -> Result<usize> {
+        let mut commit = self
+            .recon
+            .commit_batch(backend, index, &self.parse_progress, worker)?;
+        if commit.closed_rows > commit.handed_rows {
+            self.seal_committed_rows(&mut commit)?;
         }
-        let mut frontier_rows = handed..committed.state.handed_rows;
-        if !committed.terminal {
-            let deferred = committed.state.closed_rows > committed.state.handed_rows;
-            restore_active_commit(&self.recon.commit, committed.state)?;
-            if deferred {
-                let handed_late = self.help_hand_over(&mut self.frontier.lock())?;
-                frontier_rows.end = frontier_rows.end.max(handed_late);
-            }
-            return Ok(ScheduledCommitProgress {
-                frontier_rows,
-                recon_complete: false,
-            });
-        }
-        if (committed.state.lent && committed.state.workspace.is_some())
-            || frontier_rows.end != self.recon.frontier_rows
+        let handed = commit.handed_rows;
+        let deferred = commit.closed_rows > handed;
+        if commit.next == self.recon.unit_count
+            && ((commit.lent && commit.workspace.is_some()) || handed != self.recon.frontier_rows)
         {
             return Err(invalid_inter_tile_scheduling_state());
         }
-        *self.spare_band.lock() = self.recon.finish_commit(committed.state);
-        Ok(ScheduledCommitProgress {
-            frontier_rows,
-            recon_complete: true,
-        })
+        restore_active_commit(&self.recon.commit, commit)?;
+        if deferred {
+            return Ok(handed.max(self.help_hand_over(&mut self.frontier.lock())?));
+        }
+        Ok(handed)
     }
 }
 
@@ -1272,8 +1199,6 @@ fn prepare_scheduled_motion(
 
 #[expect(clippy::too_many_arguments)]
 pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample>(
-    scratch: TileDecodeScratch<T>,
-    parked: super::super::InterDecodeScratch<T>,
     reusable: &mut ScheduledTileWorkspace<T>,
     workers: Arc<InterReconScratchPool<T>>,
     params: TileWalkParams,
@@ -1290,7 +1215,6 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
     temporal_plan: TemporalBandPlan,
     parse_progress: Arc<super::ParseProgress>,
 ) -> Result<ScheduledTileRecon<T>> {
-    let buffers = scratch.buffers.clone();
     let info = progress.info();
     let kernels = progress.kernels();
     let geometry = parse_progress
@@ -1316,15 +1240,14 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
     if unit_count == 0 {
         return Err(invalid_inter_tile_scheduling_state());
     }
+    let mut prepass_block_decoded = TileBlockDecodedState::default();
     super::reset_tile_block_decoded(
-        &mut reusable.prepass_block_decoded,
+        &mut prepass_block_decoded,
         sequence.general.chroma_format_idc,
         &params,
         geometry.mi_cols.end,
         geometry.mi_rows.end,
     )?;
-    let prepass_block_decoded = core::mem::take(&mut reusable.prepass_block_decoded);
-    let block_decoded = prepass_block_decoded.clone();
     let mut batches = core::mem::take(&mut reusable.batches);
     let batch_count = reset_batches(
         &mut batches,
@@ -1334,24 +1257,12 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
             recon_batch_units(units_per_row, workers.workers()),
         ),
     )?;
-    let ordered = scratch.ordered;
-    let mut surface_source = reusable.surfaces.take().unwrap_or_else(|| {
-        Arc::new(SurfaceSource::new(
-            info,
-            kernels,
-            Vec::new(),
-            workers.spare_surfaces(),
-        ))
-    });
-    let rects = Arc::get_mut(&mut surface_source)
-        .ok_or_else(invalid_inter_tile_scheduling_state)?
-        .reset(info, kernels, workers.spare_surfaces());
     super::superblock_luma_rects_into(
         &geometry.mi_rows,
         &geometry.mi_cols,
         info.storage_luma_size(),
         params.sb_h4,
-        rects,
+        &mut reusable.rects,
     )?;
     let mut resolve_states = core::mem::take(&mut reusable.resolve_states);
     resolve_states.truncate(geometry.tiles.len());
@@ -1388,7 +1299,6 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
     carry.clear();
     let tile = ScheduledTileRecon {
         recon: TileRecon {
-            buffers,
             batch_count,
             next_batch: Mutex::new(0),
             unit_count,
@@ -1401,16 +1311,20 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
                 handed_rows: 0,
                 sealed_rows: 0,
                 closed_rows: 0,
-                ordered,
+                ordered: reusable.ordered.take().unwrap_or_default(),
                 workspace,
                 lent,
                 intra_prediction_scratch: splot_recon::IntraPredictionScratch::new(),
-                block_decoded,
+                block_decoded: TileBlockDecodedState::default(),
                 block_decoded_tile: None,
                 decoded_any: false,
             })),
-            scratch: Mutex::new(None),
-            parked: Mutex::new(Some(parked)),
+            surfaces: SurfaceSource::new(
+                info,
+                kernels,
+                core::mem::take(&mut reusable.rects),
+                workers.spare_surfaces(),
+            ),
             workers,
             prepass_block_decoded,
             motion,
@@ -1424,7 +1338,6 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
             initial_cdfs: reusable.initial_cdfs.take(),
         },
         filter_count,
-        spare_band: Mutex::new((None, splot_recon::IntraPredictionScratch::new())),
         frontier: Mutex::new(ScheduledFrontier {
             sealed: Some(sealed),
             sealed_rows: 0,
@@ -1444,7 +1357,6 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
         info,
         temporal_plan,
         parse_progress,
-        pending_surfaces: Arc::clone(&surface_source),
         payload: Mutex::new(None),
     };
     Ok(tile)
