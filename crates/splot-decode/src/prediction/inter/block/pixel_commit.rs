@@ -8,8 +8,7 @@ use splot_recon::{CurrentFrameSurface, CurrentFrameWorkspace, ReconSample};
 
 use super::deferred_recon;
 use super::temporal::MotionFieldUnits;
-use super::tile::ReconRow;
-use super::{ReconCommandMut, ReconCommandRef};
+use super::tile::{EntryState, LeafSlot, ReconRow};
 use crate::Result;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
 
@@ -25,14 +24,12 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
     motion: &MotionFieldUnits,
     shared: &deferred_recon::ReconShared<'_, T>,
 ) -> Result<()> {
-    let mut folded = std::mem::take(&mut scratch.temporal);
-    folded.clear();
     let mut has_intra = false;
     let result = (|| {
         let ordinal = row.ordinal;
         *expected_ordinal = expected_ordinal.saturating_add(1);
         let row_has_entries = !row.superblocks.is_empty();
-        let motion_owed = !row.motion_folded;
+        let motion_owed = !row.precomputed;
         let mut precompute_error = row.take_precompute_error();
         let ReconRow {
             superblocks,
@@ -50,20 +47,17 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                 .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
             for superblock in superblocks.iter() {
                 let superblock_entries = entries
-                    .get_mut(superblock.entries.clone())
+                    .get(superblock.entries.clone())
                     .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-                let last_decoded_reader = superblock_entries.iter().rposition(|entry| match entry
-                    .command(slots)
-                {
-                    Some(ReconCommandRef::GeneralIntra) => true,
-                    Some(ReconCommandRef::Inter(c)) => c.reads_current_frame(),
-                    Some(ReconCommandRef::Intrabc) | None => false,
+                let last_decoded_reader = superblock_entries.iter().rposition(|entry| {
+                    matches!(entry.state, EntryState::Intra(_))
+                        || matches!(entry.slot(slots), Some(LeafSlot::Inter(c)) if c.reads_current_frame())
                 });
                 if last_decoded_reader.is_some() {
                     let [r, c] = superblock.origin;
                     block_decoded.clear_superblock(r, c);
                 }
-                for (offset, entry) in superblock_entries.iter_mut().enumerate() {
+                for (offset, entry) in superblock_entries.iter().enumerate() {
                     if precompute_error
                         .as_ref()
                         .is_some_and(|(index, _)| *index == superblock.entries.start + offset)
@@ -71,58 +65,54 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
                     {
                         return Err(error);
                     }
-                    let temporal_clear = if motion_owed {
-                        entry.temporal_clear_record(
+                    if motion_owed
+                        && let Some(clear) = entry.temporal_clear_record(
                             superblock.origin,
                             slots,
                             shared.mi_rows,
                             shared.mi_cols,
                             shared.current_order_hint,
                         )
-                    } else {
-                        None
-                    };
-                    if let Some(clear) = temporal_clear {
-                        folded.push(clear);
+                    {
+                        temporal.push(clear);
                     }
-                    if let Some(command) = entry.command_mut(slots) {
-                        match command {
-                            ReconCommandMut::GeneralIntra(command) => {
-                                if !INTRA_INSTALLED && !has_intra {
-                                    crate::pipeline::general_intra::swap_general_intra_scratch(
-                                        scratch.general_intra_mut(),
-                                        workspace,
-                                    );
-                                    has_intra = true;
-                                }
-                                command.reconstruct(
-                                    backend,
-                                    residual_planes,
-                                    residual_coeffs,
+                    match (&entry.state, entry.slot(slots)) {
+                        (EntryState::Intra(command), _) => {
+                            if !INTRA_INSTALLED && !has_intra {
+                                crate::pipeline::general_intra::swap_general_intra_scratch(
                                     scratch.general_intra_mut(),
                                     workspace,
-                                    block_decoded,
-                                    shared.tile_offset,
-                                )
+                                );
+                                has_intra = true;
                             }
-                            ReconCommandMut::Intrabc(command) => command.reconstruct(
+                            command.reconstruct(
                                 backend,
-                                residual_blocks,
+                                residual_planes,
                                 residual_coeffs,
+                                scratch.general_intra_mut(),
                                 workspace,
-                            ),
-                            ReconCommandMut::Inter(command) => scratch.reconstruct(
-                                backend,
-                                command,
-                                &mut CurrentFrameSurface::Frame(workspace),
                                 block_decoded,
-                                &mut folded,
-                                residual_blocks,
-                                residual_coeffs,
-                                shared,
-                            ),
-                        }?;
-                    }
+                                shared.tile_offset,
+                            )
+                        }
+                        (_, Some(LeafSlot::Intrabc(command))) => command.reconstruct(
+                            backend,
+                            residual_blocks,
+                            residual_coeffs,
+                            workspace,
+                        ),
+                        (_, Some(LeafSlot::Inter(command))) => scratch.reconstruct(
+                            backend,
+                            command,
+                            &mut CurrentFrameSurface::Frame(workspace),
+                            block_decoded,
+                            motion_owed.then_some(&mut *temporal),
+                            residual_blocks,
+                            residual_coeffs,
+                            shared,
+                        ),
+                        _ => Ok(()),
+                    }?;
                     if offset < last_decoded_reader.unwrap_or(0) {
                         entry.publication.publish_block_decoded(block_decoded);
                     }
@@ -132,15 +122,8 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
         if let Some((_, error)) = precompute_error {
             return Err(error);
         }
-        if !motion_owed && row_has_entries && !temporal.is_empty() {
-            motion.fold_unit(ordinal, temporal)?;
-        }
-        if !folded.is_empty() {
-            motion.fold_unit(ordinal, &folded)?;
-        }
-        if motion_owed || row_has_entries {
-            motion.unit_landed_for(ordinal);
-        }
+        motion.fold_unit(ordinal, temporal)?;
+        motion.unit_landed_for(ordinal);
         *decoded_any |= row_has_entries;
         residual_planes.clear();
         superblocks.clear();
@@ -160,7 +143,5 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
             workspace,
         );
     }
-    folded.clear();
-    scratch.temporal = folded;
     result
 }

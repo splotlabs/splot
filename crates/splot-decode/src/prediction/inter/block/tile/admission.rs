@@ -665,7 +665,9 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 return Err(invalid_inter_tile_scheduling_state());
             };
             row.replay_flags(grid, frame_mv_precision(context.core)?)?;
-            row.return_terminal_error()?;
+            if let Some(error) = row.failure.take_terminal() {
+                return Err(error);
+            }
             #[cfg(feature = "block-evidence")]
             let tile_index = row.tile;
             state.resolve_unit(
@@ -788,7 +790,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                     .parse_progress
                     .publish_records(&mut row, self.recon.sequence.general.chroma_format_idc)
                 {
-                    row.record_terminal_error(error);
+                    row.failure.record_terminal(error);
                 }
                 rows.push(ScheduledRow {
                     row,

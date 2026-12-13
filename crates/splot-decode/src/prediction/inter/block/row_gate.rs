@@ -96,8 +96,8 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
         if self.is_ready() {
             return bounds;
         }
-        for entry in &row.entries {
-            if let Some(super::ReconCommandRef::Inter(command)) = entry.command(&row.slots) {
+        for slot in &row.slots {
+            if let super::tile::LeafSlot::Inter(command) = slot {
                 self.note_block(command, &mut bounds);
             }
         }

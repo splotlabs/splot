@@ -228,18 +228,6 @@ impl<T: ReconSample> InterDecodeScratch<T> {
     }
 }
 
-enum ReconCommandRef<'a> {
-    GeneralIntra,
-    Intrabc,
-    Inter(&'a deferred_recon::InterReconCommand),
-}
-
-enum ReconCommandMut<'a> {
-    GeneralIntra(&'a mut crate::pipeline::general_intra::GeneralIntraReconCommand),
-    Intrabc(&'a mut intrabc::IntrabcReconCommand),
-    Inter(&'a mut deferred_recon::InterReconCommand),
-}
-
 impl InterBlockSetup {
     pub(crate) fn motion_field_metadata(
         &self,
