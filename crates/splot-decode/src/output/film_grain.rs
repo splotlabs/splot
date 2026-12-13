@@ -11,12 +11,12 @@ use std::sync::Arc;
 
 pub(crate) struct DisplayStorage {
     pub(crate) pool: Arc<PlanePool>,
-    pub(crate) spare: Option<PipelineDecodedFrame>,
+    pub(crate) spares: Vec<PipelineDecodedFrame>,
 }
 
 impl Drop for DisplayStorage {
     fn drop(&mut self) {
-        if let Some(frame) = self.spare.take() {
+        for frame in self.spares.drain(..) {
             frame.recycle(&self.pool);
         }
     }
@@ -48,10 +48,8 @@ impl PipelineDecodedFrame {
         options: &DecodeOptions,
         storage: &mut DisplayStorage,
     ) {
-        if output.output_grain(options).is_some()
-            && let Some(previous) = storage.spare.replace(self)
-        {
-            previous.recycle(&storage.pool);
+        if output.output_grain(options).is_some() {
+            storage.spares.push(self);
         }
     }
 

@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use crate::filters::wienerns_lr::FrameFilterRecordCapacities;
 use crate::prediction::inter::{
     OwnedTrajectoryFields, OwnedTrajectoryScratch, ReconRow, StoredTemporalCell,
-    TemporalMotionBlock, TemporalMvContext, TileParseState,
+    TemporalMotionBlock, TemporalMvContext, TileParsePool,
 };
 
 /// Stores `value` into an empty mutex-guarded slot, failing with `err` if already occupied.
@@ -96,7 +96,7 @@ pub(crate) struct DecodeBuffers {
     /// Superblock units currently checked out across in-flight frames.
     live_units: AtomicUsize,
     active_commits: ActiveCommitTracker,
-    pub(crate) parse_states: Mutex<Vec<TileParseState>>,
+    pub(crate) parse_states: Mutex<TileParsePool>,
     /// Spent filter stripe windows of every frame: a frame's frontier fills only the few stripes its filters have not run yet.
     pub(crate) filter_windows: Mutex<Vec<splot_recon::RetiredFramePlanes>>,
     /// One walk's temporal state for the whole decode: the inter and TIP output walks take turns, so a copy per walk or lane is memory nobody reads.

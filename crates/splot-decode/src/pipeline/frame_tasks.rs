@@ -186,7 +186,7 @@ impl GrainTask {
         let input = GrainInput {
             source: frame.frame.alias(),
             grain: grain.clone(),
-            spare: display.spare.take(),
+            spare: display.spares.pop(),
         };
         let task = if let Some(slot) = tasks.iter_mut().find(|t| Arc::strong_count(t) == 1)
             && let Some(task) = Arc::get_mut(slot)

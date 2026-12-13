@@ -79,7 +79,10 @@ impl<'a> EmissionQueue<'a> {
         Self {
             pending: std::collections::VecDeque::new(),
             session,
-            display: DisplayStorage { pool, spare: None },
+            display: DisplayStorage {
+                pool,
+                spares: Vec::new(),
+            },
             grain_tasks: Vec::new(),
             progress,
             failed: false,
@@ -195,7 +198,7 @@ pub(super) fn charge_emitted_outputs(
                         queue.session.backend().backend(),
                         Some(grain),
                         &queue.display.pool,
-                        queue.display.spare.take(),
+                        queue.display.spares.pop(),
                     )?;
                     (queue.emit)(frame, samples, &mut queue.display)?;
                     continue;
