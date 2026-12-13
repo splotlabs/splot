@@ -85,18 +85,16 @@ fn a_direct_target_views_its_rows_then_writes_them() {
     let mut target = lease.take_target().expect("bottom target");
     let mut luma = target.take(PlaneId::Y).expect("bottom luma");
     luma.samples_mut().fill(7);
-    let rows = luma.rows().expect("bottom rows");
-    let other = rows;
-    assert_eq!((rows.origin_y(), rows.end_y(), rows.width()), (4, 8, 8));
-    assert_eq!(rows.row(3), None);
-    assert_eq!(rows.row(7).map(<[u8]>::len), Some(8));
-    assert!((4..8).all(|y| other.row(y).is_some_and(|row| row.iter().all(|&s| s == 7))));
-    let stride = rows.stride();
-    luma.samples_mut()[stride * 3] = 9;
     assert_eq!(
-        luma.rows().and_then(|rows| rows.row(7)).map(|row| row[0]),
-        Some(9)
+        (luma.origin_y(), luma.end_y(), luma.width()),
+        (4, Some(8), 8)
     );
+    assert_eq!(luma.row(3), None);
+    assert_eq!(luma.row(7).map(<[u8]>::len), Some(8));
+    assert!((4..8).all(|y| luma.row(y).is_some_and(|row| row.iter().all(|&s| s == 7))));
+    let stride = luma.stride();
+    luma.samples_mut()[stride * 3] = 9;
+    assert_eq!(luma.row(7).map(|row| row[0]), Some(9));
     drop(luma);
     assert!(lease.submit());
 }
@@ -617,11 +615,11 @@ fn frontier_rows_lend_only_rows_no_stripe_or_reader_holds() {
     .expect("unfinalized rows");
     assert!(rows.publish_final_rows(32));
     assert!(progress.direct_stripe(0).is_none(), "an unreleased stripe");
-    let mut first = crate::filters::source::DeblockedWindow::default();
-    let mut carry = crate::filters::source::DeblockedWindow::default();
+    let mut first = crate::filters::wienerns_lr::recon::StripeFringes::default();
+    let mut carry = crate::filters::wienerns_lr::recon::StripeCarry::default();
     first
-        .fill(&mut rows, &mut carry, (0, 16), 4)
-        .expect("first window");
+        .capture(&mut rows, &mut carry, (0, 16), 4, [true; 3], [false; 3])
+        .expect("first fringes");
     let mut lease = progress.direct_stripe(0).expect("released stripe");
     lease
         .take_target()
@@ -645,17 +643,16 @@ fn frontier_rows_lend_only_rows_no_stripe_or_reader_holds() {
             .is_none(),
         "a final row is not written again"
     );
-    let mut second = crate::filters::source::DeblockedWindow::default();
+    let mut second = crate::filters::wienerns_lr::recon::StripeFringes::default();
     second
-        .fill(&mut rows, &mut carry, (16, 32), 4)
-        .expect("second window");
-    let planes = second.planes().expect("window planes");
+        .capture(&mut rows, &mut carry, (16, 32), 4, [true; 3], [false; 3])
+        .expect("second fringes");
     assert_eq!(
-        planes.y.row(12),
+        second.row(splot_recon::PlaneId::Y, 12),
         Some(&[12; 4][..]),
         "carried deblocked row"
     );
-    assert_eq!(planes.y.row(20), Some(&[20; 4][..]));
+    assert_eq!(second.row(splot_recon::PlaneId::Y, 20), None);
     assert!(
         progress.freeze_workspace(writer).is_err(),
         "a live frontier"

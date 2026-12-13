@@ -9,5 +9,4 @@ pub mod cdef;
 pub mod deblock;
 pub mod gdf;
 pub(crate) mod lossless;
-pub mod source;
 pub mod wienerns_lr;

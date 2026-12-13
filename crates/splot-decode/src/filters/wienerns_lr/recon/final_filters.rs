@@ -1,27 +1,25 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Final loop-filter application for the reconstruction sink.
+//! In-place loop-restoration application over a rolling filter stripe.
 
-use super::{MI_SIZE, StripeChain, WienerNsLrReconSink};
+use super::{MI_SIZE, StripeChain, StripeFringes, WienerNsLrReconSink};
 use crate::Result;
 use crate::bitstream::tile_payload::{
     LrUnitRestorationType, WienerNsLrSourceBlock, WienerNsLrUnitFilter,
 };
-use crate::filters::cdef::{CdefFrame, CdefSkipGrid};
-use crate::filters::source::{FramePlane, StripeCopyError, StripeInitialization, StripePlane};
+use crate::filters::cdef::{CdefSkipGrid, PlaneStrip, PlaneStripMut};
 use crate::support::reusable_scratch::with_reusable_scratch;
 use splot_core::headers::frame::{FrameHeaderCore, FrameRestorationType, LrPlaneParams};
 use splot_recon::{
     CheckedRows, LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
-    PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter, PlaneId, PlaneRect,
-    ReconError, ReconSample, Result as ReconResult, WIENER_NS_CHROMA_COEFFS,
-    WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS,
-    WienerNsChromaFilter, WienerNsChromaScratch, WienerNsLumaFilter, WienerNsLumaScratch,
-    pc_wiener_classify_grid_padded_classes_into_with, pc_wiener_filter_block_padded_with,
-    pc_wiener_filter_set_index, pc_wiener_subclass_table, wiener_ns_chroma_luma_window_with,
-    wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with,
+    PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter, PlaneId, ReconError,
+    ReconSample, Result as ReconResult, WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS,
+    WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS, WienerNsChromaFilter, WienerNsChromaScratch,
+    WienerNsLumaFilter, WienerNsLumaScratch, pc_wiener_classify_grid_padded_classes_into_with,
+    pc_wiener_filter_block_padded_with, pc_wiener_filter_set_index, pc_wiener_subclass_table,
+    wiener_ns_chroma_luma_window_with, wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with,
     wiener_ns_filter_luma_block_padded_cells_into_with,
     wiener_ns_filter_luma_block_padded_into_with,
 };
@@ -33,9 +31,17 @@ thread_local! {
         std::cell::RefCell::new(WienerNsLumaScratch::default());
     static WIENER_NS_CHROMA_SCRATCH: std::cell::RefCell<WienerNsChromaScratch> =
         std::cell::RefCell::new(WienerNsChromaScratch::default());
-    static LR_SOURCE_SCRATCH: std::cell::RefCell<LrSourceScratch> =
-        std::cell::RefCell::new(LrSourceScratch::default());
+    static LR_SOURCE_SCRATCH: std::cell::Cell<Option<Box<LrSourceScratch>>> =
+        const { std::cell::Cell::new(None) };
 }
+
+const MAX_RETAINED_LR_SCRATCH_ELEMENTS: usize = 64 * 1024;
+const MAX_LR_WINDOW_ROWS: usize = 64 + 2 * PC_WIENER_CLASSIFY_READ_RADIUS;
+const _: () = assert!(MAX_LR_WINDOW_ROWS <= 128);
+
+const OVERFLOW_WINDOW: ReconError = ReconError::ArithmeticOverflow {
+    context: "LR source window geometry",
+};
 
 #[derive(Default)]
 struct LrSourceScratch {
@@ -46,19 +52,22 @@ struct LrSourceScratch {
     cell_subclasses: Vec<u8>,
 }
 
-pub(crate) struct LrFrame<'a, T: ReconSample> {
-    pub(crate) deblocked_y: FramePlane<'a, T>,
-    pub(crate) deblocked_u: Option<FramePlane<'a, T>>,
-    pub(crate) deblocked_v: Option<FramePlane<'a, T>>,
-    pub(crate) cdef_y: StripePlane<T>,
-    pub(crate) cdef_u: Option<StripePlane<T>>,
-    pub(crate) cdef_v: Option<StripePlane<T>>,
-    pub(crate) post_lr_y: Option<StripePlane<T>>,
-    pub(crate) post_lr_u: Option<StripePlane<T>>,
-    pub(crate) post_lr_v: Option<StripePlane<T>>,
-    /// The luma post-LR plane already holds the CDEF output, so a flat LR
-    /// strip needs no write.
-    post_lr_y_holds_cdef: bool,
+impl LrSourceScratch {
+    fn is_bounded(&self) -> bool {
+        [
+            self.primary.capacity(),
+            self.secondary.capacity(),
+            self.primary8.capacity(),
+            self.secondary8.capacity(),
+            self.cell_subclasses.capacity(),
+        ]
+        .into_iter()
+        .all(|capacity| capacity <= MAX_RETAINED_LR_SCRATCH_ELEMENTS)
+    }
+}
+
+fn with_lr_source_scratch<R>(f: impl FnOnce(&mut LrSourceScratch) -> R) -> R {
+    super::rolling::with_bounded_tls_scratch(&LR_SOURCE_SCRATCH, LrSourceScratch::is_bounded, f)
 }
 
 #[derive(Clone, Copy)]
@@ -73,89 +82,49 @@ enum LumaLrKind<'a> {
     },
 }
 
-pub(crate) struct FilteredStripe<T: ReconSample> {
-    pub(crate) y: StripePlane<T>,
-    pub(crate) u: Option<StripePlane<T>>,
-    pub(crate) v: Option<StripePlane<T>>,
+/// Read-only view of one plane's post-CCSO stripe + deblocked fringes + tile-seam overlaps.
+#[derive(Clone, Copy)]
+pub(super) struct LrPlaneSources<'a, T: ReconSample> {
+    pub(super) plane_id: PlaneId,
+    pub(super) cdef: PlaneStrip<'a, T>,
+    pub(super) external_deblocked: Option<PlaneStrip<'a, T>>,
+    pub(super) fringes: &'a StripeFringes<T>,
+    pub(super) overlap: [Option<PlaneStrip<'a, T>>; 2],
 }
 
-pub(crate) struct LrStripeOutput<T: ReconSample> {
-    pub(crate) active_planes: [bool; 3],
-    pub(crate) initializations: [StripeInitialization; 3],
-    pub(crate) target: crate::pipeline::frame_progress::DirectStripeTarget<T>,
-}
-
-impl<'a, T: ReconSample> LrFrame<'a, T> {
-    /// An active plane CDEF already filtered in place in its target keeps that
-    /// target as the LR output, and LR reads a copy of the CDEF rows instead.
-    fn from_cdef(
-        mut frame: CdefFrame<'a, T>,
-        active_planes: [bool; 3],
-        initializations: [StripeInitialization; 3],
-        mut target: crate::pipeline::frame_progress::DirectStripeTarget<T>,
-    ) -> core::result::Result<Self, StripeCopyError> {
-        let planes = [
-            Some(&frame.filtered_y),
-            frame.filtered_u.as_ref(),
-            frame.filtered_v.as_ref(),
-        ];
-        for plane_id in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-            if !active_planes[plane_id.index()] {
-                continue;
-            }
-            let plane = planes[plane_id.index()].ok_or(StripeCopyError::Geometry)?;
-            let Some(direct_target) = target.get(plane_id) else {
-                if plane.is_direct() {
-                    continue;
-                }
-                return Err(StripeCopyError::Geometry);
-            };
-            StripePlane::preflight_copy_from_into(
-                plane.view()?,
-                plane.origin_y(),
-                plane.end_y().ok_or(StripeCopyError::Geometry)?,
-                Some(direct_target),
-                initializations[plane_id.index()],
-            )?;
-        }
-        let post_lr_y_holds_cdef = target.get(PlaneId::Y).is_none()
-            || initializations[PlaneId::Y.index()] == StripeInitialization::CopyAll;
-        let mut prepare = |plane_id: PlaneId, plane: Option<&mut StripePlane<T>>| {
-            if !active_planes[plane_id.index()] {
-                return Ok(None);
-            }
-            let plane = plane.ok_or(StripeCopyError::Geometry)?;
-            let result = match target.take(plane_id) {
-                Some(target) => plane.copy_into(Some(target), initializations[plane_id.index()]),
-                None => plane
-                    .copy_into(None, StripeInitialization::CopyAll)
-                    .map(|cdef| core::mem::replace(plane, cdef)),
-            };
-            result.map(Some).map_err(|error| error.for_plane(plane_id))
-        };
-        let post_lr_y = prepare(PlaneId::Y, Some(&mut frame.filtered_y))?;
-        let post_lr_u = prepare(PlaneId::U, frame.filtered_u.as_mut())?;
-        let post_lr_v = prepare(PlaneId::V, frame.filtered_v.as_mut())?;
-        Ok(Self {
-            deblocked_y: frame.deblocked_y,
-            deblocked_u: frame.deblocked_u,
-            deblocked_v: frame.deblocked_v,
-            cdef_y: frame.filtered_y,
-            cdef_u: frame.filtered_u,
-            cdef_v: frame.filtered_v,
-            post_lr_y,
-            post_lr_u,
-            post_lr_v,
-            post_lr_y_holds_cdef,
-        })
+impl<'a, T: ReconSample> LrPlaneSources<'a, T> {
+    #[inline]
+    fn width(self) -> usize {
+        self.cdef.width
     }
 
-    pub(crate) fn into_filtered(self) -> FilteredStripe<T> {
-        FilteredStripe {
-            y: self.post_lr_y.unwrap_or(self.cdef_y),
-            u: self.post_lr_u.or(self.cdef_u),
-            v: self.post_lr_v.or(self.cdef_v),
+    #[inline]
+    fn frame_height(self) -> usize {
+        self.cdef.frame_height
+    }
+
+    #[inline]
+    fn curr_row(self, y: usize) -> Option<&'a [T]> {
+        if let Some(ext) = self.external_deblocked {
+            return ext.row(y);
         }
+        self.fringes.row(self.plane_id, y)
+    }
+
+    #[inline]
+    fn cdef_row(self, y: usize) -> Option<&'a [T]> {
+        self.cdef
+            .row(y)
+            .or_else(|| self.overlap[0].and_then(|b| b.row(y)))
+            .or_else(|| self.overlap[1].and_then(|b| b.row(y)))
+    }
+
+    #[inline]
+    fn lossless_row(self, y: usize) -> Option<&'a [T]> {
+        if let Some(ext) = self.external_deblocked {
+            return ext.row(y);
+        }
+        self.cdef.row(y)
     }
 }
 
@@ -175,10 +144,6 @@ fn lr_plane_window_error(error: &ReconError, plane: PlaneId) -> crate::error::De
     }
 }
 
-/// The frame filter bank's coefficients, one entry per class.
-///
-/// The bank holds at most sixteen classes, so the whole set
-/// travels inline rather than in a list the caller allocates per stripe.
 type LrFrameCoeffs = splot_core::tile::InlineVec<
     [i16; WIENER_NS_LUMA_COEFFS],
     { splot_core::headers::frame::MAX_WIENER_NS_CLASSES },
@@ -325,9 +290,6 @@ pub(crate) fn filter_lr_source_blocks_for_bru(
     Ok(filtered)
 }
 
-/// Sorts LR source blocks by `(plane, y, x)` and returns the Y and U
-/// partition ends. The parse already merges each unit's rows per stripe,
-/// and blocks of other units, tiles or stripes never merge.
 pub(crate) fn lr_source_blocks_by_plane(
     mut blocks: Vec<WienerNsLrSourceBlock>,
 ) -> (Vec<WienerNsLrSourceBlock>, [usize; 2]) {
@@ -360,7 +322,6 @@ pub fn clipped_lr_source_block(
     if clipped.width == 0 || clipped.height == 0 || luma_width == 0 || luma_height == 0 {
         return Err(super::lr_pipeline_state_error());
     }
-
     let luma_end_x = luma_width - 1;
     let luma_end_y = luma_height - 1;
     clipped.luma_end_x = clipped.luma_end_x.min(luma_end_x);
@@ -375,27 +336,96 @@ pub fn clipped_lr_source_block(
     Ok(clipped)
 }
 
-struct ChromaLrPlane<'a, T: ReconSample> {
+fn lr_block_in_rows(
+    block: &WienerNsLrSourceBlock,
+    start_y: usize,
+    end_y: usize,
+) -> Option<WienerNsLrSourceBlock> {
+    let block_end = block.y.checked_add(block.height)?;
+    let y = block.y.max(start_y);
+    let end = block_end.min(end_y);
+    if y >= end {
+        return None;
+    }
+    let mut clipped = *block;
+    clipped.y = y;
+    clipped.height = end - y;
+    Some(clipped)
+}
+
+pub(super) fn lr_blocks_near_rows(
+    blocks: &[WienerNsLrSourceBlock],
+    start_y: usize,
+    end_y: usize,
+) -> core::ops::Range<usize> {
+    let relevant_end = blocks.partition_point(|block| block.y < end_y);
+    let relevant_start = blocks[..relevant_end]
+        .iter()
+        .position(|block| lr_block_in_rows(block, start_y, end_y).is_some())
+        .unwrap_or(relevant_end);
+    relevant_start..relevant_end
+}
+
+fn same_chroma_lr_geometry(u: &WienerNsLrSourceBlock, v: &WienerNsLrSourceBlock) -> bool {
+    u.x == v.x
+        && u.y == v.y
+        && u.width == v.width
+        && u.height == v.height
+        && u.tile_mi_row_start == v.tile_mi_row_start
+        && u.tile_mi_row_end == v.tile_mi_row_end
+        && u.tile_mi_col_end == v.tile_mi_col_end
+        && u.luma_start_x == v.luma_start_x
+        && u.luma_end_x == v.luma_end_x
+        && u.luma_start_y == v.luma_start_y
+        && u.luma_end_y == v.luma_end_y
+        && u.luma_stripe_start_y == v.luma_stripe_start_y
+        && u.luma_stripe_end_y == v.luma_stripe_end_y
+}
+
+fn lr_block_destination<'a, T: ReconSample>(
+    dst: &'a mut PlaneStripMut<'_, T>,
+    block: &WienerNsLrSourceBlock,
+) -> Result<(&'a mut [T], usize)> {
+    let end_x = block
+        .x
+        .checked_add(block.width)
+        .ok_or_else(super::lr_pipeline_state_error)?;
+    let end_y = block
+        .y
+        .checked_add(block.height)
+        .ok_or_else(super::lr_pipeline_state_error)?;
+    if end_x > dst.width || block.y < dst.origin_y || end_y > dst.end_y() {
+        return Err(super::lr_pipeline_state_error());
+    }
+    let start = (block.y - dst.origin_y)
+        .checked_mul(dst.stride)
+        .and_then(|off| off.checked_add(block.x))
+        .ok_or_else(super::lr_pipeline_state_error)?;
+    let out = dst
+        .samples
+        .get_mut(start..)
+        .ok_or_else(super::lr_pipeline_state_error)?;
+    Ok((out, dst.stride))
+}
+
+struct ChromaLrPlane<'a, 'b, T: ReconSample> {
     plane_id: PlaneId,
     frame_coeffs: Option<[i16; WIENER_NS_CHROMA_COEFFS]>,
-    curr: FramePlane<'a, T>,
-    cdef: &'a StripePlane<T>,
-    overlap: &'a [StripePlane<T>],
-    post_lr: &'a mut StripePlane<T>,
+    source: LrPlaneSources<'a, T>,
+    post_lr: PlaneStripMut<'b, T>,
     blocks: &'a [WienerNsLrSourceBlock],
     start_y: usize,
     end_y: usize,
 }
 
-impl<'a, T: ReconSample> ChromaLrPlane<'a, T> {
+impl<'a, 'b, T: ReconSample> ChromaLrPlane<'a, 'b, T> {
     fn new(
         plane_id: PlaneId,
         active: bool,
         plane: Option<&LrPlaneParams>,
         blocks: &'a [WienerNsLrSourceBlock],
-        (curr, cdef): (Option<FramePlane<'a, T>>, Option<&'a StripePlane<T>>),
-        overlap: &'a [StripePlane<T>],
-        post_lr: Option<&'a mut StripePlane<T>>,
+        source: Option<LrPlaneSources<'a, T>>,
+        post_lr: Option<PlaneStripMut<'b, T>>,
     ) -> Result<Option<Self>> {
         let Some(plane) =
             plane.filter(|p| active && p.restoration_type == FrameRestorationType::WienerNonsep)
@@ -406,17 +436,13 @@ impl<'a, T: ReconSample> ChromaLrPlane<'a, T> {
             .frame_filters_on
             .then(|| chroma_lr_frame_coeffs(plane))
             .transpose()?;
-        let curr = curr.ok_or_else(super::lr_pipeline_state_error)?;
-        let cdef = cdef.ok_or_else(super::lr_pipeline_state_error)?;
+        let source = source.ok_or_else(super::lr_pipeline_state_error)?;
         let post_lr = post_lr.ok_or_else(super::lr_pipeline_state_error)?;
-        let start_y = post_lr.origin_y();
-        let end_y = post_lr.end_y().ok_or_else(super::lr_pipeline_state_error)?;
+        let (start_y, end_y) = (post_lr.origin_y, post_lr.end_y());
         Ok(Some(Self {
             plane_id,
             frame_coeffs,
-            curr,
-            cdef,
-            overlap,
+            source,
             post_lr,
             blocks,
             start_y,
@@ -453,230 +479,6 @@ impl<'a, T: ReconSample> ChromaLrPlane<'a, T> {
     }
 }
 
-fn same_chroma_lr_geometry(u: &WienerNsLrSourceBlock, v: &WienerNsLrSourceBlock) -> bool {
-    u.x == v.x
-        && u.y == v.y
-        && u.width == v.width
-        && u.height == v.height
-        && u.tile_mi_row_start == v.tile_mi_row_start
-        && u.tile_mi_row_end == v.tile_mi_row_end
-        && u.tile_mi_col_end == v.tile_mi_col_end
-        && u.luma_start_x == v.luma_start_x
-        && u.luma_end_x == v.luma_end_x
-        && u.luma_start_y == v.luma_start_y
-        && u.luma_end_y == v.luma_end_y
-        && u.luma_stripe_start_y == v.luma_stripe_start_y
-        && u.luma_stripe_end_y == v.luma_stripe_end_y
-}
-
-fn lr_block_in_rows(
-    block: &WienerNsLrSourceBlock,
-    start_y: usize,
-    end_y: usize,
-) -> Option<WienerNsLrSourceBlock> {
-    let block_end = block.y.checked_add(block.height)?;
-    let y = block.y.max(start_y);
-    let end = block_end.min(end_y);
-    if y >= end {
-        return None;
-    }
-    let mut clipped = *block;
-    clipped.y = y;
-    clipped.height = end - y;
-    Some(clipped)
-}
-
-fn lr_restoration_writes_complete_rectangle(
-    plane: PlaneId,
-    frame_type: FrameRestorationType,
-    block_type: LrUnitRestorationType,
-) -> bool {
-    match plane {
-        PlaneId::Y => match frame_type {
-            FrameRestorationType::WienerNonsep => block_type == LrUnitRestorationType::WienerNonsep,
-            FrameRestorationType::PcWiener => block_type == LrUnitRestorationType::PcWiener,
-            FrameRestorationType::Switchable => matches!(
-                block_type,
-                LrUnitRestorationType::PcWiener | LrUnitRestorationType::WienerNonsep
-            ),
-            FrameRestorationType::None => false,
-        },
-        PlaneId::U | PlaneId::V => {
-            frame_type == FrameRestorationType::WienerNonsep
-                && block_type == LrUnitRestorationType::WienerNonsep
-        }
-    }
-}
-
-pub(super) fn lr_blocks_near_rows(
-    blocks: &[WienerNsLrSourceBlock],
-    start_y: usize,
-    end_y: usize,
-) -> core::ops::Range<usize> {
-    let relevant_end = blocks.partition_point(|block| block.y < end_y);
-    let relevant_start = blocks[..relevant_end]
-        .iter()
-        .position(|block| lr_block_in_rows(block, start_y, end_y).is_some())
-        .unwrap_or(relevant_end);
-    relevant_start..relevant_end
-}
-
-/// Calls `gap(rows, columns)` for each rectangle of the plane rows
-/// `start_y..end_y` that no block of `blocks` writes whole, or returns `None`
-/// on bad geometry or when `gap` does. Blocks out of column order can add
-/// gaps that a block does write, never drop one.
-fn for_each_lr_gap(
-    blocks: &[WienerNsLrSourceBlock],
-    plane: PlaneId,
-    frame_type: FrameRestorationType,
-    width: usize,
-    frame_height: usize,
-    (start_y, end_y): (usize, usize),
-    mut gap: impl FnMut((usize, usize), (usize, usize)) -> Option<()>,
-) -> Option<()> {
-    if width == 0 || start_y >= end_y || end_y > frame_height {
-        return None;
-    }
-    let blocks = &blocks[lr_blocks_near_rows(blocks, start_y, end_y)];
-    let span = |block: &WienerNsLrSourceBlock| {
-        let end_x = block.x.checked_add(block.width)?.min(width);
-        let end_y = block.y.checked_add(block.height)?.min(frame_height);
-        Some(((block.x, end_x), (block.y, end_y)))
-    };
-    let mut y = start_y;
-    while y < end_y {
-        let mut next_y = end_y;
-        for block in blocks {
-            let (_, (top, bottom)) = span(block)?;
-            if top > y {
-                next_y = next_y.min(top);
-            } else if bottom > y {
-                next_y = next_y.min(bottom);
-            }
-        }
-        let mut x = 0usize;
-        for block in blocks {
-            let ((left, right), (top, bottom)) = span(block)?;
-            if top > y
-                || bottom <= y
-                || !lr_restoration_writes_complete_rectangle(
-                    plane,
-                    frame_type,
-                    block.restoration_type,
-                )
-            {
-                continue;
-            }
-            if left > x {
-                gap((y, next_y), (x, left))?;
-            }
-            x = x.max(right);
-        }
-        if x < width {
-            gap((y, next_y), (x, width))?;
-        }
-        y = next_y;
-    }
-    Some(())
-}
-
-/// Copies from `cdef` into `post_lr` the samples that no block of `blocks`
-/// writes whole, so that they hold the CDEF output after loop restoration.
-fn copy_lr_gaps<T: ReconSample>(
-    blocks: &[WienerNsLrSourceBlock],
-    plane: PlaneId,
-    frame_type: FrameRestorationType,
-    cdef: &StripePlane<T>,
-    post_lr: &mut StripePlane<T>,
-) -> Result<()> {
-    let source = cdef.view().map_err(|_| super::lr_pipeline_state_error())?;
-    let rows = (
-        post_lr.origin_y(),
-        post_lr.end_y().ok_or_else(super::lr_pipeline_state_error)?,
-    );
-    let (width, frame_height) = (post_lr.width(), post_lr.frame_height());
-    for_each_lr_gap(
-        blocks,
-        plane,
-        frame_type,
-        width,
-        frame_height,
-        rows,
-        |rows, columns| post_lr.copy_columns_from(source, rows, columns),
-    )
-    .ok_or_else(super::lr_pipeline_state_error)
-}
-
-pub(crate) fn lr_initializations<T: ReconSample>(
-    active_planes: [bool; 3],
-    target: &crate::pipeline::frame_progress::DirectStripeTarget<T>,
-) -> [StripeInitialization; 3] {
-    [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| {
-        if active_planes[plane.index()] && target.get(plane).is_some() {
-            StripeInitialization::Partial
-        } else {
-            StripeInitialization::CopyAll
-        }
-    })
-}
-
-fn lr_block_destination<'a, T: ReconSample>(
-    plane: &'a mut StripePlane<T>,
-    block: &WienerNsLrSourceBlock,
-) -> Result<(&'a mut [T], usize)> {
-    if block
-        .x
-        .checked_add(block.width)
-        .is_none_or(|end_x| end_x > plane.width())
-    {
-        return Err(super::lr_pipeline_state_error());
-    }
-    let rect = PlaneRect::new(block.x, block.y, block.width, block.height)
-        .map_err(|_| super::lr_pipeline_state_error())?;
-    plane
-        .rect_mut(rect)
-        .ok_or_else(super::lr_pipeline_state_error)
-}
-
-/// Post-CCSO rows adjacent to a stripe band, split per plane.
-///
-/// § 7.20.2 sources every in-stripe sample from `CdefFrame`, and § 7.20.1
-/// stripes restart per tile row, so a band abutting a tile-row boundary needs
-/// deringed rows the band itself never covers.
-pub(crate) type CdefOverlap<T> = [PlaneFringes<T>; 3];
-
-#[derive(Default)]
-pub(crate) enum PlaneFringes<T: ReconSample> {
-    #[default]
-    None,
-    One(StripePlane<T>),
-    Both([StripePlane<T>; 2]),
-}
-
-impl<T: ReconSample> PlaneFringes<T> {
-    pub(super) fn new(above: Option<StripePlane<T>>, below: Option<StripePlane<T>>) -> Self {
-        match (above, below) {
-            (Some(a), Some(b)) => Self::Both([a, b]),
-            (Some(plane), None) | (None, Some(plane)) => Self::One(plane),
-            (None, None) => Self::None,
-        }
-    }
-
-    pub(super) fn rows(&self) -> &[StripePlane<T>] {
-        match self {
-            Self::None => &[],
-            Self::One(plane) => core::slice::from_ref(plane),
-            Self::Both(planes) => planes,
-        }
-    }
-}
-
-/// The geometry every row of one padded § 7.20.2 source window shares.
-///
-/// The § 7.20.2 column clip does not depend on the row, so every row
-/// replicates its left edge sample over the first `pre` columns, copies
-/// `mid` samples from `mid_start`, and replicates its right edge sample over
-/// the rest.
 struct LrWindowGeometry {
     resolved: LoopRestorationPlaneBounds,
     plane_height: usize,
@@ -692,11 +494,8 @@ struct LrWindowGeometry {
 }
 
 impl LrWindowGeometry {
-    #[expect(clippy::too_many_arguments)]
     fn new<T: ReconSample>(
-        plane: PlaneId,
-        curr_plane: FramePlane<'_, T>,
-        cdef_plane: &StripePlane<T>,
+        source: LrPlaneSources<'_, T>,
         bounds: &LoopRestorationSourceBounds,
         block_x: isize,
         block_y: isize,
@@ -704,13 +503,7 @@ impl LrWindowGeometry {
         height: usize,
         (radius_x, radius_y): (usize, usize),
     ) -> ReconResult<Self> {
-        let plane_width = curr_plane.width();
-        let plane_height = curr_plane.frame_height();
-        if cdef_plane.width() != plane_width || cdef_plane.frame_height() != plane_height {
-            return Err(ReconError::InvalidBounds {
-                context: "LR source frame bounds",
-            });
-        }
+        let (plane_width, plane_height) = (source.width(), source.frame_height());
         let stride = width
             .checked_add(radius_x.checked_mul(2).ok_or(OVERFLOW_WINDOW)?)
             .ok_or(OVERFLOW_WINDOW)?;
@@ -719,7 +512,7 @@ impl LrWindowGeometry {
             .ok_or(OVERFLOW_WINDOW)?;
         let offset = |value: isize, radius: usize| value.checked_sub(isize::try_from(radius).ok()?);
         let x0 = offset(block_x, radius_x).ok_or(OVERFLOW_WINDOW)?;
-        let resolved = LoopRestorationPlaneBounds::new(plane, bounds)?;
+        let resolved = LoopRestorationPlaneBounds::new(source.plane_id, bounds)?;
         let left = resolved.sample(isize::MIN, 0).x;
         let right = resolved.sample(isize::MAX, 0).x;
         if right >= plane_width {
@@ -758,13 +551,10 @@ impl LrWindowGeometry {
         })
     }
 
-    /// Resolves window row `row_index` to its § 7.20.2 source row.
     fn row<'a, T: ReconSample>(
         &self,
         row_index: usize,
-        curr_plane: FramePlane<'a, T>,
-        cdef_plane: &'a StripePlane<T>,
-        cdef_overlap: &'a [StripePlane<T>],
+        source: LrPlaneSources<'a, T>,
     ) -> ReconResult<&'a [T]> {
         let y = isize::try_from(row_index)
             .ok()
@@ -778,25 +568,24 @@ impl LrWindowGeometry {
         }
         match sample.source {
             LoopRestorationSource::CurrFrame => {
-                curr_plane
-                    .row(sample.y)
-                    .ok_or_else(|| ReconError::BufferLengthMismatch {
+                source
+                    .curr_row(sample.y)
+                    .ok_or(ReconError::BufferLengthMismatch {
                         expected: sample.y.saturating_add(1),
-                        actual: curr_plane.frame_height(),
+                        actual: self.plane_height,
                     })
             }
-            LoopRestorationSource::CdefFrame => cdef_plane
-                .row(sample.y)
-                .or_else(|| cdef_overlap.iter().find_map(|plane| plane.row(sample.y)))
-                .ok_or_else(|| ReconError::BufferLengthMismatch {
-                    expected: sample.y.saturating_add(1),
-                    actual: cdef_plane.end_y().unwrap_or(cdef_plane.origin_y()),
-                }),
+            LoopRestorationSource::CdefFrame => {
+                source
+                    .cdef_row(sample.y)
+                    .ok_or(ReconError::BufferLengthMismatch {
+                        expected: sample.y.saturating_add(1),
+                        actual: source.cdef.end_y(),
+                    })
+            }
         }
     }
 
-    /// The source samples of `row` themselves when no window column is
-    /// clipped.
     fn borrowed<'a, T>(&self, row: &'a [T]) -> Option<&'a [T]> {
         if self.mid != self.stride {
             return None;
@@ -818,30 +607,19 @@ impl LrWindowGeometry {
         output[..pre].fill(edge(self.left)?);
         if mid > 0 {
             let mid_end = self.mid_start.saturating_add(mid);
-            let source = source_row.get(self.mid_start..mid_end).ok_or(
+            let src = source_row.get(self.mid_start..mid_end).ok_or(
                 ReconError::BufferLengthMismatch {
                     expected: mid_end,
                     actual: source_row.len(),
                 },
             )?;
-            for (output, &value) in output[pre..pre + mid].iter_mut().zip(source) {
-                *output = value;
-            }
+            output[pre..pre + mid].copy_from_slice(src);
         }
         output[pre + mid..].fill(edge(self.right)?);
         Ok(())
     }
 }
 
-/// A § 7.20.1 stripe is 64 luma rows and no LR block spans two, so a luma
-/// source window never holds more rows than this, and a `u128` row mask
-/// covers it.
-const MAX_LR_WINDOW_ROWS: usize = 64 + 2 * PC_WIENER_CLASSIFY_READ_RADIUS;
-const _: () = assert!(MAX_LR_WINDOW_ROWS <= 128);
-
-/// A padded § 7.20.2 source window as rows: an unclipped row borrows its
-/// source plane row, and only a clipped row is resolved into the
-/// scratch.
 struct LrSourceRows<'a, T> {
     rows: [&'a [T]; MAX_LR_WINDOW_ROWS],
     len: usize,
@@ -854,10 +632,7 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
     #[expect(clippy::too_many_arguments)]
     fn resolve(
         scratch: &'a mut Vec<T>,
-        plane: PlaneId,
-        curr_plane: FramePlane<'a, T>,
-        cdef_plane: &'a StripePlane<T>,
-        cdef_overlap: &'a [StripePlane<T>],
+        source: LrPlaneSources<'a, T>,
         bounds: &LoopRestorationSourceBounds,
         block_x: isize,
         block_y: isize,
@@ -865,24 +640,23 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
         height: usize,
         radius: (usize, usize),
     ) -> ReconResult<Self> {
-        let geometry = LrWindowGeometry::new(
-            plane, curr_plane, cdef_plane, bounds, block_x, block_y, width, height, radius,
-        )?;
+        let geometry =
+            LrWindowGeometry::new(source, bounds, block_x, block_y, width, height, radius)?;
         let (stride, len) = (geometry.stride, geometry.rows);
         if len > MAX_LR_WINDOW_ROWS {
             return Err(OVERFLOW_WINDOW);
         }
         reserve_window(
             scratch,
-            plane,
+            source.plane_id,
             stride.checked_mul(len).ok_or(OVERFLOW_WINDOW)?,
         )?;
-        let cdef_origin = usize_to_isize_recon(cdef_plane.origin_y(), "LR source window rows")?;
+        let cdef_origin = usize_to_isize_recon(source.cdef.origin_y, "LR source window rows")?;
         let (cdef_first, cdef_last) = geometry.resolved.cdef_rows();
         let cdef_first = cdef_first.max(cdef_origin);
         let cdef_start = |y: isize| {
             let row = usize::try_from(y.checked_sub(cdef_origin)?).ok()?;
-            row.checked_mul(cdef_plane.stride())?
+            row.checked_mul(source.cdef.stride)?
                 .checked_add(geometry.mid_start)
         };
         let unclipped = geometry.mid == stride;
@@ -893,18 +667,18 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
             if unclipped
                 && (cdef_first..=cdef_last).contains(&y)
                 && let Some(samples) = cdef_start(y)
-                    .and_then(|start| cdef_plane.samples().get(start..start.checked_add(stride)?))
+                    .and_then(|start| source.cdef.samples.get(start..start.checked_add(stride)?))
             {
                 *row = samples;
                 continue;
             }
-            let source = geometry.row(row_index, curr_plane, cdef_plane, cdef_overlap)?;
-            if let Some(samples) = geometry.borrowed(source) {
+            let src = geometry.row(row_index, source)?;
+            if let Some(samples) = geometry.borrowed(src) {
                 *row = samples;
                 continue;
             }
             geometry.write(
-                source,
+                src,
                 &mut scratch[row_index * stride..(row_index + 1) * stride],
             )?;
             in_scratch |= 1 << row_index;
@@ -924,24 +698,14 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
         })
     }
 
-    /// The rows reaching `tap_radius` around the block, and the column in
-    /// each row where they start.
     fn tail_offsets(&self, tap_radius: usize) -> Option<(usize, usize)> {
-        let skip_x = self.radius.0.checked_sub(tap_radius)?;
-        let skip_y = self.radius.1.checked_sub(tap_radius)?;
-        (2 * skip_y <= self.len).then_some((skip_y, skip_x))
-    }
-
-    #[cfg(test)]
-    fn tail(&self, tap_radius: usize) -> Option<(&[&'a [T]], usize)> {
-        let (skip_y, skip_x) = self.tail_offsets(tap_radius)?;
-        Some((self.rows.get(skip_y..self.len - skip_y)?, skip_x))
+        Some((
+            self.radius.1.checked_sub(tap_radius)?,
+            self.radius.0.checked_sub(tap_radius)?,
+        ))
     }
 }
 
-/// The one value that the `width` columns from `col` of every row hold. A
-/// window narrower than one SIMD check is checked with the columns to its
-/// left that fill one, so it is not flat when they differ.
 fn flat_lr_window<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     rows: &[&[T]],
@@ -960,13 +724,6 @@ fn flat_lr_window<T: ReconSample>(
         .then_some(value)
 }
 
-/// Walks the `width` output columns of a luma LR block in 64-column strips
-/// and calls `run(x, end, flat)` once for each flat strip, with its value,
-/// and once for each run of uneven strips, with `None`. A strip is flat when
-/// its whole tap reach, `radius` columns and rows past it in `rows` from
-/// column `col`, holds one value `v <= max_sample`: the § 7.20.3 tap
-/// differences are then zero and the § 7.20.4 taps sum to zero, so both
-/// filters return `v`, and no other process reads the strip's classes.
 fn for_each_lr_strip<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     rows: &[&[T]],
@@ -998,25 +755,6 @@ fn for_each_lr_strip<T: ReconSample>(
     Ok(())
 }
 
-fn fill_lr_rect<O: Copy>(
-    output: &mut [O],
-    stride: usize,
-    width: usize,
-    height: usize,
-    value: O,
-) -> Result<()> {
-    for row in 0..height {
-        let start = row
-            .checked_mul(stride)
-            .ok_or_else(super::lr_pipeline_state_error)?;
-        output
-            .get_mut(start..start.saturating_add(width))
-            .ok_or_else(super::lr_pipeline_state_error)?
-            .fill(value);
-    }
-    Ok(())
-}
-
 fn reserve_window<T: ReconSample>(
     samples: &mut Vec<T>,
     plane: PlaneId,
@@ -1033,10 +771,6 @@ fn reserve_window<T: ReconSample>(
     }
     Ok(())
 }
-
-const OVERFLOW_WINDOW: ReconError = ReconError::ArithmeticOverflow {
-    context: "LR source window geometry",
-};
 
 fn usize_to_isize_recon(value: usize, context: &'static str) -> ReconResult<isize> {
     isize::try_from(value).map_err(|_| ReconError::ArithmeticOverflow { context })
@@ -1075,53 +809,24 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
 }
 
 impl StripeChain<'_> {
+    /// Filters active LR blocks directly in place into `dst` (which already holds
+    /// post-CCSO samples, so skipped/gap/flat areas need zero copies).
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn apply_lr_stripe<'a, T: ReconSample>(
+    pub(super) fn apply_lr_stripe_in_place<T: ReconSample>(
         &self,
         backend: splot_core::simd::SimdBackend,
         core: &FrameHeaderCore,
-        cdef: CdefFrame<'a, T>,
-        cdef_overlap: &CdefOverlap<T>,
+        sources: &[Option<LrPlaneSources<'_, T>>; 3],
+        mut dst: [Option<PlaneStripMut<'_, T>>; 3],
         plane_blocks: [&[WienerNsLrSourceBlock]; 3],
+        active_planes: [bool; 3],
         lr_unit_filters: &[WienerNsLrUnitFilter],
-        output: LrStripeOutput<T>,
-    ) -> Result<LrFrame<'a, T>> {
-        let mut frame = LrFrame::from_cdef(
-            cdef,
-            output.active_planes,
-            output.initializations,
-            output.target,
-        )
-        .map_err(|error| match error {
-            StripeCopyError::Allocation(plane) => {
-                crate::error::DecodeError::from(ReconError::WorkspaceAllocationFailed {
-                    plane,
-                    context: "post-LR stripe copy",
-                })
-            }
-            StripeCopyError::Geometry => super::lr_pipeline_state_error(),
-        })?;
-        let planes = [
-            (Some(&frame.cdef_y), frame.post_lr_y.as_mut()),
-            (frame.cdef_u.as_ref(), frame.post_lr_u.as_mut()),
-            (frame.cdef_v.as_ref(), frame.post_lr_v.as_mut()),
-        ];
-        for (index, planes) in planes.into_iter().enumerate() {
-            if let (Some(cdef), Some(post_lr)) = planes
-                && output.initializations[index] == StripeInitialization::Partial
-            {
-                let frame_type = core
-                    .lr_params
-                    .as_ref()
-                    .and_then(|params| params.planes.get(index))
-                    .map_or(FrameRestorationType::None, |params| params.restoration_type);
-                let plane = [PlaneId::Y, PlaneId::U, PlaneId::V][index];
-                copy_lr_gaps(plane_blocks[index], plane, frame_type, cdef, post_lr)?;
-            }
-        }
+    ) -> Result<()> {
         let Some(lr_params) = core.lr_params.as_ref() else {
-            return Ok(frame);
+            return Ok(());
         };
+        let luma_source = sources[0].ok_or_else(super::lr_pipeline_state_error)?;
+        let [dst_y, dst_u, dst_v] = &mut dst;
 
         if let Some(plane) = lr_params.planes.first()
             && matches!(
@@ -1130,7 +835,7 @@ impl StripeChain<'_> {
                     | FrameRestorationType::PcWiener
                     | FrameRestorationType::Switchable
             )
-            && output.active_planes[PlaneId::Y.index()]
+            && active_planes[0]
         {
             let qindex = core
                 .quantization_params
@@ -1148,17 +853,9 @@ impl StripeChain<'_> {
             } else {
                 None
             };
-            let start_y = frame.cdef_y.origin_y();
-            let end_y = frame
-                .cdef_y
-                .end_y()
-                .ok_or_else(super::lr_pipeline_state_error)?;
-            let fill_flat = !frame.post_lr_y_holds_cdef;
-            let post_lr_y = frame
-                .post_lr_y
-                .as_mut()
-                .ok_or_else(super::lr_pipeline_state_error)?;
-            for block in plane_blocks[PlaneId::Y.index()]
+            let post_lr_y = dst_y.as_mut().ok_or_else(super::lr_pipeline_state_error)?;
+            let (start_y, end_y) = (post_lr_y.origin_y, post_lr_y.end_y());
+            for block in plane_blocks[0]
                 .iter()
                 .filter_map(|block| lr_block_in_rows(block, start_y, end_y))
             {
@@ -1183,39 +880,25 @@ impl StripeChain<'_> {
                     }
                     LrUnitRestorationType::None => return Err(super::lr_pipeline_state_error()),
                 };
-                self.compute_luma_lr_block(
-                    backend,
-                    &block,
-                    (
-                        frame.deblocked_y,
-                        &frame.cdef_y,
-                        cdef_overlap[PlaneId::Y.index()].rows(),
-                    ),
-                    qindex,
-                    kind,
-                    post_lr_y,
-                    fill_flat,
-                )?;
+                self.compute_luma_lr_block(backend, &block, luma_source, qindex, kind, post_lr_y)?;
             }
         }
 
         let mut u = ChromaLrPlane::new(
             PlaneId::U,
-            output.active_planes[PlaneId::U.index()],
-            lr_params.planes.get(PlaneId::U.index()),
-            plane_blocks[PlaneId::U.index()],
-            (frame.deblocked_u, frame.cdef_u.as_ref()),
-            cdef_overlap[PlaneId::U.index()].rows(),
-            frame.post_lr_u.as_mut(),
+            active_planes[1],
+            lr_params.planes.get(1),
+            plane_blocks[1],
+            sources[1],
+            dst_u.take(),
         )?;
         let mut v = ChromaLrPlane::new(
             PlaneId::V,
-            output.active_planes[PlaneId::V.index()],
-            lr_params.planes.get(PlaneId::V.index()),
-            plane_blocks[PlaneId::V.index()],
-            (frame.deblocked_v, frame.cdef_v.as_ref()),
-            cdef_overlap[PlaneId::V.index()].rows(),
-            frame.post_lr_v.as_mut(),
+            active_planes[2],
+            lr_params.planes.get(2),
+            plane_blocks[2],
+            sources[2],
+            dst_v.take(),
         )?;
         loop {
             let (ub, vb) = match (
@@ -1235,14 +918,10 @@ impl StripeChain<'_> {
                     ChromaLrPlane::take_if(vb, &mut v)?,
                 ],
                 lr_unit_filters,
-                (
-                    frame.deblocked_y,
-                    &frame.cdef_y,
-                    cdef_overlap[PlaneId::Y.index()].rows(),
-                ),
+                luma_source,
             )?;
         }
-        Ok(frame)
+        Ok(())
     }
 
     fn plane_dimensions(&self, plane_id: PlaneId) -> (usize, usize) {
@@ -1256,13 +935,9 @@ impl StripeChain<'_> {
     fn compute_chroma_lr_blocks<T: ReconSample>(
         &self,
         backend: splot_core::simd::SimdBackend,
-        targets: [Option<(WienerNsLrSourceBlock, &mut ChromaLrPlane<'_, T>)>; 2],
+        targets: [Option<(WienerNsLrSourceBlock, &mut ChromaLrPlane<'_, '_, T>)>; 2],
         lr_unit_filters: &[WienerNsLrUnitFilter],
-        (curr_luma, cdef_luma, cdef_luma_overlap): (
-            FramePlane<'_, T>,
-            &StripePlane<T>,
-            &[StripePlane<T>],
-        ),
+        luma_source: LrPlaneSources<'_, T>,
     ) -> Result<()> {
         let Some((first_block, first_plane)) = targets.iter().flatten().next() else {
             return Ok(());
@@ -1286,7 +961,7 @@ impl StripeChain<'_> {
         let block_y = usize_to_isize_recon(clipped.y, "chroma LR block y")
             .map_err(|_| super::lr_pipeline_state_error())?;
         let mi_rows = self.luma_height.div_ceil(MI_SIZE);
-        with_reusable_scratch(&LR_SOURCE_SCRATCH, |scratch| -> Result<()> {
+        with_lr_source_scratch(|scratch| -> Result<()> {
             let LrSourceScratch {
                 primary,
                 secondary,
@@ -1302,7 +977,8 @@ impl StripeChain<'_> {
                         Some(coeffs) => coeffs,
                         None => chroma_lr_unit_coeffs(lr_unit_filters, &block)?,
                     };
-                    let (output, output_stride) = lr_block_destination(plane.post_lr, &clipped)?;
+                    let (output, output_stride) =
+                        lr_block_destination(&mut plane.post_lr, &clipped)?;
                     let params = WienerNsChromaFilter {
                         x: clipped.x,
                         y: clipped.y,
@@ -1320,10 +996,7 @@ impl StripeChain<'_> {
                     };
                     let chroma_window = LrSourceRows::resolve(
                         T::depth_vec(primary8, primary),
-                        plane.plane_id,
-                        plane.curr,
-                        plane.cdef,
-                        plane.overlap,
+                        plane.source,
                         &bounds,
                         block_x,
                         block_y,
@@ -1345,10 +1018,7 @@ impl StripeChain<'_> {
                             .ok_or_else(super::lr_pipeline_state_error)?;
                         let luma_window = LrSourceRows::resolve(
                             luma_scratch,
-                            PlaneId::Y,
-                            curr_luma,
-                            cdef_luma,
-                            cdef_luma_overlap,
+                            luma_source,
                             &bounds,
                             luma_block_x,
                             luma_block_y,
@@ -1387,7 +1057,7 @@ impl StripeChain<'_> {
                     self.preserve_lossless_lr_samples(
                         plane.plane_id,
                         &clipped,
-                        plane.curr,
+                        plane.source,
                         output,
                         output_stride,
                     )?;
@@ -1397,20 +1067,14 @@ impl StripeChain<'_> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn compute_luma_lr_block<T: ReconSample>(
         &self,
         backend: splot_core::simd::SimdBackend,
         block: &WienerNsLrSourceBlock,
-        (curr_luma, cdef_luma, cdef_luma_overlap): (
-            FramePlane<'_, T>,
-            &StripePlane<T>,
-            &[StripePlane<T>],
-        ),
+        source: LrPlaneSources<'_, T>,
         qindex: u32,
         kind: LumaLrKind<'_>,
-        post_lr: &mut StripePlane<T>,
-        fill_flat: bool,
+        post_lr: &mut PlaneStripMut<'_, T>,
     ) -> Result<()> {
         let block = clipped_lr_source_block(
             block,
@@ -1429,7 +1093,7 @@ impl StripeChain<'_> {
             LumaLrKind::PcWiener { .. } => PC_WIENER_FILTER_TAP_RADIUS,
             LumaLrKind::WienerNonsep { .. } => WIENER_NS_LUMA_TAP_RADIUS,
         };
-        with_reusable_scratch(&LR_SOURCE_SCRATCH, |scratch| -> Result<()> {
+        with_lr_source_scratch(|scratch| -> Result<()> {
             let LrSourceScratch {
                 primary,
                 primary8,
@@ -1438,10 +1102,7 @@ impl StripeChain<'_> {
             } = scratch;
             let window = LrSourceRows::resolve(
                 T::depth_vec(primary8, primary),
-                PlaneId::Y,
-                curr_luma,
-                cdef_luma,
-                cdef_luma_overlap,
+                source,
                 &bounds,
                 block_x,
                 block_y,
@@ -1468,7 +1129,7 @@ impl StripeChain<'_> {
                 tap_radius,
                 self.bit_depth.max_sample(),
                 |x, end, flat| {
-                    if flat.is_some() && !fill_flat {
+                    if flat.is_some() {
                         return Ok(());
                     }
                     let output = output
@@ -1477,12 +1138,7 @@ impl StripeChain<'_> {
                     let mut sub = block;
                     sub.x += x;
                     sub.width = end - x;
-                    if let Some(value) = flat {
-                        let value =
-                            T::try_from_u16(value).map_err(|_| super::lr_pipeline_state_error())?;
-                        return fill_lr_rect(output, output_stride, sub.width, sub.height, value);
-                    }
-                    let source = (tail, col + x);
+                    let src = (tail, col + x);
                     match kind {
                         LumaLrKind::PcWiener { filter_set_index } => {
                             let subclasses = self.luma_lr_cell_subclasses(
@@ -1502,7 +1158,7 @@ impl StripeChain<'_> {
                                 filter_set_index,
                                 subclasses,
                             };
-                            pc_wiener_filter_block_padded_with(backend, output, &params, source)
+                            pc_wiener_filter_block_padded_with(backend, output, &params, src)
                                 .map_err(lr_window_error)
                         }
                         LumaLrKind::WienerNonsep {
@@ -1534,10 +1190,10 @@ impl StripeChain<'_> {
                             with_reusable_scratch(&WIENER_NS_LUMA_SCRATCH, |scratch| match cell_map
                             {
                                 Some(cells) => wiener_ns_filter_luma_block_padded_cells_into_with(
-                                    backend, output, &params, source, cells, scratch,
+                                    backend, output, &params, src, cells, scratch,
                                 ),
                                 None => wiener_ns_filter_luma_block_padded_into_with(
-                                    backend, output, &params, source, scratch,
+                                    backend, output, &params, src, scratch,
                                 ),
                             })
                             .map_err(lr_window_error)
@@ -1546,14 +1202,14 @@ impl StripeChain<'_> {
                 },
             )
         })?;
-        self.preserve_lossless_lr_samples(PlaneId::Y, &block, curr_luma, output, output_stride)
+        self.preserve_lossless_lr_samples(PlaneId::Y, &block, source, output, output_stride)
     }
 
     fn preserve_lossless_lr_samples<T: ReconSample>(
         &self,
         plane_id: PlaneId,
         block: &WienerNsLrSourceBlock,
-        curr_plane: FramePlane<'_, T>,
+        source: LrPlaneSources<'_, T>,
         output: &mut [T],
         output_stride: usize,
     ) -> Result<()> {
@@ -1566,8 +1222,8 @@ impl StripeChain<'_> {
                 .y
                 .checked_add(row)
                 .ok_or_else(super::lr_pipeline_state_error)?;
-            let source = curr_plane
-                .row(y)
+            let src = source
+                .lossless_row(y)
                 .ok_or_else(super::lr_pipeline_state_error)?;
             let start = row
                 .checked_mul(output_stride)
@@ -1581,10 +1237,10 @@ impl StripeChain<'_> {
                 let next = (((((x << sub_x) / MI_SIZE + 1) * MI_SIZE) >> sub_x) - block.x)
                     .clamp(col + 1, block.width);
                 if lossless_grid.plane_sample_lossless(plane_id, x, y, sub_x, sub_y) {
-                    let kept = source
+                    let kept = src
                         .get(x..x + next - col)
                         .ok_or_else(super::lr_pipeline_state_error)?;
-                    filtered[col..next].copy_from_slice(kept); // splot-copy-ok: lossless samples skip loop restoration
+                    filtered[col..next].copy_from_slice(kept);
                 }
                 col = next;
             }
@@ -1593,8 +1249,13 @@ impl StripeChain<'_> {
     }
 
     fn plane_subsampling(&self, plane_id: PlaneId) -> (usize, usize) {
-        let (sx, sy) = self.pixel_format.plane_subsampling(plane_id);
-        (usize::from(sx), usize::from(sy))
+        match plane_id {
+            PlaneId::Y => (0, 0),
+            PlaneId::U | PlaneId::V => (
+                usize::from(self.pixel_format.subsampling_x()),
+                usize::from(self.pixel_format.subsampling_y()),
+            ),
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1661,7 +1322,3 @@ impl StripeChain<'_> {
 #[cfg(test)]
 #[path = "final_filters_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "final_filters_direct_tests.rs"]
-mod direct_tests;

@@ -7,10 +7,7 @@ use splot_recon::{
     BitDepth, CCSO_LUT_LEN, CcsoRowConfig, PlaneId, ReconSample, ccso_filter_row_with,
 };
 
-use super::{
-    cdef::CdefFrame,
-    source::{FramePlane, StripePlane},
-};
+use super::cdef::{PlaneStrip, PlaneStripMut};
 
 const MI_SIZE: usize = 4;
 const CCSO_PLANES: usize = 3;
@@ -223,60 +220,62 @@ impl CcsoFrameConfig {
     }
 }
 
-pub(crate) fn ccso_stripe<T: ReconSample>(
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn ccso_filter_strip<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    frame: &mut CdefFrame<'_, T>,
+    mut dst: [Option<PlaneStripMut<'_, T>>; CCSO_PLANES],
+    deblocked_y: PlaneStrip<'_, T>,
     grid: &CcsoUnitGrid,
     config: &CcsoFrameConfig,
     lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
     tile_starts: Option<(&[u32], &[u32])>,
     bru_modes: Option<&crate::filters::bru::BruModeMap>,
+    lossless_saved: &mut Vec<T>,
 ) -> Result<(), CcsoError> {
-    let luma = frame.deblocked_y;
-    let destinations = [
-        Some(&mut frame.filtered_y),
-        frame.filtered_u.as_mut(),
-        frame.filtered_v.as_mut(),
-    ];
-    for (plane, (prepared, destination)) in config.planes.iter().zip(destinations).enumerate() {
+    for (plane, (prepared, destination)) in config.planes.iter().zip(dst.iter_mut()).enumerate() {
         let Some(prepared) = prepared else {
             continue;
         };
-        let destination = destination.ok_or(CcsoError::Workspace)?;
-        ccso_apply(
+        let Some(destination) = destination.as_mut() else {
+            continue;
+        };
+        ccso_apply_plane(
             backend,
             destination,
-            luma,
+            deblocked_y,
             plane,
             prepared,
             grid,
             lossless_grid,
             tile_starts,
             bru_modes,
+            lossless_saved,
         )?;
     }
     Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
-fn ccso_apply<D: ReconSample, L: ReconSample>(
+fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    destination: &mut StripePlane<D>,
-    curr_luma: FramePlane<'_, L>,
+    destination: &mut PlaneStripMut<'_, D>,
+    curr_luma: PlaneStrip<'_, L>,
     plane: usize,
     config: &CcsoPlaneConfig,
     grid: &CcsoUnitGrid,
     lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
     tile_starts: Option<(&[u32], &[u32])>,
     bru_modes: Option<&crate::filters::bru::BruModeMap>,
+    lossless_saved: &mut Vec<D>,
 ) -> Result<(), CcsoError> {
-    let destination_end_y = destination.end_y().ok_or(CcsoError::Geometry)?;
-    if destination.width() == 0
-        || destination_end_y > destination.frame_height()
-        || curr_luma.width() == 0
-        || curr_luma.end_y() > curr_luma.frame_height()
-        || curr_luma.stride() < curr_luma.width()
-        || curr_luma.row(curr_luma.origin_y()).is_none()
+    let destination_end_y = destination.end_y();
+    if destination.width == 0
+        || destination_end_y > destination.frame_height
+        || curr_luma.width == 0
+        || curr_luma.rows == 0
+        || curr_luma.end_y() > curr_luma.frame_height
+        || curr_luma.stride < curr_luma.width
+        || curr_luma.row(curr_luma.origin_y).is_none()
         || curr_luma.row(curr_luma.end_y() - 1).is_none()
         || (D::MAX_VALUE == u16::from(u8::MAX) && config.row.max_sample != i32::from(u8::MAX))
     {
@@ -293,18 +292,17 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
     let step_w = bru_modes.map_or(config.blk_w, |modes| {
         config.blk_w.min((modes.sb_samples() >> sub_x).max(1))
     });
-    let first_unit_y = destination.origin_y() / step_h * step_h;
-    let frame_max_luma_x = curr_luma.width() - 1;
-    let frame_max_luma_y = curr_luma.frame_height().saturating_sub(1);
+    let first_unit_y = destination.origin_y / step_h * step_h;
+    let frame_max_luma_x = curr_luma.width - 1;
+    let frame_max_luma_y = curr_luma.frame_height.saturating_sub(1);
     let (tile_rows, tile_cols) = match tile_starts {
         Some((rows, cols)) => (Some(rows), Some(cols)),
         None => (None, None),
     };
-    let width = destination.width();
-    let mut lossless_saved = Vec::new();
-    if lossless_grid.is_some() {
+    let width = destination.width;
+    if lossless_grid.is_some() && lossless_saved.capacity() < width {
         lossless_saved
-            .try_reserve_exact(width)
+            .try_reserve_exact(width - lossless_saved.len())
             .map_err(|_| CcsoError::Allocation(plane_id))?;
     }
     for y in (first_unit_y..destination_end_y).step_by(step_h) {
@@ -332,7 +330,7 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
             while next < width && unit(next) == (true, clamp) {
                 next = next.saturating_add(step_w);
             }
-            let y_start = destination.origin_y().max(y);
+            let y_start = destination.origin_y.max(y);
             let y_end = destination_end_y.min(y.saturating_add(step_h));
             let x_end = width.min(next);
             for y3 in y_start..y_end {
@@ -367,7 +365,7 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
                         y3,
                         (x, x_end),
                         plane_row,
-                        &mut lossless_saved,
+                        lossless_saved,
                         false,
                     )
                     .ok_or(CcsoError::Workspace)?;
@@ -391,7 +389,7 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
                         y3,
                         (x, x_end),
                         plane_row,
-                        &mut lossless_saved,
+                        lossless_saved,
                         true,
                     )
                     .ok_or(CcsoError::Workspace)?;
@@ -447,7 +445,7 @@ fn ccso_offset_lut(params: &CcsoPlaneParams) -> Result<[u8; CCSO_LUT_LEN], CcsoE
 }
 
 fn clamped_luma_row<T: ReconSample>(
-    curr_luma: FramePlane<'_, T>,
+    curr_luma: PlaneStrip<'_, T>,
     y: isize,
     min_y: usize,
     max_y: usize,

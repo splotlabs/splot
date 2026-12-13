@@ -4,16 +4,14 @@
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::simd::SimdBackend;
 use splot_recon::{
-    BitDepth, CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT, CDEF_PAIR_STRIDE,
-    CDEF_SEGMENT_BLOCKS, CDEF_UNAVAILABLE, CDEF_UV_DIR, CdefBlockFilter, CdefLumaSegment,
-    CdefPairSegment, CdefSegmentBlock, CdefStrengths, CdefUnitFilters, PlaneId, PlaneRect,
-    ReconSample, cdef_direction_padded_with, cdef_filter_block_boundary_to_valid_stride_with,
-    cdef_filter_block_chroma_pair_with, cdef_filter_block_interior_to_valid_stride_with,
-    cdef_filter_segment_with, cdef_gather_chroma_pair_with, cdef_gather_interior_rows,
-    cdef_publish_chroma_pair_with, cdef_row_holds_value_with, cdef_window_flat_with,
+    CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT, CDEF_PAIR_STRIDE, CDEF_SEGMENT_BLOCKS,
+    CDEF_UNAVAILABLE, CDEF_UV_DIR, CdefBlockFilter, CdefLumaSegment, CdefPairSegment,
+    CdefSegmentBlock, CdefStrengths, CdefUnitFilters, ReconSample, cdef_direction_padded_with,
+    cdef_filter_block_boundary_to_valid_stride_with, cdef_filter_block_chroma_pair_with,
+    cdef_filter_block_interior_to_valid_stride_with, cdef_filter_segment_with,
+    cdef_gather_chroma_pair_with, cdef_gather_interior_rows, cdef_publish_chroma_pair_with,
+    cdef_row_holds_value_with, cdef_window_flat_with,
 };
-
-use super::source::{DeblockedPlanes, FramePlane, StripeInitialization, StripePlane};
 
 const MI_SIZE: usize = 4;
 const MI_SIZE_LOG2: u32 = 2;
@@ -21,12 +19,102 @@ const CDEF_UNIT_MI: usize = 16;
 const STEP4: usize = 2;
 const CHROMA_PAIR_SIDE: usize = 4;
 const SEGMENT_MI: usize = STEP4 * CDEF_SEGMENT_BLOCKS;
+const CDEF_TAP_REACH: usize = 2;
+
+/// Immutable strided view over rows `origin_y..origin_y + rows` of one plane.
+#[derive(Clone, Copy)]
+pub(crate) struct PlaneStrip<'a, T> {
+    pub(crate) samples: &'a [T],
+    pub(crate) width: usize,
+    pub(crate) stride: usize,
+    pub(crate) frame_height: usize,
+    pub(crate) origin_y: usize,
+    pub(crate) rows: usize,
+}
+
+#[inline]
+fn strip_row_range(
+    origin_y: usize,
+    rows: usize,
+    stride: usize,
+    width: usize,
+    y: usize,
+) -> Option<std::ops::Range<usize>> {
+    let local = y.checked_sub(origin_y)?;
+    let start = (local < rows).then(|| local.checked_mul(stride))??;
+    Some(start..start.checked_add(width)?)
+}
+
+impl<'a, T> PlaneStrip<'a, T> {
+    #[inline]
+    pub(crate) const fn end_y(self) -> usize {
+        self.origin_y + self.rows
+    }
+
+    #[inline]
+    pub(crate) fn row(self, y: usize) -> Option<&'a [T]> {
+        self.samples.get(strip_row_range(
+            self.origin_y,
+            self.rows,
+            self.stride,
+            self.width,
+            y,
+        )?)
+    }
+}
+
+/// Mutable strided view over rows `origin_y..origin_y + rows` of one plane.
+pub(crate) struct PlaneStripMut<'a, T> {
+    pub(crate) samples: &'a mut [T],
+    pub(crate) width: usize,
+    pub(crate) stride: usize,
+    pub(crate) frame_height: usize,
+    pub(crate) origin_y: usize,
+    pub(crate) rows: usize,
+}
+
+impl<'a, T> PlaneStripMut<'a, T> {
+    #[inline]
+    pub(crate) const fn end_y(&self) -> usize {
+        self.origin_y + self.rows
+    }
+
+    #[inline]
+    pub(crate) fn into_strip(self) -> PlaneStrip<'a, T> {
+        PlaneStrip {
+            samples: self.samples,
+            width: self.width,
+            stride: self.stride,
+            frame_height: self.frame_height,
+            origin_y: self.origin_y,
+            rows: self.rows,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn row_mut(&mut self, y: usize) -> Option<&mut [T]> {
+        self.samples.get_mut(strip_row_range(
+            self.origin_y,
+            self.rows,
+            self.stride,
+            self.width,
+            y,
+        )?)
+    }
+
+    #[inline]
+    fn rows_from(&mut self, x: usize, y: usize, w: usize, h: usize) -> Option<(&mut [T], usize)> {
+        if x.checked_add(w)? > self.width || y < self.origin_y || y.checked_add(h)? > self.end_y() {
+            return None;
+        }
+        let start = (y - self.origin_y)
+            .checked_mul(self.stride)?
+            .checked_add(x)?;
+        Some((self.samples.get_mut(start..)?, self.stride))
+    }
+}
 
 /// Resolves the MI span of the tile containing `pos`.
-///
-/// `starts` carries an end sentinel, so consecutive pairs bound one tile. It is
-/// `None` unless the frame sets `disable_loopfilters_across_tiles`, in which
-/// case AV2 keeps CDEF inside the frame and the span is the whole picture.
 pub(crate) fn tile_span(starts: Option<&[u32]>, pos: usize, frame_end: usize) -> (usize, usize) {
     let Some(starts) = starts else {
         return (0, frame_end);
@@ -105,8 +193,6 @@ impl CdefUnitGrid {
     }
 }
 
-/// Whether each 8x8 block of a `rows` by `cols` MI frame, clipped to the
-/// frame, is all skipped.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CdefSkipGrid {
     rows: usize,
@@ -115,8 +201,6 @@ pub(crate) struct CdefSkipGrid {
 }
 
 impl CdefSkipGrid {
-    /// Reduces the MI cells `values` (1 for skipped) in place. Each block
-    /// lands at or before its own first cell, so no unread cell is lost.
     pub(crate) fn new(rows: usize, cols: usize, mut values: Vec<u8>) -> Result<Self, CdefError> {
         validate_grid_len(rows, cols, values.len())?;
         let blocks = cols.div_ceil(STEP4);
@@ -148,9 +232,6 @@ impl CdefSkipGrid {
         self.skipped_8x8
     }
 
-    /// [`CdefSkipGrid::all_skipped_8x8`] of the `CDEF_SEGMENT_BLOCKS` blocks
-    /// from `(mi_row, mi_col)` on, or `None` unless they all lie inside the
-    /// frame.
     fn segment_skipped(&self, mi_row: usize, mi_col: usize) -> Option<[bool; CDEF_SEGMENT_BLOCKS]> {
         if mi_col + SEGMENT_MI > self.cols {
             return None;
@@ -163,8 +244,6 @@ impl CdefSkipGrid {
         Some(blocks.map(|skipped| skipped != 0))
     }
 
-    /// Whether the 8x8 block at the even MI position `(mi_row, mi_col)` is all
-    /// skipped.
     fn all_skipped_8x8(&self, mi_row: usize, mi_col: usize) -> Result<bool, CdefError> {
         self.skipped_8x8
             .get(mi_row / STEP4 * self.cols.div_ceil(STEP4) + mi_col / STEP4)
@@ -172,7 +251,7 @@ impl CdefSkipGrid {
             .ok_or(CdefError::Geometry)
     }
 
-    fn fits(&self, mi_size: (usize, usize)) -> bool {
+    pub(crate) fn fits(&self, mi_size: (usize, usize)) -> bool {
         (self.rows, self.cols) == mi_size
     }
 }
@@ -185,72 +264,39 @@ fn validate_grid_len(rows: usize, cols: usize, len: usize) -> Result<(), CdefErr
     }
 }
 
-pub(crate) struct CdefFrame<'a, T: ReconSample> {
-    pub(crate) deblocked_y: FramePlane<'a, T>,
-    pub(crate) deblocked_u: Option<FramePlane<'a, T>>,
-    pub(crate) deblocked_v: Option<FramePlane<'a, T>>,
-    pub(crate) filtered_y: StripePlane<T>,
-    pub(crate) filtered_u: Option<StripePlane<T>>,
-    pub(crate) filtered_v: Option<StripePlane<T>>,
+/// Reusable worker-local scratch for [`cdef_filter_strip`].
+pub(crate) struct CdefStripScratch {
+    pad: [u16; CDEF_PADDED_AREA],
+    luma: CdefLumaSegment,
+    pair: CdefPairSegment,
 }
 
-struct CdefBlockLookup<'a> {
-    strengths: &'a [CdefFrameParams],
-    grid: &'a CdefUnitGrid,
-    tile_row_starts: Option<&'a [u32]>,
-    tile_col_starts: Option<&'a [u32]>,
-    skip_grid: Option<&'a CdefSkipGrid>,
-    lossless_grid: Option<&'a crate::filters::lossless::LosslessBlockGrid>,
-    mi_rows: usize,
-    mi_cols: usize,
-    sub_x: usize,
-    sub_y: usize,
-    has_chroma: bool,
-    coeff_shift: u32,
-    /// Planes whose stripe does not yet hold the deblocked samples, so a flat
-    /// block must still be written.
-    fill_flat: [bool; 3],
-    /// The filters of each of the first strength sets.
-    units: &'a [Option<CdefUnitFilters>; 8],
-}
-
-#[derive(Clone, Copy)]
-struct CdefPlaneGeometry {
-    width: usize,
-    frame_height: usize,
-    origin_y: usize,
-    end_y: usize,
-}
-
-impl CdefPlaneGeometry {
-    fn block_count(
-        self,
-        r_start: usize,
-        r_end: usize,
-        mi_cols: usize,
-        sub_x: usize,
-        sub_y: usize,
-    ) -> Option<usize> {
-        let block_width = 8usize.checked_shr(u32::try_from(sub_x).ok()?)?;
-        let block_height = 8usize.checked_shr(u32::try_from(sub_y).ok()?)?;
-        let columns = mi_cols.div_ceil(STEP4);
-        let rows = r_end.checked_sub(r_start)?.div_ceil(STEP4);
-        let expected_origin = r_start.checked_mul(MI_SIZE)?.checked_shr(sub_y as u32)?;
-        let expected_end = expected_origin
-            .checked_add(rows.checked_mul(block_height)?)?
-            .min(self.frame_height);
-        (self.width > 0
-            && self.origin_y == expected_origin
-            && self.end_y == expected_end
-            && columns == self.width.div_ceil(block_width)
-            && rows == (self.end_y - self.origin_y).div_ceil(block_height))
-        .then(|| rows.checked_mul(columns))?
+impl Default for CdefStripScratch {
+    fn default() -> Self {
+        Self {
+            pad: [0; CDEF_PADDED_AREA],
+            luma: CdefLumaSegment::default(),
+            pair: CdefPairSegment::default(),
+        }
     }
 }
 
-/// Whether § 7.18 leaves the luma and the chroma planes of the stripe on
-/// luma rows `luma_rows` as deblocked: each unit is off, has zero strengths
-/// for them, or has only skipped 8x8 blocks.
+/// Per-frame CDEF lookup context shared across strips of a stripe.
+pub(crate) struct CdefLookup<'a> {
+    pub(crate) strengths: &'a [CdefFrameParams],
+    pub(crate) grid: &'a CdefUnitGrid,
+    pub(crate) tile_row_starts: Option<&'a [u32]>,
+    pub(crate) tile_col_starts: Option<&'a [u32]>,
+    pub(crate) skip_grid: Option<&'a CdefSkipGrid>,
+    pub(crate) lossless_grid: Option<&'a crate::filters::lossless::LosslessBlockGrid>,
+    pub(crate) mi_rows: usize,
+    pub(crate) mi_cols: usize,
+    pub(crate) sub_x: usize,
+    pub(crate) sub_y: usize,
+    pub(crate) coeff_shift: u32,
+    pub(crate) units: &'a [Option<CdefUnitFilters>; 8],
+}
+
 pub(crate) fn cdef_stripe_identity(
     strengths: Option<&[CdefFrameParams]>,
     grid: Option<&CdefUnitGrid>,
@@ -263,6 +309,11 @@ pub(crate) fn cdef_stripe_identity(
     };
     let r_start = luma_rows.0 / MI_SIZE;
     let r_end = luma_rows.1.div_ceil(MI_SIZE).min(mi_rows);
+    if !r_start.is_multiple_of(STEP4)
+        || skip_grid.is_some_and(|grid| !grid.fits((mi_rows, mi_cols)))
+    {
+        return [false; 2];
+    }
     let unit = |unit_row: usize, unit_col: usize| -> Result<[bool; 2], CdefError> {
         let (r0, c0) = (unit_row * CDEF_UNIT_MI, unit_col * CDEF_UNIT_MI);
         let Some(index) = grid.strength_for_mi(r0, c0)? else {
@@ -285,11 +336,6 @@ pub(crate) fn cdef_stripe_identity(
         }
         Ok([true; 2])
     };
-    if !r_start.is_multiple_of(STEP4)
-        || skip_grid.is_some_and(|grid| !grid.fits((mi_rows, mi_cols)))
-    {
-        return [false; 2];
-    }
     let mut identity = [true; 2];
     for unit_row in r_start / CDEF_UNIT_MI..r_end.div_ceil(CDEF_UNIT_MI) {
         for unit_col in 0..mi_cols.div_ceil(CDEF_UNIT_MI) {
@@ -303,112 +349,6 @@ pub(crate) fn cdef_stripe_identity(
     identity
 }
 
-fn cdef_params_guarantee_write(params: CdefFrameParams, plane: PlaneId) -> bool {
-    match plane {
-        PlaneId::Y => params.y_sec != 0,
-        PlaneId::U | PlaneId::V => params.uv_pri != 0 || params.uv_sec != 0,
-    }
-}
-
-impl CdefBlockLookup<'_> {
-    /// The context of the 8x8 block at `(r, c)`, given its 64x64 unit's
-    /// strength set (`None` when the unit's strength index is out of range)
-    /// and the MI span of its tile row.
-    #[expect(clippy::inline_always, reason = "measured CDEF per-block hot path")]
-    #[inline(always)]
-    fn at(
-        &self,
-        r: usize,
-        c: usize,
-        params: Option<CdefFrameParams>,
-        (mi_row_start, mi_rows): (usize, usize),
-    ) -> Result<Option<CdefBlockCtx>, CdefError> {
-        let Some(planes) = self.block_planes(r, c)? else {
-            return Ok(None);
-        };
-        let params = params.ok_or(CdefError::Geometry)?;
-        let (mi_col_start, mi_cols) = tile_span(self.tile_col_starts, c, self.mi_cols);
-        Ok(Some(CdefBlockCtx {
-            r,
-            c,
-            mi_row_start,
-            mi_col_start,
-            params,
-            coeff_shift: self.coeff_shift,
-            mi_rows,
-            mi_cols,
-            sub_x: self.sub_x,
-            sub_y: self.sub_y,
-            luma_lossless: !planes.luma,
-            chroma_lossless: !planes.chroma,
-            fill_flat: self.fill_flat,
-        }))
-    }
-
-    /// The planes § 7.18.1 filters in the 8x8 block at `(r, c)`, or `None`
-    /// when it filters none of them.
-    #[expect(clippy::inline_always, reason = "measured CDEF per-block hot path")]
-    #[inline(always)]
-    fn block_planes(&self, r: usize, c: usize) -> Result<Option<CdefSegmentBlock>, CdefError> {
-        if let Some(skip_grid) = self.skip_grid
-            && skip_grid.all_skipped_8x8(r, c)?
-        {
-            return Ok(None);
-        }
-        let luma_lossless = self
-            .lossless_grid
-            .is_some_and(|grid| grid.cdef_luma_lossless(r, c));
-        let chroma_lossless = self
-            .lossless_grid
-            .is_some_and(|grid| grid.cdef_chroma_lossless(r, c));
-        if luma_lossless && (!self.has_chroma || chroma_lossless) {
-            return Ok(None);
-        }
-        Ok(Some(CdefSegmentBlock {
-            luma: !luma_lossless,
-            chroma: !chroma_lossless,
-        }))
-    }
-
-    /// [`CdefBlockLookup::block_planes`] of the blocks of the segment at
-    /// `(r, c)`, all skipped ones left with no plane; one skip-grid read
-    /// when the segment lies inside the grid and no block is lossless.
-    fn segment_planes(
-        &self,
-        r: usize,
-        c: usize,
-    ) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> {
-        let filtered = CdefSegmentBlock {
-            luma: true,
-            chroma: true,
-        };
-        if self.lossless_grid.is_none() {
-            let skipped = match self.skip_grid {
-                None => Some([false; CDEF_SEGMENT_BLOCKS]),
-                Some(grid) => grid.segment_skipped(r, c),
-            };
-            if let Some(skipped) = skipped {
-                return Ok(skipped.map(|skipped| {
-                    if skipped {
-                        CdefSegmentBlock::default()
-                    } else {
-                        filtered
-                    }
-                }));
-            }
-        }
-        let mut blocks = [CdefSegmentBlock::default(); CDEF_SEGMENT_BLOCKS];
-        for (block, planes) in blocks.iter_mut().enumerate() {
-            if let Some(filtered) = self.block_planes(r, c + STEP4 * block)? {
-                *planes = filtered;
-            }
-        }
-        Ok(blocks)
-    }
-}
-
-/// The unit strengths `params` of a stream with `coeff_shift` and chroma
-/// subsampling `(sub_x, sub_y)`.
 fn cdef_strengths(
     params: CdefFrameParams,
     coeff_shift: u32,
@@ -425,7 +365,6 @@ fn cdef_strengths(
     }
 }
 
-/// The [`CdefUnitFilters`] of the first strength sets of `strengths`.
 pub(crate) fn cdef_units(
     strengths: &[CdefFrameParams],
     coeff_shift: u32,
@@ -441,482 +380,212 @@ pub(crate) fn cdef_units(
     })
 }
 
-/// A whole copy of the deblocked stripe for a plane CDEF does not filter or
-/// whose geometry is not the stripe's, else [`copy_unfiltered_blocks`].
-fn cdef_initializations(
-    lookup: Option<&CdefBlockLookup<'_>>,
-    geometry: [Option<CdefPlaneGeometry>; 3],
-    luma_rows: (usize, usize),
-) -> [StripeInitialization; 3] {
-    let Some(lookup) = lookup else {
-        return [StripeInitialization::CopyAll; 3];
-    };
-    let r_start = luma_rows.0 / MI_SIZE;
-    let r_end = luma_rows.1.div_ceil(MI_SIZE).min(lookup.mi_rows);
-    core::array::from_fn(|index| {
-        let (sub_x, sub_y) = if index == 0 {
-            (0, 0)
-        } else {
-            (lookup.sub_x, lookup.sub_y)
-        };
-        if geometry[index]
-            .and_then(|geometry| geometry.block_count(r_start, r_end, lookup.mi_cols, sub_x, sub_y))
-            .is_some()
+impl CdefLookup<'_> {
+    #[inline]
+    fn block_planes(
+        &self,
+        r: usize,
+        c: usize,
+        has_chroma: bool,
+    ) -> Result<Option<CdefSegmentBlock>, CdefError> {
+        if let Some(skip_grid) = self.skip_grid
+            && skip_grid.all_skipped_8x8(r, c)?
         {
-            StripeInitialization::Partial
-        } else {
-            StripeInitialization::CopyAll
+            return Ok(None);
         }
-    })
+        let luma_lossless = self
+            .lossless_grid
+            .is_some_and(|grid| grid.cdef_luma_lossless(r, c));
+        let chroma_lossless = self
+            .lossless_grid
+            .is_some_and(|grid| grid.cdef_chroma_lossless(r, c));
+        if luma_lossless && (!has_chroma || chroma_lossless) {
+            return Ok(None);
+        }
+        Ok(Some(CdefSegmentBlock {
+            luma: !luma_lossless,
+            chroma: !chroma_lossless,
+        }))
+    }
+
+    fn segment_planes(
+        &self,
+        r: usize,
+        c: usize,
+        has_chroma: bool,
+    ) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> {
+        if self.lossless_grid.is_none() {
+            let skipped = match self.skip_grid {
+                None => Some([false; CDEF_SEGMENT_BLOCKS]),
+                Some(grid) => grid.segment_skipped(r, c),
+            };
+            if let Some(skipped) = skipped {
+                return Ok(skipped.map(|s| CdefSegmentBlock {
+                    luma: !s,
+                    chroma: !s,
+                }));
+            }
+        }
+        let mut blocks = [CdefSegmentBlock::default(); CDEF_SEGMENT_BLOCKS];
+        for (block, planes) in blocks.iter_mut().enumerate() {
+            if let Some(filtered) = self.block_planes(r, c + STEP4 * block, has_chroma)? {
+                *planes = filtered;
+            }
+        }
+        Ok(blocks)
+    }
 }
 
-/// Copies into `output` the deblocked samples of the 8x8 blocks of MI rows
-/// `r_start..r_end` that § 7.18 may leave as they are in `plane`: blocks of
-/// units whose strengths do not guarantee a write, all-skipped blocks and
-/// lossless blocks. Adjacent blocks copy as one span per row.
-fn copy_unfiltered_blocks<T: ReconSample>(
-    lookup: &CdefBlockLookup<'_>,
-    plane: PlaneId,
-    source: FramePlane<'_, T>,
-    output: &mut StripePlane<T>,
-    (r_start, r_end): (usize, usize),
+type DstStrips<'a, T> = (
+    Option<PlaneStripMut<'a, T>>,
+    Option<PlaneStripMut<'a, T>>,
+    Option<PlaneStripMut<'a, T>>,
+);
+
+type DstStripRefs<'a, 'b, S> = (
+    Option<&'b mut PlaneStripMut<'a, S>>,
+    Option<&'b mut PlaneStripMut<'a, S>>,
+    Option<&'b mut PlaneStripMut<'a, S>>,
+);
+
+/// Filters one 8-luma-row strip (`r = y_luma / 4`) in place into `dst`, reading deblocked
+/// tap rows from the rolling ring `src`. Unfiltered, skipped, lossless, and flat blocks are
+/// left untouched in `dst` (which already holds the deblocked samples).
+pub(crate) fn cdef_filter_strip<T: ReconSample>(
+    backend: SimdBackend,
+    lookup: &CdefLookup<'_>,
+    r: usize,
+    (src_y, src_u, src_v): (
+        PlaneStrip<'_, T>,
+        Option<PlaneStrip<'_, T>>,
+        Option<PlaneStrip<'_, T>>,
+    ),
+    (mut dst_y, mut dst_u, mut dst_v): DstStrips<'_, T>,
+    scratch: &mut CdefStripScratch,
 ) -> Result<(), CdefError> {
-    let (sub_x, sub_y) = if plane == PlaneId::Y {
-        (0, 0)
-    } else {
-        (lookup.sub_x, lookup.sub_y)
-    };
-    let mi_cols = lookup.mi_cols;
-    let (width, end_y) = (output.width(), output.end_y().ok_or(CdefError::Geometry)?);
-    let per_block = lookup.skip_grid.is_some() || lookup.lossless_grid.is_some();
-    let mut r = r_start;
-    while r < r_end {
-        let next = if per_block {
-            r + STEP4
-        } else {
-            ((r / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI).min(r_end)
+    if lookup
+        .skip_grid
+        .is_some_and(|grid| !grid.fits((lookup.mi_rows, lookup.mi_cols)))
+    {
+        return Err(CdefError::Geometry);
+    }
+    let row_span = tile_span(lookup.tile_row_starts, r, lookup.mi_rows);
+    let has_chroma = dst_u.is_some() && dst_v.is_some();
+    let mut c = 0;
+    while c < lookup.mi_cols {
+        let unit_end = (c / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI;
+        let Some(strength_index) = lookup.grid.strength_for_mi(r, c)? else {
+            c = unit_end;
+            continue;
         };
-        let rows = (
-            (r * MI_SIZE) >> sub_y,
-            ((next * MI_SIZE) >> sub_y).min(end_y),
-        );
-        let mut run = None;
-        let mut mark = |kept: bool, c: usize| match (kept, run) {
-            (true, None) => {
-                run = Some(c);
-                Ok(())
-            }
-            (false, Some(start)) => {
-                run = None;
-                let columns = (
-                    (start * MI_SIZE) >> sub_x,
-                    ((c * MI_SIZE) >> sub_x).min(width),
-                );
-                output
-                    .copy_columns_from(source, rows, columns)
-                    .ok_or(CdefError::Workspace)
-            }
-            _ => Ok(()),
-        };
-        let mut c = 0;
-        while c < mi_cols {
-            let unit_end = ((c / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI).min(mi_cols);
-            let written = lookup
-                .grid
-                .strength_for_mi(r, c)?
-                .and_then(|index| lookup.strengths.get(index))
-                .is_some_and(|&params| cdef_params_guarantee_write(params, plane));
-            if !written || !per_block {
-                mark(!written, c)?;
-                c = unit_end;
+        let params = lookup.strengths.get(strength_index).copied();
+        if let Some(params) = params
+            && unit_end <= lookup.mi_cols
+            && flat_segment(
+                backend,
+                lookup,
+                params,
+                (r, c),
+                row_span,
+                src_y,
+                src_u.filter(|_| has_chroma),
+                src_v.filter(|_| has_chroma),
+            )
+        {
+            c = unit_end;
+            continue;
+        }
+        while c < unit_end.min(lookup.mi_cols) {
+            if c.is_multiple_of(SEGMENT_MI)
+                && let Some(params) = params
+                && cdef_segment(
+                    backend,
+                    lookup,
+                    (params, strength_index),
+                    (r, c),
+                    row_span,
+                    scratch,
+                    (src_y, src_u, src_v),
+                    (dst_y.as_mut(), dst_u.as_mut(), dst_v.as_mut()),
+                )?
+            {
+                c += SEGMENT_MI;
                 continue;
             }
-            while c < unit_end {
-                let lossless = lookup.lossless_grid.is_some_and(|grid| match plane {
-                    PlaneId::Y => grid.cdef_luma_lossless(r, c),
-                    PlaneId::U | PlaneId::V => grid.cdef_chroma_lossless(r, c),
-                });
-                let skipped = match lookup.skip_grid {
-                    Some(grid) => grid.all_skipped_8x8(r, c)?,
-                    None => false,
-                };
-                mark(skipped || lossless, c)?;
-                c += STEP4;
+            if let Some(planes) = lookup.block_planes(r, c, has_chroma)? {
+                let params = params.ok_or(CdefError::Geometry)?;
+                let col_span = tile_span(lookup.tile_col_starts, c, lookup.mi_cols);
+                compute_cdef_block(
+                    backend,
+                    lookup,
+                    (r, c, row_span, col_span),
+                    params,
+                    planes,
+                    &mut scratch.pad,
+                    (src_y, src_u, src_v),
+                    (dst_y.as_mut(), dst_u.as_mut(), dst_v.as_mut()),
+                )?;
             }
+            c += STEP4;
         }
-        mark(false, mi_cols)?;
-        r = next;
     }
     Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(crate) fn cdef_stripe<'a, T: ReconSample>(
-    backend: SimdBackend,
-    deblocked: DeblockedPlanes<'a, T>,
-    strengths: Option<&[CdefFrameParams]>,
-    grid: Option<&CdefUnitGrid>,
-    skip_grid: Option<&CdefSkipGrid>,
-    lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
-    mi_size: (usize, usize),
-    subsampling: (usize, usize),
-    bit_depth: BitDepth,
-    tile_starts: Option<(&[u32], &[u32])>,
-    luma_start: usize,
-    luma_end: usize,
-) -> Result<CdefFrame<'a, T>, CdefError> {
-    cdef_stripe_into(
-        backend,
-        deblocked,
-        strengths,
-        &cdef_units(
-            strengths.unwrap_or_default(),
-            u32::from(bit_depth.bits()) - 8,
-            subsampling,
-        ),
-        grid,
-        skip_grid,
-        lossless_grid,
-        mi_size,
-        subsampling,
-        bit_depth,
-        tile_starts,
-        luma_start,
-        luma_end,
-        None,
-        true,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn cdef_stripe_into<'a, T: ReconSample>(
-    backend: SimdBackend,
-    deblocked: DeblockedPlanes<'a, T>,
-    strengths: Option<&[CdefFrameParams]>,
-    units: &[Option<CdefUnitFilters>; 8],
-    grid: Option<&CdefUnitGrid>,
-    skip_grid: Option<&CdefSkipGrid>,
-    lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
-    mi_size: (usize, usize),
-    subsampling: (usize, usize),
-    bit_depth: BitDepth,
-    tile_starts: Option<(&[u32], &[u32])>,
-    luma_start: usize,
-    luma_end: usize,
-    mut target: Option<crate::pipeline::frame_progress::DirectStripeTarget<T>>,
-    luma_output: bool,
-) -> Result<CdefFrame<'a, T>, CdefError> {
-    let (mi_rows, mi_cols) = mi_size;
-    if luma_start >= luma_end
-        || !luma_start.is_multiple_of(STEP4 * MI_SIZE)
-        || skip_grid.is_some_and(|grid| !grid.fits(mi_size))
-    {
-        return Err(CdefError::Geometry);
-    }
-    let coeff_shift = u32::from(bit_depth.bits()) - 8;
-    let (sub_x, sub_y) = subsampling;
-    let has_chroma = deblocked.u.is_some();
-    let deblocked_y = deblocked.y;
-    let (deblocked_u, deblocked_v) = if has_chroma {
-        (
-            Some(deblocked.u.ok_or(CdefError::Workspace)?),
-            Some(deblocked.v.ok_or(CdefError::Workspace)?),
-        )
-    } else {
-        (None, None)
-    };
-    let chroma_start = luma_start >> sub_y;
-    let chroma_end = luma_end.div_ceil(1usize << sub_y);
-    let mut lookup = if let (Some(strengths), Some(grid)) = (strengths, grid) {
-        Some(CdefBlockLookup {
-            strengths,
-            grid,
-            tile_row_starts: tile_starts.map(|(rows, _)| rows),
-            tile_col_starts: tile_starts.map(|(_, cols)| cols),
-            skip_grid,
-            lossless_grid,
-            mi_rows,
-            mi_cols,
-            sub_x,
-            sub_y,
-            has_chroma,
-            coeff_shift,
-            fill_flat: [true; 3],
-            units,
-        })
-    } else {
-        None
-    };
-    let geometry = [
-        Some(CdefPlaneGeometry {
-            width: deblocked_y.width(),
-            frame_height: deblocked_y.frame_height(),
-            origin_y: luma_start,
-            end_y: luma_end,
-        }),
-        deblocked_u.map(|plane| CdefPlaneGeometry {
-            width: plane.width(),
-            frame_height: plane.frame_height(),
-            origin_y: chroma_start,
-            end_y: chroma_end,
-        }),
-        deblocked_v.map(|plane| CdefPlaneGeometry {
-            width: plane.width(),
-            frame_height: plane.frame_height(),
-            origin_y: chroma_start,
-            end_y: chroma_end,
-        }),
-    ];
-    let mut initializations =
-        cdef_initializations(lookup.as_ref(), geometry, (luma_start, luma_end));
-    let mut fill_flat = initializations.map(|init| init != StripeInitialization::CopyAll);
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        if target
-            .as_ref()
-            .and_then(|target| target.get(plane))
-            .is_some_and(crate::pipeline::frame_progress::DirectPlaneTarget::holds_deblocked)
-        {
-            initializations[plane.index()] = StripeInitialization::FullyOverwritten;
-            fill_flat[plane.index()] = false;
-        }
-    }
-    fill_flat[PlaneId::Y.index()] &= luma_output;
-    if let Some(lookup) = lookup.as_mut() {
-        lookup.fill_flat = fill_flat;
-    }
-    if luma_output {
-        StripePlane::preflight_copy_from_into(
-            deblocked_y,
-            luma_start,
-            luma_end,
-            target.as_ref().and_then(|target| target.get(PlaneId::Y)),
-            initializations[PlaneId::Y.index()],
-        )
-        .map_err(CdefError::from)?;
-    }
-    if let (Some(u), Some(v)) = (deblocked_u, deblocked_v) {
-        StripePlane::preflight_copy_from_into(
-            u,
-            chroma_start,
-            chroma_end,
-            target.as_ref().and_then(|target| target.get(PlaneId::U)),
-            initializations[PlaneId::U.index()],
-        )
-        .map_err(|error| CdefError::from(error.for_plane(PlaneId::U)))?;
-        StripePlane::preflight_copy_from_into(
-            v,
-            chroma_start,
-            chroma_end,
-            target.as_ref().and_then(|target| target.get(PlaneId::V)),
-            initializations[PlaneId::V.index()],
-        )
-        .map_err(|error| CdefError::from(error.for_plane(PlaneId::V)))?;
-    }
-    let filtered_y = if luma_output {
-        StripePlane::copy_from_into(
-            deblocked_y,
-            luma_start,
-            luma_end,
-            target.as_mut().and_then(|target| target.take(PlaneId::Y)),
-            initializations[PlaneId::Y.index()],
-        )
-        .map_err(CdefError::from)?
-    } else {
-        StripePlane::from_samples(
-            deblocked_y.width(),
-            deblocked_y.frame_height(),
-            luma_start,
-            Vec::new(),
-        )
-        .ok_or(CdefError::Geometry)?
-    };
-    let filtered_u = deblocked_u
-        .map(|u| {
-            StripePlane::copy_from_into(
-                u,
-                chroma_start,
-                chroma_end,
-                target.as_mut().and_then(|target| target.take(PlaneId::U)),
-                initializations[PlaneId::U.index()],
-            )
-            .map_err(|error| CdefError::from(error.for_plane(PlaneId::U)))
-        })
-        .transpose()?;
-    let filtered_v = deblocked_v
-        .map(|v| {
-            StripePlane::copy_from_into(
-                v,
-                chroma_start,
-                chroma_end,
-                target.as_mut().and_then(|target| target.take(PlaneId::V)),
-                initializations[PlaneId::V.index()],
-            )
-            .map_err(|error| CdefError::from(error.for_plane(PlaneId::V)))
-        })
-        .transpose()?;
-    let mut frame = CdefFrame {
-        deblocked_y,
-        deblocked_u,
-        deblocked_v,
-        filtered_y,
-        filtered_u,
-        filtered_v,
-    };
-    if let Some(lookup) = lookup.as_ref() {
-        let mut r = luma_start / MI_SIZE;
-        let r_end = luma_end.div_ceil(MI_SIZE).min(mi_rows);
-        let planes = [
-            luma_output.then_some((frame.deblocked_y, &mut frame.filtered_y)),
-            frame.deblocked_u.zip(frame.filtered_u.as_mut()),
-            frame.deblocked_v.zip(frame.filtered_v.as_mut()),
-        ];
-        for (index, planes) in planes.into_iter().enumerate() {
-            if let Some((source, output)) = planes
-                && initializations[index] == StripeInitialization::Partial
-            {
-                let plane = [PlaneId::Y, PlaneId::U, PlaneId::V][index];
-                copy_unfiltered_blocks(lookup, plane, source, output, (r, r_end))?;
-            }
-        }
-        let mut pad = [0u16; CDEF_PADDED_AREA];
-        let mut segment = CdefSegmentScratch::default();
-        while r < r_end {
-            let y = r * MI_SIZE;
-            let reach = |plane: FramePlane<'a, T>, sub: usize| {
-                let top = (y >> sub).saturating_sub(CDEF_TAP_REACH);
-                plane.covering(top, ((y + 8) >> sub) + CDEF_TAP_REACH)
-            };
-            let whole_y = reach(frame.deblocked_y, 0);
-            let whole_u = frame.deblocked_u.map(|plane| reach(plane, sub_y));
-            let whole_v = frame.deblocked_v.map(|plane| reach(plane, sub_y));
-            let row_span = tile_span(lookup.tile_row_starts, r, mi_rows);
-            let mut c = 0;
-            while c < mi_cols {
-                let unit_end = (c / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI;
-                let Some(strength_index) = lookup.grid.strength_for_mi(r, c)? else {
-                    c = unit_end;
-                    continue;
-                };
-                let params = lookup.strengths.get(strength_index).copied();
-                if let Some(params) = params
-                    && unit_end <= mi_cols
-                    && let Some(values) = flat_segment(
-                        backend,
-                        lookup,
-                        params,
-                        (r, c),
-                        row_span,
-                        whole_y,
-                        whole_u,
-                        whole_v,
-                    )
-                {
-                    fill_flat_segment(&mut frame, lookup, (r, c), values)?;
-                    c = unit_end;
-                    continue;
-                }
-                while c < unit_end.min(mi_cols) {
-                    if c.is_multiple_of(SEGMENT_MI)
-                        && let Some(params) = params
-                        && cdef_segment(
-                            backend,
-                            lookup,
-                            (params, strength_index),
-                            (r, c),
-                            row_span,
-                            &mut segment,
-                            (whole_y, whole_u, whole_v),
-                            &mut frame,
-                        )?
-                    {
-                        c += SEGMENT_MI;
-                        continue;
-                    }
-                    if let Some(ctx) = lookup.at(r, c, params, row_span)? {
-                        compute_cdef_block::<T>(
-                            backend,
-                            &ctx,
-                            &mut pad,
-                            whole_y,
-                            whole_u,
-                            whole_v,
-                            &mut frame.filtered_y,
-                            frame.filtered_u.as_mut(),
-                            frame.filtered_v.as_mut(),
-                        )?;
-                    }
-                    c += STEP4;
-                }
-            }
-            r += STEP4;
-        }
-    }
-    Ok(frame)
-}
-
-/// The value each plane the unit's strengths filter holds over the 64x8 luma
-/// segment at `(r, c)` and its tap reach, or `None` unless each such plane is
-/// interior and flat. § 7.18.3 filters a flat interior block to itself, since
-/// `constrain(0)` is 0 for every strength and direction.
-#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn flat_segment<S: ReconSample>(
     backend: SimdBackend,
-    lookup: &CdefBlockLookup<'_>,
+    lookup: &CdefLookup<'_>,
     params: CdefFrameParams,
     (r, c): (usize, usize),
     (row_start, row_end): (usize, usize),
-    y_plane: FramePlane<'_, S>,
-    u_plane: Option<FramePlane<'_, S>>,
-    v_plane: Option<FramePlane<'_, S>>,
-) -> Option<[Option<u16>; 3]> {
+    y_plane: PlaneStrip<'_, S>,
+    u_plane: Option<PlaneStrip<'_, S>>,
+    v_plane: Option<PlaneStrip<'_, S>>,
+) -> bool {
     let luma = params.y_pri != 0 || params.y_sec != 0;
     let chroma = u_plane
         .zip(v_plane)
         .filter(|_| params.uv_pri != 0 || params.uv_sec != 0);
     if !luma && chroma.is_none() {
-        return Some([None; 3]);
+        return true;
     }
     if luma {
         let x = c * MI_SIZE;
-        let row = y_plane.row(r * MI_SIZE)?;
-        let first = row.get(x)?.to_u16();
-        if first != row.get(x + 63)?.to_u16() || first != row.get(x + 32)?.to_u16() {
-            return None;
+        let Some(row) = y_plane.row(r * MI_SIZE) else {
+            return false;
+        };
+        if let (Some(a), Some(b), Some(d)) = (row.get(x), row.get(x + 63), row.get(x + 32))
+            && (a.to_u16() != b.to_u16() || a.to_u16() != d.to_u16())
+        {
+            return false;
         }
     }
     let (col_start, col_end) = tile_span(lookup.tile_col_starts, c, lookup.mi_cols);
     let start = (col_start * MI_SIZE, row_start * MI_SIZE);
     let end = (col_end * MI_SIZE, row_end * MI_SIZE);
     let origin = (c * MI_SIZE, r * MI_SIZE);
-    let mut values = [None; 3];
-    if luma {
-        values[0] = Some(flat_window::<S, 64, 8>(
-            backend, y_plane, origin, start, end,
-        )?);
+    if luma && !flat_window::<S, 64, 8>(backend, y_plane, origin, start, end) {
+        return false;
     }
     if let Some((u_plane, v_plane)) = chroma {
         if (lookup.sub_x, lookup.sub_y) != (1, 1) {
-            return None;
+            return false;
         }
         let half = |(x, y): (usize, usize)| (x >> 1, y >> 1);
         let (origin, start, end) = (half(origin), half(start), half(end));
-        values[1] = Some(flat_window::<S, 32, 4>(
-            backend, u_plane, origin, start, end,
-        )?);
-        values[2] = Some(flat_window::<S, 32, 4>(
-            backend, v_plane, origin, start, end,
-        )?);
+        if !flat_window::<S, 32, 4>(backend, u_plane, origin, start, end)
+            || !flat_window::<S, 32, 4>(backend, v_plane, origin, start, end)
+        {
+            return false;
+        }
     }
-    Some(values)
+    true
 }
 
-/// The top-left sample of the `w`x`h` region at `(x, y)` with its tap reach,
-/// provided that reach lies inside the tile bounds `start..end`, the plane
-/// and its deblocked window.
 fn reach_origin<S: ReconSample>(
-    plane: FramePlane<'_, S>,
+    plane: PlaneStrip<'_, S>,
     (x, y): (usize, usize),
     (w, h): (usize, usize),
     start: (usize, usize),
@@ -924,212 +593,157 @@ fn reach_origin<S: ReconSample>(
 ) -> Option<(usize, usize)> {
     (x >= start.0 + CDEF_TAP_REACH
         && y >= start.1 + CDEF_TAP_REACH
-        && y >= plane.origin_y() + CDEF_TAP_REACH
-        && x + w + CDEF_TAP_REACH <= end.0.min(plane.width())
-        && y + h + CDEF_TAP_REACH <= end.1.min(plane.frame_height()).min(plane.end_y()))
+        && y >= plane.origin_y + CDEF_TAP_REACH
+        && x + w + CDEF_TAP_REACH <= end.0.min(plane.width)
+        && y + h + CDEF_TAP_REACH <= end.1.min(plane.frame_height).min(plane.end_y()))
     .then(|| (x - CDEF_TAP_REACH, y - CDEF_TAP_REACH))
 }
 
-/// The one value `plane` holds over the `W`x`H` region at `origin` and its tap
-/// reach, provided [`reach_origin`] admits that reach.
 fn flat_window<S: ReconSample, const W: usize, const H: usize>(
     backend: SimdBackend,
-    plane: FramePlane<'_, S>,
+    plane: PlaneStrip<'_, S>,
     origin: (usize, usize),
     start: (usize, usize),
     end: (usize, usize),
-) -> Option<u16> {
-    let (left, top) = reach_origin(plane, origin, (W, H), start, end)?;
-    let stride = plane.stride();
+) -> bool {
+    let Some((left, top)) = reach_origin(plane, origin, (W, H), start, end) else {
+        return false;
+    };
     let width = W + 2 * CDEF_TAP_REACH;
-    let first = (top - plane.origin_y())
-        .checked_mul(stride)?
-        .checked_add(left)?;
-    let end = (H + 2 * CDEF_TAP_REACH - 1)
-        .checked_mul(stride)?
-        .checked_add(first)?
-        .checked_add(width)?;
-    let window = plane.samples().get(first..end)?;
-    let value = window.first()?.to_u16();
-    for row in window.chunks(stride) {
-        let samples = row.get(..width)?;
-        if cdef_row_holds_value_with(backend, samples, value) != Some(true) {
-            return None;
-        }
-    }
-    Some(value)
+    let Some(first) = (top - plane.origin_y)
+        .checked_mul(plane.stride)
+        .and_then(|r| r.checked_add(left))
+    else {
+        return false;
+    };
+    let Some(end_off) = (H + 2 * CDEF_TAP_REACH - 1)
+        .checked_mul(plane.stride)
+        .and_then(|r| r.checked_add(first))
+        .and_then(|r| r.checked_add(width))
+    else {
+        return false;
+    };
+    let Some(window) = plane.samples.get(first..end_off) else {
+        return false;
+    };
+    let Some(value) = window.first().map(|s| s.to_u16()) else {
+        return false;
+    };
+    window.chunks(plane.stride).all(|row| {
+        row.get(..width)
+            .is_some_and(|s| cdef_row_holds_value_with(backend, s, value) == Some(true))
+    })
 }
 
-/// Writes a flat segment's values into the planes `lookup.fill_flat` marks.
-fn fill_flat_segment<T: ReconSample>(
-    frame: &mut CdefFrame<'_, T>,
-    lookup: &CdefBlockLookup<'_>,
-    (r, c): (usize, usize),
-    values: [Option<u16>; 3],
-) -> Result<(), CdefError> {
-    let planes = [
-        Some(&mut frame.filtered_y),
-        frame.filtered_u.as_mut(),
-        frame.filtered_v.as_mut(),
-    ];
-    for (index, plane) in planes.into_iter().enumerate() {
-        let (Some(value), true, Some(plane)) = (values[index], lookup.fill_flat[index], plane)
-        else {
-            continue;
-        };
-        let (sx, sy) = if index == 0 {
-            (0, 0)
-        } else {
-            (lookup.sub_x, lookup.sub_y)
-        };
-        let width = CDEF_UNIT_MI * MI_SIZE;
-        fill_rect(
-            plane,
-            (c * MI_SIZE) >> sx,
-            (r * MI_SIZE) >> sy,
-            width >> sx,
-            8 >> sy,
-            value,
-        )?;
-    }
-    Ok(())
-}
-
-fn fill_rect<T: ReconSample>(
-    plane: &mut StripePlane<T>,
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    value: u16,
-) -> Result<(), CdefError> {
-    let value = T::try_from_u16(value).map_err(|_| CdefError::Workspace)?;
-    let rect = PlaneRect::new(x, y, w, h).map_err(|_| CdefError::Geometry)?;
-    let (samples, stride) = plane.rect_mut(rect).ok_or(CdefError::Workspace)?;
-    for row in samples.chunks_mut(stride) {
-        row.get_mut(..w).ok_or(CdefError::Workspace)?.fill(value);
-    }
-    Ok(())
-}
-
-/// The deblocked luma, U and V rows one CDEF block row reads.
-type DeblockedRows<'a, S> = (
-    FramePlane<'a, S>,
-    Option<FramePlane<'a, S>>,
-    Option<FramePlane<'a, S>>,
-);
-
-/// One row segment's gathered luma taps and interleaved chroma-pair taps.
-#[derive(Default)]
-struct CdefSegmentScratch {
-    luma: CdefLumaSegment,
-    pair: CdefPairSegment,
-}
-
-/// CDEF over the `CDEF_SEGMENT_BLOCKS` blocks of the row segment at `(r, c)`
-/// with one gather per plane. Returns `false`, having written nothing, when a
-/// plane's tap reach is not interior, the planes hold neither `u16` nor `u8` samples, or chroma is
-/// not 4:2:0; the caller then takes the per-block path.
 #[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn cdef_segment<S: ReconSample>(
     backend: SimdBackend,
-    lookup: &CdefBlockLookup<'_>,
+    lookup: &CdefLookup<'_>,
     (params, strength_index): (CdefFrameParams, usize),
     (r, c): (usize, usize),
     row_span: (usize, usize),
-    scratch: &mut CdefSegmentScratch,
-    (y_plane, u_plane, v_plane): DeblockedRows<'_, S>,
-    frame: &mut CdefFrame<'_, S>,
+    scratch: &mut CdefStripScratch,
+    (y_plane, u_plane, v_plane): (
+        PlaneStrip<'_, S>,
+        Option<PlaneStrip<'_, S>>,
+        Option<PlaneStrip<'_, S>>,
+    ),
+    (dst_y, dst_u, dst_v): DstStripRefs<'_, '_, S>,
 ) -> Result<bool, CdefError> {
     let luma_used = params.y_pri != 0 || params.y_sec != 0 || params.uv_pri != 0;
-    let chroma_used = params.uv_pri != 0 || params.uv_sec != 0;
-    let y_samples = y_plane.samples();
-    if S::u16_slice(y_samples).is_none() && S::u8_slice(y_samples).is_none() {
+    let chroma_used =
+        (params.uv_pri != 0 || params.uv_sec != 0) && dst_u.is_some() && dst_v.is_some();
+    if S::u16_slice(y_plane.samples).is_none() && S::u8_slice(y_plane.samples).is_none() {
         return Ok(false);
     }
     let (col_start, col_end) = tile_span(lookup.tile_col_starts, c, lookup.mi_cols);
     let start = (col_start * MI_SIZE, row_span.0 * MI_SIZE);
     let end = (col_end * MI_SIZE, row_span.1 * MI_SIZE);
     let origin = (c * MI_SIZE, r * MI_SIZE);
+    if dst_y
+        .as_ref()
+        .is_some_and(|d| origin.1 < d.origin_y || origin.1 + 8 > d.end_y())
+        || (chroma_used
+            && dst_u
+                .as_ref()
+                .is_some_and(|d| (origin.1 >> 1) < d.origin_y || (origin.1 >> 1) + 4 > d.end_y()))
+    {
+        return Ok(false);
+    }
     let width = 8 * CDEF_SEGMENT_BLOCKS;
     let Some((left, top)) = reach_origin(y_plane, origin, (width, 8), start, end) else {
         return Ok(false);
     };
     let chroma = match (u_plane, v_plane) {
-        (Some(u_plane), Some(v_plane)) if chroma_used => {
+        (Some(u_p), Some(v_p)) if chroma_used => {
             let half = |(x, y): (usize, usize)| (x >> 1, y >> 1);
-            let window = reach_origin(
-                u_plane,
-                half(origin),
-                (width / 2, 4),
-                half(start),
-                half(end),
-            );
-            let (u, v) = (u_plane.samples(), v_plane.samples());
-            let ((1, 1), true, Some((left, top))) = (
+            let window = reach_origin(u_p, half(origin), (width / 2, 4), half(start), half(end));
+            let ((1, 1), true, Some((cl, ct))) = (
                 (lookup.sub_x, lookup.sub_y),
-                u_plane.stride() == v_plane.stride(),
+                u_p.stride == v_p.stride,
                 window,
             ) else {
                 return Ok(false);
             };
-            let origin = (
-                left + CDEF_TAP_REACH,
-                top + CDEF_TAP_REACH - u_plane.origin_y(),
-            );
-            Some((u, v, u_plane.width(), u_plane.stride(), origin))
+            Some((
+                u_p.samples,
+                v_p.samples,
+                u_p.width,
+                u_p.stride,
+                (cl + CDEF_TAP_REACH, ct + CDEF_TAP_REACH - u_p.origin_y),
+            ))
         }
         _ => None,
     };
-    let luma_origin = (
-        left + CDEF_TAP_REACH,
-        top + CDEF_TAP_REACH - y_plane.origin_y(),
-    );
     let Some(Some(unit)) = lookup.units.get(strength_index) else {
         return Ok(false);
     };
-    let blocks = lookup.segment_planes(r, c)?;
-    if blocks.iter().all(|block| !block.luma && !block.chroma) {
+    let blocks = lookup.segment_planes(r, c, dst_u.is_some())?;
+    if blocks.iter().all(|b| !b.luma && !b.chroma) {
         return Ok(true);
     }
-    let luma_bytes = unit.luma_bytes_suffice();
     if luma_used {
-        let (width, stride) = (y_plane.width(), y_plane.stride());
-        let gathered = match (S::u16_slice(y_samples), S::u8_slice(y_samples)) {
-            (Some(y), _) => scratch
-                .luma
-                .gather_with(backend, y, width, stride, luma_origin),
-            (_, Some(y)) if luma_bytes => {
+        let luma_origin = (
+            left + CDEF_TAP_REACH,
+            top + CDEF_TAP_REACH - y_plane.origin_y,
+        );
+        let gathered = match (S::u16_slice(y_plane.samples), S::u8_slice(y_plane.samples)) {
+            (Some(y), _) => {
                 scratch
                     .luma
-                    .gather_bytes_with(backend, y, width, stride, luma_origin)
+                    .gather_with(backend, y, y_plane.width, y_plane.stride, luma_origin)
             }
-            (_, Some(y)) => scratch
-                .luma
-                .gather_with(backend, y, width, stride, luma_origin),
+            (_, Some(y)) if unit.luma_bytes_suffice() => scratch.luma.gather_bytes_with(
+                backend,
+                y,
+                y_plane.width,
+                y_plane.stride,
+                luma_origin,
+            ),
+            (_, Some(y)) => {
+                scratch
+                    .luma
+                    .gather_with(backend, y, y_plane.width, y_plane.stride, luma_origin)
+            }
             _ => false,
         };
         if !gathered {
             return Err(CdefError::Workspace);
         }
     }
-    if let Some((u, v, width, stride, origin)) = chroma {
+    if let Some((u, v, cw, cs, co)) = chroma {
         let gathered = match (
             S::u16_slice(u),
             S::u16_slice(v),
             S::u8_slice(u),
             S::u8_slice(v),
         ) {
-            (Some(u), Some(v), _, _) => scratch
-                .pair
-                .gather_with(backend, u, v, width, stride, origin),
-            (_, _, Some(u), Some(v)) if unit.chroma_bytes_suffice() => scratch
-                .pair
-                .gather_bytes_with(backend, u, v, width, stride, origin),
-            (_, _, Some(u), Some(v)) => scratch
-                .pair
-                .gather_with(backend, u, v, width, stride, origin),
+            (Some(u), Some(v), _, _) => scratch.pair.gather_with(backend, u, v, cw, cs, co),
+            (_, _, Some(u), Some(v)) if unit.chroma_bytes_suffice() => {
+                scratch.pair.gather_bytes_with(backend, u, v, cw, cs, co)
+            }
+            (_, _, Some(u), Some(v)) => scratch.pair.gather_with(backend, u, v, cw, cs, co),
             _ => false,
         };
         if !gathered {
@@ -1138,121 +752,83 @@ fn cdef_segment<S: ReconSample>(
     }
     let (x0, y0) = origin;
     let mut discarded;
-    let luma_rows = if frame.filtered_y.samples().is_empty() {
+    let luma_rows = if let Some(dst_y) = dst_y {
+        dst_y
+            .rows_from(x0, y0, width, 8)
+            .ok_or(CdefError::Workspace)?
+    } else {
         discarded = [S::default(); 8 * 8 * CDEF_SEGMENT_BLOCKS];
         (&mut discarded[..], width)
-    } else {
-        plane_rows(&mut frame.filtered_y, (x0, y0), width)?
     };
-    let chroma_rows = match (chroma, frame.filtered_u.as_mut(), frame.filtered_v.as_mut()) {
+    let chroma_rows = match (chroma, dst_u, dst_v) {
         (Some(_), Some(u), Some(v)) => Some([
-            plane_rows(u, (x0 >> 1, y0 >> 1), width / 2)?,
-            plane_rows(v, (x0 >> 1, y0 >> 1), width / 2)?,
+            u.rows_from(x0 >> 1, y0 >> 1, width / 2, 4)
+                .ok_or(CdefError::Workspace)?,
+            v.rows_from(x0 >> 1, y0 >> 1, width / 2, 4)
+                .ok_or(CdefError::Workspace)?,
         ]),
         (Some(_), _, _) => return Err(CdefError::Workspace),
         _ => None,
     };
-    let chroma = chroma_rows.map(|planes| (&scratch.pair, planes));
+    let chroma_out = chroma_rows.map(|planes| (&scratch.pair, planes));
     if !cdef_filter_segment_with(
         backend,
         &scratch.luma,
         unit,
         blocks,
-        lookup.fill_flat,
-        (luma_rows, chroma),
+        [false; 3],
+        (luma_rows, chroma_out),
     ) {
         return Err(CdefError::Workspace);
     }
     Ok(true)
 }
 
-/// Output samples from `(x, y)` on. [`cdef_filter_segment`] checks their
-/// vertical extent before writing.
-fn plane_rows<T: ReconSample>(
-    plane: &mut StripePlane<T>,
-    (x, y): (usize, usize),
-    width: usize,
-) -> Result<(&mut [T], usize), CdefError> {
-    let stride = plane.stride();
-    if x.checked_add(width).is_none_or(|end| end > plane.width()) {
-        return Err(CdefError::Workspace);
-    }
-    let start = y
-        .checked_sub(plane.origin_y())
-        .and_then(|row| row.checked_mul(stride))
-        .and_then(|row| row.checked_add(x))
-        .ok_or(CdefError::Workspace)?;
-    let rows = plane
-        .samples_mut()
-        .get_mut(start..)
-        .ok_or(CdefError::Workspace)?;
-    Ok((rows, stride))
-}
-
-/// The § 7.18.1 luma and chroma filters of the block at `ctx`, given its
-/// § 7.18.2 direction and variance.
-#[inline]
-fn block_filters(ctx: &CdefBlockCtx, y_dir: usize, var: i32) -> [CdefBlockFilter; 2] {
-    cdef_strengths(ctx.params, ctx.coeff_shift, (ctx.sub_x, ctx.sub_y)).filters(y_dir, var)
-}
-
-struct CdefBlockCtx {
-    r: usize,
-    c: usize,
-    mi_row_start: usize,
-    mi_col_start: usize,
-    params: CdefFrameParams,
-    coeff_shift: u32,
-    mi_rows: usize,
-    mi_cols: usize,
-    sub_x: usize,
-    sub_y: usize,
-    luma_lossless: bool,
-    chroma_lossless: bool,
-    fill_flat: [bool; 3],
-}
-
 #[expect(clippy::too_many_arguments)]
 fn compute_cdef_block<S: ReconSample>(
     backend: SimdBackend,
-    ctx: &CdefBlockCtx,
+    lookup: &CdefLookup<'_>,
+    (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)): (
+        usize,
+        usize,
+        (usize, usize),
+        (usize, usize),
+    ),
+    params: CdefFrameParams,
+    planes: CdefSegmentBlock,
     pad: &mut [u16; CDEF_PADDED_AREA],
-    luma_snap: FramePlane<'_, S>,
-    u_snap: Option<FramePlane<'_, S>>,
-    v_snap: Option<FramePlane<'_, S>>,
-    filtered_y: &mut StripePlane<S>,
-    filtered_u: Option<&mut StripePlane<S>>,
-    filtered_v: Option<&mut StripePlane<S>>,
+    (luma_snap, u_snap, v_snap): (
+        PlaneStrip<'_, S>,
+        Option<PlaneStrip<'_, S>>,
+        Option<PlaneStrip<'_, S>>,
+    ),
+    (dst_y, dst_u, dst_v): DstStripRefs<'_, '_, S>,
 ) -> Result<(), CdefError> {
-    let x0 = ctx.c << MI_SIZE_LOG2;
-    let y0 = ctx.r << MI_SIZE_LOG2;
-    let block_w = 8.min(luma_snap.width().saturating_sub(x0));
-    let block_h = 8.min(luma_snap.frame_height().saturating_sub(y0));
+    let x0 = c << MI_SIZE_LOG2;
+    let y0 = r << MI_SIZE_LOG2;
+    let block_w = 8.min(luma_snap.width.saturating_sub(x0));
+    let block_h = 8.min(luma_snap.frame_height.saturating_sub(y0));
     if block_w == 0 || block_h == 0 {
         return Ok(());
     }
-    let pri_base = ctx.params.y_pri << ctx.coeff_shift;
-    let sec_str = ctx.params.y_sec << ctx.coeff_shift;
-    let uv_pri = ctx.params.uv_pri << ctx.coeff_shift;
-    let uv_sec = ctx.params.uv_sec << ctx.coeff_shift;
-
-    let luma_inside_x = (ctx.mi_cols * MI_SIZE).min(luma_snap.width());
-    let luma_inside_y = (ctx.mi_rows * MI_SIZE).min(luma_snap.frame_height());
-    let luma_start_x = ctx.mi_col_start * MI_SIZE;
-    let luma_start_y = ctx.mi_row_start * MI_SIZE;
-    let luma_interior = x0 >= luma_start_x + CDEF_TAP_REACH
-        && y0 >= luma_start_y + CDEF_TAP_REACH
-        && x0 + block_w - 1 + CDEF_TAP_REACH < luma_inside_x
-        && y0 + block_h - 1 + CDEF_TAP_REACH < luma_inside_y;
-    let luma_pad_ready = luma_interior && !ctx.luma_lossless && (sec_str != 0 || pri_base != 0);
+    let pri_base = params.y_pri << lookup.coeff_shift;
+    let sec_str = params.y_sec << lookup.coeff_shift;
+    let uv_pri = params.uv_pri << lookup.coeff_shift;
+    let uv_sec = params.uv_sec << lookup.coeff_shift;
+    let inside_x = (mi_cols * MI_SIZE).min(luma_snap.width);
+    let inside_y = (mi_rows * MI_SIZE).min(luma_snap.frame_height);
+    let luma_interior = x0 >= mi_col_start * MI_SIZE + CDEF_TAP_REACH
+        && y0 >= mi_row_start * MI_SIZE + CDEF_TAP_REACH
+        && x0 + block_w - 1 + CDEF_TAP_REACH < inside_x
+        && y0 + block_h - 1 + CDEF_TAP_REACH < inside_y;
+    let luma_pad_ready = luma_interior && planes.luma && (sec_str != 0 || pri_base != 0);
     let mut luma_flat = false;
     if luma_pad_ready {
         gather_interior_pad(backend, luma_snap, pad, x0, y0, block_w, block_h)?;
         luma_flat = S::MAX_VALUE > u16::from(u8::MAX)
-            && ctx.coeff_shift > 0
+            && lookup.coeff_shift > 0
             && cdef_window_flat_with::<CDEF_PADDED_SIDE, 12, 12, 1, CDEF_PADDED_AREA>(backend, pad);
     }
-
     let (y_dir, var) = if (pri_base == 0 && uv_pri == 0) || luma_flat {
         (0, 0)
     } else {
@@ -1269,225 +845,216 @@ fn compute_cdef_block<S: ReconSample>(
                 }
             }
         }
-        cdef_direction_padded_with(backend, pad, ctx.coeff_shift)
+        cdef_direction_padded_with(backend, pad, lookup.coeff_shift)
     };
-    let [y_filter, uv_filter] = block_filters(ctx, y_dir, var);
-    let y_zero = y_filter.pri_str == 0 && sec_str == 0;
-    let uv_zero = uv_pri == 0 && uv_sec == 0;
-    if !(y_zero || ctx.luma_lossless) {
-        if luma_flat {
-            if ctx.fill_flat[0] {
-                fill_rect(filtered_y, x0, y0, block_w, block_h, pad[0])?;
-            }
-        } else if luma_pad_ready {
+    let [y_filter, uv_filter] =
+        cdef_strengths(params, lookup.coeff_shift, (lookup.sub_x, lookup.sub_y))
+            .filters(y_dir, var);
+    if let Some(dst_y) = dst_y
+        && planes.luma
+        && (y_filter.pri_str != 0 || sec_str != 0)
+        && !luma_flat
+    {
+        if luma_pad_ready {
             filter_pad_into(
-                backend, filtered_y, pad, x0, y0, block_w, block_h, &y_filter, false,
+                backend, dst_y, pad, x0, y0, block_w, block_h, &y_filter, false,
             )?;
         } else {
-            compute_cdef_filter_plane::<S>(
-                backend, luma_snap, ctx, false, &y_filter, pad, filtered_y,
+            filter_plane_block(
+                backend,
+                luma_snap,
+                (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)),
+                (0, 0),
+                &y_filter,
+                pad,
+                dst_y,
             )?;
         }
     }
-    if uv_zero || ctx.chroma_lossless {
+    if (uv_pri == 0 && uv_sec == 0) || !planes.chroma {
         return Ok(());
     }
-    match (u_snap, v_snap, filtered_u, filtered_v) {
-        (None, None, _, _) => Ok(()),
-        (Some(u_snap), Some(v_snap), Some(filtered_u), Some(filtered_v)) => {
-            if compute_cdef_chroma_pair::<S>(
-                backend, u_snap, v_snap, ctx, &uv_filter, pad, filtered_u, filtered_v,
-            )? {
-                return Ok(());
-            }
-            compute_cdef_filter_plane::<S>(
-                backend, u_snap, ctx, true, &uv_filter, pad, filtered_u,
-            )?;
-            compute_cdef_filter_plane::<S>(backend, v_snap, ctx, true, &uv_filter, pad, filtered_v)
+    if let (Some(u_snap), Some(v_snap), Some(dst_u), Some(dst_v)) = (u_snap, v_snap, dst_u, dst_v) {
+        if compute_chroma_pair(
+            backend,
+            lookup,
+            (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)),
+            &uv_filter,
+            pad,
+            (u_snap, v_snap),
+            (dst_u, dst_v),
+        )? {
+            return Ok(());
         }
-        _ => Err(CdefError::Workspace),
+        let sub = (lookup.sub_x, lookup.sub_y);
+        filter_plane_block(
+            backend,
+            u_snap,
+            (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)),
+            sub,
+            &uv_filter,
+            pad,
+            dst_u,
+        )?;
+        filter_plane_block(
+            backend,
+            v_snap,
+            (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)),
+            sub,
+            &uv_filter,
+            pad,
+            dst_v,
+        )?;
     }
+    Ok(())
 }
 
-/// AV2 § 7.18.3 CDEF over one interior 4x4 chroma block of both planes at once.
-///
-/// The two chroma planes share the block's geometry and every filter parameter,
-/// so one interleaved 16-lane pass replaces two 8-lane passes plus a second
-/// geometry derivation and a second tap gather. Returns `false` when the block
-/// is not the interior `4x4` case the interleaved scratch covers, which leaves
-/// the caller on the per-plane path.
-#[expect(clippy::too_many_arguments)]
-fn compute_cdef_chroma_pair<S: ReconSample>(
+fn compute_chroma_pair<S: ReconSample>(
     backend: SimdBackend,
-    u_snap: FramePlane<'_, S>,
-    v_snap: FramePlane<'_, S>,
-    ctx: &CdefBlockCtx,
+    lookup: &CdefLookup<'_>,
+    (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)): (
+        usize,
+        usize,
+        (usize, usize),
+        (usize, usize),
+    ),
     filter: &CdefBlockFilter,
     pad: &mut [u16; CDEF_PADDED_AREA],
-    filtered_u: &mut StripePlane<S>,
-    filtered_v: &mut StripePlane<S>,
+    (u_snap, v_snap): (PlaneStrip<'_, S>, PlaneStrip<'_, S>),
+    (dst_u, dst_v): (&mut PlaneStripMut<'_, S>, &mut PlaneStripMut<'_, S>),
 ) -> Result<bool, CdefError> {
-    let x0 = (ctx.c * MI_SIZE) >> ctx.sub_x;
-    let y0 = (ctx.r * MI_SIZE) >> ctx.sub_y;
-    let (w, h) = ((8 >> ctx.sub_x), (8 >> ctx.sub_y));
+    let (w, h) = (8 >> lookup.sub_x, 8 >> lookup.sub_y);
     if (w, h) != (CHROMA_PAIR_SIDE, CHROMA_PAIR_SIDE) {
         return Ok(false);
     }
-    let inside_x = ((ctx.mi_cols * MI_SIZE) >> ctx.sub_x).min(u_snap.width());
-    let inside_y = ((ctx.mi_rows * MI_SIZE) >> ctx.sub_y).min(u_snap.frame_height());
-    let start_x = (ctx.mi_col_start * MI_SIZE) >> ctx.sub_x;
-    let start_y = (ctx.mi_row_start * MI_SIZE) >> ctx.sub_y;
+    let x0 = (c * MI_SIZE) >> lookup.sub_x;
+    let y0 = (r * MI_SIZE) >> lookup.sub_y;
+    let inside_x = ((mi_cols * MI_SIZE) >> lookup.sub_x).min(u_snap.width);
+    let inside_y = ((mi_rows * MI_SIZE) >> lookup.sub_y).min(u_snap.frame_height);
+    let start_x = (mi_col_start * MI_SIZE) >> lookup.sub_x;
+    let start_y = (mi_row_start * MI_SIZE) >> lookup.sub_y;
+    let span = w + 2 * CDEF_TAP_REACH;
     if !(x0 >= start_x + CDEF_TAP_REACH
         && y0 >= start_y + CDEF_TAP_REACH
         && x0 + w - 1 + CDEF_TAP_REACH < inside_x
         && y0 + h - 1 + CDEF_TAP_REACH < inside_y
-        && y0 >= u_snap.origin_y() + CDEF_TAP_REACH
-        && y0 + h + CDEF_TAP_REACH <= u_snap.end_y())
+        && y0 >= dst_u.origin_y
+        && y0 + h <= dst_u.end_y()
+        && y0 >= u_snap.origin_y + CDEF_TAP_REACH
+        && y0 + h + CDEF_TAP_REACH <= u_snap.end_y()
+        && x0 - CDEF_TAP_REACH + span <= u_snap.width
+        && u_snap.stride == v_snap.stride)
     {
         return Ok(false);
     }
-    let span = w + 2 * CDEF_TAP_REACH;
-    let left = x0 - CDEF_TAP_REACH;
-    if left + span > u_snap.width() || u_snap.stride() != v_snap.stride() {
-        return Ok(false);
-    }
-    let base = (y0 - u_snap.origin_y() - CDEF_TAP_REACH) * u_snap.stride() + left;
-    let (u_samples, v_samples) = (u_snap.samples(), v_snap.samples());
-    if !cdef_gather_chroma_pair_with(backend, u_samples, v_samples, base, u_snap.stride(), pad) {
+    let base = (y0 - u_snap.origin_y - CDEF_TAP_REACH) * u_snap.stride + (x0 - CDEF_TAP_REACH);
+    if !cdef_gather_chroma_pair_with(
+        backend,
+        u_snap.samples,
+        v_snap.samples,
+        base,
+        u_snap.stride,
+        pad,
+    ) {
         return Err(CdefError::Workspace);
     }
-    write_chroma_pair(
-        backend,
-        pad,
-        S::MAX_VALUE > u16::from(u8::MAX)
-            && filter.coeff_shift > 0
-            && cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2, CDEF_PADDED_AREA>(backend, pad),
-        [ctx.fill_flat[1], ctx.fill_flat[2]],
-        |output| cdef_filter_block_chroma_pair_with(backend, pad, h, filter, output),
-        (filtered_u, filtered_v),
-        (x0, y0),
-    )?;
-    Ok(true)
-}
-
-/// Writes one interior chroma pair from its gathered interleaved taps in
-/// `pad`: when both planes are `flat`, the flat values of the planes `fill`
-/// marks, else the output of `filter_pair`.
-#[expect(
-    clippy::inline_always,
-    reason = "measured: out of line it slowed 8-bit CDEF"
-)]
-#[inline(always)]
-fn write_chroma_pair<T: ReconSample>(
-    backend: SimdBackend,
-    pad: &[u16],
-    flat: bool,
-    fill: [bool; 2],
-    filter_pair: impl FnOnce(&mut [u16; CDEF_PAIR_OUTPUT]) -> bool,
-    (filtered_u, filtered_v): (&mut StripePlane<T>, &mut StripePlane<T>),
-    (x0, y0): (usize, usize),
-) -> Result<(), CdefError> {
-    if flat {
-        let side = CHROMA_PAIR_SIDE;
-        let [u, v] = *pad.first_chunk().ok_or(CdefError::Workspace)?;
-        if fill[0] {
-            fill_rect(filtered_u, x0, y0, side, side, u)?;
-        }
-        if fill[1] {
-            fill_rect(filtered_v, x0, y0, side, side, v)?;
-        }
-        return Ok(());
+    if S::MAX_VALUE > u16::from(u8::MAX)
+        && filter.coeff_shift > 0
+        && cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2, CDEF_PADDED_AREA>(backend, pad)
+    {
+        return Ok(true);
     }
     let mut output = [0u16; CDEF_PAIR_OUTPUT];
-    if !filter_pair(&mut output) {
+    if !cdef_filter_block_chroma_pair_with(backend, pad, h, filter, &mut output) {
         return Err(CdefError::Workspace);
     }
-    let u_rows = stripe_rows_from(filtered_u, x0, y0).ok_or(CdefError::Workspace)?;
-    let v_rows = stripe_rows_from(filtered_v, x0, y0).ok_or(CdefError::Workspace)?;
+    let u_rows = dst_u.rows_from(x0, y0, w, h).ok_or(CdefError::Workspace)?;
+    let v_rows = dst_v.rows_from(x0, y0, w, h).ok_or(CdefError::Workspace)?;
     cdef_publish_chroma_pair_with(backend, &output, [u_rows, v_rows])
-        .then_some(())
+        .then_some(true)
         .ok_or(CdefError::Workspace)
 }
 
-/// `plane`'s samples from `(x, y)` on, and its row stride, provided rows
-/// keep `CHROMA_PAIR_SIDE` samples from `x` on.
-fn stripe_rows_from<T: ReconSample>(
-    plane: &mut StripePlane<T>,
-    x: usize,
-    y: usize,
-) -> Option<(&mut [T], usize)> {
-    let stride = plane.stride();
-    if x.checked_add(CHROMA_PAIR_SIDE)? > plane.width() {
-        return None;
-    }
-    let start = y
-        .checked_sub(plane.origin_y())?
-        .checked_mul(stride)?
-        .checked_add(x)?;
-    Some((plane.samples_mut().get_mut(start..)?, stride))
-}
-
-fn compute_cdef_filter_plane<S: ReconSample>(
+fn filter_plane_block<S: ReconSample>(
     backend: SimdBackend,
-    snap: FramePlane<'_, S>,
-    ctx: &CdefBlockCtx,
-    chroma: bool,
+    snap: PlaneStrip<'_, S>,
+    (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)): (
+        usize,
+        usize,
+        (usize, usize),
+        (usize, usize),
+    ),
+    (sub_x, sub_y): (usize, usize),
     filter: &CdefBlockFilter,
     pad: &mut [u16; CDEF_PADDED_AREA],
-    filtered: &mut StripePlane<S>,
+    dst: &mut PlaneStripMut<'_, S>,
 ) -> Result<(), CdefError> {
-    let (sub_x, sub_y) = if chroma {
-        (ctx.sub_x, ctx.sub_y)
-    } else {
-        (0, 0)
-    };
-    let x0 = (ctx.c * MI_SIZE) >> sub_x;
-    let y0 = (ctx.r * MI_SIZE) >> sub_y;
-    let w = (8 >> sub_x).min(snap.width().saturating_sub(x0));
-    let h = (8 >> sub_y).min(snap.frame_height().saturating_sub(y0));
+    let x0 = (c * MI_SIZE) >> sub_x;
+    let y0 = (r * MI_SIZE) >> sub_y;
+    let w = (8 >> sub_x).min(snap.width.saturating_sub(x0));
+    let h = (8 >> sub_y).min(snap.frame_height.saturating_sub(y0));
     if w == 0 || h == 0 {
         return Ok(());
     }
-
-    let inside_x = ((ctx.mi_cols * MI_SIZE) >> sub_x).min(snap.width());
-    let inside_y = ((ctx.mi_rows * MI_SIZE) >> sub_y).min(snap.frame_height());
-    let start_x = (ctx.mi_col_start * MI_SIZE) >> sub_x;
-    let start_y = (ctx.mi_row_start * MI_SIZE) >> sub_y;
+    let inside_x = ((mi_cols * MI_SIZE) >> sub_x).min(snap.width);
+    let inside_y = ((mi_rows * MI_SIZE) >> sub_y).min(snap.frame_height);
+    let start_x = (mi_col_start * MI_SIZE) >> sub_x;
+    let start_y = (mi_row_start * MI_SIZE) >> sub_y;
     let interior = x0 >= start_x + CDEF_TAP_REACH
         && y0 >= start_y + CDEF_TAP_REACH
         && x0 + w - 1 + CDEF_TAP_REACH < inside_x
         && y0 + h - 1 + CDEF_TAP_REACH < inside_y;
-
     if interior {
         gather_interior_pad(backend, snap, pad, x0, y0, w, h)?;
-        return filter_pad_into(backend, filtered, pad, x0, y0, w, h, filter, false);
+        return filter_pad_into(backend, dst, pad, x0, y0, w, h, filter, false);
     }
-
-    gather_boundary_pad(
-        snap, pad, x0, y0, w, h, start_x, start_y, inside_x, inside_y,
-    )?;
-    filter_pad_into(backend, filtered, pad, x0, y0, w, h, filter, true)
+    pad[..CDEF_PADDED_SIDE * CDEF_PADDED_SIDE].fill(CDEF_UNAVAILABLE);
+    let src_x0 = x0.saturating_sub(CDEF_TAP_REACH).max(start_x);
+    let src_x1 = x0
+        .saturating_add(w)
+        .saturating_add(CDEF_TAP_REACH)
+        .min(inside_x);
+    let dst_x = (src_x0 as isize - x0 as isize + CDEF_TAP_REACH as isize) as usize;
+    for pad_row in 0..h + 2 * CDEF_TAP_REACH {
+        let src_y = y0 as isize + pad_row as isize - CDEF_TAP_REACH as isize;
+        if !(start_y as isize..inside_y as isize).contains(&src_y) {
+            continue;
+        }
+        let src = snap
+            .row(src_y as usize)
+            .and_then(|row| row.get(src_x0..src_x1))
+            .ok_or(CdefError::Workspace)?;
+        let out = pad
+            .get_mut(
+                pad_row * CDEF_PADDED_SIDE + dst_x..pad_row * CDEF_PADDED_SIDE + dst_x + src.len(),
+            )
+            .ok_or(CdefError::Workspace)?;
+        for (dst, src) in out.iter_mut().zip(src) {
+            *dst = src.to_u16();
+        }
+    }
+    filter_pad_into(backend, dst, pad, x0, y0, w, h, filter, true)
 }
 
 fn gather_interior_pad<S: ReconSample>(
     backend: SimdBackend,
-    snap: FramePlane<'_, S>,
+    snap: PlaneStrip<'_, S>,
     pad: &mut [u16; CDEF_PADDED_AREA],
     x0: usize,
     y0: usize,
     w: usize,
     h: usize,
 ) -> Result<(), CdefError> {
-    let inside = y0 >= snap.origin_y() + CDEF_TAP_REACH && y0 + h + CDEF_TAP_REACH <= snap.end_y();
-    if inside
+    if y0 >= snap.origin_y + CDEF_TAP_REACH
+        && y0 + h + CDEF_TAP_REACH <= snap.end_y()
         && let Some(ok) = cdef_gather_interior_rows(
             backend,
-            snap.samples(),
-            snap.width(),
-            snap.stride(),
+            snap.samples,
+            snap.width,
+            snap.stride,
             pad,
             x0,
-            y0 - snap.origin_y(),
+            y0 - snap.origin_y,
             w,
             h,
         )
@@ -1499,52 +1066,11 @@ fn gather_interior_pad<S: ReconSample>(
             .row(y0 - CDEF_TAP_REACH + r)
             .and_then(|row| row.get(x0 - CDEF_TAP_REACH..x0 + w + CDEF_TAP_REACH))
             .ok_or(CdefError::Workspace)?;
-        let dst_start = r * CDEF_PADDED_SIDE;
-        let dst = pad
-            .get_mut(dst_start..dst_start + src.len())
+        let out = pad
+            .get_mut(r * CDEF_PADDED_SIDE..r * CDEF_PADDED_SIDE + src.len())
             .ok_or(CdefError::Workspace)?;
-        for (dst, src) in dst.iter_mut().zip(src) {
+        for (dst, src) in out.iter_mut().zip(src) {
             *dst = src.to_u16();
-        }
-    }
-    Ok(())
-}
-
-#[expect(clippy::too_many_arguments)]
-fn gather_boundary_pad<S: ReconSample>(
-    snap: FramePlane<'_, S>,
-    pad: &mut [u16; CDEF_PADDED_AREA],
-    x0: usize,
-    y0: usize,
-    w: usize,
-    h: usize,
-    start_x: usize,
-    start_y: usize,
-    inside_x: usize,
-    inside_y: usize,
-) -> Result<(), CdefError> {
-    pad[..CDEF_PADDED_SIDE * CDEF_PADDED_SIDE].fill(CDEF_UNAVAILABLE);
-    let source_x_start = x0.saturating_sub(CDEF_TAP_REACH).max(start_x);
-    let source_x_end = x0
-        .saturating_add(w)
-        .saturating_add(CDEF_TAP_REACH)
-        .min(inside_x);
-    let destination_x = (source_x_start as isize - x0 as isize + CDEF_TAP_REACH as isize) as usize;
-    for pad_row in 0..h + 2 * CDEF_TAP_REACH {
-        let source_y = y0 as isize + pad_row as isize - CDEF_TAP_REACH as isize;
-        if !(start_y as isize..inside_y as isize).contains(&source_y) {
-            continue;
-        }
-        let source = snap
-            .row(source_y as usize)
-            .and_then(|row| row.get(source_x_start..source_x_end))
-            .ok_or(CdefError::Workspace)?;
-        let start = pad_row * CDEF_PADDED_SIDE + destination_x;
-        let destination = pad
-            .get_mut(start..start + source.len())
-            .ok_or(CdefError::Workspace)?;
-        for (destination, source) in destination.iter_mut().zip(source) {
-            *destination = source.to_u16();
         }
     }
     Ok(())
@@ -1553,7 +1079,7 @@ fn gather_boundary_pad<S: ReconSample>(
 #[expect(clippy::too_many_arguments)]
 fn filter_pad_into<T: ReconSample>(
     backend: SimdBackend,
-    filtered: &mut StripePlane<T>,
+    dst: &mut PlaneStripMut<'_, T>,
     pad: &[u16; CDEF_PADDED_AREA],
     x0: usize,
     y0: usize,
@@ -1562,21 +1088,24 @@ fn filter_pad_into<T: ReconSample>(
     filter: &CdefBlockFilter,
     has_unavailable: bool,
 ) -> Result<(), CdefError> {
-    let rect = PlaneRect::new(x0, y0, w, h).map_err(|_| CdefError::Geometry)?;
-    let (output, stride) = filtered.rect_mut(rect).ok_or(CdefError::Workspace)?;
-    let filtered = if has_unavailable {
-        cdef_filter_block_boundary_to_valid_stride_with(backend, pad, w, h, filter, output, stride)
-    } else {
-        cdef_filter_block_interior_to_valid_stride_with(backend, pad, w, h, filter, output, stride)
-    };
-    if filtered {
-        Ok(())
-    } else {
-        Err(CdefError::Workspace)
+    let write_h = h.min(dst.end_y().saturating_sub(y0));
+    if write_h == 0 {
+        return Ok(());
     }
+    let (output, stride) = dst
+        .rows_from(x0, y0, w, write_h)
+        .ok_or(CdefError::Workspace)?;
+    let ok = if has_unavailable {
+        cdef_filter_block_boundary_to_valid_stride_with(
+            backend, pad, w, write_h, filter, output, stride,
+        )
+    } else {
+        cdef_filter_block_interior_to_valid_stride_with(
+            backend, pad, w, write_h, filter, output, stride,
+        )
+    };
+    ok.then_some(()).ok_or(CdefError::Workspace)
 }
-
-const CDEF_TAP_REACH: usize = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CdefError {
@@ -1588,19 +1117,6 @@ pub enum CdefError {
     Allocation(splot_recon::PlaneId),
 }
 
-impl From<crate::filters::source::StripeCopyError> for CdefError {
-    fn from(error: crate::filters::source::StripeCopyError) -> Self {
-        match error {
-            crate::filters::source::StripeCopyError::Allocation(plane) => Self::Allocation(plane),
-            crate::filters::source::StripeCopyError::Geometry => Self::Geometry,
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "cdef_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "cdef_direct_tests.rs"]
-mod direct_tests;

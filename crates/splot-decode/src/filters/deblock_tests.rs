@@ -3,7 +3,7 @@
 
 use super::grid::DeblockGridStorage;
 use super::*;
-use crate::filters::source::DeblockedWindow;
+use crate::filters::wienerns_lr::recon::{StripeCarry, StripeFringes};
 use crate::test_support::{
     copy_rows_to_workspace, frontier_rows, yuv420_workspace, yuv420_workspace_with,
 };
@@ -372,38 +372,62 @@ fn incremental_stripe_window_and_clipped_height_match_whole_frame() {
         (win_plan.final_luma_rows(0), win_plan.final_luma_rows(1)),
         (56, 48)
     );
-    let mut win = DeblockedWindow::default();
+    let mut fringes = StripeFringes::default();
     assert!(
-        win.fill(&mut win_source, &mut DeblockedWindow::default(), (0, 33), 8)
+        fringes
+            .capture(
+                &mut win_source,
+                &mut StripeCarry::default(),
+                (0, 33),
+                8,
+                [true; 3],
+                [false; 3],
+            )
             .is_err()
     );
-    let mut carry = DeblockedWindow::default();
-    win.fill(&mut win_source, &mut carry, (0, 32), 8).unwrap();
-    let planes = win.planes().unwrap();
-    assert_eq!((planes.y.origin_y(), planes.y.end_y()), (0, 40));
-    assert_eq!(
-        (planes.u.unwrap().origin_y(), planes.u.unwrap().end_y()),
-        (0, 24)
-    );
-    advance_plan(&mut win_plan, &mut win_source, 32, BitDepth::Eight);
-    let mut later = DeblockedWindow::default();
-    later
-        .fill(&mut win_source, &mut carry, (32, 128), 0)
+    let mut carry = StripeCarry::default();
+    fringes
+        .capture(
+            &mut win_source,
+            &mut carry,
+            (0, 32),
+            8,
+            [true; 3],
+            [false; 3],
+        )
         .unwrap();
-    for (window, end) in [(&win, 16), (&later, 64)] {
-        let p = window.planes().unwrap();
-        for (id, actual_p) in [
-            (PlaneId::Y, Some(p.y)),
-            (PlaneId::U, p.u),
-            (PlaneId::V, p.v),
-        ] {
-            let actual_p = actual_p.unwrap();
-            let exp_p = expected.plane(id).unwrap();
-            let (w, s) = (exp_p.storage_size().width(), exp_p.stride_samples());
-            let lim = end << usize::from(id == PlaneId::Y);
-            for y in actual_p.origin_y()..actual_p.end_y().min(lim) {
-                assert_eq!(actual_p.row(y).unwrap(), &exp_p.samples()[y * s..y * s + w]);
-            }
+    for id in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+        let exp_p = expected.plane(id).unwrap();
+        let (w, s) = (exp_p.storage_size().width(), exp_p.stride_samples());
+        let (p_end, win_end) = if id == PlaneId::Y { (32, 40) } else { (16, 24) };
+        for y in p_end..win_end {
+            assert_eq!(
+                fringes.row(id, y).unwrap(),
+                &exp_p.samples()[y * s..y * s + w]
+            );
+        }
+    }
+    advance_plan(&mut win_plan, &mut win_source, 32, BitDepth::Eight);
+    let mut later = StripeFringes::default();
+    later
+        .capture(
+            &mut win_source,
+            &mut carry,
+            (32, 128),
+            8,
+            [true; 3],
+            [false; 3],
+        )
+        .unwrap();
+    for id in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+        let exp_p = expected.plane(id).unwrap();
+        let (w, s) = (exp_p.storage_size().width(), exp_p.stride_samples());
+        let (win_start, p_start) = if id == PlaneId::Y { (24, 32) } else { (8, 16) };
+        for y in win_start..p_start {
+            assert_eq!(
+                later.row(id, y).unwrap(),
+                &exp_p.samples()[y * s..y * s + w]
+            );
         }
     }
 
@@ -417,10 +441,18 @@ fn incremental_stripe_window_and_clipped_height_match_whole_frame() {
     assert_eq!(p_clip.final_luma_rows(1), 72);
     copy_rows_to_workspace(&mut s_clip, &mut act_clip);
     assert_ws_eq(&act_clip, &exp_clip);
-    let mut cw = DeblockedWindow::default();
-    cw.fill(&mut s_clip, &mut DeblockedWindow::default(), (0, 70), 16)
-        .unwrap();
-    assert_eq!(cw.planes().unwrap().y.end_y(), 72);
+    let mut cf = StripeFringes::default();
+    cf.capture(
+        &mut s_clip,
+        &mut StripeCarry::default(),
+        (0, 70),
+        16,
+        [true; 3],
+        [false; 3],
+    )
+    .unwrap();
+    assert!(cf.row(PlaneId::Y, 71).is_some());
+    assert!(cf.row(PlaneId::Y, 72).is_none());
 }
 
 #[test]

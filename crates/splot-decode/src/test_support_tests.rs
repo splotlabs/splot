@@ -91,23 +91,6 @@ pub(crate) fn packed<T: ReconSample>(plane: &Plane<T>) -> Vec<T> {
     rows.flat_map(|row| &row[..width]).copied().collect()
 }
 
-pub(crate) fn workspace_rows<T: ReconSample>(
-    workspace: &CurrentFrameWorkspace<T>,
-    plane: PlaneId,
-) -> Vec<T> {
-    let plane = workspace.plane(plane).unwrap();
-    let width = plane.storage_size().width();
-    let rows = plane.samples().chunks(plane.stride_samples());
-    rows.flat_map(|row| &row[..width]).copied().collect()
-}
-
-pub(crate) fn stripe_rows<T: ReconSample>(
-    plane: &crate::filters::source::StripePlane<T>,
-) -> Vec<T> {
-    let rows = plane.origin_y()..plane.end_y().unwrap();
-    rows.flat_map(|y| plane.row(y).unwrap()).copied().collect()
-}
-
 pub(crate) fn frontier_rows<T: ReconSample>(
     workspace: CurrentFrameWorkspace<T>,
 ) -> (Arc<FrameProgress<T>>, FrontierRows<T>) {

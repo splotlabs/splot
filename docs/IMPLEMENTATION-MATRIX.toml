@@ -12550,14 +12550,14 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::lr_source_window_reuses_storage_after_an_error",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_and_out_of_order_mt_stripes_match_across_tile_seams_depths_and_lossless",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::lr_block_destination_lands_in_its_rectangle",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::predeblocked_filter_tail_matches_the_combined_path",
 ]
 commands = [
     "cargo xtask check-feature-status",
     "cargo xtask check-decoder-support",
-    "cargo test -p splot-decode lr_source_window_reuses_storage_after_an_error --locked",
+    "cargo test -p splot-decode final_filters --locked",
 ]
 fixtures = [
     "local decoder mission fixture",
@@ -12704,13 +12704,13 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::wiener_ns_luma_worker_scratch_retention_is_bounded",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::bru_unset_mode_fails_closed_and_active_mask_gates_lr_blocks",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::lr_source_scratch_does_not_retain_oversized_buffers",
 ]
 commands = [
     "cargo xtask check-feature-status",
     "cargo xtask check-decoder-support",
-    "cargo test -p splot-decode wiener_ns_luma_worker_scratch_retention_is_bounded --locked",
+    "cargo test -p splot-decode final_filters --locked",
 ]
 fixtures = [
     "local decoder mission fixture",
@@ -17050,10 +17050,8 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::general_intra_cdef_tests::cdef_active_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/filters/cdef.rs::tests::small_ringing_step_is_deringed_within_bounds",
-    "crates/splot-decode/src/filters/cdef.rs::tests::flat_frame_is_unchanged",
-    "crates/splot-decode/src/filters/cdef.rs::tests::nonzero_uv_strengths_dering_chroma_only",
-    "crates/splot-decode/src/filters/cdef.rs::tests::uv_dir_selection_tracks_luma_direction_only_when_uv_pri_nonzero",
+    "crates/splot-decode/src/filters/cdef.rs::tests::stripe_identity_follows_strengths_and_skipped_blocks",
+    "crates/splot-decode/src/filters/cdef_tests.rs::cdef_strip_matches_scalar_oracle_across_formats_depths_tiles_and_masks",
 ]
 commands = [
     "cargo test -p splot-decode cdef --locked",
@@ -21518,11 +21516,10 @@ perf = "partial"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/cdef.rs::tests::stripe_frames_match_full_frame_across_restoration_boundaries",
-    "crates/splot-decode/src/filters/ccso.rs::tests::stripe_outputs_match_full_frame_across_restoration_boundaries",
-    "crates/splot-decode/src/filters/gdf.rs::tests::stripe_tasks_follow_restoration_boundaries_and_clip_to_tiles",
-    "crates/splot-decode/src/filters/gdf.rs::tests::stripe_source_matches_per_block_windows_at_halo_boundaries",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters.rs::tests::inactive_filter_planes_reuse_cdef_storage",
+    "crates/splot-decode/src/filters/cdef.rs::tests::stripe_identity_follows_strengths_and_skipped_blocks",
+    "crates/splot-decode/src/filters/ccso.rs::tests::ccso_tile_clamp_and_lossless_preservation",
+    "crates/splot-decode/src/filters/gdf.rs::tests::gdf_stripe_ranges_and_block_grid_runs",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters.rs::tests::inline_and_out_of_order_mt_stripes_match_across_tile_seams_depths_and_lossless",
     "crates/splot-decode/src/filters/deblock.rs::tests::contiguous_source_plane_parallel_pass_matches_serial_output",
     "crates/splot-decode/src/prediction/inter/block/tile_tests.rs::orderhint_wrap_fixture_decodes_identically_across_thread_counts",
     "crates/splot-decode/src/prediction/inter/block/tile/admission.rs::tests::every_frontier_link_is_handed_over_exactly_once_in_order",
@@ -21641,9 +21638,8 @@ perf = "not-applicable"
 tests = [
     "crates/splot-decode/src/filters/wienerns_lr/tx_records/gdf_tests.rs::multi_block_bru_leaf_gdf_and_ccso_reads_stay_entropy_synchronized",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records/gdf_tests.rs::gdf_state_inactive_unvisited_read_and_tile_merge",
-    "crates/splot-decode/src/filters/gdf.rs::tests::per_block_grid_selects_units_by_restoration_stripe_row",
-    "crates/splot-decode/src/filters/gdf.rs::tests::per_block_grid_rejects_invalid_shape_and_values",
-    "crates/splot-decode/src/filters/gdf.rs::tests::disabled_gdf_unit_copies_base_samples",
+    "crates/splot-decode/src/filters/gdf.rs::tests::gdf_stripe_ranges_and_block_grid_runs",
+    "crates/splot-decode/src/filters/gdf.rs::tests::gdf_ref_dst_idx_and_qp_mapping",
     "crates/splot-decode/src/output/report_tests.rs::per_block_gdf_fixture_matches_reference_output_hash",
     "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
@@ -21694,15 +21690,14 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/gdf.rs::tests::stripe_row_switches_before_the_next_sixty_four_pixel_band",
-    "crates/splot-decode/src/filters/gdf.rs::tests::tile_axis_bounds_select_the_containing_tile",
+    "crates/splot-decode/src/filters/gdf.rs::tests::gdf_stripe_ranges_and_block_grid_runs",
     "crates/splot-decode/src/output/report_tests.rs::multi_tile_gdf_fixture_matches_reference_output_hash",
     "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
     "cargo test -p splot-decode multi_tile_gdf --locked",
-    "cargo test -p splot-decode filters::gdf --locked",
+    "cargo test -p splot-decode output::hash::tests --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
     "cargo xtask check-reference-evidence",

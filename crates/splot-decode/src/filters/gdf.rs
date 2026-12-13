@@ -11,7 +11,6 @@ use splot_recon::{
 };
 
 use crate::Result;
-use crate::filters::source::{FramePlane, StripePlane};
 use crate::support::reusable_scratch::with_reusable_scratch;
 
 const MI_SIZE: usize = 4;
@@ -235,58 +234,37 @@ pub(crate) fn is_active(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn apply_stripe<T: ReconSample>(
+pub(crate) fn apply_stripe_in_place<'a, T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     core: &FrameHeaderCore,
-    deblocked_luma: FramePlane<'_, T>,
-    separate_cdef_luma: Option<&StripePlane<T>>,
-    cdef_overlap: &[StripePlane<T>],
-    post_lr_luma: &mut StripePlane<T>,
-    block_grid: Option<&GdfBlockGrid>,
-    lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
+    (width, frame_height, y, height, stride): (usize, usize, usize, usize, usize),
+    separate_cdef: Option<(&'a [T], usize)>,
+    output: &mut [T],
+    (block_grid, lossless_grid): (
+        Option<&GdfBlockGrid>,
+        Option<&crate::filters::lossless::LosslessBlockGrid>,
+    ),
     bit_depth: BitDepth,
     disable_loopfilters_across_tiles: bool,
     reference: Option<GdfReferenceContext>,
     bru_modes: Option<&crate::filters::bru::BruModeMap>,
+    external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>,
 ) -> Result<()> {
     let Some(config) = gdf_config(core, block_grid, bit_depth, reference)? else {
         return Ok(());
     };
-    let (width, stride, frame_height, y) = (
-        post_lr_luma.width(),
-        post_lr_luma.stride(),
-        post_lr_luma.frame_height(),
-        post_lr_luma.origin_y(),
-    );
-    let end_y = post_lr_luma.end_y().ok_or_else(gdf_state_error)?;
-    let height = end_y.checked_sub(y).ok_or_else(gdf_state_error)?;
-    if deblocked_luma.width() != width
-        || deblocked_luma.frame_height() != frame_height
-        || separate_cdef_luma.is_some_and(|cdef_luma| {
-            cdef_luma.width() != width
-                || cdef_luma.frame_height() != frame_height
-                || cdef_luma.origin_y() != y
-                || cdef_luma.end_y() != Some(end_y)
-        })
-    {
-        return Err(gdf_state_error());
-    }
-    let sep = separate_cdef_luma.map(|plane| (plane.samples(), plane.stride()));
     apply_stripe_rows(
         backend,
         config,
         core,
         (width, frame_height, y, height, stride),
-        sep,
-        post_lr_luma.samples_mut(),
+        separate_cdef,
+        output,
         (block_grid, lossless_grid),
         bit_depth,
         disable_loopfilters_across_tiles,
         bru_modes,
-        |src, row_y| match src {
-            LoopRestorationSource::CurrFrame => deblocked_luma.row(row_y),
-            LoopRestorationSource::CdefFrame => cdef_overlap.iter().find_map(|p| p.row(row_y)),
-        },
+        external_row,
     )
 }
 

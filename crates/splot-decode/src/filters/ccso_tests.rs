@@ -93,8 +93,23 @@ fn ccso_tile_clamp_and_lossless_preservation() {
     )
     .unwrap();
     let luma: Vec<u8> = (0..16 * 16).map(|i| ((i * 19 + 7) % 256) as u8).collect();
-    let mut dst = StripePlane::from_samples(16, 16, 0, luma.clone()).unwrap();
-    let fp = FramePlane::window(&luma, 16, 16, 0, 16).unwrap();
+    let mut dst_buf = luma.clone();
+    let mut dst = PlaneStripMut {
+        samples: &mut dst_buf,
+        width: 16,
+        stride: 16,
+        frame_height: 16,
+        origin_y: 0,
+        rows: 16,
+    };
+    let fp = PlaneStrip {
+        samples: &luma,
+        width: 16,
+        stride: 16,
+        frame_height: 16,
+        origin_y: 0,
+        rows: 16,
+    };
     let lossless = crate::filters::lossless::LosslessBlockGrid::from_deblock_blocks(
         4,
         4,
@@ -113,8 +128,9 @@ fn ccso_tile_clamp_and_lossless_preservation() {
         &[],
     )
     .unwrap();
+    let mut saved = Vec::new();
     crate::test_support::with_auto_backend!(backend => {
-        ccso_apply(
+        ccso_apply_plane(
             backend,
             &mut dst,
             fp,
@@ -124,10 +140,11 @@ fn ccso_tile_clamp_and_lossless_preservation() {
             Some(&lossless),
             Some((&starts, &starts)),
             None,
+            &mut saved,
         )
         .unwrap();
     });
     for y in 0..4 {
-        assert_eq!(&dst.row(y).unwrap()[..4], &luma[y * 16..y * 16 + 4]);
+        assert_eq!(&dst_buf[y * 16..y * 16 + 4], &luma[y * 16..y * 16 + 4]);
     }
 }

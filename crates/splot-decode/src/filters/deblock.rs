@@ -1503,18 +1503,6 @@ fn plane_index_to_id(plane: usize) -> PlaneId {
     }
 }
 
-impl From<crate::filters::source::StripeCopyError> for DeblockError {
-    fn from(error: crate::filters::source::StripeCopyError) -> Self {
-        match error {
-            crate::filters::source::StripeCopyError::Allocation(plane) => Self::Allocation {
-                plane,
-                context: "deblocked stripe window",
-            },
-            crate::filters::source::StripeCopyError::Geometry => Self::Workspace,
-        }
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DeblockError {
     #[error("deblocking MI ({row}, {col}) is not covered by any decoded block")]
