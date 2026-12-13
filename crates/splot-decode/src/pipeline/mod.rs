@@ -625,15 +625,13 @@ fn push_split_inter<T: SplitSample>(
         writers
     };
     let publications = writers.handles();
-    split.push(
-        rows,
-        slot_index,
+    split.push(rows, slot_index, reference, |reference| {
         frame_tasks::SplitFrameInputs {
             records,
             candidate: candidate.clone(),
             core: Arc::clone(&core),
             sequence: shared,
-            reference: Box::new(reference),
+            reference,
             bit_depth: T::BIT_DEPTH,
             geometry,
             motion: motion.clone(),
@@ -644,8 +642,8 @@ fn push_split_inter<T: SplitSample>(
             entropy,
             motion_deps,
             finish,
-        },
-    )?;
+        }
+    })?;
     Ok((slot, core, publications, motion))
 }
 

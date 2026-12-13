@@ -350,7 +350,7 @@ pub struct InterFrameStart<'payload, T: ReconSample> {
     pub(crate) core: Arc<FrameHeaderCore>,
     pub(crate) sequence: Arc<SequenceHeader>,
     pub(crate) options: &'payload DecodeOptions,
-    pub(crate) reference: Box<InterReferenceState<T>>,
+    pub(crate) reference: Arc<InterReferenceState<T>>,
     pub(crate) bit_depth: BitDepth,
     pub(crate) geometry: FrameDecodeGeometry,
     pub(crate) motion: MotionFieldHandle,
@@ -454,10 +454,9 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
             records.bru_modes.clone_from(&params.bru_modes);
             block::publish_tile_geometry(&work_units, &params, &parse_progress)?;
             let parser = InterFrameParser::new(parse_setup, work_units.len());
-            let identities = reusable.install_identities(core, *reference)?;
-            Ok((identities, parser, params, prelude, motion_field))
+            Ok((parser, params, prelude, motion_field))
         })();
-        let ((core, reference), parser, params, prelude, motion_field) = match prepared {
+        let (parser, params, prelude, motion_field) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 if let Some(band) = workspace {
@@ -504,9 +503,9 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
             work_units,
             records,
             core,
-            sequence: Arc::clone(&sequence),
+            sequence,
             previous_segment_ids,
-            parse_progress: Arc::clone(&parse_progress),
+            parse_progress,
             parser,
             quantizer,
             products,

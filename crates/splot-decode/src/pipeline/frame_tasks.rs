@@ -256,7 +256,7 @@ pub(crate) struct SplitFrameInputs<T: SplitSample> {
     pub(crate) candidate: DecodePlannedObu,
     pub(crate) core: Arc<FrameHeaderCore>,
     pub(crate) sequence: Arc<SequenceHeader>,
-    pub(crate) reference: Box<inter::InterReferenceState<T>>,
+    pub(crate) reference: Arc<inter::InterReferenceState<T>>,
     pub(crate) bit_depth: BitDepth,
     pub(crate) geometry: inter::FrameDecodeGeometry,
     pub(crate) motion: inter::MotionFieldHandle,
@@ -1098,15 +1098,16 @@ impl<T: SplitSample> SplitFrames<T> {
         &mut self,
         rows: &DecoderRowScheduler,
         index: usize,
-        inputs: SplitFrameInputs<T>,
+        reference: inter::InterReferenceState<T>,
+        inputs: impl FnOnce(Arc<inter::InterReferenceState<T>>) -> SplitFrameInputs<T>,
     ) -> Result<()> {
         let slot = self
             .slots
             .get_mut(index)
             .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        Arc::get_mut(slot)
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?
-            .arm(inputs);
+        let frame = Arc::get_mut(slot).ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
+        let reference = frame.workspace.get_mut().install_reference(reference)?;
+        frame.arm(inputs(reference));
         rows.push(T::split_work(Arc::clone(slot)));
         Ok(())
     }
@@ -1933,25 +1934,10 @@ fn run_filter_stripe<T: SplitSample>(
 mod tests {
     use super::*;
     use crate::test_support::decoded_frame;
-    use splot_core::bitio::BitReader;
-    use splot_core::headers::frame::{FrameHeaderParseInput, parse_frame_header_core};
-    use splot_core::types::ObuType;
     use splot_recon::{ReferenceSlot, SharedFrame};
 
     #[test]
     fn release_idle_frees_the_references_a_finished_split_frame_pins() {
-        let data = [0xA0];
-        let input = FrameHeaderParseInput {
-            obu_type: ObuType::ClosedLoopKey,
-            obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
-            obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
-            first_picture_in_tu: true,
-            active_sequence: None,
-            mfh_record: None,
-            reference_state: None,
-        };
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let core = parse_frame_header_core(&mut reader, &input).expect("key core");
         let pinned = RefFrameSlot::<u8>::completed(SharedFrame::new(decoded_frame(8, 8)));
         let mut state = inter::InterReferenceState::<u8>::empty().expect("reference state");
         let slot = ReferenceSlot::new(0).expect("slot");
@@ -1969,8 +1955,8 @@ mod tests {
         );
         let workspace = frame.workspace.get_mut();
         let _ = workspace
-            .install_identities(Arc::new(core), state)
-            .expect("identities");
+            .install_reference(state)
+            .expect("install reference");
         split.slots.push(Arc::new(frame));
         assert!(!pinned.is_sole_handle());
 

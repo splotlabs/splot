@@ -325,34 +325,26 @@ impl<T: ReconSample> ScheduledTileWorkspace<T> {
         self.initial_cdfs
             .as_mut()
             .is_none_or(|cdfs| Arc::get_mut(cdfs).is_some())
-            && self.identities_reusable()
+            && self
+                .reference
+                .as_mut()
+                .is_none_or(|reference| Arc::get_mut(reference).is_some())
     }
 
-    pub(crate) fn identities_reusable(&mut self) -> bool {
-        self.reference
-            .as_mut()
-            .is_none_or(|reference| Arc::get_mut(reference).is_some())
-    }
-
-    pub(crate) fn install_identities(
+    pub(crate) fn install_reference(
         &mut self,
-        core: Arc<FrameHeaderCore>,
-        reference: InterReferenceState<T>,
-    ) -> Result<(Arc<FrameHeaderCore>, Arc<InterReferenceState<T>>)> {
-        if !self.identities_reusable() {
-            return Err(invalid_inter_tile_scheduling_state());
-        }
-        if let Some(output) = self.reference.as_mut() {
-            *Arc::get_mut(output).ok_or_else(invalid_inter_tile_scheduling_state)? = reference;
-        } else {
-            self.reference = Some(Arc::new(reference));
-        }
-        let reference = self
-            .reference
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or_else(invalid_inter_tile_scheduling_state)?;
-        Ok((core, reference))
+        mut reference: InterReferenceState<T>,
+    ) -> Result<Arc<InterReferenceState<T>>> {
+        // Only header parsing needs saved global motion. The worker has the resolved parameters.
+        reference.header_state.saved_gm = None;
+        let slot = match &mut self.reference {
+            Some(output) => {
+                *Arc::get_mut(output).ok_or_else(invalid_inter_tile_scheduling_state)? = reference;
+                output
+            }
+            None => self.reference.insert(Arc::new(reference)),
+        };
+        Ok(Arc::clone(slot))
     }
 
     pub(crate) fn retire_reference_handles(&mut self) -> bool {
