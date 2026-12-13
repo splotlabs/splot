@@ -60,7 +60,6 @@ mod frame;
 #[cfg(target_arch = "x86_64")]
 mod gather;
 mod geometry;
-mod hash_input;
 mod intra;
 mod intra_basic;
 mod intra_dc_math;
@@ -87,6 +86,7 @@ mod pc_wiener;
 mod plane;
 mod plane_buf;
 mod plane_pool;
+mod sample_bytes;
 #[cfg(test)]
 #[path = "inverse_transform_reference_tests.rs"]
 mod transform_reference;
@@ -158,10 +158,6 @@ pub use frame::{
     SharedFrame, SharedFrameShell,
 };
 pub use geometry::{OutputIndex, PlaneRect, PlaneSize};
-pub use hash_input::{
-    DecodedFrameHash, DecodedFrameHashInput, for_each_sample_byte_chunk, visible_byte_len,
-    write_visible_plane,
-};
 pub use intra::{
     IntraDcEdges, IntraRectBlockSize, average_intra_predictions_with, predict_intra_dc_rect_into,
     predict_intra_dc_rect_value, predict_intra_palette_into_with,
@@ -224,6 +220,7 @@ pub use reconstruct_block::{
 pub use reference::{
     ReferenceFrameEntries, ReferenceFrameEntry, ReferenceFrameStore, ReferenceSlot,
 };
+pub use sample_bytes::{for_each_sample_byte_chunk, visible_byte_len, write_visible_plane};
 pub use secondary_transform::{
     SecondaryInverseTransform, SecondaryQuant, SecondaryTransformLayout,
     secondary_inverse_transform_scan_with, secondary_inverse_transform_with,

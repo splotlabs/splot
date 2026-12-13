@@ -416,19 +416,24 @@ fn shared_numeric_hls_ids_isolate_sequence_mfh_and_film_grain() {
 #[test]
 fn streaming_chunks_thread_counts_and_flush_recovery() {
     let expected_report = context(1, 2)
-        .decode_hash_report_bytes(XLAYER3_7_ISOLATION, DecodeOptions::DEFAULT)
+        .decode_frame_report_bytes(
+            XLAYER3_7_ISOLATION,
+            DecodeOptions::DEFAULT,
+            common::picture_digest,
+        )
         .unwrap();
     for threads in [1usize, 3, 12] {
         for chunk_size in [1usize, 7] {
             let report = context(threads, 2)
-                .decode_hash_report_reader(
+                .decode_frame_report_reader(
                     ChunkedReader::new(XLAYER3_7_ISOLATION, &[chunk_size]),
                     DecodeOptions::DEFAULT,
+                    common::picture_digest,
                 )
                 .unwrap();
             assert_eq!(report.frames.len(), expected_report.frames.len());
             for (got, exp) in report.frames.iter().zip(&expected_report.frames) {
-                assert_eq!(got.hashes[0].digest_hex, exp.hashes[0].digest_hex);
+                assert_eq!(got.value, exp.value);
             }
             for (xlayer, sha) in [(3u8, SHA_ISO_X3), (7u8, SHA_ISO_X7)] {
                 let mut raw = Vec::new();
@@ -504,7 +509,7 @@ fn skipped_leading_layer_rejects_a_frame_prefix_after_the_last_frame() {
         );
         assert!(
             matches!(
-                context(1, 1).decode_hash_report_bytes(&bytes, options),
+                context(1, 1).decode_frame_report_bytes(&bytes, options, common::picture_digest),
                 Err(DecodeError::UnsupportedFeature { unsupported })
                     if unsupported.reason() == "unexpected_leading_obu_after_key"
                         && unsupported.byte_offset() == Some(offset)
@@ -643,7 +648,11 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
         write_obu(&mut missing_lcr, env.header, env.payload);
     }
     assert!(matches!(
-        context(1, 2).decode_hash_report_bytes(&missing_lcr.into_bytes(), DecodeOptions::DEFAULT),
+        context(1, 2).decode_frame_report_bytes(
+            &missing_lcr.into_bytes(),
+            DecodeOptions::DEFAULT,
+            common::picture_digest
+        ),
         Err(DecodeError::MalformedSource { .. })
     ));
     let partial_lcr = write_global_lcr_annexb(1, 1 << 3, true);
@@ -656,8 +665,11 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
         }
     }
     assert!(matches!(
-        context(1, 2)
-            .decode_hash_report_bytes(&mismatched_lcr.into_bytes(), DecodeOptions::DEFAULT),
+        context(1, 2).decode_frame_report_bytes(
+            &mismatched_lcr.into_bytes(),
+            DecodeOptions::DEFAULT,
+            common::picture_digest
+        ),
         Err(DecodeError::MalformedSource { .. })
     ));
     let mut global_seq = BitWriter::new();
@@ -711,7 +723,11 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
     assert_eq!(sha256_hex(&isolated_x3), SHA_ISO_X3);
     assert!(
         context(1, 2)
-            .decode_hash_report_bytes(&corrupted_x7_bytes, DecodeOptions::DEFAULT)
+            .decode_frame_report_bytes(
+                &corrupted_x7_bytes,
+                DecodeOptions::DEFAULT,
+                common::picture_digest
+            )
             .is_err()
     );
     let budget_frames =
@@ -728,8 +744,11 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
             .is_ok()
     );
     assert!(matches!(
-        context(1, 2)
-            .decode_hash_report_bytes(XLAYER3_7_ISOLATION, DecodeOptions::new(budget_frames),),
+        context(1, 2).decode_frame_report_bytes(
+            XLAYER3_7_ISOLATION,
+            DecodeOptions::new(budget_frames),
+            common::picture_digest
+        ),
         Err(DecodeError::Limit { .. })
     ));
     let tight_ref_budget =
@@ -746,8 +765,11 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
             .is_ok()
     );
     assert!(matches!(
-        context(1, 1)
-            .decode_hash_report_bytes(XLAYER3_7_10BIT, DecodeOptions::new(tight_ref_budget),),
+        context(1, 1).decode_frame_report_bytes(
+            XLAYER3_7_10BIT,
+            DecodeOptions::new(tight_ref_budget),
+            common::picture_digest
+        ),
         Err(DecodeError::Limit { .. })
     ));
 }
@@ -794,7 +816,11 @@ fn global_lcr_ids_must_agree_after_all_xlayer_activations() {
                 }
             }
         }
-        let batch = context(3, 2).decode_hash_report_bytes(&bytes, DecodeOptions::default());
+        let batch = context(3, 2).decode_frame_report_bytes(
+            &bytes,
+            DecodeOptions::default(),
+            common::picture_digest,
+        );
         let streaming = stream_decode_with_settings(&bytes, &DecoderSettings::default());
         if split_references {
             for error in [batch.unwrap_err(), streaming.unwrap_err()] {
@@ -831,7 +857,7 @@ fn global_lcr_ids_must_include_the_parent_of_each_local_lcr() {
     }
     let bytes = bytes.into_bytes();
     let error = context(1, 2)
-        .decode_hash_report_bytes(&bytes, DecodeOptions::default())
+        .decode_frame_report_bytes(&bytes, DecodeOptions::default(), common::picture_digest)
         .unwrap_err();
     assert!(
         matches!(
@@ -853,9 +879,10 @@ fn filtered_local_lcr_peers_keep_the_common_parent_without_direct_activation() {
         (ExtendedLayerSelection::OutputMask((1 << 7) | (1 << 9)), 8),
     ] {
         let batch = context(3, 2)
-            .decode_hash_report_bytes(
+            .decode_frame_report_bytes(
                 bytes,
                 DecodeOptions::default().with_extended_layer_selection(selection),
+                common::picture_digest,
             )
             .unwrap();
         let streaming = stream_decode_with_settings(

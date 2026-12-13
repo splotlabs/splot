@@ -19,15 +19,14 @@ use splot_core::hls_state::ops::{MAX_OP_INDEX, MAX_OPS_ID};
 use splot_core::span::ByteOffset;
 use splot_core::stream_reader::DEFAULT_MAX_UNIT_BYTES;
 use splot_decode::{
-    DecodeContext, DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeError, DecodeHashEntry,
-    DecodeHashFrame, DecodeHashReport, DecodeOptions, DecodeOutputError, DecodeOutputOperation,
-    DecodeRuntimeConfig, EmbeddedLayerId, EmbeddedLayerSelection, ExtendedLayerId,
-    ExtendedLayerSelection, ExternalAtlases, OperatingPointSelection, TemporalLayerId,
-    TemporalLayerSelection, Y4mFrameRate,
+    DecodeContext, DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeError, DecodeOptions,
+    DecodeOutputError, DecodeOutputOperation, DecodeRuntimeConfig, EmbeddedLayerId,
+    EmbeddedLayerSelection, ExtendedLayerId, ExtendedLayerSelection, ExternalAtlases,
+    OperatingPointSelection, TemporalLayerId, TemporalLayerSelection, Y4mFrameRate,
 };
 use splot_parallel::{FrameDelay, ThreadCount};
 
-use super::atlas::PictureAtlasView;
+mod hash;
 
 static OUTPUT_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -426,147 +425,6 @@ impl Serialize for DecodeDiagnosticJson<'_> {
     }
 }
 
-#[derive(Serialize)]
-struct DecodeHashReportJson<'a> {
-    contract_id: &'a str,
-    contract_version: u32,
-    selected_output_variants: Vec<&'static str>,
-    selected_thread_policy: &'a str,
-    #[serde(serialize_with = "serialize_frames")]
-    frames: &'a [DecodeHashFrame],
-}
-
-impl<'a> DecodeHashReportJson<'a> {
-    fn new(report: &'a DecodeHashReport) -> Self {
-        Self {
-            contract_id: report.contract_id,
-            contract_version: report.contract_version,
-            selected_output_variants: report
-                .selected_output_variants
-                .iter()
-                .map(|variant| variant.as_str())
-                .collect(),
-            selected_thread_policy: &report.selected_thread_policy,
-            frames: &report.frames,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct DecodeHashFrameJson<'a> {
-    output_index: u64,
-    visible_luma_left: u32,
-    visible_luma_top: u32,
-    visible_luma_width: u32,
-    visible_luma_height: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chroma_left: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chroma_top: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chroma_width: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chroma_height: Option<u32>,
-    bit_depth: u8,
-    pixel_format: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    atlas: Option<PictureAtlasView<'a>>,
-    #[serde(serialize_with = "serialize_hashes")]
-    hashes: &'a [DecodeHashEntry],
-}
-
-fn serialize_frames<S: Serializer>(
-    frames: &[DecodeHashFrame],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(frames.iter().map(|frame| DecodeHashFrameJson {
-        output_index: frame.output_index,
-        visible_luma_left: frame.visible_luma_left,
-        visible_luma_top: frame.visible_luma_top,
-        visible_luma_width: frame.visible_luma_width,
-        visible_luma_height: frame.visible_luma_height,
-        chroma_left: frame.chroma_left,
-        chroma_top: frame.chroma_top,
-        chroma_width: frame.chroma_width,
-        chroma_height: frame.chroma_height,
-        bit_depth: frame.bit_depth,
-        pixel_format: frame.pixel_format.as_str(),
-        atlas: PictureAtlasView::of(frame),
-        hashes: &frame.hashes,
-    }))
-}
-
-#[derive(Serialize)]
-struct DecodeHashEntryJson<'a> {
-    variant: &'static str,
-    algorithm_id: &'static str,
-    byte_stream_id: &'static str,
-    digest_hex: &'a str,
-}
-
-fn serialize_hashes<S: Serializer>(
-    hashes: &[DecodeHashEntry],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(hashes.iter().map(|entry| DecodeHashEntryJson {
-        variant: entry.variant.as_str(),
-        algorithm_id: entry.algorithm_id,
-        byte_stream_id: entry.byte_stream_id,
-        digest_hex: &entry.digest_hex,
-    }))
-}
-
-fn render_hash_report(report: &DecodeHashReport, json: bool) -> Result<()> {
-    let mut out = BufWriter::new(io::stdout().lock());
-    if json {
-        serde_json::to_writer_pretty(&mut out, &DecodeHashReportJson::new(report))
-            .context("failed to serialize decode hash report")?;
-        writeln!(out)?;
-        out.flush()?;
-        return Ok(());
-    }
-    writeln!(out, "contract_id: {}", report.contract_id)?;
-    writeln!(out, "contract_version: {}", report.contract_version)?;
-    writeln!(
-        out,
-        "selected_thread_policy: {}",
-        report.selected_thread_policy
-    )?;
-    for variant in &report.selected_output_variants {
-        writeln!(out, "selected_output_variant: {}", variant.as_str())?;
-    }
-    for frame in &report.frames {
-        writeln!(out, "frame.output_index: {}", frame.output_index)?;
-        writeln!(
-            out,
-            "frame.visible_luma: {},{},{}x{}",
-            frame.visible_luma_left,
-            frame.visible_luma_top,
-            frame.visible_luma_width,
-            frame.visible_luma_height
-        )?;
-        writeln!(out, "frame.pixel_format: {}", frame.pixel_format.as_str())?;
-        writeln!(out, "frame.bit_depth: {}", frame.bit_depth)?;
-        if let Some(atlas) = PictureAtlasView::of(frame) {
-            write!(out, "frame.atlas: ")?;
-            serde_json::to_writer(&mut out, &atlas)?;
-            writeln!(out)?;
-        }
-        for hash in &frame.hashes {
-            writeln!(
-                out,
-                "frame.hash: {} {} {} {}",
-                hash.variant.as_str(),
-                hash.algorithm_id,
-                hash.byte_stream_id,
-                hash.digest_hex
-            )?;
-        }
-    }
-    out.flush()?;
-    Ok(())
-}
-
 /// Runs `splot decode` through the byte-stream decode handoff.
 ///
 /// Null, hash, raw, and Y4M modes decode streams the runtime supports; unsupported streams surface structured diagnostics instead of output.
@@ -612,13 +470,15 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     let output = args.output.as_deref();
     let result = match (output_format, output) {
         (DecodeOutputFormat::Null, _) => context.decode_discard_reader(input, options),
-        (DecodeOutputFormat::Hash, _) => match context.decode_hash_report_reader(input, options) {
-            Ok(report) => {
-                render_hash_report(&report, args.json)?;
-                return Ok(ExitCode::SUCCESS);
+        (DecodeOutputFormat::Hash, _) => {
+            match context.decode_frame_report_reader(input, options, hash::digest) {
+                Ok(report) => {
+                    hash::render(&report, args.json)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
-        },
+        }
         (DecodeOutputFormat::Raw, Some(path)) if cfg!(unix) && path == Path::new("/dev/null") => {
             context.decode_discard_reader(input, options)
         }

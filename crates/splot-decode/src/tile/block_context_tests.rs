@@ -151,8 +151,6 @@ fn large_chroma_smooth_repeats_top_edge_instead_of_decoded_above_right() {
 
 #[test]
 fn large_chroma_smooth_corner_cap_fixture_decodes_to_oracle() {
-    use splot_recon::DecodedFrameHashInput;
-
     let options = crate::DecodeOptions::default();
     let ready = crate::pipeline::decode_frame_from_plan(CHROMA_CORNER_CAP_FIXTURE, &options)
         .expect("decode fixture");
@@ -165,7 +163,7 @@ fn large_chroma_smooth_corner_cap_fixture_decodes_to_oracle() {
     };
 
     assert_eq!(
-        DecodedFrameHashInput::new(&frame).compute_hash().to_hex(),
+        crate::test_support::frame_digest(&frame),
         "9d1331b7f113bcd0de59adfd04681009dd8a8c03b18d7ddbd651058fb406435c",
     );
 }

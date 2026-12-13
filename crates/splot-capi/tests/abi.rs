@@ -1492,12 +1492,20 @@ fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
         }
         assert_eq!(c_frames, rust_streaming_outputs(&stream_units, selection));
         let report = context
-            .decode_hash_report_bytes(
+            .decode_frame_report_bytes(
                 MSDO_OPS,
                 DecodeOptions::default().with_operating_point_selection(selection),
+                |_| (),
             )
             .unwrap();
-        assert_eq!(report.frames.len(), seen_xlayers.len());
+        assert_eq!(
+            report
+                .frames
+                .iter()
+                .map(|frame| frame.extended_layer_id.get())
+                .collect::<Vec<_>>(),
+            seen_xlayers
+        );
         for (layer, bytes, width) in [(3, x3_bytes, 64), (7, x7_bytes, 80)] {
             let count = seen_xlayers
                 .iter()

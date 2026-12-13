@@ -179,9 +179,10 @@ that caused display, and the sequence header in effect when the frame was
 coded. Each location contains the `DataProps::user_data` token and the byte
 offset of the OBU header within its submitted temporal unit.
 
-`Picture::decoded_frame()` borrows the current samples and their geometry.
-Use the existing `splot_recon` raw, Y4M, and hash routines on this frame.
-For the codec hash contract, open the decoder with `skip_film_grain`.
+`Picture::decoded_frame()` borrows the samples and geometry. To match the CLI hash,
+enable `skip_film_grain` and feed the chunks from `PictureFrame::for_each_visible_byte_chunk`
+to SHA-256 in order. For batch decoding, `DecodeContext::decode_frame_report_bytes` and
+`decode_frame_report_reader` skip film grain and store each callback result in `frame.value`.
 
 **C.** The decoder exposes a C API with zero-copy visible plane views
 (`splot_open`, `splot_send_data`, `splot_get_picture`,

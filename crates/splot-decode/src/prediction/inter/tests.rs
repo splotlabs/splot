@@ -13,8 +13,8 @@ use splot_core::stream::{
     ParsedBitstream, ParsedIvfBitstream, ParsedIvfFrame, parse_bitstream_partial,
 };
 use splot_recon::{
-    BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrameHashInput, PixelFormat,
-    PlaneId, PlaneRect, PlaneSize, ReconError, ReferenceSlot, SharedFrame,
+    BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, PixelFormat, PlaneId, PlaneRect,
+    PlaneSize, ReconError, ReferenceSlot, SharedFrame,
 };
 
 use super::block::{
@@ -215,7 +215,7 @@ pub(super) fn frame_hashes(frames: &[PipelineDecodedFrame]) -> Vec<String> {
             let PipelineDecodedFrame::Eight(frame) = output else {
                 panic!("frame decoded as 10-bit");
             };
-            DecodedFrameHashInput::new(frame).compute_hash().to_hex()
+            crate::test_support::frame_digest(frame)
         })
         .collect()
 }
@@ -744,7 +744,7 @@ fn ten_bit_frame_hashes(frames: &[PipelineDecodedFrame]) -> Vec<String> {
             let PipelineDecodedFrame::Ten(frame) = output else {
                 panic!("frame decoded as 8-bit");
             };
-            DecodedFrameHashInput::new(frame).compute_hash().to_hex()
+            crate::test_support::frame_digest(frame)
         })
         .collect()
 }
