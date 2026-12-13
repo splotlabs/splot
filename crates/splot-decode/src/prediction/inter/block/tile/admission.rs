@@ -387,6 +387,7 @@ impl<T: ReconSample> TileRecon<T> {
                     )?;
                     commit.block_decoded_tile = Some(ready.row.tile);
                 }
+                let motion_owed = ready.surface.is_none();
                 if let Some(surface) = ready.surface.take() {
                     if ready.surface_written {
                         let workspace = commit
@@ -399,14 +400,12 @@ impl<T: ReconSample> TileRecon<T> {
                 }
                 let shared = context.recon(tile.tile_offset, &self.temporal);
                 let row = &mut ready.row;
-                if row.ordinal != commit.next {
-                    return Err(invalid_inter_tile_scheduling_state());
-                }
                 pixel_commit::replay_recon_row::<T, false>(
                     backend,
                     row,
                     &mut commit.next,
                     &mut commit.decoded_any,
+                    motion_owed,
                     scratch,
                     commit.workspace.as_mut(),
                     &mut commit.block_decoded,
@@ -1771,6 +1770,7 @@ mod tests {
             &mut empty,
             &mut expected_ordinal,
             &mut decoded_any,
+            true,
             &mut scratch,
             None,
             &mut block_decoded,
@@ -1794,6 +1794,7 @@ mod tests {
             &mut nonempty,
             &mut expected_ordinal,
             &mut decoded_any,
+            true,
             &mut scratch,
             None,
             &mut block_decoded,
