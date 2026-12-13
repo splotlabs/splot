@@ -761,6 +761,7 @@ fn commit_coded_frame(
     xlayers: &mut XLayerTable,
     emission_queue: &mut EmissionQueue<'_>,
     session: &DecodeSession,
+    newly: &mut Vec<usize>,
 ) -> Result<()> {
     let next_retained =
         ensure_retained_frame_byte_limits(options.limits(), frames.retained_bytes, &frame)?;
@@ -800,55 +801,35 @@ fn commit_coded_frame(
             ordering,
             implicit,
             refresh_key_or_init,
+            newly,
         );
         (ordering, tu_limit)
     };
-    let (newly_refresh, total_emitted) = xlayers.newly_and_total(xlayer);
-    charge_emitted_outputs(
-        options,
-        frames,
-        total_emitted,
-        emission_queue,
-        newly_refresh,
-    )?;
-    let trigger_immediate = {
-        let layer = xlayers.active_mut(xlayer, candidate.offset())?;
-        if capture_input_before_update && let Some(observe) = &session.observer {
-            observe.capture_input(&layer.reference, frames);
-        }
-        layer.reference.update(frame_index, &update, key_or_switch);
-        layer
-            .reference
-            .note_frame(candidate.obu_type(), first_picture_in_tu, &update);
-        if let Some(observe) = &session.observer {
-            observe.publish_update(frames, frame_index, &layer.reference, core, &update);
-        }
-        layer
-            .in_band_long_term_prelude
-            .note_frame(core, frame_index);
-        layer.scheduler.note_frame(
-            candidate.obu_type(),
-            first_picture_in_tu,
-            tu_limit,
-            immediate,
-            implicit,
-        );
-        if immediate && !layer.scheduler.already_emitted(frame_index) {
-            layer.scheduler.on_immediate(frame_index, ordering);
-            true
-        } else {
-            false
-        }
-    };
-    if trigger_immediate {
-        let (newly_immediate, total_emitted) = xlayers.newly_and_total(xlayer);
-        charge_emitted_outputs(
-            options,
-            frames,
-            total_emitted,
-            emission_queue,
-            newly_immediate,
-        )?;
+    emission_queue.charge_batch(options, frames, xlayers, newly)?;
+    let layer = xlayers.active_mut(xlayer, candidate.offset())?;
+    if capture_input_before_update && let Some(observe) = &session.observer {
+        observe.capture_input(&layer.reference, frames);
+    }
+    layer.reference.update(frame_index, &update, key_or_switch);
+    layer
+        .reference
+        .note_frame(candidate.obu_type(), first_picture_in_tu, &update);
+    if let Some(observe) = &session.observer {
+        observe.publish_update(frames, frame_index, &layer.reference, core, &update);
+    }
+    layer
+        .in_band_long_term_prelude
+        .note_frame(core, frame_index);
+    layer.scheduler.note_frame(
+        candidate.obu_type(),
+        first_picture_in_tu,
+        tu_limit,
+        immediate,
+        implicit,
+    );
+    if immediate && !layer.scheduler.already_emitted(frame_index) {
+        layer.scheduler.on_immediate(frame_index, ordering, newly);
+        emission_queue.charge_batch(options, frames, xlayers, newly)?;
     }
     #[cfg(feature = "block-evidence")]
     if let Some(evidence) = &session.block_evidence
@@ -1083,22 +1064,16 @@ fn decode_frames_in_order(
         ring,
         pools,
         frames,
+        newly,
         ..
     } = retained;
     if !output_frame_limit_reached(options, xlayers.total_emitted_count()) {
         xlayers.check_global_lcr_group()?;
         for layer_pos in 0..xlayers.len() {
-            if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
+            xlayers.flush_layer(layer_pos, newly);
+            if emission_queue.charge_batch(options, frames, xlayers, newly)? {
                 break;
             }
-            let flushed = xlayers.flush_layer(layer_pos);
-            charge_emitted_outputs(
-                options,
-                frames,
-                xlayers.total_emitted_count(),
-                emission_queue,
-                &flushed,
-            )?;
         }
     }
     emission_queue.flush(frames)?;
@@ -1131,6 +1106,7 @@ fn decode_unit<'a>(
         ring,
         pools,
         frames,
+        newly,
         ..
     } = retained;
     let backend = session.backend().backend();
@@ -1254,7 +1230,9 @@ fn decode_unit<'a>(
                     &mut layer.film_grain_slots,
                 )?;
                 let first_picture_in_tu = layer.begin_coded_picture();
-                let flushed = layer.scheduler.prepare_for_frame(kind, first_picture_in_tu);
+                layer
+                    .scheduler
+                    .prepare_for_frame(kind, first_picture_in_tu, newly);
                 layer.reference.prepare_for_frame(kind, first_picture_in_tu);
                 let sef_order_hint_bits = layer
                     .sequence
@@ -1325,7 +1303,7 @@ fn decode_unit<'a>(
                         checked_add(DecodeLimitName::MaxOutputFrames, total_emitted as u64, 1)?;
                     ensure_output_frame_count_limit(options.limits(), next_output_frame_count)?;
                 }
-                charge_emitted_outputs(options, frames, total_emitted, emission_queue, &flushed)?;
+                charge_emitted_outputs(options, frames, total_emitted, emission_queue, newly)?;
                 if output_frame_limit_reached(options, total_emitted) {
                     break;
                 }
@@ -1416,10 +1394,11 @@ fn decode_unit<'a>(
                     if !sef_emit_allowed {
                         layer.scheduler.suppress(frame_index);
                     }
-                    layer.scheduler.on_immediate(frame_index, sef_ordering);
+                    layer
+                        .scheduler
+                        .on_immediate(frame_index, sef_ordering, newly);
                 }
-                let (newly, total_emitted) = xlayers.newly_and_total(candidate_xlayer);
-                charge_emitted_outputs(options, frames, total_emitted, emission_queue, newly)?;
+                emission_queue.charge_batch(options, frames, xlayers, newly)?;
                 reclaim_unowned_frames(frames, xlayers, emission_queue, ring)?;
             }
             ObuType::LeadingTileGroup
@@ -1491,10 +1470,10 @@ fn decode_unit<'a>(
                     layer.begin_coded_picture()
                 };
                 let bit_depth = layer.sequence.general.bit_depth_idc;
-                let flushed = layer.scheduler.prepare_for_frame(kind, first_picture_in_tu);
-                let total_emitted = xlayers.total_emitted_count();
-                charge_emitted_outputs(options, frames, total_emitted, emission_queue, &flushed)?;
-                if output_frame_limit_reached(options, total_emitted) {
+                layer
+                    .scheduler
+                    .prepare_for_frame(kind, first_picture_in_tu, newly);
+                if emission_queue.charge_batch(options, frames, xlayers, newly)? {
                     break;
                 }
                 let layer = xlayers.active_mut(candidate_xlayer, envelope.offset)?;
@@ -1525,16 +1504,8 @@ fn decode_unit<'a>(
                             envelope.header.embedded_layer_id,
                             presence,
                         );
-                        let emitted = layer.scheduler.restrict_slots(&slots);
-                        let total_emitted = xlayers.total_emitted_count();
-                        charge_emitted_outputs(
-                            options,
-                            frames,
-                            total_emitted,
-                            emission_queue,
-                            &emitted,
-                        )?;
-                        if output_frame_limit_reached(options, total_emitted) {
+                        layer.scheduler.restrict_slots(&slots, newly);
+                        if emission_queue.charge_batch(options, frames, xlayers, newly)? {
                             break;
                         }
                         let layer = xlayers.active(candidate_xlayer, envelope.offset)?;
@@ -1808,6 +1779,7 @@ fn decode_unit<'a>(
                     xlayers,
                     emission_queue,
                     session,
+                    newly,
                 )?;
             }
             ObuType::ClosedLoopKey | ObuType::OpenLoopKey => {
@@ -1924,21 +1896,12 @@ fn decode_unit<'a>(
                     first
                 };
                 if !starts_new_sequence && !initializing_layer {
-                    let flushed = {
-                        let layer = xlayers.active_mut(candidate_xlayer, envelope.offset)?;
-                        let flushed = layer.scheduler.prepare_for_frame(kind, first_picture_in_tu);
-                        layer.reference.prepare_for_frame(kind, first_picture_in_tu);
-                        flushed
-                    };
-                    let total_emitted = xlayers.total_emitted_count();
-                    charge_emitted_outputs(
-                        options,
-                        frames,
-                        total_emitted,
-                        emission_queue,
-                        &flushed,
-                    )?;
-                    if output_frame_limit_reached(options, total_emitted) {
+                    let layer = xlayers.active_mut(candidate_xlayer, envelope.offset)?;
+                    layer
+                        .scheduler
+                        .prepare_for_frame(kind, first_picture_in_tu, newly);
+                    layer.reference.prepare_for_frame(kind, first_picture_in_tu);
+                    if emission_queue.charge_batch(options, frames, xlayers, newly)? {
                         break;
                     }
                 }
@@ -2009,25 +1972,19 @@ fn decode_unit<'a>(
                     observe.capture_input(&layer.reference, frames);
                 }
                 if starts_new_sequence && !initializing_layer {
-                    let (key_reference, flushed) = {
-                        let key_reference =
-                            reference_buffer::RuntimeReferenceBuffer::new(key_num_ref_frames)?;
-                        let layer = xlayers.active_mut(candidate_xlayer, envelope.offset)?;
-                        let flushed = layer.scheduler.start_new_sequence(key_num_ref_frames);
-                        (key_reference, flushed)
-                    };
-                    charge_emitted_outputs(
-                        options,
-                        frames,
-                        xlayers.total_emitted_count(),
-                        emission_queue,
-                        &flushed,
-                    )?;
+                    let key_reference =
+                        reference_buffer::RuntimeReferenceBuffer::new(key_num_ref_frames)?;
+                    let layer = xlayers.active_mut(candidate_xlayer, envelope.offset)?;
+                    layer
+                        .scheduler
+                        .start_new_sequence(key_num_ref_frames, newly);
+                    let limit_reached =
+                        emission_queue.charge_batch(options, frames, xlayers, newly)?;
                     if let Some(layer) = xlayers.get_mut(candidate_xlayer) {
                         layer.reference.restart(key_reference);
                     }
                     reclaim_unowned_frames(frames, xlayers, emission_queue, ring)?;
-                    if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
+                    if limit_reached {
                         break;
                     }
                 }
@@ -2104,6 +2061,7 @@ fn decode_unit<'a>(
                     xlayers,
                     emission_queue,
                     session,
+                    newly,
                 )?;
             }
             _ => {

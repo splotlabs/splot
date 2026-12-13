@@ -97,6 +97,18 @@ impl<'a> EmissionQueue<'a> {
         Ok(())
     }
 
+    pub(super) fn charge_batch(
+        &mut self,
+        options: &DecodeOptions,
+        frames: &FrameStore,
+        layers: &super::XLayerTable,
+        newly: &[usize],
+    ) -> Result<bool> {
+        let total = layers.total_emitted_count();
+        charge_emitted_outputs(options, frames, total, self, newly)?;
+        Ok(output_frame_limit_reached(options, total))
+    }
+
     pub(super) fn holds(&self, frame_index: usize) -> bool {
         self.pending.iter().any(|entry| entry.index == frame_index)
     }
@@ -251,7 +263,6 @@ pub(super) struct OutputScheduler {
     pub(super) pending: Vec<Option<(usize, u64)>>,
     emitted: Vec<usize>,
     suppressed: Vec<usize>,
-    newly: Vec<usize>,
     pub(super) emitted_count: usize,
     open_loop_active: bool,
     open_loop_order_hint: Option<u64>,
@@ -263,7 +274,6 @@ impl OutputScheduler {
             pending: vec![None; num_slots],
             emitted: Vec::new(),
             suppressed: Vec::new(),
-            newly: Vec::new(),
             emitted_count: 0,
             open_loop_active: false,
             open_loop_order_hint: None,
@@ -307,23 +317,25 @@ impl OutputScheduler {
         let mut target = ordering.saturating_add(1);
         loop {
             let held = |(_, at): &&(usize, u64)| *at == target;
-            if !self.pending.iter().flatten().any(|slot| held(&slot)) {
-                return;
-            }
+            let mut found = false;
             while let Some(&(frame_index, _)) = self.pending.iter().flatten().find(held) {
                 self.emit(frame_index, newly);
+                found = true;
+            }
+            if !found {
+                return;
             }
             target = target.saturating_add(1);
         }
     }
-    pub(super) fn newly(&self) -> &[usize] {
-        &self.newly
-    }
-    pub(super) fn on_immediate(&mut self, frame_index: usize, ordering: u64) {
-        let mut newly = core::mem::take(&mut self.newly);
+    pub(super) fn on_immediate(
+        &mut self,
+        frame_index: usize,
+        ordering: u64,
+        newly: &mut Vec<usize>,
+    ) {
         newly.clear();
-        self.immediate_into(frame_index, ordering, &mut newly);
-        self.newly = newly;
+        self.immediate_into(frame_index, ordering, newly);
     }
 
     fn immediate_into(&mut self, frame_index: usize, ordering: u64, newly: &mut Vec<usize>) {
@@ -338,8 +350,8 @@ impl OutputScheduler {
         ordering: u64,
         implicit: bool,
         is_key_or_switch: bool,
+        newly: &mut Vec<usize>,
     ) {
-        let mut newly = core::mem::take(&mut self.newly);
         newly.clear();
         let mut first = true;
         for slot in 0..self.pending.len() {
@@ -347,14 +359,13 @@ impl OutputScheduler {
                 continue;
             }
             if let Some((held_index, held_ordering)) = self.pending[slot] {
-                self.immediate_into(held_index, held_ordering, &mut newly);
+                self.immediate_into(held_index, held_ordering, newly);
             }
             let valid = !is_key_or_switch || first;
             self.pending[slot] = (implicit && valid && !self.emitted.contains(&frame_index))
                 .then_some((frame_index, ordering));
             first = false;
         }
-        self.newly = newly;
     }
     pub(super) fn forget(&mut self, frame_index: usize) {
         self.emitted.retain(|&emitted| emitted != frame_index);
@@ -370,24 +381,22 @@ impl OutputScheduler {
             .flatten()
             .any(|(pending, _)| *pending == frame_index)
     }
-    pub(super) fn flush_all(&mut self) -> Vec<usize> {
-        let mut newly = Vec::new();
-        self.flush_lower_than(Some(u64::MAX), &mut newly);
-        newly
+    pub(super) fn flush_all(&mut self, newly: &mut Vec<usize>) {
+        newly.clear();
+        self.flush_lower_than(Some(u64::MAX), newly);
     }
     pub(super) fn prepare_for_frame(
         &mut self,
         obu_type: ObuType,
         first_picture_in_tu: bool,
-    ) -> Vec<usize> {
-        if !self.open_loop_active || !first_picture_in_tu || !obu_type.is_regular_frame() {
-            return Vec::new();
+        newly: &mut Vec<usize>,
+    ) {
+        newly.clear();
+        if self.open_loop_active && first_picture_in_tu && obu_type.is_regular_frame() {
+            self.open_loop_active = false;
+            let limit = self.open_loop_order_hint.take();
+            self.flush_lower_than(limit, newly);
         }
-        self.open_loop_active = false;
-        let limit = self.open_loop_order_hint.take();
-        let mut newly = Vec::new();
-        self.flush_lower_than(limit, &mut newly);
-        newly
     }
     pub(super) fn note_frame(
         &mut self,
@@ -408,8 +417,8 @@ impl OutputScheduler {
             self.open_loop_order_hint = Some(order_hint);
         }
     }
-    pub(super) fn restrict_slots(&mut self, slots: &[usize]) -> Vec<usize> {
-        let mut newly = Vec::new();
+    pub(super) fn restrict_slots(&mut self, slots: &[usize], newly: &mut Vec<usize>) {
+        newly.clear();
         loop {
             let next = slots
                 .iter()
@@ -418,18 +427,16 @@ impl OutputScheduler {
             let Some((frame_index, ordering)) = next else {
                 break;
             };
-            self.immediate_into(frame_index, ordering, &mut newly);
+            self.immediate_into(frame_index, ordering, newly);
         }
-        newly
     }
-    pub(super) fn start_new_sequence(&mut self, num_slots: usize) -> Vec<usize> {
-        let newly = self.flush_all();
+    pub(super) fn start_new_sequence(&mut self, num_slots: usize, newly: &mut Vec<usize>) {
+        self.flush_all(newly);
         self.pending.clear();
         self.pending.resize(num_slots, None);
         self.suppressed.clear();
         self.open_loop_active = false;
         self.open_loop_order_hint = None;
-        newly
     }
 }
 
@@ -512,7 +519,8 @@ mod open_loop_tests {
         scheduler.pending[0] = Some((10, 3));
         scheduler.pending[1] = Some((11, 6));
         scheduler.note_frame(ObuType::OpenLoopKey, true, 5, false, true);
-        let emitted = scheduler.prepare_for_frame(ObuType::RegularTileGroup, true);
+        let mut emitted = Vec::new();
+        scheduler.prepare_for_frame(ObuType::RegularTileGroup, true, &mut emitted);
         assert_eq!(emitted, vec![10]);
         assert_eq!(scheduler.pending[1], Some((11, 6)));
     }
@@ -522,7 +530,8 @@ mod open_loop_tests {
         scheduler.pending[0] = Some((10, 4));
         scheduler.pending[1] = Some((11, 2));
         scheduler.note_frame(ObuType::OpenLoopKey, true, 5, false, true);
-        let emitted = scheduler.prepare_for_frame(ObuType::RegularTileGroup, true);
+        let mut emitted = Vec::new();
+        scheduler.prepare_for_frame(ObuType::RegularTileGroup, true, &mut emitted);
         assert_eq!(emitted, vec![11, 10]);
     }
     #[test]
@@ -531,7 +540,8 @@ mod open_loop_tests {
         scheduler.pending[0] = Some((10, 4));
         scheduler.pending[1] = Some((11, 2));
         scheduler.pending[2] = Some((12, 7));
-        let emitted = scheduler.restrict_slots(&[0, 2]);
+        let mut emitted = Vec::new();
+        scheduler.restrict_slots(&[0, 2], &mut emitted);
         assert_eq!(emitted, vec![11, 10, 12]);
         assert!(scheduler.pending.iter().all(Option::is_none));
     }
@@ -544,11 +554,11 @@ mod open_loop_tests {
             Some((9, u64::MAX)),
         ];
         scheduler.note_frame(ObuType::OpenLoopKey, true, 0, false, false);
-        assert!(scheduler.flush_all().is_empty());
-        assert_eq!(
-            scheduler.prepare_for_frame(ObuType::RegularTileGroup, true),
-            [8, 9]
-        );
+        let mut emitted = Vec::new();
+        scheduler.flush_all(&mut emitted);
+        assert!(emitted.is_empty());
+        scheduler.prepare_for_frame(ObuType::RegularTileGroup, true, &mut emitted);
+        assert_eq!(emitted, [8, 9]);
         assert!(scheduler.pending.iter().all(Option::is_none));
     }
 
@@ -568,7 +578,8 @@ mod open_loop_tests {
             false,
             true,
         );
-        let emitted = scheduler.prepare_for_frame(ObuType::RegularTileGroup, true);
+        let mut emitted = Vec::new();
+        scheduler.prepare_for_frame(ObuType::RegularTileGroup, true, &mut emitted);
         assert_eq!(emitted, vec![10]);
         assert_eq!(
             scheduler.pending[1],
@@ -585,11 +596,19 @@ mod open_loop_tests {
         let enhancement = EmbeddedLayerId::from_bits(1);
         for (derived, expected) in [(true, &[1][..]), (false, &[1, 2][..])] {
             let mut scheduler = OutputScheduler::new(2);
-            scheduler.refresh(1, 2, output_ordering(3, base, enhancement), true, false);
+            let mut newly = Vec::new();
+            scheduler.refresh(
+                1,
+                2,
+                output_ordering(3, base, enhancement),
+                true,
+                false,
+                &mut newly,
+            );
             let output_mlayer = show_existing_output_layer(derived, enhancement, base);
             let ordering = output_ordering(2, output_mlayer, enhancement);
-            scheduler.on_immediate(1, ordering);
-            assert_eq!(scheduler.newly(), expected);
+            scheduler.on_immediate(1, ordering, &mut newly);
+            assert_eq!(newly, expected);
         }
     }
     #[test]
@@ -598,12 +617,27 @@ mod open_loop_tests {
         let ml0 = EmbeddedLayerId::from_bits(0);
         let ml1 = EmbeddedLayerId::from_bits(1);
         let mut scheduler = OutputScheduler::new(8);
-        scheduler.refresh(1 << 1, 2, output_ordering(3, ml0, max_mlayer), true, false);
-        scheduler.refresh(1 << 3, 4, output_ordering(3, ml1, max_mlayer), true, false);
-        scheduler.on_immediate(6, output_ordering(2, ml0, max_mlayer));
-        assert_eq!(scheduler.newly(), &[6]);
-        scheduler.on_immediate(7, output_ordering(2, ml1, max_mlayer));
-        assert_eq!(scheduler.newly(), &[7, 2, 4]);
+        let mut newly = Vec::new();
+        scheduler.refresh(
+            1 << 1,
+            2,
+            output_ordering(3, ml0, max_mlayer),
+            true,
+            false,
+            &mut newly,
+        );
+        scheduler.refresh(
+            1 << 3,
+            4,
+            output_ordering(3, ml1, max_mlayer),
+            true,
+            false,
+            &mut newly,
+        );
+        scheduler.on_immediate(6, output_ordering(2, ml0, max_mlayer), &mut newly);
+        assert_eq!(newly, &[6]);
+        scheduler.on_immediate(7, output_ordering(2, ml1, max_mlayer), &mut newly);
+        assert_eq!(newly, &[7, 2, 4]);
     }
 }
 
@@ -975,12 +1009,36 @@ mod tests {
         assert_eq!(frames.retained_bytes, 0);
     }
     #[test]
+    fn output_batch_reuses_storage_and_excludes_previous_layers() {
+        let mut first = OutputScheduler::new(2);
+        let mut other = OutputScheduler::new(2);
+        let mut newly = Vec::new();
+        first.pending[0] = Some((10, 4));
+        first.pending[1] = Some((11, 5));
+        first.on_immediate(9, 3, &mut newly);
+        assert_eq!(newly, [9, 10, 11]);
+        let storage = newly.as_ptr();
+        other.prepare_for_frame(ObuType::RegularTileGroup, true, &mut newly);
+        assert!(newly.is_empty());
+        other.pending[0] = Some((12, 6));
+        other.suppress(12);
+        other.pending[1] = Some((13, 7));
+        other.restrict_slots(&[0], &mut newly);
+        assert_eq!(newly, [13]);
+        assert_eq!(other.emitted_count, 1);
+        first.start_new_sequence(1, &mut newly);
+        assert!(newly.is_empty());
+        assert_eq!(newly.as_ptr(), storage);
+    }
+
+    #[test]
     fn new_sequence_flushes_pending_output_and_recreates_slots() {
         let mut scheduler = OutputScheduler::new(2);
-        scheduler.refresh(0b11, 7, 5, true, false);
-        assert!(scheduler.newly().is_empty());
-        let flushed = scheduler.start_new_sequence(4);
-        assert_eq!(flushed, vec![7]);
+        let mut newly = Vec::new();
+        scheduler.refresh(0b11, 7, 5, true, false, &mut newly);
+        assert!(newly.is_empty());
+        scheduler.start_new_sequence(4, &mut newly);
+        assert_eq!(newly, vec![7]);
         assert_eq!(scheduler.emitted, vec![7]);
         assert_eq!(scheduler.pending, vec![None; 4]);
     }
