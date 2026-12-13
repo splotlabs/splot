@@ -31,7 +31,7 @@ use splot_core::hls_state::ancillary::{
 use splot_core::hls_state::lcr::{LcrViolation, annex_a_lcr_satisfied, validate_lcr_record};
 use splot_core::obu::finish_obu_payload;
 use splot_core::span::ByteOffset;
-use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType};
+use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, XLayerSet};
 use splot_recon::QmUserPlane;
 
 use super::{PipelineFrameRate, unsupported_feature_at, unsupported_with_spec};
@@ -107,7 +107,7 @@ impl FrameOutputEffects {
 enum BrtCount {
     None,
     One,
-    Multiple,
+    Multiple(ByteOffset),
 }
 
 pub(crate) struct OutputEffectState {
@@ -117,12 +117,21 @@ pub(crate) struct OutputEffectState {
     active_xlayer: ExtendedLayerId,
     local_lcr_tu: Option<u64>,
     local_lcr_in_cvs: bool,
-    global_lcr_xlayers: [Option<u32>; 8],
+    global_lcrs: [bool; 8],
     brt_count: BrtCount,
-    second_brt_offset: Option<ByteOffset>,
-    ops_counts: [[u8; 16]; 32],
+    local_ops_counts: [u8; 16],
+    pub(super) global_ops_counts: [u8; 16],
     metadata: MetadataScopeStore,
     tu_index: u64,
+}
+
+pub(super) fn record_ops(counts: &mut [u8; 16], ops: &OperatingPointSet) {
+    if ops.reset_flag {
+        *counts = [0; 16];
+    }
+    if let Some(slot) = counts.get_mut(usize::from(ops.ops_id)) {
+        *slot = ops.ops_cnt;
+    }
 }
 
 impl OutputEffectState {
@@ -138,10 +147,10 @@ impl OutputEffectState {
             active_xlayer,
             local_lcr_tu: None,
             local_lcr_in_cvs: false,
-            global_lcr_xlayers: [None; 8],
+            global_lcrs: [false; 8],
             brt_count: BrtCount::None,
-            second_brt_offset: None,
-            ops_counts: [[0; 16]; 32],
+            local_ops_counts: [0; 16],
+            global_ops_counts: [0; 16],
             metadata: MetadataScopeStore::default(),
             tu_index: 0,
         }
@@ -154,25 +163,8 @@ impl OutputEffectState {
         self.local_lcr_in_cvs = true;
     }
     pub(crate) fn apply_global_lcr(&mut self, id: u8, xlayer_map: u32) {
-        if let Some(slot) = self.global_lcr_xlayers.get_mut(usize::from(id)) {
-            *slot = Some(xlayer_map);
-        }
-    }
-    pub(crate) fn apply_ops_record(&mut self, ops: &OperatingPointSet) {
-        if ops.reset_flag
-            && let Some(row) = self.ops_counts.get_mut(usize::from(ops.xlayer_id.get()))
-        {
-            *row = [0; 16];
-        }
-        self.apply_ops_entry(ops.xlayer_id, ops.ops_id, ops.ops_cnt);
-    }
-    pub(crate) fn apply_ops_entry(&mut self, xlayer: ExtendedLayerId, ops_id: u8, ops_cnt: u8) {
-        if let Some(slot) = self
-            .ops_counts
-            .get_mut(usize::from(xlayer.get()))
-            .and_then(|row| row.get_mut(usize::from(ops_id)))
-        {
-            *slot = ops_cnt;
+        if let Some(applies) = self.global_lcrs.get_mut(usize::from(id)) {
+            *applies = XLayerSet::from_mask(xlayer_map).contains(self.active_xlayer);
         }
     }
     pub(crate) fn begin_temporal_unit(&mut self) {
@@ -188,7 +180,9 @@ impl OutputEffectState {
         match envelope.header.obu_type {
             ObuType::TemporalDelimiter => self.begin_temporal_unit(),
             ObuType::LayerConfigurationRecord => self.note_local_lcr(),
-            ObuType::OperatingPointSet => self.observe_ops(envelope)?,
+            ObuType::OperatingPointSet => {
+                record_ops(&mut self.local_ops_counts, &parse_ops_obu(envelope)?);
+            }
             ObuType::MultiFrameHeader => self.observe_mfh(envelope, sequence)?,
             ObuType::BufferRemovalTiming => self.observe_brt(envelope)?,
             ObuType::QuantizationMatrix => self.observe_qm(envelope, sequence)?,
@@ -264,10 +258,10 @@ impl OutputEffectState {
         else {
             return Err(DecodeHeaderStateError::MissingFrameOutputClassification.into());
         };
-        if !immediate_output && !implicit_output && self.brt_count == BrtCount::Multiple {
-            let offset = self
-                .second_brt_offset
-                .ok_or(DecodeHeaderStateError::MissingBufferRemovalTimingOffset)?;
+        if !immediate_output
+            && !implicit_output
+            && let BrtCount::Multiple(offset) = self.brt_count
+        {
             return Err(DecodeError::MalformedSource {
                 issue: DecodeSourceIssue::frame_unit_conformance(
                     offset,
@@ -330,15 +324,8 @@ impl OutputEffectState {
         sequence: &SequenceHeader,
     ) -> Result<()> {
         let profile = sequence.general.seq_profile_idc.get();
-        let has_global_lcr = sequence.general.seq_lcr_id.get() != 0
-            && self
-                .global_lcr_xlayers
-                .get(usize::from(sequence.general.seq_lcr_id.get()))
-                .copied()
-                .flatten()
-                .is_some_and(|map| {
-                    (map & (1u32 << u32::from(envelope.header.extended_layer_id.get()))) != 0
-                });
+        let id = sequence.general.seq_lcr_id.get();
+        let has_global_lcr = id != 0 && self.global_lcrs.get(usize::from(id)) == Some(&true);
         if !annex_a_lcr_satisfied(
             profile,
             sequence.general.max_mlayer_id.get(),
@@ -365,7 +352,6 @@ impl OutputEffectState {
             metadata: self.metadata.snapshot_and_expire(mlayer),
         };
         self.brt_count = BrtCount::None;
-        self.second_brt_offset = None;
         effects
     }
 
@@ -503,12 +489,6 @@ impl OutputEffectState {
         Ok(())
     }
 
-    fn observe_ops(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
-        let ops = parse_ops_obu(envelope)?;
-        self.apply_ops_record(&ops);
-        Ok(())
-    }
-
     fn observe_brt(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         let brt = parse_buffer_removal_timing(&mut reader)
@@ -520,15 +500,10 @@ impl OutputEffectState {
         )
         .map_err(|error| malformed_obu_payload(envelope, "5.12", error))?;
         if let Some((ops_id, ops_count)) = brt.ops_reference() {
-            let lookup = |xlayer: ExtendedLayerId| {
-                self.ops_counts
-                    .get(usize::from(xlayer.get()))
-                    .and_then(|row| row.get(usize::from(ops_id)))
-                    .copied()
-                    .filter(|&count| count != 0)
-            };
-            let available =
-                lookup(envelope.header.extended_layer_id).or_else(|| lookup(GLOBAL_XLAYER_ID));
+            let id = usize::from(ops_id);
+            let available = [&self.local_ops_counts, &self.global_ops_counts]
+                .into_iter()
+                .find_map(|counts| counts.get(id).copied().filter(|&count| count != 0));
             if available != Some(ops_count) {
                 return Err(unsupported_feature_at(
                     "buffer_removal_timing_ops_unavailable",
@@ -540,11 +515,8 @@ impl OutputEffectState {
         }
         match self.brt_count {
             BrtCount::None => self.brt_count = BrtCount::One,
-            BrtCount::One => {
-                self.brt_count = BrtCount::Multiple;
-                self.second_brt_offset = Some(envelope.offset);
-            }
-            BrtCount::Multiple => {}
+            BrtCount::One => self.brt_count = BrtCount::Multiple(envelope.offset),
+            BrtCount::Multiple(_) => {}
         }
         Ok(())
     }
@@ -927,12 +899,26 @@ mod tests {
         );
     }
     #[test]
+    fn brt_prefers_local_ops_and_requires_a_nonzero_count() {
+        let mut state = OutputEffectState::new();
+        let ops3_one_point = [0b1001_1001, 0b0100_0000];
+        let brt = brt_env(&ops3_one_point, 10);
+        assert!(state.observe_brt(brt).is_err());
+        state.global_ops_counts[3] = 1;
+        state.observe_brt(brt).unwrap();
+        state.local_ops_counts[3] = 2;
+        assert!(state.observe_brt(brt).is_err());
+        state.local_ops_counts[3] = 1;
+        state.global_ops_counts[3] = 2;
+        state.observe_brt(brt).unwrap();
+    }
+    #[test]
     fn brt_classification_duplicate_and_malformed_cases() {
         let (env, seq, base_core) = olk_frame();
         let (first, second) = (brt_bytes(0), brt_bytes(1));
         for (imm, imp, send_second, expected_count) in [
-            (true, false, true, BrtCount::Multiple),
-            (false, true, true, BrtCount::Multiple),
+            (true, false, true, BrtCount::Multiple(ByteOffset::new(20))),
+            (false, true, true, BrtCount::Multiple(ByteOffset::new(20))),
             (false, false, false, BrtCount::One),
         ] {
             let mut s = OutputEffectState::new();
@@ -945,11 +931,12 @@ mod tests {
             s.prepare_frame(env, &core, &seq, false, Some(4)).unwrap();
             assert_eq!(s.brt_count, expected_count);
             let _ = s.finish_frame(EmbeddedLayerId::BASE);
-            assert_eq!((s.brt_count, s.second_brt_offset), (BrtCount::None, None));
+            assert_eq!(s.brt_count, BrtCount::None);
         }
         let mut dup = OutputEffectState::new();
         dup.observe_brt(brt_env(&first, 10)).unwrap();
         dup.observe_brt(brt_env(&second, 20)).unwrap();
+        dup.observe_brt(brt_env(&first, 30)).unwrap();
         store_md(&mut dup, 0, METADATA_LAYER_CURRENT, 1, None, 10);
         let mut core = base_core.clone();
         (core.immediate_output_frame, core.implicit_output_frame) = (Some(false), Some(false));
@@ -1174,11 +1161,12 @@ mod tests {
         assert!(s.validate_annex_a_lcr(frame_obu, &ml_seq).is_err());
         ml_seq.general.seq_profile_idc = splot_core::headers::sequence::ProfileIdc::from_bits(2);
         ml_seq.general.seq_lcr_id = splot_core::headers::sequence::LcrId::from_bits(1);
-        s.global_lcr_xlayers[1] = Some(0b10);
+        s.apply_global_lcr(1, 0b10);
         assert!(s.validate_annex_a_lcr(frame_obu, &ml_seq).is_err());
-        s.global_lcr_xlayers[1] = Some(0b01);
+        s.apply_global_lcr(1, 0b01);
         assert!(s.validate_annex_a_lcr(frame_obu, &ml_seq).is_ok());
-        s.global_lcr_xlayers[1] = None;
+        s.apply_global_lcr(1, 0b10);
+        assert!(s.validate_annex_a_lcr(frame_obu, &ml_seq).is_err());
         s.observe_prefix_obu(lcr_obu, &ml_seq).unwrap();
         ml_seq.general.seq_profile_idc = splot_core::headers::sequence::ProfileIdc::from_bits(1);
         assert!(s.validate_annex_a_lcr(frame_obu, &ml_seq).is_ok());

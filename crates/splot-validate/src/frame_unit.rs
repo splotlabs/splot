@@ -41,18 +41,10 @@ pub(crate) enum FrameBoundary {
     Ambiguous,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutputClass {
-    Output,
-    NonOutput,
-    Unknown,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct CodedFrameState {
     obu_type: ObuType,
-    is_sef: bool,
-    output: OutputClass,
+    non_output: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +62,7 @@ enum Region {
 struct UnitState {
     region: Region,
     saw_ci: bool,
-    brt_count: u32,
+    saw_brt: bool,
     second_brt_offset: Option<ByteOffset>,
     coded_frame: Option<CodedFrameState>,
     head_offset: Option<ByteOffset>,
@@ -91,64 +83,49 @@ enum FlushKind {
 
 #[derive(Debug, Default)]
 struct XLayerUnits {
-    slots: [[Option<UnitState>; 4]; 8],
+    slots: [[UnitState; 4]; 8],
     active_slots: u32,
+    opened: [u32; 8],
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct FrameUnitSegmenter {
     layers: [Option<Box<XLayerUnits>>; 32],
     active_xlayers: XLayerSet,
-    coded_frames_opened_for_embedded_layer: [[u32; 8]; 32],
-    opened_xlayers: XLayerSet,
 }
 
 impl FrameUnitSegmenter {
     pub(crate) fn reset_temporal_unit(&mut self, report: &mut ValidationReport) {
         self.flush_open_units(FlushKind::TemporalUnitBoundary, report);
-        for xlayer in self.active_xlayers.iter() {
-            if let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() {
-                let mut mask = layer.active_slots;
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    layer.slots[bit / 4][bit % 4] = None;
-                }
-                layer.active_slots = 0;
-            }
-        }
-        self.active_xlayers.clear();
-        for xlayer in self.opened_xlayers.iter() {
-            self.coded_frames_opened_for_embedded_layer[usize::from(xlayer.get())] = [0; 8];
-        }
-        self.opened_xlayers.clear();
     }
     pub(crate) fn completed_units_for_embedded_layer(
         &self,
         xlayer: ExtendedLayerId,
         mlayer: EmbeddedLayerId,
     ) -> u32 {
-        self.coded_frames_opened_for_embedded_layer[usize::from(xlayer.get())]
-            [usize::from(mlayer.get())]
-        .saturating_sub(1)
+        self.layers[usize::from(xlayer.get())]
+            .as_ref()
+            .map_or(0, |layer| {
+                layer.opened[usize::from(mlayer.get())].saturating_sub(1)
+            })
     }
     pub(crate) fn finish(&mut self, report: &mut ValidationReport) {
         self.flush_open_units(FlushKind::EndOfStream, report);
     }
 
     fn flush_open_units(&mut self, kind: FlushKind, report: &mut ValidationReport) {
-        for xlayer in self.active_xlayers.iter() {
+        for xlayer in core::mem::take(&mut self.active_xlayers).iter() {
             let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() else {
                 continue;
             };
-            let mut mask = layer.active_slots;
+            layer.opened = [0; 8];
+            let mut mask = core::mem::take(&mut layer.active_slots);
             while mask != 0 {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                if let Some(state) = &mut layer.slots[bit / 4][bit % 4] {
-                    Self::resolve_unit(state, report);
-                    Self::report_head_only_unit(state, kind, report);
-                }
+                let state = core::mem::take(&mut layer.slots[bit / 4][bit % 4]);
+                Self::resolve_unit(&state, report);
+                Self::report_head_only_unit(&state, kind, report);
             }
         }
     }
@@ -182,29 +159,20 @@ impl FrameUnitSegmenter {
         let x = usize::from(obu.header.extended_layer_id.get());
         let m = usize::from(obu.header.embedded_layer_id.get());
         let t = usize::from(obu.header.temporal_layer_id.get());
-        let Some(state) = self.layers[x]
-            .as_deref()
-            .and_then(|layer| layer.slots[m][t].as_ref())
-        else {
+        let Some(layer) = &self.layers[x] else {
             return true;
         };
-        if Self::starts_new_unit(state, role, obu.header.obu_type) {
-            return true;
-        }
-        if state.coded_frame.is_none() {
-            return true;
-        }
-        match role {
-            SegRole::TileFrame {
-                is_first_tile_group,
-                ..
-            } => is_first_tile_group.is_none(), // unreadable delimiter -> Ambiguous
-            SegRole::TipFrame { .. } | SegRole::BridgeFrame { .. } => {
-                debug_assert!(is_no_delimiter_frame_role(role));
-                true
-            }
-            _ => false,
-        }
+        let state = &layer.slots[m][t];
+        state.coded_frame.is_none()
+            || Self::starts_new_unit(state, role, obu.header.obu_type)
+            || is_no_delimiter_frame_role(role)
+            || matches!(
+                role,
+                SegRole::TileFrame {
+                    is_first_tile_group: None,
+                    ..
+                }
+            )
     }
     pub(crate) fn observe(
         &mut self,
@@ -225,38 +193,13 @@ impl FrameUnitSegmenter {
         self.active_xlayers.insert(xlayer);
         let layer = self.layers[x].get_or_insert_default();
         layer.active_slots |= 1u32 << (m * 4 + t);
-        let state = layer.slots[m][t].get_or_insert_with(UnitState::default);
-        let opened_count = &mut self.coded_frames_opened_for_embedded_layer[x][m];
-        let prev_opened = *opened_count;
-        let boundary = Self::observe_in_layer(state, opened_count, obu, role, report);
-        if *opened_count != prev_opened {
-            self.opened_xlayers.insert(xlayer);
-        }
-        boundary
-    }
-
-    fn observe_in_layer(
-        state: &mut UnitState,
-        opened_count: &mut u32,
-        obu: &ObuEnvelope<'_>,
-        role: SegRole,
-        report: &mut ValidationReport,
-    ) -> Option<FrameBoundary> {
+        let state = &mut layer.slots[m][t];
+        let opened_count = &mut layer.opened[m];
         if Self::starts_new_unit(state, role, obu.header.obu_type) {
             Self::resolve_unit(state, report);
             *state = UnitState::default();
         }
-        if matches!(
-            role,
-            SegRole::ContentInterpretation
-                | SegRole::MultiFrameHeader
-                | SegRole::BufferRemovalTiming
-                | SegRole::QuantizationMatrix
-                | SegRole::FilmGrain
-                | SegRole::Metadata {
-                    is_suffix: Some(false),
-                }
-        ) {
+        if is_unit_head(role) {
             state.note_head(obu.offset);
         }
         match role {
@@ -282,66 +225,18 @@ impl FrameUnitSegmenter {
                 Self::observe_metadata(state, is_suffix, obu, report);
                 None
             }
-            SegRole::TileFrame {
-                is_first_tile_group,
-                output,
-            } => Some(Self::observe_tile_frame(
-                state,
-                opened_count,
-                is_first_tile_group,
-                output_class(output),
-                obu,
-                report,
-            )),
-            SegRole::SefFrame => Some(Self::observe_frame(
-                state,
-                opened_count,
-                output_class(type_decided_output(obu.header.obu_type)),
-                true,
-                false, // a SEF is a single-OBU coded frame, judged by the SEF rule
-                true,  // SEF output is decided by type (always output), not a header parse
-                false, // a SEF carries no is_first_tile_group bit to be unreadable
-                obu,
-                report,
-            )),
-            SegRole::TipFrame { output } => Some(Self::observe_frame(
-                state,
-                opened_count,
-                output_class(output),
-                false,
-                true,  // TIP frames carry no in-band coded-frame delimiter
-                false, // TIP output is derived from the per-frame header, not the type
-                false, // a TIP frame carries no is_first_tile_group bit to be unreadable
-                obu,
-                report,
-            )),
-            SegRole::BridgeFrame { output } => Some(Self::observe_frame(
-                state,
-                opened_count,
-                output_class(output),
-                false,
-                true,             // OBU_BRIDGE_FRAME carries no in-band coded-frame delimiter
-                output.is_some(), // the active sequence header decides the bridge class
-                false, // a bridge frame carries no is_first_tile_group bit to be unreadable
-                obu,
-                report,
-            )),
+            SegRole::TileFrame { .. }
+            | SegRole::SefFrame
+            | SegRole::TipFrame { .. }
+            | SegRole::BridgeFrame { .. } => {
+                Some(Self::observe_frame(state, opened_count, role, obu, report))
+            }
             SegRole::Padding => None,
         }
     }
 
     fn starts_new_unit(unit: &UnitState, role: SegRole, obu_type: ObuType) -> bool {
-        let is_unit_head = matches!(
-            role,
-            SegRole::ContentInterpretation
-                | SegRole::MultiFrameHeader
-                | SegRole::BufferRemovalTiming
-                | SegRole::QuantizationMatrix
-                | SegRole::FilmGrain
-                | SegRole::Metadata {
-                    is_suffix: Some(false),
-                }
-        );
+        let is_unit_head = is_unit_head(role);
         let starts_next_coded_frame = matches!(
             role,
             SegRole::TileFrame {
@@ -429,10 +324,10 @@ impl FrameUnitSegmenter {
     }
 
     fn observe_brt(unit: &mut UnitState, obu: &ObuEnvelope<'_>) {
-        unit.brt_count = unit.brt_count.saturating_add(1);
-        if unit.brt_count == 2 {
-            unit.second_brt_offset = Some(obu.offset);
+        if unit.saw_brt {
+            unit.second_brt_offset.get_or_insert(obu.offset);
         }
+        unit.saw_brt = true;
         if !unit.region_blind {
             unit.region = Region::PreFrame;
         }
@@ -472,57 +367,34 @@ impl FrameUnitSegmenter {
         }
     }
 
-    fn observe_tile_frame(
-        state: &mut UnitState,
-        opened_count: &mut u32,
-        is_first_tile_group: Option<bool>,
-        class: OutputClass,
-        obu: &ObuEnvelope<'_>,
-        report: &mut ValidationReport,
-    ) -> FrameBoundary {
-        let first_in_frame = state.coded_frame.is_none();
-        let delimiter_unreadable = !first_in_frame && is_first_tile_group.is_none();
-        let boundary = Self::observe_frame(
-            state,
-            opened_count,
-            class,
-            false,
-            false, // tile-group OBUs carry the is_first_tile_group delimiter
-            false, // tile-group output is derived from the per-frame header, not the type
-            delimiter_unreadable,
-            obu,
-            report,
-        );
-        if first_in_frame && is_first_tile_group == Some(false) {
-            report.err(
-                "frame-unit/first-tile-group-flag",
-                "7.3.3",
-                obu.offset,
-                "the first tile OBU of a coded frame must have is_first_tile_group == 1".to_owned(),
-            );
-        }
-        boundary
-    }
-
-    #[expect(clippy::too_many_arguments)]
     fn observe_frame(
         state: &mut UnitState,
         opened_count: &mut u32,
-        class: OutputClass,
-        is_sef: bool,
-        is_no_delimiter_frame: bool,
-        output_is_type_decided: bool,
-        delimiter_unreadable: bool,
+        role: SegRole,
         obu: &ObuEnvelope<'_>,
         report: &mut ValidationReport,
     ) -> FrameBoundary {
         let obu_type = obu.header.obu_type;
-        match state.coded_frame {
+        match &mut state.coded_frame {
             None => {
+                if matches!(
+                    role,
+                    SegRole::TileFrame {
+                        is_first_tile_group: Some(false),
+                        ..
+                    }
+                ) {
+                    report.err(
+                        "frame-unit/first-tile-group-flag",
+                        "7.3.3",
+                        obu.offset,
+                        "the first tile OBU of a coded frame must have is_first_tile_group == 1"
+                            .to_owned(),
+                    );
+                }
                 state.coded_frame = Some(CodedFrameState {
                     obu_type,
-                    is_sef,
-                    output: class,
+                    non_output: role.output() == Some(false),
                 });
                 if !state.region_blind {
                     state.region = Region::CodedFrame;
@@ -530,14 +402,17 @@ impl FrameUnitSegmenter {
                 *opened_count = opened_count.saturating_add(1);
                 FrameBoundary::OpensNewUnit
             }
-            Some(mut frame) => {
-                if delimiter_unreadable {
-                    if frame.output != OutputClass::Unknown {
-                        frame.output = OutputClass::Unknown;
-                        state.coded_frame = Some(frame);
+            Some(frame) => {
+                if matches!(
+                    role,
+                    SegRole::TileFrame {
+                        is_first_tile_group: None,
+                        ..
                     }
+                ) {
+                    frame.non_output = false;
                     FrameBoundary::Ambiguous
-                } else if frame.is_sef {
+                } else if frame.obu_type.is_sef() {
                     report.err(
                         "frame-unit/sef-single-obu",
                         "7.3.3",
@@ -558,10 +433,9 @@ impl FrameUnitSegmenter {
                         ),
                     );
                     FrameBoundary::ContinuesUnit
-                } else if is_no_delimiter_frame {
-                    if !output_is_type_decided && frame.output != OutputClass::Unknown {
-                        frame.output = OutputClass::Unknown;
-                        state.coded_frame = Some(frame);
+                } else if is_no_delimiter_frame_role(role) {
+                    if !matches!(role, SegRole::BridgeFrame { output: Some(_) }) {
+                        frame.non_output = false;
                     }
                     FrameBoundary::Ambiguous
                 } else {
@@ -575,8 +449,7 @@ impl FrameUnitSegmenter {
         let Some(frame) = &unit.coded_frame else {
             return;
         };
-        if frame.output == OutputClass::NonOutput
-            && unit.brt_count >= 2
+        if frame.non_output
             && let Some(offset) = unit.second_brt_offset
         {
             report.err(
@@ -588,6 +461,20 @@ impl FrameUnitSegmenter {
             );
         }
     }
+}
+
+fn is_unit_head(role: SegRole) -> bool {
+    matches!(
+        role,
+        SegRole::ContentInterpretation
+            | SegRole::MultiFrameHeader
+            | SegRole::BufferRemovalTiming
+            | SegRole::QuantizationMatrix
+            | SegRole::FilmGrain
+            | SegRole::Metadata {
+                is_suffix: Some(false),
+            }
+    )
 }
 
 fn is_frame_role(role: SegRole) -> bool {
@@ -604,16 +491,16 @@ fn is_no_delimiter_frame_role(role: SegRole) -> bool {
     matches!(role, SegRole::TipFrame { .. } | SegRole::BridgeFrame { .. })
 }
 
-fn output_class(output: Option<bool>) -> OutputClass {
-    match output {
-        Some(true) => OutputClass::Output,
-        Some(false) => OutputClass::NonOutput,
-        None => OutputClass::Unknown,
+impl SegRole {
+    pub(crate) fn output(self) -> Option<bool> {
+        match self {
+            Self::SefFrame => Some(true),
+            Self::TileFrame { output, .. }
+            | Self::TipFrame { output }
+            | Self::BridgeFrame { output } => output,
+            _ => None,
+        }
     }
-}
-
-pub(crate) fn type_decided_output(obu_type: ObuType) -> Option<bool> {
-    if obu_type.is_sef() { Some(true) } else { None }
 }
 
 #[cfg(test)]

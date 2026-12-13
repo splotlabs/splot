@@ -10,7 +10,6 @@ use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::layer_config_record::{LayerConfigurationRecord, LcrGlobalInfo};
-use splot_core::headers::operating_point_set::OperatingPointSet;
 use splot_core::headers::sequence::{ProfileIdc, SequenceHeader, SequenceHeaderId, Tier};
 use splot_core::hls::{MfhId, MultistreamDecoderOperation, parse_msdo};
 use splot_core::hls_state::ancillary::{MetadataAction, MetadataPersistence, MetadataScopeStore};
@@ -25,7 +24,7 @@ use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuT
 use super::atlas::{GlobalRecord, LayerAtlases, scope_mut};
 use super::frame_lifecycle::{FilmGrainSlots, parse_sequence};
 use super::output_effects::{
-    OutputEffectState, parse_metadata_obu, parse_ops_obu, parse_validated_lcr,
+    OutputEffectState, parse_metadata_obu, parse_ops_obu, parse_validated_lcr, record_ops,
 };
 use super::output_schedule::OutputScheduler;
 use super::stream_schedule::{key_frame_activation, mfh_sequence_association};
@@ -170,15 +169,6 @@ impl GlobalHlsState {
         self.global_metadata.expire_no_persistence();
     }
 
-    fn record_ops(&mut self, ops: &OperatingPointSet) {
-        if ops.reset_flag {
-            self.global_ops_counts = [0; 16];
-        }
-        if let Some(slot) = self.global_ops_counts.get_mut(usize::from(ops.ops_id)) {
-            *slot = ops.ops_cnt;
-        }
-    }
-
     fn record_metadata_action(&mut self, action: &MetadataAction) {
         self.global_metadata.apply_global(action, self.tu_index);
     }
@@ -190,11 +180,7 @@ impl GlobalHlsState {
                 effects.apply_global_lcr(id as u8, info.xlayer_map);
             }
         }
-        for (ops_id, &ops_cnt) in self.global_ops_counts.iter().enumerate() {
-            if ops_cnt != 0 {
-                effects.apply_ops_entry(GLOBAL_XLAYER_ID, ops_id as u8, ops_cnt);
-            }
-        }
+        effects.global_ops_counts = self.global_ops_counts;
         for item in self.global_metadata.items() {
             if matches!(
                 item.persistence,
@@ -1005,9 +991,10 @@ impl XLayerTable {
                     self.global.tu_saw_non_msdo_prefix = true;
                     let ops = parse_ops_obu(*envelope)?;
                     validate_ops_semantics(&ops, envelope.offset)?;
-                    self.global.record_ops(&ops);
+                    record_ops(&mut self.global.global_ops_counts, &ops);
+                    let counts = self.global.global_ops_counts;
                     for effects in self.effect_states_mut() {
-                        effects.apply_ops_record(&ops);
+                        effects.global_ops_counts = counts;
                     }
                 }
                 ObuType::MetadataShort | ObuType::MetadataGroup => {
@@ -1040,16 +1027,13 @@ impl XLayerTable {
         let cmvs_ended =
             starts_cvs_without_msdo && self.has_active_cmvs() && global_lcr_activation.is_none();
         if cmvs_reset || cmvs_ended {
-            let flushed = self.flush_all_outputs_and_invalidate();
-            self.pending_cmvs_flushed.extend(flushed);
-            self.prior_emitted_count = self.total_emitted_count();
-            self.retired.extend(
-                self.first
-                    .take()
-                    .into_iter()
-                    .chain(self.rest.drain(..))
-                    .map(RetiredLayerHls::from),
-            );
+            for mut layer in self.first.take().into_iter().chain(self.rest.drain(..)) {
+                layer
+                    .scheduler
+                    .flush_lower_than(Some(u64::MAX), &mut self.pending_cmvs_flushed);
+                self.prior_emitted_count += layer.scheduler.emitted_count;
+                self.retired.push(layer.into());
+            }
         }
         if cmvs_ended {
             self.global.active_msdo = None;
@@ -1060,14 +1044,6 @@ impl XLayerTable {
         Ok(())
     }
 
-    fn flush_all_outputs_and_invalidate(&mut self) -> Vec<usize> {
-        let mut flushed = Vec::new();
-        for layer in self.iter_mut() {
-            flushed.extend(layer.scheduler.flush_all());
-            layer.reference.invalidate_all();
-        }
-        flushed
-    }
     pub(super) fn should_skip_pre_rap_frame(
         &self,
         xlayer: ExtendedLayerId,

@@ -650,6 +650,14 @@ mod tests {
         assert_eq!(tile_log2(1, 64), 6);
         assert_eq!(tile_log2(2, 8), 2);
         assert_eq!(tile_log2(0, 5), 32);
+        for size in [0, 1, 2, 3, 5, 16, 63, 128, u32::MAX] {
+            for target in [0, 1, 2, 3, 5, 6, 7, 63, 64, 65, u32::MAX - 1, u32::MAX] {
+                let k = tile_log2(size, target);
+                let covered = u64::from(size) << k;
+                assert!(covered >= u64::from(target) || k == 32);
+                assert!(k == 0 || covered / 2 < u64::from(target));
+            }
+        }
     }
     #[test]
     fn uniform_spacing_single_tile() {
@@ -662,6 +670,26 @@ mod tests {
         let spacing = uniform_spacing(1, 32, SuperblockSize::Block64x64);
         assert_eq!(spacing.count, 2);
         assert_eq!(spacing.starts.as_ref(), [0, 1].as_slice());
+    }
+    #[test]
+    fn uniform_spacing_keeps_the_partial_last_superblock() {
+        for size in [
+            SuperblockSize::Block64x64,
+            SuperblockSize::Block128x128,
+            SuperblockSize::Block256x256,
+        ] {
+            let unit = num_4x4_blocks_wide(size);
+            let mis = 5 * unit + 1;
+            assert_eq!(uniform_spacing(2, mis, size).starts.as_ref(), [0, 2, 3, 4]);
+            assert_eq!(
+                uniform_spacing(3, mis, size).starts.as_ref(),
+                [0, 1, 2, 3, 4, 5]
+            );
+            assert_eq!(
+                uniform_spacing(31, u32::MAX, size).starts.len(),
+                MAX_TILE_STARTS
+            );
+        }
     }
     #[test]
     fn parse_uniform_single_tile_reads_only_uniform_flag() {

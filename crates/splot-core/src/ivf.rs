@@ -116,7 +116,6 @@ pub struct IvfFrameCursor<'a> {
     input: &'a [u8],
     cursor: usize,
     frame_index: usize,
-    finished: bool,
 }
 
 impl<'a> IvfFrameCursor<'a> {
@@ -127,14 +126,13 @@ impl<'a> IvfFrameCursor<'a> {
             input,
             cursor: usize::from(header.header_len),
             frame_index: 0,
-            finished: false,
         }
     }
 
     /// Returns whether unread IVF bytes remain.
     #[must_use]
     pub fn has_remaining(&self) -> bool {
-        !self.finished && self.cursor < self.input.len()
+        self.cursor < self.input.len()
     }
 
     /// Parses the next IVF frame record, warning, or end marker.
@@ -142,42 +140,29 @@ impl<'a> IvfFrameCursor<'a> {
     /// # Errors
     /// Returns the first structural IVF frame-header or frame-payload error.
     pub fn next_frame_record(&mut self) -> Result<IvfFrameRead<'a>, IvfError> {
-        if !self.has_remaining() {
-            self.finished = true;
+        let rest = self.input.get(self.cursor..).unwrap_or_default();
+        if rest.is_empty() {
             return Ok(IvfFrameRead::End);
         }
-        let rest = self.input.get(self.cursor..).unwrap_or_default();
-        let Some(header) = rest.first_chunk::<IVF_FRAME_HEADER_SIZE>() else {
+        let Some((header, data)) = rest.split_first_chunk::<IVF_FRAME_HEADER_SIZE>() else {
             let warning = short_frame_header(
                 self.frame_index,
                 ByteOffset::new(self.input.len() as u64),
                 IVF_FRAME_HEADER_SIZE - rest.len(),
             )?;
-            self.finished = true;
+            self.cursor = self.input.len();
             return Ok(IvfFrameRead::Warning(warning));
         };
         let (size, pts) = decode_frame_header(header);
-        let payload_start = self.cursor.saturating_add(IVF_FRAME_HEADER_SIZE);
-        let remaining_payload = self.input.len().saturating_sub(payload_start);
-        let size_usize = size as usize;
-        if size_usize > remaining_payload {
-            return Err(IvfError::TruncatedFramePayload {
+        let payload = data
+            .get(..size as usize)
+            .ok_or(IvfError::TruncatedFramePayload {
                 frame_index: self.frame_index,
                 offset: ByteOffset::new(self.input.len() as u64),
                 size,
-                remaining: remaining_payload,
-            });
-        }
-        let payload_end = payload_start.saturating_add(size_usize);
-        let payload =
-            self.input
-                .get(payload_start..payload_end)
-                .ok_or(IvfError::TruncatedFramePayload {
-                    frame_index: self.frame_index,
-                    offset: ByteOffset::new(self.input.len() as u64),
-                    size,
-                    remaining: remaining_payload,
-                })?;
+                remaining: data.len(),
+            })?;
+        let payload_start = self.cursor + IVF_FRAME_HEADER_SIZE;
         let frame = IvfFrame {
             index: self.frame_index,
             header_offset: ByteOffset::new(self.cursor as u64),
@@ -186,8 +171,8 @@ impl<'a> IvfFrameCursor<'a> {
             pts,
             payload,
         };
-        self.cursor = payload_end;
-        self.frame_index = self.frame_index.saturating_add(1);
+        self.cursor = payload_start + payload.len();
+        self.frame_index += 1;
         Ok(IvfFrameRead::Frame(frame))
     }
 }
@@ -378,44 +363,33 @@ pub fn parse_ivf_header(input: &[u8]) -> Result<IvfHeader, IvfError> {
 /// Parses an IVF stream, retaining frames parsed before the first structural container error.
 #[must_use]
 pub fn parse_ivf_partial(input: &[u8]) -> PartialIvfParse<'_> {
+    let mut parsed = PartialIvfParse {
+        header: None,
+        frames: Vec::new(),
+        warnings: Vec::new(),
+        error: None,
+    };
     let header = match parse_ivf_header(input) {
         Ok(header) => header,
         Err(error) => {
-            return PartialIvfParse {
-                header: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                error: Some(error),
-            };
+            parsed.error = Some(error);
+            return parsed;
         }
     };
-    let mut frames = Vec::new();
-    let mut warnings = Vec::new();
+    parsed.header = Some(header);
     let mut cursor = IvfFrameCursor::new(input, header);
-    while cursor.has_remaining() {
+    loop {
         match cursor.next_frame_record() {
-            Ok(IvfFrameRead::Frame(frame)) => frames.push(frame),
-            Ok(IvfFrameRead::Warning(warning)) => {
-                warnings.push(warning);
-                break;
-            }
+            Ok(IvfFrameRead::Frame(frame)) => parsed.frames.push(frame),
+            Ok(IvfFrameRead::Warning(warning)) => parsed.warnings.push(warning),
             Ok(IvfFrameRead::End) => break,
             Err(error) => {
-                return PartialIvfParse {
-                    header: Some(header),
-                    frames,
-                    warnings,
-                    error: Some(error),
-                };
+                parsed.error = Some(error);
+                break;
             }
         }
     }
-    PartialIvfParse {
-        header: Some(header),
-        frames,
-        warnings,
-        error: None,
-    }
+    parsed
 }
 
 /// Writes a baseline 32-byte IVF header.
@@ -595,6 +569,25 @@ mod tests {
             }]
         );
     }
+    #[test]
+    fn cursor_consumes_a_trailing_warning_only_once() {
+        let mut bytes = header_bytes();
+        write_ivf_frame(&mut bytes, 0, &[]).unwrap();
+        bytes.push(5);
+        let mut cursor = IvfFrameCursor::new(&bytes, parse_ivf_header(&bytes).unwrap());
+        assert!(matches!(
+            cursor.next_frame_record(),
+            Ok(IvfFrameRead::Frame(_))
+        ));
+        assert!(cursor.has_remaining());
+        assert!(matches!(
+            cursor.next_frame_record(),
+            Ok(IvfFrameRead::Warning(_))
+        ));
+        assert!(!cursor.has_remaining());
+        assert_eq!(cursor.next_frame_record(), Ok(IvfFrameRead::End));
+    }
+
     #[test]
     fn truncated_initial_frame_header_is_error() {
         let mut bytes = header_bytes();

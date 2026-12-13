@@ -19,7 +19,7 @@ fn core_output_class(core: Option<&FrameHeaderCore>) -> Option<bool> {
     }
 }
 
-fn frame_seg_role(
+pub(super) fn frame_seg_role(
     obu_type: ObuType,
     is_first_tile_group: Option<bool>,
     output: Option<bool>,
@@ -37,14 +37,12 @@ fn frame_seg_role(
 }
 
 impl ValidatorContext {
-    pub(super) fn prelim_seg_role_for_frame(
-        obu_type: ObuType,
+    pub(super) fn seg_role_for(
+        &self,
+        obu: &ObuEnvelope<'_>,
         is_first_tile_group: Option<bool>,
+        core: Option<&FrameHeaderCore>,
     ) -> SegRole {
-        frame_seg_role(obu_type, is_first_tile_group, None)
-    }
-
-    pub(super) fn seg_role_for(&self, obu: &ObuEnvelope<'_>, frame: &ObservedFrame) -> SegRole {
         match obu.header.obu_type {
             ObuType::ContentInterpretation => SegRole::ContentInterpretation,
             ObuType::MultiFrameHeader => SegRole::MultiFrameHeader,
@@ -57,11 +55,7 @@ impl ValidatorContext {
             ObuType::BridgeFrame => SegRole::BridgeFrame {
                 output: self.bridge_output_class(obu),
             },
-            t => frame_seg_role(
-                t,
-                frame.is_first_tile_group,
-                core_output_class(frame.core.as_ref()),
-            ),
+            t => frame_seg_role(t, is_first_tile_group, core_output_class(core)),
         }
     }
 
@@ -107,32 +101,22 @@ impl ValidatorContext {
         &self,
         obu: &ObuEnvelope<'_>,
         core: Option<&FrameHeaderCore>,
+        role: SegRole,
         boundary: Option<FrameBoundary>,
-    ) -> (FrameFacts, Option<u32>) {
-        let obu_type = obu.header.obu_type;
-        let type_decided = if obu_type == ObuType::BridgeFrame {
-            self.bridge_output_class(obu)
-        } else {
-            type_decided_output(obu_type)
-        };
-        let (flag_output, order_hint, bits) = core.map_or((None, None, None), |core| {
-            let bits = self
-                .active_sequence_for(obu.header.extended_layer_id)
-                .and_then(|seq| seq.inter.as_ref())
-                .map(|inter| u32::from(inter.order_hint_bits));
-            (core_output_class(Some(core)), core.order_hint_lsb, bits)
-        });
-        (
-            FrameFacts {
-                obu_type,
-                boundary: boundary.unwrap_or(FrameBoundary::OpensNewUnit),
-                output: type_decided.or(flag_output),
-                order_hint,
-                order_hint_bits: bits,
-                leadingness: frame_leadingness(obu_type),
+    ) -> FrameFacts {
+        let order_hint_bits = core
+            .and_then(|_| self.active_sequence_for(obu.header.extended_layer_id))
+            .and_then(|seq| seq.inter.as_ref())
+            .map(|inter| u32::from(inter.order_hint_bits));
+        FrameFacts {
+            boundary: boundary.unwrap_or(FrameBoundary::OpensNewUnit),
+            output: match role {
+                SegRole::BridgeFrame { output: None } => core_output_class(core),
+                _ => role.output(),
             },
-            bits,
-        )
+            order_hint: core.and_then(|core| core.order_hint_lsb),
+            order_hint_bits,
+        }
     }
 }
 

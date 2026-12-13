@@ -266,7 +266,7 @@ impl OutputScheduler {
             self.suppressed.push(frame_index);
         }
     }
-    pub(super) fn emit(&mut self, frame_index: usize, newly: &mut Vec<usize>) {
+    fn emit(&mut self, frame_index: usize, newly: &mut Vec<usize>) {
         if !self.emitted.contains(&frame_index) {
             self.emitted.push(frame_index);
             if !self.suppressed.contains(&frame_index) {
@@ -280,13 +280,13 @@ impl OutputScheduler {
             }
         }
     }
-    pub(super) fn flush_lower_than(&mut self, ordering: u64, newly: &mut Vec<usize>) {
+    pub(super) fn flush_lower_than(&mut self, limit: Option<u64>, newly: &mut Vec<usize>) {
         loop {
             let next = self
                 .pending
                 .iter()
                 .flatten()
-                .filter(|(_, held)| *held < ordering)
+                .filter(|(_, held)| limit.is_none_or(|ordering| *held < ordering))
                 .min_by_key(|&&(frame_index, held)| (held, frame_index))
                 .copied();
             let Some((frame_index, _)) = next else {
@@ -295,7 +295,7 @@ impl OutputScheduler {
             self.emit(frame_index, newly);
         }
     }
-    pub(super) fn output_successive(&mut self, ordering: u64, newly: &mut Vec<usize>) {
+    fn output_successive(&mut self, ordering: u64, newly: &mut Vec<usize>) {
         let mut target = ordering.saturating_add(1);
         loop {
             let held = |(_, at): &&(usize, u64)| *at == target;
@@ -319,7 +319,7 @@ impl OutputScheduler {
     }
 
     fn immediate_into(&mut self, frame_index: usize, ordering: u64, newly: &mut Vec<usize>) {
-        self.flush_lower_than(ordering, newly);
+        self.flush_lower_than(Some(ordering), newly);
         self.emit(frame_index, newly);
         self.output_successive(ordering, newly);
     }
@@ -339,9 +339,7 @@ impl OutputScheduler {
                 continue;
             }
             if let Some((held_index, held_ordering)) = self.pending[slot] {
-                self.flush_lower_than(held_ordering, &mut newly);
-                self.emit(held_index, &mut newly);
-                self.output_successive(held_ordering, &mut newly);
+                self.immediate_into(held_index, held_ordering, &mut newly);
             }
             let valid = !is_key_or_switch || first;
             self.pending[slot] = (implicit && valid && !self.emitted.contains(&frame_index))
@@ -366,7 +364,7 @@ impl OutputScheduler {
     }
     pub(super) fn flush_all(&mut self) -> Vec<usize> {
         let mut newly = Vec::new();
-        self.flush_lower_than(u64::MAX, &mut newly);
+        self.flush_lower_than(Some(u64::MAX), &mut newly);
         newly
     }
     pub(super) fn prepare_for_frame(
@@ -380,19 +378,8 @@ impl OutputScheduler {
         self.open_loop_active = false;
         let limit = self.open_loop_order_hint.take();
         let mut newly = Vec::new();
-        loop {
-            let next = self
-                .pending
-                .iter()
-                .flatten()
-                .filter(|(_, ordering)| limit.is_none_or(|limit| *ordering < limit))
-                .min_by_key(|&&(frame_index, ordering)| (ordering, frame_index))
-                .copied();
-            let Some((frame_index, _)) = next else {
-                return newly;
-            };
-            self.emit(frame_index, &mut newly);
-        }
+        self.flush_lower_than(limit, &mut newly);
+        newly
     }
     pub(super) fn note_frame(
         &mut self,
@@ -425,16 +412,12 @@ impl OutputScheduler {
             };
             self.immediate_into(frame_index, ordering, &mut newly);
         }
-        for &slot in slots {
-            if let Some(pending) = self.pending.get_mut(slot) {
-                *pending = None;
-            }
-        }
         newly
     }
     pub(super) fn start_new_sequence(&mut self, num_slots: usize) -> Vec<usize> {
         let newly = self.flush_all();
-        self.pending = vec![None; num_slots];
+        self.pending.clear();
+        self.pending.resize(num_slots, None);
         self.suppressed.clear();
         self.open_loop_active = false;
         self.open_loop_order_hint = None;
@@ -544,6 +527,23 @@ mod open_loop_tests {
         assert_eq!(emitted, vec![11, 10, 12]);
         assert!(scheduler.pending.iter().all(Option::is_none));
     }
+    #[test]
+    fn unrestricted_boundary_includes_the_last_hint_and_clears_aliases() {
+        let mut scheduler = OutputScheduler::new(3);
+        scheduler.pending = vec![
+            Some((9, u64::MAX)),
+            Some((8, u64::MAX)),
+            Some((9, u64::MAX)),
+        ];
+        scheduler.note_frame(ObuType::OpenLoopKey, true, 0, false, false);
+        assert!(scheduler.flush_all().is_empty());
+        assert_eq!(
+            scheduler.prepare_for_frame(ObuType::RegularTileGroup, true),
+            [8, 9]
+        );
+        assert!(scheduler.pending.iter().all(Option::is_none));
+    }
+
     #[test]
     fn open_loop_tu_limit_flushes_all_embedded_layers_below_tu_hint_only() {
         let max_mlayer = EmbeddedLayerId::from_bits(1);

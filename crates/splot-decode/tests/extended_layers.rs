@@ -479,6 +479,42 @@ fn streaming_chunks_thread_counts_and_flush_recovery() {
 }
 
 #[test]
+fn skipped_leading_layer_rejects_a_frame_prefix_after_the_last_frame() {
+    let units = temporal_units(XLAYER3_7_ISOLATION);
+    let obus = parse_annex_b_obus(&units[0]).unwrap();
+    let mut leading = BitWriter::new();
+    for obu in &obus {
+        if obu.header.obu_type == ObuType::TemporalDelimiter
+            || obu.header.extended_layer_id.get() == 3
+        {
+            write_obu(&mut leading, obu.header, obu.payload);
+        }
+    }
+    let grain = obus
+        .iter()
+        .find(|obu| obu.header.obu_type == ObuType::FilmGrain)
+        .unwrap();
+    write_obu(&mut leading, grain.header, grain.payload);
+    let mut bytes = leading.into_bytes();
+    let offset = parse_annex_b_obus(&bytes).unwrap().last().unwrap().offset;
+    bytes.extend_from_slice(XLAYER3_7_ISOLATION);
+    for layer in [3, 7] {
+        let options = DecodeOptions::default().with_extended_layer_selection(
+            ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(layer)),
+        );
+        assert!(
+            matches!(
+                context(1, 1).decode_hash_report_bytes(&bytes, options),
+                Err(DecodeError::UnsupportedFeature { unsupported })
+                    if unsupported.reason() == "unexpected_leading_obu_after_key"
+                        && unsupported.byte_offset() == Some(offset)
+            ),
+            "selected layer {layer}"
+        );
+    }
+}
+
+#[test]
 fn global_metadata_group_targets_single_xlayer_only() {
     let mut mg_payload = vec![
         0x00, // is_suffix=0, necessity=0, app_id=0

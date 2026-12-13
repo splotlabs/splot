@@ -17,7 +17,7 @@ use splot_core::headers::content_interpretation::ContentInterpretation;
 use splot_core::headers::frame::FrameType;
 use splot_core::headers::metadata::MetadataUnit;
 use splot_core::ivf::IvfHeader;
-use splot_core::simd::{ResolvedBackend, SelectedBackend, SimdBackend, SimdPolicy};
+use splot_core::simd::{SelectedBackend, SimdBackend, SimdPolicy};
 use splot_core::span::ByteOffset;
 use splot_core::types::TemporalLayerId;
 use splot_parallel::{FrameDelay, ThreadCount};
@@ -474,7 +474,6 @@ impl Drop for Picture {
 #[derive(Debug)]
 pub struct Decoder {
     shared: Arc<Shared>,
-    limits: DecodeLimits,
     selected_backend: SelectedBackend,
     buffers: Vec<Arc<Vec<u8>>>,
     /// Joined by [`Decoder::drop`], which waits for the driver to stop.
@@ -483,6 +482,7 @@ pub struct Decoder {
 
 #[derive(Debug)]
 struct Shared {
+    options: DecodeOptions,
     state: Mutex<State>,
     /// Wakes a caller that waits for a picture or for the driver to stop.
     caller: Condvar,
@@ -576,54 +576,23 @@ impl Drop for DriverGuard {
     }
 }
 
-struct DriverLaunch {
-    observer: Option<Box<dyn DecodeObserver>>,
-    #[cfg(feature = "block-evidence")]
-    block_evidence: Option<Arc<BlockEvidenceState>>,
-    atlases: crate::ExternalAtlases,
-    shared: Arc<Shared>,
-    limits: DecodeLimits,
-    skip_film_grain: bool,
-    temporal_layer_selection: TemporalLayerSelection,
-    embedded_layer_selection: EmbeddedLayerSelection,
-    extended_layer_selection: ExtendedLayerSelection,
-    operating_point_selection: OperatingPointSelection,
-    frame_delay: core::num::NonZeroUsize,
-    rows: Option<Arc<crate::pipeline::DecoderRowScheduler>>,
-    resolved: ResolvedBackend,
-}
-
-fn run_driver_session(launch: DriverLaunch) {
-    let options = DecodeOptions::new(launch.limits)
-        .with_skip_film_grain(launch.skip_film_grain)
-        .with_temporal_layer_selection(launch.temporal_layer_selection)
-        .with_embedded_layer_selection(launch.embedded_layer_selection)
-        .with_extended_layer_selection(launch.extended_layer_selection)
-        .with_operating_point_selection(launch.operating_point_selection);
-    let guard = DriverGuard(launch.shared);
-    let mut session =
-        DecodeSession::detaching_held(launch.frame_delay, launch.rows, launch.resolved);
-    session.external_atlases = launch.atlases;
-    session.observer = launch.observer;
-    #[cfg(feature = "block-evidence")]
-    {
-        session.block_evidence = launch.block_evidence;
-    }
+fn run_driver_session(shared: &Shared, session: &DecodeSession) {
+    let options = &shared.options;
     loop {
-        let mut units = ChannelUnits(Arc::clone(&guard.0));
+        let mut units = shared;
         let result = crate::pipeline::emit_frames(
             &mut units,
-            &options,
-            &session,
+            options,
+            session,
             crate::pipeline::OutputProgress::Independent,
             |_| Ok(()),
             |frame, samples, pool| {
-                guard.0.push_picture(Picture::new(
+                shared.push_picture(Picture::new(
                     frame,
                     samples,
                     session.backend().backend(),
                     pool,
-                    &options,
+                    options,
                 ));
                 Ok(())
             },
@@ -632,7 +601,7 @@ fn run_driver_session(launch: DriverLaunch) {
         if let Some(evidence) = &session.block_evidence {
             evidence.finish(result.is_ok());
         }
-        if !guard.0.park(result) {
+        if !shared.park(result) {
             break;
         }
     }
@@ -725,14 +694,13 @@ impl Decoder {
         observer: Option<Box<dyn DecodeObserver>>,
         #[cfg(feature = "block-evidence")] block_evidence: Option<Arc<BlockEvidenceState>>,
     ) -> Result<Self> {
-        settings.temporal_layer_selection.validate()?;
-        settings.embedded_layer_selection.validate()?;
-        settings.extended_layer_selection.validate()?;
-        settings.operating_point_selection.validate_with(
-            settings.temporal_layer_selection,
-            settings.embedded_layer_selection,
-            settings.extended_layer_selection,
-        )?;
+        let options = DecodeOptions::new(settings.limits)
+            .with_skip_film_grain(settings.skip_film_grain)
+            .with_temporal_layer_selection(settings.temporal_layer_selection)
+            .with_embedded_layer_selection(settings.embedded_layer_selection)
+            .with_extended_layer_selection(settings.extended_layer_selection)
+            .with_operating_point_selection(settings.operating_point_selection);
+        options.validate_selections()?;
         let resolved = splot_core::simd::resolve_backend(settings.simd_policy)?;
         let selected_backend = resolved.kind();
         let threads = settings.threads.resolve();
@@ -743,6 +711,7 @@ impl Decoder {
         input.try_reserve_exact(capacity)?;
         output.try_reserve_exact(capacity.saturating_add(MAX_OUTPUTS_PER_UNIT))?;
         let shared = Arc::new(Shared {
+            options,
             state: Mutex::new(State {
                 input,
                 input_capacity: capacity,
@@ -761,27 +730,19 @@ impl Decoder {
         });
         let driver = Arc::clone(&shared);
         let rows = crate::pipeline::row_scheduler(threads, resolved)?;
-        let launch = DriverLaunch {
-            observer,
+        let driver = splot_parallel::spawn_thread("splot-driver", move || {
+            let guard = DriverGuard(driver);
+            let mut session = DecodeSession::detaching_held(frame_delay, rows, resolved);
+            session.external_atlases = atlases;
+            session.observer = observer;
             #[cfg(feature = "block-evidence")]
-            block_evidence,
-            atlases,
-            shared: driver,
-            limits: settings.limits,
-            skip_film_grain: settings.skip_film_grain,
-            temporal_layer_selection: settings.temporal_layer_selection,
-            embedded_layer_selection: settings.embedded_layer_selection,
-            extended_layer_selection: settings.extended_layer_selection,
-            operating_point_selection: settings.operating_point_selection,
-            frame_delay,
-            rows,
-            resolved,
-        };
-        let driver =
-            splot_parallel::spawn_thread("splot-driver", move || run_driver_session(launch))?;
+            {
+                session.block_evidence = block_evidence;
+            }
+            run_driver_session(&guard.0, &session);
+        })?;
         Ok(Self {
             shared,
-            limits: settings.limits,
             selected_backend,
             buffers: Vec::new(),
             driver: Some(driver),
@@ -814,7 +775,10 @@ impl Decoder {
             }
             let base = state.sent_bytes;
             let sent = base.saturating_add(data.len() as u64);
-            self.limits.ensure(DecodeLimitName::MaxInputBytes, sent)?;
+            self.shared
+                .options
+                .limits()
+                .ensure(DecodeLimitName::MaxInputBytes, sent)?;
             (base, sent)
         };
         let bytes = UnitBytes::new(fill_buffer(&mut self.buffers, data), base);
@@ -931,12 +895,9 @@ impl Shared {
 }
 
 /// The temporal units a caller sent, read by the decode loop on the pool.
-struct ChannelUnits(Arc<Shared>);
-
-impl UnitSource for ChannelUnits {
+impl UnitSource for &Shared {
     fn next_unit(&mut self, _: &mut Vec<Arc<Vec<u8>>>) -> Result<Option<SourceUnit>> {
-        let shared = &self.0;
-        let mut state = shared.state.lock();
+        let mut state = self.state.lock();
         loop {
             if state.closing || state.flushing {
                 return Ok(None);
@@ -944,14 +905,14 @@ impl UnitSource for ChannelUnits {
             if state.output.len() < state.output_capacity {
                 if let Some(unit) = state.input.pop_front() {
                     drop(state);
-                    shared.caller.notify_all();
+                    self.caller.notify_all();
                     return Ok(Some(unit));
                 }
                 if state.draining {
                     return Ok(None);
                 }
             }
-            shared.driver.wait(&mut state);
+            self.driver.wait(&mut state);
         }
     }
 
@@ -960,8 +921,7 @@ impl UnitSource for ChannelUnits {
     }
 
     fn await_input(&mut self) -> bool {
-        let shared = &self.0;
-        let mut state = shared.state.lock();
+        let mut state = self.state.lock();
         loop {
             let ready = state.output.len() < state.output_capacity && !state.input.is_empty();
             if ready || state.closing || state.flushing || state.draining {
@@ -975,12 +935,12 @@ impl UnitSource for ChannelUnits {
                     }
                     Settle::Running => {
                         state.settle = Settle::Done;
-                        shared.caller.notify_all();
+                        self.caller.notify_all();
                     }
                     Settle::Idle | Settle::Done => {}
                 }
             }
-            shared.driver.wait(&mut state);
+            self.driver.wait(&mut state);
         }
     }
 }

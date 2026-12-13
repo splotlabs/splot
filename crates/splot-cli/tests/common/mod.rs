@@ -36,6 +36,36 @@ pub(crate) fn splot(args: &[&str]) -> Output {
         .expect("failed to run the splot binary")
 }
 
+pub(crate) fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+fn run_fixture(command: &str, name: &str, flags: &[&str]) -> Output {
+    let path = fixture(name);
+    let mut args = Vec::with_capacity(flags.len() + 2);
+    args.push(command);
+    args.extend_from_slice(flags);
+    args.push(path.to_str().expect("fixture path is UTF-8"));
+    splot(&args)
+}
+
+pub(crate) fn validate(name: &str, flags: &[&str]) -> Output {
+    run_fixture("validate", name, flags)
+}
+
+pub(crate) fn inspect(name: &str, flags: &[&str]) -> String {
+    let out = run_fixture("inspect", name, flags);
+    assert!(
+        out.status.success(),
+        "`splot inspect {flags:?} {name}` exited with {:?}; stderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    String::from_utf8(out.stdout).expect("inspect stdout is valid UTF-8")
+}
+
 pub(crate) fn temp_path(stem: &str, extension: &str) -> PathBuf {
     let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()

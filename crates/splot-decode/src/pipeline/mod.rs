@@ -892,7 +892,7 @@ fn observe_global_and_cmvs(
     xlayers: &mut XLayerTable,
     prefix_obus: &[ObuEnvelope<'_>],
     unit: &crate::bitstream::byte_stream::UnitBytes,
-    checked_rap_flags: Option<(bool, bool)>,
+    stream: &RuntimeStream<'_>,
     options: &DecodeOptions,
     frames: &FrameStore,
     emission_queue: &mut EmissionQueue<'_>,
@@ -905,11 +905,7 @@ fn observe_global_and_cmvs(
         || prefix_obus.iter().any(|env| {
             env.header.obu_type == ObuType::Msdo && env.header.extended_layer_id.is_global()
         }) {
-        if let Some(flags) = checked_rap_flags {
-            flags
-        } else {
-            unit_rap_flags(unit)?
-        }
+        stream.rap_flags(unit)?
     } else {
         (false, false)
     };
@@ -955,11 +951,11 @@ fn decode_frames_in_order(
     let mut key_candidate = stream.first_candidate()?;
     if key_candidate.is_err() {
         let mut scan_buffer = recycle(core::mem::take(obu_storage));
-        if stream.unit_only_filtered_unselected_xlayer(&leading_unit, &mut scan_buffer) {
+        if let Some((tu_has_rap, tu_has_clk)) =
+            stream.skipped_leading_unit(&leading_unit, &mut scan_buffer)?
+        {
             skipped_unselected_leading = true;
-            let (tu_has_rap, tu_has_clk) = unit_rap_flags(&leading_unit)?;
-            let filtered = stream.obus(&leading_unit, &mut scan_buffer)?;
-            xlayers.observe_global_obus(filtered, true, tu_has_rap, tu_has_clk, None)?;
+            xlayers.observe_global_obus(&scan_buffer, true, tu_has_rap, tu_has_clk, None)?;
             *obu_storage = recycle(scan_buffer);
             if let Some((candidate, unit)) = stream.candidate(
                 obu_storage,
@@ -1050,7 +1046,7 @@ fn decode_frames_in_order(
                 &mut xlayers,
                 prefix_obus,
                 &unit,
-                stream.checked_rap_flags(),
+                &stream,
                 options,
                 frames,
                 emission_queue,
@@ -1084,7 +1080,7 @@ fn decode_frames_in_order(
                     &mut xlayers,
                     sef_prefix_obus,
                     &unit,
-                    stream.checked_rap_flags(),
+                    &stream,
                     options,
                     frames,
                     emission_queue,
@@ -1096,7 +1092,7 @@ fn decode_frames_in_order(
                 xlayers.note_celu_order(candidate_xlayer, sef_envelope.offset)?;
                 xlayers.observe_other_non_global_prefix(sef_prefix_obus, candidate_xlayer)?;
                 if !xlayers.contains(candidate_xlayer) {
-                    let (tu_has_rap, _) = unit_rap_flags(&unit)?;
+                    let (tu_has_rap, _) = stream.rap_flags(&unit)?;
                     if xlayers.should_skip_pre_rap_frame(candidate_xlayer, tu_has_rap) {
                         xlayers.note_pre_rap_local_lcr(sef_prefix_obus, candidate_xlayer);
                         *obu_storage = recycle(obu_buffer);
@@ -1313,7 +1309,7 @@ fn decode_frames_in_order(
                     &mut xlayers,
                     inter_prefix_obus,
                     &unit,
-                    stream.checked_rap_flags(),
+                    &stream,
                     options,
                     frames,
                     emission_queue,
@@ -1327,7 +1323,7 @@ fn decode_frames_in_order(
                 let initializing_layer = !xlayers.contains(candidate_xlayer);
                 if initializing_layer {
                     if next_candidate.obu_type() != ObuType::RasFrame {
-                        let (tu_has_rap, _) = unit_rap_flags(&unit)?;
+                        let (tu_has_rap, _) = stream.rap_flags(&unit)?;
                         if xlayers.should_skip_pre_rap_frame(candidate_xlayer, tu_has_rap) {
                             xlayers.note_pre_rap_local_lcr(inter_prefix_obus, candidate_xlayer);
                             *obu_storage = recycle(obu_buffer);
@@ -1779,7 +1775,7 @@ fn decode_frames_in_order(
                     &mut xlayers,
                     key_prefix_obus,
                     &unit,
-                    stream.checked_rap_flags(),
+                    &stream,
                     options,
                     frames,
                     emission_queue,

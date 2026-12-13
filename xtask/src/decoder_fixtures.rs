@@ -10,8 +10,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use crate::util::load_toml;
-use crate::util::sha256_hex;
+use crate::util::{load_toml, sha256_hex};
 
 const MANIFEST: &str = "tests/conformance/decoder-oracle.toml";
 const TAXONOMY: &str = "tests/conformance/decoder-oracle-coverage.toml";
@@ -76,25 +75,23 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
     }
     let vectors = root.join(&manifest.vectors_dir);
     let mut ids: BTreeSet<&str> = BTreeSet::new();
-    let mut by_bytes: BTreeMap<&str, (&str, BTreeSet<&str>)> = BTreeMap::new();
+    let mut by_bytes = BTreeMap::new();
     for fx in &manifest.fixture {
         if !ids.insert(&fx.id) {
             bail!("duplicate fixture id {}", fx.id);
         }
-        let features: BTreeSet<&str> = fx.features.iter().map(String::as_str).collect();
-        if let Some((other, other_features)) = by_bytes.get(fx.ivf_sha256.as_str())
-            && *other_features != features
+        let first = *by_bytes.entry(fx.ivf_sha256.as_str()).or_insert(fx);
+        if first.features != fx.features
+            && first.features.iter().collect::<BTreeSet<_>>() != fx.features.iter().collect()
         {
             bail!(
-                "fixtures {other} and {} are byte-identical but claim different features: a clone \
+                "fixtures {} and {} are byte-identical but claim different features: a clone \
                  cannot exercise a distinct tool — regenerate so the tool is in the bytes, or drop \
                  the unearned feature",
+                first.id,
                 fx.id
             );
         }
-        by_bytes
-            .entry(fx.ivf_sha256.as_str())
-            .or_insert((&fx.id, features));
         for h in [&fx.ivf_sha256, &fx.avm_raw_sha256] {
             if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
                 bail!("fixture {}: bad sha256 {h:?}", fx.id);

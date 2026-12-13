@@ -733,9 +733,10 @@ mod tests {
     }
     #[test]
     fn annexb_truncated_payload_yields_partial_tail() {
-        let data = [0x05, 0x08];
-        let units = collect_annexb_units(&data);
-        assert_eq!(units, vec![(0, vec![0x05, 0x08])]);
+        for data in [[0x05, 0x08], [0x81, 0x80]] {
+            let units = collect_annexb_units(&data);
+            assert_eq!(units, vec![(0, data.to_vec())]);
+        }
     }
     #[test]
     fn ivf_yields_frame_payload_with_offset() {

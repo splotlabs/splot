@@ -5,34 +5,13 @@
 
 #![expect(clippy::expect_used)]
 
-use std::path::Path;
-use std::process::Command;
-
-fn inspect_text(fixture: &str, mode: &[&str]) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(fixture);
-    let mut args = vec!["inspect"];
-    args.extend_from_slice(mode);
-    args.push(path.to_str().expect("fixture path is UTF-8"));
-    let out = Command::new(env!("CARGO_BIN_EXE_splot"))
-        .args(&args)
-        .output()
-        .expect("failed to run the splot binary");
-    assert!(
-        out.status.success(),
-        "`splot inspect {mode:?} {fixture}` exited with {:?}; stderr: {}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    String::from_utf8(out.stdout).expect("inspect stdout is valid UTF-8")
-}
+mod common;
 
 macro_rules! inspect_text_snapshot {
     ($test:ident, $name:literal, $fixture:literal, $mode:expr) => {
         #[test]
         fn $test() {
-            insta::assert_snapshot!($name, inspect_text($fixture, $mode));
+            insta::assert_snapshot!($name, common::inspect($fixture, $mode));
         }
     };
 }

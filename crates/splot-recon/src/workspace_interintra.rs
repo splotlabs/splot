@@ -453,7 +453,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         size: IntraRectBlockSize,
         intra_len: usize,
     ) -> Result<(crate::PlaneRect, &mut CurrentFramePlane<T>)> {
-        let rect = checked_sample_block_rect(plane, x, y, size, intra_len)?;
+        let rect = checked_sample_block_rect(x, y, size, intra_len)?;
         let target = self.plane_mut(plane)?;
         let rect = target.clamp_rect_to_storage(rect)?;
         Ok((rect, target))

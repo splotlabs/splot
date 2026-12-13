@@ -235,6 +235,7 @@ impl RetainedDecode {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct FrameEntry {
     pub(super) index: usize,
     pub(super) frame: Option<PipelineFrame>,
@@ -256,14 +257,7 @@ impl FrameStore {
     pub(super) fn new(depth: usize) -> Self {
         Self {
             entries: (0..=2 * MAX_REF_FRAMES + depth)
-                .map(|_| FrameEntry {
-                    index: 0,
-                    frame: None,
-                    motion: None,
-                    products: None,
-                    core: None,
-                    retired: None,
-                })
+                .map(|_| FrameEntry::default())
                 .collect(),
             count: 0,
             retained_bytes: 0,
@@ -276,15 +270,8 @@ impl FrameStore {
             return;
         }
         let target = 2 * MAX_REF_FRAMES * layer_count + depth + 1;
-        while self.entries.len() < target {
-            self.entries.push(FrameEntry {
-                index: 0,
-                frame: None,
-                motion: None,
-                products: None,
-                core: None,
-                retired: None,
-            });
+        if self.entries.len() < target {
+            self.entries.resize_with(target, FrameEntry::default);
         }
     }
     pub(crate) fn len(&self) -> usize {
@@ -371,10 +358,7 @@ impl From<Vec<Option<PipelineFrame>>> for FrameStore {
                 .map(|(index, frame)| FrameEntry {
                     index,
                     frame,
-                    motion: None,
-                    products: None,
-                    core: None,
-                    retired: None,
+                    ..FrameEntry::default()
                 })
                 .collect(),
             retained_bytes: 0,

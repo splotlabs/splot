@@ -39,7 +39,7 @@ impl OwnedFramePlaneRect {
     }
 
     fn ensure_rect(&self, rect: PlaneRect) -> Result<()> {
-        ensure_surface_rect(self.plane, self.rect, rect)
+        ensure_surface_rect(self.rect, rect)
     }
 }
 
@@ -56,8 +56,8 @@ fn publish_plane_into<T: ReconSample>(
         });
     }
     target.ensure_rect(region.rect)?;
+    let first_row = region.rect.y() - target.origin_y;
     let stride = region.rect.width();
-    let first_row = target.band_row(region.rect.y(), region.rect.height())?;
     for row in 0..region.rect.height() {
         let source = row * stride;
         let target_start = (first_row + row) * target.stride_samples() + region.rect.x();
@@ -110,34 +110,23 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     fn regions(
         info: DecodedFrameInfo,
         luma_rect: PlaneRect,
-    ) -> Result<(
-        OwnedFramePlaneRect,
-        Option<OwnedFramePlaneRect>,
-        Option<OwnedFramePlaneRect>,
-    )> {
-        let luma = info.storage_luma_size();
-        let y_size = PlaneSize::new(luma.width(), luma.height())?;
-        let chroma_size = info.pixel_format().chroma_size(luma)?;
-        let chroma_rect = match chroma_size {
-            Some(size) => Some(super::subsampled_rect(
-                luma_rect,
-                info.pixel_format().subsampling_x(),
-                info.pixel_format().subsampling_y(),
-                size,
-            )?),
-            None => None,
-        };
-        let y = OwnedFramePlaneRect::new(PlaneId::Y, y_size, luma_rect, 0)?;
-        let u = chroma_rect
-            .zip(chroma_size)
-            .map(|(rect, size)| OwnedFramePlaneRect::new(PlaneId::U, size, rect, y.end()))
+    ) -> Result<(OwnedFramePlaneRect, Option<OwnedFramePlaneRect>)> {
+        let chroma = chroma_region(info, luma_rect)?;
+        let y = OwnedFramePlaneRect::new(PlaneId::Y, info.storage_luma_size(), luma_rect, 0)?;
+        let u = chroma
+            .map(|(size, rect)| OwnedFramePlaneRect::new(PlaneId::U, size, rect, y.end()))
             .transpose()?;
-        let v = u
-            .zip(chroma_rect)
-            .zip(chroma_size)
-            .map(|((u, rect), size)| OwnedFramePlaneRect::new(PlaneId::V, size, rect, u.end()))
-            .transpose()?;
-        Ok((y, u, v))
+        Ok((y, u))
+    }
+
+    fn set_regions(&mut self, y: OwnedFramePlaneRect, u: Option<OwnedFramePlaneRect>) {
+        self.y = y;
+        self.u = u;
+        self.v = u.map(|u| OwnedFramePlaneRect {
+            plane: PlaneId::V,
+            start: u.end(),
+            ..u
+        });
     }
 
     /// Allocates one tightly packed rectangular reconstruction target for a decode that selected `kernels`.
@@ -174,8 +163,8 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     /// Points this rectangle's storage at another region of the same frame.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn retarget(&mut self, luma_rect: PlaneRect) -> Result<()> {
-        let (y, u, v) = Self::regions(self.info, luma_rect)?;
-        let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
+        let (y, u) = Self::regions(self.info, luma_rect)?;
+        let total = Self::sample_count(y, u);
         if total != self.active_len() {
             return Err(ReconError::WorkspaceRectOutOfBounds {
                 plane: PlaneId::Y,
@@ -183,17 +172,17 @@ impl<T: ReconSample> OwnedFrameRect<T> {
                 rect: luma_rect.into(),
             });
         }
-        self.y = y;
-        self.u = u;
-        self.v = v;
+        self.set_regions(y, u);
         Ok(())
+    }
+
+    fn sample_count(y: OwnedFramePlaneRect, u: Option<OwnedFramePlaneRect>) -> usize {
+        u.map_or_else(|| y.end(), |u| u.end().saturating_add(u.len))
     }
 
     #[inline]
     fn active_len(&self) -> usize {
-        self.v
-            .or(self.u)
-            .map_or_else(|| self.y.end(), |last| last.end())
+        Self::sample_count(self.y, self.u)
     }
 
     /// Lays this rectangle out over another one, keeping the sample storage.
@@ -204,8 +193,8 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         kernels: crate::KernelSelection,
         luma_rect: PlaneRect,
     ) -> Result<()> {
-        let (y, u, v) = Self::regions(info, luma_rect)?;
-        let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
+        let (y, u) = Self::regions(info, luma_rect)?;
+        let total = Self::sample_count(y, u);
         let prev_len = self.samples.len();
         if prev_len < total {
             self.samples
@@ -218,9 +207,7 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         }
         self.info = info;
         self.kernels = kernels;
-        self.y = y;
-        self.u = u;
-        self.v = v;
+        self.set_regions(y, u);
         Ok(())
     }
 

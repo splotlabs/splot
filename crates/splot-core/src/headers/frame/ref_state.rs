@@ -592,6 +592,23 @@ mod tests {
     }
 
     #[test]
+    fn saved_motion_refresh_keeps_the_previous_snapshot() {
+        let mut state = ReferenceHeaderState::empty(3);
+        let (_, mut hints, params) = IDENTITY_GLOBAL_MOTION;
+        state.set_saved_gm(7, false, hints, params);
+        assert!(state.saved_gm.is_none());
+        hints[0] = 4;
+        state.set_saved_gm(0b1111, false, hints, params);
+        let previous = state.clone();
+        hints[0] = 9;
+        state.set_saved_gm(0b110, true, hints, params);
+        assert_eq!(previous.saved_gm_for(1).0[0], 4);
+        assert_eq!(state.saved_gm_for(1).0[0], 9);
+        assert_eq!(state.saved_gm_for(2).0[0], 4);
+        assert_eq!(state.saved_gm_for(3).0[0], 0);
+    }
+
+    #[test]
     fn restrict_for_switch_follows_spec_presence_direction() {
         use crate::headers::sequence::MLayerDependencyMap;
 
