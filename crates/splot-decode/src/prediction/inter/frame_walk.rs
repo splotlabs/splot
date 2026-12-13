@@ -864,7 +864,6 @@ fn scheduled_recon_band<T: ReconSample>(
     spare: &mut Option<CurrentFrameWorkspace<T>>,
 ) -> Result<Option<CurrentFrameWorkspace<T>>> {
     if !block::global_intrabc_enabled(intrabc) {
-        *spare = None;
         return Ok(None);
     }
     Ok(Some(CurrentFrameWorkspace::new_band(
@@ -924,5 +923,12 @@ mod tests {
             .expect("global intrabc")
             .expect("global intrabc allocates full band");
         assert_eq!(band.info(), info);
+        spare = Some(band);
+        assert!(
+            scheduled_recon_band(None, info, KernelSelection::default(), &mut spare)
+                .expect("borrowed rows")
+                .is_none()
+        );
+        assert!(spare.is_some());
     }
 }

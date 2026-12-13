@@ -386,7 +386,7 @@ impl<T: SplitSample> SplitFrame<T> {
         self.finish.get_mut().take();
         self.output_filter.get_mut().take();
         if let Some(recon) = self.recon.take() {
-            *self.workspace.get_mut() = recon.retire();
+            recon.retire_into(self.workspace.get_mut());
         }
         if Arc::get_mut(self.temporal.get_mut()).is_none() {
             return false;

@@ -813,7 +813,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         )
     }
 
-    pub(crate) fn retire(mut self) -> ScheduledTileWorkspace<T> {
+    pub(crate) fn retire_into(mut self, reusable: &mut ScheduledTileWorkspace<T>) {
         for slot in &mut self.recon.rows {
             *slot.get_mut() = TileReconRow::Taken;
         }
@@ -826,7 +826,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         filters.clear();
         let carry = core::mem::take(&mut self.frontier.get_mut().carry);
         let (recon_band, intra_prediction_scratch) = self.spare_band.into_inner();
-        ScheduledTileWorkspace {
+        *reusable = ScheduledTileWorkspace {
             payload: self.payload.into_inner().unwrap_or_default(),
             prepass_block_decoded: self.recon.prepass_block_decoded,
             grids: resolve.grids,
@@ -841,9 +841,9 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             reference: Some(self.recon.reference),
             initial_cdfs: self.recon.initial_cdfs,
             carry,
-            recon_band,
+            recon_band: recon_band.or_else(|| reusable.recon_band.take()),
             intra_prediction_scratch,
-        }
+        };
     }
 
     pub(crate) const fn len(&self) -> usize {

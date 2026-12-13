@@ -2030,9 +2030,11 @@ fn decode_unit<'a>(
                     }
                 }
                 if !initializing_layer && let Some(layer) = xlayers.get_mut(candidate_xlayer) {
-                    layer.sequence = key_sequence;
+                    if layer.sequence != key_sequence {
+                        layer.sequence = key_sequence;
+                        layer.shared_sequence = None;
+                    }
                     layer.sequence_location = sequence_location;
-                    layer.shared_sequence = None;
                 }
                 xlayers
                     .observe_suffix_for_xlayer(frame_suffix(obus, position), candidate_xlayer)?;
