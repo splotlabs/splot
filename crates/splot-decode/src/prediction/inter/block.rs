@@ -542,10 +542,9 @@ pub(crate) fn decode_inter_blocks<T: ReconSample>(
     workspace: CurrentFrameWorkspace<T>,
     products: &mut super::FrameProductWriters,
 ) -> Result<InterBlockDecodeOutput<T>> {
-    let (payload, extra_payloads, work_units) = tile_plan.payloads_and_work_units_mut();
     let mut records = scratch.take_frame_filter_records();
     let setup = derive_inter_block_setup(
-        work_units,
+        tile_plan.work_units(),
         sequence,
         core,
         options,
@@ -600,9 +599,7 @@ pub(crate) fn decode_inter_blocks<T: ReconSample>(
         backend,
         tile_scratch,
         &mut records,
-        payload,
-        extra_payloads,
-        work_units,
+        &mut tile_plan,
         &params,
         sequence,
         core,
@@ -617,6 +614,7 @@ pub(crate) fn decode_inter_blocks<T: ReconSample>(
         segment_ids,
     )?;
     scratch.tile = Some(tile_scratch);
+    let work_units = tile_plan.work_units_mut();
     validate_bru_regions(params.bru_modes.as_deref(), work_units)?;
     let frame_cdfs = finish_frame_cdfs(&initial_frame_cdfs, work_units, products)?;
     let mut ccso_state = walked.ccso_state;

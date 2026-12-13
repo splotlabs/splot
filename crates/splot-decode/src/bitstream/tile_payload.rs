@@ -33,6 +33,7 @@ use splot_core::span::{ByteOffset, ByteSpan};
 use splot_core::symbol::CdfUpdateMode;
 use splot_core::types::ObuType;
 
+use super::byte_stream::SourceBytes;
 use crate::{DecodeLimitError, DecodeLimitName, DecodeLimitOp, DecodeLimits};
 
 pub use block_decoded_state::{TileBlockDecodedState, TileBlockDecodedStateError};
@@ -296,8 +297,8 @@ impl TileCoeffFrameFacts {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DecodeTilePayloadPlan<'a> {
-    payload: &'a [u8],
-    extra_payloads: Vec<&'a [u8]>,
+    payload: SourceBytes<'a>,
+    extra_payloads: Vec<SourceBytes<'a>>,
     work_units: Vec<DecodeTileWorkUnit>,
     reaches_last_tile_group: bool,
 }
@@ -315,16 +316,9 @@ impl<'a> DecodeTilePayloadPlan<'a> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn work_units_mut(&mut self) -> &mut [DecodeTileWorkUnit] {
         &mut self.work_units
     }
-    pub(crate) fn payloads_and_work_units_mut(
-        &mut self,
-    ) -> (&'a [u8], &[&'a [u8]], &mut [DecodeTileWorkUnit]) {
-        (self.payload, &self.extra_payloads, &mut self.work_units)
-    }
-
     /// Work unit `index` and its payload bytes.
     pub(crate) fn tile_mut(&mut self, index: usize) -> Option<(&'a [u8], &mut DecodeTileWorkUnit)> {
         let tile = self.work_units.get_mut(index)?;
@@ -341,34 +335,6 @@ impl<'a> DecodeTilePayloadPlan<'a> {
     pub(crate) fn take_work_units(&mut self) -> Vec<DecodeTileWorkUnit> {
         core::mem::take(&mut self.work_units)
     }
-    pub(crate) fn rebase_payload(
-        &mut self,
-        payload: &'a [u8],
-        base: usize,
-    ) -> Result<(), TilePayloadBoundaryError> {
-        for tile in &mut self.work_units {
-            tile.payload_range.start = tile.payload_range.start.checked_add(base).ok_or(
-                DecodeLimitError::ArithmeticOverflow {
-                    name: DecodeLimitName::MaxTilePayloadBytes,
-                    op: DecodeLimitOp::Add,
-                    left: tile.payload_range.start as u64,
-                    right: base as u64,
-                },
-            )?;
-            tile.payload_range.end = tile.payload_range.end.checked_add(base).ok_or(
-                DecodeLimitError::ArithmeticOverflow {
-                    name: DecodeLimitName::MaxTilePayloadBytes,
-                    op: DecodeLimitOp::Add,
-                    left: tile.payload_range.end as u64,
-                    right: base as u64,
-                },
-            )?;
-        }
-        self.payload = payload;
-        self.extra_payloads.clear();
-        Ok(())
-    }
-
     #[must_use]
     #[cfg(test)]
     pub(crate) const fn reaches_last_tile_group(&self) -> bool {
@@ -389,13 +355,10 @@ impl<'a> DecodeTilePayloadPlan<'a> {
                 TilePayloadMalformed::NonContiguousTileGroups { expected, actual },
             ));
         }
-        if core::ptr::eq(self.payload, continuation.payload)
-            && continuation.extra_payloads.is_empty()
+        if self.payload.base() != continuation.payload.base()
+            || !core::ptr::eq(self.payload.bytes(), continuation.payload.bytes())
+            || !continuation.extra_payloads.is_empty()
         {
-            for tile in &mut continuation.work_units {
-                tile.payload_index = 0;
-            }
-        } else {
             let payload_base = self.extra_payloads.len().saturating_add(1);
             self.extra_payloads.push(continuation.payload);
             self.extra_payloads.append(&mut continuation.extra_payloads);
@@ -445,10 +408,8 @@ pub(crate) struct DecodeTileWorkUnit {
     tile_num: u32,
     mi_row_range: core::ops::Range<u32>,
     mi_col_range: core::ops::Range<u32>,
-    payload_range: core::ops::Range<usize>,
     payload_index: usize,
     tile_byte_span: ByteSpan,
-    tile_size: u64,
     coeff_frame_facts: TileCoeffFrameFacts,
     cdf: TileCdfWorkUnitBoundary,
     /// § 5.19 `BruTileActives[ tileRow ][ tileCol ]` of a `use_bru == 1` frame; `None` when `use_bru == 0`.
@@ -467,20 +428,15 @@ impl DecodeTileWorkUnit {
         self.bru_tile_active = Some(active);
         self
     }
-    pub(crate) const fn payload_index(&self) -> usize {
-        self.payload_index
-    }
-    pub(crate) fn payload_range(&self) -> core::ops::Range<usize> {
-        self.payload_range.clone()
+    fn bytes<'a>(&self, payload: SourceBytes<'a>, extra: &[SourceBytes<'a>]) -> Option<&'a [u8]> {
+        let source = match self.payload_index {
+            0 => payload,
+            index => *extra.get(index - 1)?,
+        };
+        let span = self.tile_byte_span;
+        source.get(span.start.get(), span.end().get())
     }
 
-    fn bytes<'a>(&self, payload: &'a [u8], extra_payloads: &[&'a [u8]]) -> Option<&'a [u8]> {
-        let source = match self.payload_index {
-            0 => Some(payload),
-            index => extra_payloads.get(index - 1).copied(),
-        };
-        source?.get(self.payload_range.clone())
-    }
     #[must_use]
     pub(crate) const fn tile_num(&self) -> u32 {
         self.tile_num
@@ -503,7 +459,7 @@ impl DecodeTileWorkUnit {
 
     #[must_use]
     pub(crate) const fn tile_size(&self) -> u64 {
-        self.tile_size
+        self.tile_byte_span.len
     }
 
     #[must_use]
@@ -736,7 +692,7 @@ pub(crate) fn plan_tile_payload_boundary_with_storage<'a>(
         })?;
     for tile in &input.framing.tiles {
         let (mi_row_range, mi_col_range) = grid_ranges(input.grid, tile.tile_num)?;
-        let tile_bytes = tile_slice(
+        check_tile_range(
             input.payload,
             tile.tile_num,
             tile.tile_data_offset,
@@ -759,28 +715,12 @@ pub(crate) fn plan_tile_payload_boundary_with_storage<'a>(
             Arc::clone(&frame_cdfs),
             retained_tile_cdfs.pop(),
         );
-        let payload_start = usize::try_from(tile.tile_data_offset).map_err(|_| {
-            DecodeLimitError::HostAllocationTooLarge {
-                name: DecodeLimitName::MaxTilePayloadBytes,
-                actual: tile.tile_data_offset,
-            }
-        })?;
-        let payload_end = payload_start.checked_add(tile_bytes.len()).ok_or(
-            DecodeLimitError::ArithmeticOverflow {
-                name: DecodeLimitName::MaxTilePayloadBytes,
-                op: DecodeLimitOp::Add,
-                left: payload_start as u64,
-                right: tile_bytes.len() as u64,
-            },
-        )?;
         work_units.push(DecodeTileWorkUnit {
             tile_num: tile.tile_num,
             mi_row_range,
             mi_col_range,
-            payload_range: payload_start..payload_end,
             payload_index: 0,
             tile_byte_span,
-            tile_size: tile.tile_size,
             coeff_frame_facts: input.frame.coeff_frame_facts,
             cdf,
             bru_tile_active: None,
@@ -789,19 +729,19 @@ pub(crate) fn plan_tile_payload_boundary_with_storage<'a>(
         });
     }
     Ok(DecodeTilePayloadPlan {
-        payload: input.payload,
+        payload: SourceBytes::new(input.payload, input.payload_base.get()),
         extra_payloads: Vec::new(),
         work_units,
         reaches_last_tile_group: input.frame.is_last_tile_group,
     })
 }
 
-fn tile_slice(
+fn check_tile_range(
     payload: &[u8],
     tile_num: u32,
     tile_data_offset: u64,
     tile_size: u64,
-) -> Result<&[u8], TilePayloadBoundaryError> {
+) -> Result<(), TilePayloadBoundaryError> {
     let end =
         tile_data_offset
             .checked_add(tile_size)
@@ -821,9 +761,7 @@ fn tile_slice(
             },
         ));
     }
-    let start = tile_data_offset as usize;
-    let end = end as usize;
-    Ok(&payload[start..end])
+    Ok(())
 }
 
 fn grid_ranges(

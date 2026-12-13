@@ -21,7 +21,7 @@ use crate::bitstream::stream_plan::{
 use crate::error::{DecodeError, Result};
 use crate::{DecodeLimitName, DecodeLimits, DecodeOptions};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SourceBytes<'a> {
     bytes: &'a [u8],
     base: u64,

@@ -2109,9 +2109,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     scratch: TileDecodeScratch<T>,
     frame_filter_records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
-    payload: &[u8],
-    extra_payloads: &[&[u8]],
-    work_units: &mut [DecodeTileWorkUnit],
+    plan: &mut crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
     params: &TileWalkParams,
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
@@ -2148,21 +2146,16 @@ pub(super) fn decode_tiles<T: ReconSample>(
     frame_filter_records.clear();
     let motion = MotionFieldUnits::new(motion_field);
     let mut decoded_any = false;
-    let single_tile = work_units.len() == 1;
+    let single_tile = plan.work_units().len() == 1;
     let mut block_decoded = TileBlockDecodedState::default();
     let references =
         reference.pixel_reference_gate(super::super::named_pixel_reference_slots(core));
     let coeff_capacity =
         superblock_coefficient_capacity(sb_h4, sequence.general.chroma_format_idc)?;
     row_buffers.reserve_unit(coeff_capacity)?;
-    for tile in work_units.iter_mut() {
-        let source = if tile.payload_index() == 0 {
-            Some(payload)
-        } else {
-            extra_payloads.get(tile.payload_index() - 1).copied()
-        };
-        let tile_bytes = source
-            .and_then(|payload| payload.get(tile.payload_range()))
+    for index in 0..plan.work_units().len() {
+        let (tile_bytes, tile) = plan
+            .tile_mut(index)
             .ok_or_else(invalid_inter_tile_scheduling_state)?;
         let tile_offset = tile.tile_byte_span().start;
         reset_tile_block_decoded(
