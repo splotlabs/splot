@@ -38,6 +38,23 @@ fn discard_output_decodes_supported_fixture() {
 }
 
 #[test]
+fn rejected_prefix_preserves_the_warm_record_buffer() {
+    let ctx = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
+    let decode = |options| ctx.decode_hash_report_bytes(MINIMAL_FIXTURE, options);
+    let expected = decode(DecodeOptions::default()).unwrap();
+    let capacity = ctx.session.envelope_capacity();
+    assert!(capacity > 0);
+    let limits =
+        crate::DecodeLimits::unlimited().with_max_obus(crate::DecodeLimitThreshold::Max(1));
+    assert!(matches!(
+        decode(DecodeOptions::new(limits)),
+        Err(crate::DecodeError::Limit { source }) if source.name() == crate::DecodeLimitName::MaxObus
+    ));
+    assert_eq!(ctx.session.envelope_capacity(), capacity);
+    assert_eq!(decode(DecodeOptions::default()).unwrap(), expected);
+}
+
+#[test]
 fn a_context_reused_across_streams_decodes_like_a_new_one() {
     const STREAMS: [&[u8]; 4] = [
         include_bytes!("../../../tests/conformance/vectors/valid/syn-3frame-multiref-64x64.ivf"),

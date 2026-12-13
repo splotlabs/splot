@@ -964,14 +964,20 @@ fn decode_frames_in_order(
         eof = ByteOffset::new(bytes.end());
         let mut obus = recycle(core::mem::take(&mut retained.input_scratch.obus));
         let mut cursor = unit_obus(bytes);
-        let first = scan_record_prefix(
+        let first = match scan_record_prefix(
             &mut scan,
             &mut cursor,
             input.ivf_frame,
             options.limits(),
             record == 0,
             &mut obus,
-        )?;
+        ) {
+            Ok(first) => first,
+            Err(error) => {
+                retained.input_scratch.obus = recycle(obus);
+                return Err(error);
+            }
+        };
         let filter = scan.layer_filter();
         if first.is_none() {
             if record != 0 {

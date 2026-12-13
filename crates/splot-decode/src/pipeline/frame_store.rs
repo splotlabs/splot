@@ -188,6 +188,14 @@ impl DecodeSession {
     }
 
     #[cfg(test)]
+    pub(crate) fn envelope_capacity(&self) -> usize {
+        self.retained
+            .lock()
+            .as_ref()
+            .map_or(0, |state| state.input_scratch.obus.capacity())
+    }
+
+    #[cfg(test)]
     pub(crate) fn buffers(&self) -> Option<Arc<DecodeBuffers>> {
         self.retained
             .lock()
