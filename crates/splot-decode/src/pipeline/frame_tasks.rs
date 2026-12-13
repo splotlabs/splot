@@ -536,9 +536,6 @@ impl<T: SplitSample> SplitFrame<T> {
         )?;
         let resolve_len = scheduled.resolve_len();
         let batch_len = scheduled.len();
-        if resolve_len == 0 {
-            self.resolved_batches.store(batch_len, Ordering::Release);
-        }
         self.stages[RESOLVE].set_rows(resolve_len);
         self.project.set_rows(resolve_len);
         self.precompute.set_rows(batch_len);
@@ -554,18 +551,13 @@ impl<T: SplitSample> SplitFrame<T> {
         }
         self.prepared.store(true, Ordering::SeqCst);
         let recon = self.recon_state()?;
-        let project_ready = resolve_len > 0 && recon.resolve_ready(0);
-        let precompute_ready = if resolve_len == 0 {
-            (0..batch_len).filter(|&b| recon.batch_ready(b)).count()
-        } else {
-            0
-        };
+        let project_ready = recon.resolve_ready(0);
         let attach_ready = self.parse_done.load(Ordering::SeqCst)
             && self
                 .entropy
                 .get()
                 .is_none_or(inter::EntropyDependencies::ccso_settled);
-        let unlocked = usize::from(project_ready) + usize::from(attach_ready) + precompute_ready;
+        let unlocked = usize::from(project_ready) + usize::from(attach_ready);
         Ok(unlocked)
     }
 
