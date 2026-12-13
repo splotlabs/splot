@@ -49,23 +49,25 @@ pub(super) fn skipped_leading_unit(
     Ok(Some(flags))
 }
 
-pub(super) fn selected_obus<'a, 's>(
+pub(super) fn filter_record<'a>(
     filter: &ActiveLayerFilter,
-    obus: &'s [ObuEnvelope<'a>],
-) -> std::borrow::Cow<'s, [ObuEnvelope<'a>]> {
+    obus: &[ObuEnvelope<'a>],
+    storage: &mut Vec<ObuEnvelope<'a>>,
+) -> bool {
     let Some(first) = obus
         .iter()
         .position(|env| !filter.is_obu_selected(env.header))
     else {
-        return std::borrow::Cow::Borrowed(obus);
+        return false;
     };
-    let mut selected = obus[..first].to_vec();
-    selected.extend(
+    storage.clear();
+    storage.extend_from_slice(&obus[..first]);
+    storage.extend(
         obus[first + 1..]
             .iter()
             .filter(|env| filter.is_obu_selected(env.header)),
     );
-    std::borrow::Cow::Owned(selected)
+    true
 }
 
 fn first_unit_frame_is_key(obus: &[ObuEnvelope<'_>]) -> bool {

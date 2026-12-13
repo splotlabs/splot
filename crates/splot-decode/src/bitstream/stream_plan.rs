@@ -333,10 +333,10 @@ impl ActiveLayerFilter {
         }
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         if let Ok(general) = parse_sequence_header_general(&mut reader) {
-            self.changed = true;
-            self.layers
-                .get_or_insert(envelope.header.extended_layer_id)
-                .apply_sequence_general(&general);
+            let layers = self.layers.get_or_insert(envelope.header.extended_layer_id);
+            let previous = layers.decode_tlayer_masks;
+            layers.apply_sequence_general(&general);
+            self.changed |= previous != layers.decode_tlayer_masks;
         }
         Ok(())
     }

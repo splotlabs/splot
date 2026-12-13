@@ -953,14 +953,23 @@ fn decode_frames_in_order(
                 continue;
             }
         }
-        for unit in skipped.drain(..) {
+        let mut selected = recycle(core::mem::take(&mut retained.input_scratch.selected));
+        if !skipped.is_empty() {
             let mut original = Vec::new();
-            runtime_obus(unit.view(), &mut original)?;
-            let (rap, clk) = check_unit(&original, None)?;
-            let selected = selected_obus(filter, &original);
-            let prefix = selected.as_ref();
-            let global_lcr = global_lcr_activation(&xlayers, &original, prefix, clk)?;
-            xlayers.observe_skipped(prefix, rap, clk, global_lcr)?;
+            for unit in &skipped {
+                original.clear();
+                runtime_obus(unit.view(), &mut original)?;
+                let (rap, clk) = check_unit(&original, None)?;
+                let prefix = if filter_record(filter, &original, &mut selected) {
+                    &selected
+                } else {
+                    &original
+                };
+                let global_lcr = global_lcr_activation(&xlayers, &original, prefix, clk)?;
+                xlayers.observe_skipped(prefix, rap, clk, global_lcr)?;
+            }
+            selected = recycle(selected);
+            skipped.clear();
         }
         let tail = obus.len();
         let mut count_reserved_obus = false;
@@ -980,10 +989,11 @@ fn decode_frames_in_order(
                 first.as_ref().map(DecodePlannedObu::obu_type),
             )?)
         };
-        let selected = selected_obus(filter, &obus);
+        let filtered = filter_record(filter, &obus, &mut selected);
         if leading {
             require_inter_frame_units(&obus, 1, "unexpected_leading_obu_after_key")?;
-            if let Err(error) = require_leading_frame_unit(&selected) {
+            let prefix = if filtered { &selected } else { &obus };
+            if let Err(error) = require_leading_frame_unit(prefix) {
                 if filter.extended_filtering_disabled() {
                     return Err(error);
                 }
@@ -997,6 +1007,7 @@ fn decode_frames_in_order(
             drain_pending_cmvs_flushed(options, &retained.frames, &mut xlayers, emission_queue)?;
             if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                 retained.input_scratch.obus = recycle(obus);
+                retained.input_scratch.selected = recycle(selected);
                 break;
             }
         }
@@ -1016,7 +1027,8 @@ fn decode_frames_in_order(
         decode_unit(
             &input,
             &obus,
-            selected,
+            &mut selected,
+            filtered,
             first,
             rest,
             &mut scan,
@@ -1030,6 +1042,7 @@ fn decode_frames_in_order(
             &mut xlayers,
         )?;
         retained.input_scratch.obus = recycle(obus);
+        retained.input_scratch.selected = recycle(selected);
         leading = false;
         if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
             break;
@@ -1068,10 +1081,11 @@ fn decode_frames_in_order(
     clippy::too_many_arguments,
     reason = "The record borrows input while the session and retained frame store have independent owners."
 )]
-fn decode_unit<'a, 'record>(
+fn decode_unit<'a>(
     input: &SourceUnit,
-    all_obus: &'record [ObuEnvelope<'a>],
-    mut selected: std::borrow::Cow<'record, [ObuEnvelope<'a>]>,
+    all_obus: &[ObuEnvelope<'a>],
+    selected: &mut Vec<ObuEnvelope<'a>>,
+    mut filtered: bool,
     first: DecodePlannedObu,
     mut rest: impl Iterator<Item = Result<ObuEnvelope<'a>>>,
     scan: &mut CandidateScan,
@@ -1131,11 +1145,15 @@ fn decode_unit<'a, 'record>(
                 break;
             }
             if scan.selection_changed() {
-                selected = selected_obus(scan.layer_filter(), all_obus);
+                filtered = filter_record(scan.layer_filter(), all_obus, selected);
             }
             found
         };
-        let obus = selected.as_ref();
+        let obus = if filtered {
+            selected.as_slice()
+        } else {
+            all_obus
+        };
         let next_candidate = &next_candidate;
         let candidate_xlayer = next_candidate.header().extended_layer_id;
         let kind = next_candidate.obu_type();

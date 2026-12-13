@@ -133,6 +133,7 @@ pub(crate) fn recycle<'b>(mut obus: Vec<ObuEnvelope<'_>>) -> Vec<ObuEnvelope<'b>
 pub(crate) struct InputScratch {
     pub(crate) records: Vec<Arc<Vec<u8>>>,
     pub(crate) obus: Vec<ObuEnvelope<'static>>,
+    pub(crate) selected: Vec<ObuEnvelope<'static>>,
 }
 
 impl InputScratch {
