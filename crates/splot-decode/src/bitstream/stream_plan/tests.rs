@@ -584,8 +584,9 @@ fn replanned(
     let mut scan = CandidateScan::new(&DecodeOptions::default());
     let (mut candidates, mut continuations) = (Vec::new(), Vec::new());
     for &(bytes, frame) in units {
+        let mut obus = crate::bitstream::byte_stream::unit_obus(bytes);
         while let Some(candidate) = scan
-            .next(bytes, frame, crate::DecodeLimits::default())
+            .next(&mut obus, frame, crate::DecodeLimits::default())
             .unwrap()
         {
             continuations.extend(tile_group_continuations(bytes, &candidate));

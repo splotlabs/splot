@@ -363,23 +363,32 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
     }
 }
 
+pub(crate) fn unit_obus(
+    bytes: SourceBytes<'_>,
+) -> impl Iterator<Item = Result<ObuEnvelope<'_>>> + Clone {
+    let mut cursor = AnnexBObuCursor::new(bytes.bytes(), ByteOffset::new(bytes.base()));
+    core::iter::from_fn(move || {
+        cursor
+            .next_obu()
+            .map_err(|error| DecodeError::MalformedSource {
+                issue: crate::bitstream::stream_plan::issue_from_core_error(
+                    crate::DecodeSourceIssueKind::AnnexBParseError,
+                    None,
+                    &error,
+                ),
+            })
+            .transpose()
+    })
+}
+
 pub(crate) fn runtime_obus<'a>(
     bytes: SourceBytes<'a>,
     obus: &mut Vec<ObuEnvelope<'a>>,
 ) -> Result<()> {
-    let mut cursor = AnnexBObuCursor::new(bytes.bytes(), ByteOffset::new(bytes.base()));
-    while let Some(envelope) = cursor
-        .next_obu()
-        .map_err(|error| DecodeError::MalformedSource {
-            issue: crate::bitstream::stream_plan::issue_from_core_error(
-                crate::DecodeSourceIssueKind::AnnexBParseError,
-                None,
-                &error,
-            ),
-        })?
-    {
-        if !envelope.header.obu_type.is_reserved() {
-            obus.push(envelope);
+    for env in unit_obus(bytes) {
+        let env = env?;
+        if !env.header.obu_type.is_reserved() {
+            obus.push(env);
         }
     }
     Ok(())

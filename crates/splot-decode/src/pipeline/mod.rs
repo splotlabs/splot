@@ -17,7 +17,10 @@ use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
 use splot_recon::DecodedFrame;
 
 use crate::DecodeIvfFrameContext as IvfFrameContext;
-use crate::bitstream::byte_stream::{InputScratch, SourceBytes, UnitSource, recycle};
+use crate::bitstream::byte_stream::{
+    SourceBytes, SourceUnit, UnitBytes, UnitSource, recycle, runtime_obus, unit_obus,
+};
+use crate::bitstream::stream_plan::CandidateScan;
 use crate::bitstream::tile_payload::{GeneralIntraBlockModeError, GeneralIntraResidualError};
 use crate::error::{DecodeError, Result};
 use crate::prediction::inter;
@@ -703,7 +706,7 @@ fn drain_pending_cmvs_flushed(
 
 fn global_lcr_activation(
     xlayers: &XLayerTable,
-    unit: &crate::bitstream::byte_stream::UnitBytes,
+    obus: &[ObuEnvelope<'_>],
     prefix: &[ObuEnvelope<'_>],
     tu_has_clk: bool,
 ) -> Result<Option<ByteOffset>> {
@@ -715,9 +718,7 @@ fn global_lcr_activation(
     {
         return Ok(None);
     }
-    let mut obus = Vec::new();
-    crate::bitstream::byte_stream::runtime_obus(unit.view(), &mut obus)?;
-    xlayers.global_lcr_activation_in_tu(&obus)
+    xlayers.global_lcr_activation_in_tu(obus)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -891,8 +892,8 @@ fn commit_coded_frame(
 fn observe_global_and_cmvs(
     xlayers: &mut XLayerTable,
     prefix_obus: &[ObuEnvelope<'_>],
-    unit: &crate::bitstream::byte_stream::UnitBytes,
-    stream: &RuntimeStream<'_>,
+    all_obus: &[ObuEnvelope<'_>],
+    checked_rap: Option<(bool, bool)>,
     options: &DecodeOptions,
     frames: &FrameStore,
     emission_queue: &mut EmissionQueue<'_>,
@@ -905,11 +906,11 @@ fn observe_global_and_cmvs(
         || prefix_obus.iter().any(|env| {
             env.header.obu_type == ObuType::Msdo && env.header.extended_layer_id.is_global()
         }) {
-        stream.rap_flags(unit)?
+        checked_rap.map_or_else(|| validate_tu_multistream_order(all_obus), Ok)?
     } else {
         (false, false)
     };
-    let global_lcr = global_lcr_activation(xlayers, unit, prefix_obus, tu_has_clk)?;
+    let global_lcr = global_lcr_activation(xlayers, all_obus, prefix_obus, tu_has_clk)?;
     xlayers.observe_global_obus(prefix_obus, false, tu_has_rap, tu_has_clk, global_lcr)?;
     drain_pending_cmvs_flushed(options, frames, xlayers, emission_queue)
 }
@@ -922,23 +923,8 @@ fn decode_frames_in_order(
     session: &DecodeSession,
     retained: &mut frame_store::RetainedDecode,
 ) -> Result<()> {
-    let frame_store::RetainedDecode {
-        ring,
-        pools,
-        frames,
-        input_scratch,
-    } = retained;
-    let backend = session.backend().backend();
-    let rows = session.rows();
     options.validate_selections()?;
-    let InputScratch {
-        records,
-        obus: obu_storage,
-    } = input_scratch;
-    let mut stream = RuntimeStream::new(source, records, options);
-    let Some(mut leading_unit) = stream.first_unit()? else {
-        return Ok(());
-    };
+    let mut scan = CandidateScan::new(options);
     let extended_layers_filtered = !matches!(
         options.extended_layer_selection(),
         crate::ExtendedLayerSelection::All
@@ -947,55 +933,212 @@ fn decode_frames_in_order(
         crate::OperatingPointSelection::Global { .. }
     );
     let mut xlayers = XLayerTable::new(session.external_atlases.clone(), extended_layers_filtered);
-    let mut skipped_unselected_leading = false;
-    let mut key_candidate = stream.first_candidate()?;
-    if key_candidate.is_err() {
-        let mut scan_buffer = recycle(core::mem::take(obu_storage));
-        if let Some((tu_has_rap, tu_has_clk)) =
-            stream.skipped_leading_unit(&leading_unit, &mut scan_buffer)?
-        {
-            skipped_unselected_leading = true;
-            xlayers.observe_global_obus(&scan_buffer, true, tu_has_rap, tu_has_clk, None)?;
-            *obu_storage = recycle(scan_buffer);
-            if let Some((candidate, unit)) = stream.candidate(
-                obu_storage,
-                &mut || Ok(()),
-                &mut |unit, skipped, has_rap, has_clk| {
-                    let global_lcr = global_lcr_activation(&xlayers, unit, skipped, has_clk)?;
-                    xlayers.observe_skipped(skipped, has_rap, has_clk, global_lcr)
-                },
-            )? {
-                leading_unit = unit;
-                key_candidate = Ok(candidate);
+    let mut skipped: Vec<UnitBytes> = Vec::new();
+    let mut leading = true;
+    let mut eof = ByteOffset::new(0);
+    let missing_candidate = || {
+        unsupported(
+            "missing_frame_candidate",
+            None,
+            "decode runtime requires one selected key frame candidate",
+        )
+    };
+    for record in 0.. {
+        while source.await_input() {
+            if !leading {
+                emission_queue.flush(&retained.frames)?;
             }
+        }
+        let Some(input) = source.next_unit(&mut retained.input_scratch.records)? else {
+            if record == 0 {
+                return Ok(());
+            }
+            scan.finish_eof(eof)?;
+            if leading {
+                return Err(missing_candidate());
+            }
+            drain_pending_cmvs_flushed(options, &retained.frames, &mut xlayers, emission_queue)?;
+            break;
+        };
+        let bytes = input.bytes.view();
+        eof = ByteOffset::new(bytes.end());
+        let mut obus = recycle(core::mem::take(&mut retained.input_scratch.obus));
+        let mut cursor = unit_obus(bytes);
+        let first = scan.next(
+            cursor.by_ref().inspect(|item| {
+                if let Ok(env) = item
+                    && !env.header.obu_type.is_reserved()
+                {
+                    obus.push(*env);
+                }
+            }),
+            input.ivf_frame,
+            options.limits(),
+        )?;
+        let filter = scan.layer_filter();
+        if first.is_none() {
+            if record != 0 {
+                drop(cursor);
+                retained.input_scratch.obus = recycle(obus);
+                skipped.push(input.bytes);
+                continue;
+            }
+            if let Some((rap, clk)) = skipped_leading_unit(filter, &mut obus)? {
+                xlayers.observe_global_obus(&obus, true, rap, clk, None)?;
+                retained.input_scratch.obus = recycle(obus);
+                continue;
+            }
+        }
+        // A later selected candidate determines the filter for the skipped records.
+        for unit in skipped.drain(..) {
+            let mut original = Vec::new();
+            runtime_obus(unit.view(), &mut original)?;
+            let (rap, clk) = check_unit(&original, None)?;
+            let mut selected = Vec::new();
+            let prefix = selected_obus(filter, &original, &mut selected);
+            let global_lcr = global_lcr_activation(&xlayers, &original, prefix, clk)?;
+            xlayers.observe_skipped(prefix, rap, clk, global_lcr)?;
+        }
+        let tail = obus.len();
+        let mut reserved = false;
+        for env in cursor.clone() {
+            let env = env?;
+            if env.header.obu_type.is_reserved() {
+                reserved = true;
+            } else {
+                obus.push(env);
+            }
+        }
+        let checked_rap = if record == 0 {
+            None
         } else {
-            *obu_storage = recycle(scan_buffer);
+            Some(check_unit(
+                &obus,
+                first.as_ref().map(DecodePlannedObu::obu_type),
+            )?)
+        };
+        if leading {
+            require_inter_frame_units(&obus, 1, "unexpected_leading_obu_after_key")?;
+            let mut selected = Vec::new();
+            let prefix = selected_obus(filter, &obus, &mut selected);
+            if let Err(error) = require_leading_frame_unit(prefix) {
+                if filter.extended_filtering_disabled() {
+                    return Err(error);
+                }
+                validate_tu_multistream_order(&obus)?;
+                if find_multistream_leading_rap_unit(&obus).is_none() {
+                    return Err(error);
+                }
+            }
+            preflight(source.ivf_header())?;
+        } else {
+            drain_pending_cmvs_flushed(options, &retained.frames, &mut xlayers, emission_queue)?;
+            if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
+                retained.input_scratch.obus = recycle(obus);
+                break;
+            }
+        }
+        let first = first.ok_or_else(missing_candidate)?;
+        // Reserved OBUs count against the input limit but have no runtime envelope.
+        let mut cached = obus[tail..].iter().copied().map(Ok);
+        let rest = core::iter::from_fn(|| {
+            if reserved {
+                cursor.next()
+            } else {
+                cached.next()
+            }
+        });
+        let frame_rate = source.ivf_header().map_or(
+            PipelineFrameRate::ANNEX_B_DEFAULT,
+            PipelineFrameRate::from_ivf_header,
+        );
+        decode_unit(
+            &input,
+            record,
+            &obus,
+            first,
+            rest,
+            &mut scan,
+            checked_rap,
+            leading,
+            frame_rate,
+            options,
+            emission_queue,
+            session,
+            retained,
+            &mut xlayers,
+        )?;
+        retained.input_scratch.obus = recycle(obus);
+        leading = false;
+        if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
+            break;
         }
     }
-    let mut leading_buffer = recycle(core::mem::take(obu_storage));
-    let key_candidate = if skipped_unselected_leading && key_candidate.is_err() {
-        *obu_storage = recycle(leading_buffer);
-        key_candidate?
-    } else {
-        let leading_obus = stream.leading_obus(&leading_unit, &mut leading_buffer)?;
-        if let Err(error) = require_leading_frame_unit(leading_obus)
-            && !stream.has_unfiltered_multistream_rap(&leading_unit)?
-        {
-            return Err(error);
+    let frame_store::RetainedDecode {
+        ring,
+        pools,
+        frames,
+        ..
+    } = retained;
+    if !output_frame_limit_reached(options, xlayers.total_emitted_count()) {
+        xlayers.check_global_lcr_group()?;
+        for layer_pos in 0..xlayers.len() {
+            if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
+                break;
+            }
+            let flushed = xlayers.flush_layer(layer_pos);
+            charge_emitted_outputs(
+                options,
+                frames,
+                xlayers.total_emitted_count(),
+                emission_queue,
+                &flushed,
+            )?;
         }
-        preflight(stream.ivf_header())?;
-        *obu_storage = recycle(leading_buffer);
-        key_candidate?
-    };
-    let frame_rate = stream.frame_rate();
-    let mut pending_first = Some((key_candidate, leading_unit));
+    }
+    emission_queue.flush(frames)?;
+    ring.harvest_all(pools);
+    reclaim_unowned_frames(frames, &mut xlayers, emission_queue, ring)?;
+    retained.input_scratch.trim_idle();
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn decode_unit<'a>(
+    input: &SourceUnit,
+    record: usize,
+    all_obus: &[ObuEnvelope<'a>],
+    first: DecodePlannedObu,
+    mut rest: impl Iterator<Item = Result<ObuEnvelope<'a>>>,
+    scan: &mut CandidateScan,
+    checked_rap: Option<(bool, bool)>,
+    leading: bool,
+    frame_rate: PipelineFrameRate,
+    options: &DecodeOptions,
+    emission_queue: &mut EmissionQueue<'_>,
+    session: &DecodeSession,
+    retained: &mut frame_store::RetainedDecode,
+    xlayers: &mut XLayerTable,
+) -> Result<()> {
+    let frame_store::RetainedDecode {
+        ring,
+        pools,
+        frames,
+        ..
+    } = retained;
+    let backend = session.backend().backend();
+    let rows = session.rows();
+    let unit = &input.bytes;
+    let props = input.props;
+    let mut pending = Some(first);
+    let mut selected = Vec::new();
     loop {
-        if frames.try_reserve().is_none() {
+        if (leading || pending.is_none()) && frames.try_reserve().is_none() {
             ring.harvest_all(pools);
             emission_queue.flush(frames)?;
             let mut reclaim = || -> Result<bool> {
                 pools.retire_idle();
-                reclaim_unowned_frames(frames, &mut xlayers, emission_queue, ring)?;
+                reclaim_unowned_frames(frames, xlayers, emission_queue, ring)?;
                 Ok(frames.try_reserve().is_some())
             };
             match rows {
@@ -1014,39 +1157,30 @@ fn decode_frames_in_order(
                 }
             }
         }
-        let candidate = if let Some(first) = pending_first.take() {
-            Some(first)
+        let next_candidate = if let Some(first) = pending.take() {
+            first
         } else {
-            let found = stream.candidate(
-                obu_storage,
-                &mut || emission_queue.flush(frames),
-                &mut |unit, skipped, has_rap, has_clk| {
-                    let global_lcr = global_lcr_activation(&xlayers, unit, skipped, has_clk)?;
-                    xlayers.observe_skipped(skipped, has_rap, has_clk, global_lcr)
-                },
-            )?;
-            drain_pending_cmvs_flushed(options, frames, &mut xlayers, emission_queue)?;
+            let Some(found) = scan.next(&mut rest, input.ivf_frame, options.limits())? else {
+                break;
+            };
+            drain_pending_cmvs_flushed(options, frames, xlayers, emission_queue)?;
             if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                 break;
             }
             found
         };
-        let Some((next_candidate, unit)) = candidate else {
-            break;
-        };
+        let obus = selected_obus(scan.layer_filter(), all_obus, &mut selected);
         let next_candidate = &next_candidate;
         let candidate_xlayer = next_candidate.header().extended_layer_id;
         if xlayers.is_discarding_leading_frames(candidate_xlayer)
             && next_candidate.obu_type().is_leading_frame()
         {
-            let mut obu_buffer = recycle(core::mem::take(obu_storage));
-            let obus = stream.obus(&unit, &mut obu_buffer)?;
-            let (prefix_obus, _) = stream.inter_envelope(obus, next_candidate)?;
+            let (prefix_obus, _) = ivf_inter_envelope(obus, record, next_candidate)?;
             observe_global_and_cmvs(
-                &mut xlayers,
+                xlayers,
                 prefix_obus,
-                &unit,
-                &stream,
+                all_obus,
+                checked_rap,
                 options,
                 frames,
                 emission_queue,
@@ -1056,13 +1190,11 @@ fn decode_frames_in_order(
             if let Some(layer) = xlayers.get_mut(candidate_xlayer) {
                 layer.begin_discarded_leading_frame();
             }
-            *obu_storage = recycle(obu_buffer);
             if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                 break;
             }
             continue;
         }
-        let props = stream.props();
         let unit_base = unit.view().base();
         let location = |offset: ByteOffset| ObuLocation {
             user_data: props.user_data,
@@ -1071,31 +1203,28 @@ fn decode_frames_in_order(
         let display = location(next_candidate.offset());
         match next_candidate.obu_type() {
             ObuType::LeadingSef | ObuType::RegularSef => {
-                let mut obu_buffer = recycle(core::mem::take(obu_storage));
-                let obus = stream.obus(&unit, &mut obu_buffer)?;
                 let (sef_prefix_obus, sef_envelope) =
-                    stream.inter_envelope(obus, next_candidate)?;
+                    ivf_inter_envelope(obus, record, next_candidate)?;
                 let ivf_frame_index = next_candidate.ivf_frame().map(IvfFrameContext::frame_index);
                 observe_global_and_cmvs(
-                    &mut xlayers,
+                    xlayers,
                     sef_prefix_obus,
-                    &unit,
-                    &stream,
+                    all_obus,
+                    checked_rap,
                     options,
                     frames,
                     emission_queue,
                 )?;
                 if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                    *obu_storage = recycle(obu_buffer);
                     break;
                 }
                 xlayers.note_celu_order(candidate_xlayer, sef_envelope.offset)?;
                 xlayers.observe_other_non_global_prefix(sef_prefix_obus, candidate_xlayer)?;
                 if !xlayers.contains(candidate_xlayer) {
-                    let (tu_has_rap, _) = stream.rap_flags(&unit)?;
+                    let (tu_has_rap, _) =
+                        checked_rap.map_or_else(|| validate_tu_multistream_order(all_obus), Ok)?;
                     if xlayers.should_skip_pre_rap_frame(candidate_xlayer, tu_has_rap) {
                         xlayers.note_pre_rap_local_lcr(sef_prefix_obus, candidate_xlayer);
-                        *obu_storage = recycle(obu_buffer);
                         continue;
                     }
                 }
@@ -1165,7 +1294,7 @@ fn decode_frames_in_order(
                 } else {
                     sef_envelope.header.temporal_layer_id
                 };
-                let sef_emit_allowed = stream.layer_filter().is_layer_output_for(
+                let sef_emit_allowed = scan.layer_filter().is_layer_output_for(
                     candidate_xlayer,
                     output_mlayer,
                     output_tlayer,
@@ -1185,7 +1314,6 @@ fn decode_frames_in_order(
                 }
                 charge_emitted_outputs(options, frames, total_emitted, emission_queue, &flushed)?;
                 if output_frame_limit_reached(options, total_emitted) {
-                    *obu_storage = recycle(obu_buffer);
                     break;
                 }
                 let display_grain = {
@@ -1282,8 +1410,7 @@ fn decode_frames_in_order(
                 }
                 let (newly, total_emitted) = xlayers.newly_and_total(candidate_xlayer);
                 charge_emitted_outputs(options, frames, total_emitted, emission_queue, newly)?;
-                reclaim_unowned_frames(frames, &mut xlayers, emission_queue, ring)?;
-                *obu_storage = recycle(obu_buffer);
+                reclaim_unowned_frames(frames, xlayers, emission_queue, ring)?;
                 if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                     break;
                 }
@@ -1295,27 +1422,24 @@ fn decode_frames_in_order(
             | ObuType::LeadingTip
             | ObuType::RegularTip
             | ObuType::BridgeFrame => {
-                let mut obu_buffer = recycle(core::mem::take(obu_storage));
-                let obus = stream.obus(&unit, &mut obu_buffer)?;
                 let (inter_prefix_obus, inter_envelope) =
-                    stream.inter_envelope(obus, next_candidate)?;
-                let inter_emit_allowed = stream.layer_filter().is_layer_output_for(
+                    ivf_inter_envelope(obus, record, next_candidate)?;
+                let inter_emit_allowed = scan.layer_filter().is_layer_output_for(
                     inter_envelope.header.extended_layer_id,
                     inter_envelope.header.embedded_layer_id,
                     inter_envelope.header.temporal_layer_id,
                 );
                 let ivf_frame_index = next_candidate.ivf_frame().map(IvfFrameContext::frame_index);
                 observe_global_and_cmvs(
-                    &mut xlayers,
+                    xlayers,
                     inter_prefix_obus,
-                    &unit,
-                    &stream,
+                    all_obus,
+                    checked_rap,
                     options,
                     frames,
                     emission_queue,
                 )?;
                 if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                    *obu_storage = recycle(obu_buffer);
                     break;
                 }
                 xlayers.note_celu_order(candidate_xlayer, inter_envelope.offset)?;
@@ -1323,10 +1447,10 @@ fn decode_frames_in_order(
                 let initializing_layer = !xlayers.contains(candidate_xlayer);
                 if initializing_layer {
                     if next_candidate.obu_type() != ObuType::RasFrame {
-                        let (tu_has_rap, _) = stream.rap_flags(&unit)?;
+                        let (tu_has_rap, _) = checked_rap
+                            .map_or_else(|| validate_tu_multistream_order(all_obus), Ok)?;
                         if xlayers.should_skip_pre_rap_frame(candidate_xlayer, tu_has_rap) {
                             xlayers.note_pre_rap_local_lcr(inter_prefix_obus, candidate_xlayer);
-                            *obu_storage = recycle(obu_buffer);
                             continue;
                         }
                         return Err(unsupported_at(
@@ -1398,7 +1522,6 @@ fn decode_frames_in_order(
                 let total_emitted = xlayers.total_emitted_count();
                 charge_emitted_outputs(options, frames, total_emitted, emission_queue, &flushed)?;
                 if output_frame_limit_reached(options, total_emitted) {
-                    *obu_storage = recycle(obu_buffer);
                     break;
                 }
                 let layer = xlayers.active_mut(candidate_xlayer, inter_envelope.offset)?;
@@ -1443,7 +1566,6 @@ fn decode_frames_in_order(
                             &emitted,
                         )?;
                         if output_frame_limit_reached(options, total_emitted) {
-                            *obu_storage = recycle(obu_buffer);
                             break;
                         }
                     }
@@ -1510,7 +1632,7 @@ fn decode_frames_in_order(
                         pools,
                         ring,
                         frames,
-                        &mut xlayers,
+                        xlayers,
                         emission_queue,
                     )?;
                     let layer = xlayers.active_mut(candidate_xlayer, inter_envelope.offset)?;
@@ -1545,7 +1667,7 @@ fn decode_frames_in_order(
                             &layer.sequence,
                             &mut layer.shared_sequence,
                             next_candidate,
-                            &unit,
+                            unit,
                             inter_core,
                             inter_state,
                             frame_index,
@@ -1694,7 +1816,7 @@ fn decode_frames_in_order(
                     &inter_core,
                     inter_envelope,
                     next_candidate,
-                    &unit,
+                    unit,
                     first_picture_in_tu,
                     inter_emit_allowed,
                     is_key_or_switch(&inter_core) || initializing_layer,
@@ -1704,26 +1826,23 @@ fn decode_frames_in_order(
                     pools,
                     ring,
                     frames,
-                    &mut xlayers,
+                    xlayers,
                     emission_queue,
                     session,
                 )?;
-                *obu_storage = recycle(obu_buffer);
                 if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                     break;
                 }
             }
             ObuType::ClosedLoopKey | ObuType::OpenLoopKey => {
                 let starts_new_sequence = next_candidate.obu_type() == ObuType::ClosedLoopKey;
-                let mut obu_buffer = recycle(core::mem::take(obu_storage));
-                let obus = stream.obus(&unit, &mut obu_buffer)?;
                 let (key_sequence_envelope, key_prefix_obus, key_envelope) = if starts_new_sequence
                 {
                     ivf_key_frame_unit(obus, next_candidate, |id| {
                         xlayers.available_mfh_sequence(candidate_xlayer, id)
                     })?
                 } else {
-                    let (prefix, frame) = stream.inter_envelope(obus, next_candidate)?;
+                    let (prefix, frame) = ivf_inter_envelope(obus, record, next_candidate)?;
                     let sequence_envelope = prefix
                         .iter()
                         .rev()
@@ -1772,16 +1891,15 @@ fn decode_frames_in_order(
                     ));
                 }
                 observe_global_and_cmvs(
-                    &mut xlayers,
+                    xlayers,
                     key_prefix_obus,
-                    &unit,
-                    &stream,
+                    all_obus,
+                    checked_rap,
                     options,
                     frames,
                     emission_queue,
                 )?;
                 if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                    *obu_storage = recycle(obu_buffer);
                     break;
                 }
                 xlayers.note_celu_order(candidate_xlayer, key_envelope.offset)?;
@@ -1851,7 +1969,6 @@ fn decode_frames_in_order(
                         &flushed,
                     )?;
                     if output_frame_limit_reached(options, total_emitted) {
-                        *obu_storage = recycle(obu_buffer);
                         break;
                     }
                 }
@@ -1937,9 +2054,8 @@ fn decode_frames_in_order(
                     if let Some(layer) = xlayers.get_mut(candidate_xlayer) {
                         layer.reference = key_reference;
                     }
-                    reclaim_unowned_frames(frames, &mut xlayers, emission_queue, ring)?;
+                    reclaim_unowned_frames(frames, xlayers, emission_queue, ring)?;
                     if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                        *obu_storage = recycle(obu_buffer);
                         break;
                     }
                 }
@@ -1966,7 +2082,7 @@ fn decode_frames_in_order(
                     pools,
                     ring,
                     frames,
-                    &mut xlayers,
+                    xlayers,
                     emission_queue,
                 )?;
                 let frame_index = frames.len();
@@ -1978,7 +2094,7 @@ fn decode_frames_in_order(
                         pools,
                         ring,
                         frames,
-                        Some((&unit, &mut layer.shared_sequence)),
+                        Some((unit, &mut layer.shared_sequence)),
                         frame_index,
                         unit.view(),
                         options,
@@ -2001,7 +2117,7 @@ fn decode_frames_in_order(
                         }),
                     )?
                 };
-                let key_emit_allowed = stream.layer_filter().is_layer_output_for(
+                let key_emit_allowed = scan.layer_filter().is_layer_output_for(
                     key_envelope.header.extended_layer_id,
                     key_envelope.header.embedded_layer_id,
                     key_envelope.header.temporal_layer_id,
@@ -2012,7 +2128,7 @@ fn decode_frames_in_order(
                     &key_core,
                     key_envelope,
                     next_candidate,
-                    &unit,
+                    unit,
                     first_picture_in_tu,
                     key_emit_allowed,
                     true,
@@ -2022,11 +2138,10 @@ fn decode_frames_in_order(
                     pools,
                     ring,
                     frames,
-                    &mut xlayers,
+                    xlayers,
                     emission_queue,
                     session,
                 )?;
-                *obu_storage = recycle(obu_buffer);
                 if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
                     break;
                 }
@@ -2040,27 +2155,6 @@ fn decode_frames_in_order(
             }
         }
     }
-    if !output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-        xlayers.check_global_lcr_group()?;
-        for layer_pos in 0..xlayers.len() {
-            if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
-                break;
-            }
-            let flushed = xlayers.flush_layer(layer_pos);
-            charge_emitted_outputs(
-                options,
-                frames,
-                xlayers.total_emitted_count(),
-                emission_queue,
-                &flushed,
-            )?;
-        }
-    }
-    emission_queue.flush(frames)?;
-    ring.harvest_all(pools);
-    reclaim_unowned_frames(frames, &mut xlayers, emission_queue, ring)?;
-    drop(stream);
-    input_scratch.trim_idle();
     Ok(())
 }
 

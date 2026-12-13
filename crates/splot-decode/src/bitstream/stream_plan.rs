@@ -1127,21 +1127,8 @@ impl PlanBuilder {
     }
 }
 
-pub(crate) fn is_coded_frame_obu(obu_type: ObuType) -> bool {
-    matches!(
-        obu_type,
-        ObuType::ClosedLoopKey
-            | ObuType::OpenLoopKey
-            | ObuType::LeadingTileGroup
-            | ObuType::RegularTileGroup
-            | ObuType::Switch
-            | ObuType::LeadingSef
-            | ObuType::RegularSef
-            | ObuType::LeadingTip
-            | ObuType::RegularTip
-            | ObuType::BridgeFrame
-            | ObuType::RasFrame
-    )
+pub(crate) const fn is_coded_frame_obu(kind: ObuType) -> bool {
+    kind.is_regular_frame() || kind.is_leading_frame() || matches!(kind, ObuType::ClosedLoopKey)
 }
 
 fn classify_obu(
@@ -1225,9 +1212,8 @@ fn classify_obu(
     }
 }
 
-/// Finds the planned frame candidates again, in order, in the bytes the decode pass reads.
+/// Classifies each OBU only when the decoder reaches it.
 pub(crate) struct CandidateScan {
-    resume: u64,
     index: u64,
     frames: u64,
     saw_any_frame: bool,
@@ -1237,7 +1223,6 @@ pub(crate) struct CandidateScan {
 impl CandidateScan {
     pub(crate) fn new(options: &DecodeOptions) -> Self {
         Self {
-            resume: 0,
             index: 0,
             frames: 0,
             saw_any_frame: false,
@@ -1252,46 +1237,33 @@ impl CandidateScan {
             .ensure_operating_point_at_eof(self.saw_any_frame, offset)
     }
 
-    /// The next frame candidate in `bytes`, one temporal unit, after the last candidate found, counting OBUs and candidates against `limits`.
-    pub(crate) fn next(
+    pub(crate) fn next<'a>(
         &mut self,
-        bytes: SourceBytes<'_>,
+        obus: impl Iterator<Item = Result<ObuEnvelope<'a>>>,
         ivf_frame: Option<DecodeIvfFrameContext>,
         limits: crate::DecodeLimits,
     ) -> Result<Option<DecodePlannedObu>> {
-        let from = self.resume.max(bytes.base());
-        let mut cursor = AnnexBObuCursor::new(
-            bytes.get(from, bytes.end()).unwrap_or_default(),
-            ByteOffset::new(from),
-        );
-        let source_kind = if ivf_frame.is_some() {
-            DecodeObuSourceKind::Ivf
-        } else {
-            DecodeObuSourceKind::AnnexB
-        };
-        while let Some(envelope) =
-            cursor
-                .next_obu()
-                .map_err(|error| DecodeError::MalformedSource {
-                    issue: issue_from_core_error(
-                        DecodeSourceIssueKind::AnnexBParseError,
-                        None,
-                        &error,
-                    ),
-                })?
-        {
+        for envelope in obus {
+            let envelope = envelope?;
             let role = classify_obu(envelope, &mut self.layer_filter)?;
-            let planned = DecodePlannedObu::new(self.index, source_kind, ivf_frame, envelope, role);
-            if is_coded_frame_obu(planned.header.obu_type) {
-                self.saw_any_frame = true;
-            }
-            limits.ensure(DecodeLimitName::MaxObus, planned.index + 1)?;
-            self.resume = planned.end();
-            self.index = planned.index + 1;
-            if planned.role.is_frame_candidate() {
+            self.saw_any_frame |= is_coded_frame_obu(envelope.header.obu_type);
+            self.index += 1;
+            limits.ensure(DecodeLimitName::MaxObus, self.index)?;
+            if role.is_frame_candidate() {
                 self.frames += 1;
                 limits.ensure(DecodeLimitName::MaxFramesToDecode, self.frames)?;
-                return Ok(Some(planned));
+                let source = if ivf_frame.is_some() {
+                    DecodeObuSourceKind::Ivf
+                } else {
+                    DecodeObuSourceKind::AnnexB
+                };
+                return Ok(Some(DecodePlannedObu::new(
+                    self.index - 1,
+                    source,
+                    ivf_frame,
+                    envelope,
+                    role,
+                )));
             }
         }
         Ok(None)
