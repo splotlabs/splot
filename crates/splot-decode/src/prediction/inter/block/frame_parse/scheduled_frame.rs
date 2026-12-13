@@ -437,7 +437,6 @@ mod tests {
                 TileParseOutcome::TileDone
             ));
         }
-        // Lose one completed result so the final worker fails inside the ordered merge.
         assert!(failed.jobs.lock()[0].take().is_some());
         assert!(merge.parse_tile(last, || true).is_err());
         assert!(failed.jobs.lock().is_empty());
