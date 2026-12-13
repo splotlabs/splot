@@ -117,14 +117,6 @@ impl MiGrid<'_> {
             .get(record(cell.base))
             .ok_or(DeblockError::UncoveredMi { row, col })
     }
-
-    /// The record of the cell over mode-info (`row`, `col`).
-    #[cfg(test)]
-    pub(super) fn cell<const PLANE: usize>(&self, row: usize, col: usize) -> Option<&DeblockBlock> {
-        let sub_x = if PLANE == 0 { 0 } else { self.chroma?.sub_x };
-        let cells = self.row_cells::<PLANE>(row, (col >> sub_x) + 1).ok()?;
-        self.record::<PLANE>(*cells.last()?, row, col).ok()
-    }
 }
 
 /// The grid vectors one frame's deblock fills.
@@ -194,17 +186,6 @@ impl MiGridStorage {
             sub_y,
             plane,
             cells: core::mem::take(storage),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn from_cells(mi_cols: usize, cells: Vec<MiCell>) -> Self {
-        Self {
-            cell_cols: mi_cols,
-            sub_x: 0,
-            sub_y: 0,
-            plane: splot_recon::PlaneId::Y,
-            cells,
         }
     }
 

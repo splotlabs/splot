@@ -17,13 +17,18 @@ const MI_SIZE: usize = 4;
 const GDF_TEST_STRIPE_OFF: usize = 8;
 const GDF_TEST_STRIPE_SIZE: usize = 64;
 
-fn gdf_stripe_end_for_tile(y: usize, tile_start: usize, tile_end: usize) -> Option<usize> {
-    let local_y = y.checked_sub(tile_start)?;
-    let stripe = local_y.checked_add(GDF_TEST_STRIPE_OFF)? / GDF_TEST_STRIPE_SIZE;
-    let stripe_base = stripe
+fn gdf_stripe_base_for_tile(y: usize, tile_start: usize) -> Option<usize> {
+    let stripe = y
+        .checked_sub(tile_start)?
+        .checked_add(GDF_TEST_STRIPE_OFF)?
+        / GDF_TEST_STRIPE_SIZE;
+    stripe
         .checked_mul(GDF_TEST_STRIPE_SIZE)?
-        .checked_add(tile_start)?;
-    let end = stripe_base
+        .checked_add(tile_start)
+}
+
+fn gdf_stripe_end_for_tile(y: usize, tile_start: usize, tile_end: usize) -> Option<usize> {
+    let end = gdf_stripe_base_for_tile(y, tile_start)?
         .checked_add(GDF_TEST_STRIPE_SIZE - GDF_TEST_STRIPE_OFF)?
         .min(tile_end);
     (end > y).then_some(end)
@@ -233,41 +238,6 @@ pub(crate) fn is_active(
     gdf_config(core, block_grid, bit_depth, reference).map(|config| config.is_some())
 }
 
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn apply_stripe_in_place<'a, T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    core: &FrameHeaderCore,
-    (width, frame_height, y, height, stride): (usize, usize, usize, usize, usize),
-    separate_cdef: Option<(&'a [T], usize)>,
-    output: &mut [T],
-    (block_grid, lossless_grid): (
-        Option<&GdfBlockGrid>,
-        Option<&crate::filters::lossless::LosslessBlockGrid>,
-    ),
-    bit_depth: BitDepth,
-    disable_loopfilters_across_tiles: bool,
-    reference: Option<GdfReferenceContext>,
-    bru_modes: Option<&crate::filters::bru::BruModeMap>,
-    external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>,
-) -> Result<()> {
-    let Some(config) = gdf_config(core, block_grid, bit_depth, reference)? else {
-        return Ok(());
-    };
-    apply_stripe_rows(
-        backend,
-        config,
-        core,
-        (width, frame_height, y, height, stride),
-        separate_cdef,
-        output,
-        (block_grid, lossless_grid),
-        bit_depth,
-        disable_loopfilters_across_tiles,
-        bru_modes,
-        external_row,
-    )
-}
-
 /// The § 7.20.5 `err` of every enabled luma sample of a stripe whose `output` holds
 /// [`GDF_ERROR_BASE`] everywhere, written as `GDF_ERROR_BASE + err`.
 #[expect(clippy::too_many_arguments)]
@@ -284,19 +254,10 @@ pub fn error_stripe(
     reference: Option<GdfReferenceContext>,
     bru_modes: Option<&super::bru::BruModeMap>,
 ) -> Result<()> {
-    let Some(config) = gdf_config(core, block_grid, bit_depth, reference)? else {
-        return Ok(());
-    };
-    let config = GdfConfig {
-        pix_scale: 1 << (12 - i32::from(bit_depth.bits())),
-        max_sample: 2 * GDF_ERROR_BASE as i32 - 1,
-        ..config
-    };
     let sep_start = y.checked_mul(cdef_stride).ok_or_else(gdf_state_error)?;
     let sep = cdef_y.get(sep_start..).ok_or_else(gdf_state_error)?;
-    apply_stripe_rows(
+    apply_stripe(
         backend,
-        config,
         core,
         (width, frame_height, y, height, output_stride),
         Some((sep, cdef_stride)),
@@ -304,7 +265,9 @@ pub fn error_stripe(
         (block_grid, None),
         bit_depth,
         disable_loopfilters_across_tiles,
+        reference,
         bru_modes,
+        true,
         |src, row_y| {
             let (plane, stride) = match src {
                 LoopRestorationSource::CurrFrame => (deblocked_y, deblocked_stride),
@@ -321,9 +284,8 @@ pub fn error_stripe(
 pub const GDF_ERROR_BASE: u16 = 1024;
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn apply_stripe_rows<'a, T: ReconSample>(
+pub(crate) fn apply_stripe<'a, T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    config: GdfConfig,
     core: &FrameHeaderCore,
     (width, frame_height, y, height, stride): (usize, usize, usize, usize, usize),
     separate_cdef: Option<(&'a [T], usize)>,
@@ -334,9 +296,18 @@ pub(crate) fn apply_stripe_rows<'a, T: ReconSample>(
     ),
     bit_depth: BitDepth,
     disable_loopfilters_across_tiles: bool,
+    reference: Option<GdfReferenceContext>,
     bru_modes: Option<&crate::filters::bru::BruModeMap>,
+    error_mode: bool,
     external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>,
 ) -> Result<()> {
+    let Some(mut config) = gdf_config(core, block_grid, bit_depth, reference)? else {
+        return Ok(());
+    };
+    if error_mode {
+        config.pix_scale = 1 << (12 - i32::from(bit_depth.bits()));
+        config.max_sample = 2 * GDF_ERROR_BASE as i32 - 1;
+    }
     if height < 2 || !height.is_multiple_of(2) || width == 0 {
         return Err(gdf_state_error());
     }
@@ -484,40 +455,25 @@ fn keep_lossless_spans<T: ReconSample>(
     if !restore {
         saved.clear();
     }
-    let mut next = 0;
+    let mut at = 0;
     let run_end = run.x + run.width;
-    let mut row = 0;
-    while row < run.height {
-        let y = run.y + row;
-        let rows_end = ((y / MI_SIZE + 1) * MI_SIZE - run.y).min(run.height);
-        let mut x = run.x;
-        while x < run_end {
-            let cell_end = ((x / MI_SIZE + 1) * MI_SIZE).min(run_end);
-            if !grid.plane_sample_lossless(PlaneId::Y, x, y, 0, 0) {
-                x = cell_end;
-                continue;
-            }
-            let mut end = cell_end;
-            while end < run_end && grid.plane_sample_lossless(PlaneId::Y, end, y, 0, 0) {
-                end = (end + MI_SIZE).min(run_end);
-            }
-            let len = end - x;
-            for local_y in row..rows_end {
-                let start = local_y * run.base_stride + x;
-                let span = samples
-                    .get_mut(start..start + len)
-                    .ok_or_else(gdf_state_error)?;
-                if restore {
-                    span.copy_from_slice(saved.get(next..next + len).ok_or_else(gdf_state_error)?);
-                    next += len;
-                } else {
-                    saved.try_reserve(len).map_err(|_| gdf_allocation_error())?;
-                    saved.extend_from_slice(span);
-                }
-            }
-            x = end;
-        }
-        row = rows_end;
+    for local_y in 0..run.height {
+        let row_start = local_y * run.base_stride;
+        let row = samples
+            .get_mut(row_start..row_start + run_end)
+            .ok_or_else(gdf_state_error)?;
+        super::ccso::copy_lossless_runs(
+            grid,
+            PlaneId::Y,
+            (0, 0),
+            run.y + local_y,
+            (run.x, run_end),
+            row,
+            saved,
+            &mut at,
+            restore,
+        )
+        .ok_or_else(gdf_state_error)?;
     }
     Ok(())
 }
@@ -560,16 +516,14 @@ fn gdf_band_segments(tile: Option<(u32, &[u32])>, luma_width: usize) -> Result<O
 }
 
 fn gdf_band_segment(window: &[u32], luma_width: usize) -> Result<(usize, usize)> {
-    let start = usize::try_from(window[0])
-        .ok()
-        .and_then(|v| v.checked_mul(MI_SIZE))
-        .ok_or_else(gdf_state_error)?
-        .min(luma_width);
-    let end = usize::try_from(window[1])
-        .ok()
-        .and_then(|v| v.checked_mul(MI_SIZE))
-        .ok_or_else(gdf_state_error)?
-        .min(luma_width);
+    let mi_px = |v: u32| {
+        usize::try_from(v)
+            .ok()
+            .and_then(|n| n.checked_mul(MI_SIZE))
+            .map(|n| n.min(luma_width))
+            .ok_or_else(gdf_state_error)
+    };
+    let (start, end) = (mi_px(window[0])?, mi_px(window[1])?);
     let width = end
         .checked_sub(start)
         .filter(|&w| w != 0)
@@ -589,23 +543,13 @@ fn tile_axis_bounds(
     let mi = position / MI_SIZE;
     let window = starts
         .windows(2)
-        .find(|w| {
-            usize::try_from(w[0]).is_ok_and(|s| s <= mi)
-                && usize::try_from(w[1]).is_ok_and(|e| mi < e)
-        })
+        .find(|w| (w[0] as usize..w[1] as usize).contains(&mi))
         .ok_or_else(gdf_state_error)?;
-    let start = usize::try_from(window[0])
-        .ok()
-        .and_then(|v| v.checked_mul(MI_SIZE))
-        .ok_or_else(gdf_state_error)?;
-    let end = usize::try_from(window[1])
-        .ok()
-        .and_then(|v| v.checked_mul(MI_SIZE))
-        .map(|e| e.min(frame_extent))
-        .and_then(|e| e.checked_sub(1))
-        .filter(|&e| position >= start && position <= e)
-        .ok_or_else(gdf_state_error)?;
-    Ok((start, end))
+    let (start, width) = gdf_band_segment(window, frame_extent)?;
+    let end = start + width - 1;
+    (position >= start && position <= end)
+        .then_some((start, end))
+        .ok_or_else(gdf_state_error)
 }
 
 fn source_bounds(
@@ -628,18 +572,8 @@ fn source_bounds(
     } else {
         (0, frame_end_x, 0, frame_end_y)
     };
-    let local_y = block
-        .y
-        .checked_sub(tile_start_y)
-        .ok_or_else(gdf_state_error)?;
-    let stripe_num = local_y
-        .checked_add(GDF_TEST_STRIPE_OFF)
-        .map(|value| value / GDF_TEST_STRIPE_SIZE)
-        .ok_or_else(gdf_state_error)?;
-    let stripe_base = stripe_num
-        .checked_mul(GDF_TEST_STRIPE_SIZE)
-        .and_then(|start| tile_start_y.checked_add(start))
-        .ok_or_else(gdf_state_error)?;
+    let stripe_base =
+        gdf_stripe_base_for_tile(block.y, tile_start_y).ok_or_else(gdf_state_error)?;
     let stripe_start = stripe_base.saturating_sub(GDF_TEST_STRIPE_OFF);
     let stripe_end = stripe_base
         .checked_add(GDF_TEST_STRIPE_SIZE - GDF_TEST_STRIPE_OFF - 1)
@@ -705,16 +639,6 @@ fn gdf_inter_ref_dst_idx(reference: GdfReferenceContext) -> usize {
 #[inline(never)]
 fn gdf_state_error() -> crate::error::DecodeError {
     crate::error::DecodeHeaderStateError::InvalidGdfFilterState.into()
-}
-
-#[cold]
-#[inline(never)]
-fn gdf_allocation_error() -> crate::error::DecodeError {
-    splot_recon::ReconError::WorkspaceAllocationFailed {
-        plane: splot_recon::PlaneId::Y,
-        context: "GDF filter scratch",
-    }
-    .into()
 }
 
 #[cfg(test)]

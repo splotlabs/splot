@@ -4,27 +4,33 @@
 //! Residual reconstruction kernel dispatch.
 
 use splot_core::simd::SimdBackend;
-use splot_recon::{CurrentFrameWorkspace, PlaneId, ReconSample};
+use splot_recon::{CurrentFrameWorkspace, IntraCardinalDirection, PlaneId, ReconSample};
 
 use crate::bitstream::tile_payload::{
-    GeneralIntraResidualError, LumaTransformTypeContext, TileBlockDecodedState,
+    CoeffBlock, GeneralIntraResidualError, LumaTransformTypeContext, TileBlockDecodedState,
 };
-use crate::pipeline::reconstruct::IntraEdgeAvailability as EdgeAvail;
-use crate::pipeline::reconstruct::OneSidedAboveMrl as AboveMrl;
+use crate::pipeline::reconstruct::{
+    IbpSecondary, IntraEdgeAvailability as EdgeAvail, IntraTarget, OneSidedEdgeFilter, OneSidedMrl,
+    reconstruct_cardinal_block, reconstruct_cardinal_mrl_luma_block, reconstruct_dc_block,
+    reconstruct_general_intra_chroma_block_into, reconstruct_general_intra_chroma_cfl_block_into,
+    reconstruct_luma_dip_block, reconstruct_luma_palette_block, reconstruct_middle_block,
+    reconstruct_middle_luma_mrl_block, reconstruct_one_sided_block,
+    reconstruct_one_sided_ibp_luma_block, reconstruct_paeth_block, reconstruct_smooth_block,
+};
 use crate::tile::block_context::{FrameTileCtx, NeighbourAvailability};
 
-use super::RectLumaPlan;
-
-use super::{ResidualPlanePlan, ResidualReconstructionPlan};
+use super::{LumaMrlPlan, RectLumaPlan, ResidualPlanePlan, ResidualReconstructionPlan};
 
 const MI_SIZE: usize = 4;
 
-#[derive(Clone, Copy)]
-struct UnitMrlReplan {
-    mrl_index: u8,
-    above_mrl_index: u8,
-    is_sb_boundary: bool,
-    secondary_mrl: bool,
+pub(super) struct ReconStep<'a, T: ReconSample> {
+    pub(super) backend: SimdBackend,
+    pub(super) frame: FrameTileCtx,
+    pub(super) scratch: &'a mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
+    pub(super) workspace: &'a mut CurrentFrameWorkspace<T>,
+    pub(super) qindex: u32,
+    pub(super) intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,
+    pub(super) luma_context: LumaTransformTypeContext,
 }
 
 impl ResidualPlanePlan {
@@ -32,6 +38,10 @@ impl ResidualPlanePlan {
         &self,
         luma_context: LumaTransformTypeContext,
     ) -> ResidualReconstructionPlan {
+        let (unit_w, unit_h) = (
+            1usize << self.tx.width_log2(),
+            1usize << self.tx.height_log2(),
+        );
         if let ResidualReconstructionPlan::ChromaDirectional {
             mode,
             angle_delta_uv,
@@ -42,11 +52,9 @@ impl ResidualPlanePlan {
                 return ResidualReconstructionPlan::Chroma { mode, dpcm };
             };
             let nominal = base + i32::from(angle_delta_uv) * 3;
-            let unit_w = 1usize << self.tx.width_log2();
-            let unit_h = 1usize << self.tx.height_log2();
-            let mapped =
-                crate::pipeline::general_intra::wide_angle_mapped_p_angle(unit_w, unit_h, nominal);
-            let Ok(p_angle) = u16::try_from(mapped) else {
+            let Ok(p_angle) = u16::try_from(
+                crate::pipeline::general_intra::wide_angle_mapped_p_angle(unit_w, unit_h, nominal),
+            ) else {
                 return ResidualReconstructionPlan::Chroma { mode, dpcm };
             };
             return match p_angle {
@@ -55,114 +63,43 @@ impl ResidualPlanePlan {
                 _ => ResidualReconstructionPlan::Chroma { mode, dpcm },
             };
         }
-        let (use_tcq, mrl) = match self.reconstruction {
-            ResidualReconstructionPlan::Luma(
-                RectLumaPlan::OneSidedAbove { use_tcq, .. }
-                | RectLumaPlan::OneSidedLeft { use_tcq, .. }
-                | RectLumaPlan::Middle { use_tcq, .. },
-            ) => (use_tcq, None),
-            ResidualReconstructionPlan::Luma(RectLumaPlan::OneSidedAboveMrl {
-                mrl_index,
-                above_mrl_index,
-                secondary_mrl,
-                use_tcq,
-                ..
-            }) => (
-                use_tcq,
-                Some(UnitMrlReplan {
-                    mrl_index,
-                    above_mrl_index,
-                    is_sb_boundary: above_mrl_index != mrl_index,
-                    secondary_mrl,
-                }),
-            ),
-            ResidualReconstructionPlan::Luma(
-                RectLumaPlan::OneSidedLeftMrl {
-                    mrl_index,
-                    above_mrl_index,
-                    is_sb_boundary,
-                    secondary_mrl,
-                    use_tcq,
-                    ..
-                }
-                | RectLumaPlan::MiddleMrl {
-                    mrl_index,
-                    above_mrl_index,
-                    is_sb_boundary,
-                    secondary_mrl,
-                    use_tcq,
-                    ..
-                },
-            ) => (
-                use_tcq,
-                Some(UnitMrlReplan {
-                    mrl_index,
-                    above_mrl_index,
-                    is_sb_boundary,
-                    secondary_mrl,
-                }),
-            ),
-            _ => return self.reconstruction,
+        let ResidualReconstructionPlan::Luma(RectLumaPlan::Directional {
+            p_angle: orig_angle,
+            mrl,
+            use_tcq,
+        }) = self.reconstruction
+        else {
+            return self.reconstruction;
         };
-        if self.plane_id != PlaneId::Y {
+        if self.plane_id != PlaneId::Y || orig_angle == 90 || orig_angle == 180 {
             return self.reconstruction;
         }
         let Some(base) = luma_context.y_mode().mode_to_angle() else {
             return self.reconstruction;
         };
-        let Some(mrl_delta) = crate::pipeline::general_intra::MRL_INDEX_TO_DELTA
+        let Some(&mrl_delta) = crate::pipeline::general_intra::MRL_INDEX_TO_DELTA
             .get(usize::from(luma_context.mrl_index()))
         else {
             return self.reconstruction;
         };
         let nominal = i32::from(base) + i32::from(luma_context.angle_delta_y()) * 3 + mrl_delta;
-        let unit_w = 1usize << self.tx.width_log2();
-        let unit_h = 1usize << self.tx.height_log2();
-        let mapped =
-            crate::pipeline::general_intra::wide_angle_mapped_p_angle(unit_w, unit_h, nominal);
-        let Ok(p_angle) = u16::try_from(mapped) else {
+        let Ok(p_angle) = u16::try_from(crate::pipeline::general_intra::wide_angle_mapped_p_angle(
+            unit_w, unit_h, nominal,
+        )) else {
             return self.reconstruction;
         };
         if p_angle == 90 || p_angle == 180 {
             return self.reconstruction;
         }
-        if let Some(mrl) = mrl {
-            let secondary_mrl = mrl.secondary_mrl && !(unit_w == MI_SIZE && unit_h == MI_SIZE);
-            if p_angle < 90 {
-                return ResidualReconstructionPlan::Luma(RectLumaPlan::OneSidedAboveMrl {
-                    p_angle,
-                    mrl_index: mrl.mrl_index,
-                    above_mrl_index: mrl.above_mrl_index,
-                    secondary_mrl,
-                    use_tcq,
-                });
-            }
-            if p_angle > 180 {
-                return ResidualReconstructionPlan::Luma(RectLumaPlan::OneSidedLeftMrl {
-                    p_angle,
-                    mrl_index: mrl.mrl_index,
-                    above_mrl_index: mrl.above_mrl_index,
-                    is_sb_boundary: mrl.is_sb_boundary,
-                    secondary_mrl,
-                    use_tcq,
-                });
-            }
-            return ResidualReconstructionPlan::Luma(RectLumaPlan::MiddleMrl {
-                p_angle,
-                mrl_index: mrl.mrl_index,
-                above_mrl_index: mrl.above_mrl_index,
-                is_sb_boundary: mrl.is_sb_boundary,
-                secondary_mrl,
-                use_tcq,
-            });
-        }
-        if p_angle < 90 {
-            ResidualReconstructionPlan::Luma(RectLumaPlan::OneSidedAbove { p_angle, use_tcq })
-        } else if p_angle > 180 {
-            ResidualReconstructionPlan::Luma(RectLumaPlan::OneSidedLeft { p_angle, use_tcq })
-        } else {
-            ResidualReconstructionPlan::Luma(RectLumaPlan::Middle { p_angle, use_tcq })
-        }
+        let mrl = mrl.map(|m| LumaMrlPlan {
+            secondary_mrl: m.secondary_mrl && !(unit_w == MI_SIZE && unit_h == MI_SIZE),
+            ..m
+        });
+        ResidualReconstructionPlan::Luma(RectLumaPlan::Directional {
+            p_angle,
+            mrl,
+            use_tcq,
+        })
     }
 
     fn tile_edges(&self, frame: FrameTileCtx) -> NeighbourAvailability {
@@ -191,69 +128,93 @@ impl ResidualPlanePlan {
         frame.neighbours_from_block_decoded(self.rect, self.tx, self.plane_id, block_decoded)
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn reconstruct<T: ReconSample>(
         &self,
-        backend: SimdBackend,
-        frame: FrameTileCtx,
-        scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
-        workspace: &mut CurrentFrameWorkspace<T>,
-        coeffs: crate::bitstream::tile_payload::CoeffBlock<'_>,
+        ctx: &mut ReconStep<'_, T>,
         block_decoded: &TileBlockDecodedState,
+        coeffs: CoeffBlock<'_>,
         palette_color_map: Option<&[u8]>,
-        qindex: u32,
-        intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,
-        luma_context: LumaTransformTypeContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let (x, y) = (self.x as usize, self.y as usize);
+        let (lw, lh) = (self.tx.width_log2(), self.tx.height_log2());
+        let (width, height) = (1u32 << lw, 1u32 << lh);
+        let apply_ibp = ctx.intra_edge.enable_ibp && !(width == 4 && height == 4);
+        let bit_depth = ctx.workspace.info().bit_depth();
+        let make_target = |plane_id: PlaneId| {
+            IntraTarget::from_log2(plane_id, (x, y), (lw, lh), ctx.qindex, bit_depth)
+        };
+        let luma_target =
+            |use_tcq, luma_ctx| make_target(PlaneId::Y).map(|t| t.with_luma(use_tcq, luma_ctx));
+        let mrl_of = |m: LumaMrlPlan| OneSidedMrl {
+            mrl_index: usize::from(m.mrl_index),
+            above_mrl_index: usize::from(m.above_mrl_index),
+            secondary_mrl: m.secondary_mrl,
+        };
+        let avail = |n: NeighbourAvailability| EdgeAvail::new(n.has_above(), n.has_left());
+        let edge_filter_for =
+            |ie, plane, p_angle: u16, role, edges, ws: &CurrentFrameWorkspace<T>| {
+                crate::prediction::intra_edge::unit_edge_filter_for_plane(
+                    ie,
+                    ws,
+                    plane,
+                    i32::from(p_angle),
+                    role,
+                    edges,
+                    x,
+                    y,
+                    width,
+                    height,
+                )
+            };
+        let middle_filters_for = |ie, plane, p_angle: u16, edges, ws: &CurrentFrameWorkspace<T>| {
+            crate::prediction::intra_edge::unit_middle_edge_filters(
+                ie,
+                ws,
+                plane,
+                i32::from(p_angle),
+                apply_ibp,
+                edges,
+                x,
+                y,
+                width,
+                height,
+            )
+        };
         let plan = if self.tx_partitioned
             || matches!(
                 self.reconstruction,
                 ResidualReconstructionPlan::ChromaDirectional { .. }
             ) {
-            self.unit_directional_replan(luma_context)
+            self.unit_directional_replan(ctx.luma_context)
         } else {
             self.reconstruction
         };
         match plan {
             ResidualReconstructionPlan::Luma(RectLumaPlan::Palette { palette, use_tcq }) => {
-                let Some(color_map) = palette_color_map else {
-                    return Err(GeneralIntraResidualError::InvalidReconstructionState {
+                let color_map = palette_color_map.ok_or(
+                    GeneralIntraResidualError::InvalidReconstructionState {
                         context: "luma palette color map",
-                    });
-                };
-                crate::pipeline::reconstruct::reconstruct_general_intra_luma_palette_block_into(
-                    backend,
-                    workspace,
+                    },
+                )?;
+                reconstruct_luma_palette_block(
+                    ctx.backend,
+                    ctx.workspace,
                     coeffs,
+                    luma_target(use_tcq, Some(ctx.luma_context))?,
                     palette,
                     color_map,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
-                    use_tcq,
-                    luma_context,
                 )
             }
             ResidualReconstructionPlan::Luma(RectLumaPlan::Smooth { mode, use_tcq }) => {
-                let neighbours = self.luma_corner_neighbours(frame, block_decoded);
-                crate::pipeline::reconstruct::reconstruct_general_intra_luma_smooth_rect_block_into(
-                    backend,
-                    workspace,
+                let n = self.luma_corner_neighbours(ctx.frame, block_decoded);
+                reconstruct_smooth_block(
+                    ctx.backend,
+                    ctx.workspace,
                     coeffs,
+                    luma_target(use_tcq, Some(ctx.luma_context))?,
                     mode,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
-                    use_tcq,
-                    neighbours.num_above_right(),
-                    neighbours.num_below_left(),
-                    Some(luma_context),
-                    EdgeAvail::new(neighbours.has_above(), neighbours.has_left()),
+                    (n.num_above_right(), n.num_below_left()),
+                    avail(n),
                 )
             }
             ResidualReconstructionPlan::Luma(RectLumaPlan::Dip {
@@ -261,474 +222,223 @@ impl ResidualPlanePlan {
                 transpose,
                 use_tcq,
             }) => {
-                let neighbours = self.luma_corner_neighbours(frame, block_decoded);
-                crate::pipeline::reconstruct::reconstruct_general_intra_luma_dip_rect_block_into(
-                    backend,
-                    workspace,
+                let n = self.luma_corner_neighbours(ctx.frame, block_decoded);
+                reconstruct_luma_dip_block(
+                    ctx.backend,
+                    ctx.workspace,
                     coeffs,
+                    luma_target(use_tcq, Some(ctx.luma_context))?,
                     mode,
                     transpose,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
-                    use_tcq,
-                    neighbours.num_above_right(),
-                    neighbours.num_below_left(),
-                    luma_context,
-                    EdgeAvail::new(neighbours.has_above(), neighbours.has_left()),
+                    (n.num_above_right(), n.num_below_left()),
+                    avail(n),
                 )
             }
-            ResidualReconstructionPlan::Luma(RectLumaPlan::Middle { p_angle, use_tcq }) => {
-                let (w, h) = (1u32 << self.tx.width_log2(), 1u32 << self.tx.height_log2());
-                let apply_ibp = intra_edge.enable_ibp && !(w == 4 && h == 4);
-                let luma = self.tile_edges(frame);
-                let edges = EdgeAvail::new(luma.has_above(), luma.has_left());
-                let edge_filters = crate::prediction::intra_edge::unit_middle_edge_filters(
-                    intra_edge,
-                    workspace,
-                    PlaneId::Y,
-                    i32::from(p_angle),
-                    apply_ibp,
-                    edges,
-                    x,
-                    y,
-                    w,
-                    h,
-                )?;
-                crate::pipeline::reconstruct::reconstruct_general_intra_middle_neighbour_rect_block_into(
-                    backend,
-                    workspace,
-                    coeffs,
-                    p_angle,
-                    PlaneId::Y,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
-                    use_tcq,
-                    Some(luma_context),
-                    None,
-                    edges,
-                    edge_filters,
-                )
-            }
-            ResidualReconstructionPlan::Luma(RectLumaPlan::MiddleMrl {
+            ResidualReconstructionPlan::Luma(RectLumaPlan::Directional {
                 p_angle,
-                mrl_index,
-                above_mrl_index,
-                is_sb_boundary,
-                secondary_mrl,
+                mrl,
                 use_tcq,
             }) => {
-                let edges = self.tile_edges(frame);
-                crate::pipeline::reconstruct::reconstruct_general_intra_two_sided_middle_luma_mrl_block_into(
-                    backend,
-                    workspace,
-                    coeffs,
-                    p_angle,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
-                    usize::from(mrl_index),
-                    usize::from(above_mrl_index),
-                    is_sb_boundary,
-                    secondary_mrl,
-                    use_tcq,
-                    Some(luma_context),
-                    EdgeAvail::new(edges.has_above(), edges.has_left()),
-                )
-            }
-            ResidualReconstructionPlan::Luma(RectLumaPlan::OneSidedAboveMrl {
-                p_angle,
-                mrl_index,
-                above_mrl_index,
-                secondary_mrl,
-                use_tcq,
-            }) => {
-                let neighbours = self.luma_corner_neighbours(frame, block_decoded);
-                let availability = EdgeAvail::new(neighbours.has_above(), neighbours.has_left());
-                let mrl = AboveMrl {
-                    mrl_index: usize::from(mrl_index),
-                    above_mrl_index: usize::from(above_mrl_index),
-                };
-                if secondary_mrl {
-                    crate::pipeline::reconstruct::reconstruct_general_intra_mrl_secondary_above_block_into(
-                        backend,
-                        workspace,
-                        coeffs,
-                        p_angle,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
-                        neighbours.num_above_right(),
-                        mrl,
-                        use_tcq,
-                        luma_context,
-                        availability,
-                    )
-                } else {
-                    crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_neighbour_block_into(
-                        backend,
-                        workspace,
-                        coeffs,
-                        p_angle,
-                        PlaneId::Y,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
-                        neighbours.num_above_right(),
-                        mrl,
-                        use_tcq,
-                        Some(luma_context),
-                        None,
-                        availability,
-                        crate::pipeline::reconstruct::OneSidedEdgeFilter::default(),
-                    )
+                let target = luma_target(use_tcq, Some(ctx.luma_context))?;
+                if p_angle == 90 || p_angle == 180 {
+                    let direction = if p_angle == 90 {
+                        IntraCardinalDirection::Vertical
+                    } else {
+                        IntraCardinalDirection::Horizontal
+                    };
+                    let edges = avail(self.tile_edges(ctx.frame));
+                    return match mrl {
+                        Some(m) => reconstruct_cardinal_mrl_luma_block(
+                            ctx.backend,
+                            ctx.workspace,
+                            coeffs,
+                            target,
+                            direction,
+                            mrl_of(m),
+                            edges,
+                        ),
+                        None => reconstruct_cardinal_block(
+                            ctx.backend,
+                            ctx.workspace,
+                            coeffs,
+                            target,
+                            direction,
+                            edges,
+                        ),
+                    };
                 }
-            }
-            ResidualReconstructionPlan::Luma(
-                RectLumaPlan::OneSidedAbove { p_angle, use_tcq }
-                | RectLumaPlan::OneSidedLeft { p_angle, use_tcq },
-            ) => {
-                let neighbours = self.luma_corner_neighbours(frame, block_decoded);
-                let (w, h) = (1u32 << self.tx.width_log2(), 1u32 << self.tx.height_log2());
-                let apply_ibp = intra_edge.enable_ibp && !(w == 4 && h == 4);
-                let edges = EdgeAvail::new(neighbours.has_above(), neighbours.has_left());
-                let edge_filter = crate::prediction::intra_edge::unit_edge_filter(
-                    intra_edge,
-                    workspace,
-                    i32::from(p_angle),
-                    crate::prediction::intra_edge::UnitEdgeRole::Primary { apply_ibp },
-                    edges,
-                    x,
-                    y,
-                    w,
-                    h,
-                )?;
+                if (91..=179).contains(&p_angle) {
+                    let edges = avail(self.tile_edges(ctx.frame));
+                    return if let Some(m) = mrl {
+                        reconstruct_middle_luma_mrl_block(
+                            ctx.backend,
+                            ctx.workspace,
+                            coeffs,
+                            target,
+                            p_angle,
+                            mrl_of(m),
+                            m.is_sb_boundary,
+                            edges,
+                        )
+                    } else {
+                        let filters = middle_filters_for(
+                            ctx.intra_edge,
+                            PlaneId::Y,
+                            p_angle,
+                            edges,
+                            ctx.workspace,
+                        )?;
+                        reconstruct_middle_block(
+                            ctx.backend,
+                            ctx.workspace,
+                            coeffs,
+                            target,
+                            p_angle,
+                            edges,
+                            filters,
+                        )
+                    };
+                }
+                let n = self.luma_corner_neighbours(ctx.frame, block_decoded);
+                let edges = avail(n);
                 let zone1 = p_angle < 90;
                 let (primary_far, secondary_far) = if zone1 {
-                    (neighbours.num_above_right(), neighbours.num_below_left())
+                    (n.num_above_right(), n.num_below_left())
                 } else {
-                    (neighbours.num_below_left(), neighbours.num_above_right())
+                    (n.num_below_left(), n.num_above_right())
                 };
-                if apply_ibp && luma_context.angle_delta_y() % 2 == 0 {
-                    let secondary_filter = crate::prediction::intra_edge::unit_edge_filter(
-                        intra_edge,
-                        workspace,
-                        i32::from(p_angle),
+                if let Some(m) = mrl {
+                    return reconstruct_one_sided_block(
+                        ctx.backend,
+                        ctx.workspace,
+                        coeffs,
+                        target,
+                        p_angle,
+                        zone1,
+                        primary_far,
+                        mrl_of(m),
+                        edges,
+                        OneSidedEdgeFilter::default(),
+                    );
+                }
+                let edge_filter = edge_filter_for(
+                    ctx.intra_edge,
+                    PlaneId::Y,
+                    p_angle,
+                    crate::prediction::intra_edge::UnitEdgeRole::Primary { apply_ibp },
+                    edges,
+                    ctx.workspace,
+                )?;
+                if apply_ibp && ctx.luma_context.angle_delta_y() % 2 == 0 {
+                    let secondary_filter = edge_filter_for(
+                        ctx.intra_edge,
+                        PlaneId::Y,
+                        p_angle,
                         crate::prediction::intra_edge::UnitEdgeRole::IbpSecondary,
                         edges,
-                        x,
-                        y,
-                        w,
-                        h,
+                        ctx.workspace,
                     )?;
-                    let second_angle = if zone1 { p_angle + 180 } else { p_angle - 180 };
-                    crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_ibp_luma_block_into(
-                        backend,
-                        workspace,
+                    reconstruct_one_sided_ibp_luma_block(
+                        ctx.backend,
+                        ctx.workspace,
                         coeffs,
+                        target,
                         p_angle,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
                         primary_far,
                         edge_filter,
-                        crate::pipeline::reconstruct::IbpSecondary {
-                            second_angle,
+                        IbpSecondary {
+                            second_angle: if zone1 { p_angle + 180 } else { p_angle - 180 },
                             edge_filter: secondary_filter,
                             num4_far: secondary_far,
                         },
                         edges,
-                        use_tcq,
-                        Some(luma_context),
-                    )
-                } else if zone1 {
-                    crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_neighbour_block_into(
-                        backend,
-                        workspace,
-                        coeffs,
-                        p_angle,
-                        PlaneId::Y,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
-                        primary_far,
-                        AboveMrl::default(),
-                        use_tcq,
-                        Some(luma_context),
-                        None,
-                        edges,
-                        edge_filter,
                     )
                 } else {
-                    crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_left_neighbour_block_into(
-                        backend,
-                        workspace,
+                    reconstruct_one_sided_block(
+                        ctx.backend,
+                        ctx.workspace,
                         coeffs,
+                        target,
                         p_angle,
-                        PlaneId::Y,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
+                        zone1,
                         primary_far,
-                        edges.above,
-                        0,
-                        0,
-                        use_tcq,
-                        Some(luma_context),
-                        None,
+                        OneSidedMrl::default(),
                         edges,
                         edge_filter,
                     )
                 }
-            }
-            ResidualReconstructionPlan::Luma(RectLumaPlan::OneSidedLeftMrl {
-                p_angle,
-                mrl_index,
-                above_mrl_index,
-                secondary_mrl,
-                use_tcq,
-                ..
-            }) => {
-                let neighbours = self.luma_corner_neighbours(frame, block_decoded);
-                let availability = EdgeAvail::new(neighbours.has_above(), neighbours.has_left());
-                if secondary_mrl {
-                    crate::pipeline::reconstruct::reconstruct_general_intra_mrl_secondary_left_block_into(
-                        backend,
-                        workspace,
-                        coeffs,
-                        p_angle,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
-                        neighbours.num_below_left(),
-                        neighbours.has_above(),
-                        usize::from(mrl_index),
-                        usize::from(above_mrl_index),
-                        use_tcq,
-                        luma_context,
-                        availability.left,
-                    )
-                } else {
-                    crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_left_neighbour_block_into(
-                        backend,
-                        workspace,
-                        coeffs,
-                        p_angle,
-                        PlaneId::Y,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
-                        neighbours.num_below_left(),
-                        neighbours.has_above(),
-                        usize::from(mrl_index),
-                        usize::from(above_mrl_index),
-                        use_tcq,
-                        Some(luma_context),
-                        None,
-                        availability,
-                        crate::pipeline::reconstruct::OneSidedEdgeFilter::default(),
-                    )
-                }
-            }
-            ResidualReconstructionPlan::Luma(RectLumaPlan::CardinalMrl {
-                direction,
-                mrl_index,
-                above_mrl_index,
-                secondary_mrl,
-                use_tcq,
-            }) => {
-                let edges = self.tile_edges(frame);
-                crate::pipeline::reconstruct::reconstruct_general_intra_cardinal_mrl_luma_block_into(
-                    backend,
-                    workspace,
-                    coeffs,
-                    direction,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
-                    usize::from(mrl_index),
-                    usize::from(above_mrl_index),
-                    secondary_mrl,
-                    use_tcq,
-                    luma_context,
-                    EdgeAvail::new(edges.has_above(), edges.has_left()),
-                )
-            }
-            ResidualReconstructionPlan::Luma(RectLumaPlan::Cardinal { direction, use_tcq }) => {
-                let neighbours = self.tile_edges(frame);
-                crate::pipeline::reconstruct::reconstruct_general_intra_cardinal_neighbour_block_into(
-                    backend,
-                    workspace,
-                    coeffs,
-                    direction,
-                    PlaneId::Y,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
-                    use_tcq,
-                    Some(luma_context),
-                    None,
-                    EdgeAvail::new(neighbours.has_above(), neighbours.has_left()),
-                )
             }
             ResidualReconstructionPlan::Luma(RectLumaPlan::Paeth { use_tcq }) => {
-                let neighbours = self.tile_edges(frame);
-                crate::pipeline::reconstruct::reconstruct_general_intra_luma_paeth_neighbour_block_into(
-                    backend,
-                    workspace,
+                reconstruct_paeth_block(
+                    ctx.backend,
+                    ctx.workspace,
                     coeffs,
-                    PlaneId::Y,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
-                    use_tcq,
-                    EdgeAvail::new(neighbours.has_above(), neighbours.has_left()),
+                    luma_target(use_tcq, None)?,
+                    avail(self.tile_edges(ctx.frame)),
                 )
             }
             ResidualReconstructionPlan::ChromaOneSided(p_angle, dpcm) => {
-                let neighbours = self.plane_neighbours(frame, block_decoded);
-                let (w, h) = (1u32 << self.tx.width_log2(), 1u32 << self.tx.height_log2());
-                let apply_ibp = intra_edge.enable_ibp && !(w == 4 && h == 4);
-                let edges = EdgeAvail::new(neighbours.has_above(), neighbours.has_left());
-                let edge_filter = crate::prediction::intra_edge::unit_edge_filter_for_plane(
-                    intra_edge.chroma(),
-                    workspace,
+                let n = self.plane_neighbours(ctx.frame, block_decoded);
+                let edges = avail(n);
+                let edge_filter = edge_filter_for(
+                    ctx.intra_edge.chroma(),
                     self.plane_id,
-                    i32::from(p_angle),
+                    p_angle,
                     crate::prediction::intra_edge::UnitEdgeRole::Primary { apply_ibp },
                     edges,
-                    x,
-                    y,
-                    w,
-                    h,
+                    ctx.workspace,
                 )?;
-                let availability = EdgeAvail::new(neighbours.has_above(), neighbours.has_left());
-                if p_angle < 90 {
-                    crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_neighbour_block_into(
-                        backend,
-                        workspace,
-                        coeffs,
-                        p_angle,
-                        self.plane_id,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
-                        neighbours.num_above_right(),
-                        crate::pipeline::reconstruct::OneSidedAboveMrl::default(),
-                        false,
-                        None,
-                        dpcm,
-                        availability,
-                        edge_filter,
-                    )
-                } else {
-                    crate::pipeline::reconstruct::reconstruct_general_intra_one_sided_left_neighbour_block_into(
-                        backend,
-                        workspace,
-                        coeffs,
-                        p_angle,
-                        self.plane_id,
-                        x,
-                        y,
-                        self.tx.width_log2(),
-                        self.tx.height_log2(),
-                        qindex,
-                        neighbours.num_below_left(),
-                        neighbours.has_above(),
-                        0,
-                        0,
-                        false,
-                        None,
-                        dpcm,
-                        availability,
-                        edge_filter,
-                    )
-                }
+                let target = make_target(self.plane_id)?.with_dpcm(dpcm);
+                let above = p_angle < 90;
+                reconstruct_one_sided_block(
+                    ctx.backend,
+                    ctx.workspace,
+                    coeffs,
+                    target,
+                    p_angle,
+                    above,
+                    if above {
+                        n.num_above_right()
+                    } else {
+                        n.num_below_left()
+                    },
+                    OneSidedMrl::default(),
+                    edges,
+                    edge_filter,
+                )
             }
             ResidualReconstructionPlan::ChromaMiddle(p_angle, dpcm) => {
-                let neighbours = self.tile_edges(frame);
-                let (w, h) = (1u32 << self.tx.width_log2(), 1u32 << self.tx.height_log2());
-                let apply_ibp = intra_edge.enable_ibp && !(w == 4 && h == 4);
-                let edges = EdgeAvail::new(neighbours.has_above(), neighbours.has_left());
-                let edge_filters = crate::prediction::intra_edge::unit_middle_edge_filters(
-                    intra_edge.chroma(),
-                    workspace,
+                let edges = avail(self.tile_edges(ctx.frame));
+                let filters = middle_filters_for(
+                    ctx.intra_edge.chroma(),
                     self.plane_id,
-                    i32::from(p_angle),
-                    apply_ibp,
-                    edges,
-                    x,
-                    y,
-                    w,
-                    h,
-                )?;
-                crate::pipeline::reconstruct::reconstruct_general_intra_middle_neighbour_rect_block_into(
-                    backend,
-                    workspace,
-                    coeffs,
                     p_angle,
-                    self.plane_id,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
-                    false,
-                    None,
-                    dpcm,
                     edges,
-                    edge_filters,
+                    ctx.workspace,
+                )?;
+                let target = make_target(self.plane_id)?.with_dpcm(dpcm);
+                reconstruct_middle_block(
+                    ctx.backend,
+                    ctx.workspace,
+                    coeffs,
+                    target,
+                    p_angle,
+                    edges,
+                    filters,
                 )
             }
             ResidualReconstructionPlan::Chroma { mode, dpcm } => {
-                let neighbours = self.plane_neighbours(frame, block_decoded);
-                crate::pipeline::reconstruct::reconstruct_general_intra_chroma_block_into(
-                    backend,
-                    workspace,
+                let n = self.plane_neighbours(ctx.frame, block_decoded);
+                let target = make_target(self.plane_id)?.with_dpcm(dpcm);
+                reconstruct_general_intra_chroma_block_into(
+                    ctx.backend,
+                    ctx.workspace,
                     coeffs,
-                    self.plane_id,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
+                    target,
                     mode,
-                    dpcm,
-                    neighbours.num_above_right(),
-                    neighbours.num_below_left(),
-                    intra_edge.enable_ibp
-                        && !(self.tx.width_log2() == 2 && self.tx.height_log2() == 2),
-                    EdgeAvail::new(neighbours.has_above(), neighbours.has_left()),
-                    frame.bit_depth(),
+                    (n.num_above_right(), n.num_below_left()),
+                    apply_ibp,
+                    avail(n),
                 )
             }
             ResidualReconstructionPlan::ChromaDirectional { .. } => {
@@ -741,44 +451,38 @@ impl ResidualPlanePlan {
                 cfl_ds_filter_index,
                 sb_mib,
             } => {
-                let neighbours = self.plane_neighbours(frame, block_decoded);
-                crate::pipeline::reconstruct::reconstruct_general_intra_chroma_cfl_block_into(
-                    backend,
-                    scratch,
-                    workspace,
+                let n = self.plane_neighbours(ctx.frame, block_decoded);
+                reconstruct_general_intra_chroma_cfl_block_into(
+                    ctx.backend,
+                    ctx.scratch,
+                    ctx.workspace,
                     coeffs,
                     self.plane_id,
                     x,
                     y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
+                    lw,
+                    lh,
+                    ctx.qindex,
                     params,
                     cfl_ds_filter_index,
                     usize::from(sb_mib),
-                    neighbours,
-                    frame.bit_depth(),
+                    n,
+                    ctx.frame.bit_depth(),
                 )
             }
             ResidualReconstructionPlan::Rect { use_tcq }
             | ResidualReconstructionPlan::Luma(RectLumaPlan::Dc { use_tcq }) => {
-                let ibp_dc = intra_edge.enable_ibp
-                    && !(self.tx.width_log2() == 2 && self.tx.height_log2() == 2);
-                let neighbours = self.tile_edges(frame);
-                crate::pipeline::reconstruct::reconstruct_general_intra_block_rect_into(
-                    backend,
-                    workspace,
-                    coeffs,
-                    self.plane_id,
-                    x,
-                    y,
-                    self.tx.width_log2(),
-                    self.tx.height_log2(),
-                    qindex,
+                let target = make_target(self.plane_id)?.with_luma(
                     use_tcq,
-                    ibp_dc,
-                    (self.plane_id == PlaneId::Y).then_some(luma_context),
-                    EdgeAvail::new(neighbours.has_above(), neighbours.has_left()),
+                    (self.plane_id == PlaneId::Y).then_some(ctx.luma_context),
+                );
+                reconstruct_dc_block(
+                    ctx.backend,
+                    ctx.workspace,
+                    coeffs,
+                    target,
+                    apply_ibp,
+                    avail(self.tile_edges(ctx.frame)),
                 )
             }
         }

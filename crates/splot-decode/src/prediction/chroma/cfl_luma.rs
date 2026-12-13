@@ -12,16 +12,6 @@ pub(super) type LumaToken = fearless_simd::Avx2;
 #[cfg(target_arch = "aarch64")]
 pub(super) type LumaToken = fearless_simd::Neon;
 
-#[cfg(test)]
-#[expect(clippy::inline_always, reason = "a token read in hot CfL paths")]
-#[inline(always)]
-pub(super) fn luma_token() -> Option<LumaToken> {
-    #[cfg(target_arch = "x86_64")]
-    return fearless_simd::Level::baseline().as_avx2();
-    #[cfg(target_arch = "aarch64")]
-    return fearless_simd::Level::baseline().as_neon();
-}
-
 #[expect(clippy::inline_always, reason = "a token read in hot CfL paths")]
 #[inline(always)]
 pub(super) fn luma_token_for(backend: splot_core::simd::SimdBackend) -> Option<LumaToken> {

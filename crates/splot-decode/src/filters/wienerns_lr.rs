@@ -7,8 +7,6 @@ use splot_recon::{LoopRestorationSourceBounds, ReconError, Result as ReconResult
 
 use crate::error::{DecodeError, Result};
 
-const MI_SIZE: usize = 4;
-
 /// Grid sentinel for a cell no transform record has covered yet. Cell values are
 /// `u8::from(bool)`, so this cannot collide with a written 0 or 1.
 const WIENERNS_LR_TX_SKIP_UNWRITTEN: u8 = u8::MAX;
@@ -76,7 +74,11 @@ impl FilterRecordNeeds {
                     .lossless_info
                     .as_ref()
                     .is_some_and(|i| i.has_lossless_segment),
-            tx_skip: cdef_uses_tx_skip(core) || lr_uses_tx_skip(core),
+            tx_skip: core
+                .cdef_params
+                .as_ref()
+                .is_some_and(|c| c.cdef_on_skip_txfm_frame_enable == Some(false))
+                || lr_uses_tx_skip(core),
         }
     }
 
@@ -104,12 +106,6 @@ impl Default for FilterRecordNeeds {
     fn default() -> Self {
         Self::ALL
     }
-}
-
-fn cdef_uses_tx_skip(core: &splot_core::headers::frame::FrameHeaderCore) -> bool {
-    core.cdef_params
-        .as_ref()
-        .is_some_and(|c| c.cdef_on_skip_txfm_frame_enable == Some(false))
 }
 
 fn lr_uses_tx_skip(core: &splot_core::headers::frame::FrameHeaderCore) -> bool {
@@ -175,10 +171,6 @@ impl FrameFilterRecords {
     }
 }
 
-pub(crate) fn selectable_missing_quantization_error() -> DecodeError {
-    crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords.into()
-}
-
 pub(crate) fn selectable_symbol_read_error(
     offset: ByteOffset,
     spec_section: &'static str,
@@ -218,7 +210,12 @@ pub struct WienerNsLrTxSkipGrid {
 
 impl WienerNsLrTxSkipGrid {
     pub(crate) fn new(rows: usize, cols: usize, values: Vec<u8>) -> ReconResult<Self> {
-        let expected = wienerns_lr_tx_skip_grid_len(rows, cols)?;
+        let expected =
+            rows.checked_mul(cols)
+                .filter(|&n| n > 0)
+                .ok_or(ReconError::InvalidBounds {
+                    context: "LrTxSkip grid dimensions",
+                })?;
         if values.len() != expected {
             return Err(ReconError::BufferLengthMismatch {
                 expected,
@@ -235,10 +232,10 @@ impl WienerNsLrTxSkipGrid {
                 context: "LrTxSkip grid lookup",
             });
         }
-        let index = wienerns_lr_tx_skip_grid_index(lookup.row, lookup.col, self.cols)?;
+        let index = lookup.row * self.cols + lookup.col;
         let Some(value) = self.values.get(index) else {
             return Err(ReconError::BufferLengthMismatch {
-                expected: index.saturating_add(1),
+                expected: index + 1,
                 actual: self.values.len(),
             });
         };
@@ -250,7 +247,7 @@ impl WienerNsLrTxSkipGrid {
         col.checked_add(len)
             .filter(|&end| row < self.rows && end <= self.cols)
             .and_then(|_| {
-                let start = wienerns_lr_tx_skip_grid_index(row, col, self.cols).ok()?;
+                let start = row.checked_mul(self.cols)?.checked_add(col)?;
                 self.values.get(start..start + (self.cols - col))
             })
             .ok_or(ReconError::InvalidBounds {
@@ -261,26 +258,6 @@ impl WienerNsLrTxSkipGrid {
     pub(crate) fn into_values(self) -> Vec<u8> {
         self.values
     }
-}
-
-fn wienerns_lr_tx_skip_grid_len(rows: usize, cols: usize) -> ReconResult<usize> {
-    if rows == 0 || cols == 0 {
-        return Err(ReconError::InvalidBounds {
-            context: "LrTxSkip grid dimensions",
-        });
-    }
-    rows.checked_mul(cols)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "LrTxSkip grid sample count",
-        })
-}
-
-fn wienerns_lr_tx_skip_grid_index(row: usize, col: usize, cols: usize) -> ReconResult<usize> {
-    row.checked_mul(cols)
-        .and_then(|s| s.checked_add(col))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "LrTxSkip grid sample offset",
-        })
 }
 
 /// § 7.18.1 CDEF skip grid: `Skips[r][c]` (`skip_txfm` alone, distinct from `LrTxSkip`).
@@ -323,7 +300,12 @@ fn derive_wienerns_lr_skip_grid(
     mut values: Vec<u8>,
     value_of: impl Fn(WienerNsLrTxSkipTransformRecord) -> bool,
 ) -> ReconResult<WienerNsLrTxSkipGrid> {
-    let expected = wienerns_lr_tx_skip_grid_len(rows, cols)?;
+    let expected = rows
+        .checked_mul(cols)
+        .filter(|&n| n > 0)
+        .ok_or(ReconError::InvalidBounds {
+            context: "LrTxSkip grid dimensions",
+        })?;
     values.clear();
     values
         .try_reserve(expected)
@@ -367,7 +349,7 @@ fn write_wienerns_lr_tx_skip_record(
             context: "LrTxSkip transform record bounds",
         });
     }
-    let start = wienerns_lr_tx_skip_grid_index(row, col, cols)?;
+    let start = row * cols + col;
     let width = usize::from(record.cols).min(cols - col);
     let run = (
         start,
@@ -476,25 +458,6 @@ pub fn wienerns_lr_source_block_bounds(
         subsampling_x,
         subsampling_y,
     }
-}
-
-fn pc_wiener_block_end_x(
-    block: &crate::bitstream::tile_payload::WienerNsLrSourceBlock,
-    block_start_x: usize,
-) -> ReconResult<usize> {
-    let tile_end_x = block
-        .tile_mi_col_end
-        .checked_mul(MI_SIZE)
-        .and_then(|e| e.checked_sub(1))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "pc wiener classified tile end x",
-        })?;
-    let block_end_x = block_start_x
-        .checked_add(63)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "pc wiener classified block end x",
-        })?;
-    Ok(tile_end_x.min(block_end_x))
 }
 
 #[cfg(test)]

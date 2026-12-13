@@ -5,14 +5,10 @@
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DpcmDirection, IntraCardinalDirection, IntraRectBlockSize,
-    IntraSmoothFrameRequest, IntraSmoothMode, PlaneId, ReconSample,
+    CurrentFrameWorkspace, IntraCardinalDirection, IntraRectBlockSize, IntraSmoothMode, ReconSample,
 };
 
-use crate::bitstream::tile_payload::{
-    CoeffBlock, GeneralIntraResidualError, SupportedChromaMode, SupportedDirectionalLumaMode,
-};
-
+use crate::bitstream::tile_payload::{CoeffBlock, GeneralIntraResidualError, SupportedChromaMode};
 use crate::pipeline::reconstruct::*;
 
 #[expect(clippy::too_many_arguments)]
@@ -20,260 +16,111 @@ pub(crate) fn reconstruct_general_intra_chroma_block_into<T: ReconSample>(
     backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    log2_width: u32,
-    log2_height: u32,
-    qindex: u32,
+    target: IntraTarget,
     mode: SupportedChromaMode,
-    dpcm: Option<DpcmDirection>,
-    num4_above_right: usize,
-    num4_below_left: usize,
+    (num4_above_right, num4_below_left): (usize, usize),
     ibp_dc: bool,
     availability: IntraEdgeAvailability,
-    bit_depth: BitDepth,
 ) -> core::result::Result<(), GeneralIntraResidualError> {
+    let base_target = target.with_dpcm(None);
     match mode {
-        SupportedChromaMode::Dc => reconstruct_general_intra_block_rect_into(
-            backend,
-            workspace,
-            block,
-            plane_id,
-            x,
-            y,
-            log2_width,
-            log2_height,
-            qindex,
-            false,
-            ibp_dc,
-            None,
-            availability,
-        ),
+        SupportedChromaMode::Dc => {
+            reconstruct_dc_block(backend, workspace, block, base_target, ibp_dc, availability)
+        }
         SupportedChromaMode::Smooth
         | SupportedChromaMode::SmoothVertical
-        | SupportedChromaMode::SmoothHorizontal => reconstruct_general_intra_chroma_smooth_into(
+        | SupportedChromaMode::SmoothHorizontal => reconstruct_smooth_block(
             backend,
             workspace,
             block,
-            plane_id,
-            x,
-            y,
-            log2_width,
-            log2_height,
-            qindex,
+            base_target,
             match mode {
                 SupportedChromaMode::SmoothVertical => IntraSmoothMode::SmoothVertical,
                 SupportedChromaMode::SmoothHorizontal => IntraSmoothMode::SmoothHorizontal,
                 _ => IntraSmoothMode::Smooth,
             },
-            num4_above_right,
-            num4_below_left,
+            (num4_above_right, num4_below_left),
             availability,
-            bit_depth,
         ),
-        SupportedChromaMode::Paeth => reconstruct_general_intra_luma_paeth_neighbour_block_into(
+        SupportedChromaMode::Paeth => {
+            reconstruct_paeth_block(backend, workspace, block, base_target, availability)
+        }
+        SupportedChromaMode::D135Follow
+        | SupportedChromaMode::D135
+        | SupportedChromaMode::D113Follow
+        | SupportedChromaMode::D113
+        | SupportedChromaMode::D157Follow
+        | SupportedChromaMode::D157 => {
+            let side = target.size.log2_width();
+            let square = IntraTarget {
+                size: IntraRectBlockSize::new(side, side)?,
+                ..base_target
+            };
+            let p_angle = match mode {
+                SupportedChromaMode::D113Follow | SupportedChromaMode::D113 => 113,
+                SupportedChromaMode::D157Follow | SupportedChromaMode::D157 => 157,
+                _ => 135,
+            };
+            reconstruct_middle_block(
+                backend,
+                workspace,
+                block,
+                square,
+                p_angle,
+                availability,
+                TwoSidedMiddleEdgeFilters::default(),
+            )
+        }
+        SupportedChromaMode::VerticalFollow
+        | SupportedChromaMode::Vertical
+        | SupportedChromaMode::HorizontalFollow
+        | SupportedChromaMode::Horizontal => reconstruct_cardinal_block(
             backend,
             workspace,
             block,
-            plane_id,
-            x,
-            y,
-            log2_width,
-            log2_height,
-            qindex,
-            false,
+            target,
+            if matches!(
+                mode,
+                SupportedChromaMode::VerticalFollow | SupportedChromaMode::Vertical
+            ) {
+                IntraCardinalDirection::Vertical
+            } else {
+                IntraCardinalDirection::Horizontal
+            },
             availability,
         ),
-        SupportedChromaMode::D135Follow | SupportedChromaMode::D135 => {
-            reconstruct_general_intra_directional_neighbour_block_into(
-                backend,
-                workspace,
-                block,
-                SupportedDirectionalLumaMode::D135,
-                plane_id,
-                x,
-                y,
-                log2_width,
-                qindex,
-                false,
-                None,
-                availability,
-            )
-        }
-        SupportedChromaMode::D113Follow | SupportedChromaMode::D113 => {
-            reconstruct_general_intra_directional_neighbour_block_into(
-                backend,
-                workspace,
-                block,
-                SupportedDirectionalLumaMode::D113,
-                plane_id,
-                x,
-                y,
-                log2_width,
-                qindex,
-                false,
-                None,
-                availability,
-            )
-        }
-        SupportedChromaMode::D157Follow | SupportedChromaMode::D157 => {
-            reconstruct_general_intra_directional_neighbour_block_into(
-                backend,
-                workspace,
-                block,
-                SupportedDirectionalLumaMode::D157,
-                plane_id,
-                x,
-                y,
-                log2_width,
-                qindex,
-                false,
-                None,
-                availability,
-            )
-        }
-        SupportedChromaMode::VerticalFollow | SupportedChromaMode::Vertical => {
-            reconstruct_general_intra_cardinal_neighbour_block_into(
-                backend,
-                workspace,
-                block,
-                IntraCardinalDirection::Vertical,
-                plane_id,
-                x,
-                y,
-                log2_width,
-                log2_height,
-                qindex,
-                false,
-                None,
-                dpcm,
-                availability,
-            )
-        }
-        SupportedChromaMode::HorizontalFollow | SupportedChromaMode::Horizontal => {
-            reconstruct_general_intra_cardinal_neighbour_block_into(
-                backend,
-                workspace,
-                block,
-                IntraCardinalDirection::Horizontal,
-                plane_id,
-                x,
-                y,
-                log2_width,
-                log2_height,
-                qindex,
-                false,
-                None,
-                dpcm,
-                availability,
-            )
-        }
         SupportedChromaMode::D45Follow
         | SupportedChromaMode::D45
         | SupportedChromaMode::D67Follow
-        | SupportedChromaMode::D67 => reconstruct_general_intra_one_sided_neighbour_block_into(
-            backend,
-            workspace,
-            block,
-            if matches!(
-                mode,
-                SupportedChromaMode::D45Follow | SupportedChromaMode::D45
-            ) {
-                45
-            } else {
-                67
-            },
-            plane_id,
-            x,
-            y,
-            log2_width,
-            log2_height,
-            qindex,
-            num4_above_right,
-            OneSidedAboveMrl::default(),
-            false,
-            None,
-            dpcm,
-            availability,
-            OneSidedEdgeFilter::default(),
-        ),
-        SupportedChromaMode::D203Follow | SupportedChromaMode::D203 => {
-            reconstruct_general_intra_one_sided_left_neighbour_block_into(
+        | SupportedChromaMode::D67
+        | SupportedChromaMode::D203Follow
+        | SupportedChromaMode::D203 => {
+            let (p_angle, from_above, extend, avail) = match mode {
+                SupportedChromaMode::D45Follow | SupportedChromaMode::D45 => {
+                    (45, true, num4_above_right, availability)
+                }
+                SupportedChromaMode::D67Follow | SupportedChromaMode::D67 => {
+                    (67, true, num4_above_right, availability)
+                }
+                _ => (
+                    203,
+                    false,
+                    num4_below_left,
+                    IntraEdgeAvailability::new(false, availability.left),
+                ),
+            };
+            reconstruct_one_sided_block(
                 backend,
                 workspace,
                 block,
-                203,
-                plane_id,
-                x,
-                y,
-                log2_width,
-                log2_height,
-                qindex,
-                num4_below_left,
-                false, // have_above: unchanged chroma §7.13.2.1 corner `CurrFrame[y][x-1]`
-                0,     // mrl_index: chroma follow uses the immediate reference line
-                0,     // above_mrl_index: chroma does not use MRL
-                false,
-                None,
-                dpcm,
-                availability,
+                target,
+                p_angle,
+                from_above,
+                extend,
+                OneSidedMrl::default(),
+                avail,
                 OneSidedEdgeFilter::default(),
             )
         }
     }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn reconstruct_general_intra_chroma_smooth_into<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    block: CoeffBlock<'_>,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    log2_width: u32,
-    log2_height: u32,
-    qindex: u32,
-    smooth_mode: IntraSmoothMode,
-    num4_above_right: usize,
-    num4_below_left: usize,
-    availability: IntraEdgeAvailability,
-    bit_depth: BitDepth,
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let log2_w = u8::try_from(log2_width).unwrap_or(u8::MAX);
-    let log2_h = u8::try_from(log2_height).unwrap_or(u8::MAX);
-    let request = IntraSmoothFrameRequest {
-        size: IntraRectBlockSize::new(log2_w, log2_h)?,
-        mode: smooth_mode,
-        above: availability.above,
-        left: availability.left,
-        above_right: num4_above_right > 0,
-        below_left: num4_below_left > 0,
-        bit_depth,
-    };
-    if reconstruct_smooth_in_frame(
-        backend, workspace, block, plane_id, x, y, request, qindex, false, None,
-    )? {
-        return Ok(());
-    }
-    let (available_left_samples, available_above_samples) = availability.available_sample_limits();
-    reconstruct_general_intra_smooth_over_available_edges_into(
-        backend,
-        workspace,
-        block,
-        plane_id,
-        x,
-        y,
-        log2_width,
-        log2_height,
-        qindex,
-        smooth_mode,
-        available_left_samples,
-        available_above_samples,
-        num4_above_right,
-        num4_below_left,
-        false,
-        None,
-    )
 }

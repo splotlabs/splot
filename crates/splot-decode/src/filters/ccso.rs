@@ -12,7 +12,7 @@ use super::cdef::{PlaneStrip, PlaneStripMut};
 const MI_SIZE: usize = 4;
 const CCSO_PLANES: usize = 3;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CcsoUnitGrid {
     active: bool,
     shift: u32,
@@ -24,14 +24,7 @@ pub struct CcsoUnitGrid {
 
 impl CcsoUnitGrid {
     pub(crate) fn spare() -> Self {
-        Self {
-            active: false,
-            shift: 0,
-            plane_enabled: [false; CCSO_PLANES],
-            blocks: std::array::from_fn(|_| Vec::new()),
-            grid_rows: 0,
-            grid_cols: 0,
-        }
+        Self::default()
     }
 
     pub(crate) fn take_blocks(&mut self) -> [Vec<u8>; CCSO_PLANES] {
@@ -282,7 +275,7 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
         return Err(CcsoError::Geometry);
     }
 
-    let plane_id = plane_id(plane);
+    let plane_id = [PlaneId::Y, PlaneId::U, PlaneId::V][plane.min(2)];
     let sub_x = config.row.sub_x;
     let step_h = bru_modes.map_or(config.blk_h, |modes| {
         config
@@ -335,27 +328,22 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
             let x_end = width.min(next);
             for y3 in y_start..y_end {
                 let y_luma = y3 << config.sub_y;
-                let center_row =
-                    clamped_luma_row(curr_luma, y_luma as isize, min_luma_y, max_luma_y)?;
-                let offset_rows = if config.bo_only {
-                    None
-                } else {
-                    Some((
-                        clamped_luma_row(
-                            curr_luma,
-                            y_luma as isize + config.row.sample_offsets[0].1,
-                            min_luma_y,
-                            max_luma_y,
-                        )?,
-                        clamped_luma_row(
-                            curr_luma,
-                            y_luma as isize + config.row.sample_offsets[1].1,
-                            min_luma_y,
-                            max_luma_y,
-                        )?,
-                    ))
+                let clamp_row = |y: isize| {
+                    curr_luma
+                        .row(y.clamp(min_luma_y as isize, max_luma_y as isize) as usize)
+                        .ok_or(CcsoError::Geometry)
                 };
+                let center_row = clamp_row(y_luma as isize)?;
+                let offset_rows = (!config.bo_only)
+                    .then(|| {
+                        Ok((
+                            clamp_row(y_luma as isize + config.row.sample_offsets[0].1)?,
+                            clamp_row(y_luma as isize + config.row.sample_offsets[1].1)?,
+                        ))
+                    })
+                    .transpose()?;
                 let plane_row = destination.row_mut(y3).ok_or(CcsoError::Workspace)?;
+                let mut at = 0;
                 if let Some(lgrid) = lossless_grid {
                     lossless_saved.clear();
                     copy_lossless_runs(
@@ -366,6 +354,7 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                         (x, x_end),
                         plane_row,
                         lossless_saved,
+                        &mut at,
                         false,
                     )
                     .ok_or(CcsoError::Workspace)?;
@@ -382,6 +371,7 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                     return Err(CcsoError::Geometry);
                 }
                 if let Some(lgrid) = lossless_grid {
+                    at = 0;
                     copy_lossless_runs(
                         lgrid,
                         plane_id,
@@ -390,6 +380,7 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                         (x, x_end),
                         plane_row,
                         lossless_saved,
+                        &mut at,
                         true,
                     )
                     .ok_or(CcsoError::Workspace)?;
@@ -409,19 +400,21 @@ pub(crate) fn copy_lossless_runs<D: ReconSample>(
     (x_start, x_end): (usize, usize),
     plane_row: &mut [D],
     saved: &mut Vec<D>,
+    at: &mut usize,
     restore: bool,
 ) -> Option<()> {
-    let (mut col, mut at) = (x_start, 0);
+    let mut col = x_start;
     while col < x_end {
         let next = ((((col << sub_x) / MI_SIZE + 1) * MI_SIZE) >> sub_x).clamp(col + 1, x_end);
         if grid.plane_sample_lossless(plane_id, col, y, sub_x, sub_y) {
             let samples = plane_row.get_mut(col..next)?;
             if restore {
-                samples.copy_from_slice(saved.get(at..at + samples.len())?);
+                samples.copy_from_slice(saved.get(*at..*at + samples.len())?);
             } else {
+                saved.try_reserve(samples.len()).ok()?;
                 saved.extend_from_slice(samples);
             }
-            at += samples.len();
+            *at += samples.len();
         }
         col = next;
     }
@@ -444,50 +437,34 @@ fn ccso_offset_lut(params: &CcsoPlaneParams) -> Result<[u8; CCSO_LUT_LEN], CcsoE
     Ok(lut)
 }
 
-fn clamped_luma_row<T: ReconSample>(
-    curr_luma: PlaneStrip<'_, T>,
-    y: isize,
-    min_y: usize,
-    max_y: usize,
-) -> Result<&'_ [T], CcsoError> {
-    curr_luma
-        .row(y.clamp(min_y as isize, max_y as isize) as usize)
-        .ok_or(CcsoError::Geometry)
-}
-
 pub(crate) fn luma_tile_clamp(
     starts: Option<&[u32]>,
     mi: usize,
     frame_max: usize,
 ) -> (usize, usize) {
-    let (start_mi, end_mi) = super::cdef::tile_span(starts, mi, usize::MAX);
     if starts.is_none() {
         return (0, frame_max);
     }
+    let (start_mi, end_mi) = super::cdef::tile_span(starts, mi, usize::MAX);
     let min = (start_mi * MI_SIZE).min(frame_max);
     let max = (end_mi * MI_SIZE).saturating_sub(1).min(frame_max);
     (min, max.max(min))
 }
 
 pub fn ccso_sample_offsets(ext_filter: u8) -> Result<[(isize, isize); 2], CcsoError> {
-    match ext_filter {
-        0 => Ok([(0, -1), (0, 1)]),
-        1 => Ok([(-1, 0), (1, 0)]),
-        2 => Ok([(-1, -1), (1, 1)]),
-        3 => Ok([(1, -1), (-1, 1)]),
-        4 => Ok([(-2, -1), (2, 1)]),
-        5 => Ok([(-2, 1), (2, -1)]),
-        6 => Ok([(2, 0), (-2, 0)]),
-        _ => Err(CcsoError::Params),
-    }
-}
-
-const fn plane_id(plane: usize) -> PlaneId {
-    match plane {
-        0 => PlaneId::Y,
-        1 => PlaneId::U,
-        _ => PlaneId::V,
-    }
+    const OFFSETS: [[(isize, isize); 2]; 7] = [
+        [(0, -1), (0, 1)],
+        [(-1, 0), (1, 0)],
+        [(-1, -1), (1, 1)],
+        [(1, -1), (-1, 1)],
+        [(-2, -1), (2, 1)],
+        [(-2, 1), (2, -1)],
+        [(2, 0), (-2, 0)],
+    ];
+    OFFSETS
+        .get(usize::from(ext_filter))
+        .copied()
+        .ok_or(CcsoError::Params)
 }
 
 #[derive(Debug, thiserror::Error)]

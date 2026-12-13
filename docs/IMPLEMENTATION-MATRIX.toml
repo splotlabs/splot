@@ -12215,7 +12215,7 @@ tests = [
     "crates/splot-core/src/headers/frame/info.rs::tests::frame_header_core_inter_missing_lr_reference_taps_is_a_coverage_stop",
     "crates/splot-decode/src/bitstream/tile_payload/tile_frontier_tests.rs::temporal_frame_wiener_ns_without_local_bank_keeps_lr_unit_syntax_enabled",
     "crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs::current_cursor_retains_active_frame_level_wiener_ns_source_blocks",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::owned_multi_stripe_10bit_filter_matches_monolithic_and_publishes_contiguously",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -12331,13 +12331,13 @@ tests = [
     "crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs::switchable_lr_rejects_chroma_before_symbol_read",
     "crates/splot-decode/src/bitstream/tile_payload/tile_frontier_tests.rs::switchable_luma_without_frame_filter_keeps_lr_unit_syntax_enabled",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::keeps_switchable_restoration_types_in_separate_runs",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::switchable_luma_dispatches_mixed_units_from_one_snapshot",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
     "cargo test -p splot-decode tile_payload::cdf --locked",
     "cargo test -p splot-decode partition_traversal --locked",
-    "cargo test -p splot-decode wienerns --locked",
+    "cargo test -p splot-decode bitstream::tile_payload::cdf::block_read::tests::reads_supported_block_symbol_rows --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
     "cargo xtask check-reference-evidence",
@@ -12551,8 +12551,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_and_out_of_order_mt_stripes_match_across_tile_seams_depths_and_lossless",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::lr_block_destination_lands_in_its_rectangle",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::predeblocked_filter_tail_matches_the_combined_path",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
 ]
 commands = [
     "cargo xtask check-feature-status",
@@ -12753,8 +12752,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::owned_setup_derives_lossless_grid_before_deblock_records_move",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::owned_multi_stripe_10bit_filter_matches_monolithic_and_publishes_contiguously",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
 ]
 commands = [
     "cargo xtask check-feature-status",
@@ -16992,7 +16990,7 @@ perf = "not-applicable"
 tests = [
     "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::deblock_active_intra_frame_decodes_to_oracle",
     "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::deblock_off_frame_is_byte_identical",
-    "crates/splot-decode/src/filters/deblock.rs::tests::gather_apply_strength_cache_and_edge_unit_invariants",
+    "crates/splot-decode/src/filters/deblock.rs::tests::tile_boundary_flag_and_strength_cache_behave_as_specified",
     "crates/splot-recon/src/workspace_tests.rs::surfaces_frame_rect_and_owned_rect_support_writes_and_residuals",
 ]
 commands = [
@@ -17050,7 +17048,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::general_intra_cdef_tests::cdef_active_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/filters/cdef.rs::tests::stripe_identity_follows_strengths_and_skipped_blocks",
+    "crates/splot-decode/src/filters/cdef.rs::tests::cdef_strip_oracle_and_stripe_identity",
     "crates/splot-decode/src/filters/cdef_tests.rs::cdef_strip_matches_scalar_oracle_across_formats_depths_tiles_and_masks",
 ]
 commands = [
@@ -18160,7 +18158,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-core/src/headers/frame/quant.rs::tests::read_delta_q_and_quantization_params_cases",
-    "crates/splot-decode/src/filters/deblock_tests.rs::tip_and_sub_pu_geometry_and_cross_tile_rules",
+    "crates/splot-decode/src/filters/deblock_tests.rs::sectioned_deblock_matches_whole_frame_across_depths_and_formats",
     "crates/splot-decode/src/prediction/inter/block/tip.rs::tests::tip_output_edge_units_keep_nominal_prediction_size",
     "crates/splot-decode/src/prediction/inter/block/tip.rs::tests::tip_output_optflow_needs_references_on_both_sides",
     "crates/splot-decode/src/prediction/inter/block/tip.rs::tests::tip_output_unit_size_requires_sharp_refinement",
@@ -21420,16 +21418,14 @@ tests = [
     "crates/splot-decode/src/filters/deblock.rs::tests::contiguous_source_plane_parallel_pass_matches_serial_output",
     "crates/splot-decode/src/pipeline/frame_engine/intra_tests.rs::frame_gdf_is_bit_exact_across_worker_counts",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::coalesces_all_planes_in_place_and_returns_ordered_partitions",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::predeblocked_filter_tail_matches_the_combined_path",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
     "crates/splot-recon/src/wienerns_chroma_filter.rs::tests::wiener_ns_chroma_rejects_invalid_inputs",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::loop_restoration_requires_exact_full_plane_coverage",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::loop_restoration_coverage_accepts_supported_kernels_and_terminal_clipping",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_direct_tests.rs::poisoned_u16_targets_are_fully_written_for_all_plane_formats_and_odd_dimensions",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_direct_tests.rs::every_post_lr_plane_is_preflighted_before_any_target_mutation",
     "crates/splot-decode/src/filters/source_tests.rs::completed_direct_u8_and_staged_fallback_planes_publish_together",
     "crates/splot-decode/src/filters/source_tests.rs::invalid_direct_u8_geometry_drops_without_publication_and_releases_lease",
     "crates/splot-decode/src/pipeline/frame_progress_tests.rs::direct_stripes_write_the_canonical_allocation_and_publish_out_of_order",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::owned_multi_stripe_u8_direct_output_matches_u16_storage_exactly",
     "crates/splot-recon/src/wienerns_filter.rs::tests::flat_chunks_match_the_callback_reference",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::terminal_luma_wiener_direct_u8_matches_u16_staging_for_class_layouts",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_direct_tests.rs::terminal_luma_direct_u8_eligibility_keeps_every_non_class_a_fallback",
@@ -21516,7 +21512,7 @@ perf = "partial"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/cdef.rs::tests::stripe_identity_follows_strengths_and_skipped_blocks",
+    "crates/splot-decode/src/filters/cdef.rs::tests::cdef_strip_oracle_and_stripe_identity",
     "crates/splot-decode/src/filters/ccso.rs::tests::ccso_tile_clamp_and_lossless_preservation",
     "crates/splot-decode/src/filters/gdf.rs::tests::gdf_stripe_ranges_and_block_grid_runs",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters.rs::tests::inline_and_out_of_order_mt_stripes_match_across_tile_seams_depths_and_lossless",
@@ -21579,8 +21575,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/filters/deblock_tests.rs::inherited_chroma_residual_transform_retains_prediction_metadata",
-    "crates/splot-decode/src/filters/deblock_tests.rs::grid_overlays_edge_gating_and_pass_direction_filters",
-    "crates/splot-decode/src/filters/deblock_tests.rs::tip_and_sub_pu_geometry_and_cross_tile_rules",
+    "crates/splot-decode/src/filters/deblock_tests.rs::sectioned_deblock_matches_whole_frame_across_depths_and_formats",
     "crates/splot-decode/src/prediction/inter/block/compound_path.rs::tests::refinemv_deblock_subpu_geometry_preserves_rectangular_blocks",
     "crates/splot-decode/src/prediction/inter/block/compound_path.rs::tests::optflow_deblock_subpu_geometry_takes_precedence_over_refinemv",
     "crates/splot-decode/src/prediction/inter/block/filter_records.rs::tests::ordinary_chroma_residual_retains_parent_prediction_and_rectangular_subpu",

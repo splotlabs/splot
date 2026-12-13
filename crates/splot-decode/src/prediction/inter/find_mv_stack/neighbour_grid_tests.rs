@@ -344,8 +344,7 @@ fn partition_leaves(r: usize, c: usize, size: usize, seed: &mut u32, out: &mut V
 #[test]
 fn neighbour_grid_reads_the_intrabc_prelude_neighbours() {
     use crate::filters::wienerns_lr::intrabc_records::{
-        IntrabcBlockContext, IntrabcBlockGeometry, IntrabcBlockPrelude, IntrabcUseSkip,
-        TileIntrabcPreludeState,
+        IntrabcBlockGeometry, IntrabcBlockPrelude, IntrabcUseSkip, TileIntrabcPreludeState,
     };
 
     let (mut sequence, _) = crate::test_support::minimal_intra_sequence_and_core();
@@ -408,8 +407,7 @@ fn neighbour_grid_reads_the_intrabc_prelude_neighbours() {
                 state.intrabc_ctx(r, c, n4w, n4h).unwrap()
             );
             assert_eq!(ctx.skip_ctx(), state.skip_ctx(r, c, n4w, n4h).unwrap());
-            let geometry =
-                IntrabcBlockGeometry::new(IntrabcBlockContext::new(r, c, 0, false), n4w, n4h);
+            let geometry = IntrabcBlockGeometry::for_test(r, c, 0, false, false, n4w, n4h);
             assert_eq!(
                 plane.capture_spatial_intrabc_probes(&block),
                 state.capture_spatial_intrabc_probes(geometry),

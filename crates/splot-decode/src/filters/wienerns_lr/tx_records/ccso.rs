@@ -46,14 +46,12 @@ impl CcsoState {
             .ok_or_else(selectable_state_error)?;
         let window = self.window.tile(&mi_rows, &mi_cols, unit_mi);
         let len = window.len().ok_or_else(selectable_state_error)?;
-        for (i, plane) in [
+        let planes = [
             splot_recon::PlaneId::Y,
             splot_recon::PlaneId::U,
             splot_recon::PlaneId::V,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        for (i, plane) in planes.into_iter().enumerate() {
             let b = &mut spare_blocks[i];
             b.clear();
             b.try_reserve_exact(len)
@@ -68,13 +66,9 @@ impl CcsoState {
             }
         }
         Ok(Self {
-            active: self.active,
-            shift: self.shift,
-            plane_enabled: self.plane_enabled,
-            sb_reuse: self.sb_reuse,
             blocks: spare_blocks,
             window,
-            reuse_offset: self.reuse_offset,
+            ..*self
         })
     }
 
@@ -187,7 +181,7 @@ impl CcsoState {
         unit: (usize, usize),
         tile_offset: ByteOffset,
     ) -> Result<()> {
-        if self.block_index(unit.0, unit.1).is_none() {
+        if self.window.index(unit.0, unit.1).is_none() {
             return Err(selectable_state_error());
         }
         let tile_col_start = work_unit.mi_col_range().start as usize;
@@ -240,8 +234,9 @@ impl CcsoState {
     }
 
     pub(crate) fn block_value(&self, plane: usize, unit_row: usize, unit_col: usize) -> u8 {
-        self.block_index(unit_row, unit_col)
-            .and_then(|index| self.blocks.get(plane).and_then(|grid| grid.get(index)))
+        self.window
+            .index(unit_row, unit_col)
+            .and_then(|index| self.blocks.get(plane)?.get(index))
             .copied()
             .unwrap_or(0)
     }
@@ -255,19 +250,15 @@ impl CcsoState {
         value: u8,
     ) -> Result<()> {
         let index = self
-            .block_index(unit_row, unit_col)
+            .window
+            .index(unit_row, unit_col)
             .ok_or_else(selectable_state_error)?;
-        let cell = self
+        *self
             .blocks
             .get_mut(plane)
             .and_then(|grid| grid.get_mut(index))
-            .ok_or_else(selectable_state_error)?;
-        *cell = value;
+            .ok_or_else(selectable_state_error)? = value;
         Ok(())
-    }
-
-    fn block_index(&self, unit_row: usize, unit_col: usize) -> Option<usize> {
-        self.window.index(unit_row, unit_col)
     }
 
     pub(crate) fn merge_tile(
@@ -348,43 +339,27 @@ impl CcsoState {
     }
 }
 
-fn ccso_mi_width_log2_for_layout(
-    matches_sb: bool,
-    sb_log2: u32,
-    tile_cols: u32,
-    tile_rows: u32,
-    mi_col_starts: &[u32],
-    mi_row_starts: &[u32],
-) -> u32 {
-    if matches_sb {
-        return sb_log2;
-    }
-    if tile_cols <= 1 && tile_rows <= 1 {
-        return 8 - MI_SIZE_LOG2;
-    }
-    let alignment = mi_col_starts
-        .iter()
-        .take(tile_cols as usize)
-        .chain(mi_row_starts.iter().take(tile_rows as usize))
-        .fold(0u32, |acc, &s| acc | s);
-    alignment.trailing_zeros().clamp(4, 6) + 2 - MI_SIZE_LOG2
-}
-
 pub fn ccso_mi_width_log2(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Result<u32> {
     let frame_is_intra = core.frame_is_intra.ok_or_else(selectable_state_error)?;
     let sb_log2 = super::frame_sb_size4(sequence, frame_is_intra)?.trailing_zeros();
     let tile = core.tile_info.as_ref().ok_or_else(selectable_state_error)?;
-    Ok(ccso_mi_width_log2_for_layout(
-        sequence
-            .filter
-            .as_ref()
-            .is_some_and(|f| f.ccso_unit_matches_sb_size),
-        sb_log2,
-        tile.tile_cols,
-        tile.tile_rows,
-        &tile.mi_col_starts,
-        &tile.mi_row_starts,
-    ))
+    if sequence
+        .filter
+        .as_ref()
+        .is_some_and(|f| f.ccso_unit_matches_sb_size)
+    {
+        return Ok(sb_log2);
+    }
+    if tile.tile_cols <= 1 && tile.tile_rows <= 1 {
+        return Ok(8 - MI_SIZE_LOG2);
+    }
+    let alignment = tile
+        .mi_col_starts
+        .iter()
+        .take(tile.tile_cols as usize)
+        .chain(tile.mi_row_starts.iter().take(tile.tile_rows as usize))
+        .fold(0u32, |acc, &s| acc | s);
+    Ok(alignment.trailing_zeros().clamp(4, 6) + 2 - MI_SIZE_LOG2)
 }
 
 fn ccso_grid(mi_rows: usize, mi_cols: usize, shift: u32) -> Result<(usize, usize, usize)> {

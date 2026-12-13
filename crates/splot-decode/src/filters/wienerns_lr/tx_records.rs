@@ -18,7 +18,7 @@ use crate::bitstream::tile_payload::{
 use crate::error::Result;
 use crate::filters::cdef::{CDEF_UNIT_UNSET, CdefUnitGrid};
 
-use super::{frame_sb_size4, selectable_missing_quantization_error, selectable_symbol_read_error};
+use super::{frame_sb_size4, selectable_symbol_read_error};
 
 pub mod ccso;
 pub mod gdf;
@@ -174,6 +174,21 @@ impl UnitWindow {
         Some(start..start.checked_add(tile.cols)?)
     }
 
+    /// Reserves and fills `values` for this window, preserving its existing capacity.
+    pub(super) fn alloc_values(
+        self,
+        mut values: Vec<u8>,
+        fill: u8,
+        state_err: fn() -> crate::error::DecodeError,
+        alloc_err: fn() -> crate::error::DecodeError,
+    ) -> Result<Vec<u8>> {
+        let len = self.len().ok_or_else(state_err)?;
+        values.clear();
+        values.try_reserve_exact(len).map_err(|_| alloc_err())?;
+        values.resize(len, fill);
+        Ok(values)
+    }
+
     /// Copies the values of `tile` into this frame window's `frame` values.
     fn merge<T: Copy>(self, tile: Self, values: &[T], frame: &mut [T]) -> Option<()> {
         for row in 0..tile.rows {
@@ -208,12 +223,6 @@ pub enum SelectableTransformRecordError {
     },
 }
 
-fn selectable_transform_record_error(
-    _error: SelectableTransformRecordError,
-) -> crate::error::DecodeError {
-    selectable_state_error()
-}
-
 pub(crate) fn selectable_transform_partition_error(
     error: SelectableTransformRecordError,
     tile_offset: ByteOffset,
@@ -223,7 +232,7 @@ pub(crate) fn selectable_transform_partition_error(
         | SelectableTransformRecordError::InvalidTxSize { .. } => {
             crate::pipeline::malformed_tile_payload(tile_offset, "6.19.6.3", error)
         }
-        _ => selectable_transform_record_error(error),
+        _ => selectable_state_error(),
     }
 }
 
@@ -247,7 +256,7 @@ impl DeltaQState {
         let base_q_idx = core
             .quantization_params
             .as_ref()
-            .ok_or_else(selectable_missing_quantization_error)?
+            .ok_or_else(selectable_state_error)?
             .base_q_idx;
         let bit_depth = BitDepth::from_av2_bit_depth_idc(sequence.general.bit_depth_idc.get())
             .map_err(|_| selectable_state_error())?;
@@ -295,14 +304,14 @@ impl DeltaQState {
         skip: bool,
         tile_offset: ByteOffset,
     ) -> Result<()> {
-        let sb = self.superblock(frontier);
+        let sb = crate::tile::superblock_of(frontier.r, frontier.c, self.sb_size4);
         if self.current_sb != Some(sb) {
             self.current_sb = Some(sb);
             self.read_deltas = true;
         }
         let delta_q_is_coded =
             delta_q_is_coded_for_block(frontier.b_size.index(), self.sb_size4, skip)
-                .map_err(selectable_transform_record_error)?;
+                .map_err(|_| selectable_state_error())?;
         if self.read_deltas && delta_q_is_coded {
             let delta_q_abs = read_delta_q_abs(work_unit, symbols, tile_offset)?;
             if delta_q_abs != 0 {
@@ -324,10 +333,6 @@ impl DeltaQState {
         self.current_q_index = self.current_q_index.clamp(1, self.max_q);
         self.read_deltas = false;
         Ok(())
-    }
-
-    const fn superblock(&self, frontier: &DecodeBlockFrontier) -> (usize, usize) {
-        crate::tile::superblock_of(frontier.r, frontier.c, self.sb_size4)
     }
 
     pub(crate) fn qindex_u32(&self) -> u32 {
@@ -352,13 +357,13 @@ impl CdefState {
         )
     }
 
-    fn with_window(window: UnitWindow, mut values: Vec<u8>, sb_size4: usize) -> Result<Self> {
-        let len = window.len().ok_or_else(selectable_state_error)?;
-        values.clear();
-        values
-            .try_reserve_exact(len)
-            .map_err(|_| selectable_allocation_error())?;
-        values.resize(len, CDEF_UNIT_UNSET);
+    fn with_window(window: UnitWindow, values: Vec<u8>, sb_size4: usize) -> Result<Self> {
+        let values = window.alloc_values(
+            values,
+            CDEF_UNIT_UNSET,
+            selectable_state_error,
+            selectable_allocation_error,
+        )?;
         Ok(Self {
             window,
             values,
@@ -537,7 +542,10 @@ impl CdefState {
             .ok_or_else(selectable_state_error)?;
         for row in start_unit_row.max(row_start)..row_end {
             for col in start_unit_col.max(col_start)..col_end {
-                let index = self.index(row, col)?;
+                let index = self
+                    .window
+                    .index(row, col)
+                    .ok_or_else(selectable_state_error)?;
                 self.values[index] = packed;
             }
         }
@@ -550,20 +558,12 @@ impl CdefState {
     )]
     #[inline(always)]
     pub fn value(&self, row: usize, col: usize) -> Result<Option<usize>> {
-        let index = self.index(row, col)?;
+        let index = self
+            .window
+            .index(row, col)
+            .ok_or_else(selectable_state_error)?;
         let value = self.values[index];
         Ok((value != CDEF_UNIT_UNSET).then_some(usize::from(value)))
-    }
-
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: the read_for_block guard reads it"
-    )]
-    #[inline(always)]
-    fn index(&self, row: usize, col: usize) -> Result<usize> {
-        self.window
-            .index(row, col)
-            .ok_or_else(selectable_state_error)
     }
 
     pub(crate) fn merge_tile(
@@ -647,9 +647,9 @@ pub(crate) fn read_tx_partition_symbols(
     tile_offset: ByteOffset,
 ) -> Result<LumaTxPartition> {
     let tx_width =
-        table_usize("Tx_Width", &TX_WIDTH, tx_size).map_err(selectable_transform_record_error)?;
+        table_usize("Tx_Width", &TX_WIDTH, tx_size).map_err(|_| selectable_state_error())?;
     let tx_height =
-        table_usize("Tx_Height", &TX_HEIGHT, tx_size).map_err(selectable_transform_record_error)?;
+        table_usize("Tx_Height", &TX_HEIGHT, tx_size).map_err(|_| selectable_state_error())?;
     crate::bitstream::tile_payload::read_luma_tx_partition_type(
         work_unit.cdf_mut().tile_cdfs_mut(),
         symbols,

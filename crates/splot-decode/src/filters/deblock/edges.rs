@@ -738,7 +738,7 @@ impl PassEdges {
     pub(super) fn apply<T: ReconSample, const PASS: usize>(
         &self,
         backend: splot_core::simd::SimdBackend,
-        ctx: &mut PlaneCtx<'_, '_, T>,
+        ctx: &mut PlaneCtx<'_, T>,
         bit_depth: BitDepth,
     ) -> Result<(), DeblockError> {
         let (width, height, y_origin) = (ctx.width, ctx.height, ctx.y_origin);
@@ -764,7 +764,7 @@ impl PassEdges {
             next += 1;
             if PASS == 0 && line == band.0.start && !band.0.is_empty() {
                 let columns = band.0.clone();
-                let (samples, stride) = ctx.rows.contiguous_mut();
+                let (samples, stride) = (&mut *ctx.samples, ctx.stride);
                 let first =
                     (self.first_row * MI_SIZE - y_origin) * stride + columns.start * MI_SIZE;
                 let edges = self
@@ -810,7 +810,7 @@ impl PassEdges {
                 let fits = y_p >= y_origin + GATHER_HALF && y_p + GATHER_HALF <= height;
                 let full = if fits { lines(inner, 0, width) } else { 0 };
                 if full > 0 {
-                    let (samples, stride) = ctx.rows.contiguous_mut();
+                    let (samples, stride) = (&mut *ctx.samples, ctx.stride);
                     let first = (y_p - y_origin) * stride + x_p;
                     let row = self
                         .edges
@@ -851,24 +851,6 @@ impl PassEdges {
         }
         Ok(())
     }
-}
-
-/// The edge at mode-info (`row`, `col`) of `ctx`, which is on screen.
-#[cfg(test)]
-pub(super) fn edge_at<const PLANE: usize, const PASS: usize>(
-    grid: &MiGrid<'_>,
-    ctx: EdgeContext,
-    geometry: &PassGeometry<'_>,
-    strengths: &StrengthCache,
-) -> Result<DeblockEdge, DeblockError> {
-    let blocks = super::edge_blocks::<PLANE, PASS>(
-        grid,
-        ctx.row,
-        ctx.col,
-        ctx.plane_sub_x,
-        ctx.plane_sub_y,
-    )?;
-    edge_at_blocks::<PLANE, PASS>(blocks, ctx, geometry, strengths)
 }
 
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
@@ -976,7 +958,7 @@ impl LoneRun<'_> {
     pub(super) fn filter<T: ReconSample, const PASS: usize>(
         self,
         backend: splot_core::simd::SimdBackend,
-        ctx: &mut PlaneCtx<'_, '_, T>,
+        ctx: &mut PlaneCtx<'_, T>,
         bit_depth: BitDepth,
     ) -> Result<(), DeblockError> {
         let (x, y, count) = (self.x_p, self.y_p, self.edges.len());
@@ -1009,7 +991,6 @@ impl LoneRun<'_> {
             let start = base + first - GATHER_HALF;
             for (lane, samples) in window.chunks_exact_mut(line).enumerate() {
                 let row = ctx
-                    .rows
                     .row(y + lane.min(real - 1) - ctx.y_origin)
                     .and_then(|row| row.get(start..start + end - first))
                     .ok_or(DeblockError::Workspace)?;
@@ -1022,7 +1003,7 @@ impl LoneRun<'_> {
         } else {
             for (i, samples) in window.chunks_exact_mut(lines).enumerate() {
                 let row = base + i.clamp(first, end - 1) - GATHER_HALF - ctx.y_origin;
-                let row = ctx.rows.row(row).ok_or(DeblockError::Workspace)?;
+                let row = ctx.row(row).ok_or(DeblockError::Workspace)?;
                 let (inside, past) = samples.split_at_mut(real);
                 inside.copy_from_slice(row.get(x..x + real).ok_or(DeblockError::Workspace)?); // splot-copy-ok: stage a lone run's window
                 past.fill(inside[real - 1]);
@@ -1051,7 +1032,7 @@ impl LoneRun<'_> {
                 let start = base + first - GATHER_HALF;
                 (0..real).any(|lane| {
                     let new = &window[lane * line..(lane + 1) * line];
-                    let row = ctx.rows.row(y + lane - ctx.y_origin);
+                    let row = ctx.row(y + lane - ctx.y_origin);
                     row.and_then(|row| row.get(start..start + end - first))
                         .is_none_or(|old| {
                             differs(&new[..first], core::iter::repeat(old[0]))
@@ -1061,7 +1042,7 @@ impl LoneRun<'_> {
             } else {
                 (0..first).chain(end..line).any(|i| {
                     let row = base + i.clamp(first, end - 1) - GATHER_HALF - ctx.y_origin;
-                    let old = ctx.rows.row(row).and_then(|row| row.get(x..x + real));
+                    let old = ctx.row(row).and_then(|row| row.get(x..x + real));
                     old.is_none_or(|old| {
                         differs(&window[i * lines..i * lines + real], old.iter().copied())
                     })
@@ -1073,7 +1054,6 @@ impl LoneRun<'_> {
         if PASS == 0 {
             for (lane, samples) in window.chunks_exact(line).take(real).enumerate() {
                 let row = ctx
-                    .rows
                     .row_mut(y + lane - ctx.y_origin)
                     .ok_or(DeblockError::Workspace)?;
                 let start = base + first - GATHER_HALF;
@@ -1084,7 +1064,6 @@ impl LoneRun<'_> {
         } else {
             for (i, samples) in window.chunks_exact(lines).enumerate().take(end).skip(first) {
                 let row = ctx
-                    .rows
                     .row_mut(base + i - GATHER_HALF - ctx.y_origin)
                     .ok_or(DeblockError::Workspace)?;
                 row.get_mut(x..x + real)

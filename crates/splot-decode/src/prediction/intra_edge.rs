@@ -38,83 +38,47 @@ struct EdgeSpec {
     corner_applies: bool,
 }
 
-fn one_sided_read_edge_spec(
+fn one_sided_edge_spec(
     above_smooth: bool,
     left_smooth: bool,
     p_angle: i32,
-    apply_ibp: bool,
+    role: UnitEdgeRole,
 ) -> EdgeSpec {
     let zone1 = p_angle < 90;
-    let (mut need_above, mut need_left) = if zone1 { (true, false) } else { (false, true) };
-    let (mut filter_type_above, mut filter_type_left) = (above_smooth, left_smooth);
+    let apply_ibp = matches!(
+        role,
+        UnitEdgeRole::Primary { apply_ibp: true } | UnitEdgeRole::IbpSecondary
+    );
     let mut angle_above = p_angle - 90;
     let mut angle_left = p_angle - 180;
-    let mut need_right = zone1;
-    let mut need_bottom = !zone1;
-    if apply_ibp {
-        need_above = true;
-        need_left = true;
-        need_right |= p_angle > 180;
-        need_bottom |= p_angle < 90;
+    let (filter_type_above, filter_type_left, need_right, need_bottom) = if apply_ibp {
         if angle_above > 90 {
             angle_above -= 180;
         }
         if angle_left < -90 {
             angle_left += 180;
         }
+        (
+            above_smooth,
+            left_smooth,
+            zone1 || p_angle > 180,
+            !zone1 || p_angle < 90,
+        )
     } else {
-        let filter_type = above_smooth || left_smooth;
-        filter_type_above = filter_type;
-        filter_type_left = filter_type;
-    }
-    let corner_gate = need_above && need_left;
-    if zone1 {
-        EdgeSpec {
-            above: true,
-            filter_type: filter_type_above,
-            angle_delta: angle_above,
-            need_far: need_right,
-            corner_applies: corner_gate,
-        }
-    } else {
-        EdgeSpec {
-            above: false,
-            filter_type: filter_type_left,
-            angle_delta: angle_left,
-            need_far: need_bottom,
-            corner_applies: corner_gate,
-        }
-    }
-}
-
-fn ibp_secondary_edge_spec(above_smooth: bool, left_smooth: bool, p_angle: i32) -> EdgeSpec {
-    let zone1 = p_angle < 90;
-    let mut angle_above = p_angle - 90;
-    let mut angle_left = p_angle - 180;
-    if angle_above > 90 {
-        angle_above -= 180;
-    }
-    if angle_left < -90 {
-        angle_left += 180;
-    }
-    let need_right = zone1 || p_angle > 180;
-    let need_bottom = !zone1 || p_angle < 90;
-    if zone1 {
-        EdgeSpec {
-            above: false,
-            filter_type: left_smooth,
-            angle_delta: angle_left,
-            need_far: need_bottom,
-            corner_applies: true,
-        }
-    } else {
-        EdgeSpec {
-            above: true,
-            filter_type: above_smooth,
-            angle_delta: angle_above,
-            need_far: need_right,
-            corner_applies: true,
-        }
+        let ored = above_smooth || left_smooth;
+        (ored, ored, zone1, !zone1)
+    };
+    let above = zone1 ^ matches!(role, UnitEdgeRole::IbpSecondary);
+    EdgeSpec {
+        above,
+        filter_type: if above {
+            filter_type_above
+        } else {
+            filter_type_left
+        },
+        angle_delta: if above { angle_above } else { angle_left },
+        need_far: if above { need_right } else { need_bottom },
+        corner_applies: apply_ibp,
     }
 }
 
@@ -177,21 +141,6 @@ pub(crate) enum UnitEdgeRole {
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn unit_edge_filter<T: ReconSample>(
-    ctx: IntraEdgeCtx,
-    workspace: &CurrentFrameWorkspace<T>,
-    p_angle: i32,
-    role: UnitEdgeRole,
-    edges: IntraEdgeAvailability,
-    x: usize,
-    y: usize,
-    w: u32,
-    h: u32,
-) -> core::result::Result<OneSidedEdgeFilter, GeneralIntraResidualError> {
-    unit_edge_filter_for_plane(ctx, workspace, PlaneId::Y, p_angle, role, edges, x, y, w, h)
-}
-
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn unit_edge_filter_for_plane<T: ReconSample>(
     ctx: IntraEdgeCtx,
     workspace: &CurrentFrameWorkspace<T>,
@@ -207,13 +156,7 @@ pub(crate) fn unit_edge_filter_for_plane<T: ReconSample>(
     if !ctx.enable_intra_edge_filter {
         return Ok(OneSidedEdgeFilter::default());
     }
-    let (above_smooth, left_smooth) = (ctx.above_smooth, ctx.left_smooth);
-    let mut spec = match role {
-        UnitEdgeRole::Primary { apply_ibp } => {
-            one_sided_read_edge_spec(above_smooth, left_smooth, p_angle, apply_ibp)
-        }
-        UnitEdgeRole::IbpSecondary => ibp_secondary_edge_spec(above_smooth, left_smooth, p_angle),
-    };
+    let mut spec = one_sided_edge_spec(ctx.above_smooth, ctx.left_smooth, p_angle, role);
     if !edges.read_edge_available(spec.above) {
         return Ok(OneSidedEdgeFilter::default());
     }

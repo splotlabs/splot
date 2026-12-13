@@ -11,16 +11,6 @@ use crate::prediction::inter::{FixedStack, MotionVector};
 const REF_MV_BANK_SIZE: usize = 4;
 const MAX_SMVP_AXIS_MI: usize = 16;
 const MI_SIZE: i32 = 4;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RmbCandBounds {
-    mi_row: i32,
-    mi_col: i32,
-    block_w: i32,
-    block_h: i32,
-    frame_w: i32,
-    frame_h: i32,
-}
-
 const MAX_PR_NUM: u32 = 16;
 /// AV2 § 3 `MAX_REF_MV_STACK_SIZE` (`docs/spec/av2/1.0.0/03-symbols.md:514`).
 const MAX_REF_MV_STACK_SIZE: usize = 6;
@@ -65,31 +55,9 @@ fn budgeted_dedup_finds(stack: &[MotionVector], cand: MotionVector, comparisons:
     if *comparisons >= MAX_PR_NUM {
         return false;
     }
-    for (visited, entry) in stack.iter().enumerate() {
-        if *entry == cand {
-            *comparisons = comparisons.saturating_add(visited as u32 + 1);
-            return true;
-        }
-    }
-    *comparisons = comparisons.saturating_add(stack.len() as u32);
-    false
-}
-
-fn check_rmb_cand(
-    cand: MotionVector,
-    stack: &[MotionVector],
-    bounds: RmbCandBounds,
-    comparisons: &mut u32,
-) -> bool {
-    if budgeted_dedup_finds(stack, cand, comparisons) {
-        return false;
-    }
-    let ref_x = bounds.mi_col * MI_SIZE + cand.col / 8;
-    let ref_y = bounds.mi_row * MI_SIZE + cand.row / 8;
-    ref_x > -bounds.block_w
-        && ref_y > -bounds.block_h
-        && ref_x < bounds.frame_w
-        && ref_y < bounds.frame_h
+    let found = stack.iter().position(|e| *e == cand);
+    *comparisons = comparisons.saturating_add(found.map_or(stack.len(), |i| i + 1) as u32);
+    found.is_some()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,7 +127,10 @@ impl SpatialIntrabcProbes {
             if candidates.len() >= MAX_REF_MV_STACK_SIZE {
                 continue;
             }
-            let Some(mv) = decode_probe_position(probe.mv).and_then(|(row, col)| lookup(row, col))
+            let Some(mv) = usize::try_from(probe.mv.row)
+                .ok()
+                .zip(usize::try_from(probe.mv.col & PROBE_COL_MASK).ok())
+                .and_then(|(row, col)| lookup(row, col))
             else {
                 continue;
             };
@@ -178,12 +149,6 @@ impl SpatialIntrabcProbes {
 
 const PROBE_SERIAL_SHIFT: u32 = 16;
 const PROBE_COL_MASK: i32 = (1 << PROBE_SERIAL_SHIFT) - 1;
-
-fn decode_probe_position(encoded: MotionVector) -> Option<(usize, usize)> {
-    let row = usize::try_from(encoded.row).ok()?;
-    let col = usize::try_from(encoded.col & PROBE_COL_MASK).ok()?;
-    Some((row, col))
-}
 
 pub fn capture_spatial_intrabc_probes(
     geometry: SpatialScanGeometry,
@@ -377,42 +342,7 @@ pub(crate) fn build_intrabc_ref_mv_stack_from_candidates(
         spatial_comparisons,
         REF_MV_BANK_SIZE,
     )
-    .as_slice()
     .to_vec()
-}
-
-struct IntrabcRefMvStack {
-    entries: [MotionVector; REF_MV_BANK_SIZE],
-    len: usize,
-}
-
-impl IntrabcRefMvStack {
-    const fn new() -> Self {
-        Self {
-            entries: [MotionVector { row: 0, col: 0 }; REF_MV_BANK_SIZE],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, mv: MotionVector, max_count: usize) {
-        if self.len < max_count {
-            self.entries[self.len] = mv;
-            self.len += 1;
-        }
-    }
-
-    fn as_slice(&self) -> &[MotionVector] {
-        &self.entries[..self.len]
-    }
-
-    const fn selected(&self, selection: IntrabcRefSelection) -> MotionVector {
-        match selection.index() {
-            0 => self.entries[0],
-            1 => self.entries[1],
-            2 => self.entries[2],
-            _ => self.entries[3],
-        }
-    }
 }
 
 fn build_intrabc_ref_mv_stack(
@@ -420,67 +350,55 @@ fn build_intrabc_ref_mv_stack(
     geometry: IntrabcStackGeometry,
     enable_refmvbank: bool,
     spatial: impl IntoIterator<Item = MotionVector>,
-    spatial_comparisons: u32,
+    mut comparisons: u32,
     max_count: usize,
-) -> IntrabcRefMvStack {
+) -> FixedStack<MotionVector, REF_MV_BANK_SIZE> {
     let block_w = i32::try_from(geometry.n4w.saturating_mul(4)).unwrap_or(i32::MAX);
     let block_h = i32::try_from(geometry.n4h.saturating_mul(4)).unwrap_or(i32::MAX);
     let mi_row = i32::try_from(geometry.mi_row).unwrap_or(i32::MAX);
     let mi_col = i32::try_from(geometry.mi_col).unwrap_or(i32::MAX);
-
-    let bounds = RmbCandBounds {
-        mi_row,
-        mi_col,
-        block_w,
-        block_h,
-        frame_w: geometry.frame_w,
-        frame_h: geometry.frame_h,
-    };
-    let mut stack = IntrabcRefMvStack::new();
-
+    let mut stack = FixedStack::<MotionVector, REF_MV_BANK_SIZE>::new();
+    let max_count = max_count.min(REF_MV_BANK_SIZE);
     for cand in spatial {
-        if stack.len >= max_count {
+        if stack.len() >= max_count {
             break;
         }
-        stack.push(cand, max_count);
+        let _ = stack.try_push(cand);
     }
-
-    let mut comparisons = spatial_comparisons;
     if enable_refmvbank {
         for &cand in bank_candidates {
-            if stack.len >= max_count {
+            if stack.len() >= max_count {
                 break;
             }
-            if check_rmb_cand(cand, stack.as_slice(), bounds, &mut comparisons) {
-                stack.push(cand, max_count);
+            if !budgeted_dedup_finds(&stack, cand, &mut comparisons) {
+                let ref_x = mi_col * MI_SIZE + cand.col / 8;
+                let ref_y = mi_row * MI_SIZE + cand.row / 8;
+                if ref_x > -block_w
+                    && ref_y > -block_h
+                    && ref_x < geometry.frame_w
+                    && ref_y < geometry.frame_h
+                {
+                    let _ = stack.try_push(cand);
+                }
             }
         }
     }
-
     let sb = geometry.sb_samples;
-    let w = block_w;
-    let h = block_h;
-    let defaults = [
-        add_to_ref_bv(0, -sb),
-        add_to_ref_bv(-sb - INTRABC_DELAY_PIXELS, 0),
-        add_to_ref_bv(0, -h),
-        add_to_ref_bv(-w, 0),
-    ];
-    for mv in defaults {
-        if stack.len >= max_count {
+    for (dx, dy) in [
+        (0, -sb),
+        (-sb - INTRABC_DELAY_PIXELS, 0),
+        (0, -block_h),
+        (-block_w, 0),
+    ] {
+        if stack.len() >= max_count {
             break;
         }
-        stack.push(mv, max_count);
+        let _ = stack.try_push(MotionVector {
+            row: dy * 8,
+            col: dx * 8,
+        });
     }
     stack
-}
-
-const fn use_sort(drl_reorder: DrlReorder, nearest: usize) -> bool {
-    match drl_reorder {
-        DrlReorder::Disabled => false,
-        DrlReorder::Constraint => nearest >= 4,
-        DrlReorder::Always => true,
-    }
 }
 
 pub(crate) fn sort_nearest_max_weight_to_slot0(candidates: &mut [WeightedBv]) {
@@ -510,28 +428,23 @@ pub fn select_intrabc_ref_mv_from_candidates(
 ) -> MotionVector {
     let mut ordered = spatial.candidates;
     let nearest_len = spatial.nearest_len.min(ordered.len());
-    if use_sort(drl_reorder, nearest_len) && nearest_len > 1 {
+    let should_sort = matches!(drl_reorder, DrlReorder::Always)
+        || (matches!(drl_reorder, DrlReorder::Constraint) && nearest_len >= 4);
+    if should_sort && nearest_len > 1 {
         sort_nearest_max_weight_to_slot0(&mut ordered[..nearest_len]);
     }
-    build_intrabc_ref_mv_stack(
+    let stack = build_intrabc_ref_mv_stack(
         bank_candidates,
         geometry,
         enable_refmvbank,
         ordered.iter().map(|entry| entry.mv),
         spatial.comparisons,
         selection.max_count(),
-    )
-    .selected(selection)
+    );
+    stack[selection.index().min(REF_MV_BANK_SIZE - 1)]
 }
 
 const INTRABC_DELAY_PIXELS: i32 = 256;
-
-const fn add_to_ref_bv(dx: i32, dy: i32) -> MotionVector {
-    MotionVector {
-        row: dy * 8,
-        col: dx * 8,
-    }
-}
 
 #[cfg(test)]
 #[path = "intrabc_ref_mv_stack_tests.rs"]

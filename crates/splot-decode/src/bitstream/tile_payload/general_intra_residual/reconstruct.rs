@@ -20,8 +20,8 @@ use splot_recon::{
 use super::{
     ADST_ADST, CoeffBlock, D67_PRED, D157_PRED, DCT_DCT, GeneralIntraResidualError, H_PRED,
     IST_4X4_HEIGHT, IST_8X8_HEIGHT, IST_8X8_HEIGHT_RED, LumaTransformTypeContext, SMOOTH_H_PRED,
-    block_qm_level, current_quantizers, intra_secondary_transform_kernel,
-    intra_secondary_transform_mode, invalid_reconstruction_state_error, resolve_block_qm,
+    block_qm_level, current_quantizers, directional_intra_dir, intra_secondary_transform_kernel,
+    invalid_reconstruction_state_error, resolve_block_qm,
 };
 use splot_recon::TransformClass;
 
@@ -89,7 +89,7 @@ pub fn resolve_secondary_inverse_transform(
         let most_probable_stx_set = ist
             .most_probable_stx_set
             .ok_or_else(|| invalid_reconstruction_state_error("active intra IST set"))?;
-        let mode = intra_secondary_transform_mode(luma_context, tx_width, tx_height)?;
+        let mode = directional_intra_dir(luma_context, (tx_width, tx_height), "intra IST")?;
         (
             intra_secondary_transform_kernel(
                 mode,
@@ -195,12 +195,8 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_wi
     } else {
         (plane_id, dpcm, None)
     };
-    super::reconstruct_general_intra_block_rect_with_prediction_core(
-        backend,
-        kernels,
-        block,
-        prediction,
-        out,
+    let setup = reconstruct_block_setup(
+        prediction.len(),
         qindex,
         plane_id,
         log2_width,
@@ -209,12 +205,29 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_wi
         use_tcq && block.use_tcq,
         false,
         block.lossless,
-        secondary.as_ref(),
         dpcm,
         bit_depth,
+    )?;
+    check_dense_len(block, &setup)?;
+    out.resize(setup.samples, T::default());
+    super::with_residual_scratch(|scratch| {
+        let residual = intra_residual(
+            backend,
+            kernels,
+            block,
+            &setup,
+            secondary.as_ref(),
+            scratch,
+            false,
+        )?;
         #[cfg(feature = "block-evidence")]
-        capture_origin,
-    )
+        if let Some((x, y)) = capture_origin {
+            let size = IntraRectBlockSize::new(log2_width as u8, log2_height as u8)?;
+            record_residual(plane_id, x, y, size, residual, false);
+        }
+        splot_recon::reconstruct_add_residual_with(backend, prediction, residual, bit_depth, out)
+    })
+    .map_err(reconstruct_error)
 }
 
 /// Reconstructs one general-intra transform block straight into the current

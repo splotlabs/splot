@@ -92,13 +92,6 @@ impl IntraYMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SupportedDirectionalLumaMode {
-    D113,
-    D135,
-    D157,
-}
-
 /// An AV2 chroma intra mode outside of chroma-from-luma prediction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]

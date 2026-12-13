@@ -47,6 +47,24 @@ fn strip_row_range(
 
 impl<'a, T> PlaneStrip<'a, T> {
     #[inline]
+    pub(crate) const fn dense(
+        samples: &'a [T],
+        width: usize,
+        frame_height: usize,
+        origin_y: usize,
+        rows: usize,
+    ) -> Self {
+        Self {
+            samples,
+            width,
+            stride: width,
+            frame_height,
+            origin_y,
+            rows,
+        }
+    }
+
+    #[inline]
     pub(crate) const fn end_y(self) -> usize {
         self.origin_y + self.rows
     }
@@ -704,47 +722,42 @@ fn cdef_segment<S: ReconSample>(
         return Ok(true);
     }
     if luma_used {
-        let luma_origin = (
+        let lo = (
             left + CDEF_TAP_REACH,
             top + CDEF_TAP_REACH - y_plane.origin_y,
         );
-        let gathered = match (S::u16_slice(y_plane.samples), S::u8_slice(y_plane.samples)) {
-            (Some(y), _) => {
+        let gathered = if let Some(y) = S::u16_slice(y_plane.samples) {
+            scratch
+                .luma
+                .gather_with(backend, y, y_plane.width, y_plane.stride, lo)
+        } else if let Some(y) = S::u8_slice(y_plane.samples) {
+            if unit.luma_bytes_suffice() {
                 scratch
                     .luma
-                    .gather_with(backend, y, y_plane.width, y_plane.stride, luma_origin)
-            }
-            (_, Some(y)) if unit.luma_bytes_suffice() => scratch.luma.gather_bytes_with(
-                backend,
-                y,
-                y_plane.width,
-                y_plane.stride,
-                luma_origin,
-            ),
-            (_, Some(y)) => {
+                    .gather_bytes_with(backend, y, y_plane.width, y_plane.stride, lo)
+            } else {
                 scratch
                     .luma
-                    .gather_with(backend, y, y_plane.width, y_plane.stride, luma_origin)
+                    .gather_with(backend, y, y_plane.width, y_plane.stride, lo)
             }
-            _ => false,
+        } else {
+            false
         };
         if !gathered {
             return Err(CdefError::Workspace);
         }
     }
     if let Some((u, v, cw, cs, co)) = chroma {
-        let gathered = match (
-            S::u16_slice(u),
-            S::u16_slice(v),
-            S::u8_slice(u),
-            S::u8_slice(v),
-        ) {
-            (Some(u), Some(v), _, _) => scratch.pair.gather_with(backend, u, v, cw, cs, co),
-            (_, _, Some(u), Some(v)) if unit.chroma_bytes_suffice() => {
+        let gathered = if let (Some(u), Some(v)) = (S::u16_slice(u), S::u16_slice(v)) {
+            scratch.pair.gather_with(backend, u, v, cw, cs, co)
+        } else if let (Some(u), Some(v)) = (S::u8_slice(u), S::u8_slice(v)) {
+            if unit.chroma_bytes_suffice() {
                 scratch.pair.gather_bytes_with(backend, u, v, cw, cs, co)
+            } else {
+                scratch.pair.gather_with(backend, u, v, cw, cs, co)
             }
-            (_, _, Some(u), Some(v)) => scratch.pair.gather_with(backend, u, v, cw, cs, co),
-            _ => false,
+        } else {
+            false
         };
         if !gathered {
             return Err(CdefError::Workspace);
@@ -817,10 +830,12 @@ fn compute_cdef_block<S: ReconSample>(
     let uv_sec = params.uv_sec << lookup.coeff_shift;
     let inside_x = (mi_cols * MI_SIZE).min(luma_snap.width);
     let inside_y = (mi_rows * MI_SIZE).min(luma_snap.frame_height);
-    let luma_interior = x0 >= mi_col_start * MI_SIZE + CDEF_TAP_REACH
-        && y0 >= mi_row_start * MI_SIZE + CDEF_TAP_REACH
-        && x0 + block_w - 1 + CDEF_TAP_REACH < inside_x
-        && y0 + block_h - 1 + CDEF_TAP_REACH < inside_y;
+    let luma_interior = block_is_interior(
+        (x0, y0),
+        (block_w, block_h),
+        (mi_col_start * MI_SIZE, mi_row_start * MI_SIZE),
+        (inside_x, inside_y),
+    );
     let luma_pad_ready = luma_interior && planes.luma && (sec_str != 0 || pri_base != 0);
     let mut luma_flat = false;
     if luma_pad_ready {
@@ -934,10 +949,7 @@ fn compute_chroma_pair<S: ReconSample>(
     let start_x = (mi_col_start * MI_SIZE) >> lookup.sub_x;
     let start_y = (mi_row_start * MI_SIZE) >> lookup.sub_y;
     let span = w + 2 * CDEF_TAP_REACH;
-    if !(x0 >= start_x + CDEF_TAP_REACH
-        && y0 >= start_y + CDEF_TAP_REACH
-        && x0 + w - 1 + CDEF_TAP_REACH < inside_x
-        && y0 + h - 1 + CDEF_TAP_REACH < inside_y
+    if !(block_is_interior((x0, y0), (w, h), (start_x, start_y), (inside_x, inside_y))
         && y0 >= dst_u.origin_y
         && y0 + h <= dst_u.end_y()
         && y0 >= u_snap.origin_y + CDEF_TAP_REACH
@@ -1000,11 +1012,7 @@ fn filter_plane_block<S: ReconSample>(
     let inside_y = ((mi_rows * MI_SIZE) >> sub_y).min(snap.frame_height);
     let start_x = (mi_col_start * MI_SIZE) >> sub_x;
     let start_y = (mi_row_start * MI_SIZE) >> sub_y;
-    let interior = x0 >= start_x + CDEF_TAP_REACH
-        && y0 >= start_y + CDEF_TAP_REACH
-        && x0 + w - 1 + CDEF_TAP_REACH < inside_x
-        && y0 + h - 1 + CDEF_TAP_REACH < inside_y;
-    if interior {
+    if block_is_interior((x0, y0), (w, h), (start_x, start_y), (inside_x, inside_y)) {
         gather_interior_pad(backend, snap, pad, x0, y0, w, h)?;
         return filter_pad_into(backend, dst, pad, x0, y0, w, h, filter, false);
     }
@@ -1034,6 +1042,18 @@ fn filter_plane_block<S: ReconSample>(
         }
     }
     filter_pad_into(backend, dst, pad, x0, y0, w, h, filter, true)
+}
+
+fn block_is_interior(
+    (x0, y0): (usize, usize),
+    (w, h): (usize, usize),
+    (start_x, start_y): (usize, usize),
+    (inside_x, inside_y): (usize, usize),
+) -> bool {
+    x0 >= start_x + CDEF_TAP_REACH
+        && y0 >= start_y + CDEF_TAP_REACH
+        && x0 + w - 1 + CDEF_TAP_REACH < inside_x
+        && y0 + h - 1 + CDEF_TAP_REACH < inside_y
 }
 
 fn gather_interior_pad<S: ReconSample>(

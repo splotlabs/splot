@@ -94,21 +94,9 @@ pub(super) struct LrPlaneSources<'a, T: ReconSample> {
 
 impl<'a, T: ReconSample> LrPlaneSources<'a, T> {
     #[inline]
-    fn width(self) -> usize {
-        self.cdef.width
-    }
-
-    #[inline]
-    fn frame_height(self) -> usize {
-        self.cdef.frame_height
-    }
-
-    #[inline]
     fn curr_row(self, y: usize) -> Option<&'a [T]> {
-        if let Some(ext) = self.external_deblocked {
-            return ext.row(y);
-        }
-        self.fringes.row(self.plane_id, y)
+        self.external_deblocked
+            .map_or_else(|| self.fringes.row(self.plane_id, y), |ext| ext.row(y))
     }
 
     #[inline]
@@ -117,14 +105,6 @@ impl<'a, T: ReconSample> LrPlaneSources<'a, T> {
             .row(y)
             .or_else(|| self.overlap[0].and_then(|b| b.row(y)))
             .or_else(|| self.overlap[1].and_then(|b| b.row(y)))
-    }
-
-    #[inline]
-    fn lossless_row(self, y: usize) -> Option<&'a [T]> {
-        if let Some(ext) = self.external_deblocked {
-            return ext.row(y);
-        }
-        self.cdef.row(y)
     }
 }
 
@@ -135,7 +115,7 @@ fn lr_window_error(error: ReconError) -> crate::error::DecodeError {
     }
 }
 
-fn lr_plane_window_error(error: &ReconError, plane: PlaneId) -> crate::error::DecodeError {
+fn lr_plane_window_error(error: ReconError, plane: PlaneId) -> crate::error::DecodeError {
     match error {
         ReconError::WorkspaceAllocationFailed { context, .. } => {
             ReconError::WorkspaceAllocationFailed { plane, context }.into()
@@ -165,17 +145,21 @@ fn luma_lr_frame_coeffs(plane: &LrPlaneParams, num_classes: usize) -> Result<LrF
     Ok(coeffs)
 }
 
-fn luma_lr_unit_coeffs(
+fn lr_unit_coeffs<const N: usize>(
     filters: &[WienerNsLrUnitFilter],
     block: &WienerNsLrSourceBlock,
-) -> Result<[i16; WIENER_NS_LUMA_COEFFS]> {
-    let filter = lr_unit_filter_for_block(filters, block)?;
-    if filter.coeff_count != WIENER_NS_LUMA_COEFFS {
-        return Err(super::lr_pipeline_state_error());
-    }
-    let mut coeffs = [0i16; WIENER_NS_LUMA_COEFFS];
-    coeffs.copy_from_slice(&filter.coeffs[..WIENER_NS_LUMA_COEFFS]);
-    Ok(coeffs)
+) -> Result<[i16; N]> {
+    let filter = block
+        .unit_filter_index
+        .and_then(|index| filters.get(index))
+        .filter(|f| {
+            f.plane == block.plane && f.unit_row == block.unit_row && f.unit_col == block.unit_col
+        })
+        .filter(|f| f.coeff_count == N)
+        .ok_or_else(super::lr_pipeline_state_error)?;
+    filter.coeffs[..N]
+        .try_into()
+        .map_err(|_| super::lr_pipeline_state_error())
 }
 
 fn chroma_lr_frame_coeffs(plane: &LrPlaneParams) -> Result<[i16; WIENER_NS_CHROMA_COEFFS]> {
@@ -190,29 +174,6 @@ fn chroma_lr_frame_coeffs(plane: &LrPlaneParams) -> Result<[i16; WIENER_NS_CHROM
         return Err(err());
     };
     class.coeffs.as_ref().try_into().map_err(|_| err())
-}
-
-fn chroma_lr_unit_coeffs(
-    filters: &[WienerNsLrUnitFilter],
-    block: &WienerNsLrSourceBlock,
-) -> Result<[i16; WIENER_NS_CHROMA_COEFFS]> {
-    let filter = lr_unit_filter_for_block(filters, block)?;
-    (filter.coeff_count == WIENER_NS_CHROMA_COEFFS)
-        .then_some(filter.coeffs)
-        .ok_or_else(super::lr_pipeline_state_error)
-}
-
-fn lr_unit_filter_for_block<'a>(
-    filters: &'a [WienerNsLrUnitFilter],
-    block: &WienerNsLrSourceBlock,
-) -> Result<&'a WienerNsLrUnitFilter> {
-    block
-        .unit_filter_index
-        .and_then(|index| filters.get(index))
-        .filter(|f| {
-            f.plane == block.plane && f.unit_row == block.unit_row && f.unit_col == block.unit_col
-        })
-        .ok_or_else(super::lr_pipeline_state_error)
 }
 
 /// Splits `blocks` across AV2 § 7.20.1 shifted restoration stripes and
@@ -255,6 +216,15 @@ pub(crate) fn filter_lr_source_blocks_for_bru(
             }
             let mut cur_x = block.x;
             let mut active_start: Option<usize> = None;
+            let mut push_sub = |start_x: usize, end_x: usize| {
+                filtered.push(WienerNsLrSourceBlock {
+                    x: start_x,
+                    y: cur_y,
+                    width: end_x - start_x,
+                    height: next_y - cur_y,
+                    ..block
+                });
+            };
             while cur_x < block_end_x {
                 let next_x = ((cur_x / sb_w + 1) * sb_w).min(block_end_x);
                 let mi_col = (cur_x << sub_x) / MI_SIZE;
@@ -265,24 +235,14 @@ pub(crate) fn filter_lr_source_blocks_for_bru(
                     (true, None) => active_start = Some(cur_x),
                     (true, Some(_)) | (false, None) => {}
                     (false, Some(start_x)) => {
-                        let mut sub = block;
-                        sub.x = start_x;
-                        sub.y = cur_y;
-                        sub.width = cur_x - start_x;
-                        sub.height = next_y - cur_y;
-                        filtered.push(sub);
+                        push_sub(start_x, cur_x);
                         active_start = None;
                     }
                 }
                 cur_x = next_x;
             }
             if let Some(start_x) = active_start {
-                let mut sub = block;
-                sub.x = start_x;
-                sub.y = cur_y;
-                sub.width = block_end_x - start_x;
-                sub.height = next_y - cur_y;
-                filtered.push(sub);
+                push_sub(start_x, block_end_x);
             }
             cur_y = next_y;
         }
@@ -503,7 +463,7 @@ impl LrWindowGeometry {
         height: usize,
         (radius_x, radius_y): (usize, usize),
     ) -> ReconResult<Self> {
-        let (plane_width, plane_height) = (source.width(), source.frame_height());
+        let (plane_width, plane_height) = (source.cdef.width, source.cdef.frame_height);
         let stride = width
             .checked_add(radius_x.checked_mul(2).ok_or(OVERFLOW_WINDOW)?)
             .ok_or(OVERFLOW_WINDOW)?;
@@ -586,13 +546,6 @@ impl LrWindowGeometry {
         }
     }
 
-    fn borrowed<'a, T>(&self, row: &'a [T]) -> Option<&'a [T]> {
-        if self.mid != self.stride {
-            return None;
-        }
-        row.get(self.mid_start..self.mid_start.checked_add(self.stride)?)
-    }
-
     fn write<T: Copy>(&self, source_row: &[T], output: &mut [T]) -> ReconResult<()> {
         let edge = |x: usize| {
             source_row
@@ -651,7 +604,7 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
             source.plane_id,
             stride.checked_mul(len).ok_or(OVERFLOW_WINDOW)?,
         )?;
-        let cdef_origin = usize_to_isize_recon(source.cdef.origin_y, "LR source window rows")?;
+        let cdef_origin = isize::try_from(source.cdef.origin_y).map_err(|_| OVERFLOW_WINDOW)?;
         let (cdef_first, cdef_last) = geometry.resolved.cdef_rows();
         let cdef_first = cdef_first.max(cdef_origin);
         let cdef_start = |y: isize| {
@@ -673,7 +626,9 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
                 continue;
             }
             let src = geometry.row(row_index, source)?;
-            if let Some(samples) = geometry.borrowed(src) {
+            if unclipped
+                && let Some(samples) = src.get(geometry.mid_start..geometry.mid_start + stride)
+            {
                 *row = samples;
                 continue;
             }
@@ -772,21 +727,6 @@ fn reserve_window<T: ReconSample>(
     Ok(())
 }
 
-fn usize_to_isize_recon(value: usize, context: &'static str) -> ReconResult<isize> {
-    isize::try_from(value).map_err(|_| ReconError::ArithmeticOverflow { context })
-}
-
-fn mi_to_luma_start_recon(mi: usize, context: &'static str) -> ReconResult<usize> {
-    mi.checked_mul(MI_SIZE)
-        .ok_or(ReconError::ArithmeticOverflow { context })
-}
-
-fn mi_to_luma_end_recon(mi_end: usize, context: &'static str) -> ReconResult<usize> {
-    mi_to_luma_start_recon(mi_end, context)?
-        .checked_sub(1)
-        .ok_or(ReconError::ArithmeticOverflow { context })
-}
-
 impl<T: ReconSample> WienerNsLrReconSink<T> {
     pub(crate) fn cdef_skip_grid(
         &mut self,
@@ -794,7 +734,11 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         mi_rows: usize,
         mi_cols: usize,
     ) -> Result<Option<CdefSkipGrid>> {
-        if !crate::filters::wienerns_lr::cdef_uses_tx_skip(core) {
+        if core
+            .cdef_params
+            .as_ref()
+            .is_none_or(|c| c.cdef_on_skip_txfm_frame_enable != Some(false))
+        {
             return Ok(None);
         }
         let skip_grid = crate::filters::wienerns_lr::derive_cdef_skip_grid(
@@ -840,7 +784,7 @@ impl StripeChain<'_> {
             let qindex = core
                 .quantization_params
                 .as_ref()
-                .ok_or_else(crate::filters::wienerns_lr::selectable_missing_quantization_error)?
+                .ok_or(crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords)?
                 .base_q_idx;
             let filter_set_index = pc_wiener_filter_set_index(qindex);
             let frame_coeffs = if matches!(
@@ -870,7 +814,7 @@ impl StripeChain<'_> {
                                 coeffs,
                             }
                         } else {
-                            unit_coeffs = [luma_lr_unit_coeffs(lr_unit_filters, &block)?];
+                            unit_coeffs = [lr_unit_coeffs(lr_unit_filters, &block)?];
                             LumaLrKind::WienerNonsep {
                                 num_classes: 1,
                                 filter_set_index: 0,
@@ -956,10 +900,8 @@ impl StripeChain<'_> {
             sub_x as u8,
             sub_y as u8,
         );
-        let block_x = usize_to_isize_recon(clipped.x, "chroma LR block x")
-            .map_err(|_| super::lr_pipeline_state_error())?;
-        let block_y = usize_to_isize_recon(clipped.y, "chroma LR block y")
-            .map_err(|_| super::lr_pipeline_state_error())?;
+        let block_x = isize::try_from(clipped.x).map_err(|_| super::lr_pipeline_state_error())?;
+        let block_y = isize::try_from(clipped.y).map_err(|_| super::lr_pipeline_state_error())?;
         let mi_rows = self.luma_height.div_ceil(MI_SIZE);
         with_lr_source_scratch(|scratch| -> Result<()> {
             let LrSourceScratch {
@@ -975,7 +917,7 @@ impl StripeChain<'_> {
                 for (block, plane) in targets.into_iter().flatten() {
                     let coeffs = match plane.frame_coeffs {
                         Some(coeffs) => coeffs,
-                        None => chroma_lr_unit_coeffs(lr_unit_filters, &block)?,
+                        None => lr_unit_coeffs(lr_unit_filters, &block)?,
                     };
                     let (output, output_stride) =
                         lr_block_destination(&mut plane.post_lr, &clipped)?;
@@ -1043,7 +985,7 @@ impl StripeChain<'_> {
                             luma_rows,
                             chroma_scratch,
                         )
-                        .map_err(|error| lr_plane_window_error(&error, plane.plane_id))?;
+                        .map_err(|error| lr_plane_window_error(error, plane.plane_id))?;
                         luma_ds_ready = true;
                     }
                     wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
@@ -1053,7 +995,7 @@ impl StripeChain<'_> {
                         (chroma_rows, 0),
                         chroma_scratch,
                     )
-                    .map_err(|error| lr_plane_window_error(&error, plane.plane_id))?;
+                    .map_err(|error| lr_plane_window_error(error, plane.plane_id))?;
                     self.preserve_lossless_lr_samples(
                         plane.plane_id,
                         &clipped,
@@ -1084,10 +1026,8 @@ impl StripeChain<'_> {
             self.luma_height,
         )?;
         let bounds = crate::filters::wienerns_lr::wienerns_lr_source_block_bounds(&block, 0, 0);
-        let block_x = usize_to_isize_recon(block.x, "luma LR block x")
-            .map_err(|_| super::lr_pipeline_state_error())?;
-        let block_y = usize_to_isize_recon(block.y, "luma LR block y")
-            .map_err(|_| super::lr_pipeline_state_error())?;
+        let block_x = isize::try_from(block.x).map_err(|_| super::lr_pipeline_state_error())?;
+        let block_y = isize::try_from(block.y).map_err(|_| super::lr_pipeline_state_error())?;
         let (output, output_stride) = lr_block_destination(post_lr, &block)?;
         let tap_radius = match kind {
             LumaLrKind::PcWiener { .. } => PC_WIENER_FILTER_TAP_RADIUS,
@@ -1223,7 +1163,9 @@ impl StripeChain<'_> {
                 .checked_add(row)
                 .ok_or_else(super::lr_pipeline_state_error)?;
             let src = source
-                .lossless_row(y)
+                .external_deblocked
+                .unwrap_or(source.cdef)
+                .row(y)
                 .ok_or_else(super::lr_pipeline_state_error)?;
             let start = row
                 .checked_mul(output_stride)
@@ -1274,10 +1216,15 @@ impl StripeChain<'_> {
         let Some(tx_skip_grid) = self.tx_skip_grid else {
             return Err(super::lr_pipeline_state_error());
         };
-        let tile_start_y = mi_to_luma_start_recon(block.tile_mi_row_start, "luma LR tile start y")
-            .map_err(|_| super::lr_pipeline_state_error())?;
-        let tile_end_y = mi_to_luma_end_recon(block.tile_mi_row_end, "luma LR tile end y")
-            .map_err(|_| super::lr_pipeline_state_error())?;
+        let tile_start_y = block
+            .tile_mi_row_start
+            .checked_mul(MI_SIZE)
+            .ok_or_else(super::lr_pipeline_state_error)?;
+        let tile_end_y = block
+            .tile_mi_row_end
+            .checked_mul(MI_SIZE)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(super::lr_pipeline_state_error)?;
         let subclass_table =
             pc_wiener_subclass_table(num_classes, filter_set_index).map_err(lr_window_error)?;
         let source = (window, 0, origin_x, origin_y);
@@ -1286,13 +1233,19 @@ impl StripeChain<'_> {
             .and_then(|last| last.checked_mul(MI_SIZE))
             .and_then(|span| block.x.checked_add(span))
             .ok_or_else(super::lr_pipeline_state_error)?;
-        let block_end_x = super::super::pc_wiener_block_end_x(block, (last_x >> 6) << 6)
-            .map_err(|_| super::lr_pipeline_state_error())?;
+        let tile_end_x = block
+            .tile_mi_col_end
+            .checked_mul(MI_SIZE)
+            .and_then(|e| e.checked_sub(1))
+            .ok_or_else(super::lr_pipeline_state_error)?;
+        let block_end_x = tile_end_x.min(
+            ((last_x >> 6) << 6)
+                .checked_add(63)
+                .ok_or_else(super::lr_pipeline_state_error)?,
+        );
         let params = PcWienerClassifyParams {
-            x: usize_to_isize_recon(block.x, "luma LR PC-Wiener x")
-                .map_err(|_| super::lr_pipeline_state_error())?,
-            y: usize_to_isize_recon(block.y, "luma LR PC-Wiener y")
-                .map_err(|_| super::lr_pipeline_state_error())?,
+            x: isize::try_from(block.x).map_err(|_| super::lr_pipeline_state_error())?,
+            y: isize::try_from(block.y).map_err(|_| super::lr_pipeline_state_error())?,
             bit_depth: self.bit_depth,
             base_q_idx: qindex,
             block_start_x: (block.x >> 6) << 6,

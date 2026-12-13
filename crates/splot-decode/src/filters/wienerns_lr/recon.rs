@@ -96,6 +96,81 @@ pub(crate) struct OwnedFilterSetup<T: ReconSample> {
 
 pub(crate) type OwnedFilterShell<T> = Arc<Option<OwnedFilterSetup<T>>>;
 type ExternalDeblocked<'a, T> = [Option<PlaneStrip<'a, T>>; 3];
+type LrPreparedPlane<'a, T> = (
+    Option<final_filters::LrPlaneSources<'a, T>>,
+    Option<crate::filters::cdef::PlaneStripMut<'a, T>>,
+);
+
+type CdefDstStrips<'a, T> = (
+    Option<crate::filters::cdef::PlaneStripMut<'a, T>>,
+    Option<crate::filters::cdef::PlaneStripMut<'a, T>>,
+    Option<crate::filters::cdef::PlaneStripMut<'a, T>>,
+);
+
+#[expect(clippy::too_many_arguments)]
+fn prep_lr_plane<'a, T: ReconSample>(
+    p: usize,
+    plane_id: PlaneId,
+    dest: &'a mut Option<DirectPlaneTarget<T>>,
+    active: bool,
+    pc: &'a [T],
+    external_deblocked: Option<ExternalDeblocked<'a, T>>,
+    fringes: &'a StripeFringes<T>,
+    overlap: [Option<PlaneStrip<'a, T>>; 2],
+) -> Result<LrPreparedPlane<'a, T>> {
+    if p != 0 && !active {
+        return Ok((None, None));
+    }
+    let d = dest.as_mut().ok_or_else(lr_pipeline_state_error)?;
+    let (w, fh, oy, rows) = (
+        d.width(),
+        d.frame_height(),
+        d.origin_y(),
+        d.end_y().ok_or_else(lr_pipeline_state_error)? - d.origin_y(),
+    );
+    let (cdef, out) = if active {
+        (
+            PlaneStrip::dense(pc, w, fh, oy, rows),
+            Some(target_strip_mut(d)?),
+        )
+    } else {
+        let d: &'a DirectPlaneTarget<T> = d;
+        (
+            PlaneStrip {
+                samples: d.samples(),
+                width: w,
+                stride: d.stride(),
+                frame_height: fh,
+                origin_y: oy,
+                rows,
+            },
+            None,
+        )
+    };
+    Ok((
+        Some(final_filters::LrPlaneSources {
+            plane_id,
+            cdef,
+            external_deblocked: external_deblocked.and_then(|ext| ext[p]),
+            fringes,
+            overlap,
+        }),
+        out,
+    ))
+}
+
+fn sub_strip<T: ReconSample>(
+    dest: &mut Option<DirectPlaneTarget<T>>,
+    active: bool,
+    y0: usize,
+    y1: usize,
+) -> Result<Option<crate::filters::cdef::PlaneStripMut<'_, T>>> {
+    active
+        .then(|| dest.as_mut().map(|d| target_sub_strip_mut(d, y0, y1)))
+        .flatten()
+        .transpose()
+}
+
 type LrBlockRanges = [core::ops::Range<usize>; 3];
 
 struct StripePlan {
@@ -131,29 +206,16 @@ pub(crate) enum StripeLifecycle {
 }
 
 pub(crate) fn intra_edge_filter_strength(w: u32, h: u32, filter_type: u8, delta: i32) -> u8 {
-    let d = delta.unsigned_abs();
-    let blk_wh = w + h;
-    if filter_type == 0 {
-        match blk_wh {
-            ..=8 => u8::from(d >= 56),
-            9..=16 => u8::from(d >= 40),
-            17..=24 => u8::from(d >= 8) + u8::from(d >= 16) + u8::from(d >= 32),
-            25..=32 => 1 + u8::from(d >= 4) + u8::from(d >= 32),
-            _ => 3,
-        }
-    } else {
-        match blk_wh {
-            ..=8 => u8::from(d >= 40) + u8::from(d >= 64),
-            9..=16 => u8::from(d >= 20) + u8::from(d >= 48),
-            17..=24 => {
-                if d >= 4 {
-                    3
-                } else {
-                    0
-                }
-            }
-            _ => 3,
-        }
+    let (d, wh) = (delta.unsigned_abs(), w + h);
+    match (filter_type, wh) {
+        (0, ..=8) => u8::from(d >= 56),
+        (0, 9..=16) => u8::from(d >= 40),
+        (0, 17..=24) => u8::from(d >= 8) + u8::from(d >= 16) + u8::from(d >= 32),
+        (0, 25..=32) => 1 + u8::from(d >= 4) + u8::from(d >= 32),
+        (_, ..=8) => u8::from(d >= 40) + u8::from(d >= 64),
+        (_, 9..=16) => u8::from(d >= 20) + u8::from(d >= 48),
+        (_, 17..=24) => 3 * u8::from(d >= 4),
+        _ => 3,
     }
 }
 
@@ -322,10 +384,13 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             &mut self.filter_records.cdef_strengths,
         )
         .map(|()| core::mem::take(&mut self.filter_records.cdef_strengths));
-        let mut stripes = core::mem::take(&mut self.filter_records.stripes);
-        let mut ranges = core::mem::take(&mut stripes.ranges);
+        let (mut stripe_lifecycles, mut ranges) = {
+            let s = core::mem::take(&mut self.filter_records.stripes);
+            (s.lifecycles, s.ranges)
+        };
         crate::filters::gdf::stripe_ranges_into(&core, self.luma_height, &mut ranges)?;
-        let mut stripe_lifecycles = core::mem::take(&mut stripes.lifecycles);
+        stripe_lifecycles.clear();
+        stripe_lifecycles.resize(ranges.len(), StripeLifecycle::Pending);
         let ccso_config = self
             .ccso_grid
             .as_ref()
@@ -351,67 +416,43 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             _ => return Err(lr_pipeline_state_error()),
         };
         progress.begin(&ranges)?;
-        let stripe_count = ranges.len();
         let plane_sizes = self.plane_sizes;
-
-        let Self {
-            workspace: _,
-            info: _,
-            plane_sizes: _,
-            bit_depth,
-            cfl_ds_filter_index,
-            luma_width,
-            luma_height,
-            mut filter_records,
-            #[cfg(feature = "block-evidence")]
-            stage_capture,
-            cdef_grid,
-            ccso_grid,
-            gdf_grid,
-            tx_skip_grid,
-            gdf_reference,
-            lossless_grid,
-        } = self;
-        let windows = Mutex::new(core::mem::take(&mut filter_records.filter_windows));
+        let windows = Mutex::new(core::mem::take(&mut self.filter_records.filter_windows));
         let mut setup = OwnedFilterSetup {
             core,
             disable_loopfilters_across_tiles,
             mi_rows,
             mi_cols,
             subsampling,
-            bit_depth,
-            cfl_ds_filter_index,
-            luma_width,
-            luma_height,
+            bit_depth: self.bit_depth,
+            cfl_ds_filter_index: self.cfl_ds_filter_index,
+            luma_width: self.luma_width,
+            luma_height: self.luma_height,
             pixel_format,
             #[cfg(feature = "block-evidence")]
-            stage_capture,
-            cdef_grid,
+            stage_capture: self.stage_capture,
+            cdef_grid: self.cdef_grid,
             cdef_skip_grid,
             cdef_strengths,
-            ccso_grid,
+            ccso_grid: self.ccso_grid,
             ccso_config,
-            gdf_grid,
-            tx_skip_grid,
-            gdf_reference,
+            gdf_grid: self.gdf_grid,
+            tx_skip_grid: self.tx_skip_grid,
+            gdf_reference: self.gdf_reference,
             gdf_active,
             window_reads: [true; 3],
             cdef_units,
-            lossless_grid,
+            lossless_grid: self.lossless_grid,
             plane_sizes,
-            max_sample_fits: T::try_from_u16(bit_depth.max_sample()).is_ok(),
+            max_sample_fits: T::try_from_u16(self.bit_depth.max_sample()).is_ok(),
             lr_source_blocks,
             lr_plane_ends,
             lr_max_block_height,
             lr_unit_filters,
             ranges,
-            filter_records,
+            filter_records: self.filter_records,
             progress,
-            stripe_state: Mutex::new({
-                stripe_lifecycles.clear();
-                stripe_lifecycles.resize(stripe_count, StripeLifecycle::Pending);
-                stripe_lifecycles
-            }),
+            stripe_state: Mutex::new(stripe_lifecycles),
             deblock_records: Mutex::new(None),
             windows,
         };
@@ -477,12 +518,15 @@ impl WienerNsLrReconSink<u16> {
         disable_loopfilters_across_tiles: bool,
         deblocked: &DecodedFrame<u16>,
     ) -> FrozenFrame<u16> {
-        let (a, b) = (deblocked.info(), self.info);
-        if a.bit_depth() != b.bit_depth()
-            || a.pixel_format() != b.pixel_format()
-            || a.coded_luma_size() != b.coded_luma_size()
-            || a.storage_luma_size() != b.storage_luma_size()
-        {
+        let key = |i: splot_recon::DecodedFrameInfo| {
+            (
+                i.bit_depth(),
+                i.pixel_format(),
+                i.coded_luma_size(),
+                i.storage_luma_size(),
+            )
+        };
+        if key(deblocked.info()) != key(self.info) {
             return Err(lr_pipeline_state_error());
         }
         let mut external_deblocked = [None; 3];
@@ -680,7 +724,7 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             setup.run_stripe(backend, stripe, &fringes, plan, external_deblocked)?;
         }
         if let Some(setup) = self.setup.as_ref().as_ref() {
-            setup.give_fringes(fringes);
+            setup.give_spare_planes(fringes.into_samples());
         }
         self.finish()
     }
@@ -826,10 +870,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         }
     }
 
-    fn give_fringes(&self, fringes: StripeFringes<T>) {
-        self.give_spare_planes(fringes.into_samples());
-    }
-
     fn stripe_in_place(&self, (start, end): (usize, usize), active_lr: [bool; 3]) -> [bool; 3] {
         let ccso = self.ccso_grid.as_ref().and(self.ccso_config.as_ref());
         let unfiltered = |plane: PlaneId| {
@@ -883,34 +923,31 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             self.window_reads,
             plan.skip,
         ) {
-            self.give_fringes(fringes);
+            self.give_spare_planes(fringes.into_samples());
             return Err(error);
         }
         Ok((fringes, plan))
     }
 
     fn claim_direct_stripe(&self, stripe: usize) -> Result<ClaimedStripe<'_, T>> {
-        let range = self.claim(stripe)?;
+        let range = self
+            .ranges
+            .get(stripe)
+            .ok_or_else(lr_pipeline_state_error)?;
+        {
+            let mut state = self.stripe_state.lock();
+            let lifecycle = state.get_mut(stripe).ok_or_else(lr_pipeline_state_error)?;
+            if *lifecycle != StripeLifecycle::Pending {
+                return Err(lr_pipeline_state_error());
+            }
+            *lifecycle = StripeLifecycle::Claimed;
+        }
         let mut direct = self
             .progress
             .direct_stripe(stripe)
             .ok_or_else(lr_pipeline_state_error)?;
         let target = direct.take_target().ok_or_else(lr_pipeline_state_error)?;
         Ok((range, direct, target))
-    }
-
-    fn claim(&self, stripe: usize) -> Result<&(usize, usize)> {
-        let range = self
-            .ranges
-            .get(stripe)
-            .ok_or_else(lr_pipeline_state_error)?;
-        let mut state = self.stripe_state.lock();
-        let lifecycle = state.get_mut(stripe).ok_or_else(lr_pipeline_state_error)?;
-        if *lifecycle != StripeLifecycle::Pending {
-            return Err(lr_pipeline_state_error());
-        }
-        *lifecycle = StripeLifecycle::Claimed;
-        Ok(range)
     }
 
     fn submit_stripe(
@@ -1002,7 +1039,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         (fringes, plan): FilledStripe<T>,
     ) -> Result<()> {
         let result = self.run_stripe(backend, stripe, &fringes, plan, None);
-        self.give_fringes(fringes);
+        self.give_spare_planes(fringes.into_samples());
         result
     }
 
@@ -1112,99 +1149,59 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                         buf[r * width..(r + 1) * width].copy_from_slice(row);
                     }
                 }
-                let [ov_y, ov_u, ov_v] = &mut scratch.overlap;
-                let ([ov_y0, ov_y1], [ov_u0, ov_u1], [ov_v0, ov_v1]) = (ov_y, ov_u, ov_v);
-                let [pc_y, pc_u, pc_v] = &mut scratch.post_ccso;
+                let [[y0, y1], [u0, u1], [v0, v1]] = &mut scratch.overlap;
                 let ov_strips: [[Option<PlaneStrip<'_, T>>; 2]; 3] = [
                     [
-                        overlap_strip(&overlap_spans[0][0], ov_y0),
-                        overlap_strip(&overlap_spans[0][1], ov_y1),
+                        overlap_strip(&overlap_spans[0][0], y0),
+                        overlap_strip(&overlap_spans[0][1], y1),
                     ],
                     [
-                        overlap_strip(&overlap_spans[1][0], ov_u0),
-                        overlap_strip(&overlap_spans[1][1], ov_u1),
+                        overlap_strip(&overlap_spans[1][0], u0),
+                        overlap_strip(&overlap_spans[1][1], u1),
                     ],
                     [
-                        overlap_strip(&overlap_spans[2][0], ov_v0),
-                        overlap_strip(&overlap_spans[2][1], ov_v1),
+                        overlap_strip(&overlap_spans[2][0], v0),
+                        overlap_strip(&overlap_spans[2][1], v1),
                     ],
                 ];
+                let [pc_y, pc_u, pc_v] = &mut scratch.post_ccso;
                 let pc_slices: [&[T]; 3] = [pc_y.get::<T>(), pc_u.get::<T>(), pc_v.get::<T>()];
                 let [t_y, t_u, t_v] = target.planes_mut();
-                let (y_cdef_strip, dst_y) = if active_lr[0] {
-                    let y_dest = t_y.as_mut().ok_or_else(lr_pipeline_state_error)?;
-                    let y_end = y_dest.end_y().ok_or_else(lr_pipeline_state_error)?;
-                    let strip = PlaneStrip {
-                        samples: pc_slices[0],
-                        width: y_dest.width(),
-                        stride: y_dest.width(),
-                        frame_height: y_dest.frame_height(),
-                        origin_y: y_dest.origin_y(),
-                        rows: y_end - y_dest.origin_y(),
-                    };
-                    (strip, Some(target_strip_mut(y_dest)?))
-                } else {
-                    let y_dest = t_y.as_ref().ok_or_else(lr_pipeline_state_error)?;
-                    let y_end = y_dest.end_y().ok_or_else(lr_pipeline_state_error)?;
-                    let strip = PlaneStrip {
-                        samples: y_dest.samples(),
-                        width: y_dest.width(),
-                        stride: y_dest.stride(),
-                        frame_height: y_dest.frame_height(),
-                        origin_y: y_dest.origin_y(),
-                        rows: y_end - y_dest.origin_y(),
-                    };
-                    (strip, None)
-                };
-                let make_chroma_src =
-                    |p: usize,
-                     plane_id: PlaneId,
-                     dest: &Option<DirectPlaneTarget<T>>|
-                     -> Result<Option<final_filters::LrPlaneSources<'_, T>>> {
-                        if !active_lr[p] {
-                            return Ok(None);
-                        }
-                        let dest = dest.as_ref().ok_or_else(lr_pipeline_state_error)?;
-                        let end_y = dest.end_y().ok_or_else(lr_pipeline_state_error)?;
-                        Ok(Some(final_filters::LrPlaneSources {
-                            plane_id,
-                            cdef: PlaneStrip {
-                                samples: pc_slices[p],
-                                width: dest.width(),
-                                stride: dest.width(),
-                                frame_height: dest.frame_height(),
-                                origin_y: dest.origin_y(),
-                                rows: end_y - dest.origin_y(),
-                            },
-                            external_deblocked: external_deblocked.and_then(|ext| ext[p]),
-                            fringes,
-                            overlap: ov_strips[p],
-                        }))
-                    };
-                let src_y = final_filters::LrPlaneSources {
-                    plane_id: PlaneId::Y,
-                    cdef: y_cdef_strip,
-                    external_deblocked: external_deblocked.and_then(|ext| ext[0]),
+                let (s0, d0) = prep_lr_plane(
+                    0,
+                    PlaneId::Y,
+                    t_y,
+                    active_lr[0],
+                    pc_slices[0],
+                    external_deblocked,
                     fringes,
-                    overlap: ov_strips[0],
-                };
-                let src_u = make_chroma_src(1, PlaneId::U, t_u)?;
-                let src_v = make_chroma_src(2, PlaneId::V, t_v)?;
-                let dst_u = if active_lr[1] {
-                    t_u.as_mut().map(target_strip_mut).transpose()?
-                } else {
-                    None
-                };
-                let dst_v = if active_lr[2] {
-                    t_v.as_mut().map(target_strip_mut).transpose()?
-                } else {
-                    None
-                };
+                    ov_strips[0],
+                )?;
+                let (s1, d1) = prep_lr_plane(
+                    1,
+                    PlaneId::U,
+                    t_u,
+                    active_lr[1],
+                    pc_slices[1],
+                    external_deblocked,
+                    fringes,
+                    ov_strips[1],
+                )?;
+                let (s2, d2) = prep_lr_plane(
+                    2,
+                    PlaneId::V,
+                    t_v,
+                    active_lr[2],
+                    pc_slices[2],
+                    external_deblocked,
+                    fringes,
+                    ov_strips[2],
+                )?;
                 chain.apply_lr_stripe_in_place(
                     backend,
                     &self.core,
-                    &[Some(src_y), src_u, src_v],
-                    [dst_y, dst_u, dst_v],
+                    &[s0, s1, s2],
+                    [d0, d1, d2],
                     plane_blocks,
                     active_lr,
                     &self.lr_unit_filters,
@@ -1237,7 +1234,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 let ov0 = overlap_strip::<T>(&overlap_spans[0][0], ov0_buf);
                 let ov1 = overlap_strip::<T>(&overlap_spans[0][1], ov1_buf);
                 let ext_y = external_deblocked.and_then(|ext| ext[0]);
-                crate::filters::gdf::apply_stripe_in_place(
+                crate::filters::gdf::apply_stripe(
                     backend,
                     &self.core,
                     (width, frame_height, y0, height, stride),
@@ -1248,6 +1245,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     self.disable_loopfilters_across_tiles,
                     chain.gdf_reference,
                     self.filter_records.bru_modes.as_deref(),
+                    false,
                     |src, row_y| match src {
                         LoopRestorationSource::CurrFrame => ext_y
                             .and_then(|e| e.row(row_y))
@@ -1267,6 +1265,114 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             Ok(())
         })?;
         self.submit_stripe(stripe, target, direct)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn fill_strip_ring(
+        &self,
+        (strip_y, strip_end): (usize, usize),
+        need_ring: [bool; 3],
+        target: &DirectStripeTarget<T>,
+        fringes: &StripeFringes<T>,
+        external_deblocked: Option<ExternalDeblocked<'_, T>>,
+        ring_bounds: &mut [(usize, usize); 3],
+        ring: &mut [rolling::DepthBufs; 3],
+    ) -> Result<[(usize, usize, usize, usize); 3]> {
+        let mut ring_meta = [(0usize, 0usize, 0usize, 0usize); 3];
+        for (p, plane_id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
+            if !need_ring[p] {
+                continue;
+            }
+            let Some(dest) = target.get(plane_id) else {
+                continue;
+            };
+            let shift = usize::from(plane_id != PlaneId::Y) * self.subsampling.1;
+            let p_strip_start = strip_y >> shift;
+            let p_strip_end = strip_end.div_ceil(1 << shift);
+            let (win_start, win_end) = fringes.window_bounds(
+                plane_id,
+                dest.origin_y(),
+                dest.end_y().ok_or_else(lr_pipeline_state_error)?,
+            );
+            let want_start = p_strip_start.saturating_sub(CDEF_TAP_REACH).max(win_start);
+            let want_end = (p_strip_end + CDEF_TAP_REACH).min(win_end);
+            roll_ring_plane(
+                ring[p].get::<T>(),
+                &mut ring_bounds[p],
+                (want_start, want_end),
+                dest.width(),
+                plane_id,
+                |y| {
+                    read_deblocked_row(
+                        plane_id,
+                        y,
+                        target,
+                        fringes,
+                        external_deblocked.and_then(|e| e[p]),
+                    )
+                },
+            )?;
+            ring_meta[p] = (
+                dest.width(),
+                dest.frame_height(),
+                want_start,
+                want_end - want_start,
+            );
+        }
+        Ok(ring_meta)
+    }
+
+    fn apply_cdef_strip(
+        backend: SimdBackend,
+        lookup: &CdefLookup<'_>,
+        strip_y: usize,
+        src: (
+            PlaneStrip<'_, T>,
+            Option<PlaneStrip<'_, T>>,
+            Option<PlaneStrip<'_, T>>,
+        ),
+        dst: CdefDstStrips<'_, T>,
+        cdef_scratch: &mut crate::filters::cdef::CdefStripScratch,
+        ctx: &'static str,
+    ) -> Result<()> {
+        crate::filters::cdef::cdef_filter_strip(
+            backend,
+            lookup,
+            strip_y / MI_SIZE,
+            src,
+            dst,
+            cdef_scratch,
+        )
+        .map_err(|e| match e {
+            crate::filters::cdef::CdefError::Allocation(plane) => Some(plane),
+            _ => None,
+        })
+        .map_err(|plane| filter_error(plane, ctx))
+    }
+
+    fn apply_ccso_strip(
+        &self,
+        backend: SimdBackend,
+        dst: [Option<crate::filters::cdef::PlaneStripMut<'_, T>>; 3],
+        src_y: PlaneStrip<'_, T>,
+        (grid, config): (
+            &crate::filters::ccso::CcsoUnitGrid,
+            &crate::filters::ccso::CcsoFrameConfig,
+        ),
+        lossless_saved: &mut Vec<T>,
+    ) -> Result<()> {
+        crate::filters::ccso::ccso_filter_strip(
+            backend,
+            dst,
+            src_y,
+            grid,
+            config,
+            self.lossless_grid.as_ref(),
+            self.tile_starts(),
+            self.filter_records.bru_modes.as_deref(),
+            lossless_saved,
+        )
+        .map_err(|error| ccso_filter_error(&error))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1310,24 +1416,18 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 continue;
             };
             for (p, plane_id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
-                if !need_plane[p] {
-                    continue;
-                }
-                let Some(dest) = target.get(plane_id) else {
+                let Some(dest) = need_plane[p].then(|| target.get(plane_id)).flatten() else {
                     continue;
                 };
                 let shift = usize::from(plane_id != PlaneId::Y) * self.subsampling.1;
-                let p_start = band_start >> shift;
-                let p_end = band_end.div_ceil(1 << shift);
-                let rows = p_end - p_start;
-                let width = dest.width();
+                let (p_start, p_end) = (band_start >> shift, band_end.div_ceil(1 << shift));
+                let (rows, width) = (p_end - p_start, dest.width());
                 let buf = scratch.overlap[p][slot].get::<T>();
                 reserve_vec(buf, rows * width, plane_id, "CDEF overlap band")?;
                 for r in 0..rows {
-                    let y = p_start + r;
                     let src = read_deblocked_row(
                         plane_id,
-                        y,
+                        p_start + r,
                         target,
                         fringes,
                         external_deblocked.and_then(|e| e[p]),
@@ -1348,92 +1448,41 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             let mut ring_bounds = [(0usize, 0usize); 3];
             for strip_y in (band_start..band_end).step_by(CDEF_STRIP_ROWS) {
                 let strip_end = (strip_y + CDEF_STRIP_ROWS).min(band_end);
-                let mut ring_meta = [(0usize, 0usize, 0usize, 0usize); 3];
-                for (p, plane_id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
-                    if !need_plane[p] {
-                        continue;
-                    }
-                    let Some(dest) = target.get(plane_id) else {
-                        continue;
-                    };
-                    let shift = usize::from(plane_id != PlaneId::Y) * self.subsampling.1;
-                    let p_strip_start = strip_y >> shift;
-                    let p_strip_end = strip_end.div_ceil(1 << shift);
-                    let (win_start, win_end) = fringes.window_bounds(
-                        plane_id,
-                        dest.origin_y(),
-                        dest.end_y().ok_or_else(lr_pipeline_state_error)?,
-                    );
-                    let want_start = p_strip_start.saturating_sub(CDEF_TAP_REACH).max(win_start);
-                    let want_end = (p_strip_end + CDEF_TAP_REACH).min(win_end);
-                    roll_ring_plane(
-                        scratch.ring[p].get::<T>(),
-                        &mut ring_bounds[p],
-                        (want_start, want_end),
-                        dest.width(),
-                        plane_id,
-                        |y| {
-                            read_deblocked_row(
-                                plane_id,
-                                y,
-                                target,
-                                fringes,
-                                external_deblocked.and_then(|e| e[p]),
-                            )
-                        },
-                    )?;
-                    ring_meta[p] = (
-                        dest.width(),
-                        dest.frame_height(),
-                        want_start,
-                        want_end - want_start,
-                    );
-                }
-                let [ry, ru, rv] = &mut scratch.ring;
-                let src_y = PlaneStrip {
-                    samples: ry.get::<T>(),
-                    width: ring_meta[0].0,
-                    stride: ring_meta[0].0,
-                    frame_height: ring_meta[0].1,
-                    origin_y: ring_meta[0].2,
-                    rows: ring_meta[0].3,
-                };
-                let src_u = (spans[1][slot].rows > 0).then(|| PlaneStrip {
-                    samples: ru.get::<T>(),
-                    width: ring_meta[1].0,
-                    stride: ring_meta[1].0,
-                    frame_height: ring_meta[1].1,
-                    origin_y: ring_meta[1].2,
-                    rows: ring_meta[1].3,
-                });
-                let src_v = (spans[2][slot].rows > 0).then(|| PlaneStrip {
-                    samples: rv.get::<T>(),
-                    width: ring_meta[2].0,
-                    stride: ring_meta[2].0,
-                    frame_height: ring_meta[2].1,
-                    origin_y: ring_meta[2].2,
-                    rows: ring_meta[2].3,
-                });
-                let [oy, ou, ov] = &mut scratch.overlap;
+                let ring_meta = self.fill_strip_ring(
+                    (strip_y, strip_end),
+                    need_plane,
+                    target,
+                    fringes,
+                    external_deblocked,
+                    &mut ring_bounds,
+                    &mut scratch.ring,
+                )?;
+                let src = ring_strips(
+                    &mut scratch.ring,
+                    ring_meta,
+                    [spans[1][slot].rows > 0, spans[2][slot].rows > 0],
+                );
+                let ov = &mut scratch.overlap;
+                let sub_y = self.subsampling.1;
                 if let Some(lookup) = lookup {
-                    let dst_y = overlap_strip_mut::<T>(spans[0][slot], &mut oy[slot]);
-                    let dst_u = overlap_strip_mut::<T>(spans[1][slot], &mut ou[slot]);
-                    let dst_v = overlap_strip_mut::<T>(spans[2][slot], &mut ov[slot]);
-                    crate::filters::cdef::cdef_filter_strip(
+                    let [oy, ou, ovb] = ov;
+                    let dst = (
+                        overlap_strip_mut::<T>(spans[0][slot], &mut oy[slot]),
+                        overlap_strip_mut::<T>(spans[1][slot], &mut ou[slot]),
+                        overlap_strip_mut::<T>(spans[2][slot], &mut ovb[slot]),
+                    );
+                    Self::apply_cdef_strip(
                         backend,
                         lookup,
-                        strip_y / MI_SIZE,
-                        (src_y, src_u, src_v),
-                        (dst_y, dst_u, dst_v),
+                        strip_y,
+                        src,
+                        dst,
                         &mut scratch.cdef,
-                    )
-                    .map_err(|error| match error {
-                        crate::filters::cdef::CdefError::Allocation(plane) => Some(plane),
-                        _ => None,
-                    })
-                    .map_err(|plane| filter_error(plane, "CDEF overlap strip"))?;
+                        "CDEF overlap strip",
+                    )?;
                 }
-                if let Some((grid, config)) = ccso {
+                if let Some(ccso) = ccso {
+                    let [oy, ou, ovb] = ov;
                     let dst = [
                         overlap_sub_strip_mut::<T>(
                             spans[0][slot],
@@ -1447,28 +1496,23 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                             &mut ou[slot],
                             strip_y,
                             strip_end,
-                            self.subsampling.1,
+                            sub_y,
                         ),
                         overlap_sub_strip_mut::<T>(
                             spans[2][slot],
-                            &mut ov[slot],
+                            &mut ovb[slot],
                             strip_y,
                             strip_end,
-                            self.subsampling.1,
+                            sub_y,
                         ),
                     ];
-                    crate::filters::ccso::ccso_filter_strip(
+                    self.apply_ccso_strip(
                         backend,
                         dst,
-                        src_y,
-                        grid,
-                        config,
-                        self.lossless_grid.as_ref(),
-                        self.tile_starts(),
-                        self.filter_records.bru_modes.as_deref(),
+                        src.0,
+                        ccso,
                         scratch.lossless_saved.get::<T>(),
-                    )
-                    .map_err(|error| ccso_filter_error(&error))?;
+                    )?;
                 }
             }
         }
@@ -1512,103 +1556,34 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         let mut ring_bounds = [(0usize, 0usize); 3];
         for strip_y in (start..end).step_by(CDEF_STRIP_ROWS) {
             let strip_end = (strip_y + CDEF_STRIP_ROWS).min(end);
-            let mut ring_meta = [(0usize, 0usize, 0usize, 0usize); 3];
-            for (p, plane_id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
-                if !need_ring[p] {
-                    continue;
-                }
-                let dest = target.get(plane_id).ok_or_else(lr_pipeline_state_error)?;
-                let shift = usize::from(plane_id != PlaneId::Y) * self.subsampling.1;
-                let p_strip_start = strip_y >> shift;
-                let p_strip_end = strip_end.div_ceil(1 << shift);
-                let p_end = dest.end_y().ok_or_else(lr_pipeline_state_error)?;
-                let (win_start, win_end) = fringes.window_bounds(plane_id, dest.origin_y(), p_end);
-                let want_start = p_strip_start.saturating_sub(CDEF_TAP_REACH).max(win_start);
-                let want_end = (p_strip_end + CDEF_TAP_REACH).min(win_end);
-                roll_ring_plane(
-                    scratch.ring[p].get::<T>(),
-                    &mut ring_bounds[p],
-                    (want_start, want_end),
-                    dest.width(),
-                    plane_id,
-                    |y| {
-                        read_deblocked_row(
-                            plane_id,
-                            y,
-                            target,
-                            fringes,
-                            external_deblocked.and_then(|e| e[p]),
-                        )
-                    },
-                )?;
-                ring_meta[p] = (
-                    dest.width(),
-                    dest.frame_height(),
-                    want_start,
-                    want_end - want_start,
-                );
-            }
-            let [ry, ru, rv] = &mut scratch.ring;
-            let src_y = PlaneStrip {
-                samples: ry.get::<T>(),
-                width: ring_meta[0].0,
-                stride: ring_meta[0].0,
-                frame_height: ring_meta[0].1,
-                origin_y: ring_meta[0].2,
-                rows: ring_meta[0].3,
-            };
-            let src_u = need_ring[1].then(|| PlaneStrip {
-                samples: ru.get::<T>(),
-                width: ring_meta[1].0,
-                stride: ring_meta[1].0,
-                frame_height: ring_meta[1].1,
-                origin_y: ring_meta[1].2,
-                rows: ring_meta[1].3,
-            });
-            let src_v = need_ring[2].then(|| PlaneStrip {
-                samples: rv.get::<T>(),
-                width: ring_meta[2].0,
-                stride: ring_meta[2].0,
-                frame_height: ring_meta[2].1,
-                origin_y: ring_meta[2].2,
-                rows: ring_meta[2].3,
-            });
+            let ring_meta = self.fill_strip_ring(
+                (strip_y, strip_end),
+                need_ring,
+                target,
+                fringes,
+                external_deblocked,
+                &mut ring_bounds,
+                &mut scratch.ring,
+            )?;
+            let src = ring_strips(&mut scratch.ring, ring_meta, [need_ring[1], need_ring[2]]);
+            let c0 = strip_y >> self.subsampling.1;
+            let c1 = strip_end.div_ceil(1 << self.subsampling.1);
             if let Some(lookup) = lookup {
                 let [t_y, t_u, t_v] = target.planes_mut();
-                let dst_y = if luma_in_place {
-                    None
-                } else {
-                    t_y.as_mut()
-                        .map(|d| target_sub_strip_mut(d, strip_y, strip_end))
-                        .transpose()?
-                };
-                let (dst_u, dst_v) = if chroma_in_place || !has_chroma {
-                    (None, None)
-                } else {
-                    let c0 = strip_y >> self.subsampling.1;
-                    let c1 = strip_end.div_ceil(1 << self.subsampling.1);
-                    (
-                        t_u.as_mut()
-                            .map(|d| target_sub_strip_mut(d, c0, c1))
-                            .transpose()?,
-                        t_v.as_mut()
-                            .map(|d| target_sub_strip_mut(d, c0, c1))
-                            .transpose()?,
-                    )
-                };
-                crate::filters::cdef::cdef_filter_strip(
+                let dst = (
+                    sub_strip(t_y, !luma_in_place, strip_y, strip_end)?,
+                    sub_strip(t_u, !chroma_in_place && has_chroma, c0, c1)?,
+                    sub_strip(t_v, !chroma_in_place && has_chroma, c0, c1)?,
+                );
+                Self::apply_cdef_strip(
                     backend,
                     lookup,
-                    strip_y / MI_SIZE,
-                    (src_y, src_u, src_v),
-                    (dst_y, dst_u, dst_v),
+                    strip_y,
+                    src,
+                    dst,
                     &mut scratch.cdef,
-                )
-                .map_err(|error| match error {
-                    crate::filters::cdef::CdefError::Allocation(plane) => Some(plane),
-                    _ => None,
-                })
-                .map_err(|plane| filter_error(plane, "CDEF stripe output"))?;
+                    "CDEF stripe output",
+                )?;
             }
             #[cfg(feature = "block-evidence")]
             if self.capture_active() {
@@ -1616,45 +1591,20 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     lookup.is_some() && !cdef_identity[usize::from(plane != PlaneId::Y)]
                 });
             }
-            if let Some((grid, config)) = ccso {
+            if let Some(ccso) = ccso {
                 let [t_y, t_u, t_v] = target.planes_mut();
-                let c0 = strip_y >> self.subsampling.1;
-                let c1 = strip_end.div_ceil(1 << self.subsampling.1);
                 let dst = [
-                    if luma_in_place {
-                        None
-                    } else {
-                        t_y.as_mut()
-                            .map(|d| target_sub_strip_mut(d, strip_y, strip_end))
-                            .transpose()?
-                    },
-                    if chroma_in_place {
-                        None
-                    } else {
-                        t_u.as_mut()
-                            .map(|d| target_sub_strip_mut(d, c0, c1))
-                            .transpose()?
-                    },
-                    if chroma_in_place {
-                        None
-                    } else {
-                        t_v.as_mut()
-                            .map(|d| target_sub_strip_mut(d, c0, c1))
-                            .transpose()?
-                    },
+                    sub_strip(t_y, !luma_in_place, strip_y, strip_end)?,
+                    sub_strip(t_u, !chroma_in_place, c0, c1)?,
+                    sub_strip(t_v, !chroma_in_place, c0, c1)?,
                 ];
-                crate::filters::ccso::ccso_filter_strip(
+                self.apply_ccso_strip(
                     backend,
                     dst,
-                    src_y,
-                    grid,
-                    config,
-                    self.lossless_grid.as_ref(),
-                    self.tile_starts(),
-                    self.filter_records.bru_modes.as_deref(),
+                    src.0,
+                    ccso,
                     scratch.lossless_saved.get::<T>(),
-                )
-                .map_err(|error| ccso_filter_error(&error))?;
+                )?;
             }
             #[cfg(feature = "block-evidence")]
             if self.capture_active() {
@@ -1718,41 +1668,38 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         if !complete {
             return Err(lr_pipeline_state_error());
         }
-        self.filter_records.lr_source_blocks = self.lr_source_blocks;
-        self.filter_records.lr_unit_filters = self.lr_unit_filters;
-        self.filter_records.stripes.ranges = core::mem::take(&mut self.ranges);
-        self.filter_records.stripes.lifecycles = core::mem::take(self.stripe_state.get_mut());
-        self.filter_records.filter_windows = core::mem::take(self.windows.get_mut());
-        let has_restored_deblock = self.deblock_records.get_mut().is_some();
-        if has_restored_deblock
-            && (!self.filter_records.deblock_blocks.is_empty()
-                || !self.filter_records.chroma_deblock_blocks.is_empty())
-        {
-            return Err(lr_pipeline_state_error());
-        }
+        let rec = &mut self.filter_records;
+        rec.lr_source_blocks = self.lr_source_blocks;
+        rec.lr_unit_filters = self.lr_unit_filters;
+        rec.stripes.ranges = core::mem::take(&mut self.ranges);
+        rec.stripes.lifecycles = core::mem::take(self.stripe_state.get_mut());
+        rec.filter_windows = core::mem::take(self.windows.get_mut());
         if let Some(records) = self.deblock_records.into_inner() {
-            self.filter_records.deblock_grids = records.grids;
-            self.filter_records.deblock_blocks = records.blocks;
-            self.filter_records.chroma_deblock_blocks = records.chroma;
-            self.filter_records.has_deblock_sub_pu = records.has_sub_pu;
+            if !rec.deblock_blocks.is_empty() || !rec.chroma_deblock_blocks.is_empty() {
+                return Err(lr_pipeline_state_error());
+            }
+            rec.deblock_grids = records.grids;
+            rec.deblock_blocks = records.blocks;
+            rec.chroma_deblock_blocks = records.chroma;
+            rec.has_deblock_sub_pu = records.has_sub_pu;
         }
-        if let Some(grid) = self.cdef_grid.take() {
-            self.filter_records.cdef_grid_values = grid.into_values();
+        if let Some(g) = self.cdef_grid.take() {
+            rec.cdef_grid_values = g.into_values();
         }
-        if let Some(grid) = self.gdf_grid.take() {
-            self.filter_records.gdf_grid_values = grid.into_values();
+        if let Some(g) = self.gdf_grid.take() {
+            rec.gdf_grid_values = g.into_values();
         }
-        if let Some(strengths) = self.cdef_strengths.take() {
-            self.filter_records.cdef_strengths = strengths;
+        if let Some(s) = self.cdef_strengths.take() {
+            rec.cdef_strengths = s;
         }
-        if let Some(grid) = self.tx_skip_grid.take() {
-            self.filter_records.tx_skip_grid_values = grid.into_values();
+        if let Some(g) = self.tx_skip_grid.take() {
+            rec.tx_skip_grid_values = g.into_values();
         }
-        if let Some(grid) = self.cdef_skip_grid.take() {
-            self.filter_records.cdef_skip_grid_values = grid.into_values();
+        if let Some(g) = self.cdef_skip_grid.take() {
+            rec.cdef_skip_grid_values = g.into_values();
         }
-        if let Some(grid) = self.lossless_grid.take() {
-            self.filter_records.lossless_cells = grid.into_cells();
+        if let Some(g) = self.lossless_grid.take() {
+            rec.lossless_cells = g.into_cells();
         }
         let frame = match writer {
             Some(writer) => self.progress.freeze_workspace(writer).map(|()| None),
@@ -1818,6 +1765,26 @@ impl<T: ReconSample> OwnedFilterFinish<T> {
             .and_then(|setup| setup.finish(writer));
         (result, setup)
     }
+}
+
+fn ring_strips<'a, T: ReconSample>(
+    ring: &'a mut [rolling::DepthBufs; 3],
+    meta: [(usize, usize, usize, usize); 3],
+    chroma: [bool; 2],
+) -> (
+    PlaneStrip<'a, T>,
+    Option<PlaneStrip<'a, T>>,
+    Option<PlaneStrip<'a, T>>,
+) {
+    let [ry, ru, rv] = ring;
+    let strip = |b: &'a mut rolling::DepthBufs, (w, fh, oy, rows)| {
+        PlaneStrip::dense(b.get::<T>(), w, fh, oy, rows)
+    };
+    (
+        strip(ry, meta[0]),
+        chroma[0].then(|| strip(ru, meta[1])),
+        chroma[1].then(|| strip(rv, meta[2])),
+    )
 }
 
 fn lossless_grid(
@@ -1902,11 +1869,13 @@ fn filter_error(plane: Option<PlaneId>, context: &'static str) -> crate::error::
 }
 
 fn ccso_filter_error(error: &crate::filters::ccso::CcsoError) -> crate::error::DecodeError {
-    let plane = match error {
-        crate::filters::ccso::CcsoError::Allocation(plane) => Some(*plane),
-        _ => None,
-    };
-    filter_error(plane, "CCSO lookup table")
+    filter_error(
+        match error {
+            crate::filters::ccso::CcsoError::Allocation(plane) => Some(*plane),
+            _ => None,
+        },
+        "CCSO lookup table",
+    )
 }
 
 pub fn lr_pipeline_state_error() -> crate::error::DecodeError {

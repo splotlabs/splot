@@ -66,19 +66,17 @@ impl ResidualPlanePlan {
         let (log2_width, log2_height) = tx_size_log2(usize::from(block.tx_size))?;
         let unit_width = 1usize << log2_width;
         let unit_height = 1usize << log2_height;
-        let Some(local_x) = (block.x as usize).checked_sub(self.x as usize) else {
-            return Err(GeneralIntraResidualError::InvalidReconstructionState {
+        let local_x = (block.x as usize).checked_sub(self.x as usize).ok_or(
+            GeneralIntraResidualError::InvalidReconstructionState {
                 context: "palette transform X origin",
-            });
-        };
-        let Some(local_y) = (block.y as usize).checked_sub(self.y as usize) else {
-            return Err(GeneralIntraResidualError::InvalidReconstructionState {
+            },
+        )?;
+        let local_y = (block.y as usize).checked_sub(self.y as usize).ok_or(
+            GeneralIntraResidualError::InvalidReconstructionState {
                 context: "palette transform Y origin",
-            });
-        };
-        if local_x.saturating_add(unit_width) > parent_width
-            || local_y.saturating_add(unit_height) > parent_height
-        {
+            },
+        )?;
+        if local_x + unit_width > parent_width || local_y + unit_height > parent_height {
             return Err(GeneralIntraResidualError::InvalidReconstructionState {
                 context: "palette transform extent",
             });
@@ -244,18 +242,17 @@ fn read_palette_uniform(
     symbols: &mut SymbolDecoder<'_>,
     num_values: usize,
 ) -> core::result::Result<usize, GeneralIntraResidualError> {
-    let bits = unsigned_bits(num_values);
+    let bits = usize::BITS - num_values.leading_zeros();
     if bits == 0 {
         return Ok(0);
     }
     let m = (1usize << bits) - num_values;
-    let value = read_palette_literal(symbols, (bits - 1) as u32, PALETTE_UNIFORM_REASON)? as usize;
-    if value < m {
-        Ok(value)
+    let value = read_palette_literal(symbols, bits - 1, PALETTE_UNIFORM_REASON)? as usize;
+    Ok(if value < m {
+        value
     } else {
-        let extra = read_palette_literal(symbols, 1, PALETTE_UNIFORM_REASON)? as usize;
-        Ok((value << 1) - m + extra)
-    }
+        (value << 1) - m + read_palette_literal(symbols, 1, PALETTE_UNIFORM_REASON)? as usize
+    })
 }
 
 fn read_palette_literal(
@@ -266,14 +263,6 @@ fn read_palette_literal(
     symbols
         .read_literal(bits)
         .map_err(|source| GeneralIntraResidualError::PaletteLiteral { reason, source })
-}
-
-const fn unsigned_bits(num_values: usize) -> usize {
-    if num_values == 0 {
-        0
-    } else {
-        usize::BITS as usize - num_values.leading_zeros() as usize
-    }
 }
 
 type ColorOrder = [u8; PALETTE_MAX_SIZE];

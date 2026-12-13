@@ -40,13 +40,22 @@ impl LosslessBlockGrid {
     /// storage of `[luma, chroma]`.
     pub(crate) fn new_reusing(
         (mi_rows, mi_cols): (usize, usize),
-        [luma, chroma]: [Vec<bool>; 2],
+        [mut luma, mut chroma]: [Vec<bool>; 2],
     ) -> Result<Self, LosslessGridError> {
+        let count = mi_rows
+            .checked_mul(mi_cols)
+            .ok_or(LosslessGridError::Geometry)?;
+        for (buf, plane) in [(&mut luma, PlaneId::Y), (&mut chroma, PlaneId::U)] {
+            buf.clear();
+            buf.try_reserve_exact(count)
+                .map_err(|_| LosslessGridError::Allocation(plane))?;
+            buf.resize(count, false);
+        }
         Ok(Self {
             mi_rows,
             mi_cols,
-            luma: allocate_cells(mi_rows, mi_cols, luma, PlaneId::Y)?,
-            chroma: allocate_cells(mi_rows, mi_cols, chroma, PlaneId::U)?,
+            luma,
+            chroma,
         })
     }
 
@@ -83,8 +92,6 @@ impl LosslessBlockGrid {
         any_cells(&self.luma, self.mi_rows, self.mi_cols, mi_row, mi_col)
     }
 
-    /// Whether the 8x8 block at `(mi_row, mi_col)` has a lossless chroma
-    /// cell, in U and V alike, whose records are one list.
     #[inline]
     pub(crate) fn cdef_chroma_lossless(&self, mi_row: usize, mi_col: usize) -> bool {
         any_cells(&self.chroma, self.mi_rows, self.mi_cols, mi_row, mi_col)
@@ -98,43 +105,15 @@ impl LosslessBlockGrid {
         sub_x: usize,
         sub_y: usize,
     ) -> bool {
-        let luma_x = x.checked_shl(sub_x as u32).unwrap_or(usize::MAX);
-        let luma_y = y.checked_shl(sub_y as u32).unwrap_or(usize::MAX);
-        let mi_col = luma_x / MI_SIZE;
-        let mi_row = luma_y / MI_SIZE;
-        cell(
-            self.cells(plane_id),
-            self.mi_rows,
-            self.mi_cols,
-            mi_row,
-            mi_col,
-        )
-    }
-
-    fn cells(&self, plane_id: PlaneId) -> &[bool] {
-        if plane_id == PlaneId::Y {
+        let cells = if plane_id == PlaneId::Y {
             &self.luma
         } else {
             &self.chroma
-        }
+        };
+        let mi_col = x.checked_shl(sub_x as u32).unwrap_or(usize::MAX) / MI_SIZE;
+        let mi_row = y.checked_shl(sub_y as u32).unwrap_or(usize::MAX) / MI_SIZE;
+        cell(cells, self.mi_rows, self.mi_cols, mi_row, mi_col)
     }
-}
-
-fn allocate_cells(
-    mi_rows: usize,
-    mi_cols: usize,
-    mut cells: Vec<bool>,
-    plane: PlaneId,
-) -> Result<Vec<bool>, LosslessGridError> {
-    let count = mi_rows
-        .checked_mul(mi_cols)
-        .ok_or(LosslessGridError::Geometry)?;
-    cells.clear();
-    cells
-        .try_reserve_exact(count)
-        .map_err(|_| LosslessGridError::Allocation(plane))?;
-    cells.resize(count, false);
-    Ok(cells)
 }
 
 fn paint_lossless_cells(
@@ -143,10 +122,7 @@ fn paint_lossless_cells(
     mi_cols: usize,
     blocks: &[DeblockBlock],
 ) {
-    for block in blocks {
-        if !block.lossless {
-            continue;
-        }
+    for block in blocks.iter().filter(|b| b.lossless) {
         let (r, c) = (block.r as usize, block.c as usize);
         let row_end = r.saturating_add(block.n4h as usize).min(mi_rows);
         let col_end = c.saturating_add(block.n4w as usize).min(mi_cols);
@@ -159,29 +135,15 @@ fn paint_lossless_cells(
     }
 }
 
-/// Whether any cell of the 8x8 block at `(row, col)`, clipped to the grid,
-/// is lossless.
 fn any_cells(cells: &[bool], mi_rows: usize, mi_cols: usize, row: usize, col: usize) -> bool {
-    let row_end = row.saturating_add(CDEF_BLOCK_MI).min(mi_rows);
-    let col_end = col.saturating_add(CDEF_BLOCK_MI).min(mi_cols);
-    for rr in row..row_end {
-        for cc in col..col_end {
-            if cell(cells, mi_rows, mi_cols, rr, cc) {
-                return true;
-            }
-        }
-    }
-    false
+    (row..row.saturating_add(CDEF_BLOCK_MI).min(mi_rows)).any(|rr| {
+        (col..col.saturating_add(CDEF_BLOCK_MI).min(mi_cols))
+            .any(|cc| cell(cells, mi_rows, mi_cols, rr, cc))
+    })
 }
 
 fn cell(cells: &[bool], mi_rows: usize, mi_cols: usize, row: usize, col: usize) -> bool {
-    if row >= mi_rows || col >= mi_cols {
-        return false;
-    }
-    cells
-        .get(row.saturating_mul(mi_cols).saturating_add(col))
-        .copied()
-        .unwrap_or(false)
+    row < mi_rows && col < mi_cols && cells.get(row * mi_cols + col).copied().unwrap_or(false)
 }
 
 #[derive(Debug, thiserror::Error)]

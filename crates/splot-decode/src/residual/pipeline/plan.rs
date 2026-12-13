@@ -266,9 +266,10 @@ fn plan_rect<E: From<ResidualPlanError>>(
         crate::tile::block_context::plane_subsampling(block_ctx.chroma(), PlaneId::U);
     let double_chroma_w = sub_x != 0 && width_chunks > 1 && !lossless;
     let double_chroma_h = sub_y != 0 && height_chunks > 1 && !lossless;
-    let defer_chroma_reconstruction = chroma_reconstruction
-        .is_some_and(chroma_depends_on_complete_luma)
-        && (width_chunks > 1 || height_chunks > 1);
+    let defer_chroma_reconstruction = matches!(
+        chroma_reconstruction,
+        Some(ResidualReconstructionPlan::ChromaCfl { .. })
+    ) && (width_chunks > 1 || height_chunks > 1);
     let chroma_block = block_ctx.plane_block(PlaneId::U);
     if width_chunks == 1 && height_chunks == 1 {
         if block.row4() < block_ctx.frame_mi_rows() && block.col4() < block_ctx.frame_mi_cols() {
@@ -348,10 +349,6 @@ fn plan_rect<E: From<ResidualPlanError>>(
         }
     }
     Ok(())
-}
-
-const fn chroma_depends_on_complete_luma(reconstruction: ResidualReconstructionPlan) -> bool {
-    matches!(reconstruction, ResidualReconstructionPlan::ChromaCfl { .. })
 }
 
 fn residual_chunk_ctx(

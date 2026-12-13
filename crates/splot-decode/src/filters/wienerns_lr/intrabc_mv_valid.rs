@@ -361,19 +361,11 @@ impl TileLocalIbcState {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct LocalIbcConfig {
-    tile_rows: Range<usize>,
-    tile_cols: Range<usize>,
-    sb_h4: usize,
-    sdp_intra: bool,
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 enum LocalIbcPhase {
     #[default]
     Disabled,
-    Pending(LocalIbcConfig),
+    Pending(Range<usize>, Range<usize>, usize, bool),
     Active,
 }
 
@@ -397,29 +389,22 @@ impl TileLocalIbcSlot {
         self.phase = if super::intrabc_records::frame_allows_local_intrabc(core) {
             let sdp_intra = sequence.partition.is_some_and(|p| p.enable_sdp)
                 && core.frame_is_intra == Some(true);
-            LocalIbcPhase::Pending(LocalIbcConfig {
-                tile_rows,
-                tile_cols,
-                sb_h4,
-                sdp_intra,
-            })
+            LocalIbcPhase::Pending(tile_rows, tile_cols, sb_h4, sdp_intra)
         } else {
             LocalIbcPhase::Disabled
         };
     }
 
     pub(crate) fn ensure_active(&mut self) -> Result<Option<&mut TileLocalIbcState>> {
-        match &self.phase {
+        match &mut self.phase {
             LocalIbcPhase::Disabled => Ok(None),
             LocalIbcPhase::Active => Ok(self.state.as_deref_mut()),
-            LocalIbcPhase::Pending(config) => {
-                let config = config.clone();
-                self.state.get_or_insert_with(Box::default).reset_for_tile(
-                    config.tile_rows,
-                    config.tile_cols,
-                    config.sb_h4,
-                    config.sdp_intra,
-                )?;
+            LocalIbcPhase::Pending(tile_rows, tile_cols, sb_h4, sdp_intra) => {
+                let (rows, cols, sb_h4, sdp_intra) =
+                    (tile_rows.clone(), tile_cols.clone(), *sb_h4, *sdp_intra);
+                self.state
+                    .get_or_insert_with(Box::default)
+                    .reset_for_tile(rows, cols, sb_h4, sdp_intra)?;
                 self.phase = LocalIbcPhase::Active;
                 Ok(self.state.as_deref_mut())
             }
@@ -455,8 +440,6 @@ struct LocalAreaRef<'a, F> {
     coded: F,
 }
 
-/// § 6.19.5.4 `is_offset_mv_valid(dx, dy)` of the block vector `mv`
-/// (`[row, col]` in 1/8 samples).
 #[cfg(test)]
 pub(crate) fn is_offset_mv_valid(
     block: &IntrabcMvBlock,
@@ -464,37 +447,27 @@ pub(crate) fn is_offset_mv_valid(
     mv: [i32; 2],
     (dx, dy): (i32, i32),
 ) -> bool {
-    let offset = [
-        i64::from(mv[0]) + i64::from(dy) * 8,
-        i64::from(mv[1]) + i64::from(dx) * 8,
-    ];
     is_mv_valid_wide(
         block,
-        local.map(|state| LocalAreaRef {
-            sdp_intra: state.sdp_intra,
-            buffers: state.buffers,
-            coded: state.coded,
+        local.map(|s| LocalAreaRef {
+            sdp_intra: s.sdp_intra,
+            buffers: s.buffers,
+            coded: s.coded,
         }),
-        offset,
+        [
+            i64::from(mv[0]) + i64::from(dy) * 8,
+            i64::from(mv[1]) + i64::from(dx) * 8,
+        ],
     )
 }
 
-/// § 6.19.7.12 `is_mv_valid(mv)` for a block that codes `use_intrabc`.
 #[cfg(test)]
 pub(crate) fn is_mv_valid(
     block: &IntrabcMvBlock,
     local: Option<&LocalAreaState<'_>>,
     mv: [i32; 2],
 ) -> bool {
-    is_mv_valid_wide(
-        block,
-        local.map(|state| LocalAreaRef {
-            sdp_intra: state.sdp_intra,
-            buffers: state.buffers,
-            coded: state.coded,
-        }),
-        mv.map(i64::from),
-    )
+    is_offset_mv_valid(block, local, mv, (0, 0))
 }
 
 /// The source edges `[srcTopEdge, srcLeftEdge, srcBottomEdge, srcRightEdge]`
@@ -684,27 +657,21 @@ pub(crate) fn check_intrabc_block_vector(
         allow_extra_ibc_range,
     };
     let mv = [i64::from(info.block_mv.row), i64::from(info.block_mv.col)];
-    let (mv_ok, offset_ok) = if let Some(state) = local {
-        let local_area = Some(LocalAreaRef {
-            sdp_intra: state.sdp_intra,
-            buffers: &state.buffers,
-            coded: |r, c| state.is_coded(r, c),
-        });
-        (
-            is_mv_valid_wide(&block, local_area, mv),
-            !info.morph_pred || is_mv_valid_wide(&block, local_area, [mv[0] - 8, mv[1] - 8]),
-        )
-    } else {
-        type NoCoded = fn(usize, usize) -> bool;
-        (
-            is_mv_valid_wide::<NoCoded>(&block, None, mv),
-            !info.morph_pred || is_mv_valid_wide::<NoCoded>(&block, None, [mv[0] - 8, mv[1] - 8]),
+    let check = |cand| {
+        is_mv_valid_wide(
+            &block,
+            local.map(|state| LocalAreaRef {
+                sdp_intra: state.sdp_intra,
+                buffers: &state.buffers,
+                coded: |r, c| state.is_coded(r, c),
+            }),
+            cand,
         )
     };
-    if !mv_ok {
+    if !check(mv) {
         return Err(intrabc_invalid_block_vector_error(tile_offset));
     }
-    if !offset_ok {
+    if info.morph_pred && !check([mv[0] - 8, mv[1] - 8]) {
         return Err(crate::pipeline::malformed_tile_payload(
             tile_offset,
             "6.19.5.4",

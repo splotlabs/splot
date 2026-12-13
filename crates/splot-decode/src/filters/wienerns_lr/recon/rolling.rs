@@ -77,20 +77,11 @@ pub(super) fn with_worker_filter_scratch<R>(f: impl FnOnce(&mut WorkerFilterScra
 
 /// Carries the last `<= margin` deblocked rows across consecutive stripes before
 /// `FrontierRows::release_rows` hands those rows to filter workers.
+#[derive(Default)]
 pub(crate) struct StripeCarry<T: ReconSample> {
     planes: [PlaneBuf<T>; 3],
     rows: [Option<(usize, usize)>; 3],
     sizes: [(usize, usize); 3],
-}
-
-impl<T: ReconSample> Default for StripeCarry<T> {
-    fn default() -> Self {
-        Self {
-            planes: std::array::from_fn(|_| PlaneBuf::default()),
-            rows: [None; 3],
-            sizes: [(0, 0); 3],
-        }
-    }
 }
 
 impl<T: ReconSample> StripeCarry<T> {
@@ -145,18 +136,10 @@ struct FringeMeta {
 }
 
 /// Only the `<= margin` deblocked boundary rows immediately above and below one stripe.
+#[derive(Default)]
 pub(crate) struct StripeFringes<T: ReconSample> {
     planes: [PlaneBuf<T>; 3],
     meta: [Option<FringeMeta>; 3],
-}
-
-impl<T: ReconSample> Default for StripeFringes<T> {
-    fn default() -> Self {
-        Self {
-            planes: std::array::from_fn(|_| PlaneBuf::default()),
-            meta: [None; 3],
-        }
-    }
 }
 
 impl<T: ReconSample> StripeFringes<T> {
@@ -337,13 +320,10 @@ pub(super) fn read_deblocked_row<'a, T: ReconSample>(
     fringes: &'a StripeFringes<T>,
     external: Option<PlaneStrip<'a, T>>,
 ) -> Option<&'a [T]> {
-    if let Some(ext) = external {
-        return ext.row(y);
-    }
-    if let Some(row) = target.get(plane).and_then(|d| d.row(y)) {
-        return Some(row);
-    }
-    fringes.row(plane, y)
+    external
+        .and_then(|e| e.row(y))
+        .or_else(|| target.get(plane).and_then(|d| d.row(y)))
+        .or_else(|| fringes.row(plane, y))
 }
 
 pub(super) fn roll_ring_plane<'a, T: ReconSample>(
@@ -391,24 +371,11 @@ pub(super) fn roll_ring_plane<'a, T: ReconSample>(
 pub(super) fn target_strip_mut<T: ReconSample>(
     target: &mut DirectPlaneTarget<T>,
 ) -> Result<PlaneStripMut<'_, T>> {
-    let end_y = target.end_y().ok_or_else(lr_pipeline_state_error)?;
-    let (width, stride, frame_height, origin_y) = (
-        target.width(),
-        target.stride(),
-        target.frame_height(),
+    let (origin_y, end_y) = (
         target.origin_y(),
+        target.end_y().ok_or_else(lr_pipeline_state_error)?,
     );
-    let rows = end_y
-        .checked_sub(origin_y)
-        .ok_or_else(lr_pipeline_state_error)?;
-    Ok(PlaneStripMut {
-        samples: target.samples_mut(),
-        width,
-        stride,
-        frame_height,
-        origin_y,
-        rows,
-    })
+    target_sub_strip_mut(target, origin_y, end_y)
 }
 
 pub(super) fn target_sub_strip_mut<T: ReconSample>(
@@ -426,10 +393,10 @@ pub(super) fn target_sub_strip_mut<T: ReconSample>(
     if start_y < origin_y || end_y > target_end || start_y > end_y {
         return Err(lr_pipeline_state_error());
     }
+    let rows = end_y - start_y;
     let off = (start_y - origin_y)
         .checked_mul(stride)
         .ok_or_else(lr_pipeline_state_error)?;
-    let rows = end_y - start_y;
     let len = rows
         .checked_mul(stride)
         .ok_or_else(lr_pipeline_state_error)?;
@@ -475,20 +442,16 @@ pub(super) fn overlap_sub_strip_mut<T: ReconSample>(
     strip_end: usize,
     shift: usize,
 ) -> Option<PlaneStripMut<'_, T>> {
-    if span.rows == 0 {
-        return None;
-    }
     let s0 = strip_y >> shift;
     let s1 = strip_end
         .div_ceil(1 << shift)
         .min(span.origin_y + span.rows);
-    if s0 < span.origin_y || s0 >= s1 {
+    if span.rows == 0 || s0 < span.origin_y || s0 >= s1 {
         return None;
     }
     let off = (s0 - span.origin_y) * span.width;
-    let len = (s1 - s0) * span.width;
     Some(PlaneStripMut {
-        samples: &mut buf.get::<T>()[off..off + len],
+        samples: &mut buf.get::<T>()[off..off + (s1 - s0) * span.width],
         width: span.width,
         stride: span.width,
         frame_height: span.frame_height,

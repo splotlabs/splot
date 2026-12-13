@@ -31,9 +31,6 @@ use super::{frame_sb_size4, selectable_symbol_read_error};
 
 const BLOCK_64X64: usize = 12;
 const MI_SIZE: usize = 4;
-const INTRABC_CONTEXT_MAX: usize = 2;
-const SKIP_CONTEXT_MAX: usize = 2;
-const MORPH_PRED_CONTEXT_MAX: usize = 2;
 pub(super) fn intrabc_invalid_block_vector_error(tile_offset: ByteOffset) -> DecodeError {
     crate::pipeline::malformed_tile_payload(
         tile_offset,
@@ -79,39 +76,12 @@ impl IntrabcBlockPrelude {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IntrabcBlockContext {
+pub struct IntrabcBlockGeometry {
     row: usize,
     col: usize,
     b_size: usize,
     is_chroma_part: bool,
     mixed_region: bool,
-}
-
-impl IntrabcBlockContext {
-    pub(crate) fn from_frontier(frontier: &DecodeBlockFrontier) -> Self {
-        Self {
-            row: frontier.r,
-            col: frontier.c,
-            b_size: frontier.b_size.index(),
-            is_chroma_part: frontier.is_chroma_part(),
-            mixed_region: frontier.is_mixed_region(),
-        }
-    }
-
-    const fn from_chroma_ref(row: usize, col: usize, b_size: BlockSize) -> Self {
-        Self {
-            row,
-            col,
-            b_size: b_size.index(),
-            is_chroma_part: false,
-            mixed_region: true,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IntrabcBlockGeometry {
-    block: IntrabcBlockContext,
     n4w: usize,
     n4h: usize,
 }
@@ -119,7 +89,11 @@ pub struct IntrabcBlockGeometry {
 impl IntrabcBlockGeometry {
     pub fn from_frontier(frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize) -> Self {
         Self {
-            block: IntrabcBlockContext::from_frontier(frontier),
+            row: frontier.r,
+            col: frontier.c,
+            b_size: frontier.b_size.index(),
+            is_chroma_part: frontier.is_chroma_part(),
+            mixed_region: frontier.is_mixed_region(),
             n4w,
             n4h,
         }
@@ -127,9 +101,34 @@ impl IntrabcBlockGeometry {
 
     pub(crate) fn from_chroma_ref(row: usize, col: usize, b_size: BlockSize) -> Self {
         Self {
-            block: IntrabcBlockContext::from_chroma_ref(row, col, b_size),
+            row,
+            col,
+            b_size: b_size.index(),
+            is_chroma_part: false,
+            mixed_region: true,
             n4w: b_size.num_4x4_wide(),
             n4h: b_size.num_4x4_high(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(
+        row: usize,
+        col: usize,
+        b_size: usize,
+        is_chroma_part: bool,
+        mixed_region: bool,
+        n4w: usize,
+        n4h: usize,
+    ) -> Self {
+        Self {
+            row,
+            col,
+            b_size,
+            is_chroma_part,
+            mixed_region,
+            n4w,
+            n4h,
         }
     }
 }
@@ -189,41 +188,6 @@ pub(crate) struct PendingIntrabcInfo {
     morph_pred: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct IntrabcLumaPredictionDomain {
-    storage: PlaneSize,
-    tile_bounds: PlaneRect,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IntrabcNeighborContext {
-    UseIntrabc,
-    Skip,
-    MorphPred,
-}
-
-impl IntrabcNeighborContext {
-    const fn same_sb_row(self) -> bool {
-        matches!(self, Self::UseIntrabc | Self::MorphPred)
-    }
-
-    const fn max(self) -> usize {
-        match self {
-            Self::UseIntrabc => INTRABC_CONTEXT_MAX,
-            Self::Skip => SKIP_CONTEXT_MAX,
-            Self::MorphPred => MORPH_PRED_CONTEXT_MAX,
-        }
-    }
-
-    const fn matches(self, facts: IntrabcBlockFacts) -> bool {
-        match self {
-            Self::UseIntrabc => facts.use_intrabc,
-            Self::Skip => facts.skip_flag,
-            Self::MorphPred => facts.morph_pred,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TileIntrabcPreludeState {
     enabled: bool,
@@ -238,15 +202,6 @@ pub struct TileIntrabcPreludeState {
     values: Vec<IntrabcGridCell>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct IntrabcBlockFacts {
-    use_intrabc: bool,
-    is_inter: bool,
-    skip_flag: bool,
-    morph_pred: bool,
-    base_col: usize,
-}
-
 /// One 4x4 cell: its block's flags in the low byte and base column above
 /// them, so that a run of cells fills as one `u32` pattern.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -259,16 +214,16 @@ impl IntrabcGridCell {
     const SKIP: u8 = 1 << 3;
     const MORPH_PRED: u8 = 1 << 4;
 
-    fn new(facts: IntrabcBlockFacts) -> Result<Self> {
-        let base_col = u32::try_from(facts.base_col)
+    fn new(prelude: IntrabcBlockPrelude, base_col: usize) -> Result<Self> {
+        let base_col = u32::try_from(base_col)
             .ok()
             .filter(|&col| col < 1 << 24)
             .ok_or_else(selectable_state_error)?;
         let flags = Self::CODED
-            | (u8::from(facts.use_intrabc) * Self::USE_INTRABC)
-            | (u8::from(facts.is_inter) * Self::IS_INTER)
-            | (u8::from(facts.skip_flag) * Self::SKIP)
-            | (u8::from(facts.morph_pred) * Self::MORPH_PRED);
+            | (u8::from(prelude.use_intrabc) * Self::USE_INTRABC)
+            | (u8::from(prelude.is_inter) * Self::IS_INTER)
+            | (u8::from(prelude.skip_flag) * Self::SKIP)
+            | (u8::from(prelude.morph_pred) * Self::MORPH_PRED);
         Ok(Self((base_col << 8) | u32::from(flags)))
     }
 
@@ -346,13 +301,7 @@ impl TileIntrabcPreludeState {
         if !self.enabled {
             return Ok(());
         }
-        let value = IntrabcGridCell::new(IntrabcBlockFacts {
-            use_intrabc: prelude.use_intrabc,
-            is_inter: prelude.is_inter,
-            skip_flag: prelude.skip_flag,
-            morph_pred: prelude.morph_pred,
-            base_col: col,
-        })?;
+        let value = IntrabcGridCell::new(prelude, col)?;
         let rows = row..row
             .checked_add(n4h)
             .ok_or_else(selectable_state_error)?
@@ -385,15 +334,15 @@ impl TileIntrabcPreludeState {
     }
 
     pub fn intrabc_ctx(&self, row: usize, col: usize, n4w: usize, n4h: usize) -> Result<usize> {
-        self.neighbor_context(row, col, n4w, n4h, IntrabcNeighborContext::UseIntrabc)
+        self.neighbor_context(row, col, n4w, n4h, IntrabcGridCell::USE_INTRABC, true)
     }
 
     pub fn skip_ctx(&self, row: usize, col: usize, n4w: usize, n4h: usize) -> Result<usize> {
-        self.neighbor_context(row, col, n4w, n4h, IntrabcNeighborContext::Skip)
+        self.neighbor_context(row, col, n4w, n4h, IntrabcGridCell::SKIP, false)
     }
 
     pub fn morph_pred_ctx(&self, row: usize, col: usize, n4w: usize, n4h: usize) -> Result<usize> {
-        self.neighbor_context(row, col, n4w, n4h, IntrabcNeighborContext::MorphPred)
+        self.neighbor_context(row, col, n4w, n4h, IntrabcGridCell::MORPH_PRED, true)
     }
 
     fn neighbor_context(
@@ -402,7 +351,8 @@ impl TileIntrabcPreludeState {
         col: usize,
         n4w: usize,
         n4h: usize,
-        context: IntrabcNeighborContext,
+        flag: u8,
+        same_sb_row: bool,
     ) -> Result<usize> {
         if !self.enabled || n4w == 0 || n4h == 0 {
             return Err(selectable_state_error());
@@ -423,15 +373,15 @@ impl TileIntrabcPreludeState {
         let mut accepted = 0usize;
         for (r, c) in candidates.into_iter().flatten() {
             if !self.is_inside(r, c)
-                || (context.same_sb_row()
-                    && !crate::tile::same_superblock_row(r, row, self.sb_size4))
+                || (same_sb_row && !crate::tile::same_superblock_row(r, row, self.sb_size4))
             {
                 continue;
             }
             if self
                 .index(r, c)?
-                .and_then(|i| self.facts_at_index(i))
-                .is_some_and(|f| context.matches(f))
+                .and_then(|i| self.values.get(i).copied())
+                .filter(|v| v.contains(IntrabcGridCell::CODED))
+                .is_some_and(|v| v.contains(flag))
             {
                 ctx += 1;
             }
@@ -440,7 +390,7 @@ impl TileIntrabcPreludeState {
                 break;
             }
         }
-        Ok(ctx.min(context.max()))
+        Ok(ctx.min(2))
     }
 
     /// Plane index of a tile position, `None` while its row is unpublished.
@@ -499,57 +449,32 @@ impl TileIntrabcPreludeState {
         self.window.violated()
     }
 
-    pub fn capture_spatial_intrabc_probes(
-        &self,
-        geometry: IntrabcBlockGeometry,
-    ) -> SpatialIntrabcProbes {
+    pub fn capture_spatial_intrabc_probes(&self, g: IntrabcBlockGeometry) -> SpatialIntrabcProbes {
         capture_spatial_intrabc_probes(
-            self.spatial_scan_geometry(geometry),
-            |row, col| self.is_mi_coded(row, col),
+            SpatialScanGeometry {
+                mi_row: g.row,
+                mi_col: g.col,
+                n4w: g.n4w,
+                n4h: g.n4h,
+                mi_rows: self.mi_rows,
+                mi_cols: self.mi_cols,
+                sb_size4: self.sb_size4,
+            },
+            |row, col| self.coded_cell(row, col).is_some(),
             |row, col| self.block_base_col_at(row, col),
         )
     }
 
-    fn spatial_scan_geometry(&self, geometry: IntrabcBlockGeometry) -> SpatialScanGeometry {
-        SpatialScanGeometry {
-            mi_row: geometry.block.row,
-            mi_col: geometry.block.col,
-            n4w: geometry.n4w,
-            n4h: geometry.n4h,
-            mi_rows: self.mi_rows,
-            mi_cols: self.mi_cols,
-            sb_size4: self.sb_size4,
-        }
-    }
-
-    fn is_mi_coded(&self, row: usize, col: usize) -> bool {
-        self.facts_at(row, col).is_some()
-    }
-
     pub fn block_base_col_at(&self, row: usize, col: usize) -> Option<usize> {
-        self.facts_at(row, col).map(|facts| facts.base_col)
+        self.coded_cell(row, col).map(|v| (v.0 >> 8) as usize)
     }
 
-    fn facts_at(&self, row: usize, col: usize) -> Option<IntrabcBlockFacts> {
-        if !self.is_inside(row, col) {
-            return None;
-        }
-        let plane_row = self.window.plane_row(row - self.origin_row)?;
-        self.facts_at_index(plane_row * self.tile_cols + (col - self.origin_col))
-    }
-
-    fn facts_at_index(&self, index: usize) -> Option<IntrabcBlockFacts> {
-        let value = *self.values.get(index)?;
-        if !value.contains(IntrabcGridCell::CODED) {
-            return None;
-        }
-        Some(IntrabcBlockFacts {
-            use_intrabc: value.contains(IntrabcGridCell::USE_INTRABC),
-            is_inter: value.contains(IntrabcGridCell::IS_INTER),
-            skip_flag: value.contains(IntrabcGridCell::SKIP),
-            morph_pred: value.contains(IntrabcGridCell::MORPH_PRED),
-            base_col: (value.0 >> 8) as usize,
-        })
+    fn coded_cell(&self, row: usize, col: usize) -> Option<IntrabcGridCell> {
+        let index = self.cell_index(row, col)?;
+        self.values
+            .get(index)
+            .copied()
+            .filter(|v| v.contains(IntrabcGridCell::CODED))
     }
 }
 
@@ -562,15 +487,12 @@ pub(crate) fn read_intrabc_use_and_skip(
     geometry: IntrabcBlockGeometry,
     tile_offset: ByteOffset,
 ) -> Result<IntrabcUseSkip> {
-    let block = geometry.block;
-    let n4w = geometry.n4w;
-    let n4h = geometry.n4h;
-    if !intrabc_use_is_coded(core, block, n4w, n4h) {
+    if !intrabc_use_is_coded(core, geometry) {
         return Ok(IntrabcUseSkip::default());
     }
     let intrabc_ctx = match neighbour_ctxs {
         Some((intrabc_ctx, _)) => intrabc_ctx,
-        None => state.intrabc_ctx(block.row, block.col, n4w, n4h)?,
+        None => state.intrabc_ctx(geometry.row, geometry.col, geometry.n4w, geometry.n4h)?,
     };
     let use_intrabc = cdfs
         .read_block_symbol(TileCdfSelector::Intrabc { ctx: intrabc_ctx }, symbols)
@@ -581,7 +503,7 @@ pub(crate) fn read_intrabc_use_and_skip(
     }
     let skip_ctx = match neighbour_ctxs {
         Some((_, skip_ctx)) => skip_ctx,
-        None => state.skip_ctx(block.row, block.col, n4w, n4h)?,
+        None => state.skip_ctx(geometry.row, geometry.col, geometry.n4w, geometry.n4h)?,
     };
     let skip_flag = cdfs
         .read_block_symbol(TileCdfSelector::Skip { ctx: skip_ctx }, symbols)
@@ -604,12 +526,15 @@ pub(crate) fn read_pending_intrabc_info(
 ) -> Result<PendingIntrabcInfo> {
     let syntax = read_intrabc_info_syntax(cdfs, symbols, sequence, core, tile_offset)?;
     let mvd = if syntax.intrabc_mode == 0 {
-        Some(read_intrabc_mvd(
-            cdfs,
-            symbols,
-            syntax.mv_precision,
-            tile_offset,
-        )?)
+        Some(
+            read_newmv_block_mvd_with_config(
+                cdfs,
+                symbols,
+                tile_offset,
+                MvReadConfig::intrabc(syntax.mv_precision),
+            )
+            .map_err(|_| selectable_symbol_read_error(tile_offset, "5.20.7.20"))?,
+        )
     } else {
         None
     };
@@ -686,31 +611,27 @@ fn read_intrabc_info_syntax(
         .map_err(|error| symbol_read_error(&error, tile_offset, "5.20.5.4"))?;
     let mut ref_mv_idx = 0usize;
     for idx in 0..m {
-        let drl_mode = symbols
+        if symbols
             .read_literal(1)
-            .map_err(|_| selectable_symbol_read_error(tile_offset, "5.20.5.4"))?;
-        if drl_mode == 0 {
+            .map_err(|_| selectable_symbol_read_error(tile_offset, "5.20.5.4"))?
+            == 0
+        {
             ref_mv_idx = idx;
             break;
         }
         ref_mv_idx = idx.checked_add(1).ok_or_else(selectable_state_error)?;
     }
-
-    let mut mv_precision = if force_integer_mv {
-        MV_PRECISION_ONE_PEL
-    } else {
+    let quarter = !force_integer_mv
+        && (intrabc_mode != 0
+            || cdfs
+                .read_block_symbol(TileCdfSelector::IntrabcPrecision, symbols)
+                .map_err(|error| symbol_read_error(&error, tile_offset, "5.20.5.4"))?
+                != 0);
+    let mv_precision = if quarter {
         MV_PRECISION_QUARTER_PEL
+    } else {
+        MV_PRECISION_ONE_PEL
     };
-    if intrabc_mode == 0 && !force_integer_mv {
-        let precision = cdfs
-            .read_block_symbol(TileCdfSelector::IntrabcPrecision, symbols)
-            .map_err(|error| symbol_read_error(&error, tile_offset, "5.20.5.4"))?;
-        mv_precision = if precision != 0 {
-            MV_PRECISION_QUARTER_PEL
-        } else {
-            MV_PRECISION_ONE_PEL
-        };
-    }
     let ref_selection = IntrabcRefSelection::new(max_bvp_drl_bits_minus_1, ref_mv_idx)
         .ok_or_else(selectable_state_error)?;
     Ok(IntrabcInfoSyntax {
@@ -721,35 +642,17 @@ fn read_intrabc_info_syntax(
 }
 
 fn resolve_intrabc_force_integer_mv(core: &FrameHeaderCore) -> Result<bool> {
-    if let Some(force_integer_mv) = core.force_integer_mv {
-        return Ok(force_integer_mv);
+    if let Some(force) = core
+        .force_integer_mv
+        .or_else(|| core.inter.as_ref()?.force_integer_mv)
+    {
+        return Ok(force);
     }
-    let Some(inter) = core.inter.as_ref() else {
-        return Err(selectable_state_error());
-    };
-    if let Some(force_integer_mv) = inter.force_integer_mv {
-        return Ok(force_integer_mv);
-    }
-    match inter.mv_precision {
+    match core.inter.as_ref().and_then(|i| i.mv_precision) {
         Some(MvPrecision::OnePel) => Ok(true),
         Some(MvPrecision::HalfPel | MvPrecision::QuarterPel | MvPrecision::EighthPel) => Ok(false),
-        Some(_) | None => Err(selectable_state_error()),
+        _ => Err(selectable_state_error()),
     }
-}
-
-fn read_intrabc_mvd(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    mv_precision: u8,
-    tile_offset: ByteOffset,
-) -> Result<MotionVector> {
-    read_newmv_block_mvd_with_config(
-        cdfs,
-        symbols,
-        tile_offset,
-        MvReadConfig::intrabc(mv_precision),
-    )
-    .map_err(|_| selectable_symbol_read_error(tile_offset, "5.20.7.20"))
 }
 
 fn read_intrabc_morph_pred(
@@ -770,8 +673,7 @@ fn read_intrabc_morph_pred(
     {
         return Ok(false);
     }
-    let block = geometry.block;
-    let ctx = state.morph_pred_ctx(block.row, block.col, geometry.n4w, geometry.n4h)?;
+    let ctx = state.morph_pred_ctx(geometry.row, geometry.col, geometry.n4w, geometry.n4h)?;
     Ok(cdfs
         .read_block_symbol(TileCdfSelector::MorphPred { ctx }, symbols)
         .map_err(|error| symbol_read_error(&error, tile_offset, "5.20.5.4"))?
@@ -785,42 +687,95 @@ pub(crate) fn derive_intrabc_luma_prediction_geometry(
     info: IntrabcInfo,
     tile_offset: ByteOffset,
 ) -> Result<IntrabcPredictionGeometry> {
-    let domain = intrabc_luma_prediction_domain(core, geometry)?;
-    let tile = domain.tile_bounds;
-    let tile_edges = [
-        tile.y(),
-        tile.x(),
-        tile.y() + tile.height(),
-        tile.x() + tile.width(),
-    ];
+    let mi_px = |mi: usize| mi.checked_mul(MI_SIZE).ok_or_else(selectable_state_error);
+    let last_mi = |starts: &[u32]| {
+        starts
+            .last()
+            .copied()
+            .filter(|&v| v > 0)
+            .ok_or_else(selectable_state_error)
+            .and_then(|v| mi_px(v as usize))
+    };
+    let frame_size = core.frame_size.ok_or_else(selectable_state_error)?;
+    let tile_info = core.tile_info.as_ref().ok_or_else(selectable_state_error)?;
+    let storage = PlaneSize::new(
+        last_mi(&tile_info.mi_col_starts)?,
+        last_mi(&tile_info.mi_row_starts)?,
+    )
+    .map_err(|_| selectable_state_error())?;
+    let (c0, c1) = tile_interval_for_block(&tile_info.mi_col_starts, geometry.col, geometry.n4w)?;
+    let (r0, r1) = tile_interval_for_block(&tile_info.mi_row_starts, geometry.row, geometry.n4h)?;
+    let tile = PlaneRect::new(mi_px(c0)?, mi_px(r0)?, mi_px(c1 - c0)?, mi_px(r1 - r0)?)
+        .map_err(|_| selectable_state_error())?;
+    if !tile.is_within(storage) {
+        return Err(selectable_state_error());
+    }
     let (bx, by, bw, bh) = (
-        checked_mi_to_luma(geometry.block.col)?,
-        checked_mi_to_luma(geometry.block.row)?,
-        checked_mi_to_luma(geometry.n4w)?,
-        checked_mi_to_luma(geometry.n4h)?,
+        mi_px(geometry.col)?,
+        mi_px(geometry.row)?,
+        mi_px(geometry.n4w)?,
+        mi_px(geometry.n4h)?,
+    );
+    let (tile_right, tile_bottom) = (
+        tile.x()
+            .checked_add(tile.width())
+            .ok_or_else(selectable_state_error)?,
+        tile.y()
+            .checked_add(tile.height())
+            .ok_or_else(selectable_state_error)?,
     );
     if !super::intrabc_mv_valid::source_within_tile(
-        (geometry.block.row, geometry.block.col),
+        (geometry.row, geometry.col),
         (bw, bh),
         chroma_mi,
-        tile_edges,
+        [tile.y(), tile.x(), tile_bottom, tile_right],
         [info.block_mv.row, info.block_mv.col],
     ) {
         return Err(intrabc_invalid_block_vector_error(tile_offset));
     }
-    let target = intrabc_clamped_target(bx, by, bw, bh, &domain)?;
+    let visible_right = bx
+        .checked_add(bw)
+        .ok_or_else(selectable_state_error)?
+        .min(storage.width())
+        .min(tile_right);
+    let visible_bottom = by
+        .checked_add(bh)
+        .ok_or_else(selectable_state_error)?
+        .min(storage.height())
+        .min(tile_bottom);
+    if bx < tile.x() || by < tile.y() || bx >= visible_right || by >= visible_bottom {
+        return Err(selectable_state_error());
+    }
+    let target = PlaneRect::new(bx, by, visible_right - bx, visible_bottom - by)
+        .map_err(|_| selectable_state_error())?;
     let fractional = info.block_mv.row & 7 != 0 || info.block_mv.col & 7 != 0;
     let source = if fractional {
         target
     } else {
-        intrabc_luma_source_envelope(target, info.block_mv, tile_offset)?
+        let invalid = || intrabc_invalid_block_vector_error(tile_offset);
+        let shift_coord = |base: usize, mv: i32| {
+            i32::try_from(base)
+                .ok()
+                .and_then(|v| v.checked_add(mv >> 3))
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(invalid)
+        };
+        PlaneRect::new(
+            shift_coord(target.x(), info.block_mv.col)?,
+            shift_coord(target.y(), info.block_mv.row)?,
+            target.width(),
+            target.height(),
+        )
+        .map_err(|_| invalid())?
     };
-    let frame_size = core.frame_size.ok_or_else(selectable_state_error)?;
-    let fw = i32::try_from(frame_size.width).map_err(|_| selectable_state_error())?;
-    let fh = i32::try_from(frame_size.height).map_err(|_| selectable_state_error())?;
+    let to_i32 = |v: usize| i32::try_from(v).map_err(|_| selectable_state_error());
+    let (fw, fh) = (
+        to_i32(frame_size.width as usize)?,
+        to_i32(frame_size.height as usize)?,
+    );
     let scaling = derive_plane_scaling(
-        i32::try_from(bx).map_err(|_| selectable_state_error())?,
-        i32::try_from(by).map_err(|_| selectable_state_error())?,
+        to_i32(bx)?,
+        to_i32(by)?,
         info.block_mv.row,
         info.block_mv.col,
         0,
@@ -830,91 +785,12 @@ pub(crate) fn derive_intrabc_luma_prediction_geometry(
         fw,
         fh,
     )
-    .with_reference_storage(domain.storage, 0, 0);
+    .with_reference_storage(storage, 0, 0);
     Ok(IntrabcPredictionGeometry {
         scaling,
         fractional,
         source,
         target,
-    })
-}
-
-fn intrabc_clamped_target(
-    target_x: usize,
-    target_y: usize,
-    width: usize,
-    height: usize,
-    domain: &IntrabcLumaPredictionDomain,
-) -> Result<PlaneRect> {
-    let (tx, ty) = (domain.tile_bounds.x(), domain.tile_bounds.y());
-    let tile_right = tx
-        .checked_add(domain.tile_bounds.width())
-        .ok_or_else(selectable_state_error)?;
-    let tile_bottom = ty
-        .checked_add(domain.tile_bounds.height())
-        .ok_or_else(selectable_state_error)?;
-    let visible_right = target_x
-        .checked_add(width)
-        .ok_or_else(selectable_state_error)?
-        .min(domain.storage.width())
-        .min(tile_right);
-    let visible_bottom = target_y
-        .checked_add(height)
-        .ok_or_else(selectable_state_error)?
-        .min(domain.storage.height())
-        .min(tile_bottom);
-    if target_x < tx || target_y < ty || target_x >= visible_right || target_y >= visible_bottom {
-        return Err(selectable_state_error());
-    }
-    PlaneRect::new(
-        target_x,
-        target_y,
-        visible_right - target_x,
-        visible_bottom - target_y,
-    )
-    .map_err(|_| selectable_state_error())
-}
-
-fn intrabc_luma_prediction_domain(
-    core: &FrameHeaderCore,
-    geometry: IntrabcBlockGeometry,
-) -> Result<IntrabcLumaPredictionDomain> {
-    core.frame_size.ok_or_else(selectable_state_error)?;
-    let tile_info = core.tile_info.as_ref().ok_or_else(selectable_state_error)?;
-    let mi_cols = tile_info
-        .mi_col_starts
-        .last()
-        .copied()
-        .filter(|&v| v > 0)
-        .ok_or_else(selectable_state_error)?;
-    let mi_rows = tile_info
-        .mi_row_starts
-        .last()
-        .copied()
-        .filter(|&v| v > 0)
-        .ok_or_else(selectable_state_error)?;
-    let storage = PlaneSize::new(
-        checked_mi_to_luma(mi_cols as usize)?,
-        checked_mi_to_luma(mi_rows as usize)?,
-    )
-    .map_err(|_| selectable_state_error())?;
-    let (c0, c1) =
-        tile_interval_for_block(&tile_info.mi_col_starts, geometry.block.col, geometry.n4w)?;
-    let (r0, r1) =
-        tile_interval_for_block(&tile_info.mi_row_starts, geometry.block.row, geometry.n4h)?;
-    let tile_bounds = PlaneRect::new(
-        checked_mi_to_luma(c0)?,
-        checked_mi_to_luma(r0)?,
-        checked_mi_to_luma(c1 - c0)?,
-        checked_mi_to_luma(r1 - r0)?,
-    )
-    .map_err(|_| selectable_state_error())?;
-    if !tile_bounds.is_within(storage) {
-        return Err(selectable_state_error());
-    }
-    Ok(IntrabcLumaPredictionDomain {
-        storage,
-        tile_bounds,
     })
 }
 
@@ -926,69 +802,34 @@ pub(super) fn tile_interval_for_block(
     block_start
         .checked_add(block_len)
         .ok_or_else(selectable_state_error)?;
-    for w in starts.windows(2) {
-        let (start, end) = (w[0] as usize, w[1] as usize);
-        if block_start >= start && block_start < end {
-            return Ok((start, end));
-        }
-    }
-    Err(selectable_state_error())
+    starts
+        .windows(2)
+        .find_map(|w| {
+            let (s, e) = (w[0] as usize, w[1] as usize);
+            (block_start >= s && block_start < e).then_some((s, e))
+        })
+        .ok_or_else(selectable_state_error)
 }
 
-fn checked_mi_to_luma(mi: usize) -> Result<usize> {
-    mi.checked_mul(MI_SIZE).ok_or_else(selectable_state_error)
-}
-
-fn intrabc_luma_source_envelope(
-    target: PlaneRect,
-    block_mv: MotionVector,
-    tile_offset: ByteOffset,
-) -> Result<PlaneRect> {
-    let invalid = || intrabc_invalid_block_vector_error(tile_offset);
-    let sx = i32::try_from(target.x())
-        .ok()
-        .and_then(|v| v.checked_add(block_mv.col >> 3))
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or_else(invalid)?;
-    let sy = i32::try_from(target.y())
-        .ok()
-        .and_then(|v| v.checked_add(block_mv.row >> 3))
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or_else(invalid)?;
-    let sw = target
-        .width()
-        .checked_add(usize::from(block_mv.col & 7 != 0))
-        .ok_or_else(invalid)?;
-    let sh = target
-        .height()
-        .checked_add(usize::from(block_mv.row & 7 != 0))
-        .ok_or_else(invalid)?;
-    PlaneRect::new(sx, sy, sw, sh).map_err(|_| invalid())
-}
-
-/// Whether the block at `frontier` codes `use_intrabc` (§ 5.20.5.3).
 pub fn intrabc_use_coded(
     core: &FrameHeaderCore,
     frontier: &DecodeBlockFrontier,
     n4w: usize,
     n4h: usize,
 ) -> bool {
-    intrabc_use_is_coded(core, IntrabcBlockContext::from_frontier(frontier), n4w, n4h)
+    intrabc_use_is_coded(
+        core,
+        IntrabcBlockGeometry::from_frontier(frontier, n4w, n4h),
+    )
 }
 
-fn intrabc_use_is_coded(
-    core: &FrameHeaderCore,
-    block: IntrabcBlockContext,
-    n4w: usize,
-    n4h: usize,
-) -> bool {
-    let region_allows_intrabc = core.frame_is_intra != Some(false) || block.mixed_region;
+fn intrabc_use_is_coded(core: &FrameHeaderCore, g: IntrabcBlockGeometry) -> bool {
     frame_allows_intrabc(core)
-        && region_allows_intrabc
-        && !block.is_chroma_part
-        && n4w <= 64 / MI_SIZE
-        && n4h <= 64 / MI_SIZE
-        && block.b_size != BLOCK_64X64
+        && (core.frame_is_intra != Some(false) || g.mixed_region)
+        && !g.is_chroma_part
+        && g.n4w <= 64 / MI_SIZE
+        && g.n4h <= 64 / MI_SIZE
+        && g.b_size != BLOCK_64X64
 }
 
 pub fn frame_allows_intrabc(core: &FrameHeaderCore) -> bool {
