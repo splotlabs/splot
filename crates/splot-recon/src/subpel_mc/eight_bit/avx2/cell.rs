@@ -125,21 +125,21 @@ fn row_offsets(t: Avx2, top: i32, [first, last]: [i32; 2], stride: u32) -> [u32;
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn groups<const W: usize, const G: usize, const PUT: bool>(
+fn groups<const W: usize, const G: usize, const PUT: bool, const N: usize>(
     t: Avx2,
-    source: &[u8],
+    source: [&[u8]; N],
     reads: &Reads,
     horizontal: Option<&Taps>,
     vertical: Option<&Taps>,
-) -> [__m256i; G] {
+) -> [[__m256i; G]; N] {
     let taps = (horizontal.unwrap_or(&SKIPPED), vertical.unwrap_or(&SKIPPED));
     let key = 5 * taps.0.count + taps.1.count;
     macro_rules! cell {
         ($h:literal, $v:literal) => {
             if !PUT && reads.rows.is_some() {
-                predict::<W, G, $h, $v, PUT, true>(t, source, reads, taps)
+                predict::<W, G, $h, $v, PUT, true, N>(t, source, reads, taps)
             } else {
-                predict::<W, G, $h, $v, PUT, false>(t, source, reads, taps)
+                predict::<W, G, $h, $v, PUT, false, N>(t, source, reads, taps)
             }
         };
     }
@@ -194,16 +194,16 @@ fn compound_blocks<const W: usize, const G: usize>(
     output: &mut [u8],
     stride: u32,
 ) -> Option<()> {
-    let first = groups::<W, G, false>(
+    let [first] = groups::<W, G, false, 1>(
         t,
-        blocks[0].source,
+        [blocks[0].source],
         &Reads::of(blocks[0], W)?,
         blocks[0].horizontal,
         blocks[0].vertical,
     );
-    let second = groups::<W, G, false>(
+    let [second] = groups::<W, G, false, 1>(
         t,
-        blocks[1].source,
+        [blocks[1].source],
         &Reads::of(blocks[1], W)?,
         blocks[1].horizontal,
         blocks[1].vertical,
@@ -248,11 +248,11 @@ fearless_simd::kernel!(
         };
         let (source, h, v) = (block.source, block.horizontal, block.vertical);
         if size == 4 {
-            let [values] = groups::<4, 1, true>(t, source, &reads, h, v);
+            let [[values]] = groups::<4, 1, true, 1>(t, [source], &reads, h, v);
             store_rows::<4, usize>(t, output, 0, stride, values);
             return true;
         }
-        let groups = groups::<8, 4, true>(t, source, &reads, h, v);
+        let [groups] = groups::<8, 4, true, 1>(t, [source], &reads, h, v);
         for (group, values) in groups.into_iter().enumerate() {
             store_rows::<8, usize>(t, output, 2 * group * stride, stride, values);
         }
@@ -269,13 +269,14 @@ fn window_groups<const W: usize, const G: usize>(
     bounds: [i32; 4],
 ) -> Option<[__m256i; G]> {
     let reads = reads::<W>(t, window, view.geometry(), bounds)?;
-    Some(groups::<W, G, false>(
+    let [group] = groups::<W, G, false, 1>(
         t,
-        view.samples(),
+        [view.samples()],
         &reads,
         window.horizontal,
         window.vertical,
-    ))
+    );
+    Some(group)
 }
 
 fearless_simd::kernel!(
@@ -331,30 +332,30 @@ fearless_simd::kernel!(
         cells: &[Cell],
         clip: (i32, u16),
     ) -> Written {
-        if shape.1 == 4 {
-            run_program::<4, 1>(t, planes, shape.0, cells, clip.0)
-        } else if shape.1 == 8 {
-            run_program::<8, 4>(t, planes, shape.0, cells, clip.0)
-        } else {
-            [[0; 4]; 2]
+        let (filter, size) = shape;
+        if let (4, [Some(u), Some(v)]) = (size, &mut *planes) {
+            return run_program::<4, 1, 2>(t, [u, v], filter, cells, clip.0);
         }
+        planes.each_mut().map(|plane| match (size, plane) {
+            (4, Some(p)) => run_program::<4, 1, 1>(t, [p], filter, cells, clip.0)[0],
+            (8, Some(p)) => run_program::<8, 4, 1>(t, [p], filter, cells, clip.0)[0],
+            _ => [0; 4],
+        })
     }
 );
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn run_program<const W: usize, const G: usize>(
+fn run_program<const W: usize, const G: usize, const N: usize>(
     t: Avx2,
-    planes: &mut [Option<Plane<'_, '_, u8>>; 2],
+    mut planes: [&mut Plane<'_, '_, u8>; N],
     filter: usize,
     cells: &[Cell],
     forward: i32,
-) -> Written {
-    let mut written = [[0u64; 4]; 2];
-    let Some((views, ..)) = &planes[0] else {
-        return written;
-    };
-    let geometry = [views[0].geometry(), views[1].geometry()];
+) -> [[u64; 4]; N] {
+    let mut written = [[0u64; 4]; N];
+    let geometry = planes[0].0.each_ref().map(PlaneSlice::geometry);
+    let sources = [0, 1].map(|r| planes.each_ref().map(|p| p.0[r].samples()));
     for (index, &([row, col], placements)) in cells.iter().enumerate() {
         let windows = placements.map(|(start, _)| Window::of_filters([filter; 2], W, W, start));
         let (Some(first), Some(second)) = (
@@ -363,10 +364,22 @@ fn run_program<const W: usize, const G: usize>(
         ) else {
             continue;
         };
-        for (plane, written) in planes.iter_mut().zip(&mut written) {
-            let Some((views, output, stride)) = plane else {
-                continue;
-            };
+        let predict = |r: usize, reads: &Reads| {
+            groups::<W, G, false, N>(
+                t,
+                sources[r],
+                reads,
+                windows[r].horizontal,
+                windows[r].vertical,
+            )
+        };
+        let (a, b) = (predict(0, &first), predict(1, &second));
+        for ((plane, written), (a, b)) in planes
+            .iter_mut()
+            .zip(&mut written)
+            .zip(a.into_iter().zip(b))
+        {
+            let (_, output, stride) = &mut **plane;
             let at = row as usize * *stride + col as usize;
             let (Some(out_stride), Some(output)) = (
                 output_stride(*stride),
@@ -376,22 +389,6 @@ fn run_program<const W: usize, const G: usize>(
             ) else {
                 continue;
             };
-            let (a, b) = (
-                groups::<W, G, false>(
-                    t,
-                    views[0].samples(),
-                    &first,
-                    windows[0].horizontal,
-                    windows[0].vertical,
-                ),
-                groups::<W, G, false>(
-                    t,
-                    views[1].samples(),
-                    &second,
-                    windows[1].horizontal,
-                    windows[1].vertical,
-                ),
-            );
             store_average!(t, W, [a, b], forward, output, out_stride);
             written[index / 64 % 4] |= 1 << (index % 64);
         }
@@ -448,19 +445,17 @@ fn predict<
     const V: usize,
     const PUT: bool,
     const C: bool,
+    const N: usize,
 >(
     t: Avx2,
-    source: &[u8],
+    sources: [&[u8]; N],
     reads: &Reads,
     (horizontal, vertical): (&Taps, &Taps),
-) -> [__m256i; G] {
+) -> [[__m256i; G]; N] {
     let per = 16 / W;
     let rows = if V > 0 { W + 2 * V - 1 } else { W };
     let zero = _mm256_setzero_si256();
     let (start, high) = (reads.start, reads.high);
-    let Some(rows_of) = rows_of::<C>(source, reads, rows) else {
-        return [zero; G];
-    };
     let gather = {
         let lanes = if W == 4 {
             _mm_set_epi64x(0x0706_0504_0302_0100, 0x0706_0504_0302_0100)
@@ -482,94 +477,99 @@ fn predict<
     };
     let filter = (H > 0).then(|| Horizontal::new::<W, H>(t, horizontal));
     let narrow: __m256i = u8x32::load_array(t, NARROW_ROWS).into();
-    let mut lines = [zero; 8];
-    for (group, line) in lines.iter_mut().enumerate().take(rows.div_ceil(per)) {
-        let row = group * per;
-        let bytes = if W == 4 {
-            let load = |row: usize| {
-                rows_of[row]
-                    .first_chunk::<8>()
-                    .map_or(0, |b| i64::from_le_bytes(*b))
-            };
-            _mm256_set_epi64x(load(row + 3), load(row + 2), load(row + 1), load(row))
-        } else {
-            _mm256_set_m128i(load16(t, rows_of[row + 1]), load16(t, rows_of[row]))
+    sources.map(|source| {
+        let Some(rows_of) = rows_of::<C>(source, reads, rows) else {
+            return [zero; G];
         };
-        let bytes = if C {
-            _mm256_shuffle_epi8(bytes, gather)
-        } else {
-            bytes
-        };
-        *line = match &filter {
-            Some(filter) if PUT && V == 0 => _mm256_srai_epi16::<6>(_mm256_add_epi16(
-                filter.sums::<H>(bytes),
-                _mm256_set1_epi16(34),
-            )),
-            Some(filter) => {
-                _mm256_mulhrs_epi16(filter.sums::<H>(bytes), _mm256_set1_epi16(1 << 13))
-            }
-            None if W == 4 => _mm256_shuffle_epi8(bytes, narrow),
-            None => _mm256_unpacklo_epi8(bytes, zero),
-        };
-    }
-    let mut out = [zero; G];
-    if V == 0 {
-        for (out, &line) in out.iter_mut().zip(&lines) {
-            *out = if H > 0 || PUT {
-                line
+        let mut lines = [zero; 8];
+        for (group, line) in lines.iter_mut().enumerate().take(rows.div_ceil(per)) {
+            let row = group * per;
+            let bytes = if W == 4 {
+                let load = |row: usize| {
+                    rows_of[row]
+                        .first_chunk::<8>()
+                        .map_or(0, |b| i64::from_le_bytes(*b))
+                };
+                _mm256_set_epi64x(load(row + 3), load(row + 2), load(row + 1), load(row))
             } else {
-                _mm256_slli_epi16::<4>(line)
+                _mm256_set_m128i(load16(t, rows_of[row + 1]), load16(t, rows_of[row]))
+            };
+            let bytes = if C {
+                _mm256_shuffle_epi8(bytes, gather)
+            } else {
+                bytes
+            };
+            *line = match &filter {
+                Some(filter) if PUT && V == 0 => _mm256_srai_epi16::<6>(_mm256_add_epi16(
+                    filter.sums::<H>(bytes),
+                    _mm256_set1_epi16(34),
+                )),
+                Some(filter) => {
+                    _mm256_mulhrs_epi16(filter.sums::<H>(bytes), _mm256_set1_epi16(1 << 13))
+                }
+                None if W == 4 => _mm256_shuffle_epi8(bytes, narrow),
+                None => _mm256_unpacklo_epi8(bytes, zero),
             };
         }
-        return out;
-    }
-    let line = |row: usize| -> __m256i {
-        let (index, offset) = (row / per, row % per);
-        let first = lines[index.min(7)];
-        if offset == 0 {
-            return first;
-        }
-        let second = lines[(index + 1).min(7)];
-        let middle = _mm256_permute2x128_si256::<0x21>(first, second);
-        match (W, offset) {
-            (8, _) | (_, 2) => middle,
-            (_, 1) => _mm256_alignr_epi8::<8>(middle, first),
-            _ => _mm256_alignr_epi8::<8>(second, middle),
-        }
-    };
-    let weights: [__m256i; 4] =
-        core::array::from_fn(|pair| _mm256_set1_epi32(vertical.words[pair.min(V.max(1) - 1)]));
-    let bias = _mm256_set1_epi32(match (H > 0, PUT) {
-        (true, true) => 1 << 9,
-        (true, false) | (false, true) => 1 << 5,
-        (false, false) => 1 << 1,
-    });
-    let mut sums = [[bias; 2]; G];
-    for row in 0..G + V - 1 {
-        let (a, b) = (line(2 * row), line(2 * row + 1));
-        let (low, high) = (_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b));
-        for (group, sums) in sums.iter_mut().enumerate() {
-            if let Some(&weights) = row
-                .checked_sub(group)
-                .and_then(|pair| weights[..V].get(pair))
-            {
-                sums[0] = _mm256_add_epi32(sums[0], _mm256_madd_epi16(low, weights));
-                sums[1] = _mm256_add_epi32(sums[1], _mm256_madd_epi16(high, weights));
+        let mut out = [zero; G];
+        if V == 0 {
+            for (out, &line) in out.iter_mut().zip(&lines) {
+                *out = if H > 0 || PUT {
+                    line
+                } else {
+                    _mm256_slli_epi16::<4>(line)
+                };
             }
+            return out;
         }
-    }
-    for (out, [low, high]) in out.iter_mut().zip(sums) {
-        *out = match (H > 0, PUT) {
-            (true, true) => {
-                _mm256_packs_epi32(_mm256_srai_epi32::<10>(low), _mm256_srai_epi32::<10>(high))
+        let line = |row: usize| -> __m256i {
+            let (index, offset) = (row / per, row % per);
+            let first = lines[index.min(7)];
+            if offset == 0 {
+                return first;
             }
-            (true, false) | (false, true) => {
-                _mm256_packs_epi32(_mm256_srai_epi32::<6>(low), _mm256_srai_epi32::<6>(high))
-            }
-            (false, false) => {
-                _mm256_packs_epi32(_mm256_srai_epi32::<2>(low), _mm256_srai_epi32::<2>(high))
+            let second = lines[(index + 1).min(7)];
+            let middle = _mm256_permute2x128_si256::<0x21>(first, second);
+            match (W, offset) {
+                (8, _) | (_, 2) => middle,
+                (_, 1) => _mm256_alignr_epi8::<8>(middle, first),
+                _ => _mm256_alignr_epi8::<8>(second, middle),
             }
         };
-    }
-    out
+        let weights: [__m256i; 4] =
+            core::array::from_fn(|pair| _mm256_set1_epi32(vertical.words[pair.min(V.max(1) - 1)]));
+        let bias = _mm256_set1_epi32(match (H > 0, PUT) {
+            (true, true) => 1 << 9,
+            (true, false) | (false, true) => 1 << 5,
+            (false, false) => 1 << 1,
+        });
+        let mut sums = [[bias; 2]; G];
+        for row in 0..G + V - 1 {
+            let (a, b) = (line(2 * row), line(2 * row + 1));
+            let (low, high) = (_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b));
+            for (group, sums) in sums.iter_mut().enumerate() {
+                if let Some(&weights) = row
+                    .checked_sub(group)
+                    .and_then(|pair| weights[..V].get(pair))
+                {
+                    sums[0] = _mm256_add_epi32(sums[0], _mm256_madd_epi16(low, weights));
+                    sums[1] = _mm256_add_epi32(sums[1], _mm256_madd_epi16(high, weights));
+                }
+            }
+        }
+        for (out, [low, high]) in out.iter_mut().zip(sums) {
+            *out = match (H > 0, PUT) {
+                (true, true) => {
+                    _mm256_packs_epi32(_mm256_srai_epi32::<10>(low), _mm256_srai_epi32::<10>(high))
+                }
+                (true, false) | (false, true) => {
+                    _mm256_packs_epi32(_mm256_srai_epi32::<6>(low), _mm256_srai_epi32::<6>(high))
+                }
+                (false, false) => {
+                    _mm256_packs_epi32(_mm256_srai_epi32::<2>(low), _mm256_srai_epi32::<2>(high))
+                }
+            };
+        }
+        out
+    })
 }
