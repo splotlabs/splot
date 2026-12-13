@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use super::super::find_mv_stack::{TemporalMotionBlock, TemporalMotionField};
 use super::super::{MotionFieldHandle, MotionVector, ReferenceMetadata};
-use parking_lot::Mutex;
 
 #[inline]
 pub(super) fn temporal_ref_order_hint(
@@ -56,186 +53,61 @@ pub fn temporal_motion_block(
     )
 }
 
-#[derive(Debug)]
-pub(super) struct MotionFieldUnits {
-    field: Mutex<Option<TemporalMotionField>>,
-    owed: AtomicUsize,
-    units: usize,
-    bands: Vec<MotionBandUnits>,
-    units_per_row: usize,
-    handle: Option<MotionFieldHandle>,
-}
-
-#[derive(Debug)]
-struct MotionBandUnits {
-    owed: AtomicUsize,
-}
-
-impl MotionFieldUnits {
-    pub(super) fn new(field: TemporalMotionField) -> Self {
-        Self {
-            field: Mutex::new(Some(field)),
-            owed: AtomicUsize::new(0),
-            units: 0,
-            bands: Vec::new(),
-            units_per_row: 0,
-            handle: None,
-        }
-    }
-
-    pub(super) fn publishing(
+impl MotionFieldHandle {
+    pub(super) fn begin_units(
+        &self,
         field: TemporalMotionField,
         units: usize,
         units_per_row: usize,
-        handle: MotionFieldHandle,
-    ) -> crate::Result<Self> {
-        let mut this = Self::new(TemporalMotionField::empty());
-        this.reset_publishing(field, units, units_per_row, handle)?;
-        Ok(this)
-    }
-
-    pub(super) fn retire(&mut self) {
-        self.handle.take();
-        self.field.get_mut().take();
-    }
-
-    pub(super) fn reset(&mut self, field: TemporalMotionField) {
-        self.retire();
-        *self.field.get_mut() = Some(field);
-        self.bands.clear();
-        *self.owed.get_mut() = 0;
-        self.units = 0;
-        self.units_per_row = 0;
-    }
-
-    pub(super) fn take_field(&self) -> Option<TemporalMotionField> {
-        self.locked().take()
-    }
-
-    pub(super) fn reset_publishing(
-        &mut self,
-        field: TemporalMotionField,
-        units: usize,
-        units_per_row: usize,
-        handle: MotionFieldHandle,
     ) -> crate::Result<()> {
-        if field.layout() != handle.layout() {
+        if field.layout() != self.layout() {
             return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
         }
         let metadata = field.metadata();
         drop(field);
-        handle.begin_bands(&metadata)?;
-        self.bands
-            .resize_with(handle.layout().band_count(), || MotionBandUnits {
-                owed: AtomicUsize::new(0),
-            });
-        for (index, band) in self.bands.iter_mut().enumerate() {
-            let start = index.saturating_mul(units_per_row).min(units);
-            let end = start.saturating_add(units_per_row).min(units);
-            *band.owed.get_mut() = end.saturating_sub(start);
+        self.begin_bands(&metadata)?;
+        let active = if units_per_row == 0 {
+            0
+        } else {
+            units.div_ceil(units_per_row)
+        };
+        for index in active..self.layout().band_count() {
+            self.publish_builder_band(index);
         }
-        self.field.get_mut().take();
-        *self.owed.get_mut() = units;
-        self.units = units;
-        self.units_per_row = units_per_row;
-        self.handle = Some(handle);
-        self.publish_empty_bands();
+        if units == 0 {
+            self.publish_whole_from_bands();
+        }
         Ok(())
     }
 
-    pub(super) fn fold(&self, records: &[TemporalMotionBlock]) {
-        if records.is_empty() {
-            return;
-        }
-        if let Some(field) = self.locked().as_mut() {
-            field.record_blocks(records);
-        }
-    }
-
-    pub(super) fn fold_unit(
+    /// The commit cursor visits each superblock once in raster order.
+    pub(super) fn commit_unit(
         &self,
         ordinal: usize,
+        units: usize,
+        units_per_row: usize,
         records: &[TemporalMotionBlock],
     ) -> crate::Result<()> {
-        if self.bands.is_empty() {
-            self.fold(records);
+        if ordinal >= units || units_per_row == 0 {
+            self.fail();
             return Ok(());
         }
-        if records.is_empty() || self.units_per_row == 0 {
+        let band = ordinal / units_per_row;
+        if !records.is_empty() {
+            self.fold_band(band, records)?;
+        }
+        if band >= self.layout().band_count() {
+            self.fail();
             return Ok(());
         }
-        if let Some(handle) = self.handle.as_ref() {
-            handle.fold_band(ordinal / self.units_per_row, records)?;
+        let end = ordinal + 1;
+        if end == units || end.is_multiple_of(units_per_row) {
+            self.publish_builder_band(band);
+        }
+        if end == units {
+            self.publish_whole_from_bands();
         }
         Ok(())
-    }
-
-    pub(super) fn unit_landed(&self) {
-        let Some(handle) = self.handle.as_ref() else {
-            return;
-        };
-        if self.owed.fetch_sub(1, Ordering::AcqRel) != 1 {
-            return;
-        }
-        if let Some(field) = self.locked().take() {
-            handle.publish(field);
-        }
-    }
-
-    pub(super) fn unit_landed_for(&self, ordinal: usize) {
-        if self.bands.is_empty() {
-            self.unit_landed();
-            return;
-        }
-        if ordinal >= self.units {
-            if let Some(handle) = self.handle.as_ref() {
-                handle.fail();
-            }
-            return;
-        }
-        let Some(handle) = self.handle.as_ref() else {
-            return;
-        };
-        if self.units_per_row == 0 {
-            handle.fail();
-            return;
-        }
-        let band_index = ordinal / self.units_per_row;
-        let Some(band) = self.bands.get(band_index) else {
-            handle.fail();
-            return;
-        };
-        if band.owed.fetch_sub(1, Ordering::AcqRel) == 1 {
-            handle.publish_builder_band(band_index);
-        }
-        if self.owed.fetch_sub(1, Ordering::AcqRel) != 1 {
-            return;
-        }
-        handle.publish_whole_from_bands();
-    }
-
-    pub(super) fn into_field(self) -> TemporalMotionField {
-        self.field
-            .into_inner()
-            .unwrap_or_else(TemporalMotionField::empty)
-    }
-
-    fn locked(&self) -> parking_lot::MutexGuard<'_, Option<TemporalMotionField>> {
-        self.field.lock()
-    }
-
-    fn publish_empty_bands(&self) {
-        let Some(handle) = self.handle.as_ref() else {
-            return;
-        };
-        for (index, band) in self.bands.iter().enumerate() {
-            if band.owed.load(Ordering::Acquire) == 0 {
-                handle.publish_builder_band(index);
-            }
-        }
-        if self.owed.load(Ordering::Acquire) == 0 {
-            handle.publish_whole_from_bands();
-        }
     }
 }
 
@@ -260,24 +132,23 @@ mod tests {
     }
 
     #[test]
-    fn retired_motion_units_reuse_counters_and_release_publication() {
-        let mut field = TemporalMotionField::new(8, 8).expect("field");
-        field.set_reference_metadata(true, (32, 32), &[Some(0)]);
+    fn ordered_units_publish_complete_bands_and_reuse_their_storage() {
+        let field = TemporalMotionField::new(40, 8).expect("field");
         let layout = field.layout();
         let mut handle = MotionFieldHandle::pending_with_layout(layout);
-        let mut units = MotionFieldUnits::publishing(field, 1, 1, handle.clone()).expect("units");
-        let counters = units.bands.as_ptr();
         for _ in 0..1200 {
-            units.unit_landed_for(0);
-            assert!(handle.field().is_some());
-            units.retire();
+            let field = TemporalMotionField::metadata_only(layout, true, (32, 160), &[Some(0)]);
+            handle.begin_units(field, 5, 2).unwrap();
+            for index in 0..5 {
+                handle.commit_unit(index, 5, 2, &[]).unwrap();
+                assert_eq!(
+                    handle.band(index / 2).is_some(),
+                    index % 2 == 1 || index == 4
+                );
+                assert_eq!(handle.field().is_some(), index == 4);
+            }
             assert!(handle.try_retire());
             handle.reset_layout(layout).expect("reset layout");
-            let field = TemporalMotionField::metadata_only(layout, true, (32, 32), &[Some(0)]);
-            units
-                .reset_publishing(field, 1, 1, handle.clone())
-                .expect("reset units");
-            assert_eq!(units.bands.as_ptr(), counters);
             assert!(handle.field().is_none());
         }
     }
@@ -331,10 +202,8 @@ mod tests {
         let mut field = TemporalMotionField::new(2, 2).expect("motion field");
         field.set_reference_metadata(true, (8, 8), &[Some(1)]);
         let handle = MotionFieldHandle::pending_with_layout(field.layout());
-        let units =
-            MotionFieldUnits::publishing(field, 1, 1, handle.clone()).expect("motion units");
-
-        units.unit_landed_for(1);
+        handle.begin_units(field, 1, 1).expect("motion units");
+        handle.commit_unit(1, 1, 1, &[]).unwrap();
 
         assert!(handle.field().is_none());
         assert!(handle.band_publication(0).is_some_and(Option::is_none));

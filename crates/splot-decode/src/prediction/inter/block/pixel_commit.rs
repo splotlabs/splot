@@ -7,7 +7,6 @@ use splot_core::simd::SimdBackend;
 use splot_recon::{CurrentFrameSurface, CurrentFrameWorkspace, ReconSample};
 
 use super::deferred_recon;
-use super::temporal::MotionFieldUnits;
 use super::tile::{EntryState, LeafSlot, ReconRow};
 use crate::Result;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
@@ -21,12 +20,10 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
     scratch: &mut deferred_recon::InterReconScratch<T>,
     mut workspace: Option<&mut CurrentFrameWorkspace<T>>,
     block_decoded: &mut TileBlockDecodedState,
-    motion: &MotionFieldUnits,
     shared: &deferred_recon::ReconShared<'_, T>,
 ) -> Result<()> {
     let mut has_intra = false;
     let result = (|| {
-        let ordinal = row.ordinal;
         *expected_ordinal = expected_ordinal.saturating_add(1);
         let row_has_entries = !row.superblocks.is_empty();
         let motion_owed = !row.precomputed;
@@ -122,8 +119,6 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
         if let Some((_, error)) = precompute_error {
             return Err(error);
         }
-        motion.fold_unit(ordinal, temporal)?;
-        motion.unit_landed_for(ordinal);
         *decoded_any |= row_has_entries;
         residual_planes.clear();
         superblocks.clear();
@@ -131,7 +126,6 @@ pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
         slots.clear();
         residual_blocks.clear();
         residual_coeffs.clear();
-        temporal.clear();
         Ok(())
     })();
     if !INTRA_INSTALLED
