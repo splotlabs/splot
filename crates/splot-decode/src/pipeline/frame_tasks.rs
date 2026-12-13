@@ -586,6 +586,15 @@ impl<T: SplitSample> SplitFrame<T> {
         })
     }
 
+    fn wake_ready_batch(&self, batch: usize) {
+        if batch < self.resolved_batches.load(Ordering::Acquire)
+            && !self.precompute.is_done(batch)
+            && self.recon.get().is_some_and(|r| r.batch_ready(batch))
+        {
+            self.wake.notify_many(1);
+        }
+    }
+
     fn resolve(&self, band: usize) -> Result<(usize, bool)> {
         let recon = self.recon_state()?;
         let (batches, awaiting) = recon.resolve(band)?;
@@ -770,6 +779,16 @@ impl<T: SplitSample> SplitFrame<T> {
 
     fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, worker: usize) {
         loop {
+            // The next batch can reconstruct in place under the exclusive commit claim.
+            if claim.stage == PRECOMPUTE
+                && self.stages[COMMIT]
+                    .claim(|batch| batch == claim.row)
+                    .is_some()
+            {
+                self.precompute.finish(claim.row);
+                claim.stage = COMMIT;
+                self.wake_ready_batch(claim.row + 1);
+            }
             let mut unlocked = 0usize;
             let outcome = match claim.stage {
                 PARSE => self.parse().map(|()| true),
@@ -839,11 +858,7 @@ impl<T: SplitSample> SplitFrame<T> {
                 unlocked = usize::from(self.resolve_ready(self.stages[RESOLVE].next()))
                     + usize::from(proj_ready);
             } else if claim.stage == PRECOMPUTE {
-                let next_batch = claim.row + 1;
-                let sibling_ready = next_batch < self.resolved_batches.load(Ordering::Acquire)
-                    && !self.precompute.is_done(next_batch)
-                    && self.recon.get().is_some_and(|r| r.batch_ready(next_batch));
-                unlocked = usize::from(sibling_ready);
+                self.wake_ready_batch(claim.row + 1);
             } else if claim.stage == FILTER && self.filter.is_finished() {
                 unlocked = usize::from(
                     self.output_ready.load(Ordering::Acquire)

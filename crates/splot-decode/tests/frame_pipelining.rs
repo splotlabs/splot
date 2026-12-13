@@ -47,6 +47,18 @@ const FIXTURES: &[(&str, &[u8])] = &[
         "syn-3frame-deblock-subpu-chroma-64x32-10bit-q90",
         TEN_BIT_INTER,
     ),
+    (
+        "syn-4frame-bawp-tile-column-256x128",
+        include_bytes!(
+            "../../../tests/conformance/vectors/valid/syn-4frame-bawp-tile-column-256x128.ivf"
+        ),
+    ),
+    (
+        "syn-4frame-sb256-offframe-chunk-inter-264x136-q100",
+        include_bytes!(
+            "../../../tests/conformance/vectors/valid/syn-4frame-sb256-offframe-chunk-inter-264x136-q100.ivf"
+        ),
+    ),
 ];
 
 fn context(threads: usize, frame_delay: FrameDelay) -> DecodeContext {
