@@ -277,6 +277,23 @@ fn continuation_preserves_distinct_payload_owners_and_offsets() {
 }
 
 #[test]
+fn defaults_follow_the_quantizer_without_mutating_a_live_frame() {
+    let mut storage = TileCdfStorage::default();
+    let low = Arc::clone(TileCdfStorage::defaults(&mut storage.defaults, 0));
+    assert!(Arc::ptr_eq(
+        &low,
+        TileCdfStorage::defaults(&mut storage.defaults, 90)
+    ));
+    let high = TileCdfStorage::defaults(&mut storage.defaults, 255);
+    assert_eq!(**high, FrameCdfSubset::default_for_base_q(255));
+    assert_eq!(*low, FrameCdfSubset::from_defaults());
+    let ptr = Arc::as_ptr(high);
+    let reset = TileCdfStorage::defaults(&mut storage.defaults, 91);
+    assert_eq!(ptr, Arc::as_ptr(reset));
+    assert_eq!(**reset, FrameCdfSubset::default_for_base_q(91));
+}
+
+#[test]
 fn retired_scratch_reuses_tile_cdf_without_retaining_initial_frame_arc() {
     let payload = [0x80];
     let framing = one_tile_framing(&payload);

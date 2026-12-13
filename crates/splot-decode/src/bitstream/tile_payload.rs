@@ -378,12 +378,38 @@ impl<'a> DecodeTilePayloadPlan<'a> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TileCdfStorage {
+    defaults: Option<(cdf::CoeffCdfQContext, Arc<FrameCdfSubset>)>,
+    tiles: Vec<TileCdfSubset>,
+}
+
+impl TileCdfStorage {
+    fn defaults(
+        defaults: &mut Option<(cdf::CoeffCdfQContext, Arc<FrameCdfSubset>)>,
+        base_q: u32,
+    ) -> &Arc<FrameCdfSubset> {
+        let q = cdf::CoeffCdfQContext::from_base_q_idx(base_q);
+        let (stored, frame) = defaults
+            .get_or_insert_with(|| (q, Arc::new(FrameCdfSubset::default_for_base_q(base_q))));
+        if *stored != q {
+            if let Some(exclusive) = Arc::get_mut(frame) {
+                exclusive.reset_to_defaults(base_q);
+            } else {
+                *frame = Arc::new(FrameCdfSubset::default_for_base_q(base_q));
+            }
+            *stored = q;
+        }
+        frame
+    }
+}
+
 pub(crate) struct TilePayloadScratch {
     pub(crate) header: RecordedFrameHeaderBits,
     pub(crate) framing: TileGroupFraming,
     pub(crate) work_units: Vec<DecodeTileWorkUnit>,
     pub(crate) continuation_work_units: Vec<DecodeTileWorkUnit>,
-    pub(crate) tile_cdfs: Vec<TileCdfSubset>,
+    pub(crate) tile_cdfs: TileCdfStorage,
 }
 
 impl Default for TilePayloadScratch {
@@ -393,7 +419,7 @@ impl Default for TilePayloadScratch {
             framing: TileGroupFraming::empty(),
             work_units: Vec::new(),
             continuation_work_units: Vec::new(),
-            tile_cdfs: Vec::new(),
+            tile_cdfs: TileCdfStorage::default(),
         }
     }
 }
@@ -403,9 +429,9 @@ pub(crate) fn retire_work_units(
     work_units: &mut Vec<DecodeTileWorkUnit>,
     scratch: &mut TilePayloadScratch,
 ) {
-    scratch.tile_cdfs.clear();
+    scratch.tile_cdfs.tiles.clear();
     for tile in work_units.drain(..) {
-        scratch.tile_cdfs.push(tile.cdf.into_storage());
+        scratch.tile_cdfs.tiles.push(tile.cdf.into_storage());
     }
     core::mem::swap(&mut scratch.work_units, work_units);
 }
@@ -619,7 +645,7 @@ pub(crate) fn plan_tile_payload_boundary<'a>(
 pub(crate) fn plan_tile_payload_boundary_with_storage<'a>(
     input: &TilePayloadBoundaryInput<'a, '_>,
     retained_work_units: &mut Vec<DecodeTileWorkUnit>,
-    retained_tile_cdfs: &mut Vec<TileCdfSubset>,
+    retained_tile_cdfs: &mut TileCdfStorage,
 ) -> Result<DecodeTilePayloadPlan<'a>, TilePayloadBoundaryError> {
     input.limits.ensure_mul(
         DecodeLimitName::MaxTileCount,
@@ -679,12 +705,12 @@ pub(crate) fn plan_tile_payload_boundary_with_storage<'a>(
     } else {
         CdfUpdateMode::Enabled
     };
-    let frame_cdfs = match &input.frame.initial_cdfs {
-        Some(cdfs) => Arc::clone(cdfs),
-        None => Arc::new(FrameCdfSubset::default_for_base_q(
+    let frame_cdfs = input.frame.initial_cdfs.as_ref().unwrap_or_else(|| {
+        TileCdfStorage::defaults(
+            &mut retained_tile_cdfs.defaults,
             input.frame.coeff_frame_facts.base_q_idx,
-        )),
-    };
+        )
+    });
     let cdf_policy = input
         .frame
         .cdf_policy
@@ -719,8 +745,8 @@ pub(crate) fn plan_tile_payload_boundary_with_storage<'a>(
         let cdf = TileCdfWorkUnitBoundary::with_storage(
             cdf_update_mode,
             save_policy,
-            Arc::clone(&frame_cdfs),
-            retained_tile_cdfs.pop(),
+            Arc::clone(frame_cdfs),
+            retained_tile_cdfs.tiles.pop(),
         );
         work_units.push(DecodeTileWorkUnit {
             tile_num: tile.tile_num,
