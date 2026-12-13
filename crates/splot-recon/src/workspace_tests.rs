@@ -307,6 +307,11 @@ fn packed_rectangles_publish_each_row_at_the_workspace_stride() {
             .write_rect_with(crate::test_backend(), PlaneId::Y, rect, &samples, width)
             .unwrap();
         owned.publish_into(&mut ws).unwrap();
+        for plane in [PlaneId::U, PlaneId::V] {
+            assert_eq!(ws.reconstructed_sample(plane, 4, 2).unwrap(), 9);
+            assert_eq!(ws.reconstructed_sample(plane, 3 + width / 2, 5).unwrap(), 9);
+            assert_eq!(ws.reconstructed_sample(plane, 4 + width / 2, 5).unwrap(), 0);
+        }
         for (row, expected) in samples.chunks_exact(width).enumerate() {
             for (col, &sample) in expected.iter().enumerate() {
                 assert_eq!(

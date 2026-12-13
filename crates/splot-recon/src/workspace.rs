@@ -1448,12 +1448,7 @@ fn block_rect(x: usize, y: usize, size: IntraRectBlockSize) -> Result<PlaneRect>
 }
 
 #[inline]
-fn select_plane<'a, P>(
-    plane: PlaneId,
-    y: &'a P,
-    u: Option<&'a P>,
-    v: Option<&'a P>,
-) -> Result<&'a P> {
+fn select_plane<P>(plane: PlaneId, y: P, u: Option<P>, v: Option<P>) -> Result<P> {
     plane
         .select(y, u, v)
         .ok_or(ReconError::MissingChromaPlane { plane })
