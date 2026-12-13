@@ -124,9 +124,11 @@ impl TileFilterRecords {
     fn copy_parsed(&self, range: core::ops::Range<[u32; 3]>, frame: &mut FrameFilterRecords) {
         let span = |index: usize| range.start[index] as usize..range.end[index] as usize;
         if let Some(blocks) = self.deblock_blocks.get(span(0)) {
+            debug_assert!(blocks.iter().all(|block| block.sub_pu_size.is_none()));
             frame.deblock_blocks.extend_from_slice(blocks);
         }
         if let Some(blocks) = self.chroma_deblock_blocks.get(span(1)) {
+            debug_assert!(blocks.iter().all(|block| block.sub_pu_size.is_none()));
             frame.chroma_deblock_blocks.extend_from_slice(blocks);
         }
         if let Some(records) = self.tx_skip_records.get(span(2)) {
@@ -429,20 +431,25 @@ mod tests {
         let size = BlockSize::new(BLOCK_8X8).unwrap();
         let mut leaf = DecodeBlockFrontier::shared_leaf(0, 0, size);
         let mut frame = FrameFilterRecords::default();
+        let sub_pu = Some(crate::filters::deblock::DeblockSubPuSize::square(4));
         for chroma in [false, true] {
+            frame.clear();
             leaf.has_chroma = chroma;
-            unit.defer_inter_leaf(
-                &leaf,
-                None,
-                Some(crate::filters::deblock::DeblockSubPuSize::square(4)),
-                40,
-                false,
-            );
+            unit.defer_inter_leaf(&leaf, None, sub_pu, 40, false);
             unit.publish_into(&mut frame, &[], ChromaFormatIdc::Yuv420)
                 .unwrap();
             assert_eq!(frame.has_deblock_sub_pu, [true, chroma]);
+            assert_eq!(frame.deblock_blocks.len(), 1);
+            assert_eq!(frame.deblock_blocks[0].sub_pu_size, sub_pu);
             assert_eq!(frame.chroma_deblock_blocks.is_empty(), !chroma);
         }
+        frame.clear();
+        let empty = InterResidual::new(0..0);
+        unit.defer_inter_leaf(&leaf, Some(&empty), sub_pu, 40, false);
+        unit.publish_into(&mut frame, &[], ChromaFormatIdc::Yuv420)
+            .unwrap();
+        assert!(frame.deblock_blocks.is_empty());
+        assert_eq!(frame.has_deblock_sub_pu, [false; 2]);
     }
 
     #[test]
