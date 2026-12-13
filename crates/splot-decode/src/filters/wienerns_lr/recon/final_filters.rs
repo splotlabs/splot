@@ -670,19 +670,30 @@ fn lr_block_destination<'a, T: ReconSample>(
 /// § 7.20.2 sources every in-stripe sample from `CdefFrame`, and § 7.20.1
 /// stripes restart per tile row, so a band abutting a tile-row boundary needs
 /// deringed rows the band itself never covers.
+pub(crate) type CdefOverlap<T> = [PlaneFringes<T>; 3];
+
 #[derive(Default)]
-pub(crate) struct CdefOverlap<T: ReconSample> {
-    pub(crate) y: Vec<StripePlane<T>>,
-    pub(crate) u: Vec<StripePlane<T>>,
-    pub(crate) v: Vec<StripePlane<T>>,
+pub(crate) enum PlaneFringes<T: ReconSample> {
+    #[default]
+    None,
+    One(StripePlane<T>),
+    Both([StripePlane<T>; 2]),
 }
 
-impl<T: ReconSample> CdefOverlap<T> {
-    fn plane(&self, plane_id: PlaneId) -> &[StripePlane<T>] {
-        match plane_id {
-            PlaneId::Y => &self.y,
-            PlaneId::U => &self.u,
-            PlaneId::V => &self.v,
+impl<T: ReconSample> PlaneFringes<T> {
+    pub(super) fn new(above: Option<StripePlane<T>>, below: Option<StripePlane<T>>) -> Self {
+        match (above, below) {
+            (Some(a), Some(b)) => Self::Both([a, b]),
+            (Some(plane), None) | (None, Some(plane)) => Self::One(plane),
+            (None, None) => Self::None,
+        }
+    }
+
+    pub(super) fn rows(&self) -> &[StripePlane<T>] {
+        match self {
+            Self::None => &[],
+            Self::One(plane) => core::slice::from_ref(plane),
+            Self::Both(planes) => planes,
         }
     }
 }
@@ -1202,7 +1213,11 @@ impl StripeChain<'_> {
                 self.compute_luma_lr_block(
                     backend,
                     &block,
-                    (frame.deblocked_y, &frame.cdef_y, &cdef_overlap.y),
+                    (
+                        frame.deblocked_y,
+                        &frame.cdef_y,
+                        cdef_overlap[PlaneId::Y.index()].rows(),
+                    ),
                     qindex,
                     kind,
                     post_lr_y,
@@ -1217,7 +1232,7 @@ impl StripeChain<'_> {
             lr_params.planes.get(PlaneId::U.index()),
             plane_blocks[PlaneId::U.index()],
             (frame.deblocked_u, frame.cdef_u.as_ref()),
-            cdef_overlap.plane(PlaneId::U),
+            cdef_overlap[PlaneId::U.index()].rows(),
             frame.post_lr_u.as_mut(),
         )?;
         let mut v = ChromaLrPlane::new(
@@ -1226,7 +1241,7 @@ impl StripeChain<'_> {
             lr_params.planes.get(PlaneId::V.index()),
             plane_blocks[PlaneId::V.index()],
             (frame.deblocked_v, frame.cdef_v.as_ref()),
-            cdef_overlap.plane(PlaneId::V),
+            cdef_overlap[PlaneId::V.index()].rows(),
             frame.post_lr_v.as_mut(),
         )?;
         loop {
@@ -1247,7 +1262,11 @@ impl StripeChain<'_> {
                     ChromaLrPlane::take_if(vb, &mut v)?,
                 ],
                 lr_unit_filters,
-                (frame.deblocked_y, &frame.cdef_y, &cdef_overlap.y),
+                (
+                    frame.deblocked_y,
+                    &frame.cdef_y,
+                    cdef_overlap[PlaneId::Y.index()].rows(),
+                ),
             )?;
         }
         Ok(frame)
