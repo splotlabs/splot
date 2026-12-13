@@ -143,7 +143,6 @@ fn groups<const W: usize, const G: usize, const PUT: bool>(
             }
         };
     }
-    // Reads only admits cell shapes from the subpel filter table.
     shapes!(
         key,
         W / 2,
@@ -429,8 +428,10 @@ fn rows_of<'a, const C: bool>(
     if stride < 16 {
         return None;
     }
-    let window = source.get(reads.base as usize..)?;
-    let (body, last) = window.split_at_checked((rows - 1) * stride)?;
+    let base = reads.base as usize;
+    let end = (rows - 1) * stride;
+    let window = source.get(base..base + end + 16)?;
+    let (body, last) = window.split_at_checked(end)?;
     let mut out = [last.first_chunk::<16>()?; 16];
     for (slot, row) in out.iter_mut().zip(body.chunks_exact(stride)) {
         *slot = row.first_chunk::<16>()?;

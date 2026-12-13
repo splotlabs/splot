@@ -272,8 +272,6 @@ impl RowStart for u32 {
     }
 }
 
-// The four-pixel strips accept full vertical filters. A square four-pixel
-// cell is narrow on both axes. Both paths use the same tap-pair key.
 macro_rules! shapes {
     ($key:expr, $max_h:expr, $max_v:expr, $call:ident, $decline:expr) => {
         shapes!(@ $key, $max_h, $max_v, $call, $decline, [
