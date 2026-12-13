@@ -13,7 +13,7 @@ fn msb(value: i64) -> i32 {
 }
 
 /// Computes the § 7.13.3.22 Div_Lut entry with its rounding rule.
-fn reciprocal(denominator: i64) -> (i64, i32) {
+pub(super) fn reciprocal(denominator: i64) -> (i64, i32) {
     if denominator == 1 {
         return (1, 0);
     }
@@ -24,7 +24,7 @@ fn reciprocal(denominator: i64) -> (i64, i32) {
     ((65_536 + divisor / 2) / divisor, exponent + 9)
 }
 
-fn approximate_quotient(numerator: i64, (inverse, shift): (i64, i32)) -> i64 {
+pub(super) fn approximate_quotient(numerator: i64, (inverse, shift): (i64, i32)) -> i64 {
     let reduction = (msb(numerator) + msb(inverse) + 4 - 26).max(0);
     let magnitude = rounded_shift(numerator.abs(), reduction as u32);
     let exponent = 3 + reduction - shift;
@@ -40,7 +40,7 @@ fn approximate_quotient(numerator: i64, (inverse, shift): (i64, i32)) -> i64 {
 }
 
 /// Solves the § 7.13.3.12 normal equations in widened arithmetic.
-fn displacement(sums: [i64; 5], distances: [i64; 2]) -> [[i32; 2]; 2] {
+pub(super) fn displacement(sums: [i64; 5], distances: [i64; 2]) -> [[i32; 2]; 2] {
     let bits = sums.map(|value| 1 + msb(value));
     let product_bits =
         [(0, 1), (1, 3), (2, 4), (0, 4), (2, 3)].map(|(left, right)| bits[left] + bits[right]);
