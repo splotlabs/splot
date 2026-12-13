@@ -486,38 +486,14 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         (end <= self.backing.len()).then_some((self.backing, stride, origin))
     }
 
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    fn cast_samples<U: ReconSample>(
-        &self,
-        samples: Option<&'a [U]>,
-        backing: Option<&'a [U]>,
-    ) -> Option<PlaneSlice<'a, U>> {
-        Some(PlaneSlice {
-            samples: samples?,
-            backing: backing?,
-            origin_and_border: self.origin_and_border,
-            stride_samples: self.stride_samples,
-            width: self.width,
-            height: self.height,
-            readable_rows: self.readable_rows,
-            visible_x: self.visible_x,
-            visible_y: self.visible_y,
-            visible_width: self.visible_width,
-            visible_height: self.visible_height,
-        })
+    #[inline]
+    pub(crate) fn as_u8(&self) -> Option<&PlaneSlice<'a, u8>> {
+        T::planes_u8(core::array::from_ref(self))?.first()
     }
 
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    pub(crate) fn as_u8(&self) -> Option<PlaneSlice<'a, u8>> {
-        self.cast_samples(T::u8_slice(self.samples), T::u8_slice(self.backing))
-    }
-
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    pub(crate) fn as_u16(&self) -> Option<PlaneSlice<'a, u16>> {
-        self.cast_samples(T::u16_slice(self.samples), T::u16_slice(self.backing))
+    #[inline]
+    pub(crate) fn as_u16(&self) -> Option<&PlaneSlice<'a, u16>> {
+        T::planes_u16(core::array::from_ref(self))?.first()
     }
 }
 

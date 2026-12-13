@@ -27,7 +27,7 @@ const NARROW_ROWS: [u8; 32] = {
 struct Reads {
     base: u32,
     stride: u32,
-    rows: [u32; 16],
+    rows: Option<[u32; 16]>,
     start: i8,
     high: i8,
 }
@@ -48,7 +48,7 @@ impl Reads {
         Self {
             base,
             stride,
-            rows: [0; 16],
+            rows: None,
             start: 0,
             high: 15,
         }
@@ -62,7 +62,7 @@ fn reads<const W: usize>(
     window: &Window,
     geometry: Geometry,
     bounds: [i32; 4],
-) -> Option<(Reads, bool)> {
+) -> Option<Reads> {
     let [stride, .., len] = geometry;
     if usize::from(window.w) != W || !is_cell(W, W, window.horizontal, window.vertical) {
         return None;
@@ -70,7 +70,7 @@ fn reads<const W: usize>(
     u32::try_from(len).ok()?;
     let stride32 = u32::try_from(stride).ok().filter(|&stride| stride >= 16)?;
     if let Some(base) = window.origin(geometry, bounds) {
-        return Some((Reads::in_place(base as u32, stride32), false));
+        return Some(Reads::in_place(base as u32, stride32));
     }
     clamped(t, window, geometry, bounds, stride32)
 }
@@ -83,7 +83,7 @@ fearless_simd::kernel!(
         geometry: Geometry,
         bounds: [i32; 4],
         stride32: u32,
-    ) -> Option<(Reads, bool)> {
+    ) -> Option<Reads> {
         let [stride, width, rows, len] = geometry;
         let bound = |value: i32, size: usize| value.max(0).min(size as i32 - 1);
         let (first_x, last_x) = (bound(bounds[0], width), bound(bounds[2], width));
@@ -99,11 +99,11 @@ fearless_simd::kernel!(
         let reads = Reads {
             base: column as u32,
             stride: stride32,
-            rows: row_offsets(t, window.row, [first, last], stride32),
+            rows: Some(row_offsets(t, window.row, [first, last], stride32)),
             start: start as i8,
             high: (last_x - column).min(15) as i8,
         };
-        Some((reads, true))
+        Some(reads)
     }
 );
 
@@ -128,7 +128,7 @@ fn row_offsets(t: Avx2, top: i32, [first, last]: [i32; 2], stride: u32) -> [u32;
 fn groups<const W: usize, const G: usize, const PUT: bool>(
     t: Avx2,
     source: &[u8],
-    (reads, clamped): (&Reads, bool),
+    reads: &Reads,
     horizontal: Option<&Taps>,
     vertical: Option<&Taps>,
 ) -> [__m256i; G] {
@@ -136,7 +136,7 @@ fn groups<const W: usize, const G: usize, const PUT: bool>(
     let key = 5 * taps.0.count + taps.1.count;
     macro_rules! cell {
         ($h:literal, $v:literal) => {
-            if !PUT && clamped {
+            if !PUT && reads.rows.is_some() {
                 predict::<W, G, $h, $v, PUT, true>(t, source, reads, taps)
             } else {
                 predict::<W, G, $h, $v, PUT, false>(t, source, reads, taps)
@@ -197,14 +197,14 @@ fn compound_blocks<const W: usize, const G: usize>(
     let first = groups::<W, G, false>(
         t,
         blocks[0].source,
-        (&Reads::of(blocks[0], W)?, false),
+        &Reads::of(blocks[0], W)?,
         blocks[0].horizontal,
         blocks[0].vertical,
     );
     let second = groups::<W, G, false>(
         t,
         blocks[1].source,
-        (&Reads::of(blocks[1], W)?, false),
+        &Reads::of(blocks[1], W)?,
         blocks[1].horizontal,
         blocks[1].vertical,
     );
@@ -248,11 +248,11 @@ fearless_simd::kernel!(
         };
         let (source, h, v) = (block.source, block.horizontal, block.vertical);
         if size == 4 {
-            let [values] = groups::<4, 1, true>(t, source, (&reads, false), h, v);
+            let [values] = groups::<4, 1, true>(t, source, &reads, h, v);
             store_rows::<4, usize>(t, output, 0, stride, values);
             return true;
         }
-        let groups = groups::<8, 4, true>(t, source, (&reads, false), h, v);
+        let groups = groups::<8, 4, true>(t, source, &reads, h, v);
         for (group, values) in groups.into_iter().enumerate() {
             store_rows::<8, usize>(t, output, 2 * group * stride, stride, values);
         }
@@ -268,11 +268,11 @@ fn window_groups<const W: usize, const G: usize>(
     window: &Window,
     bounds: [i32; 4],
 ) -> Option<[__m256i; G]> {
-    let (reads, clamped) = reads::<W>(t, window, view.geometry(), bounds)?;
+    let reads = reads::<W>(t, window, view.geometry(), bounds)?;
     Some(groups::<W, G, false>(
         t,
         view.samples(),
-        (&reads, clamped),
+        &reads,
         window.horizontal,
         window.vertical,
     ))
@@ -380,14 +380,14 @@ fn run_program<const W: usize, const G: usize>(
                 groups::<W, G, false>(
                     t,
                     views[0].samples(),
-                    (&first.0, first.1),
+                    &first,
                     windows[0].horizontal,
                     windows[0].vertical,
                 ),
                 groups::<W, G, false>(
                     t,
                     views[1].samples(),
-                    (&second.0, second.1),
+                    &second,
                     windows[1].horizontal,
                     windows[1].vertical,
                 ),
@@ -408,7 +408,7 @@ fn rows_of<'a, const C: bool>(
 ) -> Option<[&'a [u8; 16]; 16]> {
     let stride = reads.stride as usize;
     if C {
-        let offsets = reads.rows.get(..rows)?;
+        let offsets = reads.rows.as_ref()?.get(..rows)?;
         let low = reads.base as usize + *offsets.first()? as usize;
         let span = (reads.base as usize + *offsets.last()? as usize).checked_sub(low)?;
         let window = source.get(low..)?.get(..span + 16)?;

@@ -367,7 +367,7 @@ fn register_cell_routes(
         Some(WEIGHT),
         |output, stride| {
             program(
-                &mut [Some(([view; 2], output, stride)), None],
+                &mut [Some((&[view; 2], output, stride)), None],
                 shape,
                 black_box(&cells),
             )

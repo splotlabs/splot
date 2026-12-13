@@ -183,10 +183,43 @@ impl PlaneId {
 }
 
 mod private {
-    pub trait Sealed {}
+    use crate::{PlaneSlice, ReconSample};
 
-    impl Sealed for u8 {}
-    impl Sealed for u16 {}
+    pub trait Sealed {
+        fn planes_u8<'a, 's, const N: usize>(
+            _view: &'s [PlaneSlice<'a, Self>; N],
+        ) -> Option<&'s [PlaneSlice<'a, u8>; N]>
+        where
+            Self: ReconSample,
+        {
+            None
+        }
+
+        fn planes_u16<'a, 's, const N: usize>(
+            _view: &'s [PlaneSlice<'a, Self>; N],
+        ) -> Option<&'s [PlaneSlice<'a, u16>; N]>
+        where
+            Self: ReconSample,
+        {
+            None
+        }
+    }
+
+    impl Sealed for u8 {
+        fn planes_u8<'a, 's, const N: usize>(
+            view: &'s [PlaneSlice<'a, Self>; N],
+        ) -> Option<&'s [PlaneSlice<'a, u8>; N]> {
+            Some(view)
+        }
+    }
+
+    impl Sealed for u16 {
+        fn planes_u16<'a, 's, const N: usize>(
+            view: &'s [PlaneSlice<'a, Self>; N],
+        ) -> Option<&'s [PlaneSlice<'a, u16>; N]> {
+            Some(view)
+        }
+    }
 }
 
 /// Sealed decoded sample storage type supported by `splot-recon`.

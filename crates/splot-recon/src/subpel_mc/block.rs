@@ -657,20 +657,20 @@ pub(super) fn predict<T: ReconSample>(
             }
         }
         if let Some(view) = reference.as_u8() {
-            emulated(backend, window, &view, bounds, 0, |block| {
+            emulated(backend, window, view, bounds, 0, |block| {
                 kernels(backend, block, &mut sink, scratch);
             });
         } else if let Some(view) = reference.as_u16() {
-            emulated(backend, window, &view, bounds, 0, |block| {
+            emulated(backend, window, view, bounds, 0, |block| {
                 kernels(backend, block, &mut sink, scratch);
             });
         }
         return;
     }
     if let Some(view) = reference.as_u8() {
-        dispatch_scaled(backend, &view, params, &mut sink);
+        dispatch_scaled(backend, view, params, &mut sink);
     } else if let Some(view) = reference.as_u16() {
-        dispatch_scaled(backend, &view, params, &mut sink);
+        dispatch_scaled(backend, view, params, &mut sink);
     }
 }
 
@@ -839,7 +839,7 @@ fn clamped_cell<T: Sample, O: ReconSample>(
         references.map(PlaneSlice::as_u8),
         O::u8_slice_mut(&mut *output),
     ) {
-        let views = [&first, &second];
+        let views = [first, second];
         return super::eight_bit::compound_windows(
             backend, views, windows, bounds, clip.0, output, stride,
         );
@@ -848,7 +848,7 @@ fn clamped_cell<T: Sample, O: ReconSample>(
         references.map(PlaneSlice::as_u16),
         O::u16_slice_mut(&mut *output),
     ) {
-        let views = [&first, &second];
+        let views = [first, second];
         return super::sixteen_bit::compound_windows(
             backend, views, windows, bounds, clip, output, stride,
         );
