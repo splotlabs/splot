@@ -761,14 +761,16 @@ impl TileParseJobs {
                     ..
                 } = rest.take().ok_or_else(invalid)?;
                 drop(rest);
-                let parse = parser.finish(
-                    &mut work_units,
-                    records,
-                    &self.core,
-                    self.previous_segment_ids.as_ref(),
-                    &self.parse_progress,
-                    products,
-                )?;
+                let parse = parser
+                    .finish(
+                        &mut work_units,
+                        records,
+                        &self.core,
+                        self.previous_segment_ids.as_ref(),
+                        &self.parse_progress,
+                        products,
+                    )
+                    .inspect_err(|_| self.parse_progress.jobs.lock().clear())?;
                 crate::bitstream::tile_payload::retire_work_units(
                     &mut work_units,
                     &mut payload_scratch,

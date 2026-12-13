@@ -430,6 +430,18 @@ mod tests {
         assert_eq!(buffers_step.live_units(), 0);
         drop(jobs_cont);
         let progress = Arc::into_inner(progress_cont).ok_or("tile progress still held")?;
+        let (failed, merge) = start_jobs(&buffers_cont, unit.clone(), ParseProgress::default())?;
+        for tile in 0..last {
+            assert!(matches!(
+                merge.parse_tile(tile, || true)?,
+                TileParseOutcome::TileDone
+            ));
+        }
+        // Lose one completed result so the final worker fails inside the ordered merge.
+        assert!(failed.jobs.lock()[0].take().is_some());
+        assert!(merge.parse_tile(last, || true).is_err());
+        assert!(failed.jobs.lock().is_empty());
+
         let (reused, jobs) = start_jobs(&buffers_cont, unit, progress)?;
         assert_eq!(reused.jobs.lock().len(), jobs.len());
         assert_eq!(reused.jobs.lock().as_ptr(), slots);
