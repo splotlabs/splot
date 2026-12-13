@@ -49,7 +49,7 @@ pub(super) fn generate_grain<S: Simd>(
             &filter,
             false,
         )?;
-        filter.run(simd, &mut [plane], LUMA_GRAIN_WIDTH, None);
+        filter.run(simd, plane, None, LUMA_GRAIN_WIDTH, None);
     }
 
     let chroma_width = if sub_x == 1 { 44 } else { 82 };
@@ -83,9 +83,16 @@ pub(super) fn generate_grain<S: Simd>(
     ]
     .into_iter()
     .filter(|plane| plane.0.is_some())
-    .map(|(_, grain, coeffs, name)| ArPlane::new(grain, coeffs, name, &filter, luma.is_some()))
-    .collect::<Result<Vec<_>>>()?;
-    filter.run(simd, &mut planes, chroma_width, luma.as_ref());
+    .map(|(_, grain, coeffs, name)| ArPlane::new(grain, coeffs, name, &filter, luma.is_some()));
+    if let Some(first) = planes.next() {
+        filter.run(
+            simd,
+            first?,
+            planes.next().transpose()?,
+            chroma_width,
+            luma.as_ref(),
+        );
+    }
 
     templates.chroma_width = chroma_width;
     Ok(())
@@ -253,22 +260,19 @@ impl LumaTap<'_> {
 }
 
 impl ArFilter {
-    fn run<S: Simd>(
+    fn run<'a, S: Simd>(
         &self,
         simd: S,
-        planes: &mut [ArPlane<'_>],
+        first: ArPlane<'a>,
+        mut second: Option<ArPlane<'a>>,
         width: usize,
         luma: Option<&LumaTap<'_>>,
     ) {
-        let Some((first, rest)) = planes.split_first_mut() else {
-            return;
-        };
-        let mut second = rest.first_mut();
         let columns = width - 2 * LUMA_GRAIN_BASE;
         let steps = (0..columns - STEP).step_by(STEP).chain([columns - STEP]);
         let lanes = |pair: [i32; 2]| i32x4::load_array(simd, [pair[0], pair[1], 0, 0]);
         let weights = {
-            let other = second.as_deref().unwrap_or(first);
+            let other = second.as_ref().unwrap_or(&first);
             [0, 1, 2].map(|tap| lanes([first.left[tap], other.left[tap]]))
         };
         let (min, max) = self.range;
@@ -276,7 +280,7 @@ impl ArFilter {
         let mut filtered = [[0; 2]; MAX_COLUMNS];
         for row in LUMA_GRAIN_BASE..first.grain.len() / width {
             let line = row * width;
-            let other = second.as_deref().unwrap_or(first);
+            let other = second.as_ref().unwrap_or(&first);
             for step in steps.clone() {
                 let at = (row, LUMA_GRAIN_BASE + step);
                 let luma = luma.map(|tap| tap.average(simd, at));

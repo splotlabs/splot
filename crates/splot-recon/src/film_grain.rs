@@ -137,8 +137,7 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
             SourcePlane::from_plane(plane, geometry.widths[index], geometry.heights[index])?;
         num_planes += 1;
     }
-    let mut outputs =
-        synthesize(simd, &sources[..num_planes], &geometry, &grain, &mut spare)?.into_iter();
+    let [y, u, v] = synthesize(simd, &sources[..num_planes], &geometry, &grain, &mut spare)?;
 
     let info = DecodedFrameInfo::new(
         frame.output_index(),
@@ -147,26 +146,14 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
         PlaneSize::new(width, height)?,
         PlaneRect::new(0, 0, width, height)?,
     )?;
-    let y = outputs.next().ok_or(ReconError::BufferLengthMismatch {
-        expected: width,
-        actual: 0,
-    })?;
     let y = plane_from_visible(width, height, y)?;
     let chroma_size = pixel_format.chroma_size(visible.size())?;
-    let mut chroma = || -> Result<Option<Plane<T>>> {
-        match (chroma_size, outputs.next()) {
-            (Some(size), Some(samples)) => Ok(Some(plane_from_visible(
-                size.width(),
-                size.height(),
-                samples,
-            )?)),
-            _ => Ok(None),
-        }
+    let chroma = |samples| {
+        chroma_size
+            .map(|size| plane_from_visible(size.width(), size.height(), samples))
+            .transpose()
     };
-    let u = chroma()?;
-    let v = chroma()?;
-
-    DecodedFrame::try_new(info, FramePlanes::new(y, u, v))
+    DecodedFrame::try_new(info, FramePlanes::new(y, chroma(u)?, chroma(v)?))
 }
 
 struct GrainGeometry {
@@ -177,6 +164,7 @@ struct GrainGeometry {
     bit_depth: u8,
 }
 
+#[derive(Default)]
 struct GrainDestination<T: ReconSample> {
     samples: crate::PlaneBuf<T>,
     stride: usize,
@@ -266,32 +254,30 @@ fn synthesize<S: Simd, T: ReconSample>(
     geometry: &GrainGeometry,
     grain: &ActiveFilmGrain<'_>,
     spare: &mut FramePlaneSamples<T>,
-) -> Result<Vec<GrainDestination<T>>> {
+) -> Result<[GrainDestination<T>; 3]> {
     let model = grain.model;
     let bit_depth = geometry.bit_depth;
     let num_planes = sources.len();
     let pool = spare.pool.clone();
-    let mut outputs: Vec<GrainDestination<T>> = [PlaneId::Y, PlaneId::U, PlaneId::V]
-        .into_iter()
-        .take(num_planes)
-        .map(|plane| {
-            let index = plane.index();
-            let samples = spare.take(plane);
-            GrainDestination::with_rows(
-                geometry.widths[index],
-                geometry.heights[index],
-                samples,
-                pool.as_deref(),
-            )
-        })
-        .collect();
+    let mut outputs = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| {
+        let index = plane.index();
+        if index >= num_planes {
+            return GrainDestination::default();
+        }
+        GrainDestination::with_rows(
+            geometry.widths[index],
+            geometry.heights[index],
+            spare.take(plane),
+            pool.as_deref(),
+        )
+    });
     let (min_value, max_luma, max_chroma) = output_ranges(grain, bit_depth);
     let noise: [Option<PlaneNoise>; 3] = core::array::from_fn(|plane| {
         (plane < num_planes)
             .then(|| plane_noise(model, plane, bit_depth, max_luma, max_chroma))
             .flatten()
     });
-    for (plane, output) in outputs.iter_mut().enumerate() {
+    for (plane, output) in outputs[..num_planes].iter_mut().enumerate() {
         if noise[plane].is_none() {
             let width = geometry.widths[plane];
             for row in 0..geometry.heights[plane] {
