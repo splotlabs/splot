@@ -16,9 +16,9 @@ use crate::prediction::inter::{
 
 const MAX_POOLED_ITEMS: usize = 16;
 const MAX_POOLED_BYTES: usize = 16 << 20;
-const MAX_POOL_TOTAL_BYTES: usize = 32 << 20;
+pub(crate) const MAX_POOL_TOTAL_BYTES: usize = 32 << 20;
 const MAX_POOLED_UNITS: usize = 1024;
-const MAX_UNIT_BYTES: usize = 2 << 20;
+pub(crate) const MAX_UNIT_BYTES: usize = 2 << 20;
 
 /// Stores `value` into an empty mutex-guarded slot, failing with `err` if already occupied.
 pub(crate) fn restore_slot<T>(
@@ -41,12 +41,14 @@ pub(crate) struct LiveUnitLease {
 }
 
 impl LiveUnitLease {
-    pub(crate) fn account(&mut self, row: &ReconRow) {
-        debug_assert_eq!(self.bytes, 0);
-        self.bytes = row.allocated_bytes();
-        self.buffers
-            .live_unit_bytes
-            .fetch_add(self.bytes, Ordering::AcqRel);
+    pub(crate) fn account_growth(&mut self, row: &ReconRow) {
+        let bytes = row.allocated_bytes();
+        if bytes > self.bytes {
+            self.buffers
+                .live_unit_bytes
+                .fetch_add(bytes - self.bytes, Ordering::AcqRel);
+            self.bytes = bytes;
+        }
     }
 }
 
@@ -127,10 +129,14 @@ impl<T> Default for BufferPool<T> {
 
 impl<T> BufferPool<T> {
     pub(crate) fn take(&self) -> Option<T> {
+        self.take_sized().map(|(item, _)| item)
+    }
+
+    fn take_sized(&self) -> Option<(T, usize)> {
         let mut state = self.0.lock();
-        let (item, bytes) = state.items.pop()?;
-        state.total_bytes = state.total_bytes.saturating_sub(bytes);
-        Some(item)
+        let entry = state.items.pop()?;
+        state.total_bytes -= entry.1;
+        Some(entry)
     }
     pub(crate) fn give(&self, item: T, capacity_bytes: usize) {
         self.give_bounded(item, capacity_bytes, MAX_POOLED_ITEMS, MAX_POOLED_BYTES);
@@ -226,20 +232,23 @@ impl DecodeBuffers {
         self.tile_records.lock().cover(reached);
     }
 
-    /// A spent unit's row buffers, if any is free.
+    #[cfg(test)]
     pub(crate) fn take_unit_buffers(&self) -> Option<ReconRow> {
         self.units.take()
     }
 
     /// Checks out row buffers for one parsed superblock unit and returns a lease that tracks it as live until committed or dropped.
     pub(crate) fn checkout_unit_buffers(self: &Arc<Self>) -> (ReconRow, LiveUnitLease) {
-        let buffers = self.take_unit_buffers().unwrap_or_default();
+        let (buffers, bytes) = self.units.take_sized().unwrap_or_default();
+        if bytes != 0 {
+            self.live_unit_bytes.fetch_add(bytes, Ordering::AcqRel);
+        }
         self.live_units.fetch_add(1, Ordering::AcqRel);
         (
             buffers,
             LiveUnitLease {
                 buffers: Arc::clone(self),
-                bytes: 0,
+                bytes,
             },
         )
     }
@@ -388,20 +397,15 @@ mod tests {
         assert_eq!(count, MAX_POOLED_UNITS);
     }
     #[test]
-    fn published_row_capacity_limits_parse_ahead_until_retirement() {
+    fn checked_out_capacity_counts_before_the_parser_can_publish() {
         let buffers = DecodeBuffers::new();
-        let mut leases = Vec::new();
-        for _ in 0..MAX_POOL_TOTAL_BYTES / MAX_UNIT_BYTES {
-            assert!(!buffers.unit_budget_full(MAX_POOLED_UNITS));
-            let (mut row, mut lease) = buffers.checkout_unit_buffers();
-            row.reserve_for_test(MAX_UNIT_BYTES / size_of::<i32>());
-            lease.account(&row);
-            leases.push((row, lease));
-        }
-        assert!(buffers.unit_budget_full(MAX_POOLED_UNITS));
-        leases.pop();
-        assert!(!buffers.unit_budget_full(MAX_POOLED_UNITS));
-        drop(leases);
+        let mut row = ReconRow::default();
+        row.reserve_for_test(1024);
+        let capacity = row.allocated_bytes();
+        buffers.give_unit_buffers(row);
+        let (_row, lease) = buffers.checkout_unit_buffers();
+        assert_eq!(buffers.live_unit_bytes.load(Ordering::Acquire), capacity);
+        drop(lease);
         assert_eq!(buffers.live_unit_bytes.load(Ordering::Acquire), 0);
     }
 

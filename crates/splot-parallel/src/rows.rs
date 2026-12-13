@@ -324,6 +324,8 @@ impl<W: FrameWork + Clone> Core<W> {
         if let Some(live) = Arc::get_mut(&mut table.live) {
             live.push(entry);
             self.list_epoch.0.fetch_add(1, Ordering::SeqCst);
+            drop(table);
+            self.driver.wake();
             return;
         }
         let old = self.replace_live(&mut table, 4, |table, vec| {

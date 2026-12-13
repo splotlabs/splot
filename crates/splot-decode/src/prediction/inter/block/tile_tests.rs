@@ -238,6 +238,28 @@ fn corrupted_multi_tile_payload_has_the_same_error_across_worker_widths() {
 }
 
 #[test]
+fn published_row_capacity_limits_parse_ahead_until_retirement() {
+    use crate::support::decode_buffers::{DecodeBuffers, MAX_POOL_TOTAL_BYTES, MAX_UNIT_BYTES};
+    let buffers = DecodeBuffers::new();
+    let mut progress = super::ParseProgress::default();
+    assert!(progress.reset(&buffers));
+    let count = MAX_POOL_TOTAL_BYTES / MAX_UNIT_BYTES;
+    progress.reserve(count).unwrap();
+    for index in 0..count {
+        let (mut row, lease) = progress.take_row_buffers();
+        row.ordinal = index;
+        row.reserve_for_test(MAX_UNIT_BYTES / size_of::<i32>());
+        assert!(!buffers.unit_budget_full(usize::MAX));
+        progress.publish_row(row, lease).unwrap();
+    }
+    assert!(buffers.unit_budget_full(usize::MAX));
+    drop(progress.take_row(0).unwrap());
+    assert!(!buffers.unit_budget_full(usize::MAX));
+    progress.fail();
+    assert_eq!(buffers.live_units(), 0);
+}
+
+#[test]
 fn committed_unit_buffers_return_to_the_decode_pool() {
     use crate::support::decode_buffers::DecodeBuffers;
 
