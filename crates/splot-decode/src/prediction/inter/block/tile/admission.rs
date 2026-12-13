@@ -312,7 +312,7 @@ impl<T: ReconSample> TileRecon<T> {
             let _quantizer_scopes = self.quantizer.install_frame();
             scratch.with_installed(|scratch| {
                 for row in &mut ready {
-                    // Once the cursor reaches this batch, commit can write its remaining units in place.
+                    // Commit waits for precompute to return these rows, then writes the suffix in place.
                     if commit.next() == index {
                         break;
                     }

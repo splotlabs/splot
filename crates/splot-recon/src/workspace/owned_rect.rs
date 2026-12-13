@@ -186,7 +186,8 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         Self::sample_count(self.y, self.u)
     }
 
-    /// Lays this rectangle out over another one, keeping the sample storage.
+    /// Reuses storage for a new rectangle. Retained samples keep their previous values.
+    /// Write or fill the active region before reading its samples.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn reshape(
         &mut self,
