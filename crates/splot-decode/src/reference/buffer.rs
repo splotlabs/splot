@@ -4,7 +4,7 @@
 //! Minimal-tier AV2 § 7.23 reference-frame buffer state.
 
 use splot_core::headers::frame::{
-    FrameSize, RESTRICTED_ORDER_HINT, RefSlotFacts, ReferenceHeaderState,
+    FrameSize, IDENTITY_GLOBAL_MOTION, RESTRICTED_ORDER_HINT, RefSlotFacts, ReferenceHeaderState,
     SavedGlobalMotionOrderHints, SavedGlobalMotionParams, SlotFrameFilterTaps,
     WienerNsFrameFilterBank,
 };
@@ -32,7 +32,10 @@ pub struct FrameRefUpdate<'a> {
     pub(crate) lr_banks: [Option<&'a WienerNsFrameFilterBank>; 3],
 }
 
+type SavedMotion = [(SavedGlobalMotionOrderHints, SavedGlobalMotionParams); MAX_REF_FRAMES];
+
 pub struct RuntimeReferenceBuffer {
+    motion_spare: Option<Arc<SavedMotion>>,
     header: ReferenceHeaderState,
     frame_index: [Option<usize>; MAX_REF_FRAMES],
     output_done: [bool; MAX_REF_FRAMES],
@@ -45,11 +48,24 @@ impl RuntimeReferenceBuffer {
         ReferenceFrameStore::<()>::with_capacity(num_ref_frames)?;
         Ok(Self {
             header: ReferenceHeaderState::empty(num_ref_frames),
+            motion_spare: None,
             frame_index: [None; MAX_REF_FRAMES],
             output_done: [false; MAX_REF_FRAMES],
             lr_frame_filter_spares: Vec::new(),
         })
     }
+    pub(crate) fn restart(&mut self, mut next: Self) {
+        next.motion_spare = self
+            .header
+            .saved_gm
+            .take()
+            .or_else(|| self.motion_spare.take());
+        if self.len() == next.len() {
+            next.lr_frame_filter_spares = core::mem::take(&mut self.lr_frame_filter_spares);
+        }
+        *self = next;
+    }
+
     pub(crate) fn snapshot(&self, frames: &FrameStore) -> ReferenceSnapshot {
         let slots = (0..self.len())
             .map(
@@ -106,6 +122,14 @@ impl RuntimeReferenceBuffer {
         let slot_count = self.len();
         self.header
             .apply_refresh(update.refresh_frame_flags, is_key_or_switch, update.facts);
+        if self.motion_spare.is_some()
+            && update.saved_gm != (IDENTITY_GLOBAL_MOTION.1, IDENTITY_GLOBAL_MOTION.2)
+            && let Some(mut spare) = self.motion_spare.take()
+            && let Some(table) = Arc::get_mut(&mut spare)
+        {
+            table.fill((IDENTITY_GLOBAL_MOTION.1, IDENTITY_GLOBAL_MOTION.2));
+            self.header.saved_gm = Some(spare);
+        }
         self.header.set_saved_gm(
             update.refresh_frame_flags,
             is_key_or_switch,

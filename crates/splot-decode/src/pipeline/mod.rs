@@ -2020,7 +2020,7 @@ fn decode_unit<'a>(
                         &flushed,
                     )?;
                     if let Some(layer) = xlayers.get_mut(candidate_xlayer) {
-                        layer.reference = key_reference;
+                        layer.reference.restart(key_reference);
                     }
                     reclaim_unowned_frames(frames, xlayers, emission_queue, ring)?;
                     if output_frame_limit_reached(options, xlayers.total_emitted_count()) {
