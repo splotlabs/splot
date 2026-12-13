@@ -265,6 +265,7 @@ impl LayerFilters {
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveLayerFilter {
     selection: DecodeLayerSelection,
+    changed: bool,
     layers: LayerFilters,
     ops: Option<Box<OperatingPointTracker>>,
 }
@@ -275,6 +276,7 @@ impl ActiveLayerFilter {
         let embedded = options.embedded_layer_selection();
         let operating_point = options.operating_point_selection();
         Self {
+            changed: false,
             selection: DecodeLayerSelection::BASE
                 .with_temporal_selection(temporal)
                 .with_embedded_selection(embedded)
@@ -308,6 +310,7 @@ impl ActiveLayerFilter {
             && let Some(ops) = &mut self.ops
         {
             ops.apply_obu(envelope)?;
+            self.changed = true;
             if let Some(entries) = ops.resolved_entries() {
                 for &(xlayer, masks) in entries {
                     self.layers
@@ -330,6 +333,7 @@ impl ActiveLayerFilter {
         }
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         if let Ok(general) = parse_sequence_header_general(&mut reader) {
+            self.changed = true;
             self.layers
                 .get_or_insert(envelope.header.extended_layer_id)
                 .apply_sequence_general(&general);
@@ -1232,6 +1236,9 @@ impl CandidateScan {
     pub(crate) const fn layer_filter(&self) -> &ActiveLayerFilter {
         &self.layer_filter
     }
+    pub(crate) const fn selection_changed(&self) -> bool {
+        self.layer_filter.changed
+    }
     pub(crate) fn finish_eof(&self, offset: ByteOffset) -> Result<()> {
         self.layer_filter
             .ensure_operating_point_at_eof(self.saw_any_frame, offset)
@@ -1243,6 +1250,7 @@ impl CandidateScan {
         ivf_frame: Option<DecodeIvfFrameContext>,
         limits: crate::DecodeLimits,
     ) -> Result<Option<DecodePlannedObu>> {
+        self.layer_filter.changed = false;
         for envelope in obus {
             let envelope = envelope?;
             let role = classify_obu(envelope, &mut self.layer_filter)?;

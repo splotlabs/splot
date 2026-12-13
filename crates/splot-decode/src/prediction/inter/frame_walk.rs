@@ -396,7 +396,6 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
                 &mut payload_scratch,
             )
             .and_then(|prologue| {
-                // Workers retain only this unit. Planning already checked each tile span.
                 if !prologue.tile_plan.uses_only(view) {
                     prologue.tile_plan.retire_into(&mut payload_scratch);
                     return Err(block::invalid_inter_tile_scheduling_state());
