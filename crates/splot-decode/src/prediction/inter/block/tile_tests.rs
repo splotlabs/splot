@@ -238,6 +238,22 @@ fn corrupted_multi_tile_payload_has_the_same_error_across_worker_widths() {
 }
 
 #[test]
+fn only_idle_parsers_retain_merged_tile_storage() {
+    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
+    let mut progress = ParseProgress::default();
+    assert!(progress.reset(&buffers));
+    buffers.parse_states.lock().push(TileParseState::default());
+    let mut storage = crate::bitstream::tile_payload::TileTraversalStorage::default();
+    storage.active_source_blocks.reserve(1);
+    let allocation = storage.active_source_blocks.as_ptr();
+    progress.recycle_traversal(storage, None);
+    progress.recycle_traversal(Default::default(), None);
+    let first = progress.take_parse_state().traversal.unwrap();
+    assert_eq!(first.active_source_blocks.as_ptr(), allocation);
+    assert!(progress.take_parse_state().traversal.is_none());
+}
+
+#[test]
 fn published_row_capacity_limits_parse_ahead_until_retirement() {
     use crate::support::decode_buffers::{DecodeBuffers, MAX_POOL_TOTAL_BYTES, MAX_UNIT_BYTES};
     let buffers = DecodeBuffers::new();
