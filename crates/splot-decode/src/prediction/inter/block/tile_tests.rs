@@ -249,7 +249,7 @@ fn committed_unit_buffers_return_to_the_decode_pool() {
     for frame in &mut frames {
         assert!(frame.reset(&buffers));
     }
-    let mut spent = super::ReconRowBuffers::default();
+    let mut spent = super::ReconRow::default();
     spent.residual_coeffs.reserve_exact(1024);
     let retained = spent.residual_coeffs.as_ptr();
     frames[0].return_row_buffers(spent);
@@ -395,7 +395,7 @@ fn superblock_coefficients_reserve_plane_coverage_once() {
     ] {
         let capacity = superblock_coefficient_capacity(16, chroma).expect("coefficient bound");
         assert_eq!(capacity, samples);
-        let mut row = ReconRowBuffers::default();
+        let mut row = ReconRow::default();
         row.reserve_unit(capacity).expect("reserve coefficients");
         assert!(row.entries.capacity() >= capacity / 16);
         assert!(row.residual_blocks.capacity() >= capacity / 16);
@@ -486,7 +486,7 @@ fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
     let mut progress = super::ParseProgress::default();
     assert!(progress.reset(&buffers));
 
-    let mut first = super::ReconRowBuffers::default();
+    let mut first = super::ReconRow::default();
     first.residual_coeffs.reserve_exact(16_384);
     first.entries.reserve_exact(1024);
     first.slots.reserve_exact(1024);
@@ -519,7 +519,7 @@ fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
         first.filter_records.tx_skip_records.capacity(),
     );
 
-    let mut second = super::ReconRowBuffers::default();
+    let mut second = super::ReconRow::default();
     second.residual_coeffs.reserve_exact(4096);
     let second_ptr = second.residual_coeffs.as_ptr();
 

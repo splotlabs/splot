@@ -67,7 +67,7 @@ impl<T: ReconSample> TileCommit<T> {
         motion: &MotionFieldUnits,
         temporal: &TemporalMvContext,
         context: &TileDecodeContext<'_, T>,
-    ) -> Result<ReconRowBuffers> {
+    ) -> Result<ReconRow> {
         row.return_terminal_error()?;
         if row.ordinal != self.next {
             return Err(invalid_inter_tile_scheduling_state());
@@ -99,7 +99,7 @@ impl<T: ReconSample> TileCommit<T> {
                 motion,
                 &shared,
             )?;
-            Ok(row.into_buffers())
+            Ok(row)
         })
     }
 
@@ -335,7 +335,6 @@ impl<T: ReconSample> ScheduledTileWorkspace<T> {
         &mut self,
         mut reference: InterReferenceState<T>,
     ) -> Result<Arc<InterReferenceState<T>>> {
-        // Only header parsing needs saved global motion. The worker has the resolved parameters.
         reference.header_state.saved_gm = None;
         let slot = match &mut self.reference {
             Some(output) => {
@@ -712,10 +711,10 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
     context: &TileDecodeContext<'_, T>,
     temporal: &TemporalMvContext,
     references: &crate::prediction::inter::PixelReferenceGate<'_, T>,
-    buffers: ReconRowBuffers,
+    mut row: ReconRow,
     motion: &MotionFieldUnits,
     commit: &mut TileCommit<T>,
-) -> Result<ReconRowBuffers> {
+) -> Result<ReconRow> {
     references.wait()?;
     let parse = context.parse();
     let temporal_view = temporal.view();
@@ -740,7 +739,6 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 workspace,
             );
         }
-        let mut row = ReconRow::from_buffers(buffers);
         let result = (|| {
             let mut parsed = 0;
             let mut reached_last = false;
@@ -799,7 +797,7 @@ pub(super) fn run_ordinary_tile<T: ReconSample>(
                 workspace,
             );
         }
-        result.map(|()| row.into_buffers())
+        result.map(|()| row)
     })
 }
 

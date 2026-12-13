@@ -6,7 +6,7 @@ use std::sync::Arc;
 pub(crate) use tile::TileWalkParams;
 pub(crate) use tile::publish_tile_geometry;
 pub(crate) use tile::{
-    InterReconScratchPool, ParseProgress, ReconRowBuffers, TileParseState,
+    InterReconScratchPool, ParseProgress, ReconRow, TileParseState,
     invalid_inter_tile_scheduling_state,
 };
 

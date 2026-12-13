@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 
 use crate::filters::wienerns_lr::FrameFilterRecordCapacities;
 use crate::prediction::inter::{
-    OwnedTrajectoryFields, OwnedTrajectoryScratch, ReconRowBuffers, StoredTemporalCell,
+    OwnedTrajectoryFields, OwnedTrajectoryScratch, ReconRow, StoredTemporalCell,
     TemporalMotionBlock, TemporalMvContext, TileParseState,
 };
 
@@ -148,7 +148,7 @@ pub(crate) struct DecodeBuffers {
     planes: Arc<splot_recon::PlanePool>,
     tile_records: Mutex<FrameFilterRecordCapacities>,
     /// Spent superblock units' row buffers, lent to the next unit parsed.
-    units: BufferPool<ReconRowBuffers>,
+    units: BufferPool<ReconRow>,
     /// Superblock units currently checked out across in-flight frames.
     live_units: AtomicUsize,
     active_commits: ActiveCommitTracker,
@@ -210,12 +210,12 @@ impl DecodeBuffers {
     }
 
     /// A spent unit's row buffers, if any is free.
-    pub(crate) fn take_unit_buffers(&self) -> Option<ReconRowBuffers> {
+    pub(crate) fn take_unit_buffers(&self) -> Option<ReconRow> {
         self.units.take()
     }
 
     /// Checks out row buffers for one parsed superblock unit and returns a lease that tracks it as live until committed or dropped.
-    pub(crate) fn checkout_unit_buffers(self: &Arc<Self>) -> (ReconRowBuffers, LiveUnitLease) {
+    pub(crate) fn checkout_unit_buffers(self: &Arc<Self>) -> (ReconRow, LiveUnitLease) {
         let buffers = self.take_unit_buffers().unwrap_or_default();
         self.live_units.fetch_add(1, Ordering::AcqRel);
         (buffers, LiveUnitLease(Arc::clone(self)))
@@ -243,7 +243,7 @@ impl DecodeBuffers {
     }
 
     /// Takes back a committed unit's row buffers, dropping empty, oversized, or overflow buffers so a burst cannot pin unbounded memory.
-    pub(crate) fn give_unit_buffers(&self, buffers: ReconRowBuffers) {
+    pub(crate) fn give_unit_buffers(&self, buffers: ReconRow) {
         let bytes = buffers.allocated_bytes();
         self.units
             .give_bounded(buffers, bytes, MAX_POOLED_UNITS, MAX_UNIT_BYTES);
@@ -341,15 +341,15 @@ mod tests {
     #[test]
     fn unit_buffer_pool_rejects_empty_oversized_and_overflow_units() {
         let buffers = DecodeBuffers::new();
-        buffers.give_unit_buffers(ReconRowBuffers::default());
+        buffers.give_unit_buffers(ReconRow::default());
         assert!(buffers.take_unit_buffers().is_none());
-        let mut oversized = ReconRowBuffers::default();
+        let mut oversized = ReconRow::default();
         oversized.reserve_for_test((MAX_UNIT_BYTES / size_of::<i32>()) + 1);
         assert!(oversized.allocated_bytes() > MAX_UNIT_BYTES);
         buffers.give_unit_buffers(oversized);
         assert!(buffers.take_unit_buffers().is_none());
         for _ in 0..(MAX_POOLED_UNITS + 8) {
-            let mut unit = ReconRowBuffers::default();
+            let mut unit = ReconRow::default();
             unit.reserve_for_test(64);
             buffers.give_unit_buffers(unit);
         }
@@ -363,7 +363,7 @@ mod tests {
     fn live_units_track_checkout_return_and_drop_without_leaking() {
         let buffers = DecodeBuffers::new();
         assert_eq!(buffers.live_units(), 0);
-        buffers.give_unit_buffers(ReconRowBuffers::default());
+        buffers.give_unit_buffers(ReconRow::default());
         assert_eq!(buffers.live_units(), 0);
         let (mut returned, returned_lease) = buffers.checkout_unit_buffers();
         returned.reserve_for_test(64);
