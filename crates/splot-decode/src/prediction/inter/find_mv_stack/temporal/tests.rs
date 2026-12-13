@@ -130,14 +130,18 @@ fn odd_origin_warp_block_stores_round2_cells_sampled_at_its_own_rows() {
         [MotionVector::ZERO; 2],
         [Some(params), None],
     );
-    let refs = BlockRefs {
-        slots: [0, 0],
-        swap: false,
-    };
+    let mut field =
+        TemporalMotionField::new_with_metadata(32, 32, true, (128, 128), &[Some(2)]).unwrap();
+    field.record_block(block);
     let mut cells = Vec::new();
-    visit_temporal_block_cells(block, refs, 16, 16, |y8, x8, cell| {
-        cells.extend(x8.map(|x8| (y8, x8, cell.mvs[0])));
-    });
+    for y in 0..16 {
+        for x in 0..16 {
+            let cell = field.cell(y, x).unwrap();
+            if cell.ref_indices[0] == 0 {
+                cells.push((y, x, cell.mvs[0]));
+            }
+        }
+    }
     let expected: Vec<_> = [(1, 2, 3, 5), (1, 3, 3, 7), (2, 2, 5, 5), (2, 3, 5, 7)]
         .map(|(y8, x8, row, col)| {
             (
@@ -149,6 +153,30 @@ fn odd_origin_warp_block_stores_round2_cells_sampled_at_its_own_rows() {
         .to_vec();
     assert_eq!(cells, expected);
     assert_ne!(expected[0].2, expected[2].2);
+
+    let layout = MotionFieldLayout::new(32, 32, 16).unwrap();
+    let mut band = TemporalMotionBand::vacant(layout, &field.metadata());
+    band.reset(layout, &field.metadata(), 1).unwrap();
+    let crossing = TemporalMotionBlock::new(
+        15,
+        5,
+        4,
+        4,
+        32,
+        32,
+        4,
+        [Some(2), None],
+        [MotionVector::ZERO; 2],
+        [Some(params), None],
+    );
+    band.record_blocks(&[crossing]).unwrap();
+    for (x8, col) in [(2, 5), (3, 7)] {
+        let cell = TemporalMotionCell::load(band.row(8).unwrap()[x8]);
+        assert_eq!(
+            cell.mvs[0],
+            compress_tmvp_mv(warp_sub_mv_at(params, 15, 5, 17, col))
+        );
+    }
 }
 
 fn tip_context(

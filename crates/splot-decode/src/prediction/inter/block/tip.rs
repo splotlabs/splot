@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::DecodeHeaderStateError;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use splot_core::headers::frame::RESTRICTED_ORDER_HINT;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_recon::{CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrame, ReconError};
@@ -170,7 +171,6 @@ pub struct TipReconstructScratch {
 pub(crate) struct TipOutputScratch {
     bands: Vec<TipBandSlot>,
     rows: Vec<(usize, usize)>,
-    motion: Option<super::temporal::MotionFieldUnits>,
 }
 
 /// TIP frames return both buffers together when the last reader releases the task.
@@ -178,6 +178,8 @@ pub(crate) type TipSpares = parking_lot::Mutex<Vec<(TipOutputScratch, TemporalMv
 
 #[derive(Debug)]
 struct TipBandSlot {
+    /// The first strip of each motion band counts the strips that finished.
+    finished: AtomicUsize,
     rect: splot_recon::PlaneRect,
     bounds: std::sync::OnceLock<super::row_gate::RowReferenceBounds>,
     work: parking_lot::Mutex<TipOutputBand>,
@@ -857,14 +859,25 @@ pub(in crate::prediction::inter) fn reconstruct_output<T: ReconSample>(
     Ok((frame, motion_field))
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The stage owns one inline plan and needs no per-frame allocation."
+)]
+enum TipMotion {
+    Inline(parking_lot::Mutex<Option<TemporalMotionField>>),
+    Scheduled {
+        handle: MotionFieldHandle,
+        plan: super::super::find_mv_stack::TemporalBandPlan,
+    },
+}
+
 pub(crate) struct TipOutputStages<T: ReconSample> {
     temporal: TemporalMvContext,
     output: TipOutputScratch,
     info: splot_recon::DecodedFrameInfo,
     progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
-    motion: super::temporal::MotionFieldUnits,
-    plan: Option<super::super::find_mv_stack::TemporalBandPlan>,
-    folded: core::sync::atomic::AtomicUsize,
+    motion: TipMotion,
+    folded: AtomicUsize,
     placed: PlacedInterBlock,
     parts: usize,
     band_w: usize,
@@ -927,14 +940,15 @@ impl<T: ReconSample> TipOutputStages<T> {
         );
         let tip_pair =
             super::super::find_mv_stack::tip_reference_pair_from_hints(current_order_hint, &hints);
-        let plan = if publish.is_some() {
+        let scheduled = if let Some(handle) = publish {
             let (metadata, layouts) =
                 scheduled_motion_field_inputs(&reference.ref_motion_fields, ref_frame_idx)?;
             let fill_holes = inter
                 .allow_tip_hole_fill
                 .ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?;
             let pair = tip_pair.ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-            Some(
+            Some((
+                handle,
                 temporal
                     .begin_banded_refresh(
                         geometry.motion_layout(),
@@ -949,7 +963,7 @@ impl<T: ReconSample> TipOutputStages<T> {
                         fill_holes,
                     )
                     .ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?,
-            )
+            ))
         } else {
             let ref_motion_fields = reference.resolve_motion_fields(ref_frame_idx)?;
             temporal.refresh_from_references(
@@ -967,7 +981,7 @@ impl<T: ReconSample> TipOutputStages<T> {
         let global_mv = inter
             .tip_global_mv
             .ok_or(DecodeHeaderStateError::IncompleteTipOutput)?;
-        let band_h = if publish.is_some() {
+        let band_h = if scheduled.is_some() {
             geometry.motion_layout().band_rows8() * 8
         } else {
             TIP_OUTPUT_BAND_LUMA_ROWS
@@ -1000,7 +1014,7 @@ impl<T: ReconSample> TipOutputStages<T> {
             },
         };
         output.rows.clear();
-        let columns = if publish.is_some() {
+        let columns = if scheduled.is_some() {
             width.div_ceil(band_w)
         } else {
             1
@@ -1018,8 +1032,10 @@ impl<T: ReconSample> TipOutputStages<T> {
                 if let Some(slot) = output.bands.get_mut(output.rows.len()) {
                     slot.rect = rect;
                     slot.bounds.take();
+                    *slot.finished.get_mut() = 0;
                 } else {
                     output.bands.push(TipBandSlot {
+                        finished: AtomicUsize::new(0),
                         rect,
                         bounds: std::sync::OnceLock::new(),
                         work: parking_lot::Mutex::default(),
@@ -1029,44 +1045,37 @@ impl<T: ReconSample> TipOutputStages<T> {
             }
         }
         progress.begin(&output.rows)?; // § 7.10.6 predicts every coded sample of these rows before the freeze
-        let band_count = output.rows.len();
-        let mut motion = output.motion.take().unwrap_or_else(|| {
-            super::temporal::MotionFieldUnits::new(TemporalMotionField::empty())
-        });
-        match publish {
-            Some(handle) => {
-                if height.div_ceil(band_h) != handle.layout().band_count() {
-                    return Err(DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
-                }
-                motion.reset_publishing(
-                    geometry.motion_field_header(&hints),
-                    band_count,
-                    parts,
-                    handle,
-                )?;
+        let motion = if let Some((handle, plan)) = scheduled {
+            if height.div_ceil(band_h) != handle.layout().band_count() {
+                return Err(DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
             }
-            None => motion.reset(
-                geometry
-                    .new_motion_field(
-                        &hints,
-                        progress
-                            .buffers()
-                            .map(|buffers| Arc::clone(buffers.temporal_cells())),
-                    )
-                    .ok_or(ReconError::WorkspaceAllocationFailed {
-                        plane: splot_recon::PlaneId::Y,
-                        context: "TIP-output motion field",
-                    })?,
-            ),
-        }
+            handle.begin_units(
+                geometry.motion_field_header(&hints),
+                output.rows.len(),
+                parts,
+            )?;
+            TipMotion::Scheduled { handle, plan }
+        } else {
+            let field = geometry
+                .new_motion_field(
+                    &hints,
+                    progress
+                        .buffers()
+                        .map(|buffers| Arc::clone(buffers.temporal_cells())),
+                )
+                .ok_or(ReconError::WorkspaceAllocationFailed {
+                    plane: splot_recon::PlaneId::Y,
+                    context: "TIP-output motion field",
+                })?;
+            TipMotion::Inline(parking_lot::Mutex::new(Some(field)))
+        };
         Ok(Self {
             temporal,
             output,
             info,
             progress,
             motion,
-            plan,
-            folded: core::sync::atomic::AtomicUsize::new(0),
+            folded: AtomicUsize::new(0),
             placed,
             parts,
             band_w,
@@ -1079,15 +1088,15 @@ impl<T: ReconSample> TipOutputStages<T> {
     }
 
     pub(crate) fn projected_bands(&self) -> usize {
-        self.plan
-            .as_ref()
-            .map_or(0, super::super::find_mv_stack::TemporalBandPlan::len)
+        match &self.motion {
+            TipMotion::Inline(_) => 0,
+            TipMotion::Scheduled { plan, .. } => plan.len(),
+        }
     }
 
     pub(crate) fn projection_ready(&self, index: usize, reference: &ReferenceMetadata) -> bool {
-        self.plan
-            .as_ref()
-            .is_some_and(|plan| plan.sources_settled(index, &reference.ref_motion_fields))
+        matches!(&self.motion, TipMotion::Scheduled { plan, .. }
+            if plan.sources_settled(index, &reference.ref_motion_fields))
     }
 
     pub(crate) fn project(
@@ -1097,10 +1106,9 @@ impl<T: ReconSample> TipOutputStages<T> {
         core: &FrameHeaderCore,
         reference: &InterReferenceState<T>,
     ) -> Result<()> {
-        let plan = self
-            .plan
-            .as_ref()
-            .ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+        let TipMotion::Scheduled { plan, .. } = &self.motion else {
+            return Err(DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
+        };
         super::tile::project_temporal_band(
             backend,
             plan,
@@ -1141,7 +1149,7 @@ impl<T: ReconSample> TipOutputStages<T> {
         core: &FrameHeaderCore,
         reference: &InterReferenceState<T>,
     ) -> bool {
-        self.plan.is_none()
+        matches!(self.motion, TipMotion::Inline(_))
             || self
                 .output
                 .bands
@@ -1156,13 +1164,41 @@ impl<T: ReconSample> TipOutputStages<T> {
                 })
     }
 
-    fn fold(&self, index: usize, records: &mut Vec<TemporalMotionBlock>) -> Result<()> {
-        self.motion.fold_unit(index, records)?;
-        records.clear();
-        self.folded
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        self.motion.unit_landed_for(index);
-        Ok(())
+    fn fold(
+        &self,
+        index: usize,
+        records: &[TemporalMotionBlock],
+    ) -> Result<Option<TemporalMotionField>> {
+        match &self.motion {
+            TipMotion::Inline(field) => {
+                let mut field = field.lock();
+                field
+                    .as_mut()
+                    .ok_or(DecodeHeaderStateError::IncompleteTipOutput)?
+                    .record_blocks(records);
+                if self.folded.fetch_add(1, Ordering::AcqRel) + 1 == self.band_count() {
+                    return Ok(field.take());
+                }
+            }
+            TipMotion::Scheduled { handle, .. } => {
+                let band = index / self.parts;
+                let first = band * self.parts;
+                let strips = self.parts.min(self.band_count() - first);
+                handle.fold_band(band, records)?;
+                if self.output.bands[first]
+                    .finished
+                    .fetch_add(1, Ordering::AcqRel)
+                    + 1
+                    == strips
+                {
+                    handle.publish_builder_band(band);
+                }
+                if self.folded.fetch_add(1, Ordering::AcqRel) + 1 == self.band_count() {
+                    handle.publish_whole_from_bands();
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn band(
@@ -1208,12 +1244,7 @@ impl<T: ReconSample> TipOutputStages<T> {
         self.predict_band(
             backend, &mut band, rect, &mut sink, sequence, core, reference,
         )?;
-        self.fold(index, &mut band.records)?;
-        Ok(
-            (self.folded.load(core::sync::atomic::Ordering::Acquire) == self.output.rows.len())
-                .then(|| self.motion.take_field())
-                .flatten(),
-        )
+        self.fold(index, &band.records)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1270,22 +1301,14 @@ impl<T: ReconSample> TipOutputStages<T> {
     }
 
     pub(crate) fn check_complete(&self) -> Result<()> {
-        if self.folded.load(core::sync::atomic::Ordering::Acquire) != self.output.rows.len() {
+        if self.folded.load(Ordering::Acquire) != self.output.rows.len() {
             return Err(DecodeHeaderStateError::IncompleteTipOutput.into());
         }
         Ok(())
     }
 
     pub(crate) fn into_spares(self) -> (TipOutputScratch, TemporalMvContext) {
-        let Self {
-            temporal,
-            mut output,
-            mut motion,
-            ..
-        } = self;
-        motion.retire();
-        output.motion = Some(motion);
-        (output, temporal)
+        (self.output, self.temporal)
     }
 
     pub(crate) fn finish(self) -> Result<(TipOutputScratch, TemporalMvContext)> {
@@ -1378,6 +1401,89 @@ mod tests {
         };
 
         assert_eq!(decode(1)?, decode(4)?);
+        Ok(())
+    }
+
+    #[test]
+    fn lower_tip_strip_waits_for_the_upper_strip_after_reuse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::prediction::inter::{
+            FrameDecodeGeometry, MotionFieldHandle, ReferenceMetadata, test_support,
+        };
+        use splot_core::headers::frame::{
+            RefSlotFacts, RefSlotState, ReferenceHeaderState, TipGlobalMv,
+        };
+        let (sequence, mut core) =
+            test_support::fixture_sequence_and_key_core(TIP_FAMILIES_FIXTURE);
+        core.frame_is_intra = Some(false);
+        core.frame_type = Some(FrameType::Inter);
+        core.frame_size.as_mut().unwrap().width = 512;
+        core.order_hint = Some(2);
+        let inter = core.inter.get_or_insert_with(InterControl::default);
+        inter.ref_frame_idx = [0, 1].into_iter().collect();
+        inter.tip_frame_mode = Some(TipFrameMode::AsOutput);
+        inter.allow_tip_hole_fill = Some(false);
+        inter.tip_global_mv = Some(TipGlobalMv::default());
+        let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Eight, false)?;
+        let layout = geometry.motion_layout();
+        let mut reference = ReferenceMetadata {
+            header_state: ReferenceHeaderState::empty(2),
+            ..Default::default()
+        };
+        let hints = [1, 3];
+        reference.ref_motion_fields = super::RefSlots::from_iter_checked(
+            hints.into_iter().enumerate().map(|(slot, hint)| {
+                reference.header_state.slots[slot] =
+                    RefSlotState::Valid(RefSlotFacts::minimal(512, 64, hint));
+                let handle = MotionFieldHandle::pending_with_layout(layout);
+                handle.publish_metadata(geometry.motion_field_header(&[Some(hint)]).metadata());
+                Some(handle)
+            }),
+        )
+        .unwrap();
+        let mut spares = None;
+        for _ in 0..2 {
+            let handle = MotionFieldHandle::pending_with_layout(layout);
+            let progress =
+                crate::pipeline::frame_progress::FrameProgress::<u8>::new(geometry.info())?;
+            let stages = crate::test_support::with_auto_backend!(backend => {
+                super::TipOutputStages::init(
+                    backend,
+                    spares,
+                    super::Arc::new(progress),
+                    &sequence,
+                    &core,
+                    &reference,
+                    geometry,
+                    super::ByteOffset::new(0),
+                    Some(handle.clone()),
+                )
+            })?;
+            assert_eq!(stages.output.rows, [(0, 32), (32, 64)]);
+            let record = |strip: usize| {
+                super::TemporalMotionBlock::new(
+                    strip * 8,
+                    0,
+                    2,
+                    2,
+                    16,
+                    128,
+                    2,
+                    [Some(hints[strip]), None],
+                    [super::MotionVector::ZERO; 2],
+                    [None, None],
+                )
+            };
+            stages.fold(1, &[record(1)])?;
+            assert!(handle.band_publication(0).is_none());
+            assert!(handle.field().is_none());
+            stages.fold(0, &[record(0)])?;
+            assert!(handle.band(0).is_some());
+            let field = handle.field().unwrap();
+            assert_eq!(field.stored_cell(0, 0).unwrap()[0], 0);
+            assert_eq!(field.stored_cell(4, 0).unwrap()[0], 1);
+            spares = Some(stages.finish()?);
+        }
         Ok(())
     }
 

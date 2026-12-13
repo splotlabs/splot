@@ -16,7 +16,6 @@ pub use admission::{ScheduledTileRecon, ScheduledTileWorkspace};
 pub(super) use admission::{prepare_scheduled_tile, project_temporal_band};
 
 use super::super::MotionFieldHandle;
-use super::temporal::MotionFieldUnits;
 use crate::prediction::TileGridConstructionError;
 use crate::support::decode_buffers::DecodeBuffers;
 use crate::tile::block_context::FrameTileCtx;
@@ -1821,7 +1820,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
     mut cdef_state: CdefState,
     mut gdf_state: GdfState,
     mut ccso_state: CcsoState,
-    motion_field: TemporalMotionField,
+    mut motion_field: TemporalMotionField,
     mut segment_ids: Option<&mut FrameSegmentIdMap>,
 ) -> Result<(
     TileDecodeScratch<T>,
@@ -1837,7 +1836,6 @@ pub(super) fn decode_tiles<T: ReconSample>(
         ..
     } = params;
     frame_filter_records.clear();
-    let motion = MotionFieldUnits::new(motion_field);
     let mut decoded_any = false;
     let single_tile = plan.work_units().len() == 1;
     let mut block_decoded = TileBlockDecodedState::default();
@@ -1940,9 +1938,10 @@ pub(super) fn decode_tiles<T: ReconSample>(
                     scratch,
                     Some(&mut workspace),
                     &mut block_decoded,
-                    &motion,
                     &shared,
                 )?;
+                motion_field.record_blocks(&row.temporal);
+                row.temporal.clear();
             }
             if !reached_last {
                 return Err(invalid_inter_tile_scheduling_state());
@@ -1989,7 +1988,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
             cdef_state,
             gdf_state,
             ccso_state,
-            motion_field: motion.into_field(),
+            motion_field,
         },
     ))
 }

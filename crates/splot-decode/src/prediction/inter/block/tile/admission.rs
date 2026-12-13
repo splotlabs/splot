@@ -26,38 +26,6 @@ struct TileCommit<T: ReconSample> {
     decoded_any: bool,
 }
 
-impl<T: ReconSample> TileCommit<T> {
-    fn replay(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-        mut row: ReconRow,
-        tile_offset: ByteOffset,
-        motion: &MotionFieldUnits,
-        temporal: &TemporalMvContext,
-        context: &TileDecodeContext<'_, T>,
-    ) -> Result<ReconRow> {
-        if row.ordinal != self.next {
-            return Err(invalid_inter_tile_scheduling_state());
-        }
-        let shared = context.recon(tile_offset, temporal);
-        let workspace = self.workspace.as_mut();
-        self.ordered.with_installed(|scratch| {
-            pixel_commit::replay_recon_row::<T, false>(
-                backend,
-                &mut row,
-                &mut self.next,
-                &mut self.decoded_any,
-                scratch,
-                workspace,
-                &mut self.block_decoded,
-                motion,
-                &shared,
-            )?;
-            Ok(row)
-        })
-    }
-}
-
 struct ScheduledFrontier<T: ReconSample> {
     sealed: Option<crate::pipeline::frame_progress::FrontierRows<T>>,
     sealed_rows: usize,
@@ -175,7 +143,7 @@ struct TileRecon<T: ReconSample> {
     bounds: splot_recon::PlaneRect,
     workers: Arc<InterReconScratchPool<T>>,
     prepass_block_decoded: TileBlockDecodedState,
-    motion: MotionFieldUnits,
+    motion: MotionFieldHandle,
     params: TileWalkParams,
     quantizer: FrameQuantizerSnapshot,
     temporal: Arc<TemporalMvContext>,
@@ -204,7 +172,6 @@ pub struct ScheduledTileWorkspace<T: ReconSample> {
     ordered: Option<Box<deferred_recon::InterReconScratch<T>>>,
     grids: Vec<NeighbourMvGrid>,
     resolve_states: Vec<TileResolveState>,
-    motion: Option<MotionFieldUnits>,
     batches: Vec<ReconBatch<T>>,
     filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
     reference: Option<Arc<InterReferenceState<T>>>,
@@ -403,42 +370,62 @@ impl<T: ReconSample> TileRecon<T> {
             self.ref_frame_idx.as_slice(),
         );
         let _quantizer_scopes = self.quantizer.install_frame();
-        for mut ready in batch.drain(..) {
-            let tile = self
-                .geometry
-                .tiles
-                .get(ready.row.tile)
-                .ok_or_else(invalid_inter_tile_scheduling_state)?;
-            if commit.block_decoded_tile != Some(ready.row.tile) {
-                super::reset_tile_block_decoded(
-                    &mut commit.block_decoded,
-                    self.sequence.general.chroma_format_idc,
-                    &self.params,
-                    tile.mi_cols.end,
-                    tile.mi_rows.end,
-                )?;
-                commit.block_decoded_tile = Some(ready.row.tile);
-            }
-            if let Some(surface) = ready.surface.take() {
-                if ready.surface_written {
-                    let workspace = commit
-                        .workspace
-                        .as_mut()
-                        .ok_or_else(invalid_inter_tile_scheduling_state)?;
-                    surface.publish_into(workspace)?;
+        commit.ordered.with_installed(|scratch| -> Result<()> {
+            for mut ready in batch.drain(..) {
+                let tile = self
+                    .geometry
+                    .tiles
+                    .get(ready.row.tile)
+                    .ok_or_else(invalid_inter_tile_scheduling_state)?;
+                if commit.block_decoded_tile != Some(ready.row.tile) {
+                    super::reset_tile_block_decoded(
+                        &mut commit.block_decoded,
+                        self.sequence.general.chroma_format_idc,
+                        &self.params,
+                        tile.mi_cols.end,
+                        tile.mi_rows.end,
+                    )?;
+                    commit.block_decoded_tile = Some(ready.row.tile);
                 }
-                self.workers.give_surface(surface, worker);
+                if let Some(surface) = ready.surface.take() {
+                    if ready.surface_written {
+                        let workspace = commit
+                            .workspace
+                            .as_mut()
+                            .ok_or_else(invalid_inter_tile_scheduling_state)?;
+                        surface.publish_into(workspace)?;
+                    }
+                    self.workers.give_surface(surface, worker);
+                }
+                let shared = context.recon(tile.tile_offset, &self.temporal);
+                let row = &mut ready.row;
+                if row.ordinal != commit.next {
+                    return Err(invalid_inter_tile_scheduling_state());
+                }
+                pixel_commit::replay_recon_row::<T, false>(
+                    backend,
+                    row,
+                    &mut commit.next,
+                    &mut commit.decoded_any,
+                    scratch,
+                    commit.workspace.as_mut(),
+                    &mut commit.block_decoded,
+                    &shared,
+                )?;
+                let trailing_unit = self.unit_count - 1;
+                if row.ordinal < trailing_unit {
+                    self.motion.commit_ordered_unit(
+                        row.ordinal,
+                        trailing_unit,
+                        self.units_per_row,
+                        &row.temporal,
+                    )?;
+                }
+                row.temporal.clear();
+                parse_progress.return_row_buffers(ready.row);
             }
-            let spent = commit.replay(
-                backend,
-                ready.row,
-                tile.tile_offset,
-                &self.motion,
-                &self.temporal,
-                &context,
-            )?;
-            parse_progress.return_row_buffers(spent);
-        }
+            Ok(())
+        })?;
         *slot.rows.lock() = batch;
         let terminal = commit.next == self.unit_count;
         let closed_rows = closed_frontier_rows(
@@ -469,7 +456,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
 
     pub(crate) fn retire_into(mut self, reusable: &mut ScheduledTileWorkspace<T>) {
         retire_batches(&mut self.recon.batches[..self.recon.batch_count]);
-        self.recon.motion.retire();
         let resolve = self.resolve.into_inner();
         let mut filters = core::mem::take(&mut self.frontier.get_mut().spare_filters);
         filters.clear();
@@ -488,7 +474,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             ordered,
             grids: resolve.grids,
             resolve_states: resolve.states,
-            motion: Some(self.recon.motion),
             batches: self.recon.batches,
             filters,
             reference: Some(self.recon.reference),
@@ -1121,8 +1106,8 @@ fn prepare_scheduled_motion(
     motion_field: TemporalMotionField,
     units: usize,
     units_per_row: usize,
-    motion_handle: MotionFieldHandle,
-) -> Result<(Vec<NeighbourMvGrid>, MotionFieldUnits)> {
+    motion_handle: &MotionFieldHandle,
+) -> Result<Vec<NeighbourMvGrid>> {
     let grids = &mut reusable.grids;
     grids.truncate(tiles.len());
     grids
@@ -1138,13 +1123,8 @@ fn prepare_scheduled_motion(
         )
         .map_err(|error| inter_tile_grid_error(&error, "inter admission MV grid"))?;
     }
-    let motion = if let Some(mut motion) = reusable.motion.take() {
-        motion.reset_publishing(motion_field, units, units_per_row, motion_handle)?;
-        motion
-    } else {
-        MotionFieldUnits::publishing(motion_field, units, units_per_row, motion_handle)?
-    };
-    Ok((core::mem::take(&mut reusable.grids), motion))
+    motion_handle.begin_units(motion_field, units, units_per_row)?;
+    Ok(core::mem::take(grids))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1178,14 +1158,14 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
         .min(params.mi_cols)
         .saturating_sub(geometry.mi_cols.start)
         .div_ceil(params.sb_h4);
-    let (resolve_grids, motion) = prepare_scheduled_motion(
+    let resolve_grids = prepare_scheduled_motion(
         reusable,
         &geometry.tiles,
         params.sb_h4,
         motion_field,
         unit_count.saturating_sub(1),
         units_per_row,
-        motion_handle,
+        &motion_handle,
     )?;
     if unit_count == 0 {
         return Err(invalid_inter_tile_scheduling_state());
@@ -1272,7 +1252,7 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
             bounds,
             workers,
             prepass_block_decoded,
-            motion,
+            motion: motion_handle,
             params,
             quantizer,
             temporal,
@@ -1586,7 +1566,7 @@ mod tests {
             field,
             0,
             1,
-            handle,
+            &handle,
         );
 
         assert!(matches!(
@@ -1619,7 +1599,7 @@ mod tests {
             field,
             0,
             1,
-            handle,
+            &handle,
         )
         .map_err(|_| "valid scheduled motion")?;
 
@@ -1761,7 +1741,6 @@ mod tests {
             crate::prediction::inter::test_support::fixture_sequence_and_key_core(FIXTURE);
         let reference = super::InterReferenceState::<u8>::empty().expect("refs");
         let ref_facts = super::super::FrameRefFacts::new(&core, &reference, &[], 0);
-        let motion = super::MotionFieldUnits::new(super::TemporalMotionField::empty());
         let temporal = super::TemporalMvContext::empty();
         let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
             .expect("backend")
@@ -1795,7 +1774,6 @@ mod tests {
             &mut scratch,
             None,
             &mut block_decoded,
-            &motion,
             &shared,
         );
         assert!(empty_result.is_ok());
@@ -1819,7 +1797,6 @@ mod tests {
             &mut scratch,
             None,
             &mut block_decoded,
-            &motion,
             &shared,
         );
         assert!(matches!(
