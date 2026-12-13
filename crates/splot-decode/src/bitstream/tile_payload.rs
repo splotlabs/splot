@@ -27,7 +27,9 @@ use core::fmt;
 use std::sync::Arc;
 
 pub use cdf::{TileCdfError, TileCdfPolicyInput, TileCdfWorkUnitBoundary, tile_cdf_save_policy};
-use splot_core::headers::tile_group::{TileFramingDefect, TileGroupFraming};
+use splot_core::headers::tile_group::{
+    RecordedFrameHeaderBits, TileFramingDefect, TileGroupFraming,
+};
 use splot_core::segment::MAX_SEGMENTS;
 use splot_core::span::{ByteOffset, ByteSpan};
 use splot_core::symbol::CdfUpdateMode;
@@ -374,6 +376,7 @@ impl<'a> DecodeTilePayloadPlan<'a> {
 }
 
 pub(crate) struct TilePayloadScratch {
+    pub(crate) header: RecordedFrameHeaderBits,
     pub(crate) framing: TileGroupFraming,
     pub(crate) work_units: Vec<DecodeTileWorkUnit>,
     pub(crate) continuation_work_units: Vec<DecodeTileWorkUnit>,
@@ -383,6 +386,7 @@ pub(crate) struct TilePayloadScratch {
 impl Default for TilePayloadScratch {
     fn default() -> Self {
         Self {
+            header: RecordedFrameHeaderBits::from_parsed_prefix(Vec::new(), 0),
             framing: TileGroupFraming::empty(),
             work_units: Vec::new(),
             continuation_work_units: Vec::new(),

@@ -511,8 +511,8 @@ pub(crate) fn plan_derived_tile_payload_boundary_with_scratch<'payload>(
     let super::TilePayloadScratch {
         framing,
         work_units,
-        continuation_work_units: _,
         tile_cdfs,
+        ..
     } = scratch;
     let boundary_input = TilePayloadBoundaryInput::new(
         payload,
