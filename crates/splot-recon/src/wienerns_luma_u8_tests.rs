@@ -34,7 +34,6 @@ fn kernel_timing_wiener_luma_packed_rows() {
     let rows: [&[u8]; H + 2 * R] = core::array::from_fn(|i| &samples[i * PAD..(i + 1) * PAD]);
     let coeffs = [[1; WIENER_NS_LUMA_COEFFS], [-2; WIENER_NS_LUMA_COEFFS]];
     let cells = [0, 1, 0, 1, 0, 1, 0, 1];
-    let by_sample: [usize; W * H] = core::array::from_fn(|i| usize::from(cells[i % W / 4]));
     let layout = LumaSubclassLayout::Cells {
         values: &cells,
         cols: cells.len(),
@@ -49,7 +48,6 @@ fn kernel_timing_wiener_luma_packed_rows() {
         output_stride: STRIDE,
         bit_depth: depth,
         coeffs_by_class: &coeffs,
-        subclasses: Some(&by_sample),
     };
     let mut prepared = WienerNsLumaScratch::default();
     let context = prepare_luma_padded(
@@ -62,7 +60,7 @@ fn kernel_timing_wiener_luma_packed_rows() {
     )
     .unwrap();
     let mut expected = [GUARD; H * STRIDE + 2];
-    reference_luma(&mut expected[1..], &filter, &rows);
+    reference_luma(&mut expected[1..], &filter, Some(&cells), &rows);
     let hash = fingerprint(
         samples
             .iter()
@@ -234,7 +232,7 @@ fn kernel_vectors_match_the_scalar_sum() {
             width,
             height
         ));
-        let prepared = luma.prepare(test_backend(), width, &coeffs, layout);
+        let prepared = luma.prepare(test_backend(), width, &coeffs);
         if case == 1 && packed_token(test_backend()).is_some() {
             assert!(prepared);
         }
@@ -262,7 +260,7 @@ fn kernel_vectors_match_the_scalar_sum() {
                         LumaSubclassLayout::Cells { values, cols } => {
                             usize::from(values[(y / 4) * cols + x / 4])
                         }
-                        _ => 0,
+                        LumaSubclassLayout::Uniform => 0,
                     };
                     let c = &coeffs[class];
                     let at = |dy: isize, dx: isize| {

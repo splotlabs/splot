@@ -46,12 +46,14 @@ impl CcsoState {
             .ok_or_else(selectable_state_error)?;
         let window = self.window.tile(&mi_rows, &mi_cols, unit_mi);
         let len = window.len().ok_or_else(selectable_state_error)?;
-        let planes = [
+        for (i, plane) in [
             splot_recon::PlaneId::Y,
             splot_recon::PlaneId::U,
             splot_recon::PlaneId::V,
-        ];
-        for (i, plane) in planes.into_iter().enumerate() {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let b = &mut spare_blocks[i];
             b.clear();
             b.try_reserve_exact(len)
@@ -87,19 +89,19 @@ impl CcsoState {
             return Ok(Self::inactive_with(blocks));
         }
         let shift = ccso_mi_width_log2(sequence, core)?;
-        let plane_enabled = std::array::from_fn(|p| {
-            ccso.and_then(|c| c.planes.get(p))
-                .is_some_and(|x| x.ccso_planes)
-        });
-        let sb_reuse = std::array::from_fn(|p| {
-            ccso.and_then(|c| c.planes.get(p))
-                .is_some_and(|x| x.sb_reuse_ccso)
-        });
+        let flag = |f: fn(&splot_core::headers::frame::CcsoPlaneParams) -> bool| {
+            std::array::from_fn(|p| ccso.and_then(|c| c.planes.get(p)).is_some_and(f))
+        };
+        let unit_mi = 1usize
+            .checked_shl(shift)
+            .ok_or_else(selectable_state_error)?;
+        let (r, c) = (mi_rows.div_ceil(unit_mi), mi_cols.div_ceil(unit_mi));
+        let cells = r.checked_mul(c).ok_or_else(selectable_state_error)?;
         let mut state = Self::active(
             shift,
-            plane_enabled,
-            sb_reuse,
-            ccso_grid(mi_rows, mi_cols, shift)?,
+            flag(|x| x.ccso_planes),
+            flag(|x| x.sb_reuse_ccso),
+            (r, c, cells),
             blocks,
         )?;
         state.reuse_offset = tile_offset;
@@ -298,20 +300,25 @@ impl CcsoState {
         &mut self,
         sources: [Option<&CcsoUnitGrid>; CCSO_PLANES],
     ) -> Result<()> {
+        let err = || ccso_reuse_error(self.reuse_offset);
         for (plane, source) in sources.into_iter().enumerate() {
             if !self.sb_reuse[plane] {
                 continue;
             }
-            let grid = source.ok_or_else(|| ccso_reuse_error(self.reuse_offset))?;
-            let blocks = grid
-                .plane_blocks(plane)
-                .ok_or_else(|| ccso_reuse_error(self.reuse_offset))?;
-            if grid.shift() != self.shift
-                || grid.grid_rows() != self.window.rows
-                || grid.grid_cols() != self.window.cols
-                || blocks.len() != self.blocks[plane].len()
-            {
-                return Err(ccso_reuse_error(self.reuse_offset));
+            let grid = source.ok_or_else(err)?;
+            let blocks = grid.plane_blocks(plane).ok_or_else(err)?;
+            if (
+                grid.shift(),
+                grid.grid_rows(),
+                grid.grid_cols(),
+                blocks.len(),
+            ) != (
+                self.shift,
+                self.window.rows,
+                self.window.cols,
+                self.blocks[plane].len(),
+            ) {
+                return Err(err());
             }
             self.blocks[plane].copy_from_slice(blocks);
         }
@@ -360,14 +367,6 @@ pub fn ccso_mi_width_log2(sequence: &SequenceHeader, core: &FrameHeaderCore) -> 
         .chain(tile.mi_row_starts.iter().take(tile.tile_rows as usize))
         .fold(0u32, |acc, &s| acc | s);
     Ok(alignment.trailing_zeros().clamp(4, 6) + 2 - MI_SIZE_LOG2)
-}
-
-fn ccso_grid(mi_rows: usize, mi_cols: usize, shift: u32) -> Result<(usize, usize, usize)> {
-    let unit_mi = 1usize
-        .checked_shl(shift)
-        .ok_or_else(selectable_state_error)?;
-    let (r, c) = (mi_rows.div_ceil(unit_mi), mi_cols.div_ceil(unit_mi));
-    Ok((r, c, r.checked_mul(c).ok_or_else(selectable_state_error)?))
 }
 
 fn ccso_reuse_error(tile_offset: ByteOffset) -> crate::error::DecodeError {

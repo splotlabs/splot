@@ -18,46 +18,39 @@ use splot_decode::{
 };
 use splot_parallel::{FrameDelay, ThreadCount};
 
-const MULTIREF: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-3frame-multiref-64x64.ivf");
-const EIGHT_FRAME: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/valid/syn-8frame-opfl-refine-all-64x64-q120.ivf"
-);
-const SEF_FAMILIES: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-frame-sef-families-64x64.ivf");
-const TIP_FAMILIES: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-frame-tip-families-64x64.ivf");
-const BRIDGE: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-bridge-celu-64x64.ivf");
-const TEN_BIT_INTER: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/valid/syn-3frame-deblock-subpu-chroma-64x32-10bit-q90.ivf"
-);
-const ORDER_HINT_WRAP: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-orderhint-wrap-64x64.ivf");
-const TIP_OUTPUT_WINDOW: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-tip-output-window-64x64-q210.ivf");
+macro_rules! vec_bytes {
+    ($sub:literal) => {
+        include_bytes!(concat!("../../../tests/conformance/vectors/", $sub))
+    };
+}
+
+const MULTIREF: &[u8] = vec_bytes!("valid/syn-3frame-multiref-64x64.ivf");
+const EIGHT_FRAME: &[u8] = vec_bytes!("valid/syn-8frame-opfl-refine-all-64x64-q120.ivf");
+const SEF_FAMILIES: &[u8] = vec_bytes!("valid/syn-frame-sef-families-64x64.ivf");
+const TIP_FAMILIES: &[u8] = vec_bytes!("valid/syn-frame-tip-families-64x64.ivf");
+const ORDER_HINT_WRAP: &[u8] = vec_bytes!("valid/syn-orderhint-wrap-64x64.ivf");
+const TIP_OUTPUT_WINDOW: &[u8] = vec_bytes!("valid/syn-tip-output-window-64x64-q210.ivf");
 
 const FIXTURES: &[(&str, &[u8])] = &[
     ("syn-3frame-multiref-64x64", MULTIREF),
     ("syn-8frame-opfl-refine-all-64x64-q120", EIGHT_FRAME),
     ("syn-frame-sef-families-64x64", SEF_FAMILIES),
     ("syn-frame-tip-families-64x64", TIP_FAMILIES),
-    ("syn-bridge-celu-64x64", BRIDGE),
+    (
+        "syn-bridge-celu-64x64",
+        vec_bytes!("valid/syn-bridge-celu-64x64.ivf"),
+    ),
     (
         "syn-3frame-deblock-subpu-chroma-64x32-10bit-q90",
-        TEN_BIT_INTER,
+        vec_bytes!("valid/syn-3frame-deblock-subpu-chroma-64x32-10bit-q90.ivf"),
     ),
     (
         "syn-4frame-bawp-tile-column-256x128",
-        include_bytes!(
-            "../../../tests/conformance/vectors/valid/syn-4frame-bawp-tile-column-256x128.ivf"
-        ),
+        vec_bytes!("valid/syn-4frame-bawp-tile-column-256x128.ivf"),
     ),
     (
         "syn-4frame-sb256-offframe-chunk-inter-264x136-q100",
-        include_bytes!(
-            "../../../tests/conformance/vectors/valid/syn-4frame-sb256-offframe-chunk-inter-264x136-q100.ivf"
-        ),
+        vec_bytes!("valid/syn-4frame-sb256-offframe-chunk-inter-264x136-q100.ivf"),
     ),
 ];
 
@@ -73,12 +66,12 @@ fn depth_one() -> DecodeContext {
 }
 
 fn collect_raw(
-    context: &DecodeContext,
+    ctx: &DecodeContext,
     bytes: &[u8],
     options: &DecodeOptions,
 ) -> Result<Vec<u8>, DecodeError> {
     let mut raw = Vec::new();
-    context.decode_raw_bytes(bytes, *options, &mut raw)?;
+    ctx.decode_raw_bytes(bytes, *options, &mut raw)?;
     Ok(raw)
 }
 
@@ -88,14 +81,14 @@ fn collect_raw_with_timeout(
     bytes: Vec<u8>,
 ) -> Result<Vec<u8>, DecodeError> {
     let result = Arc::new((Mutex::new(None), Condvar::new()));
-    let worker_result = Arc::clone(&result);
+    let worker = Arc::clone(&result);
     std::thread::spawn(move || {
         let decoded = collect_raw(
             &context(threads, frame_delay),
             &bytes,
             &DecodeOptions::default(),
         );
-        let (slot, ready) = &*worker_result;
+        let (slot, ready) = &*worker;
         *slot.lock() = Some(decoded);
         ready.notify_one();
     });
@@ -106,500 +99,308 @@ fn collect_raw_with_timeout(
         if let Some(decoded) = slot.take() {
             return decoded;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "{threads}-worker decode timed out");
         assert!(
-            !remaining.is_zero(),
-            "{threads}-worker decode did not settle within five seconds"
-        );
-        let timeout = ready.wait_for(&mut slot, remaining);
-        assert!(
-            !(timeout.timed_out() && slot.is_none()),
-            "{threads}-worker decode did not settle within five seconds"
+            !(ready.wait_for(&mut slot, rem).timed_out() && slot.is_none()),
+            "{threads}-worker decode timed out"
         );
     }
 }
 
-#[test]
-fn raw_output_matches_depth_one_at_every_capacity() {
-    let depth_one = depth_one();
-    for (name, fixture) in FIXTURES {
-        let expected = collect_raw(&depth_one, fixture, &DecodeOptions::default())
-            .unwrap_or_else(|error| panic!("depth-one decode of {name} failed: {error}"));
-        assert!(!expected.is_empty(), "{name} decoded to no bytes");
-        for depth in [1usize, 2, 4, 64] {
-            let context = context(4, FrameDelay::from(depth));
-            let actual = collect_raw(&context, fixture, &DecodeOptions::default())
-                .unwrap_or_else(|error| panic!("depth {depth} decode of {name} failed: {error}"));
-            assert_eq!(actual, expected, "{name} diverged at frame delay {depth}");
+fn assert_rejected_and_good_match(bad: &[(&str, &[u8])], needle: &str, good: &[(&str, &[u8])]) {
+    let d1 = depth_one();
+    let expected_good: Vec<_> = good
+        .iter()
+        .map(|&(name, bytes)| {
+            (
+                name,
+                bytes,
+                collect_raw(&d1, bytes, &DecodeOptions::default()).unwrap(),
+            )
+        })
+        .collect();
+    for threads in [1, 2, 8] {
+        for delay in [FrameDelay::from(1usize), FrameDelay::Auto] {
+            let ctx = context(threads, delay);
+            for &(name, bytes) in bad {
+                let err = collect_raw(&ctx, bytes, &DecodeOptions::default()).unwrap_err();
+                assert!(
+                    matches!(err, DecodeError::MalformedSource { .. })
+                        && err.to_string().contains(needle),
+                    "{name} at {threads} workers: {err}"
+                );
+            }
+            for &(name, bytes, ref exp) in &expected_good {
+                let act = collect_raw(&ctx, bytes, &DecodeOptions::default()).unwrap();
+                assert_eq!(&act, exp, "{name} at {threads} workers");
+            }
         }
     }
 }
 
 #[test]
-fn hash_report_matches_depth_one_at_every_capacity() {
-    let depth_one = depth_one();
-    for (name, fixture) in FIXTURES {
-        let expected: Vec<String> = depth_one
-            .decode_frame_report_bytes(fixture, DecodeOptions::default(), common::picture_digest)
+fn raw_hash_y4m_and_delay_resolution_match_depth_one() {
+    let (d1, opts) = (depth_one(), DecodeOptions::default());
+    let digests = |ctx: &DecodeContext, bytes: &[u8]| -> Vec<String> {
+        ctx.decode_frame_report_bytes(bytes, opts, common::picture_digest)
             .unwrap()
             .frames
             .into_iter()
-            .map(|frame| frame.value)
-            .collect();
+            .map(|f| f.value)
+            .collect()
+    };
+    for &(name, fixture) in FIXTURES {
+        let exp = collect_raw(&d1, fixture, &opts).unwrap();
+        let exp_h = digests(&d1, fixture);
+        assert!(!exp.is_empty(), "{name}");
         for depth in [1usize, 2, 4, 64] {
-            let actual: Vec<String> = context(4, FrameDelay::from(depth))
-                .decode_frame_report_bytes(
-                    fixture,
-                    DecodeOptions::default(),
-                    common::picture_digest,
-                )
-                .unwrap()
-                .frames
-                .into_iter()
-                .map(|frame| frame.value)
-                .collect();
-            assert_eq!(actual, expected, "{name} diverged at frame delay {depth}");
+            let ctx = context(4, FrameDelay::from(depth));
+            assert_eq!(
+                collect_raw(&ctx, fixture, &opts).unwrap(),
+                exp,
+                "{name} d={depth}"
+            );
+            assert_eq!(digests(&ctx, fixture), exp_h, "{name} hash d={depth}");
         }
     }
-}
-
-#[test]
-fn scheduled_context_reuse_retires_active_temporal_owner() {
-    let expected = collect_raw(&depth_one(), EIGHT_FRAME, &DecodeOptions::default())
-        .expect("depth-one eight-frame decode");
-    let actual = collect_raw_with_timeout(4, FrameDelay::from(2usize), EIGHT_FRAME.to_vec())
-        .expect("scheduled contexts retire active temporal owners");
-    assert_eq!(actual, expected);
-}
-
-#[test]
-fn y4m_output_matches_depth_one() {
-    let mut expected = Vec::new();
-    depth_one()
-        .decode_y4m_bytes(MULTIREF, DecodeOptions::default(), &mut expected)
-        .unwrap();
-    let mut actual = Vec::new();
-    context(4, FrameDelay::Auto)
-        .decode_y4m_bytes(MULTIREF, DecodeOptions::default(), &mut actual)
-        .unwrap();
-    assert_eq!(actual, expected);
-}
-
-#[test]
-fn key_filter_publication_repeatedly_admits_sef_reconstruction() {
-    let expected = collect_raw(&depth_one(), SEF_FAMILIES, &DecodeOptions::default()).unwrap();
-    for _ in 0..32 {
-        let actual = collect_raw(
-            &context(8, FrameDelay::Auto),
-            SEF_FAMILIES,
-            &DecodeOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(actual, expected);
-    }
-}
-
-#[test]
-fn an_early_output_limit_break_matches_depth_one() {
-    let options =
-        DecodeOptions::default().with_output_frame_limit(Some(NonZeroU64::new(2).unwrap()));
-    let expected = collect_raw(&depth_one(), EIGHT_FRAME, &options).unwrap();
-    for depth in [2usize, 4] {
-        let actual =
-            collect_raw(&context(4, FrameDelay::from(depth)), EIGHT_FRAME, &options).unwrap();
-        assert_eq!(actual, expected, "limited decode diverged at depth {depth}");
-    }
-}
-
-#[test]
-fn frame_delay_resolves_once_against_the_pool_width() {
     assert_eq!(
-        context(4, FrameDelay::from(64usize)).frame_delay().get(),
-        64
+        collect_raw_with_timeout(4, FrameDelay::from(2usize), EIGHT_FRAME.to_vec()).unwrap(),
+        collect_raw(&d1, EIGHT_FRAME, &opts).unwrap()
     );
-    assert_eq!(context(4, FrameDelay::Auto).frame_delay().get(), 4);
-    assert_eq!(context(4, FrameDelay::from(2usize)).frame_delay().get(), 2);
-    assert_eq!(context(2, FrameDelay::Auto).frame_delay().get(), 2);
-    assert_eq!(context(1, FrameDelay::Auto).frame_delay().get(), 1);
-}
+    let (mut exp_y4m, mut act_y4m) = (Vec::new(), Vec::new());
+    d1.decode_y4m_bytes(MULTIREF, opts, &mut exp_y4m).unwrap();
+    context(4, FrameDelay::Auto)
+        .decode_y4m_bytes(MULTIREF, opts, &mut act_y4m)
+        .unwrap();
+    assert_eq!(act_y4m, exp_y4m);
 
-#[test]
-fn fixed_one_and_auto_complete_on_one_worker() {
-    let expected = collect_raw(
-        &context(4, FrameDelay::Auto),
-        MULTIREF,
-        &DecodeOptions::default(),
-    )
-    .unwrap();
-    for frame_delay in [FrameDelay::from(1usize), FrameDelay::Auto] {
-        let actual = collect_raw_with_timeout(1, frame_delay, MULTIREF.to_vec()).unwrap();
-        assert_eq!(actual, expected, "output diverged at {frame_delay}");
+    let sef_exp = collect_raw(&d1, SEF_FAMILIES, &opts).unwrap();
+    for _ in 0..32 {
+        assert_eq!(
+            collect_raw(&context(8, FrameDelay::Auto), SEF_FAMILIES, &opts).unwrap(),
+            sef_exp
+        );
     }
-}
 
-#[test]
-fn fixed_one_and_auto_match_across_worker_widths() {
-    let expected = collect_raw(&depth_one(), MULTIREF, &DecodeOptions::default()).unwrap();
-    for threads in [1usize, 2, 3, 4, 8, 10] {
-        for frame_delay in [FrameDelay::from(1usize), FrameDelay::Auto] {
-            let actual = collect_raw(
-                &context(threads, frame_delay),
-                MULTIREF,
-                &DecodeOptions::default(),
-            )
-            .unwrap();
+    let lim = opts.with_output_frame_limit(Some(NonZeroU64::new(2).unwrap()));
+    let lim_exp = collect_raw(&d1, EIGHT_FRAME, &lim).unwrap();
+    for depth in [2usize, 4] {
+        assert_eq!(
+            collect_raw(&context(4, FrameDelay::from(depth)), EIGHT_FRAME, &lim).unwrap(),
+            lim_exp
+        );
+    }
+
+    for (t, d, exp) in [
+        (4, FrameDelay::from(64usize), 64),
+        (4, FrameDelay::Auto, 4),
+        (4, FrameDelay::from(2usize), 2),
+        (2, FrameDelay::Auto, 2),
+        (1, FrameDelay::Auto, 1),
+    ] {
+        assert_eq!(context(t, d).frame_delay().get(), exp);
+    }
+
+    let mr_exp = collect_raw(&d1, MULTIREF, &opts).unwrap();
+    for delay in [FrameDelay::from(1usize), FrameDelay::Auto] {
+        assert_eq!(
+            collect_raw_with_timeout(1, delay, MULTIREF.to_vec()).unwrap(),
+            mr_exp
+        );
+        for threads in [1usize, 2, 3, 4, 8, 10] {
             assert_eq!(
-                actual, expected,
-                "output diverged at {threads} worker(s), {frame_delay}"
+                collect_raw(&context(threads, delay), MULTIREF, &opts).unwrap(),
+                mr_exp
             );
         }
     }
+
+    let mut atlas = MULTIREF.to_vec();
+    atlas.splice(46..46, [0x04, 0x44, 0x1d, 0xbe, 0x40]);
+    atlas[32] += 5;
+    assert_eq!(collect_raw(&d1, &atlas, &opts).unwrap(), mr_exp);
+
+    let oh_exp = collect_raw(&d1, ORDER_HINT_WRAP, &opts).unwrap();
+    for depth in [1usize, 2, 4, 8, 64] {
+        assert_eq!(
+            collect_raw(&context(8, FrameDelay::from(depth)), ORDER_HINT_WRAP, &opts).unwrap(),
+            oh_exp
+        );
+    }
+    let tip_exp = collect_raw(&d1, TIP_OUTPUT_WINDOW, &opts).unwrap();
+    for depth in [8usize, 12, 16] {
+        assert_eq!(
+            collect_raw_with_timeout(depth, FrameDelay::Auto, TIP_OUTPUT_WINDOW.to_vec()).unwrap(),
+            tip_exp
+        );
+    }
 }
 
 #[test]
-fn a_planner_valid_corrupt_stream_fails_identically_at_every_width_and_capacity() {
-    let depth_one = depth_one();
+fn corrupt_streams_fail_identically_and_release_slots() {
+    let (d1, opts) = (depth_one(), DecodeOptions::default());
     let mut checked = 0usize;
     for offset in (MULTIREF.len() - 24)..MULTIREF.len() {
         let mut bytes = MULTIREF.to_vec();
         bytes[offset] ^= 0xff;
-        if DecodeContext::plan_bytes(&bytes, DecodeOptions::default()).is_err() {
+        if DecodeContext::plan_bytes(&bytes, opts).is_err() {
             continue;
         }
-        let Err(expected) = collect_raw(&depth_one, &bytes, &DecodeOptions::default()) else {
+        let Err(expected) = collect_raw(&d1, &bytes, &opts) else {
             continue;
         };
         checked += 1;
         for depth in [2usize, 4] {
-            let actual = collect_raw(
-                &context(4, FrameDelay::from(depth)),
-                &bytes,
-                &DecodeOptions::default(),
-            )
-            .expect_err("a corrupt stream must fail at every frame delay");
-            assert_eq!(
-                format!("{actual:?}"),
-                format!("{expected:?}"),
-                "byte {offset} diverged at frame delay {depth}"
-            );
+            let act = collect_raw(&context(4, FrameDelay::from(depth)), &bytes, &opts).unwrap_err();
+            assert_eq!(format!("{act:?}"), format!("{expected:?}"));
         }
         if checked == 1 {
-            let expected_report = DecodeDiagnosticReport::from_decode_error(&expected)
-                .expect("planner-valid corruption must produce a typed diagnostic");
+            let exp_rep = DecodeDiagnosticReport::from_decode_error(&expected).unwrap();
             for threads in [1usize, 2, 3, 4, 8, 10] {
-                let actual = collect_raw_with_timeout(threads, FrameDelay::Auto, bytes.clone())
-                    .expect_err("a planner-valid corrupt stream must fail during decode");
+                let act =
+                    collect_raw_with_timeout(threads, FrameDelay::Auto, bytes.clone()).unwrap_err();
                 assert_eq!(
-                    core::mem::discriminant(&actual),
-                    core::mem::discriminant(&expected),
-                    "error variant diverged at {threads} workers"
-                );
-                let actual_report = DecodeDiagnosticReport::from_decode_error(&actual)
-                    .expect("planner-valid corruption must produce a typed diagnostic");
-                assert_eq!(
-                    &actual_report, &expected_report,
-                    "typed diagnostic diverged at {threads} workers"
+                    core::mem::discriminant(&act),
+                    core::mem::discriminant(&expected)
                 );
                 assert_eq!(
-                    format!("{actual:?}"),
-                    format!("{expected:?}"),
-                    "decode error diverged at {threads} workers"
+                    DecodeDiagnosticReport::from_decode_error(&act).unwrap(),
+                    exp_rep
                 );
+                assert_eq!(format!("{act:?}"), format!("{expected:?}"));
             }
         }
     }
-    assert!(checked > 0, "no mutated byte produced a decode failure");
-}
+    assert!(checked > 0);
 
-#[test]
-fn an_atlas_segment_obu_does_not_change_the_decoded_frames() {
-    let mut bytes = MULTIREF.to_vec();
-    bytes.splice(46..46, [0x04, 0x44, 0x1d, 0xbe, 0x40]);
-    bytes[32] += 5;
-    let context = depth_one();
-    let expected = collect_raw(&context, MULTIREF, &DecodeOptions::default()).unwrap();
-    let actual = collect_raw(&context, &bytes, &DecodeOptions::default()).unwrap();
-    assert_eq!(actual, expected);
-}
-
-#[test]
-fn a_failed_frame_releases_its_slot_to_the_next_reservation() {
-    let depth_one = depth_one();
-    let mut checked = 0usize;
+    let mut released = 0usize;
     let step = EIGHT_FRAME.len() / 40;
     for offset in (EIGHT_FRAME.len() / 4..EIGHT_FRAME.len() * 3 / 4).step_by(step) {
         let mut bytes = EIGHT_FRAME.to_vec();
         bytes[offset] ^= 0x94;
-        if DecodeContext::plan_bytes(&bytes, DecodeOptions::default()).is_err()
-            || collect_raw(&depth_one, &bytes, &DecodeOptions::default()).is_ok()
+        if DecodeContext::plan_bytes(&bytes, opts).is_err()
+            || collect_raw(&d1, &bytes, &opts).is_ok()
         {
             continue;
         }
-        checked += 1;
+        released += 1;
         for threads in [2usize, 3] {
-            collect_raw_with_timeout(threads, FrameDelay::from(2usize), bytes.clone())
-                .expect_err("a corrupt stream must fail at every width");
+            collect_raw_with_timeout(threads, FrameDelay::from(2usize), bytes.clone()).unwrap_err();
         }
     }
-    assert!(checked > 0, "no mutated byte produced a decode failure");
+    assert!(released > 0);
 }
 
 #[test]
-fn orderhint_output_matches_depth_one_at_every_capacity() {
-    let expected = collect_raw(&depth_one(), ORDER_HINT_WRAP, &DecodeOptions::default()).unwrap();
-    for depth in [1usize, 2, 4, 8, 64] {
-        let actual = collect_raw(
-            &context(8, FrameDelay::from(depth)),
-            ORDER_HINT_WRAP,
-            &DecodeOptions::default(),
+fn reference_store_limits_bound_pipelined_hash_and_raw_decode() {
+    const SERIAL_PEAK: u64 = 110_592;
+    let cap = |bytes| {
+        DecodeOptions::new(
+            DecodeLimits::default()
+                .with_max_reference_store_bytes(DecodeLimitThreshold::Max(bytes)),
         )
-        .unwrap();
-        assert_eq!(actual, expected, "output diverged at frame delay {depth}");
+    };
+    let d1 = depth_one();
+    assert_eq!(
+        d1.decode_frame_report_bytes(ORDER_HINT_WRAP, cap(SERIAL_PEAK), common::picture_digest)
+            .unwrap()
+            .frames
+            .len(),
+        121
+    );
+    for (threads, req) in [(2usize, 2usize), (2, 3), (3, 2), (3, 3), (8, 2), (8, 3)] {
+        let dec = context(threads, FrameDelay::from(req));
+        assert_eq!(dec.frame_delay().get(), req);
+        let ceiling = SERIAL_PEAK + 12_288 * (dec.frame_delay().get().min(threads) as u64 + 4);
+        assert_eq!(
+            dec.decode_frame_report_bytes(ORDER_HINT_WRAP, cap(ceiling), common::picture_digest)
+                .unwrap()
+                .frames
+                .len(),
+            121
+        );
     }
-}
-
-#[test]
-fn tip_output_run_does_not_exhaust_the_frame_store() {
-    let expected = collect_raw(&depth_one(), TIP_OUTPUT_WINDOW, &DecodeOptions::default()).unwrap();
-    for depth in [8usize, 12, 16] {
-        let actual =
-            collect_raw_with_timeout(depth, FrameDelay::Auto, TIP_OUTPUT_WINDOW.to_vec()).unwrap();
-        assert_eq!(actual, expected, "output diverged at frame delay {depth}");
-    }
-}
-
-const SERIAL_PEAK: u64 = 110_592;
-
-fn reference_store_capped(bytes: u64) -> DecodeOptions {
-    DecodeOptions::new(
-        DecodeLimits::default().with_max_reference_store_bytes(DecodeLimitThreshold::Max(bytes)),
-    )
-}
-
-#[test]
-fn pipelined_hash_decode_bounds_reference_storage_by_effective_capacity() {
-    const DECODED_FRAME: u64 = 12_288;
-    const OUTSTANDING_HASH_FRAMES: u64 = 4;
-    let depth_one = depth_one()
-        .decode_frame_report_bytes(
-            ORDER_HINT_WRAP,
-            reference_store_capped(SERIAL_PEAK),
-            common::picture_digest,
-        )
-        .unwrap_or_else(|error| panic!("depth-one decode exceeded {SERIAL_PEAK}: {error}"));
-    assert_eq!(depth_one.frames.len(), 121);
-    for (threads, requested) in [(2usize, 2usize), (2, 3), (3, 2), (3, 3), (8, 2), (8, 3)] {
-        let decoder = context(threads, FrameDelay::from(requested));
-        assert_eq!(decoder.frame_delay().get(), requested);
-        let effective_capacity = decoder.frame_delay().get().min(threads) as u64;
-        let retained_slots = effective_capacity + OUTSTANDING_HASH_FRAMES;
-        let ceiling = SERIAL_PEAK + DECODED_FRAME * retained_slots;
-        let report = decoder
-            .decode_frame_report_bytes(
-                ORDER_HINT_WRAP,
-                reference_store_capped(ceiling),
-                common::picture_digest,
-            )
-            .unwrap_or_else(|error| {
-                panic!("{threads} workers at frame delay {requested} exceeded {ceiling}: {error}")
-            });
-        assert_eq!(report.frames.len(), 121);
-    }
-}
-
-#[test]
-fn deep_pipeline_shrinks_to_the_reference_store_limit() {
-    let expected = collect_raw(
-        &depth_one(),
-        ORDER_HINT_WRAP,
-        &reference_store_capped(SERIAL_PEAK),
-    )
-    .unwrap();
+    let exp = collect_raw(&d1, ORDER_HINT_WRAP, &cap(SERIAL_PEAK)).unwrap();
     for threads in [1usize, 2, 8] {
-        let decoder = context(threads, FrameDelay::Auto);
-        let actual = collect_raw(
-            &decoder,
-            ORDER_HINT_WRAP,
-            &reference_store_capped(SERIAL_PEAK),
-        )
-        .unwrap_or_else(|error| panic!("{threads} workers exceeded {SERIAL_PEAK}: {error}"));
-        assert_eq!(actual, expected, "output diverged at {threads} workers");
-        let error = collect_raw(
-            &decoder,
-            ORDER_HINT_WRAP,
-            &reference_store_capped(SERIAL_PEAK - 1),
-        )
-        .unwrap_err();
-        let DecodeError::Limit { source } = error else {
-            panic!("{threads} workers below the depth-one peak gave {error}");
+        let dec = context(threads, FrameDelay::Auto);
+        assert_eq!(
+            collect_raw(&dec, ORDER_HINT_WRAP, &cap(SERIAL_PEAK)).unwrap(),
+            exp
+        );
+        let DecodeError::Limit { source } =
+            collect_raw(&dec, ORDER_HINT_WRAP, &cap(SERIAL_PEAK - 1)).unwrap_err()
+        else {
+            panic!("expected limit error at {threads} workers");
         };
         assert_eq!(source.name(), DecodeLimitName::MaxReferenceStoreBytes);
-        let recovered = collect_raw(
-            &decoder,
-            ORDER_HINT_WRAP,
-            &reference_store_capped(SERIAL_PEAK),
-        )
-        .unwrap();
         assert_eq!(
-            recovered, expected,
-            "reuse after limit at {threads} workers"
+            collect_raw(&dec, ORDER_HINT_WRAP, &cap(SERIAL_PEAK)).unwrap(),
+            exp
         );
     }
 }
 
 #[test]
 fn tip_without_an_inter_closest_reference_is_rejected_at_every_width() {
-    let bad =
-        include_bytes!("../../../tests/conformance/vectors/invalid/syn-tip-intra-pair-72x40.ivf");
-    for threads in [1, 2, 8] {
-        for delay in [FrameDelay::from(1usize), FrameDelay::Auto] {
-            let error = collect_raw(&context(threads, delay), bad, &DecodeOptions::default())
-                .expect_err("a TIP frame between two intra frames must be rejected");
-            assert!(
-                matches!(error, DecodeError::MalformedSource { .. })
-                    && error.to_string().contains("no inter frame as ClosestPast"),
-                "{threads} workers: {error}"
-            );
-            for (name, bytes) in [
-                ("tip-families", TIP_FAMILIES),
-                ("tip-window", TIP_OUTPUT_WINDOW),
-            ] {
-                let expected = collect_raw(&depth_one(), bytes, &DecodeOptions::default()).unwrap();
-                let actual =
-                    collect_raw(&context(threads, delay), bytes, &DecodeOptions::default());
-                assert!(actual.unwrap() == expected, "{name} at {threads} workers");
-            }
-        }
-    }
+    assert_rejected_and_good_match(
+        &[(
+            "tip-intra-pair",
+            vec_bytes!("invalid/syn-tip-intra-pair-72x40.ivf"),
+        )],
+        "no inter frame as ClosestPast",
+        &[
+            ("tip-families", TIP_FAMILIES),
+            ("tip-window", TIP_OUTPUT_WINDOW),
+        ],
+    );
 }
 
 #[test]
 fn intrabc_morph_offset_vector_outside_the_tile_is_rejected_at_every_width() {
-    let bad = include_bytes!(
-        "../../../tests/conformance/vectors/invalid/syn-intrabc-morph-offset-dv-512x128.ivf"
+    assert_rejected_and_good_match(
+        &[(
+            "morph-offset",
+            vec_bytes!("invalid/syn-intrabc-morph-offset-dv-512x128.ivf"),
+        )],
+        "is_offset_mv_valid",
+        &[
+            (
+                "mono-morph",
+                vec_bytes!("valid/syn-mono-intrabc-morph-128x128-q100.ivf"),
+            ),
+            (
+                "morph-edge",
+                vec_bytes!("valid/syn-lossless-segments-morph-edge-210x150-q180.ivf"),
+            ),
+        ],
     );
-    let morph: [(&str, &[u8]); 2] = [
-        (
-            "mono-morph",
-            include_bytes!(
-                "../../../tests/conformance/vectors/valid/syn-mono-intrabc-morph-128x128-q100.ivf"
-            ),
-        ),
-        (
-            "morph-edge",
-            include_bytes!(
-                "../../../tests/conformance/vectors/valid/syn-lossless-segments-morph-edge-210x150-q180.ivf"
-            ),
-        ),
-    ];
-    for threads in [1, 2, 8] {
-        for delay in [FrameDelay::from(1usize), FrameDelay::Auto] {
-            let error = collect_raw(&context(threads, delay), bad, &DecodeOptions::default())
-                .expect_err("a morph block vector whose offset leaves the tile must be rejected");
-            assert!(
-                matches!(error, DecodeError::MalformedSource { .. })
-                    && error.to_string().contains("is_offset_mv_valid"),
-                "{threads} workers: {error}"
-            );
-            for (name, bytes) in morph {
-                let expected = collect_raw(&depth_one(), bytes, &DecodeOptions::default()).unwrap();
-                let actual =
-                    collect_raw(&context(threads, delay), bytes, &DecodeOptions::default());
-                assert!(actual.unwrap() == expected, "{name} at {threads} workers");
-            }
-        }
-    }
+}
+
+macro_rules! pairs {
+    ($($name:literal => $sub:literal);* $(;)?) => {
+        &[$(($name, vec_bytes!($sub))),*]
+    };
 }
 
 #[test]
 fn intrabc_vectors_outside_the_local_and_global_areas_are_rejected_at_every_width() {
-    let bad: [(&str, &[u8]); 5] = [
-        (
-            "chroma-offset",
-            include_bytes!(
-                "../../../tests/conformance/vectors/invalid/syn-intrabc-chroma-offset-local-edge-512x128.ivf"
-            ),
+    assert_rejected_and_good_match(
+        pairs!(
+            "chroma-offset" => "invalid/syn-intrabc-chroma-offset-local-edge-512x128.ivf";
+            "colo-coded" => "invalid/syn-intrabc-local-colo-coded-512x128.ivf";
+            "delay" => "invalid/syn-intrabc-global-delay-512x128.ivf";
+            "wavefront" => "invalid/syn-intrabc-global-wavefront-512x128.ivf";
+            "extra-range" => "invalid/syn-intrabc-extra-range-delay-512x128.ivf";
         ),
-        (
-            "colo-coded",
-            include_bytes!(
-                "../../../tests/conformance/vectors/invalid/syn-intrabc-local-colo-coded-512x128.ivf"
-            ),
+        "is_mv_valid",
+        pairs!(
+            "sdp-luma" => "valid/syn-intrabc-sdp-luma-local-edge-512x128.ivf";
+            "colo-uncoded" => "valid/syn-intrabc-local-colo-uncoded-512x128.ivf";
+            "older-region" => "valid/syn-intrabc-global-older-region-512x128.ivf";
+            "wavefront" => "valid/syn-intrabc-global-wavefront-512x128.ivf";
+            "extra-range" => "valid/syn-intrabc-extra-range-512x128.ivf";
+            "inter-local" => "valid/syn-intrabc-inter-local-128x64.ivf";
         ),
-        (
-            "delay",
-            include_bytes!(
-                "../../../tests/conformance/vectors/invalid/syn-intrabc-global-delay-512x128.ivf"
-            ),
-        ),
-        (
-            "wavefront",
-            include_bytes!(
-                "../../../tests/conformance/vectors/invalid/syn-intrabc-global-wavefront-512x128.ivf"
-            ),
-        ),
-        (
-            "extra-range",
-            include_bytes!(
-                "../../../tests/conformance/vectors/invalid/syn-intrabc-extra-range-delay-512x128.ivf"
-            ),
-        ),
-    ];
-    let good: [(&str, &[u8]); 6] = [
-        (
-            "sdp-luma",
-            include_bytes!(
-                "../../../tests/conformance/vectors/valid/syn-intrabc-sdp-luma-local-edge-512x128.ivf"
-            ),
-        ),
-        (
-            "colo-uncoded",
-            include_bytes!(
-                "../../../tests/conformance/vectors/valid/syn-intrabc-local-colo-uncoded-512x128.ivf"
-            ),
-        ),
-        (
-            "older-region",
-            include_bytes!(
-                "../../../tests/conformance/vectors/valid/syn-intrabc-global-older-region-512x128.ivf"
-            ),
-        ),
-        (
-            "wavefront",
-            include_bytes!(
-                "../../../tests/conformance/vectors/valid/syn-intrabc-global-wavefront-512x128.ivf"
-            ),
-        ),
-        (
-            "extra-range",
-            include_bytes!(
-                "../../../tests/conformance/vectors/valid/syn-intrabc-extra-range-512x128.ivf"
-            ),
-        ),
-        (
-            "inter-local",
-            include_bytes!(
-                "../../../tests/conformance/vectors/valid/syn-intrabc-inter-local-128x64.ivf"
-            ),
-        ),
-    ];
-    for threads in [1, 2, 8] {
-        for delay in [FrameDelay::from(1usize), FrameDelay::Auto] {
-            for (name, bytes) in bad {
-                let error = collect_raw(&context(threads, delay), bytes, &DecodeOptions::default())
-                    .expect_err(name);
-                assert!(
-                    matches!(error, DecodeError::MalformedSource { .. })
-                        && error.to_string().contains("is_mv_valid"),
-                    "{name} at {threads} workers: {error}"
-                );
-            }
-            for (name, bytes) in good {
-                let expected = collect_raw(&depth_one(), bytes, &DecodeOptions::default()).unwrap();
-                let actual =
-                    collect_raw(&context(threads, delay), bytes, &DecodeOptions::default());
-                assert!(actual.unwrap() == expected, "{name} at {threads} workers");
-            }
-        }
-    }
+    );
 }

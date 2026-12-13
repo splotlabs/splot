@@ -104,14 +104,12 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
         if !reads_luma {
             coeffs[WIENER_NS_CHROMA_COEFF_SLOTS..].fill(0);
         }
-        let params = WienerNsChromaFilter {
+        let window = WienerNsChromaLumaWindow {
             x: origin,
             y: origin,
             width: w,
             height: h,
             bit_depth: depth,
-            output_stride: stride,
-            coeffs: &coeffs,
             subsampling_x: sx,
             subsampling_y: sy,
             luma_start_x: 0,
@@ -119,7 +117,11 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
             mi_rows: ((origin + h + 8) << sy).div_ceil(4),
             cfl_ds_filter_index: ds,
         };
-        let window = params.luma_window();
+        let params = WienerNsChromaFilter {
+            window,
+            output_stride: stride,
+            coeffs: &coeffs,
+        };
         let work_samples = if work == "downsample" { cw * ch } else { w * h };
         let descriptor = format!(
             r#"{{"version":1,"parity":true,"bit_depth":{},"storage_bits":{},"width":{w},"height":{h},"output_stride":{stride},"chroma_source_stride":{cw},"luma_source_stride":{lw},"origin":[{origin},{origin}],"subsampling":[{sx},{sy}],"luma_end_x":{},"mi_rows":{},"downsample_filter":{ds},"reads_luma":{reads_luma},"guard":7,"pixels_per_call":{work_samples},"timed_work":"{work}"}}"#,
@@ -300,19 +302,21 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                         [(&coeffs_with_luma, true), (&coeffs_chroma_only, false)]
                     {
                         let params = WienerNsChromaFilter {
-                            x: origin_x,
-                            y: origin_y,
-                            width: w,
-                            height: h,
+                            window: WienerNsChromaLumaWindow {
+                                x: origin_x,
+                                y: origin_y,
+                                width: w,
+                                height: h,
+                                bit_depth: depth,
+                                subsampling_x: sub_x,
+                                subsampling_y: sub_y,
+                                luma_start_x: 0,
+                                luma_end_x: (origin_x + w + 8) << sub_x,
+                                mi_rows: ((origin_y + h + 8) << sub_y).div_ceil(4),
+                                cfl_ds_filter_index: ds_idx,
+                            },
                             output_stride: stride,
-                            bit_depth: depth,
                             coeffs,
-                            subsampling_x: sub_x,
-                            subsampling_y: sub_y,
-                            luma_start_x: 0,
-                            luma_end_x: (origin_x + w + 8) << sub_x,
-                            mi_rows: ((origin_y + h + 8) << sub_y).div_ceil(4),
-                            cfl_ds_filter_index: ds_idx,
                         };
                         let mut ref_out = vec![T::default(); h * stride];
                         let mut got_out = vec![T::default(); h * stride];
@@ -364,19 +368,21 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
     let row = vec![1024u16; 32];
     let rows = vec![row.as_slice(); 32];
     let params = WienerNsChromaFilter {
-        x: 4,
-        y: 4,
-        width: 4,
-        height: 4,
+        window: WienerNsChromaLumaWindow {
+            x: 4,
+            y: 4,
+            width: 4,
+            height: 4,
+            bit_depth: BitDepth::Ten,
+            subsampling_x: 1,
+            subsampling_y: 1,
+            luma_start_x: 0,
+            luma_end_x: 63,
+            mi_rows: 16,
+            cfl_ds_filter_index: 0,
+        },
         output_stride: 4,
-        bit_depth: BitDepth::Ten,
         coeffs: &coeffs,
-        subsampling_x: 1,
-        subsampling_y: 1,
-        luma_start_x: 0,
-        luma_end_x: 63,
-        mi_rows: 16,
-        cfl_ds_filter_index: 0,
     };
     let mut out = vec![0u16; 16];
     assert!(matches!(
@@ -391,7 +397,10 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
         Err(ReconError::SampleOutOfRange { .. })
     ));
     let bad_ds = WienerNsChromaFilter {
-        cfl_ds_filter_index: 4,
+        window: WienerNsChromaLumaWindow {
+            cfl_ds_filter_index: 4,
+            ..params.window
+        },
         ..params
     };
     assert!(matches!(
@@ -418,7 +427,7 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
     ));
     let luma_eight = WienerNsChromaLumaWindow {
         bit_depth: BitDepth::Eight,
-        ..params.luma_window()
+        ..params.window
     };
     let luma = vec![255u16; 32];
     let eight_bit_rows = vec![luma.as_slice(); 32];

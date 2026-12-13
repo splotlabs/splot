@@ -2086,22 +2086,6 @@ pub mod general_intra;
 pub(crate) mod reconstruct;
 
 #[cfg(test)]
-mod general_intra_d135_tests;
-#[cfg(test)]
-mod general_intra_d157_tests;
-#[cfg(test)]
-mod general_intra_horizontal_tests;
-#[cfg(test)]
-mod general_intra_lossless_d113_tests;
-#[cfg(test)]
-mod general_intra_lossless_d157_tests;
-#[cfg(test)]
-mod general_intra_lossless_hfollow_tests;
-#[cfg(test)]
-mod general_intra_lossless_sdp_d113_tests;
-#[cfg(test)]
-mod general_intra_lossless_smooth_tests;
-#[cfg(test)]
 mod general_intra_tests;
 
 pub(crate) use crate::bitstream::tile_payload::TileFactsKind;

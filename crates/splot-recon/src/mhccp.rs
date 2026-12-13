@@ -631,66 +631,52 @@ mod tests {
     use super::*;
     use crate::math::round2_i32;
 
-    fn lcg(state: &mut u64) -> u32 {
-        crate::lcg_next(state) as u32
+    fn lcg(st: &mut u64) -> u32 {
+        crate::lcg_next(st) as u32
     }
 
-    /// Q3 luma of `CflRef[0]` value `v`, with random fraction bits.
-    fn q3(v: u32, state: &mut u64) -> i16 {
-        (8 * v + lcg(state) % 8) as i16
+    fn q3(v: u32, st: &mut u64) -> i16 {
+        (8 * v + lcg(st) % 8) as i16
     }
 
-    /// The § 7.13.7 statistics and normalization sample by sample, then the
-    /// shared § 7.13.8 solve.
     fn spec_params(
         edges: [(&[i16], &[i16]); 2],
         chroma: &[[&[u16]; 2]],
-        bit_depth: BitDepth,
+        bd: BitDepth,
     ) -> Vec<[i32; 3]> {
-        let bits = u32::from(bit_depth.bits());
-        let mid = 1i32 << (bits - 1);
+        let (bits, mid) = (u32::from(bd.bits()), 1i32 << (bd.bits() - 1));
         chroma
             .iter()
             .map(|plane| {
-                let mut equations = NormalEquations::default();
-                let mut count = 0usize;
-                for (e, (linear, centre)) in edges.iter().enumerate() {
-                    for (k, (&linear, &centre)) in linear.iter().zip(*centre).enumerate() {
-                        let centre = i32::from(centre >> 3);
-                        let v = [
-                            i32::from(linear >> 3),
-                            round2_i32(centre * centre, bits),
-                            mid,
-                        ];
-                        let target = i32::from(plane[e][k]);
+                let (mut eq, mut count) = (NormalEquations::default(), 0usize);
+                for (e, (lin, cen)) in edges.iter().enumerate() {
+                    for (k, (&l, &c)) in lin.iter().zip(*cen).enumerate() {
+                        let c = i32::from(c >> 3);
+                        let v = [i32::from(l >> 3), round2_i32(c * c, bits), mid];
+                        let t = i32::from(plane[e][k]);
                         for i0 in 0..3 {
                             for i1 in i0..3 {
-                                equations.ata[i0][i1] =
-                                    equations.ata[i0][i1].wrapping_add(v[i0] * v[i1]);
+                                eq.ata[i0][i1] = eq.ata[i0][i1].wrapping_add(v[i0] * v[i1]);
                             }
-                            equations.b[i0] = equations.b[i0].wrapping_add(v[i0] * target);
+                            eq.b[i0] = eq.b[i0].wrapping_add(v[i0] * t);
                         }
                         count += 1;
                     }
                 }
                 if count == 0 {
-                    return None;
+                    return [0, 0, 1 << MHCCP_BITS];
                 }
-                let shift = MHCCP_BITS as i32 + 6 - 2 * bits as i32 - ceil_log2_usize(count) as i32;
-                equations.apply_matrix_shift(shift);
-                Some(equations)
-            })
-            .map(|equations| match equations {
-                Some(equations) => solve_mhccp(&[equations], bit_depth)[0],
-                None => [0, 0, 1 << MHCCP_BITS],
+                eq.apply_matrix_shift(
+                    MHCCP_BITS as i32 + 6 - 2 * bits as i32 - ceil_log2_usize(count) as i32,
+                );
+                solve_mhccp(&[eq], bd)[0]
             })
             .collect()
     }
 
     #[test]
-    fn maximum_ten_bit_reference_set_uses_32_bit_equations() {
-        let luma = [1023 * 8; 62];
-        let chroma = [1023; 62];
+    fn derivation_equations_edge_cases_and_random_oracle() {
+        let (luma, chroma) = ([1023 * 8; 62], [1023; 62]);
         let edges = [
             MhccpEdge {
                 linear: &luma,
@@ -701,48 +687,51 @@ mod tests {
                 centre: &luma[..61],
             },
         ];
-
-        let [params] = derive_mhccp_params_with(
-            crate::test_backend(),
-            edges,
-            [[&chroma, &chroma]],
-            BitDepth::Ten,
+        assert_eq!(
+            derive_mhccp_params_with(
+                crate::test_backend(),
+                edges,
+                [[&chroma, &chroma]],
+                BitDepth::Ten
+            ),
+            [[-162, 64_418, 2_689]]
         );
-        assert_eq!(params, [-162, 64_418, 2_689]);
-    }
+        assert_eq!(
+            derive_mhccp_params_with(
+                crate::test_backend(),
+                [MhccpEdge::default(); 2],
+                [[&[], &[]]],
+                BitDepth::Eight
+            ),
+            [[0, 0, 1 << MHCCP_BITS]]
+        );
 
-    #[test]
-    fn lane_sums_match_spec_statistics_over_random_edges() {
-        let mut state = 0x5eed;
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let max = u32::from(bit_depth.max_sample());
+        let mut st = 0x5eed;
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let max = u32::from(bd.max_sample());
             for round in 0..400 {
-                let lens = [lcg(&mut state) as usize % 70, lcg(&mut state) as usize % 70];
-                let extreme = round % 4 == 0;
-                let sample = |state: &mut u64| {
-                    if extreme {
-                        max * (lcg(state) % 2)
+                let lens = [lcg(&mut st) as usize % 70, lcg(&mut st) as usize % 70];
+                let sample = |st: &mut u64| {
+                    if round % 4 == 0 {
+                        max * (lcg(st) % 2)
                     } else {
-                        lcg(state) % (max + 1)
+                        lcg(st) % (max + 1)
                     }
                 };
                 let luma: Vec<[Vec<i16>; 2]> = lens
                     .iter()
                     .map(|&len| {
-                        core::array::from_fn(|edge| {
-                            let padding = (round + edge) % 2 * 3;
-                            (0..len + padding)
-                                .map(|_| q3(sample(&mut state), &mut state))
+                        core::array::from_fn(|e| {
+                            (0..len + (round + e) % 2 * 3)
+                                .map(|_| q3(sample(&mut st), &mut st))
                                 .collect()
                         })
                     })
                     .collect();
-                let chroma: Vec<[Vec<u16>; 2]> = (0..2)
+                let ch: Vec<[Vec<u16>; 2]> = (0..2)
                     .map(|_| {
                         core::array::from_fn(|e| {
-                            (0..lens[e] + 3)
-                                .map(|_| sample(&mut state) as u16)
-                                .collect()
+                            (0..lens[e] + 3).map(|_| sample(&mut st) as u16).collect()
                         })
                     })
                     .collect();
@@ -750,133 +739,114 @@ mod tests {
                     linear: &luma[e][0],
                     centre: &luma[e][1],
                 });
-                let planes: Vec<[&[u16]; 2]> = chroma
+                let planes: Vec<[&[u16]; 2]> = ch
                     .iter()
-                    .map(|plane| [plane[0].as_slice(), plane[1].as_slice()])
+                    .map(|p| [p[0].as_slice(), p[1].as_slice()])
                     .collect();
-                let got = derive_mhccp_params_with(
-                    crate::test_backend(),
-                    edges,
-                    [planes[0], planes[1]],
-                    bit_depth,
+                assert_eq!(
+                    derive_mhccp_params_with(
+                        crate::test_backend(),
+                        edges,
+                        [planes[0], planes[1]],
+                        bd
+                    )
+                    .as_slice(),
+                    spec_params(
+                        [0, 1].map(|e| (luma[e][0].as_slice(), luma[e][1].as_slice())),
+                        &planes,
+                        bd
+                    )
                 );
-                let spec = spec_params(
-                    [0, 1].map(|e| (luma[e][0].as_slice(), luma[e][1].as_slice())),
-                    &planes,
-                    bit_depth,
-                );
-                assert_eq!(got.as_slice(), spec, "{bit_depth:?} lengths {lens:?}");
             }
         }
     }
 
     #[test]
-    fn predicted_blocks_match_spec_formula() {
-        let mut state = 0xb10c;
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let bits = u32::from(bit_depth.bits());
-            let max = u32::from(bit_depth.max_sample());
+    fn prediction_narrow_wide_paired_and_invalid_shapes_match_oracle() {
+        let mut st = 0xb10c;
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let (bits, max) = (u32::from(bd.bits()), u32::from(bd.max_sample()));
             for params in [
                 [70_000, -3_000, 40_000],
                 [-262_143, 262_143, -1],
                 [1 << 22, -(1 << 21), 1 << 20],
                 [-(1 << 18), 1 << 17, 1 << 16],
             ] {
-                let predictor = MhccpPredictor::new(params, bit_depth);
-                for (width, height) in [(4, 4), (4, 8), (8, 4), (16, 8), (32, 32), (8, 32)] {
-                    let len = width * height;
-                    let linear: Vec<i16> = (0..len)
-                        .map(|_| q3(lcg(&mut state) % (max + 1), &mut state))
+                let pred = MhccpPredictor::new(params, bd);
+                let other = MhccpPredictor::new([params[1], params[0], params[2] / 2], bd);
+                for (w, h) in [(4, 4), (4, 8), (8, 4), (16, 8), (32, 32), (8, 32)] {
+                    let (len, stride) = (w * h, w + 3);
+                    let lin: Vec<i16> = (0..len)
+                        .map(|_| q3(lcg(&mut st) % (max + 1), &mut st))
                         .collect();
-                    let centre: Vec<i16> = (0..len)
-                        .map(|_| q3(lcg(&mut state) % (max + 1), &mut state))
+                    let cen: Vec<i16> = (0..len)
+                        .map(|_| q3(lcg(&mut st) % (max + 1), &mut st))
                         .collect();
-                    let stride = width + 3;
-                    let mut out = vec![0u16; (height - 1) * stride + width];
-                    let mut out8 = vec![0u8; out.len()];
-                    assert!(predictor.predict_block(&linear, &centre, width, &mut out, stride));
+                    let (mut out, mut out8) = (
+                        vec![0u16; (h - 1) * stride + w],
+                        vec![0u8; (h - 1) * stride + w],
+                    );
+                    assert!(pred.predict_block(&lin, &cen, w, &mut out, stride));
                     if bits == 8 {
-                        assert!(
-                            predictor.predict_block(&linear, &centre, width, &mut out8, stride)
-                        );
+                        assert!(pred.predict_block(&lin, &cen, w, &mut out8, stride));
                     }
-                    let other =
-                        MhccpPredictor::new([params[1], params[0], params[2] / 2], bit_depth);
-                    let (mut first, mut second) =
-                        (vec![0u16; out.len()], vec![0u16; 2 * width * height]);
-                    let mut alone = second.clone();
-                    let outs = [
-                        (first.as_mut_slice(), stride),
-                        (second.as_mut_slice(), 2 * width),
-                    ];
+                    let (mut first, mut second, mut alone) = (
+                        vec![0u16; out.len()],
+                        vec![0u16; 2 * len],
+                        vec![0u16; 2 * len],
+                    );
                     assert!(MhccpPredictor::predict_planes_with(
                         crate::test_backend(),
-                        [&predictor, &other],
-                        &linear,
-                        &centre,
-                        width,
-                        outs
+                        [&pred, &other],
+                        &lin,
+                        &cen,
+                        w,
+                        [
+                            (first.as_mut_slice(), stride),
+                            (second.as_mut_slice(), 2 * w)
+                        ]
                     ));
-                    assert!(other.predict_block(&linear, &centre, width, &mut alone, 2 * width));
-                    assert_eq!(
-                        (&first, &second),
-                        (&out, &alone),
-                        "{params:?} {width}x{height} pair"
-                    );
+                    assert!(other.predict_block(&lin, &cen, w, &mut alone, 2 * w));
+                    assert_eq!((&first, &second), (&out, &alone));
                     for i in 0..len {
-                        let c = i32::from(centre[i] >> 3);
+                        let c = i32::from(cen[i] >> 3);
                         let v = [
-                            i32::from(linear[i] >> 3),
+                            i32::from(lin[i] >> 3),
                             round2_i32(c * c, bits),
                             1 << (bits - 1),
                         ];
-                        let t = (0..3).fold(0i32, |t, k| {
-                            t.saturating_add(mul_fixed32_adapt(params[k], v[k], MHCCP_BITS))
-                        });
-                        let at = (i / width) * stride + i % width;
-                        let expected = t.clamp(0, max as i32);
-                        assert_eq!(
-                            i32::from(out[at]),
-                            expected,
-                            "{params:?} {width}x{height} {i}"
-                        );
+                        let exp = (0..3)
+                            .fold(0i32, |t, k| {
+                                t.saturating_add(mul_fixed32_adapt(params[k], v[k], MHCCP_BITS))
+                            })
+                            .clamp(0, max as i32);
+                        let at = (i / w) * stride + i % w;
+                        assert_eq!(i32::from(out[at]), exp);
                         if bits == 8 {
-                            assert_eq!(
-                                i32::from(out8[at]),
-                                expected,
-                                "{params:?} {width}x{height} {i}"
-                            );
+                            assert_eq!(i32::from(out8[at]), exp);
                         }
                     }
                 }
             }
         }
-    }
 
-    #[test]
-    fn wide_parameter_lanes_match_the_per_sample_oracle() {
-        let mut state = 0x31de;
-        let mut wide = 0;
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let max = u32::from(bit_depth.max_sample());
+        let (mut st, mut wide) = (0x31de, 0);
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let max = u32::from(bd.max_sample());
             for round in 0..300 {
-                let param =
-                    |state: &mut u64| {
-                        let magnitude = lcg(state) >> (lcg(state) % 31);
-                        let value = (magnitude as i32)
-                            .wrapping_mul(if lcg(state).is_multiple_of(2) { 1 } else { -1 });
-                        if round % 7 == 0 {
-                            [i32::MIN, i32::MAX, 1 << 21, -(1 << 23)][lcg(state) as usize % 4]
-                        } else {
-                            value
-                        }
-                    };
-                let predictor = MhccpPredictor::new(
-                    [param(&mut state), param(&mut state), param(&mut state)],
-                    bit_depth,
-                );
-                wide += usize::from(!predictor.narrow);
-                for (width, height) in [
+                let param = |s: &mut u64| {
+                    let v = ((lcg(s) >> (lcg(s) % 31)) as i32)
+                        .wrapping_mul(if lcg(s).is_multiple_of(2) { 1 } else { -1 });
+                    if round % 7 == 0 {
+                        [i32::MIN, i32::MAX, 1 << 21, -(1 << 23)][lcg(s) as usize % 4]
+                    } else {
+                        v
+                    }
+                };
+                let pred =
+                    MhccpPredictor::new([param(&mut st), param(&mut st), param(&mut st)], bd);
+                wide += usize::from(!pred.narrow);
+                for (w, h) in [
                     (4, 4),
                     (4, 8),
                     (8, 4),
@@ -888,59 +858,49 @@ mod tests {
                     (8, 32),
                     (32, 32),
                 ] {
-                    let len = width * height;
-                    let sample = |state: &mut u64| match round % 3 {
-                        0 => q3(max * (lcg(state) % 2), state),
-                        _ => q3(lcg(state) % (max + 1), state),
+                    let (len, stride) = (w * h, w + 5);
+                    let samp = |s: &mut u64| {
+                        q3(
+                            if round % 3 == 0 {
+                                max * (lcg(s) % 2)
+                            } else {
+                                lcg(s) % (max + 1)
+                            },
+                            s,
+                        )
                     };
-                    let linear: Vec<i16> = (0..len).map(|_| sample(&mut state)).collect();
-                    let centre: Vec<i16> = (0..len).map(|_| sample(&mut state)).collect();
-                    let stride = width + 5;
-                    let mut lanes = vec![0u16; (height - 1) * stride + width];
-                    let mut expected = lanes.clone();
-                    assert!(predictor.predict_block(&linear, &centre, width, &mut lanes, stride));
-                    predictor.predict_wide(&linear, &centre, width, &mut expected, stride);
-                    assert_eq!(lanes, expected, "{:?} {width}x{height}", predictor.params);
-                    if bit_depth == BitDepth::Eight {
+                    let (lin, cen): (Vec<i16>, Vec<i16>) = (
+                        (0..len).map(|_| samp(&mut st)).collect(),
+                        (0..len).map(|_| samp(&mut st)).collect(),
+                    );
+                    let (mut lanes, mut exp) = (
+                        vec![0u16; (h - 1) * stride + w],
+                        vec![0u16; (h - 1) * stride + w],
+                    );
+                    assert!(pred.predict_block(&lin, &cen, w, &mut lanes, stride));
+                    pred.predict_wide(&lin, &cen, w, &mut exp, stride);
+                    assert_eq!(lanes, exp);
+                    if bd == BitDepth::Eight {
                         let mut bytes = vec![0u8; lanes.len()];
-                        assert!(
-                            predictor.predict_block(&linear, &centre, width, &mut bytes, stride)
-                        );
-                        assert!(
-                            bytes
-                                .iter()
-                                .zip(&expected)
-                                .all(|(&b, &e)| u16::from(b) == e)
-                        );
+                        assert!(pred.predict_block(&lin, &cen, w, &mut bytes, stride));
+                        assert!(bytes.iter().zip(&exp).all(|(&b, &e)| u16::from(b) == e));
                     }
                 }
             }
         }
-        assert!(wide > 300, "{wide}");
-    }
+        assert!(wide > 300);
 
-    #[test]
-    fn predict_block_rejects_shapes_mhccp_does_not_code() {
-        let predictor = MhccpPredictor::new([0, 0, 1 << MHCCP_BITS], BitDepth::Eight);
+        let pred = MhccpPredictor::new([0, 0, 1 << MHCCP_BITS], BitDepth::Eight);
         let luma = [0i16; 64];
         let mut out = [0u8; 64];
-        assert!(!predictor.predict_block(&luma[..12], &luma[..12], 4, &mut out, 4));
-        assert!(!predictor.predict_block(&luma[..24], &luma[..24], 12, &mut out, 12));
-        assert!(!predictor.predict_block(&luma[..15], &luma[..16], 4, &mut out, 4));
-        assert!(!predictor.predict_block(&luma[..32], &luma[..32], 8, &mut out[..31], 8));
+        for (l, r, w, olen, st) in [
+            (12, 12, 4, 64, 4),
+            (24, 24, 12, 64, 12),
+            (15, 16, 4, 64, 4),
+            (32, 32, 8, 31, 8),
+        ] {
+            assert!(!pred.predict_block(&luma[..l], &luma[..r], w, &mut out[..olen], st));
+        }
         assert_eq!(out, [0; 64]);
-    }
-
-    #[test]
-    fn no_edge_references_use_identity_offset() {
-        assert_eq!(
-            derive_mhccp_params_with(
-                crate::test_backend(),
-                [MhccpEdge::default(); 2],
-                [[&[], &[]]],
-                BitDepth::Eight
-            ),
-            [[0, 0, 1 << MHCCP_BITS]]
-        );
     }
 }

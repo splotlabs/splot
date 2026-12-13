@@ -5,7 +5,7 @@
 
 use super::*;
 
-#[path = "oracle.rs"]
+#[path = "../../tests/support/pc_wiener_oracle.rs"]
 mod oracle;
 
 use crate::kernel_timing::{

@@ -343,22 +343,28 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                     })
                     .transpose()?;
                 let plane_row = destination.row_mut(y3).ok_or(CcsoError::Workspace)?;
-                let mut at = 0;
-                if let Some(lgrid) = lossless_grid {
-                    lossless_saved.clear();
-                    copy_lossless_runs(
-                        lgrid,
-                        plane_id,
-                        (sub_x, config.sub_y),
-                        y3,
-                        (x, x_end),
-                        plane_row,
-                        lossless_saved,
-                        &mut at,
-                        false,
-                    )
-                    .ok_or(CcsoError::Workspace)?;
-                }
+                let mut lossless = |row: &mut [D], restore: bool| -> Result<(), CcsoError> {
+                    if let Some(lgrid) = lossless_grid {
+                        if !restore {
+                            lossless_saved.clear();
+                        }
+                        let mut at = 0;
+                        copy_lossless_runs(
+                            lgrid,
+                            plane_id,
+                            (sub_x, config.sub_y),
+                            y3,
+                            (x, x_end),
+                            row,
+                            lossless_saved,
+                            &mut at,
+                            restore,
+                        )
+                        .ok_or(CcsoError::Workspace)?;
+                    }
+                    Ok(())
+                };
+                lossless(plane_row, false)?;
                 if !ccso_filter_row_with(
                     backend,
                     plane_row,
@@ -370,21 +376,7 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                 ) {
                     return Err(CcsoError::Geometry);
                 }
-                if let Some(lgrid) = lossless_grid {
-                    at = 0;
-                    copy_lossless_runs(
-                        lgrid,
-                        plane_id,
-                        (sub_x, config.sub_y),
-                        y3,
-                        (x, x_end),
-                        plane_row,
-                        lossless_saved,
-                        &mut at,
-                        true,
-                    )
-                    .ok_or(CcsoError::Workspace)?;
-                }
+                lossless(plane_row, true)?;
             }
         }
     }

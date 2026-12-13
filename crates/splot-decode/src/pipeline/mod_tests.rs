@@ -12,46 +12,37 @@ use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
 use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
 use splot_parallel::ThreadCount;
 
-const MULTIPLE_TILE_GROUP_FIXTURE: &[u8] = include_bytes!(
+const MULTI_TG: &[u8] = include_bytes!(
     "../../../../tests/conformance/vectors/valid/syn-2tile-2group-intra-128x64-q80.ivf"
 );
-const DEFAULT_QM_FIXTURE: &[u8] =
+const DEFAULT_QM: &[u8] =
     include_bytes!("../../../../tests/conformance/vectors/valid/syn-qm-intra-64x64.ivf");
-const OUTPUT_EFFECT_CI_FIXTURE: &[u8] =
+const OUTPUT_CI: &[u8] =
     include_bytes!("../../../../tests/conformance/vectors/valid/syn-output-ci-2frame-64x64.ivf");
-const DEFAULT_QM_AVM_DIGEST: &str =
-    "a3a64b8df33017ea9c6c54b94bc54f6694e7ccb5e00edade7d00208de09a14b4";
+const DEFAULT_QM_DIGEST: &str = "a3a64b8df33017ea9c6c54b94bc54f6694e7ccb5e00edade7d00208de09a14b4";
 
-const OBU_SEQUENCE_HEADER: u8 = 0x04;
-const OBU_TEMPORAL_DELIMITER: u8 = 0x08;
-const OBU_CLOSED_LOOP_KEY: u8 = 0x10;
-const OBU_REGULAR_TILE_GROUP: u8 = 0x1C;
-const OBU_REGULAR_TIP: u8 = 0x38;
-const OBU_OPERATING_POINT_SET: u8 = 0x48;
-const OBU_FILM_GRAIN: u8 = 0x5C;
-const OBU_RESERVED_26: u8 = 0x68;
-
-fn obu(header: u8) -> [u8; 2] {
-    [0x01, header]
-}
+const OBU_SEQ: u8 = 0x04;
+const OBU_TD: u8 = 0x08;
+const OBU_CLK: u8 = 0x10;
+const OBU_TG: u8 = 0x1C;
+const OBU_TIP: u8 = 0x38;
+const OBU_OPS: u8 = 0x48;
+const OBU_FG: u8 = 0x5C;
+const OBU_RES26: u8 = 0x68;
 
 fn annexb_obus(bytes: &[u8]) -> Vec<ObuEnvelope<'_>> {
-    let parsed = parse_bitstream_partial(bytes);
-    assert!(matches!(parsed, ParsedBitstream::AnnexB(_)));
-    let ParsedBitstream::AnnexB(parsed) = parsed else {
-        return Vec::new();
+    let ParsedBitstream::AnnexB(p) = parse_bitstream_partial(bytes) else {
+        panic!("expected AnnexB");
     };
-    assert!(parsed.error.is_none());
-    parsed.obus
+    assert!(p.error.is_none());
+    p.obus
 }
 
-fn recorded_header(byte: u8, bit_len: u64) -> splot_core::Result<RecordedFrameHeaderBits> {
-    let bytes = [byte];
-    let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
-    RecordedFrameHeaderBits::record(&mut reader, bit_len)
+fn concat_obus(headers: &[u8]) -> Vec<u8> {
+    headers.iter().flat_map(|&h| [0x01, h]).collect()
 }
 
-fn long_term_frame(
+fn lt(
     obu_type: ObuType,
     long_term_id: u32,
     hidden: bool,
@@ -65,408 +56,293 @@ fn long_term_frame(
     }
 }
 
-fn unsupported_reason<T>(result: Result<T>) -> Option<&'static str> {
-    match result {
+fn unsupported_reason<T>(res: Result<T>) -> Option<&'static str> {
+    match res {
         Err(DecodeError::UnsupportedFeature { unsupported }) => Some(unsupported.reason()),
         _ => None,
     }
 }
 
+fn ctx1() -> DecodeContext {
+    DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap()
+}
+
 #[test]
-fn every_output_adapter_rejects_invalid_frame_effects_in_the_shared_pipeline()
--> std::result::Result<(), Box<dyn std::error::Error>> {
-    let mut bytes = OUTPUT_EFFECT_CI_FIXTURE.to_vec();
-    let payload_offset = match parse_bitstream_partial(&bytes) {
-        ParsedBitstream::Ivf(ivf) => ivf
-            .frames
-            .iter()
-            .flat_map(|frame| &frame.obus)
-            .find(|obu| obu.header.obu_type == ObuType::ContentInterpretation)
-            .and_then(|obu| usize::try_from(obu.payload_offset().get()).ok()),
-        ParsedBitstream::AnnexB(_) => None,
+fn output_adapters_and_bitstream_fixtures_enforce_pipeline_contracts() {
+    let mut bytes = OUTPUT_CI.to_vec();
+    let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(&bytes) else {
+        panic!("expected IVF");
     };
-    let payload_offset = payload_offset.ok_or("fixture lacks content interpretation")?;
-    bytes[payload_offset] |= 0b01;
-    let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
-    let results = [
-        (
-            "hash",
-            context
-                .decode_frame_report_bytes(&bytes, DecodeOptions::default(), picture_digest)
-                .map(drop),
-        ),
-        (
-            "raw",
-            context.decode_raw_bytes(&bytes, DecodeOptions::default(), Vec::new()),
-        ),
-        (
-            "y4m",
-            context.decode_y4m_bytes(&bytes, DecodeOptions::default(), Vec::new()),
-        ),
-    ];
-    for (adapter, result) in results {
-        let Err(DecodeError::UnsupportedFeature { unsupported }) = result else {
-            return Err(format!("{adapter} output bypassed the shared effect validation").into());
+    let off = ivf
+        .frames
+        .iter()
+        .flat_map(|f| &f.obus)
+        .find(|o| o.header.obu_type == ObuType::ContentInterpretation)
+        .unwrap()
+        .payload_offset()
+        .get() as usize;
+    bytes[off] |= 0b01;
+    let ctx = ctx1();
+    for res in [
+        ctx.decode_frame_report_bytes(&bytes, DecodeOptions::default(), picture_digest)
+            .map(drop),
+        ctx.decode_raw_bytes(&bytes, DecodeOptions::default(), Vec::new()),
+        ctx.decode_y4m_bytes(&bytes, DecodeOptions::default(), Vec::new()),
+    ] {
+        let Err(DecodeError::UnsupportedFeature { unsupported }) = res else {
+            panic!("expected refusal");
         };
         assert_eq!(
             (unsupported.reason(), unsupported.byte_offset()),
-            ("content_interpretation_reserved_bits", None),
-            "{adapter} output reported a wrong reason or a false offset"
+            ("content_interpretation_reserved_bits", None)
         );
     }
-    Ok(())
-}
 
-#[test]
-fn in_band_long_term_prelude_accepts_hidden_clk_then_olk_in_sequential_slots() {
-    let prelude = InBandLongTermPrelude {
-        frames: vec![
-            long_term_frame(ObuType::ClosedLoopKey, 3, true, 4),
-            long_term_frame(ObuType::OpenLoopKey, 7, true, 6),
-        ],
+    let opts = DecodeOptions::default();
+    assert_eq!(
+        DecodeContext::plan_bytes(MULTI_TG, opts)
+            .unwrap()
+            .frame_candidate_count(),
+        1
+    );
+    let PipelineDecodedFrame::Eight(f) = decode_frame_from_plan(MULTI_TG, &opts).unwrap() else {
+        panic!("expected 8-bit");
     };
-    let result = prelude.validate_required_with(&[3, 7], ByteOffset::new(20), |id, index| {
-        (id, index) == (3, 4) || (id, index) == (7, 6)
-    });
-    assert!(result.is_ok());
-}
-
-#[test]
-fn in_band_long_term_prelude_rejects_missing_or_visible_reference() {
-    let missing = InBandLongTermPrelude::default().validate_required_with(
-        &[3],
-        ByteOffset::new(20),
-        |_, _| true,
-    );
-    assert_eq!(
-        unsupported_reason(missing),
-        Some("random_access_long_term_reference_missing")
-    );
-    let visible = InBandLongTermPrelude {
-        frames: vec![long_term_frame(ObuType::ClosedLoopKey, 3, false, 4)],
+    let y = crate::test_support::packed(f.y());
+    assert!(y.len() == 128 * 64 && y.iter().all(|&s| s == 126));
+    for p in [f.u().unwrap(), f.v().unwrap()] {
+        assert!(crate::test_support::packed(p).iter().all(|&s| s == 128));
     }
-    .validate_required_with(&[3], ByteOffset::new(20), |_, _| true);
-    assert_eq!(
-        unsupported_reason(visible),
-        Some("random_access_long_term_reference_visible")
-    );
-}
 
-#[test]
-fn in_band_long_term_prelude_rejects_overwritten_slot_and_clk_after_olk() {
-    let overwritten = InBandLongTermPrelude {
-        frames: vec![long_term_frame(ObuType::ClosedLoopKey, 3, true, 4)],
-    }
-    .validate_required_with(&[3], ByteOffset::new(20), |_, _| false);
+    let rep = ctx
+        .decode_frame_report_bytes(DEFAULT_QM, opts, picture_digest)
+        .unwrap();
     assert_eq!(
-        unsupported_reason(overwritten),
-        Some("random_access_long_term_reference_slot_unavailable")
+        (rep.frames.len(), rep.frames[0].value.as_str()),
+        (1, DEFAULT_QM_DIGEST)
     );
-    let wrong_order = InBandLongTermPrelude {
-        frames: vec![
-            long_term_frame(ObuType::OpenLoopKey, 7, true, 6),
-            long_term_frame(ObuType::ClosedLoopKey, 3, true, 4),
-        ],
-    }
-    .validate_required_with(&[3, 7], ByteOffset::new(20), |_, _| true);
-    assert_eq!(
-        unsupported_reason(wrong_order),
-        Some("random_access_long_term_reference_order")
-    );
-}
 
-#[test]
-fn in_band_long_term_prelude_does_not_cross_temporal_unit_boundary() {
-    let mut prelude = InBandLongTermPrelude {
-        frames: vec![long_term_frame(ObuType::ClosedLoopKey, 3, true, 4)],
+    let empty = empty_avmenc_ivf();
+    let plan = DecodeContext::plan_bytes(&empty, opts).unwrap();
+    assert_eq!((plan.obu_count(), plan.frame_candidate_count()), (0, 0));
+    assert!(decode_frames_from_plan(&empty, &opts).unwrap().is_empty());
+
+    let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(DEFAULT_QM) else {
+        panic!("expected IVF");
     };
-    prelude.begin_frame(true);
-    let result = prelude.validate_required_with(&[3], ByteOffset::new(20), |_, _| true);
+    let mut bad_prefix = ivf.frames[0].frame.payload.to_vec();
+    let meta_at = bad_prefix.len();
+    bad_prefix.extend([5, 0x20, 0x22, 9, 0, 0x80]);
     assert_eq!(
-        unsupported_reason(result),
-        Some("random_access_long_term_reference_missing")
-    );
-}
-
-#[test]
-fn continuation_prefix_locates_structure_with_and_without_header_copy()
--> std::result::Result<(), Box<dyn std::error::Error>> {
-    let recorded = recorded_header(0xa0, 4)?;
-    let no_copy = [0x02, OBU_CLOSED_LOOP_KEY, 0x00];
-    let no_copy_envelope = annexb_obus(&no_copy)[0];
-    assert!(matches!(
-        continuation_structure_start_bits(no_copy_envelope, &recorded),
-        Ok(2)
-    ));
-    let matching_copy = [0x02, OBU_CLOSED_LOOP_KEY, 0x68];
-    let matching_copy_envelope = annexb_obus(&matching_copy)[0];
-    assert!(matches!(
-        continuation_structure_start_bits(matching_copy_envelope, &recorded),
-        Ok(6)
-    ));
-    Ok(())
-}
-
-#[test]
-fn continuation_prefix_rejects_mismatch_and_eof_in_header_copy()
--> std::result::Result<(), Box<dyn std::error::Error>> {
-    let one_bit_header = recorded_header(0x80, 1)?;
-    let mismatch = [0x02, OBU_CLOSED_LOOP_KEY, 0x40];
-    let mismatch_envelope = annexb_obus(&mismatch)[0];
-    assert!(continuation_structure_start_bits(mismatch_envelope, &one_bit_header).is_err());
-    let byte_header = recorded_header(0x80, 8)?;
-    let truncated = [0x02, OBU_CLOSED_LOOP_KEY, 0x60];
-    let truncated_envelope = annexb_obus(&truncated)[0];
-    assert!(continuation_structure_start_bits(truncated_envelope, &byte_header).is_err());
-    Ok(())
-}
-
-#[test]
-fn multiple_tile_groups_decode_bit_exact() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let options = DecodeOptions::default();
-    let plan = DecodeContext::plan_bytes(MULTIPLE_TILE_GROUP_FIXTURE, options)?;
-    assert_eq!(plan.frame_candidate_count(), 1);
-    let decoded = decode_frame_from_plan(MULTIPLE_TILE_GROUP_FIXTURE, &options)?;
-    let PipelineDecodedFrame::Eight(frame) = decoded else {
-        return Err("fixture decoded as 10-bit".into());
-    };
-    let y = crate::test_support::packed(frame.y());
-    assert_eq!(y.len(), 128 * 64);
-    assert!(y.iter().all(|&sample| sample == 126));
-    assert!(matches!(
-        frame.u(),
-        Some(plane) if crate::test_support::packed(plane).iter().all(|&sample| sample == 128)
-    ));
-    assert!(matches!(
-        frame.v(),
-        Some(plane) if crate::test_support::packed(plane).iter().all(|&sample| sample == 128)
-    ));
-    Ok(())
-}
-
-#[test]
-fn absent_user_qm_data_uses_built_in_matrix() -> std::result::Result<(), Box<dyn std::error::Error>>
-{
-    let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
-    let report = context.decode_frame_report_bytes(
-        DEFAULT_QM_FIXTURE,
-        DecodeOptions::default(),
-        picture_digest,
-    )?;
-    assert_eq!(report.frames.len(), 1);
-    assert_eq!(report.frames[0].value, DEFAULT_QM_AVM_DIGEST);
-    Ok(())
-}
-
-#[test]
-fn empty_ivf_decodes_to_empty_frame_set() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let bytes = empty_avmenc_ivf();
-    let options = DecodeOptions::default();
-    let plan = DecodeContext::plan_bytes(&bytes, options)?;
-    assert_eq!(plan.obu_count(), 0);
-    assert_eq!(plan.frame_candidate_count(), 0);
-    let frames = decode_frames_from_plan(&bytes, &options)?;
-    assert!(frames.is_empty());
-    Ok(())
-}
-
-#[test]
-fn rejected_prefix_does_not_grow_envelope_storage() {
-    let bytes = obu(ObuType::Padding.raw() << 2).repeat(256);
-    let limits =
-        crate::DecodeLimits::unlimited().with_max_obus(crate::DecodeLimitThreshold::Max(128));
-    for capacity in [0, 4] {
-        let mut obus = Vec::with_capacity(capacity);
-        let mut scan = CandidateScan::new(&DecodeOptions::new(limits));
-        let mut cursor = unit_obus(SourceBytes::from(bytes.as_slice()));
-        assert!(matches!(
-            scan_record_prefix(&mut scan, &mut cursor, None, limits, true, &mut obus),
-            Err(DecodeError::Limit { source }) if source.name() == DecodeLimitName::MaxObus
-        ));
-        assert_eq!(obus.capacity(), capacity);
-    }
-}
-
-#[test]
-fn trailing_obus_count_only_when_decode_reaches_them()
--> std::result::Result<(), Box<dyn std::error::Error>> {
-    let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(DEFAULT_QM_FIXTURE) else {
-        return Err("expected IVF fixture".into());
-    };
-    for header in [OBU_RESERVED_26, ObuType::Padding.raw() << 2] {
-        let mut payload = ivf.frames[0].frame.payload.to_vec();
-        let count = annexb_obus(&payload).len() as u64;
-        payload.extend([0x02, header, 0x80]);
-        let mut bytes = Vec::new();
-        write_ivf_header(&mut bytes, &IvfHeader::new(*b"AV02", 64, 64, 24, 1, 1))?;
-        write_ivf_frame(&mut bytes, 0, &payload)?;
-        let options = DecodeOptions::new(
-            crate::DecodeLimits::default().with_max_obus(crate::DecodeLimitThreshold::Max(count)),
-        );
-        let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
-        let one = options.with_output_frame_limit(core::num::NonZeroU64::new(1));
-        let report = context.decode_frame_report_bytes(&bytes, one, picture_digest)?;
-        assert_eq!(report.frames[0].value, DEFAULT_QM_AVM_DIGEST);
-        assert!(matches!(
-            context.decode_frame_report_bytes(&bytes, options, picture_digest),
-            Err(DecodeError::Limit { source }) if source.name() == DecodeLimitName::MaxObus
-        ));
-    }
-    Ok(())
-}
-
-#[test]
-fn prepared_byte_stream_discards_reserved_obus_from_annex_b_and_ivf()
--> std::result::Result<(), Box<dyn std::error::Error>> {
-    let reserved_0 = [0x02, 0x00, 0x80];
-    let reserved_26 = [0x02, OBU_RESERVED_26, 0x80];
-    let payload = [
-        reserved_0.as_slice(),
-        obu(OBU_TEMPORAL_DELIMITER).as_slice(),
-        reserved_26.as_slice(),
-        obu(OBU_SEQUENCE_HEADER).as_slice(),
-        obu(OBU_CLOSED_LOOP_KEY).as_slice(),
-    ]
-    .concat();
-    let options = DecodeOptions::default();
-    assert_eq!(plan_byte_stream(&payload, &options)?.obu_count(), 5);
-    let mut obus = Vec::new();
-    runtime_obus(unit_obus(SourceBytes::from(payload.as_slice())), &mut obus)?;
-    assert_eq!(obus.len(), 3);
-    assert!(obus.iter().all(|obu| !obu.header.obu_type.is_reserved()));
-    let mut ivf_bytes = Vec::new();
-    let header = IvfHeader::new(*b"AV02", 16, 16, 24, 1, 1);
-    write_ivf_header(&mut ivf_bytes, &header)?;
-    write_ivf_frame(&mut ivf_bytes, 0, &payload)?;
-    assert_eq!(plan_byte_stream(&ivf_bytes, &options)?.obu_count(), 5);
-    let mut source =
-        crate::bitstream::byte_stream::ReaderUnits::new(ivf_bytes.as_slice(), options.limits());
-    let mut buffers = Vec::new();
-    let unit = source
-        .next_unit(&mut buffers)?
-        .ok_or("missing IVF record")?;
-    let mut obus = Vec::new();
-    runtime_obus(unit_obus(unit.bytes.view()), &mut obus)?;
-    let record = 0;
-    assert_eq!((record, obus.len()), (0, 3));
-    assert!(obus.iter().all(|obu| !obu.header.obu_type.is_reserved()));
-    Ok(())
-}
-
-#[test]
-fn leading_frame_unit_allows_ops_before_sequence()
--> std::result::Result<(), Box<dyn std::error::Error>> {
-    let bytes = [
-        obu(OBU_TEMPORAL_DELIMITER).as_slice(),
-        obu(OBU_OPERATING_POINT_SET).as_slice(),
-        obu(OBU_SEQUENCE_HEADER).as_slice(),
-        obu(OBU_CLOSED_LOOP_KEY).as_slice(),
-        obu(OBU_REGULAR_TILE_GROUP).as_slice(),
-    ]
-    .concat();
-    let obus = annexb_obus(&bytes);
-    let ([td, sequence, key], frame_unit_len) = require_leading_frame_unit(&obus)?;
-    assert_eq!(td.header.obu_type, ObuType::TemporalDelimiter);
-    assert_eq!(sequence.header.obu_type, ObuType::SequenceHeader);
-    assert_eq!(key.header.obu_type, ObuType::ClosedLoopKey);
-    assert_eq!(frame_unit_len, 4);
-    assert_eq!(frame_prefix(&obus, 4)?, &obus[4..4]);
-    assert!(
-        require_inter_frame_units(&obus, frame_unit_len, "unexpected_leading_obu_after_key")
-            .is_ok()
-    );
-    Ok(())
-}
-
-#[test]
-fn inter_frame_unit_order_accepts_regular_tip_with_optional_film_grain() {
-    let without_film_grain = [
-        obu(OBU_TEMPORAL_DELIMITER).as_slice(),
-        obu(OBU_REGULAR_TIP).as_slice(),
-    ]
-    .concat();
-    let with_film_grain = [
-        obu(OBU_TEMPORAL_DELIMITER).as_slice(),
-        obu(OBU_FILM_GRAIN).as_slice(),
-        obu(OBU_REGULAR_TIP).as_slice(),
-    ]
-    .concat();
-    assert!(require_inter_obu_order(&annexb_obus(&without_film_grain)).is_ok());
-    assert!(require_inter_obu_order(&annexb_obus(&with_film_grain)).is_ok());
-}
-
-#[test]
-fn leading_frame_unit_allows_film_grain_before_key_and_inter()
--> std::result::Result<(), Box<dyn std::error::Error>> {
-    let bytes = [
-        obu(OBU_TEMPORAL_DELIMITER).as_slice(),
-        obu(OBU_OPERATING_POINT_SET).as_slice(),
-        obu(OBU_SEQUENCE_HEADER).as_slice(),
-        obu(OBU_FILM_GRAIN).as_slice(),
-        obu(OBU_CLOSED_LOOP_KEY).as_slice(),
-        obu(OBU_FILM_GRAIN).as_slice(),
-        obu(OBU_REGULAR_TILE_GROUP).as_slice(),
-    ]
-    .concat();
-    let obus = annexb_obus(&bytes);
-    let ([td, sequence, key], frame_unit_len) = require_leading_frame_unit(&obus)?;
-    assert_eq!(td.header.obu_type, ObuType::TemporalDelimiter);
-    assert_eq!(sequence.header.obu_type, ObuType::SequenceHeader);
-    let leading_prefix = leading_prefix_obus(&obus)?;
-    assert_eq!(leading_prefix.len(), 4);
-    assert_eq!(leading_prefix[2].offset, sequence.offset);
-    assert_eq!(leading_prefix[3].header.obu_type, ObuType::FilmGrain);
-    assert_eq!(key.header.obu_type, ObuType::ClosedLoopKey);
-    assert_eq!(frame_unit_len, 5);
-    assert_eq!(frame_prefix(&obus, 6)?, &obus[5..6]);
-    assert!(
-        require_inter_frame_units(&obus, frame_unit_len, "unexpected_leading_obu_after_key")
-            .is_ok()
-    );
-    Ok(())
-}
-
-#[test]
-fn leading_annexb_regular_after_key_stops_at_next_temporal_delimiter()
--> std::result::Result<(), Box<dyn std::error::Error>> {
-    let bytes = [
-        obu(OBU_TEMPORAL_DELIMITER).as_slice(),
-        obu(OBU_SEQUENCE_HEADER).as_slice(),
-        obu(OBU_CLOSED_LOOP_KEY).as_slice(),
-        obu(OBU_FILM_GRAIN).as_slice(),
-        obu(OBU_REGULAR_TILE_GROUP).as_slice(),
-        obu(OBU_TEMPORAL_DELIMITER).as_slice(),
-        obu(OBU_REGULAR_TILE_GROUP).as_slice(),
-    ]
-    .concat();
-    let obus = annexb_obus(&bytes);
-    let (_, frame_unit_len) = require_leading_frame_unit(&obus)?;
-    assert_eq!(frame_unit_len, 3);
-    assert_eq!(frame_prefix(&obus, 4)?, &obus[3..4]);
-    assert_eq!(frame_prefix(&obus, 6)?, &obus[5..6]);
-    assert!(require_inter_obu_order(&obus[5..]).is_ok());
-    Ok(())
-}
-
-#[test]
-fn leading_frame_rejects_misplaced_prefix_metadata()
--> std::result::Result<(), Box<dyn std::error::Error>> {
-    let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(DEFAULT_QM_FIXTURE) else {
-        return Err("expected IVF fixture".into());
-    };
-    let mut bytes = ivf.frames[0].frame.payload.to_vec();
-    let metadata_start = bytes.len();
-    bytes.extend([5, 0x20, 0x22, 9, 0, 0x80]);
-    let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
-    assert_eq!(
-        unsupported_reason(context.decode_frame_report_bytes(
-            &bytes,
-            DecodeOptions::default(),
-            picture_digest
-        )),
+        unsupported_reason(ctx.decode_frame_report_bytes(&bad_prefix, opts, picture_digest)),
         Some("unexpected_leading_obu_after_key")
     );
-    bytes[metadata_start + 2] |= 0x80;
-    context.decode_frame_report_bytes(&bytes, DecodeOptions::default(), picture_digest)?;
-    Ok(())
+    bad_prefix[meta_at + 2] |= 0x80;
+    ctx.decode_frame_report_bytes(&bad_prefix, opts, picture_digest)
+        .unwrap();
+}
+
+#[test]
+fn in_band_long_term_prelude_and_continuation_prefix_rules() {
+    let ok = InBandLongTermPrelude {
+        frames: vec![
+            lt(ObuType::ClosedLoopKey, 3, true, 4),
+            lt(ObuType::OpenLoopKey, 7, true, 6),
+        ],
+    };
+    assert!(
+        ok.validate_required_with(&[3, 7], ByteOffset::new(20), |id, idx| {
+            (id, idx) == (3, 4) || (id, idx) == (7, 6)
+        })
+        .is_ok()
+    );
+    for (frames, req, avail, expected) in [
+        (
+            vec![],
+            &[3u32][..],
+            true,
+            "random_access_long_term_reference_missing",
+        ),
+        (
+            vec![lt(ObuType::ClosedLoopKey, 3, false, 4)],
+            &[3],
+            true,
+            "random_access_long_term_reference_visible",
+        ),
+        (
+            vec![lt(ObuType::ClosedLoopKey, 3, true, 4)],
+            &[3],
+            false,
+            "random_access_long_term_reference_slot_unavailable",
+        ),
+        (
+            vec![
+                lt(ObuType::OpenLoopKey, 7, true, 6),
+                lt(ObuType::ClosedLoopKey, 3, true, 4),
+            ],
+            &[3, 7],
+            true,
+            "random_access_long_term_reference_order",
+        ),
+    ] {
+        let p = InBandLongTermPrelude { frames };
+        assert_eq!(
+            unsupported_reason(p.validate_required_with(req, ByteOffset::new(20), |_, _| avail)),
+            Some(expected)
+        );
+    }
+    let mut tu = InBandLongTermPrelude {
+        frames: vec![lt(ObuType::ClosedLoopKey, 3, true, 4)],
+    };
+    tu.begin_frame(true);
+    assert_eq!(
+        unsupported_reason(tu.validate_required_with(&[3], ByteOffset::new(20), |_, _| true)),
+        Some("random_access_long_term_reference_missing")
+    );
+
+    let rec = |byte: u8, bits: u64| {
+        let b = [byte];
+        RecordedFrameHeaderBits::record(&mut BitReader::new(&b, ByteOffset::new(0)), bits).unwrap()
+    };
+    let r4 = rec(0xa0, 4);
+    assert!(matches!(
+        continuation_structure_start_bits(annexb_obus(&[0x02, OBU_CLK, 0x00])[0], &r4),
+        Ok(2)
+    ));
+    assert!(matches!(
+        continuation_structure_start_bits(annexb_obus(&[0x02, OBU_CLK, 0x68])[0], &r4),
+        Ok(6)
+    ));
+    assert!(
+        continuation_structure_start_bits(annexb_obus(&[0x02, OBU_CLK, 0x40])[0], &rec(0x80, 1))
+            .is_err()
+    );
+    assert!(
+        continuation_structure_start_bits(annexb_obus(&[0x02, OBU_CLK, 0x60])[0], &rec(0x80, 8))
+            .is_err()
+    );
+}
+
+#[test]
+fn obu_limits_reserved_filtering_and_frame_unit_ordering() {
+    let pad = [0x01, ObuType::Padding.raw() << 2].repeat(256);
+    let lim = crate::DecodeLimits::unlimited().with_max_obus(crate::DecodeLimitThreshold::Max(128));
+    for cap in [0, 4] {
+        let mut obus = Vec::with_capacity(cap);
+        let mut scan = CandidateScan::new(&DecodeOptions::new(lim));
+        let mut cur = unit_obus(SourceBytes::from(pad.as_slice()));
+        assert!(matches!(
+            scan_record_prefix(&mut scan, &mut cur, None, lim, true, &mut obus),
+            Err(DecodeError::Limit { source }) if source.name() == DecodeLimitName::MaxObus
+        ));
+        assert_eq!(obus.capacity(), cap);
+    }
+
+    let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(DEFAULT_QM) else {
+        panic!("expected IVF");
+    };
+    let ctx = ctx1();
+    for hdr in [OBU_RES26, ObuType::Padding.raw() << 2] {
+        let mut payload = ivf.frames[0].frame.payload.to_vec();
+        let count = annexb_obus(&payload).len() as u64;
+        payload.extend([0x02, hdr, 0x80]);
+        let mut bytes = Vec::new();
+        write_ivf_header(&mut bytes, &IvfHeader::new(*b"AV02", 64, 64, 24, 1, 1)).unwrap();
+        write_ivf_frame(&mut bytes, 0, &payload).unwrap();
+        let opts = DecodeOptions::new(
+            crate::DecodeLimits::default().with_max_obus(crate::DecodeLimitThreshold::Max(count)),
+        );
+        let one = opts.with_output_frame_limit(core::num::NonZeroU64::new(1));
+        assert_eq!(
+            ctx.decode_frame_report_bytes(&bytes, one, picture_digest)
+                .unwrap()
+                .frames[0]
+                .value,
+            DEFAULT_QM_DIGEST
+        );
+        assert!(matches!(
+            ctx.decode_frame_report_bytes(&bytes, opts, picture_digest),
+            Err(DecodeError::Limit { source }) if source.name() == DecodeLimitName::MaxObus
+        ));
+    }
+
+    let payload = [
+        &[0x02, 0x00, 0x80][..],
+        &[0x01, OBU_TD],
+        &[0x02, OBU_RES26, 0x80],
+        &[0x01, OBU_SEQ],
+        &[0x01, OBU_CLK],
+    ]
+    .concat();
+    let opts = DecodeOptions::default();
+    assert_eq!(plan_byte_stream(&payload, &opts).unwrap().obu_count(), 5);
+    let mut obus = Vec::new();
+    runtime_obus(unit_obus(SourceBytes::from(payload.as_slice())), &mut obus).unwrap();
+    assert!(obus.len() == 3 && obus.iter().all(|o| !o.header.obu_type.is_reserved()));
+
+    let mut ivf_bytes = Vec::new();
+    write_ivf_header(&mut ivf_bytes, &IvfHeader::new(*b"AV02", 16, 16, 24, 1, 1)).unwrap();
+    write_ivf_frame(&mut ivf_bytes, 0, &payload).unwrap();
+    assert_eq!(plan_byte_stream(&ivf_bytes, &opts).unwrap().obu_count(), 5);
+    let mut src =
+        crate::bitstream::byte_stream::ReaderUnits::new(ivf_bytes.as_slice(), opts.limits());
+    let unit = src.next_unit(&mut Vec::new()).unwrap().unwrap();
+    obus.clear();
+    runtime_obus(unit_obus(unit.bytes.view()), &mut obus).unwrap();
+    assert!(obus.len() == 3 && obus.iter().all(|o| !o.header.obu_type.is_reserved()));
+
+    for (hdrs, exp_len, prefix_idx, exp_slice) in [
+        (&[OBU_TD, OBU_OPS, OBU_SEQ, OBU_CLK, OBU_TG][..], 4, 4, 4..4),
+        (
+            &[OBU_TD, OBU_OPS, OBU_SEQ, OBU_FG, OBU_CLK, OBU_FG, OBU_TG],
+            5,
+            6,
+            5..6,
+        ),
+        (
+            &[OBU_TD, OBU_SEQ, OBU_CLK, OBU_FG, OBU_TG, OBU_TD, OBU_TG],
+            3,
+            4,
+            3..4,
+        ),
+    ] {
+        let bytes = concat_obus(hdrs);
+        let obus = annexb_obus(&bytes);
+        let ([td, seq, key], len) = require_leading_frame_unit(&obus).unwrap();
+        assert_eq!(
+            (
+                td.header.obu_type,
+                seq.header.obu_type,
+                key.header.obu_type,
+                len
+            ),
+            (
+                ObuType::TemporalDelimiter,
+                ObuType::SequenceHeader,
+                ObuType::ClosedLoopKey,
+                exp_len
+            )
+        );
+        assert_eq!(frame_prefix(&obus, prefix_idx).unwrap(), &obus[exp_slice]);
+        if hdrs.len() == 7 && hdrs[3] == OBU_FG && hdrs[4] == OBU_CLK {
+            let lp = leading_prefix_obus(&obus).unwrap();
+            assert_eq!(
+                (lp.len(), lp[2].offset, lp[3].header.obu_type),
+                (4, seq.offset, ObuType::FilmGrain)
+            );
+            assert!(
+                require_inter_frame_units(&obus, len, "unexpected_leading_obu_after_key").is_ok()
+            );
+        } else if hdrs.len() == 5 {
+            assert!(
+                require_inter_frame_units(&obus, len, "unexpected_leading_obu_after_key").is_ok()
+            );
+        } else {
+            assert_eq!(frame_prefix(&obus, 6).unwrap(), &obus[5..6]);
+            assert!(require_inter_obu_order(&obus[5..]).is_ok());
+        }
+    }
+    for inter in [&[OBU_TD, OBU_TIP][..], &[OBU_TD, OBU_FG, OBU_TIP]] {
+        assert!(require_inter_obu_order(&annexb_obus(&concat_obus(inter))).is_ok());
+    }
 }

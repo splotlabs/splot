@@ -1000,9 +1000,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         Ok(ScheduledFrameProgress {
             filters,
             handed_rows: 0,
-            output: Some(
-                crate::filters::wienerns_lr::recon::OwnedFilterSetup::owned_finish(filter),
-            ),
+            output: Some(crate::filters::wienerns_lr::recon::OwnedFilterFinish { setup: filter }),
         })
     }
 

@@ -25,7 +25,7 @@ mod mhccp;
 #[path = "recon_filter_kernels/pc_wiener.rs"]
 mod pc_wiener;
 
-#[path = "../src/pc_wiener/oracle.rs"]
+#[path = "support/pc_wiener_oracle.rs"]
 mod pc_wiener_oracle;
 
 #[path = "../src/restoration_test_pattern.rs"]

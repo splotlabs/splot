@@ -10,11 +10,14 @@ use crate::restoration_test_pattern::pattern_plane;
 pub(super) fn reference_luma<T: ReconSample>(
     out: &mut [T],
     params: &WienerNsLumaFilter<'_>,
+    cells: Option<&[u8]>,
     rows: &[&[T]],
 ) {
     let r = WIENER_NS_LUMA_TAP_RADIUS as isize;
-    wiener_ns_filter_luma_block(out, params, |x, y| rows[(y + r) as usize][(x + r) as usize])
-        .unwrap();
+    wiener_ns_filter_luma_block(out, params, cells, |x, y| {
+        rows[(y + r) as usize][(x + r) as usize]
+    })
+    .unwrap();
 }
 
 #[test]
@@ -39,9 +42,6 @@ fn time_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
         let flat_rows = vec![flat_row.as_slice(); padded];
         let cols = w / 4;
         let cells: Vec<u8> = (0..cols * cols).map(|i| (i & 1) as u8).collect();
-        let classes: Vec<_> = (0..w * w)
-            .map(|i| usize::from(cells[(i / w / 4) * cols + (i % w / 4)]))
-            .collect();
         for (name, mixed, wide_coeffs, kind) in [
             ("wiener_ns_luma", false, false, 3),
             ("wiener_ns_luma_cells", true, false, 3),
@@ -63,7 +63,6 @@ fn time_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 output_stride: stride,
                 bit_depth: depth,
                 coeffs_by_class: &coeffs[..=usize::from(mixed)],
-                subclasses: None,
             };
             let label = format!("recon/{name}/{}bit/{w}x{w}", depth.bits());
             let descriptor = format!(
@@ -130,11 +129,7 @@ fn time_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 run,
                 |(out, _), ()| {
                     let mut expected = vec![guard; stride * w];
-                    let oracle = WienerNsLumaFilter {
-                        subclasses: mixed.then_some(&classes),
-                        ..params
-                    };
-                    reference_luma(&mut expected, &oracle, rows);
+                    reference_luma(&mut expected, &params, mixed.then_some(&cells), rows);
                     assert_eq!(out, &expected);
                 },
             );
@@ -157,12 +152,6 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
         let cell_cols = w.div_ceil(4);
         let cell_rows = h.div_ceil(4);
         let cells: Vec<u8> = (0..cell_cols * cell_rows).map(|i| (i % 3) as u8).collect();
-        let cells_ref = &cells;
-        let per_sample: Vec<usize> = (0..h)
-            .flat_map(|r| {
-                (0..w).map(move |c| usize::from(cells_ref[(r / 4) * cell_cols + (c / 4)]))
-            })
-            .collect();
         for kind in 0..4u8 {
             let seed = 0x9e37_79b9_7f4a_7c15 ^ ((pw as u64) << 12);
             let buf = pattern_plane::<T>(pw, ph, depth, kind, seed);
@@ -173,11 +162,10 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 output_stride: stride,
                 bit_depth: depth,
                 coeffs_by_class: &coeffs[..1],
-                subclasses: None,
             };
             let mut ref_out = vec![T::default(); h * stride];
             let mut got_out = vec![T::default(); h * stride];
-            reference_luma(&mut ref_out, &params_uniform, &rows);
+            reference_luma(&mut ref_out, &params_uniform, None, &rows);
             wiener_ns_filter_luma_block_padded_into(
                 &mut got_out,
                 &params_uniform,
@@ -187,28 +175,13 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
             .unwrap();
             assert_eq!(got_out, ref_out, "uniform {w}x{h} {depth:?} kind={kind}");
 
-            let params_cls = WienerNsLumaFilter {
+            let params_cells = WienerNsLumaFilter {
                 coeffs_by_class: &coeffs,
-                subclasses: Some(&per_sample),
                 ..params_uniform
             };
             ref_out.fill(T::default());
-            got_out.fill(T::default());
-            reference_luma(&mut ref_out, &params_cls, &rows);
-            wiener_ns_filter_luma_block_padded_into(
-                &mut got_out,
-                &params_cls,
-                (&rows, 0),
-                &mut scratch,
-            )
-            .unwrap();
-            assert_eq!(got_out, ref_out, "per-sample {w}x{h} {depth:?} kind={kind}");
-
+            reference_luma(&mut ref_out, &params_cells, Some(&cells), &rows);
             let mut cell_out = vec![T::default(); h * stride];
-            let params_cells = WienerNsLumaFilter {
-                subclasses: None,
-                ..params_cls
-            };
             wiener_ns_filter_luma_block_padded_cells_into(
                 &mut cell_out,
                 &params_cells,
@@ -223,13 +196,13 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 let mut u8_out = vec![0u8; h * stride];
                 wiener_ns_filter_luma_block_padded_u8_into(
                     &mut u8_out,
-                    &params_cls,
+                    &params_uniform,
                     (&rows, 0),
                     &mut scratch,
                 )
                 .unwrap();
-                let exp_u8: Vec<u8> = ref_out.iter().map(|s| s.to_u16() as u8).collect();
-                assert_eq!(u8_out, exp_u8);
+                let exp_u8_uni: Vec<u8> = got_out.iter().map(|s| s.to_u16() as u8).collect();
+                assert_eq!(u8_out, exp_u8_uni);
                 u8_out.fill(0);
                 wiener_ns_filter_luma_block_padded_cells_u8_into(
                     &mut u8_out,
@@ -239,6 +212,7 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                     &mut scratch,
                 )
                 .unwrap();
+                let exp_u8: Vec<u8> = ref_out.iter().map(|s| s.to_u16() as u8).collect();
                 assert_eq!(u8_out, exp_u8);
             }
         }
@@ -264,7 +238,6 @@ fn wiener_ns_luma_rejects_invalid_inputs() {
         output_stride: 4,
         bit_depth: BitDepth::Ten,
         coeffs_by_class: &coeffs,
-        subclasses: None,
     };
     let mut out = vec![0u16; 16];
     assert!(matches!(

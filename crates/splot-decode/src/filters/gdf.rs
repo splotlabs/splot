@@ -163,16 +163,10 @@ impl GdfBlockGrid {
         x: usize,
         end: usize,
     ) -> Option<core::ops::Range<usize>> {
-        let unit_end = |x: usize| ((x / self.block_size + 1) * self.block_size).min(end);
-        let mut start = x;
-        while start < end && !self.enabled(stripe_row, start)? {
-            start = unit_end(start);
-        }
-        let mut stop = start;
-        while stop < end && self.enabled(stripe_row, stop)? {
-            stop = unit_end(stop);
-        }
-        Some(start..stop)
+        find_run(x, end, self.block_size, |col| {
+            self.enabled(stripe_row, col).ok_or(())
+        })
+        .ok()
     }
 
     #[cfg(test)]
@@ -418,6 +412,24 @@ pub(crate) fn apply_stripe<'a, T: ReconSample>(
     })
 }
 
+fn find_run<E>(
+    x: usize,
+    end: usize,
+    step: usize,
+    mut active: impl FnMut(usize) -> std::result::Result<bool, E>,
+) -> std::result::Result<core::ops::Range<usize>, E> {
+    let next = |col: usize| ((col / step + 1) * step).min(end);
+    let mut start = x;
+    while start < end && !active(start)? {
+        start = next(start);
+    }
+    let mut stop = start;
+    while stop < end && active(stop)? {
+        stop = next(stop);
+    }
+    Ok(start..stop)
+}
+
 fn bru_active_run(
     modes: &crate::filters::bru::BruModeMap,
     mi_row: usize,
@@ -425,22 +437,11 @@ fn bru_active_run(
     x: usize,
     end: usize,
 ) -> Result<core::ops::Range<usize>> {
-    let sb_w = modes.sb_samples();
-    let sb_end = |col_x: usize| ((col_x / sb_w + 1) * sb_w).min(end);
-    let active = |col_x: usize| {
+    find_run(x, end, modes.sb_samples(), |col_x| {
         modes
             .lr_stripe_active(mi_row, col_x / MI_SIZE, tile_mi_row_end)
             .ok_or_else(gdf_state_error)
-    };
-    let mut start = x;
-    while start < end && !active(start)? {
-        start = sb_end(start);
-    }
-    let mut stop = start;
-    while stop < end && active(stop)? {
-        stop = sb_end(stop);
-    }
-    Ok(start..stop)
+    })
 }
 
 #[cold]
@@ -492,38 +493,35 @@ pub fn gdf_stripe_row(core: &FrameHeaderCore, y: usize, luma_height: usize) -> R
 }
 
 fn gdf_band_segments(tile: Option<(u32, &[u32])>, luma_width: usize) -> Result<Option<&[u32]>> {
-    let Some((tile_cols, mi_col_starts)) = tile else {
+    let Some((tile_cols, starts)) = tile else {
         return Ok(None);
     };
-    let tile_cols = usize::try_from(tile_cols).map_err(|_| gdf_state_error())?;
-    if mi_col_starts.len() != tile_cols.saturating_add(1) || luma_width == 0 {
+    let cols = usize::try_from(tile_cols).map_err(|_| gdf_state_error())?;
+    if starts.len() != cols.saturating_add(1) || luma_width == 0 {
         return Err(gdf_state_error());
     }
-    let mut first_start = None;
-    let mut previous_end = None;
-    for window in mi_col_starts.windows(2) {
-        let (start, width) = gdf_band_segment(window, luma_width)?;
-        if previous_end.is_some_and(|end| end != start) {
+    let mut prev = 0usize;
+    for w in starts.windows(2) {
+        let (start, width) = gdf_band_segment(w, luma_width)?;
+        if start != prev {
             return Err(gdf_state_error());
         }
-        first_start.get_or_insert(start);
-        previous_end = start.checked_add(width);
+        prev = start.checked_add(width).ok_or_else(gdf_state_error)?;
     }
-    if first_start != Some(0) || previous_end != Some(luma_width) {
-        return Err(gdf_state_error());
-    }
-    Ok(Some(mi_col_starts))
+    (prev == luma_width)
+        .then_some(Some(starts))
+        .ok_or_else(gdf_state_error)
 }
 
 fn gdf_band_segment(window: &[u32], luma_width: usize) -> Result<(usize, usize)> {
-    let mi_px = |v: u32| {
+    let px = |v: u32| {
         usize::try_from(v)
             .ok()
             .and_then(|n| n.checked_mul(MI_SIZE))
             .map(|n| n.min(luma_width))
             .ok_or_else(gdf_state_error)
     };
-    let (start, end) = (mi_px(window[0])?, mi_px(window[1])?);
+    let (start, end) = (px(window[0])?, px(window[1])?);
     let width = end
         .checked_sub(start)
         .filter(|&w| w != 0)
@@ -541,11 +539,11 @@ fn tile_axis_bounds(
         return Err(gdf_state_error());
     }
     let mi = position / MI_SIZE;
-    let window = starts
+    let w = starts
         .windows(2)
         .find(|w| (w[0] as usize..w[1] as usize).contains(&mi))
         .ok_or_else(gdf_state_error)?;
-    let (start, width) = gdf_band_segment(window, frame_extent)?;
+    let (start, width) = gdf_band_segment(w, frame_extent)?;
     let end = start + width - 1;
     (position >= start && position <= end)
         .then_some((start, end))
@@ -558,30 +556,29 @@ fn source_bounds(
     frame_height: usize,
     disable_loopfilters_across_tiles: bool,
 ) -> Result<LoopRestorationPlaneBounds> {
-    let frame_end_x = block
-        .frame_width
-        .checked_sub(1)
-        .ok_or_else(gdf_state_error)?;
-    let frame_end_y = frame_height.checked_sub(1).ok_or_else(gdf_state_error)?;
-    let (tile_start_x, tile_end_x, tile_start_y, tile_end_y) = if let Some(tile) =
-        core.tile_info.as_ref()
-    {
-        let (start_x, end_x) = tile_axis_bounds(&tile.mi_col_starts, block.x, block.frame_width)?;
-        let (start_y, end_y) = tile_axis_bounds(&tile.mi_row_starts, block.y, frame_height)?;
-        (start_x, end_x, start_y, end_y)
-    } else {
-        (0, frame_end_x, 0, frame_end_y)
+    let err = gdf_state_error;
+    let (fex, fey) = (
+        block.frame_width.checked_sub(1).ok_or_else(err)?,
+        frame_height.checked_sub(1).ok_or_else(err)?,
+    );
+    let (tsx, tex, tsy, tey) = match core.tile_info.as_ref() {
+        Some(t) => {
+            let (sx, ex) = tile_axis_bounds(&t.mi_col_starts, block.x, block.frame_width)?;
+            let (sy, ey) = tile_axis_bounds(&t.mi_row_starts, block.y, frame_height)?;
+            (sx, ex, sy, ey)
+        }
+        None => (0, fex, 0, fey),
     };
-    let stripe_base =
-        gdf_stripe_base_for_tile(block.y, tile_start_y).ok_or_else(gdf_state_error)?;
-    let stripe_start = stripe_base.saturating_sub(GDF_TEST_STRIPE_OFF);
-    let stripe_end = stripe_base
-        .checked_add(GDF_TEST_STRIPE_SIZE - GDF_TEST_STRIPE_OFF - 1)
-        .ok_or_else(gdf_state_error)?;
+    let base = gdf_stripe_base_for_tile(block.y, tsy).ok_or_else(err)?;
+    let (ss, se) = (
+        base.saturating_sub(GDF_TEST_STRIPE_OFF),
+        base.checked_add(GDF_TEST_STRIPE_SIZE - GDF_TEST_STRIPE_OFF - 1)
+            .ok_or_else(err)?,
+    );
     let (luma_start_x, luma_end_x, luma_start_y, luma_end_y) = if disable_loopfilters_across_tiles {
-        (tile_start_x, tile_end_x, tile_start_y, tile_end_y)
+        (tsx, tex, tsy, tey)
     } else {
-        (0, frame_end_x, 0, frame_end_y)
+        (0, fex, 0, fey)
     };
     LoopRestorationPlaneBounds::new(
         PlaneId::Y,
@@ -590,13 +587,13 @@ fn source_bounds(
             luma_end_x,
             luma_start_y,
             luma_end_y,
-            luma_stripe_start_y: stripe_start.max(luma_start_y).min(luma_end_y),
-            luma_stripe_end_y: stripe_end.min(luma_end_y),
+            luma_stripe_start_y: ss.max(luma_start_y).min(luma_end_y),
+            luma_stripe_end_y: se.min(luma_end_y),
             subsampling_x: 0,
             subsampling_y: 0,
         },
     )
-    .map_err(|_| gdf_state_error())
+    .map_err(|_| err())
 }
 
 fn gdf_qp_idx(
@@ -616,16 +613,19 @@ fn gdf_qp_idx(
 
 fn gdf_inter_ref_dst_idx(reference: GdfReferenceContext) -> usize {
     let current = i32::try_from(reference.current_order_hint).unwrap_or(i32::MAX);
-    let mut max_dist = 0usize;
-    for raw_hint in reference.ref_order_hints.into_iter().flatten() {
-        if raw_hint == RESTRICTED_ORDER_HINT {
-            continue;
-        }
-        let hint = i32::try_from(raw_hint).unwrap_or(i32::MAX);
-        let dist =
-            usize::try_from(get_relative_dist(current, hint).unsigned_abs()).unwrap_or(usize::MAX);
-        max_dist = max_dist.max(dist);
-    }
+    let max_dist = reference
+        .ref_order_hints
+        .into_iter()
+        .flatten()
+        .filter(|&h| h != RESTRICTED_ORDER_HINT)
+        .map(|h| {
+            usize::try_from(
+                get_relative_dist(current, i32::try_from(h).unwrap_or(i32::MAX)).unsigned_abs(),
+            )
+            .unwrap_or(usize::MAX)
+        })
+        .max()
+        .unwrap_or(0);
     match max_dist {
         1 => 1,
         2 => 2,

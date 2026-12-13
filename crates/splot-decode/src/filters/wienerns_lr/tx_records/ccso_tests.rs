@@ -10,7 +10,11 @@ fn ccso_state_alignment_context_bounds_and_tile_merge() {
         shift,
         [true, false, false],
         [false; CCSO_PLANES],
-        ccso_grid(270, 480, shift).unwrap(),
+        (
+            270usize.div_ceil(1 << shift),
+            480usize.div_ceil(1 << shift),
+            40,
+        ),
         std::array::from_fn(|_| Vec::new()),
     )
     .unwrap();

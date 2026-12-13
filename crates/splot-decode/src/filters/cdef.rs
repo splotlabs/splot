@@ -223,19 +223,17 @@ impl CdefSkipGrid {
         validate_grid_len(rows, cols, values.len())?;
         let blocks = cols.div_ceil(STEP4);
         for row in (0..rows).step_by(STEP4) {
-            let top = row * cols;
-            let bottom = (row + 1).min(rows - 1) * cols;
-            let dst = row / STEP4 * blocks;
-            for block in 0..cols / STEP4 {
-                let col = block * STEP4;
-                let skipped = values[top + col..top + col + STEP4] == [1, 1]
-                    && values[bottom + col..bottom + col + STEP4] == [1, 1];
-                values[dst + block] = u8::from(skipped);
-            }
-            if !cols.is_multiple_of(STEP4) {
-                let col = cols - 1;
-                values[dst + col / STEP4] =
-                    u8::from(values[top + col] == 1 && values[bottom + col] == 1);
+            let (top, bot, dst) = (
+                row * cols,
+                (row + 1).min(rows - 1) * cols,
+                row / STEP4 * blocks,
+            );
+            for b in 0..blocks {
+                let c = b * STEP4;
+                let w = STEP4.min(cols - c);
+                let ok = values[top + c..top + c + w].iter().all(|&v| v == 1)
+                    && values[bot + c..bot + c + w].iter().all(|&v| v == 1);
+                values[dst + b] = u8::from(ok);
             }
         }
         values.truncate(rows.div_ceil(STEP4) * blocks);
@@ -624,24 +622,22 @@ fn flat_window<S: ReconSample, const W: usize, const H: usize>(
     start: (usize, usize),
     end: (usize, usize),
 ) -> bool {
+    let width = W + 2 * CDEF_TAP_REACH;
     let Some((left, top)) = reach_origin(plane, origin, (W, H), start, end) else {
         return false;
     };
-    let width = W + 2 * CDEF_TAP_REACH;
     let Some(first) = (top - plane.origin_y)
         .checked_mul(plane.stride)
         .and_then(|r| r.checked_add(left))
     else {
         return false;
     };
-    let Some(end_off) = (H + 2 * CDEF_TAP_REACH - 1)
+    let Some(window) = (H + 2 * CDEF_TAP_REACH - 1)
         .checked_mul(plane.stride)
         .and_then(|r| r.checked_add(first))
         .and_then(|r| r.checked_add(width))
+        .and_then(|end_off| plane.samples.get(first..end_off))
     else {
-        return false;
-    };
-    let Some(window) = plane.samples.get(first..end_off) else {
         return false;
     };
     let Some(value) = window.first().map(|s| s.to_u16()) else {
@@ -726,7 +722,7 @@ fn cdef_segment<S: ReconSample>(
             left + CDEF_TAP_REACH,
             top + CDEF_TAP_REACH - y_plane.origin_y,
         );
-        let gathered = if let Some(y) = S::u16_slice(y_plane.samples) {
+        let ok = if let Some(y) = S::u16_slice(y_plane.samples) {
             scratch
                 .luma
                 .gather_with(backend, y, y_plane.width, y_plane.stride, lo)
@@ -743,12 +739,12 @@ fn cdef_segment<S: ReconSample>(
         } else {
             false
         };
-        if !gathered {
+        if !ok {
             return Err(CdefError::Workspace);
         }
     }
     if let Some((u, v, cw, cs, co)) = chroma {
-        let gathered = if let (Some(u), Some(v)) = (S::u16_slice(u), S::u16_slice(v)) {
+        let ok = if let (Some(u), Some(v)) = (S::u16_slice(u), S::u16_slice(v)) {
             scratch.pair.gather_with(backend, u, v, cw, cs, co)
         } else if let (Some(u), Some(v)) = (S::u8_slice(u), S::u8_slice(v)) {
             if unit.chroma_bytes_suffice() {
@@ -759,7 +755,7 @@ fn cdef_segment<S: ReconSample>(
         } else {
             false
         };
-        if !gathered {
+        if !ok {
             return Err(CdefError::Workspace);
         }
     }
@@ -1023,25 +1019,42 @@ fn filter_plane_block<S: ReconSample>(
         .saturating_add(CDEF_TAP_REACH)
         .min(inside_x);
     let dst_x = (src_x0 as isize - x0 as isize + CDEF_TAP_REACH as isize) as usize;
-    for pad_row in 0..h + 2 * CDEF_TAP_REACH {
-        let src_y = y0 as isize + pad_row as isize - CDEF_TAP_REACH as isize;
-        if !(start_y as isize..inside_y as isize).contains(&src_y) {
+    copy_pad_rows(
+        snap,
+        pad,
+        (src_x0, src_x1 - src_x0, dst_x),
+        h + 2 * CDEF_TAP_REACH,
+        y0 as isize - CDEF_TAP_REACH as isize,
+        Some(&(start_y as isize..inside_y as isize)),
+    )?;
+    filter_pad_into(backend, dst, pad, x0, y0, w, h, filter, true)
+}
+
+fn copy_pad_rows<S: ReconSample>(
+    snap: PlaneStrip<'_, S>,
+    pad: &mut [u16; CDEF_PADDED_AREA],
+    (src_x, w, dst_x): (usize, usize, usize),
+    rows: usize,
+    y_base: isize,
+    valid_y: Option<&core::ops::Range<isize>>,
+) -> Result<(), CdefError> {
+    for r in 0..rows {
+        let sy = y_base + r as isize;
+        if valid_y.is_some_and(|v| !v.contains(&sy)) {
             continue;
         }
         let src = snap
-            .row(src_y as usize)
-            .and_then(|row| row.get(src_x0..src_x1))
+            .row(sy as usize)
+            .and_then(|row| row.get(src_x..src_x + w))
             .ok_or(CdefError::Workspace)?;
         let out = pad
-            .get_mut(
-                pad_row * CDEF_PADDED_SIDE + dst_x..pad_row * CDEF_PADDED_SIDE + dst_x + src.len(),
-            )
+            .get_mut(r * CDEF_PADDED_SIDE + dst_x..r * CDEF_PADDED_SIDE + dst_x + w)
             .ok_or(CdefError::Workspace)?;
-        for (dst, src) in out.iter_mut().zip(src) {
-            *dst = src.to_u16();
+        for (d, s) in out.iter_mut().zip(src) {
+            *d = s.to_u16();
         }
     }
-    filter_pad_into(backend, dst, pad, x0, y0, w, h, filter, true)
+    Ok(())
 }
 
 fn block_is_interior(
@@ -1081,19 +1094,14 @@ fn gather_interior_pad<S: ReconSample>(
     {
         return ok.then_some(()).ok_or(CdefError::Workspace);
     }
-    for r in 0..h + 2 * CDEF_TAP_REACH {
-        let src = snap
-            .row(y0 - CDEF_TAP_REACH + r)
-            .and_then(|row| row.get(x0 - CDEF_TAP_REACH..x0 + w + CDEF_TAP_REACH))
-            .ok_or(CdefError::Workspace)?;
-        let out = pad
-            .get_mut(r * CDEF_PADDED_SIDE..r * CDEF_PADDED_SIDE + src.len())
-            .ok_or(CdefError::Workspace)?;
-        for (dst, src) in out.iter_mut().zip(src) {
-            *dst = src.to_u16();
-        }
-    }
-    Ok(())
+    copy_pad_rows(
+        snap,
+        pad,
+        (x0 - CDEF_TAP_REACH, w + 2 * CDEF_TAP_REACH, 0),
+        h + 2 * CDEF_TAP_REACH,
+        (y0 - CDEF_TAP_REACH) as isize,
+        None,
+    )
 }
 
 #[expect(clippy::too_many_arguments)]

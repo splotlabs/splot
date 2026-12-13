@@ -148,10 +148,12 @@ impl BruModeMap {
             for (col, mode) in modes.iter().enumerate() {
                 match mode.load(Ordering::Acquire) {
                     BRU_ACTIVE => {
-                        bounds.top = bounds.top.min(row);
-                        bounds.bottom = row + 1;
-                        bounds.left = bounds.left.min(col);
-                        bounds.right = bounds.right.max(col + 1);
+                        bounds = Region {
+                            top: bounds.top.min(row),
+                            bottom: row + 1,
+                            left: bounds.left.min(col),
+                            right: bounds.right.max(col + 1),
+                        };
                     }
                     BRU_INACTIVE => has_inactive = true,
                     BRU_SUPPORT => {}
@@ -195,13 +197,11 @@ impl BruModeMap {
         owners.resize(len, usize::MAX);
         let mut regions: Vec<RegionEntry> = Vec::new();
         let mut pending = Vec::new();
-
         for (index, mode) in self.modes.iter().enumerate() {
             if mode.load(Ordering::Acquire) != BRU_ACTIVE {
                 continue;
             }
-            let row = index / stride;
-            let col = index % stride;
+            let (row, col) = (index / stride, index % stride);
             let anchor = Region {
                 top: row,
                 bottom: row + 1,
@@ -209,14 +209,14 @@ impl BruModeMap {
                 right: col + 1,
             }
             .with_margin(rows, stride);
-            let owner = if owners[index] == usize::MAX {
-                (anchor.top..anchor.bottom)
-                    .flat_map(|row| row * stride + anchor.left..row * stride + anchor.right)
-                    .map(|index| owners[index])
-                    .find(|&owner| owner != usize::MAX)
-                    .unwrap_or(usize::MAX)
-            } else {
+            let owner = if owners[index] != usize::MAX {
                 owners[index]
+            } else {
+                (anchor.top..anchor.bottom)
+                    .flat_map(|r| r * stride + anchor.left..r * stride + anchor.right)
+                    .map(|i| owners[i])
+                    .find(|&o| o != usize::MAX)
+                    .unwrap_or(usize::MAX)
             };
             let id = if owner == usize::MAX {
                 let id = regions.len();
@@ -236,26 +236,25 @@ impl BruModeMap {
             while let Some(strip) = pending.pop() {
                 for y in strip.top..strip.bottom {
                     for x in strip.left..strip.right {
-                        let index = y * stride + x;
-                        let owner = &mut owners[index];
-                        if *owner == usize::MAX {
-                            if self.modes[index].load(Ordering::Acquire) == BRU_INACTIVE {
-                                return Ok(Some(index));
+                        let i = y * stride + x;
+                        let cell = &mut owners[i];
+                        if *cell == usize::MAX {
+                            if self.modes[i].load(Ordering::Acquire) == BRU_INACTIVE {
+                                return Ok(Some(i));
                             }
                         } else {
-                            let other = region_root(&mut regions, *owner);
+                            let other = region_root(&mut regions, *cell);
                             if other != id {
                                 let incoming = regions[other].bounds;
                                 regions[other].parent = id;
                                 extend_region(&mut regions[id].bounds, incoming, &mut pending)?;
                             }
                         }
-                        *owner = id;
+                        *cell = id;
                     }
                 }
             }
         }
-
         Ok(None)
     }
 

@@ -251,26 +251,25 @@ pub(super) fn selectable_state_error() -> crate::error::DecodeError {
 impl DeltaQState {
     pub(crate) fn new(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Result<Self> {
         let delta_q = core.delta_q_params.as_ref();
-        let present = delta_q.is_some_and(|params| params.delta_q_present);
-        let delta_q_res = delta_q.map_or(0, |params| params.delta_q_res);
-        let base_q_idx = core
+        let present = delta_q.is_some_and(|p| p.delta_q_present);
+        let base = core
             .quantization_params
             .as_ref()
             .ok_or_else(selectable_state_error)?
             .base_q_idx;
         let bit_depth = BitDepth::from_av2_bit_depth_idc(sequence.general.bit_depth_idc.get())
             .map_err(|_| selectable_state_error())?;
-        let sb_size4 = frame_sb_size4(sequence, core.frame_is_intra == Some(true))?;
+        let base_q_index = i32::try_from(base).map_err(|_| selectable_state_error())?;
         Ok(Self {
             present,
-            delta_q_res,
-            sb_size4,
-            current_q_index: i32::try_from(base_q_idx).map_err(|_| selectable_state_error())?,
+            delta_q_res: delta_q.map_or(0, |p| p.delta_q_res),
+            sb_size4: frame_sb_size4(sequence, core.frame_is_intra == Some(true))?,
+            current_q_index: base_q_index,
             max_q: i32::try_from(max_quantizer_index(bit_depth))
                 .map_err(|_| selectable_state_error())?,
             current_sb: None,
             read_deltas: present,
-            base_q_index: i32::try_from(base_q_idx).map_err(|_| selectable_state_error())?,
+            base_q_index,
         })
     }
 
@@ -315,16 +314,14 @@ impl DeltaQState {
         if self.read_deltas && delta_q_is_coded {
             let delta_q_abs = read_delta_q_abs(work_unit, symbols, tile_offset)?;
             if delta_q_abs != 0 {
-                let sign_bit = symbols
+                let sign = symbols
                     .read_literal(DELTA_Q_SIGN_BIT_WIDTH)
                     .map_err(|_| selectable_symbol_read_error(tile_offset, "5.20.5.11"))?
                     != 0;
-                let delta_q_abs =
-                    i32::try_from(delta_q_abs).map_err(|_| selectable_state_error())?;
-                let reduced_delta_q_index = if sign_bit { -delta_q_abs } else { delta_q_abs };
+                let abs = i32::try_from(delta_q_abs).map_err(|_| selectable_state_error())?;
                 self.current_q_index = updated_current_q_index(
                     self.current_q_index,
-                    reduced_delta_q_index,
+                    if sign { -abs } else { abs },
                     self.delta_q_res,
                     self.max_q,
                 );
@@ -449,32 +446,34 @@ impl CdefState {
             return Err(selectable_state_error());
         }
 
-        let unit_row = frontier.r / CDEF_UNIT_MI;
-        let unit_col = frontier.c / CDEF_UNIT_MI;
+        let (unit_row, unit_col) = (frontier.r / CDEF_UNIT_MI, frontier.c / CDEF_UNIT_MI);
         if self.window.index(unit_row, unit_col).is_none() {
             return Err(selectable_state_error());
         }
-
         let strength = if strengths == 1 {
             0
         } else {
-            let tile_row_start = work_unit.mi_row_range().start as usize;
-            let tile_col_start = work_unit.mi_col_range().start as usize;
-            let ctx =
-                self.cdef_index0_ctx_at(frontier.r, frontier.c, tile_row_start, tile_col_start)?;
+            let ctx = self.cdef_index0_ctx_at(
+                frontier.r,
+                frontier.c,
+                work_unit.mi_row_range().start as usize,
+                work_unit.mi_col_range().start as usize,
+            )?;
             let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
-            let cdef_index0 = cdfs
+            let err = |e: &_| symbol_read_error(e, tile_offset, "5.20.10.1");
+            if cdfs
                 .read_block_symbol(TileCdfSelector::CdefIndex0 { ctx }, symbols)
-                .map_err(|error| symbol_read_error(&error, tile_offset, "5.20.10.1"))?;
-            if cdef_index0 != 0 {
+                .map_err(|e| err(&e))?
+                != 0
+            {
                 0
             } else if strengths == 2 {
                 1
             } else {
-                let index_minus1 = cdfs
-                    .read_block_symbol(TileCdfSelector::CdefIndexMinus1 { strengths }, symbols)
-                    .map_err(|error| symbol_read_error(&error, tile_offset, "5.20.10.1"))?;
-                usize::from(index_minus1) + 1
+                usize::from(
+                    cdfs.read_block_symbol(TileCdfSelector::CdefIndexMinus1 { strengths }, symbols)
+                        .map_err(|e| err(&e))?,
+                ) + 1
             }
         };
         self.fill_units(frontier.r, frontier.c, n4w, n4h, strength)
@@ -524,24 +523,21 @@ impl CdefState {
         n4h: usize,
         strength: usize,
     ) -> Result<()> {
-        let start_unit_row = mi_row / CDEF_UNIT_MI;
-        let start_unit_col = mi_col / CDEF_UNIT_MI;
-        let unit_rows = n4h.div_ceil(CDEF_UNIT_MI).max(1);
-        let unit_cols = n4w.div_ceil(CDEF_UNIT_MI).max(1);
+        let (r0, c0) = (mi_row / CDEF_UNIT_MI, mi_col / CDEF_UNIT_MI);
         let UnitWindow {
             row_start,
             col_start,
             rows,
             cols,
         } = self.window;
-        let row_end = (row_start + rows).min(start_unit_row.saturating_add(unit_rows));
-        let col_end = (col_start + cols).min(start_unit_col.saturating_add(unit_cols));
+        let row_end = (row_start + rows).min(r0.saturating_add(n4h.div_ceil(CDEF_UNIT_MI).max(1)));
+        let col_end = (col_start + cols).min(c0.saturating_add(n4w.div_ceil(CDEF_UNIT_MI).max(1)));
         let packed = u8::try_from(strength)
             .ok()
-            .filter(|&value| value != CDEF_UNIT_UNSET)
+            .filter(|&v| v != CDEF_UNIT_UNSET)
             .ok_or_else(selectable_state_error)?;
-        for row in start_unit_row.max(row_start)..row_end {
-            for col in start_unit_col.max(col_start)..col_end {
+        for row in r0.max(row_start)..row_end {
+            for col in c0.max(col_start)..col_end {
                 let index = self
                     .window
                     .index(row, col)
