@@ -345,16 +345,25 @@ impl ReferenceHeaderState {
             return;
         }
         let bound = self.active_len();
-        let table = self.saved_gm.get_or_insert_with(|| {
-            Arc::new([(IDENTITY_GLOBAL_MOTION.1, IDENTITY_GLOBAL_MOTION.2); MAX_REF_FRAMES])
-        });
-        for (i, entry) in Arc::make_mut(table)[..bound].iter_mut().enumerate() {
-            if (refresh_frame_flags >> i) & 1 != 0 {
-                *entry = (order_hints, gm_params);
-                if is_key_or_switch {
-                    break;
+        let refresh = |table: &mut [_; MAX_REF_FRAMES]| {
+            for (i, entry) in table[..bound].iter_mut().enumerate() {
+                if (refresh_frame_flags >> i) & 1 != 0 {
+                    *entry = (order_hints, gm_params);
+                    if is_key_or_switch {
+                        break;
+                    }
                 }
             }
+        };
+        if let Some(table) = self.saved_gm.as_mut().and_then(Arc::get_mut) {
+            refresh(table);
+        } else {
+            let mut table =
+                self.saved_gm.as_deref().copied().unwrap_or(
+                    [(IDENTITY_GLOBAL_MOTION.1, IDENTITY_GLOBAL_MOTION.2); MAX_REF_FRAMES],
+                );
+            refresh(&mut table);
+            self.saved_gm = Some(Arc::new(table));
         }
     }
 
@@ -601,6 +610,11 @@ mod tests {
         assert_eq!(state.saved_gm_for(1).0[0], 9);
         assert_eq!(state.saved_gm_for(2).0[0], 4);
         assert_eq!(state.saved_gm_for(3).0[0], 0);
+        let storage = state.saved_gm.as_ref().map(Arc::as_ptr);
+        state.set_saved_gm(0b100, false, hints, params);
+        assert_eq!(state.saved_gm.as_ref().map(Arc::as_ptr), storage);
+        assert_eq!(state.saved_gm_for(2).0[0], 9);
+        assert_eq!(previous.saved_gm_for(2).0[0], 4);
     }
 
     #[test]
