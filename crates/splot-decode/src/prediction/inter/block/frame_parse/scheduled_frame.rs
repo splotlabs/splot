@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::sha256::picture_digest;
     use crate::{DecodeContext, DecodeOptions, DecodeRuntimeConfig};
     use splot_parallel::ThreadCount;
 
@@ -32,16 +33,20 @@ mod tests {
     fn per_row_admission_matches_serial_on_multirow_multistripe_inter()
     -> Result<(), Box<dyn std::error::Error>> {
         let serial = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
-        let serial = serial.decode_hash_report_bytes(MULTIROW_FIXTURE, DecodeOptions::default())?;
+        let serial = serial.decode_frame_report_bytes(
+            MULTIROW_FIXTURE,
+            DecodeOptions::default(),
+            picture_digest,
+        )?;
 
         let parallel = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(8usize)))?;
-        let parallel =
-            parallel.decode_hash_report_bytes(MULTIROW_FIXTURE, DecodeOptions::default())?;
+        let parallel = parallel.decode_frame_report_bytes(
+            MULTIROW_FIXTURE,
+            DecodeOptions::default(),
+            picture_digest,
+        )?;
 
-        assert_eq!(
-            serial.frames[1].hashes[0].digest_hex,
-            parallel.frames[1].hashes[0].digest_hex
-        );
+        assert_eq!(serial.frames[1].value, parallel.frames[1].value);
         assert_eq!(parallel.frames[1].visible_luma_height, 256);
         assert!(
             parallel.frames[1].visible_luma_height > 56,
@@ -54,33 +59,43 @@ mod tests {
     fn scheduled_deblock_matches_serial_on_multirow_inter() -> Result<(), Box<dyn std::error::Error>>
     {
         let serial = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
-        let serial = serial.decode_hash_report_bytes(DEBLOCK_FIXTURE, DecodeOptions::default())?;
+        let serial = serial.decode_frame_report_bytes(
+            DEBLOCK_FIXTURE,
+            DecodeOptions::default(),
+            picture_digest,
+        )?;
 
         let parallel = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(8usize)))?;
-        let parallel =
-            parallel.decode_hash_report_bytes(DEBLOCK_FIXTURE, DecodeOptions::default())?;
+        let parallel = parallel.decode_frame_report_bytes(
+            DEBLOCK_FIXTURE,
+            DecodeOptions::default(),
+            picture_digest,
+        )?;
 
-        assert_eq!(
-            serial.frames[1].hashes[0].digest_hex,
-            parallel.frames[1].hashes[0].digest_hex
-        );
+        assert_eq!(serial.frames[1].value, parallel.frames[1].value);
         Ok(())
     }
 
     #[test]
     fn scheduled_wide_frame_matches_serial() -> Result<(), Box<dyn std::error::Error>> {
         let serial = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
-        let serial =
-            serial.decode_hash_report_bytes(WIDE_THREE_FRAME_FIXTURE, DecodeOptions::default())?;
+        let serial = serial.decode_frame_report_bytes(
+            WIDE_THREE_FRAME_FIXTURE,
+            DecodeOptions::default(),
+            picture_digest,
+        )?;
 
         let parallel = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(8usize)))?;
-        let parallel = parallel
-            .decode_hash_report_bytes(WIDE_THREE_FRAME_FIXTURE, DecodeOptions::default())?;
+        let parallel = parallel.decode_frame_report_bytes(
+            WIDE_THREE_FRAME_FIXTURE,
+            DecodeOptions::default(),
+            picture_digest,
+        )?;
 
         assert_eq!(serial.frames.len(), 3);
         assert_eq!(serial.frames.len(), parallel.frames.len());
         for (serial, parallel) in serial.frames.iter().zip(&parallel.frames) {
-            assert_eq!(serial.hashes[0].digest_hex, parallel.hashes[0].digest_hex);
+            assert_eq!(serial.value, parallel.value);
         }
         assert_eq!(parallel.frames[2].visible_luma_width, 96);
         Ok(())
@@ -119,12 +134,20 @@ mod tests {
         let serial = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
         let parallel = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(8usize)))?;
         for fixture in fixtures {
-            let serial = serial.decode_hash_report_bytes(fixture, DecodeOptions::default())?;
-            let parallel = parallel.decode_hash_report_bytes(fixture, DecodeOptions::default())?;
+            let serial = serial.decode_frame_report_bytes(
+                fixture,
+                DecodeOptions::default(),
+                picture_digest,
+            )?;
+            let parallel = parallel.decode_frame_report_bytes(
+                fixture,
+                DecodeOptions::default(),
+                picture_digest,
+            )?;
             assert!(!serial.frames.is_empty());
             assert_eq!(serial.frames.len(), parallel.frames.len());
             for (serial, parallel) in serial.frames.iter().zip(&parallel.frames) {
-                assert_eq!(serial.hashes, parallel.hashes);
+                assert_eq!(serial.value, parallel.value);
             }
         }
         Ok(())

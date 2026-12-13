@@ -260,7 +260,7 @@ fn verify_layer_subset(
         .with_temporal_layer_selection(tlayer_selection)
         .with_embedded_layer_selection(mlayer_selection);
     let report = context(1, 2)
-        .decode_hash_report_bytes(bytes, options)
+        .decode_frame_report_bytes(bytes, options, common::picture_digest)
         .unwrap();
     let expected: Vec<FrameExpectation> = expected_all
         .iter()
@@ -276,7 +276,7 @@ fn verify_layer_subset(
     );
     for (frame, &(digest, _, _, width, height)) in report.frames.iter().zip(&expected) {
         assert_eq!(
-            frame.hashes[0].digest_hex, digest,
+            frame.value, digest,
             "digest mismatch at output_index {} for ({tlayer_selection:?}, {mlayer_selection:?})",
             frame.output_index
         );
@@ -454,23 +454,18 @@ fn output_frame_limits_do_not_charge_suppressed_ml0_prerequisites() {
     )
     .with_embedded_layer_selection(EmbeddedLayerSelection::OutputMask(0b10));
     let report = context(1, 2)
-        .decode_hash_report_bytes(MLAYER2_CROSSREF_8BIT, options)
+        .decode_frame_report_bytes(MLAYER2_CROSSREF_8BIT, options, common::picture_digest)
         .unwrap();
     assert_eq!(report.frames.len(), 3);
-    assert_eq!(
-        report.frames[0].hashes[0].digest_hex,
-        CROSSREF_8BIT_FRAMES[1].0
-    );
-    assert_eq!(
-        report.frames[1].hashes[0].digest_hex,
-        CROSSREF_8BIT_FRAMES[3].0
-    );
-    assert_eq!(
-        report.frames[2].hashes[0].digest_hex,
-        CROSSREF_8BIT_FRAMES[5].0
-    );
+    assert_eq!(report.frames[0].value, CROSSREF_8BIT_FRAMES[1].0);
+    assert_eq!(report.frames[1].value, CROSSREF_8BIT_FRAMES[3].0);
+    assert_eq!(report.frames[2].value, CROSSREF_8BIT_FRAMES[5].0);
     let limited_report = context(1, 2)
-        .decode_hash_report_bytes(MLAYER2_CROSSREF_8BIT, limited_options)
+        .decode_frame_report_bytes(
+            MLAYER2_CROSSREF_8BIT,
+            limited_options,
+            common::picture_digest,
+        )
         .unwrap();
     assert_eq!(limited_report, report);
     let err_options = DecodeOptions::new(
@@ -478,7 +473,11 @@ fn output_frame_limits_do_not_charge_suppressed_ml0_prerequisites() {
     )
     .with_embedded_layer_selection(EmbeddedLayerSelection::OutputMask(0b10));
     assert!(matches!(
-        context(1, 2).decode_hash_report_bytes(MLAYER2_CROSSREF_8BIT, err_options),
+        context(1, 2).decode_frame_report_bytes(
+            MLAYER2_CROSSREF_8BIT,
+            err_options,
+            common::picture_digest
+        ),
         Err(DecodeError::Limit { .. })
     ));
     let pics = stream_decode_with_settings(
@@ -508,7 +507,11 @@ fn reject_invalid_embedded_selection_and_excess_obu_mlayer_id() {
             Err(DecodeError::InvalidEmbeddedSelection { .. })
         ));
         assert!(matches!(
-            context(1, 1).decode_hash_report_bytes(MLAYER2_CROSSREF_8BIT, options),
+            context(1, 1).decode_frame_report_bytes(
+                MLAYER2_CROSSREF_8BIT,
+                options,
+                common::picture_digest
+            ),
             Err(DecodeError::InvalidEmbeddedSelection { .. })
         ));
         assert!(matches!(
@@ -531,7 +534,11 @@ fn reject_invalid_embedded_selection_and_excess_obu_mlayer_id() {
     assert!(bumped);
     let excess = excess_writer.into_bytes();
     assert!(matches!(
-        context(1, 2).decode_hash_report_bytes(&excess, DecodeOptions::default()),
+        context(1, 2).decode_frame_report_bytes(
+            &excess,
+            DecodeOptions::default(),
+            common::picture_digest
+        ),
         Err(DecodeError::MalformedSource { .. })
     ));
     assert!(matches!(
@@ -584,7 +591,11 @@ fn reject_mlayer_dependency_violation_annex_a_profile_and_missing_lcr() {
         write_obu(&mut candidate_writer, obus[0].header, obus[0].payload);
         write_obu(&mut candidate_writer, sef_header, &sef_payload);
         let candidate = candidate_writer.into_bytes();
-        match context(1, 2).decode_hash_report_bytes(&candidate, DecodeOptions::default()) {
+        match context(1, 2).decode_frame_report_bytes(
+            &candidate,
+            DecodeOptions::default(),
+            common::picture_digest,
+        ) {
             Ok(_) | Err(DecodeError::ReferenceState { .. }) => accepted_slots.push(slot),
             Err(DecodeError::MalformedSource { .. }) => rejected_slots.push(slot),
             Err(other) => panic!("unexpected error for slot {slot}: {other:?}"),
@@ -613,7 +624,7 @@ fn reject_mlayer_dependency_violation_annex_a_profile_and_missing_lcr() {
     }
     let bad_profile_stream = bad_profile_writer.into_bytes();
     assert!(matches!(
-        context(1, 2).decode_hash_report_bytes(&bad_profile_stream, DecodeOptions::default()),
+        context(1, 2).decode_frame_report_bytes(&bad_profile_stream, DecodeOptions::default(), common::picture_digest),
         Err(DecodeError::MalformedSource { issue }) if issue.spec_section() == Some("A.2")
     ));
     for fixture in [MLAYER2_CROSSREF_8BIT, MLAYER2_CROSSREF_10BIT] {
@@ -625,7 +636,7 @@ fn reject_mlayer_dependency_violation_annex_a_profile_and_missing_lcr() {
         }
         let no_lcr_stream = no_lcr_writer.into_bytes();
         assert!(matches!(
-            context(1, 2).decode_hash_report_bytes(&no_lcr_stream, DecodeOptions::default()),
+            context(1, 2).decode_frame_report_bytes(&no_lcr_stream, DecodeOptions::default(), common::picture_digest),
             Err(DecodeError::MalformedSource { issue })
                 if issue.spec_section() == Some("A.2")
                     && issue.message().contains("Annex A Table A.4")

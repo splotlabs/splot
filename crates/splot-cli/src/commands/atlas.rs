@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 use splot_core::headers::atlas_segment::AtlasSegment;
-use splot_decode::{AtlasAssociation, DecodeHashFrame};
+use splot_decode::{AtlasAssociation, DecodeFrameSummary};
 
 #[derive(Serialize)]
 pub(super) struct AtlasSegmentView {
@@ -34,7 +34,7 @@ pub(super) struct PictureAtlasView<'a> {
 }
 
 impl<'a> PictureAtlasView<'a> {
-    pub(super) fn of(frame: &'a DecodeHashFrame) -> Option<Self> {
+    pub(super) fn of<T>(frame: &'a DecodeFrameSummary<T>) -> Option<Self> {
         (!frame.atlas_associations.is_empty()).then(|| Self {
             extended_layer_id: frame.extended_layer_id.get(),
             embedded_layer_id: frame.embedded_layer_id.get(),

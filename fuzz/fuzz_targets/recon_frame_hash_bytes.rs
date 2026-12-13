@@ -2,16 +2,14 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 #![no_main]
 
-use std::fmt::Write as _;
-
 #[path = "../support/output.rs"]
 mod output;
 use output::FailAfterBytes;
 
 use libfuzzer_sys::fuzz_target;
 use splot_recon::{
-    BitDepth, DecodedFrame, DecodedFrameHash, DecodedFrameHashInput, DecodedFrameInfo, FramePlanes,
-    OutputIndex, PixelFormat, Plane, PlaneRect, PlaneSize, ReconSample,
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, PixelFormat, Plane,
+    PlaneRect, PlaneSize, ReconSample,
 };
 
 const MAX_LUMA_WIDTH: usize = 16;
@@ -48,39 +46,38 @@ fn run_case<T: ReconSample>(header: Header<'_>, bit_depth: BitDepth, pixel_forma
     let Some(frame) = model.build_frame::<T>(0) else {
         return;
     };
-    let hash_input = DecodedFrameHashInput::new(&frame);
-    assert_eq!(
-        hash_input.frame().output_index(),
-        OutputIndex::new(model.output_index)
-    );
+    assert_eq!(frame.output_index(), OutputIndex::new(model.output_index));
     let expected_byte_len = model.manual_visible_byte_len();
-    assert_eq!(hash_input.byte_len().ok(), Some(expected_byte_len));
+    assert_eq!(
+        splot_recon::visible_byte_len(frame.info()).ok(),
+        Some(expected_byte_len)
+    );
     let mut bytes = Vec::new();
-    assert!(hash_input.write_to(&mut bytes).is_ok());
+    assert!(frame.write_raw(&mut bytes).is_ok());
     assert_eq!(bytes.len(), expected_byte_len);
     assert_eq!(bytes, model.manual_visible_bytes());
     let mut repeated_bytes = Vec::new();
-    assert!(hash_input.write_to(&mut repeated_bytes).is_ok());
+    assert!(frame.write_raw(&mut repeated_bytes).is_ok());
     assert_eq!(repeated_bytes, bytes);
-    let first_hash = hash_input.compute_hash();
-    let second_hash = hash_input.compute_hash();
-    assert_eq!(first_hash, second_hash);
-    assert_hash_contract(first_hash);
+    let mut chunks = Vec::new();
+    frame.for_each_visible_byte_chunk(|chunk| chunks.extend_from_slice(chunk));
+    assert_eq!(chunks, bytes);
     let Some(padded_frame) = model.build_frame::<T>(1) else {
         return;
     };
-    let padded_hash_input = DecodedFrameHashInput::new(&padded_frame);
     assert_eq!(
-        padded_hash_input.frame().output_index(),
+        padded_frame.output_index(),
         OutputIndex::new(model.output_index.wrapping_add(1))
     );
     let mut padded_bytes = Vec::new();
-    assert!(padded_hash_input.write_to(&mut padded_bytes).is_ok());
+    assert!(padded_frame.write_raw(&mut padded_bytes).is_ok());
     assert_eq!(padded_bytes, bytes);
-    assert_eq!(padded_hash_input.compute_hash(), first_hash);
+    chunks.clear();
+    padded_frame.for_each_visible_byte_chunk(|chunk| chunks.extend_from_slice(chunk));
+    assert_eq!(chunks, bytes);
     if model.failing_writer {
         let mut writer = FailAfterBytes::new(model.failing_writer_budget);
-        let result = hash_input.write_to(&mut writer);
+        let result = frame.write_raw(&mut writer);
         if model.failing_writer_budget < expected_byte_len {
             assert!(result.is_err());
         } else {
@@ -88,34 +85,6 @@ fn run_case<T: ReconSample>(header: Header<'_>, bit_depth: BitDepth, pixel_forma
             assert_eq!(writer.bytes_written, expected_byte_len);
         }
     }
-}
-
-fn assert_hash_contract(hash: DecodedFrameHash) {
-    assert_eq!(DecodedFrameHash::CONTRACT_ID, "splot.decoded_frame_hash");
-    assert_eq!(DecodedFrameHash::CONTRACT_VERSION, 1);
-    assert_eq!(DecodedFrameHash::ALGORITHM_ID, "splot-dfh-sha256-v1");
-    assert_eq!(DecodedFrameHash::BYTE_STREAM_ID, "av2-output-samples-v1");
-    assert_eq!(DecodedFrameHash::VARIANT_ID, "raw_intermediate_output");
-    assert_eq!(DecodedFrameHash::BYTE_LEN, 32);
-    assert_eq!(
-        DecodedFrameHashInput::<u8>::BYTE_STREAM_ID,
-        DecodedFrameHash::BYTE_STREAM_ID
-    );
-    assert_eq!(
-        DecodedFrameHashInput::<u8>::VARIANT_ID,
-        DecodedFrameHash::VARIANT_ID
-    );
-    assert_eq!(hash.as_bytes().len(), DecodedFrameHash::BYTE_LEN);
-    assert_eq!(hash.as_ref(), hash.as_bytes());
-    let hex = hash.to_hex();
-    assert_eq!(hex.len(), 64);
-    assert!(
-        hex.bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    );
-    let mut display = String::new();
-    assert!(write!(&mut display, "{hash}").is_ok());
-    assert_eq!(display, hex);
 }
 
 struct FrameModel {

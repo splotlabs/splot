@@ -10,7 +10,7 @@ mod common;
 use common::{append_picture_raw, pictures_to_raw};
 use splot_core::stream_reader::{StreamUnit, TemporalUnitReader};
 use splot_decode::{
-    DataProps, DecodeContext, DecodeError, DecodeHashReport, DecodeOptions, DecodeRuntimeConfig,
+    DataProps, DecodeContext, DecodeError, DecodeFrameReport, DecodeOptions, DecodeRuntimeConfig,
     Decoder, DecoderSettings, FrameDelay, Picture, SelectedBackend, SendStatus, SimdPolicy,
     ThreadCount,
 };
@@ -83,7 +83,7 @@ const FIXTURES: &[(&str, &[u8])] = &[
 ];
 
 struct ContextOutputs {
-    hash: DecodeHashReport,
+    hash: DecodeFrameReport<String>,
     raw: Vec<u8>,
     y4m: Vec<u8>,
 }
@@ -133,7 +133,9 @@ fn extract_units(ivf: &[u8]) -> Vec<Vec<u8>> {
 
 fn collect_context_outputs(ctx: &DecodeContext, bytes: &[u8]) -> ContextOutputs {
     let options = DecodeOptions::default();
-    let hash = ctx.decode_hash_report_bytes(bytes, options).unwrap();
+    let hash = ctx
+        .decode_frame_report_bytes(bytes, options, common::picture_digest)
+        .unwrap();
     let mut raw = Vec::new();
     ctx.decode_raw_bytes(bytes, options, &mut raw).unwrap();
     let mut y4m = Vec::new();

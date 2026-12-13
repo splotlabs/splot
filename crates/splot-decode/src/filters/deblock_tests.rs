@@ -346,8 +346,8 @@ fn incremental_stripe_window_and_clipped_height_match_whole_frame() {
     advance_plan(&mut plan, &mut src, 8, BitDepth::Eight);
     copy_rows_to_workspace(&mut src, &mut staged);
     assert_eq!(
-        splot_recon::DecodedFrameHashInput::new(&staged.freeze().unwrap()).compute_hash(),
-        splot_recon::DecodedFrameHashInput::new(&combined.freeze().unwrap()).compute_hash(),
+        crate::test_support::frame_digest(&staged.freeze().unwrap()),
+        crate::test_support::frame_digest(&combined.freeze().unwrap()),
     );
 
     let blocks = deblock_blocks(32, 32);

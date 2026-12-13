@@ -393,7 +393,7 @@ fn msdo_routing_header_and_layer_scope() {
         let mut stream = prefix.to_vec();
         stream.extend_from_slice(&[0x01, 0x0A]);
         let err = context(1, 1)
-            .decode_hash_report_bytes(&stream, DecodeOptions::DEFAULT)
+            .decode_frame_report_bytes(&stream, DecodeOptions::DEFAULT, common::picture_digest)
             .unwrap_err();
         assert!(
             !matches!(
@@ -411,7 +411,7 @@ fn msdo_routing_header_and_layer_scope() {
         &[0x02u8, 0xD0, 0x00][..],
     ] {
         let err = context(1, 1)
-            .decode_hash_report_bytes(bad_msdo, DecodeOptions::DEFAULT)
+            .decode_frame_report_bytes(bad_msdo, DecodeOptions::DEFAULT, common::picture_digest)
             .unwrap_err();
         assert!(
             matches!(
@@ -618,11 +618,17 @@ fn streaming_chunks_1b_7b_and_flush_recovery() {
         ),
     ] {
         let opts = DecodeOptions::default().with_operating_point_selection(op);
-        let expected = context(1, 2).decode_hash_report_bytes(bytes, opts).unwrap();
+        let expected = context(1, 2)
+            .decode_frame_report_bytes(bytes, opts, common::picture_digest)
+            .unwrap();
         for threads in [1usize, 3, 12] {
             for chunk_size in [1usize, 7] {
                 let actual = context(threads, 2)
-                    .decode_hash_report_reader(ChunkedReader::new(bytes, &[chunk_size]), opts)
+                    .decode_frame_report_reader(
+                        ChunkedReader::new(bytes, &[chunk_size]),
+                        opts,
+                        common::picture_digest,
+                    )
                     .unwrap();
                 assert_eq!(
                     actual.frames, expected.frames,
@@ -772,7 +778,7 @@ fn multistream_sequence_ends_before_single_stream_cvs() {
         assert_eq!(sha256_hex(&raw), avm_sha);
         assert_eq!(pictures.last().unwrap().extended_layer_id(), new_xlayer);
         let report = context(3, 2)
-            .decode_hash_report_bytes(&combined, DecodeOptions::default())
+            .decode_frame_report_bytes(&combined, DecodeOptions::default(), common::picture_digest)
             .unwrap();
         assert_eq!(report.frames.len(), 9);
     }
@@ -828,7 +834,7 @@ fn standalone_cvs_reuses_available_sequence_after_cmvs_end() {
         assert_eq!(last.provenance().sequence_header.offset, sequence.offset);
         assert_eq!(last.provenance().coded.user_data, units.len() as u64);
         let report = context(3, 2)
-            .decode_hash_report_bytes(&combined, DecodeOptions::default())
+            .decode_frame_report_bytes(&combined, DecodeOptions::default(), common::picture_digest)
             .unwrap();
         assert_eq!(report.frames.len(), 9);
     }
@@ -874,7 +880,7 @@ fn standalone_cvs_reuses_available_mfh_after_cmvs_end() {
     );
     assert_eq!(pictures.last().unwrap().extended_layer_id(), xlayer);
     let report = context(3, 2)
-        .decode_hash_report_bytes(&combined, DecodeOptions::default())
+        .decode_frame_report_bytes(&combined, DecodeOptions::default(), common::picture_digest)
         .unwrap();
     assert_eq!(report.frames.len(), 9);
 }
@@ -915,7 +921,11 @@ fn local_lcr_shadows_the_available_global_lcr_at_cmvs_end() {
             }
         }
         let pictures = stream_decode(&combined, &DecoderSettings::default());
-        let report = context(3, 2).decode_hash_report_bytes(&combined, DecodeOptions::default());
+        let report = context(3, 2).decode_frame_report_bytes(
+            &combined,
+            DecodeOptions::default(),
+            common::picture_digest,
+        );
         if keep_local {
             let pictures = pictures.unwrap();
             let (raw, _) = raw_all_and_by_xlayer(&pictures);
@@ -1010,7 +1020,11 @@ fn first_unit_order_rejects_misplaced_metadata_at_an_unaligned_rap() {
         ..obus.last().unwrap().header
     };
     write_obu(&mut bytes, header, &[0x22, 9, 0, 0x80]);
-    let result = context(1, 1).decode_hash_report_bytes(&bytes, DecodeOptions::default());
+    let result = context(1, 1).decode_frame_report_bytes(
+        &bytes,
+        DecodeOptions::default(),
+        common::picture_digest,
+    );
     assert!(matches!(
         result,
         Err(DecodeError::UnsupportedFeature { unsupported })
@@ -1044,7 +1058,7 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
             .with_embedded_layer_selection(EmbeddedLayerSelection::BASE_ONLY),
     ] {
         let err = context(1, 1)
-            .decode_hash_report_bytes(MSDO_OPS_RA, opts)
+            .decode_frame_report_bytes(MSDO_OPS_RA, opts, common::picture_digest)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -1321,21 +1335,23 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
         while decoder.get_picture().unwrap().is_some() {}
     }
     let limited_outputs = context(1, 2)
-        .decode_hash_report_bytes(
+        .decode_frame_report_bytes(
             MSDO_4STREAM,
             DecodeOptions::new(
                 DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::Max(11)),
             ),
+            common::picture_digest,
         )
         .unwrap_err();
     assert!(matches!(limited_outputs, DecodeError::Limit { .. }));
     let limited_bytes = context(1, 2)
-        .decode_hash_report_bytes(
+        .decode_frame_report_bytes(
             MSDO_4STREAM,
             DecodeOptions::new(
                 DecodeLimits::default()
                     .with_max_reference_store_bytes(DecodeLimitThreshold::Max(16_384)),
             ),
+            common::picture_digest,
         )
         .unwrap_err();
     assert!(matches!(limited_bytes, DecodeError::Limit { .. }));

@@ -6,12 +6,12 @@ use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
 use splot_decode::{
-    DECODE_HASH_REPORT_BYTE_STREAM_ID, DECODE_HASH_REPORT_CONTRACT_ID,
-    DECODE_HASH_REPORT_CONTRACT_VERSION, DECODE_HASH_REPORT_HASH_ALGORITHM_ID,
-    DECODE_HASH_REPORT_SHA256_DIGEST_HEX_LEN, DecodeContext, DecodeOptions,
-    DecodeOutputVariant, DecodeRuntimeConfig, PixelFormat,
+    DecodeContext, DecodeFrameReport, DecodeOptions, DecodeRuntimeConfig, PictureFrame, PixelFormat,
 };
 use splot_parallel::ThreadCount;
+
+#[path = "../../crates/splot-decode/tests/common/sha256.rs"]
+mod sha256;
 
 #[path = "../support/decode_runtime.rs"]
 mod decode_runtime;
@@ -43,20 +43,17 @@ fuzz_target!(|data: &[u8]| {
         fixture_bytes.as_slice()
     };
     let options = DecodeOptions::new(decode_runtime::limits(flags, bitstream.len()));
-    if let Ok(report) = context.decode_hash_report_bytes(bitstream, options) {
+    if let Ok(report) =
+        context.decode_frame_report_bytes(bitstream, options, sha256::picture_digest)
+    {
         if bitstream == decode_runtime::MINIMAL_FIXTURE {
             assert_minimal_hash_report_shape(&report);
         }
     }
 });
 
-fn assert_minimal_hash_report_shape(report: &splot_decode::DecodeHashReport) {
-    assert_eq!(report.contract_id, DECODE_HASH_REPORT_CONTRACT_ID);
-    assert_eq!(report.contract_version, DECODE_HASH_REPORT_CONTRACT_VERSION);
-    assert_eq!(
-        report.selected_output_variants,
-        vec![DecodeOutputVariant::RawIntermediateOutput]
-    );
+fn assert_minimal_hash_report_shape(report: &DecodeFrameReport<String>) {
+    assert_eq!(report.threads.get(), 1);
     assert_eq!(report.frames.len(), 1);
     let frame = &report.frames[0];
     assert_eq!(frame.output_index, 0);
@@ -70,18 +67,8 @@ fn assert_minimal_hash_report_shape(report: &splot_decode::DecodeHashReport) {
     assert_eq!(frame.chroma_height, Some(32));
     assert_eq!(frame.bit_depth, 8);
     assert_eq!(frame.pixel_format, PixelFormat::Yuv420);
-    assert_eq!(frame.hashes.len(), 1);
-    let hash = &frame.hashes[0];
-    assert_eq!(hash.variant, DecodeOutputVariant::RawIntermediateOutput);
-    assert_eq!(hash.algorithm_id, DECODE_HASH_REPORT_HASH_ALGORITHM_ID);
-    assert_eq!(hash.byte_stream_id, DECODE_HASH_REPORT_BYTE_STREAM_ID);
     assert_eq!(
-        hash.digest_hex.len(),
-        DECODE_HASH_REPORT_SHA256_DIGEST_HEX_LEN
-    );
-    assert!(
-        hash.digest_hex
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        frame.value,
+        "92c4477c8b50d5646c6ed5351cbb8f4fc04517ba39354a127c306e196fd059af"
     );
 }
