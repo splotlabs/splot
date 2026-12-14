@@ -134,6 +134,7 @@ fn ccso_tile_clamp_and_lossless_preservation() {
             backend,
             &mut dst,
             fp,
+            |_| None,
             0,
             &cfg,
             &grid,

@@ -214,10 +214,11 @@ impl CcsoFrameConfig {
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn ccso_filter_strip<T: ReconSample>(
+pub(crate) fn ccso_filter_strip<'a, T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     mut dst: [Option<PlaneStripMut<'_, T>>; CCSO_PLANES],
-    deblocked_y: PlaneStrip<'_, T>,
+    deblocked_y: PlaneStrip<'a, T>,
+    fringe_y: impl Fn(usize) -> Option<&'a [T]> + Copy,
     grid: &CcsoUnitGrid,
     config: &CcsoFrameConfig,
     lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
@@ -236,6 +237,7 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
             backend,
             destination,
             deblocked_y,
+            fringe_y,
             plane,
             prepared,
             grid,
@@ -249,10 +251,11 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
 }
 
 #[expect(clippy::too_many_arguments)]
-fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
+fn ccso_apply_plane<'a, D: ReconSample, L: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     destination: &mut PlaneStripMut<'_, D>,
-    curr_luma: PlaneStrip<'_, L>,
+    curr_luma: PlaneStrip<'a, L>,
+    fringe_luma: impl Fn(usize) -> Option<&'a [L]> + Copy,
     plane: usize,
     config: &CcsoPlaneConfig,
     grid: &CcsoUnitGrid,
@@ -329,8 +332,10 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
             for y3 in y_start..y_end {
                 let y_luma = y3 << config.sub_y;
                 let clamp_row = |y: isize| {
+                    let row_y = y.clamp(min_luma_y as isize, max_luma_y as isize) as usize;
                     curr_luma
-                        .row(y.clamp(min_luma_y as isize, max_luma_y as isize) as usize)
+                        .row(row_y)
+                        .or_else(|| fringe_luma(row_y))
                         .ok_or(CcsoError::Geometry)
                 };
                 let center_row = clamp_row(y_luma as isize)?;

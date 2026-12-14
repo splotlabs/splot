@@ -224,25 +224,22 @@ impl OutputEffectState {
                 envelope.header.embedded_layer_id,
                 envelope.header.temporal_layer_id,
             )
-            .map_err(|error| match error {
-                MfhResolveError::Unavailable => unsupported_feature_at(
-                    "multi_frame_header_unavailable",
-                    envelope.offset,
-                    "frame references a multi-frame header that is not available in-band",
-                    "7.3.8.7",
-                ),
-                MfhResolveError::SequenceMismatch => unsupported_feature_at(
-                    "multi_frame_header_sequence_mismatch",
-                    envelope.offset,
-                    "referenced multi-frame header resolves to a different sequence header",
-                    "7.3.8.7",
-                ),
-                MfhResolveError::LayerDependency => unsupported_feature_at(
-                    "multi_frame_header_layer_dependency",
-                    envelope.offset,
-                    "referenced multi-frame header violates the active layer dependency maps",
-                    "7.3.8.7",
-                ),
+            .map_err(|error| {
+                let (reason, msg) = match error {
+                    MfhResolveError::Unavailable => (
+                        "multi_frame_header_unavailable",
+                        "frame references a multi-frame header that is not available in-band",
+                    ),
+                    MfhResolveError::SequenceMismatch => (
+                        "multi_frame_header_sequence_mismatch",
+                        "referenced multi-frame header resolves to a different sequence header",
+                    ),
+                    MfhResolveError::LayerDependency => (
+                        "multi_frame_header_layer_dependency",
+                        "referenced multi-frame header violates the active layer dependency maps",
+                    ),
+                };
+                unsupported_feature_at(reason, envelope.offset, msg, "7.3.8.7")
             })
     }
     pub(crate) fn prepare_frame(
@@ -355,39 +352,28 @@ impl OutputEffectState {
         effects
     }
 
-    fn check_layer_bounds(
+    pub(super) fn check_layer_bounds(
         envelope: ObuEnvelope<'_>,
         sequence: &SequenceHeader,
         label: &str,
         check_tlayer: bool,
     ) -> Result<()> {
+        let err = |msg| DecodeError::MalformedSource {
+            issue: DecodeSourceIssue::frame_header_conformance(envelope.offset, None, "6.2.2", msg),
+        };
         if envelope.header.embedded_layer_id > sequence.general.max_mlayer_id {
-            return Err(DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::frame_header_conformance(
-                    envelope.offset,
-                    None,
-                    "6.2.2",
-                    format!(
-                        "{label} mlayer_id {} exceeds max_mlayer_id {}",
-                        envelope.header.embedded_layer_id.get(),
-                        sequence.general.max_mlayer_id.get()
-                    ),
-                ),
-            });
+            return Err(err(format!(
+                "{label} mlayer_id {} exceeds max_mlayer_id {}",
+                envelope.header.embedded_layer_id.get(),
+                sequence.general.max_mlayer_id.get()
+            )));
         }
         if check_tlayer && envelope.header.temporal_layer_id > sequence.general.max_tlayer_id {
-            return Err(DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::frame_header_conformance(
-                    envelope.offset,
-                    None,
-                    "6.2.2",
-                    format!(
-                        "{label} temporal_layer_id {} exceeds max_tlayer_id {}",
-                        envelope.header.temporal_layer_id.get(),
-                        sequence.general.max_tlayer_id.get()
-                    ),
-                ),
-            });
+            return Err(err(format!(
+                "{label} temporal_layer_id {} exceeds max_tlayer_id {}",
+                envelope.header.temporal_layer_id.get(),
+                sequence.general.max_tlayer_id.get()
+            )));
         }
         Ok(())
     }
@@ -440,20 +426,17 @@ impl OutputEffectState {
             "5.13",
         )?;
         if let Some(violation) = self.qm.check_observe(&qm) {
-            return Err(match violation {
-                QmObserveViolation::DuplicateResetBetweenFrames => unsupported_feature_at(
+            let (reason, msg) = match violation {
+                QmObserveViolation::DuplicateResetBetweenFrames => (
                     "quantizer_matrix_duplicate_reset",
-                    envelope.offset,
                     "a reset QM OBU must be first between coded frames",
-                    "6.12",
                 ),
-                QmObserveViolation::DuplicateLevelBetweenFrames { .. } => unsupported_feature_at(
+                QmObserveViolation::DuplicateLevelBetweenFrames { .. } => (
                     "quantizer_matrix_duplicate_level",
-                    envelope.offset,
                     "a quantizer matrix level was specified twice between coded frames",
-                    "6.12",
                 ),
-            });
+            };
+            return Err(unsupported_feature_at(reason, envelope.offset, msg, "6.12"));
         }
         self.qm.apply_qm(
             envelope.header.embedded_layer_id,
@@ -559,27 +542,27 @@ impl OutputEffectState {
             },
         );
         if let Some(violation) = first {
-            return Err(match violation {
-                FrameQmViolation::PlaneCountMismatch { .. } => unsupported_feature_at(
+            let (reason, msg) = match violation {
+                FrameQmViolation::PlaneCountMismatch { .. } => (
                     "quantizer_matrix_plane_count",
-                    envelope.offset,
                     "referenced QM plane count differs from the active sequence",
-                    "6.17.6.2",
                 ),
-                FrameQmViolation::MlayerDependencyMissing { .. } => unsupported_feature_at(
+                FrameQmViolation::MlayerDependencyMissing { .. } => (
                     "quantizer_matrix_mlayer_dependency",
-                    envelope.offset,
                     "referenced QM level violates MLayerDependencyMap",
-                    "6.17.6.2",
                 ),
-                FrameQmViolation::TlayerDependencyMissing { .. } => unsupported_feature_at(
+                FrameQmViolation::TlayerDependencyMissing { .. } => (
                     "quantizer_matrix_tlayer_dependency",
-                    envelope.offset,
                     "referenced QM level violates TLayerDependencyMap",
-                    "6.17.6.2",
                 ),
                 FrameQmViolation::LevelUnavailable { .. } => return Ok(()),
-            });
+            };
+            return Err(unsupported_feature_at(
+                reason,
+                envelope.offset,
+                msg,
+                "6.17.6.2",
+            ));
         }
         Ok(())
     }
@@ -633,29 +616,26 @@ pub(crate) fn parse_validated_lcr(envelope: ObuEnvelope<'_>) -> Result<LayerConf
         }
     });
     if let Some(violation) = first {
-        return Err(match violation {
-            LcrViolation::GlobalIdOutOfRange(id) => DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::sequence_header_conformance(
-                    envelope.offset,
-                    "6.8.2",
-                    format!("global LCR lcr_global_config_record_id {id} must be in 1..=7"),
-                ),
-            },
-            LcrViolation::GlobalXLayerMapInvalid(_) => DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::sequence_header_conformance(
+        let issue = match violation {
+            LcrViolation::GlobalIdOutOfRange(id) => DecodeSourceIssue::sequence_header_conformance(
+                envelope.offset,
+                "6.8.2",
+                format!("global LCR lcr_global_config_record_id {id} must be in 1..=7"),
+            ),
+            LcrViolation::GlobalXLayerMapInvalid(_) => {
+                DecodeSourceIssue::sequence_header_conformance(
                     envelope.offset,
                     "6.8.2",
                     "global LCR lcr_xlayer_map must be in 1..=(1 << 31) - 1".to_owned(),
-                ),
-            },
-            LcrViolation::LocalIdZero => DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::obu_payload_parse(
-                    envelope.offset,
-                    "6.8.3",
-                    "lcr_local_id must be in 1..=7".to_owned(),
-                ),
-            },
-        });
+                )
+            }
+            LcrViolation::LocalIdZero => DecodeSourceIssue::obu_payload_parse(
+                envelope.offset,
+                "6.8.3",
+                "lcr_local_id must be in 1..=7".to_owned(),
+            ),
+        };
+        return Err(DecodeError::MalformedSource { issue });
     }
     Ok(record)
 }

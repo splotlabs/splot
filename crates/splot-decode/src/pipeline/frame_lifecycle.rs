@@ -112,6 +112,37 @@ impl PipelineFrameRate {
 }
 
 impl PipelineFrame {
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn from_products(
+        frame: PipelineFrameSlot,
+        products: inter::FrameProducts,
+        motion_field: inter::MotionFieldHandle,
+        ccso_header: Option<Arc<FrameHeaderCore>>,
+        display_grain: Option<ActiveFilmGrain>,
+        output_effects: super::output_effects::FrameOutputEffects,
+        fallback_rate: PipelineFrameRate,
+        header: splot_core::obu::ObuHeader,
+        props: crate::DataProps,
+        provenance: crate::PictureProvenance,
+    ) -> Self {
+        let frame_rate = output_effects.frame_rate(fallback_rate);
+        Self {
+            frame,
+            display_grain,
+            output_effects,
+            frame_cdfs: products.frame_cdfs,
+            motion_field,
+            ccso_header,
+            ccso_grid: products.ccso_grid,
+            segment_ids: products.segment_ids,
+            frame_rate,
+            extended_layer_id: header.extended_layer_id,
+            embedded_layer_id: header.embedded_layer_id,
+            temporal_layer_id: header.temporal_layer_id,
+            props,
+            provenance,
+        }
+    }
     pub(crate) fn slot_eight(&self) -> Result<RefFrameSlot<u8>> {
         self.frame
             .eight()
@@ -217,34 +248,12 @@ impl FilmGrainSlots {
         envelope: ObuEnvelope<'_>,
         sequence: &SequenceHeader,
     ) -> Result<()> {
-        if envelope.header.embedded_layer_id > sequence.general.max_mlayer_id {
-            return Err(DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::frame_header_conformance(
-                    envelope.offset,
-                    None,
-                    "6.2.2",
-                    format!(
-                        "film grain OBU mlayer_id {} exceeds max_mlayer_id {}",
-                        envelope.header.embedded_layer_id.get(),
-                        sequence.general.max_mlayer_id.get()
-                    ),
-                ),
-            });
-        }
-        if envelope.header.temporal_layer_id > sequence.general.max_tlayer_id {
-            return Err(DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::frame_header_conformance(
-                    envelope.offset,
-                    None,
-                    "6.2.2",
-                    format!(
-                        "film grain OBU temporal_layer_id {} exceeds max_tlayer_id {}",
-                        envelope.header.temporal_layer_id.get(),
-                        sequence.general.max_tlayer_id.get()
-                    ),
-                ),
-            });
-        }
+        super::output_effects::OutputEffectState::check_layer_bounds(
+            envelope,
+            sequence,
+            "film grain OBU",
+            true,
+        )?;
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         let updates = parse_film_grain_updates(&mut reader, &mut self.updates).map_err(|_| {
             unsupported_feature_at(
@@ -293,18 +302,17 @@ impl FilmGrainSlots {
         if !config.apply_grain {
             return Ok(None);
         }
+        let err = |reason, msg, spec| unsupported_feature_at(reason, frame_offset, msg, spec);
         let fgm_id = config.fgm_id.ok_or_else(|| {
-            unsupported_feature_at(
+            err(
                 "film_grain_config_missing_fgm_id",
-                frame_offset,
                 "apply_grain frames must carry fgm_id for load_grain_model",
                 "5.18.10.1",
             )
         })?;
         let grain_seed = config.grain_seed.ok_or_else(|| {
-            unsupported_feature_at(
+            err(
                 "film_grain_config_missing_seed",
-                frame_offset,
                 "apply_grain frames must carry grain_seed for film-grain synthesis",
                 "5.18.10.1",
             )
@@ -314,9 +322,8 @@ impl FilmGrainSlots {
             .get(usize::from(fgm_id))
             .and_then(Option::as_ref)
             .ok_or_else(|| {
-                unsupported_feature_at(
+                err(
                     "film_grain_model_unavailable",
-                    frame_offset,
                     "apply_grain references an fgm_id whose model slot is unavailable",
                     "6.17.10.1",
                 )
@@ -350,22 +357,13 @@ impl FilmGrainSlots {
 }
 
 fn film_grain_config_for_core(core: &FrameHeaderCore) -> Option<FilmGrainConfig> {
-    if let Some(tail) = core.intra_tail.as_ref() {
-        return Some(tail.film_grain);
-    }
-    if let Some(config) = core.sef_film_grain {
-        return Some(config);
-    }
-    if let Some(config) = core.inter.as_ref().and_then(|inter| inter.tip_film_grain) {
-        return Some(config);
-    }
-    if let Some(config) = core.bridge_film_grain {
-        return Some(config);
-    }
-    if let Some(tail) = core.inter_tail.as_ref() {
-        return Some(tail.film_grain);
-    }
-    None
+    core.intra_tail
+        .as_ref()
+        .map(|t| t.film_grain)
+        .or(core.sef_film_grain)
+        .or_else(|| core.inter.as_ref().and_then(|i| i.tip_film_grain))
+        .or(core.bridge_film_grain)
+        .or_else(|| core.inter_tail.as_ref().map(|t| t.film_grain))
 }
 
 pub(crate) fn parse_sequence(envelope: ObuEnvelope<'_>) -> Result<SequenceHeader> {
@@ -397,18 +395,13 @@ pub(super) fn validate_sequence(sequence: &SequenceHeader, offset: ByteOffset) -
             "decode runtime requires a fully parsed sequence header",
         ));
     }
-    if let Err(error) = validate_profile_chroma(general.seq_profile_idc, general.chroma_format_idc)
-    {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::sequence_header_conformance(offset, "A.2", error.to_string()),
-        });
-    }
-    if let Err(error) = validate_profile_max_mlayer(general.seq_profile_idc, general.max_mlayer_id)
-    {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::sequence_header_conformance(offset, "A.2", error.to_string()),
-        });
-    }
+    let profile_err = |error: SequenceProfileError| DecodeError::MalformedSource {
+        issue: DecodeSourceIssue::sequence_header_conformance(offset, "A.2", error.to_string()),
+    };
+    validate_profile_chroma(general.seq_profile_idc, general.chroma_format_idc)
+        .map_err(profile_err)?;
+    validate_profile_max_mlayer(general.seq_profile_idc, general.max_mlayer_id)
+        .map_err(profile_err)?;
     if sequence.intra.is_none() {
         return Err(unsupported_at(
             "missing_sequence_intra_config",
@@ -541,34 +534,12 @@ pub(crate) fn parse_frame_core_with_reference(
     first_picture_in_tu: bool,
     reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<FrameHeaderCore> {
-    if envelope.header.embedded_layer_id > sequence.general.max_mlayer_id {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::frame_header_conformance(
-                envelope.offset,
-                None,
-                "6.2.2",
-                format!(
-                    "frame OBU mlayer_id {} exceeds max_mlayer_id {}",
-                    envelope.header.embedded_layer_id.get(),
-                    sequence.general.max_mlayer_id.get()
-                ),
-            ),
-        });
-    }
-    if envelope.header.temporal_layer_id > sequence.general.max_tlayer_id {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::frame_header_conformance(
-                envelope.offset,
-                None,
-                "6.2.2",
-                format!(
-                    "frame OBU temporal_layer_id {} exceeds max_tlayer_id {}",
-                    envelope.header.temporal_layer_id.get(),
-                    sequence.general.max_tlayer_id.get()
-                ),
-            ),
-        });
-    }
+    super::output_effects::OutputEffectState::check_layer_bounds(
+        envelope,
+        sequence,
+        "frame OBU",
+        true,
+    )?;
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
     let is_first_tile_group = reader.read_bit().map_err(|_| {
         unsupported_at(
@@ -615,39 +586,35 @@ pub fn frame_ref_update_from_core(
     embedded_layer_id: EmbeddedLayerId,
     temporal_layer_id: TemporalLayerId,
 ) -> Result<reference_buffer::FrameRefUpdate<'_>> {
+    let req = |reason, msg| unsupported_at(reason, offset, msg);
     let refresh_frame_flags = core.refresh_frame_flags.ok_or_else(|| {
-        unsupported_at(
+        req(
             "missing_refresh_frame_flags",
-            offset,
             "multi-frame decode requires a parsed refresh_frame_flags for the §7.23 update",
         )
     })?;
     let frame_size = core.frame_size.ok_or_else(|| {
-        unsupported_at(
+        req(
             "missing_frame_size_for_ref_update",
-            offset,
             "multi-frame decode requires a parsed frame size for the §7.23 update",
         )
     })?;
     let quantization = core.quantization_params.ok_or_else(|| {
-        unsupported_at(
+        req(
             "missing_base_q_for_ref_update",
-            offset,
             "multi-frame decode requires a parsed base_q_idx for the §7.23 update",
         )
     })?;
     let frame_type = core.frame_type.unwrap_or(FrameType::Key);
     let order_hint = core.display_order_hint().ok_or_else(|| {
-        unsupported_at(
+        req(
             "missing_order_hint_for_ref_update",
-            offset,
             "the § 7.23 reference update requires a derived OrderHint",
         )
     })?;
     let order_hint_lsb = core.order_hint_lsb.ok_or_else(|| {
-        unsupported_at(
+        req(
             "missing_order_hint_lsb_for_ref_update",
-            offset,
             "the § 7.23 reference update requires OrderHintLsbs",
         )
     })?;

@@ -36,7 +36,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-const MAX_RETAINED_LR_SCRATCH_ELEMENTS: usize = 64 * 1024;
+const MAX_RETAINED_LR_SCRATCH_ELEMENTS: usize = 256 * 1024;
 const MAX_LR_WINDOW_ROWS: usize = 64 + 2 * PC_WIENER_CLASSIFY_READ_RADIUS;
 const _: () = assert!(MAX_LR_WINDOW_ROWS <= 128);
 
@@ -718,9 +718,129 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
     }
 }
 
+fn lr_writes_complete_rect(
+    plane: PlaneId,
+    frame_type: FrameRestorationType,
+    block_type: LrUnitRestorationType,
+) -> bool {
+    match plane {
+        PlaneId::Y => match frame_type {
+            FrameRestorationType::WienerNonsep => block_type == LrUnitRestorationType::WienerNonsep,
+            FrameRestorationType::PcWiener => block_type == LrUnitRestorationType::PcWiener,
+            FrameRestorationType::Switchable => matches!(
+                block_type,
+                LrUnitRestorationType::PcWiener | LrUnitRestorationType::WienerNonsep
+            ),
+            FrameRestorationType::None => false,
+        },
+        PlaneId::U | PlaneId::V => {
+            frame_type == FrameRestorationType::WienerNonsep
+                && block_type == LrUnitRestorationType::WienerNonsep
+        }
+    }
+}
+
+/// Returns whether active LR blocks cover at least half of `[0..width] x [oy..ey]`.
+pub(super) fn lr_dense_coverage(
+    blocks: &[WienerNsLrSourceBlock],
+    plane: PlaneId,
+    frame_type: FrameRestorationType,
+    (width, oy, ey): (usize, usize, usize),
+) -> bool {
+    if width == 0 || oy >= ey {
+        return false;
+    }
+    let mut covered = 0usize;
+    for b in blocks {
+        if !lr_writes_complete_rect(plane, frame_type, b.restoration_type) {
+            continue;
+        }
+        let by0 = b.y.max(oy);
+        let by1 = b.y.saturating_add(b.height).min(ey);
+        let bx1 = b.x.saturating_add(b.width).min(width);
+        if by0 < by1 && b.x < bx1 {
+            covered = covered.saturating_add((bx1 - b.x) * (by1 - by0));
+        }
+    }
+    covered.saturating_mul(2) >= width * (ey - oy)
+}
+
+/// Copies from `post_ccso` into `dst` any rectangles of `dst.origin_y..dst.end_y()` not written
+/// whole by an active restoration block in `blocks`.
+pub(super) fn copy_lr_gaps<T: ReconSample>(
+    blocks: &[WienerNsLrSourceBlock],
+    plane: PlaneId,
+    frame_type: FrameRestorationType,
+    post_ccso: PlaneStrip<'_, T>,
+    dst: &mut PlaneStripMut<'_, T>,
+) -> Result<()> {
+    let err = super::lr_pipeline_state_error;
+    let (width, frame_height, start_y, end_y) =
+        (dst.width, dst.frame_height, dst.origin_y, dst.end_y());
+    if width == 0 || start_y >= end_y || end_y > frame_height {
+        return Err(err());
+    }
+    let blocks = &blocks[lr_blocks_near_rows(blocks, start_y, end_y)];
+    let span = |b: &WienerNsLrSourceBlock| {
+        let ex = b.x.checked_add(b.width)?.min(width);
+        let ey = b.y.checked_add(b.height)?.min(frame_height);
+        Some(((b.x, ex), (b.y, ey)))
+    };
+    let mut copy_gap = |y0: usize, y1: usize, x0: usize, x1: usize| -> Result<()> {
+        let (rows, span_w) = (y1.saturating_sub(y0), x1.saturating_sub(x0));
+        if rows == 0 || span_w == 0 {
+            return Ok(());
+        }
+        let s0 = (y0 - post_ccso.origin_y) * post_ccso.stride + x0;
+        let d0 = (y0 - dst.origin_y) * dst.stride + x0;
+        let s_need = (rows - 1) * post_ccso.stride + span_w;
+        let d_need = (rows - 1) * dst.stride + span_w;
+        let s_sl = post_ccso.samples.get(s0..s0 + s_need).ok_or_else(err)?;
+        let d_sl = dst.samples.get_mut(d0..d0 + d_need).ok_or_else(err)?;
+        for (dr, sr) in d_sl
+            .chunks_mut(dst.stride)
+            .zip(s_sl.chunks(post_ccso.stride))
+        {
+            dr[..span_w].copy_from_slice(&sr[..span_w]);
+        }
+        Ok(())
+    };
+    let mut y = start_y;
+    while y < end_y {
+        let mut next_y = end_y;
+        for b in blocks {
+            let (_, (top, bot)) = span(b).ok_or_else(err)?;
+            if top > y {
+                next_y = next_y.min(top);
+            } else if bot > y {
+                next_y = next_y.min(bot);
+            }
+        }
+        let mut x = 0usize;
+        for b in blocks {
+            let ((left, right), (top, bot)) = span(b).ok_or_else(err)?;
+            if top > y
+                || bot <= y
+                || !lr_writes_complete_rect(plane, frame_type, b.restoration_type)
+            {
+                continue;
+            }
+            if left > x {
+                copy_gap(y, next_y, x, left)?;
+            }
+            x = x.max(right);
+        }
+        if x < width {
+            copy_gap(y, next_y, x, width)?;
+        }
+        y = next_y;
+    }
+    Ok(())
+}
+
 impl<T: ReconSample> OwnedFilterSetup<T> {
-    /// Filters active LR blocks directly in place into `dst` (which already holds
-    /// post-CCSO samples, so skipped/gap/flat areas need zero copies).
+    /// Filters active LR blocks directly in place into `dst` (which already holds post-CCSO
+    /// samples when `!fill_flat_y`, so uncovered gaps and flat luma strips need zero writes).
     pub(super) fn apply_lr_stripe_in_place(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -728,6 +848,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         mut dst: [Option<PlaneStripMut<'_, T>>; 3],
         plane_blocks: [&[WienerNsLrSourceBlock]; 3],
         active_planes: [bool; 3],
+        fill_flat_y: bool,
     ) -> Result<()> {
         let Some(lr_params) = self.core.lr_params.as_ref() else {
             return Ok(());
@@ -786,7 +907,15 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     }
                     LrUnitRestorationType::None => return Err(err()),
                 };
-                self.compute_luma_lr_block(backend, &block, luma_source, qindex, kind, post_lr_y)?;
+                self.compute_luma_lr_block(
+                    backend,
+                    &block,
+                    luma_source,
+                    qindex,
+                    kind,
+                    post_lr_y,
+                    fill_flat_y,
+                )?;
             }
         }
 
@@ -947,6 +1076,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn compute_luma_lr_block(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -955,6 +1085,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         qindex: u32,
         kind: LumaLrKind<'_>,
         post_lr: &mut PlaneStripMut<'_, T>,
+        fill_flat: bool,
     ) -> Result<()> {
         let err = super::lr_pipeline_state_error;
         let block = clipped_lr_source_block(
@@ -1007,7 +1138,14 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 tap_radius,
                 self.bit_depth.max_sample(),
                 |x, end, flat| {
-                    if flat.is_some() {
+                    if let Some(val) = flat {
+                        if fill_flat {
+                            let v = T::try_from_u16(val).map_err(|_| err())?;
+                            let out = output.get_mut(x..).ok_or_else(err)?;
+                            for row in out.chunks_mut(output_stride).take(block.height) {
+                                row.get_mut(..end - x).ok_or_else(err)?.fill(v);
+                            }
+                        }
                         return Ok(());
                     }
                     let output = output.get_mut(x..).ok_or_else(err)?;

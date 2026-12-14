@@ -12,15 +12,7 @@ const REF_MV_BANK_SIZE: usize = 4;
 const MAX_SMVP_AXIS_MI: usize = 16;
 const MI_SIZE: i32 = 4;
 const MAX_PR_NUM: u32 = 16;
-/// AV2 § 3 `MAX_REF_MV_STACK_SIZE` (`docs/spec/av2/1.0.0/03-symbols.md:514`).
 const MAX_REF_MV_STACK_SIZE: usize = 6;
-
-/// Capacity of one § 7.12.2.6 / § 7.12.2.5 spatial IntrABC scan.
-///
-/// The parse-time capture records every coded probe: seven scan-point calls
-/// and two scan-col calls, each appending at most one entry.
-/// `SpatialIntrabcProbes::resolve` applies the § 7.12.2.6 stop at
-/// `MAX_REF_MV_STACK_SIZE`.
 const MAX_SPATIAL_INTRABC_CANDIDATES: usize = 12;
 
 pub(crate) type SpatialBvStack = FixedStack<WeightedBv, MAX_SPATIAL_INTRABC_CANDIDATES>;
@@ -95,9 +87,6 @@ pub(crate) struct WeightedBv {
 pub struct SpatialIntrabcScan {
     pub(crate) candidates: SpatialBvStack,
     pub(crate) nearest_len: usize,
-    /// § 7.12.2 `PruneCount` after the spatial scan: every duplicate-check
-    /// comparison spends this budget, and once `MAX_PR_NUM` is spent later
-    /// stages append without checking for duplicates.
     pub(crate) comparisons: u32,
 }
 

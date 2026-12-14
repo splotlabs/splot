@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 [[group]]
-suite = "splot_decode"
-test = "filters::gdf::wide_tests::kernel_timing_gdf"
+suite = "splot_recon"
+test = "gdf_filter::wide_tests::kernel_timing_gdf"
 quick = [
     "gdf/portable/mixed/Eight/16x2/range-160",
     "gdf/target/mixed/Eight/16x2/range-160",
@@ -26,8 +26,8 @@ wider = [
 ]
 
 [[group]]
-suite = "splot_decode"
-test = "filters::gdf::wide_tests::kernel_timing_gdf_tile"
+suite = "splot_recon"
+test = "gdf_filter::wide_tests::kernel_timing_gdf_tile"
 quick = ["gdf/filter-run/Eight/64x8", "gdf/filter-run/Ten/64x8"]
 wider = []
 

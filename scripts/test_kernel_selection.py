@@ -15,7 +15,7 @@ from kernel_selection import Case, alternative_groups, implementations, resolve_
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITES = {"splot_decode", "motion_transform_kernels", "splot_encode"}
+SUITES = {"splot_recon", "motion_transform_kernels", "splot_encode"}
 
 
 class KernelSelectionTest(unittest.TestCase):

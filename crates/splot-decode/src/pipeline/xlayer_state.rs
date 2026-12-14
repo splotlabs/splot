@@ -71,13 +71,12 @@ impl InBandLongTermPrelude {
         if required_ids.is_empty() {
             return Ok(());
         }
+        let err = |reason, msg| unsupported_feature_at(reason, offset, msg, "7.3.9.1");
         for &id in required_ids {
             if !self.frames.iter().any(|frame| frame.long_term_id == id) {
-                return Err(unsupported_feature_at(
+                return Err(err(
                     "random_access_long_term_reference_missing",
-                    offset,
                     "each ref_long_term_id must name a preceding in-band key frame in the random-access temporal unit",
-                    "7.3.9.1",
                 ));
             }
             if self
@@ -85,21 +84,17 @@ impl InBandLongTermPrelude {
                 .iter()
                 .any(|frame| frame.long_term_id == id && !frame.hidden)
             {
-                return Err(unsupported_feature_at(
+                return Err(err(
                     "random_access_long_term_reference_visible",
-                    offset,
                     "in-band long-term reference key frames must disable immediate and implicit output",
-                    "7.3.9.1",
                 ));
             }
             if !self.frames.iter().any(|frame| {
                 frame.long_term_id == id && frame.hidden && is_retained(id, frame.frame_index)
             }) {
-                return Err(unsupported_feature_at(
+                return Err(err(
                     "random_access_long_term_reference_slot_unavailable",
-                    offset,
                     "an in-band long-term reference must remain in the same valid reference slot used by sequential decoding",
-                    "7.3.9.1",
                 ));
             }
         }
@@ -112,11 +107,9 @@ impl InBandLongTermPrelude {
             if frame.obu_type == ObuType::OpenLoopKey {
                 saw_olk = true;
             } else if frame.obu_type == ObuType::ClosedLoopKey && saw_olk {
-                return Err(unsupported_feature_at(
+                return Err(err(
                     "random_access_long_term_reference_order",
-                    offset,
                     "in-band long-term CLK references must precede all in-band long-term OLK references",
-                    "7.3.9.1",
                 ));
             }
         }
@@ -529,31 +522,28 @@ impl XLayerTable {
         }
         self.rest.iter_mut().find(|layer| layer.xlayer_id == xlayer)
     }
+    fn missing_active_layer(offset: ByteOffset) -> DecodeError {
+        unsupported_at(
+            "missing_random_access_frame",
+            offset,
+            "decode runtime requires an active extended layer",
+        )
+    }
     pub(super) fn active(
         &self,
         xlayer: ExtendedLayerId,
         offset: ByteOffset,
     ) -> Result<&XLayerState> {
-        self.get(xlayer).ok_or_else(|| {
-            unsupported_at(
-                "missing_random_access_frame",
-                offset,
-                "decode runtime requires an active extended layer",
-            )
-        })
+        self.get(xlayer)
+            .ok_or_else(|| Self::missing_active_layer(offset))
     }
     pub(super) fn active_mut(
         &mut self,
         xlayer: ExtendedLayerId,
         offset: ByteOffset,
     ) -> Result<&mut XLayerState> {
-        self.get_mut(xlayer).ok_or_else(|| {
-            unsupported_at(
-                "missing_random_access_frame",
-                offset,
-                "decode runtime requires an active extended layer",
-            )
-        })
+        self.get_mut(xlayer)
+            .ok_or_else(|| Self::missing_active_layer(offset))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -911,20 +901,15 @@ impl XLayerTable {
                     }
                 }
                 ObuType::Msdo => {
+                    let err = |spec, msg: &str| malformed(envelope.offset, spec, msg.to_owned());
                     if self.global.tu_saw_msdo {
-                        return Err(malformed(
-                            envelope.offset,
-                            "7.3.7",
-                            "multiple OBU_MSDO in one temporal unit".to_owned(),
-                        ));
+                        return Err(err("7.3.7", "multiple OBU_MSDO in one temporal unit"));
                     }
                     if self.global.tu_saw_non_msdo_prefix || self.global.last_celu_xlayer.is_some()
                     {
-                        return Err(malformed(
-                            envelope.offset,
+                        return Err(err(
                             "7.3.7",
-                            "OBU_MSDO must precede other global prefix OBUs and coded extended layer units"
-                                .to_owned(),
+                            "OBU_MSDO must precede other global prefix OBUs and coded extended layer units",
                         ));
                     }
                     let msdo = parse_validated_msdo(*envelope)?;
@@ -932,19 +917,16 @@ impl XLayerTable {
                     let mut triggered_reset = false;
                     if let Some(prev) = &self.global.active_msdo {
                         if !tu_has_rap && next_active.payload != prev.payload {
-                            return Err(malformed(
-                                envelope.offset,
+                            return Err(err(
                                 "7.3.8.2",
-                                "non-RAP OBU_MSDO differs from previous OBU_MSDO".to_owned(),
+                                "non-RAP OBU_MSDO differs from previous OBU_MSDO",
                             ));
                         }
                         if next_active.key_fields != prev.key_fields {
                             if !tu_has_clk && has_layers {
-                                return Err(malformed(
-                                    envelope.offset,
+                                return Err(err(
                                     "7.3.2",
-                                    "OBU_MSDO parameters cannot change without an OBU_CLOSED_LOOP_KEY"
-                                        .to_owned(),
+                                    "OBU_MSDO parameters cannot change without an OBU_CLOSED_LOOP_KEY",
                                 ));
                             }
                             triggered_reset = has_layers;
@@ -1114,33 +1096,19 @@ impl XLayerTable {
             check("MaxLevelRefFrames", u64::from(count), u64::from(slots))?;
         }
         if let Some(size) = core.frame_size {
-            check(
-                "MaxHSize",
-                u64::from(size.width),
-                u64::from(limits.max_width),
-            )?;
-            check(
-                "MaxVSize",
-                u64::from(size.height),
-                u64::from(limits.max_height),
-            )?;
-            check(
-                "MaxPicSize",
-                u64::from(size.width) * u64::from(size.height),
-                limits.max_pic_size,
-            )?;
+            let (w, h) = (u64::from(size.width), u64::from(size.height));
+            for (name, val, lim) in [
+                ("MaxHSize", w, u64::from(limits.max_width)),
+                ("MaxVSize", h, u64::from(limits.max_height)),
+                ("MaxPicSize", w * h, limits.max_pic_size),
+            ] {
+                check(name, val, lim)?;
+            }
         }
         if let Some(tile) = &core.tile_info {
-            check(
-                "MaxTileCols",
-                u64::from(tile.tile_cols),
-                u64::from(limits.max_tile_cols),
-            )?;
-            check(
-                "MaxTiles",
-                u64::from(tile.tile_cols) * u64::from(tile.tile_rows),
-                u64::from(limits.max_tiles),
-            )?;
+            let (cols, rows) = (u64::from(tile.tile_cols), u64::from(tile.tile_rows));
+            check("MaxTileCols", cols, u64::from(limits.max_tile_cols))?;
+            check("MaxTiles", cols * rows, u64::from(limits.max_tiles))?;
         }
         Ok(())
     }
@@ -1254,29 +1222,38 @@ impl XLayerTable {
 
     fn observe_local_prefix(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
         let xlayer = envelope.header.extended_layer_id;
-        let hls = if let Some(layer) = self.get_mut(xlayer) {
-            Some((
-                &layer.sequence,
-                &mut layer.output_effect_state,
-                &mut layer.film_grain_slots,
-            ))
-        } else {
-            self.retired
-                .iter_mut()
-                .find(|layer| layer.xlayer_id == xlayer)
-                .map(|layer| {
-                    (
-                        &layer.sequence,
-                        &mut layer.output_effect_state,
-                        &mut layer.film_grain_slots,
-                    )
-                })
-        };
+        let hls = self
+            .first
+            .iter_mut()
+            .chain(&mut self.rest)
+            .find(|l| l.xlayer_id == xlayer)
+            .map(|l| {
+                (
+                    &l.sequence,
+                    &mut l.output_effect_state,
+                    &mut l.film_grain_slots,
+                )
+            })
+            .or_else(|| {
+                self.retired
+                    .iter_mut()
+                    .find(|l| l.xlayer_id == xlayer)
+                    .map(|l| {
+                        (
+                            &l.sequence,
+                            &mut l.output_effect_state,
+                            &mut l.film_grain_slots,
+                        )
+                    })
+            });
         if let Some((sequence, effects, film_grain)) = hls {
-            effects.observe_prefix_obu(envelope, sequence)?;
-            if envelope.header.obu_type == ObuType::FilmGrain {
-                film_grain.update_from_obu(envelope, sequence)?;
-            }
+            Self::apply_non_global_prefix(
+                core::slice::from_ref(&envelope),
+                xlayer,
+                sequence,
+                effects,
+                film_grain,
+            )?;
         }
         Ok(())
     }
@@ -1402,6 +1379,8 @@ impl XLayerTable {
         offset: ByteOffset,
         initializing_new_layer: bool,
     ) -> Result<()> {
+        let err = |spec, msg: String| Err(malformed(offset, spec, msg));
+        let xid = xlayer.get();
         let will_have_multiple = if initializing_new_layer && !self.contains(xlayer) {
             self.first.is_some()
         } else {
@@ -1419,37 +1398,28 @@ impl XLayerTable {
                 )
             };
             if requires_msdo(sequence) || self.iter().any(|layer| requires_msdo(&layer.sequence)) {
-                return Err(malformed(
-                    offset,
+                return err(
                     "A.2",
                     "multi-extended-layer IOP 0/1 stream requires an active OBU_MSDO".to_owned(),
-                ));
+                );
             }
         }
         if let Some(active) = &self.global.active_msdo {
-            let Some(ceiling) = active.ceiling(xlayer.get()) else {
-                return Err(malformed(
-                    offset,
+            let Some(ceiling) = active.ceiling(xid) else {
+                return err(
                     "6.6",
-                    format!(
-                        "extended layer {} is not listed in active OBU_MSDO sub_xlayer_id",
-                        xlayer.get()
-                    ),
-                ));
+                    format!("extended layer {xid} is not listed in active OBU_MSDO sub_xlayer_id"),
+                );
             };
             let seq_tier = u8::from(sequence.general.seq_tier == Tier::High);
             if sequence.general.seq_profile_idc.get() > ceiling.max_profile
                 || sequence.general.seq_level_idx.get() > ceiling.max_level
                 || seq_tier > ceiling.max_tier
             {
-                return Err(malformed(
-                    offset,
+                return err(
                     "6.6",
-                    format!(
-                        "extended layer {} sequence PTL exceeds OBU_MSDO ceiling",
-                        xlayer.get()
-                    ),
-                ));
+                    format!("extended layer {xid} sequence PTL exceeds OBU_MSDO ceiling"),
+                );
             }
             if self.global.multistream_decoder_mode
                 && let Some(limits) = active
@@ -1457,26 +1427,22 @@ impl XLayerTable {
                     .frame_level_limits(sequence.general.seq_level_idx.get(), xlayer)
                 && let Some((count, slots)) = limits.excess_ref_frames(sequence, None)
             {
-                return Err(malformed(
-                    offset,
+                return err(
                     "A.4",
                     format!(
-                        "extended layer {} sequence exceeds MaxLevelRefFrames: {count} > {slots}",
-                        xlayer.get()
+                        "extended layer {xid} sequence exceeds MaxLevelRefFrames: {count} > {slots}"
                     ),
-                ));
+                );
             }
             if !sequence.general.monotonic_output_order_flag
                 && !active.msdo.multistream_doh_constraint_flag
             {
-                return Err(malformed(
-                    offset,
+                return err(
                     "6.6",
                     format!(
-                        "extended layer {} disables monotonic output order without multistream_doh_constraint_flag",
-                        xlayer.get()
+                        "extended layer {xid} disables monotonic output order without multistream_doh_constraint_flag"
                     ),
-                ));
+                );
             }
         }
         let binding = self
@@ -1487,26 +1453,20 @@ impl XLayerTable {
         if lcr_id != 0 {
             let global_id = local_parent.unwrap_or(lcr_id);
             let global = binding.and_then(|record| record.global.as_ref());
-            let has_global_record = global.is_some();
-            let in_global =
-                global.is_some_and(|(_, _, info)| info.xlayer_map & (1 << xlayer.get()) != 0);
+            let in_global = global.is_some_and(|(_, _, info)| info.xlayer_map & (1 << xid) != 0);
             let deferred_annex_a = !will_have_multiple
                 && !has_msdo
-                && !has_global_record
+                && global.is_none()
                 && local_parent.is_none()
                 && sequence.general.max_mlayer_id.get() > 0;
             let requires_in_band_global = local_parent.is_none() || will_have_multiple || has_msdo;
             if requires_in_band_global && global_id != 0 && !in_global && !deferred_annex_a {
-                return Err(malformed(
-                    offset,
+                return err(
                     "6.4.1",
                     format!(
-                        "extended layer {} references global LCR {} which is missing or omits bit {}",
-                        xlayer.get(),
-                        global_id,
-                        xlayer.get()
+                        "extended layer {xid} references global LCR {global_id} which is missing or omits bit {xid}"
                     ),
-                ));
+                );
             }
             if local_parent.is_none()
                 && in_global
@@ -1516,14 +1476,12 @@ impl XLayerTable {
                     && !info.doh_constraint_flag
                     && will_have_multiple
                 {
-                    return Err(malformed(
-                        offset,
+                    return err(
                         "6.6",
                         format!(
-                            "extended layer {} disables monotonic output order without lcr_doh_constraint_flag",
-                            xlayer.get()
+                            "extended layer {xid} disables monotonic output order without lcr_doh_constraint_flag"
                         ),
-                    ));
+                    );
                 }
                 if let Some(active) = &self.global.active_msdo
                     && self
@@ -1540,14 +1498,12 @@ impl XLayerTable {
             && local_parent.is_none()
             && will_have_multiple
         {
-            return Err(malformed(
-                offset,
+            return err(
                 "A.2",
                 format!(
-                    "extended layer {} with embedded layers requires an active local or global LCR",
-                    xlayer.get()
+                    "extended layer {xid} with embedded layers requires an active local or global LCR"
                 ),
-            ));
+            );
         }
         Ok(())
     }

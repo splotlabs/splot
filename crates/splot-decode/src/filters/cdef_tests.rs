@@ -222,6 +222,7 @@ fn run_case<T: ReconSample + PartialEq + core::fmt::Debug>(
         sub_x: sx,
         sub_y: sy,
         coeff_shift: cs,
+        fill_flat: [false; 3],
         units: &units,
     };
     let (mut y_out, mut u_out, mut v_out) = (y_src.clone(), u_src.clone(), v_src.clone());

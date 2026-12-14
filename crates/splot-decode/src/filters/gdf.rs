@@ -561,7 +561,7 @@ fn source_bounds(
         block.frame_width.checked_sub(1).ok_or_else(err)?,
         frame_height.checked_sub(1).ok_or_else(err)?,
     );
-    let (tsx, tex, tsy, tey) = match core.tile_info.as_ref() {
+    let (tx0, tx1, ty0, ty1) = match core.tile_info.as_ref() {
         Some(t) => {
             let (sx, ex) = tile_axis_bounds(&t.mi_col_starts, block.x, block.frame_width)?;
             let (sy, ey) = tile_axis_bounds(&t.mi_row_starts, block.y, frame_height)?;
@@ -569,14 +569,14 @@ fn source_bounds(
         }
         None => (0, fex, 0, fey),
     };
-    let base = gdf_stripe_base_for_tile(block.y, tsy).ok_or_else(err)?;
+    let base = gdf_stripe_base_for_tile(block.y, ty0).ok_or_else(err)?;
     let (ss, se) = (
         base.saturating_sub(GDF_TEST_STRIPE_OFF),
         base.checked_add(GDF_TEST_STRIPE_SIZE - GDF_TEST_STRIPE_OFF - 1)
             .ok_or_else(err)?,
     );
     let (luma_start_x, luma_end_x, luma_start_y, luma_end_y) = if disable_loopfilters_across_tiles {
-        (tsx, tex, tsy, tey)
+        (tx0, tx1, ty0, ty1)
     } else {
         (0, fex, 0, fey)
     };

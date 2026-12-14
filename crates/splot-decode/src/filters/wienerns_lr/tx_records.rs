@@ -123,8 +123,6 @@ impl UnitWindow {
         self.row_start == 0 && self.col_start == 0
     }
 
-    /// The units of this frame window that a tile of `mi_rows` x `mi_cols`
-    /// covers, with `unit_mi` MI rows and columns per unit.
     fn tile(self, mi_rows: &Range<usize>, mi_cols: &Range<usize>, unit_mi: usize) -> Self {
         let row_start = mi_rows.start / unit_mi;
         let col_start = mi_cols.start / unit_mi;
@@ -168,13 +166,11 @@ impl UnitWindow {
         })
     }
 
-    /// The indices in this frame window's values of row `row` of `tile`.
     fn tile_row(self, tile: Self, row: usize) -> Option<Range<usize>> {
         let start = self.index(tile.row_start.checked_add(row)?, tile.col_start)?;
         Some(start..start.checked_add(tile.cols)?)
     }
 
-    /// Reserves and fills `values` for this window, preserving its existing capacity.
     pub(super) fn alloc_values(
         self,
         mut values: Vec<u8>,
@@ -189,7 +185,6 @@ impl UnitWindow {
         Ok(values)
     }
 
-    /// Copies the values of `tile` into this frame window's `frame` values.
     fn merge<T: Copy>(self, tile: Self, values: &[T], frame: &mut [T]) -> Option<()> {
         for row in 0..tile.rows {
             let source = values
@@ -273,7 +268,6 @@ impl DeltaQState {
         })
     }
 
-    /// § 5.20.5.2 `bru_mode_info()`: `CurrentQIndex = base_q_idx`.
     pub(crate) const fn enter_bru_block(&mut self) {
         self.current_q_index = self.base_q_index;
     }
@@ -338,8 +332,6 @@ impl DeltaQState {
 }
 
 impl CdefState {
-    /// Lays out one tile's state, on the grid a spent tile state left when
-    /// `spare` carries one.
     pub(crate) fn try_for_tile(
         &self,
         mi_rows: Range<usize>,
@@ -382,8 +374,6 @@ impl CdefState {
         Self::with_window(window, values, frame_sb_size4(sequence, frame_is_intra)?)
     }
 
-    /// Reads the block's CDEF unit index unless the unit already has one, which
-    /// only an earlier read of the same frame's parameters can have set.
     #[expect(
         clippy::too_many_arguments,
         clippy::inline_always,
@@ -664,7 +654,6 @@ pub(crate) fn read_tx_partition_symbols(
     })
 }
 
-/// The decode error of a CDF symbol read that `spec_section` specifies.
 pub(super) fn symbol_read_error(
     error: &BlockSymbolTraceReadError,
     tile_offset: ByteOffset,

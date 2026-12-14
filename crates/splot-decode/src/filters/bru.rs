@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The § 5.20.2.1 `BruModes` of a `use_bru == 1` frame, written by the tile
-//! parse and read by the § 7.17 / § 7.19 / § 7.20 superblock gates.
-
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::TryReserveError;
 
@@ -82,8 +79,6 @@ impl BruModeMap {
         }
     }
 
-    /// Returns the published `bru_mode` of the superblock holding
-    /// `(mi_row, mi_col)`, or `None` if out of bounds or not yet published.
     pub(crate) fn mode(&self, mi_row: usize, mi_col: usize) -> Option<u8> {
         let mode = self
             .modes
@@ -92,10 +87,6 @@ impl BruModeMap {
         (mode != BRU_UNSET).then_some(mode)
     }
 
-    /// Evaluates the AV2 § 7.20.1 loop-restoration BRU activity gate at global
-    /// 4x4 coordinates `(mi_row, mi_col)` within a tile ending at
-    /// `tile_mi_row_end`, returning `None` if the governing superblock mode was
-    /// not published.
     pub(crate) fn lr_stripe_active(
         &self,
         mi_row: usize,
@@ -108,8 +99,6 @@ impl BruModeMap {
         self.mode(stripe_row, mi_col).map(|mode| mode == BRU_ACTIVE)
     }
 
-    /// Whether the superblock holding luma `(mi_row, mi_col)` is `BRU_ACTIVE`
-    /// or not yet explicitly marked non-active.
     pub(crate) fn active(&self, mi_row: usize, mi_col: usize) -> bool {
         self.modes
             .get(self.index(mi_row, mi_col))
@@ -184,7 +173,6 @@ impl BruModeMap {
         }
     }
 
-    /// Checks exact region boundaries when inactive cells separate active areas.
     #[cold]
     fn inactive_in_merged_regions(
         &self,
@@ -258,7 +246,6 @@ impl BruModeMap {
         Ok(None)
     }
 
-    /// Luma samples per superblock side.
     pub(crate) const fn sb_samples(&self) -> usize {
         4 << self.sb_shift
     }

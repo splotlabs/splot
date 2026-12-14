@@ -105,6 +105,7 @@ pub struct GdfTileScratch {
 /// rows inside `run.y..run.y + run.height` are read from it; otherwise they are read directly
 /// from `output` one 256-column tile ahead of in-place writes. `external_row` supplies deblocked
 /// (`CurrFrame`) rows and any `CdefFrame` rows outside `run.y..run.y + run.height`.
+#[inline]
 pub fn gdf_filter_run_with<'a, T: ReconSample>(
     backend: SimdBackend,
     bounds: &LoopRestorationPlaneBounds,
@@ -549,6 +550,11 @@ struct GdfSymParams {
 }
 
 impl GdfSymParams {
+    #[cfg(test)]
+    fn keeps_flat(&self) -> bool {
+        self.zero_range >= 0
+    }
+
     #[inline]
     fn unchanged<S: Simd>(&self, range: u16, classes: i32x8<S>) -> bool {
         i32::from(range) <= self.zero_range
@@ -631,6 +637,12 @@ const LANE_ZERO_WEIGHTS: u64 = {
 };
 
 trait RowPairs<S: Simd>: Copy {
+    #[cfg(test)]
+    fn registration(
+        self,
+        isa: splot_core::simd::SelectedBackend,
+    ) -> (String, crate::kernel_timing::KernelSource<'static>);
+
     fn rows<W: WindowRows, R: RowSink>(
         self,
         simd: S,
@@ -645,6 +657,17 @@ trait RowPairs<S: Simd>: Copy {
 struct Rough;
 
 impl<S: Simd> RowPairs<S> for Rough {
+    #[cfg(test)]
+    fn registration(
+        self,
+        isa: splot_core::simd::SelectedBackend,
+    ) -> (String, crate::kernel_timing::KernelSource<'static>) {
+        (
+            format!("gdf.fearless.{isa}"),
+            crate::kernel_timing::KernelSource::generic(isa.as_str()),
+        )
+    }
+
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn rows<W: WindowRows, R: RowSink>(
@@ -1101,6 +1124,7 @@ fn sym_rows_narrow<O: GdfSample>(
     Some(())
 }
 
+#[inline]
 fn copy_shifted<T: GdfSample>(backend: SimdBackend, src: &[T], dst: &mut [u16], shift: u32) {
     splot_core::with_simd!(backend, simd => copy_shifted_with(simd, src, dst, shift));
 }
@@ -1407,6 +1431,45 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
     }
     Some(())
 }
+
+#[cfg(test)]
+type BoundRows<'a> = dyn Fn(&[&[u16; 28]; WINDOW_ROWS], [&mut [u16; 16]; 2], &[i32; 8], &GdfRunConfig, &GdfSymParams)
+    + 'a;
+
+#[cfg(test)]
+fn with_bound_rows(
+    backend: SimdBackend,
+    target: bool,
+    measure: impl FnOnce(&str, crate::kernel_timing::KernelSource<'_>, &BoundRows<'_>),
+) {
+    fn bind<S: Simd, P: RowPairs<S>>(
+        simd: S,
+        pairs: P,
+        isa: splot_core::simd::SelectedBackend,
+        measure: impl FnOnce(&str, crate::kernel_timing::KernelSource<'_>, &BoundRows<'_>),
+    ) {
+        let (name, source) = pairs.registration(isa);
+        measure(&name, source, &|window, output, classes, block, params| {
+            pairs.rows(
+                simd,
+                window,
+                output,
+                i32x8::from_slice(simd, classes),
+                (block, params),
+            );
+        });
+    }
+    with_row_pairs!(backend, target, |simd, pairs| bind(
+        simd,
+        pairs,
+        backend.kind(),
+        measure
+    ));
+}
+
+#[cfg(test)]
+#[path = "gdf_filter/wide_tests.rs"]
+mod wide_tests;
 
 #[cfg(test)]
 mod tests {

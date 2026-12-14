@@ -8,7 +8,6 @@ use splot_recon::PlaneId;
 use crate::filters::deblock::DeblockBlock;
 
 const MI_SIZE: usize = 4;
-/// The MI side of a CDEF 8x8 block.
 const CDEF_BLOCK_MI: usize = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,7 +15,6 @@ pub(crate) struct LosslessBlockGrid {
     mi_rows: usize,
     mi_cols: usize,
     luma: Vec<bool>,
-    /// Shared by U and V, whose records are one list.
     chroma: Vec<bool>,
 }
 
@@ -36,8 +34,6 @@ impl LosslessBlockGrid {
         )
     }
 
-    /// Allocates an empty grid sized to `(mi_rows, mi_cols)`, reusing the
-    /// storage of `[luma, chroma]`.
     pub(crate) fn new_reusing(
         (mi_rows, mi_cols): (usize, usize),
         [mut luma, mut chroma]: [Vec<bool>; 2],
@@ -59,8 +55,6 @@ impl LosslessBlockGrid {
         })
     }
 
-    /// The grid of `luma_blocks` and `chroma_blocks`, laid out in the
-    /// storage of `[luma, chroma]`.
     pub(crate) fn from_deblock_blocks_reusing(
         (mi_rows, mi_cols): (usize, usize),
         luma_blocks: &[DeblockBlock],
@@ -73,12 +67,10 @@ impl LosslessBlockGrid {
         Ok(grid)
     }
 
-    /// Marks cells covered by lossless luma `blocks`.
     pub(crate) fn paint_luma(&mut self, blocks: &[DeblockBlock]) {
         paint_lossless_cells(&mut self.luma, self.mi_rows, self.mi_cols, blocks);
     }
 
-    /// Marks cells covered by lossless chroma `blocks`.
     pub(crate) fn paint_chroma(&mut self, blocks: &[DeblockBlock]) {
         paint_lossless_cells(&mut self.chroma, self.mi_rows, self.mi_cols, blocks);
     }

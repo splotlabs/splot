@@ -291,6 +291,15 @@ pub(crate) enum PipelineFrameSlot {
     Ten(RefFrameSlot<u16>),
 }
 
+macro_rules! dispatch_slot {
+    ($self:expr, |$slot:ident| $body:expr) => {
+        match $self {
+            Self::Eight($slot) => $body,
+            Self::Ten($slot) => $body,
+        }
+    };
+}
+
 impl PipelineFrameSlot {
     #[cfg(test)]
     pub(crate) fn completed(frame: PipelineDecodedFrame) -> Self {
@@ -300,114 +309,71 @@ impl PipelineFrameSlot {
         }
     }
     pub(super) fn can_reuse(&self) -> bool {
-        match self {
-            Self::Eight(slot) => slot.can_reuse(),
-            Self::Ten(slot) => slot.can_reuse(),
-        }
+        dispatch_slot!(self, |s| s.can_reuse())
     }
-
     pub(crate) fn info(&self) -> DecodedFrameInfo {
-        match self {
-            Self::Eight(slot) => slot.info(),
-            Self::Ten(slot) => slot.info(),
-        }
+        dispatch_slot!(self, |s| s.info())
     }
-
     pub(crate) fn eight(&self) -> Option<RefFrameSlot<u8>> {
         match self {
             Self::Eight(slot) => Some(slot.share()),
             Self::Ten(_) => None,
         }
     }
-
     pub(crate) fn ten(&self) -> Option<RefFrameSlot<u16>> {
         match self {
             Self::Ten(slot) => Some(slot.share()),
             Self::Eight(_) => None,
         }
     }
-
     #[cfg(test)]
     pub(crate) fn is_settled(&self) -> bool {
-        match self {
-            Self::Eight(slot) => slot.is_settled(),
-            Self::Ten(slot) => slot.is_settled(),
-        }
+        dispatch_slot!(self, |s| s.is_settled())
     }
-
     pub(crate) fn is_terminal(&self) -> bool {
-        match self {
-            Self::Eight(slot) => slot.is_terminal(),
-            Self::Ten(slot) => slot.is_terminal(),
-        }
+        dispatch_slot!(self, |s| s.is_terminal())
     }
-
     pub(super) fn alias(&self) -> Self {
         match self {
             Self::Eight(slot) => Self::Eight(slot.alias()),
             Self::Ten(slot) => Self::Ten(slot.alias()),
         }
     }
-
     pub(crate) const fn is_alias(&self) -> bool {
-        match self {
-            Self::Eight(slot) => slot.aliased,
-            Self::Ten(slot) => slot.aliased,
-        }
+        dispatch_slot!(self, |s| s.aliased)
     }
-
     pub(crate) fn shares_samples(&self, other: &Self) -> bool {
+        fn same<T: ReconSample>(l: &RefFrameSlot<T>, r: &RefFrameSlot<T>) -> bool {
+            Arc::ptr_eq(&l.cell, &r.cell)
+                || l.try_frozen()
+                    .zip(r.try_frozen())
+                    .is_some_and(|(l, r)| std::ptr::eq(l, r))
+        }
         match (self, other) {
-            (Self::Eight(left), Self::Eight(right)) => {
-                Arc::ptr_eq(&left.cell, &right.cell)
-                    || left
-                        .try_frozen()
-                        .zip(right.try_frozen())
-                        .is_some_and(|(left, right)| std::ptr::eq(left, right))
-            }
-            (Self::Ten(left), Self::Ten(right)) => {
-                Arc::ptr_eq(&left.cell, &right.cell)
-                    || left
-                        .try_frozen()
-                        .zip(right.try_frozen())
-                        .is_some_and(|(left, right)| std::ptr::eq(left, right))
-            }
+            (Self::Eight(l), Self::Eight(r)) => same(l, r),
+            (Self::Ten(l), Self::Ten(r)) => same(l, r),
             _ => false,
         }
     }
-
     pub(crate) fn handle_count(&self) -> usize {
-        match self {
-            Self::Eight(slot) => slot.handle_count(),
-            Self::Ten(slot) => slot.handle_count(),
-        }
+        dispatch_slot!(self, |s| s.handle_count())
     }
-
     pub(crate) fn is_sole_handle(&self) -> bool {
-        match self {
-            Self::Eight(slot) => slot.is_sole_handle(),
-            Self::Ten(slot) => slot.is_sole_handle(),
-        }
+        dispatch_slot!(self, |s| s.is_sole_handle())
     }
-
     pub(crate) fn ready(&self) -> Result<PipelineDecodedFrame> {
         Ok(match self {
             Self::Eight(slot) => PipelineDecodedFrame::Eight(slot.ready()?),
             Self::Ten(slot) => PipelineDecodedFrame::Ten(slot.ready()?),
         })
     }
-
     #[cfg(feature = "block-evidence")]
     pub(crate) fn wait_ready(&self) -> Result<PipelineDecodedFrame> {
         self.wait_settled()?;
         self.ready()
     }
-
     pub(crate) fn wait_settled(&self) -> Result<()> {
-        match self {
-            Self::Eight(slot) => slot.wait_settled(),
-            Self::Ten(slot) => slot.wait_settled(),
-        }
+        dispatch_slot!(self, |s| s.wait_settled())
     }
 }
 

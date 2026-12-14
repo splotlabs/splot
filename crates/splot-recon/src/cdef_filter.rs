@@ -75,6 +75,7 @@ pub(crate) fn cdef_direction_with_stride<const STRIDE: usize, const AREA: usize>
 }
 
 /// AV2 § 7.18.2 CDEF direction search over the interior padded block layout using the caller's startup-selected SIMD backend `backend`.
+#[inline]
 pub fn cdef_direction_padded_with(
     backend: SimdBackend,
     pad: &[u16; CDEF_PADDED_AREA],
@@ -1090,6 +1091,7 @@ fn cdef_filter_block_rows<
 
 /// SIMD CDEF filtering for an interior block written to an already-validated output view.
 #[doc(hidden)]
+#[inline]
 pub fn cdef_filter_block_interior_to_valid_stride_with<T: ReconSample>(
     backend: SimdBackend,
     pad: &[u16; CDEF_PADDED_AREA],
@@ -1108,6 +1110,7 @@ pub fn cdef_filter_block_interior_to_valid_stride_with<T: ReconSample>(
 
 /// SIMD CDEF filtering for a padded boundary block using `backend`.
 #[doc(hidden)]
+#[inline]
 pub fn cdef_filter_block_boundary_to_valid_stride_with<T: ReconSample>(
     backend: SimdBackend,
     pad: &[u16; CDEF_PADDED_AREA],
@@ -1307,6 +1310,7 @@ pub fn cdef_row_holds_value_with<S: ReconSample>(
 
 /// Returns whether each of the `PLANES` interleaved planes in a `ROWS`x`WIDTH` window of `pad`
 /// (stride `STRIDE`) is completely flat.
+#[inline]
 pub fn cdef_window_flat_with<
     const STRIDE: usize,
     const ROWS: usize,
@@ -1381,6 +1385,7 @@ pub fn cdef_gather_chroma_pair_with<T: ReconSample>(
 
 /// Widens an interior `(w + 4) x (h + 4)` CDEF tap window from `samples` into `pad`.
 #[expect(clippy::too_many_arguments)]
+#[inline]
 pub fn cdef_gather_interior_rows<T: ReconSample>(
     backend: SimdBackend,
     samples: &[T],
@@ -1941,7 +1946,6 @@ mod tests {
             }
         }
 
-        // Rebased / clamped / linear / saturated diff windows
         let (mut samples, mut single) =
             ([0u16; 12 * CDEF_SEGMENT_STRIDE], [0u16; CDEF_PADDED_AREA]);
         for (base, range) in [(0u16, 256u32), (767, 256), (300, 41), (500, 4), (400, 128)] {

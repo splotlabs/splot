@@ -29,9 +29,6 @@ const MI_SIZE: usize = 4;
 
 const SB_SIZE: usize = 64;
 
-/// Mode-info positions and transform sizes are stored narrow: a frame holds
-/// one record per transform block, so the record size is the frame's
-/// deblock-record footprint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DeblockPredictionUnit {
     pub(crate) base_r: u16,
@@ -119,38 +116,16 @@ impl DeblockQuantDeltas {
     }
 }
 
-/// One frame's deblock, prepared once and applied over ascending mode-info row
-/// sections.
-///
-/// § 7.14 filters every vertical edge of a plane before any horizontal one, and
-/// walks each pass in ascending row order. Splitting that walk by rows keeps
-/// both properties: a section runs pass 0 then pass 1 over its own rows only,
-/// and a vertical edge is confined to the four rows of its own mode-info unit,
-/// so no section reaches a row a later one still owes. A horizontal edge does
-/// reach [`DEBLOCK_PASS_1_REACH`] plane rows back, which is what
-/// [`FrameDeblock::final_luma_rows`] subtracts from the section frontier before
-/// a row counts as final.
 pub(crate) struct FrameDeblock {
     records: OwnedDeblockRecords,
     grid: MiGridStorage,
     chroma: Option<MiGridStorage>,
-    /// The cell facts of luma, then of both chroma planes.
     facts: [PlaneFacts; 2],
-    /// Optional lossless block grid populated as records stream in when
-    /// `has_lossless_segment` is true.
     lossless: Option<crate::filters::lossless::LosslessBlockGrid>,
-    /// Whether records stream in via `append_records` rather than arriving
-    /// whole in `prepare_owned`.
     streamed: bool,
-    /// Whether any block with `sub_pu_size.is_some()` has been observed while
-    /// `filter.allow_df_sub_pu` is true.
     has_sub_pu: bool,
-    /// Whether `PlaneFacts` have been sized and cleared for this frame.
     facts_initialized: bool,
-    /// Whether the lazy `MiGridStorage` grids have been sized and cleared.
     mi_grids_initialized: bool,
-    /// How many luma, then chroma, records have been laid out into the active
-    /// grid (`facts` or `MiGridStorage`).
     laid_out: [usize; 2],
     mi_rows: usize,
     filter: DeblockingFilterParams,
@@ -159,8 +134,6 @@ pub(crate) struct FrameDeblock {
     quant_deltas: DeblockQuantDeltas,
     next_pass_0_mi_row: usize,
     next_pass_1_mi_row: usize,
-    /// The edge decisions of each pass of the plane being filtered, which a
-    /// V plane with U's strengths reuses.
     edges: [PassEdges; 2],
 }
 
@@ -169,17 +142,12 @@ pub(crate) struct OwnedDeblockRecords {
     pub(crate) grids: DeblockGridStorage,
     pub(crate) blocks: Vec<DeblockBlock>,
     pub(crate) chroma: ChromaDeblockRecords,
-    /// Whether any luma / chroma block carries `sub_pu_size.is_some()`.
     pub(crate) has_sub_pu: [bool; 2],
-    /// The frame's `BruModes`, whose non-active superblocks § 7.17.2 skips.
     pub(crate) bru_modes: Option<std::sync::Arc<crate::filters::bru::BruModeMap>>,
-    /// Decode-wide grid pool so idle frames outside `FRONTIER` do not pin deblock grids.
     pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
 }
 
 impl OwnedDeblockRecords {
-    /// Takes a frame's deblock storage; `clear_records` empties the record
-    /// lists for streamed split-frame decoding.
     pub(crate) fn take_from(
         records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
         clear_records: bool,
@@ -208,8 +176,6 @@ impl OwnedDeblockRecords {
     }
 }
 
-/// The interior tile starts one pass filters across, or `None` when the frame
-/// has no interior tile boundary in that direction.
 fn pass_tile_starts(tile_info: Option<&TileInfo>, pass: usize) -> Option<&[u32]> {
     tile_info.and_then(|tile_info| {
         let starts = if pass == 0 {
@@ -223,23 +189,10 @@ fn pass_tile_starts(tile_info: Option<&TileInfo>, pass: usize) -> Option<&[u32]>
     })
 }
 
-/// How many plane rows a § 7.14 edge filter reaches on either side of its edge,
-/// which is the widest filter's half width and the gathered line's half length.
 pub(crate) const DEBLOCK_PASS_1_REACH: usize = 8;
-
-/// How many mode-info rows the vertical pass keeps ahead of the horizontal one.
-///
-/// A horizontal edge reads [`DEBLOCK_PASS_1_REACH`] plane rows past itself, so
-/// the vertical pass must already have filtered them; on a vertically
-/// subsampled plane those rows span four mode-info rows. Keeping exactly that
-/// lead is what makes the sectioned walk read the same samples the whole-frame
-/// walk does, since a vertical edge stays inside its own mode-info unit and so
-/// never reaches back into a row the horizontal pass has already rewritten.
 const PASS_0_LEAD_MI_ROWS: usize = 4;
 
 impl FrameDeblock {
-    /// Takes ownership of detached deblock records; the first advance lays
-    /// the frame's mode-info grids out from them.
     #[expect(
         clippy::too_many_arguments,
         reason = "takes the frame's deblock parameters directly from pipeline setup"
@@ -302,9 +255,6 @@ impl FrameDeblock {
         Ok(())
     }
 
-    /// Initializes `PlaneFacts` upfront for streamed split-frame decoding so
-    /// incoming blocks paint straight into `PlaneFacts` without buffering a
-    /// whole-frame `Vec<DeblockBlock>`.
     pub(crate) fn arm_streamed_facts(&mut self) -> Result<(), DeblockError> {
         if !self.streamed || self.has_sub_pu || self.facts_initialized {
             return Ok(());
@@ -345,8 +295,6 @@ impl FrameDeblock {
         self.filter.apply_deblocking_filter[0] || self.filter.apply_deblocking_filter[1]
     }
 
-    /// Deblocks the frame rows past its final prefix in place, then publishes
-    /// the newly final prefix for stripe windows.
     pub(crate) fn advance_source<T: ReconSample>(
         &mut self,
         backend: splot_core::simd::SimdBackend,
@@ -497,7 +445,6 @@ impl FrameDeblock {
         Ok(())
     }
 
-    /// The mode-info grid one plane's edges read; U and V read the same.
     fn plane_grid(&self, plane: usize) -> MiGrid<'_> {
         MiGrid {
             facts: (!self.has_sub_pu).then(|| &self.facts[plane.min(1)]),
@@ -510,13 +457,6 @@ impl FrameDeblock {
         }
     }
 
-    /// The luma rows whose deblocked samples are final now, given how far
-    /// [`Self::advance_source`] has got.
-    ///
-    /// Every remaining horizontal edge sits at or below the frontier and
-    /// reaches at most [`DEBLOCK_PASS_1_REACH`] plane rows back, which is twice
-    /// as many luma rows on a vertically subsampled chroma plane. A frontier at
-    /// the frame bottom leaves nothing owed, so the whole frame is final.
     pub(crate) const fn final_luma_rows(&self, subsampling_y: usize) -> usize {
         let frontier = self.next_pass_1_mi_row * MI_SIZE;
         if self.next_pass_1_mi_row >= self.mi_rows {
@@ -525,12 +465,6 @@ impl FrameDeblock {
         frontier.saturating_sub(DEBLOCK_PASS_1_REACH << subsampling_y)
     }
 
-    /// The luma rows one [`Self::advance_source`] to `mi_row_end` can touch.
-    ///
-    /// The vertical pass runs [`PASS_0_LEAD_MI_ROWS`] mode-info rows ahead of
-    /// the horizontal one and every edge it filters stays inside its own
-    /// mode-info row, so that lead is the whole advance's reach. A caller that
-    /// filters a copy of the reconstructed rows must have sealed this many.
     pub(crate) fn data_reach_luma_rows(&self, mi_row_end: usize) -> usize {
         mi_row_end
             .saturating_add(PASS_0_LEAD_MI_ROWS)
@@ -538,22 +472,18 @@ impl FrameDeblock {
             .saturating_mul(MI_SIZE)
     }
 
-    /// The frame's luma row count, which is the frontier a completed deblock
-    /// reaches.
     pub(crate) const fn luma_rows(&self) -> usize {
         self.mi_rows * MI_SIZE
     }
 
-    /// Streams newly published records directly into the lossless grid and
-    /// active `PlaneFacts`, dropping records immediately when `allow_df_sub_pu`
-    /// is disabled (and retaining them only while lazy `MiGridStorage` fallback
-    /// may still be needed).
     pub(crate) fn append_records(
         &mut self,
         records: &mut crate::filters::wienerns_lr::FrameFilterRecords,
     ) {
-        let blocks = &mut records.deblock_blocks;
-        let chroma = &mut records.chroma_deblock_blocks;
+        let (blocks, chroma) = (
+            &mut records.deblock_blocks,
+            &mut records.chroma_deblock_blocks,
+        );
         let [luma_sub_pu, chroma_sub_pu] = core::mem::take(&mut records.has_deblock_sub_pu);
         if let Some(lossless) = self.lossless.as_mut() {
             lossless.paint_luma(blocks);
@@ -592,16 +522,19 @@ impl FrameDeblock {
         }
     }
 
-    /// Lays out any un-painted records into the active flat `PlaneFacts` or
-    /// lazy `MiGridStorage` grids.
     fn lay_out(&mut self) -> Result<(), DeblockError> {
         let extent = (self.mi_rows, self.grid.cell_cols);
         let luma_active = self.luma_active();
         let target = [self.records.blocks.len(), self.records.chroma.len()];
+        let ready = if !self.has_sub_pu {
+            self.facts_initialized
+        } else {
+            self.mi_grids_initialized
+        };
+        if ready && self.laid_out == target {
+            return Ok(());
+        }
         if !self.has_sub_pu {
-            if self.facts_initialized && self.laid_out == target {
-                return Ok(());
-            }
             if !self.facts_initialized {
                 self.init_facts()?;
                 self.laid_out = [0; 2];
@@ -614,35 +547,30 @@ impl FrameDeblock {
             {
                 self.facts[1].paint_records(fresh, extent, (grid.sub_x, grid.sub_y));
             }
-            self.laid_out = target;
-            return Ok(());
-        }
-        if self.mi_grids_initialized && self.laid_out == target {
-            return Ok(());
-        }
-        if !self.mi_grids_initialized {
-            if luma_active {
-                self.grid.reset(self.mi_rows)?;
+        } else {
+            if !self.mi_grids_initialized {
+                if luma_active {
+                    self.grid.reset(self.mi_rows)?;
+                }
+                if let Some(grid) = self.chroma.as_mut() {
+                    grid.reset(self.mi_rows)?;
+                }
+                self.mi_grids_initialized = true;
+                self.laid_out = [0; 2];
             }
-            if let Some(grid) = self.chroma.as_mut() {
-                grid.reset(self.mi_rows)?;
+            if luma_active && let Some(fresh) = self.records.blocks.get(self.laid_out[0]..) {
+                self.grid.fill(extent, fresh, self.laid_out[0])?;
             }
-            self.mi_grids_initialized = true;
-            self.laid_out = [0; 2];
-        }
-        if luma_active && let Some(fresh) = self.records.blocks.get(self.laid_out[0]..) {
-            self.grid.fill(extent, fresh, self.laid_out[0])?;
-        }
-        if let Some(grid) = self.chroma.as_mut()
-            && let Some(fresh) = self.records.chroma.get(self.laid_out[1]..)
-        {
-            grid.fill(extent, fresh, self.laid_out[1])?;
+            if let Some(grid) = self.chroma.as_mut()
+                && let Some(fresh) = self.records.chroma.get(self.laid_out[1]..)
+            {
+                grid.fill(extent, fresh, self.laid_out[1])?;
+            }
         }
         self.laid_out = target;
         Ok(())
     }
 
-    /// Hands the grid vectors back for the next frame to lay out over.
     pub(crate) fn release_grids(&mut self, storage: &mut DeblockGridStorage) {
         storage.cells = core::mem::take(&mut self.grid.cells);
         if let Some(grid) = self.chroma.as_mut() {
@@ -668,7 +596,6 @@ impl FrameDeblock {
         records
     }
 
-    /// The interior tile boundaries, when the frame has more than one tile.
     fn tile_info(&self) -> Option<&TileInfo> {
         self.tile_info
             .as_ref()
@@ -1012,7 +939,6 @@ impl PlanePass {
     }
 }
 
-/// Whether mode-info `coordinate` is one of the interior tile `starts`.
 fn starts_tile(starts: Option<&[u32]>, coordinate: usize) -> bool {
     starts.is_some_and(|starts| {
         u32::try_from(coordinate).is_ok_and(|coordinate| starts.contains(&coordinate))
@@ -1071,8 +997,6 @@ fn sub_pu_base(
     )
 }
 
-/// `value / step * step`, without the divide for the power-of-two sub-PU
-/// sizes.
 #[inline]
 const fn round_down(value: usize, step: usize) -> usize {
     if step.is_power_of_two() {
@@ -1094,8 +1018,6 @@ fn sub_pu_filter_dimension(tx_size: usize, sub_pu_size: usize, is_tx_edge: bool)
     }
 }
 
-/// What the records on both sides of an edge decide, before the clamps that
-/// depend on where along its row or column the edge sits.
 #[derive(Clone, Copy)]
 struct EdgeDecision {
     filter_size: usize,
@@ -1105,8 +1027,6 @@ struct EdgeDecision {
     curr_lossless: bool,
 }
 
-/// [`deblock_filter_max_width`] by chroma plane, super-block edge and filter
-/// size up to 64, which every larger size maps as.
 const MAX_WIDTHS: [[[(u8, u8); 65]; 2]; 2] = {
     let mut table = [[[(0, 0); 65]; 2]; 2];
     let mut entry = 0;
@@ -1119,8 +1039,6 @@ const MAX_WIDTHS: [[[(u8, u8); 65]; 2]; 2] = {
     table
 };
 
-/// Derives § 7.17.2 `applyFilter`, `filterSize`, `qThr` and `side` from the
-/// two records of one edge.
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
 fn edge_decision<const PASS: usize>(
@@ -1213,8 +1131,6 @@ fn edge_decision<const PASS: usize>(
     })
 }
 
-/// The § 7.17.2 `qThr` and `side` of an edge from its two records' own,
-/// scaled down on an edge that is a sub-PU edge only.
 fn edge_strengths(
     (curr_q, curr_side): (i32, i32),
     (prev_q, prev_side): (i32, i32),
@@ -1235,10 +1151,6 @@ fn edge_strengths(
     }
 }
 
-/// [`edge_decision`] for an edge whose two sides are the same record. Their
-/// transform and prediction bases match, so the edge filters only where the
-/// sub-PU base changes along the pass: on a multiple of the sub-PU size past
-/// the prediction base, which is never the block edge.
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
 fn same_record_decision<const PASS: usize>(
@@ -1277,9 +1189,6 @@ fn same_record_decision<const PASS: usize>(
     })
 }
 
-/// The plane sub-PU size of `record` along the pass when plane position `at`
-/// lies on one of its sub-PU boundaries past the prediction base, the only
-/// place an edge inside one record filters.
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
 fn on_sub_pu_edge<const PASS: usize>(

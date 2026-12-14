@@ -40,13 +40,15 @@ def selection(root, name, suites, suite_filter=None):
     return chosen
 
 
-# These crate-local libtests own cases that moved from reconstruction_filters.
+# These crate-local libtests own cases that moved from reconstruction_filters or splot_decode.
 _RECON_FILTER_TESTS = frozenset({
     "cdef_filter::segment::tests::kernel_timing_cdef_pair",
     "cdef_filter::segment::tests::kernel_timing_cdef_segment",
     "cdef_filter::tests::kernel_timing_cdef_block",
     "cdef_filter::tests::kernel_timing_cdef_direction",
     "deblock_filter::edges::tests::kernel_timing_deblock_edges",
+    "gdf_filter::wide_tests::kernel_timing_gdf",
+    "gdf_filter::wide_tests::kernel_timing_gdf_tile",
     "intra::public_prediction::kernel_timing_public_intra",
     "pc_wiener::tests::kernel_timing_pc_wiener",
     "wienerns_chroma_filter::tests::kernel_timing_wiener_chroma",
@@ -57,6 +59,8 @@ _RECON_FILTER_TESTS = frozenset({
 
 def moved_suite(suite, selector):
     if suite == "recon_filter_kernels" and selector.startswith("recon/"):
+        return "splot_recon"
+    if suite == "splot_decode" and selector.startswith("gdf/"):
         return "splot_recon"
     return None
 

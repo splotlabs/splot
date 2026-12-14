@@ -241,33 +241,24 @@ fn reclaim_unowned_frames(
     emission: &EmissionQueue<'_>,
     ring: &inflight::InflightRing,
 ) -> Result<()> {
+    let held = |xlayers: &XLayerTable, idx, slot: &inflight::PipelineFrameSlot| {
+        xlayers.retains(idx) || emission.holds(idx) || ring.holds(idx) || !slot.is_terminal()
+    };
     for entry in &mut frames.entries {
-        let frame_index = entry.index;
-        let Some(frame) = entry.frame.as_ref() else {
-            continue;
-        };
-        if !frame.frame.is_alias()
-            || xlayers.retains(frame_index)
-            || emission.holds(frame_index)
-            || ring.holds(frame_index)
-            || !frame.frame.is_terminal()
+        if let Some(frame) = entry.frame.as_ref()
+            && frame.frame.is_alias()
+            && !held(xlayers, entry.index, &frame.frame)
         {
-            continue;
+            entry.frame = None;
+            xlayers.forget(entry.index);
         }
-        entry.frame = None;
-        xlayers.forget(frame_index);
     }
     for slot_index in 0..frames.entries.len() {
         let frame_index = frames.entries[slot_index].index;
         let Some(frame) = frames.entries[slot_index].frame.as_ref() else {
             continue;
         };
-        if xlayers.retains(frame_index)
-            || emission.holds(frame_index)
-            || ring.holds(frame_index)
-            || !frame.frame.is_terminal()
-            || !frame.frame.is_sole_handle()
-        {
+        if held(xlayers, frame_index, &frame.frame) || !frame.frame.is_sole_handle() {
             continue;
         }
         let shares = frames
@@ -398,7 +389,7 @@ pub(crate) fn decode_key_frame(
     }
 }
 
-fn empty_key_reference<T: splot_recon::ReconSample>(
+pub(super) fn empty_key_reference<T: splot_recon::ReconSample>(
     offset: ByteOffset,
 ) -> Result<inter::InterReferenceState<T>> {
     inter::InterReferenceState::empty().map_err(|_| {
@@ -470,23 +461,18 @@ fn decode_key_frame_with_effects(
                 block_evidence,
             )?
         });
-        let frame_rate = output_effects.frame_rate(frame_rate);
-        return Ok(PipelineFrame {
-            frame: slot,
+        return Ok(PipelineFrame::from_products(
+            slot,
+            products,
+            motion_field,
+            Some(core),
             display_grain,
             output_effects,
-            frame_cdfs: products.frame_cdfs,
-            motion_field,
-            ccso_header: Some(core),
-            ccso_grid: products.ccso_grid,
-            segment_ids: products.segment_ids,
             frame_rate,
-            extended_layer_id: frame_envelope.header.extended_layer_id,
-            embedded_layer_id: frame_envelope.header.embedded_layer_id,
-            temporal_layer_id: frame_envelope.header.temporal_layer_id,
+            frame_envelope.header,
             props,
             provenance,
-        });
+        ));
     }
     let mut product_writers = frames.reserve_products()?;
     #[cfg(feature = "block-evidence")]
@@ -528,26 +514,19 @@ fn decode_key_frame_with_effects(
                 walk.motion_field,
             )
         });
-    let (frame_cdfs, ccso_grid, segment_ids) = product_writers
-        .settle(frame_cdfs, ccso_grid, segment_ids)
-        .into_parts();
-    let frame_rate = output_effects.frame_rate(frame_rate);
-    Ok(PipelineFrame {
+    let products = product_writers.settle(frame_cdfs, ccso_grid, segment_ids);
+    Ok(PipelineFrame::from_products(
         frame,
+        products,
+        frames.settle_motion(motion_field)?,
+        ccso_header,
         display_grain,
         output_effects,
-        frame_cdfs,
-        motion_field: frames.settle_motion(motion_field)?,
-        ccso_header,
-        ccso_grid,
-        segment_ids,
         frame_rate,
-        extended_layer_id: frame_envelope.header.extended_layer_id,
-        embedded_layer_id: frame_envelope.header.embedded_layer_id,
-        temporal_layer_id: frame_envelope.header.temporal_layer_id,
+        frame_envelope.header,
         props,
         provenance,
-    })
+    ))
 }
 
 pub(crate) fn row_scheduler(
@@ -1744,23 +1723,18 @@ fn decode_unit<'a>(
                     initializing_layer,
                     envelope.header.embedded_layer_id,
                 )?;
-                let inter_frame_rate = inter_output_effects.frame_rate(frame_rate);
-                let inter_frame = PipelineFrame {
-                    frame: inter_slot,
-                    display_grain: inter_display_grain,
-                    output_effects: inter_output_effects,
-                    frame_cdfs: products.frame_cdfs,
+                let inter_frame = PipelineFrame::from_products(
+                    inter_slot,
+                    products,
                     motion_field,
-                    ccso_header: Some(Arc::clone(&inter_core)),
-                    ccso_grid: products.ccso_grid,
-                    segment_ids: products.segment_ids,
-                    frame_rate: inter_frame_rate,
-                    extended_layer_id: envelope.header.extended_layer_id,
-                    embedded_layer_id: envelope.header.embedded_layer_id,
-                    temporal_layer_id: envelope.header.temporal_layer_id,
+                    Some(Arc::clone(&inter_core)),
+                    inter_display_grain,
+                    inter_output_effects,
+                    frame_rate,
+                    envelope.header,
                     props,
-                    provenance: PictureProvenance::direct(display, sequence_location),
-                };
+                    PictureProvenance::direct(display, sequence_location),
+                );
                 commit_coded_frame(
                     inter_frame,
                     frame_index,

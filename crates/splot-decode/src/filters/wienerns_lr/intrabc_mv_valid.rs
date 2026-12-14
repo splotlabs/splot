@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The IntraBC block-vector conformance checks: § 6.19.7.12 `is_mv_valid`
-//! with `check_valid_local_ibc`, § 6.19.5.4 `is_offset_mv_valid`, and the
-//! § 5.20.4.1 `update_ibc_buffers` state that the local area reads.
-
 use core::ops::Range;
 
 use splot_core::headers::frame::FrameHeaderCore;
@@ -18,17 +14,11 @@ use super::tx_records::selectable_state_error;
 use crate::bitstream::tile_payload::DecodeBlockFrontier;
 use crate::error::Result;
 
-/// `MI_SIZE` (§ 3).
 const MI_SIZE: i64 = 4;
-/// `IBC_BUFFER_SIZE_LOG2` (§ 3).
 const IBC_BUFFER_SIZE_LOG2: u32 = 6;
-/// `IBC_NUM_BUFFERS` (§ 3).
 const IBC_NUM_BUFFERS: usize = 4;
-/// `INTRABC_DELAY_SB64` (§ 3).
 const INTRABC_DELAY_SB64: i64 = 4;
 
-/// `IBCBufferValid`, `IBCBufferRow`, `IBCBufferCol`, `IBCBufferCurRow` and
-/// `IBCBufferCurCol` of one tile, in `IBC_BUFFER_SIZE` units.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct IbcBuffers {
     sb64: bool,
@@ -37,14 +27,11 @@ pub(crate) struct IbcBuffers {
 }
 
 impl IbcBuffers {
-    /// The § 5.20.2.1 reset before the superblock row at `mi_row`, with
-    /// `sb64` for `SbSize == BLOCK_64X64`.
     #[cfg(test)]
     pub(crate) fn start_sb_row(mi_row: usize, sb64: bool) -> Self {
         Self::start_sb_row_at(mi_row, 0, sb64)
     }
 
-    /// Tile-local § 5.20.2.1 superblock-row reset starting at column `mi_col`.
     pub(crate) fn start_sb_row_at(mi_row: usize, mi_col: usize, sb64: bool) -> Self {
         let shift = IBC_BUFFER_SIZE_LOG2 - 2;
         Self {
@@ -54,9 +41,6 @@ impl IbcBuffers {
         }
     }
 
-    /// § 5.20.4.1 `update_ibc_buffers(miRow, miCol)`. Returns whether `cur`
-    /// moved to a different buffer; when `sb64` holds and the old buffer's
-    /// superblock is `BRU_INACTIVE`, all four buffer-valid entries are cleared.
     #[inline]
     pub(crate) fn update(
         &mut self,
@@ -78,7 +62,6 @@ impl IbcBuffers {
         true
     }
 
-    /// § 5.20.4.1 `ibc_buffer_index(row, col)`.
     const fn index(&self, (row, col): (usize, usize)) -> usize {
         if self.sb64 {
             col & 3
@@ -98,23 +81,16 @@ impl IbcBuffers {
     }
 }
 
-/// Sentinel `cur_sb_row` before the first `begin_superblock` call, chosen so
-/// `mi_row.wrapping_sub(UNINITIALIZED_SB_ROW) >= sb_h4` for all frame coords.
 const UNINITIALIZED_SB_ROW: usize = usize::MAX / 2;
 
-/// The leaf-order state that `check_valid_local_ibc` reads in unit tests.
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct LocalAreaState<'a> {
-    /// `enable_sdp && FrameIsIntra`.
     pub(crate) sdp_intra: bool,
     pub(crate) buffers: &'a IbcBuffers,
-    /// `IBCCoded[row][col]` in 4x4 units.
     pub(crate) coded: &'a dyn Fn(usize, usize) -> bool,
 }
 
-/// Per-tile § 5.20.4.1 / § 6.19.7.12 local IntraBC buffer and `IBCCoded` state
-/// for one superblock row at a time, with a single pre-allocated bitset.
 #[derive(Clone, Debug)]
 pub(crate) struct TileLocalIbcState {
     sb_h4: usize,
@@ -147,9 +123,6 @@ impl Default for TileLocalIbcState {
 }
 
 impl TileLocalIbcState {
-    /// Allocates one superblock-row `IBCCoded` bitset covering `tile_cols`,
-    /// aligned up to `sb_h4` for clipped rightmost superblocks, and retains the
-    /// tile bounds for block-vector validation.
     #[cfg(test)]
     pub(crate) fn new(
         tile_rows: Range<usize>,
@@ -162,8 +135,6 @@ impl TileLocalIbcState {
         Ok(state)
     }
 
-    /// Re-lays this state out for another tile, reusing the `IBCCoded` bitset
-    /// allocation when its word count matches.
     pub(crate) fn reset_for_tile(
         &mut self,
         tile_rows: Range<usize>,
@@ -203,9 +174,6 @@ impl TileLocalIbcState {
         Ok(())
     }
 
-    /// Resets row-scoped `IBCCoded` flags and `IbcBuffers` when entering a new
-    /// superblock row; stays a no-op within the same superblock row so
-    /// transitions still inspect the previous buffer's `cur_bru_inactive`.
     #[inline]
     pub(crate) fn begin_superblock(&mut self, sb_row: usize, bru_inactive: bool) {
         if sb_row != self.cur_sb_row {
@@ -216,8 +184,6 @@ impl TileLocalIbcState {
         }
     }
 
-    /// Runs the § 5.20.4.1 `update_ibc_buffers` and `IBCCoded` marks before a
-    /// decoded luma-tree leaf executes block-vector validation.
     #[inline]
     pub(crate) fn enter_leaf(
         &mut self,
@@ -369,8 +335,6 @@ enum LocalIbcPhase {
     Active,
 }
 
-/// Lazily allocated per-tile local IntraBC validation state, parked across
-/// tiles and frames so the `IBCCoded` bitset allocation is reused.
 #[derive(Default)]
 pub(crate) struct TileLocalIbcSlot {
     phase: LocalIbcPhase,
@@ -412,24 +376,15 @@ impl TileLocalIbcSlot {
     }
 }
 
-/// The block and frame facts that § 6.19.7.12 `is_mv_valid` reads, in luma
-/// samples and 4x4 units.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IntrabcMvBlock {
-    /// `MiRow`, `MiCol`.
     pub(crate) mi: (usize, usize),
-    /// `Block_Width[MiSize]`, `Block_Height[MiSize]`.
     pub(crate) size: (usize, usize),
-    /// With `HasChroma`: `ChromaMiRow`, `ChromaMiCol` and
-    /// `Block_Width[ChromaMiSize]`, `Block_Height[ChromaMiSize]`.
     pub(crate) chroma: Option<((usize, usize), (usize, usize))>,
-    /// `MiRowStart..MiRowEnd`, `MiColStart..MiColEnd`.
     pub(crate) tile: (Range<usize>, Range<usize>),
-    /// `Block_Width[SbSize]` (= `Block_Height[SbSize]`).
     pub(crate) sb_size: usize,
     pub(crate) allow_local_intrabc: bool,
     pub(crate) allow_global_intrabc: bool,
-    /// `AllowExtraIBCRange`.
     pub(crate) allow_extra_ibc_range: bool,
 }
 
@@ -470,9 +425,6 @@ pub(crate) fn is_mv_valid(
     is_offset_mv_valid(block, local, mv, (0, 0))
 }
 
-/// The source edges `[srcTopEdge, srcLeftEdge, srcBottomEdge, srcRightEdge]`
-/// of § 6.19.7.12 `is_mv_valid` for the leaf at `mi` of `size` samples, with
-/// `HasChroma` at `chroma_mi`.
 fn source_edges(
     mi: (usize, usize),
     size: (usize, usize),
@@ -496,9 +448,6 @@ fn source_edges(
     [top, left, bottom, right]
 }
 
-/// The tile-edge test of § 6.19.7.12 `is_mv_valid`: the source edges of the
-/// block vector `mv` lie in the tile `[top, left, bottom, right]` (luma
-/// samples).
 #[inline]
 pub(crate) fn source_within_tile(
     mi: (usize, usize),
@@ -579,7 +528,6 @@ fn is_mv_valid_wide<F: Fn(usize, usize) -> bool + Copy>(
         || src_sb64_col >= active_sb64_col - INTRABC_DELAY_SB64 + wf_offset - sb64_residual)
 }
 
-/// § 6.19.7.12 `check_valid_local_ibc(x, y)`; `act` is `(actRow, actCol)`.
 #[inline]
 fn check_valid_local_ibc<F: Fn(usize, usize) -> bool>(
     buffers: &IbcBuffers,
@@ -614,11 +562,6 @@ fn check_valid_local_ibc<F: Fn(usize, usize) -> bool>(
     true
 }
 
-/// Checks the block vector of the IntraBC leaf at `frontier` of `n4w x n4h`
-/// 4x4 units in superblocks of `sb_h4` 4x4 rows with `AllowExtraIBCRange`:
-/// § 6.19.7.12 `is_mv_valid` and, with `morph_pred`, § 6.19.5.4
-/// `is_offset_mv_valid(-1, -1)`. Missing local-area state fails closed when
-/// `allow_local_intrabc` holds.
 pub(crate) fn check_intrabc_block_vector(
     core: &FrameHeaderCore,
     frontier: &DecodeBlockFrontier,

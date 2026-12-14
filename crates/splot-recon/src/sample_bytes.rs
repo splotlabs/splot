@@ -194,6 +194,7 @@ fn fill_sample_bytes_simd<S: fearless_simd::Simd, T: ReconSample>(
     }
 }
 
+#[cfg(test)]
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_output_bytes() {
@@ -254,6 +255,7 @@ fn kernel_timing_output_bytes() {
     }
 }
 
+#[cfg(test)]
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_output_words() {

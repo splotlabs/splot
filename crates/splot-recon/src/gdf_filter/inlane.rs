@@ -88,6 +88,17 @@ impl SlotParams {
 pub(super) struct InLane;
 
 impl RowPairs<Avx2> for InLane {
+    #[cfg(test)]
+    fn registration(
+        self,
+        _: splot_core::simd::SelectedBackend,
+    ) -> (String, crate::kernel_timing::KernelSource<'static>) {
+        (
+            "gdf.inlane.avx2".into(),
+            crate::kernel_timing::KernelSource::NativeSimd("avx2"),
+        )
+    }
+
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn rows<W: WindowRows, R: RowSink>(

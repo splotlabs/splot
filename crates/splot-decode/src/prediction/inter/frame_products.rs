@@ -155,10 +155,6 @@ impl FrameProducts {
             settled: false,
         })
     }
-
-    pub(crate) fn into_parts(self) -> (FrameCdfHandle, CcsoGridHandle, SegmentIdMapHandle) {
-        (self.frame_cdfs, self.ccso_grid, self.segment_ids)
-    }
 }
 
 impl FrameProductWriters {

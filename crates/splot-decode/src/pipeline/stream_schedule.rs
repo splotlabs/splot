@@ -177,19 +177,18 @@ pub(crate) fn frame_position(
 ) -> Result<usize> {
     obus.binary_search_by_key(&candidate.offset(), |env| env.offset)
         .map_err(|_| {
-            if candidate.obu_type() == ObuType::ClosedLoopKey {
-                unsupported_at(
+            let (reason, msg) = if candidate.obu_type() == ObuType::ClosedLoopKey {
+                (
                     "missing_key_ivf_obu",
-                    candidate.offset(),
                     "the planned key candidate offset was not found in the parsed IVF payloads",
                 )
             } else {
-                unsupported_at(
+                (
                     "missing_inter_ivf_obu",
-                    candidate.offset(),
                     "the planned inter candidate offset was not found in the parsed IVF payloads",
                 )
-            }
+            };
+            unsupported_at(reason, candidate.offset(), msg)
         })
 }
 

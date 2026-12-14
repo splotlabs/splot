@@ -654,36 +654,32 @@ fn general_intra_residual_error(
     error: GeneralIntraResidualError,
     offset: ByteOffset,
 ) -> DecodeError {
+    use crate::DecodeHeaderStateError as Hse;
+    use GeneralIntraResidualError as E;
     match error {
-        GeneralIntraResidualError::CoeffSpanOutOfRange => {
-            DecodeError::from(crate::DecodeHeaderStateError::InvalidInterResidualReconstruction)
-        }
-        error @ (GeneralIntraResidualError::NonZeroStart { .. }
-        | GeneralIntraResidualError::StagedNonZeroPass { .. }
-        | GeneralIntraResidualError::StagedFscPass { .. }) => {
+        E::CoeffSpanOutOfRange => Hse::InvalidInterResidualReconstruction.into(),
+        error
+        @ (E::NonZeroStart { .. } | E::StagedNonZeroPass { .. } | E::StagedFscPass { .. }) => {
             general_intra_coeff_error(&error, offset, GENERAL_INTRA_RESIDUAL_SPEC_SECTION)
         }
-        error @ GeneralIntraResidualError::TransformTypeRead { .. } => {
+        error @ E::TransformTypeRead { .. } => {
             general_intra_coeff_error(&error, offset, "5.20.8.2")
         }
-        error @ (GeneralIntraResidualError::TransformPartitionRead { .. }
-        | GeneralIntraResidualError::TransformPartitionGeometry { .. }) => {
+        error @ (E::TransformPartitionRead { .. } | E::TransformPartitionGeometry { .. }) => {
             general_intra_coeff_error(&error, offset, "5.20.6.3")
         }
-        GeneralIntraResidualError::InvalidTransformPartitionDimensions { .. } => {
+        E::InvalidTransformPartitionDimensions { .. } => {
             malformed_tile_payload(offset, "6.19.6.3", error)
         }
-        GeneralIntraResidualError::CoeffContextState {
+        E::CoeffContextState {
             source: TileCoeffStateError::Allocation(_),
         } => splot_recon::ReconError::WorkspaceAllocationFailed {
             plane: PlaneId::Y,
             context: "general-intra coefficient context state",
         }
         .into(),
-        GeneralIntraResidualError::CoeffContextState { .. } => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientContextState.into()
-        }
-        GeneralIntraResidualError::PaletteSymbolRead {
+        E::CoeffContextState { .. } => Hse::InvalidGeneralIntraCoefficientContextState.into(),
+        E::PaletteSymbolRead {
             source: BlockSymbolTraceReadError::Symbol(source),
         } if !matches!(
             source,
@@ -694,37 +690,28 @@ fn general_intra_residual_error(
             malformed_tile_payload(
                 offset,
                 "5.20.8.4",
-                GeneralIntraResidualError::PaletteSymbolRead {
+                E::PaletteSymbolRead {
                     source: BlockSymbolTraceReadError::Symbol(source),
                 },
             )
         }
-        GeneralIntraResidualError::PaletteLiteral {
+        E::PaletteLiteral {
             source: splot_core::Error::UnexpectedEof { .. },
             ..
         } => malformed_tile_payload(offset, "5.20.8.4", error),
-        GeneralIntraResidualError::PaletteSymbolRead { .. }
-        | GeneralIntraResidualError::PaletteLiteral { .. } => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState.into()
+        E::PaletteSymbolRead { .. } | E::PaletteLiteral { .. } => {
+            Hse::InvalidGeneralIntraPaletteEntropyState.into()
         }
-        GeneralIntraResidualError::PaletteInvalidIdentityRow => {
-            malformed_tile_payload(offset, "6.19.8.3", error)
-        }
-        GeneralIntraResidualError::PaletteColorIndex { .. } => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteColorState.into()
-        }
-        GeneralIntraResidualError::Reconstruct {
+        E::PaletteInvalidIdentityRow => malformed_tile_payload(offset, "6.19.8.3", error),
+        E::PaletteColorIndex { .. } => Hse::InvalidGeneralIntraPaletteColorState.into(),
+        E::Reconstruct {
             source: error @ splot_recon::ReconError::WorkspaceAllocationFailed { .. },
         } => error.into(),
-        GeneralIntraResidualError::InvalidReconstructionState { .. }
-        | GeneralIntraResidualError::QuantLength { .. }
-        | GeneralIntraResidualError::PredictionLength { .. }
-        | GeneralIntraResidualError::Reconstruct { .. } => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraReconstructionState.into()
-        }
-        GeneralIntraResidualError::InvalidDirectionalEdgeState => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraDirectionalEdgeState.into()
-        }
+        E::InvalidReconstructionState { .. }
+        | E::QuantLength { .. }
+        | E::PredictionLength { .. }
+        | E::Reconstruct { .. } => Hse::InvalidGeneralIntraReconstructionState.into(),
+        E::InvalidDirectionalEdgeState => Hse::InvalidGeneralIntraDirectionalEdgeState.into(),
     }
 }
 
@@ -733,6 +720,7 @@ fn general_intra_coeff_error(
     offset: ByteOffset,
     syntax_spec_section: &'static str,
 ) -> DecodeError {
+    use crate::DecodeHeaderStateError as Hse;
     match classify_coeff_parse_error(error, syntax_spec_section) {
         CoeffParseErrorClass::Allocation => splot_recon::ReconError::WorkspaceAllocationFailed {
             plane: PlaneId::Y,
@@ -743,11 +731,9 @@ fn general_intra_coeff_error(
             malformed_tile_payload(offset, spec_section, error)
         }
         CoeffParseErrorClass::EntropyState => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientEntropyState.into()
+            Hse::InvalidGeneralIntraCoefficientEntropyState.into()
         }
-        CoeffParseErrorClass::CoefficientState => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientState.into()
-        }
+        CoeffParseErrorClass::CoefficientState => Hse::InvalidGeneralIntraCoefficientState.into(),
     }
 }
 
@@ -755,38 +741,29 @@ fn general_intra_block_mode_error(
     error: GeneralIntraBlockModeError,
     offset: ByteOffset,
 ) -> DecodeError {
+    use crate::DecodeHeaderStateError as Hse;
+    use GeneralIntraBlockModeError as E;
     match error {
-        GeneralIntraBlockModeError::SymbolRead {
-            source:
-                BlockSymbolTraceReadError::Cdf(_)
-                | BlockSymbolTraceReadError::Symbol(
-                    splot_core::Error::InvalidSymbolCdf { .. }
-                    | splot_core::Error::InvalidSymbolDecoderState { .. },
-                ),
+        ref error @ E::SymbolRead {
+            source: BlockSymbolTraceReadError::Symbol(ref source),
             ..
+        } if !matches!(
+            source,
+            splot_core::Error::InvalidSymbolCdf { .. }
+                | splot_core::Error::InvalidSymbolDecoderState { .. }
+        ) =>
+        {
+            malformed_tile_payload(offset, GENERAL_INTRA_MODE_SPEC_SECTION, error)
         }
-        | GeneralIntraBlockModeError::Literal {
-            source: splot_core::Error::InvalidSymbolDecoderState { .. },
-            ..
-        } => crate::DecodeHeaderStateError::InvalidGeneralIntraModeState.into(),
-        GeneralIntraBlockModeError::SymbolRead {
-            source: BlockSymbolTraceReadError::Symbol(_),
-            ..
-        }
-        | GeneralIntraBlockModeError::Literal {
+        E::Literal {
             source: splot_core::Error::UnexpectedEof { .. },
             ..
         }
-        | GeneralIntraBlockModeError::InvalidUvMode { .. } => {
+        | E::InvalidUvMode { .. } => {
             malformed_tile_payload(offset, GENERAL_INTRA_MODE_SPEC_SECTION, error)
         }
-        GeneralIntraBlockModeError::Literal { .. }
-        | GeneralIntraBlockModeError::InvalidModeState(_) => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraModeState.into()
-        }
-        GeneralIntraBlockModeError::InvalidCflMhDirection { .. } => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraMhccpDirection.into()
-        }
+        E::InvalidCflMhDirection { .. } => Hse::InvalidGeneralIntraMhccpDirection.into(),
+        _ => Hse::InvalidGeneralIntraModeState.into(),
     }
 }
 

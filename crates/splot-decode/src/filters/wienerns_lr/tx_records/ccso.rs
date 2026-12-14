@@ -25,7 +25,6 @@ pub struct CcsoState {
     pub(crate) sb_reuse: [bool; CCSO_PLANES],
     pub(crate) blocks: [Vec<u8>; CCSO_PLANES],
     pub window: UnitWindow,
-    /// Where a [`Self::load_reused_blocks`] error points.
     reuse_offset: ByteOffset,
 }
 
@@ -294,8 +293,6 @@ impl CcsoState {
         Ok(())
     }
 
-    /// Copies the § 6.17.7.8 `sb_reuse_ccso` planes from `sources`, the
-    /// saved grid of each plane's reference.
     pub(crate) fn load_reused_blocks(
         &mut self,
         sources: [Option<&CcsoUnitGrid>; CCSO_PLANES],

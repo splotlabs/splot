@@ -7,8 +7,6 @@ use splot_recon::{LoopRestorationSourceBounds, ReconError, Result as ReconResult
 
 use crate::error::{DecodeError, Result};
 
-/// Grid sentinel for a cell no transform record has covered yet. Cell values are
-/// `u8::from(bool)`, so this cannot collide with a written 0 or 1.
 const WIENERNS_LR_TX_SKIP_UNWRITTEN: u8 = u8::MAX;
 
 pub(crate) mod intrabc_mv_valid;
@@ -130,12 +128,8 @@ pub struct FrameFilterRecords {
     pub tx_skip_records: Vec<WienerNsLrTxSkipTransformRecord>,
     pub lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
     pub lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
-    /// The per-stripe lists the filter phase borrows and hands back.
     pub(crate) stripes: FilterStripeLists,
-    /// The deblock grid vectors, borrowed and handed back the same way.
     pub(crate) deblock_grids: crate::filters::deblock::DeblockGridStorage,
-    /// The decode's reusable storage, which the next frame's workspace is taken
-    /// from and returns to.
     pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
     pub cdef_grid_values: Vec<u8>,
     pub(crate) gdf_grid_values: Vec<u8>,
@@ -149,11 +143,6 @@ pub struct FrameFilterRecords {
     pub bru_modes: Option<std::sync::Arc<crate::filters::bru::BruModeMap>>,
 }
 
-/// The per-stripe lists one frame's filter phase works through.
-///
-/// The phase borrows them from the records and hands them back when it
-/// finishes, so they ride the same channel to the decoder's scratch and a
-/// steady-state frame opens its filter setup without allocating.
 #[derive(Default)]
 pub(crate) struct FilterStripeLists {
     pub(crate) ranges: Vec<(usize, usize)>,
@@ -182,7 +171,6 @@ pub(crate) fn selectable_symbol_read_error(
     )
 }
 
-/// The frame `SbSize` in 4x4 units (§ 5.18.2): intra frames cap 256x256 at 128x128.
 pub(crate) fn frame_sb_size4(sequence: &SequenceHeader, frame_is_intra: bool) -> Result<usize> {
     let p = sequence
         .partition
@@ -260,7 +248,6 @@ impl WienerNsLrTxSkipGrid {
     }
 }
 
-/// § 7.18.1 CDEF skip grid: `Skips[r][c]` (`skip_txfm` alone, distinct from `LrTxSkip`).
 pub(crate) fn derive_cdef_skip_grid(
     rows: usize,
     cols: usize,

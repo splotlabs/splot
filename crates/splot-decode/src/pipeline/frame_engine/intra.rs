@@ -15,7 +15,7 @@ use crate::pipeline::{
     unsupported_at,
 };
 use crate::prediction::inter::{
-    InterBlockDecodeOutput, InterReferenceState, decode_inter_blocks, effective_quantizer_deltas,
+    InterBlockDecodeOutput, decode_inter_blocks, effective_quantizer_deltas,
 };
 use crate::{DecodeOptions, DecodePlannedObu, Result};
 
@@ -33,29 +33,26 @@ pub(crate) fn walk_intra_frame<T: ReconSample>(
     products: &mut crate::prediction::inter::FrameProductWriters,
 ) -> Result<FrameWalk<T>> {
     let offset = frame_envelope.offset;
+    let err = |reason, msg| unsupported_at(reason, offset, msg);
     let frame_size = core.frame_size.ok_or_else(|| {
-        unsupported_at(
+        err(
             "frame_engine_intra_missing_frame_size",
-            offset,
             "intra frame decode requires a parsed frame size",
         )
     })?;
-    let frame_width = frame_size.width as usize;
-    let frame_height = frame_size.height as usize;
+    let (frame_width, frame_height) = (frame_size.width as usize, frame_size.height as usize);
     let geometry =
         crate::prediction::inter::FrameDecodeGeometry::new(&core, sequence, bit_depth, true)?;
     let quantization = core.quantization_params.ok_or_else(|| {
-        unsupported_at(
+        err(
             "frame_engine_intra_missing_base_q",
-            offset,
             "intra frame decode requires a parsed base_q_idx",
         )
     })?;
     let quantizer_deltas =
         effective_quantizer_deltas(sequence, &quantization).ok_or_else(|| {
-            unsupported_at(
+            err(
                 "frame_engine_intra_missing_sequence_quant",
-                offset,
                 "intra frame decode requires parsed sequence quantizer offsets",
             )
         })?;
@@ -79,9 +76,8 @@ pub(crate) fn walk_intra_frame<T: ReconSample>(
         .map(crate::bitstream::tile_payload::DecodeTileWorkUnit::tile_size)
         .max()
         .ok_or_else(|| {
-            unsupported_at(
+            err(
                 "frame_engine_intra_tile_work_units",
-                offset,
                 "intra frame decode requires at least one tile work unit",
             )
         })?;
@@ -101,13 +97,7 @@ pub(crate) fn walk_intra_frame<T: ReconSample>(
         core.refresh_frame_flags != Some(0),
     )?; // § 7.11 writes every coded sample before any read
 
-    let reference = InterReferenceState::<T>::empty().map_err(|_| {
-        unsupported_at(
-            "frame_engine_intra_reference_store",
-            offset,
-            "intra frame decode requires a reference store",
-        )
-    })?;
+    let reference = super::super::empty_key_reference::<T>(offset)?;
 
     let _quantizer_delta_scope = FrameQuantizerDeltasScope::install(quantizer_deltas);
     let _qm_scope = FrameQmScope::install(build_frame_qm_levels(&core));
