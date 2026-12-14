@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
 use splot_recon::{
     CurrentFrameSurface, PlaneId, PlaneRect, ReconSample, UnscaledPut, subpel_compound_block_with,
@@ -13,171 +14,71 @@ use super::{
 };
 use crate::Result;
 
-pub(super) fn predict_translational_direct<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
-    block: &CompoundMcBlock<'_, T>,
-    offset: ByteOffset,
-) -> Result<bool> {
-    let CompoundBlend::Average {
-        implicit_mask,
-        cwp_weight,
-    } = block.blend
-    else {
-        return Ok(false);
+mc_fns! {
+    pub(super) fn predict_translational_direct[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset) -> Result<bool> => {
+        let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend else { return Ok(false); };
+        if block.sub8x8_chroma || block.warp_params.iter().any(Option::is_some) { return Ok(false); }
+        let scaled = [block.reference0, block.reference1].iter().any(|r| r.scaling(PlaneId::Y).is_scaled());
+        let done = if scaled {
+            [false; 2]
+        } else {
+            match predict_unscaled(backend, sink, block, (implicit_mask, cwp_weight), offset)? {
+                Some(done) => done,
+                None => return Ok(false),
+            }
+        };
+        if done[0] && (done[1] || !block.has_chroma) { return Ok(true); }
+        predict_planes(backend, sink, block, (implicit_mask, cwp_weight), done, offset)
     };
-    if block.sub8x8_chroma || block.warp_params.iter().any(Option::is_some) {
-        return Ok(false);
-    }
-    let scaled = [block.reference0, block.reference1]
-        .iter()
-        .any(|reference| reference.scaling(PlaneId::Y).is_scaled());
-    let done = if scaled {
-        [false; 2]
-    } else {
-        match predict_unscaled(backend, sink, block, (implicit_mask, cwp_weight), offset)? {
-            Some(done) => done,
-            None => return Ok(false),
-        }
-    };
-    if done[0] && (done[1] || !block.has_chroma) {
-        return Ok(true);
-    }
-    predict_planes(
-        backend,
-        sink,
-        block,
-        (implicit_mask, cwp_weight),
-        done,
-        offset,
-    )
-}
 
-fn predict_unscaled<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
-    block: &CompoundMcBlock<'_, T>,
-    (implicit_mask, cwp_weight): (bool, i16),
-    offset: ByteOffset,
-) -> Result<Option<[bool; 2]>> {
-    let info = sink.info();
-    let references = [block.reference0, block.reference1];
-    let frame = info.storage_luma_size();
-    let puts = |plane: PlaneId, sub: (u32, u32)| -> Option<[UnscaledPut; 2]> {
-        Some([
-            unscaled_put(block.rect, plane, sub, block.mv0, references[0])?,
-            unscaled_put(block.rect, plane, sub, block.mv1, references[1])?,
-        ])
+    fn predict_unscaled[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), offset: ByteOffset) -> Result<Option<[bool; 2]>> => {
+        let (info, refs) = (sink.info(), [block.reference0, block.reference1]);
+        let frame = info.storage_luma_size();
+        let puts = |plane: PlaneId, sub: (u32, u32)| -> Option<[UnscaledPut; 2]> {
+            Some([unscaled_put(block.rect, plane, sub, block.mv0, refs[0])?, unscaled_put(block.rect, plane, sub, block.mv1, refs[1])?])
+        };
+        let uniform = |puts: &[UnscaledPut; 2], (sx, sy): (u32, u32)| {
+            if !implicit_mask || cwp_weight != CWP_EQUAL { return true; }
+            let (lx, ly) = (ceil_shift(frame.width(), sx) as i32 - 1, ceil_shift(frame.height(), sy) as i32 - 1);
+            puts.iter().all(|p| {
+                let ([x, y], (w, h)) = (p.start, (p.rect.width() as i32, p.rect.height() as i32));
+                x >> 10 >= 0 && y >> 10 >= 0 && (x + ((w - 1) << 10)) >> 10 <= lx && (y + ((h - 1) << 10)) >> 10 <= ly
+            })
+        };
+        let [_, (_, sx, sy), _] = mc_planes(info.pixel_format());
+        let (Some(luma), chroma) = (puts(PlaneId::Y, (0, 0)), block.has_chroma.then(|| puts(PlaneId::U, (sx, sy))).flatten()) else {
+            return Ok(Some([false; 2]));
+        };
+        if !uniform(&luma, (0, 0)) || chroma.is_some_and(|p| !uniform(&p, (sx, sy))) { return Ok(None); }
+        let views = [luma_view(refs[0], luma[0], offset)?, luma_view(refs[1], luma[1], offset)?];
+        let cviews = |p| Some([refs[0].settled_plane_view(p)?, refs[1].settled_plane_view(p)?]);
+        let chroma = chroma.and_then(|p| Some(([cviews(PlaneId::U)?, cviews(PlaneId::V)?], p)));
+        Ok(Some(subpel_compound_block_with(
+            backend, sink, block.interp, cwp_weight, ([&views[0], &views[1]], luma),
+            chroma.as_ref().map(|([u, v], p)| ([[&u[0], &u[1]], [&v[0], &v[1]]], *p)),
+        )))
     };
-    let uniform = |puts: &[UnscaledPut; 2], (sub_x, sub_y): (u32, u32)| {
-        if !implicit_mask || cwp_weight != CWP_EQUAL {
-            return true;
-        }
-        let last_x = ceil_shift(frame.width(), sub_x) as i32 - 1;
-        let last_y = ceil_shift(frame.height(), sub_y) as i32 - 1;
-        puts.iter().all(|put| {
-            let [x, y] = put.start;
-            let (w, h) = (put.rect.width() as i32, put.rect.height() as i32);
-            x >> 10 >= 0
-                && y >> 10 >= 0
-                && (x + ((w - 1) << 10)) >> 10 <= last_x
-                && (y + ((h - 1) << 10)) >> 10 <= last_y
-        })
-    };
-    let [_, (_, sub_x, sub_y), _] = mc_planes(info.pixel_format());
-    let (Some(luma), chroma) = (
-        puts(PlaneId::Y, (0, 0)),
-        block
-            .has_chroma
-            .then(|| puts(PlaneId::U, (sub_x, sub_y)))
-            .flatten(),
-    ) else {
-        return Ok(Some([false; 2]));
-    };
-    if !uniform(&luma, (0, 0)) || chroma.is_some_and(|puts| !uniform(&puts, (sub_x, sub_y))) {
-        return Ok(None);
-    }
-    let views = [
-        luma_view(references[0], luma[0], offset)?,
-        luma_view(references[1], luma[1], offset)?,
-    ];
-    let chroma_views = |plane| {
-        Some([
-            references[0].settled_plane_view(plane)?,
-            references[1].settled_plane_view(plane)?,
-        ])
-    };
-    let chroma = chroma
-        .and_then(|puts| Some(([chroma_views(PlaneId::U)?, chroma_views(PlaneId::V)?], puts)));
-    Ok(Some(subpel_compound_block_with(
-        backend,
-        sink,
-        block.interp,
-        cwp_weight,
-        ([&views[0], &views[1]], luma),
-        chroma
-            .as_ref()
-            .map(|([u, v], puts)| ([[&u[0], &u[1]], [&v[0], &v[1]]], *puts)),
-    )))
-}
 
-fn predict_planes<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
-    block: &CompoundMcBlock<'_, T>,
-    (implicit_mask, cwp_weight): (bool, i16),
-    done: [bool; 2],
-    offset: ByteOffset,
-) -> Result<bool> {
-    let storage_luma_size = sink.info().storage_luma_size();
-    let mut translations = [None, None, None];
-    let mut translation_count = 0;
-    for (plane, sub_x, sub_y) in mc_planes(sink.info().pixel_format()) {
-        if done[usize::from(plane != PlaneId::Y)] || (plane != PlaneId::Y && !block.has_chroma) {
-            continue;
+    fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), done: [bool; 2], offset: ByteOffset) -> Result<bool> => {
+        let storage = sink.info().storage_luma_size();
+        let (mut translations, mut count) = ([None, None, None], 0);
+        for (plane, sx, sy) in mc_planes(sink.info().pixel_format()) {
+            if done[usize::from(plane != PlaneId::Y)] || (plane != PlaneId::Y && !block.has_chroma) { continue; }
+            let tr = translational_compound_plane(sink.info(), block, plane, sx, sy, offset)?;
+            let frame = (storage.width().div_ceil(1 << sx), storage.height().div_ceil(1 << sy));
+            if !compound_average_weights_are_uniform(implicit_mask, cwp_weight, tr.plane.block_w, tr.plane.block_h, tr.plane.scalings, tr.plane.scalings, frame) {
+                return Ok(false);
+            }
+            let target = PlaneRect::new(tr.plane.plane_x, tr.plane.plane_y, tr.plane.block_w, tr.plane.block_h)?;
+            translations[count] = Some((plane, target, tr));
+            count += 1;
         }
-        let translation =
-            translational_compound_plane(sink.info(), block, plane, sub_x, sub_y, offset)?;
-        let frame_w = storage_luma_size.width().div_ceil(1 << sub_x);
-        let frame_h = storage_luma_size.height().div_ceil(1 << sub_y);
-        if !compound_average_weights_are_uniform(
-            implicit_mask,
-            cwp_weight,
-            translation.plane.block_w,
-            translation.plane.block_h,
-            translation.plane.scalings,
-            translation.plane.scalings,
-            (frame_w, frame_h),
-        ) {
-            return Ok(false);
+        if translations.iter().flatten().any(|(p, t, _)| sink.rect_mut(*p, *t).is_none()) { return Ok(false); }
+        for (plane, target, tr) in translations.into_iter().flatten() {
+            sink.with_contiguous_rect_mut(plane, target, |out, stride| {
+                predict_compound_average_into(backend, &tr.plane, &tr.params, cwp_weight, None, None, out, stride)
+            })?;
         }
-        let target = PlaneRect::new(
-            translation.plane.plane_x,
-            translation.plane.plane_y,
-            translation.plane.block_w,
-            translation.plane.block_h,
-        )?;
-        translations[translation_count] = Some((plane, target, translation));
-        translation_count += 1;
-    }
-    for (plane, target, _) in translations.iter().flatten() {
-        if sink.rect_mut(*plane, *target).is_none() {
-            return Ok(false);
-        }
-    }
-    for (plane, target, translation) in translations.into_iter().flatten() {
-        sink.with_contiguous_rect_mut(plane, target, |output, stride| {
-            predict_compound_average_into(
-                backend,
-                &translation.plane,
-                &translation.params,
-                cwp_weight,
-                None,
-                None,
-                output,
-                stride,
-            )
-        })?;
-    }
-    Ok(true)
+        Ok(true)
+    };
 }

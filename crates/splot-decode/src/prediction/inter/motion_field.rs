@@ -13,19 +13,21 @@ use super::find_mv_stack::{
     TemporalMotionFieldMetadata,
 };
 
-#[derive(Debug)]
-struct MotionFieldPublication {
-    layout: MotionFieldLayout,
-    metadata: CompletionCell<Option<TemporalMotionFieldMetadata>>,
-    field: CompletionCell<Option<Arc<TemporalMotionField>>>,
-    bands: Vec<MotionBandSlot>,
-    spare_field: Mutex<Option<Arc<TemporalMotionField>>>,
+macro_rules! mf {
+    () => {};
+    ($(#[$m:meta])* $vis:vis fn $n:ident ($($a:tt)*) $(-> $t:ty)? => $b:block; $($r:tt)*) => { $(#[$m])* $vis fn $n ($($a)*) $(-> $t)? $b mf! { $($r)* } };
+    ($(#[$m:meta])* $vis:vis fn $n:ident ($($a:tt)*) $(-> $t:ty)? => $b:expr; $($r:tt)*) => { $(#[$m])* $vis fn $n ($($a)*) $(-> $t)? { $b } mf! { $($r)* } };
 }
 
-#[derive(Debug)]
-struct MotionBandSlot {
-    ready: CompletionCell<Option<TemporalMotionBand>>,
-    building: Mutex<Option<TemporalMotionBand>>,
+pub_structs! {
+    #[derive(Debug)]
+    struct MotionFieldPublication {
+        layout: MotionFieldLayout, metadata: CompletionCell<Option<TemporalMotionFieldMetadata>>,
+        field: CompletionCell<Option<Arc<TemporalMotionField>>>, bands: Vec<MotionBandSlot>,
+        spare_field: Mutex<Option<Arc<TemporalMotionField>>>,
+    }
+    #[derive(Debug)]
+    struct MotionBandSlot { ready: CompletionCell<Option<TemporalMotionBand>>, building: Mutex<Option<TemporalMotionBand>> }
 }
 
 impl MotionBandSlot {
@@ -47,235 +49,100 @@ impl MotionFieldHandle {
         Arc::strong_count(&self.0)
     }
 
-    /// Names a field that is already derived.
-    pub fn settled(field: TemporalMotionField) -> Self {
-        let layout = field.layout();
-        let metadata = field.metadata();
-        let field = Arc::new(field);
-        let mut bands = Vec::with_capacity(layout.band_count());
-        TemporalMotionField::shared_bands(&field, |band| {
-            bands.push(MotionBandSlot {
-                ready: CompletionCell::completed(Some(band)),
-                building: Mutex::new(None),
-            });
-        });
-        Self(Arc::new(MotionFieldPublication {
-            layout,
-            metadata: CompletionCell::completed(Some(metadata)),
-            field: CompletionCell::completed(Some(field)),
-            bands,
-            spare_field: Mutex::new(None),
-        }))
-    }
+    mf! {
+        /// Names a field that is already derived.
+        pub fn settled(field: TemporalMotionField) -> Self => {
+            let (layout, metadata, field) = (field.layout(), field.metadata(), Arc::new(field));
+            let mut bands = Vec::with_capacity(layout.band_count());
+            TemporalMotionField::shared_bands(&field, |b| bands.push(MotionBandSlot { ready: CompletionCell::completed(Some(b)), building: Mutex::new(None) }));
+            Self(Arc::new(MotionFieldPublication { layout, metadata: CompletionCell::completed(Some(metadata)), field: CompletionCell::completed(Some(field)), bands, spare_field: Mutex::new(None) }))
+        };
 
-    pub(crate) fn pending_with_layout(layout: MotionFieldLayout) -> Self {
-        let bands = (0..layout.band_count())
-            .map(|_| MotionBandSlot::new())
-            .collect();
-        Self(Arc::new(MotionFieldPublication {
-            layout,
-            metadata: CompletionCell::new(),
-            field: CompletionCell::new(),
-            bands,
+        pub(crate) fn pending_with_layout(layout: MotionFieldLayout) -> Self => Self(Arc::new(MotionFieldPublication {
+            layout, metadata: CompletionCell::new(), field: CompletionCell::new(),
+            bands: (0..layout.band_count()).map(|_| MotionBandSlot::new()).collect(),
             spare_field: Mutex::new(Some(Arc::new(TemporalMotionField::empty()))),
-        }))
-    }
+        }));
 
-    pub(crate) fn publish_metadata(&self, metadata: TemporalMotionFieldMetadata) {
-        let _ = self.0.metadata.set(Some(metadata));
-    }
+        pub(crate) fn publish_metadata(&self, metadata: TemporalMotionFieldMetadata) => { let _ = self.0.metadata.set(Some(metadata)); };
 
-    pub(crate) fn publish(&self, field: TemporalMotionField) {
-        if self.0.field.get().is_some() {
-            return;
-        }
-        self.publish_metadata(field.metadata());
-        let Some(mut shared) = self.0.spare_field.lock().take() else {
-            self.fail();
-            return;
+        pub(crate) fn publish(&self, field: TemporalMotionField) => {
+            if self.0.field.get().is_some() { return; }
+            self.publish_metadata(field.metadata());
+            let Some(mut shared) = self.0.spare_field.lock().take() else { self.fail(); return; };
+            let Some(storage) = Arc::get_mut(&mut shared) else { *self.0.spare_field.lock() = Some(shared); self.fail(); return; };
+            storage.replace_keeping_bands(field);
+            let mut cells = self.0.bands.iter().take(self.0.layout.band_count());
+            TemporalMotionField::shared_bands(&shared, |b| if let Some(c) = cells.next() { let _ = c.ready.set(Some(b)); });
+            let _ = self.0.field.set(Some(shared));
         };
-        let Some(storage) = Arc::get_mut(&mut shared) else {
-            *self.0.spare_field.lock() = Some(shared);
-            self.fail();
-            return;
-        };
-        storage.replace_keeping_bands(field);
-        let mut cells = self.0.bands.iter().take(self.0.layout.band_count());
-        TemporalMotionField::shared_bands(&shared, |band| {
-            if let Some(cell) = cells.next() {
-                let _ = cell.ready.set(Some(band));
+
+        pub(crate) fn begin_bands(&self, metadata: &TemporalMotionFieldMetadata) -> crate::Result<()> => {
+            self.publish_metadata(metadata.clone());
+            for (i, slot) in self.0.bands.iter().take(self.0.layout.band_count()).enumerate() {
+                slot.building.lock().get_or_insert_with(|| TemporalMotionBand::vacant(self.0.layout, metadata)).reset(self.0.layout, metadata, i)?;
             }
-        });
-        let _ = self.0.field.set(Some(shared));
-    }
-
-    pub(crate) fn begin_bands(&self, metadata: &TemporalMotionFieldMetadata) -> crate::Result<()> {
-        self.publish_metadata(metadata.clone());
-        for (index, slot) in self
-            .0
-            .bands
-            .iter()
-            .take(self.0.layout.band_count())
-            .enumerate()
-        {
-            let mut building = slot.building.lock();
-            let band =
-                building.get_or_insert_with(|| TemporalMotionBand::vacant(self.0.layout, metadata));
-            band.reset(self.0.layout, metadata, index)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn fold_band(
-        &self,
-        index: usize,
-        records: &[TemporalMotionBlock],
-    ) -> crate::Result<()> {
-        let slot = self
-            .0
-            .bands
-            .get(index)
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        let mut building = slot.building.lock();
-        let band = building
-            .as_mut()
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        band.record_blocks(records)
-    }
-
-    pub(crate) fn publish_builder_band(&self, index: usize) {
-        if let Some(slot) = self.0.bands.get(index)
-            && let Some(band) = slot.building.lock().take()
-        {
-            let _ = slot.ready.set(Some(band.into_shared()));
-        }
-    }
-
-    pub(crate) fn publish_whole_from_bands(&self) {
-        if self.0.field.get().is_some() {
-            return;
-        }
-        let Some(metadata) = self.metadata() else {
-            self.fail();
-            return;
+            Ok(())
         };
-        if (0..self.0.layout.band_count()).any(|index| self.band(index).is_none()) {
-            self.fail();
-            return;
-        }
-        let Some(mut field) = self.0.spare_field.lock().take() else {
-            self.fail();
-            return;
-        };
-        let valid = Arc::get_mut(&mut field).is_some_and(|storage| {
-            storage.reset_from_bands(
-                self.0.layout,
-                metadata,
-                (0..self.0.layout.band_count()).filter_map(|index| self.band(index).cloned()),
-            )
-        });
-        if valid {
-            let _ = self.0.field.set(Some(field));
-        } else {
-            *self.0.spare_field.lock() = Some(field);
-            self.fail();
-        }
-    }
 
-    pub(crate) fn try_retire(&mut self) -> bool {
-        let Some(publication) = Arc::get_mut(&mut self.0) else {
-            return false;
+        pub(crate) fn fold_band(&self, index: usize, records: &[TemporalMotionBlock]) -> crate::Result<()> => {
+            let err = || crate::DecodeHeaderStateError::InvalidInterTemporalMotionState;
+            self.0.bands.get(index).ok_or_else(err)?.building.lock().as_mut().ok_or_else(err)?.record_blocks(records)
         };
-        if let Some(field) = publication.field.get_mut().and_then(Option::take) {
-            *publication.spare_field.get_mut() = Some(field);
-        }
-        for slot in &mut publication.bands {
-            if let Some(band) = slot.ready.get_mut().and_then(Option::take)
-                && !band.is_field_view()
-            {
-                *slot.building.get_mut() = Some(band);
+
+        pub(crate) fn publish_builder_band(&self, index: usize) => {
+            if let Some(slot) = self.0.bands.get(index) && let Some(band) = slot.building.lock().take() {
+                let _ = slot.ready.set(Some(band.into_shared()));
             }
-            slot.ready.reset();
-        }
-        if let Some(field) = publication.spare_field.get_mut().as_mut() {
-            let Some(field) = Arc::get_mut(field) else {
-                return false;
-            };
-            field.retire_bands();
-        }
-        if publication.bands.iter_mut().any(|slot| {
-            slot.building
-                .get_mut()
-                .as_mut()
-                .is_some_and(|band| !band.is_exclusive())
-        }) {
-            return false;
-        }
-        publication.field.reset();
-        publication.metadata.reset();
-        true
-    }
+        };
 
-    pub(crate) fn reset_layout(&mut self, layout: MotionFieldLayout) -> crate::Result<()> {
-        let publication = Arc::get_mut(&mut self.0)
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        publication.layout = layout;
-        if publication.bands.len() < layout.band_count() {
-            publication
-                .bands
-                .resize_with(layout.band_count(), MotionBandSlot::new);
-        }
-        Ok(())
-    }
+        pub(crate) fn publish_whole_from_bands(&self) => {
+            if self.0.field.get().is_some() { return; }
+            let Some(metadata) = self.metadata() else { self.fail(); return; };
+            if (0..self.0.layout.band_count()).any(|i| self.band(i).is_none()) { self.fail(); return; }
+            let Some(mut field) = self.0.spare_field.lock().take() else { self.fail(); return; };
+            let valid = Arc::get_mut(&mut field).is_some_and(|s| s.reset_from_bands(self.0.layout, metadata, (0..self.0.layout.band_count()).filter_map(|i| self.band(i).cloned())));
+            if valid { let _ = self.0.field.set(Some(field)); } else { *self.0.spare_field.lock() = Some(field); self.fail(); }
+        };
 
-    pub(crate) fn fail(&self) {
-        let _ = self.0.metadata.set(None);
-        for band in self.0.bands.iter().take(self.0.layout.band_count()) {
-            let _ = band.ready.set(None);
-        }
-        let _ = self.0.field.set(None);
-    }
+        pub(crate) fn try_retire(&mut self) -> bool => {
+            let Some(p) = Arc::get_mut(&mut self.0) else { return false; };
+            if let Some(f) = p.field.get_mut().and_then(Option::take) { *p.spare_field.get_mut() = Some(f); }
+            for slot in &mut p.bands {
+                if let Some(b) = slot.ready.get_mut().and_then(Option::take) && !b.is_field_view() { *slot.building.get_mut() = Some(b); }
+                slot.ready.reset();
+            }
+            if let Some(f) = p.spare_field.get_mut().as_mut() {
+                let Some(f) = Arc::get_mut(f) else { return false; };
+                f.retire_bands();
+            }
+            if p.bands.iter_mut().any(|s| s.building.get_mut().as_mut().is_some_and(|b| !b.is_exclusive())) { return false; }
+            p.field.reset();
+            p.metadata.reset();
+            true
+        };
 
-    pub(crate) fn field(&self) -> Option<&Arc<TemporalMotionField>> {
-        self.0.field.get().and_then(Option::as_ref)
-    }
+        pub(crate) fn reset_layout(&mut self, layout: MotionFieldLayout) -> crate::Result<()> => {
+            let p = Arc::get_mut(&mut self.0).ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
+            p.layout = layout;
+            if p.bands.len() < layout.band_count() { p.bands.resize_with(layout.band_count(), MotionBandSlot::new); }
+            Ok(())
+        };
 
-    pub(crate) fn wait_field(&self) {
-        let _ = self.0.field.wait();
-    }
+        pub(crate) fn fail(&self) => {
+            let _ = self.0.metadata.set(None);
+            for b in self.0.bands.iter().take(self.0.layout.band_count()) { let _ = b.ready.set(None); }
+            let _ = self.0.field.set(None);
+        };
 
-    pub(crate) fn layout(&self) -> MotionFieldLayout {
-        self.0.layout
-    }
-
-    pub(crate) fn metadata(&self) -> Option<&TemporalMotionFieldMetadata> {
-        self.0.metadata.get().and_then(Option::as_ref)
-    }
-
-    pub(crate) fn band(&self, index: usize) -> Option<&TemporalMotionBand> {
-        self.0
-            .bands
-            .get(index)?
-            .ready
-            .get()
-            .and_then(Option::as_ref)
-    }
-
-    pub(crate) fn band_publication(&self, index: usize) -> Option<&Option<TemporalMotionBand>> {
-        self.0.bands.get(index)?.ready.get()
-    }
-
-    pub(crate) fn metadata_settled(&self) -> bool {
-        self.0.metadata.is_set()
-    }
-
-    pub(crate) fn band_settled(&self, index: usize) -> bool {
-        index >= self.0.layout.band_count()
-            || self
-                .0
-                .bands
-                .get(index)
-                .is_none_or(|slot| slot.ready.is_set())
+        pub(crate) fn field(&self) -> Option<&Arc<TemporalMotionField>> => self.0.field.get().and_then(Option::as_ref);
+        pub(crate) fn wait_field(&self) => { let _ = self.0.field.wait(); };
+        pub(crate) fn layout(&self) -> MotionFieldLayout => self.0.layout;
+        pub(crate) fn metadata(&self) -> Option<&TemporalMotionFieldMetadata> => self.0.metadata.get().and_then(Option::as_ref);
+        pub(crate) fn band(&self, index: usize) -> Option<&TemporalMotionBand> => self.0.bands.get(index)?.ready.get().and_then(Option::as_ref);
+        pub(crate) fn band_publication(&self, index: usize) -> Option<&Option<TemporalMotionBand>> => self.0.bands.get(index)?.ready.get();
+        pub(crate) fn metadata_settled(&self) -> bool => self.0.metadata.is_set();
+        pub(crate) fn band_settled(&self, index: usize) -> bool => index >= self.0.layout.band_count() || self.0.bands.get(index).is_none_or(|s| s.ready.is_set());
     }
 }
 

@@ -12,476 +12,226 @@ use crate::pipeline::frame_progress::{DirectPlaneTarget, FrontierRows};
 
 const MAX_RETAINED_SCRATCH_SAMPLES: usize = 2 * 1024 * 1024;
 
-#[derive(Default)]
-pub(super) struct DepthBufs {
-    b8: Vec<u8>,
-    b16: Vec<u16>,
-}
-
-impl DepthBufs {
-    #[inline]
-    pub(super) fn get<T: ReconSample>(&mut self) -> &mut Vec<T> {
-        T::depth_vec(&mut self.b8, &mut self.b16)
+gen_structs! {
+    #[derive(Default)]
+    pub(super) struct DepthBufs { b8: Vec<u8>, b16: Vec<u16> }
+    #[derive(Default)]
+    pub(super) struct WorkerFilterScratch {
+        pub(super) ring: [DepthBufs; 3], pub(super) post_ccso: [DepthBufs; 3],
+        pub(super) overlap: [[DepthBufs; 2]; 3], pub(super) cdef: CdefStripScratch,
+        pub(super) lossless_saved: DepthBufs,
     }
-
-    fn is_bounded(&self) -> bool {
-        self.b8.capacity() <= MAX_RETAINED_SCRATCH_SAMPLES
-            && self.b16.capacity() <= MAX_RETAINED_SCRATCH_SAMPLES
-    }
-}
-
-#[derive(Default)]
-pub(super) struct WorkerFilterScratch {
-    pub(super) ring: [DepthBufs; 3],
-    pub(super) post_ccso: [DepthBufs; 3],
-    pub(super) overlap: [[DepthBufs; 2]; 3],
-    pub(super) cdef: CdefStripScratch,
-    pub(super) lossless_saved: DepthBufs,
-}
-
-impl WorkerFilterScratch {
-    fn is_bounded(&self) -> bool {
-        self.ring.iter().all(DepthBufs::is_bounded)
-            && self.post_ccso.iter().all(DepthBufs::is_bounded)
-            && self
-                .overlap
-                .iter()
-                .all(|pair| pair.iter().all(DepthBufs::is_bounded))
-            && self.lossless_saved.is_bounded()
-    }
+    #[derive(Default)]
+    pub(crate) struct StripeCarry[T: ReconSample] { planes: [PlaneBuf<T>; 3], rows: [Option<(usize, usize)>; 3], geoms: [(usize, usize, usize); 3] }
+    #[derive(Clone, Copy, Default)]
+    struct FringeMeta { width: usize, stride: usize, p_start: usize, p_end: usize, win_start: usize, win_end: usize, top_rows: usize }
+    #[derive(Default)]
+    pub(crate) struct StripeFringes[T: ReconSample] { planes: [PlaneBuf<T>; 3], meta: [Option<FringeMeta>; 3] }
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct StripMeta { pub(super) width: usize, pub(super) stride: usize, pub(super) frame_height: usize, pub(super) origin_y: usize, pub(super) rows: usize }
 }
 
 std::thread_local! {
-    static WORKER_FILTER_SCRATCH: std::cell::Cell<Option<Box<WorkerFilterScratch>>> =
-        const { std::cell::Cell::new(None) };
+    static WORKER_FILTER_SCRATCH: std::cell::Cell<Option<Box<WorkerFilterScratch>>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn with_bounded_tls_scratch<S: Default, R>(
-    key: &'static std::thread::LocalKey<std::cell::Cell<Option<Box<S>>>>,
-    is_bounded: fn(&S) -> bool,
-    f: impl FnOnce(&mut S) -> R,
-) -> R {
-    key.with(|slot| {
-        let mut scratch = slot.take().unwrap_or_default();
-        let result = f(&mut scratch);
-        if is_bounded(&scratch) {
-            slot.set(Some(scratch));
-        }
-        result
-    })
+impl DepthBufs {
+    def_fns! {
+        #[inline] pub(super) fn get[T: ReconSample](&mut self) -> &mut Vec<T> => T::depth_vec(&mut self.b8, &mut self.b16);
+        fn is_bounded(&self) -> bool => self.b8.capacity() <= MAX_RETAINED_SCRATCH_SAMPLES && self.b16.capacity() <= MAX_RETAINED_SCRATCH_SAMPLES;
+    }
 }
 
-pub(super) fn with_worker_filter_scratch<R>(f: impl FnOnce(&mut WorkerFilterScratch) -> R) -> R {
-    with_bounded_tls_scratch(&WORKER_FILTER_SCRATCH, WorkerFilterScratch::is_bounded, f)
-}
-
-/// Carries the last `<= margin` deblocked rows across consecutive stripes before
-/// `FrontierRows::release_rows` hands those rows to filter workers.
-#[derive(Default)]
-pub(crate) struct StripeCarry<T: ReconSample> {
-    planes: [PlaneBuf<T>; 3],
-    rows: [Option<(usize, usize)>; 3],
-    geoms: [(usize, usize, usize); 3],
+impl WorkerFilterScratch {
+    def_fns! {
+        fn is_bounded(&self) -> bool => self.ring.iter().all(DepthBufs::is_bounded)
+            && self.post_ccso.iter().all(DepthBufs::is_bounded)
+            && self.overlap.iter().all(|pair| pair.iter().all(DepthBufs::is_bounded))
+            && self.lossless_saved.is_bounded();
+    }
 }
 
 impl<T: ReconSample> StripeCarry<T> {
-    pub(crate) fn from_samples(mut samples: FramePlaneSamples<T>) -> Self {
-        Self {
+    def_fns! {
+        pub(crate) fn from_samples(mut samples: FramePlaneSamples<T>) -> Self => Self {
             planes: [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| samples.take(plane)),
-            rows: [None; 3],
-            geoms: [(0, 0, 0); 3],
-        }
+            rows: [None; 3], geoms: [(0, 0, 0); 3],
+        };
+        pub(crate) fn into_samples(self) -> FramePlaneSamples<T> => {
+            let [y, u, v] = self.planes;
+            FramePlaneSamples::new(y, Some(u), Some(v))
+        };
+        pub(crate) fn clear(&mut self) => {
+            for plane in &mut self.planes { plane.clear(); }
+            (self.rows, self.geoms) = ([None; 3], [(0, 0, 0); 3]);
+        };
+        fn overlap(&self, index: usize, geom: (usize, usize, usize), start: usize, end: usize) -> Option<(usize, core::ops::Range<usize>)> => {
+            let (carry_start, carry_end) = self.rows[index]?;
+            if self.geoms[index] != geom || start < carry_start || start >= carry_end { return None; }
+            let (stride, kept_end) = (geom.2, carry_end.min(end));
+            Some((kept_end, (start - carry_start).checked_mul(stride)?..(kept_end - carry_start).checked_mul(stride)?))
+        };
     }
-
-    pub(crate) fn into_samples(self) -> FramePlaneSamples<T> {
-        let [y, u, v] = self.planes;
-        FramePlaneSamples::new(y, Some(u), Some(v))
-    }
-
-    pub(crate) fn clear(&mut self) {
-        for plane in &mut self.planes {
-            plane.clear();
-        }
-        self.rows = [None; 3];
-        self.geoms = [(0, 0, 0); 3];
-    }
-
-    fn overlap(
-        &self,
-        index: usize,
-        geom: (usize, usize, usize),
-        start: usize,
-        end: usize,
-    ) -> Option<(usize, core::ops::Range<usize>)> {
-        let (carry_start, carry_end) = self.rows[index]?;
-        if self.geoms[index] != geom || start < carry_start || start >= carry_end {
-            return None;
-        }
-        let stride = geom.2;
-        let kept_end = carry_end.min(end);
-        let first = (start - carry_start).checked_mul(stride)?;
-        let last = (kept_end - carry_start).checked_mul(stride)?;
-        Some((kept_end, first..last))
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct FringeMeta {
-    width: usize,
-    stride: usize,
-    p_start: usize,
-    p_end: usize,
-    win_start: usize,
-    win_end: usize,
-    top_rows: usize,
-}
-
-/// Only the `<= margin` deblocked boundary rows immediately above and below one stripe.
-#[derive(Default)]
-pub(crate) struct StripeFringes<T: ReconSample> {
-    planes: [PlaneBuf<T>; 3],
-    meta: [Option<FringeMeta>; 3],
 }
 
 impl<T: ReconSample> StripeFringes<T> {
-    pub(super) fn from_samples(mut samples: FramePlaneSamples<T>) -> Self {
-        Self {
-            planes: [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| samples.take(plane)),
-            meta: [None; 3],
-        }
-    }
-
-    pub(super) fn into_samples(self) -> FramePlaneSamples<T> {
-        let [y, u, v] = self.planes;
-        FramePlaneSamples::new(y, Some(u), Some(v))
-    }
-
-    pub(crate) fn capture(
-        &mut self,
-        frame: &mut FrontierRows<T>,
-        carry: &mut StripeCarry<T>,
-        luma: (usize, usize),
-        margin: usize,
-        reads: [bool; 3],
-        skip: [bool; 3],
-    ) -> Result<()> {
-        let sub_y = usize::from(frame.info().pixel_format().subsampling_y());
-        let storage_height = frame.info().storage_luma_size().height();
-        if skip == [true; 3] && luma.1 >= storage_height {
-            self.meta = [None; 3];
-            carry.rows = [None; 3];
-            return frame
-                .release_rows(luma.1)
-                .then_some(())
-                .ok_or_else(lr_pipeline_state_error);
-        }
-        for (index, plane) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
-            let samples = &mut self.planes[index];
-            samples.clear();
-            self.meta[index] = None;
-            let Some((width, height)) = frame.plane_size(plane) else {
-                carry.rows[index] = None;
-                continue;
-            };
-            let stride = frame
-                .plane_stride(plane)
-                .ok_or_else(lr_pipeline_state_error)?;
-            let geom = (width, height, stride);
-            let shift = usize::from(plane != PlaneId::Y) * sub_y;
-            let p_start = luma.0 >> shift;
-            let p_end = luma.1.div_ceil(1 << shift);
-            if luma.0 >= luma.1 || p_start >= p_end || p_end > height {
-                return Err(lr_pipeline_state_error());
-            }
-            if !reads[index] {
-                carry.rows[index] = None;
-                continue;
-            }
-            let win_start = p_start.saturating_sub(margin);
-            let win_end = p_end.saturating_add(margin).min(height);
-            let alloc = |_| {
-                crate::error::DecodeError::from(ReconError::WorkspaceAllocationFailed {
-                    plane,
-                    context: "deblocked stripe fringes",
-                })
-            };
-            if !skip[index] {
-                let top_rows = p_start - win_start;
-                let bottom_rows = win_end - p_end;
-                samples
-                    .try_reserve_exact((top_rows + bottom_rows) * stride)
-                    .map_err(alloc)?;
-                if top_rows > 0 {
-                    let mut next = win_start;
-                    if let Some((kept, rows)) = carry.overlap(index, geom, win_start, p_start) {
-                        samples.append_samples(
-                            carry.planes[index]
-                                .get(rows)
-                                .ok_or_else(lr_pipeline_state_error)?,
-                        );
-                        next = kept;
-                    }
-                    if next < p_start {
-                        frame
-                            .append_rows(plane, next, p_start, samples)
-                            .ok_or_else(lr_pipeline_state_error)?;
-                    }
-                }
-                if bottom_rows > 0 {
-                    frame
-                        .append_rows(plane, p_end, win_end, samples)
-                        .ok_or_else(lr_pipeline_state_error)?;
-                }
-                self.meta[index] = Some(FringeMeta {
-                    width,
-                    stride,
-                    p_start,
-                    p_end,
-                    win_start,
-                    win_end,
-                    top_rows,
-                });
-            }
-            if luma.1 < storage_height {
-                let next_carry_start = p_end.saturating_sub(margin);
-                let overlap = carry.overlap(index, geom, next_carry_start, p_start);
-                let carried = &mut carry.planes[index];
-                let mut from = next_carry_start;
-                if let Some((kept, rows)) = overlap {
-                    let count = carried
-                        .get(rows.clone())
-                        .ok_or_else(lr_pipeline_state_error)?
-                        .len();
-                    carried.copy_within(rows, 0);
-                    carried.truncate(count);
-                    from = kept;
-                } else {
-                    carried.clear();
-                }
-                carried
-                    .try_reserve_exact((p_end - from) * stride)
-                    .map_err(alloc)?;
-                if from < p_end {
-                    frame
-                        .append_rows(plane, from, p_end, carried)
-                        .ok_or_else(lr_pipeline_state_error)?;
-                }
-                carry.rows[index] = Some((next_carry_start, p_end));
-                carry.geoms[index] = geom;
-            } else {
-                carry.rows[index] = None;
-            }
-        }
-        frame
-            .release_rows(luma.1)
-            .then_some(())
-            .ok_or_else(lr_pipeline_state_error)
-    }
-
-    #[inline]
-    pub(crate) fn row(&self, plane: PlaneId, y: usize) -> Option<&[T]> {
-        let meta = self.meta[plane.index()]?;
-        let local = if y >= meta.win_start && y < meta.p_start {
-            y - meta.win_start
-        } else if y >= meta.p_end && y < meta.win_end {
-            meta.top_rows + (y - meta.p_end)
-        } else {
-            return None;
+    def_fns! {
+        pub(super) fn from_samples(mut samples: FramePlaneSamples<T>) -> Self => Self {
+            planes: [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| samples.take(plane)), meta: [None; 3],
         };
-        let start = local.checked_mul(meta.stride)?;
-        self.planes[plane.index()].get(start..start.checked_add(meta.width)?)
+        pub(super) fn into_samples(self) -> FramePlaneSamples<T> => {
+            let [y, u, v] = self.planes;
+            FramePlaneSamples::new(y, Some(u), Some(v))
+        };
+        pub(crate) fn capture(&mut self, frame: &mut FrontierRows<T>, carry: &mut StripeCarry<T>, luma: (usize, usize), margin: usize, reads: [bool; 3], skip: [bool; 3]) -> Result<()> => {
+            let (sub_y, storage_height) = (usize::from(frame.info().pixel_format().subsampling_y()), frame.info().storage_luma_size().height());
+            if skip == [true; 3] && luma.1 >= storage_height {
+                (self.meta, carry.rows) = ([None; 3], [None; 3]);
+                return frame.release_rows(luma.1).then_some(()).ok_or_else(lr_pipeline_state_error);
+            }
+            for (index, plane) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
+                let samples = &mut self.planes[index];
+                samples.clear();
+                self.meta[index] = None;
+                let Some((width, height)) = frame.plane_size(plane) else { carry.rows[index] = None; continue; };
+                let stride = frame.plane_stride(plane).ok_or_else(lr_pipeline_state_error)?;
+                let (geom, shift) = ((width, height, stride), usize::from(plane != PlaneId::Y) * sub_y);
+                let (p_start, p_end) = (luma.0 >> shift, luma.1.div_ceil(1 << shift));
+                if luma.0 >= luma.1 || p_start >= p_end || p_end > height { return Err(lr_pipeline_state_error()); }
+                if !reads[index] { carry.rows[index] = None; continue; }
+                let (win_start, win_end) = (p_start.saturating_sub(margin), p_end.saturating_add(margin).min(height));
+                let alloc = |_| crate::error::DecodeError::from(ReconError::WorkspaceAllocationFailed { plane, context: "deblocked stripe fringes" });
+                if !skip[index] {
+                    let (top_rows, bottom_rows) = (p_start - win_start, win_end - p_end);
+                    samples.try_reserve_exact((top_rows + bottom_rows) * stride).map_err(alloc)?;
+                    if top_rows > 0 {
+                        let mut next = win_start;
+                        if let Some((kept, rows)) = carry.overlap(index, geom, win_start, p_start) {
+                            samples.append_samples(carry.planes[index].get(rows).ok_or_else(lr_pipeline_state_error)?);
+                            next = kept;
+                        }
+                        if next < p_start { frame.append_rows(plane, next, p_start, samples).ok_or_else(lr_pipeline_state_error)?; }
+                    }
+                    if bottom_rows > 0 { frame.append_rows(plane, p_end, win_end, samples).ok_or_else(lr_pipeline_state_error)?; }
+                    self.meta[index] = Some(FringeMeta { width, stride, p_start, p_end, win_start, win_end, top_rows });
+                }
+                if luma.1 < storage_height {
+                    let next_carry_start = p_end.saturating_sub(margin);
+                    let overlap = carry.overlap(index, geom, next_carry_start, p_start);
+                    let (carried, mut from) = (&mut carry.planes[index], next_carry_start);
+                    if let Some((kept, rows)) = overlap {
+                        let count = carried.get(rows.clone()).ok_or_else(lr_pipeline_state_error)?.len();
+                        carried.copy_within(rows, 0);
+                        carried.truncate(count);
+                        from = kept;
+                    } else { carried.clear(); }
+                    carried.try_reserve_exact((p_end - from) * stride).map_err(alloc)?;
+                    if from < p_end { frame.append_rows(plane, from, p_end, carried).ok_or_else(lr_pipeline_state_error)?; }
+                    (carry.rows[index], carry.geoms[index]) = (Some((next_carry_start, p_end)), geom);
+                } else { carry.rows[index] = None; }
+            }
+            frame.release_rows(luma.1).then_some(()).ok_or_else(lr_pipeline_state_error)
+        };
+        #[inline]
+        pub(crate) fn row(&self, plane: PlaneId, y: usize) -> Option<&[T]> => {
+            let m = self.meta[plane.index()]?;
+            let local = if y >= m.win_start && y < m.p_start { y - m.win_start } else if y >= m.p_end && y < m.win_end { m.top_rows + (y - m.p_end) } else { return None; };
+            let start = local.checked_mul(m.stride)?;
+            self.planes[plane.index()].get(start..start.checked_add(m.width)?)
+        };
+        #[inline]
+        fn slice_rows(&self, plane: PlaneId, base: usize, count: usize) -> Option<&[T]> => {
+            let s = self.meta[plane.index()]?.stride;
+            self.planes[plane.index()].get(base.checked_mul(s)?..base.checked_add(count)?.checked_mul(s)?)
+        };
+        #[inline]
+        pub(super) fn top_rows(&self, plane: PlaneId, y0: usize, y1: usize) -> Option<&[T]> => {
+            let m = self.meta[plane.index()]?;
+            (y0 >= m.win_start && y1 <= m.p_start && y0 <= y1).then(|| self.slice_rows(plane, y0 - m.win_start, y1 - y0))?
+        };
+        #[inline]
+        pub(super) fn bottom_rows(&self, plane: PlaneId, y0: usize, y1: usize) -> Option<&[T]> => {
+            let m = self.meta[plane.index()]?;
+            (y0 >= m.p_end && y1 <= m.win_end && y0 <= y1).then(|| self.slice_rows(plane, m.top_rows.checked_add(y0 - m.p_end)?, y1 - y0))?
+        };
+        #[inline]
+        pub(super) fn window_bounds(&self, plane: PlaneId, p_start: usize, p_end: usize) -> (usize, usize) =>
+            self.meta[plane.index()].map_or((p_start, p_end), |m| (m.win_start, m.win_end));
     }
-
-    #[inline]
-    fn slice_rows(&self, plane: PlaneId, base: usize, count: usize) -> Option<&[T]> {
-        let s = self.meta[plane.index()]?.stride;
-        self.planes[plane.index()]
-            .get(base.checked_mul(s)?..base.checked_add(count)?.checked_mul(s)?)
-    }
-
-    #[inline]
-    pub(super) fn top_rows(&self, plane: PlaneId, y0: usize, y1: usize) -> Option<&[T]> {
-        let m = self.meta[plane.index()]?;
-        (y0 >= m.win_start && y1 <= m.p_start && y0 <= y1)
-            .then(|| self.slice_rows(plane, y0 - m.win_start, y1 - y0))?
-    }
-
-    #[inline]
-    pub(super) fn bottom_rows(&self, plane: PlaneId, y0: usize, y1: usize) -> Option<&[T]> {
-        let m = self.meta[plane.index()]?;
-        (y0 >= m.p_end && y1 <= m.win_end && y0 <= y1)
-            .then(|| self.slice_rows(plane, m.top_rows.checked_add(y0 - m.p_end)?, y1 - y0))?
-    }
-
-    #[inline]
-    pub(super) fn window_bounds(
-        &self,
-        plane: PlaneId,
-        p_start: usize,
-        p_end: usize,
-    ) -> (usize, usize) {
-        self.meta[plane.index()].map_or((p_start, p_end), |m| (m.win_start, m.win_end))
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct StripMeta {
-    pub(super) width: usize,
-    pub(super) stride: usize,
-    pub(super) frame_height: usize,
-    pub(super) origin_y: usize,
-    pub(super) rows: usize,
 }
 
 impl StripMeta {
-    #[inline]
-    pub(super) fn strip<T: ReconSample>(self, buf: &mut DepthBufs) -> PlaneStrip<'_, T> {
-        PlaneStrip {
-            samples: &buf.get::<T>()[..self.rows * self.stride],
-            width: self.width,
-            stride: self.stride,
-            frame_height: self.frame_height,
-            origin_y: self.origin_y,
-            rows: self.rows,
-        }
+    def_fns! {
+        #[inline]
+        pub(super) fn strip[T: ReconSample](self, buf: &mut DepthBufs) -> PlaneStrip<'_, T> => PlaneStrip {
+            samples: &buf.get::<T>()[..self.rows * self.stride], width: self.width, stride: self.stride,
+            frame_height: self.frame_height, origin_y: self.origin_y, rows: self.rows,
+        };
+        #[inline]
+        pub(super) fn opt_strip[T: ReconSample](self, buf: &mut DepthBufs) -> Option<PlaneStrip<'_, T>> => (self.rows > 0).then(|| self.strip(buf));
+        #[inline]
+        pub(super) fn strip_mut[T: ReconSample](self, buf: &mut DepthBufs) -> Option<PlaneStripMut<'_, T>> => (self.rows > 0).then(|| PlaneStripMut {
+            samples: &mut buf.get::<T>()[..self.rows * self.stride], width: self.width, stride: self.stride,
+            frame_height: self.frame_height, origin_y: self.origin_y, rows: self.rows,
+        });
     }
+}
 
-    #[inline]
-    pub(super) fn opt_strip<T: ReconSample>(
-        self,
-        buf: &mut DepthBufs,
-    ) -> Option<PlaneStrip<'_, T>> {
-        (self.rows > 0).then(|| self.strip(buf))
-    }
-
-    #[inline]
-    pub(super) fn strip_mut<T: ReconSample>(
-        self,
-        buf: &mut DepthBufs,
-    ) -> Option<PlaneStripMut<'_, T>> {
-        (self.rows > 0).then(|| PlaneStripMut {
-            samples: &mut buf.get::<T>()[..self.rows * self.stride],
-            width: self.width,
-            stride: self.stride,
-            frame_height: self.frame_height,
-            origin_y: self.origin_y,
-            rows: self.rows,
+def_fns! {
+    pub(super) fn with_bounded_tls_scratch[S: Default, R](key: &'static std::thread::LocalKey<std::cell::Cell<Option<Box<S>>>>, is_bounded: fn(&S) -> bool, f: impl FnOnce(&mut S) -> R) -> R => {
+        key.with(|slot| {
+            let mut scratch = slot.take().unwrap_or_default();
+            let result = f(&mut scratch);
+            if is_bounded(&scratch) { slot.set(Some(scratch)); }
+            result
         })
-    }
-}
-
-#[inline]
-pub(super) fn ensure_slice<'a, T: ReconSample>(
-    buf: &'a mut Vec<T>,
-    len: usize,
-    plane: PlaneId,
-    context: &'static str,
-) -> Result<&'a mut [T]> {
-    if buf.len() < len {
-        buf.try_reserve(len - buf.len())
-            .map_err(|_| ReconError::WorkspaceAllocationFailed { plane, context })?;
-        buf.resize(len, T::default());
-    }
-    Ok(&mut buf[..len])
-}
-
-pub(super) fn stage_deblocked_rows<T: ReconSample>(
-    buf: &mut Vec<T>,
-    (y0, y1): (usize, usize),
-    dest: &DirectPlaneTarget<T>,
-    plane: PlaneId,
-    fringes: &StripeFringes<T>,
-    context: &'static str,
-) -> Result<()> {
-    let stride = dest.stride();
-    let rows = y1.saturating_sub(y0);
-    let out = ensure_slice(buf, rows * stride, plane, context)?;
-    if rows == 0 {
-        return Ok(());
-    }
-    let (oy, ey) = (dest.origin_y(), dest.end_y());
-    let mut dst_off = 0;
-    if y0 < oy {
-        let top_end = oy.min(y1);
-        let src = fringes
-            .top_rows(plane, y0, top_end)
-            .ok_or_else(lr_pipeline_state_error)?;
-        out[dst_off..dst_off + src.len()].copy_from_slice(src);
-        dst_off += src.len();
-    }
-    let mid_start = y0.max(oy);
-    let mid_end = y1.min(ey);
-    if mid_start < mid_end {
-        let off = (mid_start - oy) * stride;
-        let len = (mid_end - mid_start) * stride;
-        let src = dest
-            .samples()
-            .get(off..off + len)
-            .ok_or_else(lr_pipeline_state_error)?;
-        out[dst_off..dst_off + len].copy_from_slice(src);
-        dst_off += len;
-    }
-    if y1 > ey {
-        let bot_start = y0.max(ey);
-        let src = fringes
-            .bottom_rows(plane, bot_start, y1)
-            .ok_or_else(lr_pipeline_state_error)?;
-        out[dst_off..dst_off + src.len()].copy_from_slice(src);
-    }
-    Ok(())
-}
-
-pub(super) fn copy_target_rows<T: ReconSample>(
-    dest: &DirectPlaneTarget<T>,
-    (y0, y1): (usize, usize),
-    buf: &mut Vec<T>,
-    plane: PlaneId,
-) -> Result<()> {
-    let (oy, ey, stride) = (dest.origin_y(), dest.end_y(), dest.stride());
-    if y0 < oy || y1 > ey || y0 > y1 {
-        return Err(lr_pipeline_state_error());
-    }
-    let len = (y1 - y0) * stride;
-    let out = ensure_slice(buf, len, plane, "post-CCSO LR source")?;
-    let off = (y0 - oy) * stride;
-    out.copy_from_slice(
-        dest.samples()
-            .get(off..off + len)
-            .ok_or_else(lr_pipeline_state_error)?,
-    );
-    Ok(())
-}
-
-#[inline]
-pub(super) fn target_strip<T: ReconSample>(target: &DirectPlaneTarget<T>) -> PlaneStrip<'_, T> {
-    let origin_y = target.origin_y();
-    PlaneStrip {
-        samples: target.samples(),
-        width: target.width(),
-        stride: target.stride(),
-        frame_height: target.frame_height(),
-        origin_y,
-        rows: target.end_y() - origin_y,
-    }
-}
-
-#[inline]
-pub(super) fn target_strip_mut<T: ReconSample>(
-    t: &mut DirectPlaneTarget<T>,
-) -> PlaneStripMut<'_, T> {
-    let (width, stride, frame_height, origin_y, rows) = (
-        t.width(),
-        t.stride(),
-        t.frame_height(),
-        t.origin_y(),
-        t.end_y() - t.origin_y(),
-    );
-    PlaneStripMut {
-        samples: t.samples_mut(),
-        width,
-        stride,
-        frame_height,
-        origin_y,
-        rows,
-    }
+    };
+    pub(super) fn with_worker_filter_scratch[R](f: impl FnOnce(&mut WorkerFilterScratch) -> R) -> R =>
+        with_bounded_tls_scratch(&WORKER_FILTER_SCRATCH, WorkerFilterScratch::is_bounded, f);
+    #[inline]
+    pub(super) fn ensure_slice['a, T: ReconSample](buf: &'a mut Vec<T>, len: usize, plane: PlaneId, context: &'static str) -> Result<&'a mut [T]> => {
+        if buf.len() < len {
+            buf.try_reserve(len - buf.len()).map_err(|_| ReconError::WorkspaceAllocationFailed { plane, context })?;
+            buf.resize(len, T::default());
+        }
+        Ok(&mut buf[..len])
+    };
+    pub(super) fn stage_deblocked_rows[T: ReconSample](buf: &mut Vec<T>, (y0, y1): (usize, usize), dest: &DirectPlaneTarget<T>, plane: PlaneId, fringes: &StripeFringes<T>, context: &'static str) -> Result<()> => {
+        let (stride, rows) = (dest.stride(), y1.saturating_sub(y0));
+        let out = ensure_slice(buf, rows * stride, plane, context)?;
+        if rows == 0 { return Ok(()); }
+        let ((oy, ey), mut dst_off) = ((dest.origin_y(), dest.end_y()), 0);
+        if y0 < oy {
+            let src = fringes.top_rows(plane, y0, oy.min(y1)).ok_or_else(lr_pipeline_state_error)?;
+            out[dst_off..dst_off + src.len()].copy_from_slice(src);
+            dst_off += src.len();
+        }
+        let (mid_start, mid_end) = (y0.max(oy), y1.min(ey));
+        if mid_start < mid_end {
+            let (off, len) = ((mid_start - oy) * stride, (mid_end - mid_start) * stride);
+            out[dst_off..dst_off + len].copy_from_slice(dest.samples().get(off..off + len).ok_or_else(lr_pipeline_state_error)?);
+            dst_off += len;
+        }
+        if y1 > ey {
+            let src = fringes.bottom_rows(plane, y0.max(ey), y1).ok_or_else(lr_pipeline_state_error)?;
+            out[dst_off..dst_off + src.len()].copy_from_slice(src);
+        }
+        Ok(())
+    };
+    pub(super) fn copy_target_rows[T: ReconSample](dest: &DirectPlaneTarget<T>, (y0, y1): (usize, usize), buf: &mut Vec<T>, plane: PlaneId) -> Result<()> => {
+        let (oy, ey, stride) = (dest.origin_y(), dest.end_y(), dest.stride());
+        if y0 < oy || y1 > ey || y0 > y1 { return Err(lr_pipeline_state_error()); }
+        let (len, off) = ((y1 - y0) * stride, (y0 - oy) * stride);
+        ensure_slice(buf, len, plane, "post-CCSO LR source")?.copy_from_slice(dest.samples().get(off..off + len).ok_or_else(lr_pipeline_state_error)?);
+        Ok(())
+    };
+    #[inline]
+    pub(super) fn target_strip[T: ReconSample](t: &DirectPlaneTarget<T>) -> PlaneStrip<'_, T> => PlaneStrip {
+        samples: t.samples(), width: t.width(), stride: t.stride(), frame_height: t.frame_height(), origin_y: t.origin_y(), rows: t.end_y() - t.origin_y(),
+    };
+    #[inline]
+    pub(super) fn target_strip_mut[T: ReconSample](t: &mut DirectPlaneTarget<T>) -> PlaneStripMut<'_, T> => {
+        let (width, stride, frame_height, origin_y, rows) = (t.width(), t.stride(), t.frame_height(), t.origin_y(), t.end_y() - t.origin_y());
+        PlaneStripMut { samples: t.samples_mut(), width, stride, frame_height, origin_y, rows }
+    };
 }

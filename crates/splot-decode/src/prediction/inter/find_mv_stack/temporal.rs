@@ -37,28 +37,127 @@ const MAX_FRAME_DISTANCE: i32 = 31;
 const REFMVS_LIMIT: i32 = (1 << 11) - 1;
 const MV_LIMIT: i32 = (1 << 16) - 1;
 const INVALID_TEMPORAL_REF: u8 = u8::MAX;
+const MAX_SORTED_REFS: usize = TIP_REF_FRAME as usize + 1;
 const RESTRICTED_TEMPORAL_REF: u8 = MAX_SORTED_REFS as u8;
 const DIV_MULT: [i32; 32] = [
     0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092,
     1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
 ];
 
+/// A `TemporalMotionCell` as stored in a motion field: `ref0, row0, col0, ref1, row1, col1`.
+pub type StoredTemporalCell = [u8; 6];
+pub(crate) type RefOrderHints = crate::reference::buffer::RefSlots<Option<u32>>;
+type PreparedProjections<'a> = splot_core::tile::InlineVec<
+    Option<PreparedTemporalProjection<'a>>,
+    { selection::MFMV_STACK_SIZE },
+>;
+
+pub_structs! {
+    /// Stored reference motion field for one decoded frame.
+    #[derive(Clone, Debug)]
+    pub struct TemporalMotionField {
+        width8: usize, height8: usize, band_rows8: usize, storage: TemporalMotionStorage,
+        is_inter: bool, is_switch: bool, frame_size: Option<(usize, usize)>,
+        ref_order_hints: RefOrderHints, spare_bands: Vec<TemporalMotionBand>,
+        cell_pool: Option<Arc<TemporalCellPool>>,
+    }
+    /// Fixed geometry of one frame's motion-field publication.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct MotionFieldLayout { width8: usize, height8: usize, band_rows8: usize }
+    /// Semantic metadata required to select and project a reference field.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct TemporalMotionFieldMetadata {
+        is_inter: bool, is_switch: bool, frame_size: Option<(usize, usize)>, ref_order_hints: RefOrderHints,
+    }
+    /// One recorded inter block's motion footprint for temporal motion-field storage.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct TemporalMotionBlock {
+        mi_row: usize, mi_col: usize, col8_end: usize, row8_end: usize,
+        current_order_hint: u32, ref_order_hints: [Option<u32>; 2], motion: TemporalBlockMotion,
+    }
+    /// Past/future reference pair for TIP temporal projection.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct TipReferencePair {
+        pub past_ref: i8, pub future_ref: i8,
+        pub(crate) past_offset: i32, pub(crate) future_offset: i32, pub(crate) ref_offset: i32,
+    }
+    /// Frame temporal motion-vector context and optional banded projection state.
+    #[derive(Debug)]
+    pub struct TemporalMvContext {
+        current_order_hint: u32, ref_order_hints: Vec<Option<u32>>, restricted_refs: u8,
+        field: ProjectedTemporalMotionField, trajectories: Option<TrajectoryState>,
+        trajectory_scratch: Option<TrajectoryState>, tip: Option<(TipReferencePair, [i64; 2])>,
+        banded: Option<BandedTemporalContext>, buffers: Option<Arc<DecodeBuffers>>,
+    }
+    /// Order-hint context for spatial MV scaling without full temporal trajectories.
+    #[derive(Clone, Copy)]
+    pub struct OrderHintMvContext<'a> {
+        current_order_hint: u32, ref_order_hints: &'a [Option<u32>], restricted_refs: u8,
+    }
+    /// Configuration parameters for temporal motion-field projection.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct TemporalProjectionConfig {
+        pub(crate) frame_size: (usize, usize), pub(crate) step: usize, pub(crate) unit_size8: usize,
+        pub(crate) enable_tip: bool, pub(crate) enable_trajectory: bool,
+        pub(crate) reduced: bool, pub(crate) bru_ref: Option<usize>,
+    }
+}
+
+fms_structs! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct CompressedTemporalMv { row: i8, col: i8 }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct TemporalMotionCell { ref_indices: [u8; 2], mvs: [CompressedTemporalMv; 2] }
+    #[derive(Clone, Copy)]
+    struct BlockRefs { slots: [u8; 2], swap: bool }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct ProjectedTemporalMotionCell { valid: bool, ref_offset: i16, mv: [i16; 2] }
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    struct ProjectedTemporalMotionField { width8: usize, height8: usize, cells: Vec<ProjectedTemporalMotionCell> }
+    struct ProjectedFieldBand['a] { cells: &'a mut [ProjectedTemporalMotionCell], width8: usize, height8: usize, row_base: usize }
+    struct PreparedTemporalProjection['a] { source: TemporalProjectionSource, field: &'a TemporalMotionField }
+    struct TemporalProjectionSource {
+        source_width8: usize, source_height8: usize, source_ref: usize, side: usize,
+        source_to_current: i32, targets: [ProjectionTarget; MAX_SORTED_REFS + 1],
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TemporalMotionStorage {
+    Contiguous(Vec<StoredTemporalCell>),
+    Bands(Vec<TemporalMotionBand>),
+}
+impl Default for TemporalMotionStorage {
+    fn default() -> Self {
+        Self::Contiguous(Vec::new())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CellMvWalk {
+    Fixed(MotionVector),
+    Warp(WarpSubMvWalk),
+}
+impl CellMvWalk {
+    fn next(&mut self) -> MotionVector {
+        match self {
+            Self::Fixed(mv) => *mv,
+            Self::Warp(w) => w.next(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CompressedTemporalMv {
-    row: i8,
-    col: i8,
+enum TemporalBlockMotion {
+    Mvs([MotionVector; 2]),
+    Warp0 { params: [i32; 6], mv1: MotionVector },
+    Warp1 { mv0: MotionVector, params: [i32; 6] },
+    WarpBoth([[i32; 6]; 2]),
 }
 
 impl CompressedTemporalMv {
     const ZERO: Self = Self { row: 0, col: 0 };
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct TemporalMotionCell {
-    ref_indices: [u8; 2],
-    mvs: [CompressedTemporalMv; 2],
-}
-
 impl Default for TemporalMotionCell {
     fn default() -> Self {
         Self {
@@ -67,23 +166,19 @@ impl Default for TemporalMotionCell {
         }
     }
 }
-
-/// A `TemporalMotionCell` as a field stores it, one list after the other: `ref0, row0, col0, ref1, row1, col1`, so a row of cells reads as bytes.
-pub type StoredTemporalCell = [u8; 6];
-
 impl TemporalMotionCell {
     const STORED_EMPTY: StoredTemporalCell =
         [INVALID_TEMPORAL_REF, 0, 0, INVALID_TEMPORAL_REF, 0, 0];
 
     fn store(self) -> StoredTemporalCell {
-        let [first, second] = self.mvs;
+        let [a, b] = self.mvs;
         [
             self.ref_indices[0],
-            first.row as u8,
-            first.col as u8,
+            a.row as u8,
+            a.col as u8,
             self.ref_indices[1],
-            second.row as u8,
-            second.col as u8,
+            b.row as u8,
+            b.col as u8,
         ]
     }
 
@@ -106,239 +201,146 @@ impl TemporalMotionCell {
     }
 }
 
-pub(crate) type RefOrderHints = crate::reference::buffer::RefSlots<Option<u32>>;
-
-fn empty_ref_order_hints() -> RefOrderHints {
-    RefOrderHints::default()
-}
-
-fn allocate_temporal_grid<T>(
-    mi_rows: usize,
-    mi_cols: usize,
-    fill: T,
-    pool: Option<&parking_lot::Mutex<Vec<Vec<T>>>>,
-) -> Option<(usize, usize, Vec<T>)>
-where
-    T: Clone + Send + 'static,
-{
-    let width8 = mi_cols.div_ceil(2);
-    let height8 = mi_rows.div_ceil(2);
-    let cells = width8.checked_mul(height8)?;
-    let mut grid = match pool {
-        Some(pool) => pool.lock().pop().unwrap_or_default(),
-        None => crate::support::reusable_scratch::take_pooled_vec(cells),
-    };
-    grid.try_reserve_exact(cells).ok()?;
-    grid.resize(cells, fill);
-    Some((width8, height8, grid))
-}
-
-fn recycle_temporal_motion_cells(
-    pool: Option<&TemporalCellPool>,
-    mut cells: Vec<StoredTemporalCell>,
-) {
-    match pool {
-        Some(pool) => {
-            cells.clear();
-            if cells.capacity() != 0 {
-                pool.lock().push(cells);
-            }
-        }
-        None => crate::support::reusable_scratch::recycle_pooled_vec(cells),
-    }
-}
-
-fn temporal_grid_index(width8: usize, height8: usize, y8: usize, x8: usize) -> Option<usize> {
-    if y8 >= height8 || x8 >= width8 {
-        return None;
-    }
-    Some(y8 * width8 + x8)
-}
-
-#[derive(Clone, Debug)]
-pub struct TemporalMotionField {
-    width8: usize,
-    height8: usize,
-    band_rows8: usize,
-    storage: TemporalMotionStorage,
-    is_inter: bool,
-    is_switch: bool,
-    frame_size: Option<(usize, usize)>,
-    ref_order_hints: RefOrderHints,
-    spare_bands: Vec<TemporalMotionBand>,
-    cell_pool: Option<Arc<TemporalCellPool>>,
-}
-
 impl PartialEq for TemporalMotionField {
-    fn eq(&self, other: &Self) -> bool {
-        self.width8 == other.width8
-            && self.height8 == other.height8
-            && self.band_rows8 == other.band_rows8
-            && self.storage == other.storage
-            && self.is_inter == other.is_inter
-            && self.is_switch == other.is_switch
-            && self.frame_size == other.frame_size
-            && self.ref_order_hints == other.ref_order_hints
-            && self.spare_bands == other.spare_bands
+    fn eq(&self, o: &Self) -> bool {
+        (
+            self.width8,
+            self.height8,
+            self.band_rows8,
+            &self.storage,
+            self.is_inter,
+            self.is_switch,
+            self.frame_size,
+            &self.ref_order_hints,
+            &self.spare_bands,
+        ) == (
+            o.width8,
+            o.height8,
+            o.band_rows8,
+            &o.storage,
+            o.is_inter,
+            o.is_switch,
+            o.frame_size,
+            &o.ref_order_hints,
+            &o.spare_bands,
+        )
     }
 }
-
 impl Eq for TemporalMotionField {}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum TemporalMotionStorage {
-    Contiguous(Vec<StoredTemporalCell>),
-    Bands(Vec<TemporalMotionBand>),
-}
-
-impl Default for TemporalMotionStorage {
-    fn default() -> Self {
-        Self::Contiguous(Vec::new())
-    }
-}
-
 impl Drop for TemporalMotionField {
     fn drop(&mut self) {
-        if let TemporalMotionStorage::Contiguous(cells) = core::mem::take(&mut self.storage) {
-            recycle_temporal_motion_cells(self.cell_pool.as_deref(), cells);
+        if let TemporalMotionStorage::Contiguous(c) = core::mem::take(&mut self.storage) {
+            recycle_temporal_motion_cells(self.cell_pool.as_deref(), c);
         }
     }
-}
-
-/// Fixed geometry of one frame's motion-field publication.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MotionFieldLayout {
-    width8: usize,
-    height8: usize,
-    band_rows8: usize,
 }
 
 impl MotionFieldLayout {
-    pub fn new(mi_rows: usize, mi_cols: usize, sb_h4: usize) -> Option<Self> {
-        let width8 = mi_cols.div_ceil(2);
-        let height8 = mi_rows.div_ceil(2);
-        let band_rows8 = sb_h4.checked_div(2)?;
-        (width8 > 0 && height8 > 0 && matches!(band_rows8, 8 | 16 | 32)).then_some(Self {
-            width8,
-            height8,
-            band_rows8,
-        })
+    fms_fns! {
+        /// Builds a validated motion-field layout from MI dimensions and superblock height.
+        pub fn new(mi_rows: usize, mi_cols: usize, sb_h4: usize) -> Option<Self> => {
+            let (width8, height8, band_rows8) = (mi_cols.div_ceil(2), mi_rows.div_ceil(2), sb_h4.checked_div(2)?);
+            (width8 > 0 && height8 > 0 && matches!(band_rows8, 8 | 16 | 32)).then_some(Self { width8, height8, band_rows8 })
+        };
+        pub(crate) const fn width8(self) -> usize => self.width8;
+        pub(crate) const fn height8(self) -> usize => self.height8;
+        pub(crate) const fn band_rows8(self) -> usize => self.band_rows8;
+        pub(crate) fn band_count(self) -> usize => self.height8.div_ceil(self.band_rows8);
+        pub(crate) fn rows8(self, index: usize) -> Range<usize> => {
+            let start = index.saturating_mul(self.band_rows8).min(self.height8);
+            start..start.saturating_add(self.band_rows8).min(self.height8)
+        };
     }
-
-    pub(crate) const fn width8(self) -> usize {
-        self.width8
-    }
-
-    pub(crate) const fn height8(self) -> usize {
-        self.height8
-    }
-
-    pub(crate) const fn band_rows8(self) -> usize {
-        self.band_rows8
-    }
-
-    pub(crate) fn band_count(self) -> usize {
-        self.height8.div_ceil(self.band_rows8)
-    }
-
-    pub(crate) fn rows8(self, index: usize) -> Range<usize> {
-        let start = index.saturating_mul(self.band_rows8).min(self.height8);
-        start..start.saturating_add(self.band_rows8).min(self.height8)
-    }
-}
-
-/// Semantic metadata required to select and project a reference field.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TemporalMotionFieldMetadata {
-    is_inter: bool,
-    is_switch: bool,
-    frame_size: Option<(usize, usize)>,
-    ref_order_hints: RefOrderHints,
 }
 
 impl TemporalMotionField {
-    pub(crate) fn empty() -> Self {
-        Self {
-            width8: 0,
-            height8: 0,
-            band_rows8: 8,
-            storage: TemporalMotionStorage::Contiguous(Vec::new()),
-            is_inter: false,
-            is_switch: false,
-            frame_size: None,
-            ref_order_hints: empty_ref_order_hints(),
-            spare_bands: Vec::new(),
-            cell_pool: None,
-        }
+    fms_fns! {
+        pub(crate) fn empty() -> Self => Self {
+            width8: 0, height8: 0, band_rows8: 8, storage: TemporalMotionStorage::Contiguous(Vec::new()),
+            is_inter: false, is_switch: false, frame_size: None, ref_order_hints: RefOrderHints::default(),
+            spare_bands: Vec::new(), cell_pool: None,
+        };
+        pub(crate) fn new_with_metadata(mi_rows: usize, mi_cols: usize, is_inter: bool, frame_size: (usize, usize), hints: &[Option<u32>]) -> Option<Self> => {
+            Self::new_with_metadata_in(mi_rows, mi_cols, is_inter, frame_size, hints, None)
+        };
+        pub(crate) fn new_with_metadata_in(mi_rows: usize, mi_cols: usize, is_inter: bool, frame_size: (usize, usize), hints: &[Option<u32>], cell_pool: Option<Arc<TemporalCellPool>>) -> Option<Self> => {
+            let (width8, height8, cells) = allocate_temporal_grid(mi_rows, mi_cols, TemporalMotionCell::STORED_EMPTY, cell_pool.as_deref())?;
+            let mut f = Self::empty();
+            (f.width8, f.height8, f.storage, f.is_inter, f.frame_size, f.cell_pool) = (width8, height8, TemporalMotionStorage::Contiguous(cells), is_inter, Some(frame_size), cell_pool);
+            f.ref_order_hints.extend_within(hints.iter().copied());
+            Some(f)
+        };
+        pub(crate) fn set_switch(&mut self, is_switch: bool) => { self.is_switch = is_switch; };
+        pub(crate) fn set_band_rows8(&mut self, band_rows8: usize) => { debug_assert!(matches!(band_rows8, 8 | 16 | 32)); self.band_rows8 = band_rows8; };
+        pub(crate) const fn layout(&self) -> MotionFieldLayout => MotionFieldLayout { width8: self.width8, height8: self.height8, band_rows8: self.band_rows8 };
+        pub(crate) fn metadata(&self) -> TemporalMotionFieldMetadata => TemporalMotionFieldMetadata {
+            is_inter: self.is_inter, is_switch: self.is_switch, frame_size: self.frame_size, ref_order_hints: self.ref_order_hints,
+        };
+        pub(crate) fn shared_bands(field: &Arc<Self>, mut sink: impl FnMut(TemporalMotionBand)) => {
+            let (layout, metadata) = (field.layout(), field.metadata());
+            let stride = layout.width8.saturating_mul(layout.band_rows8).max(1);
+            let TemporalMotionStorage::Contiguous(cells) = &field.storage else {
+                if let TemporalMotionStorage::Bands(bands) = &field.storage { bands.iter().cloned().for_each(sink); }
+                return;
+            };
+            for (i, chunk) in cells.chunks(stride).enumerate() {
+                let start = i.saturating_mul(stride);
+                sink(TemporalMotionBand { layout, metadata: metadata.clone(), row_base8: i.saturating_mul(layout.band_rows8), cells: BandCells::Shared(Arc::clone(field), start..start + chunk.len()) });
+            }
+        };
+        fn contiguous_cells(&self) -> &[StoredTemporalCell] => match &self.storage { TemporalMotionStorage::Contiguous(c) => c, TemporalMotionStorage::Bands(_) => &[] };
+        pub(crate) fn retire_bands(&mut self) => {
+            match &mut self.storage {
+                TemporalMotionStorage::Bands(b) => b.clear(),
+                TemporalMotionStorage::Contiguous(_) => {
+                    let bands = TemporalMotionStorage::Bands(core::mem::take(&mut self.spare_bands));
+                    if let TemporalMotionStorage::Contiguous(c) = core::mem::replace(&mut self.storage, bands) {
+                        recycle_temporal_motion_cells(self.cell_pool.take().as_deref(), c);
+                    }
+                }
+            }
+        };
+        pub(crate) fn replace_keeping_bands(&mut self, mut field: Self) => {
+            field.spare_bands = match &mut self.storage {
+                TemporalMotionStorage::Bands(b) => core::mem::take(b),
+                TemporalMotionStorage::Contiguous(_) => core::mem::take(&mut self.spare_bands),
+            };
+            field.spare_bands.clear();
+            *self = field;
+        };
+        pub(crate) fn reset_from_bands(&mut self, layout: MotionFieldLayout, m: &TemporalMotionFieldMetadata, bands: impl Iterator<Item = TemporalMotionBand>) -> bool => {
+            self.retire_bands();
+            let TemporalMotionStorage::Bands(storage) = &mut self.storage else { return false; };
+            storage.extend(bands.map(TemporalMotionBand::into_shared));
+            if storage.iter().try_fold(0usize, |n, b| n.checked_add(b.cells.cells().len())) != layout.width8.checked_mul(layout.height8) { return false; }
+            (self.width8, self.height8, self.band_rows8) = (layout.width8, layout.height8, layout.band_rows8);
+            (self.is_inter, self.is_switch, self.frame_size, self.ref_order_hints) = (m.is_inter, m.is_switch, m.frame_size, m.ref_order_hints);
+            true
+        };
+        pub(crate) fn metadata_only(layout: MotionFieldLayout, is_inter: bool, frame_size: (usize, usize), hints: &[Option<u32>]) -> Self => {
+            let mut f = Self::empty();
+            (f.width8, f.height8, f.band_rows8, f.is_inter, f.frame_size) = (layout.width8, layout.height8, layout.band_rows8, is_inter, Some(frame_size));
+            f.ref_order_hints.extend_within(hints.iter().copied());
+            f
+        };
+        pub(crate) fn record_block(&mut self, block: TemporalMotionBlock) => { self.record_blocks(core::slice::from_ref(&block)); };
+        /// Records a batch of inter motion blocks into this contiguous motion field.
+        pub fn record_blocks(&mut self, blocks: &[TemporalMotionBlock]) => {
+            let (w8, h8) = (self.width8, self.height8);
+            let cells = match &mut self.storage { TemporalMotionStorage::Contiguous(c) => c.as_mut_slice(), TemporalMotionStorage::Bands(_) => &mut [] };
+            record_motion_cells(cells, w8, 0..h8, &self.ref_order_hints, blocks);
+        };
     }
 
     #[cfg(test)]
     pub fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
         let (width8, height8, cells) =
             allocate_temporal_grid(mi_rows, mi_cols, TemporalMotionCell::STORED_EMPTY, None)?;
-        Some(Self {
-            width8,
-            height8,
-            band_rows8: 8,
-            storage: TemporalMotionStorage::Contiguous(cells),
-            is_inter: false,
-            is_switch: false,
-            frame_size: None,
-            ref_order_hints: empty_ref_order_hints(),
-            spare_bands: Vec::new(),
-            cell_pool: None,
-        })
-    }
-
-    pub(crate) fn new_with_metadata(
-        mi_rows: usize,
-        mi_cols: usize,
-        is_inter: bool,
-        frame_size: (usize, usize),
-        ref_order_hints: &[Option<u32>],
-    ) -> Option<Self> {
-        Self::new_with_metadata_in(
-            mi_rows,
-            mi_cols,
-            is_inter,
-            frame_size,
-            ref_order_hints,
-            None,
-        )
-    }
-
-    pub(crate) fn new_with_metadata_in(
-        mi_rows: usize,
-        mi_cols: usize,
-        is_inter: bool,
-        frame_size: (usize, usize),
-        ref_order_hints: &[Option<u32>],
-        cell_pool: Option<Arc<TemporalCellPool>>,
-    ) -> Option<Self> {
-        let (width8, height8, cells) = allocate_temporal_grid(
-            mi_rows,
-            mi_cols,
-            TemporalMotionCell::STORED_EMPTY,
-            cell_pool.as_deref(),
-        )?;
-        let mut owned_ref_order_hints = RefOrderHints::default();
-        owned_ref_order_hints.extend_within(ref_order_hints.iter().copied());
-        Some(Self {
-            width8,
-            height8,
-            band_rows8: 8,
-            storage: TemporalMotionStorage::Contiguous(cells),
-            is_inter,
-            is_switch: false,
-            frame_size: Some(frame_size),
-            ref_order_hints: owned_ref_order_hints,
-            spare_bands: Vec::new(),
-            cell_pool,
-        })
-    }
-
-    pub(crate) fn set_switch(&mut self, is_switch: bool) {
-        self.is_switch = is_switch;
+        let mut f = Self::empty();
+        f.width8 = width8;
+        f.height8 = height8;
+        f.storage = TemporalMotionStorage::Contiguous(cells);
+        Some(f)
     }
 
     #[cfg(test)]
@@ -353,28 +355,6 @@ impl TemporalMotionField {
         self.ref_order_hints = RefOrderHints::default();
         self.ref_order_hints
             .extend_within(ref_order_hints.iter().copied());
-    }
-
-    pub(crate) fn set_band_rows8(&mut self, band_rows8: usize) {
-        debug_assert!(matches!(band_rows8, 8 | 16 | 32));
-        self.band_rows8 = band_rows8;
-    }
-
-    pub(crate) const fn layout(&self) -> MotionFieldLayout {
-        MotionFieldLayout {
-            width8: self.width8,
-            height8: self.height8,
-            band_rows8: self.band_rows8,
-        }
-    }
-
-    pub(crate) fn metadata(&self) -> TemporalMotionFieldMetadata {
-        TemporalMotionFieldMetadata {
-            is_inter: self.is_inter,
-            is_switch: self.is_switch,
-            frame_size: self.frame_size,
-            ref_order_hints: self.ref_order_hints,
-        }
     }
 
     #[cfg(test)]
@@ -396,100 +376,6 @@ impl TemporalMotionField {
                 cells: BandCells::Owned(cells.to_vec()),
             })
             .collect()
-    }
-
-    pub(crate) fn shared_bands(field: &Arc<Self>, mut sink: impl FnMut(TemporalMotionBand)) {
-        let layout = field.layout();
-        let metadata = field.metadata();
-        let stride = layout.width8.saturating_mul(layout.band_rows8).max(1);
-        let TemporalMotionStorage::Contiguous(cells) = &field.storage else {
-            if let TemporalMotionStorage::Bands(bands) = &field.storage {
-                bands.iter().cloned().for_each(sink);
-            }
-            return;
-        };
-        for (index, chunk) in cells.chunks(stride).enumerate() {
-            let start = index.saturating_mul(stride);
-            sink(TemporalMotionBand {
-                layout,
-                metadata: metadata.clone(),
-                row_base8: index.saturating_mul(layout.band_rows8),
-                cells: BandCells::Shared(Arc::clone(field), start..start + chunk.len()),
-            });
-        }
-    }
-
-    fn contiguous_cells(&self) -> &[StoredTemporalCell] {
-        match &self.storage {
-            TemporalMotionStorage::Contiguous(cells) => cells,
-            TemporalMotionStorage::Bands(_) => &[],
-        }
-    }
-
-    pub(crate) fn retire_bands(&mut self) {
-        match &mut self.storage {
-            TemporalMotionStorage::Bands(bands) => bands.clear(),
-            TemporalMotionStorage::Contiguous(_) => {
-                let bands = TemporalMotionStorage::Bands(core::mem::take(&mut self.spare_bands));
-                if let TemporalMotionStorage::Contiguous(cells) =
-                    core::mem::replace(&mut self.storage, bands)
-                {
-                    recycle_temporal_motion_cells(self.cell_pool.take().as_deref(), cells);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn replace_keeping_bands(&mut self, mut field: Self) {
-        field.spare_bands = match &mut self.storage {
-            TemporalMotionStorage::Bands(bands) => core::mem::take(bands),
-            TemporalMotionStorage::Contiguous(_) => core::mem::take(&mut self.spare_bands),
-        };
-        field.spare_bands.clear();
-        *self = field;
-    }
-
-    pub(crate) fn reset_from_bands(
-        &mut self,
-        layout: MotionFieldLayout,
-        metadata: &TemporalMotionFieldMetadata,
-        bands: impl Iterator<Item = TemporalMotionBand>,
-    ) -> bool {
-        self.retire_bands();
-        let TemporalMotionStorage::Bands(storage) = &mut self.storage else {
-            return false;
-        };
-        storage.extend(bands.map(TemporalMotionBand::into_shared));
-        let count = storage.iter().try_fold(0usize, |count, band| {
-            count.checked_add(band.cells.cells().len())
-        });
-        if count != layout.width8.checked_mul(layout.height8) {
-            return false;
-        }
-        self.width8 = layout.width8;
-        self.height8 = layout.height8;
-        self.band_rows8 = layout.band_rows8;
-        self.is_inter = metadata.is_inter;
-        self.is_switch = metadata.is_switch;
-        self.frame_size = metadata.frame_size;
-        self.ref_order_hints = metadata.ref_order_hints;
-        true
-    }
-
-    pub(crate) fn metadata_only(
-        layout: MotionFieldLayout,
-        is_inter: bool,
-        frame_size: (usize, usize),
-        hints: &[Option<u32>],
-    ) -> Self {
-        let mut field = Self::empty();
-        field.width8 = layout.width8;
-        field.height8 = layout.height8;
-        field.band_rows8 = layout.band_rows8;
-        field.is_inter = is_inter;
-        field.frame_size = Some(frame_size);
-        field.ref_order_hints.extend_within(hints.iter().copied());
-        field
     }
 
     #[cfg(test)]
@@ -523,19 +409,6 @@ impl TemporalMotionField {
         })
     }
 
-    pub(crate) fn record_block(&mut self, block: TemporalMotionBlock) {
-        self.record_blocks(core::slice::from_ref(&block));
-    }
-
-    pub fn record_blocks(&mut self, blocks: &[TemporalMotionBlock]) {
-        let (width8, height8) = (self.width8, self.height8);
-        let cells = match &mut self.storage {
-            TemporalMotionStorage::Contiguous(cells) => cells.as_mut_slice(),
-            TemporalMotionStorage::Bands(_) => &mut [],
-        };
-        record_motion_cells(cells, width8, 0..height8, &self.ref_order_hints, blocks);
-    }
-
     #[cfg(test)]
     fn cell(&self, y8: usize, x8: usize) -> Option<TemporalMotionCell> {
         self.row(y8)?.get(x8).copied().map(TemporalMotionCell::load)
@@ -566,307 +439,79 @@ impl TemporalMotionField {
     }
 }
 
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn record_motion_cells(
-    cells: &mut [StoredTemporalCell],
-    width8: usize,
-    band: Range<usize>,
-    hints: &[Option<u32>],
-    blocks: &[TemporalMotionBlock],
-) {
-    let mut refs = None;
-    for block in blocks {
-        let resolved = BlockRefs::reuse(&mut refs, block, hints);
-        let origin = block.mi_row >> 1;
-        let start = origin.max(band.start);
-        let end = block.row8_end.min(band.end);
-        let cols8 = (block.mi_col >> 1)..block.col8_end.min(width8);
-        if start >= end || cols8.is_empty() {
-            continue;
-        }
-        let first = (start - band.start) * width8 + cols8.start;
-        let end = (end - 1 - band.start) * width8 + cols8.end;
-        let Some(region) = cells.get_mut(first..end) else {
-            continue;
-        };
-        if let TemporalBlockMotion::Mvs(mvs) = block.motion {
-            let stored = temporal_cell_from_mvs(block, resolved, mvs).store();
-            if let [cell] = region {
-                *cell = stored;
-            } else {
-                for run in region.chunks_mut(width8) {
-                    crate::support::fill_mi_run(&mut run[..cols8.len()], stored);
-                }
-            }
-            continue;
-        }
-        let rows = region.chunks_mut(width8);
-        for (i8, run) in rows.enumerate() {
-            let mut walks =
-                block
-                    .motion
-                    .cell_walks(block.mi_row, block.mi_col, start - origin + i8);
-            for slot in &mut run[..cols8.len()] {
-                let mvs = walks.each_mut().map(CellMvWalk::next);
-                *slot = temporal_cell_from_mvs(block, resolved, mvs).store();
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CellMvWalk {
-    Fixed(MotionVector),
-    Warp(WarpSubMvWalk),
-}
-
-impl CellMvWalk {
-    fn next(&mut self) -> MotionVector {
-        match self {
-            Self::Fixed(mv) => *mv,
-            Self::Warp(walk) => walk.next(),
-        }
-    }
-}
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn temporal_cell_from_mvs(
-    block: &TemporalMotionBlock,
-    refs: BlockRefs,
-    mvs: [MotionVector; 2],
-) -> TemporalMotionCell {
-    let list = |index: usize| {
-        block.ref_order_hints[index]?;
-        let mv = mvs[index];
-        (mv.row.abs() <= REFMVS_LIMIT && mv.col.abs() <= REFMVS_LIMIT)
-            .then(|| (refs.slots[index], compress_tmvp_mv(mv)))
-    };
-    let ((a, first), (b, second)) = match (list(0), list(1)) {
-        (Some(a), Some(b)) if refs.swap => (b, a),
-        (Some(a), Some(b)) => (a, b),
-        (Some(only), None) | (None, Some(only)) => (only, only),
-        (None, None) => return TemporalMotionCell::default(),
-    };
-    TemporalMotionCell {
-        ref_indices: [a, b],
-        mvs: [first, second],
-    }
-}
-
-fn temporal_lists_swap(block: &TemporalMotionBlock) -> bool {
-    let [Some(ref0), Some(ref1)] = block.ref_order_hints else {
-        return false;
-    };
-    let ref0 = i32::try_from(ref0).unwrap_or(i32::MAX);
-    let ref1 = i32::try_from(ref1).unwrap_or(i32::MAX);
-    let current = i32::try_from(block.current_order_hint).unwrap_or(i32::MAX);
-    let ref0_to_current = super::super::get_relative_dist(ref0, current);
-    let ref1_to_current = super::super::get_relative_dist(ref1, current);
-    let same_side = (ref0_to_current < 0 && ref1_to_current < 0)
-        || (ref0_to_current > 0 && ref1_to_current > 0);
-    if same_side {
-        super::super::get_relative_dist(ref0, ref1) < 0
-    } else {
-        ref0_to_current > 0 && ref1_to_current < 0
-    }
-}
-
-#[derive(Clone, Copy)]
-struct BlockRefs {
-    slots: [u8; 2],
-    swap: bool,
-}
-
 impl BlockRefs {
-    #[inline(never)]
-    fn resolve(block: &TemporalMotionBlock, ref_order_hints: &[Option<u32>]) -> Self {
-        Self {
-            slots: block.ref_order_hints.map(|hint| {
-                hint.and_then(|hint| {
-                    ref_order_hints
-                        .iter()
-                        .position(|&candidate| candidate == Some(hint))
-                })
-                .and_then(|index| u8::try_from(index).ok())
-                .unwrap_or(if hint == Some(RESTRICTED_ORDER_HINT) {
-                    RESTRICTED_TEMPORAL_REF
-                } else {
-                    INVALID_TEMPORAL_REF
-                })
+    fms_fns! {
+        #[inline(never)]
+        fn resolve(block: &TemporalMotionBlock, hints: &[Option<u32>]) -> Self => Self {
+            slots: block.ref_order_hints.map(|h| {
+                h.and_then(|h| hints.iter().position(|&c| c == Some(h))).and_then(|i| u8::try_from(i).ok())
+                    .unwrap_or(if h == Some(RESTRICTED_ORDER_HINT) { RESTRICTED_TEMPORAL_REF } else { INVALID_TEMPORAL_REF })
             }),
             swap: temporal_lists_swap(block),
-        }
+        };
+        #[inline]
+        fn reuse(memo: &mut Option<([Option<u32>; 2], u32, Self)>, block: &TemporalMotionBlock, hints: &[Option<u32>]) -> Self => match *memo {
+            Some((h, cur, refs)) if h == block.ref_order_hints && cur == block.current_order_hint => refs,
+            _ => { let refs = Self::resolve(block, hints); *memo = Some((block.ref_order_hints, block.current_order_hint, refs)); refs }
+        };
     }
-
-    #[inline]
-    fn reuse(
-        memo: &mut Option<([Option<u32>; 2], u32, Self)>,
-        block: &TemporalMotionBlock,
-        ref_order_hints: &[Option<u32>],
-    ) -> Self {
-        match *memo {
-            Some((hints, current, refs))
-                if hints == block.ref_order_hints && current == block.current_order_hint =>
-            {
-                refs
-            }
-            _ => {
-                let refs = Self::resolve(block, ref_order_hints);
-                *memo = Some((block.ref_order_hints, block.current_order_hint, refs));
-                refs
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TemporalMotionBlock {
-    mi_row: usize,
-    mi_col: usize,
-    col8_end: usize,
-    row8_end: usize,
-    current_order_hint: u32,
-    ref_order_hints: [Option<u32>; 2],
-    motion: TemporalBlockMotion,
 }
 
 impl TemporalMotionBlock {
-    /// The `(MiRow, MiCol)` of the record's top-left unit.
-    pub const fn origin(&self) -> (usize, usize) {
-        (self.mi_row, self.mi_col)
-    }
-
-    pub(crate) fn push_merged(records: &mut Vec<Self>, first: usize, record: Self) {
-        let merged = records.len() > first
-            && records
-                .last_mut()
-                .is_some_and(|last| last.extend_right(&record));
-        if !merged {
-            records.push(record);
-        }
-    }
-
-    fn extend_right(&mut self, next: &Self) -> bool {
-        let fits = matches!(self.motion, TemporalBlockMotion::Mvs(_))
-            && self.motion == next.motion
-            && self.ref_order_hints == next.ref_order_hints
-            && self.current_order_hint == next.current_order_hint
-            && self.mi_row == next.mi_row
-            && self.row8_end == next.row8_end
-            && next.mi_col.is_multiple_of(2)
-            && self.col8_end == next.mi_col >> 1;
-        if fits {
-            self.col8_end = next.col8_end;
-        }
-        fits
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    #[inline]
-    pub fn new(
-        mi_row: usize,
-        mi_col: usize,
-        n4w: usize,
-        n4h: usize,
-        mi_rows: usize,
-        mi_cols: usize,
-        current_order_hint: u32,
-        ref_order_hints: [Option<u32>; 2],
-        mvs: [MotionVector; 2],
-        warp_params: [Option<[i32; 6]>; 2],
-    ) -> Self {
-        let cell_end = |start: usize, len: usize, limit: usize| {
-            let extent = start
-                .checked_add(len)
-                .map_or(0, |end| end.min(limit).saturating_sub(start));
-            (start >> 1) + extent.div_ceil(2)
+    fms_fns! {
+        /// The `(MiRow, MiCol)` of the record's top-left unit.
+        pub const fn origin(&self) -> (usize, usize) => (self.mi_row, self.mi_col);
+        pub(crate) fn push_merged(records: &mut Vec<Self>, first: usize, record: Self) => {
+            if !(records.len() > first && records.last_mut().is_some_and(|l| l.extend_right(&record))) { records.push(record); }
         };
-        Self {
-            mi_row,
-            mi_col,
-            col8_end: cell_end(mi_col, n4w, mi_cols),
-            row8_end: cell_end(mi_row, n4h, mi_rows),
-            current_order_hint,
-            ref_order_hints,
-            motion: TemporalBlockMotion::new(mvs, warp_params),
-        }
+        fn extend_right(&mut self, next: &Self) -> bool => {
+            let fits = matches!(self.motion, TemporalBlockMotion::Mvs(_)) && self.motion == next.motion
+                && self.ref_order_hints == next.ref_order_hints && self.current_order_hint == next.current_order_hint
+                && self.mi_row == next.mi_row && self.row8_end == next.row8_end
+                && next.mi_col.is_multiple_of(2) && self.col8_end == next.mi_col >> 1;
+            if fits { self.col8_end = next.col8_end; }
+            fits
+        };
+        /// Builds a temporal motion block record from block coordinates, references, and motion.
+        #[expect(clippy::too_many_arguments)]
+        #[inline]
+        pub fn new(mi_row: usize, mi_col: usize, n4w: usize, n4h: usize, mi_rows: usize, mi_cols: usize, current_order_hint: u32, ref_order_hints: [Option<u32>; 2], mvs: [MotionVector; 2], warp_params: [Option<[i32; 6]>; 2]) -> Self => {
+            let end = |s: usize, l: usize, lim: usize| (s >> 1) + s.checked_add(l).map_or(0, |e| e.min(lim).saturating_sub(s)).div_ceil(2);
+            Self { mi_row, mi_col, col8_end: end(mi_col, n4w, mi_cols), row8_end: end(mi_row, n4h, mi_rows), current_order_hint, ref_order_hints, motion: TemporalBlockMotion::new(mvs, warp_params) }
+        };
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TemporalBlockMotion {
-    Mvs([MotionVector; 2]),
-    Warp0 { params: [i32; 6], mv1: MotionVector },
-    Warp1 { mv0: MotionVector, params: [i32; 6] },
-    WarpBoth([[i32; 6]; 2]),
 }
 
 impl TemporalBlockMotion {
-    fn new(mvs: [MotionVector; 2], warp_params: [Option<[i32; 6]>; 2]) -> Self {
-        match warp_params {
+    fms_fns! {
+        fn new(mvs: [MotionVector; 2], warp_params: [Option<[i32; 6]>; 2]) -> Self => match warp_params {
             [None, None] => Self::Mvs(mvs),
-            [Some(params), None] => Self::Warp0 {
-                params,
-                mv1: mvs[1],
-            },
-            [None, Some(params)] => Self::Warp1 {
-                mv0: mvs[0],
-                params,
-            },
-            [Some(first), Some(second)] => Self::WarpBoth([first, second]),
-        }
+            [Some(params), None] => Self::Warp0 { params, mv1: mvs[1] },
+            [None, Some(params)] => Self::Warp1 { mv0: mvs[0], params },
+            [Some(a), Some(b)] => Self::WarpBoth([a, b]),
+        };
+        #[inline(always)]
+        fn cell_walks(self, mi_row: usize, mi_col: usize, i8: usize) -> [CellMvWalk; 2] => {
+            let warp = |p| CellMvWalk::Warp(WarpSubMvWalk::new(p, mi_row, mi_col, i8));
+            match self {
+                Self::Mvs(mvs) => mvs.map(CellMvWalk::Fixed),
+                Self::Warp0 { params, mv1 } => [warp(params), CellMvWalk::Fixed(mv1)],
+                Self::Warp1 { mv0, params } => [CellMvWalk::Fixed(mv0), warp(params)],
+                Self::WarpBoth(p) => p.map(warp),
+            }
+        };
     }
-
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    fn cell_walks(self, mi_row: usize, mi_col: usize, i8: usize) -> [CellMvWalk; 2] {
-        let warp = |params| CellMvWalk::Warp(WarpSubMvWalk::new(params, mi_row, mi_col, i8));
-        match self {
-            Self::Mvs(mvs) => mvs.map(CellMvWalk::Fixed),
-            Self::Warp0 { params, mv1 } => [warp(params), CellMvWalk::Fixed(mv1)],
-            Self::Warp1 { mv0, params } => [CellMvWalk::Fixed(mv0), warp(params)],
-            Self::WarpBoth(params) => params.map(warp),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct ProjectedTemporalMotionCell {
-    valid: bool,
-    ref_offset: i16,
-    mv: [i16; 2],
 }
 
 impl ProjectedTemporalMotionCell {
-    fn new(valid: bool, mv: MotionVector, ref_offset: i32) -> Self {
-        debug_assert!(i16::try_from(mv.row).is_ok() && i16::try_from(mv.col).is_ok());
-        debug_assert!(i16::try_from(ref_offset).is_ok());
-        Self {
-            valid,
-            ref_offset: ref_offset as i16,
-            mv: [mv.row as i16, mv.col as i16],
-        }
+    fms_fns! {
+        fn new(valid: bool, mv: MotionVector, ref_offset: i32) -> Self => {
+            debug_assert!(i16::try_from(mv.row).is_ok() && i16::try_from(mv.col).is_ok() && i16::try_from(ref_offset).is_ok());
+            Self { valid, ref_offset: ref_offset as i16, mv: [mv.row as i16, mv.col as i16] }
+        };
+        fn mv(self) -> MotionVector => MotionVector { row: i32::from(self.mv[0]), col: i32::from(self.mv[1]) };
+        fn ref_offset(self) -> i32 => i32::from(self.ref_offset);
     }
-
-    fn mv(self) -> MotionVector {
-        MotionVector {
-            row: i32::from(self.mv[0]),
-            col: i32::from(self.mv[1]),
-        }
-    }
-
-    fn ref_offset(self) -> i32 {
-        i32::from(self.ref_offset)
-    }
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct ProjectedTemporalMotionField {
-    width8: usize,
-    height8: usize,
-    cells: Vec<ProjectedTemporalMotionCell>,
 }
 
 impl Drop for ProjectedTemporalMotionField {
@@ -891,41 +536,6 @@ impl ProjectedTemporalMotionField {
         })
     }
 
-    fn reset(&mut self, mi_rows: usize, mi_cols: usize) -> crate::Result<()> {
-        self.width8 = mi_cols.div_ceil(2);
-        self.height8 = mi_rows.div_ceil(2);
-        let cells = self
-            .width8
-            .checked_mul(self.height8)
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        if self.cells.capacity() == 0 {
-            self.cells = crate::support::reusable_scratch::take_pooled_vec(cells);
-        }
-        self.cells
-            .try_reserve_exact(cells.saturating_sub(self.cells.len()))
-            .map_err(|_| {
-                crate::DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed {
-                    plane: splot_recon::PlaneId::Y,
-                    context: "inter projected temporal motion field",
-                })
-            })?;
-        self.cells.clear();
-        self.cells
-            .resize(cells, ProjectedTemporalMotionCell::default());
-        Ok(())
-    }
-
-    fn cell(&self, y8: usize, x8: usize) -> Option<ProjectedTemporalMotionCell> {
-        self.cells
-            .get(temporal_grid_index(self.width8, self.height8, y8, x8)?)
-            .copied()
-    }
-
-    fn row(&self, y8: usize) -> Option<&[ProjectedTemporalMotionCell]> {
-        let start = temporal_grid_index(self.width8, self.height8, y8, 0)?;
-        self.cells.get(start..start + self.width8)
-    }
-
     #[cfg(test)]
     fn set(&mut self, y8: usize, x8: usize, mv: MotionVector, ref_offset: i32, valid: bool) {
         let Some(index) = temporal_grid_index(self.width8, self.height8, y8, x8) else {
@@ -935,155 +545,186 @@ impl ProjectedTemporalMotionField {
             *cell = ProjectedTemporalMotionCell::new(valid, mv, ref_offset);
         }
     }
-}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TipReferencePair {
-    pub past_ref: i8,
-    pub future_ref: i8,
-    pub(crate) past_offset: i32,
-    pub(crate) future_offset: i32,
-    pub(crate) ref_offset: i32,
-}
-
-fn tip_projection(references: TipReferencePair) -> (TipReferencePair, [i64; 2]) {
-    let scale = |offset| i64::from(clamped_tmvp_factor(offset, references.ref_offset));
-    let past = scale(references.past_offset);
-    (references, [past, scale(references.future_offset)])
-}
-
-#[derive(Debug)]
-pub struct TemporalMvContext {
-    current_order_hint: u32,
-    ref_order_hints: Vec<Option<u32>>,
-    restricted_refs: u8,
-    field: ProjectedTemporalMotionField,
-    trajectories: Option<TrajectoryState>,
-    trajectory_scratch: Option<TrajectoryState>,
-    tip: Option<(TipReferencePair, [i64; 2])>,
-    banded: Option<BandedTemporalContext>,
-    buffers: Option<Arc<DecodeBuffers>>,
-}
-
-fn list_ref_order_hint(
-    ref_order_hints: &[Option<u32>],
-    restricted_refs: u8,
-    index: usize,
-) -> Option<CompoundOrderHint> {
-    if u32::try_from(index)
-        .ok()
-        .and_then(|index| restricted_refs.checked_shr(index))
-        .is_some_and(|bits| bits & 1 != 0)
-    {
-        Some(CompoundOrderHint::Restricted)
-    } else {
-        ref_order_hints
-            .get(index)
-            .copied()
-            .flatten()
-            .map(CompoundOrderHint::reference)
+    fms_fns! {
+        fn reset(&mut self, mi_rows: usize, mi_cols: usize) -> crate::Result<()> => {
+            (self.width8, self.height8) = (mi_cols.div_ceil(2), mi_rows.div_ceil(2));
+            let cells = self.width8.checked_mul(self.height8).ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
+            if self.cells.capacity() == 0 { self.cells = crate::support::reusable_scratch::take_pooled_vec(cells); }
+            self.cells.try_reserve_exact(cells.saturating_sub(self.cells.len())).map_err(|_| crate::DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter projected temporal motion field" }))?;
+            self.cells.clear();
+            self.cells.resize(cells, ProjectedTemporalMotionCell::default());
+            Ok(())
+        };
+        fn cell(&self, y8: usize, x8: usize) -> Option<ProjectedTemporalMotionCell> => self.cells.get(temporal_grid_index(self.width8, self.height8, y8, x8)?).copied();
+        fn row(&self, y8: usize) -> Option<&[ProjectedTemporalMotionCell]> => { let s = temporal_grid_index(self.width8, self.height8, y8, 0)?; self.cells.get(s..s + self.width8) };
+        fn bands(&mut self, band_rows: usize) -> impl Iterator<Item = ProjectedFieldBand<'_>> => {
+            let (w8, h8) = (self.width8, self.height8);
+            self.cells.chunks_mut(band_rows.saturating_mul(w8).max(1)).enumerate().map(move |(i, cells)| ProjectedFieldBand { cells, width8: w8, height8: h8, row_base: i * band_rows })
+        };
     }
-}
-
-#[derive(Clone, Copy)]
-pub struct OrderHintMvContext<'a> {
-    current_order_hint: u32,
-    ref_order_hints: &'a [Option<u32>],
-    restricted_refs: u8,
 }
 
 impl<'a> OrderHintMvContext<'a> {
-    /// The context of a frame at `current_order_hint` over the per-list `ref_order_hints`, with bit `i` of `restricted_refs` set for a restricted list reference `i`.
-    pub const fn new(
-        current_order_hint: u32,
-        ref_order_hints: &'a [Option<u32>],
-        restricted_refs: u8,
-    ) -> Self {
-        Self {
-            current_order_hint,
-            ref_order_hints,
-            restricted_refs,
-        }
-    }
-
-    pub(super) fn derive_spatial_mv(
-        self,
-        dst_ref: i8,
-        candidate_ref: i8,
-        candidate_mv: MotionVector,
-    ) -> Option<MotionVector> {
-        let dst = usize::try_from(dst_ref).ok()?;
-        let candidate = usize::try_from(candidate_ref).ok()?;
-        let current = CompoundOrderHint::current(self.current_order_hint);
-        let distance = |index: usize| {
-            list_ref_order_hint(self.ref_order_hints, self.restricted_refs, index)
-                .map(|hint| hint.frame_distance_from(current))
+    fms_fns! {
+        /// Builds a frame order-hint MV context with restricted reference mask.
+        pub const fn new(current_order_hint: u32, ref_order_hints: &'a [Option<u32>], restricted_refs: u8) -> Self => Self { current_order_hint, ref_order_hints, restricted_refs };
+        pub(super) fn derive_spatial_mv(self, dst_ref: i8, cand_ref: i8, cand_mv: MotionVector) -> Option<MotionVector> => {
+            let cur = CompoundOrderHint::current(self.current_order_hint);
+            let dist = |r: i8| list_ref_order_hint(self.ref_order_hints, self.restricted_refs, usize::try_from(r).ok()?).map(|h| h.frame_distance_from(cur));
+            let (dd, cd) = (dist(dst_ref)?, dist(cand_ref)?);
+            ((dd > 0 && cd > 0) || (dd < 0 && cd < 0)).then(|| project_mv(cand_mv, dd.abs(), cd.abs()))
         };
-        let dst_distance = distance(dst)?;
-        let candidate_distance = distance(candidate)?;
-        let same_side = (dst_distance > 0 && candidate_distance > 0)
-            || (dst_distance < 0 && candidate_distance < 0);
-        same_side.then(|| project_mv(candidate_mv, dst_distance.abs(), candidate_distance.abs()))
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TemporalProjectionConfig {
-    pub(crate) frame_size: (usize, usize),
-    pub(crate) step: usize,
-    pub(crate) unit_size8: usize,
-    pub(crate) enable_tip: bool,
-    pub(crate) enable_trajectory: bool,
-    pub(crate) reduced: bool,
-    pub(crate) bru_ref: Option<usize>,
 }
 
 impl TemporalMvContext {
-    pub fn empty() -> Self {
-        Self {
-            current_order_hint: 0,
-            ref_order_hints: Vec::new(),
-            restricted_refs: 0,
-            field: ProjectedTemporalMotionField::default(),
-            trajectories: None,
-            trajectory_scratch: None,
-            tip: None,
-            banded: None,
-            buffers: None,
-        }
-    }
-
-    pub(crate) fn set_decode_buffers(&mut self, buffers: &Arc<DecodeBuffers>) {
-        if !self
-            .buffers
-            .as_ref()
-            .is_some_and(|existing| Arc::ptr_eq(existing, buffers))
-        {
-            self.buffers = Some(Arc::clone(buffers));
-        }
-    }
-
-    pub fn view(&self) -> TemporalMvView<'_> {
-        TemporalMvView {
+    fms_fns! {
+        /// Creates an empty temporal MV context.
+        pub fn empty() -> Self => Self {
+            current_order_hint: 0, ref_order_hints: Vec::new(), restricted_refs: 0,
+            field: ProjectedTemporalMotionField::default(), trajectories: None,
+            trajectory_scratch: None, tip: None, banded: None, buffers: None,
+        };
+        pub(crate) fn set_decode_buffers(&mut self, buffers: &Arc<DecodeBuffers>) => {
+            if !self.buffers.as_ref().is_some_and(|e| Arc::ptr_eq(e, buffers)) { self.buffers = Some(Arc::clone(buffers)); }
+        };
+        /// Returns a read-only view of this context.
+        pub fn view(&self) -> TemporalMvView<'_> => TemporalMvView {
             context: self,
-            trajectories: match &self.trajectories {
-                Some(state) => TrajectoryView::Whole(state),
-                None => TrajectoryView::None,
-            },
-        }
-    }
+            trajectories: match &self.trajectories { Some(s) => TrajectoryView::Whole(s), None => TrajectoryView::None },
+        };
+        pub(crate) fn acquire_band_trajectories(&self, band: usize) -> BandTrajectoriesGuard<'_> => BandTrajectoriesGuard {
+            context: self, band,
+            trajectories: self.banded.as_ref().and_then(|b| b.bands.get(band)).and_then(|s| s.trajectories.lock().take()),
+        };
 
-    pub(crate) fn acquire_band_trajectories(&self, band: usize) -> BandTrajectoriesGuard<'_> {
-        let trajectories = self
-            .banded
-            .as_ref()
-            .and_then(|banded| banded.bands.get(band))
-            .and_then(|slot| slot.trajectories.lock().take());
-        BandTrajectoriesGuard {
-            context: self,
-            band,
-            trajectories,
-        }
+        #[expect(clippy::too_many_arguments)]
+        pub(crate) fn refresh_from_references(
+            &mut self, backend: splot_core::simd::SimdBackend, mi_dims: (usize, usize), current_order_hint: u32,
+            config: TemporalProjectionConfig, ref_frame_idx: &[u32],
+            ref_state: &splot_core::headers::frame::ReferenceHeaderState, ref_motion_fields: &[Option<Arc<TemporalMotionField>>],
+        ) -> crate::Result<()> => {
+            let err = || crate::DecodeHeaderStateError::InvalidInterTemporalMotionState;
+            self.field.reset(mi_dims.0, mi_dims.1)?;
+            self.ref_order_hints.clear();
+            self.ref_order_hints.extend(ref_frame_idx.iter().map(|&s| reference_order_hint(s, ref_state)));
+            self.restricted_refs = restricted_reference_mask(ref_frame_idx, ref_state);
+            let mut meta = crate::reference::buffer::RefSlots::<Option<TemporalMotionFieldMetadata>>::default();
+            meta.extend_within(ref_motion_fields.iter().map(|f| f.as_ref().map(|f| f.metadata())));
+            let mut layouts = crate::reference::buffer::RefSlots::<Option<MotionFieldLayout>>::default();
+            layouts.extend_within(ref_motion_fields.iter().map(|f| f.as_ref().map(|f| f.layout())));
+            let projections = projection_queue(mi_dims, current_order_hint, config, ref_frame_idx, &self.ref_order_hints, &meta, &layouts);
+            let mut trajectories = if config.enable_trajectory {
+                Some(match self.trajectories.take().or_else(|| self.trajectory_scratch.take()) {
+                    Some(mut t) => { t.reset(mi_dims, self.ref_order_hints.len(), config.step, config.unit_size8).ok_or_else(err)?; t }
+                    None => TrajectoryState::new(mi_dims, self.ref_order_hints.len(), config.step, config.unit_size8).ok_or_else(err)?,
+                })
+            } else {
+                self.trajectory_scratch = self.trajectories.take().or_else(|| self.trajectory_scratch.take());
+                None
+            };
+            let mut prepared = PreparedProjections::default();
+            for p in projections.iter().copied() {
+                let slot = *ref_frame_idx.get(p.ref_index).ok_or_else(err)? as usize;
+                let sh = self.ref_order_hints.get(p.ref_index).copied().flatten().ok_or_else(err)?;
+                let (sf, sm) = (ref_motion_fields.get(slot).and_then(Option::as_deref).ok_or_else(err)?, meta.get(slot).and_then(Option::as_ref).ok_or_else(err)?);
+                let source = TemporalProjectionSource::new(sm, sf.layout(), sh, current_order_hint, p.ref_index, p.side, p.target_ref, &self.ref_order_hints).ok_or_else(err)?;
+                prepared.push(Some(PreparedTemporalProjection { source, field: sf })).ok_or_else(err)?;
+            }
+            run_band_projections(backend, &prepared, config, trajectories.as_mut(), &mut self.field)?;
+            (self.current_order_hint, self.trajectories, self.tip, self.banded) = (current_order_hint, trajectories, None, None);
+            Ok(())
+        };
+
+        #[expect(clippy::too_many_arguments)]
+        pub(crate) fn begin_banded_refresh(
+            &mut self, target_layout: MotionFieldLayout, current_order_hint: u32, config: TemporalProjectionConfig,
+            ref_frame_idx: &[u32], ref_state: &splot_core::headers::frame::ReferenceHeaderState,
+            ref_motion_metadata: &[Option<TemporalMotionFieldMetadata>], ref_motion_layouts: &[Option<MotionFieldLayout>],
+            tip: Option<TipReferencePair>, tip_mode: bool, fill_tip_holes: bool,
+        ) -> Option<TemporalBandPlan> => {
+            let mi_dims = (target_layout.height8().checked_mul(2)?, target_layout.width8().checked_mul(2)?);
+            (self.field.width8, self.field.height8) = (target_layout.width8(), target_layout.height8());
+            self.field.cells.clear();
+            self.ref_order_hints.clear();
+            self.ref_order_hints.extend(ref_frame_idx.iter().map(|&s| reference_order_hint(s, ref_state)));
+            self.restricted_refs = restricted_reference_mask(ref_frame_idx, ref_state);
+            let projections = projection_queue(mi_dims, current_order_hint, config, ref_frame_idx, &self.ref_order_hints, ref_motion_metadata, ref_motion_layouts);
+            let mut prepared = splot_core::tile::InlineVec::default();
+            for p in projections.iter().copied() {
+                let slot = usize::try_from(*ref_frame_idx.get(p.ref_index)?).ok()?;
+                let sh = self.ref_order_hints.get(p.ref_index).copied().flatten()?;
+                let (metadata, source_layout) = (ref_motion_metadata.get(slot)?.as_ref()?, ref_motion_layouts.get(slot)?.as_ref().copied()?);
+                if source_layout.band_rows8() != target_layout.band_rows8() { return None; }
+                let source = TemporalProjectionSource::new(metadata, source_layout, sh, current_order_hint, p.ref_index, p.side, p.target_ref, &self.ref_order_hints)?;
+                prepared.push(Some(ScheduledTemporalProjection { slot, source, source_layout }))?;
+            }
+            (self.current_order_hint, self.trajectories, self.tip) = (current_order_hint, None, tip.map(tip_projection));
+            let banded = self.banded.get_or_insert_with(|| BandedTemporalContext { layout: target_layout, bands: Vec::new() });
+            banded.layout = target_layout;
+            banded.bands.resize_with(banded.bands.len().max(target_layout.band_count()), TemporalBandSlot::default);
+            for band in &mut banded.bands {
+                if let Some(Some(mut res)) = band.published.take() {
+                    if res.spare_trajectories.is_none() {
+                        res.spare_trajectories = band.spare.get_mut().as_mut().and_then(|s| s.spare_trajectories.take());
+                    }
+                    *band.spare.get_mut() = Some(res);
+                }
+                if let Some(mut fields) = band.trajectories.get_mut().take() {
+                    if let Some(shared) = &self.buffers { shared.give_trajectory_fields(fields); }
+                    else { fields.clear(); band.spare.get_mut().get_or_insert_with(Default::default).spare_trajectories = Some(fields); }
+                }
+            }
+            Some(TemporalBandPlan { projections: prepared, config, layout: target_layout, tip, tip_mode, fill_tip_holes })
+        };
+
+        fn projected_cell(&self, y8: usize, x8: usize) -> Option<ProjectedTemporalMotionCell> => {
+            if let Some(b) = &self.banded { return b.cell(y8, x8); }
+            self.field.cell(y8, x8)
+        };
+        pub(crate) fn prepare_tip(&mut self, backend: splot_core::simd::SimdBackend, refs: TipReferencePair, step: usize, unit: usize, fill_holes: bool) -> crate::Result<()> => {
+            prepare_tip_field(backend, &mut self.field, refs, step.clamp(1, 2), unit, fill_holes)?;
+            self.tip = Some(tip_projection(refs));
+            Ok(())
+        };
+        pub(crate) fn fill_sampling_gaps(&mut self, step: usize, unit: usize) => { fill_temporal_sampling_gaps(&mut self.field, step, unit); };
+        pub(crate) fn order_hint_mv_context(&self) -> OrderHintMvContext<'_> => OrderHintMvContext::new(self.current_order_hint, &self.ref_order_hints, self.restricted_refs);
+        pub(crate) fn tip_references(&self) -> Option<TipReferencePair> => self.tip.map(|(r, _)| r);
+        pub(crate) fn tip_candidate(&self, y8: usize, x8: usize, base_mv: MotionVector) -> Option<[MotionVector; 2]> => self.tip_candidate_row(y8, base_mv)?(x8);
+        pub(crate) fn tip_candidate_row(&self, y8: usize, base_mv: MotionVector) -> Option<impl Fn(usize) -> Option<[MotionVector; 2]> + '_> => {
+            let (_, scales) = self.tip?;
+            let y8 = y8.min(self.field.height8.saturating_sub(1));
+            let row = match &self.banded { Some(b) => b.row(y8), None => self.field.row(y8) }?;
+            let last = self.field.width8.saturating_sub(1);
+            Some(move |x8: usize| {
+                let cell = row.get(x8.min(last))?;
+                let proj = if cell.valid { let mv = cell.mv(); [project_scaled(mv, scales[0]), project_scaled(mv, scales[1])] } else { [MotionVector::ZERO; 2] };
+                Some(proj.map(|mv| MotionVector { row: (mv.row + base_mv.row).clamp(-MV_LIMIT, MV_LIMIT), col: (mv.col + base_mv.col).clamp(-MV_LIMIT, MV_LIMIT) }))
+            })
+        };
+        pub(super) fn tip_spatial_mvs(&self, grid: &NeighbourMvGrid, block: &MvBlockContext, probe: RelativeProbe, cell: &NeighbourCell) -> Option<[MotionVector; 2]> => {
+            if cell.flags.ref_frame0() != TIP_REF_FRAME || cell.flags.ref_frame1().is_some() { return None; }
+            let (row, col, _) = probe.adjusted_target(block);
+            let ((row, col), shift) = ((usize::try_from(row).ok()?, usize::try_from(col).ok()?), 1 + usize::from(cell.flags.tip_size_16x16()));
+            let (br, bc) = (usize::try_from(cell.motion.base_r).ok()?, usize::try_from(cell.motion.base_c).ok()?);
+            let (row, col) = (br + ((row.checked_sub(br)? >> shift) << shift), bc + ((col.checked_sub(bc)? >> shift) << shift));
+            self.tip_candidate(row >> 1, col >> 1, grid.get(row as i32, col as i32)?.motion.sub_mv)
+        };
+        pub(super) fn tip_spatial_single_candidates(&self, grid: &NeighbourMvGrid, block: &MvBlockContext, probe: RelativeProbe, cell: &NeighbourCell) -> Option<[(i8, MotionVector); 2]> => {
+            let (refs, mvs) = (self.tip_references()?, self.tip_spatial_mvs(grid, block, probe, cell)?);
+            Some([(refs.past_ref, mvs[0]), (refs.future_ref, mvs[1])])
+        };
+        pub(super) fn derive_tip_base_mv(&self, references: [i8; 2], mvs: [MotionVector; 2]) -> Option<MotionVector> => {
+            let tip = self.tip_references()?;
+            if references != [tip.past_ref, tip.future_ref] { return None; }
+            let p = project_mv(MotionVector { row: mvs[0].row.saturating_sub(mvs[1].row), col: mvs[0].col.saturating_sub(mvs[1].col) }, tip.past_offset, tip.ref_offset);
+            Some(MotionVector { row: mvs[0].row.saturating_sub(p.row).clamp(-MV_LIMIT, MV_LIMIT), col: mvs[0].col.saturating_sub(p.col).clamp(-MV_LIMIT, MV_LIMIT) })
+        };
+        fn ref_relative_dist(&self, ref_frame: i8) -> Option<i32> => {
+            let hint = list_ref_order_hint(&self.ref_order_hints, self.restricted_refs, usize::try_from(ref_frame).ok()?)?;
+            Some(CompoundOrderHint::current(self.current_order_hint).relative_dist(hint))
+        };
     }
 
     #[cfg(test)]
@@ -1178,386 +819,9 @@ impl TemporalMvContext {
         Some(context)
     }
 
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn refresh_from_references(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-        mi_dimensions: (usize, usize),
-        current_order_hint: u32,
-        config: TemporalProjectionConfig,
-        ref_frame_idx: &[u32],
-        ref_state: &splot_core::headers::frame::ReferenceHeaderState,
-        ref_motion_fields: &[Option<Arc<TemporalMotionField>>],
-    ) -> crate::Result<()> {
-        let (mi_rows, mi_cols) = mi_dimensions;
-        self.field.reset(mi_rows, mi_cols)?;
-        self.ref_order_hints.clear();
-        self.ref_order_hints.extend(
-            ref_frame_idx
-                .iter()
-                .map(|&slot| reference_order_hint(slot, ref_state)),
-        );
-        self.restricted_refs = restricted_reference_mask(ref_frame_idx, ref_state);
-        let mut ref_motion_metadata =
-            crate::reference::buffer::RefSlots::<Option<TemporalMotionFieldMetadata>>::default();
-        ref_motion_metadata.extend_within(
-            ref_motion_fields
-                .iter()
-                .map(|field| field.as_ref().map(|field| field.metadata())),
-        );
-        let mut ref_motion_layouts =
-            crate::reference::buffer::RefSlots::<Option<MotionFieldLayout>>::default();
-        ref_motion_layouts.extend_within(
-            ref_motion_fields
-                .iter()
-                .map(|field| field.as_ref().map(|field| field.layout())),
-        );
-        let projections = projection_queue(
-            mi_dimensions,
-            current_order_hint,
-            config,
-            ref_frame_idx,
-            &self.ref_order_hints,
-            &ref_motion_metadata,
-            &ref_motion_layouts,
-        );
-        let mut trajectories = if config.enable_trajectory {
-            let trajectories = match self
-                .trajectories
-                .take()
-                .or_else(|| self.trajectory_scratch.take())
-            {
-                Some(mut trajectories) => {
-                    trajectories
-                        .reset(
-                            mi_dimensions,
-                            self.ref_order_hints.len(),
-                            config.step,
-                            config.unit_size8,
-                        )
-                        .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-                    trajectories
-                }
-                None => TrajectoryState::new(
-                    mi_dimensions,
-                    self.ref_order_hints.len(),
-                    config.step,
-                    config.unit_size8,
-                )
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?,
-            };
-            Some(trajectories)
-        } else {
-            self.trajectory_scratch = self
-                .trajectories
-                .take()
-                .or_else(|| self.trajectory_scratch.take());
-            None
-        };
-        let mut prepared = PreparedProjections::default();
-        for projection in projections.iter().copied() {
-            let slot = *ref_frame_idx
-                .get(projection.ref_index)
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-            let source_order_hint = self
-                .ref_order_hints
-                .get(projection.ref_index)
-                .copied()
-                .flatten()
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-            let source_field = ref_motion_fields
-                .get(slot as usize)
-                .and_then(Option::as_deref)
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-            let source_metadata = ref_motion_metadata
-                .get(slot as usize)
-                .and_then(Option::as_ref)
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-            let source = TemporalProjectionSource::new(
-                source_metadata,
-                source_field.layout(),
-                source_order_hint,
-                current_order_hint,
-                projection.ref_index,
-                projection.side,
-                projection.target_ref,
-                &self.ref_order_hints,
-            )
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-            prepared
-                .push(Some(PreparedTemporalProjection {
-                    source,
-                    field: source_field,
-                }))
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        }
-        run_band_projections(
-            backend,
-            &prepared,
-            config,
-            trajectories.as_mut(),
-            &mut self.field,
-        )?;
-        self.current_order_hint = current_order_hint;
-        self.trajectories = trajectories;
-        self.tip = None;
-        self.banded = None;
-        Ok(())
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn begin_banded_refresh(
-        &mut self,
-        target_layout: MotionFieldLayout,
-        current_order_hint: u32,
-        config: TemporalProjectionConfig,
-        ref_frame_idx: &[u32],
-        ref_state: &splot_core::headers::frame::ReferenceHeaderState,
-        ref_motion_metadata: &[Option<TemporalMotionFieldMetadata>],
-        ref_motion_layouts: &[Option<MotionFieldLayout>],
-        tip: Option<TipReferencePair>,
-        tip_mode: bool,
-        fill_tip_holes: bool,
-    ) -> Option<TemporalBandPlan> {
-        let mi_dimensions = (
-            target_layout.height8().checked_mul(2)?,
-            target_layout.width8().checked_mul(2)?,
-        );
-        self.field.width8 = target_layout.width8();
-        self.field.height8 = target_layout.height8();
-        self.field.cells.clear();
-        self.ref_order_hints.clear();
-        self.ref_order_hints.extend(
-            ref_frame_idx
-                .iter()
-                .map(|&slot| reference_order_hint(slot, ref_state)),
-        );
-        self.restricted_refs = restricted_reference_mask(ref_frame_idx, ref_state);
-        let projections = projection_queue(
-            mi_dimensions,
-            current_order_hint,
-            config,
-            ref_frame_idx,
-            &self.ref_order_hints,
-            ref_motion_metadata,
-            ref_motion_layouts,
-        );
-        let mut prepared = splot_core::tile::InlineVec::default();
-        for projection in projections.iter().copied() {
-            let slot = usize::try_from(*ref_frame_idx.get(projection.ref_index)?).ok()?;
-            let source_order_hint = self
-                .ref_order_hints
-                .get(projection.ref_index)
-                .copied()
-                .flatten()?;
-            let metadata = ref_motion_metadata.get(slot)?.as_ref()?;
-            let source_layout = ref_motion_layouts.get(slot)?.as_ref().copied()?;
-            if source_layout.band_rows8() != target_layout.band_rows8() {
-                return None;
-            }
-            let source = TemporalProjectionSource::new(
-                metadata,
-                source_layout,
-                source_order_hint,
-                current_order_hint,
-                projection.ref_index,
-                projection.side,
-                projection.target_ref,
-                &self.ref_order_hints,
-            )?;
-            prepared.push(Some(ScheduledTemporalProjection {
-                slot,
-                source,
-                source_layout,
-            }))?;
-        }
-        self.current_order_hint = current_order_hint;
-        self.trajectories = None;
-        self.tip = tip.map(tip_projection);
-        let banded = self.banded.get_or_insert_with(|| BandedTemporalContext {
-            layout: target_layout,
-            bands: Vec::new(),
-        });
-        banded.layout = target_layout;
-        banded.bands.resize_with(
-            banded.bands.len().max(target_layout.band_count()),
-            TemporalBandSlot::default,
-        );
-        for band in &mut banded.bands {
-            if let Some(Some(mut result)) = band.published.take() {
-                if result.spare_trajectories.is_none() {
-                    result.spare_trajectories = band
-                        .spare
-                        .get_mut()
-                        .as_mut()
-                        .and_then(|spare| spare.spare_trajectories.take());
-                }
-                *band.spare.get_mut() = Some(result);
-            }
-            if let Some(mut fields) = band.trajectories.get_mut().take() {
-                if let Some(shared) = &self.buffers {
-                    shared.give_trajectory_fields(fields);
-                } else {
-                    fields.clear();
-                    band.spare
-                        .get_mut()
-                        .get_or_insert_with(Default::default)
-                        .spare_trajectories = Some(fields);
-                }
-            }
-        }
-        Some(TemporalBandPlan {
-            projections: prepared,
-            config,
-            layout: target_layout,
-            tip,
-            tip_mode,
-            fill_tip_holes,
-        })
-    }
-
-    fn projected_cell(&self, y8: usize, x8: usize) -> Option<ProjectedTemporalMotionCell> {
-        if let Some(banded) = &self.banded {
-            return banded.cell(y8, x8);
-        }
-        self.field.cell(y8, x8)
-    }
-
-    pub(crate) fn prepare_tip(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-        references: TipReferencePair,
-        projection_step: usize,
-        tmvp_unit_size8: usize,
-        fill_holes: bool,
-    ) -> crate::Result<()> {
-        let projection_step = projection_step.clamp(1, 2);
-        prepare_tip_field(
-            backend,
-            &mut self.field,
-            references,
-            projection_step,
-            tmvp_unit_size8,
-            fill_holes,
-        )?;
-        self.tip = Some(tip_projection(references));
-        Ok(())
-    }
-
-    pub(crate) fn fill_sampling_gaps(&mut self, projection_step: usize, tmvp_unit_size8: usize) {
-        fill_temporal_sampling_gaps(&mut self.field, projection_step, tmvp_unit_size8);
-    }
-
     #[cfg(test)]
     pub(crate) fn tip_reference_pair(&self) -> Option<TipReferencePair> {
         tip_reference_pair_from_hints(self.current_order_hint, &self.ref_order_hints)
-    }
-
-    pub(crate) fn order_hint_mv_context(&self) -> OrderHintMvContext<'_> {
-        OrderHintMvContext::new(
-            self.current_order_hint,
-            &self.ref_order_hints,
-            self.restricted_refs,
-        )
-    }
-
-    pub(crate) fn tip_references(&self) -> Option<TipReferencePair> {
-        self.tip.map(|(references, _)| references)
-    }
-
-    pub(crate) fn tip_candidate(
-        &self,
-        y8: usize,
-        x8: usize,
-        base_mv: MotionVector,
-    ) -> Option<[MotionVector; 2]> {
-        self.tip_candidate_row(y8, base_mv)?(x8)
-    }
-
-    pub(crate) fn tip_candidate_row(
-        &self,
-        y8: usize,
-        base_mv: MotionVector,
-    ) -> Option<impl Fn(usize) -> Option<[MotionVector; 2]> + '_> {
-        let (_, scales) = self.tip?;
-        let y8 = y8.min(self.field.height8.saturating_sub(1));
-        let row = match &self.banded {
-            Some(banded) => banded.row(y8),
-            None => self.field.row(y8),
-        }?;
-        let last = self.field.width8.saturating_sub(1);
-        Some(move |x8: usize| {
-            let cell = row.get(x8.min(last))?;
-            let projected = if cell.valid {
-                let mv = cell.mv();
-                [project_scaled(mv, scales[0]), project_scaled(mv, scales[1])]
-            } else {
-                [MotionVector::ZERO; 2]
-            };
-            Some(projected.map(|mv| MotionVector {
-                row: (mv.row + base_mv.row).clamp(-MV_LIMIT, MV_LIMIT),
-                col: (mv.col + base_mv.col).clamp(-MV_LIMIT, MV_LIMIT),
-            }))
-        })
-    }
-
-    pub(super) fn tip_spatial_mvs(
-        &self,
-        grid: &NeighbourMvGrid,
-        block: &MvBlockContext,
-        probe: RelativeProbe,
-        cell: &NeighbourCell,
-    ) -> Option<[MotionVector; 2]> {
-        if cell.flags.ref_frame0() != TIP_REF_FRAME || cell.flags.ref_frame1().is_some() {
-            return None;
-        }
-        let (row, col, _) = probe.adjusted_target(block);
-        let (row, col) = (usize::try_from(row).ok()?, usize::try_from(col).ok()?);
-        let shift = 1 + usize::from(cell.flags.tip_size_16x16());
-        let base_r = usize::try_from(cell.motion.base_r).ok()?;
-        let base_c = usize::try_from(cell.motion.base_c).ok()?;
-        let row = base_r + ((row.checked_sub(base_r)? >> shift) << shift);
-        let col = base_c + ((col.checked_sub(base_c)? >> shift) << shift);
-        let base_cell = grid.get(row as i32, col as i32)?;
-        self.tip_candidate(row >> 1, col >> 1, base_cell.motion.sub_mv)
-    }
-
-    pub(super) fn tip_spatial_single_candidates(
-        &self,
-        grid: &NeighbourMvGrid,
-        block: &MvBlockContext,
-        probe: RelativeProbe,
-        cell: &NeighbourCell,
-    ) -> Option<[(i8, MotionVector); 2]> {
-        let refs = self.tip_references()?;
-        let mvs = self.tip_spatial_mvs(grid, block, probe, cell)?;
-        Some([(refs.past_ref, mvs[0]), (refs.future_ref, mvs[1])])
-    }
-
-    pub(super) fn derive_tip_base_mv(
-        &self,
-        references: [i8; 2],
-        mvs: [MotionVector; 2],
-    ) -> Option<MotionVector> {
-        let tip = self.tip_references()?;
-        if references != [tip.past_ref, tip.future_ref] {
-            return None;
-        }
-        let linear = MotionVector {
-            row: mvs[0].row.saturating_sub(mvs[1].row),
-            col: mvs[0].col.saturating_sub(mvs[1].col),
-        };
-        let projected = project_mv(linear, tip.past_offset, tip.ref_offset);
-        Some(MotionVector {
-            row: mvs[0]
-                .row
-                .saturating_sub(projected.row)
-                .clamp(-MV_LIMIT, MV_LIMIT),
-            col: mvs[0]
-                .col
-                .saturating_sub(projected.col)
-                .clamp(-MV_LIMIT, MV_LIMIT),
-        })
     }
 
     #[cfg(test)]
@@ -1595,334 +859,40 @@ impl TemporalMvContext {
         self.view()
             .derive_compound_spatial_mvs(dst_refs, candidate_ref, candidate_mv, y8, x8)
     }
-
-    fn ref_relative_dist(&self, ref_frame: i8) -> Option<i32> {
-        let index = usize::try_from(ref_frame).ok()?;
-        let hint = list_ref_order_hint(&self.ref_order_hints, self.restricted_refs, index)?;
-        Some(CompoundOrderHint::current(self.current_order_hint).relative_dist(hint))
-    }
-}
-
-fn reference_order_hint(
-    slot: u32,
-    ref_state: &splot_core::headers::frame::ReferenceHeaderState,
-) -> Option<u32> {
-    ref_state
-        .valid_facts(slot as usize)
-        .map(|f| f.order_hint)
-        .filter(|&hint| hint != RESTRICTED_ORDER_HINT)
-}
-
-/// Bit `i` set when list reference `i` names a valid restricted slot, which `reference_order_hints` reports as `None`.
-pub fn restricted_reference_mask(
-    ref_frame_idx: &[u32],
-    ref_state: &splot_core::headers::frame::ReferenceHeaderState,
-) -> u8 {
-    ref_frame_idx
-        .iter()
-        .enumerate()
-        .take(8)
-        .filter(|&(_, &slot)| {
-            ref_state
-                .valid_facts(slot as usize)
-                .is_some_and(|f| f.order_hint == RESTRICTED_ORDER_HINT)
-        })
-        .fold(0, |mask, (index, _)| mask | (1 << index))
-}
-
-pub fn reference_order_hints(
-    ref_frame_idx: &[u32],
-    ref_state: &splot_core::headers::frame::ReferenceHeaderState,
-) -> RefOrderHints {
-    let mut hints = RefOrderHints::default();
-    hints.extend_within(
-        ref_frame_idx
-            .iter()
-            .map(|&slot| reference_order_hint(slot, ref_state)),
-    );
-    hints
-}
-
-pub fn tip_reference_pair_from_hints(
-    current_order_hint: u32,
-    ref_order_hints: &[Option<u32>],
-) -> Option<TipReferencePair> {
-    let current = i32::try_from(current_order_hint).ok()?;
-    let mut sorted_buffer = [ReferenceOrderEntry::default(); MAX_SORTED_REFS];
-    let order = reference_order(ref_order_hints, current, &mut sorted_buffer);
-    let [past, future] = order.tip_pair()?;
-    let past_hint = past.order_hint();
-    let future_hint = future.order_hint();
-    let past_offset = super::super::get_relative_dist(current, past_hint);
-    let future_offset = super::super::get_relative_dist(current, future_hint);
-    let ref_offset = super::super::get_relative_dist(future_hint, past_hint).abs();
-    Some(TipReferencePair {
-        past_ref: i8::try_from(past.index).ok()?,
-        future_ref: i8::try_from(future.index).ok()?,
-        past_offset,
-        future_offset,
-        ref_offset: ref_offset.min(MAX_FRAME_DISTANCE),
-    })
-}
-
-const MAX_SORTED_REFS: usize = TIP_REF_FRAME as usize + 1;
-
-fn reference_order<'a>(
-    ref_order_hints: &[Option<u32>],
-    current: i32,
-    out: &'a mut [ReferenceOrderEntry; MAX_SORTED_REFS],
-) -> ReferenceOrder<'a> {
-    let mut len = 0;
-    for (index, hint) in ref_order_hints.iter().copied().enumerate() {
-        if len == MAX_SORTED_REFS {
-            break;
-        }
-        let Some(entry) = hint.and_then(|hint| ReferenceOrderEntry::new(index, hint)) else {
-            continue;
-        };
-        out[len] = entry;
-        len += 1;
-    }
-    ReferenceOrder::new(&mut out[..len], current)
-}
-
-fn fill_temporal_sampling_gaps(
-    field: &mut ProjectedTemporalMotionField,
-    step: usize,
-    tmvp_unit_size8: usize,
-) {
-    if step != 2 {
-        return;
-    }
-    debug_assert!(tmvp_unit_size8.max(1).is_power_of_two());
-    let unit_shift = tmvp_unit_size8.max(1).trailing_zeros();
-    let (width8, height8) = (field.width8, field.height8);
-    let next_in_unit = |a: usize| (a + 2) >> unit_shift == a >> unit_shift;
-    let Some(mut rest) = field.cells.get_mut(..width8 * height8) else {
-        return;
-    };
-    for y8 in (0..height8).step_by(2) {
-        let split = (2 * width8).min(rest.len());
-        let (pair, below) = core::mem::take(&mut rest).split_at_mut(split);
-        let (row, next_row) = pair.split_at_mut(width8.min(pair.len()));
-        let down = if next_in_unit(y8) {
-            below.get(..width8).unwrap_or_default()
-        } else {
-            &[]
-        };
-        for x8 in (0..width8).step_by(2) {
-            let anchor = row[x8];
-            if !anchor.valid {
-                continue;
-            }
-            let right = next_in_unit(x8);
-            let projected = |source: Option<&ProjectedTemporalMotionCell>| {
-                let Some(source) = source.filter(|cell| cell.valid) else {
-                    return (0, 0, 0);
-                };
-                let factor = clamped_tmvp_factor(anchor.ref_offset(), source.ref_offset());
-                let scale = |value: i16| {
-                    project_component(i32::from(value), factor).clamp(-REFMVS_LIMIT, REFMVS_LIMIT)
-                };
-                (scale(source.mv[0]), scale(source.mv[1]), 1)
-            };
-            let (right_r, right_c, right_count) = projected(row.get(x8 + 2).filter(|_| right));
-            let (down_r, down_c, down_count) = projected(down.get(x8));
-            let (corner_r, corner_c, corner_count) = projected(down.get(x8 + 2).filter(|_| right));
-            let filled = |r, c, neighbours| {
-                let weight = [256, 128, 85, 64][neighbours];
-                let average =
-                    |base: i16, delta| round2_signed_i32((i32::from(base) + delta) * weight, 8);
-                let mv = MotionVector {
-                    row: average(anchor.mv[0], r),
-                    col: average(anchor.mv[1], c),
-                };
-                ProjectedTemporalMotionCell::new(true, mv, anchor.ref_offset())
-            };
-            if let Some(cell) = row.get_mut(x8 + 1) {
-                *cell = filled(right_r, right_c, right_count);
-            }
-            if let Some(cell) = next_row.get_mut(x8) {
-                *cell = filled(down_r, down_c, down_count);
-            }
-            if let Some(cell) = next_row.get_mut(x8 + 1) {
-                *cell = filled(
-                    right_r + down_r + corner_r,
-                    right_c + down_c + corner_c,
-                    right_count + down_count + corner_count,
-                );
-            }
-        }
-        rest = below;
-    }
-}
-
-fn projection_band_rows(height8: usize, config: TemporalProjectionConfig) -> usize {
-    let step = config.step.clamp(1, 2);
-    let unit = config.unit_size8.max(1);
-    if unit.is_multiple_of(step) {
-        unit
-    } else {
-        height8
-    }
-    .max(1)
-}
-
-fn run_band_projections(
-    backend: splot_core::simd::SimdBackend,
-    prepared: &[Option<PreparedTemporalProjection<'_>>],
-    config: TemporalProjectionConfig,
-    trajectories: Option<&mut TrajectoryState>,
-    field: &mut ProjectedTemporalMotionField,
-) -> crate::Result<()> {
-    let band_rows = projection_band_rows(field.height8, config);
-    let mut lanes = None;
-    let mut trajectory = trajectories.and_then(|state| state.grids(band_rows));
-    for mut band in field.bands(band_rows) {
-        let mut rows = match trajectory.as_mut() {
-            Some((grids, scratch)) => Some(grids.next_band(scratch).ok_or(
-                splot_recon::ReconError::WorkspaceAllocationFailed {
-                    plane: splot_recon::PlaneId::Y,
-                    context: "inter trajectory band scratch",
-                },
-            )?),
-            None => None,
-        };
-        let rows8 = band.row_base..band.row_base + band_rows;
-        for (pass, prepared) in prepared.iter().flatten().enumerate() {
-            project_temporal_motion_field(
-                backend,
-                lanes.get_or_insert_default(),
-                &prepared.source,
-                prepared.field,
-                rows8.clone(),
-                (config.step, config.unit_size8),
-                rows.as_mut().map(|band| (band, pass != 0)),
-                &mut band,
-            );
-        }
-    }
-    Ok(())
-}
-
-struct ProjectedFieldBand<'a> {
-    cells: &'a mut [ProjectedTemporalMotionCell],
-    width8: usize,
-    height8: usize,
-    row_base: usize,
-}
-
-impl ProjectedTemporalMotionField {
-    fn bands(&mut self, band_rows: usize) -> impl Iterator<Item = ProjectedFieldBand<'_>> {
-        let (width8, height8) = (self.width8, self.height8);
-        self.cells
-            .chunks_mut(band_rows.saturating_mul(width8).max(1))
-            .enumerate()
-            .map(move |(index, cells)| ProjectedFieldBand {
-                cells,
-                width8,
-                height8,
-                row_base: index * band_rows,
-            })
-    }
-}
-
-type PreparedProjections<'a> = splot_core::tile::InlineVec<
-    Option<PreparedTemporalProjection<'a>>,
-    { selection::MFMV_STACK_SIZE },
->;
-
-struct PreparedTemporalProjection<'a> {
-    source: TemporalProjectionSource,
-    field: &'a TemporalMotionField,
-}
-
-struct TemporalProjectionSource {
-    source_width8: usize,
-    source_height8: usize,
-    source_ref: usize,
-    side: usize,
-    source_to_current: i32,
-    targets: [ProjectionTarget; MAX_SORTED_REFS + 1],
 }
 
 impl TemporalProjectionSource {
-    #[expect(clippy::too_many_arguments)]
-    pub fn new(
-        source: &TemporalMotionFieldMetadata,
-        layout: MotionFieldLayout,
-        source_order_hint: u32,
-        current_order_hint: u32,
-        source_ref: usize,
-        side: usize,
-        target_ref: Option<usize>,
-        ref_order_hints: &[Option<u32>],
-    ) -> Option<Self> {
-        if layout.width8() == 0 {
-            return None;
-        }
-        debug_assert!(source.ref_order_hints.len() <= MAX_SORTED_REFS);
-        let source_hint = i32::try_from(source_order_hint).unwrap_or(i32::MAX);
-        let current_hint = i32::try_from(current_order_hint).unwrap_or(i32::MAX);
-        let source_to_current = super::super::get_relative_dist(source_hint, current_hint);
-        let negate_mv = side & 1 != 0;
-        let numerator = if negate_mv {
-            -source_to_current
-        } else {
-            source_to_current
-        };
-        let mut targets = [ProjectionTarget::default(); MAX_SORTED_REFS + 1];
-        let slots = targets.iter_mut().take(MAX_SORTED_REFS);
-        for (target, &hint) in slots.zip(source.ref_order_hints.iter()) {
-            let Some(hint) = hint else {
-                continue;
-            };
-            let end_ref = mapped_reference(source_order_hint, hint, ref_order_hints);
-            let ref_offset = super::super::get_relative_dist(
-                source_hint,
-                i32::try_from(hint).unwrap_or(i32::MAX),
-            );
-            let ref_distance = ref_offset.abs();
-            let factor = tmvp_projection_factor(source_to_current, ref_offset, side);
-            *target = ProjectionTarget {
-                end_ref,
-                ref_distance,
+    fms_fns! {
+        #[expect(clippy::too_many_arguments)]
+        pub fn new(source: &TemporalMotionFieldMetadata, layout: MotionFieldLayout, source_order_hint: u32, current_order_hint: u32, source_ref: usize, side: usize, target_ref: Option<usize>, ref_order_hints: &[Option<u32>]) -> Option<Self> => {
+            if layout.width8() == 0 { return None; }
+            debug_assert!(source.ref_order_hints.len() <= MAX_SORTED_REFS);
+            let (sh, ch) = (i32::try_from(source_order_hint).unwrap_or(i32::MAX), i32::try_from(current_order_hint).unwrap_or(i32::MAX));
+            let s2c = super::super::get_relative_dist(sh, ch);
+            let negate_mv = side & 1 != 0;
+            let num = if negate_mv { -s2c } else { s2c };
+            let mut targets = [ProjectionTarget::default(); MAX_SORTED_REFS + 1];
+            for (target, &hint) in targets.iter_mut().take(MAX_SORTED_REFS).zip(source.ref_order_hints.iter()) {
+                let Some(hint) = hint else { continue; };
+                let end_ref = mapped_reference(source_order_hint, hint, ref_order_hints);
+                let roff = super::super::get_relative_dist(sh, i32::try_from(hint).unwrap_or(i32::MAX));
+                let rdist = roff.abs();
+                let factor = tmvp_projection_factor(s2c, roff, side);
+                *target = ProjectionTarget {
+                    end_ref, ref_distance: rdist, negate_mv,
+                    divisor: factor.and(DIV_MULT.get(rdist as usize)).map_or(0, |&s| (if roff < 0 { -s } else { s }) as i16),
+                    end_factor: DIV_MULT.get(rdist as usize).map_or(0, |&s| i32::from(s as i16)) * (rdist - num).clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE),
+                    end_is_target: target_ref.is_some() && end_ref == target_ref,
+                    flags: if factor.is_some() { scan::PROJECTS } else { 0 } | if end_ref.is_some() { scan::INTERSECTS } else { 0 },
+                };
+            }
+            targets[MAX_SORTED_REFS] = ProjectionTarget {
                 negate_mv,
-                divisor: factor
-                    .and(DIV_MULT.get(ref_distance as usize))
-                    .map_or(0, |&scale| {
-                        (if ref_offset < 0 { -scale } else { scale }) as i16
-                    }),
-                end_factor: DIV_MULT
-                    .get(ref_distance as usize)
-                    .map_or(0, |&scale| i32::from(scale as i16))
-                    * (ref_distance - numerator).clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE),
-                end_is_target: target_ref.is_some() && end_ref == target_ref,
-                flags: if factor.is_some() { scan::PROJECTS } else { 0 }
-                    | if end_ref.is_some() {
-                        scan::INTERSECTS
-                    } else {
-                        0
-                    },
+                flags: if tmvp_projection_factor(s2c, 0, side).is_some() { scan::PROJECTS } else { 0 },
+                ..ProjectionTarget::default()
             };
-        }
-        targets[MAX_SORTED_REFS] = ProjectionTarget {
-            negate_mv,
-            flags: if tmvp_projection_factor(source_to_current, 0, side).is_some() {
-                scan::PROJECTS
-            } else {
-                0
-            },
-            ..ProjectionTarget::default()
+            Some(Self { source_width8: layout.width8(), source_height8: layout.height8(), source_ref, side, source_to_current: s2c, targets })
         };
-        Some(Self {
-            source_width8: layout.width8(),
-            source_height8: layout.height8(),
-            source_ref,
-            side,
-            source_to_current,
-            targets,
-        })
     }
 }
 
@@ -1930,41 +900,212 @@ trait TemporalMotionRows {
     fn dimensions8(&self) -> (usize, usize);
     fn row(&self, y8: usize) -> Option<&[StoredTemporalCell]>;
 }
-
 impl TemporalMotionRows for TemporalMotionField {
     fn dimensions8(&self) -> (usize, usize) {
         (self.width8, self.height8)
     }
-
     fn row(&self, y8: usize) -> Option<&[StoredTemporalCell]> {
         match &self.storage {
-            TemporalMotionStorage::Contiguous(cells) => {
-                let start = y8.checked_mul(self.width8)?;
-                cells.get(start..start.checked_add(self.width8)?)
+            TemporalMotionStorage::Contiguous(c) => {
+                let s = y8.checked_mul(self.width8)?;
+                c.get(s..s.checked_add(self.width8)?)
             }
-            TemporalMotionStorage::Bands(bands) => bands.get(y8 / self.band_rows8.max(1))?.row(y8),
+            TemporalMotionStorage::Bands(b) => b.get(y8 / self.band_rows8.max(1))?.row(y8),
         }
     }
 }
 
-fn mapped_reference(
-    source_order_hint: u32,
-    target_order_hint: u32,
-    ref_order_hints: &[Option<u32>],
-) -> Option<usize> {
-    ref_order_hints.iter().position(|hint| {
-        hint.is_some_and(|hint| {
-            let hint = i32::try_from(hint).unwrap_or(i32::MAX);
-            super::super::get_relative_dist(
-                hint,
-                i32::try_from(target_order_hint).unwrap_or(i32::MAX),
-            ) == 0
-                && super::super::get_relative_dist(
-                    hint,
-                    i32::try_from(source_order_hint).unwrap_or(i32::MAX),
-                ) != 0
+fms_fns! {
+    fn allocate_temporal_grid[T: Clone + Send + 'static](mi_rows: usize, mi_cols: usize, fill: T, pool: Option<&parking_lot::Mutex<Vec<Vec<T>>>>) -> Option<(usize, usize, Vec<T>)> => {
+        let (w8, h8) = (mi_cols.div_ceil(2), mi_rows.div_ceil(2));
+        let cells = w8.checked_mul(h8)?;
+        let mut grid = match pool { Some(p) => p.lock().pop().unwrap_or_default(), None => crate::support::reusable_scratch::take_pooled_vec(cells) };
+        grid.try_reserve_exact(cells).ok()?;
+        grid.resize(cells, fill);
+        Some((w8, h8, grid))
+    };
+
+    fn recycle_temporal_motion_cells(pool: Option<&TemporalCellPool>, mut cells: Vec<StoredTemporalCell>) => {
+        match pool {
+            Some(p) => { cells.clear(); if cells.capacity() != 0 { p.lock().push(cells); } }
+            None => crate::support::reusable_scratch::recycle_pooled_vec(cells),
+        }
+    };
+
+    fn temporal_grid_index(w8: usize, h8: usize, y8: usize, x8: usize) -> Option<usize> => (y8 < h8 && x8 < w8).then(|| y8 * w8 + x8);
+
+    #[inline(always)]
+    fn record_motion_cells(cells: &mut [StoredTemporalCell], width8: usize, band: Range<usize>, hints: &[Option<u32>], blocks: &[TemporalMotionBlock]) => {
+        let mut refs = None;
+        for block in blocks {
+            let resolved = BlockRefs::reuse(&mut refs, block, hints);
+            let (origin, start, end) = (block.mi_row >> 1, (block.mi_row >> 1).max(band.start), block.row8_end.min(band.end));
+            let cols8 = (block.mi_col >> 1)..block.col8_end.min(width8);
+            if start >= end || cols8.is_empty() { continue; }
+            let Some(region) = cells.get_mut((start - band.start) * width8 + cols8.start..(end - 1 - band.start) * width8 + cols8.end) else { continue; };
+            if let TemporalBlockMotion::Mvs(mvs) = block.motion {
+                let stored = temporal_cell_from_mvs(block, resolved, mvs).store();
+                if let [cell] = region { *cell = stored; }
+                else { for run in region.chunks_mut(width8) { crate::support::fill_mi_run(&mut run[..cols8.len()], stored); } }
+                continue;
+            }
+            for (i8, run) in region.chunks_mut(width8).enumerate() {
+                let mut walks = block.motion.cell_walks(block.mi_row, block.mi_col, start - origin + i8);
+                for slot in &mut run[..cols8.len()] { *slot = temporal_cell_from_mvs(block, resolved, walks.each_mut().map(CellMvWalk::next)).store(); }
+            }
+        }
+    };
+
+    #[inline(always)]
+    fn temporal_cell_from_mvs(block: &TemporalMotionBlock, refs: BlockRefs, mvs: [MotionVector; 2]) -> TemporalMotionCell => {
+        let list = |i: usize| { block.ref_order_hints[i]?; let mv = mvs[i]; (mv.row.abs() <= REFMVS_LIMIT && mv.col.abs() <= REFMVS_LIMIT).then(|| (refs.slots[i], compress_tmvp_mv(mv))) };
+        let ((a, first), (b, second)) = match (list(0), list(1)) {
+            (Some(a), Some(b)) if refs.swap => (b, a),
+            (Some(a), Some(b)) => (a, b),
+            (Some(only), None) | (None, Some(only)) => (only, only),
+            (None, None) => return TemporalMotionCell::default(),
+        };
+        TemporalMotionCell { ref_indices: [a, b], mvs: [first, second] }
+    };
+
+    fn temporal_lists_swap(block: &TemporalMotionBlock) -> bool => {
+        let [Some(r0), Some(r1)] = block.ref_order_hints else { return false; };
+        let (r0, r1, cur) = (i32::try_from(r0).unwrap_or(i32::MAX), i32::try_from(r1).unwrap_or(i32::MAX), i32::try_from(block.current_order_hint).unwrap_or(i32::MAX));
+        let (d0, d1) = (super::super::get_relative_dist(r0, cur), super::super::get_relative_dist(r1, cur));
+        if (d0 < 0 && d1 < 0) || (d0 > 0 && d1 > 0) { super::super::get_relative_dist(r0, r1) < 0 } else { d0 > 0 && d1 < 0 }
+    };
+
+    fn tip_projection(r: TipReferencePair) -> (TipReferencePair, [i64; 2]) => (r, [i64::from(clamped_tmvp_factor(r.past_offset, r.ref_offset)), i64::from(clamped_tmvp_factor(r.future_offset, r.ref_offset))]);
+
+    fn list_ref_order_hint(hints: &[Option<u32>], restricted: u8, index: usize) -> Option<CompoundOrderHint> => {
+        if u32::try_from(index).ok().and_then(|i| restricted.checked_shr(i)).is_some_and(|b| b & 1 != 0) {
+            Some(CompoundOrderHint::Restricted)
+        } else {
+            hints.get(index).copied().flatten().map(CompoundOrderHint::reference)
+        }
+    };
+
+    fn reference_order_hint(slot: u32, ref_state: &splot_core::headers::frame::ReferenceHeaderState) -> Option<u32> => ref_state.valid_facts(slot as usize).map(|f| f.order_hint).filter(|&h| h != RESTRICTED_ORDER_HINT);
+
+    /// Bit `i` set when list reference `i` names a valid restricted slot.
+    pub fn restricted_reference_mask(ref_frame_idx: &[u32], ref_state: &splot_core::headers::frame::ReferenceHeaderState) -> u8 => {
+        ref_frame_idx.iter().enumerate().take(8)
+            .filter(|&(_, &s)| ref_state.valid_facts(s as usize).is_some_and(|f| f.order_hint == RESTRICTED_ORDER_HINT))
+            .fold(0, |m, (i, _)| m | (1 << i))
+    };
+
+    /// Resolves per-list non-restricted reference order hints.
+    pub fn reference_order_hints(ref_frame_idx: &[u32], ref_state: &splot_core::headers::frame::ReferenceHeaderState) -> RefOrderHints => {
+        let mut hints = RefOrderHints::default();
+        hints.extend_within(ref_frame_idx.iter().map(|&s| reference_order_hint(s, ref_state)));
+        hints
+    };
+
+    /// Selects the TIP past/future reference pair from reference order hints.
+    pub fn tip_reference_pair_from_hints(current_order_hint: u32, ref_order_hints: &[Option<u32>]) -> Option<TipReferencePair> => {
+        let (cur, mut buf) = (i32::try_from(current_order_hint).ok()?, [ReferenceOrderEntry::default(); MAX_SORTED_REFS]);
+        let [past, future] = reference_order(ref_order_hints, cur, &mut buf).tip_pair()?;
+        let (ph, fh) = (past.order_hint(), future.order_hint());
+        Some(TipReferencePair {
+            past_ref: i8::try_from(past.index).ok()?, future_ref: i8::try_from(future.index).ok()?,
+            past_offset: super::super::get_relative_dist(cur, ph),
+            future_offset: super::super::get_relative_dist(cur, fh),
+            ref_offset: super::super::get_relative_dist(fh, ph).abs().min(MAX_FRAME_DISTANCE),
         })
-    })
+    };
+
+    fn reference_order['a](ref_order_hints: &[Option<u32>], current: i32, out: &'a mut [ReferenceOrderEntry; MAX_SORTED_REFS]) -> ReferenceOrder<'a> => {
+        let mut len = 0;
+        for (i, h) in ref_order_hints.iter().copied().enumerate() {
+            if len == MAX_SORTED_REFS { break; }
+            if let Some(e) = h.and_then(|h| ReferenceOrderEntry::new(i, h)) { out[len] = e; len += 1; }
+        }
+        ReferenceOrder::new(&mut out[..len], current)
+    };
+
+    fn fill_temporal_sampling_gaps(field: &mut ProjectedTemporalMotionField, step: usize, unit_size8: usize) => {
+        if step != 2 { return; }
+        debug_assert!(unit_size8.max(1).is_power_of_two());
+        let (unit_shift, width8, height8) = (unit_size8.max(1).trailing_zeros(), field.width8, field.height8);
+        let next_in_unit = |a: usize| (a + 2) >> unit_shift == a >> unit_shift;
+        let Some(mut rest) = field.cells.get_mut(..width8 * height8) else { return; };
+        for y8 in (0..height8).step_by(2) {
+            let split = (2 * width8).min(rest.len());
+            let (pair, below) = core::mem::take(&mut rest).split_at_mut(split);
+            let (row, next_row) = pair.split_at_mut(width8.min(pair.len()));
+            let down = if next_in_unit(y8) { below.get(..width8).unwrap_or_default() } else { &[] };
+            for x8 in (0..width8).step_by(2) {
+                let anchor = row[x8];
+                if !anchor.valid { continue; }
+                let right = next_in_unit(x8);
+                let proj = |src: Option<&ProjectedTemporalMotionCell>| {
+                    let Some(s) = src.filter(|c| c.valid) else { return (0, 0, 0); };
+                    let f = clamped_tmvp_factor(anchor.ref_offset(), s.ref_offset());
+                    let sc = |v: i16| project_component(i32::from(v), f).clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
+                    (sc(s.mv[0]), sc(s.mv[1]), 1)
+                };
+                let ((rr, rc, rn), (dr, dc, dn), (cr, cc, cn)) = (proj(row.get(x8 + 2).filter(|_| right)), proj(down.get(x8)), proj(down.get(x8 + 2).filter(|_| right)));
+                let filled = |r, c, n| {
+                    let w = [256, 128, 85, 64][n];
+                    let avg = |b: i16, d| round2_signed_i32((i32::from(b) + d) * w, 8);
+                    ProjectedTemporalMotionCell::new(true, MotionVector { row: avg(anchor.mv[0], r), col: avg(anchor.mv[1], c) }, anchor.ref_offset())
+                };
+                if let Some(c) = row.get_mut(x8 + 1) { *c = filled(rr, rc, rn); }
+                if let Some(c) = next_row.get_mut(x8) { *c = filled(dr, dc, dn); }
+                if let Some(c) = next_row.get_mut(x8 + 1) { *c = filled(rr + dr + cr, rc + dc + cc, rn + dn + cn); }
+            }
+            rest = below;
+        }
+    };
+
+    fn projection_band_rows(height8: usize, config: TemporalProjectionConfig) -> usize => {
+        let (step, unit) = (config.step.clamp(1, 2), config.unit_size8.max(1));
+        if unit.is_multiple_of(step) { unit } else { height8 }.max(1)
+    };
+
+    fn run_band_projections(backend: splot_core::simd::SimdBackend, prepared: &[Option<PreparedTemporalProjection<'_>>], config: TemporalProjectionConfig, trajectories: Option<&mut TrajectoryState>, field: &mut ProjectedTemporalMotionField) -> crate::Result<()> => {
+        let (band_rows, mut lanes) = (projection_band_rows(field.height8, config), None);
+        let mut trajectory = trajectories.and_then(|s| s.grids(band_rows));
+        for mut band in field.bands(band_rows) {
+            let mut rows = match trajectory.as_mut() {
+                Some((g, s)) => Some(g.next_band(s).ok_or(splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter trajectory band scratch" })?),
+                None => None,
+            };
+            let rows8 = band.row_base..band.row_base + band_rows;
+            for (pass, p) in prepared.iter().flatten().enumerate() {
+                project_temporal_motion_field(backend, lanes.get_or_insert_default(), &p.source, p.field, rows8.clone(), (config.step, config.unit_size8), rows.as_mut().map(|b| (b, pass != 0)), &mut band);
+            }
+        }
+        Ok(())
+    };
+
+    fn mapped_reference(src_oh: u32, tgt_oh: u32, hints: &[Option<u32>]) -> Option<usize> => {
+        let (s, t) = (i32::try_from(src_oh).unwrap_or(i32::MAX), i32::try_from(tgt_oh).unwrap_or(i32::MAX));
+        hints.iter().position(|h| h.is_some_and(|h| { let h = i32::try_from(h).unwrap_or(i32::MAX); super::super::get_relative_dist(h, t) == 0 && super::super::get_relative_dist(h, s) != 0 }))
+    };
+
+    fn project_no_constraint(v8: usize, delta: i32, max8: usize) -> Option<usize> => usize::try_from(i32::try_from(v8).ok()?.checked_add(delta / 64)?).ok().filter(|&p| p < max8);
+    fn project_mv(mv: MotionVector, num: i32, den: i32) -> MotionVector => project_scaled(mv, i64::from(clamped_tmvp_factor(num, den)));
+    fn project_scaled(mv: MotionVector, scale: i64) -> MotionVector => {
+        let b = (1 << 16) - 1;
+        MotionVector { row: round2_signed(i64::from(mv.row) * scale, 14).clamp(-b, b) as i32, col: round2_signed(i64::from(mv.col) * scale, 14).clamp(-b, b) as i32 }
+    };
+    fn tmvp_projection_factor(num: i32, roff: i32, side: usize) -> Option<i32> => {
+        if roff.abs() > MAX_FRAME_DISTANCE || (side == 0 && roff < 0) || (side == 1 && roff > 0) || num.abs() > MAX_FRAME_DISTANCE { return None; }
+        DIV_MULT.get(roff.unsigned_abs() as usize).copied().map(|s| num.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE) * s)
+    };
+    fn clamped_tmvp_factor(num: i32, den: i32) -> i32 => num.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE) * DIV_MULT[den.clamp(0, MAX_FRAME_DISTANCE) as usize];
+    fn derive_mv_from_trajectories(cand: MotionVector, dst: MotionVector, ct: MotionVector) -> MotionVector => MotionVector {
+        row: cand.row.saturating_add(dst.row).saturating_sub(ct.row).clamp(-MV_LIMIT, MV_LIMIT),
+        col: cand.col.saturating_add(dst.col).saturating_sub(ct.col).clamp(-MV_LIMIT, MV_LIMIT),
+    };
+    fn compress_tmvp_mv(mv: MotionVector) -> CompressedTemporalMv => CompressedTemporalMv { row: compress_tmvp_component(mv.row) as i8, col: compress_tmvp_component(mv.col) as i8 };
+    fn compress_tmvp_component(v: i32) -> i32 => {
+        let a = v.unsigned_abs();
+        let sl = 27u32.saturating_sub(a.leading_zeros());
+        let s = v >> 31;
+        ((((a >> sl) + (sl << 4)) as i32) ^ s) - s
+    };
 }
 
 #[cfg(test)]
@@ -2021,42 +1162,6 @@ fn tmvp_position_is_near(
                 .saturating_add(horizontal_offset8)
 }
 
-fn project_no_constraint(v8: usize, delta: i32, max8: usize) -> Option<usize> {
-    let offset8 = delta / (1 << (3 + 1 + 2));
-    let projected = i32::try_from(v8).ok()?.checked_add(offset8)?;
-    usize::try_from(projected)
-        .ok()
-        .filter(|&projected| projected < max8)
-}
-
-fn project_mv(mv: MotionVector, numerator: i32, denominator: i32) -> MotionVector {
-    project_scaled(mv, i64::from(clamped_tmvp_factor(numerator, denominator)))
-}
-
-fn project_scaled(mv: MotionVector, scale: i64) -> MotionVector {
-    let bound = (1 << 16) - 1;
-    MotionVector {
-        row: round2_signed(i64::from(mv.row) * scale, 14).clamp(-bound, bound) as i32,
-        col: round2_signed(i64::from(mv.col) * scale, 14).clamp(-bound, bound) as i32,
-    }
-}
-
-fn tmvp_projection_factor(numerator: i32, ref_offset: i32, side: usize) -> Option<i32> {
-    if ref_offset.abs() > MAX_FRAME_DISTANCE
-        || (side == 0 && ref_offset < 0)
-        || (side == 1 && ref_offset > 0)
-        || numerator.abs() > MAX_FRAME_DISTANCE
-    {
-        return None;
-    }
-    let denominator = ref_offset.unsigned_abs() as usize;
-    let numerator = numerator.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE);
-    DIV_MULT
-        .get(denominator)
-        .copied()
-        .map(|scale| numerator * scale)
-}
-
 #[cfg(test)]
 fn project_tmvp_mv_with_factor(
     mv: MotionVector,
@@ -2087,51 +1192,12 @@ fn project_tmvp_mv(mv: MotionVector, numerator: i32, denominator: i32) -> Motion
     project_tmvp_mv_with_factor(mv, numerator, denominator, factor)
 }
 
-fn clamped_tmvp_factor(numerator: i32, denominator: i32) -> i32 {
-    numerator.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE)
-        * DIV_MULT[denominator.clamp(0, MAX_FRAME_DISTANCE) as usize]
-}
-
-fn derive_mv_from_trajectories(
-    candidate: MotionVector,
-    dst: MotionVector,
-    candidate_trajectory: MotionVector,
-) -> MotionVector {
-    MotionVector {
-        row: candidate
-            .row
-            .saturating_add(dst.row)
-            .saturating_sub(candidate_trajectory.row)
-            .clamp(-MV_LIMIT, MV_LIMIT),
-        col: candidate
-            .col
-            .saturating_add(dst.col)
-            .saturating_sub(candidate_trajectory.col)
-            .clamp(-MV_LIMIT, MV_LIMIT),
-    }
-}
-
-fn compress_tmvp_mv(mv: MotionVector) -> CompressedTemporalMv {
-    CompressedTemporalMv {
-        row: compress_tmvp_component(mv.row) as i8,
-        col: compress_tmvp_component(mv.col) as i8,
-    }
-}
-
 #[cfg(test)]
 fn uncompress_tmvp_mv(mv: CompressedTemporalMv) -> MotionVector {
     MotionVector {
         row: uncompress_tmvp_component(i32::from(mv.row)),
         col: uncompress_tmvp_component(i32::from(mv.col)),
     }
-}
-
-fn compress_tmvp_component(value: i32) -> i32 {
-    let abs_value = value.unsigned_abs();
-    let step_log2 = 27u32.saturating_sub(abs_value.leading_zeros());
-    let compressed = ((abs_value >> step_log2) + (step_log2 << 4)) as i32;
-    let sign = value >> 31;
-    (compressed ^ sign) - sign
 }
 
 #[cfg(test)]

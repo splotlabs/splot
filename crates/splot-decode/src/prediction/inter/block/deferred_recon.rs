@@ -8,8 +8,9 @@ use splot_core::headers::sequence::SequenceHeader;
 use splot_core::span::ByteOffset;
 use splot_recon::{BitDepth, CurrentFrameSurface, DecodedFrameInfo, PlaneId, ReconSample};
 
-use super::super::find_mv_stack::{MvBlockContext, NeighbourFlagSyntax};
-use super::super::find_mv_stack::{TemporalMotionBlock, TemporalMvContext};
+use super::super::find_mv_stack::{
+    MvBlockContext, NeighbourFlagSyntax, TemporalMotionBlock, TemporalMvContext,
+};
 use super::super::mc;
 use super::super::{
     BawpSyntax, InterBlock, InterIntraPrediction, InterReferenceState, InterResidual,
@@ -36,30 +37,6 @@ use crate::block_evidence::{
     BlockWarpSource, InterMode,
 };
 
-#[derive(Default)]
-pub(super) struct ParsedInterBlock {
-    pub(super) ref_frame0: i8,
-    pub(super) bawp: BawpSyntax,
-    pub(super) interintra: Option<InterIntraPrediction>,
-    pub(super) optflow_distances: Option<[i32; 2]>,
-    pub(super) residual: Option<InterResidual>,
-}
-
-pub(super) struct PendingInterCommand {
-    pub(super) placed: PlacedInterBlock<ParsedInterBlock>,
-    pub(super) syntax: InterBlockSyntax,
-    pub(super) segment_id: u8,
-    pub(super) qindex: u32,
-    pub(super) leaf: u32,
-}
-
-pub(super) struct InterReconCommand {
-    placed: PlacedInterBlock,
-    segment_id: u8,
-    qindex: u32,
-    kind: InterReconKind,
-}
-
 enum InterReconKind {
     Single,
     Tip {
@@ -71,625 +48,263 @@ enum InterReconKind {
     },
 }
 
-#[derive(Default)]
-#[repr(align(64))]
-pub(super) struct InterReconScratch<T: ReconSample> {
-    general_intra: crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
-    tip: TipReconstructScratch,
-    refined: mc::RefinedUnits,
-    interintra: super::interintra::InterIntraScratch<T>,
-    mc: super::super::mc::McScratch,
-}
-
-pub(super) struct ReconShared<'a, T: ReconSample> {
-    pub(super) tile_offset: ByteOffset,
-    pub(super) reference: &'a InterReferenceState<T>,
-    pub(super) ref_frame_idx: &'a [u32],
-    pub(super) ref_facts: &'a FrameRefFacts,
-    pub(super) held: super::super::RowReferences<'a, T>,
-    pub(super) temporal_context: &'a TemporalMvContext,
-    pub(super) sequence: &'a SequenceHeader,
-    pub(super) core: &'a FrameHeaderCore,
-    pub(super) luma_use_tcq: bool,
-    pub(super) residual_use_ddt: bool,
-    pub(super) bit_depth: BitDepth,
-    pub(super) mi_rows: usize,
-    pub(super) mi_cols: usize,
-    pub(super) current_order_hint: u32,
-    pub(super) tip: core::cell::OnceCell<tip::TipFramePlan>,
+inter_structs! {
+    #[derive(Default)]
+    pub(super) struct ParsedInterBlock {
+        pub(super) ref_frame0: i8, pub(super) bawp: BawpSyntax,
+        pub(super) interintra: Option<InterIntraPrediction>,
+        pub(super) optflow_distances: Option<[i32; 2]>, pub(super) residual: Option<InterResidual>,
+    }
+    pub(super) struct PendingInterCommand {
+        pub(super) placed: PlacedInterBlock<ParsedInterBlock>, pub(super) syntax: InterBlockSyntax,
+        pub(super) segment_id: u8, pub(super) qindex: u32, pub(super) leaf: u32,
+    }
+    pub(super) struct InterReconCommand {
+        placed: PlacedInterBlock, segment_id: u8, qindex: u32, kind: InterReconKind,
+    }
+    #[derive(Default)]
+    #[repr(align(64))]
+    pub(super) struct InterReconScratch[T: ReconSample] {
+        general_intra: crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
+        tip: TipReconstructScratch, refined: mc::RefinedUnits,
+        interintra: super::interintra::InterIntraScratch<T>, mc: super::super::mc::McScratch,
+    }
+    pub(super) struct ReconShared['a, T: ReconSample] {
+        pub(super) tile_offset: ByteOffset, pub(super) reference: &'a InterReferenceState<T>,
+        pub(super) ref_frame_idx: &'a [u32], pub(super) ref_facts: &'a FrameRefFacts,
+        pub(super) held: super::super::RowReferences<'a, T>,
+        pub(super) temporal_context: &'a TemporalMvContext, pub(super) sequence: &'a SequenceHeader,
+        pub(super) core: &'a FrameHeaderCore, pub(super) luma_use_tcq: bool,
+        pub(super) residual_use_ddt: bool, pub(super) bit_depth: BitDepth,
+        pub(super) mi_rows: usize, pub(super) mi_cols: usize, pub(super) current_order_hint: u32,
+        pub(super) tip: core::cell::OnceCell<tip::TipFramePlan>,
+    }
 }
 
 impl<'a, T: ReconSample> ReconShared<'a, T> {
-    #[expect(clippy::too_many_arguments)]
-    pub(super) fn new(
-        tile_offset: ByteOffset,
-        temporal_context: &'a TemporalMvContext,
-        reference: &'a InterReferenceState<T>,
-        (ref_frame_idx, ref_facts): (&'a [u32], &'a FrameRefFacts),
-        sequence: &'a SequenceHeader,
-        core: &'a FrameHeaderCore,
-        mi_rows: usize,
-        mi_cols: usize,
-        current_order_hint: u32,
-        luma_use_tcq: bool,
-        residual_use_ddt: bool,
-        bit_depth: BitDepth,
-    ) -> Self {
-        Self {
-            tile_offset,
-            reference,
-            ref_frame_idx,
-            ref_facts,
+    inter_fns! {
+        #[expect(clippy::too_many_arguments)]
+        pub(super) fn new(
+            tile_offset: ByteOffset, temporal_context: &'a TemporalMvContext,
+            reference: &'a InterReferenceState<T>, (ref_frame_idx, ref_facts): (&'a [u32], &'a FrameRefFacts),
+            sequence: &'a SequenceHeader, core: &'a FrameHeaderCore, mi_rows: usize, mi_cols: usize,
+            current_order_hint: u32, luma_use_tcq: bool, residual_use_ddt: bool, bit_depth: BitDepth,
+        ) -> Self => Self {
+            tile_offset, reference, ref_frame_idx, ref_facts,
             held: super::super::hold_row_references(reference, (ref_frame_idx, ref_facts)),
-            temporal_context,
-            sequence,
-            core,
-            luma_use_tcq,
-            residual_use_ddt,
-            bit_depth,
-            mi_rows,
-            mi_cols,
-            current_order_hint,
-            tip: core::cell::OnceCell::new(),
-        }
-    }
-
-    fn tip(&self, info: DecodedFrameInfo) -> Result<&tip::TipFramePlan> {
-        if let Some(plan) = self.tip.get() {
-            return Ok(plan);
-        }
-        let plan = tip::TipFramePlan::new(
-            info,
-            self.temporal_context,
-            self.sequence,
-            self.core,
-            self.ref_frame_idx,
-            self.reference,
-        )?;
-        Ok(self.tip.get_or_init(|| plan))
+            temporal_context, sequence, core, luma_use_tcq, residual_use_ddt, bit_depth,
+            mi_rows, mi_cols, current_order_hint, tip: core::cell::OnceCell::new(),
+        };
+        fn tip(&self, info: DecodedFrameInfo) -> Result<&tip::TipFramePlan> => {
+            if let Some(plan) = self.tip.get() { return Ok(plan); }
+            let plan = tip::TipFramePlan::new(info, self.temporal_context, self.sequence, self.core, self.ref_frame_idx, self.reference)?;
+            Ok(self.tip.get_or_init(|| plan))
+        };
     }
 }
 
 impl PendingInterCommand {
-    pub(super) fn flag_syntax(&self) -> NeighbourFlagSyntax {
-        self.syntax.flag_syntax(self.placed.block.ref_frame0)
-    }
-
-    #[cfg(feature = "block-evidence")]
-    #[cold]
-    pub(super) fn prediction(
-        &self,
-        core: &FrameHeaderCore,
-        facts: &FrameRefFacts,
-    ) -> BlockPrediction {
-        let parsed = &self.placed.block;
-        let names = core
-            .inter
-            .as_ref()
-            .map_or(&[][..], |inter| &inter.ref_frame_idx[..]);
-        let reference = |index| {
-            Some(BlockReference::Frame {
-                list_index: u8::try_from(index).ok()?,
-                slot: block_reference_slot(names, index).ok()?,
-                scaled: facts.scaled(index).ok(),
+    inter_fns! {
+        pub(super) fn flag_syntax(&self) -> NeighbourFlagSyntax => self.syntax.flag_syntax(self.placed.block.ref_frame0);
+        #[cfg(feature = "block-evidence")]
+        #[cold]
+        pub(super) fn prediction(&self, core: &FrameHeaderCore, facts: &FrameRefFacts) -> BlockPrediction => {
+            let parsed = &self.placed.block;
+            let names = core.inter.as_ref().map_or(&[][..], |i| &i.ref_frame_idx[..]);
+            let reference = |index| Some(BlockReference::Frame { list_index: u8::try_from(index).ok()?, slot: block_reference_slot(names, index).ok()?, scaled: facts.scaled(index).ok() });
+            let (mut references, mut motion_differences, mut skip_mode) = ([None; 2], [None; 2], false);
+            let mode = match &self.syntax.motion {
+                InterMotionSyntax::Single(s) => {
+                    let sm = match s.mode {
+                        SINGLE_MODE_NEARMV => InterMode::Near,
+                        SINGLE_MODE_GLOBALMV => InterMode::Global,
+                        SINGLE_MODE_NEWMV => { motion_differences[0] = Some(s.mvd); InterMode::New }
+                        _ => return BlockPrediction::Unavailable,
+                    };
+                    references[0] = if s.tip_ref { Some(BlockReference::Tip) } else { reference(parsed.ref_frame0) };
+                    BlockInterMode::Single(sm)
+                }
+                InterMotionSyntax::Warp(w) => {
+                    references[0] = reference(parsed.ref_frame0);
+                    motion_differences[0] = w.mvd;
+                    BlockInterMode::Warp(match w.source {
+                        WarpModelSource::LocalSamples => BlockWarpSource::Local,
+                        WarpModelSource::Extended => BlockWarpSource::Extended,
+                        WarpModelSource::Delta(_) => BlockWarpSource::Delta,
+                        WarpModelSource::Candidate => BlockWarpSource::Candidate,
+                    })
+                }
+                InterMotionSyntax::Compound(c) => {
+                    references = [reference(parsed.ref_frame0), reference(c.ref_frame1)];
+                    motion_differences = if let Some(j) = c.joint {
+                        if j.base_list == 0 { [Some(c.mvd[0]), None] } else { [None, Some(c.mvd[0])] }
+                    } else { [c.y_mode.list0_is_newmv().then_some(c.mvd[0]), c.y_mode.list1_is_newmv().then_some(c.mvd[1])] };
+                    skip_mode = c.skip_mode;
+                    BlockInterMode::Compound(c.y_mode)
+                }
+                InterMotionSyntax::Bru => { references[0] = reference(parsed.ref_frame0); BlockInterMode::BlockRefresh }
+            };
+            BlockPrediction::Inter(BlockInterPrediction {
+                mode, references, precision: BlockMotionPrecision::from_decoder(self.syntax.precision.mv_precision),
+                motion_differences, interpolation: self.syntax.interp,
+                inter_intra: parsed.interintra.map(InterIntraPrediction::mode),
+                bawp: parsed.bawp.enabled, skip_mode, adaptive_mvd: self.syntax.use_amvd,
             })
         };
-        let mut references = [None; 2];
-        let mut motion_differences = [None; 2];
-        let mut skip_mode = false;
-        let mode = match &self.syntax.motion {
-            InterMotionSyntax::Single(single) => {
-                let single_mode = match single.mode {
-                    SINGLE_MODE_NEARMV => InterMode::Near,
-                    SINGLE_MODE_GLOBALMV => InterMode::Global,
-                    SINGLE_MODE_NEWMV => {
-                        motion_differences[0] = Some(single.mvd);
-                        InterMode::New
-                    }
-                    _ => return BlockPrediction::Unavailable,
-                };
-                references[0] = if single.tip_ref {
-                    Some(BlockReference::Tip)
-                } else {
-                    reference(parsed.ref_frame0)
-                };
-                BlockInterMode::Single(single_mode)
+        pub(super) fn resolve(&self, state: &mut MvResolutionState<'_>) -> Result<InterReconCommand> => {
+            let (placed, parsed) = (&self.placed, &self.placed.block);
+            let (ref_frame1, kind) = match self.syntax.motion {
+                InterMotionSyntax::Single(SingleMotionSyntax { tip_ref: true, .. }) => (None, InterReconKind::Tip { use_16x16_units: self.syntax.tip_size_16x16 }),
+                InterMotionSyntax::Compound(ref c) => (Some(c.ref_frame1), InterReconKind::Compound { use_refinemv: c.use_refinemv, refinemv_switchable: c.refinemv_switchable }),
+                _ => (None, InterReconKind::Single),
+            };
+            let block = MvBlockContext {
+                mi_row: placed.luma_y() / 4, mi_col: placed.luma_x() / 4, bw4: placed.luma_w() / 4, bh4: placed.luma_h() / 4,
+                sb_h4: state.sb_h4, ref_frame0: parsed.ref_frame0, ref_frame1, mi_rows: state.mi_rows, mi_cols: state.mi_cols,
+            };
+            let mut resolved = resolve_inter_block(&block, &self.syntax, self.leaf, state)?;
+            predict_by_translation_under_integer_mv(&self.syntax, state.core, &mut resolved);
+            #[cfg(feature = "block-evidence")]
+            if let Some(evidence) = &state.evidence {
+                evidence.record_motion(
+                    BlockEvidenceTree::Shared, placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h(),
+                    inter_motion_evidence(&kind, &resolved, parsed.optflow_distances.is_some()),
+                );
             }
-            InterMotionSyntax::Warp(warp) => {
-                references[0] = reference(parsed.ref_frame0);
-                motion_differences[0] = warp.mvd;
-                BlockInterMode::Warp(match warp.source {
-                    WarpModelSource::LocalSamples => BlockWarpSource::Local,
-                    WarpModelSource::Extended => BlockWarpSource::Extended,
-                    WarpModelSource::Delta(_) => BlockWarpSource::Delta,
-                    WarpModelSource::Candidate => BlockWarpSource::Candidate,
-                })
-            }
-            InterMotionSyntax::Compound(compound) => {
-                references = [reference(parsed.ref_frame0), reference(compound.ref_frame1)];
-                motion_differences = if let Some(joint) = compound.joint {
-                    if joint.base_list == 0 {
-                        [Some(compound.mvd[0]), None]
-                    } else {
-                        [None, Some(compound.mvd[0])]
-                    }
-                } else {
-                    [
-                        compound.y_mode.list0_is_newmv().then_some(compound.mvd[0]),
-                        compound.y_mode.list1_is_newmv().then_some(compound.mvd[1]),
-                    ]
-                };
-                skip_mode = compound.skip_mode;
-                BlockInterMode::Compound(compound.y_mode)
-            }
-            InterMotionSyntax::Bru => {
-                references[0] = reference(parsed.ref_frame0);
-                BlockInterMode::BlockRefresh
-            }
+            let placed = placed.with_block(InterBlock {
+                ref_frame0: parsed.ref_frame0, ref_frame1, mv: resolved.mv[0], mv1: resolved.mv[1],
+                interp: self.syntax.interp, warp_params: resolved.warp_params, bawp: parsed.bawp,
+                interintra: parsed.interintra, compound_blend: resolved.blend,
+                optflow_distances: parsed.optflow_distances, residual: parsed.residual.clone(),
+            });
+            Ok(InterReconCommand { placed, segment_id: self.segment_id, qindex: self.qindex, kind })
         };
-        BlockPrediction::Inter(BlockInterPrediction {
-            mode,
-            references,
-            precision: BlockMotionPrecision::from_decoder(self.syntax.precision.mv_precision),
-            motion_differences,
-            interpolation: self.syntax.interp,
-            inter_intra: parsed.interintra.map(InterIntraPrediction::mode),
-            bawp: parsed.bawp.enabled,
-            skip_mode,
-            adaptive_mvd: self.syntax.use_amvd,
-        })
     }
-
-    pub(super) fn resolve(&self, state: &mut MvResolutionState<'_>) -> Result<InterReconCommand> {
-        let placed = &self.placed;
-        let parsed = &placed.block;
-        let (ref_frame1, kind) = match self.syntax.motion {
-            InterMotionSyntax::Single(SingleMotionSyntax { tip_ref: true, .. }) => (
-                None,
-                InterReconKind::Tip {
-                    use_16x16_units: self.syntax.tip_size_16x16,
-                },
-            ),
-            InterMotionSyntax::Compound(ref compound) => (
-                Some(compound.ref_frame1),
-                InterReconKind::Compound {
-                    use_refinemv: compound.use_refinemv,
-                    refinemv_switchable: compound.refinemv_switchable,
-                },
-            ),
-            _ => (None, InterReconKind::Single),
-        };
-        let block = MvBlockContext {
-            mi_row: placed.luma_y() / 4,
-            mi_col: placed.luma_x() / 4,
-            bw4: placed.luma_w() / 4,
-            bh4: placed.luma_h() / 4,
-            sb_h4: state.sb_h4,
-            ref_frame0: parsed.ref_frame0,
-            ref_frame1,
-            mi_rows: state.mi_rows,
-            mi_cols: state.mi_cols,
-        };
-        let mut resolved = resolve_inter_block(&block, &self.syntax, self.leaf, state)?;
-        predict_by_translation_under_integer_mv(&self.syntax, state.core, &mut resolved);
-        #[cfg(feature = "block-evidence")]
-        if let Some(evidence) = &state.evidence {
-            evidence.record_motion(
-                BlockEvidenceTree::Shared,
-                placed.luma_x(),
-                placed.luma_y(),
-                placed.luma_w(),
-                placed.luma_h(),
-                inter_motion_evidence(&kind, &resolved, parsed.optflow_distances.is_some()),
-            );
-        }
-        let placed = placed.with_block(InterBlock {
-            ref_frame0: parsed.ref_frame0,
-            ref_frame1,
-            mv: resolved.mv[0],
-            mv1: resolved.mv[1],
-            interp: self.syntax.interp,
-            warp_params: resolved.warp_params,
-            bawp: parsed.bawp,
-            interintra: parsed.interintra,
-            compound_blend: resolved.blend,
-            optflow_distances: parsed.optflow_distances,
-            residual: parsed.residual.clone(),
-        });
-        Ok(InterReconCommand {
-            placed,
-            segment_id: self.segment_id,
-            qindex: self.qindex,
-            kind,
-        })
-    }
-}
-
-#[cfg(feature = "block-evidence")]
-#[cold]
-fn inter_motion_evidence(
-    kind: &InterReconKind,
-    resolved: &super::resolve::ResolvedInterBlock,
-    optical_flow: bool,
-) -> BlockMotion {
-    let compound = matches!(kind, InterReconKind::Compound { .. });
-    let refinement = match *kind {
-        InterReconKind::Tip { .. } => BlockMotionRefinement::Tip,
-        InterReconKind::Compound { use_refinemv, .. } if use_refinemv || optical_flow => {
-            BlockMotionRefinement::Compound {
-                refine_mv: use_refinemv,
-                optical_flow,
-            }
-        }
-        _ => BlockMotionRefinement::None,
-    };
-    let blend = compound.then_some(match resolved.blend {
-        mc::CompoundBlend::Average {
-            implicit_mask,
-            cwp_weight,
-        } => BlockCompoundBlend::Average {
-            implicit_mask,
-            weight: cwp_weight,
-        },
-        mc::CompoundBlend::DiffWeighted { inverse } => {
-            BlockCompoundBlend::DifferenceWeighted { inverse }
-        }
-        mc::CompoundBlend::Wedge { index, sign } => BlockCompoundBlend::Wedge { index, sign },
-    });
-    BlockMotion::Inter(BlockInterMotion {
-        vectors: [Some(resolved.mv[0]), compound.then_some(resolved.mv[1])],
-        warp: resolved.warp_params,
-        refinement,
-        blend,
-    })
 }
 
 impl InterReconCommand {
-    pub(super) const fn placed(&self) -> &PlacedInterBlock {
-        &self.placed
-    }
-
-    pub(super) const fn is_tip(&self) -> bool {
-        matches!(self.kind, InterReconKind::Tip { .. })
-    }
-
-    pub(super) const fn tip_unit_size(&self) -> usize {
-        if matches!(
-            self.kind,
-            InterReconKind::Tip {
-                use_16x16_units: true
-            }
-        ) {
-            16
-        } else {
-            8
-        }
-    }
-
-    pub(super) fn reads_current_frame(&self) -> bool {
-        self.placed.block.bawp.enabled || self.placed.block.interintra.is_some()
-    }
-
-    pub(super) fn prepass_write_is_contained(
-        &self,
-        superblock_origin: [usize; 2],
-        sb_h4: usize,
-        info: DecodedFrameInfo,
-        residual_blocks: &[InterResidualBlock],
-    ) -> bool {
-        if self.reads_current_frame() {
-            return false;
-        }
-        let placed = &self.placed;
-        let Some(origin_y) = superblock_origin[0].checked_mul(4) else {
-            return false;
+    inter_fns! {
+        pub(super) const fn placed(&self) -> &PlacedInterBlock => &self.placed;
+        pub(super) const fn is_tip(&self) -> bool => matches!(self.kind, InterReconKind::Tip { .. });
+        pub(super) const fn tip_unit_size(&self) -> usize => if matches!(self.kind, InterReconKind::Tip { use_16x16_units: true }) { 16 } else { 8 };
+        pub(super) fn reads_current_frame(&self) -> bool => self.placed.block.bawp.enabled || self.placed.block.interintra.is_some();
+        pub(super) fn prepass_write_is_contained(&self, sb_origin: [usize; 2], sb_h4: usize, info: DecodedFrameInfo, residual_blocks: &[InterResidualBlock]) -> bool => {
+            if self.reads_current_frame() { return false; }
+            let placed = &self.placed;
+            let (Some(oy), Some(ox), Some(side)) = (sb_origin[0].checked_mul(4), sb_origin[1].checked_mul(4), sb_h4.checked_mul(4)) else { return false; };
+            let luma = info.storage_luma_size();
+            if !clipped_rect_is_inside_band(placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h(), ox, oy, side, side, luma.width(), luma.height()) { return false; }
+            if placed.predict_chroma && !clipped_rect_is_inside_band(placed.chroma_luma_x(), placed.chroma_luma_y(), placed.chroma_luma_w(), placed.chroma_luma_h(), ox, oy, side, side, luma.width(), luma.height()) { return false; }
+            placed.block.residual.as_ref().is_none_or(|res| res.blocks(residual_blocks).is_some_and(|blocks| blocks.iter().all(|b| {
+                let (sx, sy, storage) = match b.plane {
+                    PlaneId::Y => (0, 0, Some(luma)),
+                    PlaneId::U | PlaneId::V => { let f = info.pixel_format(); (usize::from(f.subsampling_x()), usize::from(f.subsampling_y()), f.chroma_size(luma).ok().flatten()) }
+                };
+                let (Some(storage), Ok((lw, lh))) = (storage, crate::residual::pipeline::tx_size_log2(usize::from(b.tx_size))) else { return false; };
+                let (Some(w), Some(h)) = (1usize.checked_shl(lw), 1usize.checked_shl(lh)) else { return false; };
+                clipped_rect_is_inside_band(usize::from(b.x), usize::from(b.y), w, h, ox >> sx, oy >> sy, side >> sx, side >> sy, storage.width(), storage.height())
+            })))
         };
-        let Some(origin_x) = superblock_origin[1].checked_mul(4) else {
-            return false;
-        };
-        let Some(side) = sb_h4.checked_mul(4) else {
-            return false;
-        };
-        let luma = info.storage_luma_size();
-        if !clipped_rect_is_inside_band(
-            placed.luma_x(),
-            placed.luma_y(),
-            placed.luma_w(),
-            placed.luma_h(),
-            origin_x,
-            origin_y,
-            side,
-            side,
-            luma.width(),
-            luma.height(),
-        ) {
-            return false;
-        }
-        if placed.predict_chroma
-            && !clipped_rect_is_inside_band(
-                placed.chroma_luma_x(),
-                placed.chroma_luma_y(),
-                placed.chroma_luma_w(),
-                placed.chroma_luma_h(),
-                origin_x,
-                origin_y,
-                side,
-                side,
-                luma.width(),
-                luma.height(),
+        fn single_temporal_record[T: ReconSample](&self, shared: &ReconShared<'_, T>) -> TemporalMotionBlock => {
+            let b = &self.placed.block;
+            TemporalMotionBlock::new(
+                self.placed.luma_y() / 4, self.placed.luma_x() / 4, self.placed.luma_w() / 4, self.placed.luma_h() / 4,
+                shared.mi_rows, shared.mi_cols, shared.current_order_hint,
+                [shared.ref_facts.raw_order_hint(b.ref_frame0), b.ref_frame1.and_then(|r| shared.ref_facts.raw_order_hint(r))],
+                [b.mv, b.mv1], b.warp_params,
             )
-        {
-            return false;
-        }
-        placed.block.residual.as_ref().is_none_or(|residual| {
-            residual.blocks(residual_blocks).is_some_and(|blocks| {
-                blocks.iter().all(|block| {
-                    let (sub_x, sub_y, storage) = match block.plane {
-                        PlaneId::Y => (0, 0, Some(luma)),
-                        PlaneId::U | PlaneId::V => {
-                            let format = info.pixel_format();
-                            (
-                                usize::from(format.subsampling_x()),
-                                usize::from(format.subsampling_y()),
-                                format.chroma_size(luma).ok().flatten(),
-                            )
-                        }
-                    };
-                    let Some(storage) = storage else {
-                        return false;
-                    };
-                    let Ok((log2_width, log2_height)) =
-                        crate::residual::pipeline::tx_size_log2(usize::from(block.tx_size))
-                    else {
-                        return false;
-                    };
-                    let Some(width) = 1usize.checked_shl(log2_width) else {
-                        return false;
-                    };
-                    let Some(height) = 1usize.checked_shl(log2_height) else {
-                        return false;
-                    };
-                    clipped_rect_is_inside_band(
-                        usize::from(block.x),
-                        usize::from(block.y),
-                        width,
-                        height,
-                        origin_x >> sub_x,
-                        origin_y >> sub_y,
-                        side >> sub_x,
-                        side >> sub_y,
-                        storage.width(),
-                        storage.height(),
-                    )
-                })
-            })
-        })
-    }
-
-    fn single_temporal_record<T: ReconSample>(
-        &self,
-        shared: &ReconShared<'_, T>,
-    ) -> TemporalMotionBlock {
-        let block = &self.placed.block;
-        TemporalMotionBlock::new(
-            self.placed.luma_y() / 4,
-            self.placed.luma_x() / 4,
-            self.placed.luma_w() / 4,
-            self.placed.luma_h() / 4,
-            shared.mi_rows,
-            shared.mi_cols,
-            shared.current_order_hint,
-            [
-                shared.ref_facts.raw_order_hint(block.ref_frame0),
-                block
-                    .ref_frame1
-                    .and_then(|r| shared.ref_facts.raw_order_hint(r)),
-            ],
-            [block.mv, block.mv1],
-            block.warp_params,
-        )
-    }
-
-    fn refined(&self) -> Option<(bool, bool)> {
-        match self.kind {
-            InterReconKind::Compound {
-                use_refinemv,
-                refinemv_switchable,
-            } if use_refinemv || self.placed.block.optflow_distances.is_some() => {
-                Some((use_refinemv, refinemv_switchable))
-            }
+        };
+        fn refined(&self) -> Option<(bool, bool)> => match self.kind {
+            InterReconKind::Compound { use_refinemv, refinemv_switchable } if use_refinemv || self.placed.block.optflow_distances.is_some() => Some((use_refinemv, refinemv_switchable)),
             _ => None,
-        }
-    }
-
-    fn compound_records<T: ReconSample>(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        temporal_records: &mut Vec<TemporalMotionBlock>,
-        shared: &ReconShared<'_, T>,
-        motion: Option<&mc::RefinedUnits>,
-    ) -> Result<()> {
-        append_compound_temporal_motion(
-            backend,
-            temporal_records,
-            shared.reference,
-            shared.ref_frame_idx,
-            &self.placed,
-            motion,
-            shared.mi_rows,
-            shared.mi_cols,
-            shared.current_order_hint,
-        )
+        };
+        fn compound_records[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, shared: &ReconShared<'_, T>, motion: Option<&mc::RefinedUnits>) -> Result<()> =>
+            append_compound_temporal_motion(backend, records, shared.reference, shared.ref_frame_idx, &self.placed, motion, shared.mi_rows, shared.mi_cols, shared.current_order_hint);
     }
 }
 
 impl<T: ReconSample> InterReconScratch<T> {
-    pub(super) fn with_installed<R>(
-        &mut self,
-        f: impl FnOnce(&mut InterReconScratch<T>) -> R,
-    ) -> R {
-        let mut mc = core::mem::take(&mut self.mc);
-        let result = mc.with_installed(|| f(self));
-        self.mc = mc;
-        result
-    }
-
-    pub(super) fn general_intra_mut(
-        &mut self,
-    ) -> &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T> {
-        &mut self.general_intra
-    }
-
-    /// Without a decoded-block map the prepass needs only the motion records.
-    pub(super) fn predict(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-        command: &InterReconCommand,
-        sink: &mut CurrentFrameSurface<'_, '_, T>,
-        block_decoded: Option<&TileBlockDecodedState>,
-        records: Option<&mut Vec<TemporalMotionBlock>>,
-        shared: &ReconShared<'_, T>,
-    ) -> Result<()> {
-        if command.is_tip() {
-            let frame = shared.tip(sink.info())?;
-            return tip::predict_block(
-                backend,
-                &mut self.tip,
-                sink,
-                records,
-                block_decoded.is_some(),
-                &command.placed,
-                frame,
-                shared.temporal_context,
-                (shared.reference, &shared.held),
-                shared.tile_offset,
-            );
-        }
-        if let Some(flags) = command.refined() {
-            return super::prediction::predict_refined_inter_block(
-                backend,
-                sink,
-                &mut self.refined,
-                &command.placed,
-                flags,
-                (
-                    (shared.ref_frame_idx, shared.ref_facts, &shared.held),
-                    shared.reference,
-                ),
-                block_decoded.is_some(),
-                shared.tile_offset,
-                |units| {
-                    records.map_or(Ok(()), |records| {
-                        command.compound_records(backend, records, shared, Some(units))
-                    })
-                },
-            );
-        }
-        if let Some(records) = records {
-            if let InterReconKind::Compound { .. } = command.kind {
-                command.compound_records(backend, records, shared, None)?;
-            } else {
-                records.push(command.single_temporal_record(shared));
-            }
-        }
-        let Some(block_decoded) = block_decoded else {
-            return Ok(());
+    inter_fns! {
+        pub(super) fn with_installed[R](&mut self, f: impl FnOnce(&mut InterReconScratch<T>) -> R) -> R => {
+            let mut mc = core::mem::take(&mut self.mc);
+            let result = mc.with_installed(|| f(self));
+            self.mc = mc;
+            result
         };
-        let lists = (shared.ref_frame_idx, shared.ref_facts, &shared.held);
-        match &mut *sink {
-            CurrentFrameSurface::Frame(workspace) if command.reads_current_frame() => {
-                super::prediction::reconstruct_placed_inter_block(
-                    backend,
-                    &mut self.interintra,
-                    workspace,
-                    &command.placed,
-                    block_decoded,
-                    lists,
-                    shared.reference,
-                    shared.bit_depth,
-                    super::sequence_enables_ibp(shared.sequence),
-                    shared.tile_offset,
-                )
+        pub(super) fn general_intra_mut(&mut self) -> &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T> => &mut self.general_intra;
+        /// Without a decoded-block map the prepass needs only the motion records.
+        pub(super) fn predict(
+            &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand,
+            sink: &mut CurrentFrameSurface<'_, '_, T>, block_decoded: Option<&TileBlockDecodedState>,
+            records: Option<&mut Vec<TemporalMotionBlock>>, shared: &ReconShared<'_, T>,
+        ) -> Result<()> => {
+            if command.is_tip() {
+                let frame = shared.tip(sink.info())?;
+                return tip::predict_block(backend, &mut self.tip, sink, records, block_decoded.is_some(), &command.placed, frame, shared.temporal_context, (shared.reference, &shared.held), shared.tile_offset);
             }
-            surface => super::prediction::reconstruct_pure_inter_block(
-                backend,
-                surface,
-                &command.placed,
-                lists,
-                shared.reference,
-                shared.tile_offset,
-            ),
-        }
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    pub(super) fn reconstruct(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-        command: &InterReconCommand,
-        sink: &mut CurrentFrameSurface<'_, '_, T>,
-        block_decoded: &TileBlockDecodedState,
-        records: Option<&mut Vec<TemporalMotionBlock>>,
-        residual_blocks: &[InterResidualBlock],
-        residual_coeffs: &[i32],
-        shared: &ReconShared<'_, T>,
-    ) -> Result<()> {
-        self.predict(backend, command, sink, Some(block_decoded), records, shared)?;
-        #[cfg(feature = "block-evidence")]
-        if !command.is_tip() {
-            super::prediction::capture_inter_prediction(sink, &command.placed);
-        }
-        let Some(residual) = command.placed.block.residual.as_ref() else {
-            return Ok(());
+            if let Some(flags) = command.refined() {
+                return super::prediction::predict_refined_inter_block(
+                    backend, sink, &mut self.refined, &command.placed, flags,
+                    ((shared.ref_frame_idx, shared.ref_facts, &shared.held), shared.reference),
+                    block_decoded.is_some(), shared.tile_offset,
+                    |units| records.map_or(Ok(()), |r| command.compound_records(backend, r, shared, Some(units))),
+                );
+            }
+            if let Some(records) = records {
+                if let InterReconKind::Compound { .. } = command.kind { command.compound_records(backend, records, shared, None)?; }
+                else { records.push(command.single_temporal_record(shared)); }
+            }
+            let Some(block_decoded) = block_decoded else { return Ok(()); };
+            let lists = (shared.ref_frame_idx, shared.ref_facts, &shared.held);
+            match &mut *sink {
+                CurrentFrameSurface::Frame(ws) if command.reads_current_frame() =>
+                    super::prediction::reconstruct_placed_inter_block(backend, &mut self.interintra, ws, &command.placed, block_decoded, lists, shared.reference, shared.bit_depth, super::sequence_enables_ibp(shared.sequence), shared.tile_offset),
+                surface => super::prediction::reconstruct_pure_inter_block(backend, surface, &command.placed, lists, shared.reference, shared.tile_offset),
+            }
         };
-        let _segment_scope = FrameQmSegmentScope::install(usize::from(command.segment_id));
-        super::super::add_inter_residual_to_workspace(
-            backend,
-            sink,
-            residual,
-            residual_blocks,
-            residual_coeffs,
-            command.qindex,
-            shared.luma_use_tcq,
-            shared.residual_use_ddt,
-            shared.bit_depth,
-        )
+        #[expect(clippy::too_many_arguments)]
+        pub(super) fn reconstruct(
+            &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand,
+            sink: &mut CurrentFrameSurface<'_, '_, T>, block_decoded: &TileBlockDecodedState,
+            records: Option<&mut Vec<TemporalMotionBlock>>, residual_blocks: &[InterResidualBlock],
+            residual_coeffs: &[i32], shared: &ReconShared<'_, T>,
+        ) -> Result<()> => {
+            self.predict(backend, command, sink, Some(block_decoded), records, shared)?;
+            #[cfg(feature = "block-evidence")]
+            if !command.is_tip() { super::prediction::capture_inter_prediction(sink, &command.placed); }
+            let Some(residual) = command.placed.block.residual.as_ref() else { return Ok(()); };
+            let _segment_scope = FrameQmSegmentScope::install(usize::from(command.segment_id));
+            super::super::add_inter_residual_to_workspace(backend, sink, residual, residual_blocks, residual_coeffs, command.qindex, shared.luma_use_tcq, shared.residual_use_ddt, shared.bit_depth)
+        };
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn clipped_rect_is_inside_band(
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-    band_x: usize,
-    band_y: usize,
-    band_w: usize,
-    band_h: usize,
-    storage_w: usize,
-    storage_h: usize,
-) -> bool {
-    let Some(end_x) = x.checked_add(width) else {
-        return false;
+inter_fns! {
+    #[cfg(feature = "block-evidence")]
+    #[cold]
+    fn inter_motion_evidence(kind: &InterReconKind, resolved: &super::resolve::ResolvedInterBlock, optical_flow: bool) -> BlockMotion => {
+        let compound = matches!(kind, InterReconKind::Compound { .. });
+        let refinement = match *kind {
+            InterReconKind::Tip { .. } => BlockMotionRefinement::Tip,
+            InterReconKind::Compound { use_refinemv, .. } if use_refinemv || optical_flow => BlockMotionRefinement::Compound { refine_mv: use_refinemv, optical_flow },
+            _ => BlockMotionRefinement::None,
+        };
+        let blend = compound.then_some(match resolved.blend {
+            mc::CompoundBlend::Average { implicit_mask, cwp_weight } => BlockCompoundBlend::Average { implicit_mask, weight: cwp_weight },
+            mc::CompoundBlend::DiffWeighted { inverse } => BlockCompoundBlend::DifferenceWeighted { inverse },
+            mc::CompoundBlend::Wedge { index, sign } => BlockCompoundBlend::Wedge { index, sign },
+        });
+        BlockMotion::Inter(BlockInterMotion { vectors: [Some(resolved.mv[0]), compound.then_some(resolved.mv[1])], warp: resolved.warp_params, refinement, blend })
     };
-    let Some(end_y) = y.checked_add(height) else {
-        return false;
+    #[expect(clippy::too_many_arguments)]
+    fn clipped_rect_is_inside_band(
+        x: usize, y: usize, width: usize, height: usize, band_x: usize, band_y: usize,
+        band_w: usize, band_h: usize, storage_w: usize, storage_h: usize,
+    ) -> bool => {
+        let (Some(ex), Some(ey), Some(bex), Some(bey)) = (x.checked_add(width), y.checked_add(height), band_x.checked_add(band_w), band_y.checked_add(band_h)) else { return false; };
+        width != 0 && height != 0 && x < storage_w && y < storage_h && x >= band_x && y >= band_y
+            && ex.min(storage_w) <= bex.min(storage_w) && ey.min(storage_h) <= bey.min(storage_h)
     };
-    let Some(band_end_x) = band_x.checked_add(band_w) else {
-        return false;
-    };
-    let Some(band_end_y) = band_y.checked_add(band_h) else {
-        return false;
-    };
-    width != 0
-        && height != 0
-        && x < storage_w
-        && y < storage_h
-        && x >= band_x
-        && y >= band_y
-        && end_x.min(storage_w) <= band_end_x.min(storage_w)
-        && end_y.min(storage_h) <= band_end_y.min(storage_h)
 }
 
 #[cfg(test)]

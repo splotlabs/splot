@@ -10,246 +10,117 @@ use super::{
     REFMVS_LIMIT, TipReferencePair, fill_temporal_sampling_gaps,
 };
 
-pub(super) fn prepare_tip_field(
-    backend: splot_core::simd::SimdBackend,
-    field: &mut ProjectedTemporalMotionField,
-    references: TipReferencePair,
-    projection_step: usize,
-    tmvp_unit_size8: usize,
-    fill_holes: bool,
-) -> crate::Result<()> {
-    let (unit, holes) = (tmvp_unit_size8, fill_holes);
-    splot_core::with_simd!(backend, simd => match projection_step {
-        1 if unit <= 8 => prepare_tip_units::<_, 1, 1>(simd, field, references, unit, holes),
-        1 => prepare_tip_units::<_, 2, 1>(simd, field, references, unit, holes),
-        2 => prepare_tip_units::<_, 1, 2>(simd, field, references, unit, holes),
-        _ => Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into()),
-    })?;
-    fill_temporal_sampling_gaps(field, projection_step, tmvp_unit_size8);
-    Ok(())
-}
-
 const MAX_TIP_UNIT8: usize = 16;
 const TIP_GRID: usize = MAX_TIP_UNIT8 + 2;
-
 type TipRow<S, const C: usize> = [i32x8<S>; C];
-
 type TipPlanes = [[i32; TIP_GRID * TIP_GRID]; 3];
+pub(super) const TIP_AVERAGE_WEIGHTS: [i32; 6] = [0, 65_536, 32_768, 21_845, 16_384, 13_107];
 
-#[inline(never)]
-fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
-    simd: S,
-    field: &mut ProjectedTemporalMotionField,
-    references: TipReferencePair,
-    unit: usize,
-    fill_holes: bool,
-) -> crate::Result<()> {
-    splot_core::in_scope!(simd, {
+fms_fns! {
+    pub(super) fn prepare_tip_field(backend: splot_core::simd::SimdBackend, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, step: usize, unit: usize, holes: bool) -> crate::Result<()> => {
+        splot_core::with_simd!(backend, simd => match step {
+            1 if unit <= 8 => prepare_tip_units::<_, 1, 1>(simd, field, references, unit, holes),
+            1 => prepare_tip_units::<_, 2, 1>(simd, field, references, unit, holes),
+            2 => prepare_tip_units::<_, 1, 2>(simd, field, references, unit, holes),
+            _ => Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into()),
+        })?;
+        fill_temporal_sampling_gaps(field, step, unit);
+        Ok(())
+    };
+
+    #[inline(never)]
+    fn prepare_tip_units[S: Simd, const C: usize, const STEP: usize](simd: S, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, unit: usize, fill_holes: bool) -> crate::Result<()> => splot_core::in_scope!(simd, {
         let (width8, height8) = (field.width8, field.height8);
-        if unit == 0
-            || !unit.is_multiple_of(STEP)
-            || unit > 8 * C * STEP
-            || 8 * C > MAX_TIP_UNIT8
-            || width8.checked_mul(height8) != Some(field.cells.len())
-        {
+        if unit == 0 || !unit.is_multiple_of(STEP) || unit > 8 * C * STEP || 8 * C > MAX_TIP_UNIT8 || width8.checked_mul(height8) != Some(field.cells.len()) {
             return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
         }
-        let numerator = references
-            .ref_offset
-            .clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE);
-        let offset = references.ref_offset as i16;
-        let splat = |value: i32| i32x8::splat(simd, value);
+        let (num, offset, splat) = (references.ref_offset.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE), references.ref_offset as i16, |v: i32| i32x8::splat(simd, v));
         let limit = splat(REFMVS_LIMIT);
-        let vector = |lanes: &[i32], at: usize| {
-            lanes
-                .get(at..)
-                .and_then(<[i32]>::first_chunk::<8>)
-                .map_or(splat(0), |lanes| i32x8::from_slice(simd, lanes))
-        };
         let load = |plane: &[i32], at: usize| -> TipRow<S, C> {
-            splot_core::simd::lanes_from_fn(
-                #[inline(always)]
-                |chunk| vector(plane, at + 8 * chunk),
-            )
+            splot_core::simd::lanes_from_fn(#[inline(always)] |c| plane.get(at + 8 * c..).and_then(<[i32]>::first_chunk::<8>).map_or(splat(0), |l| i32x8::from_slice(simd, l)))
         };
         let store = |plane: &mut [i32], at: usize, row: TipRow<S, C>| {
-            for (chunk, value) in row.into_iter().enumerate() {
-                if let Some(slot) = plane
-                    .get_mut(at + 8 * chunk..)
-                    .and_then(<[i32]>::first_chunk_mut::<8>)
-                {
-                    value.store_array(slot);
-                }
+            for (c, v) in row.into_iter().enumerate() {
+                if let Some(s) = plane.get_mut(at + 8 * c..).and_then(<[i32]>::first_chunk_mut::<8>) { v.store_array(s); }
             }
         };
         let mut planes: TipPlanes = [[0; TIP_GRID * TIP_GRID]; 3];
-        for block_y in (0..height8).step_by(unit) {
-            let unit_rows = (height8 - block_y).min(unit);
-            for block_x in (0..width8).step_by(unit) {
-                let unit_cols = (width8 - block_x).min(unit);
-                let (rows, cols) = (unit_rows.div_ceil(STEP), unit_cols.div_ceil(STEP));
-                let mut counts = [splat(0); C];
+        for by in (0..height8).step_by(unit) {
+            let urows = (height8 - by).min(unit);
+            for bx in (0..width8).step_by(unit) {
+                let ucols = (width8 - bx).min(unit);
+                let (rows, cols, mut counts) = (urows.div_ceil(STEP), ucols.div_ceil(STEP), [splat(0); C]);
                 for y in 0..rows {
-                    let start = (block_y + y * STEP) * width8 + block_x;
-                    let cells = field.cells[start..start + unit_cols].iter().step_by(STEP);
+                    let start = (by + y * STEP) * width8 + bx;
                     let mut lanes = [[0; MAX_TIP_UNIT8]; 4];
-                    for (lane, cell) in cells.enumerate() {
-                        let denominator = cell.ref_offset().clamp(0, MAX_FRAME_DISTANCE) as usize;
-                        lanes[0][lane] = i32::from(cell.valid);
-                        lanes[1][lane] = i32::from(cell.mv[0]);
-                        lanes[2][lane] = i32::from(cell.mv[1]);
-                        lanes[3][lane] = DIV_MULT[denominator];
+                    for (lane, cell) in field.cells[start..start + ucols].iter().step_by(STEP).enumerate() {
+                        (lanes[0][lane], lanes[1][lane], lanes[2][lane], lanes[3][lane]) = (i32::from(cell.valid), i32::from(cell.mv[0]), i32::from(cell.mv[1]), DIV_MULT[cell.ref_offset().clamp(0, MAX_FRAME_DISTANCE) as usize]);
                     }
-                    let [valid, mv_row, mv_col, divisor] = [
-                        load(&lanes[0], 0),
-                        load(&lanes[1], 0),
-                        load(&lanes[2], 0),
-                        load(&lanes[3], 0),
-                    ];
-                    for (count, chunk) in counts.iter_mut().zip(valid) {
-                        *count += chunk;
-                    }
+                    let [valid, mv_row, mv_col, div] = lanes.each_ref().map(|l| load(l, 0));
+                    for (cnt, ch) in counts.iter_mut().zip(valid) { *cnt += ch; }
                     let scale = |mv: TipRow<S, C>| -> TipRow<S, C> {
-                        splot_core::simd::lanes_from_fn(
-                            #[inline(always)]
-                            |chunk| {
-                                let scaled = mv[chunk] * divisor[chunk];
-                                let negative = (scaled * splat(numerator.signum())) >> 31;
-                                let low = (scaled & splat(0x3fff)) * splat(numerator);
-                                let product = (scaled >> 14) * splat(numerator)
-                                    + ((low + splat(1 << 13) + negative) >> 14);
-                                product.max(-limit).min(limit) & -valid[chunk]
-                            },
-                        )
+                        splot_core::simd::lanes_from_fn(#[inline(always)] |c| {
+                            let s = mv[c] * div[c];
+                            let neg = (s * splat(num.signum())) >> 31;
+                            let prod = (s >> 14) * splat(num) + (((s & splat(0x3fff)) * splat(num) + splat(1 << 13) + neg) >> 14);
+                            prod.max(-limit).min(limit) & -valid[c]
+                        })
                     };
-                    let scaled = [valid, scale(mv_row), scale(mv_col)];
                     let at = (y + 1) * TIP_GRID + 1;
-                    for (plane, value) in planes.iter_mut().zip(scaled) {
-                        store(plane, at, value);
-                    }
+                    for (p, v) in planes.iter_mut().zip([valid, scale(mv_row), scale(mv_col)]) { store(p, at, v); }
                 }
                 let below = (rows + 1) * TIP_GRID + 1;
-                for plane in &mut planes {
-                    plane[below..below + 8 * C].fill(0);
-                }
-                let mut valid_total = splat(0);
-                for count in counts {
-                    valid_total += count;
-                }
-                let valid_count = valid_total.reduce_sum();
-                if fill_holes && valid_count != 0 && valid_count != (rows * cols) as i32 {
-                    fill_tip_holes(simd, &mut planes, rows, cols);
-                }
-                for y in 0..unit_rows {
-                    let start = (block_y + y) * width8 + block_x;
-                    let cells = &mut field.cells[start..start + unit_cols];
-                    if !y.is_multiple_of(STEP) {
-                        cells.fill(ProjectedTemporalMotionCell::default());
-                        continue;
-                    }
+                for p in &mut planes { p[below..below + 8 * C].fill(0); }
+                let valid_count = counts.into_iter().fold(splat(0), |a, b| a + b).reduce_sum();
+                if fill_holes && valid_count != 0 && valid_count != (rows * cols) as i32 { fill_tip_holes(simd, &mut planes, rows, cols); }
+                for y in 0..urows {
+                    let start = (by + y) * width8 + bx;
+                    let cells = &mut field.cells[start..start + ucols];
+                    if !y.is_multiple_of(STEP) { cells.fill(ProjectedTemporalMotionCell::default()); continue; }
                     let at = (y / STEP + 1) * TIP_GRID + 1;
                     let rows = if fill_holes {
                         let cross = {
                             #[inline(always)]
-                            |plane: &[i32]| -> TipRow<S, C> {
-                                let [c, up, left, down, right] = [
-                                    load(plane, at),
-                                    load(plane, at - TIP_GRID),
-                                    load(plane, at - 1),
-                                    load(plane, at + TIP_GRID),
-                                    load(plane, at + 1),
-                                ];
-                                splot_core::simd::lanes_from_fn(
-                                    #[inline(always)]
-                                    |i| c[i] + up[i] + left[i] + down[i] + right[i],
-                                )
+                            |p: &[i32]| -> TipRow<S, C> {
+                                let [ctr, up, left, down, right] = [at, at - TIP_GRID, at - 1, at + TIP_GRID, at + 1].map(|a| load(p, a));
+                                splot_core::simd::lanes_from_fn(#[inline(always)] |i| ctr[i] + up[i] + left[i] + down[i] + right[i])
                             }
                         };
                         let count = cross(&planes[0]);
-                        let weight: TipRow<S, C> = splot_core::simd::lanes_from_fn(
-                            #[inline(always)]
-                            |chunk| {
-                                let mut weight = splat(0);
-                                for (index, &value) in
-                                    TIP_AVERAGE_WEIGHTS.iter().enumerate().skip(1)
-                                {
-                                    weight = count[chunk]
-                                        .simd_eq(splat(index as i32))
-                                        .select(splat(value), weight);
-                                }
-                                weight
-                            },
-                        );
-                        let average = |plane: &[i32]| -> TipRow<S, C> {
-                            let sum = cross(plane);
-                            splot_core::simd::lanes_from_fn(
-                                #[inline(always)]
-                                |i| round2_signed(sum[i] * weight[i], 16),
-                            )
+                        let weight: TipRow<S, C> = splot_core::simd::lanes_from_fn(#[inline(always)] |c| {
+                            TIP_AVERAGE_WEIGHTS.iter().enumerate().skip(1).fold(splat(0), |w, (i, &v)| count[c].simd_eq(splat(i as i32)).select(splat(v), w))
+                        });
+                        let avg = |p: &[i32]| -> TipRow<S, C> {
+                            let s = cross(p);
+                            splot_core::simd::lanes_from_fn(#[inline(always)] |i| round2_signed(s[i] * weight[i], 16))
                         };
-                        [count, average(&planes[1]), average(&planes[2])]
-                    } else {
-                        [
-                            load(&planes[0], at),
-                            load(&planes[1], at),
-                            load(&planes[2], at),
-                        ]
-                    };
-                    let unpack = |row: TipRow<S, C>| {
-                        let mut lanes = [0; MAX_TIP_UNIT8];
-                        store(&mut lanes, 0, row);
-                        lanes
-                    };
-                    let [valid, mv_row, mv_col] =
-                        [unpack(rows[0]), unpack(rows[1]), unpack(rows[2])];
-                    if STEP > 1 {
-                        cells.fill(ProjectedTemporalMotionCell::default());
-                    }
+                        [count, avg(&planes[1]), avg(&planes[2])]
+                    } else { [load(&planes[0], at), load(&planes[1], at), load(&planes[2], at)] };
+                    let [valid, mv_row, mv_col] = rows.map(|r| { let mut l = [0; MAX_TIP_UNIT8]; store(&mut l, 0, r); l });
+                    if STEP > 1 { cells.fill(ProjectedTemporalMotionCell::default()); }
                     for (lane, cell) in cells.iter_mut().step_by(STEP).enumerate() {
-                        let valid = valid[lane] != 0;
-                        *cell = ProjectedTemporalMotionCell {
-                            valid,
-                            ref_offset: if valid || !fill_holes { offset } else { 0 },
-                            mv: [mv_row[lane] as i16, mv_col[lane] as i16],
-                        };
+                        let v = valid[lane] != 0;
+                        *cell = ProjectedTemporalMotionCell { valid: v, ref_offset: if v || !fill_holes { offset } else { 0 }, mv: [mv_row[lane] as i16, mv_col[lane] as i16] };
                     }
                 }
             }
         }
         Ok(())
-    })
-}
+    });
 
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn round2_signed<S: Simd>(value: i32x8<S>, shift: u32) -> i32x8<S> {
-    (value + (1 << (shift - 1)) + (value >> 31)) >> shift
-}
+    #[inline(always)]
+    fn round2_signed[S: Simd](value: i32x8<S>, shift: u32) -> i32x8<S> => (value + (1 << (shift - 1)) + (value >> 31)) >> shift;
 
-fn fill_tip_holes<S: Simd>(simd: S, planes: &mut TipPlanes, rows: usize, cols: usize) {
-    splot_core::in_scope!(simd, {
+    fn fill_tip_holes[S: Simd](simd: S, planes: &mut TipPlanes, rows: usize, cols: usize) => splot_core::in_scope!(simd, {
         let zero = i32x16::splat(simd, 0);
-        let lane = i32x16::load_array(simd, core::array::from_fn(|lane| lane as i32));
-        let inside = lane.simd_lt(i32x16::splat(simd, cols as i32));
-        let pick = {
-            #[inline(always)]
-            |a: i32x16<S>, b: i32x16<S>| a.simd_ne(zero).select(a, b)
-        };
+        let inside = i32x16::load_array(simd, core::array::from_fn(|l| l as i32)).simd_lt(i32x16::splat(simd, cols as i32));
+        let pick = { #[inline(always)] |a: i32x16<S>, b: i32x16<S>| a.simd_ne(zero).select(a, b) };
         let load = {
             #[inline(always)]
             |planes: &TipPlanes, at: usize| {
-                let lanes = {
-                    #[inline(always)]
-                    |plane: &[i32; TIP_GRID * TIP_GRID]| match plane
-                        .get(at..)
-                        .and_then(<[i32]>::first_chunk::<MAX_TIP_UNIT8>)
-                    {
-                        Some(lanes) => i32x16::from_slice(simd, lanes),
-                        None => zero,
-                    }
-                };
-                let [valid, row, col] = [lanes(&planes[0]), lanes(&planes[1]), lanes(&planes[2])];
-                (row << 20) | ((col & 0xfff) << 8) | valid
+                let lanes = { #[inline(always)] |p: &[i32; TIP_GRID * TIP_GRID]| p.get(at..).and_then(<[i32]>::first_chunk::<MAX_TIP_UNIT8>).map_or(zero, |l| i32x16::from_slice(simd, l)) };
+                let [v, r, c] = [lanes(&planes[0]), lanes(&planes[1]), lanes(&planes[2])];
+                (r << 20) | ((c & 0xfff) << 8) | v
             }
         };
         let (mut swept_above, mut held_above) = (zero, zero);
@@ -264,30 +135,19 @@ fn fill_tip_holes<S: Simd>(simd: S, planes: &mut TipPlanes, rows: usize, cols: u
                 swept = inside.select(pick(swept, zero.slide::<8>(swept)), zero);
             }
             let held = pick(swept, own.slide::<1>(zero));
-            if row > 1 {
-                store_tip_lanes(planes, at - TIP_GRID, pick(held_above, swept));
-            }
+            if row > 1 { store_tip_lanes(planes, at - TIP_GRID, pick(held_above, swept)); }
             (swept_above, held_above) = (swept, held);
         }
         store_tip_lanes(planes, rows * TIP_GRID + 1, held_above);
     });
-}
 
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn store_tip_lanes<S: Simd>(planes: &mut TipPlanes, at: usize, packed: i32x16<S>) {
-    let lanes = [packed & 1, packed >> 20, (packed << 12) >> 20];
-    for (plane, value) in planes.iter_mut().zip(lanes) {
-        if let Some(slot) = plane
-            .get_mut(at..)
-            .and_then(<[i32]>::first_chunk_mut::<MAX_TIP_UNIT8>)
-        {
-            value.store_array(slot);
+    #[inline(always)]
+    fn store_tip_lanes[S: Simd](planes: &mut TipPlanes, at: usize, packed: i32x16<S>) => {
+        for (p, v) in planes.iter_mut().zip([packed & 1, packed >> 20, (packed << 12) >> 20]) {
+            if let Some(s) = p.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<MAX_TIP_UNIT8>) { v.store_array(s); }
         }
-    }
+    };
 }
-
-pub(super) const TIP_AVERAGE_WEIGHTS: [i32; 6] = [0, 65_536, 32_768, 21_845, 16_384, 13_107];
 
 #[cfg(test)]
 mod tests {

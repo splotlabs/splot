@@ -22,160 +22,62 @@ use super::reference::HeldFrameSamples;
 
 const MAX_UNSCALED_TILE: usize = 256;
 
-/// Reconstructs an `OBU_BRIDGE_FRAME` or `bru_inactive = 1` frame from its sole reference.
-#[cold]
-#[inline(never)]
-#[expect(clippy::too_many_arguments)]
-pub fn reconstruct<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    held: &HeldFrameSamples<'_, T>,
-    partition: SequencePartitionConfig,
-    frame_is_intra: bool,
-    frame_size: FrameSize,
-    visible: PlaneRect,
-    output_index: u64,
-    offset: ByteOffset,
-) -> Result<DecodedFrame<T>> {
-    let width = usize::try_from(frame_size.width).map_err(|_| {
-        splot_recon::ReconError::ArithmeticOverflow {
-            context: "bridge frame width",
-        }
-    })?;
-    let height = usize::try_from(frame_size.height).map_err(|_| {
-        splot_recon::ReconError::ArithmeticOverflow {
-            context: "bridge frame height",
-        }
-    })?;
-    let luma_size = PlaneSize::new(width, height)?;
-    let storage_width =
-        width
-            .checked_next_multiple_of(8)
-            .ok_or(splot_recon::ReconError::ArithmeticOverflow {
-                context: "bridge storage width",
-            })?;
-    let storage_height =
-        height
-            .checked_next_multiple_of(8)
-            .ok_or(splot_recon::ReconError::ArithmeticOverflow {
-                context: "bridge storage height",
-            })?;
-    visible.ensure_within(luma_size)?;
-    let reference_info = held.info();
-    let scalings = PlaneScaling::of_reference_planes(reference_info, luma_size);
-    let reference = held.samples(&scalings);
-    let info = DecodedFrameInfo::new(
-        OutputIndex::new(output_index),
-        reference_info.bit_depth(),
-        reference_info.pixel_format(),
-        luma_size,
-        visible,
-    )?
-    .with_storage_luma_size(PlaneSize::new(storage_width, storage_height)?)?;
-    let mut workspace =
-        CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?; // the § 7.23 copy below covers the whole frame rect
-    let pixel_format = reference_info.pixel_format();
-    let has_chroma = !pixel_format.is_monochrome();
-    visit_bridge_rects(
-        scalings[0].is_scaled(),
-        partition,
-        frame_is_intra,
-        pixel_format,
-        storage_width,
-        storage_height,
-        &mut |rect| {
-            motion_compensate_single_block_into(
-                backend,
-                &mut CurrentFrameSurface::Frame(&mut workspace),
-                reference,
-                rect,
-                MotionVector::ZERO,
-                InterpolationFilter::EightTapSharp,
-                has_chroma,
-                offset,
-            )
-        },
-    )?;
-    Ok(workspace.freeze()?)
+macro_rules! br_fn {
+    ($( $(#[$a:meta])* $v:vis fn $n:ident $([$($g:tt)*])? ($($p:tt)*) -> $r:ty $b:block )*) => { $($( #[$a] )* $v fn $n $(<$($g)*>)? ($($p)*) -> $r $b)* };
 }
 
-#[cold]
-#[inline(never)]
-fn visit_bridge_rects(
-    is_scaled: bool,
-    partition: SequencePartitionConfig,
-    frame_is_intra: bool,
-    pixel_format: PixelFormat,
-    storage_width: usize,
-    storage_height: usize,
-    on_rect: &mut dyn FnMut(McBlockRect) -> Result<()>,
-) -> Result<()> {
-    if !is_scaled {
-        for y in (0..storage_height).step_by(MAX_UNSCALED_TILE) {
-            let h = (storage_height - y).min(MAX_UNSCALED_TILE);
-            for x in (0..storage_width).step_by(MAX_UNSCALED_TILE) {
-                let w = (storage_width - x).min(MAX_UNSCALED_TILE);
-                on_rect(McBlockRect::from_luma_rect(x, y, w, h))?;
-            }
-        }
-        return Ok(());
+br_fn! {
+    /// Reconstructs an `OBU_BRIDGE_FRAME` or `bru_inactive = 1` frame from its sole reference.
+    #[cold] #[inline(never)] #[expect(clippy::too_many_arguments)]
+    pub fn reconstruct[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, held: &HeldFrameSamples<'_, T>, partition: SequencePartitionConfig,
+        frame_is_intra: bool, frame_size: FrameSize, visible: PlaneRect, output_index: u64, offset: ByteOffset,
+    ) -> Result<DecodedFrame<T>> {
+        let ovf = |context| splot_recon::ReconError::ArithmeticOverflow { context };
+        let w = usize::try_from(frame_size.width).map_err(|_| ovf("bridge frame width"))?;
+        let h = usize::try_from(frame_size.height).map_err(|_| ovf("bridge frame height"))?;
+        let luma_size = PlaneSize::new(w, h)?;
+        let sw = w.checked_next_multiple_of(8).ok_or_else(|| ovf("bridge storage width"))?;
+        let sh = h.checked_next_multiple_of(8).ok_or_else(|| ovf("bridge storage height"))?;
+        visible.ensure_within(luma_size)?;
+        let rinfo = held.info();
+        let scalings = PlaneScaling::of_reference_planes(rinfo, luma_size);
+        let reference = held.samples(&scalings);
+        let info = DecodedFrameInfo::new(OutputIndex::new(output_index), rinfo.bit_depth(), rinfo.pixel_format(), luma_size, visible)?
+            .with_storage_luma_size(PlaneSize::new(sw, sh)?)?;
+        let mut ws = CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?;
+        let (pf, hc) = (rinfo.pixel_format(), !rinfo.pixel_format().is_monochrome());
+        visit_bridge_rects(scalings[0].is_scaled(), partition, frame_is_intra, pf, sw, sh, &mut |rect| {
+            motion_compensate_single_block_into(backend, &mut CurrentFrameSurface::Frame(&mut ws), reference, rect, MotionVector::ZERO, InterpolationFilter::EightTapSharp, hc, offset)
+        })?;
+        Ok(ws.freeze()?)
     }
-    let num_planes = if pixel_format.is_monochrome() { 1 } else { 3 };
-    let frame = bridge_partition_frame_facts(
-        partition,
-        frame_is_intra,
-        storage_height / 4,
-        storage_width / 4,
-        num_planes,
-        pixel_format.subsampling_x() != 0,
-        pixel_format.subsampling_y() != 0,
-    )
-    .map_err(|_| DecodeHeaderStateError::InvalidInterPartitionState)?;
-    visit_bridge_partition_leaves(&frame, &mut |r, c, b_size| {
-        on_rect(McBlockRect::from_luma_rect(
-            c * 4,
-            r * 4,
-            b_size.width_samples(),
-            b_size.height_samples(),
-        ))
-    })
-}
-
-/// Builds the § 7.2 / § 7.23 saved motion field for bridge and `bru_inactive` frames: every covered 8x8 cell references the selected source with a zero motion vector (§ 5.20.5.2, § 7.2).
-#[cold]
-#[inline(never)]
-pub fn motion_field(
-    frame_size: FrameSize,
-    sb_h4: usize,
-    current_order_hint: u32,
-    reference_order_hint: u32,
-    ref_order_hints: &[Option<u32>],
-) -> Option<TemporalMotionField> {
-    let width = usize::try_from(frame_size.width).ok()?;
-    let height = usize::try_from(frame_size.height).ok()?;
-    let mi_cols = 2usize.checked_mul(width.checked_add(7)? >> 3)?;
-    let mi_rows = 2usize.checked_mul(height.checked_add(7)? >> 3)?;
-    let layout = MotionFieldLayout::new(mi_rows, mi_cols, sb_h4)?;
-    let mut field = TemporalMotionField::new_with_metadata(
-        mi_rows,
-        mi_cols,
-        true,
-        (width, height),
-        ref_order_hints,
-    )?;
-    field.set_band_rows8(layout.band_rows8());
-    field.record_block(TemporalMotionBlock::new(
-        0,
-        0,
-        mi_cols,
-        mi_rows,
-        mi_rows,
-        mi_cols,
-        current_order_hint,
-        [Some(reference_order_hint), None],
-        [MotionVector::ZERO; 2],
-        [None; 2],
-    ));
-    Some(field)
+    #[cold] #[inline(never)]
+    fn visit_bridge_rects(is_scaled: bool, partition: SequencePartitionConfig, frame_is_intra: bool, pf: PixelFormat, sw: usize, sh: usize, on_rect: &mut dyn FnMut(McBlockRect) -> Result<()>) -> Result<()> {
+        if !is_scaled {
+            for y in (0..sh).step_by(MAX_UNSCALED_TILE) {
+                for x in (0..sw).step_by(MAX_UNSCALED_TILE) {
+                    on_rect(McBlockRect::from_luma_rect(x, y, (sw - x).min(MAX_UNSCALED_TILE), (sh - y).min(MAX_UNSCALED_TILE)))?;
+                }
+            }
+            return Ok(());
+        }
+        let np = if pf.is_monochrome() { 1 } else { 3 };
+        let frame = bridge_partition_frame_facts(partition, frame_is_intra, sh / 4, sw / 4, np, pf.subsampling_x() != 0, pf.subsampling_y() != 0)
+            .map_err(|_| DecodeHeaderStateError::InvalidInterPartitionState)?;
+        visit_bridge_partition_leaves(&frame, &mut |r, c, bs| on_rect(McBlockRect::from_luma_rect(c * 4, r * 4, bs.width_samples(), bs.height_samples())))
+    }
+    /// Builds the § 7.2 / § 7.23 saved motion field for bridge and `bru_inactive` frames: every covered 8x8 cell references the selected source with a zero motion vector (§ 5.20.5.2, § 7.2).
+    #[cold] #[inline(never)]
+    pub fn motion_field(frame_size: FrameSize, sb_h4: usize, cur_oh: u32, ref_oh: u32, ref_ohs: &[Option<u32>]) -> Option<TemporalMotionField> {
+        let (w, h) = (usize::try_from(frame_size.width).ok()?, usize::try_from(frame_size.height).ok()?);
+        let (mc, mr) = (2usize.checked_mul(w.checked_add(7)? >> 3)?, 2usize.checked_mul(h.checked_add(7)? >> 3)?);
+        let layout = MotionFieldLayout::new(mr, mc, sb_h4)?;
+        let mut field = TemporalMotionField::new_with_metadata(mr, mc, true, (w, h), ref_ohs)?;
+        field.set_band_rows8(layout.band_rows8());
+        field.record_block(TemporalMotionBlock::new(0, 0, mc, mr, mr, mc, cur_oh, [Some(ref_oh), None], [MotionVector::ZERO; 2], [None; 2]));
+        Some(field)
+    }
 }
 
 #[cfg(test)]

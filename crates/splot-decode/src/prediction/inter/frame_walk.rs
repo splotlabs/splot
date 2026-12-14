@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use parking_lot::RwLock;
 use splot_core::headers::frame::{FrameHeaderCore, FrameSize, FrameType};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_recon::{
@@ -19,617 +20,68 @@ use crate::bitstream::tile_payload::{
 };
 use crate::filters::wienerns_lr::FrameFilterRecords;
 use block::TileJobSlot;
-use parking_lot::RwLock;
 
-pub(super) struct InterWalkPrologue<'payload> {
-    pub(super) tile_plan: DecodeTilePayloadPlan<'payload>,
-    pub(super) setup: FilterSinkSetup,
-    pub(super) facts: InterBlockFacts,
-    pub(super) ref_frame_idx: RefIdxBuf,
-    pub(super) quantizer_deltas: splot_recon::QuantizerDeltas,
-}
-
-/// Validated geometry shared by every stage of one frame decode.
-#[derive(Clone, Copy)]
-pub struct FrameDecodeGeometry {
-    frame_size: FrameSize,
-    info: DecodedFrameInfo,
-    mi_rows: usize,
-    mi_cols: usize,
-    sb_h4: usize,
-    motion_layout: MotionFieldLayout,
-    frame_is_intra: bool,
-    is_switch: bool,
-}
-
-impl FrameDecodeGeometry {
-    /// Derives all frame geometry before pending state or decode storage is created.
-    pub fn new(
-        core: &FrameHeaderCore,
-        sequence: &SequenceHeader,
-        bit_depth: BitDepth,
-        frame_is_intra: bool,
-    ) -> Result<Self> {
-        if core.frame_is_intra != Some(frame_is_intra) {
-            return Err(DecodeHeaderStateError::IncompleteInterFrame.into());
-        }
-        let frame_size = core
-            .frame_size
-            .ok_or(DecodeHeaderStateError::MissingFrameSize)?;
-        if frame_size.width == 0 || frame_size.height == 0 {
-            return Err(DecodeHeaderStateError::ZeroFrameSize.into());
-        }
-        let partition = sequence
-            .partition
-            .ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?;
-        let mi_dimension = |samples: u32| {
-            usize::try_from(samples)
-                .ok()
-                .and_then(|samples| samples.checked_add(7))
-                .and_then(|samples| (samples >> 3).checked_mul(2))
-                .ok_or(DecodeHeaderStateError::InvalidInterTileConstructionState)
-        };
-        let mi_cols = mi_dimension(frame_size.width)?;
-        let mi_rows = mi_dimension(frame_size.height)?;
-        let pixel_format =
-            PixelFormat::from_av2_chroma_format_idc(sequence.general.chroma_format_idc.get())?;
-        let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
-        let info = DecodedFrameInfo::new(
-            OutputIndex::new(0),
-            bit_depth,
-            pixel_format,
-            PlaneSize::new(frame_size.width as usize, frame_size.height as usize)?,
-            visible,
-        )?
-        .with_storage_luma_size(PlaneSize::new(mi_cols * 4, mi_rows * 4)?)?;
-        let sb_h4 = block::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
-        let motion_layout = MotionFieldLayout::new(mi_rows, mi_cols, sb_h4)
-            .ok_or(DecodeHeaderStateError::InvalidInterTileConstructionState)?;
-        Ok(Self {
-            frame_size,
-            info,
-            mi_rows,
-            mi_cols,
-            sb_h4,
-            motion_layout,
-            frame_is_intra,
-            is_switch: core.frame_type == Some(FrameType::Switch),
-        })
+inter_structs! {
+    pub(super) struct InterWalkPrologue['payload] {
+        pub(super) tile_plan: DecodeTilePayloadPlan<'payload>,
+        pub(super) setup: FilterSinkSetup,
+        pub(super) facts: InterBlockFacts,
+        pub(super) ref_frame_idx: RefIdxBuf,
+        pub(super) quantizer_deltas: splot_recon::QuantizerDeltas,
     }
-
-    pub(crate) const fn frame_size(self) -> FrameSize {
-        self.frame_size
+    /// Validated geometry shared by every stage of one frame decode.
+    #[derive(Clone, Copy)]
+    pub struct FrameDecodeGeometry {
+        frame_size: FrameSize, info: DecodedFrameInfo, mi_rows: usize, mi_cols: usize,
+        sb_h4: usize, motion_layout: MotionFieldLayout, frame_is_intra: bool, is_switch: bool,
     }
-
-    pub(crate) const fn info(self) -> DecodedFrameInfo {
-        self.info
+    /// One inter frame whose entropy pass is done and whose reconstruction is still owed.
+    pub struct DeferredInterWalk {
+        parse: InterFrameParse,
+        parse_progress: Arc<super::ParseProgress>,
+        payload_scratch: crate::bitstream::tile_payload::TilePayloadScratch,
     }
-
-    pub const fn mi_dimensions(self) -> (usize, usize) {
-        (self.mi_rows, self.mi_cols)
+    /// The half of an inter walk that is settled before the § 8.2 pass reads its first unit, so the scheduled reconstruction can be built while the pass runs.
+    pub struct InterWalkEarly[T: ReconSample] {
+        pub(crate) core: Arc<FrameHeaderCore>, pub(crate) motion: MotionFieldHandle,
+        pub(crate) workspace: Option<CurrentFrameWorkspace<T>>, pub(crate) setup: FilterSinkSetup,
+        pub(crate) sequence: Arc<SequenceHeader>, pub(crate) reference: Arc<InterReferenceState<T>>,
+        pub(crate) ref_frame_idx: RefIdxBuf, pub(crate) quantizer: FrameQuantizerSnapshot,
+        pub(crate) parse_progress: Arc<super::ParseProgress>, pub(crate) params: block::TileWalkParams,
+        pub(crate) prelude: block::TemporalPrelude, pub(crate) motion_field: super::find_mv_stack::TemporalMotionField,
+        pub(crate) deblock: Option<crate::filters::deblock::OwnedDeblockRecords>,
+        pub(crate) lossless_cells: Option<[Vec<bool>; 2]>,
     }
-
-    pub const fn sb_h4(self) -> usize {
-        self.sb_h4
+    pub struct InterFrameStart['payload, T: ReconSample] {
+        pub(crate) records: FrameFilterRecords, pub(crate) candidate: DecodePlannedObu,
+        pub(crate) core: Arc<FrameHeaderCore>, pub(crate) sequence: Arc<SequenceHeader>,
+        pub(crate) options: &'payload DecodeOptions, pub(crate) reference: Arc<InterReferenceState<T>>,
+        pub(crate) bit_depth: BitDepth, pub(crate) geometry: FrameDecodeGeometry,
+        pub(crate) motion: MotionFieldHandle, pub(crate) parse_progress: Arc<super::ParseProgress>,
+        pub(crate) quantizer: FrameQuantizerSnapshot, pub(crate) products: FrameProductWriters,
     }
-
-    pub(crate) const fn motion_layout(self) -> MotionFieldLayout {
-        self.motion_layout
+    /// Splitting the walk here lets the frame build its reconstruction batches from the published prologue before the pass reads its first unit, so the batches exist -- and can claim units -- while the pass runs.
+    pub struct PendingInterWalk {
+        unit: UnitBytes, work_units: Vec<DecodeTileWorkUnit>, records: FrameFilterRecords,
+        core: Arc<FrameHeaderCore>, sequence: Arc<SequenceHeader>,
+        previous_segment_ids: Option<SegmentIdMapHandle>,
+        parse_progress: Arc<super::ParseProgress>, parser: InterFrameParser,
+        quantizer: FrameQuantizerSnapshot, products: FrameProductWriters,
+        payload_scratch: crate::bitstream::tile_payload::TilePayloadScratch,
+        sb_h4: usize, mi_cols: usize,
     }
-
-    pub(crate) const fn frame_is_intra(self) -> bool {
-        self.frame_is_intra
+    /// A multi-tile frame's § 8.2 pass as one scheduler row per tile.
+    pub struct TileParseJobs {
+        count: usize, rest: RwLock<Option<TileWalkRest>>, core: Arc<FrameHeaderCore>,
+        sequence: Arc<SequenceHeader>, previous_segment_ids: Option<SegmentIdMapHandle>,
+        parse_progress: Arc<super::ParseProgress>, quantizer: FrameQuantizerSnapshot,
     }
-
-    pub(crate) fn motion_field_header(self, hints: &[Option<u32>]) -> TemporalMotionField {
-        let size = self.info.coded_luma_size();
-        let mut field = TemporalMotionField::metadata_only(
-            self.motion_layout,
-            !self.frame_is_intra,
-            (size.width(), size.height()),
-            hints,
-        );
-        field.set_switch(self.is_switch);
-        field
+    struct TileWalkRest {
+        completed: usize, unit: UnitBytes, parser: InterFrameParser,
+        work_units: Vec<DecodeTileWorkUnit>, records: FrameFilterRecords,
+        products: FrameProductWriters,
+        payload_scratch: crate::bitstream::tile_payload::TilePayloadScratch,
     }
-
-    pub fn new_motion_field(
-        self,
-        reference_order_hints: &[Option<u32>],
-        cell_pool: Option<Arc<crate::support::decode_buffers::TemporalCellPool>>,
-    ) -> Option<TemporalMotionField> {
-        let coded_size = self.info.coded_luma_size();
-        let mut field = TemporalMotionField::new_with_metadata_in(
-            self.mi_rows,
-            self.mi_cols,
-            !self.frame_is_intra,
-            (coded_size.width(), coded_size.height()),
-            reference_order_hints,
-            cell_pool,
-        )?;
-        field.set_band_rows8(self.motion_layout.band_rows8());
-        field.set_switch(self.is_switch);
-        Some(field)
-    }
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(super) fn derive_inter_walk_prologue<'payload>(
-    candidate: &DecodePlannedObu,
-    bytes: SourceBytes<'payload>,
-    core: &FrameHeaderCore,
-    sequence: &SequenceHeader,
-    options: &DecodeOptions,
-    reference: &ReferenceMetadata,
-    bit_depth: BitDepth,
-    geometry: FrameDecodeGeometry,
-    initial_cdf_storage: Option<&mut Option<Arc<FrameCdfSubset>>>,
-    payload_scratch: &mut crate::bitstream::tile_payload::TilePayloadScratch,
-) -> Result<InterWalkPrologue<'payload>> {
-    let offset = candidate.offset();
-    let initial_cdfs = if let Some(storage) = initial_cdf_storage {
-        resolve_initial_frame_cdfs_reusing(core, sequence, reference, candidate, offset, storage)?
-    } else {
-        resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), offset)?
-    };
-    let frame_size = geometry.frame_size();
-    let frame_width = frame_size.width;
-    let frame_height = frame_size.height;
-    let intra_header = core.inter.is_none() && geometry.frame_is_intra();
-    let (num_total_refs, ref_frame_idx, interpolation_filter, block_reference_select, kind) =
-        if intra_header {
-            (
-                0,
-                RefIdxBuf::default(),
-                splot_core::headers::frame::InterpolationFilter::Eighttap,
-                false,
-                crate::pipeline::TileFactsKind::Intra,
-            )
-        } else {
-            let inter = core
-                .inter
-                .as_ref()
-                .ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
-            let tail = core
-                .inter_tail
-                .as_ref()
-                .ok_or(DecodeHeaderStateError::MissingInterTail)?;
-            let num_total_refs = inter
-                .num_total_refs
-                .filter(|count| *count <= 7)
-                .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-            if inter.ref_frame_idx.len() != num_total_refs as usize {
-                return Err(DecodeHeaderStateError::InvalidInterReferenceMap.into());
-            }
-            let interpolation_filter = inter
-                .interpolation_filter
-                .ok_or(DecodeHeaderStateError::MissingInterpolationFilter)?;
-            (
-                num_total_refs,
-                inter.ref_frame_idx.clone(),
-                interpolation_filter,
-                tail.reference_select,
-                crate::pipeline::TileFactsKind::Inter,
-            )
-        };
-    let tile_plan = crate::pipeline::derive_tile_plan_with(
-        candidate,
-        bytes,
-        sequence,
-        core,
-        options,
-        kind,
-        Some(&initial_cdfs),
-        payload_scratch,
-    )?;
-    let tile_size = tile_plan
-        .work_units()
-        .iter()
-        .map(crate::bitstream::tile_payload::DecodeTileWorkUnit::tile_size)
-        .fold(0, u64::max);
-    ensure_runtime_limits(
-        options.limits(),
-        frame_width,
-        frame_height,
-        tile_size,
-        bit_depth,
-        sequence.general.chroma_format_idc,
-    )?;
-    let quantization = core.quantization_params.as_ref().ok_or_else(|| {
-        unsupported_at(
-            "inter_missing_base_q",
-            offset,
-            "minimal inter residual decode requires a parsed base_q_idx",
-            SPEC_HEADER,
-        )
-    })?;
-    let quantizer_deltas = required_inter_quantizer_deltas(sequence, quantization)?;
-    let setup = FilterSinkSetup {
-        luma_width: frame_width as usize,
-        luma_height: frame_height as usize,
-        bit_depth,
-        gdf_reference: (!intra_header).then(|| {
-            crate::filters::gdf::GdfReferenceContext::from_reference_list(
-                core.display_order_hint().unwrap_or(0),
-                ref_frame_idx.as_slice(),
-                &reference.header_state,
-            )
-        }),
-        cfl_ds_filter_index: sequence
-            .intra
-            .as_ref()
-            .map_or(0, |intra| intra.cfl_ds_filter_index),
-        disable_loopfilters_across_tiles: sequence
-            .filter
-            .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
-        deblock_quant_deltas: crate::pipeline::deblock_quant_deltas(sequence, core),
-    };
-    Ok(InterWalkPrologue {
-        tile_plan,
-        setup,
-        facts: InterBlockFacts {
-            geometry,
-            frame_interpolation_filter: interpolation_filter,
-            num_total_refs: num_total_refs as usize,
-            reference_select: block_reference_select,
-            num_same_ref_compound: sequence
-                .inter
-                .as_ref()
-                .map_or(0, |seq_inter| seq_inter.num_same_ref_compound)
-                .min(u8::try_from(num_total_refs).unwrap_or(u8::MAX)),
-            luma_use_tcq: core
-                .lossless_info
-                .as_ref()
-                .is_some_and(|lossless| lossless.allow_tcq),
-            residual_use_ddt: !intra_header
-                && sequence
-                    .transform_quant_entropy
-                    .as_ref()
-                    .is_some_and(|tq| tq.enable_inter_ddt),
-        },
-        ref_frame_idx,
-        quantizer_deltas,
-    })
-}
-
-pub(super) fn required_inter_quantizer_deltas(
-    sequence: &SequenceHeader,
-    quantization: &splot_core::headers::frame::QuantizationParams,
-) -> Result<QuantizerDeltas> {
-    effective_quantizer_deltas(sequence, quantization)
-        .ok_or_else(|| DecodeHeaderStateError::MissingSequenceTransformQuantEntropy.into())
-}
-
-/// Whether one frame's walk can run as an entropy pass now and a deferred reconstruction later.
-#[must_use]
-pub fn splittable_inter_frame(obu_type: ObuType, core: &FrameHeaderCore) -> bool {
-    use splot_core::headers::frame::FrameHeaderParseStatus;
-    (match core.status {
-        FrameHeaderParseStatus::InterHeaderComplete => matches!(
-            obu_type,
-            ObuType::LeadingTileGroup
-                | ObuType::RegularTileGroup
-                | ObuType::Switch
-                | ObuType::RasFrame
-        ),
-        FrameHeaderParseStatus::IntraHeaderComplete => {
-            matches!(obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey)
-        }
-        _ => false,
-    }) && core.frame_is_intra.is_some()
-        && !super::bru_inactive_frame(core)
-}
-
-/// One inter frame whose entropy pass is done and whose reconstruction is still owed.
-pub struct DeferredInterWalk {
-    parse: InterFrameParse,
-    parse_progress: Arc<super::ParseProgress>,
-    payload_scratch: crate::bitstream::tile_payload::TilePayloadScratch,
-}
-
-/// The half of an inter walk that is settled before the § 8.2 pass reads its first unit, so the scheduled reconstruction can be built while the pass runs.
-pub struct InterWalkEarly<T: ReconSample> {
-    pub(crate) core: Arc<FrameHeaderCore>,
-    pub(crate) motion: MotionFieldHandle,
-    pub(crate) workspace: Option<CurrentFrameWorkspace<T>>,
-    pub(crate) setup: FilterSinkSetup,
-    pub(crate) sequence: Arc<SequenceHeader>,
-    pub(crate) reference: Arc<InterReferenceState<T>>,
-    pub(crate) ref_frame_idx: RefIdxBuf,
-    pub(crate) quantizer: FrameQuantizerSnapshot,
-    pub(crate) parse_progress: Arc<super::ParseProgress>,
-    pub(crate) params: block::TileWalkParams,
-    pub(crate) prelude: block::TemporalPrelude,
-    pub(crate) motion_field: super::find_mv_stack::TemporalMotionField,
-    pub(crate) deblock: Option<crate::filters::deblock::OwnedDeblockRecords>,
-    pub(crate) lossless_cells: Option<[Vec<bool>; 2]>,
-}
-
-pub struct InterFrameStart<'payload, T: ReconSample> {
-    pub(crate) records: FrameFilterRecords,
-    pub(crate) candidate: DecodePlannedObu,
-    pub(crate) core: Arc<FrameHeaderCore>,
-    pub(crate) sequence: Arc<SequenceHeader>,
-    pub(crate) options: &'payload DecodeOptions,
-    pub(crate) reference: Arc<InterReferenceState<T>>,
-    pub(crate) bit_depth: BitDepth,
-    pub(crate) geometry: FrameDecodeGeometry,
-    pub(crate) motion: MotionFieldHandle,
-    pub(crate) parse_progress: Arc<super::ParseProgress>,
-    pub(crate) quantizer: FrameQuantizerSnapshot,
-    pub(crate) products: FrameProductWriters,
-}
-
-impl<T: ReconSample> InterFrameStart<'_, T> {
-    pub(crate) fn run(
-        self,
-        unit: UnitBytes,
-        reusable: &mut block::ScheduledTileWorkspace<T>,
-    ) -> Result<(InterWalkEarly<T>, PendingInterWalk)> {
-        let Self {
-            mut records,
-            candidate,
-            core,
-            sequence,
-            options,
-            reference,
-            bit_depth,
-            geometry,
-            motion,
-            parse_progress,
-            quantizer,
-            mut products,
-        } = self;
-        let _scopes = quantizer.install_frame();
-        let mut payload_scratch = core::mem::take(&mut reusable.payload);
-        let (mut work_units, setup, facts, ref_frame_idx, quantizer_deltas, workspace) = {
-            let view = unit.view();
-            let prologue = derive_inter_walk_prologue(
-                &candidate,
-                view,
-                &core,
-                &sequence,
-                options,
-                &reference,
-                bit_depth,
-                geometry,
-                Some(reusable.initial_cdfs()),
-                &mut payload_scratch,
-            )
-            .and_then(|prologue| {
-                if !prologue.tile_plan.uses_only(view) {
-                    prologue.tile_plan.retire_into(&mut payload_scratch);
-                    return Err(block::invalid_inter_tile_scheduling_state());
-                }
-                let workspace = scheduled_recon_band(
-                    core.intrabc,
-                    geometry.info(),
-                    parse_progress.kernels(),
-                    &mut reusable.recon_band,
-                )?;
-                Ok((prologue, workspace))
-            });
-            let (
-                InterWalkPrologue {
-                    mut tile_plan,
-                    setup,
-                    facts,
-                    ref_frame_idx,
-                    quantizer_deltas,
-                },
-                workspace,
-            ) = match prologue {
-                Ok(prologue) => prologue,
-                Err(error) => {
-                    reusable.payload = payload_scratch;
-                    return Err(error);
-                }
-            };
-            (
-                tile_plan.take_work_units(),
-                setup,
-                facts,
-                ref_frame_idx,
-                quantizer_deltas,
-                workspace,
-            )
-        };
-        let _quantizer_delta_scope = FrameQuantizerDeltasScope::install(quantizer_deltas);
-        let quantizer = FrameQuantizerSnapshot::capture();
-        let prepared = (|| {
-            let block_setup = super::block::derive_inter_block_setup(
-                &work_units,
-                &sequence,
-                &core,
-                options,
-                facts,
-                ref_frame_idx.as_slice(),
-                &reference,
-                true,
-                None,
-                &mut products,
-                &mut records,
-            )?;
-            motion.publish_metadata(block_setup.motion_field_metadata());
-            let (parse_setup, params, prelude, motion_field) = block_setup.split();
-            records.bru_modes.clone_from(&params.bru_modes);
-            block::publish_tile_geometry(&work_units, &params, &parse_progress)?;
-            let parser = InterFrameParser::new(parse_setup, work_units.len());
-            Ok((parser, params, prelude, motion_field))
-        })();
-        let (parser, params, prelude, motion_field) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                if let Some(band) = workspace {
-                    reusable.recon_band = Some(band);
-                }
-                crate::bitstream::tile_payload::retire_work_units(
-                    &mut work_units,
-                    &mut payload_scratch,
-                );
-                reusable.payload = payload_scratch;
-                return Err(error);
-            }
-        };
-        let previous_segment_ids = super::previous_segment_handle(&core, &reference).cloned();
-        let deblock_active = core
-            .deblocking_filter_params
-            .is_some_and(|filter| filter.apply_deblocking_filter != [false; 4]);
-        let has_lossless = core
-            .lossless_info
-            .as_ref()
-            .is_some_and(|lossless| lossless.has_lossless_segment);
-        let lossless_cells =
-            (deblock_active && has_lossless).then(|| core::mem::take(&mut records.lossless_cells));
-        let early = InterWalkEarly {
-            core: Arc::clone(&core),
-            motion: motion.clone(),
-            workspace,
-            setup,
-            sequence: Arc::clone(&sequence),
-            reference,
-            ref_frame_idx,
-            quantizer: quantizer.clone(),
-            parse_progress: Arc::clone(&parse_progress),
-            params,
-            prelude,
-            motion_field,
-            deblock: deblock_active.then(|| {
-                crate::filters::deblock::OwnedDeblockRecords::take_from(&mut records, true)
-            }),
-            lossless_cells,
-        };
-        let pending = PendingInterWalk {
-            unit,
-            work_units,
-            records,
-            core,
-            sequence,
-            previous_segment_ids,
-            parse_progress,
-            parser,
-            quantizer,
-            products,
-            payload_scratch,
-            sb_h4: geometry.sb_h4().max(1),
-            mi_cols: geometry.mi_dimensions().1,
-        };
-        Ok((early, pending))
-    }
-}
-
-/// Splitting the walk here lets the frame build its reconstruction batches from the published prologue before the pass reads its first unit, so the batches exist -- and can claim units -- while the pass runs.
-pub struct PendingInterWalk {
-    unit: UnitBytes,
-    work_units: Vec<DecodeTileWorkUnit>,
-    records: FrameFilterRecords,
-    core: Arc<FrameHeaderCore>,
-    sequence: Arc<SequenceHeader>,
-    previous_segment_ids: Option<SegmentIdMapHandle>,
-    parse_progress: Arc<super::ParseProgress>,
-    parser: InterFrameParser,
-    quantizer: FrameQuantizerSnapshot,
-    products: FrameProductWriters,
-    payload_scratch: crate::bitstream::tile_payload::TilePayloadScratch,
-    sb_h4: usize,
-    mi_cols: usize,
-}
-
-impl PendingInterWalk {
-    pub(crate) fn parse_units_while(
-        &mut self,
-        chunk_units: core::num::NonZeroUsize,
-        continue_parsing: impl FnMut() -> bool,
-    ) -> Result<bool> {
-        let _quantizer_scopes = self.quantizer.install_frame();
-        let view = self.unit.view();
-        let tile = self
-            .work_units
-            .first_mut()
-            .ok_or_else(block::invalid_inter_tile_scheduling_state)?;
-        let span = tile.tile_byte_span();
-        let tile_bytes = view
-            .get(span.start.get(), span.end().get())
-            .ok_or_else(block::invalid_inter_tile_scheduling_state)?;
-        self.parser.parse_chunks_while(
-            tile,
-            tile_bytes,
-            &self.sequence,
-            &self.core,
-            self.previous_segment_ids.as_ref(),
-            &self.parse_progress,
-            chunk_units,
-            continue_parsing,
-        )
-    }
-
-    pub(crate) fn finish(mut self) -> Result<DeferredInterWalk> {
-        let _quantizer_scopes = self.quantizer.install_frame();
-        let parse = self.parser.finish(
-            &mut self.work_units,
-            self.records,
-            &self.core,
-            self.previous_segment_ids.as_ref(),
-            &self.parse_progress,
-            self.products,
-        )?;
-        crate::bitstream::tile_payload::retire_work_units(
-            &mut self.work_units,
-            &mut self.payload_scratch,
-        );
-        Ok(DeferredInterWalk {
-            parse,
-            parse_progress: self.parse_progress,
-            payload_scratch: self.payload_scratch,
-        })
-    }
-
-    pub(crate) fn tiles(&self) -> usize {
-        self.work_units.len()
-    }
-
-    pub(crate) fn into_tile_jobs(mut self) -> Result<TileParseJobs> {
-        let mut tiles = self.parse_progress.jobs.lock();
-        tiles
-            .try_reserve_exact(self.work_units.len())
-            .map_err(|_| inter_allocation!("inter tile parse rows"))?;
-        let (sb_h4, mi_cols) = (self.sb_h4, self.mi_cols);
-        tiles.extend(self.work_units.drain(..).map(|tile| {
-            let chunk_units = tile_chunk_units(tile.mi_col_range(), mi_cols, sb_h4);
-            Some(TileJobSlot::Pending(tile, chunk_units, None))
-        }));
-        let count = tiles.len();
-        drop(tiles);
-        Ok(TileParseJobs {
-            count,
-            rest: RwLock::new(Some(TileWalkRest {
-                completed: 0,
-                unit: self.unit,
-                parser: self.parser,
-                work_units: self.work_units,
-                records: self.records,
-                products: self.products,
-                payload_scratch: self.payload_scratch,
-            })),
-            core: self.core,
-            sequence: self.sequence,
-            previous_segment_ids: self.previous_segment_ids,
-            parse_progress: self.parse_progress,
-            quantizer: self.quantizer,
-        })
-    }
-}
-
-pub(crate) fn tile_chunk_units(
-    cols: core::ops::Range<u32>,
-    mi_cols: usize,
-    sb_h4: usize,
-) -> core::num::NonZeroUsize {
-    let sb_cols = (cols.end as usize)
-        .min(mi_cols)
-        .saturating_sub(cols.start as usize)
-        .div_ceil(sb_h4.max(1));
-    core::num::NonZeroUsize::new(sb_cols).unwrap_or(core::num::NonZeroUsize::MIN)
 }
 
 /// Outcome of one scheduled tile parse step.
@@ -640,32 +92,259 @@ pub enum TileParseOutcome {
     FrameDone(DeferredInterWalk),
 }
 
-/// A multi-tile frame's § 8.2 pass as one scheduler row per tile.
-pub struct TileParseJobs {
-    count: usize,
-    rest: RwLock<Option<TileWalkRest>>,
-    core: Arc<FrameHeaderCore>,
-    sequence: Arc<SequenceHeader>,
-    previous_segment_ids: Option<SegmentIdMapHandle>,
-    parse_progress: Arc<super::ParseProgress>,
-    quantizer: FrameQuantizerSnapshot,
+impl FrameDecodeGeometry {
+    inter_fns! {
+        /// Derives all frame geometry before pending state or decode storage is created.
+        pub fn new(core: &FrameHeaderCore, sequence: &SequenceHeader, bit_depth: BitDepth, frame_is_intra: bool) -> Result<Self> => {
+            if core.frame_is_intra != Some(frame_is_intra) { return Err(DecodeHeaderStateError::IncompleteInterFrame.into()); }
+            let frame_size = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
+            if frame_size.width == 0 || frame_size.height == 0 { return Err(DecodeHeaderStateError::ZeroFrameSize.into()); }
+            let partition = sequence.partition.ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?;
+            let mi = |samples: u32| usize::try_from(samples).ok()
+                .and_then(|s| s.checked_add(7)).and_then(|s| (s >> 3).checked_mul(2))
+                .ok_or(DecodeHeaderStateError::InvalidInterTileConstructionState);
+            let (mi_cols, mi_rows) = (mi(frame_size.width)?, mi(frame_size.height)?);
+            let pixel_format = PixelFormat::from_av2_chroma_format_idc(sequence.general.chroma_format_idc.get())?;
+            let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
+            let info = DecodedFrameInfo::new(
+                OutputIndex::new(0), bit_depth, pixel_format,
+                PlaneSize::new(frame_size.width as usize, frame_size.height as usize)?, visible,
+            )?.with_storage_luma_size(PlaneSize::new(mi_cols * 4, mi_rows * 4)?)?;
+            let sb_h4 = block::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
+            let motion_layout = MotionFieldLayout::new(mi_rows, mi_cols, sb_h4)
+                .ok_or(DecodeHeaderStateError::InvalidInterTileConstructionState)?;
+            Ok(Self {
+                frame_size, info, mi_rows, mi_cols, sb_h4, motion_layout, frame_is_intra,
+                is_switch: core.frame_type == Some(FrameType::Switch),
+            })
+        };
+        pub(crate) const fn frame_size(self) -> FrameSize => self.frame_size;
+        pub(crate) const fn info(self) -> DecodedFrameInfo => self.info;
+        pub const fn mi_dimensions(self) -> (usize, usize) => (self.mi_rows, self.mi_cols);
+        pub const fn sb_h4(self) -> usize => self.sb_h4;
+        pub(crate) const fn motion_layout(self) -> MotionFieldLayout => self.motion_layout;
+        pub(crate) const fn frame_is_intra(self) -> bool => self.frame_is_intra;
+        pub(crate) fn motion_field_header(self, hints: &[Option<u32>]) -> TemporalMotionField => {
+            let size = self.info.coded_luma_size();
+            let mut field = TemporalMotionField::metadata_only(self.motion_layout, !self.frame_is_intra, (size.width(), size.height()), hints);
+            field.set_switch(self.is_switch);
+            field
+        };
+        pub fn new_motion_field(
+            self, reference_order_hints: &[Option<u32>],
+            cell_pool: Option<Arc<crate::support::decode_buffers::TemporalCellPool>>,
+        ) -> Option<TemporalMotionField> => {
+            let coded = self.info.coded_luma_size();
+            let mut field = TemporalMotionField::new_with_metadata_in(
+                self.mi_rows, self.mi_cols, !self.frame_is_intra,
+                (coded.width(), coded.height()), reference_order_hints, cell_pool,
+            )?;
+            field.set_band_rows8(self.motion_layout.band_rows8());
+            field.set_switch(self.is_switch);
+            Some(field)
+        };
+    }
 }
 
-struct TileWalkRest {
-    completed: usize,
-    unit: UnitBytes,
-    parser: InterFrameParser,
-    work_units: Vec<DecodeTileWorkUnit>,
-    records: FrameFilterRecords,
-    products: FrameProductWriters,
-    payload_scratch: crate::bitstream::tile_payload::TilePayloadScratch,
+inter_fns! {
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn derive_inter_walk_prologue['payload](
+        candidate: &DecodePlannedObu, bytes: SourceBytes<'payload>, core: &FrameHeaderCore,
+        sequence: &SequenceHeader, options: &DecodeOptions, reference: &ReferenceMetadata,
+        bit_depth: BitDepth, geometry: FrameDecodeGeometry,
+        initial_cdf_storage: Option<&mut Option<Arc<FrameCdfSubset>>>,
+        payload_scratch: &mut crate::bitstream::tile_payload::TilePayloadScratch,
+    ) -> Result<InterWalkPrologue<'payload>> => {
+        let offset = candidate.offset();
+        let initial_cdfs = if let Some(storage) = initial_cdf_storage {
+            resolve_initial_frame_cdfs_reusing(core, sequence, reference, candidate, offset, storage)?
+        } else {
+            resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), offset)?
+        };
+        let frame_size = geometry.frame_size();
+        let (frame_width, frame_height) = (frame_size.width, frame_size.height);
+        let intra_header = core.inter.is_none() && geometry.frame_is_intra();
+        let (num_total_refs, ref_frame_idx, interpolation_filter, block_reference_select, kind) = if intra_header {
+            (0, RefIdxBuf::default(), splot_core::headers::frame::InterpolationFilter::Eighttap, false, crate::pipeline::TileFactsKind::Intra)
+        } else {
+            let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
+            let tail = core.inter_tail.as_ref().ok_or(DecodeHeaderStateError::MissingInterTail)?;
+            let num_total_refs = inter.num_total_refs.filter(|c| *c <= 7).ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
+            if inter.ref_frame_idx.len() != num_total_refs as usize {
+                return Err(DecodeHeaderStateError::InvalidInterReferenceMap.into());
+            }
+            let interp = inter.interpolation_filter.ok_or(DecodeHeaderStateError::MissingInterpolationFilter)?;
+            (num_total_refs, inter.ref_frame_idx.clone(), interp, tail.reference_select, crate::pipeline::TileFactsKind::Inter)
+        };
+        let tile_plan = crate::pipeline::derive_tile_plan_with(candidate, bytes, sequence, core, options, kind, Some(&initial_cdfs), payload_scratch)?;
+        let tile_size = tile_plan.work_units().iter().map(DecodeTileWorkUnit::tile_size).fold(0, u64::max);
+        ensure_runtime_limits(options.limits(), frame_width, frame_height, tile_size, bit_depth, sequence.general.chroma_format_idc)?;
+        let quantization = core.quantization_params.as_ref().ok_or_else(|| {
+            unsupported_at("inter_missing_base_q", offset, "minimal inter residual decode requires a parsed base_q_idx", SPEC_HEADER)
+        })?;
+        let quantizer_deltas = required_inter_quantizer_deltas(sequence, quantization)?;
+        let setup = FilterSinkSetup {
+            luma_width: frame_width as usize, luma_height: frame_height as usize, bit_depth,
+            gdf_reference: (!intra_header).then(|| {
+                crate::filters::gdf::GdfReferenceContext::from_reference_list(
+                    core.display_order_hint().unwrap_or(0), ref_frame_idx.as_slice(), &reference.header_state,
+                )
+            }),
+            cfl_ds_filter_index: sequence.intra.as_ref().map_or(0, |i| i.cfl_ds_filter_index),
+            disable_loopfilters_across_tiles: sequence.filter.is_some_and(|f| f.disable_loopfilters_across_tiles),
+            deblock_quant_deltas: crate::pipeline::deblock_quant_deltas(sequence, core),
+        };
+        Ok(InterWalkPrologue {
+            tile_plan, setup,
+            facts: InterBlockFacts {
+                geometry, frame_interpolation_filter: interpolation_filter,
+                num_total_refs: num_total_refs as usize, reference_select: block_reference_select,
+                num_same_ref_compound: sequence.inter.as_ref().map_or(0, |s| s.num_same_ref_compound)
+                    .min(u8::try_from(num_total_refs).unwrap_or(u8::MAX)),
+                luma_use_tcq: core.lossless_info.as_ref().is_some_and(|l| l.allow_tcq),
+                residual_use_ddt: !intra_header && sequence.transform_quant_entropy.as_ref().is_some_and(|t| t.enable_inter_ddt),
+            },
+            ref_frame_idx, quantizer_deltas,
+        })
+    };
+    pub(super) fn required_inter_quantizer_deltas(
+        sequence: &SequenceHeader, quantization: &splot_core::headers::frame::QuantizationParams,
+    ) -> Result<QuantizerDeltas> =>
+        effective_quantizer_deltas(sequence, quantization).ok_or_else(|| DecodeHeaderStateError::MissingSequenceTransformQuantEntropy.into());
+    /// Whether one frame's walk can run as an entropy pass now and a deferred reconstruction later.
+    #[must_use]
+    pub fn splittable_inter_frame(obu_type: ObuType, core: &FrameHeaderCore) -> bool => {
+        use splot_core::headers::frame::FrameHeaderParseStatus;
+        (match core.status {
+            FrameHeaderParseStatus::InterHeaderComplete => matches!(obu_type, ObuType::LeadingTileGroup | ObuType::RegularTileGroup | ObuType::Switch | ObuType::RasFrame),
+            FrameHeaderParseStatus::IntraHeaderComplete => matches!(obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey),
+            _ => false,
+        }) && core.frame_is_intra.is_some() && !super::bru_inactive_frame(core)
+    };
+    pub(crate) fn tile_chunk_units(cols: core::ops::Range<u32>, mi_cols: usize, sb_h4: usize) -> core::num::NonZeroUsize => {
+        let sb_cols = (cols.end as usize).min(mi_cols).saturating_sub(cols.start as usize).div_ceil(sb_h4.max(1));
+        core::num::NonZeroUsize::new(sb_cols).unwrap_or(core::num::NonZeroUsize::MIN)
+    };
+    fn scheduled_recon_band[T: ReconSample](
+        intrabc: Option<splot_core::headers::frame::IntrabcParams>, info: DecodedFrameInfo,
+        kernels: splot_recon::KernelSelection, spare: &mut Option<CurrentFrameWorkspace<T>>,
+    ) -> Result<Option<CurrentFrameWorkspace<T>>> => {
+        if !block::global_intrabc_enabled(intrabc) { return Ok(None); }
+        Ok(Some(CurrentFrameWorkspace::new_band(info, kernels, info.storage_luma_size().height(), spare.take())?))
+    };
+}
+
+impl<T: ReconSample> InterFrameStart<'_, T> {
+    inter_fns! {
+        pub(crate) fn run(self, unit: UnitBytes, reusable: &mut block::ScheduledTileWorkspace<T>) -> Result<(InterWalkEarly<T>, PendingInterWalk)> => {
+            let Self { mut records, candidate, core, sequence, options, reference, bit_depth, geometry, motion, parse_progress, quantizer, mut products } = self;
+            let _scopes = quantizer.install_frame();
+            let mut payload_scratch = core::mem::take(&mut reusable.payload);
+            let (mut work_units, setup, facts, ref_frame_idx, quantizer_deltas, workspace) = {
+                let view = unit.view();
+                let prologue = derive_inter_walk_prologue(
+                    &candidate, view, &core, &sequence, options, &reference, bit_depth, geometry,
+                    Some(reusable.initial_cdfs()), &mut payload_scratch,
+                ).and_then(|p| {
+                    if !p.tile_plan.uses_only(view) {
+                        p.tile_plan.retire_into(&mut payload_scratch);
+                        return Err(block::invalid_inter_tile_scheduling_state());
+                    }
+                    let ws = scheduled_recon_band(core.intrabc, geometry.info(), parse_progress.kernels(), &mut reusable.recon_band)?;
+                    Ok((p, ws))
+                });
+                let (InterWalkPrologue { mut tile_plan, setup, facts, ref_frame_idx, quantizer_deltas }, ws) = match prologue {
+                    Ok(p) => p,
+                    Err(e) => { reusable.payload = payload_scratch; return Err(e); }
+                };
+                (tile_plan.take_work_units(), setup, facts, ref_frame_idx, quantizer_deltas, ws)
+            };
+            let _quantizer_delta_scope = FrameQuantizerDeltasScope::install(quantizer_deltas);
+            let quantizer = FrameQuantizerSnapshot::capture();
+            let prepared = (|| {
+                let block_setup = super::block::derive_inter_block_setup(
+                    &work_units, &sequence, &core, options, facts, ref_frame_idx.as_slice(),
+                    &reference, true, None, &mut products, &mut records,
+                )?;
+                motion.publish_metadata(block_setup.motion_field_metadata());
+                let (parse_setup, params, prelude, motion_field) = block_setup.split();
+                records.bru_modes.clone_from(&params.bru_modes);
+                block::publish_tile_geometry(&work_units, &params, &parse_progress)?;
+                Ok((InterFrameParser::new(parse_setup, work_units.len()), params, prelude, motion_field))
+            })();
+            let (parser, params, prelude, motion_field) = match prepared {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(band) = workspace { reusable.recon_band = Some(band); }
+                    crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch);
+                    reusable.payload = payload_scratch;
+                    return Err(e);
+                }
+            };
+            let previous_segment_ids = super::previous_segment_handle(&core, &reference).cloned();
+            let deblock_active = core.deblocking_filter_params.is_some_and(|f| f.apply_deblocking_filter != [false; 4]);
+            let has_lossless = core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment);
+            let lossless_cells = (deblock_active && has_lossless).then(|| core::mem::take(&mut records.lossless_cells));
+            let early = InterWalkEarly {
+                core: Arc::clone(&core), motion: motion.clone(), workspace, setup,
+                sequence: Arc::clone(&sequence), reference, ref_frame_idx, quantizer: quantizer.clone(),
+                parse_progress: Arc::clone(&parse_progress), params, prelude, motion_field,
+                deblock: deblock_active.then(|| crate::filters::deblock::OwnedDeblockRecords::take_from(&mut records, true)),
+                lossless_cells,
+            };
+            let pending = PendingInterWalk {
+                unit, work_units, records, core, sequence, previous_segment_ids, parse_progress,
+                parser, quantizer, products, payload_scratch, sb_h4: geometry.sb_h4().max(1), mi_cols: geometry.mi_dimensions().1,
+            };
+            Ok((early, pending))
+        };
+    }
+}
+
+impl PendingInterWalk {
+    inter_fns! {
+        pub(crate) fn parse_units_while(&mut self, chunk_units: core::num::NonZeroUsize, continue_parsing: impl FnMut() -> bool) -> Result<bool> => {
+            let _quantizer_scopes = self.quantizer.install_frame();
+            let view = self.unit.view();
+            let tile = self.work_units.first_mut().ok_or_else(block::invalid_inter_tile_scheduling_state)?;
+            let span = tile.tile_byte_span();
+            let tile_bytes = view.get(span.start.get(), span.end().get()).ok_or_else(block::invalid_inter_tile_scheduling_state)?;
+            self.parser.parse_chunks_while(
+                tile, tile_bytes, &self.sequence, &self.core,
+                self.previous_segment_ids.as_ref(), &self.parse_progress, chunk_units, continue_parsing,
+            )
+        };
+        pub(crate) fn finish(mut self) -> Result<DeferredInterWalk> => {
+            let _quantizer_scopes = self.quantizer.install_frame();
+            let parse = self.parser.finish(&mut self.work_units, self.records, &self.core, self.previous_segment_ids.as_ref(), &self.parse_progress, self.products)?;
+            crate::bitstream::tile_payload::retire_work_units(&mut self.work_units, &mut self.payload_scratch);
+            Ok(DeferredInterWalk { parse, parse_progress: self.parse_progress, payload_scratch: self.payload_scratch })
+        };
+        pub(crate) fn tiles(&self) -> usize => self.work_units.len();
+        pub(crate) fn into_tile_jobs(mut self) -> Result<TileParseJobs> => {
+            let mut tiles = self.parse_progress.jobs.lock();
+            tiles.try_reserve_exact(self.work_units.len()).map_err(|_| inter_allocation!("inter tile parse rows"))?;
+            let (sb_h4, mi_cols) = (self.sb_h4, self.mi_cols);
+            tiles.extend(self.work_units.drain(..).map(|tile| {
+                let chunk_units = tile_chunk_units(tile.mi_col_range(), mi_cols, sb_h4);
+                Some(TileJobSlot::Pending(tile, chunk_units, None))
+            }));
+            let count = tiles.len();
+            drop(tiles);
+            Ok(TileParseJobs {
+                count,
+                rest: RwLock::new(Some(TileWalkRest {
+                    completed: 0, unit: self.unit, parser: self.parser, work_units: self.work_units,
+                    records: self.records, products: self.products, payload_scratch: self.payload_scratch,
+                })),
+                core: self.core, sequence: self.sequence, previous_segment_ids: self.previous_segment_ids,
+                parse_progress: self.parse_progress, quantizer: self.quantizer,
+            })
+        };
+    }
 }
 
 impl TileParseJobs {
-    pub(crate) fn len(&self) -> usize {
-        self.count
-    }
-
     #[cfg(test)]
     pub(crate) fn initial_chunk_units(&self, index: usize) -> Option<usize> {
         match self.parse_progress.jobs.lock().get(index)?.as_ref()? {
@@ -674,201 +353,89 @@ impl TileParseJobs {
         }
     }
 
-    pub(crate) fn fail(&self) {
-        if self.rest.write().take().is_some() {
-            self.parse_progress.jobs.lock().clear();
-        }
-    }
-
-    pub(crate) fn parse_tile(
-        &self,
-        index: usize,
-        continue_parsing: impl FnMut() -> bool,
-    ) -> Result<TileParseOutcome> {
-        let invalid = block::invalid_inter_tile_scheduling_state;
-        let _quantizer_scopes = self.quantizer.install_frame();
-        let taken = self
-            .parse_progress
-            .jobs
-            .lock()
-            .get_mut(index)
-            .and_then(Option::take)
-            .ok_or_else(invalid)?;
-        let TileJobSlot::Pending(mut tile, chunk_units, paused) = taken else {
-            return Err(invalid());
+    inter_fns! {
+        pub(crate) fn len(&self) -> usize => self.count;
+        pub(crate) fn fail(&self) => {
+            if self.rest.write().take().is_some() { self.parse_progress.jobs.lock().clear(); }
         };
-        let span = tile.tile_byte_span();
-        let (unit, open) = {
-            let guard = self.rest.read();
-            let rest = guard.as_ref().ok_or_else(invalid)?;
-            (
-                rest.unit.clone(),
-                rest.parser.open_tile(&tile, &self.parse_progress, paused)?,
-            )
-        };
-        let bytes = unit
-            .view()
-            .get(span.start.get(), span.end().get())
-            .ok_or_else(invalid)?;
-        let step = open.parse_chunks_while(
-            &mut tile,
-            bytes,
-            &self.sequence,
-            &self.core,
-            self.previous_segment_ids.as_ref(),
-            &self.parse_progress,
-            (index, self.count),
-            chunk_units,
-            continue_parsing,
-        )?;
-        drop(unit);
-        match step {
-            block::TileParseStep::Paused(paused) => {
+        pub(crate) fn parse_tile(&self, index: usize, continue_parsing: impl FnMut() -> bool) -> Result<TileParseOutcome> => {
+            let invalid = block::invalid_inter_tile_scheduling_state;
+            let _quantizer_scopes = self.quantizer.install_frame();
+            let taken = self.parse_progress.jobs.lock().get_mut(index).and_then(Option::take).ok_or_else(invalid)?;
+            let TileJobSlot::Pending(mut tile, chunk_units, paused) = taken else { return Err(invalid()); };
+            let span = tile.tile_byte_span();
+            let (unit, open) = {
                 let guard = self.rest.read();
-                if guard.is_none() {
-                    return Err(invalid());
+                let rest = guard.as_ref().ok_or_else(invalid)?;
+                (rest.unit.clone(), rest.parser.open_tile(&tile, &self.parse_progress, paused)?)
+            };
+            let bytes = unit.view().get(span.start.get(), span.end().get()).ok_or_else(invalid)?;
+            let step = open.parse_chunks_while(
+                &mut tile, bytes, &self.sequence, &self.core, self.previous_segment_ids.as_ref(),
+                &self.parse_progress, (index, self.count), chunk_units, continue_parsing,
+            )?;
+            drop(unit);
+            match step {
+                block::TileParseStep::Paused(paused) => {
+                    let guard = self.rest.read();
+                    if guard.is_none() { return Err(invalid()); }
+                    *self.parse_progress.jobs.lock().get_mut(index).ok_or_else(invalid)? =
+                        Some(TileJobSlot::Pending(tile, chunk_units, Some(paused)));
+                    Ok(TileParseOutcome::Paused)
                 }
-                *self
-                    .parse_progress
-                    .jobs
-                    .lock()
-                    .get_mut(index)
-                    .ok_or_else(invalid)? =
-                    Some(TileJobSlot::Pending(tile, chunk_units, Some(paused)));
-                Ok(TileParseOutcome::Paused)
-            }
-            block::TileParseStep::Finished(parsed) => {
-                let mut rest = self.rest.write();
-                let Some(rest_inner) = rest.as_mut() else {
-                    return Err(invalid());
-                };
-                *self
-                    .parse_progress
-                    .jobs
-                    .lock()
-                    .get_mut(index)
-                    .ok_or_else(invalid)? = Some(TileJobSlot::Done(tile, parsed));
-                rest_inner.completed += 1;
-                if rest_inner.completed < self.count {
-                    return Ok(TileParseOutcome::TileDone);
+                block::TileParseStep::Finished(parsed) => {
+                    let mut rest = self.rest.write();
+                    let Some(rest_inner) = rest.as_mut() else { return Err(invalid()); };
+                    *self.parse_progress.jobs.lock().get_mut(index).ok_or_else(invalid)? =
+                        Some(TileJobSlot::Done(tile, parsed));
+                    rest_inner.completed += 1;
+                    if rest_inner.completed < self.count { return Ok(TileParseOutcome::TileDone); }
+                    let TileWalkRest { parser, mut work_units, records, products, mut payload_scratch, .. } = rest.take().ok_or_else(invalid)?;
+                    drop(rest);
+                    let parse = parser
+                        .finish(&mut work_units, records, &self.core, self.previous_segment_ids.as_ref(), &self.parse_progress, products)
+                        .inspect_err(|_| self.parse_progress.jobs.lock().clear())?;
+                    crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch);
+                    Ok(TileParseOutcome::FrameDone(DeferredInterWalk {
+                        parse, parse_progress: Arc::clone(&self.parse_progress), payload_scratch,
+                    }))
                 }
-                let TileWalkRest {
-                    parser,
-                    mut work_units,
-                    records,
-                    products,
-                    mut payload_scratch,
-                    ..
-                } = rest.take().ok_or_else(invalid)?;
-                drop(rest);
-                let parse = parser
-                    .finish(
-                        &mut work_units,
-                        records,
-                        &self.core,
-                        self.previous_segment_ids.as_ref(),
-                        &self.parse_progress,
-                        products,
-                    )
-                    .inspect_err(|_| self.parse_progress.jobs.lock().clear())?;
-                crate::bitstream::tile_payload::retire_work_units(
-                    &mut work_units,
-                    &mut payload_scratch,
-                );
-                Ok(TileParseOutcome::FrameDone(DeferredInterWalk {
-                    parse,
-                    parse_progress: Arc::clone(&self.parse_progress),
-                    payload_scratch,
-                }))
             }
-        }
+        };
     }
 }
 
 impl DeferredInterWalk {
-    pub(crate) fn publish_products(&mut self) -> Result<()> {
-        self.parse.publish_products()
-    }
-    pub(crate) fn attach_filters<T: ReconSample>(
-        self,
-        pending: block::PendingFilterAttach<T>,
-        reconstruction: &block::ScheduledTileRecon<T>,
-        filter_shell: crate::filters::wienerns_lr::recon::OwnedFilterShell<T>,
-        reused_ccso: [Option<&crate::filters::ccso::CcsoUnitGrid>; 3],
-    ) -> Result<()> {
-        reconstruction.restore_payload_scratch(self.payload_scratch)?;
-        self.parse.attach_filters(
-            pending,
-            reconstruction,
-            &self.parse_progress,
-            filter_shell,
-            reused_ccso,
-        )
+    inter_fns! {
+        pub(crate) fn publish_products(&mut self) -> Result<()> => self.parse.publish_products();
+        pub(crate) fn attach_filters[T: ReconSample](
+            self, pending: block::PendingFilterAttach<T>, reconstruction: &block::ScheduledTileRecon<T>,
+            filter_shell: crate::filters::wienerns_lr::recon::OwnedFilterShell<T>,
+            reused_ccso: [Option<&crate::filters::ccso::CcsoUnitGrid>; 3],
+        ) -> Result<()> => {
+            reconstruction.restore_payload_scratch(self.payload_scratch)?;
+            self.parse.attach_filters(pending, reconstruction, &self.parse_progress, filter_shell, reused_ccso)
+        };
     }
 }
 
 impl<T: ReconSample> InterWalkEarly<T> {
-    pub(crate) fn prepare_scheduled(
-        self,
-        reusable: &mut block::ScheduledTileWorkspace<T>,
-        temporal: &mut Arc<super::find_mv_stack::TemporalMvContext>,
-        workers: Arc<block::InterReconScratchPool<T>>,
-        progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
-    ) -> Result<(block::ScheduledTileRecon<T>, block::PendingFilterAttach<T>)> {
-        let Self {
-            core,
-            motion,
-            workspace,
-            setup,
-            sequence,
-            reference,
-            ref_frame_idx,
-            quantizer,
-            parse_progress,
-            params,
-            prelude,
-            motion_field,
-            deblock,
-            lossless_cells,
-        } = self;
-        let _quantizer_scopes = quantizer.install_frame();
-        block::prepare_scheduled_recon(
-            reusable,
-            temporal,
-            workers,
-            setup,
-            progress,
-            sequence,
-            core,
-            ref_frame_idx,
-            reference,
-            workspace,
-            motion,
-            &parse_progress,
-            &params,
-            prelude,
-            motion_field,
-            deblock,
-            lossless_cells,
-        )
+    inter_fns! {
+        pub(crate) fn prepare_scheduled(
+            self, reusable: &mut block::ScheduledTileWorkspace<T>,
+            temporal: &mut Arc<super::find_mv_stack::TemporalMvContext>,
+            workers: Arc<block::InterReconScratchPool<T>>,
+            progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
+        ) -> Result<(block::ScheduledTileRecon<T>, block::PendingFilterAttach<T>)> => {
+            let Self { core, motion, workspace, setup, sequence, reference, ref_frame_idx, quantizer, parse_progress, params, prelude, motion_field, deblock, lossless_cells } = self;
+            let _quantizer_scopes = quantizer.install_frame();
+            block::prepare_scheduled_recon(
+                reusable, temporal, workers, setup, progress, sequence, core, ref_frame_idx,
+                reference, workspace, motion, &parse_progress, &params, prelude, motion_field,
+                deblock, lossless_cells,
+            )
+        };
     }
-}
-
-fn scheduled_recon_band<T: ReconSample>(
-    intrabc: Option<splot_core::headers::frame::IntrabcParams>,
-    info: DecodedFrameInfo,
-    kernels: splot_recon::KernelSelection,
-    spare: &mut Option<CurrentFrameWorkspace<T>>,
-) -> Result<Option<CurrentFrameWorkspace<T>>> {
-    if !block::global_intrabc_enabled(intrabc) {
-        return Ok(None);
-    }
-    Ok(Some(CurrentFrameWorkspace::new_band(
-        info,
-        kernels,
-        info.storage_luma_size().height(),
-        spare.take(),
-    )?))
 }
 
 #[cfg(test)]

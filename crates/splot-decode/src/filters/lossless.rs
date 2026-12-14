@@ -10,12 +10,9 @@ use crate::filters::deblock::DeblockBlock;
 const MI_SIZE: usize = 4;
 const CDEF_BLOCK_MI: usize = 2;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LosslessBlockGrid {
-    mi_rows: usize,
-    mi_cols: usize,
-    luma: Vec<bool>,
-    chroma: Vec<bool>,
+gen_structs! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct LosslessBlockGrid { mi_rows: usize, mi_cols: usize, luma: Vec<bool>, chroma: Vec<bool> }
 }
 
 impl LosslessBlockGrid {
@@ -34,108 +31,51 @@ impl LosslessBlockGrid {
         )
     }
 
-    pub(crate) fn new_reusing(
-        (mi_rows, mi_cols): (usize, usize),
-        [mut luma, mut chroma]: [Vec<bool>; 2],
-    ) -> Result<Self, LosslessGridError> {
-        let count = mi_rows
-            .checked_mul(mi_cols)
-            .ok_or(LosslessGridError::Geometry)?;
-        for (buf, plane) in [(&mut luma, PlaneId::Y), (&mut chroma, PlaneId::U)] {
-            buf.clear();
-            buf.try_reserve_exact(count)
-                .map_err(|_| LosslessGridError::Allocation(plane))?;
-            buf.resize(count, false);
-        }
-        Ok(Self {
-            mi_rows,
-            mi_cols,
-            luma,
-            chroma,
-        })
-    }
-
-    pub(crate) fn from_deblock_blocks_reusing(
-        (mi_rows, mi_cols): (usize, usize),
-        luma_blocks: &[DeblockBlock],
-        chroma_blocks: &[DeblockBlock],
-        cells: [Vec<bool>; 2],
-    ) -> Result<Self, LosslessGridError> {
-        let mut grid = Self::new_reusing((mi_rows, mi_cols), cells)?;
-        grid.paint_luma(luma_blocks);
-        grid.paint_chroma(chroma_blocks);
-        Ok(grid)
-    }
-
-    pub(crate) fn paint_luma(&mut self, blocks: &[DeblockBlock]) {
-        paint_lossless_cells(&mut self.luma, self.mi_rows, self.mi_cols, blocks);
-    }
-
-    pub(crate) fn paint_chroma(&mut self, blocks: &[DeblockBlock]) {
-        paint_lossless_cells(&mut self.chroma, self.mi_rows, self.mi_cols, blocks);
-    }
-
-    pub(crate) fn into_cells(self) -> [Vec<bool>; 2] {
-        [self.luma, self.chroma]
-    }
-
-    #[inline]
-    pub(crate) fn cdef_luma_lossless(&self, mi_row: usize, mi_col: usize) -> bool {
-        any_cells(&self.luma, self.mi_rows, self.mi_cols, mi_row, mi_col)
-    }
-
-    #[inline]
-    pub(crate) fn cdef_chroma_lossless(&self, mi_row: usize, mi_col: usize) -> bool {
-        any_cells(&self.chroma, self.mi_rows, self.mi_cols, mi_row, mi_col)
-    }
-
-    pub(crate) fn plane_sample_lossless(
-        &self,
-        plane_id: PlaneId,
-        x: usize,
-        y: usize,
-        sub_x: usize,
-        sub_y: usize,
-    ) -> bool {
-        let cells = if plane_id == PlaneId::Y {
-            &self.luma
-        } else {
-            &self.chroma
+    def_fns! {
+        pub(crate) fn new_reusing((mi_rows, mi_cols): (usize, usize), [mut luma, mut chroma]: [Vec<bool>; 2]) -> Result<Self, LosslessGridError> => {
+            let count = mi_rows.checked_mul(mi_cols).ok_or(LosslessGridError::Geometry)?;
+            for (buf, plane) in [(&mut luma, PlaneId::Y), (&mut chroma, PlaneId::U)] {
+                buf.clear();
+                buf.try_reserve_exact(count).map_err(|_| LosslessGridError::Allocation(plane))?;
+                buf.resize(count, false);
+            }
+            Ok(Self { mi_rows, mi_cols, luma, chroma })
         };
-        let mi_col = x.checked_shl(sub_x as u32).unwrap_or(usize::MAX) / MI_SIZE;
-        let mi_row = y.checked_shl(sub_y as u32).unwrap_or(usize::MAX) / MI_SIZE;
-        cell(cells, self.mi_rows, self.mi_cols, mi_row, mi_col)
+        pub(crate) fn from_deblock_blocks_reusing((mi_rows, mi_cols): (usize, usize), luma_blocks: &[DeblockBlock], chroma_blocks: &[DeblockBlock], cells: [Vec<bool>; 2]) -> Result<Self, LosslessGridError> => {
+            let mut grid = Self::new_reusing((mi_rows, mi_cols), cells)?;
+            grid.paint_luma(luma_blocks);
+            grid.paint_chroma(chroma_blocks);
+            Ok(grid)
+        };
+        pub(crate) fn paint_luma(&mut self, blocks: &[DeblockBlock]) => paint_lossless_cells(&mut self.luma, self.mi_rows, self.mi_cols, blocks);
+        pub(crate) fn paint_chroma(&mut self, blocks: &[DeblockBlock]) => paint_lossless_cells(&mut self.chroma, self.mi_rows, self.mi_cols, blocks);
+        pub(crate) fn into_cells(self) -> [Vec<bool>; 2] => [self.luma, self.chroma];
+        #[inline] pub(crate) fn cdef_luma_lossless(&self, mi_row: usize, mi_col: usize) -> bool => any_cells(&self.luma, self.mi_rows, self.mi_cols, mi_row, mi_col);
+        #[inline] pub(crate) fn cdef_chroma_lossless(&self, mi_row: usize, mi_col: usize) -> bool => any_cells(&self.chroma, self.mi_rows, self.mi_cols, mi_row, mi_col);
+        pub(crate) fn plane_sample_lossless(&self, plane_id: PlaneId, x: usize, y: usize, sub_x: usize, sub_y: usize) -> bool => {
+            let cells = if plane_id == PlaneId::Y { &self.luma } else { &self.chroma };
+            let mi_col = x.checked_shl(sub_x as u32).unwrap_or(usize::MAX) / MI_SIZE;
+            let mi_row = y.checked_shl(sub_y as u32).unwrap_or(usize::MAX) / MI_SIZE;
+            cell(cells, self.mi_rows, self.mi_cols, mi_row, mi_col)
+        };
     }
 }
 
-fn paint_lossless_cells(
-    cells: &mut [bool],
-    mi_rows: usize,
-    mi_cols: usize,
-    blocks: &[DeblockBlock],
-) {
-    for block in blocks.iter().filter(|b| b.lossless) {
-        let (r, c) = (block.r as usize, block.c as usize);
-        let row_end = r.saturating_add(block.n4h as usize).min(mi_rows);
-        let col_end = c.saturating_add(block.n4w as usize).min(mi_cols);
-        for row in r.min(mi_rows)..row_end {
-            let base = row * mi_cols;
-            if let Some(span) = cells.get_mut(base + c.min(mi_cols)..base + col_end) {
-                span.fill(true);
+def_fns! {
+    fn paint_lossless_cells(cells: &mut [bool], mi_rows: usize, mi_cols: usize, blocks: &[DeblockBlock]) => {
+        for block in blocks.iter().filter(|b| b.lossless) {
+            let (r, c) = (block.r as usize, block.c as usize);
+            let (row_end, col_end) = (r.saturating_add(block.n4h as usize).min(mi_rows), c.saturating_add(block.n4w as usize).min(mi_cols));
+            for row in r.min(mi_rows)..row_end {
+                let base = row * mi_cols;
+                if let Some(span) = cells.get_mut(base + c.min(mi_cols)..base + col_end) { span.fill(true); }
             }
         }
-    }
-}
-
-fn any_cells(cells: &[bool], mi_rows: usize, mi_cols: usize, row: usize, col: usize) -> bool {
-    (row..row.saturating_add(CDEF_BLOCK_MI).min(mi_rows)).any(|rr| {
-        (col..col.saturating_add(CDEF_BLOCK_MI).min(mi_cols))
-            .any(|cc| cell(cells, mi_rows, mi_cols, rr, cc))
-    })
-}
-
-fn cell(cells: &[bool], mi_rows: usize, mi_cols: usize, row: usize, col: usize) -> bool {
-    row < mi_rows && col < mi_cols && cells.get(row * mi_cols + col).copied().unwrap_or(false)
+    };
+    fn any_cells(cells: &[bool], mi_rows: usize, mi_cols: usize, row: usize, col: usize) -> bool =>
+        (row..row.saturating_add(CDEF_BLOCK_MI).min(mi_rows)).any(|rr| (col..col.saturating_add(CDEF_BLOCK_MI).min(mi_cols)).any(|cc| cell(cells, mi_rows, mi_cols, rr, cc)));
+    fn cell(cells: &[bool], mi_rows: usize, mi_cols: usize, row: usize, col: usize) -> bool =>
+        row < mi_rows && col < mi_cols && cells.get(row * mi_cols + col).copied().unwrap_or(false);
 }
 
 #[derive(Debug, thiserror::Error)]

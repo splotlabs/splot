@@ -418,8 +418,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     self.block.rect,
                     self.block.mv0,
                     self.block.interp,
-                    sub_x,
-                    sub_y,
+                    (sub_x, sub_y),
                     self.offset,
                 )?;
             }

@@ -8,309 +8,102 @@ use super::{
 use crate::reference::buffer::RefSlots;
 
 pub(super) type ProjectionQueue = splot_core::tile::InlineVec<TemporalProjection, MFMV_STACK_SIZE>;
-
 const TIP_MFMV_STACK_SIZE: usize = 3;
 pub(super) const MFMV_STACK_SIZE: usize = 4;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct TemporalProjection {
-    pub(super) ref_index: usize,
-    pub(super) side: usize,
-    pub(super) target_ref: Option<usize>,
+fms_structs! {
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub(super) struct TemporalProjection { pub(super) ref_index: usize, pub(super) side: usize, pub(super) target_ref: Option<usize> }
 }
 
-fn relative_distance(a: u32, b: u32) -> i32 {
-    super::super::super::get_relative_dist(
-        i32::try_from(a).unwrap_or(i32::MAX),
-        i32::try_from(b).unwrap_or(i32::MAX),
-    )
-}
+fms_fns! {
+    fn relative_distance(a: u32, b: u32) -> i32 => super::super::super::get_relative_dist(i32::try_from(a).unwrap_or(i32::MAX), i32::try_from(b).unwrap_or(i32::MAX));
+    fn reference_motion_field['a](ref_index: usize, ref_frame_idx: &[u32], fields: &'a [Option<TemporalMotionFieldMetadata>]) -> Option<&'a TemporalMotionFieldMetadata> => fields.get(*ref_frame_idx.get(ref_index)? as usize)?.as_ref();
 
-fn reference_motion_field<'a>(
-    ref_index: usize,
-    ref_frame_idx: &[u32],
-    ref_motion_fields: &'a [Option<TemporalMotionFieldMetadata>],
-) -> Option<&'a TemporalMotionFieldMetadata> {
-    let slot = *ref_frame_idx.get(ref_index)?;
-    ref_motion_fields.get(slot as usize)?.as_ref()
-}
-
-fn topo_sort_reference(
-    ref_index: usize,
-    ref_frame_idx: &[u32],
-    ref_order_hints: &[Option<u32>],
-    ref_motion_fields: &[Option<TemporalMotionFieldMetadata>],
-    overlays: &[bool],
-    visited: &mut [bool],
-    stack: &mut RefSlots<usize>,
-) {
-    if visited.get(ref_index).copied().unwrap_or(true) {
-        return;
-    }
-    visited[ref_index] = true;
-    if let Some(source) = reference_motion_field(ref_index, ref_frame_idx, ref_motion_fields)
-        .filter(|source| source.is_inter && !source.is_switch)
-    {
-        for target_hint in source.ref_order_hints.iter().flatten() {
-            let Some(target) = ref_order_hints
-                .iter()
-                .zip(overlays)
-                .position(|(hint, overlay)| {
-                    !overlay && hint.is_some_and(|hint| relative_distance(hint, *target_hint) == 0)
-                })
-            else {
-                continue;
-            };
-            topo_sort_reference(
-                target,
-                ref_frame_idx,
-                ref_order_hints,
-                ref_motion_fields,
-                overlays,
-                visited,
-                stack,
-            );
-        }
-    }
-    let _ = stack.push(ref_index);
-}
-
-fn has_reference_on_side(
-    source: &TemporalMotionFieldMetadata,
-    source_hint: u32,
-    future: bool,
-) -> bool {
-    source.ref_order_hints.iter().flatten().any(|&hint| {
-        let distance = relative_distance(hint, source_hint);
-        if future { distance > 0 } else { distance < 0 }
-    })
-}
-
-fn closest_interpolation_distance(
-    source: &TemporalMotionFieldMetadata,
-    source_hint: u32,
-    current_hint: u32,
-    forward: bool,
-) -> i32 {
-    source
-        .ref_order_hints
-        .iter()
-        .flatten()
-        .filter_map(|&hint| {
-            let source_to_ref = relative_distance(source_hint, hint);
-            let current_to_ref = relative_distance(current_hint, hint);
-            let matching_side = if forward {
-                source_to_ref > 0 && current_to_ref > 0
-            } else {
-                source_to_ref < 0 && current_to_ref < 0
-            };
-            matching_side.then_some(source_to_ref.abs())
-        })
-        .min()
-        .unwrap_or(i32::MAX)
-}
-
-fn reference_stack(
-    ref_frame_idx: &[u32],
-    ref_order_hints: &[Option<u32>],
-    ref_motion_fields: &[Option<TemporalMotionFieldMetadata>],
-) -> RefSlots<usize> {
-    let mut overlays = RefSlots::<bool>::default();
-    overlays.extend_within((0..ref_order_hints.len()).map(|index| {
-        let Some(hint) = ref_order_hints[index] else {
-            return false;
-        };
-        reference_motion_field(index, ref_frame_idx, ref_motion_fields).is_some_and(|field| {
-            field
-                .ref_order_hints
-                .iter()
-                .flatten()
-                .any(|&target| relative_distance(hint, target) == 0)
-        })
-    }));
-    let mut visited = RefSlots::<bool>::default();
-    visited.extend_within(core::iter::repeat_n(false, ref_order_hints.len()));
-    let mut stack = RefSlots::<usize>::default();
-    for index in 0..ref_order_hints.len() {
-        if ref_order_hints[index].is_none() {
-            continue;
-        }
-        topo_sort_reference(
-            index,
-            ref_frame_idx,
-            ref_order_hints,
-            ref_motion_fields,
-            &overlays,
-            &mut visited,
-            &mut stack,
-        );
-    }
-    stack
-}
-
-pub(super) fn projection_queue(
-    mi_dimensions: (usize, usize),
-    current_hint: u32,
-    config: TemporalProjectionConfig,
-    ref_frame_idx: &[u32],
-    ref_order_hints: &[Option<u32>],
-    ref_motion_fields: &[Option<TemporalMotionFieldMetadata>],
-    ref_motion_layouts: &[Option<MotionFieldLayout>],
-) -> ProjectionQueue {
-    let mut sorted_buffer = [ReferenceOrderEntry::default(); super::MAX_SORTED_REFS];
-    let order = reference_order(
-        ref_order_hints,
-        i32::try_from(current_hint).unwrap_or(i32::MAX),
-        &mut sorted_buffer,
-    );
-    let sorted = order.sorted;
-    let stack = reference_stack(ref_frame_idx, ref_order_hints, ref_motion_fields);
-    if stack.len() < 2 {
-        return ProjectionQueue::default();
-    }
-
-    let cur_idx = order.past_index.map_or(-1, |i| i as isize);
-    let mut checked = RefSlots::<[bool; 2]>::default();
-    checked.extend_within(core::iter::repeat_n([false; 2], ref_order_hints.len()));
-    let mut queue = ProjectionQueue::default();
-    let mut add = |projection: TemporalProjection, max_check: usize| {
-        let Some(source_hint) = ref_order_hints.get(projection.ref_index).copied().flatten() else {
-            return;
-        };
-        let Some(source) =
-            reference_motion_field(projection.ref_index, ref_frame_idx, ref_motion_fields)
-        else {
-            return;
-        };
-        let expected = (mi_dimensions.1.div_ceil(2), mi_dimensions.0.div_ceil(2));
-        let source_layout = ref_frame_idx
-            .get(projection.ref_index)
-            .and_then(|slot| usize::try_from(*slot).ok())
-            .and_then(|slot| ref_motion_layouts.get(slot))
-            .and_then(Option::as_ref);
-        if queue.len() >= max_check
-            || checked[projection.ref_index][projection.side]
-            || !source.is_inter
-            || source.frame_size != Some(config.frame_size)
-            || source_layout.is_none_or(|layout| (layout.width8(), layout.height8()) != expected)
-            || relative_distance(source_hint, current_hint).abs() > MAX_FRAME_DISTANCE
-            || config.bru_ref.is_some_and(|bru_ref| {
-                bru_ref == projection.ref_index || projection.target_ref == Some(bru_ref)
-            })
-        {
-            return;
-        }
-        checked[projection.ref_index][projection.side] = true;
-        let _ = queue.push(projection);
-    };
-
-    if config.enable_tip
-        && let Some([past, future]) = order.tip_pair()
-    {
-        let (past, future) = (past.index, future.index);
-        let past_depth = stack.iter().position(|&index| index == past).unwrap_or(0);
-        let future_depth = stack.iter().position(|&index| index == future).unwrap_or(0);
-        let (start, target) = if past_depth > future_depth {
-            (past, future)
-        } else {
-            (future, past)
-        };
-        add(
-            TemporalProjection {
-                ref_index: start,
-                side: usize::from(
-                    relative_distance(
-                        ref_order_hints[start].unwrap_or(0),
-                        ref_order_hints[target].unwrap_or(0),
-                    ) < 0,
-                ),
-                target_ref: Some(target),
-            },
-            TIP_MFMV_STACK_SIZE,
-        );
-    }
-
-    for group in 0..2isize {
-        let past = usize::try_from(cur_idx - group)
-            .ok()
-            .and_then(|position| sorted.get(position).map(|entry| entry.index))
-            .filter(|&index| {
-                let hint = ref_order_hints[index].unwrap_or(0);
-                reference_motion_field(index, ref_frame_idx, ref_motion_fields)
-                    .is_some_and(|field| has_reference_on_side(field, hint, true))
-            });
-        let future = usize::try_from(cur_idx + 1 + group)
-            .ok()
-            .and_then(|position| sorted.get(position).map(|entry| entry.index))
-            .filter(|&index| {
-                let hint = ref_order_hints[index].unwrap_or(0);
-                reference_motion_field(index, ref_frame_idx, ref_motion_fields)
-                    .is_some_and(|field| has_reference_on_side(field, hint, false))
-            });
-        let distance = |index: Option<usize>, forward| {
-            index
-                .and_then(|index| {
-                    Some((
-                        reference_motion_field(index, ref_frame_idx, ref_motion_fields)?,
-                        ref_order_hints.get(index).copied().flatten()?,
-                    ))
-                })
-                .map_or(-1, |(field, hint)| {
-                    closest_interpolation_distance(field, hint, current_hint, forward)
-                })
-        };
-        let mut candidates = [(past, 1), (future, 0)];
-        if distance(future, true) < distance(past, false) {
-            candidates.reverse();
-        }
-        for (candidate, side) in candidates {
-            if let Some(ref_index) = candidate {
-                add(
-                    TemporalProjection {
-                        ref_index,
-                        side,
-                        target_ref: None,
-                    },
-                    TIP_MFMV_STACK_SIZE,
-                );
+    fn topo_sort_reference(ref_index: usize, ref_frame_idx: &[u32], ref_order_hints: &[Option<u32>], fields: &[Option<TemporalMotionFieldMetadata>], overlays: &[bool], visited: &mut [bool], stack: &mut RefSlots<usize>) => {
+        if visited.get(ref_index).copied().unwrap_or(true) { return; }
+        visited[ref_index] = true;
+        if let Some(src) = reference_motion_field(ref_index, ref_frame_idx, fields).filter(|s| s.is_inter && !s.is_switch) {
+            for &th in src.ref_order_hints.iter().flatten() {
+                if let Some(target) = ref_order_hints.iter().zip(overlays).position(|(h, &ov)| !ov && h.is_some_and(|h| relative_distance(h, th) == 0)) {
+                    topo_sort_reference(target, ref_frame_idx, ref_order_hints, fields, overlays, visited, stack);
+                }
             }
         }
-    }
-    for position in [cur_idx, cur_idx - 1] {
-        if let Some(ref_index) = usize::try_from(position)
-            .ok()
-            .and_then(|position| sorted.get(position).map(|entry| entry.index))
-        {
-            add(
-                TemporalProjection {
-                    ref_index,
-                    side: 0,
-                    target_ref: None,
-                },
-                TIP_MFMV_STACK_SIZE,
-            );
+        let _ = stack.push(ref_index);
+    };
+
+    fn has_reference_on_side(source: &TemporalMotionFieldMetadata, source_hint: u32, future: bool) -> bool => {
+        source.ref_order_hints.iter().flatten().any(|&h| { let d = relative_distance(h, source_hint); if future { d > 0 } else { d < 0 } })
+    };
+
+    fn closest_interpolation_distance(source: &TemporalMotionFieldMetadata, source_hint: u32, current_hint: u32, forward: bool) -> i32 => source.ref_order_hints.iter().flatten().filter_map(|&h| {
+        let (sr, cr) = (relative_distance(source_hint, h), relative_distance(current_hint, h));
+        (if forward { sr > 0 && cr > 0 } else { sr < 0 && cr < 0 }).then_some(sr.abs())
+    }).min().unwrap_or(i32::MAX);
+
+    fn reference_stack(ref_frame_idx: &[u32], ref_order_hints: &[Option<u32>], fields: &[Option<TemporalMotionFieldMetadata>]) -> RefSlots<usize> => {
+        let mut overlays = RefSlots::<bool>::default();
+        overlays.extend_within((0..ref_order_hints.len()).map(|i| {
+            ref_order_hints[i].is_some_and(|h| reference_motion_field(i, ref_frame_idx, fields).is_some_and(|f| f.ref_order_hints.iter().flatten().any(|&t| relative_distance(h, t) == 0)))
+        }));
+        let (mut visited, mut stack) = (RefSlots::<bool>::default(), RefSlots::<usize>::default());
+        visited.extend_within(core::iter::repeat_n(false, ref_order_hints.len()));
+        for i in 0..ref_order_hints.len() {
+            if ref_order_hints[i].is_some() { topo_sort_reference(i, ref_frame_idx, ref_order_hints, fields, &overlays, &mut visited, &mut stack); }
         }
-    }
-    for &ref_index in stack.iter().skip(1).rev() {
-        let side = usize::from(
-            ref_order_hints[ref_index]
-                .is_some_and(|hint| relative_distance(hint, current_hint) < 0),
-        );
-        for side in [side, 1 - side] {
-            add(
-                TemporalProjection {
-                    ref_index,
-                    side,
-                    target_ref: None,
-                },
-                MFMV_STACK_SIZE,
-            );
+        stack
+    };
+
+    pub(super) fn projection_queue(
+        mi_dims: (usize, usize), current_hint: u32, config: TemporalProjectionConfig,
+        ref_frame_idx: &[u32], ref_order_hints: &[Option<u32>],
+        fields: &[Option<TemporalMotionFieldMetadata>], layouts: &[Option<MotionFieldLayout>],
+    ) -> ProjectionQueue => {
+        let mut buf = [ReferenceOrderEntry::default(); super::MAX_SORTED_REFS];
+        let order = reference_order(ref_order_hints, i32::try_from(current_hint).unwrap_or(i32::MAX), &mut buf);
+        let (sorted, stack) = (order.sorted, reference_stack(ref_frame_idx, ref_order_hints, fields));
+        if stack.len() < 2 { return ProjectionQueue::default(); }
+        let (cur_idx, mut checked, mut queue) = (order.past_index.map_or(-1, |i| i as isize), RefSlots::<[bool; 2]>::default(), ProjectionQueue::default());
+        checked.extend_within(core::iter::repeat_n([false; 2], ref_order_hints.len()));
+        let expected = (mi_dims.1.div_ceil(2), mi_dims.0.div_ceil(2));
+        let mut add = |p: TemporalProjection, max_check: usize| {
+            let (Some(sh), Some(src)) = (ref_order_hints.get(p.ref_index).copied().flatten(), reference_motion_field(p.ref_index, ref_frame_idx, fields)) else { return; };
+            let layout = ref_frame_idx.get(p.ref_index).and_then(|&s| layouts.get(usize::try_from(s).ok()?)?.as_ref());
+            if queue.len() >= max_check || checked[p.ref_index][p.side] || !src.is_inter || src.frame_size != Some(config.frame_size)
+                || layout.is_none_or(|l| (l.width8(), l.height8()) != expected) || relative_distance(sh, current_hint).abs() > MAX_FRAME_DISTANCE
+                || config.bru_ref.is_some_and(|b| b == p.ref_index || p.target_ref == Some(b))
+            { return; }
+            checked[p.ref_index][p.side] = true;
+            let _ = queue.push(p);
+        };
+        if config.enable_tip && let Some([past, future]) = order.tip_pair() {
+            let (past, future) = (past.index, future.index);
+            let (pd, fd) = (stack.iter().position(|&i| i == past).unwrap_or(0), stack.iter().position(|&i| i == future).unwrap_or(0));
+            let (start, target) = if pd > fd { (past, future) } else { (future, past) };
+            add(TemporalProjection { ref_index: start, side: usize::from(relative_distance(ref_order_hints[start].unwrap_or(0), ref_order_hints[target].unwrap_or(0)) < 0), target_ref: Some(target) }, TIP_MFMV_STACK_SIZE);
         }
-    }
-    if config.reduced {
-        queue.truncate(1);
-    }
-    queue
+        let sorted_at = |pos: isize| usize::try_from(pos).ok().and_then(|p| sorted.get(p).map(|e| e.index));
+        for group in 0..2isize {
+            let side_cand = |pos: isize, future: bool| sorted_at(pos).filter(|&i| reference_motion_field(i, ref_frame_idx, fields).is_some_and(|f| has_reference_on_side(f, ref_order_hints[i].unwrap_or(0), future)));
+            let (past, future) = (side_cand(cur_idx - group, true), side_cand(cur_idx + 1 + group, false));
+            let dist = |idx: Option<usize>, fwd| idx.and_then(|i| Some((reference_motion_field(i, ref_frame_idx, fields)?, ref_order_hints.get(i).copied().flatten()?))).map_or(-1, |(f, h)| closest_interpolation_distance(f, h, current_hint, fwd));
+            let mut cands = [(past, 1), (future, 0)];
+            if dist(future, true) < dist(past, false) { cands.reverse(); }
+            for (cand, side) in cands {
+                if let Some(ref_index) = cand { add(TemporalProjection { ref_index, side, target_ref: None }, TIP_MFMV_STACK_SIZE); }
+            }
+        }
+        for pos in [cur_idx, cur_idx - 1] {
+            if let Some(ref_index) = sorted_at(pos) { add(TemporalProjection { ref_index, side: 0, target_ref: None }, TIP_MFMV_STACK_SIZE); }
+        }
+        for &ref_index in stack.iter().skip(1).rev() {
+            let side = usize::from(ref_order_hints[ref_index].is_some_and(|h| relative_distance(h, current_hint) < 0));
+            for side in [side, 1 - side] { add(TemporalProjection { ref_index, side, target_ref: None }, MFMV_STACK_SIZE); }
+        }
+        if config.reduced { queue.truncate(1); }
+        queue
+    };
 }
 
 #[cfg(test)]
