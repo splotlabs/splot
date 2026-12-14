@@ -977,7 +977,8 @@ impl IntraTileSyntax {
             .publish_block_decoded(&mut self.recon.block_decoded);
         self.recon.set_leaf(None);
         self.end_leaf_segment();
-        self.publish_inter_neighbours(leaf)
+        self.publish_inter_neighbours(leaf);
+        Ok(())
     }
 
     /// The reconstructed frame and the tile's final CDFs and motion records.

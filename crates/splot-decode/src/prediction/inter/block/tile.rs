@@ -328,7 +328,6 @@ pub(super) struct TileParser<S> {
     coeff_ctx: TileCoeffContextState,
     luma_tx_types: InterLumaTxTypeMap,
     delta_q_state: DeltaQState,
-    intrabc_state: TileIntrabcPreludeState,
     mv_grid: NeighbourMvGrid,
     frame: FrameTileCtx,
     output: TileParserOutput,
@@ -470,7 +469,6 @@ impl<S> TileParser<S> {
             coeff_ctx: self.coeff_ctx,
             luma_tx_types: self.luma_tx_types,
             delta_q_state: self.delta_q_state,
-            intrabc_state: self.intrabc_state,
             mv_grid: self.mv_grid,
             frame: self.frame,
             output: self.output,
@@ -534,16 +532,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             .reset_for_tile_chroma(tile_rows.clone(), tile_cols.clone(), chroma)
             .map_err(|error| inter_tile_coeff_context_error(&error))?;
         let delta_q_state = DeltaQState::new(context.sequence, context.core)?;
-        let frame_is_intra = context.core.frame_is_intra == Some(true);
-        parse.intrabc_state.reset_for_tile(
-            (context.params.mi_rows, context.params.mi_cols),
-            tile_rows.clone(),
-            tile_cols.clone(),
-            context.sequence,
-            frame_is_intra,
-            frame_is_intra
-                && crate::filters::wienerns_lr::intrabc_records::frame_allows_intrabc(context.core),
-        )?;
         let segment_id_state = if super::segmentation_enabled(context.core) {
             TileSegmentIdState::new_for_tile(tile_rows.clone(), tile_cols.clone())
                 .map_err(|error| inter_tile_segment_id_error(&error))?
@@ -578,7 +566,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             coeff_ctx: parse.coeff_ctx,
             luma_tx_types: parse.luma_tx_types,
             delta_q_state,
-            intrabc_state: parse.intrabc_state,
             mv_grid: parse.mv_grid,
             frame: FrameTileCtx::new(
                 context.params.mi_cols,
@@ -642,7 +629,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                 luma_tx_types: &mut self.luma_tx_types,
                 residual_blocks: &mut row.residual_blocks,
                 residual_arena: &mut row.residual_coeffs,
-                intrabc_state: &mut self.intrabc_state,
                 mv_grid: &mut self.mv_grid,
                 filter_records: &mut row.filter_records,
                 slots: &mut row.slots,
@@ -692,10 +678,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
 
     fn close_walk(&mut self, more: bool, tile_offset: ByteOffset) -> Result<()> {
         let walk = self.walk.active_mut()?;
-        if walk.window_violated()
-            || self.mv_grid.window_violated()
-            || self.intrabc_state.window_violated()
-        {
+        if walk.window_violated() || self.mv_grid.window_violated() {
             return Err(invalid_inter_tile_scheduling_state());
         }
         if more {
@@ -714,7 +697,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                 mv_grid: self.mv_grid,
                 coeff_ctx: self.coeff_ctx,
                 luma_tx_types: self.luma_tx_types,
-                intrabc_state: self.intrabc_state,
                 traversal: crate::bitstream::tile_payload::TileTraversalStorage::default(),
                 spent_filters: None,
             },
@@ -952,9 +934,10 @@ impl ReconRow {
                 let slot = entry.slot_mut(&mut self.slots);
                 let syntax = match (&slot, &entry.state) {
                     (Some(LeafSlot::PendingInter(command)), _) => command.flag_syntax(),
-                    (Some(LeafSlot::PendingIntrabc(block)), _) => {
-                        non_inter_flag_syntax(Some(block.residual.is_none()), frame_precision)
-                    }
+                    (Some(LeafSlot::PendingIntrabc(block)), _) => non_inter_flag_syntax(
+                        Some((block.residual.is_none(), block.info.morph_pred())),
+                        frame_precision,
+                    ),
                     (None, EntryState::Intra(_)) => non_inter_flag_syntax(None, frame_precision),
                     _ => continue,
                 };
@@ -1117,7 +1100,6 @@ pub(crate) struct TileParsePool {
 
 #[derive(Default)]
 pub(super) struct TileParseState {
-    intrabc_state: TileIntrabcPreludeState,
     luma_tx_types: InterLumaTxTypeMap,
     mv_grid: NeighbourMvGrid,
     coeff_ctx: TileCoeffContextState,
@@ -1868,7 +1850,7 @@ pub(super) fn decode_tiles<T: ReconSample>(
             tile_gdf,
             tile_ccso,
             parse_state,
-            NeighbourGridMode::MotionAndEdges,
+            NeighbourGridMode::Motion,
         )?;
         let resolve = scratch.resolve_state.get_or_insert_with(Box::default);
         resolve.reset_for_tile(

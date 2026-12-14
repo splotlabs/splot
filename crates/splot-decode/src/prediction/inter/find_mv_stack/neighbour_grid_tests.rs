@@ -218,26 +218,35 @@ fn publish(
     grid.record_motion(r, c, n4w, n4h, values);
 }
 
-/// The direct index agrees with the window's own row mapping at every
-/// position around a windowed tile that starts away from the frame origin.
 #[test]
-fn the_direct_index_matches_the_window_row_mapping() {
+fn sentinel_padded_cell_slot_matches_window_row_mapping() {
     let mut grid = NeighbourMvGrid::default();
     grid.reset_for_tile(8..40, 4..9, 8, NeighbourGridMode::Motion)
         .unwrap();
+    let inter = NeighbourFlagSyntax {
+        is_inter: true,
+        ref_frame0: 1,
+        ..NON_INTER_FLAG_SYNTAX
+    };
     for sb_row in [8, 16, 24, 32] {
         grid.enter_sb_row(sb_row);
+        grid.record_flags(sb_row, 4, 4, 8, inter);
         for r in -2..44 {
+            if r < (sb_row as i32) - 4 && r >= 8 {
+                continue;
+            }
             for c in -2..12 {
-                let expected = usize::try_from(r)
-                    .ok()
-                    .and_then(|r| grid.plane_row(r))
-                    .zip(usize::try_from(c - 4).ok().filter(|&col| col < 5))
-                    .map(|(row, col)| row * 5 + col);
-                assert_eq!(grid.index(r, c), expected, "({r}, {c}) in row {sb_row}");
+                let in_leaf = r >= sb_row as i32 && r < (sb_row + 8) as i32 && (4..8).contains(&c);
+                let in_prev = sb_row > 8
+                    && r >= (sb_row - 4) as i32
+                    && r < sb_row as i32
+                    && (4..8).contains(&c);
+                let present = grid.flags_at(r, c).is_some();
+                assert_eq!(present, in_leaf || in_prev, "({r}, {c}) in row {sb_row}");
             }
         }
     }
+    assert!(!grid.window_violated());
 }
 
 /// An edges-only grid reads the same immediate and
@@ -338,29 +347,9 @@ fn partition_leaves(r: usize, c: usize, size: usize, seed: &mut u32, out: &mut V
     }
 }
 
-/// The inter-frame `use_intrabc` / `skip` contexts read from the parse's edge
-/// lines, and the spatial IntraBC probes the resolve pass captures over the
-/// leaves it has resolved, match what the IntraBC prelude grid reads.
 #[test]
-fn neighbour_grid_reads_the_intrabc_prelude_neighbours() {
-    use crate::filters::wienerns_lr::intrabc_records::{
-        IntrabcBlockGeometry, IntrabcBlockPrelude, IntrabcUseSkip, TileIntrabcPreludeState,
-    };
-
-    let (mut sequence, _) = crate::test_support::minimal_intra_sequence_and_core();
-    let partition = sequence.partition.as_mut().unwrap();
-    partition.use_128x128_superblock = false;
-    partition.use_256x256_superblock = false;
+fn neighbour_grid_reads_intrabc_and_morph_pred_contexts() {
     let (sb4, rows, cols) = (16, 32, 48);
-    let mut state = TileIntrabcPreludeState::new_for_tile(
-        (rows, cols),
-        0..rows,
-        0..cols,
-        &sequence,
-        false,
-        true,
-    )
-    .unwrap();
     let mut edges = NeighbourMvGrid::default();
     edges
         .reset_for_tile(0..rows, 0..cols, sb4, NeighbourGridMode::Edges)
@@ -374,22 +363,20 @@ fn neighbour_grid_reads_the_intrabc_prelude_neighbours() {
     for (sb_r, sb_c) in (0..rows / sb4).flat_map(|r| (0..cols / sb4).map(move |c| (r, c))) {
         let mut leaves = Vec::new();
         partition_leaves(sb_r * sb4, sb_c * sb4, sb4, &mut seed, &mut leaves);
-        let syntax = |index: usize| NeighbourFlagSyntax {
-            is_inter: !index.is_multiple_of(4),
-            ref_frame0: if index % 4 == 1 {
-                INTRABC_REF_FRAME
-            } else {
-                (index % 7) as i8
-            },
-            skip: !index.is_multiple_of(3),
-            ..NON_INTER_FLAG_SYNTAX
-        };
         let base = seed as usize;
-        for (index, &[r, c, n4w, n4h]) in leaves.iter().enumerate() {
-            plane.record_flags(r, c, n4w, n4h, syntax(base + index));
-        }
         for (index, [r, c, n4w, n4h]) in leaves.into_iter().enumerate() {
-            let flags = syntax(base + index);
+            let i = base + index;
+            let flags = NeighbourFlagSyntax {
+                is_inter: !i.is_multiple_of(4),
+                ref_frame0: if i % 4 == 1 {
+                    INTRABC_REF_FRAME
+                } else {
+                    (i % 7) as i8
+                },
+                skip: !i.is_multiple_of(3),
+                morph_pred: i % 4 == 1 && i.is_multiple_of(2),
+                ..NON_INTER_FLAG_SYNTAX
+            };
             let block = MvBlockContext {
                 mi_row: r,
                 mi_col: c,
@@ -401,29 +388,26 @@ fn neighbour_grid_reads_the_intrabc_prelude_neighbours() {
                 mi_rows: rows,
                 mi_cols: cols,
             };
-            let ctx = super::super::block_neighbour_ctx(&edges, &block);
+            let e_ctx = super::super::block_neighbour_ctx(&edges, &block);
+            let p_ctx = super::super::block_neighbour_ctx(&plane, &block);
             assert_eq!(
-                ctx.intrabc_ctx(),
-                state.intrabc_ctx(r, c, n4w, n4h).unwrap()
+                (
+                    e_ctx.intrabc_ctx(),
+                    e_ctx.skip_ctx(),
+                    e_ctx.morph_pred_ctx()
+                ),
+                (
+                    p_ctx.intrabc_ctx(),
+                    p_ctx.skip_ctx(),
+                    p_ctx.morph_pred_ctx()
+                ),
             );
-            assert_eq!(ctx.skip_ctx(), state.skip_ctx(r, c, n4w, n4h).unwrap());
-            let geometry = IntrabcBlockGeometry::for_test(r, c, 0, false, false, n4w, n4h);
-            assert_eq!(
-                plane.capture_spatial_intrabc_probes(&block),
-                state.capture_spatial_intrabc_probes(geometry),
-                "probes of leaf ({r}, {c}) {n4w}x{n4h}"
-            );
-            let mut prelude = IntrabcBlockPrelude::from_use_skip(IntrabcUseSkip {
-                use_intrabc: flags.ref_frame0 == INTRABC_REF_FRAME,
-                skip_flag: flags.skip,
-            });
-            prelude.is_inter = flags.is_inter;
-            state.record_block(r, c, n4w, n4h, prelude).unwrap();
             edges.record_flags(r, c, n4w, n4h, flags);
+            plane.record_flags(r, c, n4w, n4h, flags);
             plane.record_motion(r, c, n4w, n4h, ZERO_NEIGHBOUR_MOTION_VALUES);
         }
     }
-    assert!(!state.window_violated() && !plane.window_violated());
+    assert!(!edges.window_violated() && !plane.window_violated());
 }
 
 #[test]
@@ -601,15 +585,15 @@ fn motion_mode_compacts_leaves_and_models_across_sb_rows_while_keeping_above_pro
         MotionVector { row: 1, col: 2 },
         Some(model0(1)),
     );
-    assert_eq!(jump.planes.leaves.len(), 1);
+    assert_eq!(jump.planes.leaves.len(), 2);
     assert_eq!(jump.planes.models.len(), 1);
     jump.enter_sb_row(16);
-    assert!(jump.planes.leaves.is_empty());
+    assert_eq!(jump.planes.leaves.len(), 1);
     assert!(jump.planes.models.is_empty());
 
     let mut multi_tile = NeighbourMvGrid::default();
     multi_tile
-        .reset_for_tile(0..16, 0..16, 8, NeighbourGridMode::MotionAndEdges)
+        .reset_for_tile(0..16, 0..16, 8, NeighbourGridMode::Motion)
         .unwrap();
     multi_tile.enter_sb_row(0);
     multi_tile.record_flags(
@@ -628,7 +612,7 @@ fn motion_mode_compacts_leaves_and_models_across_sb_rows_while_keeping_above_pro
     assert_eq!(multi_tile.sb_border_flags(8, 7, [0, 8])[0].ref_frame0(), 2);
 
     multi_tile
-        .reset_for_tile(0..16, 0..16, 8, NeighbourGridMode::MotionAndEdges)
+        .reset_for_tile(0..16, 0..16, 8, NeighbourGridMode::Motion)
         .unwrap();
     let imm = multi_tile.immediate_flags(4, 4, 4, 4);
     assert!(!imm[0].is_present() && !imm[1].is_present());

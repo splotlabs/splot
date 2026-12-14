@@ -6,8 +6,8 @@
 //! publication, as the decoder's intra-frame walk parses and resolves them.
 
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_records::{
-    IntrabcBlockGeometry, IntrabcGridCell, IntrabcInfo, IntrabcRefSelection, frame_allows_intrabc,
-    intrabc_use_coded, max_bvp_drl_bits_minus_1,
+    IntrabcInfo, IntrabcRefSelection, frame_allows_intrabc, intrabc_use_coded,
+    max_bvp_drl_bits_minus_1,
 };
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::{
     IntrabcStackGeometry, SpatialIntrabcProbes, SpatialScanGeometry,
@@ -16,40 +16,6 @@ use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::{
 use splot_decode::codec_shared::prediction::inter::find_mv_stack::NeighbourMotionValues;
 
 use super::*;
-
-/// Saved cells of a [`TileIntrabcPreludeState`].
-#[derive(Clone, Debug, Default)]
-pub(super) struct IntrabcCheckpoint(Vec<(usize, IntrabcGridCell)>);
-
-pub(super) fn intrabc_checkpoint(
-    state: &TileIntrabcPreludeState,
-    rows: core::ops::Range<usize>,
-    cols: core::ops::Range<usize>,
-) -> IntrabcCheckpoint {
-    let mut cells = Vec::new();
-    for row in rows {
-        for col in cols.clone() {
-            if let Some(index) = state.cell_index(row, col)
-                && let Some(&cell) = state.cells().get(index)
-            {
-                cells.push((index, cell));
-            }
-        }
-    }
-    IntrabcCheckpoint(cells)
-}
-
-pub(super) fn intrabc_rollback(
-    state: &mut TileIntrabcPreludeState,
-    checkpoint: &IntrabcCheckpoint,
-) {
-    let cells = state.cells_mut();
-    for &(index, cell) in &checkpoint.0 {
-        if let Some(value) = cells.get_mut(index) {
-            *value = cell;
-        }
-    }
-}
 
 /// The § 8.3.2 contexts of one IntraBC leaf: `use_intrabc`, `skip_txfm` and
 /// `morph_pred`.
@@ -87,16 +53,12 @@ impl EncoderInterTile {
         let tile_start = (rows.start, cols.start);
         let mut grid = NeighbourMvGrid::default();
         grid.reset_for_tile(
-            rows.clone(),
-            cols.clone(),
+            rows,
+            cols,
             SbRowWindow::WHOLE_TILE_SB_H4,
             NeighbourGridMode::Motion,
         )
         .map_err(|_| "neighbour grid size")?;
-        let mut intrabc = TileIntrabcPreludeState::default();
-        intrabc
-            .reset_for_tile((mi_rows, mi_cols), rows, cols, sequence, true, true)
-            .map_err(|_| "intra block copy state")?;
         Ok(Self {
             ref_facts: compound_path::FrameRefFacts::new(core, &reference, &[], 0),
             grid,
@@ -131,7 +93,7 @@ impl EncoderInterTile {
             tip_trial_records: Vec::new(),
             tip_scratch: tip::TipReconstructScratch::default(),
             refined: mc::RefinedUnits::default(),
-            intrabc: Some(intrabc),
+            is_intra_frame: true,
         })
     }
 
@@ -163,27 +125,13 @@ impl EncoderInterTile {
     }
 
     /// The base column of the coded block that covers the 4x4 cell at `row`,
-    /// `col`; `None` for an uncoded cell. An inter frame reads it from the
-    /// neighbour grid, as the decoder does.
+    /// `col`; `None` for an uncoded cell.
     pub(crate) fn intrabc_coded_base_col(&self, row: usize, col: usize) -> Option<usize> {
-        match &self.intrabc {
-            Some(state) => state.block_base_col_at(row, col),
-            None => self.grid_coded_base_col(row, col),
-        }
-    }
-
-    /// [`Self::intrabc_coded_base_col`] of an inter frame, out of line: the
-    /// local-area scans of the intra-frame path inline the other arm.
-    #[inline(never)]
-    fn grid_coded_base_col(&self, row: usize, col: usize) -> Option<usize> {
         self.grid
             .base_c_at(i32::try_from(row).ok()?, i32::try_from(col).ok()?)
             .map(|col| col as usize)
     }
 
-    /// The § 7.12.2.6 spatial IntraBC probes of `block` in an inter frame,
-    /// from the neighbour grid as the decoder's resolve pass takes them.
-    #[inline(never)]
     fn grid_intrabc_probes(&self, block: &MvBlockContext) -> SpatialIntrabcProbes {
         let geometry = SpatialScanGeometry {
             mi_row: block.mi_row,
@@ -194,28 +142,15 @@ impl EncoderInterTile {
             mi_cols: block.mi_cols,
             sb_size4: block.sb_h4,
         };
-        let base_col = |row, col| self.grid_coded_base_col(row, col);
+        let base_col = |row, col| self.intrabc_coded_base_col(row, col);
         capture_spatial_intrabc_probes(geometry, |row, col| base_col(row, col).is_some(), base_col)
-    }
-
-    /// The `use_intrabc` and `skip_txfm` contexts of `frontier` in an inter
-    /// frame, from the neighbour context as the decoder reads them.
-    #[inline(never)]
-    fn grid_intrabc_contexts(&self, frontier: &DecodeBlockFrontier) -> IntrabcContexts {
-        let block = self.block(frontier, (SINGLE_REF_FRAME0, None));
-        let neighbour = block_neighbour_ctx(&self.grid, &block);
-        IntrabcContexts {
-            use_intrabc: neighbour.intrabc_ctx(),
-            skip: neighbour.skip_ctx(),
-            morph_pred: 0,
-        }
     }
 
     /// `(allow_global_intrabc, allow_local_intrabc)` of the frame with the
     /// values that § 5.18.3.4 implies: an inter frame has the local area
     /// only, an intra frame without the global area has the local area.
     pub(crate) fn intrabc_areas(&self) -> (bool, bool) {
-        if self.intrabc.is_none() {
+        if !self.is_intra_frame {
             return (false, true);
         }
         let params = self.core.intrabc;
@@ -237,26 +172,13 @@ impl EncoderInterTile {
 
     /// Whether the tile is the IntraBC state of an intra frame.
     pub(crate) const fn is_intra_frame(&self) -> bool {
-        self.intrabc.is_some()
+        self.is_intra_frame
     }
 
     /// The superblock height the reference MV bank resets with: an intra
     /// frame caps it at 32 4x4 units.
     pub(super) fn bank_sb_h4(&self) -> usize {
-        resolve::effective_intrabc_sb_h4(self.sb_h4, self.intrabc.is_some())
-    }
-
-    /// Records the IntraBC facts of the leaf at `frontier`.
-    pub(super) fn record_intrabc_prelude(
-        &mut self,
-        frontier: &DecodeBlockFrontier,
-        prelude: IntrabcBlockPrelude,
-    ) -> Result<()> {
-        let (n4w, n4h) = block_size4(frontier);
-        match &mut self.intrabc {
-            Some(state) => state.record_block(frontier.r, frontier.c, n4w, n4h, prelude),
-            None => Ok(()),
-        }
+        resolve::effective_intrabc_sb_h4(self.sb_h4, self.is_intra_frame)
     }
 
     /// The IntraBC contexts of `frontier`, or `None` when it codes no
@@ -264,20 +186,18 @@ impl EncoderInterTile {
     pub(crate) fn intrabc_contexts(
         &self,
         frontier: &DecodeBlockFrontier,
-    ) -> Result<Option<IntrabcContexts>> {
+    ) -> Option<IntrabcContexts> {
         let (n4w, n4h) = block_size4(frontier);
         if !intrabc_use_coded(&self.core, frontier, n4w, n4h) {
-            return Ok(None);
+            return None;
         }
-        let Some(state) = &self.intrabc else {
-            return Ok(Some(self.grid_intrabc_contexts(frontier)));
-        };
-        let (r, c) = (frontier.r, frontier.c);
-        Ok(Some(IntrabcContexts {
-            use_intrabc: state.intrabc_ctx(r, c, n4w, n4h)?,
-            skip: state.skip_ctx(r, c, n4w, n4h)?,
-            morph_pred: state.morph_pred_ctx(r, c, n4w, n4h)?,
-        }))
+        let block = self.block(frontier, (SINGLE_REF_FRAME0, None));
+        let neighbour = block_neighbour_ctx(&self.grid, &block);
+        Some(IntrabcContexts {
+            use_intrabc: neighbour.intrabc_ctx(),
+            skip: neighbour.skip_ctx(),
+            morph_pred: neighbour.morph_pred_ctx(),
+        })
     }
 
     /// `max_bvp_drl_bits_minus_1` of the frame.
@@ -295,12 +215,8 @@ impl EncoderInterTile {
         let max = self.max_bvp_drl_bits_minus_1()?;
         let block = self.block(frontier, (INTRABC_REF_FRAME, None));
         self.reset_banks(&block);
-        let geometry = IntrabcBlockGeometry::from_frontier(frontier, n4w, n4h);
+        let probes = self.grid_intrabc_probes(&block);
         let grid = &self.grid;
-        let probes = match &self.intrabc {
-            Some(state) => state.capture_spatial_intrabc_probes(geometry),
-            None => self.grid_intrabc_probes(&block),
-        };
         let spatial = probes.resolve(|row, col| grid.intrabc_mv_at(row, col));
         let bank = self.ref_mv_bank.as_ref().map(RefMvBank::intrabc_candidates);
         let stack = IntrabcStackGeometry {
@@ -372,14 +288,13 @@ impl EncoderInterTile {
     }
 
     /// Publishes a coded IntraBC leaf with block vector `mv`, `morph_pred =
-    /// morph` and `skip_txfm = skip`: its flags, its IntraBC facts, then its
-    /// motion.
+    /// morph` and `skip_txfm = skip`: its flags, then its motion.
     pub(crate) fn publish_intrabc(
         &mut self,
         frontier: &DecodeBlockFrontier,
         mv: MotionVector,
         (morph, skip): (bool, bool),
-    ) -> Result<()> {
+    ) {
         let block = self.block(frontier, (INTRABC_REF_FRAME, None));
         self.grid.record_flags(
             block.mi_row,
@@ -390,17 +305,12 @@ impl EncoderInterTile {
                 is_inter: true,
                 ref_frame0: INTRABC_REF_FRAME,
                 skip,
+                morph_pred: morph,
                 interp_filter: interp_filter_no_neighbour_ctx(false) as u8,
                 precision: BlockPrecisionRecord::explicit(self.precision),
                 ..NON_INTER_FLAG_SYNTAX
             },
         );
-        let prelude = IntrabcBlockPrelude::from_use_skip(IntrabcUseSkip {
-            use_intrabc: true,
-            skip_flag: skip,
-        })
-        .with_morph_pred(morph);
-        self.record_intrabc_prelude(frontier, prelude)?;
         self.reset_banks(&block);
         self.grid.record_motion(
             block.mi_row,
@@ -430,19 +340,17 @@ impl EncoderInterTile {
                 sb_h4,
             );
         }
-        Ok(())
     }
 
-    /// The IntraBC facts and the block vector of each 4x4 unit, for the
-    /// debug rollback check.
+    /// The block vector of each 4x4 unit, for the debug rollback check.
     #[cfg(debug_assertions)]
-    pub(crate) fn intrabc_debug_state(
-        &self,
-    ) -> Option<(TileIntrabcPreludeState, Vec<Option<MotionVector>>)> {
-        let state = self.intrabc.as_ref()?;
-        let units = (0..self.mi_rows).flat_map(|r| (0..self.mi_cols).map(move |c| (r, c)));
-        let mvs = units.map(|(r, c)| self.grid.intrabc_mv_at(r, c)).collect();
-        Some((state.clone(), mvs))
+    pub(crate) fn intrabc_debug_state(&self) -> Option<Vec<Option<MotionVector>>> {
+        self.is_intra_frame.then(|| {
+            (0..self.mi_rows)
+                .flat_map(|r| (0..self.mi_cols).map(move |c| (r, c)))
+                .map(|(r, c)| self.grid.intrabc_mv_at(r, c))
+                .collect()
+        })
     }
 }
 

@@ -253,8 +253,8 @@ fn tip_globalmv_resolves_to_zero_mv_without_global_warp() {
             unreachable!("syntax holds single motion");
         };
         let single_mv = single_mode_mv(single, &stack, (syntax.precision, false), &block, &state);
-        let leaf = grid.planes().leaves[0];
-        let global_mv = [0, 1].map(|list| leaf.global_mv_lists & (1 << list) != 0);
+        let leaf = grid.planes().leaves[1];
+        let global_mv = [0, 1].map(|list| leaf.global_mv_lists() & (1 << list) != 0);
         (resolved, single_mv, global_mv)
     };
 

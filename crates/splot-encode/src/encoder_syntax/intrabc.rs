@@ -70,9 +70,10 @@ impl IntraTileSyntax {
     #[must_use]
     pub fn intrabc_allowed(&self, leaf: &LeafBlock) -> bool {
         self.intra_allowed(leaf)
-            && self.inter.as_ref().is_some_and(|inter| {
-                matches!(inter.tile.intrabc_contexts(&leaf.frontier), Ok(Some(_)))
-            })
+            && self
+                .inter
+                .as_ref()
+                .is_some_and(|inter| inter.tile.intrabc_contexts(&leaf.frontier).is_some())
     }
 
     /// Whether the frame codes `allow_intrabc` with the local area, whose
@@ -200,13 +201,10 @@ impl IntraTileSyntax {
         skip: Option<bool>,
         symbols: &mut impl SymbolSink,
     ) -> Result<()> {
-        let contexts = match &self.inter {
-            Some(inter) => inter
-                .tile
-                .intrabc_contexts(&leaf.frontier)
-                .map_err(rule("IntraBC contexts"))?,
-            None => None,
-        };
+        let contexts = self
+            .inter
+            .as_ref()
+            .and_then(|inter| inter.tile.intrabc_contexts(&leaf.frontier));
         let Some(contexts) = contexts else {
             return match skip {
                 Some(_) => Err(NO_INTRABC),
@@ -250,10 +248,7 @@ impl IntraTileSyntax {
         let refs = self.intrabc_ref_bvs(leaf)?;
         let reference = *refs.get(modes.drl).ok_or(NO_INTRABC)?;
         let tile = &self.inter_ref()?.tile;
-        let contexts = tile
-            .intrabc_contexts(&leaf.frontier)
-            .map_err(rule("IntraBC contexts"))?
-            .ok_or(NO_INTRABC)?;
+        let contexts = tile.intrabc_contexts(&leaf.frontier).ok_or(NO_INTRABC)?;
         let force_integer_mv = tile.force_integer_mv();
         let morph_coded = self.intrabc_morph_coded();
         if modes.morph && !morph_coded {
@@ -330,8 +325,7 @@ impl IntraTileSyntax {
                 .map_err(rule("coefficient contexts"))?;
         }
         let tile = &mut self.inter_state()?.tile;
-        tile.publish_intrabc(&leaf.frontier, mv, (morph, skip))
-            .map_err(rule("IntraBC publication"))?;
+        tile.publish_intrabc(&leaf.frontier, mv, (morph, skip));
         self.publish_leaf_modes(leaf, GeneralIntraLeafMode::no_luma_mode().mark_intrabc())?;
         self.end_leaf_segment();
         Ok(())

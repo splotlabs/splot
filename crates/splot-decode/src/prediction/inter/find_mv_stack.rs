@@ -559,6 +559,15 @@ impl BlockNeighbourContext {
             .count()
     }
 
+    /// The § 8.3.2 `morph_pred` context.
+    pub fn morph_pred_ctx(&self) -> usize {
+        self.npos_cells
+            .iter()
+            .take(self.npos_count)
+            .filter(|cell| cell.morph_pred())
+            .count()
+    }
+
     pub(crate) fn most_probable_precision_ctx(&self) -> usize {
         self.npos_cells
             .iter()
@@ -1098,12 +1107,14 @@ impl RefMvBank {
         );
     }
 
-    fn fill(
+    fn fill_entries<E>(
         &self,
         block: &MvBlockContext,
-        entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
-        max_ref_mv_count: usize,
-        prune_count: &mut usize,
+        entries: &mut FixedStack<E, MAX_REF_MV_STACK_SIZE>,
+        (max_ref_mv_count, prune_count): (usize, &mut usize),
+        mut matches: impl FnMut(&E, RefMvBankEntry) -> bool,
+        mut in_frame: impl FnMut(RefMvBankEntry) -> bool,
+        mut build: impl FnMut(RefMvBankEntry) -> E,
     ) {
         let list = Self::list_index(block.ref_frame0, block.ref_frame1);
         let key = Self::bank_key(block.ref_frame0, block.ref_frame1);
@@ -1113,8 +1124,7 @@ impl RefMvBank {
             if entries.len() >= max_ref_mv_count {
                 return;
             }
-            let idx = (start + i) % REF_MV_BANK_SIZE;
-            let candidate = self.entries[list][idx];
+            let candidate = self.entries[list][(start + i) % REF_MV_BANK_SIZE];
             if candidate.key != key {
                 continue;
             }
@@ -1122,34 +1132,40 @@ impl RefMvBank {
             if *prune_count < MAX_PR_NUM {
                 for entry in entries.iter() {
                     *prune_count += 1;
-                    if entry.mv == candidate.mv0 {
+                    if matches(entry, candidate) {
                         duplicate = true;
                         break;
                     }
                 }
             }
-            if duplicate {
+            if duplicate || !in_frame(candidate) {
                 continue;
             }
-            let bw = block.bw4 as i32 * MI_SIZE;
-            let bh = block.bh4 as i32 * MI_SIZE;
-            let ref_y = block.mi_row as i32 * MI_SIZE + candidate.mv0.row / 8;
-            let ref_x = block.mi_col as i32 * MI_SIZE + candidate.mv0.col / 8;
-            if ref_x <= -bw
-                || ref_y <= -bh
-                || ref_x >= block.mi_cols as i32 * MI_SIZE
-                || ref_y >= block.mi_rows as i32 * MI_SIZE
-            {
-                continue;
-            }
-            if !entries.try_push(MvStackEntry {
-                mv: candidate.mv0,
-                weight: 0,
-                offsets: (0, 0),
-            }) {
+            if !entries.try_push(build(candidate)) {
                 return;
             }
         }
+    }
+
+    fn fill(
+        &self,
+        block: &MvBlockContext,
+        entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
+        max_ref_mv_count: usize,
+        prune_count: &mut usize,
+    ) {
+        self.fill_entries(
+            block,
+            entries,
+            (max_ref_mv_count, prune_count),
+            |entry, cand| entry.mv == cand.mv0,
+            |cand| mv_in_frame_bounds(block, cand.mv0),
+            |cand| MvStackEntry {
+                mv: cand.mv0,
+                weight: 0,
+                offsets: (0, 0),
+            },
+        );
     }
 
     #[inline]
@@ -1178,55 +1194,32 @@ impl RefMvBank {
         max_ref_mv_count: usize,
         prune_count: &mut usize,
     ) {
-        let list = Self::list_index(block.ref_frame0, block.ref_frame1);
-        let key = Self::bank_key(block.ref_frame0, block.ref_frame1);
-        let count = self.sizes[list];
-        let start = self.starts[list];
-        for i in (0..count).rev() {
-            if entries.len() >= max_ref_mv_count {
-                return;
-            }
-            let candidate = self.entries[list][(start + i) % REF_MV_BANK_SIZE];
-            if candidate.key != key {
-                continue;
-            }
-            let mvs = [candidate.mv0, candidate.mv1];
-            let mut duplicate = false;
-            if *prune_count < MAX_PR_NUM {
-                for entry in entries.iter() {
-                    *prune_count += 1;
-                    if entry.candidate.mvs == mvs {
-                        duplicate = true;
-                        break;
-                    }
-                }
-            }
-            if duplicate {
-                continue;
-            }
-            let bw = block.bw4 as i32 * MI_SIZE;
-            let bh = block.bh4 as i32 * MI_SIZE;
-            if mvs.into_iter().any(|mv| {
-                let ref_y = block.mi_row as i32 * MI_SIZE + mv.row / 8;
-                let ref_x = block.mi_col as i32 * MI_SIZE + mv.col / 8;
-                ref_x <= -bw
-                    || ref_y <= -bh
-                    || ref_x >= block.mi_cols as i32 * MI_SIZE
-                    || ref_y >= block.mi_rows as i32 * MI_SIZE
-            }) {
-                continue;
-            }
-            if !entries.try_push(CompoundMvStackEntry {
+        self.fill_entries(
+            block,
+            entries,
+            (max_ref_mv_count, prune_count),
+            |entry, cand| entry.candidate.mvs == [cand.mv0, cand.mv1],
+            |cand| mv_in_frame_bounds(block, cand.mv0) && mv_in_frame_bounds(block, cand.mv1),
+            |cand| CompoundMvStackEntry {
                 candidate: CompoundMvCandidate {
-                    mvs,
-                    cwp_weight: candidate.cwp_weight,
+                    mvs: [cand.mv0, cand.mv1],
+                    cwp_weight: cand.cwp_weight,
                 },
                 weight: 0,
-            }) {
-                return;
-            }
-        }
+            },
+        );
     }
+}
+
+fn mv_in_frame_bounds(block: &MvBlockContext, mv: MotionVector) -> bool {
+    let bw = block.bw4 as i32 * MI_SIZE;
+    let bh = block.bh4 as i32 * MI_SIZE;
+    let ref_y = block.mi_row as i32 * MI_SIZE + mv.row / 8;
+    let ref_x = block.mi_col as i32 * MI_SIZE + mv.col / 8;
+    ref_x > -bw
+        && ref_y > -bh
+        && ref_x < block.mi_cols as i32 * MI_SIZE
+        && ref_y < block.mi_rows as i32 * MI_SIZE
 }
 
 impl Default for RefMvBank {
@@ -1437,22 +1430,13 @@ pub(crate) fn find_mv_stack_upto(
             warp.as_mut(),
         );
     }
-    let use_sort = match drl_reorder {
-        DrlReorder::Always => true,
-        DrlReorder::Constraint => !use_temporal_first && num_nearest >= 4,
-        DrlReorder::Disabled => false,
-    };
-    if use_sort && num_nearest > 1 {
-        let max_idx = entries
-            .iter()
-            .take(num_nearest)
-            .enumerate()
-            .max_by_key(|(idx, entry)| (entry.weight, core::cmp::Reverse(*idx)))
-            .map_or(0, |(idx, _)| idx);
-        if max_idx != 0 {
-            entries.swap_to_front(max_idx);
-        }
-    }
+    reorder_drl_front(
+        &mut entries,
+        num_nearest,
+        drl_reorder,
+        use_temporal_first,
+        |entry| entry.weight,
+    );
     if entries.len() <= need {
         let max_ref_mv_count = bank
             .map_or(MAX_REF_MV_STACK_SIZE, |(_, count)| count)
@@ -1529,23 +1513,13 @@ pub(crate) fn find_compound_mv_stack_upto(
     if num_nearest <= need {
         scan_compound_mv_stack_col(grid, block, -3, temporal, &mut state);
     }
-    let use_sort = match drl_reorder {
-        DrlReorder::Always => true,
-        DrlReorder::Constraint => num_nearest >= 4,
-        DrlReorder::Disabled => false,
-    };
-    if use_sort && num_nearest > 1 {
-        let max_idx = state
-            .entries
-            .iter()
-            .take(num_nearest)
-            .enumerate()
-            .max_by_key(|(idx, entry)| (entry.weight, core::cmp::Reverse(*idx)))
-            .map_or(0, |(idx, _)| idx);
-        if max_idx != 0 {
-            state.entries.swap_to_front(max_idx);
-        }
-    }
+    reorder_drl_front(
+        &mut state.entries,
+        num_nearest,
+        drl_reorder,
+        false,
+        |entry| entry.weight,
+    );
     if state.entries.len() <= need {
         let max_ref_mv_count = bank
             .map_or(MAX_REF_MV_STACK_SIZE, |(_, count)| count)
@@ -1592,6 +1566,31 @@ struct CompoundMvStackEntry {
     weight: u32,
 }
 
+fn reorder_drl_front<E>(
+    entries: &mut FixedStack<E, MAX_REF_MV_STACK_SIZE>,
+    num_nearest: usize,
+    drl_reorder: DrlReorder,
+    use_temporal_first: bool,
+    weight_of: impl Fn(&E) -> u32,
+) {
+    let use_sort = match drl_reorder {
+        DrlReorder::Always => true,
+        DrlReorder::Constraint => !use_temporal_first && num_nearest >= 4,
+        DrlReorder::Disabled => false,
+    };
+    if use_sort && num_nearest > 1 {
+        let max_idx = entries
+            .iter()
+            .take(num_nearest)
+            .enumerate()
+            .max_by_key(|(idx, entry)| (weight_of(entry), core::cmp::Reverse(*idx)))
+            .map_or(0, |(idx, _)| idx);
+        if max_idx != 0 {
+            entries.swap_to_front(max_idx);
+        }
+    }
+}
+
 fn scan_compound_mv_stack_col(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
@@ -1599,30 +1598,9 @@ fn scan_compound_mv_stack_col(
     temporal: Option<&TemporalMvView<'_>>,
     state: &mut CompoundScanState,
 ) {
-    let delta_col = delta_col + i32::from(block.bw4 == 1 && block.mi_col & 1 == 1);
-    let bh4 = block.bh4 as i32;
-    for delta_row in [Some(bh4 - 1), (bh4 > 1).then_some(0)]
-        .into_iter()
-        .flatten()
-    {
-        let mv_row = block.mi_row as i32 + delta_row;
-        let mv_col = block.mi_col as i32 + delta_col;
-        let Some(cell_base_c) = grid.base_c_at(mv_row, mv_col) else {
-            continue;
-        };
-        let Some(left_base_c) = grid.base_c_at(mv_row, block.mi_col as i32 - 1) else {
-            continue;
-        };
-        if cell_base_c != left_base_c {
-            scan_compound_mv_stack_probe(
-                grid,
-                block,
-                RelativeProbe::new(delta_row, delta_col),
-                temporal,
-                state,
-            );
-        }
-    }
+    visit_mv_stack_column(grid, block, delta_col, |probe, _leaf| {
+        scan_compound_mv_stack_probe(grid, block, probe, temporal, state);
+    });
 }
 
 fn scan_compound_mv_stack_probe(
