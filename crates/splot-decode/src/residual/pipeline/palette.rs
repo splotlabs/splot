@@ -19,326 +19,167 @@ use crate::tile::block_context::{BlockRect, FrameTileCtx};
 const PALETTE_COLOR_CONTEXTS: usize = 5;
 const PALETTE_ROW_COPY_PREVIOUS: u8 = 2;
 const PALETTE_ROW_COPY_LAST: u8 = 1;
-const PALETTE_DIRECTION_REASON: &str = "palette_direction";
-const PALETTE_UNIFORM_REASON: &str = "palette_color_idx_uniform";
+type ColorOrder = [u8; PALETTE_MAX_SIZE];
 
-fn palette_offset(start: usize) -> Result<NonZeroU32, GeneralIntraResidualError> {
-    u32::try_from(start)
-        .ok()
-        .and_then(|start| NonZeroU32::MIN.checked_add(start))
-        .ok_or(GeneralIntraResidualError::InvalidReconstructionState {
-            context: "palette color map offset",
-        })
+macro_rules! pal_fns {
+    () => {};
+    ($(#[$m:meta])* $vis:vis const fn $n:ident($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => { $(#[$m])* $vis const fn $n($($a)*) -> $t { $b } pal_fns! { $($r)* } };
+    ($(#[$m:meta])* $vis:vis fn $n:ident $(<$($lt:lifetime),+>)? ($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => { $(#[$m])* $vis fn $n $(<$($lt),+>)? ($($a)*) -> $t { $b } pal_fns! { $($r)* } };
+    ($(#[$m:meta])* $vis:vis fn $n:ident($($a:tt)*) => $b:block; $($r:tt)*) => { $(#[$m])* $vis fn $n($($a)*) $b pal_fns! { $($r)* } };
 }
 
 impl ResidualPlanePlan {
-    pub(super) fn palette_color_map<'a>(
-        &self,
-        maps: &'a [u8],
-        offset: Option<NonZeroU32>,
-    ) -> Result<Option<&'a [u8]>, GeneralIntraResidualError> {
-        let Some(offset) = offset else {
-            return Ok(None);
+    pal_fns! {
+        pub(super) fn palette_color_map<'a>(&self, maps: &'a [u8], offset: Option<NonZeroU32>) -> Result<Option<&'a [u8]>, GeneralIntraResidualError> => {
+            let Some(offset) = offset else { return Ok(None); };
+            let (start, samples) = (offset.get() as usize - 1, 1 << (self.tx.width_log2() + self.tx.height_log2()));
+            maps.get(start..start.saturating_add(samples)).map(Some).ok_or(bad_state("palette color map extent"))
         };
-        let start = offset.get() as usize - 1;
-        let samples = 1 << (self.tx.width_log2() + self.tx.height_log2());
-        maps.get(start..start.saturating_add(samples))
-            .map(Some)
-            .ok_or(GeneralIntraResidualError::InvalidReconstructionState {
-                context: "palette color map extent",
-            })
-    }
-
-    pub(super) fn palette_color_map_for_unit(
-        &self,
-        maps: &mut Vec<u8>,
-        parent: Option<NonZeroU32>,
-        block: &PositionedLumaCoeffBlock,
-    ) -> Result<Option<NonZeroU32>, GeneralIntraResidualError> {
-        let Some(parent) = parent else {
-            return Ok(None);
+        pub(super) fn palette_color_map_for_unit(&self, maps: &mut Vec<u8>, parent: Option<NonZeroU32>, block: &PositionedLumaCoeffBlock) -> Result<Option<NonZeroU32>, GeneralIntraResidualError> => {
+            let Some(parent) = parent else { return Ok(None); };
+            let (start, pw, ph) = (parent.get() as usize - 1, 1usize << self.tx.width_log2(), 1usize << self.tx.height_log2());
+            self.palette_color_map(maps, Some(parent))?;
+            let (lw, lh) = tx_size_log2(usize::from(block.tx_size))?;
+            let (uw, uh) = (1usize << lw, 1usize << lh);
+            let lx = (block.x as usize).checked_sub(self.x as usize).ok_or(bad_state("palette transform X origin"))?;
+            let ly = (block.y as usize).checked_sub(self.y as usize).ok_or(bad_state("palette transform Y origin"))?;
+            if lx + uw > pw || ly + uh > ph { return Err(bad_state("palette transform extent")); }
+            let first = start + ly * pw + lx;
+            if pw == uw { return palette_offset(first).map(Some); }
+            let offset = palette_offset(maps.len())?;
+            for row in 0..uh { let from = first + row * pw; maps.extend_from_within(from..from + uw); }
+            Ok(Some(offset))
         };
-        let start = parent.get() as usize - 1;
-        let parent_width = 1usize << self.tx.width_log2();
-        let parent_height = 1usize << self.tx.height_log2();
-        self.palette_color_map(maps, Some(parent))?;
-        let (log2_width, log2_height) = tx_size_log2(usize::from(block.tx_size))?;
-        let unit_width = 1usize << log2_width;
-        let unit_height = 1usize << log2_height;
-        let local_x = (block.x as usize).checked_sub(self.x as usize).ok_or(
-            GeneralIntraResidualError::InvalidReconstructionState {
-                context: "palette transform X origin",
-            },
-        )?;
-        let local_y = (block.y as usize).checked_sub(self.y as usize).ok_or(
-            GeneralIntraResidualError::InvalidReconstructionState {
-                context: "palette transform Y origin",
-            },
-        )?;
-        if local_x + unit_width > parent_width || local_y + unit_height > parent_height {
-            return Err(GeneralIntraResidualError::InvalidReconstructionState {
-                context: "palette transform extent",
-            });
-        }
-        let first = start + local_y * parent_width + local_x;
-        if parent_width == unit_width {
-            return palette_offset(first).map(Some);
-        }
-        let offset = palette_offset(maps.len())?;
-        for row in 0..unit_height {
-            let from = first + row * parent_width;
-            maps.extend_from_within(from..from + unit_width);
-        }
-        Ok(Some(offset))
     }
 }
 
 impl ResidualPlaneArena {
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn read_palette_color_map(
-        &mut self,
-        block: BlockRect,
-        palette: LumaPalette,
-        work_unit: &mut DecodeTileWorkUnit,
-        symbols: &mut SymbolDecoder<'_>,
-    ) -> core::result::Result<NonZeroU32, GeneralIntraResidualError> {
-        let plane_width = block.width4() * 4;
-        let plane_height = block.height4() * 4;
-        let start = self.palette_maps.len();
-        let offset = palette_offset(start)?;
-        let end = start + plane_width * plane_height;
-        self.palette_maps.resize(end, 0);
-        read_palette_colors(
-            self.frame,
-            block.col4() * 4,
-            block.row4() * 4,
-            plane_width,
-            plane_height,
-            palette,
-            work_unit,
-            symbols,
-            &mut self.palette_maps[start..end],
-        )?;
-        Ok(offset)
+    pal_fns! {
+        #[cold] #[inline(never)]
+        pub(crate) fn read_palette_color_map(&mut self, block: BlockRect, palette: LumaPalette, work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>) -> core::result::Result<NonZeroU32, GeneralIntraResidualError> => {
+            let (pw, ph) = (block.width4() * 4, block.height4() * 4);
+            let (start, offset) = (self.palette_maps.len(), palette_offset(self.palette_maps.len())?);
+            let end = start + pw * ph;
+            self.palette_maps.resize(end, 0);
+            read_palette_colors(self.frame, (block.col4() * 4, block.row4() * 4), (pw, ph), palette, work_unit, symbols, &mut self.palette_maps[start..end])?;
+            Ok(offset)
+        };
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn read_palette_colors(
-    frame: FrameTileCtx,
-    origin_x: usize,
-    origin_y: usize,
-    plane_width: usize,
-    plane_height: usize,
-    palette: LumaPalette,
-    work_unit: &mut DecodeTileWorkUnit,
-    symbols: &mut SymbolDecoder<'_>,
-    color_map: &mut [u8],
-) -> Result<(), GeneralIntraResidualError> {
-    let frame_width = frame.frame_mi_cols().saturating_mul(4);
-    let frame_height = frame.frame_mi_rows().saturating_mul(4);
-    let cols = plane_width.min(frame_width.saturating_sub(origin_x));
-    let rows = plane_height.min(frame_height.saturating_sub(origin_y));
-    let direction = if plane_width < 64 && plane_height < 64 {
-        read_palette_literal(symbols, 1, PALETTE_DIRECTION_REASON)? != 0
-    } else {
-        false
+pal_fns! {
+    const fn bad_state(context: &'static str) -> GeneralIntraResidualError => GeneralIntraResidualError::InvalidReconstructionState { context };
+    fn palette_offset(start: usize) -> Result<NonZeroU32, GeneralIntraResidualError> => u32::try_from(start).ok().and_then(|s| NonZeroU32::MIN.checked_add(s)).ok_or(bad_state("palette color map offset"));
+    fn read_palette_colors(frame: FrameTileCtx, (ox, oy): (usize, usize), (pw, ph): (usize, usize), palette: LumaPalette, work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, color_map: &mut [u8]) -> Result<(), GeneralIntraResidualError> => {
+        let cols = pw.min(frame.frame_mi_cols().saturating_mul(4).saturating_sub(ox));
+        let rows = ph.min(frame.frame_mi_rows().saturating_mul(4).saturating_sub(oy));
+        let dir = pw < 64 && ph < 64 && read_palette_literal(symbols, 1, "palette_direction")? != 0;
+        let (ax1_lim, ax2_lim) = if dir { (rows, cols) } else { (cols, rows) };
+        let mut prev_flag = 0usize;
+        let sym_err = |source| GeneralIntraResidualError::PaletteSymbolRead { source };
+        let idx_err = |color_index| GeneralIntraResidualError::PaletteColorIndex { color_index, palette_size: palette.size() };
+        for ax2 in 0..ax2_lim {
+            let ctx = if ax2 == 0 { 3 } else { prev_flag };
+            let flag = work_unit.cdf_mut().tile_cdfs_mut().read_block_symbol_trace(TileCdfSelector::IdentityRowY { ctx }, symbols).map(splot_core::symbol::Symbol::get).map_err(sym_err)?;
+            if flag == PALETTE_ROW_COPY_PREVIOUS && ax2 == 0 { return Err(GeneralIntraResidualError::PaletteInvalidIdentityRow); }
+            let line = ax2 * pw;
+            if flag == PALETTE_ROW_COPY_PREVIOUS {
+                if dir { for at in (ax2..).step_by(pw).take(rows) { color_map[at] = color_map[at - 1]; } }
+                else { color_map.copy_within(line - pw..line - pw + cols, line); }
+            } else {
+                let coded = if flag == PALETTE_ROW_COPY_LAST { ax1_lim.min(1) } else { ax1_lim };
+                for ax1 in 0..coded {
+                    let (row, col) = if dir { (ax1, ax2) } else { (ax2, ax1) };
+                    color_map[row * pw + col] = if ax2 == 0 && ax1 == 0 {
+                        read_palette_uniform(symbols, palette.size())? as u8
+                    } else {
+                        let (cctx, order) = palette_color_index_context(color_map, pw, row, col).map_err(|c| idx_err(usize::from(c)))?;
+                        let cidx = work_unit.cdf_mut().tile_cdfs_mut().read_palette_y_color(palette.size(), cctx, symbols).map_err(sym_err)? as usize;
+                        *order.get(cidx).ok_or_else(|| idx_err(cidx))?
+                    };
+                }
+                if coded < ax1_lim {
+                    if dir { let first = color_map[ax2]; for at in (ax2..).step_by(pw).take(rows).skip(1) { color_map[at] = first; } }
+                    else { let first = color_map[line]; color_map[line + 1..line + cols].fill(first); }
+                }
+            }
+            prev_flag = usize::from(flag);
+        }
+        extend_palette_map(color_map, pw, cols, rows);
+        Ok(())
     };
-    let axis1_limit = if direction { rows } else { cols };
-    let axis2_limit = if direction { cols } else { rows };
-    let mut prev_identity_row_flag = 0usize;
-
-    for ax2 in 0..axis2_limit {
-        let ctx = if ax2 == 0 { 3 } else { prev_identity_row_flag };
-        let identity_row_flag = work_unit
-            .cdf_mut()
-            .tile_cdfs_mut()
-            .read_block_symbol_trace(TileCdfSelector::IdentityRowY { ctx }, symbols)
-            .map(splot_core::symbol::Symbol::get)
-            .map_err(|source| GeneralIntraResidualError::PaletteSymbolRead { source })?;
-        if identity_row_flag == PALETTE_ROW_COPY_PREVIOUS && ax2 == 0 {
-            return Err(GeneralIntraResidualError::PaletteInvalidIdentityRow);
-        }
-        let line = ax2 * plane_width;
-        if identity_row_flag == PALETTE_ROW_COPY_PREVIOUS {
-            if direction {
-                for at in (ax2..).step_by(plane_width).take(rows) {
-                    color_map[at] = color_map[at - 1];
-                }
-            } else {
-                color_map.copy_within(line - plane_width..line - plane_width + cols, line);
-            }
-        } else {
-            let one_color = identity_row_flag == PALETTE_ROW_COPY_LAST;
-            let coded = if one_color {
-                axis1_limit.min(1)
-            } else {
-                axis1_limit
-            };
-            for ax1 in 0..coded {
-                let (y, x) = if direction { (ax1, ax2) } else { (ax2, ax1) };
-                color_map[y * plane_width + x] = if ax2 == 0 && ax1 == 0 {
-                    read_palette_uniform(symbols, palette.size())? as u8
-                } else {
-                    let (color_ctx, color_order) =
-                        palette_color_index_context(color_map, plane_width, y, x).map_err(
-                            |color| GeneralIntraResidualError::PaletteColorIndex {
-                                color_index: usize::from(color),
-                                palette_size: palette.size(),
-                            },
-                        )?;
-                    let color_idx = work_unit
-                        .cdf_mut()
-                        .tile_cdfs_mut()
-                        .read_palette_y_color(palette.size(), color_ctx, symbols)
-                        .map_err(|source| GeneralIntraResidualError::PaletteSymbolRead { source })?
-                        as usize;
-                    *color_order.get(color_idx).ok_or_else(|| {
-                        GeneralIntraResidualError::PaletteColorIndex {
-                            color_index: color_idx,
-                            palette_size: palette.size(),
-                        }
-                    })?
-                };
-            }
-            if coded < axis1_limit {
-                if direction {
-                    let first = color_map[ax2];
-                    for at in (ax2..).step_by(plane_width).take(rows).skip(1) {
-                        color_map[at] = first;
-                    }
-                } else {
-                    let first = color_map[line];
-                    color_map[line + 1..line + cols].fill(first);
-                }
-            }
-        }
-        prev_identity_row_flag = usize::from(identity_row_flag);
-    }
-    extend_palette_map(color_map, plane_width, cols, rows);
-    Ok(())
+    fn extend_palette_map(map: &mut [u8], width: usize, cols: usize, rows: usize) => {
+        if cols == 0 || rows == 0 { return; }
+        let (visible, below) = map.split_at_mut(rows * width);
+        if cols < width { for row in visible.chunks_exact_mut(width) { let (seen, hidden) = row.split_at_mut(cols); hidden.fill(seen[cols - 1]); } }
+        let last = &visible[(rows - 1) * width..];
+        for row in below.chunks_exact_mut(width) { row.copy_from_slice(last); }
+    };
+    fn read_palette_uniform(symbols: &mut SymbolDecoder<'_>, num_values: usize) -> core::result::Result<usize, GeneralIntraResidualError> => {
+        let bits = usize::BITS - num_values.leading_zeros();
+        if bits == 0 { return Ok(0); }
+        let thresh = (1usize << bits) - num_values;
+        let val = read_palette_literal(symbols, bits - 1, "palette_color_idx_uniform")? as usize;
+        Ok(if val < thresh { val } else { (val << 1) - thresh + read_palette_literal(symbols, 1, "palette_color_idx_uniform")? as usize })
+    };
+    fn read_palette_literal(symbols: &mut SymbolDecoder<'_>, bits: u32, reason: &'static str) -> core::result::Result<u32, GeneralIntraResidualError> => {
+        symbols.read_literal(bits).map_err(|source| GeneralIntraResidualError::PaletteLiteral { reason, source })
+    };
 }
-
-fn extend_palette_map(map: &mut [u8], width: usize, cols: usize, rows: usize) {
-    if cols == 0 || rows == 0 {
-        return;
-    }
-    let (visible, below) = map.split_at_mut(rows * width);
-    if cols < width {
-        for row in visible.chunks_exact_mut(width) {
-            let (seen, hidden) = row.split_at_mut(cols);
-            hidden.fill(seen[cols - 1]);
-        }
-    }
-    let last = &visible[(rows - 1) * width..];
-    for row in below.chunks_exact_mut(width) {
-        row.copy_from_slice(last);
-    }
-}
-
-fn read_palette_uniform(
-    symbols: &mut SymbolDecoder<'_>,
-    num_values: usize,
-) -> core::result::Result<usize, GeneralIntraResidualError> {
-    let bits = usize::BITS - num_values.leading_zeros();
-    if bits == 0 {
-        return Ok(0);
-    }
-    let m = (1usize << bits) - num_values;
-    let value = read_palette_literal(symbols, bits - 1, PALETTE_UNIFORM_REASON)? as usize;
-    Ok(if value < m {
-        value
-    } else {
-        (value << 1) - m + read_palette_literal(symbols, 1, PALETTE_UNIFORM_REASON)? as usize
-    })
-}
-
-fn read_palette_literal(
-    symbols: &mut SymbolDecoder<'_>,
-    bits: u32,
-    reason: &'static str,
-) -> core::result::Result<u32, GeneralIntraResidualError> {
-    symbols
-        .read_literal(bits)
-        .map_err(|source| GeneralIntraResidualError::PaletteLiteral { reason, source })
-}
-
-type ColorOrder = [u8; PALETTE_MAX_SIZE];
 
 static COLOR_CONTEXTS: [[[(u8, ColorOrder); PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE];
     PALETTE_MAX_SIZE] = {
-    let mut contexts =
+    let mut ctxs =
         [[[(0, [0; PALETTE_MAX_SIZE]); PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE];
-    let mut index = 0;
-    while index < PALETTE_MAX_SIZE.pow(3) {
-        let left = index / PALETTE_MAX_SIZE.pow(2);
-        let top = index / PALETTE_MAX_SIZE % PALETTE_MAX_SIZE;
-        let diagonal = index % PALETTE_MAX_SIZE;
-        let (context, first, second, count) = if left == top {
-            if left == diagonal {
+    let mut idx = 0;
+    while idx < PALETTE_MAX_SIZE.pow(3) {
+        let (left, top, diag) = (
+            idx / PALETTE_MAX_SIZE.pow(2),
+            idx / PALETTE_MAX_SIZE % PALETTE_MAX_SIZE,
+            idx % PALETTE_MAX_SIZE,
+        );
+        let (ctx, first, second, count) = if left == top {
+            if left == diag {
                 (4, left, left, 1)
             } else {
-                (3, left, diagonal, 2)
+                (3, left, diag, 2)
             }
-        } else if top == diagonal {
+        } else if top == diag {
             (2, top, left, 2)
-        } else if left == diagonal {
+        } else if left == diag {
             (2, left, top, 2)
         } else {
             (1, left, top, 3)
         };
         let mut order = [0; PALETTE_MAX_SIZE];
-        order[0] = first as u8;
-        order[1] = second as u8;
-        order[2] = diagonal as u8;
-        let mut dest = count;
-        let mut color = 0;
-        while color < PALETTE_MAX_SIZE {
-            if color != left && color != top && color != diagonal {
-                order[dest] = color as u8;
-                dest += 1;
+        (order[0], order[1], order[2]) = (first as u8, second as u8, diag as u8);
+        let (mut dst, mut col) = (count, 0);
+        while col < PALETTE_MAX_SIZE {
+            if col != left && col != top && col != diag {
+                order[dst] = col as u8;
+                dst += 1;
             }
-            color += 1;
+            col += 1;
         }
-        contexts[left][top][diagonal] = (context, order);
-        index += 1;
+        ctxs[left][top][diag] = (ctx, order);
+        idx += 1;
     }
-    contexts
+    ctxs
 };
 
-pub fn palette_color_index_context(
-    color_map: &[u8],
-    stride: usize,
-    row: usize,
-    col: usize,
-) -> Result<(usize, &'static ColorOrder), u8> {
-    let at = row * stride + col;
-    let [left, top, diagonal] = match (row, col) {
-        (0, 0) => [0; 3],
-        (0, _) => [color_map[at - 1]; 3],
-        (_, 0) => [color_map[at - stride]; 3],
-        _ => [
-            color_map[at - 1],
-            color_map[at - stride],
-            color_map[at - stride - 1],
-        ],
+pub_getters! {
+    "Computes palette color-index CDF context and color order from left/top/diagonal neighbors."
+    fn palette_color_index_context(color_map: &[u8], stride: usize, row: usize, col: usize) -> Result<(usize, &'static ColorOrder), u8> => {
+        let at = row * stride + col;
+        let [left, top, diag] = match (row, col) {
+            (0, 0) => [0; 3],
+            (0, _) => [color_map[at - 1]; 3],
+            (_, 0) => [color_map[at - stride]; 3],
+            _ => [color_map[at - 1], color_map[at - stride], color_map[at - stride - 1]],
+        };
+        let (ctx, order) = COLOR_CONTEXTS.get(usize::from(left)).ok_or(left)?.get(usize::from(top)).ok_or(top)?.get(usize::from(diag)).ok_or(diag)?;
+        Ok((if row == 0 || col == 0 { 0 } else { usize::from(*ctx) }, order))
     };
-    let (context, order) = COLOR_CONTEXTS
-        .get(usize::from(left))
-        .ok_or(left)?
-        .get(usize::from(top))
-        .ok_or(top)?
-        .get(usize::from(diagonal))
-        .ok_or(diagonal)?;
-    Ok((
-        if row == 0 || col == 0 {
-            0
-        } else {
-            usize::from(*context)
-        },
-        order,
-    ))
 }
 
 #[cfg(test)]

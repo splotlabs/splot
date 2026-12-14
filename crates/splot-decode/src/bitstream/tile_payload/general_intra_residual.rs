@@ -2,8 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! General intra transform-block coefficient decode.
-//!
-//! Feature tracking: `DECODE-GENERAL-INTRA-TRANSFORM-UNIT-PREDICTION`.
+
+use core::cell::Cell;
+use core::cmp::Ordering;
+use core::marker::PhantomData;
+use core::ops::{Deref, Range};
+use std::{cell::RefCell, sync::Arc};
 
 use splot_core::Error as CoreError;
 use splot_core::symbol::SymbolDecoder;
@@ -14,15 +18,13 @@ use splot_core::tables::conversion::{
 };
 use splot_recon::{
     BitDepth, DequantBlockParams, DpcmDirection, InverseTransform2dOuter, PlaneId, QM_OFFSET,
-    QmDequant, QmFrameLevels, QmUserPlane, QuantizerDeltas, ReconError, ac_quantizer, dc_quantizer,
-    tx_size_index,
+    QmDequant, QmFrameLevels, QmUserPlane, QuantizerDeltas, ReconError, TransformClass,
+    ac_quantizer, dc_quantizer, tx_size_index,
 };
 
-use super::cdf::BlockCdfRows;
-use super::cdf::TileCdfSelector;
-use super::cdf::block_context::IntraYMode;
-use super::cdf::block_context::{txb_skip_ctx_luma, v_txb_skip_ctx};
+use super::cdf::block_context::{IntraYMode, txb_skip_ctx_luma, v_txb_skip_ctx};
 use super::cdf::block_read::{BlockSymbolTraceReadError, read_row, row_at};
+use super::cdf::{BlockCdfRows, TileCdfSelector as S};
 use super::coeff_loop::fsc_block::{CoeffFscBranchError, decode_fsc_transform_block};
 use super::coeff_loop::ordinary_pass::CoeffOrdinaryBranchError;
 use super::coeff_loop::ordinary_pass::geometry::{
@@ -40,20 +42,21 @@ use super::coeff_state::{
     CUL_LEVEL_MASK, CoeffBlockLines, TileCoeffContextState, TileCoeffStateError,
 };
 use super::{BlockSize, DecodeTileWorkUnit, TileCdfSubset, TileCoeffFrameFacts};
-use splot_recon::TransformClass;
 
 #[cfg(feature = "block-evidence")]
 macro_rules! residual_capture_path {
-    ($normal:expr, $instrumented:expr) => {
-        $instrumented
+    ($n:expr, $i:expr) => {
+        $i
     };
 }
-
 #[cfg(not(feature = "block-evidence"))]
 macro_rules! residual_capture_path {
-    ($normal:expr, $instrumented:expr) => {
-        $normal
+    ($n:expr, $i:expr) => {
+        $n
     };
+}
+macro_rules! usize_consts {
+    ($($(#[$m:meta])* $vis:vis $n:ident = $v:expr;)*) => { $($(#[$m])* $vis const $n: usize = $v;)* };
 }
 
 pub mod cctx;
@@ -73,38 +76,29 @@ pub(crate) use reconstruct::{
     reconstruct_inter_coeff_block_residual_rect_into_with,
 };
 
-const TX_4X4: usize = 0;
-#[cfg(test)]
-const TX_64X64: usize = 4;
-const TX_8X8: usize = 1;
-#[cfg(test)]
-const TX_16X16: usize = 2;
-const TX_32X32: usize = 3;
-#[cfg(test)]
-const TX_8X4: usize = 6;
-#[cfg(test)]
-const TX_8X16: usize = 7;
-const IST_4X4_HEIGHT: usize = 8;
-const IST_8X8_HEIGHT_RED: usize = 20;
-const IST_8X8_HEIGHT: usize = 32;
+type Res<T> = Result<T, GeneralIntraResidualError>;
+use GeneralIntraResidualError as E;
+
+usize_consts! {
+    TX_4X4 = 0; TX_8X8 = 1; #[cfg(test)] TX_16X16 = 2; TX_32X32 = 3;
+    #[cfg(test)] TX_64X64 = 4; #[cfg(test)] TX_8X4 = 6; #[cfg(test)] TX_8X16 = 7;
+    IST_4X4_HEIGHT = 8; IST_8X8_HEIGHT_RED = 20; IST_8X8_HEIGHT = 32;
+    DCT_DCT = 0; ADST_DCT = 1; DCT_ADST = 2; ADST_ADST = 3;
+    FLIPADST_DCT = 4; DCT_FLIPADST = 5; FLIPADST_FLIPADST = 6;
+    ADST_FLIPADST = 7; FLIPADST_ADST = 8; IDTX = 9;
+    V_DCT = 10; H_DCT = 11; V_ADST = 12; H_ADST = 13; V_FLIPADST = 14; H_FLIPADST = 15;
+    NUM_CUSTOM_QMS = 15; H_PRED = 2; D45_PRED = 3; D157_PRED = 6; D203_PRED = 7;
+    D67_PRED = 8; SMOOTH_H_PRED = 11; BLOCK_4X4 = 0; MI_SIZE = 4;
+    TX_SET_DCTONLY = 0; pub TX_SET_WIDE_64 = 1; pub TX_SET_HIGH_64 = 2;
+    pub TX_SET_WIDE_32 = 3; pub TX_SET_HIGH_32 = 4; TX_SET_INTRA_1 = 5;
+    pub TX_SET_INTRA_2 = 6; TX_SET_INTER_1 = 5; TX_SET_INTER_2 = 6;
+    TX_SET_DCT_IDTX = 7; TX_SET_DCT_IDTX_IDDCT = 8;
+    INTER_TX_TYPE_INDEX_COUNT = 8; pub IST_DIR_SIZE = 7; IST_REDUCE_SET_SIZE_ADST_ADST = 4;
+    MAX_ADJUSTED_COEFFS = 32 * 32; MAX_ORIGINAL_SAMPLES = 64 * 64;
+}
 const ANGLE_STEP: i32 = 3;
 const MRL_INDEX_TO_DELTA: [i32; 4] = [0, 1, -1, 0];
-const DCT_DCT: usize = 0;
-const ADST_DCT: usize = 1;
-const DCT_ADST: usize = 2;
-const ADST_ADST: usize = 3;
-const FLIPADST_DCT: usize = 4;
-const DCT_FLIPADST: usize = 5;
-const FLIPADST_FLIPADST: usize = 6;
-const ADST_FLIPADST: usize = 7;
-const FLIPADST_ADST: usize = 8;
-const IDTX: usize = 9;
-const V_DCT: usize = 10;
-const H_DCT: usize = 11;
-const V_ADST: usize = 12;
-const H_ADST: usize = 13;
-const V_FLIPADST: usize = 14;
-const H_FLIPADST: usize = 15;
+const WAIP_WH_RATIO_THRESHOLDS: [(usize, i32); 4] = [(2, 61), (4, 73), (8, 82), (16, 86)];
 pub const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
     y_dc: 0,
     u_dc: 0,
@@ -112,98 +106,214 @@ pub const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
     u_ac: 0,
     v_ac: 0,
 };
-const NUM_CUSTOM_QMS: usize = 15;
-use std::{cell::RefCell, sync::Arc};
-
-#[derive(Clone, Debug)]
-pub struct FrameUserQmLevel {
-    pub transforms: [[Option<QmUserPlane>; 3]; 3],
-}
 
 pub type FrameUserQmLevels = Arc<[Option<FrameUserQmLevel>; NUM_CUSTOM_QMS]>;
 
-struct FrameQuantizerTls {
-    deltas: core::cell::Cell<QuantizerDeltas>,
-    qm: core::cell::Cell<Option<QmFrameLevels>>,
-    segment_id: core::cell::Cell<usize>,
-    cache: [core::cell::Cell<[u32; 3]>; 3],
+pub_structs! {
+    #[derive(Clone, Debug)]
+    pub struct FrameUserQmLevel { pub transforms: [[Option<QmUserPlane>; 3]; 3] }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct TransformToolResidualPolicy { pub(crate) luma: Option<LumaTransformTypeContext> }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct IntraIstSyntax { pub sec_tx_type: u8, pub most_probable_stx_set: Option<u8> }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct LumaTransformPartitionRecord { pub x: usize, pub y: usize, pub tx_size: usize, pub middle: bool }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct LongTxSetShape { wide_or_high: usize, pub long_side_dct_is_forced: bool }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct PositionedLumaCoeffBlock {
+        pub(crate) x: u32, pub(crate) y: u32, pub(crate) tx_size: u8,
+        pub(crate) middle: bool, pub(crate) coeffs: LumaCoeffBlock,
+    }
+    /// One transform block's parsed coefficients as a span of its row's arena.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct LumaCoeffBlock {
+        pub quant_start: u32, pub quant_len: u16, pub eob: u16, pub zero_tail: u16,
+        pub plane_tx_type: u8, pub cctx_type: Option<u8>, pub intra_ist: Option<IntraIstSyntax>,
+        pub scan_order: bool, #[cfg(feature = "block-evidence")] pub coding: CoefficientCoding,
+        pub use_tcq: bool, pub lossless: bool,
+    }
+    /// One transform block of a plane residual (§ 5.20.7.27) at plane sample `(x, y)`.
+    #[derive(Clone, Copy, Debug)]
+    pub struct PlaneCoeffBlock {
+        pub(crate) plane: usize, pub(crate) tx_size: usize, pub(crate) x: usize, pub(crate) y: usize,
+        pub(crate) tx_fills_block: bool, pub(crate) eob_u_nonzero: bool, pub(crate) uv_mode: usize,
+        pub(crate) angle_delta_uv: i32, pub(crate) chroma_inter_tx_type: usize,
+        pub(crate) is_inter: bool, pub(crate) fsc_mode: bool, pub(crate) txb_skip_fsc_mode: bool,
+        pub(crate) cctx_allowed: bool, pub(crate) policy: TransformToolResidualPolicy,
+        pub(crate) segment_lossless: Option<bool>,
+    }
+    #[derive(Clone, Debug)]
+    pub struct FrameQuantizerSnapshot {
+        deltas: QuantizerDeltas, qm: Option<QmFrameLevels>, user_qm: Option<FrameUserQmLevels>,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct LumaTransformTypeContext {
+        y_mode: IntraYMode, angle_delta_y: i8, mrl_index: u8, dpcm: Option<DpcmDirection>,
+    }
+    /// A parsed block paired with the arena holding its coefficients.
+    #[derive(Clone, Copy, Debug)]
+    pub struct CoeffBlock<'a> { block: &'a LumaCoeffBlock, pub(crate) quant: &'a [i32] }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct TransformToolResidualMetadata {
+        intra_ist: Option<IntraIstSyntax>, luma_tx_type: usize, cctx_type: Option<usize>,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct TransformToolResidualInput<'f> {
+        frame_facts: &'f TileCoeffFrameFacts, plane: usize, tx_size: usize, tx_set: usize,
+        is_inter: bool, lossless: bool, fsc_mode: bool, eob: usize, cctx_allowed: bool,
+        luma_transform_type_context: Option<LumaTransformTypeContext>,
+    }
+    pub struct ResidualScratch {
+        dequant: [i32; MAX_ADJUSTED_COEFFS], dequant_pair: [i32; MAX_ADJUSTED_COEFFS],
+        residual: [i32; MAX_ORIGINAL_SAMPLES], transform: splot_recon::InverseTransformAddScratch,
+    }
 }
 
+error_enums! {
+    /// AV2 § 6.19.6.3 Table 6.23 `TX_PARTITION_*` values.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum LumaTxPartition { None, Split, Horz, Vert, Horz4, Vert4, Horz5, Vert5 }
+    #[cfg(feature = "block-evidence")]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum CoefficientCoding { Ordinary, ForwardSkip, HiddenDcParity }
+    #[derive(Debug, thiserror::Error)]
+    pub enum GeneralIntraResidualError {
+        #[error("transform block coefficient span lies outside its row arena")]
+        CoeffSpanOutOfRange,
+        #[error("general intra luma coefficient context state failed: {source}")]
+        CoeffContextState { source: TileCoeffStateError },
+        #[error("general intra luma staged nonzero EOB read failed: {source}")]
+        NonZeroStart { source: CoeffLoopContextError },
+        #[error("general intra luma staged nonzero coefficient pass failed: {source}")]
+        StagedNonZeroPass { source: CoeffOrdinaryBranchError },
+        #[error("general intra luma staged FSC coefficient pass failed: {source}")]
+        StagedFscPass { source: CoeffFscBranchError },
+        #[error("general intra luma transform partition symbol read failed: {source}")]
+        TransformPartitionRead { source: BlockSymbolTraceReadError },
+        #[error("general intra luma transform partition table {table} has invalid index {index}")]
+        TransformPartitionGeometry { table: &'static str, index: usize },
+        #[error("general intra luma transform partition produced invalid dimensions {width}x{height}")]
+        InvalidTransformPartitionDimensions { width: usize, height: usize },
+        #[error("general intra luma transform_type symbol read failed: {source}")]
+        TransformTypeRead { source: BlockSymbolTraceReadError },
+        #[error("general intra luma palette token symbol read failed: {source}")]
+        PaletteSymbolRead { source: BlockSymbolTraceReadError },
+        #[error("general intra luma palette token literal read failed for {reason}: {source}")]
+        PaletteLiteral { reason: &'static str, source: CoreError },
+        #[error("general intra luma palette identity-row copy is invalid on the first row")]
+        PaletteInvalidIdentityRow,
+        #[error("general intra luma palette color index {color_index} is outside palette size {palette_size}")]
+        PaletteColorIndex { color_index: usize, palette_size: usize },
+        #[error("general intra reconstruction state is invalid: {context}")]
+        InvalidReconstructionState { context: &'static str },
+        #[error("general intra luma reconstruction expected {expected} quant entries, got {actual}")]
+        QuantLength { expected: usize, actual: usize },
+        #[error("general intra reconstruction expected {expected} prediction samples, got {actual}")]
+        PredictionLength { expected: usize, actual: usize },
+        #[error("general intra luma reconstruction failed: {source}")]
+        Reconstruct { #[from] source: ReconError },
+        #[error("general intra directional edge state is invalid")]
+        InvalidDirectionalEdgeState,
+    }
+}
+
+pub_structs! {
+    struct FrameQuantizerTls {
+        deltas: Cell<QuantizerDeltas>, qm: Cell<Option<QmFrameLevels>>,
+        segment_id: Cell<usize>, cache: [Cell<[u32; 3]>; 3],
+    }
+}
 impl FrameQuantizerTls {
     const fn new() -> Self {
         Self {
-            deltas: core::cell::Cell::new(ZERO_QUANTIZER_DELTAS),
-            qm: core::cell::Cell::new(None),
-            segment_id: core::cell::Cell::new(0),
-            cache: [const { core::cell::Cell::new([0; 3]) }; 3],
+            deltas: Cell::new(ZERO_QUANTIZER_DELTAS),
+            qm: Cell::new(None),
+            segment_id: Cell::new(0),
+            cache: [const { Cell::new([0; 3]) }; 3],
         }
     }
-
     fn clear_cache(&self) {
-        self.cache.iter().for_each(|slot| slot.set([0; 3]));
+        self.cache.iter().for_each(|s| s.set([0; 3]));
     }
 }
-
 thread_local! {
     static FRAME_QUANTIZER_TLS: FrameQuantizerTls = const { FrameQuantizerTls::new() };
     static FRAME_USER_QM: RefCell<Option<FrameUserQmLevels>> = const { RefCell::new(None) };
+    static RESIDUAL_SCRATCH: Cell<Option<Box<ResidualScratch>>> = const { Cell::new(None) };
 }
 
 macro_rules! frame_cell_scope {
-    ($name:ident, $field:ident, $value:ty) => {
-        pub struct $name($value, core::marker::PhantomData<*const ()>);
-
+    ($name:ident, $field:ident, $value:ty $(, clear_cache: $clear:tt)?) => {
+        pub struct $name($value, PhantomData<*const ()>);
         impl $name {
             #[inline]
             pub fn install(value: $value) -> Self {
-                Self(
-                    FRAME_QUANTIZER_TLS.with(|tls| tls.$field.replace(value)),
-                    core::marker::PhantomData,
-                )
+                FRAME_QUANTIZER_TLS.with(|tls| { $( let _ = $clear; tls.clear_cache(); )? Self(tls.$field.replace(value), PhantomData) })
             }
         }
-
         impl Drop for $name {
             #[inline]
             fn drop(&mut self) {
-                FRAME_QUANTIZER_TLS.with(|tls| tls.$field.set(self.0));
+                FRAME_QUANTIZER_TLS.with(|tls| { $( let _ = $clear; tls.clear_cache(); )? tls.$field.set(self.0); });
             }
         }
     };
 }
+frame_cell_scope!(FrameQmScope, qm, Option<QmFrameLevels>);
+frame_cell_scope!(FrameQmSegmentScope, segment_id, usize);
+frame_cell_scope!(FrameQuantizerDeltasScope, deltas, QuantizerDeltas, clear_cache: true);
 
-/// Installs the frame quantizer deltas, which also clears the quantizers
-/// cached against the previous ones.
-pub struct FrameQuantizerDeltasScope(QuantizerDeltas, core::marker::PhantomData<*const ()>);
-
-impl FrameQuantizerDeltasScope {
-    pub fn install(value: QuantizerDeltas) -> Self {
-        FRAME_QUANTIZER_TLS.with(|tls| {
-            tls.clear_cache();
-            Self(tls.deltas.replace(value), core::marker::PhantomData)
-        })
-    }
+pub struct FrameUserQmScope(Option<FrameUserQmLevels>, PhantomData<*const ()>);
+impl FrameUserQmScope {
+    crate_getters! { pub fn install(levels: Option<FrameUserQmLevels>) -> Self => Self(FRAME_USER_QM.with(|c| c.replace(levels)), PhantomData); }
 }
-
-impl Drop for FrameQuantizerDeltasScope {
+impl Drop for FrameUserQmScope {
     fn drop(&mut self) {
-        FRAME_QUANTIZER_TLS.with(|tls| {
-            tls.clear_cache();
-            tls.deltas.set(self.0);
-        });
+        let _ = FRAME_USER_QM.with(|c| c.replace(self.0.take()));
     }
 }
 
-/// The § 7.14.2 `(get_dc_quant, get_ac_quant)` of `plane` at `qindex` under
-/// the installed frame deltas, cached per plane.
+crate_getters! {
+    const fn plane_index(plane: PlaneId) -> usize => match plane { PlaneId::Y => 0, PlaneId::U => 1, PlaneId::V => 2 };
+    pub(crate) fn current_frame_qm_segment_id() -> usize => FRAME_QUANTIZER_TLS.with(|tls| tls.segment_id.get());
+    pub(crate) fn current_segment_lossless(wu: &DecodeTileWorkUnit) -> Option<bool> => wu.coeff_frame_facts().lossless_for_segment(current_frame_qm_segment_id());
+    #[cfg(feature = "block-evidence")]
+    pub fn evidence_dequant_params(qindex: u32, plane: PlaneId, (w, h): (usize, usize), tx: usize, use_tcq: bool, bd: BitDepth) -> Res<DequantBlockParams> => reconstruct::reconstruct_block_setup((w * h, qindex, plane, bd), (w.ilog2(), h.ilog2(), tx), (use_tcq, false, false, None)).map(|s| s.params);
+    pub fn luma_partition_record_fills_block(fills: bool, count: usize, rec: LumaTransformPartitionRecord, sx: usize, sy: usize) -> bool => fills && count == 1 && rec.x == sx && rec.y == sy;
+    pub fn luma_transform_record_starts_in_frame(rec: &LumaTransformPartitionRecord, fw: usize, fh: usize) -> bool => rec.x < fw && rec.y < fh;
+    pub fn luma_transform_records_for_partition(sx: usize, sy: usize, tx: usize, part: LumaTxPartition) -> Res<LumaTransformPartitionUnits> => LumaTransformPartitionUnits::new(sx & !(MI_SIZE - 1), sy & !(MI_SIZE - 1), tx, part);
+    pub fn block_size_table_usize(table: &[i32], name: &'static str, index: usize) -> Res<usize> => table.get(index).and_then(|&v| usize::try_from(v).ok()).ok_or(E::TransformPartitionGeometry { table: name, index });
+    fn plane_coeff_tx_size(block: &PlaneCoeffBlock, lossless: bool) -> usize => if lossless && !block.is_inter && !block.fsc_mode { TX_4X4 } else { block.tx_size };
+    pub const fn is_cctx_geometry_allowed(is_420: bool, w: usize, h: usize) -> bool => is_420 || w < 32 || h < 32;
+    fn inter_ist_can_read_sec_tx(tx_size: usize, eob: usize) -> Res<bool> {
+        let tx = TX_GEOMETRY.get(tx_size).ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
+        Ok(tx.width >= 16 && tx.height >= 16 && eob <= IST_8X8_HEIGHT)
+    }
+    fn most_probable_stx_uses_adst(tx_size: usize, luma_tx: usize) -> Res<bool> { let (tw, th) = tx_size_dimensions(tx_size)?; Ok(luma_tx == ADST_ADST && tw >= 8 && th >= 8) }
+    pub fn ist_eob_limit(tx_size: usize, tx_type: usize) -> Res<usize> {
+        let (tw, th) = tx_size_dimensions(tx_size)?;
+        Ok(if tw < 8 || th < 8 { IST_4X4_HEIGHT } else if tx_size == TX_8X8 || tx_type == ADST_ADST { IST_8X8_HEIGHT_RED } else { IST_8X8_HEIGHT })
+    }
+    pub const fn long_tx_set_shape(tx_set: usize) -> LongTxSetShape => LongTxSetShape { wide_or_high: matches!(tx_set, TX_SET_HIGH_64 | TX_SET_HIGH_32) as usize, long_side_dct_is_forced: matches!(tx_set, TX_SET_WIDE_64 | TX_SET_HIGH_64) };
+    fn read_long_side_dct_symbol(rows: &mut BlockCdfRows, symbols: &mut SymbolDecoder<'_>, shape: LongTxSetShape, is_inter: usize) -> usize => if shape.long_side_dct_is_forced { 1 } else { read_row(symbols, row_at(rows.is_long_side_dct(), is_inter)) };
+    pub const fn long_tx_type_from_index(shape: LongTxSetShape, is_long_dct: usize, tx_type: usize) -> usize => TX_TYPE_INV_LONG[(is_long_dct != 0) as usize][(shape.wide_or_high != 0) as usize][if tx_type < 3 { tx_type } else { 3 }];
+    fn tx_size_table_usize(table: &[i32], name: &'static str, tx_size: usize) -> Res<usize> => usize::try_from(*table.get(tx_size).ok_or_else(|| invalid_reconstruction_state_error("transform size"))?).map_err(|_| invalid_reconstruction_state_error(name));
+    fn tx_size_dimensions(tx_size: usize) -> Res<(usize, usize)> => Ok((tx_size_table_usize(&TX_WIDTH, "Tx_Width", tx_size)?, tx_size_table_usize(&TX_HEIGHT, "Tx_Height", tx_size)?));
+    #[cfg(test)]
+    pub fn tx_size_from_dimensions(w: usize, h: usize) -> Option<usize> => (w.is_power_of_two() && h.is_power_of_two()).then(|| tx_size_index(w.trailing_zeros(), h.trailing_zeros()).ok()).flatten();
+    const fn invalid_reconstruction_state_error(context: &'static str) -> E => E::InvalidReconstructionState { context };
+    pub fn intra_chroma_plane_tx_type(plane: usize, tx_size: usize, uv_mode: usize, angle_delta_uv: i32, chroma_dct: bool) -> Res<usize> => chroma_plane_tx_type(plane, tx_size, false, uv_mode, angle_delta_uv, DCT_DCT, chroma_dct);
+    pub fn inter_chroma_plane_tx_type(plane: usize, tx_size: usize, chroma_inter_tx: usize, chroma_dct: bool) -> Res<usize> => chroma_plane_tx_type(plane, tx_size, true, 0, 0, chroma_inter_tx, chroma_dct);
+    pub fn txb_skip_tx_size_ctx(tx_size: usize) -> usize => TX_GEOMETRY.get(tx_size).map_or(0, |tx| usize::from(tx.size_ctx));
+}
+
 #[inline]
 pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDepth) -> (u32, u32) {
-    let key = qindex.wrapping_add(1) & 0xFF_FFFF | u32::from(bit_depth.bits()) << 24;
-    let index = match plane {
-        PlaneId::Y => 0,
-        PlaneId::U => 1,
-        PlaneId::V => 2,
-    };
+    let (key, index) = (
+        qindex.wrapping_add(1) & 0xFF_FFFF | u32::from(bit_depth.bits()) << 24,
+        plane_index(plane),
+    );
     FRAME_QUANTIZER_TLS.with(|tls| {
         let slot = &tls.cache[index];
         let [cached, dc, ac] = slot.get();
@@ -219,207 +329,74 @@ pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDept
         (dc, ac)
     })
 }
-frame_cell_scope!(FrameQmScope, qm, Option<QmFrameLevels>);
-frame_cell_scope!(FrameQmSegmentScope, segment_id, usize);
-
-pub struct FrameUserQmScope(
-    Option<FrameUserQmLevels>,
-    core::marker::PhantomData<*const ()>,
-);
-
-impl FrameUserQmScope {
-    pub fn install(levels: Option<FrameUserQmLevels>) -> Self {
-        Self(
-            FRAME_USER_QM.with(|cell| cell.replace(levels)),
-            core::marker::PhantomData,
-        )
-    }
-}
-
-impl Drop for FrameUserQmScope {
-    fn drop(&mut self) {
-        let _ = FRAME_USER_QM.with(|cell| cell.replace(self.0.take()));
-    }
-}
-
-pub(crate) fn current_frame_qm_segment_id() -> usize {
-    FRAME_QUANTIZER_TLS.with(|tls| tls.segment_id.get())
-}
-
-/// The § 5.9.12 `LosslessArray` entry of the current block's segment, `None`
-/// for a segment outside it.
-pub(crate) fn current_segment_lossless(work_unit: &DecodeTileWorkUnit) -> Option<bool> {
-    work_unit
-        .coeff_frame_facts()
-        .lossless_for_segment(current_frame_qm_segment_id())
-}
-
-#[derive(Clone, Debug)]
-pub struct FrameQuantizerSnapshot {
-    deltas: QuantizerDeltas,
-    qm: Option<QmFrameLevels>,
-    user_qm: Option<FrameUserQmLevels>,
-}
 
 impl FrameQuantizerSnapshot {
-    pub(crate) fn capture() -> Self {
-        let (deltas, qm) = FRAME_QUANTIZER_TLS.with(|tls| (tls.deltas.get(), tls.qm.get()));
-        Self {
-            deltas,
-            qm,
-            user_qm: FRAME_USER_QM.with(|cell| cell.borrow().clone()),
+    crate_getters! {
+        pub(crate) fn capture() -> Self {
+            let (deltas, qm) = FRAME_QUANTIZER_TLS.with(|t| (t.deltas.get(), t.qm.get()));
+            Self { deltas, qm, user_qm: FRAME_USER_QM.with(|c| c.borrow().clone()) }
         }
-    }
-
-    pub(crate) fn install_frame(
-        &self,
-    ) -> (FrameQuantizerDeltasScope, FrameQmScope, FrameUserQmScope) {
-        (
-            FrameQuantizerDeltasScope::install(self.deltas),
-            FrameQmScope::install(self.qm),
-            FrameUserQmScope::install(self.user_qm.clone()),
-        )
+        pub(crate) fn install_frame(&self) -> (FrameQuantizerDeltasScope, FrameQmScope, FrameUserQmScope) => (
+            FrameQuantizerDeltasScope::install(self.deltas), FrameQmScope::install(self.qm), FrameUserQmScope::install(self.user_qm.clone()),
+        );
     }
 }
 
-/// The § 7.14.4 `segLvl` of a `tw x th` block of `plane_id` and its plane
-/// index, `None` when the block takes the flat dequantization (`useQm == 0`).
 #[inline]
-fn block_qm_level(
-    plane_id: PlaneId,
-    plane_tx_type: usize,
-    tw: usize,
-    th: usize,
-) -> Option<(usize, usize)> {
+fn block_qm_level(plane_id: PlaneId, tx: usize, tw: usize, th: usize) -> Option<(usize, usize)> {
     FRAME_QUANTIZER_TLS.with(|tls| {
         let levels = tls.qm.get()?;
-        if plane_tx_type >= IDTX {
+        if tx >= IDTX {
             return None;
         }
-        let plane_idx = match plane_id {
-            PlaneId::Y => 0,
-            PlaneId::U => 1,
-            PlaneId::V => 2,
-        };
-        let seg_level = usize::from(if tw > 8 || th > 8 {
-            levels.levels_gt8[plane_idx]
+        let pi = plane_index(plane_id);
+        let lvl = usize::from(if tw > 8 || th > 8 {
+            levels.levels_gt8[pi]
         } else {
-            let segment_id = tls.segment_id.get();
             levels
                 .levels_le8
-                .get(segment_id)
-                .map_or(NUM_CUSTOM_QMS as u8, |level| level[plane_idx])
+                .get(tls.segment_id.get())
+                .map_or(NUM_CUSTOM_QMS as u8, |l| l[pi])
         });
-        (seg_level < NUM_CUSTOM_QMS).then_some((seg_level, plane_idx))
+        (lvl < NUM_CUSTOM_QMS).then_some((lvl, pi))
     })
 }
 
 #[inline]
 fn resolve_block_qm(
     plane_id: PlaneId,
-    plane_tx_type: usize,
+    tx: usize,
     tw: usize,
     th: usize,
-    log2_width: u32,
-    log2_height: u32,
+    lw: u32,
+    lh: u32,
 ) -> Option<QmDequant> {
-    let (seg_level, plane_idx) = block_qm_level(plane_id, plane_tx_type, tw, th)?;
-    let tx_sz = tx_size_index(log2_width, log2_height).ok()?;
-    let qm_offset = usize::try_from(*QM_OFFSET.get(tx_sz)?).ok()?;
+    let (seg_level, pi) = block_qm_level(plane_id, tx, tw, th)?;
+    let qm_offset = usize::try_from(*QM_OFFSET.get(tx_size_index(lw, lh).ok()?)?).ok()?;
     let transform = match tw.cmp(&th) {
-        core::cmp::Ordering::Less => 2,
-        core::cmp::Ordering::Greater => 1,
-        core::cmp::Ordering::Equal => 0,
+        Ordering::Less => 2,
+        Ordering::Greater => 1,
+        Ordering::Equal => 0,
     };
-    let user = if tw <= 8 && th <= 8 {
-        FRAME_USER_QM.with(|cell| {
-            let levels = cell.borrow();
-            levels.as_ref()?[seg_level].as_ref()?.transforms[transform][plane_idx].clone()
+    let user = (tw <= 8 && th <= 8)
+        .then(|| {
+            FRAME_USER_QM.with(|c| {
+                c.borrow().as_ref()?[seg_level].as_ref()?.transforms[transform][pi].clone()
+            })
         })
-    } else {
-        None
-    };
+        .flatten();
     Some(QmDequant {
         seg_level,
-        plane_is_chroma: plane_idx != 0,
+        plane_is_chroma: pi != 0,
         qm_offset,
         user,
     })
 }
 
-#[cfg(feature = "block-evidence")]
-pub fn evidence_dequant_params(
-    qindex: u32,
-    plane: PlaneId,
-    (width, height): (usize, usize),
-    plane_tx_type: usize,
-    use_tcq: bool,
-    bit_depth: BitDepth,
-) -> Result<DequantBlockParams, GeneralIntraResidualError> {
-    reconstruct::reconstruct_block_setup(
-        width * height,
-        qindex,
-        plane,
-        width.ilog2(),
-        height.ilog2(),
-        plane_tx_type,
-        use_tcq,
-        false,
-        false,
-        None,
-        bit_depth,
-    )
-    .map(|setup| setup.params)
-}
-
-const H_PRED: usize = 2;
-const D45_PRED: usize = 3;
-const D157_PRED: usize = 6;
-const D203_PRED: usize = 7;
-const D67_PRED: usize = 8;
-const SMOOTH_H_PRED: usize = 11;
-const TX_SET_DCTONLY: usize = 0;
-pub const TX_SET_WIDE_64: usize = 1;
-pub const TX_SET_HIGH_64: usize = 2;
-pub const TX_SET_WIDE_32: usize = 3;
-pub const TX_SET_HIGH_32: usize = 4;
-const TX_SET_INTRA_1: usize = 5;
-pub const TX_SET_INTRA_2: usize = 6;
-const TX_SET_INTER_1: usize = 5;
-const TX_SET_INTER_2: usize = 6;
-const TX_SET_DCT_IDTX: usize = 7;
-const TX_SET_DCT_IDTX_IDDCT: usize = 8;
-const BLOCK_4X4: usize = 0;
-const MI_SIZE: usize = 4;
-/// AV2 § 6.19.6.3 Table 6.23 `TX_PARTITION_*`, in `txPartition` value order;
-/// read per § 5.20.6.3.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LumaTxPartition {
-    /// `TX_PARTITION_NONE`.
-    None,
-    /// `TX_PARTITION_SPLIT`: four quarter transforms.
-    Split,
-    /// `TX_PARTITION_HORZ`: two half-height transforms.
-    Horz,
-    /// `TX_PARTITION_VERT`: two half-width transforms.
-    Vert,
-    /// `TX_PARTITION_HORZ4`: four quarter-height transforms.
-    Horz4,
-    /// `TX_PARTITION_VERT4`: four quarter-width transforms.
-    Vert4,
-    /// `TX_PARTITION_HORZ5`: two quarter rows around a half-height middle.
-    Horz5,
-    /// `TX_PARTITION_VERT5`: two quarter columns around a half-width middle.
-    Vert5,
-}
-
 impl LumaTxPartition {
-    /// Maps the partition-type symbol, which codes every type except `None`.
-    ///
-    /// The `TxPartitionType` rows are `TX_PARTITION_TYPE_ROW_LEN` wide, so the
-    /// symbol decoder cannot return above `Vert5`.
+    /// Maps a `TxPartitionType` symbol (every type except `None`).
     pub const fn from_partition_type_symbol(symbol: u8) -> Self {
-        const PARTITIONS: [LumaTxPartition; 7] = [
+        const P: [LumaTxPartition; 7] = [
             LumaTxPartition::Split,
             LumaTxPartition::Horz,
             LumaTxPartition::Vert,
@@ -428,186 +405,51 @@ impl LumaTxPartition {
             LumaTxPartition::Horz5,
             LumaTxPartition::Vert5,
         ];
-        let idx = symbol as usize;
-        PARTITIONS[if idx < 6 { idx } else { 6 }]
+        P[if (symbol as usize) < 6 {
+            symbol as usize
+        } else {
+            6
+        }]
     }
 }
-const WAIP_WH_RATIO_THRESHOLDS: [(usize, i32); 4] = [(2, 61), (4, 73), (8, 82), (16, 86)];
+
+#[rustfmt::skip]
 const TX_TYPE_INV_LONG: [[[usize; 4]; 2]; 2] = [
-    [
-        [V_DCT, V_ADST, V_FLIPADST, IDTX],
-        [H_DCT, H_ADST, H_FLIPADST, IDTX],
-    ],
-    [
-        [DCT_DCT, ADST_DCT, FLIPADST_DCT, H_DCT],
-        [DCT_DCT, DCT_ADST, DCT_FLIPADST, V_DCT],
-    ],
+    [[V_DCT, V_ADST, V_FLIPADST, IDTX], [H_DCT, H_ADST, H_FLIPADST, IDTX]],
+    [[DCT_DCT, ADST_DCT, FLIPADST_DCT, H_DCT], [DCT_DCT, DCT_ADST, DCT_FLIPADST, V_DCT]],
 ];
-
+#[rustfmt::skip]
 const TX_TYPE_INTER_INV_SET1: [usize; 16] = [
-    IDTX,
-    V_DCT,
-    H_DCT,
-    V_ADST,
-    H_ADST,
-    V_FLIPADST,
-    H_FLIPADST,
-    DCT_DCT,
-    ADST_DCT,
-    DCT_ADST,
-    FLIPADST_DCT,
-    DCT_FLIPADST,
-    ADST_ADST,
-    FLIPADST_FLIPADST,
-    ADST_FLIPADST,
-    FLIPADST_ADST,
+    IDTX, V_DCT, H_DCT, V_ADST, H_ADST, V_FLIPADST, H_FLIPADST, DCT_DCT,
+    ADST_DCT, DCT_ADST, FLIPADST_DCT, DCT_FLIPADST, ADST_ADST, FLIPADST_FLIPADST, ADST_FLIPADST, FLIPADST_ADST,
 ];
-
+#[rustfmt::skip]
 const TX_TYPE_INTER_INV_SET2: [usize; 12] = [
-    IDTX,
-    V_DCT,
-    H_DCT,
-    DCT_DCT,
-    ADST_DCT,
-    DCT_ADST,
-    FLIPADST_DCT,
-    DCT_FLIPADST,
-    ADST_ADST,
-    FLIPADST_FLIPADST,
-    ADST_FLIPADST,
-    FLIPADST_ADST,
+    IDTX, V_DCT, H_DCT, DCT_DCT, ADST_DCT, DCT_ADST, FLIPADST_DCT, DCT_FLIPADST,
+    ADST_ADST, FLIPADST_FLIPADST, ADST_FLIPADST, FLIPADST_ADST,
 ];
-
 const TX_TYPE_INTER_INV_SET3: [usize; 2] = [IDTX, DCT_DCT];
 const TX_TYPE_INTER_INV_SET4: [usize; 4] = [DCT_DCT, V_DCT, H_DCT, IDTX];
-const INTER_TX_TYPE_INDEX_COUNT: usize = 8;
-pub const IST_DIR_SIZE: usize = 7;
-const IST_REDUCE_SET_SIZE_ADST_ADST: usize = 4;
-
-#[doc = "AV2 § 7.15.3 secondary transform process inverse IST maps."]
 #[rustfmt::skip]
 const INV_MOST_PROBABLE_STX_MAPPING: [[u8; IST_DIR_SIZE]; 12] = [
-    [6, 1, 0, 5, 4, 3, 2],
-    [1, 6, 0, 4, 2, 5, 3],
-    [1, 6, 0, 4, 2, 5, 3],
-    [2, 6, 0, 5, 1, 4, 3],
-    [3, 4, 6, 1, 0, 2, 5],
-    [4, 1, 3, 6, 0, 5, 2],
-    [4, 1, 3, 6, 0, 5, 2],
-    [5, 0, 6, 2, 1, 4, 3],
-    [5, 0, 6, 2, 1, 4, 3],
-    [6, 1, 0, 5, 4, 3, 2],
-    [1, 6, 0, 4, 2, 5, 3],
-    [1, 6, 0, 4, 2, 5, 3],
+    [6, 1, 0, 5, 4, 3, 2], [1, 6, 0, 4, 2, 5, 3], [1, 6, 0, 4, 2, 5, 3], [2, 6, 0, 5, 1, 4, 3],
+    [3, 4, 6, 1, 0, 2, 5], [4, 1, 3, 6, 0, 5, 2], [4, 1, 3, 6, 0, 5, 2], [5, 0, 6, 2, 1, 4, 3],
+    [5, 0, 6, 2, 1, 4, 3], [6, 1, 0, 5, 4, 3, 2], [1, 6, 0, 4, 2, 5, 3], [1, 6, 0, 4, 2, 5, 3],
 ];
-
-#[doc = "AV2 § 7.15.3 secondary transform process inverse IST maps."]
 #[rustfmt::skip]
 const INV_MOST_PROBABLE_STX_MAPPING_ADST: [[u8; IST_REDUCE_SET_SIZE_ADST_ADST]; 12] = [
-    [3, 1, 0, 2],
-    [1, 3, 0, 2],
-    [1, 3, 0, 2],
-    [1, 3, 0, 2],
-    [0, 2, 3, 1],
-    [2, 1, 0, 3],
-    [2, 1, 0, 3],
-    [1, 0, 3, 2],
-    [1, 0, 3, 2],
-    [3, 1, 0, 2],
-    [1, 3, 0, 2],
-    [1, 3, 0, 2],
+    [3, 1, 0, 2], [1, 3, 0, 2], [1, 3, 0, 2], [1, 3, 0, 2], [0, 2, 3, 1], [2, 1, 0, 3],
+    [2, 1, 0, 3], [1, 0, 3, 2], [1, 0, 3, 2], [3, 1, 0, 2], [1, 3, 0, 2], [1, 3, 0, 2],
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LumaTransformTypeContext {
-    y_mode: IntraYMode,
-    angle_delta_y: i8,
-    mrl_index: u8,
-    dpcm: Option<DpcmDirection>,
-}
-
 impl LumaTransformTypeContext {
-    #[must_use]
-    pub(crate) const fn new(y_mode: IntraYMode, angle_delta_y: i8) -> Self {
-        Self::with_mrl_indices(y_mode, angle_delta_y, 0, None)
+    crate_getters! {
+        #[must_use] pub(crate) const fn new(y_mode: IntraYMode, angle_delta_y: i8) -> Self => Self::with_mrl_indices(y_mode, angle_delta_y, 0, None);
+        #[must_use] pub(crate) const fn with_mrl_indices(y_mode: IntraYMode, angle_delta_y: i8, mrl_index: u8, dpcm: Option<DpcmDirection>) -> Self => Self { y_mode, angle_delta_y, mrl_index, dpcm };
+        #[must_use] pub(crate) const fn mrl_index(self) -> u8 => self.mrl_index;
+        #[must_use] pub(crate) const fn angle_delta_y(self) -> i8 => self.angle_delta_y;
     }
-
-    #[must_use]
-    pub(crate) const fn with_mrl_indices(
-        y_mode: IntraYMode,
-        angle_delta_y: i8,
-        mrl_index: u8,
-        dpcm: Option<DpcmDirection>,
-    ) -> Self {
-        Self {
-            y_mode,
-            angle_delta_y,
-            mrl_index,
-            dpcm,
-        }
-    }
-
-    #[must_use]
-    pub const fn y_mode(self) -> IntraYMode {
-        self.y_mode
-    }
-
-    #[must_use]
-    pub(crate) const fn mrl_index(self) -> u8 {
-        self.mrl_index
-    }
-
-    #[must_use]
-    pub(crate) const fn angle_delta_y(self) -> i8 {
-        self.angle_delta_y
-    }
-}
-
-/// The § 5.20.6.1 luma transform-type context a residual read hands to the
-/// transform-tool path, which every sequence takes: the intra transform set has
-/// more than one type whatever the § 5.4.8 tool flags say.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TransformToolResidualPolicy {
-    pub(crate) luma: Option<LumaTransformTypeContext>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IntraIstSyntax {
-    pub sec_tx_type: u8,
-    pub most_probable_stx_set: Option<u8>,
-}
-
-#[cfg(feature = "block-evidence")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CoefficientCoding {
-    Ordinary,
-    ForwardSkip,
-    HiddenDcParity,
-}
-
-/// One transform block's parsed coefficients, as a span of its row's arena.
-///
-/// dav2d parses a frame's coefficients into one buffer owned by the frame
-/// context and gives each block an index into it. The reconstruction row is
-/// splot's equivalent span -- it already carries a block's parse across the
-/// handoff to the pass that replays it -- so a row's blocks share one arena and
-/// keep a range, and a steady-state row costs no allocation. Every field is
-/// as narrow as its AV2 range so the per-block records it travels in stay
-/// small.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LumaCoeffBlock {
-    pub quant_start: u32,
-    pub quant_len: u16,
-    pub eob: u16,
-    pub zero_tail: u16,
-    pub plane_tx_type: u8,
-    pub cctx_type: Option<u8>,
-    pub intra_ist: Option<IntraIstSyntax>,
-    pub scan_order: bool,
-    #[cfg(feature = "block-evidence")]
-    pub coding: CoefficientCoding,
-    pub use_tcq: bool,
-    pub lossless: bool,
+    pub_getters! { "Luma intra prediction mode." #[must_use] const fn y_mode(self) -> IntraYMode => self.y_mode; }
 }
 
 impl LumaCoeffBlock {
@@ -628,94 +470,30 @@ impl LumaCoeffBlock {
             lossless,
         }
     }
-
-    /// The end of block, at most 1024.
-    pub(crate) const fn eob(&self) -> usize {
-        self.eob as usize
+    crate_getters! {
+        pub(crate) const fn eob(&self) -> usize => self.eob as usize;
+        pub(crate) const fn plane_tx_type(&self) -> usize => self.plane_tx_type as usize;
+        pub(crate) fn cctx_type(&self) -> Option<usize> => self.cctx_type.map(usize::from);
+        pub(crate) fn quant_range(&self) -> Range<usize> { let s = self.quant_start as usize; s..s + usize::from(self.quant_len) }
+        pub(crate) fn with_span(mut self, span: Range<usize>, dense_len: usize) -> Option<Self> {
+            self.quant_start = u32::try_from(span.start).ok()?;
+            self.quant_len = u16::try_from(span.len()).ok()?;
+            self.zero_tail = u16::try_from(dense_len.checked_sub(span.len())?).ok()?;
+            Some(self)
+        }
     }
-
-    /// The § 7.13.3 `PlaneTxType`.
-    pub(crate) const fn plane_tx_type(&self) -> usize {
-        self.plane_tx_type as usize
-    }
-
-    /// The `cctx_type` of a block that coded one.
-    pub(crate) fn cctx_type(&self) -> Option<usize> {
-        self.cctx_type.map(usize::from)
-    }
-
-    /// The block's span of its row's arena.
-    pub(crate) fn quant_range(&self) -> core::ops::Range<usize> {
-        let start = self.quant_start as usize;
-        start..start + usize::from(self.quant_len)
-    }
-
-    /// Records the arena span of a block's nonzero prefix and its dense
-    /// length; `None` when the arena outgrows the narrow fields.
-    pub(crate) fn with_span(
-        mut self,
-        span: core::ops::Range<usize>,
-        dense_len: usize,
-    ) -> Option<Self> {
-        self.quant_start = u32::try_from(span.start).ok()?;
-        self.quant_len = u16::try_from(span.len()).ok()?;
-        self.zero_tail = u16::try_from(dense_len.checked_sub(span.len())?).ok()?;
-        Some(self)
-    }
-
-    /// Appends the dense coefficients `quant` up to the last nonzero one to
-    /// `arena` and records the span they landed in.
     #[cfg(test)]
     pub(crate) fn with_coeffs(self, arena: &mut Vec<i32>, quant: &[i32]) -> Self {
-        let start = arena.len();
-        let end = quant
-            .iter()
-            .rposition(|&value| value != 0)
-            .map_or(0, |i| i + 1);
+        let (start, end) = (
+            arena.len(),
+            quant.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1),
+        );
         arena.extend_from_slice(&quant[..end]);
         self.clone()
             .with_span(start..arena.len(), quant.len())
             .unwrap_or(self)
     }
-}
-
-/// A parsed block read together with the arena holding its coefficients.
-///
-/// The two travel separately -- the block sits in its row's block list and the
-/// coefficients in the row's arena -- so reconstruction pairs them up once and
-/// passes the pair down instead of an owned buffer per block.
-#[derive(Clone, Copy, Debug)]
-pub struct CoeffBlock<'a> {
-    block: &'a LumaCoeffBlock,
-    /// This block's coefficients, already narrowed to its own span.
-    pub(crate) quant: &'a [i32],
-}
-
-impl<'a> CoeffBlock<'a> {
-    /// Pairs a block with its coefficients.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GeneralIntraResidualError::CoeffSpanOutOfRange`] when the
-    /// block's span does not lie inside the arena.
-    pub fn new(
-        block: &'a LumaCoeffBlock,
-        arena: &'a [i32],
-    ) -> Result<Self, GeneralIntraResidualError> {
-        let Some(quant) = arena.get(block.quant_range()) else {
-            return Err(GeneralIntraResidualError::CoeffSpanOutOfRange);
-        };
-        Ok(Self { block, quant })
-    }
-    /// The block's coefficient count with its zero tail restored.
-    fn dense_len(self) -> usize {
-        self.quant.len().saturating_add(usize::from(self.zero_tail))
-    }
-}
-
-#[cfg(test)]
-impl LumaCoeffBlock {
-    /// Pairs this block with the arena a test built it against.
+    #[cfg(test)]
     pub(crate) fn view<'a>(&'a self, arena: &'a [i32]) -> CoeffBlock<'a> {
         CoeffBlock {
             block: self,
@@ -724,21 +502,18 @@ impl LumaCoeffBlock {
     }
 }
 
-impl core::ops::Deref for CoeffBlock<'_> {
+impl<'a> CoeffBlock<'a> {
+    crate_getters! {
+        /// Pairs a block with its coefficients.
+        pub fn new(block: &'a LumaCoeffBlock, arena: &'a [i32]) -> Res<Self> => Ok(Self { block, quant: arena.get(block.quant_range()).ok_or(E::CoeffSpanOutOfRange)? });
+        fn dense_len(self) -> usize => self.quant.len().saturating_add(usize::from(self.zero_tail));
+    }
+}
+impl Deref for CoeffBlock<'_> {
     type Target = LumaCoeffBlock;
-
     fn deref(&self) -> &Self::Target {
         self.block
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PositionedLumaCoeffBlock {
-    pub(crate) x: u32,
-    pub(crate) y: u32,
-    pub(crate) tx_size: u8,
-    pub(crate) middle: bool,
-    pub(crate) coeffs: LumaCoeffBlock,
 }
 
 impl PositionedLumaCoeffBlock {
@@ -748,18 +523,14 @@ impl PositionedLumaCoeffBlock {
         tx_size: usize,
         middle: bool,
         coeffs: LumaCoeffBlock,
-    ) -> Result<Self, GeneralIntraResidualError> {
-        let coordinate = |_| GeneralIntraResidualError::InvalidReconstructionState {
-            context: "transform unit coordinate",
-        };
+    ) -> Res<Self> {
+        let coord = |_| invalid_reconstruction_state_error("transform unit coordinate");
         Ok(Self {
-            x: u32::try_from(x).map_err(coordinate)?,
-            y: u32::try_from(y).map_err(coordinate)?,
-            tx_size: u8::try_from(tx_size).map_err(|_| {
-                GeneralIntraResidualError::TransformPartitionGeometry {
-                    table: "Tx_Width_Log2",
-                    index: tx_size,
-                }
+            x: u32::try_from(x).map_err(coord)?,
+            y: u32::try_from(y).map_err(coord)?,
+            tx_size: u8::try_from(tx_size).map_err(|_| E::TransformPartitionGeometry {
+                table: "Tx_Width_Log2",
+                index: tx_size,
             })?,
             middle,
             coeffs,
@@ -767,276 +538,118 @@ impl PositionedLumaCoeffBlock {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum GeneralIntraResidualError {
-    #[error("transform block coefficient span lies outside its row arena")]
-    CoeffSpanOutOfRange,
-    #[error("general intra luma coefficient context state failed: {source}")]
-    CoeffContextState { source: TileCoeffStateError },
-    #[error("general intra luma staged nonzero EOB read failed: {source}")]
-    NonZeroStart { source: CoeffLoopContextError },
-    #[error("general intra luma staged nonzero coefficient pass failed: {source}")]
-    StagedNonZeroPass { source: CoeffOrdinaryBranchError },
-    #[error("general intra luma staged FSC coefficient pass failed: {source}")]
-    StagedFscPass { source: CoeffFscBranchError },
-    #[error("general intra luma transform partition symbol read failed: {source}")]
-    TransformPartitionRead { source: BlockSymbolTraceReadError },
-    #[error("general intra luma transform partition table {table} has invalid index {index}")]
-    TransformPartitionGeometry { table: &'static str, index: usize },
-    #[error("general intra luma transform partition produced invalid dimensions {width}x{height}")]
-    InvalidTransformPartitionDimensions { width: usize, height: usize },
-    #[error("general intra luma transform_type symbol read failed: {source}")]
-    TransformTypeRead { source: BlockSymbolTraceReadError },
-    #[error("general intra luma palette token symbol read failed: {source}")]
-    PaletteSymbolRead { source: BlockSymbolTraceReadError },
-    #[error("general intra luma palette token literal read failed for {reason}: {source}")]
-    PaletteLiteral {
-        reason: &'static str,
-        source: CoreError,
-    },
-    #[error("general intra luma palette identity-row copy is invalid on the first row")]
-    PaletteInvalidIdentityRow,
-    #[error(
-        "general intra luma palette color index {color_index} is outside palette size {palette_size}"
-    )]
-    PaletteColorIndex {
-        color_index: usize,
-        palette_size: usize,
-    },
-    #[error("general intra reconstruction state is invalid: {context}")]
-    InvalidReconstructionState { context: &'static str },
-    #[error("general intra luma reconstruction expected {expected} quant entries, got {actual}")]
-    QuantLength { expected: usize, actual: usize },
-    #[error("general intra reconstruction expected {expected} prediction samples, got {actual}")]
-    PredictionLength { expected: usize, actual: usize },
-    #[error("general intra luma reconstruction failed: {source}")]
-    Reconstruct {
-        #[from]
-        source: ReconError,
-    },
-    #[error("general intra directional edge state is invalid")]
-    InvalidDirectionalEdgeState,
-}
-
-fn coeff_ctx_err(source: TileCoeffStateError) -> GeneralIntraResidualError {
-    GeneralIntraResidualError::CoeffContextState { source }
-}
-
-pub fn luma_partition_record_fills_block(
-    block_fills_residual: bool,
-    record_count: usize,
-    record: LumaTransformPartitionRecord,
-    start_x: usize,
-    start_y: usize,
-) -> bool {
-    block_fills_residual && record_count == 1 && record.x == start_x && record.y == start_y
-}
-
-pub fn luma_transform_record_starts_in_frame(
-    record: &LumaTransformPartitionRecord,
-    frame_width: usize,
-    frame_height: usize,
-) -> bool {
-    record.x < frame_width && record.y < frame_height
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LumaTransformPartitionRecord {
-    pub x: usize,
-    pub y: usize,
-    pub tx_size: usize,
-    pub middle: bool,
-}
-
 pub(crate) fn read_intra_luma_tx_partition(
-    work_unit: &mut DecodeTileWorkUnit,
+    wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
-    context: LumaTransformPartitionContext,
+    ctx: LumaTransformPartitionContext,
     fsc_mode: bool,
-) -> Result<LumaTxPartition, GeneralIntraResidualError> {
-    let Some((allow_horz, allow_vert)) = luma_tx_partition_allows(context)? else {
+) -> Res<LumaTxPartition> {
+    let Some((horz, vert)) = luma_tx_partition_allows(ctx)? else {
         return Ok(LumaTxPartition::None);
     };
-    let reduced_tx_part_set = work_unit.coeff_frame_facts().reduced_tx_part_set();
+    let reduced = wu.coeff_frame_facts().reduced_tx_part_set();
     read_luma_tx_partition_type(
-        work_unit.cdf_mut().tile_cdfs_mut(),
+        wu.cdf_mut().tile_cdfs_mut(),
         symbols,
-        context.block_size().index(),
+        ctx.block_size().index(),
         fsc_mode,
         false,
-        allow_horz,
-        allow_vert,
-        reduced_tx_part_set,
+        horz,
+        vert,
+        reduced,
     )
 }
 
-/// The § 5.20.6.3 `(allowHorz, allowVert)` of a block that reads
-/// `tx_do_partition`, or `None` when the block codes no partition symbol.
 #[inline]
-pub fn luma_tx_partition_allows(
-    context: LumaTransformPartitionContext,
-) -> Result<Option<(bool, bool)>, GeneralIntraResidualError> {
-    let mi_size = context.block_size().index();
-    if mi_size == BLOCK_4X4 {
+pub fn luma_tx_partition_allows(ctx: LumaTransformPartitionContext) -> Res<Option<(bool, bool)>> {
+    let mi = ctx.block_size().index();
+    if mi == BLOCK_4X4 {
         return Ok(None);
     }
-    let block_width =
-        block_size_table_usize(&NUM_4X4_BLOCKS_WIDE, "Num_4x4_Blocks_Wide", mi_size)? * MI_SIZE;
-    let block_height =
-        block_size_table_usize(&NUM_4X4_BLOCKS_HIGH, "Num_4x4_Blocks_High", mi_size)? * MI_SIZE;
-    if (block_width >> 6) > 1 || (block_height >> 6) > 1 {
+    let bw = block_size_table_usize(&NUM_4X4_BLOCKS_WIDE, "Num_4x4_Blocks_Wide", mi)? * MI_SIZE;
+    let bh = block_size_table_usize(&NUM_4X4_BLOCKS_HIGH, "Num_4x4_Blocks_High", mi)? * MI_SIZE;
+    if (bw >> 6) > 1 || (bh >> 6) > 1 {
         return Ok(None);
     }
-    let (tx_width, tx_height) = tx_size_dimensions(context.max_tx_size())?;
-    let allow_horz = tx_height > MI_SIZE;
-    let allow_vert = tx_width > MI_SIZE;
-    Ok((allow_horz || allow_vert).then_some((allow_horz, allow_vert)))
+    let (tw, th) = tx_size_dimensions(ctx.max_tx_size())?;
+    let (ah, av) = (th > MI_SIZE, tw > MI_SIZE);
+    Ok((ah || av).then_some((ah, av)))
 }
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn read_luma_tx_partition_type(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-    mi_size: usize,
+    mi: usize,
     fsc_mode: bool,
     is_inter: bool,
     allow_horz: bool,
     allow_vert: bool,
-    reduced_tx_part_set: bool,
-) -> Result<LumaTxPartition, GeneralIntraResidualError> {
-    let txfm_split_group = block_size_table_usize(
+    reduced: bool,
+) -> Res<LumaTxPartition> {
+    let read_p = |c: &mut TileCdfSubset, s: &mut SymbolDecoder<'_>, sel| {
+        c.read_block_symbol(sel, s)
+            .map_err(|source| E::TransformPartitionRead { source })
+    };
+    let (fsc, inter) = (usize::from(fsc_mode), usize::from(is_inter));
+    let grp = block_size_table_usize(
         &SIZE_TO_TX_PART_GROUP_LOOKUP,
         "Size_To_Tx_Part_Group_Lookup",
-        mi_size,
+        mi,
     )?;
-    let fsc_mode = usize::from(fsc_mode);
-    let is_inter = usize::from(is_inter);
-    let do_partition = cdfs
-        .read_block_symbol(
-            TileCdfSelector::TxDoPartition {
-                fsc_mode,
-                is_inter,
-                txfm_split_group,
-            },
-            symbols,
-        )
-        .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?
-        != 0;
-    if !do_partition {
+    if read_p(
+        cdfs,
+        symbols,
+        S::TxDoPartition {
+            fsc_mode: fsc,
+            is_inter: inter,
+            txfm_split_group: grp,
+        },
+    )? == 0
+    {
         return Ok(LumaTxPartition::None);
     }
     if allow_horz && allow_vert {
         let ctx = block_size_table_usize(
             &SIZE_TO_TX_TYPE_GROUP_VERT_AND_HORZ,
             "Size_To_Tx_Type_Group_Vert_And_Horz",
-            mi_size,
+            mi,
         )?;
-        let symbol = cdfs
-            .read_block_symbol(
-                TileCdfSelector::TxPartitionType {
-                    fsc_mode,
-                    is_inter,
-                    ctx,
-                    reduced: reduced_tx_part_set,
-                },
-                symbols,
-            )
-            .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?;
-        return Ok(LumaTxPartition::from_partition_type_symbol(symbol));
+        return Ok(LumaTxPartition::from_partition_type_symbol(read_p(
+            cdfs,
+            symbols,
+            S::TxPartitionType {
+                fsc_mode: fsc,
+                is_inter: inter,
+                ctx,
+                reduced,
+            },
+        )?));
     }
-    let vert_or_horz_group = block_size_table_usize(
+    let vh = block_size_table_usize(
         &SIZE_TO_TX_TYPE_GROUP_VERT_OR_HORZ,
         "Size_To_Tx_Type_Group_Vert_Or_Horz",
-        mi_size,
+        mi,
     )?;
-    if vert_or_horz_group > 0 {
-        let tx_2or3 = if reduced_tx_part_set {
-            0
-        } else {
-            cdfs.read_block_symbol(
-                TileCdfSelector::Tx2Or3PartitionType {
-                    fsc_mode,
-                    is_inter,
-                    ctx: vert_or_horz_group - 1,
-                },
-                symbols,
-            )
-            .map_err(|source| GeneralIntraResidualError::TransformPartitionRead { source })?
-        };
-        return Ok(if allow_horz {
-            if tx_2or3 != 0 {
-                LumaTxPartition::Horz4
-            } else {
-                LumaTxPartition::Horz
-            }
-        } else if tx_2or3 != 0 {
-            LumaTxPartition::Vert4
-        } else {
-            LumaTxPartition::Vert
-        });
-    }
-    Ok(if allow_horz {
-        LumaTxPartition::Horz
-    } else {
-        LumaTxPartition::Vert
+    let split4 = vh > 0
+        && !reduced
+        && read_p(
+            cdfs,
+            symbols,
+            S::Tx2Or3PartitionType {
+                fsc_mode: fsc,
+                is_inter: inter,
+                ctx: vh - 1,
+            },
+        )? != 0;
+    Ok(match (allow_horz, split4) {
+        (true, true) => LumaTxPartition::Horz4,
+        (true, false) => LumaTxPartition::Horz,
+        (false, true) => LumaTxPartition::Vert4,
+        (false, false) => LumaTxPartition::Vert,
     })
 }
 
-pub fn luma_transform_records_for_partition(
-    start_x: usize,
-    start_y: usize,
-    tx_size: usize,
-    tx_partition: LumaTxPartition,
-) -> Result<LumaTransformPartitionUnits, GeneralIntraResidualError> {
-    LumaTransformPartitionUnits::new(
-        start_x & !(MI_SIZE - 1),
-        start_y & !(MI_SIZE - 1),
-        tx_size,
-        tx_partition,
-    )
-}
-
-pub fn block_size_table_usize(
-    table: &[i32],
-    table_name: &'static str,
-    index: usize,
-) -> Result<usize, GeneralIntraResidualError> {
-    let Some(&value) = table.get(index) else {
-        return Err(GeneralIntraResidualError::TransformPartitionGeometry {
-            table: table_name,
-            index,
-        });
-    };
-    usize::try_from(value).map_err(|_| GeneralIntraResidualError::TransformPartitionGeometry {
-        table: table_name,
-        index,
-    })
-}
-
-/// One transform block of a plane residual (§ 5.20.7.27), at plane sample
-/// position `(x, y)`.
-#[derive(Clone, Copy, Debug)]
-pub struct PlaneCoeffBlock {
-    pub(crate) plane: usize,
-    pub(crate) tx_size: usize,
-    pub(crate) x: usize,
-    pub(crate) y: usize,
-    pub(crate) tx_fills_block: bool,
-    pub(crate) eob_u_nonzero: bool,
-    pub(crate) uv_mode: usize,
-    pub(crate) angle_delta_uv: i32,
-    pub(crate) chroma_inter_tx_type: usize,
-    pub(crate) is_inter: bool,
-    pub(crate) fsc_mode: bool,
-    pub(crate) txb_skip_fsc_mode: bool,
-    pub(crate) cctx_allowed: bool,
-    pub(crate) policy: TransformToolResidualPolicy,
-    /// The § 5.9.12 `LosslessArray` entry of the block's segment, `None`
-    /// for a segment outside it.
-    pub(crate) segment_lossless: Option<bool>,
-}
-
-/// Reads `all_zero` and, for a nonzero block, its coefficients into `arena`.
 #[cfg(feature = "block-evidence")]
 #[expect(
     clippy::inline_always,
@@ -1044,35 +657,34 @@ pub struct PlaneCoeffBlock {
 )]
 #[inline(always)]
 pub(crate) fn decode_general_intra_plane_coeffs_observed(
-    work_unit: &mut DecodeTileWorkUnit,
+    wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
-    context: &mut TileCoeffContextState,
+    ctx: &mut TileCoeffContextState,
     arena: &mut Vec<i32>,
     block: &PlaneCoeffBlock,
-) -> Result<LumaCoeffBlock, GeneralIntraResidualError> {
-    let scoped = work_unit.entropy_transform.is_some_and(|transform| {
-        let tx_size = plane_coeff_tx_size(block, block.segment_lossless.unwrap_or(false));
-        transform.plane.index() == block.plane
-            && transform.coded.x() == block.x
-            && transform.coded.y() == block.y
-            && Some(transform.coded.width()) == TX_WIDTH.get(tx_size).map(|width| *width as usize)
-            && Some(transform.coded.height())
-                == TX_HEIGHT.get(tx_size).map(|height| *height as usize)
+) -> Res<LumaCoeffBlock> {
+    let tx_size = plane_coeff_tx_size(block, block.segment_lossless.unwrap_or(false));
+    let scoped = wu.entropy_transform.is_some_and(|t| {
+        t.plane.index() == block.plane
+            && t.coded.x() == block.x
+            && t.coded.y() == block.y
+            && Some(t.coded.width()) == TX_WIDTH.get(tx_size).map(|&w| w as usize)
+            && Some(t.coded.height()) == TX_HEIGHT.get(tx_size).map(|&h| h as usize)
     });
     if scoped {
         symbols.set_entropy_observation_active(true);
     }
-    let record_transform = symbols.observes_entropy();
-    if record_transform {
+    let rec = symbols.observes_entropy();
+    if rec {
         let _ = symbols.replace_entropy_scope_tag(Some([
             block.plane as u32,
             block.x as u32,
             block.y as u32,
-            plane_coeff_tx_size(block, block.segment_lossless.unwrap_or(false)) as u32,
+            tx_size as u32,
         ]));
     }
-    let result = decode_general_intra_plane_coeffs(work_unit, symbols, context, arena, block);
-    if record_transform {
+    let result = decode_general_intra_plane_coeffs(wu, symbols, ctx, arena, block);
+    if rec {
         let _ = symbols.replace_entropy_scope_tag(None);
     }
     if scoped {
@@ -1081,28 +693,18 @@ pub(crate) fn decode_general_intra_plane_coeffs_observed(
     result
 }
 
-#[inline]
-fn plane_coeff_tx_size(block: &PlaneCoeffBlock, lossless: bool) -> usize {
-    if lossless && !block.is_inter && !block.fsc_mode {
-        TX_4X4
-    } else {
-        block.tx_size
-    }
-}
-
-/// Reads one plane's coefficients into the arena.
 #[expect(
     clippy::inline_always,
     reason = "measured: the caller's descriptor stays in its frame"
 )]
 #[inline(always)]
 pub(crate) fn decode_general_intra_plane_coeffs(
-    work_unit: &mut DecodeTileWorkUnit,
+    wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
     context: &mut TileCoeffContextState,
     arena: &mut Vec<i32>,
     block: &PlaneCoeffBlock,
-) -> Result<LumaCoeffBlock, GeneralIntraResidualError> {
+) -> Res<LumaCoeffBlock> {
     let lossless = block.segment_lossless.unwrap_or(false);
     let tx_size = plane_coeff_tx_size(block, lossless);
     let Some(tx) = TX_GEOMETRY.get(tx_size) else {
@@ -1113,42 +715,38 @@ pub(crate) fn decode_general_intra_plane_coeffs(
             block.plane,
             [block.x >> 2, block.y >> 2, tx.w4.into(), tx.h4.into()],
         )
-        .map_err(coeff_ctx_err)?;
+        .map_err(|source| E::CoeffContextState { source })?;
     let ctx = txb_skip_ctx(
         context,
         &lines,
         [
             block.tx_fills_block,
             block.eob_u_nonzero,
-            block.fsc_mode && work_unit.coeff_frame_facts().enable_fsc,
+            block.fsc_mode && wu.coeff_frame_facts().enable_fsc,
         ],
     );
-    let cdfs = work_unit.cdf.tile_cdfs_mut();
+    let cdfs = wu.cdf.tile_cdfs_mut();
     let rows = cdfs.coeff_rows_mut();
     #[cfg(feature = "block-evidence")]
     if symbols.observes_entropy() {
         use splot_core::symbol::EntropySyntax;
-
-        let syntax = if block.plane == 2 {
+        let syn = if block.plane == 2 {
             EntropySyntax::new("all_zero", "v_txb_skip_ctx", [ctx as u16, 0, 0])
         } else {
-            let plane_type = usize::from(block.is_inter || block.txb_skip_fsc_mode);
+            let pt = usize::from(block.is_inter || block.txb_skip_fsc_mode);
             EntropySyntax::new(
                 "all_zero",
                 "plane_type,tx_size_ctx,txb_skip_ctx",
-                [plane_type as u16, u16::from(tx.size_ctx), ctx as u16],
+                [pt as u16, u16::from(tx.size_ctx), ctx as u16],
             )
         };
-        symbols.annotate_entropy(syntax);
+        symbols.annotate_entropy(syn);
     }
     let row = if block.plane == 2 {
         row_at(rows.v_txb_skip(), ctx)
     } else {
-        let plane_type = usize::from(block.is_inter || block.txb_skip_fsc_mode);
-        row_at(
-            row_at(row_at(rows.txb_skip(), plane_type), tx.size_ctx.into()),
-            ctx,
-        )
+        let pt = usize::from(block.is_inter || block.txb_skip_fsc_mode);
+        row_at(row_at(row_at(rows.txb_skip(), pt), tx.size_ctx.into()), ctx)
     };
     if read_row(symbols, row) != 0 {
         context.commit_block(&lines, 0, 0);
@@ -1160,7 +758,7 @@ pub(crate) fn decode_general_intra_plane_coeffs(
     }
     decode_nonzero_plane_coeffs(
         cdfs,
-        &work_unit.coeff_frame_facts,
+        &wu.coeff_frame_facts,
         symbols,
         context,
         arena,
@@ -1169,7 +767,6 @@ pub(crate) fn decode_general_intra_plane_coeffs(
     )
 }
 
-/// The § 8.3.2 `all_zero` CDF of the transform block at `[x4, y4, w4, h4]` (plane 4x4 units).
 #[expect(clippy::too_many_arguments)]
 #[inline]
 pub fn txb_skip_selector(
@@ -1181,13 +778,13 @@ pub fn txb_skip_selector(
     eob_u_nonzero: bool,
     txb_skip_intra_inter: usize,
     fsc_active: bool,
-) -> Result<TileCdfSelector, TileCoeffStateError> {
+) -> Result<S, TileCoeffStateError> {
     let lines = context.block_lines(plane, block)?;
     let ctx = txb_skip_ctx(context, &lines, [tx_fills_block, eob_u_nonzero, fsc_active]);
     Ok(if plane == 2 {
-        TileCdfSelector::VTxbSkip { ctx }
+        S::VTxbSkip { ctx }
     } else {
-        TileCdfSelector::TxbSkip {
+        S::TxbSkip {
             plane_type: txb_skip_intra_inter,
             tx_size: txb_skip_tx_size_ctx(tx_size),
             ctx,
@@ -1195,17 +792,15 @@ pub fn txb_skip_selector(
     })
 }
 
-/// The `all_zero` context of [`txb_skip_selector`] from the block's checked
-/// context spans: a `v_txb_skip` context for the V plane, else a `txb_skip` one.
 #[expect(clippy::inline_always, reason = "measured: once per transform block")]
 #[inline(always)]
 fn txb_skip_ctx(
     context: &TileCoeffContextState,
     lines: &CoeffBlockLines,
-    [tx_fills_block, eob_u_nonzero, fsc_active]: [bool; 3],
+    [fills, eob_u, fsc]: [bool; 3],
 ) -> usize {
-    if lines.plane == 0 && (tx_fills_block || fsc_active) {
-        return txb_skip_ctx_luma(0, 0, tx_fills_block, fsc_active);
+    if lines.plane == 0 && (fills || fsc) {
+        return txb_skip_ctx_luma(0, 0, fills, fsc);
     }
     let [above_or, left_or] = context.line_or(lines);
     let (above_nz, left_nz) = (above_or != 0, left_or != 0);
@@ -1216,51 +811,54 @@ fn txb_skip_ctx(
             false,
             false,
         ),
-        2 => v_txb_skip_ctx(above_nz, left_nz, !tx_fills_block, eob_u_nonzero),
+        2 => v_txb_skip_ctx(above_nz, left_nz, !fills, eob_u),
         _ => usize::from(above_nz) + usize::from(left_nz) + 6,
     }
 }
 
-/// The nonzero path of [`decode_general_intra_plane_coeffs`], out of line so
-/// an `all_zero` block skips its frame.
 #[inline(never)]
 fn decode_nonzero_plane_coeffs(
     cdfs: &mut TileCdfSubset,
-    frame_facts: &TileCoeffFrameFacts,
+    facts: &TileCoeffFrameFacts,
     symbols: &mut SymbolDecoder<'_>,
     context: &mut TileCoeffContextState,
     arena: &mut Vec<i32>,
     block: &PlaneCoeffBlock,
-    (tx, tx_size, segment_lossless, lines): (
+    (tx, tx_size, seg_lossless, lines): (
         &'static TxGeometry,
         usize,
         Option<bool>,
         &CoeffBlockLines,
     ),
-) -> Result<LumaCoeffBlock, GeneralIntraResidualError> {
-    let plane = block.plane;
-    let geometry = CoeffOrdinaryTxSizeGeometryConfig { plane, tx_size };
+) -> Res<LumaCoeffBlock> {
+    let (plane, geom) = (
+        block.plane,
+        CoeffOrdinaryTxSizeGeometryConfig {
+            plane: block.plane,
+            tx_size,
+        },
+    );
     let start = read_nonzero_coeff_block_start(cdfs, symbols, tx, plane, block.is_inter)
-        .map_err(|source| GeneralIntraResidualError::NonZeroStart { source })?;
+        .map_err(|source| E::NonZeroStart { source })?;
     let eob = start.eob_read();
-    let lossless = segment_lossless
-        .ok_or_else(|| invalid_reconstruction_state_error("residual segment id"))?;
+    let lossless =
+        seg_lossless.ok_or_else(|| invalid_reconstruction_state_error("residual segment id"))?;
     let tx_set = if lossless {
         0
     } else {
         transform_set_from_flags(
-            frame_facts.reduced_tx_set,
-            frame_facts.enable_chroma_dctonly,
+            facts.reduced_tx_set,
+            facts.enable_chroma_dctonly,
             plane,
             tx_size,
             block.is_inter,
         )?
     };
-    let metadata = ensure_transform_tool_residual_handoff(
+    let meta = ensure_transform_tool_residual_handoff(
         cdfs,
         symbols,
         TransformToolResidualInput {
-            frame_facts,
+            frame_facts: facts,
             plane,
             tx_size,
             tx_set,
@@ -1272,38 +870,32 @@ fn decode_nonzero_plane_coeffs(
             luma_transform_type_context: block.policy.luma,
         },
     )?;
-    let use_fsc = frame_facts.enable_fsc
-        && metadata.luma_tx_type == IDTX
+    let use_fsc = facts.enable_fsc
+        && meta.luma_tx_type == IDTX
         && plane == 0
         && (block.fsc_mode || block.is_inter);
-    let mut base_config = staged_transform_tool_lossless_base_config(
-        frame_facts,
+    let mut cfg = staged_transform_tool_lossless_base_config(
+        facts,
         plane,
         block.uv_mode,
         block.angle_delta_uv,
         block.chroma_inter_tx_type,
         lossless,
-        metadata,
+        meta,
     );
     if use_fsc {
-        base_config.use_tcq = false;
+        cfg.use_tcq = false;
     }
-    let plane_tx_type = staged_transform_tool_plane_tx_type(
-        geometry,
-        block.is_inter,
-        lossless,
-        tx_set,
-        base_config,
-    )?;
-    let start_idx = arena.len();
-    let coeff_count = start.coeff_count();
+    let plane_tx_type =
+        staged_transform_tool_plane_tx_type(geom, block.is_inter, lossless, tx_set, cfg)?;
+    let (start_idx, coeff_count) = (arena.len(), start.coeff_count());
     let scan_order =
-        !use_fsc && plane == 0 && metadata.intra_ist.is_some_and(|ist| ist.sec_tx_type != 0);
+        !use_fsc && plane == 0 && meta.intra_ist.is_some_and(|ist| ist.sec_tx_type != 0);
     #[cfg(feature = "block-evidence")]
     let coding;
     if use_fsc {
         arena.resize(start_idx + coeff_count, 0);
-        let quant_end = decode_fsc_transform_block(
+        let qend = decode_fsc_transform_block(
             context,
             cdfs,
             symbols,
@@ -1311,21 +903,24 @@ fn decode_nonzero_plane_coeffs(
             lines,
             &mut arena[start_idx..],
         );
-        arena.truncate(start_idx + quant_end.as_ref().map_or(0, |&end| end));
-        quant_end.map_err(|source| GeneralIntraResidualError::StagedFscPass { source })?;
+        arena.truncate(start_idx + qend.as_ref().map_or(0, |&end| end));
+        qend.map_err(|source| E::StagedFscPass { source })?;
         #[cfg(feature = "block-evidence")]
         {
             coding = CoefficientCoding::ForwardSkip;
         }
     } else {
         let tx_class = splot_recon::tx_class(plane_tx_type);
-        let extent = if scan_order {
-            eob
-        } else {
-            scan_extent(tx_class, tx, eob)
-        };
-        arena.resize(start_idx + extent, 0);
-        let quant_end = decode_ordinary_transform_block(
+        arena.resize(
+            start_idx
+                + if scan_order {
+                    eob
+                } else {
+                    scan_extent(tx_class, tx, eob)
+                },
+            0,
+        );
+        let qend = decode_ordinary_transform_block(
             context,
             cdfs,
             symbols,
@@ -1335,18 +930,17 @@ fn decode_nonzero_plane_coeffs(
                 lines,
                 tx_class,
                 scan_order,
-                parity_hiding: base_config.parity_hiding,
-                use_tcq: base_config.use_tcq,
+                parity_hiding: cfg.parity_hiding,
+                use_tcq: cfg.use_tcq,
                 lossless,
             },
             &mut arena[start_idx..],
         );
         #[cfg(feature = "block-evidence")]
         {
-            arena.truncate(start_idx + quant_end.as_ref().map_or(0, |block| block.quant_end));
-            let ordinary = quant_end
-                .map_err(|source| GeneralIntraResidualError::StagedNonZeroPass { source })?;
-            coding = if ordinary.dc_parity_hidden {
+            arena.truncate(start_idx + qend.as_ref().map_or(0, |b| b.quant_end));
+            let ord = qend.map_err(|source| E::StagedNonZeroPass { source })?;
+            coding = if ord.dc_parity_hidden {
                 CoefficientCoding::HiddenDcParity
             } else {
                 CoefficientCoding::Ordinary
@@ -1354,16 +948,16 @@ fn decode_nonzero_plane_coeffs(
         }
         #[cfg(not(feature = "block-evidence"))]
         {
-            arena.truncate(start_idx + quant_end.as_ref().map_or(0, |&end| end));
-            quant_end.map_err(|source| GeneralIntraResidualError::StagedNonZeroPass { source })?;
+            arena.truncate(start_idx + qend.as_ref().map_or(0, |&end| end));
+            qend.map_err(|source| E::StagedNonZeroPass { source })?;
         }
     }
     LumaCoeffBlock {
         eob: eob as u16,
-        intra_ist: metadata.intra_ist,
+        intra_ist: meta.intra_ist,
         scan_order,
-        cctx_type: metadata.cctx_type.map(|cctx| cctx as u8),
-        use_tcq: base_config.use_tcq,
+        cctx_type: meta.cctx_type.map(|c| c as u8),
+        use_tcq: cfg.use_tcq,
         #[cfg(feature = "block-evidence")]
         coding,
         ..LumaCoeffBlock::empty(plane_tx_type, lossless)
@@ -1373,91 +967,51 @@ fn decode_nonzero_plane_coeffs(
 }
 
 fn staged_transform_tool_lossless_base_config(
-    frame_facts: &TileCoeffFrameFacts,
+    facts: &TileCoeffFrameFacts,
     plane: usize,
     uv_mode: usize,
     angle_delta_uv: i32,
     chroma_inter_tx_type: usize,
     lossless: bool,
-    metadata: TransformToolResidualMetadata,
+    meta: TransformToolResidualMetadata,
 ) -> CoeffOrdinaryBranchTxSetBaseConfig {
-    let luma_tx_class = splot_recon::tx_class(metadata.luma_tx_type);
-    let luma_transform_block = plane == 0;
-    let parity_hiding = frame_facts.allow_parity_hiding
-        && !lossless
-        && luma_transform_block
-        && metadata.luma_tx_type != IDTX;
-    let use_tcq = frame_facts.allow_tcq
-        && !lossless
-        && luma_transform_block
-        && luma_tx_class == TransformClass::TwoD;
+    let luma_lossy = !lossless && plane == 0;
     CoeffOrdinaryBranchTxSetBaseConfig {
-        enable_chroma_dctonly: frame_facts.enable_chroma_dctonly,
+        enable_chroma_dctonly: facts.enable_chroma_dctonly,
         uv_mode,
         angle_delta_uv,
-        luma_tx_type: metadata.luma_tx_type,
+        luma_tx_type: meta.luma_tx_type,
         chroma_inter_tx_type,
-        parity_hiding,
-        use_tcq,
+        parity_hiding: facts.allow_parity_hiding && luma_lossy && meta.luma_tx_type != IDTX,
+        use_tcq: facts.allow_tcq
+            && luma_lossy
+            && splot_recon::tx_class(meta.luma_tx_type) == TransformClass::TwoD,
     }
 }
 
 #[inline]
 fn staged_transform_tool_plane_tx_type(
-    geometry: CoeffOrdinaryTxSizeGeometryConfig,
+    geom: CoeffOrdinaryTxSizeGeometryConfig,
     is_inter: bool,
     lossless: bool,
     tx_set: usize,
-    base_config: CoeffOrdinaryBranchTxSetBaseConfig,
-) -> Result<usize, GeneralIntraResidualError> {
+    b: CoeffOrdinaryBranchTxSetBaseConfig,
+) -> Res<usize> {
     if lossless {
-        return Ok(lossless_plane_tx_type(geometry, is_inter, base_config));
+        return Ok(lossless_plane_tx_type(geom, is_inter, b));
     }
-    let mode_to_txfm = CoeffOrdinaryBranchModeToTxfmBaseConfig {
+    let cfg = CoeffOrdinaryBranchModeToTxfmBaseConfig {
         tx_set,
-        uv_mode: base_config.uv_mode,
-        angle_delta_uv: base_config.angle_delta_uv,
-        luma_tx_type: base_config.luma_tx_type,
-        chroma_inter_tx_type: base_config.chroma_inter_tx_type,
-        enable_chroma_dctonly: base_config.enable_chroma_dctonly,
-        parity_hiding: base_config.parity_hiding,
-        use_tcq: base_config.use_tcq,
+        uv_mode: b.uv_mode,
+        angle_delta_uv: b.angle_delta_uv,
+        luma_tx_type: b.luma_tx_type,
+        chroma_inter_tx_type: b.chroma_inter_tx_type,
+        enable_chroma_dctonly: b.enable_chroma_dctonly,
+        parity_hiding: b.parity_hiding,
+        use_tcq: b.use_tcq,
     };
-    resolve_mode_to_txfm_plane_tx_type(geometry, is_inter, mode_to_txfm)
-        .map_err(|source| GeneralIntraResidualError::StagedNonZeroPass { source })
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct TransformToolResidualMetadata {
-    intra_ist: Option<IntraIstSyntax>,
-    luma_tx_type: usize,
-    cctx_type: Option<usize>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct TransformToolResidualInput<'f> {
-    frame_facts: &'f TileCoeffFrameFacts,
-    plane: usize,
-    tx_size: usize,
-    /// The block's transform set; unused for a lossless block.
-    tx_set: usize,
-    is_inter: bool,
-    lossless: bool,
-    fsc_mode: bool,
-    eob: usize,
-    cctx_allowed: bool,
-    luma_transform_type_context: Option<LumaTransformTypeContext>,
-}
-
-/// § 5.20.7.27 `is_cctx_allowed` block-geometry clause: cross-chroma transforms
-/// stay available for 4:2:0 and for chroma plane residual blocks under 32
-/// samples in either dimension.
-pub const fn is_cctx_geometry_allowed(
-    is_420: bool,
-    plane_width: usize,
-    plane_height: usize,
-) -> bool {
-    is_420 || plane_width < 32 || plane_height < 32
+    resolve_mode_to_txfm_plane_tx_type(geom, is_inter, cfg)
+        .map_err(|source| E::StagedNonZeroPass { source })
 }
 
 #[expect(clippy::inline_always, reason = "measured: once per nonzero block")]
@@ -1466,112 +1020,106 @@ fn ensure_transform_tool_residual_handoff(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     input: TransformToolResidualInput<'_>,
-) -> Result<TransformToolResidualMetadata, GeneralIntraResidualError> {
-    let frame_facts = input.frame_facts;
-    let plane = input.plane;
-    let tx_size = input.tx_size;
-    let is_inter = input.is_inter;
-    let lossless = input.lossless;
-    let eob = input.eob;
-    let mut metadata = TransformToolResidualMetadata {
+) -> Res<TransformToolResidualMetadata> {
+    let (facts, plane, tx_size, is_inter, lossless, eob) = (
+        input.frame_facts,
+        input.plane,
+        input.tx_size,
+        input.is_inter,
+        input.lossless,
+        input.eob,
+    );
+    let mut meta = TransformToolResidualMetadata {
         luma_tx_type: DCT_DCT,
-        ..TransformToolResidualMetadata::default()
+        ..Default::default()
     };
-    if plane == 1
-        && frame_facts.enable_cctx
-        && !lossless
-        && input.cctx_allowed
-        && (is_inter || eob != 1)
+    if plane == 1 && facts.enable_cctx && !lossless && input.cctx_allowed && (is_inter || eob != 1)
     {
         #[cfg(feature = "block-evidence")]
-        let transform = if symbols.observes_entropy() {
-            symbols.annotate_entropy(splot_core::symbol::EntropySyntax::new(
-                "cctx_type",
-                "",
-                [0; 3],
-            ));
-            symbols.replace_entropy_scope_tag(None)
-        } else {
-            None
-        };
-        metadata.cctx_type = Some(read_row(symbols, cdfs.block_rows_mut().cctx_type()));
+        let tag = symbols
+            .observes_entropy()
+            .then(|| {
+                symbols.annotate_entropy(splot_core::symbol::EntropySyntax::new(
+                    "cctx_type",
+                    "",
+                    [0; 3],
+                ));
+                symbols.replace_entropy_scope_tag(None)
+            })
+            .flatten();
+        meta.cctx_type = Some(read_row(symbols, cdfs.block_rows_mut().cctx_type()));
         #[cfg(feature = "block-evidence")]
-        if transform.is_some() {
-            let _ = symbols.replace_entropy_scope_tag(transform);
+        if tag.is_some() {
+            let _ = symbols.replace_entropy_scope_tag(tag);
         }
     }
     if lossless {
         if !is_inter && input.fsc_mode {
-            metadata.luma_tx_type = IDTX;
+            meta.luma_tx_type = IDTX;
         } else if is_inter && plane == 0 {
-            metadata.luma_tx_type = read_lossless_inter_plane_tx_type(cdfs, symbols, tx_size)
-                .map_err(|source| GeneralIntraResidualError::TransformTypeRead { source })?;
+            meta.luma_tx_type = read_lossless_inter_plane_tx_type(cdfs, symbols, tx_size)
+                .map_err(|source| E::TransformTypeRead { source })?;
         }
-        return Ok(metadata);
+        return Ok(meta);
     }
-    let tx_set = input.tx_set;
-    let dct_forced = dct_forced(
+    let forced = dct_forced(
         is_inter,
         plane,
         eob,
-        frame_facts.enable_chroma_dctonly,
-        frame_facts.reduced_tx_set,
-        tx_set,
+        facts.enable_chroma_dctonly,
+        facts.reduced_tx_set,
+        input.tx_set,
     );
     if !is_inter && plane == 0 && input.fsc_mode {
-        metadata.luma_tx_type = IDTX;
-    } else if !(dct_forced || plane > 0) {
-        if !is_inter && plane == 0 {
-            let luma_tx_type = read_active_luma_transform_type(
+        meta.luma_tx_type = IDTX;
+    } else if !(forced || plane > 0) {
+        meta.luma_tx_type = if !is_inter && plane == 0 {
+            read_active_luma_transform_type(
                 cdfs,
                 symbols,
                 input.luma_transform_type_context,
                 tx_size,
-                tx_set,
-            )?;
-            metadata.luma_tx_type = luma_tx_type;
+                input.tx_set,
+            )?
         } else {
-            let luma_tx_type =
-                read_active_inter_transform_type(cdfs, symbols, tx_size, tx_set, eob)?;
-            metadata.luma_tx_type = luma_tx_type;
-        }
+            read_active_inter_transform_type(cdfs, symbols, tx_size, input.tx_set, eob)?
+        };
     }
     if is_inter
         && plane == 0
-        && !lossless
-        && frame_facts.enable_inter_ist
+        && facts.enable_inter_ist
         && eob > 3
-        && metadata.luma_tx_type == DCT_DCT
+        && meta.luma_tx_type == DCT_DCT
         && inter_ist_can_read_sec_tx(tx_size, eob)?
     {
-        let tx_size_sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
-        let row = row_at(&mut cdfs.block_rows_mut().sec_tx_type()[1], tx_size_sqr);
-        let sec_tx_type = read_row(symbols, row);
-        metadata.intra_ist = Some(IntraIstSyntax {
-            sec_tx_type: sec_tx_type as u8,
+        let sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
+        let sec = read_row(
+            symbols,
+            row_at(&mut cdfs.block_rows_mut().sec_tx_type()[1], sqr),
+        );
+        meta.intra_ist = Some(IntraIstSyntax {
+            sec_tx_type: sec as u8,
             most_probable_stx_set: None,
         });
     }
     if !is_inter
         && plane == 0
-        && !lossless
-        && frame_facts.enable_intra_ist
+        && facts.enable_intra_ist
         && eob != 1
-        && intra_ist_can_read_sec_tx_type(metadata.luma_tx_type)
-        && eob <= ist_eob_limit(tx_size, metadata.luma_tx_type)?
+        && matches!(meta.luma_tx_type, DCT_DCT | ADST_ADST)
+        && eob <= ist_eob_limit(tx_size, meta.luma_tx_type)?
     {
-        metadata.intra_ist = read_intra_ist_sec_tx(
+        meta.intra_ist = read_intra_ist_sec_tx(
             cdfs,
             symbols,
             input.luma_transform_type_context,
             tx_size,
-            metadata.luma_tx_type,
+            meta.luma_tx_type,
         )?;
     }
-    Ok(metadata)
+    Ok(meta)
 }
 
-/// Whether § 5.20.8.2 infers `DCT_DCT` instead of reading a transform type.
 #[expect(
     clippy::inline_always,
     reason = "a predicate on the per-block coefficient path"
@@ -1581,234 +1129,136 @@ pub const fn dct_forced(
     is_inter: bool,
     plane: usize,
     eob: usize,
-    enable_chroma_dctonly: bool,
-    reduced_tx_set: usize,
+    chroma_dct: bool,
+    reduced: usize,
     tx_set: usize,
 ) -> bool {
     (!is_inter && plane == 0 && eob == 1)
-        || (plane > 0 && enable_chroma_dctonly)
+        || (plane > 0 && chroma_dct)
         || tx_set == TX_SET_DCTONLY
-        || (!is_inter && plane == 0 && reduced_tx_set == 2)
+        || (!is_inter && plane == 0 && reduced == 2)
 }
 
 fn read_intra_ist_sec_tx(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-    luma_context: Option<LumaTransformTypeContext>,
+    luma_ctx: Option<LumaTransformTypeContext>,
     tx_size: usize,
-    luma_tx_type: usize,
-) -> Result<Option<IntraIstSyntax>, GeneralIntraResidualError> {
-    let luma_context =
-        luma_context.ok_or_else(|| invalid_reconstruction_state_error("intra IST luma context"))?;
-    if luma_context.y_mode.is_paeth() {
+    luma_tx: usize,
+) -> Res<Option<IntraIstSyntax>> {
+    let ctx =
+        luma_ctx.ok_or_else(|| invalid_reconstruction_state_error("intra IST luma context"))?;
+    if ctx.y_mode.is_paeth() {
         return Ok(None);
     }
-
-    let tx_size_sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
+    let sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
     let rows = cdfs.block_rows_mut();
-    let sec_tx_type = read_row(symbols, row_at(&mut rows.sec_tx_type()[0], tx_size_sqr));
-    let most_probable_stx_set = if sec_tx_type == 0 {
+    let sec = read_row(symbols, row_at(&mut rows.sec_tx_type()[0], sqr));
+    let mps = if sec == 0 {
         None
-    } else if most_probable_stx_uses_adst(tx_size, luma_tx_type)? {
-        Some(read_row(symbols, rows.most_probable_stx_set_adst()))
+    } else if most_probable_stx_uses_adst(tx_size, luma_tx)? {
+        Some(read_row(symbols, rows.most_probable_stx_set_adst()) as u8)
     } else {
-        Some(read_row(symbols, rows.most_probable_stx_set()))
+        Some(read_row(symbols, rows.most_probable_stx_set()) as u8)
     };
-    let syntax = IntraIstSyntax {
-        sec_tx_type: sec_tx_type as u8,
-        most_probable_stx_set: most_probable_stx_set.map(|set| set as u8),
-    };
-    Ok(Some(syntax))
+    Ok(Some(IntraIstSyntax {
+        sec_tx_type: sec as u8,
+        most_probable_stx_set: mps,
+    }))
 }
 
-fn inter_ist_can_read_sec_tx(
-    tx_size: usize,
-    eob: usize,
-) -> Result<bool, GeneralIntraResidualError> {
-    let tx = TX_GEOMETRY
-        .get(tx_size)
-        .ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
-    Ok(tx.width >= 16 && tx.height >= 16 && eob <= IST_8X8_HEIGHT)
-}
-
-const fn intra_ist_can_read_sec_tx_type(luma_tx_type: usize) -> bool {
-    matches!(luma_tx_type, DCT_DCT | ADST_ADST)
-}
-
-fn most_probable_stx_uses_adst(
-    tx_size: usize,
-    luma_tx_type: usize,
-) -> Result<bool, GeneralIntraResidualError> {
-    let (tx_width, tx_height) = tx_size_dimensions(tx_size)?;
-    Ok(luma_tx_type == ADST_ADST && tx_width >= 8 && tx_height >= 8)
-}
-
-pub fn ist_eob_limit(tx_size: usize, tx_type: usize) -> Result<usize, GeneralIntraResidualError> {
-    let (tx_width, tx_height) = tx_size_dimensions(tx_size)?;
-    if tx_width < 8 || tx_height < 8 {
-        Ok(IST_4X4_HEIGHT)
-    } else if tx_size == TX_8X8 || tx_type == ADST_ADST {
-        Ok(IST_8X8_HEIGHT_RED)
-    } else {
-        Ok(IST_8X8_HEIGHT)
-    }
-}
-
-/// Reads the signalled intra luma transform type for `tx_set`.
-///
-/// The caller's `dct_forced` test has already excluded `TX_SET_DCTONLY` and the
-/// `reduced_tx_set == 2` intra case, so the trailing arm is `TX_SET_INTRA_1`.
 fn read_active_luma_transform_type(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-    luma_context: Option<LumaTransformTypeContext>,
+    luma_ctx: Option<LumaTransformTypeContext>,
     tx_size: usize,
     tx_set: usize,
-) -> Result<usize, GeneralIntraResidualError> {
-    let luma_context = luma_context
+) -> Res<usize> {
+    let ctx = luma_ctx
         .ok_or_else(|| invalid_reconstruction_state_error("active luma transform context"))?;
-    let tx_size_sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
+    let sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
     let rows = cdfs.block_rows_mut();
-    let intra_tx_type = match tx_set {
-        TX_SET_INTRA_2 => read_row(symbols, row_at(rows.intra_tx_type_set2(), tx_size_sqr)),
+    let sym = match tx_set {
+        TX_SET_INTRA_2 => read_row(symbols, row_at(rows.intra_tx_type_set2(), sqr)),
         TX_SET_WIDE_64 | TX_SET_HIGH_64 | TX_SET_WIDE_32 | TX_SET_HIGH_32 => {
             let shape = long_tx_set_shape(tx_set);
-            let is_long_side_dct = read_long_side_dct_symbol(rows, symbols, shape, 0);
-            let row = row_at(rows.intra_tx_type_long(), tx_size_sqr);
+            let long_dct = read_long_side_dct_symbol(rows, symbols, shape, 0);
             return Ok(long_tx_type_from_index(
                 shape,
-                is_long_side_dct,
-                read_row(symbols, row),
+                long_dct,
+                read_row(symbols, row_at(rows.intra_tx_type_long(), sqr)),
             ));
         }
-        _ => read_row(symbols, row_at(rows.intra_tx_type_set1(), tx_size_sqr)),
+        _ => read_row(symbols, row_at(rows.intra_tx_type_set1(), sqr)),
     };
-    md_idx_luma_tx_type(tx_size, luma_context, intra_tx_type)
+    md_idx_luma_tx_type(tx_size, ctx, sym)
 }
 
-/// Reads the signalled inter transform type for `tx_set`.
-///
-/// The caller's `dct_forced` test has already excluded `TX_SET_DCTONLY`, so the
-/// trailing arm is `TX_SET_DCT_IDTX_IDDCT`.
 fn read_active_inter_transform_type(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     tx_size: usize,
     tx_set: usize,
     eob: usize,
-) -> Result<usize, GeneralIntraResidualError> {
-    let tx_size_sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
+) -> Res<usize> {
+    let sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
     let ctx = inter_tx_type_long_ctx(tx_size, eob)?;
     let rows = cdfs.block_rows_mut();
-    let (inversion, index): (&[usize], usize) = match tx_set {
+    let (inv, idx): (&[usize], usize) = match tx_set {
         TX_SET_WIDE_64 | TX_SET_WIDE_32 | TX_SET_HIGH_64 | TX_SET_HIGH_32 => {
             let shape = long_tx_set_shape(tx_set);
-            let is_long_side_dct = read_long_side_dct_symbol(rows, symbols, shape, 1);
-            let row = row_at(row_at(rows.inter_tx_type_long(), ctx), tx_size_sqr);
+            let long_dct = read_long_side_dct_symbol(rows, symbols, shape, 1);
             return Ok(long_tx_type_from_index(
                 shape,
-                is_long_side_dct,
-                read_row(symbols, row),
+                long_dct,
+                read_row(symbols, row_at(row_at(rows.inter_tx_type_long(), ctx), sqr)),
             ));
         }
         TX_SET_INTER_1 => {
-            let set = read_row(
-                symbols,
-                row_at(row_at(rows.inter_tx_type_set1(), ctx), tx_size_sqr),
-            );
-            let offset = if set == 0 {
-                read_row(symbols, row_at(rows.inter_tx_type_index_set1(), ctx))
+            let set = read_row(symbols, row_at(row_at(rows.inter_tx_type_set1(), ctx), sqr));
+            let tbl = if set == 0 {
+                rows.inter_tx_type_index_set1()
             } else {
-                read_row(symbols, row_at(rows.inter_tx_type_offset_set1(), ctx))
+                rows.inter_tx_type_offset_set1()
             };
             (
                 &TX_TYPE_INTER_INV_SET1,
-                set * INTER_TX_TYPE_INDEX_COUNT + offset,
+                set * INTER_TX_TYPE_INDEX_COUNT + read_row(symbols, row_at(tbl, ctx)),
             )
         }
         TX_SET_INTER_2 => {
             let set = read_row(symbols, row_at(rows.inter_tx_type_set2(), ctx));
-            let offset = if set == 0 {
+            let idx = if set == 0 {
                 read_row(symbols, row_at(rows.inter_tx_type_index_set2(), ctx))
             } else {
                 read_row(symbols, row_at(rows.inter_tx_type_offset_set2(), ctx))
             };
             (
                 &TX_TYPE_INTER_INV_SET2,
-                set * INTER_TX_TYPE_INDEX_COUNT + offset,
+                set * INTER_TX_TYPE_INDEX_COUNT + idx,
             )
         }
-        TX_SET_DCT_IDTX => {
-            let row = row_at(row_at(rows.inter_tx_type_set3(), ctx), tx_size_sqr);
-            (&TX_TYPE_INTER_INV_SET3, read_row(symbols, row))
-        }
-        _ => {
-            let row = row_at(row_at(rows.inter_tx_type_set4(), ctx), tx_size_sqr);
-            (&TX_TYPE_INTER_INV_SET4, read_row(symbols, row))
-        }
+        TX_SET_DCT_IDTX => (
+            &TX_TYPE_INTER_INV_SET3,
+            read_row(symbols, row_at(row_at(rows.inter_tx_type_set3(), ctx), sqr)),
+        ),
+        _ => (
+            &TX_TYPE_INTER_INV_SET4,
+            read_row(symbols, row_at(row_at(rows.inter_tx_type_set4(), ctx), sqr)),
+        ),
     };
-    inversion
-        .get(index)
+    inv.get(idx)
         .copied()
         .ok_or_else(|| invalid_reconstruction_state_error("inter transform type"))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LongTxSetShape {
-    wide_or_high: usize,
-    pub long_side_dct_is_forced: bool,
-}
-
-/// Splits a long transform set into its two independent bits.
-///
-/// Only the four long sets reach here, and for those both bits are predicates
-/// over `tx_set`, so neither needs a fallible lookup.
-pub const fn long_tx_set_shape(tx_set: usize) -> LongTxSetShape {
-    LongTxSetShape {
-        wide_or_high: matches!(tx_set, TX_SET_HIGH_64 | TX_SET_HIGH_32) as usize,
-        long_side_dct_is_forced: matches!(tx_set, TX_SET_WIDE_64 | TX_SET_HIGH_64),
-    }
-}
-
-fn read_long_side_dct_symbol(
-    rows: &mut BlockCdfRows,
-    symbols: &mut SymbolDecoder<'_>,
-    shape: LongTxSetShape,
-    is_inter: usize,
-) -> usize {
-    if shape.long_side_dct_is_forced {
-        1
-    } else {
-        read_row(symbols, row_at(rows.is_long_side_dct(), is_inter))
-    }
-}
-
-/// Inverts a long transform set's `(is_long_side_dct, shape, tx_type)` triple.
-///
-/// `is_long_side_dct` and `wide_or_high` are binary, and the `IntraTxTypeLong`
-/// and `InterTxTypeLong` rows are five wide, so `tx_type` is 0..=3. Every index
-/// is therefore a literal and the lookup is total.
-pub const fn long_tx_type_from_index(
-    shape: LongTxSetShape,
-    is_long_side_dct: usize,
-    tx_type: usize,
-) -> usize {
-    TX_TYPE_INV_LONG[(is_long_side_dct != 0) as usize][(shape.wide_or_high != 0) as usize]
-        [if tx_type < 3 { tx_type } else { 3 }]
-}
-
-/// § 8.3.2 `InterTxTypeLong` context from the last coefficient position.
-///
-/// `eob` is the non-zero-block end of block, which `read_nonzero_coeff_eob` builds
-/// from a point in 1..=11. Its minimum is 1, so subtracting one is safe.
-fn inter_tx_type_long_ctx(tx_size: usize, eob: usize) -> Result<usize, GeneralIntraResidualError> {
+fn inter_tx_type_long_ctx(tx_size: usize, eob: usize) -> Res<usize> {
     let eob = eob.saturating_sub(1);
     let tx = TX_GEOMETRY
         .get(tx_size)
         .ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
     let eoby = eob >> tx.width_log2;
-    let eobx = eob - (eoby << tx.width_log2);
-    let diag = eobx + eoby;
+    let diag = (eob - (eoby << tx.width_log2)) + eoby;
     let max_diag = usize::from(tx.width) + usize::from(tx.height) - 4;
     Ok(if diag < 2 {
         1
@@ -1819,62 +1269,56 @@ fn inter_tx_type_long_ctx(tx_size: usize, eob: usize) -> Result<usize, GeneralIn
     })
 }
 
-/// Resolves the § 9 `Md_Idx_To_Type` transform type for a signalled intra index.
-///
-/// Every `Md_Idx_To_Type` entry is a transform type in 0..=14, so widening the
-/// table's `i32` to `usize` is total.
 pub fn md_idx_luma_tx_type(
     tx_size: usize,
-    luma_context: LumaTransformTypeContext,
-    intra_tx_type: usize,
-) -> Result<usize, GeneralIntraResidualError> {
+    luma_ctx: LumaTransformTypeContext,
+    intra_tx: usize,
+) -> Res<usize> {
     let size_info = tx_size_table_usize(&SIZE_CLASS, "Size_Class", tx_size)?;
-    let intra_dir = directional_intra_dir(
-        luma_context,
-        tx_size_dimensions(tx_size)?,
-        "intra transform",
-    )?;
-    let mode_row = MD_IDX_TO_TYPE
+    let dir = directional_intra_dir(luma_ctx, tx_size_dimensions(tx_size)?, "intra transform")?;
+    let row = MD_IDX_TO_TYPE
         .get(size_info)
-        .and_then(|size| size.get(intra_dir))
+        .and_then(|s| s.get(dir))
         .ok_or_else(|| invalid_reconstruction_state_error("intra transform mode"))?;
-    let tx_type = mode_row
-        .get(intra_tx_type)
-        .copied()
-        .ok_or_else(|| invalid_reconstruction_state_error("intra transform type"))?;
-    Ok(tx_type.unsigned_abs() as usize)
+    row.get(intra_tx)
+        .map(|&t| t.unsigned_abs() as usize)
+        .ok_or_else(|| invalid_reconstruction_state_error("intra transform type"))
 }
 
 pub(super) fn directional_intra_dir(
-    luma_context: LumaTransformTypeContext,
-    (tx_width, tx_height): (usize, usize),
+    ctx: LumaTransformTypeContext,
+    (tw, th): (usize, usize),
     err_ctx: &'static str,
-) -> Result<usize, GeneralIntraResidualError> {
-    let mode = luma_context.y_mode.value();
-    if !luma_context.y_mode.is_directional() {
+) -> Res<usize> {
+    let mode = ctx.y_mode.value();
+    if !ctx.y_mode.is_directional() {
         return Ok(mode);
     }
-    let mode_to_angle = MODE_TO_ANGLE
+    let angle = MODE_TO_ANGLE
         .get(mode)
         .copied()
         .ok_or_else(|| invalid_reconstruction_state_error(err_ctx))?;
-    let mrl_delta = MRL_INDEX_TO_DELTA
-        .get(usize::from(luma_context.mrl_index))
+    let mrl = MRL_INDEX_TO_DELTA
+        .get(usize::from(ctx.mrl_index))
         .copied()
         .ok_or_else(|| invalid_reconstruction_state_error(err_ctx))?;
-    let p_angle = mode_to_angle + i32::from(luma_context.angle_delta_y) * ANGLE_STEP + mrl_delta;
-    Ok(wide_angle_mapping(mode, tx_width, tx_height, p_angle))
+    Ok(wide_angle_mapping(
+        mode,
+        tw,
+        th,
+        angle + i32::from(ctx.angle_delta_y) * ANGLE_STEP + mrl,
+    ))
 }
 
-pub(crate) fn wide_angle_mapping(mode: usize, width: usize, height: usize, p_angle: i32) -> usize {
+pub(crate) fn wide_angle_mapping(mode: usize, w: usize, h: usize, p_angle: i32) -> usize {
     if WAIP_WH_RATIO_THRESHOLDS
         .iter()
-        .any(|&(scale, threshold)| is_scaled(height, width, scale) && p_angle < threshold)
+        .any(|&(s, t)| w.checked_mul(s) == Some(h) && p_angle < t)
     {
         D203_PRED
     } else if WAIP_WH_RATIO_THRESHOLDS
         .iter()
-        .any(|&(scale, threshold)| is_scaled(width, height, scale) && p_angle > 270 - threshold)
+        .any(|&(s, t)| h.checked_mul(s) == Some(w) && p_angle > 270 - t)
     {
         D45_PRED
     } else {
@@ -1882,106 +1326,55 @@ pub(crate) fn wide_angle_mapping(mode: usize, width: usize, height: usize, p_ang
     }
 }
 
-const fn is_scaled(value: usize, base: usize, factor: usize) -> bool {
-    matches!(base.checked_mul(factor), Some(scaled) if scaled == value)
-}
-
 pub fn transform_set_from_flags(
     reduced_tx_set: usize,
-    enable_chroma_dctonly: bool,
+    chroma_dct: bool,
     plane: usize,
     tx_size: usize,
     is_inter: bool,
-) -> Result<usize, GeneralIntraResidualError> {
-    let tx_size_sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
-    let tx_size_sqr_up = tx_size_table_usize(&TX_SIZE_SQR_UP, "Tx_Size_Sqr_Up", tx_size)?;
-    if tx_size_sqr_up > TX_32X32 {
-        if tx_size_sqr >= TX_32X32 {
+) -> Res<usize> {
+    let sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
+    let sqr_up = tx_size_table_usize(&TX_SIZE_SQR_UP, "Tx_Size_Sqr_Up", tx_size)?;
+    if sqr_up > TX_32X32 {
+        if sqr >= TX_32X32 {
             return Ok(TX_SET_DCTONLY);
         }
-        let (tx_width, tx_height) = tx_size_dimensions(tx_size)?;
-        return Ok(if tx_width > tx_height {
+        let (tw, th) = tx_size_dimensions(tx_size)?;
+        return Ok(if tw > th {
             TX_SET_WIDE_64
         } else {
             TX_SET_HIGH_64
         });
     }
-    if tx_size_sqr_up == TX_32X32 && tx_size_sqr != TX_32X32 {
-        let (tx_width, tx_height) = tx_size_dimensions(tx_size)?;
-        return Ok(if tx_width > tx_height {
+    if sqr_up == TX_32X32 && sqr != TX_32X32 {
+        let (tw, th) = tx_size_dimensions(tx_size)?;
+        return Ok(if tw > th {
             TX_SET_WIDE_32
         } else {
             TX_SET_HIGH_32
         });
     }
-    if !is_inter && tx_size_sqr_up == TX_32X32 {
+    if !is_inter && sqr_up == TX_32X32 {
         return Ok(TX_SET_DCTONLY);
     }
     let reduced = if plane == 0 {
         reduced_tx_set
     } else {
-        usize::from(enable_chroma_dctonly)
+        usize::from(chroma_dct)
     };
-    Ok(match (tx_size_sqr_up == TX_32X32, reduced, is_inter) {
+    Ok(match (sqr_up == TX_32X32, reduced, is_inter) {
         (true, _, true) | (_, 1 | 2, true) | (_, 2, false) => TX_SET_DCT_IDTX,
         (true, _, false) | (_, 1 | 3, false) => TX_SET_INTRA_2,
         (_, 3, true) => TX_SET_DCT_IDTX_IDDCT,
-        (_, _, true) if tx_size_sqr == 2 => TX_SET_INTER_2,
+        (_, _, true) if sqr == 2 => TX_SET_INTER_2,
         (_, _, true) => TX_SET_INTER_1,
         (_, _, false) => TX_SET_INTRA_1,
     })
 }
 
-fn tx_size_table_usize(
-    table: &[i32],
-    table_name: &'static str,
-    tx_size: usize,
-) -> Result<usize, GeneralIntraResidualError> {
-    let value = table
-        .get(tx_size)
-        .copied()
-        .ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
-    usize::try_from(value).map_err(|_| invalid_reconstruction_state_error(table_name))
-}
-
-fn tx_size_dimensions(tx_size: usize) -> Result<(usize, usize), GeneralIntraResidualError> {
-    Ok((
-        tx_size_table_usize(&TX_WIDTH, "Tx_Width", tx_size)?,
-        tx_size_table_usize(&TX_HEIGHT, "Tx_Height", tx_size)?,
-    ))
-}
-
-#[cfg(test)]
-pub fn tx_size_from_dimensions(width: usize, height: usize) -> Option<usize> {
-    if !width.is_power_of_two() || !height.is_power_of_two() {
-        return None;
-    }
-    splot_recon::tx_size_index(width.trailing_zeros(), height.trailing_zeros()).ok()
-}
-
-const fn invalid_reconstruction_state_error(context: &'static str) -> GeneralIntraResidualError {
-    GeneralIntraResidualError::InvalidReconstructionState { context }
-}
-
-const MAX_ADJUSTED_COEFFS: usize = 32 * 32;
-
-const MAX_ORIGINAL_SAMPLES: usize = 64 * 64;
-
-pub struct ResidualScratch {
-    dequant: [i32; MAX_ADJUSTED_COEFFS],
-    dequant_pair: [i32; MAX_ADJUSTED_COEFFS],
-    residual: [i32; MAX_ORIGINAL_SAMPLES],
-    transform: splot_recon::InverseTransformAddScratch,
-}
-
-thread_local! {
-    static RESIDUAL_SCRATCH: std::cell::Cell<Option<Box<ResidualScratch>>> =
-        const { std::cell::Cell::new(None) };
-}
-
 pub(crate) fn with_residual_scratch<R>(f: impl FnOnce(&mut ResidualScratch) -> R) -> R {
     RESIDUAL_SCRATCH.with(|cell| {
-        let mut scratch = cell.take().unwrap_or_else(|| {
+        let mut sc = cell.take().unwrap_or_else(|| {
             Box::new(ResidualScratch {
                 dequant: [0; MAX_ADJUSTED_COEFFS],
                 dequant_pair: [0; MAX_ADJUSTED_COEFFS],
@@ -1989,67 +1382,53 @@ pub(crate) fn with_residual_scratch<R>(f: impl FnOnce(&mut ResidualScratch) -> R
                 transform: [[0; MAX_ADJUSTED_COEFFS]; 2],
             })
         });
-        let result = f(&mut scratch);
-        cell.set(Some(scratch));
-        result
+        let res = f(&mut sc);
+        cell.set(Some(sc));
+        res
     })
 }
 
 fn intra_secondary_transform_kernel(
     mode: usize,
-    plane_tx_type: usize,
-    most_probable_stx_set: usize,
-    tx_width: usize,
-    tx_height: usize,
-) -> Result<usize, GeneralIntraResidualError> {
+    tx: usize,
+    mps: usize,
+    tw: usize,
+    th: usize,
+) -> Res<usize> {
     if mode >= INV_MOST_PROBABLE_STX_MAPPING.len() {
         return Err(invalid_reconstruction_state_error("intra IST mode"));
     }
-    let base = if plane_tx_type == ADST_ADST && tx_width >= 8 && tx_height >= 8 {
-        INV_MOST_PROBABLE_STX_MAPPING_ADST[mode].get(most_probable_stx_set)
+    let row: &[u8] = if tx == ADST_ADST && tw >= 8 && th >= 8 {
+        &INV_MOST_PROBABLE_STX_MAPPING_ADST[mode]
     } else {
-        INV_MOST_PROBABLE_STX_MAPPING[mode].get(most_probable_stx_set)
-    }
-    .copied()
-    .map(usize::from)
-    .ok_or_else(|| invalid_reconstruction_state_error("intra IST set"))?;
-    if plane_tx_type == ADST_ADST {
-        Ok(base + 7)
-    } else {
-        Ok(base)
-    }
+        &INV_MOST_PROBABLE_STX_MAPPING[mode]
+    };
+    let base = row
+        .get(mps)
+        .copied()
+        .map(usize::from)
+        .ok_or_else(|| invalid_reconstruction_state_error("intra IST set"))?;
+    Ok(if tx == ADST_ADST { base + 7 } else { base })
 }
 
-/// The § 7.14.4 dequantization and § 7.15.4 inverse-transform parameters the
-/// decoder uses for a `plane_tx_type` block of `segment_id` without secondary
-/// transforms, in a frame with the quantizer matrices `qm` and plane `deltas`.
 pub fn block_recon_params(
     qindex: u32,
     plane_id: PlaneId,
-    (log2_width, log2_height): (u32, u32),
-    (plane_tx_type, use_tcq, use_ddt): (usize, bool, bool),
-    (bit_depth, qm, deltas, segment_id): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas, usize),
-) -> Result<(DequantBlockParams, InverseTransform2dOuter), GeneralIntraResidualError> {
-    let samples = (1usize << log2_width) << log2_height;
-    let _deltas = FrameQuantizerDeltasScope::install(deltas);
-    let _qm = FrameQmScope::install(qm);
-    let _segment = FrameQmSegmentScope::install(segment_id);
+    (lw, lh): (u32, u32),
+    (tx, use_tcq, use_ddt): (usize, bool, bool),
+    (bit_depth, qm, deltas, seg_id): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas, usize),
+) -> Res<(DequantBlockParams, InverseTransform2dOuter)> {
+    let (_d, _q, _s) = (
+        FrameQuantizerDeltasScope::install(deltas),
+        FrameQmScope::install(qm),
+        FrameQmSegmentScope::install(seg_id),
+    );
     let setup = reconstruct::reconstruct_block_setup(
-        samples,
-        qindex,
-        plane_id,
-        log2_width,
-        log2_height,
-        plane_tx_type,
-        use_tcq,
-        use_ddt,
-        false,
-        None,
-        bit_depth,
+        ((1usize << lw) << lh, qindex, plane_id, bit_depth),
+        (lw, lh, tx),
+        (use_tcq, use_ddt, false, None),
     )?;
-    let transform = setup
-        .transform()
-        .map_err(|source| GeneralIntraResidualError::Reconstruct { source })?;
+    let transform = setup.transform()?;
     Ok((setup.params, transform))
 }
 
@@ -2061,7 +1440,7 @@ fn chroma_plane_tx_type(
     angle_delta_uv: i32,
     chroma_inter_tx_type: usize,
     enable_chroma_dctonly: bool,
-) -> Result<usize, GeneralIntraResidualError> {
+) -> Res<usize> {
     staged_transform_tool_plane_tx_type(
         CoeffOrdinaryTxSizeGeometryConfig { plane, tx_size },
         is_inter,
@@ -2079,132 +1458,79 @@ fn chroma_plane_tx_type(
     )
 }
 
-/// The § 5.20.7.29 transform type of a lossy intra chroma block, which codes no
-/// transform-type symbol: `Mode_To_Txfm` of `uv_mode`, or `DCT_DCT` outside the set.
-pub fn intra_chroma_plane_tx_type(
-    plane: usize,
-    tx_size: usize,
-    uv_mode: usize,
-    angle_delta_uv: i32,
-    enable_chroma_dctonly: bool,
-) -> Result<usize, GeneralIntraResidualError> {
-    chroma_plane_tx_type(
-        plane,
-        tx_size,
-        false,
-        uv_mode,
-        angle_delta_uv,
-        DCT_DCT,
-        enable_chroma_dctonly,
-    )
-}
-
-/// The chroma plane type the decoder derives for an inter block of
-/// `tx_size` whose collocated luma type is `chroma_inter_tx_type`.
-pub fn inter_chroma_plane_tx_type(
-    plane: usize,
-    tx_size: usize,
-    chroma_inter_tx_type: usize,
-    enable_chroma_dctonly: bool,
-) -> Result<usize, GeneralIntraResidualError> {
-    chroma_plane_tx_type(
-        plane,
-        tx_size,
-        true,
-        0,
-        0,
-        chroma_inter_tx_type,
-        enable_chroma_dctonly,
-    )
-}
-
-/// Sends every type `read_active_inter_transform_type` returns for luma
-/// block `tx_size` of set `tx_set` with `eob`, and the `(CDF row, value)`
-/// symbols that select it, to `emit` in symbol order; `arity` gives the symbol
-/// count of a row.
 pub fn inter_tx_type_symbols(
     tx_size: usize,
     tx_set: usize,
     eob: usize,
-    mut arity: impl FnMut(TileCdfSelector) -> usize,
-    mut emit: impl FnMut(usize, &[(TileCdfSelector, usize)]),
-) -> Result<(), GeneralIntraResidualError> {
+    mut arity: impl FnMut(S) -> usize,
+    mut emit: impl FnMut(usize, &[(S, usize)]),
+) -> Res<()> {
     let tx_size_sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
     let ctx = inter_tx_type_long_ctx(tx_size, eob)?;
     match tx_set {
         TX_SET_WIDE_64 | TX_SET_WIDE_32 | TX_SET_HIGH_64 | TX_SET_HIGH_32 => {
-            let shape = long_tx_set_shape(tx_set);
-            let row = TileCdfSelector::InterTxTypeLong { ctx, tx_size_sqr };
+            let (shape, row) = (
+                long_tx_set_shape(tx_set),
+                S::InterTxTypeLong { ctx, tx_size_sqr },
+            );
             for long_side in [1, 0] {
                 if shape.long_side_dct_is_forced && long_side == 0 {
                     continue;
                 }
-                for index in 0..arity(row) {
-                    let steps = [
-                        (TileCdfSelector::IsLongSideDct { is_inter: 1 }, long_side),
-                        (row, index),
-                    ];
-                    let skip = usize::from(shape.long_side_dct_is_forced);
+                for i in 0..arity(row) {
+                    let steps = [(S::IsLongSideDct { is_inter: 1 }, long_side), (row, i)];
                     emit(
-                        long_tx_type_from_index(shape, long_side, index),
-                        &steps[skip..],
+                        long_tx_type_from_index(shape, long_side, i),
+                        &steps[usize::from(shape.long_side_dct_is_forced)..],
                     );
                 }
             }
         }
         TX_SET_INTER_1 | TX_SET_INTER_2 => {
-            let (set, index, offset, inversion): (_, _, _, &[usize]) = if tx_set == TX_SET_INTER_1 {
+            let (set, idx_sel, off_sel, inv): (_, _, _, &[usize]) = if tx_set == TX_SET_INTER_1 {
                 (
-                    TileCdfSelector::InterTxTypeSet1 { ctx, tx_size_sqr },
-                    TileCdfSelector::InterTxTypeIndexSet1 { ctx },
-                    TileCdfSelector::InterTxTypeOffsetSet1 { ctx },
+                    S::InterTxTypeSet1 { ctx, tx_size_sqr },
+                    S::InterTxTypeIndexSet1 { ctx },
+                    S::InterTxTypeOffsetSet1 { ctx },
                     &TX_TYPE_INTER_INV_SET1,
                 )
             } else {
                 (
-                    TileCdfSelector::InterTxTypeSet2 { ctx },
-                    TileCdfSelector::InterTxTypeIndexSet2 { ctx },
-                    TileCdfSelector::InterTxTypeOffsetSet2 { ctx },
+                    S::InterTxTypeSet2 { ctx },
+                    S::InterTxTypeIndexSet2 { ctx },
+                    S::InterTxTypeOffsetSet2 { ctx },
                     &TX_TYPE_INTER_INV_SET2,
                 )
             };
             for first in 0..arity(set) {
-                let second = if first == 0 { index } else { offset };
-                for value in 0..arity(second) {
-                    if let Some(&tx_type) = inversion.get(first * INTER_TX_TYPE_INDEX_COUNT + value)
-                    {
-                        emit(tx_type, &[(set, first), (second, value)]);
+                let second = if first == 0 { idx_sel } else { off_sel };
+                for v in 0..arity(second) {
+                    if let Some(&tx) = inv.get(first * INTER_TX_TYPE_INDEX_COUNT + v) {
+                        emit(tx, &[(set, first), (second, v)]);
                     }
                 }
             }
         }
         _ => {
-            let (row, inversion): (_, &[usize]) = if tx_set == TX_SET_DCT_IDTX {
+            let (row, inv): (_, &[usize]) = if tx_set == TX_SET_DCT_IDTX {
                 (
-                    TileCdfSelector::InterTxTypeSet3 { ctx, tx_size_sqr },
+                    S::InterTxTypeSet3 { ctx, tx_size_sqr },
                     &TX_TYPE_INTER_INV_SET3,
                 )
             } else {
                 (
-                    TileCdfSelector::InterTxTypeSet4 { ctx, tx_size_sqr },
+                    S::InterTxTypeSet4 { ctx, tx_size_sqr },
                     &TX_TYPE_INTER_INV_SET4,
                 )
             };
-            for value in 0..arity(row) {
-                if let Some(&tx_type) = inversion.get(value) {
-                    emit(tx_type, &[(row, value)]);
+            for v in 0..arity(row) {
+                if let Some(&tx) = inv.get(v) {
+                    emit(tx, &[(row, v)]);
                 }
             }
         }
     }
     Ok(())
-}
-
-#[inline]
-pub fn txb_skip_tx_size_ctx(tx_size: usize) -> usize {
-    TX_GEOMETRY
-        .get(tx_size)
-        .map_or(0, |tx| usize::from(tx.size_ctx))
 }
 
 #[cfg(test)]

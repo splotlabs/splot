@@ -6,48 +6,55 @@
 use super::lr_syntax::{MI_SIZE, WIENER_NS_CHROMA_COEFFS, WienerNsUnitFilterState};
 use super::{
     DecodeLimitName, DecodeLimits, TilePartitionBounds, TilePartitionFrameFacts,
-    TilePartitionTraversalError, checked_add, checked_mul, checked_mul_shifted, checked_shl,
-    checked_sub,
+    TilePartitionTraversalError, checked_add as cadd, checked_mul as cmul,
+    checked_mul_shifted as cmul_sh, checked_shl as cshl, checked_sub as csub,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LrUnitRestorationType {
-    None,
-    PcWiener,
-    WienerNonsep,
+type Res<T> = Result<T, TilePartitionTraversalError>;
+
+pub_enums! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum LrUnitRestorationType { None, PcWiener, WienerNonsep }
+}
+impl LrUnitRestorationType {
+    crate_getters! { pub(super) const fn is_active(self) -> bool => !matches!(self, Self::None); }
 }
 
-impl LrUnitRestorationType {
-    pub(super) const fn is_active(self) -> bool {
-        !matches!(self, Self::None)
+pub_structs! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct WienerNsLrSourceBlock {
+        pub restoration_type: LrUnitRestorationType, pub(crate) plane: usize,
+        pub(crate) unit_row: usize, pub(crate) unit_col: usize,
+        pub(crate) unit_filter_index: Option<usize>, pub(crate) tile_mi_row_start: usize,
+        pub(crate) tile_mi_row_end: usize, pub(crate) tile_mi_col_end: usize,
+        pub x: usize, pub y: usize, pub width: usize, pub height: usize,
+        pub(crate) luma_start_x: usize, pub(crate) luma_end_x: usize,
+        pub(crate) luma_start_y: usize, pub(crate) luma_end_y: usize,
+        pub(crate) luma_stripe_start_y: usize, pub(crate) luma_stripe_end_y: usize,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct WienerNsLrUnitFilter {
+        pub(crate) plane: usize, pub(crate) unit_row: usize, pub(crate) unit_col: usize,
+        pub(crate) coeff_count: usize, pub(crate) coeffs: [i16; WIENER_NS_CHROMA_COEFFS],
+    }
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    pub(super) struct WienerNsLrUnitActivity {
+        pub(super) active_source_blocks: Vec<WienerNsLrSourceBlock>,
+        pub(super) unit_filters: Vec<WienerNsLrUnitFilter>,
+        pub(super) unit_filter_state: WienerNsUnitFilterState,
+    }
+    #[derive(Clone, Copy)]
+    pub(super) struct LrSourceBlockDerivation {
+        pub(super) restoration_type: LrUnitRestorationType, pub(super) plane: usize,
+        pub(super) unit_size: usize, pub(super) unit_row: usize, pub(super) unit_col: usize,
+        pub(super) unit_filter_index: Option<usize>, pub(super) frame: TilePartitionFrameFacts,
+        pub(super) tile_bounds: TilePartitionBounds, pub(super) sub_x: usize, pub(super) sub_y: usize,
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WienerNsLrSourceBlock {
-    pub restoration_type: LrUnitRestorationType,
-    pub(crate) plane: usize,
-    pub(crate) unit_row: usize,
-    pub(crate) unit_col: usize,
-    pub(crate) unit_filter_index: Option<usize>,
-    pub(crate) tile_mi_row_start: usize,
-    pub(crate) tile_mi_row_end: usize,
-    pub(crate) tile_mi_col_end: usize,
-    pub x: usize,
-    pub y: usize,
-    pub width: usize,
-    pub height: usize,
-    pub(crate) luma_start_x: usize,
-    pub(crate) luma_end_x: usize,
-    pub(crate) luma_start_y: usize,
-    pub(crate) luma_end_y: usize,
-    pub(crate) luma_stripe_start_y: usize,
-    pub(crate) luma_stripe_end_y: usize,
-}
-
 impl WienerNsLrSourceBlock {
-    fn merged_axis(&self, next: &Self, horizontal: bool) -> Option<usize> {
-        let (same_orthogonal, span, next_span) = if horizontal {
+    fn merged_axis(&self, next: &Self, horiz: bool) -> Option<usize> {
+        let (same_ortho, span, nspan) = if horiz {
             (
                 self.y == next.y && self.height == next.height,
                 (self.x, self.width),
@@ -60,55 +67,30 @@ impl WienerNsLrSourceBlock {
                 (next.y, next.height),
             )
         };
-        (self.same_filter_domain(next)
-            && same_orthogonal
-            && span.0.checked_add(span.1) == Some(next_span.0))
-        .then(|| span.1.checked_add(next_span.1))
+        (self.domain_key() == next.domain_key()
+            && same_ortho
+            && span.0.checked_add(span.1) == Some(nspan.0))
+        .then(|| span.1.checked_add(nspan.1))
         .flatten()
     }
-
-    pub(crate) fn merged_width_with(&self, next: &Self) -> Option<usize> {
-        self.merged_axis(next, true)
-    }
-
-    pub(crate) fn merged_height_with(&self, next: &Self) -> Option<usize> {
-        self.merged_axis(next, false)
-    }
-
-    /// Field-wise so the merge test needs no 14-word key arrays or `memcmp`.
-    fn same_filter_domain(&self, next: &Self) -> bool {
-        self.unit_col == next.unit_col
-            && self.unit_row == next.unit_row
-            && self.plane == next.plane
-            && self.restoration_type == next.restoration_type
-            && self.unit_filter_index.unwrap_or(usize::MAX)
-                == next.unit_filter_index.unwrap_or(usize::MAX)
-            && self.tile_mi_row_start == next.tile_mi_row_start
-            && self.tile_mi_row_end == next.tile_mi_row_end
-            && self.tile_mi_col_end == next.tile_mi_col_end
-            && self.luma_start_x == next.luma_start_x
-            && self.luma_end_x == next.luma_end_x
-            && self.luma_start_y == next.luma_start_y
-            && self.luma_end_y == next.luma_end_y
-            && self.luma_stripe_start_y == next.luma_stripe_start_y
-            && self.luma_stripe_end_y == next.luma_stripe_end_y
+    crate_getters! {
+        pub(crate) fn merged_width_with(&self, next: &Self) -> Option<usize> => self.merged_axis(next, true);
+        pub(crate) fn merged_height_with(&self, next: &Self) -> Option<usize> => self.merged_axis(next, false);
+        fn domain_key(&self) -> (LrUnitRestorationType, [usize; 13]) => (self.restoration_type, [
+            self.unit_col, self.unit_row, self.plane, self.unit_filter_index.unwrap_or(usize::MAX),
+            self.tile_mi_row_start, self.tile_mi_row_end, self.tile_mi_col_end,
+            self.luma_start_x, self.luma_end_x, self.luma_start_y, self.luma_end_y,
+            self.luma_stripe_start_y, self.luma_stripe_end_y,
+        ]);
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WienerNsLrUnitFilter {
-    pub(crate) plane: usize,
-    pub(crate) unit_row: usize,
-    pub(crate) unit_col: usize,
-    pub(crate) coeff_count: usize,
-    pub(crate) coeffs: [i16; WIENER_NS_CHROMA_COEFFS],
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) struct WienerNsLrUnitActivity {
-    pub(super) active_source_blocks: Vec<WienerNsLrSourceBlock>,
-    pub(super) unit_filters: Vec<WienerNsLrUnitFilter>,
-    pub(super) unit_filter_state: WienerNsUnitFilterState,
+fn push_limited<T>(vec: &mut Vec<T>, item: T, name: &'static str, limits: DecodeLimits) -> Res<()> {
+    let next_len = cadd(name, vec.len(), 1)?;
+    limits.ensure_allocation_len(DecodeLimitName::MaxLumaSamplesPerFrame, next_len as u64)?;
+    vec.try_reserve(1)?;
+    vec.push(item);
+    Ok(())
 }
 
 impl WienerNsLrUnitActivity {
@@ -117,7 +99,7 @@ impl WienerNsLrUnitActivity {
         &mut self,
         block: WienerNsLrSourceBlock,
         limits: DecodeLimits,
-    ) -> Result<(), TilePartitionTraversalError> {
+    ) -> Res<()> {
         if let Some(last) = self.active_source_blocks.last_mut() {
             if let Some(width) = last.merged_width_with(&block) {
                 last.width = width;
@@ -128,42 +110,16 @@ impl WienerNsLrUnitActivity {
                 return Ok(());
             }
         }
-        let next_len = checked_add(
+        push_limited(
+            &mut self.active_source_blocks,
+            block,
             "lr_active_source_blocks",
-            self.active_source_blocks.len(),
-            1,
-        )?;
-        limits.ensure_allocation_len(DecodeLimitName::MaxLumaSamplesPerFrame, next_len as u64)?;
-        self.active_source_blocks.try_reserve(1)?;
-        self.active_source_blocks.push(block);
-        Ok(())
+            limits,
+        )
     }
-
-    pub(super) fn record_unit_filter(
-        &mut self,
-        filter: WienerNsLrUnitFilter,
-        limits: DecodeLimits,
-    ) -> Result<(), TilePartitionTraversalError> {
-        let next_len = checked_add("lr_unit_filters", self.unit_filters.len(), 1)?;
-        limits.ensure_allocation_len(DecodeLimitName::MaxLumaSamplesPerFrame, next_len as u64)?;
-        self.unit_filters.try_reserve(1)?;
-        self.unit_filters.push(filter);
-        Ok(())
+    crate_getters! {
+        pub(super) fn record_unit_filter(&mut self, filter: WienerNsLrUnitFilter, limits: DecodeLimits) -> Res<()> => push_limited(&mut self.unit_filters, filter, "lr_unit_filters", limits);
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct LrSourceBlockDerivation {
-    pub(super) restoration_type: LrUnitRestorationType,
-    pub(super) plane: usize,
-    pub(super) unit_size: usize,
-    pub(super) unit_row: usize,
-    pub(super) unit_col: usize,
-    pub(super) unit_filter_index: Option<usize>,
-    pub(super) frame: TilePartitionFrameFacts,
-    pub(super) tile_bounds: TilePartitionBounds,
-    pub(super) sub_x: usize,
-    pub(super) sub_y: usize,
 }
 
 #[inline]
@@ -171,24 +127,23 @@ pub(super) fn record_active_wiener_ns_source_blocks_for_unit(
     input: LrSourceBlockDerivation,
     limits: DecodeLimits,
     lr_activity: &mut WienerNsLrUnitActivity,
-) -> Result<(), TilePartitionTraversalError> {
-    let geometry = lr_unit_geometry(input)?;
-    let tile = input.tile_bounds;
+) -> Res<()> {
+    let geom = lr_unit_geometry(input)?;
     let row_axis = UnitMiAxis {
-        offset: geometry.lr_row_offset,
-        units: geometry.unit_rows,
+        offset: geom.lr_row_offset,
+        units: geom.unit_rows,
         unit_size: input.unit_size,
         sub: input.sub_y,
         bias: 8,
-        mi_count: geometry.mi_rows,
+        mi_count: geom.mi_rows,
     };
     let col_axis = UnitMiAxis {
-        offset: geometry.lr_col_offset,
-        units: geometry.unit_cols,
+        offset: geom.lr_col_offset,
+        units: geom.unit_cols,
         unit_size: input.unit_size,
         sub: input.sub_x,
         bias: 0,
-        mi_count: geometry.mi_cols,
+        mi_count: geom.mi_cols,
     };
     let (Some((row_start, row_end)), Some((col_start, col_end))) = (
         row_axis.span(input.unit_row)?,
@@ -196,43 +151,38 @@ pub(super) fn record_active_wiener_ns_source_blocks_for_unit(
     ) else {
         return Ok(());
     };
-    let cols = col_end - col_start;
-    let mut row = row_start;
+    let (cols, mut row) = (col_end - col_start, row_start);
     while row < row_end {
         let run_end = row_end.min(((row + 2) / 16 + 1) * 16 - 2);
         let mut block = lr_source_block_for(
             input,
-            tile.mi_row_start + row,
-            tile.mi_col_start + col_start,
+            input.tile_bounds.mi_row_start + row,
+            input.tile_bounds.mi_col_start + col_start,
         )?;
-        block.width = checked_mul("lr_source_run_width", block.width, cols)?;
-        block.height = checked_mul("lr_source_run_height", block.height, run_end - row)?;
+        block.width = cmul("lr_source_run_width", block.width, cols)?;
+        block.height = cmul("lr_source_run_height", block.height, run_end - row)?;
         lr_activity.record_source_block(block, limits)?;
         row = run_end;
     }
     Ok(())
 }
 
-/// One axis of the monotone map from local MI index `mi` to restoration unit
-/// `offset + min(((MI_SIZE * mi + bias) >> sub) / unit_size, units - 1)`.
-struct UnitMiAxis {
-    offset: usize,
-    units: usize,
-    unit_size: usize,
-    sub: usize,
-    bias: usize,
-    mi_count: usize,
+pub_structs! {
+    struct UnitMiAxis { offset: usize, units: usize, unit_size: usize, sub: usize, bias: usize, mi_count: usize }
+    #[derive(Clone, Copy)]
+    struct LrUnitGeometry { unit_rows: usize, unit_cols: usize, lr_row_offset: usize, lr_col_offset: usize, mi_rows: usize, mi_cols: usize }
 }
-
 impl UnitMiAxis {
-    /// Returns the local MI range `[start, end)` that maps to `unit`.
-    fn span(&self, unit: usize) -> Result<Option<(usize, usize)>, TilePartitionTraversalError> {
+    fn span(&self, unit: usize) -> Res<Option<(usize, usize)>> {
         let Some(local) = unit.checked_sub(self.offset).filter(|&u| u < self.units) else {
             return Ok(None);
         };
-        let first_mi = |local: usize| -> Result<usize, TilePartitionTraversalError> {
-            let sample = checked_mul("lr_source_unit_sample", local, self.unit_size)?;
-            let sample = checked_shl("lr_source_unit_sample", sample, self.sub)?;
+        let first_mi = |idx: usize| -> Res<usize> {
+            let sample = cshl(
+                "lr_source_unit_sample",
+                cmul("lr_source_unit_sample", idx, self.unit_size)?,
+                self.sub,
+            )?;
             Ok(sample
                 .saturating_sub(self.bias)
                 .div_ceil(MI_SIZE)
@@ -248,117 +198,74 @@ impl UnitMiAxis {
     }
 }
 
-#[derive(Clone, Copy)]
-struct LrUnitGeometry {
-    unit_rows: usize,
-    unit_cols: usize,
-    lr_row_offset: usize,
-    lr_col_offset: usize,
-    mi_rows: usize,
-    mi_cols: usize,
-}
-
-fn lr_unit_geometry(
-    input: LrSourceBlockDerivation,
-) -> Result<LrUnitGeometry, TilePartitionTraversalError> {
-    let mi_cols = checked_sub(
-        "lr_source_mi_cols",
-        input.tile_bounds.mi_col_end,
-        input.tile_bounds.mi_col_start,
-    )?;
-    let mi_rows = checked_sub(
-        "lr_source_mi_rows",
-        input.tile_bounds.mi_row_end,
-        input.tile_bounds.mi_row_start,
-    )?;
-    let frame_cols = checked_mul_shifted("lr_source_frame_cols", mi_cols, MI_SIZE, input.sub_x)?;
-    let frame_rows = checked_mul_shifted("lr_source_frame_rows", mi_rows, MI_SIZE, input.sub_y)?;
-    let unit_rows = count_units_in_frame(input.unit_size, frame_rows)?;
-    let unit_cols = count_units_in_frame(input.unit_size, frame_cols)?;
-    let lr_row_offset = checked_mul_shifted(
-        "lr_source_row_offset",
-        input.tile_bounds.mi_row_start,
-        MI_SIZE,
-        input.sub_y,
-    )? / input.unit_size;
-    let lr_col_offset = checked_mul_shifted(
-        "lr_source_col_offset",
-        input.tile_bounds.mi_col_start,
-        MI_SIZE,
-        input.sub_x,
-    )? / input.unit_size;
+fn lr_unit_geometry(inp: LrSourceBlockDerivation) -> Res<LrUnitGeometry> {
+    let tb = inp.tile_bounds;
+    let mi_cols = csub("lr_source_mi_cols", tb.mi_col_end, tb.mi_col_start)?;
+    let mi_rows = csub("lr_source_mi_rows", tb.mi_row_end, tb.mi_row_start)?;
+    let frame_cols = cmul_sh("lr_source_frame_cols", mi_cols, MI_SIZE, inp.sub_x)?;
+    let frame_rows = cmul_sh("lr_source_frame_rows", mi_rows, MI_SIZE, inp.sub_y)?;
     Ok(LrUnitGeometry {
-        unit_rows,
-        unit_cols,
-        lr_row_offset,
-        lr_col_offset,
+        unit_rows: count_units_in_frame(inp.unit_size, frame_rows)?,
+        unit_cols: count_units_in_frame(inp.unit_size, frame_cols)?,
+        lr_row_offset: cmul_sh("lr_source_row_offset", tb.mi_row_start, MI_SIZE, inp.sub_y)?
+            / inp.unit_size,
+        lr_col_offset: cmul_sh("lr_source_col_offset", tb.mi_col_start, MI_SIZE, inp.sub_x)?
+            / inp.unit_size,
         mi_rows,
         mi_cols,
     })
 }
 
 fn lr_source_block_for(
-    input: LrSourceBlockDerivation,
+    inp: LrSourceBlockDerivation,
     row: usize,
     col: usize,
-) -> Result<WienerNsLrSourceBlock, TilePartitionTraversalError> {
-    let x = checked_mul_shifted("lr_source_x", col, MI_SIZE, input.sub_x)?;
-    let y = checked_mul_shifted("lr_source_y", row, MI_SIZE, input.sub_y)?;
-    let width = MI_SIZE >> input.sub_x;
-    let height = MI_SIZE >> input.sub_y;
-    let (luma_start_x_mi, luma_end_x_mi, luma_start_y_mi, luma_end_y_mi) =
-        if input.frame.disable_loopfilters_across_tiles {
-            (
-                input.tile_bounds.mi_col_start,
-                input.tile_bounds.mi_col_end,
-                input.tile_bounds.mi_row_start,
-                input.tile_bounds.mi_row_end,
-            )
-        } else {
-            (0, input.frame.mi_cols, 0, input.frame.mi_rows)
-        };
-    let luma_start_x = checked_mul("lr_luma_start_x", luma_start_x_mi, MI_SIZE)?;
-    let luma_start_y = checked_mul("lr_luma_start_y", luma_start_y_mi, MI_SIZE)?;
-    let luma_end_x = checked_sub(
-        "lr_luma_end_x",
-        checked_mul("lr_luma_end_x", luma_end_x_mi, MI_SIZE)?,
-        1,
+) -> Res<WienerNsLrSourceBlock> {
+    let tb = inp.tile_bounds;
+    let x = cmul_sh("lr_source_x", col, MI_SIZE, inp.sub_x)?;
+    let y = cmul_sh("lr_source_y", row, MI_SIZE, inp.sub_y)?;
+    let (sx_mi, ex_mi, sy_mi, ey_mi) = if inp.frame.disable_loopfilters_across_tiles {
+        (
+            tb.mi_col_start,
+            tb.mi_col_end,
+            tb.mi_row_start,
+            tb.mi_row_end,
+        )
+    } else {
+        (0, inp.frame.mi_cols, 0, inp.frame.mi_rows)
+    };
+    let luma_start_x = cmul("lr_luma_start_x", sx_mi, MI_SIZE)?;
+    let luma_start_y = cmul("lr_luma_start_y", sy_mi, MI_SIZE)?;
+    let luma_end_x = csub("lr_luma_end_x", cmul("lr_luma_end_x", ex_mi, MI_SIZE)?, 1)?;
+    let luma_end_y = csub("lr_luma_end_y", cmul("lr_luma_end_y", ey_mi, MI_SIZE)?, 1)?;
+    let luma_y = cmul(
+        "lr_source_luma_y",
+        csub("lr_source_local_row", row, tb.mi_row_start)?,
+        MI_SIZE,
     )?;
-    let luma_end_y = checked_sub(
-        "lr_luma_end_y",
-        checked_mul("lr_luma_end_y", luma_end_y_mi, MI_SIZE)?,
-        1,
-    )?;
-    let local_row = checked_sub("lr_source_local_row", row, input.tile_bounds.mi_row_start)?;
-    let luma_y = checked_mul("lr_source_luma_y", local_row, MI_SIZE)?;
-    let stripe_num = checked_add("lr_source_stripe_num", luma_y, 8)? / 64;
-    let stripe_base = checked_add(
+    let stripe_num = cadd("lr_source_stripe_num", luma_y, 8)? / 64;
+    let stripe_base = cadd(
         "lr_source_stripe_base",
-        checked_mul(
-            "lr_source_stripe_base",
-            input.tile_bounds.mi_row_start,
-            MI_SIZE,
-        )?,
-        checked_mul("lr_source_stripe_base", stripe_num, 64)?,
+        cmul("lr_source_stripe_base", tb.mi_row_start, MI_SIZE)?,
+        cmul("lr_source_stripe_base", stripe_num, 64)?,
     )?;
     let luma_stripe_start_y = stripe_base
         .checked_sub(8)
-        .map_or(luma_start_y, |start| luma_start_y.max(start));
-    let luma_stripe_end_y = luma_end_y.min(checked_add("lr_source_stripe_end_y", stripe_base, 55)?);
-
+        .map_or(luma_start_y, |s| luma_start_y.max(s));
+    let luma_stripe_end_y = luma_end_y.min(cadd("lr_source_stripe_end_y", stripe_base, 55)?);
     Ok(WienerNsLrSourceBlock {
-        restoration_type: input.restoration_type,
-        plane: input.plane,
-        unit_row: input.unit_row,
-        unit_col: input.unit_col,
-        unit_filter_index: input.unit_filter_index,
-        tile_mi_row_start: input.tile_bounds.mi_row_start,
-        tile_mi_row_end: input.tile_bounds.mi_row_end,
-        tile_mi_col_end: input.tile_bounds.mi_col_end,
+        restoration_type: inp.restoration_type,
+        plane: inp.plane,
+        unit_row: inp.unit_row,
+        unit_col: inp.unit_col,
+        unit_filter_index: inp.unit_filter_index,
+        tile_mi_row_start: tb.mi_row_start,
+        tile_mi_row_end: tb.mi_row_end,
+        tile_mi_col_end: tb.mi_col_end,
         x,
         y,
-        width,
-        height,
+        width: MI_SIZE >> inp.sub_x,
+        height: MI_SIZE >> inp.sub_y,
         luma_start_x,
         luma_end_x,
         luma_start_y,
@@ -368,20 +275,9 @@ fn lr_source_block_for(
     })
 }
 
-pub(super) fn count_units_in_frame(
-    unit_size: usize,
-    frame_size: usize,
-) -> Result<usize, TilePartitionTraversalError> {
-    Ok(checked_add("lr_count_units", frame_size, unit_size >> 1)? / unit_size)
-        .map(|count| count.max(1))
-}
-
-pub(super) fn ceil_unit_index(
-    value: usize,
-    unit_size: usize,
-) -> Result<usize, TilePartitionTraversalError> {
-    let adjusted = checked_add("lr_unit_ceil", value, unit_size.saturating_sub(1))?;
-    Ok(adjusted / unit_size)
+crate_getters! {
+    pub(super) fn count_units_in_frame(unit_size: usize, frame_size: usize) -> Res<usize> => Ok((cadd("lr_count_units", frame_size, unit_size >> 1)? / unit_size).max(1));
+    pub(super) fn ceil_unit_index(value: usize, unit_size: usize) -> Res<usize> => Ok(cadd("lr_unit_ceil", value, unit_size.saturating_sub(1))? / unit_size);
 }
 
 #[cfg(test)]

@@ -19,17 +19,16 @@ mod util;
 use core::fmt;
 use std::sync::Arc;
 
-use splot_core::headers::frame::MAX_CDEF_STRENGTH_SETS;
+use splot_core::headers::frame::{MAX_CDEF_STRENGTH_SETS, floor_log2_u32};
 use splot_core::symbol::CdfUpdateMode;
-use splot_core::tables::cdf::DEFAULT_BRU_MODE_CDF;
 use splot_core::tables::cdf::{
-    DEFAULT_CCSO_BLK_CDF, DEFAULT_CDEF_INDEX_MINUS1_WITH3_CDF, DEFAULT_CDEF_INDEX_MINUS1_WITH4_CDF,
-    DEFAULT_CDEF_INDEX_MINUS1_WITH5_CDF, DEFAULT_CDEF_INDEX_MINUS1_WITH6_CDF,
-    DEFAULT_CDEF_INDEX_MINUS1_WITH7_CDF, DEFAULT_CDEF_INDEX_MINUS1_WITH8_CDF,
-    DEFAULT_CDEF_INDEX0_CDF, DEFAULT_DELTA_Q_CDF, DEFAULT_DO_EXT_PARTITION_CDF,
-    DEFAULT_DO_SPLIT_CDF, DEFAULT_DO_SQUARE_SPLIT_CDF, DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF,
-    DEFAULT_FSC_MODE_CDF, DEFAULT_INTRABC_CDF, DEFAULT_INTRABC_MODE_CDF,
-    DEFAULT_INTRABC_PRECISION_CDF, DEFAULT_LOSSLESS_INTER_TX_TYPE_CDF,
+    DEFAULT_BRU_MODE_CDF, DEFAULT_CCSO_BLK_CDF, DEFAULT_CDEF_INDEX_MINUS1_WITH3_CDF,
+    DEFAULT_CDEF_INDEX_MINUS1_WITH4_CDF, DEFAULT_CDEF_INDEX_MINUS1_WITH5_CDF,
+    DEFAULT_CDEF_INDEX_MINUS1_WITH6_CDF, DEFAULT_CDEF_INDEX_MINUS1_WITH7_CDF,
+    DEFAULT_CDEF_INDEX_MINUS1_WITH8_CDF, DEFAULT_CDEF_INDEX0_CDF, DEFAULT_DELTA_Q_CDF,
+    DEFAULT_DO_EXT_PARTITION_CDF, DEFAULT_DO_SPLIT_CDF, DEFAULT_DO_SQUARE_SPLIT_CDF,
+    DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF, DEFAULT_FSC_MODE_CDF, DEFAULT_INTRABC_CDF,
+    DEFAULT_INTRABC_MODE_CDF, DEFAULT_INTRABC_PRECISION_CDF, DEFAULT_LOSSLESS_INTER_TX_TYPE_CDF,
     DEFAULT_LOSSLESS_TX_SIZE_CDF, DEFAULT_MORPH_PRED_CDF, DEFAULT_MRL_INDEX_CDF,
     DEFAULT_MRL_SEC_INDEX_CDF, DEFAULT_RECT_TYPE_CDF, DEFAULT_REGION_TYPE_CDF,
     DEFAULT_SEG_ID_EXT_FLAG_CDF, DEFAULT_SEGMENT_ID_CDF, DEFAULT_SEGMENT_ID_EXT_CDF,
@@ -38,11 +37,9 @@ use splot_core::tables::cdf::{
     DEFAULT_TX_PARTITION_TYPE_REDUCED_CDF, DEFAULT_USE_GDF_CDF,
 };
 
-pub use self::block_rows::BlockCdfRows;
-pub use self::block_rows::MvCdfSelector;
-pub use self::block_rows::PB_MV_PRECISION_CDF_ROW_LEN;
 pub use self::block_rows::{
-    COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN, COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN, EobPtSize,
+    BlockCdfRows, COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN, COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN,
+    EobPtSize, MvCdfSelector, PB_MV_PRECISION_CDF_ROW_LEN,
 };
 pub use self::coeff_rows::{CoeffBaseRow, CoeffCdfRows, CoeffCdfSelector, CoeffLevelRows};
 #[cfg(any(debug_assertions, fuzzing, test))]
@@ -53,132 +50,79 @@ pub(in crate::bitstream::tile_payload::cdf) use self::util::{
 use self::util::{
     checked_context, checked_plane, checked_square_split_plane, tx_partition_type_array,
 };
-use splot_core::headers::frame::floor_log2_u32;
+
+macro_rules! cdf_consts { ($($vis:vis $n:ident = $v:expr;)*) => { $($vis const $n: usize = $v;)* }; }
 pub(crate) const CDF_PROB_SCALE: u32 = 1 << 15;
-pub(crate) const DO_SPLIT_PLANE_CONTEXTS: usize = 2;
-pub(crate) const DO_SQUARE_SPLIT_VALID_PLANE_CONTEXTS: usize = 1;
-const DO_SPLIT_CONTEXTS: usize = 64;
-const DO_EXT_PARTITION_CONTEXTS: usize = 64;
-const DO_UNEVEN_4WAY_PARTITION_CONTEXTS: usize = 64;
-const RECT_TYPE_CONTEXTS: usize = 64;
-const DO_SQUARE_SPLIT_CONTEXTS: usize = 8;
-const CDF_ROW_LEN: usize = 3;
-const TX_FSC_CONTEXTS: usize = 2;
-const TX_IS_INTER_CONTEXTS: usize = 2;
-const TXFM_SPLIT_GROUPS: usize = 9;
-const TX_2OR3_PARTITION_TYPE_CONTEXTS: usize = 2;
-const TX_PARTITION_TYPE_CONTEXTS: usize = 14;
-const TX_PARTITION_TYPE_ROW_LEN: usize = 8;
-const LOSSLESS_TX_SIZE_GROUPS: usize = 4;
-const LOSSLESS_TX_SIZE_IS_INTER_CONTEXTS: usize = 2;
-const DELTA_Q_CDF_ROW_LEN: usize = 9;
-const FSC_MODE_CONTEXTS: usize = 4;
-const FSC_BSIZE_CONTEXTS: usize = 6;
-const CDEF_STRENGTH_INDEX0_CONTEXTS: usize = 4;
-const CCSO_PLANES: usize = 3;
-const CCSO_CONTEXTS: usize = 4;
-const CDEF_INDEX_MINUS1_WITH3_ROW_LEN: usize = 3;
-const CDEF_INDEX_MINUS1_WITH4_ROW_LEN: usize = 4;
-const CDEF_INDEX_MINUS1_WITH5_ROW_LEN: usize = 5;
-const CDEF_INDEX_MINUS1_WITH6_ROW_LEN: usize = 6;
-const CDEF_INDEX_MINUS1_WITH7_ROW_LEN: usize = 7;
-const CDEF_INDEX_MINUS1_WITH8_ROW_LEN: usize = MAX_CDEF_STRENGTH_SETS;
-const INTRABC_CONTEXTS: usize = 3;
-const MORPH_PRED_CONTEXTS: usize = 3;
-const MRL_INDEX_CONTEXTS: usize = 3;
-const MRL_INDEX_ROW_LEN: usize = 5;
-const MRL_SEC_INDEX_ROW_LEN: usize = 3;
-const SEGMENT_ID_CONTEXTS: usize = 3;
-const SEGMENT_ID_ROW_LEN: usize = 9;
-const SEG_ID_EXT_FLAG_ROW_LEN: usize = 3;
-const INTER_SDP_BSIZE_GROUPS: usize = 4;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CoeffCdfQContext {
-    Q0,
-    Q1,
-    Q2,
-    Q3,
+cdf_consts! {
+    pub(crate) DO_SPLIT_PLANE_CONTEXTS = 2; pub(crate) DO_SQUARE_SPLIT_VALID_PLANE_CONTEXTS = 1;
+    DO_SPLIT_CONTEXTS = 64; DO_EXT_PARTITION_CONTEXTS = 64; DO_UNEVEN_4WAY_PARTITION_CONTEXTS = 64;
+    RECT_TYPE_CONTEXTS = 64; DO_SQUARE_SPLIT_CONTEXTS = 8; CDF_ROW_LEN = 3;
+    TX_FSC_CONTEXTS = 2; TX_IS_INTER_CONTEXTS = 2; TXFM_SPLIT_GROUPS = 9;
+    TX_2OR3_PARTITION_TYPE_CONTEXTS = 2; TX_PARTITION_TYPE_CONTEXTS = 14;
+    TX_PARTITION_TYPE_ROW_LEN = 8; LOSSLESS_TX_SIZE_GROUPS = 4;
+    LOSSLESS_TX_SIZE_IS_INTER_CONTEXTS = 2; DELTA_Q_CDF_ROW_LEN = 9;
+    FSC_MODE_CONTEXTS = 4; FSC_BSIZE_CONTEXTS = 6; CDEF_STRENGTH_INDEX0_CONTEXTS = 4;
+    CCSO_PLANES = 3; CCSO_CONTEXTS = 4; CDEF_INDEX_MINUS1_WITH3_ROW_LEN = 3;
+    CDEF_INDEX_MINUS1_WITH4_ROW_LEN = 4; CDEF_INDEX_MINUS1_WITH5_ROW_LEN = 5;
+    CDEF_INDEX_MINUS1_WITH6_ROW_LEN = 6; CDEF_INDEX_MINUS1_WITH7_ROW_LEN = 7;
+    CDEF_INDEX_MINUS1_WITH8_ROW_LEN = MAX_CDEF_STRENGTH_SETS; INTRABC_CONTEXTS = 3;
+    MORPH_PRED_CONTEXTS = 3; MRL_INDEX_CONTEXTS = 3; MRL_INDEX_ROW_LEN = 5;
+    MRL_SEC_INDEX_ROW_LEN = 3; SEGMENT_ID_CONTEXTS = 3; SEGMENT_ID_ROW_LEN = 9;
+    SEG_ID_EXT_FLAG_ROW_LEN = 3; INTER_SDP_BSIZE_GROUPS = 4;
 }
 
+pub_enums! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum CoeffCdfQContext { Q0, Q1, Q2, Q3 }
+}
 impl CoeffCdfQContext {
-    pub(crate) const fn from_base_q_idx(base_q_idx: u32) -> Self {
-        match base_q_idx {
-            0..=90 => Self::Q0,
-            91..=140 => Self::Q1,
-            141..=190 => Self::Q2,
-            _ => Self::Q3,
-        }
-    }
-
-    pub(crate) const fn index(self) -> usize {
-        match self {
-            Self::Q0 => 0,
-            Self::Q1 => 1,
-            Self::Q2 => 2,
-            Self::Q3 => 3,
-        }
+    crate_getters! {
+        pub(crate) const fn from_base_q_idx(q: u32) -> Self => match q { 0..=90 => Self::Q0, 91..=140 => Self::Q1, 141..=190 => Self::Q2, _ => Self::Q3 };
+        pub(crate) const fn index(self) -> usize => self as usize;
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TileCdfPolicyInput {
-    tile_cols: u32,
-    tile_rows: u32,
-    enable_avg_cdf: bool,
-    avg_cdf_type: bool,
-    context_update_tile_id: u32,
+pub_structs! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct TileCdfPolicyInput {
+        tile_cols: u32, tile_rows: u32, enable_avg_cdf: bool, avg_cdf_type: bool,
+        context_update_tile_id: u32,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct TileCdfSavePolicy {
+        pub(super) num_log2: u8, pub(super) copy_cdf: bool, pub(super) avg_cdf: bool,
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct FrameCdfSubset { rows: Box<TileCdfRows> }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct TileCdfSubset { rows: Box<TileCdfRows> }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    #[cfg(test)]
+    pub(crate) struct SavedCdfSubset { rows: Box<TileCdfRows> }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct TileCdfWorkUnitBoundary {
+        update_mode: CdfUpdateMode, save_policy: TileCdfSavePolicy,
+        frame_cdfs: Arc<FrameCdfSubset>, tile_cdfs: TileCdfSubset,
+    }
 }
 
 impl TileCdfPolicyInput {
-    #[must_use]
-    pub const fn new(
-        tile_cols: u32,
-        tile_rows: u32,
-        enable_avg_cdf: bool,
-        avg_cdf_type: bool,
-        context_update_tile_id: u32,
-    ) -> Self {
-        Self {
-            tile_cols,
-            tile_rows,
-            enable_avg_cdf,
-            avg_cdf_type,
-            context_update_tile_id,
-        }
+    pub_getters! {
+        "Creates a tile CDF save-policy input." #[must_use]
+        const fn new(tile_cols: u32, tile_rows: u32, enable_avg_cdf: bool, avg_cdf_type: bool, context_update_tile_id: u32) -> Self =>
+            Self { tile_cols, tile_rows, enable_avg_cdf, avg_cdf_type, context_update_tile_id };
     }
-    #[must_use]
-    pub(crate) const fn single_tile_default() -> Self {
-        Self::new(1, 1, false, false, 0)
+    crate_getters! {
+        #[must_use] pub(crate) const fn single_tile_default() -> Self => Self::new(1, 1, false, false, 0);
+        #[must_use] pub(crate) const fn with_tile_grid(self, tile_cols: u32, tile_rows: u32) -> Self => Self { tile_cols, tile_rows, ..self };
     }
-    #[must_use]
-    pub(crate) const fn with_tile_grid(mut self, tile_cols: u32, tile_rows: u32) -> Self {
-        self.tile_cols = tile_cols;
-        self.tile_rows = tile_rows;
-        self
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TileCdfSavePolicy {
-    pub(super) num_log2: u8,
-    pub(super) copy_cdf: bool,
-    pub(super) avg_cdf: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FrameCdfSubset {
-    rows: Box<TileCdfRows>,
 }
 
 impl FrameCdfSubset {
-    /// The default bank of `base_q_idx` 0.
-    #[must_use]
-    pub fn from_defaults() -> Self {
-        Self::default_for_base_q(0)
+    pub_getters! {
+        "Default bank of `base_q_idx` 0." #[must_use] fn from_defaults() -> Self => Self::default_for_base_q(0);
+        "Copies the frame CDFs for one tile." #[must_use] fn tile_copy(&self) -> TileCdfSubset => TileCdfSubset { rows: self.rows.clone() };
     }
-
-    /// The default bank of `base_q_idx`: one bank holds the coefficient
-    /// rows of the q context the frame reads (§ 6.17.2 `init_coeff_cdfs`).
     pub(crate) fn default_for_base_q(base_q_idx: u32) -> Self {
         let mut rows = Box::new(DEFAULT_TILE_CDF_ROWS);
         let q = CoeffCdfQContext::from_base_q_idx(base_q_idx).index();
@@ -187,11 +131,6 @@ impl FrameCdfSubset {
         }
         Self { rows }
     }
-
-    pub(crate) fn reset_from(&mut self, source: &Self) {
-        self.rows.clone_from(&source.rows);
-    }
-
     pub(crate) fn reset_to_defaults(&mut self, base_q_idx: u32) {
         *self.rows = DEFAULT_TILE_CDF_ROWS;
         let q = CoeffCdfQContext::from_base_q_idx(base_q_idx).index();
@@ -199,7 +138,6 @@ impl FrameCdfSubset {
             self.rows.block.coeff = DEFAULT_COEFF_CDF_ROWS[q - 1];
         }
     }
-
     pub(crate) fn blend_from_saved(&mut self, saved: &Self) {
         self.rows.blend_from_saved(&saved.rows);
         #[cfg(any(debug_assertions, fuzzing))]
@@ -208,47 +146,21 @@ impl FrameCdfSubset {
             "a blended CDF row left the § 8.2.6 invariants"
         );
     }
-
-    #[inline]
-    #[must_use]
-    pub fn tile_copy(&self) -> TileCdfSubset {
-        TileCdfSubset {
-            rows: self.rows.clone(),
-        }
-    }
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TileCdfSubset {
-    rows: Box<TileCdfRows>,
+    crate_getters! { pub(crate) fn reset_from(&mut self, source: &Self) => self.rows.clone_from(&source.rows); }
 }
 
 impl TileCdfSubset {
-    pub(crate) fn row_mut(
-        &mut self,
-        selector: TileCdfSelector,
-    ) -> Result<&mut [u16], TileCdfError> {
-        self.rows.row_mut(selector)
+    crate_getters! {
+        pub(crate) fn row_mut(&mut self, sel: TileCdfSelector) -> Result<&mut [u16], TileCdfError> => self.rows.row_mut(sel);
+        pub(crate) fn reset_from_frame(&mut self, frame: &FrameCdfSubset) => self.rows.clone_from(&frame.rows);
+        #[cfg(test)] pub(crate) fn with_row_mut<R>(&mut self, sel: TileCdfSelector, f: impl FnOnce(&mut [u16]) -> R) -> Result<R, TileCdfError> => Ok(f(self.rows.row_mut(sel)?));
     }
-
-    #[inline]
-    pub fn encoder_row_mut(
-        &mut self,
-        selector: TileCdfSelector,
-    ) -> Result<&mut [u16], TileCdfError> {
-        self.rows.row_mut(selector)
+    pub_getters! {
+        "Mutable row slice for encoder use." fn encoder_row_mut(&mut self, sel: TileCdfSelector) -> Result<&mut [u16], TileCdfError> => self.rows.row_mut(sel);
+        "Copies every row of `other` in place." fn copy_from(&mut self, other: &Self) => self.rows.clone_from(&other.rows);
+        "Address and `u16` length of the row table." fn rows_span(&self) -> (usize, usize) => (core::ptr::from_ref::<TileCdfRows>(&self.rows).addr(), size_of::<TileCdfRows>() / size_of::<u16>());
     }
-
-    pub(crate) fn reset_from_frame(&mut self, frame: &FrameCdfSubset) {
-        self.rows.clone_from(&frame.rows);
-    }
-
-    /// Copies every row of `other` in place.
-    pub fn copy_from(&mut self, other: &Self) {
-        self.rows.clone_from(&other.rows);
-    }
-
-    /// Averages every row as the tile-average update averages four tiles:
-    /// three of them these rows and one `other`.
+    /// Averages every row 3:1 with `other`.
     #[inline]
     pub fn blend_three_to_one(&mut self, other: &Self) {
         let own = self.rows.clone();
@@ -256,69 +168,22 @@ impl TileCdfSubset {
             self.rows.avg_from_tile(tile_num, rows, 2);
         }
     }
-
-    /// The address and `u16` length of the row table, so the encoder facade
-    /// can key a row by its offset.
-    #[inline]
-    pub fn rows_span(&self) -> (usize, usize) {
-        (
-            core::ptr::from_ref::<TileCdfRows>(&self.rows).addr(),
-            size_of::<TileCdfRows>() / size_of::<u16>(),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_row_mut<R>(
-        &mut self,
-        selector: TileCdfSelector,
-        f: impl FnOnce(&mut [u16]) -> R,
-    ) -> Result<R, TileCdfError> {
-        Ok(f(self.rows.row_mut(selector)?))
-    }
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg(test)]
-pub(crate) struct SavedCdfSubset {
-    rows: Box<TileCdfRows>,
 }
 
 #[cfg(test)]
 impl SavedCdfSubset {
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn from_frame(frame: &FrameCdfSubset) -> Self {
-        Self {
-            rows: frame.rows.clone(),
-        }
-    }
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TileCdfWorkUnitBoundary {
-    update_mode: CdfUpdateMode,
-    save_policy: TileCdfSavePolicy,
-    frame_cdfs: Arc<FrameCdfSubset>,
-    tile_cdfs: TileCdfSubset,
+    crate_getters! { #[must_use] pub(crate) fn from_frame(frame: &FrameCdfSubset) -> Self => Self { rows: frame.rows.clone() }; }
 }
 
 impl TileCdfWorkUnitBoundary {
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn new(
-        update_mode: CdfUpdateMode,
-        save_policy: TileCdfSavePolicy,
-        frame_cdfs: Arc<FrameCdfSubset>,
-    ) -> Self {
-        Self::with_storage(update_mode, save_policy, frame_cdfs, None)
-    }
-
     pub(crate) fn with_storage(
         update_mode: CdfUpdateMode,
         save_policy: TileCdfSavePolicy,
         frame_cdfs: Arc<FrameCdfSubset>,
         mut tile_cdfs: Option<TileCdfSubset>,
     ) -> Self {
-        if let Some(tile_cdfs) = tile_cdfs.as_mut() {
-            tile_cdfs.reset_from_frame(&frame_cdfs);
+        if let Some(cdfs) = tile_cdfs.as_mut() {
+            cdfs.reset_from_frame(&frame_cdfs);
         }
         let tile_cdfs = tile_cdfs.unwrap_or_else(|| frame_cdfs.tile_copy());
         Self {
@@ -328,543 +193,186 @@ impl TileCdfWorkUnitBoundary {
             tile_cdfs,
         }
     }
-
-    pub(crate) fn into_storage(self) -> TileCdfSubset {
-        self.tile_cdfs
-    }
-    #[must_use]
-    pub(crate) const fn update_mode(&self) -> CdfUpdateMode {
-        self.update_mode
-    }
-    #[must_use]
-    pub(crate) const fn save_policy(&self) -> TileCdfSavePolicy {
-        self.save_policy
-    }
-    #[must_use]
-    pub(crate) const fn tile_cdfs(&self) -> &TileCdfSubset {
-        &self.tile_cdfs
-    }
-    pub(crate) fn tile_cdfs_mut(&mut self) -> &mut TileCdfSubset {
-        &mut self.tile_cdfs
-    }
-
-    pub(crate) fn frame_cdfs_shared(&self) -> Arc<FrameCdfSubset> {
-        Arc::clone(&self.frame_cdfs)
+    crate_getters! {
+        #[cfg(test)] #[must_use] pub(crate) fn new(m: CdfUpdateMode, p: TileCdfSavePolicy, f: Arc<FrameCdfSubset>) -> Self => Self::with_storage(m, p, f, None);
+        pub(crate) fn into_storage(self) -> TileCdfSubset => self.tile_cdfs;
+        #[must_use] pub(crate) const fn update_mode(&self) -> CdfUpdateMode => self.update_mode;
+        #[must_use] pub(crate) const fn save_policy(&self) -> TileCdfSavePolicy => self.save_policy;
+        #[must_use] pub(crate) const fn tile_cdfs(&self) -> &TileCdfSubset => &self.tile_cdfs;
+        pub(crate) fn tile_cdfs_mut(&mut self) -> &mut TileCdfSubset => &mut self.tile_cdfs;
+        pub(crate) fn frame_cdfs_shared(&self) -> Arc<FrameCdfSubset> => Arc::clone(&self.frame_cdfs);
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TileCdfSelector {
-    DoSplit {
-        plane_start: usize,
-        ctx: usize,
-    },
-    DoExtPartition {
-        plane_start: usize,
-        ctx: usize,
-    },
-    DoSquareSplit {
-        plane_start: usize,
-        ctx: usize,
-    },
-    RectType {
-        plane_start: usize,
-        ctx: usize,
-    },
-    DoUneven4WayPartition {
-        plane_start: usize,
-        ctx: usize,
-    },
-    TxDoPartition {
-        fsc_mode: usize,
-        is_inter: usize,
-        txfm_split_group: usize,
-    },
-    Tx2Or3PartitionType {
-        fsc_mode: usize,
-        is_inter: usize,
-        ctx: usize,
-    },
-    TxPartitionType {
-        fsc_mode: usize,
-        is_inter: usize,
-        ctx: usize,
-        reduced: bool,
-    },
-    LosslessTxSize {
-        size_group: usize,
-        is_inter: usize,
-    },
-    LosslessInterTxType,
-    DeltaQ,
-    UseGdf,
-    BruMode,
-    CdefIndex0 {
-        ctx: usize,
-    },
-    CcsoBlk {
-        plane: usize,
-        ctx: usize,
-    },
-    CdefIndexMinus1 {
-        strengths: usize,
-    },
-    Intrabc {
-        ctx: usize,
-    },
-    IntrabcMode,
-    IntrabcPrecision,
-    MorphPred {
-        ctx: usize,
-    },
-    FscMode {
-        ctx: usize,
-        bsize_group: usize,
-    },
-    MrlIndex {
-        ctx: usize,
-    },
-    MrlSecIndex {
-        ctx: usize,
-    },
-    SegIdExtFlag {
-        ctx: usize,
-    },
-    SegmentId {
-        ctx: usize,
-        ext: bool,
-    },
-    SegmentIdPredicted {
-        ctx: usize,
-    },
-    RegionType {
-        ctx: usize,
-    },
-    UseDpcmY,
-    DpcmModeY,
-    UseDpcmUv,
-    DpcmModeUv,
-    YModeSet,
-    YModeIndex {
-        ctx: usize,
-    },
-    YModeOffset {
-        ctx: usize,
-    },
-    TxbSkip {
-        plane_type: usize,
-        tx_size: usize,
-        ctx: usize,
-    },
-    IntraTxTypeSet1 {
-        tx_size_sqr: usize,
-    },
-    IntraTxTypeSet2 {
-        tx_size_sqr: usize,
-    },
-    IsLongSideDct {
-        is_inter: usize,
-    },
-    IntraTxTypeLong {
-        tx_size_sqr: usize,
-    },
-    InterTxTypeLong {
-        ctx: usize,
-        tx_size_sqr: usize,
-    },
-    InterTxTypeSet1 {
-        ctx: usize,
-        tx_size_sqr: usize,
-    },
-    InterTxTypeSet2 {
-        ctx: usize,
-    },
-    InterTxTypeIndexSet1 {
-        ctx: usize,
-    },
-    InterTxTypeIndexSet2 {
-        ctx: usize,
-    },
-    InterTxTypeOffsetSet1 {
-        ctx: usize,
-    },
-    InterTxTypeOffsetSet2 {
-        ctx: usize,
-    },
-    InterTxTypeSet3 {
-        ctx: usize,
-        tx_size_sqr: usize,
-    },
-    InterTxTypeSet4 {
-        ctx: usize,
-        tx_size_sqr: usize,
-    },
-    SecTxType {
-        is_inter: usize,
-        tx_size_sqr: usize,
-    },
-    MostProbableStxSet,
-    MostProbableStxSetAdst,
-    CctxType,
-    PaletteYMode,
-    PaletteYSize,
-    IdentityRowY {
-        ctx: usize,
-    },
-    PaletteYColorIndex {
-        palette_size: usize,
-        ctx: usize,
-    },
-    UvModeCflNotAllowed {
-        ctx: usize,
-    },
-    IsCfl {
-        ctx: usize,
-    },
-    CflIndex,
-    CflSign,
-    CflAlpha {
-        ctx: usize,
-    },
-    CflMhccp,
-    CflMhDir {
-        size_group: usize,
-    },
-    UseDip {
-        ctx: usize,
-    },
-    DipMode,
-    VTxbSkip {
-        ctx: usize,
-    },
-    EobExtra,
-    EobPt {
-        size: EobPtSize,
-        eob_ctx: usize,
-    },
-    DcSign {
-        plane_type: usize,
-        group: usize,
-        ctx: usize,
-    },
-    IsInter {
-        ctx: usize,
-    },
-    SkipMode {
-        ctx: usize,
-    },
-    Skip {
-        ctx: usize,
-    },
-    SingleMode {
-        ctx: usize,
-    },
-    IsWarp {
-        ctx: usize,
-    },
-    WarpMv,
-    WarpIdx {
-        ctx: usize,
-    },
-    WarpWithMvd,
-    WarpPrecision {
-        block_size: usize,
-    },
-    WarpDeltaParamLow {
-        index_type: usize,
-    },
-    WarpDeltaParamHigh {
-        index_type: usize,
-    },
-    WarpDeltaParamSign,
-    WarpInterIntra {
-        bsize_group: usize,
-    },
-    InterIntra {
-        bsize_group: usize,
-    },
-    InterIntraMode {
-        bsize_group: usize,
-    },
-    WedgeInterIntra,
-    WedgeQuad,
-    WedgeAngle {
-        quad: usize,
-    },
-    WedgeDist1,
-    WedgeDist2,
-    DrlMode {
-        idx: usize,
-        ctx: usize,
-    },
-    SkipDrlMode {
-        idx: usize,
-    },
-    TipMode {
-        ctx: usize,
-    },
-    TipPredMode,
-    TipDrlMode {
-        idx: usize,
-    },
-    SingleRef {
-        ctx: usize,
-        ref_idx: usize,
-    },
-    CompMode {
-        ctx: usize,
-    },
-    IsJoint {
-        ctx: usize,
-    },
-    JmvdScaleMode,
-    JmvdAdaptiveScaleMode,
-    CompoundModeNonJoint {
-        ctx: usize,
-    },
-    CompoundModeSameRefs {
-        ctx: usize,
-    },
-    CompoundType,
-    CompGroupIdx {
-        ctx: usize,
-    },
-    CwpIdx {
-        idx: usize,
-    },
-    CompRef0 {
-        ctx: usize,
-        ref_idx: usize,
-    },
-    CompRef1 {
-        ctx: usize,
-        bit_type: usize,
-        ref_idx: usize,
-    },
-    ReadMv(MvCdfSelector),
-    InterpFilter {
-        ctx: usize,
-    },
-    UseAmvd {
-        index: usize,
-        ctx: usize,
-    },
-    UseOptflow {
-        ctx: usize,
-    },
-    UseRefinemv {
-        ctx: usize,
-    },
-    UseExtendWarp {
-        ctx: usize,
-    },
-    UseLocalWarp {
-        ctx: usize,
-    },
-    UseMostProbablePrecision {
-        ctx: usize,
-    },
-    PbMvPrecision {
-        ctx: usize,
-        frame_ctx: usize,
-    },
-    UseBawp,
-    UseBawpChroma,
-    ExplicitBawp {
-        ctx: usize,
-    },
-    ExplicitBawpScale,
-    UseWienerNs,
-    UsePcWiener,
-    FlexRestorationType {
-        tool: usize,
-        plane: usize,
-    },
-    WienerNsLength {
-        plane_ctx: usize,
-    },
-    WienerNsUvSym,
-    WienerNsBase,
-    /// Decode reads coefficient rows directly; tests address them here.
-    #[cfg(test)]
-    Coeff(CoeffCdfSelector),
+
+pub_enums! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum TileCdfSelector {
+        DoSplit { plane_start: usize, ctx: usize },
+        DoExtPartition { plane_start: usize, ctx: usize },
+        DoSquareSplit { plane_start: usize, ctx: usize },
+        RectType { plane_start: usize, ctx: usize },
+        DoUneven4WayPartition { plane_start: usize, ctx: usize },
+        TxDoPartition { fsc_mode: usize, is_inter: usize, txfm_split_group: usize },
+        Tx2Or3PartitionType { fsc_mode: usize, is_inter: usize, ctx: usize },
+        TxPartitionType { fsc_mode: usize, is_inter: usize, ctx: usize, reduced: bool },
+        LosslessTxSize { size_group: usize, is_inter: usize },
+        LosslessInterTxType, DeltaQ, UseGdf, BruMode,
+        CdefIndex0 { ctx: usize }, CcsoBlk { plane: usize, ctx: usize },
+        CdefIndexMinus1 { strengths: usize }, Intrabc { ctx: usize },
+        IntrabcMode, IntrabcPrecision, MorphPred { ctx: usize },
+        FscMode { ctx: usize, bsize_group: usize },
+        MrlIndex { ctx: usize }, MrlSecIndex { ctx: usize },
+        SegIdExtFlag { ctx: usize }, SegmentId { ctx: usize, ext: bool },
+        SegmentIdPredicted { ctx: usize }, RegionType { ctx: usize },
+        UseDpcmY, DpcmModeY, UseDpcmUv, DpcmModeUv, YModeSet,
+        YModeIndex { ctx: usize }, YModeOffset { ctx: usize },
+        TxbSkip { plane_type: usize, tx_size: usize, ctx: usize },
+        IntraTxTypeSet1 { tx_size_sqr: usize }, IntraTxTypeSet2 { tx_size_sqr: usize },
+        IsLongSideDct { is_inter: usize }, IntraTxTypeLong { tx_size_sqr: usize },
+        InterTxTypeLong { ctx: usize, tx_size_sqr: usize },
+        InterTxTypeSet1 { ctx: usize, tx_size_sqr: usize }, InterTxTypeSet2 { ctx: usize },
+        InterTxTypeIndexSet1 { ctx: usize }, InterTxTypeIndexSet2 { ctx: usize },
+        InterTxTypeOffsetSet1 { ctx: usize }, InterTxTypeOffsetSet2 { ctx: usize },
+        InterTxTypeSet3 { ctx: usize, tx_size_sqr: usize },
+        InterTxTypeSet4 { ctx: usize, tx_size_sqr: usize },
+        SecTxType { is_inter: usize, tx_size_sqr: usize },
+        MostProbableStxSet, MostProbableStxSetAdst, CctxType, PaletteYMode, PaletteYSize,
+        IdentityRowY { ctx: usize }, PaletteYColorIndex { palette_size: usize, ctx: usize },
+        UvModeCflNotAllowed { ctx: usize }, IsCfl { ctx: usize },
+        CflIndex, CflSign, CflAlpha { ctx: usize }, CflMhccp,
+        CflMhDir { size_group: usize }, UseDip { ctx: usize }, DipMode,
+        VTxbSkip { ctx: usize }, EobExtra, EobPt { size: EobPtSize, eob_ctx: usize },
+        DcSign { plane_type: usize, group: usize, ctx: usize },
+        IsInter { ctx: usize }, SkipMode { ctx: usize }, Skip { ctx: usize },
+        SingleMode { ctx: usize }, IsWarp { ctx: usize }, WarpMv, WarpIdx { ctx: usize },
+        WarpWithMvd, WarpPrecision { block_size: usize },
+        WarpDeltaParamLow { index_type: usize }, WarpDeltaParamHigh { index_type: usize },
+        WarpDeltaParamSign, WarpInterIntra { bsize_group: usize },
+        InterIntra { bsize_group: usize }, InterIntraMode { bsize_group: usize },
+        WedgeInterIntra, WedgeQuad, WedgeAngle { quad: usize }, WedgeDist1, WedgeDist2,
+        DrlMode { idx: usize, ctx: usize }, SkipDrlMode { idx: usize },
+        TipMode { ctx: usize }, TipPredMode, TipDrlMode { idx: usize },
+        SingleRef { ctx: usize, ref_idx: usize }, CompMode { ctx: usize },
+        IsJoint { ctx: usize }, JmvdScaleMode, JmvdAdaptiveScaleMode,
+        CompoundModeNonJoint { ctx: usize }, CompoundModeSameRefs { ctx: usize },
+        CompoundType, CompGroupIdx { ctx: usize }, CwpIdx { idx: usize },
+        CompRef0 { ctx: usize, ref_idx: usize },
+        CompRef1 { ctx: usize, bit_type: usize, ref_idx: usize },
+        ReadMv(MvCdfSelector), InterpFilter { ctx: usize },
+        UseAmvd { index: usize, ctx: usize }, UseOptflow { ctx: usize },
+        UseRefinemv { ctx: usize }, UseExtendWarp { ctx: usize }, UseLocalWarp { ctx: usize },
+        UseMostProbablePrecision { ctx: usize }, PbMvPrecision { ctx: usize, frame_ctx: usize },
+        UseBawp, UseBawpChroma, ExplicitBawp { ctx: usize }, ExplicitBawpScale,
+        UseWienerNs, UsePcWiener, FlexRestorationType { tool: usize, plane: usize },
+        WienerNsLength { plane_ctx: usize }, WienerNsUvSym, WienerNsBase,
+        #[cfg(test)] Coeff(CoeffCdfSelector),
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    pub enum TileCdfError {
+        #[error("{array} selector {index_name}={actual} is outside 0..{max_exclusive}")]
+        SelectorOutOfRange { array: TileCdfArray, index_name: CdfSelectorAxis, actual: u32, max_exclusive: u32 },
+        #[error("tile count overflow for TileCols={tile_cols}, TileRows={tile_rows}")]
+        TileCountOverflow { tile_cols: u32, tile_rows: u32 },
+        #[error("tile count must be nonzero, got TileCols={tile_cols}, TileRows={tile_rows}")]
+        InvalidTileCount { tile_cols: u32, tile_rows: u32 },
+        #[error("TileNum={tile_num} is outside tile count {tile_count}")]
+        TileNumOutOfRange { tile_num: u32, tile_count: u32 },
+        #[error("context_update_tile_id={context_update_tile_id} is outside tile count {tile_count}")]
+        ContextUpdateTileOutOfRange { context_update_tile_id: u32, tile_count: u32 },
+        #[cfg(test)]
+        #[error("bSize bSize={b_size} is outside 0..{max_exclusive}")]
+        BlockSizeOutOfRange { b_size: u32, max_exclusive: u32 },
+        #[cfg(test)]
+        #[error("{}[{plane_start}][{index}] is unavailable; length {len}", if *is_above { "AboveMiSizes" } else { "LeftMiSizes" })]
+        PartitionNeighborOutOfRange { is_above: bool, plane_start: u8, index: u32, len: u32 },
+        #[error("tile CDF selector did not map to a tile-local or block selector")]
+        UnexpectedSelector,
+    }
 }
 
 macro_rules! tile_cdf_arrays {
     ($($variant:ident => $label:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub enum TileCdfArray {
-            $($variant),+
-        }
-
-        crate::impl_reason_labels!(TileCdfArray {
-            $($variant => $label),+
-        });
+        pub enum TileCdfArray { $($variant),+ }
+        crate::impl_reason_labels!(TileCdfArray { $($variant => $label),+ });
     };
 }
-
 tile_cdf_arrays! {
-    DoSplit => "TileDoSplitCdf",
-    DoExtPartition => "TileDoExtPartitionCdf",
-    DoSquareSplit => "TileDoSquareSplitCdf",
-    RectType => "TileRectTypeCdf",
-    DoUneven4WayPartition => "TileDoUneven4wayPartitionCdf",
-    TxDoPartition => "TileTxDoPartitionCdf",
-    Tx2Or3PartitionType => "TileTx2or3PartitionTypeCdf",
-    TxPartitionType => "TileTxPartitionTypeCdf",
-    TxPartitionTypeReduced => "TileTxPartitionTypeReducedCdf",
-    LosslessTxSize => "TileLosslessTxSizeCdf",
-    CdefIndex0 => "TileCdefIndex0Cdf",
-    CcsoBlk => "TileCcsoBlkCdf",
-    CdefIndexMinus1 => "TileCdefIndexMinus1Cdf",
-    Intrabc => "TileIntrabcCdf",
-    MorphPred => "TileMorphPredCdf",
-    FscMode => "TileFscModeCdf",
-    MrlIndex => "TileMrlIndexCdf",
-    MrlSecIndex => "TileMrlSecIndexCdf",
-    SegIdExtFlag => "TileSegIdExtFlagCdf",
-    SegmentId => "TileSegmentIdCdf",
-    SegmentIdPredicted => "TileSegmentIdPredictedCdf",
-    RegionType => "TileRegionTypeCdf",
-    YModeIndex => "TileYModeIndexCdf",
-    YModeOffset => "TileYModeOffsetCdf",
-    TxbSkip => "TileTxbSkipCdf",
-    IntraTxTypeSet1 => "TileIntraTxTypeSet1Cdf",
-    IntraTxTypeSet2 => "TileIntraTxTypeSet2Cdf",
-    IsLongSideDct => "TileIsLongSideDctCdf",
-    IntraTxTypeLong => "TileIntraTxTypeLongCdf",
-    InterTxTypeLong => "TileInterTxTypeLongCdf",
-    InterTxTypeSet1 => "TileInterTxTypeSet1Cdf",
-    InterTxTypeSet2 => "TileInterTxTypeSet2Cdf",
-    InterTxTypeIndexSet1 => "TileInterTxTypeIndexSet1Cdf",
-    InterTxTypeIndexSet2 => "TileInterTxTypeIndexSet2Cdf",
-    InterTxTypeOffsetSet1 => "TileInterTxTypeOffsetSet1Cdf",
-    InterTxTypeOffsetSet2 => "TileInterTxTypeOffsetSet2Cdf",
-    InterTxTypeSet3 => "TileInterTxTypeSet3Cdf",
-    InterTxTypeSet4 => "TileInterTxTypeSet4Cdf",
-    SecTxType => "TileSecTxTypeCdf",
-    UvModeCflNotAllowed => "TileUvModeCflNotAllowedCdf",
-    IsCfl => "TileIsCflCdf",
-    CflAlpha => "TileCflAlphaCdf",
-    CflMhDir => "TileCflMhDirCdf",
-    UseDip => "TileUseDipCdf",
-    VTxbSkip => "TileVTxbSkipCdf",
-    EobPt => "TileEobPtCdf",
-    DcSign => "TileDcSignCdf",
-    CoeffBase => "TileCoeffBaseCdf",
-    CoeffBasePh => "TileCoeffBasePhCdf",
-    CoeffBaseUv => "TileCoeffBaseUvCdf",
-    CoeffBaseLf => "TileCoeffBaseLfCdf",
-    CoeffBaseLfUv => "TileCoeffBaseLfUvCdf",
-    CoeffBaseEob => "TileCoeffBaseEobCdf",
-    CoeffBaseEobUv => "TileCoeffBaseEobUvCdf",
-    CoeffBaseBob => "TileCoeffBaseBobCdf",
-    CoeffBaseIdtx => "TileCoeffBaseIdtxCdf",
-    CoeffBaseLfEob => "TileCoeffBaseLfEobCdf",
-    CoeffBaseLfEobUv => "TileCoeffBaseLfEobUvCdf",
-    CoeffBr => "TileCoeffBrCdf",
-    CoeffBrUv => "TileCoeffBrUvCdf",
-    CoeffBrLf => "TileCoeffBrLfCdf",
-    CoeffBrIdtx => "TileCoeffBrIdtxCdf",
-    IdtxSign => "TileIdtxSignCdf",
-    IsInter => "TileIsInterCdf",
-    SkipMode => "TileSkipModeCdf",
-    Skip => "TileSkipCdf",
-    SingleMode => "TileSingleModeCdf",
-    IsWarp => "TileIsWarpCdf",
-    WarpIdx => "TileWarpIdxCdf",
-    WarpPrecision => "TileWarpPrecisionCdf",
-    WarpDeltaParamLow => "TileWarpDeltaParamLowCdf",
-    WarpDeltaParamHigh => "TileWarpDeltaParamHighCdf",
-    WarpInterIntra => "TileWarpInterIntraCdf",
-    InterIntra => "TileInterIntraCdf",
-    InterIntraMode => "TileInterIntraModeCdf",
-    WedgeAngle => "TileWedgeAngleCdf",
-    DrlMode => "TileDrlModeCdf",
-    SkipDrlMode => "TileSkipDrlModeCdf",
-    TipMode => "TileTipModeCdf",
-    TipDrlMode => "TileTipDrlModeCdf",
-    SingleRef => "TileSingleRefCdf",
-    CompMode => "TileCompModeCdf",
-    IsJoint => "TileIsJointCdf",
+    DoSplit => "TileDoSplitCdf", DoExtPartition => "TileDoExtPartitionCdf",
+    DoSquareSplit => "TileDoSquareSplitCdf", RectType => "TileRectTypeCdf",
+    DoUneven4WayPartition => "TileDoUneven4wayPartitionCdf", TxDoPartition => "TileTxDoPartitionCdf",
+    Tx2Or3PartitionType => "TileTx2or3PartitionTypeCdf", TxPartitionType => "TileTxPartitionTypeCdf",
+    TxPartitionTypeReduced => "TileTxPartitionTypeReducedCdf", LosslessTxSize => "TileLosslessTxSizeCdf",
+    CdefIndex0 => "TileCdefIndex0Cdf", CcsoBlk => "TileCcsoBlkCdf",
+    CdefIndexMinus1 => "TileCdefIndexMinus1Cdf", Intrabc => "TileIntrabcCdf",
+    MorphPred => "TileMorphPredCdf", FscMode => "TileFscModeCdf",
+    MrlIndex => "TileMrlIndexCdf", MrlSecIndex => "TileMrlSecIndexCdf",
+    SegIdExtFlag => "TileSegIdExtFlagCdf", SegmentId => "TileSegmentIdCdf",
+    SegmentIdPredicted => "TileSegmentIdPredictedCdf", RegionType => "TileRegionTypeCdf",
+    YModeIndex => "TileYModeIndexCdf", YModeOffset => "TileYModeOffsetCdf",
+    TxbSkip => "TileTxbSkipCdf", IntraTxTypeSet1 => "TileIntraTxTypeSet1Cdf",
+    IntraTxTypeSet2 => "TileIntraTxTypeSet2Cdf", IsLongSideDct => "TileIsLongSideDctCdf",
+    IntraTxTypeLong => "TileIntraTxTypeLongCdf", InterTxTypeLong => "TileInterTxTypeLongCdf",
+    InterTxTypeSet1 => "TileInterTxTypeSet1Cdf", InterTxTypeSet2 => "TileInterTxTypeSet2Cdf",
+    InterTxTypeIndexSet1 => "TileInterTxTypeIndexSet1Cdf", InterTxTypeIndexSet2 => "TileInterTxTypeIndexSet2Cdf",
+    InterTxTypeOffsetSet1 => "TileInterTxTypeOffsetSet1Cdf", InterTxTypeOffsetSet2 => "TileInterTxTypeOffsetSet2Cdf",
+    InterTxTypeSet3 => "TileInterTxTypeSet3Cdf", InterTxTypeSet4 => "TileInterTxTypeSet4Cdf",
+    SecTxType => "TileSecTxTypeCdf", UvModeCflNotAllowed => "TileUvModeCflNotAllowedCdf",
+    IsCfl => "TileIsCflCdf", CflAlpha => "TileCflAlphaCdf", CflMhDir => "TileCflMhDirCdf",
+    UseDip => "TileUseDipCdf", VTxbSkip => "TileVTxbSkipCdf", EobPt => "TileEobPtCdf",
+    DcSign => "TileDcSignCdf", CoeffBase => "TileCoeffBaseCdf", CoeffBasePh => "TileCoeffBasePhCdf",
+    CoeffBaseUv => "TileCoeffBaseUvCdf", CoeffBaseLf => "TileCoeffBaseLfCdf",
+    CoeffBaseLfUv => "TileCoeffBaseLfUvCdf", CoeffBaseEob => "TileCoeffBaseEobCdf",
+    CoeffBaseEobUv => "TileCoeffBaseEobUvCdf", CoeffBaseBob => "TileCoeffBaseBobCdf",
+    CoeffBaseIdtx => "TileCoeffBaseIdtxCdf", CoeffBaseLfEob => "TileCoeffBaseLfEobCdf",
+    CoeffBaseLfEobUv => "TileCoeffBaseLfEobUvCdf", CoeffBr => "TileCoeffBrCdf",
+    CoeffBrUv => "TileCoeffBrUvCdf", CoeffBrLf => "TileCoeffBrLfCdf",
+    CoeffBrIdtx => "TileCoeffBrIdtxCdf", IdtxSign => "TileIdtxSignCdf", IsInter => "TileIsInterCdf",
+    SkipMode => "TileSkipModeCdf", Skip => "TileSkipCdf", SingleMode => "TileSingleModeCdf",
+    IsWarp => "TileIsWarpCdf", WarpIdx => "TileWarpIdxCdf", WarpPrecision => "TileWarpPrecisionCdf",
+    WarpDeltaParamLow => "TileWarpDeltaParamLowCdf", WarpDeltaParamHigh => "TileWarpDeltaParamHighCdf",
+    WarpInterIntra => "TileWarpInterIntraCdf", InterIntra => "TileInterIntraCdf",
+    InterIntraMode => "TileInterIntraModeCdf", WedgeAngle => "TileWedgeAngleCdf",
+    DrlMode => "TileDrlModeCdf", SkipDrlMode => "TileSkipDrlModeCdf", TipMode => "TileTipModeCdf",
+    TipDrlMode => "TileTipDrlModeCdf", SingleRef => "TileSingleRefCdf",
+    CompMode => "TileCompModeCdf", IsJoint => "TileIsJointCdf",
     CompoundModeNonJoint => "TileCompoundModeNonJointCdf",
-    CompoundModeSameRefs => "TileCompoundModeSameRefsCdf",
-    CompGroupIdx => "TileCompGroupIdxCdf",
-    CwpIdx => "TileCwpIdxCdf",
-    CompRef0 => "TileCompRef0Cdf",
-    CompRef1 => "TileCompRef1Cdf",
-    UseAmvd => "TileUseAmvdCdf",
-    UseOptflow => "TileUseOptflowCdf",
-    UseRefinemv => "TileUseRefinemvCdf",
-    UseExtendWarp => "TileUseExtendWarpCdf",
-    UseLocalWarp => "TileUseLocalWarpCdf",
-    UseMostProbablePrecision => "TileUseMostProbablePrecisionCdf",
-    PbMvPrecision => "TilePbMvPrecisionCdf",
-    ExplicitBawp => "TileExplicitBawpCdf",
-    AmvdIndex => "TileAmvdIndexCdf",
-    JointShell6Class => "TileJointShell6ClassCdf",
-    ShellOffsetLowClass => "TileShellOffsetLowClassCdf",
-    ShellOffsetOtherClass => "TileShellOffsetOtherClassCdf",
-    ColMvGreater => "TileColMvGreaterCdf",
-    ColMvIndex => "TileColMvIndexCdf",
-    InterpFilter => "TileInterpFilterCdf",
-    FlexRestorationType => "TileFlexRestorationTypeCdf",
-    WienerNsLength => "TileWienerNsLengthCdf",
-    IdentityRowY => "TileIdentityRowYCdf",
+    CompoundModeSameRefs => "TileCompoundModeSameRefsCdf", CompGroupIdx => "TileCompGroupIdxCdf",
+    CwpIdx => "TileCwpIdxCdf", CompRef0 => "TileCompRef0Cdf", CompRef1 => "TileCompRef1Cdf",
+    UseAmvd => "TileUseAmvdCdf", UseOptflow => "TileUseOptflowCdf",
+    UseRefinemv => "TileUseRefinemvCdf", UseExtendWarp => "TileUseExtendWarpCdf",
+    UseLocalWarp => "TileUseLocalWarpCdf", UseMostProbablePrecision => "TileUseMostProbablePrecisionCdf",
+    PbMvPrecision => "TilePbMvPrecisionCdf", ExplicitBawp => "TileExplicitBawpCdf",
+    AmvdIndex => "TileAmvdIndexCdf", JointShell6Class => "TileJointShell6ClassCdf",
+    ShellOffsetLowClass => "TileShellOffsetLowClassCdf", ShellOffsetOtherClass => "TileShellOffsetOtherClassCdf",
+    ColMvGreater => "TileColMvGreaterCdf", ColMvIndex => "TileColMvIndexCdf",
+    InterpFilter => "TileInterpFilterCdf", FlexRestorationType => "TileFlexRestorationTypeCdf",
+    WienerNsLength => "TileWienerNsLengthCdf", IdentityRowY => "TileIdentityRowYCdf",
     PaletteYColorIndex => "TilePaletteYColorIndexCdf",
 }
+
 macro_rules! cdf_selector_axes {
     ($($(#[$meta:meta])* $variant:ident => $name:literal,)*) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[repr(u8)]
-        pub enum CdfSelectorAxis {
-            $($(#[$meta])* $variant,)*
-        }
-
+        pub enum CdfSelectorAxis { $($(#[$meta])* $variant,)* }
         impl CdfSelectorAxis {
             pub(crate) const fn as_str(self) -> &'static str {
-                match self {
-                    $($(#[$meta])* Self::$variant => $name,)*
-                }
+                match self { $($(#[$meta])* Self::$variant => $name,)* }
             }
         }
     };
 }
-
 cdf_selector_axes! {
-    BitType => "bit_type",
-    BlockSize => "block_size",
-    BsizeGroup => "bsize_group",
-    Comp => "comp",
-    Ctx => "ctx",
-    EobCtx => "eob_ctx",
-    FrameCtx => "frame_ctx",
-    FscMode => "fsc_mode",
-    Group => "group",
-    I => "i",
-    Idx => "idx",
-    Index => "index",
-    IndexType => "index_type",
-    IsInter => "is_inter",
-    MvCtx => "mv_ctx",
-    PaletteSize => "palette_size",
-    Plane => "plane",
-    PlaneCtx => "plane_ctx",
-    PlaneStart => "plane_start",
-    PlaneType => "plane_type",
-    Precision => "precision",
-    Quad => "quad",
-    Ref => "ref",
-    ShellClass => "shell_class",
-    ShellSet => "shell_set",
-    SizeGroup => "size_group",
-    Strengths => "strengths",
-    #[cfg(test)]
-    TcqCtx => "tcq_ctx",
-    Tool => "tool",
-    TxSize => "tx_size",
-    TxSizeCtx => "tx_size_ctx",
-    TxSizeSqr => "tx_size_sqr",
-    TxfmSplitGroup => "txfm_split_group",
+    BitType => "bit_type", BlockSize => "block_size", BsizeGroup => "bsize_group", Comp => "comp",
+    Ctx => "ctx", EobCtx => "eob_ctx", FrameCtx => "frame_ctx", FscMode => "fsc_mode",
+    Group => "group", I => "i", Idx => "idx", Index => "index", IndexType => "index_type",
+    IsInter => "is_inter", MvCtx => "mv_ctx", PaletteSize => "palette_size", Plane => "plane",
+    PlaneCtx => "plane_ctx", PlaneStart => "plane_start", PlaneType => "plane_type",
+    Precision => "precision", Quad => "quad", Ref => "ref", ShellClass => "shell_class",
+    ShellSet => "shell_set", SizeGroup => "size_group", Strengths => "strengths",
+    #[cfg(test)] TcqCtx => "tcq_ctx", Tool => "tool", TxSize => "tx_size",
+    TxSizeCtx => "tx_size_ctx", TxSizeSqr => "tx_size_sqr", TxfmSplitGroup => "txfm_split_group",
 }
 
 impl fmt::Display for CdfSelectorAxis {
@@ -872,40 +380,10 @@ impl fmt::Display for CdfSelectorAxis {
         f.write_str(self.as_str())
     }
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum TileCdfError {
-    #[error("{array} selector {index_name}={actual} is outside 0..{max_exclusive}")]
-    SelectorOutOfRange {
-        array: TileCdfArray,
-        index_name: CdfSelectorAxis,
-        actual: u32,
-        max_exclusive: u32,
-    },
-    #[error("tile count overflow for TileCols={tile_cols}, TileRows={tile_rows}")]
-    TileCountOverflow { tile_cols: u32, tile_rows: u32 },
-    #[error("tile count must be nonzero, got TileCols={tile_cols}, TileRows={tile_rows}")]
-    InvalidTileCount { tile_cols: u32, tile_rows: u32 },
-    #[error("TileNum={tile_num} is outside tile count {tile_count}")]
-    TileNumOutOfRange { tile_num: u32, tile_count: u32 },
-    #[error("context_update_tile_id={context_update_tile_id} is outside tile count {tile_count}")]
-    ContextUpdateTileOutOfRange {
-        context_update_tile_id: u32,
-        tile_count: u32,
-    },
-    #[cfg(test)]
-    #[error("bSize bSize={b_size} is outside 0..{max_exclusive}")]
-    BlockSizeOutOfRange { b_size: u32, max_exclusive: u32 },
-    #[cfg(test)]
-    #[error("{}[{plane_start}][{index}] is unavailable; length {len}", if *is_above { "AboveMiSizes" } else { "LeftMiSizes" })]
-    PartitionNeighborOutOfRange {
-        is_above: bool,
-        plane_start: u8,
-        index: u32,
-        len: u32,
-    },
-    #[error("tile CDF selector did not map to a tile-local or block selector")]
-    UnexpectedSelector,
+impl fmt::Display for TileCdfArray {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl TileCdfError {
@@ -927,51 +405,43 @@ impl TileCdfError {
     }
 }
 
-impl fmt::Display for TileCdfArray {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 pub fn tile_cdf_save_policy(
     input: TileCdfPolicyInput,
     tile_num: u32,
 ) -> Result<TileCdfSavePolicy, TileCdfError> {
-    let tile_count =
-        input
-            .tile_cols
-            .checked_mul(input.tile_rows)
-            .ok_or(TileCdfError::TileCountOverflow {
-                tile_cols: input.tile_cols,
-                tile_rows: input.tile_rows,
-            })?;
+    use TileCdfError as E;
+    let (tile_cols, tile_rows) = (input.tile_cols, input.tile_rows);
+    let tile_count = tile_cols
+        .checked_mul(tile_rows)
+        .ok_or(E::TileCountOverflow {
+            tile_cols,
+            tile_rows,
+        })?;
     if tile_count == 0 {
-        return Err(TileCdfError::InvalidTileCount {
-            tile_cols: input.tile_cols,
-            tile_rows: input.tile_rows,
+        return Err(E::InvalidTileCount {
+            tile_cols,
+            tile_rows,
         });
     }
     if tile_num >= tile_count {
-        return Err(TileCdfError::TileNumOutOfRange {
+        return Err(E::TileNumOutOfRange {
             tile_num,
             tile_count,
         });
     }
-
     let num_log2 = floor_log2_u32(tile_count).min(3) as u8;
-    let mut copy_cdf = false;
-    let mut avg_cdf = false;
+    let (mut copy_cdf, mut avg_cdf) = (false, false);
     if input.enable_avg_cdf && input.avg_cdf_type {
         avg_cdf = tile_num < (1u32 << num_log2);
     } else {
         if input.context_update_tile_id >= tile_count {
-            return Err(TileCdfError::ContextUpdateTileOutOfRange {
+            return Err(E::ContextUpdateTileOutOfRange {
                 context_update_tile_id: input.context_update_tile_id,
                 tile_count,
             });
         }
         copy_cdf = tile_num == input.context_update_tile_id;
     }
-
     Ok(TileCdfSavePolicy {
         num_log2,
         copy_cdf,
@@ -980,8 +450,7 @@ pub fn tile_cdf_save_policy(
 }
 
 cdf_rows! {
-    /// `Copy` so that resetting a boxed table is one copy into place, never a
-    /// 48 KB temporary on the stack.
+    /// `Copy` so resetting a boxed table is one copy into place.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct TileCdfRows[TileCdfElement]() {
         do_split[DO_SPLIT_PLANE_CONTEXTS][DO_SPLIT_CONTEXTS]: CDF_ROW_LEN = DEFAULT_DO_SPLIT_CDF,
@@ -1026,38 +495,44 @@ cdf_rows! {
 macro_rules! selected_cdf_row {
     ($rows:expr, $index:expr, $array:expr, $index_name:expr) => {{
         let max_exclusive = $rows.len();
-        let Some(row) = $rows.get_mut($index) else {
-            return Err(TileCdfError::selector_out_of_range(
+        match $rows.get_mut($index) {
+            Some(row) => Ok(row.as_mut_slice()),
+            None => Err(TileCdfError::selector_out_of_range(
                 $array,
                 $index_name,
                 $index,
                 max_exclusive,
-            ));
-        };
-        Ok(row.as_mut_slice())
+            )),
+        }
     }};
 }
 
-macro_rules! partition_cdf_row {
-    ($self:expr, $field:ident, $array:expr, $plane:expr, $ctx:expr) => {{
-        let plane = $plane;
-        selected_cdf_row!($self.$field()[plane], $ctx, $array, CdfSelectorAxis::Ctx)
-    }};
-}
-
-type TxPartitionTypeCdfRows = [[[[u16; TX_PARTITION_TYPE_ROW_LEN]; TX_PARTITION_TYPE_CONTEXTS];
-    TX_IS_INTER_CONTEXTS]; TX_FSC_CONTEXTS];
-
-fn tx_partition_rows_mut(rows: &mut TileCdfRows, reduced: bool) -> &mut TxPartitionTypeCdfRows {
-    if reduced {
-        rows.tx_partition_type_reduced()
-    } else {
-        rows.tx_partition_type()
-    }
+macro_rules! tile_row_match {
+    (
+        $self:ident, $sel:ident;
+        flat: { $($fv:ident => $fm:ident),* $(,)? };
+        plane_ctx: { $($pv:ident => $pm:ident),* $(,)? };
+        ctx1: { $($cv:ident => $cm:ident),* $(,)? };
+        ctx2: { $($dv:ident { $df1:ident: $da1:ident < $dl1:expr, $df2:ident: $da2:ident } => $dm:ident),* $(,)? };
+        extra: { $($extra:tt)* }
+    ) => {
+        match $sel {
+            $(TileCdfSelector::$fv => Ok($self.$fm().as_mut_slice()),)*
+            $(TileCdfSelector::$pv { plane_start, ctx } => {
+                let p = checked_plane(TileCdfArray::$pv, plane_start)?;
+                selected_cdf_row!($self.$pm()[p], ctx, TileCdfArray::$pv, CdfSelectorAxis::Ctx)
+            })*
+            $(TileCdfSelector::$cv { ctx } => selected_cdf_row!($self.$cm(), ctx, TileCdfArray::$cv, CdfSelectorAxis::Ctx),)*
+            $(TileCdfSelector::$dv { $df1, $df2 } => {
+                let i = checked_context(TileCdfArray::$dv, CdfSelectorAxis::$da1, $df1, $dl1)?;
+                selected_cdf_row!($self.$dm()[i], $df2, TileCdfArray::$dv, CdfSelectorAxis::$da2)
+            })*
+            $($extra)*
+        }
+    };
 }
 
 static DEFAULT_TILE_CDF_ROWS: TileCdfRows = TileCdfRows::from_defaults();
-
 static DEFAULT_COEFF_CDF_ROWS: [CoeffCdfRows; 3] = [
     CoeffCdfRows::from_defaults(CoeffCdfQContext::Q1),
     CoeffCdfRows::from_defaults(CoeffCdfQContext::Q2),
@@ -1065,240 +540,58 @@ static DEFAULT_COEFF_CDF_ROWS: [CoeffCdfRows; 3] = [
 ];
 
 impl TileCdfRows {
-    #[expect(
-        clippy::inline_always,
-        reason = "constant selectors fold into a direct row read"
-    )]
     #[inline(always)]
     fn row_mut(&mut self, selector: TileCdfSelector) -> Result<&mut [u16], TileCdfError> {
-        match selector {
-            TileCdfSelector::DoSplit { plane_start, ctx } => {
-                partition_cdf_row!(
-                    self,
-                    do_split,
-                    TileCdfArray::DoSplit,
-                    checked_plane(TileCdfArray::DoSplit, plane_start)?,
-                    ctx
-                )
+        use {CdfSelectorAxis as X, TileCdfArray as A, TileCdfSelector as S};
+        tile_row_match! {
+            self, selector;
+            flat: { LosslessInterTxType => lossless_inter_tx_type, DeltaQ => delta_q, UseGdf => use_gdf, BruMode => bru_mode, IntrabcMode => intrabc_mode, IntrabcPrecision => intrabc_precision };
+            plane_ctx: { DoSplit => do_split, DoExtPartition => do_ext_partition, RectType => rect_type, DoUneven4WayPartition => do_uneven_4way_partition };
+            ctx1: { CdefIndex0 => cdef_index0, Intrabc => intrabc, MorphPred => morph_pred, MrlIndex => mrl_index, MrlSecIndex => mrl_sec_index, SegIdExtFlag => seg_id_ext_flag, SegmentIdPredicted => segment_id_predicted, RegionType => region_type };
+            ctx2: {
+                LosslessTxSize { size_group: SizeGroup < LOSSLESS_TX_SIZE_GROUPS, is_inter: IsInter } => lossless_tx_size,
+                CcsoBlk { plane: Plane < CCSO_PLANES, ctx: Ctx } => ccso_blk,
+                FscMode { ctx: Ctx < FSC_MODE_CONTEXTS, bsize_group: BsizeGroup } => fsc_mode,
+            };
+            extra: {
+                S::DoSquareSplit { plane_start, ctx } => {
+                    let p = checked_square_split_plane(plane_start)?;
+                    selected_cdf_row!(self.do_square_split()[p], ctx, A::DoSquareSplit, X::Ctx)
+                }
+                S::TxDoPartition { fsc_mode, is_inter, txfm_split_group } => {
+                    let f = checked_context(A::TxDoPartition, X::FscMode, fsc_mode, TX_FSC_CONTEXTS)?;
+                    let i = checked_context(A::TxDoPartition, X::IsInter, is_inter, TX_IS_INTER_CONTEXTS)?;
+                    selected_cdf_row!(self.tx_do_partition()[f][i], txfm_split_group, A::TxDoPartition, X::TxfmSplitGroup)
+                }
+                S::Tx2Or3PartitionType { fsc_mode, is_inter, ctx } => {
+                    let f = checked_context(A::Tx2Or3PartitionType, X::FscMode, fsc_mode, TX_FSC_CONTEXTS)?;
+                    let i = checked_context(A::Tx2Or3PartitionType, X::IsInter, is_inter, TX_IS_INTER_CONTEXTS)?;
+                    selected_cdf_row!(self.tx_2or3_partition_type()[f][i], ctx, A::Tx2Or3PartitionType, X::Ctx)
+                }
+                S::TxPartitionType { fsc_mode, is_inter, ctx, reduced } => {
+                    let a = tx_partition_type_array(reduced);
+                    let f = checked_context(a, X::FscMode, fsc_mode, TX_FSC_CONTEXTS)?;
+                    let i = checked_context(a, X::IsInter, is_inter, TX_IS_INTER_CONTEXTS)?;
+                    let rows = if reduced { self.tx_partition_type_reduced() } else { self.tx_partition_type() };
+                    selected_cdf_row!(rows[f][i], ctx, a, X::Ctx)
+                }
+                S::CdefIndexMinus1 { strengths } => match strengths {
+                    3 => Ok(self.cdef_index_minus1_with3().as_mut_slice()),
+                    4 => Ok(self.cdef_index_minus1_with4().as_mut_slice()),
+                    5 => Ok(self.cdef_index_minus1_with5().as_mut_slice()),
+                    6 => Ok(self.cdef_index_minus1_with6().as_mut_slice()),
+                    7 => Ok(self.cdef_index_minus1_with7().as_mut_slice()),
+                    MAX_CDEF_STRENGTH_SETS => Ok(self.cdef_index_minus1_with8().as_mut_slice()),
+                    actual => Err(TileCdfError::selector_out_of_range(A::CdefIndexMinus1, X::Strengths, actual, MAX_CDEF_STRENGTH_SETS + 1)),
+                },
+                S::SegmentId { ctx, ext } => {
+                    let rows = if ext { self.segment_id_ext() } else { self.segment_id() };
+                    selected_cdf_row!(rows, ctx, A::SegmentId, X::Ctx)
+                }
+                sel => self.block.row_mut(sel),
             }
-            TileCdfSelector::DoExtPartition { plane_start, ctx } => {
-                partition_cdf_row!(
-                    self,
-                    do_ext_partition,
-                    TileCdfArray::DoExtPartition,
-                    checked_plane(TileCdfArray::DoExtPartition, plane_start)?,
-                    ctx
-                )
-            }
-            TileCdfSelector::DoSquareSplit { plane_start, ctx } => {
-                partition_cdf_row!(
-                    self,
-                    do_square_split,
-                    TileCdfArray::DoSquareSplit,
-                    checked_square_split_plane(plane_start)?,
-                    ctx
-                )
-            }
-            TileCdfSelector::RectType { plane_start, ctx } => {
-                partition_cdf_row!(
-                    self,
-                    rect_type,
-                    TileCdfArray::RectType,
-                    checked_plane(TileCdfArray::RectType, plane_start)?,
-                    ctx
-                )
-            }
-            TileCdfSelector::DoUneven4WayPartition { plane_start, ctx } => {
-                partition_cdf_row!(
-                    self,
-                    do_uneven_4way_partition,
-                    TileCdfArray::DoUneven4WayPartition,
-                    checked_plane(TileCdfArray::DoUneven4WayPartition, plane_start)?,
-                    ctx
-                )
-            }
-            TileCdfSelector::TxDoPartition {
-                fsc_mode,
-                is_inter,
-                txfm_split_group,
-            } => {
-                let fsc_mode = checked_context(
-                    TileCdfArray::TxDoPartition,
-                    CdfSelectorAxis::FscMode,
-                    fsc_mode,
-                    TX_FSC_CONTEXTS,
-                )?;
-                let is_inter = checked_context(
-                    TileCdfArray::TxDoPartition,
-                    CdfSelectorAxis::IsInter,
-                    is_inter,
-                    TX_IS_INTER_CONTEXTS,
-                )?;
-                selected_cdf_row!(
-                    self.tx_do_partition()[fsc_mode][is_inter],
-                    txfm_split_group,
-                    TileCdfArray::TxDoPartition,
-                    CdfSelectorAxis::TxfmSplitGroup
-                )
-            }
-            TileCdfSelector::Tx2Or3PartitionType {
-                fsc_mode,
-                is_inter,
-                ctx,
-            } => {
-                let fsc_mode = checked_context(
-                    TileCdfArray::Tx2Or3PartitionType,
-                    CdfSelectorAxis::FscMode,
-                    fsc_mode,
-                    TX_FSC_CONTEXTS,
-                )?;
-                let is_inter = checked_context(
-                    TileCdfArray::Tx2Or3PartitionType,
-                    CdfSelectorAxis::IsInter,
-                    is_inter,
-                    TX_IS_INTER_CONTEXTS,
-                )?;
-                selected_cdf_row!(
-                    self.tx_2or3_partition_type()[fsc_mode][is_inter],
-                    ctx,
-                    TileCdfArray::Tx2Or3PartitionType,
-                    CdfSelectorAxis::Ctx
-                )
-            }
-            TileCdfSelector::TxPartitionType {
-                fsc_mode,
-                is_inter,
-                ctx,
-                reduced,
-            } => {
-                let array = tx_partition_type_array(reduced);
-                let fsc_mode =
-                    checked_context(array, CdfSelectorAxis::FscMode, fsc_mode, TX_FSC_CONTEXTS)?;
-                let is_inter = checked_context(
-                    array,
-                    CdfSelectorAxis::IsInter,
-                    is_inter,
-                    TX_IS_INTER_CONTEXTS,
-                )?;
-                let rows = tx_partition_rows_mut(self, reduced);
-                selected_cdf_row!(rows[fsc_mode][is_inter], ctx, array, CdfSelectorAxis::Ctx)
-            }
-            TileCdfSelector::LosslessTxSize {
-                size_group,
-                is_inter,
-            } => {
-                let size_group = checked_context(
-                    TileCdfArray::LosslessTxSize,
-                    CdfSelectorAxis::SizeGroup,
-                    size_group,
-                    LOSSLESS_TX_SIZE_GROUPS,
-                )?;
-                selected_cdf_row!(
-                    self.lossless_tx_size()[size_group],
-                    is_inter,
-                    TileCdfArray::LosslessTxSize,
-                    CdfSelectorAxis::IsInter
-                )
-            }
-            TileCdfSelector::LosslessInterTxType => {
-                Ok(self.lossless_inter_tx_type().as_mut_slice())
-            }
-            TileCdfSelector::DeltaQ => Ok(self.delta_q().as_mut_slice()),
-            TileCdfSelector::UseGdf => Ok(self.use_gdf().as_mut_slice()),
-            TileCdfSelector::BruMode => Ok(self.bru_mode().as_mut_slice()),
-            TileCdfSelector::CdefIndex0 { ctx } => selected_cdf_row!(
-                self.cdef_index0(),
-                ctx,
-                TileCdfArray::CdefIndex0,
-                CdfSelectorAxis::Ctx
-            ),
-            TileCdfSelector::CcsoBlk { plane, ctx } => {
-                let plane = checked_context(
-                    TileCdfArray::CcsoBlk,
-                    CdfSelectorAxis::Plane,
-                    plane,
-                    CCSO_PLANES,
-                )?;
-                selected_cdf_row!(
-                    self.ccso_blk()[plane],
-                    ctx,
-                    TileCdfArray::CcsoBlk,
-                    CdfSelectorAxis::Ctx
-                )
-            }
-            TileCdfSelector::CdefIndexMinus1 { strengths } => {
-                cdef_index_minus1_row_mut(self, strengths)
-            }
-            TileCdfSelector::Intrabc { ctx } => selected_cdf_row!(
-                self.intrabc(),
-                ctx,
-                TileCdfArray::Intrabc,
-                CdfSelectorAxis::Ctx
-            ),
-            TileCdfSelector::IntrabcMode => Ok(self.intrabc_mode().as_mut_slice()),
-            TileCdfSelector::IntrabcPrecision => Ok(self.intrabc_precision().as_mut_slice()),
-            TileCdfSelector::MorphPred { ctx } => selected_cdf_row!(
-                self.morph_pred(),
-                ctx,
-                TileCdfArray::MorphPred,
-                CdfSelectorAxis::Ctx
-            ),
-            TileCdfSelector::FscMode { ctx, bsize_group } => {
-                let ctx = checked_context(
-                    TileCdfArray::FscMode,
-                    CdfSelectorAxis::Ctx,
-                    ctx,
-                    FSC_MODE_CONTEXTS,
-                )?;
-                selected_cdf_row!(
-                    self.fsc_mode()[ctx],
-                    bsize_group,
-                    TileCdfArray::FscMode,
-                    CdfSelectorAxis::BsizeGroup
-                )
-            }
-            TileCdfSelector::MrlIndex { ctx } => selected_cdf_row!(
-                self.mrl_index(),
-                ctx,
-                TileCdfArray::MrlIndex,
-                CdfSelectorAxis::Ctx
-            ),
-            TileCdfSelector::MrlSecIndex { ctx } => selected_cdf_row!(
-                self.mrl_sec_index(),
-                ctx,
-                TileCdfArray::MrlSecIndex,
-                CdfSelectorAxis::Ctx
-            ),
-            TileCdfSelector::SegIdExtFlag { ctx } => selected_cdf_row!(
-                self.seg_id_ext_flag(),
-                ctx,
-                TileCdfArray::SegIdExtFlag,
-                CdfSelectorAxis::Ctx
-            ),
-            TileCdfSelector::SegmentId { ctx, ext } => {
-                let rows = if ext {
-                    self.segment_id_ext()
-                } else {
-                    self.segment_id()
-                };
-                selected_cdf_row!(rows, ctx, TileCdfArray::SegmentId, CdfSelectorAxis::Ctx)
-            }
-            TileCdfSelector::SegmentIdPredicted { ctx } => selected_cdf_row!(
-                self.segment_id_predicted(),
-                ctx,
-                TileCdfArray::SegmentIdPredicted,
-                CdfSelectorAxis::Ctx
-            ),
-            TileCdfSelector::RegionType { ctx } => selected_cdf_row!(
-                self.region_type(),
-                ctx,
-                TileCdfArray::RegionType,
-                CdfSelectorAxis::Ctx
-            ),
-            selector => self.block.row_mut(selector),
         }
     }
-
     fn avg_from_tile(&mut self, tile_num: u32, tile: &Self, num_log2: u8) {
         avg_cdf_store(
             &mut self.store,
@@ -1309,40 +602,17 @@ impl TileCdfRows {
         );
         self.block.avg_from_tile(tile_num, &tile.block, num_log2);
     }
-
     fn blend_from_saved(&mut self, saved: &Self) {
         blend_cdf_store(&mut self.store, &saved.store, &Self::BOUNDS);
         self.block.blend_from_saved(&saved.block);
     }
-
     fn scale_counts_for_frame_end_update(&mut self) {
         scale_cdf_store(&mut self.store, &Self::BOUNDS);
         self.block.scale_counts_for_frame_end_update();
     }
-
     #[cfg(any(debug_assertions, fuzzing, test))]
     pub(crate) fn rows_valid(&self) -> bool {
         cdf_store_valid(&self.store, &Self::BOUNDS) && self.block.rows_valid()
-    }
-}
-
-fn cdef_index_minus1_row_mut(
-    rows: &mut TileCdfRows,
-    strengths: usize,
-) -> Result<&mut [u16], TileCdfError> {
-    match strengths {
-        3 => Ok(rows.cdef_index_minus1_with3().as_mut_slice()),
-        4 => Ok(rows.cdef_index_minus1_with4().as_mut_slice()),
-        5 => Ok(rows.cdef_index_minus1_with5().as_mut_slice()),
-        6 => Ok(rows.cdef_index_minus1_with6().as_mut_slice()),
-        7 => Ok(rows.cdef_index_minus1_with7().as_mut_slice()),
-        MAX_CDEF_STRENGTH_SETS => Ok(rows.cdef_index_minus1_with8().as_mut_slice()),
-        actual => Err(TileCdfError::selector_out_of_range(
-            TileCdfArray::CdefIndexMinus1,
-            CdfSelectorAxis::Strengths,
-            actual,
-            MAX_CDEF_STRENGTH_SETS + 1,
-        )),
     }
 }
 

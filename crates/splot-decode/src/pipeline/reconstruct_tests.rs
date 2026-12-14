@@ -9,7 +9,7 @@ use crate::bitstream::tile_payload::{
     SupportedChromaMode,
 };
 use crate::test_support::test_backend;
-use splot_recon::{CurrentFrameSurface, IntraCardinalDirection};
+use splot_recon::{CurrentFrameSurface, IntraCardinalDirection, PixelFormat};
 
 fn zero_block() -> LumaCoeffBlock {
     LumaCoeffBlock::empty(0, false)

@@ -821,25 +821,25 @@ fn compositor_filter_changes_limits_passthrough_and_prepare_filtered() {
     let mut comp = AtlasCompositor::new(DecodeLimits::default());
     assert_eq!(comp.resampling_filter(), AtlasResamplingFilter::NEAREST);
     let nearest_raw = compose_raw(&mut comp, layout8, &pics8);
-    assert_eq!(comp.plans.len(), 0);
+    assert_eq!(comp.ws.plans.len(), 0);
     comp.set_resampling_filter(AtlasResamplingFilter::LANCZOS3);
     assert_eq!(comp.resampling_filter(), AtlasResamplingFilter::LANCZOS3);
     compose_ok(&mut comp, layout10, &pics10);
-    assert_eq!(comp.plans.len(), 0);
+    assert_eq!(comp.ws.plans.len(), 0);
     let lanczos_raw = compose_raw(&mut comp, layout8, &pics8);
-    assert!(comp.plans.len() > 0 && lanczos_raw != nearest_raw);
+    assert!(comp.ws.plans.len() > 0 && lanczos_raw != nearest_raw);
     compose_ok(&mut comp, layout10, &pics10);
-    assert_eq!(comp.plans.len(), 0);
+    assert_eq!(comp.ws.plans.len(), 0);
     compose_ok(&mut comp, layout8, &pics8);
-    assert!(comp.plans.len() > 0);
+    assert!(comp.ws.plans.len() > 0);
     comp.set_resampling_filter(AtlasResamplingFilter::BILINEAR);
-    assert_eq!(comp.plans.len(), 0);
+    assert_eq!(comp.ws.plans.len(), 0);
     let bilinear_raw = compose_raw(&mut comp, layout8, &pics8);
-    assert!(comp.plans.len() > 0 && bilinear_raw != lanczos_raw);
+    assert!(comp.ws.plans.len() > 0 && bilinear_raw != lanczos_raw);
     comp.set_resampling_filter(AtlasResamplingFilter::NEAREST);
-    assert_eq!(comp.plans.len(), 0);
+    assert_eq!(comp.ws.plans.len(), 0);
     assert_eq!(
-        (compose_raw(&mut comp, layout8, &pics8), comp.plans.len()),
+        (compose_raw(&mut comp, layout8, &pics8), comp.ws.plans.len()),
         (nearest_raw, 0)
     );
 
@@ -859,16 +859,18 @@ fn compositor_filter_changes_limits_passthrough_and_prepare_filtered() {
             .with_max_decoded_frame_bytes(DecodeLimitThreshold::Max(transition_limit)),
     );
     compose_ok(&mut comp_tr, layout10, &pics10);
-    let ten_bit_cap = comp_tr.canvas.capacity_bytes();
+    let ten_bit_cap = comp_tr.ws.canvas.capacity_bytes();
     assert!(ten_bit_cap >= 27_648);
     comp_tr.set_resampling_filter(AtlasResamplingFilter::BILINEAR);
     compose_ok(&mut comp_tr, layout8, &pics8);
-    let retained = comp_tr.canvas.capacity_bytes()
-        + comp_tr.alpha.capacity_bytes()
-        + comp_tr.plane_temp.capacity_bytes()
-        + comp_tr.alpha_plane.capacity_bytes()
-        + comp_tr.scale_scratch.capacity_bytes();
-    assert!((retained as u64) <= transition_limit && comp_tr.canvas.capacity_bytes() < ten_bit_cap);
+    let retained = comp_tr.ws.canvas.capacity_bytes()
+        + comp_tr.ws.alpha.capacity_bytes()
+        + comp_tr.ws.plane_temp.capacity_bytes()
+        + comp_tr.ws.alpha_plane.capacity_bytes()
+        + comp_tr.ws.scale_scratch.capacity_bytes();
+    assert!(
+        (retained as u64) <= transition_limit && comp_tr.ws.canvas.capacity_bytes() < ten_bit_cap
+    );
     assert_eq!(y8(&pics8[1]), before_y);
 
     let supported = AtlasResamplingFilter::supported();
@@ -986,34 +988,14 @@ fn compositor_filter_changes_limits_passthrough_and_prepare_filtered() {
         + (64 * 48)
         + scratch_eight
         + max_transient / 2;
-    let (mut cache, mut canvas, mut plane_temp, mut alpha_plane, mut scale_scratch) = (
-        resample::PlanCache::default(),
-        Storage::default(),
-        Storage::default(),
-        Storage::default(),
-        Storage::default(),
-    );
-    let _ = canvas.eight(canvas_cap).unwrap();
-    assert_eq!(canvas.capacity_bytes(), canvas_cap);
-    let mut workspace = FilteredWorkspace {
-        canvas: &mut canvas,
-        plane_temp: &mut plane_temp,
-        alpha_plane: &mut alpha_plane,
-        scale_scratch: &mut scale_scratch,
-        mask_bytes,
-    };
+    let mut ws = Workspace::default();
+    let _ = ws.canvas.eight(canvas_cap).unwrap();
+    assert_eq!(ws.canvas.capacity_bytes(), canvas_cap);
     let limits =
         DecodeLimits::default().with_max_decoded_frame_bytes(DecodeLimitThreshold::Max(limit));
     prepare_filtered(
-        &mut cache,
-        &mut workspace,
-        filter,
-        info,
-        &frames,
-        geometry,
-        base_bytes,
-        limits,
+        &mut ws, mask_bytes, filter, info, &frames, geometry, base_bytes, limits,
     )
     .unwrap();
-    assert_eq!((canvas.capacity_bytes(), cache.len()), (0, 3));
+    assert_eq!((ws.canvas.capacity_bytes(), ws.plans.len()), (0, 3));
 }

@@ -6,40 +6,18 @@
 use splot_core::simd::SimdPolicy;
 use splot_parallel::{FrameDelay, ThreadCount};
 
-/// Runtime (non-bitstream) decode knobs.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct DecodeRuntimeConfig {
-    /// Worker-thread policy. Defaults to [`ThreadCount::Auto`].
-    pub thread_count: ThreadCount,
-    /// Frame-pipelining depth policy.
-    pub frame_delay: FrameDelay,
-    /// Startup SIMD backend policy. Defaults to [`SimdPolicy::Auto`].
-    pub simd_policy: SimdPolicy,
+pub_structs! {
+    /// Runtime (non-bitstream) decode knobs.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub struct DecodeRuntimeConfig {
+        pub thread_count: ThreadCount, pub frame_delay: FrameDelay, pub simd_policy: SimdPolicy,
+    }
 }
-
 impl DecodeRuntimeConfig {
-    /// Builds a runtime config with the given thread-count policy.
-    #[must_use]
-    pub fn new(thread_count: ThreadCount) -> Self {
-        Self {
-            thread_count,
-            frame_delay: FrameDelay::Auto,
-            simd_policy: SimdPolicy::Auto,
-        }
-    }
-
-    /// Returns the config with the given frame-pipelining depth policy.
-    #[must_use]
-    pub fn with_frame_delay(mut self, frame_delay: FrameDelay) -> Self {
-        self.frame_delay = frame_delay;
-        self
-    }
-
-    /// Returns the config with the given startup SIMD backend policy.
-    #[must_use]
-    pub const fn with_simd_policy(mut self, simd_policy: SimdPolicy) -> Self {
-        self.simd_policy = simd_policy;
-        self
+    pub_getters! {
+        "Builds a runtime config with the given thread-count policy." #[must_use] fn new(thread_count: ThreadCount) -> Self => Self { thread_count, frame_delay: FrameDelay::Auto, simd_policy: SimdPolicy::Auto };
+        "Returns the config with the given frame-pipelining depth policy." #[must_use] fn with_frame_delay(self, frame_delay: FrameDelay) -> Self => Self { frame_delay, ..self };
+        "Returns the config with the given startup SIMD backend policy." #[must_use] const fn with_simd_policy(self, simd_policy: SimdPolicy) -> Self => Self { simd_policy, ..self };
     }
 }

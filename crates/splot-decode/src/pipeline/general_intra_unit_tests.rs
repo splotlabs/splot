@@ -37,7 +37,10 @@ fn assert_header_state(err: &DecodeError, expected: &crate::DecodeHeaderStateErr
     assert!(DecodeDiagnosticReport::from_decode_error(err).is_none());
 }
 
-fn cdf_trace_err(sel: TileCdfSelector, zero_first: bool) -> BlockSymbolTraceReadError {
+fn cdf_trace_err(
+    sel: TileCdfSelector,
+    zero_first: bool,
+) -> crate::bitstream::tile_payload::BlockSymbolTraceReadError {
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
     if zero_first {
         tile.with_row_mut(sel, |row| row[0] = 0).unwrap();
@@ -52,7 +55,7 @@ fn cdf_trace_err(sel: TileCdfSelector, zero_first: bool) -> BlockSymbolTraceRead
 #[test]
 fn general_intra_mode_residual_and_palette_error_taxonomy() {
     use crate::DecodeHeaderStateError as H;
-    use BlockSymbolTraceReadError as Bst;
+    use crate::bitstream::tile_payload::BlockSymbolTraceReadError as Bst;
     use GeneralIntraBlockModeError as M;
     use GeneralIntraResidualError as R;
     use TileCdfSelector as S;

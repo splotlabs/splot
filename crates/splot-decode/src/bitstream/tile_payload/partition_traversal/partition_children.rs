@@ -15,41 +15,28 @@ use super::{
     TilePartitionTraversalError, valid_subsize,
 };
 
-/// The most child calls one § 5.20.3.1 partition makes.
 const MAX_CHILD_CALLS: usize = 4;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TilePartitionChildCalls {
-    calls: [TilePartitionCall; MAX_CHILD_CALLS],
-    chroma_refs: [ChromaRefGeometry; MAX_CHILD_CALLS],
-    len: usize,
+pub_structs! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct TilePartitionChildCalls {
+        calls: [TilePartitionCall; MAX_CHILD_CALLS],
+        chroma_refs: [ChromaRefGeometry; MAX_CHILD_CALLS],
+        len: usize,
+    }
 }
-
 impl TilePartitionChildCalls {
-    fn new(fill: TilePartitionCall) -> Self {
-        Self {
-            calls: [fill; MAX_CHILD_CALLS],
-            chroma_refs: [fill.own_chroma_ref(); MAX_CHILD_CALLS],
-            len: 0,
-        }
-    }
-
-    pub fn as_slice(&self) -> &[TilePartitionCall] {
-        &self.calls[..self.len]
-    }
-
-    /// The inherited chroma reference block of each call in [`Self::as_slice`].
-    pub fn chroma_refs(&self) -> &[ChromaRefGeometry] {
-        &self.chroma_refs[..self.len]
+    crate_getters! {
+        fn new(fill: TilePartitionCall) -> Self => Self { calls: [fill; MAX_CHILD_CALLS], chroma_refs: [fill.own_chroma_ref(); MAX_CHILD_CALLS], len: 0 };
+        pub fn as_slice(&self) -> &[TilePartitionCall] => &self.calls[..self.len];
+        /// Inherited chroma reference block of each call in [`Self::as_slice`].
+        pub fn chroma_refs(&self) -> &[ChromaRefGeometry] => &self.chroma_refs[..self.len];
     }
 }
 
-/// Where a partition's child calls go, in syntax order.
+/// Sink for a partition's child calls in syntax order.
 pub trait ChildCallSink {
     type Error: From<TilePartitionTraversalError>;
-
-    /// `chroma_ref` is the block `call` inherits as its chroma reference
-    /// when it is chroma-offset or has no chroma.
     fn push_call(
         &mut self,
         call: TilePartitionCall,
@@ -57,14 +44,12 @@ pub trait ChildCallSink {
     ) -> Result<(), Self::Error>;
 }
 
-/// Each child call goes straight to the closure, as the decoder walk recurses.
 impl<
     E: From<TilePartitionTraversalError>,
     F: FnMut(TilePartitionCall, ChromaRefGeometry) -> Result<(), E>,
 > ChildCallSink for F
 {
     type Error = E;
-
     #[inline(always)]
     fn push_call(
         &mut self,
@@ -77,34 +62,28 @@ impl<
 
 impl ChildCallSink for TilePartitionChildCalls {
     type Error = TilePartitionTraversalError;
-
     fn push_call(
         &mut self,
         call: TilePartitionCall,
         chroma_ref: ChromaRefGeometry,
     ) -> Result<(), TilePartitionTraversalError> {
-        let (Some(slot), Some(chroma_slot)) = (
+        let (Some(slot), Some(cslot)) = (
             self.calls.get_mut(self.len),
             self.chroma_refs.get_mut(self.len),
         ) else {
             return Err(TilePartitionTraversalError::TooManyChildCalls);
         };
-        *slot = call;
-        *chroma_slot = chroma_ref;
-        self.len += 1;
+        (*slot, *cslot, self.len) = (call, chroma_ref, self.len + 1);
         Ok(())
     }
 }
 
 struct ChildCallBuilder<'s, S: ChildCallSink> {
     calls: &'s mut S,
-    /// The state every child inherits; each push sets its position, size
-    /// and chroma fields.
     template: TilePartitionCall,
     inherited_chroma_ref: ChromaRefGeometry,
     chroma_offset: bool,
 }
-
 impl<'s, S: ChildCallSink> ChildCallBuilder<'s, S> {
     #[inline(always)]
     fn new(
@@ -116,6 +95,7 @@ impl<'s, S: ChildCallSink> ChildCallBuilder<'s, S> {
         frame: &TilePartitionFrameFacts,
         chroma_offset: bool,
     ) -> Self {
+        let sdp = super::extended_sdp_allowed_for_child(frame, call, partition, sub_size);
         let template = TilePartitionCall::child(
             call.r(),
             call.c(),
@@ -124,7 +104,7 @@ impl<'s, S: ChildCallSink> ChildCallBuilder<'s, S> {
             chroma_offset,
             call.has_chroma(),
             call.tree_type(),
-            super::extended_sdp_allowed_for_child(frame, call, partition, sub_size),
+            sdp,
             call.intra_region(),
         )
         .with_cfl_allowed_in_sdp(call.cfl_allowed_in_sdp());
@@ -135,51 +115,35 @@ impl<'s, S: ChildCallSink> ChildCallBuilder<'s, S> {
             chroma_offset,
         }
     }
-
     #[inline(always)]
     fn push(
         &mut self,
-        r: usize,
-        c: usize,
+        row: usize,
+        col: usize,
         b_size: BlockSize,
-        has_chroma: bool,
+        hc: bool,
     ) -> Result<(), S::Error> {
-        self.push_with_chroma_offset(r, c, b_size, self.chroma_offset, has_chroma)
-    }
-
-    #[inline(always)]
-    fn push_with_chroma_offset(
-        &mut self,
-        r: usize,
-        c: usize,
-        b_size: BlockSize,
-        chroma_offset: bool,
-        has_chroma: bool,
-    ) -> Result<(), S::Error> {
-        self.push_with_chroma_ref(
-            r,
-            c,
+        self.push_full(
+            row,
+            col,
             b_size,
-            chroma_offset,
-            has_chroma,
+            self.chroma_offset,
+            hc,
             self.inherited_chroma_ref,
         )
     }
-
     #[inline(always)]
-    fn push_with_chroma_ref(
+    fn push_full(
         &mut self,
-        r: usize,
-        c: usize,
+        row: usize,
+        col: usize,
         b_size: BlockSize,
-        chroma_offset: bool,
-        has_chroma: bool,
-        chroma_ref: ChromaRefGeometry,
+        coff: bool,
+        hc: bool,
+        cref: ChromaRefGeometry,
     ) -> Result<(), S::Error> {
-        let call = self
-            .template
-            .at_child(r, c, b_size, chroma_offset, has_chroma);
-        self.calls.push_call(call, chroma_ref)
+        self.calls
+            .push_call(self.template.at_child(row, col, b_size, coff, hc), cref)
     }
 }
 
@@ -188,111 +152,109 @@ enum ChildAxis {
     Row,
     Col,
 }
-
 impl ChildAxis {
-    const fn facts(self) -> (&'static str, PartitionType) {
-        match self {
-            Self::Row => ("r", PartitionType::Horz),
-            Self::Col => ("c", PartitionType::Vert),
-        }
+    crate_getters! {
+        const fn offset(self, call: TilePartitionCall, scale: usize, step: usize) -> (usize, usize) => match self { Self::Row => (call.r() + scale * step, call.c()), Self::Col => (call.r(), call.c() + scale * step) };
     }
-
-    const fn offset(self, call: TilePartitionCall, scale: usize, step: usize) -> (usize, usize) {
-        match self {
-            Self::Row => (call.r() + scale * step, call.c()),
-            Self::Col => (call.r(), call.c() + scale * step),
-        }
-    }
-}
-
-fn middle_partition_size(
-    partition: PartitionType,
-    b_size: BlockSize,
-) -> Result<BlockSize, TilePartitionTraversalError> {
-    let Some(midsize) = h_partition_midsize(b_size) else {
-        return Err(TilePartitionTraversalError::InvalidPartitionSubsize {
-            partition,
-            b_size: b_size.index(),
-        });
-    };
-    Ok(midsize)
 }
 
 #[inline(always)]
-fn push_two_way_children<S: ChildCallSink>(
-    children: &mut ChildCallBuilder<'_, S>,
+fn push_two_way<S: ChildCallSink>(
+    ch: &mut ChildCallBuilder<'_, S>,
     call: TilePartitionCall,
-    sub_size: BlockSize,
+    sub: BlockSize,
     axis: ChildAxis,
     step: usize,
-    has_chroma_before_offset: bool,
+    hc_before: bool,
 ) -> Result<(), S::Error> {
-    children.push(call.r(), call.c(), sub_size, has_chroma_before_offset)?;
-    let (r, c) = axis.offset(call, 1, step);
-    children.push(r, c, sub_size, call.has_chroma())
+    ch.push(call.r(), call.c(), sub, hc_before)?;
+    let (row, col) = axis.offset(call, 1, step);
+    ch.push(row, col, sub, call.has_chroma())
 }
 
 #[inline(always)]
-fn push_split_children<S: ChildCallSink>(
-    children: &mut ChildCallBuilder<'_, S>,
+fn push_three_way<S: ChildCallSink, const HORZ: bool>(
+    ch: &mut ChildCallBuilder<'_, S>,
     call: TilePartitionCall,
-    sub_size: BlockSize,
-    half_w: usize,
-    half_h: usize,
+    sub: BlockSize,
+    frame: &TilePartitionFrameFacts,
+    (hw, hh, coff, hc_before): (usize, usize, bool, bool),
 ) -> Result<(), S::Error> {
-    children.push_with_chroma_offset(call.r(), call.c(), sub_size, false, call.has_chroma())?;
-    children.push_with_chroma_offset(
-        call.r(),
-        call.c() + half_w,
-        sub_size,
-        false,
-        call.has_chroma(),
+    use PartitionType as P;
+    let (part, split_part) = if HORZ {
+        (P::Horz3, P::Horz)
+    } else {
+        (P::Vert3, P::Vert)
+    };
+    let middle = h_partition_midsize(call.b_size).ok_or(
+        TilePartitionTraversalError::InvalidPartitionSubsize {
+            partition: part,
+            b_size: call.b_size.index(),
+        },
     )?;
-    children.push_with_chroma_offset(
-        call.r() + half_h,
-        call.c(),
-        sub_size,
-        false,
-        call.has_chroma(),
+    let (mc_block, mc_sub) = if HORZ {
+        (BLOCK_8X32, frame.subsampling_x)
+    } else {
+        (BLOCK_32X8, frame.subsampling_y)
+    };
+    let mid_hc = call.b_size.index() == mc_block && call.has_chroma() && mc_sub;
+    let (mr, mc) = if HORZ {
+        (call.r() + (hh >> 1), call.c())
+    } else {
+        (call.r(), call.c() + (hw >> 1))
+    };
+    let mid_cref = if mid_hc {
+        ChromaRefGeometry::new(mr, mc, valid_subsize(split_part, call.b_size)?)
+    } else {
+        ch.inherited_chroma_ref
+    };
+    let (m2r, m2c) = if HORZ { (mr, mc + hw) } else { (mr + hh, mc) };
+    let (er, ec) = if HORZ {
+        (call.r() + 3 * (hh >> 1), call.c())
+    } else {
+        (call.r(), call.c() + 3 * (hw >> 1))
+    };
+    ch.push(call.r(), call.c(), sub, hc_before)?;
+    ch.push_full(
+        mr,
+        mc,
+        middle,
+        coff || mid_hc,
+        hc_before && !mid_hc,
+        mid_cref,
     )?;
-    children.push_with_chroma_offset(
-        call.r() + half_h,
-        call.c() + half_w,
-        sub_size,
-        false,
-        call.has_chroma(),
-    )?;
-    Ok(())
+    ch.push_full(m2r, m2c, middle, coff || mid_hc, hc_before, mid_cref)?;
+    ch.push(er, ec, sub, call.has_chroma())
 }
 
 #[inline(always)]
-fn push_four_way_children<S: ChildCallSink>(
-    children: &mut ChildCallBuilder<'_, S>,
+fn push_four_way<S: ChildCallSink>(
+    ch: &mut ChildCallBuilder<'_, S>,
     call: TilePartitionCall,
-    sub_size: BlockSize,
+    sub: BlockSize,
     axis: ChildAxis,
     a_layout: bool,
     step: usize,
-    has_chroma_before_offset: bool,
+    hc_before: bool,
 ) -> Result<(), S::Error> {
-    let (_, partition) = axis.facts();
-    let b_size_big = valid_subsize(partition, call.b_size)?;
-    let b_size_med = valid_subsize(partition, b_size_big)?;
-    let (second, third, third_scale) = if a_layout {
-        (b_size_med, b_size_big, 3)
-    } else {
-        (b_size_big, b_size_med, 5)
+    let split = match axis {
+        ChildAxis::Row => PartitionType::Horz,
+        ChildAxis::Col => PartitionType::Vert,
     };
-    children.push(call.r(), call.c(), sub_size, has_chroma_before_offset)?;
-
-    let (r, c) = axis.offset(call, 1, step);
-    children.push(r, c, second, has_chroma_before_offset)?;
-
-    let (r, c) = axis.offset(call, third_scale, step);
-    children.push(r, c, third, has_chroma_before_offset)?;
-
-    let (r, c) = axis.offset(call, 7, step);
-    children.push(r, c, sub_size, call.has_chroma())
+    let big = valid_subsize(split, call.b_size)?;
+    let med = valid_subsize(split, big)?;
+    let (second, third, s3) = if a_layout {
+        (med, big, 3)
+    } else {
+        (big, med, 5)
+    };
+    ch.push(call.r(), call.c(), sub, hc_before)?;
+    let (r1, c1) = axis.offset(call, 1, step);
+    ch.push(r1, c1, second, hc_before)?;
+    let (r2, c2) = axis.offset(call, s3, step);
+    ch.push(r2, c2, third, hc_before)?;
+    let (r3, c3) = axis.offset(call, 7, step);
+    ch.push(r3, c3, sub, call.has_chroma())
 }
 
 /// `call`'s child calls; `chroma_ref` is `call`'s own chroma reference block.
@@ -328,12 +290,10 @@ pub(crate) fn child_calls_into<S: ChildCallSink>(
     frame: &TilePartitionFrameFacts,
     chroma_offset: bool,
 ) -> Result<(), S::Error> {
-    let num4x4wide = call.b_size.num_4x4_wide();
-    let num4x4high = call.b_size.num_4x4_high();
-    let half_w = num4x4wide >> 1;
-    let half_h = num4x4high >> 1;
-    let has_chroma_before_offset = call.has_chroma() && !chroma_offset;
-    let mut children = ChildCallBuilder::new(
+    use {ChildAxis as A, PartitionType as P};
+    let (w4, h4) = (call.b_size.num_4x4_wide(), call.b_size.num_4x4_high());
+    let (hw, hh, hc_before) = (w4 >> 1, h4 >> 1, call.has_chroma() && !chroma_offset);
+    let mut ch = ChildCallBuilder::new(
         sink,
         call,
         chroma_ref,
@@ -343,126 +303,52 @@ pub(crate) fn child_calls_into<S: ChildCallSink>(
         chroma_offset,
     );
     match partition {
-        PartitionType::None => {}
-        PartitionType::Horz => {
-            push_two_way_children(
-                &mut children,
-                call,
-                sub_size,
-                ChildAxis::Row,
-                half_h,
-                has_chroma_before_offset,
-            )?;
-        }
-        PartitionType::Vert => {
-            push_two_way_children(
-                &mut children,
-                call,
-                sub_size,
-                ChildAxis::Col,
-                half_w,
-                has_chroma_before_offset,
-            )?;
-        }
-        PartitionType::Split => {
-            push_split_children(&mut children, call, sub_size, half_w, half_h)?;
-        }
-        PartitionType::Horz3 => {
-            let middle = middle_partition_size(partition, call.b_size)?;
-            let middle_chroma =
-                call.b_size.index() == BLOCK_8X32 && call.has_chroma() && frame.subsampling_x;
-            let middle_chroma_ref = if middle_chroma {
-                ChromaRefGeometry::new(
-                    call.r() + (half_h >> 1),
-                    call.c(),
-                    valid_subsize(PartitionType::Horz, call.b_size)?,
-                )
-            } else {
-                children.inherited_chroma_ref
-            };
-            children.push(call.r(), call.c(), sub_size, has_chroma_before_offset)?;
-            children.push_with_chroma_ref(
-                call.r() + (half_h >> 1),
-                call.c(),
-                middle,
-                chroma_offset || middle_chroma,
-                has_chroma_before_offset && !middle_chroma,
-                middle_chroma_ref,
-            )?;
-            children.push_with_chroma_ref(
-                call.r() + (half_h >> 1),
-                call.c() + half_w,
-                middle,
-                chroma_offset || middle_chroma,
-                has_chroma_before_offset,
-                middle_chroma_ref,
-            )?;
-            children.push(
-                call.r() + 3 * (half_h >> 1),
-                call.c(),
-                sub_size,
-                call.has_chroma(),
-            )?;
-        }
-        PartitionType::Vert3 => {
-            let middle = middle_partition_size(partition, call.b_size)?;
-            let middle_chroma =
-                call.b_size.index() == BLOCK_32X8 && call.has_chroma() && frame.subsampling_y;
-            let middle_chroma_ref = if middle_chroma {
-                ChromaRefGeometry::new(
-                    call.r(),
-                    call.c() + (half_w >> 1),
-                    valid_subsize(PartitionType::Vert, call.b_size)?,
-                )
-            } else {
-                children.inherited_chroma_ref
-            };
-            children.push(call.r(), call.c(), sub_size, has_chroma_before_offset)?;
-            children.push_with_chroma_ref(
+        P::None => Ok(()),
+        P::Horz => push_two_way(&mut ch, call, sub_size, A::Row, hh, hc_before),
+        P::Vert => push_two_way(&mut ch, call, sub_size, A::Col, hw, hc_before),
+        P::Split => {
+            let (row, col, hc, cref) = (
                 call.r(),
-                call.c() + (half_w >> 1),
-                middle,
-                chroma_offset || middle_chroma,
-                has_chroma_before_offset && !middle_chroma,
-                middle_chroma_ref,
-            )?;
-            children.push_with_chroma_ref(
-                call.r() + half_h,
-                call.c() + (half_w >> 1),
-                middle,
-                chroma_offset || middle_chroma,
-                has_chroma_before_offset,
-                middle_chroma_ref,
-            )?;
-            children.push(
-                call.r(),
-                call.c() + 3 * (half_w >> 1),
-                sub_size,
+                call.c(),
                 call.has_chroma(),
-            )?;
+                ch.inherited_chroma_ref,
+            );
+            ch.push_full(row, col, sub_size, false, hc, cref)?;
+            ch.push_full(row, col + hw, sub_size, false, hc, cref)?;
+            ch.push_full(row + hh, col, sub_size, false, hc, cref)?;
+            ch.push_full(row + hh, col + hw, sub_size, false, hc, cref)
         }
-        PartitionType::Horz4A | PartitionType::Horz4B => {
-            push_four_way_children(
-                &mut children,
-                call,
-                sub_size,
-                ChildAxis::Row,
-                partition == PartitionType::Horz4A,
-                num4x4high >> 3,
-                has_chroma_before_offset,
-            )?;
-        }
-        PartitionType::Vert4A | PartitionType::Vert4B => {
-            push_four_way_children(
-                &mut children,
-                call,
-                sub_size,
-                ChildAxis::Col,
-                partition == PartitionType::Vert4A,
-                num4x4wide >> 3,
-                has_chroma_before_offset,
-            )?;
-        }
+        P::Horz3 => push_three_way::<S, true>(
+            &mut ch,
+            call,
+            sub_size,
+            frame,
+            (hw, hh, chroma_offset, hc_before),
+        ),
+        P::Vert3 => push_three_way::<S, false>(
+            &mut ch,
+            call,
+            sub_size,
+            frame,
+            (hw, hh, chroma_offset, hc_before),
+        ),
+        P::Horz4A | P::Horz4B => push_four_way(
+            &mut ch,
+            call,
+            sub_size,
+            A::Row,
+            partition == P::Horz4A,
+            h4 >> 3,
+            hc_before,
+        ),
+        P::Vert4A | P::Vert4B => push_four_way(
+            &mut ch,
+            call,
+            sub_size,
+            A::Col,
+            partition == P::Vert4A,
+            w4 >> 3,
+            hc_before,
+        ),
     }
-    Ok(())
 }

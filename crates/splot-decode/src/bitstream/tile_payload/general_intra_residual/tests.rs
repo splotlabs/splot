@@ -11,8 +11,8 @@ use splot_core::symbol::{CdfUpdateMode, Symbol};
 use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, TX_WIDTH_LOG2};
 
 use super::*;
+use crate::bitstream::tile_payload::cdf::TileCdfSelector as S;
 use GeneralIntraResidualError as E;
-use TileCdfSelector as S;
 
 const PAYLOAD: [u8; 2] = [0x00, 0x80];
 const INTER_TX: usize = TX_8X16;

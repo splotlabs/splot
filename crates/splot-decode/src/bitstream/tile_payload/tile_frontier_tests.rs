@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::bitstream::tile_payload::partition_traversal::{
+    TilePartitionLoopRestorationFrameState, TilePartitionLoopRestorationPlaneTool,
+    TilePartitionLoopRestorationState,
+};
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{LrGeometry, parse_lr_params_for_inter};
 use splot_core::headers::sequence::{ChromaFormatIdc, SequenceFilterConfig, SuperblockSize};

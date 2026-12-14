@@ -2,57 +2,44 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Ordinary non-FSC coefficient sign reads.
-//!
-//! Feature tracking: `DECODE-COEFF-SIGN-SYMBOL-READ`,
-//! `DECODE-COEFF-SIGN-SOURCE-DERIVE`.
 
 use splot_core::Error as CoreError;
 use splot_core::symbol::SymbolDecoder;
+use splot_recon::TransformClass;
 
 use super::super::cdf::block_read::{read_row, row_at};
 use super::super::cdf::coeff_context::dc_sign_ctx;
 use super::super::cdf::{TileCdfSelector, TileCdfSubset};
 use super::CoeffScanEntry;
-use splot_recon::TransformClass;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CoeffDcSignSelector {
-    pub(crate) plane_type: usize,
-    pub(crate) group: usize,
-    pub(crate) ctx: usize,
-}
-
-impl CoeffDcSignSelector {
-    #[inline]
-    pub fn tile_selector(self) -> TileCdfSelector {
-        TileCdfSelector::DcSign {
-            plane_type: self.plane_type,
-            group: self.group,
-            ctx: self.ctx,
-        }
+pub_structs! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct CoeffDcSignSelector { pub(crate) plane_type: usize, pub(crate) group: usize, pub(crate) ctx: usize }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct CoeffSignSourceDeriveConfig<'a> {
+        pub plane: usize, pub plane_type: usize, pub tx_class: TransformClass,
+        pub is_hidden: bool, pub sum_abs1: u32, pub above_dc: &'a [u8], pub left_dc: &'a [u8],
+        pub x4: usize, pub y4: usize, pub w4: usize, pub h4: usize,
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CoeffSignReadSource {
-    None,
-    Cdf(CoeffDcSignSelector),
-    SignBit,
+error_enums! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum CoeffSignReadSource { None, Cdf(CoeffDcSignSelector), SignBit }
+    #[derive(Debug, thiserror::Error)]
+    pub enum CoeffSignReadError {
+        #[error("coefficient sign literal read failed: {source}")]
+        LiteralRead { #[source] source: CoreError },
+    }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CoeffSignSourceDeriveConfig<'a> {
-    pub plane: usize,
-    pub plane_type: usize,
-    pub tx_class: TransformClass,
-    pub is_hidden: bool,
-    pub sum_abs1: u32,
-    pub above_dc: &'a [u8],
-    pub left_dc: &'a [u8],
-    pub x4: usize,
-    pub y4: usize,
-    pub w4: usize,
-    pub h4: usize,
+impl CoeffDcSignSelector {
+    pub_getters! {
+        "Corresponding tile CDF selector."
+        fn tile_selector(self) -> TileCdfSelector => TileCdfSelector::DcSign {
+            plane_type: self.plane_type, group: self.group, ctx: self.ctx,
+        };
+    }
 }
 
 impl CoeffSignSourceDeriveConfig<'_> {
@@ -65,15 +52,6 @@ impl CoeffSignSourceDeriveConfig<'_> {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum CoeffSignReadError {
-    #[error("coefficient sign literal read failed: {source}")]
-    LiteralRead {
-        #[source]
-        source: CoreError,
-    },
-}
-
 #[expect(
     clippy::inline_always,
     reason = "per-coefficient decode helper; the encoder facade is a second caller"
@@ -82,35 +60,26 @@ pub enum CoeffSignReadError {
 pub fn derive_coeff_sign_source(
     entry: CoeffScanEntry,
     level: u32,
-    config: CoeffSignSourceDeriveConfig<'_>,
+    cfg: CoeffSignSourceDeriveConfig<'_>,
 ) -> CoeffSignReadSource {
-    if level == 0 && !(config.is_hidden && entry.scan_index() == 0 && config.sum_abs1 > 0) {
+    if level == 0 && !(cfg.is_hidden && entry.scan_index() == 0 && cfg.sum_abs1 > 0) {
         return CoeffSignReadSource::None;
     }
-
-    if entry.row() == 0 && entry.col() == 0 && config.plane == 0 {
-        let ctx = dc_sign_ctx(
-            config.above_dc,
-            config.left_dc,
-            config.x4,
-            config.y4,
-            config.w4,
-            config.h4,
-        );
-        return CoeffSignReadSource::Cdf(config.dc_selector(ctx));
+    if entry.row() == 0 && entry.col() == 0 && cfg.plane == 0 {
+        let ctx = dc_sign_ctx(cfg.above_dc, cfg.left_dc, cfg.x4, cfg.y4, cfg.w4, cfg.h4);
+        return CoeffSignReadSource::Cdf(cfg.dc_selector(ctx));
     }
-
-    let uses_axis_cdf = config.plane == 0
-        && match config.tx_class {
+    let uses_axis_cdf = cfg.plane == 0
+        && match cfg.tx_class {
             TransformClass::Horizontal => entry.col() == 0,
             TransformClass::Vertical => entry.row() == 0,
             TransformClass::TwoD => false,
         };
     if uses_axis_cdf {
-        return CoeffSignReadSource::Cdf(config.dc_selector(0));
+        CoeffSignReadSource::Cdf(cfg.dc_selector(0))
+    } else {
+        CoeffSignReadSource::SignBit
     }
-
-    CoeffSignReadSource::SignBit
 }
 
 #[expect(
@@ -125,22 +94,17 @@ pub(crate) fn read_preflighted_nonzero_coeff_sign(
 ) -> Result<bool, CoeffSignReadError> {
     Ok(match source {
         CoeffSignReadSource::None => false,
-        CoeffSignReadSource::Cdf(selector) => {
+        CoeffSignReadSource::Cdf(sel) => {
             #[cfg(feature = "block-evidence")]
             if symbols.observes_entropy() {
                 symbols.annotate_entropy(splot_core::symbol::EntropySyntax::new(
                     "dc_sign",
                     "plane_type,group,ctx",
-                    [
-                        selector.plane_type as u16,
-                        selector.group as u16,
-                        selector.ctx as u16,
-                    ],
+                    [sel.plane_type as u16, sel.group as u16, sel.ctx as u16],
                 ));
             }
-            let rows = row_at(cdfs.coeff_rows_mut().dc_sign(), selector.plane_type);
-            let row = row_at(row_at(rows, selector.group), selector.ctx);
-            read_row(symbols, row) != 0
+            let rows = row_at(cdfs.coeff_rows_mut().dc_sign(), sel.plane_type);
+            read_row(symbols, row_at(row_at(rows, sel.group), sel.ctx)) != 0
         }
         CoeffSignReadSource::SignBit => {
             #[cfg(feature = "block-evidence")]

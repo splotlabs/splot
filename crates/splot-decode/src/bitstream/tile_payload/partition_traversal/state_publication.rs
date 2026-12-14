@@ -11,86 +11,30 @@ use super::{
     TilePartitionTraversalError, plane_range_for_tree_type,
 };
 
-/// Leaf position in the superblock, measured in 4×4 cells.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DecodedLeafPublication {
-    sub_block_origin: [u8; 2],
-    block_size: BlockSize,
-    tree_type: PartitionTreeType,
+pub_structs! {
+    /// Leaf position in the superblock, measured in 4x4 cells.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct DecodedLeafPublication {
+        sub_block_origin: [u8; 2], block_size: BlockSize, tree_type: PartitionTreeType,
+    }
 }
 
 impl DecodedLeafPublication {
-    pub fn new(call: TilePartitionCall, sub_size: BlockSize, sb_mask: usize) -> Self {
-        Self::at(call.r(), call.c(), sb_mask, sub_size, call.tree_type)
-    }
-
-    /// The publication the walk makes for `frontier`'s leaf.
-    pub(crate) const fn from_frontier(frontier: &DecodeBlockFrontier, sb_mask: usize) -> Self {
-        Self::at(
-            frontier.r,
-            frontier.c,
-            sb_mask,
-            frontier.b_size,
-            frontier.tree_type(),
-        )
-    }
-
-    const fn at(
-        r: usize,
-        c: usize,
-        sb_mask: usize,
-        block_size: BlockSize,
-        tree_type: PartitionTreeType,
-    ) -> Self {
-        let sub = [r & sb_mask, c & sb_mask];
-        Self {
-            sub_block_origin: [sub[0] as u8, sub[1] as u8],
-            block_size,
-            tree_type,
+    crate_getters! {
+        pub fn new(call: TilePartitionCall, sub_size: BlockSize, sb_mask: usize) -> Self => Self::at(call.r(), call.c(), sb_mask, sub_size, call.tree_type);
+        pub(crate) const fn from_frontier(f: &DecodeBlockFrontier, sb_mask: usize) -> Self => Self::at(f.r, f.c, sb_mask, f.b_size, f.tree_type());
+        const fn at(r: usize, c: usize, sb_mask: usize, block_size: BlockSize, tree_type: PartitionTreeType) -> Self => Self { sub_block_origin: [(r & sb_mask) as u8, (c & sb_mask) as u8], block_size, tree_type };
+        const fn sub_block_origin(self) -> [usize; 2] => [self.sub_block_origin[0] as usize, self.sub_block_origin[1] as usize];
+        pub(crate) fn luma_tree_block(self, sb_origin: [usize; 2]) -> Option<(usize, usize, usize, usize)> => (!matches!(self.tree_type, PartitionTreeType::ChromaPart)).then(|| self.tree_block(sb_origin));
+        pub(crate) fn tree_block(self, [r, c]: [usize; 2]) -> (usize, usize, usize, usize) {
+            let [sr, sc] = self.sub_block_origin();
+            (r + sr, c + sc, self.block_size.num_4x4_wide(), self.block_size.num_4x4_high())
         }
-    }
-
-    const fn sub_block_origin(self) -> [usize; 2] {
-        [
-            self.sub_block_origin[0] as usize,
-            self.sub_block_origin[1] as usize,
-        ]
-    }
-
-    /// The leaf's position and size in 4x4 units when it codes the luma plane —
-    /// § 5.20.4.1 invokes the § 7.22 motion-field storage only for those leaves.
-    pub(crate) fn luma_tree_block(
-        self,
-        sb_origin: [usize; 2],
-    ) -> Option<(usize, usize, usize, usize)> {
-        if matches!(self.tree_type, PartitionTreeType::ChromaPart) {
-            return None;
+        pub fn publish_block_decoded(self, bd: &mut TileBlockDecodedState) {
+            let (ps, pe) = plane_range_for_tree_type(self.tree_type, bd.num_planes());
+            let [sr, sc] = self.sub_block_origin();
+            bd.set_leaf(ps..pe, sr, sc, self.block_size.num_4x4_wide(), self.block_size.num_4x4_high());
         }
-        Some(self.tree_block(sb_origin))
-    }
-
-    /// The decoded block's coordinates and size for every partition tree.
-    /// § 5.20.4.1 updates IntraBC state even for a chroma-only call.
-    pub(crate) fn tree_block(self, [r, c]: [usize; 2]) -> (usize, usize, usize, usize) {
-        let [sr, sc] = self.sub_block_origin();
-        (
-            r + sr,
-            c + sc,
-            self.block_size.num_4x4_wide(),
-            self.block_size.num_4x4_high(),
-        )
-    }
-
-    pub fn publish_block_decoded(self, block_decoded: &mut TileBlockDecodedState) {
-        let (plane_start, plane_end) =
-            plane_range_for_tree_type(self.tree_type, block_decoded.num_planes());
-        block_decoded.set_leaf(
-            plane_start..plane_end,
-            self.sub_block_origin()[0],
-            self.sub_block_origin()[1],
-            self.block_size.num_4x4_wide(),
-            self.block_size.num_4x4_high(),
-        );
     }
 }
 
@@ -105,8 +49,8 @@ pub fn publish_intra_leaf_state<E>(
     intra_facts: &mut TileIntraFactsState,
     mi_size_state: &mut TileMiSizeState,
 ) -> Result<(), GeneralIntraTreeWalkError<E>> {
-    let tree_type = frontier.tree_type();
-    if tree_type != PartitionTreeType::ChromaPart {
+    let tt = frontier.tree_type();
+    if tt != PartitionTreeType::ChromaPart {
         let facts = match leaf_mode.luma {
             Some(facts) => Some(facts),
             None if leaf_mode.is_intrabc() => Some(IntraFacts::intrabc()),
@@ -120,25 +64,21 @@ pub fn publish_intra_leaf_state<E>(
             }
             None => None,
         };
-        if let Some(facts) = facts.filter(|_| tree_type == PartitionTreeType::LumaPart) {
-            let extent = (sub_size.num_4x4_wide(), sub_size.num_4x4_high());
-            intra_facts
-                .grid_mut()
-                .record_block((call.r(), call.c()), extent, facts);
+        if let Some(facts) = facts.filter(|_| tt == PartitionTreeType::LumaPart) {
+            intra_facts.grid_mut().record_block(
+                (call.r(), call.c()),
+                (sub_size.num_4x4_wide(), sub_size.num_4x4_high()),
+                facts,
+            );
         }
         mi_size_state
             .update_luma_block(call.r(), call.c(), sub_size, facts, leaf_mode.palette_y)
             .map_err(GeneralIntraTreeWalkError::MiSize)?;
     }
-    if frontier.has_chroma || tree_type == PartitionTreeType::ChromaPart {
-        let chroma_ref = frontier.chroma_ref_geometry();
+    if frontier.has_chroma || tt == PartitionTreeType::ChromaPart {
+        let cr = frontier.chroma_ref_geometry();
         mi_size_state
-            .update_chroma_block(
-                chroma_ref.row(),
-                chroma_ref.col(),
-                chroma_ref.size(),
-                leaf_mode.uv,
-            )
+            .update_chroma_block(cr.row(), cr.col(), cr.size(), leaf_mode.uv)
             .map_err(GeneralIntraTreeWalkError::MiSize)?;
     }
     Ok(())

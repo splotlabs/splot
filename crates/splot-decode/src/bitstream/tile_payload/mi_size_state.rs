@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 5.20.4.1 tile-local MI-size state boundary and the immediate
-//! neighbour facts that ride on it.
-//!
-//! Feature tracking: `DECODE-TILE-MI-SIZE-STATE-BOUNDARY`.
+//! AV2 § 5.20.4.1 tile-local MI-size state and immediate neighbour facts.
 
 use std::collections::TryReserveError;
 use std::ops::Range;
@@ -17,6 +14,11 @@ const PLANE_COUNT: usize = 2;
 const LUMA_PLANE: usize = 0;
 const CHROMA_PLANE: usize = 1;
 const CLEAR_PARTITION_CONTEXT: u8 = 0;
+const SB_ROW_SPAN: usize = 64;
+const INTRA_FACTS: u8 = 1 << 6;
+pub(crate) const UV_CFL: u8 = 1 << 6;
+pub(crate) const UV_SMOOTH: u8 = 1 << 7;
+
 const PARTITION_CONTEXT_ABOVE: [u8; 32] = [
     63, 63, 62, 62, 62, 60, 60, 60, 56, 56, 56, 48, 48, 48, 32, 32, 32, 0, 0, 63, 60, 62, 56, 60,
     48, 63, 56, 62, 48, 0, 0, 0,
@@ -26,12 +28,6 @@ const PARTITION_CONTEXT_LEFT: [u8; 32] = [
     60, 56, 63, 48, 62, 0, 0, 0,
 ];
 
-/// Bit 6 of a luma entry: its leaf recorded [`IntraFacts`] (an intra or intra
-/// block copy leaf), which the facts lines hold at the same position.
-const INTRA_FACTS: u8 = 1 << 6;
-/// Bits 6 and 7 of a chroma entry: § 5.20.5.3 `UVCfls` and `UVSmooth`.
-pub(crate) const UV_CFL: u8 = 1 << 6;
-pub(crate) const UV_SMOOTH: u8 = 1 << 7;
 const _: () = {
     let mut i = 0;
     while i < PARTITION_CONTEXT_ABOVE.len() {
@@ -42,70 +38,50 @@ const _: () = {
     }
 };
 
-/// The chroma entries above and left of a chroma reference block.
-#[derive(Clone, Copy)]
-pub struct UvEdges {
-    above: u8,
-    left: u8,
+pub_structs! {
+    #[derive(Clone, Copy)]
+    pub struct UvEdges { above: u8, left: u8 }
+    #[derive(Debug, Eq, PartialEq)]
+    pub struct TileMiSizeState {
+        origin_row: usize, origin_col: usize, rows: usize, above_len: usize, above_stride: usize,
+        tile_rows: usize, tile_cols: usize, sb_size4: usize,
+        left: [[u8; SB_ROW_SPAN]; PLANE_COUNT], above: Vec<u8>,
+        left_facts: [IntraFacts; SB_ROW_SPAN], above_facts: Vec<IntraFacts>,
+        palettes: Vec<LumaPalette>,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct PartitionNeighbours {
+        pub(crate) left: [u8; 2], pub(crate) above: [u8; 2],
+        pub(crate) luma_left: u8, pub(crate) luma_above: u8,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct TileMiSizeStateAllocation {
+        padded_rows: usize, padded_cols: usize, entry_count: usize,
+    }
+}
+
+error_enums! {
+    #[derive(Debug, thiserror::Error)]
+    pub enum TileMiSizeStateError {
+        #[error("MI-size state dimensions must be nonzero, got {mi_rows}x{mi_cols}")]
+        EmptyDimensions { mi_rows: usize, mi_cols: usize },
+        #[error("{operation} overflow: left {left}, right {right}")]
+        ArithmeticOverflow { operation: &'static str, left: usize, right: usize },
+        #[error("MI-size state allocation failed: {0}")]
+        Allocation(#[from] TryReserveError),
+        #[error("MI-size state plane {plane} block at ({r},{c}) leaves the tile's padded extent")]
+        BlockOutOfBounds { plane: usize, r: usize, c: usize },
+        #[error("MI-size state padded {axis} dimension overflow: dimension {dimension}, superblock span {sb_span}")]
+        PaddedDimensionOverflow { axis: &'static str, dimension: usize, sb_span: usize },
+    }
 }
 
 impl UvEdges {
-    /// The § 8.3.2 `is_cfl` context.
-    #[inline]
-    pub const fn cfl_ctx(self) -> usize {
-        (self.above & UV_CFL != 0) as usize + (self.left & UV_CFL != 0) as usize
-    }
-
-    /// `(above, left)` § 7.13.2.15/16 `UVSmooth`.
-    #[inline]
-    pub const fn smoothness(self) -> (bool, bool) {
-        (self.above & UV_SMOOTH != 0, self.left & UV_SMOOTH != 0)
+    pub_getters! {
+        "The § 8.3.2 `is_cfl` context." const fn cfl_ctx(self) -> usize => (self.above & UV_CFL != 0) as usize + (self.left & UV_CFL != 0) as usize;
+        "`(above, left)` § 7.13.2.15/16 `UVSmooth`." const fn smoothness(self) -> (bool, bool) => (self.above & UV_SMOOTH != 0, self.left & UV_SMOOTH != 0);
     }
 }
-
-/// The § 5.20.4.1 `LeftMiSizes` / `AboveMiSizes` lines of a tile, stored as
-/// partition-context bit masks (bit `k` set when the neighbour's log2 extent
-/// is at most `k`, in 4x4 units), and the other immediate neighbour facts
-/// the mode syntax reads.
-///
-/// The § 8.3.2 square-split context reads `MiSizes[ 0 ][ r - 1 ][ c ]` and
-/// `MiSizes[ 0 ][ r ][ c - 1 ]`. The partition tree decodes the blocks
-/// covering one column top to bottom, and the blocks covering one row left
-/// to right, so those are the last blocks written to the lines. The same holds
-/// for the § 8.3.2 `get_joint_mode` / `NPos` probes, palette cache and `is_cfl`
-/// context and the § 7.13.2.15/16 smoothness, so a leaf writes them with its
-/// MiSizes: chroma entries carry `UVCfls` / `UVSmooth`, and an intra luma entry
-/// flags the [`IntraFacts`] on the facts lines.
-///
-/// Every read and write stays inside the current superblock row, which each
-/// row start clears, so the left lines hold one superblock row indexed by the
-/// row modulo `SB_ROW_SPAN`.
-#[derive(Debug, Eq, PartialEq)]
-pub struct TileMiSizeState {
-    origin_row: usize,
-    origin_col: usize,
-    rows: usize,
-    above_len: usize,
-    /// `above_len` rounded up to `SB_ROW_SPAN`: the distance between the
-    /// above lines, which [`Self::partition_neighbours`] reads in
-    /// `SB_ROW_SPAN` chunks.
-    above_stride: usize,
-    /// The tile's rows and columns inside the frame; facts beyond read as
-    /// outside the tile.
-    tile_rows: usize,
-    tile_cols: usize,
-    sb_size4: usize,
-    left: [[u8; SB_ROW_SPAN]; PLANE_COUNT],
-    /// `[above L | above C]`.
-    above: Vec<u8>,
-    left_facts: [IntraFacts; SB_ROW_SPAN],
-    above_facts: Vec<IntraFacts>,
-    /// The palette field of the facts indexes `palettes` from 1.
-    palettes: Vec<LumaPalette>,
-}
-
-/// The tallest superblock in 4x4 units; every superblock height divides it.
-const SB_ROW_SPAN: usize = 64;
 
 impl TileMiSizeState {
     pub(crate) fn allocation(
@@ -118,11 +94,15 @@ impl TileMiSizeState {
         }
         let padded_rows = padded_dimension("rows", mi_rows, sb_size.num_4x4_high())?;
         let padded_cols = padded_dimension("cols", mi_cols, sb_size.num_4x4_wide())?;
-        let entry_count = checked_mul_usize(
-            "padded_cols * planes",
-            padded_cols.next_multiple_of(SB_ROW_SPAN),
-            PLANE_COUNT,
-        )?;
+        let aligned = padded_cols.next_multiple_of(SB_ROW_SPAN);
+        let entry_count =
+            aligned
+                .checked_mul(PLANE_COUNT)
+                .ok_or(TileMiSizeStateError::ArithmeticOverflow {
+                    operation: "padded_cols * planes",
+                    left: aligned,
+                    right: PLANE_COUNT,
+                })?;
         Ok(TileMiSizeStateAllocation {
             padded_rows,
             padded_cols,
@@ -131,25 +111,27 @@ impl TileMiSizeState {
     }
 
     pub fn new_for_tile(
-        row_range: Range<usize>,
-        col_range: Range<usize>,
+        rr: Range<usize>,
+        cr: Range<usize>,
         sb_size: BlockSize,
     ) -> Result<Self, TileMiSizeStateError> {
-        let mi_rows = row_range.end.saturating_sub(row_range.start);
-        let mi_cols = col_range.end.saturating_sub(col_range.start);
-        let allocation = Self::allocation(mi_rows, mi_cols, sb_size)?;
-        let mut above = take_pooled_vec::<u8>(allocation.entry_count);
-        above.try_reserve_exact(allocation.entry_count)?;
-        above.resize(allocation.entry_count, CLEAR_PARTITION_CONTEXT);
-        let mut above_facts = take_pooled_vec::<IntraFacts>(allocation.padded_cols);
-        above_facts.try_reserve_exact(allocation.padded_cols)?;
-        above_facts.resize(allocation.padded_cols, IntraFacts::NONE);
+        let (mi_rows, mi_cols) = (
+            rr.end.saturating_sub(rr.start),
+            cr.end.saturating_sub(cr.start),
+        );
+        let alloc = Self::allocation(mi_rows, mi_cols, sb_size)?;
+        let mut above = take_pooled_vec::<u8>(alloc.entry_count);
+        above.try_reserve_exact(alloc.entry_count)?;
+        above.resize(alloc.entry_count, CLEAR_PARTITION_CONTEXT);
+        let mut above_facts = take_pooled_vec::<IntraFacts>(alloc.padded_cols);
+        above_facts.try_reserve_exact(alloc.padded_cols)?;
+        above_facts.resize(alloc.padded_cols, IntraFacts::NONE);
         Ok(Self {
-            origin_row: row_range.start,
-            origin_col: col_range.start,
-            rows: allocation.padded_rows,
-            above_len: allocation.padded_cols,
-            above_stride: allocation.entry_count / PLANE_COUNT,
+            origin_row: rr.start,
+            origin_col: cr.start,
+            rows: alloc.padded_rows,
+            above_len: alloc.padded_cols,
+            above_stride: alloc.entry_count / PLANE_COUNT,
             tile_rows: mi_rows,
             tile_cols: mi_cols,
             sb_size4: sb_size.num_4x4_high(),
@@ -161,29 +143,29 @@ impl TileMiSizeState {
         })
     }
 
-    const fn above_base(&self, plane: usize) -> usize {
-        plane * self.above_stride
+    pub_getters! {
+        "Starts a superblock row: clears the left context lines."
+        fn enter_sb_row(&mut self) => { self.left = [[CLEAR_PARTITION_CONTEXT; SB_ROW_SPAN]; PLANE_COUNT]; self.palettes.clear(); };
+        "Chroma entries above and left of `(r, c)`."
+        fn uv_edges(&self, r: usize, c: usize) -> UvEdges => UvEdges {
+            above: self.above.get(self.above_base(CHROMA_PLANE) + c.wrapping_sub(self.origin_col)).copied().unwrap_or(0),
+            left: self.left[CHROMA_PLANE][r % SB_ROW_SPAN],
+        };
+        "Palette list for encoder rollback." fn palettes_mut(&mut self) -> &mut Vec<LumaPalette> => &mut self.palettes;
+        "Checks block lies in padded tile extent."
+        fn check_extent(&self, r: usize, c: usize, rows: usize, cols: usize) -> Result<(), TileMiSizeStateError> => match (r.checked_sub(self.origin_row), c.checked_sub(self.origin_col)) {
+            (Some(row), Some(col)) if row.saturating_add(rows) <= self.rows && col.saturating_add(cols) <= self.above_len => Ok(()),
+            _ => Err(TileMiSizeStateError::BlockOutOfBounds { plane: LUMA_PLANE, r, c }),
+        };
     }
 
-    #[cfg(test)]
-    fn left_at(&self, plane: usize, row: usize) -> u8 {
-        self.left[plane][row % SB_ROW_SPAN]
+    crate_getters! {
+        const fn above_base(&self, plane: usize) -> usize => plane * self.above_stride;
+        #[cfg(test)] fn left_at(&self, plane: usize, row: usize) -> u8 => self.left[plane][row % SB_ROW_SPAN];
+        #[cfg(test)] fn above_plane(&self, plane: usize) -> &[u8] => &self.above[self.above_base(plane)..self.above_base(plane) + self.above_len];
+        pub(crate) fn update_chroma_block(&mut self, r: usize, c: usize, mi_size: BlockSize, uv: u8) -> Result<(), TileMiSizeStateError> => self.update_plane_block(CHROMA_PLANE, r, c, mi_size, uv).map(drop);
     }
 
-    #[cfg(test)]
-    fn above_plane(&self, plane: usize) -> &[u8] {
-        let base = self.above_base(plane);
-        &self.above[base..base + self.above_len]
-    }
-
-    /// Starts a superblock row: clears the left context lines.
-    pub fn enter_sb_row(&mut self) {
-        self.left = [[CLEAR_PARTITION_CONTEXT; SB_ROW_SPAN]; PLANE_COUNT];
-        self.palettes.clear();
-    }
-
-    /// The facts of the luma leaf on the left line at row `r`, `NONE` for an
-    /// inter leaf or a row the superblock row has not written.
     #[expect(clippy::inline_always, reason = "measured: per-leaf edge reads")]
     #[inline(always)]
     fn left_luma(&self, r: usize) -> IntraFacts {
@@ -195,27 +177,28 @@ impl TileMiSizeState {
         }
     }
 
-    /// [`Self::left_luma`] on the above line at tile column `col`.
     #[expect(clippy::inline_always, reason = "measured: per-leaf edge reads")]
     #[inline(always)]
     fn above_luma(&self, col: usize) -> IntraFacts {
         match (self.above.get(col), self.above_facts.get(col)) {
-            (Some(entry), Some(&facts)) if entry & INTRA_FACTS != 0 => facts,
+            (Some(e), Some(&f)) if e & INTRA_FACTS != 0 => f,
             _ => IntraFacts::NONE,
         }
     }
 
-    /// The four § 8.3.2 `get_joint_mode` / `NPos` probes of the luma block at
-    /// `(r, c)`: left-bottom, above-right, left-top and above-left, a
-    /// position outside the tile reading as absent.
     #[expect(clippy::inline_always, reason = "measured: once per intra luma leaf")]
     #[inline(always)]
     pub fn intra_neighbours(&self, r: usize, c: usize, n4w: usize, n4h: usize) -> IntraNeighbours {
-        let row = r.wrapping_sub(self.origin_row);
-        let col = c.wrapping_sub(self.origin_col);
+        let (row, col) = (
+            r.wrapping_sub(self.origin_row),
+            c.wrapping_sub(self.origin_col),
+        );
         let (has_up, has_left) = (row != 0, col != 0);
-        let (bottom, right) = (n4h.saturating_sub(1), col + n4w.saturating_sub(1));
-        let absent = IntraFacts::ABSENT;
+        let (bottom, right, absent) = (
+            n4h.saturating_sub(1),
+            col + n4w.saturating_sub(1),
+            IntraFacts::ABSENT,
+        );
         IntraNeighbours::from_probes(
             [
                 if has_left && row + bottom < self.tile_rows {
@@ -235,38 +218,22 @@ impl TileMiSizeState {
         )
     }
 
-    /// The chroma entries above and left of the chroma reference block at
-    /// `(r, c)`, which the tile and superblock-row starts clear.
-    #[inline]
-    pub fn uv_edges(&self, r: usize, c: usize) -> UvEdges {
-        UvEdges {
-            above: self
-                .above
-                .get(self.above_base(CHROMA_PLANE) + c.wrapping_sub(self.origin_col))
-                .copied()
-                .unwrap_or(0),
-            left: self.left[CHROMA_PLANE][r % SB_ROW_SPAN],
-        }
-    }
-
-    /// The § 5.20.5.8 palette cache of the luma block at `(r, c)`.
     pub fn palette_cache(&self, r: usize, c: usize) -> ([u16; 2 * PALETTE_MAX_SIZE], usize) {
         const MIN_SB_SIZE4: usize = 16;
-
-        let palette = |facts: IntraFacts| {
-            let index = usize::try_from(facts.palette?.get() - 1).ok()?;
-            self.palettes.get(index).copied()
+        let pal = |f: IntraFacts| {
+            self.palettes
+                .get(usize::try_from(f.palette?.get() - 1).ok()?)
+                .copied()
         };
         let above = (!r.is_multiple_of(MIN_SB_SIZE4))
             .then(|| self.above_luma(c.wrapping_sub(self.origin_col)))
-            .and_then(palette);
-        let left = palette(self.left_luma(r));
-        let mut cache = [0u16; 2 * PALETTE_MAX_SIZE];
-        let mut len = 0;
+            .and_then(pal);
+        let left = pal(self.left_luma(r));
+        let (mut cache, mut len) = ([0u16; 2 * PALETTE_MAX_SIZE], 0);
         for index in 0..PALETTE_MAX_SIZE {
-            for palette in [above, left].into_iter().flatten() {
-                if index < palette.size() && len < cache.len() {
-                    cache[len] = palette.colors()[index];
+            for p in [above, left].into_iter().flatten() {
+                if index < p.size() && len < cache.len() {
+                    cache[len] = p.colors()[index];
                     len += 1;
                 }
             }
@@ -274,9 +241,6 @@ impl TileMiSizeState {
         (cache, len)
     }
 
-    /// Calls `visit` with both planes' entries and `visit_facts` with the
-    /// facts over tile rows `rows` x columns `cols`, for the encoder facade's
-    /// rollback.
     #[inline]
     pub fn visit_region(
         &mut self,
@@ -285,8 +249,8 @@ impl TileMiSizeState {
         mut visit: impl FnMut(&mut [u8]),
         mut visit_facts: impl FnMut(&mut [IntraFacts]),
     ) {
-        let local = |range: &Range<usize>, origin: usize, len: usize| {
-            range.start.saturating_sub(origin).min(len)..range.end.saturating_sub(origin).min(len)
+        let local = |r: &Range<usize>, o: usize, l: usize| {
+            r.start.saturating_sub(o).min(l)..r.end.saturating_sub(o).min(l)
         };
         let (r, c) = (
             local(&rows, self.origin_row, self.rows),
@@ -303,14 +267,6 @@ impl TileMiSizeState {
         visit_facts(&mut self.above_facts[c]);
     }
 
-    /// The palette list the facts index, for the encoder facade's rollback.
-    #[inline]
-    pub fn palettes_mut(&mut self) -> &mut Vec<LumaPalette> {
-        &mut self.palettes
-    }
-
-    /// Writes a luma leaf's MiSizes and, for an intra or intra block copy
-    /// leaf, its `facts` with `palette`.
     #[expect(clippy::inline_always, reason = "measured: once per decoded leaf")]
     #[inline(always)]
     pub(crate) fn update_luma_block(
@@ -321,79 +277,30 @@ impl TileMiSizeState {
         facts: Option<IntraFacts>,
         palette: Option<LumaPalette>,
     ) -> Result<(), TileMiSizeStateError> {
-        let flag = if facts.is_some() { INTRA_FACTS } else { 0 };
-        let (left, above) = self.update_plane_block(LUMA_PLANE, r, c, mi_size, flag)?;
+        let (left, above) = self.update_plane_block(
+            LUMA_PLANE,
+            r,
+            c,
+            mi_size,
+            if facts.is_some() { INTRA_FACTS } else { 0 },
+        )?;
         if let Some(mut facts) = facts {
-            facts.palette = palette.and_then(|palette| {
-                let index = u32::try_from(self.palettes.len().checked_add(1)?).ok()?;
-                self.palettes.push(palette);
-                core::num::NonZeroU32::new(index)
+            facts.palette = palette.and_then(|p| {
+                let idx = u32::try_from(self.palettes.len().checked_add(1)?).ok()?;
+                self.palettes.push(p);
+                core::num::NonZeroU32::new(idx)
             });
-            if let (Some(left), Some(above)) = (
+            if let (Some(l), Some(a)) = (
                 self.left_facts.get_mut(left),
                 self.above_facts.get_mut(above),
             ) {
-                crate::support::fill_mi_run(left, facts);
-                crate::support::fill_mi_run(above, facts);
+                crate::support::fill_mi_run(l, facts);
+                crate::support::fill_mi_run(a, facts);
             }
         }
         Ok(())
     }
 
-    /// Writes a chroma reference block's MiSizes with its `UVCfls` /
-    /// `UVSmooth` bits `uv`.
-    #[inline]
-    pub(crate) fn update_chroma_block(
-        &mut self,
-        chroma_mi_row: usize,
-        chroma_mi_col: usize,
-        chroma_mi_size: BlockSize,
-        uv: u8,
-    ) -> Result<(), TileMiSizeStateError> {
-        self.update_plane_block(
-            CHROMA_PLANE,
-            chroma_mi_row,
-            chroma_mi_col,
-            chroma_mi_size,
-            uv,
-        )
-        .map(drop)
-    }
-
-    /// Checks that the `rows` x `cols` block at (`r`, `c`) lies in the tile's
-    /// padded extent: the superblock of a walk, whose blocks
-    /// [`Self::partition_neighbours`] then reads without a check of its own.
-    #[inline]
-    pub fn check_extent(
-        &self,
-        r: usize,
-        c: usize,
-        rows: usize,
-        cols: usize,
-    ) -> Result<(), TileMiSizeStateError> {
-        match (
-            r.checked_sub(self.origin_row),
-            c.checked_sub(self.origin_col),
-        ) {
-            (Some(row), Some(col))
-                if row.saturating_add(rows) <= self.rows
-                    && col.saturating_add(cols) <= self.above_len =>
-            {
-                Ok(())
-            }
-            _ => Err(TileMiSizeStateError::BlockOutOfBounds {
-                plane: LUMA_PLANE,
-                r,
-                c,
-            }),
-        }
-    }
-
-    /// The § 8.3.2 partition-context entries of the block at tile position
-    /// (`r`, `c`): plane `plane` lines at `r`, `r + half_h`, `c` and
-    /// `c + half_w`, and the luma lines at `r` and `c`. The block lies in a
-    /// superblock that [`Self::check_extent`] accepted, so its columns share
-    /// one `SB_ROW_SPAN` chunk of each above line.
     #[inline]
     pub(crate) fn partition_neighbours(
         &self,
@@ -416,8 +323,6 @@ impl TileMiSizeState {
         })
     }
 
-    /// Writes one plane's entries of a block, `flags` beside its MiSizes,
-    /// and returns the left and above line ranges it covered.
     #[expect(clippy::inline_always, reason = "measured: two calls per decoded leaf")]
     #[inline(always)]
     fn update_plane_block(
@@ -428,147 +333,58 @@ impl TileMiSizeState {
         mi_size: BlockSize,
         flags: u8,
     ) -> Result<(Range<usize>, Range<usize>), TileMiSizeStateError> {
-        let (Some(local_r), Some(local_c)) = (
+        let (Some(lr), Some(lc)) = (
             r.checked_sub(self.origin_row),
             c.checked_sub(self.origin_col),
         ) else {
             return Err(TileMiSizeStateError::BlockOutOfBounds { plane, r, c });
         };
-        let left = mi_size.entry(&PARTITION_CONTEXT_LEFT) as u8;
-        let above = mi_size.entry(&PARTITION_CONTEXT_ABOVE) as u8;
-        let rows_end = local_r.saturating_add(mi_size.num_4x4_high());
-        let cols_end = local_c.saturating_add(mi_size.num_4x4_wide());
-        if rows_end > self.rows || cols_end > self.above_len {
+        let (re, ce) = (
+            lr.saturating_add(mi_size.num_4x4_high()),
+            lc.saturating_add(mi_size.num_4x4_wide()),
+        );
+        if re > self.rows || ce > self.above_len {
             return Err(TileMiSizeStateError::BlockOutOfBounds { plane, r, c });
         }
         let row = r % SB_ROW_SPAN;
-        let left_run = row..row + (rows_end - local_r);
-        if let Some(left_run) = self.left[plane & 1].get_mut(left_run.clone()) {
-            crate::support::fill_mi_run(left_run, left | flags);
+        let left_run = row..row + (re - lr);
+        if let Some(run) = self.left[plane & 1].get_mut(left_run.clone()) {
+            crate::support::fill_mi_run(run, mi_size.entry(&PARTITION_CONTEXT_LEFT) as u8 | flags);
         }
-        let above_base = self.above_base(plane);
-        if let Some(above_run) = self
-            .above
-            .get_mut(above_base + local_c..above_base + cols_end)
-        {
-            crate::support::fill_mi_run(above_run, above | flags);
+        let base = self.above_base(plane);
+        if let Some(run) = self.above.get_mut(base + lc..base + ce) {
+            crate::support::fill_mi_run(run, mi_size.entry(&PARTITION_CONTEXT_ABOVE) as u8 | flags);
         }
-        Ok((left_run, local_c..cols_end))
+        Ok((left_run, lc..ce))
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PartitionNeighbours {
-    pub(crate) left: [u8; 2],
-    pub(crate) above: [u8; 2],
-    pub(crate) luma_left: u8,
-    pub(crate) luma_above: u8,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TileMiSizeStateAllocation {
-    padded_rows: usize,
-    padded_cols: usize,
-    entry_count: usize,
-}
-
+#[cfg(test)]
 impl TileMiSizeStateAllocation {
-    #[must_use]
-    #[cfg(test)]
-    pub(crate) const fn padded_rows(self) -> usize {
-        self.padded_rows
-    }
-
-    #[must_use]
-    #[cfg(test)]
-    pub(crate) const fn padded_cols(self) -> usize {
-        self.padded_cols
-    }
-
-    #[must_use]
-    #[cfg(test)]
-    pub(crate) const fn entry_count(self) -> usize {
-        self.entry_count
+    crate_getters! {
+        pub(crate) const fn padded_rows(self) -> usize => self.padded_rows;
+        pub(crate) const fn padded_cols(self) -> usize => self.padded_cols;
+        pub(crate) const fn entry_count(self) -> usize => self.entry_count;
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum TileMiSizeStateError {
-    #[error("MI-size state dimensions must be nonzero, got {mi_rows}x{mi_cols}")]
-    EmptyDimensions { mi_rows: usize, mi_cols: usize },
-    #[error("{operation} overflow: left {left}, right {right}")]
-    ArithmeticOverflow {
-        operation: &'static str,
-        left: usize,
-        right: usize,
-    },
-    #[error("MI-size state allocation failed: {0}")]
-    Allocation(#[from] TryReserveError),
-    #[error("MI-size state plane {plane} block at ({r},{c}) leaves the tile's padded extent")]
-    BlockOutOfBounds { plane: usize, r: usize, c: usize },
-    #[error(
-        "MI-size state padded {axis} dimension overflow: dimension {dimension}, superblock span {sb_span}"
-    )]
-    PaddedDimensionOverflow {
-        axis: &'static str,
-        dimension: usize,
-        sb_span: usize,
-    },
+crate_getters! {
+    fn padded_dimension(axis: &'static str, dimension: usize, sb_span: usize) -> Result<usize, TileMiSizeStateError> {
+        let err = || TileMiSizeStateError::PaddedDimensionOverflow { axis, dimension, sb_span };
+        let pad = sb_span.checked_sub(1).ok_or_else(err)?;
+        (dimension.checked_add(pad).ok_or_else(err)? / sb_span).checked_mul(sb_span).ok_or_else(err)
+    }
+    #[cfg(test)] fn partition_context_above(i: usize) -> Option<u8> => PARTITION_CONTEXT_ABOVE.get(i).copied();
+    #[cfg(test)] fn partition_context_left(i: usize) -> Option<u8> => PARTITION_CONTEXT_LEFT.get(i).copied();
 }
 
-fn padded_dimension(
-    axis: &'static str,
-    dimension: usize,
-    sb_span: usize,
-) -> Result<usize, TileMiSizeStateError> {
-    let sb_pad = sb_span
-        .checked_sub(1)
-        .ok_or(TileMiSizeStateError::PaddedDimensionOverflow {
-            axis,
-            dimension,
-            sb_span,
-        })?;
-    let adjusted =
-        dimension
-            .checked_add(sb_pad)
-            .ok_or(TileMiSizeStateError::PaddedDimensionOverflow {
-                axis,
-                dimension,
-                sb_span,
-            })?;
-    let sb_count = adjusted / sb_span;
-    sb_count
-        .checked_mul(sb_span)
-        .ok_or(TileMiSizeStateError::PaddedDimensionOverflow {
-            axis,
-            dimension,
-            sb_span,
-        })
-}
-
-fn checked_mul_usize(
-    operation: &'static str,
-    left: usize,
-    right: usize,
-) -> Result<usize, TileMiSizeStateError> {
-    left.checked_mul(right)
-        .ok_or(TileMiSizeStateError::ArithmeticOverflow {
-            operation,
-            left,
-            right,
-        })
-}
-
-/// Encoder rollback takes a snapshot for each trial. Its buffers must come
-/// from the same pool that receives them on drop.
 impl Clone for TileMiSizeState {
     fn clone(&self) -> Self {
-        fn copy_line<T: Copy + Send + 'static>(source: &[T]) -> Vec<T> {
-            let mut line = take_pooled_vec(source.len());
-            line.extend_from_slice(source);
-            line
+        fn copy_line<T: Copy + Send + 'static>(src: &[T]) -> Vec<T> {
+            let mut l = take_pooled_vec(src.len());
+            l.extend_from_slice(src);
+            l
         }
-
         Self {
             above: copy_line(&self.above),
             above_facts: copy_line(&self.above_facts),
@@ -584,16 +400,6 @@ impl Drop for TileMiSizeState {
         recycle_pooled_vec(core::mem::take(&mut self.above_facts));
         recycle_pooled_vec(core::mem::take(&mut self.palettes));
     }
-}
-
-#[cfg(test)]
-fn partition_context_above(mi_size_index: usize) -> Option<u8> {
-    PARTITION_CONTEXT_ABOVE.get(mi_size_index).copied()
-}
-
-#[cfg(test)]
-fn partition_context_left(mi_size_index: usize) -> Option<u8> {
-    PARTITION_CONTEXT_LEFT.get(mi_size_index).copied()
 }
 
 #[cfg(test)]

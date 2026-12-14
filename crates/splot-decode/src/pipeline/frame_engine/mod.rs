@@ -14,8 +14,6 @@ use crate::{DecodeOptions, DecodePlannedObu, Result};
 pub(crate) mod finish;
 pub mod intra;
 
-use self::finish::FrameWalk;
-
 pub(crate) enum FrameSetup<'a, T: ReconSample> {
     Intra,
     Inter(&'a InterReferenceState<T>),
@@ -27,39 +25,20 @@ pub(crate) fn walk_frame<T: ReconSample>(
     scratch: &mut inter::InterDecodeScratch<T>,
     candidate: &DecodePlannedObu,
     bytes: crate::bitstream::byte_stream::SourceBytes<'_>,
-    frame_envelope: ObuEnvelope<'_>,
+    env: ObuEnvelope<'_>,
     core: std::sync::Arc<FrameHeaderCore>,
-    sequence: &SequenceHeader,
+    seq: &SequenceHeader,
     options: &DecodeOptions,
     setup: &FrameSetup<'_, T>,
-    bit_depth: BitDepth,
+    bd: BitDepth,
     products: &mut inter::FrameProductWriters,
-) -> Result<FrameWalk<T>> {
+) -> Result<finish::FrameWalk<T>> {
     match *setup {
-        FrameSetup::Inter(reference) => inter::walk_inter_frame(
-            backend,
-            scratch,
-            candidate,
-            bytes,
-            frame_envelope,
-            core,
-            sequence,
-            options,
-            reference,
-            bit_depth,
-            products,
+        FrameSetup::Inter(r) => inter::walk_inter_frame(
+            backend, scratch, candidate, bytes, env, core, seq, options, r, bd, products,
         ),
         FrameSetup::Intra => intra::walk_intra_frame::<T>(
-            backend,
-            scratch,
-            candidate,
-            bytes,
-            frame_envelope,
-            core,
-            sequence,
-            options,
-            bit_depth,
-            products,
+            backend, scratch, candidate, bytes, env, core, seq, options, bd, products,
         ),
     }
 }

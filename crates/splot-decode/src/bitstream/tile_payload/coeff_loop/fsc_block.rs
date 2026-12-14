@@ -1,52 +1,45 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The coefficients of one FSC/IDTX transform block (§ 5.20.7.27, `useFsc`)
-//! in one call, on the ordinary pass's level-word grid and trusted reads:
-//! the forward level pass from `bob`, then the sign and remainder pass
-//! writing `Quant` directly. The block sits one grid row and column down,
-//! so the left, above and above-left neighbours of its first row and column
-//! read zero padding.
+//! FSC/IDTX transform-block coefficient decode (§ 5.20.7.27, `useFsc`).
 
 use splot_core::symbol::SymbolDecoder;
+use splot_recon::TransformClass;
 
 use super::super::cdf::TileCdfSubset;
 use super::super::cdf::block_read::row_at;
 use super::super::cdf::coeff_context::coeff_base_bob_ctx;
 use super::super::coeff_state::{
-    CoeffBlockLines, LEVEL_STRIDE, TileCoeffContextState, TileCoeffStateError,
+    CoeffBlockLines, CoeffLevelWords, CoeffNonzeroList, LEVEL_STRIDE, TileCoeffContextState,
+    TileCoeffStateError,
 };
-use splot_recon::TransformClass;
-
 use super::ordinary_pass::CoeffOrdinaryPassError;
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, CoeffQuantStateWriteError,
+    NonZeroCoeffQuantState,
 };
 use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantError, CoeffReadQuantState};
 use super::transform_block::{LEVEL_WORD, entry_grid, entry_pos, grid_scan};
 use super::{COEFF_BASE_RANGE, NUM_BASE_LEVELS, NonZeroCoeffBlockStart};
 
 const FSC_MAX_LEVEL: u32 = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1;
-/// Grid-word fields counting the decoded positive and negative signs, above
-/// the level bytes; a sum of three words never carries out of either field.
 const POSITIVE_SHIFT: u32 = 26;
 const NEGATIVE_SHIFT: u32 = 29;
 
-#[derive(Debug, thiserror::Error)]
-pub enum CoeffFscBranchError {
-    #[error("coefficient FSC scan failed: {0}")]
-    Scan(#[from] CoeffOrdinaryPassError),
-    #[error("coefficient FSC state error: {0}")]
-    State(#[from] TileCoeffStateError),
-    #[error("coefficient FSC read_quant failed: {0}")]
-    ReadQuant(#[from] CoeffReadQuantError),
-    #[error("coefficient FSC quant write failed: {0}")]
-    QuantState(#[from] CoeffQuantStateWriteError),
+error_enums! {
+    #[derive(Debug, thiserror::Error)]
+    pub enum CoeffFscBranchError {
+        #[error("coefficient FSC scan failed: {0}")]
+        Scan(#[from] CoeffOrdinaryPassError),
+        #[error("coefficient FSC state error: {0}")]
+        State(#[from] TileCoeffStateError),
+        #[error("coefficient FSC read_quant failed: {0}")]
+        ReadQuant(#[from] CoeffReadQuantError),
+        #[error("coefficient FSC quant write failed: {0}")]
+        QuantState(#[from] CoeffQuantStateWriteError),
+    }
 }
 
-/// Decodes the FSC block's coefficients into `quant` (zero on entry, one
-/// entry per adjusted position), commits its above and left contexts, and
-/// returns one past its last nonzero entry.
 pub(crate) fn decode_fsc_transform_block(
     state: &mut TileCoeffContextState,
     cdfs: &mut TileCdfSubset,
@@ -55,9 +48,8 @@ pub(crate) fn decode_fsc_transform_block(
     lines: &CoeffBlockLines,
     quant: &mut [i32],
 ) -> Result<usize, CoeffFscBranchError> {
-    let tx = start.tx();
     let seg_eob = start.coeff_count();
-    let scan = grid_scan(TransformClass::TwoD, tx, seg_eob)?;
+    let scan = grid_scan(TransformClass::TwoD, start.tx(), seg_eob)?;
     let eob = start.eob_read();
     let bob = seg_eob.checked_sub(eob).ok_or_else(|| {
         CoeffOrdinaryPassError::from(super::CoeffLoopContextError::FscScanWalkEobOutOfRange {
@@ -66,12 +58,11 @@ pub(crate) fn decode_fsc_transform_block(
         })
     })?;
     let (_, _, levels, nonzero) = state.dc_lines_and_levels(0)?;
-    let entries = &scan[bob..];
     let block = Block {
-        entries,
+        entries: &scan[bob..],
         bob,
         seg_eob,
-        size_ctx: usize::from(tx.size_ctx).min(2),
+        size_ctx: usize::from(start.tx().size_ctx).min(2),
     };
     let mut nonzero_len = 0;
     let result = block.decode_levels(cdfs, symbols, (levels, nonzero, &mut nonzero_len), quant);
@@ -84,7 +75,6 @@ pub(crate) fn decode_fsc_transform_block(
 }
 
 struct Block<'s> {
-    /// The scan from `bob` to the end of the block.
     entries: &'s [u32],
     bob: usize,
     seg_eob: usize,
@@ -108,19 +98,17 @@ impl Block<'_> {
         &self,
         cdfs: &mut TileCdfSubset,
         symbols: &mut SymbolDecoder<'_>,
-        (levels, nonzero, nonzero_len): (
-            &mut super::super::coeff_state::CoeffLevelWords,
-            &mut super::super::coeff_state::CoeffNonzeroList,
-            &mut usize,
-        ),
+        (levels, nonzero, nonzero_len): (&mut CoeffLevelWords, &mut CoeffNonzeroList, &mut usize),
         quant: &mut [i32],
-    ) -> Result<(usize, super::quant_state::NonZeroCoeffQuantState), CoeffFscBranchError> {
+    ) -> Result<(usize, NonZeroCoeffQuantState), CoeffFscBranchError> {
         let rows = cdfs.coeff_rows_mut();
         let bob_ctx = coeff_base_bob_ctx(self.bob, self.seg_eob);
         #[cfg(feature = "block-evidence")]
         self.annotate_symbol(symbols, "coeff_base_bob", bob_ctx);
-        let bob_row = row_at(row_at(rows.coeff_base_bob(), self.size_ctx), bob_ctx);
-        let first = symbols.read_trusted(bob_row) + 1;
+        let first = symbols.read_trusted(row_at(
+            row_at(rows.coeff_base_bob(), self.size_ctx),
+            bob_ctx,
+        )) + 1;
         let mut carried = (usize::MAX, 0);
         for (index, &entry) in self.entries.iter().enumerate() {
             let grid = entry_grid(entry);
@@ -161,8 +149,7 @@ impl Block<'_> {
             use_tcq: false,
             lossless: false,
         });
-        let mut end = 0;
-        let mut level_sum = 0u32;
+        let (mut end, mut level_sum) = (0, 0u32);
         for &entry in nonzero.get(..*nonzero_len).unwrap_or_default() {
             let grid = entry_grid(entry);
             let at = grid + LEVEL_STRIDE + 1;
@@ -192,8 +179,7 @@ impl Block<'_> {
             let magnitude = if level < FSC_MAX_LEVEL {
                 level
             } else {
-                let scan_index = (entry >> 22) as usize;
-                let index = scan_index - self.bob;
+                let index = (entry >> 22) as usize - self.bob;
                 let value = read_quant.read_remainder(symbols, index, pos, level)?;
                 summary.quant_magnitude(index, value, false)?
             };
@@ -201,17 +187,15 @@ impl Block<'_> {
                 summary.set_dc_sign(sign);
             }
             level_sum += magnitude;
-            let magnitude = magnitude as i32;
+            let mag = magnitude as i32;
             if let Some(slot) = quant.get_mut(pos) {
-                *slot = if sign { -magnitude } else { magnitude };
+                *slot = if sign { -mag } else { mag };
                 end = end.max(pos + 1);
             }
         }
         Ok((
             end,
-            super::quant_state::NonZeroCoeffQuantState::from_accumulator(
-                summary.with_cul_level(level_sum),
-            ),
+            NonZeroCoeffQuantState::from_accumulator(summary.with_cul_level(level_sum)),
         ))
     }
 }

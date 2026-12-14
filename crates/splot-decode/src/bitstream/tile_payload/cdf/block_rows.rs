@@ -52,102 +52,46 @@ use super::{
     avg_cdf_store, blend_cdf_store, checked_context, scale_cdf_store,
 };
 
-const Y_MODE_SET_CDF_ROW_LEN: usize = 5;
-const Y_MODE_INDEX_CONTEXTS: usize = 3;
-const INTRA_MODE_CDF_ROW_LEN: usize = 9;
-const Y_MODE_OFFSET_CDF_ROW_LEN: usize = 7;
-const Y_MODE_OFFSET_CONTEXTS: usize = 3;
-const UV_MODE_CONTEXTS: usize = 2;
-const CFL_CONTEXTS: usize = 3;
-const DIP_CONTEXTS: usize = 3;
-const DIP_MODE_ROW_LEN: usize = 7;
-const CFL_ALPHA_CONTEXTS: usize = 6;
-const CFL_ALPHA_CDF_ROW_LEN: usize = 9;
-const CFL_SIGN_CDF_ROW_LEN: usize = 9;
-const CFL_MH_DIR_GROUPS: usize = 4;
-const CFL_MH_DIR_CDF_ROW_LEN: usize = 4;
-const IS_INTER_CONTEXTS: usize = 4;
-const SKIP_MODE_CONTEXTS: usize = 3;
-const SKIP_CONTEXTS: usize = 6;
-const SINGLE_MODE_CONTEXTS: usize = 5;
-const WARP_MODE_CONTEXTS: usize = 5;
-const WARP_IDX_CONTEXTS: usize = 3;
-const WARP_DELTA_PARAM_CONTEXTS: usize = 2;
-const WARP_DELTA_PARAM_CDF_ROW_LEN: usize = 9;
-const BLOCK_SIZE_CONTEXTS: usize = 29;
-const BLOCK_SIZE_GROUPS: usize = 4;
-const INTERINTRA_MODE_ROW_LEN: usize = 5;
-const WEDGE_QUAD_ROW_LEN: usize = 5;
-const WEDGE_ANGLE_CONTEXTS: usize = 4;
-const WEDGE_ANGLE_ROW_LEN: usize = 6;
-const WEDGE_DIST1_ROW_LEN: usize = 5;
-const WEDGE_DIST2_ROW_LEN: usize = 4;
-const DRL_MODE_IDX_BANKS: usize = 3;
-const DRL_MODE_CONTEXTS: usize = 5;
-const TIP_CONTEXTS: usize = 3;
-const REF_CONTEXTS: usize = 3;
-const REFS_PER_FRAME_MINUS_1: usize = 6;
-const COMP_MODE_CONTEXTS: usize = 5;
-const IS_JOINT_CONTEXTS: usize = 2;
-const COMPOUND_MODE_CONTEXTS: usize = 5;
-pub const COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN: usize = 6;
-pub const COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN: usize = 5;
-const JMVD_SCALE_MODE_CDF_ROW_LEN: usize = 6;
-const JMVD_ADAPTIVE_SCALE_MODE_CDF_ROW_LEN: usize = 4;
-const COMP_GROUP_IDX_CONTEXTS: usize = 12;
-const CWP_IDX_CONTEXTS: usize = 4;
-const COMP_REF1_BIT_TYPES: usize = 2;
-const INTERP_FILTER_CONTEXTS: usize = 16;
-const AMVD_MODE_CONTEXTS: usize = 9;
-const AMVD_CONTEXTS: usize = 3;
-const USE_OPTFLOW_CONTEXTS: usize = 2;
-const USE_REFINEMV_CONTEXTS: usize = 24;
-const MOST_PROBABLE_PRECISION_CONTEXTS: usize = 3;
-const USE_EXTEND_WARP_CONTEXTS: usize = 3;
-const USE_LOCAL_WARP_CONTEXTS: usize = 4;
-const PB_MV_PRECISION_CONTEXTS: usize = 2;
-const PB_MV_PRECISION_FRAME_CONTEXTS: usize = 3;
-pub const PB_MV_PRECISION_CDF_ROW_LEN: usize = 4;
-const BAWP_SCALES_CONTEXTS: usize = 3;
-const WIENER_NS_LENGTH_CONTEXTS: usize = 2;
-const WIENER_NS_BASE_CDF_ROW_LEN: usize = 5;
-const INTRA_TX_TYPE_LONG_SIZE_CONTEXTS: usize = 4;
-const INTRA_TX_TYPE_SIZE_CONTEXTS: usize = 3;
-const INTRA_TX_TYPE_LONG_ROW_LEN: usize = 5;
-const INTER_TX_TYPE_LONG_EOB_CONTEXTS: usize = 3;
-const INTER_TX_TYPE_LONG_SIZE_CONTEXTS: usize = 4;
-const INTER_TX_TYPE_LONG_ROW_LEN: usize = 5;
-const INTER_TX_TYPE_EOB_CONTEXTS: usize = 3;
-const INTER_TX_TYPE_SET1_SIZE_CONTEXTS: usize = 2;
-const INTER_TX_TYPE_SET1_ROW_LEN: usize = 3;
-const INTER_TX_TYPE_SET2_ROW_LEN: usize = 3;
-const INTER_TX_TYPE_INDEX_ROW_LEN: usize = 9;
-const INTER_TX_TYPE_OFFSET_SET1_ROW_LEN: usize = 9;
-const INTER_TX_TYPE_OFFSET_SET2_ROW_LEN: usize = 5;
-const INTER_TX_TYPE_SET34_SIZE_CONTEXTS: usize = 4;
-const INTER_TX_TYPE_SET3_ROW_LEN: usize = 3;
-const INTER_TX_TYPE_SET4_ROW_LEN: usize = 5;
-const INTRA_TX_TYPE_SET1_ROW_LEN: usize = 8;
-const INTRA_TX_TYPE_SET2_ROW_LEN: usize = 3;
-const IS_LONG_SIDE_DCT_CONTEXTS: usize = 2;
-const SEC_TX_TYPE_IS_INTER_CONTEXTS: usize = 2;
-const SEC_TX_TYPE_TX_SIZE_CONTEXTS: usize = 5;
-const SEC_TX_TYPE_ROW_LEN: usize = 5;
-const MOST_PROBABLE_STX_SET_ROW_LEN: usize = 8;
-const MOST_PROBABLE_STX_SET_ADST_ROW_LEN: usize = 5;
-const CCTX_TYPE_CDF_ROW_LEN: usize = 8;
-const PALETTE_ROW_FLAG_CONTEXTS: usize = 4;
-const PALETTE_COLOR_CONTEXTS: usize = 5;
+macro_rules! block_consts { ($($vis:vis $n:ident = $v:expr;)*) => { $($vis const $n: usize = $v;)* }; }
+block_consts! {
+    Y_MODE_SET_CDF_ROW_LEN = 5; Y_MODE_INDEX_CONTEXTS = 3; INTRA_MODE_CDF_ROW_LEN = 9;
+    Y_MODE_OFFSET_CDF_ROW_LEN = 7; Y_MODE_OFFSET_CONTEXTS = 3; UV_MODE_CONTEXTS = 2;
+    CFL_CONTEXTS = 3; DIP_CONTEXTS = 3; DIP_MODE_ROW_LEN = 7; CFL_ALPHA_CONTEXTS = 6;
+    CFL_ALPHA_CDF_ROW_LEN = 9; CFL_SIGN_CDF_ROW_LEN = 9; CFL_MH_DIR_GROUPS = 4;
+    CFL_MH_DIR_CDF_ROW_LEN = 4; IS_INTER_CONTEXTS = 4; SKIP_MODE_CONTEXTS = 3;
+    SKIP_CONTEXTS = 6; SINGLE_MODE_CONTEXTS = 5; WARP_MODE_CONTEXTS = 5; WARP_IDX_CONTEXTS = 3;
+    WARP_DELTA_PARAM_CONTEXTS = 2; WARP_DELTA_PARAM_CDF_ROW_LEN = 9; BLOCK_SIZE_CONTEXTS = 29;
+    BLOCK_SIZE_GROUPS = 4; INTERINTRA_MODE_ROW_LEN = 5; WEDGE_QUAD_ROW_LEN = 5;
+    WEDGE_ANGLE_CONTEXTS = 4; WEDGE_ANGLE_ROW_LEN = 6; WEDGE_DIST1_ROW_LEN = 5;
+    WEDGE_DIST2_ROW_LEN = 4; DRL_MODE_IDX_BANKS = 3; DRL_MODE_CONTEXTS = 5; TIP_CONTEXTS = 3;
+    REF_CONTEXTS = 3; REFS_PER_FRAME_MINUS_1 = 6; COMP_MODE_CONTEXTS = 5; IS_JOINT_CONTEXTS = 2;
+    COMPOUND_MODE_CONTEXTS = 5; pub COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN = 6;
+    pub COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN = 5; JMVD_SCALE_MODE_CDF_ROW_LEN = 6;
+    JMVD_ADAPTIVE_SCALE_MODE_CDF_ROW_LEN = 4; COMP_GROUP_IDX_CONTEXTS = 12; CWP_IDX_CONTEXTS = 4;
+    COMP_REF1_BIT_TYPES = 2; INTERP_FILTER_CONTEXTS = 16; AMVD_MODE_CONTEXTS = 9;
+    AMVD_CONTEXTS = 3; USE_OPTFLOW_CONTEXTS = 2; USE_REFINEMV_CONTEXTS = 24;
+    MOST_PROBABLE_PRECISION_CONTEXTS = 3; USE_EXTEND_WARP_CONTEXTS = 3;
+    USE_LOCAL_WARP_CONTEXTS = 4; PB_MV_PRECISION_CONTEXTS = 2;
+    PB_MV_PRECISION_FRAME_CONTEXTS = 3; pub PB_MV_PRECISION_CDF_ROW_LEN = 4;
+    BAWP_SCALES_CONTEXTS = 3; WIENER_NS_LENGTH_CONTEXTS = 2; WIENER_NS_BASE_CDF_ROW_LEN = 5;
+    INTRA_TX_TYPE_LONG_SIZE_CONTEXTS = 4; INTRA_TX_TYPE_SIZE_CONTEXTS = 3;
+    INTRA_TX_TYPE_LONG_ROW_LEN = 5; INTER_TX_TYPE_LONG_EOB_CONTEXTS = 3;
+    INTER_TX_TYPE_LONG_SIZE_CONTEXTS = 4; INTER_TX_TYPE_LONG_ROW_LEN = 5;
+    INTER_TX_TYPE_EOB_CONTEXTS = 3; INTER_TX_TYPE_SET1_SIZE_CONTEXTS = 2;
+    INTER_TX_TYPE_SET1_ROW_LEN = 3; INTER_TX_TYPE_SET2_ROW_LEN = 3;
+    INTER_TX_TYPE_INDEX_ROW_LEN = 9; INTER_TX_TYPE_OFFSET_SET1_ROW_LEN = 9;
+    INTER_TX_TYPE_OFFSET_SET2_ROW_LEN = 5; INTER_TX_TYPE_SET34_SIZE_CONTEXTS = 4;
+    INTER_TX_TYPE_SET3_ROW_LEN = 3; INTER_TX_TYPE_SET4_ROW_LEN = 5;
+    INTRA_TX_TYPE_SET1_ROW_LEN = 8; INTRA_TX_TYPE_SET2_ROW_LEN = 3;
+    IS_LONG_SIDE_DCT_CONTEXTS = 2; SEC_TX_TYPE_IS_INTER_CONTEXTS = 2;
+    SEC_TX_TYPE_TX_SIZE_CONTEXTS = 5; SEC_TX_TYPE_ROW_LEN = 5;
+    MOST_PROBABLE_STX_SET_ROW_LEN = 8; MOST_PROBABLE_STX_SET_ADST_ROW_LEN = 5;
+    CCTX_TYPE_CDF_ROW_LEN = 8; PALETTE_ROW_FLAG_CONTEXTS = 4; PALETTE_COLOR_CONTEXTS = 5;
+}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EobPtSize {
-    Pt16,
-    Pt32,
-    Pt64,
-    Pt128,
-    Pt256,
-    Pt512,
-    Pt1024,
+pub_enums! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum EobPtSize { Pt16, Pt32, Pt64, Pt128, Pt256, Pt512, Pt1024 }
 }
 
 cdf_rows! {
@@ -263,16 +207,28 @@ macro_rules! block_row_slice {
         $(
             let max_exclusive = row.len();
             let Some(row) = row.get_mut($index) else {
-                return Err(TileCdfError::selector_out_of_range(
-                    $array,
-                    CdfSelectorAxis::$axis,
-                    $index,
-                    max_exclusive,
-                ));
+                return Err(TileCdfError::selector_out_of_range($array, CdfSelectorAxis::$axis, $index, max_exclusive));
             };
         )+
         Ok(row.as_mut_slice())
     }};
+}
+
+macro_rules! block_row_match {
+    (
+        $self:ident, $sel:ident;
+        flat: { $($fv:ident => $ff:ident),* $(,)? };
+        ctx: { $($cv:ident => $cf:ident),* $(,)? };
+        indexed: { $($iv:ident { $($f:ident: $ax:ident),+ } => $im:ident),* $(,)? };
+        extra: { $($extra:tt)* }
+    ) => {
+        match $sel {
+            $(TileCdfSelector::$fv => Ok($self.$ff().as_mut_slice()),)*
+            $(TileCdfSelector::$cv { ctx } => block_row_slice!($self.$cf(), TileCdfArray::$cv, (ctx, Ctx)),)*
+            $(TileCdfSelector::$iv { $($f),+ } => block_row_slice!($self.$im(), TileCdfArray::$iv, $(($f, $ax)),+),)*
+            $($extra)*
+        }
+    };
 }
 
 impl BlockCdfRows {
@@ -282,424 +238,111 @@ impl BlockCdfRows {
     )]
     #[inline(always)]
     pub fn row_mut(&mut self, selector: TileCdfSelector) -> Result<&mut [u16], TileCdfError> {
-        match selector {
-            TileCdfSelector::UseDpcmY => Ok(self.use_dpcm_y().as_mut_slice()),
-            TileCdfSelector::DpcmModeY => Ok(self.dpcm_mode_y().as_mut_slice()),
-            TileCdfSelector::UseDpcmUv => Ok(self.use_dpcm_uv().as_mut_slice()),
-            TileCdfSelector::DpcmModeUv => Ok(self.dpcm_mode_uv().as_mut_slice()),
-            TileCdfSelector::YModeSet => Ok(self.y_mode_set().as_mut_slice()),
-            TileCdfSelector::YModeIndex { ctx } => {
-                block_row_slice!(self.y_mode_index(), TileCdfArray::YModeIndex, (ctx, Ctx))
-            }
-            TileCdfSelector::YModeOffset { ctx } => {
-                block_row_slice!(self.y_mode_offset(), TileCdfArray::YModeOffset, (ctx, Ctx))
-            }
-            TileCdfSelector::TxbSkip {
-                plane_type,
-                tx_size,
-                ctx,
-            } => block_row_slice!(
-                self.coeff.txb_skip(),
-                TileCdfArray::TxbSkip,
-                (plane_type, PlaneType),
-                (tx_size, TxSize),
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::UvModeCflNotAllowed { ctx } => block_row_slice!(
-                self.uv_mode_cfl_not_allowed(),
-                TileCdfArray::UvModeCflNotAllowed,
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::IsCfl { ctx } => {
-                block_row_slice!(self.is_cfl(), TileCdfArray::IsCfl, (ctx, Ctx))
-            }
-            TileCdfSelector::CflIndex => Ok(self.cfl_index().as_mut_slice()),
-            TileCdfSelector::CflSign => Ok(self.cfl_sign().as_mut_slice()),
-            TileCdfSelector::CflAlpha { ctx } => {
-                block_row_slice!(self.cfl_alpha(), TileCdfArray::CflAlpha, (ctx, Ctx))
-            }
-            TileCdfSelector::CflMhccp => Ok(self.cfl_mhccp().as_mut_slice()),
-            TileCdfSelector::CflMhDir { size_group } => block_row_slice!(
-                self.cfl_mh_dir(),
-                TileCdfArray::CflMhDir,
-                (size_group, SizeGroup)
-            ),
-            TileCdfSelector::UseDip { ctx } => {
-                block_row_slice!(self.use_dip(), TileCdfArray::UseDip, (ctx, Ctx))
-            }
-            TileCdfSelector::DipMode => Ok(self.dip_mode().as_mut_slice()),
-            TileCdfSelector::VTxbSkip { ctx } => {
-                block_row_slice!(self.coeff.v_txb_skip(), TileCdfArray::VTxbSkip, (ctx, Ctx))
-            }
-            TileCdfSelector::EobExtra => Ok(self.coeff.eob_extra().as_mut_slice()),
-            TileCdfSelector::EobPt { size, eob_ctx } => {
-                let c = checked_context(
-                    TileCdfArray::EobPt,
-                    CdfSelectorAxis::EobCtx,
-                    eob_ctx,
-                    EOB_PLANE_CTXS,
-                )?;
-                Ok(match size {
-                    EobPtSize::Pt16 => self.coeff.eob_pt_16()[c].as_mut_slice(),
-                    EobPtSize::Pt32 => self.coeff.eob_pt_32()[c].as_mut_slice(),
-                    EobPtSize::Pt64 => self.coeff.eob_pt_64()[c].as_mut_slice(),
-                    EobPtSize::Pt128 => self.coeff.eob_pt_128()[c].as_mut_slice(),
-                    EobPtSize::Pt256 => self.coeff.eob_pt_256()[c].as_mut_slice(),
-                    EobPtSize::Pt512 => self.coeff.eob_pt_512()[c].as_mut_slice(),
-                    EobPtSize::Pt1024 => self.coeff.eob_pt_1024()[c].as_mut_slice(),
-                })
-            }
-            TileCdfSelector::DcSign {
-                plane_type,
-                group,
-                ctx,
-            } => block_row_slice!(
-                self.coeff.dc_sign(),
-                TileCdfArray::DcSign,
-                (plane_type, PlaneType),
-                (group, Group),
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::IsInter { ctx } => {
-                block_row_slice!(self.is_inter(), TileCdfArray::IsInter, (ctx, Ctx))
-            }
-            TileCdfSelector::SkipMode { ctx } => {
-                block_row_slice!(self.skip_mode(), TileCdfArray::SkipMode, (ctx, Ctx))
-            }
-            TileCdfSelector::Skip { ctx } => {
-                block_row_slice!(self.skip(), TileCdfArray::Skip, (ctx, Ctx))
-            }
-            TileCdfSelector::SingleMode { ctx } => {
-                block_row_slice!(self.single_mode(), TileCdfArray::SingleMode, (ctx, Ctx))
-            }
-            TileCdfSelector::IsWarp { ctx } => {
-                block_row_slice!(self.is_warp(), TileCdfArray::IsWarp, (ctx, Ctx))
-            }
-            TileCdfSelector::WarpMv => Ok(self.warp_mv().as_mut_slice()),
-            TileCdfSelector::WarpIdx { ctx } => {
-                block_row_slice!(self.warp_idx(), TileCdfArray::WarpIdx, (ctx, Ctx))
-            }
-            TileCdfSelector::WarpWithMvd => Ok(self.warp_with_mvd().as_mut_slice()),
-            TileCdfSelector::WarpPrecision { block_size } => block_row_slice!(
-                self.warp_precision(),
-                TileCdfArray::WarpPrecision,
-                (block_size, BlockSize)
-            ),
-            TileCdfSelector::WarpDeltaParamLow { index_type } => block_row_slice!(
-                self.warp_delta_param_low(),
-                TileCdfArray::WarpDeltaParamLow,
-                (index_type, IndexType)
-            ),
-            TileCdfSelector::WarpDeltaParamHigh { index_type } => block_row_slice!(
-                self.warp_delta_param_high(),
-                TileCdfArray::WarpDeltaParamHigh,
-                (index_type, IndexType)
-            ),
-            TileCdfSelector::WarpDeltaParamSign => Ok(self.warp_delta_param_sign().as_mut_slice()),
-            TileCdfSelector::WarpInterIntra { bsize_group } => block_row_slice!(
-                self.warp_inter_intra(),
-                TileCdfArray::WarpInterIntra,
-                (bsize_group, BsizeGroup)
-            ),
-            TileCdfSelector::InterIntra { bsize_group } => block_row_slice!(
-                self.inter_intra(),
-                TileCdfArray::InterIntra,
-                (bsize_group, BsizeGroup)
-            ),
-            TileCdfSelector::InterIntraMode { bsize_group } => block_row_slice!(
-                self.inter_intra_mode(),
-                TileCdfArray::InterIntraMode,
-                (bsize_group, BsizeGroup)
-            ),
-            TileCdfSelector::WedgeInterIntra => Ok(self.wedge_inter_intra().as_mut_slice()),
-            TileCdfSelector::WedgeQuad => Ok(self.wedge_quad().as_mut_slice()),
-            TileCdfSelector::WedgeAngle { quad } => {
-                block_row_slice!(self.wedge_angle(), TileCdfArray::WedgeAngle, (quad, Quad))
-            }
-            TileCdfSelector::WedgeDist1 => Ok(self.wedge_dist1().as_mut_slice()),
-            TileCdfSelector::WedgeDist2 => Ok(self.wedge_dist2().as_mut_slice()),
-            TileCdfSelector::DrlMode { idx, ctx } => {
-                block_row_slice!(
-                    self.drl_mode(),
-                    TileCdfArray::DrlMode,
-                    (idx, Idx),
-                    (ctx, Ctx)
-                )
-            }
-            TileCdfSelector::SkipDrlMode { idx } => {
-                block_row_slice!(self.skip_drl_mode(), TileCdfArray::SkipDrlMode, (idx, Idx))
-            }
-            TileCdfSelector::TipMode { ctx } => {
-                block_row_slice!(self.tip_mode(), TileCdfArray::TipMode, (ctx, Ctx))
-            }
-            TileCdfSelector::TipPredMode => Ok(self.tip_pred_mode().as_mut_slice()),
-            TileCdfSelector::TipDrlMode { idx } => {
-                block_row_slice!(self.tip_drl_mode(), TileCdfArray::TipDrlMode, (idx, Idx))
-            }
-            TileCdfSelector::SingleRef { ctx, ref_idx } => block_row_slice!(
-                self.single_ref(),
-                TileCdfArray::SingleRef,
-                (ctx, Ctx),
-                (ref_idx, Ref)
-            ),
-            TileCdfSelector::CompMode { ctx } => {
-                block_row_slice!(self.comp_mode(), TileCdfArray::CompMode, (ctx, Ctx))
-            }
-            TileCdfSelector::IsJoint { ctx } => {
-                block_row_slice!(self.is_joint(), TileCdfArray::IsJoint, (ctx, Ctx))
-            }
-            TileCdfSelector::JmvdScaleMode => Ok(self.jmvd_scale_mode().as_mut_slice()),
-            TileCdfSelector::JmvdAdaptiveScaleMode => {
-                Ok(self.jmvd_adaptive_scale_mode().as_mut_slice())
-            }
-            TileCdfSelector::CompoundModeNonJoint { ctx } => block_row_slice!(
-                self.compound_mode_non_joint(),
-                TileCdfArray::CompoundModeNonJoint,
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::CompoundModeSameRefs { ctx } => block_row_slice!(
-                self.compound_mode_same_refs(),
-                TileCdfArray::CompoundModeSameRefs,
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::CompoundType => Ok(self.compound_type().as_mut_slice()),
-            TileCdfSelector::CompGroupIdx { ctx } => {
-                block_row_slice!(
-                    self.comp_group_idx(),
-                    TileCdfArray::CompGroupIdx,
-                    (ctx, Ctx)
-                )
-            }
-            TileCdfSelector::CwpIdx { idx } => {
-                block_row_slice!(self.cwp_idx(), TileCdfArray::CwpIdx, (idx, Idx))
-            }
-            TileCdfSelector::CompRef0 { ctx, ref_idx } => block_row_slice!(
-                self.comp_ref0(),
-                TileCdfArray::CompRef0,
-                (ctx, Ctx),
-                (ref_idx, Ref)
-            ),
-            TileCdfSelector::CompRef1 {
-                ctx,
-                bit_type,
-                ref_idx,
-            } => block_row_slice!(
-                self.comp_ref1(),
-                TileCdfArray::CompRef1,
-                (ctx, Ctx),
-                (bit_type, BitType),
-                (ref_idx, Ref)
-            ),
-            TileCdfSelector::ReadMv(selector) => self.read_mv.row_mut(selector),
-            TileCdfSelector::InterpFilter { ctx } => {
-                block_row_slice!(self.interp_filter(), TileCdfArray::InterpFilter, (ctx, Ctx))
-            }
-            TileCdfSelector::UseBawp => Ok(self.use_bawp().as_mut_slice()),
-            TileCdfSelector::UseBawpChroma => Ok(self.use_bawp_chroma().as_mut_slice()),
-            TileCdfSelector::UseAmvd { index, ctx } => block_row_slice!(
-                self.use_amvd(),
-                TileCdfArray::UseAmvd,
-                (index, Index),
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::UseOptflow { ctx } => {
-                block_row_slice!(self.use_optflow(), TileCdfArray::UseOptflow, (ctx, Ctx))
-            }
-            TileCdfSelector::UseRefinemv { ctx } => {
-                block_row_slice!(self.use_refinemv(), TileCdfArray::UseRefinemv, (ctx, Ctx))
-            }
-            TileCdfSelector::UseExtendWarp { ctx } => block_row_slice!(
-                self.use_extend_warp(),
-                TileCdfArray::UseExtendWarp,
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::UseLocalWarp { ctx } => {
-                block_row_slice!(
-                    self.use_local_warp(),
-                    TileCdfArray::UseLocalWarp,
-                    (ctx, Ctx)
-                )
-            }
-            TileCdfSelector::UseMostProbablePrecision { ctx } => block_row_slice!(
-                self.use_most_probable_precision(),
-                TileCdfArray::UseMostProbablePrecision,
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::PbMvPrecision { ctx, frame_ctx } => block_row_slice!(
-                self.pb_mv_precision(),
-                TileCdfArray::PbMvPrecision,
-                (ctx, Ctx),
-                (frame_ctx, FrameCtx)
-            ),
-            TileCdfSelector::ExplicitBawp { ctx } => {
-                block_row_slice!(self.explicit_bawp(), TileCdfArray::ExplicitBawp, (ctx, Ctx))
-            }
-            TileCdfSelector::ExplicitBawpScale => Ok(self.explicit_bawp_scale().as_mut_slice()),
-            TileCdfSelector::UseWienerNs => Ok(self.use_wiener_ns().as_mut_slice()),
-            TileCdfSelector::UsePcWiener => Ok(self.use_pc_wiener().as_mut_slice()),
-            TileCdfSelector::FlexRestorationType { tool, plane } => block_row_slice!(
-                self.flex_restoration_type(),
-                TileCdfArray::FlexRestorationType,
-                (tool, Tool),
-                (plane, Plane)
-            ),
-            TileCdfSelector::WienerNsLength { plane_ctx } => block_row_slice!(
-                self.wiener_ns_length(),
-                TileCdfArray::WienerNsLength,
-                (plane_ctx, PlaneCtx)
-            ),
-            TileCdfSelector::WienerNsUvSym => Ok(self.wiener_ns_uv_sym().as_mut_slice()),
-            TileCdfSelector::WienerNsBase => Ok(self.wiener_ns_base().as_mut_slice()),
-            TileCdfSelector::IsLongSideDct { is_inter } => block_row_slice!(
-                self.is_long_side_dct(),
-                TileCdfArray::IsLongSideDct,
-                (is_inter, IsInter)
-            ),
-            TileCdfSelector::IntraTxTypeLong { tx_size_sqr } => block_row_slice!(
-                self.intra_tx_type_long(),
-                TileCdfArray::IntraTxTypeLong,
-                (tx_size_sqr, TxSizeSqr)
-            ),
-            TileCdfSelector::InterTxTypeLong { ctx, tx_size_sqr } => block_row_slice!(
-                self.inter_tx_type_long(),
-                TileCdfArray::InterTxTypeLong,
-                (ctx, Ctx),
-                (tx_size_sqr, TxSizeSqr)
-            ),
-            TileCdfSelector::InterTxTypeSet1 { ctx, tx_size_sqr } => block_row_slice!(
-                self.inter_tx_type_set1(),
-                TileCdfArray::InterTxTypeSet1,
-                (ctx, Ctx),
-                (tx_size_sqr, TxSizeSqr)
-            ),
-            TileCdfSelector::InterTxTypeSet2 { ctx } => block_row_slice!(
-                self.inter_tx_type_set2(),
-                TileCdfArray::InterTxTypeSet2,
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::InterTxTypeIndexSet1 { ctx } => block_row_slice!(
-                self.inter_tx_type_index_set1(),
-                TileCdfArray::InterTxTypeIndexSet1,
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::InterTxTypeIndexSet2 { ctx } => block_row_slice!(
-                self.inter_tx_type_index_set2(),
-                TileCdfArray::InterTxTypeIndexSet2,
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::InterTxTypeOffsetSet1 { ctx } => block_row_slice!(
-                self.inter_tx_type_offset_set1(),
-                TileCdfArray::InterTxTypeOffsetSet1,
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::InterTxTypeOffsetSet2 { ctx } => block_row_slice!(
-                self.inter_tx_type_offset_set2(),
-                TileCdfArray::InterTxTypeOffsetSet2,
-                (ctx, Ctx)
-            ),
-            TileCdfSelector::InterTxTypeSet3 { ctx, tx_size_sqr } => block_row_slice!(
-                self.inter_tx_type_set3(),
-                TileCdfArray::InterTxTypeSet3,
-                (ctx, Ctx),
-                (tx_size_sqr, TxSizeSqr)
-            ),
-            TileCdfSelector::InterTxTypeSet4 { ctx, tx_size_sqr } => block_row_slice!(
-                self.inter_tx_type_set4(),
-                TileCdfArray::InterTxTypeSet4,
-                (ctx, Ctx),
-                (tx_size_sqr, TxSizeSqr)
-            ),
-            TileCdfSelector::IntraTxTypeSet1 { tx_size_sqr } => block_row_slice!(
-                self.intra_tx_type_set1(),
-                TileCdfArray::IntraTxTypeSet1,
-                (tx_size_sqr, TxSizeSqr)
-            ),
-            TileCdfSelector::IntraTxTypeSet2 { tx_size_sqr } => block_row_slice!(
-                self.intra_tx_type_set2(),
-                TileCdfArray::IntraTxTypeSet2,
-                (tx_size_sqr, TxSizeSqr)
-            ),
-            TileCdfSelector::SecTxType {
-                is_inter,
-                tx_size_sqr,
-            } => block_row_slice!(
-                self.sec_tx_type(),
-                TileCdfArray::SecTxType,
-                (is_inter, IsInter),
-                (tx_size_sqr, TxSizeSqr)
-            ),
-            TileCdfSelector::MostProbableStxSet => Ok(self.most_probable_stx_set().as_mut_slice()),
-            TileCdfSelector::MostProbableStxSetAdst => {
-                Ok(self.most_probable_stx_set_adst().as_mut_slice())
-            }
-            TileCdfSelector::CctxType => Ok(self.cctx_type().as_mut_slice()),
-            TileCdfSelector::PaletteYMode => Ok(self.palette_y_mode().as_mut_slice()),
-            TileCdfSelector::PaletteYSize => Ok(self.palette_y_size().as_mut_slice()),
-            TileCdfSelector::IdentityRowY { ctx } => {
-                block_row_slice!(
-                    self.identity_row_y(),
-                    TileCdfArray::IdentityRowY,
-                    (ctx, Ctx)
-                )
-            }
-            TileCdfSelector::PaletteYColorIndex { palette_size, ctx } => {
-                let ctx = checked_context(
-                    TileCdfArray::PaletteYColorIndex,
-                    CdfSelectorAxis::Ctx,
-                    ctx,
-                    PALETTE_COLOR_CONTEXTS,
-                )?;
-                match palette_size {
-                    2 => Ok(self.palette_size_2_y_color()[ctx].as_mut_slice()),
-                    3 => Ok(self.palette_size_3_y_color()[ctx].as_mut_slice()),
-                    4 => Ok(self.palette_size_4_y_color()[ctx].as_mut_slice()),
-                    5 => Ok(self.palette_size_5_y_color()[ctx].as_mut_slice()),
-                    6 => Ok(self.palette_size_6_y_color()[ctx].as_mut_slice()),
-                    7 => Ok(self.palette_size_7_y_color()[ctx].as_mut_slice()),
-                    8 => Ok(self.palette_size_8_y_color()[ctx].as_mut_slice()),
-                    _ => Err(TileCdfError::selector_out_of_range(
-                        TileCdfArray::PaletteYColorIndex,
-                        CdfSelectorAxis::PaletteSize,
-                        palette_size,
-                        9,
-                    )),
+        block_row_match! {
+            self, selector;
+            flat: {
+                UseDpcmY => use_dpcm_y, DpcmModeY => dpcm_mode_y, UseDpcmUv => use_dpcm_uv,
+                DpcmModeUv => dpcm_mode_uv, YModeSet => y_mode_set, CflIndex => cfl_index,
+                CflSign => cfl_sign, CflMhccp => cfl_mhccp, DipMode => dip_mode, WarpMv => warp_mv,
+                WarpWithMvd => warp_with_mvd, WarpDeltaParamSign => warp_delta_param_sign,
+                WedgeInterIntra => wedge_inter_intra, WedgeQuad => wedge_quad,
+                WedgeDist1 => wedge_dist1, WedgeDist2 => wedge_dist2, TipPredMode => tip_pred_mode,
+                JmvdScaleMode => jmvd_scale_mode, JmvdAdaptiveScaleMode => jmvd_adaptive_scale_mode,
+                CompoundType => compound_type, UseBawp => use_bawp, UseBawpChroma => use_bawp_chroma,
+                ExplicitBawpScale => explicit_bawp_scale, UseWienerNs => use_wiener_ns,
+                UsePcWiener => use_pc_wiener, WienerNsUvSym => wiener_ns_uv_sym,
+                WienerNsBase => wiener_ns_base, MostProbableStxSet => most_probable_stx_set,
+                MostProbableStxSetAdst => most_probable_stx_set_adst, CctxType => cctx_type,
+                PaletteYMode => palette_y_mode, PaletteYSize => palette_y_size,
+            };
+            ctx: {
+                YModeIndex => y_mode_index, YModeOffset => y_mode_offset,
+                UvModeCflNotAllowed => uv_mode_cfl_not_allowed, IsCfl => is_cfl,
+                CflAlpha => cfl_alpha, UseDip => use_dip, IsInter => is_inter,
+                SkipMode => skip_mode, Skip => skip, SingleMode => single_mode, IsWarp => is_warp,
+                WarpIdx => warp_idx, TipMode => tip_mode, CompMode => comp_mode, IsJoint => is_joint,
+                CompoundModeNonJoint => compound_mode_non_joint,
+                CompoundModeSameRefs => compound_mode_same_refs, CompGroupIdx => comp_group_idx,
+                InterpFilter => interp_filter, UseOptflow => use_optflow, UseRefinemv => use_refinemv,
+                UseExtendWarp => use_extend_warp, UseLocalWarp => use_local_warp,
+                UseMostProbablePrecision => use_most_probable_precision, ExplicitBawp => explicit_bawp,
+                InterTxTypeSet2 => inter_tx_type_set2, InterTxTypeIndexSet1 => inter_tx_type_index_set1,
+                InterTxTypeIndexSet2 => inter_tx_type_index_set2,
+                InterTxTypeOffsetSet1 => inter_tx_type_offset_set1,
+                InterTxTypeOffsetSet2 => inter_tx_type_offset_set2, IdentityRowY => identity_row_y,
+            };
+            indexed: {
+                CflMhDir { size_group: SizeGroup } => cfl_mh_dir,
+                WarpPrecision { block_size: BlockSize } => warp_precision,
+                WarpDeltaParamLow { index_type: IndexType } => warp_delta_param_low,
+                WarpDeltaParamHigh { index_type: IndexType } => warp_delta_param_high,
+                WarpInterIntra { bsize_group: BsizeGroup } => warp_inter_intra,
+                InterIntra { bsize_group: BsizeGroup } => inter_intra,
+                InterIntraMode { bsize_group: BsizeGroup } => inter_intra_mode,
+                WedgeAngle { quad: Quad } => wedge_angle,
+                DrlMode { idx: Idx, ctx: Ctx } => drl_mode,
+                SkipDrlMode { idx: Idx } => skip_drl_mode,
+                TipDrlMode { idx: Idx } => tip_drl_mode,
+                SingleRef { ctx: Ctx, ref_idx: Ref } => single_ref,
+                CwpIdx { idx: Idx } => cwp_idx,
+                CompRef0 { ctx: Ctx, ref_idx: Ref } => comp_ref0,
+                CompRef1 { ctx: Ctx, bit_type: BitType, ref_idx: Ref } => comp_ref1,
+                UseAmvd { index: Index, ctx: Ctx } => use_amvd,
+                PbMvPrecision { ctx: Ctx, frame_ctx: FrameCtx } => pb_mv_precision,
+                FlexRestorationType { tool: Tool, plane: Plane } => flex_restoration_type,
+                WienerNsLength { plane_ctx: PlaneCtx } => wiener_ns_length,
+                IsLongSideDct { is_inter: IsInter } => is_long_side_dct,
+                IntraTxTypeLong { tx_size_sqr: TxSizeSqr } => intra_tx_type_long,
+                InterTxTypeLong { ctx: Ctx, tx_size_sqr: TxSizeSqr } => inter_tx_type_long,
+                InterTxTypeSet1 { ctx: Ctx, tx_size_sqr: TxSizeSqr } => inter_tx_type_set1,
+                InterTxTypeSet3 { ctx: Ctx, tx_size_sqr: TxSizeSqr } => inter_tx_type_set3,
+                InterTxTypeSet4 { ctx: Ctx, tx_size_sqr: TxSizeSqr } => inter_tx_type_set4,
+                IntraTxTypeSet1 { tx_size_sqr: TxSizeSqr } => intra_tx_type_set1,
+                IntraTxTypeSet2 { tx_size_sqr: TxSizeSqr } => intra_tx_type_set2,
+                SecTxType { is_inter: IsInter, tx_size_sqr: TxSizeSqr } => sec_tx_type,
+            };
+            extra: {
+                TileCdfSelector::TxbSkip { plane_type, tx_size, ctx } => block_row_slice!(self.coeff.txb_skip(), TileCdfArray::TxbSkip, (plane_type, PlaneType), (tx_size, TxSize), (ctx, Ctx)),
+                TileCdfSelector::VTxbSkip { ctx } => block_row_slice!(self.coeff.v_txb_skip(), TileCdfArray::VTxbSkip, (ctx, Ctx)),
+                TileCdfSelector::EobExtra => Ok(self.coeff.eob_extra().as_mut_slice()),
+                TileCdfSelector::EobPt { size, eob_ctx } => {
+                    let c = checked_context(TileCdfArray::EobPt, CdfSelectorAxis::EobCtx, eob_ctx, EOB_PLANE_CTXS)?;
+                    Ok(match size {
+                        EobPtSize::Pt16 => self.coeff.eob_pt_16()[c].as_mut_slice(),
+                        EobPtSize::Pt32 => self.coeff.eob_pt_32()[c].as_mut_slice(),
+                        EobPtSize::Pt64 => self.coeff.eob_pt_64()[c].as_mut_slice(),
+                        EobPtSize::Pt128 => self.coeff.eob_pt_128()[c].as_mut_slice(),
+                        EobPtSize::Pt256 => self.coeff.eob_pt_256()[c].as_mut_slice(),
+                        EobPtSize::Pt512 => self.coeff.eob_pt_512()[c].as_mut_slice(),
+                        EobPtSize::Pt1024 => self.coeff.eob_pt_1024()[c].as_mut_slice(),
+                    })
                 }
+                TileCdfSelector::DcSign { plane_type, group, ctx } => block_row_slice!(self.coeff.dc_sign(), TileCdfArray::DcSign, (plane_type, PlaneType), (group, Group), (ctx, Ctx)),
+                TileCdfSelector::ReadMv(selector) => self.read_mv.row_mut(selector),
+                TileCdfSelector::PaletteYColorIndex { palette_size, ctx } => {
+                    let ctx = checked_context(TileCdfArray::PaletteYColorIndex, CdfSelectorAxis::Ctx, ctx, PALETTE_COLOR_CONTEXTS)?;
+                    match palette_size {
+                        2 => Ok(self.palette_size_2_y_color()[ctx].as_mut_slice()),
+                        3 => Ok(self.palette_size_3_y_color()[ctx].as_mut_slice()),
+                        4 => Ok(self.palette_size_4_y_color()[ctx].as_mut_slice()),
+                        5 => Ok(self.palette_size_5_y_color()[ctx].as_mut_slice()),
+                        6 => Ok(self.palette_size_6_y_color()[ctx].as_mut_slice()),
+                        7 => Ok(self.palette_size_7_y_color()[ctx].as_mut_slice()),
+                        8 => Ok(self.palette_size_8_y_color()[ctx].as_mut_slice()),
+                        _ => Err(TileCdfError::selector_out_of_range(TileCdfArray::PaletteYColorIndex, CdfSelectorAxis::PaletteSize, palette_size, 9)),
+                    }
+                }
+                #[cfg(test)]
+                TileCdfSelector::Coeff(selector) => self.coeff.row_mut(selector),
+                _ => Err(TileCdfError::UnexpectedSelector),
             }
-            #[cfg(test)]
-            TileCdfSelector::Coeff(selector) => self.coeff.row_mut(selector),
-            _ => Err(TileCdfError::UnexpectedSelector),
         }
     }
-
-    pub(crate) fn avg_from_tile(&mut self, tile_num: u32, tile: &Self, num_log2: u8) {
-        avg_cdf_store(
-            &mut self.store,
-            &tile.store,
-            &Self::BOUNDS,
-            tile_num,
-            num_log2,
-        );
-        self.read_mv
-            .average_from_tile(&tile.read_mv, tile_num, num_log2);
-        self.coeff.avg_from_tile(tile_num, &tile.coeff, num_log2);
-    }
-
-    pub(crate) fn blend_from_saved(&mut self, saved: &Self) {
-        blend_cdf_store(&mut self.store, &saved.store, &Self::BOUNDS);
-        self.read_mv.blend_from_saved(&saved.read_mv);
-        self.coeff.blend_from_saved(&saved.coeff);
-    }
-
-    #[cfg(any(debug_assertions, fuzzing, test))]
-    pub(crate) fn rows_valid(&self) -> bool {
-        cdf_store_valid(&self.store, &Self::BOUNDS)
-            && self.read_mv.rows_valid()
-            && self.coeff.rows_valid()
-    }
-
-    pub(crate) fn scale_counts_for_frame_end_update(&mut self) {
-        scale_cdf_store(&mut self.store, &Self::BOUNDS);
-        self.read_mv.scale_counts();
-        self.coeff.scale_counts_for_frame_end_update();
+    crate_getters! {
+        pub(crate) fn avg_from_tile(&mut self, tile_num: u32, tile: &Self, num_log2: u8) { avg_cdf_store(&mut self.store, &tile.store, &Self::BOUNDS, tile_num, num_log2); self.read_mv.average_from_tile(&tile.read_mv, tile_num, num_log2); self.coeff.avg_from_tile(tile_num, &tile.coeff, num_log2); }
+        pub(crate) fn blend_from_saved(&mut self, saved: &Self) { blend_cdf_store(&mut self.store, &saved.store, &Self::BOUNDS); self.read_mv.blend_from_saved(&saved.read_mv); self.coeff.blend_from_saved(&saved.coeff); }
+        #[cfg(any(debug_assertions, fuzzing, test))]
+        pub(crate) fn rows_valid(&self) -> bool => cdf_store_valid(&self.store, &Self::BOUNDS) && self.read_mv.rows_valid() && self.coeff.rows_valid();
+        pub(crate) fn scale_counts_for_frame_end_update(&mut self) { scale_cdf_store(&mut self.store, &Self::BOUNDS); self.read_mv.scale_counts(); self.coeff.scale_counts_for_frame_end_update(); }
     }
 }

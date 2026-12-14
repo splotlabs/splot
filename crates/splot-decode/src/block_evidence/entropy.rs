@@ -16,16 +16,12 @@ pub const ENTROPY_SPEC_VERSION: &str = "1.0.0";
 /// The version of the symbol observation schema and its syntax keys.
 pub const ENTROPY_SCHEMA_VERSION: u16 = 1;
 
-/// An entropy observation scope within the selected coded frame.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum BlockEntropyScope {
-    /// Arithmetic reads during one coding block's parse. Excludes its parent partition.
-    Block(BlockEvidenceId),
-    /// Arithmetic reads during one transform's coefficient parse, from `all_zero` through the last coefficient read. Excludes transform partition syntax. Shared cross-chroma reads in this interval have no single transform owner.
-    Transform(BlockTransformId),
+pub_enums! {
+    /// An entropy observation scope within the selected coded frame.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum BlockEntropyScope { Block(BlockEvidenceId), Transform(BlockTransformId) }
 }
-
 impl BlockEntropyScope {
     fn block(self) -> BlockEvidenceId {
         match self {
@@ -34,24 +30,18 @@ impl BlockEntropyScope {
         }
     }
 }
-
-/// Entropy observations for one scope. The report identifies the coded frame.
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct BlockEntropyEvidence {
-    /// The selected block or transform.
-    pub scope: BlockEntropyScope,
-    /// The exact byte count of the enclosing tile payload.
-    pub tile_payload_bytes: u64,
-    /// Captured reads in decode order, from the requested start ordinal. Pair the ordinal with the scope and frame.
-    pub symbols: Vec<EntropySymbol>,
-    /// The exclusive end ordinal of the observed parse. It does not depend on the start ordinal or the recording limit. A decode error can stop the parse before it reaches the end of the scope.
-    pub end_ordinal: u64,
-    stopped: Option<EntropyCaptureStop>,
+pub_structs! {
+    /// Entropy observations for one scope within the report's coded frame.
+    #[derive(Debug)]
+    #[non_exhaustive]
+    pub struct BlockEntropyEvidence {
+        pub scope: BlockEntropyScope, pub tile_payload_bytes: u64,
+        pub symbols: Vec<EntropySymbol>, pub end_ordinal: u64,
+        stopped: Option<EntropyCaptureStop>,
+    }
 }
-
 impl BlockEntropyEvidence {
-    /// Returns the transform that owns the read at the zero-based index in `symbols`. Shared or block-only reads have no transform owner.
+    /// Returns the transform that owns the read at `symbol_index`, if any.
     #[must_use]
     pub fn transform_for(&self, symbol_index: usize) -> Option<BlockTransformId> {
         let [plane, x, y, size] = self.symbols.get(symbol_index)?.scope_tag()?;
@@ -67,15 +57,14 @@ impl BlockEntropyEvidence {
         Some(BlockTransformId::new(self.scope.block(), plane, coded))
     }
     pub(super) fn status(&self) -> Option<BlockEvidenceStatus> {
-        match self.stopped? {
-            EntropyCaptureStop::Limit => Some(BlockEvidenceStatus::Truncated),
-            EntropyCaptureStop::Cancelled => Some(BlockEvidenceStatus::Cancelled),
-            EntropyCaptureStop::AllocationFailed => Some(BlockEvidenceStatus::AllocationFailed),
-            _ => Some(BlockEvidenceStatus::Unavailable),
-        }
+        Some(match self.stopped? {
+            EntropyCaptureStop::Limit => BlockEvidenceStatus::Truncated,
+            EntropyCaptureStop::Cancelled => BlockEvidenceStatus::Cancelled,
+            EntropyCaptureStop::AllocationFailed => BlockEvidenceStatus::AllocationFailed,
+            _ => BlockEvidenceStatus::Unavailable,
+        })
     }
 }
-
 impl BlockEvidenceTile<'_> {
     pub(crate) fn start_entropy(
         self,

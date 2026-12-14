@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::DecodeReferenceStateError;
 use crate::pipeline::frame_store::FrameStore;
 use crate::pipeline::{PipelineDecodedFrame, PipelineFrame};
 use crate::test_support::decoded_frame;

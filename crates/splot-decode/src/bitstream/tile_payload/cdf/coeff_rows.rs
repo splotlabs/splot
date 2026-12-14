@@ -2,10 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Coefficient base/base-EOB/base-range and IDTX CDF rows.
-//!
-//! Feature tracking: `DECODE-COEFF-BASE-CDF-ROWS` and
-//! `DECODE-COEFF-BASE-PH-CDF-ROW`, plus
-//! `DECODE-COEFF-IDTX-CDF-ROWS`.
 
 use splot_core::tables::cdf::{
     DEFAULT_COEFF_BASE_BOB_CDF, DEFAULT_COEFF_BASE_CDF, DEFAULT_COEFF_BASE_EOB_CDF,
@@ -28,112 +24,41 @@ use super::{
     blend_cdf_store, scale_cdf_store,
 };
 
-pub(super) const EOB_PLANE_CTXS: usize = 3;
-pub(super) const PLANE_TYPES: usize = 2;
-pub(super) const TX_SIZE_CONTEXTS: usize = 5;
-const TXB_SKIP_CONTEXTS: usize = 10;
-const V_TXB_SKIP_CONTEXTS: usize = 12;
-pub(super) const DC_SIGN_GROUPS: usize = 2;
-const DC_SIGN_CONTEXTS: usize = 3;
-const FSC_TX_SIZE_CONTEXTS: usize = 3;
-const COEFF_BASE_CONTEXTS: usize = 20;
-const COEFF_BASE_PH_CONTEXTS: usize = 5;
-const COEFF_BASE_TCQ_CONTEXTS: usize = 2;
-const COEFF_BASE_UV_CONTEXTS: usize = 12;
-const COEFF_BASE_EOB_CONTEXTS: usize = 4;
-const COEFF_BASE_BOB_CONTEXTS: usize = 3;
-const COEFF_BASE_LF_CONTEXTS: usize = 33;
-const COEFF_BASE_LF_UV_CONTEXTS: usize = 12;
-const IDTX_SIG_COEF_CONTEXTS: usize = 7;
-const COEFF_BR_CONTEXTS: usize = 7;
-const COEFF_BR_LF_CONTEXTS: usize = 14;
-const COEFF_BR_UV_CONTEXTS: usize = 4;
-const IDTX_LEVEL_CONTEXTS: usize = 7;
-const IDTX_SIGN_CONTEXTS: usize = 9;
-const COEFF_BASE_ROW_LEN: usize = 5;
-const COEFF_BASE_EOB_ROW_LEN: usize = 4;
-const COEFF_BASE_BOB_ROW_LEN: usize = 4;
-const COEFF_BASE_LF_ROW_LEN: usize = 7;
-const COEFF_BASE_LF_EOB_ROW_LEN: usize = 6;
-pub(crate) const COEFF_BR_ROW_LEN: usize = 5;
-const IDTX_SIGN_ROW_LEN: usize = 3;
+macro_rules! coeff_consts { ($($vis:vis $n:ident = $v:expr;)*) => { $($vis const $n: usize = $v;)* }; }
+coeff_consts! {
+    pub(super) EOB_PLANE_CTXS = 3; pub(super) PLANE_TYPES = 2; pub(super) TX_SIZE_CONTEXTS = 5;
+    TXB_SKIP_CONTEXTS = 10; V_TXB_SKIP_CONTEXTS = 12; pub(super) DC_SIGN_GROUPS = 2;
+    DC_SIGN_CONTEXTS = 3; FSC_TX_SIZE_CONTEXTS = 3; COEFF_BASE_CONTEXTS = 20;
+    COEFF_BASE_PH_CONTEXTS = 5; COEFF_BASE_TCQ_CONTEXTS = 2; COEFF_BASE_UV_CONTEXTS = 12;
+    COEFF_BASE_EOB_CONTEXTS = 4; COEFF_BASE_BOB_CONTEXTS = 3; COEFF_BASE_LF_CONTEXTS = 33;
+    COEFF_BASE_LF_UV_CONTEXTS = 12; IDTX_SIG_COEF_CONTEXTS = 7; COEFF_BR_CONTEXTS = 7;
+    COEFF_BR_LF_CONTEXTS = 14; COEFF_BR_UV_CONTEXTS = 4; IDTX_LEVEL_CONTEXTS = 7;
+    IDTX_SIGN_CONTEXTS = 9; COEFF_BASE_ROW_LEN = 5; COEFF_BASE_EOB_ROW_LEN = 4;
+    COEFF_BASE_BOB_ROW_LEN = 4; COEFF_BASE_LF_ROW_LEN = 7; COEFF_BASE_LF_EOB_ROW_LEN = 6;
+    pub(crate) COEFF_BR_ROW_LEN = 5; IDTX_SIGN_ROW_LEN = 3;
+}
 
-/// Decode reads the base and base-range rows through the typed
-/// `CoeffLevelRows::base_row` and `CoeffLevelRows::br_row`; their selector
-/// variants only address rows in tests.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CoeffCdfSelector {
-    #[cfg(test)]
-    Base {
-        tx_size: usize,
-        ctx: usize,
-        tcq_ctx: usize,
-    },
-    #[cfg(test)]
-    BasePh {
-        ctx: usize,
-    },
-    #[cfg(test)]
-    BaseUv {
-        ctx: usize,
-    },
-    #[cfg(test)]
-    BaseLf {
-        tx_size: usize,
-        ctx: usize,
-        tcq_ctx: usize,
-    },
-    #[cfg(test)]
-    BaseLfUv {
-        ctx: usize,
-    },
-    BaseEob {
-        tx_size: usize,
-        ctx: usize,
-    },
-    BaseEobUv {
-        ctx: usize,
-    },
-    BaseBob {
-        tx_size_ctx: usize,
-        ctx: usize,
-    },
-    BaseIdtx {
-        tx_size_ctx: usize,
-        ctx: usize,
-    },
-    BaseLfEob {
-        tx_size: usize,
-        ctx: usize,
-    },
-    BaseLfEobUv {
-        ctx: usize,
-    },
-    #[cfg(test)]
-    Br {
-        ctx: usize,
-    },
-    #[cfg(test)]
-    BrUv {
-        ctx: usize,
-    },
-    #[cfg(test)]
-    BrLf {
-        ctx: usize,
-    },
-    BrIdtx {
-        tx_size_ctx: usize,
-        ctx: usize,
-    },
-    IdtxSign {
-        tx_size_ctx: usize,
-        ctx: usize,
-    },
+pub_enums! {
+    /// Coefficient CDF selector (hot decode uses typed `CoeffLevelRows` accessors).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum CoeffCdfSelector {
+        #[cfg(test)] Base { tx_size: usize, ctx: usize, tcq_ctx: usize },
+        #[cfg(test)] BasePh { ctx: usize },
+        #[cfg(test)] BaseUv { ctx: usize },
+        #[cfg(test)] BaseLf { tx_size: usize, ctx: usize, tcq_ctx: usize },
+        #[cfg(test)] BaseLfUv { ctx: usize },
+        BaseEob { tx_size: usize, ctx: usize }, BaseEobUv { ctx: usize },
+        BaseBob { tx_size_ctx: usize, ctx: usize }, BaseIdtx { tx_size_ctx: usize, ctx: usize },
+        BaseLfEob { tx_size: usize, ctx: usize }, BaseLfEobUv { ctx: usize },
+        #[cfg(test)] Br { ctx: usize },
+        #[cfg(test)] BrUv { ctx: usize },
+        #[cfg(test)] BrLf { ctx: usize },
+        BrIdtx { tx_size_ctx: usize, ctx: usize }, IdtxSign { tx_size_ctx: usize, ctx: usize },
+    }
 }
 
 cdf_rows! {
-    /// The rows start from the `Default_*_Cdf` rows of coefficient CDF q
-    /// context `q`.
+    /// Coefficient CDF rows initialized from `Default_*_Cdf` for q context `q`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct CoeffCdfRows[CoeffCdfElement](q: CoeffCdfQContext) {
         txb_skip[PLANE_TYPES][TX_SIZE_CONTEXTS][TXB_SKIP_CONTEXTS]: CDF_ROW_LEN = DEFAULT_TXB_SKIP_CDF[q.index()],
@@ -173,8 +98,7 @@ pub enum CoeffBaseRow<'a> {
     Lf(&'a mut [u16; COEFF_BASE_LF_ROW_LEN]),
 }
 
-/// The coefficient rows and one checked transform-size context, borrowed
-/// once per block so the per-coefficient reads index them directly.
+/// Coefficient rows paired with one checked transform-size context.
 pub struct CoeffLevelRows<'a> {
     pub(crate) cdf: &'a mut CoeffCdfRows,
     pub(crate) tx_size: usize,
@@ -184,72 +108,36 @@ type BaseRows = [[[u16; COEFF_BASE_ROW_LEN]; COEFF_BASE_TCQ_CONTEXTS]; COEFF_BAS
 type BaseLfRows = [[[u16; COEFF_BASE_LF_ROW_LEN]; COEFF_BASE_TCQ_CONTEXTS]; COEFF_BASE_LF_CONTEXTS];
 
 impl CoeffLevelRows<'_> {
-    #[inline]
-    pub(crate) fn reborrow(&mut self) -> CoeffLevelRows<'_> {
-        CoeffLevelRows {
-            cdf: self.cdf,
-            tx_size: self.tx_size,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn base(&mut self) -> &mut BaseRows {
-        row_at(self.cdf.coeff_base(), self.tx_size)
-    }
-
-    #[inline]
-    pub(crate) fn base_lf(&mut self) -> &mut BaseLfRows {
-        row_at(self.cdf.coeff_base_lf(), self.tx_size)
-    }
-
-    #[inline]
-    pub(crate) fn base_eob(
-        &mut self,
-    ) -> &mut [[u16; COEFF_BASE_EOB_ROW_LEN]; COEFF_BASE_EOB_CONTEXTS] {
-        row_at(self.cdf.coeff_base_eob(), self.tx_size)
-    }
-
-    #[inline]
-    pub(crate) fn base_lf_eob(
-        &mut self,
-    ) -> &mut [[u16; COEFF_BASE_LF_EOB_ROW_LEN]; COEFF_BASE_EOB_CONTEXTS] {
-        row_at(self.cdf.coeff_base_lf_eob(), self.tx_size)
+    crate_getters! {
+        pub(crate) fn reborrow(&mut self) -> CoeffLevelRows<'_> => CoeffLevelRows { cdf: self.cdf, tx_size: self.tx_size };
+        pub(crate) fn base(&mut self) -> &mut BaseRows => row_at(self.cdf.coeff_base(), self.tx_size);
+        pub(crate) fn base_lf(&mut self) -> &mut BaseLfRows => row_at(self.cdf.coeff_base_lf(), self.tx_size);
+        pub(crate) fn base_eob(&mut self) -> &mut [[u16; COEFF_BASE_EOB_ROW_LEN]; COEFF_BASE_EOB_CONTEXTS] => row_at(self.cdf.coeff_base_eob(), self.tx_size);
+        pub(crate) fn base_lf_eob(&mut self) -> &mut [[u16; COEFF_BASE_LF_EOB_ROW_LEN]; COEFF_BASE_EOB_CONTEXTS] => row_at(self.cdf.coeff_base_lf_eob(), self.tx_size);
     }
 }
 
 impl<'a> CoeffLevelRows<'a> {
-    /// Typed row of a derived base selection, so hot reads skip the
-    /// selector dispatch and the row-length dispatch.
     #[inline]
     pub(crate) fn base_row(
         self,
-        selection: CoeffBaseSelection,
+        sel: CoeffBaseSelection,
         tcq_ctx: usize,
     ) -> Result<CoeffBaseRow<'a>, TileCdfError> {
-        use TileCdfArray::{CoeffBase, CoeffBaseLf, CoeffBaseLfUv, CoeffBasePh, CoeffBaseUv};
-        let (cdf, tx_size, tcq_ctx) = (self.cdf, self.tx_size, tcq_ctx & 1);
-        Ok(match selection {
-            CoeffBaseSelection::Hf { ctx } => {
-                let rows = row_at(cdf.coeff_base(), tx_size);
-                CoeffBaseRow::Base(&mut row2(rows, CoeffBase, ctx)?[tcq_ctx])
+        use {CoeffBaseRow as R, CoeffBaseSelection as S, TileCdfArray as A};
+        let (cdf, ts, tcq) = (self.cdf, self.tx_size, tcq_ctx & 1);
+        Ok(match sel {
+            S::Hf { ctx } => {
+                R::Base(&mut row2(row_at(cdf.coeff_base(), ts), A::CoeffBase, ctx)?[tcq])
             }
-            CoeffBaseSelection::Ph { ctx } => {
-                CoeffBaseRow::Base(row2(cdf.coeff_base_ph(), CoeffBasePh, ctx)?)
+            S::Ph { ctx } => R::Base(row2(cdf.coeff_base_ph(), A::CoeffBasePh, ctx)?),
+            S::Uv { ctx } => R::Base(row2(cdf.coeff_base_uv(), A::CoeffBaseUv, ctx)?),
+            S::Lf { ctx } => {
+                R::Lf(&mut row2(row_at(cdf.coeff_base_lf(), ts), A::CoeffBaseLf, ctx)?[tcq])
             }
-            CoeffBaseSelection::Uv { ctx } => {
-                CoeffBaseRow::Base(row2(cdf.coeff_base_uv(), CoeffBaseUv, ctx)?)
-            }
-            CoeffBaseSelection::Lf { ctx } => {
-                let rows = row_at(cdf.coeff_base_lf(), tx_size);
-                CoeffBaseRow::Lf(&mut row2(rows, CoeffBaseLf, ctx)?[tcq_ctx])
-            }
-            CoeffBaseSelection::LfUv { ctx } => {
-                CoeffBaseRow::Lf(row2(cdf.coeff_base_lf_uv(), CoeffBaseLfUv, ctx)?)
-            }
+            S::LfUv { ctx } => R::Lf(row2(cdf.coeff_base_lf_uv(), A::CoeffBaseLfUv, ctx)?),
         })
     }
-
-    /// Typed base-range row for `plane` and `is_lf`.
     #[inline]
     pub(crate) fn br_row(
         self,
@@ -257,247 +145,131 @@ impl<'a> CoeffLevelRows<'a> {
         is_lf: bool,
         ctx: usize,
     ) -> Result<&'a mut [u16; COEFF_BR_ROW_LEN], TileCdfError> {
-        let cdf = self.cdf;
         if plane > 0 {
-            row2(cdf.coeff_br_uv(), TileCdfArray::CoeffBrUv, ctx)
+            row2(self.cdf.coeff_br_uv(), TileCdfArray::CoeffBrUv, ctx)
         } else if is_lf {
-            row2(cdf.coeff_br_lf(), TileCdfArray::CoeffBrLf, ctx)
+            row2(self.cdf.coeff_br_lf(), TileCdfArray::CoeffBrLf, ctx)
         } else {
-            row2(cdf.coeff_br(), TileCdfArray::CoeffBr, ctx)
+            row2(self.cdf.coeff_br(), TileCdfArray::CoeffBr, ctx)
         }
     }
 }
 
 impl CoeffCdfRows {
-    /// [`CoeffLevelRows::base_row`] of transform-size context `tx_size`.
-    #[inline]
-    pub fn base_row(
-        &mut self,
-        selection: CoeffBaseSelection,
-        tx_size: usize,
-        tcq_ctx: usize,
-    ) -> Result<CoeffBaseRow<'_>, TileCdfError> {
-        self.level_rows(tx_size)?.base_row(selection, tcq_ctx)
+    crate_getters! {
+        pub fn base_row(&mut self, sel: CoeffBaseSelection, tx_size: usize, tcq_ctx: usize) -> Result<CoeffBaseRow<'_>, TileCdfError> => self.level_rows(tx_size)?.base_row(sel, tcq_ctx);
+        pub fn br_row(&mut self, plane: usize, is_lf: bool, ctx: usize) -> Result<&mut [u16; COEFF_BR_ROW_LEN], TileCdfError> => self.level_rows(0)?.br_row(plane, is_lf, ctx);
+        pub(crate) fn level_rows(&mut self, tx_size: usize) -> Result<CoeffLevelRows<'_>, TileCdfError> => Ok(CoeffLevelRows { cdf: self, tx_size: checked_tx_size(TileCdfArray::CoeffBase, tx_size)? });
+        pub(crate) fn avg_from_tile(&mut self, tile_num: u32, tile: &Self, num_log2: u8) => avg_cdf_store(&mut self.store, &tile.store, &Self::BOUNDS, tile_num, num_log2);
+        pub(crate) fn blend_from_saved(&mut self, saved: &Self) => blend_cdf_store(&mut self.store, &saved.store, &Self::BOUNDS);
+        #[cfg(any(debug_assertions, fuzzing, test))]
+        pub(crate) fn rows_valid(&self) -> bool => cdf_store_valid(&self.store, &Self::BOUNDS);
+        pub(crate) fn scale_counts_for_frame_end_update(&mut self) => scale_cdf_store(&mut self.store, &Self::BOUNDS);
     }
-
-    /// [`CoeffLevelRows::br_row`]; base-range rows do not depend on the
-    /// transform size.
-    #[inline]
-    pub fn br_row(
-        &mut self,
-        plane: usize,
-        is_lf: bool,
-        ctx: usize,
-    ) -> Result<&mut [u16; COEFF_BR_ROW_LEN], TileCdfError> {
-        self.level_rows(0)?.br_row(plane, is_lf, ctx)
-    }
-
-    /// The level rows of transform-size context `tx_size`.
-    #[inline]
-    pub(crate) fn level_rows(
-        &mut self,
-        tx_size: usize,
-    ) -> Result<CoeffLevelRows<'_>, TileCdfError> {
-        let tx_size = checked_tx_size(TileCdfArray::CoeffBase, tx_size)?;
-        Ok(CoeffLevelRows { cdf: self, tx_size })
-    }
-
     #[inline]
     pub fn row_mut(&mut self, selector: CoeffCdfSelector) -> Result<&mut [u16], TileCdfError> {
-        match selector {
+        use {CoeffCdfSelector as S, TileCdfArray as A};
+        Ok(match selector {
             #[cfg(test)]
-            CoeffCdfSelector::Base {
+            S::Base {
                 tx_size,
                 ctx,
                 tcq_ctx,
-            } => Ok(row4(
-                self.coeff_base(),
-                TileCdfArray::CoeffBase,
-                [tx_size, ctx, tcq_ctx],
-            )?
-            .as_mut_slice()),
+            } => row4(self.coeff_base(), A::CoeffBase, [tx_size, ctx, tcq_ctx])?.as_mut_slice(),
             #[cfg(test)]
-            CoeffCdfSelector::BasePh { ctx } => {
-                Ok(row2(self.coeff_base_ph(), TileCdfArray::CoeffBasePh, ctx)?.as_mut_slice())
-            }
+            S::BasePh { ctx } => row2(self.coeff_base_ph(), A::CoeffBasePh, ctx)?.as_mut_slice(),
             #[cfg(test)]
-            CoeffCdfSelector::BaseUv { ctx } => {
-                Ok(row2(self.coeff_base_uv(), TileCdfArray::CoeffBaseUv, ctx)?.as_mut_slice())
-            }
+            S::BaseUv { ctx } => row2(self.coeff_base_uv(), A::CoeffBaseUv, ctx)?.as_mut_slice(),
             #[cfg(test)]
-            CoeffCdfSelector::BaseLf {
+            S::BaseLf {
                 tx_size,
                 ctx,
                 tcq_ctx,
-            } => Ok(row4(
+            } => row4(
                 self.coeff_base_lf(),
-                TileCdfArray::CoeffBaseLf,
+                A::CoeffBaseLf,
                 [tx_size, ctx, tcq_ctx],
             )?
-            .as_mut_slice()),
+            .as_mut_slice(),
             #[cfg(test)]
-            CoeffCdfSelector::BaseLfUv { ctx } => {
-                Ok(row2(self.coeff_base_lf_uv(), TileCdfArray::CoeffBaseLfUv, ctx)?.as_mut_slice())
+            S::BaseLfUv { ctx } => {
+                row2(self.coeff_base_lf_uv(), A::CoeffBaseLfUv, ctx)?.as_mut_slice()
             }
-            CoeffCdfSelector::BaseEob { tx_size, ctx } => {
-                let tx_size = checked_tx_size(TileCdfArray::CoeffBaseEob, tx_size)?;
-                let ctx = checked_context(
-                    TileCdfArray::CoeffBaseEob,
-                    CdfSelectorAxis::Ctx,
-                    ctx,
-                    COEFF_BASE_EOB_CONTEXTS,
-                )?;
-                Ok(self.coeff_base_eob()[tx_size][ctx].as_mut_slice())
+            S::BaseEob { tx_size, ctx } => {
+                row_tx_ctx(self.coeff_base_eob(), A::CoeffBaseEob, tx_size, ctx)?
             }
-            CoeffCdfSelector::BaseEobUv { ctx } => {
-                let ctx = checked_context(
-                    TileCdfArray::CoeffBaseEobUv,
-                    CdfSelectorAxis::Ctx,
-                    ctx,
-                    COEFF_BASE_EOB_CONTEXTS,
-                )?;
-                Ok(self.coeff_base_eob_uv()[ctx].as_mut_slice())
+            S::BaseEobUv { ctx } => {
+                row2(self.coeff_base_eob_uv(), A::CoeffBaseEobUv, ctx)?.as_mut_slice()
             }
-            CoeffCdfSelector::BaseBob { tx_size_ctx, ctx } => {
-                let tx_size_ctx = checked_fsc_tx_size(TileCdfArray::CoeffBaseBob, tx_size_ctx)?;
-                let ctx = checked_context(
-                    TileCdfArray::CoeffBaseBob,
-                    CdfSelectorAxis::Ctx,
-                    ctx,
-                    COEFF_BASE_BOB_CONTEXTS,
-                )?;
-                Ok(self.coeff_base_bob()[tx_size_ctx][ctx].as_mut_slice())
+            S::BaseBob { tx_size_ctx, ctx } => {
+                row_fsc_ctx(self.coeff_base_bob(), A::CoeffBaseBob, tx_size_ctx, ctx)?
             }
-            CoeffCdfSelector::BaseIdtx { tx_size_ctx, ctx } => {
-                let tx_size_ctx = checked_fsc_tx_size(TileCdfArray::CoeffBaseIdtx, tx_size_ctx)?;
-                let ctx = checked_context(
-                    TileCdfArray::CoeffBaseIdtx,
-                    CdfSelectorAxis::Ctx,
-                    ctx,
-                    IDTX_SIG_COEF_CONTEXTS,
-                )?;
-                Ok(self.coeff_base_idtx()[tx_size_ctx][ctx].as_mut_slice())
+            S::BaseIdtx { tx_size_ctx, ctx } => {
+                row_fsc_ctx(self.coeff_base_idtx(), A::CoeffBaseIdtx, tx_size_ctx, ctx)?
             }
-            CoeffCdfSelector::BaseLfEob { tx_size, ctx } => {
-                let tx_size = checked_tx_size(TileCdfArray::CoeffBaseLfEob, tx_size)?;
-                let ctx = checked_context(
-                    TileCdfArray::CoeffBaseLfEob,
-                    CdfSelectorAxis::Ctx,
-                    ctx,
-                    COEFF_BASE_EOB_CONTEXTS,
-                )?;
-                Ok(self.coeff_base_lf_eob()[tx_size][ctx].as_mut_slice())
+            S::BaseLfEob { tx_size, ctx } => {
+                row_tx_ctx(self.coeff_base_lf_eob(), A::CoeffBaseLfEob, tx_size, ctx)?
             }
-            CoeffCdfSelector::BaseLfEobUv { ctx } => {
-                let ctx = checked_context(
-                    TileCdfArray::CoeffBaseLfEobUv,
-                    CdfSelectorAxis::Ctx,
-                    ctx,
-                    COEFF_BASE_EOB_CONTEXTS,
-                )?;
-                Ok(self.coeff_base_lf_eob_uv()[ctx].as_mut_slice())
+            S::BaseLfEobUv { ctx } => {
+                row2(self.coeff_base_lf_eob_uv(), A::CoeffBaseLfEobUv, ctx)?.as_mut_slice()
             }
             #[cfg(test)]
-            CoeffCdfSelector::Br { ctx } => {
-                Ok(row2(self.coeff_br(), TileCdfArray::CoeffBr, ctx)?.as_mut_slice())
-            }
+            S::Br { ctx } => row2(self.coeff_br(), A::CoeffBr, ctx)?.as_mut_slice(),
             #[cfg(test)]
-            CoeffCdfSelector::BrUv { ctx } => {
-                Ok(row2(self.coeff_br_uv(), TileCdfArray::CoeffBrUv, ctx)?.as_mut_slice())
-            }
+            S::BrUv { ctx } => row2(self.coeff_br_uv(), A::CoeffBrUv, ctx)?.as_mut_slice(),
             #[cfg(test)]
-            CoeffCdfSelector::BrLf { ctx } => {
-                Ok(row2(self.coeff_br_lf(), TileCdfArray::CoeffBrLf, ctx)?.as_mut_slice())
+            S::BrLf { ctx } => row2(self.coeff_br_lf(), A::CoeffBrLf, ctx)?.as_mut_slice(),
+            S::BrIdtx { tx_size_ctx, ctx } => {
+                row_fsc_ctx(self.coeff_br_idtx(), A::CoeffBrIdtx, tx_size_ctx, ctx)?
             }
-            CoeffCdfSelector::BrIdtx { tx_size_ctx, ctx } => {
-                let tx_size_ctx = checked_fsc_tx_size(TileCdfArray::CoeffBrIdtx, tx_size_ctx)?;
-                let ctx = checked_context(
-                    TileCdfArray::CoeffBrIdtx,
-                    CdfSelectorAxis::Ctx,
-                    ctx,
-                    IDTX_LEVEL_CONTEXTS,
-                )?;
-                Ok(self.coeff_br_idtx()[tx_size_ctx][ctx].as_mut_slice())
+            S::IdtxSign { tx_size_ctx, ctx } => {
+                row_fsc_ctx(self.idtx_sign(), A::IdtxSign, tx_size_ctx, ctx)?
             }
-            CoeffCdfSelector::IdtxSign { tx_size_ctx, ctx } => {
-                let tx_size_ctx = checked_fsc_tx_size(TileCdfArray::IdtxSign, tx_size_ctx)?;
-                let ctx = checked_context(
-                    TileCdfArray::IdtxSign,
-                    CdfSelectorAxis::Ctx,
-                    ctx,
-                    IDTX_SIGN_CONTEXTS,
-                )?;
-                Ok(self.idtx_sign()[tx_size_ctx][ctx].as_mut_slice())
-            }
-        }
-    }
-
-    pub(crate) fn avg_from_tile(&mut self, tile_num: u32, tile: &Self, num_log2: u8) {
-        avg_cdf_store(
-            &mut self.store,
-            &tile.store,
-            &Self::BOUNDS,
-            tile_num,
-            num_log2,
-        );
-    }
-
-    pub(crate) fn blend_from_saved(&mut self, saved: &Self) {
-        blend_cdf_store(&mut self.store, &saved.store, &Self::BOUNDS);
-    }
-
-    #[cfg(any(debug_assertions, fuzzing, test))]
-    pub(crate) fn rows_valid(&self) -> bool {
-        cdf_store_valid(&self.store, &Self::BOUNDS)
-    }
-
-    pub(crate) fn scale_counts_for_frame_end_update(&mut self) {
-        scale_cdf_store(&mut self.store, &Self::BOUNDS);
+        })
     }
 }
 
-/// Bounds-checked `rows[ctx]`.
 #[inline]
 fn row2<T, const C: usize>(
     rows: &mut [T; C],
-    array: TileCdfArray,
+    arr: TileCdfArray,
     ctx: usize,
 ) -> Result<&mut T, TileCdfError> {
-    let ctx = checked_context(array, CdfSelectorAxis::Ctx, ctx, C)?;
-    Ok(&mut rows[ctx])
+    Ok(&mut rows[checked_context(arr, CdfSelectorAxis::Ctx, ctx, C)?])
 }
-
+#[inline]
+fn row_tx_ctx<const L: usize, const C: usize>(
+    rows: &mut [[[u16; L]; C]; TX_SIZE_CONTEXTS],
+    arr: TileCdfArray,
+    ts: usize,
+    ctx: usize,
+) -> Result<&mut [u16], TileCdfError> {
+    Ok(row2(&mut rows[checked_tx_size(arr, ts)?], arr, ctx)?.as_mut_slice())
+}
+#[inline]
+fn row_fsc_ctx<const L: usize, const C: usize>(
+    rows: &mut [[[u16; L]; C]; FSC_TX_SIZE_CONTEXTS],
+    arr: TileCdfArray,
+    ts: usize,
+    ctx: usize,
+) -> Result<&mut [u16], TileCdfError> {
+    let idx = checked_context(arr, CdfSelectorAxis::TxSizeCtx, ts, FSC_TX_SIZE_CONTEXTS)?;
+    Ok(row2(&mut rows[idx], arr, ctx)?.as_mut_slice())
+}
 #[cfg(test)]
 type TcqRows<const L: usize, const C: usize> =
     [[[[u16; L]; COEFF_BASE_TCQ_CONTEXTS]; C]; TX_SIZE_CONTEXTS];
-
-/// Bounds-checked `rows[tx_size][ctx][tcq_ctx]`.
 #[cfg(test)]
 fn row4<const L: usize, const C: usize>(
     rows: &mut TcqRows<L, C>,
-    array: TileCdfArray,
-    [tx_size, ctx, tcq_ctx]: [usize; 3],
+    arr: TileCdfArray,
+    [ts, ctx, tcq]: [usize; 3],
 ) -> Result<&mut [u16; L], TileCdfError> {
-    let tx_size = checked_tx_size(array, tx_size)?;
-    let ctx = checked_context(array, CdfSelectorAxis::Ctx, ctx, C)?;
-    let tcq_ctx = checked_context(
-        array,
-        CdfSelectorAxis::TcqCtx,
-        tcq_ctx,
-        COEFF_BASE_TCQ_CONTEXTS,
-    )?;
-    Ok(&mut rows[tx_size][ctx][tcq_ctx])
+    let ts = checked_tx_size(arr, ts)?;
+    let ctx = checked_context(arr, CdfSelectorAxis::Ctx, ctx, C)?;
+    let tcq = checked_context(arr, CdfSelectorAxis::TcqCtx, tcq, COEFF_BASE_TCQ_CONTEXTS)?;
+    Ok(&mut rows[ts][ctx][tcq])
 }
-
-fn checked_tx_size(array: TileCdfArray, tx_size: usize) -> Result<usize, TileCdfError> {
-    checked_context(array, CdfSelectorAxis::TxSize, tx_size, TX_SIZE_CONTEXTS)
-}
-
-fn checked_fsc_tx_size(array: TileCdfArray, tx_size_ctx: usize) -> Result<usize, TileCdfError> {
-    checked_context(
-        array,
-        CdfSelectorAxis::TxSizeCtx,
-        tx_size_ctx,
-        FSC_TX_SIZE_CONTEXTS,
-    )
+crate_getters! {
+    fn checked_tx_size(arr: TileCdfArray, ts: usize) -> Result<usize, TileCdfError> => checked_context(arr, CdfSelectorAxis::TxSize, ts, TX_SIZE_CONTEXTS);
 }

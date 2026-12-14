@@ -459,7 +459,7 @@ fn chroma_cfl_mhccp_dpcm_and_lossless_tx_size() {
         (t_mh.with_chroma_subsampling(1, 0), 16, 9, false),
         (Tools::disabled(), 4, 4, false),
     ] {
-        assert_eq!(mhccp_allowed_for_non_lossless(cfg, w, h), exp);
+        assert_eq!(mhccp_allowed_for_chroma_mode(cfg, w, h), exp);
     }
 
     let p_cfl = enc_seq(&[(S::IsCfl { ctx: 0 }, 1), (S::CflIndex, 1)]);

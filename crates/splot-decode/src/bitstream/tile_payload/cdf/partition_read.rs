@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 5.20.3.2 partition-entry `S()` symbol reads.
-//!
-//! Feature tracking: `DECODE-TILE-PARTITION-SYMBOL-READ-BOUNDARY`.
 
 use splot_core::Error as CoreError;
 use splot_core::symbol::{Symbol, SymbolDecoder};
@@ -11,47 +9,41 @@ use splot_core::symbol::{Symbol, SymbolDecoder};
 use super::block_read::BlockSymbolTraceReadError;
 use super::{TileCdfError, TileCdfSelector, TileCdfSubset};
 
-#[derive(Debug, thiserror::Error)]
-pub enum PartitionEntrySymbolReadError {
-    #[error("partition-entry CDF selection failed: {0}")]
-    Cdf(#[from] TileCdfError),
-    #[error("partition-entry symbol read failed: {0}")]
-    Symbol(#[from] CoreError),
+error_enums! {
+    #[derive(Debug, thiserror::Error)]
+    pub enum PartitionEntrySymbolReadError {
+        #[error("partition-entry CDF selection failed: {0}")] Cdf(#[from] TileCdfError),
+        #[error("partition-entry symbol read failed: {0}")] Symbol(#[from] CoreError),
+    }
 }
 
 impl TileCdfSubset {
-    /// Reads a binary § 5.20.3.2 partition flag through the trusted read of
-    /// its decoder-owned row; any other selector takes
-    /// [`Self::read_partition_entry_symbol`].
-    #[expect(clippy::inline_always, reason = "the selector folds into the row read")]
+    /// Reads a binary § 5.20.3.2 partition flag through the trusted read of its row.
     #[inline(always)]
     pub(crate) fn read_partition_flag(
         &mut self,
         selector: TileCdfSelector,
         symbols: &mut SymbolDecoder<'_>,
     ) -> Result<bool, PartitionEntrySymbolReadError> {
+        use TileCdfSelector as S;
+        macro_rules! get2 {
+            ($tbl:expr, $p:expr, $c:expr) => {
+                $tbl.get_mut($p).and_then(|v| v.get_mut($c))
+            };
+        }
         let rows = &mut self.rows;
         let row = match selector {
-            TileCdfSelector::DoSplit { plane_start, ctx } => rows
-                .do_split()
-                .get_mut(plane_start)
-                .and_then(|rows| rows.get_mut(ctx)),
-            TileCdfSelector::DoSquareSplit { plane_start, ctx } => rows
-                .do_square_split()
-                .get_mut(plane_start)
-                .and_then(|rows| rows.get_mut(ctx)),
-            TileCdfSelector::DoExtPartition { plane_start, ctx } => rows
-                .do_ext_partition()
-                .get_mut(plane_start)
-                .and_then(|rows| rows.get_mut(ctx)),
-            TileCdfSelector::RectType { plane_start, ctx } => rows
-                .rect_type()
-                .get_mut(plane_start)
-                .and_then(|rows| rows.get_mut(ctx)),
-            TileCdfSelector::DoUneven4WayPartition { plane_start, ctx } => rows
-                .do_uneven_4way_partition()
-                .get_mut(plane_start)
-                .and_then(|rows| rows.get_mut(ctx)),
+            S::DoSplit { plane_start, ctx } => get2!(rows.do_split(), plane_start, ctx),
+            S::DoSquareSplit { plane_start, ctx } => {
+                get2!(rows.do_square_split(), plane_start, ctx)
+            }
+            S::DoExtPartition { plane_start, ctx } => {
+                get2!(rows.do_ext_partition(), plane_start, ctx)
+            }
+            S::RectType { plane_start, ctx } => get2!(rows.rect_type(), plane_start, ctx),
+            S::DoUneven4WayPartition { plane_start, ctx } => {
+                get2!(rows.do_uneven_4way_partition(), plane_start, ctx)
+            }
             _ => None,
         };
         if let Some(row) = row {
@@ -71,11 +63,9 @@ impl TileCdfSubset {
         symbol_decoder: &mut SymbolDecoder<'_>,
     ) -> Result<Symbol, PartitionEntrySymbolReadError> {
         self.read_block_symbol_trace(selector, symbol_decoder)
-            .map_err(|error| match error {
-                BlockSymbolTraceReadError::Cdf(error) => PartitionEntrySymbolReadError::Cdf(error),
-                BlockSymbolTraceReadError::Symbol(error) => {
-                    PartitionEntrySymbolReadError::Symbol(error)
-                }
+            .map_err(|e| match e {
+                BlockSymbolTraceReadError::Cdf(e) => PartitionEntrySymbolReadError::Cdf(e),
+                BlockSymbolTraceReadError::Symbol(e) => PartitionEntrySymbolReadError::Symbol(e),
             })
     }
 }

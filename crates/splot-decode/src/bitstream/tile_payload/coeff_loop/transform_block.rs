@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The coefficients of one ordinary (non-FSC) transform block (§ 5.20.7.27)
-//! in one call: the reverse-scan base and range pass over a padded level
-//! grid, then the sign and remainder pass writing `Quant` directly.
-//!
-//! Feature tracking: `DECODE-COEFF-BASE-DERIVED-LEVEL-PASS`.
+//! Ordinary non-FSC transform-block coefficient decode (§ 5.20.7.27).
 
 use splot_core::coefficient::LF_SIG_COEF_CONTEXTS_2D;
 use splot_core::symbol::SymbolDecoder;
@@ -37,21 +33,28 @@ use super::{
 };
 
 const PHTHRESH: u32 = 4;
+const Q0_BIT: u32 = 24;
+const CTX_CLASS_SHIFT: u32 = 11;
+const SCAN_DIMS: usize = 4;
+const GRID_SCAN_LEN: usize = 3600;
+const NONZERO_LIST: usize = 1024;
 
-/// A neighbour `[row, col]` as an offset into the level grid.
-const fn grid_offset([row, col]: [usize; 2]) -> usize {
-    row * LEVEL_STRIDE + col
+macro_rules! annotate {
+    ($syms:expr, $key:expr, $fields:expr, $args:expr) => {
+        #[cfg(feature = "block-evidence")]
+        if $syms.observes_entropy() {
+            $syms.annotate_entropy(splot_core::symbol::EntropySyntax::new($key, $fields, $args));
+        }
+    };
 }
 
-/// `Sig_Ref_Diff_Offset` per class as level-grid offsets.
 const SIG_GRID: [[usize; 5]; 3] = {
-    let mut out = [[0; 5]; 3];
-    let mut class = 0;
+    let (mut out, mut class) = ([[0; 5]; 3], 0);
     while class < 3 {
         let mut k = 0;
         while k < 5 {
             let [row, col] = SIG_OFFSETS[class][k];
-            out[class][k] = grid_offset([row as usize, col as usize]);
+            out[class][k] = row as usize * LEVEL_STRIDE + col as usize;
             k += 1;
         }
         class += 1;
@@ -59,13 +62,8 @@ const SIG_GRID: [[usize; 5]; 3] = {
     out
 };
 
-/// The grid word of a level: `min(level, 3)`, `min(level, 5)` and the level
-/// in bytes 0 to 2, so one sum over neighbour words sums both caps. Levels
-/// stay below 9, so five-word sums never carry between bytes. Entry
-/// `16 + level` adds the [`Q0_BIT`] of a nonzero level.
 pub(super) static LEVEL_WORD: [u32; 32] = {
-    let mut out = [0; 32];
-    let mut level = 0;
+    let (mut out, mut level) = ([0; 32], 0u32);
     while level < 16 {
         let lo = if level < 3 { level } else { 3 };
         let hi = if level < 5 { level } else { 5 };
@@ -76,43 +74,29 @@ pub(super) static LEVEL_WORD: [u32; 32] = {
     out
 };
 
-/// The grid-word bit holding a TCQ level's `(tcqState >> 1) & 1`, above the
-/// bytes the neighbour sums read.
-const Q0_BIT: u32 = 24;
-
-/// Where a [`GRID_SCANS`] entry keeps its luma 2D `coeff_base` context
-/// class (§ 8.3.2), above the grid index: for a low-frequency position
-/// (`row + col < 4`) its `LF_2D_CONTEXT_CAP_AND_OFFSET` bucket, otherwise its
-/// `HF_2D_CONTEXT_OFFSET` bucket.
-const CTX_CLASS_SHIFT: u32 = 11;
-
 const fn ctx_class(row: usize, col: usize) -> usize {
-    let diagonal = row + col;
-    if diagonal == 0 {
+    let d = row + col;
+    if d == 0 {
         0
-    } else if diagonal < 2 {
+    } else if d < 2 {
         1
-    } else if diagonal < 4 {
+    } else if d < 4 {
         2
     } else {
-        (diagonal >= 6) as usize + (diagonal >= 8) as usize
+        (d >= 6) as usize + (d >= 8) as usize
     }
 }
 
-/// `CTX_2D[lf][class][mag]`: the luma 2D `coeff_base` context of a
-/// neighbour sum `mag` in a context class (§ 8.3.2), `lf` for the
-/// low-frequency rows. A high-frequency context is stored doubled, the index
-/// of its first TCQ row in the flattened rows.
 static CTX_2D: [[[u8; 32]; 4]; 2] = {
-    let mut out = [[[0; 32]; 4]; 2];
-    let mut class = 0;
+    let (mut out, mut class) = ([[[0; 32]; 4]; 2], 0);
     while class < 3 {
         let mut mag = 0;
         while mag < 32 {
             let half = (mag + 1) >> 1;
-            out[0][class][mag] = (2 * (min(half, 4) + HF_2D_CONTEXT_OFFSET[class])) as u8;
-            let (cap, offset) = LF_2D_CONTEXT_CAP_AND_OFFSET[class];
-            out[1][class][mag] = (min(half, cap) + offset) as u8;
+            let hf_h = if half < 4 { half } else { 4 };
+            out[0][class][mag] = (2 * (hf_h + HF_2D_CONTEXT_OFFSET[class])) as u8;
+            let (cap, off) = LF_2D_CONTEXT_CAP_AND_OFFSET[class];
+            out[1][class][mag] = ((if half < cap { half } else { cap }) + off) as u8;
             mag += 1;
         }
         class += 1;
@@ -120,47 +104,32 @@ static CTX_2D: [[[u8; 32]; 4]; 2] = {
     out
 };
 
-const fn min(a: usize, b: usize) -> usize {
-    if a < b { a } else { b }
-}
-
-const SCAN_DIMS: usize = 4;
-const GRID_SCAN_LEN: usize = 3600;
-
-/// Where the `4 << wi` by `4 << hi` shape starts in [`GRID_SCANS`]. Earlier widths span 60 rows each.
 pub(super) const fn scan_shape_offset(wi: usize, hi: usize) -> usize {
-    let w = 4usize << wi;
-    let h = 4usize << hi;
+    let (w, h) = (4usize << wi, 4usize << hi);
     (w - 4) * 60 + w * (h - 4)
 }
 
-/// The § 5.20.7.30 scan of every block shape per transform class, each
-/// entry holds the grid index in bits 0..11, context class in 11..13,
-/// raster position divided by four in 13..21 and scan index in 22..32.
-/// Both the raster stride and `LEVEL_STRIDE` are multiples of four, so
-/// the two low raster bits already occur in the grid index.
 static GRID_SCANS: [[u32; GRID_SCAN_LEN]; 3] = {
     let classes = [
         TransformClass::TwoD,
         TransformClass::Horizontal,
         TransformClass::Vertical,
     ];
-    let mut out = [[0; GRID_SCAN_LEN]; 3];
-    let mut class = 0;
+    let (mut out, mut class) = ([[0; GRID_SCAN_LEN]; 3], 0);
     while class < 3 {
         let mut wi = 0;
         while wi < SCAN_DIMS {
             let mut hi = 0;
             while hi < SCAN_DIMS {
-                let base = scan_shape_offset(wi, hi);
-                let width_log2 = wi + 2;
-                let mut c = 0;
+                let (base, wl, mut c) = (scan_shape_offset(wi, hi), wi + 2, 0);
                 while c < (4 << wi) * (4 << hi) {
                     let pos = coefficient_scan_position(wi, hi, classes[class], c) as usize;
-                    let (row, col) = (pos >> width_log2, pos & ((1 << width_log2) - 1));
+                    let (row, col) = (pos >> wl, pos & ((1 << wl) - 1));
                     let grid = row * LEVEL_STRIDE + col;
-                    let context = ctx_class(row, col) << CTX_CLASS_SHIFT;
-                    out[class][base + c] = (grid | context | ((pos >> 2) << 13) | (c << 22)) as u32;
+                    out[class][base + c] = (grid
+                        | (ctx_class(row, col) << CTX_CLASS_SHIFT)
+                        | ((pos >> 2) << 13)
+                        | (c << 22)) as u32;
                     c += 1;
                 }
                 hi += 1;
@@ -172,18 +141,14 @@ static GRID_SCANS: [[u32; GRID_SCAN_LEN]; 3] = {
     out
 };
 
-/// One past the largest raster position among the first `c + 1` entries of
-/// each [`GRID_SCANS`] scan, at the same index.
 static GRID_EXTENTS: [[u16; GRID_SCAN_LEN]; 3] = {
-    let mut out = [[0; GRID_SCAN_LEN]; 3];
-    let mut class = 0;
+    let (mut out, mut class) = ([[0; GRID_SCAN_LEN]; 3], 0);
     while class < 3 {
         let mut wi = 0;
         while wi < SCAN_DIMS {
             let mut hi = 0;
             while hi < SCAN_DIMS {
-                let base = scan_shape_offset(wi, hi);
-                let (mut c, mut extent) = (0, 0);
+                let (base, mut c, mut extent) = (scan_shape_offset(wi, hi), 0, 0);
                 while c < (4 << wi) * (4 << hi) {
                     let pos = entry_pos(GRID_SCANS[class][base + c]) as u16;
                     if pos >= extent {
@@ -201,7 +166,6 @@ static GRID_EXTENTS: [[u16; GRID_SCAN_LEN]; 3] = {
     out
 };
 
-/// One past the largest raster position the scan can reach at this EOB.
 #[expect(
     clippy::inline_always,
     reason = "measured: out of line it costs 30 instructions per block"
@@ -217,7 +181,6 @@ pub(crate) fn scan_extent(class: TransformClass, tx: &TxGeometry, eob: usize) ->
         .map_or(len, |&extent| usize::from(extent))
 }
 
-/// The transform's coefficient scan through its EOB.
 pub(super) fn grid_scan(
     class: TransformClass,
     tx: &TxGeometry,
@@ -231,18 +194,15 @@ pub(super) fn grid_scan(
         return Err(CoeffLoopContextError::ScanWalkEobOutOfRange { eob, scan_len: len }.into());
     }
     let start = usize::from(tx.scan_offset);
-    let scans = &GRID_SCANS[tx_class_index(class)];
-    Ok(scans.get(start..start + eob).unwrap_or_default())
+    Ok(GRID_SCANS[tx_class_index(class)]
+        .get(start..start + eob)
+        .unwrap_or_default())
 }
 
 fn half_capped(mag: u32, cap: usize) -> usize {
     (mag as usize).div_ceil(2).min(cap)
 }
 
-/// One past the last low-frequency scan index of `get_lf_limits`
-/// (§ 5.20.7.27): the 2D diagonal scan visits the ten positions with
-/// `row + col < 4` first, the horizontal-class scan whole columns first and
-/// the vertical-class scan whole rows first.
 pub(crate) const fn lf_scan_end<const CLASS: usize, const LUMA: bool>(
     width: usize,
     height: usize,
@@ -256,16 +216,14 @@ pub(crate) const fn lf_scan_end<const CLASS: usize, const LUMA: bool>(
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct CoeffTransformBlockInput<'l> {
-    pub(crate) start: NonZeroCoeffBlockStart,
-    pub(crate) plane: usize,
-    pub(crate) tx_class: TransformClass,
-    pub(crate) scan_order: bool,
-    pub(crate) parity_hiding: bool,
-    pub(crate) use_tcq: bool,
-    pub(crate) lines: &'l CoeffBlockLines,
-    pub(crate) lossless: bool,
+pub_structs! {
+    #[derive(Clone, Copy)]
+    pub(crate) struct CoeffTransformBlockInput<'l> {
+        pub(crate) start: NonZeroCoeffBlockStart, pub(crate) plane: usize,
+        pub(crate) tx_class: TransformClass, pub(crate) scan_order: bool,
+        pub(crate) parity_hiding: bool, pub(crate) use_tcq: bool,
+        pub(crate) lines: &'l CoeffBlockLines, pub(crate) lossless: bool,
+    }
 }
 
 #[cfg(feature = "block-evidence")]
@@ -277,8 +235,6 @@ pub(crate) struct OrdinaryTransformCoefficients {
 #[cfg(not(feature = "block-evidence"))]
 pub(crate) type OrdinaryTransformCoefficients = usize;
 
-/// Writes decoded coefficients into the zeroed output slice in raster or
-/// scan order and returns one past its last written nonzero coefficient.
 pub(crate) fn decode_ordinary_transform_block(
     state: &mut TileCoeffContextState,
     cdfs: &mut TileCdfSubset,
@@ -287,11 +243,10 @@ pub(crate) fn decode_ordinary_transform_block(
     quant: &mut [i32],
 ) -> Result<OrdinaryTransformCoefficients, CoeffOrdinaryBranchError> {
     use TransformClass::{Horizontal, TwoD, Vertical};
-
     input.parity_hiding &= !input.lossless;
     input.use_tcq &= !input.lossless;
     preflight(&input, quant.len())?;
-    let result = match (
+    let res = match (
         input.tx_class,
         input.plane == 0,
         input.use_tcq,
@@ -322,7 +277,7 @@ pub(crate) fn decode_ordinary_transform_block(
         }
         (Vertical, false, ..) => run::<2, false, false, false>(state, cdfs, symbols, &input, quant),
     };
-    Ok(result?)
+    Ok(res?)
 }
 
 fn preflight(
@@ -355,7 +310,6 @@ fn preflight(
 }
 
 struct Block<'a> {
-    /// The scan up to the EOB, see [`GRID_SCANS`].
     scan: &'static [u32],
     width_log2: u32,
     dc: CoeffSignSourceDeriveConfig<'a>,
@@ -368,8 +322,6 @@ struct BlockSummary {
     quant_end: usize,
 }
 
-/// One specialised block body per class, plane type and tool set, kept out
-/// of line so its loops own the registers.
 #[inline(never)]
 fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
     state: &mut TileCoeffContextState,
@@ -385,8 +337,7 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
         TransformClass::Horizontal,
         TransformClass::Vertical,
     ][CLASS];
-    let eob = input.start.eob_read();
-    let scan = grid_scan(tx_class, tx, eob)?;
+    let scan = grid_scan(tx_class, tx, input.start.eob_read())?;
     let lines = input.lines;
     let (above_dc, left_dc, levels, nonzero) = state.dc_lines_and_levels(input.plane)?;
     let block = Block {
@@ -416,8 +367,11 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
     let mut rows = cdfs
         .coeff_rows_mut()
         .level_rows(usize::from(tx.size_ctx))
-        .map_err(|error| CoeffBaseSymbolReadError::from(BlockSymbolTraceReadError::from(error)))
-        .map_err(CoeffBaseDerivedLevelPassError::from)?;
+        .map_err(|e| {
+            CoeffBaseDerivedLevelPassError::from(CoeffBaseSymbolReadError::from(
+                BlockSymbolTraceReadError::from(e),
+            ))
+        })?;
     let eob_ctx = coeff_base_eob_ctx(eob_index, width_log2, usize::from(tx.height));
     let eob_level = read_eob_base::<LUMA>(symbols, &mut rows, eob_ctx, eob_index < lf_end) + 1;
     let mut pass = LevelPass {
@@ -465,7 +419,6 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
     Ok(quant_end)
 }
 
-/// Reads the `coeff_base_eob` symbol of context `ctx` (§ 8.3.2).
 #[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
 #[inline(always)]
 fn read_eob_base<const LUMA: bool>(
@@ -477,7 +430,6 @@ fn read_eob_base<const LUMA: bool>(
     #[cfg(feature = "block-evidence")]
     if symbols.observes_entropy() {
         use splot_core::symbol::EntropySyntax;
-
         symbols.annotate_entropy(match (LUMA, lf) {
             (true, true) => EntropySyntax::new(
                 "coeff_base_lf_eob",
@@ -516,36 +468,23 @@ const fn ctx_class_of(entry: u32) -> usize {
     (entry >> CTX_CLASS_SHIFT) as usize & 3
 }
 
-/// The base and range pass state: an owned decoder whose reads skip every
-/// per-symbol check (the coefficient rows are decoder-owned), the level
-/// grid and the TCQ, parity and nonzero-list state.
 struct LevelPass<'a, 'r> {
     symbols: SymbolDecoder<'a>,
     levels: &'r mut CoeffLevelWords,
     width_log2: u32,
     plane: usize,
     tcq: usize,
-    /// `(tcqState >> 1) & 1` of the next coefficient, taken from the state
-    /// before the previous update (`Tcq_Next_State` moves bit 2 to bit 1) so
-    /// it does not wait on the last symbol.
     tcq_q0: usize,
-    /// Bit 0 the `sumAbs1` parity, the bits above the nonzero count.
     ph: u32,
-    /// The packed scan entries of the nonzero AC levels so far, in decode
-    /// order, as its first `nonzero_len` entries.
     nonzero: &'r mut CoeffNonzeroList,
     nonzero_len: usize,
 }
 
-/// One entry per scan index of the largest (32 by 32) block.
-const NONZERO_LIST: usize = 1024;
-
 impl LevelPass<'_, '_> {
-    /// The sum of the grid words at `offsets` from `grid`.
     fn sum(&self, grid: usize, offsets: &[usize]) -> u32 {
         offsets
             .iter()
-            .map(|&offset| self.levels[(grid & LEVEL_WORDS_MASK) + (offset & 0xff)])
+            .map(|&off| self.levels[(grid & LEVEL_WORDS_MASK) + (off & 0xff)])
             .sum()
     }
 
@@ -558,7 +497,6 @@ impl LevelPass<'_, '_> {
         }
     }
 
-    /// Adds `coeff_br` at EOB, where the neighbour sum is zero.
     fn add_eob_range<const CLASS: usize, const LUMA: bool, const LF: bool>(
         &mut self,
         rows: &mut CoeffLevelRows<'_>,
@@ -576,27 +514,23 @@ impl LevelPass<'_, '_> {
         let ctx = if LF && (!is_dc || CLASS != 0) { 7 } else { 0 };
         #[cfg(feature = "block-evidence")]
         self.annotate_range::<LUMA, LF>(ctx);
-        let row = Self::range_row::<LUMA, LF>(rows, ctx);
-        level + self.symbols.read_trusted(row)
+        level
+            + self
+                .symbols
+                .read_trusted(Self::range_row::<LUMA, LF>(rows, ctx))
     }
 
     #[cfg(feature = "block-evidence")]
     #[inline]
     fn annotate_range<const LUMA: bool, const LF: bool>(&self, ctx: usize) {
-        if self.symbols.observes_entropy() {
-            self.symbols
-                .annotate_entropy(splot_core::symbol::EntropySyntax::new(
-                    if !LUMA {
-                        "coeff_br_uv"
-                    } else if LF {
-                        "coeff_br_lf"
-                    } else {
-                        "coeff_br"
-                    },
-                    "ctx",
-                    [ctx as u16, 0, 0],
-                ));
-        }
+        let key = if !LUMA {
+            "coeff_br_uv"
+        } else if LF {
+            "coeff_br_lf"
+        } else {
+            "coeff_br"
+        };
+        annotate!(self.symbols, key, "ctx", [ctx as u16, 0, 0]);
     }
 
     fn range_row<'a, const LUMA: bool, const LF: bool>(
@@ -621,9 +555,6 @@ impl LevelPass<'_, '_> {
             }
     }
 
-    /// Reads a low-frequency level, retaining the near-neighbour sum for
-    /// a saturated luma base symbol. `DC` is whether the position is
-    /// scan index 0.
     #[expect(
         clippy::inline_always,
         reason = "measured: per-coefficient symbol read"
@@ -640,17 +571,10 @@ impl LevelPass<'_, '_> {
             let count = if CLASS == 0 { 3 } else { 2 };
             let mag = (self.sum(grid, &offsets[..count]) >> 8) & 0xff;
             let ctx = self.uv_ctx::<CLASS>(mag);
-            #[cfg(feature = "block-evidence")]
-            if self.symbols.observes_entropy() {
-                self.symbols
-                    .annotate_entropy(splot_core::symbol::EntropySyntax::new(
-                        "coeff_base_lf_uv",
-                        "ctx",
-                        [ctx as u16, 0, 0],
-                    ));
-            }
-            let row = row_at(rows.cdf.coeff_base_lf_uv(), ctx);
-            return self.symbols.read_trusted(row);
+            annotate!(self.symbols, "coeff_base_lf_uv", "ctx", [ctx as u16, 0, 0]);
+            return self
+                .symbols
+                .read_trusted(row_at(rows.cdf.coeff_base_lf_uv(), ctx));
         }
         let (mag, range_sum) = if CLASS == 0 {
             let near = self.sum(grid, &offsets[..3]);
@@ -664,8 +588,8 @@ impl LevelPass<'_, '_> {
         };
         let ctx = if CLASS == 0 {
             if DC {
-                let (cap, offset) = LF_2D_CONTEXT_CAP_AND_OFFSET[0];
-                half_capped(mag, cap) + offset
+                let (cap, off) = LF_2D_CONTEXT_CAP_AND_OFFSET[0];
+                half_capped(mag, cap) + off
             } else {
                 usize::from(CTX_2D[1][ctx_class_of(entry)][mag as usize & 31]) & 31
             }
@@ -682,29 +606,27 @@ impl LevelPass<'_, '_> {
             }
         };
         let q0 = if TCQ { self.tcq_q0 & 1 } else { 0 };
-        #[cfg(feature = "block-evidence")]
-        if self.symbols.observes_entropy() {
-            self.symbols
-                .annotate_entropy(splot_core::symbol::EntropySyntax::new(
-                    "coeff_base_lf",
-                    "tx_size_ctx,ctx,tcq_ctx",
-                    [rows.tx_size as u16, ctx as u16, q0 as u16],
-                ));
-        }
-        let row = &mut row_at(rows.base_lf(), ctx)[q0];
-        let level = self.symbols.read_trusted(row);
+        annotate!(
+            self.symbols,
+            "coeff_base_lf",
+            "tx_size_ctx,ctx,tcq_ctx",
+            [rows.tx_size as u16, ctx as u16, q0 as u16]
+        );
+        let level = self
+            .symbols
+            .read_trusted(&mut row_at(rows.base_lf(), ctx)[q0]);
         if level <= LF_NUM_BASE_LEVELS {
             return level;
         }
         let ctx = Self::br_ctx_from_word_sum::<LUMA>(range_sum, !DC || CLASS != 0);
         #[cfg(feature = "block-evidence")]
         self.annotate_range::<LUMA, true>(ctx);
-        let row = Self::range_row::<LUMA, true>(rows, ctx);
-        level + self.symbols.read_trusted(row)
+        level
+            + self
+                .symbols
+                .read_trusted(Self::range_row::<LUMA, true>(rows, ctx))
     }
 
-    /// Reads a high-frequency level, sharing the packed neighbour sum of
-    /// the base and range contexts.
     #[expect(
         clippy::inline_always,
         reason = "measured: per-coefficient symbol read"
@@ -727,43 +649,29 @@ impl LevelPass<'_, '_> {
         let mag = (near + far) & 0xff;
         let level = if !LUMA {
             let ctx = self.uv_ctx::<CLASS>(mag);
-            #[cfg(feature = "block-evidence")]
-            if self.symbols.observes_entropy() {
-                self.symbols
-                    .annotate_entropy(splot_core::symbol::EntropySyntax::new(
-                        "coeff_base_uv",
-                        "ctx",
-                        [ctx as u16, 0, 0],
-                    ));
-            }
-            let row = row_at(rows.cdf.coeff_base_uv(), ctx);
-            self.symbols.read_trusted(row)
+            annotate!(self.symbols, "coeff_base_uv", "ctx", [ctx as u16, 0, 0]);
+            self.symbols
+                .read_trusted(row_at(rows.cdf.coeff_base_uv(), ctx))
         } else {
             let q0 = if TCQ { self.tcq_q0 & 1 } else { 0 };
             let row = if CLASS == 0 {
                 let first = usize::from(CTX_2D[0][ctx_class_of(entry)][mag as usize & 31]);
-                let row_index = (first | q0) & 31;
-                #[cfg(feature = "block-evidence")]
-                if self.symbols.observes_entropy() {
-                    self.symbols
-                        .annotate_entropy(splot_core::symbol::EntropySyntax::new(
-                            "coeff_base",
-                            "tx_size_ctx,ctx,tcq_ctx",
-                            [rows.tx_size as u16, (row_index >> 1) as u16, q0 as u16],
-                        ));
-                }
-                &mut rows.base().as_flattened_mut()[row_index]
+                let row_idx = (first | q0) & 31;
+                annotate!(
+                    self.symbols,
+                    "coeff_base",
+                    "tx_size_ctx,ctx,tcq_ctx",
+                    [rows.tx_size as u16, (row_idx >> 1) as u16, q0 as u16]
+                );
+                &mut rows.base().as_flattened_mut()[row_idx]
             } else {
                 let ctx = half_capped(mag, 4) + 15;
-                #[cfg(feature = "block-evidence")]
-                if self.symbols.observes_entropy() {
-                    self.symbols
-                        .annotate_entropy(splot_core::symbol::EntropySyntax::new(
-                            "coeff_base",
-                            "tx_size_ctx,ctx,tcq_ctx",
-                            [rows.tx_size as u16, ctx as u16, q0 as u16],
-                        ));
-                }
+                annotate!(
+                    self.symbols,
+                    "coeff_base",
+                    "tx_size_ctx,ctx,tcq_ctx",
+                    [rows.tx_size as u16, ctx as u16, q0 as u16]
+                );
                 &mut row_at(rows.base(), ctx)[q0]
             };
             self.symbols.read_trusted(row)
@@ -774,11 +682,12 @@ impl LevelPass<'_, '_> {
         let ctx = Self::br_ctx_from_word_sum::<LUMA>(near, false);
         #[cfg(feature = "block-evidence")]
         self.annotate_range::<LUMA, false>(ctx);
-        let row = Self::range_row::<LUMA, false>(rows, ctx);
-        level + self.symbols.read_trusted(row)
+        level
+            + self
+                .symbols
+                .read_trusted(Self::range_row::<LUMA, false>(rows, ctx))
     }
 
-    /// Records a decoded AC level and advances the TCQ and parity state.
     #[expect(clippy::inline_always, reason = "measured: per-coefficient update")]
     #[inline(always)]
     fn finish<const TCQ: bool, const PH: bool>(&mut self, entry: u32, level: u32) {
@@ -797,8 +706,6 @@ impl LevelPass<'_, '_> {
         }
     }
 
-    /// The high-frequency indices of [`Self::levels_pass`], out of line so
-    /// the decoder state stays in registers across the loop.
     #[inline(never)]
     fn hf_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
         &mut self,
@@ -825,11 +732,6 @@ impl LevelPass<'_, '_> {
         }
     }
 
-    /// The base and range symbols of every scan index below the EOB, in
-    /// reverse scan order: the high-frequency indices, the low-frequency
-    /// indices above 0 (a scan prefix, see [`lf_scan_end`]), and DC, so each
-    /// phase reads one row family with its context arithmetic folded. Returns
-    /// DC directly because no later context reads its grid cell.
     #[expect(clippy::inline_always, reason = "measured: one loop per tool set")]
     #[inline(always)]
     fn levels_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
@@ -866,8 +768,8 @@ impl LevelPass<'_, '_> {
                 2
             };
             let mag = self.sum(entry_grid(scan[0]), &SIG_GRID[CLASS][..count]) & 0xff;
-            let row = row_at(rows.cdf.coeff_base_ph(), half_capped(mag, 4));
-            self.symbols.read_trusted(row)
+            self.symbols
+                .read_trusted(row_at(rows.cdf.coeff_base_ph(), half_capped(mag, 4)))
         } else {
             self.read_lf_level::<CLASS, LUMA, true, TCQ>(rows, scan[0])
         }
@@ -883,10 +785,6 @@ struct SignFacts {
     sum_abs1: u32,
 }
 
-/// The sign and remainder pass: visits the nonzero levels from the EOB
-/// again, reads each one's sign and Golomb remainder, writes its `Quant`
-/// entry and clears the level grid behind it. A zero level's grid word is
-/// already zero.
 #[expect(clippy::inline_always, reason = "measured: one loop per tool set")]
 #[inline(always)]
 fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
@@ -930,9 +828,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         visible_max_level(false, plane),
         visible_max_level(true, plane),
     );
-    let mut end = 0;
-    let mut run = symbols.bypass_run();
-    let mut level_sum = 0u32;
+    let (mut end, mut run, mut level_sum) = (0, symbols.bypass_run(), 0u32);
     let lf_end = facts.lf_end.min(eob);
     let scan_order = LUMA && block.scan_order;
     for &scan_entry in nonzero {
@@ -957,14 +853,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
             run = symbols.bypass_run();
             sign
         } else {
-            #[cfg(feature = "block-evidence")]
-            if symbols.observes_entropy() {
-                symbols.annotate_entropy(splot_core::symbol::EntropySyntax::new(
-                    "coeff_sign",
-                    "",
-                    [0; 3],
-                ));
-            }
+            annotate!(symbols, "coeff_sign", "", [0; 3]);
             symbols.read_bool_in(&mut run)
         };
         let magnitude = if level + u32::from(TCQ) < max_level {
@@ -981,11 +870,11 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
                 .read_remainder(symbols, index, pos, level)
                 .map_err(CoeffQuantPassError::from)?;
             run = symbols.bypass_run();
-            let magnitude = quant_state
+            let mag = quant_state
                 .quant_magnitude(index, read, tcq_q0)
                 .map_err(CoeffQuantPassError::from)?;
             level_sum += read;
-            magnitude
+            mag
         } as i32;
         let output = if scan_order { scan_index } else { pos };
         if let Some(slot) = quant.get_mut(output) {
@@ -1003,27 +892,13 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         let sign = if LUMA {
             let dc = &block.dc;
             let ctx = dc_sign_ctx(dc.above_dc, dc.left_dc, dc.x4, dc.y4, dc.w4, dc.h4);
-            #[cfg(feature = "block-evidence")]
-            if symbols.observes_entropy() {
-                symbols.annotate_entropy(splot_core::symbol::EntropySyntax::new(
-                    "dc_sign",
-                    "ctx",
-                    [ctx as u16, 0, 0],
-                ));
-            }
+            annotate!(symbols, "dc_sign", "ctx", [ctx as u16, 0, 0]);
             read_row(
                 symbols,
                 row_at(&mut cdfs.coeff_rows_mut().dc_sign()[0][0], ctx),
             ) != 0
         } else {
-            #[cfg(feature = "block-evidence")]
-            if symbols.observes_entropy() {
-                symbols.annotate_entropy(splot_core::symbol::EntropySyntax::new(
-                    "coeff_sign",
-                    "",
-                    [0; 3],
-                ));
-            }
+            annotate!(symbols, "coeff_sign", "", [0; 3]);
             symbols.read_bool_trusted()
         };
         let index = eob - 1;
@@ -1036,11 +911,11 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         };
         quant_state.set_dc_sign(sign);
         quant_state.add_level(dc_quant);
-        let magnitude = quant_state
+        let mag = quant_state
             .quant_magnitude(index, dc_quant, facts.dc_q0)
             .map_err(CoeffQuantPassError::from)? as i32;
         if let Some(slot) = quant.get_mut(dc_output) {
-            *slot = if sign { -magnitude } else { magnitude };
+            *slot = if sign { -mag } else { mag };
             end = end.max(dc_output + 1);
         }
     } else if facts.is_hidden {

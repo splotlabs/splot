@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Raw sample-byte output adapter.
-//!
-//! Feature tracking: `DECODE-MINIMAL-RAW-RUNTIME-OUTPUT`.
 
 use std::io::Write;
 
@@ -38,7 +36,6 @@ pub(crate) fn write_raw_stream_from_plan(
         },
     )
 }
-
 pub(crate) fn discard_raw_stream_from_plan(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
@@ -56,17 +53,14 @@ pub(crate) fn discard_raw_stream_from_plan(
         },
     )
 }
-
 fn write_raw_frame<T: ReconSample>(
     frame: &DecodedFrame<T>,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
     frame
         .write_raw(writer)
-        .map_err(|source| DecodeOutputError::io(DecodeOutputOperation::WriteRawStream, source))?;
-    Ok(())
+        .map_err(|s| DecodeOutputError::io(DecodeOutputOperation::WriteRawStream, s).into())
 }
-
 #[cfg(test)]
 #[path = "raw_tests.rs"]
 mod tests;

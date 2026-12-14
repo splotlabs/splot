@@ -10,22 +10,15 @@ use std::thread::LocalKey;
 pub(crate) trait PooledVec: Any + Send {
     fn is_empty_capacity(&self) -> bool;
 }
-
 impl<T: Send + 'static> PooledVec for Vec<T> {
     fn is_empty_capacity(&self) -> bool {
         self.capacity() == 0
     }
 }
-
 pub(crate) type ReusableVecs = Vec<Box<dyn PooledVec>>;
-
 thread_local! {
     static POOLED_VECS: RefCell<ReusableVecs> = const { RefCell::new(Vec::new()) };
 }
-
-/// Takes a spare buffer of `T` holding at least `cells` but not twice that, or else the largest smaller spare, or else the smallest larger one.
-///
-/// A spare more than twice the request is taken last: grids of one cell type come in several sizes, and a small grid that keeps a large buffer pins the large one's pages for good.
 pub(crate) fn take_pooled_vec<T: Send + 'static>(cells: usize) -> Vec<T> {
     POOLED_VECS
         .try_with(|slots| {
@@ -35,17 +28,15 @@ pub(crate) fn take_pooled_vec<T: Send + 'static>(cells: usize) -> Vec<T> {
                 .filter_map(|slot| (slot.as_mut() as &mut dyn Any).downcast_mut::<Vec<T>>())
                 .filter(|spare| spare.capacity() > 0)
                 .min_by_key(|spare| match spare.capacity() {
-                    capacity if capacity >= cells && capacity / 2 <= cells => (0, capacity),
-                    capacity if capacity < cells => (1, usize::MAX - capacity),
-                    capacity => (2, capacity),
+                    c if c >= cells && c / 2 <= cells => (0, c),
+                    c if c < cells => (1, usize::MAX - c),
+                    c => (2, c),
                 })
                 .map(core::mem::take)
                 .unwrap_or_default()
         })
         .unwrap_or_default()
 }
-
-/// Offers `cells` back to this thread's spare set.
 pub(crate) fn recycle_pooled_vec<T: Send + 'static>(mut cells: Vec<T>) {
     if cells.capacity() == 0 {
         return;
@@ -53,19 +44,17 @@ pub(crate) fn recycle_pooled_vec<T: Send + 'static>(mut cells: Vec<T>) {
     cells.clear();
     let _ = POOLED_VECS.try_with(|slots| recycle_reusable_vec(slots, &mut cells));
 }
-
 pub(crate) fn take_reusable_vec<T: Send + 'static>(cell: &RefCell<ReusableVecs>) -> Vec<T> {
     let mut samples = Vec::new();
     if let Some(cached) = cell.borrow_mut().iter_mut().find_map(|slot| {
         (slot.as_mut() as &mut dyn Any)
             .downcast_mut::<Vec<T>>()
-            .filter(|samples| samples.capacity() > 0)
+            .filter(|s| s.capacity() > 0)
     }) {
         std::mem::swap(&mut samples, cached);
     }
     samples
 }
-
 pub(crate) fn recycle_reusable_vec<T: Send + 'static>(
     cell: &RefCell<ReusableVecs>,
     samples: &mut Vec<T>,
@@ -77,7 +66,7 @@ pub(crate) fn recycle_reusable_vec<T: Send + 'static>(
     if let Some(cached) = slots.iter_mut().find_map(|slot| {
         (slot.as_mut() as &mut dyn Any)
             .downcast_mut::<Vec<T>>()
-            .filter(|samples| samples.capacity() == 0)
+            .filter(|s| s.capacity() == 0)
     }) {
         std::mem::swap(samples, cached);
     } else if let Some(slot) = slots.iter_mut().find(|slot| slot.is_empty_capacity()) {
@@ -86,17 +75,16 @@ pub(crate) fn recycle_reusable_vec<T: Send + 'static>(
         slots.push(Box::new(std::mem::take(samples)));
     }
 }
-
+#[inline]
 pub(crate) fn with_reusable_scratch<T: Default, R>(
     scratch: &'static LocalKey<RefCell<T>>,
     f: impl FnOnce(&mut T) -> R,
 ) -> R {
     scratch.with(|slot| {
-        let Ok(mut value) = slot.try_borrow_mut() else {
-            let mut fallback = T::default();
-            return f(&mut fallback);
-        };
-        f(&mut value)
+        if let Ok(mut value) = slot.try_borrow_mut() {
+            return f(&mut value);
+        }
+        f(&mut T::default())
     })
 }
 
