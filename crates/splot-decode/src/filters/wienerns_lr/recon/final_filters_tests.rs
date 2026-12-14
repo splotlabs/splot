@@ -320,6 +320,40 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
             top_left_8x8(fy.samples(), fy.stride_samples()),
             top_left_8x8(dy.samples(), dy.stride_samples())
         );
+        let seam_core = full_core(&tr2, &tr1, false);
+        let run_seam = |deb_seed: u32, ws_seed: u32| {
+            let deb = make_ws::<u16>(w, h, BitDepth::Ten, deb_seed)
+                .freeze_in_place_clamped()
+                .unwrap();
+            let mut sink = populate_sink(
+                make_ws::<u16>(w, h, BitDepth::Ten, ws_seed),
+                (w, h),
+                BitDepth::Ten,
+                &seam_core,
+                &tr2,
+                false,
+                None,
+            );
+            for b in &mut sink.filter_records.lr_source_blocks {
+                if b.plane != 0
+                    && b.tile_mi_row_start > 0
+                    && b.luma_stripe_start_y == b.tile_mi_row_start * MI_SIZE
+                {
+                    b.luma_stripe_start_y -= 8;
+                }
+            }
+            let out = sink
+                .into_restored_frame(backend, seam_core.clone(), false, &deb)
+                .unwrap()
+                .0
+                .unwrap();
+            packed(out.plane(PlaneId::U).unwrap())
+        };
+        let (u_a, u_b, u_c) = (run_seam(7, 99), run_seam(555, 99), run_seam(7, 123));
+        let (seam, curr) = (32 * 64..36 * 64, 26 * 64..28 * 64);
+        assert_eq!(u_a[seam.clone()], u_b[seam.clone()]);
+        assert_ne!(u_a[seam], u_c[32 * 64..36 * 64]);
+        assert_ne!(u_a[curr.clone()], u_b[curr]);
     });
 
     let core_bru = Arc::new(full_core(&tr1, &tr1, false));

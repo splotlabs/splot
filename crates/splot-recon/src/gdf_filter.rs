@@ -126,7 +126,7 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
             bounds.sample(isize::MIN, y0_i).x,
             bounds.sample(isize::MAX, y0_i).x,
         );
-        if right >= run.frame_width {
+        if right >= run.frame_width || run.x.checked_add(run.width)? > run.base_stride {
             return None;
         }
         let (origin_y, end_y) = (y0_i - TAP_REACH as isize, run.y + run.height);
@@ -336,6 +336,9 @@ fn fill_tile<S: ReconSample>(
                     copy_src(samples, r, kind)?;
                 }
                 let (buf, stride) = separate_cdef.unwrap_or((output, block.base_stride));
+                if mid_start + mid > stride {
+                    return None;
+                }
                 let need = (block.height - 1).checked_mul(stride)?.checked_add(mid_start + mid)?;
                 let win = buf.get(mid_start..need)?;
                 for r in 0..block.height {
@@ -1712,6 +1715,41 @@ mod tests {
                         },
                     ));
                     assert_eq!(got16, want, "u16 {bit_depth:?} w={width} pat={pat}");
+                    if bit_depth == BitDepth::Eight && !separate && pat == 0 && width == 16 {
+                        let bad_run = GdfRunConfig {
+                            x: 6,
+                            y: 1,
+                            width: 2,
+                            height: 2,
+                            frame_width: 16,
+                            base_stride: 7,
+                            ..run
+                        };
+                        let bad_bounds = LoopRestorationPlaneBounds::new(
+                            PlaneId::Y,
+                            &LoopRestorationSourceBounds {
+                                luma_start_x: 6,
+                                luma_end_x: 7,
+                                luma_start_y: 0,
+                                luma_end_y: 3,
+                                luma_stripe_start_y: 1,
+                                luma_stripe_end_y: 2,
+                                subsampling_x: 0,
+                                subsampling_y: 0,
+                            },
+                        )
+                        .unwrap();
+                        let mut bad_out = vec![0u16; 15];
+                        assert!(!gdf_filter_run_with(
+                            crate::test_backend(),
+                            &bad_bounds,
+                            &bad_run,
+                            None,
+                            &mut bad_out,
+                            &mut scratch,
+                            |_, _| Some(&deblocked[..16]),
+                        ));
+                    }
                     if bit_depth == BitDepth::Eight {
                         let d8: Vec<u8> = deblocked.iter().map(|&v| v as u8).collect();
                         let c8: Vec<u8> = cdef.iter().map(|&v| v as u8).collect();

@@ -391,34 +391,12 @@ pub(super) fn stage_deblocked_rows<T: ReconSample>(
     dest: &DirectPlaneTarget<T>,
     plane: PlaneId,
     fringes: &StripeFringes<T>,
-    external: Option<PlaneStrip<'_, T>>,
     context: &'static str,
 ) -> Result<()> {
-    let (w, stride) = (dest.width(), dest.stride());
+    let stride = dest.stride();
     let rows = y1.saturating_sub(y0);
     let out = ensure_slice(buf, rows * stride, plane, context)?;
     if rows == 0 {
-        return Ok(());
-    }
-    if let Some(ext) = external {
-        if y0 < ext.origin_y || y1 > ext.end_y() || ext.width != w {
-            return Err(lr_pipeline_state_error());
-        }
-        let off = (y0 - ext.origin_y)
-            .checked_mul(ext.stride)
-            .ok_or_else(lr_pipeline_state_error)?;
-        let need = (rows - 1) * ext.stride + w;
-        let src = ext
-            .samples
-            .get(off..off + need)
-            .ok_or_else(lr_pipeline_state_error)?;
-        if ext.stride == stride {
-            out[..need].copy_from_slice(src);
-        } else {
-            for (d, s) in out.chunks_exact_mut(stride).zip(src.chunks(ext.stride)) {
-                d[..w].copy_from_slice(&s[..w]);
-            }
-        }
         return Ok(());
     }
     let (oy, ey) = (dest.origin_y(), dest.end_y());

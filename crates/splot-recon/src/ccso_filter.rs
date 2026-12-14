@@ -556,24 +556,35 @@ mod tests {
                                         got16, want,
                                         "u16 bits={bits} sub_x={sub_x} w={width} span={span:?}"
                                     );
-                                    if width == 1 && bo_only && pat == 0 {
-                                        for bad_clamp in [(1, 0), (0, luma_w)] {
-                                            assert!(!ccso_filter_unit_with(
-                                                crate::test_backend(),
-                                                &mut CcsoUnitPlanes {
-                                                    dst: &mut got16,
-                                                    dst_geom: (width, width, 1),
-                                                    luma: &luma_plane,
-                                                    luma_geom: (luma_w, luma_w, 0, luma_rows),
-                                                },
-                                                (1, 1 + rows),
-                                                span,
-                                                y_clamp,
-                                                bad_clamp,
-                                                0,
-                                                true,
-                                                &cfg,
-                                            ));
+                                    if (width == 1
+                                        || (width == 32 && sub_x == 0 && span == (0, 32)))
+                                        && bo_only
+                                        && pat == 0
+                                    {
+                                        let lw = if width == 32 { 32 } else { luma_w };
+                                        for (bad_clamp, ok) in
+                                            [((1, 0), false), ((0, lw), false), ((0, lw - 1), true)]
+                                        {
+                                            let mut probe = base.clone();
+                                            assert_eq!(
+                                                ccso_filter_unit_with(
+                                                    crate::test_backend(),
+                                                    &mut CcsoUnitPlanes {
+                                                        dst: &mut probe,
+                                                        dst_geom: (width, width, 1),
+                                                        luma: &luma_plane[..luma_rows * lw],
+                                                        luma_geom: (lw, lw, 0, luma_rows),
+                                                    },
+                                                    (1, 1 + rows),
+                                                    span,
+                                                    y_clamp,
+                                                    bad_clamp,
+                                                    0,
+                                                    true,
+                                                    &cfg,
+                                                ),
+                                                ok,
+                                            );
                                         }
                                     }
                                     if bits == 8 {

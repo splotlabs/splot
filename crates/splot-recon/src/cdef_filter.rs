@@ -1292,8 +1292,9 @@ pub fn cdef_window_flat_with<
         assert!(end <= CDEF_PADDED_AREA);
     }
     let last = (ROWS - 1) * STRIDE;
-    if pad[last + WIDTH - PLANES..last + WIDTH] != pad[..PLANES]
-        || pad[last..last + PLANES] != pad[WIDTH - PLANES..WIDTH]
+    if WIDTH.is_multiple_of(PLANES)
+        && (pad[last + WIDTH - PLANES..last + WIDTH] != pad[..PLANES]
+            || pad[last..last + PLANES] != pad[WIDTH - PLANES..WIDTH])
     {
         return false;
     }
@@ -1979,6 +1980,11 @@ mod tests {
         assert!(!cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2>(
             backend, &pair_pad
         ));
+        let mut odd_pad = [0u16; CDEF_PADDED_AREA];
+        (odd_pad[0], odd_pad[1], odd_pad[2]) = (10, 20, 10);
+        assert!(cdef_window_flat_with::<3, 1, 3, 2>(backend, &odd_pad));
+        odd_pad[2] = 11;
+        assert!(!cdef_window_flat_with::<3, 1, 3, 2>(backend, &odd_pad));
         Ok(())
     }
 }

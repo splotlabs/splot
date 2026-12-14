@@ -1053,7 +1053,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     active_lr[1] || active_lr[2],
                     &target,
                     fringes,
-                    external_deblocked,
                     lookup.as_ref(),
                     ccso,
                     scratch,
@@ -1069,7 +1068,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     (cdef_id, cdef_y, cdef_uv, ccso_on),
                     &mut target,
                     fringes,
-                    external_deblocked,
                     lookup.as_ref(),
                     ccso,
                     scratch,
@@ -1201,14 +1199,11 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         self.submit_stripe(stripe, target, direct)
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn stage_ring_plane(
-        p: usize,
         plane_id: PlaneId,
         (y0, y1): (usize, usize),
         dest: &DirectPlaneTarget<T>,
         fringes: &StripeFringes<T>,
-        external_deblocked: Option<ExternalDeblocked<'_, T>>,
         buf: &mut rolling::DepthBufs,
         ctx: &'static str,
     ) -> Result<StripMeta> {
@@ -1221,7 +1216,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             dest,
             plane_id,
             fringes,
-            external_deblocked.and_then(|e| e[p]),
             ctx,
         )?;
         Ok(StripMeta {
@@ -1242,7 +1236,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         need_chroma: bool,
         target: &DirectStripeTarget<T>,
         fringes: &StripeFringes<T>,
-        external_deblocked: Option<ExternalDeblocked<'_, T>>,
         lookup: Option<&CdefLookup<'_>>,
         ccso: Option<(
             &crate::filters::ccso::CcsoUnitGrid,
@@ -1285,7 +1278,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     dest,
                     plane_id,
                     fringes,
-                    external_deblocked.and_then(|e| e[p]),
                     "CDEF overlap band",
                 )?;
                 spans[p][slot] = StripMeta {
@@ -1297,12 +1289,10 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 };
                 if lookup.is_some() || (p == 0 && ccso.is_some()) {
                     ring_meta[p] = Self::stage_ring_plane(
-                        p,
                         plane_id,
                         (p_start, p_end),
                         dest,
                         fringes,
-                        external_deblocked,
                         &mut scratch.ring[p],
                         "CDEF overlap ring",
                     )?;
@@ -1367,7 +1357,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         (cdef_id, cdef_y, cdef_uv, ccso_on): ([bool; 2], bool, bool, [bool; 3]),
         target: &mut DirectStripeTarget<T>,
         fringes: &StripeFringes<T>,
-        external_deblocked: Option<ExternalDeblocked<'_, T>>,
         lookup: Option<&CdefLookup<'_>>,
         ccso: Option<(
             &crate::filters::ccso::CcsoUnitGrid,
@@ -1387,12 +1376,10 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             }
             let dest = target.get(plane_id).ok_or_else(lr_pipeline_state_error)?;
             full_ring[p] = Self::stage_ring_plane(
-                p,
                 plane_id,
                 (dest.origin_y(), dest.end_y()),
                 dest,
                 fringes,
-                external_deblocked,
                 &mut scratch.ring[p],
                 "CDEF rolling ring",
             )?;
