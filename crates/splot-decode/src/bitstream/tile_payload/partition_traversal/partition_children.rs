@@ -408,7 +408,6 @@ pub(crate) fn child_calls_into<S: ChildCallSink>(
             let middle = middle_partition_size(partition, call.b_size)?;
             let middle_chroma =
                 call.b_size.index() == BLOCK_32X8 && call.has_chroma() && frame.subsampling_y;
-            // AV2 § 5.20.4.1: VERT_3 middleChroma uses the half-width VERT sub-block.
             let middle_chroma_ref = if middle_chroma {
                 ChromaRefGeometry::new(
                     call.r(),

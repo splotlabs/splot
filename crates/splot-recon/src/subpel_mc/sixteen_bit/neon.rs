@@ -378,22 +378,28 @@ fn placed_weights(
     )
 }
 
-#[inline]
-#[target_feature(enable = "neon")]
-fn cell_of4(t: Neon, (source, placed): CellReads<'_>) -> [Sums; 4] {
-    let (clamped, horizontal, vertical, weights) = placed_weights(t, placed);
-    by_pairs!(pairs(horizontal), pairs(vertical), clamped, cell::<4>(t, source, &placed.0, weights),
-        [0 0, 0 1, 0 2, 1 0, 1 1, 1 2, 2 0, 2 1, 2 2])
+macro_rules! def_cell_of {
+    ($name:ident, $w:literal, [$($h:literal $v:literal),+]) => {
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn $name(t: Neon, (source, placed): CellReads<'_>) -> [Sums; $w] {
+            let (clamped, horizontal, vertical, weights) = placed_weights(t, placed);
+            by_pairs!(
+                pairs(horizontal),
+                pairs(vertical),
+                clamped,
+                cell::<$w>(t, source, &placed.0, weights),
+                [$($h $v),+]
+            )
+        }
+    };
 }
 
-#[inline]
-#[target_feature(enable = "neon")]
-fn cell_of8(t: Neon, (source, placed): CellReads<'_>) -> [Sums; 8] {
-    let (clamped, horizontal, vertical, weights) = placed_weights(t, placed);
-    by_pairs!(pairs(horizontal), pairs(vertical), clamped, cell::<8>(t, source, &placed.0, weights),
-        [0 0, 0 1, 0 2, 0 3, 0 4, 1 0, 1 1, 1 2, 1 3, 1 4, 2 0, 2 1, 2 2, 2 3, 2 4,
-         3 0, 3 1, 3 2, 3 3, 3 4, 4 0, 4 1, 4 2, 4 3, 4 4])
-}
+def_cell_of!(cell_of4, 4, [0 0, 0 1, 0 2, 1 0, 1 1, 1 2, 2 0, 2 1, 2 2]);
+def_cell_of!(cell_of8, 8, [
+    0 0, 0 1, 0 2, 0 3, 0 4, 1 0, 1 1, 1 2, 1 3, 1 4, 2 0, 2 1, 2 2, 2 3, 2 4,
+    3 0, 3 1, 3 2, 3 3, 3 4, 4 0, 4 1, 4 2, 4 3, 4 4
+]);
 
 #[inline(never)]
 #[target_feature(enable = "neon")]

@@ -72,7 +72,6 @@ fn topo_sort_reference(
             );
         }
     }
-    // Each index of `visited` enters once, and `visited` holds no more slots than `stack`.
     let _ = stack.push(ref_index);
 }
 

@@ -313,7 +313,6 @@ impl LayerAtlases {
         {
             let info = record.payloads.iter().find(|p| p.xlayer_id == xlayer.get());
             output.push(globals.association(
-                // § 6.8.2 infers a global atlas ID of zero.
                 record.global_atlas_id.unwrap_or(0),
                 *offset,
                 splot_core::types::GLOBAL_XLAYER_ID,
@@ -369,7 +368,6 @@ impl ScopedAtlases {
         let (segment_id, segment_index) = match (reference, layout) {
             (Some(reference), Some(layout)) => {
                 let id = reference.atlas_segment_id;
-                // § 5.9.1 writes the inverse label map in ascending index order.
                 let index = layout
                     .atlas
                     .label

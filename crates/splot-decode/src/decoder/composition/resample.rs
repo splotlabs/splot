@@ -177,7 +177,6 @@ fn axis_plan_bytes(in_len: u32, out_len: u32, radius: u64) -> Result<(u64, u64)>
         .checked_add(1)
         .ok_or(AtlasCompositionError::InvalidLayout)?;
     let out = u64::from(out_len);
-    // Account for retained Q15 i16 weights + FilterBounds plus transient f32/f64 planning arrays.
     let retained = kernel
         .checked_mul(2)
         .and_then(|v| v.checked_add(16))
@@ -435,7 +434,6 @@ pub(super) fn prepare_filtered(
         }
         pending_alpha = None;
     }
-    // Release stale plans before budgeting and building replacements so old/new plans never overlap.
     cache.retain_only(&needed);
     let mut retained_plan_bytes = 0u64;
     let mut max_missing_transient = 0u64;

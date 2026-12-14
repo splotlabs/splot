@@ -282,7 +282,7 @@ impl LeafRecord {
     }
 
     #[inline]
-    pub const fn is_resolved(&self) -> bool {
+    pub(super) const fn is_resolved(&self) -> bool {
         self.flags.is_resolved()
     }
 

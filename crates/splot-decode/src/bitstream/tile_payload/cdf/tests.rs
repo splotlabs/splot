@@ -75,16 +75,18 @@ fn assert_oob(tile: &mut TileCdfSubset, cases: &[(S, A, &'static str, usize)]) {
                 index_name,
                 actual,
                 max_exclusive,
-            } => assert_eq!(
-                (
-                    got_a,
-                    index_name.as_str(),
-                    actual as usize,
-                    max_exclusive as usize
-                ),
-                (array, axis, bound, bound),
-                "{sel:?}"
-            ),
+            } => {
+                assert_eq!(
+                    (
+                        got_a,
+                        index_name.as_str(),
+                        actual as usize,
+                        max_exclusive as usize
+                    ),
+                    (array, axis, bound, bound),
+                    "{sel:?}"
+                );
+            }
             other => panic!("expected SelectorOutOfRange for {sel:?}, got {other:?}"),
         }
     }
@@ -99,28 +101,75 @@ fn sym(payload: &[u8], mode: CdfUpdateMode) -> SymbolDecoder<'_> {
     .unwrap()
 }
 
-fn expected_blend_prob(current: u16, saved: u16) -> u16 {
-    (CDF_PROB_SCALE
-        - (((CDF_PROB_SCALE - u32::from(saved)) + 7 * (CDF_PROB_SCALE - u32::from(current)) + 4)
-            >> 3)) as u16
-}
-
-fn expected_blend_count(current: u16, saved: u16) -> u16 {
-    ((u32::from(saved) + 7 * u32::from(current) + 4) >> 3) as u16
-}
-
-#[test]
-fn default_banks_hold_valid_rows() {
-    assert!(DEFAULT_TILE_CDF_ROWS.rows_valid());
-    assert!(DEFAULT_COEFF_CDF_ROWS.iter().all(CoeffCdfRows::rows_valid));
-    let mut rows = DEFAULT_TILE_CDF_ROWS;
-    rows.use_gdf()[0] = CDF_PROB_SCALE as u16 + 1;
-    assert!(!rows.rows_valid());
+fn tile_with_updated_rows(frame: &FrameCdfSubset, chroma_count: u16) -> TileCdfSubset {
+    let mut tile = frame.tile_copy();
+    let chroma_row = [
+        20_000,
+        21_000,
+        22_000,
+        23_000,
+        24_000,
+        25_000,
+        26_000,
+        11 + (chroma_count << 7),
+        0,
+    ];
+    let r = &mut tile.rows;
+    r.do_ext_partition()[0][4] = [22_000, 5 + (8 << 7), 0];
+    r.do_square_split()[0][0] = [21_000, 6 + (2 << 7), 0];
+    r.rect_type()[1][63] = [24_000, 3 + (16 << 7), 0];
+    r.do_uneven_4way_partition()[0][8] = [23_000, 4 + (12 << 7), 0];
+    r.mrl_index()[1] = [20_000, 21_000, 22_000, 23 + (20 << 7), 0];
+    r.mrl_sec_index()[2] = [20_000, 21 + (20 << 7), 0];
+    let b = &mut r.block;
+    b.y_mode_index()[0] = [
+        20_000,
+        21_000,
+        22_000,
+        23_000,
+        24_000,
+        25_000,
+        26_000,
+        11 + (12 << 7),
+        0,
+    ];
+    b.y_mode_offset()[0] = [20_000, 21_000, 22_000, 23_000, 24_000, 11 + (12 << 7), 0];
+    *b.jmvd_scale_mode() = [20_000, 21_000, 22_000, 23_000, 11 + (12 << 7), 0];
+    *b.jmvd_adaptive_scale_mode() = [20_000, 21_000, 11 + (12 << 7), 0];
+    b.use_optflow()[0] = [25_000, 31 + (12 << 7), 0];
+    b.coeff.txb_skip()[0][0][0] = [25_000, 13 + (20 << 7), 0];
+    b.uv_mode_cfl_not_allowed()[0] = chroma_row;
+    *b.cfl_index() = [25_500, 13 + (20 << 7), 0];
+    *b.cfl_sign() = chroma_row;
+    b.cfl_alpha()[4] = [
+        20_100,
+        21_100,
+        22_100,
+        23_100,
+        24_100,
+        25_100,
+        26_100,
+        11 + (chroma_count << 7),
+        0,
+    ];
+    *b.cfl_mhccp() = [26_000, 14 + (24 << 7), 0];
+    b.coeff.v_txb_skip()[3] = [26_000, 14 + (24 << 7), 0];
+    *b.cctx_type() = [
+        20_000,
+        21_000,
+        22_000,
+        23_000,
+        24_000,
+        25_000,
+        26 + (20 << 7),
+        0,
+    ];
+    tile
 }
 
 #[test]
 fn coeff_cdf_q_context_boundaries_select_expected_contexts() {
-    for (base_q_idx, q) in [
+    for (q_idx, q) in [
         (0, 0),
         (90, 0),
         (91, 1),
@@ -130,13 +179,8 @@ fn coeff_cdf_q_context_boundaries_select_expected_contexts() {
         (191, 3),
         (u32::MAX, 3),
     ] {
-        assert_eq!(CoeffCdfQContext::from_base_q_idx(base_q_idx).index(), q);
+        assert_eq!(CoeffCdfQContext::from_base_q_idx(q_idx).index(), q);
     }
-}
-
-#[test]
-fn tile_cdf_error_stays_compact() {
-    assert!(core::mem::size_of::<TileCdfError>() <= 16);
 }
 
 #[test]
@@ -165,78 +209,6 @@ fn flex_restoration_type_selector_loads_defaults_and_checks_tool_and_plane() {
             ),
         ],
     );
-}
-
-#[test]
-fn frame_cdf_subset_blends_saved_rows() {
-    let (mut frame, mut saved) = (
-        FrameCdfSubset::from_defaults(),
-        FrameCdfSubset::from_defaults(),
-    );
-    *frame.rows.delta_q() = [
-        9000,
-        12_000,
-        15_000,
-        18_000,
-        21_000,
-        24_000,
-        27_000,
-        30 + (12 << CDF_COUNT_SHIFT),
-        0,
-    ];
-    *saved.rows.delta_q() = [
-        11_000,
-        13_000,
-        17_000,
-        19_000,
-        22_000,
-        26_000,
-        28_000,
-        31 + (28 << CDF_COUNT_SHIFT),
-        0,
-    ];
-    frame.rows.block.tip_mode()[1] = [10_000, 28 + (9 << CDF_COUNT_SHIFT), 0];
-    saved.rows.block.tip_mode()[1] = [14_000, 30 + (32 << CDF_COUNT_SHIFT), 0];
-
-    let (orig_dq, saved_dq) = (*frame.rows.delta_q(), *saved.rows.delta_q());
-    let (orig_tip, saved_tip) = (
-        frame.rows.block.tip_mode()[1],
-        saved.rows.block.tip_mode()[1],
-    );
-    frame.blend_from_saved(&saved);
-
-    for i in 0..DELTA_Q_CDF_ROW_LEN - 2 {
-        assert_eq!(
-            frame.rows.delta_q()[i],
-            expected_blend_prob(orig_dq[i], saved_dq[i])
-        );
-    }
-    assert_eq!(
-        frame.rows.delta_q()[DELTA_Q_CDF_ROW_LEN - 2..],
-        [30 + (expected_blend_count(12, 28) << CDF_COUNT_SHIFT), 0]
-    );
-    assert_eq!(
-        frame.rows.block.tip_mode()[1],
-        [
-            expected_blend_prob(orig_tip[0], saved_tip[0]),
-            28 + (expected_blend_count(9, 32) << CDF_COUNT_SHIFT),
-            0
-        ]
-    );
-}
-
-#[test]
-fn default_bank_holds_the_coefficient_rows_of_its_q_context() {
-    for (q, base_q_idx) in Q_CONTEXT_BASE_Q_IDX.into_iter().enumerate() {
-        let mut frame = FrameCdfSubset::default_for_base_q(base_q_idx);
-        let b = &mut frame.rows.block;
-        assert_eq!(*b.coeff.txb_skip(), DEFAULT_TXB_SKIP_CDF[q]);
-        assert_eq!(*b.coeff.dc_sign(), DEFAULT_DC_SIGN_CDF[q]);
-        assert_eq!(*b.coeff.eob_pt_1024(), DEFAULT_EOB_PT_1024_CDF[q]);
-        assert_eq!(*b.coeff.coeff_base(), DEFAULT_COEFF_BASE_CDF[q]);
-        assert_eq!(*b.coeff.idtx_sign(), DEFAULT_IDTX_SIGN_CDF[q]);
-        assert_eq!(*b.y_mode_set(), DEFAULT_Y_MODE_SET_CDF);
-    }
 }
 
 #[test]
@@ -332,7 +304,6 @@ fn frame_cdf_subset_copies_generated_defaults_without_aliasing() {
     tile.rows.do_ext_partition()[0][4][0] = 5678;
     tile.rows.rect_type()[1][63][0] = 3456;
     tile.rows.do_uneven_4way_partition()[0][8][0] = 9012;
-
     assert_eq!(frame.rows.do_split()[0][0], DEFAULT_DO_SPLIT_CDF[0][0]);
     assert_eq!(
         frame.rows.do_ext_partition()[0][4],
@@ -406,199 +377,6 @@ fn dip_cdf_selectors_match_generated_defaults_and_check_bounds() {
 }
 
 #[test]
-fn compound_inter_cdf_selectors_load_defaults_and_bound_contexts() {
-    let mut frame = FrameCdfSubset::from_defaults();
-    let mut tile = frame.tile_copy();
-
-    assert_rows_1d(&mut tile, &DEFAULT_COMP_MODE_CDF, |ctx| S::CompMode { ctx });
-    assert_rows_1d(&mut tile, &DEFAULT_IS_JOINT_CDF, |ctx| S::IsJoint { ctx });
-    assert_row(&mut tile, S::JmvdScaleMode, &DEFAULT_JMVD_SCALE_MODE_CDF);
-    assert_row(
-        &mut tile,
-        S::JmvdAdaptiveScaleMode,
-        &DEFAULT_JMVD_ADAPTIVE_SCALE_MODE_CDF,
-    );
-    assert_rows_1d(&mut tile, &DEFAULT_COMPOUND_MODE_NON_JOINT_CDF, |ctx| {
-        S::CompoundModeNonJoint { ctx }
-    });
-    assert_row(&mut tile, S::CompoundType, &DEFAULT_COMPOUND_TYPE_CDF);
-    assert_rows_1d(&mut tile, &DEFAULT_COMP_GROUP_IDX_CDF, |ctx| {
-        S::CompGroupIdx { ctx }
-    });
-    assert_rows_1d(&mut tile, &DEFAULT_CWP_IDX_CDF, |idx| S::CwpIdx { idx });
-    assert_rows_1d(&mut tile, &DEFAULT_USE_OPTFLOW_CDF, |ctx| S::UseOptflow {
-        ctx,
-    });
-    for (ctx, rows) in DEFAULT_COMP_REF0_CDF.iter().enumerate() {
-        assert_rows_1d(&mut tile, rows, |ref_idx| S::CompRef0 { ctx, ref_idx });
-    }
-    for (ctx, banks) in DEFAULT_COMP_REF1_CDF.iter().enumerate() {
-        for (bit_type, rows) in banks.iter().enumerate() {
-            assert_rows_1d(&mut tile, rows, |ref_idx| S::CompRef1 {
-                ctx,
-                bit_type,
-                ref_idx,
-            });
-        }
-    }
-    assert_rows_1d(&mut tile, &DEFAULT_TIP_MODE_CDF, |ctx| S::TipMode { ctx });
-    assert_rows_1d(&mut tile, &DEFAULT_SKIP_DRL_MODE_CDF, |idx| {
-        S::SkipDrlMode { idx }
-    });
-    assert_row(&mut tile, S::TipPredMode, &DEFAULT_TIP_PRED_MODE_CDF);
-    assert_rows_1d(&mut tile, &DEFAULT_TIP_DRL_MODE_CDF, |idx| S::TipDrlMode {
-        idx,
-    });
-    assert_rows_1d(&mut tile, &DEFAULT_SKIP_MODE_CDF, |ctx| S::SkipMode { ctx });
-
-    tile.with_row_mut(S::CompMode { ctx: 0 }, |row| row[0] = 12_345)
-        .unwrap();
-    assert_eq!(frame.rows.block.comp_mode()[0], DEFAULT_COMP_MODE_CDF[0]);
-
-    assert_oob(
-        &mut tile,
-        &[
-            (S::CompMode { ctx: 5 }, A::CompMode, "ctx", 5),
-            (S::IsJoint { ctx: 2 }, A::IsJoint, "ctx", 2),
-            (
-                S::CompoundModeNonJoint { ctx: 5 },
-                A::CompoundModeNonJoint,
-                "ctx",
-                5,
-            ),
-            (S::CompGroupIdx { ctx: 12 }, A::CompGroupIdx, "ctx", 12),
-            (S::CwpIdx { idx: 4 }, A::CwpIdx, "idx", 4),
-            (S::CompRef0 { ctx: 3, ref_idx: 0 }, A::CompRef0, "ctx", 3),
-            (
-                S::CompRef1 {
-                    ctx: 3,
-                    bit_type: 0,
-                    ref_idx: 0,
-                },
-                A::CompRef1,
-                "ctx",
-                3,
-            ),
-            (S::SkipDrlMode { idx: 3 }, A::SkipDrlMode, "idx", 3),
-            (S::TipDrlMode { idx: 3 }, A::TipDrlMode, "idx", 3),
-            (S::TipMode { ctx: 3 }, A::TipMode, "ctx", 3),
-            (S::SkipMode { ctx: 3 }, A::SkipMode, "ctx", 3),
-        ],
-    );
-}
-
-#[test]
-fn selector_returns_rows_and_bounds_errors() {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let row = read_row(
-        &mut tile,
-        S::DoSplit {
-            plane_start: 0,
-            ctx: 0,
-        },
-    );
-    assert_eq!(
-        (row.as_slice(), row.len()),
-        (DEFAULT_DO_SPLIT_CDF[0][0].as_slice(), CDF_ROW_LEN)
-    );
-    for (sel, exp) in [
-        (
-            S::DoExtPartition {
-                plane_start: 1,
-                ctx: 63,
-            },
-            DEFAULT_DO_EXT_PARTITION_CDF[1][63].as_slice(),
-        ),
-        (
-            S::DoUneven4WayPartition {
-                plane_start: 1,
-                ctx: 63,
-            },
-            DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF[1][63].as_slice(),
-        ),
-        (
-            S::RectType {
-                plane_start: 1,
-                ctx: 63,
-            },
-            DEFAULT_RECT_TYPE_CDF[1][63].as_slice(),
-        ),
-        (
-            S::DoSquareSplit {
-                plane_start: 0,
-                ctx: 0,
-            },
-            DEFAULT_DO_SQUARE_SPLIT_CDF[0][0].as_slice(),
-        ),
-        (
-            S::LosslessInterTxType,
-            DEFAULT_LOSSLESS_INTER_TX_TYPE_CDF.as_slice(),
-        ),
-    ] {
-        assert_row(&mut tile, sel, exp);
-    }
-    assert_oob(
-        &mut tile,
-        &[
-            (
-                S::DoSquareSplit {
-                    plane_start: 1,
-                    ctx: 0,
-                },
-                A::DoSquareSplit,
-                "plane_start",
-                1,
-            ),
-            (
-                S::DoSplit {
-                    plane_start: 0,
-                    ctx: 64,
-                },
-                A::DoSplit,
-                "ctx",
-                64,
-            ),
-            (
-                S::DoExtPartition {
-                    plane_start: 2,
-                    ctx: 0,
-                },
-                A::DoExtPartition,
-                "plane_start",
-                2,
-            ),
-            (
-                S::RectType {
-                    plane_start: 2,
-                    ctx: 0,
-                },
-                A::RectType,
-                "plane_start",
-                2,
-            ),
-            (
-                S::RectType {
-                    plane_start: 0,
-                    ctx: 64,
-                },
-                A::RectType,
-                "ctx",
-                64,
-            ),
-            (
-                S::DoUneven4WayPartition {
-                    plane_start: 0,
-                    ctx: 64,
-                },
-                A::DoUneven4WayPartition,
-                "ctx",
-                64,
-            ),
-        ],
-    );
-}
-
-#[test]
 fn selected_row_hands_off_to_symbol_decoder_update_modes() {
     let frame = FrameCdfSubset::from_defaults();
     let payload = [0x80, 0x00];
@@ -624,7 +402,7 @@ fn selected_row_hands_off_to_symbol_decoder_update_modes() {
             ctx: 8,
         },
     ] {
-        for (mode, should_change) in [
+        for (mode, changed) in [
             (CdfUpdateMode::Enabled, true),
             (CdfUpdateMode::Disabled, false),
         ] {
@@ -632,98 +410,9 @@ fn selected_row_hands_off_to_symbol_decoder_update_modes() {
             let before = read_row(&mut tile, sel);
             tile.read_partition_entry_symbol(sel, &mut sym(&payload, mode))
                 .unwrap();
-            assert_eq!(read_row(&mut tile, sel) != before, should_change);
+            assert_eq!(read_row(&mut tile, sel) != before, changed);
         }
     }
-}
-
-#[test]
-fn cdf_save_policy_matches_spec() {
-    let p = |c, r, p, a, u, t| tile_cdf_save_policy(TileCdfPolicyInput::new(c, r, p, a, u), t);
-    let single = p(1, 1, false, false, 0, 0).unwrap();
-    assert_eq!(
-        (single.num_log2, single.copy_cdf, single.avg_cdf),
-        (0, true, false)
-    );
-    let avg = p(2, 2, true, true, 0, 2).unwrap();
-    assert_eq!((avg.num_log2, avg.avg_cdf, avg.copy_cdf), (2, true, false));
-    let not_avg = p(16, 1, true, true, 0, 8).unwrap();
-    assert_eq!((not_avg.num_log2, not_avg.avg_cdf), (3, false));
-    assert!(p(2, 2, false, false, 3, 3).unwrap().copy_cdf);
-    assert!(matches!(
-        p(u32::MAX, 2, false, false, 0, 0),
-        Err(TileCdfError::TileCountOverflow { .. })
-    ));
-    assert!(matches!(
-        p(2, 2, false, false, 4, 0),
-        Err(TileCdfError::ContextUpdateTileOutOfRange { .. })
-    ));
-}
-
-fn tile_with_updated_rows(frame: &FrameCdfSubset, chroma_count: u16) -> TileCdfSubset {
-    let mut tile = frame.tile_copy();
-    let chroma_row = [
-        20_000,
-        21_000,
-        22_000,
-        23_000,
-        24_000,
-        25_000,
-        26_000,
-        11 + (chroma_count << 7),
-        0,
-    ];
-    let r = &mut tile.rows;
-    r.do_ext_partition()[0][4] = [22_000, 5 + (8 << 7), 0];
-    r.do_square_split()[0][0] = [21_000, 6 + (2 << 7), 0];
-    r.rect_type()[1][63] = [24_000, 3 + (16 << 7), 0];
-    r.do_uneven_4way_partition()[0][8] = [23_000, 4 + (12 << 7), 0];
-    r.mrl_index()[1] = [20_000, 21_000, 22_000, 23 + (20 << 7), 0];
-    r.mrl_sec_index()[2] = [20_000, 21 + (20 << 7), 0];
-    let b = &mut r.block;
-    b.y_mode_index()[0] = [
-        20_000,
-        21_000,
-        22_000,
-        23_000,
-        24_000,
-        25_000,
-        26_000,
-        11 + (12 << 7),
-        0,
-    ];
-    b.y_mode_offset()[0] = [20_000, 21_000, 22_000, 23_000, 24_000, 11 + (12 << 7), 0];
-    *b.jmvd_scale_mode() = [20_000, 21_000, 22_000, 23_000, 11 + (12 << 7), 0];
-    *b.jmvd_adaptive_scale_mode() = [20_000, 21_000, 11 + (12 << 7), 0];
-    b.use_optflow()[0] = [25_000, 31 + (12 << 7), 0];
-    b.coeff.txb_skip()[0][0][0] = [25_000, 13 + (20 << 7), 0];
-    b.uv_mode_cfl_not_allowed()[0] = chroma_row;
-    *b.cfl_index() = [25_500, 13 + (20 << 7), 0];
-    *b.cfl_sign() = chroma_row;
-    b.cfl_alpha()[4] = [
-        20_100,
-        21_100,
-        22_100,
-        23_100,
-        24_100,
-        25_100,
-        26_100,
-        11 + (chroma_count << 7),
-        0,
-    ];
-    *b.cfl_mhccp() = [26_000, 14 + (24 << 7), 0];
-    b.coeff.v_txb_skip()[3] = [26_000, 14 + (24 << 7), 0];
-    *b.cctx_type() = [
-        20_000,
-        21_000,
-        22_000,
-        23_000,
-        24_000,
-        25_000,
-        26 + (20 << 7),
-        0,
-    ];
-    tile
 }
 
 #[test]
@@ -744,12 +433,17 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
     assert_eq!(saved.as_ref().unwrap().rows, tile.rows);
 
     let mut saved = Some(SavedCdfSubset::from_frame(&frame));
-    let avg = TileCdfSavePolicy {
-        num_log2: 2,
-        copy_cdf: false,
-        avg_cdf: true,
-    };
-    SavedCdfSubset::apply_completed_tile(&mut saved, &frame, 0, &tile, avg);
+    SavedCdfSubset::apply_completed_tile(
+        &mut saved,
+        &frame,
+        0,
+        &tile,
+        TileCdfSavePolicy {
+            num_log2: 2,
+            copy_cdf: false,
+            avg_cdf: true,
+        },
+    );
     let r = &mut saved.as_mut().unwrap().rows;
     let avg_modes = [
         29_576,
@@ -839,19 +533,20 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
 fn disabled_cdf_update_keeps_saved_subset_at_initial_rows() {
     let frame = FrameCdfSubset::from_defaults();
     let mut tile = frame.tile_copy();
-    let mut s = sym(&[0x80, 0x00], CdfUpdateMode::Disabled);
     tile.read_partition_entry_symbol(
         S::DoSplit {
             plane_start: 0,
             ctx: 0,
         },
-        &mut s,
+        &mut sym(&[0x80, 0x00], CdfUpdateMode::Disabled),
     )
     .unwrap();
     let mut saved = Some(SavedCdfSubset::from_frame(&frame));
     SavedCdfSubset::apply_completed_tile(&mut saved, &frame, 0, &tile, COPY_POLICY);
-    assert_eq!(tile.rows, frame.rows);
-    assert_eq!(saved.unwrap().rows, frame.rows);
+    assert_eq!(
+        (&tile.rows, &saved.unwrap().rows),
+        (&frame.rows, &frame.rows)
+    );
 }
 
 #[test]
@@ -875,8 +570,10 @@ fn frame_end_update_copies_saved_rows_and_scales_counts() {
     let mut frame = FrameCdfSubset::frame_end_updated(&frame, saved);
     let r = &mut frame.rows;
     assert_eq!(r.seg_id_ext_flag()[0], [20_000, 24 << CDF_COUNT_SHIFT, 0]);
-    assert_eq!(r.segment_id()[2][7], 24 << CDF_COUNT_SHIFT);
-    assert_eq!(r.segment_id_ext()[1][7], 15 << CDF_COUNT_SHIFT);
+    assert_eq!(
+        (r.segment_id()[2][7], r.segment_id_ext()[1][7]),
+        (24 << CDF_COUNT_SHIFT, 15 << CDF_COUNT_SHIFT)
+    );
     assert_eq!(
         r.segment_id_predicted()[0],
         [21_000, 15 << CDF_COUNT_SHIFT, 0]
@@ -895,7 +592,7 @@ fn frame_end_update_copies_saved_rows_and_scales_counts() {
     );
     assert_eq!(r.mrl_sec_index()[2], [20_000, 21 + (15 << 7), 0]);
     let b = &mut r.block;
-    let updated_chroma = [
+    let upd_c = [
         20_000,
         21_000,
         22_000,
@@ -935,9 +632,9 @@ fn frame_end_update_copies_saved_rows_and_scales_counts() {
     );
     assert_eq!(b.use_optflow()[0], [25_000, 31 + (9 << 7), 0]);
     assert_eq!(b.coeff.txb_skip()[0][0][0], [25_000, 13 + (15 << 7), 0]);
-    assert_eq!(b.uv_mode_cfl_not_allowed()[0], updated_chroma);
+    assert_eq!(b.uv_mode_cfl_not_allowed()[0], upd_c);
     assert_eq!(*b.cfl_index(), [25_500, 13 + (15 << 7), 0]);
-    assert_eq!(*b.cfl_sign(), updated_chroma);
+    assert_eq!(*b.cfl_sign(), upd_c);
     assert_eq!(
         b.cfl_alpha()[4],
         [
@@ -984,19 +681,6 @@ fn frame_end_update_copies_saved_rows_and_scales_counts() {
 }
 
 #[test]
-fn output_reset_preserves_counts_and_reuses_the_destination_box() {
-    let mut initial = FrameCdfSubset::from_defaults();
-    initial.rows.do_split()[0][0] = [20_000, 7, 20];
-    let expected = initial.clone();
-    let mut output = FrameCdfSubset::from_defaults();
-    let output_rows = std::ptr::from_ref(output.rows.as_ref());
-    output.reset_output_from(&initial);
-    assert_eq!(output, expected);
-    assert_eq!(output.rows.do_split()[0][0], [20_000, 7, 20]);
-    assert_eq!(std::ptr::from_ref(output.rows.as_ref()), output_rows);
-}
-
-#[test]
 fn work_unit_boundary_applies_saved_and_frame_updates_transactionally() {
     let expected_frame = FrameCdfSubset::from_defaults();
     let mut boundary = TileCdfWorkUnitBoundary::new(
@@ -1017,10 +701,10 @@ fn work_unit_boundary_applies_saved_and_frame_updates_transactionally() {
         boundary.tile_cdfs(),
         boundary.save_policy(),
     );
-    let saved_ref = saved.as_mut().unwrap();
-    assert_eq!(saved_ref.rows.do_split()[0][0], [20_000, 7 + (20 << 7), 0]);
+    let sref = saved.as_mut().unwrap();
+    assert_eq!(sref.rows.do_split()[0][0], [20_000, 7 + (20 << 7), 0]);
     assert_eq!(
-        *saved_ref.rows.block.y_mode_set(),
+        *sref.rows.block.y_mode_set(),
         [20_000, 21_000, 22_000, 9 + (20 << 7), 0]
     );
     assert_eq!(frame_cdfs.rows, expected_frame.rows);
@@ -1051,8 +735,8 @@ fn work_unit_boundary_applies_saved_and_frame_updates_transactionally() {
 
 #[test]
 fn eob_extra_selector_returns_the_row_of_the_bank_q_context() {
-    for (q, expected) in DEFAULT_EOB_EXTRA_CDF.iter().enumerate() {
-        assert_row(&mut tile_for_q_context(q), S::EobExtra, expected);
+    for (q, exp) in DEFAULT_EOB_EXTRA_CDF.iter().enumerate() {
+        assert_row(&mut tile_for_q_context(q), S::EobExtra, exp);
     }
 }
 
@@ -1061,31 +745,32 @@ fn eob_extra_tile_copy_does_not_alias_the_frame() {
     let mut frame = FrameCdfSubset::from_defaults();
     let mut tile = frame.tile_copy();
     *tile.rows.block.coeff.eob_extra() = [12_345, 0, 7];
-    assert_eq!(*tile.rows.block.coeff.eob_extra(), [12_345, 0, 7]);
     assert_eq!(
-        *frame.rows.block.coeff.eob_extra(),
-        DEFAULT_EOB_EXTRA_CDF[0]
+        (
+            *tile.rows.block.coeff.eob_extra(),
+            *frame.rows.block.coeff.eob_extra()
+        ),
+        ([12_345, 0, 7], DEFAULT_EOB_EXTRA_CDF[0])
     );
-}
-
-fn assert_eob_pt_bank<const N: usize>(size: EobPtSize, expected: &[[[u16; N]; 3]; 4]) {
-    for (q, expected_q) in expected.iter().enumerate() {
-        assert_rows_1d(&mut tile_for_q_context(q), expected_q, |eob_ctx| S::EobPt {
-            size,
-            eob_ctx,
-        });
-    }
 }
 
 #[test]
 fn eob_pt_family_loads_defaults_and_selects_by_size_and_context() {
-    assert_eob_pt_bank(EobPtSize::Pt16, &DEFAULT_EOB_PT_16_CDF);
-    assert_eob_pt_bank(EobPtSize::Pt32, &DEFAULT_EOB_PT_32_CDF);
-    assert_eob_pt_bank(EobPtSize::Pt64, &DEFAULT_EOB_PT_64_CDF);
-    assert_eob_pt_bank(EobPtSize::Pt128, &DEFAULT_EOB_PT_128_CDF);
-    assert_eob_pt_bank(EobPtSize::Pt256, &DEFAULT_EOB_PT_256_CDF);
-    assert_eob_pt_bank(EobPtSize::Pt512, &DEFAULT_EOB_PT_512_CDF);
-    assert_eob_pt_bank(EobPtSize::Pt1024, &DEFAULT_EOB_PT_1024_CDF);
+    fn check<const N: usize>(size: EobPtSize, expected: &[[[u16; N]; 3]; 4]) {
+        for (q, exp_q) in expected.iter().enumerate() {
+            assert_rows_1d(&mut tile_for_q_context(q), exp_q, |eob_ctx| S::EobPt {
+                size,
+                eob_ctx,
+            });
+        }
+    }
+    check(EobPtSize::Pt16, &DEFAULT_EOB_PT_16_CDF);
+    check(EobPtSize::Pt32, &DEFAULT_EOB_PT_32_CDF);
+    check(EobPtSize::Pt64, &DEFAULT_EOB_PT_64_CDF);
+    check(EobPtSize::Pt128, &DEFAULT_EOB_PT_128_CDF);
+    check(EobPtSize::Pt256, &DEFAULT_EOB_PT_256_CDF);
+    check(EobPtSize::Pt512, &DEFAULT_EOB_PT_512_CDF);
+    check(EobPtSize::Pt1024, &DEFAULT_EOB_PT_1024_CDF);
 }
 
 #[test]
@@ -1111,12 +796,11 @@ fn eob_pt_tile_copy_does_not_alias_the_frame() {
     let mut tile = frame.tile_copy();
     tile.rows.block.coeff.eob_pt_16()[2] = [10, 20, 30, 40, 50, 7];
     assert_eq!(
-        tile.rows.block.coeff.eob_pt_16()[2],
-        [10, 20, 30, 40, 50, 7]
-    );
-    assert_eq!(
-        frame.rows.block.coeff.eob_pt_16()[2],
-        DEFAULT_EOB_PT_16_CDF[0][2]
+        (
+            tile.rows.block.coeff.eob_pt_16()[2],
+            frame.rows.block.coeff.eob_pt_16()[2]
+        ),
+        ([10, 20, 30, 40, 50, 7], DEFAULT_EOB_PT_16_CDF[0][2])
     );
 }
 
@@ -1181,10 +865,12 @@ fn dc_sign_tile_copy_does_not_alias_the_frame() {
     let mut frame = FrameCdfSubset::from_defaults();
     let mut tile = frame.tile_copy();
     tile.rows.block.coeff.dc_sign()[1][0][1] = [111, 5, 9];
-    assert_eq!(tile.rows.block.coeff.dc_sign()[1][0][1], [111, 5, 9]);
     assert_eq!(
-        frame.rows.block.coeff.dc_sign()[1][0][1],
-        DEFAULT_DC_SIGN_CDF[0][1][0][1]
+        (
+            tile.rows.block.coeff.dc_sign()[1][0][1],
+            frame.rows.block.coeff.dc_sign()[1][0][1]
+        ),
+        ([111, 5, 9], DEFAULT_DC_SIGN_CDF[0][1][0][1])
     );
 }
 
@@ -1602,22 +1288,308 @@ fn coeff_base_row_hands_off_to_symbol_decoder_update_mode() {
         let mut s = sym(&payload, CdfUpdateMode::Enabled);
         let consumed_before = s.consumed_bits();
         tile.read_block_symbol_trace(sel, &mut s).unwrap();
-        assert_ne!(read_row(&mut tile, sel), before, "{sel:?}");
-        assert_ne!(s.consumed_bits(), consumed_before, "{sel:?}");
+        assert!(read_row(&mut tile, sel) != before && s.consumed_bits() != consumed_before);
     }
 }
 
 #[test]
-fn frame_cdf_reset_preserves_rows_backing() {
-    let source = FrameCdfSubset::default_for_base_q(255);
+fn banks_blending_selectors_save_policy_and_resets() {
+    assert!(DEFAULT_TILE_CDF_ROWS.rows_valid());
+    assert!(DEFAULT_COEFF_CDF_ROWS.iter().all(CoeffCdfRows::rows_valid));
+    let mut bad = DEFAULT_TILE_CDF_ROWS;
+    bad.use_gdf()[0] = CDF_PROB_SCALE as u16 + 1;
+    assert!(!bad.rows_valid());
+    assert!(core::mem::size_of::<TileCdfError>() <= 16);
+
+    let blend_prob = |cur: u16, sv: u16| {
+        (CDF_PROB_SCALE
+            - (((CDF_PROB_SCALE - u32::from(sv)) + 7 * (CDF_PROB_SCALE - u32::from(cur)) + 4) >> 3))
+            as u16
+    };
+    let blend_cnt = |cur: u16, sv: u16| ((u32::from(sv) + 7 * u32::from(cur) + 4) >> 3) as u16;
+    let (mut f, mut sv) = (
+        FrameCdfSubset::from_defaults(),
+        FrameCdfSubset::from_defaults(),
+    );
+    *f.rows.delta_q() = [
+        9000,
+        12_000,
+        15_000,
+        18_000,
+        21_000,
+        24_000,
+        27_000,
+        30 + (12 << CDF_COUNT_SHIFT),
+        0,
+    ];
+    *sv.rows.delta_q() = [
+        11_000,
+        13_000,
+        17_000,
+        19_000,
+        22_000,
+        26_000,
+        28_000,
+        31 + (28 << CDF_COUNT_SHIFT),
+        0,
+    ];
+    f.rows.block.tip_mode()[1] = [10_000, 28 + (9 << CDF_COUNT_SHIFT), 0];
+    sv.rows.block.tip_mode()[1] = [14_000, 30 + (32 << CDF_COUNT_SHIFT), 0];
+    let (odq, sdq, otip, stip) = (
+        *f.rows.delta_q(),
+        *sv.rows.delta_q(),
+        f.rows.block.tip_mode()[1],
+        sv.rows.block.tip_mode()[1],
+    );
+    f.blend_from_saved(&sv);
+    for i in 0..DELTA_Q_CDF_ROW_LEN - 2 {
+        assert_eq!(f.rows.delta_q()[i], blend_prob(odq[i], sdq[i]));
+    }
+    assert_eq!(
+        f.rows.delta_q()[DELTA_Q_CDF_ROW_LEN - 2..],
+        [30 + (blend_cnt(12, 28) << CDF_COUNT_SHIFT), 0]
+    );
+    assert_eq!(
+        f.rows.block.tip_mode()[1],
+        [
+            blend_prob(otip[0], stip[0]),
+            28 + (blend_cnt(9, 32) << CDF_COUNT_SHIFT),
+            0
+        ]
+    );
+
+    for (q, q_idx) in Q_CONTEXT_BASE_Q_IDX.into_iter().enumerate() {
+        let mut fr = FrameCdfSubset::default_for_base_q(q_idx);
+        let b = &mut fr.rows.block;
+        assert_eq!(*b.coeff.txb_skip(), DEFAULT_TXB_SKIP_CDF[q]);
+        assert_eq!(*b.coeff.dc_sign(), DEFAULT_DC_SIGN_CDF[q]);
+        assert_eq!(*b.coeff.eob_pt_1024(), DEFAULT_EOB_PT_1024_CDF[q]);
+        assert_eq!(*b.coeff.coeff_base(), DEFAULT_COEFF_BASE_CDF[q]);
+        assert_eq!(*b.coeff.idtx_sign(), DEFAULT_IDTX_SIGN_CDF[q]);
+        assert_eq!(*b.y_mode_set(), DEFAULT_Y_MODE_SET_CDF);
+    }
+
+    let mut frame = FrameCdfSubset::from_defaults();
+    let mut tile = frame.tile_copy();
+    assert_rows_1d(&mut tile, &DEFAULT_COMP_MODE_CDF, |ctx| S::CompMode { ctx });
+    assert_rows_1d(&mut tile, &DEFAULT_IS_JOINT_CDF, |ctx| S::IsJoint { ctx });
+    assert_row(&mut tile, S::JmvdScaleMode, &DEFAULT_JMVD_SCALE_MODE_CDF);
+    assert_row(
+        &mut tile,
+        S::JmvdAdaptiveScaleMode,
+        &DEFAULT_JMVD_ADAPTIVE_SCALE_MODE_CDF,
+    );
+    assert_rows_1d(&mut tile, &DEFAULT_COMPOUND_MODE_NON_JOINT_CDF, |ctx| {
+        S::CompoundModeNonJoint { ctx }
+    });
+    assert_row(&mut tile, S::CompoundType, &DEFAULT_COMPOUND_TYPE_CDF);
+    assert_rows_1d(&mut tile, &DEFAULT_COMP_GROUP_IDX_CDF, |ctx| {
+        S::CompGroupIdx { ctx }
+    });
+    assert_rows_1d(&mut tile, &DEFAULT_CWP_IDX_CDF, |idx| S::CwpIdx { idx });
+    assert_rows_1d(&mut tile, &DEFAULT_USE_OPTFLOW_CDF, |ctx| S::UseOptflow {
+        ctx,
+    });
+    for (ctx, rows) in DEFAULT_COMP_REF0_CDF.iter().enumerate() {
+        assert_rows_1d(&mut tile, rows, |ref_idx| S::CompRef0 { ctx, ref_idx });
+    }
+    for (ctx, banks) in DEFAULT_COMP_REF1_CDF.iter().enumerate() {
+        for (bit_type, rows) in banks.iter().enumerate() {
+            assert_rows_1d(&mut tile, rows, |ref_idx| S::CompRef1 {
+                ctx,
+                bit_type,
+                ref_idx,
+            });
+        }
+    }
+    assert_rows_1d(&mut tile, &DEFAULT_TIP_MODE_CDF, |ctx| S::TipMode { ctx });
+    assert_rows_1d(&mut tile, &DEFAULT_SKIP_DRL_MODE_CDF, |idx| {
+        S::SkipDrlMode { idx }
+    });
+    assert_row(&mut tile, S::TipPredMode, &DEFAULT_TIP_PRED_MODE_CDF);
+    assert_rows_1d(&mut tile, &DEFAULT_TIP_DRL_MODE_CDF, |idx| S::TipDrlMode {
+        idx,
+    });
+    assert_rows_1d(&mut tile, &DEFAULT_SKIP_MODE_CDF, |ctx| S::SkipMode { ctx });
+    tile.with_row_mut(S::CompMode { ctx: 0 }, |row| row[0] = 12_345)
+        .unwrap();
+    assert_eq!(frame.rows.block.comp_mode()[0], DEFAULT_COMP_MODE_CDF[0]);
+
+    let row = read_row(
+        &mut tile,
+        S::DoSplit {
+            plane_start: 0,
+            ctx: 0,
+        },
+    );
+    assert_eq!(
+        (row.as_slice(), row.len()),
+        (DEFAULT_DO_SPLIT_CDF[0][0].as_slice(), CDF_ROW_LEN)
+    );
+    for (sel, exp) in [
+        (
+            S::DoExtPartition {
+                plane_start: 1,
+                ctx: 63,
+            },
+            DEFAULT_DO_EXT_PARTITION_CDF[1][63].as_slice(),
+        ),
+        (
+            S::DoUneven4WayPartition {
+                plane_start: 1,
+                ctx: 63,
+            },
+            DEFAULT_DO_UNEVEN_4WAY_PARTITION_CDF[1][63].as_slice(),
+        ),
+        (
+            S::RectType {
+                plane_start: 1,
+                ctx: 63,
+            },
+            DEFAULT_RECT_TYPE_CDF[1][63].as_slice(),
+        ),
+        (
+            S::DoSquareSplit {
+                plane_start: 0,
+                ctx: 0,
+            },
+            DEFAULT_DO_SQUARE_SPLIT_CDF[0][0].as_slice(),
+        ),
+        (
+            S::LosslessInterTxType,
+            DEFAULT_LOSSLESS_INTER_TX_TYPE_CDF.as_slice(),
+        ),
+    ] {
+        assert_row(&mut tile, sel, exp);
+    }
+    assert_oob(
+        &mut tile,
+        &[
+            (S::CompMode { ctx: 5 }, A::CompMode, "ctx", 5),
+            (S::IsJoint { ctx: 2 }, A::IsJoint, "ctx", 2),
+            (
+                S::CompoundModeNonJoint { ctx: 5 },
+                A::CompoundModeNonJoint,
+                "ctx",
+                5,
+            ),
+            (S::CompGroupIdx { ctx: 12 }, A::CompGroupIdx, "ctx", 12),
+            (S::CwpIdx { idx: 4 }, A::CwpIdx, "idx", 4),
+            (S::CompRef0 { ctx: 3, ref_idx: 0 }, A::CompRef0, "ctx", 3),
+            (
+                S::CompRef1 {
+                    ctx: 3,
+                    bit_type: 0,
+                    ref_idx: 0,
+                },
+                A::CompRef1,
+                "ctx",
+                3,
+            ),
+            (S::SkipDrlMode { idx: 3 }, A::SkipDrlMode, "idx", 3),
+            (S::TipDrlMode { idx: 3 }, A::TipDrlMode, "idx", 3),
+            (S::TipMode { ctx: 3 }, A::TipMode, "ctx", 3),
+            (S::SkipMode { ctx: 3 }, A::SkipMode, "ctx", 3),
+            (
+                S::DoSquareSplit {
+                    plane_start: 1,
+                    ctx: 0,
+                },
+                A::DoSquareSplit,
+                "plane_start",
+                1,
+            ),
+            (
+                S::DoSplit {
+                    plane_start: 0,
+                    ctx: 64,
+                },
+                A::DoSplit,
+                "ctx",
+                64,
+            ),
+            (
+                S::DoExtPartition {
+                    plane_start: 2,
+                    ctx: 0,
+                },
+                A::DoExtPartition,
+                "plane_start",
+                2,
+            ),
+            (
+                S::RectType {
+                    plane_start: 2,
+                    ctx: 0,
+                },
+                A::RectType,
+                "plane_start",
+                2,
+            ),
+            (
+                S::RectType {
+                    plane_start: 0,
+                    ctx: 64,
+                },
+                A::RectType,
+                "ctx",
+                64,
+            ),
+            (
+                S::DoUneven4WayPartition {
+                    plane_start: 0,
+                    ctx: 64,
+                },
+                A::DoUneven4WayPartition,
+                "ctx",
+                64,
+            ),
+        ],
+    );
+
+    let p = |c, r, p, a, u, t| tile_cdf_save_policy(TileCdfPolicyInput::new(c, r, p, a, u), t);
+    let single = p(1, 1, false, false, 0, 0).unwrap();
+    assert_eq!(
+        (single.num_log2, single.copy_cdf, single.avg_cdf),
+        (0, true, false)
+    );
+    let avg = p(2, 2, true, true, 0, 2).unwrap();
+    assert_eq!((avg.num_log2, avg.avg_cdf, avg.copy_cdf), (2, true, false));
+    let not_avg = p(16, 1, true, true, 0, 8).unwrap();
+    assert_eq!((not_avg.num_log2, not_avg.avg_cdf), (3, false));
+    assert!(p(2, 2, false, false, 3, 3).unwrap().copy_cdf);
+    assert!(matches!(
+        p(u32::MAX, 2, false, false, 0, 0),
+        Err(TileCdfError::TileCountOverflow { .. })
+    ));
+    assert!(matches!(
+        p(2, 2, false, false, 4, 0),
+        Err(TileCdfError::ContextUpdateTileOutOfRange { .. })
+    ));
+
+    let mut initial = FrameCdfSubset::from_defaults();
+    initial.rows.do_split()[0][0] = [20_000, 7, 20];
+    let mut output = FrameCdfSubset::from_defaults();
+    let out_ptr = std::ptr::from_ref(output.rows.as_ref());
+    output.reset_output_from(&initial);
+    assert_eq!(
+        (&output, std::ptr::from_ref(output.rows.as_ref())),
+        (&initial, out_ptr)
+    );
+
+    let src = FrameCdfSubset::default_for_base_q(255);
     let mut reused = FrameCdfSubset::from_defaults();
-    let rows = std::ptr::from_ref(reused.rows.as_ref());
-    reused.reset_from(&source);
-    assert_eq!(std::ptr::from_ref(reused.rows.as_ref()), rows);
-    assert_eq!(reused, source);
+    let rows_ptr = std::ptr::from_ref(reused.rows.as_ref());
+    reused.reset_from(&src);
+    assert_eq!(
+        (std::ptr::from_ref(reused.rows.as_ref()), &reused),
+        (rows_ptr, &src)
+    );
     reused.reset_to_defaults(0);
-    assert_eq!(std::ptr::from_ref(reused.rows.as_ref()), rows);
-    assert_eq!(reused, FrameCdfSubset::from_defaults());
+    assert_eq!(
+        (std::ptr::from_ref(reused.rows.as_ref()), &reused),
+        (rows_ptr, &FrameCdfSubset::from_defaults())
+    );
     reused.reset_to_defaults(255);
-    assert_eq!(reused, source);
+    assert_eq!(reused, src);
 }

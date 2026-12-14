@@ -725,6 +725,32 @@ pub struct DecodeSourceIssue {
     message: String,
 }
 
+macro_rules! issue_ctors {
+    ($($name:ident => $kind:ident;)*) => {
+        $(
+            pub(crate) const fn $name(
+                offset: ByteOffset,
+                spec: &'static str,
+                msg: String,
+            ) -> Self {
+                Self::with_spec(DecodeSourceIssueKind::$kind, offset, None, spec, msg)
+            }
+        )*
+    };
+    (framed $($name:ident => $kind:ident;)*) => {
+        $(
+            pub(crate) const fn $name(
+                offset: ByteOffset,
+                frame_index: Option<usize>,
+                spec: &'static str,
+                msg: String,
+            ) -> Self {
+                Self::with_spec(DecodeSourceIssueKind::$kind, offset, frame_index, spec, msg)
+            }
+        )*
+    };
+}
+
 impl DecodeSourceIssue {
     const fn with_spec(
         kind: DecodeSourceIssueKind,
@@ -742,81 +768,16 @@ impl DecodeSourceIssue {
             message,
         }
     }
-    pub(crate) const fn sequence_header_parse(
-        offset: ByteOffset,
-        spec: &'static str,
-        msg: String,
-    ) -> Self {
-        Self::with_spec(
-            DecodeSourceIssueKind::SequenceHeaderParseError,
-            offset,
-            None,
-            spec,
-            msg,
-        )
+    issue_ctors! {
+        sequence_header_parse => SequenceHeaderParseError;
+        sequence_header_conformance => SequenceHeaderConformanceError;
+        obu_payload_parse => ObuPayloadParseError;
+        tile_payload => TilePayloadParseError;
     }
-    pub(crate) const fn sequence_header_conformance(
-        offset: ByteOffset,
-        spec: &'static str,
-        msg: String,
-    ) -> Self {
-        Self::with_spec(
-            DecodeSourceIssueKind::SequenceHeaderConformanceError,
-            offset,
-            None,
-            spec,
-            msg,
-        )
-    }
-    pub(crate) const fn frame_header_conformance(
-        offset: ByteOffset,
-        frame_index: Option<usize>,
-        spec: &'static str,
-        msg: String,
-    ) -> Self {
-        Self::with_spec(
-            DecodeSourceIssueKind::FrameHeaderConformanceError,
-            offset,
-            frame_index,
-            spec,
-            msg,
-        )
-    }
-    pub(crate) const fn obu_payload_parse(
-        offset: ByteOffset,
-        spec: &'static str,
-        msg: String,
-    ) -> Self {
-        Self::with_spec(
-            DecodeSourceIssueKind::ObuPayloadParseError,
-            offset,
-            None,
-            spec,
-            msg,
-        )
-    }
-    pub(crate) const fn frame_unit_conformance(
-        offset: ByteOffset,
-        frame_index: Option<usize>,
-        spec: &'static str,
-        msg: String,
-    ) -> Self {
-        Self::with_spec(
-            DecodeSourceIssueKind::FrameUnitConformanceError,
-            offset,
-            frame_index,
-            spec,
-            msg,
-        )
-    }
-    pub(crate) const fn tile_payload(offset: ByteOffset, spec: &'static str, msg: String) -> Self {
-        Self::with_spec(
-            DecodeSourceIssueKind::TilePayloadParseError,
-            offset,
-            None,
-            spec,
-            msg,
-        )
+    issue_ctors! {
+        framed
+        frame_header_conformance => FrameHeaderConformanceError;
+        frame_unit_conformance => FrameUnitConformanceError;
     }
     ref_getters! {
         /// Source issue category.
@@ -1043,7 +1004,6 @@ impl PlanBuilder {
         }
         Ok(None)
     }
-    // Check the OBU limit before the cursor reads a potentially malformed envelope.
     fn begin_obu(&mut self) -> Result<()> {
         self.traversed_obu_count = self.traversed_obu_count.saturating_add(1);
         self.ensure_limit(DecodeLimitName::MaxObus, self.traversed_obu_count)

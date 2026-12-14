@@ -33,7 +33,6 @@ const USE_DPCM_Y_REASON: &str = "intra_use_dpcm_y";
 const DPCM_MODE_Y_REASON: &str = "intra_dpcm_mode_y";
 const USE_DPCM_UV_REASON: &str = "intra_use_dpcm_uv";
 const DPCM_MODE_UV_REASON: &str = "intra_dpcm_mode_uv";
-// AV2 § 5.20.5.5 and § 5.20.5.6 syntax literals for parse-then-fail-closed DPCM.
 const DPCM_VERTICAL_UV_MODE: u8 = 1;
 const DPCM_HORIZONTAL_UV_MODE: u8 = 2;
 pub const DPCM_VERTICAL_JOINT_MODE: usize = 22;

@@ -38,6 +38,22 @@ const BLOCK_128X128: usize = 15;
 const BLOCK_32X8: usize = 22;
 const PARTITION_CONTEXT_4X4_U8: u8 = 63;
 
+const REGION_64X32: S = S::RegionType { ctx: 3 };
+const REGION_32X32: S = S::RegionType { ctx: 2 };
+const REGION_32X16: S = S::RegionType { ctx: 1 };
+const RECT_32X16: S = S::RectType {
+    plane_start: 0,
+    ctx: 8,
+};
+const EXT_32X16: S = S::DoExtPartition {
+    plane_start: 0,
+    ctx: 8,
+};
+const SPLIT_16X8: S = S::DoSplit {
+    plane_start: 0,
+    ctx: 4,
+};
+
 fn bs(idx: usize) -> BlockSize {
     BlockSize::new(idx).unwrap()
 }
@@ -210,10 +226,12 @@ fn assert_step_limit(err: GeneralIntraTreeWalkError, actual: u64) {
     match err {
         GeneralIntraTreeWalkError::Traversal(TilePartitionTraversalError::Limit(
             DecodeLimitError::LimitExceeded { check },
-        )) => assert_eq!(
-            (check.name(), check.actual()),
-            (DecodeLimitName::MaxTilePartitionSteps, actual)
-        ),
+        )) => {
+            assert_eq!(
+                (check.name(), check.actual()),
+                (DecodeLimitName::MaxTilePartitionSteps, actual)
+            );
+        }
         other => panic!("expected partition step limit error, got {other:?}"),
     }
 }
@@ -242,25 +260,6 @@ fn root_call(b_size: usize) -> TilePartitionCall {
     TilePartitionCall::root(0, 0, bs(b_size), true)
 }
 
-fn assert_child_positions_for(partition: Part, b_size: usize, expected: &[(usize, usize)]) {
-    let call = root_call(b_size);
-    let sub = valid_subsize(partition, call.b_size).unwrap();
-    let pos: Vec<_> = child_calls(
-        call,
-        call.own_chroma_ref(),
-        partition,
-        sub,
-        &frame(b_size),
-        false,
-    )
-    .unwrap()
-    .as_slice()
-    .iter()
-    .map(|c| (c.r(), c.c()))
-    .collect();
-    assert_eq!(pos.as_slice(), expected);
-}
-
 fn extended_sdp_child(
     b_size: usize,
     parent: usize,
@@ -280,483 +279,6 @@ fn extended_sdp_child(
     )
 }
 
-#[test]
-fn chroma_ref_geometry_captures_own_block_until_chroma_offset() {
-    let call = root_call(BLOCK_64X64);
-    let geometry = call.chroma_ref(ChromaRefGeometry::new(4, 4, bs(BLOCK_32X32)));
-    assert_eq!(
-        (geometry.row, geometry.col, geometry.size.index()),
-        (0, 0, BLOCK_64X64)
-    );
-}
-
-#[test]
-fn child_calls_thread_chroma_reference_to_chroma_offset_descendants() {
-    let call = root_call(BLOCK_64X64);
-    let sub = valid_subsize(Part::Horz, call.b_size).unwrap();
-    let children = child_calls(
-        call,
-        call.own_chroma_ref(),
-        Part::Horz,
-        sub,
-        &frame(BLOCK_64X64),
-        true,
-    )
-    .unwrap();
-    for (child, &inherited) in children.as_slice().iter().zip(children.chroma_refs()) {
-        let g = child.chroma_ref(inherited);
-        assert_eq!((g.row, g.col, g.size.index()), (0, 0, BLOCK_64X64));
-    }
-}
-
-#[test]
-fn shared_mixed_chroma_ref_size_mismatch_forces_inter() {
-    let chroma_ref = ChromaRefGeometry::new(28, 184, bs(BLOCK_32X8));
-    let call = TilePartitionCall::child(
-        30,
-        184,
-        bs(BLOCK_4X8),
-        Some(bs(BLOCK_32X8)),
-        true,
-        false,
-        Tree::Shared,
-        true,
-        false,
-    );
-    let frontier = decode_block_frontier(
-        call,
-        call.chroma_ref(chroma_ref),
-        &frame(BLOCK_64X64),
-        call.b_size,
-        true,
-        DecodeBlockPart::Shared,
-    );
-    assert!(frontier.shared_mixed_chroma_ref_forces_inter());
-}
-
-#[test]
-fn sdp_cfl_allowed_state_tracks_top_luma_and_chroma_partitions() {
-    let (f, lr, cr) = (
-        frame(BLOCK_64X64),
-        root_call(BLOCK_64X64).with_tree_type(Tree::LumaPart),
-        root_call(BLOCK_64X64).with_tree_type(Tree::ChromaPart),
-    );
-    for (chroma_part, exp) in [(Part::Horz, true), (Part::Vert, false)] {
-        let mut s = SdpPartitionState::default();
-        assert!(s.record_partition(&f, lr, Part::Horz4A));
-        assert_eq!(s.record_partition(&f, cr, chroma_part), exp);
-    }
-}
-
-#[test]
-fn sdp_chroma_partition_forced_from_luma_when_chroma_follows_luma() {
-    let (f, lr, cr) = (
-        frame(BLOCK_64X64),
-        root_call(BLOCK_64X64).with_tree_type(Tree::LumaPart),
-        root_call(BLOCK_64X64).with_tree_type(Tree::ChromaPart),
-    );
-    for part in [Part::None, Part::Horz] {
-        let mut s = SdpPartitionState::default();
-        assert!(s.record_partition(&f, lr, part));
-        assert_eq!(s.forced_chroma_partition(&f, cr), Some(part));
-    }
-}
-
-#[test]
-fn sdp_chroma_partition_not_forced_when_trees_diverge_or_out_of_scope() {
-    let (f, lr, cr) = (
-        frame(BLOCK_64X64),
-        root_call(BLOCK_64X64).with_tree_type(Tree::LumaPart),
-        root_call(BLOCK_64X64).with_tree_type(Tree::ChromaPart),
-    );
-    let mut s = SdpPartitionState::default();
-    s.record_partition(&f, lr, Part::Split);
-    assert_eq!(s.forced_chroma_partition(&f, cr), None);
-    let mut s = SdpPartitionState::default();
-    s.record_partition(&f, lr, Part::None);
-    assert_eq!(s.forced_chroma_partition(&f, lr), None);
-    assert_eq!(
-        s.forced_chroma_partition(
-            &f,
-            root_call(BLOCK_128X128).with_tree_type(Tree::ChromaPart)
-        ),
-        None
-    );
-    let mut inter = f;
-    inter.frame_is_intra = false;
-    assert_eq!(s.forced_chroma_partition(&inter, cr), None);
-}
-
-#[test]
-fn sdp_cfl_allowed_state_propagates_to_chroma_children() {
-    let cr = root_call(BLOCK_64X64)
-        .with_tree_type(Tree::ChromaPart)
-        .with_cfl_allowed_in_sdp(false);
-    let sub = valid_subsize(Part::Vert, cr.b_size).unwrap();
-    let children = child_calls(
-        cr,
-        cr.own_chroma_ref(),
-        Part::Vert,
-        sub,
-        &frame(BLOCK_64X64),
-        false,
-    )
-    .unwrap();
-    assert!(children.as_slice().iter().all(|c| !c.cfl_allowed_in_sdp()));
-}
-
-#[test]
-fn current_cursor_reaches_root_frontier_with_live_symbol_checkpoint() {
-    let (frontiers, mut output) = run_sb(&[0x00, 0x80], CdfUpdateMode::Enabled, frame(BLOCK_32X32));
-    assert_eq!(frontiers.len(), 1);
-    let c = &frontiers[0];
-    assert_eq!(
-        (
-            c.frontier.r,
-            c.frontier.c,
-            c.frontier.b_size.index(),
-            c.symbol_count,
-            c.symbol_checkpoint.symbol_count
-        ),
-        (0, 0, BLOCK_32X32, 1, 1)
-    );
-    assert_eq!(c.symbol_checkpoint, output.symbols.checkpoint());
-    let mut row = DEFAULT_Y_MODE_SET_CDF;
-    assert_eq!(
-        (
-            output.symbols.read_symbol_u16(&mut row).unwrap().get(),
-            output.symbols.symbol_count()
-        ),
-        (0, 2)
-    );
-}
-
-#[test]
-fn child_call_geometry_follows_spec_order_for_basic_partitions() {
-    assert_child_positions_for(Part::Horz, BLOCK_32X32, &[(0, 0), (4, 0)]);
-    assert_child_positions_for(Part::Vert, BLOCK_32X32, &[(0, 0), (0, 4)]);
-    assert_child_positions_for(
-        Part::Split,
-        BLOCK_128X128,
-        &[(0, 0), (0, 16), (16, 0), (16, 16)],
-    );
-}
-
-#[test]
-fn child_call_geometry_follows_spec_order_for_three_way_partitions() {
-    assert_child_positions_for(Part::Horz3, BLOCK_32X32, &[(0, 0), (2, 0), (2, 4), (6, 0)]);
-    assert_child_positions_for(Part::Vert3, BLOCK_32X32, &[(0, 0), (0, 2), (4, 2), (0, 6)]);
-}
-
-#[test]
-fn child_call_geometry_follows_spec_order_for_four_way_partitions() {
-    for (part, exp) in [
-        (Part::Horz4A, &[(0, 0), (1, 0), (3, 0), (7, 0)][..]),
-        (Part::Horz4B, &[(0, 0), (1, 0), (5, 0), (7, 0)]),
-        (Part::Vert4A, &[(0, 0), (0, 1), (0, 3), (0, 7)]),
-        (Part::Vert4B, &[(0, 0), (0, 1), (0, 5), (0, 7)]),
-    ] {
-        assert_child_positions_for(part, BLOCK_32X32, exp);
-    }
-}
-
-#[test]
-fn edge_implied_partition_consumes_no_symbol_before_first_child_frontier() {
-    let payload = [0xFF, 0xFF];
-    let wu = make_work_unit(&payload, CdfUpdateMode::Enabled);
-    let mut facts = frame(BLOCK_32X32);
-    facts.mi_cols = 4;
-    let mut cdfs = FrameCdfSubset::from_defaults().tile_copy();
-    let mut sym = sym_at(&payload, wu.tile_byte_span().start, CdfUpdateMode::Enabled);
-    let decision = read_frontier_partition_decision(
-        root_call(BLOCK_32X32),
-        facts,
-        TilePartitionBounds::from_work_unit(&wu),
-        &context_of(64, BLOCK_64X64),
-        None,
-        &mut cdfs,
-        &mut sym,
-    )
-    .unwrap();
-    assert_eq!((decision, sym.symbol_count()), (Part::Vert, 0));
-}
-
-#[test]
-fn non_origin_tile_start_availability_uses_tile_bounds() {
-    let bounds = TilePartitionBounds {
-        mi_row_start: 16,
-        mi_row_end: 80,
-        mi_col_start: 16,
-        mi_col_end: 80,
-    };
-    for (r, c, u, l) in [
-        (16, 16, false, false),
-        (16, 20, false, true),
-        (20, 16, true, false),
-        (20, 20, true, true),
-    ] {
-        let call = TilePartitionCall::root(r, c, bs(BLOCK_32X32), true);
-        assert_eq!((bounds.avail_u(call), bounds.avail_l(call)), (u, l));
-    }
-}
-
-#[test]
-fn non_origin_tile_square_split_does_not_read_neighbors_outside_tile() {
-    let payload = [0xFF, 0x00, 0x80];
-    let wu = make_work_unit_at(&payload, CdfUpdateMode::Enabled, 16..160, 16..160);
-    let mut facts = frame(BLOCK_128X128);
-    (facts.mi_rows, facts.mi_cols) = (256, 256);
-    let mut cdfs = FrameCdfSubset::from_defaults().tile_copy();
-    let mut sym = sym_at(&payload, wu.tile_byte_span().start, CdfUpdateMode::Enabled);
-    let decision = read_frontier_partition_decision(
-        TilePartitionCall::root(16, 16, bs(BLOCK_128X128), true),
-        facts,
-        TilePartitionBounds::from_work_unit(&wu),
-        &context_of(256, BLOCK_128X128),
-        None,
-        &mut cdfs,
-        &mut sym,
-    )
-    .unwrap();
-    assert_eq!(decision, Part::Split);
-}
-
-#[test]
-fn chroma_offset_update_preserves_decode_block_has_chroma() {
-    let (frontiers, _) = run_sb(&[0x80], CdfUpdateMode::Enabled, frame(BLOCK_4X4));
-    let f = &frontiers[0].frontier;
-    assert_eq!(
-        (
-            frontiers.len(),
-            f.b_size.index(),
-            f.chroma_offset,
-            f.has_chroma
-        ),
-        (1, BLOCK_4X4, true, true)
-    );
-}
-
-#[test]
-fn split_child_sdp_recognizes_nested_64x64_shared_roots() {
-    let root = root_call(BLOCK_128X128);
-    let sub = valid_subsize(Part::Split, root.b_size).unwrap();
-    let child = child_calls(
-        root,
-        root.own_chroma_ref(),
-        Part::Split,
-        sub,
-        &frame(BLOCK_128X128),
-        false,
-    )
-    .unwrap()
-    .as_slice()[0];
-    let mut facts = frame(BLOCK_128X128);
-    facts.enable_sdp = true;
-    assert_eq!(child.b_size.index(), BLOCK_64X64);
-    assert!(is_intra_sdp_shared_root(&facts, child));
-}
-
-#[test]
-fn extended_sdp_propagates_through_large_parent_to_eligible_child() {
-    let root = root_call(BLOCK_128X128);
-    let sub = valid_subsize(Part::Split, root.b_size).unwrap();
-    let mut facts = frame(BLOCK_128X128);
-    (facts.enable_extended_sdp, facts.frame_is_intra) = (true, false);
-    let child = child_calls(root, root.own_chroma_ref(), Part::Split, sub, &facts, false)
-        .unwrap()
-        .as_slice()[0];
-    assert_eq!(child.b_size.index(), BLOCK_64X64);
-    assert!(
-        child.extended_sdp_allowed()
-            && should_read_extended_sdp_region_type(&facts, child, Part::Horz, true)
-    );
-}
-
-#[test]
-fn root_sdp_luma_partition_none_reaches_frontier() {
-    let mut facts = frame(BLOCK_64X64);
-    facts.enable_sdp = true;
-    let (frontiers, output) = run_sb(&[0x00, 0x80], CdfUpdateMode::Enabled, facts);
-    assert_eq!(
-        (
-            frontiers[0].frontier.b_size.index(),
-            frontiers[0].frontier.has_chroma,
-            output.symbols.symbol_count()
-        ),
-        (BLOCK_64X64, false, 1)
-    );
-}
-
-#[test]
-fn intra_extended_sdp_sequence_flag_is_inactive_for_traversal() {
-    let mut facts = frame(BLOCK_32X32);
-    facts.enable_extended_sdp = true;
-    let (frontiers, output) = run_sb(&[0x00, 0x80], CdfUpdateMode::Enabled, facts);
-    assert_eq!(
-        (
-            frontiers[0].frontier.b_size.index(),
-            output.symbols.symbol_count()
-        ),
-        (BLOCK_32X32, 1)
-    );
-}
-
-fn check_region_type_read(
-    sb_size: usize,
-    mut call: TilePartitionCall,
-    part: Part,
-    bru: bool,
-    reg: u8,
-    exp_syms: u64,
-) {
-    let payload = encode_symbol_sequence(&[(S::RegionType { ctx: 2 }, reg)]);
-    let mut sym = sym_at(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
-    let mut cdfs = FrameCdfSubset::from_defaults().tile_copy();
-    let mut facts = frame(sb_size);
-    (facts.enable_extended_sdp, facts.frame_is_intra) = (true, false);
-    let using =
-        read_extended_sdp_region_type(&facts, &mut call, part, bru, &mut cdfs, &mut sym).unwrap();
-    assert_eq!(
-        (
-            using,
-            call.tree_type(),
-            call.intra_region(),
-            sym.symbol_count()
-        ),
-        (false, Tree::Shared, false, exp_syms)
-    );
-}
-
-#[test]
-fn inter_extended_sdp_root_does_not_consume_region_type() {
-    check_region_type_read(
-        BLOCK_32X32,
-        root_call(BLOCK_32X32),
-        Part::Horz,
-        true,
-        MIXED_REGION,
-        0,
-    );
-}
-
-#[test]
-fn inter_extended_sdp_mixed_child_consumes_region_type() {
-    check_region_type_read(
-        BLOCK_64X64,
-        extended_sdp_child(BLOCK_32X32, BLOCK_64X64, Tree::Shared, true),
-        Part::Horz,
-        true,
-        MIXED_REGION,
-        1,
-    );
-}
-
-#[test]
-fn extended_sdp_region_type_gate_requires_every_spec_term() {
-    let mut facts = frame(BLOCK_128X128);
-    (facts.enable_extended_sdp, facts.frame_is_intra) = (true, false);
-    let child = extended_sdp_child(BLOCK_32X32, BLOCK_128X128, Tree::Shared, true);
-    for (p, exp) in [
-        (Part::Horz, true),
-        (Part::Vert, true),
-        (Part::Horz3, true),
-        (Part::Vert3, true),
-        (Part::None, false),
-        (Part::Split, false),
-        (Part::Horz4A, false),
-        (Part::Horz4B, false),
-        (Part::Vert4A, false),
-        (Part::Vert4B, false),
-    ] {
-        assert_eq!(
-            should_read_extended_sdp_region_type(&facts, child, p, true),
-            exp
-        );
-    }
-    assert!(!should_read_extended_sdp_region_type(
-        &facts,
-        child,
-        Part::Horz,
-        false
-    ));
-    assert!(!should_read_extended_sdp_region_type(
-        &facts,
-        root_call(BLOCK_128X128),
-        Part::Horz,
-        true
-    ));
-    assert!(!should_read_extended_sdp_region_type(
-        &facts,
-        extended_sdp_child(BLOCK_32X32, BLOCK_128X128, Tree::LumaPart, true),
-        Part::Horz,
-        true
-    ));
-    assert!(!should_read_extended_sdp_region_type(
-        &facts,
-        extended_sdp_child(BLOCK_32X32, BLOCK_128X128, Tree::Shared, false),
-        Part::Horz,
-        true
-    ));
-    for (b_size, exp) in [
-        (BLOCK_8X8, true),
-        (BLOCK_64X64, true),
-        (BLOCK_8X4, false),
-        (BLOCK_128X64, false),
-    ] {
-        assert_eq!(
-            should_read_extended_sdp_region_type(
-                &facts,
-                extended_sdp_child(b_size, BLOCK_128X128, Tree::Shared, true),
-                Part::Vert,
-                true
-            ),
-            exp
-        );
-    }
-    let (mut intra, mut off) = (facts, facts);
-    (intra.frame_is_intra, off.enable_extended_sdp) = (true, false);
-    assert!(!should_read_extended_sdp_region_type(
-        &intra,
-        child,
-        Part::Horz,
-        true
-    ));
-    assert!(!should_read_extended_sdp_region_type(
-        &off,
-        child,
-        Part::Horz,
-        true
-    ));
-}
-
-#[test]
-fn inactive_bru_superblock_reads_no_region_type() {
-    check_region_type_read(
-        BLOCK_128X128,
-        extended_sdp_child(BLOCK_32X32, BLOCK_128X128, Tree::Shared, true),
-        Part::Vert,
-        false,
-        INTRA_REGION,
-        0,
-    );
-}
-
-const REGION_64X32: S = S::RegionType { ctx: 3 };
-const REGION_32X32: S = S::RegionType { ctx: 2 };
-const REGION_32X16: S = S::RegionType { ctx: 1 };
-const RECT_32X16: S = S::RectType {
-    plane_start: 0,
-    ctx: 8,
-};
-const EXT_32X16: S = S::DoExtPartition {
-    plane_start: 0,
-    ctx: 8,
-};
-const SPLIT_16X8: S = S::DoSplit {
-    plane_start: 0,
-    ctx: 4,
-};
-
 fn walk_edge_superblock(
     enable_extended_sdp: bool,
     payload: &[u8],
@@ -774,11 +296,13 @@ fn walk_edge_superblock(
 fn assert_walk_end(output: &mut GeneralIntraPartitionTreeOutput<'_>, walk_symbols: usize) {
     assert_eq!(output.symbols.symbol_count(), walk_symbols as u64);
     let mut cdfs = FrameCdfSubset::from_defaults().tile_copy();
-    let marker = cdfs
-        .with_row_mut(S::DeltaQ, |r| output.symbols.read_symbol_u16(r))
-        .unwrap()
-        .unwrap();
-    assert_eq!(marker.get(), 2);
+    assert_eq!(
+        cdfs.with_row_mut(S::DeltaQ, |r| output.symbols.read_symbol_u16(r))
+            .unwrap()
+            .unwrap()
+            .get(),
+        2
+    );
 }
 
 fn leaf_shape(leaf: &CapturedLeaf) -> (u64, usize, usize, bool) {
@@ -805,33 +329,6 @@ fn walk_bru_superblock(
     let mut facts = frame(BLOCK_32X32);
     (facts.frame_is_intra, facts.enable_extended_sdp) = (false, true);
     run_first_superblock(payload, &mut wu, facts, DecodeLimits::DEFAULT).unwrap()
-}
-
-#[test]
-fn walk_reads_mixed_region_type_between_partition_and_children() {
-    let syms = [
-        (REGION_64X32, MIXED_REGION),
-        (REGION_32X32, MIXED_REGION),
-        (RECT_32X16, 1),
-        (EXT_32X16, 0),
-        (REGION_32X16, MIXED_REGION),
-        (REGION_32X16, MIXED_REGION),
-        (SPLIT_16X8, 0),
-        (REGION_32X16, MIXED_REGION),
-        (SPLIT_16X8, 0),
-    ];
-    let payload = delta_q_terminated(&syms);
-    let (leaves, mut out) = walk_edge_superblock(true, &payload);
-    assert_eq!(
-        leaves.iter().map(leaf_shape).collect::<Vec<_>>(),
-        [(7, 0, BLOCK_16X8, false), (9, 4, BLOCK_16X8, false)]
-    );
-    assert!(
-        leaves
-            .iter()
-            .all(|l| l.frontier.part == DecodeBlockPart::Shared)
-    );
-    assert_walk_end(&mut out, syms.len());
 }
 
 #[test]
@@ -865,29 +362,6 @@ fn walk_reads_intra_region_type_then_luma_tree_then_chroma_block() {
 }
 
 #[test]
-fn walk_without_extended_sdp_reads_no_region_type() {
-    let syms = [
-        (RECT_32X16, 1),
-        (EXT_32X16, 0),
-        (SPLIT_16X8, 0),
-        (SPLIT_16X8, 0),
-    ];
-    let payload = delta_q_terminated(&syms);
-    let (leaves, mut out) = walk_edge_superblock(false, &payload);
-    assert_eq!(
-        leaves.iter().map(leaf_shape).collect::<Vec<_>>(),
-        [(3, 0, BLOCK_16X8, false), (4, 4, BLOCK_16X8, false)]
-    );
-    assert_walk_end(&mut out, syms.len());
-}
-
-#[test]
-fn walk_region_type_past_tile_end_fails_the_symbol_exit_check() {
-    let (leaves, out) = walk_edge_superblock(true, &[]);
-    assert!(leaves[0].symbol_count >= 1 && out.symbols.exit_symbol().is_err());
-}
-
-#[test]
 fn bru_inactive_superblock_reads_mode_then_infers_partition_none() {
     let payload = delta_q_terminated(&[(S::BruMode, 0)]);
     let (leaves, mut out) = walk_bru_superblock(true, &payload);
@@ -900,14 +374,6 @@ fn bru_inactive_superblock_reads_mode_then_infers_partition_none() {
         ),
         (1, 1, BLOCK_32X32, false)
     );
-    assert_walk_end(&mut out, 1);
-}
-
-#[test]
-fn bru_support_superblock_is_not_active() {
-    let payload = delta_q_terminated(&[(S::BruMode, 1)]);
-    let (leaves, mut out) = walk_bru_superblock(true, &payload);
-    assert!(!leaves[0].frontier.bru_active());
     assert_walk_end(&mut out, 1);
 }
 
@@ -947,22 +413,6 @@ fn inactive_bru_tile_reads_no_mode_symbol() {
 }
 
 #[test]
-fn bru_mode_past_tile_end_fails_the_symbol_exit_check() {
-    let (_, out) = walk_bru_superblock(true, &[]);
-    assert!(out.symbols.symbol_count() >= 1 && out.symbols.exit_symbol().is_err());
-}
-
-#[test]
-fn read_lr_gate_precedes_partition_symbol_reads() {
-    let mut facts = frame(BLOCK_32X32);
-    facts.loop_restoration = LrState::UnsupportedReadLrSyntax;
-    assert_cursor_unsupported(
-        facts,
-        TilePartitionTraversalUnsupported::ReadLoopRestoration,
-    );
-}
-
-#[test]
 fn frame_level_lr_symbol_precedes_partition_read() {
     for (lr, row) in [
         (luma_lr(LrTool::WienerNs, true, 256), S::UseWienerNs),
@@ -985,27 +435,6 @@ fn frame_level_lr_symbol_precedes_partition_read() {
         );
         assert_ne!(lr_row(&mut wu, row), before);
     }
-}
-
-#[test]
-fn frame_level_lr_invalid_cdf_preserves_syntax_origin() {
-    let payload = [0x00, 0x00, 0x80];
-    let mut wu = make_work_unit(&payload, CdfUpdateMode::Enabled);
-    wu.cdf_mut()
-        .tile_cdfs_mut()
-        .with_row_mut(S::UseWienerNs, |r| r[1] = u16::MAX)
-        .unwrap();
-    let mut facts = frame(BLOCK_32X32);
-    facts.loop_restoration = luma_lr(LrTool::WienerNs, true, 256);
-    let err = run_first_superblock(&payload, &mut wu, facts, DecodeLimits::DEFAULT)
-        .err()
-        .unwrap();
-    assert!(matches!(
-        err,
-        GeneralIntraTreeWalkError::Traversal(TilePartitionTraversalError::LoopRestorationSymbol(
-            splot_core::Error::InvalidSymbolCdf { .. }
-        ))
-    ));
 }
 
 #[test]
@@ -1160,20 +589,6 @@ fn current_cursor_retains_active_frame_level_wiener_ns_source_blocks() {
 }
 
 #[test]
-fn current_cursor_retains_active_frame_level_pc_wiener_source_blocks() {
-    let mut facts = frame(BLOCK_32X32);
-    facts.loop_restoration = luma_lr(LrTool::PcWiener, false, 256);
-    let (_, out) = run_sb(&[0xFF, 0x00, 0x80], CdfUpdateMode::Enabled, facts);
-    assert_eq!(out.storage.active_source_blocks.len(), 5);
-    assert!(
-        out.storage
-            .active_source_blocks
-            .iter()
-            .all(|b| b.restoration_type == LrUnitRestorationType::PcWiener)
-    );
-}
-
-#[test]
 fn wiener_ns_unit_filter_reads_use_bank_for_merged_units_after_bank_growth() {
     let mut cdfs = FrameCdfSubset::from_defaults().tile_copy();
     let mut state = WienerNsUnitFilterState::default();
@@ -1270,12 +685,13 @@ fn current_cursor_retains_sdp_chroma_lr_source_blocks() {
         [0, 256, 0],
     );
     let (_, out) = run_sb(&payload, CdfUpdateMode::Enabled, facts);
-    assert!(!out.storage.active_source_blocks.is_empty());
     assert!(
-        out.storage
-            .active_source_blocks
-            .iter()
-            .all(|b| b.plane == 1)
+        !out.storage.active_source_blocks.is_empty()
+            && out
+                .storage
+                .active_source_blocks
+                .iter()
+                .all(|b| b.plane == 1)
     );
 }
 
@@ -1312,46 +728,190 @@ fn frame_level_wiener_ns_rejects_invalid_unit_size_before_partition_read() {
 }
 
 #[test]
-fn disabled_cdf_update_preserves_rows_while_advancing_symbols() {
-    let payload = [0x00, 0x80];
-    let mut wu = make_work_unit(&payload, CdfUpdateMode::Disabled);
-    let before = wu.cdf().tile_cdfs().clone();
-    let (_, out) =
-        run_first_superblock(&payload, &mut wu, frame(BLOCK_32X32), DecodeLimits::DEFAULT).unwrap();
-    assert_eq!(
-        (out.symbols.symbol_count(), wu.cdf().tile_cdfs()),
-        (1, &before)
-    );
-}
+fn geometry_sdp_bounds_and_child_order() {
+    let r64 = root_call(BLOCK_64X64);
+    let g = r64.chroma_ref(ChromaRefGeometry::new(4, 4, bs(BLOCK_32X32)));
+    assert_eq!((g.row, g.col, g.size.index()), (0, 0, BLOCK_64X64));
 
-#[test]
-fn unsupported_gates_are_explicit() {
-    let payload = [0x00, 0x80];
-    let wu = make_work_unit(&payload, CdfUpdateMode::Enabled);
-    for (ext, intra) in [(true, false), (false, false)] {
-        let mut f = frame(BLOCK_32X32);
-        (f.enable_extended_sdp, f.frame_is_intra) = (ext, intra);
-        assert!(
-            GeneralIntraPartitionTreeCursor::new_with_bytes(
-                &wu,
-                &payload,
-                f,
-                DecodeLimits::DEFAULT,
-                TileTraversalStorage::default()
-            )
-            .is_ok()
-        );
+    let ch = child_calls(
+        r64,
+        r64.own_chroma_ref(),
+        Part::Horz,
+        valid_subsize(Part::Horz, r64.b_size).unwrap(),
+        &frame(BLOCK_64X64),
+        true,
+    )
+    .unwrap();
+    for (child, &inh) in ch.as_slice().iter().zip(ch.chroma_refs()) {
+        let g = child.chroma_ref(inh);
+        assert_eq!((g.row, g.col, g.size.index()), (0, 0, BLOCK_64X64));
     }
-    let mut read_lr = frame(BLOCK_32X32);
-    read_lr.loop_restoration = LrState::UnsupportedReadLrSyntax;
-    assert_cursor_unsupported(
-        read_lr,
-        TilePartitionTraversalUnsupported::ReadLoopRestoration,
-    );
-}
 
-#[test]
-fn arithmetic_and_invalid_subsize_errors_are_typed() {
+    let mixed_call = TilePartitionCall::child(
+        30,
+        184,
+        bs(BLOCK_4X8),
+        Some(bs(BLOCK_32X8)),
+        true,
+        false,
+        Tree::Shared,
+        true,
+        false,
+    );
+    let cr_ref = ChromaRefGeometry::new(28, 184, bs(BLOCK_32X8));
+    assert!(
+        decode_block_frontier(
+            mixed_call,
+            mixed_call.chroma_ref(cr_ref),
+            &frame(BLOCK_64X64),
+            mixed_call.b_size,
+            true,
+            DecodeBlockPart::Shared
+        )
+        .shared_mixed_chroma_ref_forces_inter()
+    );
+
+    let (f, lr, cr) = (
+        frame(BLOCK_64X64),
+        r64.with_tree_type(Tree::LumaPart),
+        r64.with_tree_type(Tree::ChromaPart),
+    );
+    for (cp, exp) in [(Part::Horz, true), (Part::Vert, false)] {
+        let mut s = SdpPartitionState::default();
+        assert!(s.record_partition(&f, lr, Part::Horz4A));
+        assert_eq!(s.record_partition(&f, cr, cp), exp);
+    }
+    for part in [Part::None, Part::Horz] {
+        let mut s = SdpPartitionState::default();
+        assert!(s.record_partition(&f, lr, part));
+        assert_eq!(s.forced_chroma_partition(&f, cr), Some(part));
+    }
+    let mut s = SdpPartitionState::default();
+    s.record_partition(&f, lr, Part::Split);
+    assert_eq!(s.forced_chroma_partition(&f, cr), None);
+    let mut s = SdpPartitionState::default();
+    s.record_partition(&f, lr, Part::None);
+    assert_eq!(s.forced_chroma_partition(&f, lr), None);
+    assert_eq!(
+        s.forced_chroma_partition(
+            &f,
+            root_call(BLOCK_128X128).with_tree_type(Tree::ChromaPart)
+        ),
+        None
+    );
+    let mut inter = f;
+    inter.frame_is_intra = false;
+    assert_eq!(s.forced_chroma_partition(&inter, cr), None);
+
+    let cr_nocfl = cr.with_cfl_allowed_in_sdp(false);
+    let cr_ch = child_calls(
+        cr_nocfl,
+        cr_nocfl.own_chroma_ref(),
+        Part::Vert,
+        valid_subsize(Part::Vert, cr_nocfl.b_size).unwrap(),
+        &f,
+        false,
+    )
+    .unwrap();
+    assert!(cr_ch.as_slice().iter().all(|c| !c.cfl_allowed_in_sdp()));
+
+    for (part, b_size, exp) in [
+        (Part::Horz, BLOCK_32X32, &[(0, 0), (4, 0)][..]),
+        (Part::Vert, BLOCK_32X32, &[(0, 0), (0, 4)]),
+        (
+            Part::Split,
+            BLOCK_128X128,
+            &[(0, 0), (0, 16), (16, 0), (16, 16)],
+        ),
+        (Part::Horz3, BLOCK_32X32, &[(0, 0), (2, 0), (2, 4), (6, 0)]),
+        (Part::Vert3, BLOCK_32X32, &[(0, 0), (0, 2), (4, 2), (0, 6)]),
+        (Part::Horz4A, BLOCK_32X32, &[(0, 0), (1, 0), (3, 0), (7, 0)]),
+        (Part::Horz4B, BLOCK_32X32, &[(0, 0), (1, 0), (5, 0), (7, 0)]),
+        (Part::Vert4A, BLOCK_32X32, &[(0, 0), (0, 1), (0, 3), (0, 7)]),
+        (Part::Vert4B, BLOCK_32X32, &[(0, 0), (0, 1), (0, 5), (0, 7)]),
+    ] {
+        let call = root_call(b_size);
+        let sub = valid_subsize(part, call.b_size).unwrap();
+        let pos: Vec<_> = child_calls(
+            call,
+            call.own_chroma_ref(),
+            part,
+            sub,
+            &frame(b_size),
+            false,
+        )
+        .unwrap()
+        .as_slice()
+        .iter()
+        .map(|c| (c.r(), c.c()))
+        .collect();
+        assert_eq!(pos.as_slice(), exp);
+    }
+
+    let bounds = TilePartitionBounds {
+        mi_row_start: 16,
+        mi_row_end: 80,
+        mi_col_start: 16,
+        mi_col_end: 80,
+    };
+    for (r, c, u, l) in [
+        (16, 16, false, false),
+        (16, 20, false, true),
+        (20, 16, true, false),
+        (20, 20, true, true),
+    ] {
+        let call = TilePartitionCall::root(r, c, bs(BLOCK_32X32), true);
+        assert_eq!((bounds.avail_u(call), bounds.avail_l(call)), (u, l));
+    }
+
+    let payload = [0xFF, 0xFF];
+    let wu = make_work_unit(&payload, CdfUpdateMode::Enabled);
+    let mut edge_f = frame(BLOCK_32X32);
+    edge_f.mi_cols = 4;
+    let mut sym = sym_at(&payload, wu.tile_byte_span().start, CdfUpdateMode::Enabled);
+    assert_eq!(
+        (
+            read_frontier_partition_decision(
+                root_call(BLOCK_32X32),
+                edge_f,
+                TilePartitionBounds::from_work_unit(&wu),
+                &context_of(64, BLOCK_64X64),
+                None,
+                &mut FrameCdfSubset::from_defaults().tile_copy(),
+                &mut sym
+            )
+            .unwrap(),
+            sym.symbol_count(),
+        ),
+        (Part::Vert, 0)
+    );
+
+    let p2 = [0xFF, 0x00, 0x80];
+    let wu2 = make_work_unit_at(&p2, CdfUpdateMode::Enabled, 16..160, 16..160);
+    let mut f256 = frame(BLOCK_128X128);
+    (f256.mi_rows, f256.mi_cols) = (256, 256);
+    assert_eq!(
+        read_frontier_partition_decision(
+            TilePartitionCall::root(16, 16, bs(BLOCK_128X128), true),
+            f256,
+            TilePartitionBounds::from_work_unit(&wu2),
+            &context_of(256, BLOCK_128X128),
+            None,
+            &mut FrameCdfSubset::from_defaults().tile_copy(),
+            &mut sym_at(&p2, wu2.tile_byte_span().start, CdfUpdateMode::Enabled)
+        )
+        .unwrap(),
+        Part::Split
+    );
+
+    assert_eq!(
+        (
+            partition_cdf_plane(Tree::Shared),
+            partition_cdf_plane(Tree::LumaPart),
+            partition_cdf_plane(Tree::ChromaPart)
+        ),
+        (0, 0, 1)
+    );
     assert!(matches!(
         checked_add("r", usize::MAX, 1).unwrap_err(),
         TilePartitionTraversalError::CoordinateOverflow {
@@ -1378,44 +938,350 @@ fn arithmetic_and_invalid_subsize_errors_are_typed() {
 }
 
 #[test]
-fn max_tile_partition_steps_limit_bounds_frontier_steps() {
-    let payload = [0xFF, 0x00, 0x80];
-    let mut wu = make_work_unit(&payload, CdfUpdateMode::Enabled);
-    let err = run_first_superblock(
-        &payload,
-        &mut wu,
-        frame(BLOCK_32X32),
-        DecodeLimits::unlimited().with_max_tile_partition_steps(DecodeLimitThreshold::Max(1)),
-    )
-    .err()
-    .unwrap();
-    assert_step_limit(err, 2);
-}
+fn cursor_extended_sdp_bru_lr_gates_and_limits() {
+    let (frontiers, mut output) = run_sb(&[0x00, 0x80], CdfUpdateMode::Enabled, frame(BLOCK_32X32));
+    let c = &frontiers[0];
+    assert_eq!(
+        (
+            frontiers.len(),
+            c.frontier.r,
+            c.frontier.c,
+            c.frontier.b_size.index(),
+            c.symbol_count,
+            c.symbol_checkpoint.symbol_count
+        ),
+        (1, 0, 0, BLOCK_32X32, 1, 1)
+    );
+    assert_eq!(c.symbol_checkpoint, output.symbols.checkpoint());
+    let mut row = DEFAULT_Y_MODE_SET_CDF;
+    assert_eq!(
+        (
+            output.symbols.read_symbol_u16(&mut row).unwrap().get(),
+            output.symbols.symbol_count()
+        ),
+        (0, 2)
+    );
 
-#[test]
-fn max_tile_count_limit_does_not_bound_frontier_steps() {
-    let payload = [0xFF, 0x00, 0x80];
-    let mut wu = make_work_unit(&payload, CdfUpdateMode::Enabled);
-    let (frontiers, _) = run_first_superblock(
-        &payload,
-        &mut wu,
+    let (f4, _) = run_sb(&[0x80], CdfUpdateMode::Enabled, frame(BLOCK_4X4));
+    assert_eq!(
+        (
+            f4.len(),
+            f4[0].frontier.b_size.index(),
+            f4[0].frontier.chroma_offset,
+            f4[0].frontier.has_chroma
+        ),
+        (1, BLOCK_4X4, true, true)
+    );
+
+    let r128 = root_call(BLOCK_128X128);
+    let sub128 = valid_subsize(Part::Split, r128.b_size).unwrap();
+    let mut f_sdp = frame(BLOCK_128X128);
+    f_sdp.enable_sdp = true;
+    let c0 = child_calls(
+        r128,
+        r128.own_chroma_ref(),
+        Part::Split,
+        sub128,
+        &f_sdp,
+        false,
+    )
+    .unwrap()
+    .as_slice()[0];
+    assert!(c0.b_size.index() == BLOCK_64X64 && is_intra_sdp_shared_root(&f_sdp, c0));
+
+    let mut f_ext = frame(BLOCK_128X128);
+    (f_ext.enable_extended_sdp, f_ext.frame_is_intra) = (true, false);
+    let ce = child_calls(
+        r128,
+        r128.own_chroma_ref(),
+        Part::Split,
+        sub128,
+        &f_ext,
+        false,
+    )
+    .unwrap()
+    .as_slice()[0];
+    assert!(
+        ce.b_size.index() == BLOCK_64X64
+            && ce.extended_sdp_allowed()
+            && should_read_extended_sdp_region_type(&f_ext, ce, Part::Horz, true)
+    );
+
+    let mut f_rsdp = frame(BLOCK_64X64);
+    f_rsdp.enable_sdp = true;
+    let (fl, ol) = run_sb(&[0x00, 0x80], CdfUpdateMode::Enabled, f_rsdp);
+    assert_eq!(
+        (
+            fl[0].frontier.b_size.index(),
+            fl[0].frontier.has_chroma,
+            ol.symbols.symbol_count()
+        ),
+        (BLOCK_64X64, false, 1)
+    );
+
+    let mut f_iesdp = frame(BLOCK_32X32);
+    f_iesdp.enable_extended_sdp = true;
+    let (fi, oi) = run_sb(&[0x00, 0x80], CdfUpdateMode::Enabled, f_iesdp);
+    assert_eq!(
+        (fi[0].frontier.b_size.index(), oi.symbols.symbol_count()),
+        (BLOCK_32X32, 1)
+    );
+
+    for (sb_size, mut call, part, bru, reg, exp) in [
+        (
+            BLOCK_32X32,
+            root_call(BLOCK_32X32),
+            Part::Horz,
+            true,
+            MIXED_REGION,
+            0,
+        ),
+        (
+            BLOCK_64X64,
+            extended_sdp_child(BLOCK_32X32, BLOCK_64X64, Tree::Shared, true),
+            Part::Horz,
+            true,
+            MIXED_REGION,
+            1,
+        ),
+        (
+            BLOCK_128X128,
+            extended_sdp_child(BLOCK_32X32, BLOCK_128X128, Tree::Shared, true),
+            Part::Vert,
+            false,
+            INTRA_REGION,
+            0,
+        ),
+    ] {
+        let p = encode_symbol_sequence(&[(S::RegionType { ctx: 2 }, reg)]);
+        let mut sym = sym_at(&p, ByteOffset::new(0), CdfUpdateMode::Disabled);
+        let mut cdfs = FrameCdfSubset::from_defaults().tile_copy();
+        let mut facts = frame(sb_size);
+        (facts.enable_extended_sdp, facts.frame_is_intra) = (true, false);
+        let using =
+            read_extended_sdp_region_type(&facts, &mut call, part, bru, &mut cdfs, &mut sym)
+                .unwrap();
+        assert_eq!(
+            (
+                using,
+                call.tree_type(),
+                call.intra_region(),
+                sym.symbol_count()
+            ),
+            (false, Tree::Shared, false, exp)
+        );
+    }
+
+    let child32 = extended_sdp_child(BLOCK_32X32, BLOCK_128X128, Tree::Shared, true);
+    for (p, exp) in [
+        (Part::Horz, true),
+        (Part::Vert, true),
+        (Part::Horz3, true),
+        (Part::Vert3, true),
+        (Part::None, false),
+        (Part::Split, false),
+        (Part::Horz4A, false),
+        (Part::Horz4B, false),
+        (Part::Vert4A, false),
+        (Part::Vert4B, false),
+    ] {
+        assert_eq!(
+            should_read_extended_sdp_region_type(&f_ext, child32, p, true),
+            exp
+        );
+    }
+    assert!(!should_read_extended_sdp_region_type(
+        &f_ext,
+        child32,
+        Part::Horz,
+        false
+    ));
+    assert!(!should_read_extended_sdp_region_type(
+        &f_ext,
+        r128,
+        Part::Horz,
+        true
+    ));
+    assert!(!should_read_extended_sdp_region_type(
+        &f_ext,
+        extended_sdp_child(BLOCK_32X32, BLOCK_128X128, Tree::LumaPart, true),
+        Part::Horz,
+        true
+    ));
+    assert!(!should_read_extended_sdp_region_type(
+        &f_ext,
+        extended_sdp_child(BLOCK_32X32, BLOCK_128X128, Tree::Shared, false),
+        Part::Horz,
+        true
+    ));
+    for (sz, exp) in [
+        (BLOCK_8X8, true),
+        (BLOCK_64X64, true),
+        (BLOCK_8X4, false),
+        (BLOCK_128X64, false),
+    ] {
+        assert_eq!(
+            should_read_extended_sdp_region_type(
+                &f_ext,
+                extended_sdp_child(sz, BLOCK_128X128, Tree::Shared, true),
+                Part::Vert,
+                true
+            ),
+            exp
+        );
+    }
+    let (mut intra_f, mut off_f) = (f_ext, f_ext);
+    (intra_f.frame_is_intra, off_f.enable_extended_sdp) = (true, false);
+    assert!(!should_read_extended_sdp_region_type(
+        &intra_f,
+        child32,
+        Part::Horz,
+        true
+    ));
+    assert!(!should_read_extended_sdp_region_type(
+        &off_f,
+        child32,
+        Part::Horz,
+        true
+    ));
+
+    let mixed_syms = [
+        (REGION_64X32, MIXED_REGION),
+        (REGION_32X32, MIXED_REGION),
+        (RECT_32X16, 1),
+        (EXT_32X16, 0),
+        (REGION_32X16, MIXED_REGION),
+        (REGION_32X16, MIXED_REGION),
+        (SPLIT_16X8, 0),
+        (REGION_32X16, MIXED_REGION),
+        (SPLIT_16X8, 0),
+    ];
+    let p_mix = delta_q_terminated(&mixed_syms);
+    let (lm, mut om) = walk_edge_superblock(true, &p_mix);
+    assert_eq!(
+        lm.iter().map(leaf_shape).collect::<Vec<_>>(),
+        [(7, 0, BLOCK_16X8, false), (9, 4, BLOCK_16X8, false)]
+    );
+    assert!(
+        lm.iter()
+            .all(|l| l.frontier.part == DecodeBlockPart::Shared)
+    );
+    assert_walk_end(&mut om, mixed_syms.len());
+
+    let no_ext_syms = [
+        (RECT_32X16, 1),
+        (EXT_32X16, 0),
+        (SPLIT_16X8, 0),
+        (SPLIT_16X8, 0),
+    ];
+    let p_no = delta_q_terminated(&no_ext_syms);
+    let (ln, mut on) = walk_edge_superblock(false, &p_no);
+    assert_eq!(
+        ln.iter().map(leaf_shape).collect::<Vec<_>>(),
+        [(3, 0, BLOCK_16X8, false), (4, 4, BLOCK_16X8, false)]
+    );
+    assert_walk_end(&mut on, no_ext_syms.len());
+
+    let (le, oe) = walk_edge_superblock(true, &[]);
+    assert!(le[0].symbol_count >= 1 && oe.symbols.exit_symbol().is_err());
+
+    let p_sup = delta_q_terminated(&[(S::BruMode, 1)]);
+    let (ls, mut os) = walk_bru_superblock(true, &p_sup);
+    assert!(!ls[0].frontier.bru_active());
+    assert_walk_end(&mut os, 1);
+    let (_, ob) = walk_bru_superblock(true, &[]);
+    assert!(ob.symbols.symbol_count() >= 1 && ob.symbols.exit_symbol().is_err());
+
+    let mut f_unsup = frame(BLOCK_32X32);
+    f_unsup.loop_restoration = LrState::UnsupportedReadLrSyntax;
+    assert_cursor_unsupported(
+        f_unsup,
+        TilePartitionTraversalUnsupported::ReadLoopRestoration,
+    );
+
+    let payload = [0x00, 0x00, 0x80];
+    let mut wu_bad = make_work_unit(&payload, CdfUpdateMode::Enabled);
+    wu_bad
+        .cdf_mut()
+        .tile_cdfs_mut()
+        .with_row_mut(S::UseWienerNs, |r| r[1] = u16::MAX)
+        .unwrap();
+    let mut f_wn = frame(BLOCK_32X32);
+    f_wn.loop_restoration = luma_lr(LrTool::WienerNs, true, 256);
+    assert!(matches!(
+        run_first_superblock(&payload, &mut wu_bad, f_wn, DecodeLimits::DEFAULT)
+            .err()
+            .unwrap(),
+        GeneralIntraTreeWalkError::Traversal(TilePartitionTraversalError::LoopRestorationSymbol(
+            splot_core::Error::InvalidSymbolCdf { .. }
+        ))
+    ));
+
+    let mut f_pc = frame(BLOCK_32X32);
+    f_pc.loop_restoration = luma_lr(LrTool::PcWiener, false, 256);
+    let (_, out_pc) = run_sb(&[0xFF, 0x00, 0x80], CdfUpdateMode::Enabled, f_pc);
+    assert_eq!(out_pc.storage.active_source_blocks.len(), 5);
+    assert!(
+        out_pc
+            .storage
+            .active_source_blocks
+            .iter()
+            .all(|b| b.restoration_type == LrUnitRestorationType::PcWiener)
+    );
+
+    let p_dis = [0x00, 0x80];
+    let mut wu_dis = make_work_unit(&p_dis, CdfUpdateMode::Disabled);
+    let before = wu_dis.cdf().tile_cdfs().clone();
+    let (_, out_dis) = run_first_superblock(
+        &p_dis,
+        &mut wu_dis,
+        frame(BLOCK_32X32),
+        DecodeLimits::DEFAULT,
+    )
+    .unwrap();
+    assert_eq!(
+        (out_dis.symbols.symbol_count(), wu_dis.cdf().tile_cdfs()),
+        (1, &before)
+    );
+
+    let wu_ok = make_work_unit(&p_dis, CdfUpdateMode::Enabled);
+    for (ext, intra) in [(true, false), (false, false)] {
+        let mut f_ok = frame(BLOCK_32X32);
+        (f_ok.enable_extended_sdp, f_ok.frame_is_intra) = (ext, intra);
+        assert!(
+            GeneralIntraPartitionTreeCursor::new_with_bytes(
+                &wu_ok,
+                &p_dis,
+                f_ok,
+                DecodeLimits::DEFAULT,
+                TileTraversalStorage::default()
+            )
+            .is_ok()
+        );
+    }
+
+    let p_lim = [0xFF, 0x00, 0x80];
+    let mut wu_l1 = make_work_unit(&p_lim, CdfUpdateMode::Enabled);
+    assert_step_limit(
+        run_first_superblock(
+            &p_lim,
+            &mut wu_l1,
+            frame(BLOCK_32X32),
+            DecodeLimits::unlimited().with_max_tile_partition_steps(DecodeLimitThreshold::Max(1)),
+        )
+        .err()
+        .unwrap(),
+        2,
+    );
+    let mut wu_l2 = make_work_unit(&p_lim, CdfUpdateMode::Enabled);
+    let (flim, _) = run_first_superblock(
+        &p_lim,
+        &mut wu_l2,
         frame(BLOCK_32X32),
         DecodeLimits::unlimited()
             .with_max_tile_count(DecodeLimitThreshold::Max(1))
             .with_max_tile_partition_steps(DecodeLimitThreshold::Max(64)),
     )
     .unwrap();
-    assert!(frontiers.len() > 1);
-}
-
-#[test]
-fn partition_cdf_plane_matches_avm_chroma_part_plane_one() {
-    assert_eq!(
-        (
-            partition_cdf_plane(Tree::Shared),
-            partition_cdf_plane(Tree::LumaPart),
-            partition_cdf_plane(Tree::ChromaPart)
-        ),
-        (0, 0, 1)
-    );
+    assert!(flim.len() > 1);
 }

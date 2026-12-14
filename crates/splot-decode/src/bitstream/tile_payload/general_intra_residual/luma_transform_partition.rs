@@ -10,7 +10,6 @@ use super::{
     invalid_reconstruction_state_error,
 };
 
-// AV2 § 5.20.6.3 (`docs/spec/av2/1.0.0/05-syntax-structures.md`) emits at most five units.
 pub(super) const MAX_LUMA_TRANSFORM_PARTITION_UNITS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,7 +42,6 @@ struct Unit {
 
 type Layout = Result<([Unit; MAX_LUMA_TRANSFORM_PARTITION_UNITS], u8), [u8; 2]>;
 
-// (x, y, width, height) in quarters of the parent transform, in syntax order.
 const PARTITIONS: [&[[u8; 4]]; 8] = [
     &[[0, 0, 4, 4]],
     &[[0, 0, 2, 2], [2, 0, 2, 2], [0, 2, 2, 2], [2, 2, 2, 2]],
