@@ -1635,17 +1635,6 @@ const fn intra_ist_can_read_sec_tx_type(luma_tx_type: usize) -> bool {
     matches!(luma_tx_type, DCT_DCT | ADST_ADST)
 }
 
-pub fn intra_ist_most_probable_stx_selector(
-    tx_size: usize,
-    luma_tx_type: usize,
-) -> Result<TileCdfSelector, GeneralIntraResidualError> {
-    Ok(if most_probable_stx_uses_adst(tx_size, luma_tx_type)? {
-        TileCdfSelector::MostProbableStxSetAdst
-    } else {
-        TileCdfSelector::MostProbableStxSet
-    })
-}
-
 fn most_probable_stx_uses_adst(
     tx_size: usize,
     luma_tx_type: usize,

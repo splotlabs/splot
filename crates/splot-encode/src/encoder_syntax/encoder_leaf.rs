@@ -43,7 +43,7 @@ use splot_decode::codec_shared::prediction::inter::block::{
     block_chroma_subsampling, compound_path, derived_tip_reference_pair, explicit_bawp_context,
     frame_mv_precision, frame_temporal_first, frame_uses_temporal_mvs, global_motion_warp,
     inter_skip_txfm_ctx, interintra, interp_filter_no_neighbour_ctx, intrabc as decode_intrabc,
-    is_comp_ref_allowed, parsed_inter_block, prediction, residual, resolve, sequence_drl_reorder,
+    is_comp_ref_allowed, prediction, residual, resolve, sequence_drl_reorder,
     single_inter_needs_interp_filter, skip_segment_reference, temporal_projection_config,
     tile_neighbour_availability, tip,
 };
@@ -1229,7 +1229,13 @@ impl EncoderInterTile {
             },
             optflow_distances,
             compound_blend: blend,
-            ..parsed_inter_block(block.ref_frame0, block.ref_frame1, interp)
+            ref_frame0: block.ref_frame0,
+            ref_frame1: block.ref_frame1,
+            mv: MotionVector::ZERO,
+            mv1: MotionVector::ZERO,
+            interp,
+            warp_params: [None, None],
+            residual: None,
         };
         let syntax = InterBlockSyntax {
             motion: syntax,

@@ -824,19 +824,11 @@ fn tx_type_tables_ist_domains_and_staged_configs() {
                 }
             }
         }
-        let exp_stx = if w >= 8 && h >= 8 {
-            TileCdfSelector::MostProbableStxSetAdst
-        } else {
-            TileCdfSelector::MostProbableStxSet
-        };
         assert_eq!(
-            intra_ist_most_probable_stx_selector(tx, ADST_ADST).unwrap(),
-            exp_stx
+            most_probable_stx_uses_adst(tx, ADST_ADST).unwrap(),
+            w >= 8 && h >= 8
         );
-        assert_eq!(
-            intra_ist_most_probable_stx_selector(tx, DCT_DCT).unwrap(),
-            TileCdfSelector::MostProbableStxSet
-        );
+        assert!(!most_probable_stx_uses_adst(tx, DCT_DCT).unwrap());
     }
     for (mode, row) in INV_MOST_PROBABLE_STX_MAPPING.iter().enumerate() {
         for set in 0..row.len() {

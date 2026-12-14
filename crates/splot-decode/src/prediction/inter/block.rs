@@ -1960,36 +1960,6 @@ fn decode_block(
     .map(store_inter)
 }
 
-/// An encoder candidate's block before § 7.12 resolution writes its motion.
-pub const fn parsed_inter_block(
-    ref_frame0: i8,
-    ref_frame1: Option<i8>,
-    interp: ReconInterpolationFilter,
-) -> InterBlock {
-    InterBlock {
-        ref_frame0,
-        ref_frame1,
-        mv: MotionVector::ZERO,
-        mv1: MotionVector::ZERO,
-        interp,
-        warp_params: [None, None],
-        bawp: BawpSyntax {
-            enabled: false,
-            explicit: false,
-            explicit_scale_positive: false,
-            list_index: 0,
-            ref_dist_gt4: false,
-            chroma: false,
-            avail_up: false,
-            avail_left: false,
-        },
-        interintra: None,
-        compound_blend: mc::CompoundBlend::average_with_implicit_mask(false),
-        optflow_distances: None,
-        residual: None,
-    }
-}
-
 #[expect(clippy::too_many_arguments)]
 fn finish_inter_leaf(
     work_unit: &mut DecodeTileWorkUnit,

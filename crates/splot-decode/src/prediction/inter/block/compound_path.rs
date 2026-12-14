@@ -1618,6 +1618,7 @@ fn compound_references_same_side(
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_wedge() {
