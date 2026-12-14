@@ -190,36 +190,116 @@ fn ext_warp_and_validation_match_oracle() {
     let mut seed = 0x55aa_99ccu32;
     let (rw, rh) = (32usize, 32usize);
     for bd in [BitDepth::Eight, BitDepth::Ten] {
-        let samples = fill_plane(rw * rh, bd.max_sample(), 3, &mut seed);
-        let plane = crate::Plane::from_vec(
-            crate::PlaneSize::new(rw, rh).unwrap(),
-            rw,
-            crate::PlaneRect::new(0, 0, rw, rh).unwrap(),
-            samples,
-        )
-        .unwrap();
-        let view = plane.as_plane_ref();
-        for (sx, sy) in [
-            (1 << REF_SCALE_SHIFT, 1 << REF_SCALE_SHIFT),
-            (1 << (REF_SCALE_SHIFT - 1), (3 << (REF_SCALE_SHIFT - 1))),
-            (2 << REF_SCALE_SHIFT, 1 << REF_SCALE_SHIFT),
-        ] {
-            for (bx, by) in [(0, 0), (8, 8)] {
-                let mut params = default_params(bx, by, rw as i32, rh as i32);
-                params.warp_params = [12_345, -23_456, (1 << 16) + 900, -700, 500, (1 << 16) - 800];
-                params.reference_scale_x = sx;
-                params.reference_scale_y = sy;
-                params.bit_depth = bd;
-                for compound in [false, true] {
-                    let got = ext_warp_predict_unit_with(backend, &view, &params, 1, 1, compound)
+        for kind in [2, 3] {
+            let samples = fill_plane(rw * rh, bd.max_sample(), kind, &mut seed);
+            let plane = crate::Plane::from_vec(
+                crate::PlaneSize::new(rw, rh).unwrap(),
+                rw,
+                crate::PlaneRect::new(0, 0, rw, rh).unwrap(),
+                samples,
+            )
+            .unwrap();
+            let view = plane.as_plane_ref();
+            for (sx, sy) in [
+                (1 << REF_SCALE_SHIFT, 1 << REF_SCALE_SHIFT),
+                (1 << (REF_SCALE_SHIFT - 1), (3 << (REF_SCALE_SHIFT - 1))),
+                (2 << REF_SCALE_SHIFT, 1 << REF_SCALE_SHIFT),
+            ] {
+                for (bx, by) in [(0, 0), (8, 8)] {
+                    let mut params = default_params(bx, by, rw as i32, rh as i32);
+                    params.warp_params =
+                        [12_345, -23_456, (1 << 16) + 900, -700, 500, (1 << 16) - 800];
+                    params.reference_scale_x = sx;
+                    params.reference_scale_y = sy;
+                    params.bit_depth = bd;
+                    for compound in [false, true] {
+                        let got =
+                            ext_warp_predict_unit_with(backend, &view, &params, 1, 1, compound)
+                                .unwrap();
+                        let shift = if compound {
+                            INTER_ROUND1_COMPOUND
+                        } else {
+                            INTER_ROUND1_NON_COMPOUND
+                        };
+                        let want = oracle::extended(&view, &params, 1, 1, shift);
+                        assert_eq!(got, want);
+                    }
+                    for [bw, bh] in [[8usize, 4], [4, 8]] {
+                        let stride = bw + 3;
+                        let mut got_u16 = vec![0x5Au16; bh * stride];
+                        let mut want_u16 = vec![0x5Au16; bh * stride];
+                        let mut got_comp = vec![0i32; bw * bh];
+                        let mut want_comp = vec![0i32; bw * bh];
+                        for i4 in 0..bh / 4 {
+                            for j4 in 0..bw / 4 {
+                                let nc = oracle::extended(
+                                    &view,
+                                    &params,
+                                    i4,
+                                    j4,
+                                    INTER_ROUND1_NON_COMPOUND,
+                                );
+                                let cp =
+                                    oracle::extended(&view, &params, i4, j4, INTER_ROUND1_COMPOUND);
+                                for r in 0..4 {
+                                    for c in 0..4 {
+                                        want_u16[(i4 * 4 + r) * stride + j4 * 4 + c] = nc[r * 4 + c]
+                                            .clamp(0, i32::from(bd.max_sample()))
+                                            as u16;
+                                        want_comp[(i4 * 4 + r) * bw + j4 * 4 + c] = cp[r * 4 + c];
+                                    }
+                                }
+                            }
+                        }
+                        let bounds = |_, _| [0, 0, rw as i32 - 1, rh as i32 - 1];
+                        ext_warp_predict_block_with(
+                            backend,
+                            &view,
+                            &params,
+                            [bw, bh],
+                            bounds,
+                            ExtWarpOutput::Clipped {
+                                output: &mut got_u16,
+                                stride,
+                            },
+                        )
                         .unwrap();
-                    let shift = if compound {
-                        INTER_ROUND1_COMPOUND
-                    } else {
-                        INTER_ROUND1_NON_COMPOUND
-                    };
-                    let want = oracle::extended(&view, &params, 1, 1, shift);
-                    assert_eq!(got, want);
+                        assert_eq!(got_u16, want_u16);
+                        ext_warp_predict_block_with(
+                            backend,
+                            &view,
+                            &params,
+                            [bw, bh],
+                            bounds,
+                            ExtWarpOutput::Compound(&mut got_comp),
+                        )
+                        .unwrap();
+                        assert_eq!(got_comp, want_comp);
+                        if bd == BitDepth::Eight {
+                            let u8_samples: Vec<u8> = plane.as_plane_ref().rows_from(0).unwrap().0
+                                [..rw * rh]
+                                .iter()
+                                .map(|&v| v as u8)
+                                .collect();
+                            let u8_view =
+                                crate::PlaneSlice::from_contiguous(&u8_samples, rw, rh).unwrap();
+                            let mut got_u8 = vec![0x5Au8; bh * stride];
+                            ext_warp_predict_block_with(
+                                backend,
+                                &u8_view,
+                                &params,
+                                [bw, bh],
+                                bounds,
+                                ExtWarpOutput::Clipped {
+                                    output: &mut got_u8,
+                                    stride,
+                                },
+                            )
+                            .unwrap();
+                            let want_u8: Vec<u8> = want_u16.iter().map(|&v| v as u8).collect();
+                            assert_eq!(got_u8, want_u8);
+                        }
+                    }
                 }
             }
         }

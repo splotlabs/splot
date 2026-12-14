@@ -240,9 +240,9 @@ pub use secondary_transform::{
 /// `splot-tables` directly.
 pub use splot_tables::tables::quantizer::QM_OFFSET;
 pub use subpel_mc::{
-    BilinearOverlapCarry, CellPlacement, CompoundCells, CompoundPredictor, InterpolationFilter,
-    REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SubpelPredictParams, UnscaledPut,
-    bilinear_blend_rows, refinemv_area_sad_u8_with, refinemv_search_windows_with,
+    BilinearOverlapCarry, CellPlacement, CompoundCells, CompoundPredictor, HorizontalFilter,
+    InterpolationFilter, REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SubpelPredictParams,
+    UnscaledPut, bilinear_blend_rows, refinemv_area_sad_u8_with, refinemv_search_windows_with,
     subpel_compound_block_with, subpel_compound_cells_with,
     subpel_predict_12x12_bilinear_overlap_into_with, subpel_predict_bilinear_u8_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,

@@ -1103,3 +1103,6 @@ fn entropy_keeps_the_chroma_pair_type_unassigned_to_either_transform() {
         );
     }
 }
+
+#[path = "block_evidence/prediction.rs"]
+mod prediction;
