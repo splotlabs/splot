@@ -3,12 +3,15 @@
 
 use splot_core::headers::frame::{CcsoPlaneParams, FrameHeaderCore, ccso_quant_step};
 pub use splot_recon::CCSO_OFFSET;
-use splot_recon::{
-    BitDepth, CCSO_LUT_LEN, CcsoRowConfig, CcsoUnitPlanes, PlaneId, ReconSample,
-    ccso_filter_unit_with,
-};
+use splot_recon::{BitDepth, CCSO_LUT_LEN, CcsoRowConfig, CcsoUnitPlanes, PlaneId, ReconSample};
 
 use super::cdef::{PlaneStrip, PlaneStripMut};
+#[cfg(feature = "block-evidence")]
+use crate::block_evidence::{BlockEvidenceState, CcsoEvidence};
+#[cfg(not(feature = "block-evidence"))]
+use splot_recon::ccso_filter_unit_with;
+#[cfg(feature = "block-evidence")]
+use splot_recon::{CcsoProbe, ccso_filter_unit_observed_with as ccso_filter_unit_with};
 
 const MI_SIZE: usize = 4;
 const CCSO_PLANES: usize = 3;
@@ -228,6 +231,7 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
     tile_starts: Option<(&[u32], &[u32])>,
     bru_modes: Option<&crate::filters::bru::BruModeMap>,
     lossless_saved: &mut Vec<T>,
+    #[cfg(feature = "block-evidence")] capture: Option<&BlockEvidenceState>,
 ) -> Result<(), CcsoError> {
     for (plane, (prepared, destination)) in config.planes.iter().zip(dst.iter_mut()).enumerate() {
         if let Some(prepared) = prepared
@@ -244,6 +248,8 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
                 tile_starts,
                 bru_modes,
                 lossless_saved,
+                #[cfg(feature = "block-evidence")]
+                capture,
             )?;
         }
     }
@@ -263,6 +269,7 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
     tile_starts: Option<(&[u32], &[u32])>,
     bru_modes: Option<&crate::filters::bru::BruModeMap>,
     lossless_saved: &mut Vec<D>,
+    #[cfg(feature = "block-evidence")] capture: Option<&BlockEvidenceState>,
 ) -> Result<(), CcsoError> {
     let destination_end_y = destination.end_y();
     if destination.width == 0
@@ -279,6 +286,8 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
     }
 
     let plane_id = [PlaneId::Y, PlaneId::U, PlaneId::V][plane.min(2)];
+    #[cfg(feature = "block-evidence")]
+    let selected = capture.and_then(|state| Some((state, state.ccso_point(plane_id)?)));
     let sub_x = config.row.sub_x;
     let step =
         |blk: usize, sub: usize| bru_modes.map_or(blk, |m| blk.min((m.sb_samples() >> sub).max(1)));
@@ -307,6 +316,16 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
             let (enabled, clamp) = unit(x);
             next = x.saturating_add(step_w);
             if !enabled {
+                #[cfg(feature = "block-evidence")]
+                if let Some((state, point)) = selected
+                    && (x..next).contains(&point.x())
+                    && (destination.origin_y.max(y)
+                        ..destination_end_y.min(y.saturating_add(step_h)))
+                        .contains(&point.y())
+                    && bru_modes.is_none_or(|m| m.active(mi_row, (x << sub_x) / MI_SIZE))
+                {
+                    state.record_ccso(CcsoEvidence::UnitDisabled);
+                }
                 continue;
             }
             while next < width && unit(next) == (true, clamp) {
@@ -355,6 +374,16 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                     curr_luma.rows,
                 ),
             };
+            #[cfg(feature = "block-evidence")]
+            let mut probe = selected.and_then(|(state, point)| {
+                let (px, py) = (point.x(), point.y());
+                ((x_span.0..x_span.1).contains(&px)
+                    && (y_span.0..y_span.1).contains(&py)
+                    && !lossless_grid.is_some_and(|g| {
+                        g.plane_sample_lossless(plane_id, px, py, sub_x, config.sub_y)
+                    }))
+                .then(|| (state, CcsoProbe::new(px, py)))
+            });
             if !ccso_filter_unit_with(
                 backend,
                 &mut planes,
@@ -365,10 +394,18 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                 config.sub_y,
                 config.bo_only,
                 &config.row,
+                #[cfg(feature = "block-evidence")]
+                probe.as_mut().map(|(_, p)| p),
             ) {
                 return Err(CcsoError::Geometry);
             }
             lossless(true, destination)?;
+            #[cfg(feature = "block-evidence")]
+            if let Some((state, probe)) = probe
+                && let Some(sample) = probe.sample()
+            {
+                state.record_ccso(CcsoEvidence::Applied(sample));
+            }
         }
     }
     Ok(())

@@ -1335,6 +1335,8 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     self.tile_starts(),
                     self.filter_records.bru_modes.as_deref(),
                     scratch.lossless_saved.get::<T>(),
+                    #[cfg(feature = "block-evidence")]
+                    None,
                 )
                 .map_err(|e| ccso_filter_error(&e))?;
             }
@@ -1429,6 +1431,8 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 self.tile_starts(),
                 self.filter_records.bru_modes.as_deref(),
                 scratch.lossless_saved.get::<T>(),
+                #[cfg(feature = "block-evidence")]
+                self.stage_capture.as_deref(),
             )
             .map_err(|e| ccso_filter_error(&e))?;
         }

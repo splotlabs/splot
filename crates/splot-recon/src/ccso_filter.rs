@@ -64,6 +64,101 @@ type CcsoUnitBounds = (
     bool,
 );
 
+/// One deblocked luma read after tile or frame extension, before CDEF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CcsoLuma {
+    /// Luma column.
+    pub x: usize,
+    /// Luma row.
+    pub y: usize,
+    /// Native sample value.
+    pub value: u16,
+}
+
+/// One § 7.19.1 CCSO lookup in the SIMD filter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct CcsoSample {
+    /// Destination value after CDEF, before the offset.
+    pub input: u16,
+    /// Center of the luma classifier.
+    pub center: CcsoLuma,
+    /// Luma reads in classifier order. Absent for band-only filtering.
+    pub taps: Option<[CcsoLuma; 2]>,
+    /// Right shift of the center value for the band.
+    pub band_shift: u8,
+    /// Number of bands per edge class pair.
+    pub bands: usize,
+    /// Intervals per edge. One for band-only, two or three otherwise.
+    pub intervals: usize,
+    /// Edge difference threshold when taps are present.
+    pub quant_step: i32,
+    /// Actual lookup index in (class 0, class 1, band) order.
+    pub index: u8,
+    /// Signed offset in destination sample units after scaling.
+    pub offset: i8,
+}
+
+/// Selects one output position for inspection during CCSO filtering.
+pub struct CcsoProbe {
+    x: usize,
+    y: usize,
+    sample: Option<CcsoSample>,
+}
+
+impl CcsoProbe {
+    /// Selects native destination coordinates.
+    #[must_use]
+    pub const fn new(x: usize, y: usize) -> Self {
+        Self { x, y, sample: None }
+    }
+
+    /// Returns the last successful call's observation if the unit included the point.
+    #[must_use]
+    pub const fn sample(&self) -> Option<CcsoSample> {
+        self.sample
+    }
+}
+/// Applies [`ccso_filter_unit_with`] and observes one lane if selected.
+/// Invalid geometry returns false and clears the previous observation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "same inputs as ccso_filter_unit_with"
+)]
+pub fn ccso_filter_unit_observed_with<D: ReconSample, L: ReconSample>(
+    backend: SimdBackend,
+    planes: &mut CcsoUnitPlanes<'_, D, L>,
+    y_range: (usize, usize),
+    x_range: (usize, usize),
+    luma_y_clamp: (usize, usize),
+    tile_clamp: (usize, usize),
+    sub_y: usize,
+    bo_only: bool,
+    config: &CcsoRowConfig,
+    probe: Option<&mut CcsoProbe>,
+) -> bool {
+    let Some(probe) = probe else {
+        return ccso_filter_unit_with(
+            backend,
+            planes,
+            y_range,
+            x_range,
+            luma_y_clamp,
+            tile_clamp,
+            sub_y,
+            bo_only,
+            config,
+        );
+    };
+    probe.sample = None;
+    let bounds = (y_range, x_range, luma_y_clamp, tile_clamp, sub_y, bo_only);
+    let valid = filter_unit::<_, _, true>(backend, planes, bounds, config, Some(probe));
+    if !valid {
+        probe.sample = None;
+    }
+    valid
+}
+
 /// Applies AV2 § 7.19 CCSO in place to rows `y_range.0..y_range.1`, columns `x_range.0..x_range.1`
 /// of `planes.dst`, reading deblocked luma rows clamped to `luma_y_clamp` and columns clamped to
 /// `tile_clamp`. Returns `false` if geometry or slice lengths are invalid.
@@ -80,6 +175,23 @@ pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
     bo_only: bool,
     config: &CcsoRowConfig,
 ) -> bool {
+    let bounds = (y_range, x_range, luma_y_clamp, tile_clamp, sub_y, bo_only);
+    filter_unit::<_, _, false>(backend, planes, bounds, config, None)
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "specialize the probe at the SIMD dispatch boundary"
+)]
+#[inline(always)]
+fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
+    backend: SimdBackend,
+    planes: &mut CcsoUnitPlanes<'_, D, L>,
+    bounds: CcsoUnitBounds,
+    config: &CcsoRowConfig,
+    probe: Option<&mut CcsoProbe>,
+) -> bool {
+    let (y_range, x_range, luma_y_clamp, tile_clamp, _, _) = bounds;
     let ((dst_w, dst_s, dst_oy), (luma_w, luma_s, _, _)) = (planes.dst_geom, planes.luma_geom);
     if y_range.0 > y_range.1
         || x_range.0 > x_range.1
@@ -99,10 +211,9 @@ pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
     if tile_clamp.1 >= luma_w {
         return false;
     }
-    let bounds = (y_range, x_range, luma_y_clamp, tile_clamp, sub_y, bo_only);
     splot_core::with_simd!(backend, simd => match config.sub_x {
-        0 => ccso_unit_lanes::<_, D, L, 0, 32>(simd, planes, bounds, config),
-        1 => ccso_unit_lanes::<_, D, L, 1, 64>(simd, planes, bounds, config),
+        0 => ccso_unit_lanes::<_, D, L, 0, 32, OBSERVE>(simd, planes, bounds, config, probe),
+        1 => ccso_unit_lanes::<_, D, L, 1, 64, OBSERVE>(simd, planes, bounds, config, probe),
         _ => None,
     })
     .is_some()
@@ -150,11 +261,13 @@ fn ccso_unit_lanes<
     L: ReconSample,
     const SUB_X: usize,
     const WIDE_LUMA: usize,
+    const OBSERVE: bool,
 >(
     simd: S,
     planes: &mut CcsoUnitPlanes<'_, D, L>,
     ((y_start, y_end), (x_start, x_end), (min_ly, max_ly), tile_clamp, sub_y, bo_only): CcsoUnitBounds,
     config: &CcsoRowConfig,
+    mut probe: Option<&mut CcsoProbe>,
 ) -> Option<()> {
     splot_core::in_scope!(simd, {
         let ((dst_w, dst_s, dst_oy), (luma_w, luma_s, luma_oy, luma_rows)) =
@@ -296,6 +409,40 @@ fn ccso_unit_lanes<
         };
 
         let (min, max) = tile_clamp;
+        let mut observe = |x: usize,
+                           y: usize,
+                           rows: [&[L]; 3],
+                           output: &[D],
+                           index: u8x32<S>,
+                           offset: u8x32<S>| {
+            if let Some(p) = probe.as_deref_mut()
+                && p.y == y
+                && p.x >= x
+                && p.x - x < output.len()
+            {
+                let lane = p.x - x;
+                let read = |row: &[L], dx: isize, dy: isize| CcsoLuma {
+                    x: (p.x << SUB_X).saturating_add_signed(dx).clamp(min, max),
+                    y: (p.y << sub_y)
+                        .saturating_add_signed(dy)
+                        .clamp(min_ly, max_ly),
+                    value: row[lane << SUB_X].to_u16(),
+                };
+                let indices: [u8; GROUP] = index.into();
+                let offsets: [u8; GROUP] = offset.into();
+                p.sample = Some(CcsoSample {
+                    input: output[lane].to_u16(),
+                    center: read(rows[0], 0, 0),
+                    taps: has_edges.then(|| [read(rows[1], dx0, dy0), read(rows[2], dx1, dy1)]),
+                    band_shift: config.band_shift,
+                    bands: config.max_band,
+                    intervals: config.max_edge_interval,
+                    quant_step: config.quant_step,
+                    index: indices[lane],
+                    offset: offsets[lane] as i8,
+                });
+            }
+        };
         let radius = dx0.unsigned_abs().max(dx1.unsigned_abs());
         let safe_start = (min + radius).div_ceil(1 << SUB_X);
         let first = if x_start < safe_start {
@@ -356,10 +503,19 @@ fn ccso_unit_lanes<
                     .as_chunks_mut::<GROUP>()
                     .0;
                 for g in 0..groups {
-                    add(
-                        lookup(wide_index(&c_in[g], &r0_in[g], &r1_in[g])?),
-                        &mut dst_in[g],
-                    )?;
+                    let index = wide_index(&c_in[g], &r0_in[g], &r1_in[g])?;
+                    let offset = lookup(index);
+                    if OBSERVE {
+                        observe(
+                            first + g * GROUP,
+                            y3,
+                            [&c_in[g], &r0_in[g], &r1_in[g]],
+                            &dst_in[g],
+                            index,
+                            offset,
+                        );
+                    }
+                    add(offset, &mut dst_in[g])?;
                 }
             }
         }
@@ -378,7 +534,18 @@ fn ccso_unit_lanes<
                         let center = ccso_taps(center_row, at, tile_clamp, &mut a[..2 * step])?;
                         let tap0 = ccso_taps(row0, at + dx0, tile_clamp, &mut b[..2 * step])?;
                         let tap1 = ccso_taps(row1, at + dx1, tile_clamp, &mut c[..2 * step])?;
-                        let offset = lookup(wide_index(center, tap0, tap1)?);
+                        let index = wide_index(center, tap0, tap1)?;
+                        let offset = lookup(index);
+                        if OBSERVE {
+                            observe(
+                                start + i * GROUP,
+                                y3,
+                                [center, tap0, tap1],
+                                samples,
+                                index,
+                                offset,
+                            );
+                        }
                         if let Some(output) = samples.first_chunk_mut::<GROUP>() {
                             add(offset, output)?;
                         } else {
@@ -428,6 +595,85 @@ mod tests {
             };
             let delta = i32::from(cfg.offset_lut[idx] as i8);
             *out = (i32::from(*out) + delta).clamp(0, cfg.max_sample) as u16;
+        }
+    }
+
+    #[test]
+    fn observed_lanes_match_scalar_filter_and_clear_on_failure() {
+        let luma: Vec<u16> = (0..130).map(|i| (i * 43) % 1024).collect();
+        let mut lut = [0; CCSO_LUT_LEN];
+        for (i, entry) in lut.iter_mut().enumerate() {
+            *entry = (i as i8 - 30) as u8;
+        }
+        for intervals in [1, 2, 3] {
+            let cfg = CcsoRowConfig {
+                sub_x: 1,
+                edge_clf: intervals == 2,
+                quant_step: 16,
+                max_edge_interval: intervals,
+                max_band: 8,
+                sample_offsets: [(-1, 0), (1, 0)],
+                max_sample: 1023,
+                band_shift: 7,
+                offset_lut: lut,
+                lut_blocks: (8 * intervals * intervals).div_ceil(16),
+            };
+            let mut expected = [10; 65];
+            scalar_row(
+                &mut expected,
+                &luma,
+                (intervals > 1).then_some((&luma[..], &luma[..])),
+                (0, 65),
+                (0, 129),
+                &cfg,
+            );
+            for x in [0, 31, 32, 63, 64, 65] {
+                let mut probe = CcsoProbe::new(x, 0);
+                let mut output = [10u16; 65];
+                let mut run = |probe: &mut CcsoProbe, clamp| {
+                    ccso_filter_unit_observed_with(
+                        crate::test_backend(),
+                        &mut CcsoUnitPlanes {
+                            dst: &mut output,
+                            dst_geom: (65, 65, 0),
+                            luma: &luma,
+                            luma_geom: (130, 130, 0, 1),
+                        },
+                        (0, 1),
+                        (0, 65),
+                        (0, 0),
+                        clamp,
+                        0,
+                        intervals == 1,
+                        &cfg,
+                        Some(probe),
+                    )
+                };
+                assert!(run(&mut probe, (0, 129)));
+                if x < 65 {
+                    let sample = probe.sample().unwrap();
+                    assert_eq!(
+                        sample.center,
+                        CcsoLuma {
+                            x: x * 2,
+                            y: 0,
+                            value: luma[x * 2]
+                        }
+                    );
+                    assert_eq!(sample.input, 10);
+                    assert_eq!(sample.taps.is_some(), intervals > 1);
+                    assert_eq!(sample.offset, lut[usize::from(sample.index)] as i8);
+                    assert_eq!(
+                        i32::from(expected[x]),
+                        (10 + i32::from(sample.offset)).max(0)
+                    );
+                } else {
+                    assert!(probe.sample().is_none());
+                }
+                assert!(!run(&mut probe, (0, 130)));
+                assert!(probe.sample().is_none());
+                assert_eq!(output, expected);
+            }
         }
     }
 
