@@ -16,6 +16,9 @@ const ORDERHINT_WRAP_FIXTURE: &[u8] = include_bytes!(
 const LARGE_INTER_FIXTURE: &[u8] = include_bytes!(
     "../../../../../../tests/conformance/vectors/valid/syn-2frame-lr-switchable-768x256-8bit.ivf"
 );
+const COMPOUND_INTRABC_FIXTURE: &[u8] = include_bytes!(
+    "../../../../../../tests/conformance/vectors/valid/syn-4frame-refmvbank-compound-256x128.ivf"
+);
 const TWO_TILE_INTER_FIXTURE: &[u8] = include_bytes!(
     "../../../../../../tests/conformance/vectors/valid/syn-2tile-inter-128x64-q80.ivf"
 );
@@ -71,6 +74,7 @@ fn orderhint_wrap_fixture_decodes_identically_across_thread_counts() {
 fn multi_tile_and_multirow_fixtures_match_across_threads_and_corruption() {
     for (fixture, frames, thread_counts) in [
         (LARGE_INTER_FIXTURE, 2, &[2usize, 4][..]),
+        (COMPOUND_INTRABC_FIXTURE, 3, &[7, 12][..]),
         (TWO_TILE_INTER_FIXTURE, 2, &[2, 3, 4, 8, 10][..]),
         (TEN_BIT_MULTIROW_FIXTURE, 2, &[2, 4][..]),
     ] {
