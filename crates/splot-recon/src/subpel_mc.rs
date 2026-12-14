@@ -43,7 +43,9 @@ pub use cell::{CompoundCells, subpel_compound_cells_with};
 #[cfg(target_arch = "aarch64")]
 pub(crate) use eight_bit::neon::dot;
 use filters::{NUM_FILTER_TYPES, NUM_PHASES, NUM_TAPS, SUBPEL_FILTERS};
-pub use fullpel_u8::{UnscaledPut, subpel_compound_block_with, subpel_put_block_with};
+pub use fullpel_u8::{
+    HorizontalFilter, UnscaledPut, subpel_compound_block_with, subpel_put_block_with,
+};
 pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
 pub use search_window::{
     REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,

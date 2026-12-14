@@ -163,7 +163,98 @@ pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
         placed,
         placed.motion_compensation_rect(),
         tile_offset,
-    )
+    )?;
+    #[cfg(feature = "block-evidence")]
+    crate::block_evidence::stages::prediction(|selection| {
+        observe_translation(
+            selection,
+            held.reference0_samples(),
+            placed,
+            lists.0,
+            tile_offset,
+        );
+    });
+    Ok(())
+}
+
+#[cfg(feature = "block-evidence")]
+fn observe_translation<T: ReconSample>(
+    selection: crate::block_evidence::Selection<'_>,
+    samples: super::super::reference::ReferenceSamples<'_, T>,
+    placed: &PlacedInterBlock,
+    slots: &[u32],
+    offset: ByteOffset,
+) {
+    use crate::block_evidence::{BlockReference, PredictionOperand, PredictionOperation};
+    let plane = selection.plane;
+    if placed.block.ref_frame1.is_some()
+        || placed.block.warp_params[0].is_some()
+        || placed.block.bawp.enabled
+        || placed.block.interintra.is_some()
+        || (plane != ReconPlaneId::Y && !placed.predict_chroma)
+        || samples.scaling(plane).is_scaled()
+    {
+        return;
+    }
+    let Ok(list_index) = u8::try_from(placed.block.ref_frame0) else {
+        return;
+    };
+    let Some(&slot) = slots.get(usize::from(list_index)) else {
+        return;
+    };
+    let Some((_, sub_x, sub_y)) = mc::mc_planes(samples.info().pixel_format())
+        .into_iter()
+        .find(|&(id, ..)| id == plane)
+    else {
+        return;
+    };
+    let Some(put) = mc::unscaled_put(
+        placed.motion_compensation_rect(),
+        plane,
+        (sub_x, sub_y),
+        placed.block.mv,
+        samples,
+    ) else {
+        return;
+    };
+    if !selection.inside(put.rect) {
+        return;
+    }
+    let Some(filter) = put.horizontal_filter(placed.block.interp) else {
+        return;
+    };
+    let x = filter.origin[0] + (selection.point.x() - put.rect.x()) as i32;
+    let y = (filter.origin[1] + (selection.point.y() - put.rect.y()) as i32).clamp(0, put.last[1]);
+    let Ok(view) = samples.plane_view(plane, y, offset) else {
+        return;
+    };
+    let Some(row) = view.readable_row(y as usize) else {
+        return;
+    };
+    let Some(row) = row.get(..=put.last[0] as usize) else {
+        return;
+    };
+    selection.record(
+        put.rect,
+        PredictionOperation::Horizontal {
+            reference: BlockReference::Frame {
+                list_index,
+                slot,
+                scaled: Some(false),
+            },
+            vector: placed.block.mv,
+            interpolation: placed.block.interp,
+            filter,
+        },
+        (0..filter.weights.len()).map(|i| {
+            let x = (x + i as i32).clamp(0, put.last[0]) as usize;
+            PredictionOperand {
+                x,
+                y: y as usize,
+                value: row[x].to_u16(),
+            }
+        }),
+    );
 }
 
 #[expect(clippy::too_many_arguments)]

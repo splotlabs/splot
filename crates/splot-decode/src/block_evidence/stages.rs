@@ -202,7 +202,7 @@ pub(super) fn reference<T: ReconSample>(
     state: &super::BlockEvidenceState,
     frame: &splot_recon::DecodedFrame<T>,
 ) {
-    let Some((plane, _)) = state.request.stage_samples else {
+    let Some(super::StageSelection { plane, .. }) = state.request.stage_samples else {
         return;
     };
     let Some(plane_ref) = frame.plane(plane) else {
@@ -245,6 +245,24 @@ pub(crate) fn selected_plane() -> Option<PlaneId> {
         return None;
     }
     RECON_CAPTURE.with_borrow(|state| Some(state.as_ref()?.stage_region()?.0))
+}
+
+#[inline]
+pub(crate) fn prediction(observe: impl FnOnce(super::operands::Selection<'_>)) {
+    if ACTIVE_STAGE_CAPTURES.load(Ordering::Relaxed) != 0 {
+        RECON_CAPTURE.with_borrow(|state| {
+            if let Some(state) = state.as_ref()
+                && state.request.stage_samples.is_some_and(|s| s.prediction)
+                && let Some((plane, point)) = state.stage_region()
+            {
+                observe(super::operands::Selection {
+                    state,
+                    plane,
+                    point,
+                });
+            }
+        });
+    }
 }
 
 pub(crate) fn captures_block(plane: PlaneId, rect: Option<PlaneRect>) -> bool {
