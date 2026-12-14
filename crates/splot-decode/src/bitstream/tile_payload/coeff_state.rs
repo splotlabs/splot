@@ -766,7 +766,6 @@ fn edge_clamped_existing_range(
     end: usize,
     line_len: usize,
 ) -> Result<Range<usize>, TileCoeffStateError> {
-    // Frame-edge overhang has no backing context storage; reject only impossible origins.
     if start > end || start >= line_len {
         return Err(TileCoeffStateError::ContextRangeOutOfBounds {
             context,

@@ -11,20 +11,33 @@ use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, TX_WIDTH_LOG2};
 
 use super::*;
+use GeneralIntraResidualError as E;
+use TileCdfSelector as S;
 
 const PAYLOAD: [u8; 2] = [0x00, 0x80];
 const INTER_TX: usize = TX_8X16;
 const INTER_EOB: usize = 10;
+const DIS: CdfUpdateMode = CdfUpdateMode::Disabled;
+
+type RecSpec = (
+    u32,
+    PlaneId,
+    u32,
+    u32,
+    bool,
+    Option<LumaTransformTypeContext>,
+    BitDepth,
+);
+type HandoffArgs = (usize, usize, bool, bool, bool, usize, bool);
 
 fn tile_cdfs() -> TileCdfSubset {
     crate::bitstream::tile_payload::FrameCdfSubset::from_defaults().tile_copy()
 }
 
-fn encode_syms(seq: &[(TileCdfSelector, u8)]) -> Vec<u8> {
+fn encode_syms(seq: &[(S, u8)]) -> Vec<u8> {
     let mut cdfs = tile_cdfs();
-    let mut enc = SymbolEncoder::with_config(
-        SymbolEncoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Disabled),
-    );
+    let cfg = SymbolEncoderConfig::new().with_cdf_update_mode(DIS);
+    let mut enc = SymbolEncoder::with_config(cfg);
     for &(sel, val) in seq {
         cdfs.with_row_mut(sel, |row| enc.write_symbol_u16(row, Symbol::new(val)))
             .unwrap()
@@ -45,28 +58,19 @@ fn dc_ctx() -> LumaTransformTypeContext {
     LumaTransformTypeContext::new(IntraYMode::Dc, 0)
 }
 
-fn facts_base() -> TileCoeffFrameFacts {
+fn facts_tools(intra_ist: bool, chroma_dctonly: bool, cctx: bool) -> TileCoeffFrameFacts {
     TileCoeffFrameFacts {
         enable_fsc: false,
-        enable_intra_ist: false,
+        enable_intra_ist: intra_ist,
         enable_inter_ist: false,
-        enable_chroma_dctonly: false,
-        enable_cctx: false,
+        enable_chroma_dctonly: chroma_dctonly,
+        enable_cctx: cctx,
         reduced_tx_part_set: false,
         reduced_tx_set: 0,
         lossless_array: [false; MAX_SEGMENTS],
         allow_tcq: false,
         allow_parity_hiding: false,
         base_q_idx: 128,
-    }
-}
-
-fn facts_tools(intra_ist: bool, chroma_dctonly: bool, cctx: bool) -> TileCoeffFrameFacts {
-    TileCoeffFrameFacts {
-        enable_intra_ist: intra_ist,
-        enable_chroma_dctonly: chroma_dctonly,
-        enable_cctx: cctx,
-        ..facts_base()
     }
 }
 
@@ -81,9 +85,9 @@ fn tx_set_for(f: &TileCoeffFrameFacts, plane: usize, tx: usize, inter: bool) -> 
         .unwrap_or(0)
 }
 
-fn invalid_ctx<T>(r: &Result<T, GeneralIntraResidualError>) -> Option<&'static str> {
+fn invalid_ctx<T>(r: &Result<T, E>) -> Option<&'static str> {
     match r {
-        Err(GeneralIntraResidualError::InvalidReconstructionState { context }) => Some(*context),
+        Err(E::InvalidReconstructionState { context }) => Some(*context),
         _ => None,
     }
 }
@@ -92,69 +96,78 @@ fn rec_into<T: splot_recon::ReconSample>(
     blk: CoeffBlock<'_>,
     pred: &[T],
     out: &mut Vec<T>,
-    (q, plane, lw, lh, fsc, luma, bd): (
-        u32,
-        PlaneId,
-        u32,
-        u32,
-        bool,
-        Option<LumaTransformTypeContext>,
-        BitDepth,
-    ),
-) -> Result<(), GeneralIntraResidualError> {
+    (q, plane, lw, lh, fsc, luma, bd): RecSpec,
+) -> Result<(), E> {
     reconstruct_general_intra_coeff_block_rect_with_prediction_into(
         blk, pred, out, q, plane, lw, lh, fsc, luma, None, bd,
     )
 }
 
+fn rec_y<T: splot_recon::ReconSample>(
+    blk: CoeffBlock<'_>,
+    pred: &[T],
+    out: &mut Vec<T>,
+    q: u32,
+    (lw, lh): (u32, u32),
+    bd: BitDepth,
+) -> Result<(), E> {
+    rec_into(blk, pred, out, (q, PlaneId::Y, lw, lh, false, None, bd))
+}
+
 fn run_handoff(
     facts: &TileCoeffFrameFacts,
-    (plane, tx, inter, lossless, fsc, eob, cctx_ok): (usize, usize, bool, bool, bool, usize, bool),
+    (plane, tx, inter, lossless, fsc, eob, cctx_ok): HandoffArgs,
     luma: Option<LumaTransformTypeContext>,
     payload: &[u8],
-) -> (
-    Result<TransformToolResidualMetadata, GeneralIntraResidualError>,
-    u64,
-) {
+) -> (Result<TransformToolResidualMetadata, E>, u64) {
     let mut cdfs = tile_cdfs();
-    let mut syms = symbol_decoder(payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
+    let mut syms = symbol_decoder(payload, ByteOffset::new(0), DIS);
     let tx_set = if lossless {
         0
     } else {
         tx_set_for(facts, plane, tx, inter)
     };
-    let res = ensure_transform_tool_residual_handoff(
-        &mut cdfs,
-        &mut syms,
-        TransformToolResidualInput {
-            frame_facts: facts,
-            plane,
-            tx_size: tx,
-            tx_set,
-            is_inter: inter,
-            lossless,
-            fsc_mode: fsc,
-            eob,
-            cctx_allowed: cctx_ok,
-            luma_transform_type_context: luma,
-        },
-    );
+    let input = TransformToolResidualInput {
+        frame_facts: facts,
+        plane,
+        tx_size: tx,
+        tx_set,
+        is_inter: inter,
+        lossless,
+        fsc_mode: fsc,
+        eob,
+        cctx_allowed: cctx_ok,
+        luma_transform_type_context: luma,
+    };
+    let res = ensure_transform_tool_residual_handoff(&mut cdfs, &mut syms, input);
     (res, syms.symbol_count())
+}
+
+fn handoff_ok(
+    facts: &TileCoeffFrameFacts,
+    args: HandoffArgs,
+    luma: Option<LumaTransformTypeContext>,
+    payload: &[u8],
+) -> (TransformToolResidualMetadata, u64) {
+    let (res, n) = run_handoff(facts, args, luma, payload);
+    (res.unwrap(), n)
 }
 
 #[test]
 fn reconstruct_with_prediction_shapes_errors_reuse_and_scratch_isolation() {
-    let mut q16 = vec![0i32; 16];
+    let (mut q16, b16) = (vec![0i32; 16], coeff_block(1, 16, DCT_DCT));
     q16[0] = 1;
-    let b16 = coeff_block(1, 16, DCT_DCT);
+    let r = rec_y(
+        b16.view(&q16),
+        &[128u8; 8],
+        &mut Vec::new(),
+        64,
+        (2, 2),
+        BitDepth::Eight,
+    );
     assert!(matches!(
-        rec_into(
-            b16.view(&q16),
-            &[128u8; 8],
-            &mut Vec::new(),
-            (64, PlaneId::Y, 2, 2, false, None, BitDepth::Eight)
-        ),
-        Err(GeneralIntraResidualError::PredictionLength {
+        r,
+        Err(E::PredictionLength {
             expected: 16,
             actual: 8
         })
@@ -162,20 +175,14 @@ fn reconstruct_with_prediction_shapes_errors_reuse_and_scratch_isolation() {
 
     let mut out16 = vec![u16::MAX; 64];
     let alloc = out16.as_ptr();
-    for (lw, lh) in [(2, 3), (2, 3), (2, 2), (3, 3), (2, 3)] {
+    for (lw, lh) in [(2, 3), (2, 2), (3, 3), (2, 3)] {
         let n = 1 << (lw + lh);
         let mut q = vec![0; n];
         q[0] = 1;
         let (blk, pred, mut exp) = (coeff_block(1, n, DCT_DCT), vec![301u16; n], Vec::new());
         out16.fill(u16::MAX);
         for dst in [&mut exp, &mut out16] {
-            rec_into(
-                blk.view(&q),
-                &pred,
-                dst,
-                (80, PlaneId::Y, lw, lh, false, None, BitDepth::Ten),
-            )
-            .unwrap();
+            rec_y(blk.view(&q), &pred, dst, 80, (lw, lh), BitDepth::Ten).unwrap();
         }
         assert_eq!((out16.as_slice(), out16.as_ptr()), (exp.as_slice(), alloc));
         if (lw, lh) == (2, 3) {
@@ -185,76 +192,68 @@ fn reconstruct_with_prediction_shapes_errors_reuse_and_scratch_isolation() {
 
     let mut q64 = vec![0; 1024];
     q64[0] = 1;
-    let (b64, pred64, mut out64) = (
-        coeff_block(1, 1024, DCT_DCT),
-        vec![128u8; 4096],
-        Vec::with_capacity(4096),
-    );
+    let (b64, pred64) = (coeff_block(1, 1024, DCT_DCT), vec![128u8; 4096]);
+    let mut out64 = Vec::with_capacity(4096);
     let alloc64 = out64.as_ptr();
-    rec_into(
+    rec_y(
         b64.view(&q64),
         &pred64,
         &mut out64,
-        (64, PlaneId::Y, 6, 6, false, None, BitDepth::Eight),
+        64,
+        (6, 6),
+        BitDepth::Eight,
     )
     .unwrap();
-    assert_eq!(out64.as_ptr(), alloc64);
-    assert_eq!(out64, pred64);
+    assert_eq!((out64.as_ptr(), out64), (alloc64, pred64));
 
-    let mut q15 = vec![0; 15];
+    let (mut q15, b15) = (vec![0; 15], coeff_block(1, 15, DCT_DCT));
+    let (mut kept, pred16) = (vec![91u8; 7], vec![128u8; 16]);
     q15[0] = 1;
-    let (b15, mut kept, pred16) = (coeff_block(1, 15, DCT_DCT), vec![91u8; 7], vec![128u8; 16]);
+    let e1 = rec_y(
+        b15.view(&q15),
+        &pred16,
+        &mut kept,
+        64,
+        (2, 2),
+        BitDepth::Eight,
+    );
+    let e2 = rec_y(
+        b15.view(&q15),
+        &pred16[..15],
+        &mut kept,
+        64,
+        (2, 2),
+        BitDepth::Eight,
+    );
     assert!(matches!(
-        rec_into(
-            b15.view(&q15),
-            &pred16,
-            &mut kept,
-            (64, PlaneId::Y, 2, 2, false, None, BitDepth::Eight)
-        ),
-        Err(GeneralIntraResidualError::QuantLength {
+        e1,
+        Err(E::QuantLength {
             expected: 16,
             actual: 15
         })
     ));
-    assert_eq!(kept, vec![91; 7]);
     assert!(matches!(
-        rec_into(
-            b15.view(&q15),
-            &pred16[..15],
-            &mut kept,
-            (64, PlaneId::Y, 2, 2, false, None, BitDepth::Eight)
-        ),
-        Err(GeneralIntraResidualError::PredictionLength {
+        e2,
+        Err(E::PredictionLength {
             expected: 16,
             actual: 15
         })
     ));
     assert_eq!(kept, vec![91; 7]);
 
-    let run_block = |len: usize,
-                     entries: &[(usize, i32)],
-                     eob: u16,
-                     pred_v: u16,
-                     qindex: u32,
-                     plane: PlaneId,
-                     log2: u32|
-     -> Vec<u16> {
+    let run = |len, entries: &[(usize, i32)], eob, pv, q, plane, l| -> Vec<u16> {
         let mut quant = vec![0i32; len];
         for &(i, val) in entries {
             quant[i] = val;
         }
-        let (blk, mut out) = (coeff_block(eob, len, DCT_DCT), Vec::new());
-        rec_into(
-            blk.view(&quant),
-            &vec![pred_v; len],
-            &mut out,
-            (qindex, plane, log2, log2, false, None, BitDepth::Ten),
-        )
-        .unwrap();
+        let mut out = Vec::new();
+        let spec = (q, plane, l, l, false, None, BitDepth::Ten);
+        let blk = coeff_block(eob, len, DCT_DCT);
+        rec_into(blk.view(&quant), &vec![pv; len], &mut out, spec).unwrap();
         out
     };
-    let ra = move || run_block(16, &[(0, 37), (1, -21), (5, 9)], 6, 301, 80, PlaneId::Y, 2);
-    let rb = move || run_block(64, &[(0, -5), (9, 61)], 10, 144, 96, PlaneId::U, 3);
+    let ra = move || run(16, &[(0, 37), (1, -21), (5, 9)], 6, 301, 80, PlaneId::Y, 2);
+    let rb = move || run(64, &[(0, -5), (9, 61)], 10, 144, 96, PlaneId::U, 3);
     let (a1, b1, a2) = (ra(), rb(), ra());
     let (fa, fb) = std::thread::spawn(move || (ra(), rb())).join().unwrap();
     assert_eq!((a1, b1, a2), (fa.clone(), fb, fa));
@@ -262,8 +261,10 @@ fn reconstruct_with_prediction_shapes_errors_reuse_and_scratch_isolation() {
 
 #[test]
 fn luma_transform_partitions_geometry_cdfs_and_bounds() {
+    use LumaTxPartition as P;
     type Geom = (usize, usize, usize, usize, bool);
-    for (tx, exp) in [
+
+    let ctx_cases = [
         (0, 0),
         (1, 1),
         (2, 2),
@@ -271,21 +272,21 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
         (TX_64X64, 4),
         (usize::MAX, 0),
         (TX_SIZE_SQR.len(), 0),
-    ] {
+    ];
+    for (tx, exp) in ctx_cases {
         assert_eq!(txb_skip_tx_size_ctx(tx), exp);
     }
+    let parts: Vec<_> = (0..=6).map(P::from_partition_type_symbol).collect();
     assert_eq!(
-        (0..=6)
-            .map(LumaTxPartition::from_partition_type_symbol)
-            .collect::<Vec<_>>(),
+        parts,
         [
-            LumaTxPartition::Split,
-            LumaTxPartition::Horz,
-            LumaTxPartition::Vert,
-            LumaTxPartition::Horz4,
-            LumaTxPartition::Vert4,
-            LumaTxPartition::Horz5,
-            LumaTxPartition::Vert5
+            P::Split,
+            P::Horz,
+            P::Vert,
+            P::Horz4,
+            P::Vert4,
+            P::Horz5,
+            P::Vert5
         ]
     );
     for (i, &max_tx) in MAX_TX_SIZE_RECT.iter().enumerate() {
@@ -294,10 +295,10 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
         assert_eq!((c.block_size(), c.max_tx_size()), (bs, max_tx as usize));
     }
 
-    let cases: &[(LumaTxPartition, &[Geom])] = &[
-        (LumaTxPartition::None, &[(64, 32, 16, 16, false)]),
+    let cases: &[(P, &[Geom])] = &[
+        (P::None, &[(64, 32, 16, 16, false)]),
         (
-            LumaTxPartition::Split,
+            P::Split,
             &[
                 (64, 32, 8, 8, false),
                 (72, 32, 8, 8, false),
@@ -305,16 +306,10 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
                 (72, 40, 8, 8, false),
             ],
         ),
+        (P::Horz, &[(64, 32, 16, 8, false), (64, 40, 16, 8, false)]),
+        (P::Vert, &[(64, 32, 8, 16, false), (72, 32, 8, 16, false)]),
         (
-            LumaTxPartition::Horz,
-            &[(64, 32, 16, 8, false), (64, 40, 16, 8, false)],
-        ),
-        (
-            LumaTxPartition::Vert,
-            &[(64, 32, 8, 16, false), (72, 32, 8, 16, false)],
-        ),
-        (
-            LumaTxPartition::Horz4,
+            P::Horz4,
             &[
                 (64, 32, 16, 4, false),
                 (64, 36, 16, 4, false),
@@ -323,7 +318,7 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
             ],
         ),
         (
-            LumaTxPartition::Vert4,
+            P::Vert4,
             &[
                 (64, 32, 4, 16, false),
                 (68, 32, 4, 16, false),
@@ -332,7 +327,7 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
             ],
         ),
         (
-            LumaTxPartition::Horz5,
+            P::Horz5,
             &[
                 (64, 32, 8, 4, false),
                 (72, 32, 8, 4, true),
@@ -342,7 +337,7 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
             ],
         ),
         (
-            LumaTxPartition::Vert5,
+            P::Vert5,
             &[
                 (64, 32, 4, 8, false),
                 (64, 40, 4, 8, true),
@@ -353,8 +348,8 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
         ),
     ];
     for &(part, exp) in cases {
-        let recs = luma_transform_records_for_partition(64, 32, TX_16X16, part).unwrap();
-        let actual: Vec<_> = recs
+        let actual: Vec<_> = luma_transform_records_for_partition(64, 32, TX_16X16, part)
+            .unwrap()
             .map(|r| {
                 let (w, h) = tx_size_dimensions(r.tx_size).unwrap();
                 (r.x, r.y, w, h, r.middle)
@@ -363,26 +358,18 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
         assert_eq!(actual, exp, "{part:?}");
     }
 
-    let read_p = |seq: &[(TileCdfSelector, u8)], bs, can_h, can_v, red| {
+    let read_p = |seq: &[(S, u8)], bs, can_h, can_v, red| {
         let p = encode_syms(seq);
-        let mut syms = symbol_decoder(&p, ByteOffset::new(0), CdfUpdateMode::Disabled);
-        let part = read_luma_tx_partition_type(
-            &mut tile_cdfs(),
-            &mut syms,
-            bs,
-            false,
-            false,
-            can_h,
-            can_v,
-            red,
-        )
-        .unwrap();
+        let mut syms = symbol_decoder(&p, ByteOffset::new(0), DIS);
+        let mut cdfs = tile_cdfs();
+        let r =
+            read_luma_tx_partition_type(&mut cdfs, &mut syms, bs, false, false, can_h, can_v, red);
         syms.exit_symbol().unwrap();
-        part
+        r.unwrap()
     };
     let do_p = |g| {
         (
-            TileCdfSelector::TxDoPartition {
+            S::TxDoPartition {
                 fsc_mode: 0,
                 is_inter: 0,
                 txfm_split_group: g,
@@ -390,55 +377,35 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
             1,
         )
     };
+    let tpt = |red, sym| {
+        (
+            S::TxPartitionType {
+                fsc_mode: 0,
+                is_inter: 0,
+                ctx: 0,
+                reduced: red,
+            },
+            sym,
+        )
+    };
+    let t23 = (
+        S::Tx2Or3PartitionType {
+            fsc_mode: 0,
+            is_inter: 0,
+            ctx: 0,
+        },
+        1,
+    );
     for red in [false, true] {
         assert_eq!(
-            read_p(
-                &[
-                    do_p(1),
-                    (
-                        TileCdfSelector::TxPartitionType {
-                            fsc_mode: 0,
-                            is_inter: 0,
-                            ctx: 0,
-                            reduced: red
-                        },
-                        3
-                    )
-                ],
-                3,
-                true,
-                true,
-                red
-            ),
-            LumaTxPartition::Horz4
+            read_p(&[do_p(1), tpt(red, 3)], 3, true, true, red),
+            P::Horz4
         );
     }
-    assert_eq!(
-        read_p(
-            &[
-                do_p(8),
-                (
-                    TileCdfSelector::Tx2Or3PartitionType {
-                        fsc_mode: 0,
-                        is_inter: 0,
-                        ctx: 0
-                    },
-                    1
-                )
-            ],
-            19,
-            true,
-            false,
-            false
-        ),
-        LumaTxPartition::Horz4
-    );
-    assert_eq!(
-        read_p(&[do_p(8)], 19, true, false, true),
-        LumaTxPartition::Horz
-    );
+    assert_eq!(read_p(&[do_p(8), t23], 19, true, false, false), P::Horz4);
+    assert_eq!(read_p(&[do_p(8)], 19, true, false, true), P::Horz);
 
-    let mut f = facts_base();
+    let mut f = facts_tools(false, false, false);
     f.reduced_tx_set = 3;
     assert_eq!((f.reduced_tx_set, f.reduced_tx_part_set()), (3, false));
     (f.reduced_tx_set, f.reduced_tx_part_set) = (0, true);
@@ -446,42 +413,28 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
 
     let max_tx = LumaTransformPartitionContext::new(BlockSize::new(3).unwrap()).max_tx_size();
     let (tw, th) = tx_size_dimensions(max_tx).unwrap();
+    let can_h = tx_size_from_dimensions(tw, th >> 1).is_some();
+    let can_v = tx_size_from_dimensions(tw >> 1, th).is_some();
     for (sym, exp_part, (w, h)) in [
-        (3, LumaTxPartition::Horz4, (8, 0)),
-        (4, LumaTxPartition::Vert4, (0, 8)),
-        (5, LumaTxPartition::Horz5, (4, 0)),
-        (6, LumaTxPartition::Vert5, (0, 4)),
+        (3, P::Horz4, (8, 0)),
+        (4, P::Vert4, (0, 8)),
+        (5, P::Horz5, (4, 0)),
+        (6, P::Vert5, (0, 4)),
     ] {
-        let part = read_p(
-            &[
-                do_p(1),
-                (
-                    TileCdfSelector::TxPartitionType {
-                        fsc_mode: 0,
-                        is_inter: 0,
-                        ctx: 0,
-                        reduced: false,
-                    },
-                    sym,
-                ),
-            ],
-            3,
-            tx_size_from_dimensions(tw, th >> 1).is_some(),
-            tx_size_from_dimensions(tw >> 1, th).is_some(),
-            false,
-        );
+        let part = read_p(&[do_p(1), tpt(false, sym)], 3, can_h, can_v, false);
         assert_eq!(part, exp_part);
+        let res = luma_transform_records_for_partition(0, 0, max_tx, part);
         assert!(
-            matches!(luma_transform_records_for_partition(0, 0, max_tx, part), Err(GeneralIntraResidualError::InvalidTransformPartitionDimensions { width, height }) if (width, height) == (w, h))
+            matches!(res, Err(E::InvalidTransformPartitionDimensions { width, height }) if (width, height) == (w, h))
         );
     }
 
-    let split =
-        luma_transform_records_for_partition(64, 32, TX_16X16, LumaTxPartition::Split).unwrap();
+    let split = luma_transform_records_for_partition(64, 32, TX_16X16, P::Split).unwrap();
+    let first = split.clone().next().unwrap();
     assert!(!luma_partition_record_fills_block(
         true,
         split.len(),
-        split.clone().next().unwrap(),
+        first,
         64,
         32
     ));
@@ -492,24 +445,18 @@ fn luma_transform_partitions_geometry_cdfs_and_bounds() {
         ),
         (1, 0)
     );
-    assert!(luma_partition_record_fills_block(
-        true,
-        1,
-        LumaTransformPartitionRecord {
-            middle: false,
-            x: 64,
-            y: 32,
-            tx_size: TX_16X16
-        },
-        64,
-        32
-    ));
-    let vis: Vec<_> =
-        luma_transform_records_for_partition(320, 64, TX_64X64, LumaTxPartition::Split)
-            .unwrap()
-            .filter(|r| luma_transform_record_starts_in_frame(r, 352, 288))
-            .map(|r| (r.x, r.y))
-            .collect();
+    let full = LumaTransformPartitionRecord {
+        middle: false,
+        x: 64,
+        y: 32,
+        tx_size: TX_16X16,
+    };
+    assert!(luma_partition_record_fills_block(true, 1, full, 64, 32));
+    let vis: Vec<_> = luma_transform_records_for_partition(320, 64, TX_64X64, P::Split)
+        .unwrap()
+        .filter(|r| luma_transform_record_starts_in_frame(r, 352, 288))
+        .map(|r| (r.x, r.y))
+        .collect();
     assert_eq!(vis, [(320, 64), (320, 96)]);
 }
 
@@ -518,9 +465,9 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
     let set1_sec = |tx, it, st, sel, mps| {
         let sqr = TX_SIZE_SQR[tx] as usize;
         encode_syms(&[
-            (TileCdfSelector::IntraTxTypeSet1 { tx_size_sqr: sqr }, it),
+            (S::IntraTxTypeSet1 { tx_size_sqr: sqr }, it),
             (
-                TileCdfSelector::SecTxType {
+                S::SecTxType {
                     is_inter: 0,
                     tx_size_sqr: sqr,
                 },
@@ -531,7 +478,7 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
     };
     let set1 = |tx, it| {
         encode_syms(&[(
-            TileCdfSelector::IntraTxTypeSet1 {
+            S::IntraTxTypeSet1 {
                 tx_size_sqr: TX_SIZE_SQR[tx] as usize,
             },
             it,
@@ -539,63 +486,43 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
     };
     let sec_only = |tx, st, mps| {
         let mut s = vec![(
-            TileCdfSelector::SecTxType {
+            S::SecTxType {
                 is_inter: 0,
                 tx_size_sqr: TX_SIZE_SQR[tx] as usize,
             },
             st,
         )];
         if let Some(m) = mps {
-            s.push((TileCdfSelector::MostProbableStxSet, m));
+            s.push((S::MostProbableStxSet, m));
         }
         encode_syms(&s)
     };
-
-    let (lf, fsc_f, ist_f, plain, dc) = (
+    let luma_h = |f: &TileCoeffFrameFacts, tx, ll, fsc, eob, ctx, p: &[u8]| {
+        handoff_ok(f, (0, tx, false, ll, fsc, eob, true), ctx, p)
+    };
+    let (lf, ist_f, plain, dc) = (
         lossless_facts(),
-        TileCoeffFrameFacts {
-            enable_fsc: true,
-            ..facts_base()
-        },
         facts_tools(true, false, false),
         facts_tools(false, false, false),
         dc_ctx(),
     );
-    let (m, n) = run_handoff(
-        &lf,
-        (0, TX_8X8, false, true, false, 2, true),
-        Some(dc),
-        &set1_sec(TX_8X8, 1, 1, TileCdfSelector::MostProbableStxSet, 2),
-    );
-    let m = m.unwrap();
+    let fsc_f = TileCoeffFrameFacts {
+        enable_fsc: true,
+        ..plain
+    };
+
+    let p = set1_sec(TX_8X8, 1, 1, S::MostProbableStxSet, 2);
+    let (m, n) = luma_h(&lf, TX_8X8, true, false, 2, Some(dc), &p);
     assert_eq!((m.luma_tx_type, m.intra_ist, n), (DCT_DCT, None, 0));
     assert_eq!(
-        run_handoff(
-            &lf,
-            (0, TX_8X8, false, true, true, 2, true),
-            None,
-            &set1(TX_8X8, 1)
-        )
-        .0
-        .unwrap()
-        .luma_tx_type,
-        IDTX
-    );
-    assert_eq!(
-        run_handoff(&lf, (1, TX_4X4, false, true, true, 2, true), None, &PAYLOAD)
+        luma_h(&lf, TX_8X8, true, true, 2, None, &set1(TX_8X8, 1))
             .0
-            .unwrap()
             .luma_tx_type,
         IDTX
     );
-    let m = run_handoff(
-        &fsc_f,
-        (0, TX_8X8, false, false, true, 2, true),
-        None,
-        &PAYLOAD,
-    )
-    .0
-    .unwrap();
+    let (m, _) = handoff_ok(&lf, (1, TX_4X4, false, true, true, 2, true), None, &PAYLOAD);
+    assert_eq!(m.luma_tx_type, IDTX);
+    let (m, _) = luma_h(&fsc_f, TX_8X8, false, true, 2, None, &PAYLOAD);
     assert_eq!((m.luma_tx_type, m.intra_ist), (IDTX, None));
 
     for (facts, tx, exp_ctx) in [
@@ -604,166 +531,107 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
     ] {
         let (mut cdfs, mut syms) = (
             tile_cdfs(),
-            symbol_decoder(&PAYLOAD, ByteOffset::new(0), CdfUpdateMode::Disabled),
+            symbol_decoder(&PAYLOAD, ByteOffset::new(0), DIS),
         );
         let (before, sc, cb) = (cdfs.clone(), syms.symbol_count(), syms.consumed_bits());
-        let r = ensure_transform_tool_residual_handoff(
-            &mut cdfs,
-            &mut syms,
-            TransformToolResidualInput {
-                frame_facts: &facts,
-                plane: 0,
-                tx_size: tx,
-                tx_set: tx_set_for(&facts, 0, tx, false),
-                is_inter: false,
-                lossless: false,
-                fsc_mode: false,
-                eob: 2,
-                cctx_allowed: true,
-                luma_transform_type_context: None,
-            },
+        let input = TransformToolResidualInput {
+            frame_facts: &facts,
+            plane: 0,
+            tx_size: tx,
+            tx_set: tx_set_for(&facts, 0, tx, false),
+            is_inter: false,
+            lossless: false,
+            fsc_mode: false,
+            eob: 2,
+            cctx_allowed: true,
+            luma_transform_type_context: None,
+        };
+        let r = ensure_transform_tool_residual_handoff(&mut cdfs, &mut syms, input);
+        let got = (
+            invalid_ctx(&r),
+            syms.symbol_count(),
+            syms.consumed_bits(),
+            cdfs,
         );
-        assert_eq!(
-            (
-                invalid_ctx(&r),
-                syms.symbol_count(),
-                syms.consumed_bits(),
-                cdfs
-            ),
-            (Some(exp_ctx), sc, cb, before)
-        );
+        assert_eq!(got, (Some(exp_ctx), sc, cb, before));
     }
 
-    assert!(
-        run_handoff(
+    for eob in [IST_8X8_HEIGHT + 1, 2] {
+        let r = run_handoff(
             &ist_f,
-            (0, TX_32X32, false, false, false, IST_8X8_HEIGHT + 1, true),
+            (0, TX_32X32, false, false, false, eob, true),
             Some(dc),
-            &PAYLOAD
-        )
-        .0
-        .is_ok()
-    );
-    assert!(
-        run_handoff(
-            &ist_f,
-            (0, TX_32X32, false, false, false, 2, true),
-            Some(dc),
-            &PAYLOAD
-        )
-        .0
-        .is_ok()
-    );
+            &PAYLOAD,
+        );
+        assert!(r.0.is_ok());
+    }
+    let ist_1_2 = Some(IntraIstSyntax {
+        sec_tx_type: 1,
+        most_probable_stx_set: Some(2),
+    });
+    let p = sec_only(TX_32X32, 1, Some(2));
     assert_eq!(
-        run_handoff(
-            &ist_f,
-            (0, TX_32X32, false, false, false, 2, true),
-            Some(dc),
-            &sec_only(TX_32X32, 1, Some(2))
-        )
-        .0
-        .unwrap()
-        .intra_ist,
-        Some(IntraIstSyntax {
-            sec_tx_type: 1,
-            most_probable_stx_set: Some(2)
-        })
+        luma_h(&ist_f, TX_32X32, false, false, 2, Some(dc), &p)
+            .0
+            .intra_ist,
+        ist_1_2
     );
 
     assert_eq!(md_idx_luma_tx_type(TX_8X8, dc, 0).unwrap(), DCT_DCT);
-    let (t1, t2) = (
-        md_idx_luma_tx_type(TX_8X8, dc, 1).unwrap(),
-        md_idx_luma_tx_type(TX_8X8, dc, 2).unwrap(),
-    );
+    let t1 = md_idx_luma_tx_type(TX_8X8, dc, 1).unwrap();
+    let t2 = md_idx_luma_tx_type(TX_8X8, dc, 2).unwrap();
     assert!(t1 != DCT_DCT && t2 != DCT_DCT && t2 != ADST_ADST);
     assert_eq!(
-        run_handoff(
-            &plain,
-            (0, TX_8X8, false, false, false, 2, true),
-            Some(dc),
-            &set1(TX_8X8, 1)
-        )
-        .0
-        .unwrap()
-        .luma_tx_type,
+        luma_h(&plain, TX_8X8, false, false, 2, Some(dc), &set1(TX_8X8, 1))
+            .0
+            .luma_tx_type,
         t1
     );
-    let m2 = run_handoff(
-        &ist_f,
-        (0, TX_8X8, false, false, false, 2, true),
-        Some(dc),
-        &set1(TX_8X8, 2),
-    )
-    .0
-    .unwrap();
+    let (m2, _) = luma_h(&ist_f, TX_8X8, false, false, 2, Some(dc), &set1(TX_8X8, 2));
     assert_eq!((m2.luma_tx_type, m2.intra_ist), (t2, None));
-    let m_red = run_handoff(
+    let (m_red, _) = luma_h(
         &ist_f,
-        (
-            0,
-            TX_16X16,
-            false,
-            false,
-            false,
-            IST_8X8_HEIGHT_RED + 1,
-            true,
-        ),
+        TX_16X16,
+        false,
+        false,
+        IST_8X8_HEIGHT_RED + 1,
         Some(dc),
         &set1(TX_16X16, 1),
-    )
-    .0
-    .unwrap();
+    );
     assert_eq!((m_red.luma_tx_type, m_red.intra_ist), (ADST_ADST, None));
-    let m_adst = run_handoff(
-        &ist_f,
-        (0, TX_8X8, false, false, false, 5, true),
-        Some(dc),
-        &set1_sec(TX_8X8, 1, 1, TileCdfSelector::MostProbableStxSetAdst, 2),
-    )
-    .0
-    .unwrap();
+    let p_adst = set1_sec(TX_8X8, 1, 1, S::MostProbableStxSetAdst, 2);
+    let (m_adst, _) = luma_h(&ist_f, TX_8X8, false, false, 5, Some(dc), &p_adst);
     assert_eq!(
         (m_adst.luma_tx_type, m_adst.intra_ist),
-        (
-            ADST_ADST,
-            Some(IntraIstSyntax {
-                sec_tx_type: 1,
-                most_probable_stx_set: Some(2)
-            })
-        )
+        (ADST_ADST, ist_1_2)
     );
 
-    let cctx_p = encode_syms(&[(TileCdfSelector::CctxType, 1)]);
+    let cctx_p = encode_syms(&[(S::CctxType, 1)]);
     let mut lf_cctx = facts_tools(false, false, true);
     lf_cctx.lossless_array[0] = true;
-    let (m, n) = run_handoff(
+    let (m, n) = handoff_ok(
         &lf_cctx,
         (1, TX_8X8, false, true, false, 2, true),
         None,
         &cctx_p,
     );
-    assert_eq!((m.unwrap().cctx_type, n), (None, 0));
+    assert_eq!((m.cctx_type, n), (None, 0));
 
     let cf = facts_tools(false, false, true);
     for (inter, eob) in [(false, 2), (true, 1)] {
         for (ok, exp_c, exp_n) in [(false, None, 0), (true, Some(1), 1)] {
-            let (m, n) = run_handoff(
+            let (m, n) = handoff_ok(
                 &cf,
                 (1, TX_32X32, inter, false, false, eob, ok),
                 None,
                 &cctx_p,
             );
-            assert_eq!((m.unwrap().cctx_type, n), (exp_c, exp_n));
+            assert_eq!((m.cctx_type, n), (exp_c, exp_n));
         }
         for ct in [0u8, 1] {
-            let p = encode_syms(&[(TileCdfSelector::CctxType, ct)]);
-            assert_eq!(
-                run_handoff(&cf, (1, TX_8X8, inter, false, false, eob, true), None, &p)
-                    .0
-                    .unwrap()
-                    .cctx_type,
-                Some(usize::from(ct))
-            );
+            let p = encode_syms(&[(S::CctxType, ct)]);
+            let (m, _) = handoff_ok(&cf, (1, TX_8X8, inter, false, false, eob, true), None, &p);
+            assert_eq!(m.cctx_type, Some(usize::from(ct)));
         }
     }
     for (inter, w, h, ok) in [
@@ -778,107 +646,73 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
         assert_eq!(is_cctx_geometry_allowed(inter, w, h), ok);
     }
     for (sym, exp) in [(0u8, DCT_DCT), (1, IDTX)] {
-        let (m, n) = run_handoff(
-            &lf,
-            (0, TX_4X4, true, true, false, 16, true),
-            None,
-            &encode_syms(&[(TileCdfSelector::LosslessInterTxType, sym)]),
-        );
-        assert_eq!((m.unwrap().luma_tx_type, n), (exp, 1));
+        let p = encode_syms(&[(S::LosslessInterTxType, sym)]);
+        let (m, n) = handoff_ok(&lf, (0, TX_4X4, true, true, false, 16, true), None, &p);
+        assert_eq!((m.luma_tx_type, n), (exp, 1));
     }
-    assert_eq!(
-        run_handoff(&lf, (0, TX_8X8, true, true, false, 16, true), None, &[])
+    let (m, _) = handoff_ok(&lf, (0, TX_8X8, true, true, false, 16, true), None, &[]);
+    assert_eq!(m.luma_tx_type, IDTX);
+    let p_ll = encode_syms(&[(S::LosslessInterTxType, 1)]);
+    let (m, n) = handoff_ok(&lf, (1, TX_4X4, true, true, false, 16, true), None, &p_ll);
+    assert_eq!((m.luma_tx_type, n), (DCT_DCT, 0));
+    for (plane, inter) in [(1, false), (2, true)] {
+        assert!(
+            run_handoff(
+                &plain,
+                (plane, TX_8X8, inter, false, false, 1, true),
+                None,
+                &PAYLOAD
+            )
             .0
-            .unwrap()
-            .luma_tx_type,
-        IDTX
-    );
-    let (m, n) = run_handoff(
-        &lf,
-        (1, TX_4X4, true, true, false, 16, true),
-        None,
-        &encode_syms(&[(TileCdfSelector::LosslessInterTxType, 1)]),
-    );
-    assert_eq!((m.unwrap().luma_tx_type, n), (DCT_DCT, 0));
-    assert!(
-        run_handoff(
-            &plain,
-            (1, TX_8X8, false, false, false, 1, true),
-            None,
-            &PAYLOAD
-        )
-        .0
-        .is_ok()
-    );
-    assert!(
-        run_handoff(
-            &plain,
-            (2, TX_8X8, true, false, false, 1, true),
-            None,
-            &PAYLOAD
-        )
-        .0
-        .is_ok()
-    );
+            .is_ok()
+        );
+    }
 }
 
 #[test]
 fn tx_type_tables_ist_domains_and_staged_configs() {
-    let modes = [
-        IntraYMode::Dc,
-        IntraYMode::Vertical,
-        IntraYMode::Horizontal,
-        IntraYMode::D45,
-        IntraYMode::D135,
-        IntraYMode::D113,
-        IntraYMode::D157,
-        IntraYMode::D203,
-        IntraYMode::D67,
-        IntraYMode::Smooth,
-        IntraYMode::SmoothVertical,
-        IntraYMode::SmoothHorizontal,
-        IntraYMode::Paeth,
+    use IntraYMode as Y;
+    const MODES: [Y; 13] = [
+        Y::Dc,
+        Y::Vertical,
+        Y::Horizontal,
+        Y::D45,
+        Y::D135,
+        Y::D113,
+        Y::D157,
+        Y::D203,
+        Y::D67,
+        Y::Smooth,
+        Y::SmoothVertical,
+        Y::SmoothHorizontal,
+        Y::Paeth,
     ];
+    fn check_stx<T, const N: usize>(tx_type: usize, table: &[[T; N]]) {
+        for (mode, row) in table.iter().enumerate() {
+            for set in 0..row.len() {
+                assert!(intra_secondary_transform_kernel(mode, tx_type, set, 8, 8).is_ok());
+            }
+        }
+    }
+
     for tx in 0..TX_WIDTH.len() {
         let (w, h) = tx_size_dimensions(tx).unwrap();
-        for mode in modes {
+        for mode in MODES {
             for delta in -3..=3 {
                 for mrl in 0..=3 {
-                    assert!(
-                        directional_intra_dir(
-                            LumaTransformTypeContext::with_mrl_indices(mode, delta, mrl, None),
-                            (w, h),
-                            "test"
-                        )
-                        .is_ok()
-                    );
+                    let ctx = LumaTransformTypeContext::with_mrl_indices(mode, delta, mrl, None);
+                    assert!(directional_intra_dir(ctx, (w, h), "test").is_ok());
                 }
             }
         }
-        let exp_stx = if w >= 8 && h >= 8 {
-            TileCdfSelector::MostProbableStxSetAdst
-        } else {
-            TileCdfSelector::MostProbableStxSet
-        };
         assert_eq!(
-            intra_ist_most_probable_stx_selector(tx, ADST_ADST).unwrap(),
-            exp_stx
+            most_probable_stx_uses_adst(tx, ADST_ADST).unwrap(),
+            w >= 8 && h >= 8
         );
-        assert_eq!(
-            intra_ist_most_probable_stx_selector(tx, DCT_DCT).unwrap(),
-            TileCdfSelector::MostProbableStxSet
-        );
+        assert!(!most_probable_stx_uses_adst(tx, DCT_DCT).unwrap());
     }
-    for (mode, row) in INV_MOST_PROBABLE_STX_MAPPING.iter().enumerate() {
-        for set in 0..row.len() {
-            assert!(intra_secondary_transform_kernel(mode, DCT_DCT, set, 8, 8).is_ok());
-        }
-    }
-    for (mode, row) in INV_MOST_PROBABLE_STX_MAPPING_ADST.iter().enumerate() {
-        for set in 0..row.len() {
-            assert!(intra_secondary_transform_kernel(mode, ADST_ADST, set, 8, 8).is_ok());
-        }
-    }
+    check_stx(DCT_DCT, &INV_MOST_PROBABLE_STX_MAPPING);
+    check_stx(ADST_ADST, &INV_MOST_PROBABLE_STX_MAPPING_ADST);
 
     let bad_ist = LumaCoeffBlock {
         intra_ist: Some(IntraIstSyntax {
@@ -887,16 +721,14 @@ fn tx_type_tables_ist_domains_and_staged_configs() {
         }),
         ..coeff_block(2, 16, DCT_DCT)
     };
-    assert_eq!(
-        invalid_ctx(&reconstruct::resolve_secondary_inverse_transform(
-            bad_ist.view(&[0; 16]),
-            1,
-            2,
-            BitDepth::Eight,
-            Some(dc_ctx())
-        )),
-        Some("intra IST transform shape")
+    let r = reconstruct::resolve_secondary_inverse_transform(
+        bad_ist.view(&[0; 16]),
+        1,
+        2,
+        BitDepth::Eight,
+        Some(dc_ctx()),
     );
+    assert_eq!(invalid_ctx(&r), Some("intra IST transform shape"));
 
     assert_eq!(inter_tx_type_long_ctx(INTER_TX, INTER_EOB).unwrap(), 0);
     for ((tx, (w, h)), wl) in TX_WIDTH
@@ -905,23 +737,18 @@ fn tx_type_tables_ist_domains_and_staged_configs() {
         .enumerate()
         .zip(TX_WIDTH_LOG2)
     {
-        let (max_d, w, h) = (
-            (w.min(32) + h.min(32) - 4) as usize,
-            w.min(32) as usize,
-            h.min(32) as usize,
-        );
+        let (w, h) = (w.min(32) as usize, h.min(32) as usize);
+        let max_d = w + h - 4;
         for eob in 1..=w * h {
             let d = ((eob - 1) % w) + ((eob - 1) >> wl.min(5));
-            assert_eq!(
-                inter_tx_type_long_ctx(tx, eob).unwrap(),
-                if d < 2 {
-                    1
-                } else if d > max_d {
-                    2
-                } else {
-                    0
-                }
-            );
+            let exp_ctx = if d < 2 {
+                1
+            } else if d > max_d {
+                2
+            } else {
+                0
+            };
+            assert_eq!(inter_tx_type_long_ctx(tx, eob).unwrap(), exp_ctx);
             assert_eq!(
                 inter_ist_can_read_sec_tx(tx, eob).unwrap(),
                 w >= 16 && h >= 16 && eob <= ist_eob_limit(tx, DCT_DCT).unwrap()
@@ -930,89 +757,68 @@ fn tx_type_tables_ist_domains_and_staged_configs() {
     }
 
     let sqr = TX_SIZE_SQR[INTER_TX] as usize;
-    let read_i = |tx_set, seq: &[(TileCdfSelector, u8)]| {
-        let p = encode_syms(seq);
-        read_active_inter_transform_type(
-            &mut tile_cdfs(),
-            &mut symbol_decoder(&p, ByteOffset::new(0), CdfUpdateMode::Disabled),
-            INTER_TX,
-            tx_set,
-            INTER_EOB,
-        )
-        .unwrap()
-    };
-    let s1 = TileCdfSelector::InterTxTypeSet1 {
+    let s1 = S::InterTxTypeSet1 {
         ctx: 0,
         tx_size_sqr: sqr,
     };
-    let s2 = TileCdfSelector::InterTxTypeSet2 { ctx: 0 };
-    let s3 = TileCdfSelector::InterTxTypeSet3 {
+    let s2 = S::InterTxTypeSet2 { ctx: 0 };
+    let s3 = S::InterTxTypeSet3 {
         ctx: 0,
         tx_size_sqr: sqr,
     };
-    let s4 = TileCdfSelector::InterTxTypeSet4 {
+    let s4 = S::InterTxTypeSet4 {
         ctx: 0,
         tx_size_sqr: sqr,
     };
     for (set, seq, exp) in [
         (
             TX_SET_INTER_1,
-            &[
-                (s1, 0),
-                (TileCdfSelector::InterTxTypeIndexSet1 { ctx: 0 }, 7),
-            ][..],
+            &[(s1, 0), (S::InterTxTypeIndexSet1 { ctx: 0 }, 7)][..],
             DCT_DCT,
         ),
         (
             TX_SET_INTER_1,
-            &[
-                (s1, 1),
-                (TileCdfSelector::InterTxTypeOffsetSet1 { ctx: 0 }, 0),
-            ][..],
+            &[(s1, 1), (S::InterTxTypeOffsetSet1 { ctx: 0 }, 0)],
             ADST_DCT,
         ),
         (
             TX_SET_INTER_2,
-            &[
-                (s2, 0),
-                (TileCdfSelector::InterTxTypeIndexSet2 { ctx: 0 }, 3),
-            ][..],
+            &[(s2, 0), (S::InterTxTypeIndexSet2 { ctx: 0 }, 3)],
             DCT_DCT,
         ),
         (
             TX_SET_INTER_2,
-            &[
-                (s2, 1),
-                (TileCdfSelector::InterTxTypeOffsetSet2 { ctx: 0 }, 0),
-            ][..],
+            &[(s2, 1), (S::InterTxTypeOffsetSet2 { ctx: 0 }, 0)],
             ADST_ADST,
         ),
-        (TX_SET_DCT_IDTX, &[(s3, 0)][..], IDTX),
-        (TX_SET_DCT_IDTX, &[(s3, 1)][..], DCT_DCT),
-        (TX_SET_DCT_IDTX_IDDCT, &[(s4, 0)][..], DCT_DCT),
-        (TX_SET_DCT_IDTX_IDDCT, &[(s4, 1)][..], V_DCT),
-        (TX_SET_DCT_IDTX_IDDCT, &[(s4, 2)][..], H_DCT),
-        (TX_SET_DCT_IDTX_IDDCT, &[(s4, 3)][..], IDTX),
+        (TX_SET_DCT_IDTX, &[(s3, 0)], IDTX),
+        (TX_SET_DCT_IDTX, &[(s3, 1)], DCT_DCT),
+        (TX_SET_DCT_IDTX_IDDCT, &[(s4, 0)], DCT_DCT),
+        (TX_SET_DCT_IDTX_IDDCT, &[(s4, 1)], V_DCT),
+        (TX_SET_DCT_IDTX_IDDCT, &[(s4, 2)], H_DCT),
+        (TX_SET_DCT_IDTX_IDDCT, &[(s4, 3)], IDTX),
     ] {
-        assert_eq!(read_i(set, seq), exp);
+        let p = encode_syms(seq);
+        let mut syms = symbol_decoder(&p, ByteOffset::new(0), DIS);
+        let got =
+            read_active_inter_transform_type(&mut tile_cdfs(), &mut syms, INTER_TX, set, INTER_EOB);
+        assert_eq!(got.unwrap(), exp);
     }
 
-    let luma = crate::bitstream::tile_payload::cdf::block_context::reconstruct_y_mode_top_left(
-        crate::bitstream::tile_payload::cdf::block_context::ModeIndex::try_new(19).unwrap(),
-    )
-    .unwrap();
+    let bc_mode =
+        crate::bitstream::tile_payload::cdf::block_context::ModeIndex::try_new(19).unwrap();
+    let luma =
+        crate::bitstream::tile_payload::cdf::block_context::reconstruct_y_mode_top_left(bc_mode)
+            .unwrap();
     assert_eq!((luma.y_mode.value(), luma.angle_delta_y), (8, -2));
+    let ctx_m2 = LumaTransformTypeContext::new(luma.y_mode, -2);
+    let ctx_mrl = LumaTransformTypeContext::with_mrl_indices(luma.y_mode, -2, 2, None);
     assert_eq!(
-        md_idx_luma_tx_type(TX_8X16, LumaTransformTypeContext::new(luma.y_mode, -2), 4).unwrap(),
+        md_idx_luma_tx_type(TX_8X16, ctx_m2, 4).unwrap(),
         DCT_FLIPADST
     );
     assert_eq!(
-        md_idx_luma_tx_type(
-            TX_8X16,
-            LumaTransformTypeContext::with_mrl_indices(luma.y_mode, -2, 2, None),
-            4
-        )
-        .unwrap(),
+        md_idx_luma_tx_type(TX_8X16, ctx_mrl, 4).unwrap(),
         FLIPADST_DCT
     );
     assert_eq!(
@@ -1021,58 +827,39 @@ fn tx_type_tables_ist_domains_and_staged_configs() {
     );
     assert!(TX_TYPE_INV_LONG[0][0][0] != DCT_DCT && TX_TYPE_INV_LONG[0][1][0] != DCT_DCT);
 
-    let (lf, t1) = (
-        lossless_facts(),
-        md_idx_luma_tx_type(TX_8X8, dc_ctx(), 1).unwrap(),
-    );
+    let (lf, base) = (lossless_facts(), facts_tools(false, false, false));
+    let t1 = md_idx_luma_tx_type(TX_8X8, dc_ctx(), 1).unwrap();
     let meta = |luma_tx_type| TransformToolResidualMetadata {
         luma_tx_type,
         ..Default::default()
     };
-    assert_eq!(
-        staged_transform_tool_lossless_base_config(
-            &facts_base(),
-            0,
-            0,
-            0,
-            DCT_DCT,
-            false,
-            meta(t1)
-        )
-        .luma_tx_type,
-        t1
-    );
+    let base_cfg = |f: &TileCoeffFrameFacts, p, coloc, ll, ltx| {
+        staged_transform_tool_lossless_base_config(f, p, 0, 0, coloc, ll, meta(ltx))
+    };
+    assert_eq!(base_cfg(&base, 0, DCT_DCT, false, t1).luma_tx_type, t1);
     for (plane, tx_size, inter, coloc, ltx) in [
         (0, TX_8X4, false, DCT_DCT, IDTX),
         (0, TX_4X4, true, DCT_DCT, IDTX),
         (1, TX_4X4, true, IDTX, DCT_DCT),
     ] {
-        let cfg =
-            staged_transform_tool_lossless_base_config(&lf, plane, 0, 0, coloc, true, meta(ltx));
+        let cfg = base_cfg(&lf, plane, coloc, true, ltx);
+        let geom = CoeffOrdinaryTxSizeGeometryConfig { plane, tx_size };
         assert_eq!(
-            staged_transform_tool_plane_tx_type(
-                CoeffOrdinaryTxSizeGeometryConfig { plane, tx_size },
-                inter,
-                true,
-                0,
-                cfg
-            )
-            .unwrap(),
+            staged_transform_tool_plane_tx_type(geom, inter, true, 0, cfg).unwrap(),
             IDTX
         );
     }
     let tool_f = TileCoeffFrameFacts {
         allow_tcq: true,
         allow_parity_hiding: true,
-        ..facts_base()
+        ..base
     };
     for (ltx, ph, tcq) in [
         (ADST_DCT, true, true),
         (IDTX, false, true),
         (V_DCT, true, false),
     ] {
-        let cfg =
-            staged_transform_tool_lossless_base_config(&tool_f, 0, 0, 0, DCT_DCT, false, meta(ltx));
+        let cfg = base_cfg(&tool_f, 0, DCT_DCT, false, ltx);
         assert_eq!((cfg.parity_hiding, cfg.use_tcq), (ph, tcq));
     }
 }
@@ -1083,33 +870,30 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
     let scan = splot_recon::coefficient_scan_slice(32, 32, splot_recon::tx_class(DCT_DCT)).unwrap();
     let pred = [128u8; 1024];
     let rec = |vals: &[i32], scan_order, eob| {
+        let ist = Some(IntraIstSyntax {
+            sec_tx_type: 1,
+            most_probable_stx_set: Some(0),
+        });
+        let base = LumaCoeffBlock::empty(DCT_DCT, false);
         let blk = LumaCoeffBlock {
             eob,
-            intra_ist: Some(IntraIstSyntax {
-                sec_tx_type: 1,
-                most_probable_stx_set: Some(0),
-            }),
+            intra_ist: ist,
             scan_order,
-            ..LumaCoeffBlock::empty(DCT_DCT, false)
+            ..base
         }
         .with_span(0..vals.len(), 1024)
         .unwrap();
         let mut out = Vec::new();
-        rec_into(
-            blk.view(vals),
-            &pred,
-            &mut out,
-            (
-                180,
-                PlaneId::Y,
-                5,
-                5,
-                false,
-                Some(dc_ctx()),
-                BitDepth::Eight,
-            ),
-        )
-        .unwrap();
+        let spec = (
+            180,
+            PlaneId::Y,
+            5,
+            5,
+            false,
+            Some(dc_ctx()),
+            BitDepth::Eight,
+        );
+        rec_into(blk.view(vals), &pred, &mut out, spec).unwrap();
         out
     };
     for qm in [
@@ -1149,31 +933,22 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
             ],
         ),
     ] {
-        let (blk, mut out) = (
-            LumaCoeffBlock {
-                use_tcq: tcq,
-                ..coeff_block(16, 16, IDTX)
-            },
-            Vec::new(),
-        );
-        rec_into(
-            blk.view(&q_fsc),
-            &p_fsc,
-            &mut out,
-            (78, PlaneId::Y, 2, 2, true, None, BitDepth::Eight),
-        )
-        .unwrap();
+        let blk = LumaCoeffBlock {
+            use_tcq: tcq,
+            ..coeff_block(16, 16, IDTX)
+        };
+        let mut out = Vec::new();
+        let spec = (78, PlaneId::Y, 2, 2, true, None, BitDepth::Eight);
+        rec_into(blk.view(&q_fsc), &p_fsc, &mut out, spec).unwrap();
         assert_eq!(out, exp);
     }
 
     let q_u = [-2, -1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
-    let (u_blk, v_blk) = (
-        LumaCoeffBlock {
-            cctx_type: Some(5),
-            ..coeff_block(7, 16, DCT_ADST)
-        },
-        LumaCoeffBlock::empty(DCT_DCT, false),
-    );
+    let u_blk = LumaCoeffBlock {
+        cctx_type: Some(5),
+        ..coeff_block(7, 16, DCT_ADST)
+    };
+    let v_blk = LumaCoeffBlock::empty(DCT_DCT, false);
     let u_p = [
         124u8, 125, 125, 126, 126, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127,
     ];
@@ -1206,7 +981,8 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
         ]
     );
 
-    assert!(resolve_block_qm(PlaneId::Y, DCT_DCT, 32, 32, 5, 5).is_none());
+    let qm_y = |tx, n, l| resolve_block_qm(PlaneId::Y, tx, n, n, l, l);
+    assert!(qm_y(DCT_DCT, 32, 5).is_none());
     {
         let mut le8 = [[0u8; 3]; 16];
         (le8[0], le8[3]) = ([5, 2, 6], [9, 10, 11]);
@@ -1214,27 +990,24 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
             levels_gt8: [8, 3, 4],
             levels_le8: le8,
         }));
-        let y = resolve_block_qm(PlaneId::Y, DCT_DCT, 32, 32, 5, 5).unwrap();
+        let y = qm_y(DCT_DCT, 32, 5).unwrap();
+        let off = QM_OFFSET[tx_size_index(5, 5).unwrap()] as usize;
         assert_eq!(
             (y.seg_level, y.plane_is_chroma, y.qm_offset),
-            (8, false, QM_OFFSET[tx_size_index(5, 5).unwrap()] as usize)
+            (8, false, off)
         );
         let cv = resolve_block_qm(PlaneId::V, DCT_DCT, 8, 8, 3, 3).unwrap();
         assert_eq!((cv.seg_level, cv.plane_is_chroma), (6, true));
         let _seg = FrameQmSegmentScope::install(3);
-        assert_eq!(
-            resolve_block_qm(PlaneId::Y, DCT_DCT, 8, 8, 3, 3)
-                .unwrap()
-                .seg_level,
-            9
-        );
-        assert!(resolve_block_qm(PlaneId::Y, IDTX, 32, 32, 5, 5).is_none());
+        assert_eq!(qm_y(DCT_DCT, 8, 3).unwrap().seg_level, 9);
+        assert!(qm_y(IDTX, 32, 5).is_none());
     }
     {
-        let _s = FrameQmScope::install(Some(QmFrameLevels {
+        let qm = QmFrameLevels {
             levels_gt8: [6; 3],
             levels_le8: [[6; 3]; 16],
-        }));
+        };
+        let _s = FrameQmScope::install(Some(qm));
         let mut levels: [Option<FrameUserQmLevel>; NUM_CUSTOM_QMS] = std::array::from_fn(|_| None);
         let mut transforms = std::array::from_fn(|_| std::array::from_fn(|_| None));
         transforms[0][0] = Some(QmUserPlane {
@@ -1244,25 +1017,16 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
         });
         levels[6] = Some(FrameUserQmLevel { transforms });
         let _u = FrameUserQmScope::install(Some(Arc::new(levels)));
-        assert!(
-            resolve_block_qm(PlaneId::Y, DCT_DCT, 4, 4, 2, 2)
-                .unwrap()
-                .user
-                .is_some()
-        );
-        assert!(
-            resolve_block_qm(PlaneId::Y, DCT_DCT, 32, 32, 5, 5)
-                .unwrap()
-                .user
-                .is_none()
-        );
+        assert!(qm_y(DCT_DCT, 4, 2).unwrap().user.is_some());
+        assert!(qm_y(DCT_DCT, 32, 5).unwrap().user.is_none());
     }
     {
-        let _f = FrameQmScope::install(Some(QmFrameLevels {
+        let qm = QmFrameLevels {
             levels_gt8: [NUM_CUSTOM_QMS as u8, 0, 0],
             levels_le8: [[0; 3]; 16],
-        }));
-        assert!(resolve_block_qm(PlaneId::Y, DCT_DCT, 32, 32, 5, 5).is_none());
+        };
+        let _f = FrameQmScope::install(Some(qm));
+        assert!(qm_y(DCT_DCT, 32, 5).is_none());
     }
 
     let mut arena = Vec::new();

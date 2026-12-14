@@ -14,16 +14,10 @@ use crate::filters::wienerns_lr::intrabc_ref_mv_stack::{
     IntrabcStackGeometry, WeightedBv, build_intrabc_ref_mv_stack_from_candidates,
     select_intrabc_ref_mv_from_candidates,
 };
-
-const BLOCK_16X16: usize = 6;
-const SKIP_NBR: IntrabcBlockPrelude = IntrabcBlockPrelude::from_use_skip(IntrabcUseSkip {
-    use_intrabc: true,
-    skip_flag: true,
-});
-const ORD_NBR: IntrabcBlockPrelude = IntrabcBlockPrelude::from_use_skip(IntrabcUseSkip {
-    use_intrabc: false,
-    skip_flag: false,
-});
+use crate::prediction::inter::find_mv_stack::{
+    INTRABC_REF_FRAME, MvBlockContext, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax, NeighbourMvGrid,
+    ZERO_NEIGHBOUR_MOTION_VALUES, block_neighbour_ctx,
+};
 
 fn geom(row: usize, col: usize, b_size: usize, n4w: usize, n4h: usize) -> IntrabcBlockGeometry {
     IntrabcBlockGeometry::for_test(row, col, b_size, false, true, n4w, n4h)
@@ -80,34 +74,47 @@ fn decoder(payload: &[u8]) -> SymbolDecoder<'_> {
     .unwrap()
 }
 
-fn full_state(r: usize, c: usize, seq: &SequenceHeader, intra: bool) -> TileIntrabcPreludeState {
-    TileIntrabcPreludeState::new_for_tile((r, c), 0..r, 0..c, seq, intra, true).unwrap()
+fn mv_block(g: IntrabcBlockGeometry, sb_h4: usize) -> MvBlockContext {
+    MvBlockContext {
+        mi_row: g.row,
+        mi_col: g.col,
+        bw4: g.n4w,
+        bh4: g.n4h,
+        sb_h4,
+        ref_frame0: INTRABC_REF_FRAME,
+        ref_frame1: None,
+        mi_rows: 64,
+        mi_cols: 64,
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
 fn read_info(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-    state: &TileIntrabcPreludeState,
+    grid: &NeighbourMvGrid,
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     g: IntrabcBlockGeometry,
     bank: &[MotionVector],
     resolve_spatial: impl Fn(usize, usize) -> Option<MotionVector>,
 ) -> Result<IntrabcInfo> {
+    let sb_h4 = crate::filters::wienerns_lr::frame_sb_size4(seq, true)?;
+    let blk = mv_block(g, sb_h4);
+    let morph_ctx = block_neighbour_ctx(grid, &blk).morph_pred_ctx();
     let pending =
-        read_pending_intrabc_info(cdfs, symbols, state, seq, core, g, ByteOffset::new(20))?;
+        read_pending_intrabc_info(cdfs, symbols, morph_ctx, seq, core, ByteOffset::new(20))?;
     let sg = IntrabcStackGeometry {
         mi_row: g.row,
         mi_col: g.col,
         n4w: g.n4w,
         n4h: g.n4h,
-        sb_samples: (state.sb_size4 * MI_SIZE) as i32,
-        frame_w: (state.mi_cols * MI_SIZE) as i32,
-        frame_h: (state.mi_rows * MI_SIZE) as i32,
+        sb_samples: (sb_h4 * MI_SIZE) as i32,
+        frame_w: (64 * MI_SIZE) as i32,
+        frame_h: (64 * MI_SIZE) as i32,
     };
-    let spatial = state
-        .capture_spatial_intrabc_probes(g)
+    let spatial = grid
+        .capture_spatial_intrabc_probes(&blk)
         .resolve(resolve_spatial);
     let drl_reorder = seq
         .inter
@@ -188,7 +195,10 @@ fn parser_bounds_drl_selection_and_reads_syntax_variants() {
     assert!(IntrabcRefSelection::new(3, 0).is_none() && IntrabcRefSelection::new(2, 4).is_none());
 
     let (seq, core) = large_fixture();
-    let (g, st) = (geom(20, 0, 2, 4, 4), full_state(64, 64, &seq, true));
+    let (g, grid) = (
+        geom(20, 0, 2, 4, 4),
+        NeighbourMvGrid::new_for_tile(0..64, 0..64).unwrap(),
+    );
     let mv_sel = |s| Some(TileCdfSelector::ReadMv(s));
     for (steps, exp_skip, exp_mv, exp_syms) in [
         (
@@ -236,17 +246,13 @@ fn parser_bounds_drl_selection_and_reads_syntax_variants() {
             decoder(&payload),
             FrameCdfSubset::from_defaults().tile_copy(),
         );
-        let us = read_intrabc_use_and_skip(
-            &mut cdfs,
-            &mut syms,
-            &st,
-            None,
-            &core,
-            g,
-            ByteOffset::new(20),
-        )
+        let us =
+            read_intrabc_use_and_skip(&mut cdfs, &mut syms, (0, 0), &core, g, ByteOffset::new(20))
+                .unwrap();
+        let info = read_info(&mut cdfs, &mut syms, &grid, &seq, &core, g, &[], |_, _| {
+            None
+        })
         .unwrap();
-        let info = read_info(&mut cdfs, &mut syms, &st, &seq, &core, g, &[], |_, _| None).unwrap();
         assert_eq!(
             us,
             IntrabcUseSkip {
@@ -265,8 +271,7 @@ fn parser_bounds_drl_selection_and_reads_syntax_variants() {
     let us = read_intrabc_use_and_skip(
         &mut cdfs,
         &mut syms,
-        &st,
-        None,
+        (0, 0),
         &core,
         geom(0, 0, 2, 4, 4),
         ByteOffset::new(20),
@@ -277,7 +282,6 @@ fn parser_bounds_drl_selection_and_reads_syntax_variants() {
     let (mut mseq, mut mcore) = selectable_fixture();
     mseq.inter.as_mut().unwrap().enable_bawp = true;
     mcore.allow_screen_content_tools = Some(true);
-    let mst = full_state(64, 64, &mseq, true);
     for morph_bit in [0u32, 1] {
         let payload = encode_steps(&[
             (Some(TileCdfSelector::IntrabcMode), 1),
@@ -288,9 +292,16 @@ fn parser_bounds_drl_selection_and_reads_syntax_variants() {
             decoder(&payload),
             FrameCdfSubset::from_defaults().tile_copy(),
         );
-        let info = read_info(&mut cdfs, &mut syms, &mst, &mseq, &mcore, g, &[], |_, _| {
-            None
-        })
+        let info = read_info(
+            &mut cdfs,
+            &mut syms,
+            &grid,
+            &mseq,
+            &mcore,
+            g,
+            &[],
+            |_, _| None,
+        )
         .unwrap();
         assert_eq!(
             (info.morph_pred, info.block_mv, syms.symbol_count()),
@@ -304,7 +315,7 @@ fn one_pel_delta_shift_predictor_lowering_and_spatial_stack_admission() {
     let (mut seq, mut core) = selectable_fixture();
     seq.inter.as_mut().unwrap().enable_refmvbank = true;
     core.force_integer_mv = Some(true);
-    let st = full_state(64, 64, &seq, true);
+    let grid = NeighbourMvGrid::new_for_tile(0..64, 0..64).unwrap();
     let mv_sel = |s| Some(TileCdfSelector::ReadMv(s));
     let one_pel_hdr = [
         (Some(TileCdfSelector::IntrabcMode), 0),
@@ -358,7 +369,10 @@ fn one_pel_delta_shift_predictor_lowering_and_spatial_stack_admission() {
             decoder(&payload),
             FrameCdfSubset::from_defaults().tile_copy(),
         );
-        let info = read_info(&mut cdfs, &mut syms, &st, &seq, &core, g, bank, |_, _| None).unwrap();
+        let info = read_info(&mut cdfs, &mut syms, &grid, &seq, &core, g, bank, |_, _| {
+            None
+        })
+        .unwrap();
         assert_eq!(
             (info.morph_pred, info.block_mv, syms.symbol_count()),
             (false, exp_mv, exp_syms)
@@ -367,16 +381,20 @@ fn one_pel_delta_shift_predictor_lowering_and_spatial_stack_admission() {
 
     let (mut lseq, lcore) = large_fixture();
     lseq.inter.as_mut().unwrap().drl_reorder = DrlReorder::Always;
-    let mut lst = full_state(64, 64, &lseq, true);
-    let nbr = IntrabcBlockPrelude::from_use_skip(IntrabcUseSkip {
-        use_intrabc: true,
-        skip_flag: false,
-    });
-    lst.record_block(23, 7, 1, 1, nbr).unwrap();
-    lst.record_block(19, 8, 1, 1, nbr).unwrap();
+    let mut lgrid = NeighbourMvGrid::new_for_tile(0..64, 0..64).unwrap();
+    let intrabc_flags = NeighbourFlagSyntax {
+        is_inter: true,
+        ref_frame0: INTRABC_REF_FRAME,
+        ..NON_INTER_FLAG_SYNTAX
+    };
+    for (r, c) in [(23, 7), (19, 8)] {
+        lgrid.record_flags(r, c, 1, 1, intrabc_flags);
+        lgrid.record_motion(r, c, 1, 1, ZERO_NEIGHBOUR_MOTION_VALUES);
+    }
     let g_adm = geom(20, 8, 2, 4, 4);
+    let ctx = block_neighbour_ctx(&lgrid, &mv_block(g_adm, 16));
     let payload = encode_steps(&[
-        (Some(TileCdfSelector::Intrabc { ctx: 1 }), 1),
+        (Some(TileCdfSelector::Intrabc { ctx: 2 }), 1),
         (Some(TileCdfSelector::Skip { ctx: 0 }), 0),
         (Some(TileCdfSelector::IntrabcMode), 1),
         (None, 0),
@@ -388,8 +406,7 @@ fn one_pel_delta_shift_predictor_lowering_and_spatial_stack_admission() {
     let us = read_intrabc_use_and_skip(
         &mut cdfs,
         &mut syms,
-        &lst,
-        None,
+        (ctx.intrabc_ctx(), ctx.skip_ctx()),
         &lcore,
         g_adm,
         ByteOffset::new(20),
@@ -398,7 +415,7 @@ fn one_pel_delta_shift_predictor_lowering_and_spatial_stack_admission() {
     let info = read_info(
         &mut cdfs,
         &mut syms,
-        &lst,
+        &lgrid,
         &lseq,
         &lcore,
         g_adm,
@@ -533,100 +550,6 @@ fn luma_prediction_geometry_valid_clamped_and_rejected_cases() {
             }
         ));
     }
-}
-
-#[test]
-fn contexts_sb_size_capping_tile_state_and_grid_cells() {
-    let (mut seq, _) = large_fixture();
-    for (rec_r, q_r, expected) in [
-        (
-            15,
-            16,
-            &[WeightedBv {
-                mv: MotionVector { row: -512, col: 0 },
-                weight: 0,
-            }][..],
-        ),
-        (19, 20, &[][..]),
-    ] {
-        let mut st = full_state(64, 64, &seq, true);
-        st.record_block(rec_r, 54, 1, 1, SKIP_NBR).unwrap();
-        let resolved = st
-            .capture_spatial_intrabc_probes(geom(q_r, 56, BLOCK_16X16, 8, 16))
-            .resolve(|r, c| (r == rec_r && c == 54).then_some(MotionVector { row: -512, col: 0 }));
-        assert_eq!(&resolved.candidates[..], expected);
-    }
-
-    let p = seq.partition.as_mut().unwrap();
-    (p.use_256x256_superblock, p.use_128x128_superblock) = (true, false);
-    let (mut intra, mut inter) = (
-        full_state(64, 64, &seq, true),
-        full_state(64, 64, &seq, false),
-    );
-    intra.record_block(31, 11, 1, 1, SKIP_NBR).unwrap();
-    inter.record_block(31, 11, 1, 1, SKIP_NBR).unwrap();
-    assert_eq!(
-        (
-            intra.sb_size4,
-            inter.sb_size4,
-            intra.intrabc_ctx(32, 8, 4, 4).unwrap(),
-            inter.intrabc_ctx(32, 8, 4, 4).unwrap(),
-            intra.skip_ctx(32, 8, 4, 4).unwrap(),
-            inter.skip_ctx(32, 8, 4, 4).unwrap()
-        ),
-        (32, 64, 0, 1, 1, 1)
-    );
-    let g256 = geom(32, 8, BLOCK_16X16, 4, 4);
-    let res = |st: &TileIntrabcPreludeState| {
-        st.capture_spatial_intrabc_probes(g256)
-            .resolve(|r, c| (r == 31 && c == 11).then_some(MotionVector { row: -512, col: 0 }))
-            .candidates
-    };
-    assert!(res(&intra).is_empty());
-    assert_eq!(
-        &res(&inter)[..],
-        &[WeightedBv {
-            mv: MotionVector { row: -512, col: 0 },
-            weight: 1
-        }]
-    );
-
-    let (base_seq, _) = selectable_fixture();
-    for (blocks, probe, expected) in [
-        (
-            &[
-                (15, 4, 4, 1, SKIP_NBR),
-                (15, 8, 4, 1, SKIP_NBR),
-                (16, 3, 1, 4, ORD_NBR),
-                (16, 4, 4, 4, SKIP_NBR),
-            ][..],
-            (16, 8, 4, 4),
-            2,
-        ),
-        (
-            &[
-                (23, 7, 1, 1, ORD_NBR),
-                (19, 11, 1, 1, ORD_NBR),
-                (20, 7, 1, 1, SKIP_NBR),
-                (19, 8, 1, 1, SKIP_NBR),
-            ][..],
-            (20, 8, 4, 4),
-            0,
-        ),
-        (&[(0, 7, 1, 1, SKIP_NBR)][..], (0, 8, 4, 1), 2),
-    ] {
-        let mut st = full_state(64, 64, &base_seq, true);
-        for &(r, c, w, h, pr) in blocks {
-            st.record_block(r, c, w, h, pr).unwrap();
-        }
-        assert_eq!(
-            (
-                st.intrabc_ctx(probe.0, probe.1, probe.2, probe.3).unwrap(),
-                st.skip_ctx(probe.0, probe.1, probe.2, probe.3).unwrap()
-            ),
-            (expected, expected)
-        );
-    }
 
     assert_eq!(
         build_intrabc_ref_mv_stack_from_candidates(
@@ -651,64 +574,53 @@ fn contexts_sb_size_capping_tile_state_and_grid_cells() {
             MotionVector { row: 0, col: -128 }
         ]
     );
+}
 
-    let has_cell = |st: &TileIntrabcPreludeState, r, c| {
-        st.index(r, c)
-            .map(|i| i.is_some_and(|k| st.values[k].contains(IntrabcGridCell::CODED)))
-    };
-    let mut tile =
-        TileIntrabcPreludeState::new_for_tile((12, 16), 4..8, 8..12, &base_seq, true, true)
-            .unwrap();
-    assert_eq!(tile.values.len(), 16);
-    tile.record_block(5, 9, 2, 2, SKIP_NBR).unwrap();
-    for r in 5..7 {
-        for c in 9..11 {
-            assert!(has_cell(&tile, r, c).unwrap());
-        }
-    }
-    assert!(
-        !has_cell(&tile, 4, 8).unwrap()
-            && has_cell(&tile, 3, 9).is_err()
-            && has_cell(&tile, 5, 12).is_err()
-    );
+#[test]
+fn contexts_sb_size_capping_tile_state_and_grid_cells() {
+    let (mut seq, _) = large_fixture();
+    let p = seq.partition.as_mut().unwrap();
+    (p.use_256x256_superblock, p.use_128x128_superblock) = (true, false);
+    let intra_sb = crate::filters::wienerns_lr::frame_sb_size4(&seq, true).unwrap();
+    let inter_sb = crate::filters::wienerns_lr::frame_sb_size4(&seq, false).unwrap();
+    assert_eq!((intra_sb, inter_sb), (32, 64));
 
-    let mut disabled =
-        TileIntrabcPreludeState::new_for_tile((270, 480), 0..270, 0..480, &base_seq, false, false)
-            .unwrap();
-    disabled.record_block(0, 0, 16, 16, SKIP_NBR).unwrap();
-    assert!(disabled.values.is_empty());
-
-    assert_eq!(core::mem::size_of::<IntrabcGridCell>(), 4);
-    let pr = IntrabcBlockPrelude {
-        use_intrabc: true,
-        is_inter: false,
-        skip_flag: true,
+    let mut grid = NeighbourMvGrid::new_for_tile(0..64, 0..64).unwrap();
+    let skip_intrabc = NeighbourFlagSyntax {
+        is_inter: true,
+        ref_frame0: INTRABC_REF_FRAME,
+        skip: true,
         morph_pred: true,
+        ..NON_INTER_FLAG_SYNTAX
     };
-    let cell = IntrabcGridCell::new(pr, (1 << 24) - 1).unwrap();
-    assert!(cell.contains(
-        IntrabcGridCell::CODED
-            | IntrabcGridCell::USE_INTRABC
-            | IntrabcGridCell::SKIP
-            | IntrabcGridCell::MORPH_PRED
-    ));
-    assert!(!cell.contains(IntrabcGridCell::IS_INTER) && (cell.0 >> 8) == (1 << 24) - 1);
-    assert!(IntrabcGridCell::new(pr, 1 << 24).is_err());
-
-    let mut slot =
-        TileIntrabcPreludeState::new_for_tile((16, 16), 0..16, 0..16, &base_seq, true, true)
-            .unwrap();
-    let ptr = slot.values.as_ptr();
-    for i in 0..8 {
-        slot.record_block(0, 0, 4, 4, SKIP_NBR).unwrap();
-        let en = i % 2 == 0;
-        slot.reset_for_tile((16, 16), 0..16, 0..16, &base_seq, true, en)
-            .unwrap();
-        assert_eq!(slot.values.as_ptr(), ptr);
-        assert_eq!(
-            slot,
-            TileIntrabcPreludeState::new_for_tile((16, 16), 0..16, 0..16, &base_seq, true, en)
-                .unwrap()
-        );
-    }
+    grid.record_flags(31, 11, 1, 1, skip_intrabc);
+    grid.record_motion(31, 11, 1, 1, ZERO_NEIGHBOUR_MOTION_VALUES);
+    let intra_block = mv_block(geom(32, 8, 6, 4, 4), intra_sb);
+    let inter_block = mv_block(geom(32, 8, 6, 4, 4), inter_sb);
+    let intra_ctx = block_neighbour_ctx(&grid, &intra_block);
+    let inter_ctx = block_neighbour_ctx(&grid, &inter_block);
+    assert_eq!(
+        (
+            intra_ctx.intrabc_ctx(),
+            inter_ctx.intrabc_ctx(),
+            intra_ctx.skip_ctx(),
+            inter_ctx.skip_ctx(),
+            intra_ctx.morph_pred_ctx(),
+            inter_ctx.morph_pred_ctx(),
+        ),
+        (0, 1, 1, 1, 0, 1)
+    );
+    let resolve_spatial = |block: &MvBlockContext| {
+        grid.capture_spatial_intrabc_probes(block)
+            .resolve(|r, c| (r == 31 && c == 11).then_some(MotionVector { row: -512, col: 0 }))
+            .candidates
+    };
+    assert!(resolve_spatial(&intra_block).is_empty());
+    assert_eq!(
+        &resolve_spatial(&inter_block)[..],
+        &[WeightedBv {
+            mv: MotionVector { row: -512, col: 0 },
+            weight: 1,
+        }]
+    );
 }

@@ -1,25 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use crate::reference::buffer::RefSlots;
-
-use splot_core::headers::frame::{
-    FrameHeaderCore, FrameHeaderParseStatus, QuantizationParams, RefIdxBuf, TipFrameMode,
-};
-use splot_core::headers::sequence::{ChromaFormatIdc, SequenceHeader};
-use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
-use splot_core::span::ByteOffset;
-use splot_core::stream::{
-    ParsedBitstream, ParsedIvfBitstream, ParsedIvfFrame, parse_bitstream_partial,
-};
-use splot_recon::{
-    BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, PixelFormat, PlaneId, PlaneRect,
-    PlaneSize, ReconError, ReferenceSlot, SharedFrame,
-};
-
 use super::block::{
     BLOCK_8X8, interp_filter_no_neighbour_ctx, tile_neighbour_availability,
     tip_allowed_for_block_indices,
+};
+use super::cross_frame::{
+    ResolvedCdfLoad, choose_primary_secondary_ref_frame as choose_primary, resolve_cdf_load,
 };
 use super::test_support::fixture_sequence_and_key_core;
 use super::{
@@ -34,9 +21,24 @@ use crate::pipeline::frame_engine::finish::finish_walked_frame;
 use crate::pipeline::{
     PipelineDecodedFrame, decode_frames_from_plan, decode_frames_from_plan_on_threads,
 };
+use crate::reference::buffer::RefSlots;
 use crate::{
     DecodeContext, DecodeLimitName, DecodeLimitThreshold, DecodeLimits, DecodeOptions,
     DecodeStreamPlan,
+};
+use splot_core::headers::frame::{
+    FrameHeaderCore, FrameHeaderParseStatus, FrameType, QuantizationParams, RefIdxBuf,
+    RefSlotFacts, RefSlotState, ReferenceHeaderState, TipFrameMode,
+};
+use splot_core::headers::sequence::{ChromaFormatIdc, SequenceHeader};
+use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
+use splot_core::span::ByteOffset;
+use splot_core::stream::{
+    ParsedBitstream, ParsedIvfBitstream, ParsedIvfFrame, parse_bitstream_partial,
+};
+use splot_recon::{
+    BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrame, PixelFormat, PlaneId,
+    PlaneRect, PlaneSize, ReconError, ReferenceSlot, SharedFrame,
 };
 
 mod bru_filters;
@@ -44,130 +46,38 @@ mod header_state;
 mod segmentation;
 mod zero_reference;
 
-#[test]
-fn inter_allocation_errors_stay_operational() {
-    let error = inter_allocation!("test inter allocation");
-    assert!(matches!(
-        error,
-        DecodeError::Reconstruction {
-            source: ReconError::WorkspaceAllocationFailed {
-                plane: PlaneId::Y,
-                context: "test inter allocation",
-            },
-        }
-    ));
+macro_rules! vec_bytes {
+    ($file:literal) => {
+        include_bytes!(concat!(
+            "../../../../../tests/conformance/vectors/valid/",
+            $file
+        ))
+        .as_slice()
+    };
 }
 
-#[test]
-fn motion_dependencies_deduplicate_slots_and_ignore_invalid_indices() {
-    let handle = || MotionFieldHandle::settled(TemporalMotionField::new(2, 2).unwrap());
-    let (zero, last) = (handle(), handle());
-    let mut reference = super::InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_motion_fields =
-        RefSlots::from_iter_checked(core::iter::repeat_n(None, ReferenceSlot::MAX_SLOTS))
-            .expect("reference slots fit");
-    reference.ref_motion_fields[0] = Some(zero.clone());
-    reference.ref_motion_fields[15] = Some(last.clone());
-    let deps = reference.motion_dependencies(&[15, 15, 0, 15]);
-    let ptr = |item: &MotionFieldHandle| std::sync::Arc::as_ptr(item.field().unwrap());
-    assert!(deps.iter().flatten().map(ptr).eq([ptr(&last), ptr(&zero)]));
-    assert!(reference.motion_dependencies(&[1]).is_empty());
-    assert!(reference.motion_dependencies(&[16, u32::MAX]).is_empty());
-    for field in &mut reference.ref_motion_fields {
-        *field = Some(handle());
-    }
-    let indices = (0..16).chain(0..16).collect::<Vec<_>>();
-    let all = reference.motion_dependencies(&indices);
-    assert_eq!(all.len(), ReferenceSlot::MAX_SLOTS);
-    assert!(
-        all.iter()
-            .flatten()
-            .map(ptr)
-            .eq(reference.ref_motion_fields.iter().flatten().map(ptr))
-    );
-    reference.ref_motion_fields.truncate(8);
-    assert!(reference.motion_dependencies(&[15]).is_empty());
+macro_rules! fixtures {
+    ($($name:ident => $file:literal,)*) => {
+        $(const $name: &[u8] = vec_bytes!($file);)*
+    };
 }
 
-const TWO_FRAME_INTER_FIXTURE: &[u8] =
-    include_bytes!("../../../../../tests/conformance/vectors/valid/syn-2frame-inter-64x64.ivf");
-
-const SEF_FAMILIES_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-frame-sef-families-64x64.ivf"
-);
-const SINGLE_PICTURE_BRIDGE_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-bridge-single-picture-32x32.ivf"
-);
-
-const TWO_FRAME_INTER_10BIT_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-inter-64x64-10bit.ivf"
-);
-
-const DEBLOCK_INTER_10BIT_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-deblock-inter-32x32-10bit-q100.ivf"
-);
-
-const CDEF_INTER_10BIT_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-cdef-inter-64x32-10bit-q120.ivf"
-);
-
-const CCSO_INTER_10BIT_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-ccso-inter-32x32-10bit-q100.ivf"
-);
-
-const CCSO_REUSE_INTER_10BIT_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-ccso-reuse-inter-64x64-10bit.ivf"
-);
-
-const TXSPLIT_INTRA_INTER_10BIT_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-txsplit-intra-inter-64x64-10bit-q100.ivf"
-);
-
-const SAMEREF_COMPOUND_10BIT_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-sameref-compound-64x32-10bit-q150.ivf"
-);
-
-const SIMPLE_INTERINTRA_10BIT_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-3frame-simple-interintra-64x32-10bit.ivf"
-);
-
-const FRACTIONAL_INTRABC_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-mono-intrabc-morph-128x128-q100.ivf"
-);
-
-const TWO_FRAME_SUBPEL_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-subpel-inter-64x64.ivf"
-);
-
-const TWO_FRAME_RESIDUAL_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-inter-residual-64x64.ivf"
-);
-
-const TWO_FRAME_Y_DC_DELTA_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-flatstep-inter-y-dc-delta1-64x64-q80.ivf"
-);
-
-const TWO_FRAME_MVSTACK_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-inter-mvstack-64x64.ivf"
-);
-
-const MULTI_SB_INTER_FIXTURE: &[u8] =
-    include_bytes!("../../../../../tests/conformance/vectors/valid/syn-2sb-inter-128x64-q80.ivf");
-
-const MULTI_TILE_INTER_FIXTURE: &[u8] =
-    include_bytes!("../../../../../tests/conformance/vectors/valid/syn-2tile-inter-128x64-q80.ivf");
-
-const GRID_INTER_FIXTURE: &[u8] =
-    include_bytes!("../../../../../tests/conformance/vectors/valid/syn-grid-inter-128x128-q80.ivf");
-
-const MVORDER_INTER_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-2frame-inter-mvorder-64x64.ivf"
-);
-
-const MULTI_TILE_LR_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/\
-     syn-2frame-lr-switchable-768x256-8bit.ivf"
-);
+fixtures! {
+    TWO_FRAME_INTER_FIXTURE => "syn-2frame-inter-64x64.ivf",
+    SEF_FAMILIES_FIXTURE => "syn-frame-sef-families-64x64.ivf",
+    SINGLE_PICTURE_BRIDGE_FIXTURE => "syn-bridge-single-picture-32x32.ivf",
+    TWO_FRAME_SUBPEL_FIXTURE => "syn-2frame-subpel-inter-64x64.ivf",
+    TWO_FRAME_RESIDUAL_FIXTURE => "syn-2frame-inter-residual-64x64.ivf",
+    TWO_FRAME_Y_DC_DELTA_FIXTURE => "syn-2frame-flatstep-inter-y-dc-delta1-64x64-q80.ivf",
+    TWO_FRAME_MVSTACK_FIXTURE => "syn-2frame-inter-mvstack-64x64.ivf",
+    MULTI_SB_INTER_FIXTURE => "syn-2sb-inter-128x64-q80.ivf",
+    MULTI_TILE_INTER_FIXTURE => "syn-2tile-inter-128x64-q80.ivf",
+    MVORDER_INTER_FIXTURE => "syn-2frame-inter-mvorder-64x64.ivf",
+    MULTI_TILE_LR_FIXTURE => "syn-2frame-lr-switchable-768x256-8bit.ivf",
+    MULTIREF_FIXTURE => "syn-3frame-multiref-64x64.ivf",
+    COMPOUND_AVERAGE_FIXTURE => "syn-3frame-compound-average-64x64.ivf",
+    OPFL_REFINE_ALL_FIXTURE => "syn-8frame-opfl-refine-all-64x64-q120.ivf",
+}
 
 const FLAT_LUMA: u8 = 100;
 const FLAT_CHROMA_U: u8 = 120;
@@ -182,71 +92,105 @@ pub(super) fn decode_fixture(bytes: &[u8]) -> Vec<PipelineDecodedFrame> {
 }
 
 fn decode_fixture_on_threads(bytes: &[u8], threads: usize) -> Vec<PipelineDecodedFrame> {
-    let options = DecodeOptions::default();
-    decode_frames_from_plan_on_threads(bytes, &options, threads).expect("decode")
-}
-
-fn fixture_sequence_and_quantization(bytes: &[u8]) -> (SequenceHeader, QuantizationParams) {
-    let (sequence, key_core) = fixture_sequence_and_key_core(bytes);
-    (
-        sequence,
-        key_core
-            .quantization_params
-            .expect("key core parsed quantization params"),
-    )
+    decode_frames_from_plan_on_threads(bytes, &DecodeOptions::default(), threads).expect("decode")
 }
 
 fn assert_yuv420_8bit_frames(frames: &[PipelineDecodedFrame], width: usize, height: usize) {
-    let visible_size = PlaneSize::new(width, height).expect("valid visible size");
-    for (index, output) in frames.iter().enumerate() {
-        let PipelineDecodedFrame::Eight(frame) = output else {
-            panic!("frame {index} decoded as 10-bit");
+    let visible = PlaneSize::new(width, height).unwrap();
+    for (i, output) in frames.iter().enumerate() {
+        let PipelineDecodedFrame::Eight(f) = output else {
+            panic!("frame {i} is 10-bit")
         };
-        assert_eq!(frame.bit_depth(), BitDepth::Eight, "frame {index}");
-        assert_eq!(frame.pixel_format(), PixelFormat::Yuv420, "frame {index}");
-        assert_eq!(frame.y().visible_size(), visible_size, "frame {index}");
+        assert_eq!(
+            (f.bit_depth(), f.pixel_format(), f.y().visible_size()),
+            (BitDepth::Eight, PixelFormat::Yuv420, visible)
+        );
     }
+}
+
+fn decode_yuv420(
+    bytes: &[u8],
+    count: usize,
+    width: usize,
+    height: usize,
+) -> Vec<PipelineDecodedFrame> {
+    let frames = decode_fixture(bytes);
+    assert_eq!(frames.len(), count);
+    assert_yuv420_8bit_frames(&frames, width, height);
+    frames
 }
 
 pub(super) fn frame_hashes(frames: &[PipelineDecodedFrame]) -> Vec<String> {
     frames
         .iter()
-        .map(|output| {
-            let PipelineDecodedFrame::Eight(frame) = output else {
-                panic!("frame decoded as 10-bit");
-            };
-            crate::test_support::frame_digest(frame)
+        .map(|o| match o {
+            PipelineDecodedFrame::Eight(f) => crate::test_support::frame_digest(f),
+            PipelineDecodedFrame::Ten(_) => panic!("frame decoded as 10-bit"),
         })
         .collect()
 }
 
+fn ten_bit_frame_hashes(frames: &[PipelineDecodedFrame]) -> Vec<String> {
+    frames
+        .iter()
+        .map(|o| match o {
+            PipelineDecodedFrame::Ten(f) => crate::test_support::frame_digest(f),
+            PipelineDecodedFrame::Eight(_) => panic!("frame decoded as 8-bit"),
+        })
+        .collect()
+}
+
+fn assert_8bit_hashes(bytes: &[u8], expected: &[&str]) {
+    assert_eq!(frame_hashes(&decode_fixture(bytes)), expected);
+}
+
+fn assert_multithread_8bit(bytes: &[u8], w: usize, h: usize, expected: &[&str]) {
+    for t in [1usize, 2, 3, 4, 8, 10] {
+        let frames = decode_fixture_on_threads(bytes, t);
+        assert_yuv420_8bit_frames(&frames, w, h);
+        assert_eq!(frame_hashes(&frames), expected);
+    }
+}
+
+fn packed_uv(f: &DecodedFrame<u8>) -> (Vec<u8>, Vec<u8>) {
+    (
+        crate::test_support::packed(f.u().unwrap()),
+        crate::test_support::packed(f.v().unwrap()),
+    )
+}
+
+fn assert_chroma_eq(a: &DecodedFrame<u8>, b: &DecodedFrame<u8>) {
+    assert_eq!(packed_uv(a), packed_uv(b));
+}
+
+fn assert_flat_yuv(frame: &DecodedFrame<u8>, y: u8, u: u8, v: u8) {
+    let (pu, pv) = packed_uv(frame);
+    assert!(frame.y().samples().iter().all(|&s| s == y));
+    assert!(pu.iter().all(|&s| s == u) && pv.iter().all(|&s| s == v));
+}
+
 fn parse_ivf_fixture<'a>(bytes: &'a [u8], name: &str) -> ParsedIvfBitstream<'a> {
     let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(bytes) else {
-        panic!("{name} fixture is IVF");
+        panic!("{name} is IVF")
     };
-    assert!(parsed.error.is_none(), "{name} fixture parse error");
-    assert!(parsed.warnings.is_empty(), "{name} fixture warnings");
+    assert!(parsed.error.is_none() && parsed.warnings.is_empty());
     parsed
 }
 
 fn write_repacked_ivf_header(bytes: &mut Vec<u8>, header: &IvfHeader) {
-    write_ivf_header(bytes, header).expect("write repacked IVF header");
+    write_ivf_header(bytes, header).unwrap();
 }
 
 fn write_repacked_ivf_frame(bytes: &mut Vec<u8>, pts: u64, payload: &[u8]) {
-    write_ivf_frame(bytes, pts, payload).expect("write repacked IVF record");
+    write_ivf_frame(bytes, pts, payload).unwrap();
 }
 
 fn decode_inter_frame_after_quantization_mutation(
     bytes: &[u8],
     mutate: impl FnOnce(&mut QuantizationParams),
 ) -> Result<SharedFrame<u8>> {
-    decode_inter_frame_after_core_mutation(bytes, move |core| {
-        mutate(
-            core.quantization_params
-                .as_mut()
-                .expect("fixture inter core has quantization params"),
-        );
+    decode_inter_frame_after_core_mutation(bytes, move |c| {
+        mutate(c.quantization_params.as_mut().unwrap());
     })
 }
 
@@ -265,72 +209,44 @@ fn parse_inter_fixture<'a>(
     parsed: &'a ParsedIvfBitstream<'a>,
     key_obus: &[splot_core::annexb::ObuEnvelope<'_>],
 ) -> Result<InterFixture<'a>> {
-    let header = parsed.header.expect("fixture carries an IVF header");
-    let [_, sequence_envelope, key_envelope] =
-        crate::pipeline::require_minimal_obu_order(key_obus)?;
-    let sequence = crate::pipeline::parse_sequence(sequence_envelope)?;
-
+    use crate::pipeline as pl;
+    let [_, seq_env, key_env] = pl::require_minimal_obu_order(key_obus)?;
+    let sequence = pl::parse_sequence(seq_env)?;
     let mut candidates = plan.frame_candidates_all();
-    let key_candidate = candidates.next().expect("fixture has a key candidate");
-    let key_frame = crate::pipeline::decode_key_frame(
-        bytes,
-        options,
-        key_candidate,
-        key_envelope,
-        &sequence,
-        crate::pipeline::PipelineFrameRate::from_ivf_header(header),
-        None,
-    )?;
-    let key_core = crate::pipeline::parse_frame_core(key_envelope, &sequence)?;
-    let num_ref_frames = usize::from(
-        sequence
-            .inter
-            .as_ref()
-            .expect("fixture sequence has inter config")
-            .num_ref_frames,
-    );
-    let mut reference = crate::reference::buffer::RuntimeReferenceBuffer::new(num_ref_frames)?;
-    let update = crate::pipeline::frame_ref_update_from_core(
+    let key_cand = candidates.next().unwrap();
+    let rate = pl::PipelineFrameRate::from_ivf_header(parsed.header.unwrap());
+    let key_frame = pl::decode_key_frame(bytes, options, key_cand, key_env, &sequence, rate, None)?;
+    let key_core = pl::parse_frame_core(key_env, &sequence)?;
+    let mut reference = crate::reference::buffer::RuntimeReferenceBuffer::new(usize::from(
+        sequence.inter.as_ref().unwrap().num_ref_frames,
+    ))?;
+    let update = pl::frame_ref_update_from_core(
         &key_core,
-        key_envelope.offset,
-        key_envelope.header.embedded_layer_id,
-        key_envelope.header.temporal_layer_id,
+        key_env.offset,
+        key_env.header.embedded_layer_id,
+        key_env.header.temporal_layer_id,
     )?;
-    reference.update(0, &update, crate::pipeline::is_key_or_switch(&key_core));
-    let frames = vec![Some(key_frame)];
-
-    let inter_candidate = candidates.next().expect("fixture has an inter candidate");
+    reference.update(0, &update, pl::is_key_or_switch(&key_core));
+    let inter_cand = candidates.next().unwrap();
     let inter_frame = parsed
         .frames
         .iter()
-        .find(|frame| {
-            frame
-                .obus
-                .iter()
-                .any(|obu| obu.offset == inter_candidate.offset())
-        })
-        .expect("fixture carries the inter frame record");
-    let position = crate::pipeline::frame_position(&inter_frame.obus, inter_candidate)?;
-    let prefix = crate::pipeline::frame_prefix(&inter_frame.obus, position)?;
-    let inter_envelope = inter_frame.obus[position];
-    let inter_state = reference.state::<u8>(&frames.into())?;
-    let first_picture_in_tu = prefix
+        .find(|f| f.obus.iter().any(|o| o.offset == inter_cand.offset()))
+        .unwrap();
+    let pos = pl::frame_position(&inter_frame.obus, inter_cand)?;
+    let prefix = pl::frame_prefix(&inter_frame.obus, pos)?;
+    let envelope = inter_frame.obus[pos];
+    let state = reference.state::<u8>(&vec![Some(key_frame)].into())?;
+    let first_tu = prefix
         .iter()
-        .any(|obu| obu.header.obu_type == splot_core::types::ObuType::TemporalDelimiter);
-    let core = super::parse_inter_frame_core(
-        inter_envelope,
-        &sequence,
-        &inter_state,
-        first_picture_in_tu,
-        None,
-        None,
-    )?;
+        .any(|o| o.header.obu_type == splot_core::types::ObuType::TemporalDelimiter);
+    let core = super::parse_inter_frame_core(envelope, &sequence, &state, first_tu, None, None)?;
     Ok(InterFixture {
         sequence,
         core,
-        candidate: inter_candidate,
-        envelope: inter_envelope,
-        state: inter_state,
+        candidate: inter_cand,
+        envelope,
+        state,
     })
 }
 
@@ -339,30 +255,23 @@ fn decode_inter_frame_after_core_mutation(
     mutate: impl FnOnce(&mut FrameHeaderCore),
 ) -> Result<SharedFrame<u8>> {
     let options = DecodeOptions::default();
-    let plan = plan_fixture(bytes, &options);
-    let parsed = parse_ivf_fixture(bytes, "inter");
-    let key = parsed.frames.first().expect("fixture carries a key frame");
-    let mut fixture = parse_inter_fixture(bytes, &options, &plan, &parsed, &key.obus)?;
-    mutate(&mut fixture.core);
-    super::validate_inter_frame_core(&fixture.core, &fixture.sequence)?;
-    let mut products = super::FrameProductWriters::fresh().expect("fresh product writers");
+    let (plan, parsed) = (
+        plan_fixture(bytes, &options),
+        parse_ivf_fixture(bytes, "inter"),
+    );
+    let mut fx = parse_inter_fixture(bytes, &options, &plan, &parsed, &parsed.frames[0].obus)?;
+    mutate(&mut fx.core);
+    super::validate_inter_frame_core(&fx.core, &fx.sequence)?;
+    let mut products = super::FrameProductWriters::fresh().unwrap();
     let walk = crate::test_support::with_auto_backend!(backend => {
         crate::pipeline::frame_engine::walk_frame(
-            backend,
-            &mut super::InterDecodeScratch::default(),
-            fixture.candidate,
-            bytes.into(),
-            fixture.envelope,
-            std::sync::Arc::new(fixture.core),
-            &fixture.sequence,
-            &options,
-            &crate::pipeline::frame_engine::FrameSetup::Inter(&fixture.state),
-            BitDepth::Eight,
-            &mut products,
+            backend, &mut super::InterDecodeScratch::default(), fx.candidate, bytes.into(),
+            fx.envelope, std::sync::Arc::new(fx.core), &fx.sequence, &options,
+            &crate::pipeline::frame_engine::FrameSetup::Inter(&fx.state), BitDepth::Eight, &mut products,
         )
     })?;
     let crate::pipeline::frame_engine::finish::WalkStage::Pending(walked) = walk.stage else {
-        panic!("inter fixture unexpectedly completed without its filter phase");
+        panic!("inter fixture completed without filter phase");
     };
     let (slot, writer) = crate::pipeline::inflight::RefFrameSlot::pending(walked.info())?;
     finish_walked_frame(walked, writer)?;
@@ -373,18 +282,19 @@ pub(super) fn parse_inter_core_for_validation(
     bytes: &[u8],
 ) -> Result<(SequenceHeader, FrameHeaderCore, ByteOffset)> {
     let options = DecodeOptions::default();
-    let plan = plan_fixture(bytes, &options);
-    let parsed = parse_ivf_fixture(bytes, "inter");
-    let key = parsed.frames.first().expect("fixture carries a key frame");
-    let fixture = parse_inter_fixture(bytes, &options, &plan, &parsed, &key.obus[..3])?;
-    Ok((fixture.sequence, fixture.core, fixture.envelope.offset))
+    let (plan, parsed) = (
+        plan_fixture(bytes, &options),
+        parse_ivf_fixture(bytes, "inter"),
+    );
+    let fx = parse_inter_fixture(bytes, &options, &plan, &parsed, &parsed.frames[0].obus[..3])?;
+    Ok((fx.sequence, fx.core, fx.envelope.offset))
 }
 
-fn unsupported_reason(error: DecodeError) -> &'static str {
-    match error {
-        DecodeError::UnsupportedFeature { unsupported } => unsupported.reason(),
-        _ => panic!("expected unsupported-feature error"),
-    }
+fn unsupported_reason(error: &DecodeError) -> &'static str {
+    let DecodeError::UnsupportedFeature { unsupported } = error else {
+        panic!("expected unsupported-feature error, got {error}");
+    };
+    unsupported.reason()
 }
 
 fn luma_coeff_block(quant: &[i32], eob: usize, cctx_type: Option<usize>) -> LumaCoeffBlock {
@@ -397,7 +307,7 @@ fn luma_coeff_block(quant: &[i32], eob: usize, cctx_type: Option<usize>) -> Luma
         quant_len: quant.len() as u16,
         zero_tail: 0,
         intra_ist: None,
-        cctx_type: cctx_type.map(|cctx| cctx as u8),
+        cctx_type: cctx_type.map(|c| c as u8),
         plane_tx_type: 0,
         use_tcq: false,
         lossless: false,
@@ -408,60 +318,876 @@ fn all_zero_inter_coeff_block() -> LumaCoeffBlock {
     luma_coeff_block(&[], 0, None)
 }
 
-fn read_rect_samples(
-    workspace: &CurrentFrameWorkspace<u8>,
-    plane: PlaneId,
-    rect: PlaneRect,
-) -> Vec<u8> {
-    let mut samples = Vec::new();
-    for row in workspace.rect_rows(plane, rect).unwrap() {
-        samples.extend_from_slice(row);
+fn read_rect_samples(ws: &CurrentFrameWorkspace<u8>, plane: PlaneId, rect: PlaneRect) -> Vec<u8> {
+    ws.rect_rows(plane, rect)
+        .unwrap()
+        .flat_map(|r| r.iter().copied())
+        .collect()
+}
+
+fn parse_multiref_fixture() -> (IvfHeader, [ParsedIvfFrame<'static>; 3]) {
+    let parsed = parse_ivf_fixture(MULTIREF_FIXTURE, "multiref");
+    (parsed.header.unwrap(), parsed.frames.try_into().unwrap())
+}
+
+fn repack_multiref(mut header: IvfHeader, records: &[(u64, &[u8])]) -> Vec<u8> {
+    header.frame_count = u32::try_from(records.len()).unwrap();
+    let mut bytes = Vec::new();
+    write_repacked_ivf_header(&mut bytes, &header);
+    for &(pts, payload) in records {
+        write_repacked_ivf_frame(&mut bytes, pts, payload);
     }
-    samples
+    bytes
+}
+
+fn obu_end_in_ivf_payload(frame: &ParsedIvfFrame<'_>, obu_index: usize) -> usize {
+    let env = frame.obus[obu_index];
+    usize::try_from(
+        (env.offset.get() + u64::from(env.size))
+            .checked_sub(frame.frame.payload_offset.get())
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn multiref_sequence_obu<'a>(key: &ParsedIvfFrame<'a>) -> &'a [u8] {
+    assert_eq!(key.obus.len(), 3);
+    &key.frame.payload[obu_end_in_ivf_payload(key, 0)..obu_end_in_ivf_payload(key, 1)]
+}
+
+fn assert_multiref_state_obu_rejected(before: bool) {
+    let (header, [key, first, last]) = parse_multiref_fixture();
+    let seq = multiref_sequence_obu(&key);
+    let payload = if before {
+        [seq, first.frame.payload].concat()
+    } else {
+        [first.frame.payload, seq].concat()
+    };
+    let repacked = repack_multiref(
+        header,
+        &[
+            (key.frame.pts, key.frame.payload),
+            (first.frame.pts, &payload),
+            (last.frame.pts, last.frame.payload),
+        ],
+    );
+    let opts = DecodeOptions::default();
+    assert_eq!(plan_fixture(&repacked, &opts).frame_candidate_count(), 3);
+    assert_eq!(
+        unsupported_reason(&decode_frames_from_plan(&repacked, &opts).unwrap_err()),
+        "unexpected_inter_obu_order"
+    );
+}
+
+fn assert_multiref_limit(limits: DecodeLimits, name: DecodeLimitName, actual: u64, max: u64) {
+    let DecodeError::Limit { source } =
+        decode_frames_from_plan(MULTIREF_FIXTURE, &DecodeOptions::new(limits)).unwrap_err()
+    else {
+        panic!("expected limit error");
+    };
+    let check = source.check().unwrap();
+    assert_eq!(
+        (source.name(), check.actual(), check.threshold()),
+        (name, actual, DecodeLimitThreshold::Max(max))
+    );
+}
+
+fn cdf_ref_state(slots: &[(bool, u32, u32)]) -> ReferenceHeaderState {
+    let mut state = ReferenceHeaderState::empty(slots.len());
+    for (i, &(is_inter, base_q, oh)) in slots.iter().enumerate() {
+        let mut facts = RefSlotFacts::minimal(64, 64, oh);
+        facts.base_q_idx = base_q;
+        facts.frame_type = if is_inter {
+            FrameType::Inter
+        } else {
+            FrameType::Key
+        };
+        (state.slots[i], state.counters[i]) = (RefSlotState::Valid(facts), i as u32);
+    }
+    state
 }
 
 #[test]
-fn inter_residual_cctx_pairs_chroma_blocks_and_applies_ddt() {
-    let mut workspace = crate::pipeline::reconstruct::new_general_intra_workspace::<u8>(
+fn two_frame_inter_fixture_decodes_both_frames_bit_exact() {
+    for o in &decode_yuv420(TWO_FRAME_INTER_FIXTURE, 2, 64, 64) {
+        assert_flat_yuv(o.frame(), FLAT_LUMA, FLAT_CHROMA_U, FLAT_CHROMA_V);
+    }
+}
+
+#[test]
+fn inter_frame_is_a_bit_exact_copy_of_the_key_frame() {
+    let frames = decode_fixture(TWO_FRAME_INTER_FIXTURE);
+    assert_eq!(
+        frames[0].frame().y().samples(),
+        frames[1].frame().y().samples()
+    );
+    assert_chroma_eq(frames[0].frame(), frames[1].frame());
+}
+
+#[test]
+fn two_frame_inter_fixture_per_frame_hash_is_stable() {
+    let hashes = frame_hashes(&decode_fixture(TWO_FRAME_INTER_FIXTURE));
+    assert_eq!(hashes[0], hashes[1]);
+}
+
+#[test]
+fn multi_tile_inter_fixture_enforces_tile_count_limit() {
+    let opts = DecodeOptions::new(
+        DecodeLimits::default().with_max_tile_count(DecodeLimitThreshold::Max(1)),
+    );
+    let DecodeError::Limit { source } =
+        decode_frames_from_plan(MULTI_TILE_LR_FIXTURE, &opts).unwrap_err()
+    else {
+        panic!("expected limit error");
+    };
+    assert_eq!(
+        (source.name(), source.actual()),
+        (DecodeLimitName::MaxTileCount, Some(2))
+    );
+}
+
+#[test]
+fn subpel_fixture_decodes_two_frames() {
+    decode_yuv420(TWO_FRAME_SUBPEL_FIXTURE, 2, 64, 64);
+}
+
+#[test]
+fn subpel_inter_frame_differs_from_key_frame() {
+    let frames = decode_fixture(TWO_FRAME_SUBPEL_FIXTURE);
+    assert_ne!(
+        frames[0].frame().y().samples(),
+        frames[1].frame().y().samples()
+    );
+}
+
+#[test]
+fn subpel_fixture_per_frame_hash_is_stable() {
+    assert_8bit_hashes(
+        TWO_FRAME_SUBPEL_FIXTURE,
+        &[
+            "8a6751d4517073bad0bbe71f4b5537df8e8b0bfee85fcd6af1ac2d5878dd59e8",
+            "4c2443d95b38cee9a574ba1166a1fe15d6f2b5d20de070001d31db15a661896e",
+        ],
+    );
+}
+
+#[test]
+fn residual_fixture_decodes_two_frames() {
+    decode_yuv420(TWO_FRAME_RESIDUAL_FIXTURE, 2, 64, 64);
+}
+
+#[test]
+fn residual_reconstruction_uses_nonzero_luma_dc_quantizer_delta() {
+    let base =
+        decode_inter_frame_after_quantization_mutation(TWO_FRAME_RESIDUAL_FIXTURE, |_| {}).unwrap();
+    let nz = decode_inter_frame_after_quantization_mutation(TWO_FRAME_RESIDUAL_FIXTURE, |q| {
+        q.delta_q_y_dc = 1;
+    })
+    .unwrap();
+    assert_ne!(base.y().samples(), nz.y().samples());
+}
+
+#[test]
+fn skip_one_inter_allows_nonzero_effective_quantizer_deltas() {
+    decode_inter_frame_after_quantization_mutation(TWO_FRAME_INTER_FIXTURE, |q| q.delta_q_y_dc = 1)
+        .unwrap();
+}
+
+#[test]
+fn residual_inter_frame_differs_from_key_frame() {
+    let frames = decode_fixture(TWO_FRAME_RESIDUAL_FIXTURE);
+    let (k, i) = (frames[0].frame(), frames[1].frame());
+    assert!(k.y().samples().iter().all(|&s| s == FLAT_LUMA) && k.y().samples() != i.y().samples());
+    assert_chroma_eq(k, i);
+    let (iu, iv) = packed_uv(i);
+    assert!(iu.iter().all(|&s| s == FLAT_CHROMA_U) && iv.iter().all(|&s| s == FLAT_CHROMA_V));
+}
+
+#[test]
+fn residual_fixture_per_frame_hash_is_stable() {
+    assert_8bit_hashes(
+        TWO_FRAME_RESIDUAL_FIXTURE,
+        &[
+            "ce9c46b1078b9dd593254837ead7dcd6cee8b3ec6cc3c7d34f54fb08df703979",
+            "6bc96c12710ebe225b994c8e70e253e7159cd3fe49da61de5ad2558c207e26d8",
+        ],
+    );
+}
+
+#[test]
+fn nonzero_y_dc_quantizer_delta_fixture_is_bit_exact() {
+    let q = parse_inter_core_for_validation(TWO_FRAME_Y_DC_DELTA_FIXTURE)
+        .unwrap()
+        .1
+        .quantization_params
+        .unwrap();
+    assert_eq!(
+        (
+            q.delta_q_y_dc,
+            q.delta_q_u_dc,
+            q.delta_q_u_ac,
+            q.delta_q_v_dc,
+            q.delta_q_v_ac
+        ),
+        (1, 0, 0, 0, 0)
+    );
+    let frames = decode_fixture(TWO_FRAME_Y_DC_DELTA_FIXTURE);
+    assert_eq!(
+        frame_hashes(&frames),
+        [
+            "ebf2ba02fa61281e66533bc142260d49971a96101442d7df7d099b1d2be3bad5",
+            "e73a3b0168597953992650452b153d6d316f649254b2493864fb6d320a3d8f53",
+        ]
+    );
+    assert_ne!(
+        frames[0].frame().y().samples(),
+        frames[1].frame().y().samples()
+    );
+    assert_chroma_eq(frames[0].frame(), frames[1].frame());
+}
+
+#[test]
+fn mvstack_fixture_decodes_two_frames() {
+    decode_yuv420(TWO_FRAME_MVSTACK_FIXTURE, 2, 64, 64);
+}
+
+#[test]
+fn mvstack_fixture_per_frame_hash_is_stable() {
+    assert_8bit_hashes(
+        TWO_FRAME_MVSTACK_FIXTURE,
+        &[
+            "37d5a851609575dcceec47aa4b53043fa04f36cb483c40925913b8adfd91504f",
+            "b39afe593c1046b080efea9c8bf76242dba2a4965a556d7ed31bcf0fca444fc1",
+        ],
+    );
+}
+
+#[test]
+fn multi_sb_fixture_decodes_two_frames() {
+    decode_yuv420(MULTI_SB_INTER_FIXTURE, 2, 128, 64);
+}
+
+#[test]
+fn multi_sb_fixture_per_frame_hash_is_stable() {
+    assert_8bit_hashes(
+        MULTI_SB_INTER_FIXTURE,
+        &[
+            "2dc3b82d7f75dd5f400474fbf370a9acc2e631f65e2cc1263d0ec0684b14da15",
+            "dc9b4c4aef4e6dc1afa43ed16a93c17dd2fab9c1e61b5ab97dbae863d62a7ebd",
+        ],
+    );
+}
+
+#[test]
+fn multi_tile_inter_fixture_decodes_bit_exact() {
+    assert_multithread_8bit(
+        MULTI_TILE_INTER_FIXTURE,
+        128,
+        64,
+        &[
+            "2dc3b82d7f75dd5f400474fbf370a9acc2e631f65e2cc1263d0ec0684b14da15",
+            "dc9b4c4aef4e6dc1afa43ed16a93c17dd2fab9c1e61b5ab97dbae863d62a7ebd",
+        ],
+    );
+}
+
+#[test]
+fn multi_tile_lr_fixture_decodes_bit_exact() {
+    assert_multithread_8bit(
+        MULTI_TILE_LR_FIXTURE,
+        768,
+        256,
+        &[
+            "40567c0d82f8c0c50e4ce59fd4630ec6dd1049e4405321992e7c40f9047630b2",
+            "5bdc64e0d79ebbfea730882ad0c6f678307c764d91e20fa1902fb8cc8738bffe",
+        ],
+    );
+}
+
+#[test]
+fn mvorder_fixture_decodes_two_frames() {
+    decode_yuv420(MVORDER_INTER_FIXTURE, 2, 64, 64);
+}
+
+#[test]
+fn mvorder_fixture_per_frame_hash_is_stable() {
+    assert_8bit_hashes(
+        MVORDER_INTER_FIXTURE,
+        &[
+            "3ddad4a90c482c106f9389ef55bc87beeaf772f4bec2041da4555bbd8deb6142",
+            "3c2a8c85c4ba4be4fa82aecbefe92baa1567f2a9c45ea88f8275c21414480ad9",
+        ],
+    );
+}
+
+#[test]
+fn multiref_fixture_decodes_three_frames_bit_exact() {
+    for (o, (y, u, v)) in decode_yuv420(MULTIREF_FIXTURE, 3, 64, 64).iter().zip([
+        (100, 120, 130),
+        (160, 90, 70),
+        (160, 90, 70),
+    ]) {
+        assert_flat_yuv(o.frame(), y, u, v);
+    }
+}
+
+#[test]
+fn multiref_fixture_decodes_repacked_frame_units() {
+    let original = decode_fixture(MULTIREF_FIXTURE);
+    let (header, [key, first, last]) = parse_multiref_fixture();
+    assert_eq!(first.obus.len(), 2);
+    let tile = &first.frame.payload[obu_end_in_ivf_payload(&first, 0)..];
+    let (grouped_inter, grouped_key) = (
+        [first.frame.payload, last.frame.payload].concat(),
+        [key.frame.payload, tile].concat(),
+    );
+    for repacked in [
+        repack_multiref(
+            header,
+            &[
+                (key.frame.pts, key.frame.payload),
+                (first.frame.pts, &grouped_inter),
+            ],
+        ),
+        repack_multiref(
+            header,
+            &[
+                (key.frame.pts, &grouped_key),
+                (last.frame.pts, last.frame.payload),
+            ],
+        ),
+    ] {
+        let grouped = decode_fixture(&repacked);
+        assert_eq!(grouped.len(), original.len());
+        for (a, e) in grouped.iter().zip(&original) {
+            assert_eq!(a.frame().y().samples(), e.frame().y().samples());
+            assert_eq!(
+                a.frame().u().unwrap().samples(),
+                e.frame().u().unwrap().samples()
+            );
+            assert_eq!(
+                a.frame().v().unwrap().samples(),
+                e.frame().v().unwrap().samples()
+            );
+        }
+    }
+}
+
+#[test]
+fn multiref_fixture_rejects_when_inter_tile_group_starts_ivf_record() {
+    let (header, [key, first, last]) = parse_multiref_fixture();
+    let (delim, tile) = first
+        .frame
+        .payload
+        .split_at(obu_end_in_ivf_payload(&first, 0));
+    let tail = [tile, last.frame.payload].concat();
+    let repacked = repack_multiref(
+        header,
+        &[
+            (key.frame.pts, key.frame.payload),
+            (first.frame.pts, delim),
+            (last.frame.pts, &tail),
+        ],
+    );
+    assert_eq!(
+        unsupported_reason(
+            &decode_frames_from_plan(&repacked, &DecodeOptions::default()).unwrap_err()
+        ),
+        "unexpected_inter_obu_order"
+    );
+}
+
+#[test]
+fn multiref_runtime_rejects_state_obu_before_following_inter_candidate() {
+    assert_multiref_state_obu_rejected(true);
+}
+
+#[test]
+fn multiref_runtime_rejects_state_obu_after_inter_candidate_before_next_frame() {
+    assert_multiref_state_obu_rejected(false);
+}
+
+#[test]
+fn multiref_runtime_enforces_cumulative_output_frame_limit() {
+    assert_multiref_limit(
+        DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::Max(2)),
+        DecodeLimitName::MaxOutputFrames,
+        3,
+        2,
+    );
+}
+
+#[test]
+fn multiref_runtime_enforces_cumulative_reference_store_byte_limit() {
+    assert_multiref_limit(
+        DecodeLimits::default().with_max_reference_store_bytes(DecodeLimitThreshold::Max(12_288)),
+        DecodeLimitName::MaxReferenceStoreBytes,
+        18_432,
+        12_288,
+    );
+}
+
+#[test]
+fn multiref_frame2_reads_retained_inter_frame_not_key() {
+    let frames = decode_fixture(MULTIREF_FIXTURE);
+    let (k, i1, i2) = (frames[0].frame(), frames[1].frame(), frames[2].frame());
+    assert_eq!(i2.y().samples(), i1.y().samples());
+    assert_chroma_eq(i2, i1);
+    assert_ne!(i2.y().samples(), k.y().samples());
+}
+
+#[test]
+fn multiref_fixture_per_frame_hash_is_stable() {
+    assert_8bit_hashes(
+        MULTIREF_FIXTURE,
+        &[
+            "ce9c46b1078b9dd593254837ead7dcd6cee8b3ec6cc3c7d34f54fb08df703979",
+            "7dad863f3e72b5785012a4e0497e9eb0eab98281bec147f7fb81240aa5116e1b",
+            "7dad863f3e72b5785012a4e0497e9eb0eab98281bec147f7fb81240aa5116e1b",
+        ],
+    );
+}
+
+#[test]
+fn compound_average_fixture_decodes_three_frames_bit_exact() {
+    let frames = decode_yuv420(COMPOUND_AVERAGE_FIXTURE, 3, 64, 64);
+    let (f0, f1, f2) = (frames[0].frame(), frames[1].frame(), frames[2].frame());
+    let assert_avg = |a: &[u8], b: &[u8], c: &[u8]| {
+        assert_eq!((a.len(), b.len()), (c.len(), c.len()));
+        for ((&x, &y), &z) in a.iter().zip(b).zip(c) {
+            assert_eq!(z, ((u16::from(x) + u16::from(y) + 1) >> 1) as u8);
+        }
+    };
+    let ((u0, v0), (u1, v1), (u2, v2)) = (packed_uv(f0), packed_uv(f1), packed_uv(f2));
+    assert_avg(f0.y().samples(), f1.y().samples(), f2.y().samples());
+    assert_avg(&u0, &u1, &u2);
+    assert_avg(&v0, &v1, &v2);
+    assert!(f2.y().samples() != f0.y().samples() && f2.y().samples() != f1.y().samples());
+}
+
+#[test]
+fn compound_average_fixture_per_frame_hash_is_stable() {
+    assert_8bit_hashes(
+        COMPOUND_AVERAGE_FIXTURE,
+        &[
+            "1a1ba40dd0e16691bef8752aa946e3a56a6c76730e08d9a662cd8844da5855d1",
+            "0024c5dc9c6fdd85a3f231bc64f6d6668231dc963fb00d16e841a7f525d0b0d2",
+            "c00f8963a73155a6c970e8a025332b0865a728c2b5915ab1ad75051f47a35d9e",
+        ],
+    );
+}
+
+#[test]
+fn opfl_refine_all_fixture_decodes_eight_frames_bit_exact() {
+    let frames = decode_yuv420(OPFL_REFINE_ALL_FIXTURE, 8, 64, 64);
+    assert_eq!(
+        frame_hashes(&frames),
+        [
+            "ac6643e7adeb891d3474a24e94643a757f142e4f0a22e30b3c8d6a9d22b9fa1e",
+            "c0331ed45cab6459a7cf12b8031782313bc00a23258fcbe56ff4f9b6a30345ea",
+            "1ed7b6b97aa3432ad7c0c7038690d2ca3afad49d1f608a28c588039fb396ea68",
+            "d04c1bb49fa6eeca21ec80ee80ecc35c21d7bccef31424c570411ad62ed58c5b",
+            "ab4dd3757f74f9a9334ecaa80ce6767cee6511b802b10501b18852c4ff5e1bc9",
+            "84552d55e0a7556120e4822fcb25e3fa0f10daa384c37749466bbd4716417381",
+            "6b08ad26c8a8109a0ed5883aaef81c1a1e09922130c4cb775725322500d8661c",
+            "eda392e6f6eff8edb7d11bc629463ef5e44bcfa52d3f6a825fd9c7133857aebc",
+        ]
+    );
+}
+
+#[test]
+fn opfl_refine_all_fixture_rejects_truncated_payload() {
+    let truncated = &OPFL_REFINE_ALL_FIXTURE[..OPFL_REFINE_ALL_FIXTURE.len() - 1];
+    assert!(matches!(
+        DecodeContext::plan_bytes(truncated, DecodeOptions::default()),
+        Err(DecodeError::MalformedSource { .. })
+    ));
+}
+
+#[test]
+fn choose_primary_ref_frame_skips_non_inter_slots() {
+    for (is_inter, expected) in [(false, 7), (true, 0)] {
+        let state = cdf_ref_state(&[(is_inter, 70, 0), (false, 0, 0)]);
+        assert_eq!(
+            choose_primary(Some(false), Some(8), &[0u32], &state, 70, 1).0,
+            expected
+        );
+    }
+}
+
+#[test]
+fn choose_primary_ref_frame_ranks_two_inter_slots_by_qp_diff() {
+    let state = cdf_ref_state(&[(true, 70, 1), (true, 109, 2)]);
+    assert_eq!(
+        choose_primary(Some(false), Some(8), &[0u32, 1], &state, 100, 3),
+        (1, 0)
+    );
+}
+
+#[test]
+fn resolve_cdf_load_models_choose_resolution_and_load_decision() {
+    use ResolvedCdfLoad as R;
+    let (r2, r1): (&[u32], &[u32]) = (&[0, 1], &[0]);
+    let state = cdf_ref_state(&[(false, 70, 0), (true, 109, 1)]);
+    let key_only = cdf_ref_state(&[(false, 70, 0), (false, 109, 1)]);
+    let k1 = cdf_ref_state(&[(false, 70, 0)]);
+    let two_i = cdf_ref_state(&[(true, 70, 0), (true, 109, 1)]);
+    let s1 = cdf_ref_state(&[(true, 70, 0)]);
+    for (sig, pri, dis, refs, st, qp, avg, avg_ty, exp) in [
+        (
+            false,
+            8,
+            false,
+            r2,
+            &state,
+            130,
+            false,
+            1,
+            R::LoadSlot {
+                primary: 1,
+                blend: None,
+            },
+        ),
+        (false, 8, false, r1, &key_only, 130, false, 1, R::Default),
+        (false, 8, true, r2, &state, 130, false, 1, R::Default),
+        (
+            true,
+            1,
+            false,
+            r2,
+            &state,
+            130,
+            false,
+            1,
+            R::LoadSlot {
+                primary: 1,
+                blend: None,
+            },
+        ),
+        (true, 7, false, r2, &state, 130, false, 1, R::Default),
+        (
+            true,
+            0,
+            false,
+            r1,
+            &k1,
+            130,
+            false,
+            1,
+            R::LoadSlot {
+                primary: 0,
+                blend: None,
+            },
+        ),
+        (
+            false,
+            8,
+            false,
+            r2,
+            &two_i,
+            70,
+            true,
+            0,
+            R::LoadSlot {
+                primary: 0,
+                blend: Some(1),
+            },
+        ),
+        (
+            false,
+            8,
+            false,
+            r2,
+            &state,
+            70,
+            true,
+            0,
+            R::LoadSlot {
+                primary: 1,
+                blend: None,
+            },
+        ),
+        (
+            true,
+            0,
+            false,
+            r1,
+            &s1,
+            70,
+            true,
+            0,
+            R::LoadSlot {
+                primary: 0,
+                blend: None,
+            },
+        ),
+    ] {
+        assert_eq!(
+            resolve_cdf_load(
+                Some(sig),
+                Some(pri),
+                Some(dis),
+                refs,
+                st,
+                qp,
+                2,
+                avg,
+                avg_ty
+            ),
+            exp
+        );
+    }
+    for (dis, is_i) in [(false, true), (true, true), (false, false)] {
+        let st = cdf_ref_state(&[(is_i, 70, 0)]);
+        assert_eq!(
+            resolve_cdf_load(Some(true), Some(6), Some(dis), r1, &st, 70, 2, false, 1),
+            R::OutOfRangePrimary {
+                index: 6,
+                reference_count: 1
+            }
+        );
+    }
+}
+
+#[test]
+fn effective_quantizer_deltas_include_frame_and_sequence_offsets() {
+    let (mut seq, key_core) = fixture_sequence_and_key_core(TWO_FRAME_RESIDUAL_FIXTURE);
+    let mut q = key_core.quantization_params.unwrap();
+    let deltas = |s: &SequenceHeader, q: &QuantizationParams| {
+        let d = super::effective_quantizer_deltas(s, q).unwrap();
+        (d.y_dc, d.u_dc, d.v_dc, d.u_ac, d.v_ac)
+    };
+    let tq = seq.transform_quant_entropy.as_mut().unwrap();
+    (
+        tq.equal_ac_dc_q,
+        tq.base_y_dc_delta_q,
+        tq.base_uv_dc_delta_q,
+        tq.base_uv_ac_delta_q,
+    ) = (false, 23, 23, 23);
+    (
+        q.delta_q_y_dc,
+        q.delta_q_u_dc,
+        q.delta_q_u_ac,
+        q.delta_q_v_dc,
+        q.delta_q_v_ac,
+    ) = (0, 0, 0, 0, 0);
+    assert_eq!(deltas(&seq, &q), (0, 0, 0, 0, 0));
+    q.delta_q_y_dc = 1;
+    assert_eq!(deltas(&seq, &q).0, 1);
+    q.delta_q_y_dc = 0;
+    seq.transform_quant_entropy
+        .as_mut()
+        .unwrap()
+        .base_uv_ac_delta_q = 24;
+    let d1 = deltas(&seq, &q);
+    assert_eq!((d1.3, d1.4), (1, 1));
+    (q.delta_q_u_ac, q.delta_q_v_ac) = (-1, -1);
+    assert_eq!(deltas(&seq, &q), (0, 0, 0, 0, 0));
+    seq.general.chroma_format_idc = ChromaFormatIdc::Monochrome;
+    (
+        q.delta_q_u_dc,
+        q.delta_q_v_dc,
+        q.delta_q_u_ac,
+        q.delta_q_v_ac,
+    ) = (5, -7, 11, -13);
+    assert_eq!(deltas(&seq, &q), (0, 0, 0, 0, 0));
+    seq.transform_quant_entropy = None;
+    assert!(matches!(
+        super::frame_walk::required_inter_quantizer_deltas(&seq, &q),
+        Err(DecodeError::HeaderState {
+            source: DecodeHeaderStateError::MissingSequenceTransformQuantEntropy
+        })
+    ));
+}
+
+#[test]
+fn ten_bit_and_avm_bit_exact_inter_fixtures() {
+    for (fixture, hashes) in [
+        (
+            vec_bytes!("syn-2frame-inter-64x64-10bit.ivf"),
+            &[
+                "973eb3fc4b112c865f939dc1339824ca0b2a1522ca2b5ec70311afb459436e2d",
+                "071c44ed4bf3bce19d530834f741bc852b9eff5163c1f3012ea94ad1f5a890c5",
+            ][..],
+        ),
+        (
+            vec_bytes!("syn-2frame-deblock-inter-32x32-10bit-q100.ivf"),
+            &[
+                "9978e070c5ec6d67a4338ce86cfac42b4a5e833f9502a91da6bd3f3c3220239c",
+                "6232ef9d0a3a82875a7d48341029b3cbc0ba03fe452f758851203bd00004208b",
+            ],
+        ),
+        (
+            vec_bytes!("syn-2frame-cdef-inter-64x32-10bit-q120.ivf"),
+            &[
+                "a3b6f98ab490ab31d2febd7d238d543ff3826f2ff6ef53c167d17bfb66bfb254",
+                "55f282e51d2df475fa845926b4328dbf0061e811ec283417be375a6d43860ec3",
+            ],
+        ),
+        (
+            vec_bytes!("syn-2frame-ccso-inter-32x32-10bit-q100.ivf"),
+            &[
+                "95399be9043a0fd3fb501d4708303825d82c189ba5e0b8eed4f41f3f005b3137",
+                "0ffefc28c772da1b372dafdeff9bce414449a20f36e170ec24fffbefd5780cd3",
+            ],
+        ),
+        (
+            vec_bytes!("syn-3frame-simple-interintra-64x32-10bit.ivf"),
+            &[
+                "73df53de5404c338dd1318408350d0975316c28927bcdf7036d5efd442eb2d51",
+                "2981a14f81c61f8cca02eceefd096fba83c406b5196224007cf8681620d9bab3",
+                "8f0c833c194e738ab2b07654bc75fb38189bfc4b1e13e90ff6d266fcaf45e110",
+            ],
+        ),
+        (
+            vec_bytes!("syn-2frame-sameref-compound-64x32-10bit-q150.ivf"),
+            &[
+                "0f86a97c44d252fe35ffff48a3604ab7a8fb6af6de9b53309b917c1192b39311",
+                "9aed01f7117b8ca011ee4a3a5bd128c8ba23c00a575a344fd53cb6d324093b42",
+            ],
+        ),
+        (
+            vec_bytes!("syn-2frame-ccso-reuse-inter-64x64-10bit.ivf"),
+            &[
+                "835ba046166243042ec013a41600f81468511237a3122a0bddaa9536f9b697da",
+                "092e512e99679ab8238e4aad63635146d339bc63c9a59a17a26b2afb924a6dfc",
+            ],
+        ),
+        (
+            vec_bytes!("syn-2frame-txsplit-intra-inter-64x64-10bit-q100.ivf"),
+            &[
+                "49dcc6ac122a807aa0412154b398485b5afb8b745af91871a69c66378700fae5",
+                "708439b34b7954f9196fe7d26f87770d29492f49797ed65ffcb74bf937911856",
+            ],
+        ),
+    ] {
+        assert_eq!(ten_bit_frame_hashes(&decode_fixture(fixture)), hashes);
+    }
+
+    assert_8bit_hashes(
+        vec_bytes!("syn-grid-inter-128x128-q80.ivf"),
+        &[
+            "5619e639914803867ca0bdeb12bff97e808788607f992c661a7bcfc0bea4911a",
+            "f23ded7e9197d7c9b0a2fdc5cdc649c079cd1fb8a1c79e913b72fb74f0c502db",
+        ],
+    );
+
+    let intrabc = vec_bytes!("syn-mono-intrabc-morph-128x128-q100.ivf");
+    assert_eq!(
+        fixture_sequence_and_key_core(intrabc)
+            .1
+            .intrabc
+            .unwrap()
+            .allow_global_intrabc,
+        Some(true)
+    );
+    for t in [1, 2, 3, 4, 8, 10] {
+        assert_eq!(
+            frame_hashes(&decode_fixture_on_threads(intrabc, t)),
+            ["5e6a9eac61011e29f965e53a7fb8f2e8278bae53c1370772ea96344cf8e56dea"]
+        );
+    }
+
+    let (header, [key, first, last]) = parse_multiref_fixture();
+    let opts = DecodeOptions::default();
+    let base = [
+        (key.frame.pts, key.frame.payload),
+        (first.frame.pts, first.frame.payload),
+        (last.frame.pts, last.frame.payload),
+        (3, last.frame.payload),
+    ];
+    let with_tail = [
+        base[0],
+        base[1],
+        base[2],
+        base[3],
+        (4, multiref_sequence_obu(&key)),
+    ];
+    for records in [base.as_slice(), with_tail.as_slice()] {
+        let repacked = repack_multiref(header, records);
+        assert_eq!(plan_fixture(&repacked, &opts).frame_candidate_count(), 4);
+        decode_frames_from_plan(&repacked, &opts).unwrap();
+    }
+}
+
+#[test]
+fn inter_helpers_residuals_tools_tip_and_contexts() {
+    assert!(matches!(
+        inter_allocation!("test inter allocation"),
+        DecodeError::Reconstruction {
+            source: ReconError::WorkspaceAllocationFailed {
+                plane: PlaneId::Y,
+                context: "test inter allocation"
+            }
+        }
+    ));
+
+    let handle = || MotionFieldHandle::settled(TemporalMotionField::new(2, 2).unwrap());
+    let (zero, last) = (handle(), handle());
+    let mut reference = super::InterReferenceState::<u8>::empty().unwrap();
+    reference.ref_motion_fields =
+        RefSlots::from_iter_checked(core::iter::repeat_n(None, ReferenceSlot::MAX_SLOTS)).unwrap();
+    (
+        reference.ref_motion_fields[0],
+        reference.ref_motion_fields[15],
+    ) = (Some(zero.clone()), Some(last.clone()));
+    let ptr = |item: &MotionFieldHandle| std::sync::Arc::as_ptr(item.field().unwrap());
+    assert!(
+        reference
+            .motion_dependencies(&[15, 15, 0, 15])
+            .iter()
+            .flatten()
+            .map(ptr)
+            .eq([ptr(&last), ptr(&zero)])
+    );
+    assert!(
+        reference.motion_dependencies(&[1]).is_empty()
+            && reference.motion_dependencies(&[16, u32::MAX]).is_empty()
+    );
+    for f in &mut reference.ref_motion_fields {
+        *f = Some(handle());
+    }
+    let all = reference.motion_dependencies(&(0..16).chain(0..16).collect::<Vec<_>>());
+    assert_eq!(all.len(), ReferenceSlot::MAX_SLOTS);
+    assert!(
+        all.iter()
+            .flatten()
+            .map(ptr)
+            .eq(reference.ref_motion_fields.iter().flatten().map(ptr))
+    );
+    reference.ref_motion_fields.truncate(8);
+    assert!(reference.motion_dependencies(&[15]).is_empty());
+
+    let rblk = |plane, tx_size, cctx_pair_delta, coeffs| super::InterResidualBlock {
+        plane,
+        x: 0,
+        y: 0,
+        tx_size,
+        cctx_pair_delta,
+        coeffs,
+    };
+    let mut ws = crate::pipeline::reconstruct::new_general_intra_workspace::<u8>(
         16,
         16,
         BitDepth::Eight,
         PixelFormat::Yuv420,
     )
     .unwrap();
-    let rect = PlaneRect::new(0, 0, 8, 4).unwrap();
-    let u_prediction = vec![128; 32];
-    let v_prediction = vec![128; 32];
-    workspace
-        .write_rect_with(
-            crate::test_support::test_backend(),
-            PlaneId::U,
-            rect,
-            &u_prediction,
-            8,
-        )
-        .unwrap();
-    workspace
-        .write_rect_with(
-            crate::test_support::test_backend(),
-            PlaneId::V,
-            rect,
-            &v_prediction,
-            8,
-        )
-        .unwrap();
-
+    let (rect, pred) = (PlaneRect::new(0, 0, 8, 4).unwrap(), vec![128; 32]);
+    for p in [PlaneId::U, PlaneId::V] {
+        ws.write_rect_with(crate::test_support::test_backend(), p, rect, &pred, 8)
+            .unwrap();
+    }
     let mut u_quant = vec![0; 32];
-    u_quant[0] = -1;
-    u_quant[1] = 1;
-    let mut u_coeffs = luma_coeff_block(&u_quant, 3, Some(5));
-    u_coeffs.plane_tx_type = 6;
-    let v_coeffs = all_zero_inter_coeff_block();
-    let (want_u, want_v) = reconstruct_general_intra_chroma_cctx_pair_with_predictions(
-        u_coeffs.view(&u_quant),
-        &u_prediction,
-        v_coeffs.view(&[]),
-        &v_prediction,
+    (u_quant[0], u_quant[1]) = (-1, 1);
+    let mut u_c = luma_coeff_block(&u_quant, 3, Some(5));
+    u_c.plane_tx_type = 6;
+    let v_c = all_zero_inter_coeff_block();
+    let want = reconstruct_general_intra_chroma_cctx_pair_with_predictions(
+        u_c.view(&u_quant),
+        &pred,
+        v_c.view(&[]),
+        &pred,
         101,
         3,
         2,
@@ -470,75 +1196,44 @@ fn inter_residual_cctx_pairs_chroma_blocks_and_applies_ddt() {
         BitDepth::Eight,
     )
     .unwrap();
-
-    let residual_blocks = vec![
-        super::InterResidualBlock {
-            plane: PlaneId::U,
-            x: 0,
-            y: 0,
-            tx_size: 6,
-            cctx_pair_delta: 2,
-            coeffs: u_coeffs,
-        },
-        super::InterResidualBlock {
-            plane: PlaneId::Y,
-            x: 0,
-            y: 0,
-            tx_size: 0,
-            cctx_pair_delta: 0,
-            coeffs: all_zero_inter_coeff_block(),
-        },
-        super::InterResidualBlock {
-            plane: PlaneId::V,
-            x: 0,
-            y: 0,
-            tx_size: 6,
-            cctx_pair_delta: -2,
-            coeffs: v_coeffs,
-        },
+    let rblks = [
+        rblk(PlaneId::U, 6, 2, u_c),
+        rblk(PlaneId::Y, 0, 0, all_zero_inter_coeff_block()),
+        rblk(PlaneId::V, 6, -2, v_c),
     ];
-    let residual = super::InterResidual { block_range: 0..3 };
     crate::test_support::with_auto_backend!(backend => {
         super::add_inter_residual_to_workspace(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            &residual,
-            &residual_blocks,
-            &u_quant,
-            101,
-            false,
-            true,
-            BitDepth::Eight,
+            backend, &mut CurrentFrameSurface::Frame(&mut ws), &super::InterResidual { block_range: 0..3 },
+            &rblks, &u_quant, 101, false, true, BitDepth::Eight,
         )
     })
     .unwrap();
+    assert_eq!(
+        (
+            read_rect_samples(&ws, PlaneId::U, rect),
+            read_rect_samples(&ws, PlaneId::V, rect)
+        ),
+        want
+    );
 
-    assert_eq!(read_rect_samples(&workspace, PlaneId::U, rect), want_u);
-    assert_eq!(read_rect_samples(&workspace, PlaneId::V, rect), want_v);
-}
-
-#[test]
-fn intrabc_residual_keeps_adst_when_inter_ddt_is_enabled() {
-    let mut workspace = crate::pipeline::reconstruct::new_general_intra_workspace::<u16>(
+    let mut ws10 = crate::pipeline::reconstruct::new_general_intra_workspace::<u16>(
         16,
         16,
         BitDepth::Ten,
         PixelFormat::Yuv420,
     )
     .unwrap();
-    let rect = PlaneRect::new(0, 0, 16, 16).unwrap();
-    workspace
-        .write_rect_with(
-            crate::test_support::test_backend(),
-            PlaneId::Y,
-            rect,
-            &[84; 256],
-            16,
-        )
-        .unwrap();
-
-    let mut quant = vec![0; 256];
-    for (index, value) in [
+    let rect16 = PlaneRect::new(0, 0, 16, 16).unwrap();
+    ws10.write_rect_with(
+        crate::test_support::test_backend(),
+        PlaneId::Y,
+        rect16,
+        &[84; 256],
+        16,
+    )
+    .unwrap();
+    let mut q10 = vec![0; 256];
+    for (i, v) in [
         (0, 63),
         (1, -2),
         (2, -16),
@@ -557,247 +1252,59 @@ fn intrabc_residual_keeps_adst_when_inter_ddt_is_enabled() {
         (80, 1),
         (96, 1),
     ] {
-        quant[index] = value;
+        q10[i] = v;
     }
-    let mut coeffs = luma_coeff_block(&quant, 22, None);
-    coeffs.plane_tx_type = 1;
-    let residual_blocks = vec![super::InterResidualBlock {
-        plane: PlaneId::Y,
-        x: 0,
-        y: 0,
-        tx_size: 2,
-        cctx_pair_delta: 0,
-        coeffs,
-    }];
-    let residual = super::InterResidual { block_range: 0..1 };
+    let mut c10 = luma_coeff_block(&q10, 22, None);
+    c10.plane_tx_type = 1;
+    let b10 = [rblk(PlaneId::Y, 2, 0, c10)];
     crate::test_support::with_auto_backend!(backend => {
         super::add_inter_residual_to_workspace(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            &residual,
-            &residual_blocks,
-            &quant,
-            150,
-            false,
-            false,
-            BitDepth::Ten,
+            backend, &mut CurrentFrameSurface::Frame(&mut ws10), &super::InterResidual { block_range: 0..1 },
+            &b10, &q10, 150, false, false, BitDepth::Ten,
         )
     })
     .unwrap();
-
-    let first_row = workspace
-        .rect_rows(PlaneId::Y, rect)
-        .unwrap()
-        .next()
-        .unwrap();
     assert_eq!(
-        first_row,
+        ws10.rect_rows(PlaneId::Y, rect16).unwrap().next().unwrap(),
         [
             81, 80, 78, 77, 75, 75, 75, 76, 78, 80, 81, 81, 79, 76, 74, 72
         ]
     );
-}
 
-#[test]
-fn inter_frame_validation_admits_lossless_header_tools() {
-    let (mut sequence, mut core, _) =
-        parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).expect("inter core");
-    sequence
-        .inter
-        .as_mut()
-        .expect("fixture sequence has inter config")
-        .enable_tip = true;
-    core.inter
-        .as_mut()
-        .expect("fixture inter core has control region")
-        .tip_frame_mode = Some(TipFrameMode::AsRef);
-
-    let quant = core
-        .quantization_params
-        .as_mut()
-        .expect("fixture inter core has quantization params");
-    quant.base_q_idx = 0;
-    let lossless = core
-        .lossless_info
-        .as_mut()
-        .expect("fixture inter core has lossless facts");
-    lossless.lossless_array.fill(true);
-    lossless.coded_lossless = true;
-    lossless.has_lossless_segment = true;
-    lossless.allow_tcq = false;
-    lossless.allow_parity_hiding = false;
-
-    super::validate_inter_frame_core(&core, &sequence)
-        .expect("lossless inter headers should reach block-specific gates");
-}
-
-#[test]
-fn inter_frame_validation_admits_active_gdf_header_tool() {
-    let (sequence, mut core, _) =
-        parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).expect("inter core");
-    let gdf = core
-        .gdf_params
-        .as_mut()
-        .expect("fixture inter core has GDF params");
-    gdf.gdf_frame_enable = true;
-    gdf.gdf_per_block = Some(false);
-    gdf.gdf_pic_qc_idx = Some(0);
-    gdf.gdf_pic_scale_idx = Some(0);
-
-    super::validate_inter_frame_core(&core, &sequence)
-        .expect("active inter GDF headers should reach block-specific gates");
-}
-
-#[test]
-fn inter_frame_validation_admits_delta_q_and_rejects_missing_params() {
-    let (sequence, mut core, _) =
-        parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).expect("inter core");
-    let delta_q = core
-        .delta_q_params
-        .as_mut()
-        .expect("fixture inter core has delta-Q params");
-    delta_q.delta_q_present = true;
-    delta_q.delta_q_res = 2;
-
-    super::validate_inter_frame_core(&core, &sequence)
-        .expect("active delta-Q is handled by the inter block walk");
-
+    let (mut seq, mut core, off) =
+        parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).unwrap();
+    seq.inter.as_mut().unwrap().enable_tip = true;
+    core.inter.as_mut().unwrap().tip_frame_mode = Some(TipFrameMode::AsRef);
+    core.quantization_params.as_mut().unwrap().base_q_idx = 0;
+    let ll = core.lossless_info.as_mut().unwrap();
+    ll.lossless_array.fill(true);
+    (
+        ll.coded_lossless,
+        ll.has_lossless_segment,
+        ll.allow_tcq,
+        ll.allow_parity_hiding,
+    ) = (true, true, false, false);
+    super::validate_inter_frame_core(&core, &seq).unwrap();
+    let gdf = core.gdf_params.as_mut().unwrap();
+    (
+        gdf.gdf_frame_enable,
+        gdf.gdf_per_block,
+        gdf.gdf_pic_qc_idx,
+        gdf.gdf_pic_scale_idx,
+    ) = (true, Some(false), Some(0), Some(0));
+    super::validate_inter_frame_core(&core, &seq).unwrap();
+    let dq = core.delta_q_params.as_mut().unwrap();
+    (dq.delta_q_present, dq.delta_q_res) = (true, 2);
+    super::validate_inter_frame_core(&core, &seq).unwrap();
     core.delta_q_params = None;
-    let error = super::validate_inter_frame_core(&core, &sequence)
-        .expect_err("missing delta-Q params must stay fail-closed");
     assert!(matches!(
-        error,
-        DecodeError::HeaderState {
+        super::validate_inter_frame_core(&core, &seq),
+        Err(DecodeError::HeaderState {
             source: DecodeHeaderStateError::IncompleteInterFrameTools
-        }
-    ));
-}
-
-#[test]
-fn two_frame_inter_fixture_decodes_both_frames_bit_exact() {
-    let frames = decode_fixture(TWO_FRAME_INTER_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        2,
-        "the stream decodes a key frame + one inter frame"
-    );
-    assert_yuv420_8bit_frames(&frames, 64, 64);
-
-    for (index, output) in frames.iter().enumerate() {
-        let frame = output.frame();
-        assert!(
-            frame.y().samples().iter().all(|&s| s == FLAT_LUMA),
-            "frame {index} luma must be flat {FLAT_LUMA}"
-        );
-        assert!(
-            crate::test_support::packed(frame.u().unwrap())
-                .iter()
-                .all(|&s| s == FLAT_CHROMA_U),
-            "frame {index} U must be flat {FLAT_CHROMA_U}"
-        );
-        assert!(
-            crate::test_support::packed(frame.v().unwrap())
-                .iter()
-                .all(|&s| s == FLAT_CHROMA_V),
-            "frame {index} V must be flat {FLAT_CHROMA_V}"
-        );
-    }
-}
-
-#[test]
-fn multi_tile_inter_fixture_enforces_tile_count_limit() {
-    let options = DecodeOptions::new(
-        DecodeLimits::default().with_max_tile_count(DecodeLimitThreshold::Max(1)),
-    );
-    let Err(error) = decode_frames_from_plan(MULTI_TILE_LR_FIXTURE, &options) else {
-        panic!("two tile columns must exceed a one-tile resource limit");
-    };
-    let DecodeError::Limit { source } = error else {
-        panic!("expected tile-count limit error");
-    };
-    assert_eq!(source.name(), DecodeLimitName::MaxTileCount);
-    assert_eq!(source.actual(), Some(2));
-}
-
-#[test]
-fn ten_bit_flex_mvres_inter_fixture_decodes_avm_bit_exact() {
-    let frames = decode_fixture(TWO_FRAME_INTER_10BIT_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        2,
-        "the 10-bit flex-mvres stream decodes a key frame + one inter frame"
-    );
-    assert_eq!(
-        ten_bit_frame_hashes(&frames),
-        [
-            "973eb3fc4b112c865f939dc1339824ca0b2a1522ca2b5ec70311afb459436e2d",
-            "071c44ed4bf3bce19d530834f741bc852b9eff5163c1f3012ea94ad1f5a890c5"
-        ],
-        "frame hashes pinned from the avmdec --i420 --rawvideo byte-identical output"
-    );
-}
-
-fn ten_bit_frame_hashes(frames: &[PipelineDecodedFrame]) -> Vec<String> {
-    frames
-        .iter()
-        .map(|output| {
-            let PipelineDecodedFrame::Ten(frame) = output else {
-                panic!("frame decoded as 8-bit");
-            };
-            crate::test_support::frame_digest(frame)
         })
-        .collect()
-}
+    ));
 
-#[test]
-fn deblock_active_inter_fixture_decodes_avm_bit_exact() {
-    let frames = decode_fixture(DEBLOCK_INTER_10BIT_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        2,
-        "key frame + one deblock-active inter frame"
-    );
-    assert_eq!(
-        ten_bit_frame_hashes(&frames),
-        [
-            "9978e070c5ec6d67a4338ce86cfac42b4a5e833f9502a91da6bd3f3c3220239c",
-            "6232ef9d0a3a82875a7d48341029b3cbc0ba03fe452f758851203bd00004208b"
-        ],
-        "frame hashes pinned from the avmdec --i420 --rawvideo byte-identical output"
-    );
-}
-
-#[test]
-fn cdef_active_inter_fixture_decodes_avm_bit_exact() {
-    let frames = decode_fixture(CDEF_INTER_10BIT_FIXTURE);
-    assert_eq!(frames.len(), 2, "key frame + one CDEF-active inter frame");
-    assert_eq!(
-        ten_bit_frame_hashes(&frames),
-        [
-            "a3b6f98ab490ab31d2febd7d238d543ff3826f2ff6ef53c167d17bfb66bfb254",
-            "55f282e51d2df475fa845926b4328dbf0061e811ec283417be375a6d43860ec3"
-        ],
-        "frame hashes pinned from the avmdec --i420 --rawvideo byte-identical output"
-    );
-}
-
-#[test]
-fn ccso_active_inter_fixture_decodes_avm_bit_exact() {
-    let frames = decode_fixture(CCSO_INTER_10BIT_FIXTURE);
-    assert_eq!(frames.len(), 2, "key frame + one CCSO-active inter frame");
-    assert_eq!(
-        ten_bit_frame_hashes(&frames),
-        [
-            "95399be9043a0fd3fb501d4708303825d82c189ba5e0b8eed4f41f3f005b3137",
-            "0ffefc28c772da1b372dafdeff9bce414449a20f36e170ec24fffbefd5780cd3"
-        ],
-        "frame hashes pinned from the avmdec --i420 --rawvideo byte-identical output"
-    );
-}
-
-#[test]
-fn comp_ref_allowed_follows_the_spec_block_size_arms() {
-    for (n4w, n4h, allowed) in [
+    for (w, h, ok) in [
         (1, 1, false),
         (1, 2, false),
         (2, 1, false),
@@ -806,1382 +1313,96 @@ fn comp_ref_allowed_follows_the_spec_block_size_arms() {
         (2, 2, true),
         (16, 16, true),
     ] {
-        assert_eq!(
-            super::block::is_comp_ref_allowed(n4w, n4h),
-            allowed,
-            "is_comp_ref_allowed({n4w}, {n4h})"
-        );
+        assert_eq!(super::block::is_comp_ref_allowed(w, h), ok);
     }
-}
-
-#[test]
-fn simple_path_interintra_fixture_decodes_avm_bit_exact() {
-    let frames = decode_fixture(SIMPLE_INTERINTRA_10BIT_FIXTURE);
-    assert_eq!(frames.len(), 3, "key frame + two inter frames");
-    assert_eq!(
-        ten_bit_frame_hashes(&frames),
-        [
-            "73df53de5404c338dd1318408350d0975316c28927bcdf7036d5efd442eb2d51",
-            "2981a14f81c61f8cca02eceefd096fba83c406b5196224007cf8681620d9bab3",
-            "8f0c833c194e738ab2b07654bc75fb38189bfc4b1e13e90ff6d266fcaf45e110"
-        ],
-        "frame hashes pinned from the avmdec --i420 --rawvideo byte-identical output"
-    );
-}
-
-#[test]
-fn fractional_quarter_pel_intrabc_fixture_decodes_avm_bit_exact() {
-    let (_, key_core) = fixture_sequence_and_key_core(FRACTIONAL_INTRABC_FIXTURE);
-    let intrabc = key_core.intrabc.expect("fixture parses IntrABC parameters");
-    assert_eq!(intrabc.allow_global_intrabc, Some(true));
-
-    for threads in [1, 2, 3, 4, 8, 10] {
-        let frames = decode_fixture_on_threads(FRACTIONAL_INTRABC_FIXTURE, threads);
-        assert_eq!(frames.len(), 1, "one closed-loop key frame");
-        assert_eq!(
-            frame_hashes(&frames),
-            ["5e6a9eac61011e29f965e53a7fb8f2e8278bae53c1370772ea96344cf8e56dea"],
-            "AVM-pinned output mismatch at {threads} threads"
-        );
-    }
-}
-
-#[test]
-fn same_ref_compound_fixture_decodes_avm_bit_exact() {
-    let frames = decode_fixture(SAMEREF_COMPOUND_10BIT_FIXTURE);
-    assert_eq!(frames.len(), 2, "key frame + one same-ref compound frame");
-    assert_eq!(
-        ten_bit_frame_hashes(&frames),
-        [
-            "0f86a97c44d252fe35ffff48a3604ab7a8fb6af6de9b53309b917c1192b39311",
-            "9aed01f7117b8ca011ee4a3a5bd128c8ba23c00a575a344fd53cb6d324093b42"
-        ],
-        "frame hashes pinned from the avmdec --i420 --rawvideo byte-identical output"
-    );
-}
-
-#[test]
-fn ccso_reference_reuse_inter_fixture_decodes_avm_bit_exact() {
-    let frames = decode_fixture(CCSO_REUSE_INTER_10BIT_FIXTURE);
-    assert_eq!(frames.len(), 2, "key frame + one CCSO reuse inter frame");
-    assert_eq!(
-        ten_bit_frame_hashes(&frames),
-        [
-            "835ba046166243042ec013a41600f81468511237a3122a0bddaa9536f9b697da",
-            "092e512e99679ab8238e4aad63635146d339bc63c9a59a17a26b2afb924a6dfc"
-        ],
-        "frame hashes pinned from the avmdec --i420 --rawvideo byte-identical output"
-    );
-}
-
-#[test]
-fn partitioned_intra_prediction_inter_fixture_decodes_avm_bit_exact() {
-    let frames = decode_fixture(TXSPLIT_INTRA_INTER_10BIT_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        2,
-        "key frame + one inter frame with a perpendicular multi-unit intra split"
-    );
-    assert_eq!(
-        ten_bit_frame_hashes(&frames),
-        [
-            "49dcc6ac122a807aa0412154b398485b5afb8b745af91871a69c66378700fae5",
-            "708439b34b7954f9196fe7d26f87770d29492f49797ed65ffcb74bf937911856"
-        ],
-        "frame hashes pinned from the avmdec --i420 --rawvideo byte-identical output"
-    );
-}
-
-#[test]
-fn inter_frame_is_a_bit_exact_copy_of_the_key_frame() {
-    let frames = decode_fixture(TWO_FRAME_INTER_FIXTURE);
-    let key = frames[0].frame();
-    let inter = frames[1].frame();
-    assert_eq!(key.y().samples(), inter.y().samples(), "luma copy");
-    assert_eq!(
-        &crate::test_support::packed(key.u().unwrap()),
-        &crate::test_support::packed(inter.u().unwrap()),
-        "U copy"
-    );
-    assert_eq!(
-        &crate::test_support::packed(key.v().unwrap()),
-        &crate::test_support::packed(inter.v().unwrap()),
-        "V copy"
-    );
-}
-
-#[test]
-fn subpel_fixture_decodes_two_frames() {
-    let frames = decode_fixture(TWO_FRAME_SUBPEL_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        2,
-        "the sub-pel stream decodes a key frame + one inter frame"
-    );
-    assert_yuv420_8bit_frames(&frames, 64, 64);
-}
-
-#[test]
-fn subpel_inter_frame_differs_from_key_frame() {
-    let frames = decode_fixture(TWO_FRAME_SUBPEL_FIXTURE);
-    let key = frames[0].frame();
-    let inter = frames[1].frame();
-    assert_ne!(
-        key.y().samples(),
-        inter.y().samples(),
-        "the sub-pel inter luma must differ from the key luma (real fractional MC)"
-    );
-}
-
-#[test]
-fn subpel_fixture_per_frame_hash_is_stable() {
-    let frames = decode_fixture(TWO_FRAME_SUBPEL_FIXTURE);
-    let hashes = frame_hashes(&frames);
-    assert_eq!(
-        hashes[0], "8a6751d4517073bad0bbe71f4b5537df8e8b0bfee85fcd6af1ac2d5878dd59e8",
-        "sub-pel key-frame hash"
-    );
-    assert_eq!(
-        hashes[1], "4c2443d95b38cee9a574ba1166a1fe15d6f2b5d20de070001d31db15a661896e",
-        "sub-pel inter-frame hash"
-    );
-    assert_ne!(hashes[0], hashes[1], "the sub-pel frames must differ");
-}
-
-#[test]
-fn two_frame_inter_fixture_per_frame_hash_is_stable() {
-    let frames = decode_fixture(TWO_FRAME_INTER_FIXTURE);
-    let hashes = frame_hashes(&frames);
-    assert_eq!(hashes[0], hashes[1], "inter frame hash == key frame hash");
-}
-
-#[test]
-fn residual_fixture_decodes_two_frames() {
-    let frames = decode_fixture(TWO_FRAME_RESIDUAL_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        2,
-        "the residual stream decodes a key frame + one inter frame"
-    );
-    assert_yuv420_8bit_frames(&frames, 64, 64);
-}
-
-#[test]
-fn residual_reconstruction_uses_nonzero_luma_dc_quantizer_delta() {
-    let baseline =
-        decode_inter_frame_after_quantization_mutation(TWO_FRAME_RESIDUAL_FIXTURE, |_| {})
-            .expect("baseline residual frame decodes");
-    let nonzero =
-        decode_inter_frame_after_quantization_mutation(TWO_FRAME_RESIDUAL_FIXTURE, |quant| {
-            quant.delta_q_y_dc = 1;
-        })
-        .expect("non-zero DeltaQYDc residual frame decodes");
-    assert_ne!(
-        baseline.y().samples(),
-        nonzero.y().samples(),
-        "DeltaQYDc must change reconstructed luma residuals"
-    );
-}
-
-#[test]
-fn skip_one_inter_allows_nonzero_effective_quantizer_deltas() {
-    decode_inter_frame_after_quantization_mutation(TWO_FRAME_INTER_FIXTURE, |quant| {
-        quant.delta_q_y_dc = 1;
-    })
-    .expect("skip == 1 reads no residual and accepts the frame quantizer state");
-}
-
-#[test]
-fn residual_inter_frame_differs_from_key_frame() {
-    let frames = decode_fixture(TWO_FRAME_RESIDUAL_FIXTURE);
-    let key = frames[0].frame();
-    let inter = frames[1].frame();
-    assert!(
-        key.y().samples().iter().all(|&s| s == FLAT_LUMA),
-        "key luma must be flat {FLAT_LUMA}"
-    );
-    assert_ne!(
-        key.y().samples(),
-        inter.y().samples(),
-        "the residual inter luma must differ from the flat key luma (real residual)"
-    );
-    assert_eq!(
-        &crate::test_support::packed(key.u().unwrap()),
-        &crate::test_support::packed(inter.u().unwrap()),
-        "U: no chroma residual"
-    );
-    assert_eq!(
-        &crate::test_support::packed(key.v().unwrap()),
-        &crate::test_support::packed(inter.v().unwrap()),
-        "V: no chroma residual"
-    );
-    assert!(
-        crate::test_support::packed(inter.u().unwrap())
-            .iter()
-            .all(|&s| s == FLAT_CHROMA_U),
-        "inter U flat {FLAT_CHROMA_U}"
-    );
-    assert!(
-        crate::test_support::packed(inter.v().unwrap())
-            .iter()
-            .all(|&s| s == FLAT_CHROMA_V),
-        "inter V flat {FLAT_CHROMA_V}"
-    );
-}
-
-#[test]
-fn residual_fixture_per_frame_hash_is_stable() {
-    let frames = decode_fixture(TWO_FRAME_RESIDUAL_FIXTURE);
-    let hashes = frame_hashes(&frames);
-    assert_eq!(
-        hashes[0], "ce9c46b1078b9dd593254837ead7dcd6cee8b3ec6cc3c7d34f54fb08df703979",
-        "residual key-frame hash"
-    );
-    assert_eq!(
-        hashes[1], "6bc96c12710ebe225b994c8e70e253e7159cd3fe49da61de5ad2558c207e26d8",
-        "residual inter-frame hash"
-    );
-    assert_ne!(
-        hashes[0], hashes[1],
-        "the residual inter frame must differ from the key frame"
-    );
-}
-
-#[test]
-fn nonzero_y_dc_quantizer_delta_fixture_is_bit_exact() {
-    let (_, core, _) = parse_inter_core_for_validation(TWO_FRAME_Y_DC_DELTA_FIXTURE)
-        .expect("quantizer-delta fixture inter header parses");
-    let quantization = core
-        .quantization_params
-        .expect("quantizer-delta fixture has frame quantization params");
-    assert_eq!(
-        (
-            quantization.delta_q_y_dc,
-            quantization.delta_q_u_dc,
-            quantization.delta_q_u_ac,
-            quantization.delta_q_v_dc,
-            quantization.delta_q_v_ac,
-        ),
-        (1, 0, 0, 0, 0)
-    );
-
-    let frames = decode_fixture(TWO_FRAME_Y_DC_DELTA_FIXTURE);
-    assert_eq!(
-        frame_hashes(&frames),
-        [
-            "ebf2ba02fa61281e66533bc142260d49971a96101442d7df7d099b1d2be3bad5",
-            "e73a3b0168597953992650452b153d6d316f649254b2493864fb6d320a3d8f53",
-        ]
-    );
-    let key = frames[0].frame();
-    let inter = frames[1].frame();
-    assert_ne!(key.y().samples(), inter.y().samples());
-    assert_eq!(
-        crate::test_support::packed(key.u().unwrap()),
-        crate::test_support::packed(inter.u().unwrap())
-    );
-    assert_eq!(
-        crate::test_support::packed(key.v().unwrap()),
-        crate::test_support::packed(inter.v().unwrap())
-    );
-}
-
-#[test]
-fn mvstack_fixture_decodes_two_frames() {
-    let frames = decode_fixture(TWO_FRAME_MVSTACK_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        2,
-        "the multi-block stream decodes a key frame + one inter frame"
-    );
-    assert_yuv420_8bit_frames(&frames, 64, 64);
-}
-
-#[test]
-fn mvstack_fixture_per_frame_hash_is_stable() {
-    let frames = decode_fixture(TWO_FRAME_MVSTACK_FIXTURE);
-    let hashes = frame_hashes(&frames);
-    assert_eq!(
-        hashes[0], "37d5a851609575dcceec47aa4b53043fa04f36cb483c40925913b8adfd91504f",
-        "multi-block key-frame hash"
-    );
-    assert_eq!(
-        hashes[1], "b39afe593c1046b080efea9c8bf76242dba2a4965a556d7ed31bcf0fca444fc1",
-        "multi-block inter-frame hash"
-    );
-    assert_ne!(
-        hashes[0], hashes[1],
-        "the multi-block inter frame must differ from the key frame"
-    );
-}
-
-#[test]
-fn multi_sb_fixture_decodes_two_frames() {
-    let frames = decode_fixture(MULTI_SB_INTER_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        2,
-        "the multi-superblock stream decodes a key frame + one inter frame"
-    );
-    assert_yuv420_8bit_frames(&frames, 128, 64);
-}
-
-#[test]
-fn multi_sb_fixture_per_frame_hash_is_stable() {
-    let frames = decode_fixture(MULTI_SB_INTER_FIXTURE);
-    let hashes = frame_hashes(&frames);
-    assert_eq!(
-        hashes[0], "2dc3b82d7f75dd5f400474fbf370a9acc2e631f65e2cc1263d0ec0684b14da15",
-        "multi-superblock key-frame hash"
-    );
-    assert_eq!(
-        hashes[1], "dc9b4c4aef4e6dc1afa43ed16a93c17dd2fab9c1e61b5ab97dbae863d62a7ebd",
-        "multi-superblock inter-frame hash"
-    );
-    assert_ne!(
-        hashes[0], hashes[1],
-        "the multi-superblock inter frame must differ from the key frame (real cross-SB MV shift)"
-    );
-}
-
-#[test]
-fn multi_tile_inter_fixture_decodes_bit_exact() {
-    let expected = [
-        "2dc3b82d7f75dd5f400474fbf370a9acc2e631f65e2cc1263d0ec0684b14da15",
-        "dc9b4c4aef4e6dc1afa43ed16a93c17dd2fab9c1e61b5ab97dbae863d62a7ebd",
-    ];
-    for threads in [1usize, 2, 3, 4, 8, 10] {
-        let frames = decode_fixture_on_threads(MULTI_TILE_INTER_FIXTURE, threads);
-        assert_yuv420_8bit_frames(&frames, 128, 64);
-        assert_eq!(frame_hashes(&frames), expected);
-    }
-}
-
-#[test]
-fn multi_tile_lr_fixture_decodes_bit_exact() {
-    let expected = [
-        "40567c0d82f8c0c50e4ce59fd4630ec6dd1049e4405321992e7c40f9047630b2",
-        "5bdc64e0d79ebbfea730882ad0c6f678307c764d91e20fa1902fb8cc8738bffe",
-    ];
-    for threads in [1usize, 2, 3, 4, 8, 10] {
-        let frames = decode_fixture_on_threads(MULTI_TILE_LR_FIXTURE, threads);
-        assert_yuv420_8bit_frames(&frames, 768, 256);
-        assert_eq!(frame_hashes(&frames), expected);
-    }
-}
-
-#[test]
-fn grid_fixture_decodes_avm_bit_exact() {
-    let frames = decode_fixture(GRID_INTER_FIXTURE);
-    assert_eq!(frames.len(), 2, "key frame + one 2-D-grid inter frame");
-    let hashes = frame_hashes(&frames);
-    assert_eq!(
-        hashes,
-        [
-            "5619e639914803867ca0bdeb12bff97e808788607f992c661a7bcfc0bea4911a",
-            "f23ded7e9197d7c9b0a2fdc5cdc649c079cd1fb8a1c79e913b72fb74f0c502db"
-        ],
-        "frame hashes pinned from the avmdec --i420 --rawvideo byte-identical output"
-    );
-}
-
-#[test]
-fn mvorder_fixture_decodes_two_frames() {
-    let frames = decode_fixture(MVORDER_INTER_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        2,
-        "the distinct-MV stream decodes a key frame + one inter frame"
-    );
-    assert_yuv420_8bit_frames(&frames, 64, 64);
-}
-
-#[test]
-fn mvorder_fixture_per_frame_hash_is_stable() {
-    let frames = decode_fixture(MVORDER_INTER_FIXTURE);
-    let hashes = frame_hashes(&frames);
-    assert_eq!(
-        hashes[0], "3ddad4a90c482c106f9389ef55bc87beeaf772f4bec2041da4555bbd8deb6142",
-        "distinct-MV key-frame hash"
-    );
-    assert_eq!(
-        hashes[1], "3c2a8c85c4ba4be4fa82aecbefe92baa1567f2a9c45ea88f8275c21414480ad9",
-        "distinct-MV inter-frame hash"
-    );
-    assert_ne!(
-        hashes[0], hashes[1],
-        "the distinct-MV inter frame must differ from the key frame"
-    );
-}
-
-const MULTIREF_FIXTURE: &[u8] =
-    include_bytes!("../../../../../tests/conformance/vectors/valid/syn-3frame-multiref-64x64.ivf");
-
-fn parse_multiref_fixture() -> (IvfHeader, [ParsedIvfFrame<'static>; 3]) {
-    let parsed = parse_ivf_fixture(MULTIREF_FIXTURE, "multiref");
-    let header = parsed.header.expect("multiref fixture has an IVF header");
-    let frames = parsed
-        .frames
-        .try_into()
-        .expect("expected three IVF records");
-    (header, frames)
-}
-
-fn repack_multiref(mut header: IvfHeader, records: &[(u64, &[u8])]) -> Vec<u8> {
-    header.frame_count = u32::try_from(records.len()).unwrap();
-    let mut bytes = Vec::new();
-    write_repacked_ivf_header(&mut bytes, &header);
-    for &(pts, payload) in records {
-        write_repacked_ivf_frame(&mut bytes, pts, payload);
-    }
-    bytes
-}
-
-fn obu_end_in_ivf_payload(frame: &ParsedIvfFrame<'_>, obu_index: usize) -> usize {
-    let envelope = frame.obus[obu_index];
-    let frame_start = frame.frame.payload_offset.get();
-    let end = envelope.offset.get() + u64::from(envelope.size);
-    usize::try_from(
-        end.checked_sub(frame_start)
-            .expect("OBU belongs to frame payload"),
-    )
-    .expect("OBU payload-relative end fits usize")
-}
-
-fn multiref_sequence_obu<'a>(key: &ParsedIvfFrame<'a>) -> &'a [u8] {
-    assert_eq!(key.obus.len(), 3);
-    let start = obu_end_in_ivf_payload(key, 0);
-    let end = obu_end_in_ivf_payload(key, 1);
-    &key.frame.payload[start..end]
-}
-
-const COMPOUND_AVERAGE_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-3frame-compound-average-64x64.ivf"
-);
-
-const OPFL_REFINE_ALL_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../tests/conformance/vectors/valid/syn-8frame-opfl-refine-all-64x64-q120.ivf"
-);
-
-#[test]
-fn multiref_fixture_decodes_three_frames_bit_exact() {
-    let frames = decode_fixture(MULTIREF_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        3,
-        "the stream decodes a key frame + two inter frames"
-    );
-    assert_yuv420_8bit_frames(&frames, 64, 64);
-
-    let expected: [(u8, u8, u8); 3] = [(100, 120, 130), (160, 90, 70), (160, 90, 70)];
-    for (index, output) in frames.iter().enumerate() {
-        let frame = output.frame();
-        let (y, u, v) = expected[index];
-        assert!(
-            frame.y().samples().iter().all(|&s| s == y),
-            "frame {index} luma must be flat {y}"
-        );
-        assert!(
-            crate::test_support::packed(frame.u().unwrap())
-                .iter()
-                .all(|&s| s == u),
-            "frame {index} U must be flat {u}"
-        );
-        assert!(
-            crate::test_support::packed(frame.v().unwrap())
-                .iter()
-                .all(|&s| s == v),
-            "frame {index} V must be flat {v}"
-        );
-    }
-}
-
-#[test]
-fn multiref_fixture_decodes_repacked_frame_units() {
-    let original = decode_fixture(MULTIREF_FIXTURE);
-    let (header, [key, first, last]) = parse_multiref_fixture();
-    assert_eq!(first.obus.len(), 2);
-    let tile = &first.frame.payload[obu_end_in_ivf_payload(&first, 0)..];
-    let grouped_inter = [first.frame.payload, last.frame.payload].concat();
-    let grouped_key = [key.frame.payload, tile].concat();
-    for repacked in [
-        repack_multiref(
-            header,
-            &[
-                (key.frame.pts, key.frame.payload),
-                (first.frame.pts, &grouped_inter),
-            ],
-        ),
-        repack_multiref(
-            header,
-            &[
-                (key.frame.pts, &grouped_key),
-                (last.frame.pts, last.frame.payload),
-            ],
-        ),
+    for (mode, dis, exp) in [
+        (None, false, true),
+        (Some(TipFrameMode::AsRef), false, true),
+        (Some(TipFrameMode::AsOutput), false, false),
+        (None, true, false),
+        (Some(TipFrameMode::AsRef), true, false),
     ] {
-        let grouped = decode_fixture(&repacked);
-
-        assert_eq!(grouped.len(), original.len());
-        for (index, (actual, expected)) in grouped.iter().zip(original.iter()).enumerate() {
-            assert_eq!(
-                actual.frame().y().samples(),
-                expected.frame().y().samples(),
-                "repacked frame {index} luma"
-            );
-            assert_eq!(
-                actual.frame().u().unwrap().samples(),
-                expected.frame().u().unwrap().samples(),
-                "repacked frame {index} U"
-            );
-            assert_eq!(
-                actual.frame().v().unwrap().samples(),
-                expected.frame().v().unwrap().samples(),
-                "repacked frame {index} V"
-            );
-        }
+        assert_eq!(super::cdf_blending_enabled(true, mode, dis), exp);
     }
-}
 
-#[test]
-fn multiref_fixture_rejects_when_inter_tile_group_starts_ivf_record() {
-    let (header, [key, first, last]) = parse_multiref_fixture();
-    assert_eq!(first.obus.len(), 2);
-    let (delimiter, tile) = first
-        .frame
-        .payload
-        .split_at(obu_end_in_ivf_payload(&first, 0));
-    let repacked = repack_multiref(
-        header,
-        &[
-            (key.frame.pts, key.frame.payload),
-            (first.frame.pts, delimiter),
-            (last.frame.pts, &[tile, last.frame.payload].concat()),
-        ],
-    );
-    let options = DecodeOptions::default();
-    let Err(error) = decode_frames_from_plan(&repacked, &options) else {
-        panic!("record-leading tile group must fail closed");
-    };
-    assert_eq!(unsupported_reason(error), "unexpected_inter_obu_order");
-}
-
-#[test]
-fn multiref_runtime_rejects_state_obu_before_following_inter_candidate() {
-    let (header, [key, first, last]) = parse_multiref_fixture();
-    let payload = [multiref_sequence_obu(&key), first.frame.payload].concat();
-    let repacked = repack_multiref(
-        header,
-        &[
-            (key.frame.pts, key.frame.payload),
-            (first.frame.pts, &payload),
-            (last.frame.pts, last.frame.payload),
-        ],
-    );
-    let options = DecodeOptions::default();
-    let plan = plan_fixture(&repacked, &options);
-    assert_eq!(
-        plan.frame_candidate_count(),
-        3,
-        "test fixture must retain the key plus two inter frame candidates"
-    );
-    let Err(error) = decode_frames_from_plan(&repacked, &options) else {
-        panic!("extra state before a following inter candidate must fail closed");
-    };
-    assert_eq!(unsupported_reason(error), "unexpected_inter_obu_order");
-}
-
-#[test]
-fn multiref_runtime_rejects_state_obu_after_inter_candidate_before_next_frame() {
-    let (header, [key, first, last]) = parse_multiref_fixture();
-    let payload = [first.frame.payload, multiref_sequence_obu(&key)].concat();
-    let repacked = repack_multiref(
-        header,
-        &[
-            (key.frame.pts, key.frame.payload),
-            (first.frame.pts, &payload),
-            (last.frame.pts, last.frame.payload),
-        ],
-    );
-    let options = DecodeOptions::default();
-    let plan = plan_fixture(&repacked, &options);
-    assert_eq!(
-        plan.frame_candidate_count(),
-        3,
-        "test fixture must retain the key plus two inter frame candidates"
-    );
-    let Err(error) = decode_frames_from_plan(&repacked, &options) else {
-        panic!("state after one inter candidate and before the next must fail closed");
-    };
-    assert_eq!(unsupported_reason(error), "unexpected_inter_obu_order");
-}
-
-#[test]
-fn four_frame_multiref_decodes_without_total_refs_gate() {
-    let (header, [key, first, last]) = parse_multiref_fixture();
-    let four_frame = repack_multiref(
-        header,
-        &[
-            (key.frame.pts, key.frame.payload),
-            (first.frame.pts, first.frame.payload),
-            (last.frame.pts, last.frame.payload),
-            (3, last.frame.payload),
-        ],
-    );
-    let options = DecodeOptions::default();
-    let plan = plan_fixture(&four_frame, &options);
-    assert_eq!(
-        plan.frame_candidate_count(),
-        4,
-        "test fixture must exercise the former total frame-count gate"
-    );
-    decode_frames_from_plan(&four_frame, &options)
-        .expect("fourth multiref frame should decode after widening NumTotalRefs support");
-}
-
-#[test]
-fn multiref_runtime_does_not_preflight_future_ivf_records_after_decodable_fourth_frame() {
-    let (header, [key, first, last]) = parse_multiref_fixture();
-    let future_state = repack_multiref(
-        header,
-        &[
-            (key.frame.pts, key.frame.payload),
-            (first.frame.pts, first.frame.payload),
-            (last.frame.pts, last.frame.payload),
-            (3, last.frame.payload),
-            (4, multiref_sequence_obu(&key)),
-        ],
-    );
-    let options = DecodeOptions::default();
-    let plan = plan_fixture(&future_state, &options);
-    assert_eq!(
-        plan.frame_candidate_count(),
-        4,
-        "test fixture keeps the malformed state-only IVF record after the fourth candidate"
-    );
-    decode_frames_from_plan(&future_state, &options).expect(
-        "malformed state-only IVF record after the fourth candidate should not be preflighted",
-    );
-}
-
-#[test]
-fn multiref_runtime_enforces_cumulative_output_frame_limit() {
-    let options = DecodeOptions::new(
-        DecodeOptions::default()
-            .limits()
-            .with_max_output_frames(DecodeLimitThreshold::Max(2)),
-    );
-    let Err(error) = decode_frames_from_plan(MULTIREF_FIXTURE, &options) else {
-        panic!("three-frame multiref fixture must exceed max_output_frames=2");
-    };
-    let DecodeError::Limit { source } = error else {
-        panic!("expected max_output_frames resource-limit error");
-    };
-    assert_eq!(source.name(), DecodeLimitName::MaxOutputFrames);
-    let check = source.check().expect("limit failure carries check");
-    assert_eq!(check.actual(), 3);
-    assert_eq!(check.threshold(), DecodeLimitThreshold::Max(2));
-}
-
-#[test]
-fn multiref_runtime_enforces_cumulative_reference_store_byte_limit() {
-    let options = DecodeOptions::new(
-        DecodeOptions::default()
-            .limits()
-            .with_max_reference_store_bytes(DecodeLimitThreshold::Max(12_288)),
-    );
-    let Err(error) = decode_frames_from_plan(MULTIREF_FIXTURE, &options) else {
-        panic!("three-frame multiref fixture must exceed two retained frame byte budget");
-    };
-    let DecodeError::Limit { source } = error else {
-        panic!("expected max_reference_store_bytes resource-limit error");
-    };
-    assert_eq!(source.name(), DecodeLimitName::MaxReferenceStoreBytes);
-    let check = source.check().expect("limit failure carries check");
-    assert_eq!(check.actual(), 18_432);
-    assert_eq!(check.threshold(), DecodeLimitThreshold::Max(12_288));
-}
-
-#[test]
-fn multiref_frame2_reads_retained_inter_frame_not_key() {
-    let frames = decode_fixture(MULTIREF_FIXTURE);
-    let key = frames[0].frame();
-    let inter1 = frames[1].frame();
-    let inter2 = frames[2].frame();
-    assert_eq!(
-        inter2.y().samples(),
-        inter1.y().samples(),
-        "frame 2 luma must equal the retained frame 1 (slot 1)"
-    );
-    assert_eq!(
-        &crate::test_support::packed(inter2.u().unwrap()),
-        &crate::test_support::packed(inter1.u().unwrap()),
-        "frame 2 U must equal the retained frame 1 (slot 1)"
-    );
-    assert_eq!(
-        &crate::test_support::packed(inter2.v().unwrap()),
-        &crate::test_support::packed(inter1.v().unwrap()),
-        "frame 2 V must equal the retained frame 1 (slot 1)"
-    );
-    assert_ne!(
-        inter2.y().samples(),
-        key.y().samples(),
-        "frame 2 luma must DIFFER from the key (slot 0) — proving it read slot 1, not slot 0"
-    );
-}
-
-#[test]
-fn multiref_fixture_per_frame_hash_is_stable() {
-    let frames = decode_fixture(MULTIREF_FIXTURE);
-    let hashes = frame_hashes(&frames);
-    assert_eq!(
-        hashes[0], "ce9c46b1078b9dd593254837ead7dcd6cee8b3ec6cc3c7d34f54fb08df703979",
-        "multi-reference key-frame hash"
-    );
-    assert_eq!(
-        hashes[1], "7dad863f3e72b5785012a4e0497e9eb0eab98281bec147f7fb81240aa5116e1b",
-        "multi-reference frame-1 hash"
-    );
-    assert_eq!(
-        hashes[2], "7dad863f3e72b5785012a4e0497e9eb0eab98281bec147f7fb81240aa5116e1b",
-        "multi-reference frame-2 hash (== retained frame 1)"
-    );
-    assert_eq!(hashes[1], hashes[2], "frame 2 == retained frame 1");
-    assert_ne!(hashes[0], hashes[1], "the inter frames differ from the key");
-}
-
-#[test]
-fn compound_average_fixture_decodes_three_frames_bit_exact() {
-    let frames = decode_fixture(COMPOUND_AVERAGE_FIXTURE);
-    assert_eq!(
-        frames.len(),
-        3,
-        "the stream decodes a key frame + two inter frames"
-    );
-    assert_yuv420_8bit_frames(&frames, 64, 64);
-
-    let frame0 = frames[0].frame();
-    let frame1 = frames[1].frame();
-    let frame2 = frames[2].frame();
-    assert_rounded_average(
-        frame0.y().samples(),
-        frame1.y().samples(),
-        frame2.y().samples(),
-    );
-    assert_rounded_average(
-        &crate::test_support::packed(frame0.u().unwrap()),
-        &crate::test_support::packed(frame1.u().unwrap()),
-        &crate::test_support::packed(frame2.u().unwrap()),
-    );
-    assert_rounded_average(
-        &crate::test_support::packed(frame0.v().unwrap()),
-        &crate::test_support::packed(frame1.v().unwrap()),
-        &crate::test_support::packed(frame2.v().unwrap()),
-    );
-    assert_ne!(
-        frame2.y().samples(),
-        frame0.y().samples(),
-        "compound frame differs from ref 0"
-    );
-    assert_ne!(
-        frame2.y().samples(),
-        frame1.y().samples(),
-        "compound frame differs from ref 1"
-    );
-}
-
-#[test]
-fn compound_average_fixture_per_frame_hash_is_stable() {
-    let frames = decode_fixture(COMPOUND_AVERAGE_FIXTURE);
-    let hashes = frame_hashes(&frames);
-    assert_eq!(
-        hashes,
-        [
-            "1a1ba40dd0e16691bef8752aa946e3a56a6c76730e08d9a662cd8844da5855d1",
-            "0024c5dc9c6fdd85a3f231bc64f6d6668231dc963fb00d16e841a7f525d0b0d2",
-            "c00f8963a73155a6c970e8a025332b0865a728c2b5915ab1ad75051f47a35d9e",
-        ],
-        "compound-average per-frame hashes"
-    );
-}
-
-#[test]
-fn opfl_refine_all_fixture_decodes_eight_frames_bit_exact() {
-    let frames = decode_fixture(OPFL_REFINE_ALL_FIXTURE);
-    assert_eq!(frames.len(), 8, "the reordered stream outputs eight frames");
-    assert_yuv420_8bit_frames(&frames, 64, 64);
-    assert_eq!(
-        frame_hashes(&frames),
-        [
-            "ac6643e7adeb891d3474a24e94643a757f142e4f0a22e30b3c8d6a9d22b9fa1e",
-            "c0331ed45cab6459a7cf12b8031782313bc00a23258fcbe56ff4f9b6a30345ea",
-            "1ed7b6b97aa3432ad7c0c7038690d2ca3afad49d1f608a28c588039fb396ea68",
-            "d04c1bb49fa6eeca21ec80ee80ecc35c21d7bccef31424c570411ad62ed58c5b",
-            "ab4dd3757f74f9a9334ecaa80ce6767cee6511b802b10501b18852c4ff5e1bc9",
-            "84552d55e0a7556120e4822fcb25e3fa0f10daa384c37749466bbd4716417381",
-            "6b08ad26c8a8109a0ed5883aaef81c1a1e09922130c4cb775725322500d8661c",
-            "eda392e6f6eff8edb7d11bc629463ef5e44bcfa52d3f6a825fd9c7133857aebc",
-        ],
-        "frame hashes pinned from byte-identical isolated/current AVM output"
-    );
-}
-
-#[test]
-fn opfl_refine_all_fixture_rejects_truncated_payload() {
-    let truncated = &OPFL_REFINE_ALL_FIXTURE[..OPFL_REFINE_ALL_FIXTURE.len() - 1];
-    let error = DecodeContext::plan_bytes(truncated, DecodeOptions::default())
-        .expect_err("truncating the final coded frame must fail closed");
-    assert!(matches!(error, DecodeError::MalformedSource { .. }));
-}
-
-fn assert_rounded_average(ref0: &[u8], ref1: &[u8], compound: &[u8]) {
-    assert_eq!(ref0.len(), ref1.len(), "reference plane lengths");
-    assert_eq!(ref0.len(), compound.len(), "compound plane length");
-    for (index, ((&a, &b), &actual)) in ref0
-        .iter()
-        .zip(ref1.iter())
-        .zip(compound.iter())
-        .enumerate()
-    {
-        let expected = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
-        assert_eq!(
-            actual, expected,
-            "compound sample {index}: rounded average of refs"
-        );
-    }
-}
-
-fn cdf_ref_state(slots: &[(bool, u32, u32)]) -> splot_core::headers::frame::ReferenceHeaderState {
-    let mut state = splot_core::headers::frame::ReferenceHeaderState::empty(slots.len());
-    for (i, &(is_inter, base_q, oh)) in slots.iter().enumerate() {
-        let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(64, 64, oh);
-        facts.base_q_idx = base_q;
-        facts.frame_type = if is_inter {
-            splot_core::headers::frame::FrameType::Inter
-        } else {
-            splot_core::headers::frame::FrameType::Key
-        };
-        state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
-        state.counters[i] = i as u32;
-    }
-    state
-}
-
-#[test]
-fn choose_primary_ref_frame_skips_non_inter_slots() {
-    use super::cross_frame::choose_primary_secondary_ref_frame as choose;
-    const PRIMARY_REF_NONE: u8 = 7;
-    let ref_frame_idx = [0u32];
-    let key_state = cdf_ref_state(&[(false, 70, 0), (false, 0, 0)]);
-    assert_eq!(
-        choose(Some(false), Some(8), &ref_frame_idx, &key_state, 70, 1).0,
-        PRIMARY_REF_NONE,
-        "a KEY-only reference history resolves CHOOSE to PRIMARY_REF_NONE"
-    );
-    let inter_state = cdf_ref_state(&[(true, 70, 0), (false, 0, 0)]);
-    assert_eq!(
-        choose(Some(false), Some(8), &ref_frame_idx, &inter_state, 70, 1).0,
-        0,
-        "an INTER reference resolves CHOOSE to its ref_frame_idx index"
-    );
-}
-
-#[test]
-fn choose_primary_ref_frame_ranks_two_inter_slots_by_qp_diff() {
-    use super::cross_frame::choose_primary_secondary_ref_frame as choose;
-    let state = cdf_ref_state(&[(true, 70, 1), (true, 109, 2)]);
-    let (primary, secondary) = choose(Some(false), Some(8), &[0u32, 1], &state, 100, 3);
-    assert_eq!(
-        primary, 1,
-        "the smaller |RefBaseQIdx - base_q_idx| (slot 1) is the derived primary"
-    );
-    assert_eq!(
-        secondary, 0,
-        "the other inter candidate (slot 0) is the derived secondary"
-    );
-}
-
-#[test]
-fn resolve_cdf_load_models_choose_resolution_and_load_decision() {
-    use super::cross_frame::{ResolvedCdfLoad, resolve_cdf_load as resolve};
-    let ref_frame_idx = [0u32, 1];
-    let state = cdf_ref_state(&[(false, 70, 0), (true, 109, 1)]);
-
-    let load = resolve(
-        Some(false),
-        Some(8),
-        Some(false),
-        &ref_frame_idx,
-        &state,
-        130,
-        2,
-        false,
-        1,
-    );
-    assert!(
-        matches!(
-            load,
-            ResolvedCdfLoad::LoadSlot {
-                primary: 1,
-                blend: None
-            }
-        ),
-        "CHOOSE resolves to the inter slot 1 -> load_cdfs(ref_frame_idx[1] == slot 1), no blend"
-    );
-
-    let key_only = cdf_ref_state(&[(false, 70, 0), (false, 109, 1)]);
-    let load = resolve(
-        Some(false),
-        Some(8),
-        Some(false),
-        &[0u32],
-        &key_only,
-        130,
-        2,
-        false,
-        1,
-    );
-    assert!(
-        matches!(load, ResolvedCdfLoad::Default),
-        "CHOOSE over a KEY-only history resolves to PRIMARY_REF_NONE -> Default (no load)"
-    );
-
-    let load = resolve(
-        Some(false),
-        Some(8),
-        Some(true),
-        &ref_frame_idx,
-        &state,
-        130,
-        2,
-        false,
-        1,
-    );
-    assert!(
-        matches!(load, ResolvedCdfLoad::Default),
-        "disable_cross_frame_cdf_init == 1 -> Default (init_non_coeff_cdfs)"
-    );
-
-    let load = resolve(
-        Some(true),
-        Some(1),
-        Some(false),
-        &ref_frame_idx,
-        &state,
-        130,
-        2,
-        false,
-        1,
-    );
-    assert!(
-        matches!(load, ResolvedCdfLoad::LoadSlot { primary: 1, .. }),
-        "an explicit primary_ref_frame loads ref_frame_idx[primary_ref_frame]"
-    );
-
-    let load = resolve(
-        Some(true),
-        Some(7),
-        Some(false),
-        &ref_frame_idx,
-        &state,
-        130,
-        2,
-        false,
-        1,
-    );
-    assert!(
-        matches!(load, ResolvedCdfLoad::Default),
-        "explicit PRIMARY_REF_NONE -> Default"
-    );
-}
-
-#[test]
-fn resolve_cdf_load_signal_primary_overrides_ranking_even_with_no_inter_candidate() {
-    use super::cross_frame::{ResolvedCdfLoad, resolve_cdf_load as resolve};
-    let state = cdf_ref_state(&[(false, 70, 0)]);
-    let load = resolve(
-        Some(true),
-        Some(0),
-        Some(false),
-        &[0u32],
-        &state,
-        130,
-        2,
-        false,
-        1,
-    );
-    assert!(
-        matches!(load, ResolvedCdfLoad::LoadSlot { primary: 0, .. }),
-        "a signalled primary overrides the (NONE) ranking and loads slot 0"
-    );
-}
-
-#[test]
-fn resolve_cdf_load_reports_blend_slot_only_when_a_secondary_exists() {
-    use super::cross_frame::{ResolvedCdfLoad, resolve_cdf_load as resolve};
-    let two_inter = cdf_ref_state(&[(true, 70, 0), (true, 109, 1)]);
-    let load = resolve(
-        Some(false),
-        Some(8),
-        Some(false),
-        &[0u32, 1],
-        &two_inter,
-        70,
-        2,
-        true,
-        0,
-    );
-    assert!(
-        matches!(
-            load,
-            ResolvedCdfLoad::LoadSlot {
-                primary: 0,
-                blend: Some(1)
-            }
-        ),
-        "two inter candidates -> primary slot 0, blend slot 1 (the derivedSecondary)"
-    );
-    let one_inter = cdf_ref_state(&[(false, 70, 0), (true, 109, 1)]);
-    let load = resolve(
-        Some(false),
-        Some(8),
-        Some(false),
-        &[0u32, 1],
-        &one_inter,
-        70,
-        2,
-        true,
-        0,
-    );
-    assert!(
-        matches!(
-            load,
-            ResolvedCdfLoad::LoadSlot {
-                primary: 1,
-                blend: None
-            }
-        ),
-        "one inter candidate -> blendFrame NONE -> no blend"
-    );
-    let single_inter = cdf_ref_state(&[(true, 70, 0)]);
-    let load = resolve(
-        Some(true),
-        Some(0),
-        Some(false),
-        &[0u32],
-        &single_inter,
-        70,
-        2,
-        true,
-        0,
-    );
-    assert!(
-        matches!(
-            load,
-            ResolvedCdfLoad::LoadSlot {
-                primary: 0,
-                blend: None
-            }
-        ),
-        "a signalled primary == the sole inter ref has no secondary -> blend None, not rejected"
-    );
-}
-
-#[test]
-fn resolve_cdf_load_rejects_out_of_range_signalled_primary() {
-    use super::cross_frame::{ResolvedCdfLoad, resolve_cdf_load as resolve};
-    for (disable_cross_frame_cdf_init, reference_is_inter) in [
-        (Some(false), true),
-        (Some(true), true),
-        (Some(false), false),
+    let (_, mut tip_c, _) = parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).unwrap();
+    (tip_c.status, tip_c.frame_is_intra) =
+        (FrameHeaderParseStatus::InterHeaderComplete, Some(false));
+    tip_c.inter.as_mut().unwrap().tip_frame_mode = Some(TipFrameMode::AsOutput);
+    for obu_type in [
+        splot_core::types::ObuType::LeadingTip,
+        splot_core::types::ObuType::RegularTip,
     ] {
-        let state = cdf_ref_state(&[(reference_is_inter, 70, 0)]);
-        let load = resolve(
-            Some(true),
-            Some(6),
-            disable_cross_frame_cdf_init,
-            &[0u32],
-            &state,
-            70,
-            2,
-            false,
-            1,
-        );
-        assert!(
-            matches!(
-                load,
-                ResolvedCdfLoad::OutOfRangePrimary {
-                    index: 6,
-                    reference_count: 1
-                }
-            ),
-            "a signalled primary >= NumTotalRefs is rejected before default CDF selection"
-        );
+        tip_c.obu_type = obu_type;
+        super::validate_tip_output_frame_core(&tip_c).unwrap();
     }
-}
 
-#[test]
-fn effective_quantizer_deltas_include_frame_and_sequence_offsets() {
-    let (mut sequence, mut quantization) =
-        fixture_sequence_and_quantization(TWO_FRAME_RESIDUAL_FIXTURE);
-    let tq = sequence
-        .transform_quant_entropy
-        .as_mut()
-        .expect("fixture sequence has transform/quant/entropy config");
-
-    tq.equal_ac_dc_q = false;
-    tq.base_y_dc_delta_q = 23;
-    tq.base_uv_dc_delta_q = 23;
-    tq.base_uv_ac_delta_q = 23;
-    quantization.delta_q_y_dc = 0;
-    quantization.delta_q_u_dc = 0;
-    quantization.delta_q_u_ac = 0;
-    quantization.delta_q_v_dc = 0;
-    quantization.delta_q_v_ac = 0;
-    let deltas = super::effective_quantizer_deltas(&sequence, &quantization)
-        .expect("fixture has transform/quant/entropy config");
-    assert_eq!(
-        (
-            deltas.y_dc,
-            deltas.u_dc,
-            deltas.v_dc,
-            deltas.u_ac,
-            deltas.v_ac
-        ),
-        (0, 0, 0, 0, 0)
-    );
-
-    quantization.delta_q_y_dc = 1;
-    let deltas = super::effective_quantizer_deltas(&sequence, &quantization)
-        .expect("fixture has transform/quant/entropy config");
-    assert_eq!(deltas.y_dc, 1);
-    quantization.delta_q_y_dc = 0;
-
-    sequence
-        .transform_quant_entropy
-        .as_mut()
-        .expect("sequence config")
-        .base_uv_ac_delta_q = 24;
-    let deltas = super::effective_quantizer_deltas(&sequence, &quantization)
-        .expect("fixture has transform/quant/entropy config");
-    assert_eq!((deltas.u_ac, deltas.v_ac), (1, 1));
-    quantization.delta_q_u_ac = -1;
-    quantization.delta_q_v_ac = -1;
-    let deltas = super::effective_quantizer_deltas(&sequence, &quantization)
-        .expect("fixture has transform/quant/entropy config");
-    assert_eq!(
-        (
-            deltas.y_dc,
-            deltas.u_dc,
-            deltas.v_dc,
-            deltas.u_ac,
-            deltas.v_ac
-        ),
-        (0, 0, 0, 0, 0)
-    );
-
-    sequence.general.chroma_format_idc = ChromaFormatIdc::Monochrome;
-    quantization.delta_q_u_dc = 5;
-    quantization.delta_q_v_dc = -7;
-    quantization.delta_q_u_ac = 11;
-    quantization.delta_q_v_ac = -13;
-    let deltas = super::effective_quantizer_deltas(&sequence, &quantization)
-        .expect("fixture has transform/quant/entropy config");
-    assert_eq!(
-        (
-            deltas.y_dc,
-            deltas.u_dc,
-            deltas.v_dc,
-            deltas.u_ac,
-            deltas.v_ac
-        ),
-        (0, 0, 0, 0, 0)
-    );
-
-    sequence.transform_quant_entropy = None;
-    assert!(matches!(
-        super::frame_walk::required_inter_quantizer_deltas(&sequence, &quantization),
-        Err(DecodeError::HeaderState {
-            source: crate::error::DecodeHeaderStateError::MissingSequenceTransformQuantEntropy,
-        })
-    ));
-}
-
-#[test]
-fn tip_output_and_bru_inactive_disable_saved_cdf_blending() {
-    assert!(super::cdf_blending_enabled(true, None, false));
-    assert!(super::cdf_blending_enabled(
-        true,
-        Some(TipFrameMode::AsRef),
-        false
-    ));
-    assert!(!super::cdf_blending_enabled(
-        true,
-        Some(TipFrameMode::AsOutput),
-        false
-    ));
-    assert!(!super::cdf_blending_enabled(true, None, true));
-    assert!(!super::cdf_blending_enabled(
-        true,
-        Some(TipFrameMode::AsRef),
-        true
-    ));
-}
-
-#[test]
-fn tip_output_validation_accepts_leading_and_regular_obus() {
+    seq.inter.as_mut().unwrap().enable_tip_explicit_qp = false;
+    (
+        tip_c.order_hint_lsb,
+        tip_c.order_hint,
+        tip_c.quantization_params,
+    ) = (Some(10), Some(10), None);
+    tip_c.inter.as_mut().unwrap().ref_frame_idx = [0, 1, 2, 3].into_iter().collect();
+    let mut r_tip = super::InterReferenceState::<u8>::empty().unwrap();
+    r_tip.header_state = ReferenceHeaderState::empty(4);
+    for (i, (oh, q, d)) in [
+        (6, 50, [20, 20]),
+        (9, 101, [-3, -5]),
+        (12, 104, [4, -2]),
+        (15, 200, [40, 40]),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let (_, mut core, _) = parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).unwrap();
-        core.status = FrameHeaderParseStatus::InterHeaderComplete;
-        core.frame_is_intra = Some(false);
-        core.inter
-            .as_mut()
-            .expect("fixture has inter control")
-            .tip_frame_mode = Some(TipFrameMode::AsOutput);
-
-        for obu_type in [
-            splot_core::types::ObuType::LeadingTip,
-            splot_core::types::ObuType::RegularTip,
-        ] {
-            core.obu_type = obu_type;
-            super::validate_tip_output_frame_core(&core).unwrap();
-        }
-    };
-}
-
-#[test]
-fn tip_output_quantization_uses_nearest_valid_reference_slots() {
-    {
-        let (mut sequence, mut core, offset) =
-            parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).unwrap();
-        sequence
-            .inter
-            .as_mut()
-            .expect("fixture has inter sequence config")
-            .enable_tip_explicit_qp = false;
-        core.order_hint_lsb = Some(10);
-        core.order_hint = Some(10);
-        core.quantization_params = None;
-        core.inter
-            .as_mut()
-            .expect("fixture has inter control")
-            .ref_frame_idx = [0, 1, 2, 3].into_iter().collect();
-
-        let mut reference = super::InterReferenceState::<u8>::empty().unwrap();
-        reference.header_state = splot_core::headers::frame::ReferenceHeaderState::empty(4);
-        for (i, (oh, q, deltas)) in [
-            (6, 50, [20, 20]),
-            (9, 101, [-3, -5]),
-            (12, 104, [4, -2]),
-            (15, 200, [40, 40]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(64, 64, oh);
-            facts.frame_type = splot_core::headers::frame::FrameType::Inter;
-            facts.base_q_idx = q;
-            facts.delta_q_u_ac = deltas[0];
-            facts.delta_q_v_ac = deltas[1];
-            reference.header_state.slots[i] =
-                splot_core::headers::frame::RefSlotState::Valid(facts);
-        }
-
-        super::infer_tip_output_quantization(&mut core, &sequence, &reference, offset, None)
-            .unwrap();
-
-        assert_eq!(
-            core.quantization_params,
-            Some(QuantizationParams::inferred_tip(103, 1, -3))
-        );
-    };
-}
-
-#[test]
-fn compound_is_joint_context_uses_strict_same_side_signs() {
-    let ctx = compound_is_joint_context_from_order_hints;
-    let ordinary = CompoundOrderHint::Value;
-
+        let mut f = RefSlotFacts::minimal(64, 64, oh);
+        (f.frame_type, f.base_q_idx, f.delta_q_u_ac, f.delta_q_v_ac) =
+            (FrameType::Inter, q, d[0], d[1]);
+        r_tip.header_state.slots[i] = RefSlotState::Valid(f);
+    }
+    super::infer_tip_output_quantization(&mut tip_c, &seq, &r_tip, off, None).unwrap();
     assert_eq!(
-        ctx(ordinary(10), ordinary(10), ordinary(10)),
-        0,
-        "zero/zero distances are not same-side"
+        tip_c.quantization_params,
+        Some(QuantizationParams::inferred_tip(103, 1, -3))
     );
+
+    let (ord, cur) = (CompoundOrderHint::Value, i64::from(i32::MAX) + 100);
+    for (a, b, c, exp) in [
+        (ord(10), ord(10), ord(10), 0),
+        (ord(9), ord(9), ord(10), 1),
+        (ord(11), ord(11), ord(10), 1),
+        (ord(9), ord(11), ord(10), 0),
+        (ord(9), ord(12), ord(10), 1),
+        (CompoundOrderHint::Restricted, ord(0), ord(127), 1),
+        (ord(cur - 1), ord(cur - 2), ord(cur), 1),
+    ] {
+        assert_eq!(compound_is_joint_context_from_order_hints(a, b, c), exp);
+    }
     assert_eq!(
-        ctx(ordinary(9), ordinary(9), ordinary(10)),
-        1,
-        "both past references are same-side"
-    );
-    assert_eq!(
-        ctx(ordinary(11), ordinary(11), ordinary(10)),
-        1,
-        "both future references are same-side"
-    );
-    assert_eq!(
-        ctx(ordinary(9), ordinary(11), ordinary(10)),
-        0,
-        "opposite-side equal-distance references stay context 0"
-    );
-    assert_eq!(
-        ctx(ordinary(9), ordinary(12), ordinary(10)),
-        1,
-        "opposite-side unequal-distance references still use context 1"
-    );
-    assert_eq!(
-        ctx(CompoundOrderHint::Restricted, ordinary(0), ordinary(127),),
-        1,
-        "one restricted reference selects context 1 even at equal distance"
-    );
-    let current = i64::from(i32::MAX) + 100;
-    assert_eq!(
-        ctx(
-            ordinary(current - 1),
-            ordinary(current - 2),
-            ordinary(current)
+        (
+            interp_filter_no_neighbour_ctx(false),
+            interp_filter_no_neighbour_ctx(true)
         ),
-        1,
-        "full-domain past references retain their same-side context"
+        (3, 7)
     );
-}
-
-#[test]
-fn interp_filter_no_neighbour_context_accounts_for_compound_second_ref() {
-    assert_eq!(interp_filter_no_neighbour_ctx(false), 3);
-    assert_eq!(interp_filter_no_neighbour_ctx(true), 7);
-}
-
-#[test]
-fn tip_mode_gate_follows_mi_size_not_has_chroma() {
     assert!(tip_allowed_for_block_indices(
         false, false, false, BLOCK_8X8, BLOCK_8X8, 2, 2
     ));
-    assert!(!tip_allowed_for_block_indices(
-        true, false, false, BLOCK_8X8, BLOCK_8X8, 2, 2
-    ));
-    assert!(!tip_allowed_for_block_indices(
-        false, true, false, BLOCK_8X8, BLOCK_8X8, 2, 2
-    ));
-    assert!(!tip_allowed_for_block_indices(
-        false, false, true, BLOCK_8X8, BLOCK_8X8, 2, 2
-    ));
-    assert!(!tip_allowed_for_block_indices(
-        false,
-        false,
-        false,
-        BLOCK_8X8,
-        BLOCK_8X8 + 1,
-        2,
-        2
-    ));
-    assert!(!tip_allowed_for_block_indices(
-        false, false, false, BLOCK_8X8, BLOCK_8X8, 1, 2
-    ));
-}
-
-#[test]
-fn tile_neighbour_availability_is_tile_bounded() {
-    assert_eq!(tile_neighbour_availability(8, 16, 8, 16), (false, false));
-    assert_eq!(tile_neighbour_availability(9, 16, 8, 16), (true, false));
-    assert_eq!(tile_neighbour_availability(8, 17, 8, 16), (false, true));
-    assert_eq!(tile_neighbour_availability(9, 17, 8, 16), (true, true));
+    for (s, m, i, cb, w) in [
+        (true, false, false, BLOCK_8X8, 2),
+        (false, true, false, BLOCK_8X8, 2),
+        (false, false, true, BLOCK_8X8, 2),
+        (false, false, false, BLOCK_8X8 + 1, 2),
+        (false, false, false, BLOCK_8X8, 1),
+    ] {
+        assert!(!tip_allowed_for_block_indices(s, m, i, BLOCK_8X8, cb, w, 2));
+    }
+    for (r, c, exp) in [
+        (8, 16, (false, false)),
+        (9, 16, (true, false)),
+        (8, 17, (false, true)),
+        (9, 17, (true, true)),
+    ] {
+        assert_eq!(tile_neighbour_availability(r, c, 8, 16), exp);
+    }
 }

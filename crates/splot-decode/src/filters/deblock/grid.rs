@@ -125,6 +125,41 @@ impl DeblockGridStorage {
             || self.facts.iter().any(PlaneFacts::has_storage)
             || self.edges.iter().any(super::edges::PassEdges::has_storage)
     }
+
+    pub(crate) fn init_direct_facts(
+        &mut self,
+        mi_rows: usize,
+        mi_cols: usize,
+        luma_active: bool,
+        chroma_sub: Option<(usize, usize)>,
+    ) -> Result<(), DeblockError> {
+        if luma_active {
+            self.facts[0].reset((mi_rows, mi_cols), splot_recon::PlaneId::Y)?;
+        }
+        if let Some((sub_x, sub_y)) = chroma_sub {
+            self.facts[1].reset(
+                (shr_ceil(mi_rows, sub_y), shr_ceil(mi_cols, sub_x)),
+                splot_recon::PlaneId::U,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn paint_direct_facts(
+        &mut self,
+        extent: (usize, usize),
+        luma_active: bool,
+        chroma_sub: Option<(usize, usize)>,
+        blocks: &[DeblockBlock],
+        chroma_blocks: &[DeblockBlock],
+    ) {
+        if luma_active {
+            self.facts[0].paint_records(blocks, extent, (0, 0));
+        }
+        if let Some(sub) = chroma_sub {
+            self.facts[1].paint_records(chroma_blocks, extent, sub);
+        }
+    }
 }
 
 pub(super) const fn shr_ceil(value: usize, shift: usize) -> usize {

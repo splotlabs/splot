@@ -529,6 +529,7 @@ impl InterBlockSyntax {
             use_amvd: self.use_amvd,
             masked_compound: !matches!(self.blend, mc::CompoundBlend::Average { .. }),
             tip_size_16x16: self.tip_size_16x16,
+            morph_pred: false,
             interp_filter: interp_filter_symbol(self.interp),
             motion_mode,
             precision: self.precision,

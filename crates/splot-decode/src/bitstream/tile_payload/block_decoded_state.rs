@@ -155,7 +155,7 @@ impl TileBlockDecodedState {
     }
 
     #[inline]
-    pub(crate) fn set_block(
+    pub fn set_block(
         &mut self,
         plane: usize,
         sub_block_mi_row: usize,

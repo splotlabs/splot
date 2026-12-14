@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use std::ops::Range;
-
 use splot_core::headers::frame::{FrameHeaderCore, MvPrecision};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::span::ByteOffset;
@@ -21,16 +19,13 @@ use crate::prediction::inter::{
         mv_clamp_to_integer, read_newmv_block_mvd_with_config,
     },
 };
-use crate::tile::SbRowWindow;
 
-use super::intrabc_ref_mv_stack::{
-    SpatialIntrabcProbes, SpatialScanGeometry, capture_spatial_intrabc_probes,
-};
+use super::selectable_symbol_read_error;
 use super::tx_records::{selectable_state_error, symbol_read_error};
-use super::{frame_sb_size4, selectable_symbol_read_error};
 
 const BLOCK_64X64: usize = 12;
 const MI_SIZE: usize = 4;
+
 pub(super) fn intrabc_invalid_block_vector_error(tile_offset: ByteOffset) -> DecodeError {
     crate::pipeline::malformed_tile_payload(
         tile_offset,
@@ -43,36 +38,6 @@ pub(super) fn intrabc_invalid_block_vector_error(tile_offset: ByteOffset) -> Dec
 pub struct IntrabcUseSkip {
     pub use_intrabc: bool,
     pub skip_flag: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IntrabcBlockPrelude {
-    pub(crate) use_intrabc: bool,
-    pub(crate) is_inter: bool,
-    pub(crate) skip_flag: bool,
-    pub(crate) morph_pred: bool,
-}
-
-impl IntrabcBlockPrelude {
-    pub const fn from_use_skip(use_skip: IntrabcUseSkip) -> Self {
-        Self {
-            use_intrabc: use_skip.use_intrabc,
-            is_inter: use_skip.use_intrabc,
-            skip_flag: use_skip.skip_flag,
-            morph_pred: false,
-        }
-    }
-
-    pub(crate) const fn mark_inter(mut self) -> Self {
-        self.is_inter = true;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_morph_pred(mut self, morph_pred: bool) -> Self {
-        self.morph_pred = morph_pred;
-        self
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,305 +153,10 @@ pub(crate) struct PendingIntrabcInfo {
     morph_pred: bool,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TileIntrabcPreludeState {
-    enabled: bool,
-    mi_rows: usize,
-    mi_cols: usize,
-    origin_row: usize,
-    origin_col: usize,
-    tile_rows: usize,
-    tile_cols: usize,
-    sb_size4: usize,
-    window: SbRowWindow,
-    values: Vec<IntrabcGridCell>,
-}
-
-/// One 4x4 cell: its block's flags in the low byte and base column above
-/// them, so that a run of cells fills as one `u32` pattern.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct IntrabcGridCell(u32);
-
-impl IntrabcGridCell {
-    const CODED: u8 = 1 << 0;
-    const USE_INTRABC: u8 = 1 << 1;
-    const IS_INTER: u8 = 1 << 2;
-    const SKIP: u8 = 1 << 3;
-    const MORPH_PRED: u8 = 1 << 4;
-
-    fn new(prelude: IntrabcBlockPrelude, base_col: usize) -> Result<Self> {
-        let base_col = u32::try_from(base_col)
-            .ok()
-            .filter(|&col| col < 1 << 24)
-            .ok_or_else(selectable_state_error)?;
-        let flags = Self::CODED
-            | (u8::from(prelude.use_intrabc) * Self::USE_INTRABC)
-            | (u8::from(prelude.is_inter) * Self::IS_INTER)
-            | (u8::from(prelude.skip_flag) * Self::SKIP)
-            | (u8::from(prelude.morph_pred) * Self::MORPH_PRED);
-        Ok(Self((base_col << 8) | u32::from(flags)))
-    }
-
-    const fn contains(self, flag: u8) -> bool {
-        self.0 & flag as u32 != 0
-    }
-}
-
-impl TileIntrabcPreludeState {
-    #[cfg(test)]
-    pub(crate) fn new_for_tile(
-        frame_mi_size: (usize, usize),
-        tile_rows: Range<usize>,
-        tile_cols: Range<usize>,
-        sequence: &SequenceHeader,
-        frame_is_intra_only: bool,
-        enabled: bool,
-    ) -> Result<Self> {
-        let mut state = Self::default();
-        state.reset_for_tile(
-            frame_mi_size,
-            tile_rows,
-            tile_cols,
-            sequence,
-            frame_is_intra_only,
-            enabled,
-        )?;
-        Ok(state)
-    }
-
-    pub fn reset_for_tile(
-        &mut self,
-        (mi_rows, mi_cols): (usize, usize),
-        tile_rows: Range<usize>,
-        tile_cols: Range<usize>,
-        sequence: &SequenceHeader,
-        frame_is_intra_only: bool,
-        enabled: bool,
-    ) -> Result<()> {
-        let (rows, cols) = (
-            tile_rows.end.saturating_sub(tile_rows.start),
-            tile_cols.end.saturating_sub(tile_cols.start),
-        );
-        let sb_size4 = frame_sb_size4(sequence, frame_is_intra_only)?;
-        let window = SbRowWindow::new(rows, sb_size4);
-        let len = if enabled {
-            window
-                .plane_rows()
-                .checked_mul(cols)
-                .ok_or_else(selectable_state_error)?
-        } else {
-            0
-        };
-        self.values.clear();
-        self.values.resize(len, IntrabcGridCell::default());
-        *self = Self {
-            enabled,
-            mi_rows,
-            mi_cols,
-            origin_row: tile_rows.start,
-            origin_col: tile_cols.start,
-            tile_rows: rows,
-            tile_cols: cols,
-            sb_size4,
-            window,
-            values: core::mem::take(&mut self.values),
-        };
-        Ok(())
-    }
-
-    pub fn record_block(
-        &mut self,
-        row: usize,
-        col: usize,
-        n4w: usize,
-        n4h: usize,
-        prelude: IntrabcBlockPrelude,
-    ) -> Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
-        let value = IntrabcGridCell::new(prelude, col)?;
-        let rows = row..row
-            .checked_add(n4h)
-            .ok_or_else(selectable_state_error)?
-            .min(self.origin_row.saturating_add(self.tile_rows));
-        let cols = col..col
-            .checked_add(n4w)
-            .ok_or_else(selectable_state_error)?
-            .min(self.origin_col.saturating_add(self.tile_cols));
-        if !cols.is_empty() {
-            if let Some(slide) = self
-                .window
-                .enter(rows.start.saturating_sub(self.origin_row))
-            {
-                slide.apply(&mut self.values, self.tile_cols, IntrabcGridCell::default());
-            }
-            for r in rows {
-                let Some(start) = self.index(r, cols.start)? else {
-                    continue;
-                };
-                let end = start
-                    .checked_add(cols.len())
-                    .ok_or_else(selectable_state_error)?;
-                self.values
-                    .get_mut(start..end)
-                    .ok_or_else(selectable_state_error)?
-                    .fill(value);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn intrabc_ctx(&self, row: usize, col: usize, n4w: usize, n4h: usize) -> Result<usize> {
-        self.neighbor_context(row, col, n4w, n4h, IntrabcGridCell::USE_INTRABC, true)
-    }
-
-    pub fn skip_ctx(&self, row: usize, col: usize, n4w: usize, n4h: usize) -> Result<usize> {
-        self.neighbor_context(row, col, n4w, n4h, IntrabcGridCell::SKIP, false)
-    }
-
-    pub fn morph_pred_ctx(&self, row: usize, col: usize, n4w: usize, n4h: usize) -> Result<usize> {
-        self.neighbor_context(row, col, n4w, n4h, IntrabcGridCell::MORPH_PRED, true)
-    }
-
-    fn neighbor_context(
-        &self,
-        row: usize,
-        col: usize,
-        n4w: usize,
-        n4h: usize,
-        flag: u8,
-        same_sb_row: bool,
-    ) -> Result<usize> {
-        if !self.enabled || n4w == 0 || n4h == 0 {
-            return Err(selectable_state_error());
-        }
-        let bottom_row = row
-            .checked_add(n4h - 1)
-            .ok_or_else(selectable_state_error)?;
-        let right_col = col
-            .checked_add(n4w - 1)
-            .ok_or_else(selectable_state_error)?;
-        let candidates = [
-            col.checked_sub(1).map(|c| (bottom_row, c)),
-            row.checked_sub(1).map(|r| (r, right_col)),
-            col.checked_sub(1).map(|c| (row, c)),
-            row.checked_sub(1).map(|r| (r, col)),
-        ];
-        let mut ctx = 0usize;
-        let mut accepted = 0usize;
-        for (r, c) in candidates.into_iter().flatten() {
-            if !self.is_inside(r, c)
-                || (same_sb_row && !crate::tile::same_superblock_row(r, row, self.sb_size4))
-            {
-                continue;
-            }
-            if self
-                .index(r, c)?
-                .and_then(|i| self.values.get(i).copied())
-                .filter(|v| v.contains(IntrabcGridCell::CODED))
-                .is_some_and(|v| v.contains(flag))
-            {
-                ctx += 1;
-            }
-            accepted += 1;
-            if accepted == 2 {
-                break;
-            }
-        }
-        Ok(ctx.min(2))
-    }
-
-    /// Plane index of a tile position, `None` while its row is unpublished.
-    fn index(&self, row: usize, col: usize) -> Result<Option<usize>> {
-        if !self.is_inside(row, col) {
-            return Err(selectable_state_error());
-        }
-        let plane_row = self
-            .window
-            .checked_plane_row(row - self.origin_row)
-            .map_err(|_| selectable_state_error())?;
-        Ok(plane_row.map(|plane_row| plane_row * self.tile_cols + (col - self.origin_col)))
-    }
-
-    fn is_inside(&self, row: usize, col: usize) -> bool {
-        row >= self.origin_row
-            && col >= self.origin_col
-            && row < self.origin_row.saturating_add(self.tile_rows)
-            && col < self.origin_col.saturating_add(self.tile_cols)
-    }
-
-    /// Moves the window to the superblock row holding `row` before its first
-    /// leaf, so that [`Self::checkpoint`] sees the rows that leaf writes.
-    pub fn enter_sb_row(&mut self, row: usize) {
-        if !self.enabled || row < self.origin_row {
-            return;
-        }
-        if let Some(slide) = self.window.enter(row - self.origin_row) {
-            slide.apply(&mut self.values, self.tile_cols, IntrabcGridCell::default());
-        }
-    }
-
-    /// Cell index for `(row, col)` if currently mapped inside the sliding window.
-    #[inline]
-    pub fn cell_index(&self, row: usize, col: usize) -> Option<usize> {
-        self.is_inside(row, col)
-            .then(|| self.window.plane_row(row - self.origin_row))
-            .flatten()
-            .map(|plane_row| plane_row * self.tile_cols + (col - self.origin_col))
-    }
-
-    /// Raw cell storage of the active sliding window.
-    #[inline]
-    pub fn cells(&self) -> &[IntrabcGridCell] {
-        &self.values
-    }
-
-    /// Mutable raw cell storage of the active sliding window.
-    #[inline]
-    pub fn cells_mut(&mut self) -> &mut [IntrabcGridCell] {
-        &mut self.values
-    }
-
-    /// Whether a probe read a row the window had already reused.
-    pub(crate) fn window_violated(&self) -> bool {
-        self.window.violated()
-    }
-
-    pub fn capture_spatial_intrabc_probes(&self, g: IntrabcBlockGeometry) -> SpatialIntrabcProbes {
-        capture_spatial_intrabc_probes(
-            SpatialScanGeometry {
-                mi_row: g.row,
-                mi_col: g.col,
-                n4w: g.n4w,
-                n4h: g.n4h,
-                mi_rows: self.mi_rows,
-                mi_cols: self.mi_cols,
-                sb_size4: self.sb_size4,
-            },
-            |row, col| self.coded_cell(row, col).is_some(),
-            |row, col| self.block_base_col_at(row, col),
-        )
-    }
-
-    pub fn block_base_col_at(&self, row: usize, col: usize) -> Option<usize> {
-        self.coded_cell(row, col).map(|v| (v.0 >> 8) as usize)
-    }
-
-    fn coded_cell(&self, row: usize, col: usize) -> Option<IntrabcGridCell> {
-        let index = self.cell_index(row, col)?;
-        self.values
-            .get(index)
-            .copied()
-            .filter(|v| v.contains(IntrabcGridCell::CODED))
-    }
-}
-
 pub(crate) fn read_intrabc_use_and_skip(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-    state: &TileIntrabcPreludeState,
-    neighbour_ctxs: Option<(usize, usize)>,
+    (intrabc_ctx, skip_ctx): (usize, usize),
     core: &FrameHeaderCore,
     g: IntrabcBlockGeometry,
     tile_offset: ByteOffset,
@@ -494,23 +164,15 @@ pub(crate) fn read_intrabc_use_and_skip(
     if !intrabc_use_is_coded(core, g) {
         return Ok(IntrabcUseSkip::default());
     }
-    let ctx = match neighbour_ctxs {
-        Some((c, _)) => c,
-        None => state.intrabc_ctx(g.row, g.col, g.n4w, g.n4h)?,
-    };
     if cdfs
-        .read_block_symbol(TileCdfSelector::Intrabc { ctx }, symbols)
+        .read_block_symbol(TileCdfSelector::Intrabc { ctx: intrabc_ctx }, symbols)
         .map_err(|e| symbol_read_error(&e, tile_offset, "5.20.5.3"))?
         == 0
     {
         return Ok(IntrabcUseSkip::default());
     }
-    let ctx = match neighbour_ctxs {
-        Some((_, c)) => c,
-        None => state.skip_ctx(g.row, g.col, g.n4w, g.n4h)?,
-    };
     let skip_flag = cdfs
-        .read_block_symbol(TileCdfSelector::Skip { ctx }, symbols)
+        .read_block_symbol(TileCdfSelector::Skip { ctx: skip_ctx }, symbols)
         .map_err(|e| symbol_read_error(&e, tile_offset, "5.20.5.10"))?
         != 0;
     Ok(IntrabcUseSkip {
@@ -522,10 +184,9 @@ pub(crate) fn read_intrabc_use_and_skip(
 pub(crate) fn read_pending_intrabc_info(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-    state: &TileIntrabcPreludeState,
+    morph_pred_ctx: usize,
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
-    geometry: IntrabcBlockGeometry,
     tile_offset: ByteOffset,
 ) -> Result<PendingIntrabcInfo> {
     let syntax = read_intrabc_info_syntax(cdfs, symbols, sequence, core, tile_offset)?;
@@ -541,7 +202,7 @@ pub(crate) fn read_pending_intrabc_info(
         })
         .transpose()?;
     let morph_pred =
-        read_intrabc_morph_pred(cdfs, symbols, state, sequence, core, geometry, tile_offset)?;
+        read_intrabc_morph_pred(cdfs, symbols, morph_pred_ctx, sequence, core, tile_offset)?;
     Ok(PendingIntrabcInfo {
         syntax,
         mvd,
@@ -660,10 +321,9 @@ fn resolve_intrabc_force_integer_mv(core: &FrameHeaderCore) -> Result<bool> {
 fn read_intrabc_morph_pred(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-    state: &TileIntrabcPreludeState,
+    ctx: usize,
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
-    geometry: IntrabcBlockGeometry,
     tile_offset: ByteOffset,
 ) -> Result<bool> {
     if core.frame_is_intra != Some(true)
@@ -675,7 +335,6 @@ fn read_intrabc_morph_pred(
     {
         return Ok(false);
     }
-    let ctx = state.morph_pred_ctx(geometry.row, geometry.col, geometry.n4w, geometry.n4h)?;
     Ok(cdfs
         .read_block_symbol(TileCdfSelector::MorphPred { ctx }, symbols)
         .map_err(|error| symbol_read_error(&error, tile_offset, "5.20.5.4"))?

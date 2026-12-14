@@ -370,6 +370,16 @@ pub struct DecodeLimitCheck {
     unit: DecodeLimitUnit,
 }
 
+macro_rules! copy_getters {
+    ($($(#[$m:meta])* $name:ident -> $ty:ty : |$s:ident| $body:expr;)*) => {
+        $(
+            $(#[$m])*
+            #[must_use]
+            pub const fn $name(self) -> $ty { let $s = self; $body }
+        )*
+    };
+}
+
 impl DecodeLimitCheck {
     #[must_use]
     const fn new(name: DecodeLimitName, threshold: DecodeLimitThreshold, actual: u64) -> Self {
@@ -380,35 +390,17 @@ impl DecodeLimitCheck {
             unit: name.unit(),
         }
     }
-
-    /// Returns the checked limit name.
-    #[must_use]
-    pub const fn name(self) -> DecodeLimitName {
-        self.name
-    }
-
-    /// Returns the configured threshold.
-    #[must_use]
-    pub const fn threshold(self) -> DecodeLimitThreshold {
-        self.threshold
-    }
-
-    /// Returns the measured actual value.
-    #[must_use]
-    pub const fn actual(self) -> u64 {
-        self.actual
-    }
-
-    /// Returns the unit for the measured actual value.
-    #[must_use]
-    pub const fn unit(self) -> DecodeLimitUnit {
-        self.unit
-    }
-
-    /// Returns true when the check passes the configured threshold.
-    #[must_use]
-    pub const fn is_allowed(self) -> bool {
-        self.threshold.allows(self.actual)
+    copy_getters! {
+        /// Returns the checked limit name.
+        name -> DecodeLimitName : |s| s.name;
+        /// Returns the configured threshold.
+        threshold -> DecodeLimitThreshold : |s| s.threshold;
+        /// Returns the measured actual value.
+        actual -> u64 : |s| s.actual;
+        /// Returns the unit for the measured actual value.
+        unit -> DecodeLimitUnit : |s| s.unit;
+        /// Returns true when the check passes the configured threshold.
+        is_allowed -> bool : |s| s.threshold.allows(s.actual);
     }
 }
 
@@ -445,61 +437,26 @@ pub enum DecodeLimitError {
 }
 
 impl DecodeLimitError {
-    /// Returns the failed or derived limit name.
-    #[must_use]
-    pub const fn name(self) -> DecodeLimitName {
-        match self {
+    copy_getters! {
+        /// Returns the failed or derived limit name.
+        name -> DecodeLimitName : |s| match s {
             Self::LimitExceeded { check } => check.name(),
-            Self::ArithmeticOverflow { name, .. } | Self::HostAllocationTooLarge { name, .. } => {
-                name
-            }
-        }
-    }
-
-    /// Returns the failed limit check, if this error came from comparison.
-    #[must_use]
-    pub const fn check(self) -> Option<DecodeLimitCheck> {
-        match self {
-            Self::LimitExceeded { check } => Some(check),
-            _ => None,
-        }
-    }
-
-    /// Returns the arithmetic operation, if this error came from arithmetic.
-    #[must_use]
-    pub const fn op(self) -> Option<DecodeLimitOp> {
-        match self {
-            Self::ArithmeticOverflow { op, .. } => Some(op),
-            _ => None,
-        }
-    }
-
-    /// Returns the left arithmetic operand, if this error came from arithmetic.
-    #[must_use]
-    pub const fn left(self) -> Option<u64> {
-        match self {
-            Self::ArithmeticOverflow { left, .. } => Some(left),
-            _ => None,
-        }
-    }
-
-    /// Returns the right arithmetic operand, if this error came from arithmetic.
-    #[must_use]
-    pub const fn right(self) -> Option<u64> {
-        match self {
-            Self::ArithmeticOverflow { right, .. } => Some(right),
-            _ => None,
-        }
-    }
-
-    /// Returns the actual value, if this error carries one.
-    #[must_use]
-    pub const fn actual(self) -> Option<u64> {
-        match self {
+            Self::ArithmeticOverflow { name, .. } | Self::HostAllocationTooLarge { name, .. } => name,
+        };
+        /// Returns the failed limit check, if this error came from comparison.
+        check -> Option<DecodeLimitCheck> : |s| match s { Self::LimitExceeded { check } => Some(check), _ => None };
+        /// Returns the arithmetic operation, if this error came from arithmetic.
+        op -> Option<DecodeLimitOp> : |s| match s { Self::ArithmeticOverflow { op, .. } => Some(op), _ => None };
+        /// Returns the left arithmetic operand, if this error came from arithmetic.
+        left -> Option<u64> : |s| match s { Self::ArithmeticOverflow { left, .. } => Some(left), _ => None };
+        /// Returns the right arithmetic operand, if this error came from arithmetic.
+        right -> Option<u64> : |s| match s { Self::ArithmeticOverflow { right, .. } => Some(right), _ => None };
+        /// Returns the actual value, if this error carries one.
+        actual -> Option<u64> : |s| match s {
             Self::LimitExceeded { check } => Some(check.actual()),
             Self::HostAllocationTooLarge { actual, .. } => Some(actual),
             Self::ArithmeticOverflow { .. } => None,
-        }
+        };
     }
 }
 

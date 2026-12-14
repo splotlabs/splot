@@ -1128,6 +1128,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_temporal() {

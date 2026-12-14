@@ -742,7 +742,7 @@ pub struct PositionedLumaCoeffBlock {
 }
 
 impl PositionedLumaCoeffBlock {
-    pub(crate) fn new(
+    pub fn new(
         x: usize,
         y: usize,
         tx_size: usize,
@@ -822,7 +822,7 @@ fn coeff_ctx_err(source: TileCoeffStateError) -> GeneralIntraResidualError {
     GeneralIntraResidualError::CoeffContextState { source }
 }
 
-pub(crate) fn luma_partition_record_fills_block(
+pub fn luma_partition_record_fills_block(
     block_fills_residual: bool,
     record_count: usize,
     record: LumaTransformPartitionRecord,
@@ -832,7 +832,7 @@ pub(crate) fn luma_partition_record_fills_block(
     block_fills_residual && record_count == 1 && record.x == start_x && record.y == start_y
 }
 
-pub(crate) fn luma_transform_record_starts_in_frame(
+pub fn luma_transform_record_starts_in_frame(
     record: &LumaTransformPartitionRecord,
     frame_width: usize,
     frame_height: usize,
@@ -845,7 +845,7 @@ pub struct LumaTransformPartitionRecord {
     pub x: usize,
     pub y: usize,
     pub tx_size: usize,
-    pub(crate) middle: bool,
+    pub middle: bool,
 }
 
 pub(crate) fn read_intra_luma_tx_partition(
@@ -1633,17 +1633,6 @@ fn inter_ist_can_read_sec_tx(
 
 const fn intra_ist_can_read_sec_tx_type(luma_tx_type: usize) -> bool {
     matches!(luma_tx_type, DCT_DCT | ADST_ADST)
-}
-
-pub fn intra_ist_most_probable_stx_selector(
-    tx_size: usize,
-    luma_tx_type: usize,
-) -> Result<TileCdfSelector, GeneralIntraResidualError> {
-    Ok(if most_probable_stx_uses_adst(tx_size, luma_tx_type)? {
-        TileCdfSelector::MostProbableStxSetAdst
-    } else {
-        TileCdfSelector::MostProbableStxSet
-    })
 }
 
 fn most_probable_stx_uses_adst(

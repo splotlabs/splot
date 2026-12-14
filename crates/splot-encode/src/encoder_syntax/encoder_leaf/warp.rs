@@ -346,7 +346,7 @@ impl EncoderInterTile {
             false,
             parsed,
         );
-        prediction::reconstruct_pure_inter_block_u16(
+        prediction::reconstruct_pure_inter_block(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &placed,

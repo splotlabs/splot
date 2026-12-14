@@ -151,6 +151,10 @@ impl SbRowWindow {
         1 << self.sb_h4_log2
     }
 
+    pub(crate) const fn is_windowed(&self) -> bool {
+        self.windowed
+    }
+
     pub(crate) const fn plane_rows(&self) -> usize {
         if self.windowed {
             (1 << self.sb_h4_log2) + SB_ROW_WINDOW_ABOVE_ROWS

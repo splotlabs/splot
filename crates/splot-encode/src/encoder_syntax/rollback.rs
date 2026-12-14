@@ -361,10 +361,7 @@ struct WholeState {
         splot_decode::codec_shared::prediction::inter::WarpParamBank,
         Vec<Option<[i32; 6]>>,
     )>,
-    intrabc: Option<(
-        splot_decode::codec_shared::filters::wienerns_lr::intrabc_records::TileIntrabcPreludeState,
-        Vec<Option<splot_decode::codec_shared::prediction::inter::MotionVector>>,
-    )>,
+    intrabc: Option<Vec<Option<splot_decode::codec_shared::prediction::inter::MotionVector>>>,
 }
 
 impl IntraTileSyntax {

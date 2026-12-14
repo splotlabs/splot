@@ -37,52 +37,136 @@ fn reset(
 }
 
 #[test]
-fn transform_block_state_is_zero_initialized_and_row_major() {
+fn update_after_coeffs_writes_above_and_left_ranges_only() {
+    let mut state =
+        TileCoeffContextState::new_for_tile_chroma(0..5, 0..6, ChromaFormatIdc::Yuv444).unwrap();
+    state.update_after_coeffs(update(0, 2, 1, 3, 2)).unwrap();
+    assert_eq!(state.above_level(0).unwrap(), &[0, 0, 4, 4, 4, 0]);
+    assert_eq!(state.above_dc(0).unwrap(), &[0, 0, 2, 2, 2, 0]);
+    assert_eq!(state.left_level(0).unwrap(), &[0, 4, 4, 0, 0]);
+    assert_eq!(state.left_dc(0).unwrap(), &[0, 2, 2, 0, 0]);
+    assert_eq!(state.above_level(1).unwrap(), &[0, 0, 0, 0, 0, 0]);
+    assert_eq!(state.left_dc(2).unwrap(), &[0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn update_after_coeffs_rejects_bad_facts_without_mutation() {
+    use TileCoeffStateError as E;
+    let mut state =
+        TileCoeffContextState::new_for_tile_chroma(0..2, 0..2, ChromaFormatIdc::Yuv444).unwrap();
+    let before = state.clone();
+    let mut check = |upd, pred: fn(&E) -> bool| {
+        assert!(pred(&state.update_after_coeffs(upd).unwrap_err()));
+        assert_eq!(state, before);
+    };
+    check(update(3, 0, 0, 1, 1), |e| {
+        matches!(e, E::InvalidPlane { plane: 3 })
+    });
+    check(
+        CoeffContextUpdate {
+            dc_category: 3,
+            ..update(0, 0, 0, 1, 1)
+        },
+        |e| matches!(e, E::InvalidDcCategory { dc_category: 3 }),
+    );
+    check(update(0, 2, 0, 1, 1), |e| {
+        matches!(
+            e,
+            E::ContextRangeOutOfBounds {
+                context: "above",
+                start: 2,
+                end: 3,
+                len: 2
+            }
+        )
+    });
+    check(update(0, 0, 2, 1, 1), |e| {
+        matches!(
+            e,
+            E::ContextRangeOutOfBounds {
+                context: "left",
+                start: 2,
+                end: 3,
+                len: 2
+            }
+        )
+    });
+    check(update(0, 0, 0, 0, 1), |e| {
+        matches!(e, E::EmptyContextRange { axis: "columns" })
+    });
+    check(update(0, 0, 0, 1, 0), |e| {
+        matches!(e, E::EmptyContextRange { axis: "rows" })
+    });
+    check(update(0, 1, 0, usize::MAX, 1), |e| {
+        matches!(
+            e,
+            E::CoordinateOverflow {
+                coordinate: "above",
+                base: 1,
+                offset: usize::MAX
+            }
+        )
+    });
+    check(update(0, 0, 1, 1, usize::MAX), |e| {
+        matches!(
+            e,
+            E::CoordinateOverflow {
+                coordinate: "left",
+                base: 1,
+                offset: usize::MAX
+            }
+        )
+    });
+}
+
+#[test]
+fn transform_coeff_block_state_layout_reuse_and_bounds() {
     let mut state = TransformCoeffBlockState::new(4, 3).unwrap();
     let stride = state.level_stride();
     let padded_len = stride * (3 + LEVEL_GRID_PAD);
-
-    assert_eq!(state.width(), 4);
-    assert_eq!(state.height(), 3);
-    assert_eq!(stride, LEVEL_STRIDE);
-    assert!(state.level().iter().all(|&level| level == 0));
-    assert!(state.quant_sign.is_empty());
+    assert_eq!(
+        (state.width(), state.height(), stride),
+        (4, 3, LEVEL_STRIDE)
+    );
+    assert!(state.level().iter().all(|&l| l == 0) && state.quant_sign.is_empty());
     assert_eq!(state.quant_sign(), vec![0; padded_len].as_slice());
 
     state.set_level(2, 1, 7).unwrap();
     state.set_quant_sign(2, 1, -1).unwrap();
-
     assert!(!state.quant_sign.is_empty());
-    assert_eq!(state.level_at(2, 1).unwrap(), 7);
-    assert_eq!(state.quant_sign_at(2, 1).unwrap(), -1);
-    assert_eq!(state.level()[2 * stride + 1], 7);
-    assert_eq!(state.quant_sign()[2 * stride + 1], -1);
-}
+    assert_eq!(
+        (
+            state.level_at(2, 1).unwrap(),
+            state.quant_sign_at(2, 1).unwrap()
+        ),
+        (7, -1)
+    );
+    assert_eq!(
+        (
+            state.level()[2 * stride + 1],
+            state.quant_sign()[2 * stride + 1]
+        ),
+        (7, -1)
+    );
 
-#[test]
-fn transform_block_state_reuse_after_larger_block_zeroes_whole_grid() {
     let mut large = TransformCoeffBlockState::new(32, 32).unwrap();
     large.set_level(31, 31, 5).unwrap();
     drop(large);
-    let small = TransformCoeffBlockState::new(4, 4).unwrap();
-    assert!(small.level().iter().all(|&level| level == 0));
-}
+    assert!(
+        TransformCoeffBlockState::new(4, 4)
+            .unwrap()
+            .level()
+            .iter()
+            .all(|&l| l == 0)
+    );
 
-#[test]
-fn transform_block_fsc_state_allocates_zeroed_quant_sign() {
-    let mut state = TransformCoeffBlockState::new(4, 3).unwrap();
-    let padded_len = state.level_stride() * (3 + LEVEL_GRID_PAD);
-    state.quant_sign.reserve(padded_len);
-    let retained = state.quant_sign.as_ptr();
-    state.ensure_quant_sign();
-    assert_eq!(state.quant_sign.as_ptr(), retained);
+    let mut fsc = TransformCoeffBlockState::new(4, 3).unwrap();
+    fsc.quant_sign.reserve(padded_len);
+    let ptr = fsc.quant_sign.as_ptr();
+    fsc.ensure_quant_sign();
+    assert_eq!(fsc.quant_sign.as_ptr(), ptr);
+    assert_eq!(fsc.quant_sign, vec![0; padded_len]);
 
-    assert_eq!(state.quant_sign, vec![0; padded_len]);
-    assert_eq!(state.quant_sign(), vec![0; padded_len].as_slice());
-}
-
-#[test]
-fn transform_block_state_rejects_invalid_extents_and_coordinates() {
     assert!(matches!(
         TransformCoeffBlockState::new(0, 4).unwrap_err(),
         TileCoeffStateError::InvalidAdjustedTransformExtent {
@@ -97,10 +181,9 @@ fn transform_block_state_rejects_invalid_extents_and_coordinates() {
             value: 33
         }
     ));
-
-    let mut state = TransformCoeffBlockState::new(4, 4).unwrap();
+    let mut b = TransformCoeffBlockState::new(4, 4).unwrap();
     assert!(matches!(
-        state.level_at(4, 0).unwrap_err(),
+        b.level_at(4, 0).unwrap_err(),
         TileCoeffStateError::TransformCoordinateOutOfBounds {
             row: 4,
             col: 0,
@@ -109,7 +192,7 @@ fn transform_block_state_rejects_invalid_extents_and_coordinates() {
         }
     ));
     assert!(matches!(
-        state.set_quant_sign(4, 0, 1).unwrap_err(),
+        b.set_quant_sign(4, 0, 1).unwrap_err(),
         TileCoeffStateError::TransformCoordinateOutOfBounds {
             row: 4,
             col: 0,
@@ -117,313 +200,126 @@ fn transform_block_state_rejects_invalid_extents_and_coordinates() {
             width: 4
         }
     ));
-    assert!(state.quant_sign.is_empty());
-}
+    assert!(b.quant_sign.is_empty());
 
-#[test]
-fn allocation_accounting_covers_transform_and_context_lines() {
     assert_eq!(TransformCoeffBlockState::allocation(32, 32).unwrap(), 1024);
-
     assert!(TileCoeffContextState::allocation(6, 8).is_ok());
 }
 
 #[test]
-fn maximum_frame_dimensions_fit_coefficient_context_state() {
-    let max_frame_dimension = 1_usize << 16;
-    let max_mi_dimension = 2 * ((max_frame_dimension + 7) >> 3);
+fn tile_coeff_context_init_clipping_overhang_and_reset() {
+    let max_mi = 2 * (((1_usize << 16) + 7) >> 3);
     for chroma in [
         ChromaFormatIdc::Monochrome,
         ChromaFormatIdc::Yuv420,
         ChromaFormatIdc::Yuv422,
         ChromaFormatIdc::Yuv444,
     ] {
-        assert!(
-            TileCoeffContextState::new_for_tile_chroma(
-                0..max_mi_dimension,
-                0..max_mi_dimension,
-                chroma,
-            )
-            .is_ok()
-        );
+        assert!(TileCoeffContextState::new_for_tile_chroma(0..max_mi, 0..max_mi, chroma).is_ok());
     }
-}
 
-#[test]
-fn tile_context_state_initializes_three_zero_planes() {
-    let state =
+    let z =
         TileCoeffContextState::new_for_tile_chroma(0..2, 0..3, ChromaFormatIdc::Yuv444).unwrap();
-    for plane in 0..3 {
-        assert_eq!(state.above_level(plane).unwrap(), &[0, 0, 0]);
-        assert_eq!(state.left_level(plane).unwrap(), &[0, 0]);
-        assert_eq!(state.above_dc(plane).unwrap(), &[0, 0, 0]);
-        assert_eq!(state.left_dc(plane).unwrap(), &[0, 0]);
+    for p in 0..3 {
+        assert_eq!(z.above_level(p).unwrap(), &[0, 0, 0]);
+        assert_eq!(z.above_dc(p).unwrap(), &[0, 0, 0]);
+        assert_eq!(z.left_level(p).unwrap(), &[0, 0]);
+        assert_eq!(z.left_dc(p).unwrap(), &[0, 0]);
     }
-}
 
-#[test]
-fn update_after_coeffs_writes_above_and_left_ranges_only() {
-    let mut state =
-        TileCoeffContextState::new_for_tile_chroma(0..5, 0..6, ChromaFormatIdc::Yuv444).unwrap();
-
-    state.update_after_coeffs(update(0, 2, 1, 3, 2)).unwrap();
-
-    assert_eq!(state.above_level(0).unwrap(), &[0, 0, 4, 4, 4, 0]);
-    assert_eq!(state.above_dc(0).unwrap(), &[0, 0, 2, 2, 2, 0]);
-    assert_eq!(state.left_level(0).unwrap(), &[0, 4, 4, 0, 0]);
-    assert_eq!(state.left_dc(0).unwrap(), &[0, 2, 2, 0, 0]);
-    assert_eq!(state.above_level(1).unwrap(), &[0, 0, 0, 0, 0, 0]);
-    assert_eq!(state.left_dc(2).unwrap(), &[0, 0, 0, 0, 0]);
-}
-
-#[test]
-fn chroma_context_updates_clip_to_subsampled_plane_edges() {
-    let mut state =
+    let mut sub =
         TileCoeffContextState::new_for_tile_chroma(0..72, 0..88, ChromaFormatIdc::Yuv420).unwrap();
+    sub.update_after_coeffs(update(1, 32, 0, 16, 8)).unwrap();
+    assert_eq!(sub.above_level(1).unwrap().len(), 44);
+    assert!(sub.above_level(1).unwrap()[32..44].iter().all(|&v| v == 4));
+    assert_eq!(sub.left_level(1).unwrap().len(), 36);
+    assert!(sub.left_level(1).unwrap()[0..8].iter().all(|&v| v == 4));
 
-    state.update_after_coeffs(update(1, 32, 0, 16, 8)).unwrap();
-
-    let above = state.above_level(1).unwrap();
-    assert_eq!(above.len(), 44);
-    assert!(above[32..44].iter().all(|&value| value == 4));
-    let left = state.left_level(1).unwrap();
-    assert_eq!(left.len(), 36);
-    assert!(left[0..8].iter().all(|&value| value == 4));
-}
-
-#[test]
-fn tile_coefficient_context_translates_absolute_coordinates() {
-    let mut state =
+    let mut abs =
         TileCoeffContextState::new_for_tile_chroma(4..8, 8..12, ChromaFormatIdc::Yuv420).unwrap();
-    state.update_after_coeffs(update(0, 9, 5, 2, 2)).unwrap();
-    assert_eq!(state.above_level(0).unwrap(), &[0, 4, 4, 0]);
-    assert_eq!(state.left_level(0).unwrap(), &[0, 4, 4, 0]);
-    assert_eq!(state.above_level(1).unwrap().len(), 2);
-    assert_eq!(state.left_level(1).unwrap().len(), 2);
-}
+    abs.update_after_coeffs(update(0, 9, 5, 2, 2)).unwrap();
+    assert_eq!(abs.above_level(0).unwrap(), &[0, 4, 4, 0]);
+    assert_eq!(abs.left_level(0).unwrap(), &[0, 4, 4, 0]);
+    assert_eq!(
+        (
+            abs.above_level(1).unwrap().len(),
+            abs.left_level(1).unwrap().len()
+        ),
+        (2, 2)
+    );
 
-#[test]
-fn update_after_coeffs_rejects_bad_facts_without_mutation() {
-    let mut state =
-        TileCoeffContextState::new_for_tile_chroma(0..2, 0..2, ChromaFormatIdc::Yuv444).unwrap();
-    let before = state.clone();
-
-    assert!(matches!(
-        state
-            .update_after_coeffs(update(3, 0, 0, 1, 1))
-            .unwrap_err(),
-        TileCoeffStateError::InvalidPlane { plane: 3 }
-    ));
-    assert_eq!(state, before);
-
-    assert!(matches!(
-        state
-            .update_after_coeffs(CoeffContextUpdate {
-                dc_category: 3,
-                ..update(0, 0, 0, 1, 1)
-            })
-            .unwrap_err(),
-        TileCoeffStateError::InvalidDcCategory { dc_category: 3 }
-    ));
-    assert_eq!(state, before);
-
-    assert!(matches!(
-        state
-            .update_after_coeffs(update(0, 2, 0, 1, 1))
-            .unwrap_err(),
-        TileCoeffStateError::ContextRangeOutOfBounds {
-            context: "above",
-            start: 2,
-            end: 3,
-            len: 2
-        }
-    ));
-    assert_eq!(state, before);
-
-    assert!(matches!(
-        state
-            .update_after_coeffs(update(0, 0, 2, 1, 1))
-            .unwrap_err(),
-        TileCoeffStateError::ContextRangeOutOfBounds {
-            context: "left",
-            start: 2,
-            end: 3,
-            len: 2
-        }
-    ));
-    assert_eq!(state, before);
-
-    assert!(matches!(
-        state
-            .update_after_coeffs(update(0, 0, 0, 0, 1))
-            .unwrap_err(),
-        TileCoeffStateError::EmptyContextRange { axis: "columns" }
-    ));
-    assert_eq!(state, before);
-
-    assert!(matches!(
-        state
-            .update_after_coeffs(update(0, 0, 0, 1, 0))
-            .unwrap_err(),
-        TileCoeffStateError::EmptyContextRange { axis: "rows" }
-    ));
-    assert_eq!(state, before);
-
-    assert!(matches!(
-        state
-            .update_after_coeffs(update(0, 1, 0, usize::MAX, 1))
-            .unwrap_err(),
-        TileCoeffStateError::CoordinateOverflow {
-            coordinate: "above",
-            base: 1,
-            offset: usize::MAX,
-        }
-    ));
-    assert_eq!(state, before);
-
-    assert!(matches!(
-        state
-            .update_after_coeffs(update(0, 0, 1, 1, usize::MAX))
-            .unwrap_err(),
-        TileCoeffStateError::CoordinateOverflow {
-            coordinate: "left",
-            base: 1,
-            offset: usize::MAX,
-        }
-    ));
-    assert_eq!(state, before);
-}
-
-#[test]
-fn update_after_coeffs_clamps_bottom_edge_overhang_to_on_tile_rows() {
-    let mi_rows = 270;
-    let mi_cols = 480;
-    let mut state =
-        TileCoeffContextState::new_for_tile_chroma(0..mi_rows, 0..mi_cols, ChromaFormatIdc::Yuv444)
+    let mut bot =
+        TileCoeffContextState::new_for_tile_chroma(0..270, 0..480, ChromaFormatIdc::Yuv444)
             .unwrap();
-    let y4 = mi_rows - 14;
-
-    state
-        .update_after_coeffs(CoeffContextUpdate {
-            plane: 0,
-            x4: 0,
-            y4,
-            w4: 16,
-            h4: 16,
-            cul_level: 3,
-            dc_category: 2,
-        })
-        .unwrap();
-
-    let left_level = state.left_level(0).unwrap();
-    assert_eq!(left_level.len(), mi_rows);
-    for (row, &value) in left_level.iter().enumerate() {
-        let expected = if (y4..mi_rows).contains(&row) { 3 } else { 0 };
-        assert_eq!(value, expected, "left_level[{row}]");
+    bot.update_after_coeffs(CoeffContextUpdate {
+        plane: 0,
+        x4: 0,
+        y4: 256,
+        w4: 16,
+        h4: 16,
+        cul_level: 3,
+        dc_category: 2,
+    })
+    .unwrap();
+    let bot_left_level = bot.left_level(0).unwrap();
+    let bot_left_dc = bot.left_dc(0).unwrap();
+    assert_eq!((bot_left_level.len(), bot_left_dc.len()), (270, 270));
+    for (r, (&lv, &dc)) in bot_left_level.iter().zip(bot_left_dc.iter()).enumerate() {
+        assert_eq!((lv, dc), if r >= 256 { (3, 2) } else { (0, 0) });
     }
-    let left_dc = state.left_dc(0).unwrap();
-    for (row, &value) in left_dc.iter().enumerate() {
-        let expected = if (y4..mi_rows).contains(&row) { 2 } else { 0 };
-        assert_eq!(value, expected, "left_dc[{row}]");
-    }
-    assert!(state.above_level(0).unwrap()[..16].iter().all(|&v| v == 3));
-    assert_eq!(state.above_level(0).unwrap()[16], 0);
-}
+    assert!(
+        bot.above_level(0).unwrap()[..16].iter().all(|&v| v == 3)
+            && bot.above_level(0).unwrap()[16] == 0
+    );
 
-#[test]
-fn update_after_coeffs_clamps_right_edge_overhang_to_on_tile_cols() {
-    let mi_rows = 270;
-    let mi_cols = 480;
-    let mut state =
-        TileCoeffContextState::new_for_tile_chroma(0..mi_rows, 0..mi_cols, ChromaFormatIdc::Yuv444)
+    let mut rgt =
+        TileCoeffContextState::new_for_tile_chroma(0..270, 0..480, ChromaFormatIdc::Yuv444)
             .unwrap();
-    let x4 = mi_cols - 14;
-
-    state
-        .update_after_coeffs(CoeffContextUpdate {
-            plane: 0,
-            x4,
-            y4: 0,
-            w4: 16,
-            h4: 16,
-            cul_level: 4,
-            dc_category: 1,
-        })
-        .unwrap();
-
-    let above_level = state.above_level(0).unwrap();
-    assert_eq!(above_level.len(), mi_cols);
-    for (col, &value) in above_level.iter().enumerate() {
-        let expected = if (x4..mi_cols).contains(&col) { 4 } else { 0 };
-        assert_eq!(value, expected, "above_level[{col}]");
+    rgt.update_after_coeffs(CoeffContextUpdate {
+        plane: 0,
+        x4: 466,
+        y4: 0,
+        w4: 16,
+        h4: 16,
+        cul_level: 4,
+        dc_category: 1,
+    })
+    .unwrap();
+    let rgt_above_level = rgt.above_level(0).unwrap();
+    assert_eq!(rgt_above_level.len(), 480);
+    for (c, &lv) in rgt_above_level.iter().enumerate() {
+        assert_eq!(lv, if c >= 466 { 4 } else { 0 });
     }
-    assert!(state.left_level(0).unwrap()[..16].iter().all(|&v| v == 4));
-    assert_eq!(state.left_level(0).unwrap()[16], 0);
-}
+    assert!(
+        rgt.left_level(0).unwrap()[..16].iter().all(|&v| v == 4)
+            && rgt.left_level(0).unwrap()[16] == 0
+    );
 
-/// § 5.20.4 `reset_block_context` clears the block's plane extent, so a reset
-/// shifts only the axes the chroma format subsamples: 4:2:0 halves both, while
-/// 4:2:2 halves columns alone and must still clear every row the block covers.
-#[test]
-fn reset_block_context_plane_shifts_only_the_subsampled_axes() {
-    for (sub_x, sub_y, left_level, left_dc) in [
+    for (sub_x, sub_y, left_lv, left_dc) in [
         (1, 1, [4, 0, 0, 4, 4, 4], [2, 0, 0, 2, 2, 2]),
         (1, 0, [4, 4, 0, 0, 0, 0], [2, 2, 0, 0, 0, 0]),
     ] {
-        let mut state =
+        let mut st =
             TileCoeffContextState::new_for_tile_chroma(0..6, 0..8, ChromaFormatIdc::Yuv444)
                 .unwrap();
-        state
-            .update_after_coeffs(CoeffContextUpdate {
-                plane: 1,
-                x4: 0,
-                y4: 0,
-                w4: 8,
-                h4: 6,
-                cul_level: 4,
-                dc_category: 2,
-            })
+        st.update_after_coeffs(update(1, 0, 0, 8, 6)).unwrap();
+        st.reset_block_context_plane(reset(1, 2, 2, 4, 4, sub_x, sub_y))
             .unwrap();
-
-        state
-            .reset_block_context_plane(reset(1, 2, 2, 4, 4, sub_x, sub_y))
-            .unwrap();
-
-        let axes = format!("sub=({sub_x},{sub_y})");
-        assert_eq!(
-            state.above_level(1).unwrap(),
-            &[4, 0, 0, 4, 4, 4, 4, 4],
-            "{axes}"
-        );
-        assert_eq!(
-            state.above_dc(1).unwrap(),
-            &[2, 0, 0, 2, 2, 2, 2, 2],
-            "{axes}"
-        );
-        assert_eq!(state.left_level(1).unwrap(), &left_level, "{axes}");
-        assert_eq!(state.left_dc(1).unwrap(), &left_dc, "{axes}");
+        assert_eq!(st.above_level(1).unwrap(), &[4, 0, 0, 4, 4, 4, 4, 4]);
+        assert_eq!(st.above_dc(1).unwrap(), &[2, 0, 0, 2, 2, 2, 2, 2]);
+        assert_eq!(st.left_level(1).unwrap(), &left_lv);
+        assert_eq!(st.left_dc(1).unwrap(), &left_dc);
     }
-}
 
-#[test]
-fn reset_block_context_plane_handles_empty_shifted_range() {
-    let mut state =
+    let mut empty_r =
         TileCoeffContextState::new_for_tile_chroma(0..2, 0..2, ChromaFormatIdc::Yuv444).unwrap();
-
-    state
+    empty_r
         .reset_block_context_plane(reset(2, 0, 0, 1, 1, 1, 1))
         .unwrap();
-
-    assert_eq!(state.above_level(2).unwrap(), &[0, 0]);
-    assert_eq!(state.left_dc(2).unwrap(), &[0, 0]);
-}
-
-#[test]
-fn reset_block_context_plane_rejects_overflow_and_bad_subsampling() {
-    let mut state =
-        TileCoeffContextState::new_for_tile_chroma(0..2, 0..2, ChromaFormatIdc::Yuv444).unwrap();
-
+    assert_eq!(empty_r.above_level(2).unwrap(), &[0, 0]);
+    assert_eq!(empty_r.left_dc(2).unwrap(), &[0, 0]);
     assert!(matches!(
-        state
+        empty_r
             .reset_block_context_plane(reset(0, usize::MAX, 0, 1, 1, 0, 0))
             .unwrap_err(),
         TileCoeffStateError::CoordinateOverflow {
@@ -433,7 +329,7 @@ fn reset_block_context_plane_rejects_overflow_and_bad_subsampling() {
         }
     ));
     assert!(matches!(
-        state
+        empty_r
             .reset_block_context_plane(reset(0, 0, 0, 1, 1, 2, 0))
             .unwrap_err(),
         TileCoeffStateError::InvalidSubsampling {
@@ -441,60 +337,39 @@ fn reset_block_context_plane_rejects_overflow_and_bad_subsampling() {
             value: 2
         }
     ));
-}
 
-#[test]
-fn reset_block_context_plane_clamps_bottom_and_right_edge_overhang() {
-    let mi_rows = 270;
-    let mi_cols = 16;
-    let mut state =
-        TileCoeffContextState::new_for_tile_chroma(0..mi_rows, 0..mi_cols, ChromaFormatIdc::Yuv444)
-            .unwrap();
-    state.above[0].fill(7 | 3 << DC_CATEGORY_SHIFT);
-    state.left[0].fill(7 | 3 << DC_CATEGORY_SHIFT);
-
-    state
-        .reset_block_context_plane(reset(0, 0, 256, 16, 16, 0, 0))
+    let mut ov =
+        TileCoeffContextState::new_for_tile_chroma(0..270, 0..16, ChromaFormatIdc::Yuv444).unwrap();
+    ov.above[0].fill(7 | 3 << DC_CATEGORY_SHIFT);
+    ov.left[0].fill(7 | 3 << DC_CATEGORY_SHIFT);
+    ov.reset_block_context_plane(reset(0, 0, 256, 16, 16, 0, 0))
         .unwrap();
-
-    assert!(state.above_level(0).unwrap().iter().all(|&v| v == 0));
-    assert!(state.above_dc(0).unwrap().iter().all(|&v| v == 0));
-    let left_level = state.left_level(0).unwrap();
-    for (row, &value) in left_level.iter().enumerate() {
-        let expected = if (256..mi_rows).contains(&row) { 0 } else { 7 };
-        assert_eq!(value, expected, "left_level[{row}]");
+    assert!(
+        ov.above_level(0).unwrap().iter().all(|&v| v == 0)
+            && ov.above_dc(0).unwrap().iter().all(|&v| v == 0)
+    );
+    for (r, (lv, dc)) in ov
+        .left_level(0)
+        .unwrap()
+        .into_iter()
+        .zip(ov.left_dc(0).unwrap())
+        .enumerate()
+    {
+        assert_eq!((lv, dc), if r >= 256 { (0, 0) } else { (7, 3) });
     }
-    let left_dc = state.left_dc(0).unwrap();
-    for (row, &value) in left_dc.iter().enumerate() {
-        let expected = if (256..mi_rows).contains(&row) { 0 } else { 3 };
-        assert_eq!(value, expected, "left_dc[{row}]");
-    }
-}
 
-#[test]
-fn reset_block_context_plane_clamps_right_edge_only() {
-    let mi_rows = 8;
-    let mi_cols = 8;
-    let mut state =
-        TileCoeffContextState::new_for_tile_chroma(0..mi_rows, 0..mi_cols, ChromaFormatIdc::Yuv444)
-            .unwrap();
-    state.above[0].fill(5 | 1 << DC_CATEGORY_SHIFT);
-
-    state
-        .reset_block_context_plane(reset(0, 6, 0, 4, 1, 0, 0))
+    let mut ro =
+        TileCoeffContextState::new_for_tile_chroma(0..8, 0..8, ChromaFormatIdc::Yuv444).unwrap();
+    ro.above[0].fill(5 | 1 << DC_CATEGORY_SHIFT);
+    ro.reset_block_context_plane(reset(0, 6, 0, 4, 1, 0, 0))
         .unwrap();
+    assert_eq!(ro.above_level(0).unwrap(), &[5, 5, 5, 5, 5, 5, 0, 0]);
+    assert_eq!(ro.above_dc(0).unwrap(), &[1, 1, 1, 1, 1, 1, 0, 0]);
 
-    assert_eq!(state.above_level(0).unwrap(), &[5, 5, 5, 5, 5, 5, 0, 0]);
-    assert_eq!(state.above_dc(0).unwrap(), &[1, 1, 1, 1, 1, 1, 0, 0]);
-}
-
-#[test]
-fn reset_block_context_plane_rejects_out_of_frame_origin() {
-    let mut state =
+    let mut oob =
         TileCoeffContextState::new_for_tile_chroma(0..4, 0..4, ChromaFormatIdc::Yuv444).unwrap();
     assert!(matches!(
-        state
-            .reset_block_context_plane(reset(0, 4, 0, 1, 1, 0, 0))
+        oob.reset_block_context_plane(reset(0, 4, 0, 1, 1, 0, 0))
             .unwrap_err(),
         TileCoeffStateError::ContextRangeOutOfBounds {
             context: "above reset",
@@ -504,8 +379,7 @@ fn reset_block_context_plane_rejects_out_of_frame_origin() {
         }
     ));
     assert!(matches!(
-        state
-            .reset_block_context_plane(reset(0, 0, 4, 1, 1, 0, 0))
+        oob.reset_block_context_plane(reset(0, 0, 4, 1, 1, 0, 0))
             .unwrap_err(),
         TileCoeffStateError::ContextRangeOutOfBounds {
             context: "left reset",
@@ -514,10 +388,7 @@ fn reset_block_context_plane_rejects_out_of_frame_origin() {
             ..
         }
     ));
-}
 
-#[test]
-fn rejects_empty_tile_context_dimensions_and_invalid_plane_views() {
     assert!(matches!(
         TileCoeffContextState::new_for_tile_chroma(0..0, 0..1, ChromaFormatIdc::Yuv444)
             .unwrap_err(),
@@ -526,11 +397,11 @@ fn rejects_empty_tile_context_dimensions_and_invalid_plane_views() {
             mi_cols: 1
         }
     ));
-
-    let state =
-        TileCoeffContextState::new_for_tile_chroma(0..1, 0..1, ChromaFormatIdc::Yuv444).unwrap();
     assert!(matches!(
-        state.above_dc(3).unwrap_err(),
+        TileCoeffContextState::new_for_tile_chroma(0..1, 0..1, ChromaFormatIdc::Yuv444)
+            .unwrap()
+            .above_dc(3)
+            .unwrap_err(),
         TileCoeffStateError::InvalidPlane { plane: 3 }
     ));
 }

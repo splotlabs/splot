@@ -235,53 +235,8 @@ pub(crate) fn is_active(
     gdf_config(core, block_grid, bit_depth, reference).map(|config| config.is_some())
 }
 
-/// The § 7.20.5 `err` of every enabled luma sample of a stripe whose `output` holds
-/// [`GDF_ERROR_BASE`] everywhere, written as `GDF_ERROR_BASE + err`.
 #[expect(clippy::too_many_arguments)]
-pub fn error_stripe(
-    backend: splot_core::simd::SimdBackend,
-    core: &FrameHeaderCore,
-    (deblocked_y, deblocked_stride): (&[u16], usize),
-    (cdef_y, cdef_stride): (&[u16], usize),
-    (output, output_stride): (&mut [u16], usize),
-    (width, frame_height, y, height): (usize, usize, usize, usize),
-    block_grid: Option<&GdfBlockGrid>,
-    bit_depth: BitDepth,
-    disable_loopfilters_across_tiles: bool,
-    reference: Option<GdfReferenceContext>,
-    bru_modes: Option<&super::bru::BruModeMap>,
-) -> Result<()> {
-    let sep_start = y.checked_mul(cdef_stride).ok_or_else(gdf_state_error)?;
-    let sep = cdef_y.get(sep_start..).ok_or_else(gdf_state_error)?;
-    apply_stripe(
-        backend,
-        core,
-        (width, frame_height, y, height, output_stride),
-        Some((sep, cdef_stride)),
-        output,
-        (block_grid, None),
-        bit_depth,
-        disable_loopfilters_across_tiles,
-        reference,
-        bru_modes,
-        true,
-        |src, row_y| {
-            let (plane, stride) = match src {
-                LoopRestorationSource::CurrFrame => (deblocked_y, deblocked_stride),
-                LoopRestorationSource::CdefFrame => (cdef_y, cdef_stride),
-            };
-            let start = row_y.checked_mul(stride)?;
-            plane.get(start..start.checked_add(width)?)
-        },
-    )
-}
-
-/// The base sample of [`error_stripe`]; every `err` table entry lies well inside
-/// `-GDF_ERROR_BASE..GDF_ERROR_BASE`.
-pub const GDF_ERROR_BASE: u16 = 1024;
-
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn apply_stripe<'a, T: ReconSample>(
+pub fn apply_stripe<'a, T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     core: &FrameHeaderCore,
     (width, frame_height, y, height, stride): (usize, usize, usize, usize, usize),
@@ -303,7 +258,7 @@ pub(crate) fn apply_stripe<'a, T: ReconSample>(
     };
     if error_mode {
         config.pix_scale = 1 << (12 - i32::from(bit_depth.bits()));
-        config.max_sample = 2 * GDF_ERROR_BASE as i32 - 1;
+        config.max_sample = 2 * 1024 - 1;
     }
     if height < 2 || !height.is_multiple_of(2) || width == 0 {
         return Err(gdf_state_error());

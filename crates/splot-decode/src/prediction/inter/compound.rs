@@ -246,7 +246,6 @@ pub const fn same_refs_compound_mode(compound_mode: u8) -> CompoundMode {
         COMPOUND_MODE_NEAR_NEARMV => CompoundMode::NearNear,
         1 => CompoundMode::NearNew,
         COMPOUND_MODE_SAME_REF_GLOBAL_GLOBALMV => CompoundMode::GlobalGlobal,
-        // The four-symbol § 5.20.7.6 alphabet leaves only NewNew (3).
         _ => CompoundMode::NewNew,
     }
 }
@@ -258,7 +257,6 @@ pub const fn non_joint_compound_mode(compound_mode: u8) -> CompoundMode {
         COMPOUND_MODE_NEAR_NEWMV => CompoundMode::NearNew,
         COMPOUND_MODE_NEW_NEARMV => CompoundMode::NewNear,
         COMPOUND_MODE_NEW_NEWMV => CompoundMode::NewNew,
-        // The five-symbol § 5.20.7.6 alphabet leaves only GlobalGlobal (3).
         _ => CompoundMode::GlobalGlobal,
     }
 }

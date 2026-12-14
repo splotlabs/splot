@@ -261,7 +261,8 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         }
     }
 
-    pub(crate) fn set_filter_records(&mut self, records: super::FrameFilterRecords) {
+    /// Attaches the frame-level deblock, skip, and restoration filter records collected during decoding.
+    pub fn set_filter_records(&mut self, records: super::FrameFilterRecords) {
         self.filter_records = records;
     }
     pub(crate) fn take_workspace(&mut self) -> Option<CurrentFrameWorkspace<T>> {
@@ -274,19 +275,24 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
     pub(crate) fn set_stage_capture(&mut self, capture: Option<Arc<BlockEvidenceState>>) {
         self.stage_capture = capture;
     }
-    pub(crate) fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
+    /// Sets the frame-matching CDEF unit grid, or `None` when CDEF is inactive.
+    pub fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
         self.cdef_grid = grid;
     }
-    pub(crate) fn set_ccso_grid(&mut self, grid: Option<Arc<crate::filters::ccso::CcsoUnitGrid>>) {
+    /// Sets the frame-matching CCSO unit grid, or `None` when CCSO is inactive.
+    pub fn set_ccso_grid(&mut self, grid: Option<Arc<crate::filters::ccso::CcsoUnitGrid>>) {
         self.ccso_grid = grid;
     }
-    pub(crate) fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
+    /// Sets the frame-matching GDF block grid, or `None` when GDF is inactive.
+    pub fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
         self.gdf_grid = grid;
     }
-    pub(crate) const fn set_cfl_ds_filter_index(&mut self, index: u8) {
+    /// Sets the CfL downsampling filter index applied during CCSO luma preparation.
+    pub const fn set_cfl_ds_filter_index(&mut self, index: u8) {
         self.cfl_ds_filter_index = index;
     }
-    pub(crate) const fn set_gdf_reference_context(
+    /// Sets the GDF reference-frame context, or `None` when GDF reference guidance is absent.
+    pub const fn set_gdf_reference_context(
         &mut self,
         context: Option<crate::filters::gdf::GdfReferenceContext>,
     ) {
@@ -435,7 +441,11 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         Ok(setup)
     }
 
-    pub(crate) fn into_filtered_frame(
+    /// Runs the full rolling loop-filter pipeline inline and returns the filtered frame with recycled records.
+    ///
+    /// When `writer` is `None`, the sink filters its owned workspace and returns `Some(frame)`.
+    /// When `writer` is `Some`, filtered planes are published into the writer slot and the returned frame is `None`.
+    pub fn into_filtered_frame(
         self,
         backend: SimdBackend,
         core: Arc<FrameHeaderCore>,
@@ -467,22 +477,6 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
 }
 
 impl WienerNsLrReconSink<u16> {
-    pub fn into_filtered_frame_u16(
-        self,
-        backend: SimdBackend,
-        core: Arc<FrameHeaderCore>,
-        disable_loopfilters_across_tiles: bool,
-        deblock_quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
-    ) -> FrozenFrame<u16> {
-        self.into_filtered_frame(
-            backend,
-            core,
-            disable_loopfilters_across_tiles,
-            deblock_quant_deltas,
-            None,
-        )
-    }
-
     /// Runs loop restoration alone over a workspace holding post-CDEF/CCSO samples
     /// while reading § 7.20.2 rows past each stripe (and lossless samples) from `deblocked`.
     pub fn into_restored_frame(

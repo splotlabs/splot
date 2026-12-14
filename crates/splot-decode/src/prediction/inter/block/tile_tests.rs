@@ -3,19 +3,25 @@
 
 //! Tile parse, reconstruction-state, and production-path determinism tests.
 
+use crate::bitstream::tile_payload::{BlockSize, TilePartitionCall};
 use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
 use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::*;
 
-fn malformed_tile_error(offset: ByteOffset) -> crate::DecodeError {
-    finish_tile_symbols(
-        SymbolDecoder::new(&[]).expect("empty payload initializes bounded decoder"),
-        offset,
-    )
-    .expect_err("empty payload must fail exit validation")
-}
+const ORDERHINT_WRAP_FIXTURE: &[u8] = include_bytes!(
+    "../../../../../../tests/conformance/vectors/valid/syn-orderhint-wrap-64x64.ivf"
+);
+const LARGE_INTER_FIXTURE: &[u8] = include_bytes!(
+    "../../../../../../tests/conformance/vectors/valid/syn-2frame-lr-switchable-768x256-8bit.ivf"
+);
+const TWO_TILE_INTER_FIXTURE: &[u8] = include_bytes!(
+    "../../../../../../tests/conformance/vectors/valid/syn-2tile-inter-128x64-q80.ivf"
+);
+const TEN_BIT_MULTIROW_FIXTURE: &[u8] = include_bytes!(
+    "../../../../../../tests/conformance/vectors/valid/syn-2frame-multirow-inter-64x256-10bit-q100.ivf"
+);
 
 fn assert_tile_payload_error(error: &crate::DecodeError, offset: ByteOffset) {
     assert!(matches!(
@@ -36,81 +42,86 @@ fn assert_invalid_tile_traversal(error: &crate::DecodeError) {
     ));
 }
 
-#[test]
-fn tile_symbol_exit_accepts_writer_output_and_reports_eof_as_malformed() {
-    let offset = ByteOffset::new(37);
-    let payload = SymbolEncoder::new()
-        .finish()
-        .expect("empty symbol stream must finalize")
-        .into_bytes();
-    finish_tile_symbols(
-        SymbolDecoder::new(&payload).expect("writer output must initialize"),
-        offset,
+fn decode_hashes(bytes: &[u8], threads: usize) -> Vec<String> {
+    crate::pipeline::decode_frames_from_plan_on_threads(
+        bytes,
+        &crate::DecodeOptions::default(),
+        threads,
     )
-    .expect("writer output must pass exit validation");
-    assert_tile_payload_error(&malformed_tile_error(offset), offset);
+    .expect("decode")
+    .iter()
+    .map(|o| crate::test_support::sha256::picture_digest(o.as_picture_frame()))
+    .collect()
 }
 
-fn assert_terminal_failure_wins(precompute_first: bool) {
-    let mut failure = ReconRowFailure::default();
-    if precompute_first {
-        failure.record_precompute(
-            13,
-            crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into(),
+#[test]
+fn orderhint_wrap_fixture_decodes_identically_across_thread_counts() {
+    let single = decode_hashes(ORDERHINT_WRAP_FIXTURE, 1);
+    assert_eq!(single.len(), 121);
+    for threads in [4, 8, 10] {
+        assert_eq!(
+            single,
+            decode_hashes(ORDERHINT_WRAP_FIXTURE, threads),
+            "threads={threads}"
         );
     }
-    failure.record_terminal(crate::DecodeHeaderStateError::InvalidInterTileTraversalState.into());
-    failure.record_terminal(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
-    if !precompute_first {
-        failure.record_precompute(
-            11,
-            crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into(),
-        );
-    }
-    let terminal = failure.take_terminal().expect("terminal failure retained");
-    assert_invalid_tile_traversal(&terminal);
-    assert!(failure.take_precompute().is_none());
 }
 
 #[test]
-fn terminal_failure_cannot_be_overwritten_by_precompute_failure() {
-    assert_terminal_failure_wins(false);
-}
-
-#[test]
-fn terminal_failure_replaces_precompute_failure() {
-    assert_terminal_failure_wins(true);
-}
-
-#[test]
-fn tile_parser_walk_reuse_and_second_finish_are_typed_errors() {
-    let mut walk = TileParserWalk::Active(23);
-    assert_eq!(*walk.active_mut().expect("walk starts active"), 23);
-    assert_eq!(walk.finish().expect("active walk finishes once"), 23);
-
-    for error in [
-        walk.active_mut()
-            .expect_err("finished walk cannot be reused"),
-        walk.finish()
-            .expect_err("finished walk cannot finish twice"),
+fn multi_tile_and_multirow_fixtures_match_across_threads_and_corruption() {
+    for (fixture, frames, thread_counts) in [
+        (LARGE_INTER_FIXTURE, 2, &[2usize, 4][..]),
+        (TWO_TILE_INTER_FIXTURE, 2, &[2, 3, 4, 8, 10][..]),
+        (TEN_BIT_MULTIROW_FIXTURE, 2, &[2, 4][..]),
     ] {
-        assert_invalid_tile_traversal(&error);
+        let single = decode_hashes(fixture, 1);
+        assert_eq!(single.len(), frames);
+        for &threads in thread_counts {
+            assert_eq!(single, decode_hashes(fixture, threads));
+        }
+    }
+
+    let mut corrupted = TWO_TILE_INTER_FIXTURE.to_vec();
+    *corrupted.last_mut().unwrap() ^= u8::MAX;
+    let err_at = |t| {
+        crate::pipeline::decode_frames_from_plan_on_threads(
+            &corrupted,
+            &crate::DecodeOptions::default(),
+            t,
+        )
+        .unwrap_err()
+    };
+    let expected = err_at(1);
+    assert_tile_payload_error(&expected, ByteOffset::new(124));
+    for threads in [2, 3, 4, 8, 10] {
+        let actual = err_at(threads);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        assert_eq!(actual.to_string(), expected.to_string());
     }
 }
 
 #[test]
-fn no_decoded_block_error_is_typed_and_has_no_diagnostic() {
-    let error = no_decoded_block_error();
-    assert_invalid_tile_traversal(&error);
-    assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
-}
+fn tile_symbols_parser_walk_recon_entries_and_scratch_pools() {
+    let offset = ByteOffset::new(37);
+    let payload = SymbolEncoder::new().finish().unwrap().into_bytes();
+    finish_tile_symbols(SymbolDecoder::new(&payload).unwrap(), offset).unwrap();
+    assert_tile_payload_error(
+        &finish_tile_symbols(SymbolDecoder::new(&[]).unwrap(), offset).unwrap_err(),
+        offset,
+    );
 
-#[test]
-fn recon_entries_keep_contiguous_superblock_order() {
-    use crate::bitstream::tile_payload::{BlockSize, TilePartitionCall};
-    let size = BlockSize::new(0).expect("4x4 block");
-    let mut superblocks = Vec::new();
-    let mut entries = Vec::new();
+    let mut walk = TileParserWalk::Active(23);
+    assert_eq!(*walk.active_mut().unwrap(), 23);
+    assert_eq!(walk.finish().unwrap(), 23);
+    assert_invalid_tile_traversal(&walk.active_mut().unwrap_err());
+    assert_invalid_tile_traversal(&walk.finish().unwrap_err());
+
+    let no_blk = no_decoded_block_error();
+    assert_invalid_tile_traversal(&no_blk);
+    assert!(crate::DecodeDiagnosticReport::from_decode_error(&no_blk).is_none());
+
+    let size = BlockSize::new(0).unwrap();
+    let (mut sbs, mut entries) = (Vec::new(), Vec::new());
     for columns in [&[0, 1][..], &[16], &[], &[0]] {
         let first = entries.len();
         for &col in columns {
@@ -121,132 +132,71 @@ fn recon_entries_keep_contiguous_superblock_order() {
             ));
         }
         let col = columns.first().copied().unwrap_or_default();
-        superblocks.extend(ReconSuperblock::new(
+        sbs.extend(ReconSuperblock::new(
             [0, col & !15],
             first..entries.len(),
             false,
             false,
         ));
     }
-
     assert_eq!(
-        superblocks
-            .iter()
-            .map(|superblock| (superblock.origin, superblock.entries.clone()))
+        sbs.iter()
+            .map(|s| (s.origin, s.entries.clone()))
             .collect::<Vec<_>>(),
         [([0, 0], 0..2), ([0, 16], 2..3), ([0, 0], 3..4)]
+    );
+
+    let w1 = InterReconScratchPool::<u8>::new(1);
+    assert_eq!(
+        w1.with_scratch(0, core::ptr::from_mut).unwrap(),
+        w1.with_scratch(0, core::ptr::from_mut).unwrap()
+    );
+    let w12 = InterReconScratchPool::<u16>::new(12);
+    let held: Vec<_> = (0..12)
+        .map(|w| w12.with_scratch(w, core::ptr::from_mut).unwrap())
+        .collect();
+    for (w, &ptr) in held.iter().enumerate() {
+        assert_eq!(held.iter().filter(|&&o| o == ptr).count(), 1);
+        assert_eq!(w12.with_scratch(w + 12, core::ptr::from_mut).unwrap(), ptr);
+    }
+    assert!(
+        InterReconScratchPool::<u16>::default()
+            .with_scratch(0, |_| ())
+            .is_err()
+    );
+
+    assert!(!core::mem::needs_drop::<LeafSlot>());
+    assert!(
+        size_of::<PendingIntrabcBlock>()
+            <= size_of::<deferred_recon::InterReconCommand>()
+                .max(size_of::<intrabc::IntrabcReconCommand>())
     );
 }
 
 #[test]
-fn reconstruction_worker_reuses_owned_scratch() {
-    let workers = InterReconScratchPool::<u8>::new(1);
-    let first = workers
-        .with_scratch(0, core::ptr::from_mut)
-        .expect("available scratch");
-    let second = workers
-        .with_scratch(0, core::ptr::from_mut)
-        .expect("available scratch");
-    assert_eq!(first, second);
-}
-
-const ORDERHINT_WRAP_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../../tests/conformance/vectors/valid/syn-orderhint-wrap-64x64.ivf"
-);
-const LARGE_INTER_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../../tests/conformance/vectors/valid/syn-2frame-lr-switchable-768x256-8bit.ivf"
-);
-const TWO_TILE_INTER_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../../tests/conformance/vectors/valid/syn-2tile-inter-128x64-q80.ivf"
-);
-const TEN_BIT_MULTIROW_FIXTURE: &[u8] = include_bytes!(
-    "../../../../../../tests/conformance/vectors/valid/syn-2frame-multirow-inter-64x256-10bit-q100.ivf"
-);
-
-fn decode_hashes(bytes: &[u8], threads: usize) -> Vec<String> {
-    let options = crate::DecodeOptions::default();
-    crate::pipeline::decode_frames_from_plan_on_threads(bytes, &options, threads)
-        .expect("decode")
-        .iter()
-        .map(|output| crate::test_support::sha256::picture_digest(output.as_picture_frame()))
-        .collect()
-}
-
-#[test]
-fn orderhint_wrap_fixture_decodes_identically_across_thread_counts() {
-    let single = decode_hashes(ORDERHINT_WRAP_FIXTURE, 1);
-    assert_eq!(single.len(), 121, "fixture decodes 121 output frames");
-    for threads in [4, 8, 10] {
-        assert_eq!(
-            single,
-            decode_hashes(ORDERHINT_WRAP_FIXTURE, threads),
-            "mismatch at {threads} threads"
-        );
-    }
-}
-
-#[test]
-fn bounded_admission_fixture_decodes_identically_across_thread_counts() {
-    let single = decode_hashes(LARGE_INTER_FIXTURE, 1);
-    assert_eq!(single.len(), 2, "fixture decodes two output frames");
-    for threads in [2, 4] {
-        assert_eq!(
-            single,
-            decode_hashes(LARGE_INTER_FIXTURE, threads),
-            "mismatch at {threads} threads"
-        );
-    }
-}
-
-#[test]
-fn two_tile_fixture_decodes_identically_across_worker_widths() {
-    let single = decode_hashes(TWO_TILE_INTER_FIXTURE, 1);
-    assert_eq!(single.len(), 2, "fixture decodes two output frames");
-    for threads in [2, 3, 4, 8, 10] {
-        assert_eq!(
-            single,
-            decode_hashes(TWO_TILE_INTER_FIXTURE, threads),
-            "mismatch at {threads} threads"
-        );
-    }
-}
-
-fn corrupted_tile_payload_error(bytes: &[u8], threads: usize) -> crate::DecodeError {
-    let mut corrupted = bytes.to_vec();
-    let last = corrupted.len() - 1;
-    corrupted[last] ^= u8::MAX;
-    let options = crate::DecodeOptions::default();
-    crate::pipeline::decode_frames_from_plan_on_threads(&corrupted, &options, threads)
-        .expect_err("planner-valid tile payload corruption must fail during decode")
-}
-
-#[test]
-fn corrupted_multi_tile_payload_has_the_same_error_across_worker_widths() {
-    let expected = corrupted_tile_payload_error(TWO_TILE_INTER_FIXTURE, 1);
-    assert_tile_payload_error(&expected, ByteOffset::new(124));
-    for threads in [2, 3, 4, 8, 10] {
-        let actual = corrupted_tile_payload_error(TWO_TILE_INTER_FIXTURE, threads);
-        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
-        assert_eq!(actual.to_string(), expected.to_string());
-    }
-}
-
-#[test]
-fn merged_tiles_reuse_storage_even_while_the_parser_is_busy() {
+fn parse_progress_pool_reuse_ordering_geometry_and_capacities() {
     use crate::bitstream::tile_payload::TileTraversalStorage;
-    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
+    use crate::support::decode_buffers::DecodeBuffers;
+
+    let buffers = DecodeBuffers::new();
     let mut progress = ParseProgress::default();
     assert!(progress.reset(&buffers));
-    let mut addresses = Vec::new();
+    let mut addrs = Vec::new();
     for _ in 0..8 {
-        let mut storage = TileTraversalStorage::default();
-        storage.active_source_blocks.reserve(1);
-        addresses.push(storage.active_source_blocks.as_ptr());
-        progress.recycle_traversal(storage, None);
+        let mut s = TileTraversalStorage::default();
+        s.active_source_blocks.reserve(1);
+        addrs.push(s.active_source_blocks.as_ptr());
+        progress.recycle_traversal(s, None);
     }
-    for address in addresses.into_iter().rev() {
-        let stored = progress.take_parse_state().traversal;
-        assert_eq!(stored.active_source_blocks.as_ptr(), address);
+    for addr in addrs.into_iter().rev() {
+        assert_eq!(
+            progress
+                .take_parse_state()
+                .traversal
+                .active_source_blocks
+                .as_ptr(),
+            addr
+        );
     }
     assert_eq!(
         progress
@@ -256,247 +206,163 @@ fn merged_tiles_reuse_storage_even_while_the_parser_is_busy() {
             .capacity(),
         0
     );
-}
 
-#[test]
-fn rows_survive_bursts_above_the_old_byte_and_count_limits() {
-    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
+    let b2 = DecodeBuffers::new();
     let mut rows = Vec::new();
-    for index in 0..1032 {
-        let mut row = buffers.checkout_unit_buffers();
-        row.reserve_for_test(if index < 17 {
+    for i in 0..1032 {
+        let mut r = b2.checkout_unit_buffers();
+        r.reserve_for_test(if i < 17 {
             (2 << 20) / size_of::<i32>() + 1
         } else {
             64
         });
-        rows.push(row);
+        rows.push(r);
     }
-    let addresses: Vec<_> = rows
-        .iter()
-        .map(|row| row.residual_coeffs.as_ptr())
-        .collect();
-    for row in rows {
-        buffers.give_unit_buffers(row);
+    let ptrs: Vec<_> = rows.iter().map(|r| r.residual_coeffs.as_ptr()).collect();
+    for r in rows {
+        b2.give_unit_buffers(r);
     }
-    assert_eq!(buffers.live_units(), 0);
-    for address in addresses.into_iter().rev() {
+    assert_eq!(b2.live_units(), 0);
+    for ptr in ptrs.into_iter().rev() {
         assert_eq!(
-            buffers
-                .take_unit_buffers()
-                .unwrap()
-                .residual_coeffs
-                .as_ptr(),
-            address
+            b2.take_unit_buffers().unwrap().residual_coeffs.as_ptr(),
+            ptr
         );
     }
-    assert!(buffers.take_unit_buffers().is_none());
-}
+    assert!(b2.take_unit_buffers().is_none());
 
-#[test]
-fn cancelled_large_rows_release_all_pending_buffers() {
-    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
-    let mut progress = super::ParseProgress::default();
-    assert!(progress.reset(&buffers));
-    progress.reserve(16).unwrap();
-    for index in 0..16 {
-        let mut row = progress.take_row_buffers();
-        row.ordinal = index;
-        row.reserve_for_test((2 << 20) / size_of::<i32>());
-        progress.publish_row(row).unwrap();
+    let b3 = DecodeBuffers::new();
+    let mut p3 = ParseProgress::default();
+    assert!(p3.reset(&b3));
+    p3.reserve(16).unwrap();
+    for i in 0..16 {
+        let mut r = p3.take_row_buffers();
+        r.ordinal = i;
+        r.reserve_for_test((2 << 20) / size_of::<i32>());
+        p3.publish_row(r).unwrap();
     }
-    assert_eq!(buffers.live_units(), 16);
-    drop(progress.take_row(0).unwrap());
-    assert_eq!(buffers.live_units(), 15);
-    progress.fail();
-    assert_eq!(buffers.live_units(), 0);
-}
+    assert_eq!(b3.live_units(), 16);
+    drop(p3.take_row(0).unwrap());
+    assert_eq!(b3.live_units(), 15);
+    p3.fail();
+    assert_eq!(b3.live_units(), 0);
 
-#[test]
-fn committed_unit_buffers_return_to_the_decode_pool() {
-    use crate::support::decode_buffers::DecodeBuffers;
-
-    let buffers = DecodeBuffers::new();
-    let mut frames = [
-        super::ParseProgress::default(),
-        super::ParseProgress::default(),
-    ];
-    for frame in &mut frames {
-        assert!(frame.reset(&buffers));
+    let b4 = DecodeBuffers::new();
+    let mut frames = [ParseProgress::default(), ParseProgress::default()];
+    for f in &mut frames {
+        assert!(f.reset(&b4));
     }
-    let mut spent = super::ReconRow::default();
+    let mut spent = ReconRow::default();
     spent.residual_coeffs.reserve_exact(1024);
     let retained = spent.residual_coeffs.as_ptr();
     frames[0].return_row_buffers(spent);
-    for cycle in 0..128 {
-        let frame = &frames[cycle % 2];
-        let unit = frame.take_row_buffers();
-        assert_eq!(unit.residual_coeffs.as_ptr(), retained);
-        assert!(buffers.take_unit_buffers().is_none());
-        frame.return_row_buffers(unit);
+    for c in 0..128 {
+        let f = &frames[c % 2];
+        let u = f.take_row_buffers();
+        assert_eq!(u.residual_coeffs.as_ptr(), retained);
+        assert!(b4.take_unit_buffers().is_none());
+        f.return_row_buffers(u);
     }
-}
 
-#[test]
-fn failed_frame_rows_left_unclaimed_do_not_pin_the_parse_slot() {
-    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
-    let mut progress = ParseProgress::default();
-    assert!(progress.reset(&buffers));
-    let row = |ordinal| ReconRow {
+    let b5 = DecodeBuffers::new();
+    let mut p5 = ParseProgress::default();
+    assert!(p5.reset(&b5));
+    let mk_row = |ordinal, tile| ReconRow {
         ordinal,
-        tile: 0,
+        tile,
         ..Default::default()
     };
-    progress.reserve(2).expect("parsed rows");
-    progress.publish_row(row(0)).expect("first unit");
-    progress.publish_row(row(1)).expect("second unit");
-    let claimed = progress.take_row(0).expect("published row");
-    assert!(progress.reset(&buffers));
+    p5.reserve(2).unwrap();
+    p5.publish_row(mk_row(0, 0)).unwrap();
+    p5.publish_row(mk_row(1, 0)).unwrap();
+    let claimed = p5.take_row(0).unwrap();
+    assert!(p5.reset(&b5));
     drop(claimed);
-    assert!(progress.take_row(1).is_none());
-}
+    assert!(p5.take_row(1).is_none());
 
-/// A left tile column's units, then the right column's, of a 2x2-superblock
-/// frame plus its trailing unit.
-#[test]
-fn out_of_order_units_publish_only_their_contiguous_prefix() {
-    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
-    let mut progress = ParseProgress::default();
-    assert!(progress.reset(&buffers));
-    let row = |ordinal| ReconRow {
-        ordinal,
-        tile: ordinal % 2,
-        ..Default::default()
-    };
-    progress.reserve(5).expect("parsed rows");
-    for (ordinal, watermark) in [(0, 1), (2, 1), (1, 3), (3, 4), (4, 5)] {
-        progress.publish_row(row(ordinal)).expect("unit slot");
-        assert_eq!(progress.cell().current(), watermark);
+    p5.reserve(5).unwrap();
+    for (ord, wm) in [(0, 1), (2, 1), (1, 3), (3, 4), (4, 5)] {
+        p5.publish_row(mk_row(ord, ord % 2)).unwrap();
+        assert_eq!(p5.cell().current(), wm);
     }
-    assert!(progress.take_row(0).is_some());
-    assert!(
-        progress.publish_row(row(0)).is_err(),
-        "a claimed slot stays closed"
-    );
-    assert!(
-        progress.publish_row(row(3)).is_err(),
-        "a unit publishes once"
-    );
-    assert!(
-        progress.publish_row(row(5)).is_err(),
-        "no slot past the frame"
-    );
-    assert_eq!(progress.take_row(2).map(|row| row.tile), Some(0));
-}
+    assert!(p5.take_row(0).is_some());
+    assert!(p5.publish_row(mk_row(0, 0)).is_err());
+    assert!(p5.publish_row(mk_row(3, 1)).is_err());
+    assert!(p5.publish_row(mk_row(5, 1)).is_err());
+    assert_eq!(p5.take_row(2).map(|r| r.tile), Some(0));
 
-#[test]
-fn frame_geometry_waits_for_readers_then_reuses_hidden_backing() {
-    use crate::support::decode_buffers::DecodeBuffers;
-
-    let buffers = DecodeBuffers::new();
-    let mut progress = super::ParseProgress::default();
-    assert!(progress.reset(&buffers));
-    progress
-        .publish_geometry(|geometry| {
-            geometry.unit_count = 2;
-            geometry.tiles.push(super::tile::GeometryTile {
-                tile_offset: ByteOffset::new(3),
-                mi_rows: 0..2,
-                mi_cols: 0..3,
-            });
-            Ok(())
-        })
-        .expect("first geometry publication");
-    let held = progress.geometry().expect("published geometry");
-    let identity = Arc::as_ptr(&held);
-    let tiles_capacity = held.tiles.capacity();
-    assert!(!progress.reset(&buffers));
+    let b6 = DecodeBuffers::new();
+    let mut p6 = ParseProgress::default();
+    assert!(p6.reset(&b6));
+    p6.publish_geometry(|g| {
+        g.unit_count = 2;
+        g.tiles.push(super::tile::GeometryTile {
+            tile_offset: ByteOffset::new(3),
+            mi_rows: 0..2,
+            mi_cols: 0..3,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let held = p6.geometry().unwrap();
+    let (id, cap) = (Arc::as_ptr(&held), held.tiles.capacity());
+    assert!(!p6.reset(&b6));
     assert_eq!(
-        progress
-            .geometry()
-            .expect("held geometry remains visible")
-            .tiles[0]
-            .tile_offset,
+        p6.geometry().unwrap().tiles[0].tile_offset,
         ByteOffset::new(3)
     );
     drop(held);
-
-    assert!(progress.reset(&buffers));
-    assert!(progress.geometry().is_none());
-    progress
-        .publish_geometry(|geometry| {
-            assert_eq!(geometry.tiles.capacity(), tiles_capacity);
-            geometry.unit_count = 4;
-            geometry.tiles[0].tile_offset = ByteOffset::new(9);
-            Ok(())
-        })
-        .expect("reused geometry publication");
-    let reused = progress.geometry().expect("republished geometry");
-    assert_eq!(Arc::as_ptr(&reused), identity);
-    assert_eq!(reused.tiles[0].tile_offset, ByteOffset::new(9));
-    assert_eq!(reused.unit_count, 4);
-}
-
-#[test]
-fn each_worker_reuses_its_own_reconstruction_scratch() {
-    let workers = InterReconScratchPool::<u16>::new(12);
-    let held: Vec<_> = (0..12)
-        .map(|worker| {
-            workers
-                .with_scratch(worker, core::ptr::from_mut)
-                .expect("scratch")
-        })
-        .collect();
-    for (worker, &scratch) in held.iter().enumerate() {
-        assert_eq!(held.iter().filter(|&&other| other == scratch).count(), 1);
-        let again = workers.with_scratch(worker + 12, core::ptr::from_mut);
-        assert_eq!(again.expect("scratch"), scratch);
-    }
-    assert!(
-        InterReconScratchPool::<u16>::default()
-            .with_scratch(0, |_| ())
-            .is_err()
+    assert!(p6.reset(&b6) && p6.geometry().is_none());
+    p6.publish_geometry(|g| {
+        assert_eq!(g.tiles.capacity(), cap);
+        g.unit_count = 4;
+        g.tiles[0].tile_offset = ByteOffset::new(9);
+        Ok(())
+    })
+    .unwrap();
+    let reused = p6.geometry().unwrap();
+    assert_eq!(
+        (
+            Arc::as_ptr(&reused),
+            reused.tiles[0].tile_offset,
+            reused.unit_count
+        ),
+        (id, ByteOffset::new(9), 4)
     );
-}
 
-#[test]
-fn superblock_coefficients_reserve_plane_coverage_once() {
     for (chroma, samples) in [
         (ChromaFormatIdc::Monochrome, 4096),
         (ChromaFormatIdc::Yuv420, 6144),
         (ChromaFormatIdc::Yuv422, 8192),
         (ChromaFormatIdc::Yuv444, 12288),
     ] {
-        let capacity = superblock_coefficient_capacity(16, chroma).expect("coefficient bound");
-        assert_eq!(capacity, samples);
+        let cap = superblock_coefficient_capacity(16, chroma).unwrap();
+        assert_eq!(cap, samples);
         let mut row = ReconRow::default();
-        row.reserve_unit(capacity).expect("reserve coefficients");
-        assert!(row.entries.capacity() >= capacity / 16);
-        assert!(row.residual_blocks.capacity() >= capacity / 16);
-        let storage = row.residual_coeffs.as_ptr();
-        for cycle in 0..1200 {
+        row.reserve_unit(cap).unwrap();
+        assert!(row.entries.capacity() >= cap / 16 && row.residual_blocks.capacity() >= cap / 16);
+        let ptr = row.residual_coeffs.as_ptr();
+        for c in 0..1200 {
             row.residual_coeffs.clear();
-            row.reserve_unit(capacity).expect("reuse coefficients");
+            row.reserve_unit(cap).unwrap();
             row.residual_coeffs
-                .resize(if cycle % 2 == 0 { samples } else { 16 }, 1);
-            assert_eq!(row.residual_coeffs.as_ptr(), storage);
+                .resize(if c % 2 == 0 { samples } else { 16 }, 1);
+            assert_eq!(row.residual_coeffs.as_ptr(), ptr);
         }
     }
     assert!(superblock_coefficient_capacity(usize::MAX, ChromaFormatIdc::Yuv444).is_err());
-}
 
-#[test]
-fn resolved_record_publication_keeps_the_unit_capacity() {
-    let mut progress = ParseProgress::default();
-    let buffers = crate::support::decode_buffers::DecodeBuffers::new();
-    let mut records = TileFilterRecords::default();
-    records.deblock_blocks.reserve_exact(32);
-    records.chroma_deblock_blocks.reserve_exact(32);
-    records.tx_skip_records.reserve_exact(32);
-    let storage = records.tx_skip_records.as_ptr();
+    let mut p7 = ParseProgress::default();
+    let b7 = DecodeBuffers::new();
+    let mut rec = TileFilterRecords::default();
+    rec.deblock_blocks.reserve_exact(32);
+    rec.chroma_deblock_blocks.reserve_exact(32);
+    rec.tx_skip_records.reserve_exact(32);
+    let rec_ptr = rec.tx_skip_records.as_ptr();
     for cycle in 0..1200 {
-        assert!(progress.reset(&buffers));
-        assert_eq!(progress.publication.get_mut().next_batch, 0);
-        records.tx_skip_records.push(
+        assert!(p7.reset(&b7));
+        assert_eq!(p7.publication.get_mut().next_batch, 0);
+        rec.tx_skip_records.push(
             crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord {
                 row: cycle,
                 col: 0,
@@ -506,67 +372,33 @@ fn resolved_record_publication_keeps_the_unit_capacity() {
                 empty: false,
             },
         );
-        progress.reserve(1).expect("parsed rows");
-        let row = ReconRow {
-            filter_records: core::mem::take(&mut records),
+        p7.reserve(1).unwrap();
+        let mut row = ReconRow {
+            filter_records: core::mem::take(&mut rec),
             ..Default::default()
         };
-        let mut row = row;
         row.filter_records
-            .publish_into(
-                &mut progress.publication.lock().records,
-                &row.residual_blocks,
-                ChromaFormatIdc::Yuv420,
-            )
-            .expect("publish records");
-        records = core::mem::take(&mut row.filter_records);
-        progress.publish_row(row).expect("unit slot");
-        assert!(records.tx_skip_records.is_empty());
-        assert_eq!(records.tx_skip_records.as_ptr(), storage);
-        assert!(records.deblock_blocks.capacity() >= 32);
-        assert!(records.chroma_deblock_blocks.capacity() >= 32);
-        let _delayed_row = progress.take_row(0).expect("published row");
-        let publication = progress.publication.get_mut();
-        publication.next_batch = 1;
-        let frame = &publication.records;
-        assert_eq!(frame.tx_skip_records.len(), 1);
-        assert_eq!(frame.tx_skip_records[0].row, cycle);
-    }
-}
-
-#[test]
-fn row_slots_clear_without_an_element_walk() {
-    assert!(!core::mem::needs_drop::<LeafSlot>());
-    assert!(
-        size_of::<PendingIntrabcBlock>()
-            <= size_of::<deferred_recon::InterReconCommand>()
-                .max(size_of::<intrabc::IntrabcReconCommand>()),
-        "an inline IntraBC block must not grow the row slot"
-    );
-}
-
-#[test]
-fn ten_bit_multirow_fixture_decodes_identically_across_thread_counts() {
-    let single = decode_hashes(TEN_BIT_MULTIROW_FIXTURE, 1);
-    assert_eq!(single.len(), 2, "fixture decodes two output frames");
-    for threads in [2, 4] {
+            .publish_into(&mut p7.publication.lock().records);
+        rec = core::mem::take(&mut row.filter_records);
+        p7.publish_row(row).unwrap();
+        assert!(rec.tx_skip_records.is_empty() && rec.tx_skip_records.as_ptr() == rec_ptr);
+        assert!(rec.deblock_blocks.capacity() >= 32 && rec.chroma_deblock_blocks.capacity() >= 32);
+        let _r = p7.take_row(0).unwrap();
+        let pub_st = p7.publication.get_mut();
+        pub_st.next_batch = 1;
         assert_eq!(
-            single,
-            decode_hashes(TEN_BIT_MULTIROW_FIXTURE, threads),
-            "mismatch at {threads} threads"
+            (
+                pub_st.records.tx_skip_records.len(),
+                pub_st.records.tx_skip_records[0].row
+            ),
+            (1, cycle)
         );
     }
-}
 
-#[test]
-fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
-    use crate::support::decode_buffers::DecodeBuffers;
-
-    let buffers = DecodeBuffers::new();
-    let mut progress = super::ParseProgress::default();
-    assert!(progress.reset(&buffers));
-
-    let mut first = super::ReconRow::default();
+    let b8 = DecodeBuffers::new();
+    let mut p8 = ParseProgress::default();
+    assert!(p8.reset(&b8));
+    let mut first = ReconRow::default();
     first.residual_coeffs.reserve_exact(16_384);
     first.entries.reserve_exact(1024);
     first.slots.reserve_exact(1024);
@@ -578,65 +410,40 @@ fn recycled_unit_buffers_pop_lifo_and_keep_capacities_without_shrinking() {
         .chroma_deblock_blocks
         .reserve_exact(512);
     first.filter_records.tx_skip_records.reserve_exact(512);
-    let first_ptrs = (
-        first.residual_coeffs.as_ptr(),
-        first.entries.as_ptr(),
-        first.slots.as_ptr(),
-        first.residual_blocks.as_ptr(),
-        first.temporal.as_ptr(),
-        first.filter_records.deblock_blocks.as_ptr(),
-        first.filter_records.chroma_deblock_blocks.as_ptr(),
-        first.filter_records.tx_skip_records.as_ptr(),
-    );
-    let first_caps = (
-        first.residual_coeffs.capacity(),
-        first.entries.capacity(),
-        first.slots.capacity(),
-        first.residual_blocks.capacity(),
-        first.temporal.capacity(),
-        first.filter_records.deblock_blocks.capacity(),
-        first.filter_records.chroma_deblock_blocks.capacity(),
-        first.filter_records.tx_skip_records.capacity(),
-    );
-
-    let mut second = super::ReconRow::default();
+    let snap = |r: &ReconRow| {
+        (
+            (
+                r.residual_coeffs.as_ptr(),
+                r.entries.as_ptr(),
+                r.slots.as_ptr(),
+                r.residual_blocks.as_ptr(),
+                r.temporal.as_ptr(),
+                r.filter_records.deblock_blocks.as_ptr(),
+                r.filter_records.chroma_deblock_blocks.as_ptr(),
+                r.filter_records.tx_skip_records.as_ptr(),
+            ),
+            (
+                r.residual_coeffs.capacity(),
+                r.entries.capacity(),
+                r.slots.capacity(),
+                r.residual_blocks.capacity(),
+                r.temporal.capacity(),
+                r.filter_records.deblock_blocks.capacity(),
+                r.filter_records.chroma_deblock_blocks.capacity(),
+                r.filter_records.tx_skip_records.capacity(),
+            ),
+        )
+    };
+    let first_snap = snap(&first);
+    let mut second = ReconRow::default();
     second.residual_coeffs.reserve_exact(4096);
     let second_ptr = second.residual_coeffs.as_ptr();
-
-    progress.return_row_buffers(first);
-    progress.return_row_buffers(second);
-
-    let popped_second = progress.take_row_buffers();
-    assert_eq!(popped_second.residual_coeffs.as_ptr(), second_ptr);
-
+    p8.return_row_buffers(first);
+    p8.return_row_buffers(second);
+    assert_eq!(p8.take_row_buffers().residual_coeffs.as_ptr(), second_ptr);
     for _ in 0..64 {
-        let popped = progress.take_row_buffers();
-        assert_eq!(
-            (
-                popped.residual_coeffs.as_ptr(),
-                popped.entries.as_ptr(),
-                popped.slots.as_ptr(),
-                popped.residual_blocks.as_ptr(),
-                popped.temporal.as_ptr(),
-                popped.filter_records.deblock_blocks.as_ptr(),
-                popped.filter_records.chroma_deblock_blocks.as_ptr(),
-                popped.filter_records.tx_skip_records.as_ptr(),
-            ),
-            first_ptrs
-        );
-        assert_eq!(
-            (
-                popped.residual_coeffs.capacity(),
-                popped.entries.capacity(),
-                popped.slots.capacity(),
-                popped.residual_blocks.capacity(),
-                popped.temporal.capacity(),
-                popped.filter_records.deblock_blocks.capacity(),
-                popped.filter_records.chroma_deblock_blocks.capacity(),
-                popped.filter_records.tx_skip_records.capacity(),
-            ),
-            first_caps
-        );
-        progress.return_row_buffers(popped);
+        let popped = p8.take_row_buffers();
+        assert_eq!(snap(&popped), first_snap);
+        p8.return_row_buffers(popped);
     }
 }

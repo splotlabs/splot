@@ -32,7 +32,7 @@ pub(crate) const fn plane_subsampling_idx(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BlockRect {
+pub struct BlockRect {
     row4: u16,
     col4: u16,
     width4: u16,
@@ -49,11 +49,11 @@ impl BlockRect {
         }
     }
 
-    pub(crate) const fn row4(self) -> usize {
+    pub const fn row4(self) -> usize {
         self.row4 as usize
     }
 
-    pub(crate) const fn col4(self) -> usize {
+    pub const fn col4(self) -> usize {
         self.col4 as usize
     }
 
@@ -67,7 +67,7 @@ impl BlockRect {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TxShape {
+pub struct TxShape {
     width_log2: u8,
     height_log2: u8,
 }
@@ -119,11 +119,11 @@ impl TxShape {
         self.height_log2 as u32
     }
 
-    pub(crate) const fn width4(self) -> usize {
+    pub const fn width4(self) -> usize {
         1usize << (self.width_log2 - 2)
     }
 
-    pub(crate) const fn height4(self) -> usize {
+    pub const fn height4(self) -> usize {
         1usize << (self.height_log2 - 2)
     }
 
@@ -266,11 +266,11 @@ impl FrameTileCtx {
         self.bit_depth
     }
 
-    pub(crate) const fn frame_mi_cols(self) -> usize {
+    pub const fn frame_mi_cols(self) -> usize {
         self.frame_mi_cols as usize
     }
 
-    pub(crate) const fn frame_mi_rows(self) -> usize {
+    pub const fn frame_mi_rows(self) -> usize {
         self.frame_mi_rows as usize
     }
 
@@ -397,7 +397,7 @@ impl BlockCtx {
         self.block
     }
 
-    pub(crate) const fn frame(self) -> FrameTileCtx {
+    pub const fn frame(self) -> FrameTileCtx {
         self.frame
     }
 

@@ -546,7 +546,7 @@ fn settled_state(
     frames: &[Option<SettledFrame>],
 ) -> Result<InterReferenceState<u16>> {
     let mut state = buffer
-        .state_from_u16(&mut |slot, index| {
+        .state_from(|slot, index| {
             let (frame, ..) = frames
                 .get(index)
                 .and_then(Option::as_ref)
@@ -1672,13 +1672,9 @@ impl IntraTileSyntax {
     }
 
     /// Publishes an intra leaf of an inter frame into the motion state.
-    pub(super) fn publish_inter_neighbours(&mut self, leaf: &LeafBlock) -> Result<()> {
-        match &mut self.inter {
-            Some(inter) => inter
-                .tile
-                .publish_intra(&leaf.frontier)
-                .map_err(rule("neighbour state")),
-            None => Ok(()),
+    pub(super) fn publish_inter_neighbours(&mut self, leaf: &LeafBlock) {
+        if let Some(inter) = &mut self.inter {
+            inter.tile.publish_intra(&leaf.frontier);
         }
     }
 

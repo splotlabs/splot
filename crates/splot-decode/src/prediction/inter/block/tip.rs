@@ -634,37 +634,7 @@ fn batch_candidates(
 
 /// Derives one § 7.13.3.2 TIP block's units and, with `records`, every unit's § 7.22 temporal record; with `predict`, it also predicts the block into `sink`.
 #[expect(clippy::too_many_arguments)]
-pub fn predict_block_u16(
-    backend: splot_core::simd::SimdBackend,
-    scratch: &mut TipReconstructScratch,
-    sink: &mut CurrentFrameSurface<'_, '_, u16>,
-    records: Option<&mut Vec<TemporalMotionBlock>>,
-    predict: bool,
-    placed: &PlacedInterBlock,
-    frame: &TipFramePlan,
-    temporal: &TemporalMvContext,
-    refs: (
-        &InterReferenceState<u16>,
-        &super::super::RowReferences<'_, u16>,
-    ),
-    tile_offset: ByteOffset,
-) -> Result<()> {
-    predict_block(
-        backend,
-        scratch,
-        sink,
-        records,
-        predict,
-        placed,
-        frame,
-        temporal,
-        refs,
-        tile_offset,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(super) fn predict_block<T: ReconSample>(
+pub fn predict_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     scratch: &mut TipReconstructScratch,
     sink: &mut CurrentFrameSurface<'_, '_, T>,

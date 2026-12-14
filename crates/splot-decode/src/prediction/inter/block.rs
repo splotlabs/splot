@@ -57,8 +57,7 @@ use crate::bitstream::tile_payload::{
     neg_deinterleave, read_lossless_tx_size, read_row, row_at,
 };
 use crate::filters::wienerns_lr::intrabc_records::{
-    IntrabcBlockGeometry, IntrabcBlockPrelude, IntrabcUseSkip, TileIntrabcPreludeState,
-    read_intrabc_use_and_skip, read_pending_intrabc_info,
+    IntrabcBlockGeometry, IntrabcUseSkip, read_intrabc_use_and_skip, read_pending_intrabc_info,
 };
 use crate::filters::wienerns_lr::tx_records::{
     CdefState, DeltaQState, ccso::CcsoState, gdf::GdfState,
@@ -1228,7 +1227,6 @@ pub(super) struct InterLeafSink<'a> {
     pub(super) luma_tx_types: &'a mut InterLumaTxTypeMap,
     pub(super) residual_blocks: &'a mut Vec<InterResidualBlock>,
     pub(super) residual_arena: &'a mut Vec<i32>,
-    pub(super) intrabc_state: &'a mut TileIntrabcPreludeState,
     pub(super) mv_grid: &'a mut NeighbourMvGrid,
     filter_records: &'a mut tile::TileFilterRecords,
     slots: &'a mut Vec<tile::LeafSlot>,
@@ -1298,7 +1296,8 @@ fn decode_block(
         frontier.is_luma_part(),
         frontier.is_chroma_part(),
     );
-    let neighbour_ctx = (!general_intra).then(|| block_neighbour_ctx(sink.mv_grid, &block_ctx));
+    let neighbour_ctx = (!general_intra || params.allow_intrabc)
+        .then(|| block_neighbour_ctx(sink.mv_grid, &block_ctx));
     let seg_pre_skip = params.seg_pre_skip;
     let mut segment_id = if frontier.is_chroma_part() {
         segment_id_state.cell(frontier.r, frontier.c).unwrap_or(0)
@@ -1360,24 +1359,23 @@ fn decode_block(
             ref mut luma_tx_types,
             ref mut residual_blocks,
             ref mut residual_arena,
-            ref mut intrabc_state,
             ref mut mv_grid,
             ref mut filter_records,
             ref mut slots,
             ref mut sb_has_intrabc,
             ..
         } = *sink;
-        let mut prelude = IntrabcBlockPrelude::from_use_skip(IntrabcUseSkip::default());
+        let mut intrabc_skip = false;
         let mut pending_intrabc = None;
         if !frontier.is_chroma_part() {
+            let nbr_ctxs = neighbour_ctx
+                .as_ref()
+                .map_or((0, 0), |ctx| (ctx.intrabc_ctx(), ctx.skip_ctx()));
             let use_skip = if params.allow_intrabc {
                 read_intrabc_use_and_skip(
                     work_unit.cdf_mut().tile_cdfs_mut(),
                     symbols,
-                    intrabc_state,
-                    neighbour_ctx
-                        .as_ref()
-                        .map(|ctx| (ctx.intrabc_ctx(), ctx.skip_ctx())),
+                    nbr_ctxs,
                     core,
                     IntrabcBlockGeometry::from_frontier(frontier, n4w, n4h),
                     tile_offset,
@@ -1385,6 +1383,7 @@ fn decode_block(
             } else {
                 IntrabcUseSkip::default()
             };
+            intrabc_skip = use_skip.skip_flag;
             if !seg_pre_skip {
                 segment_id = read_inter_segment_id(
                     work_unit,
@@ -1420,22 +1419,19 @@ fn decode_block(
                 use_skip.skip_flag,
                 tile_offset,
             )?;
-            let geometry = IntrabcBlockGeometry::from_frontier(frontier, n4w, n4h);
             if use_skip.use_intrabc {
+                let morph_ctx = neighbour_ctx
+                    .as_ref()
+                    .map_or(0, BlockNeighbourContext::morph_pred_ctx);
                 let info = read_pending_intrabc_info(
                     work_unit.cdf_mut().tile_cdfs_mut(),
                     symbols,
-                    intrabc_state,
+                    morph_ctx,
                     sequence,
                     core,
-                    geometry,
                     tile_offset,
                 )?;
-                prelude =
-                    IntrabcBlockPrelude::from_use_skip(use_skip).with_morph_pred(info.morph_pred());
                 pending_intrabc = Some(info);
-            } else {
-                prelude = IntrabcBlockPrelude::from_use_skip(use_skip);
             }
         }
         if !frontier.is_chroma_part() {
@@ -1452,7 +1448,7 @@ fn decode_block(
                 .coeff_frame_facts()
                 .lossless_for_segment(usize::from(segment_id))
                 .unwrap_or(false);
-            let residual = if prelude.skip_flag {
+            let residual = if intrabc_skip {
                 reset_inter_skip_coeff_contexts(
                     coeff_ctx,
                     frontier,
@@ -1482,21 +1478,25 @@ fn decode_block(
                     tile_offset,
                 )?)
             };
-            filter_records.defer_inter_leaf(
+            filter_records.record_inter_leaf(
                 frontier,
                 residual.as_ref(),
                 None,
                 block_qindex,
                 lossless,
-            );
+                sequence.general.chroma_format_idc,
+                residual_blocks,
+            )?;
             mv_grid.record_flags(
                 mi_row,
                 mi_col,
                 n4w,
                 n4h,
-                non_inter_flag_syntax(Some(prelude.skip_flag), frame_mv_precision(core)?),
+                non_inter_flag_syntax(
+                    Some((intrabc_skip, info.morph_pred())),
+                    frame_mv_precision(core)?,
+                ),
             );
-            intrabc_state.record_block(frontier.r, frontier.c, n4w, n4h, prelude)?;
             *sb_has_intrabc = true;
             let (sub_x, sub_y) = sequence.general.chroma_format_idc.subsampling();
             return Ok(store(
@@ -1566,9 +1566,6 @@ fn decode_block(
                 n4h,
                 non_inter_flag_syntax(None, frame_mv_precision(core)?),
             );
-            if params.allow_intrabc {
-                intrabc_state.record_block(frontier.r, frontier.c, n4w, n4h, prelude)?;
-            }
         }
         return Ok(store(leaf, EntryState::Intra(command)));
     }
@@ -1963,36 +1960,6 @@ fn decode_block(
     .map(store_inter)
 }
 
-/// An encoder candidate's block before § 7.12 resolution writes its motion.
-pub const fn parsed_inter_block(
-    ref_frame0: i8,
-    ref_frame1: Option<i8>,
-    interp: ReconInterpolationFilter,
-) -> InterBlock {
-    InterBlock {
-        ref_frame0,
-        ref_frame1,
-        mv: MotionVector::ZERO,
-        mv1: MotionVector::ZERO,
-        interp,
-        warp_params: [None, None],
-        bawp: BawpSyntax {
-            enabled: false,
-            explicit: false,
-            explicit_scale_positive: false,
-            list_index: 0,
-            ref_dist_gt4: false,
-            chroma: false,
-            avail_up: false,
-            avail_left: false,
-        },
-        interintra: None,
-        compound_blend: mc::CompoundBlend::average_with_implicit_mask(false),
-        optflow_distances: None,
-        residual: None,
-    }
-}
-
 #[expect(clippy::too_many_arguments)]
 fn finish_inter_leaf(
     work_unit: &mut DecodeTileWorkUnit,
@@ -2014,7 +1981,6 @@ fn finish_inter_leaf(
         ref mut luma_tx_types,
         ref mut residual_blocks,
         ref mut residual_arena,
-        ref mut intrabc_state,
         ref mut mv_grid,
         ref mut filter_records,
         ref mut slots,
@@ -2053,26 +2019,15 @@ fn finish_inter_leaf(
         )?;
         None
     };
-    filter_records.defer_inter_leaf(
+    filter_records.record_inter_leaf(
         frontier,
         residual.as_ref(),
         sub_pu_size,
         block_qindex,
         lossless,
-    );
-    if params.allow_intrabc {
-        intrabc_state.record_block(
-            frontier.r,
-            frontier.c,
-            n4w,
-            n4h,
-            IntrabcBlockPrelude::from_use_skip(IntrabcUseSkip {
-                use_intrabc: false,
-                skip_flag: skip == 1,
-            })
-            .mark_inter(),
-        )?;
-    }
+        sequence.general.chroma_format_idc,
+        residual_blocks,
+    )?;
     let flags = syntax.flag_syntax(block.ref_frame0);
     block.residual = residual;
     let placed = placed_inter_block_at(
@@ -2100,7 +2055,7 @@ fn finish_inter_leaf(
 }
 
 pub(super) fn non_inter_flag_syntax(
-    intrabc_skip: Option<bool>,
+    intrabc: Option<(bool, bool)>,
     frame_precision: u8,
 ) -> NeighbourFlagSyntax {
     let mut syntax = NeighbourFlagSyntax {
@@ -2108,10 +2063,11 @@ pub(super) fn non_inter_flag_syntax(
         precision: BlockPrecisionRecord::explicit(frame_precision),
         ..NON_INTER_FLAG_SYNTAX
     };
-    if let Some(skip) = intrabc_skip {
+    if let Some((skip, morph_pred)) = intrabc {
         syntax.is_inter = true;
         syntax.ref_frame0 = INTRABC_REF_FRAME;
         syntax.skip = skip;
+        syntax.morph_pred = morph_pred;
     }
     syntax
 }

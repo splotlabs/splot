@@ -13,6 +13,40 @@ use splot_recon::{
 use super::reconstruct::{ReconstructBlockSetup, check_dense_len, reconstruct_block_setup};
 use super::{CoeffBlock, GeneralIntraResidualError, with_residual_scratch};
 
+#[inline]
+fn setup_cctx_pair(
+    [u_block, v_block]: [CoeffBlock<'_>; 2],
+    [u_len, v_len]: [usize; 2],
+    (log2_width, log2_height): (u32, u32),
+    (qindex, use_ddt, bit_depth): (u32, bool, BitDepth),
+) -> Result<[ReconstructBlockSetup; 2], GeneralIntraResidualError> {
+    let make = |plane, block: CoeffBlock<'_>, len| {
+        reconstruct_block_setup(
+            len,
+            qindex,
+            plane,
+            log2_width,
+            log2_height,
+            u_block.plane_tx_type(),
+            block.use_tcq,
+            use_ddt,
+            block.lossless,
+            None,
+            bit_depth,
+        )
+    };
+    let setups = [
+        make(PlaneId::U, u_block, u_len)?,
+        make(PlaneId::V, v_block, v_len)?,
+    ];
+    if setups[0].adjusted != setups[1].adjusted || setups[0].samples != setups[1].samples {
+        return Err(GeneralIntraResidualError::InvalidReconstructionState {
+            context: "CCTX paired transform geometry",
+        });
+    }
+    Ok(setups)
+}
+
 #[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: ReconSample>(
@@ -27,23 +61,12 @@ pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: Rec
     use_ddt: bool,
     bit_depth: BitDepth,
 ) -> Result<(Vec<T>, Vec<T>), GeneralIntraResidualError> {
-    let mut u_out = Vec::new();
-    let mut v_out = Vec::new();
+    let (mut u_out, mut v_out) = (Vec::new(), Vec::new());
     crate::test_support::with_auto_backend!(backend => {
         reconstruct_cctx_pair_vec(
-            backend,
-            u_block,
-            u_prediction,
-            v_block,
-            v_prediction,
-            qindex,
-            log2_width,
-            log2_height,
-            cctx_type,
-            use_ddt,
-            bit_depth,
-            &mut u_out,
-            &mut v_out,
+            backend, [u_block, v_block], [u_prediction, v_prediction],
+            qindex, (log2_width, log2_height), cctx_type, use_ddt, bit_depth,
+            [&mut u_out, &mut v_out],
         )
     })?;
     Ok((u_out, v_out))
@@ -67,84 +90,51 @@ pub fn reconstruct_general_intra_chroma_cctx_pair_into_with(
 ) -> Result<(), GeneralIntraResidualError> {
     reconstruct_cctx_pair_vec(
         backend,
-        u_block,
-        u_prediction,
-        v_block,
-        v_prediction,
+        [u_block, v_block],
+        [u_prediction, v_prediction],
         qindex,
-        log2_width,
-        log2_height,
+        (log2_width, log2_height),
         cctx_type,
         use_ddt,
         bit_depth,
-        u_out,
-        v_out,
+        [u_out, v_out],
     )
 }
 
 #[expect(clippy::too_many_arguments)]
 fn reconstruct_cctx_pair_vec<T: ReconSample>(
     backend: SimdBackend,
-    u_block: CoeffBlock<'_>,
-    u_prediction: &[T],
-    v_block: CoeffBlock<'_>,
-    v_prediction: &[T],
+    blocks: [CoeffBlock<'_>; 2],
+    predictions: [&[T]; 2],
     qindex: u32,
-    log2_width: u32,
-    log2_height: u32,
+    (log2_width, log2_height): (u32, u32),
     cctx_type: usize,
     use_ddt: bool,
     bit_depth: BitDepth,
-    u_out: &mut Vec<T>,
-    v_out: &mut Vec<T>,
+    outs: [&mut Vec<T>; 2],
 ) -> Result<(), GeneralIntraResidualError> {
-    let u_setup = reconstruct_block_setup(
-        u_prediction.len(),
-        qindex,
-        PlaneId::U,
-        log2_width,
-        log2_height,
-        u_block.plane_tx_type(),
-        u_block.use_tcq,
-        use_ddt,
-        u_block.lossless,
-        None,
-        bit_depth,
+    let setups = setup_cctx_pair(
+        blocks,
+        [predictions[0].len(), predictions[1].len()],
+        (log2_width, log2_height),
+        (qindex, use_ddt, bit_depth),
     )?;
-    let v_setup = reconstruct_block_setup(
-        v_prediction.len(),
-        qindex,
-        PlaneId::V,
-        log2_width,
-        log2_height,
-        u_block.plane_tx_type(),
-        v_block.use_tcq,
-        use_ddt,
-        v_block.lossless,
-        None,
-        bit_depth,
-    )?;
-    if u_setup.adjusted != v_setup.adjusted || u_setup.samples != v_setup.samples {
-        return Err(GeneralIntraResidualError::InvalidReconstructionState {
-            context: "CCTX paired transform geometry",
-        });
-    }
-
-    u_out.resize(u_setup.samples, T::default());
-    v_out.resize(v_setup.samples, T::default());
+    let [u_out, v_out] = outs;
+    u_out.resize(setups[0].samples, T::default());
+    v_out.resize(setups[1].samples, T::default());
     with_residual_scratch(|scratch| {
-        let [u_dequant, v_dequant] = dequantize_cctx_pair(
+        let dequants = dequantize_cctx_pair(
             backend,
-            [u_block, v_block],
-            [&u_setup, &v_setup],
+            blocks,
+            [&setups[0], &setups[1]],
             [&mut scratch.dequant, &mut scratch.dequant_pair],
             cctx_type,
         )?;
-        let pairs = [
-            (&u_setup, u_dequant, u_prediction, &mut *u_out),
-            (&v_setup, v_dequant, v_prediction, &mut *v_out),
-        ];
-        for (setup, dequant, prediction, out) in pairs {
+        for ((setup, dequant), (prediction, out)) in setups
+            .iter()
+            .zip(dequants)
+            .zip(predictions.into_iter().zip([&mut *u_out, &mut *v_out]))
+        {
             if let Some(fused) = setup.fused_pre_dequant()
                 && fused.add_onto_with(
                     backend,
@@ -169,8 +159,7 @@ fn reconstruct_cctx_pair_vec<T: ReconSample>(
             reconstruct_add_residual_with(backend, prediction, residual, bit_depth, out)?;
         }
         Ok::<(), GeneralIntraResidualError>(())
-    })?;
-    Ok(())
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -178,47 +167,31 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     surface: &mut CurrentFrameSurface<'_, '_, T>,
     scratch: &mut super::ResidualScratch,
-    [u_block, v_block]: [CoeffBlock<'_>; 2],
+    blocks: [CoeffBlock<'_>; 2],
     (x, y, size): (usize, usize, IntraRectBlockSize),
     qindex: u32,
     cctx_type: usize,
     use_ddt: bool,
     bit_depth: BitDepth,
 ) -> Result<(), GeneralIntraResidualError> {
-    let (log2_width, log2_height) = (size.log2_width().into(), size.log2_height().into());
-    let setup = |plane, block: CoeffBlock<'_>| {
-        reconstruct_block_setup(
-            size.sample_count(),
-            qindex,
-            plane,
-            log2_width,
-            log2_height,
-            u_block.plane_tx_type(),
-            block.use_tcq,
-            use_ddt,
-            block.lossless,
-            None,
-            bit_depth,
-        )
-    };
-    let (u_setup, v_setup) = (setup(PlaneId::U, u_block)?, setup(PlaneId::V, v_block)?);
-    if u_setup.adjusted != v_setup.adjusted || u_setup.samples != v_setup.samples {
-        return Err(GeneralIntraResidualError::InvalidReconstructionState {
-            context: "CCTX paired transform geometry",
-        });
-    }
-    let [u_dequant, v_dequant] = dequantize_cctx_pair(
+    let setups = setup_cctx_pair(
+        blocks,
+        [size.sample_count(); 2],
+        (size.log2_width().into(), size.log2_height().into()),
+        (qindex, use_ddt, bit_depth),
+    )?;
+    let dequants = dequantize_cctx_pair(
         backend,
-        [u_block, v_block],
-        [&u_setup, &v_setup],
+        blocks,
+        [&setups[0], &setups[1]],
         [&mut scratch.dequant, &mut scratch.dequant_pair],
         cctx_type,
     )?;
-    let pairs = [
-        (PlaneId::U, &u_setup, u_dequant),
-        (PlaneId::V, &v_setup, v_dequant),
-    ];
-    for (plane, setup, dequant) in pairs {
+    for ((plane, setup), dequant) in [PlaneId::U, PlaneId::V]
+        .into_iter()
+        .zip(&setups)
+        .zip(dequants)
+    {
         #[cfg(feature = "block-evidence")]
         let capture = super::reconstruct::capture_residual(plane, x, y, size);
         if let Some(fused) = residual_capture_path!(
@@ -253,8 +226,6 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     Ok(())
 }
 
-/// The § 7.14.6 dequantized pair: the whole rows that the longer block
-/// reaches.
 fn dequantize_cctx_pair<'a>(
     backend: SimdBackend,
     [u, v]: [CoeffBlock<'_>; 2],
@@ -285,7 +256,6 @@ fn dequantize_cctx_pair<'a>(
     Ok([&u_out[..coded], &v_out[..coded]])
 }
 
-/// The coefficients that `block` codes: none without an end of block.
 fn coded_quant<'a>(
     block: CoeffBlock<'a>,
     setup: &ReconstructBlockSetup,
@@ -303,11 +273,11 @@ mod tests {
     use super::*;
 
     fn setups() -> [ReconstructBlockSetup; 2] {
-        [PlaneId::U, PlaneId::V].map(|plane| {
+        [PlaneId::U, PlaneId::V].map(|p| {
             reconstruct_block_setup(
                 64,
                 99,
-                plane,
+                p,
                 3,
                 3,
                 DCT_DCT,
@@ -324,84 +294,40 @@ mod tests {
     fn block(eob: u16, len: usize) -> LumaCoeffBlock {
         LumaCoeffBlock {
             eob,
-            scan_order: false,
-            #[cfg(feature = "block-evidence")]
-            coding: crate::bitstream::tile_payload::CoefficientCoding::Ordinary,
-            quant_start: 0,
             quant_len: len as u16,
             zero_tail: (64 - len) as u16,
-            intra_ist: None,
-            cctx_type: None,
-            plane_tx_type: DCT_DCT as u8,
-            use_tcq: false,
-            lossless: false,
+            ..LumaCoeffBlock::empty(DCT_DCT, false)
         }
     }
 
-    fn pair<'a>(
-        blocks: [CoeffBlock<'_>; 2],
-        [u_setup, v_setup]: &[ReconstructBlockSetup; 2],
-        out: [&'a mut [i32]; 2],
-        cctx_type: usize,
-    ) -> Result<[&'a [i32]; 2], GeneralIntraResidualError> {
-        crate::test_support::with_auto_backend!(backend => {
-            dequantize_cctx_pair(backend, blocks, [u_setup, v_setup], out, cctx_type)
-        })
-    }
-
-    /// Which coefficients reach the kernel: a block without an end of block
-    /// codes none, whatever its span holds. The arithmetic has its oracle
-    /// test in `splot-recon`.
     #[test]
-    fn cctx_pair_rotates_the_coded_rows_of_both_blocks() {
+    fn cctx_pair_rotates_and_validates_blocks() {
         let quant = [3, -7, 5, 2, -2, 5, 11, 9, 1];
-        let setups = setups();
-        let params = [&setups[0].params, &setups[1].params];
+        let s = setups();
+        let params = [&s[0].params, &s[1].params];
         for (u_len, v_len) in [(0, 0), (0, 9), (9, 0), (9, 4), (4, 9), (9, 9)] {
             for (u_eob, v_eob) in [(1, 1), (0, 1), (1, 0)] {
-                let [u_block, v_block] = [block(u_eob, u_len), block(v_eob, v_len)];
                 let coded = [(u_eob, u_len), (v_eob, v_len)]
                     .map(|(eob, len)| &quant[..if eob == 0 { 0 } else { len }]);
-                let (mut want_u, mut want_v) = ([i32::MAX; 64], [i32::MIN; 64]);
-                let written = crate::test_support::with_auto_backend!(backend => {
-                    dequantize_cctx_pair_with(
-                        backend,
-                        params,
-                        coded,
-                        CCTX_MTX[4],
-                        [&mut want_u, &mut want_v],
-                    )
-                })
-                .unwrap();
-                let (mut actual_u, mut actual_v) = ([i32::MAX; 64], [i32::MIN; 64]);
-                let got = pair(
-                    [u_block.view(&quant[..u_len]), v_block.view(&quant[..v_len])],
-                    &setups,
-                    [&mut actual_u, &mut actual_v],
-                    5,
-                )
-                .unwrap();
-                assert_eq!(got, [&want_u[..written], &want_v[..written]]);
-                assert_eq!((actual_u, actual_v), (want_u, want_v));
+                let (mut wu, mut wv, mut au, mut av) = (
+                    [i32::MAX; 64],
+                    [i32::MIN; 64],
+                    [i32::MAX; 64],
+                    [i32::MIN; 64],
+                );
+                let (written, got) = crate::test_support::with_auto_backend!(b => (
+                    dequantize_cctx_pair_with(b, params, coded, CCTX_MTX[4], [&mut wu, &mut wv]).unwrap(),
+                    dequantize_cctx_pair(b, [block(u_eob, u_len).view(&quant[..u_len]), block(v_eob, v_len).view(&quant[..v_len])], [&s[0], &s[1]], [&mut au, &mut av], 5).unwrap(),
+                ));
+                assert_eq!(got, [&wu[..written], &wv[..written]]);
+                assert_eq!((au, av), (wu, wv));
             }
         }
-    }
-
-    #[test]
-    fn invalid_cctx_pair_state_is_rejected_before_any_write() {
-        let quant = [11, 12, 21, 22];
-        let setups = setups();
         let (mut u, mut v) = ([7; 64], [9; 64]);
-        for cctx_type in [0, 7] {
-            let block = block(1, 4);
-            let result = pair(
-                [block.view(&quant); 2],
-                &setups,
-                [&mut u, &mut v],
-                cctx_type,
-            );
+        for bad in [0, 7] {
+            let res = crate::test_support::with_auto_backend!(b => dequantize_cctx_pair(b, [block(1, 4).view(&quant[..4]); 2], [&s[0], &s[1]], [&mut u, &mut v], bad));
             assert!(matches!(
-                result,
+                res,
                 Err(GeneralIntraResidualError::InvalidReconstructionState {
                     context: "CCTX type"
                 })
@@ -411,14 +337,9 @@ mod tests {
             zero_tail: 59,
             ..block(1, 4)
         };
-        let result = pair(
-            [block(1, 4).view(&quant), short.view(&quant)],
-            &setups,
-            [&mut u, &mut v],
-            1,
-        );
+        let res = crate::test_support::with_auto_backend!(b => dequantize_cctx_pair(b, [block(1, 4).view(&quant[..4]), short.view(&quant[..4])], [&s[0], &s[1]], [&mut u, &mut v], 1));
         assert!(matches!(
-            result,
+            res,
             Err(GeneralIntraResidualError::QuantLength {
                 expected: 64,
                 actual: 63

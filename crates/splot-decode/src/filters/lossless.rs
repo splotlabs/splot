@@ -11,7 +11,7 @@ const MI_SIZE: usize = 4;
 const CDEF_BLOCK_MI: usize = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LosslessBlockGrid {
+pub struct LosslessBlockGrid {
     mi_rows: usize,
     mi_cols: usize,
     luma: Vec<bool>,

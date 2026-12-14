@@ -21,11 +21,11 @@ use crate::block_evidence::DecodedTransformUnit;
 use crate::pipeline::general_intra::inherited_chroma_angle_delta;
 
 use super::reconstruct_dispatch::ReconStep;
-use super::transform_units::tx_size_log2;
 use super::{
-    DCT_DCT, DeblockRecorder, ResidualPlanError, ResidualPlanInput, ResidualPlanePlan, chroma_pair,
+    DCT_DCT, DeblockRecorder, RectLumaPlan, ResidualPlanError, ResidualPlanInput,
+    ResidualPlanePlan, ResidualReconstructionPlan, TX_4X4, chroma_pair,
 };
-use crate::tile::block_context::{BlockCtx, FrameTileCtx};
+use crate::tile::block_context::{BlockCtx, BlockRect, FrameTileCtx, TxShape};
 use splot_core::headers::sequence::ChromaFormatIdc;
 
 pub(crate) struct ParsedGeneralIntraResidual {
@@ -182,11 +182,93 @@ impl ResidualPlaneArena {
     }
 }
 
+impl ResidualReconstructionPlan {
+    pub(super) fn for_luma_transform_row(mut self, is_parent_row: bool) -> Self {
+        if !is_parent_row
+            && let Self::Luma(RectLumaPlan::Directional { mrl: Some(mrl), .. }) = &mut self
+        {
+            mrl.above_mrl_index = mrl.mrl_index;
+            mrl.is_sb_boundary = false;
+        }
+        self
+    }
+}
+
 impl ResidualPlanePlan {
-    pub(super) fn apply_reconstruction_tx_type(&self, coeffs: &mut LumaCoeffBlock) {
+    pub fn apply_reconstruction_tx_type(&self, coeffs: &mut LumaCoeffBlock) {
         if let Some(tx_type) = self.reconstruction_tx_type {
             coeffs.plane_tx_type = tx_type;
         }
+    }
+
+    pub fn lossless_transform_unit_tx_size(&self, segment_lossless: Option<bool>) -> Option<usize> {
+        let tx_size = usize::from(self.tx_size);
+        if segment_lossless != Some(true) || (!self.fsc_mode && tx_size == TX_4X4) {
+            return None;
+        }
+        if !self.fsc_mode {
+            return Some(TX_4X4);
+        }
+        let (log2_width, log2_height) = tx_size_log2(tx_size).ok()?;
+        let unit_width4 = (1usize << log2_width) >> 2;
+        let unit_height4 = (1usize << log2_height) >> 2;
+        (unit_width4 < self.tx.width4() || unit_height4 < self.tx.height4()).then_some(tx_size)
+    }
+
+    pub fn lossless_unit_starts_in_frame(&self, frame: FrameTileCtx, x: usize, y: usize) -> bool {
+        let (sub_x, sub_y) =
+            crate::tile::block_context::plane_subsampling(frame.chroma(), self.plane_id);
+        x < ((frame.frame_mi_cols() * 4) >> sub_x) && y < ((frame.frame_mi_rows() * 4) >> sub_y)
+    }
+
+    pub fn transform_unit_plan(
+        &self,
+        frame: FrameTileCtx,
+        block: &PositionedLumaCoeffBlock,
+    ) -> core::result::Result<ResidualPlanePlan, GeneralIntraResidualError> {
+        let mut reconstruction = self.reconstruction;
+        if block.y != self.y
+            && let ResidualReconstructionPlan::Luma(RectLumaPlan::Directional {
+                mrl: Some(mrl),
+                ..
+            }) = &mut reconstruction
+        {
+            mrl.above_mrl_index = mrl.mrl_index;
+            mrl.is_sb_boundary = false;
+        }
+        let tx = TxShape::from_tx_size(usize::from(block.tx_size)).ok_or(
+            GeneralIntraResidualError::TransformPartitionGeometry {
+                table: "Tx_Width_Log2",
+                index: usize::from(block.tx_size),
+            },
+        )?;
+        let (width4, height4) = (tx.width4(), tx.height4());
+        let (sub_x, sub_y) =
+            crate::tile::block_context::plane_subsampling(frame.chroma(), self.plane_id);
+        let rect = BlockRect::new(
+            (block.y as usize >> 2) << sub_y,
+            (block.x as usize >> 2) << sub_x,
+            width4 << sub_x,
+            height4 << sub_y,
+        );
+        Ok(ResidualPlanePlan {
+            rect,
+            tx_size: block.tx_size,
+            x: block.x,
+            y: block.y,
+            tx,
+            residual_width4: width4 as u16,
+            residual_height4: height4 as u16,
+            zero_corners: block.middle,
+            tx_partitioned: true,
+            reconstruction,
+            ..*self
+        })
+    }
+
+    pub const fn tx_fills_residual_block(&self) -> bool {
+        self.tx.width4() == self.residual_width4 as usize
+            && self.tx.height4() == self.residual_height4 as usize
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -588,7 +670,7 @@ impl ParsedGeneralIntraResidual {
 }
 
 impl ResidualPlanePlan {
-    pub(super) fn publish_luma_transform(&self, block_decoded: &mut TileBlockDecodedState) {
+    pub fn publish_luma_transform(&self, block_decoded: &mut TileBlockDecodedState) {
         if self.plane_id == PlaneId::Y {
             block_decoded.set_luma_transform(
                 self.x as usize,
@@ -598,6 +680,17 @@ impl ResidualPlanePlan {
             );
         }
     }
+}
+
+pub(crate) fn tx_size_log2(
+    tx_size: usize,
+) -> core::result::Result<(u32, u32), GeneralIntraResidualError> {
+    TxShape::from_tx_size(tx_size)
+        .map(|s| (s.width_log2(), s.height_log2()))
+        .ok_or(GeneralIntraResidualError::TransformPartitionGeometry {
+            table: "Tx_Width_Log2",
+            index: tx_size,
+        })
 }
 
 impl ParsedResidualPlane {

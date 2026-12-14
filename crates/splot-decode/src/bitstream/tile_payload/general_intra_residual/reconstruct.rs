@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Shared transform-block reconstruction setup.
+//! Shared transform-block reconstruction setup and unified in-place/buffered residual addition.
 
 #[cfg(feature = "block-evidence")]
 use crate::block_evidence::{DecodeStage, stages};
@@ -11,10 +11,10 @@ use splot_recon::math::round2_i32;
 use splot_recon::{
     BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, DequantBlockParams, DpcmDirection,
     FlatDequant, IntraRectBlockSize, InverseTransform2dOuter, InverseTransformAdd, PlaneId,
-    ReconSample, SecondaryInverseTransform, coefficient_scan_slice, dequant_coefficient,
-    dequantize_with_secondary_and_backend, inverse_transform_2d_outer_adjusted_with,
-    inverse_transform_2d_outer_with_scratch_and_backend, secondary_inverse_transform_scan_with,
-    tx_class,
+    ReconSample, SecondaryInverseTransform, TransformClass, coefficient_scan_slice,
+    dequant_coefficient, dequantize_with_secondary_and_backend,
+    inverse_transform_2d_outer_adjusted_with, inverse_transform_2d_outer_with_scratch_and_backend,
+    secondary_inverse_transform_scan_with, tx_class,
 };
 
 use super::{
@@ -23,19 +23,15 @@ use super::{
     block_qm_level, current_quantizers, directional_intra_dir, intra_secondary_transform_kernel,
     invalid_reconstruction_state_error, resolve_block_qm,
 };
-use splot_recon::TransformClass;
 
 pub(super) struct ReconstructBlockSetup {
     pub(super) adjusted: usize,
     pub(super) samples: usize,
     pub(super) params: DequantBlockParams,
-    /// The [`InverseTransform2dOuter::resolve`] inputs, resolved only off the
-    /// fused path.
     resolve: (usize, u32, u32, bool, bool, Option<DpcmDirection>),
 }
 
 impl ReconstructBlockSetup {
-    /// The block's § 7.15.4 transform parameters.
     pub(super) fn transform(&self) -> splot_recon::Result<InverseTransform2dOuter> {
         let (plane_tx_type, log2_width, log2_height, use_ddt, lossless, dpcm) = self.resolve;
         InverseTransform2dOuter::resolve(
@@ -49,8 +45,6 @@ impl ReconstructBlockSetup {
         )
     }
 
-    /// The fused transform and add of a block whose coefficients are already
-    /// dequantized (including quantization matrices and CCTX).
     pub(super) fn fused_pre_dequant(&self) -> Option<InverseTransformAdd> {
         let (plane_tx_type, log2_width, log2_height, use_ddt, lossless, dpcm) = self.resolve;
         if lossless || dpcm.is_some() {
@@ -67,18 +61,15 @@ pub fn resolve_secondary_inverse_transform(
     bit_depth: BitDepth,
     luma_context: Option<LumaTransformTypeContext>,
 ) -> Result<Option<SecondaryInverseTransform>, GeneralIntraResidualError> {
-    let Some(ist) = block.intra_ist else {
+    let Some(ist) = block.intra_ist.filter(|ist| ist.sec_tx_type != 0) else {
         return Ok(None);
     };
-    if ist.sec_tx_type == 0 {
-        return Ok(None);
-    }
-    let tx_width = transform_dimension(log2_width)?;
-    let tx_height = transform_dimension(log2_height)?;
-    let w = tx_width.min(32);
-    let h = tx_height.min(32);
-    let large = w >= 8 && h >= 8;
-    let n = if !large {
+    let (tx_width, tx_height) = (
+        transform_dimension(log2_width)?,
+        transform_dimension(log2_height)?,
+    );
+    let (w, h) = (tx_width.min(32), tx_height.min(32));
+    let n = if w < 8 || h < 8 {
         IST_4X4_HEIGHT
     } else if (tx_width == 8 && tx_height == 8) || block.plane_tx_type() == ADST_ADST {
         IST_8X8_HEIGHT_RED
@@ -86,7 +77,7 @@ pub fn resolve_secondary_inverse_transform(
         IST_8X8_HEIGHT
     };
     let (kernel, transpose) = if let Some(luma_context) = luma_context {
-        let most_probable_stx_set = ist
+        let mps = ist
             .most_probable_stx_set
             .ok_or_else(|| invalid_reconstruction_state_error("active intra IST set"))?;
         let mode = directional_intra_dir(luma_context, (tx_width, tx_height), "intra IST")?;
@@ -94,7 +85,7 @@ pub fn resolve_secondary_inverse_transform(
             intra_secondary_transform_kernel(
                 mode,
                 block.plane_tx_type(),
-                most_probable_stx_set.into(),
+                mps.into(),
                 tx_width,
                 tx_height,
             )?,
@@ -113,9 +104,10 @@ pub fn resolve_secondary_inverse_transform(
     Ok(Some(SecondaryInverseTransform {
         w,
         h,
-        n: match block.eob() {
-            0 => n,
-            eob => n.min(eob),
+        n: if block.eob() == 0 {
+            n
+        } else {
+            n.min(block.eob())
         },
         kernel,
         sec_tx_type: ist.sec_tx_type.into(),
@@ -180,35 +172,15 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_wi
     bit_depth: BitDepth,
     #[cfg(feature = "block-evidence")] capture_origin: Option<(usize, usize)>,
 ) -> Result<(), GeneralIntraResidualError> {
-    let (plane_id, dpcm, secondary) = if let Some(luma_context) = luma_context {
-        (
-            PlaneId::Y,
-            luma_context.dpcm,
-            resolve_secondary_inverse_transform(
-                block,
-                log2_width,
-                log2_height,
-                bit_depth,
-                Some(luma_context),
-            )?,
-        )
-    } else {
-        (plane_id, dpcm, None)
-    };
-    let setup = reconstruct_block_setup(
+    let (setup, secondary, quant_plane) = resolve_setup_and_secondary(
+        block,
         prediction.len(),
-        qindex,
         plane_id,
-        log2_width,
-        log2_height,
-        block.plane_tx_type(),
-        use_tcq && block.use_tcq,
-        false,
-        block.lossless,
+        (log2_width, log2_height),
+        (qindex, use_tcq, false, bit_depth),
+        luma_context,
         dpcm,
-        bit_depth,
     )?;
-    check_dense_len(block, &setup)?;
     out.resize(setup.samples, T::default());
     super::with_residual_scratch(|scratch| {
         let residual = intra_residual(
@@ -223,25 +195,15 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_wi
         #[cfg(feature = "block-evidence")]
         if let Some((x, y)) = capture_origin {
             let size = IntraRectBlockSize::new(log2_width as u8, log2_height as u8)?;
-            record_residual(plane_id, x, y, size, residual, false);
+            record_residual(quant_plane, x, y, size, residual, false);
         }
+        #[cfg(not(feature = "block-evidence"))]
+        let _ = quant_plane;
         splot_recon::reconstruct_add_residual_with(backend, prediction, residual, bit_depth, out)
     })
     .map_err(reconstruct_error)
 }
 
-/// Reconstructs one general-intra transform block straight into the current
-/// frame, fusing the AV2 § 7.14.3 residual addition with the block's frame write.
-///
-/// This is the write-through form of
-/// `reconstruct_general_intra_coeff_block_rect_with_prediction_into_with` followed
-/// by `write_rect_block_with`: it drops the reconstructed-block staging buffer, its
-/// fill, its range scan, and the block-to-plane copy. Returns `Ok(false)`
-/// without touching the frame when the block cannot take the write-through path
-/// — a block overhanging the frame edge, whose in-frame clamp only the buffered
-/// write reproduces, or a caller bit depth other than the frame's, whose
-/// out-of-range samples only the buffered write can reject — leaving the caller
-/// to reconstruct it through the staging buffer.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: ReconSample>(
     backend: SimdBackend,
@@ -271,28 +233,17 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: Reco
     }
     #[cfg(feature = "block-evidence")]
     let capture = capture_residual(plane_id, x, y, block_size);
-    let fused = fused_intra_setup(
+    let (quant_plane, effective_dpcm) = effective_plane_dpcm(plane_id, luma_context, dpcm);
+    let fused = fused_residual_setup(
         block,
-        plane_id,
         block_size,
         qindex,
-        use_tcq,
-        luma_context,
-        dpcm,
+        quant_plane,
+        use_tcq && block.use_tcq,
+        false,
+        effective_dpcm,
         bit_depth,
     );
-    let general = || {
-        intra_residual_setup(
-            block,
-            plane_id,
-            block_size,
-            qindex,
-            use_tcq,
-            luma_context,
-            dpcm,
-            bit_depth,
-        )
-    };
     let written = workspace.with_rect_block_rows_mut(plane_id, x, y, block_size, |rows| {
         super::with_residual_scratch(|scratch| {
             let (dst, stride) = rows.prediction_target();
@@ -324,7 +275,18 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: Reco
             {
                 return Ok(());
             }
-            let (setup, secondary) = general()?;
+            let (setup, secondary, _) = resolve_setup_and_secondary(
+                block,
+                block_size.sample_count(),
+                plane_id,
+                (
+                    u32::from(block_size.log2_width()),
+                    u32::from(block_size.log2_height()),
+                ),
+                (qindex, use_tcq, false, bit_depth),
+                luma_context,
+                dpcm,
+            )?;
             let residual = intra_residual(
                 backend,
                 kernels,
@@ -346,42 +308,254 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: Reco
     Ok(written.is_some())
 }
 
-const fn reconstruct_error(source: splot_recon::ReconError) -> GeneralIntraResidualError {
-    GeneralIntraResidualError::Reconstruct { source }
-}
-
-/// The fused transform and add of an intra block (see
-/// [`fused_residual_setup`]).
 #[expect(clippy::too_many_arguments)]
-fn fused_intra_setup(
+#[inline]
+pub(crate) fn add_general_intra_coeff_block_residual_in_place_with<T: ReconSample>(
+    backend: SimdBackend,
+    workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
     plane_id: PlaneId,
+    x: usize,
+    y: usize,
     block_size: IntraRectBlockSize,
     qindex: u32,
     use_tcq: bool,
     luma_context: Option<LumaTransformTypeContext>,
     dpcm: Option<DpcmDirection>,
     bit_depth: BitDepth,
-) -> Option<(InverseTransformAdd, FlatDequant)> {
-    let (plane_id, dpcm) = match luma_context {
-        Some(luma_context) => (PlaneId::Y, luma_context.dpcm),
-        None => (plane_id, dpcm),
-    };
-    fused_residual_setup(
+) -> Result<(), GeneralIntraResidualError> {
+    super::with_residual_scratch(|scratch| {
+        add_coeff_block_residual_in_place_with::<T, false>(
+            backend,
+            &mut CurrentFrameSurface::Frame(workspace),
+            scratch,
+            block,
+            (plane_id, x, y, block_size),
+            (qindex, use_tcq, false, bit_depth),
+            luma_context,
+            dpcm,
+        )
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn reconstruct_inter_coeff_block_residual_rect_into_with<T: ReconSample>(
+    backend: SimdBackend,
+    sink: &mut CurrentFrameSurface<'_, '_, T>,
+    scratch: &mut super::ResidualScratch,
+    block: CoeffBlock<'_>,
+    plane_id: PlaneId,
+    x: usize,
+    y: usize,
+    block_size: IntraRectBlockSize,
+    qindex: u32,
+    use_tcq: bool,
+    use_ddt: bool,
+    bit_depth: BitDepth,
+) -> Result<(), GeneralIntraResidualError> {
+    add_coeff_block_residual_in_place_with::<T, true>(
+        backend,
+        sink,
+        scratch,
         block,
-        block_size,
-        qindex,
-        plane_id,
-        use_tcq && block.use_tcq,
-        false,
-        dpcm,
-        bit_depth,
+        (plane_id, x, y, block_size),
+        (qindex, use_tcq, use_ddt, bit_depth),
+        None,
+        None,
     )
 }
 
-/// The fused transform and add of a block without a secondary transform,
-/// with its flat dequantization; `None` sends the block down the general
-/// path, which also reports a block of the wrong length.
+#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::inline_always,
+    reason = "specializes inter vs intra hot residual path"
+)]
+#[inline(always)]
+fn add_coeff_block_residual_in_place_with<T: ReconSample, const IS_INTER: bool>(
+    backend: SimdBackend,
+    sink: &mut CurrentFrameSurface<'_, '_, T>,
+    scratch: &mut super::ResidualScratch,
+    block: CoeffBlock<'_>,
+    (plane_id, x, y, block_size): (PlaneId, usize, usize, IntraRectBlockSize),
+    (qindex, use_tcq, use_ddt, bit_depth): (u32, bool, bool, BitDepth),
+    luma_context: Option<LumaTransformTypeContext>,
+    dpcm: Option<DpcmDirection>,
+) -> Result<(), GeneralIntraResidualError> {
+    let kernels = sink.kernels();
+    #[cfg(feature = "block-evidence")]
+    let capture = capture_residual(plane_id, x, y, block_size);
+    let (quant_plane, effective_dpcm) = if IS_INTER {
+        (plane_id, None)
+    } else {
+        effective_plane_dpcm(plane_id, luma_context, dpcm)
+    };
+    let use_block_tcq = use_tcq && block.use_tcq;
+    let fused = fused_residual_setup(
+        block,
+        block_size,
+        qindex,
+        quant_plane,
+        use_block_tcq,
+        use_ddt,
+        effective_dpcm,
+        bit_depth,
+    );
+    if let Some((fused, flat)) = residual_capture_path!(fused, fused.filter(|_| !capture)) {
+        if IS_INTER && let Some(residual) = fused.flat_residual(block.quant, Some(flat), bit_depth)
+        {
+            sink.add_constant_residual_rect_block_with(
+                backend, plane_id, x, y, block_size, residual,
+            )
+            .map_err(reconstruct_error)?;
+            return Ok(());
+        }
+        if let Some((dst, stride)) = sink
+            .residual_rect_mut(plane_id, x, y, block_size)
+            .map_err(reconstruct_error)?
+            && fused.add_with(
+                backend,
+                block.quant,
+                (Some(flat), bit_depth),
+                dst,
+                stride,
+                &mut scratch.transform,
+            )
+        {
+            return Ok(());
+        }
+    }
+    let secondary_allowed = IS_INTER || luma_context.is_some();
+    if secondary_allowed
+        && residual_capture_path!(has_secondary(block), !capture && has_secondary(block))
+        && let Some((dst, stride)) = sink
+            .residual_rect_mut(plane_id, x, y, block_size)
+            .map_err(reconstruct_error)?
+        && add_secondary_fused::<T>(
+            (backend, kernels),
+            block,
+            (block_size, quant_plane, bit_depth),
+            (qindex, use_block_tcq, use_ddt),
+            luma_context,
+            (None, dst, stride),
+            scratch,
+        )?
+    {
+        return Ok(());
+    }
+    let (setup, secondary, _) = resolve_setup_and_secondary(
+        block,
+        block_size.sample_count(),
+        plane_id,
+        (
+            u32::from(block_size.log2_width()),
+            u32::from(block_size.log2_height()),
+        ),
+        (qindex, use_tcq, use_ddt, bit_depth),
+        luma_context,
+        dpcm,
+    )?;
+    if IS_INTER
+        && block.eob == 1
+        && block.plane_tx_type() == DCT_DCT
+        && !block.lossless
+        && secondary.is_none()
+        && setup.params.qm.is_none()
+    {
+        let transform = setup.transform().map_err(reconstruct_error)?;
+        let residual =
+            dct_dc_residual(block.quant.first().copied().unwrap_or(0), &setup, transform);
+        #[cfg(feature = "block-evidence")]
+        if capture {
+            stages::transform_samples(
+                DecodeStage::Residual,
+                plane_id,
+                stages::block_rect(x, y, block_size),
+                true,
+                |_, _| Some(residual),
+            );
+        }
+        sink.add_constant_residual_rect_block_with(backend, plane_id, x, y, block_size, residual)
+            .map_err(reconstruct_error)?;
+        return Ok(());
+    }
+    let residual = intra_residual(
+        backend,
+        kernels,
+        block,
+        &setup,
+        secondary.as_ref(),
+        scratch,
+        true,
+    )
+    .map_err(reconstruct_error)?;
+    #[cfg(feature = "block-evidence")]
+    if capture {
+        record_residual(plane_id, x, y, block_size, residual, true);
+    }
+    sink.add_adjusted_residual_rect_block_with(backend, plane_id, x, y, block_size, residual)
+        .map_err(reconstruct_error)
+}
+
+#[inline]
+const fn reconstruct_error(source: splot_recon::ReconError) -> GeneralIntraResidualError {
+    GeneralIntraResidualError::Reconstruct { source }
+}
+
+#[inline]
+const fn effective_plane_dpcm(
+    plane_id: PlaneId,
+    luma_context: Option<LumaTransformTypeContext>,
+    dpcm: Option<DpcmDirection>,
+) -> (PlaneId, Option<DpcmDirection>) {
+    match luma_context {
+        Some(ctx) => (PlaneId::Y, ctx.dpcm),
+        None => (plane_id, dpcm),
+    }
+}
+
+#[inline]
+fn resolve_setup_and_secondary(
+    block: CoeffBlock<'_>,
+    prediction_len: usize,
+    plane_id: PlaneId,
+    (log2_width, log2_height): (u32, u32),
+    (qindex, use_tcq, use_ddt, bit_depth): (u32, bool, bool, BitDepth),
+    luma_context: Option<LumaTransformTypeContext>,
+    dpcm: Option<DpcmDirection>,
+) -> Result<
+    (
+        ReconstructBlockSetup,
+        Option<SecondaryInverseTransform>,
+        PlaneId,
+    ),
+    GeneralIntraResidualError,
+> {
+    let (quant_plane, effective_dpcm) = effective_plane_dpcm(plane_id, luma_context, dpcm);
+    let secondary = resolve_secondary_inverse_transform(
+        block,
+        log2_width,
+        log2_height,
+        bit_depth,
+        luma_context,
+    )?;
+    let setup = reconstruct_block_setup(
+        prediction_len,
+        qindex,
+        quant_plane,
+        log2_width,
+        log2_height,
+        block.plane_tx_type(),
+        use_tcq && block.use_tcq,
+        use_ddt,
+        block.lossless,
+        effective_dpcm,
+        bit_depth,
+    )?;
+    check_dense_len(block, &setup)?;
+    Ok((setup, secondary, quant_plane))
+}
+
 #[expect(clippy::too_many_arguments)]
 #[inline]
 fn fused_residual_setup(
@@ -398,24 +572,16 @@ fn fused_residual_setup(
         return None;
     }
     let fused = fused_transform(block, block_size, plane_id, use_ddt)?;
-    let plane_tx_type = block.plane_tx_type();
     let (dc_quant, ac_quant) = current_quantizers(plane_id, qindex, bit_depth);
-    let dq_denom = dq_denom(block_size.sample_count(), use_tcq, plane_tx_type);
+    let dq_denom = dq_denom(block_size.sample_count(), use_tcq, block.plane_tx_type());
     FlatDequant::new(dc_quant, ac_quant, dq_denom).map(|flat| (fused, flat))
 }
 
-/// Whether `block` codes a secondary transform.
 #[inline]
 fn has_secondary(block: CoeffBlock<'_>) -> bool {
     block.intra_ist.is_some_and(|ist| ist.sec_tx_type != 0)
 }
 
-/// Adds the residual of a block of `plane_id` with a secondary transform
-/// onto the block at the start of `dst` through the fused transform, its
-/// coefficients dequantized through the secondary transform first, after
-/// writing `prediction` there when it is given; `luma_context` holds its
-/// intra luma context, `None` for an inter block. `false` with `dst`
-/// untouched sends the block down the general path.
 #[inline(never)]
 fn add_secondary_fused<T: ReconSample>(
     (backend, kernels): (SimdBackend, splot_recon::KernelSelection),
@@ -426,20 +592,16 @@ fn add_secondary_fused<T: ReconSample>(
     (prediction, dst, stride): (Option<&[T]>, &mut [T], usize),
     scratch: &mut super::ResidualScratch,
 ) -> Result<bool, GeneralIntraResidualError> {
-    if block.lossless || luma_context.is_some_and(|context| context.dpcm.is_some()) {
+    if block.lossless || luma_context.is_some_and(|c| c.dpcm.is_some()) {
         return Ok(false);
     }
     let Some(fused) = fused_transform(block, block_size, plane_id, use_ddt) else {
         return Ok(false);
     };
-    let (log2_width, log2_height) = (
-        u32::from(block_size.log2_width()),
-        u32::from(block_size.log2_height()),
-    );
     let Some(secondary) = resolve_secondary_inverse_transform(
         block,
-        log2_width,
-        log2_height,
+        u32::from(block_size.log2_width()),
+        u32::from(block_size.log2_height()),
         bit_depth,
         luma_context,
     )?
@@ -472,9 +634,6 @@ fn add_secondary_fused<T: ReconSample>(
         .map_err(reconstruct_error)
 }
 
-/// The fused transform of a block of `plane_id`; `None` for a shape
-/// it does not cover, a block of the wrong length or a block weighted by a
-/// quantization matrix.
 #[inline]
 fn fused_transform(
     block: CoeffBlock<'_>,
@@ -483,165 +642,23 @@ fn fused_transform(
     use_ddt: bool,
 ) -> Option<InverseTransformAdd> {
     let plane_tx_type = block.plane_tx_type();
-    let (log2_w, log2_h) = (block_size.log2_width(), block_size.log2_height());
-    let fused = InverseTransformAdd::new(plane_tx_type, log2_w.into(), log2_h.into(), use_ddt)?;
+    let fused = InverseTransformAdd::new(
+        plane_tx_type,
+        block_size.log2_width().into(),
+        block_size.log2_height().into(),
+        use_ddt,
+    )?;
     let (w, h) = (block_size.width(), block_size.height());
-    let flat = block_qm_level(plane_id, plane_tx_type, w, h).is_none();
-    (block.dense_len() == w * h && flat).then_some(fused)
+    (block.dense_len() == w * h && block_qm_level(plane_id, plane_tx_type, w, h).is_none())
+        .then_some(fused)
 }
 
-/// The § 7.14.4 `dq_denom` of a block of `pels` samples.
+#[inline]
 fn dq_denom(pels: usize, use_tcq: bool, plane_tx_type: usize) -> u32 {
-    let tcq_two_d = use_tcq && splot_recon::tx_class(plane_tx_type) == TransformClass::TwoD;
+    let tcq_two_d = use_tcq && tx_class(plane_tx_type) == TransformClass::TwoD;
     1 << (u32::from(pels > 256) + u32::from(pels > 1024) + u32::from(tcq_two_d))
 }
 
-/// Adds an intra block's residual onto the prediction already written into
-/// the frame rows, the destination inter residuals are added into as well.
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn add_general_intra_coeff_block_residual_in_place_with<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    block: CoeffBlock<'_>,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    block_size: IntraRectBlockSize,
-    qindex: u32,
-    use_tcq: bool,
-    luma_context: Option<LumaTransformTypeContext>,
-    dpcm: Option<DpcmDirection>,
-    bit_depth: BitDepth,
-) -> Result<(), GeneralIntraResidualError> {
-    let kernels = workspace.kernels();
-    #[cfg(feature = "block-evidence")]
-    let capture = capture_residual(plane_id, x, y, block_size);
-    let fused = fused_intra_setup(
-        block,
-        plane_id,
-        block_size,
-        qindex,
-        use_tcq,
-        luma_context,
-        dpcm,
-        bit_depth,
-    );
-    let general = || {
-        intra_residual_setup(
-            block,
-            plane_id,
-            block_size,
-            qindex,
-            use_tcq,
-            luma_context,
-            dpcm,
-            bit_depth,
-        )
-    };
-    super::with_residual_scratch(|scratch| {
-        let mut surface = splot_recon::CurrentFrameSurface::Frame(&mut *workspace);
-        if let Some((fused, flat)) = residual_capture_path!(fused, fused.filter(|_| !capture))
-            && let Some((dst, stride)) = surface
-                .residual_rect_mut(plane_id, x, y, block_size)
-                .map_err(reconstruct_error)?
-            && fused.add_with(
-                backend,
-                block.quant,
-                (Some(flat), bit_depth),
-                dst,
-                stride,
-                &mut scratch.transform,
-            )
-        {
-            return Ok(());
-        }
-        if let Some(luma_context) =
-            residual_capture_path!(luma_context, luma_context.filter(|_| !capture))
-            && has_secondary(block)
-            && let Some((dst, stride)) = surface
-                .residual_rect_mut(plane_id, x, y, block_size)
-                .map_err(reconstruct_error)?
-            && add_secondary_fused::<T>(
-                (backend, kernels),
-                block,
-                (block_size, PlaneId::Y, bit_depth),
-                (qindex, use_tcq && block.use_tcq, false),
-                Some(luma_context),
-                (None, dst, stride),
-                scratch,
-            )?
-        {
-            return Ok(());
-        }
-        let (setup, secondary) = general()?;
-        let residual = intra_residual(
-            backend,
-            kernels,
-            block,
-            &setup,
-            secondary.as_ref(),
-            scratch,
-            true,
-        )
-        .map_err(reconstruct_error)?;
-        #[cfg(feature = "block-evidence")]
-        if capture {
-            record_residual(plane_id, x, y, block_size, residual, true);
-        }
-        surface
-            .add_adjusted_residual_rect_block_with(backend, plane_id, x, y, block_size, residual)
-            .map_err(reconstruct_error)
-    })
-}
-
-#[expect(clippy::too_many_arguments)]
-#[inline]
-fn intra_residual_setup(
-    block: CoeffBlock<'_>,
-    plane_id: PlaneId,
-    block_size: IntraRectBlockSize,
-    qindex: u32,
-    use_tcq: bool,
-    luma_context: Option<LumaTransformTypeContext>,
-    dpcm: Option<DpcmDirection>,
-    bit_depth: BitDepth,
-) -> Result<(ReconstructBlockSetup, Option<SecondaryInverseTransform>), GeneralIntraResidualError> {
-    let log2_width = u32::from(block_size.log2_width());
-    let log2_height = u32::from(block_size.log2_height());
-    let (quant_plane, dpcm, secondary) = if let Some(luma_context) = luma_context {
-        (
-            PlaneId::Y,
-            luma_context.dpcm,
-            resolve_secondary_inverse_transform(
-                block,
-                log2_width,
-                log2_height,
-                bit_depth,
-                Some(luma_context),
-            )?,
-        )
-    } else {
-        (plane_id, dpcm, None)
-    };
-    let setup = reconstruct_block_setup(
-        block_size.sample_count(),
-        qindex,
-        quant_plane,
-        log2_width,
-        log2_height,
-        block.plane_tx_type(),
-        use_tcq && block.use_tcq,
-        false,
-        block.lossless,
-        dpcm,
-        bit_depth,
-    )?;
-    check_dense_len(block, &setup)?;
-    Ok((setup, secondary))
-}
-
-/// Borrows raster coefficients or scatters a packed IST prefix into the
-/// caller's reusable scratch for the general reconstruction path.
 fn raster_quant<'a>(
     block: CoeffBlock<'a>,
     params: &DequantBlockParams,
@@ -650,26 +667,18 @@ fn raster_quant<'a>(
     if !block.scan_order {
         return Ok(block.quant);
     }
+    let mismatch = splot_recon::ReconError::BufferLengthMismatch {
+        expected: 0,
+        actual: 0,
+    };
     let scan = coefficient_scan_slice(
         params.tx_width,
         params.tx_height,
         tx_class(block.plane_tx_type()),
     )?;
-    let scan =
-        scan.get(..block.quant.len())
-            .ok_or(splot_recon::ReconError::BufferLengthMismatch {
-                expected: 0,
-                actual: 0,
-            })?;
+    let scan = scan.get(..block.quant.len()).ok_or(mismatch)?;
     let extent = scan.iter().max().map_or(0, |&pos| usize::from(pos) + 1);
-    let _actual = scratch.len();
-    let raster =
-        scratch
-            .get_mut(..extent)
-            .ok_or(splot_recon::ReconError::BufferLengthMismatch {
-                expected: 0,
-                actual: 0,
-            })?;
+    let raster = scratch.get_mut(..extent).ok_or(mismatch)?;
     raster.fill(0);
     for (&pos, &value) in scan.iter().zip(block.quant) {
         raster[usize::from(pos)] = value;
@@ -704,7 +713,6 @@ fn dequantize_residual(
     dequantize_with_secondary_and_backend(backend, kernels, params, quant, secondary, out)
 }
 
-/// Dequantizes and inverse-transforms one block into `scratch.residual`.
 pub(super) fn intra_residual<'s>(
     backend: SimdBackend,
     kernels: splot_recon::KernelSelection,
@@ -746,131 +754,6 @@ pub(super) fn intra_residual<'s>(
         )?;
         Ok(residual)
     }
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_inter_coeff_block_residual_rect_into_with<T: ReconSample>(
-    backend: SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
-    scratch: &mut super::ResidualScratch,
-    block: CoeffBlock<'_>,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    block_size: IntraRectBlockSize,
-    qindex: u32,
-    use_tcq: bool,
-    use_ddt: bool,
-    bit_depth: BitDepth,
-) -> Result<(), GeneralIntraResidualError> {
-    let kernels = sink.kernels();
-    #[cfg(feature = "block-evidence")]
-    let capture = capture_residual(plane_id, x, y, block_size);
-    let log2_width = u32::from(block_size.log2_width());
-    let log2_height = u32::from(block_size.log2_height());
-    let use_block_tcq = use_tcq && block.use_tcq;
-    let fused = fused_residual_setup(
-        block,
-        block_size,
-        qindex,
-        plane_id,
-        use_block_tcq,
-        use_ddt,
-        None,
-        bit_depth,
-    );
-    if let Some((fused, flat)) = residual_capture_path!(fused, fused.filter(|_| !capture)) {
-        if let Some(residual) = fused.flat_residual(block.quant, Some(flat), bit_depth) {
-            sink.add_constant_residual_rect_block_with(
-                backend, plane_id, x, y, block_size, residual,
-            )?;
-            return Ok(());
-        }
-        let added = sink
-            .residual_rect_mut(plane_id, x, y, block_size)?
-            .is_some_and(|(dst, stride)| {
-                fused.add_with(
-                    backend,
-                    block.quant,
-                    (Some(flat), bit_depth),
-                    dst,
-                    stride,
-                    &mut scratch.transform,
-                )
-            });
-        if added {
-            return Ok(());
-        }
-    }
-    if residual_capture_path!(has_secondary(block), !capture && has_secondary(block))
-        && let Some((dst, stride)) = sink.residual_rect_mut(plane_id, x, y, block_size)?
-        && add_secondary_fused::<T>(
-            (backend, kernels),
-            block,
-            (block_size, plane_id, bit_depth),
-            (qindex, use_block_tcq, use_ddt),
-            None,
-            (None, dst, stride),
-            scratch,
-        )?
-    {
-        return Ok(());
-    }
-    let secondary =
-        resolve_secondary_inverse_transform(block, log2_width, log2_height, bit_depth, None)?;
-    let setup = reconstruct_block_setup(
-        block_size.sample_count(),
-        qindex,
-        plane_id,
-        log2_width,
-        log2_height,
-        block.plane_tx_type(),
-        use_block_tcq,
-        use_ddt,
-        block.lossless,
-        None,
-        bit_depth,
-    )?;
-    check_dense_len(block, &setup)?;
-    if block.eob == 1
-        && block.plane_tx_type() == DCT_DCT
-        && !block.lossless
-        && secondary.is_none()
-        && setup.params.qm.is_none()
-    {
-        let transform = setup
-            .transform()
-            .map_err(|source| GeneralIntraResidualError::Reconstruct { source })?;
-        let residual =
-            dct_dc_residual(block.quant.first().copied().unwrap_or(0), &setup, transform);
-        #[cfg(feature = "block-evidence")]
-        if capture {
-            stages::transform_samples(
-                DecodeStage::Residual,
-                plane_id,
-                stages::block_rect(x, y, block_size),
-                true,
-                |_, _| Some(residual),
-            );
-        }
-        sink.add_constant_residual_rect_block_with(backend, plane_id, x, y, block_size, residual)?;
-        return Ok(());
-    }
-    let residual = intra_residual(
-        backend,
-        kernels,
-        block,
-        &setup,
-        secondary.as_ref(),
-        scratch,
-        true,
-    )?;
-    #[cfg(feature = "block-evidence")]
-    if capture {
-        record_residual(plane_id, x, y, block_size, residual, true);
-    }
-    sink.add_adjusted_residual_rect_block_with(backend, plane_id, x, y, block_size, residual)?;
-    Ok(())
 }
 
 #[cfg(feature = "block-evidence")]
@@ -937,7 +820,6 @@ fn dct_dc_residual(
     if transform.log2_width.abs_diff(transform.log2_height) % 2 == 1 {
         dc = round2_i32(dc * 2896, 12);
     }
-
     let input_bound = 1i32 << (u32::from(transform.bit_depth.bits()) + 7);
     let row = round2_i32(
         dc.clamp(-input_bound, input_bound - 1) * 64,
@@ -972,13 +854,9 @@ pub(super) fn reconstruct_block_setup(
     dpcm: Option<DpcmDirection>,
     bit_depth: BitDepth,
 ) -> Result<ReconstructBlockSetup, GeneralIntraResidualError> {
-    let orig_w = 1usize << log2_width;
-    let orig_h = 1usize << log2_height;
-
-    let adj_w = 1usize << log2_width.min(5);
-    let adj_h = 1usize << log2_height.min(5);
-    let adjusted = adj_w * adj_h;
-    let samples = orig_w * orig_h;
+    let (orig_w, orig_h) = (1usize << log2_width, 1usize << log2_height);
+    let (adj_w, adj_h) = (1usize << log2_width.min(5), 1usize << log2_height.min(5));
+    let (adjusted, samples) = (adj_w * adj_h, orig_w * orig_h);
     if prediction_len != samples {
         return Err(GeneralIntraResidualError::PredictionLength {
             expected: samples,
@@ -995,19 +873,18 @@ pub(super) fn reconstruct_block_setup(
         log2_width,
         log2_height,
     );
-    let params = DequantBlockParams {
-        dc_quant,
-        ac_quant,
-        tx_width: adj_w,
-        tx_height: adj_h,
-        dq_denom,
-        bit_depth,
-        qm,
-    };
     Ok(ReconstructBlockSetup {
         adjusted,
         samples,
-        params,
+        params: DequantBlockParams {
+            dc_quant,
+            ac_quant,
+            tx_width: adj_w,
+            tx_height: adj_h,
+            dq_denom,
+            bit_depth,
+            qm,
+        },
         resolve: (
             plane_tx_type,
             log2_width,
@@ -1049,8 +926,8 @@ mod tests {
                     for quant_dc in [i32::MIN, -257, -1, 1, 257, i32::MAX] {
                         let mut quant = vec![0; setup.adjusted];
                         quant[0] = quant_dc;
-                        let mut dequant = vec![0; setup.adjusted];
-                        let mut residual = vec![0; setup.samples];
+                        let (mut dequant, mut residual) =
+                            (vec![0; setup.adjusted], vec![0; setup.samples]);
                         dequantize_block_with(backend, &setup.params, &quant, &mut dequant)
                             .unwrap();
                         inverse_transform_2d_outer_with(
@@ -1061,10 +938,7 @@ mod tests {
                         )
                         .unwrap();
                         let dc = dct_dc_residual(quant_dc, &setup, setup.transform().unwrap());
-                        assert!(
-                            residual.iter().all(|&value| value == dc),
-                            "shape {log2_width}x{log2_height}, {bit_depth:?}, quant {quant_dc}"
-                        );
+                        assert!(residual.iter().all(|&v| v == dc));
                     }
                 }
             }

@@ -111,66 +111,19 @@ impl From<AtlasResamplingFilter> for ResamplingFunction {
     }
 }
 
-struct StackName {
-    buf: [u8; 64],
-    len: usize,
-}
-
-impl StackName {
-    fn format_debug(function: ResamplingFunction) -> Option<Self> {
-        use std::fmt::Write as _;
-        let mut name = Self {
-            buf: [0; 64],
-            len: 0,
-        };
-        write!(name, "{function:?}").ok()?;
-        Some(name)
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-}
-
-impl fmt::Write for StackName {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
-        let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
-        if end > self.buf.len() {
-            return Err(fmt::Error);
-        }
-        self.buf[self.len..end].copy_from_slice(bytes);
-        self.len = end;
-        Ok(())
-    }
-}
-
 fn normalized_key_eq(input: &str, candidate: &[u8]) -> bool {
-    let mut a = input.bytes().filter(|&b| b != b'-' && b != b'_');
-    let mut b = candidate
-        .iter()
-        .copied()
-        .filter(|&b| b != b'-' && b != b'_');
-    let mut saw_any = false;
-    loop {
-        match (a.next(), b.next()) {
-            (Some(x), Some(y)) => {
-                if !x.is_ascii_alphanumeric() || !x.eq_ignore_ascii_case(&y) {
-                    return false;
-                }
-                saw_any = true;
-            }
-            (None, None) => return saw_any,
-            _ => return false,
-        }
-    }
+    let mut a = input.bytes().filter(|&b| b != b'-' && b != b'_').peekable();
+    a.peek().is_some()
+        && a.clone().all(|x| x.is_ascii_alphanumeric())
+        && a.map(|x| x.to_ascii_lowercase()).eq(candidate
+            .iter()
+            .filter(|&&b| b != b'-' && b != b'_')
+            .map(u8::to_ascii_lowercase))
 }
 
 impl fmt::Display for AtlasResamplingFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(name) = StackName::format_debug(self.0) else {
-            return write!(f, "{:?}", self.0);
-        };
+        let name = format!("{:?}", self.0);
         let bytes = name.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
             if b.is_ascii_uppercase() {
@@ -205,9 +158,7 @@ impl FromStr for AtlasResamplingFilter {
         }
         for id in 0..128u32 {
             let func = ResamplingFunction::from(id);
-            if let Some(name) = StackName::format_debug(func)
-                && normalized_key_eq(input, name.as_bytes())
-            {
+            if normalized_key_eq(input, format!("{func:?}").as_bytes()) {
                 return Ok(Self(func));
             }
         }

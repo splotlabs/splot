@@ -10,7 +10,6 @@
 //! reconstruction and filter records, so the facade never derives motion,
 //! prediction or residual geometry itself.
 
-use core::num::NonZeroU32;
 use core::ops::Range;
 use std::sync::Arc;
 
@@ -26,10 +25,7 @@ use splot_recon::{
     InterpolationFilter as ReconInterpolationFilter,
 };
 
-use splot_decode::codec_shared::filters::wienerns_lr::intrabc_records::{
-    IntrabcBlockPrelude, IntrabcUseSkip, TileIntrabcPreludeState,
-};
-use splot_decode::codec_shared::prediction::inter::block::filter_records::InterDeblockLeaf;
+use splot_decode::codec_shared::prediction::inter::block::filter_records::record_inter_deblock_leaf;
 use splot_decode::codec_shared::prediction::inter::block::residual::{
     InterLumaTxTypeMap, push_inter_residual_block,
 };
@@ -47,7 +43,7 @@ use splot_decode::codec_shared::prediction::inter::block::{
     block_chroma_subsampling, compound_path, derived_tip_reference_pair, explicit_bawp_context,
     frame_mv_precision, frame_temporal_first, frame_uses_temporal_mvs, global_motion_warp,
     inter_skip_txfm_ctx, interintra, interp_filter_no_neighbour_ctx, intrabc as decode_intrabc,
-    is_comp_ref_allowed, parsed_inter_block, prediction, residual, resolve, sequence_drl_reorder,
+    is_comp_ref_allowed, prediction, residual, resolve, sequence_drl_reorder,
     single_inter_needs_interp_filter, skip_segment_reference, temporal_projection_config,
     tile_neighbour_availability, tip,
 };
@@ -65,7 +61,7 @@ use splot_decode::codec_shared::prediction::inter::{
     BawpSyntax, FrameDecodeGeometry, InterBlock, InterIntraPrediction, InterReferenceState,
     InterResidual, InterResidualBlock, MotionFieldHandle, MotionFieldLayout, MotionVector,
     PlacedInterBlock, ReferenceMetadata, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV,
-    SINGLE_MODE_NEWMV, add_inter_residual_to_workspace_u16, hold_reference_slot_u16, mc,
+    SINGLE_MODE_NEWMV, add_inter_residual_to_workspace, hold_reference_slot, mc,
 };
 use splot_decode::codec_shared::tile::{SbRowWindow, frame_superblock_h4};
 use splot_decode::codec_shared::tile_payload::{
@@ -76,15 +72,14 @@ pub use splot_decode::encoder_syntax::Bawp;
 use splot_decode::error::{DecodeError, DecodeHeaderStateError, Result};
 
 use super::SingleMvs;
-use intrabc::{IntrabcCheckpoint, intrabc_checkpoint, intrabc_rollback};
 
 /// The cells of a grid rectangle and the leaf records and models they name,
-/// renumbered from 1 and 0.
+/// renumbered from 1 and 0 (`0` is absent).
 #[derive(Default)]
 pub(crate) struct GridEdge {
     rows: Range<usize>,
     cols: Range<usize>,
-    cells: Vec<Option<NonZeroU32>>,
+    cells: Vec<u32>,
     leaves: Vec<LeafRecord>,
     models: Vec<[i32; 6]>,
 }
@@ -105,7 +100,7 @@ struct GridCheckpoint {
     models: usize,
     appended: (Vec<LeafRecord>, Vec<[i32; 6]>),
     footprint: Option<(Range<usize>, Range<usize>)>,
-    cells: Vec<Option<NonZeroU32>>,
+    cells: Vec<u32>,
 }
 
 #[inline]
@@ -172,29 +167,54 @@ fn grid_edge(grid: &NeighbourMvGrid, rows: Range<usize>, cols: Range<usize>) -> 
         ..GridEdge::default()
     };
     let planes = grid.planes();
-    let mut names: Vec<(u32, NonZeroU32)> = Vec::new();
+    let mut names: Vec<(u32, u32)> = Vec::new();
     for row in rows.clone() {
         let cells = grid
             .raw_row_span(row, &cols)
             .and_then(|span| planes.cells.get(span));
         for index in 0..cols.len() {
-            let cell = cells.and_then(|cells| cells.get(index).copied().flatten());
-            edge.cells.push(cell.and_then(|slot| {
-                if let Some(&(_, name)) = names.iter().find(|(old, _)| *old == slot.get()) {
-                    return Some(name);
-                }
-                let mut leaf = *planes.leaves.get(slot.get() as usize - 1)?;
-                let count = (leaf.model_bits
+            let slot = cells
+                .and_then(|cells| cells.get(index).copied())
+                .unwrap_or(0);
+            let mapped = if slot == 0 {
+                0
+            } else if let Some(&(_, name)) = names.iter().find(|(old, _)| *old == slot) {
+                name
+            } else if let Some(mut leaf) = planes.leaves.get(slot as usize).copied() {
+                let count = (leaf.model_bits()
                     & (LeafRecord::SPLAT0 | LeafRecord::SPLAT1 | LeafRecord::STORED_OWN))
                     .count_ones() as usize;
-                let models = planes.models.get(leaf.models as usize..)?;
-                leaf.models = u32::try_from(edge.models.len()).ok()?;
-                edge.models.extend_from_slice(models.get(..count)?);
-                edge.leaves.push(leaf);
-                let name = NonZeroU32::new(u32::try_from(edge.leaves.len()).ok()?)?;
-                names.push((slot.get(), name));
-                Some(name)
-            }));
+                let base = leaf.models_index();
+                let models = if count == 0 {
+                    Some(&[][..])
+                } else {
+                    planes.models.get(base..base + count)
+                };
+                let model_base = if count == 0 {
+                    Some(0)
+                } else {
+                    edge.models
+                        .len()
+                        .checked_add(count)
+                        .filter(|&end| end <= LeafRecord::MAX_MODELS + 1)
+                        .map(|_| edge.models.len())
+                };
+                if let (Some(models), Some(model_base)) = (models, model_base) {
+                    leaf.set_models_index(model_base);
+                    edge.models.extend_from_slice(models);
+                    edge.leaves.push(leaf);
+                    let name = u32::try_from(edge.leaves.len()).unwrap_or(0);
+                    if name != 0 {
+                        names.push((slot, name));
+                    }
+                    name
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            edge.cells.push(mapped);
         }
     }
     edge.rows = rows;
@@ -203,24 +223,21 @@ fn grid_edge(grid: &NeighbourMvGrid, rows: Range<usize>, cols: Range<usize>) -> 
 
 fn grid_import_edge(grid: &mut NeighbourMvGrid, edge: &GridEdge) {
     let planes = grid.planes_mut();
-    let (Ok(leaves), Ok(models)) = (
-        u32::try_from(planes.leaves.len()),
-        u32::try_from(planes.models.len()),
-    ) else {
+    let Ok(leaves) = u32::try_from(planes.leaves.len().saturating_sub(1)) else {
         return;
     };
-    if planes
-        .models
-        .len()
+    let models = planes.models.len();
+    if models
         .checked_add(edge.models.len())
-        .and_then(|total| u32::try_from(total).ok())
-        .is_none()
+        .is_none_or(|total| total > LeafRecord::MAX_MODELS + 1)
     {
         return;
     }
     planes.leaves.extend(edge.leaves.iter().map(|leaf| {
         let mut updated = *leaf;
-        updated.models = leaf.models.saturating_add(models);
+        if updated.model_bits() != 0 {
+            updated.set_models_index(leaf.models_index().saturating_add(models));
+        }
         updated
     }));
     planes.models.extend_from_slice(&edge.models);
@@ -229,26 +246,30 @@ fn grid_import_edge(grid: &mut NeighbourMvGrid, edge: &GridEdge) {
         if let (Some(span), Some(saved)) = (grid.raw_row_span(row, &edge.cols), saved.next())
             && let Some(cells) = grid.planes_mut().cells.get_mut(span)
         {
-            for (cell, name) in cells.iter_mut().zip(saved) {
-                *cell = name.and_then(|name| name.checked_add(leaves));
+            for (cell, &name) in cells.iter_mut().zip(saved) {
+                *cell = if name == 0 {
+                    0
+                } else {
+                    name.saturating_add(leaves)
+                };
             }
         }
     }
 }
 
 fn grid_published_leaves(grid: &NeighbourMvGrid) -> impl Iterator<Item = PublishedLeaf> + '_ {
-    grid.planes().leaves.iter().map(|leaf| {
+    grid.planes().leaves.iter().skip(1).map(|leaf| {
         (
             (
                 leaf.base_r as usize,
                 leaf.base_c as usize,
-                usize::from(leaf.bw4),
-                usize::from(leaf.bh4),
+                usize::from(leaf.bw4()),
+                usize::from(leaf.bh4()),
             ),
             leaf.inter_refs(),
             [leaf.mv, leaf.mv1],
             grid.splat_models(leaf),
-            [0, 1].map(|list| leaf.global_mv_lists & (1 << list) != 0),
+            [0, 1].map(|list| leaf.global_mv_lists() & (1 << list) != 0),
         )
     })
 }
@@ -354,7 +375,6 @@ pub(crate) struct EncoderInterCheckpoint {
     /// The TIP records before the region, and those appended after it that
     /// a rollback puts back, as [`GridCheckpoint`] keeps its leaves.
     tip_records: (usize, Vec<TemporalMotionBlock>),
-    intrabc: Option<IntrabcCheckpoint>,
 }
 
 /// The inter residual of one leaf: its transform blocks and their levels.
@@ -410,9 +430,8 @@ pub(crate) struct EncoderInterTile {
     tip_scratch: tip::TipReconstructScratch,
     /// The units of the refined compound leaf the facade last predicted.
     refined: mc::RefinedUnits,
-    /// The intra block copy state of an intra frame with `allow_intrabc`;
-    /// `None` in an inter frame.
-    intrabc: Option<TileIntrabcPreludeState>,
+    /// Whether this tile belongs to an intra frame with `allow_intrabc`.
+    is_intra_frame: bool,
 }
 
 impl EncoderInterTile {
@@ -545,7 +564,7 @@ impl EncoderInterTile {
             tip_trial_records: Vec::new(),
             tip_scratch: tip::TipReconstructScratch::default(),
             refined: mc::RefinedUnits::default(),
-            intrabc: None,
+            is_intra_frame: false,
         };
         tile.compound_pairs = tile.derive_compound_pairs();
         Ok(tile)
@@ -610,9 +629,6 @@ impl EncoderInterTile {
     /// Enters the superblock row holding `row`, before any leaf of it is coded.
     pub(crate) fn enter_superblock(&mut self, row: usize) {
         self.grid.enter_sb_row(row);
-        if let Some(intrabc) = &mut self.intrabc {
-            intrabc.enter_sb_row(row);
-        }
     }
 
     /// Resets neighbour grids, banks, and records for a reused wavefront row facade.
@@ -624,24 +640,12 @@ impl EncoderInterTile {
     ) -> core::result::Result<(), &'static str> {
         self.grid
             .reset_for_tile(
-                rows.clone(),
-                cols.clone(),
+                rows,
+                cols,
                 SbRowWindow::WHOLE_TILE_SB_H4,
                 NeighbourGridMode::Motion,
             )
             .map_err(|_| "neighbour grid size")?;
-        if let Some(intrabc) = &mut self.intrabc {
-            intrabc
-                .reset_for_tile(
-                    (self.mi_rows, self.mi_cols),
-                    rows,
-                    cols,
-                    &self.sequence,
-                    true,
-                    true,
-                )
-                .map_err(|_| "intra block copy state")?;
-        }
         self.warp_bank = WarpParamBank::new();
         if let Some(bank) = &mut self.ref_mv_bank {
             *bank = RefMvBank::new();
@@ -668,10 +672,6 @@ impl EncoderInterTile {
                 kept,
                 self.tip_records.get(kept..).unwrap_or_default().to_vec(),
             ),
-            intrabc: self.intrabc.as_ref().map(|intrabc| {
-                let (r, c, n4w, n4h) = footprint;
-                intrabc_checkpoint(intrabc, r..r + n4h, c..c + n4w)
-            }),
         }
     }
 
@@ -710,9 +710,6 @@ impl EncoderInterTile {
         self.tip_records.truncate(checkpoint.tip_records.0);
         self.tip_records
             .extend_from_slice(&checkpoint.tip_records.1);
-        if let (Some(intrabc), Some(saved)) = (&mut self.intrabc, &checkpoint.intrabc) {
-            intrabc_rollback(intrabc, saved);
-        }
     }
 
     /// The `is_inter`, `skip_mode` and `skip_txfm` contexts of `frontier`,
@@ -848,7 +845,7 @@ impl EncoderInterTile {
             return Ok(mvs);
         }
         if placed.block.interintra.is_some() || placed.block.bawp.enabled {
-            prediction::reconstruct_placed_inter_block_u16(
+            prediction::reconstruct_placed_inter_block(
                 backend,
                 &mut self.interintra_scratch,
                 workspace,
@@ -870,7 +867,7 @@ impl EncoderInterTile {
             predicted?;
             return Ok(mvs);
         }
-        prediction::reconstruct_pure_inter_block_u16(
+        prediction::reconstruct_pure_inter_block(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &placed,
@@ -890,7 +887,7 @@ impl EncoderInterTile {
         use_intrabc: bool,
         workspace: &mut CurrentFrameWorkspace<u16>,
     ) -> Result<()> {
-        add_inter_residual_to_workspace_u16(
+        add_inter_residual_to_workspace(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &residual.range(),
@@ -1005,7 +1002,7 @@ impl EncoderInterTile {
         units: &mut mc::RefinedUnits,
         predict: bool,
     ) -> Result<()> {
-        prediction::predict_refined_inter_block_u16(
+        prediction::predict_refined_inter_block(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             units,
@@ -1017,7 +1014,7 @@ impl EncoderInterTile {
             ),
             predict,
             ByteOffset::new(0),
-            &mut |_| Ok(()),
+            |_| Ok(()),
         )
     }
 
@@ -1045,7 +1042,7 @@ impl EncoderInterTile {
             &self.ref_frame_idx,
             &self.reference,
         )?;
-        tip::predict_block_u16(
+        tip::predict_block(
             backend,
             &mut self.tip_scratch,
             &mut sink,
@@ -1112,7 +1109,7 @@ impl EncoderInterTile {
 
     /// Resets the banks for a leaf at `block` as the resolve pass does.
     fn reset_banks(&mut self, block: &MvBlockContext) {
-        let (sb_h4, inter_frame) = (self.bank_sb_h4(), self.intrabc.is_none());
+        let (sb_h4, inter_frame) = (self.bank_sb_h4(), !self.is_intra_frame);
         if let Some(bank) = &mut self.ref_mv_bank {
             bank.reset_for_leaf(&self.grid, block.mi_row, block.mi_col, sb_h4, inter_frame);
         }
@@ -1137,7 +1134,7 @@ impl EncoderInterTile {
     /// (§ 7.13.3.14). A global list of a compound block stores the global
     /// model, as `is_global_mv_cand` does for each list (§ 7.22).
     pub(crate) fn temporal_records(&self) -> Vec<TemporalMotionBlock> {
-        if self.intrabc.is_some() {
+        if self.is_intra_frame {
             return Vec::new();
         }
         let integer_mv = effective_force_integer_mv(&self.core);
@@ -1241,7 +1238,13 @@ impl EncoderInterTile {
             },
             optflow_distances,
             compound_blend: blend,
-            ..parsed_inter_block(block.ref_frame0, block.ref_frame1, interp)
+            ref_frame0: block.ref_frame0,
+            ref_frame1: block.ref_frame1,
+            mv: MotionVector::ZERO,
+            mv1: MotionVector::ZERO,
+            interp,
+            warp_params: [None, None],
+            residual: None,
         };
         let syntax = InterBlockSyntax {
             motion: syntax,
@@ -1262,9 +1265,9 @@ impl EncoderInterTile {
 
     /// Publishes an intra leaf of an inter frame as the parse and resolve
     /// passes do: its flags, then zero motion.
-    pub(crate) fn publish_intra(&mut self, frontier: &DecodeBlockFrontier) -> Result<()> {
+    pub(crate) fn publish_intra(&mut self, frontier: &DecodeBlockFrontier) {
         if frontier.is_chroma_part() {
-            return Ok(());
+            return;
         }
         let block = self.block(frontier, (SINGLE_REF_FRAME0, None));
         self.grid.record_flags(
@@ -1296,13 +1299,6 @@ impl EncoderInterTile {
                 sb_h4,
             );
         }
-        self.record_intrabc_prelude(
-            frontier,
-            IntrabcBlockPrelude::from_use_skip(IntrabcUseSkip {
-                use_intrabc: false,
-                skip_flag: false,
-            }),
-        )
     }
 
     /// Calls `read` with the plane view and the § 7.11.3.3 parameters that
@@ -1320,12 +1316,12 @@ impl EncoderInterTile {
             .get(usize::try_from(ref_frame).unwrap_or(usize::MAX))
             .copied()
             .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-        let held = hold_reference_slot_u16(&self.reference, slot)?;
+        let held = hold_reference_slot(&self.reference, slot)?;
         let scalings = self
             .ref_facts
             .scalings(ref_frame)
             .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-        let (view, _, params) = mc::plane_prediction_u16(
+        let (view, _, params) = mc::plane_prediction(
             self.frame_info()?,
             held.samples(scalings),
             ReconPlaneId::Y,
@@ -1376,15 +1372,17 @@ impl EncoderInterTile {
                 )
             }
         };
-        InterDeblockLeaf::new(frontier, range.as_ref(), sub_pu_size, self.qindex, false)
-            .record_into(
-                deblock,
-                chroma,
-                tx_skip,
-                splot_decode::codec_shared::filters::wienerns_lr::FilterRecordNeeds::ALL,
-                self.chroma,
-                blocks,
-            )
+        record_inter_deblock_leaf(
+            frontier,
+            range.as_ref(),
+            sub_pu_size,
+            self.qindex,
+            false,
+            (deblock, chroma, tx_skip),
+            splot_decode::codec_shared::filters::wienerns_lr::FilterRecordNeeds::ALL,
+            self.chroma,
+            blocks,
+        )
     }
 
     /// Clears the coefficient contexts a skipped leaf covers (§ 5.20.4).
