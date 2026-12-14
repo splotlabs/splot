@@ -12,8 +12,7 @@ use crate::bitstream::tile_payload::{
     TileCdfSelector,
 };
 
-use super::transform_units::tx_size_log2;
-use super::{LumaPalette, ResidualPlaneArena, ResidualPlanePlan};
+use super::{LumaPalette, ResidualPlaneArena, ResidualPlanePlan, tx_size_log2};
 use crate::tile::block_context::{BlockRect, FrameTileCtx};
 
 #[cfg(test)]

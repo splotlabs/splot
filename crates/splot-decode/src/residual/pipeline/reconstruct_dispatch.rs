@@ -23,14 +23,14 @@ use super::{LumaMrlPlan, RectLumaPlan, ResidualPlanePlan, ResidualReconstruction
 
 const MI_SIZE: usize = 4;
 
-pub(super) struct ReconStep<'a, T: ReconSample> {
-    pub(super) backend: SimdBackend,
-    pub(super) frame: FrameTileCtx,
-    pub(super) scratch: &'a mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
-    pub(super) workspace: &'a mut CurrentFrameWorkspace<T>,
-    pub(super) qindex: u32,
-    pub(super) intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,
-    pub(super) luma_context: LumaTransformTypeContext,
+pub struct ReconStep<'a, T: ReconSample> {
+    pub backend: SimdBackend,
+    pub frame: FrameTileCtx,
+    pub scratch: &'a mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
+    pub workspace: &'a mut CurrentFrameWorkspace<T>,
+    pub qindex: u32,
+    pub intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,
+    pub luma_context: LumaTransformTypeContext,
 }
 
 impl ResidualPlanePlan {
@@ -128,7 +128,7 @@ impl ResidualPlanePlan {
         frame.neighbours_from_block_decoded(self.rect, self.tx, self.plane_id, block_decoded)
     }
 
-    pub(super) fn reconstruct<T: ReconSample>(
+    pub fn reconstruct<T: ReconSample>(
         &self,
         ctx: &mut ReconStep<'_, T>,
         block_decoded: &TileBlockDecodedState,

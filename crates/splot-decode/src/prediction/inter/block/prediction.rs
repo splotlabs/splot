@@ -256,57 +256,6 @@ pub fn predict_refined_inter_block_u16(
     )
 }
 
-#[expect(clippy::too_many_arguments)]
-pub fn reconstruct_tip_output_u16(
-    backend: splot_core::simd::SimdBackend,
-    scratch: &mut super::super::InterDecodeScratch<u16>,
-    planes: splot_recon::FramePlaneSamples<u16>,
-    core: &FrameHeaderCore,
-    sequence: &SequenceHeader,
-    reference: &InterReferenceState<u16>,
-    geometry: super::super::FrameDecodeGeometry,
-    offset: ByteOffset,
-) -> Result<(
-    splot_recon::DecodedFrame<u16>,
-    super::super::TemporalMotionField,
-)> {
-    super::super::reconstruct_tip_output(
-        backend, scratch, planes, core, sequence, reference, geometry, offset,
-    )
-}
-
-pub fn hold_reference_slot_u16(
-    reference: &InterReferenceState<u16>,
-    slot: u32,
-) -> Result<super::super::reference::HeldFrameSamples<'_, u16>> {
-    super::super::hold_reference_slot(reference, slot)
-}
-
-#[expect(clippy::too_many_arguments)]
-pub fn add_inter_residual_to_workspace_u16(
-    backend: splot_core::simd::SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, u16>,
-    residual: &InterResidual,
-    residual_blocks: &[InterResidualBlock],
-    residual_coeffs: &[i32],
-    qindex: u32,
-    luma_use_tcq: bool,
-    use_ddt: bool,
-    bit_depth: BitDepth,
-) -> Result<()> {
-    super::super::add_inter_residual_to_workspace(
-        backend,
-        sink,
-        residual,
-        residual_blocks,
-        residual_coeffs,
-        qindex,
-        luma_use_tcq,
-        use_ddt,
-        bit_depth,
-    )
-}
-
 #[cfg(feature = "block-evidence")]
 pub(super) fn capture_inter_prediction<T: ReconSample>(
     sink: &CurrentFrameSurface<'_, '_, T>,

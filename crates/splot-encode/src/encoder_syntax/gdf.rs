@@ -16,8 +16,11 @@ use splot_decode::codec_shared::tile_payload::tile_frontier::minimal_partition_f
 use splot_recon::DecodedFrame;
 
 use splot_decode::codec_shared::filters::gdf::{
-    GDF_ERROR_BASE, GdfBlockGrid, GdfReferenceContext, gdf_stripe_row,
+    GdfBlockGrid, GdfReferenceContext, apply_stripe, gdf_stripe_row,
 };
+use splot_recon::LoopRestorationSource;
+
+const GDF_ERROR_BASE: u16 = 1024;
 use splot_decode::codec_shared::filters::wienerns_lr::tx_records::gdf::GdfState;
 
 impl IntraTileSyntax {
@@ -247,18 +250,32 @@ pub fn gdf_errors_with_recorder(
         let rows = start * width..end * width;
         output.clear();
         output.resize(rows.len(), GDF_ERROR_BASE);
-        splot_decode::codec_shared::filters::gdf::error_stripe(
+        let sep_start = start
+            .checked_mul(cdef_stride)
+            .ok_or_else(|| EncoderSyntaxError::Unsupported("GDF stripe"))?;
+        let sep = cdef_y
+            .get(sep_start..)
+            .ok_or_else(|| EncoderSyntaxError::Unsupported("GDF stripe"))?;
+        apply_stripe(
             backend,
             core,
-            (deblocked_y, deblocked_stride),
-            (cdef_y, cdef_stride),
-            (&mut output, width),
-            (width, height, start, stripe_h),
-            grid.as_ref(),
+            (width, height, start, stripe_h, width),
+            Some((sep, cdef_stride)),
+            &mut output,
+            (grid.as_ref(), None),
             cdef.bit_depth(),
             disable_across_tiles,
             reference,
             bru_modes.as_deref(),
+            true,
+            |src, row_y| {
+                let (plane, stride) = match src {
+                    LoopRestorationSource::CurrFrame => (deblocked_y, deblocked_stride),
+                    LoopRestorationSource::CdefFrame => (cdef_y, cdef_stride),
+                };
+                let off = row_y.checked_mul(stride)?;
+                plane.get(off..off.checked_add(width)?)
+            },
         )
         .map_err(rule("GDF"))?;
         for (error, &sample) in errors[rows].iter_mut().zip(&output) {

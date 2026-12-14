@@ -255,7 +255,7 @@ pub(crate) fn tip_output_products(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_tip_output<T: ReconSample>(
+pub fn reconstruct_tip_output<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     scratch: &mut InterDecodeScratch<T>,
     planes: splot_recon::FramePlaneSamples<T>,
@@ -846,7 +846,7 @@ fn block_reference_out_of_range(index: i8, list_len: usize) -> DecodeError {
     DecodeReferenceStateError::ReferenceListIndexOutOfRange { index, list_len }.into()
 }
 
-pub(crate) fn hold_reference_slot<T: ReconSample>(
+pub fn hold_reference_slot<T: ReconSample>(
     reference: &InterReferenceState<T>,
     slot: u32,
 ) -> Result<reference::HeldFrameSamples<'_, T>> {
@@ -939,12 +939,8 @@ fn compound_is_joint_context_from_order_hints(
     let one_restricted = first_order_hint.is_restricted() != second_order_hint.is_restricted();
     usize::from(same_side || first_dist != second_dist || one_restricted)
 }
-pub use block::prediction::{
-    add_inter_residual_to_workspace_u16, hold_reference_slot_u16, reconstruct_tip_output_u16,
-};
-
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn add_inter_residual_to_workspace<T: ReconSample>(
+pub fn add_inter_residual_to_workspace<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     residual: &InterResidual,

@@ -6,43 +6,35 @@
 use splot_recon::{DpcmDirection, IntraSmoothMode, PlaneId};
 
 use crate::bitstream::tile_payload::{CflParams, LumaPalette, SupportedChromaMode};
-use crate::tile::block_context::{BlockRect, FrameTileCtx, TxShape};
+use crate::tile::block_context::{BlockRect, TxShape};
 
 mod chroma_pair;
+pub use chroma_pair::reconstruct_chroma_pair_or_planes;
 mod palette;
 pub use palette::palette_color_index_context;
 mod plan;
 mod plane_execution;
 mod reconstruct_dispatch;
-mod transform_units;
 
 #[cfg(test)]
 use crate::bitstream::tile_payload::{
     GeneralIntraResidualError, LumaTransformTypeContext, PositionedLumaCoeffBlock,
 };
-#[cfg(test)]
-use plan::MAX_RESIDUAL_PLANES;
-pub use plan::ResidualPlanInput;
+pub use plan::{MAX_RESIDUAL_PLANES, ResidualPlanInput};
 pub(crate) use plane_execution::{
-    ParsedGeneralIntraResidual, ResidualParseError, ResidualPlaneArena,
+    ParsedGeneralIntraResidual, ResidualParseError, ResidualPlaneArena, tx_size_log2,
 };
 #[cfg(test)]
 use plane_execution::{ParsedResidualPlane, ParsedResidualPlaneKind, ParsedTransformUnit};
+pub use reconstruct_dispatch::ReconStep;
 #[cfg(test)]
 use splot_core::tables::conversion::TX_WIDTH_LOG2;
-pub(crate) use transform_units::tx_size_log2;
 
 const CHROMA_PLANES: [PlaneId; 2] = [PlaneId::U, PlaneId::V];
 const CHUNK_64_N4: usize = 16;
 const TX_4X4: usize = 0;
 const DCT_DCT: usize = 0;
 const IDTX: usize = 9;
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct GeneralIntraResidualPlan {
-    planes: Vec<ResidualPlanePlan>,
-    frame: FrameTileCtx,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LumaMrlPlan {
@@ -104,15 +96,15 @@ pub enum ResidualPlanError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ResidualPlanePlan {
-    plane_id: PlaneId,
-    rect: BlockRect,
-    tx_size: u8,
-    x: u32,
-    y: u32,
-    tx: TxShape,
-    residual_width4: u16,
-    residual_height4: u16,
+pub struct ResidualPlanePlan {
+    pub plane_id: PlaneId,
+    pub rect: BlockRect,
+    pub tx_size: u8,
+    pub x: u32,
+    pub y: u32,
+    pub tx: TxShape,
+    pub residual_width4: u16,
+    pub residual_height4: u16,
     fsc_mode: bool,
     txb_skip_fsc_mode: bool,
     zero_corners: bool,

@@ -6,18 +6,18 @@
 use splot_recon::{PlaneId, tx_size_index};
 
 use crate::bitstream::tile_payload::SupportedChromaMode;
-use crate::tile::block_context::{BlockCtx, BlockRect, FrameTileCtx, TxShape};
+use crate::tile::block_context::{BlockCtx, BlockRect, TxShape};
 
 use super::{
-    CHROMA_PLANES, CHUNK_64_N4, GeneralIntraResidualPlan, IDTX, RectChromaPlan, RectLumaPlan,
-    ResidualPlanError, ResidualPlanePlan, ResidualReconstructionPlan,
+    CHROMA_PLANES, CHUNK_64_N4, IDTX, RectChromaPlan, RectLumaPlan, ResidualPlanError,
+    ResidualPlanePlan, ResidualReconstructionPlan,
 };
 
 const MAX_RESIDUAL_BLOCK_AXIS_N4: usize = 64;
 const MAX_RESIDUAL_CHUNKS_PER_AXIS: usize = MAX_RESIDUAL_BLOCK_AXIS_N4 / CHUNK_64_N4;
 const MAX_RESIDUAL_CHUNKS: usize = MAX_RESIDUAL_CHUNKS_PER_AXIS * MAX_RESIDUAL_CHUNKS_PER_AXIS;
 pub(super) const MAX_DEFERRED_CHROMA_PLANES: usize = MAX_RESIDUAL_CHUNKS * CHROMA_PLANES.len();
-pub(super) const MAX_RESIDUAL_PLANES: usize = MAX_RESIDUAL_CHUNKS + MAX_DEFERRED_CHROMA_PLANES;
+pub const MAX_RESIDUAL_PLANES: usize = MAX_RESIDUAL_CHUNKS + MAX_DEFERRED_CHROMA_PLANES;
 
 pub enum ResidualPlanInput {
     Rect {
@@ -34,7 +34,7 @@ pub enum ResidualPlanInput {
 }
 
 impl ResidualPlanInput {
-    pub(super) fn for_each_plane<E: From<ResidualPlanError>>(
+    pub fn for_each_plane<E: From<ResidualPlanError>>(
         self,
         block_ctx: BlockCtx,
         sink: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>,
@@ -60,92 +60,6 @@ impl ResidualPlanInput {
                 lossless_luma_fsc,
             } => plan_chroma(sink, block_ctx, chroma_plan, lossless_luma_fsc),
         }
-    }
-}
-
-impl GeneralIntraResidualPlan {
-    pub(super) fn take(
-        spare: Option<Self>,
-        capacity: usize,
-        frame: FrameTileCtx,
-    ) -> core::result::Result<Self, std::collections::TryReserveError> {
-        let mut planes = spare.map(|plan| plan.planes).unwrap_or_default();
-        planes.clear();
-        planes.try_reserve(capacity)?;
-        Ok(Self { planes, frame })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rect(
-        block_ctx: BlockCtx,
-        luma_plan: RectLumaPlan,
-        chroma_plan: Option<RectChromaPlan>,
-        luma_fsc_mode: bool,
-        luma_lossless_tx_size: Option<usize>,
-        lossless: bool,
-    ) -> core::result::Result<Self, ResidualPlanError> {
-        Self::collect(
-            None,
-            block_ctx,
-            ResidualPlanInput::Rect {
-                luma_plan,
-                chroma_plan,
-                luma_fsc_mode,
-                luma_lossless_tx_size,
-                lossless,
-            },
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn chroma(
-        block_ctx: BlockCtx,
-        chroma_plan: RectChromaPlan,
-        lossless_luma_fsc: bool,
-    ) -> core::result::Result<Self, ResidualPlanError> {
-        Self::collect(
-            None,
-            block_ctx,
-            ResidualPlanInput::Chroma {
-                chroma_plan,
-                lossless_luma_fsc,
-            },
-        )
-    }
-
-    pub fn collect(
-        spare: Option<Self>,
-        block_ctx: BlockCtx,
-        input: ResidualPlanInput,
-    ) -> Result<Self, ResidualPlanError> {
-        let mut plan = Self::take(spare, MAX_RESIDUAL_PLANES, block_ctx.frame()).map_err(|_| {
-            ResidualPlanError::Allocation {
-                plane: match input {
-                    ResidualPlanInput::Rect { .. } => PlaneId::Y,
-                    ResidualPlanInput::Chroma { .. } => PlaneId::U,
-                },
-            }
-        })?;
-        input.for_each_plane(block_ctx, &mut |plane| {
-            plan.planes.push(plane);
-            Ok::<(), ResidualPlanError>(())
-        })?;
-        Ok(plan)
-    }
-
-    /// The planned transform blocks in syntax order as `(plane, x, y, tx_size, tx_fills_residual_block)`, positions in plane samples.
-    pub fn transform_blocks(
-        &self,
-    ) -> impl Iterator<Item = (usize, usize, usize, usize, bool)> + '_ {
-        self.planes.iter().map(|plane| {
-            (
-                plane.plane_id.index(),
-                plane.x as usize,
-                plane.y as usize,
-                usize::from(plane.tx_size),
-                plane.tx_fills_residual_block(),
-            )
-        })
     }
 }
 

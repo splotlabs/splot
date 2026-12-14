@@ -18,6 +18,7 @@ use splot_recon::{
     PlaneId, PlaneRect, PlaneSize, QmFrameLevels, QuantizerDeltas,
 };
 
+use super::intra_plan::GeneralIntraResidualPlan;
 use super::palette::{Palette, PlannedPalette, unit_map};
 use super::{
     EncoderSyntaxError, IntraMode, IntraTileSyntax, Ist, LeafBlock, Result, TileEnd,
@@ -30,7 +31,7 @@ use splot_decode::codec_shared::pipeline::general_intra::{
     sequence_cfl_ds_filter_index,
 };
 use splot_decode::codec_shared::prediction::intra_edge::IntraEdgeCtx;
-use splot_decode::codec_shared::residual::pipeline::{GeneralIntraResidualPlan, ResidualPlanInput};
+use splot_decode::codec_shared::residual::pipeline::ResidualPlanInput;
 use splot_decode::codec_shared::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_decode::codec_shared::tile_payload::block_decoded_state::TileBlockDecodedState;
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;

@@ -69,6 +69,7 @@ mod dpcm;
 mod fsc;
 mod inter;
 mod intra;
+mod intra_plan;
 mod intrabc;
 mod mv;
 mod palette;

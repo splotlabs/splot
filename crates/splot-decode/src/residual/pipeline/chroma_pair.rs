@@ -33,7 +33,7 @@ fn same_uv_pair(u: &ResidualPlanePlan, v: &ResidualPlanePlan) -> bool {
     u.plane_id == PlaneId::U && v.plane_id == PlaneId::V && u.x == v.x && u.y == v.y && u.tx == v.tx
 }
 
-pub(super) fn reconstruct_chroma_pair_or_planes<T: ReconSample>(
+pub fn reconstruct_chroma_pair_or_planes<T: ReconSample>(
     ctx: &mut ReconStep<'_, T>,
     block_decoded: &TileBlockDecodedState,
     (u_plane, u_coeffs): (&ResidualPlanePlan, CoeffBlock<'_>),

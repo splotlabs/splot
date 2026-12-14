@@ -9,12 +9,6 @@ use splot_core::symbol::Symbol;
 use splot_core::tables::conversion::{NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, TX_HEIGHT_LOG2};
 use splot_recon::{BitDepth, DpcmDirection};
 
-impl GeneralIntraResidualPlan {
-    fn plane_plan(&self, plane_id: PlaneId) -> Option<ResidualPlanePlan> {
-        self.planes.iter().find(|p| p.plane_id == plane_id).copied()
-    }
-}
-
 fn ctx_with_chroma(block: BlockRect, bd: BitDepth, chroma: ChromaFormatIdc) -> BlockCtx {
     let tx = TxShape::from_luma_4x4(block.width4(), block.height4()).unwrap();
     BlockCtx::new(block, tx, 32, 32, bd, chroma)
@@ -26,6 +20,22 @@ fn ctx(block: BlockRect, bd: BitDepth) -> BlockCtx {
 
 fn empty_luma_coeffs() -> crate::bitstream::tile_payload::LumaCoeffBlock {
     crate::bitstream::tile_payload::LumaCoeffBlock::empty(0, false)
+}
+
+fn collect_planes(
+    block_ctx: BlockCtx,
+    input: ResidualPlanInput,
+) -> Result<Vec<ResidualPlanePlan>, ResidualPlanError> {
+    let mut planes = Vec::new();
+    input.for_each_plane(block_ctx, &mut |p| {
+        planes.push(p);
+        Ok(())
+    })?;
+    Ok(planes)
+}
+
+fn plane_of(planes: &[ResidualPlanePlan], id: PlaneId) -> Option<ResidualPlanePlan> {
+    planes.iter().find(|p| p.plane_id == id).copied()
 }
 
 fn dir_mrl(
@@ -48,35 +58,38 @@ fn dir_mrl(
     }
 }
 
-fn mrl_plane(w4: usize, h4: usize, luma_plan: RectLumaPlan) -> ResidualPlanePlan {
-    GeneralIntraResidualPlan::rect(
-        ctx(BlockRect::new(0, 0, w4, h4), BitDepth::Eight),
-        luma_plan,
-        None,
-        false,
-        None,
-        false,
+fn dc_planes(
+    block_ctx: BlockCtx,
+    chroma_plan: Option<RectChromaPlan>,
+    luma_fsc_mode: bool,
+    lossless: bool,
+) -> Vec<ResidualPlanePlan> {
+    collect_planes(
+        block_ctx,
+        ResidualPlanInput::Rect {
+            luma_plan: RectLumaPlan::Dc { use_tcq: false },
+            chroma_plan,
+            luma_fsc_mode,
+            luma_lossless_tx_size: None,
+            lossless,
+        },
     )
-    .unwrap()
-    .plane_plan(PlaneId::Y)
     .unwrap()
 }
 
-fn dc_plan(
-    block_ctx: BlockCtx,
-    chroma: Option<RectChromaPlan>,
-    fsc: bool,
-    lossless: bool,
-) -> GeneralIntraResidualPlan {
-    GeneralIntraResidualPlan::rect(
-        block_ctx,
-        RectLumaPlan::Dc { use_tcq: false },
-        chroma,
-        fsc,
-        None,
-        lossless,
+fn mrl_plane(w4: usize, h4: usize, luma_plan: RectLumaPlan) -> ResidualPlanePlan {
+    let planes = collect_planes(
+        ctx(BlockRect::new(0, 0, w4, h4), BitDepth::Eight),
+        ResidualPlanInput::Rect {
+            luma_plan,
+            chroma_plan: None,
+            luma_fsc_mode: false,
+            luma_lossless_tx_size: None,
+            lossless: false,
+        },
     )
-    .unwrap()
+    .unwrap();
+    plane_of(&planes, PlaneId::Y).unwrap()
 }
 
 fn plain_intra_edge() -> crate::prediction::intra_edge::IntraEdgeCtx {
@@ -92,87 +105,33 @@ fn plain_intra_edge() -> crate::prediction::intra_edge::IntraEdgeCtx {
 
 #[test]
 fn plans_square_rect_chroma_fsc_and_chunk_invariants() {
-    for (rect, bd, plane, exp) in [
-        (
-            BlockRect::new(0, 0, 16, 16),
-            BitDepth::Eight,
-            PlaneId::Y,
-            (6, 6),
-        ),
-        (
-            BlockRect::new(0, 0, 16, 16),
-            BitDepth::Ten,
-            PlaneId::U,
-            (5, 5),
-        ),
-        (
-            BlockRect::new(0, 0, 16, 16),
-            BitDepth::Eight,
-            PlaneId::V,
-            (5, 5),
-        ),
-        (
-            BlockRect::new(0, 0, 16, 8),
-            BitDepth::Eight,
-            PlaneId::Y,
-            (6, 5),
-        ),
-        (
-            BlockRect::new(0, 0, 16, 8),
-            BitDepth::Ten,
-            PlaneId::U,
-            (5, 4),
-        ),
-        (
-            BlockRect::new(0, 0, 16, 8),
-            BitDepth::Eight,
-            PlaneId::V,
-            (5, 4),
-        ),
+    for (w4, h4, bd, plane, exp) in [
+        (16, 16, BitDepth::Eight, PlaneId::Y, (6, 6)),
+        (16, 16, BitDepth::Ten, PlaneId::U, (5, 5)),
+        (16, 16, BitDepth::Eight, PlaneId::V, (5, 5)),
+        (16, 8, BitDepth::Eight, PlaneId::Y, (6, 5)),
+        (16, 8, BitDepth::Ten, PlaneId::U, (5, 4)),
+        (16, 8, BitDepth::Eight, PlaneId::V, (5, 4)),
     ] {
-        let p = dc_plan(
-            ctx(rect, bd),
+        let planes = dc_planes(
+            ctx(BlockRect::new(0, 0, w4, h4), bd),
             Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
             false,
             false,
-        )
-        .plane_plan(plane)
-        .unwrap();
+        );
+        let p = plane_of(&planes, plane).unwrap();
         assert_eq!((p.tx.width_log2(), p.tx.height_log2()), exp);
     }
 
-    let c = ctx(BlockRect::new(0, 0, 16, 8), BitDepth::Eight);
-    let prev = GeneralIntraResidualPlan::chroma(
-        c,
-        RectChromaPlan::Mode(SupportedChromaMode::Dc, None),
-        false,
-    )
-    .unwrap();
-    let luma_only = GeneralIntraResidualPlan::collect(
-        Some(prev),
-        c,
-        ResidualPlanInput::Rect {
-            luma_plan: RectLumaPlan::Dc { use_tcq: true },
-            chroma_plan: None,
-            luma_fsc_mode: false,
-            luma_lossless_tx_size: None,
-            lossless: false,
-        },
-    )
-    .unwrap();
-    assert!(
-        luma_only.plane_plan(PlaneId::Y).is_some() && luma_only.plane_plan(PlaneId::U).is_none()
-    );
-
-    let dc_uv = dc_plan(
+    let dc_uv = dc_planes(
         ctx(BlockRect::new(0, 0, 16, 16), BitDepth::Ten),
         Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
         true,
         false,
     );
-    assert!(dc_uv.plane_plan(PlaneId::Y).unwrap().fsc_mode);
+    assert!(plane_of(&dc_uv, PlaneId::Y).unwrap().fsc_mode);
     for id in [PlaneId::U, PlaneId::V] {
-        let p = dc_uv.plane_plan(id).unwrap();
+        let p = plane_of(&dc_uv, id).unwrap();
         assert_eq!(
             p.reconstruction,
             ResidualReconstructionPlan::Rect { use_tcq: false }
@@ -180,7 +139,7 @@ fn plans_square_rect_chroma_fsc_and_chunk_invariants() {
         assert!(!p.fsc_mode && p.txb_skip_fsc_mode);
     }
 
-    let dpcm_uv = dc_plan(
+    let dpcm_uv = dc_planes(
         ctx(BlockRect::new(0, 0, 16, 16), BitDepth::Eight),
         Some(RectChromaPlan::Mode(
             SupportedChromaMode::Vertical,
@@ -191,7 +150,7 @@ fn plans_square_rect_chroma_fsc_and_chunk_invariants() {
     );
     for id in [PlaneId::U, PlaneId::V] {
         assert_eq!(
-            dpcm_uv.plane_plan(id).unwrap().reconstruction,
+            plane_of(&dpcm_uv, id).unwrap().reconstruction,
             ResidualReconstructionPlan::Chroma {
                 mode: SupportedChromaMode::Vertical,
                 dpcm: Some(DpcmDirection::Vertical),
@@ -199,14 +158,16 @@ fn plans_square_rect_chroma_fsc_and_chunk_invariants() {
         );
     }
 
-    let cp = GeneralIntraResidualPlan::chroma(
+    let cp = collect_planes(
         ctx(BlockRect::new(0, 6, 2, 2), BitDepth::Eight),
-        RectChromaPlan::Mode(SupportedChromaMode::Dc, None),
-        true,
+        ResidualPlanInput::Chroma {
+            chroma_plan: RectChromaPlan::Mode(SupportedChromaMode::Dc, None),
+            lossless_luma_fsc: true,
+        },
     )
     .unwrap();
     for id in [PlaneId::U, PlaneId::V] {
-        let p = cp.plane_plan(id).unwrap();
+        let p = plane_of(&cp, id).unwrap();
         assert!(
             !p.fsc_mode && !p.txb_skip_fsc_mode && p.reconstruction_tx_type == Some(IDTX as u8)
         );
@@ -215,14 +176,14 @@ fn plans_square_rect_chroma_fsc_and_chunk_invariants() {
         assert_eq!(coeffs.plane_tx_type(), IDTX);
     }
 
-    let large = dc_plan(
+    let large = dc_planes(
         ctx(BlockRect::new(0, 0, 32, 16), BitDepth::Ten),
         None,
         false,
         false,
     );
-    assert_eq!(large.planes.len(), 2);
-    assert!(large.planes.iter().all(|p| {
+    assert_eq!(large.len(), 2);
+    assert!(large.iter().all(|p| {
         (p.tx.width4(), p.tx.height4()) == (16, 16)
             && !p.tx_fills_residual_block()
             && (p.residual_width4, p.residual_height4) == (32, 16)
@@ -270,18 +231,14 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
         cfl_ds_filter_index: 0,
         sb_mib: 16,
     };
+    let bctx = ctx(BlockRect::new(0, 0, 32, 16), BitDepth::Ten);
     for (chroma, defer) in [
         (cfl, true),
         (RectChromaPlan::Mode(SupportedChromaMode::Dc, None), false),
     ] {
-        let plan = dc_plan(
-            ctx(BlockRect::new(0, 0, 32, 16), BitDepth::Ten),
-            Some(chroma),
-            false,
-            false,
-        );
+        let planes = dc_planes(bctx, Some(chroma), false, false);
         assert_eq!(
-            plan.planes
+            planes
                 .iter()
                 .map(|p| (p.plane_id, p.x, p.y))
                 .collect::<Vec<_>>(),
@@ -293,16 +250,16 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
             ]
         );
         assert!(
-            plan.planes
+            planes
                 .iter()
                 .filter(|p| p.plane_id != PlaneId::Y)
                 .all(|p| p.defer_reconstruction == defer)
         );
         if defer {
-            let u = plan.plane_plan(PlaneId::U).unwrap();
+            let u = plane_of(&planes, PlaneId::U).unwrap();
             let unit = u
                 .transform_unit_plan(
-                    plan.frame,
+                    bctx.frame(),
                     &PositionedLumaCoeffBlock {
                         x: u.x,
                         y: u.y,
@@ -316,7 +273,7 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
         }
     }
 
-    let max_444 = dc_plan(
+    let max_444 = dc_planes(
         BlockCtx::new(
             BlockRect::new(0, 0, 64, 64),
             TxShape::from_luma_4x4(64, 64).unwrap(),
@@ -330,11 +287,7 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
         false,
     );
     assert_eq!(
-        max_444
-            .planes
-            .iter()
-            .filter(|p| p.defer_reconstruction)
-            .count(),
+        max_444.iter().filter(|p| p.defer_reconstruction).count(),
         plan::MAX_DEFERRED_CHROMA_PLANES
     );
 
@@ -342,13 +295,15 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
         BlockRect::new(0, 10, 2, 2),
         TxShape::from_luma_4x4(2, 2).unwrap(),
     );
-    let u1 = dc_plan(
-        cref1,
-        Some(RectChromaPlan::Mode(SupportedChromaMode::Paeth, None)),
-        false,
-        false,
+    let u1 = plane_of(
+        &dc_planes(
+            cref1,
+            Some(RectChromaPlan::Mode(SupportedChromaMode::Paeth, None)),
+            false,
+            false,
+        ),
+        PlaneId::U,
     )
-    .plane_plan(PlaneId::U)
     .unwrap();
     assert_eq!(
         (u1.x, u1.y, u1.tx.width_log2(), u1.tx.height_log2()),
@@ -359,17 +314,18 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
         BlockRect::new(22, 16, 4, 2),
         TxShape::from_luma_4x4(4, 2).unwrap(),
     );
-    let u2 = GeneralIntraResidualPlan::rect(
+    let u2_planes = collect_planes(
         cref2,
-        RectLumaPlan::Dc { use_tcq: false },
-        Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
-        true,
-        Some(0),
-        true,
+        ResidualPlanInput::Rect {
+            luma_plan: RectLumaPlan::Dc { use_tcq: false },
+            chroma_plan: Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
+            luma_fsc_mode: true,
+            luma_lossless_tx_size: Some(0),
+            lossless: true,
+        },
     )
-    .unwrap()
-    .plane_plan(PlaneId::U)
     .unwrap();
+    let u2 = plane_of(&u2_planes, PlaneId::U).unwrap();
     assert_eq!(
         (
             u2.x,
@@ -381,7 +337,7 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
         (32, 44, 2, 1, true)
     );
 
-    let p444 = dc_plan(
+    let p444 = dc_planes(
         ctx_with_chroma(
             BlockRect::new(0, 0, 32, 16),
             BitDepth::Eight,
@@ -392,8 +348,7 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
         false,
     );
     assert_eq!(
-        p444.planes
-            .iter()
+        p444.iter()
             .map(|p| (p.plane_id, p.x, p.y))
             .collect::<Vec<_>>(),
         [
@@ -406,15 +361,14 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
         ]
     );
 
-    let p_ll = dc_plan(
+    let p_ll = dc_planes(
         ctx(BlockRect::new(0, 0, 32, 16), BitDepth::Eight),
         Some(RectChromaPlan::Mode(SupportedChromaMode::D45, None)),
         false,
         true,
     );
     assert_eq!(
-        p_ll.planes
-            .iter()
+        p_ll.iter()
             .map(|p| (p.plane_id, p.x, p.y))
             .collect::<Vec<_>>(),
         [
@@ -426,50 +380,10 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
             (PlaneId::V, 32, 0)
         ]
     );
-
-    let big = BlockRect::new(8, 12, 32, 16);
-    let big_tx = TxShape::from_luma_4x4(32, 16).unwrap();
-    let p_over = dc_plan(
-        BlockCtx::new(
-            big,
-            big_tx,
-            64,
-            64,
-            BitDepth::Eight,
-            ChromaFormatIdc::Yuv444,
-        )
-        .with_chroma_ref(big, big_tx),
-        Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
-        false,
-        false,
-    );
-    assert_eq!(
-        p_over
-            .planes
-            .iter()
-            .map(|p| (p.plane_id, p.x, p.y, p.tx.width4(), p.tx.height4()))
-            .collect::<Vec<_>>(),
-        [
-            (PlaneId::Y, 48, 32, 16, 16),
-            (PlaneId::U, 48, 32, 16, 16),
-            (PlaneId::V, 48, 32, 16, 16),
-            (PlaneId::Y, 112, 32, 16, 16),
-            (PlaneId::U, 112, 32, 16, 16),
-            (PlaneId::V, 112, 32, 16, 16)
-        ]
-    );
-    assert!(
-        p_over
-            .planes
-            .iter()
-            .filter(|p| p.plane_id != PlaneId::Y)
-            .all(|p| !p.tx_fills_residual_block()
-                && (p.residual_width4, p.residual_height4) == (32, 16))
-    );
 }
 
 #[test]
-fn av2_block_shapes_bounds_alloc_tx_sizes_and_frame_clipping() {
+fn av2_block_shapes_bounds_and_tx_sizes() {
     for (&w4, &h4) in NUM_4X4_BLOCKS_WIDE.iter().zip(&NUM_4X4_BLOCKS_HIGH) {
         let (w4, h4) = (w4 as usize, h4 as usize);
         let blk = BlockRect::new(0, 0, w4, h4);
@@ -482,13 +396,12 @@ fn av2_block_shapes_bounds_alloc_tx_sizes_and_frame_clipping() {
             for lossless in [false, true] {
                 let c = BlockCtx::new(blk, tx, w4, h4, BitDepth::Eight, chroma)
                     .with_chroma_ref(blk, tx);
-                let plan = dc_plan(
+                for p in dc_planes(
                     c,
                     Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
                     false,
                     lossless,
-                );
-                for p in &plan.planes {
+                ) {
                     assert_eq!(
                         (
                             TX_WIDTH_LOG2[usize::from(p.tx_size)],
@@ -509,55 +422,24 @@ fn av2_block_shapes_bounds_alloc_tx_sizes_and_frame_clipping() {
             BitDepth::Eight,
             ChromaFormatIdc::Yuv444,
         );
-        GeneralIntraResidualPlan::rect(
+        collect_planes(
             c,
-            RectLumaPlan::Dc { use_tcq: false },
-            Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
-            false,
-            None,
-            false,
+            ResidualPlanInput::Rect {
+                luma_plan: RectLumaPlan::Dc { use_tcq: false },
+                chroma_plan: Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
+                luma_fsc_mode: false,
+                luma_lossless_tx_size: None,
+                lossless: false,
+            },
         )
     };
-    assert_eq!(make(64, 64).unwrap().planes.len(), MAX_RESIDUAL_PLANES);
+    assert_eq!(make(64, 64).unwrap().len(), MAX_RESIDUAL_PLANES);
     assert_eq!(make(65, 64), Err(ResidualPlanError::InvalidGeometry));
-    assert!(
-        GeneralIntraResidualPlan::take(
-            None,
-            usize::MAX,
-            ctx(BlockRect::new(0, 0, 1, 1), BitDepth::Eight).frame()
-        )
-        .is_err()
-    );
 
     for (tx, (&wl, &hl)) in TX_WIDTH_LOG2.iter().zip(&TX_HEIGHT_LOG2).enumerate() {
         assert_eq!(splot_recon::tx_size_index(wl as u32, hl as u32), Ok(tx));
     }
     assert!(splot_recon::tx_size_index(7, 7).is_err() && splot_recon::tx_size_index(8, 8).is_err());
-
-    let c256 = BlockCtx::new(
-        BlockRect::new(0, 0, 64, 64),
-        TxShape::from_luma_4x4(64, 64).unwrap(),
-        66,
-        34,
-        BitDepth::Eight,
-        ChromaFormatIdc::Yuv420,
-    );
-    let p256 = dc_plan(
-        c256,
-        Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
-        false,
-        false,
-    );
-    let luma: Vec<_> = p256
-        .transform_blocks()
-        .filter(|&(pl, ..)| pl == 0)
-        .collect();
-    assert_eq!(luma.len(), 12);
-    assert!(luma.iter().all(|&(_, _, y, ..)| y < 34 * 4));
-    assert_eq!(
-        p256.transform_blocks().filter(|&(pl, ..)| pl > 0).count(),
-        8
-    );
 
     assert!(core::mem::size_of::<ParsedResidualPlane>() <= 120);
     assert!(
@@ -577,13 +459,15 @@ fn mrl_directional_and_palette_unit_replanning() {
         BitDepth::Ten,
         ChromaFormatIdc::Yuv420,
     );
-    let plan = GeneralIntraResidualPlan::rect(
+    let planes = collect_planes(
         c,
-        dir_mrl(157, 3, 0, true, false, false),
-        None,
-        false,
-        None,
-        false,
+        ResidualPlanInput::Rect {
+            luma_plan: dir_mrl(157, 3, 0, true, false, false),
+            chroma_plan: None,
+            luma_fsc_mode: false,
+            luma_lossless_tx_size: None,
+            lossless: false,
+        },
     )
     .unwrap();
     let mrl_state = |p: ResidualPlanePlan| match p.reconstruction {
@@ -593,7 +477,7 @@ fn mrl_directional_and_palette_unit_replanning() {
         other => panic!("unexpected: {other:?}"),
     };
     assert_eq!(
-        (mrl_state(plan.planes[0]), mrl_state(plan.planes[1])),
+        (mrl_state(planes[0]), mrl_state(planes[1])),
         ((128, 0, true), (192, 3, false))
     );
 
@@ -621,9 +505,10 @@ fn mrl_directional_and_palette_unit_replanning() {
         ResidualReconstructionPlan::Luma(dir_mrl(30, 1, 0, true, true, false))
     );
 
+    let frame = ctx(BlockRect::new(0, 0, 1, 1), BitDepth::Eight).frame();
     let mid_unit = mrl_plane(8, 8, dir_mrl(135, 3, 0, true, true, false))
         .transform_unit_plan(
-            ctx(BlockRect::new(0, 0, 1, 1), BitDepth::Eight).frame(),
+            frame,
             &PositionedLumaCoeffBlock {
                 x: 0,
                 y: 16,
@@ -643,25 +528,29 @@ fn mrl_directional_and_palette_unit_replanning() {
         ResidualReconstructionPlan::Luma(dir_mrl(135, 3, 3, false, true, false))
     );
 
-    let cd = dc_plan(
-        ctx(BlockRect::new(0, 0, 4, 16), BitDepth::Ten),
-        Some(RectChromaPlan::Directional {
-            mode: SupportedChromaMode::D67,
-            angle_delta_uv: 0,
-            dpcm: None,
-        }),
-        false,
-        true,
-    );
-    let cu = cd.plane_plan(PlaneId::U).unwrap();
+    let cd_ctx = ctx(BlockRect::new(0, 0, 4, 16), BitDepth::Ten);
+    let cu = plane_of(
+        &dc_planes(
+            cd_ctx,
+            Some(RectChromaPlan::Directional {
+                mode: SupportedChromaMode::D67,
+                angle_delta_uv: 0,
+                dpcm: None,
+            }),
+            false,
+            true,
+        ),
+        PlaneId::U,
+    )
+    .unwrap();
     let dc_lc = LumaTransformTypeContext::new(IntraYMode::Dc, 0);
     assert_eq!(
         cu.unit_directional_replan(dc_lc),
         ResidualReconstructionPlan::ChromaOneSided(247, None)
     );
-    let cu4 = cu
-        .transform_unit_plan(
-            cd.frame,
+    assert_eq!(
+        cu.transform_unit_plan(
+            cd_ctx.frame(),
             &PositionedLumaCoeffBlock {
                 x: cu.x,
                 y: cu.y,
@@ -670,26 +559,28 @@ fn mrl_directional_and_palette_unit_replanning() {
                 coeffs: empty_luma_coeffs(),
             },
         )
-        .unwrap();
-    assert_eq!(
-        cu4.unit_directional_replan(dc_lc),
+        .unwrap()
+        .unit_directional_replan(dc_lc),
         ResidualReconstructionPlan::ChromaOneSided(67, None)
     );
 
     let palette = LumaPalette::from_size_symbol(Symbol::new(2), [16, 64, 128, 240, 0, 0, 0, 0]);
-    let pp = GeneralIntraResidualPlan::rect(
-        ctx(BlockRect::new(2, 3, 16, 16), BitDepth::Ten),
-        RectLumaPlan::Palette {
-            palette,
-            use_tcq: false,
+    let pp_ctx = ctx(BlockRect::new(2, 3, 16, 16), BitDepth::Ten);
+    let pp = collect_planes(
+        pp_ctx,
+        ResidualPlanInput::Rect {
+            luma_plan: RectLumaPlan::Palette {
+                palette,
+                use_tcq: false,
+            },
+            chroma_plan: None,
+            luma_fsc_mode: false,
+            luma_lossless_tx_size: None,
+            lossless: false,
         },
-        None,
-        false,
-        None,
-        false,
     )
     .unwrap();
-    let plane = pp.plane_plan(PlaneId::Y).unwrap();
+    let plane = plane_of(&pp, PlaneId::Y).unwrap();
     let (pw, ph) = (
         1usize << plane.tx.width_log2(),
         1usize << plane.tx.height_log2(),
@@ -709,7 +600,7 @@ fn mrl_directional_and_palette_unit_replanning() {
             middle: false,
             coeffs: empty_luma_coeffs(),
         };
-        let unit = plane.transform_unit_plan(pp.frame, &coeff).unwrap();
+        let unit = plane.transform_unit_plan(pp_ctx.frame(), &coeff).unwrap();
         assert_eq!(unit.reconstruction, plane.reconstruction);
         let off = plane
             .palette_color_map_for_unit(&mut maps, parent, &coeff)
@@ -742,37 +633,27 @@ fn mrl_directional_and_palette_unit_replanning() {
         );
     }
 
-    let sp = GeneralIntraResidualPlan::rect(
-        ctx(BlockRect::new(0, 0, 16, 16), BitDepth::Eight),
-        RectLumaPlan::Smooth {
-            mode: IntraSmoothMode::Smooth,
-            use_tcq: false,
-        },
-        None,
-        false,
-        None,
-        false,
+    let sy = plane_of(
+        &collect_planes(
+            ctx(BlockRect::new(0, 0, 16, 16), BitDepth::Eight),
+            ResidualPlanInput::Rect {
+                luma_plan: RectLumaPlan::Smooth {
+                    mode: IntraSmoothMode::Smooth,
+                    use_tcq: false,
+                },
+                chroma_plan: None,
+                luma_fsc_mode: false,
+                luma_lossless_tx_size: None,
+                lossless: false,
+            },
+        )
+        .unwrap(),
+        PlaneId::Y,
     )
     .unwrap();
-    let sy = sp.plane_plan(PlaneId::Y).unwrap();
-    assert_eq!(
-        sy.transform_unit_plan(
-            sp.frame,
-            &PositionedLumaCoeffBlock {
-                x: 0,
-                y: 0,
-                tx_size: TX_4X4 as u8,
-                middle: false,
-                coeffs: empty_luma_coeffs()
-            }
-        )
-        .unwrap()
-        .reconstruction,
-        sy.reconstruction
-    );
     assert!(matches!(
         sy.transform_unit_plan(
-            sp.frame,
+            frame,
             &PositionedLumaCoeffBlock {
                 x: 4,
                 y: 4,
@@ -790,13 +671,15 @@ fn mrl_directional_and_palette_unit_replanning() {
 
 #[test]
 fn lossless_u_handoff_publication_clipped_partition_and_tile_top_masking() {
-    let u_plane = dc_plan(
-        ctx(BlockRect::new(0, 0, 4, 4), BitDepth::Eight),
-        Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
-        false,
-        true,
+    let u_plane = plane_of(
+        &dc_planes(
+            ctx(BlockRect::new(0, 0, 4, 4), BitDepth::Eight),
+            Some(RectChromaPlan::Mode(SupportedChromaMode::Dc, None)),
+            false,
+            true,
+        ),
+        PlaneId::U,
     )
-    .plane_plan(PlaneId::U)
     .unwrap();
     let unit = |zero: bool| {
         let mut coeffs = empty_luma_coeffs();
@@ -821,13 +704,15 @@ fn lossless_u_handoff_publication_clipped_partition_and_tile_top_masking() {
     assert!(!parsed_u(1..3).u_nonzero(&[unit(true), unit(false), unit(true)]));
     assert!(parsed_u(1..3).u_nonzero(&[unit(false), unit(true), unit(false)]));
 
-    let y_plane = dc_plan(
-        ctx(BlockRect::new(0, 0, 16, 16), BitDepth::Eight),
-        None,
-        false,
-        false,
+    let y_plane = plane_of(
+        &dc_planes(
+            ctx(BlockRect::new(0, 0, 16, 16), BitDepth::Eight),
+            None,
+            false,
+            false,
+        ),
+        PlaneId::Y,
     )
-    .plane_plan(PlaneId::Y)
     .unwrap();
     let mut bd = TileBlockDecodedState::new(3, 1, 1, 32, 32, 32).unwrap();
     bd.clear_superblock(0, 0);
@@ -860,9 +745,7 @@ fn lossless_u_handoff_publication_clipped_partition_and_tile_top_masking() {
         BitDepth::Eight,
         ChromaFormatIdc::Yuv420,
     );
-    let plane = dc_plan(bctx, None, false, false)
-        .plane_plan(PlaneId::Y)
-        .unwrap();
+    let plane = plane_of(&dc_planes(bctx, None, false, false), PlaneId::Y).unwrap();
     let tx32 = splot_recon::tx_size_index(5, 5).unwrap();
     let (mut d_blocks, mut c_blocks, mut skips, mut units) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -966,7 +849,7 @@ fn lossless_u_handoff_publication_clipped_partition_and_tile_top_masking() {
         (Ok(128), Ok(128), Ok(0))
     );
 
-    let tile_top_samples = |plan: RectLumaPlan, above: u8| -> Vec<u8> {
+    let tile_top_samples = |luma_plan: RectLumaPlan, above: u8| -> Vec<u8> {
         let tc = BlockCtx::new(
             BlockRect::new(2, 2, 2, 2),
             TxShape::from_luma_4x4(2, 2).unwrap(),
@@ -1006,10 +889,21 @@ fn lossless_u_handoff_publication_clipped_partition_and_tile_top_masking() {
         )
         .unwrap();
         let tbd = TileBlockDecodedState::new(3, 1, 1, 16, 16, 16).unwrap();
-        let pl = GeneralIntraResidualPlan::rect(tc, plan, None, false, None, false)
-            .unwrap()
-            .plane_plan(PlaneId::Y)
-            .unwrap();
+        let pl = plane_of(
+            &collect_planes(
+                tc,
+                ResidualPlanInput::Rect {
+                    luma_plan,
+                    chroma_plan: None,
+                    luma_fsc_mode: false,
+                    luma_lossless_tx_size: None,
+                    lossless: false,
+                },
+            )
+            .unwrap(),
+            PlaneId::Y,
+        )
+        .unwrap();
         let mut tscratch = crate::pipeline::general_intra::GeneralIntraReconScratch::default();
         crate::test_support::with_auto_backend!(backend => {
             let mut step = reconstruct_dispatch::ReconStep {

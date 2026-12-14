@@ -65,7 +65,7 @@ use splot_decode::codec_shared::prediction::inter::{
     BawpSyntax, FrameDecodeGeometry, InterBlock, InterIntraPrediction, InterReferenceState,
     InterResidual, InterResidualBlock, MotionFieldHandle, MotionFieldLayout, MotionVector,
     PlacedInterBlock, ReferenceMetadata, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV,
-    SINGLE_MODE_NEWMV, add_inter_residual_to_workspace_u16, hold_reference_slot_u16, mc,
+    SINGLE_MODE_NEWMV, add_inter_residual_to_workspace, hold_reference_slot, mc,
 };
 use splot_decode::codec_shared::tile::{SbRowWindow, frame_superblock_h4};
 use splot_decode::codec_shared::tile_payload::{
@@ -890,7 +890,7 @@ impl EncoderInterTile {
         use_intrabc: bool,
         workspace: &mut CurrentFrameWorkspace<u16>,
     ) -> Result<()> {
-        add_inter_residual_to_workspace_u16(
+        add_inter_residual_to_workspace(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &residual.range(),
@@ -1320,7 +1320,7 @@ impl EncoderInterTile {
             .get(usize::try_from(ref_frame).unwrap_or(usize::MAX))
             .copied()
             .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-        let held = hold_reference_slot_u16(&self.reference, slot)?;
+        let held = hold_reference_slot(&self.reference, slot)?;
         let scalings = self
             .ref_facts
             .scalings(ref_frame)
