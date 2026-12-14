@@ -121,7 +121,9 @@ pub use blend_mask::{
     blend_diff_weighted_u8_with, blend_diff_weighted_wide_with, blend_mask_u8_with,
     blend_mask_wide_with,
 };
-pub use ccso_filter::{CCSO_LUT_LEN, CCSO_OFFSET, CcsoRowConfig, ccso_filter_row_with};
+pub use ccso_filter::{
+    CCSO_LUT_LEN, CCSO_OFFSET, CcsoRowConfig, CcsoUnitPlanes, ccso_filter_unit_with,
+};
 pub use cdef_filter::{
     CDEF_DIRECTIONS, CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT,
     CDEF_PAIR_SEGMENT_STRIDE, CDEF_PAIR_STRIDE, CDEF_SEGMENT_BLOCKS, CDEF_SEGMENT_STRIDE,

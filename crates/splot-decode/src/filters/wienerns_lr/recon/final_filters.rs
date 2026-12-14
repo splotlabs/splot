@@ -55,15 +55,15 @@ struct LrSourceScratch {
 
 impl LrSourceScratch {
     fn is_bounded(&self) -> bool {
-        [
+        let cap = [
             self.primary.capacity(),
             self.secondary.capacity(),
             self.primary8.capacity(),
             self.secondary8.capacity(),
             self.cell_subclasses.capacity(),
-        ]
-        .into_iter()
-        .all(|capacity| capacity <= MAX_RETAINED_LR_SCRATCH_ELEMENTS)
+        ];
+        cap.into_iter()
+            .all(|c| c <= MAX_RETAINED_LR_SCRATCH_ELEMENTS)
     }
 }
 
@@ -111,14 +111,13 @@ impl<'a, T: ReconSample> LrPlaneSources<'a, T> {
 
 fn lr_err(error: ReconError, plane: Option<PlaneId>) -> crate::error::DecodeError {
     match error {
-        ReconError::WorkspaceAllocationFailed {
-            plane: err_plane,
-            context,
-        } => ReconError::WorkspaceAllocationFailed {
-            plane: plane.unwrap_or(err_plane),
-            context,
+        ReconError::WorkspaceAllocationFailed { plane: p, context } => {
+            ReconError::WorkspaceAllocationFailed {
+                plane: plane.unwrap_or(p),
+                context,
+            }
+            .into()
         }
-        .into(),
         _ => super::lr_pipeline_state_error(),
     }
 }
@@ -445,18 +444,21 @@ impl LrWindowGeometry {
         (radius_x, radius_y): (usize, usize),
     ) -> ReconResult<Self> {
         let (plane_width, plane_height) = (source.cdef.width, source.cdef.frame_height);
-        let add2 = |n: usize, r: usize| n.checked_add(r.checked_mul(2)?);
+        let err_ov = |_| OVERFLOW_WINDOW;
         let (stride, rows) = (
-            add2(width, radius_x).ok_or(OVERFLOW_WINDOW)?,
-            add2(height, radius_y).ok_or(OVERFLOW_WINDOW)?,
+            width
+                .checked_add(radius_x.checked_mul(2).ok_or(OVERFLOW_WINDOW)?)
+                .ok_or(OVERFLOW_WINDOW)?,
+            height
+                .checked_add(radius_y.checked_mul(2).ok_or(OVERFLOW_WINDOW)?)
+                .ok_or(OVERFLOW_WINDOW)?,
         );
-        let sub_r = |v: isize, r: usize| {
-            isize::try_from(r)
-                .ok()
-                .and_then(|r| v.checked_sub(r))
-                .ok_or(OVERFLOW_WINDOW)
-        };
-        let (x0, y0) = (sub_r(block_x, radius_x)?, sub_r(block_y, radius_y)?);
+        let x0 = block_x
+            .checked_sub(isize::try_from(radius_x).map_err(err_ov)?)
+            .ok_or(OVERFLOW_WINDOW)?;
+        let y0 = block_y
+            .checked_sub(isize::try_from(radius_y).map_err(err_ov)?)
+            .ok_or(OVERFLOW_WINDOW)?;
         let resolved = LoopRestorationPlaneBounds::new(source.plane_id, bounds)?;
         let (left, right) = (
             resolved.sample(isize::MIN, 0).x,
@@ -467,8 +469,11 @@ impl LrWindowGeometry {
                 context: "LR source frame bounds",
             });
         }
-        let to_i = |v: usize| isize::try_from(v).map_err(|_| OVERFLOW_WINDOW);
-        let (min_x, max_x, stride_i) = (to_i(left)?, to_i(right)?, to_i(stride)?);
+        let (min_x, max_x, stride_i) = (
+            isize::try_from(left).map_err(err_ov)?,
+            isize::try_from(right).map_err(err_ov)?,
+            isize::try_from(stride).map_err(err_ov)?,
+        );
         let pre = min_x
             .checked_sub(x0)
             .ok_or(OVERFLOW_WINDOW)?
@@ -493,27 +498,22 @@ impl LrWindowGeometry {
         })
     }
 
-    fn row<'a, T: ReconSample>(
+    fn row_at<'a, T: ReconSample>(
         &self,
-        row_index: usize,
+        (kind, sy): (LoopRestorationSource, usize),
         source: LrPlaneSources<'a, T>,
     ) -> ReconResult<&'a [T]> {
-        let y = isize::try_from(row_index)
-            .ok()
-            .and_then(|r| self.y0.checked_add(r))
-            .ok_or(OVERFLOW_WINDOW)?;
-        let sample = self.resolved.sample(0, y);
-        if sample.y >= self.plane_height {
+        if sy >= self.plane_height {
             return Err(ReconError::InvalidBounds {
                 context: "LR source frame bounds",
             });
         }
-        let (row, actual) = match sample.source {
-            LoopRestorationSource::CurrFrame => (source.curr_row(sample.y), self.plane_height),
-            LoopRestorationSource::CdefFrame => (source.cdef_row(sample.y), source.cdef.end_y()),
+        let (row, actual) = match kind {
+            LoopRestorationSource::CurrFrame => (source.curr_row(sy), self.plane_height),
+            LoopRestorationSource::CdefFrame => (source.cdef_row(sy), source.cdef.end_y()),
         };
         row.ok_or(ReconError::BufferLengthMismatch {
-            expected: sample.y.saturating_add(1),
+            expected: sy.saturating_add(1),
             actual,
         })
     }
@@ -573,41 +573,54 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
         let cdef_origin = isize::try_from(source.cdef.origin_y).map_err(|_| OVERFLOW_WINDOW)?;
         let (cdef_first, cdef_last) = geometry.resolved.cdef_rows();
         let cdef_first = cdef_first.max(cdef_origin);
-        let cdef_start = |y: isize| {
-            let row = usize::try_from(y.checked_sub(cdef_origin)?).ok()?;
-            row.checked_mul(source.cdef.stride)?
-                .checked_add(geometry.mid_start)
-        };
+        let cdef_samples = source.cdef.samples;
+        let cdef_stride = source.cdef.stride;
         let unclipped = geometry.mid == stride;
         let mut rows: [&'a [T]; MAX_LR_WINDOW_ROWS] = [&[]; MAX_LR_WINDOW_ROWS];
-        let mut in_scratch = 0u128;
-        for (row_index, row) in rows.iter_mut().enumerate().take(len) {
+        let mut scratch_slot = [u8::MAX; MAX_LR_WINDOW_ROWS];
+        let mut prev_clamped: Option<((LoopRestorationSource, usize), usize)> = None;
+        for row_index in 0..len {
             let y = geometry.y0 + row_index as isize;
-            if unclipped
-                && (cdef_first..=cdef_last).contains(&y)
-                && let Some(samples) = cdef_start(y)
-                    .and_then(|start| source.cdef.samples.get(start..start.checked_add(stride)?))
+            if unclipped && (cdef_first..=cdef_last).contains(&y) {
+                let start = (y - cdef_origin) as usize * cdef_stride + geometry.mid_start;
+                if let Some(samples) = cdef_samples.get(start..start + stride) {
+                    rows[row_index] = samples;
+                    prev_clamped = None;
+                    continue;
+                }
+            }
+            let sample = geometry.resolved.sample(0, y);
+            let key = (sample.source, sample.y);
+            if let Some((prev_key, prev_idx)) = prev_clamped
+                && prev_key == key
             {
-                *row = samples;
+                if scratch_slot[prev_idx] == u8::MAX {
+                    rows[row_index] = rows[prev_idx];
+                } else {
+                    scratch_slot[row_index] = scratch_slot[prev_idx];
+                }
                 continue;
             }
-            let src = geometry.row(row_index, source)?;
+            let src = geometry.row_at(key, source)?;
+            prev_clamped = Some((key, row_index));
             if unclipped
                 && let Some(samples) = src.get(geometry.mid_start..geometry.mid_start + stride)
             {
-                *row = samples;
+                rows[row_index] = samples;
                 continue;
             }
             geometry.write(
                 src,
                 &mut scratch[row_index * stride..(row_index + 1) * stride],
             )?;
-            in_scratch |= 1 << row_index;
+            scratch_slot[row_index] = row_index as u8;
         }
         let scratch: &'a [T] = scratch;
         for (row_index, row) in rows.iter_mut().enumerate().take(len) {
-            if in_scratch & (1 << row_index) != 0 {
-                *row = &scratch[row_index * stride..(row_index + 1) * stride];
+            let slot = scratch_slot[row_index];
+            if slot != u8::MAX {
+                let s = usize::from(slot) * stride;
+                *row = &scratch[s..s + stride];
             }
         }
         Ok(Self {
@@ -617,13 +630,6 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
             origin_x: geometry.x0,
             origin_y: geometry.y0,
         })
-    }
-
-    fn tail_offsets(&self, tap_radius: usize) -> Option<(usize, usize)> {
-        Some((
-            self.radius.1.checked_sub(tap_radius)?,
-            self.radius.0.checked_sub(tap_radius)?,
-        ))
     }
 }
 
@@ -790,10 +796,11 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             }
         }
 
+        let [p1, p2] = [lr_params.planes.get(1), lr_params.planes.get(2)];
         let mut u = ChromaLrPlane::new(
             PlaneId::U,
             active_planes[1],
-            lr_params.planes.get(1),
+            p1,
             plane_blocks[1],
             sources[1],
             dst_u.take(),
@@ -801,7 +808,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         let mut v = ChromaLrPlane::new(
             PlaneId::V,
             active_planes[2],
-            lr_params.planes.get(2),
+            p2,
             plane_blocks[2],
             sources[2],
             dst_v.take(),
@@ -839,7 +846,11 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             return Ok(());
         };
         let err = super::lr_pipeline_state_error;
-        let (sub_x, sub_y) = self.plane_subsampling(first_plane.plane_id);
+        let (sub_x, sub_y) = if first_plane.plane_id == PlaneId::Y {
+            (0, 0)
+        } else {
+            self.subsampling
+        };
         let clipped = clipped_lr_source_block(
             first_block,
             self.luma_width.div_ceil(1 << sub_x),
@@ -995,7 +1006,8 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             let checked =
                 CheckedRows::new_with(backend, &window.rows[..window.len], self.bit_depth)
                     .map_err(lr_window_error)?;
-            let (skip_rows, col) = window.tail_offsets(tap_radius).ok_or_else(err)?;
+            let skip_rows = window.radius.1.checked_sub(tap_radius).ok_or_else(err)?;
+            let col = window.radius.0.checked_sub(tap_radius).ok_or_else(err)?;
             let tail = checked
                 .sub_rows(skip_rows, window.len - skip_rows)
                 .ok_or_else(err)?;
@@ -1042,16 +1054,20 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                         .transpose()?;
                     match kind {
                         LumaLrKind::PcWiener { filter_set_index } => {
-                            let params = PcWienerFilter {
-                                width: sub.width,
-                                height: sub.height,
-                                output_stride,
-                                bit_depth: self.bit_depth,
-                                filter_set_index,
-                                subclasses: cell_map.unwrap_or(&[]),
-                            };
-                            pc_wiener_filter_block_padded_with(backend, output, &params, src)
-                                .map_err(lr_window_error)
+                            pc_wiener_filter_block_padded_with(
+                                backend,
+                                output,
+                                &PcWienerFilter {
+                                    width: sub.width,
+                                    height: sub.height,
+                                    output_stride,
+                                    bit_depth: self.bit_depth,
+                                    filter_set_index,
+                                    subclasses: cell_map.unwrap_or(&[]),
+                                },
+                                src,
+                            )
+                            .map_err(lr_window_error)
                         }
                         LumaLrKind::WienerNonsep { coeffs, .. } => {
                             let params = WienerNsLumaFilter {
@@ -1090,7 +1106,11 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             return Ok(());
         };
         let err = super::lr_pipeline_state_error;
-        let (sub_x, sub_y) = self.plane_subsampling(plane_id);
+        let (sub_x, sub_y) = if plane_id == PlaneId::Y {
+            (0, 0)
+        } else {
+            self.subsampling
+        };
         for row in 0..block.height {
             let y = block.y.checked_add(row).ok_or_else(err)?;
             let src = source
@@ -1115,14 +1135,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         Ok(())
     }
 
-    fn plane_subsampling(&self, plane_id: PlaneId) -> (usize, usize) {
-        if plane_id == PlaneId::Y {
-            (0, 0)
-        } else {
-            self.subsampling
-        }
-    }
-
     #[expect(clippy::too_many_arguments)]
     fn luma_lr_cell_subclasses<'a>(
         &self,
@@ -1135,30 +1147,23 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         cell_subclasses: &'a mut Vec<u8>,
     ) -> Result<&'a [u8]> {
         let err = super::lr_pipeline_state_error;
+        let mul_mi = |v: usize| v.checked_mul(MI_SIZE).ok_or_else(err);
         let (cell_cols, cell_rows) = (
             block.width.div_ceil(MI_SIZE).max(1),
             block.height.div_ceil(MI_SIZE).max(1),
         );
         let tx_skip_grid = self.tx_skip_grid.as_ref().ok_or_else(err)?;
-        let tile_start_y = block
-            .tile_mi_row_start
-            .checked_mul(MI_SIZE)
+        let tile_start_y = mul_mi(block.tile_mi_row_start)?;
+        let tile_end_y = mul_mi(block.tile_mi_row_end)?
+            .checked_sub(1)
             .ok_or_else(err)?;
-        let tile_end_y = block
-            .tile_mi_row_end
-            .checked_mul(MI_SIZE)
-            .and_then(|v| v.checked_sub(1))
+        let tile_end_x = mul_mi(block.tile_mi_col_end)?
+            .checked_sub(1)
             .ok_or_else(err)?;
         let subclass_table =
             pc_wiener_subclass_table(num_classes, filter_set_index).map_err(lr_window_error)?;
-        let last_x = (cell_cols - 1)
-            .checked_mul(MI_SIZE)
-            .and_then(|s| block.x.checked_add(s))
-            .ok_or_else(err)?;
-        let tile_end_x = block
-            .tile_mi_col_end
-            .checked_mul(MI_SIZE)
-            .and_then(|e| e.checked_sub(1))
+        let last_x = mul_mi(cell_cols - 1)?
+            .checked_add(block.x)
             .ok_or_else(err)?;
         let params = PcWienerClassifyParams {
             x: isize::try_from(block.x).map_err(|_| err())?,

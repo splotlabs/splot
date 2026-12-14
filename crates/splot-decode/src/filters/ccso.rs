@@ -4,7 +4,8 @@
 use splot_core::headers::frame::{CcsoPlaneParams, FrameHeaderCore, ccso_quant_step};
 pub use splot_recon::CCSO_OFFSET;
 use splot_recon::{
-    BitDepth, CCSO_LUT_LEN, CcsoRowConfig, PlaneId, ReconSample, ccso_filter_row_with,
+    BitDepth, CCSO_LUT_LEN, CcsoRowConfig, CcsoUnitPlanes, PlaneId, ReconSample,
+    ccso_filter_unit_with,
 };
 
 use super::cdef::{PlaneStrip, PlaneStripMut};
@@ -96,8 +97,7 @@ impl CcsoUnitGrid {
         }
         unit_row
             .checked_mul(self.grid_cols)
-            .and_then(|start| start.checked_add(unit_col))
-            .and_then(|index| self.blocks.get(plane).and_then(|grid| grid.get(index)))
+            .and_then(|s| self.blocks.get(plane)?.get(s.checked_add(unit_col)?))
             .copied()
             .unwrap_or(0)
     }
@@ -153,31 +153,31 @@ fn prepare_ccso_plane(
 ) -> Result<CcsoPlaneConfig, CcsoError> {
     let (sub_x, sub_y) = if plane == 0 { (0, 0) } else { subsampling };
     let ccso_luma_log2 = grid.ccso_luma_size_log2();
-    let shift_x = ccso_luma_log2
-        .checked_sub(u32::try_from(sub_x).map_err(|_| CcsoError::Geometry)?)
-        .ok_or(CcsoError::Geometry)?;
-    let shift_y = ccso_luma_log2
-        .checked_sub(u32::try_from(sub_y).map_err(|_| CcsoError::Geometry)?)
-        .ok_or(CcsoError::Geometry)?;
-    let max_band_log2 = params.ccso_max_band_log2.ok_or(CcsoError::Params)?;
-    let ext_filter = params.ccso_ext_filter.ok_or(CcsoError::Params)?;
-    let bo_only = params.ccso_bo_only.ok_or(CcsoError::Params)?;
-    let edge_clf = params.ccso_edge_clf.ok_or(CcsoError::Params)?;
-    let scale_idx = params.ccso_scale_idx.ok_or(CcsoError::Params)?;
-    let quant_idx = params.ccso_quant_idx.ok_or(CcsoError::Params)?;
-    let max_edge_interval: usize = if bo_only {
+    let blk = |sub: usize| -> Result<usize, CcsoError> {
+        let s = ccso_luma_log2
+            .checked_sub(u32::try_from(sub).map_err(|_| CcsoError::Geometry)?)
+            .ok_or(CcsoError::Geometry)?;
+        1usize.checked_shl(s).ok_or(CcsoError::Geometry)
+    };
+    let (max_band_log2, ext_filter, bo_only, edge_clf, scale_idx, quant_idx) = (
+        params.ccso_max_band_log2.ok_or(CcsoError::Params)?,
+        params.ccso_ext_filter.ok_or(CcsoError::Params)?,
+        params.ccso_bo_only.ok_or(CcsoError::Params)?,
+        params.ccso_edge_clf.ok_or(CcsoError::Params)?,
+        params.ccso_scale_idx.ok_or(CcsoError::Params)?,
+        params.ccso_quant_idx.ok_or(CcsoError::Params)?,
+    );
+    let max_edge_interval = if bo_only {
         1
-    } else if edge_clf {
-        2
     } else {
-        3
+        3 - usize::from(edge_clf)
     };
     let max_band = 1usize
         .checked_shl(u32::from(max_band_log2))
         .ok_or(CcsoError::Geometry)?;
     let expected_offsets = max_edge_interval
         .checked_mul(max_edge_interval)
-        .and_then(|count| count.checked_mul(max_band))
+        .and_then(|n| n.checked_mul(max_band))
         .ok_or(CcsoError::Geometry)?;
     if params.ccso_offset_idx.len() != expected_offsets {
         return Err(CcsoError::Params);
@@ -188,8 +188,8 @@ fn prepare_ccso_plane(
         .ok_or(CcsoError::Params)?;
     Ok(CcsoPlaneConfig {
         sub_y,
-        blk_w: 1usize.checked_shl(shift_x).ok_or(CcsoError::Geometry)?,
-        blk_h: 1usize.checked_shl(shift_y).ok_or(CcsoError::Geometry)?,
+        blk_w: blk(sub_x)?,
+        blk_h: blk(sub_y)?,
         ccso_luma_log2,
         bo_only,
         row: CcsoRowConfig {
@@ -214,11 +214,10 @@ impl CcsoFrameConfig {
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn ccso_filter_strip<'a, T: ReconSample>(
+pub(crate) fn ccso_filter_strip<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     mut dst: [Option<PlaneStripMut<'_, T>>; CCSO_PLANES],
-    deblocked_y: PlaneStrip<'a, T>,
-    fringe_y: impl Fn(usize) -> Option<&'a [T]> + Copy,
+    deblocked_y: PlaneStrip<'_, T>,
     grid: &CcsoUnitGrid,
     config: &CcsoFrameConfig,
     lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
@@ -227,35 +226,32 @@ pub(crate) fn ccso_filter_strip<'a, T: ReconSample>(
     lossless_saved: &mut Vec<T>,
 ) -> Result<(), CcsoError> {
     for (plane, (prepared, destination)) in config.planes.iter().zip(dst.iter_mut()).enumerate() {
-        let Some(prepared) = prepared else {
-            continue;
-        };
-        let Some(destination) = destination.as_mut() else {
-            continue;
-        };
-        ccso_apply_plane(
-            backend,
-            destination,
-            deblocked_y,
-            fringe_y,
-            plane,
-            prepared,
-            grid,
-            lossless_grid,
-            tile_starts,
-            bru_modes,
-            lossless_saved,
-        )?;
+        if let Some(prepared) = prepared
+            && let Some(destination) = destination.as_mut()
+        {
+            ccso_apply_plane(
+                backend,
+                destination,
+                deblocked_y,
+                plane,
+                prepared,
+                grid,
+                lossless_grid,
+                tile_starts,
+                bru_modes,
+                lossless_saved,
+            )?;
+        }
     }
     Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
-fn ccso_apply_plane<'a, D: ReconSample, L: ReconSample>(
+#[inline(never)]
+fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     destination: &mut PlaneStripMut<'_, D>,
-    curr_luma: PlaneStrip<'a, L>,
-    fringe_luma: impl Fn(usize) -> Option<&'a [L]> + Copy,
+    curr_luma: PlaneStrip<'_, L>,
     plane: usize,
     config: &CcsoPlaneConfig,
     grid: &CcsoUnitGrid,
@@ -291,24 +287,15 @@ fn ccso_apply_plane<'a, D: ReconSample, L: ReconSample>(
     let first_unit_y = destination.origin_y / step_h * step_h;
     let frame_max_luma_x = curr_luma.width - 1;
     let frame_max_luma_y = curr_luma.frame_height.saturating_sub(1);
-    let (tile_rows, tile_cols) = match tile_starts {
-        Some((rows, cols)) => (Some(rows), Some(cols)),
-        None => (None, None),
-    };
+    let (tile_rows, tile_cols) = tile_starts.map_or((None, None), |(r, c)| (Some(r), Some(c)));
     let width = destination.width;
-    if lossless_grid.is_some() && lossless_saved.capacity() < width {
-        lossless_saved
-            .try_reserve_exact(width - lossless_saved.len())
-            .map_err(|_| CcsoError::Allocation(plane_id))?;
-    }
     for y in (first_unit_y..destination_end_y).step_by(step_h) {
         let mi_row = (y << config.sub_y) / MI_SIZE;
-        let (min_luma_y, max_luma_y) = luma_tile_clamp(tile_rows, mi_row, frame_max_luma_y);
+        let y_clamp = luma_tile_clamp(tile_rows, mi_row, frame_max_luma_y);
         let unit_row = (y << config.sub_y) >> config.ccso_luma_log2;
         let unit = |x: usize| {
             let mi_col = (x << sub_x) / MI_SIZE;
-            let bru_active = bru_modes.is_none_or(|modes| modes.active(mi_row, mi_col));
-            let enabled = bru_active
+            let enabled = bru_modes.is_none_or(|modes| modes.active(mi_row, mi_col))
                 && grid.block_value(plane, unit_row, (x << sub_x) >> config.ccso_luma_log2) != 0;
             (
                 enabled,
@@ -326,64 +313,80 @@ fn ccso_apply_plane<'a, D: ReconSample, L: ReconSample>(
             while next < width && unit(next) == (true, clamp) {
                 next = next.saturating_add(step_w);
             }
-            let y_start = destination.origin_y.max(y);
-            let y_end = destination_end_y.min(y.saturating_add(step_h));
-            let x_end = width.min(next);
-            for y3 in y_start..y_end {
-                let y_luma = y3 << config.sub_y;
-                let clamp_row = |y: isize| {
-                    let row_y = y.clamp(min_luma_y as isize, max_luma_y as isize) as usize;
-                    curr_luma
-                        .row(row_y)
-                        .or_else(|| fringe_luma(row_y))
-                        .ok_or(CcsoError::Geometry)
-                };
-                let center_row = clamp_row(y_luma as isize)?;
-                let offset_rows = (!config.bo_only)
-                    .then(|| {
-                        Ok((
-                            clamp_row(y_luma as isize + config.row.sample_offsets[0].1)?,
-                            clamp_row(y_luma as isize + config.row.sample_offsets[1].1)?,
-                        ))
-                    })
-                    .transpose()?;
-                let plane_row = destination.row_mut(y3).ok_or(CcsoError::Workspace)?;
-                let mut lossless = |row: &mut [D], restore: bool| -> Result<(), CcsoError> {
-                    if let Some(lgrid) = lossless_grid {
-                        if !restore {
-                            lossless_saved.clear();
-                        }
-                        let mut at = 0;
-                        copy_lossless_runs(
-                            lgrid,
-                            plane_id,
-                            (sub_x, config.sub_y),
-                            y3,
-                            (x, x_end),
-                            row,
-                            lossless_saved,
-                            &mut at,
-                            restore,
-                        )
-                        .ok_or(CcsoError::Workspace)?;
-                    }
-                    Ok(())
-                };
-                lossless(plane_row, false)?;
-                if !ccso_filter_row_with(
-                    backend,
-                    plane_row,
-                    center_row,
-                    offset_rows,
-                    (x, x_end),
-                    clamp,
-                    &config.row,
-                ) {
-                    return Err(CcsoError::Geometry);
+            let (y_span, x_span) = (
+                (
+                    destination.origin_y.max(y),
+                    destination_end_y.min(y.saturating_add(step_h)),
+                ),
+                (x, width.min(next)),
+            );
+            let mut lossless = |restore, dst: &mut PlaneStripMut<'_, D>| {
+                if let Some(g) = lossless_grid {
+                    keep_unit_lossless(
+                        g,
+                        plane_id,
+                        (sub_x, config.sub_y),
+                        y_span,
+                        x_span,
+                        dst,
+                        lossless_saved,
+                        restore,
+                    )?;
                 }
-                lossless(plane_row, true)?;
+                Ok(())
+            };
+            lossless(false, destination)?;
+            if !ccso_filter_unit_with(
+                backend,
+                &mut CcsoUnitPlanes {
+                    dst: destination.samples,
+                    dst_geom: (width, destination.stride, destination.origin_y),
+                    luma: curr_luma.samples,
+                    luma_geom: (
+                        curr_luma.width,
+                        curr_luma.stride,
+                        curr_luma.origin_y,
+                        curr_luma.rows,
+                    ),
+                },
+                y_span,
+                x_span,
+                y_clamp,
+                clamp,
+                config.sub_y,
+                config.bo_only,
+                &config.row,
+            ) {
+                return Err(CcsoError::Geometry);
             }
+            lossless(true, destination)?;
         }
+    }
+    Ok(())
+}
+
+#[cold]
+#[expect(clippy::too_many_arguments)]
+fn keep_unit_lossless<D: ReconSample>(
+    grid: &crate::filters::lossless::LosslessBlockGrid,
+    plane_id: PlaneId,
+    sub: (usize, usize),
+    (y_start, y_end): (usize, usize),
+    x_span: (usize, usize),
+    destination: &mut PlaneStripMut<'_, D>,
+    saved: &mut Vec<D>,
+    restore: bool,
+) -> Result<(), CcsoError> {
+    if !restore {
+        saved.clear();
+    }
+    let mut at = 0;
+    for y3 in y_start..y_end {
+        let row = destination.row_mut(y3).ok_or(CcsoError::Workspace)?;
+        copy_lossless_runs(
+            grid, plane_id, sub, y3, x_span, row, saved, &mut at, restore,
+        )
+        .ok_or(CcsoError::Workspace)?;
     }
     Ok(())
 }

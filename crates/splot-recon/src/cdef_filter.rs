@@ -1406,6 +1406,7 @@ pub fn cdef_gather_interior_rows<T: ReconSample>(
         x0: usize,
         y0: usize,
     ) -> bool {
+        const { assert!(SPAN >= 8 && SPAN <= 16) };
         let Some(left) = x0.checked_sub(2) else {
             return false;
         };
@@ -1429,13 +1430,21 @@ pub fn cdef_gather_interior_rows<T: ReconSample>(
                     return false;
                 };
                 if let Some(words) = T::u16_slice(src) {
-                    dst.copy_from_slice(words); // splot-copy-ok: stage interior CDEF tap row into padded block scratch
+                    u16x8::from_slice(simd, &words[..8]).store_slice(&mut dst[..8]);
+                    if SPAN > 8 {
+                        u16x8::from_slice(simd, &words[SPAN - 8..])
+                            .store_slice(&mut dst[SPAN - 8..]);
+                    }
                 } else if let Some(bytes) = T::u8_slice(src) {
-                    let mut staged = [0u8; 16];
-                    staged[..SPAN].copy_from_slice(bytes); // splot-copy-ok: stage 8-bit interior CDEF tap row for SIMD widening
-                    let (lo, hi) = simd.widen_u8x16(u8x16::load_array(simd, staged));
-                    let wide = simd.combine_u16x8(lo, hi).to_array();
-                    dst.copy_from_slice(&wide[..SPAN]); // splot-copy-ok: store widened interior CDEF tap row into padded block scratch
+                    let lo64 = bytes.first_chunk::<8>().map_or(0, |r| u64::from_le_bytes(*r));
+                    let hi64 = bytes.last_chunk::<8>().map_or(0, |r| u64::from_le_bytes(*r));
+                    let (lo, hi) = simd.widen_u8x16(
+                        u64x2::load_array(simd, [lo64, hi64]).bitcast::<u8x16<_>>(),
+                    );
+                    lo.store_slice(&mut dst[..8]);
+                    if SPAN > 8 {
+                        hi.store_slice(&mut dst[SPAN - 8..]);
+                    }
                 } else {
                     return false;
                 }

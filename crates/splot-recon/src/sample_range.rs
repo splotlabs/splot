@@ -26,23 +26,30 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
     ) -> Result<Self> {
         crate::intra_dc_math::validate_sample_type::<T>(bit_depth)?;
         let max = bit_depth.max_sample();
-        let mut offset = 0;
-        for row in rows {
-            if samples_exceed_with(backend, row, max)
-                && let Some((index, value)) = row
-                    .iter()
-                    .map(|sample| sample.to_u16())
-                    .enumerate()
-                    .find(|&(_, value)| value > max)
-            {
-                return Err(ReconError::SampleOutOfRange {
-                    plane: PlaneId::Y,
-                    sample_index: offset + index,
-                    value,
-                    max,
-                });
+        if T::MAX_VALUE > max {
+            let mut offset = 0;
+            let mut prev: Option<(*const T, usize)> = None;
+            for row in rows {
+                let key = (row.as_ptr(), row.len());
+                if prev != Some(key) {
+                    if samples_exceed_with(backend, row, max)
+                        && let Some((index, value)) = row
+                            .iter()
+                            .map(|sample| sample.to_u16())
+                            .enumerate()
+                            .find(|&(_, value)| value > max)
+                    {
+                        return Err(ReconError::SampleOutOfRange {
+                            plane: PlaneId::Y,
+                            sample_index: offset + index,
+                            value,
+                            max,
+                        });
+                    }
+                    prev = Some(key);
+                }
+                offset += row.len();
             }
-            offset += row.len();
         }
         Ok(Self { rows, bit_depth })
     }
@@ -203,22 +210,7 @@ pub fn sum_samples_with<T: SummedSample>(
 }
 
 const EVEN_LANE_MASK: [u16; 16] = [
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
+    0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0,
 ];
 
 #[inline]

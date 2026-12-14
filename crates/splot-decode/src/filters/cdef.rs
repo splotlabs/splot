@@ -168,16 +168,15 @@ impl CdefUnitGrid {
     }
 
     fn strength_for_mi(&self, mi_row: usize, mi_col: usize) -> Result<Option<usize>, CdefError> {
-        let row = mi_row / CDEF_UNIT_MI;
-        let col = mi_col / CDEF_UNIT_MI;
-        if row >= self.rows || col >= self.cols {
+        let (r, c) = (mi_row / CDEF_UNIT_MI, mi_col / CDEF_UNIT_MI);
+        if r >= self.rows || c >= self.cols {
             return Ok(None);
         }
-        let &value = self
+        let &v = self
             .values
-            .get(row * self.cols + col)
+            .get(r * self.cols + c)
             .ok_or(CdefError::Geometry)?;
-        Ok((value != CDEF_UNIT_UNSET).then_some(usize::from(value)))
+        Ok((v != CDEF_UNIT_UNSET).then_some(usize::from(v)))
     }
 }
 
@@ -470,6 +469,8 @@ type DstStripRefs<'a, 'b, S> = (
     Option<&'b mut PlaneStripMut<'a, S>>,
 );
 
+type MiTileBounds = (usize, usize, (usize, usize), (usize, usize));
+
 /// Filters MI rows `r_range` (in steps of 2 MI = 8 luma rows) in place into `dst`, reading
 /// deblocked tap rows from `src`. Unfiltered, skipped, lossless, and flat blocks are left untouched.
 pub(crate) fn cdef_filter_range<T: ReconSample>(
@@ -489,8 +490,12 @@ pub(crate) fn cdef_filter_range<T: ReconSample>(
     let has_chroma = dst_u.is_some() && dst_v.is_some();
     for r in r_range.step_by(STEP4) {
         let row_span = tile_span(lookup.tile_row_starts, r, lookup.mi_rows);
+        let mut col_span = (0, 0);
         let mut c = 0;
         while c < lookup.mi_cols {
+            if c >= col_span.1 {
+                col_span = tile_span(lookup.tile_col_starts, c, lookup.mi_cols);
+            }
             let unit_end = (c / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI;
             let Some(strength_index) = lookup.grid.strength_for_mi(r, c)? else {
                 c = unit_end;
@@ -499,12 +504,23 @@ pub(crate) fn cdef_filter_range<T: ReconSample>(
             let params = lookup.strengths.get(strength_index).copied();
             if let Some(params) = params
                 && unit_end <= lookup.mi_cols
-                && flat_segment(backend, lookup, params, (r, c), row_span, &src, has_chroma)
+                && flat_segment(
+                    backend,
+                    lookup,
+                    params,
+                    (r, c),
+                    (row_span, col_span),
+                    &src,
+                    has_chroma,
+                )
             {
                 c = unit_end;
                 continue;
             }
             while c < unit_end.min(lookup.mi_cols) {
+                if c >= col_span.1 {
+                    col_span = tile_span(lookup.tile_col_starts, c, lookup.mi_cols);
+                }
                 if c.is_multiple_of(SEGMENT_MI)
                     && let Some(params) = params
                     && cdef_segment(
@@ -512,7 +528,7 @@ pub(crate) fn cdef_filter_range<T: ReconSample>(
                         lookup,
                         (params, strength_index),
                         (r, c),
-                        row_span,
+                        (row_span, col_span),
                         scratch,
                         &src,
                         (dst_y.as_mut(), dst_u.as_mut(), dst_v.as_mut()),
@@ -523,7 +539,6 @@ pub(crate) fn cdef_filter_range<T: ReconSample>(
                 }
                 if let Some(planes) = lookup.block_planes(r, c, has_chroma)? {
                     let params = params.ok_or(CdefError::Geometry)?;
-                    let col_span = tile_span(lookup.tile_col_starts, c, lookup.mi_cols);
                     compute_cdef_block(
                         backend,
                         lookup,
@@ -542,13 +557,13 @@ pub(crate) fn cdef_filter_range<T: ReconSample>(
     Ok(())
 }
 
-#[inline]
+#[inline(never)]
 fn flat_segment<S: ReconSample>(
     backend: SimdBackend,
     lookup: &CdefLookup<'_>,
     params: CdefFrameParams,
     (r, c): (usize, usize),
-    (row_start, row_end): (usize, usize),
+    ((row_start, row_end), (col_start, col_end)): ((usize, usize), (usize, usize)),
     &(y_plane, u_plane, v_plane): &SrcStrips<'_, S>,
     has_chroma: bool,
 ) -> bool {
@@ -572,7 +587,6 @@ fn flat_segment<S: ReconSample>(
             return false;
         }
     }
-    let (col_start, col_end) = tile_span(lookup.tile_col_starts, c, lookup.mi_cols);
     let start = (col_start * MI_SIZE, row_start * MI_SIZE);
     let end = (col_end * MI_SIZE, row_end * MI_SIZE);
     let origin = (c * MI_SIZE, r * MI_SIZE);
@@ -621,17 +635,15 @@ fn flat_window<S: ReconSample, const W: usize, const H: usize>(
     let Some((left, top)) = reach_origin(plane, origin, (W, H), start, end) else {
         return false;
     };
-    let Some(first) = (top - plane.origin_y)
+    let Some(window) = (top - plane.origin_y)
         .checked_mul(plane.stride)
         .and_then(|r| r.checked_add(left))
-    else {
-        return false;
-    };
-    let Some(window) = (H + 2 * CDEF_TAP_REACH - 1)
-        .checked_mul(plane.stride)
-        .and_then(|r| r.checked_add(first))
-        .and_then(|r| r.checked_add(width))
-        .and_then(|end_off| plane.samples.get(first..end_off))
+        .and_then(|first| {
+            let len = (H + 2 * CDEF_TAP_REACH - 1)
+                .checked_mul(plane.stride)?
+                .checked_add(width)?;
+            plane.samples.get(first..first.checked_add(len)?)
+        })
     else {
         return false;
     };
@@ -651,7 +663,7 @@ fn cdef_segment<S: ReconSample>(
     lookup: &CdefLookup<'_>,
     (params, strength_index): (CdefFrameParams, usize),
     (r, c): (usize, usize),
-    row_span: (usize, usize),
+    (row_span, (col_start, col_end)): ((usize, usize), (usize, usize)),
     scratch: &mut CdefStripScratch,
     &(y_plane, u_plane, v_plane): &SrcStrips<'_, S>,
     (dst_y, dst_u, dst_v): DstStripRefs<'_, '_, S>,
@@ -662,7 +674,6 @@ fn cdef_segment<S: ReconSample>(
     if S::u16_slice(y_plane.samples).is_none() && S::u8_slice(y_plane.samples).is_none() {
         return Ok(false);
     }
-    let (col_start, col_end) = tile_span(lookup.tile_col_starts, c, lookup.mi_cols);
     let start = (col_start * MI_SIZE, row_span.0 * MI_SIZE);
     let end = (col_end * MI_SIZE, row_span.1 * MI_SIZE);
     let origin = (c * MI_SIZE, r * MI_SIZE);
@@ -788,29 +799,23 @@ fn cdef_segment<S: ReconSample>(
 fn compute_cdef_block<S: ReconSample>(
     backend: SimdBackend,
     lookup: &CdefLookup<'_>,
-    (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)): (
-        usize,
-        usize,
-        (usize, usize),
-        (usize, usize),
-    ),
+    bounds @ (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)): MiTileBounds,
     params: CdefFrameParams,
     planes: CdefSegmentBlock,
     pad: &mut [u16; CDEF_PADDED_AREA],
     &(luma_snap, u_snap, v_snap): &SrcStrips<'_, S>,
     (dst_y, dst_u, dst_v): DstStripRefs<'_, '_, S>,
 ) -> Result<(), CdefError> {
-    let x0 = c << MI_SIZE_LOG2;
-    let y0 = r << MI_SIZE_LOG2;
-    let block_w = 8.min(luma_snap.width.saturating_sub(x0));
-    let block_h = 8.min(luma_snap.frame_height.saturating_sub(y0));
+    let (x0, y0) = (c << MI_SIZE_LOG2, r << MI_SIZE_LOG2);
+    let (block_w, block_h) = (
+        8.min(luma_snap.width.saturating_sub(x0)),
+        8.min(luma_snap.frame_height.saturating_sub(y0)),
+    );
     if block_w == 0 || block_h == 0 {
         return Ok(());
     }
-    let pri_base = params.y_pri << lookup.coeff_shift;
-    let sec_str = params.y_sec << lookup.coeff_shift;
-    let uv_pri = params.uv_pri << lookup.coeff_shift;
-    let uv_sec = params.uv_sec << lookup.coeff_shift;
+    let [pri_base, sec_str, uv_pri, uv_sec] =
+        [params.y_pri, params.y_sec, params.uv_pri, params.uv_sec].map(|s| s << lookup.coeff_shift);
     let inside_x = (mi_cols * MI_SIZE).min(luma_snap.width);
     let inside_y = (mi_rows * MI_SIZE).min(luma_snap.frame_height);
     let luma_interior = block_is_interior(
@@ -858,15 +863,7 @@ fn compute_cdef_block<S: ReconSample>(
                 backend, dst_y, pad, x0, y0, block_w, block_h, &y_filter, false,
             )?;
         } else {
-            filter_plane_block(
-                backend,
-                luma_snap,
-                (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)),
-                (0, 0),
-                &y_filter,
-                pad,
-                dst_y,
-            )?;
+            filter_plane_block(backend, luma_snap, bounds, (0, 0), &y_filter, pad, dst_y)?;
         }
     }
     if (uv_pri == 0 && uv_sec == 0) || !planes.chroma {
@@ -876,7 +873,7 @@ fn compute_cdef_block<S: ReconSample>(
         if compute_chroma_pair(
             backend,
             lookup,
-            (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)),
+            bounds,
             &uv_filter,
             pad,
             (u_snap, v_snap),
@@ -885,24 +882,8 @@ fn compute_cdef_block<S: ReconSample>(
             return Ok(());
         }
         let sub = (lookup.sub_x, lookup.sub_y);
-        filter_plane_block(
-            backend,
-            u_snap,
-            (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)),
-            sub,
-            &uv_filter,
-            pad,
-            dst_u,
-        )?;
-        filter_plane_block(
-            backend,
-            v_snap,
-            (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)),
-            sub,
-            &uv_filter,
-            pad,
-            dst_v,
-        )?;
+        filter_plane_block(backend, u_snap, bounds, sub, &uv_filter, pad, dst_u)?;
+        filter_plane_block(backend, v_snap, bounds, sub, &uv_filter, pad, dst_v)?;
     }
     Ok(())
 }
@@ -910,12 +891,7 @@ fn compute_cdef_block<S: ReconSample>(
 fn compute_chroma_pair<S: ReconSample>(
     backend: SimdBackend,
     lookup: &CdefLookup<'_>,
-    (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)): (
-        usize,
-        usize,
-        (usize, usize),
-        (usize, usize),
-    ),
+    (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)): MiTileBounds,
     filter: &CdefBlockFilter,
     pad: &mut [u16; CDEF_PADDED_AREA],
     (u_snap, v_snap): (PlaneStrip<'_, S>, PlaneStrip<'_, S>),
@@ -925,19 +901,21 @@ fn compute_chroma_pair<S: ReconSample>(
     if (w, h) != (CHROMA_PAIR_SIDE, CHROMA_PAIR_SIDE) {
         return Ok(false);
     }
-    let x0 = (c * MI_SIZE) >> lookup.sub_x;
-    let y0 = (r * MI_SIZE) >> lookup.sub_y;
-    let inside_x = ((mi_cols * MI_SIZE) >> lookup.sub_x).min(u_snap.width);
-    let inside_y = ((mi_rows * MI_SIZE) >> lookup.sub_y).min(u_snap.frame_height);
-    let start_x = (mi_col_start * MI_SIZE) >> lookup.sub_x;
-    let start_y = (mi_row_start * MI_SIZE) >> lookup.sub_y;
-    let span = w + 2 * CDEF_TAP_REACH;
-    if !(block_is_interior((x0, y0), (w, h), (start_x, start_y), (inside_x, inside_y))
+    let (x0, y0) = ((c * MI_SIZE) >> lookup.sub_x, (r * MI_SIZE) >> lookup.sub_y);
+    let inside = (
+        ((mi_cols * MI_SIZE) >> lookup.sub_x).min(u_snap.width),
+        ((mi_rows * MI_SIZE) >> lookup.sub_y).min(u_snap.frame_height),
+    );
+    let start = (
+        (mi_col_start * MI_SIZE) >> lookup.sub_x,
+        (mi_row_start * MI_SIZE) >> lookup.sub_y,
+    );
+    if !(block_is_interior((x0, y0), (w, h), start, inside)
         && y0 >= dst_u.origin_y
         && y0 + h <= dst_u.end_y()
         && y0 >= u_snap.origin_y + CDEF_TAP_REACH
         && y0 + h + CDEF_TAP_REACH <= u_snap.end_y()
-        && x0 - CDEF_TAP_REACH + span <= u_snap.width
+        && x0 + w + CDEF_TAP_REACH <= u_snap.width
         && (u_snap.stride, u_snap.origin_y, u_snap.rows)
             == (v_snap.stride, v_snap.origin_y, v_snap.rows))
     {
@@ -974,38 +952,35 @@ fn compute_chroma_pair<S: ReconSample>(
 fn filter_plane_block<S: ReconSample>(
     backend: SimdBackend,
     snap: PlaneStrip<'_, S>,
-    (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)): (
-        usize,
-        usize,
-        (usize, usize),
-        (usize, usize),
-    ),
+    (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)): MiTileBounds,
     (sub_x, sub_y): (usize, usize),
     filter: &CdefBlockFilter,
     pad: &mut [u16; CDEF_PADDED_AREA],
     dst: &mut PlaneStripMut<'_, S>,
 ) -> Result<(), CdefError> {
-    let x0 = (c * MI_SIZE) >> sub_x;
-    let y0 = (r * MI_SIZE) >> sub_y;
-    let w = (8 >> sub_x).min(snap.width.saturating_sub(x0));
-    let h = (8 >> sub_y).min(snap.frame_height.saturating_sub(y0));
+    let (x0, y0) = ((c * MI_SIZE) >> sub_x, (r * MI_SIZE) >> sub_y);
+    let (w, h) = (
+        (8 >> sub_x).min(snap.width.saturating_sub(x0)),
+        (8 >> sub_y).min(snap.frame_height.saturating_sub(y0)),
+    );
     if w == 0 || h == 0 {
         return Ok(());
     }
-    let inside_x = ((mi_cols * MI_SIZE) >> sub_x).min(snap.width);
-    let inside_y = ((mi_rows * MI_SIZE) >> sub_y).min(snap.frame_height);
-    let start_x = (mi_col_start * MI_SIZE) >> sub_x;
-    let start_y = (mi_row_start * MI_SIZE) >> sub_y;
+    let (inside_x, inside_y) = (
+        ((mi_cols * MI_SIZE) >> sub_x).min(snap.width),
+        ((mi_rows * MI_SIZE) >> sub_y).min(snap.frame_height),
+    );
+    let (start_x, start_y) = (
+        (mi_col_start * MI_SIZE) >> sub_x,
+        (mi_row_start * MI_SIZE) >> sub_y,
+    );
     if block_is_interior((x0, y0), (w, h), (start_x, start_y), (inside_x, inside_y)) {
         gather_interior_pad(backend, snap, pad, x0, y0, w, h)?;
         return filter_pad_into(backend, dst, pad, x0, y0, w, h, filter, false);
     }
     pad[..CDEF_PADDED_SIDE * CDEF_PADDED_SIDE].fill(CDEF_UNAVAILABLE);
     let src_x0 = x0.saturating_sub(CDEF_TAP_REACH).max(start_x);
-    let src_x1 = x0
-        .saturating_add(w)
-        .saturating_add(CDEF_TAP_REACH)
-        .min(inside_x);
+    let src_x1 = (x0 + w + CDEF_TAP_REACH).min(inside_x);
     let dst_x = (src_x0 as isize - x0 as isize + CDEF_TAP_REACH as isize) as usize;
     copy_pad_rows(
         snap,
