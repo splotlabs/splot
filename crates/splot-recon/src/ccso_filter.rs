@@ -662,6 +662,9 @@ mod tests {
                     );
                     assert_eq!(sample.input, 10);
                     assert_eq!(sample.taps.is_some(), intervals > 1);
+                    if intervals == 1 {
+                        assert_eq!(u16::from(sample.index), luma[x * 2] >> 7);
+                    }
                     assert_eq!(sample.offset, lut[usize::from(sample.index)] as i8);
                     assert_eq!(
                         i32::from(expected[x]),

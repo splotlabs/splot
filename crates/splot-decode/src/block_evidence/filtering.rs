@@ -48,12 +48,12 @@ pub enum SampleCalculation {
 }
 
 impl BlockEvidenceState {
-    pub(crate) fn ccso_point(&self, plane: PlaneId) -> Option<PlaneRect> {
+    pub(crate) fn ccso_point(&self) -> Option<(PlaneId, PlaneRect)> {
         let selection = self.request.stage_samples?;
-        if selection.operation != Some(DecodeStage::Ccso) || selection.plane != plane {
+        if selection.operation != Some(DecodeStage::Ccso) {
             return None;
         }
-        self.stage_region().map(|(_, region)| region)
+        self.stage_region()
     }
 
     pub(crate) fn record_ccso(&self, evidence: CcsoEvidence) {
@@ -135,8 +135,8 @@ fn calculation(
         DecodeStage::Ccso => {
             let (_, input) = read(DecodeStage::Cdef)?;
             let operation = match (out.status, ccso) {
-                (Skipped, None) => CcsoEvidence::PlaneDisabled,
-                (Applied, Some(op)) => op,
+                (Skipped, Some(CcsoEvidence::PlaneDisabled)) => CcsoEvidence::PlaneDisabled,
+                (Applied, Some(op @ (CcsoEvidence::Applied(_) | CcsoEvidence::UnitDisabled))) => op,
                 _ => return None,
             };
             let delta = if let CcsoEvidence::Applied(sample) = operation {

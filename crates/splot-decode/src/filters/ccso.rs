@@ -231,7 +231,11 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
     tile_starts: Option<(&[u32], &[u32])>,
     bru_modes: Option<&crate::filters::bru::BruModeMap>,
     lossless_saved: &mut Vec<T>,
-    #[cfg(feature = "block-evidence")] capture: Option<&BlockEvidenceState>,
+    #[cfg(feature = "block-evidence")] capture: Option<(
+        &BlockEvidenceState,
+        PlaneId,
+        splot_recon::PlaneRect,
+    )>,
 ) -> Result<(), CcsoError> {
     for (plane, (prepared, destination)) in config.planes.iter().zip(dst.iter_mut()).enumerate() {
         if let Some(prepared) = prepared
@@ -249,7 +253,8 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
                 bru_modes,
                 lossless_saved,
                 #[cfg(feature = "block-evidence")]
-                capture,
+                capture
+                    .and_then(|(state, id, point)| (id.index() == plane).then_some((state, point))),
             )?;
         }
     }
@@ -269,7 +274,10 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
     tile_starts: Option<(&[u32], &[u32])>,
     bru_modes: Option<&crate::filters::bru::BruModeMap>,
     lossless_saved: &mut Vec<D>,
-    #[cfg(feature = "block-evidence")] capture: Option<&BlockEvidenceState>,
+    #[cfg(feature = "block-evidence")] selected: Option<(
+        &BlockEvidenceState,
+        splot_recon::PlaneRect,
+    )>,
 ) -> Result<(), CcsoError> {
     let destination_end_y = destination.end_y();
     if destination.width == 0
@@ -286,8 +294,6 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
     }
 
     let plane_id = [PlaneId::Y, PlaneId::U, PlaneId::V][plane.min(2)];
-    #[cfg(feature = "block-evidence")]
-    let selected = capture.and_then(|state| Some((state, state.ccso_point(plane_id)?)));
     let sub_x = config.row.sub_x;
     let step =
         |blk: usize, sub: usize| bru_modes.map_or(blk, |m| blk.min((m.sb_samples() >> sub).max(1)));
@@ -322,7 +328,6 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                     && (destination.origin_y.max(y)
                         ..destination_end_y.min(y.saturating_add(step_h)))
                         .contains(&point.y())
-                    && bru_modes.is_none_or(|m| m.active(mi_row, (x << sub_x) / MI_SIZE))
                 {
                     state.record_ccso(CcsoEvidence::UnitDisabled);
                 }
@@ -377,12 +382,8 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
             #[cfg(feature = "block-evidence")]
             let mut probe = selected.and_then(|(state, point)| {
                 let (px, py) = (point.x(), point.y());
-                ((x_span.0..x_span.1).contains(&px)
-                    && (y_span.0..y_span.1).contains(&py)
-                    && !lossless_grid.is_some_and(|g| {
-                        g.plane_sample_lossless(plane_id, px, py, sub_x, config.sub_y)
-                    }))
-                .then(|| (state, CcsoProbe::new(px, py)))
+                ((x_span.0..x_span.1).contains(&px) && (y_span.0..y_span.1).contains(&py))
+                    .then(|| (state, CcsoProbe::new(px, py)))
             });
             if !ccso_filter_unit_with(
                 backend,

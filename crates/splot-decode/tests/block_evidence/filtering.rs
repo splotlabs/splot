@@ -294,3 +294,24 @@ fn missing_dependencies_and_interruption_suppress_calculations() {
         assert_eq!(picture_hashes(&pictures), base);
     }
 }
+
+#[test]
+fn lossless_and_inactive_points_cannot_claim_ccso_bypass() {
+    const MIX: &[u8] = include_bytes!(
+        "../../../../tests/conformance/vectors/valid/syn-partial-lossless-lr-384x256-q180.ivf"
+    );
+    const INACTIVE: &[u8] = include_bytes!(
+        "../../../../tests/conformance/vectors/valid/syn-bru-inactive-frame-128x64-q220.ivf"
+    );
+    for (data, unit, x, y) in [(MIX, 17, 128, 64), (INACTIVE, 20, 100, 0)] {
+        let request = BlockEvidenceRequest::new(move |c| c.user_data == unit, None, 1, 36)
+            .with_ccso_sample(PlaneId::Y, x, y)
+            .unwrap();
+        let base = picture_hashes(&decode(&mut Decoder::new(settings(1)).unwrap(), data).unwrap());
+        let (report, pictures) = capture(data, 4, request);
+        assert!(report.frame.is_some());
+        assert_eq!(report.status, BlockEvidenceStatus::Unavailable);
+        assert!(report.calculation.is_none());
+        assert_eq!(picture_hashes(&pictures), base);
+    }
+}

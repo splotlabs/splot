@@ -21,7 +21,7 @@ use crate::pipeline::inflight::FrameSlotWriter;
 use crate::tile::block_context::TxShape;
 
 #[cfg(feature = "block-evidence")]
-use crate::block_evidence::{BlockEvidenceState, DecodeStage};
+use crate::block_evidence::{BlockEvidenceState, CcsoEvidence, DecodeStage};
 
 const MI_SIZE: usize = 4;
 const CDEF_STRIP_ROWS: usize = 8;
@@ -1432,7 +1432,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 self.filter_records.bru_modes.as_deref(),
                 scratch.lossless_saved.get::<T>(),
                 #[cfg(feature = "block-evidence")]
-                self.stage_capture.as_deref(),
+                self.ccso_capture(),
             )
             .map_err(|e| ccso_filter_error(&e))?;
         }
@@ -1443,6 +1443,30 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             });
         }
         Ok(())
+    }
+
+    #[cfg(feature = "block-evidence")]
+    fn ccso_capture(&self) -> Option<(&BlockEvidenceState, PlaneId, splot_recon::PlaneRect)> {
+        let capture = self.stage_capture.as_deref()?;
+        let (plane, point) = capture.ccso_point()?;
+        let (sx, sy) = if plane == PlaneId::Y {
+            (0, 0)
+        } else {
+            self.subsampling
+        };
+        let (x, y) = (point.x(), point.y());
+        if self
+            .lossless_grid
+            .as_ref()
+            .is_some_and(|g| g.plane_sample_lossless(plane, x, y, sx, sy))
+            || self.filter_records.bru_modes.as_ref().is_some_and(|m| {
+                m.mode((y << sy) / MI_SIZE, (x << sx) / MI_SIZE)
+                    != Some(crate::bitstream::tile_payload::BRU_ACTIVE)
+            })
+        {
+            return None;
+        }
+        Some((capture, plane, point))
     }
 
     #[cfg(feature = "block-evidence")]
@@ -1471,7 +1495,22 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         let top = range.0 / scale;
         let bottom = range.1.div_ceil(scale);
         if let Ok(rect) = splot_recon::PlaneRect::new(0, top, plane.width(), bottom - top) {
-            capture.record_stage(stage, id, rect, applied(id), |x, y| {
+            let active = applied(id);
+            if stage == DecodeStage::Ccso
+                && !active
+                && let Some((_, _, point)) = self.ccso_capture()
+                && (top..bottom).contains(&point.y())
+                && self.core.ccso_params.as_ref().is_none_or(|params| {
+                    params.ccso_frame_flag != Some(true)
+                        || params
+                            .planes
+                            .get(id.index())
+                            .is_some_and(|p| !p.ccso_planes)
+                })
+            {
+                capture.record_ccso(CcsoEvidence::PlaneDisabled);
+            }
+            capture.record_stage(stage, id, rect, active, |x, y| {
                 plane.row(y)?.get(x).map(|value| i32::from(value.to_u16()))
             });
         }
