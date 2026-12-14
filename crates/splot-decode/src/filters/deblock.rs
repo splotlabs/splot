@@ -1064,60 +1064,44 @@ fn edge_decision<const PASS: usize>(
     let prediction = curr.prediction;
     let block_y = (prediction.base_r as usize * MI_SIZE) >> plane_sub_y;
     let block_x = (prediction.base_c as usize * MI_SIZE) >> plane_sub_x;
-    let skip = curr.skip;
-    let tx_sz = usize::from(curr.tx);
-    let prev_tx_sz = usize::from(prev.tx);
-    let curr_tx_size = usize::try_from(if pass == 0 {
-        TX_WIDTH[tx_sz]
-    } else {
-        TX_HEIGHT[tx_sz]
-    })
-    .unwrap_or(0);
-    let prev_tx_size = usize::try_from(if pass == 0 {
-        TX_WIDTH[prev_tx_sz]
-    } else {
-        TX_HEIGHT[prev_tx_sz]
-    })
-    .unwrap_or(0);
-    let sub_pu_sizes = if allow_df_sub_pu {
-        let curr_sub_pu_base = sub_pu_base(curr, x_p, y_p, plane_sub_x, plane_sub_y);
-        let prev_sub_pu_base = sub_pu_base(
-            prev,
-            x_p.saturating_sub(dx),
-            y_p.saturating_sub(dy),
-            plane_sub_x,
-            plane_sub_y,
-        );
-        (curr_sub_pu_base != prev_sub_pu_base).then(|| {
-            (
-                sub_pu_dimension(curr, pass, plane_sub_x, plane_sub_y),
-                sub_pu_dimension(prev, pass, plane_sub_x, plane_sub_y),
-            )
+    let (curr_tx_size, prev_tx_size) = (tx_dim::<PASS>(curr.tx), tx_dim::<PASS>(prev.tx));
+    let sub_pu_sizes = allow_df_sub_pu
+        .then(|| {
+            let cur_b = sub_pu_base(curr, x_p, y_p, plane_sub_x, plane_sub_y);
+            let prev_b = sub_pu_base(
+                prev,
+                x_p.saturating_sub(dx),
+                y_p.saturating_sub(dy),
+                plane_sub_x,
+                plane_sub_y,
+            );
+            (cur_b != prev_b).then(|| {
+                (
+                    sub_pu_dimension(curr, pass, plane_sub_x, plane_sub_y),
+                    sub_pu_dimension(prev, pass, plane_sub_x, plane_sub_y),
+                )
+            })
         })
-    } else {
-        None
-    };
+        .flatten();
     let is_block_edge = (pass == 0 && x_p == block_x) || (pass == 1 && y_p == block_y);
     let is_tx_edge = (curr.r, curr.c) != (prev.r, prev.c);
-    let (curr_filter_size, curr_sub_pu_edge) = if let Some((curr_sub_pu_size, _)) = sub_pu_sizes {
-        sub_pu_filter_dimension(curr_tx_size, curr_sub_pu_size, is_tx_edge)
-    } else {
-        (curr_tx_size, false)
-    };
-    let prev_filter_size = if let Some((_, prev_sub_pu_size)) = sub_pu_sizes {
-        sub_pu_filter_dimension(prev_tx_size, prev_sub_pu_size, is_tx_edge).0
-    } else {
-        prev_tx_size
-    };
+    let (curr_filter_size, curr_sub_pu_edge) = sub_pu_sizes
+        .map_or((curr_tx_size, false), |(s, _)| {
+            sub_pu_filter_dimension(curr_tx_size, s, is_tx_edge)
+        });
+    let prev_filter_size = sub_pu_sizes.map_or(prev_tx_size, |(_, s)| {
+        sub_pu_filter_dimension(prev_tx_size, s, is_tx_edge).0
+    });
     let is_sub_pu_edge = curr_sub_pu_edge && !is_block_edge;
-
-    let curr_strength = strengths.get(curr.qindex.into());
-    let prev_strength = strengths.get(prev.qindex.into());
+    let (curr_strength, prev_strength) = (
+        strengths.get(curr.qindex.into()),
+        strengths.get(prev.qindex.into()),
+    );
     let strong = |(q_thr, side): (i32, i32)| q_thr != 0 && side != 0;
-    let apply_filter = (is_tx_edge || is_sub_pu_edge)
+    if !((is_tx_edge || is_sub_pu_edge)
         && (strong(curr_strength) || strong(prev_strength))
-        && (is_block_edge || !skip || is_sub_pu_edge);
-    if !apply_filter {
+        && (is_block_edge || !curr.skip || is_sub_pu_edge))
+    {
         return None;
     }
 
@@ -1131,11 +1115,17 @@ fn edge_decision<const PASS: usize>(
     })
 }
 
-fn edge_strengths(
-    (curr_q, curr_side): (i32, i32),
-    (prev_q, prev_side): (i32, i32),
-    sub_pu_only: bool,
-) -> (i32, i32) {
+#[inline]
+const fn tx_dim<const PASS: usize>(tx: u8) -> usize {
+    let raw = if PASS == 0 {
+        TX_WIDTH[tx as usize]
+    } else {
+        TX_HEIGHT[tx as usize]
+    };
+    if raw > 0 { raw as usize } else { 0 }
+}
+
+fn edge_strengths((cq, cs): (i32, i32), (pq, ps): (i32, i32), sub_pu_only: bool) -> (i32, i32) {
     let avg = |a: i32, b: i32| {
         if a != 0 && b != 0 {
             (a + b + 1) >> 1
@@ -1143,12 +1133,8 @@ fn edge_strengths(
             a.max(b)
         }
     };
-    let (q_thr, side) = (avg(curr_q, prev_q), avg(curr_side, prev_side));
-    if sub_pu_only {
-        (q_thr >> 3, side >> 3)
-    } else {
-        (q_thr, side)
-    }
+    let shift = u32::from(sub_pu_only) * 3;
+    (avg(cq, pq) >> shift, avg(cs, ps) >> shift)
 }
 
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
@@ -1167,14 +1153,8 @@ fn same_record_decision<const PASS: usize>(
         (y_p, ctx.plane_sub_y)
     };
     let sub_pu_size = on_sub_pu_edge::<PASS>(record, size, at, sub)?;
-    let tx = usize::from(record.tx);
-    let tx_size = usize::try_from(if PASS == 0 {
-        TX_WIDTH[tx]
-    } else {
-        TX_HEIGHT[tx]
-    })
-    .unwrap_or(0);
-    let (filter_size, sub_pu_edge) = sub_pu_filter_dimension(tx_size, sub_pu_size, false);
+    let (filter_size, sub_pu_edge) =
+        sub_pu_filter_dimension(tx_dim::<PASS>(record.tx), sub_pu_size, false);
     let strength = strengths.get(record.qindex.into());
     if !sub_pu_edge || strength.0 == 0 || strength.1 == 0 {
         return None;

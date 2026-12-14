@@ -582,18 +582,19 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             );
         }
         let deblock = match setup.core.deblocking_filter_params {
-            Some(filter) if filter.apply_deblocking_filter == [false; 4] => None,
-            Some(filter) => crate::filters::deblock::FrameDeblock::prepare_owned(
-                setup.detach_deblock_records(),
-                setup.mi_rows,
-                setup.mi_cols,
-                filter,
-                setup.core.tile_info.clone(),
-                setup.disable_loopfilters_across_tiles,
-                deblock_quant_deltas,
-                setup.subsampling,
-            ),
-            None => None,
+            Some(f) if f.apply_deblocking_filter != [false; 4] => {
+                crate::filters::deblock::FrameDeblock::prepare_owned(
+                    setup.detach_deblock_records(),
+                    setup.mi_rows,
+                    setup.mi_cols,
+                    f,
+                    setup.core.tile_info.clone(),
+                    setup.disable_loopfilters_across_tiles,
+                    deblock_quant_deltas,
+                    setup.subsampling,
+                )
+            }
+            _ => None,
         };
         if deblock.is_none() && !rows.publish_final_rows(setup.luma_height) {
             return Err(lr_pipeline_state_error());
@@ -1307,23 +1308,25 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     )?;
                 }
             }
+            let [s0, s1, s2] = [spans[0][slot], spans[1][slot], spans[2][slot]];
             if let Some(lookup) = lookup {
                 let [ry, ru, rv] = &mut scratch.ring;
                 let src = (
                     ring_meta[0].strip::<T>(ry),
-                    (spans[1][slot].rows > 0).then(|| ring_meta[1].strip::<T>(ru)),
-                    (spans[2][slot].rows > 0).then(|| ring_meta[2].strip::<T>(rv)),
+                    (s1.rows > 0).then(|| ring_meta[1].strip::<T>(ru)),
+                    (s2.rows > 0).then(|| ring_meta[2].strip::<T>(rv)),
                 );
                 let [oy, ou, ov] = &mut scratch.overlap;
                 let dst = (
-                    spans[0][slot].strip_mut::<T>(&mut oy[slot]),
-                    spans[1][slot].strip_mut::<T>(&mut ou[slot]),
-                    spans[2][slot].strip_mut::<T>(&mut ov[slot]),
+                    s0.strip_mut::<T>(&mut oy[slot]),
+                    s1.strip_mut::<T>(&mut ou[slot]),
+                    s2.strip_mut::<T>(&mut ov[slot]),
                 );
+                let r_range = band_start / MI_SIZE..band_end.div_ceil(MI_SIZE).min(self.mi_rows);
                 crate::filters::cdef::cdef_filter_range(
                     backend,
                     lookup,
-                    band_start / MI_SIZE..band_end.div_ceil(MI_SIZE).min(self.mi_rows),
+                    r_range,
                     src,
                     dst,
                     &mut scratch.cdef,
@@ -1333,13 +1336,14 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             if let Some((grid, config)) = ccso {
                 let src_y = ring_meta[0].strip::<T>(&mut scratch.ring[0]);
                 let [oy, ou, ov] = &mut scratch.overlap;
+                let dst = [
+                    s0.strip_mut::<T>(&mut oy[slot]),
+                    s1.strip_mut::<T>(&mut ou[slot]),
+                    s2.strip_mut::<T>(&mut ov[slot]),
+                ];
                 crate::filters::ccso::ccso_filter_strip(
                     backend,
-                    [
-                        spans[0][slot].strip_mut::<T>(&mut oy[slot]),
-                        spans[1][slot].strip_mut::<T>(&mut ou[slot]),
-                        spans[2][slot].strip_mut::<T>(&mut ov[slot]),
-                    ],
+                    dst,
                     src_y,
                     grid,
                     config,
@@ -1617,12 +1621,11 @@ fn lossless_grid(
         core::mem::take(cells),
     )
     .map(Some)
-    .map_err(|e| {
-        let p = match e {
-            crate::filters::lossless::LosslessGridError::Allocation(p) => Some(p),
-            crate::filters::lossless::LosslessGridError::Geometry => None,
-        };
-        filter_error(p, "lossless block grid")
+    .map_err(|e| match e {
+        crate::filters::lossless::LosslessGridError::Allocation(p) => {
+            filter_error(Some(p), "lossless block grid")
+        }
+        crate::filters::lossless::LosslessGridError::Geometry => lr_pipeline_state_error(),
     })
 }
 
@@ -1636,21 +1639,21 @@ fn advance_deblock_for_stripe<T: ReconSample>(
     bit_depth: BitDepth,
 ) -> Result<()> {
     let needed = range.1 + (margin << subsampling_y);
-    if let Some(sections) = sections {
-        let reach = crate::filters::deblock::DEBLOCK_PASS_1_REACH << subsampling_y;
-        sections
-            .advance_source(
-                backend,
-                source,
-                needed.saturating_add(reach).div_ceil(MI_SIZE),
-                bit_depth,
-            )
-            .map_err(|_| lr_pipeline_state_error())?;
-        if sections.final_luma_rows(subsampling_y) < needed.min(sections.luma_rows()) {
-            return Err(lr_pipeline_state_error());
-        }
-    }
-    Ok(())
+    let Some(sections) = sections else {
+        return Ok(());
+    };
+    let reach = crate::filters::deblock::DEBLOCK_PASS_1_REACH << subsampling_y;
+    sections
+        .advance_source(
+            backend,
+            source,
+            needed.saturating_add(reach).div_ceil(MI_SIZE),
+            bit_depth,
+        )
+        .map_err(|_| lr_pipeline_state_error())?;
+    (sections.final_luma_rows(subsampling_y) >= needed.min(sections.luma_rows()))
+        .then_some(())
+        .ok_or_else(lr_pipeline_state_error)
 }
 
 pub(crate) fn deblock_prepare_error(

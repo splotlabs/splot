@@ -101,13 +101,12 @@ impl GdfReferenceContext {
         ref_frame_idx: &[u32],
         ref_state: &splot_core::headers::frame::ReferenceHeaderState,
     ) -> Self {
-        let mut ref_order_hints = [None; 2];
-        for (list_ref, &slot) in ref_frame_idx.iter().take(2).enumerate() {
-            ref_order_hints[list_ref] = usize::try_from(slot)
-                .ok()
-                .and_then(|slot| ref_state.slot_facts_or_default(slot))
-                .map(|f| f.order_hint);
-        }
+        let ref_order_hints = core::array::from_fn(|i| {
+            ref_frame_idx
+                .get(i)
+                .and_then(|&slot| ref_state.slot_facts_or_default(usize::try_from(slot).ok()?))
+                .map(|f| f.order_hint)
+        });
         Self {
             current_order_hint,
             ref_order_hints,
@@ -148,13 +147,17 @@ impl GdfBlockGrid {
     }
 
     fn enabled(&self, stripe_row: usize, x: usize) -> Option<bool> {
-        let row = stripe_row.checked_mul(MI_SIZE)? / self.block_size;
-        let col = x / self.block_size;
-        if row >= self.rows || col >= self.cols {
-            return None;
-        }
-        let index = row.checked_mul(self.cols)?.checked_add(col)?;
-        self.values.get(index).map(|&value| value != 0)
+        let (row, col) = (
+            stripe_row.checked_mul(MI_SIZE)? / self.block_size,
+            x / self.block_size,
+        );
+        (row < self.rows && col < self.cols)
+            .then(|| {
+                self.values
+                    .get(row.checked_mul(self.cols)?.checked_add(col)?)
+            })
+            .flatten()
+            .map(|&v| v != 0)
     }
 
     fn enabled_run(
@@ -342,6 +345,12 @@ pub(crate) fn apply_stripe<'a, T: ReconSample>(
             let segment_end = segment_x
                 .checked_add(segment_width)
                 .ok_or_else(gdf_state_error)?;
+            let bounds = source_bounds(
+                core,
+                (segment_x, y, width),
+                frame_height,
+                disable_loopfilters_across_tiles,
+            )?;
             let mut next_x = segment_x;
             while next_x < segment_end {
                 let active = if let Some(modes) = bru_modes {
@@ -382,12 +391,6 @@ pub(crate) fn apply_stripe<'a, T: ReconSample>(
                         pix_scale: config.pix_scale,
                         max_sample: config.max_sample,
                     };
-                    let bounds = source_bounds(
-                        core,
-                        &run_cfg,
-                        frame_height,
-                        disable_loopfilters_across_tiles,
-                    )?;
                     if let Some(grid) = lossless_grid {
                         keep_lossless_spans(grid, &run_cfg, output, &mut scratch.lossless, false)?;
                     }
@@ -552,24 +555,24 @@ fn tile_axis_bounds(
 
 fn source_bounds(
     core: &FrameHeaderCore,
-    block: &GdfRunConfig,
+    (x, y, frame_width): (usize, usize, usize),
     frame_height: usize,
     disable_loopfilters_across_tiles: bool,
 ) -> Result<LoopRestorationPlaneBounds> {
     let err = gdf_state_error;
     let (fex, fey) = (
-        block.frame_width.checked_sub(1).ok_or_else(err)?,
+        frame_width.checked_sub(1).ok_or_else(err)?,
         frame_height.checked_sub(1).ok_or_else(err)?,
     );
     let (tx0, tx1, ty0, ty1) = match core.tile_info.as_ref() {
         Some(t) => {
-            let (sx, ex) = tile_axis_bounds(&t.mi_col_starts, block.x, block.frame_width)?;
-            let (sy, ey) = tile_axis_bounds(&t.mi_row_starts, block.y, frame_height)?;
+            let (sx, ex) = tile_axis_bounds(&t.mi_col_starts, x, frame_width)?;
+            let (sy, ey) = tile_axis_bounds(&t.mi_row_starts, y, frame_height)?;
             (sx, ex, sy, ey)
         }
         None => (0, fex, 0, fey),
     };
-    let base = gdf_stripe_base_for_tile(block.y, ty0).ok_or_else(err)?;
+    let base = gdf_stripe_base_for_tile(y, ty0).ok_or_else(err)?;
     let (ss, se) = (
         base.saturating_sub(GDF_TEST_STRIPE_OFF),
         base.checked_add(GDF_TEST_STRIPE_SIZE - GDF_TEST_STRIPE_OFF - 1)
@@ -612,18 +615,13 @@ fn gdf_qp_idx(
 }
 
 fn gdf_inter_ref_dst_idx(reference: GdfReferenceContext) -> usize {
-    let current = i32::try_from(reference.current_order_hint).unwrap_or(i32::MAX);
+    let cur = i32::try_from(reference.current_order_hint).unwrap_or(i32::MAX);
     let max_dist = reference
         .ref_order_hints
         .into_iter()
         .flatten()
         .filter(|&h| h != RESTRICTED_ORDER_HINT)
-        .map(|h| {
-            usize::try_from(
-                get_relative_dist(current, i32::try_from(h).unwrap_or(i32::MAX)).unsigned_abs(),
-            )
-            .unwrap_or(usize::MAX)
-        })
+        .map(|h| get_relative_dist(cur, i32::try_from(h).unwrap_or(i32::MAX)).unsigned_abs())
         .max()
         .unwrap_or(0);
     match max_dist {

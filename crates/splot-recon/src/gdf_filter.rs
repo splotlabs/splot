@@ -91,6 +91,14 @@ enum GdfRowSource<'a, T> {
     External(&'a [T]),
 }
 
+enum GdfTileRows<'a, T> {
+    Fast {
+        fringes: &'a [GdfRowSource<'a, T>; 2 * TAP_REACH],
+        separate_cdef: Option<(&'a [T], usize)>,
+    },
+    Full(&'a [GdfRowSource<'a, T>]),
+}
+
 /// Filters one contiguous horizontal GDF run over `output` (rows `run.y..run.y + run.height`,
 /// stride `run.base_stride`). When `separate_cdef` is `Some((samples, stride))`, post-CDEF/CCSO
 /// rows inside `run.y..run.y + run.height` are read from it; otherwise they are read directly
@@ -106,134 +114,121 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
     scratch: &mut GdfTileScratch,
     external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>,
 ) -> bool {
-    gdf_filter_run_opt(
-        backend,
-        bounds,
-        run,
-        separate_cdef,
-        output,
-        scratch,
-        external_row,
-    )
-    .is_some()
-}
-
-fn gdf_filter_run_opt<'a, T: ReconSample>(
-    backend: SimdBackend,
-    bounds: &LoopRestorationPlaneBounds,
-    run: &GdfRunConfig,
-    separate_cdef: Option<(&'a [T], usize)>,
-    output: &mut [T],
-    scratch: &mut GdfTileScratch,
-    external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>,
-) -> Option<()> {
-    const SIMD_ALIGN: usize = 32;
-    const ALIGN_PADDING: usize = SIMD_ALIGN / size_of::<u16>() - 1;
-    const INLINE_ROWS: usize = 80;
-    const _: () = assert!((TILE_STRIDE * size_of::<u16>()).is_multiple_of(SIMD_ALIGN));
-    let rows = run.height.checked_add(2 * TAP_REACH)?;
-    let area = rows.checked_mul(TILE_STRIDE)?;
-    let y0_i = isize::try_from(run.y).ok()?;
-    let (left, right) = (
-        bounds.sample(isize::MIN, y0_i).x,
-        bounds.sample(isize::MAX, y0_i).x,
-    );
-    if right >= run.frame_width {
-        return None;
-    }
-    let (origin_y, end_y) = (y0_i - TAP_REACH as isize, run.y + run.height);
-    let mut inline_sources = [const { GdfRowSource::RepeatPrev }; INLINE_ROWS];
-    let mut heap_sources = Vec::new();
-    let row_sources: &mut [GdfRowSource<'a, T>] = if rows <= INLINE_ROWS {
-        &mut inline_sources[..rows]
-    } else {
-        heap_sources.try_reserve_exact(rows).ok()?;
-        heap_sources.resize_with(rows, || GdfRowSource::RepeatPrev);
-        &mut heap_sources
-    };
-    let mut previous = None;
-    for (r, slot) in row_sources.iter_mut().enumerate() {
-        let at = bounds.sample(left as isize, origin_y + r as isize);
-        if r > 0 && previous == Some((at.source, at.y)) {
-            continue;
+    (|| -> Option<()> {
+        const SIMD_ALIGN: usize = 32;
+        const ALIGN_PADDING: usize = SIMD_ALIGN / size_of::<u16>() - 1;
+        const _: () = assert!((TILE_STRIDE * size_of::<u16>()).is_multiple_of(SIMD_ALIGN));
+        let rows = run.height.checked_add(2 * TAP_REACH)?;
+        let area = rows.checked_mul(TILE_STRIDE)?;
+        let y0_i = isize::try_from(run.y).ok()?;
+        let (left, right) = (
+            bounds.sample(isize::MIN, y0_i).x,
+            bounds.sample(isize::MAX, y0_i).x,
+        );
+        if right >= run.frame_width {
+            return None;
         }
-        previous = Some((at.source, at.y));
-        *slot = if at.source == LoopRestorationSource::CdefFrame && (run.y..end_y).contains(&at.y) {
-            match separate_cdef {
-                Some((sep, s)) => {
-                    let off = (at.y - run.y).checked_mul(s)?;
-                    GdfRowSource::External(sep.get(off..off.checked_add(run.frame_width)?)?)
-                }
-                None => GdfRowSource::InRun((at.y - run.y).checked_mul(run.base_stride)?),
+        let (origin_y, end_y) = (y0_i - TAP_REACH as isize, run.y + run.height);
+        let resolve = |y: isize, p: &mut Option<(LoopRestorationSource, usize)>| {
+            let at = bounds.sample(left as isize, y);
+            if *p == Some((at.source, at.y)) {
+                return Some(GdfRowSource::RepeatPrev);
+            }
+            *p = Some((at.source, at.y));
+            if at.source == LoopRestorationSource::CdefFrame && (run.y..end_y).contains(&at.y) {
+                return Some(match separate_cdef {
+                    Some((sep, s)) => {
+                        let off = (at.y - run.y).checked_mul(s)?;
+                        GdfRowSource::External(sep.get(off..off.checked_add(run.frame_width)?)?)
+                    }
+                    None => GdfRowSource::InRun((at.y - run.y).checked_mul(run.base_stride)?),
+                });
+            }
+            Some(GdfRowSource::External(
+                external_row(at.source, at.y).filter(|r| r.len() == run.frame_width)?,
+            ))
+        };
+        let (a, b) = (
+            bounds.sample(left as isize, y0_i),
+            bounds.sample(left as isize, end_y.saturating_sub(1) as isize),
+        );
+        let mut fringes = [const { GdfRowSource::RepeatPrev }; 2 * TAP_REACH];
+        let mut heap_sources = Vec::new();
+        let mut prev = None;
+        let tile_rows = if run.height > 0
+            && (a.source, a.y) == (LoopRestorationSource::CdefFrame, run.y)
+            && (b.source, b.y) == (LoopRestorationSource::CdefFrame, end_y - 1)
+        {
+            for (t, slot) in fringes[..TAP_REACH].iter_mut().enumerate() {
+                *slot = resolve(origin_y + t as isize, &mut prev)?;
+            }
+            prev = Some((LoopRestorationSource::CdefFrame, end_y - 1));
+            for (b, slot) in fringes[TAP_REACH..].iter_mut().enumerate() {
+                *slot = resolve(end_y as isize + b as isize, &mut prev)?;
+            }
+            GdfTileRows::Fast {
+                fringes: &fringes,
+                separate_cdef,
             }
         } else {
-            GdfRowSource::External(
-                external_row(at.source, at.y).filter(|r| r.len() == run.frame_width)?,
-            )
+            heap_sources.try_reserve_exact(rows).ok()?;
+            for r in 0..rows {
+                heap_sources.push(resolve(origin_y + r as isize, &mut prev)?);
+            }
+            GdfTileRows::Full(&heap_sources)
         };
-    }
 
-    let tiles = run.width.div_ceil(TILE_COLS);
-    let ahead = usize::from(separate_cdef.is_none());
-    let buffers = (1 + ahead).min(tiles);
-    let tile_w = TILE_COLS.min(run.width);
-    if !grow_scratch(&mut scratch.source, buffers * area + ALIGN_PADDING)
-        || !grow_scratch(
-            &mut scratch.class_scratch.grads,
-            2 * ((tile_w >> 1).div_ceil(8) + 1),
-        )
-        || !grow_scratch(
-            &mut scratch.class_scratch.errors,
-            2 * tile_w.next_multiple_of(16),
-        )
-    {
-        return None;
-    }
-    let offset = scratch
-        .source
-        .as_ptr()
-        .wrapping_add(TAP_REACH)
-        .align_offset(SIMD_ALIGN);
-    let source = scratch.source.get_mut(offset..)?;
-    let key = (run.ref_dst_idx, run.qp_idx, run.pix_scale, run.bit_depth);
-    let params = match &mut scratch.run_params {
-        Some((k, p)) if *k == key => &**p,
-        slot => &*slot.insert((key, Box::new(RunParams::new(run)))).1,
-    };
-    let class_scratch = &mut scratch.class_scratch;
-    let buffer = |index: usize| index % buffers * area..(index % buffers + 1) * area;
-    for index in 0..tiles {
-        let first = if index == 0 { 0 } else { index + ahead };
-        for staged in first..=(index + ahead).min(tiles - 1) {
-            fill_tile(
-                backend,
-                source.get_mut(buffer(staged))?,
-                staged,
-                (left, right),
-                run,
-                row_sources,
-                output,
-            )?;
+        let tiles = run.width.div_ceil(TILE_COLS);
+        let ahead = usize::from(separate_cdef.is_none());
+        let (buffers, tile_w) = ((1 + ahead).min(tiles), TILE_COLS.min(run.width));
+        let grads = 2 * ((tile_w >> 1).div_ceil(8) + 1);
+        let errs = 2 * tile_w.next_multiple_of(16);
+        if !grow_scratch(&mut scratch.source, buffers * area + ALIGN_PADDING)
+            || !grow_scratch(&mut scratch.class_scratch.grads, grads)
+            || !grow_scratch(&mut scratch.class_scratch.errors, errs)
+        {
+            return None;
         }
-        let tile = GdfRunConfig {
-            x: run.x + index * TILE_COLS,
-            width: TILE_COLS.min(run.width - index * TILE_COLS),
-            ..*run
+        let offset = scratch
+            .source
+            .as_ptr()
+            .wrapping_add(TAP_REACH)
+            .align_offset(SIMD_ALIGN);
+        let source = scratch.source.get_mut(offset..)?;
+        let key = (run.ref_dst_idx, run.qp_idx, run.pix_scale, run.bit_depth);
+        let params = match &mut scratch.run_params {
+            Some((k, p)) if *k == key => &**p,
+            slot => &*slot.insert((key, Box::new(RunParams::new(run)))).1,
         };
-        let samples = source.get(buffer(index))?;
-        if let Some(out) = T::u8_slice_mut(output) {
-            filter_run(backend, samples, (&tile, params), out, class_scratch)?;
-        } else {
-            filter_run(
-                backend,
-                samples,
-                (&tile, params),
-                T::u16_slice_mut(output)?,
-                class_scratch,
-            )?;
+        let cs = &mut scratch.class_scratch;
+        let buffer = |i: usize| i % buffers * area..(i % buffers + 1) * area;
+        for index in 0..tiles {
+            let first = if index == 0 { 0 } else { index + ahead };
+            for staged in first..=(index + ahead).min(tiles - 1) {
+                let buf = source.get_mut(buffer(staged))?;
+                fill_tile(backend, buf, staged, (left, right), run, &tile_rows, output)?;
+            }
+            let tile = GdfRunConfig {
+                x: run.x + index * TILE_COLS,
+                width: TILE_COLS.min(run.width - index * TILE_COLS),
+                ..*run
+            };
+            let samples = source.get(buffer(index))?;
+            if let Some(out) = T::u8_slice_mut(output) {
+                filter_run(backend, samples, (&tile, params), out, cs)?;
+            } else {
+                filter_run(
+                    backend,
+                    samples,
+                    (&tile, params),
+                    T::u16_slice_mut(output)?,
+                    cs,
+                )?;
+            }
         }
-    }
-    Some(())
+        Some(())
+    })()
+    .is_some()
 }
 
 fn grow_scratch<T: Clone + Default>(buffer: &mut Vec<T>, len: usize) -> bool {
@@ -255,12 +250,15 @@ fn fill_tile<S: ReconSample>(
     tile: usize,
     (left, right): (usize, usize),
     block: &GdfRunConfig,
-    row_sources: &[GdfRowSource<'_, S>],
+    tile_rows: &GdfTileRows<'_, S>,
     output: &[S],
 ) -> Option<()> {
     let skipped = tile.checked_mul(TILE_COLS)?;
     let cols = block.width.saturating_sub(skipped).min(TILE_COLS);
-    let (height, width) = (row_sources.len(), cols + 2 * TAP_REACH);
+    let (height, width) = (
+        block.height.checked_add(2 * TAP_REACH)?,
+        cols + 2 * TAP_REACH,
+    );
     let origin_x = isize::try_from(block.x + skipped).ok()? - TAP_REACH as isize;
     let pre = usize::try_from(left as isize - origin_x)
         .unwrap_or(0)
@@ -268,11 +266,12 @@ fn fill_tile<S: ReconSample>(
     let post = usize::try_from(origin_x + width as isize - 1 - right as isize)
         .unwrap_or(0)
         .min(width - pre);
-    let mid = width - pre - post;
-    let mid_start = usize::try_from(origin_x + pre as isize).ok()?;
+    let (mid, mid_start) = (
+        width - pre - post,
+        usize::try_from(origin_x + pre as isize).ok()?,
+    );
     if cols == 0
         || mid == 0
-        || height == 0
         || right >= block.frame_width
         || TILE_STRIDE < width
         || samples.len() < (height - 1) * TILE_STRIDE + width
@@ -281,31 +280,71 @@ fn fill_tile<S: ReconSample>(
     }
     let shift = u32::from(10 - block.bit_depth.bits().min(10));
     splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
-        for (row, src_kind) in row_sources.iter().enumerate() {
-            let start = row * TILE_STRIDE;
-            let row_samples = match *src_kind {
-                GdfRowSource::RepeatPrev => {
-                    samples.copy_within(start - TILE_STRIDE..start - TILE_STRIDE + width, start); // splot-copy-ok: repeat clamped vertical boundary row inside 256-col GDF tile scratch
-                    continue;
-                }
-                GdfRowSource::External(slice) => slice,
-                GdfRowSource::InRun(off) => output.get(off..off.checked_add(block.frame_width)?)?,
-            };
-            let (pads, rest) = samples.get_mut(start..start + width)?.split_at_mut(pre);
-            let (copied, posts) = rest.split_at_mut(mid);
-            let src = row_samples.get(mid_start..mid_start + mid)?;
-            if let Some(bytes) = S::u8_slice(src) {
-                copy_shifted_with(simd, bytes, copied, shift);
-            } else {
-                let words = S::u16_slice(src)?;
-                if shift == 0 {
-                    copied.copy_from_slice(words); // splot-copy-ok: 10/12-bit GDF tile row needs no shift
+        let copy_row = {
+            #[inline(always)]
+            |samples: &mut [u16], row: usize, src: &[S]| -> Option<()> {
+                let start = row * TILE_STRIDE;
+                let (pads, rest) = samples.get_mut(start..start + width)?.split_at_mut(pre);
+                let (copied, posts) = rest.split_at_mut(mid);
+                if let Some(bytes) = S::u8_slice(src) {
+                    copy_shifted_with(simd, bytes, copied, shift);
                 } else {
-                    copy_shifted_with(simd, words, copied, shift);
+                    let words = S::u16_slice(src)?;
+                    if shift == 0 {
+                        copied.copy_from_slice(words); // splot-copy-ok: 10/12-bit GDF tile row needs no shift
+                    } else {
+                        copy_shifted_with(simd, words, copied, shift);
+                    }
+                }
+                if pre > 0 {
+                    pads.fill(copied[0]);
+                }
+                if post > 0 {
+                    posts.fill(copied[mid - 1]);
+                }
+                Some(())
+            }
+        };
+        let copy_src = {
+            #[inline(always)]
+            |samples: &mut [u16], row: usize, kind: &GdfRowSource<'_, S>| -> Option<()> {
+                let start = row * TILE_STRIDE;
+                let row_samples = match *kind {
+                    GdfRowSource::RepeatPrev => {
+                        samples.copy_within(start - TILE_STRIDE..start - TILE_STRIDE + width, start); // splot-copy-ok: repeat clamped vertical boundary row inside 256-col GDF tile scratch
+                        return Some(());
+                    }
+                    GdfRowSource::External(slice) => slice,
+                    GdfRowSource::InRun(off) => {
+                        output.get(off..off.checked_add(block.frame_width)?)?
+                    }
+                };
+                copy_row(samples, row, row_samples.get(mid_start..mid_start + mid)?)
+            }
+        };
+        match *tile_rows {
+            GdfTileRows::Fast {
+                fringes,
+                separate_cdef,
+            } => {
+                for (r, kind) in fringes[..TAP_REACH].iter().enumerate() {
+                    copy_src(samples, r, kind)?;
+                }
+                let (buf, stride) = separate_cdef.unwrap_or((output, block.base_stride));
+                let need = (block.height - 1).checked_mul(stride)?.checked_add(mid_start + mid)?;
+                let win = buf.get(mid_start..need)?;
+                for r in 0..block.height {
+                    copy_row(samples, TAP_REACH + r, &win[r * stride..r * stride + mid])?;
+                }
+                for (b, kind) in fringes[TAP_REACH..].iter().enumerate() {
+                    copy_src(samples, TAP_REACH + block.height + b, kind)?;
                 }
             }
-            pads.fill(copied[0]);
-            posts.fill(copied[mid - 1]);
+            GdfTileRows::Full(row_sources) => {
+                for (row, kind) in row_sources.iter().enumerate() {
+                    copy_src(samples, row, kind)?;
+                }
+            }
         }
         Some(())
     }))

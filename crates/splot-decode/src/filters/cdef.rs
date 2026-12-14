@@ -34,10 +34,7 @@ pub(crate) struct PlaneStrip<'a, T> {
 
 #[inline]
 fn strip_row_range(
-    origin_y: usize,
-    rows: usize,
-    stride: usize,
-    width: usize,
+    (origin_y, rows, stride, width): (usize, usize, usize, usize),
     y: usize,
 ) -> Option<std::ops::Range<usize>> {
     let local = y.checked_sub(origin_y)?;
@@ -54,10 +51,7 @@ impl<'a, T> PlaneStrip<'a, T> {
     #[inline]
     pub(crate) fn row(self, y: usize) -> Option<&'a [T]> {
         self.samples.get(strip_row_range(
-            self.origin_y,
-            self.rows,
-            self.stride,
-            self.width,
+            (self.origin_y, self.rows, self.stride, self.width),
             y,
         )?)
     }
@@ -81,13 +75,8 @@ impl<T> PlaneStripMut<'_, T> {
 
     #[inline]
     pub(crate) fn row_mut(&mut self, y: usize) -> Option<&mut [T]> {
-        self.samples.get_mut(strip_row_range(
-            self.origin_y,
-            self.rows,
-            self.stride,
-            self.width,
-            y,
-        )?)
+        let g = (self.origin_y, self.rows, self.stride, self.width);
+        self.samples.get_mut(strip_row_range(g, y)?)
     }
 
     #[inline]
@@ -564,7 +553,7 @@ pub(crate) fn cdef_filter_range<T: ReconSample>(
     Ok(())
 }
 
-#[inline(never)]
+#[inline]
 fn flat_segment<S: ReconSample>(
     backend: SimdBackend,
     lookup: &CdefLookup<'_>,
@@ -834,10 +823,10 @@ fn compute_cdef_block<S: ReconSample>(
     let luma_pad_ready = luma_interior && planes.luma && (sec_str != 0 || pri_base != 0);
     let mut luma_flat = false;
     if luma_pad_ready {
-        gather_interior_pad(backend, luma_snap, pad, x0, y0, block_w, block_h)?;
+        gather_interior_pad(backend, luma_snap, pad, (x0, y0, block_w, block_h))?;
         luma_flat = S::MAX_VALUE > u16::from(u8::MAX)
             && lookup.coeff_shift > 0
-            && cdef_window_flat_with::<CDEF_PADDED_SIDE, 12, 12, 1, CDEF_PADDED_AREA>(backend, pad);
+            && cdef_window_flat_with::<CDEF_PADDED_SIDE, 12, 12, 1>(backend, pad);
     }
     let (y_dir, var) = if (pri_base == 0 && uv_pri == 0) || luma_flat {
         (0, 0)
@@ -941,7 +930,7 @@ fn compute_chroma_pair<S: ReconSample>(
     }
     if S::MAX_VALUE > u16::from(u8::MAX)
         && filter.coeff_shift > 0
-        && cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2, CDEF_PADDED_AREA>(backend, pad)
+        && cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2>(backend, pad)
     {
         return Ok(true);
     }
@@ -982,7 +971,7 @@ fn filter_plane_block<S: ReconSample>(
         (mi_row_start * MI_SIZE) >> sub_y,
     );
     if block_is_interior((x0, y0), (w, h), (start_x, start_y), (inside_x, inside_y)) {
-        gather_interior_pad(backend, snap, pad, x0, y0, w, h)?;
+        gather_interior_pad(backend, snap, pad, (x0, y0, w, h))?;
         return filter_pad_into(backend, dst, pad, x0, y0, w, h, filter, false);
     }
     pad[..CDEF_PADDED_SIDE * CDEF_PADDED_SIDE].fill(CDEF_UNAVAILABLE);
@@ -1044,10 +1033,7 @@ fn gather_interior_pad<S: ReconSample>(
     backend: SimdBackend,
     snap: PlaneStrip<'_, S>,
     pad: &mut [u16; CDEF_PADDED_AREA],
-    x0: usize,
-    y0: usize,
-    w: usize,
-    h: usize,
+    (x0, y0, w, h): (usize, usize, usize, usize),
 ) -> Result<(), CdefError> {
     if y0 >= snap.origin_y + CDEF_TAP_REACH
         && y0 + h + CDEF_TAP_REACH <= snap.end_y()
@@ -1065,12 +1051,13 @@ fn gather_interior_pad<S: ReconSample>(
     {
         return ok.then_some(()).ok_or(CdefError::Workspace);
     }
+    let reach = CDEF_TAP_REACH;
     copy_pad_rows(
         snap,
         pad,
-        (x0 - CDEF_TAP_REACH, w + 2 * CDEF_TAP_REACH, 0),
-        h + 2 * CDEF_TAP_REACH,
-        (y0 - CDEF_TAP_REACH) as isize,
+        (x0 - reach, w + 2 * reach, 0),
+        h + 2 * reach,
+        (y0 - reach) as isize,
         None,
     )
 }

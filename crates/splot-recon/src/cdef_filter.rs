@@ -1284,19 +1284,23 @@ pub fn cdef_row_holds_value_with<S: ReconSample>(
     }
 }
 
-/// Returns whether each of the `PLANES` interleaved planes in a `ROWS`x`WIDTH` window of `pad`
-/// (stride `STRIDE`) is completely flat.
+/// Returns whether each of the `PLANES` interleaved planes in a `ROWS`x`WIDTH` (`WIDTH <= 16`)
+/// window of padded CDEF scratch `pad` (stride `STRIDE`) is completely flat.
 #[inline]
 pub fn cdef_window_flat_with<
     const STRIDE: usize,
     const ROWS: usize,
     const WIDTH: usize,
     const PLANES: usize,
-    const AREA: usize,
 >(
     backend: SimdBackend,
-    pad: &[u16; AREA],
+    pad: &[u16; CDEF_PADDED_AREA],
 ) -> bool {
+    const {
+        let end = (ROWS - 1) * STRIDE + 16;
+        assert!(ROWS > 0 && PLANES > 0 && WIDTH >= PLANES && WIDTH <= 16 && WIDTH <= STRIDE);
+        assert!(end <= CDEF_PADDED_AREA);
+    }
     let last = (ROWS - 1) * STRIDE;
     if pad[last + WIDTH - PLANES..last + WIDTH] != pad[..PLANES]
         || pad[last..last + PLANES] != pad[WIDTH - PLANES..WIDTH]
@@ -1305,7 +1309,7 @@ pub fn cdef_window_flat_with<
     }
     let lanes: [u16; 16] = core::array::from_fn(|lane| pad[lane % PLANES]);
     let width: [u16; 16] = core::array::from_fn(|lane| if lane < WIDTH { u16::MAX } else { 0 });
-    splot_core::with_simd!(backend, simd => {
+    splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
         let lanes = u16x16::from_slice(simd, &lanes);
         let diff = (0..ROWS).fold(u16x16::splat(simd, 0), |diff, row| {
             diff | (u16x16::from_slice(simd, &pad[row * STRIDE..row * STRIDE + 16]) ^ lanes)
@@ -1313,7 +1317,7 @@ pub fn cdef_window_flat_with<
         (diff & u16x16::from_slice(simd, &width))
             .simd_eq(u16x16::splat(simd, 0))
             .all_true()
-    })
+    }))
 }
 
 /// Interleaves an interior 4x4 chroma pair (8x8 tap window) from `u_samples` and `v_samples`
@@ -1328,7 +1332,7 @@ pub fn cdef_gather_chroma_pair_with<T: ReconSample>(
     pad: &mut [u16; CDEF_PADDED_AREA],
 ) -> bool {
     const CHROMA_PAIR_SPAN: usize = 8;
-    splot_core::with_simd!(backend, simd => {
+    splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
         for row in 0..CHROMA_PAIR_SPAN {
             let (Some(u_row), Some(v_row), Some(lanes)) = (
                 u_samples.get(base..).and_then(<[T]>::first_chunk::<CHROMA_PAIR_SPAN>),
@@ -1356,7 +1360,7 @@ pub fn cdef_gather_chroma_pair_with<T: ReconSample>(
             base += stride;
         }
         true
-    })
+    }))
 }
 
 /// Widens an interior `(w + 4) x (h + 4)` CDEF tap window from `samples` into `pad`.
@@ -1966,6 +1970,25 @@ mod tests {
                 }
             }
         }
+        let backend = crate::test_backend();
+        let mut luma_pad = [333u16; CDEF_PADDED_AREA];
+        luma_pad[12 * CDEF_PADDED_SIDE] = 999; // trailing padding past row 11 must be ignored
+        assert!(cdef_window_flat_with::<CDEF_PADDED_SIDE, 12, 12, 1>(
+            backend, &luma_pad
+        ));
+        luma_pad[5 * CDEF_PADDED_SIDE + 11] = 334;
+        assert!(!cdef_window_flat_with::<CDEF_PADDED_SIDE, 12, 12, 1>(
+            backend, &luma_pad
+        ));
+        let mut pair_pad: [u16; CDEF_PADDED_AREA] =
+            core::array::from_fn(|i| if i % 2 == 0 { 120 } else { 880 });
+        assert!(cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2>(
+            backend, &pair_pad
+        ));
+        pair_pad[3 * CDEF_PAIR_STRIDE + 15] = 881;
+        assert!(!cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2>(
+            backend, &pair_pad
+        ));
         Ok(())
     }
 }

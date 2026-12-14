@@ -293,31 +293,24 @@ impl<T: ReconSample> StripeFringes<T> {
     }
 
     #[inline]
+    fn slice_rows(&self, plane: PlaneId, base: usize, count: usize) -> Option<&[T]> {
+        let s = self.meta[plane.index()]?.stride;
+        self.planes[plane.index()]
+            .get(base.checked_mul(s)?..base.checked_add(count)?.checked_mul(s)?)
+    }
+
+    #[inline]
     pub(super) fn top_rows(&self, plane: PlaneId, y0: usize, y1: usize) -> Option<&[T]> {
-        let meta = self.meta[plane.index()]?;
-        if y0 < meta.win_start || y1 > meta.p_start || y0 > y1 {
-            return None;
-        }
-        let start = (y0 - meta.win_start).checked_mul(meta.stride)?;
-        let end = (y1 - meta.win_start).checked_mul(meta.stride)?;
-        self.planes[plane.index()].get(start..end)
+        let m = self.meta[plane.index()]?;
+        (y0 >= m.win_start && y1 <= m.p_start && y0 <= y1)
+            .then(|| self.slice_rows(plane, y0 - m.win_start, y1 - y0))?
     }
 
     #[inline]
     pub(super) fn bottom_rows(&self, plane: PlaneId, y0: usize, y1: usize) -> Option<&[T]> {
-        let meta = self.meta[plane.index()]?;
-        if y0 < meta.p_end || y1 > meta.win_end || y0 > y1 {
-            return None;
-        }
-        let start = meta
-            .top_rows
-            .checked_add(y0 - meta.p_end)?
-            .checked_mul(meta.stride)?;
-        let end = meta
-            .top_rows
-            .checked_add(y1 - meta.p_end)?
-            .checked_mul(meta.stride)?;
-        self.planes[plane.index()].get(start..end)
+        let m = self.meta[plane.index()]?;
+        (y0 >= m.p_end && y1 <= m.win_end && y0 <= y1)
+            .then(|| self.slice_rows(plane, m.top_rows.checked_add(y0 - m.p_end)?, y1 - y0))?
     }
 
     #[inline]
@@ -496,21 +489,21 @@ pub(super) fn target_strip<T: ReconSample>(target: &DirectPlaneTarget<T>) -> Pla
 
 #[inline]
 pub(super) fn target_strip_mut<T: ReconSample>(
-    target: &mut DirectPlaneTarget<T>,
+    t: &mut DirectPlaneTarget<T>,
 ) -> PlaneStripMut<'_, T> {
-    let (width, stride, frame_height, origin_y, end_y) = (
-        target.width(),
-        target.stride(),
-        target.frame_height(),
-        target.origin_y(),
-        target.end_y(),
+    let (width, stride, frame_height, origin_y, rows) = (
+        t.width(),
+        t.stride(),
+        t.frame_height(),
+        t.origin_y(),
+        t.end_y() - t.origin_y(),
     );
     PlaneStripMut {
-        samples: target.samples_mut(),
+        samples: t.samples_mut(),
         width,
         stride,
         frame_height,
         origin_y,
-        rows: end_y - origin_y,
+        rows,
     }
 }

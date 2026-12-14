@@ -280,14 +280,9 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
 
     let plane_id = [PlaneId::Y, PlaneId::U, PlaneId::V][plane.min(2)];
     let sub_x = config.row.sub_x;
-    let step_h = bru_modes.map_or(config.blk_h, |modes| {
-        config
-            .blk_h
-            .min((modes.sb_samples() >> config.sub_y).max(1))
-    });
-    let step_w = bru_modes.map_or(config.blk_w, |modes| {
-        config.blk_w.min((modes.sb_samples() >> sub_x).max(1))
-    });
+    let step =
+        |blk: usize, sub: usize| bru_modes.map_or(blk, |m| blk.min((m.sb_samples() >> sub).max(1)));
+    let (step_h, step_w) = (step(config.blk_h, config.sub_y), step(config.blk_w, sub_x));
     let first_unit_y = destination.origin_y / step_h * step_h;
     let frame_max_luma_x = curr_luma.width - 1;
     let frame_max_luma_y = curr_luma.frame_height.saturating_sub(1);
@@ -317,42 +312,52 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
             while next < width && unit(next) == (true, clamp) {
                 next = next.saturating_add(step_w);
             }
-            let (y_span, x_span) = (
-                (
-                    destination.origin_y.max(y),
-                    destination_end_y.min(y.saturating_add(step_h)),
-                ),
-                (x, width.min(next)),
+            let y_span = (
+                destination.origin_y.max(y),
+                destination_end_y.min(y.saturating_add(step_h)),
             );
-            let mut lossless = |restore, dst: &mut PlaneStripMut<'_, D>| {
-                if let Some(g) = lossless_grid {
-                    keep_unit_lossless(
-                        g,
-                        plane_id,
-                        (sub_x, config.sub_y),
-                        y_span,
-                        x_span,
-                        dst,
-                        lossless_saved,
-                        restore,
-                    )?;
-                }
-                Ok(())
-            };
+            let x_span = (x, width.min(next));
+            let mut lossless =
+                |restore: bool, dst: &mut PlaneStripMut<'_, D>| -> Result<(), CcsoError> {
+                    let Some(g) = lossless_grid else {
+                        return Ok(());
+                    };
+                    if !restore {
+                        lossless_saved.clear();
+                    }
+                    let mut at = 0;
+                    for y3 in y_span.0..y_span.1 {
+                        let row = dst.row_mut(y3).ok_or(CcsoError::Workspace)?;
+                        copy_lossless_runs(
+                            g,
+                            plane_id,
+                            (sub_x, config.sub_y),
+                            y3,
+                            x_span,
+                            row,
+                            lossless_saved,
+                            &mut at,
+                            restore,
+                        )
+                        .ok_or(CcsoError::Workspace)?;
+                    }
+                    Ok(())
+                };
             lossless(false, destination)?;
+            let mut planes = CcsoUnitPlanes {
+                dst: destination.samples,
+                dst_geom: (width, destination.stride, destination.origin_y),
+                luma: curr_luma.samples,
+                luma_geom: (
+                    curr_luma.width,
+                    curr_luma.stride,
+                    curr_luma.origin_y,
+                    curr_luma.rows,
+                ),
+            };
             if !ccso_filter_unit_with(
                 backend,
-                &mut CcsoUnitPlanes {
-                    dst: destination.samples,
-                    dst_geom: (width, destination.stride, destination.origin_y),
-                    luma: curr_luma.samples,
-                    luma_geom: (
-                        curr_luma.width,
-                        curr_luma.stride,
-                        curr_luma.origin_y,
-                        curr_luma.rows,
-                    ),
-                },
+                &mut planes,
                 y_span,
                 x_span,
                 y_clamp,
@@ -365,32 +370,6 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
             }
             lossless(true, destination)?;
         }
-    }
-    Ok(())
-}
-
-#[cold]
-#[expect(clippy::too_many_arguments)]
-fn keep_unit_lossless<D: ReconSample>(
-    grid: &crate::filters::lossless::LosslessBlockGrid,
-    plane_id: PlaneId,
-    sub: (usize, usize),
-    (y_start, y_end): (usize, usize),
-    x_span: (usize, usize),
-    destination: &mut PlaneStripMut<'_, D>,
-    saved: &mut Vec<D>,
-    restore: bool,
-) -> Result<(), CcsoError> {
-    if !restore {
-        saved.clear();
-    }
-    let mut at = 0;
-    for y3 in y_start..y_end {
-        let row = destination.row_mut(y3).ok_or(CcsoError::Workspace)?;
-        copy_lossless_runs(
-            grid, plane_id, sub, y3, x_span, row, saved, &mut at, restore,
-        )
-        .ok_or(CcsoError::Workspace)?;
     }
     Ok(())
 }

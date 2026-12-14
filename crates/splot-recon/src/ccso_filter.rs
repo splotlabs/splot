@@ -96,6 +96,9 @@ pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
     if y_range.0 == y_range.1 || x_range.0 == x_range.1 {
         return true;
     }
+    if tile_clamp.1 >= luma_w {
+        return false;
+    }
     let bounds = (y_range, x_range, luma_y_clamp, tile_clamp, sub_y, bo_only);
     splot_core::with_simd!(backend, simd => match config.sub_x {
         0 => ccso_unit_lanes::<_, D, L, 0, 32>(simd, planes, bounds, config),
@@ -554,22 +557,24 @@ mod tests {
                                         "u16 bits={bits} sub_x={sub_x} w={width} span={span:?}"
                                     );
                                     if width == 1 && bo_only && pat == 0 {
-                                        assert!(!ccso_filter_unit_with(
-                                            crate::test_backend(),
-                                            &mut CcsoUnitPlanes {
-                                                dst: &mut got16,
-                                                dst_geom: (width, width, 1),
-                                                luma: &luma_plane,
-                                                luma_geom: (luma_w, luma_w, 0, luma_rows),
-                                            },
-                                            (1, 1 + rows),
-                                            span,
-                                            y_clamp,
-                                            (1, 0),
-                                            0,
-                                            true,
-                                            &cfg,
-                                        ));
+                                        for bad_clamp in [(1, 0), (0, luma_w)] {
+                                            assert!(!ccso_filter_unit_with(
+                                                crate::test_backend(),
+                                                &mut CcsoUnitPlanes {
+                                                    dst: &mut got16,
+                                                    dst_geom: (width, width, 1),
+                                                    luma: &luma_plane,
+                                                    luma_geom: (luma_w, luma_w, 0, luma_rows),
+                                                },
+                                                (1, 1 + rows),
+                                                span,
+                                                y_clamp,
+                                                bad_clamp,
+                                                0,
+                                                true,
+                                                &cfg,
+                                            ));
+                                        }
                                     }
                                     if bits == 8 {
                                         let l8: Vec<u8> =
