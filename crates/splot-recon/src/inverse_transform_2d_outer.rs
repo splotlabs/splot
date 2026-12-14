@@ -59,6 +59,19 @@ pub struct InverseTransform2dOuter {
 }
 
 impl InverseTransform2dOuter {
+    pub(super) const fn inner(self) -> InverseTransform2d {
+        InverseTransform2d {
+            log2_width: self.log2_width,
+            log2_height: self.log2_height,
+            lossless: self.lossless,
+            row_type: self.row_type,
+            col_type: self.col_type,
+            row_shift: self.row_shift,
+            col_shift: self.col_shift,
+            bit_depth: self.bit_depth,
+        }
+    }
+
     /// Resolves the AV2 § 7.15.4 outer parameters from a single transform-block fact set, so the per-pass transform selections, the per-pass shifts, the `PlaneTxType == IDTX` flag, and the stored log2 dimensions are mutually consistent by construction (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-15-4`).
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn resolve(
@@ -256,7 +269,6 @@ fn inverse_transform_2d_outer_adjusted_inner(
     adj_w: usize,
     adj_h: usize,
 ) -> Result<()> {
-    let (log2_w, log2_h) = (params.log2_width, params.log2_height);
     let adj_pels = adj_w * adj_h;
 
     if params.lossless && params.plane_tx_type_is_idtx {
@@ -268,19 +280,9 @@ fn inverse_transform_2d_outer_adjusted_inner(
         return Ok(());
     }
 
-    let inner = InverseTransform2d {
-        log2_width: log2_w,
-        log2_height: log2_h,
-        lossless: params.lossless,
-        row_type: params.row_type,
-        col_type: params.col_type,
-        row_shift: params.row_shift,
-        col_shift: params.col_shift,
-        bit_depth: params.bit_depth,
-    };
     inverse_transform_2d_with_scratch_and_backend(
         backend,
-        &inner,
+        &params.inner(),
         dequant,
         residual,
         transform_scratch,
