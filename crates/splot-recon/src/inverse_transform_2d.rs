@@ -6,7 +6,7 @@
 use fearless_simd::{Bytes as _, Simd, SimdBase as _, i32x4, i64x2};
 use splot_core::simd::SimdBackend;
 
-use crate::inverse_transform::InverseTransform1dType;
+use crate::inverse_transform::{InverseTransform1dType, Kernel1d, select_kernel};
 use crate::inverse_transform_2d_8bit::{Transform8, inverse_transform_2d_8bit_with};
 use crate::{BitDepth, ReconError, Result};
 
@@ -123,6 +123,87 @@ fn prepare_inverse_transform_2d(
     Ok((expected, stage))
 }
 
+/// Matrix columns used to compute one output of the two § 7.15.4.1 DCT passes.
+#[derive(Debug, Eq, PartialEq)]
+pub struct DctWeights {
+    /// Horizontal weights in coefficient order. Only the first width entries apply.
+    pub horizontal: [i32; MAX_DIM],
+    /// Vertical weights in row order. Only the first height entries apply.
+    pub vertical: [i32; MAX_DIM],
+    /// Whether the row pass first applies `Round2(2896 * Dequant, 12)`.
+    pub rescale: bool,
+}
+
+fn dct_weights(len: usize, output: usize) -> Option<[i32; MAX_DIM]> {
+    fn column<const N: usize>(kernel: &[[i32; N]; N], output: usize) -> [i32; MAX_DIM] {
+        let mut weights = [0; MAX_DIM];
+        for (weight, row) in weights.iter_mut().zip(kernel) {
+            *weight = row[output];
+        }
+        weights
+    }
+
+    if output >= len {
+        return None;
+    }
+    match select_kernel(len, InverseTransform1dType::Dct)? {
+        Kernel1d::N4(k) => Some(column(k, output)),
+        Kernel1d::N8(k, false) => Some(column(k, output)),
+        Kernel1d::N16(k, false) => Some(column(k, output)),
+        Kernel1d::N32(k) => Some(column(k, output)),
+        _ => None,
+    }
+}
+
+impl crate::InverseTransform2dOuter {
+    /// Computes a lossy DCT residual from a full raster grid. Uses both SIMD
+    /// passes even for DC-only blocks. Writes the signed,
+    /// rounded and clipped first pass to `rows` in raster order and returns the
+    /// weights for one local output. Returns `None` for invalid coordinates,
+    /// incomplete grids, other transforms or dimensions above 32.
+    pub fn inverse_dct_with_rows(
+        &self,
+        backend: SimdBackend,
+        dequant: &[i32],
+        residual: &mut [i32],
+        rows: &mut [i32; MAX_DIM * MAX_DIM],
+        x: usize,
+        y: usize,
+    ) -> Option<DctWeights> {
+        let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
+        if self.log2_width > 5
+            || self.log2_height > 5
+            || self.row_type != dct
+            || self.col_type != dct
+            || self.dpcm.is_some()
+            || self.plane_tx_type_is_idtx
+            || crate::transform_params::transform_shift(self.log2_width, self.log2_height).ok()?
+                != (self.row_shift, self.col_shift)
+            || dequant.len() != residual.len()
+        {
+            return None;
+        }
+        let (_, Transform2dStage::Matrix(t)) =
+            prepare_inverse_transform_2d(&self.inner(), dequant.len(), residual.len()).ok()?
+        else {
+            return None;
+        };
+        let weights = DctWeights {
+            horizontal: dct_weights(t.w, x)?,
+            vertical: dct_weights(t.h, y)?,
+            rescale: t.rescale,
+        };
+        crate::inverse_transform_2d_8bit::run::<true>(
+            backend,
+            t,
+            (dequant, t.w, false),
+            residual,
+            rows,
+        )
+        .then_some(weights)
+    }
+}
+
 #[inline]
 pub(super) fn inverse_transform_2d_with_scratch_and_backend(
     backend: SimdBackend,
@@ -225,6 +306,76 @@ mod tests {
             row_shift,
             col_shift,
             bit_depth,
+        }
+    }
+
+    #[test]
+    fn observed_dct_rows_feed_the_reference_residual() {
+        let backend = crate::test_backend();
+        let mut rows = [i32::MIN; MAX_DIM * MAX_DIM];
+        for (lw, lh) in (2..=5).flat_map(|w| (2..=5).map(move |h| (w, h))) {
+            let (w, h) = (1usize << lw, 1usize << lh);
+            for depth in [BitDepth::Eight, BitDepth::Ten] {
+                let p =
+                    crate::InverseTransform2dOuter::resolve(0, lw, lh, false, false, depth, None)
+                        .unwrap();
+                let bound = 1 << (depth.bits() + 7);
+                let mut input = vec![0; w * h];
+                input[0] = -517;
+                let mut output = vec![0; w * h];
+                let mut expected = vec![0; w * h];
+                for dense in [false, true] {
+                    if dense {
+                        for (i, v) in input.iter_mut().enumerate() {
+                            *v = [-bound, bound - 1, 0, 3, -224][i % 5];
+                        }
+                    }
+                    let weights = p
+                        .inverse_dct_with_rows(
+                            backend,
+                            &input,
+                            &mut output,
+                            &mut rows,
+                            w - 1,
+                            h - 2,
+                        )
+                        .unwrap();
+                    reference_transform_2d(&p.inner(), &input, &mut expected);
+                    assert_eq!(output, expected);
+                    let dot = |values: &[i32], kernel: &[i32], shift: u8| {
+                        let sum: i64 = values
+                            .iter()
+                            .zip(kernel)
+                            .map(|(&v, &k)| i64::from(v) * i64::from(k))
+                            .sum();
+                        ((sum + (1 << (shift - 1))) >> shift) as i32
+                    };
+                    let mut column = Vec::new();
+                    for (row, scratch) in input.chunks_exact(w).zip(rows.chunks_exact(w)) {
+                        let scaled: Vec<_> = row
+                            .iter()
+                            .map(|&v| if weights.rescale { round2_2896(v) } else { v })
+                            .collect();
+                        let value =
+                            dot(&scaled, &weights.horizontal, p.row_shift).clamp(-bound, bound - 1);
+                        assert_eq!(scratch[w - 1], value);
+                        column.push(value);
+                    }
+                    let limit = 1 << depth.bits();
+                    assert_eq!(
+                        output[(h - 2) * w + w - 1],
+                        dot(&column, &weights.vertical, p.col_shift).clamp(-limit, limit - 1)
+                    );
+                }
+                assert!(
+                    p.inverse_dct_with_rows(backend, &input, &mut output, &mut rows, w, 0)
+                        .is_none()
+                );
+                assert!(
+                    p.inverse_dct_with_rows(backend, &input[..w], &mut output, &mut rows, 0, 0)
+                        .is_none()
+                );
+            }
         }
     }
 

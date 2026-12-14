@@ -9,7 +9,75 @@ use splot_recon::{
     BitDepth, CurrentFrameSurface, IntraRectBlockSize, PlaneId, PlaneRect, ReconSample,
 };
 
-use super::{BlockEvidenceState, BlockEvidenceStatus, intersection};
+use super::{
+    BlockEvidenceKind, BlockEvidenceRequest, BlockEvidenceState, BlockEvidenceStatus,
+    StageSelection, intersection,
+};
+
+impl BlockEvidenceRequest {
+    /// Captures sample stages for one plane. The region uses native plane coordinates. The decoder intersects the region with the visible plane. The byte budget counts allocated sample storage. The event budget applies to structural records. The selected frame uses ordered reconstruction before its filter stages.
+    #[must_use]
+    pub fn with_stage_samples(self, plane: PlaneId, region: PlaneRect) -> Self {
+        self.stages(StageSelection {
+            plane,
+            region,
+            operation: None,
+        })
+    }
+
+    fn stages(self, selection: StageSelection) -> Self {
+        let mut request = self.with_kind(BlockEvidenceKind::Stages);
+        request.stage_samples = Some(selection);
+        request
+    }
+
+    /// Captures the stages and the prediction operands for one native plane sample.
+    /// The operands cost one event and their allocated bytes. A missing hook or
+    /// incomplete prediction yields `Unavailable` and no operands.
+    ///
+    /// # Errors
+    ///
+    /// Returns a geometry error if the sample rectangle cannot be represented.
+    pub fn with_prediction_sample(
+        self,
+        plane: PlaneId,
+        x: usize,
+        y: usize,
+    ) -> Result<Self, splot_recon::ReconError> {
+        self.sample(plane, x, y, DecodeStage::Prediction)
+    }
+
+    /// Captures the stages and the inverse-transform operands of one luma sample.
+    /// Supports skipped residuals and primary lossy DCTs up to 32 by 32 without
+    /// matrix weighting, DPCM or secondary transforms. Other cases return
+    /// `Unavailable`. Each observation costs one event plus its allocated bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a geometry error if the sample rectangle cannot be represented.
+    pub fn with_residual_sample(
+        self,
+        plane: PlaneId,
+        x: usize,
+        y: usize,
+    ) -> Result<Self, splot_recon::ReconError> {
+        self.sample(plane, x, y, DecodeStage::Residual)
+    }
+
+    fn sample(
+        self,
+        plane: PlaneId,
+        x: usize,
+        y: usize,
+        operation: DecodeStage,
+    ) -> Result<Self, splot_recon::ReconError> {
+        Ok(self.stages(StageSelection {
+            plane,
+            region: PlaneRect::new(x, y, 1, 1)?,
+            operation: Some(operation),
+        }))
+    }
+}
 
 /// Sample boundaries in the AV2 decoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -249,10 +317,17 @@ pub(crate) fn selected_plane() -> Option<PlaneId> {
 
 #[inline]
 pub(crate) fn prediction(observe: impl FnOnce(super::operands::Selection<'_>)) {
+    selection(DecodeStage::Prediction, observe);
+}
+
+pub(crate) fn selection(stage: DecodeStage, observe: impl FnOnce(super::operands::Selection<'_>)) {
     if ACTIVE_STAGE_CAPTURES.load(Ordering::Relaxed) != 0 {
         RECON_CAPTURE.with_borrow(|state| {
             if let Some(state) = state.as_ref()
-                && state.request.stage_samples.is_some_and(|s| s.prediction)
+                && state
+                    .request
+                    .stage_samples
+                    .is_some_and(|s| s.operation == Some(stage))
                 && let Some((plane, point)) = state.stage_region()
             {
                 observe(super::operands::Selection {
@@ -319,6 +394,15 @@ pub(crate) fn skip_inter_residual(
 
 pub(crate) fn skip_residual(plane: PlaneId, rect: Option<PlaneRect>) {
     transform_samples(DecodeStage::Residual, plane, rect, false, |_, _| Some(0));
+    if plane == PlaneId::Y
+        && let Some(rect) = rect
+    {
+        selection(DecodeStage::Residual, |s| {
+            if s.plane == plane && s.inside(rect) {
+                s.skip_residual(rect);
+            }
+        });
+    }
 }
 
 pub(crate) fn surface_prediction<T: ReconSample>(

@@ -5,7 +5,10 @@ use std::sync::atomic::Ordering;
 
 use splot_recon::{HorizontalFilter, InterpolationFilter, PlaneId, PlaneRect};
 
-use super::{BlockEvidenceState, BlockEvidenceStatus, BlockReference, MotionVector, intersection};
+use super::{
+    BlockEvidenceState, BlockEvidenceStatus, BlockReference, CaptureState, MotionVector,
+    intersection,
+};
 
 /// One reference read in the selected native plane. Border extension can repeat a coordinate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,6 +79,26 @@ impl Selection<'_> {
         operation: PredictionOperation,
         inputs: impl ExactSizeIterator<Item = PredictionOperand>,
     ) {
+        self.store(
+            |state| &mut state.prediction,
+            |budget| {
+                if inputs.len() == 0 {
+                    return Err(BlockEvidenceStatus::Unavailable);
+                }
+                Ok(PredictionEvidence {
+                    block,
+                    operation,
+                    operands: budget.collect(inputs)?,
+                })
+            },
+        );
+    }
+
+    pub(super) fn store<T>(
+        self,
+        slot: fn(&mut CaptureState) -> &mut Option<T>,
+        build: impl FnOnce(&mut OperandBudget) -> Result<T, BlockEvidenceStatus>,
+    ) {
         let state = &mut *self.state.state.lock();
         if state.finished || state.stopped.is_some() {
             return;
@@ -84,27 +107,46 @@ impl Selection<'_> {
             return;
         };
         let available = state.remaining_bytes.saturating_sub(stages.bytes());
-        let mut operands = Vec::new();
-        let stop = if state.prediction.is_some() || inputs.len() == 0 {
+        let mut budget = OperandBudget(available);
+        let stop = if slot(state).is_some() {
             BlockEvidenceStatus::Unavailable
-        } else if state.remaining_events == 0
-            || inputs.len() > available / size_of::<PredictionOperand>()
-        {
+        } else if state.remaining_events == 0 {
             BlockEvidenceStatus::Truncated
-        } else if operands.try_reserve_exact(inputs.len()).is_err() {
-            BlockEvidenceStatus::AllocationFailed
         } else {
-            operands.extend(inputs);
-            state.remaining_events -= 1;
-            state.remaining_bytes -= operands.capacity() * size_of::<PredictionOperand>();
-            state.prediction = Some(PredictionEvidence {
-                block,
-                operation,
-                operands,
-            });
-            return;
+            match build(&mut budget) {
+                Ok(evidence) => {
+                    state.remaining_bytes -= available - budget.0;
+                    state.remaining_events -= 1;
+                    *slot(state) = Some(evidence);
+                    return;
+                }
+                Err(stop) => stop,
+            }
         };
         state.stopped = Some(stop);
         self.state.stopped.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct OperandBudget(usize);
+
+impl OperandBudget {
+    pub(super) fn collect<T>(
+        &mut self,
+        input: impl ExactSizeIterator<Item = T>,
+    ) -> Result<Vec<T>, BlockEvidenceStatus> {
+        if input.len() > self.0 / size_of::<T>() {
+            return Err(BlockEvidenceStatus::Truncated);
+        }
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(input.len())
+            .map_err(|_| BlockEvidenceStatus::AllocationFailed)?;
+        self.0 = self
+            .0
+            .checked_sub(values.capacity() * size_of::<T>())
+            .ok_or(BlockEvidenceStatus::Truncated)?;
+        values.extend(input);
+        Ok(values)
     }
 }

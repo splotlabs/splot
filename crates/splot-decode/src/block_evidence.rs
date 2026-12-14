@@ -8,11 +8,13 @@
 mod entropy;
 mod operands;
 mod prediction;
+mod residual;
 pub(crate) mod stages;
 mod transform;
 pub use entropy::*;
 pub use operands::*;
 pub use prediction::*;
+pub use residual::*;
 pub use stages::{DecodeStage, StageEvidence, StageEvidenceStatus};
 pub use transform::{
     BlockCoefficientDomain, BlockCoefficientMatrix, BlockCoefficientQuantization,
@@ -75,7 +77,7 @@ impl BlockEvidenceKind {
 struct StageSelection {
     plane: PlaneId,
     region: PlaneRect,
-    prediction: bool,
+    operation: Option<DecodeStage>,
 }
 
 /// Selects coded frames for one decode session.
@@ -148,42 +150,6 @@ impl BlockEvidenceRequest {
         self.entropy = None;
         self.kind = BlockEvidenceKind::Transforms;
         self
-    }
-
-    /// Captures sample stages for one plane. The region uses native plane coordinates. The decoder intersects the region with the visible plane. The byte budget counts allocated sample storage. The event budget applies to structural records. The selected frame uses ordered reconstruction before its filter stages.
-    #[must_use]
-    pub fn with_stage_samples(self, plane: PlaneId, region: PlaneRect) -> Self {
-        self.stages(StageSelection {
-            plane,
-            region,
-            prediction: false,
-        })
-    }
-
-    fn stages(self, selection: StageSelection) -> Self {
-        let mut request = self.with_kind(BlockEvidenceKind::Stages);
-        request.stage_samples = Some(selection);
-        request
-    }
-
-    /// Captures the stages and the prediction operands for one native plane sample.
-    /// The operands cost one event and their allocated bytes. A missing hook or
-    /// incomplete prediction yields `Unavailable` and no operands.
-    ///
-    /// # Errors
-    ///
-    /// Returns a geometry error if the sample rectangle cannot be represented.
-    pub fn with_prediction_sample(
-        self,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-    ) -> Result<Self, splot_recon::ReconError> {
-        Ok(self.stages(StageSelection {
-            plane,
-            region: PlaneRect::new(x, y, 1, 1)?,
-            prediction: true,
-        }))
     }
 
     /// Selects one transform and includes its exact coefficient grids.
@@ -317,6 +283,8 @@ pub struct BlockEvidenceReport {
     pub stages: Vec<StageEvidence>,
     /// Actual operands for the single sample in the prediction stage on a complete request.
     pub prediction: Option<PredictionEvidence>,
+    /// Signed residual arithmetic on a complete single-sample request.
+    pub residual: Option<ResidualEvidence>,
     /// Symbol observations when the decoder found the requested scope.
     pub entropy: Option<BlockEntropyEvidence>,
 }
@@ -356,6 +324,7 @@ struct CaptureState {
     coefficients: Option<BlockTransformCoefficients>,
     stages: Option<stages::StageSamples>,
     prediction: Option<PredictionEvidence>,
+    residual: Option<ResidualEvidence>,
     stage_depth: Option<BitDepth>,
     reports: VecDeque<BlockEvidenceReport>,
     last_report: Option<BlockEvidenceReport>,
@@ -522,9 +491,16 @@ impl BlockEvidenceState {
                         && stage.samples.len() == 1
                 })
         });
-        if self.request.stage_samples.is_some_and(|s| s.prediction)
-            && prediction.is_none()
-            && status == BlockEvidenceStatus::Complete
+        let residual = state.residual.take().filter(|evidence| {
+            status == BlockEvidenceStatus::Complete
+                && stages.iter().any(|stage| evidence.matches(stage))
+        });
+        if status == BlockEvidenceStatus::Complete
+            && match self.request.stage_samples.and_then(|s| s.operation) {
+                Some(DecodeStage::Prediction) => prediction.is_none(),
+                Some(DecodeStage::Residual) => residual.is_none(),
+                _ => false,
+            }
         {
             status = BlockEvidenceStatus::Unavailable;
         }
@@ -535,6 +511,7 @@ impl BlockEvidenceState {
             coefficients,
             stages,
             prediction,
+            residual,
             entropy,
         };
         state.finished = session_ended
@@ -551,6 +528,7 @@ impl BlockEvidenceState {
             state.finished = true;
             report.status = BlockEvidenceStatus::AllocationFailed;
             report.prediction = None;
+            report.residual = None;
         }
         state.last_report = Some(report);
     }
