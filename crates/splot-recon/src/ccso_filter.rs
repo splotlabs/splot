@@ -86,6 +86,7 @@ pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
         || x_range.1 > dst_w
         || y_range.0 < dst_oy
         || luma_y_clamp.0 > luma_y_clamp.1
+        || tile_clamp.0 > tile_clamp.1
         || luma_s < luma_w
         || dst_s < dst_w
         || !(1..=5).contains(&config.lut_blocks)
@@ -187,7 +188,10 @@ fn ccso_unit_lanes<
         let index_u16 = {
             #[inline(always)]
             |rows: [&[L]; 3]| -> Option<u8x16<S>> {
-                let load = |row| ccso_luma::<S, u16x16<S>, SUB_X>(simd, L::u16_slice(row)?);
+                let load = {
+                    #[inline(always)]
+                    |row| ccso_luma::<S, u16x16<S>, SUB_X>(simd, L::u16_slice(row)?)
+                };
                 let c = load(rows[0])?;
                 let mut idx = c >> u32::from(config.band_shift);
                 if has_edges {
@@ -215,12 +219,18 @@ fn ccso_unit_lanes<
             u8x32::splat(simd, (0xffu16 >> bshift) as u8),
             u8x32::splat(simd, 0x80),
         );
-        let luma8 = |row: &[L]| ccso_luma::<S, u8x32<S>, SUB_X>(simd, L::u8_slice(row)?);
+        let luma8 = {
+            #[inline(always)]
+            |row: &[L]| ccso_luma::<S, u8x32<S>, SUB_X>(simd, L::u8_slice(row)?)
+        };
         let wide_index = {
             #[inline(always)]
             |c: &[L], t0: &[L], t1: &[L]| -> Option<u8x32<S>> {
                 if L::u8_slice(c).is_none() {
-                    let half = |at| index_u16([c.get(at..)?, t0.get(at..)?, t1.get(at..)?]);
+                    let half = {
+                        #[inline(always)]
+                        |at| index_u16([c.get(at..)?, t0.get(at..)?, t1.get(at..)?])
+                    };
                     return Some(simd.combine_u8x16(half(0)?, half(step)?));
                 }
                 let cv = luma8(c)?;
@@ -255,7 +265,7 @@ fn ccso_unit_lanes<
                 Some(())
             }
         };
-        let tables: [u8x32<S>; 5] = core::array::from_fn(|b| {
+        let [t0, t1, t2, t3, t4]: [u8x32<S>; 5] = core::array::from_fn(|b| {
             let at = b.min(blocks - 1) * 16;
             let t = u8x16::from_slice(simd, &config.offset_lut[at..at + 16]);
             simd.combine_u8x16(t, t)
@@ -264,13 +274,21 @@ fn ccso_unit_lanes<
             #[inline(always)]
             |index: u8x32<S>| {
                 let low = index & 15;
-                let mut offset = tables[0].swizzle_dyn_within_blocks(low);
-                for (block, &tbl) in tables.iter().enumerate().take(blocks).skip(1) {
-                    offset = index
-                        .simd_gt((16 * block - 1) as u8)
-                        .select(tbl.swizzle_dyn_within_blocks(low), offset);
+                let mut o = t0.swizzle_dyn_within_blocks(low);
+                macro_rules! step {
+                    ($n:expr, $t:expr, $c:expr) => {
+                        if blocks > $n {
+                            o = index
+                                .simd_gt($c)
+                                .select($t.swizzle_dyn_within_blocks(low), o);
+                        }
+                    };
                 }
-                offset
+                step!(1, t1, 15);
+                step!(2, t2, 31);
+                step!(3, t3, 47);
+                step!(4, t4, 63);
+                o
             }
         };
 
@@ -284,32 +302,39 @@ fn ccso_unit_lanes<
         };
         let last = x_end.min((max + 1).min(luma_w).saturating_sub(radius) >> SUB_X);
         let end = first + (last.saturating_sub(first) / GROUP) * GROUP;
-        let (groups, luma_span) = ((end - first) / GROUP, (end - first) / GROUP * WIDE_LUMA);
+        let groups = (end - first) / GROUP;
+        let luma_span = groups * WIDE_LUMA;
         let (c_x0, t0_x0, t1_x0) = if groups > 0 {
             let b = first << SUB_X;
             (b, b.checked_add_signed(dx0)?, b.checked_add_signed(dx1)?)
         } else {
             (0, 0, 0)
         };
-        let need_edges = first != x_start || end != x_end;
-        let [a, b, c] = &mut [[L::default(); 2 * GROUP]; 3];
-        let luma_row = |yl: isize| -> Option<&[L]> {
-            let local =
-                (yl.clamp(min_ly as isize, max_ly as isize) as usize).checked_sub(luma_oy)?;
-            let off = (local < luma_rows).then(|| local.checked_mul(luma_s))??;
-            planes.luma.get(off..off + luma_w)
+        let luma_row = {
+            #[inline(always)]
+            |yl: isize| -> Option<&[L]> {
+                let local =
+                    (yl.clamp(min_ly as isize, max_ly as isize) as usize).checked_sub(luma_oy)?;
+                let off = (local < luma_rows).then(|| local.checked_mul(luma_s))??;
+                planes.luma.get(off..off + luma_w)
+            }
         };
-        for y3 in y_start..y_end {
-            let yl = (y3 << sub_y) as isize;
-            let center_row = luma_row(yl)?;
-            let (row0, row1) = if has_edges {
-                (luma_row(yl + dy0)?, luma_row(yl + dy1)?)
-            } else {
-                (center_row, center_row)
-            };
-            let dst_off = (y3 - dst_oy).checked_mul(dst_s)?;
-            let destination = planes.dst.get_mut(dst_off..dst_off + dst_w)?;
-            if groups > 0 {
+        let luma_rows_at = {
+            #[inline(always)]
+            |y3: usize| -> Option<([&[L]; 3], usize)> {
+                let yl = (y3 << sub_y) as isize;
+                let c = luma_row(yl)?;
+                let (r0, r1) = if has_edges {
+                    (luma_row(yl + dy0)?, luma_row(yl + dy1)?)
+                } else {
+                    (c, c)
+                };
+                Some(([c, r0, r1], (y3 - dst_oy).checked_mul(dst_s)?))
+            }
+        };
+        if groups > 0 {
+            for y3 in y_start..y_end {
+                let ([center_row, row0, row1], dst_off) = luma_rows_at(y3)?;
                 let c_in = center_row
                     .get(c_x0..c_x0 + luma_span)?
                     .as_chunks::<WIDE_LUMA>()
@@ -322,7 +347,11 @@ fn ccso_unit_lanes<
                     .get(t1_x0..t1_x0 + luma_span)?
                     .as_chunks::<WIDE_LUMA>()
                     .0;
-                let dst_in = destination.get_mut(first..end)?.as_chunks_mut::<GROUP>().0;
+                let dst_in = planes
+                    .dst
+                    .get_mut(dst_off + first..dst_off + end)?
+                    .as_chunks_mut::<GROUP>()
+                    .0;
                 for g in 0..groups {
                     add(
                         lookup(wide_index(&c_in[g], &r0_in[g], &r1_in[g])?),
@@ -330,27 +359,31 @@ fn ccso_unit_lanes<
                     )?;
                 }
             }
-            if !need_edges {
-                continue;
-            }
-            for (start, stop) in [(x_start, first), (end, x_end)] {
-                for (i, samples) in destination
-                    .get_mut(start..stop)?
-                    .chunks_mut(GROUP)
-                    .enumerate()
-                {
-                    let at = ((start + i * GROUP) << SUB_X) as isize;
-                    let center = ccso_taps(center_row, at, tile_clamp, &mut a[..2 * step])?;
-                    let tap0 = ccso_taps(row0, at + dx0, tile_clamp, &mut b[..2 * step])?;
-                    let tap1 = ccso_taps(row1, at + dx1, tile_clamp, &mut c[..2 * step])?;
-                    let offset = lookup(wide_index(center, tap0, tap1)?);
-                    if let Some(output) = samples.first_chunk_mut::<GROUP>() {
-                        add(offset, output)?;
-                    } else {
-                        let mut group = [D::default(); GROUP];
-                        group[..samples.len()].copy_from_slice(samples); // splot-copy-ok: one partial CCSO group
-                        add(offset, &mut group)?;
-                        samples.copy_from_slice(&group[..samples.len()]); // splot-copy-ok: one partial CCSO group
+        }
+        if first != x_start || end != x_end {
+            let [a, b, c] = &mut [[L::default(); 2 * GROUP]; 3];
+            for y3 in y_start..y_end {
+                let ([center_row, row0, row1], dst_off) = luma_rows_at(y3)?;
+                let destination = planes.dst.get_mut(dst_off..dst_off + dst_w)?;
+                for (start, stop) in [(x_start, first), (end, x_end)] {
+                    for (i, samples) in destination
+                        .get_mut(start..stop)?
+                        .chunks_mut(GROUP)
+                        .enumerate()
+                    {
+                        let at = ((start + i * GROUP) << SUB_X) as isize;
+                        let center = ccso_taps(center_row, at, tile_clamp, &mut a[..2 * step])?;
+                        let tap0 = ccso_taps(row0, at + dx0, tile_clamp, &mut b[..2 * step])?;
+                        let tap1 = ccso_taps(row1, at + dx1, tile_clamp, &mut c[..2 * step])?;
+                        let offset = lookup(wide_index(center, tap0, tap1)?);
+                        if let Some(output) = samples.first_chunk_mut::<GROUP>() {
+                            add(offset, output)?;
+                        } else {
+                            let mut group = [D::default(); GROUP];
+                            group[..samples.len()].copy_from_slice(samples); // splot-copy-ok: one partial CCSO group
+                            add(offset, &mut group)?;
+                            samples.copy_from_slice(&group[..samples.len()]); // splot-copy-ok: one partial CCSO group
+                        }
                     }
                 }
             }
@@ -520,6 +553,24 @@ mod tests {
                                         got16, want,
                                         "u16 bits={bits} sub_x={sub_x} w={width} span={span:?}"
                                     );
+                                    if width == 1 && bo_only && pat == 0 {
+                                        assert!(!ccso_filter_unit_with(
+                                            crate::test_backend(),
+                                            &mut CcsoUnitPlanes {
+                                                dst: &mut got16,
+                                                dst_geom: (width, width, 1),
+                                                luma: &luma_plane,
+                                                luma_geom: (luma_w, luma_w, 0, luma_rows),
+                                            },
+                                            (1, 1 + rows),
+                                            span,
+                                            y_clamp,
+                                            (1, 0),
+                                            0,
+                                            true,
+                                            &cfg,
+                                        ));
+                                    }
                                     if bits == 8 {
                                         let l8: Vec<u8> =
                                             luma_plane.iter().map(|&v| v as u8).collect();

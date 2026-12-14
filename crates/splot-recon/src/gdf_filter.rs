@@ -240,12 +240,12 @@ fn grow_scratch<T: Clone + Default>(buffer: &mut Vec<T>, len: usize) -> bool {
     if len <= buffer.len() {
         return true;
     }
-    if buffer.try_reserve_exact(len - buffer.len()).is_err() {
-        buffer.clear();
-        return false;
+    if buffer.try_reserve_exact(len - buffer.len()).is_ok() {
+        buffer.resize(len, T::default());
+        return true;
     }
-    buffer.resize(len, T::default());
-    true
+    buffer.clear();
+    false
 }
 
 #[inline(never)]
@@ -280,7 +280,7 @@ fn fill_tile<S: ReconSample>(
         return None;
     }
     let shift = u32::from(10 - block.bit_depth.bits().min(10));
-    splot_core::with_simd!(backend, simd => {
+    splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
         for (row, src_kind) in row_sources.iter().enumerate() {
             let start = row * TILE_STRIDE;
             let row_samples = match *src_kind {
@@ -308,7 +308,7 @@ fn fill_tile<S: ReconSample>(
             posts.fill(copied[mid - 1]);
         }
         Some(())
-    })
+    }))
 }
 
 trait WindowRows {
@@ -448,15 +448,14 @@ fn error_table(block: &GdfRunConfig) -> Option<&'static [i8]> {
 }
 
 const fn pair_bound(weights: &[[i16; 4]]) -> i32 {
-    let (mut total, mut magnitude) = (0, 0);
-    let mut i = 0;
+    let (mut total, mut mag, mut i) = (0, 0, 0);
     while i < weights.len() {
         let w = weights[i][0] as i32;
         total += w;
-        magnitude += w.abs();
+        mag += w.abs();
         i += 1;
     }
-    magnitude + total.abs()
+    mag + total.abs()
 }
 
 const fn first_range(digit: i32, bias: i32, step: i32, scale: i32) -> i32 {
@@ -519,16 +518,15 @@ const ZERO_LIMITS: [[ZeroLimits; 6]; 6] = {
                 GDF_INTER_ERROR_I8[r - 1][q][pos]
             };
             if error != 0 {
-                let a = ranges[0][pos / radix / radix];
-                let b = ranges[1][pos / radix % radix];
-                let c = ranges[2][pos % radix];
+                let (a, b, c) = (
+                    ranges[0][pos / radix / radix],
+                    ranges[1][pos / radix % radix],
+                    ranges[2][pos % radix],
+                );
                 let ab = if a > b { a } else { b };
                 let needed = if ab > c { ab } else { c };
-                let at = if error.unsigned_abs() > 8 {
-                    7
-                } else {
-                    error.unsigned_abs() as usize - 1
-                };
+                let abs_e = error.unsigned_abs() as usize;
+                let at = if abs_e > 8 { 7 } else { abs_e - 1 };
                 if needed < limits[at] as i32 {
                     limits[at] = needed as i16;
                 }
@@ -537,9 +535,11 @@ const ZERO_LIMITS: [[ZeroLimits; 6]; 6] = {
         }
         let mut j = 7;
         while j > 0 {
-            if limits[j - 1] > limits[j] {
-                limits[j - 1] = limits[j];
-            }
+            limits[j - 1] = if limits[j - 1] > limits[j] {
+                limits[j]
+            } else {
+                limits[j - 1]
+            };
             j -= 1;
         }
         i += 1;
@@ -592,8 +592,7 @@ impl GdfSymParams {
         let bias = GDF_BIAS[block.ref_dst_idx][block.qp_idx];
         let (zero_range, zero_gradient) = zero_limits(block);
         let weight = |sum: usize, k: usize, class: usize| {
-            let sum = if sum < 2 { sum ^ (class & 1) } else { sum };
-            table[sum][k][class] * 2 * scale
+            table[if sum < 2 { sum ^ (class & 1) } else { sum }][k][class] * 2 * scale
         };
         Self {
             group_bounds: core::array::from_fn(|lane| {

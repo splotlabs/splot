@@ -523,16 +523,15 @@ impl LrWindowGeometry {
             expected,
             actual: source_row.len(),
         };
-        let edge = |x: usize| source_row.get(x).copied().ok_or_else(|| len_err(x + 1));
+        let edge = |x| source_row.get(x).copied().ok_or_else(|| len_err(x + 1));
         let (pre, mid) = (self.pre, self.mid);
         output[..pre].fill(edge(self.left)?);
         if mid > 0 {
             let end = self.mid_start.saturating_add(mid);
-            output[pre..pre + mid].copy_from_slice(
-                source_row
-                    .get(self.mid_start..end)
-                    .ok_or_else(|| len_err(end))?,
-            );
+            let slice = source_row
+                .get(self.mid_start..end)
+                .ok_or_else(|| len_err(end))?;
+            output[pre..pre + mid].copy_from_slice(slice);
         }
         output[pre + mid..].fill(edge(self.right)?);
         Ok(())
@@ -565,11 +564,6 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
         if len > MAX_LR_WINDOW_ROWS {
             return Err(OVERFLOW_WINDOW);
         }
-        reserve_window(
-            scratch,
-            source.plane_id,
-            stride.checked_mul(len).ok_or(OVERFLOW_WINDOW)?,
-        )?;
         let cdef_origin = isize::try_from(source.cdef.origin_y).map_err(|_| OVERFLOW_WINDOW)?;
         let (cdef_first, cdef_last) = geometry.resolved.cdef_rows();
         let cdef_first = cdef_first.max(cdef_origin);
@@ -577,32 +571,43 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
         let cdef_stride = source.cdef.stride;
         let unclipped = geometry.mid == stride;
         let mut rows: [&'a [T]; MAX_LR_WINDOW_ROWS] = [&[]; MAX_LR_WINDOW_ROWS];
-        let mut scratch_slot = [u8::MAX; MAX_LR_WINDOW_ROWS];
-        let mut prev_clamped: Option<((LoopRestorationSource, usize), usize)> = None;
+        if unclipped
+            && len > 0
+            && geometry.y0 >= cdef_first
+            && geometry.y0 + len as isize - 1 <= cdef_last
+        {
+            let base = (geometry.y0 - cdef_origin) as usize * cdef_stride + geometry.mid_start;
+            let end = base + (len - 1) * cdef_stride + stride;
+            if let Some(win) = cdef_samples.get(base..end) {
+                for (r, slot) in rows.iter_mut().enumerate().take(len) {
+                    *slot = &win[r * cdef_stride..r * cdef_stride + stride];
+                }
+                return Ok(Self {
+                    rows,
+                    len,
+                    radius,
+                    origin_x: geometry.x0,
+                    origin_y: geometry.y0,
+                });
+            }
+        }
+        reserve_window(
+            scratch,
+            source.plane_id,
+            stride.checked_mul(len).ok_or(OVERFLOW_WINDOW)?,
+        )?;
+        let mut in_scratch = 0u128;
         for row_index in 0..len {
             let y = geometry.y0 + row_index as isize;
             if unclipped && (cdef_first..=cdef_last).contains(&y) {
                 let start = (y - cdef_origin) as usize * cdef_stride + geometry.mid_start;
                 if let Some(samples) = cdef_samples.get(start..start + stride) {
                     rows[row_index] = samples;
-                    prev_clamped = None;
                     continue;
                 }
             }
             let sample = geometry.resolved.sample(0, y);
-            let key = (sample.source, sample.y);
-            if let Some((prev_key, prev_idx)) = prev_clamped
-                && prev_key == key
-            {
-                if scratch_slot[prev_idx] == u8::MAX {
-                    rows[row_index] = rows[prev_idx];
-                } else {
-                    scratch_slot[row_index] = scratch_slot[prev_idx];
-                }
-                continue;
-            }
-            let src = geometry.row_at(key, source)?;
-            prev_clamped = Some((key, row_index));
+            let src = geometry.row_at((sample.source, sample.y), source)?;
             if unclipped
                 && let Some(samples) = src.get(geometry.mid_start..geometry.mid_start + stride)
             {
@@ -613,14 +618,12 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
                 src,
                 &mut scratch[row_index * stride..(row_index + 1) * stride],
             )?;
-            scratch_slot[row_index] = row_index as u8;
+            in_scratch |= 1 << row_index;
         }
         let scratch: &'a [T] = scratch;
         for (row_index, row) in rows.iter_mut().enumerate().take(len) {
-            let slot = scratch_slot[row_index];
-            if slot != u8::MAX {
-                let s = usize::from(slot) * stride;
-                *row = &scratch[s..s + stride];
+            if in_scratch & (1 << row_index) != 0 {
+                *row = &scratch[row_index * stride..(row_index + 1) * stride];
             }
         }
         Ok(Self {

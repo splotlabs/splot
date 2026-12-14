@@ -12918,7 +12918,7 @@ commands = [
     "cargo test -p splot-decode filters::wienerns_lr::tx_records --locked",
     "cargo test -p splot-decode bitstream::tile_payload::general_intra_block::tests::active_fsc_mode_metadata_is_retained --locked",
     "cargo test -p splot-decode --tests active_fsc_mode_metadata_is_retained --locked",
-    "cargo test -p splot-decode --tests luma_transform_handoff --locked",
+    "cargo test -p splot-decode --tests transform_tool_handoff_lossless_fsc_ist_and_cctx_rules --locked",
     "SPLOT_LOCAL_DECODER_MISSION_IVF=<local mission fixture> cargo run -p splot-cli --locked -- decode --json --output-format hash $SPLOT_LOCAL_DECODER_MISSION_IVF",
     "cargo test -p splot-decode bitstream::tile_payload::general_intra_block::tests::active_fsc_mode_metadata_is_retained --locked",
     "cargo test -p splot-decode bitstream::tile_payload::general_intra_block::tests::active_fsc_mode_metadata_is_retained --locked",
@@ -13153,7 +13153,7 @@ tests = [
 ]
 commands = [
     "cargo test -p splot-recon mhccp --locked",
-    "cargo test -p splot-decode --lib 'prediction::chroma::cfl::tests::mhccp_' --locked",
+    "cargo test -p splot-decode --lib 'prediction::chroma::cfl::tests::cfl_predict_pairs_gather_models_and_mhccp_match_oracle' --locked",
     "cargo xtask check-feature-status",
 ]
 fixtures = []

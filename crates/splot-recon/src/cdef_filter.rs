@@ -22,15 +22,10 @@ fn cdef_primary_taps(strength: i32, coeff_shift: u32) -> [i32; 2] {
 }
 
 /// AV2 § 7.18.3 `Cdef_Directions8`2`: `(dy, dx)` neighbour offsets.
+#[rustfmt::skip]
 pub const CDEF_DIRECTIONS: [[[i32; 2]; 2]; 8] = [
-    [[-1, 1], [-2, 2]],
-    [[0, 1], [-1, 2]],
-    [[0, 1], [0, 2]],
-    [[0, 1], [1, 2]],
-    [[1, 1], [2, 2]],
-    [[1, 0], [2, 1]],
-    [[1, 0], [2, 0]],
-    [[1, 0], [2, -1]],
+    [[-1, 1], [-2, 2]], [[0, 1], [-1, 2]], [[0, 1], [0, 2]], [[0, 1], [1, 2]],
+    [[1, 1], [2, 2]], [[1, 0], [2, 1]], [[1, 0], [2, 0]], [[1, 0], [2, -1]],
 ];
 
 /// AV2 § 7.18.1 `Cdef_Uv_Dir2`8`: chroma direction remap.
@@ -371,30 +366,18 @@ type CdefTapOffsets = [(CdefPrimaryOffsets, CdefSecondaryOffsets); 8];
 
 const fn cdef_tap_offsets(stride: isize, col_step: isize) -> CdefTapOffsets {
     let mut offsets = [([[0; 2]; 2], [[[0; 2]; 2]; 2]); 8];
-    let mut dir = 0;
-    while dir < 8 {
-        let mut tap = 0;
-        while tap < 2 {
-            let mut sign_index = 0;
-            while sign_index < 2 {
-                let sign = if sign_index == 0 { -1 } else { 1 };
-                let mut slot = 0;
-                while slot < 3 {
-                    let rotated = [dir, dir + 6, dir + 2][slot];
-                    let [dy, dx] = CDEF_DIRECTIONS[rotated & 7][tap];
-                    let offset = (sign * dy) as isize * stride + (sign * dx) as isize * col_step;
-                    if slot == 0 {
-                        offsets[dir].0[tap][sign_index] = offset;
-                    } else {
-                        offsets[dir].1[tap][sign_index][slot - 1] = offset;
-                    }
-                    slot += 1;
-                }
-                sign_index += 1;
-            }
-            tap += 1;
+    let mut i = 0;
+    while i < 96 {
+        let (dir, tap, sign_index, slot) = (i / 12, i / 6 % 2, i / 3 % 2, i % 3);
+        let sign = if sign_index == 0 { -1 } else { 1 };
+        let [dy, dx] = CDEF_DIRECTIONS[[dir, dir + 6, dir + 2][slot] & 7][tap];
+        let offset = (sign * dy) as isize * stride + (sign * dx) as isize * col_step;
+        if slot == 0 {
+            offsets[dir].0[tap][sign_index] = offset;
+        } else {
+            offsets[dir].1[tap][sign_index][slot - 1] = offset;
         }
-        dir += 1;
+        i += 1;
     }
     offsets
 }
@@ -405,22 +388,15 @@ type CdefTapStarts = [[u8; 12]; 8];
 
 const fn cdef_tap_starts(offsets: &CdefTapOffsets, center: usize) -> CdefTapStarts {
     let mut starts = [[0; 12]; 8];
-    let mut dir = 0;
-    while dir < 8 {
+    let mut i = 0;
+    while i < 32 {
+        let (dir, tap, sign) = (i / 4, i / 2 % 2, i % 2);
         let (primary, secondary) = &offsets[dir];
-        let mut tap = 0;
-        while tap < 2 {
-            let mut sign = 0;
-            while sign < 2 {
-                let center = center as isize;
-                starts[dir][tap * 2 + sign] = tap_start(center + primary[tap][sign]);
-                starts[dir][4 + tap * 4 + sign * 2] = tap_start(center + secondary[tap][sign][0]);
-                starts[dir][5 + tap * 4 + sign * 2] = tap_start(center + secondary[tap][sign][1]);
-                sign += 1;
-            }
-            tap += 1;
-        }
-        dir += 1;
+        let c = center as isize;
+        starts[dir][tap * 2 + sign] = tap_start(c + primary[tap][sign]);
+        starts[dir][4 + tap * 4 + sign * 2] = tap_start(c + secondary[tap][sign][0]);
+        starts[dir][5 + tap * 4 + sign * 2] = tap_start(c + secondary[tap][sign][1]);
+        i += 1;
     }
     starts
 }
@@ -1420,7 +1396,7 @@ pub fn cdef_gather_interior_rows<T: ReconSample>(
         else {
             return false;
         };
-        splot_core::with_simd!(backend, simd => {
+        splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
             for r in 0..ROWS {
                 let (Some(src), Some(dst)) = (
                     samples.get(base..).and_then(<[T]>::first_chunk::<SPAN>),
@@ -1451,7 +1427,7 @@ pub fn cdef_gather_interior_rows<T: ReconSample>(
                 base += stride;
             }
             true
-        })
+        }))
     }
     Some(match (w, h) {
         (8, 8) => copy_rows::<12, 12, T>(backend, samples, width, stride, pad, x0, y0),

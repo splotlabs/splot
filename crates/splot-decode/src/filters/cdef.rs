@@ -351,12 +351,19 @@ pub(crate) fn cdef_stripe_identity(
             Ok(zero)
         }
     };
+    let floor = [
+        strengths.iter().all(|p| p.y_pri == 0 && p.y_sec == 0),
+        strengths.iter().all(|p| p.uv_pri == 0 && p.uv_sec == 0),
+    ];
+    if floor == [true; 2] {
+        return floor;
+    }
     let mut identity = [true; 2];
     for unit_row in r_start / CDEF_UNIT_MI..r_end.div_ceil(CDEF_UNIT_MI) {
         for unit_col in 0..mi_cols.div_ceil(CDEF_UNIT_MI) {
             let [luma, chroma] = unit(unit_row, unit_col).unwrap_or([false; 2]);
             identity = [identity[0] && luma, identity[1] && chroma];
-            if identity == [false; 2] {
+            if identity == floor {
                 return identity;
             }
         }
@@ -1107,6 +1114,15 @@ pub enum CdefError {
     Workspace,
     #[error("CDEF stripe output storage could not be reserved")]
     Allocation(splot_recon::PlaneId),
+}
+
+impl CdefError {
+    pub(crate) const fn alloc_plane(&self) -> Option<splot_recon::PlaneId> {
+        match self {
+            Self::Allocation(p) => Some(*p),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -13,6 +13,9 @@ use super::cdef::{PlaneStrip, PlaneStripMut};
 const MI_SIZE: usize = 4;
 const CCSO_PLANES: usize = 3;
 
+/// Per-unit CCSO enable flags for all three planes.
+/// The `grid_rows * grid_cols == plane_blocks(p).len()` invariant applies only when `active` is
+/// `true`; inactive grids may carry nonzero `grid_rows`/`grid_cols` with empty `plane_blocks`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CcsoUnitGrid {
     active: bool,
@@ -45,6 +48,7 @@ impl CcsoUnitGrid {
         Ok(())
     }
 
+    /// Builds a CCSO unit grid (enforcing `grid_rows * grid_cols == blocks[p].len()` only if active).
     pub fn new(
         active: bool,
         shift: u32,
@@ -452,14 +456,10 @@ pub(crate) fn luma_tile_clamp(
 }
 
 pub fn ccso_sample_offsets(ext_filter: u8) -> Result<[(isize, isize); 2], CcsoError> {
+    #[rustfmt::skip]
     const OFFSETS: [[(isize, isize); 2]; 7] = [
-        [(0, -1), (0, 1)],
-        [(-1, 0), (1, 0)],
-        [(-1, -1), (1, 1)],
-        [(1, -1), (-1, 1)],
-        [(-2, -1), (2, 1)],
-        [(-2, 1), (2, -1)],
-        [(2, 0), (-2, 0)],
+        [(0, -1), (0, 1)], [(-1, 0), (1, 0)], [(-1, -1), (1, 1)], [(1, -1), (-1, 1)],
+        [(-2, -1), (2, 1)], [(-2, 1), (2, -1)], [(2, 0), (-2, 0)],
     ];
     OFFSETS
         .get(usize::from(ext_filter))
