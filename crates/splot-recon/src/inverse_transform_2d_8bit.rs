@@ -825,7 +825,7 @@ const _: () = assert!(
     dct_symmetric(&DCT_KERNEL8) && dct_symmetric(&DCT_KERNEL16) && dct_symmetric(&DCT_KERNEL32)
 );
 
-fn run<const RESIDUAL: bool>(
+pub(super) fn run<const RESIDUAL: bool>(
     backend: SimdBackend,
     t: Transform8,
     (dequant, in_w, rows_done): (&[i32], usize, bool),

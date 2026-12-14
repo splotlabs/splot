@@ -66,7 +66,7 @@ impl<'payload> GeneralIntraMultiblockCursor<SymbolDecoder<'payload>> {
         pub(crate) const fn sb_mask(&self) -> usize => self.tree.sb_mask();
         pub(crate) const fn bru_mode(&self) -> u8 => self.tree.bru_mode();
         pub(crate) const fn allow_extra_ibc_range(&self) -> bool => self.tree.allow_extra_ibc_range();
-        #[cfg(test)] pub(crate) const fn at_row_start(&self) -> bool => self.tree.at_row_start();
+        pub(crate) const fn at_row_start(&self) -> bool => self.tree.at_row_start();
         pub(crate) fn window_violated(&self) -> bool => self.tree.window_violated();
         pub(crate) fn into_output(self) -> GeneralIntraPartitionTreeOutput<'payload> => self.tree.into_output();
     }

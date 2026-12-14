@@ -16,11 +16,12 @@ use splot_core::stream_reader::TemporalUnitReader;
 use splot_decode::block_evidence::{
     BlockEntropyEvidence, BlockEntropyScope as EntScope, BlockEvidenceData as Data,
     BlockEvidenceFacts as BlockFacts, BlockEvidenceId as BlkId, BlockEvidenceKind as Kind,
-    BlockEvidenceRecord, BlockEvidenceReport, BlockEvidenceRequest as Req,
-    BlockEvidenceStatus as St, BlockEvidenceTree as Tree, BlockInterMode, BlockInterPrediction,
-    BlockIntraPrediction, BlockLumaPrediction, BlockMotion, BlockMotionPrecision, BlockPartition,
-    BlockPrediction as Pred, BlockReference, BlockTransformId, CompoundMode, DecodeStage as Stage,
-    EntropyCoding, EntropySymbol, InterMode, IntraMode, MotionVector, StageEvidenceStatus as StEv,
+    BlockEvidenceRecord, BlockEvidenceReport, BlockEvidenceRequest, BlockEvidenceRequest as Req,
+    BlockEvidenceStatus, BlockEvidenceStatus as St, BlockEvidenceTree as Tree, BlockInterMode,
+    BlockInterPrediction, BlockIntraPrediction, BlockLumaPrediction, BlockMotion,
+    BlockMotionPrecision, BlockPartition, BlockPrediction as Pred, BlockReference,
+    BlockTransformId, CompoundMode, DecodeStage as Stage, EntropyCoding, EntropySymbol, InterMode,
+    IntraMode, MotionVector, StageEvidenceStatus as StEv,
 };
 use splot_decode::{
     DataProps, DecodeError, Decoder, DecoderSettings, FrameDelay, Picture, PictureSamples,
@@ -68,6 +69,7 @@ helpers! {
         (rep, pics)
     }
     fn pic_hashes(pics: &[Picture]) -> Vec<String> { pics.iter().map(|p| common::picture_digest(p.decoded_frame().unwrap())).collect() }
+    use pic_hashes as picture_hashes;
     fn base_hashes(fx: &[u8]) -> Vec<String> { pic_hashes(&decode(&mut Decoder::new(settings(1)).unwrap(), fx).unwrap()) }
     fn req_all(roi: Option<PlaneRect>, n: usize, b: usize, k: Kind) -> Req { Req::new(|_| true, roi, n, b).with_kind(k) }
     fn as_blk(d: Data) -> BlockFacts { let Data::Block(f) = d else { unreachable!() }; f }
@@ -393,5 +395,9 @@ test_fns! {
     }
 }
 
+#[path = "block_evidence/filtering.rs"]
+mod filtering;
 #[path = "block_evidence/prediction.rs"]
 mod prediction;
+#[path = "block_evidence/residual.rs"]
+mod residual;

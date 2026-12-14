@@ -51,6 +51,7 @@ test_fns! {
     fn multi_tile_and_multirow_fixtures_match_across_threads_and_corruption() {
         for (fixture, frames, thread_counts) in [
             (vec_ivf!("syn-2frame-lr-switchable-768x256-8bit"), 2, &[2usize, 4][..]),
+            (vec_ivf!("syn-4frame-refmvbank-compound-256x128"), 3, &[7, 12][..]),
             (TWO_TILE_INTER_FIXTURE, 2, &[2, 3, 4, 8, 10][..]),
             (vec_ivf!("syn-2frame-multirow-inter-64x256-10bit-q100"), 2, &[2, 4][..]),
         ] {

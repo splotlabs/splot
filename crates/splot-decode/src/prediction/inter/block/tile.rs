@@ -429,15 +429,18 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                 sb_mask, arena: &mut row.residual_planes,
             };
             let mut on_published = |_: DecodedLeafPublication, ()| {};
-            let first = block_context.entries.len();
-            let Some(origin) = walk.decode_next_superblock(tile, &mut block_context, &mut on_published)
-                .map_err(|e| map_inter_multiblock_error(e, tile_offset))? else { return Ok(false); };
-            if let Some(sb) = ReconSuperblock::new(origin, first..block_context.entries.len(), walk.allow_extra_ibc_range(), walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE) {
-                row.superblocks.push(sb);
-                if block_context.sink.sb_has_intrabc { row.intrabc_end = row.superblocks.len(); }
+            loop {
+                block_context.sink.sb_has_intrabc = false;
+                let first = block_context.entries.len();
+                let Some(origin) = walk.decode_next_superblock(tile, &mut block_context, &mut on_published)
+                    .map_err(|e| map_inter_multiblock_error(e, tile_offset))? else { return Ok(false); };
+                if let Some(sb) = ReconSuperblock::new(origin, first..block_context.entries.len(), walk.allow_extra_ibc_range(), walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE) {
+                    row.superblocks.push(sb);
+                    if block_context.sink.sb_has_intrabc { row.intrabc_end = row.superblocks.len(); }
+                }
+                if let Some(modes) = &context.params.bru_modes { modes.set(origin[0], origin[1], walk.bru_mode()); }
+                if self.numbering.is_some() || walk.at_row_start() { return Ok(true); }
             }
-            if let Some(modes) = &context.params.bru_modes { modes.set(origin[0], origin[1], walk.bru_mode()); }
-            Ok(true)
         };
         fn close_walk(&mut self, more: bool, tile_offset: ByteOffset) -> Result<()> => {
             let walk = self.walk.active_mut()?;

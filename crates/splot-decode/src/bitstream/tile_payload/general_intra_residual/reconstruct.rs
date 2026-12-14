@@ -156,7 +156,17 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_with_prediction_into_wi
     )?;
     out.resize(setup.samples, T::default());
     super::with_residual_scratch(|sc| {
-        let res = intra_residual(backend, kernels, block, &setup, sec.as_ref(), sc, false)?;
+        let res = intra_residual(
+            backend,
+            kernels,
+            block,
+            &setup,
+            sec.as_ref(),
+            sc,
+            false,
+            #[cfg(feature = "block-evidence")]
+            capture_origin.map(|(x, y)| (quant_plane, x, y, qindex)),
+        )?;
         #[cfg(feature = "block-evidence")]
         if let Some((x, y)) = capture_origin {
             record_residual(
@@ -258,7 +268,17 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: Reco
                 luma_ctx,
                 dpcm,
             )?;
-            let res = intra_residual(backend, kernels, block, &setup, sec.as_ref(), sc, false)?;
+            let res = intra_residual(
+                backend,
+                kernels,
+                block,
+                &setup,
+                sec.as_ref(),
+                sc,
+                false,
+                #[cfg(feature = "block-evidence")]
+                capture.then_some((plane_id, x, y, qindex)),
+            )?;
             #[cfg(feature = "block-evidence")]
             if capture {
                 record_residual(plane_id, x, y, bs, res, false);
@@ -401,6 +421,7 @@ fn add_coeff_block_residual_in_place_with<T: ReconSample, const IS_INTER: bool>(
         dpcm,
     )?;
     if IS_INTER
+        && residual_capture_path!(true, !capture)
         && block.eob == 1
         && block.plane_tx_type() == DCT_DCT
         && !block.lossless
@@ -412,19 +433,19 @@ fn add_coeff_block_residual_in_place_with<T: ReconSample, const IS_INTER: bool>(
             &setup,
             setup.transform()?,
         );
-        #[cfg(feature = "block-evidence")]
-        if capture {
-            stages::transform_samples(
-                DecodeStage::Residual,
-                plane_id,
-                stages::block_rect(x, y, bs),
-                true,
-                |_, _| Some(res),
-            );
-        }
         return Ok(sink.add_constant_residual_rect_block_with(backend, plane_id, x, y, bs, res)?);
     }
-    let res = intra_residual(backend, kernels, block, &setup, sec.as_ref(), sc, true)?;
+    let res = intra_residual(
+        backend,
+        kernels,
+        block,
+        &setup,
+        sec.as_ref(),
+        sc,
+        true,
+        #[cfg(feature = "block-evidence")]
+        capture.then_some((plane_id, x, y, qindex)),
+    )?;
     #[cfg(feature = "block-evidence")]
     if capture {
         record_residual(plane_id, x, y, bs, res, true);
@@ -583,7 +604,11 @@ fn raster_quant<'a>(
     Ok(raster)
 }
 
-pub(super) fn intra_residual<'s>(
+#[cfg_attr(
+    feature = "block-evidence",
+    expect(clippy::too_many_arguments, reason = "optional native sample location")
+)]
+fn intra_residual<'s>(
     backend: SimdBackend,
     kernels: KernelSelection,
     block: CoeffBlock<'_>,
@@ -591,6 +616,7 @@ pub(super) fn intra_residual<'s>(
     sec: Option<&SecondaryInverseTransform>,
     sc: &'s mut ResidualScratch,
     adjusted: bool,
+    #[cfg(feature = "block-evidence")] capture: Option<(PlaneId, usize, usize, u32)>,
 ) -> splot_recon::Result<&'s [i32]> {
     let (dequant, p) = (&mut sc.dequant[..setup.adjusted], &setup.params);
     let coded = if block.scan_order
@@ -611,6 +637,47 @@ pub(super) fn intra_residual<'s>(
         dequantize_with_secondary_and_backend(backend, kernels, p, q, sec, dequant)?
     };
     let transform = setup.transform()?;
+    #[cfg(feature = "block-evidence")]
+    if let Some((PlaneId::Y, x, y, qindex)) = capture
+        && sec.is_none()
+        && !block.scan_order
+        && setup.params.qm.is_none()
+        && setup.adjusted == setup.samples
+        && let Ok(area) =
+            splot_recon::PlaneRect::new(x, y, setup.params.tx_width, setup.params.tx_height)
+    {
+        let residual = &mut sc.residual[..setup.samples];
+        let mut observed = false;
+        stages::selection(DecodeStage::Residual, |s| {
+            if s.plane != PlaneId::Y || !s.inside(area) {
+                return;
+            }
+            let (dx, dy) = (s.point.x() - x, s.point.y() - y);
+            dequant[coded..].fill(0);
+            if let Some(weights) = transform.inverse_dct_with_rows(
+                backend,
+                dequant,
+                residual,
+                &mut sc.dequant_pair,
+                dx,
+                dy,
+            ) {
+                let result = residual[dy * area.width() + dx];
+                s.dct(
+                    area,
+                    block,
+                    (qindex, &setup.params),
+                    transform,
+                    &weights,
+                    (dequant, &sc.dequant_pair, result),
+                );
+                observed = true;
+            }
+        });
+        if observed {
+            return Ok(&sc.residual[..setup.samples]);
+        }
+    }
     let res = &mut sc.residual[..if adjusted {
         setup.adjusted
     } else {

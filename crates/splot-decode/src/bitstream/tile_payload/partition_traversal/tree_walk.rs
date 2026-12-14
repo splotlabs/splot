@@ -239,7 +239,7 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
             let Ok(s) = self.map_symbols::<_, core::convert::Infallible>(|s| Ok(s.into_state())); s
         }
         pub(crate) fn window_violated(&self) -> bool => self.walker.intra_facts.window_violated();
-        #[cfg(test)] pub(crate) const fn at_row_start(&self) -> bool => self.next_sb_col == self.walker.tile_bounds.mi_col_start;
+        pub(crate) const fn at_row_start(&self) -> bool => self.next_sb_col == self.walker.tile_bounds.mi_col_start;
         pub(crate) const fn bru_mode(&self) -> u8 => self.walker.bru_mode;
         pub(crate) const fn allow_extra_ibc_range(&self) -> bool => self.walker.allow_extra_ibc_range;
         pub(crate) const fn sb_mask(&self) -> usize => self.walker.sb_mask;

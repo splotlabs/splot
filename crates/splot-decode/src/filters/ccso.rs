@@ -3,12 +3,15 @@
 
 use splot_core::headers::frame::{CcsoPlaneParams, FrameHeaderCore, ccso_quant_step};
 pub use splot_recon::CCSO_OFFSET;
-use splot_recon::{
-    BitDepth, CCSO_LUT_LEN, CcsoRowConfig, CcsoUnitPlanes, PlaneId, ReconSample,
-    ccso_filter_unit_with,
-};
+use splot_recon::{BitDepth, CCSO_LUT_LEN, CcsoRowConfig, CcsoUnitPlanes, PlaneId, ReconSample};
 
 use super::cdef::{PlaneStrip, PlaneStripMut};
+#[cfg(feature = "block-evidence")]
+use crate::block_evidence::{BlockEvidenceState, CcsoEvidence};
+#[cfg(not(feature = "block-evidence"))]
+use splot_recon::ccso_filter_unit_with;
+#[cfg(feature = "block-evidence")]
+use splot_recon::{CcsoProbe, ccso_filter_unit_observed_with as ccso_filter_unit_with};
 
 const MI_SIZE: usize = 4;
 const CCSO_PLANES: usize = 3;
@@ -93,66 +96,209 @@ def_fns! {
             },
         })
     };
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn ccso_filter_strip[T: ReconSample](backend: splot_core::simd::SimdBackend, mut dst: [Option<PlaneStripMut<'_, T>>; CCSO_PLANES], deblocked_y: PlaneStrip<'_, T>, grid: &CcsoUnitGrid, config: &CcsoFrameConfig, lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>, tile_starts: Option<(&[u32], &[u32])>, bru_modes: Option<&crate::filters::bru::BruModeMap>, lossless_saved: &mut Vec<T>) -> Result<(), CcsoError> => {
-        for (plane, (prepared, destination)) in config.planes.iter().zip(dst.iter_mut()).enumerate() {
-            if let Some(prepared) = prepared && let Some(destination) = destination.as_mut() {
-                ccso_apply_plane(backend, destination, deblocked_y, plane, prepared, grid, lossless_grid, tile_starts, bru_modes, lossless_saved)?;
-            }
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn ccso_filter_strip<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
+    mut dst: [Option<PlaneStripMut<'_, T>>; CCSO_PLANES],
+    deblocked_y: PlaneStrip<'_, T>,
+    grid: &CcsoUnitGrid,
+    config: &CcsoFrameConfig,
+    lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
+    tile_starts: Option<(&[u32], &[u32])>,
+    bru_modes: Option<&crate::filters::bru::BruModeMap>,
+    lossless_saved: &mut Vec<T>,
+    #[cfg(feature = "block-evidence")] capture: Option<(
+        &BlockEvidenceState,
+        PlaneId,
+        splot_recon::PlaneRect,
+    )>,
+) -> Result<(), CcsoError> {
+    for (plane, (prepared, destination)) in config.planes.iter().zip(dst.iter_mut()).enumerate() {
+        if let Some(prepared) = prepared
+            && let Some(destination) = destination.as_mut()
+        {
+            ccso_apply_plane(
+                backend,
+                destination,
+                deblocked_y,
+                plane,
+                prepared,
+                grid,
+                lossless_grid,
+                tile_starts,
+                bru_modes,
+                lossless_saved,
+                #[cfg(feature = "block-evidence")]
+                capture
+                    .and_then(|(state, id, point)| (id.index() == plane).then_some((state, point))),
+            )?;
         }
-        Ok(())
-    };
-    #[expect(clippy::too_many_arguments)] #[inline(never)]
-    fn ccso_apply_plane[D: ReconSample, L: ReconSample](backend: splot_core::simd::SimdBackend, destination: &mut PlaneStripMut<'_, D>, curr_luma: PlaneStrip<'_, L>, plane: usize, config: &CcsoPlaneConfig, grid: &CcsoUnitGrid, lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>, tile_starts: Option<(&[u32], &[u32])>, bru_modes: Option<&crate::filters::bru::BruModeMap>, lossless_saved: &mut Vec<D>) -> Result<(), CcsoError> => {
-        let destination_end_y = destination.end_y();
-        if destination.width == 0 || destination_end_y > destination.frame_height || curr_luma.width == 0 || curr_luma.rows == 0
-            || curr_luma.end_y() > curr_luma.frame_height || curr_luma.stride < curr_luma.width
-            || curr_luma.row(curr_luma.origin_y).is_none() || curr_luma.row(curr_luma.end_y() - 1).is_none()
-            || (D::MAX_VALUE == u16::from(u8::MAX) && config.row.max_sample != i32::from(u8::MAX))
-        { return Err(CcsoError::Geometry); }
-        let (plane_id, sub_x) = ([PlaneId::Y, PlaneId::U, PlaneId::V][plane.min(2)], config.row.sub_x);
-        let step = |blk: usize, sub: usize| bru_modes.map_or(blk, |m| blk.min((m.sb_samples() >> sub).max(1)));
-        let ((step_h, step_w), width) = ((step(config.blk_h, config.sub_y), step(config.blk_w, sub_x)), destination.width);
-        let (first_unit_y, frame_max_luma_x, frame_max_luma_y) = (destination.origin_y / step_h * step_h, curr_luma.width - 1, curr_luma.frame_height.saturating_sub(1));
-        let (tile_rows, tile_cols) = tile_starts.map_or((None, None), |(r, c)| (Some(r), Some(c)));
-        for y in (first_unit_y..destination_end_y).step_by(step_h) {
-            let (mi_row, unit_row) = ((y << config.sub_y) / MI_SIZE, (y << config.sub_y) >> config.ccso_luma_log2);
-            let y_clamp = luma_tile_clamp(tile_rows, mi_row, frame_max_luma_y);
-            let unit = |x: usize| {
-                let mi_col = (x << sub_x) / MI_SIZE;
-                let enabled = bru_modes.is_none_or(|m| m.active(mi_row, mi_col)) && grid.block_value(plane, unit_row, (x << sub_x) >> config.ccso_luma_log2) != 0;
-                (enabled, luma_tile_clamp(tile_cols, mi_col, frame_max_luma_x))
-            };
-            let mut next = 0;
-            while next < width {
-                let (x, (enabled, clamp)) = (next, unit(next));
-                next = x.saturating_add(step_w);
-                if !enabled { continue; }
-                while next < width && unit(next) == (true, clamp) { next = next.saturating_add(step_w); }
-                let (y_span, x_span) = ((destination.origin_y.max(y), destination_end_y.min(y.saturating_add(step_h))), (x, width.min(next)));
-                let mut lossless = |restore: bool, dst: &mut PlaneStripMut<'_, D>| -> Result<(), CcsoError> {
-                    let Some(g) = lossless_grid else { return Ok(()); };
-                    if !restore { lossless_saved.clear(); }
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+#[inline(never)]
+fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
+    destination: &mut PlaneStripMut<'_, D>,
+    curr_luma: PlaneStrip<'_, L>,
+    plane: usize,
+    config: &CcsoPlaneConfig,
+    grid: &CcsoUnitGrid,
+    lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
+    tile_starts: Option<(&[u32], &[u32])>,
+    bru_modes: Option<&crate::filters::bru::BruModeMap>,
+    lossless_saved: &mut Vec<D>,
+    #[cfg(feature = "block-evidence")] selected: Option<(
+        &BlockEvidenceState,
+        splot_recon::PlaneRect,
+    )>,
+) -> Result<(), CcsoError> {
+    let destination_end_y = destination.end_y();
+    if destination.width == 0
+        || destination_end_y > destination.frame_height
+        || curr_luma.width == 0
+        || curr_luma.rows == 0
+        || curr_luma.end_y() > curr_luma.frame_height
+        || curr_luma.stride < curr_luma.width
+        || curr_luma.row(curr_luma.origin_y).is_none()
+        || curr_luma.row(curr_luma.end_y() - 1).is_none()
+        || (D::MAX_VALUE == u16::from(u8::MAX) && config.row.max_sample != i32::from(u8::MAX))
+    {
+        return Err(CcsoError::Geometry);
+    }
+    let (plane_id, sub_x) = (
+        [PlaneId::Y, PlaneId::U, PlaneId::V][plane.min(2)],
+        config.row.sub_x,
+    );
+    let step =
+        |blk: usize, sub: usize| bru_modes.map_or(blk, |m| blk.min((m.sb_samples() >> sub).max(1)));
+    let ((step_h, step_w), width) = (
+        (step(config.blk_h, config.sub_y), step(config.blk_w, sub_x)),
+        destination.width,
+    );
+    let (first_unit_y, frame_max_luma_x, frame_max_luma_y) = (
+        destination.origin_y / step_h * step_h,
+        curr_luma.width - 1,
+        curr_luma.frame_height.saturating_sub(1),
+    );
+    let (tile_rows, tile_cols) = tile_starts.map_or((None, None), |(r, c)| (Some(r), Some(c)));
+    for y in (first_unit_y..destination_end_y).step_by(step_h) {
+        let (mi_row, unit_row) = (
+            (y << config.sub_y) / MI_SIZE,
+            (y << config.sub_y) >> config.ccso_luma_log2,
+        );
+        let y_clamp = luma_tile_clamp(tile_rows, mi_row, frame_max_luma_y);
+        let unit = |x: usize| {
+            let mi_col = (x << sub_x) / MI_SIZE;
+            let enabled = bru_modes.is_none_or(|m| m.active(mi_row, mi_col))
+                && grid.block_value(plane, unit_row, (x << sub_x) >> config.ccso_luma_log2) != 0;
+            (
+                enabled,
+                luma_tile_clamp(tile_cols, mi_col, frame_max_luma_x),
+            )
+        };
+        let mut next = 0;
+        while next < width {
+            let (x, (enabled, clamp)) = (next, unit(next));
+            next = x.saturating_add(step_w);
+            if !enabled {
+                #[cfg(feature = "block-evidence")]
+                if let Some((state, point)) = selected
+                    && (x..next).contains(&point.x())
+                    && (destination.origin_y.max(y)
+                        ..destination_end_y.min(y.saturating_add(step_h)))
+                        .contains(&point.y())
+                {
+                    state.record_ccso(CcsoEvidence::UnitDisabled);
+                }
+                continue;
+            }
+            while next < width && unit(next) == (true, clamp) {
+                next = next.saturating_add(step_w);
+            }
+            let (y_span, x_span) = (
+                (
+                    destination.origin_y.max(y),
+                    destination_end_y.min(y.saturating_add(step_h)),
+                ),
+                (x, width.min(next)),
+            );
+            let mut lossless =
+                |restore: bool, dst: &mut PlaneStripMut<'_, D>| -> Result<(), CcsoError> {
+                    let Some(g) = lossless_grid else {
+                        return Ok(());
+                    };
+                    if !restore {
+                        lossless_saved.clear();
+                    }
                     let mut at = 0;
                     for y3 in y_span.0..y_span.1 {
                         let row = dst.row_mut(y3).ok_or(CcsoError::Workspace)?;
-                        copy_lossless_runs(g, plane_id, (sub_x, config.sub_y), y3, x_span, row, lossless_saved, &mut at, restore).ok_or(CcsoError::Workspace)?;
+                        copy_lossless_runs(
+                            g,
+                            plane_id,
+                            (sub_x, config.sub_y),
+                            y3,
+                            x_span,
+                            row,
+                            lossless_saved,
+                            &mut at,
+                            restore,
+                        )
+                        .ok_or(CcsoError::Workspace)?;
                     }
                     Ok(())
                 };
-                lossless(false, destination)?;
-                let mut planes = CcsoUnitPlanes {
-                    dst: destination.samples, dst_geom: (width, destination.stride, destination.origin_y),
-                    luma: curr_luma.samples, luma_geom: (curr_luma.width, curr_luma.stride, curr_luma.origin_y, curr_luma.rows),
-                };
-                if !ccso_filter_unit_with(backend, &mut planes, y_span, x_span, y_clamp, clamp, config.sub_y, config.bo_only, &config.row) {
-                    return Err(CcsoError::Geometry);
-                }
-                lossless(true, destination)?;
+            lossless(false, destination)?;
+            let mut planes = CcsoUnitPlanes {
+                dst: destination.samples,
+                dst_geom: (width, destination.stride, destination.origin_y),
+                luma: curr_luma.samples,
+                luma_geom: (
+                    curr_luma.width,
+                    curr_luma.stride,
+                    curr_luma.origin_y,
+                    curr_luma.rows,
+                ),
+            };
+            #[cfg(feature = "block-evidence")]
+            let mut probe = selected.and_then(|(state, point)| {
+                let (px, py) = (point.x(), point.y());
+                ((x_span.0..x_span.1).contains(&px) && (y_span.0..y_span.1).contains(&py))
+                    .then(|| (state, CcsoProbe::new(px, py)))
+            });
+            if !ccso_filter_unit_with(
+                backend,
+                &mut planes,
+                y_span,
+                x_span,
+                y_clamp,
+                clamp,
+                config.sub_y,
+                config.bo_only,
+                &config.row,
+                #[cfg(feature = "block-evidence")]
+                probe.as_mut().map(|(_, p)| p),
+            ) {
+                return Err(CcsoError::Geometry);
+            }
+            lossless(true, destination)?;
+            #[cfg(feature = "block-evidence")]
+            if let Some((state, probe)) = probe
+                && let Some(sample) = probe.sample()
+            {
+                state.record_ccso(CcsoEvidence::Applied(sample));
             }
         }
-        Ok(())
-    };
+    }
+    Ok(())
+}
+
+def_fns! {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn copy_lossless_runs[D: ReconSample](grid: &crate::filters::lossless::LosslessBlockGrid, plane_id: PlaneId, (sub_x, sub_y): (usize, usize), y: usize, (x_start, x_end): (usize, usize), plane_row: &mut [D], saved: &mut Vec<D>, at: &mut usize, restore: bool) -> Option<()> => {
         let mut col = x_start;

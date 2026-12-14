@@ -47,7 +47,21 @@ fn ccso_tile_clamp_and_lossless_preservation() {
     ).unwrap();
     let mut saved = Vec::new();
     crate::test_support::with_auto_backend!(backend => {
-        ccso_apply_plane(backend, &mut dst, fp, 0, &cfg, &grid, Some(&lossless), Some((&starts, &starts)), None, &mut saved).unwrap();
+        ccso_apply_plane(
+            backend,
+            &mut dst,
+            fp,
+            0,
+            &cfg,
+            &grid,
+            Some(&lossless),
+            Some((&starts, &starts)),
+            None,
+            &mut saved,
+            #[cfg(feature = "block-evidence")]
+            None,
+        )
+        .unwrap();
     });
     for y in 0..4 { assert_eq!(&dst_buf[y * 16..y * 16 + 4], &luma[y * 16..y * 16 + 4]); }
 }

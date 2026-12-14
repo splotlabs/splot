@@ -9,9 +9,40 @@ use splot_recon::{
     BitDepth, CurrentFrameSurface, IntraRectBlockSize, PlaneId, PlaneRect, ReconSample,
 };
 
-use super::{BlockEvidenceState, BlockEvidenceStatus as S, intersection};
+use super::{
+    BlockEvidenceKind, BlockEvidenceRequest, BlockEvidenceState, BlockEvidenceStatus as S,
+    StageSelection, intersection,
+};
 use DecodeStage as D;
 use StageEvidenceStatus as E;
+
+impl BlockEvidenceRequest {
+    fn stages(self, selection: StageSelection) -> Self {
+        let mut request = self.with_kind(BlockEvidenceKind::Stages);
+        request.stage_samples = Some(selection);
+        request
+    }
+    fn sample(
+        self,
+        plane: PlaneId,
+        x: usize,
+        y: usize,
+        operation: DecodeStage,
+    ) -> Result<Self, splot_recon::ReconError> {
+        Ok(self.stages(StageSelection {
+            plane,
+            region: PlaneRect::new(x, y, 1, 1)?,
+            operation: Some(operation),
+        }))
+    }
+    pub_getters! {
+        "Captures sample stages for one native plane region." #[must_use] fn with_stage_samples(self, plane: PlaneId, region: PlaneRect) -> Self => self.stages(StageSelection { plane, region, operation: None });
+        "Captures stages and prediction operands for one native plane sample.\n\n# Errors\nReturns a geometry error if the sample rectangle cannot be represented." fn with_prediction_sample(self, plane: PlaneId, x: usize, y: usize) -> Result<Self, splot_recon::ReconError> => self.sample(plane, x, y, D::Prediction);
+        "Captures stages and inverse-transform operands of one luma sample.\n\n# Errors\nReturns a geometry error if the sample rectangle cannot be represented." fn with_residual_sample(self, plane: PlaneId, x: usize, y: usize) -> Result<Self, splot_recon::ReconError> => self.sample(plane, x, y, D::Residual);
+        "Captures § 7.14.3 luma prediction, signed residual and reconstruction at one point.\n\n# Errors\nReturns a geometry error if the sample rectangle cannot be represented." fn with_reconstruction_sample(self, plane: PlaneId, x: usize, y: usize) -> Result<Self, splot_recon::ReconError> => self.sample(plane, x, y, D::Reconstruction);
+        "Captures § 7.19 CCSO branch and luma dependencies of one native plane sample.\n\n# Errors\nReturns a geometry error if the sample rectangle cannot be represented." fn with_ccso_sample(self, plane: PlaneId, x: usize, y: usize) -> Result<Self, splot_recon::ReconError> => self.sample(plane, x, y, D::Ccso);
+    }
+}
 
 pub_enums! {
     /// Sample boundaries in the AV2 decoder.
@@ -192,10 +223,17 @@ pub(crate) fn selected_plane() -> Option<PlaneId> {
 }
 #[inline]
 pub(crate) fn prediction(observe: impl FnOnce(super::operands::Selection<'_>)) {
+    selection(D::Prediction, observe);
+}
+
+pub(crate) fn selection(stage: D, observe: impl FnOnce(super::operands::Selection<'_>)) {
     if is_active() {
         RECON_CAPTURE.with_borrow(|state| {
             if let Some(state) = state.as_ref()
-                && state.request.stage_samples.is_some_and(|s| s.prediction)
+                && state
+                    .request
+                    .stage_samples
+                    .is_some_and(|s| s.operation == Some(stage))
                 && let Some((plane, point)) = state.stage_region()
             {
                 observe(super::operands::Selection {
@@ -251,6 +289,15 @@ pub(crate) fn skip_inter_residual(
 }
 pub(crate) fn skip_residual(plane: PlaneId, rect: Option<PlaneRect>) {
     transform_samples(D::Residual, plane, rect, false, |_, _| Some(0));
+    if plane == PlaneId::Y
+        && let Some(rect) = rect
+    {
+        selection(D::Residual, |s| {
+            if s.plane == plane && s.inside(rect) {
+                s.skip_residual(rect);
+            }
+        });
+    }
 }
 pub(crate) fn surface_prediction<T: ReconSample>(
     sink: &CurrentFrameSurface<'_, '_, T>,

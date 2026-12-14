@@ -4,13 +4,17 @@
 //! Bounded observations of the streaming decoder's partition and block walk.
 
 mod entropy;
+mod filtering;
 mod operands;
 mod prediction;
+mod residual;
 pub(crate) mod stages;
 mod transform;
 pub use entropy::*;
+pub use filtering::*;
 pub use operands::*;
 pub use prediction::*;
+pub use residual::*;
 pub use stages::{DecodeStage, StageEvidence, StageEvidenceStatus};
 pub use transform::{
     BlockCoefficientDomain, BlockCoefficientMatrix, BlockCoefficientQuantization,
@@ -73,7 +77,7 @@ impl BlockEvidenceKind {
 }
 pub_structs! {
     #[derive(Clone, Copy)]
-    struct StageSelection { plane: PlaneId, region: PlaneRect, prediction: bool }
+    struct StageSelection { plane: PlaneId, region: PlaneRect, operation: Option<DecodeStage> }
     /// Selects coded frames for one decode session.
     pub struct BlockEvidenceRequest {
         matches_coded: Box<dyn Fn(ObuLocation) -> bool + Send + Sync>, region: Option<PlaneRect>,
@@ -110,6 +114,7 @@ pub_structs! {
         pub status: BlockEvidenceStatus, pub frame: Option<BlockEvidenceFrame>,
         pub records: Vec<BlockEvidenceRecord>, pub coefficients: Option<BlockTransformCoefficients>,
         pub stages: Vec<StageEvidence>, pub prediction: Option<PredictionEvidence>,
+        pub residual: Option<ResidualEvidence>, pub calculation: Option<SampleCalculation>,
         pub entropy: Option<BlockEntropyEvidence>,
     }
     #[derive(Default)]
@@ -118,7 +123,8 @@ pub_structs! {
         remaining_bytes: usize, walking: bool, entropy: Option<BlockEntropyEvidence>,
         stopped: Option<BlockEvidenceStatus>, finished: bool, records: Vec<BlockEvidenceRecord>,
         coefficients: Option<BlockTransformCoefficients>, stages: Option<stages::StageSamples>,
-        prediction: Option<PredictionEvidence>, stage_depth: Option<BitDepth>,
+        prediction: Option<PredictionEvidence>, residual: Option<ResidualEvidence>,
+        ccso: Option<CcsoEvidence>, stage_depth: Option<BitDepth>,
         reports: VecDeque<BlockEvidenceReport>, last_report: Option<BlockEvidenceReport>,
     }
     pub(crate) struct BlockEvidenceState {
@@ -145,7 +151,6 @@ impl BlockEvidenceRequest {
         fn reset_mode(mut self, kind: BlockEvidenceKind) -> Self => {
             self.kind = kind; self.transform_details = None; self.transform_coefficients = false; self.stage_samples = None; self.entropy = None; self
         };
-        fn stages(self, selection: StageSelection) -> Self => Self { stage_samples: Some(selection), ..self.reset_mode(K::Stages) };
         /// Selects at most `frames` matching coded frames in decode order.
         #[must_use] pub const fn with_frame_limit(mut self, frames: NonZeroUsize) -> Self => { self.frame_limit = frames; self };
         /// Collects entropy symbols from one exact block or transform scope.
@@ -156,8 +161,6 @@ impl BlockEvidenceRequest {
     pub_getters! {
         "Selects which records consume the budget." #[must_use] fn with_kind(self, kind: BlockEvidenceKind) -> Self => self.reset_mode(kind);
         "Selects one transform and includes its details." #[must_use] fn with_transform_details(self, transform: BlockTransformId) -> Self => Self { transform_details: Some(transform), ..self.reset_mode(K::Transforms) };
-        "Captures sample stages for one native plane region." #[must_use] fn with_stage_samples(self, plane: PlaneId, region: PlaneRect) -> Self => self.stages(StageSelection { plane, region, prediction: false });
-        "Captures stages and prediction operands for one native plane sample.\n\n# Errors\nReturns a geometry error if the sample rectangle cannot be represented." fn with_prediction_sample(self, plane: PlaneId, x: usize, y: usize) -> Result<Self, splot_recon::ReconError> => Ok(self.stages(StageSelection { plane, region: PlaneRect::new(x, y, 1, 1)?, prediction: true }));
         "Selects one transform and includes its exact coefficient grids." #[must_use] fn with_transform_coefficients(self, transform: BlockTransformId) -> Self => Self { transform_coefficients: true, ..self.with_transform_details(transform) };
         "Cancels capture when the predicate returns true." #[must_use] fn with_cancellation(self, cancelled: impl Fn() -> bool + Send + Sync + 'static) -> Self => Self { cancelled: Some(Box::new(cancelled)), ..self };
     }
@@ -235,12 +238,23 @@ impl BlockEvidenceState {
                 _ => Vec::new(),
             };
             let prediction = st.prediction.take().filter(|_| status == S::Complete && stages.iter().any(|item| item.stage == DecodeStage::Prediction && item.status == StageEvidenceStatus::Applied && item.samples.len() == 1));
-            if self.request.stage_samples.is_some_and(|sel| sel.prediction) && prediction.is_none() && status == S::Complete { status = S::Unavailable; }
-            let mut report = BlockEvidenceReport { status, frame, records, coefficients, stages, prediction, entropy };
+            let residual = st.residual.take().filter(|ev| status == S::Complete && stages.iter().any(|item| ev.matches(item)));
+            let operation = self.request.stage_samples.and_then(|sel| sel.operation);
+            let calculation = st.finish_calculation(operation, &stages, &mut status);
+            if status == S::Complete
+                && match operation {
+                    Some(DecodeStage::Prediction) => prediction.is_none(),
+                    Some(DecodeStage::Residual) => residual.is_none(),
+                    _ => false,
+                }
+            {
+                status = S::Unavailable;
+            }
+            let mut report = BlockEvidenceReport { status, frame, records, coefficients, stages, prediction, residual, calculation, entropy };
             st.finished = session_ended || st.frames_selected == self.request.frame_limit.get() || !matches!(status, S::Complete | S::Unavailable);
             if !st.finished {
                 if st.reports.try_reserve(1).is_ok() { st.reports.push_back(report); return; }
-                st.finished = true; report.status = S::AllocationFailed; report.prediction = None;
+                st.finished = true; report.status = S::AllocationFailed; report.prediction = None; report.residual = None; report.calculation = None;
             }
             st.last_report = Some(report);
         };

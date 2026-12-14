@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.7.0](https://github.com/splotlabs/splot/compare/v0.6.0...v0.7.0) - 2026-12-14
+
+### Added
+
+- *(decode)* capture selected reconstruction and CCSO arithmetic ([#2422](https://github.com/splotlabs/splot/pull/2422))
+- *(decode)* expose inverse DCT operands for a selected residual sample ([#2421](https://github.com/splotlabs/splot/pull/2421))
+
+### Other
+
+- *(decode)* batch unnumbered superblocks at tile row boundaries ([#2419](https://github.com/splotlabs/splot/pull/2419))
+- *(decode)* adopt sentinel-padded MiGrid and unified inline 1T tile execution (Pass 3 Phase 5) ([#2416](https://github.com/splotlabs/splot/pull/2416))
+
 ## [0.6.0](https://github.com/splotlabs/splot/compare/v0.5.0...v0.6.0) - 2026-12-14
 
 ### Added
