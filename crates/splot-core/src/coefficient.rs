@@ -5,19 +5,14 @@
 
 /// Number of luma significant-neighbour samples in § 8.3.2 context derivation.
 pub const SIG_REF_DIFF_OFFSET_NUM: usize = 5;
-
 /// Low-frequency luma 2D context-band base, used by the § 8.3.2 non-2D branch.
 pub const LF_SIG_COEF_CONTEXTS_2D: usize = 21;
-
 /// Number of `coeff_br` symbols; each adds `0..=2` to the base level (§ 5.20.7.27).
 pub const COEFF_BASE_RANGE: u32 = 3;
-
 /// Low-frequency base-level threshold for reading `coeff_br` (§ 5.20.7.27).
 pub const LF_NUM_BASE_LEVELS: u32 = 4;
-
 /// High-frequency base-level threshold for reading `coeff_br` (§ 5.20.7.27), distinct from [`LF_NUM_BASE_LEVELS`].
 pub const NUM_BASE_LEVELS: u32 = 2;
-
 #[cfg(test)]
 mod tests {
     use super::*;

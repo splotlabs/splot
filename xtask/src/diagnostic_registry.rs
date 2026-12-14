@@ -15,117 +15,88 @@ use crate::util::{
     read_text,
 };
 
-const DIAGNOSTICS_DOC: &str = "docs/DIAGNOSTICS.md";
+const DOC: &str = "docs/DIAGNOSTICS.md";
+type Reg = (
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    bool,
+);
+const REGISTRIES: &[Reg] = &[
+    (
+        "validator",
+        &["crates/splot-validate/src"],
+        "<!-- validator-diagnostics-registry:begin -->",
+        "<!-- validator-diagnostics-registry:end -->",
+        None,
+        true,
+    ),
+    (
+        "decoder",
+        &[
+            "crates/splot-cli/src/commands/decode.rs",
+            "crates/splot-decode/src",
+        ],
+        "<!-- decoder-diagnostics-registry:begin -->",
+        "<!-- decoder-diagnostics-registry:end -->",
+        Some("decode/"),
+        false,
+    ),
+];
 
-struct RegistryConfig {
-    owner: &'static str,
-    source_roots: &'static [&'static str],
-    doc: &'static str,
-    begin_marker: &'static str,
-    end_marker: &'static str,
-    required_prefix: Option<&'static str>,
-    skip_standalone_tests: bool,
-}
-
-const VALIDATOR_REGISTRY: RegistryConfig = RegistryConfig {
-    owner: "validator",
-    source_roots: &["crates/splot-validate/src"],
-    doc: DIAGNOSTICS_DOC,
-    begin_marker: "<!-- validator-diagnostics-registry:begin -->",
-    end_marker: "<!-- validator-diagnostics-registry:end -->",
-    required_prefix: None,
-    skip_standalone_tests: true,
-};
-
-const DECODER_REGISTRY: RegistryConfig = RegistryConfig {
-    owner: "decoder",
-    source_roots: &[
-        "crates/splot-cli/src/commands/decode.rs",
-        "crates/splot-decode/src",
-    ],
-    doc: DIAGNOSTICS_DOC,
-    begin_marker: "<!-- decoder-diagnostics-registry:begin -->",
-    end_marker: "<!-- decoder-diagnostics-registry:end -->",
-    required_prefix: Some("decode/"),
-    skip_standalone_tests: false,
-};
-
-const REGISTRIES: &[RegistryConfig] = &[VALIDATOR_REGISTRY, DECODER_REGISTRY];
-
-/// Entry point for `cargo xtask check-diagnostic-registry`.
 pub(crate) fn check_diagnostic_registry(root: &Path) -> Result<()> {
-    let problems: Vec<String> = REGISTRIES
+    let probs: Vec<String> = REGISTRIES
         .iter()
-        .filter_map(|r| check_one_registry(root, r).err().map(|e| e.to_string()))
+        .filter_map(|r| check_one(root, r).err().map(|e| e.to_string()))
         .collect();
-    fail_if_nonempty("", &problems, "diagnostic registry out of sync")
+    fail_if_nonempty("", &probs, "diagnostic registry out of sync")
 }
 
-fn check_one_registry(root: &Path, registry: &RegistryConfig) -> Result<()> {
-    let emitted = emitted_ids_for(root, registry)?;
-    let documented = documented_ids_for(root, registry)?;
-    let (undocumented, unemitted) = classify(&emitted, &documented);
-    if undocumented.is_empty() && unemitted.is_empty() {
+fn check_one(root: &Path, r: &Reg) -> Result<()> {
+    let (owner, roots, begin, end, _, _) = *r;
+    let emitted = emitted_ids_for(root, r)?;
+    let doc = read_text(&root.join(DOC))?;
+    let region = extract_marker_region(&doc, begin, end).with_context(|| format!("in {DOC}"))?;
+    let documented = backtick_ids_for(r, region)?;
+    let undoc: Vec<_> = emitted.difference(&documented).cloned().collect();
+    let unemit: Vec<_> = documented.difference(&emitted).cloned().collect();
+    if undoc.is_empty() && unemit.is_empty() {
         eprintln!(
-            "check-diagnostic-registry: {} ok ({} ids)",
-            registry.owner,
+            "check-diagnostic-registry: {owner} ok ({} ids)",
             emitted.len()
         );
         return Ok(());
     }
-    let sources = registry.source_roots.join(", ");
-    for id in &undocumented {
-        eprintln!(
-            "diagnostic registry: {} rule id `{id}` is present in {sources} but not documented between the registry markers in {}",
-            registry.owner, registry.doc
-        );
+    let srcs = roots.join(", ");
+    for id in &undoc {
+        eprintln!("diagnostic registry: {owner} `{id}` in {srcs} missing from {DOC}");
     }
-    for id in &unemitted {
-        eprintln!(
-            "diagnostic registry: {} rule id `{id}` is documented in {} but not present in {sources} source",
-            registry.owner, registry.doc
-        );
+    for id in &unemit {
+        eprintln!("diagnostic registry: {owner} `{id}` in {DOC} missing from {srcs}");
     }
     bail!(
-        "{} diagnostic registry out of sync: {} undocumented, {} unemitted; update the registry tables in {} (between the markers) or the source",
-        registry.owner,
-        undocumented.len(),
-        unemitted.len(),
-        registry.doc
+        "{owner} diagnostic registry out of sync: {} undocumented, {} unemitted; update {DOC}",
+        undoc.len(),
+        unemit.len()
     )
 }
 
-fn classify(
-    emitted: &BTreeSet<String>,
-    documented: &BTreeSet<String>,
-) -> (Vec<String>, Vec<String>) {
-    (
-        emitted.difference(documented).cloned().collect(),
-        documented.difference(emitted).cloned().collect(),
-    )
-}
-
-fn emitted_ids_for(root: &Path, registry: &RegistryConfig) -> Result<BTreeSet<String>> {
+fn emitted_ids_for(root: &Path, r: &Reg) -> Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
-    for rel_root in registry.source_roots {
-        let source_root = root.join(rel_root);
-        if !source_root.exists() {
-            bail!(
-                "{} diagnostic source root does not exist: {}",
-                registry.owner,
-                display_path(root, &source_root)
-            );
+    for rel in r.1 {
+        let src = root.join(rel);
+        if !src.exists() {
+            bail!("{} source root missing: {}", r.0, display_path(root, &src));
         }
-        let files = if source_root.is_file() {
-            vec![source_root.clone()]
+        let files = if src.is_file() {
+            vec![src.clone()]
         } else {
-            collect_files(&source_root, &["rs"])?
+            collect_files(&src, &["rs"])?
         };
         for path in files {
-            if registry.skip_standalone_tests
-                && source_root.is_dir()
-                && is_standalone_test_source(&source_root, &path)
-            {
+            if r.5 && src.is_dir() && is_standalone_test(&src, &path) {
                 continue;
             }
             let text = read_text(&path)?;
@@ -133,9 +104,9 @@ fn emitted_ids_for(root: &Path, registry: &RegistryConfig) -> Result<BTreeSet<St
                 continue;
             }
             let origin = format!("source {}", display_path(root, &path));
-            for literal in extract_rust_strings(strip_test_modules(&text), true) {
-                if accepts_registry_id(registry, &literal, &origin)? {
-                    ids.insert(literal);
+            for lit in extract_rust_strings(strip_test_modules(&text), true) {
+                if accepts(r, &lit, &origin)? {
+                    ids.insert(lit);
                 }
             }
         }
@@ -143,59 +114,48 @@ fn emitted_ids_for(root: &Path, registry: &RegistryConfig) -> Result<BTreeSet<St
     Ok(ids)
 }
 
-fn is_standalone_test_source(src_root: &Path, path: &Path) -> bool {
+fn is_standalone_test(src_root: &Path, path: &Path) -> bool {
     path.strip_prefix(src_root)
         .unwrap_or(path)
         .components()
-        .any(|c| c.as_os_str().to_str() == Some("tests"))
+        .any(|c| c.as_os_str() == "tests")
 }
 
-fn documented_ids_for(root: &Path, registry: &RegistryConfig) -> Result<BTreeSet<String>> {
-    let text = read_text(&root.join(registry.doc))?;
-    let region = extract_marker_region(&text, registry.begin_marker, registry.end_marker)
-        .with_context(|| format!("in {}", registry.doc))?;
-    backtick_ids_for(registry, region)
-}
-
-fn is_registry_id(s: &str) -> bool {
-    is_diagnostic_id(s) && s.matches('/').count() == 1
-}
-
-fn accepts_registry_id(registry: &RegistryConfig, s: &str, origin: &str) -> Result<bool> {
-    if !is_registry_id(s) {
+fn accepts(r: &Reg, s: &str, origin: &str) -> Result<bool> {
+    if !(is_diagnostic_id(s) && s.matches('/').count() == 1) {
         return Ok(false);
     }
-    if let Some(prefix) = registry.required_prefix
-        && !s.starts_with(prefix)
+    if let Some(p) = r.4
+        && !s.starts_with(p)
     {
         bail!(
-            "{} diagnostic registry: rule id `{s}` in {origin} must use `{prefix}` prefix",
-            registry.owner
+            "{} diagnostic registry: rule id `{s}` in {origin} must use `{p}` prefix",
+            r.0
         );
     }
     Ok(true)
 }
 
-/// Returns the slice of `text` before the first inline top-level `#[cfg(test)]` module.
 pub(crate) fn strip_test_modules(text: &str) -> &str {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    for line in text.split_inclusive('\n') {
-        lines.push((start, line));
-        start += line.len();
-    }
+    let mut off = 0;
+    let lines: Vec<_> = text
+        .split_inclusive('\n')
+        .map(|l| {
+            let s = off;
+            off += l.len();
+            (s, l)
+        })
+        .collect();
     for (i, &(offset, line)) in lines.iter().enumerate() {
         if line.trim() != "#[cfg(test)]" {
             continue;
         }
         for &(_, next) in &lines[i + 1..] {
-            let trimmed = next.trim();
-            if trimmed.is_empty() || trimmed.starts_with("#[") {
+            let t = next.trim();
+            if t.is_empty() || t.starts_with("#[") {
                 continue;
             }
-            if (trimmed.starts_with("mod ") || trimmed.starts_with("pub mod "))
-                && !trimmed.ends_with(';')
-            {
+            if (t.starts_with("mod ") || t.starts_with("pub mod ")) && !t.ends_with(';') {
                 return &text[..offset];
             }
             break;
@@ -204,16 +164,13 @@ pub(crate) fn strip_test_modules(text: &str) -> &str {
     text
 }
 
-fn backtick_ids_for(registry: &RegistryConfig, region: &str) -> Result<BTreeSet<String>> {
-    let (mut ids, mut rest) = (BTreeSet::new(), region);
+fn backtick_ids_for(r: &Reg, mut rest: &str) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
     while let Some(open) = rest.find('`') {
         let after = &rest[open + 1..];
-        let Some(close) = after.find('`') else {
-            break;
-        };
-        let token = &after[..close];
-        if accepts_registry_id(registry, token, registry.doc)? {
-            ids.insert(token.to_owned());
+        let Some(close) = after.find('`') else { break };
+        if accepts(r, &after[..close], DOC)? {
+            ids.insert(after[..close].to_owned());
         }
         rest = &after[close + 1..];
     }
@@ -223,34 +180,15 @@ fn backtick_ids_for(registry: &RegistryConfig, region: &str) -> Result<BTreeSet<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::temp_root;
+    use crate::util::TestDir;
 
     fn ids(code: &str) -> Vec<String> {
         extract_rust_strings(code, true)
     }
 
-    fn write_decoder_fixture(root: &Path, source: &str, rows: &str) {
-        let src = root.join(DECODER_REGISTRY.source_roots[0]);
-        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
-        std::fs::write(src, source).unwrap();
-        for dir in &DECODER_REGISTRY.source_roots[1..] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
-        }
-        let doc = root.join(DIAGNOSTICS_DOC);
-        std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
-        std::fs::write(
-            doc,
-            format!(
-                "{}\n{rows}\n{}\n",
-                DECODER_REGISTRY.begin_marker, DECODER_REGISTRY.end_marker
-            ),
-        )
-        .unwrap();
-    }
-
     #[test]
     fn scanner_and_strip_test_modules() {
-        for (code, expected) in [
+        for (c, exp) in [
             (r#"d("ops/foo"); d("brt/bar");"#, vec!["ops/foo", "brt/bar"]),
             ("// \"ops/foo\"\nd(\"brt/bar\");", vec!["brt/bar"]),
             ("/// see \"ops/foo\"\nd(\"brt/bar\");", vec!["brt/bar"]),
@@ -265,7 +203,7 @@ mod tests {
             ),
             (r#"if c == '/' { d("ops/foo"); }"#, vec!["ops/foo"]),
         ] {
-            assert_eq!(ids(code), expected, "{code}");
+            assert_eq!(ids(c), exp, "{c}");
         }
         let esc = ids(r#"d("a\"b"); d("ops/foo");"#);
         assert!(esc.len() == 2 && esc.contains(&"ops/foo".to_owned()));
@@ -281,44 +219,29 @@ mod tests {
 
     #[test]
     fn grammar_regions_generated_and_classify() {
-        for good in [
+        let val = &REGISTRIES[0];
+        for g in [
             "ops/inherited-op-index-out-of-range",
             "bitstream/parse-error",
         ] {
-            assert!(is_registry_id(good));
+            assert!(accepts(val, g, "t").unwrap());
         }
-        for bad in [
+        for b in [
             "sequence-header/timing-",
             "parse-error",
             "a/b/c",
             "Ops/Foo",
             "ops//foo",
         ] {
-            assert!(!is_registry_id(bad));
+            assert!(!accepts(val, b, "t").unwrap());
         }
-        let (b, e) = (
-            VALIDATOR_REGISTRY.begin_marker,
-            VALIDATOR_REGISTRY.end_marker,
-        );
+        let (b, e) = (val.2, val.3);
         let doc = format!("x `ops/before`\n{b}\n`ops/foo` `brt/bar`\n{e}\ny `ops/after`\n");
-        let found = backtick_ids_for(
-            &VALIDATOR_REGISTRY,
-            extract_marker_region(&doc, b, e).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            found,
-            BTreeSet::from(["brt/bar".to_owned(), "ops/foo".to_owned()])
-        );
-        let row_doc = format!("{b}\n| `ops/foo` | error | 6.10.2 | syntax thing |\n{e}\n");
-        assert_eq!(
-            backtick_ids_for(
-                &VALIDATOR_REGISTRY,
-                extract_marker_region(&row_doc, b, e).unwrap()
-            )
-            .unwrap(),
-            BTreeSet::from(["ops/foo".to_owned()])
-        );
+        let got = backtick_ids_for(val, extract_marker_region(&doc, b, e).unwrap()).unwrap();
+        assert_eq!(got, BTreeSet::from(["brt/bar".into(), "ops/foo".into()]));
+        let row = format!("{b}\n| `ops/foo` | error | 6.10.2 | syntax |\n{e}\n");
+        let got = backtick_ids_for(val, extract_marker_region(&row, b, e).unwrap()).unwrap();
+        assert_eq!(got, BTreeSet::from(["ops/foo".into()]));
         for bad in [
             "no markers",
             &format!("{b}\nonly begin"),
@@ -330,26 +253,22 @@ mod tests {
             "// SPDX-License-Identifier: x\n//! @generated by `cargo xtask gen-explain`\n"
         ));
         assert!(!is_generated_source("fn f() { d(\"ops/foo\"); }\n"));
-        let a = BTreeSet::from(["a/x".to_owned(), "a/y".to_owned()]);
-        let c = BTreeSet::from(["a/y".to_owned(), "a/z".to_owned()]);
-        assert_eq!(
-            classify(&a, &c),
-            (vec!["a/x".to_owned()], vec!["a/z".to_owned()])
-        );
-        let (undoc, unemit) = classify(&a, &a);
-        assert!(undoc.is_empty() && unemit.is_empty());
     }
 
     #[test]
     fn decoder_registry_and_real_validate_source() {
-        let root = temp_root("decoder-reg").unwrap();
-        write_decoder_fixture(
-            &root,
+        let (val, dec) = (&REGISTRIES[0], &REGISTRIES[1]);
+        let dir = TestDir::new("decoder-reg", &[("crates/splot-decode/src/.keep", "")]);
+        let w = |src: &str, rows: &str| {
+            dir.write(dec.1[0], src);
+            dir.write(DOC, format!("{}\n{rows}\n{}\n", dec.2, dec.3));
+        };
+        w(
             r#"const R: &str = "decode/unsupported-feature";"#,
             "`decode/unsupported-feature`",
         );
-        check_one_registry(&root, &DECODER_REGISTRY).unwrap();
-        for (src, rows, needles) in [
+        check_one(&dir, dec).unwrap();
+        for (src, rows, ns) in [
             (
                 r#"const R: &str = "decode/resource-limit";"#,
                 "`decode/unsupported-feature`",
@@ -358,56 +277,48 @@ mod tests {
             (
                 r#"const R: &str = "decode/unsupported-feature";"#,
                 "`decode/unsupported-feature` `decode/resource-limit`",
-                &["0 undocumented", "1 unemitted"][..],
+                &["0 undocumented", "1 unemitted"],
             ),
             (
                 r#"const R: &str = "validator/not-decoder";"#,
                 "",
-                &["validator/not-decoder", "must use `decode/` prefix"][..],
+                &["validator/not-decoder", "must use `decode/` prefix"],
             ),
             (
                 r#"const R: &str = "decode/unsupported-feature";"#,
                 "`decode/unsupported-feature` `validator/not-decoder`",
-                &["validator/not-decoder", "must use `decode/` prefix"][..],
+                &["validator/not-decoder", "must use `decode/` prefix"],
             ),
         ] {
-            write_decoder_fixture(&root, src, rows);
-            let msg = check_one_registry(&root, &DECODER_REGISTRY)
-                .unwrap_err()
-                .to_string();
-            for n in needles {
+            w(src, rows);
+            let msg = check_one(&dir, dec).unwrap_err().to_string();
+            for n in ns {
                 assert!(msg.contains(n), "expected `{n}` in `{msg}`");
             }
         }
-        std::fs::remove_dir_all(&root).unwrap();
-
-        let split = temp_root("split-tests").unwrap();
-        let src = split.join(VALIDATOR_REGISTRY.source_roots[0]);
-        std::fs::create_dir_all(src.join("validator/tests")).unwrap();
-        std::fs::write(src.join("real.rs"), r#"fn real() { d("ops/real"); }"#).unwrap();
-        std::fs::write(
-            src.join("validator/tests/fake.rs"),
-            r#"fn t() { d("ops/test-only"); }"#,
-        )
-        .unwrap();
-        assert_eq!(
-            emitted_ids_for(&split, &VALIDATOR_REGISTRY).unwrap(),
-            BTreeSet::from(["ops/real".to_owned()])
+        let split = TestDir::new(
+            "split-tests",
+            &[
+                (
+                    "crates/splot-validate/src/real.rs",
+                    r#"fn real() { d("ops/real"); }"#,
+                ),
+                (
+                    "crates/splot-validate/src/validator/tests/fake.rs",
+                    r#"fn t() { d("ops/test-only"); }"#,
+                ),
+            ],
         );
-        std::fs::remove_dir_all(&split).unwrap();
-
+        assert_eq!(
+            emitted_ids_for(&split, val).unwrap(),
+            BTreeSet::from(["ops/real".into()])
+        );
         let p = Path::new("crates/splot-validate/src");
-        assert!(is_standalone_test_source(
-            p,
-            &p.join("validator/tests/fake.rs")
-        ));
-        assert!(!is_standalone_test_source(p, &p.join("contest/fake.rs")));
-
-        let emitted =
-            emitted_ids_for(&crate::workspace_root().unwrap(), &VALIDATOR_REGISTRY).unwrap();
-        assert!(emitted.contains("bitstream/parse-error"));
+        assert!(is_standalone_test(p, &p.join("validator/tests/fake.rs")));
+        assert!(!is_standalone_test(p, &p.join("contest/fake.rs")));
+        let emitted = emitted_ids_for(&crate::workspace_root().unwrap(), val).unwrap();
+        assert!(emitted.contains("bitstream/parse-error") && emitted.len() >= 120);
         assert!(emitted.contains("ops/inherited-op-index-out-of-range"));
-        assert!(emitted.len() >= 120);
         assert!(!emitted.contains("obu-header/x") && !emitted.contains("sequence-header/timing-"));
     }
 }

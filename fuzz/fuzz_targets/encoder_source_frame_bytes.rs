@@ -19,7 +19,11 @@ fuzz_target!(|data: &[u8]| {
     let (a, rest) = rest.split_at(rest.len() / 3);
     let (b, c) = rest.split_at(rest.len() / 2);
     let frame = if flags & 2 == 0 {
-        SourceFrame::from_u8(&config, 0, [(a, strides[0]), (b, strides[1]), (c, strides[2])])
+        SourceFrame::from_u8(
+            &config,
+            0,
+            [(a, strides[0]), (b, strides[1]), (c, strides[2])],
+        )
     } else {
         let words = |bytes: &[u8]| -> Vec<u16> {
             bytes

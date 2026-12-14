@@ -14,11 +14,11 @@ use common::{
 };
 use splot_core::annexb::parse_annex_b_obus;
 use splot_core::bitio::BitReader;
-use splot_core::headers::sequence::{ProfileIdc, parse_sequence_header};
+use splot_core::headers::sequence::parse_sequence_header;
 use splot_core::obu::{ObuHeader, read_obu_header_from_slice};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
-use splot_core::write::{BitWriter, seq_tile::write_sequence_header};
+use splot_core::write::BitWriter;
 use splot_decode::{
     DecodeContext, DecodeError, DecodeFrameReport, DecodeLimitThreshold, DecodeLimits,
     DecodeOptions, Decoder, DecoderSettings, EmbeddedLayerSelection, FrameDelay,
@@ -462,8 +462,7 @@ fn reject_invalid_selections_excess_ids_dependencies_profile_and_missing_lcr() {
         .find(|o| o.header.obu_type == ObuType::SequenceHeader)
         .unwrap()
         .payload;
-    let mut seq =
-        parse_sequence_header(&mut BitReader::new(seq_payload, ByteOffset::new(0))).unwrap();
+    let seq = parse_sequence_header(&mut BitReader::new(seq_payload, ByteOffset::new(0))).unwrap();
     let ref_bits = splot_core::headers::frame::ceil_log2(u32::from(
         seq.inter.as_ref().map_or(8, |i| i.num_ref_frames),
     ));
@@ -506,10 +505,18 @@ fn reject_invalid_selections_excess_ids_dependencies_profile_and_missing_lcr() {
         "acc={accepted:?} rej={rejected:?}"
     );
 
-    seq.general.seq_profile_idc = ProfileIdc::from_bits(0);
-    let mut seq_w = BitWriter::new();
-    write_sequence_header(&mut seq_w, &seq).unwrap();
-    let bad_seq = seq_w.into_bytes();
+    let mut bad_seq = obus
+        .iter()
+        .find(|o| o.header.obu_type == ObuType::SequenceHeader)
+        .unwrap()
+        .payload
+        .to_vec();
+    let mut r = BitReader::new(&bad_seq, ByteOffset::new(0));
+    let _ = r.read_uvlc().unwrap();
+    let start = r.consumed_bits() as usize;
+    for bit in start..start + 5 {
+        bad_seq[bit / 8] &= !(1u8 << (7 - (bit % 8)));
+    }
     let mut bad_profile = BitWriter::new();
     for obu in &obus {
         let payload = if obu.header.obu_type == ObuType::SequenceHeader {

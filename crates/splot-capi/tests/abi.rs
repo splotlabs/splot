@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Drives the C ABI the way a C host does and checks the pictures against
+//! Drives the C ABI like a C host and checks parity against the Rust decoder.
 
 #![allow(unsafe_code)]
 #![expect(clippy::unwrap_used, clippy::panic)]
 
-use core::ptr;
+mod common;
+use common::{
+    ATLAS, SIDECAR, append, batch_raw, collect_pictures, collect_units, default_settings, get_pic,
+    open_with, send_null, units, unref, wait_pic, zero_pic,
+};
 
+use core::mem::{MaybeUninit, offset_of, zeroed};
+use core::ptr;
 use splot_capi::*;
-use splot_core::stream_reader::TemporalUnitReader;
 use splot_decode::{
     DataProps, DecodeContext, DecodeOptions, DecodeRuntimeConfig, Decoder, DecoderSettings,
-    OperatingPointSelection, Picture, PictureSamples, PlaneId, SendStatus, ThreadCount,
+    EmbeddedLayerSelection, ExtendedLayerSelection, OperatingPointSelection, PictureSamples,
+    PlaneId, SendStatus, TemporalLayerSelection, ThreadCount,
 };
 
 const FIXTURES: &[&[u8]] = &[
@@ -25,280 +31,171 @@ const FIXTURES: &[&[u8]] = &[
     ),
     include_bytes!("../../../tests/conformance/vectors/valid/syn-crop-intra-64x64-q80.ivf"),
 ];
-
-const ATLAS: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/needs-external-hls/syn-atlas-global-local-id-scope-8bit.obu"
-);
-
 const FILM_GRAIN: &[u8] =
     include_bytes!("../../../tests/conformance/vectors/valid/syn-filmgrain-intra-64x64.ivf");
 
-fn units(stream: &[u8]) -> Vec<Vec<u8>> {
-    let mut reader = TemporalUnitReader::new(stream);
-    let mut units = Vec::new();
-    while let Some(unit) = reader.next_temporal_unit().unwrap() {
-        units.push(unit.bytes.to_vec());
-    }
-    units
-}
-
-fn append(picture: &SplotPicture, out: &mut Vec<u8>) {
-    let bytes = (picture.bit_depth as usize).div_ceil(8);
-    for plane in &picture.planes {
-        if plane.data.is_null() {
-            assert_eq!((plane.stride, plane.width, plane.height), (0, 0, 0));
-            continue;
-        }
-        assert_eq!(plane.data.addr() % bytes, 0);
-        assert_eq!(plane.stride % 64, 0);
-        let row_bytes = plane.width as usize * bytes;
-        for row in 0..plane.height as usize {
-            let row = unsafe {
-                core::slice::from_raw_parts(
-                    plane.data.cast::<u8>().offset(row as isize * plane.stride),
-                    row_bytes,
-                )
-            };
-            out.extend_from_slice(row);
-        }
+fn mk_op(scope: u8, xlayer_id: u8, ops_id: u8, index: u8) -> SplotOperatingPoint {
+    SplotOperatingPoint {
+        scope,
+        xlayer_id,
+        ops_id,
+        index,
     }
 }
 
-fn pictures(stream: &[u8], threads: u32, skip_film_grain: u8) -> Vec<SplotPicture> {
-    let mut settings = SplotSettings {
-        n_threads: 0,
-        max_frames_in_flight: 0,
-        skip_film_grain: 1,
-        temporal_output_mask: 1,
-        embedded_output_mask: 1,
-        reserved0: 1,
-        extended_output_mask: 1,
-        operating_point: SplotOperatingPoint {
-            scope: 1,
-            xlayer_id: 1,
-            ops_id: 1,
-            index: 1,
-        },
-        reserved: [1; 20],
-    };
-    let mut decoder = ptr::null_mut();
+fn pictures(stream: &[u8], threads: u32, skip_fg: u8) -> Vec<SplotPicture> {
+    let mut s = MaybeUninit::<SplotSettings>::uninit();
+    let mut dec = ptr::null_mut();
     unsafe {
-        splot_default_settings(&raw mut settings);
-        settings.n_threads = threads;
-        settings.skip_film_grain = skip_film_grain;
-        assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
-        let pictures = collect_pictures(decoder, stream);
-        splot_flush(decoder);
-        splot_close(&raw mut decoder);
-        assert!(decoder.is_null());
-        pictures
+        s.as_mut_ptr().write_bytes(1, 1);
+        splot_default_settings(s.as_mut_ptr());
+        let mut s = s.assume_init();
+        (s.n_threads, s.skip_film_grain) = (threads, skip_fg);
+        assert_eq!(splot_open(&raw mut dec, &raw const s), SPLOT_OK);
+        let pics = collect_pictures(dec, stream);
+        splot_flush(dec);
+        splot_close(&raw mut dec);
+        assert!(dec.is_null());
+        pics
     }
 }
 
-fn collect_pictures(decoder: *mut SplotDecoder, stream: &[u8]) -> Vec<SplotPicture> {
-    unsafe {
-        let mut pictures = Vec::new();
-        let mut take = |decoder| loop {
-            let mut picture = core::mem::zeroed::<SplotPicture>();
-            match splot_get_picture(decoder, &raw mut picture) {
-                SPLOT_OK => pictures.push(picture),
-                SPLOT_EAGAIN | SPLOT_EOF => break,
-                error => panic!("splot_get_picture failed: {error}"),
-            }
-        };
-        for (index, unit) in units(stream).iter().enumerate() {
-            let props = SplotDataProps {
-                pts: index as i64 * 100,
-                duration: 100,
-                user_data: index as u64,
-            };
-            loop {
-                match splot_send_data(decoder, unit.as_ptr(), unit.len(), &raw const props) {
-                    SPLOT_OK => break,
-                    SPLOT_EAGAIN => take(decoder),
-                    error => panic!("splot_send_data failed: {error}"),
-                }
-            }
-            take(decoder);
-        }
-        splot_drain(decoder);
-        take(decoder);
-        let mut eof = core::mem::zeroed::<SplotPicture>();
-        assert_eq!(splot_get_picture(decoder, &raw mut eof), SPLOT_EOF);
-        pictures
-    }
-}
-
-fn decode(ivf: &[u8], threads: u32) -> (Vec<u8>, Vec<SplotDataProps>) {
-    let mut raw = Vec::new();
-    let mut props = Vec::new();
-    for picture in pictures(ivf, threads, 0) {
-        append(&picture, &mut raw);
-        props.push(picture.props);
-        assert_eq!(picture.film_grain_state, SplotFilmGrainState::None);
-        assert_eq!(picture.atlas_count, 0);
-        inspect_and_release(picture, |_| {});
-    }
-    (raw, props)
-}
-
-fn inspect_and_release(mut picture: SplotPicture, inspect: impl FnOnce(&SplotPicture)) {
-    inspect(&picture);
-    unsafe {
-        splot_picture_unref(&raw mut picture);
-        assert_eq!(picture.provenance, core::mem::zeroed());
-    }
-    assert!(picture.internal.is_null() && picture.planes[0].data.is_null());
-    assert_eq!(picture.atlas_count, 0);
+fn release_checked(mut pic: SplotPicture, f: impl FnOnce(&SplotPicture)) {
+    f(&pic);
+    unref(&mut pic);
+    assert!(pic.provenance == unsafe { zeroed() } && pic.internal.is_null());
+    assert!(pic.planes[0].data.is_null() && pic.atlas_count == 0);
 }
 
 fn query_view<T>(call: impl FnOnce(*mut T) -> core::ffi::c_int) -> (core::ffi::c_int, T) {
-    let mut out = core::mem::MaybeUninit::<T>::uninit();
+    let mut out = MaybeUninit::<T>::uninit();
     unsafe {
         out.as_mut_ptr().write_bytes(0xAA, 1);
-        let rc = call(out.as_mut_ptr());
-        (rc, out.assume_init())
+        (call(out.as_mut_ptr()), out.assume_init())
     }
 }
-
-fn query_atlas_info(
-    picture: *const SplotPicture,
-    index: usize,
-) -> (core::ffi::c_int, SplotAtlasInfo) {
-    query_view(|out| unsafe { splot_picture_atlas_info(picture, index, out) })
+fn q_info(p: *const SplotPicture, i: usize) -> (core::ffi::c_int, SplotAtlasInfo) {
+    query_view(|o| unsafe { splot_picture_atlas_info(p, i, o) })
 }
-
-fn query_atlas_segment(
-    picture: *const SplotPicture,
-    index: usize,
-    segment_index: usize,
-) -> (core::ffi::c_int, SplotAtlasSegment) {
-    query_view(|out| unsafe { splot_picture_atlas_segment(picture, index, segment_index, out) })
+fn q_seg(p: *const SplotPicture, i: usize, seg: usize) -> (core::ffi::c_int, SplotAtlasSegment) {
+    query_view(|o| unsafe { splot_picture_atlas_segment(p, i, seg, o) })
 }
-
-fn atlas_byte(value: u8) -> SplotAtlasByte {
+fn abyte(value: u8) -> SplotAtlasByte {
     SplotAtlasByte {
         present: true,
         value,
     }
 }
-
-fn atlas_info(picture: &SplotPicture, index: usize) -> SplotAtlasInfo {
-    let (rc, info) = query_atlas_info(picture, index);
+fn atlas_info(p: &SplotPicture, i: usize) -> SplotAtlasInfo {
+    let (rc, info) = q_info(p, i);
     assert_eq!(rc, SPLOT_OK);
     info
 }
-
-fn batch_raw(ivf: &[u8], skip_film_grain: bool) -> Vec<u8> {
-    let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-    let options = DecodeOptions::default().with_skip_film_grain(skip_film_grain);
-    let mut raw = Vec::new();
-    context.decode_raw_bytes(ivf, options, &mut raw).unwrap();
-    raw
+fn ref_pic(src: &SplotPicture) -> SplotPicture {
+    let mut out = zero_pic();
+    assert_eq!(unsafe { splot_picture_ref(&raw mut out, src) }, SPLOT_OK);
+    out
+}
+fn grain_pic(src: &SplotPicture) -> SplotPicture {
+    let mut out = zero_pic();
+    assert_eq!(unsafe { splot_apply_grain(&raw mut out, src) }, SPLOT_OK);
+    out
+}
+fn decode_layers(
+    su: &[Vec<u8>],
+    cfg: impl FnOnce(&mut SplotSettings),
+    mut inspect: impl FnMut(&SplotPicture),
+) {
+    let mut dec = open_with(|s| {
+        s.n_threads = 1;
+        cfg(s);
+    });
+    for mut p in collect_units(dec, su, false) {
+        inspect(&p);
+        unref(&mut p);
+    }
+    unsafe { splot_close(&raw mut dec) };
+}
+fn ctx1() -> DecodeContext {
+    DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap()
 }
 
 #[test]
-fn pictures_from_the_c_abi_match_the_batch_decoder() {
-    for fixture in FIXTURES {
-        let expected = batch_raw(fixture, false);
-        let unit_count = units(fixture).len() as u64;
+fn pictures_and_film_grain_match_batch_decoder() {
+    for fx in FIXTURES {
+        let (expected, n) = (batch_raw(fx, false), units(fx).len() as u64);
         for threads in [1, 4] {
-            let (raw, props) = decode(fixture, threads);
-            assert!(raw == expected, "{threads}-thread C ABI output diverged");
-            assert!(props.iter().all(|props| props.user_data < unit_count
-                && props.pts == props.user_data as i64 * 100
-                && props.duration == 100));
+            let (mut raw, mut props) = (Vec::new(), Vec::new());
+            for pic in pictures(fx, threads, 0) {
+                append(&pic, &mut raw);
+                props.push(pic.props);
+                assert!(pic.film_grain_state == SplotFilmGrainState::None && pic.atlas_count == 0);
+                release_checked(pic, |_| {});
+            }
+            assert!(raw == expected, "{threads}t C ABI diverged");
+            assert!(props.iter().all(|p| p.user_data < n
+                && p.pts == p.user_data as i64 * 100
+                && p.duration == 100));
         }
     }
-}
-
-#[test]
-fn skipped_film_grain_is_left_out_and_applied_on_request() {
-    let grained = batch_raw(FILM_GRAIN, false);
-    let clean = batch_raw(FILM_GRAIN, true);
+    let (grained, clean) = (batch_raw(FILM_GRAIN, false), batch_raw(FILM_GRAIN, true));
     assert!(clean != grained);
-    let apply_grain = |src: &SplotPicture| -> SplotPicture {
-        unsafe {
-            let mut out = core::mem::zeroed::<SplotPicture>();
-            assert_eq!(splot_apply_grain(&raw mut out, src), SPLOT_OK);
-            out
-        }
-    };
-    for (skip_film_grain, expected, expected_state) in [
+    for (skip, expected, state) in [
         (0, &grained, SplotFilmGrainState::Applied),
         (1, &clean, SplotFilmGrainState::Pending),
     ] {
-        let (mut decoded, mut applied, mut reapplied_raw) = (Vec::new(), Vec::new(), Vec::new());
-        for mut picture in pictures(FILM_GRAIN, 1, skip_film_grain) {
-            assert_eq!(picture.film_grain_state, expected_state);
-            append(&picture, &mut decoded);
-            unsafe {
-                assert_eq!(
-                    splot_apply_grain(&raw mut picture, &raw const picture),
-                    SPLOT_EINVAL
-                );
-                let mut with_grain = apply_grain(&picture);
-                assert_eq!(picture.film_grain_state, expected_state);
-                assert_eq!(with_grain.film_grain_state, SplotFilmGrainState::Applied);
-                assert_eq!(
-                    with_grain.planes[0].data == picture.planes[0].data,
-                    skip_film_grain == 0
-                );
-                assert_eq!(
-                    with_grain.internal == picture.internal,
-                    skip_film_grain == 0
-                );
-                let mut reapplied = apply_grain(&with_grain);
-                assert_eq!(reapplied.internal, with_grain.internal);
-                assert_eq!(reapplied.film_grain_state, SplotFilmGrainState::Applied);
-                assert_eq!(reapplied.planes[0].data, with_grain.planes[0].data);
-                let provenance = picture.provenance;
-                splot_picture_unref(&raw mut picture);
-                assert_eq!(picture.provenance, core::mem::zeroed());
-                assert_eq!(picture.film_grain_state, SplotFilmGrainState::None);
-                assert_eq!(picture.frame_type, SplotFrameType::None);
-                assert_eq!(with_grain.provenance, provenance);
-                assert_eq!(
-                    (provenance.coded.user_data, provenance.coded.offset),
-                    (0, 138)
-                );
-                assert_eq!(provenance.display, provenance.coded);
-                assert_eq!(
-                    (
-                        provenance.sequence_header.user_data,
-                        provenance.sequence_header.offset
-                    ),
-                    (0, 3)
-                );
-                append(&with_grain, &mut applied);
-                append(&reapplied, &mut reapplied_raw);
-                splot_picture_unref(&raw mut reapplied);
-                splot_picture_unref(&raw mut with_grain);
-            }
+        let (mut dec_raw, mut app_raw, mut reapp_raw) = (Vec::new(), Vec::new(), Vec::new());
+        for mut pic in pictures(FILM_GRAIN, 1, skip) {
+            assert_eq!(pic.film_grain_state, state);
+            append(&pic, &mut dec_raw);
+            assert_eq!(
+                unsafe { splot_apply_grain(&raw mut pic, &raw const pic) },
+                SPLOT_EINVAL
+            );
+            let mut g = grain_pic(&pic);
+            assert!(
+                pic.film_grain_state == state && g.film_grain_state == SplotFilmGrainState::Applied
+            );
+            assert_eq!(g.planes[0].data == pic.planes[0].data, skip == 0);
+            assert_eq!(g.internal == pic.internal, skip == 0);
+            let mut r = grain_pic(&g);
+            assert!(r.internal == g.internal && r.film_grain_state == SplotFilmGrainState::Applied);
+            assert_eq!(r.planes[0].data, g.planes[0].data);
+            let prov = pic.provenance;
+            unref(&mut pic);
+            assert!(
+                pic.provenance == unsafe { zeroed() }
+                    && pic.film_grain_state == SplotFilmGrainState::None
+            );
+            assert!(pic.frame_type == SplotFrameType::None && g.provenance == prov);
+            assert!(
+                prov.coded.user_data == 0 && prov.coded.offset == 138 && prov.display == prov.coded
+            );
+            assert!(prov.sequence_header.user_data == 0 && prov.sequence_header.offset == 3);
+            append(&g, &mut app_raw);
+            append(&r, &mut reapp_raw);
+            unref(&mut r);
+            unref(&mut g);
         }
-        assert!(&decoded == expected, "skip_film_grain={skip_film_grain}");
-        assert!(applied == grained, "skip_film_grain={skip_film_grain}");
-        assert!(
-            reapplied_raw == grained,
-            "skip_film_grain={skip_film_grain}"
-        );
+        assert!(&dec_raw == expected && app_raw == grained && reapp_raw == grained);
     }
-    let mut saw_distinct_display = false;
+    let mut saw_distinct = false;
     for pic in pictures(FIXTURES[1], 1, 0) {
         assert_eq!(pic.film_grain_state, SplotFilmGrainState::None);
-        let mut copy = apply_grain(&pic);
-        assert_eq!(copy.film_grain_state, SplotFilmGrainState::None);
-        assert_eq!(copy.planes[0].data, pic.planes[0].data);
-        unsafe { splot_picture_unref(&raw mut copy) };
-        let prov = pic.provenance;
-        if prov.display != prov.coded {
-            saw_distinct_display = true;
-            assert_ne!(prov.sequence_header, prov.coded);
-            assert_ne!(prov.sequence_header, prov.display);
+        let mut copy = grain_pic(&pic);
+        assert!(
+            copy.film_grain_state == SplotFilmGrainState::None
+                && copy.planes[0].data == pic.planes[0].data
+        );
+        unref(&mut copy);
+        let p = pic.provenance;
+        if p.display != p.coded {
+            saw_distinct = true;
+            assert!(p.sequence_header != p.coded && p.sequence_header != p.display);
         }
-        inspect_and_release(pic, |_| {});
+        release_checked(pic, |_| {});
     }
-    assert!(saw_distinct_display);
+    assert!(saw_distinct);
 }
 
 #[test]
@@ -307,66 +204,70 @@ fn c_atlas_views_preserve_the_five_layouts_after_decoder_close() {
     use splot_core::headers::atlas_segment::{AtlasModeInfo, AtlasSegment, AtlasSegmentRegion};
     use splot_core::headers::layer_config_record::LayerConfigurationRecord;
     use splot_core::obu::{ParsedObu, PayloadStatus};
-    use splot_core::write::{BitWriter, write_complete_obu};
+    use splot_core::write::{BitWriter, write_annexb_obu};
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/vectors/valid");
+    let def_seg = SplotAtlasSegment::default();
     for mode in [Enhanced, Basic, Single, Multistream, MultistreamAlpha] {
         let stream =
             std::fs::read(folder.join(format!("syn-atlas-mode-{}.obu", mode as u8))).unwrap();
         let pics = pictures(&stream, 1, 0);
         assert_eq!(pics.len(), 2);
-        for picture in pics {
-            assert_eq!(picture.atlas_count, 1);
-            inspect_and_release(picture, |picture| unsafe {
-                let info = atlas_info(picture, 0);
-                assert!(info.has_layout && info.has_lcr_offset);
-                let layout = info.layout;
-                assert_eq!(layout.mode, mode);
-                assert!(layout.explicit_segment_ids);
-                let ids = core::slice::from_raw_parts(layout.segment_ids, layout.segment_count);
+        for pic in pics {
+            assert_eq!(pic.atlas_count, 1);
+            release_checked(pic, |pic| unsafe {
+                let info = atlas_info(pic, 0);
+                let l = info.layout;
+                assert!(
+                    info.has_layout
+                        && info.has_lcr_offset
+                        && l.mode == mode
+                        && l.explicit_segment_ids
+                );
+                let ids = core::slice::from_raw_parts(l.segment_ids, l.segment_count);
                 assert_eq!(ids, if mode == Single { &[41][..] } else { &[41, 77] });
-                if mode != Enhanced {
-                    assert_eq!(layout.enhanced, SplotAtlasEnhancedInfo::default());
-                }
+                assert!(mode == Enhanced || l.enhanced == SplotAtlasEnhancedInfo::default());
                 match mode {
                     Enhanced => {
-                        let enh = layout.enhanced;
-                        assert!(enh.uniform_spacing && enh.single_region_per_segment);
-                        assert_eq!((enh.region_columns, enh.region_rows), (2, 1));
-                        assert_eq!(
-                            (*enh.column_widths_minus_1, *enh.row_heights_minus_1),
-                            (63, 63)
+                        let e = l.enhanced;
+                        assert!(
+                            e.uniform_spacing
+                                && e.single_region_per_segment
+                                && e.region_columns == 2
+                                && e.region_rows == 1
                         );
-                        assert_eq!(
-                            query_atlas_segment(picture, 0, 0),
-                            (SPLOT_OK, SplotAtlasSegment::default())
-                        );
+                        assert!(*e.column_widths_minus_1 == 63 && *e.row_heights_minus_1 == 63);
+                        assert_eq!(q_seg(pic, 0, 0), (SPLOT_OK, def_seg));
                     }
                     Single => {
-                        assert_eq!((layout.width, layout.height), (64, 64));
-                        assert_eq!(
-                            query_atlas_segment(picture, 0, 0),
-                            (SPLOT_OK, SplotAtlasSegment::default())
+                        assert!(
+                            l.width == 64
+                                && l.height == 64
+                                && q_seg(pic, 0, 0) == (SPLOT_OK, def_seg)
                         );
                     }
                     Basic | Multistream | MultistreamAlpha => {
-                        assert_eq!((layout.width, layout.height), (144, 64));
-                        assert_eq!(layout.alpha_segments_present, mode == MultistreamAlpha);
-                        for (i, expected_stream) in [3, 7].into_iter().enumerate() {
-                            let expected = SplotAtlasSegment {
-                                input_stream_id: atlas_byte(expected_stream),
-                                x: if i == 1 && mode != MultistreamAlpha {
-                                    64
-                                } else {
-                                    0
-                                },
-                                y: 0,
-                                width: if i == 0 { 64 } else { 80 },
+                        assert!(
+                            l.width == 144
+                                && l.height == 64
+                                && l.alpha_segments_present == (mode == MultistreamAlpha)
+                        );
+                        for (i, sid) in [3, 7].into_iter().enumerate() {
+                            let x = if i == 1 && mode != MultistreamAlpha {
+                                64
+                            } else {
+                                0
+                            };
+                            let w = if i == 0 { 64 } else { 80 };
+                            let want = SplotAtlasSegment {
+                                input_stream_id: abyte(sid),
+                                x,
+                                width: w,
                                 height: 64,
                                 alpha: mode == MultistreamAlpha && i == 0,
-                                ..SplotAtlasSegment::default()
+                                ..def_seg
                             };
-                            assert_eq!(query_atlas_segment(picture, 0, i), (SPLOT_OK, expected));
+                            assert_eq!(q_seg(pic, 0, i), (SPLOT_OK, want));
                         }
                     }
                 }
@@ -374,50 +275,113 @@ fn c_atlas_views_preserve_the_five_layouts_after_decoder_close() {
         }
     }
     let mode0 = std::fs::read(folder.join("syn-atlas-mode-0.obu")).unwrap();
-    let rewrite_mode0 = |patch_atlas: &dyn Fn(&mut AtlasSegment), lcr_seg_id: Option<u8>| {
-        let mut out = Vec::new();
-        let mut start = 0usize;
+    let rewrite = |patch: &dyn Fn(&mut AtlasSegment), lcr_seg: Option<u8>| {
+        let (mut out, mut start) = (Vec::new(), 0usize);
         for obu in splot_core::annexb::parse_annex_b_obus(&mode0).unwrap() {
             let end = obu.offset.get() as usize + obu.size as usize;
-            let rewritten = match obu.payload_status().unwrap() {
-                PayloadStatus::Parsed(ParsedObu::AtlasSegment(mut atlas)) => {
-                    patch_atlas(&mut atlas);
-                    Some(ParsedObu::AtlasSegment(atlas))
-                }
-                PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(mut lcr))
-                    if let Some(seg_id) = lcr_seg_id =>
-                {
-                    let xlayers = match &mut *lcr {
-                        LayerConfigurationRecord::Global(g) => {
-                            g.payloads.iter_mut().map(|p| &mut p.xlayer_info).collect()
-                        }
-                        LayerConfigurationRecord::Local(l) => vec![&mut l.xlayer_info],
-                        _ => Vec::new(),
+            let repl = match obu.payload_status().unwrap() {
+                PayloadStatus::Parsed(ParsedObu::AtlasSegment(mut a)) => {
+                    patch(&mut a);
+                    let AtlasModeInfo::Enhanced(e) = &a.mode_info else {
+                        unreachable!()
                     };
-                    for x in xlayers {
-                        if let Some(a) = &mut x.xlayer_atlas {
-                            a.atlas_segment_id = seg_id;
+                    let mut w = BitWriter::new();
+                    w.write_bits_u8(a.atlas_segment_id, 3).unwrap();
+                    for v in [
+                        a.mode.idc(),
+                        e.region.num_region_columns_minus_1,
+                        e.region.num_region_rows_minus_1,
+                    ] {
+                        w.write_uvlc(v).unwrap();
+                    }
+                    w.write_flag(e.region.uniform_spacing).unwrap();
+                    if e.region.uniform_spacing {
+                        for v in [
+                            e.region.region_width_minus_1.unwrap(),
+                            e.region.region_height_minus_1.unwrap(),
+                        ] {
+                            w.write_uvlc(v).unwrap();
                         }
-                        if let Some(emb) = &mut x.embedded_layer_info {
-                            for layer in &mut emb.layers {
-                                if layer.atlas_segment_id.is_some() {
-                                    layer.atlas_segment_id = Some(seg_id);
-                                }
+                    } else {
+                        for &v in e
+                            .region
+                            .column_widths_minus_1
+                            .iter()
+                            .chain(&e.region.row_heights_minus_1)
+                        {
+                            w.write_uvlc(v).unwrap();
+                        }
+                    }
+                    w.write_flag(e.mapping.single_region_per_atlas_segment)
+                        .unwrap();
+                    if !e.mapping.single_region_per_atlas_segment {
+                        w.write_uvlc(e.mapping.num_atlas_segments_minus_1).unwrap();
+                        for s in &e.mapping.segments {
+                            for v in [
+                                s.top_left_region_column,
+                                s.top_left_region_row,
+                                s.bottom_right_region_column_off,
+                                s.bottom_right_region_row_off,
+                            ] {
+                                w.write_uvlc(v).unwrap();
                             }
                         }
                     }
-                    Some(ParsedObu::LayerConfigurationRecord(lcr))
+                    w.write_flag(a.label.signaled_atlas_segment_ids).unwrap();
+                    if a.label.signaled_atlas_segment_ids {
+                        for &id in &a.label.segment_ids {
+                            w.write_bits_u8(id, 8).unwrap();
+                        }
+                    }
+                    if obu.header.obu_type.is_extensible_obu() {
+                        w.write_bit(0).unwrap();
+                    }
+                    w.write_trailing_bits(8 - w.bit_len() % 8).unwrap();
+                    Some(w.into_bytes())
+                }
+                PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(lcr))
+                    if let Some(sid) = lcr_seg =>
+                {
+                    let mut old_ids = Vec::new();
+                    let push_x = |x: &splot_core::headers::layer_config_record::LcrXlayerInfo,
+                                  o: &mut Vec<u8>| {
+                        if let Some(a) = &x.xlayer_atlas {
+                            o.push(a.atlas_segment_id);
+                        }
+                        if let Some(emb) = &x.embedded_layer_info {
+                            o.extend(emb.layers.iter().filter_map(|l| l.atlas_segment_id));
+                        }
+                    };
+                    match lcr.as_ref() {
+                        LayerConfigurationRecord::Global(g) => g
+                            .payloads
+                            .iter()
+                            .for_each(|p| push_x(&p.xlayer_info, &mut old_ids)),
+                        LayerConfigurationRecord::Local(l) => push_x(&l.xlayer_info, &mut old_ids),
+                        _ => unreachable!(),
+                    }
+                    let mut p = obu.payload.to_vec();
+                    for oid in old_ids {
+                        if let Some(i) = p.iter().rposition(|&b| b == oid) {
+                            p[i] = sid;
+                        } else if let Some(i) = (0..p.len() - 1)
+                            .rev()
+                            .find(|&i| ((p[i] & 0x0F) << 4) | (p[i + 1] >> 4) == oid)
+                        {
+                            (p[i], p[i + 1]) =
+                                ((p[i] & 0xF0) | (sid >> 4), (p[i + 1] & 0x0F) | (sid << 4));
+                        } else {
+                            panic!("missing atlas_segment_id {oid}");
+                        }
+                    }
+                    Some(p)
                 }
                 _ => None,
             };
-            if let Some(parsed) = rewritten {
-                let mut complete = BitWriter::new();
-                write_complete_obu(&mut complete, &obu.header, &parsed, &[]).unwrap();
-                let bytes = complete.into_bytes();
-                let mut len = BitWriter::new();
-                len.write_leb128(bytes.len() as u32).unwrap();
-                out.extend_from_slice(&len.into_bytes());
-                out.extend_from_slice(&bytes);
+            if let Some(pl) = repl {
+                let mut f = BitWriter::new();
+                write_annexb_obu(&mut f, &obu.header, &pl).unwrap();
+                out.extend_from_slice(&f.into_bytes());
             } else {
                 out.extend_from_slice(&mode0[start..end]);
             }
@@ -425,110 +389,123 @@ fn c_atlas_views_preserve_the_five_layouts_after_decoder_close() {
         }
         out
     };
-    let stream_256 = rewrite_mode0(
-        &|atlas| {
-            if let AtlasModeInfo::Enhanced(ref mut enh) = atlas.mode_info {
-                enh.region.num_region_columns_minus_1 = 15;
-                enh.region.num_region_rows_minus_1 = 15;
-                enh.region.num_regions_in_atlas = 256;
-                enh.mapping.single_region_per_atlas_segment = true;
-                enh.mapping.num_atlas_segments_minus_1 = 255;
+    let s256 = rewrite(
+        &|a| {
+            if let AtlasModeInfo::Enhanced(ref mut e) = a.mode_info {
+                (
+                    e.region.num_region_columns_minus_1,
+                    e.region.num_region_rows_minus_1,
+                    e.region.num_regions_in_atlas,
+                ) = (15, 15, 256);
+                (
+                    e.mapping.single_region_per_atlas_segment,
+                    e.mapping.num_atlas_segments_minus_1,
+                ) = (true, 255);
             }
-            atlas.num_segments = 256;
-            atlas.label.signaled_atlas_segment_ids = false;
-            atlas.label.segment_ids = (0u8..=255).collect();
+            (
+                a.num_segments,
+                a.label.signaled_atlas_segment_ids,
+                a.label.segment_ids,
+            ) = (256, false, (0u8..=255).collect());
         },
         Some(255),
     );
-    let pics_256 = pictures(&stream_256, 1, 0);
+    let pics_256 = pictures(&s256, 1, 0);
     assert!(!pics_256.is_empty());
-    for picture in pics_256 {
-        inspect_and_release(picture, |picture| unsafe {
-            let info = atlas_info(picture, 0);
-            assert!(info.has_layout && !info.layout.explicit_segment_ids);
-            assert_eq!(info.layout.mode, Enhanced);
-            assert_eq!(info.layout.segment_count, 256);
-            assert_eq!(info.segment_id, atlas_byte(255));
-            assert_eq!(info.segment_index, atlas_byte(255));
-            let ids =
-                core::slice::from_raw_parts(info.layout.segment_ids, info.layout.segment_count);
-            assert!(ids.iter().copied().eq(0u8..=255));
-            assert_eq!(
-                query_atlas_segment(picture, 0, 255),
-                (SPLOT_OK, SplotAtlasSegment::default())
+    for pic in pics_256 {
+        release_checked(pic, |pic| unsafe {
+            let info = atlas_info(pic, 0);
+            assert!(
+                info.has_layout
+                    && !info.layout.explicit_segment_ids
+                    && info.layout.mode == Enhanced
             );
-            assert_eq!(
-                query_atlas_segment(picture, 0, 256),
-                (SPLOT_EINVAL, SplotAtlasSegment::default())
+            assert!(
+                info.layout.segment_count == 256
+                    && info.segment_id == abyte(255)
+                    && info.segment_index == abyte(255)
+            );
+            assert!(
+                core::slice::from_raw_parts(info.layout.segment_ids, 256)
+                    .iter()
+                    .copied()
+                    .eq(0u8..=255)
+            );
+            assert!(
+                q_seg(pic, 0, 255) == (SPLOT_OK, def_seg)
+                    && q_seg(pic, 0, 256) == (SPLOT_EINVAL, def_seg)
             );
         });
     }
-    let stream_explicit = rewrite_mode0(
-        &|atlas| {
-            if let AtlasModeInfo::Enhanced(ref mut enh) = atlas.mode_info {
-                enh.region.num_region_columns_minus_1 = 1;
-                enh.region.num_region_rows_minus_1 = 1;
-                enh.region.num_regions_in_atlas = 4;
-                enh.region.uniform_spacing = false;
-                enh.region.region_width_minus_1 = None;
-                enh.region.region_height_minus_1 = None;
-                enh.region.column_widths_minus_1 = vec![31, 47];
-                enh.region.row_heights_minus_1 = vec![15, 23];
-                enh.mapping.single_region_per_atlas_segment = false;
-                enh.mapping.num_atlas_segments_minus_1 = 1;
-                enh.mapping.segments = vec![
-                    AtlasSegmentRegion {
-                        top_left_region_column: 0,
-                        top_left_region_row: 0,
-                        bottom_right_region_column_off: 1,
-                        bottom_right_region_row_off: 0,
-                    },
-                    AtlasSegmentRegion {
-                        top_left_region_column: 1,
-                        top_left_region_row: 1,
-                        bottom_right_region_column_off: 0,
-                        bottom_right_region_row_off: 0,
-                    },
-                ];
+    let reg = |c, r, co, ro| AtlasSegmentRegion {
+        top_left_region_column: c,
+        top_left_region_row: r,
+        bottom_right_region_column_off: co,
+        bottom_right_region_row_off: ro,
+    };
+    let sexp = rewrite(
+        &|a| {
+            if let AtlasModeInfo::Enhanced(ref mut e) = a.mode_info {
+                (
+                    e.region.num_region_columns_minus_1,
+                    e.region.num_region_rows_minus_1,
+                    e.region.num_regions_in_atlas,
+                ) = (1, 1, 4);
+                (
+                    e.region.uniform_spacing,
+                    e.region.region_width_minus_1,
+                    e.region.region_height_minus_1,
+                ) = (false, None, None);
+                (e.region.column_widths_minus_1, e.region.row_heights_minus_1) =
+                    (vec![31, 47], vec![15, 23]);
+                (
+                    e.mapping.single_region_per_atlas_segment,
+                    e.mapping.num_atlas_segments_minus_1,
+                ) = (false, 1);
+                e.mapping.segments = vec![reg(0, 0, 1, 0), reg(1, 1, 0, 0)];
             }
         },
         None,
     );
-    let pics_explicit = pictures(&stream_explicit, 1, 0);
-    assert!(!pics_explicit.is_empty());
-    for picture in pics_explicit {
-        inspect_and_release(picture, |picture| unsafe {
-            let info = atlas_info(picture, 0);
-            let enh = info.layout.enhanced;
-            assert!(info.has_layout && info.layout.mode == Enhanced);
-            assert!(!enh.uniform_spacing && !enh.single_region_per_segment);
-            assert_eq!((enh.region_columns, enh.region_rows), (2, 2));
+    let pics_exp = pictures(&sexp, 1, 0);
+    assert!(!pics_exp.is_empty());
+    for pic in pics_exp {
+        release_checked(pic, |pic| unsafe {
+            let info = atlas_info(pic, 0);
+            let e = info.layout.enhanced;
+            assert!(
+                info.has_layout
+                    && info.layout.mode == Enhanced
+                    && !e.uniform_spacing
+                    && !e.single_region_per_segment
+            );
+            assert!(e.region_columns == 2 && e.region_rows == 2);
             assert_eq!(
-                core::slice::from_raw_parts(enh.column_widths_minus_1, 2),
-                &[31, 47]
+                core::slice::from_raw_parts(e.column_widths_minus_1, 2),
+                [31, 47]
             );
             assert_eq!(
-                core::slice::from_raw_parts(enh.row_heights_minus_1, 2),
-                &[15, 23]
+                core::slice::from_raw_parts(e.row_heights_minus_1, 2),
+                [15, 23]
             );
             assert_eq!(
-                query_atlas_segment(picture, 0, 0),
+                q_seg(pic, 0, 0),
                 (
                     SPLOT_OK,
                     SplotAtlasSegment {
                         bottom_right_region_column_off: 1,
-                        ..SplotAtlasSegment::default()
+                        ..def_seg
                     }
                 )
             );
             assert_eq!(
-                query_atlas_segment(picture, 0, 1),
+                q_seg(pic, 0, 1),
                 (
                     SPLOT_OK,
                     SplotAtlasSegment {
                         top_left_region_column: 1,
                         top_left_region_row: 1,
-                        ..SplotAtlasSegment::default()
+                        ..def_seg
                     }
                 )
             );
@@ -537,91 +514,54 @@ fn c_atlas_views_preserve_the_five_layouts_after_decoder_close() {
 }
 
 #[test]
-fn retained_atlas_metadata_survives_layout_replacement_flush_and_close() {
-    let atlas_pictures = pictures(ATLAS, 3, 0);
-    assert_eq!(atlas_pictures.len(), 8);
-    for (n, mut picture) in atlas_pictures.into_iter().enumerate() {
-        let xlayer = if n % 2 == 0 { 3 } else { 7 };
-        let local = n >= 4 && xlayer == 3;
-        assert_eq!(picture.extended_layer_id, xlayer);
-        assert_eq!(picture.atlas_count, 1 + usize::from(local));
+fn retained_and_external_atlas_metadata_and_validation() {
+    let (def_info, def_seg) = (SplotAtlasInfo::default(), SplotAtlasSegment::default());
+    let pics = pictures(ATLAS, 3, 0);
+    assert_eq!(pics.len(), 8);
+    for (n, mut pic) in pics.into_iter().enumerate() {
+        let (xlayer, local) = (if n % 2 == 0 { 3 } else { 7 }, n >= 4 && n % 2 == 0);
+        assert!(pic.extended_layer_id == xlayer && pic.atlas_count == 1 + usize::from(local));
         if n == 0 {
-            picture.atlas_count = 999;
-            let saved_planes = picture.planes;
-            let pic_mut = &raw mut picture;
+            pic.atlas_count = 999;
+            let (saved, p) = (pic.planes, &raw mut pic);
             unsafe {
-                assert_eq!(
-                    splot_picture_atlas_info(pic_mut, 0, pic_mut.cast::<SplotAtlasInfo>()),
-                    SPLOT_EINVAL
-                );
-                assert_eq!(
-                    splot_picture_atlas_segment(pic_mut, 0, 0, pic_mut.cast::<SplotAtlasSegment>()),
-                    SPLOT_EINVAL
-                );
+                assert_eq!(splot_picture_atlas_info(p, 0, p.cast()), SPLOT_EINVAL);
+                assert_eq!(splot_picture_atlas_segment(p, 0, 0, p.cast()), SPLOT_EINVAL);
             }
-            assert_eq!(picture.planes, saved_planes);
+            assert_eq!(pic.planes, saved);
         } else if n == 1 {
-            picture.atlas_count = 0;
+            pic.atlas_count = 0;
         }
-        inspect_and_release(picture, |picture| {
-            let info = atlas_info(picture, 0);
-            assert!(info.has_layout && !info.layout.external && info.layout.explicit_segment_ids);
-            assert_eq!(
-                (
-                    info.scope_xlayer_id,
-                    info.atlas_id,
-                    info.layout.segment_count
-                ),
-                (31, 5, 2)
-            );
-            assert_eq!(info.layout.atlas_offset, if n < 4 { 37 } else { 1899 });
-            assert_eq!(
-                info.layout.mode,
-                if n < 4 {
-                    SplotAtlasMode::Multistream
-                } else {
-                    SplotAtlasMode::MultistreamAlpha
-                }
-            );
-            assert_eq!(info.segment_index, atlas_byte(u8::from(xlayer == 7)));
-            assert_eq!(
-                info.segment_id,
-                atlas_byte(if xlayer == 3 { 41 } else { 77 })
-            );
-            let (rc, segment) = query_atlas_segment(picture, 0, usize::from(xlayer == 7));
-            assert_eq!(rc, SPLOT_OK);
-            assert_eq!(segment.input_stream_id, atlas_byte(xlayer));
-            assert_eq!(
-                query_atlas_segment(picture, 0, 2),
-                (SPLOT_EINVAL, SplotAtlasSegment::default())
-            );
-            if local {
-                let local_info = atlas_info(picture, 1);
-                assert!(local_info.has_layout);
-                assert_eq!(
-                    (
-                        local_info.scope_xlayer_id,
-                        local_info.atlas_id,
-                        local_info.layout.mode
-                    ),
-                    (3, 5, SplotAtlasMode::Single)
-                );
-                assert_eq!(local_info.layout.atlas_offset, 1932);
-                assert_eq!(local_info.segment_id, atlas_byte(41));
+        release_checked(pic, |pic| {
+            let i = atlas_info(pic, 0);
+            assert!(i.has_layout && !i.layout.external && i.layout.explicit_segment_ids);
+            assert!(i.scope_xlayer_id == 31 && i.atlas_id == 5 && i.layout.segment_count == 2);
+            assert_eq!(i.layout.atlas_offset, if n < 4 { 37 } else { 1899 });
+            let want_mode = if n < 4 {
+                SplotAtlasMode::Multistream
             } else {
-                assert_eq!(
-                    query_atlas_info(picture, 1),
-                    (SPLOT_EINVAL, SplotAtlasInfo::default())
+                SplotAtlasMode::MultistreamAlpha
+            };
+            assert!(i.layout.mode == want_mode && i.segment_index == abyte(u8::from(xlayer == 7)));
+            assert_eq!(i.segment_id, abyte(if xlayer == 3 { 41 } else { 77 }));
+            let (rc, seg) = q_seg(pic, 0, usize::from(xlayer == 7));
+            assert!(rc == SPLOT_OK && seg.input_stream_id == abyte(xlayer));
+            assert_eq!(q_seg(pic, 0, 2), (SPLOT_EINVAL, def_seg));
+            if local {
+                let l = atlas_info(pic, 1);
+                assert!(l.has_layout && l.scope_xlayer_id == 3 && l.atlas_id == 5);
+                assert!(
+                    l.layout.mode == SplotAtlasMode::Single
+                        && l.layout.atlas_offset == 1932
+                        && l.segment_id == abyte(41)
                 );
+            } else {
+                assert_eq!(q_info(pic, 1), (SPLOT_EINVAL, def_info));
             }
-            assert_eq!(
-                query_atlas_info(picture, 2),
-                (SPLOT_EINVAL, SplotAtlasInfo::default())
-            );
+            assert_eq!(q_info(pic, 2), (SPLOT_EINVAL, def_info));
         });
     }
-    let mut no_global = Vec::new();
-    let mut start = 0usize;
+    let (mut no_global, mut start) = (Vec::new(), 0usize);
     for obu in splot_core::annexb::parse_annex_b_obus(ATLAS).unwrap() {
         let end = obu.offset.get() as usize + obu.size as usize;
         if !(obu.header.obu_type == splot_core::types::ObuType::AtlasSegment
@@ -631,112 +571,111 @@ fn retained_atlas_metadata_survives_layout_replacement_flush_and_close() {
         }
         start = end;
     }
-    let no_global_pics = pictures(&no_global, 1, 0);
-    assert!(!no_global_pics.is_empty());
-    for picture in no_global_pics {
-        assert!(picture.atlas_count >= 1);
-        inspect_and_release(picture, |picture| {
-            let info = atlas_info(picture, 0);
-            assert_eq!((info.scope_xlayer_id, info.atlas_id), (31, 5));
-            assert!(!info.has_layout);
-            assert_eq!(info.layout, SplotAtlasLayoutInfo::default());
-            assert_eq!(
-                query_atlas_segment(picture, 0, 0),
-                (SPLOT_EINVAL, SplotAtlasSegment::default())
+    let ng_pics = pictures(&no_global, 1, 0);
+    assert!(!ng_pics.is_empty());
+    for pic in ng_pics {
+        assert!(pic.atlas_count >= 1);
+        release_checked(pic, |pic| {
+            let i = atlas_info(pic, 0);
+            assert!(i.scope_xlayer_id == 31 && i.atlas_id == 5 && !i.has_layout);
+            assert!(
+                i.layout == SplotAtlasLayoutInfo::default()
+                    && q_seg(pic, 0, 0) == (SPLOT_EINVAL, def_seg)
             );
         });
     }
     unsafe {
-        let empty = core::mem::zeroed::<SplotPicture>();
-        let unaligned_pic_buf = [0u64; 64];
-        let unaligned_pic = unaligned_pic_buf
-            .as_ptr()
-            .cast::<SplotPicture>()
-            .wrapping_byte_add(1);
-        for bad_pic in [ptr::null(), &raw const empty, unaligned_pic] {
-            assert_eq!(
-                query_atlas_info(bad_pic, 0),
-                (SPLOT_EINVAL, SplotAtlasInfo::default())
-            );
-            assert_eq!(
-                query_atlas_segment(bad_pic, 0, 0),
-                (SPLOT_EINVAL, SplotAtlasSegment::default())
+        let (empty, buf) = (zero_pic(), [0u64; 64]);
+        let unaligned = buf.as_ptr().cast::<SplotPicture>().wrapping_byte_add(1);
+        for bad in [ptr::null(), &raw const empty, unaligned] {
+            assert!(
+                q_info(bad, 0) == (SPLOT_EINVAL, def_info)
+                    && q_seg(bad, 0, 0) == (SPLOT_EINVAL, def_seg)
             );
         }
-        let mut info = core::mem::MaybeUninit::<SplotAtlasInfo>::uninit();
-        let mut segment = core::mem::MaybeUninit::<SplotAtlasSegment>::uninit();
-        for (pic, bad_info, bad_seg) in [
+        let (mut info, mut seg) = (
+            MaybeUninit::<SplotAtlasInfo>::uninit(),
+            MaybeUninit::<SplotAtlasSegment>::uninit(),
+        );
+        for (p, bi, bs) in [
             (ptr::null(), ptr::null_mut(), ptr::null_mut()),
             (
                 &raw const empty,
                 info.as_mut_ptr().wrapping_byte_add(1),
-                segment.as_mut_ptr().wrapping_byte_add(1),
+                seg.as_mut_ptr().wrapping_byte_add(1),
             ),
         ] {
-            assert_eq!(splot_picture_atlas_info(pic, 0, bad_info), SPLOT_EINVAL);
-            assert_eq!(
-                splot_picture_atlas_segment(pic, 0, 0, bad_seg),
-                SPLOT_EINVAL
+            assert!(
+                splot_picture_atlas_info(p, 0, bi) == SPLOT_EINVAL
+                    && splot_picture_atlas_segment(p, 0, 0, bs) == SPLOT_EINVAL
             );
         }
     }
-}
-
-#[test]
-fn external_atlas_input_is_copied_and_flush_restores_it() {
-    const SIDECAR: &[u8] = include_bytes!(
-        "../../../tests/conformance/vectors/needs-external-hls/syn-atlas-local-8bit.annexb"
-    );
-    let mut bytes = SIDECAR.to_vec();
-    let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
-    let mut decoder = ptr::null_mut();
-    let local_start = 1931;
-    let local_end = local_start + bytes.len();
-    assert_eq!(&ATLAS[local_start..local_end], bytes);
-    let suffix = [&ATLAS[1862..local_start], &ATLAS[local_end..]].concat();
+    let (mut bytes, mut dec) = (SIDECAR.to_vec(), ptr::null_mut());
+    let local_end = 1931 + bytes.len();
+    assert_eq!(&ATLAS[1931..local_end], bytes);
+    let suffix = [&ATLAS[1862..1931], &ATLAS[local_end..]].concat();
     let mut retained = Vec::new();
     unsafe {
-        splot_default_settings(settings.as_mut_ptr());
-        let mut settings = settings.assume_init();
-        settings.n_threads = 1;
-        let descriptor = |at| SplotAtlasInput {
+        let mut s = default_settings();
+        s.n_threads = 1;
+        let entries = [90, 700].map(|source_offset| SplotAtlasInput {
             data: bytes.as_ptr(),
             size: bytes.len(),
-            source_offset: at,
-        };
-        let entries = [descriptor(90), descriptor(700)];
+            source_offset,
+        });
         assert_eq!(
-            splot_open_with_atlases(
-                &raw mut decoder,
-                &raw const settings,
-                entries.as_ptr(),
-                entries.len()
-            ),
+            splot_open_with_atlases(&raw mut dec, &raw const s, entries.as_ptr(), entries.len()),
             SPLOT_OK
         );
         bytes.fill(0);
         drop(bytes);
         for stream in [ATLAS, suffix.as_slice()] {
-            retained.push(collect_pictures(decoder, stream));
-            splot_flush(decoder);
+            retained.push(collect_pictures(dec, stream));
+            splot_flush(dec);
         }
-        splot_close(&raw mut decoder);
+        splot_close(&raw mut dec);
+        let na = [1u8, 8];
+        for (d, sp, ep, n) in [
+            (ptr::null_mut(), &raw const s, ptr::null(), 0),
+            (&raw mut dec, ptr::null(), ptr::null(), 0),
+            (&raw mut dec, &raw const s, ptr::null(), 1),
+        ] {
+            assert_eq!(splot_open_with_atlases(d, sp, ep, n), SPLOT_EINVAL);
+        }
+        for (data, size, count, want) in [
+            (ptr::null(), 1, 1, SPLOT_EINVAL),
+            (na.as_ptr(), usize::MAX, 1, SPLOT_EINVAL),
+            (na.as_ptr(), 1, usize::MAX, SPLOT_EINVAL),
+            (ptr::null(), 0, 1, SPLOT_EDECODE),
+            (na.as_ptr(), na.len(), 1, SPLOT_EDECODE),
+        ] {
+            let e = SplotAtlasInput {
+                data,
+                size,
+                source_offset: 0,
+            };
+            assert!(
+                splot_open_with_atlases(&raw mut dec, &raw const s, &raw const e, count) == want
+                    && dec.is_null()
+            );
+        }
+        assert_eq!(
+            splot_open_with_atlases(&raw mut dec, &raw const s, ptr::null(), 0),
+            SPLOT_OK
+        );
+        splot_close(&raw mut dec);
     }
-    assert_eq!(retained[0].len(), 8);
-    assert_eq!(retained[1].len(), 4);
-    for (pass, pictures) in retained.into_iter().enumerate() {
-        for (n, picture) in pictures.into_iter().enumerate() {
-            let has_local = picture.extended_layer_id == 3 && (pass == 1 || n >= 4);
-            assert_eq!(picture.atlas_count, 1 + usize::from(has_local));
-            inspect_and_release(picture, |picture| {
+    assert!(retained[0].len() == 8 && retained[1].len() == 4);
+    for (pass, pics) in retained.into_iter().enumerate() {
+        for (n, pic) in pics.into_iter().enumerate() {
+            let has_local = pic.extended_layer_id == 3 && (pass == 1 || n >= 4);
+            assert_eq!(pic.atlas_count, 1 + usize::from(has_local));
+            release_checked(pic, |pic| {
                 if has_local {
-                    let local = atlas_info(picture, 1);
-                    assert_eq!(local.scope_xlayer_id, 3);
-                    assert_eq!(local.layout.external, pass == 1);
-                    assert_eq!(
-                        local.layout.atlas_offset,
-                        if pass == 0 { 1932 } else { 701 }
-                    );
+                    let l = atlas_info(pic, 1);
+                    assert!(l.scope_xlayer_id == 3 && l.layout.external == (pass == 1));
+                    assert_eq!(l.layout.atlas_offset, if pass == 0 { 1932 } else { 701 });
                 }
             });
         }
@@ -744,838 +683,519 @@ fn external_atlas_input_is_copied_and_flush_restores_it() {
 }
 
 #[test]
-fn invalid_external_atlas_arguments_leave_the_handle_empty() {
-    let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
-    let mut decoder = ptr::null_mut();
-    let non_atlas = [1, 8];
-    unsafe {
-        splot_default_settings(settings.as_mut_ptr());
-        let settings = settings.assume_init();
-        assert_eq!(
-            splot_open_with_atlases(ptr::null_mut(), &raw const settings, ptr::null(), 0),
-            SPLOT_EINVAL
-        );
-        assert_eq!(
-            splot_open_with_atlases(&raw mut decoder, ptr::null(), ptr::null(), 0),
-            SPLOT_EINVAL
-        );
-        assert_eq!(
-            splot_open_with_atlases(&raw mut decoder, &raw const settings, ptr::null(), 1),
-            SPLOT_EINVAL
-        );
-        for (data, size, count, expected) in [
-            (ptr::null(), 1, 1, SPLOT_EINVAL),
-            (non_atlas.as_ptr(), usize::MAX, 1, SPLOT_EINVAL),
-            (non_atlas.as_ptr(), 1, usize::MAX, SPLOT_EINVAL),
-            (ptr::null(), 0, 1, SPLOT_EDECODE),
-            (non_atlas.as_ptr(), non_atlas.len(), 1, SPLOT_EDECODE),
-        ] {
-            let entry = SplotAtlasInput {
-                data,
-                size,
-                source_offset: 0,
-            };
-            assert_eq!(
-                splot_open_with_atlases(
-                    &raw mut decoder,
-                    &raw const settings,
-                    &raw const entry,
-                    count
-                ),
-                expected
-            );
-            assert!(decoder.is_null());
-        }
-        assert_eq!(
-            splot_open_with_atlases(&raw mut decoder, &raw const settings, ptr::null(), 0),
-            SPLOT_OK
-        );
-        splot_close(&raw mut decoder);
-    }
-}
-
-#[test]
-fn the_new_fields_keep_the_struct_layouts() {
-    use core::mem::offset_of;
-    assert_eq!(size_of::<SplotOperatingPoint>(), 4);
-    assert_eq!(align_of::<SplotOperatingPoint>(), 1);
-    assert_eq!(offset_of!(SplotOperatingPoint, scope), 0);
-    assert_eq!(offset_of!(SplotOperatingPoint, xlayer_id), 1);
-    assert_eq!(offset_of!(SplotOperatingPoint, ops_id), 2);
-    assert_eq!(offset_of!(SplotOperatingPoint, index), 3);
+fn struct_layouts_wait_flush_errors_and_bad_args() {
+    assert!(size_of::<SplotOperatingPoint>() == 4 && align_of::<SplotOperatingPoint>() == 1);
+    assert_eq!(
+        [
+            offset_of!(SplotOperatingPoint, scope),
+            offset_of!(SplotOperatingPoint, xlayer_id),
+            offset_of!(SplotOperatingPoint, ops_id),
+            offset_of!(SplotOperatingPoint, index)
+        ],
+        [0, 1, 2, 3]
+    );
     assert_eq!(size_of::<SplotSettings>(), 40);
-    assert_eq!(offset_of!(SplotSettings, max_frames_in_flight), 4);
-    assert_eq!(offset_of!(SplotSettings, skip_film_grain), 8);
-    assert_eq!(offset_of!(SplotSettings, temporal_output_mask), 9);
-    assert_eq!(offset_of!(SplotSettings, embedded_output_mask), 10);
-    assert_eq!(offset_of!(SplotSettings, reserved0), 11);
-    assert_eq!(offset_of!(SplotSettings, extended_output_mask), 12);
-    assert_eq!(offset_of!(SplotSettings, operating_point), 16);
-    assert_eq!(offset_of!(SplotSettings, reserved), 20);
-    let fg = offset_of!(SplotPicture, film_grain_state);
-    let ft = offset_of!(SplotPicture, frame_type);
-    let tl = offset_of!(SplotPicture, temporal_layer_id);
-    assert_eq!(ft, fg + size_of::<SplotFilmGrainState>());
-    assert_eq!(tl, ft + size_of::<SplotFrameType>());
-    assert_eq!(offset_of!(SplotPicture, embedded_layer_id), tl + 1);
-    assert_eq!(offset_of!(SplotPicture, extended_layer_id), tl + 2);
-    let ac = offset_of!(SplotPicture, atlas_count);
-    let int = offset_of!(SplotPicture, internal);
+    assert_eq!(
+        [
+            offset_of!(SplotSettings, max_frames_in_flight),
+            offset_of!(SplotSettings, skip_film_grain),
+            offset_of!(SplotSettings, temporal_output_mask),
+            offset_of!(SplotSettings, embedded_output_mask),
+            offset_of!(SplotSettings, reserved0),
+            offset_of!(SplotSettings, extended_output_mask),
+            offset_of!(SplotSettings, operating_point),
+            offset_of!(SplotSettings, reserved),
+        ],
+        [4, 8, 9, 10, 11, 12, 16, 20]
+    );
+    let (fg, ft, tl) = (
+        offset_of!(SplotPicture, film_grain_state),
+        offset_of!(SplotPicture, frame_type),
+        offset_of!(SplotPicture, temporal_layer_id),
+    );
+    assert!(ft == fg + size_of::<SplotFilmGrainState>() && tl == ft + size_of::<SplotFrameType>());
+    assert!(
+        offset_of!(SplotPicture, embedded_layer_id) == tl + 1
+            && offset_of!(SplotPicture, extended_layer_id) == tl + 2
+    );
+    let (ac, int) = (
+        offset_of!(SplotPicture, atlas_count),
+        offset_of!(SplotPicture, internal),
+    );
     assert_eq!(
         ac,
         offset_of!(SplotPicture, provenance) + size_of::<SplotPictureProvenance>()
     );
-    assert_eq!(int, ac + size_of::<usize>());
-    assert_eq!(size_of::<SplotPicture>(), int + size_of::<usize>());
-}
+    assert!(
+        int == ac + size_of::<usize>() && size_of::<SplotPicture>() == int + size_of::<usize>()
+    );
 
-#[test]
-fn wait_picture_needs_no_more_input_and_flush_starts_again() {
-    let expected = batch_raw(FIXTURES[0], false);
-    let units = units(FIXTURES[0]);
-    for max_frames_in_flight in [0u32, 1, 4] {
-        let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
-        let mut decoder = ptr::null_mut();
-        unsafe {
-            splot_default_settings(settings.as_mut_ptr());
-            let mut settings = settings.assume_init();
-            settings.max_frames_in_flight = max_frames_in_flight;
-            assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
-            for pass in 0..2 {
-                let mut raw = Vec::new();
-                let mut types = Vec::new();
-                for unit in &units {
-                    assert_eq!(
-                        splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()),
-                        SPLOT_OK
-                    );
-                    let mut picture = core::mem::zeroed::<SplotPicture>();
-                    while splot_wait_picture(decoder, &raw mut picture) == SPLOT_OK {
-                        append(&picture, &mut raw);
-                        types.push(picture.frame_type);
-                        splot_picture_unref(&raw mut picture);
-                    }
+    let (expected, u) = (batch_raw(FIXTURES[0], false), units(FIXTURES[0]));
+    for mf in [0u32, 1, 4] {
+        let mut dec = open_with(|s| s.max_frames_in_flight = mf);
+        for _ in 0..2 {
+            let (mut raw, mut types) = (Vec::new(), Vec::new());
+            for unit in &u {
+                assert_eq!(send_null(dec, unit), SPLOT_OK);
+                while let (SPLOT_OK, mut pic) = wait_pic(dec) {
+                    append(&pic, &mut raw);
+                    types.push(pic.frame_type);
+                    unref(&mut pic);
                 }
-                assert!(
-                    raw == expected,
-                    "max_frames_in_flight={max_frames_in_flight} pass {pass}"
-                );
-                assert_eq!(types[0], SplotFrameType::Key);
-                assert!(!types[1..].contains(&SplotFrameType::None));
-                let mut idle = core::mem::zeroed::<SplotPicture>();
-                assert_eq!(splot_wait_picture(decoder, &raw mut idle), SPLOT_EAGAIN);
-                splot_drain(decoder);
-                splot_flush(decoder);
             }
-            splot_close(&raw mut decoder);
-        }
-    }
-}
-
-#[test]
-fn null_and_bad_arguments_are_refused() {
-    let mut decoder = ptr::null_mut();
-    unsafe {
-        assert_eq!(splot_open(&raw mut decoder, ptr::null()), SPLOT_EINVAL);
-        for (
-            skip_film_grain,
-            temporal_output_mask,
-            embedded_output_mask,
-            reserved0,
-            extended_output_mask,
-            reserved,
-        ) in [
-            (0, 0, 0, 0, 0, [1; 20]),
-            (0, 0, 0, 1, 0, [0; 20]),
-            (0, 0, 0, 0, 1u32 << 31, [0; 20]),
-            (2, 0, 0, 0, 0, [0; 20]),
-            (0, 0x10, 0, 0, 0, [0; 20]),
-        ] {
-            let settings = SplotSettings {
-                n_threads: 1,
-                max_frames_in_flight: 1,
-                skip_film_grain,
-                temporal_output_mask,
-                embedded_output_mask,
-                reserved0,
-                extended_output_mask,
-                operating_point: splot_op_none(),
-                reserved,
-            };
-            assert_eq!(
-                splot_open(&raw mut decoder, &raw const settings),
-                SPLOT_EINVAL
+            assert!(
+                raw == expected
+                    && types[0] == SplotFrameType::Key
+                    && !types[1..].contains(&SplotFrameType::None)
             );
-            assert!(decoder.is_null());
+            assert_eq!(wait_pic(dec).0, SPLOT_EAGAIN);
+            unsafe {
+                splot_drain(dec);
+                splot_flush(dec);
+            }
         }
-        let mut picture = core::mem::zeroed::<SplotPicture>();
-        let released = core::mem::zeroed::<SplotPicture>();
-        assert_eq!(
-            splot_apply_grain(&raw mut picture, &raw const released),
-            SPLOT_EINVAL
-        );
-        assert_eq!(
-            splot_apply_grain(ptr::null_mut(), &raw const released),
-            SPLOT_EINVAL
-        );
-        assert_eq!(
-            splot_apply_grain(&raw mut picture, ptr::null()),
-            SPLOT_EINVAL
-        );
-        assert_eq!(
+        unsafe { splot_close(&raw mut dec) };
+    }
+
+    let mut dec = ptr::null_mut();
+    unsafe {
+        assert_eq!(splot_open(&raw mut dec, ptr::null()), SPLOT_EINVAL);
+        for (fg, tm, r0, xm, res) in [
+            (0, 0, 0, 0, [1; 20]),
+            (0, 0, 1, 0, [0; 20]),
+            (0, 0, 0, 1u32 << 31, [0; 20]),
+            (2, 0, 0, 0, [0; 20]),
+            (0, 0x10, 0, 0, [0; 20]),
+        ] {
+            let mut s = default_settings();
+            (
+                s.n_threads,
+                s.max_frames_in_flight,
+                s.skip_film_grain,
+                s.temporal_output_mask,
+                s.reserved0,
+                s.extended_output_mask,
+                s.reserved,
+            ) = (1, 1, fg, tm, r0, xm, res);
+            assert!(splot_open(&raw mut dec, &raw const s) == SPLOT_EINVAL && dec.is_null());
+        }
+        let (mut pic, rel) = (zero_pic(), zero_pic());
+        for rc in [
+            splot_apply_grain(&raw mut pic, &raw const rel),
+            splot_apply_grain(ptr::null_mut(), &raw const rel),
+            splot_apply_grain(&raw mut pic, ptr::null()),
             splot_send_data(ptr::null_mut(), ptr::null(), 0, ptr::null()),
-            SPLOT_EINVAL
-        );
-        assert_eq!(
             splot_get_picture(ptr::null_mut(), ptr::null_mut()),
-            SPLOT_EINVAL
-        );
-        assert_eq!(
             splot_wait_picture(ptr::null_mut(), ptr::null_mut()),
-            SPLOT_EINVAL
-        );
+        ] {
+            assert_eq!(rc, SPLOT_EINVAL);
+        }
         splot_flush(ptr::null_mut());
         splot_drain(ptr::null_mut());
         splot_picture_unref(ptr::null_mut());
         splot_close(ptr::null_mut());
-        splot_close(&raw mut decoder);
+        splot_close(&raw mut dec);
     }
+    let mut err_dec = open_with(|_| {});
+    assert_eq!(send_null(err_dec, &[0x01, 0x08, 0x05, 0x10]), SPLOT_OK);
+    unsafe { splot_drain(err_dec) };
+    assert!(get_pic(err_dec).0 == SPLOT_EDECODE && get_pic(err_dec).0 == SPLOT_ESTATE);
+    unsafe { splot_close(&raw mut err_dec) };
 }
 
 #[test]
-fn a_decode_error_ends_the_session() {
-    let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
-    let mut decoder = ptr::null_mut();
-    unsafe {
-        splot_default_settings(settings.as_mut_ptr());
-        assert_eq!(splot_open(&raw mut decoder, settings.as_ptr()), SPLOT_OK);
-        let garbage = [0x01, 0x08, 0x05, 0x10];
-        assert_eq!(
-            splot_send_data(decoder, garbage.as_ptr(), garbage.len(), ptr::null()),
-            SPLOT_OK
-        );
-        splot_drain(decoder);
-        let mut picture = core::mem::zeroed::<SplotPicture>();
-        assert_eq!(splot_get_picture(decoder, &raw mut picture), SPLOT_EDECODE);
-        assert_eq!(splot_get_picture(decoder, &raw mut picture), SPLOT_ESTATE);
-        splot_close(&raw mut decoder);
-    }
-}
-
-fn decode_layers(
-    stream_units: &[Vec<u8>],
-    configure: impl FnOnce(&mut SplotSettings),
-    mut inspect: impl FnMut(&SplotPicture),
-) {
-    let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
-    let mut decoder = ptr::null_mut();
-    unsafe {
-        splot_default_settings(settings.as_mut_ptr());
-        let mut settings = settings.assume_init();
-        settings.n_threads = 1;
-        configure(&mut settings);
-        assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
-        let mut take = |decoder: *mut SplotDecoder| loop {
-            let mut picture = core::mem::zeroed::<SplotPicture>();
-            match splot_get_picture(decoder, &raw mut picture) {
-                SPLOT_OK => {
-                    inspect(&picture);
-                    splot_picture_unref(&raw mut picture);
-                }
-                SPLOT_EAGAIN | SPLOT_EOF => break,
-                error => panic!("splot_get_picture failed: {error}"),
-            }
-        };
-        for unit in stream_units {
-            loop {
-                match splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()) {
-                    SPLOT_OK => break,
-                    SPLOT_EAGAIN => take(decoder),
-                    error => panic!("splot_send_data failed: {error}"),
-                }
-            }
-            take(decoder);
-        }
-        splot_drain(decoder);
-        take(decoder);
-        splot_close(&raw mut decoder);
-    }
-}
-
-#[test]
-fn temporal_layer_and_output_mask_match_batch_decoder_and_report_layer_ids() {
+fn layer_masks_and_operating_points_match_batch_decoder() {
     const DEP_8BIT: &[u8] =
         include_bytes!("../../../tests/conformance/vectors/valid/syn-tlayer2-dependent-8bit.ivf");
-    let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-    let stream_units = units(DEP_8BIT);
-    for (mask, selection, expected_tlayers) in [
-        (1, splot_decode::TemporalLayerSelection::BASE_ONLY, [0, 0]),
-        (
-            2,
-            splot_decode::TemporalLayerSelection::OutputMask(2),
-            [1, 1],
-        ),
-    ] {
-        let mut raw = Vec::new();
-        let mut seen_tlayers = Vec::new();
-        decode_layers(
-            &stream_units,
-            |settings| settings.temporal_output_mask = mask,
-            |picture| {
-                append(picture, &mut raw);
-                seen_tlayers.push(picture.temporal_layer_id);
-            },
-        );
-        assert_eq!(seen_tlayers, expected_tlayers);
-        let mut expected = Vec::new();
-        context
-            .decode_raw_bytes(
-                DEP_8BIT,
-                DecodeOptions::default().with_temporal_layer_selection(selection),
-                &mut expected,
-            )
-            .unwrap();
-        assert_eq!(raw, expected);
-    }
-}
-
-#[test]
-fn embedded_output_mask_matches_batch_decoder_and_reports_embedded_layer_ids() {
     const MLAYER_8BIT: &[u8] =
         include_bytes!("../../../tests/conformance/vectors/valid/syn-mlayer2-crossref-8bit.obu");
-    check_embedded_output_masks(
-        MLAYER_8BIT,
-        &[
-            (0, &[0, 1, 0, 1, 0, 1]),
-            (1, &[0, 0, 0]),
-            (2, &[1, 1, 1]),
-            (3, &[0, 1, 0, 1, 0, 1]),
-        ],
-    );
-}
-
-#[test]
-fn derived_sef_reports_the_reference_layers_to_the_c_host() {
     const DERIVED_SEF: &[u8] =
         include_bytes!("../../../tests/conformance/vectors/valid/syn-mlayer2-derived-sef-8bit.obu");
-    check_embedded_output_masks(
-        DERIVED_SEF,
-        &[
-            (0, &[0, 1, 0, 0]),
-            (1, &[0, 0]),
-            (2, &[1]),
-            (3, &[0, 1, 0, 0]),
-        ],
-    );
-}
-
-fn check_embedded_output_masks(fixture: &[u8], cases: &[(u8, &[u8])]) {
-    let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-    let stream_units = units(fixture);
-    for &(mask, expected_mlayers) in cases {
-        let mut raw = Vec::new();
-        let mut seen_mlayers = Vec::new();
-        decode_layers(
-            &stream_units,
-            |settings| settings.embedded_output_mask = mask,
-            |picture| {
-                append(picture, &mut raw);
-                seen_mlayers.push(picture.embedded_layer_id);
-                assert_eq!(picture.temporal_layer_id, 0);
-            },
-        );
-        assert_eq!(seen_mlayers, expected_mlayers);
-        let selection = if mask == 0 {
-            splot_decode::EmbeddedLayerSelection::All
-        } else {
-            splot_decode::EmbeddedLayerSelection::OutputMask(mask)
-        };
-        let mut expected = Vec::new();
-        context
-            .decode_raw_bytes(
-                fixture,
-                DecodeOptions::default().with_embedded_layer_selection(selection),
-                &mut expected,
-            )
-            .unwrap();
-        assert_eq!(raw, expected);
-    }
-}
-
-#[test]
-fn extended_output_mask_matches_batch_decoder_and_reports_extended_layer_ids() {
     const XLAYER_ISO: &[u8] = include_bytes!(
         "../../../tests/conformance/vectors/valid/syn-xlayer3-7-global-lcr-isolation.obu"
     );
-    let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-    let stream_units = units(XLAYER_ISO);
-    let mut invalid_settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
-    unsafe {
-        splot_default_settings(invalid_settings.as_mut_ptr());
-        let mut invalid = invalid_settings.assume_init();
-        invalid.extended_output_mask = 1u32 << 31;
-        let mut bad_decoder = ptr::null_mut();
-        assert_eq!(
-            splot_open(&raw mut bad_decoder, &raw const invalid),
-            SPLOT_EINVAL
-        );
-    }
-    for (mask, expected_xlayers) in [
-        (0u32, vec![3u8, 7, 3, 7, 3, 7, 3, 7]),
-        (1u32 << 3, vec![3u8, 3, 3, 3]),
-        (1u32 << 7, vec![7u8, 7, 7, 7]),
-        ((1u32 << 3) | (1u32 << 7), vec![3u8, 7, 3, 7, 3, 7, 3, 7]),
+    const MSDO_OPS: &[u8] =
+        include_bytes!("../../../tests/conformance/vectors/valid/syn-msdo-ops-random-access.obu");
+    let ctx = ctx1();
+    let su = units(DEP_8BIT);
+    for (mask, sel, want) in [
+        (1, TemporalLayerSelection::BASE_ONLY, [0, 0]),
+        (2, TemporalLayerSelection::OutputMask(2), [1, 1]),
     ] {
-        let mut raw_x3 = Vec::new();
-        let mut raw_x7 = Vec::new();
-        let mut seen_xlayers = Vec::new();
+        let (mut raw, mut seen, mut expected) = (Vec::new(), Vec::new(), Vec::new());
         decode_layers(
-            &stream_units,
-            |settings| settings.extended_output_mask = mask,
-            |picture| {
-                match picture.extended_layer_id {
-                    3 => append(picture, &mut raw_x3),
-                    7 => append(picture, &mut raw_x7),
-                    other => panic!("unexpected extended_layer_id {other}"),
-                }
-                seen_xlayers.push(picture.extended_layer_id);
+            &su,
+            |s| s.temporal_output_mask = mask,
+            |p| {
+                append(p, &mut raw);
+                seen.push(p.temporal_layer_id);
             },
         );
-        assert_eq!(seen_xlayers, expected_xlayers);
-        for (layer, raw) in [(3, raw_x3), (7, raw_x7)] {
-            if expected_xlayers.contains(&layer) {
-                let mut expected = Vec::new();
-                context
-                    .decode_raw_bytes(
-                        XLAYER_ISO,
-                        DecodeOptions::default().with_extended_layer_selection(
-                            splot_decode::ExtendedLayerSelection::OutputMask(1 << layer),
-                        ),
-                        &mut expected,
-                    )
-                    .unwrap();
-                assert_eq!(raw, expected, "extended layer {layer}");
+        ctx.decode_raw_bytes(
+            DEP_8BIT,
+            DecodeOptions::default().with_temporal_layer_selection(sel),
+            &mut expected,
+        )
+        .unwrap();
+        assert!(seen == want && raw == expected);
+    }
+    for (fixture, cases) in [
+        (
+            MLAYER_8BIT,
+            &[
+                (0u8, &[0u8, 1, 0, 1, 0, 1][..]),
+                (1, &[0, 0, 0]),
+                (2, &[1, 1, 1]),
+                (3, &[0, 1, 0, 1, 0, 1]),
+            ][..],
+        ),
+        (
+            DERIVED_SEF,
+            &[
+                (0, &[0, 1, 0, 0]),
+                (1, &[0, 0]),
+                (2, &[1]),
+                (3, &[0, 1, 0, 0]),
+            ],
+        ),
+    ] {
+        let su = units(fixture);
+        for &(mask, want) in cases {
+            let (mut raw, mut seen, mut expected) = (Vec::new(), Vec::new(), Vec::new());
+            decode_layers(
+                &su,
+                |s| s.embedded_output_mask = mask,
+                |p| {
+                    append(p, &mut raw);
+                    seen.push(p.embedded_layer_id);
+                    assert_eq!(p.temporal_layer_id, 0);
+                },
+            );
+            let sel = if mask == 0 {
+                EmbeddedLayerSelection::All
+            } else {
+                EmbeddedLayerSelection::OutputMask(mask)
+            };
+            ctx.decode_raw_bytes(
+                fixture,
+                DecodeOptions::default().with_embedded_layer_selection(sel),
+                &mut expected,
+            )
+            .unwrap();
+            assert!(seen == want && raw == expected);
+        }
+    }
+    let su = units(XLAYER_ISO);
+    let (mut bad, mut bd) = (default_settings(), ptr::null_mut());
+    bad.extended_output_mask = 1u32 << 31;
+    assert_eq!(
+        unsafe { splot_open(&raw mut bd, &raw const bad) },
+        SPLOT_EINVAL
+    );
+    for (mask, want) in [
+        (0u32, &[3u8, 7, 3, 7, 3, 7, 3, 7][..]),
+        (1 << 3, &[3, 3, 3, 3]),
+        (1 << 7, &[7, 7, 7, 7]),
+        ((1 << 3) | (1 << 7), &[3, 7, 3, 7, 3, 7, 3, 7]),
+    ] {
+        let (mut r3, mut r7, mut seen) = (Vec::new(), Vec::new(), Vec::new());
+        decode_layers(
+            &su,
+            |s| s.extended_output_mask = mask,
+            |p| {
+                match p.extended_layer_id {
+                    3 => append(p, &mut r3),
+                    7 => append(p, &mut r7),
+                    x => panic!("unexpected {x}"),
+                }
+                seen.push(p.extended_layer_id);
+            },
+        );
+        assert_eq!(seen, want);
+        for (layer, raw) in [(3, r3), (7, r7)] {
+            if want.contains(&layer) {
+                let mut exp = Vec::new();
+                ctx.decode_raw_bytes(
+                    XLAYER_ISO,
+                    DecodeOptions::default().with_extended_layer_selection(
+                        ExtendedLayerSelection::OutputMask(1 << layer),
+                    ),
+                    &mut exp,
+                )
+                .unwrap();
+                assert_eq!(raw, exp);
             } else {
                 assert!(raw.is_empty());
             }
         }
     }
-}
 
-fn append_rust_picture(picture: &Picture, out: &mut Vec<u8>) {
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        match picture.plane(plane) {
-            Some(PictureSamples::Eight(plane)) => {
-                let rect = plane.visible_rect();
-                let stride = plane.stride_samples();
-                let samples = plane.samples();
-                for row in 0..rect.height() {
-                    let start = (rect.y() + row) * stride + rect.x();
-                    out.extend_from_slice(&samples[start..start + rect.width()]);
+    let su = units(MSDO_OPS);
+    let (none, inv) = (
+        mk_op(SplotOperatingPointScope::None as u8, 0, 0, 0),
+        mk_op(u8::MAX, 0, 0, 0),
+    );
+    assert!(splot_op_none() == none && SplotOperatingPoint::default() == none);
+    let (g, l) = (splot_op_global, splot_op_local);
+    let bad_ctor = [
+        g(16, 0),
+        g(0, 7),
+        g(256, 0),
+        g(0, 256),
+        g(u32::MAX, u32::MAX),
+        l(31, 0, 0),
+        l(0, 16, 0),
+        l(0, 0, 7),
+        l(256, 0, 0),
+        l(0, 256, 0),
+        l(0, 0, 256),
+        l(u32::MAX, 0, 0),
+    ];
+    assert!(bad_ctor.iter().all(|&b| b == inv && b != none));
+    let bad_fields = [
+        mk_op(0, 1, 0, 0),
+        mk_op(0, 0, 1, 0),
+        mk_op(0, 0, 0, 1),
+        mk_op(3, 0, 0, 0),
+        inv,
+        mk_op(1, 1, 0, 0),
+        mk_op(1, 0, 16, 0),
+        mk_op(1, 0, 0, 7),
+        mk_op(2, 31, 0, 0),
+        mk_op(2, 0, 16, 0),
+        mk_op(2, 0, 0, 7),
+    ];
+    unsafe {
+        assert!(
+            zeroed::<SplotOperatingPoint>() == none
+                && zeroed::<SplotSettings>().operating_point == none
+        );
+        let mut s = default_settings();
+        s.n_threads = 1;
+        assert_eq!(s.operating_point, none);
+        for (op, want) in [
+            (l(30, 15, 6), mk_op(2, 30, 15, 6)),
+            (g(15, 6), mk_op(1, 0, 15, 6)),
+            (splot_op_none(), none),
+            (g(0, 0), mk_op(1, 0, 0, 0)),
+            (l(0, 0, 0), mk_op(2, 0, 0, 0)),
+        ] {
+            s.operating_point = op;
+            assert_eq!(s.operating_point, want);
+            let mut dec = ptr::null_mut();
+            assert_eq!(splot_open(&raw mut dec, &raw const s), SPLOT_OK);
+            splot_close(&raw mut dec);
+        }
+        let invalid = bad_fields
+            .into_iter()
+            .chain(bad_ctor)
+            .map(|op| (op, 0, 0, 0))
+            .chain(
+                [g(0, 1), l(3, 2, 0)]
+                    .into_iter()
+                    .flat_map(|op| [(op, 1, 0, 0), (op, 0, 1, 0), (op, 0, 0, 1u32 << 3)]),
+            );
+        for (op, tm, em, xm) in invalid {
+            let (mut bs, mut bd) = (default_settings(), ptr::null_mut());
+            (
+                bs.operating_point,
+                bs.temporal_output_mask,
+                bs.embedded_output_mask,
+                bs.extended_output_mask,
+            ) = (op, tm, em, xm);
+            assert!(splot_open(&raw mut bd, &raw const bs) == SPLOT_EINVAL && bd.is_null());
+            assert_eq!(
+                splot_open_with_atlases(&raw mut bd, &raw const bs, ptr::null(), 0),
+                SPLOT_EINVAL
+            );
+        }
+        let mut absent = open_with(|s| {
+            s.n_threads = 1;
+            s.operating_point = g(15, 6);
+        });
+        let mut failed = false;
+        for u in &su {
+            match send_null(absent, u) {
+                SPLOT_OK => {}
+                SPLOT_EDECODE => {
+                    failed = true;
+                    break;
                 }
+                e => panic!("send {e}"),
             }
-            Some(PictureSamples::Ten(plane)) => {
-                let rect = plane.visible_rect();
-                let stride = plane.stride_samples();
-                let samples = plane.samples();
-                for row in 0..rect.height() {
-                    let start = (rect.y() + row) * stride + rect.x();
-                    for &sample in &samples[start..start + rect.width()] {
-                        out.extend_from_slice(&sample.to_le_bytes());
-                    }
+            match get_pic(absent).0 {
+                SPLOT_EAGAIN => {}
+                SPLOT_EDECODE => {
+                    failed = true;
+                    break;
                 }
+                e => panic!("get {e}"),
             }
-            None => {}
+        }
+        if !failed {
+            splot_drain(absent);
+            assert_eq!(get_pic(absent).0, SPLOT_EDECODE);
+        }
+        splot_close(&raw mut absent);
+    }
+    let op_g = |ops_id, op_index| OperatingPointSelection::Global { ops_id, op_index };
+    let op_l = |xl, ops_id, op_index| OperatingPointSelection::Local {
+        xlayer_id: splot_core::types::ExtendedLayerId::from_bits(xl),
+        ops_id,
+        op_index,
+    };
+    for (op, sel, want_x) in [
+        (splot_op_none(), OperatingPointSelection::None, None),
+        (g(0, 1), op_g(0, 1), Some(&[3u8, 3, 3, 3, 3, 3][..])),
+        (
+            g(1, 0),
+            op_g(1, 0),
+            Some(&[3u8, 7, 3, 3, 7, 3, 3, 7, 3][..]),
+        ),
+        (
+            l(3, 2, 0),
+            op_l(3, 2, 0),
+            Some(&[3u8, 7, 7, 3, 7, 7, 3, 7, 7][..]),
+        ),
+    ] {
+        let (mut b3, mut b7, mut seen, mut c_frames) = (0usize, 0usize, Vec::new(), Vec::new());
+        decode_layers(
+            &su,
+            |s| s.operating_point = op,
+            |p| {
+                let mut raw = Vec::new();
+                append(p, &mut raw);
+                match p.extended_layer_id {
+                    3 => b3 += raw.len(),
+                    7 => b7 += raw.len(),
+                    x => panic!("unexpected {x}"),
+                }
+                seen.push(p.extended_layer_id);
+                c_frames.push((
+                    p.extended_layer_id,
+                    p.embedded_layer_id,
+                    p.temporal_layer_id,
+                    raw,
+                ));
+            },
+        );
+        if let Some(wx) = want_x {
+            assert_eq!(seen, wx);
+        } else {
+            assert!(seen.contains(&3) && seen.contains(&7));
+        }
+        assert_eq!(c_frames, rust_streaming_outputs(&su, sel));
+        let rep = ctx
+            .decode_frame_report_bytes(
+                MSDO_OPS,
+                DecodeOptions::default().with_operating_point_selection(sel),
+                |_| (),
+            )
+            .unwrap();
+        assert_eq!(
+            rep.frames
+                .iter()
+                .map(|f| f.extended_layer_id.get())
+                .collect::<Vec<_>>(),
+            seen
+        );
+        for (layer, bytes, w) in [(3, b3, 64), (7, b7, 80)] {
+            assert_eq!(
+                bytes,
+                seen.iter()
+                    .map(|&id| usize::from(id == layer))
+                    .sum::<usize>()
+                    * w
+                    * 64
+                    * 3
+                    / 2
+            );
         }
     }
 }
 
 fn rust_streaming_outputs(
-    stream_units: &[Vec<u8>],
-    selection: OperatingPointSelection,
+    su: &[Vec<u8>],
+    sel: OperatingPointSelection,
 ) -> Vec<(u8, u8, u8, Vec<u8>)> {
-    let settings = DecoderSettings::default()
-        .with_threads(ThreadCount::from(1usize))
-        .with_operating_point_selection(selection);
-    let mut decoder = Decoder::new(settings).unwrap();
+    let mut dec = Decoder::new(
+        DecoderSettings::default()
+            .with_threads(ThreadCount::from(1usize))
+            .with_operating_point_selection(sel),
+    )
+    .unwrap();
     let mut frames = Vec::new();
-    let mut take = |decoder: &mut Decoder| {
-        while let Some(picture) = decoder.get_picture().unwrap() {
+    let mut take = |d: &mut Decoder| {
+        while let Some(p) = d.get_picture().unwrap() {
             let mut raw = Vec::new();
-            append_rust_picture(&picture, &mut raw);
+            for id in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                match p.plane(id) {
+                    Some(PictureSamples::Eight(pl)) => {
+                        pl.visible_rows().for_each(|r| raw.extend_from_slice(r));
+                    }
+                    Some(PictureSamples::Ten(pl)) => pl
+                        .visible_rows()
+                        .flatten()
+                        .for_each(|s| raw.extend_from_slice(&s.to_le_bytes())),
+                    None => {}
+                }
+            }
             frames.push((
-                picture.extended_layer_id().get(),
-                picture.embedded_layer_id().get(),
-                picture.temporal_layer_id().get(),
+                p.extended_layer_id().get(),
+                p.embedded_layer_id().get(),
+                p.temporal_layer_id().get(),
                 raw,
             ));
         }
     };
-    for unit in stream_units {
-        loop {
-            match decoder.send_data(unit, DataProps::default()).unwrap() {
-                SendStatus::Accepted => break,
-                SendStatus::Full => take(&mut decoder),
-            }
+    for u in su {
+        while matches!(
+            dec.send_data(u, DataProps::default()).unwrap(),
+            SendStatus::Full
+        ) {
+            take(&mut dec);
         }
-        take(&mut decoder);
+        take(&mut dec);
     }
-    decoder.drain();
-    take(&mut decoder);
+    dec.drain();
+    take(&mut dec);
     frames
 }
 
 #[test]
-fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
-    const MSDO_OPS: &[u8] =
-        include_bytes!("../../../tests/conformance/vectors/valid/syn-msdo-ops-random-access.obu");
-    let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-    let stream_units = units(MSDO_OPS);
-    let canonical_none = SplotOperatingPoint {
-        scope: SplotOperatingPointScope::None as u8,
-        xlayer_id: 0,
-        ops_id: 0,
-        index: 0,
-    };
-    let canonical_invalid = SplotOperatingPoint {
-        scope: u8::MAX,
-        xlayer_id: 0,
-        ops_id: 0,
-        index: 0,
-    };
-    assert_eq!(splot_op_none(), canonical_none);
-    assert_eq!(SplotOperatingPoint::default(), canonical_none);
-    let invalid_constructed = [
-        splot_op_global(16, 0),
-        splot_op_global(0, 7),
-        splot_op_global(256, 0),
-        splot_op_global(0, 256),
-        splot_op_global(u32::MAX, u32::MAX),
-        splot_op_local(31, 0, 0),
-        splot_op_local(0, 16, 0),
-        splot_op_local(0, 0, 7),
-        splot_op_local(256, 0, 0),
-        splot_op_local(0, 256, 0),
-        splot_op_local(0, 0, 256),
-        splot_op_local(u32::MAX, 0, 0),
-    ];
-    for invalid in invalid_constructed {
-        assert_eq!(invalid, canonical_invalid);
-        assert_ne!(invalid, canonical_none);
-    }
-    let invalid_fields = [
-        SplotOperatingPoint {
-            xlayer_id: 1,
-            ..canonical_none
-        },
-        SplotOperatingPoint {
-            ops_id: 1,
-            ..canonical_none
-        },
-        SplotOperatingPoint {
-            index: 1,
-            ..canonical_none
-        },
-        SplotOperatingPoint {
-            scope: 3,
-            ..canonical_none
-        },
-        canonical_invalid,
-        SplotOperatingPoint {
-            scope: 1,
-            xlayer_id: 1,
-            ..canonical_none
-        },
-        SplotOperatingPoint {
-            scope: 1,
-            ops_id: 16,
-            ..canonical_none
-        },
-        SplotOperatingPoint {
-            scope: 1,
-            index: 7,
-            ..canonical_none
-        },
-        SplotOperatingPoint {
-            scope: 2,
-            xlayer_id: 31,
-            ..canonical_none
-        },
-        SplotOperatingPoint {
-            scope: 2,
-            ops_id: 16,
-            ..canonical_none
-        },
-        SplotOperatingPoint {
-            scope: 2,
-            index: 7,
-            ..canonical_none
-        },
-    ];
-    let invalid_cases = invalid_fields
-        .into_iter()
-        .chain(invalid_constructed)
-        .map(|op| (op, 0, 0, 0))
-        .chain(
-            [splot_op_global(0, 1), splot_op_local(3, 2, 0)]
-                .into_iter()
-                .flat_map(|op| [(op, 1, 0, 0), (op, 0, 1, 0), (op, 0, 0, 1u32 << 3)]),
-        );
-    unsafe {
-        let zeroed_op = core::mem::zeroed::<SplotOperatingPoint>();
-        assert_eq!(zeroed_op, canonical_none);
-        let zeroed_settings = core::mem::zeroed::<SplotSettings>();
-        assert_eq!(zeroed_settings.operating_point, canonical_none);
-        let mut settings_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
-        splot_default_settings(settings_uninit.as_mut_ptr());
-        let mut settings = settings_uninit.assume_init();
-        settings.n_threads = 1;
-        assert_eq!(settings.operating_point, canonical_none);
-        for (op, expected) in [
-            (
-                splot_op_local(30, 15, 6),
-                SplotOperatingPoint {
-                    scope: SplotOperatingPointScope::Local as u8,
-                    xlayer_id: 30,
-                    ops_id: 15,
-                    index: 6,
-                },
-            ),
-            (
-                splot_op_global(15, 6),
-                SplotOperatingPoint {
-                    scope: SplotOperatingPointScope::Global as u8,
-                    xlayer_id: 0,
-                    ops_id: 15,
-                    index: 6,
-                },
-            ),
-            (splot_op_none(), canonical_none),
-            (
-                splot_op_global(0, 0),
-                SplotOperatingPoint {
-                    scope: SplotOperatingPointScope::Global as u8,
-                    xlayer_id: 0,
-                    ops_id: 0,
-                    index: 0,
-                },
-            ),
-            (
-                splot_op_local(0, 0, 0),
-                SplotOperatingPoint {
-                    scope: SplotOperatingPointScope::Local as u8,
-                    xlayer_id: 0,
-                    ops_id: 0,
-                    index: 0,
-                },
-            ),
-        ] {
-            settings.operating_point = op;
-            assert_eq!(settings.operating_point, expected);
-            let mut decoder = ptr::null_mut();
-            assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
-            splot_close(&raw mut decoder);
-        }
-        for (op, temporal_mask, embedded_mask, extended_mask) in invalid_cases {
-            let mut s_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
-            splot_default_settings(s_uninit.as_mut_ptr());
-            let mut s = s_uninit.assume_init();
-            s.operating_point = op;
-            s.temporal_output_mask = temporal_mask;
-            s.embedded_output_mask = embedded_mask;
-            s.extended_output_mask = extended_mask;
-            let mut bad_decoder = ptr::null_mut();
-            assert_eq!(splot_open(&raw mut bad_decoder, &raw const s), SPLOT_EINVAL);
-            assert!(bad_decoder.is_null());
-            assert_eq!(
-                splot_open_with_atlases(&raw mut bad_decoder, &raw const s, ptr::null(), 0),
-                SPLOT_EINVAL
-            );
-            assert!(bad_decoder.is_null());
-        }
-        let mut absent_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
-        splot_default_settings(absent_uninit.as_mut_ptr());
-        let mut absent_settings = absent_uninit.assume_init();
-        absent_settings.n_threads = 1;
-        absent_settings.operating_point = splot_op_global(15, 6);
-        let mut absent_decoder = ptr::null_mut();
-        assert_eq!(
-            splot_open(&raw mut absent_decoder, &raw const absent_settings),
-            SPLOT_OK
-        );
-        let mut decode_failed = false;
-        for unit in &stream_units {
-            match splot_send_data(absent_decoder, unit.as_ptr(), unit.len(), ptr::null()) {
-                SPLOT_OK => {}
-                SPLOT_EDECODE => {
-                    decode_failed = true;
-                    break;
-                }
-                error => panic!("unexpected send status for absent OPS: {error}"),
-            }
-            let mut picture = core::mem::zeroed::<SplotPicture>();
-            match splot_get_picture(absent_decoder, &raw mut picture) {
-                SPLOT_EAGAIN => {}
-                SPLOT_EDECODE => {
-                    decode_failed = true;
-                    break;
-                }
-                status => panic!("unexpected get status for absent OPS: {status}"),
-            }
-        }
-        if !decode_failed {
-            splot_drain(absent_decoder);
-            let mut picture = core::mem::zeroed::<SplotPicture>();
-            assert_eq!(
-                splot_get_picture(absent_decoder, &raw mut picture),
-                SPLOT_EDECODE
-            );
-        }
-        splot_close(&raw mut absent_decoder);
-    }
-    for (operating_point, selection, expected_xlayers) in [
-        (splot_op_none(), OperatingPointSelection::None, None),
-        (
-            splot_op_global(0, 1),
-            OperatingPointSelection::Global {
-                ops_id: 0,
-                op_index: 1,
-            },
-            Some(vec![3u8, 3, 3, 3, 3, 3]),
-        ),
-        (
-            splot_op_global(1, 0),
-            OperatingPointSelection::Global {
-                ops_id: 1,
-                op_index: 0,
-            },
-            Some(vec![3u8, 7, 3, 3, 7, 3, 3, 7, 3]),
-        ),
-        (
-            splot_op_local(3, 2, 0),
-            OperatingPointSelection::Local {
-                xlayer_id: splot_core::types::ExtendedLayerId::from_bits(3),
-                ops_id: 2,
-                op_index: 0,
-            },
-            Some(vec![3u8, 7, 7, 3, 7, 7, 3, 7, 7]),
-        ),
-    ] {
-        let mut x3_bytes = 0;
-        let mut x7_bytes = 0;
-        let mut seen_xlayers = Vec::new();
-        let mut c_frames = Vec::new();
-        decode_layers(
-            &stream_units,
-            |settings| settings.operating_point = operating_point,
-            |picture| {
-                let mut frame_raw = Vec::new();
-                append(picture, &mut frame_raw);
-                match picture.extended_layer_id {
-                    3 => x3_bytes += frame_raw.len(),
-                    7 => x7_bytes += frame_raw.len(),
-                    other => panic!("unexpected extended_layer_id {other}"),
-                }
-                seen_xlayers.push(picture.extended_layer_id);
-                c_frames.push((
-                    picture.extended_layer_id,
-                    picture.embedded_layer_id,
-                    picture.temporal_layer_id,
-                    frame_raw,
-                ));
-            },
-        );
-        if let Some(expected_xlayers) = expected_xlayers {
-            assert_eq!(seen_xlayers, expected_xlayers);
-        } else {
-            assert!(seen_xlayers.contains(&3) && seen_xlayers.contains(&7));
-        }
-        assert_eq!(c_frames, rust_streaming_outputs(&stream_units, selection));
-        let report = context
-            .decode_frame_report_bytes(
-                MSDO_OPS,
-                DecodeOptions::default().with_operating_point_selection(selection),
-                |_| (),
-            )
-            .unwrap();
-        assert_eq!(
-            report
-                .frames
-                .iter()
-                .map(|frame| frame.extended_layer_id.get())
-                .collect::<Vec<_>>(),
-            seen_xlayers
-        );
-        for (layer, bytes, width) in [(3, x3_bytes, 64), (7, x7_bytes, 80)] {
-            let count = seen_xlayers
-                .iter()
-                .fold(0usize, |n, &id| n + usize::from(id == layer));
-            assert_eq!(bytes, count * width * 64 * 3 / 2);
-        }
-    }
-}
-
-#[test]
-fn owning_outputs_reject_occupied_slots_and_picture_ref_shares_ownership() {
+fn owning_outputs_picture_ref_and_aligned_plane_storage() {
     struct SendPic(SplotPicture);
     unsafe impl Send for SendPic {}
-    let expected = batch_raw(FIXTURES[0], false);
-    let stream_units = units(FIXTURES[0]);
-    let mut settings_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
+    let (expected, su) = (batch_raw(FIXTURES[0], false), units(FIXTURES[0]));
+    let mut s = default_settings();
+    s.n_threads = 1;
+    let mut dec = open_with(|cfg| cfg.n_threads = 1);
     unsafe {
-        splot_default_settings(settings_uninit.as_mut_ptr());
-        let mut settings = settings_uninit.assume_init();
-        settings.n_threads = 1;
-        let mut decoder = ptr::null_mut();
-        assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
-        let original_decoder = decoder;
+        let orig = dec;
+        assert!(splot_open(&raw mut dec, &raw const s) == SPLOT_EINVAL && dec == orig);
         assert_eq!(
-            splot_open(&raw mut decoder, &raw const settings),
+            splot_open_with_atlases(&raw mut dec, &raw const s, ptr::null(), 0),
             SPLOT_EINVAL
         );
-        assert_eq!(decoder, original_decoder);
-        assert_eq!(
-            splot_open_with_atlases(&raw mut decoder, &raw const settings, ptr::null(), 0),
-            SPLOT_EINVAL
-        );
-        assert_eq!(decoder, original_decoder);
-        for unit in &stream_units {
-            assert_eq!(
-                splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()),
-                SPLOT_OK
-            );
-            let mut pic = core::mem::zeroed::<SplotPicture>();
-            match splot_wait_picture(decoder, &raw mut pic) {
-                SPLOT_OK => {
-                    let saved_internal = pic.internal;
-                    let saved_y = pic.planes[0].data;
-                    assert_eq!(splot_get_picture(decoder, &raw mut pic), SPLOT_EINVAL);
-                    assert_eq!(pic.internal, saved_internal);
-                    assert_eq!(pic.planes[0].data, saved_y);
-                    assert_eq!(
+        for u in &su {
+            assert_eq!(send_null(dec, u), SPLOT_OK);
+            match wait_pic(dec) {
+                (SPLOT_OK, mut pic) => {
+                    let (si, sy) = (pic.internal, pic.planes[0].data);
+                    for rc in [
+                        splot_get_picture(dec, &raw mut pic),
                         splot_get_picture(ptr::null_mut(), &raw mut pic),
-                        SPLOT_EINVAL
-                    );
-                    assert_eq!(pic.internal, saved_internal);
-                    assert_eq!(splot_wait_picture(decoder, &raw mut pic), SPLOT_EINVAL);
-                    assert_eq!(pic.internal, saved_internal);
-                    assert_eq!(pic.planes[0].data, saved_y);
-                    assert_eq!(
+                        splot_wait_picture(dec, &raw mut pic),
                         splot_picture_ref(&raw mut pic, &raw const pic),
-                        SPLOT_EINVAL
-                    );
-                    assert_eq!(pic.internal, saved_internal);
-                    assert_eq!(splot_picture_ref(&raw mut pic, ptr::null()), SPLOT_EINVAL);
-                    assert_eq!(pic.internal, saved_internal);
-                    assert_eq!(
+                        splot_picture_ref(&raw mut pic, ptr::null()),
                         splot_apply_grain(&raw mut pic, &raw const pic),
-                        SPLOT_EINVAL
-                    );
-                    assert_eq!(pic.internal, saved_internal);
-                    assert_eq!(splot_apply_grain(&raw mut pic, ptr::null()), SPLOT_EINVAL);
-                    assert_eq!(pic.internal, saved_internal);
-                    let mut other = core::mem::zeroed::<SplotPicture>();
-                    assert_eq!(splot_picture_ref(&raw mut other, &raw const pic), SPLOT_OK);
+                        splot_apply_grain(&raw mut pic, ptr::null()),
+                    ] {
+                        assert!(
+                            rc == SPLOT_EINVAL && pic.internal == si && pic.planes[0].data == sy
+                        );
+                    }
+                    let mut other = ref_pic(&pic);
                     assert_eq!(
                         splot_picture_ref(&raw mut other, &raw const pic),
                         SPLOT_EINVAL
@@ -1584,234 +1204,165 @@ fn owning_outputs_reject_occupied_slots_and_picture_ref_shares_ownership() {
                         splot_apply_grain(&raw mut other, &raw const pic),
                         SPLOT_EINVAL
                     );
-                    assert_eq!(other.planes, pic.planes);
-                    assert_eq!(other.internal, pic.internal);
-                    splot_picture_unref(&raw mut other);
-                    assert!(other.internal.is_null());
-                    splot_picture_unref(&raw mut pic);
-                    assert!(pic.internal.is_null());
+                    assert!(other.planes == pic.planes && other.internal == pic.internal);
+                    unref(&mut other);
+                    unref(&mut pic);
+                    assert!(other.internal.is_null() && pic.internal.is_null());
                     break;
                 }
-                SPLOT_EAGAIN => {}
-                status => panic!("unexpected wait_picture status: {status}"),
+                (SPLOT_EAGAIN, _) => {}
+                (e, _) => panic!("wait {e}"),
             }
         }
-        splot_flush(decoder);
+        splot_flush(dec);
         let mut raw = Vec::new();
-        for unit in &stream_units {
+        for u in &su {
             loop {
-                match splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()) {
+                match send_null(dec, u) {
                     SPLOT_OK => break,
                     SPLOT_EAGAIN => {
-                        let mut early = core::mem::zeroed::<SplotPicture>();
-                        if splot_get_picture(decoder, &raw mut early) == SPLOT_OK {
-                            append(&early, &mut raw);
-                            splot_picture_unref(&raw mut early);
+                        if let (SPLOT_OK, mut p) = get_pic(dec) {
+                            append(&p, &mut raw);
+                            unref(&mut p);
                         }
                     }
-                    status => panic!("unexpected send_data status: {status}"),
+                    e => panic!("send {e}"),
                 }
             }
         }
-        splot_drain(decoder);
-        let mut holder = core::mem::zeroed::<SplotPicture>();
-        assert_eq!(splot_get_picture(decoder, &raw mut holder), SPLOT_OK);
-        let holder_internal = holder.internal;
-        let holder_y = holder.planes[0].data;
-        assert_eq!(splot_get_picture(decoder, &raw mut holder), SPLOT_EINVAL);
-        assert_eq!(splot_wait_picture(decoder, &raw mut holder), SPLOT_EINVAL);
-        assert_eq!(holder.internal, holder_internal);
-        assert_eq!(holder.planes[0].data, holder_y);
+        splot_drain(dec);
+        let (rc, mut holder) = get_pic(dec);
+        assert_eq!(rc, SPLOT_OK);
+        let (hi, hy) = (holder.internal, holder.planes[0].data);
+        assert!(
+            splot_get_picture(dec, &raw mut holder) == SPLOT_EINVAL
+                && splot_wait_picture(dec, &raw mut holder) == SPLOT_EINVAL
+        );
+        assert!(holder.internal == hi && holder.planes[0].data == hy);
         append(&holder, &mut raw);
-        let mut ref_a = core::mem::zeroed::<SplotPicture>();
-        let mut ref_b = core::mem::zeroed::<SplotPicture>();
-        assert_eq!(
-            splot_picture_ref(&raw mut ref_a, &raw const holder),
-            SPLOT_OK
+        let (mut ra, rb) = (ref_pic(&holder), ref_pic(&holder));
+        assert!(ra.planes == holder.planes && rb.planes == holder.planes);
+        assert!(
+            ra.provenance == holder.provenance && ra.film_grain_state == SplotFilmGrainState::None
         );
-        assert_eq!(
-            splot_picture_ref(&raw mut ref_b, &raw const ref_a),
-            SPLOT_OK
-        );
-        assert_eq!(ref_a.planes, holder.planes);
-        assert_eq!(ref_b.planes, holder.planes);
-        assert_eq!(ref_a.provenance, holder.provenance);
-        assert_eq!(ref_a.film_grain_state, SplotFilmGrainState::None);
         let mut rest = Vec::new();
-        loop {
-            let mut next = core::mem::zeroed::<SplotPicture>();
-            match splot_get_picture(decoder, &raw mut next) {
-                SPLOT_OK => rest.push(next),
-                SPLOT_EOF => break,
-                status => panic!("unexpected drain status: {status}"),
-            }
+        while let (SPLOT_OK, next) = get_pic(dec) {
+            rest.push(next);
         }
-        splot_close(&raw mut decoder);
-        assert!(decoder.is_null());
-        for mut pic in rest {
-            append(&pic, &mut raw);
-            splot_picture_unref(&raw mut pic);
+        splot_close(&raw mut dec);
+        assert!(dec.is_null());
+        for mut p in rest {
+            append(&p, &mut raw);
+            unref(&mut p);
         }
         assert!(raw == expected);
-        splot_picture_unref(&raw mut holder);
-        assert!(holder.internal.is_null());
-        let mut ref_a_raw = Vec::new();
-        append(&ref_a, &mut ref_a_raw);
-        let mut ref_b_raw = Vec::new();
-        append(&ref_b, &mut ref_b_raw);
-        assert_eq!(ref_a_raw, ref_b_raw);
-        let moved = SendPic(ref_b);
+        unref(&mut holder);
+        let (mut raw_a, mut raw_b) = (Vec::new(), Vec::new());
+        append(&ra, &mut raw_a);
+        append(&rb, &mut raw_b);
+        assert_eq!(raw_a, raw_b);
+        let moved = SendPic(rb);
         std::thread::spawn(move || {
-            let mut moved = moved;
-            splot_picture_unref(&raw mut moved.0);
-            assert!(moved.0.internal.is_null());
+            let mut m = moved;
+            unref(&mut m.0);
+            assert!(m.0.internal.is_null());
         })
         .join()
         .unwrap();
-        splot_picture_unref(&raw mut ref_a);
-        assert!(ref_a.internal.is_null());
-        let mut dirty_empty = core::mem::zeroed::<SplotPicture>();
-        dirty_empty.width = 999;
-        let empty = core::mem::zeroed::<SplotPicture>();
-        assert_eq!(
-            splot_picture_ref(&raw mut dirty_empty, &raw const empty),
-            SPLOT_EINVAL
+        unref(&mut ra);
+        assert!(holder.internal.is_null() && ra.internal.is_null());
+        let (mut dirty, empty) = (zero_pic(), zero_pic());
+        dirty.width = 999;
+        assert!(
+            splot_picture_ref(&raw mut dirty, &raw const empty) == SPLOT_EINVAL
+                && dirty.width == 0
+                && dirty.internal.is_null()
         );
-        assert_eq!(dirty_empty.width, 0);
-        assert!(dirty_empty.internal.is_null());
-        assert_eq!(
-            splot_picture_ref(&raw mut dirty_empty, ptr::null()),
-            SPLOT_EINVAL
+        assert_eq!(splot_picture_ref(&raw mut dirty, ptr::null()), SPLOT_EINVAL);
+        dirty.width = 555;
+        assert!(
+            splot_picture_ref(&raw mut dirty, &raw const dirty) == SPLOT_EINVAL
+                && dirty.width == 555
         );
-        dirty_empty.width = 555;
-        assert_eq!(
-            splot_picture_ref(&raw mut dirty_empty, &raw const dirty_empty),
-            SPLOT_EINVAL
-        );
-        assert_eq!(dirty_empty.width, 555);
         assert_eq!(
             splot_picture_ref(ptr::null_mut(), &raw const empty),
             SPLOT_EINVAL
         );
-        dirty_empty.width = 777;
+        dirty.width = 777;
+        assert!(
+            splot_get_picture(ptr::null_mut(), &raw mut dirty) == SPLOT_EINVAL && dirty.width == 0
+        );
         assert_eq!(
-            splot_get_picture(ptr::null_mut(), &raw mut dirty_empty),
+            splot_picture_ref((&raw mut dirty).wrapping_byte_add(1), &raw const empty),
             SPLOT_EINVAL
         );
-        assert_eq!(dirty_empty.width, 0);
-        let unaligned_pic = (&raw mut dirty_empty).wrapping_byte_add(1);
         assert_eq!(
-            splot_picture_ref(unaligned_pic, &raw const empty),
+            splot_open((&raw mut dec).wrapping_byte_add(1), &raw const s),
             SPLOT_EINVAL
         );
-        let unaligned_dec = (&raw mut decoder).wrapping_byte_add(1);
-        assert_eq!(splot_open(unaligned_dec, &raw const settings), SPLOT_EINVAL);
-        let mut aligned_buf = [0usize; 8];
-        let buf_ptr = aligned_buf.as_mut_ptr();
-        let overlap_settings = buf_ptr.cast::<SplotSettings>();
-        splot_default_settings(overlap_settings);
-        let overlap_dec = buf_ptr.cast::<*mut SplotDecoder>();
-        assert_eq!(splot_open(overlap_dec, overlap_settings), SPLOT_EINVAL);
+        let mut buf = [0usize; 8];
+        let bp = buf.as_mut_ptr();
+        splot_default_settings(bp.cast());
+        assert_eq!(splot_open(bp.cast(), bp.cast()), SPLOT_EINVAL);
     }
-}
 
-#[test]
-fn picture_ref_preserves_pending_grain_and_atlas_metadata_in_either_release_order() {
-    let clean = batch_raw(FILM_GRAIN, true);
-    let grained = batch_raw(FILM_GRAIN, false);
+    let (clean, grained) = (batch_raw(FILM_GRAIN, true), batch_raw(FILM_GRAIN, false));
     assert!(clean != grained);
-    for release_source_first in [false, true] {
-        let mut orig_raw = Vec::new();
-        let mut ref_raw = Vec::new();
-        let mut post_unref_raw = Vec::new();
-        let mut grained_raw = Vec::new();
-        for mut source in pictures(FILM_GRAIN, 1, 1) {
-            unsafe {
-                let mut retained = core::mem::zeroed::<SplotPicture>();
-                assert_eq!(
-                    splot_picture_ref(&raw mut retained, &raw const source),
-                    SPLOT_OK
-                );
-                assert_eq!(retained.planes, source.planes);
-                assert_eq!(retained.film_grain_state, SplotFilmGrainState::Pending);
-                let mut applied = core::mem::zeroed::<SplotPicture>();
-                assert_eq!(
-                    splot_apply_grain(&raw mut applied, &raw const retained),
-                    SPLOT_OK
-                );
-                assert_eq!(applied.film_grain_state, SplotFilmGrainState::Applied);
-                let mut applied_ref = core::mem::zeroed::<SplotPicture>();
-                assert_eq!(
-                    splot_picture_ref(&raw mut applied_ref, &raw const applied),
-                    SPLOT_OK
-                );
-                assert_eq!(applied_ref.film_grain_state, SplotFilmGrainState::Applied);
-                splot_picture_unref(&raw mut applied_ref);
-                assert_ne!(applied.planes[0].data, retained.planes[0].data);
-                assert_eq!(applied.provenance, source.provenance);
-                append(&source, &mut orig_raw);
-                append(&retained, &mut ref_raw);
-                append(&applied, &mut grained_raw);
-                let (first, second) = if release_source_first {
-                    (&mut source, &mut retained)
-                } else {
-                    (&mut retained, &mut source)
-                };
-                splot_picture_unref(first);
-                append(second, &mut post_unref_raw);
-                splot_picture_unref(second);
-                splot_picture_unref(&raw mut applied);
-            }
+    for release_src_first in [false, true] {
+        let (mut o_raw, mut r_raw, mut p_raw, mut g_raw) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for mut src in pictures(FILM_GRAIN, 1, 1) {
+            let mut ret = ref_pic(&src);
+            assert!(
+                ret.planes == src.planes && ret.film_grain_state == SplotFilmGrainState::Pending
+            );
+            let mut app = grain_pic(&ret);
+            let mut app_ref = ref_pic(&app);
+            assert!(
+                app.film_grain_state == SplotFilmGrainState::Applied
+                    && app_ref.film_grain_state == SplotFilmGrainState::Applied
+            );
+            assert!(app.provenance == src.provenance && app.planes[0].data != ret.planes[0].data);
+            unref(&mut app_ref);
+            append(&src, &mut o_raw);
+            append(&ret, &mut r_raw);
+            append(&app, &mut g_raw);
+            let (a, b) = if release_src_first {
+                (&mut src, &mut ret)
+            } else {
+                (&mut ret, &mut src)
+            };
+            unref(a);
+            append(b, &mut p_raw);
+            unref(b);
+            unref(&mut app);
         }
-        assert!(orig_raw == clean);
-        assert!(ref_raw == clean);
-        assert!(post_unref_raw == clean);
-        assert!(grained_raw == grained);
+        assert!(o_raw == clean && r_raw == clean && p_raw == clean && g_raw == grained);
     }
-    let atlas_pics = pictures(ATLAS, 1, 0);
-    assert!(!atlas_pics.is_empty());
-    for mut source in atlas_pics {
-        unsafe {
-            let mut retained = core::mem::zeroed::<SplotPicture>();
-            assert_eq!(
-                splot_picture_ref(&raw mut retained, &raw const source),
-                SPLOT_OK
-            );
-            let mut grained = core::mem::zeroed::<SplotPicture>();
-            assert_eq!(
-                splot_apply_grain(&raw mut grained, &raw const source),
-                SPLOT_OK
-            );
-            assert_eq!(retained.atlas_count, source.atlas_count);
-            assert_eq!(grained.atlas_count, source.atlas_count);
-            assert_eq!(retained.provenance, source.provenance);
-            assert_eq!(grained.provenance, source.provenance);
-            splot_picture_unref(&raw mut source);
-            let ref_info = atlas_info(&retained, 0);
-            let grain_info = atlas_info(&grained, 0);
-            assert_eq!(
-                (
-                    ref_info.scope_xlayer_id,
-                    ref_info.atlas_id,
-                    ref_info.layout.atlas_offset
-                ),
-                (
-                    grain_info.scope_xlayer_id,
-                    grain_info.atlas_id,
-                    grain_info.layout.atlas_offset
-                )
-            );
-            splot_picture_unref(&raw mut retained);
-            splot_picture_unref(&raw mut grained);
-        }
+    let apics = pictures(ATLAS, 1, 0);
+    assert!(!apics.is_empty());
+    for mut src in apics {
+        let (mut ret, mut g) = (ref_pic(&src), grain_pic(&src));
+        assert!(ret.atlas_count == src.atlas_count && g.atlas_count == src.atlas_count);
+        assert!(ret.provenance == src.provenance && g.provenance == src.provenance);
+        unref(&mut src);
+        let (ri, gi) = (atlas_info(&ret, 0), atlas_info(&g, 0));
+        assert!(
+            ri.scope_xlayer_id == gi.scope_xlayer_id
+                && ri.atlas_id == gi.atlas_id
+                && ri.layout.atlas_offset == gi.layout.atlas_offset
+        );
+        unref(&mut ret);
+        unref(&mut g);
     }
-}
 
-#[test]
-fn plane_views_and_aligned_storage_cover_crops_layouts_and_grain() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/vectors/valid");
-    let cases = [
+    let zero_st = unsafe { zeroed::<SplotPlaneStorage>() };
+    let qst = |p: *const SplotPicture, pl: u32| {
+        query_view(|o| unsafe { splot_picture_plane_storage(p, pl, o) })
+    };
+    for (name, expect_crop, expect_mono) in [
         ("syn-crop-intra-64x64-q80.ivf", true, false),
         (
             "syn-2frame-refscale-inter-64x64-51x51-q80.ivf",
@@ -1836,123 +1387,103 @@ fn plane_views_and_aligned_storage_cover_crops_layouts_and_grain() {
             false,
             false,
         ),
-    ];
-    let zero_storage = unsafe { core::mem::zeroed::<SplotPlaneStorage>() };
-    let query_storage = |pic: *const SplotPicture, plane: u32| {
-        query_view(|out| unsafe { splot_picture_plane_storage(pic, plane, out) })
-    };
-    for (name, expect_nonzero_crop, expect_mono) in cases {
+    ] {
         let bytes = std::fs::read(dir.join(name)).unwrap();
         let expected = batch_raw(&bytes, false);
-        let mut from_visible = Vec::new();
-        let mut from_storage = Vec::new();
-        let mut saw_crop = false;
+        let (mut from_vis, mut from_st, mut saw_crop) = (Vec::new(), Vec::new(), false);
         for mut pic in pictures(&bytes, 1, 0) {
-            append(&pic, &mut from_visible);
-            let sample_bytes = (pic.bit_depth as usize).div_ceil(8);
+            append(&pic, &mut from_vis);
+            let bps = (pic.bit_depth as usize).div_ceil(8);
             assert_eq!(pic.layout == SplotPixelLayout::I400, expect_mono);
-            for plane in 0u32..3 {
-                let (rc, storage) = query_storage(&raw const pic, plane);
-                assert_eq!(rc, SPLOT_OK, "{name} plane {plane}");
-                let view = pic.planes[plane as usize];
-                if expect_mono && plane > 0 {
-                    assert!(view.data.is_null());
-                    assert_eq!(storage, zero_storage);
+            for pl in 0u32..3 {
+                let (rc, st) = qst(&raw const pic, pl);
+                assert_eq!(rc, SPLOT_OK);
+                let v = pic.planes[pl as usize];
+                if expect_mono && pl > 0 {
+                    assert!(v.data.is_null() && st == zero_st);
                     continue;
                 }
-                assert!(!storage.data.is_null());
-                assert_eq!(storage.data.addr() % 64, 0, "{name} plane {plane} align");
-                assert!(storage.stride > 0 && storage.stride % 64 == 0);
-                assert_eq!(view.stride, storage.stride);
-                assert_eq!(view.width, storage.visible_width);
-                assert_eq!(view.height, storage.visible_height);
-                assert!(storage.visible_x + storage.visible_width <= storage.storage_width);
-                assert!(storage.visible_y + storage.visible_height <= storage.storage_height);
-                assert!(storage.storage_width as usize * sample_bytes <= storage.stride as usize);
-                if storage.visible_x > 0 || storage.visible_y > 0 {
-                    saw_crop = true;
-                }
-                let expected_ptr = unsafe {
-                    storage
-                        .data
-                        .cast::<u8>()
-                        .offset(storage.visible_y as isize * storage.stride)
-                        .add(storage.visible_x as usize * sample_bytes)
-                };
-                assert_eq!(view.data.cast::<u8>(), expected_ptr, "{name} plane {plane}");
-                let span_bytes = storage.stride as usize * storage.storage_height as usize;
-                let backing =
-                    unsafe { core::slice::from_raw_parts(storage.data.cast::<u8>(), span_bytes) };
-                for row in 0..storage.visible_height as usize {
-                    let start = (storage.visible_y as usize + row) * storage.stride as usize
-                        + storage.visible_x as usize * sample_bytes;
-                    let len = storage.visible_width as usize * sample_bytes;
-                    from_storage.extend_from_slice(&backing[start..start + len]);
+                assert!(
+                    !st.data.is_null()
+                        && st.data.addr() % 64 == 0
+                        && st.stride > 0
+                        && st.stride % 64 == 0
+                );
+                assert!(
+                    v.stride == st.stride
+                        && v.width == st.visible_width
+                        && v.height == st.visible_height
+                );
+                assert!(
+                    st.visible_x + st.visible_width <= st.storage_width
+                        && st.visible_y + st.visible_height <= st.storage_height
+                );
+                assert!(st.storage_width as usize * bps <= st.stride as usize);
+                saw_crop |= st.visible_x > 0 || st.visible_y > 0;
+                unsafe {
+                    assert_eq!(
+                        v.data.cast::<u8>(),
+                        st.data
+                            .cast::<u8>()
+                            .offset(st.visible_y as isize * st.stride)
+                            .add(st.visible_x as usize * bps)
+                    );
+                    let backing = core::slice::from_raw_parts(
+                        st.data.cast::<u8>(),
+                        st.stride as usize * st.storage_height as usize,
+                    );
+                    for r in 0..st.visible_height as usize {
+                        let off = (st.visible_y as usize + r) * st.stride as usize
+                            + st.visible_x as usize * bps;
+                        from_st.extend_from_slice(
+                            &backing[off..off + st.visible_width as usize * bps],
+                        );
+                    }
                 }
             }
-            unsafe {
-                let mut retained = core::mem::zeroed::<SplotPicture>();
-                assert_eq!(
-                    splot_picture_ref(&raw mut retained, &raw const pic),
-                    SPLOT_OK
-                );
-                assert_eq!(
-                    query_storage(&raw const retained, 0),
-                    query_storage(&raw const pic, 0)
-                );
-                splot_picture_unref(&raw mut retained);
-                splot_picture_unref(&raw mut pic);
-            }
+            let mut ret = ref_pic(&pic);
+            assert_eq!(qst(&raw const ret, 0), qst(&raw const pic, 0));
+            unref(&mut ret);
+            unref(&mut pic);
         }
-        assert!(from_visible == expected, "{name} visible parity");
-        assert!(from_storage == expected, "{name} storage parity");
-        if expect_nonzero_crop {
-            assert!(saw_crop, "{name} expected nonzero crop");
-        }
+        assert!(
+            from_vis == expected && from_st == expected && (!expect_crop || saw_crop),
+            "{name}"
+        );
     }
-    for mut source in pictures(FILM_GRAIN, 1, 1) {
-        unsafe {
-            let mut grained = core::mem::zeroed::<SplotPicture>();
-            assert_eq!(
-                splot_apply_grain(&raw mut grained, &raw const source),
-                SPLOT_OK
+    for mut src in pictures(FILM_GRAIN, 1, 1) {
+        let mut g = grain_pic(&src);
+        for pl in 0u32..3 {
+            let ((src_rc, ss), (grn_rc, gs)) = (qst(&raw const src, pl), qst(&raw const g, pl));
+            let vp = g.planes[pl as usize];
+            assert!(
+                src_rc == SPLOT_OK && grn_rc == SPLOT_OK && gs.visible_x == 0 && gs.visible_y == 0
             );
-            for plane in 0u32..3 {
-                let (src_rc, src_s) = query_storage(&raw const source, plane);
-                let (grn_rc, grn_s) = query_storage(&raw const grained, plane);
-                assert_eq!((src_rc, grn_rc), (SPLOT_OK, SPLOT_OK));
-                assert_ne!(src_s.data, grn_s.data);
-                assert_eq!(grn_s.data.addr() % 64, 0);
-                assert_eq!((grn_s.visible_x, grn_s.visible_y), (0, 0));
-                assert_eq!(grained.planes[plane as usize].data, grn_s.data);
-                assert_eq!(grained.planes[plane as usize].width, grn_s.visible_width);
-                assert_eq!(grained.planes[plane as usize].height, grn_s.visible_height);
-            }
-            let empty = core::mem::zeroed::<SplotPicture>();
-            let unaligned_pic = (&raw const source).wrapping_byte_add(1);
-            for (pic_ptr, plane) in [
-                (&raw const source, 3),
-                (&raw const empty, 0),
-                (ptr::null(), 0),
-                (unaligned_pic, 0),
-            ] {
-                assert_eq!(query_storage(pic_ptr, plane), (SPLOT_EINVAL, zero_storage));
-            }
-            let saved_planes = source.planes;
-            let mut out = core::mem::MaybeUninit::<SplotPlaneStorage>::uninit();
-            for bad_out in [
-                ptr::null_mut(),
-                out.as_mut_ptr().wrapping_byte_add(1),
-                (&raw mut source).cast::<SplotPlaneStorage>(),
-            ] {
-                assert_eq!(
-                    splot_picture_plane_storage(&raw const source, 0, bad_out),
-                    SPLOT_EINVAL
-                );
-            }
-            assert_eq!(source.planes, saved_planes);
-            splot_picture_unref(&raw mut grained);
-            splot_picture_unref(&raw mut source);
+            assert!(ss.data != gs.data && gs.data.addr() % 64 == 0 && vp.data == gs.data);
+            assert!(vp.width == gs.visible_width && vp.height == gs.visible_height);
         }
+        let empty = zero_pic();
+        for (p, pl) in [
+            (&raw const src, 3),
+            (&raw const empty, 0),
+            (ptr::null(), 0),
+            ((&raw const src).wrapping_byte_add(1), 0),
+        ] {
+            assert_eq!(qst(p, pl), (SPLOT_EINVAL, zero_st));
+        }
+        let (saved, mut out) = (src.planes, MaybeUninit::<SplotPlaneStorage>::uninit());
+        for bad in [
+            ptr::null_mut(),
+            out.as_mut_ptr().wrapping_byte_add(1),
+            (&raw mut src).cast(),
+        ] {
+            assert_eq!(
+                unsafe { splot_picture_plane_storage(&raw const src, 0, bad) },
+                SPLOT_EINVAL
+            );
+        }
+        assert_eq!(src.planes, saved);
+        unref(&mut g);
+        unref(&mut src);
     }
 }

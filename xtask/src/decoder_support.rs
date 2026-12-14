@@ -17,58 +17,39 @@ use crate::util::{
 
 const MATRIX_PATH: &str = "docs/DECODER-SUPPORT-MATRIX.toml";
 const STATUS_DOC_PATH: &str = "docs/DECODER-SUPPORT-STATUS.md";
-const SUPPORTED_MATRIX_VERSION: u32 = 1;
-const STATUSES: &[&str] = &[
-    "todo",
-    "partial",
-    "supported",
-    "unsupported-intentional",
-    "blocked",
-];
-const EXTERNAL_DECODER_TOKENS: &[&str] = &[
-    "aomdec",
-    "aomenc",
-    "avm",
-    "avmdec",
-    "avmenc",
-    "dav1d",
-    "dav2d",
-    "decode_to_md5",
-    "dump_obu",
-    "ffmpeg",
-    "ffprobe",
-];
+const VERSION: u32 = 1;
+const STATUSES: &str = "todo partial supported unsupported-intentional blocked";
+const EXT_TOKENS: &str =
+    "aomdec aomenc avm avmdec avmenc dav1d dav2d decode_to_md5 dump_obu ffmpeg ffprobe";
 
-/// Output format for `decoder-support`.
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub(crate) enum DecoderSupportFormat {
-    /// GitHub-flavored markdown status document.
     Markdown,
 }
 
-/// Implements `cargo xtask decoder-support`.
 pub(crate) fn run_decoder_support(
     root: &Path,
     format: DecoderSupportFormat,
     output: Option<PathBuf>,
 ) -> Result<()> {
-    let checked = validate_matrix(load_toml(&root.join(MATRIX_PATH))?)?;
+    let m: Matrix = load_toml(&root.join(MATRIX_PATH))?;
+    validate_matrix(&m)?;
     let rendered = match format {
-        DecoderSupportFormat::Markdown => render_markdown(&checked),
+        DecoderSupportFormat::Markdown => render_markdown(&m),
     };
     write_report(
         &rendered,
         output,
-        format_args!("decoder-support: wrote {} row(s) to", checked.rows.len()),
+        format_args!("decoder-support: wrote {} row(s) to", m.row.len()),
     )
 }
 
-/// Implements `cargo xtask check-decoder-support`.
 pub(crate) fn run_check_decoder_support(root: &Path) -> Result<()> {
-    let checked = validate_matrix(load_toml(&root.join(MATRIX_PATH))?)?;
+    let m: Matrix = load_toml(&root.join(MATRIX_PATH))?;
+    validate_matrix(&m)?;
     eprintln!(
         "check-decoder-support: ok ({} row(s); {STATUS_DOC_PATH} is generated on demand)",
-        checked.rows.len()
+        m.row.len()
     );
     Ok(())
 }
@@ -101,424 +82,278 @@ struct Row {
     notes: Option<String>,
 }
 
-#[derive(Debug)]
-struct CheckedMatrix {
-    last_reviewed: Option<String>,
-    rows: Vec<CheckedRow>,
-}
-
-#[derive(Debug)]
-struct CheckedRow {
-    id: String,
-    name: String,
-    feature_id: String,
-    spec_sections: Vec<String>,
-    decode_module: String,
-    tier: String,
-    status: String,
-    tests: Vec<String>,
-    fixtures: Vec<String>,
-    diagnostics: Vec<String>,
-    reference_evidence: Vec<String>,
-}
-
-fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
-    let mut problems = Vec::new();
-    match matrix.version {
-        Some(SUPPORTED_MATRIX_VERSION) => {}
-        Some(v) => problems.push(format!(
-            "unsupported matrix_version {v} (this tool supports {SUPPORTED_MATRIX_VERSION})"
+fn validate_matrix(m: &Matrix) -> Result<()> {
+    let mut probs = Vec::new();
+    match m.version {
+        Some(VERSION) => {}
+        Some(v) => probs.push(format!(
+            "unsupported matrix_version {v} (expected {VERSION})"
         )),
-        None => problems.push("missing required field `matrix_version`".to_owned()),
+        None => probs.push("missing required field `matrix_version`".into()),
     }
-    if matrix.row.is_empty() {
-        problems.push("matrix has no [[row]] entries".to_owned());
+    if m.row.is_empty() {
+        probs.push("matrix has no [[row]] entries".into());
     }
-    if let Some(path) = matrix
-        .last_reviewed
-        .as_deref()
-        .and_then(local_absolute_path)
-    {
-        problems.push(format!(
-            "matrix last_reviewed contains local absolute path `{path}`"
+    if let Some(p) = m.last_reviewed.as_deref().and_then(local_abs_path) {
+        probs.push(format!(
+            "matrix last_reviewed contains local absolute path `{p}`"
         ));
     }
-    let (mut seen, mut checked) = (BTreeSet::new(), Vec::new());
-    for (idx, row) in matrix.row.into_iter().enumerate() {
-        let label = row
-            .id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-            .map_or_else(|| format!("row {}", idx + 1), |id| format!("row `{id}`"));
-        let id = req_str(&mut problems, &label, "id", row.id, false);
-        if !id.is_empty() {
-            if !seen.insert(id.clone()) {
-                problems.push(format!("{label}: duplicate row id `{id}`"));
+    let mut seen = BTreeSet::new();
+    for (idx, r) in m.row.iter().enumerate() {
+        let lbl =
+            r.id.as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(|| format!("row {}", idx + 1), |s| format!("row `{s}`"));
+        for (f, v, allow_empty) in [
+            ("id", &r.id, false),
+            ("name", &r.name, false),
+            ("feature_id", &r.feature_id, true),
+            ("parser_source", &r.parser_source, false),
+            ("decode_module", &r.decode_module, false),
+            ("tier", &r.tier, false),
+            ("status", &r.status, false),
+            ("notes", &r.notes, false),
+        ] {
+            match v.as_deref() {
+                Some(s) if allow_empty || !s.trim().is_empty() => {}
+                Some(_) => probs.push(format!("{lbl}: `{f}` must not be empty")),
+                None => probs.push(format!("{lbl}: missing `{f}`")),
             }
-            if !is_valid_row_id(&id) {
-                problems.push(format!(
-                    "{label}: row id `{id}` must be lowercase kebab-case or an uppercase Feature ID"
+        }
+        if let Some(id) = r.id.as_deref().filter(|s| !s.trim().is_empty()) {
+            if !seen.insert(id) {
+                probs.push(format!("{lbl}: duplicate row id `{id}`"));
+            }
+            let lower_ok = id.split('-').all(|p| {
+                !p.is_empty()
+                    && p.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            });
+            if !(is_valid_feature_id(id) || lower_ok) {
+                probs.push(format!("{lbl}: invalid row id `{id}`"));
+            }
+        }
+        if let Some(fid) = r.feature_id.as_deref().filter(|s| !s.is_empty())
+            && !is_valid_feature_id(fid)
+        {
+            probs.push(format!("{lbl}: invalid feature_id `{fid}`"));
+        }
+        if let Some(st) = r.status.as_deref().filter(|s| !s.trim().is_empty()) {
+            if !STATUSES.split(' ').any(|x| x == st) {
+                probs.push(format!("{lbl}: invalid status `{st}`"));
+            }
+            if st == "supported"
+                && r.self_contained_tests.as_deref().unwrap_or(&[]).is_empty()
+                && r.fixtures.is_empty()
+            {
+                probs.push(format!(
+                    "{lbl}: status `supported` requires a self-contained test or fixture"
                 ));
             }
         }
-        let name = req_str(&mut problems, &label, "name", row.name, false);
-        let feature_id = req_str(&mut problems, &label, "feature_id", row.feature_id, true);
-        if !feature_id.is_empty() && !is_valid_feature_id(&feature_id) {
-            problems.push(format!(
-                "{label}: feature_id `{feature_id}` does not match ^[A-Z0-9]+(-[A-Z0-9.]+)+$"
-            ));
+        for (f, opt) in [
+            ("spec_sections", &r.spec_sections),
+            ("self_contained_tests", &r.self_contained_tests),
+            ("diagnostics", &r.diagnostics),
+            ("local_reference_evidence", &r.local_reference_evidence),
+        ] {
+            if opt.is_none() {
+                probs.push(format!("{lbl}: missing `{f}`"));
+            }
         }
-        let spec_sections = req_list(&mut problems, &label, "spec_sections", row.spec_sections);
-        let parser_source = req_str(
-            &mut problems,
-            &label,
-            "parser_source",
-            row.parser_source,
-            false,
-        );
-        let decode_module = req_str(
-            &mut problems,
-            &label,
-            "decode_module",
-            row.decode_module,
-            false,
-        );
-        let tier = req_str(&mut problems, &label, "tier", row.tier, false);
-        let status = req_str(&mut problems, &label, "status", row.status, false);
-        if !status.is_empty() && !STATUSES.contains(&status.as_str()) {
-            problems.push(format!(
-                "{label}: status `{status}` is invalid (allowed: {})",
-                STATUSES.join(", ")
-            ));
-        }
-        let tests = req_list(
-            &mut problems,
-            &label,
-            "self_contained_tests",
-            row.self_contained_tests,
-        );
-        let fixtures = check_list(&mut problems, &label, "fixtures", row.fixtures);
-        let diagnostics = req_list(&mut problems, &label, "diagnostics", row.diagnostics);
-        let reference_evidence = req_list(
-            &mut problems,
-            &label,
-            "local_reference_evidence",
-            row.local_reference_evidence,
-        );
-        let notes = req_str(&mut problems, &label, "notes", row.notes, false);
-        if status == "supported" && tests.is_empty() && fixtures.is_empty() {
-            problems.push(format!(
-                "{label}: status `supported` requires at least one self-contained test or fixture"
-            ));
-        }
-        for (field, values, check_ext) in [
-            ("tests", tests.as_slice(), true),
-            ("fixtures", fixtures.as_slice(), true),
-            ("spec_sections", spec_sections.as_slice(), false),
-            ("diagnostics", diagnostics.as_slice(), false),
+        for (f, vals, chk_ext) in [
+            (
+                "tests",
+                r.self_contained_tests.as_deref().unwrap_or(&[]),
+                true,
+            ),
+            ("fixtures", r.fixtures.as_slice(), true),
+            (
+                "spec_sections",
+                r.spec_sections.as_deref().unwrap_or(&[]),
+                false,
+            ),
+            (
+                "diagnostics",
+                r.diagnostics.as_deref().unwrap_or(&[]),
+                false,
+            ),
             (
                 "local_reference_evidence",
-                reference_evidence.as_slice(),
+                r.local_reference_evidence.as_deref().unwrap_or(&[]),
                 false,
             ),
         ] {
-            for val in values {
-                if let Some(p) = local_absolute_path(val) {
-                    problems.push(format!(
-                        "{label}: {field} entry `{val}` contains local absolute path `{p}`"
+            for (i, val) in vals.iter().enumerate() {
+                if val.trim().is_empty() {
+                    probs.push(format!("{lbl}: `{f}` entry {} must not be empty", i + 1));
+                }
+                if let Some(p) = local_abs_path(val) {
+                    probs.push(format!(
+                        "{lbl}: {f} `{val}` contains local absolute path `{p}`"
                     ));
                 }
-                if check_ext && mentions_external_decoder(val) {
-                    problems.push(format!("{label}: {field} entry `{val}` must be self-contained and not require an external decoder"));
+                if chk_ext && mentions_ext(val) {
+                    probs.push(format!(
+                        "{lbl}: {f} `{val}` must not require an external decoder"
+                    ));
                 }
             }
         }
-        for (field, val) in [
-            ("name", name.as_str()),
-            ("parser_source", parser_source.as_str()),
-            ("decode_module", decode_module.as_str()),
-            ("tier", tier.as_str()),
-            ("notes", notes.as_str()),
+        for (f, opt) in [
+            ("name", &r.name),
+            ("parser_source", &r.parser_source),
+            ("decode_module", &r.decode_module),
+            ("tier", &r.tier),
+            ("notes", &r.notes),
         ] {
-            if let Some(p) = local_absolute_path(val) {
-                problems.push(format!(
-                    "{label}: {field} contains local absolute path `{p}`"
-                ));
-            }
-            if let Some(p) =
-                path_fragments(val).find(|f| looks_abs(f) && mentions_external_decoder(f))
-            {
-                problems.push(format!(
-                    "{label}: {field} mentions executable reference decoder path `{p}`"
-                ));
+            if let Some(val) = opt.as_deref() {
+                if let Some(p) = local_abs_path(val) {
+                    probs.push(format!("{lbl}: {f} contains local absolute path `{p}`"));
+                }
+                if let Some(p) = path_fragments(val).find(|x| looks_abs(x) && mentions_ext(x)) {
+                    probs.push(format!("{lbl}: {f} mentions reference decoder path `{p}`"));
+                }
             }
         }
-        checked.push(CheckedRow {
-            id,
-            name,
-            feature_id,
-            spec_sections,
-            decode_module,
-            tier,
-            status,
-            tests,
-            fixtures,
-            diagnostics,
-            reference_evidence,
-        });
     }
     fail_if_nonempty(
         "error: ",
-        &problems,
+        &probs,
         format_args!(
             "{} decoder support matrix problem(s); fix {MATRIX_PATH}",
-            problems.len()
+            probs.len()
         ),
-    )?;
-    Ok(CheckedMatrix {
-        last_reviewed: matrix.last_reviewed,
-        rows: checked,
-    })
+    )
 }
 
-fn req_str(
-    problems: &mut Vec<String>,
-    label: &str,
-    field: &str,
-    val: Option<String>,
-    allow_empty: bool,
-) -> String {
-    match val {
-        Some(v) if allow_empty || !v.trim().is_empty() => v,
-        Some(_) => {
-            problems.push(format!(
-                "{label}: required field `{field}` must not be empty"
-            ));
-            String::new()
-        }
-        None => {
-            problems.push(format!("{label}: missing required field `{field}`"));
-            String::new()
-        }
-    }
-}
-
-fn req_list(
-    problems: &mut Vec<String>,
-    label: &str,
-    field: &str,
-    val: Option<Vec<String>>,
-) -> Vec<String> {
-    if let Some(vs) = val {
-        check_list(problems, label, field, vs)
-    } else {
-        problems.push(format!("{label}: missing required field `{field}`"));
-        Vec::new()
-    }
-}
-
-fn check_list(
-    problems: &mut Vec<String>,
-    label: &str,
-    field: &str,
-    vals: Vec<String>,
-) -> Vec<String> {
-    for (i, v) in vals.iter().enumerate() {
-        if v.trim().is_empty() {
-            problems.push(format!(
-                "{label}: `{field}` entry {} must not be empty",
-                i + 1
-            ));
-        }
-    }
-    vals
-}
-
-fn is_valid_row_id(s: &str) -> bool {
-    is_valid_feature_id(s)
-        || s.split('-').all(|p| {
-            !p.is_empty()
-                && p.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        })
-}
-
-fn render_markdown(matrix: &CheckedMatrix) -> String {
-    let reviewed = matrix.last_reviewed.as_deref().unwrap_or("unknown");
+fn render_markdown(m: &Matrix) -> String {
+    let rev = m.last_reviewed.as_deref().unwrap_or("unknown");
     let mut out = format!(
-        "# Decoder Support Status\n\n\
-         Generated from `{MATRIX_PATH}` by `cargo xtask decoder-support --format markdown`. Do not edit by hand.\n\n\
-         Matrix version {SUPPORTED_MATRIX_VERSION}. Last reviewed {reviewed}. {} row(s).\n\n\
-         ## Status Counts\n\n| Status | Rows |\n|---|---:|\n",
-        matrix.rows.len()
+        "# Decoder Support Status\n\nGenerated from `{MATRIX_PATH}` by `cargo xtask decoder-support --format markdown`. Do not edit by hand.\n\n\
+         Matrix version {VERSION}. Last reviewed {rev}. {} row(s).\n\n## Status Counts\n\n| Status | Rows |\n|---|---:|\n",
+        m.row.len()
     );
-    let counts = count_by(&matrix.rows, |r| r.status.as_str());
-    for status in STATUSES {
-        let _ = writeln!(out, "| `{status}` | {} |", counts.get(status).unwrap_or(&0));
+    let counts = count_by(&m.row, |r| r.status.as_deref().unwrap_or(""));
+    for st in STATUSES.split(' ') {
+        let _ = writeln!(out, "| `{st}` | {} |", counts.get(st).unwrap_or(&0));
     }
     out.push_str("\n## Tier Counts\n\n| Tier | Rows |\n|---|---:|\n");
-    for (tier, count) in count_by(&matrix.rows, |r| r.tier.as_str()) {
+    for (tier, count) in count_by(&m.row, |r| r.tier.as_deref().unwrap_or("")) {
         let _ = writeln!(out, "| `{}` | {count} |", md_escape(tier));
     }
-    out.push_str(
-        "\n## Rows\n\n\
-         | ID | Name | Feature | Tier | Status | Spec Sections | Tests | Diagnostics | Local Evidence | Module |\n\
-         |---|---|---|---|---|---|---|---|---|---|\n",
-    );
-    for row in &matrix.rows {
-        let tests: Vec<String> = row
-            .tests
+    out.push_str("\n## Rows\n\n| ID | Name | Feature | Tier | Status | Spec Sections | Tests | Diagnostics | Local Evidence | Module |\n|---|---|---|---|---|---|---|---|---|---|\n");
+    for r in &m.row {
+        let tests: Vec<String> = r
+            .self_contained_tests
+            .as_deref()
+            .unwrap_or(&[])
             .iter()
             .cloned()
-            .chain(row.fixtures.iter().map(|f| format!("fixture: {f}")))
+            .chain(r.fixtures.iter().map(|f| format!("fixture: {f}")))
             .collect();
-        let feature = if row.feature_id.is_empty() {
-            "none".to_owned()
+        let fid = r.feature_id.as_deref().unwrap_or("");
+        let feat = if fid.is_empty() {
+            "none".into()
         } else {
-            format!("`{}`", md_escape(&row.feature_id))
+            format!("`{}`", md_escape(fid))
         };
         let _ = writeln!(
             out,
-            "| `{}` | {} | {feature} | `{}` | `{}` | {} | {} | {} | {} | `{}` |",
-            md_escape(&row.id),
-            md_escape(&row.name),
-            md_escape(&row.tier),
-            row.status,
-            list_cell(&row.spec_sections),
+            "| `{}` | {} | {feat} | `{}` | `{}` | {} | {} | {} | {} | `{}` |",
+            md_escape(r.id.as_deref().unwrap_or("")),
+            md_escape(r.name.as_deref().unwrap_or("")),
+            md_escape(r.tier.as_deref().unwrap_or("")),
+            r.status.as_deref().unwrap_or(""),
+            list_cell(r.spec_sections.as_deref().unwrap_or(&[])),
             list_cell(&tests),
-            list_cell(&row.diagnostics),
-            list_cell(&row.reference_evidence),
-            md_escape(&row.decode_module),
+            list_cell(r.diagnostics.as_deref().unwrap_or(&[])),
+            list_cell(r.local_reference_evidence.as_deref().unwrap_or(&[])),
+            md_escape(r.decode_module.as_deref().unwrap_or(""))
         );
     }
     out
 }
 
-fn mentions_external_decoder(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    EXTERNAL_DECODER_TOKENS.iter().any(|t| lower.contains(t))
+fn mentions_ext(v: &str) -> bool {
+    let low = v.to_ascii_lowercase();
+    EXT_TOKENS.split(' ').any(|t| low.contains(t))
 }
 
-fn local_absolute_path(value: &str) -> Option<&str> {
-    path_fragments(value).find(|f| f.starts_with("file://") || looks_abs(f))
+fn local_abs_path(v: &str) -> Option<&str> {
+    path_fragments(v).find(|f| f.starts_with("file://") || looks_abs(f))
 }
 
-fn path_fragments(value: &str) -> impl Iterator<Item = &str> {
-    value
-        .split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '<' | '>'))
+fn path_fragments(v: &str) -> impl Iterator<Item = &str> {
+    v.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '<' | '>'))
         .map(|t| t.trim_matches([',', ';', ':', '.']))
         .filter(|t| !t.is_empty())
         .flat_map(|t| std::iter::once(t).chain(t.split('=').skip(1).filter(|f| !f.is_empty())))
 }
 
-fn looks_abs(token: &str) -> bool {
-    !token.contains("://")
-        && (token.starts_with('/') || token.starts_with("~/") || is_windows_absolute_path(token))
+fn looks_abs(t: &str) -> bool {
+    !t.contains("://") && (t.starts_with('/') || t.starts_with("~/") || is_windows_absolute_path(t))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::temp_root;
+    use crate::util::TestDir;
 
-    const SAMPLE: &str = "\
-matrix_version = 1
-last_reviewed = \"2026-06-13\"
-[[row]]
-id = \"dec-b-row\"
-name = \"B row\"
-feature_id = \"\"
-spec_sections = [\"7.1\"]
-parser_source = \"crates/splot-core/src/stream.rs\"
-decode_module = \"crates/splot-decode/src/context.rs\"
-tier = \"tier-0\"
-status = \"todo\"
-self_contained_tests = []
-diagnostics = [\"decode/unsupported\"]
-local_reference_evidence = [\"AVM commit f6f0b9c89 raw hash metadata\"]
-notes = \"planned\"
-[[row]]
-id = \"dec-a-row\"
-name = \"A row\"
-feature_id = \"DEC-A-ROW\"
-spec_sections = []
-parser_source = \"crates/splot-core/src/obu.rs\"
-decode_module = \"crates/splot-decode/src/context.rs\"
-tier = \"tier-1\"
-status = \"supported\"
-self_contained_tests = [\"cargo test -p xtask decoder_support\"]
-fixtures = [\"tests/conformance/vectors/valid/syn-key-intra-64x64.ivf\"]
-diagnostics = []
-local_reference_evidence = []
-notes = \"done\"
-";
+    const SAMPLE: &str = "matrix_version = 1\nlast_reviewed = \"2026-06-13\"\n[[row]]\n\
+id = \"dec-b-row\"\nname = \"B row\"\nfeature_id = \"\"\nspec_sections = [\"7.1\"]\n\
+parser_source = \"crates/splot-core/src/stream.rs\"\ndecode_module = \"crates/splot-decode/src/context.rs\"\n\
+tier = \"tier-0\"\nstatus = \"todo\"\nself_contained_tests = []\ndiagnostics = [\"decode/unsupported\"]\n\
+local_reference_evidence = [\"AVM commit f6f0b9c89 raw hash metadata\"]\nnotes = \"planned\"\n[[row]]\n\
+id = \"dec-a-row\"\nname = \"A row\"\nfeature_id = \"DEC-A-ROW\"\nspec_sections = []\n\
+parser_source = \"crates/splot-core/src/obu.rs\"\ndecode_module = \"crates/splot-decode/src/context.rs\"\n\
+tier = \"tier-1\"\nstatus = \"supported\"\nself_contained_tests = [\"cargo test -p xtask decoder_support\"]\n\
+fixtures = [\"tests/conformance/vectors/valid/syn-key-intra-64x64.ivf\"]\ndiagnostics = []\n\
+local_reference_evidence = []\nnotes = \"done\"\n";
 
     #[test]
     fn valid_and_invalid_matrices() -> Result<()> {
-        let matrix = validate_matrix(toml::from_str(SAMPLE)?)?;
-        let rendered = render_markdown(&matrix);
-        for needle in [
+        let m: Matrix = toml::from_str(SAMPLE)?;
+        validate_matrix(&m)?;
+        let md = render_markdown(&m);
+        for n in [
             "| `todo` | 1 |",
             "| `supported` | 1 |",
             "| `tier-0` | 1 |",
             "fixture: tests/conformance/vectors/valid/syn-key-intra-64x64.ivf",
             "| `dec-b-row` | B row | none |",
         ] {
-            assert!(rendered.contains(needle), "missing {needle}");
+            assert!(md.contains(n), "missing {n}");
         }
-        assert!(rendered.find("`dec-b-row`").unwrap() < rendered.find("`dec-a-row`").unwrap());
-        let root = temp_root("decoder-support-valid")?;
-        std::fs::create_dir_all(root.join("docs"))?;
-        std::fs::write(root.join(MATRIX_PATH), SAMPLE)?;
-        run_check_decoder_support(&root)?;
-        let _ = std::fs::remove_dir_all(&root);
-
-        let cases: &[&[(&str, &str)]] = &[
-            &[
-                (r#"status = "todo""#, r#"status = "done""#),
-                (r#"parser_source = "crates/splot-core/src/stream.rs""#, ""),
+        assert!(md.find("`dec-b-row`").unwrap() < md.find("`dec-a-row`").unwrap());
+        let dir = TestDir::new("decoder-support-valid", &[(MATRIX_PATH, SAMPLE)]);
+        run_check_decoder_support(&dir)?;
+        let (t, f, ev, dm, lr) = (
+            "\"cargo test -p xtask decoder_support\"",
+            "\"tests/conformance/vectors/valid/syn-key-intra-64x64.ivf\"",
+            "\"AVM commit f6f0b9c89 raw hash metadata\"",
+            "\"crates/splot-decode/src/context.rs\"",
+            "\"2026-06-13\"",
+        );
+        for reps in [
+            vec![
+                ("status = \"todo\"", "status = \"done\""),
+                ("parser_source = \"crates/splot-core/src/stream.rs\"", ""),
             ],
-            &[
-                (
-                    r#"self_contained_tests = ["cargo test -p xtask decoder_support"]"#,
-                    "self_contained_tests = []",
-                ),
-                (
-                    r#"fixtures = ["tests/conformance/vectors/valid/syn-key-intra-64x64.ivf"]"#,
-                    "fixtures = []",
-                ),
-            ],
-            &[(
-                r#"self_contained_tests = ["cargo test -p xtask decoder_support"]"#,
-                r#"self_contained_tests = ["ffmpeg -i fixture.ivf -f md5 -"]"#,
-            )],
-            &[(
-                r#"local_reference_evidence = ["AVM commit f6f0b9c89 raw hash metadata"]"#,
-                r#"local_reference_evidence = ["/Users/me/Devel/avm/build/avmdec --rawvideo"]"#,
-            )],
-            &[(
-                r#"local_reference_evidence = ["AVM commit f6f0b9c89 raw hash metadata"]"#,
-                r#"local_reference_evidence = ["AVM=/Users/me/Devel/avm/build/avmdec"]"#,
-            )],
-            &[(
-                r#"local_reference_evidence = ["AVM commit f6f0b9c89 raw hash metadata"]"#,
-                r#"local_reference_evidence = ["--decoder=/home/me/dav2d/build/dav2d"]"#,
-            )],
-            &[(
-                r#"decode_module = "crates/splot-decode/src/context.rs""#,
-                r#"decode_module = "file:///Users/me/scratch/context.rs""#,
-            )],
-            &[(
-                r#"last_reviewed = "2026-06-13""#,
-                r#"last_reviewed = "file:///Users/me/review.txt""#,
-            )],
-        ];
-        for reps in cases {
+            vec![(t, ""), (f, "")],
+            vec![(t, "\"ffmpeg -i fixture.ivf -f md5 -\"")],
+            vec![(ev, "\"/Users/me/Devel/avm/build/avmdec --rawvideo\"")],
+            vec![(ev, "\"AVM=/Users/me/Devel/avm/build/avmdec\"")],
+            vec![(ev, "\"--decoder=/home/me/dav2d/build/dav2d\"")],
+            vec![(dm, "\"file:///Users/me/scratch/context.rs\"")],
+            vec![(lr, "\"file:///Users/me/review.txt\"")],
+        ] {
             let text = reps
                 .iter()
                 .fold(SAMPLE.to_owned(), |s, (a, b)| s.replace(a, b));
             assert!(
-                validate_matrix(toml::from_str(&text)?)
+                validate_matrix(&toml::from_str(&text)?)
                     .unwrap_err()
                     .to_string()
                     .contains("decoder support matrix problem")

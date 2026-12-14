@@ -21,75 +21,15 @@ const WRITER_COVERAGE_DOC_PATH: &str = "docs/spec-coverage-writer.md";
 const MIRROR_INDEX_PATH: &str = "docs/spec/av2/1.0.0/index.md";
 const SUPPORTED_MATRIX_VERSION: u32 = 1;
 
-const CATEGORIES: &[&str] = &[
-    "normative",
-    "encoder",
-    "conformance",
-    "cli",
-    "docs",
-    "automation",
-    "infrastructure",
-];
-const KINDS: &[&str] = &[
-    "bitstream-syntax",
-    "bitstream-semantics",
-    "validator-check",
-    "writer",
-    "encoder-api",
-    "encoder-tool",
-    "cli",
-    "conformance",
-    "docs",
-    "automation",
-    "infrastructure",
-];
-const RISKS: &[&str] = &["low", "medium", "high", "unknown"];
-const CRATES: &[&str] = &[
-    "splot-core",
-    "splot-parallel",
-    "splot-tables",
-    "splot-recon",
-    "splot-decode",
-    "splot-validate",
-    "splot-encode",
-    "splot-cli",
-    "splot-capi",
-    "xtask",
-    "fuzz",
-    "docs",
-];
-const OWNERS: &[&str] = &[
-    "core",
-    "decoder",
-    "validator",
-    "encoder",
-    "conformance",
-    "cli",
-    "automation",
-    "docs",
-];
-const STATUSES: &[&str] = &[
-    "todo",
-    "partial",
-    "done",
-    "blocked",
-    "not-applicable",
-    "experimental",
-    "pending",
-];
-const STAGE_NAMES: &[&str] = &[
-    "mapped",
-    "types",
-    "parse",
-    "validate",
-    "write",
-    "encode",
-    "decode_check",
-    "tests",
-    "avm_diff",
-    "perf",
-];
-const TABLE_COLUMNS: &[(&str, &str)] = &[
+const CATEGORIES: &str = "normative encoder conformance cli docs automation infrastructure";
+const KINDS: &str = "bitstream-syntax bitstream-semantics validator-check writer encoder-api encoder-tool cli conformance docs automation infrastructure";
+const RISKS: &str = "low medium high unknown";
+const CRATES: &str = "splot-core splot-parallel splot-tables splot-recon splot-decode splot-validate splot-encode splot-cli splot-capi xtask fuzz docs";
+const OWNERS: &str = "core decoder validator encoder conformance cli automation docs";
+const STATUSES: &str = "todo partial done blocked not-applicable experimental pending";
+const STAGE_NAMES: &str =
+    "mapped types parse validate write encode decode_check tests avm_diff perf";
+const TABLE_COLS: &[(&str, &str)] = &[
     ("Mapped", "mapped"),
     ("Types", "types"),
     ("Parse", "parse"),
@@ -100,46 +40,15 @@ const TABLE_COLUMNS: &[(&str, &str)] = &[
     ("Tests", "tests"),
     ("AVM", "avm_diff"),
 ];
-const COVERAGE_COLUMNS: &[(&str, &str)] = &[
+const COV_COLS: &[(&str, &str)] = &[
     ("Mapped", "mapped"),
     ("Parse", "parse"),
     ("Validate", "validate"),
     ("Tests", "tests"),
 ];
-const FEATURE_ID_PREFIXES: &[&str] = &["AV2", "ENC", "CONF", "CLI", "XTASK", "DOC"];
+const FEATURE_PREFIXES: &str = "AV2 ENC CONF CLI XTASK DOC";
 const ALLOWLISTED_TOKENS: &[&str] = &["AV2-SECTION-SLUG"];
-const DIAGNOSTIC_PREFIXES: &[&str] = &[
-    "obu-header/",
-    "obu-reserved/",
-    "bitstream/",
-    "trailing-bits/",
-    "byte-alignment/",
-    "sequence-header/",
-    "sequence-state/",
-    "obu-order/",
-    "ivf/",
-    "hls/",
-    "cmvs/",
-    "celu/",
-    "msdo/",
-    "mfh/",
-    "content-interpretation/",
-    "frame-header/",
-    "frame-unit/",
-    "tile-group/",
-    "tile-payload/",
-    "tile-params/",
-    "lcr/",
-    "atlas/",
-    "ops/",
-    "brt/",
-    "qm/",
-    "film-grain/",
-    "padding/",
-    "metadata/",
-    "decoder-model/",
-    "annex-a/",
-];
+const DIAG_PREFIXES: &str = "obu-header/ obu-reserved/ bitstream/ trailing-bits/ byte-alignment/ sequence-header/ sequence-state/ obu-order/ ivf/ hls/ cmvs/ celu/ msdo/ mfh/ content-interpretation/ frame-header/ frame-unit/ tile-group/ tile-payload/ tile-params/ lcr/ atlas/ ops/ brt/ qm/ film-grain/ padding/ metadata/ decoder-model/ annex-a/";
 const CHAPTER_TITLES: &[(&str, &str)] = &[
     ("2", "Terms and definitions"),
     ("3", "Symbols and abbreviated terms"),
@@ -153,23 +62,15 @@ const CHAPTER_TITLES: &[(&str, &str)] = &[
 
 type MirrorEntries = BTreeMap<String, (String, String)>;
 
-/// Output format for `feature-status`.
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub(crate) enum StatusFormat {
-    /// Aligned plain-text table (default).
     Table,
-    /// JSON for tooling.
     Json,
-    /// GitHub-flavored markdown table.
     Markdown,
 }
-
-/// Output format for `spec-coverage`.
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub(crate) enum CoverageFormat {
-    /// Plain-text summary (default).
     Text,
-    /// The generated per-spec-section coverage document.
     Markdown,
 }
 
@@ -200,52 +101,8 @@ pub(crate) struct Feature {
     notes: String,
     #[serde(default)]
     replaces: Vec<String>,
-    status: Status,
+    status: BTreeMap<String, String>,
     proof: Proof,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub(crate) struct Status {
-    mapped: String,
-    types: String,
-    parse: String,
-    validate: String,
-    write: String,
-    encode: String,
-    decode_check: String,
-    tests: String,
-    avm_diff: String,
-    perf: String,
-}
-
-impl Status {
-    fn values(&self) -> [&str; 10] {
-        [
-            &self.mapped,
-            &self.types,
-            &self.parse,
-            &self.validate,
-            &self.write,
-            &self.encode,
-            &self.decode_check,
-            &self.tests,
-            &self.avm_diff,
-            &self.perf,
-        ]
-    }
-
-    fn get(&self, stage: &str) -> &str {
-        STAGE_NAMES
-            .iter()
-            .position(|&s| s == stage)
-            .map_or("?", |i| self.values()[i])
-    }
-
-    fn has_active_impl(&self) -> bool {
-        self.values()[1..]
-            .iter()
-            .any(|s| matches!(*s, "partial" | "done" | "experimental"))
-    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -256,16 +113,24 @@ pub(crate) struct Proof {
     diagnostics: Vec<String>,
 }
 
-impl Proof {
-    fn is_empty(&self) -> bool {
-        self.tests.is_empty()
-            && self.commands.is_empty()
-            && self.fixtures.is_empty()
-            && self.diagnostics.is_empty()
+impl Feature {
+    fn stage(&self, s: &str) -> &str {
+        self.status.get(s).map_or("?", String::as_str)
+    }
+    fn has_active_impl(&self) -> bool {
+        STAGE_NAMES
+            .split(' ')
+            .skip(1)
+            .any(|s| matches!(self.stage(s), "partial" | "done" | "experimental"))
+    }
+    fn proof_empty(&self) -> bool {
+        self.proof.tests.is_empty()
+            && self.proof.commands.is_empty()
+            && self.proof.fixtures.is_empty()
+            && self.proof.diagnostics.is_empty()
     }
 }
 
-/// Implements `cargo xtask feature-status`.
 pub(crate) fn run_feature_status(
     root: &Path,
     format: StatusFormat,
@@ -282,22 +147,10 @@ pub(crate) fn run_feature_status(
     let rendered = match format {
         StatusFormat::Table => render_table(&features),
         StatusFormat::Json => {
-            #[derive(Serialize)]
-            struct JsonOut<'a> {
-                matrix_version: u32,
-                last_reviewed: &'a Option<String>,
-                count: usize,
-                feature: &'a [&'a Feature],
-            }
-            let out = JsonOut {
-                matrix_version: matrix.version,
-                last_reviewed: &matrix.last_reviewed,
-                count: features.len(),
-                feature: &features,
-            };
+            let val = serde_json::json!({ "matrix_version": matrix.version, "last_reviewed": matrix.last_reviewed, "count": features.len(), "feature": features });
             format!(
                 "{}\n",
-                serde_json::to_string_pretty(&out).context("failed to serialize matrix JSON")?
+                serde_json::to_string_pretty(&val).context("serialize matrix JSON")?
             )
         }
         StatusFormat::Markdown => render_markdown(&matrix, &features),
@@ -319,12 +172,12 @@ fn abbrev(status: &str) -> &str {
 
 fn render_table(features: &[&Feature]) -> String {
     let mut header = vec!["ID", "Name", "Category", "Kind"];
-    header.extend(TABLE_COLUMNS.iter().map(|(l, _)| *l));
+    header.extend(TABLE_COLS.iter().map(|(l, _)| *l));
     header.push("Module");
     let mut rows = vec![header];
     for f in features {
         let mut row: Vec<&str> = vec![&f.id, &f.name, &f.category, &f.kind];
-        row.extend(TABLE_COLUMNS.iter().map(|(_, s)| abbrev(f.status.get(s))));
+        row.extend(TABLE_COLS.iter().map(|(_, s)| abbrev(f.stage(s))));
         row.push(&f.module);
         rows.push(row);
     }
@@ -333,7 +186,7 @@ fn render_table(features: &[&Feature]) -> String {
         .collect();
     let mut out = String::new();
     for (r, row) in rows.iter().enumerate() {
-        let line: String = row
+        let line = row
             .iter()
             .enumerate()
             .map(|(i, c)| format!("{c:<w$}", w = widths[i]))
@@ -341,12 +194,15 @@ fn render_table(features: &[&Feature]) -> String {
             .join(" | ");
         let _ = writeln!(out, "{}", line.trim_end());
         if r == 0 {
-            let sep: String = widths
-                .iter()
-                .map(|&w| "-".repeat(w))
-                .collect::<Vec<_>>()
-                .join("-+-");
-            let _ = writeln!(out, "{sep}");
+            let _ = writeln!(
+                out,
+                "{}",
+                widths
+                    .iter()
+                    .map(|&w| "-".repeat(w))
+                    .collect::<Vec<_>>()
+                    .join("-+-")
+            );
         }
     }
     if features.is_empty() {
@@ -356,24 +212,19 @@ fn render_table(features: &[&Feature]) -> String {
 }
 
 fn render_markdown(matrix: &Matrix, features: &[&Feature]) -> String {
-    let reviewed = matrix.last_reviewed.as_deref().unwrap_or("unknown");
-    let mut cols = String::new();
-    for (l, _) in TABLE_COLUMNS {
-        let _ = write!(cols, " {l} |");
-    }
+    let rev = matrix.last_reviewed.as_deref().unwrap_or("unknown");
+    let cols = TABLE_COLS.iter().fold(String::new(), |mut acc, (l, _)| {
+        let _ = write!(acc, " {l} |");
+        acc
+    });
     let mut out = format!(
-        "# Feature status\n\n\
-         Generated from `docs/IMPLEMENTATION-MATRIX.toml` by `cargo xtask feature-status \
-         --format markdown`. Do not edit by hand.\n\n\
-         Matrix version {}. Last reviewed {reviewed}. {} feature(s).\n\n\
-         Status legend: `done` complete and proven, `partial` in progress, `todo` not started, \
-         `pending` waiting on external proof, `blocked` blocked, `exp` experimental, \
-         `n/a` not-applicable.\n\n\
-         | ID | Name | Category | Kind |{cols} Module |\n\
-         |---|---|---|---|{}---|\n",
+        "# Feature status\n\nGenerated from `docs/IMPLEMENTATION-MATRIX.toml` by `cargo xtask feature-status --format markdown`. Do not edit by hand.\n\n\
+         Matrix version {}. Last reviewed {rev}. {} feature(s).\n\n\
+         Status legend: `done` complete and proven, `partial` in progress, `todo` not started, `pending` waiting on external proof, `blocked` blocked, `exp` experimental, `n/a` not-applicable.\n\n\
+         | ID | Name | Category | Kind |{cols} Module |\n|---|---|---|---|{}---|\n",
         matrix.version,
         features.len(),
-        "---|".repeat(TABLE_COLUMNS.len())
+        "---|".repeat(TABLE_COLS.len())
     );
     for f in features {
         let _ = write!(
@@ -384,15 +235,14 @@ fn render_markdown(matrix: &Matrix, features: &[&Feature]) -> String {
             f.category,
             f.kind
         );
-        for (_, stage) in TABLE_COLUMNS {
-            let _ = write!(out, " {} |", abbrev(f.status.get(stage)));
+        for (_, stage) in TABLE_COLS {
+            let _ = write!(out, " {} |", abbrev(f.stage(stage)));
         }
         let _ = writeln!(out, " `{}` |", f.module);
     }
     out
 }
 
-/// Implements `cargo xtask spec-coverage`.
 pub(crate) fn run_spec_coverage(
     root: &Path,
     format: CoverageFormat,
@@ -401,16 +251,15 @@ pub(crate) fn run_spec_coverage(
     let matrix: Matrix = load_toml(&root.join(MATRIX_PATH))?;
     let report = match format {
         CoverageFormat::Text => coverage_text(&matrix),
-        CoverageFormat::Markdown => {
-            let idx = std::fs::read_to_string(root.join(MIRROR_INDEX_PATH))
-                .map_or_else(|_| MirrorEntries::new(), |t| parse_mirror_index(&t));
-            coverage_markdown(&matrix, &idx)
-        }
+        CoverageFormat::Markdown => coverage_markdown(
+            &matrix,
+            &std::fs::read_to_string(root.join(MIRROR_INDEX_PATH))
+                .map_or_else(|_| MirrorEntries::new(), |t| parse_mirror_index(&t)),
+        ),
     };
     write_report(&report, output, "spec-coverage: wrote")
 }
 
-/// Implements `cargo xtask writer-coverage`.
 pub(crate) fn run_writer_coverage(
     root: &Path,
     format: CoverageFormat,
@@ -430,17 +279,19 @@ fn writer_rows(matrix: &Matrix) -> Vec<&Feature> {
         .iter()
         .filter(|f| {
             f.krate == "splot-core"
-                && ((f.kind == "bitstream-syntax" && f.status.write != "not-applicable")
-                    || matches!(f.status.write.as_str(), "done" | "partial"))
+                && ((f.kind == "bitstream-syntax" && f.stage("write") != "not-applicable")
+                    || matches!(f.stage("write"), "done" | "partial"))
         })
         .collect();
     rows.sort_by_cached_key(|&f| {
         let sec = f.spec_sections.first().map_or("", String::as_str);
-        let nums: Vec<u32> = sec
-            .split('.')
-            .map(|p| p.parse().unwrap_or(u32::MAX))
-            .collect();
-        (nums, sec, &f.id)
+        (
+            sec.split('.')
+                .map(|p| p.parse().unwrap_or(u32::MAX))
+                .collect::<Vec<_>>(),
+            sec,
+            &f.id,
+        )
     });
     rows
 }
@@ -448,7 +299,7 @@ fn writer_rows(matrix: &Matrix) -> Vec<&Feature> {
 fn writer_coverage_text(matrix: &Matrix) -> String {
     let rows = writer_rows(matrix);
     let mut out = format!("writer coverage: {} writable feature(s)\n", rows.len());
-    for (status, n) in count_by(&rows, |f| f.status.write.as_str()) {
+    for (status, n) in count_by(&rows, |f| f.stage("write")) {
         let _ = writeln!(out, "  {status}: {n}");
     }
     out
@@ -456,44 +307,32 @@ fn writer_coverage_text(matrix: &Matrix) -> String {
 
 fn writer_coverage_markdown(matrix: &Matrix) -> String {
     let rows = writer_rows(matrix);
-    let reviewed = matrix.last_reviewed.as_deref().unwrap_or("unknown");
+    let rev = matrix.last_reviewed.as_deref().unwrap_or("unknown");
     let mut out = format!(
-        "# Writer coverage\n\n\
-         Generated from `docs/IMPLEMENTATION-MATRIX.toml` by `cargo xtask writer-coverage \
-         --format markdown --output {WRITER_COVERAGE_DOC_PATH}`. Do not edit by hand.\n\n\
-         The AV2 bitstream **writer** (`splot-core::write`) surface: one row per writable \
-         `splot-core` syntax feature, plus every other `splot-core` feature with a landed writer, \
-         with its `write` maturity (writers in other crates, e.g. the `splot-recon` Y4M output, \
-         are out of scope). The writer is the inverse of the parser — \
-         `parse(write(parse(x))) == parse(x)` — byte-exact on the canonical subset and semantic \
-         (round-trip on the parsed model) for the canonicalizing writers (e.g. film grain and \
-         quantizer matrix, whose model is lossy versus the wire). The canonical status source is \
-         [IMPLEMENTATION-MATRIX.toml](./IMPLEMENTATION-MATRIX.toml); each row's per-writer \
-         round-trip details live in its matrix notes. The full per-feature ledger is generated on \
-         demand with `cargo xtask feature-status --format markdown --output docs/FEATURE-STATUS.md`.\n\n\
-         Matrix version {}. Last reviewed {reviewed}. {} writable feature(s).\n\n\
-         `write` legend: `done` written and round-trip-proven, `partial` in progress, `todo` not \
-         written yet, `pending` waiting on external proof, `blocked` blocked, `exp` experimental.\n\n\
+        "# Writer coverage\n\nGenerated from `docs/IMPLEMENTATION-MATRIX.toml` by `cargo xtask writer-coverage --format markdown --output {WRITER_COVERAGE_DOC_PATH}`. Do not edit by hand.\n\n\
+         The AV2 bitstream **writer** (`splot-core::write`) surface: one row per writable `splot-core` syntax feature, plus every other `splot-core` feature with a landed writer, with its `write` maturity. The canonical status source is [IMPLEMENTATION-MATRIX.toml](./IMPLEMENTATION-MATRIX.toml).\n\n\
+         Matrix version {}. Last reviewed {rev}. {} writable feature(s).\n\n\
+         `write` legend: `done` written and round-trip-proven, `partial` in progress, `todo` not written yet, `pending` waiting on external proof, `blocked` blocked, `exp` experimental.\n\n\
          | Write status | Features |\n|---|---:|\n",
         matrix.version,
         rows.len()
     );
-    for (status, n) in count_by(&rows, |f| f.status.write.as_str()) {
+    for (status, n) in count_by(&rows, |f| f.stage("write")) {
         let _ = writeln!(out, "| `{}` | {n} |", abbrev(status));
     }
     out.push_str("\n| Section | Feature | Name | Write | Module |\n|---|---|---|:-:|---|\n");
     for f in &rows {
-        let section = if f.spec_sections.is_empty() {
+        let sec = if f.spec_sections.is_empty() {
             "—".to_owned()
         } else {
             f.spec_sections.join(", ")
         };
         let _ = writeln!(
             out,
-            "| {section} | `{}` | {} | {} | `{}` |",
+            "| {sec} | `{}` | {} | {} | `{}` |",
             f.id,
             md_escape(&f.name),
-            abbrev(&f.status.write),
+            abbrev(f.stage("write")),
             f.module
         );
     }
@@ -501,10 +340,9 @@ fn writer_coverage_markdown(matrix: &Matrix) -> String {
 }
 
 fn coverage_text(matrix: &Matrix) -> String {
-    let reviewed = matrix.last_reviewed.as_deref().unwrap_or("unknown");
+    let rev = matrix.last_reviewed.as_deref().unwrap_or("unknown");
     let mut out = format!(
-        "splot implementation coverage (matrix_version {}, last reviewed {reviewed})\n\
-         {} feature(s) total.\n\nBy category:\n",
+        "splot implementation coverage (matrix_version {}, last reviewed {rev})\n{} feature(s) total.\n\nBy category:\n",
         matrix.version,
         matrix.feature.len()
     );
@@ -516,13 +354,16 @@ fn coverage_text(matrix: &Matrix) -> String {
         let _ = writeln!(out, "  {k:<20} {n}");
     }
     out.push_str("\nStage completion (rows with stage = done):\n");
-    for stage in STAGE_NAMES {
-        let n = matrix
-            .feature
-            .iter()
-            .filter(|f| f.status.get(stage) == "done")
-            .count();
-        let _ = writeln!(out, "  {stage:<14} {n}");
+    for stage in STAGE_NAMES.split(' ') {
+        let _ = writeln!(
+            out,
+            "  {stage:<14} {}",
+            matrix
+                .feature
+                .iter()
+                .filter(|f| f.stage(stage) == "done")
+                .count()
+        );
     }
     let mut by_sec: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for f in matrix.feature.iter().filter(|f| f.category == "normative") {
@@ -534,24 +375,24 @@ fn coverage_text(matrix: &Matrix) -> String {
     for (s, ids) in by_sec {
         let _ = writeln!(out, "  {s:<10} {}", ids.join(", "));
     }
-    let bp: Vec<(&str, &str, &str)> = matrix
+    let bp: Vec<_> = matrix
         .feature
         .iter()
         .flat_map(|f| {
-            STAGE_NAMES.iter().filter_map(move |&st| {
-                let v = f.status.get(st);
+            STAGE_NAMES.split(' ').filter_map(move |st| {
+                let v = f.stage(st);
                 matches!(v, "blocked" | "pending").then_some((f.id.as_str(), st, v))
             })
         })
         .collect();
     let _ = writeln!(out, "\nBlocked / pending ({}):", bp.len());
-    for (id, stage, status) in bp {
-        let _ = writeln!(out, "  - {id}: {stage} {status}");
+    for (id, st, status) in bp {
+        let _ = writeln!(out, "  - {id}: {st} {status}");
     }
-    let mp: Vec<&str> = matrix
+    let mp: Vec<_> = matrix
         .feature
         .iter()
-        .filter(|f| f.proof.is_empty() && f.status.has_active_impl())
+        .filter(|f| f.proof_empty() && f.has_active_impl())
         .map(|f| f.id.as_str())
         .collect();
     let _ = writeln!(
@@ -570,15 +411,15 @@ fn parse_mirror_index(text: &str) -> MirrorEntries {
     for line in text.lines().map(str::trim).filter(|l| l.starts_with('|')) {
         let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
         if cells.len() >= 3
-            && let Some(bracket) = cells[2].find("](")
-            && let Some(end) = cells[2].rfind(')')
-            && bracket + 2 <= end
+            && let Some(b) = cells[2].find("](")
+            && let Some(e) = cells[2].rfind(')')
+            && b + 2 <= e
         {
-            let label = cells[0].trim_matches('`').trim();
-            let section = label.strip_prefix('§').map_or(label, str::trim);
-            let target = &cells[2][bracket + 2..end];
-            if !section.is_empty() && !target.is_empty() {
-                entries.insert(section.to_owned(), (cells[1].to_owned(), target.to_owned()));
+            let lbl = cells[0].trim_matches('`').trim();
+            let sec = lbl.strip_prefix('§').map_or(lbl, str::trim);
+            let target = &cells[2][b + 2..e];
+            if !sec.is_empty() && !target.is_empty() {
+                entries.insert(sec.to_owned(), (cells[1].to_owned(), target.to_owned()));
             }
         }
     }
@@ -604,10 +445,10 @@ fn chapter_heading(section: &str) -> String {
         return "Annexes".to_owned();
     }
     let lead = section.split('.').next().unwrap_or(section);
-    match CHAPTER_TITLES.iter().find(|(k, _)| *k == lead) {
-        Some((_, title)) => format!("Chapter {lead} — {title}"),
-        None => format!("Chapter {lead}"),
-    }
+    CHAPTER_TITLES.iter().find(|(k, _)| *k == lead).map_or_else(
+        || format!("Chapter {lead}"),
+        |(_, t)| format!("Chapter {lead} — {t}"),
+    )
 }
 
 fn coverage_glyph(status: &str) -> &str {
@@ -624,10 +465,10 @@ fn coverage_glyph(status: &str) -> &str {
 }
 
 fn coverage_markdown(matrix: &Matrix, index: &MirrorEntries) -> String {
-    let (mut rows, mut without_section) = (Vec::new(), Vec::new());
+    let (mut rows, mut without_sec) = (Vec::new(), Vec::new());
     for f in &matrix.feature {
         if f.spec_sections.is_empty() {
-            without_section.push(f);
+            without_sec.push(f);
         }
         rows.extend(f.spec_sections.iter().map(|s| (s.as_str(), f)));
     }
@@ -636,56 +477,43 @@ fn coverage_markdown(matrix: &Matrix, index: &MirrorEntries) -> String {
             .cmp(&section_sort_key(b.0))
             .then_with(|| a.1.id.cmp(&b.1.id))
     });
-    without_section.sort_by(|a, b| a.id.cmp(&b.id));
-    let reviewed = matrix.last_reviewed.as_deref().unwrap_or("unknown");
-    let mut cols = String::new();
-    for (l, _) in COVERAGE_COLUMNS {
-        let _ = write!(cols, " {l} |");
-    }
-    let sep = format!("|---|---|---|{}:-:|", ":-:|".repeat(COVERAGE_COLUMNS.len()));
+    without_sec.sort_by(|a, b| a.id.cmp(&b.id));
+    let rev = matrix.last_reviewed.as_deref().unwrap_or("unknown");
+    let cols = COV_COLS.iter().fold(String::new(), |mut acc, (l, _)| {
+        let _ = write!(acc, " {l} |");
+        acc
+    });
+    let sep = format!("|---|---|---|{}:-:|", ":-:|".repeat(COV_COLS.len()));
     let mut out = format!(
-        "# Spec coverage\n\n\
-         Generated from `docs/IMPLEMENTATION-MATRIX.toml` by `cargo xtask spec-coverage \
-         --format markdown --output {COVERAGE_DOC_PATH}`. Do not edit by hand.\n\n\
-         Matrix version {}. Last reviewed {reviewed}. {} feature(s); {} cite a spec section.\n\n\
-         One row per (spec section, feature) pair, in spec order; a feature citing both a syntax \
-         and a semantics section appears under both. The canonical status source is \
-         [IMPLEMENTATION-MATRIX.toml](./IMPLEMENTATION-MATRIX.toml). The full per-feature ledger \
-         is generated on demand with `cargo xtask feature-status --format markdown --output \
-         docs/FEATURE-STATUS.md`.\n\n\
-         Legend: ✅ done · 🟡 partial · ⏳ pending external proof · ⛔ blocked · 🧪 experimental \
-         · — not applicable · (blank) todo. Diagnostics counts the rule IDs recorded in the \
-         feature's proof; emitted validator and decoder IDs are registered in \
-         [DIAGNOSTICS.md](./DIAGNOSTICS.md).\n",
+        "# Spec coverage\n\nGenerated from `docs/IMPLEMENTATION-MATRIX.toml` by `cargo xtask spec-coverage --format markdown --output {COVERAGE_DOC_PATH}`. Do not edit by hand.\n\n\
+         Matrix version {}. Last reviewed {rev}. {} feature(s); {} cite a spec section.\n\n\
+         Legend: ✅ done · 🟡 partial · ⏳ pending external proof · ⛔ blocked · 🧪 experimental · — not applicable · (blank) todo.\n",
         matrix.version,
         matrix.feature.len(),
-        matrix.feature.len() - without_section.len()
+        matrix.feature.len() - without_sec.len()
     );
-    let mut current_chapter = String::new();
-    for (section, f) in rows {
-        let chapter = chapter_heading(section);
-        if chapter != current_chapter {
+    let mut cur_ch = String::new();
+    for (sec, f) in rows {
+        let ch = chapter_heading(sec);
+        if ch != cur_ch {
             let _ = writeln!(
                 out,
-                "\n## {chapter}\n\n| Section | Spec item | Feature |{cols} Diagnostics |\n{sep}"
+                "\n## {ch}\n\n| Section | Spec item | Feature |{cols} Diagnostics |\n{sep}"
             );
-            current_chapter = chapter;
+            cur_ch = ch;
         }
-        let label = if section.starts_with("Annex") {
-            section.to_owned()
+        let lbl = if sec.starts_with("Annex") {
+            sec.to_owned()
         } else {
-            format!("§ {section}")
+            format!("§ {sec}")
         };
-        let sec_cell = match index.get(section) {
-            Some((_, target)) => format!("[{label}](./spec/av2/1.0.0/{target})"),
-            None => label,
-        };
-        let item = index
-            .get(section)
-            .map_or(f.name.as_str(), |(t, _)| t.as_str());
+        let sec_cell = index.get(sec).map_or(lbl.clone(), |(_, t)| {
+            format!("[{lbl}](./spec/av2/1.0.0/{t})")
+        });
+        let item = index.get(sec).map_or(f.name.as_str(), |(t, _)| t.as_str());
         let _ = write!(out, "| {sec_cell} | {} | `{}` |", md_escape(item), f.id);
-        for (_, stage) in COVERAGE_COLUMNS {
-            let _ = write!(out, " {} |", coverage_glyph(f.status.get(stage)));
+        for (_, stage) in COV_COLS {
+            let _ = write!(out, " {} |", coverage_glyph(f.stage(stage)));
         }
         if f.proof.diagnostics.is_empty() {
             out.push_str(" — |\n");
@@ -695,30 +523,97 @@ fn coverage_markdown(matrix: &Matrix, index: &MirrorEntries) -> String {
     }
     let _ = writeln!(
         out,
-        "\n## Features without a spec section\n\n\
-         {} feature(s) track conformance, encoder, CLI, automation, or documentation work with \
-         no single spec section; generate the full ledger with \
-         `cargo xtask feature-status --format markdown --output docs/FEATURE-STATUS.md`:\n",
-        without_section.len()
+        "\n## Features without a spec section\n\n{} feature(s):\n",
+        without_sec.len()
     );
-    for f in without_section {
+    for f in without_sec {
         let _ = writeln!(out, "- `{}` — {}", f.id, md_escape(&f.name));
     }
     out
 }
 
-/// Implements `cargo xtask check-feature-status`.
 pub(crate) fn run_check_feature_status(root: &Path) -> Result<()> {
     let matrix: Matrix = load_toml(&root.join(MATRIX_PATH))?;
-    let mut checker = Checker::new(root, &matrix);
-    checker.intrinsic(&matrix);
-    checker.scan_repo(&matrix)?;
+    let known: BTreeSet<String> = matrix.feature.iter().map(|f| f.id.clone()).collect();
+    let replaced: BTreeSet<String> = matrix
+        .feature
+        .iter()
+        .flat_map(|f| f.replaces.iter().cloned())
+        .collect();
+    let mut problems = check_intrinsic(&matrix);
+    let token_ok = |t: &str| {
+        known.contains(t)
+            || replaced.contains(t)
+            || ALLOWLISTED_TOKENS.contains(&t)
+            || known.iter().any(|id| is_suffixed(t, id))
+    };
+    for f in &matrix.feature {
+        if f.has_active_impl() && !root.join(&f.module).exists() {
+            problems.push(format!("{}: module `{}` does not exist", f.id, f.module));
+        }
+    }
+    let needle = ["TODO", "(spec"].concat();
+    for path in collect_files(root, &["rs", "md", "toml", "yml", "yaml"])? {
+        let (text, disp) = (read_text(&path)?, display_path(root, &path));
+        let mut reported = BTreeSet::new();
+        for token in extract_candidate_tokens(&text) {
+            if !token_ok(&token) && reported.insert(token.clone()) {
+                problems.push(format!(
+                    "{disp}: unknown feature-id token `{token}`; add to {MATRIX_PATH} or allowlist"
+                ));
+            }
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(rel) = text[from..].find(&needle) {
+            let (marker, after) = (from + rel, from + rel + needle.len());
+            let line = text[..marker].bytes().filter(|&b| b == b'\n').count() + 1;
+            let rest = text[after..].lines().next().unwrap_or("");
+            if let Some(rem) = rest.strip_prefix(':') {
+                let id: String = rem
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| u8::try_from(*c).is_ok_and(is_token_byte))
+                    .collect();
+                if id.is_empty() {
+                    problems.push(format!("{disp}:{line}: spec TODO has no feature id"));
+                } else if !token_ok(&id) {
+                    problems.push(format!(
+                        "{disp}:{line}: unknown feature id `{id}` in spec TODO"
+                    ));
+                }
+            } else {
+                problems.push(format!(
+                    "{disp}:{line}: bare spec TODO without a feature id"
+                ));
+            }
+            from = after;
+        }
+    }
+    let val_dir = root.join("crates/splot-validate/src");
+    if val_dir.exists() {
+        for path in collect_files(&val_dir, &["rs"])? {
+            let disp = display_path(root, &path);
+            for lit in extract_rust_strings(&read_text(&path)?, false) {
+                if is_diagnostic_id(&lit)
+                    && !DIAG_PREFIXES.split(' ').any(|p| lit.starts_with(p))
+                    && !known.contains(&lit)
+                {
+                    problems.push(format!(
+                        "{disp}: diagnostic rule id `{lit}` uses an undocumented prefix"
+                    ));
+                }
+            }
+        }
+    }
     fail_if_nonempty(
         "error: ",
-        &checker.problems,
+        &problems,
         format_args!(
-            "{} feature-status problem(s); see docs/IMPLEMENTATION-MATRIX.toml",
-            checker.problems.len()
+            "{} feature-status problem(s); see {MATRIX_PATH}",
+            problems.len()
         ),
     )?;
     eprintln!(
@@ -728,158 +623,60 @@ pub(crate) fn run_check_feature_status(root: &Path) -> Result<()> {
     Ok(())
 }
 
-struct Checker {
-    root: PathBuf,
-    known: BTreeSet<String>,
-    replaced: BTreeSet<String>,
-    problems: Vec<String>,
-}
-
-impl Checker {
-    fn new(root: &Path, matrix: &Matrix) -> Self {
-        let known = matrix.feature.iter().map(|f| f.id.clone()).collect();
-        let replaced = matrix
-            .feature
-            .iter()
-            .flat_map(|f| f.replaces.iter().cloned())
-            .collect();
-        Self {
-            root: root.to_path_buf(),
-            known,
-            replaced,
-            problems: Vec::new(),
+fn check_intrinsic(matrix: &Matrix) -> Vec<String> {
+    let mut problems = Vec::new();
+    if matrix.version != SUPPORTED_MATRIX_VERSION {
+        problems.push(format!(
+            "unsupported matrix_version {} (expected {SUPPORTED_MATRIX_VERSION})",
+            matrix.version
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for f in &matrix.feature {
+        if !seen.insert(f.id.as_str()) {
+            problems.push(format!("duplicate feature id `{}`", f.id));
         }
-    }
-
-    fn token_ok(&self, token: &str) -> bool {
-        self.known.contains(token)
-            || self.replaced.contains(token)
-            || ALLOWLISTED_TOKENS.contains(&token)
-            || self.known.iter().any(|id| is_suffixed(token, id))
-    }
-
-    fn intrinsic(&mut self, matrix: &Matrix) {
-        if matrix.version != SUPPORTED_MATRIX_VERSION {
-            self.problems.push(format!(
-                "unsupported matrix_version {} (this tool supports {SUPPORTED_MATRIX_VERSION})",
-                matrix.version
+        if !is_valid_feature_id(&f.id) {
+            problems.push(format!(
+                "feature id `{}` does not match the id regex ^[A-Z0-9]+(-[A-Z0-9.]+)+$",
+                f.id
             ));
         }
-        let mut seen = BTreeSet::new();
-        for f in &matrix.feature {
-            if !seen.insert(f.id.as_str()) {
-                self.problems
-                    .push(format!("duplicate feature id `{}`", f.id));
+        for (field, val, allowed) in [
+            ("category", f.category.as_str(), CATEGORIES),
+            ("kind", f.kind.as_str(), KINDS),
+            ("risk", f.risk.as_str(), RISKS),
+            ("crate", f.krate.as_str(), CRATES),
+            ("owner", f.owner.as_str(), OWNERS),
+        ] {
+            if !allowed.split(' ').any(|x| x == val) {
+                problems.push(format!("{}: unknown {field} `{val}`", f.id));
             }
-            if !is_valid_feature_id(&f.id) {
-                self.problems.push(format!(
-                    "feature id `{}` does not match the id regex ^[A-Z0-9]+(-[A-Z0-9.]+)+$",
-                    f.id
-                ));
-            }
-            for (field, val, allowed) in [
-                ("category", f.category.as_str(), CATEGORIES),
-                ("kind", f.kind.as_str(), KINDS),
-                ("risk", f.risk.as_str(), RISKS),
-                ("crate", f.krate.as_str(), CRATES),
-                ("owner", f.owner.as_str(), OWNERS),
-            ] {
-                if !allowed.contains(&val) {
-                    self.problems
-                        .push(format!("{}: unknown {field} `{val}`", f.id));
-                }
-            }
-            for (stage, val) in STAGE_NAMES.iter().zip(f.status.values()) {
-                if !STATUSES.contains(&val) {
-                    self.problems.push(format!(
-                        "{}: stage `{stage}` has invalid status `{val}`",
-                        f.id
-                    ));
-                }
-            }
-            if f.status.values()[2..].contains(&"done") && f.proof.is_empty() {
-                self.problems.push(format!(
-                    "{}: a code stage is `done` but [feature.proof] is empty \
-                     (record a test/command/fixture/diagnostic)",
+        }
+        for stage in STAGE_NAMES.split(' ') {
+            let val = f.stage(stage);
+            if !STATUSES.split(' ').any(|x| x == val) {
+                problems.push(format!(
+                    "{}: stage `{stage}` has invalid status `{val}`",
                     f.id
                 ));
             }
         }
+        for k in f
+            .status
+            .keys()
+            .filter(|k| !STAGE_NAMES.split(' ').any(|s| s == k.as_str()))
+        {
+            problems.push(format!("{}: unknown status stage `{k}`", f.id));
+        }
+        if STAGE_NAMES.split(' ').skip(2).any(|s| f.stage(s) == "done") && f.proof_empty() {
+            problems.push(format!(
+                "{}: a code stage is `done` but [feature.proof] is empty",
+                f.id
+            ));
+        }
     }
-
-    fn scan_repo(&mut self, matrix: &Matrix) -> Result<()> {
-        for f in &matrix.feature {
-            if f.status.has_active_impl() && !self.root.join(&f.module).exists() {
-                self.problems.push(format!(
-                    "{}: module `{}` does not exist but an implementation stage is active",
-                    f.id, f.module
-                ));
-            }
-        }
-        let needle = ["TODO", "(spec"].concat();
-        for path in collect_files(&self.root, &["rs", "md", "toml", "yml", "yaml"])? {
-            let text = read_text(&path)?;
-            let disp = display_path(&self.root, &path);
-            let mut reported = BTreeSet::new();
-            for token in extract_candidate_tokens(&text) {
-                if !self.token_ok(&token) && reported.insert(token.clone()) {
-                    self.problems.push(format!(
-                        "{disp}: unknown feature-id token `{token}`; add a row to {MATRIX_PATH}, \
-                         fix the id, or allowlist it in xtask"
-                    ));
-                }
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let mut from = 0;
-            while let Some(rel) = text[from..].find(&needle) {
-                let (marker, after) = (from + rel, from + rel + needle.len());
-                let line = text[..marker].bytes().filter(|&b| b == b'\n').count() + 1;
-                let rest = text[after..].lines().next().unwrap_or("");
-                if let Some(rem) = rest.strip_prefix(':') {
-                    let id: String = rem
-                        .trim_start()
-                        .chars()
-                        .take_while(|c| u8::try_from(*c).is_ok_and(is_token_byte))
-                        .collect();
-                    if id.is_empty() {
-                        self.problems.push(format!(
-                            "{disp}:{line}: spec TODO has no feature id (use the matrix id)"
-                        ));
-                    } else if !self.token_ok(&id) {
-                        self.problems.push(format!(
-                            "{disp}:{line}: unknown feature id `{id}` in spec TODO; add a row to \
-                             {MATRIX_PATH} or fix the id"
-                        ));
-                    }
-                } else {
-                    self.problems.push(format!(
-                        "{disp}:{line}: bare spec TODO without a feature id (use the matrix id)"
-                    ));
-                }
-                from = after;
-            }
-        }
-        let val_dir = self.root.join("crates/splot-validate/src");
-        if val_dir.exists() {
-            for path in collect_files(&val_dir, &["rs"])? {
-                let disp = display_path(&self.root, &path);
-                for lit in extract_rust_strings(&read_text(&path)?, false) {
-                    if is_diagnostic_id(&lit)
-                        && !DIAGNOSTIC_PREFIXES.iter().any(|p| lit.starts_with(p))
-                        && !self.known.contains(&lit)
-                    {
-                        self.problems.push(format!(
-                            "{disp}: diagnostic rule id `{lit}` uses an undocumented prefix (allowed: {})",
-                            DIAGNOSTIC_PREFIXES.join(", ")
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
+    problems
 }
 
 fn is_suffixed(token: &str, id: &str) -> bool {
@@ -887,11 +684,9 @@ fn is_suffixed(token: &str, id: &str) -> bool {
         && token.starts_with(id)
         && token.as_bytes().get(id.len()) == Some(&b'.')
 }
-
 fn is_token_byte(b: u8) -> bool {
     b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'.' || b == b'-'
 }
-
 fn extract_candidate_tokens(text: &str) -> Vec<String> {
     let (bytes, mut i, mut out) = (text.as_bytes(), 0, Vec::new());
     while i < bytes.len() {
@@ -903,21 +698,18 @@ fn extract_candidate_tokens(text: &str) -> Vec<String> {
         while i < bytes.len() && is_token_byte(bytes[i]) {
             i += 1;
         }
-        let trimmed = text[start..i].trim_matches(['.', '-']);
-        if trimmed.contains('-')
-            && trimmed
-                .split('-')
+        let t = text[start..i].trim_matches(['.', '-']);
+        if t.contains('-')
+            && t.split('-')
                 .next()
-                .is_some_and(|p| FEATURE_ID_PREFIXES.contains(&p))
-            && is_valid_feature_id(trimmed)
+                .is_some_and(|p| FEATURE_PREFIXES.split(' ').any(|x| x == p))
+            && is_valid_feature_id(t)
         {
-            out.push(trimmed.to_owned());
+            out.push(t.to_owned());
         }
     }
     out
 }
-
-/// Returns `true` if `s` looks like a validator diagnostic rule id (`kebab/kebab` or `kebab-id`).
 pub(crate) fn is_diagnostic_id(s: &str) -> bool {
     s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         && s.bytes()
@@ -932,59 +724,28 @@ pub(crate) fn is_diagnostic_id(s: &str) -> bool {
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = r#"
-matrix_version = 1
-last_reviewed = "2026-06-06"
-[[feature]]
-id = "AV2-5.2.2-OBU-HEADER"
-name = "OBU header syntax"
-category = "normative"
-kind = "bitstream-syntax"
-spec_sections = ["5.2.2"]
-sources = []
-crate = "splot-core"
-module = "crates/splot-core/src/obu.rs"
-change_id = ""
-owner = "core"
-risk = "high"
-notes = "ok"
-[feature.status]
-mapped = "done"
-types = "done"
-parse = "done"
-validate = "partial"
-write = "todo"
-encode = "not-applicable"
-decode_check = "done"
-tests = "done"
-avm_diff = "pending"
-perf = "not-applicable"
-[feature.proof]
-tests = ["crates/splot-core/src/obu.rs::tests"]
-commands = ["cargo test -p splot-core obu"]
-fixtures = []
-diagnostics = []
-"#;
-    const SAMPLE_INDEX: &str = "\
-| Section | Title | File | Page |
-|---|---|---|---|
-| `§ 5.2.2` | OBU header syntax | [05-syntax-structures.md](05-syntax-structures.md#s-5-2-2) | 53 |
-| `Annex B` | Length delimited bitstream format | [annex-b.md](annex-b.md#s-annex-b) | 1112 |
-";
+    const SAMPLE: &str = "\
+matrix_version = 1\nlast_reviewed = \"2026-06-06\"\n[[feature]]\nid = \"AV2-5.2.2-OBU-HEADER\"\n\
+name = \"OBU header syntax\"\ncategory = \"normative\"\nkind = \"bitstream-syntax\"\nspec_sections = [\"5.2.2\"]\n\
+sources = []\ncrate = \"splot-core\"\nmodule = \"crates/splot-core/src/obu.rs\"\nchange_id = \"\"\n\
+owner = \"core\"\nrisk = \"high\"\nnotes = \"ok\"\n[feature.status]\nmapped = \"done\"\ntypes = \"done\"\n\
+parse = \"done\"\nvalidate = \"partial\"\nwrite = \"todo\"\nencode = \"not-applicable\"\ndecode_check = \"done\"\n\
+tests = \"done\"\navm_diff = \"pending\"\nperf = \"not-applicable\"\n[feature.proof]\n\
+tests = [\"crates/splot-core/src/obu.rs::tests\"]\ncommands = [\"cargo test -p splot-core obu\"]\nfixtures = []\ndiagnostics = []\n";
+    const SAMPLE_INDEX: &str = "| Section | Title | File | Page |\n|---|---|---|---|\n\
+| `§ 5.2.2` | OBU header syntax | [05-syntax-structures.md](05-syntax-structures.md#s-5-2-2) | 53 |\n\
+| `Annex B` | Length delimited bitstream format | [annex-b.md](annex-b.md#s-annex-b) | 1112 |\n";
 
-    fn intrinsic_problems(text: &str) -> Vec<String> {
-        let matrix: Matrix = toml::from_str(text).expect("sample parses");
-        let mut checker = Checker::new(Path::new("."), &matrix);
-        checker.intrinsic(&matrix);
-        checker.problems
+    fn intrinsic(text: &str) -> Vec<String> {
+        check_intrinsic(&toml::from_str(text).expect("sample parses"))
     }
 
     #[test]
     fn intrinsic_validation_and_ids() {
-        assert!(intrinsic_problems(SAMPLE).is_empty());
+        assert!(intrinsic(SAMPLE).is_empty());
         let dup = format!("{SAMPLE}{}", SAMPLE.trim_start_matches(|c| c != '['));
         assert!(
-            intrinsic_problems(&dup)
+            intrinsic(&dup)
                 .iter()
                 .any(|p| p.contains("duplicate feature id"))
         );
@@ -1007,8 +768,11 @@ diagnostics = []
             (r#"owner = "core""#, r#"owner = "codec""#, "unknown owner"),
             ("AV2-5.2.2-OBU-HEADER", "av2-bad", "id regex"),
         ] {
-            let probs = intrinsic_problems(&SAMPLE.replace(old, new));
-            assert!(probs.iter().any(|p| p.contains(needle)), "{probs:?}");
+            assert!(
+                intrinsic(&SAMPLE.replace(old, new))
+                    .iter()
+                    .any(|p| p.contains(needle))
+            );
         }
         let no_proof = SAMPLE
             .replace(
@@ -1020,62 +784,72 @@ diagnostics = []
                 "commands = []",
             );
         assert!(
-            intrinsic_problems(&no_proof)
+            intrinsic(&no_proof)
                 .iter()
                 .any(|p| p.contains("[feature.proof] is empty"))
         );
-        for id in [
-            "AV2-5.2.2-OBU-HEADER",
-            "AV2-B-ANNEXB-OBU-ENVELOPE",
-            "ENC-Y4M-INPUT",
-            "XTASK-FEATURE-STATUS",
-        ] {
-            assert!(is_valid_feature_id(id));
-        }
-        for bad in ["AV2", "AV2-", "av2-lower", "4.11.6"] {
-            assert!(!is_valid_feature_id(bad));
-        }
-        let text = "See AV2-5.2.2-OBU-HEADER. AV2-specific and AV2-permitted. AV2-5.2.2-OBU-HEADER.MISSING-BYTE.";
-        let tokens = extract_candidate_tokens(text);
-        assert!(tokens.contains(&"AV2-5.2.2-OBU-HEADER".to_owned()));
-        assert!(tokens.contains(&"AV2-5.2.2-OBU-HEADER.MISSING-BYTE".to_owned()));
         assert!(
-            !tokens
-                .iter()
-                .any(|t| t.contains("specific") || t.contains("permitted"))
+            [
+                "AV2-5.2.2-OBU-HEADER",
+                "AV2-B-ANNEXB-OBU-ENVELOPE",
+                "ENC-Y4M-INPUT",
+                "XTASK-FEATURE-STATUS"
+            ]
+            .into_iter()
+            .all(is_valid_feature_id)
         );
-        assert!(is_suffixed(
-            "AV2-5.2.2-OBU-HEADER.MISSING-BYTE",
-            "AV2-5.2.2-OBU-HEADER"
-        ));
-        assert!(!is_suffixed(
-            &format!("{}-X", "AV2-5.2.2-OBU-HEADER"),
-            "AV2-5.2.2-OBU-HEADER"
-        ));
-        assert!(!is_suffixed("AV2-5.2.2-OBU-HEADER", "AV2-5.2.2-OBU-HEADER"));
-        for ok in [
-            "obu-header/global-xlayer-required",
-            "bitstream/parse-error",
-            "parse-error",
-        ] {
-            assert!(is_diagnostic_id(ok));
-        }
-        for bad in [
-            "6.2.2",
-            "a message with spaces",
-            "NoSlashHere",
-            "plain",
-            "-leading",
-        ] {
-            assert!(!is_diagnostic_id(bad));
-        }
+        assert!(
+            ["AV2", "AV2-", "av2-lower", "4.11.6"]
+                .into_iter()
+                .all(|s| !is_valid_feature_id(s))
+        );
+        let tokens = extract_candidate_tokens(
+            "See AV2-5.2.2-OBU-HEADER. AV2-specific and AV2-permitted. AV2-5.2.2-OBU-HEADER.MISSING-BYTE.",
+        );
+        assert!(
+            tokens.contains(&"AV2-5.2.2-OBU-HEADER".into())
+                && tokens.contains(&"AV2-5.2.2-OBU-HEADER.MISSING-BYTE".into())
+                && !tokens
+                    .iter()
+                    .any(|t| t.contains("specific") || t.contains("permitted"))
+        );
+        assert!(
+            is_suffixed("AV2-5.2.2-OBU-HEADER.MISSING-BYTE", "AV2-5.2.2-OBU-HEADER")
+                && !is_suffixed(
+                    concat!("A", "V2-5.2.2-OBU-HEADER-X"),
+                    "AV2-5.2.2-OBU-HEADER"
+                )
+                && !is_suffixed("AV2-5.2.2-OBU-HEADER", "AV2-5.2.2-OBU-HEADER")
+        );
+        assert!(
+            [
+                "obu-header/global-xlayer-required",
+                "bitstream/parse-error",
+                "parse-error"
+            ]
+            .into_iter()
+            .all(is_diagnostic_id)
+        );
+        assert!(
+            [
+                "6.2.2",
+                "a message with spaces",
+                "NoSlashHere",
+                "plain",
+                "-leading"
+            ]
+            .into_iter()
+            .all(|s| !is_diagnostic_id(s))
+        );
         let literals = extract_rust_strings(
             r#"let a = "obu-header/ok"; let b = "say \"hi\" then frame/sneaky";"#,
             false,
         );
-        assert!(literals.iter().any(|s| s == "obu-header/ok"));
-        assert_eq!(literals.iter().filter(|s| s.contains("say")).count(), 1);
-        assert!(!literals.iter().any(|s| s == "frame/sneaky"));
+        assert!(
+            literals.iter().any(|s| s == "obu-header/ok")
+                && !literals.iter().any(|s| s == "frame/sneaky")
+                && literals.iter().filter(|s| s.contains("say")).count() == 1
+        );
     }
 
     #[test]
@@ -1102,31 +876,25 @@ diagnostics = []
                 "Annex B"
             ]
         );
-        assert!(STATUSES.iter().all(|s| coverage_glyph(s) != "?") && coverage_glyph("x") == "?");
-        let index = parse_mirror_index(SAMPLE_INDEX);
-        assert_eq!(index.len(), 2);
-        assert_eq!(index["5.2.2"].1, "05-syntax-structures.md#s-5-2-2");
-        assert_eq!(index["Annex B"].1, "annex-b.md#s-annex-b");
-        let malformed = "| `§ 1.1` | bad | )text( | 1 |\n| `§ 1.2` | bad | [x](no-close | 1 |\n\
-                         | `§ 1.3` | bad | ) [x]( | 1 |\n| `§ 1.4` | ok (really) | [a (b).md](a-b.md#s-1-4) | 1 |\n";
-        let m_idx = parse_mirror_index(malformed);
-        assert_eq!(m_idx.len(), 1);
-        assert_eq!(
-            m_idx["1.4"],
-            ("ok (really)".to_owned(), "a-b.md#s-1-4".to_owned())
+        assert!(
+            STATUSES.split(' ').all(|s| coverage_glyph(s) != "?") && coverage_glyph("x") == "?"
         );
-
+        let index = parse_mirror_index(SAMPLE_INDEX);
+        assert!(
+            index.len() == 2
+                && index["5.2.2"].1 == "05-syntax-structures.md#s-5-2-2"
+                && index["Annex B"].1 == "annex-b.md#s-annex-b"
+        );
+        let m_idx = parse_mirror_index(
+            "| `§ 1.1` | bad | )text( | 1 |\n| `§ 1.2` | bad | [x](no-close | 1 |\n| `§ 1.3` | bad | ) [x]( | 1 |\n| `§ 1.4` | ok (really) | [a (b).md](a-b.md#s-1-4) | 1 |\n",
+        );
+        assert!(m_idx.len() == 1 && m_idx["1.4"] == ("ok (really)".into(), "a-b.md#s-1-4".into()));
         let matrix: Matrix = toml::from_str(SAMPLE).unwrap();
         let all: Vec<&Feature> = matrix.feature.iter().collect();
         let md = render_markdown(&matrix, &all);
-        assert!(md.contains("| ID | Name | Category | Kind | Mapped | Types | Parse | Validate | Write | Encode | DecChk | Tests | AVM | Module |"));
-        assert!(md.contains("`AV2-5.2.2-OBU-HEADER`") && md.contains(" done "));
-        assert_eq!(md, render_markdown(&matrix, &all));
+        assert!(md.contains("| ID | Name | Category | Kind | Mapped | Types | Parse | Validate | Write | Encode | DecChk | Tests | AVM | Module |") && md.contains("`AV2-5.2.2-OBU-HEADER`") && md.contains(" done ") && md == render_markdown(&matrix, &all));
         let w = writer_coverage_markdown(&matrix);
-        assert!(w.contains("# Writer coverage") && w.contains("Do not edit by hand"));
-        assert!(w.contains("| 5.2.2 | `AV2-5.2.2-OBU-HEADER` | OBU header syntax | todo | `crates/splot-core/src/obu.rs` |"));
-        assert!(w.contains("| Write status | Features |") && w.contains("| `todo` | 1 |"));
-        assert_eq!(w, writer_coverage_markdown(&matrix));
+        assert!(w.contains("# Writer coverage") && w.contains("Do not edit by hand") && w.contains("| `todo` | 1 |") && w == writer_coverage_markdown(&matrix) && w.contains("| 5.2.2 | `AV2-5.2.2-OBU-HEADER` | OBU header syntax | todo | `crates/splot-core/src/obu.rs` |"));
         let both: Matrix = toml::from_str(&format!(
             "{SAMPLE}\n{}",
             SAMPLE
@@ -1138,16 +906,12 @@ diagnostics = []
         ))
         .unwrap();
         let cov = coverage_markdown(&both, &index);
-        assert!(cov.contains("## Chapter 5 — Syntax structures"));
-        assert!(cov.contains("| [§ 5.2.2](./spec/av2/1.0.0/05-syntax-structures.md#s-5-2-2) | OBU header syntax | `AV2-5.2.2-OBU-HEADER` | ✅ | ✅ | 🟡 | ✅ | — |"));
         assert!(
-            cov.contains("## Features without a spec section")
+            cov.contains("## Chapter 5 — Syntax structures")
+                && cov.contains("## Features without a spec section")
                 && cov.contains("- `CONF-FUZZ-NO-PANIC`")
+                && cov == coverage_markdown(&both, &index)
         );
-        assert_eq!(cov, coverage_markdown(&both, &index));
-        assert!(
-            coverage_markdown(&matrix, &MirrorEntries::new())
-                .contains("| § 5.2.2 | OBU header syntax |")
-        );
+        assert!(cov.contains("| [§ 5.2.2](./spec/av2/1.0.0/05-syntax-structures.md#s-5-2-2) | OBU header syntax | `AV2-5.2.2-OBU-HEADER` | ✅ | ✅ | 🟡 | ✅ | — |") && coverage_markdown(&matrix, &MirrorEntries::new()).contains("| § 5.2.2 | OBU header syntax |"));
     }
 }

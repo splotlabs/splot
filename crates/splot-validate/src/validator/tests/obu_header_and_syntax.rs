@@ -14,41 +14,15 @@ fn obu_header_and_syntax_batch_1() {
     assert!(validate(&[0x02, 0x00, 0xC0]).is_conformant());
     assert!(only_lacks_coded_layer(&validate(&[0x02, 0x08, 0x80])));
 
-    let mut b = Bits::default();
-    tbits! { b; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(4) }
-    check_cases(&[
-        (
-            vec![0x02, 0x08, 0x00],
-            "trailing-bits/missing-one-bit",
-            true,
-        ),
-        (
-            annex_b_obu(0x04, &b.into_bytes()),
-            "sequence-header/chroma-format-out-of-range",
-            true,
-        ),
-        (vec![0x01, 0x04], "bitstream/parse-error", true),
-        (
-            vec![0x02, 0xA0, 0x3F],
-            "obu-header/global-xlayer-requires-base-layers",
-            true,
-        ),
-        (
-            vec![0x02, 0x84, 0x1F],
-            "obu-header/global-xlayer-allowed-types",
-            true,
-        ),
-        (
-            vec![0x02, 0x85, 0x00],
-            "obu-header/base-layer-only-types",
-            true,
-        ),
-        (
-            vec![0x01, 0x11],
-            "obu-header/temporal-layer-zero-only-types",
-            true,
-        ),
-    ]);
+    chk_cases! {
+        "trailing-bits/missing-one-bit" => [&[0x02, 0x08, 0x00]] => true;
+        "sequence-header/chroma-format-out-of-range" => [bits_obu!(0x04; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(4))] => true;
+        "bitstream/parse-error" => [&[0x01, 0x04]] => true;
+        "obu-header/global-xlayer-requires-base-layers" => [&[0x02, 0xA0, 0x3F]] => true;
+        "obu-header/global-xlayer-allowed-types" => [&[0x02, 0x84, 0x1F]] => true;
+        "obu-header/base-layer-only-types" => [&[0x02, 0x85, 0x00]] => true;
+        "obu-header/temporal-layer-zero-only-types" => [&[0x01, 0x11]] => true;
+    }
     let r = validate(&[0x02, 0x68, 0x80]);
     assert!(r.is_conformant(), "{r}");
     assert_has(&r, "obu-header/reserved-obu-type");

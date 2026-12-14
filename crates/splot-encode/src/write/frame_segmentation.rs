@@ -4,12 +4,12 @@
 //! AV2 frame-header `segmentation_params()` writer (§ 5.18.7.1, `ENC-BITSTREAM-WRITER`).
 
 use crate::write::guard::{WriteResult, reject_fh};
+use crate::write::segment::write_seg_info;
 use splot_core::headers::frame::SegmentationParams;
 use splot_core::headers::sequence::SequenceSegmentConfig;
 use splot_core::hls::MultiFrameHeaderRecord;
 use splot_core::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo};
 use splot_core::write::BitWriter;
-use splot_core::write::segment::write_seg_info;
 
 const SEG_LVL_SKIP: usize = 1;
 const ALL_DISABLED: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS] =

@@ -8,7 +8,6 @@ pub mod cmvs;
 pub mod lcr;
 pub mod msdo;
 pub mod ops;
-
 /// Computes a stable 64-bit FNV-1a fingerprint over an OBU payload.
 #[must_use]
 pub const fn payload_fingerprint(payload: &[u8]) -> u64 {

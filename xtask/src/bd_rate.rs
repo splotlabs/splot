@@ -14,35 +14,22 @@ use crate::util::{ensure_dir, read_bytes, write_bytes};
 /// Options of `cargo xtask bd-rate`.
 #[derive(clap::Args, Debug)]
 pub(crate) struct BdRateOptions {
-    /// 8-bit 4:2:0 Y4M source; default is the synthetic 352x288 clip.
     #[arg(long)]
     pub(crate) clip: Option<PathBuf>,
-    /// Frames to encode.
     #[arg(long, default_value_t = 8)]
     pub(crate) frames: usize,
-    /// `splot` preset.
     #[arg(long, default_value_t = 6)]
     pub(crate) preset: u8,
-    /// `avmenc --cpu-used` of the AVM anchor.
     #[arg(long, default_value_t = 6)]
     pub(crate) cpu_used: u8,
-    /// Quantizer indices (at least four).
     #[arg(long = "qp", value_delimiter = ',', default_values_t = [60u16, 90, 120, 150])]
     pub(crate) qps: Vec<u16>,
-    /// Code every frame as a key frame.
     #[arg(long)]
     pub(crate) intra: bool,
-    /// Anchor `splot` binary instead of `avmenc`.
     #[arg(long)]
     pub(crate) baseline: Option<PathBuf>,
-    /// Extra `splot encode` argument of both `splot` curves; repeat for more (needs `--baseline`).
     #[arg(long = "encoder-arg", allow_hyphen_values = true)]
     pub(crate) encoder_args: Vec<String>,
-}
-
-enum Encoder<'a> {
-    Splot(&'a Path),
-    Avm(&'a Path),
 }
 
 /// Runs the BD-rate comparison.
@@ -55,34 +42,34 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
     let clip = if let Some(clip) = &options.clip {
         clip.clone()
     } else {
-        let path = work.join("synthetic-352x288.y4m");
+        let p = work.join("synthetic-352x288.y4m");
         write_bytes(
-            &path,
+            &p,
             crate::encode_perf::synthetic_y4m(352, 288, options.frames),
         )?;
-        path
+        p
     };
     let source = y4m_luma(&read_bytes(&clip)?, options.frames)?;
     let splot = crate::conformance::build_splot_binary(root, true)?;
     let avmenc = std::env::var_os("AVMENC").map(PathBuf::from);
-    let anchor = match (&options.baseline, &avmenc) {
-        (Some(baseline), _) => Encoder::Splot(baseline),
-        (None, Some(avmenc)) => Encoder::Avm(avmenc),
+    let (anchor_is_splot, anchor_bin) = match (&options.baseline, &avmenc) {
+        (Some(b), _) => (true, b.as_path()),
+        (None, Some(a)) => (false, a.as_path()),
         (None, None) => bail!("set AVMENC to an avmenc binary, or pass --baseline <splot>"),
     };
-    if matches!(anchor, Encoder::Avm(_)) && !options.encoder_args.is_empty() {
+    if !anchor_is_splot && !options.encoder_args.is_empty() {
         bail!("--encoder-arg needs a --baseline splot anchor");
     }
     let mut curves = Vec::new();
-    for (name, encoder) in [("splot", Encoder::Splot(&splot)), ("anchor", anchor)] {
+    for (name, is_splot, binary) in [
+        ("splot", true, splot.as_path()),
+        ("anchor", anchor_is_splot, anchor_bin),
+    ] {
         let mut points = Vec::new();
         for &qp in &options.qps {
             let ivf = work.join(format!("{name}-q{qp}.ivf"));
-            let binary = match encoder {
-                Encoder::Splot(b) | Encoder::Avm(b) => b,
-            };
             let status = Command::new(binary)
-                .args(encode_args(&encoder, options, qp, &clip, &ivf))
+                .args(encode_args(is_splot, options, qp, &clip, &ivf))
                 .output()
                 .context("spawn encoder")?;
             if !status.status.success() {
@@ -101,7 +88,7 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
                 bail!("decode of {} failed", ivf.display());
             }
             let psnr = luma_psnr(&source, &y4m_luma(&decoded.stdout, options.frames)?)?;
-            let kbits = bytes as f64 * 8.0 / 1000.0 / source.planes.len() as f64;
+            let kbits = bytes as f64 * 8.0 / 1000.0 / source.3.len() as f64;
             println!("{name:<6} qp {qp:>3}: {kbits:>9.2} kbit/frame  Y-PSNR {psnr:>6.2}");
             points.push((kbits, psnr));
         }
@@ -132,62 +119,54 @@ fn run_directory(parent: &Path) -> Result<PathBuf> {
 }
 
 fn encode_args(
-    encoder: &Encoder<'_>,
+    is_splot: bool,
     options: &BdRateOptions,
     qp: u16,
     clip: &Path,
     ivf: &Path,
 ) -> Vec<OsString> {
     let frames = options.frames.to_string();
-    match encoder {
-        Encoder::Splot(_) => {
-            let mut args: Vec<OsString> = vec!["encode".into()];
-            args.extend(options.encoder_args.iter().map(OsString::from));
-            args.extend(
-                [
-                    "--threads",
-                    "1",
-                    "--limit",
-                    &frames,
-                    "--keyint",
-                    if options.intra { "1" } else { "30" },
-                    "--preset",
-                    &options.preset.to_string(),
-                    "--qp",
-                    &qp.to_string(),
-                    "-o",
-                ]
-                .map(OsString::from),
-            );
-            args.extend([ivf.into(), clip.into()]);
-            args
-        }
-        Encoder::Avm(_) => {
-            let mut args: Vec<OsString> = vec![clip.into(), "-o".into(), ivf.into()];
-            args.extend(
-                [
-                    "--ivf".to_owned(),
-                    "-q".to_owned(),
-                    format!("--limit={frames}"),
-                    "--end-usage=q".to_owned(),
-                    format!("--qp={qp}"),
-                    format!("--cpu-used={}", options.cpu_used),
-                    format!("--kf-max-dist={}", if options.intra { 0 } else { 30 }),
-                    format!("--lag-in-frames={}", if options.intra { 0 } else { 16 }),
-                ]
-                .map(OsString::from),
-            );
-            args
-        }
+    if is_splot {
+        let mut args: Vec<OsString> = vec!["encode".into()];
+        args.extend(options.encoder_args.iter().map(OsString::from));
+        args.extend(
+            [
+                "--threads",
+                "1",
+                "--limit",
+                &frames,
+                "--keyint",
+                if options.intra { "1" } else { "30" },
+                "--preset",
+                &options.preset.to_string(),
+                "--qp",
+                &qp.to_string(),
+                "-o",
+            ]
+            .map(OsString::from),
+        );
+        args.extend([ivf.into(), clip.into()]);
+        args
+    } else {
+        let mut args: Vec<OsString> = vec![clip.into(), "-o".into(), ivf.into()];
+        args.extend(
+            [
+                "--ivf".into(),
+                "-q".into(),
+                format!("--limit={frames}"),
+                "--end-usage=q".into(),
+                format!("--qp={qp}"),
+                format!("--cpu-used={}", options.cpu_used),
+                format!("--kf-max-dist={}", if options.intra { 0 } else { 30 }),
+                format!("--lag-in-frames={}", if options.intra { 0 } else { 16 }),
+            ]
+            .map(OsString::from),
+        );
+        args
     }
 }
 
-struct Luma {
-    width: usize,
-    height: usize,
-    max: u16,
-    planes: Vec<Vec<u16>>,
-}
+type Luma = (usize, usize, u16, Vec<Vec<u16>>);
 
 fn y4m_luma(data: &[u8], limit: usize) -> Result<Luma> {
     let header_end = data
@@ -196,8 +175,10 @@ fn y4m_luma(data: &[u8], limit: usize) -> Result<Luma> {
         .context("Y4M header has no newline")?;
     let header = std::str::from_utf8(&data[..header_end]).context("Y4M header is not UTF-8")?;
     let field = |tag: &str| header.split_whitespace().find_map(|f| f.strip_prefix(tag));
-    let width: usize = field("W").context("Y4M W")?.parse()?;
-    let height: usize = field("H").context("Y4M H")?.parse()?;
+    let (width, height): (usize, usize) = (
+        field("W").context("Y4M W")?.parse()?,
+        field("H").context("Y4M H")?.parse()?,
+    );
     let colour = field("C")
         .or_else(|| field("XYSCSS="))
         .map(str::to_ascii_lowercase);
@@ -228,45 +209,40 @@ fn y4m_luma(data: &[u8], limit: usize) -> Result<Luma> {
             .checked_add(luma_bytes)
             .and_then(|end| data.get(pos..end))
             .context("Y4M frame is truncated")?;
-        planes.push(match bytes {
-            1 => luma.iter().map(|&b| u16::from(b)).collect(),
-            _ => luma
-                .chunks_exact(2)
+        planes.push(if bytes == 1 {
+            luma.iter().map(|&b| u16::from(b)).collect()
+        } else {
+            luma.chunks_exact(2)
                 .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .collect(),
+                .collect()
         });
         pos = pos.saturating_add(frame);
     }
     if planes.is_empty() {
         bail!("Y4M clip has no frames");
     }
-    Ok(Luma {
-        width,
-        height,
-        max: if bytes == 1 { 255 } else { 1023 },
-        planes,
-    })
+    Ok((width, height, if bytes == 1 { 255 } else { 1023 }, planes))
 }
 
 fn luma_psnr(source: &Luma, decoded: &Luma) -> Result<f64> {
-    if (decoded.width, decoded.height, decoded.max) != (source.width, source.height, source.max) {
-        bail!("decoded stream has another size or bit depth than the source");
+    if (decoded.0, decoded.1, decoded.2) != (source.0, source.1, source.2) {
+        bail!("decoded stream size/bit-depth mismatch");
     }
-    if decoded.planes.len() < source.planes.len() {
-        bail!("decoded stream has fewer frames than the source");
+    if decoded.3.len() < source.3.len() {
+        bail!("decoded stream has fewer frames than source");
     }
-    let peak = f64::from(source.max).powi(2);
+    let peak = f64::from(source.2).powi(2);
     let sum: f64 = source
-        .planes
+        .3
         .iter()
-        .zip(&decoded.planes)
+        .zip(&decoded.3)
         .map(|(src, out)| {
             let sse: u64 = src
                 .iter()
                 .zip(out)
                 .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
                 .sum();
-            let mse = sse as f64 / (source.width * source.height) as f64;
+            let mse = sse as f64 / (source.0 * source.1) as f64;
             if mse == 0.0 {
                 100.0
             } else {
@@ -274,7 +250,7 @@ fn luma_psnr(source: &Luma, decoded: &Luma) -> Result<f64> {
             }
         })
         .sum();
-    Ok(sum / source.planes.len() as f64)
+    Ok(sum / source.3.len() as f64)
 }
 
 fn bd_rate(anchor: &[(f64, f64)], test: &[(f64, f64)]) -> Option<f64> {
@@ -319,8 +295,7 @@ fn cubic_fit(points: &[(f64, f64)]) -> Option<[f64; 4]> {
         }
         for row in 0..4 {
             if row != col {
-                let factor = m[row][col] / m[col][col];
-                let pivot_row = m[col];
+                let (factor, pivot_row) = (m[row][col] / m[col][col], m[col]);
                 for (cell, &p) in m[row].iter_mut().zip(&pivot_row) {
                     *cell -= factor * p;
                 }
@@ -332,7 +307,7 @@ fn cubic_fit(points: &[(f64, f64)]) -> Option<[f64; 4]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Luma, bd_rate, luma_psnr, run_directory, y4m_luma};
+    use super::{bd_rate, luma_psnr, run_directory, y4m_luma};
 
     fn y4m(colour: &str, (w, h): (usize, usize), frames: usize, bytes: usize) -> Vec<u8> {
         let mut data = format!("YUV4MPEG2 W{w} H{h} F25:1 C{colour}\n").into_bytes();
@@ -358,26 +333,23 @@ mod tests {
         );
         assert!(first != second && first.is_dir() && second.is_dir());
         std::fs::remove_dir_all(&parent).unwrap();
-
         let clip = y4m("420p10", (3, 3), 2, 2);
-        let luma = y4m_luma(&clip, 8).unwrap();
-        assert_eq!((luma.width, luma.height, luma.max), (3, 3, 1023));
+        let source = y4m_luma(&clip, 8).unwrap();
+        let mut decoded = source.clone();
+        assert!(source.0 == 3 && source.1 == 3 && source.2 == 1023);
         assert_eq!(
-            luma.planes,
+            source.3,
             (0..2)
                 .map(|f| (0..9).map(|k| f * 100 + k).collect::<Vec<u16>>())
                 .collect::<Vec<_>>()
         );
-        let mut decoded = Luma {
-            planes: luma.planes.clone(),
-            ..luma
-        };
-        let source = y4m_luma(&clip, 8).unwrap();
-        for plane in &mut decoded.planes {
-            plane[4] += 10;
-        }
-        let psnr = luma_psnr(&source, &decoded).unwrap();
-        assert!((psnr - 10.0 * (1023.0f64 * 1023.0 * 9.0 / 100.0).log10()).abs() < 1e-9);
+        decoded.3.iter_mut().for_each(|p| p[4] += 10);
+        assert!(
+            (luma_psnr(&source, &decoded).unwrap()
+                - 10.0 * (1023.0f64 * 1023.0 * 9.0 / 100.0).log10())
+            .abs()
+                < 1e-9
+        );
         for (c, b) in [("420p12", 2), ("422", 1), ("420p9", 2)] {
             assert!(y4m_luma(&y4m(c, (3, 3), 1, b), 8).is_err());
         }
@@ -387,16 +359,15 @@ mod tests {
         let ext = String::from_utf8(clip)
             .unwrap()
             .replacen(" C420p10", " XYSCSS=420P10", 1);
-        assert_eq!(y4m_luma(ext.as_bytes(), 8).unwrap().planes, source.planes);
+        assert_eq!(y4m_luma(ext.as_bytes(), 8).unwrap().3, source.3);
         let paldv = y4m_luma(&y4m("420paldv", (3, 3), 2, 1), 8).unwrap();
-        assert_eq!(
-            (paldv.max, paldv.planes.len(), &paldv.planes[1][..]),
-            (255, 2, &(100..109).collect::<Vec<u16>>()[..])
+        assert!(
+            paldv.2 == 255 && paldv.3.len() == 2 && paldv.3[1] == (100..109).collect::<Vec<u16>>()
         );
-
         let anchor = [(100.0, 30.0), (200.0, 33.0), (400.0, 36.0), (800.0, 39.0)];
         let rate = bd_rate(&anchor, &anchor.map(|(r, p)| (r * 0.9, p))).unwrap_or(f64::NAN);
-        assert!((rate + 10.0).abs() < 1e-6, "{rate}");
-        assert_eq!(bd_rate(&anchor, &[(1.0, 50.0), (2.0, 51.0)]), None);
+        assert!(
+            (rate + 10.0).abs() < 1e-6 && bd_rate(&anchor, &[(1.0, 50.0), (2.0, 51.0)]).is_none()
+        );
     }
 }

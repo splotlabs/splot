@@ -5,17 +5,14 @@
 pub(crate) struct Bits {
     pub(crate) bits: Vec<u8>,
 }
-
 impl Bits {
-    pub(crate) fn bit(&mut self, bit: u8) -> &mut Self {
+    pub(crate) fn bit(&mut self, bit: u8) {
         self.bits.push(bit & 1);
-        self
     }
-    pub(crate) fn f(&mut self, value: u32, width: u32) -> &mut Self {
+    pub(crate) fn f(&mut self, value: u32, width: u32) {
         for shift in (0..width).rev() {
             self.bit(((value >> shift) & 1) as u8);
         }
-        self
     }
     pub(crate) fn uvlc(&mut self, value: u32) {
         let code_num = value + 1;
@@ -105,23 +102,19 @@ impl Bits {
         }
     }
 }
-
 macro_rules! tbits {
     ($b:ident; $($m:ident($($arg:expr),*)),+ $(,)?) => {{ $( $b.$m($($arg),*); )+ }};
 }
 pub(crate) use tbits;
-
 /// A `BitReader` over `bytes` starting at offset 0.
 pub(crate) fn reader_at_zero(bytes: &[u8]) -> crate::bitio::BitReader<'_> {
     crate::bitio::BitReader::new(bytes, crate::span::ByteOffset::new(0))
 }
-
 pub(crate) fn bits_bytes(build: impl FnOnce(&mut Bits)) -> Vec<u8> {
     let mut b = Bits::default();
     build(&mut b);
     b.into_bytes()
 }
-
 pub(crate) fn parse_bits<T>(
     build: impl FnOnce(&mut Bits),
     parse: impl FnOnce(&mut crate::bitio::BitReader<'_>) -> crate::error::Result<T>,

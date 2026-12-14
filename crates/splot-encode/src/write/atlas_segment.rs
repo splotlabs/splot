@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The `atlas_segment_info_obu()` writer (AV2 v1.0.0 § 5.9, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-9`) — the inverse of [`crate::headers::atlas_segment::parse_atlas_segment`].
+//! The `atlas_segment_info_obu()` writer (AV2 v1.0.0 § 5.9, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-9`) — the inverse of [`splot_core::headers::atlas_segment::parse_atlas_segment`].
 
-use crate::headers::atlas_segment::{
+use splot_core::headers::atlas_segment::{
     AtlasBasicInfo, AtlasEnhancedInfo, AtlasLabelSegmentInfo, AtlasModeInfo, AtlasMultistreamInfo,
     AtlasRegionInfo, AtlasRegionToSegmentMapping, AtlasSegment, AtlasSegmentMode,
-    AtlasSegmentRegion, AtlasSingleInfo, insert_atlas_input_stream_id,
+    AtlasSegmentRegion, AtlasSingleInfo,
 };
-use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteResult, err_atlas as non_canonical, reject_atlas};
+
+fn insert_atlas_input_stream_id(seen: &mut u32, id: u8) -> bool {
+    let bit = 1 << id;
+    let new = *seen & bit == 0;
+    *seen |= bit;
+    new
+}
+use crate::write::guard::{WriteResult, err_atlas as non_canonical, reject_atlas};
+use splot_core::write::BitWriter;
 
 const ATLAS_SEGMENT_ID_BITS: u32 = 3;
 const INPUT_STREAM_ID_BITS: u32 = 5;
@@ -19,7 +26,7 @@ const MAX_NUM_ATLAS_SEGMENTS: u32 = 256;
 const MAX_ATLAS_COLS: u32 = 64;
 const MAX_ATLAS_ROWS: u32 = 64;
 
-/// Writes an `atlas_segment_info_obu()` body (AV2 v1.0.0 § 5.9), the inverse of [`crate::headers::atlas_segment::parse_atlas_segment`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
+/// Writes an `atlas_segment_info_obu()` body (AV2 v1.0.0 § 5.9), the inverse of [`splot_core::headers::atlas_segment::parse_atlas_segment`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
@@ -39,6 +46,7 @@ pub fn write_atlas_segment(writer: &mut BitWriter, atlas: &AtlasSegment) -> Writ
             AtlasModeInfo::Single(info) => write_single_info(writer, *info)?,
             AtlasModeInfo::Multistream(info) => write_multistream_info(writer, info, false)?,
             AtlasModeInfo::MultistreamAlpha(info) => write_multistream_info(writer, info, true)?,
+            _ => return Err(non_canonical("mode_info_variant")),
         }
         write_label_segment_info(writer, &atlas.label, derived_num_segments)
     })
@@ -66,6 +74,7 @@ fn derive_num_segments(info: &AtlasModeInfo) -> WriteResult<u32> {
         AtlasModeInfo::Multistream(info) | AtlasModeInfo::MultistreamAlpha(info) => {
             info.num_atlas_segments_minus_1
         }
+        _ => return Err(non_canonical("mode_info_variant")),
     };
     reject_atlas(minus_1 >= MAX_NUM_ATLAS_SEGMENTS, "segment_count")?;
     Ok(minus_1 + 1)
@@ -273,4 +282,5 @@ fn write_label_segment_info(
 }
 
 #[cfg(test)]
-include!("atlas_segment_tests.rs");
+#[path = "atlas_segment_tests.rs"]
+mod atlas_segment_tests;

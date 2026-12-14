@@ -218,7 +218,6 @@ pub(crate) struct EncodeArgs {
 
 #[derive(Clone, Copy, Debug)]
 struct LevelArg(Option<LevelIdx>);
-
 fn parse_level_arg(value: &str) -> Result<LevelArg, String> {
     parse_level(value).map(LevelArg)
 }
@@ -231,146 +230,65 @@ enum FilmGrainBlockSizeArg {
     Size32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum ColorRangeArg {
-    Limited,
-    Full,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum ChromaPositionArg {
-    Left,
-    Center,
-    TopLeft,
-    Top,
-    BottomLeft,
-    Bottom,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum RcMode {
-    Vbr,
-    Cbr,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum FrameHashArg {
-    Frame,
-    PerPlane,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum OutputFormat {
-    Ivf,
-    Annexb,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum TierArg {
-    Auto,
-    Main,
-    High,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum TuneArg {
-    Psnr,
-    Ssim,
-    Vq,
-}
-
-/// Runs `splot encode`.
-///
-/// # Errors
-/// Returns an error for unreadable or malformed input, an unsupported input format or setting, an encoder failure, or an output write failure.
-pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
-    let req = CliEncodeRequest {
-        input: args.input.clone(),
-        output: args.output.clone(),
-        ivf: args.output_format == OutputFormat::Ivf,
-        qp: args.qp,
-        lossless: args.lossless,
-        crf: args.crf,
-        max_bitrate: args.max_bitrate,
-        bitrate: args.bitrate,
-        cbr: args.rc == Some(RcMode::Cbr),
-        buffer: args.buffer,
-        initial_buffer: args.initial_buffer,
-        two_pass: args.two_pass,
-        preset: args.preset,
-        preset_set: args.preset_set.clone(),
-        low_delay: args.low_delay,
-        bru: args.bru,
-        tune: match args.tune {
-            TuneArg::Psnr => Tune::Psnr,
-            TuneArg::Ssim => Tune::Ssim,
-            TuneArg::Vq => Tune::Vq,
-        },
-        fast_decode: args.fast_decode,
-        multi_frame_header: args.multi_frame_header,
-        still: args.still,
-        decoder_model: args.decoder_model,
-        embedded_layers: args.embedded_layers,
-        extended_layer: args.extended_layer,
-        atlas: args.atlas,
-        threads: args.threads,
-        tiles: args.tiles.clone(),
-        tile_widths: args.tile_widths.clone(),
-        tile_heights: args.tile_heights.clone(),
-        tile_groups: args.tile_groups,
-        disable_loopfilters_across_tiles: args.disable_loopfilters_across_tiles,
-        limit: args.limit,
-        resize_denominator: args.resize_denominator,
-        resize_schedule: args.resize_schedule.clone(),
-        bridge_frames: args.bridge_frames,
-        crop: args.crop,
-        profile: args.profile,
-        level: args.level.0,
-        tier: match args.tier {
-            TierArg::Auto => None,
-            TierArg::Main => Some(Tier::Main),
-            TierArg::High => Some(Tier::High),
-        },
-        film_grain: args.film_grain,
-        denoise_noise_level: args.denoise_noise_level,
-        film_grain_block_size: args.film_grain_block_size.map(|s| match s {
-            FilmGrainBlockSizeArg::Size16 => FilmGrainBlockSize::Size16,
-            FilmGrainBlockSizeArg::Size32 => FilmGrainBlockSize::Size32,
-        }),
-        film_grain_overlap: args.film_grain_overlap,
-        film_grain_update: args.film_grain_update,
-        cbr_padding: args.cbr_padding,
-        color_primaries: args.color_primaries,
-        transfer_characteristics: args.transfer_characteristics,
-        matrix_coefficients: args.matrix_coefficients,
-        full_range: args.color_range.map(|r| r == ColorRangeArg::Full),
-        chroma_sample_position: args.chroma_sample_position.map(|p| match p {
-            ChromaPositionArg::Left => ChromaSamplePosition::Left,
-            ChromaPositionArg::Center => ChromaSamplePosition::Center,
-            ChromaPositionArg::TopLeft => ChromaSamplePosition::TopLeft,
-            ChromaPositionArg::Top => ChromaSamplePosition::Top,
-            ChromaPositionArg::BottomLeft => ChromaSamplePosition::BottomLeft,
-            ChromaPositionArg::Bottom => ChromaSamplePosition::Bottom,
-        }),
-        sar: args.sar,
-        timing_info: args.timing_info,
-        mastering_display: args.mastering_display,
-        content_light: args.content_light,
-        icc: args.icc.clone(),
-        itut_t35: args.itut_t35.clone(),
-        user_data_unregistered: args.user_data_unregistered.clone(),
-        timecode: args.timecode,
-        temporal_point_info: args.temporal_point_info,
-        scan_type_info: args.scan_type_info,
-        banding_hints: args.banding_hints.clone(),
-        frame_hash: args.frame_hash.map(|h| match h {
-            FrameHashArg::Frame => FrameHash::Frame,
-            FrameHashArg::PerPlane => FrameHash::PerPlane,
-        }),
-        keyint: args.keyint,
-        sequence_change: args.sequence_change.clone(),
-        stats: args.stats,
+macro_rules! val_enum {
+    (@one $name:ident { $($var:ident),* }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+        enum $name { $($var),* }
     };
+    (@one $name:ident => $to:ident { $($var:ident),* }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+        enum $name { $($var),* }
+        impl From<$name> for $to {
+            fn from(v: $name) -> Self {
+                match v { $($name::$var => Self::$var),* }
+            }
+        }
+    };
+    ($($name:ident $(=> $to:ident)? { $($var:ident),* }),* $(,)?) => {
+        $(val_enum!(@one $name $(=> $to)? { $($var),* });)*
+    };
+}
+val_enum!(
+    ColorRangeArg { Limited, Full },
+    ChromaPositionArg => ChromaSamplePosition { Left, Center, TopLeft, Top, BottomLeft, Bottom },
+    RcMode { Vbr, Cbr },
+    FrameHashArg => FrameHash { Frame, PerPlane },
+    OutputFormat { Ivf, Annexb },
+    TierArg { Auto, Main, High },
+    TuneArg => Tune { Psnr, Ssim, Vq },
+);
+
+macro_rules! build_req {
+    ($a:ident; copy: [$($cp:ident),*]; clone: [$($cl:ident),*]; $($k:ident : $v:expr),* $(,)?) => {
+        CliEncodeRequest { $($cp: $a.$cp,)* $($cl: $a.$cl.clone(),)* $($k: $v,)* }
+    };
+}
+
+pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
+    let req = build_req!(args;
+        copy: [
+            qp, lossless, crf, max_bitrate, bitrate, buffer, initial_buffer, two_pass, preset,
+            low_delay, bru, fast_decode, multi_frame_header, still, decoder_model, embedded_layers,
+            extended_layer, atlas, threads, tile_groups, disable_loopfilters_across_tiles, limit,
+            resize_denominator, bridge_frames, crop, profile, film_grain, denoise_noise_level,
+            film_grain_overlap, film_grain_update, cbr_padding, color_primaries,
+            transfer_characteristics, matrix_coefficients, sar, timing_info, mastering_display,
+            content_light, timecode, temporal_point_info, scan_type_info, keyint, stats
+        ];
+        clone: [
+            input, output, preset_set, tiles, tile_widths, tile_heights, resize_schedule, icc,
+            itut_t35, user_data_unregistered, banding_hints, sequence_change
+        ];
+        ivf: args.output_format == OutputFormat::Ivf,
+        cbr: args.rc == Some(RcMode::Cbr),
+        tune: args.tune.into(),
+        level: args.level.0,
+        tier: match args.tier { TierArg::Auto => None, TierArg::Main => Some(Tier::Main), TierArg::High => Some(Tier::High) },
+        film_grain_block_size: args.film_grain_block_size.map(|s| if s == FilmGrainBlockSizeArg::Size16 { FilmGrainBlockSize::Size16 } else { FilmGrainBlockSize::Size32 }),
+        full_range: args.color_range.map(|r| r == ColorRangeArg::Full),
+        chroma_sample_position: args.chroma_sample_position.map(Into::into),
+        frame_hash: args.frame_hash.map(Into::into),
+    );
     cli_driver::run(&req).map_err(anyhow::Error::msg)?;
     Ok(ExitCode::SUCCESS)
 }

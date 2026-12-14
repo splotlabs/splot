@@ -4,71 +4,60 @@
 //! Duplicate-code budget gate (`cargo xtask check-duplication`).
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::tool_available;
-use crate::util::{enforce_budget as check_budget, load_toml};
+use crate::util::{enforce_budget as check_budget, load_toml, run_cmd};
 
 const BUDGET_PATH: &str = "tools/dupehound/budget.toml";
-const TEST_MODULE_EXCLUDES: &[&str] = &["*_tests.rs", "*/tests.rs"];
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Budget {
     max_deletable_lines: u64,
 }
 
-#[derive(Debug, Deserialize)]
-struct ScanReport {
-    score: ScanScore,
-}
-
-#[derive(Debug, Deserialize)]
-struct ScanScore {
-    deletable_lines: u64,
-}
-
-/// Runs the duplicate-code budget gate, skipping when `dupehound` is not installed.
 pub(crate) fn check_duplication(root: &Path) -> Result<()> {
     if !tool_available("dupehound") {
         eprintln!(
-            "ci: `dupehound` not installed; skipping `dupehound scan` budget gate.\n     \
-             install: `cargo install dupehound` (https://github.com/Rafaelpta/dupehound)"
+            "ci: `dupehound` not installed; skipping `dupehound scan`.\n     install: `cargo install dupehound`"
         );
         return Ok(());
     }
     let budget: Budget = load_toml(&root.join(BUDGET_PATH))?;
-    let report = scan(root)?;
-    eprintln!(
-        "{}",
-        enforce_budget(report.score.deletable_lines, budget.max_deletable_lines)?
-    );
-    Ok(())
-}
-
-fn scan(root: &Path) -> Result<ScanReport> {
-    let display = "dupehound scan <root> --exclude-tests --exclude '*_tests.rs' --exclude '*/tests.rs' --json";
-    eprintln!("> {display}");
-    let mut cmd = Command::new("dupehound");
-    cmd.arg("scan").arg(root).arg("--exclude-tests");
-    for pattern in TEST_MODULE_EXCLUDES {
-        cmd.args(["--exclude", pattern]);
-    }
-    let output = cmd
-        .arg("--json")
-        .output()
-        .with_context(|| format!("failed to spawn `{display}`"))?;
-    if !output.status.success() {
+    let disp = "dupehound scan <root> --exclude-tests --exclude '*_tests.rs' --exclude '*/tests.rs' --json";
+    eprintln!("> {disp}");
+    let out = run_cmd(
+        "dupehound",
+        None,
+        &[],
+        &[
+            "scan",
+            &root.to_string_lossy(),
+            "--exclude-tests",
+            "--exclude",
+            "*_tests.rs",
+            "--exclude",
+            "*/tests.rs",
+            "--json",
+        ],
+    )?;
+    if !out.status.success() {
         bail!(
-            "`{display}` failed with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            "`{disp}` failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("failed to parse JSON from `{display}`"))
+    let v: Value =
+        serde_json::from_slice(&out.stdout).with_context(|| format!("parse JSON from `{disp}`"))?;
+    let actual = v["score"]["deletable_lines"]
+        .as_u64()
+        .context("missing score.deletable_lines")?;
+    eprintln!("{}", enforce_budget(actual, budget.max_deletable_lines)?);
+    Ok(())
 }
 
 fn enforce_budget(actual: u64, ceiling: u64) -> Result<String> {
@@ -78,9 +67,7 @@ fn enforce_budget(actual: u64, ceiling: u64) -> Result<String> {
         actual,
         ceiling,
         &format!(
-            ".\n     New code duplicates existing code. Reuse it instead of reimplementing, \
-             or run `dupehound scan .` (and `--explain <N>`) to find the original. \
-             Raising the budget in {BUDGET_PATH} is not allowed."
+            ".\n     New code duplicates existing code; reuse it instead of raising {BUDGET_PATH}."
         ),
         &format!(".\n     Ratchet down: lower max_deletable_lines in {BUDGET_PATH} to {actual}."),
     )
@@ -97,9 +84,10 @@ mod tests {
             err.contains("exceed the budget of 100") && err.contains("+1 over"),
             "{err}"
         );
-        for (a, c) in [(100, 100), (0, 0)] {
-            assert!(enforce_budget(a, c).unwrap().contains("at budget"));
-        }
+        assert!(
+            enforce_budget(100, 100).unwrap().contains("at budget")
+                && enforce_budget(0, 0).unwrap().contains("at budget")
+        );
         let under = enforce_budget(90, 100).unwrap();
         assert!(under.contains("10 under") && under.contains("lower max_deletable_lines"));
     }

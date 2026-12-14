@@ -33,7 +33,8 @@ fn check<O: IntraLaneSample + PartialEq + core::fmt::Debug>(max: u32) {
                     max as u16,
                 ),
                 2 => {
-                    let edge = |i: usize| O::from_lane(if i % 2 == 0 { max as u16 } else { 0 });
+                    let edge =
+                        |i: usize| O::from_lane(if i.is_multiple_of(2) { max as u16 } else { 0 });
                     (
                         (0..64).map(edge).collect(),
                         (1..=width).map(edge).collect(),

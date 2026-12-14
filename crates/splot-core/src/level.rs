@@ -7,7 +7,6 @@ use crate::headers::frame::FrameHeaderCore;
 use crate::headers::sequence::SequenceHeader;
 use crate::hls::MultistreamDecoderOperation;
 use crate::types::{ExtendedLayerId, ObuType};
-
 /// Configurable profile `seq_profile_idc` (Annex A.2 Table A.1).
 pub const CONFIGURABLE_PROFILE_IDC: u8 = 31;
 /// First reserved `seq_level_idx` value (Annex A.4 Table A.7).
@@ -16,32 +15,31 @@ pub const FIRST_RESERVED_LEVEL_IDX: u8 = 22;
 pub const LAST_RESERVED_LEVEL_IDX: u8 = 30;
 /// Minimum conformant `FrameWidth` / `FrameHeight` (Annex A.4).
 pub const MIN_FRAME_DIMENSION: u32 = 16;
-
-/// Interoperability point signaled by a non-Configurable profile (Annex A.2 Table A.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InteroperabilityPoint {
-    /// IOP 0 (profile 0).
-    Iop0,
-    /// IOP 1 (profiles 1, 3, 4).
-    Iop1,
-    /// IOP 2 (profile 2).
-    Iop2,
+pub_enums! {
+    /// Interoperability point signaled by a non-Configurable profile (Annex A.2 Table A.1).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum InteroperabilityPoint { Iop0, Iop1, Iop2 }
 }
-
-impl InteroperabilityPoint {
-    /// Numeric interoperability point (`0`, `1`, or `2`).
-    #[must_use]
-    pub const fn value(self) -> u8 {
-        match self {
-            Self::Iop0 => 0,
-            Self::Iop1 => 1,
-            Self::Iop2 => 2,
-        }
+pub_structs! {
+    /// Frame and tile maxima for a table-mapped level (Annex A.4).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FrameLevelLimits {
+        pub max_pic_size: u64, pub max_width: u32, pub max_height: u32,
+        pub max_tiles: u32, pub max_header_rate: u32, pub max_tile_cols: u32,
+    }
+    /// Display-rate, decode-rate and bitrate maxima for a level (Annex A.4).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct LevelRateLimits {
+        pub max_display_rate: u64, pub max_decode_rate: u64, pub main_kbps: u32, pub high_kbps: Option<u32>,
     }
 }
-
-/// Returns the Annex A.2 Table A.1 interoperability point for `profile_idc`, or `None` for reserved/Configurable.
-#[must_use]
+impl InteroperabilityPoint {
+    /// Numeric interoperability point (`0`, `1`, or `2`).
+    pub const fn value(self) -> u8 {
+        self as u8
+    }
+}
+/// Annex A.2 Table A.1 interoperability point for `profile_idc`.
 pub const fn interoperability_point(profile_idc: u8) -> Option<InteroperabilityPoint> {
     match profile_idc {
         0 => Some(InteroperabilityPoint::Iop0),
@@ -50,9 +48,7 @@ pub const fn interoperability_point(profile_idc: u8) -> Option<InteroperabilityP
         _ => None,
     }
 }
-
-/// Returns whether `profile_idc` is allowed under Annex A.3 Table A.6 `config_idc` (`0..=2`).
-#[must_use]
+/// Whether `profile_idc` is allowed under Annex A.3 Table A.6 `config_idc`.
 pub const fn config_idc_allows_profile(config_idc: u8, profile_idc: u8) -> bool {
     match config_idc {
         0 => matches!(profile_idc, 0..=2 | CONFIGURABLE_PROFILE_IDC),
@@ -61,63 +57,23 @@ pub const fn config_idc_allows_profile(config_idc: u8, profile_idc: u8) -> bool 
         _ => false,
     }
 }
-
-/// Returns whether `config_idc` is a defined Annex A.3 Table A.5 multi-sequence configuration (`0..=2`).
-#[must_use]
+/// Whether `config_idc` is a defined Annex A.3 Table A.5 multi-sequence configuration.
 pub const fn is_defined_config_idc(config_idc: u8) -> bool {
     matches!(config_idc, 0..=2)
 }
-
-/// Returns whether `level_idx` is reserved under Annex A.4 Table A.7 (`22..=30`).
-#[must_use]
+/// Whether `level_idx` is reserved under Annex A.4 Table A.7 (`22..=30`).
 pub const fn is_reserved_level(level_idx: u8) -> bool {
     level_idx >= FIRST_RESERVED_LEVEL_IDX && level_idx <= LAST_RESERVED_LEVEL_IDX
 }
-
-/// Returns whether `interop` is a defined Annex A.3 Table A.3 interoperability point (`0..=2 | 15`).
-#[must_use]
+/// Whether `interop` is a defined Annex A.3 Table A.3 interoperability point.
 pub const fn is_defined_max_interop(interop: u8) -> bool {
     matches!(interop, 0..=2 | 15)
 }
-
-/// Frame and tile maxima for a table-mapped level (Annex A.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameLevelLimits {
-    /// Maximum luma samples per picture, `MaxPicSize`.
-    pub max_pic_size: u64,
-    /// Maximum frame width in luma samples, `MaxHSize`.
-    pub max_width: u32,
-    /// Maximum frame height in luma samples, `MaxVSize`.
-    pub max_height: u32,
-    /// Maximum whole tiles per picture, `MaxTiles`.
-    pub max_tiles: u32,
-    /// Header-rate basis, `MaxHeaderRate`.
-    pub max_header_rate: u32,
-    /// Maximum tile columns per picture, `MaxTileCols`.
-    pub max_tile_cols: u32,
-}
-
 /// Looks up the static frame limits for a sequence level.
-#[must_use]
 pub fn level_limits(level_idx: u8) -> Option<FrameLevelLimits> {
     Some(group_limits(level_group(level_idx)?))
 }
-
-/// Display-rate, decode-rate and bitrate maxima for a table-mapped level (Annex A.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LevelRateLimits {
-    /// `MaxDisplayRate` in luma samples per second (Table A.8).
-    pub max_display_rate: u64,
-    /// `MaxDecodeRate` in luma samples per second (Table A.8).
-    pub max_decode_rate: u64,
-    /// `MainMbps` in kbit/s (Table A.9).
-    pub main_kbps: u32,
-    /// `HighMbps` in kbit/s (Table A.9); `None` below level 4.0, where `seq_tier` is always 0.
-    pub high_kbps: Option<u32>,
-}
-
-/// Looks up the display-rate and bitrate maxima of a sequence level, or `None` for a reserved level and for maximum parameters (31).
-#[must_use]
+/// Looks up display-rate and bitrate maxima for `level_idx` (Tables A.8–A.9).
 pub fn level_rate_limits(level_idx: u8) -> Option<LevelRateLimits> {
     const RATES: [(u64, u64, u16, u16); 22] = [
         (4_423_680, 5_529_600, 15, 0),
@@ -151,7 +107,6 @@ pub fn level_rate_limits(level_idx: u8) -> Option<LevelRateLimits> {
         high_kbps: (high > 0).then_some(u32::from(high) * 100),
     })
 }
-
 fn group_limits(group: usize) -> FrameLevelLimits {
     const LEVELS: [(u32, u16, u16, u8, u16); 9] = [
         (147_456, 640, 8, 4, 150),
@@ -164,24 +119,22 @@ fn group_limits(group: usize) -> FrameLevelLimits {
         (142_606_336, 19902, 256, 32, 960),
         (530_841_600, 38400, 512, 64, 960),
     ];
-    let (pic_size, dimension, tiles, cols, headers) = LEVELS[group];
+    let (pic, dim, tiles, cols, headers) = LEVELS[group];
     FrameLevelLimits {
-        max_pic_size: u64::from(pic_size),
-        max_width: u32::from(dimension),
-        max_height: u32::from(dimension),
+        max_pic_size: u64::from(pic),
+        max_width: u32::from(dim),
+        max_height: u32::from(dim),
         max_tiles: u32::from(tiles),
         max_tile_cols: u32::from(cols),
         max_header_rate: u32::from(headers),
     }
 }
-
 fn level_group(level_idx: u8) -> Option<usize> {
     const GROUP: [u8; 22] = [
         0, 1, 2, 3, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8,
     ];
     GROUP.get(usize::from(level_idx)).copied().map(usize::from)
 }
-
 const SUBSTREAM: [[(u16, u16, u8); 3]; 5] = [
     [(1600, 896, 7), (960, 576, 4), (640, 384, 3)],
     [(2560, 1472, 7), (1920, 1088, 4), (1280, 768, 3)],
@@ -189,56 +142,47 @@ const SUBSTREAM: [[(u16, u16, u8); 3]; 5] = [
     [(10240, 5760, 26), (7680, 4320, 16), (5120, 2880, 11)],
     [(20480, 11520, 52), (15360, 8640, 32), (10240, 5760, 21)],
 ];
-
 impl MultistreamDecoderOperation {
     fn allocation_scale(&self, xlayer: ExtendedLayerId) -> Option<(usize, u32, u32)> {
         let streams = self.sub_streams.get(..usize::from(self.sub_stream_count))?;
-        if !streams.iter().any(|sub| sub.sub_xlayer_id == xlayer.get()) {
+        if !streams.iter().any(|s| s.sub_xlayer_id == xlayer.get()) {
             return None;
         }
         if self.multistream_even_allocation_flag {
             return Some((1, 4, 1));
         }
         let large = streams.get(usize::from(self.multistream_large_picture_idc?))?;
-        if xlayer.get() == large.sub_xlayer_id {
-            Some((0, 3, 2))
+        Some(if xlayer.get() == large.sub_xlayer_id {
+            (0, 3, 2)
         } else {
-            Some((2, 9, 1))
-        }
+            (2, 9, 1)
+        })
     }
-
-    /// Computes the static frame and tile maxima in decoder mode 1 (Annex A.4).
-    #[must_use]
+    /// Computes static frame and tile maxima in decoder mode 1 (Annex A.4).
     pub fn frame_level_limits(
         &self,
         sequence_level: u8,
         xlayer: ExtendedLayerId,
     ) -> Option<FrameLevelLimits> {
-        let (column, numerator, denominator) = self.allocation_scale(xlayer)?;
+        let (column, num, den) = self.allocation_scale(xlayer)?;
         let mut limits = level_limits(sequence_level)?;
         if self.multistream_level_idx == 31 {
             return Some(limits);
         }
         let group = level_group(self.multistream_level_idx)?;
-        let aggregate = group_limits(group);
-        limits.max_tiles = limits
-            .max_tiles
-            .min(aggregate.max_tiles * denominator / numerator);
-        let (height, width, cols) = SUBSTREAM[group.saturating_sub(4)][column];
+        let agg = group_limits(group);
+        let (h, w, cols) = SUBSTREAM[group.saturating_sub(4)][column];
+        limits.max_tiles = limits.max_tiles.min(agg.max_tiles * den / num);
         limits.max_header_rate = limits.max_header_rate.min(132);
-        limits.max_width = limits.max_width.min(u32::from(width));
-        limits.max_height = limits.max_height.min(u32::from(height));
+        limits.max_width = limits.max_width.min(u32::from(w));
+        limits.max_height = limits.max_height.min(u32::from(h));
         limits.max_tile_cols = limits.max_tile_cols.min(u32::from(cols));
-        limits.max_pic_size = limits
-            .max_pic_size
-            .min(u64::from(width) * u64::from(height));
+        limits.max_pic_size = limits.max_pic_size.min(u64::from(w) * u64::from(h));
         Some(limits)
     }
 }
-
 impl FrameLevelLimits {
     /// Checks the Annex A.4 video reference-frame limit.
-    #[must_use]
     pub fn excess_ref_frames(
         &self,
         sequence: &SequenceHeader,
@@ -248,16 +192,14 @@ impl FrameLevelLimits {
             return None;
         }
         let count = sequence.inter.as_ref()?.num_ref_frames;
-        let reserve = frame.is_some_and(|frame| {
-            (sequence.general.max_mlayer_id.get() != 0 || frame.obu_type != ObuType::ClosedLoopKey)
-                && requires_second_decode(frame)
+        let reserve = frame.is_some_and(|f| {
+            (sequence.general.max_mlayer_id.get() != 0 || f.obu_type != ObuType::ClosedLoopKey)
+                && requires_second_decode(f)
         });
         let slots = self.ref_frame_slots(sequence, reserve)?;
         (u64::from(count) > slots).then_some((count, slots as u8))
     }
-
-    /// `8 * MaxPicSize / (max_frame_width * max_frame_height)` of `MaxLevelRefFrames` (Annex A.4), one less with `reserve`: a frame with `DecodeCount` 2 that is not a closed-loop key frame, or any such frame when `max_mlayer_id` is not 0.
-    #[must_use]
+    /// `8 * MaxPicSize / (max_frame_width * max_frame_height)` minus `reserve` (Annex A.4).
     pub fn ref_frame_slots(&self, sequence: &SequenceHeader, reserve: bool) -> Option<u64> {
         let area = u64::from(sequence.general.max_frame_width.get())
             * u64::from(sequence.general.max_frame_height.get());
@@ -269,7 +211,6 @@ impl FrameLevelLimits {
         )
     }
 }
-
 fn requires_second_decode(frame: &FrameHeaderCore) -> bool {
     frame
         .intrabc
@@ -283,7 +224,7 @@ fn requires_second_decode(frame: &FrameHeaderCore) -> bool {
                 .as_ref()
                 .is_some_and(|p| p.cdef_frame_enable)
             || frame.ccso_params.as_ref().is_some_and(|p| {
-                p.ccso_frame_flag == Some(true) || p.planes.iter().any(|plane| plane.ccso_planes)
+                p.ccso_frame_flag == Some(true) || p.planes.iter().any(|pl| pl.ccso_planes)
             })
             || frame.lr_params.as_ref().is_some_and(|p| p.uses_lr)
             || frame
@@ -291,7 +232,6 @@ fn requires_second_decode(frame: &FrameHeaderCore) -> bool {
                 .as_ref()
                 .is_some_and(|p| p.gdf_frame_enable))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,22 +244,22 @@ mod tests {
     use crate::types::EmbeddedLayerId;
     #[test]
     fn second_decode_reserves_a_reference_slot_only_for_filtered_global_intrabc() {
-        let data = include_bytes!(
+        let obus = parse_annex_b_obus(include_bytes!(
             "../../../tests/conformance/vectors/valid/syn-msdo-two-streams-8bit.obu"
-        );
-        let obus = parse_annex_b_obus(data).unwrap();
-        let sh = obus
+        ))
+        .unwrap();
+        let PayloadStatus::Parsed(ParsedObu::SequenceHeader(mut seq)) = obus
             .iter()
-            .find(|obu| obu.header.obu_type == ObuType::SequenceHeader)
-            .unwrap();
-        let PayloadStatus::Parsed(ParsedObu::SequenceHeader(mut seq)) =
-            sh.payload_status().unwrap()
+            .find(|o| o.header.obu_type == ObuType::SequenceHeader)
+            .unwrap()
+            .payload_status()
+            .unwrap()
         else {
             unreachable!()
         };
         let key = obus
             .iter()
-            .find(|obu| obu.header.obu_type == ObuType::ClosedLoopKey)
+            .find(|o| o.header.obu_type == ObuType::ClosedLoopKey)
             .unwrap();
         let mut frame = parse_frame_header_core(
             &mut BitReader::new(key.payload, key.payload_offset()),
@@ -364,23 +304,37 @@ mod tests {
     }
     #[test]
     fn rate_limits_follow_tables_a8_and_a9() {
-        let row = |level| level_rate_limits(level).unwrap();
-        assert_eq!(row(0).max_display_rate, 4_423_680);
-        assert_eq!((row(0).main_kbps, row(0).high_kbps), (1_500, None));
-        assert_eq!(row(3).high_kbps, None);
-        assert_eq!((row(4).main_kbps, row(4).high_kbps), (12_000, Some(30_000)));
-        assert_eq!(row(9).max_display_rate, 1_069_547_520);
+        let row = |l| level_rate_limits(l).unwrap();
         assert_eq!(
-            (row(19).main_kbps, row(19).high_kbps),
-            (400_000, Some(1_920_000))
+            (
+                row(0).max_display_rate,
+                row(0).max_decode_rate,
+                row(0).main_kbps,
+                row(0).high_kbps
+            ),
+            (4_423_680, 5_529_600, 1_500, None)
         );
-        assert_eq!(row(21).max_display_rate, 68_451_041_280);
-        assert_eq!(row(0).max_decode_rate, 5_529_600);
-        assert_eq!(row(9).max_decode_rate, 1_176_502_272);
-        assert_eq!(row(21).max_decode_rate, 75_296_145_408);
         assert_eq!(
-            (row(21).main_kbps, row(21).high_kbps),
-            (640_000, Some(3_200_000))
+            (row(3).high_kbps, row(4).main_kbps, row(4).high_kbps),
+            (None, 12_000, Some(30_000))
+        );
+        assert_eq!(
+            (
+                row(9).max_display_rate,
+                row(9).max_decode_rate,
+                row(19).main_kbps,
+                row(19).high_kbps
+            ),
+            (1_069_547_520, 1_176_502_272, 400_000, Some(1_920_000))
+        );
+        assert_eq!(
+            (
+                row(21).max_display_rate,
+                row(21).max_decode_rate,
+                row(21).main_kbps,
+                row(21).high_kbps
+            ),
+            (68_451_041_280, 75_296_145_408, 640_000, Some(3_200_000))
         );
         assert!(level_rate_limits(22).is_none() && level_rate_limits(31).is_none());
     }
@@ -430,24 +384,22 @@ mod tests {
     }
     #[test]
     fn config_idc_profile_sets_match_table_a6() {
-        for (cfg, ok_profiles, bad_profiles) in [
+        for (cfg, ok, bad) in [
             (0u8, &[0u8, 1, 2, 31][..], &[3u8, 4, 5, 30][..]),
             (1, &[0, 1, 2, 3, 31], &[4, 5]),
             (2, &[0, 1, 2, 4, 31], &[3, 5]),
         ] {
-            assert!(is_defined_config_idc(cfg));
             assert!(
-                ok_profiles
-                    .iter()
-                    .all(|&p| config_idc_allows_profile(cfg, p))
-            );
-            assert!(
-                bad_profiles
-                    .iter()
-                    .all(|&p| !config_idc_allows_profile(cfg, p))
+                is_defined_config_idc(cfg)
+                    && ok.iter().all(|&p| config_idc_allows_profile(cfg, p))
+                    && bad.iter().all(|&p| !config_idc_allows_profile(cfg, p))
             );
         }
-        assert!(!is_defined_config_idc(3) && !is_defined_config_idc(63));
-        assert!(!config_idc_allows_profile(3, 0) && !config_idc_allows_profile(63, 31));
+        assert!(
+            !is_defined_config_idc(3)
+                && !is_defined_config_idc(63)
+                && !config_idc_allows_profile(3, 0)
+                && !config_idc_allows_profile(63, 31)
+        );
     }
 }

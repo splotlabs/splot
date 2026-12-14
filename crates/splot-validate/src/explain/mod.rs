@@ -12,9 +12,9 @@ mod generated;
 pub struct DiagnosticInfo {
     /// The stable rule id (e.g. `"obu-header/global-xlayer-required"`).
     pub rule_id: &'static str,
-    /// The diagnostic's severity as the registry records it — `error`, `warning`, `info`, or a comma-separated dual value (e.g.
+    /// Severity recorded in the registry.
     pub severity: &'static str,
-    /// The registry's `Section` for the rule, verbatim (e.g.
+    /// Spec section verbatim, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub section: Option<&'static str>,
     /// A one-line description of the condition the rule flags.
@@ -33,70 +33,54 @@ pub fn explain(rule_id: &str) -> Option<&'static DiagnosticInfo> {
     generated::REGISTRY
         .binary_search_by(|info| info.rule_id.cmp(rule_id))
         .ok()
-        .map(|index| &generated::REGISTRY[index])
+        .map(|i| &generated::REGISTRY[i])
 }
 
-/// Returns up to a few catalogued rule ids "closest" to `rule_id` for an unknown-id hint: ids sharing its namespace (text before the first `/`), else ids sharing a leading character.
+/// Returns up to eight nearby catalogued rule ids for an unknown-id hint.
 #[must_use]
 pub fn did_you_mean(rule_id: &str) -> Vec<&'static str> {
-    let namespace = rule_id.split('/').next().unwrap_or(rule_id);
-    let mut hits: Vec<&'static str> = generated::REGISTRY
-        .iter()
-        .map(|info| info.rule_id)
-        .filter(|id| id.split('/').next() == Some(namespace))
-        .take(8)
-        .collect();
-    if hits.is_empty() {
-        let lead = rule_id.chars().next();
-        hits = generated::REGISTRY
+    let pick = |f: &dyn Fn(&str) -> bool| -> Vec<&'static str> {
+        generated::REGISTRY
             .iter()
-            .map(|info| info.rule_id)
-            .filter(|id| id.chars().next() == lead)
+            .map(|i| i.rule_id)
+            .filter(|id| f(id))
             .take(8)
-            .collect();
+            .collect()
+    };
+    let ns = rule_id.split('/').next().unwrap_or(rule_id);
+    let hits = pick(&|id| id.split('/').next() == Some(ns));
+    if !hits.is_empty() {
+        return hits;
     }
-    hits
+    let lead = rule_id.chars().next();
+    pick(&|id| id.chars().next() == lead)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn registry_is_sorted_and_unique() {
-        let ids: Vec<&str> = all().iter().map(|info| info.rule_id).collect();
+    fn registry_explain_and_hints() {
+        let ids: Vec<&str> = all().iter().map(|i| i.rule_id).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
-        assert_eq!(
-            ids, sorted,
-            "REGISTRY must be sorted by rule_id for binary search"
-        );
+        assert_eq!(ids, sorted);
         sorted.dedup();
-        assert_eq!(
-            ids.len(),
-            sorted.len(),
-            "REGISTRY must have unique rule ids"
-        );
-    }
-    #[test]
-    fn registry_has_a_substantial_catalog() {
-        assert!(
-            all().len() >= 200,
-            "expected >= 200 entries, got {}",
-            all().len()
-        );
-    }
-    #[test]
-    fn explain_known_and_unknown() {
-        let info = explain("bitstream/parse-error").expect("a known diagnostic");
-        assert_eq!(info.rule_id, "bitstream/parse-error");
-        assert!(!info.summary.is_empty());
+        assert_eq!(ids.len(), sorted.len());
+        assert!(all().len() >= 200);
+        let info = explain("bitstream/parse-error").unwrap();
+        assert!(info.rule_id == "bitstream/parse-error" && !info.summary.is_empty());
         assert!(explain("obu-header/this-id-does-not-exist").is_none());
-    }
-    #[test]
-    fn did_you_mean_prefers_same_namespace() {
         let hits = did_you_mean("obu-header/does-not-exist");
-        assert!(!hits.is_empty());
-        assert!(hits.iter().all(|id| id.starts_with("obu-header/")));
-        assert!(hits.len() <= 8);
+        assert!(
+            !hits.is_empty()
+                && hits.len() <= 8
+                && hits.iter().all(|id| id.starts_with("obu-header/"))
+        );
+        assert!(
+            did_you_mean(&format!("{}-{}/x", "zzz", "unknown")).is_empty()
+                && !did_you_mean(&format!("{}-{}/x", "b", "unknown")).is_empty()
+                && did_you_mean(&format!("{}-{}/x", "b", "unknown")).len() <= 8
+        );
     }
 }

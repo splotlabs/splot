@@ -3,22 +3,16 @@
 
 //! Container-aware AV2 bitstream input parsing.
 
-use serde::{Deserialize, Serialize};
-
 use crate::Error;
 use crate::annexb::{ObuEnvelope, PartialParse, parse_annex_b_obus_partial_at};
 use crate::ivf::{IvfError, IvfFrame, IvfHeader, IvfWarning, is_ivf, parse_ivf_partial};
-
-/// Detected input container format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BitstreamFormat {
-    /// Raw AV2 Annex B length-delimited OBUs.
-    AnnexB,
-    /// IVF `DKIF` container whose frame payloads are AV2 Annex B.
-    Ivf,
+use serde::{Deserialize, Serialize};
+pub_enums! {
+    /// Detected input container format.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum BitstreamFormat { AnnexB, Ivf }
 }
-
 /// Parsed input in either supported container format.
 #[derive(Debug)]
 pub enum ParsedBitstream<'a> {
@@ -27,7 +21,6 @@ pub enum ParsedBitstream<'a> {
     /// IVF container parse.
     Ivf(ParsedIvfBitstream<'a>),
 }
-
 impl ParsedBitstream<'_> {
     /// Returns the detected input format.
     #[must_use]
@@ -38,62 +31,48 @@ impl ParsedBitstream<'_> {
         }
     }
 }
-
-/// Parsed IVF container with each frame payload parsed as Annex B.
-#[derive(Debug)]
-pub struct ParsedIvfBitstream<'a> {
-    /// Parsed IVF header, if available.
-    pub header: Option<IvfHeader>,
-    /// Parsed IVF frames and their Annex B payload parse results.
-    pub frames: Vec<ParsedIvfFrame<'a>>,
-    /// Non-fatal IVF container warnings.
-    pub warnings: Vec<IvfWarning>,
-    /// Container-level parse error, if frame parsing stopped early.
-    pub error: Option<IvfError>,
+pub_structs! {
+    /// Parsed IVF container with each frame payload parsed as Annex B.
+    #[derive(Debug)]
+    pub struct ParsedIvfBitstream<'a> {
+        pub header: Option<IvfHeader>, pub frames: Vec<ParsedIvfFrame<'a>>,
+        pub warnings: Vec<IvfWarning>, pub error: Option<IvfError>,
+    }
+    /// One IVF frame plus the result of parsing its payload as Annex B.
+    #[derive(Debug)]
+    pub struct ParsedIvfFrame<'a> {
+        pub frame: IvfFrame<'a>, pub obus: Vec<ObuEnvelope<'a>>, pub error: Option<Error>,
+    }
 }
-
-/// One IVF frame plus the result of parsing its payload as Annex B.
-#[derive(Debug)]
-pub struct ParsedIvfFrame<'a> {
-    /// IVF frame record.
-    pub frame: IvfFrame<'a>,
-    /// OBUs parsed from this frame payload before any payload parse error.
-    pub obus: Vec<ObuEnvelope<'a>>,
-    /// Annex B parse error in this frame payload, if any.
-    pub error: Option<Error>,
-}
-
 /// Parses `input` as IVF when it starts with `DKIF`, otherwise as raw Annex B.
 #[must_use]
 pub fn parse_bitstream_partial(input: &[u8]) -> ParsedBitstream<'_> {
     if is_ivf(input) {
-        return ParsedBitstream::Ivf(parse_ivf_bitstream_partial(input));
+        let p = parse_ivf_partial(input);
+        let frames = p
+            .frames
+            .into_iter()
+            .map(|frame| {
+                let pay = parse_annex_b_obus_partial_at(frame.payload, frame.payload_offset);
+                ParsedIvfFrame {
+                    frame,
+                    obus: pay.obus,
+                    error: pay.error,
+                }
+            })
+            .collect();
+        return ParsedBitstream::Ivf(ParsedIvfBitstream {
+            header: p.header,
+            frames,
+            warnings: p.warnings,
+            error: p.error,
+        });
     }
     ParsedBitstream::AnnexB(parse_annex_b_obus_partial_at(
         input,
         crate::span::ByteOffset::new(0),
     ))
 }
-
-fn parse_ivf_bitstream_partial(input: &[u8]) -> ParsedIvfBitstream<'_> {
-    let parsed = parse_ivf_partial(input);
-    let mut frames = Vec::with_capacity(parsed.frames.len());
-    for frame in parsed.frames {
-        let payload = parse_annex_b_obus_partial_at(frame.payload, frame.payload_offset);
-        frames.push(ParsedIvfFrame {
-            frame,
-            obus: payload.obus,
-            error: payload.error,
-        });
-    }
-    ParsedIvfBitstream {
-        header: parsed.header,
-        frames,
-        warnings: parsed.warnings,
-        error: parsed.error,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,7 +134,6 @@ mod tests {
         }
     }
 }
-
 #[cfg(test)]
 mod proptests {
     use super::*;

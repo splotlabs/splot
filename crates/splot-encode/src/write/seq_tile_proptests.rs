@@ -3,14 +3,14 @@
 
 #[cfg(test)]
 mod proptests {
-    use super::*;
-    use crate::bitio::BitReader;
-    use crate::headers::sequence::{
+    use super::super::*;
+    use proptest::prelude::*;
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::sequence::{
         LevelIdx, parse_sequence_filter_config, parse_sequence_tile_config,
     };
-    use crate::span::ByteOffset;
-    use crate::tile::TileParamsInput;
-    use proptest::prelude::*;
+    use splot_core::span::ByteOffset;
+    use splot_core::tile::TileParamsInput;
     fn sb_size(idx: u8) -> SuperblockSize {
         match idx % 3 {
             0 => SuperblockSize::Block64x64,
@@ -105,7 +105,7 @@ mod proptests {
         }
     }
     fn pack_bits(bits: &[u8], padding: &[u8]) -> Vec<u8> {
-        let mut out = crate::test_bits::Bits::default();
+        let mut out = crate::write::test_bits::Bits::default();
         for &bit in bits {
             out.bit(bit & 1);
         }

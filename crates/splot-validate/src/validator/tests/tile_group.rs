@@ -5,33 +5,27 @@
 
 use super::*;
 
-pub(in crate::validator::tests) fn complete_intra_clk_frame_header_body() -> Bits {
+pub(crate) fn complete_intra_clk_frame_header_body() -> Bits {
     let mut fb = Bits::default();
     tbits! { fb; uvlc(0), uvlc(0), zeros(6) }
     intra_structure_tail(&mut fb, 0);
     fb.zeros(3);
     fb
 }
-
-pub(in crate::validator::tests) fn clk_first_tile_group() -> Vec<u8> {
+pub(crate) fn clk_first_tile_group() -> Vec<u8> {
     let mut fb = Bits::default();
     fb.bit(1);
-    for b in complete_intra_clk_frame_header_body().drain_bits() {
-        fb.bit(b);
-    }
+    fb.bits
+        .extend(complete_intra_clk_frame_header_body().drain_bits());
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
 }
-
-pub(in crate::validator::tests) fn clk_non_first_tile_group(body_bits: &[u8]) -> Vec<u8> {
+pub(crate) fn clk_non_first_tile_group(body_bits: &[u8]) -> Vec<u8> {
     let mut fb = Bits::default();
     fb.raw("01");
-    for &b in body_bits {
-        fb.bit(b);
-    }
+    fb.bits.extend_from_slice(body_bits);
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
 }
-
-pub(in crate::validator::tests) fn multitile_clk_first_body() -> Bits {
+pub(crate) fn multitile_clk_first_body() -> Bits {
     let mut fb = Bits::default();
     clk_frame_until_tile_info(&mut fb, 160, 16, (8, 8));
     uniform_3x1_tile_info(&mut fb, 2);
@@ -39,104 +33,82 @@ pub(in crate::validator::tests) fn multitile_clk_first_body() -> Bits {
     fb.zeros(5);
     fb
 }
-
-pub(in crate::validator::tests) fn multitile_clk_copy_body() -> Vec<u8> {
+pub(crate) fn multitile_clk_copy_body() -> Vec<u8> {
     let mut body = multitile_clk_first_body().drain_bits();
     body.remove(0);
     body
 }
-
-pub(in crate::validator::tests) fn finish_multitile_tile_group(
+pub(crate) fn finish_multitile_tile_group(
     mut fb: Bits,
-    tg_range: Option<(u32, u32)>,
+    tg: Option<(u32, u32)>,
     payload: &[u8],
 ) -> Vec<u8> {
-    match tg_range {
+    match tg {
         Some((s, e)) => tbits! { fb; bit(1), f(s, 2), f(e, 2) },
         None => fb.bit(0),
     }
     annex_b_obu(CLK_HEADER, &obus![fb.into_bytes(), payload])
 }
-
-pub(in crate::validator::tests) fn clk_first_tile_group_multitile_payload(
-    tg_range: Option<(u32, u32)>,
+pub(crate) fn clk_first_tile_group_multitile_payload(
+    tg: Option<(u32, u32)>,
     payload: &[u8],
 ) -> Vec<u8> {
-    finish_multitile_tile_group(multitile_clk_first_body(), tg_range, payload)
+    finish_multitile_tile_group(multitile_clk_first_body(), tg, payload)
 }
-
-pub(in crate::validator::tests) fn clk_non_first_tile_group_multitile_payload(
-    header_present: bool,
+pub(crate) fn clk_non_first_tile_group_multitile_payload(
+    hdr: bool,
     copy_body: &[u8],
-    tg_range: Option<(u32, u32)>,
+    tg: Option<(u32, u32)>,
     payload: &[u8],
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(0);
-    fb.bit(u8::from(header_present));
-    if header_present {
-        for &b in copy_body {
-            fb.bit(b);
-        }
+    tbits! { fb; bit(0), bit(u8::from(hdr)) }
+    if hdr {
+        fb.bits.extend_from_slice(copy_body);
     }
-    finish_multitile_tile_group(fb, tg_range, payload)
+    finish_multitile_tile_group(fb, tg, payload)
 }
-
-pub(in crate::validator::tests) fn conformant_3tile_payload() -> Vec<u8> {
+pub(crate) fn conformant_3tile_payload() -> Vec<u8> {
     vec![0x00, 0xAA, 0x00, 0xBB, 0xCC]
 }
-
-pub(in crate::validator::tests) fn clk_first_tile_group_multitile(
-    tg_range: Option<(u32, u32)>,
-) -> Vec<u8> {
-    clk_first_tile_group_multitile_payload(tg_range, &conformant_3tile_payload())
+pub(crate) fn clk_first_tile_group_multitile(tg: Option<(u32, u32)>) -> Vec<u8> {
+    clk_first_tile_group_multitile_payload(tg, &conformant_3tile_payload())
 }
-
-pub(in crate::validator::tests) fn td_and_frame_core_seq_160() -> Vec<u8> {
+pub(crate) fn td_and_frame_core_seq_160() -> Vec<u8> {
     td_and_frame_core_seq(FrameCoreSeq {
         max_frame_width_minus_1: 159,
         ..FrameCoreSeq::base()
     })
 }
+pub(crate) fn conformant_sef_same_triple() -> Vec<u8> {
+    bits_obu!(REGULAR_SEF_HEADER; uvlc(0), uvlc(0), f(0, 3), raw("11"))
+}
 
 #[track_caller]
-fn assert_no_prefix(r: &ValidationReport, prefixes: &[&str]) {
+fn no_pfx(r: &ValidationReport, pfx: &[&str]) {
     assert!(
         !r.errors()
-            .any(|d| prefixes.iter().any(|p| d.rule_id.starts_with(p))),
-        "unexpected {prefixes:?} error: {r}"
+            .any(|d| pfx.iter().any(|p| d.rule_id.starts_with(p))),
+        "unexpected {pfx:?} error: {r}"
     );
+}
+macro_rules! chk_nopfx {
+    ($pfx:expr; $($p:expr),+) => { no_pfx(&validate(&obus![$($p),+]), $pfx) };
 }
 
 #[test]
 fn tile_group_cases_1() {
     let s160 = td_and_frame_core_seq_160();
-    assert_no_prefix(
-        &validate(&obus![&s160, clk_first_tile_group_multitile(Some((0, 2)))]),
-        &["tile-group/", "tile-payload/"],
-    );
-    assert_no_prefix(
-        &validate(&obus![&s160, clk_first_tile_group_multitile(None)]),
-        &["tile-group/"],
-    );
+    chk_nopfx!(&["tile-group/", "tile-payload/"]; &s160, clk_first_tile_group_multitile(Some((0, 2))));
+    chk_nopfx!(&["tile-group/"]; &s160, clk_first_tile_group_multitile(None));
     for (range, id) in [
         ((1, 2), "tile-group/first-tg-start-not-zero"),
         ((2, 1), "tile-group/tg-end-before-tg-start"),
         ((0, 3), "tile-group/tg-end-out-of-range"),
     ] {
-        check_sec(
-            &obus![&s160, clk_first_tile_group_multitile(Some(range))],
-            id,
-            "6.18",
-        );
+        chk!(sec id, "6.18"; &s160, clk_first_tile_group_multitile(Some(range)));
     }
-    assert_no_prefix(
-        &validate(&obus![
-            td_and_frame_core_seq(FrameCoreSeq::base()),
-            clk_first_tile_group()
-        ]),
-        &["tile-group/"],
-    );
+    chk_nopfx!(&["tile-group/"]; td_and_frame_core_seq(FrameCoreSeq::base()), clk_first_tile_group());
 }
 
 #[test]
@@ -156,68 +128,40 @@ fn validator_flags_tile_group_structure_truncation() {
     tbits! { fb; bit(1), f(0, 4), f(8, 4) }
     let mut payload = fb.into_bytes();
     payload.truncate(fh_bytes);
-    let r = validate(&obus![
-        td_and_frame_core_seq(seq),
-        annex_b_obu(CLK_HEADER, &payload)
-    ]);
-    assert_err_sec(&r, "tile-group/truncated-structure", "6.2.1");
-    assert_no_err(&r, "frame-header/truncated-frame-header");
+    chk!(both_sec "tile-group/truncated-structure", "6.2.1", "frame-header/truncated-frame-header"; td_and_frame_core_seq(seq), annex_b_obu(CLK_HEADER, &payload));
 }
 
 #[test]
 fn tile_group_batch_1() {
-    let base = td_and_frame_core_seq(FrameCoreSeq::base());
-    let s160 = td_and_frame_core_seq_160();
+    let (base, s160) = (
+        td_and_frame_core_seq(FrameCoreSeq::base()),
+        td_and_frame_core_seq_160(),
+    );
     let mut fb = Bits::default();
     fb.bit(1);
-    for b in complete_intra_clk_frame_header_body().drain_bits() {
-        fb.bit(b);
-    }
+    fb.bits
+        .extend(complete_intra_clk_frame_header_body().drain_bits());
     assert!(!fb.bit_len().is_multiple_of(8));
     let mut pad_bad = fb.clone();
     pad_bad.bit(1);
-    check_sec(
-        &obus![&base, annex_b_obu(CLK_HEADER, &pad_bad.into_bytes())],
-        "tile-group/byte-alignment-zero-bit",
-        "6.2.4",
-    );
+    chk!(sec "tile-group/byte-alignment-zero-bit", "6.2.4"; &base, annex_b_obu(CLK_HEADER, &pad_bad.into_bytes()));
     let mut one_byte = fb.into_bytes();
     one_byte.push(0x00);
-    assert_no_prefix(
-        &validate(&obus![&base, annex_b_obu(CLK_HEADER, &one_byte)]),
-        &["tile-payload/"],
-    );
-    let trunc_data = obus![
+    chk_nopfx!(&["tile-payload/"]; &base, annex_b_obu(CLK_HEADER, &one_byte));
+    let r = validate(&obus![
         &s160,
         clk_first_tile_group_multitile_payload(Some((0, 2)), &[])
-    ];
-    let r = validate(&trunc_data);
+    ]);
     assert_err_sec(&r, "tile-payload/size-field-truncated", "5.20.1");
-    assert!(r.errors().any(|d| {
-        d.rule_id == "tile-payload/size-field-truncated"
-            && d.byte_offset.is_some_and(|o| o.get() >= s160.len() as u64)
-    }));
-    check_sec(
-        &obus![
-            &s160,
-            clk_first_tile_group_multitile_payload(Some((0, 2)), &[250, 0, 0, 0])
-        ],
-        "tile-payload/tile-size-overflows-payload",
-        "5.20.1",
+    assert!(
+        r.errors()
+            .any(|d| d.rule_id == "tile-payload/size-field-truncated"
+                && d.byte_offset.is_some_and(|o| o.get() >= s160.len() as u64))
     );
-    check_err(
-        &obus![&base, clk_first_tile_group()],
-        "tile-payload/zero-size-tile",
-    );
+    chk!(sec "tile-payload/tile-size-overflows-payload", "5.20.1"; &s160, clk_first_tile_group_multitile_payload(Some((0, 2)), &[250, 0, 0, 0]));
+    chk!(err "tile-payload/zero-size-tile"; &base, clk_first_tile_group());
     let body = complete_intra_clk_frame_header_body().drain_bits();
-    assert_no_prefix(
-        &validate(&obus![
-            &base,
-            clk_first_tile_group(),
-            clk_non_first_tile_group(&body)
-        ]),
-        &["frame-header/copy-bits-"],
-    );
+    chk_nopfx!(&["frame-header/copy-bits-"]; &base, clk_first_tile_group(), clk_non_first_tile_group(&body));
 }
 
 #[test]
@@ -228,103 +172,62 @@ fn validator_copy_bits_mismatch_anchors_at_offending_bit() {
     ];
     let mut body = complete_intra_clk_frame_header_body().drain_bits();
     body[2] ^= 1;
-    let non_first_header_offset = (data.len() + 1) as u64;
+    let nf_off = (data.len() + 1) as u64;
     data.extend(clk_non_first_tile_group(&body));
     let r = validate(&data);
-    let payload_first_byte = non_first_header_offset + 1;
-    assert!(r.errors().any(|d| {
-        d.rule_id == "frame-header/copy-bits-mismatch"
-            && d.byte_offset.map(splot_core::span::ByteOffset::get) == Some(payload_first_byte)
-            && d.bit_offset.map(splot_core::span::BitOffset::get) == Some(4)
-            && d.message.contains("header_bit[2]")
-    }));
-    assert!(!r.errors().any(|d| {
-        d.rule_id == "frame-header/copy-bits-mismatch"
-            && d.byte_offset.map(splot_core::span::ByteOffset::get) == Some(non_first_header_offset)
-    }));
+    assert!(
+        r.errors()
+            .any(|d| d.rule_id == "frame-header/copy-bits-mismatch"
+                && d.byte_offset.map(splot_core::span::ByteOffset::get) == Some(nf_off + 1)
+                && d.bit_offset.map(splot_core::span::BitOffset::get) == Some(4)
+                && d.message.contains("header_bit[2]"))
+    );
+    assert!(
+        !r.errors()
+            .any(|d| d.rule_id == "frame-header/copy-bits-mismatch"
+                && d.byte_offset.map(splot_core::span::ByteOffset::get) == Some(nf_off))
+    );
 }
 
 #[test]
 fn tile_group_batch_2() {
-    let base = td_and_frame_core_seq(FrameCoreSeq::base());
-    let s160 = td_and_frame_core_seq_160();
-    let clk = clk_first_tile_group();
+    let (base, s160, clk) = (
+        td_and_frame_core_seq(FrameCoreSeq::base()),
+        td_and_frame_core_seq_160(),
+        clk_first_tile_group(),
+    );
     let body = complete_intra_clk_frame_header_body().drain_bits();
     let mut mismatch = body.clone();
     mismatch[2] ^= 1;
-    let mut trunc_copy = Bits::default();
-    trunc_copy.raw("01");
-    for &b in &body {
-        trunc_copy.bit(b);
-    }
-    let mut trunc_payload = trunc_copy.into_bytes();
-    trunc_payload.truncate(3);
-    let r = validate(&obus![&base, &clk, annex_b_obu(CLK_HEADER, &trunc_payload)]);
-    assert_err(&r, "frame-header/copy-bits-truncated");
-    assert_no_err(&r, "frame-header/copy-bits-mismatch");
-
-    let mut no_copy = Bits::default();
-    tbits! { no_copy; zeros(2), f(0x3FF_FFFF, 26) }
-    let mut rtg_first = Bits::default();
-    tbits! { rtg_first; bit(1), uvlc(0), uvlc(0), bit(1) }
-    let mut rtg_second = Bits::default();
-    tbits! { rtg_second; raw("01"), f(0xFFFF, 16) }
-    for stream in [
-        obus![&base, &clk, annex_b_obu(CLK_HEADER, &no_copy.into_bytes())],
-        obus![
-            &base,
-            annex_b_obu(RTG_HEADER, &rtg_first.into_bytes()),
-            annex_b_obu(RTG_HEADER, &rtg_second.into_bytes())
-        ],
-        obus![&base, &clk, annex_b_obu(CLK_HEADER, &[])],
-        obus![
-            &base,
-            &clk,
-            annex_b_obu(CLK_HEADER, &[]),
-            clk_non_first_tile_group(&mismatch)
-        ],
-        obus![&base, &clk, td(), clk_non_first_tile_group(&mismatch)],
-    ] {
-        assert_no_prefix(&validate(&stream), &["frame-header/copy-bits-"]);
-    }
-    check_err(
-        &obus![
-            &base,
-            &clk,
-            annex_b_obu(CLK_HEADER, &[]),
-            td(),
-            &clk,
-            clk_non_first_tile_group(&mismatch)
-        ],
-        "frame-header/copy-bits-mismatch",
+    let mut tc = Bits::default();
+    tc.raw("01");
+    tc.bits.extend_from_slice(&body);
+    let mut tp = tc.into_bytes();
+    tp.truncate(3);
+    chk!(both "frame-header/copy-bits-truncated", "frame-header/copy-bits-mismatch"; &base, &clk, annex_b_obu(CLK_HEADER, &tp));
+    let (no_copy, rtg1, rtg2) = (
+        bits_obu!(CLK_HEADER; zeros(2), f(0x3FF_FFFF, 26)),
+        bits_obu!(RTG_HEADER; bit(1), uvlc(0), uvlc(0), bit(1)),
+        bits_obu!(RTG_HEADER; raw("01"), f(0xFFFF, 16)),
     );
+    chk_nopfx!(&["frame-header/copy-bits-"]; &base, &clk, no_copy);
+    chk_nopfx!(&["frame-header/copy-bits-"]; &base, &rtg1, rtg2);
+    chk_nopfx!(&["frame-header/copy-bits-"]; &base, &clk, annex_b_obu(CLK_HEADER, &[]));
+    chk_nopfx!(&["frame-header/copy-bits-"]; &base, &clk, annex_b_obu(CLK_HEADER, &[]), clk_non_first_tile_group(&mismatch));
+    chk_nopfx!(&["frame-header/copy-bits-"]; &base, &clk, td(), clk_non_first_tile_group(&mismatch));
+    chk!(err "frame-header/copy-bits-mismatch"; &base, &clk, annex_b_obu(CLK_HEADER, &[]), td(), &clk, clk_non_first_tile_group(&mismatch));
 
     let mt_copy = multitile_clk_copy_body();
-    assert_no_prefix(
-        &validate(&obus![
-            &s160,
-            clk_first_tile_group_multitile_payload(Some((0, 1)), &[0x00, 0xAA, 0xBB]),
-            clk_non_first_tile_group_multitile_payload(true, &mt_copy, Some((2, 2)), &[0xCC])
-        ]),
-        &["tile-payload/", "frame-header/copy-bits-"],
-    );
+    chk_nopfx!(&["tile-payload/", "frame-header/copy-bits-"]; &s160, clk_first_tile_group_multitile_payload(Some((0, 1)), &[0x00, 0xAA, 0xBB]), clk_non_first_tile_group_multitile_payload(true, &mt_copy, Some((2, 2)), &[0xCC]));
     let mt_first = clk_first_tile_group_multitile_payload(Some((0, 0)), &[0xAA]);
-    for (payload, id) in [
+    for (p, id) in [
         (&[][..], "tile-payload/size-field-truncated"),
         (
             &[250, 0, 0, 0][..],
             "tile-payload/tile-size-overflows-payload",
         ),
     ] {
-        check_sec(
-            &obus![
-                &s160,
-                &mt_first,
-                clk_non_first_tile_group_multitile_payload(true, &mt_copy, Some((0, 2)), payload)
-            ],
-            id,
-            "5.20.1",
-        );
+        chk!(sec id, "5.20.1"; &s160, &mt_first, clk_non_first_tile_group_multitile_payload(true, &mt_copy, Some((0, 2)), p));
     }
     let mut bad_mt = mt_copy;
     bad_mt[2] ^= 1;
@@ -335,31 +238,12 @@ fn tile_group_batch_2() {
     ]);
     assert_err(&r, "frame-header/copy-bits-mismatch");
     assert_err(&r, "tile-payload/size-field-truncated");
-
     let r = validate(&obus![
         &s160,
         &mt_first,
         clk_non_first_tile_group_multitile_payload(false, &[], Some((0, 2)), &[])
     ]);
     assert_err_sec(&r, "tile-payload/size-field-truncated", "5.20.1");
-    assert_no_prefix(&r, &["frame-header/copy-bits-"]);
-
-    let mut rtg_a = Bits::default();
-    tbits! { rtg_a; bit(1), uvlc(0), uvlc(0), bit(1) }
-    let mut rtg_b = Bits::default();
-    rtg_b.zeros(2);
-    assert_no_prefix(
-        &validate(&obus![
-            &s160,
-            annex_b_obu(RTG_HEADER, &rtg_a.into_bytes()),
-            annex_b_obu(RTG_HEADER, &rtg_b.into_bytes())
-        ]),
-        &["tile-payload/", "tile-group/"],
-    );
-}
-
-pub(in crate::validator::tests) fn conformant_sef_same_triple() -> Vec<u8> {
-    let mut fb = Bits::default();
-    tbits! { fb; uvlc(0), uvlc(0), f(0, 3), raw("11") }
-    annex_b_obu(REGULAR_SEF_HEADER, &fb.into_bytes())
+    no_pfx(&r, &["frame-header/copy-bits-"]);
+    chk_nopfx!(&["tile-payload/", "tile-group/"]; &s160, rtg1, bits_obu!(RTG_HEADER; zeros(2)));
 }

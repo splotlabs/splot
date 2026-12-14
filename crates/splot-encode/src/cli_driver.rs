@@ -640,3 +640,52 @@ fn first_pass(req: &CliEncodeRequest, config: &Config) -> Result<Vec<u64>, Strin
     }
     first.finish().map_err(|e| e.to_string())
 }
+
+/// Validates and muxes independent Annex B streams for `splot mux`.
+///
+/// # Errors
+/// Returns an error message on mismatched `--xlayers`, unreadable inputs, or muxer failure.
+#[cold]
+#[inline(never)]
+pub fn mux_files(
+    inputs: &[PathBuf],
+    xlayers: Option<&[u8]>,
+    layer_records: u8,
+    atlas: bool,
+    doh_constraint: bool,
+) -> Result<Vec<u8>, String> {
+    let xlayers: std::borrow::Cow<'_, [u8]> = if let Some(list) = xlayers {
+        if list.len() != inputs.len() {
+            return Err(format!(
+                "--xlayers count ({}) must match input count ({}).",
+                list.len(),
+                inputs.len()
+            ));
+        }
+        std::borrow::Cow::Borrowed(list)
+    } else {
+        if inputs.len() > 31 {
+            return Err("Too many inputs for default extended layer IDs (max 8).".to_owned());
+        }
+        std::borrow::Cow::Owned((0..inputs.len() as u8).collect())
+    };
+    let mut buffers = Vec::with_capacity(inputs.len());
+    for path in inputs {
+        buffers.push(ctx(std::fs::read(path), || {
+            format!("failed to read input file: {}", path.display())
+        })?);
+    }
+    let streams: Vec<crate::MuxStream<'_>> = xlayers
+        .iter()
+        .zip(&buffers)
+        .map(|(&xlayer, data)| crate::MuxStream { xlayer, data })
+        .collect();
+    let options = crate::MuxOptions {
+        layer_records,
+        atlas,
+        doh_constraint,
+    };
+    ctx(crate::mux_streams(&streams, &options), || {
+        "failed to mux multistream bitstream".to_owned()
+    })
+}

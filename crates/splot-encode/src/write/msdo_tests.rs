@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::bitio::BitReader;
-    use crate::headers::sequence::ProfileIdc;
-    use crate::hls::parse_msdo;
-    use crate::span::ByteOffset;
+    use super::super::*;
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::sequence::ProfileIdc;
+    use splot_core::hls::parse_msdo;
+    use splot_core::span::ByteOffset;
     fn sub(
         sub_xlayer_id: u8,
         sub_stream_max_profile: u8,
@@ -22,7 +21,11 @@ mod tests {
             sub_stream_max_tier,
         }
     }
-    fn msdo(even: bool, large_picture_idc: Option<u8>, subs: &[SubStreamConfig]) -> MultistreamDecoderOperation {
+    fn msdo(
+        even: bool,
+        large_picture_idc: Option<u8>,
+        subs: &[SubStreamConfig],
+    ) -> MultistreamDecoderOperation {
         let mut sub_streams = [sub(0, 0, 0, 0); 9];
         sub_streams[..subs.len()].copy_from_slice(subs);
         MultistreamDecoderOperation {

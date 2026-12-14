@@ -15,7 +15,7 @@ use crate::diagnostic::{Severity, ValidationReport};
 use crate::options::ValidationOptions;
 
 use super::{
-    ValidationCompletion, ValidationExecution, ValidationLimits, ivf_error_diagnostic,
+    ValidationCompletion as Comp, ValidationExecution, ValidationLimits, ivf_error_diagnostic,
     ivf_warning_diagnostic, parse_error_diagnostic, process_obu,
 };
 
@@ -38,7 +38,7 @@ pub enum StreamValidateError {
 impl fmt::Display for StreamValidateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "input read error: {error}"),
+            Self::Io(e) => write!(f, "input read error: {e}"),
             Self::UnitTooLarge {
                 offset,
                 declared,
@@ -55,11 +55,11 @@ impl std::error::Error for StreamValidateError {}
 
 pub(super) fn validate_slice_with_options(
     data: &[u8],
-    options: &ValidationOptions,
+    opt: &ValidationOptions,
 ) -> ValidationReport {
     run_stream(
         TemporalUnitReader::with_max_unit_bytes(std::io::Cursor::new(data), usize::MAX),
-        options,
+        opt,
         None,
         || false,
     )
@@ -67,100 +67,94 @@ pub(super) fn validate_slice_with_options(
 }
 
 pub(super) fn validate_reader_with_options<R: Read>(
-    reader: R,
-    options: &ValidationOptions,
+    r: R,
+    opt: &ValidationOptions,
 ) -> Result<ValidationReport, StreamValidateError> {
-    legacy_report(run_stream(
-        TemporalUnitReader::new(reader),
-        options,
-        None,
-        || false,
-    ))
+    legacy_report(run_stream(TemporalUnitReader::new(r), opt, None, || false))
 }
 
-fn legacy_report(execution: ValidationExecution) -> Result<ValidationReport, StreamValidateError> {
-    match execution.completion {
-        ValidationCompletion::InputError(error) => Err(error),
-        _ => Ok(execution.report),
+fn legacy_report(ex: ValidationExecution) -> Result<ValidationReport, StreamValidateError> {
+    match ex.completion {
+        Comp::InputError(e) => Err(e),
+        _ => Ok(ex.report),
     }
 }
 
 pub(super) fn validate_reader_with_evidence<R: Read>(
-    reader: R,
-    options: &ValidationOptions,
+    r: R,
+    opt: &ValidationOptions,
     limits: ValidationLimits,
-    should_cancel: impl FnMut() -> bool,
+    cancel: impl FnMut() -> bool,
 ) -> ValidationExecution {
     run_stream(
-        TemporalUnitReader::with_max_unit_bytes(reader, limits.max_unit_bytes),
-        options,
+        TemporalUnitReader::with_max_unit_bytes(r, limits.max_unit_bytes),
+        opt,
         Some(limits),
-        should_cancel,
+        cancel,
     )
 }
 
-fn retain_findings(
-    execution: &mut ValidationExecution,
-    report: &mut ValidationReport,
-    max_diagnostics: usize,
-) {
-    for diagnostic in report.diagnostics.drain(..) {
-        let count = match diagnostic.severity {
-            Severity::Error => &mut execution.counts.errors,
-            Severity::Warning => &mut execution.counts.warnings,
-            Severity::Info => &mut execution.counts.info,
+fn retain_findings(ex: &mut ValidationExecution, rep: &mut ValidationReport, cap: usize) {
+    for d in rep.diagnostics.drain(..) {
+        let c = match d.severity {
+            Severity::Error => &mut ex.counts.errors,
+            Severity::Warning => &mut ex.counts.warnings,
+            Severity::Info => &mut ex.counts.info,
         };
-        *count = count.saturating_add(1);
-        if execution.report.diagnostics.len() < max_diagnostics {
-            execution.report.push(diagnostic);
+        *c = c.saturating_add(1);
+        if ex.report.diagnostics.len() < cap {
+            ex.report.push(d);
         }
     }
 }
 
 fn run_stream<R: Read>(
     mut reader: TemporalUnitReader<R>,
-    options: &ValidationOptions,
+    opt: &ValidationOptions,
     limits: Option<ValidationLimits>,
-    mut should_cancel: impl FnMut() -> bool,
+    mut cancel: impl FnMut() -> bool,
 ) -> ValidationExecution {
-    let mut execution = ValidationExecution::default();
-    let mut report = ValidationReport::new();
-    let mut context = ValidatorContext::with_options(options);
-    let mut terminal_diagnostic = None;
-    execution.completion = 'stream: loop {
-        if should_cancel() {
-            break ValidationCompletion::Cancelled;
+    let (mut ex, mut rep, mut ctx, mut term) = (
+        ValidationExecution::default(),
+        ValidationReport::new(),
+        ValidatorContext::with_options(opt),
+        None,
+    );
+    ex.completion = 'stream: loop {
+        if cancel() {
+            break Comp::Cancelled;
         }
         let (offset, bytes, in_ivf) = match reader.next_unit() {
-            Ok(None) => break ValidationCompletion::EndOfInput,
+            Ok(None) => break Comp::EndOfInput,
             Ok(Some(StreamUnit::AnnexBObu { offset, bytes })) => (offset, bytes, false),
             Ok(Some(StreamUnit::IvfFrame {
                 payload_offset,
                 payload,
                 ..
             })) => (payload_offset, payload, true),
-            Ok(Some(StreamUnit::IvfWarning(warning))) => {
-                execution.coverage.malformed_units += 1;
-                terminal_diagnostic = Some(ivf_warning_diagnostic(&warning));
-                break ValidationCompletion::MalformedInput;
+            Ok(Some(StreamUnit::IvfWarning(w))) => {
+                ex.coverage.malformed_units += 1;
+                term = Some(ivf_warning_diagnostic(&w));
+                break Comp::MalformedInput;
             }
-            Err(ReaderError::Ivf(error)) => {
-                execution.coverage.malformed_units += 1;
-                terminal_diagnostic = Some(ivf_error_diagnostic(&error));
-                break ValidationCompletion::MalformedInput;
+            Err(ReaderError::Ivf(e)) => {
+                ex.coverage.malformed_units += 1;
+                term = Some(ivf_error_diagnostic(&e));
+                break Comp::MalformedInput;
             }
-            Err(ReaderError::Io(error)) => {
-                if should_cancel() {
-                    break ValidationCompletion::Cancelled;
-                }
-                break ValidationCompletion::InputError(StreamValidateError::Io(error));
+            Err(ReaderError::Io(e)) => {
+                break if cancel() {
+                    Comp::Cancelled
+                } else {
+                    Comp::InputError(StreamValidateError::Io(e))
+                };
             }
             Err(ReaderError::UnitTooLarge {
                 offset,
                 declared,
                 cap,
             }) => {
-                break ValidationCompletion::InputError(StreamValidateError::UnitTooLarge {
+                break Comp::InputError(StreamValidateError::UnitTooLarge {
                     offset,
                     declared,
                     cap,
@@ -169,63 +163,61 @@ fn run_stream<R: Read>(
         };
         let mut cursor = AnnexBObuCursor::new(bytes, offset);
         while cursor.has_remaining() {
-            if should_cancel() {
-                break 'stream ValidationCompletion::Cancelled;
+            if cancel() {
+                break 'stream Comp::Cancelled;
             }
-            if let Some(limits) = limits
-                && execution.coverage.checked_obus == limits.max_obus
+            if let Some(lim) = limits
+                && ex.coverage.checked_obus == lim.max_obus
             {
-                break 'stream ValidationCompletion::ObuLimit {
-                    max_obus: limits.max_obus,
+                break 'stream Comp::ObuLimit {
+                    max_obus: lim.max_obus,
                 };
             }
             match cursor.next_obu() {
                 Ok(Some(obu)) => {
-                    process_obu(&mut context, &obu, options, &mut report);
-                    execution.coverage.checked_obus += 1;
-                    execution.coverage.last_checked_obu_end =
+                    process_obu(&mut ctx, &obu, opt, &mut rep);
+                    ex.coverage.checked_obus += 1;
+                    ex.coverage.last_checked_obu_end =
                         Some(obu.offset.saturating_add(u64::from(obu.size)));
-                    if let Some(limits) = limits {
-                        retain_findings(&mut execution, &mut report, limits.max_diagnostics);
+                    if let Some(lim) = limits {
+                        retain_findings(&mut ex, &mut rep, lim.max_diagnostics);
                     }
                 }
                 Ok(None) => break,
-                Err(error) => {
-                    execution.coverage.malformed_units += 1;
-                    let diagnostic = parse_error_diagnostic(&error);
+                Err(e) => {
+                    ex.coverage.malformed_units += 1;
+                    let d = parse_error_diagnostic(&e);
                     if !in_ivf {
-                        terminal_diagnostic = Some(diagnostic);
-                        break 'stream ValidationCompletion::MalformedInput;
+                        term = Some(d);
+                        break 'stream Comp::MalformedInput;
                     }
-                    report.push(diagnostic);
-                    if let Some(limits) = limits {
-                        retain_findings(&mut execution, &mut report, limits.max_diagnostics);
+                    rep.push(d);
+                    if let Some(lim) = limits {
+                        retain_findings(&mut ex, &mut rep, lim.max_diagnostics);
                     }
                     break;
                 }
             }
         }
     };
-    if matches!(execution.completion, ValidationCompletion::EndOfInput) && should_cancel() {
-        execution.completion = ValidationCompletion::Cancelled;
+    if matches!(ex.completion, Comp::EndOfInput) && cancel() {
+        ex.completion = Comp::Cancelled;
     }
-    let legacy_finalizes_malformed =
-        limits.is_none() && matches!(execution.completion, ValidationCompletion::MalformedInput);
-    if legacy_finalizes_malformed
-        || matches!(execution.completion, ValidationCompletion::EndOfInput)
+    if (limits.is_none() && matches!(ex.completion, Comp::MalformedInput))
+        || matches!(ex.completion, Comp::EndOfInput)
     {
-        context.finish(options, &mut report);
-        execution.coverage.finalized = true;
+        ctx.finish(opt, &mut rep);
+        ex.coverage.finalized = true;
     }
-    if let Some(diagnostic) = terminal_diagnostic {
-        report.push(diagnostic);
+    if let Some(d) = term {
+        rep.push(d);
     }
-    if let Some(limits) = limits {
-        retain_findings(&mut execution, &mut report, limits.max_diagnostics);
+    if let Some(lim) = limits {
+        retain_findings(&mut ex, &mut rep, lim.max_diagnostics);
     } else {
-        execution.report = report;
+        ex.report = rep;
     }
-    execution
+    ex
 }
 
 #[cfg(test)]
@@ -235,14 +227,13 @@ mod tests {
     use proptest::prelude::*;
     use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
     use std::io::Cursor;
+
     fn sig(r: &ValidationReport) -> Vec<String> {
         r.diagnostics.iter().map(ToString::to_string).collect()
     }
     fn streamed_sig(data: &[u8]) -> Vec<String> {
-        let reader =
-            TemporalUnitReader::with_max_unit_bytes(Cursor::new(data.to_vec()), usize::MAX);
         sig(&legacy_report(run_stream(
-            reader,
+            TemporalUnitReader::with_max_unit_bytes(Cursor::new(data.to_vec()), usize::MAX),
             &ValidationOptions::default(),
             None,
             || false,
@@ -250,25 +241,25 @@ mod tests {
         .unwrap())
     }
     fn ivf(frames: &[&[u8]]) -> Vec<u8> {
-        let mut bytes = Vec::new();
+        let mut b = Vec::new();
         write_ivf_header(
-            &mut bytes,
+            &mut b,
             &IvfHeader::new(*b"AV02", 16, 16, 24, 1, frames.len() as u32),
         )
         .unwrap();
-        for (i, payload) in frames.iter().enumerate() {
-            write_ivf_frame(&mut bytes, i as u64, payload).unwrap();
+        for (i, p) in frames.iter().enumerate() {
+            write_ivf_frame(&mut b, i as u64, p).unwrap();
         }
-        bytes
+        b
     }
     fn ev(
-        reader: impl Read,
+        r: impl Read,
         max_obus: u64,
         max_diagnostics: usize,
         cancel: impl FnMut() -> bool,
     ) -> ValidationExecution {
         Validator::new(false).validate_reader_with_evidence(
-            reader,
+            r,
             &ValidationOptions::default(),
             ValidationLimits {
                 max_unit_bytes: 16,
@@ -278,132 +269,101 @@ mod tests {
             cancel,
         )
     }
-    #[test]
-    fn equivalent_on_curated_cases() {
-        let mut trunc_h = ivf(&[]);
-        trunc_h.extend_from_slice(&[0x05, 0x00]);
-        let mut trailing = ivf(&[&[0x01, 0x08]]);
-        trailing.extend_from_slice(&[0x05, 0x00]);
-        let mut trunc_p = ivf(&[&[0x01, 0x08]]);
-        trunc_p.extend_from_slice(&5u32.to_le_bytes());
-        trunc_p.extend_from_slice(&0u64.to_le_bytes());
-        trunc_p.extend_from_slice(&[0x01, 0x08]);
-        let cases: Vec<Vec<u8>> = vec![
-            vec![],
-            vec![0x01, 0x08],
-            vec![0x01, 0x08, 0x02, 0x04, 0xAB],
-            vec![0x02, 0x88, 0x05],
-            vec![0x80],
-            vec![0x05, 0x08],
-            vec![0x00],
-            vec![0x02, 0x88, 0x05, 0x05, 0x08],
-            vec![0x44, 0x4B, 0x49],
-            b"DKIF".to_vec(),
-            ivf(&[&[0x01, 0x08]]),
-            ivf(&[&[0x01, 0x08], &[0x01, 0x08]]),
-            ivf(&[&[0x01, 0x08, 0x02, 0x04, 0xAB]]),
-            ivf(&[&[0x02, 0x88, 0x05]]),
-            ivf(&[&[0x05, 0x08]]),
-            trunc_h,
-            trailing,
-            trunc_p,
-        ];
-        for case in &cases {
-            assert_eq!(
-                streamed_sig(case),
-                sig(&Validator::new(false).validate_bytes(case))
-            );
+    struct FailingRead;
+    impl Read for FailingRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("read failed"))
         }
     }
+
     #[test]
-    fn validate_reader_matches_validate_bytes_via_default_cap() {
-        let data = ivf(&[&[0x01, 0x08]]);
-        let v = Validator::new(false);
-        assert_eq!(
-            sig(&v.validate_reader(Cursor::new(data.clone())).unwrap()),
-            sig(&v.validate_bytes(&data))
+    fn curated_equivalence_and_reader_errors() {
+        let (mut th, mut tr, mut tp) = (ivf(&[]), ivf(&[&[0x01, 0x08]]), ivf(&[&[0x01, 0x08]]));
+        th.extend_from_slice(&[0x05, 0x00]);
+        tr.extend_from_slice(&[0x05, 0x00]);
+        tp.extend_from_slice(
+            &[&5u32.to_le_bytes()[..], &0u64.to_le_bytes(), &[0x01, 0x08]].concat(),
         );
-    }
-    #[test]
-    fn over_cap_unit_is_a_reader_error_not_a_diagnostic() {
-        let mut data = vec![0xE8, 0x07];
-        data.extend_from_slice(&[0u8; 8]);
-        let reader = TemporalUnitReader::with_max_unit_bytes(Cursor::new(data), 16);
+        let v = Validator::new(false);
+        macro_rules! eq_cases { ($($c:expr;)*) => { $({ let d = $c; assert_eq!(streamed_sig(&d), sig(&v.validate_bytes(&d))); })* }; }
+        eq_cases! {
+            vec![]; vec![0x01, 0x08]; vec![0x01, 0x08, 0x02, 0x04, 0xAB]; vec![0x02, 0x88, 0x05]; vec![0x80]; vec![0x05, 0x08];
+            vec![0x00]; vec![0x02, 0x88, 0x05, 0x05, 0x08]; vec![0x44, 0x4B, 0x49]; b"DKIF".to_vec(); ivf(&[&[0x01, 0x08]]);
+            ivf(&[&[0x01, 0x08], &[0x01, 0x08]]); ivf(&[&[0x01, 0x08, 0x02, 0x04, 0xAB]]); ivf(&[&[0x02, 0x88, 0x05]]); ivf(&[&[0x05, 0x08]]); th; tr; tp;
+        }
+        let d = ivf(&[&[0x01, 0x08]]);
+        assert_eq!(
+            sig(&v.validate_reader(Cursor::new(d.clone())).unwrap()),
+            sig(&v.validate_bytes(&d))
+        );
+        let big = [&[0xE8u8, 0x07][..], &[0u8; 8]].concat();
         let err = legacy_report(run_stream(
-            reader,
+            TemporalUnitReader::with_max_unit_bytes(Cursor::new(big), 16),
             &ValidationOptions::default(),
             None,
             || false,
         ))
         .unwrap_err();
-        assert!(matches!(
-            err,
-            StreamValidateError::UnitTooLarge {
-                declared: 1000,
-                cap: 16,
-                ..
-            }
-        ));
-    }
-    #[test]
-    fn evidence_records_bounded_findings_and_counts_all_severities() {
-        let data = [0x02, 0x88, 0x05, 0x02, 0x88, 0x05];
-        let legacy = Validator::new(false)
-            .validate_reader(data.as_slice())
-            .unwrap();
-        let ex = ev(data.as_slice(), 128, 1, || false);
-        assert!(matches!(ex.completion, ValidationCompletion::EndOfInput) && ex.coverage.finalized);
-        assert_eq!(
-            (ex.coverage.checked_obus, ex.coverage.last_checked_obu_end),
-            (2, Some(ByteOffset::new(6)))
+        assert!(
+            matches!(
+                err,
+                StreamValidateError::UnitTooLarge {
+                    declared: 1000,
+                    cap: 16,
+                    ..
+                }
+            ) && err.to_string().contains("1000")
         );
-        assert_eq!(sig(&ex.report), sig(&legacy)[..1]);
+        assert!(
+            StreamValidateError::Io(std::io::Error::other("x"))
+                .to_string()
+                .contains('x')
+        );
+    }
+
+    #[test]
+    fn evidence_caps_framing_cancellation_and_limits() {
+        let two = [0x02u8, 0x88, 0x05, 0x02, 0x88, 0x05];
+        let leg = Validator::new(false)
+            .validate_reader(two.as_slice())
+            .unwrap();
+        macro_rules! ev_chk {
+            ($r:expr, $mo:expr, $md:expr, $can:expr => $pat:pat, $fin:expr, $chk:expr, $mal:expr) => {{
+                let ex = ev($r, $mo, $md, $can);
+                assert!(
+                    matches!(ex.completion, $pat)
+                        && (
+                            ex.coverage.finalized,
+                            ex.coverage.checked_obus,
+                            ex.coverage.malformed_units
+                        ) == ($fin, $chk, $mal)
+                );
+                ex
+            }};
+        }
+        let ex = ev_chk!(two.as_slice(), 128, 1, || false => Comp::EndOfInput, true, 2, 0);
         assert_eq!(
-            (ex.counts.errors, ex.counts.warnings),
-            (legacy.errors().count(), legacy.warnings().count())
+            (
+                ex.coverage.last_checked_obu_end,
+                sig(&ex.report),
+                ex.counts.errors,
+                ex.counts.warnings
+            ),
+            (
+                Some(ByteOffset::new(6)),
+                sig(&leg)[..1].to_vec(),
+                leg.errors().count(),
+                leg.warnings().count()
+            )
         );
         assert!(ex.counts.errors > 1);
-    }
-    #[test]
-    fn evidence_distinguishes_terminal_and_recoverable_framing_errors() {
-        let ex = ev([0x02u8, 0x88, 0x05, 0x05, 0x08].as_slice(), 128, 16, || {
-            false
-        });
-        assert!(
-            matches!(ex.completion, ValidationCompletion::MalformedInput) && !ex.coverage.finalized
-        );
-        assert_eq!(
-            (
-                ex.coverage.checked_obus,
-                ex.coverage.last_checked_obu_end,
-                ex.coverage.malformed_units
-            ),
-            (1, Some(ByteOffset::new(3)), 1)
-        );
-        let data = ivf(&[&[0x05, 0x08], &[0x01, 0x08]]);
-        let ex = ev(data.as_slice(), 128, 16, || false);
-        assert!(matches!(ex.completion, ValidationCompletion::EndOfInput) && ex.coverage.finalized);
-        assert_eq!(
-            (
-                ex.coverage.checked_obus,
-                ex.coverage.last_checked_obu_end,
-                ex.coverage.malformed_units
-            ),
-            (1, Some(ByteOffset::new(60)), 1)
-        );
-    }
-    #[test]
-    fn evidence_keeps_the_trailing_ivf_warning_without_finalizing() {
-        let mut data = ivf(&[&[0x01, 0x08]]);
-        data.push(0x05);
-        let ex = ev(data.as_slice(), 128, 16, || false);
-        assert!(
-            matches!(ex.completion, ValidationCompletion::MalformedInput) && !ex.coverage.finalized
-        );
-        assert_eq!(
-            (ex.coverage.checked_obus, ex.coverage.malformed_units),
-            (1, 1)
-        );
+        let ex = ev_chk!([0x02u8, 0x88, 0x05, 0x05, 0x08].as_slice(), 128, 16, || false => Comp::MalformedInput, false, 1, 1);
+        assert_eq!(ex.coverage.last_checked_obu_end, Some(ByteOffset::new(3)));
+        let ex = ev_chk!(ivf(&[&[0x05, 0x08], &[0x01, 0x08]]).as_slice(), 128, 16, || false => Comp::EndOfInput, true, 1, 1);
+        assert_eq!(ex.coverage.last_checked_obu_end, Some(ByteOffset::new(60)));
+        let mut tw = ivf(&[&[0x01, 0x08]]);
+        tw.push(0x05);
+        let ex = ev_chk!(tw.as_slice(), 128, 16, || false => Comp::MalformedInput, false, 1, 1);
         let w = ex.report.warnings().next().unwrap();
         assert_eq!(
             (w.rule_id.as_str(), w.byte_offset),
@@ -412,100 +372,22 @@ mod tests {
                 Some(ByteOffset::new(47))
             )
         );
-    }
-    struct FailingRead;
-    impl Read for FailingRead {
-        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("read failed"))
+        let ex = ev_chk!([&two[..], &[0xE8, 0x07]].concat().as_slice(), 128, 16, || false => Comp::InputError(StreamValidateError::UnitTooLarge { declared: 1000, cap: 16, .. }), false, 2, 0);
+        assert!(ex.counts.errors > 0);
+        let ex = ev_chk!(two.as_slice().chain(FailingRead), 128, 16, || false => Comp::InputError(StreamValidateError::Io(_)), false, 2, 0);
+        assert!(ex.counts.errors > 0);
+        for buf in [two.to_vec(), ivf(&[&[0x02, 0x88, 0x05, 0x05, 0x08]])] {
+            let mut p = 0;
+            let ex = ev_chk!(buf.as_slice(), 128, 16, || { p += 1; p == 3 } => Comp::Cancelled, false, 1, 0);
+            assert!(ex.counts.errors > 0);
         }
+        let mut p = 0;
+        ev_chk!(&[][..], 1, 0, || { p += 1; p == 2 } => Comp::Cancelled, false, 0, 0);
+        let ex = ev_chk!(ivf(&[&[0x02, 0x88, 0x05, 0x01, 0x08]]).as_slice(), 1, 0, || false => Comp::ObuLimit { max_obus: 1 }, false, 1, 0);
+        assert!(ex.report.diagnostics.is_empty() && ex.counts.errors > 0);
+        ev_chk!(ivf(&[&[0x02, 0x88, 0x05]]).as_slice(), 1, 0, || false => Comp::EndOfInput, true, 1, 0);
     }
-    #[test]
-    fn evidence_retains_the_prefix_after_limits_io_failure_and_cancellation() {
-        let data = [0x02, 0x88, 0x05, 0x02, 0x88, 0x05];
-        let mut oversized = data.to_vec();
-        oversized.extend_from_slice(&[0xE8, 0x07]);
-        let ex = ev(oversized.as_slice(), 128, 16, || false);
-        assert!(matches!(
-            ex.completion,
-            ValidationCompletion::InputError(StreamValidateError::UnitTooLarge {
-                declared: 1000,
-                cap: 16,
-                ..
-            })
-        ));
-        assert_eq!(
-            (ex.coverage.checked_obus, ex.coverage.finalized),
-            (2, false)
-        );
-        assert!(ex.counts.errors > 0);
-        let ex = ev(data.as_slice().chain(FailingRead), 128, 16, || false);
-        assert!(matches!(
-            ex.completion,
-            ValidationCompletion::InputError(StreamValidateError::Io(_))
-        ));
-        assert_eq!(
-            (ex.coverage.checked_obus, ex.coverage.finalized),
-            (2, false)
-        );
-        assert!(ex.counts.errors > 0);
-        let mut polls = 0;
-        let ex = ev(data.as_slice(), 128, 16, || {
-            polls += 1;
-            polls == 3
-        });
-        assert!(matches!(ex.completion, ValidationCompletion::Cancelled));
-        assert_eq!(
-            (ex.coverage.checked_obus, ex.coverage.finalized),
-            (1, false)
-        );
-        assert!(ex.counts.errors > 0);
-    }
-    #[test]
-    fn cancellation_stops_before_parsing_the_next_obu_in_an_ivf_record() {
-        let data = ivf(&[&[0x02, 0x88, 0x05, 0x05, 0x08]]);
-        let mut polls = 0;
-        let ex = ev(data.as_slice(), 128, 16, || {
-            polls += 1;
-            polls == 3
-        });
-        assert!(matches!(ex.completion, ValidationCompletion::Cancelled));
-        assert_eq!(
-            (ex.coverage.checked_obus, ex.coverage.malformed_units),
-            (1, 0)
-        );
-        assert!(ex.counts.errors > 0);
-    }
-    #[test]
-    fn cancellation_at_end_of_input_skips_finalization() {
-        let mut polls = 0;
-        let ex = ev(&[][..], 1, 0, || {
-            polls += 1;
-            polls == 2
-        });
-        assert!(matches!(ex.completion, ValidationCompletion::Cancelled) && !ex.coverage.finalized);
-    }
-    #[test]
-    fn obu_limit_keeps_checked_prefix_and_skips_finalization() {
-        let data = ivf(&[&[0x02, 0x88, 0x05, 0x01, 0x08]]);
-        let ex = ev(data.as_slice(), 1, 0, || false);
-        assert!(matches!(
-            ex.completion,
-            ValidationCompletion::ObuLimit { max_obus: 1 }
-        ));
-        assert_eq!(
-            (
-                ex.coverage.checked_obus,
-                ex.coverage.finalized,
-                ex.report.diagnostics.is_empty()
-            ),
-            (1, false, true)
-        );
-        assert!(ex.counts.errors > 0);
-        let data = ivf(&[&[0x02, 0x88, 0x05]]);
-        let ex = ev(data.as_slice(), 1, 0, || false);
-        assert!(matches!(ex.completion, ValidationCompletion::EndOfInput) && ex.coverage.finalized);
-        assert_eq!(ex.coverage.checked_obus, 1);
-    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
         #[test]

@@ -3,17 +3,17 @@
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::headers::sequence::{
+    use super::super::*;
+    use crate::write::test_bits::{bits_bytes, reader_at_zero};
+    use splot_core::headers::sequence::{
         parse_sequence_inter_config, parse_sequence_intra_config, parse_sequence_partition_config,
         parse_sequence_scc_config, parse_sequence_segment_config,
         parse_sequence_transform_quant_entropy_config,
     };
-    use crate::test_bits::{bits_bytes, reader_at_zero};
 
     fn roundtrip<T: PartialEq + core::fmt::Debug>(
         data: &[u8],
-        parse: impl Fn(&[u8]) -> crate::error::Result<T>,
+        parse: impl Fn(&[u8]) -> splot_core::error::Result<T>,
         write: impl Fn(&mut BitWriter, &T) -> WriteResult<()>,
         exact_bytes: bool,
     ) -> T {
@@ -37,7 +37,11 @@ mod tests {
     #[test]
     fn sequence_child_configs_round_trip_and_rejects() {
         type Mutate = fn(&mut SequencePartitionConfig);
-        for (raw, mono, single) in [("0000", true, true), ("01111111", false, false), ("1100", false, true)] {
+        for (raw, mono, single) in [
+            ("0000", true, true),
+            ("01111111", false, false),
+            ("1100", false, true),
+        ] {
             roundtrip(
                 &bits_bytes(|b| b.raw(raw)),
                 |d| parse_sequence_partition_config(&mut reader_at_zero(d), mono, single),
@@ -46,39 +50,84 @@ mod tests {
             );
         }
         let base = SequencePartitionConfig {
-            use_256x256_superblock: false, use_128x128_superblock: false, enable_sdp: false,
-            enable_extended_sdp: false, enable_ext_partitions: false, enable_uneven_4way_partitions: false,
-            reduce_pb_aspect_ratio: false, max_pb_aspect_ratio: 8,
+            use_256x256_superblock: false,
+            use_128x128_superblock: false,
+            enable_sdp: false,
+            enable_extended_sdp: false,
+            enable_ext_partitions: false,
+            enable_uneven_4way_partitions: false,
+            reduce_pb_aspect_ratio: false,
+            max_pb_aspect_ratio: 8,
         };
         let rejects: &[(Mutate, bool, bool)] = &[
-            (|c| { c.use_256x256_superblock = true; c.use_128x128_superblock = true; }, false, false),
+            (
+                |c| {
+                    c.use_256x256_superblock = true;
+                    c.use_128x128_superblock = true;
+                },
+                false,
+                false,
+            ),
             (|c| c.enable_sdp = true, true, true),
-            (|c| { c.enable_sdp = true; c.enable_extended_sdp = true; }, false, true),
+            (
+                |c| {
+                    c.enable_sdp = true;
+                    c.enable_extended_sdp = true;
+                },
+                false,
+                true,
+            ),
             (|c| c.enable_uneven_4way_partitions = true, true, true),
             (|c| c.max_pb_aspect_ratio = 4, false, false),
         ];
         for &(mutate, mono, single) in rejects {
             let mut cfg = base;
             mutate(&mut cfg);
-            assert_rejects(&cfg, |w, c| write_sequence_partition_config(w, c, mono, single));
+            assert_rejects(&cfg, |w, c| {
+                write_sequence_partition_config(w, c, mono, single)
+            });
         }
 
-        let mut bad_seg = roundtrip(&bits_bytes(|b| { b.bit(0); }), |d| parse_sequence_segment_config(&mut reader_at_zero(d)), write_sequence_segment_config, false);
+        let mut bad_seg = roundtrip(
+            &bits_bytes(|b| {
+                b.bit(0);
+            }),
+            |d| parse_sequence_segment_config(&mut reader_at_zero(d)),
+            write_sequence_segment_config,
+            false,
+        );
         bad_seg.max_segments = 4;
         assert_rejects(&bad_seg, write_sequence_segment_config);
 
         for (raw, mono) in [("000000", true), ("111111111111", false)] {
-            roundtrip(&bits_bytes(|b| b.raw(raw)), |d| parse_sequence_intra_config(&mut reader_at_zero(d), mono), |w, c| write_sequence_intra_config(w, c, mono), false);
+            roundtrip(
+                &bits_bytes(|b| b.raw(raw)),
+                |d| parse_sequence_intra_config(&mut reader_at_zero(d), mono),
+                |w, c| write_sequence_intra_config(w, c, mono),
+                false,
+            );
         }
-        let mut bad_intra = parse_sequence_intra_config(&mut reader_at_zero(&[0u8; 4]), true).unwrap();
+        let mut bad_intra =
+            parse_sequence_intra_config(&mut reader_at_zero(&[0u8; 4]), true).unwrap();
         bad_intra.cfl_ds_filter_index = 1;
         assert_rejects(&bad_intra, |w, c| write_sequence_intra_config(w, c, true));
 
         for single in [true, false] {
-            roundtrip(&[0u8; 16], |d| parse_sequence_inter_config(&mut reader_at_zero(d), single), |w, c| write_sequence_inter_config(w, c, single), false);
-            roundtrip(&[0u8; 4], |d| parse_sequence_scc_config(&mut reader_at_zero(d), single), |w, c| write_sequence_scc_config(w, c, single), false);
+            roundtrip(
+                &[0u8; 16],
+                |d| parse_sequence_inter_config(&mut reader_at_zero(d), single),
+                |w, c| write_sequence_inter_config(w, c, single),
+                false,
+            );
+            roundtrip(
+                &[0u8; 4],
+                |d| parse_sequence_scc_config(&mut reader_at_zero(d), single),
+                |w, c| write_sequence_scc_config(w, c, single),
+                false,
+            );
         }
-        let mut bad_inter = parse_sequence_inter_config(&mut reader_at_zero(&[0u8; 16]), false).unwrap();
+        let mut bad_inter =
+            parse_sequence_inter_config(&mut reader_at_zero(&[0u8; 16]), false).unwrap();
         bad_inter.order_hint_bits = 0;
         assert_rejects(&bad_inter, |w, c| write_sequence_inter_config(w, c, false));
 
@@ -87,28 +136,46 @@ mod tests {
         assert_rejects(&bad_scc, |w, c| write_sequence_scc_config(w, c, false));
 
         for (mono, single) in [(true, true), (false, false)] {
-            roundtrip(&[0u8; 12], |d| parse_sequence_transform_quant_entropy_config(&mut reader_at_zero(d), mono, single), |w, c| write_sequence_transform_quant_entropy_config(w, c, mono, single), false);
+            roundtrip(
+                &[0u8; 12],
+                |d| {
+                    parse_sequence_transform_quant_entropy_config(
+                        &mut reader_at_zero(d),
+                        mono,
+                        single,
+                    )
+                },
+                |w, c| write_sequence_transform_quant_entropy_config(w, c, mono, single),
+                false,
+            );
         }
-        let mut bad_tq = parse_sequence_transform_quant_entropy_config(&mut reader_at_zero(&[0u8; 12]), true, true).unwrap();
+        let mut bad_tq = parse_sequence_transform_quant_entropy_config(
+            &mut reader_at_zero(&[0u8; 12]),
+            true,
+            true,
+        )
+        .unwrap();
         bad_tq.enable_cctx = true;
-        assert_rejects(&bad_tq, |w, c| write_sequence_transform_quant_entropy_config(w, c, true, true));
+        assert_rejects(&bad_tq, |w, c| {
+            write_sequence_transform_quant_entropy_config(w, c, true, true)
+        });
     }
 }
 
 #[cfg(test)]
 mod proptests {
-    use super::*;
-    use crate::headers::sequence::{
+    use super::super::*;
+    use crate::write::test_bits::reader_at_zero;
+    use proptest::prelude::*;
+    use splot_core::headers::sequence::{
         parse_sequence_inter_config, parse_sequence_intra_config, parse_sequence_partition_config,
         parse_sequence_scc_config, parse_sequence_segment_config,
         parse_sequence_transform_quant_entropy_config,
     };
-    use crate::test_bits::reader_at_zero;
-    use proptest::prelude::*;
 
     fn check_rt<T: PartialEq + core::fmt::Debug>(
         bytes: &[u8],
-        parse: impl Fn(&[u8]) -> crate::error::Result<T>,
+        parse: impl Fn(&[u8]) -> splot_core::error::Result<T>,
         write: impl Fn(&mut BitWriter, &T) -> WriteResult<()>,
     ) {
         if let Ok(config) = parse(bytes) {

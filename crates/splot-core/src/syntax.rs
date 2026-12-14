@@ -2,74 +2,80 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 bitstream syntax observation and bounded bit-span recording.
-//!
-//! Every header parser in [`crate::headers`], [`crate::hls`], and [`crate::obu`] runs on a single internal implementation generic over [`SyntaxObserver`]. Calling a standard `parse_*` entrypoint installs the zero-sized [`NoopObserver`], which monomorphizes away every observation call on the decode path. Calling a `*_observed` entrypoint passes `&mut dyn SyntaxObserver` (such as [`SyntaxRecorder`]) to receive canonical AV2 v1.0.0 syntax names, nesting scopes, descriptors, raw values, exact OBU-payload-relative [`BitSpan`]s, conditional absence / inferred defaults, and located errors.
-//!
-//! # Example
-//!
-//! ```
-//! use splot_core::obu::{ObuHeader, dispatch_obu_payload_observed};
-//! use splot_core::span::{BitSpan, ByteOffset};
-//! use splot_core::syntax::{SyntaxRecorder, SyntaxValue};
-//! use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
-//!
-//! let hdr = ObuHeader {
-//!     has_header_extension: false,
-//!     obu_type: ObuType::BufferRemovalTiming,
-//!     temporal_layer_id: TemporalLayerId::from_bits(0),
-//!     embedded_layer_id: EmbeddedLayerId::from_bits(0),
-//!     extended_layer_id: ExtendedLayerId::from_bits(0),
-//!     header_size_bytes: 1,
-//! };
-//! let mut recorder = SyntaxRecorder::with_default_limits();
-//! let _ = dispatch_obu_payload_observed(hdr, &[0x02], ByteOffset::new(0), &mut recorder)?;
-//! let trace = recorder.finish();
-//! let first = trace.fields_read().next();
-//! assert_eq!(
-//!     first.map(|f| (f.name.as_ref(), f.span, f.value)),
-//!     Some(("br_ops_dependent_flag", BitSpan::new(0, 1), SyntaxValue::Bool(false)))
-//! );
-//! # Ok::<(), splot_core::error::Error>(())
-//! ```
-
-use core::fmt;
-use std::borrow::Cow;
-
-use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::span::BitSpan;
-
+use core::fmt;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 pub(crate) mod reader;
-
 pub(crate) use reader::SyntaxReader;
-
-/// AV2 v1.0.0 bitstream descriptor used to read a syntax element (§ 4.11).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum SyntaxDescriptor {
-    /// Fixed-width unsigned integer `f(n)` (AV2 § 4.11.2).
-    F(u32),
-    /// Unsigned variable-length code `uvlc()` (AV2 § 4.11.3).
-    Uvlc,
-    /// Signed variable-length code `svlc()` (AV2 § 4.11.4).
-    Svlc,
-    /// Unsigned LEB128 integer `leb128()` (AV2 § 4.11.6).
-    Leb128,
-    /// Signed fixed-width integer `su(n)` (AV2 § 4.11.7).
-    Su(u32),
-    /// Non-symmetric unsigned integer `ns(n)` (AV2 § 4.11.8).
-    Ns(u32),
-    /// Rice-Golomb unsigned integer `rg(n)` (AV2 § 4.11.10).
-    Rg(u32),
-    /// Truncated unary `tu(mx)` (for example, loop-restoration unit size shift).
-    Tu(u32),
-    /// Sub-exponential code `decode_subexp` (AV2 § 5.18.7.9).
-    Subexp,
-    /// Raw opaque byte sequence of the given length in bytes.
-    Bytes(usize),
+pub_enums! {
+    /// AV2 v1.0.0 bitstream descriptor used to read a syntax element (§ 4.11).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub enum SyntaxDescriptor {
+        F(u32), Uvlc, Svlc, Leb128, Su(u32), Ns(u32), Rg(u32), Tu(u32), Subexp, Bytes(usize),
+    }
+    /// Raw value of an observed or inferred AV2 syntax element.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub enum SyntaxValue {
+        Bool(bool), Unsigned(u64), Signed(i64), Bytes { len: usize },
+    }
+    /// Nesting scope entered during syntax parsing.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum ScopeKind {
+        Structure { name: &'static str, spec_section: Option<&'static str> },
+        LoopItem { name: &'static str, index: usize },
+        Condition { condition: &'static str, taken: bool },
+    }
+    /// Owned, serializable form of [`ScopeKind`] stored in a [`SyntaxTrace`].
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub enum RecordedScope {
+        Structure { name: Cow<'static, str>, spec_section: Option<Cow<'static, str>> },
+        LoopItem { name: Cow<'static, str>, index: usize },
+        Condition { condition: Cow<'static, str>, taken: bool },
+    }
+    /// One event in a recorded [`SyntaxTrace`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub enum SyntaxEvent {
+        EnterScope(RecordedScope), ExitScope, FieldRead(RecordedFieldRead), FieldAbsent(RecordedFieldAbsent),
+    }
 }
-
+pub_structs! {
+    /// A syntax field read directly from the bitstream.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct SyntaxFieldRead { pub name: &'static str, pub descriptor: SyntaxDescriptor, pub value: SyntaxValue, pub span: BitSpan }
+    /// Owned, serializable form of [`SyntaxFieldRead`] stored in a [`SyntaxTrace`].
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub struct RecordedFieldRead { pub name: Cow<'static, str>, pub descriptor: SyntaxDescriptor, pub value: SyntaxValue, pub span: BitSpan }
+    /// A syntax field absent from the bitstream because of a syntax condition.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct SyntaxFieldAbsent { pub name: &'static str, pub condition: &'static str, pub inferred: Option<SyntaxValue> }
+    /// Owned, serializable form of [`SyntaxFieldAbsent`] stored in a [`SyntaxTrace`].
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub struct RecordedFieldAbsent { pub name: Cow<'static, str>, pub condition: Cow<'static, str>, pub inferred: Option<SyntaxValue> }
+    /// A parse error reported with its exact OBU-payload-relative bit position.
+    #[derive(Debug)]
+    pub struct SyntaxErrorRef<'a> { pub bit_offset: u64, pub field: Option<&'static str>, pub error: &'a Error }
+    /// Owned, serializable form of [`SyntaxErrorRef`] stored in a [`SyntaxTrace`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RecordedSyntaxError { pub bit_offset: u64, pub field: Option<Cow<'static, str>>, pub message: String }
+    /// Caller-configured bounds on recorded syntax output for hostile input.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SyntaxLimits { pub max_elements: usize, pub max_depth: usize }
+    /// Bounded, serializable trace collected by [`SyntaxRecorder`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SyntaxTrace {
+        pub events: Vec<SyntaxEvent>, pub error: Option<RecordedSyntaxError>,
+        pub elements_truncated: bool, pub depth_truncated: bool,
+        pub total_observed: usize, pub max_depth_reached: usize,
+    }
+}
 impl fmt::Display for SyntaxDescriptor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -86,41 +92,14 @@ impl fmt::Display for SyntaxDescriptor {
         }
     }
 }
-
-/// Raw value of an observed or inferred AV2 syntax element.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum SyntaxValue {
-    /// Single-bit boolean flag (`f(1)`).
-    Bool(bool),
-    /// Unsigned integer value.
-    Unsigned(u64),
-    /// Signed integer value.
-    Signed(i64),
-    /// Opaque byte sequence represented by its length in bytes.
-    Bytes {
-        /// Number of bytes covered by the opaque field.
-        len: usize,
-    },
-}
-
 macro_rules! impl_syntax_value_from {
     ($($src:ty => $v:ident($conv:expr)),+ $(,)?) => {
         $(impl From<$src> for SyntaxValue {
-            fn from(v: $src) -> Self {
-                Self::$v($conv(v))
-            }
+            fn from(v: $src) -> Self { Self::$v($conv(v)) }
         })+
     };
 }
-
-impl_syntax_value_from!(
-    bool => Bool(|v| v),
-    u8 => Unsigned(u64::from),
-    u32 => Unsigned(u64::from),
-    i32 => Signed(i64::from),
-);
-
+impl_syntax_value_from!(bool => Bool(|v| v), u8 => Unsigned(u64::from), u32 => Unsigned(u64::from), i32 => Signed(i64::from));
 impl fmt::Display for SyntaxValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -131,61 +110,6 @@ impl fmt::Display for SyntaxValue {
         }
     }
 }
-
-/// Nesting scope entered during syntax parsing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ScopeKind {
-    /// A named AV2 syntax structure (e.g. `sequence_header_obu`, `tile_info`).
-    Structure {
-        /// Canonical AV2 syntax structure name.
-        name: &'static str,
-        /// AV2 v1.0.0 specification section (e.g. `"5.4.1"`), if applicable.
-        spec_section: Option<&'static str>,
-    },
-    /// One iteration of an indexed syntax loop.
-    LoopItem {
-        /// Loop variable or collection name (e.g. `"i"`, `"plane"`, `"ref"`).
-        name: &'static str,
-        /// Zero-based iteration index.
-        index: usize,
-    },
-    /// A conditional syntax branch.
-    Condition {
-        /// Canonical AV2 condition expression.
-        condition: &'static str,
-        /// Whether the condition evaluated to `true`.
-        taken: bool,
-    },
-}
-
-/// Owned, serializable form of [`ScopeKind`] stored in a [`SyntaxTrace`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum RecordedScope {
-    /// A named AV2 syntax structure.
-    Structure {
-        /// Canonical AV2 syntax structure name.
-        name: Cow<'static, str>,
-        /// AV2 v1.0.0 specification section, if applicable.
-        spec_section: Option<Cow<'static, str>>,
-    },
-    /// One iteration of an indexed syntax loop.
-    LoopItem {
-        /// Loop variable or collection name.
-        name: Cow<'static, str>,
-        /// Zero-based iteration index.
-        index: usize,
-    },
-    /// A conditional syntax branch.
-    Condition {
-        /// Canonical AV2 condition expression.
-        condition: Cow<'static, str>,
-        /// Whether the condition evaluated to `true`.
-        taken: bool,
-    },
-}
-
 impl From<ScopeKind> for RecordedScope {
     fn from(scope: ScopeKind) -> Self {
         match scope {
@@ -204,148 +128,64 @@ impl From<ScopeKind> for RecordedScope {
         }
     }
 }
-
-/// A syntax field read directly from the bitstream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SyntaxFieldRead {
-    /// Canonical AV2 v1.0.0 syntax element name.
-    pub name: &'static str,
-    /// Descriptor used to read the field.
-    pub descriptor: SyntaxDescriptor,
-    /// Raw value as read from the bitstream.
-    pub value: SyntaxValue,
-    /// Exact bit span, relative to the start of the observed payload.
-    pub span: BitSpan,
-}
-
-/// Owned, serializable form of [`SyntaxFieldRead`] stored in a [`SyntaxTrace`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RecordedFieldRead {
-    /// Canonical AV2 v1.0.0 syntax element name.
-    pub name: Cow<'static, str>,
-    /// Descriptor used to read the field.
-    pub descriptor: SyntaxDescriptor,
-    /// Raw value as read from the bitstream.
-    pub value: SyntaxValue,
-    /// Exact bit span, relative to the start of the observed payload.
-    pub span: BitSpan,
-}
-
 impl From<SyntaxFieldRead> for RecordedFieldRead {
-    fn from(field: SyntaxFieldRead) -> Self {
+    fn from(f: SyntaxFieldRead) -> Self {
         Self {
-            name: Cow::Borrowed(field.name),
-            descriptor: field.descriptor,
-            value: field.value,
-            span: field.span,
+            name: Cow::Borrowed(f.name),
+            descriptor: f.descriptor,
+            value: f.value,
+            span: f.span,
         }
     }
 }
-
-/// A syntax field absent from the bitstream because of a syntax condition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SyntaxFieldAbsent {
-    /// Canonical AV2 v1.0.0 syntax element name.
-    pub name: &'static str,
-    /// Canonical condition explaining why the field was not coded.
-    pub condition: &'static str,
-    /// Value inferred by AV2 v1.0.0 when absent, or `None` if no value is inferred.
-    pub inferred: Option<SyntaxValue>,
-}
-
-/// Owned, serializable form of [`SyntaxFieldAbsent`] stored in a [`SyntaxTrace`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RecordedFieldAbsent {
-    /// Canonical AV2 v1.0.0 syntax element name.
-    pub name: Cow<'static, str>,
-    /// Canonical condition explaining why the field was not coded.
-    pub condition: Cow<'static, str>,
-    /// Value inferred by AV2 v1.0.0 when absent, or `None` if no value is inferred.
-    pub inferred: Option<SyntaxValue>,
-}
-
 impl From<SyntaxFieldAbsent> for RecordedFieldAbsent {
-    fn from(field: SyntaxFieldAbsent) -> Self {
+    fn from(f: SyntaxFieldAbsent) -> Self {
         Self {
-            name: Cow::Borrowed(field.name),
-            condition: Cow::Borrowed(field.condition),
-            inferred: field.inferred,
+            name: Cow::Borrowed(f.name),
+            condition: Cow::Borrowed(f.condition),
+            inferred: f.inferred,
         }
     }
 }
-
-/// A parse error reported with its exact OBU-payload-relative bit position.
-#[derive(Debug)]
-pub struct SyntaxErrorRef<'a> {
-    /// Zero-based bit offset from the start of the observed payload where the error occurred.
-    pub bit_offset: u64,
-    /// Canonical AV2 syntax field being read or validated, if applicable.
-    pub field: Option<&'static str>,
-    /// Underlying typed parser error.
-    pub error: &'a Error,
-}
-
-/// Owned, serializable form of [`SyntaxErrorRef`] stored in a [`SyntaxTrace`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordedSyntaxError {
-    /// Zero-based bit offset from the start of the observed payload where the error occurred.
-    pub bit_offset: u64,
-    /// Canonical AV2 syntax field being read or validated, if applicable.
-    pub field: Option<Cow<'static, str>>,
-    /// Human-readable description formatted from [`Error`].
-    pub message: String,
-}
-
 /// Observer receiving AV2 syntax structure, field, and error events during parsing.
 pub trait SyntaxObserver {
     /// Called when entering a syntax structure, loop iteration, or condition.
     fn enter_scope(&mut self, scope: ScopeKind);
-
     /// Called when leaving the most recently entered scope.
     fn exit_scope(&mut self);
-
     /// Called after a syntax element is read from the bitstream.
     fn on_field_read(&mut self, field: SyntaxFieldRead);
-
     /// Called when a conditional syntax element is absent from the bitstream.
     fn on_field_absent(&mut self, field: SyntaxFieldAbsent);
-
-    /// Called when parsing fails, after all fields read before the error have been reported.
+    /// Called when parsing fails, after all prior fields have been reported.
     fn on_error(&mut self, event: SyntaxErrorRef<'_>);
-
     #[doc(hidden)]
     #[inline]
     fn is_noop(&self) -> bool {
         false
     }
 }
-
 impl<T: SyntaxObserver + ?Sized> SyntaxObserver for &mut T {
     #[inline]
     fn enter_scope(&mut self, scope: ScopeKind) {
         (**self).enter_scope(scope);
     }
-
     #[inline]
     fn exit_scope(&mut self) {
         (**self).exit_scope();
     }
-
     #[inline]
     fn on_field_read(&mut self, field: SyntaxFieldRead) {
         (**self).on_field_read(field);
     }
-
     #[inline]
     fn on_field_absent(&mut self, field: SyntaxFieldAbsent) {
         (**self).on_field_absent(field);
     }
-
     #[inline]
     fn on_error(&mut self, event: SyntaxErrorRef<'_>) {
         (**self).on_error(event);
     }
-
     #[expect(
         clippy::inline_always,
         reason = "allows static observer branches to fold away in hot parsers"
@@ -355,27 +195,20 @@ impl<T: SyntaxObserver + ?Sized> SyntaxObserver for &mut T {
         (**self).is_noop()
     }
 }
-
 /// Zero-sized observer that discards all events at zero runtime cost.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopObserver;
-
 impl SyntaxObserver for NoopObserver {
     #[inline(always)]
     fn enter_scope(&mut self, _scope: ScopeKind) {}
-
     #[inline(always)]
     fn exit_scope(&mut self) {}
-
     #[inline(always)]
     fn on_field_read(&mut self, _field: SyntaxFieldRead) {}
-
     #[inline(always)]
     fn on_field_absent(&mut self, _field: SyntaxFieldAbsent) {}
-
     #[inline(always)]
     fn on_error(&mut self, _event: SyntaxErrorRef<'_>) {}
-
     #[expect(
         clippy::inline_always,
         reason = "allows static observer branches to fold away in hot parsers"
@@ -385,24 +218,12 @@ impl SyntaxObserver for NoopObserver {
         true
     }
 }
-
-/// Caller-configured bounds on recorded syntax output for hostile input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyntaxLimits {
-    /// Maximum number of recorded elements (read fields, absent fields, and scope entries).
-    pub max_elements: usize,
-    /// Maximum nesting depth of scopes recorded.
-    pub max_depth: usize,
-}
-
 impl SyntaxLimits {
     /// Default element limit (`16_384`).
     pub const DEFAULT_MAX_ELEMENTS: usize = 16_384;
     /// Default nesting depth limit (`32`).
     pub const DEFAULT_MAX_DEPTH: usize = 32;
-
     /// Creates explicit bounds for [`SyntaxRecorder`].
-    #[must_use]
     pub const fn new(max_elements: usize, max_depth: usize) -> Self {
         Self {
             max_elements,
@@ -410,73 +231,33 @@ impl SyntaxLimits {
         }
     }
 }
-
 impl Default for SyntaxLimits {
     fn default() -> Self {
-        Self {
-            max_elements: Self::DEFAULT_MAX_ELEMENTS,
-            max_depth: Self::DEFAULT_MAX_DEPTH,
-        }
+        Self::new(Self::DEFAULT_MAX_ELEMENTS, Self::DEFAULT_MAX_DEPTH)
     }
 }
-
-/// One event in a recorded [`SyntaxTrace`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum SyntaxEvent {
-    /// Entered a nested syntax scope.
-    EnterScope(RecordedScope),
-    /// Exited the most recently entered recorded scope.
-    ExitScope,
-    /// A syntax field was read from the bitstream.
-    FieldRead(RecordedFieldRead),
-    /// A syntax field was absent because of a condition.
-    FieldAbsent(RecordedFieldAbsent),
-}
-
-/// Bounded, serializable trace collected by [`SyntaxRecorder`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyntaxTrace {
-    /// Recorded syntax events in parse order. Scope entries and exits are balanced.
-    pub events: Vec<SyntaxEvent>,
-    /// First parse error observed, if parsing failed before completion.
-    pub error: Option<RecordedSyntaxError>,
-    /// `true` when recording stopped early because [`SyntaxLimits::max_elements`] was reached.
-    pub elements_truncated: bool,
-    /// `true` when any scope or field deeper than [`SyntaxLimits::max_depth`] was omitted.
-    pub depth_truncated: bool,
-    /// Total number of elements observed (including those dropped by limits).
-    pub total_observed: usize,
-    /// Maximum nesting depth reached during parsing (including unrecorded depth).
-    pub max_depth_reached: usize,
-}
-
 impl SyntaxTrace {
     /// Returns `true` if either element or depth truncation occurred.
-    #[must_use]
     pub const fn is_truncated(&self) -> bool {
         self.elements_truncated || self.depth_truncated
     }
-
     /// Iterates over all recorded fields read from the bitstream.
     pub fn fields_read(&self) -> impl Iterator<Item = &RecordedFieldRead> {
-        self.events.iter().filter_map(|event| match event {
-            SyntaxEvent::FieldRead(field) => Some(field),
+        self.events.iter().filter_map(|e| match e {
+            SyntaxEvent::FieldRead(f) => Some(f),
             _ => None,
         })
     }
-
     /// Iterates over all recorded absent / inferred fields.
     pub fn fields_absent(&self) -> impl Iterator<Item = &RecordedFieldAbsent> {
-        self.events.iter().filter_map(|event| match event {
-            SyntaxEvent::FieldAbsent(field) => Some(field),
+        self.events.iter().filter_map(|e| match e {
+            SyntaxEvent::FieldAbsent(f) => Some(f),
             _ => None,
         })
     }
 }
-
 /// Bounded [`SyntaxObserver`] that records events into a [`SyntaxTrace`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SyntaxRecorder {
     limits: SyntaxLimits,
     events: Vec<SyntaxEvent>,
@@ -490,34 +271,19 @@ pub struct SyntaxRecorder {
     depth_truncated: bool,
     scope_recorded_stack: Vec<bool>,
 }
-
 impl SyntaxRecorder {
     /// Creates a recorder with the given element and nesting limits.
-    #[must_use]
     pub fn new(limits: SyntaxLimits) -> Self {
         Self {
             limits,
-            events: Vec::new(),
-            error: None,
-            recorded_elements: 0,
-            total_observed: 0,
-            actual_depth: 0,
-            recorded_depth: 0,
-            max_depth_reached: 0,
-            elements_truncated: false,
-            depth_truncated: false,
-            scope_recorded_stack: Vec::new(),
+            ..Self::default()
         }
     }
-
     /// Creates a recorder with [`SyntaxLimits::default`].
-    #[must_use]
     pub fn with_default_limits() -> Self {
         Self::new(SyntaxLimits::default())
     }
-
     /// Consumes the recorder and returns the collected [`SyntaxTrace`].
-    #[must_use]
     pub fn finish(self) -> SyntaxTrace {
         SyntaxTrace {
             events: self.events,
@@ -528,13 +294,10 @@ impl SyntaxRecorder {
             max_depth_reached: self.max_depth_reached,
         }
     }
-
     /// Returns the number of elements recorded so far (excluding `ExitScope`).
-    #[must_use]
     pub const fn recorded_elements(&self) -> usize {
         self.recorded_elements
     }
-
     fn can_record_element(&mut self) -> bool {
         self.total_observed = self.total_observed.saturating_add(1);
         if self.recorded_elements >= self.limits.max_elements {
@@ -547,26 +310,21 @@ impl SyntaxRecorder {
         }
         true
     }
-
     fn record_dropped(&mut self) {
         self.total_observed = self.total_observed.saturating_add(1);
         if self.actual_depth > self.limits.max_depth {
             self.depth_truncated = true;
         }
     }
-
     fn record_leaf(&mut self, event: SyntaxEvent) {
         if !self.scope_recorded_stack.last().copied().unwrap_or(true) {
             self.record_dropped();
-            return;
-        }
-        if self.can_record_element() {
+        } else if self.can_record_element() {
             self.recorded_elements = self.recorded_elements.saturating_add(1);
             self.events.push(event);
         }
     }
 }
-
 impl SyntaxObserver for SyntaxRecorder {
     fn enter_scope(&mut self, scope: ScopeKind) {
         self.actual_depth = self.actual_depth.saturating_add(1);
@@ -586,7 +344,6 @@ impl SyntaxObserver for SyntaxRecorder {
             self.scope_recorded_stack.push(recorded);
         }
     }
-
     fn exit_scope(&mut self) {
         let recorded = if self.actual_depth <= self.scope_recorded_stack.len() {
             self.scope_recorded_stack.pop().unwrap_or(false)
@@ -599,15 +356,12 @@ impl SyntaxObserver for SyntaxRecorder {
             self.events.push(SyntaxEvent::ExitScope);
         }
     }
-
     fn on_field_read(&mut self, field: SyntaxFieldRead) {
         self.record_leaf(SyntaxEvent::FieldRead(field.into()));
     }
-
     fn on_field_absent(&mut self, field: SyntaxFieldAbsent) {
         self.record_leaf(SyntaxEvent::FieldAbsent(field.into()));
     }
-
     fn on_error(&mut self, event: SyntaxErrorRef<'_>) {
         if self.error.is_none() {
             self.error = Some(RecordedSyntaxError {
@@ -618,31 +372,28 @@ impl SyntaxObserver for SyntaxRecorder {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::span::ByteOffset;
+    fn read_ev(name: &'static str, bits: u32, value: SyntaxValue, off: u64) -> SyntaxFieldRead {
+        SyntaxFieldRead {
+            name,
+            descriptor: SyntaxDescriptor::F(bits),
+            value,
+            span: BitSpan::new(off, u64::from(bits)),
+        }
+    }
     #[test]
-    fn recorder_enforces_max_elements_and_keeps_scopes_balanced() {
-        let mut recorder = SyntaxRecorder::new(SyntaxLimits::new(2, 8));
-        recorder.enter_scope(ScopeKind::Structure {
+    fn recorder_enforces_limits_and_scope_balance() {
+        let mut r = SyntaxRecorder::new(SyntaxLimits::new(2, 8));
+        r.enter_scope(ScopeKind::Structure {
             name: "outer",
             spec_section: Some("5.4"),
         });
-        recorder.on_field_read(SyntaxFieldRead {
-            name: "a",
-            descriptor: SyntaxDescriptor::F(1),
-            value: SyntaxValue::Bool(true),
-            span: BitSpan::new(0, 1),
-        });
-        recorder.on_field_read(SyntaxFieldRead {
-            name: "b",
-            descriptor: SyntaxDescriptor::F(3),
-            value: SyntaxValue::Unsigned(5),
-            span: BitSpan::new(1, 3),
-        });
-        recorder.on_error(SyntaxErrorRef {
+        r.on_field_read(read_ev("a", 1, SyntaxValue::Bool(true), 0));
+        r.on_field_read(read_ev("b", 3, SyntaxValue::Unsigned(5), 1));
+        r.on_error(SyntaxErrorRef {
             bit_offset: 4,
             field: Some("c"),
             error: &Error::UnexpectedEof {
@@ -650,50 +401,38 @@ mod tests {
                 needed: 1,
             },
         });
-        recorder.exit_scope();
-        let trace = recorder.finish();
-        assert!(trace.elements_truncated);
-        assert!(!trace.depth_truncated);
-        assert_eq!(trace.total_observed, 3);
-        assert_eq!(trace.fields_read().count(), 1);
-        assert_eq!(trace.events.len(), 3);
-        assert!(matches!(trace.events[0], SyntaxEvent::EnterScope(_)));
-        assert!(matches!(trace.events[1], SyntaxEvent::FieldRead(_)));
-        assert!(matches!(trace.events[2], SyntaxEvent::ExitScope));
-        let err = trace.error.as_ref().unwrap();
-        assert_eq!(err.bit_offset, 4);
-        assert_eq!(err.field.as_deref(), Some("c"));
-    }
-    #[test]
-    fn recorder_enforces_max_depth_and_resumes_at_outer_scope() {
-        let mut recorder = SyntaxRecorder::new(SyntaxLimits::new(16, 1));
-        recorder.enter_scope(ScopeKind::Structure {
+        r.exit_scope();
+        let t = r.finish();
+        assert!(t.elements_truncated && !t.depth_truncated && t.total_observed == 3);
+        assert_eq!((t.fields_read().count(), t.events.len()), (1, 3));
+        assert!(matches!(
+            t.events.as_slice(),
+            [
+                SyntaxEvent::EnterScope(_),
+                SyntaxEvent::FieldRead(_),
+                SyntaxEvent::ExitScope
+            ]
+        ));
+        let err = t.error.as_ref().unwrap();
+        assert_eq!((err.bit_offset, err.field.as_deref()), (4, Some("c")));
+        let mut r = SyntaxRecorder::new(SyntaxLimits::new(16, 1));
+        r.enter_scope(ScopeKind::Structure {
             name: "level1",
             spec_section: None,
         });
-        recorder.enter_scope(ScopeKind::Structure {
+        r.enter_scope(ScopeKind::Structure {
             name: "level2",
             spec_section: None,
         });
-        recorder.on_field_read(SyntaxFieldRead {
-            name: "deep_field",
-            descriptor: SyntaxDescriptor::F(1),
-            value: SyntaxValue::Bool(false),
-            span: BitSpan::new(0, 1),
-        });
-        recorder.exit_scope();
-        recorder.on_field_read(SyntaxFieldRead {
-            name: "outer_field",
-            descriptor: SyntaxDescriptor::F(2),
-            value: SyntaxValue::Unsigned(3),
-            span: BitSpan::new(1, 2),
-        });
-        recorder.exit_scope();
-        let trace = recorder.finish();
-        assert!(trace.depth_truncated);
-        assert!(!trace.elements_truncated);
-        assert_eq!(trace.max_depth_reached, 2);
-        let names: Vec<_> = trace.fields_read().map(|f| f.name.as_ref()).collect();
-        assert_eq!(names, vec!["outer_field"]);
+        r.on_field_read(read_ev("deep_field", 1, SyntaxValue::Bool(false), 0));
+        r.exit_scope();
+        r.on_field_read(read_ev("outer_field", 2, SyntaxValue::Unsigned(3), 1));
+        r.exit_scope();
+        let t = r.finish();
+        assert!(t.depth_truncated && !t.elements_truncated && t.max_depth_reached == 2);
+        assert_eq!(
+            t.fields_read().map(|f| f.name.as_ref()).collect::<Vec<_>>(),
+            vec!["outer_field"]
+        );
     }
 }

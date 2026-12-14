@@ -1,46 +1,38 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 5.4.1 sequence-header layer-dependency maps: the embedded-layer (`MLayerDependencyMap` + its derived `MLayerPresenceMap` closure) and temporal-layer (`TLayerDependencyMap`) dependency models, plus the `dependency_maps()` parser region.
+//! AV2 § 5.4.1 sequence-header layer-dependency maps.
 
 use crate::error::Result;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::types::{EmbeddedLayerId, TemporalLayerId};
-
 /// `MAX_NUM_TLAYERS` used by sequence-header dependency maps (AV2 § 5.4.1).
 pub const MAX_NUM_TLAYERS: usize = 4;
 /// `MAX_NUM_MLAYERS` used by sequence-header dependency maps (AV2 § 5.4.1).
 pub const MAX_NUM_MLAYERS: usize = 8;
-
-/// Derived `MLayerDependencyMap[currLayer][refLayer]` (AV2 § 5.4.1): `true` when embedded layer `currLayer` may depend on embedded layer `refLayer` (`mlayer_dependency_map` "specifies the embedded layer dependencies", § 6.4.1).
+/// Derived `MLayerDependencyMap[currLayer][refLayer]` (AV2 § 5.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MLayerDependencyMap([u8; MAX_NUM_MLAYERS]);
-
 #[inline]
 const fn layer_map_bit(
     rows: [u8; MAX_NUM_MLAYERS],
     row: EmbeddedLayerId,
     col: EmbeddedLayerId,
 ) -> bool {
-    let r = row.get() as usize;
-    let c = col.get();
+    let (r, c) = (row.get() as usize, col.get());
     r < MAX_NUM_MLAYERS && c < MAX_NUM_MLAYERS as u8 && ((rows[r] >> c) & 1) != 0
 }
-
 impl MLayerDependencyMap {
-    /// Builds the § 5.4.1 default fill: `MLayerDependencyMap[currLayer][refLayer] = refLayer <= currLayer && currLayer <= max_mlayer_id` over all `MAX_NUM_MLAYERS x MAX_NUM_MLAYERS` entries.
-    #[must_use]
+    /// Builds the § 5.4.1 default fill over all `MAX_NUM_MLAYERS x MAX_NUM_MLAYERS` entries.
     pub fn default_for(max_mlayer_id: EmbeddedLayerId) -> Self {
         let max_mlayer = usize::from(max_mlayer_id.get()).min(MAX_NUM_MLAYERS - 1);
         let mut map = [0u8; MAX_NUM_MLAYERS];
-        for (curr_layer, row) in map.iter_mut().enumerate().take(max_mlayer + 1) {
-            *row = ((1u16 << (curr_layer + 1)) - 1) as u8;
+        for (curr, row) in map.iter_mut().enumerate().take(max_mlayer + 1) {
+            *row = ((1u16 << (curr + 1)) - 1) as u8;
         }
         Self(map)
     }
-
     /// Returns `MLayerDependencyMap[curr][reference]`.
-    #[must_use]
     #[inline]
     pub fn depends_on(&self, curr: EmbeddedLayerId, reference: EmbeddedLayerId) -> bool {
         layer_map_bit(self.0, curr, reference)
@@ -57,9 +49,7 @@ impl MLayerDependencyMap {
             }
         }
     }
-
-    /// Derives `MLayerPresenceMap` (AV2 § 5.4.1, mirror `docs/spec/av2/1.0.0/05-syntax-structures.md` :583-601): the reflexive-transitive closure of this `MLayerDependencyMap`, computed verbatim per the spec double loop. `MLayerPresenceMap[mlayerId][refMlayer]` is `1` when embedded layer `refMlayer` is (transitively) present whenever `mlayerId` is decoded — i.e. `mlayerId == refMlayer`, or `mlayerId` depends on `refMlayer`, or `mlayerId` depends on some layer that (transitively) requires `refMlayer`.
-    #[must_use]
+    /// Derives `MLayerPresenceMap` (AV2 § 5.4.1): reflexive-transitive closure of dependencies.
     pub fn presence_map(&self) -> MLayerPresenceMap {
         let mut presence = [0u8; MAX_NUM_MLAYERS];
         for mlayer_id in 0..MAX_NUM_MLAYERS {
@@ -82,21 +72,16 @@ impl MLayerDependencyMap {
         MLayerPresenceMap(presence)
     }
 }
-
-/// Derived `MLayerPresenceMap[mlayerId][refMlayer]` (AV2 § 5.4.1): `true` when embedded layer `refMlayer` is present (transitively required) whenever embedded layer `mlayerId` is decoded. It is the reflexive-transitive closure of [`MLayerDependencyMap`] and is consumed by the § 5.18.2 `reset_qm()` SWITCH/RAS arm (`MLayerPresenceMap[QmMLayerId[level]][obu_mlayer_id]`, mirror :5352).
+/// Derived `MLayerPresenceMap[mlayerId][refMlayer]` (AV2 § 5.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MLayerPresenceMap([u8; MAX_NUM_MLAYERS]);
-
 impl MLayerPresenceMap {
     /// Returns `MLayerPresenceMap[mlayer][reference]`.
-    #[must_use]
     #[inline]
     pub fn is_present(&self, mlayer: EmbeddedLayerId, reference: EmbeddedLayerId) -> bool {
         layer_map_bit(self.0, mlayer, reference)
     }
-
     /// Returns the nearest source of content interpretation for each embedded layer.
-    #[must_use]
     pub fn content_interpretation_sources(
         &self,
         declared: [bool; MAX_NUM_MLAYERS],
@@ -105,35 +90,29 @@ impl MLayerPresenceMap {
             if declared[layer] {
                 Some(EmbeddedLayerId::from_bits(layer as u8))
             } else {
-                let lower_present = self.0[layer] & ((1u8 << layer) - 1);
-                (lower_present != 0)
-                    .then(|| EmbeddedLayerId::from_bits(7 - lower_present.leading_zeros() as u8))
+                let lower = self.0[layer] & ((1u8 << layer) - 1);
+                (lower != 0).then(|| EmbeddedLayerId::from_bits(7 - lower.leading_zeros() as u8))
             }
         })
     }
 }
-
-/// Derived `TLayerDependencyMap[mLayer][currTLayer][refTLayer]` (AV2 § 5.4.1): `true` when, within embedded layer `mLayer`, temporal layer `currTLayer` may depend on temporal layer `refTLayer` (`tlayer_dependency_map` "specifies the temporal layer dependencies", § 6.4.1).
+/// Derived `TLayerDependencyMap[mLayer][currTLayer][refTLayer]` (AV2 § 5.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TLayerDependencyMap([u16; MAX_NUM_MLAYERS]);
-
 impl TLayerDependencyMap {
-    /// Builds the § 5.4.1 default fill: `TLayerDependencyMap[mLayer][currTLayer][refTLayer] = refTLayer <= currTLayer && currTLayer <= max_tlayer_id && mLayer <= max_mlayer_id` over all `MAX_NUM_MLAYERS x MAX_NUM_TLAYERS x MAX_NUM_TLAYERS` entries.
-    #[must_use]
+    /// Builds the § 5.4.1 default fill over all `MAX_NUM_MLAYERS x MAX_NUM_TLAYERS^2` entries.
     pub fn default_for(max_tlayer_id: TemporalLayerId, max_mlayer_id: EmbeddedLayerId) -> Self {
-        let max_tlayer = usize::from(max_tlayer_id.get()).min(MAX_NUM_TLAYERS - 1);
-        let max_mlayer = usize::from(max_mlayer_id.get()).min(MAX_NUM_MLAYERS - 1);
+        let max_t = usize::from(max_tlayer_id.get()).min(MAX_NUM_TLAYERS - 1);
+        let max_m = usize::from(max_mlayer_id.get()).min(MAX_NUM_MLAYERS - 1);
         let mut plane = 0u16;
-        for curr_tlayer in 0..=max_tlayer {
-            plane |= ((1u16 << (curr_tlayer + 1)) - 1) << (curr_tlayer * MAX_NUM_TLAYERS);
+        for t in 0..=max_t {
+            plane |= ((1u16 << (t + 1)) - 1) << (t * MAX_NUM_TLAYERS);
         }
         let mut map = [0u16; MAX_NUM_MLAYERS];
-        map[..=max_mlayer].fill(plane);
+        map[..=max_m].fill(plane);
         Self(map)
     }
-
     /// Returns `TLayerDependencyMap[mlayer][curr][reference]`.
-    #[must_use]
     #[inline]
     pub fn depends_on(
         &self,
@@ -141,8 +120,7 @@ impl TLayerDependencyMap {
         curr: TemporalLayerId,
         reference: TemporalLayerId,
     ) -> bool {
-        let c = curr.get();
-        let r = reference.get();
+        let (c, r) = (curr.get(), reference.get());
         c < MAX_NUM_TLAYERS as u8
             && r < MAX_NUM_TLAYERS as u8
             && self
@@ -150,13 +128,12 @@ impl TLayerDependencyMap {
                 .get(usize::from(mlayer.get()))
                 .is_some_and(|&bits| (bits >> (c * MAX_NUM_TLAYERS as u8 + r)) & 1 != 0)
     }
-
-    fn set(&mut self, m_layer: u8, curr_tlayer: u8, ref_tlayer: u8, value: bool) {
-        if curr_tlayer < MAX_NUM_TLAYERS as u8
-            && ref_tlayer < MAX_NUM_TLAYERS as u8
-            && let Some(plane) = self.0.get_mut(usize::from(m_layer))
+    fn set(&mut self, m: u8, curr: u8, ref_t: u8, value: bool) {
+        if curr < MAX_NUM_TLAYERS as u8
+            && ref_t < MAX_NUM_TLAYERS as u8
+            && let Some(plane) = self.0.get_mut(usize::from(m))
         {
-            let mask = 1u16 << (curr_tlayer * MAX_NUM_TLAYERS as u8 + ref_tlayer);
+            let mask = 1u16 << (curr * MAX_NUM_TLAYERS as u8 + ref_t);
             if value {
                 *plane |= mask;
             } else {
@@ -165,20 +142,13 @@ impl TLayerDependencyMap {
         }
     }
 }
-
 pub(super) struct DependencyMaps {
-    /// `mlayer_dependency_present_flag`, inferred `0` when `max_mlayer_id == 0`.
     pub(super) mlayer_dependency_present_flag: bool,
-    /// `tlayer_dependency_present_flag`, inferred `0` when `max_tlayer_id == 0`.
     pub(super) tlayer_dependency_present_flag: bool,
-    /// `multi_tlayer_dependency_map_present_flag`, inferred `0` when not read.
     pub(super) multi_tlayer_dependency_map_present_flag: bool,
-    /// Derived `MLayerDependencyMap`.
     pub(super) mlayer_dependency_map: MLayerDependencyMap,
-    /// Derived `TLayerDependencyMap`.
     pub(super) tlayer_dependency_map: TLayerDependencyMap,
 }
-
 pub(super) fn parse_dependency_maps<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     max_tlayer_id: TemporalLayerId,

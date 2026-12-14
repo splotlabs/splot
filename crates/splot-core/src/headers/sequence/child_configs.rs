@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 5.4.x sequence-header child config structures and their parsers: `sequence_partition_config()` … `sequence_tile_config()` (§ 5.4.2 – § 5.4.10), the derived `SuperblockSize` / `DrlReorder` / `CdefOnSkipTxfm` modes, and the `read_drl_reorder()` helper.
+//! AV2 § 5.4.x sequence-header child config structures and parsers.
 
 use crate::bitio::BitReader;
 use crate::error::{Error, Result};
 use crate::segment::{SegmentInfo, parse_seg_info_with_reader};
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::tile::{TileParams, TileParamsInput, parse_tile_layout_with_reader};
-
 const MOTION_MODES: usize = 5;
 const INTERINTRA: usize = 1;
 const DELTAWARP: usize = 3;
@@ -16,43 +15,104 @@ const MAX_REF_MV_STACK_SIZE: u32 = 6;
 const MAX_REF_BV_STACK_SIZE: u32 = 4;
 const SELECT_SCREEN_CONTENT_TOOLS: u8 = 2;
 const SELECT_INTEGER_MV: u8 = 2;
-
-/// Sequence superblock size, derived per `get_seq_sb_size()` (AV2 § 5.18.7.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SuperblockSize {
-    /// `BLOCK_64X64`.
-    Block64x64,
-    /// `BLOCK_128X128`.
-    Block128x128,
-    /// `BLOCK_256X256`.
-    Block256x256,
+/// Largest `NumRefFrames` a sequence header can signal (AV2 § 5.5.2).
+pub const MAX_REF_FRAMES: usize = 16;
+pub_enums! {
+    /// Sequence superblock size, derived per `get_seq_sb_size()` (AV2 § 5.18.7.6).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SuperblockSize { Block64x64, Block128x128, Block256x256 }
+    /// DRL reordering mode (AV2 § 5.4.6).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub enum DrlReorder { #[default] Disabled, Constraint, Always }
+    /// `CdefOnSkipTxfm` mode (AV2 § 5.4.10).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub enum CdefOnSkipTxfm { #[default] Adaptive, AlwaysOn, Disabled }
 }
-
-/// `sequence_partition_config()` (AV2 v1.0.0 § 5.4.3 / § 6.4.3).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SequencePartitionConfig {
-    /// `use_256x256_superblock`.
-    pub use_256x256_superblock: bool,
-    /// `use_128x128_superblock` (inferred `false` when 256×256 superblocks are used).
-    pub use_128x128_superblock: bool,
-    /// `enable_sdp` (inferred `0` for monochrome).
-    pub enable_sdp: bool,
-    /// `enable_extended_sdp` (inferred `0` unless SDP is enabled and not a single picture).
-    pub enable_extended_sdp: bool,
-    /// `enable_ext_partitions`.
-    pub enable_ext_partitions: bool,
-    /// `enable_uneven_4way_partitions` (inferred `0` unless extended partitions are enabled).
-    pub enable_uneven_4way_partitions: bool,
-    /// `reduce_pb_aspect_ratio`.
-    pub reduce_pb_aspect_ratio: bool,
-    /// `MaxPbAspectRatio` (inferred `8` unless `reduce_pb_aspect_ratio`).
-    pub max_pb_aspect_ratio: u32,
+pub_structs! {
+    /// `sequence_partition_config()` (AV2 § 5.4.3 / § 6.4.3).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct SequencePartitionConfig {
+        pub use_256x256_superblock: bool, pub use_128x128_superblock: bool,
+        pub enable_sdp: bool, pub enable_extended_sdp: bool,
+        pub enable_ext_partitions: bool, pub enable_uneven_4way_partitions: bool,
+        pub reduce_pb_aspect_ratio: bool, pub max_pb_aspect_ratio: u32,
+    }
+    /// `sequence_segment_config()` (AV2 § 5.4.4 / § 6.4.4).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct SequenceSegmentConfig {
+        pub enable_ext_seg: bool, pub max_segments: u8,
+        pub seq_seg_info_present_flag: bool, pub seq_allow_seg_info_change: Option<bool>,
+        pub segment_info: Option<SegmentInfo>,
+    }
+    /// `sequence_intra_config()` (AV2 § 5.4.5 / § 6.4.5).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct SequenceIntraConfig {
+        pub enable_dip: bool, pub enable_intra_edge_filter: bool, pub enable_mrls: bool,
+        pub enable_cfl_intra: bool, pub cfl_ds_filter_index: u8,
+        pub enable_mhccp: bool, pub enable_ibp: bool,
+    }
+    /// `sequence_inter_config()` (AV2 § 5.4.6 / § 6.4.6).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct SequenceInterConfig {
+        pub seq_enabled_motion_modes: [bool; MOTION_MODES],
+        pub seq_frame_motion_modes_present_flag: bool, pub enable_six_param_warp_delta: bool,
+        pub enable_masked_compound: bool, pub enable_ref_frame_mvs: bool,
+        pub reduced_ref_frame_mvs_mode: bool, pub order_hint_bits: u8,
+        pub enable_refmvbank: bool, pub drl_reorder: DrlReorder,
+        pub explicit_ref_frame_map: bool, pub num_ref_frames: u8,
+        pub long_term_frame_id_bits: u8, pub seq_max_drl_bits_minus_1: u32,
+        pub allow_frame_max_drl_bits: bool, pub seq_max_bvp_drl_bits_minus_1: u32,
+        pub allow_frame_max_bvp_drl_bits: bool, pub num_same_ref_compound: u8,
+        pub enable_tip: bool, pub enable_tip_output: bool, pub enable_tip_hole_fill: bool,
+        pub enable_mv_traj: bool, pub enable_bawp: bool, pub enable_cwp: bool,
+        pub enable_imp_msk_bld: bool, pub enable_df_sub_pu: bool,
+        pub enable_tip_explicit_qp: bool, pub enable_opfl_refine: u8,
+        pub enable_refinemv: bool, pub enable_tip_refinemv: bool, pub enable_bru: bool,
+        pub enable_adaptive_mvd: bool, pub enable_mvd_sign_derive: bool,
+        pub enable_flex_mvres: bool, pub enable_global_motion: bool,
+        pub enable_short_refresh_frame_flags: bool,
+    }
+    /// `sequence_scc_config()` (AV2 § 5.4.7 / § 6.4.7).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct SequenceSccConfig {
+        pub seq_force_screen_content_tools: u8, pub seq_force_integer_mv: u8,
+    }
+    /// `sequence_transform_quant_entropy_config()` (AV2 § 5.4.8 / § 6.4.8).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct SequenceTqEntropyConfig {
+        pub enable_fsc: bool, pub enable_idtx_intra: bool, pub enable_intra_ist: bool,
+        pub enable_inter_ist: bool, pub enable_chroma_dctonly: bool, pub enable_inter_ddt: bool,
+        pub reduced_tx_part_set: bool, pub enable_cctx: bool, pub enable_tcq: bool,
+        pub choose_tcq_per_frame: bool, pub enable_parity_hiding: bool, pub enable_avg_cdf: bool,
+        pub avg_cdf_type: u8, pub separate_uv_delta_q: bool, pub equal_ac_dc_q: bool,
+        pub base_y_dc_delta_q: u8, pub y_dc_delta_q_enabled: bool,
+        pub base_uv_dc_delta_q: u8, pub uv_dc_delta_q_enabled: bool,
+        pub base_uv_ac_delta_q: u8, pub uv_ac_delta_q_enabled: bool,
+    }
+    /// `sequence_filter_config()` (AV2 § 5.4.10 / § 6.4.10).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct SequenceFilterConfig {
+        pub disable_loopfilters_across_tiles: bool, pub enable_cdef: bool, pub enable_gdf: bool,
+        pub gdf_unit_matches_sb_size: bool, pub enable_restoration: bool,
+        pub lr_pc_wiener_disabled: bool, pub lr_wiener_nonsep_disabled: bool,
+        pub lr_uv_pc_wiener_disabled: bool, pub lr_tools_uv_present: bool,
+        pub lr_uv_wiener_nonsep_disabled: bool, pub enable_ccso: bool,
+        pub ccso_unit_matches_sb_size: bool, pub cdef_on_skip_txfm: CdefOnSkipTxfm,
+        pub df_par_bits_minus_2: u8,
+    }
+    /// `sequence_tile_config()` (AV2 § 5.4.2 / § 6.4.2).
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct SequenceTileConfig {
+        pub seq_tile_info_present_flag: bool, pub allow_tile_info_change: Option<bool>,
+        pub params: Option<TileParams>, pub seq_sb_col_starts: std::sync::Arc<[u32]>,
+        pub seq_sb_row_starts: std::sync::Arc<[u32]>,
+    }
 }
-
 impl SequencePartitionConfig {
     /// Returns `get_seq_sb_size()` (AV2 § 5.18.7.6).
     #[inline]
-    #[must_use]
     pub const fn seq_sb_size(&self) -> SuperblockSize {
         if self.use_256x256_superblock {
             SuperblockSize::Block256x256
@@ -62,10 +122,8 @@ impl SequencePartitionConfig {
             SuperblockSize::Block64x64
         }
     }
-
-    /// Derives frame `SbSize` (AV2 § 5.18.2): 256×256 superblocks use 128×128 on intra frames.
+    /// Derives frame `SbSize` (AV2 § 5.18.2).
     #[inline]
-    #[must_use]
     pub const fn frame_sb_size(&self, frame_is_intra: bool) -> SuperblockSize {
         if self.use_256x256_superblock && frame_is_intra {
             SuperblockSize::Block128x128
@@ -74,21 +132,57 @@ impl SequencePartitionConfig {
         }
     }
 }
-
-/// Parses `sequence_partition_config()` (AV2 v1.0.0 § 5.4.3).
+impl SequenceFilterConfig {
+    /// Returns `lr_tools_disable[is_chroma][tool]` for `tool` in `{1, 2}`.
+    #[inline]
+    pub const fn lr_tool_disabled(&self, is_chroma: bool, tool: usize) -> bool {
+        match (is_chroma, tool) {
+            (false, 1) => self.lr_pc_wiener_disabled,
+            (false, 2) => self.lr_wiener_nonsep_disabled,
+            (true, 1) => self.lr_uv_pc_wiener_disabled,
+            (true, 2) => self.lr_uv_wiener_nonsep_disabled,
+            _ => false,
+        }
+    }
+}
+impl SequenceTileConfig {
+    /// Returns the owning Feature ID when tile info is present on a reserved level.
+    pub const fn unimplemented_at(&self) -> Option<&'static str> {
+        if self.seq_tile_info_present_flag && self.params.is_none() {
+            Some("AV2-5.4.2-SEQUENCE-TILE-CONFIG")
+        } else {
+            None
+        }
+    }
+}
+noop_parsers! {
+    /// Parses `sequence_partition_config()` (AV2 § 5.4.3).
+    parse_sequence_partition_config(monochrome: bool, single_picture: bool) -> SequencePartitionConfig => parse_sequence_partition_config_with_reader;
+    /// Parses `sequence_segment_config()` (AV2 § 5.4.4).
+    parse_sequence_segment_config() -> SequenceSegmentConfig => parse_sequence_segment_config_with_reader;
+    /// Parses `sequence_intra_config()` (AV2 § 5.4.5).
+    parse_sequence_intra_config(monochrome: bool) -> SequenceIntraConfig => parse_sequence_intra_config_with_reader;
+    /// Parses `sequence_inter_config()` (AV2 § 5.4.6).
+    parse_sequence_inter_config(single_picture: bool) -> SequenceInterConfig => parse_sequence_inter_config_with_reader;
+    /// Parses `sequence_scc_config()` (AV2 § 5.4.7).
+    parse_sequence_scc_config(single_picture: bool) -> SequenceSccConfig => parse_sequence_scc_config_with_reader;
+    /// Parses `sequence_transform_quant_entropy_config()` (AV2 § 5.4.8).
+    parse_sequence_transform_quant_entropy_config(monochrome: bool, single_picture: bool) -> SequenceTqEntropyConfig => parse_sequence_transform_quant_entropy_config_with_reader;
+    /// Parses `sequence_filter_config()` (AV2 § 5.4.10).
+    parse_sequence_filter_config(single_picture: bool, seq_sb_size: SuperblockSize) -> SequenceFilterConfig => parse_sequence_filter_config_with_reader;
+}
+/// Parses `sequence_tile_config()` (AV2 § 5.4.2).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
-pub fn parse_sequence_partition_config(
+/// Returns descriptor errors or [`Error::UnexpectedEof`] if the payload ends mid-field.
+pub fn parse_sequence_tile_config(
     reader: &mut BitReader<'_>,
-    monochrome: bool,
-    single_picture: bool,
-) -> Result<SequencePartitionConfig> {
+    tile_params_input: TileParamsInput,
+) -> Result<SequenceTileConfig> {
     SyntaxReader::with_noop(reader, |sr| {
-        parse_sequence_partition_config_with_reader(sr, monochrome, single_picture)
+        parse_sequence_tile_config_with_reader(sr, tile_params_input, None)
     })
 }
-
 pub(crate) fn parse_sequence_partition_config_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     monochrome: bool,
@@ -96,64 +190,22 @@ pub(crate) fn parse_sequence_partition_config_with_reader<O: SyntaxObserver>(
 ) -> Result<SequencePartitionConfig> {
     sr.in_struct("sequence_partition_config", Some("5.4.3"), |sr| {
         let mut c = SequencePartitionConfig::default();
-        c.use_256x256_superblock = sr.read_flag("use_256x256_superblock")?;
-        c.use_128x128_superblock = sr.read_flag_or(
-            !c.use_256x256_superblock,
-            "use_128x128_superblock",
-            "use_256x256_superblock",
-            false,
-        )?;
-        c.enable_sdp = sr.read_flag_or(!monochrome, "enable_sdp", "monochrome", false)?;
-        c.enable_extended_sdp = sr.read_flag_or(
-            c.enable_sdp && !single_picture,
-            "enable_extended_sdp",
-            "!(enable_sdp && !single_picture_header_flag)",
-            false,
-        )?;
-        c.enable_ext_partitions = sr.read_flag("enable_ext_partitions")?;
-        c.enable_uneven_4way_partitions = sr.read_flag_or(
-            c.enable_ext_partitions,
-            "enable_uneven_4way_partitions",
-            "!enable_ext_partitions",
-            false,
-        )?;
-        c.reduce_pb_aspect_ratio = sr.read_flag("reduce_pb_aspect_ratio")?;
+        sr_flags! { sr, c; use_256x256_superblock }
+        sr_flag_or! { sr, c.use_128x128_superblock, !c.use_256x256_superblock, "use_256x256_superblock", false }
+        sr_flag_or! { sr, c.enable_sdp, !monochrome, "monochrome", false }
+        sr_flag_or! { sr, c.enable_extended_sdp, c.enable_sdp && !single_picture, "!(enable_sdp && !single_picture_header_flag)", false }
+        sr_flags! { sr, c; enable_ext_partitions }
+        sr_flag_or! { sr, c.enable_uneven_4way_partitions, c.enable_ext_partitions, "!enable_ext_partitions", false }
+        sr_flags! { sr, c; reduce_pb_aspect_ratio }
         c.max_pb_aspect_ratio = if c.reduce_pb_aspect_ratio {
             1u32 << (u32::from(sr.read_bits_u8("max_pb_aspect_ratio_log2_minus_1", 1)?) + 1)
         } else {
-            sr.absent(
-                "max_pb_aspect_ratio_log2_minus_1",
-                "!reduce_pb_aspect_ratio",
-            );
+            sr.absent("max_pb_aspect_ratio_log2_minus_1", "!reduce_pb_aspect_ratio");
             8
         };
         Ok(c)
     })
 }
-
-/// `sequence_segment_config()` (AV2 v1.0.0 § 5.4.4 / § 6.4.4).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SequenceSegmentConfig {
-    /// `enable_ext_seg`.
-    pub enable_ext_seg: bool,
-    /// `MaxSegments` (`16` when extended segmentation is enabled, else `8`).
-    pub max_segments: u8,
-    /// `seq_seg_info_present_flag`.
-    pub seq_seg_info_present_flag: bool,
-    /// `seq_allow_seg_info_change`, present when segment info is signalled.
-    pub seq_allow_seg_info_change: Option<bool>,
-    /// Parsed `seg_info(MaxSegments)` (§ 5.4.9), present when segment info is signalled.
-    pub segment_info: Option<SegmentInfo>,
-}
-
-/// Parses `sequence_segment_config()` (AV2 § 5.4.4), including `seg_info(MaxSegments)` (§ 5.4.9) when `seq_seg_info_present_flag` is set.
-///
-/// # Errors
-/// Returns descriptor errors or [`Error::UnexpectedEof`] if the payload ends mid-field.
-pub fn parse_sequence_segment_config(reader: &mut BitReader<'_>) -> Result<SequenceSegmentConfig> {
-    SyntaxReader::with_noop(reader, |sr| parse_sequence_segment_config_with_reader(sr))
-}
-
 pub(crate) fn parse_sequence_segment_config_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<SequenceSegmentConfig> {
@@ -163,8 +215,10 @@ pub(crate) fn parse_sequence_segment_config_with_reader<O: SyntaxObserver>(
         let seq_seg_info_present_flag = sr.read_flag("seq_seg_info_present_flag")?;
         let (seq_allow_seg_info_change, segment_info) = if seq_seg_info_present_flag {
             let allow = sr.read_flag("seq_allow_seg_info_change")?;
-            let info = parse_seg_info_with_reader(sr, max_segments)?;
-            (Some(allow), Some(info))
+            (
+                Some(allow),
+                Some(parse_seg_info_with_reader(sr, max_segments)?),
+            )
         } else {
             sr.absent("seq_allow_seg_info_change", "!seq_seg_info_present_flag");
             (None, None)
@@ -178,150 +232,19 @@ pub(crate) fn parse_sequence_segment_config_with_reader<O: SyntaxObserver>(
         })
     })
 }
-
-/// `sequence_intra_config()` (AV2 v1.0.0 § 5.4.5 / § 6.4.5).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SequenceIntraConfig {
-    /// `enable_dip`.
-    pub enable_dip: bool,
-    /// `enable_intra_edge_filter`.
-    pub enable_intra_edge_filter: bool,
-    /// `enable_mrls`.
-    pub enable_mrls: bool,
-    /// `enable_cfl_intra`.
-    pub enable_cfl_intra: bool,
-    /// `cfl_ds_filter_index` (inferred `0` for monochrome).
-    pub cfl_ds_filter_index: u8,
-    /// `enable_mhccp`.
-    pub enable_mhccp: bool,
-    /// `enable_ibp`.
-    pub enable_ibp: bool,
-}
-
-/// Parses `sequence_intra_config()` (AV2 v1.0.0 § 5.4.5).
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
-pub fn parse_sequence_intra_config(
-    reader: &mut BitReader<'_>,
-    monochrome: bool,
-) -> Result<SequenceIntraConfig> {
-    SyntaxReader::with_noop(reader, |sr| {
-        parse_sequence_intra_config_with_reader(sr, monochrome)
-    })
-}
-
 pub(crate) fn parse_sequence_intra_config_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     monochrome: bool,
 ) -> Result<SequenceIntraConfig> {
     sr.in_struct("sequence_intra_config", Some("5.4.5"), |sr| {
-        Ok(SequenceIntraConfig {
-            enable_dip: sr.read_flag("enable_dip")?,
-            enable_intra_edge_filter: sr.read_flag("enable_intra_edge_filter")?,
-            enable_mrls: sr.read_flag("enable_mrls")?,
-            enable_cfl_intra: sr.read_flag("enable_cfl_intra")?,
-            cfl_ds_filter_index: sr.read_bits_u8_or(
-                !monochrome,
-                "cfl_ds_filter_index",
-                2,
-                "monochrome",
-                0,
-            )?,
-            enable_mhccp: sr.read_flag("enable_mhccp")?,
-            enable_ibp: sr.read_flag("enable_ibp")?,
-        })
+        let mut c = SequenceIntraConfig::default();
+        sr_flags!(sr, c; enable_dip, enable_intra_edge_filter, enable_mrls, enable_cfl_intra);
+        c.cfl_ds_filter_index =
+            sr.read_bits_u8_or(!monochrome, "cfl_ds_filter_index", 2, "monochrome", 0)?;
+        sr_flags!(sr, c; enable_mhccp, enable_ibp);
+        Ok(c)
     })
 }
-
-/// DRL reordering mode derived from `disable_drl_reorder` / `constrain_drl_reorder` (AV2 § 5.4.6).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DrlReorder {
-    /// `DRL_REORDER_DISABLED`.
-    #[default]
-    Disabled,
-    /// `DRL_REORDER_CONSTRAINT`.
-    Constraint,
-    /// `DRL_REORDER_ALWAYS`.
-    Always,
-}
-
-/// `sequence_inter_config()` (AV2 v1.0.0 § 5.4.6 / § 6.4.6).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct SequenceInterConfig {
-    /// `seq_enabled_motion_modes[INTERINTRA..MOTION_MODES]`; index `0` (`SIMPLE`) is always `0`.
-    pub seq_enabled_motion_modes: [bool; MOTION_MODES],
-    /// `seq_frame_motion_modes_present_flag`.
-    pub seq_frame_motion_modes_present_flag: bool,
-    /// `enable_six_param_warp_delta`.
-    pub enable_six_param_warp_delta: bool,
-    /// `enable_masked_compound`.
-    pub enable_masked_compound: bool,
-    /// `enable_ref_frame_mvs`.
-    pub enable_ref_frame_mvs: bool,
-    /// `reduced_ref_frame_mvs_mode`.
-    pub reduced_ref_frame_mvs_mode: bool,
-    /// `OrderHintBits`.
-    pub order_hint_bits: u8,
-    /// `enable_refmvbank`.
-    pub enable_refmvbank: bool,
-    /// `DrlReorder`.
-    pub drl_reorder: DrlReorder,
-    /// `explicit_ref_frame_map`.
-    pub explicit_ref_frame_map: bool,
-    /// `NumRefFrames`.
-    pub num_ref_frames: u8,
-    /// `long_term_frame_id_bits`.
-    pub long_term_frame_id_bits: u8,
-    /// `seq_max_drl_bits_minus_1` (inferred `0` for single pictures).
-    pub seq_max_drl_bits_minus_1: u32,
-    /// `allow_frame_max_drl_bits` (inferred `0` for single pictures).
-    pub allow_frame_max_drl_bits: bool,
-    /// `seq_max_bvp_drl_bits_minus_1`.
-    pub seq_max_bvp_drl_bits_minus_1: u32,
-    /// `allow_frame_max_bvp_drl_bits`.
-    pub allow_frame_max_bvp_drl_bits: bool,
-    /// `num_same_ref_compound` (inferred `0` for single pictures).
-    pub num_same_ref_compound: u8,
-    /// `enable_tip`.
-    pub enable_tip: bool,
-    /// `EnableTipOutput`.
-    pub enable_tip_output: bool,
-    /// `enable_tip_hole_fill`.
-    pub enable_tip_hole_fill: bool,
-    /// `enable_mv_traj`.
-    pub enable_mv_traj: bool,
-    /// `enable_bawp`.
-    pub enable_bawp: bool,
-    /// `enable_cwp` (inferred `0` for single pictures).
-    pub enable_cwp: bool,
-    /// `enable_imp_msk_bld`.
-    pub enable_imp_msk_bld: bool,
-    /// `enable_df_sub_pu` (inferred `0` for single pictures).
-    pub enable_df_sub_pu: bool,
-    /// `enable_tip_explicit_qp`.
-    pub enable_tip_explicit_qp: bool,
-    /// `enable_opfl_refine` (`REFINE_NONE` = `0` for single pictures).
-    pub enable_opfl_refine: u8,
-    /// `enable_refinemv` (inferred `0` for single pictures).
-    pub enable_refinemv: bool,
-    /// `enable_tip_refinemv`.
-    pub enable_tip_refinemv: bool,
-    /// `enable_bru` (inferred `0` for single pictures).
-    pub enable_bru: bool,
-    /// `enable_adaptive_mvd` (inferred `0` for single pictures).
-    pub enable_adaptive_mvd: bool,
-    /// `enable_mvd_sign_derive` (inferred `0` for single pictures).
-    pub enable_mvd_sign_derive: bool,
-    /// `enable_flex_mvres` (inferred `0` for single pictures).
-    pub enable_flex_mvres: bool,
-    /// `enable_global_motion`.
-    pub enable_global_motion: bool,
-    /// `enable_short_refresh_frame_flags` (inferred `0` for single pictures).
-    pub enable_short_refresh_frame_flags: bool,
-}
-
 fn read_two_flag_mode<O: SyntaxObserver, T>(
     sr: &mut SyntaxReader<'_, '_, O>,
     first: &'static str,
@@ -339,7 +262,6 @@ fn read_two_flag_mode<O: SyntaxObserver, T>(
         Ok(on_neither)
     }
 }
-
 fn read_drl_reorder<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result<DrlReorder> {
     read_two_flag_mode(
         sr,
@@ -350,151 +272,62 @@ fn read_drl_reorder<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Resu
         DrlReorder::Always,
     )
 }
-
-/// Parses `sequence_inter_config()` (AV2 v1.0.0 § 5.4.6).
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`] or descriptor errors if the payload is malformed.
-pub fn parse_sequence_inter_config(
-    reader: &mut BitReader<'_>,
-    single_picture: bool,
-) -> Result<SequenceInterConfig> {
-    SyntaxReader::with_noop(reader, |sr| {
-        parse_sequence_inter_config_with_reader(sr, single_picture)
-    })
-}
-
 pub(crate) fn parse_sequence_inter_config_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     single_picture: bool,
 ) -> Result<SequenceInterConfig> {
     sr.in_struct("sequence_inter_config", Some("5.4.6"), |sr| {
-        let mut config = SequenceInterConfig {
-            num_ref_frames: 2,
-            ..SequenceInterConfig::default()
-        };
+        let mut c = SequenceInterConfig { num_ref_frames: 2, ..SequenceInterConfig::default() };
         if single_picture {
-            config.enable_refmvbank = sr.read_flag("enable_refmvbank")?;
-            config.drl_reorder = read_drl_reorder(sr)?;
-            config.seq_max_bvp_drl_bits_minus_1 =
+            sr_flags!(sr, c; enable_refmvbank);
+            c.drl_reorder = read_drl_reorder(sr)?;
+            c.seq_max_bvp_drl_bits_minus_1 =
                 sr.read_ns("seq_max_bvp_drl_bits_minus_1", MAX_REF_BV_STACK_SIZE - 1)?;
-            config.allow_frame_max_bvp_drl_bits = sr.read_flag("allow_frame_max_bvp_drl_bits")?;
-            config.enable_bawp = sr.read_flag("enable_bawp")?;
-            return Ok(config);
+            sr_flags!(sr, c; allow_frame_max_bvp_drl_bits, enable_bawp);
+            return Ok(c);
         }
         let mut motion_mode_enabled = false;
         for mode in INTERINTRA..MOTION_MODES {
-            let enabled =
-                sr.in_loop_item("mode", mode, |sr| sr.read_flag("seq_enabled_motion_modes"))?;
-            config.seq_enabled_motion_modes[mode] = enabled;
+            let enabled = sr.in_loop_item("mode", mode, |sr| sr.read_flag("seq_enabled_motion_modes"))?;
+            c.seq_enabled_motion_modes[mode] = enabled;
             motion_mode_enabled |= enabled;
         }
-        config.seq_frame_motion_modes_present_flag = sr.read_flag_or(
-            motion_mode_enabled,
-            "seq_frame_motion_modes_present_flag",
-            "!motion_mode_enabled",
-            false,
-        )?;
-        config.enable_six_param_warp_delta = sr.read_flag_or(
-            config.seq_enabled_motion_modes[DELTAWARP],
-            "enable_six_param_warp_delta",
-            "!seq_enabled_motion_modes[DELTAWARP]",
-            false,
-        )?;
-        config.enable_masked_compound = sr.read_flag("enable_masked_compound")?;
-        config.enable_ref_frame_mvs = sr.read_flag("enable_ref_frame_mvs")?;
-        config.reduced_ref_frame_mvs_mode = sr.read_flag_or(
-            config.enable_ref_frame_mvs,
-            "reduced_ref_frame_mvs_mode",
-            "!enable_ref_frame_mvs",
-            false,
-        )?;
-        let order_hint_bits_minus_1 = sr.read_bits_u8("order_hint_bits_minus_1", 4)?;
-        config.order_hint_bits = order_hint_bits_minus_1 + 1;
-        config.enable_refmvbank = sr.read_flag("enable_refmvbank")?;
-        config.drl_reorder = read_drl_reorder(sr)?;
-        config.explicit_ref_frame_map = sr.read_flag("explicit_ref_frame_map")?;
-        let explicit_num_ref_frames = sr.read_flag("explicit_num_ref_frames")?;
-        config.num_ref_frames = if explicit_num_ref_frames {
+        sr_flag_or! { sr, c.seq_frame_motion_modes_present_flag, motion_mode_enabled, "!motion_mode_enabled", false }
+        sr_flag_or! { sr, c.enable_six_param_warp_delta, c.seq_enabled_motion_modes[DELTAWARP], "!seq_enabled_motion_modes[DELTAWARP]", false }
+        sr_flags! { sr, c; enable_masked_compound, enable_ref_frame_mvs }
+        sr_flag_or! { sr, c.reduced_ref_frame_mvs_mode, c.enable_ref_frame_mvs, "!enable_ref_frame_mvs", false }
+        c.order_hint_bits = sr.read_bits_u8("order_hint_bits_minus_1", 4)? + 1;
+        sr_flags! { sr, c; enable_refmvbank }
+        c.drl_reorder = read_drl_reorder(sr)?;
+        sr_flags! { sr, c; explicit_ref_frame_map }
+        c.num_ref_frames = if sr.read_flag("explicit_num_ref_frames")? {
             sr.read_bits_u8("num_ref_frames_minus_1", 4)? + 1
         } else {
             sr.inferred_u64("num_ref_frames_minus_1", "!explicit_num_ref_frames", 7);
             8
         };
-        config.long_term_frame_id_bits = sr.read_bits_u8("long_term_frame_id_bits", 3)?;
-        config.seq_max_drl_bits_minus_1 =
-            sr.read_ns("seq_max_drl_bits_minus_1", MAX_REF_MV_STACK_SIZE - 1)?;
-        config.allow_frame_max_drl_bits = sr.read_flag("allow_frame_max_drl_bits")?;
-        config.seq_max_bvp_drl_bits_minus_1 =
-            sr.read_ns("seq_max_bvp_drl_bits_minus_1", MAX_REF_BV_STACK_SIZE - 1)?;
-        config.allow_frame_max_bvp_drl_bits = sr.read_flag("allow_frame_max_bvp_drl_bits")?;
-        config.num_same_ref_compound = sr.read_bits_u8("num_same_ref_compound", 2)?;
-        config.enable_tip = sr.read_flag("enable_tip")?;
-        if config.enable_tip {
-            let disable_tip_output = sr.read_flag("disable_tip_output")?;
-            config.enable_tip_output = !disable_tip_output;
-            config.enable_tip_hole_fill = sr.read_flag("enable_tip_hole_fill")?;
+        sr_u8! { sr, c.long_term_frame_id_bits, 3 }
+        c.seq_max_drl_bits_minus_1 = sr.read_ns("seq_max_drl_bits_minus_1", MAX_REF_MV_STACK_SIZE - 1)?;
+        sr_flags! { sr, c; allow_frame_max_drl_bits }
+        c.seq_max_bvp_drl_bits_minus_1 = sr.read_ns("seq_max_bvp_drl_bits_minus_1", MAX_REF_BV_STACK_SIZE - 1)?;
+        sr_flags! { sr, c; allow_frame_max_bvp_drl_bits }
+        sr_u8! { sr, c.num_same_ref_compound, 2 }
+        sr_flags! { sr, c; enable_tip }
+        if c.enable_tip {
+            c.enable_tip_output = !sr.read_flag("disable_tip_output")?;
+            sr_flags! { sr, c; enable_tip_hole_fill }
         } else {
-            sr.inferred_bools(
-                "!enable_tip",
-                &[
-                    ("disable_tip_output", true),
-                    ("enable_tip_hole_fill", false),
-                ],
-            );
+            sr.inferred_bools("!enable_tip", &[("disable_tip_output", true), ("enable_tip_hole_fill", false)]);
         }
-        config.enable_mv_traj = sr.read_flag("enable_mv_traj")?;
-        config.enable_bawp = sr.read_flag("enable_bawp")?;
-        config.enable_cwp = sr.read_flag("enable_cwp")?;
-        config.enable_imp_msk_bld = sr.read_flag("enable_imp_msk_bld")?;
-        config.enable_df_sub_pu = sr.read_flag("enable_df_sub_pu")?;
-        config.enable_tip_explicit_qp = sr.read_flag_or(
-            config.enable_tip_output && config.enable_df_sub_pu,
-            "enable_tip_explicit_qp",
-            "!(EnableTipOutput && enable_df_sub_pu)",
-            false,
-        )?;
-        config.enable_opfl_refine = sr.read_bits_u8("enable_opfl_refine", 2)?;
-        config.enable_refinemv = sr.read_flag("enable_refinemv")?;
-        config.enable_tip_refinemv = sr.read_flag_or(
-            config.enable_tip && (config.enable_opfl_refine != 0 || config.enable_refinemv),
-            "enable_tip_refinemv",
-            "!(enable_tip && (enable_opfl_refine != 0 || enable_refinemv))",
-            false,
-        )?;
-        config.enable_bru = sr.read_flag("enable_bru")?;
-        config.enable_adaptive_mvd = sr.read_flag("enable_adaptive_mvd")?;
-        config.enable_mvd_sign_derive = sr.read_flag("enable_mvd_sign_derive")?;
-        config.enable_flex_mvres = sr.read_flag("enable_flex_mvres")?;
-        config.enable_global_motion = sr.read_flag("enable_global_motion")?;
-        config.enable_short_refresh_frame_flags =
-            sr.read_flag("enable_short_refresh_frame_flags")?;
-        Ok(config)
+        sr_flags! { sr, c; enable_mv_traj, enable_bawp, enable_cwp, enable_imp_msk_bld, enable_df_sub_pu }
+        sr_flag_or! { sr, c.enable_tip_explicit_qp, c.enable_tip_output && c.enable_df_sub_pu, "!(EnableTipOutput && enable_df_sub_pu)", false }
+        sr_u8! { sr, c.enable_opfl_refine, 2 }
+        sr_flags! { sr, c; enable_refinemv }
+        sr_flag_or! { sr, c.enable_tip_refinemv, c.enable_tip && (c.enable_opfl_refine != 0 || c.enable_refinemv), "!(enable_tip && (enable_opfl_refine != 0 || enable_refinemv))", false }
+        sr_flags! { sr, c; enable_bru, enable_adaptive_mvd, enable_mvd_sign_derive, enable_flex_mvres, enable_global_motion, enable_short_refresh_frame_flags }
+        Ok(c)
     })
 }
-
-/// `sequence_scc_config()` (AV2 v1.0.0 § 5.4.7 / § 6.4.7).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SequenceSccConfig {
-    /// `seq_force_screen_content_tools` (`SELECT_SCREEN_CONTENT_TOOLS` = 2 when chosen).
-    pub seq_force_screen_content_tools: u8,
-    /// `seq_force_integer_mv` (`SELECT_INTEGER_MV` = 2 when chosen).
-    pub seq_force_integer_mv: u8,
-}
-
-/// Parses `sequence_scc_config()` (AV2 v1.0.0 § 5.4.7).
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
-pub fn parse_sequence_scc_config(
-    reader: &mut BitReader<'_>,
-    single_picture: bool,
-) -> Result<SequenceSccConfig> {
-    SyntaxReader::with_noop(reader, |sr| {
-        parse_sequence_scc_config_with_reader(sr, single_picture)
-    })
-}
-
 pub(crate) fn parse_sequence_scc_config_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     single_picture: bool,
@@ -516,18 +349,18 @@ pub(crate) fn parse_sequence_scc_config_with_reader<O: SyntaxObserver>(
                 seq_force_integer_mv: SELECT_INTEGER_MV,
             });
         }
-        let seq_choose_scc = sr.read_flag("seq_choose_screen_content_tools")?;
+        let choose_scc = sr.read_flag("seq_choose_screen_content_tools")?;
         let seq_force_screen_content_tools = sr.read_bits_u8_or(
-            !seq_choose_scc,
+            !choose_scc,
             "seq_force_screen_content_tools",
             1,
             "seq_choose_screen_content_tools",
             SELECT_SCREEN_CONTENT_TOOLS,
         )?;
         let seq_force_integer_mv = if seq_force_screen_content_tools > 0 {
-            let seq_choose_imv = sr.read_flag("seq_choose_integer_mv")?;
+            let choose_imv = sr.read_flag("seq_choose_integer_mv")?;
             sr.read_bits_u8_or(
-                !seq_choose_imv,
+                !choose_imv,
                 "seq_force_integer_mv",
                 1,
                 "seq_choose_integer_mv",
@@ -547,221 +380,55 @@ pub(crate) fn parse_sequence_scc_config_with_reader<O: SyntaxObserver>(
         })
     })
 }
-
-/// `sequence_transform_quant_entropy_config()` (AV2 v1.0.0 § 5.4.8 / § 6.4.8).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct SequenceTqEntropyConfig {
-    /// `enable_fsc`.
-    pub enable_fsc: bool,
-    /// `enable_idtx_intra` (inferred `1` when `enable_fsc`).
-    pub enable_idtx_intra: bool,
-    /// `enable_intra_ist`.
-    pub enable_intra_ist: bool,
-    /// `enable_inter_ist`.
-    pub enable_inter_ist: bool,
-    /// `enable_chroma_dctonly` (inferred `0` for monochrome).
-    pub enable_chroma_dctonly: bool,
-    /// `enable_inter_ddt` (only signalled for non-single-picture headers).
-    pub enable_inter_ddt: bool,
-    /// `reduced_tx_part_set`.
-    pub reduced_tx_part_set: bool,
-    /// `enable_cctx` (inferred `0` for monochrome).
-    pub enable_cctx: bool,
-    /// `enable_tcq`.
-    pub enable_tcq: bool,
-    /// `choose_tcq_per_frame`.
-    pub choose_tcq_per_frame: bool,
-    /// `enable_parity_hiding`.
-    pub enable_parity_hiding: bool,
-    /// `enable_avg_cdf` (inferred `1` for single pictures).
-    pub enable_avg_cdf: bool,
-    /// `avg_cdf_type` (inferred `1` for single pictures, `0` when averaging disabled).
-    pub avg_cdf_type: u8,
-    /// `separate_uv_delta_q` (inferred `0` for monochrome).
-    pub separate_uv_delta_q: bool,
-    /// `equal_ac_dc_q`.
-    pub equal_ac_dc_q: bool,
-    /// `base_y_dc_delta_q` (raw 5-bit field, only present when `!equal_ac_dc_q`).
-    pub base_y_dc_delta_q: u8,
-    /// `y_dc_delta_q_enabled`.
-    pub y_dc_delta_q_enabled: bool,
-    /// `base_uv_dc_delta_q` (chroma only; the raw 5-bit field when `!equal_ac_dc_q`, otherwise mirrored from `base_uv_ac_delta_q` per AV2 § 5.4.8).
-    pub base_uv_dc_delta_q: u8,
-    /// `uv_dc_delta_q_enabled`.
-    pub uv_dc_delta_q_enabled: bool,
-    /// `base_uv_ac_delta_q` (raw 5-bit field, chroma only).
-    pub base_uv_ac_delta_q: u8,
-    /// `uv_ac_delta_q_enabled`.
-    pub uv_ac_delta_q_enabled: bool,
-}
-
-/// Parses `sequence_transform_quant_entropy_config()` (AV2 v1.0.0 § 5.4.8).
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
-pub fn parse_sequence_transform_quant_entropy_config(
-    reader: &mut BitReader<'_>,
-    monochrome: bool,
-    single_picture: bool,
-) -> Result<SequenceTqEntropyConfig> {
-    SyntaxReader::with_noop(reader, |sr| {
-        parse_sequence_transform_quant_entropy_config_with_reader(sr, monochrome, single_picture)
-    })
-}
-
 pub(crate) fn parse_sequence_transform_quant_entropy_config_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     monochrome: bool,
     single_picture: bool,
 ) -> Result<SequenceTqEntropyConfig> {
-    sr.in_struct(
-        "sequence_transform_quant_entropy_config",
-        Some("5.4.8"),
-        |sr| {
-            let mut c = SequenceTqEntropyConfig::default();
-            c.enable_fsc = sr.read_flag("enable_fsc")?;
-            c.enable_idtx_intra =
-                sr.read_flag_or(!c.enable_fsc, "enable_idtx_intra", "enable_fsc", true)?;
-            c.enable_intra_ist = sr.read_flag("enable_intra_ist")?;
-            c.enable_inter_ist = sr.read_flag("enable_inter_ist")?;
-            c.enable_chroma_dctonly =
-                sr.read_flag_or(!monochrome, "enable_chroma_dctonly", "monochrome", false)?;
-            c.enable_inter_ddt = sr.read_flag_or(
-                !single_picture,
-                "enable_inter_ddt",
-                "single_picture_header_flag",
-                false,
-            )?;
-            c.reduced_tx_part_set = sr.read_flag("reduced_tx_part_set")?;
-            c.enable_cctx = sr.read_flag_or(!monochrome, "enable_cctx", "monochrome", false)?;
-            c.enable_tcq = sr.read_flag("enable_tcq")?;
-            c.choose_tcq_per_frame = sr.read_flag_or(
-                c.enable_tcq && !single_picture,
-                "choose_tcq_per_frame",
-                "!(enable_tcq && !single_picture_header_flag)",
-                false,
-            )?;
-            c.enable_parity_hiding = sr.read_flag_or(
-                !c.enable_tcq || c.choose_tcq_per_frame,
-                "enable_parity_hiding",
-                "enable_tcq && !choose_tcq_per_frame",
-                false,
-            )?;
-            if single_picture {
-                sr.inferred_bool("enable_avg_cdf", "single_picture_header_flag", true);
-                sr.inferred_u64("avg_cdf_type", "single_picture_header_flag", 1);
-                (c.enable_avg_cdf, c.avg_cdf_type) = (true, 1);
-            } else {
-                c.enable_avg_cdf = sr.read_flag("enable_avg_cdf")?;
-                c.avg_cdf_type =
-                    sr.read_bits_u8_or(c.enable_avg_cdf, "avg_cdf_type", 1, "!enable_avg_cdf", 0)?;
-            }
-            c.separate_uv_delta_q =
-                sr.read_flag_or(!monochrome, "separate_uv_delta_q", "monochrome", false)?;
-            c.equal_ac_dc_q = sr.read_flag("equal_ac_dc_q")?;
-            if !c.equal_ac_dc_q {
-                c.base_y_dc_delta_q = sr.read_bits_u8("base_y_dc_delta_q", 5)?;
-                c.y_dc_delta_q_enabled = sr.read_flag("y_dc_delta_q_enabled")?;
-            } else {
-                sr.inferred_u64("base_y_dc_delta_q", "equal_ac_dc_q", 0);
-                sr.inferred_bool("y_dc_delta_q_enabled", "equal_ac_dc_q", false);
-            }
-            if !monochrome {
-                if !c.equal_ac_dc_q {
-                    c.base_uv_dc_delta_q = sr.read_bits_u8("base_uv_dc_delta_q", 5)?;
-                    c.uv_dc_delta_q_enabled = sr.read_flag("uv_dc_delta_q_enabled")?;
-                }
-                c.base_uv_ac_delta_q = sr.read_bits_u8("base_uv_ac_delta_q", 5)?;
-                c.uv_ac_delta_q_enabled = sr.read_flag("uv_ac_delta_q_enabled")?;
-                if c.equal_ac_dc_q {
-                    c.base_uv_dc_delta_q = c.base_uv_ac_delta_q;
-                    sr.inferred_u64(
-                        "base_uv_dc_delta_q",
-                        "equal_ac_dc_q",
-                        u64::from(c.base_uv_dc_delta_q),
-                    );
-                }
-            }
-            Ok(c)
-        },
-    )
-}
-
-/// `CdefOnSkipTxfm` mode derived in `sequence_filter_config()` (AV2 § 5.4.10).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum CdefOnSkipTxfm {
-    /// `CDEF_ON_SKIP_TXFM_ADAPTIVE`.
-    #[default]
-    Adaptive,
-    /// `CDEF_ON_SKIP_TXFM_ALWAYS_ON`.
-    AlwaysOn,
-    /// `CDEF_ON_SKIP_TXFM_DISABLED`.
-    Disabled,
-}
-
-/// `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10 / § 6.4.10).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SequenceFilterConfig {
-    /// `disable_loopfilters_across_tiles`.
-    pub disable_loopfilters_across_tiles: bool,
-    /// `enable_cdef`.
-    pub enable_cdef: bool,
-    /// `enable_gdf`.
-    pub enable_gdf: bool,
-    /// `gdf_unit_matches_sb_size` (only signalled when GDF is on and superblocks are 64×64).
-    pub gdf_unit_matches_sb_size: bool,
-    /// `enable_restoration`.
-    pub enable_restoration: bool,
-    /// `lr_tools_disable[0][RESTORE_PC_WIENER]`.
-    pub lr_pc_wiener_disabled: bool,
-    /// `lr_tools_disable[0][RESTORE_WIENER_NONSEP]`.
-    pub lr_wiener_nonsep_disabled: bool,
-    /// `lr_tools_disable[1][RESTORE_PC_WIENER]` (inferred `1`/`true` when restoration is enabled).
-    pub lr_uv_pc_wiener_disabled: bool,
-    /// `lr_tools_uv_present`.
-    pub lr_tools_uv_present: bool,
-    /// `lr_tools_disable[1][RESTORE_WIENER_NONSEP]`.
-    pub lr_uv_wiener_nonsep_disabled: bool,
-    /// `enable_ccso`.
-    pub enable_ccso: bool,
-    /// `ccso_unit_matches_sb_size`.
-    pub ccso_unit_matches_sb_size: bool,
-    /// `CdefOnSkipTxfm`.
-    pub cdef_on_skip_txfm: CdefOnSkipTxfm,
-    /// `df_par_bits_minus_2`.
-    pub df_par_bits_minus_2: u8,
-}
-
-impl SequenceFilterConfig {
-    /// Returns `lr_tools_disable[is_chroma][tool]` for `tool` in `{1 (PC_WIENER), 2 (WIENER_NONSEP)}`.
-    #[inline]
-    #[must_use]
-    pub const fn lr_tool_disabled(&self, is_chroma: bool, tool: usize) -> bool {
-        match (is_chroma, tool) {
-            (false, 1) => self.lr_pc_wiener_disabled,
-            (false, 2) => self.lr_wiener_nonsep_disabled,
-            (true, 1) => self.lr_uv_pc_wiener_disabled,
-            (true, 2) => self.lr_uv_wiener_nonsep_disabled,
-            _ => false,
+    sr.in_struct("sequence_transform_quant_entropy_config", Some("5.4.8"), |sr| {
+        let mut c = SequenceTqEntropyConfig::default();
+        sr_flags! { sr, c; enable_fsc }
+        sr_flag_or! { sr, c.enable_idtx_intra, !c.enable_fsc, "enable_fsc", true }
+        sr_flags! { sr, c; enable_intra_ist, enable_inter_ist }
+        sr_flag_or! { sr, c.enable_chroma_dctonly, !monochrome, "monochrome", false }
+        sr_flag_or! { sr, c.enable_inter_ddt, !single_picture, "single_picture_header_flag", false }
+        sr_flags! { sr, c; reduced_tx_part_set }
+        sr_flag_or! { sr, c.enable_cctx, !monochrome, "monochrome", false }
+        sr_flags! { sr, c; enable_tcq }
+        sr_flag_or! { sr, c.choose_tcq_per_frame, c.enable_tcq && !single_picture, "!(enable_tcq && !single_picture_header_flag)", false }
+        sr_flag_or! { sr, c.enable_parity_hiding, !c.enable_tcq || c.choose_tcq_per_frame, "enable_tcq && !choose_tcq_per_frame", false }
+        if single_picture {
+            sr.inferred_bool("enable_avg_cdf", "single_picture_header_flag", true);
+            sr.inferred_u64("avg_cdf_type", "single_picture_header_flag", 1);
+            (c.enable_avg_cdf, c.avg_cdf_type) = (true, 1);
+        } else {
+            sr_flags!(sr, c; enable_avg_cdf);
+            c.avg_cdf_type = sr.read_bits_u8_or(c.enable_avg_cdf, "avg_cdf_type", 1, "!enable_avg_cdf", 0)?;
         }
-    }
-}
-
-/// Parses `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10).
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
-pub fn parse_sequence_filter_config(
-    reader: &mut BitReader<'_>,
-    single_picture: bool,
-    seq_sb_size: SuperblockSize,
-) -> Result<SequenceFilterConfig> {
-    SyntaxReader::with_noop(reader, |sr| {
-        parse_sequence_filter_config_with_reader(sr, single_picture, seq_sb_size)
+        sr_flag_or!(sr, c.separate_uv_delta_q, !monochrome, "monochrome", false);
+        sr_flags!(sr, c; equal_ac_dc_q);
+        if !c.equal_ac_dc_q {
+            sr_u8!(sr, c.base_y_dc_delta_q, 5);
+            sr_flags!(sr, c; y_dc_delta_q_enabled);
+        } else {
+            sr.inferred_u64("base_y_dc_delta_q", "equal_ac_dc_q", 0);
+            sr.inferred_bool("y_dc_delta_q_enabled", "equal_ac_dc_q", false);
+        }
+        if !monochrome {
+            if !c.equal_ac_dc_q {
+                sr_u8!(sr, c.base_uv_dc_delta_q, 5);
+                sr_flags!(sr, c; uv_dc_delta_q_enabled);
+            }
+            sr_u8!(sr, c.base_uv_ac_delta_q, 5);
+            sr_flags!(sr, c; uv_ac_delta_q_enabled);
+            if c.equal_ac_dc_q {
+                c.base_uv_dc_delta_q = c.base_uv_ac_delta_q;
+                sr.inferred_u64("base_uv_dc_delta_q", "equal_ac_dc_q", u64::from(c.base_uv_dc_delta_q));
+            }
+        }
+        Ok(c)
     })
 }
-
 pub(crate) fn parse_sequence_filter_config_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     single_picture: bool,
@@ -769,22 +436,14 @@ pub(crate) fn parse_sequence_filter_config_with_reader<O: SyntaxObserver>(
 ) -> Result<SequenceFilterConfig> {
     sr.in_struct("sequence_filter_config", Some("5.4.10"), |sr| {
         let mut c = SequenceFilterConfig::default();
-        c.disable_loopfilters_across_tiles = sr.read_flag("disable_loopfilters_across_tiles")?;
-        c.enable_cdef = sr.read_flag("enable_cdef")?;
-        c.enable_gdf = sr.read_flag("enable_gdf")?;
-        c.gdf_unit_matches_sb_size = sr.read_flag_or(
-            c.enable_gdf && seq_sb_size == SuperblockSize::Block64x64,
-            "gdf_unit_matches_sb_size",
-            "!(enable_gdf && SeqSbSize == BLOCK_64X64)",
-            false,
-        )?;
-        c.enable_restoration = sr.read_flag("enable_restoration")?;
+        sr_flags! { sr, c; disable_loopfilters_across_tiles, enable_cdef, enable_gdf }
+        sr_flag_or! { sr, c.gdf_unit_matches_sb_size, c.enable_gdf && seq_sb_size == SuperblockSize::Block64x64, "!(enable_gdf && SeqSbSize == BLOCK_64X64)", false }
+        sr_flags! { sr, c; enable_restoration }
         c.lr_uv_pc_wiener_disabled = c.enable_restoration;
         if c.enable_restoration {
             c.lr_pc_wiener_disabled = sr.read_flag("lr_tools_disable[0][RESTORE_PC_WIENER]")?;
-            c.lr_wiener_nonsep_disabled =
-                sr.read_flag("lr_tools_disable[0][RESTORE_WIENER_NONSEP]")?;
-            c.lr_tools_uv_present = sr.read_flag("lr_tools_uv_present")?;
+            c.lr_wiener_nonsep_disabled = sr.read_flag("lr_tools_disable[0][RESTORE_WIENER_NONSEP]")?;
+            sr_flags!(sr, c; lr_tools_uv_present);
             c.lr_uv_wiener_nonsep_disabled = sr.read_flag_or(
                 c.lr_tools_uv_present,
                 "lr_tools_disable[1][RESTORE_WIENER_NONSEP]",
@@ -792,13 +451,8 @@ pub(crate) fn parse_sequence_filter_config_with_reader<O: SyntaxObserver>(
                 c.lr_wiener_nonsep_disabled,
             )?;
         }
-        c.enable_ccso = sr.read_flag("enable_ccso")?;
-        c.ccso_unit_matches_sb_size = sr.read_flag_or(
-            c.enable_ccso,
-            "ccso_unit_matches_sb_size",
-            "!enable_ccso",
-            false,
-        )?;
+        sr_flags!(sr, c; enable_ccso);
+        sr_flag_or!(sr, c.ccso_unit_matches_sb_size, c.enable_ccso, "!enable_ccso", false);
         c.cdef_on_skip_txfm = if single_picture {
             sr.absent("cdef_on_skip_txfm_always_on", "single_picture_header_flag");
             CdefOnSkipTxfm::Adaptive
@@ -812,92 +466,42 @@ pub(crate) fn parse_sequence_filter_config_with_reader<O: SyntaxObserver>(
                 CdefOnSkipTxfm::Adaptive,
             )?
         };
-        c.df_par_bits_minus_2 = sr.read_bits_u8("df_par_bits_minus_2", 2)?;
+        sr_u8!(sr, c.df_par_bits_minus_2, 2);
         Ok(c)
     })
 }
-
-/// `sequence_tile_config()` (AV2 v1.0.0 § 5.4.2 / § 6.4.2).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SequenceTileConfig {
-    /// `seq_tile_info_present_flag`.
-    pub seq_tile_info_present_flag: bool,
-    /// `allow_tile_info_change`, present when tile info is signalled.
-    pub allow_tile_info_change: Option<bool>,
-    /// Parsed `tile_params()` (§ 5.18.7.3), present when tile info is signalled and the sequence level is not reserved.
-    pub params: Option<TileParams>,
-    /// `SeqSbColStarts[0..SeqTileCols]` (AV2 § 5.4.2: the `sbColStarts` returned by the `tile_params()` call at mirror `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2` :654-656). Recorded at parse time so the frame § 5.18.7.4 non-uniform `reuse_tile_params()` branch can rebuild the layout. Empty when tile info is not signalled or the level is reserved (no parsed [`Self::params`]). Bounded by `MAX_TILE_COLS`.
-    pub seq_sb_col_starts: std::sync::Arc<[u32]>,
-    /// `SeqSbRowStarts[0..SeqTileRows]` (AV2 § 5.4.2; the `sbRowStarts` companion of [`Self::seq_sb_col_starts`]).
-    pub seq_sb_row_starts: std::sync::Arc<[u32]>,
-}
-
-impl SequenceTileConfig {
-    /// Returns the owning Feature ID if tile info is present but `tile_params()` could not be parsed because `seq_level_idx` is a reserved (non-conformant) level with no defined tile bit layout. `None` for any valid sequence header.
-    #[must_use]
-    pub const fn unimplemented_at(&self) -> Option<&'static str> {
-        if self.seq_tile_info_present_flag && self.params.is_none() {
-            Some("AV2-5.4.2-SEQUENCE-TILE-CONFIG")
-        } else {
-            None
-        }
-    }
-}
-
-/// Parses `sequence_tile_config()` (AV2 § 5.4.2), including `tile_params()` (§ 5.18.7.3) when `seq_tile_info_present_flag` is set.
-///
-/// # Errors
-/// Returns descriptor errors or [`Error::UnexpectedEof`] if the payload ends mid-field.
-pub fn parse_sequence_tile_config(
-    reader: &mut BitReader<'_>,
-    tile_params_input: TileParamsInput,
-) -> Result<SequenceTileConfig> {
-    SyntaxReader::with_noop(reader, |sr| {
-        parse_sequence_tile_config_with_reader(sr, tile_params_input, None)
-    })
-}
-
 pub(crate) fn parse_sequence_tile_config_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     tile_params_input: TileParamsInput,
     previous: Option<&SequenceTileConfig>,
 ) -> Result<SequenceTileConfig> {
     sr.in_struct("sequence_tile_config", Some("5.4.2"), |sr| {
-        let seq_tile_info_present_flag = sr.read_flag("seq_tile_info_present_flag")?;
-        if !seq_tile_info_present_flag {
+        if !sr.read_flag("seq_tile_info_present_flag")? {
             sr.absent("allow_tile_info_change", "!seq_tile_info_present_flag");
             return Ok(SequenceTileConfig::default());
         }
         let allow_tile_info_change = sr.read_flag("allow_tile_info_change")?;
-        let (params, seq_sb_col_starts, seq_sb_row_starts) =
-            match parse_tile_layout_with_reader(sr, tile_params_input) {
-                Ok(layout) => (
-                    Some(layout.params),
-                    layout.sb_col_starts,
-                    layout.sb_row_starts,
-                ),
-                Err(Error::Unimplemented { .. }) => (
-                    None,
-                    crate::tile::TileStarts::default(),
-                    crate::tile::TileStarts::default(),
-                ),
-                Err(error) => return Err(error),
-            };
-        let starts = |values: &[u32], prior: Option<&std::sync::Arc<[u32]>>| {
+        let (params, cols, rows) = match parse_tile_layout_with_reader(sr, tile_params_input) {
+            Ok(l) => (Some(l.params), l.sb_col_starts, l.sb_row_starts),
+            Err(Error::Unimplemented { .. }) => (
+                None,
+                crate::tile::TileStarts::default(),
+                crate::tile::TileStarts::default(),
+            ),
+            Err(e) => return Err(e),
+        };
+        let starts = |v: &[u32], prior: Option<&std::sync::Arc<[u32]>>| {
             prior
-                .filter(|old| old.as_ref() == values)
+                .filter(|old| old.as_ref() == v)
                 .cloned()
-                .unwrap_or_else(|| std::sync::Arc::from(values))
+                .unwrap_or_else(|| std::sync::Arc::from(v))
         };
         Ok(SequenceTileConfig {
             seq_tile_info_present_flag: true,
             allow_tile_info_change: Some(allow_tile_info_change),
             params,
-            seq_sb_col_starts: starts(&seq_sb_col_starts, previous.map(|p| &p.seq_sb_col_starts)),
-            seq_sb_row_starts: starts(&seq_sb_row_starts, previous.map(|p| &p.seq_sb_row_starts)),
+            seq_sb_col_starts: starts(&cols, previous.map(|p| &p.seq_sb_col_starts)),
+            seq_sb_row_starts: starts(&rows, previous.map(|p| &p.seq_sb_row_starts)),
         })
     })
 }
-
-/// The largest `NumRefFrames` a sequence header can signal (AV2 v1.0.0 § 5.5.2): `num_ref_frames_minus_1` is `f(4)`, so the reference store never holds more than sixteen slots.
-pub const MAX_REF_FRAMES: usize = 16;

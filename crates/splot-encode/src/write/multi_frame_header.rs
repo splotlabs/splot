@@ -4,9 +4,9 @@
 //! The `multi_frame_header_obu()` writer (AV2 v1.0.0 § 5.7, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-7`) — the inverse of [`splot_core::hls::parse_multi_frame_header`].
 
 use crate::write::guard::{WriteResult, err_mfh as non_canonical};
+use crate::write::segment::write_seg_info;
 use splot_core::hls::{MfhFrameSize, MultiFrameHeader};
 use splot_core::write::BitWriter;
-use splot_core::write::segment::write_seg_info;
 
 const FRAME_SIZE_BITS_F4: u32 = 4;
 const EXT_SEG_NUM_SEGMENTS: u8 = 16;

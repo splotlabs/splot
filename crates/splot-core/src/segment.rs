@@ -1,35 +1,26 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 `seg_info(numSegments)` segment-information syntax (AV2 v1.0.0 § 5.4.9).
+//! AV2 `seg_info(numSegments)` segment-information syntax (AV2 § 5.4.9).
 
-use crate::bitio::BitReader;
 use crate::error::Result;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
-
-/// `MAX_SEGMENTS`: number of segments allowed in segmentation (AV2 v1.0.0 § 3).
+/// `MAX_SEGMENTS`: maximum segments allowed in segmentation (AV2 § 3).
 pub const MAX_SEGMENTS: usize = 16;
-
-/// `SEG_LVL_MAX`: number of segment features (AV2 v1.0.0 § 3).
+/// `SEG_LVL_MAX`: number of segment features (AV2 § 3).
 pub const SEG_LVL_MAX: usize = 3;
-
 const SEGMENTATION_FEATURE_BITS: [u32; SEG_LVL_MAX] = [9, 0, 0];
-
 const SEGMENTATION_FEATURE_SIGNED: [bool; SEG_LVL_MAX] = [true, false, false];
-
 const MAXQ_BITS: i32 = 255 + 4 * 24;
-
 const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [MAXQ_BITS, 0, 0];
-
-/// One segment feature `(enabled, data)` pair (AV2 v1.0.0 § 5.4.9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SegmentFeature {
-    /// `FeatureEnabled[i][j]` (`feature_enabled`).
-    pub enabled: bool,
-    /// `FeatureData[i][j]`, the clipped feature value (0 when disabled).
-    pub data: i32,
+pub_structs! {
+    /// One segment feature `(enabled, data)` pair (AV2 § 5.4.9).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SegmentFeature { pub enabled: bool, pub data: i32 }
+    /// Parsed `seg_info(numSegments)` (AV2 § 5.4.9).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SegmentInfo { pub num_segments: u8, pub features: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS] }
 }
-
 impl SegmentFeature {
     /// A disabled feature with zero data.
     pub const DISABLED: Self = Self {
@@ -37,36 +28,18 @@ impl SegmentFeature {
         data: 0,
     };
 }
-
-/// Parsed `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SegmentInfo {
-    /// `numSegments` actually parsed (8 or 16 at the sequence/MFH call sites).
-    pub num_segments: u8,
-    /// `(FeatureEnabled, FeatureData)` for every segment and feature.
-    pub features: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS],
-}
-
 impl SegmentInfo {
     /// Returns the parsed features for segment `i`, if `i < num_segments`.
-    #[must_use]
     pub fn segment(&self, i: usize) -> Option<&[SegmentFeature; SEG_LVL_MAX]> {
-        if i < self.num_segments as usize {
-            self.features.get(i)
-        } else {
-            None
-        }
+        (i < self.num_segments as usize)
+            .then(|| self.features.get(i))
+            .flatten()
     }
 }
-
-/// Parses `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9).
-///
-/// # Errors
-/// Returns descriptor errors or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends mid-field.
-pub fn parse_seg_info(reader: &mut BitReader<'_>, num_segments: u8) -> Result<SegmentInfo> {
-    SyntaxReader::with_noop(reader, |sr| parse_seg_info_with_reader(sr, num_segments))
+noop_parsers! {
+    /// Parses `seg_info(numSegments)` (AV2 § 5.4.9).
+    parse_seg_info(num_segments: u8) -> SegmentInfo => parse_seg_info_with_reader;
 }
-
 pub(crate) fn parse_seg_info_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     num_segments: u8,
@@ -80,14 +53,12 @@ pub(crate) fn parse_seg_info_with_reader<O: SyntaxObserver>(
                     sr.in_loop_item("j", j, |sr| {
                         let enabled = sr.read_flag("feature_enabled")?;
                         let data = if enabled {
-                            let bits_to_read = SEGMENTATION_FEATURE_BITS[j];
-                            let limit = SEGMENTATION_FEATURE_MAX[j];
+                            let (bits, limit) =
+                                (SEGMENTATION_FEATURE_BITS[j], SEGMENTATION_FEATURE_MAX[j]);
                             if SEGMENTATION_FEATURE_SIGNED[j] {
-                                let value = sr.read_su("feature_value", 1 + bits_to_read)?;
-                                value.clamp(-limit, limit)
+                                sr.read_su("feature_value", 1 + bits)?.clamp(-limit, limit)
                             } else {
-                                let value = sr.read_bits("feature_value", bits_to_read)?;
-                                (value as i32).clamp(0, limit)
+                                (sr.read_bits("feature_value", bits)? as i32).clamp(0, limit)
                             }
                         } else {
                             sr.inferred_i64("feature_value", "!feature_enabled", 0);
@@ -106,96 +77,75 @@ pub(crate) fn parse_seg_info_with_reader<O: SyntaxObserver>(
         })
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bitio::BitReader;
     use crate::error::Error;
     use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
+    use crate::test_bits::{Bits, tbits};
     #[test]
-    fn all_disabled_eight_segments_consumes_one_bit_per_feature() {
-        let mut bits = Bits::default();
-        for _ in 0..(8 * SEG_LVL_MAX) {
-            bits.bit(0);
-        }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let info = parse_seg_info(&mut reader, 8).unwrap();
-        assert_eq!(info.num_segments, 8);
-        assert_eq!(reader.consumed_bits(), (8 * SEG_LVL_MAX) as u64);
-        for i in 0..8 {
-            for j in 0..SEG_LVL_MAX {
-                assert_eq!(info.features[i][j], SegmentFeature::DISABLED);
+    fn seg_info_disabled_signed_clipping_and_eof() {
+        for n in [8u8, 16] {
+            let mut b = Bits::default();
+            for _ in 0..(usize::from(n) * SEG_LVL_MAX) {
+                b.bit(0);
+            }
+            let data = b.into_bytes();
+            let mut r = BitReader::new(&data, ByteOffset::new(0));
+            let info = parse_seg_info(&mut r, n).unwrap();
+            assert_eq!(
+                (info.num_segments, r.consumed_bits()),
+                (n, (usize::from(n) * SEG_LVL_MAX) as u64)
+            );
+            assert!(
+                info.features
+                    .iter()
+                    .flatten()
+                    .all(|f| *f == SegmentFeature::DISABLED)
+            );
+            if n == 8 {
+                assert_eq!(info.segment(8), None);
             }
         }
-        assert_eq!(info.segment(8), None);
-        assert_eq!(info.features[15][0], SegmentFeature::DISABLED);
-    }
-    #[test]
-    fn all_disabled_sixteen_segments() {
-        let mut bits = Bits::default();
-        for _ in 0..(16 * SEG_LVL_MAX) {
-            bits.bit(0);
+        for (raw_val, tail, segs, expected) in
+            [(0b10_0000_0000u32, "00000", 2u8, -351), (100, "00", 1, 100)]
+        {
+            let mut b = Bits::default();
+            tbits! { b; bit(1), f(raw_val, 10), raw(tail) }
+            let info = parse_seg_info(
+                &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
+                segs,
+            )
+            .unwrap();
+            assert_eq!(
+                (info.num_segments, info.features[0][0]),
+                (
+                    segs,
+                    SegmentFeature {
+                        enabled: true,
+                        data: expected
+                    }
+                )
+            );
+            assert_eq!(info.features[0][1], SegmentFeature::DISABLED);
         }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let info = parse_seg_info(&mut reader, 16).unwrap();
-        assert_eq!(info.num_segments, 16);
-        assert_eq!(reader.consumed_bits(), (16 * SEG_LVL_MAX) as u64);
-        assert!(
-            info.features
-                .iter()
-                .flatten()
-                .all(|f| *f == SegmentFeature::DISABLED)
-        );
-    }
-    #[test]
-    fn signed_quantizer_feature_is_read_via_su_and_clipped() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(1), f(0b10_0000_0000, 10), raw("00000") }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let info = parse_seg_info(&mut reader, 2).unwrap();
-        assert_eq!(info.num_segments, 2);
-        assert!(info.features[0][0].enabled);
-        assert_eq!(info.features[0][0].data, -351);
-        assert_eq!(info.features[0][1], SegmentFeature::DISABLED);
-        assert_eq!(info.features[1][0], SegmentFeature::DISABLED);
-    }
-    #[test]
-    fn signed_quantizer_feature_within_limit_is_not_clipped() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(1), f(100, 10), raw("00") }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let info = parse_seg_info(&mut reader, 1).unwrap();
-        assert!(info.features[0][0].enabled);
-        assert_eq!(info.features[0][0].data, 100);
-    }
-    #[test]
-    fn reports_eof_without_panicking() {
-        let mut reader = BitReader::new(&[], ByteOffset::new(0));
         assert!(matches!(
-            parse_seg_info(&mut reader, 8),
+            parse_seg_info(&mut BitReader::new(&[], ByteOffset::new(0)), 8),
             Err(Error::UnexpectedEof { .. })
         ));
     }
 }
-
 #[cfg(test)]
 mod proptests {
     use super::*;
+    use crate::bitio::BitReader;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
     proptest! {
         #[test]
-        fn parse_seg_info_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..64),
-            num_segments in any::<u8>(),
-        ) {
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_seg_info(&mut reader, num_segments);
+        fn parse_seg_info_never_panics(data in proptest::collection::vec(any::<u8>(), 0..64), num_segments in any::<u8>()) {
+            let _ = parse_seg_info(&mut BitReader::new(&data, ByteOffset::new(0)), num_segments);
         }
     }
 }

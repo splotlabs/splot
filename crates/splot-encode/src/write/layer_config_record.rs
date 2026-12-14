@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The `layer_config_record_obu()` writer (AV2 v1.0.0 § 5.8, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-8`) — the inverse of [`crate::headers::layer_config_record::parse_layer_config_record`].
+//! The `layer_config_record_obu()` writer (AV2 v1.0.0 § 5.8, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-8`) — the inverse of [`splot_core::headers::layer_config_record::parse_layer_config_record`].
 
-use crate::headers::layer_config_record::{
+use crate::write::guard::{WriteResult, ensure_lcr, err_lcr as non_canonical};
+use splot_core::headers::layer_config_record::{
     LayerConfigurationRecord, LcrEmbeddedLayerInfo, LcrGlobalInfo, LcrGlobalPayload, LcrLocalInfo,
     LcrRepInfo, LcrXlayerColorInfo, LcrXlayerInfo,
 };
-use crate::types::ExtendedLayerId;
-use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteResult, ensure_lcr, err_lcr as non_canonical};
+use splot_core::types::ExtendedLayerId;
+use splot_core::write::BitWriter;
 
 const MAX_NUM_TLAYERS: u32 = 4;
 const AUX_LAYER: u8 = 1;
@@ -36,7 +36,7 @@ impl XlayerCtx {
     }
 }
 
-/// Writes a `layer_config_record_obu()` body (AV2 v1.0.0 § 5.8), the inverse of [`crate::headers::layer_config_record::parse_layer_config_record`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
+/// Writes a `layer_config_record_obu()` body (AV2 v1.0.0 § 5.8), the inverse of [`splot_core::headers::layer_config_record::parse_layer_config_record`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
@@ -54,6 +54,7 @@ pub fn write_layer_config_record(
             ensure_lcr(!obu_xlayer_id.is_global(), "xlayer_scope")?;
             write_lcr_local_info(scratch, info, obu_xlayer_id)
         }
+        _ => Err(non_canonical("xlayer_scope")),
     })
 }
 
@@ -353,4 +354,5 @@ fn derive_xlayer_ids(xlayer_map: u32) -> impl Iterator<Item = u8> + Clone {
 }
 
 #[cfg(test)]
-include!("layer_config_record_tests.rs");
+#[path = "layer_config_record_tests.rs"]
+mod layer_config_record_tests;

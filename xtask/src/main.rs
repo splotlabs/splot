@@ -57,40 +57,24 @@ const SPEC_MIRROR_ATTACHMENTS: &[(&str, &str, &str)] = &[(
     "attachments/all_tables.h",
     "c3837e1c3b333e9ed51885c642562b519e3c3ed2ab385557d296c30a29c04ca1",
 )];
-const CONVENTIONAL_COMMIT_TYPES: &[&str] = &[
-    "build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test",
-];
-const INTERNAL_DEP_RULES: &[(&str, &[&str])] = &[
-    ("splot-core", &["splot-tables"]),
-    ("splot-parallel", &[]),
-    ("splot-tables", &[]),
-    ("splot-recon", &["splot-core", "splot-tables"]),
-    (
-        "splot-decode",
-        &["splot-core", "splot-recon", "splot-parallel"],
-    ),
-    ("splot-validate", &["splot-core"]),
+const CONVENTIONAL_TYPES: &str = "build chore ci docs feat fix perf refactor revert style test";
+const INTERNAL_DEP_RULES: &[(&str, &str)] = &[
+    ("splot-core", "splot-tables"),
+    ("splot-parallel", ""),
+    ("splot-tables", ""),
+    ("splot-recon", "splot-core splot-tables"),
+    ("splot-decode", "splot-core splot-recon splot-parallel"),
+    ("splot-validate", "splot-core"),
     (
         "splot-encode",
-        &[
-            "splot-core",
-            "splot-parallel",
-            "splot-recon",
-            "splot-decode",
-        ],
+        "splot-core splot-parallel splot-recon splot-decode",
     ),
     (
         "splot-cli",
-        &[
-            "splot-core",
-            "splot-decode",
-            "splot-validate",
-            "splot-encode",
-            "splot-parallel",
-        ],
+        "splot-core splot-decode splot-validate splot-encode splot-parallel",
     ),
-    ("splot-capi", &["splot-core", "splot-decode"]),
-    ("xtask", &[]),
+    ("splot-capi", "splot-core splot-decode"),
+    ("xtask", ""),
 ];
 
 #[derive(Parser, Debug)]
@@ -110,31 +94,25 @@ enum CiGroup {
 enum Task {
     /// Run the local acceptance pipeline (fmt, clippy, build, test, repo checks).
     Ci {
-        /// Only fmt, clippy and the in-process repo checks; GitHub CI runs the rest.
         #[arg(long)]
         fast: bool,
-        /// Run one CI group. Checks include the separate block-evidence build.
         #[arg(long, conflicts_with = "fast")]
         only: Option<CiGroup>,
-        /// Exclude a package from tests and doctests when a separate CI job runs them.
         #[arg(long, value_name = "PACKAGE")]
         exclude_tests: Vec<String>,
     },
     /// Verify commit subjects follow Conventional Commits.
     CheckConventionalCommits {
-        /// Git revision range to inspect. Defaults to the current HEAD commit.
         #[arg(value_name = "REV_RANGE")]
         rev_range: Option<String>,
     },
     /// Verify a PR title follows Conventional Commits.
     CheckConventionalTitle {
-        /// Pull request title to inspect.
         #[arg(value_name = "TITLE")]
         title: String,
     },
     /// Generate the manifest of shipped build inputs.
     ReleaseInputs {
-        /// Check the committed manifest instead of writing it.
         #[arg(long)]
         check: bool,
     },
@@ -144,7 +122,7 @@ enum Task {
     CheckSourceLines,
     /// Verify implementation comments stay within the repository comment budget.
     CheckCommentDensity,
-    /// Verify tracked source comments carry no banned AI-slop history/diary phrase.
+    /// Verify tracked source comments carry no banned AI-slop phrase.
     CheckAiSlop,
     /// Verify member crates honor the one-way dependency direction.
     CheckDependencyDirection,
@@ -152,34 +130,30 @@ enum Task {
     CheckConcurrencyPolicy,
     /// Verify the workspace honors the zero-copy media-buffer policy.
     CheckZeroCopyPolicy,
-    /// Verify decoder crates perform SIMD runtime detection and dispatch at startup only.
+    /// Verify decoder crates perform SIMD runtime detection at startup only.
     CheckSimdPolicy,
     /// Verify the committed AV2 spec mirror matches its CHECKSUMS and provenance.
     CheckSpecMirror,
     /// Verify diagnostic registry docs list exactly the emitted diagnostic rule ids.
     CheckDiagnosticRegistry,
-    /// Verify every fuzz_targets/*.rs file has a matching `[[bin]]` entry in fuzz/Cargo.toml.
+    /// Verify fuzz_targets/*.rs matches fuzz/Cargo.toml.
     CheckFuzzTargets,
-    /// Seed `fuzz/corpus/<target>/` from the committed fixtures and conformance vectors.
+    /// Seed `fuzz/corpus/<target>/` from fixtures and conformance vectors.
     SeedFuzzCorpus,
-    /// Verify tests/fixtures hashes + metadata against tests/fixtures/MANIFEST.toml (no decoder).
+    /// Verify tests/fixtures hashes + metadata against MANIFEST.toml.
     CheckFixtures,
-    /// Verify duplicate-code stays within tools/dupehound/budget.toml (needs `dupehound`).
+    /// Verify duplicate-code stays within tools/dupehound/budget.toml.
     CheckDuplication,
     /// Verify committed manual markdown stays within the documentation budget.
     CheckDocBudget,
     /// Render the implementation matrix (docs/IMPLEMENTATION-MATRIX.toml).
     FeatureStatus {
-        /// Output format.
         #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
         format: StatusFormat,
-        /// Filter to a single category.
         #[arg(long)]
         category: Option<String>,
-        /// Filter to a single kind.
         #[arg(long)]
         kind: Option<String>,
-        /// Write the rendered output to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -187,69 +161,60 @@ enum Task {
     CheckFeatureStatus,
     /// Summarize implementation coverage from the matrix.
     SpecCoverage {
-        /// Output format.
         #[arg(long, value_enum, default_value_t = CoverageFormat::Text)]
         format: CoverageFormat,
-        /// Write the rendered output to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
     },
     /// Render the writer coverage matrix.
     WriterCoverage {
-        /// Output format.
         #[arg(long, value_enum, default_value_t = CoverageFormat::Text)]
         format: CoverageFormat,
-        /// Write the rendered output to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Render the decoder support matrix (docs/DECODER-SUPPORT-MATRIX.toml).
+    /// Render the decoder support matrix.
     DecoderSupport {
-        /// Output format.
         #[arg(long, value_enum, default_value_t = DecoderSupportFormat::Markdown)]
         format: DecoderSupportFormat,
-        /// Write the rendered output to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Verify the optional generated decoder support status render is up to date.
+    /// Verify the generated decoder support status render is up to date.
     CheckDecoderSupport,
-    /// Decoder-output oracle harness over the committed corpus (CONF-AVM-DECODE-ORACLE; no AVM).
+    /// Decoder-output oracle harness over the committed corpus.
     DecoderFixtures {
         #[command(subcommand)]
         cmd: DecoderFixturesCmd,
     },
-    /// Generate the AV2 § 9 additional tables into `crates/splot-core/src/tables/`.
+    /// Generate AV2 § 9 tables into `crates/splot-core/src/tables/`.
     GenTables {
-        /// Verify the committed generated tables are up to date instead of writing.
         #[arg(long)]
         check: bool,
     },
-    /// Generate the `splot explain` diagnostic registry from docs/DIAGNOSTICS.md.
+    /// Generate `splot explain` diagnostic registry from docs/DIAGNOSTICS.md.
     GenExplain {
-        /// Verify the committed generated registry is up to date instead of writing.
         #[arg(long)]
         check: bool,
     },
-    /// Validate the committed conformance corpus against its manifest (no AVM).
+    /// Validate the committed conformance corpus against its manifest.
     Conformance,
     /// Generate a local HTML coverage report (requires `cargo-llvm-cov`).
     Coverage,
-    /// Decode instruction-count (DynamoRIO) gate: head against `--base` on EwoutH sample streams.
+    /// Decode instruction-count (DynamoRIO) gate.
     Perf(perf::PerfOptions),
-    /// Encoder speed harness over synthetic clips at presets 0/6/10.
+    /// Encoder speed harness over synthetic clips.
     EncodePerf(encode_perf::EncodePerfOptions),
-    /// Local luma BD-rate of the release `splot` encoder against `avmenc` or `--baseline`.
+    /// Local luma BD-rate of release `splot` against `avmenc` or `--baseline`.
     BdRate(bd_rate::BdRateOptions),
     /// Run a short local fuzz smoke session against every fuzz target.
     Fuzz {
-        /// Maximum fuzzing time in seconds, per target (default 30).
         #[arg(long, value_name = "SECS")]
         time: Option<u64>,
     },
-    /// Run the networked cargo-deny advisory check (requires `cargo-deny`).
+    /// Run the networked cargo-deny advisory check.
     Audit,
-    /// Build and check both release artifacts or one selected artifact.
+    /// Build and check release binary sizes.
     CheckBinarySize {
         #[arg(long)]
         artifact: Option<binary_size::Artifact>,
@@ -258,9 +223,7 @@ enum Task {
 
 #[derive(Subcommand, Debug)]
 enum DecoderFixturesCmd {
-    /// Metadata-integrity gate: manifest/taxonomy shape, hashes, feature ids, orphan `.ivf`.
     Verify,
-    /// Generate optional docs/decoder/DECODER-ORACLE-COVERAGE.md.
     Coverage,
 }
 
@@ -277,7 +240,7 @@ fn main() -> Result<()> {
         Task::Fuzz { time } => run_fuzz(time),
         Task::Audit => run_if_present(
             "cargo-deny",
-            &["--all-features", "check", "advisories"],
+            "--all-features check advisories",
             "`brew install cargo-deny` or `cargo install cargo-deny`",
         ),
         Task::CheckConventionalCommits { rev_range } => {
@@ -362,62 +325,50 @@ fn run_ci(fast: bool, only: Option<CiGroup>, exclude_tests: &[String]) -> Result
 }
 
 fn run_checks(fast: bool, exclude_tests: &[String]) -> Result<()> {
-    run_cargo(&["fmt", "--all", "--", "--check"])?;
-    run_cargo(&[
-        "clippy",
-        "--workspace",
-        "--all-targets",
-        "--all-features",
-        "--locked",
-        "--",
-        "-D",
-        "warnings",
-    ])?;
+    run_cargo_str("fmt --all -- --check")?;
+    run_cargo_str("clippy --workspace --all-targets --all-features --locked -- -D warnings")?;
     if !fast {
         if !exclude_tests.iter().any(|p| p == "splot-decode") {
-            run_cargo(&[
-                "test",
-                "--locked",
-                "-p",
+            let mut args: Vec<String> = "test --locked -p splot-decode --features block-evidence --test block_evidence --test block_chroma_prediction_evidence --test block_transform_evidence"
+                .split_whitespace().map(str::to_owned).collect();
+            for pkg in [
+                "splot-core",
+                "splot-parallel",
+                "splot-recon",
                 "splot-decode",
-                "--features",
-                "block-evidence",
-                "--test",
-                "block_evidence",
-                "--test",
-                "block_chroma_prediction_evidence",
-                "--test",
-                "block_transform_evidence",
-                "--config",
-                "profile.dev.package.splot-core.opt-level=0",
-                "--config",
-                "profile.dev.package.splot-parallel.opt-level=0",
-                "--config",
-                "profile.dev.package.splot-recon.opt-level=0",
-                "--config",
-                "profile.dev.package.splot-decode.opt-level=0",
-            ])?;
+            ] {
+                args.extend([
+                    "--config".to_owned(),
+                    format!("profile.dev.package.{pkg}.opt-level=0"),
+                ]);
+            }
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_cargo(&refs)?;
         }
         run_program(
             &cargo_bin(),
             &[("RUSTDOCFLAGS", "-D warnings")],
             &["doc", "--workspace", "--no-deps", "--locked"],
         )?;
-        run_if_present(
-            "typos",
-            &[],
-            "`brew install typos-cli` or `cargo install typos-cli`",
-        )?;
-        run_if_present(
-            "cargo-machete",
-            &["--with-metadata"],
-            "`cargo install cargo-machete`",
-        )?;
-        run_if_present(
-            "cargo-deny",
-            &["--all-features", "check", "bans", "licenses", "sources"],
-            "`brew install cargo-deny` or `cargo install cargo-deny`",
-        )?;
+        for (bin, args, hint) in [
+            (
+                "typos",
+                "",
+                "`brew install typos-cli` or `cargo install typos-cli`",
+            ),
+            (
+                "cargo-machete",
+                "--with-metadata",
+                "`cargo install cargo-machete`",
+            ),
+            (
+                "cargo-deny",
+                "--all-features check bans licenses sources",
+                "`brew install cargo-deny` or `cargo install cargo-deny`",
+            ),
+        ] {
+            run_if_present(bin, args, hint)?;
+        }
     }
     let root = workspace_root()?;
     let checks: &[fn(&Path) -> Result<()>] = &[
@@ -456,14 +407,21 @@ fn check_capi_example(root: &Path, exclude: &[&str]) -> Result<()> {
         ]
         .concat(),
     )?;
-    let target = target_profile_dir(root, "debug");
     let scratch = std::env::temp_dir().join(format!("splot-capi-{}", std::process::id()));
     ensure_dir(&scratch)?;
     let (prog, out) = (scratch.join("decode"), scratch.join("decoded.raw"));
-    let crate_dir = root.join("crates/splot-capi");
-    let vec = root.join("tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal");
+    let (cd, vec) = (
+        root.join("crates/splot-capi"),
+        root.join("tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal"),
+    );
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
+    let (src, inc, tgt, prg) = (
+        s(&cd.join("examples/decode.c")),
+        s(&cd.join("include")),
+        s(&target_profile_dir(root, "debug")),
+        s(&prog),
+    );
     run_program(
         &cc,
         &[],
@@ -472,18 +430,18 @@ fn check_capi_example(root: &Path, exclude: &[&str]) -> Result<()> {
             "-Wall",
             "-Wextra",
             "-Werror",
-            &s(&crate_dir.join("examples/decode.c")),
+            &src,
             "-I",
-            &s(&crate_dir.join("include")),
+            &inc,
             "-L",
-            &s(&target),
+            &tgt,
             "-lsplot_capi",
-            &format!("-Wl,-rpath,{}", s(&target)),
+            &format!("-Wl,-rpath,{tgt}"),
             "-o",
-            &s(&prog),
+            &prg,
         ],
     )?;
-    run_program(&s(&prog), &[], &[&s(&vec.with_extension("ivf")), &s(&out)])?;
+    run_program(&prg, &[], &[&s(&vec.with_extension("ivf")), &s(&out)])?;
     let ok = read_bytes(&out)? == read_bytes(&vec.with_extension("raw"))?;
     std::fs::remove_dir_all(&scratch)?;
     if !ok {
@@ -510,16 +468,15 @@ fn run_program(program: &str, envs: &[(&str, &str)], args: &[&str]) -> Result<()
     }
     Ok(())
 }
-
 fn run_cargo(args: &[&str]) -> Result<()> {
     run_program(&cargo_bin(), &[], args)
 }
-
-/// Returns `true` if `bin --version` runs successfully.
+fn run_cargo_str(args: &str) -> Result<()> {
+    run_cargo(&args.split_whitespace().collect::<Vec<_>>())
+}
 pub(crate) fn tool_available(bin: &str) -> bool {
     tool_ok(bin, &["--version"])
 }
-
 fn tool_ok(bin: &str, args: &[&str]) -> bool {
     Command::new(bin)
         .args(args)
@@ -528,36 +485,20 @@ fn tool_ok(bin: &str, args: &[&str]) -> bool {
         .status()
         .is_ok_and(|s| s.success())
 }
-
-fn run_if_present(bin: &str, args: &[&str], hint: &str) -> Result<()> {
+fn run_if_present(bin: &str, args: &str, hint: &str) -> Result<()> {
     if tool_available(bin) {
-        return run_program(bin, &[], args);
+        return run_program(bin, &[], &args.split_whitespace().collect::<Vec<_>>());
     }
-    eprintln!(
-        "ci: `{bin}` not installed; skipping `{bin} {}`.\n     install: {hint}",
-        args.join(" ")
-    );
+    eprintln!("ci: `{bin}` not installed; skipping `{bin} {args}`.\n     install: {hint}");
     Ok(())
 }
 
 fn run_coverage() -> Result<()> {
     if !tool_ok("cargo-llvm-cov", &["llvm-cov", "--version"]) {
-        eprintln!(
-            "coverage: `cargo-llvm-cov` not installed; skipping.\n     \
-             install: `brew install cargo-llvm-cov` (or `cargo install cargo-llvm-cov`), \
-             then `rustup component add llvm-tools-preview`"
-        );
+        eprintln!("coverage: `cargo-llvm-cov` not installed; skipping.");
         return Ok(());
     }
-    run_cargo(&[
-        "llvm-cov",
-        "--workspace",
-        "--exclude",
-        "splot-encode",
-        "--all-features",
-        "--locked",
-        "--html",
-    ])?;
+    run_cargo_str("llvm-cov --workspace --exclude splot-encode --all-features --locked --html")?;
     run_cargo(&[
         "llvm-cov",
         "report",
@@ -572,10 +513,7 @@ fn run_fuzz(time: Option<u64>) -> Result<()> {
     if !tool_available("cargo-fuzz")
         || !tool_ok("rustup", &["run", "nightly", "rustc", "--version"])
     {
-        eprintln!(
-            "fuzz: requires a nightly toolchain and cargo-fuzz; skipping.\n     \
-             install: `rustup toolchain install nightly` and `cargo install cargo-fuzz --locked`"
-        );
+        eprintln!("fuzz: requires a nightly toolchain and cargo-fuzz; skipping.");
         return Ok(());
     }
     let targets = fuzz_targets(&workspace_root()?)?;
@@ -602,7 +540,6 @@ fn run_fuzz(time: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-/// Returns sorted fuzz target names, failing on drift between `fuzz/fuzz_targets/*.rs` and `fuzz/Cargo.toml`.
 pub(crate) fn fuzz_targets(root: &Path) -> Result<Vec<String>> {
     let dir = root.join("fuzz/fuzz_targets");
     let mut targets: Vec<String> = std::fs::read_dir(&dir)
@@ -612,7 +549,7 @@ pub(crate) fn fuzz_targets(root: &Path) -> Result<Vec<String>> {
         .filter_map(|e| {
             let p = e.path();
             (p.extension().and_then(|x| x.to_str()) == Some("rs"))
-                .then(|| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+                .then(|| p.file_stem()?.to_str().map(str::to_owned))
                 .flatten()
         })
         .collect();
@@ -632,9 +569,7 @@ pub(crate) fn fuzz_targets(root: &Path) -> Result<Vec<String>> {
     registered.sort();
     if targets != registered {
         bail!(
-            "fuzz target drift: fuzz/fuzz_targets/*.rs has [{}] but fuzz/Cargo.toml \
-             [[bin]] entries are [{}]; register every target so `cargo fuzz list` \
-             (and the CI smoke job) sees it",
+            "fuzz target drift: fuzz/fuzz_targets/*.rs has [{}] but fuzz/Cargo.toml [[bin]] entries are [{}]",
             targets.join(", "),
             registered.join(", ")
         );
@@ -679,7 +614,9 @@ fn check_conventional_commits(root: &Path, rev_range: Option<&str>) -> Result<()
             sha.get(..7).unwrap_or(sha)
         );
     }
-    print_conventional_hint();
+    eprintln!(
+        "expected: <type>[optional scope][!]: <description>; allowed types: {CONVENTIONAL_TYPES}"
+    );
     bail!("{} commit(s) do not use Conventional Commits", bad.len())
 }
 
@@ -688,16 +625,10 @@ fn check_conventional_title(title: &str) -> Result<()> {
         eprintln!("check-conventional-title: ok");
         return Ok(());
     }
-    eprintln!("non-conventional PR title: {title}");
-    print_conventional_hint();
-    bail!("PR title does not use Conventional Commits")
-}
-
-fn print_conventional_hint() {
     eprintln!(
-        "expected: <type>[optional scope][!]: <description>; allowed types: {}",
-        CONVENTIONAL_COMMIT_TYPES.join(", ")
+        "non-conventional PR title: {title}\nexpected: <type>[optional scope][!]: <description>; allowed types: {CONVENTIONAL_TYPES}"
     );
+    bail!("PR title does not use Conventional Commits")
 }
 
 fn git_commit_subjects(
@@ -723,10 +654,10 @@ fn parse_commit_subjects(output: &str) -> Result<(Vec<(String, String)>, usize)>
     let (mut commits, mut raw_count) = (Vec::new(), 0);
     for line in output.lines().filter(|l| !l.is_empty()) {
         let Some((sha, rest)) = line.split_once('\t') else {
-            bail!("git log output line did not contain a tab separator: {line}");
+            bail!("git log missing tab: {line}")
         };
         let Some((parents, subject)) = rest.split_once('\t') else {
-            bail!("git log output line did not contain a parents field: {line}");
+            bail!("git log missing parents: {line}")
         };
         raw_count += 1;
         if !(parents.split_whitespace().count() >= 2 && subject.starts_with("Merge ")) {
@@ -745,19 +676,16 @@ fn is_conventional_commit_subject(subject: &str) -> bool {
     }
     let ts = prefix.strip_suffix('!').unwrap_or(prefix);
     let (ty, scope) = match ts.split_once('(') {
-        Some((t, r)) => {
-            let Some(sc) = r.strip_suffix(')') else {
-                return false;
-            };
-            if t.is_empty() || sc.is_empty() || sc.contains(['(', ')']) {
-                return false;
+        Some((t, r)) => match r.strip_suffix(')') {
+            Some(sc) if !t.is_empty() && !sc.is_empty() && !sc.contains(['(', ')']) => {
+                (t, Some(sc))
             }
-            (t, Some(sc))
-        }
+            _ => return false,
+        },
         None if !ts.is_empty() && !ts.contains(')') => (ts, None),
         None => return false,
     };
-    CONVENTIONAL_COMMIT_TYPES.contains(&ty)
+    CONVENTIONAL_TYPES.split(' ').any(|t| t == ty)
         && scope.is_none_or(|s| {
             s.chars().all(|c| {
                 c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '/' | '.')
@@ -765,13 +693,12 @@ fn is_conventional_commit_subject(subject: &str) -> bool {
         })
 }
 
-/// Returns the workspace root (the parent of this xtask crate).
 pub(crate) fn workspace_root() -> Result<PathBuf> {
     let dir = std::env::var("CARGO_MANIFEST_DIR").context("CARGO_MANIFEST_DIR is not set")?;
     Path::new(&dir)
         .parent()
         .map(Path::to_path_buf)
-        .ok_or_else(|| anyhow!("xtask manifest has no parent directory"))
+        .ok_or_else(|| anyhow!("xtask manifest has no parent"))
 }
 
 fn check_license_headers(root: &Path) -> Result<()> {
@@ -791,21 +718,18 @@ fn check_license_headers(root: &Path) -> Result<()> {
     fail_if_nonempty(
         "missing SPDX header: ",
         &offenders,
-        format_args!(
-            "{} file(s) missing the SPDX license header",
-            offenders.len()
-        ),
+        format_args!("{} file(s) missing SPDX header", offenders.len()),
     )?;
     eprintln!("check-license-headers: ok");
     Ok(())
 }
 
 fn check_spec_mirror(root: &Path) -> Result<()> {
-    for &(rel_dir, pdf_sha, checksums_sha) in SPEC_MIRRORS {
-        verify_spec_mirror_dir(&root.join(rel_dir), rel_dir, pdf_sha, checksums_sha)?;
+    for &(rel, pdf_sha, sum_sha) in SPEC_MIRRORS {
+        verify_spec_mirror_dir(&root.join(rel), rel, pdf_sha, sum_sha)?;
     }
-    for &(rel_dir, rel_att, sha) in SPEC_MIRROR_ATTACHMENTS {
-        verify_spec_mirror_attachment(&root.join(rel_dir), rel_dir, rel_att, sha)?;
+    for &(rel, att, sha) in SPEC_MIRROR_ATTACHMENTS {
+        verify_spec_mirror_attachment(&root.join(rel), rel, att, sha)?;
     }
     eprintln!("check-spec-mirror: ok");
     Ok(())
@@ -821,7 +745,7 @@ fn verify_spec_mirror_attachment(
     let got = sha256_hex(&read_bytes(&dir.join(rel_att))?);
     if got != pinned {
         problems.push(format!(
-            "attachment {rel_att} sha256 {got:?} does not match the pinned {pinned:?}"
+            "attachment {rel_att} sha256 {got:?} != pinned {pinned:?}"
         ));
     }
     let table: toml::Table = load_toml(&dir.join("provenance.toml"))?;
@@ -838,20 +762,18 @@ fn verify_spec_mirror_attachment(
         });
     match recorded {
         None => problems.push(format!(
-            "provenance.toml has no [attachments] entry with path = \"{rel_att}\""
+            "provenance.toml missing [attachments] path = \"{rel_att}\""
         )),
-        Some(sha) if sha != pinned => {
-            problems.push(format!(
-                "provenance.toml attachment sha256 {sha:?} does not match the pinned {pinned:?}"
-            ));
-        }
+        Some(sha) if sha != pinned => problems.push(format!(
+            "provenance.toml sha256 {sha:?} != pinned {pinned:?}"
+        )),
         Some(_) => {}
     }
     fail_if_nonempty(
         &format!("spec mirror {rel_dir}: "),
         &problems,
         format_args!(
-            "spec mirror {rel_dir} attachment {rel_att} failed integrity check ({} problem(s))",
+            "spec mirror {rel_dir} attachment {rel_att} failed ({} problem(s))",
             problems.len()
         ),
     )
@@ -865,7 +787,7 @@ fn verify_spec_mirror_dir(
 ) -> Result<()> {
     if !dir.is_dir() {
         bail!(
-            "spec mirror {rel_dir} is missing (expected directory {})",
+            "spec mirror {rel_dir} is missing (expected {})",
             dir.display()
         );
     }
@@ -877,11 +799,11 @@ fn verify_spec_mirror_dir(
             continue;
         }
         let Some((h, r)) = line.split_once("  ") else {
-            bail!("{}: malformed manifest line {}", sum_path.display(), i + 1);
+            bail!("{}: malformed line {}", sum_path.display(), i + 1)
         };
         let (h, r) = (h.trim(), r.trim());
         if h.len() != 64 || r.is_empty() {
-            bail!("{}: malformed manifest line {}", sum_path.display(), i + 1);
+            bail!("{}: malformed line {}", sum_path.display(), i + 1);
         }
         expected.insert(r.to_owned(), h.to_owned());
     }
@@ -905,8 +827,7 @@ fn verify_spec_mirror_dir(
     let m_sha = sha256_hex(manifest.as_bytes());
     if m_sha != pinned_sum {
         problems.push(format!(
-            "CHECKSUMS sha256 {m_sha:?} does not match the pinned {pinned_sum:?} \
-             (regenerate the mirror and update SPEC_MIRRORS)"
+            "CHECKSUMS sha256 {m_sha:?} != pinned {pinned_sum:?}"
         ));
     }
     let table: toml::Table = load_toml(&dir.join("provenance.toml"))?;
@@ -916,15 +837,14 @@ fn verify_spec_mirror_dir(
         .unwrap_or_default();
     if pdf_sha != pinned_pdf {
         problems.push(format!(
-            "provenance.toml pdf_sha256 {pdf_sha:?} does not match the pinned {pinned_pdf:?}"
+            "provenance.toml pdf_sha256 {pdf_sha:?} != pinned {pinned_pdf:?}"
         ));
     }
     fail_if_nonempty(
         &format!("spec mirror {rel_dir}: "),
         &problems,
         format_args!(
-            "spec mirror {rel_dir} failed integrity check ({} problem(s)); \
-             regenerate via scripts/spec/regenerate-av2-spec.sh",
+            "spec mirror {rel_dir} failed ({} problem(s)); regenerate via scripts/spec/regenerate-av2-spec.sh",
             problems.len()
         ),
     )
@@ -933,9 +853,11 @@ fn verify_spec_mirror_dir(
 fn check_dependency_direction(root: &Path) -> Result<()> {
     let mut violations = Vec::new();
     for krate in concurrency_policy::collect_crate_manifest_info(root)? {
-        let permitted = allowed_internal_deps(&krate.name).unwrap_or(&[]);
+        let permitted = allowed_internal_deps(&krate.name).unwrap_or("");
         for dep in krate.direct_deps {
-            if allowed_internal_deps(&dep).is_some() && !permitted.contains(&dep.as_str()) {
+            if allowed_internal_deps(&dep).is_some()
+                && !permitted.split_whitespace().any(|d| d == dep)
+            {
                 violations.push(format!(
                     "{} must not depend on internal crate {dep}",
                     krate.name
@@ -952,7 +874,7 @@ fn check_dependency_direction(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn allowed_internal_deps(name: &str) -> Option<&'static [&'static str]> {
+fn allowed_internal_deps(name: &str) -> Option<&'static str> {
     INTERNAL_DEP_RULES
         .iter()
         .find(|(k, _)| *k == name)
@@ -987,92 +909,87 @@ mod tests {
         ] {
             assert!(!is_conventional_commit_subject(bad), "{bad}");
         }
-        assert!(check_conventional_title("ci: enforce conventional commits").is_ok());
-        assert!(check_conventional_title("Enforce Conventional Commits in CI").is_err());
-
+        assert!(
+            check_conventional_title("ci: enforce conventional commits").is_ok()
+                && check_conventional_title("Enforce Conventional Commits in CI").is_err()
+        );
         let (commits, raw) = parse_commit_subjects(
             "aaa\tp1\tfeat: real change\nbbb\tp1 p2\tMerge branch 'main'\nccc\tp1\tchore: follow-up\n",
         )?;
-        assert_eq!(raw, 3);
-        assert_eq!(
-            commits.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
-            ["feat: real change", "chore: follow-up"]
-        );
-        let (custom, raw) = parse_commit_subjects("ddd\tp1 p2\tsync with main\n")?;
-        assert_eq!((raw, custom[0].1.as_str()), (1, "sync with main"));
-        let (merge_only, raw) = parse_commit_subjects("bbb\tp1 p2\tMerge remote 'origin/main'\n")?;
-        assert_eq!((raw, merge_only.is_empty()), (1, true));
-        let err = git_commit_subjects(Path::new("."), Some("--format=%s")).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("revision range must not start with `-`")
+            raw == 3
+                && commits.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>()
+                    == ["feat: real change", "chore: follow-up"]
         );
-        assert_eq!(
-            allowed_internal_deps("splot-encode"),
-            Some(
-                &[
-                    "splot-core",
-                    "splot-parallel",
-                    "splot-recon",
-                    "splot-decode"
-                ][..]
-            )
+        assert!(
+            parse_commit_subjects("ddd\tp1 p2\tsync with main\n")?.0[0].1 == "sync with main"
+                && parse_commit_subjects("bbb\tp1 p2\tMerge remote 'origin/main'\n")?
+                    .0
+                    .is_empty()
         );
-        assert_eq!(
-            allowed_internal_deps("splot-recon"),
-            Some(&["splot-core", "splot-tables"][..])
+        assert!(
+            git_commit_subjects(Path::new("."), Some("--format=%s"))
+                .unwrap_err()
+                .to_string()
+                .contains("must not start with `-`")
+        );
+        assert!(
+            allowed_internal_deps("splot-encode")
+                == Some("splot-core splot-parallel splot-recon splot-decode")
+                && allowed_internal_deps("splot-recon") == Some("splot-core splot-tables")
         );
         Ok(())
     }
 
     #[test]
     fn spec_mirror_and_attachment_gates() -> Result<()> {
-        let base = util::temp_root("xtask-spec-mirror")?;
-        let dir = base.join("docs/spec/av2/1.0.0");
-        ensure_dir(&dir.join("sub"))?;
-        ensure_dir(&dir.join("attachments"))?;
+        let base = util::TestDir::new("xtask-spec-mirror", &[]);
         let (rel, prov) = ("docs/spec/av2/1.0.0", "pdf_sha256 = \"PIN\"\n");
-        let write_mirror = |body: &str| -> Result<String> {
-            std::fs::write(dir.join("01.md"), body)?;
-            std::fs::write(dir.join("provenance.toml"), prov)?;
+        let dir = base.join(rel);
+        let write_mirror = |body: &str| -> String {
+            base.write("docs/spec/av2/1.0.0/01.md", body);
+            base.write("docs/spec/av2/1.0.0/provenance.toml", prov);
             let m = format!(
                 "{}  01.md\n{}  provenance.toml\n",
                 sha256_hex(body.as_bytes()),
                 sha256_hex(prov.as_bytes())
             );
-            std::fs::write(dir.join("CHECKSUMS"), &m)?;
-            Ok(sha256_hex(m.as_bytes()))
+            base.write("docs/spec/av2/1.0.0/CHECKSUMS", &m);
+            sha256_hex(m.as_bytes())
         };
-        let sha = write_mirror("hello\n")?;
+        let sha = write_mirror("hello\n");
         verify_spec_mirror_dir(&dir, rel, "PIN", &sha)?;
-        std::fs::write(dir.join("01.md"), "tampered\n")?;
+        base.write("docs/spec/av2/1.0.0/01.md", "tampered\n");
         assert!(verify_spec_mirror_dir(&dir, rel, "PIN", &sha).is_err());
-        assert_ne!(write_mirror("tampered\n")?, sha);
-        assert!(verify_spec_mirror_dir(&dir, rel, "PIN", &sha).is_err());
-        let sha = write_mirror("hello\n")?;
+        assert!(
+            write_mirror("tampered\n") != sha
+                && verify_spec_mirror_dir(&dir, rel, "PIN", &sha).is_err()
+        );
+        let sha = write_mirror("hello\n");
         assert!(verify_spec_mirror_dir(&dir, rel, "DIFFERENT", &sha).is_err());
-        std::fs::write(dir.join("sub/extra.md"), "x")?;
+        base.write("docs/spec/av2/1.0.0/sub/extra.md", "x");
         assert!(verify_spec_mirror_dir(&dir, rel, "PIN", &sha).is_err());
-
         let (att_rel, body) = ("attachments/all_tables.h", b"Foo[1] = { 0 }\n");
         let att_sha = sha256_hex(body);
-        std::fs::write(dir.join(att_rel), body)?;
-        let write_prov = |recorded: &str| -> Result<()> {
-            let text =
-                format!("{prov}\n[attachments.a]\npath = \"{att_rel}\"\nsha256 = \"{recorded}\"\n");
-            std::fs::write(dir.join("provenance.toml"), text)?;
-            Ok(())
+        base.write("docs/spec/av2/1.0.0/attachments/all_tables.h", body);
+        let write_prov = |rec: &str| {
+            base.write(
+                "docs/spec/av2/1.0.0/provenance.toml",
+                format!("{prov}\n[attachments.a]\npath = \"{att_rel}\"\nsha256 = \"{rec}\"\n"),
+            );
         };
-        write_prov(&att_sha)?;
+        write_prov(&att_sha);
         verify_spec_mirror_attachment(&dir, rel, att_rel, &att_sha)?;
-        write_prov("0000")?;
+        write_prov("0000");
         assert!(verify_spec_mirror_attachment(&dir, rel, att_rel, &att_sha).is_err());
-        std::fs::write(dir.join("provenance.toml"), prov)?;
+        base.write("docs/spec/av2/1.0.0/provenance.toml", prov);
         assert!(verify_spec_mirror_attachment(&dir, rel, att_rel, &att_sha).is_err());
-        write_prov(&att_sha)?;
-        std::fs::write(dir.join(att_rel), b"tampered\n")?;
+        write_prov(&att_sha);
+        base.write(
+            "docs/spec/av2/1.0.0/attachments/all_tables.h",
+            b"tampered\n",
+        );
         assert!(verify_spec_mirror_attachment(&dir, rel, att_rel, &att_sha).is_err());
-        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
 }

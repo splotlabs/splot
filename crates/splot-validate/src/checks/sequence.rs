@@ -8,59 +8,33 @@ use splot_core::error::Error;
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileParams};
 
 use super::{ParsedSequenceHeader, emit_syntax_or_parse_error, emit_tail_error};
-use crate::diagnostic::{ValidationReport, emit_err};
+use crate::diagnostic::{ValidationReport, check_err};
 
 pub(super) fn check_sequence_header(
     obu: &ObuEnvelope<'_>,
-    result: &Result<ParsedSequenceHeader, Error>,
-    report: &mut ValidationReport,
+    res: &Result<ParsedSequenceHeader, Error>,
+    rep: &mut ValidationReport,
 ) {
-    match result {
+    match res {
         Ok(parsed) => {
-            if let Some(params) = &parsed.tile_params {
-                check_tile_params(params, obu, report);
+            if let Some(p) = &parsed.tile_params {
+                check_tile_params(p, obu, rep);
             }
             if let Some(tail) = &parsed.tail {
-                emit_tail_error(tail, report);
+                emit_tail_error(tail, rep);
             }
         }
-        Err(error) => emit_syntax_or_parse_error(error, "5.4", report),
+        Err(e) => emit_syntax_or_parse_error(e, "5.4", rep),
     }
 }
 
-pub(crate) fn check_tile_params(
-    params: &TileParams,
-    obu: &ObuEnvelope<'_>,
-    report: &mut ValidationReport,
-) {
+pub(crate) fn check_tile_params(p: &TileParams, obu: &ObuEnvelope<'_>, rep: &mut ValidationReport) {
     let off = obu.offset;
-    for (rule, name, val, max_name, max) in [
-        (
-            "tile-params/tile-cols-out-of-range",
-            "TileCols",
-            params.tile_cols,
-            "MAX_TILE_COLS",
-            MAX_TILE_COLS,
-        ),
-        (
-            "tile-params/tile-rows-out-of-range",
-            "TileRows",
-            params.tile_rows,
-            "MAX_TILE_ROWS",
-            MAX_TILE_ROWS,
-        ),
-    ] {
-        if val > max {
-            emit_err!(report, off, rule, "6.17.7.2"; "{name} {val} must be less than or equal to {max_name} ({max})");
-        }
-    }
-    if !params.uniform_spacing {
-        if !params.covers_cols {
-            emit_err!(report, off, "tile-params/nonuniform-cols-do-not-cover-frame", "6.17.7.3"; "non-uniform tile column widths must sum to sbCols ({})", params.sb_cols);
-        }
-        if !params.covers_rows {
-            emit_err!(report, off, "tile-params/nonuniform-rows-do-not-cover-frame", "6.17.7.3"; "non-uniform tile row heights must sum to sbRows ({})", params.sb_rows);
-        }
+    check_err!(p.tile_cols > MAX_TILE_COLS => rep, off, "tile-params/tile-cols-out-of-range", "6.17.7.2"; "TileCols {} must be less than or equal to MAX_TILE_COLS ({MAX_TILE_COLS})", p.tile_cols);
+    check_err!(p.tile_rows > MAX_TILE_ROWS => rep, off, "tile-params/tile-rows-out-of-range", "6.17.7.2"; "TileRows {} must be less than or equal to MAX_TILE_ROWS ({MAX_TILE_ROWS})", p.tile_rows);
+    if !p.uniform_spacing {
+        check_err!(!p.covers_cols => rep, off, "tile-params/nonuniform-cols-do-not-cover-frame", "6.17.7.3"; "non-uniform tile column widths must sum to sbCols ({})", p.sb_cols);
+        check_err!(!p.covers_rows => rep, off, "tile-params/nonuniform-rows-do-not-cover-frame", "6.17.7.3"; "non-uniform tile row heights must sum to sbRows ({})", p.sb_rows);
     }
 }
 
@@ -70,6 +44,7 @@ mod tests {
     use splot_core::obu::ObuHeader;
     use splot_core::span::ByteOffset;
     use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
+
     #[test]
     fn check_tile_params_cases() {
         let obu = ObuEnvelope {
@@ -131,15 +106,11 @@ mod tests {
                 &[],
             ),
         ];
-        for (params, expected) in cases {
-            let mut report = ValidationReport::new();
-            check_tile_params(params, &obu, &mut report);
-            let got: Vec<&str> = report
-                .diagnostics
-                .iter()
-                .map(|d| d.rule_id.as_str())
-                .collect();
-            assert_eq!(got.as_slice(), *expected);
+        for (p, want) in cases {
+            let mut r = ValidationReport::new();
+            check_tile_params(p, &obu, &mut r);
+            let got: Vec<&str> = r.diagnostics.iter().map(|d| d.rule_id.as_str()).collect();
+            assert_eq!(got.as_slice(), *want);
         }
     }
 }

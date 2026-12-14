@@ -3,14 +3,14 @@
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::bitio::BitReader;
-    use crate::headers::sequence::{
+    use super::super::*;
+    use crate::write::test_bits::Bits;
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::sequence::{
         LevelIdx, parse_sequence_filter_config, parse_sequence_header, parse_sequence_tile_config,
     };
-    use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
-    use crate::tile::TileParamsInput;
+    use splot_core::span::ByteOffset;
+    use splot_core::tile::TileParamsInput;
     fn tile_input(frame_width: u32, frame_height: u32) -> TileParamsInput {
         TileParamsInput {
             frame_width,
@@ -30,9 +30,9 @@ mod tests {
         hb: u32,
         level: u32,
     ) {
-        crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(level, 5), uvlc(0) }
-        crate::test_bits::tbits! { bits; uvlc(0), f(wb - 1, 4), f(hb - 1, 4), f(w_m1, wb) }
-        crate::test_bits::tbits! { bits; f(h_m1, hb) }
+        crate::write::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(level, 5), uvlc(0) }
+        crate::write::test_bits::tbits! { bits; uvlc(0), f(wb - 1, 4), f(hb - 1, 4), f(w_m1, wb) }
+        crate::write::test_bits::tbits! { bits; f(h_m1, hb) }
         for _ in 0..17 {
             bits.bit(0);
         }
@@ -40,7 +40,7 @@ mod tests {
         for _ in 0..13 {
             bits.bit(0);
         }
-        crate::test_bits::tbits! { bits; bit(1), f(0, 5) }
+        crate::write::test_bits::tbits! { bits; bit(1), f(0, 5) }
         for _ in 0..6 {
             bits.bit(0);
         }
@@ -130,9 +130,11 @@ mod tests {
         let mut b = Bits::default();
         b.raw("1100");
         let input = tile_input(128, 8);
-        let tcfg =
-            parse_sequence_tile_config(&mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)), input)
-                .unwrap();
+        let tcfg = parse_sequence_tile_config(
+            &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
+            input,
+        )
+        .unwrap();
         let mut bridge_in = input;
         bridge_in.is_bridge = true;
         let mut w = BitWriter::new();

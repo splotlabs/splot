@@ -1,61 +1,43 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Frame-header segmentation parameters (AV2 v1.0.0 § 5.18.7.1).
+//! Frame-header segmentation parameters (AV2 § 5.18.7.1).
 
+#[cfg(test)]
 use crate::bitio::BitReader;
 use crate::error::Result;
 use crate::headers::sequence::SequenceSegmentConfig;
 use crate::hls::MultiFrameHeaderRecord;
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, parse_seg_info_with_reader};
 use crate::syntax::{SyntaxObserver, SyntaxReader};
-
 const SEG_LVL_SKIP: usize = 1;
-
-/// Parsed `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SegmentationParams {
-    /// `segmentation_enabled`.
-    pub segmentation_enabled: bool,
-    /// `reuse_seg_info` (read when `allowChange`, else inferred `haveSegParams`; meaningful only when `segmentation_enabled`).
-    pub reuse_seg_info: bool,
-    /// `FeatureEnabled` / `FeatureData` per segment and feature: all-zero when segmentation is disabled, the stored sequence data when `reuse_seg_info`, or freshly parsed `seg_info(MaxSegments)` (AV2 § 5.4.9) otherwise.
-    pub features: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS],
-    /// `segmentation_update_map` (intra path: inferred `1` when `segmentation_enabled`, since `DerivedPrimaryRefFrame == PRIMARY_REF_NONE`).
-    pub segmentation_update_map: bool,
-    /// `segmentation_temporal_update` (intra path: inferred `0`).
-    pub segmentation_temporal_update: bool,
-    /// `SegIdPreSkip`: whether any enabled feature index is `>= SEG_LVL_SKIP`.
-    pub seg_id_pre_skip: bool,
-    /// `LastActiveSegId`: the highest segment id with any enabled feature.
-    pub last_active_seg_id: u8,
+pub_structs! {
+    /// Parsed `segmentation_params()` (AV2 § 5.18.7.1).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SegmentationParams {
+        pub segmentation_enabled: bool, pub reuse_seg_info: bool,
+        pub features: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS],
+        pub segmentation_update_map: bool, pub segmentation_temporal_update: bool,
+        pub seg_id_pre_skip: bool, pub last_active_seg_id: u8,
+    }
 }
-
-/// Parses `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1) on the intra path.
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or a typed descriptor error if the payload ends or is malformed mid-field.
-pub fn parse_segmentation_params(
-    reader: &mut BitReader<'_>,
-    seg: &SequenceSegmentConfig,
-    mfh: Option<&MultiFrameHeaderRecord>,
-) -> Result<SegmentationParams> {
-    SyntaxReader::with_noop(reader, |sr| {
-        parse_segmentation_params_with_reader(sr, seg, mfh)
-    })
+noop_parsers! {
+    /// Parses `segmentation_params()` (AV2 § 5.18.7.1) on the intra path.
+    parse_segmentation_params(
+        seg: &SequenceSegmentConfig,
+        mfh: Option<&MultiFrameHeaderRecord>,
+    ) -> SegmentationParams => parse_segmentation_params_with_reader;
 }
-
 pub(crate) fn parse_segmentation_params_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     seg: &SequenceSegmentConfig,
     mfh: Option<&MultiFrameHeaderRecord>,
 ) -> Result<SegmentationParams> {
     sr.in_struct("segmentation_params", Some("5.18.7.1"), |sr| {
-        let segmentation_enabled = sr.read_flag("segmentation_enabled")?;
-        parse_segmentation_params_body(sr, seg, mfh, segmentation_enabled, true, false)
+        let enabled = sr.read_flag("segmentation_enabled")?;
+        parse_segmentation_params_body(sr, seg, mfh, enabled, true, false)
     })
 }
-
 #[cfg(test)]
 pub(crate) fn parse_inter_segmentation_params(
     reader: &mut BitReader<'_>,
@@ -74,7 +56,6 @@ pub(crate) fn parse_inter_segmentation_params(
         )
     })
 }
-
 pub(crate) fn parse_inter_segmentation_params_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     seg: &SequenceSegmentConfig,
@@ -83,24 +64,14 @@ pub(crate) fn parse_inter_segmentation_params_with_reader<O: SyntaxObserver>(
     frame_is_switch: bool,
 ) -> Result<Option<SegmentationParams>> {
     sr.in_struct("segmentation_params", Some("5.18.7.1"), |sr| {
-        let segmentation_enabled = sr.read_flag("segmentation_enabled")?;
-        let Some(derived_primary_is_none) =
-            derived_primary_is_none.or((!segmentation_enabled).then_some(true))
-        else {
+        let enabled = sr.read_flag("segmentation_enabled")?;
+        let Some(primary_none) = derived_primary_is_none.or((!enabled).then_some(true)) else {
             return Ok(None);
         };
-        parse_segmentation_params_body(
-            sr,
-            seg,
-            mfh,
-            segmentation_enabled,
-            derived_primary_is_none,
-            frame_is_switch,
-        )
-        .map(Some)
+        parse_segmentation_params_body(sr, seg, mfh, enabled, primary_none, frame_is_switch)
+            .map(Some)
     })
 }
-
 fn parse_segmentation_params_body<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     seg: &SequenceSegmentConfig,
@@ -110,9 +81,8 @@ fn parse_segmentation_params_body<O: SyntaxObserver>(
     frame_is_switch: bool,
 ) -> Result<SegmentationParams> {
     let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
-    let mut reuse_seg_info = false;
-    let mut segmentation_update_map = false;
-    let mut segmentation_temporal_update = false;
+    let (mut reuse_seg_info, mut segmentation_update_map, mut segmentation_temporal_update) =
+        (false, false, false);
     if segmentation_enabled {
         let (have_seg_params, allow_change, reuse_source) =
             if let Some((mfh_ext, mfh_allow, mfh_info)) =
@@ -159,16 +129,16 @@ fn parse_segmentation_params_body<O: SyntaxObserver>(
             )?;
         }
     }
-    let max_segments = (seg.max_segments as usize).min(MAX_SEGMENTS);
-    let mut seg_id_pre_skip = false;
-    let mut last_active_seg_id = 0u8;
-    for (i, segment) in features.iter().enumerate().take(max_segments) {
+    let (mut seg_id_pre_skip, mut last_active_seg_id) = (false, 0u8);
+    for (i, segment) in features
+        .iter()
+        .enumerate()
+        .take((seg.max_segments as usize).min(MAX_SEGMENTS))
+    {
         for (j, feature) in segment.iter().enumerate() {
             if feature.enabled {
                 last_active_seg_id = i as u8;
-                if j >= SEG_LVL_SKIP {
-                    seg_id_pre_skip = true;
-                }
+                seg_id_pre_skip |= j >= SEG_LVL_SKIP;
             }
         }
     }
@@ -182,7 +152,6 @@ fn parse_segmentation_params_body<O: SyntaxObserver>(
         last_active_seg_id,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,8 +160,7 @@ mod tests {
     use crate::hls::{MfhId, MultiFrameHeaderRecord};
     use crate::segment::SegmentInfo;
     use crate::test_bits::{Bits, bits_bytes, reader_at_zero, tbits};
-
-    fn no_seq_info_view(max_segments: u8) -> SequenceSegmentConfig {
+    fn no_seq(max_segments: u8) -> SequenceSegmentConfig {
         SequenceSegmentConfig {
             enable_ext_seg: max_segments == 16,
             max_segments,
@@ -201,8 +169,7 @@ mod tests {
             segment_info: None,
         }
     }
-
-    fn seq_info_view(allow_change: bool) -> SequenceSegmentConfig {
+    fn seq_info(allow_change: bool) -> SequenceSegmentConfig {
         let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
         features[7][2] = SegmentFeature {
             enabled: true,
@@ -219,24 +186,24 @@ mod tests {
             }),
         }
     }
-
-    fn mfh_seg_view(ext_seg: bool, allow_change: bool) -> MultiFrameHeaderRecord {
+    fn mfh_seg(ext_seg: bool, allow_change: bool) -> MultiFrameHeaderRecord {
         let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
         features[3][0] = SegmentFeature {
             enabled: true,
             data: 9,
         };
         let mut mfh = MultiFrameHeaderRecord::minimal(MfhId::from_raw(1), SequenceHeaderId::ZERO);
-        mfh.mfh_seg_info_present_flag = true;
-        mfh.mfh_ext_seg_flag = Some(ext_seg);
-        mfh.mfh_allow_seg_info_change = Some(allow_change);
+        (
+            mfh.mfh_seg_info_present_flag,
+            mfh.mfh_ext_seg_flag,
+            mfh.mfh_allow_seg_info_change,
+        ) = (true, Some(ext_seg), Some(allow_change));
         mfh.mfh_segment_info = Some(SegmentInfo {
             num_segments: 8,
             features,
         });
         mfh
     }
-
     fn run_seg(
         seg: &SequenceSegmentConfig,
         mfh: Option<&MultiFrameHeaderRecord>,
@@ -247,11 +214,9 @@ mod tests {
         let p = parse_segmentation_params(&mut r, seg, mfh).unwrap();
         (p, r.consumed_bits())
     }
-
     #[test]
     fn mfh_arm_reuse_inferred_copies_mfh_feature_data_when_change_not_allowed() {
-        let mfh = mfh_seg_view(false, false);
-        let (p, n) = run_seg(&no_seq_info_view(8), Some(&mfh), |b| {
+        let (p, n) = run_seg(&no_seq(8), Some(&mfh_seg(false, false)), |b| {
             b.bit(1);
         });
         assert_eq!(
@@ -265,11 +230,9 @@ mod tests {
             (1, true, true, 9, 3)
         );
     }
-
     #[test]
     fn mfh_arm_ext_seg_mismatch_yields_no_seg_params_and_parses_fresh() {
-        let mfh = mfh_seg_view(true, true);
-        let (p, n) = run_seg(&no_seq_info_view(8), Some(&mfh), |b| {
+        let (p, n) = run_seg(&no_seq(8), Some(&mfh_seg(true, true)), |b| {
             b.bit(1);
             for _ in 0..8 {
                 b.f(0, 3);
@@ -278,16 +241,11 @@ mod tests {
         assert_eq!((n, p.reuse_seg_info, p.last_active_seg_id), (25, false, 0));
         assert!(p.features.iter().flatten().all(|f| !f.enabled));
     }
-
     #[test]
     fn mfh_arm_takes_priority_over_sequence_branch() {
-        let (p, _) = run_seg(
-            &seq_info_view(false),
-            Some(&mfh_seg_view(false, false)),
-            |b| {
-                b.bit(1);
-            },
-        );
+        let (p, _) = run_seg(&seq_info(false), Some(&mfh_seg(false, false)), |b| {
+            b.bit(1);
+        });
         assert_eq!(
             (
                 p.features[3][0].enabled,
@@ -297,10 +255,9 @@ mod tests {
             (true, false, 3)
         );
     }
-
     #[test]
     fn segmentation_intra_reuse_mfh_inter_and_eof_cases() {
-        let (p, n) = run_seg(&no_seq_info_view(8), None, |b| {
+        let (p, n) = run_seg(&no_seq(8), None, |b| {
             b.bit(0);
         });
         assert_eq!(
@@ -321,8 +278,7 @@ mod tests {
                 .flatten()
                 .all(|f| *f == SegmentFeature::DISABLED)
         );
-
-        let (p, n) = run_seg(&no_seq_info_view(8), None, |b| {
+        let (p, n) = run_seg(&no_seq(8), None, |b| {
             b.bit(1);
             for _ in 0..2 {
                 b.f(0, 3);
@@ -338,21 +294,15 @@ mod tests {
                 p.segmentation_enabled,
                 p.reuse_seg_info,
                 p.features[2][0].enabled,
-                p.features[2][0].data
-            ),
-            (35, true, false, true, 100)
-        );
-        assert_eq!(
-            (
+                p.features[2][0].data,
                 p.segmentation_update_map,
                 p.segmentation_temporal_update,
                 p.last_active_seg_id,
                 p.seg_id_pre_skip
             ),
-            (true, false, 2, false)
+            (35, true, false, true, 100, true, false, 2, false)
         );
-
-        let (p, n) = run_seg(&no_seq_info_view(8), None, |b| {
+        let (p, n) = run_seg(&no_seq(8), None, |b| {
             b.bit(1);
             for _ in 0..5 {
                 b.f(0, 3);
@@ -371,8 +321,7 @@ mod tests {
             ),
             (25, true, 5, true)
         );
-
-        let (p, n) = run_seg(&no_seq_info_view(16), None, |b| {
+        let (p, n) = run_seg(&no_seq(16), None, |b| {
             b.bit(1);
             for _ in 0..15 {
                 b.f(0, 3);
@@ -383,9 +332,8 @@ mod tests {
             (n, p.last_active_seg_id, p.seg_id_pre_skip),
             (59, 15, false)
         );
-
         for (allow, raw, exp_n) in [(false, "1", 1), (true, "11", 2)] {
-            let v = seq_info_view(allow);
+            let v = seq_info(allow);
             let (p, n) = run_seg(&v, None, |b| b.raw(raw));
             assert_eq!(
                 (
@@ -408,8 +356,7 @@ mod tests {
                 )
             );
         }
-
-        let (p, n) = run_seg(&seq_info_view(true), None, |b| {
+        let (p, n) = run_seg(&seq_info(true), None, |b| {
             b.raw("10");
             for _ in 0..8 {
                 b.f(0, 3);
@@ -425,12 +372,7 @@ mod tests {
                 .flatten()
                 .all(|f| *f == SegmentFeature::DISABLED)
         );
-
-        let (p, n) = run_seg(
-            &no_seq_info_view(8),
-            Some(&mfh_seg_view(false, true)),
-            |b| b.raw("11"),
-        );
+        let (p, n) = run_seg(&no_seq(8), Some(&mfh_seg(false, true)), |b| b.raw("11"));
         assert_eq!(
             (
                 n,
@@ -440,22 +382,16 @@ mod tests {
             ),
             (2, true, true, 3)
         );
-
         for (buf, mfh) in [
             (&[][..], None),
             (&[0b1000_0000u8][..], None),
-            (&[][..], Some(mfh_seg_view(false, true))),
+            (&[][..], Some(mfh_seg(false, true))),
         ] {
             assert!(matches!(
-                parse_segmentation_params(
-                    &mut reader_at_zero(buf),
-                    &no_seq_info_view(8),
-                    mfh.as_ref()
-                ),
+                parse_segmentation_params(&mut reader_at_zero(buf), &no_seq(8), mfh.as_ref()),
                 Err(Error::UnexpectedEof { .. })
             ));
         }
-
         for (raw, primary_none, exp) in [
             ("1", Some(true), Some((true, false, 1))),
             ("111", Some(false), Some((true, true, 3))),
@@ -465,7 +401,7 @@ mod tests {
             let mut r = reader_at_zero(&d);
             let got = parse_inter_segmentation_params(
                 &mut r,
-                &seq_info_view(false),
+                &seq_info(false),
                 None,
                 primary_none,
                 false,
@@ -483,46 +419,44 @@ mod tests {
                 assert_eq!(r.consumed_bits(), 1);
             }
         }
-
         let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
-        for (seg_slot, data) in features.iter_mut().zip([-9, -3, 3, 9]) {
-            seg_slot[0] = SegmentFeature {
+        for (slot, data) in features.iter_mut().zip([-9, -3, 3, 9]) {
+            slot[0] = SegmentFeature {
                 enabled: true,
                 data,
             };
         }
-        let expected = SegmentationParams {
-            segmentation_enabled: true,
-            reuse_seg_info: false,
-            features,
-            segmentation_update_map: true,
-            segmentation_temporal_update: false,
-            seg_id_pre_skip: false,
-            last_active_seg_id: 3,
-        };
-        let seg = no_seq_info_view(8);
+        let seg = no_seq(8);
         let mut w = crate::write::BitWriter::new();
         w.write_flag(true).unwrap();
-        crate::write::write_seg_info(
-            &mut w,
-            &SegmentInfo {
-                num_segments: seg.max_segments,
-                features,
-            },
-            seg.max_segments,
-        )
-        .unwrap();
+        for seg_f in features.iter().take(seg.max_segments as usize) {
+            w.write_flag(seg_f[0].enabled).unwrap();
+            if seg_f[0].enabled {
+                w.write_su(seg_f[0].data, 10).unwrap();
+            }
+            w.write_bits(0, 2).unwrap();
+        }
         w.write_flag(true).unwrap();
         w.write_flag(false).unwrap();
-        let bit_len = w.bit_len();
-        let data = w.into_bytes();
+        let (bit_len, data) = (w.bit_len(), w.into_bytes());
         let mut r = reader_at_zero(&data);
         assert_eq!(
             (
                 parse_inter_segmentation_params(&mut r, &seg, None, Some(false), false).unwrap(),
                 r.consumed_bits()
             ),
-            (Some(expected), bit_len)
+            (
+                Some(SegmentationParams {
+                    segmentation_enabled: true,
+                    reuse_seg_info: false,
+                    features,
+                    segmentation_update_map: true,
+                    segmentation_temporal_update: false,
+                    seg_id_pre_skip: false,
+                    last_active_seg_id: 3,
+                }),
+                bit_len
+            )
         );
         assert!(matches!(
             parse_inter_segmentation_params(
@@ -536,7 +470,6 @@ mod tests {
         ));
     }
 }
-
 #[cfg(test)]
 mod proptests {
     use super::*;
@@ -559,17 +492,12 @@ mod proptests {
                 SegmentInfo { num_segments: max_segments.min(MAX_SEGMENTS as u8), features: arr }
             };
             let seg = SequenceSegmentConfig {
-                enable_ext_seg: ext,
-                max_segments,
-                seq_seg_info_present_flag: seq_pres,
-                seq_allow_seg_info_change: Some(seq_allow),
-                segment_info: has_stored.then(|| mk(stored)),
+                enable_ext_seg: ext, max_segments, seq_seg_info_present_flag: seq_pres,
+                seq_allow_seg_info_change: Some(seq_allow), segment_info: has_stored.then(|| mk(stored)),
             };
             let mfh = with_mfh.then(|| {
                 let mut rec = MultiFrameHeaderRecord::minimal(crate::hls::MfhId::from_raw(1), crate::headers::sequence::SequenceHeaderId::ZERO);
-                rec.mfh_seg_info_present_flag = true;
-                rec.mfh_ext_seg_flag = Some(mfh_ext);
-                rec.mfh_allow_seg_info_change = Some(mfh_allow);
+                (rec.mfh_seg_info_present_flag, rec.mfh_ext_seg_flag, rec.mfh_allow_seg_info_change) = (true, Some(mfh_ext), Some(mfh_allow));
                 rec.mfh_segment_info = Some(mk(mfh_slot));
                 rec
             });

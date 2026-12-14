@@ -4,6 +4,7 @@
 //! AV2 frame-header `tile_info()` writer (§ 5.18.7.2, `ENC-BITSTREAM-WRITER`).
 
 use crate::write::guard::{WriteError, WriteResult, reject_fh};
+use crate::write::seq_tile::{compute_tile_grid, valid_tile_starts, write_tile_params};
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{FrameSize, TileInfo, uniform_eligible};
 use splot_core::headers::sequence::SequenceHeader;
@@ -15,7 +16,6 @@ use splot_core::tile::{
     parse_tile_layout, reuse_tile_params,
 };
 use splot_core::write::BitWriter;
-use splot_core::write::seq_tile::{compute_tile_grid, valid_tile_starts, write_tile_params};
 
 /// Writes `tile_info()` (AV2 v1.0.0 § 5.18.7.2), the inverse of [`splot_core::headers::frame::parse_tile_info`].
 ///

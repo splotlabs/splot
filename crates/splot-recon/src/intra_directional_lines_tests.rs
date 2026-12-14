@@ -119,11 +119,11 @@ fn lines<T: ReconSample + LineSample>((pol, res): (SimdPolicy, ResolvedBackend),
                         (pack_avx2_taps(taps), KernelSource::NativeSimd("avx2"));
                     if short_avx2_line(len) {
                         reg!("avx2", "directional.short-line.avx2", asrc, out, |buf| {
-                            short_line_avx2(tok, win, p01, p23, &mut buf[1..=len])
+                            short_line_avx2(tok, win, p01, p23, &mut buf[1..=len]);
                         });
                     } else {
                         reg!("avx2", "directional.full-line.avx2", asrc, out, |buf| {
-                            full_line_avx2(tok, win, p01, p23, &mut buf[1..=len])
+                            full_line_avx2(tok, win, p01, p23, &mut buf[1..=len]);
                         });
                     }
                 }

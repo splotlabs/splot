@@ -151,7 +151,7 @@ fn write_top_level_ptl(
                 .aggregate_info
                 .as_ref()
                 .ok_or_else(|| non_canonical("aggregate_info_gate"))?;
-            splot_core::write::write_aggregate_info_fields(
+            crate::write::write_aggregate_info_fields(
                 body,
                 aggregate.config_idc,
                 aggregate.aggregate_level_idx,
@@ -236,7 +236,7 @@ fn write_entry_ptl(
         if ptl.target_xlayer_id != target_xlayer {
             return Err(non_canonical("entry_ptl_gate"));
         }
-        splot_core::write::write_seq_ptl_fields(
+        crate::write::write_seq_ptl_fields(
             body,
             ptl.seq_profile_idc.get(),
             ptl.level_idx,

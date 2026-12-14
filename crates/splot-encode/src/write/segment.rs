@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 `seg_info(numSegments)` writer — the inverse of the § 5.4.9 `seg_info()` parser ([`crate::segment::parse_seg_info`]; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`) (`ENC-BITSTREAM-WRITER`).
+//! AV2 `seg_info(numSegments)` writer — the inverse of the § 5.4.9 `seg_info()` parser ([`splot_core::segment::parse_seg_info`]; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`) (`ENC-BITSTREAM-WRITER`).
 
-use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo};
-use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteResult, reject_seq};
+use crate::write::guard::{WriteResult, reject_seq};
+use splot_core::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo};
+use splot_core::write::BitWriter;
 
 const SEGMENTATION_FEATURE_BITS: [u32; SEG_LVL_MAX] = [9, 0, 0];
 
@@ -15,7 +15,7 @@ const MAXQ_BITS: i32 = 255 + 4 * 24;
 
 const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [MAXQ_BITS, 0, 0];
 
-/// Writes `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`), the exact inverse of [`crate::segment::parse_seg_info`].
+/// Writes `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`), the exact inverse of [`splot_core::segment::parse_seg_info`].
 ///
 /// # Errors
 /// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
@@ -60,9 +60,9 @@ pub fn write_seg_info(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::segment::parse_seg_info;
-    use crate::test_bits::{bits_bytes, reader_at_zero, tbits};
     use crate::write::WriteError;
+    use crate::write::test_bits::{bits_bytes, reader_at_zero, tbits};
+    use splot_core::segment::parse_seg_info;
 
     fn parse(bytes: &[u8], n: u8) -> SegmentInfo {
         parse_seg_info(&mut reader_at_zero(bytes), n).unwrap()
@@ -178,9 +178,9 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::segment::parse_seg_info;
-    use crate::test_bits::reader_at_zero;
+    use crate::write::test_bits::reader_at_zero;
     use proptest::prelude::*;
+    use splot_core::segment::parse_seg_info;
 
     proptest! {
         #[test]

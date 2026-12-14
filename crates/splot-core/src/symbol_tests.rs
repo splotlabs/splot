@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::tables::conversion::PROB_INC;
-
 fn adapt_default_row_to_equal_adjacent() -> ([i32; 8], usize) {
     let mut cdf = crate::tables::cdf::DEFAULT_CCTX_TYPE_CDF.map(i32::from);
     let n = cdf.len() - 1;
@@ -16,7 +15,6 @@ fn adapt_default_row_to_equal_adjacent() -> ([i32; 8], usize) {
     }
     (cdf, n)
 }
-
 #[test]
 fn init_finish_checkpoint_and_literal_basics() {
     use SymbolDecoderErrorKind as K;
@@ -31,16 +29,13 @@ fn init_finish_checkpoint_and_literal_basics() {
             (bits, max_bits)
         );
     }
-
-    let mut d = SymbolDecoder::new(&[0xA5; 16]).unwrap();
-    let mut expected = 8 * 16i64 - 15;
+    let (mut d, mut exp) = (SymbolDecoder::new(&[0xA5; 16]).unwrap(), 8 * 16i64 - 15);
     for w in [7, 32, 1, 19, 32, 32, 32, 13] {
         d.read_literal(w).unwrap();
-        expected -= i64::from(w);
-        assert_eq!(d.symbol_max_bits(), expected);
+        exp -= i64::from(w);
+        assert_eq!(d.symbol_max_bits(), exp);
     }
-    assert!(expected < 0);
-
+    assert!(exp < 0);
     for (buf, consumed, pad_end) in [(&[0x80u8][..], 8, 8), (&[0x80, 0x00][..], 16, 16)] {
         let s = SymbolDecoder::new(buf).unwrap().finish().unwrap();
         assert_eq!(
@@ -52,8 +47,7 @@ fn init_finish_checkpoint_and_literal_basics() {
             (consumed, 0, pad_end)
         );
     }
-
-    for (buf, expected_kind) in [
+    for (buf, exp_k) in [
         (
             &[][..],
             K::SymbolMaxBitsTooSmall {
@@ -63,42 +57,39 @@ fn init_finish_checkpoint_and_literal_basics() {
         (&[0x00][..], K::MissingTrailingOneBit),
         (&[0xA0][..], K::NonZeroPaddingBit),
     ] {
-        assert!(matches!(
-            SymbolDecoder::new(buf).unwrap().finish(),
-            Err(Error::InvalidSymbolDecoderState { kind, .. }) if kind == expected_kind
-        ));
+        assert!(
+            matches!(SymbolDecoder::new(buf).unwrap().finish(), Err(Error::InvalidSymbolDecoderState { kind, .. }) if kind == exp_k)
+        );
     }
-
     let mut d = SymbolDecoder::new(&[0x81]).unwrap();
     for _ in 0..7 {
         let _ = d.read_bool().unwrap();
     }
-    assert_eq!(d.symbol_max_bits(), -14);
-    assert_eq!(d.finish().unwrap().trailing_bit_position.get(), 7);
-
-    assert!(
-        SymbolDecoder::new(&[0b1000_0000, 0])
-            .unwrap()
-            .read_bool()
-            .unwrap()
+    assert_eq!(
+        (
+            d.symbol_max_bits(),
+            d.finish().unwrap().trailing_bit_position.get()
+        ),
+        (-14, 7)
     );
-    let mut lit = SymbolDecoder::new(&[0b1011_0000, 0]).unwrap();
+    assert!(SymbolDecoder::new(&[0x80, 0]).unwrap().read_bool().unwrap());
+    let mut lit = SymbolDecoder::new(&[0xB0, 0]).unwrap();
     assert_eq!(
         (lit.read_literal(4).unwrap(), lit.symbol_count()),
         (0b1011, 4)
     );
-    assert!(matches!(
-        lit.read_literal(33),
-        Err(Error::InvalidSymbolDecoderState {
-            kind: K::LiteralWidthTooLarge {
-                requested: 33,
-                max: 32
-            },
-            ..
-        })
-    ));
-    assert_eq!(lit.symbol_count(), 4);
-
+    assert!(
+        matches!(
+            lit.read_literal(33),
+            Err(Error::InvalidSymbolDecoderState {
+                kind: K::LiteralWidthTooLarge {
+                    requested: 33,
+                    max: 32
+                },
+                ..
+            })
+        ) && lit.symbol_count() == 4
+    );
     let mut cp_dec = SymbolDecoder::new(&[0x00, 0x80]).unwrap();
     let init = cp_dec.checkpoint();
     assert_eq!(
@@ -136,10 +127,8 @@ fn init_finish_checkpoint_and_literal_basics() {
             cp_dec.range()
         )
     );
-    assert_ne!(cp, init);
-    assert_eq!(EC_PROB_SHIFT, 7);
+    assert!(cp != init && EC_PROB_SHIFT == 7);
 }
-
 #[test]
 fn unary_and_literal_chunks_match_one_bit_loop_and_range_guard() {
     let payloads = [
@@ -149,9 +138,11 @@ fn unary_and_literal_chunks_match_one_bit_loop_and_range_guard() {
     ];
     let prime = |d: &mut SymbolDecoder<'_>| {
         let mut cdf = [8192, 16_384, 24_576, 0, 0];
-        let _ = d.read_symbol(&mut cdf).unwrap();
-        let _ = d.read_literal(3).unwrap();
-        let _ = d.read_bool().unwrap();
+        let _ = (
+            d.read_symbol(&mut cdf).unwrap(),
+            d.read_literal(3).unwrap(),
+            d.read_bool().unwrap(),
+        );
     };
     for payload in payloads {
         for max_bits in [1, 5, 6, 21, 32] {
@@ -181,10 +172,7 @@ fn unary_and_literal_chunks_match_one_bit_loop_and_range_guard() {
             );
             prime(&mut a);
             prime(&mut b);
-            let mut ref_v = 0;
-            for _ in 0..width {
-                ref_v = (ref_v << 1) | b.read_literal(1).unwrap();
-            }
+            let ref_v = (0..width).fold(0, |acc, _| (acc << 1) | b.read_literal(1).unwrap());
             assert_eq!(
                 (a.read_literal(width).unwrap(), a.checkpoint()),
                 (ref_v, b.checkpoint())
@@ -204,7 +192,6 @@ fn unary_and_literal_chunks_match_one_bit_loop_and_range_guard() {
         ));
     }
 }
-
 #[test]
 fn read_symbol_thresholds_updates_validation_and_arities() {
     use SymbolCdfErrorKind as E;
@@ -218,18 +205,18 @@ fn read_symbol_thresholds_updates_validation_and_arities() {
     ] {
         let mut row = cdf4;
         assert_eq!(
-            SymbolDecoder::with_config(&data, disabled)
-                .unwrap()
-                .read_symbol(&mut row)
-                .unwrap()
-                .get(),
-            expected
+            (
+                SymbolDecoder::with_config(&data, disabled)
+                    .unwrap()
+                    .read_symbol(&mut row)
+                    .unwrap()
+                    .get(),
+                row
+            ),
+            (expected, cdf4)
         );
-        assert_eq!(row, cdf4);
     }
-
-    let mut d = SymbolDecoder::new(&[0x00, 0x80]).unwrap();
-    let mut bin = [16_384, 0, 0];
+    let (mut d, mut bin) = (SymbolDecoder::new(&[0x00, 0x80]).unwrap(), [16_384, 0, 0]);
     assert_eq!(
         (
             d.read_symbol(&mut bin).unwrap().get(),
@@ -239,7 +226,6 @@ fn read_symbol_thresholds_updates_validation_and_arities() {
         (0, 1, 1 << CDF_COUNT_SHIFT)
     );
     assert!(bin[0] > 16_384);
-
     let mut row = cdf4;
     assert_eq!(
         SymbolDecoder::new(&[0xFF, 0xFF])
@@ -250,43 +236,43 @@ fn read_symbol_thresholds_updates_validation_and_arities() {
         3
     );
     assert_eq!(row, [7936, 15_872, 23_808, 1 << CDF_COUNT_SHIFT, 0]);
-
     let mut bin_dis = [16_384, 0, 0];
     assert_eq!(
-        SymbolDecoder::with_config(&[0x80, 0x00], disabled)
-            .unwrap()
-            .read_symbol(&mut bin_dis)
-            .unwrap()
-            .get(),
-        1
+        (
+            SymbolDecoder::with_config(&[0x80, 0x00], disabled)
+                .unwrap()
+                .read_symbol(&mut bin_dis)
+                .unwrap()
+                .get(),
+            bin_dis
+        ),
+        (1, [16_384, 0, 0])
     );
-    assert_eq!(bin_dis, [16_384, 0, 0]);
-
     let mut capped = [16_384, 32 << CDF_COUNT_SHIFT, 0];
     SymbolDecoder::new(&[0x00, 0x80])
         .unwrap()
         .read_symbol(&mut capped)
         .unwrap();
     assert_eq!(capped[1], 32 << CDF_COUNT_SHIFT);
-
-    for (count, expected) in [
-        (0, [7936, 16_896, 24_832, 6 + (1 << 7), 0]),
-        (16, [7936, 16_896, 24_832, 6 + (17 << 7), 0]),
-        (32, [8064, 16_640, 24_704, 6 + (32 << 7), 0]),
+    for (rate_index, count, expected) in [
+        (6usize, 0, [7936i32, 16_896, 24_832, 6 + (1 << 7), 0]),
+        (6, 16, [7936, 16_896, 24_832, 6 + (17 << 7), 0]),
+        (6, 32, [8064, 16_640, 24_704, 6 + (32 << 7), 0]),
+        (50, 0, [7168, 18_432, 25_600, 50 + (1 << 7), 0]),
+        (3, 32, [8160, 16_448, 24_608, 3 + (32 << 7), 0]),
     ] {
-        let mut c = [8192, 16_384, 24_576, 6 + (count << 7), 0];
+        let mut c = [8192, 16_384, 24_576, (rate_index as i32) + (count << 7), 0];
         update_cdf(
             &mut c,
             CdfShape {
                 n: 4,
-                rate_index: 6,
+                rate_index,
                 count,
             },
             1,
         );
         assert_eq!(c, expected);
     }
-
     let mut min_rate = [16_384, 50, 0];
     update_cdf(
         &mut min_rate,
@@ -298,29 +284,6 @@ fn read_symbol_thresholds_updates_validation_and_arities() {
         1,
     );
     assert_eq!(min_rate, [12_288, 50 + (1 << 7), 0]);
-    for (rate_index, count, expected) in [
-        (50usize, 0u16, [7168i32, 18_432, 25_600, 50 + (1 << 7), 0]),
-        (3, 32, [8160, 16_448, 24_608, 3 + (32 << 7), 0]),
-    ] {
-        let mut c = [
-            8192i32,
-            16_384,
-            24_576,
-            (rate_index as i32) + (i32::from(count) << 7),
-            0,
-        ];
-        update_cdf(
-            &mut c,
-            CdfShape {
-                n: 4,
-                rate_index,
-                count: i32::from(count),
-            },
-            1,
-        );
-        assert_eq!(c, expected);
-    }
-
     let invalid: [(&[i32], E); 5] = [
         (&[1, 0], E::UnsupportedLength { len: 2 }),
         (
@@ -353,14 +316,12 @@ fn read_symbol_thresholds_updates_validation_and_arities() {
         ),
     ];
     for (bad, expected) in invalid {
-        let mut dec = SymbolDecoder::new(&[0x00, 0x80]).unwrap();
-        let mut c = bad.to_vec();
+        let (mut dec, mut c) = (SymbolDecoder::new(&[0x00, 0x80]).unwrap(), bad.to_vec());
         assert!(
             matches!(dec.read_symbol(&mut c), Err(Error::InvalidSymbolCdf { kind, .. }) if kind == expected)
         );
         assert_eq!((c.as_slice(), dec.symbol_count()), (bad, 0));
     }
-
     for n in MIN_SYMBOLS..=MAX_SYMBOLS {
         assert_eq!(PROB_INC[n - 2][n - 1], 0);
         let step = CDF_PROB_SCALE as i32 / n as i32;
@@ -371,18 +332,19 @@ fn read_symbol_thresholds_updates_validation_and_arities() {
         for (buf, exp) in [([0x00, 0x00], 0usize), ([0xFF, 0xFF], n - 1)] {
             let mut r = row.clone();
             assert_eq!(
-                SymbolDecoder::with_config(&buf, disabled)
-                    .unwrap()
-                    .read_symbol(&mut r)
-                    .unwrap()
-                    .get() as usize,
-                exp
+                (
+                    SymbolDecoder::with_config(&buf, disabled)
+                        .unwrap()
+                        .read_symbol(&mut r)
+                        .unwrap()
+                        .get() as usize,
+                    r
+                ),
+                (exp, row.clone())
             );
-            assert_eq!(r, row);
         }
     }
 }
-
 #[test]
 fn equal_adjacent_adaptation_determinism_trusted_and_rate_tables() {
     let disabled = SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Disabled);
@@ -393,27 +355,26 @@ fn equal_adjacent_adaptation_determinism_trusted_and_rate_tables() {
         ([0x7F, 0x80], 2),
         ([0xBF, 0xC0], 3),
     ] {
-        let mut d = SymbolDecoder::with_config(&data, disabled).unwrap();
-        let mut c = eq_row;
+        let (mut d, mut c) = (SymbolDecoder::with_config(&data, disabled).unwrap(), eq_row);
         assert_eq!(
             (d.read_symbol(&mut c).unwrap().get(), c, d.symbol_count()),
             (expected, eq_row, 1)
         );
     }
-
     let (mut adapted, n) = adapt_default_row_to_equal_adjacent();
-    assert!((1..n - 1).any(|i| adapted[i] == adapted[i - 1]));
     assert!(
-        adapted[..n - 1]
-            .iter()
-            .all(|&v| (1..=CDF_PROB_MAX).contains(&v))
+        (1..n - 1).any(|i| adapted[i] == adapted[i - 1])
+            && adapted[..n - 1]
+                .iter()
+                .all(|&v| (1..=CDF_PROB_MAX).contains(&v))
     );
     let mut d = SymbolDecoder::with_config(&[0xFF, 0xFF], disabled).unwrap();
     assert!(usize::from(d.read_symbol(&mut adapted).unwrap().get()) < n && d.symbol_count() == 1);
-
     let decode_run = || {
-        let mut dec = SymbolDecoder::new(&[0x5A, 0xC3]).unwrap();
-        let mut row = [10_922, 21_844, 0, 0];
+        let (mut dec, mut row) = (
+            SymbolDecoder::new(&[0x5A, 0xC3]).unwrap(),
+            [10_922, 21_844, 0, 0],
+        );
         let syms: Vec<u8> = (0..20)
             .map(|_| dec.read_symbol(&mut row).unwrap().get())
             .collect();
@@ -421,9 +382,7 @@ fn equal_adjacent_adaptation_determinism_trusted_and_rate_tables() {
         (syms, dec.symbol_max_bits())
     };
     let (r1, r2) = (decode_run(), decode_run());
-    assert_eq!(r1, r2);
-    assert!(r1.1 < 0);
-
+    assert!(r1 == r2 && r1.1 < 0);
     let trusted = SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
     for mut bad in [
         vec![100_000, 0, 5],
@@ -434,7 +393,6 @@ fn equal_adjacent_adaptation_determinism_trusted_and_rate_tables() {
             .unwrap()
             .read_symbol(&mut bad);
     }
-
     for (index, rates) in PARA_ADJUSTMENT_LIST.iter().enumerate() {
         for count in 0..=MAX_CDF_COUNT {
             let state = (index as i32 | count << CDF_COUNT_SHIFT) as u16;
@@ -453,7 +411,6 @@ fn equal_adjacent_adaptation_determinism_trusted_and_rate_tables() {
             }
         }
     }
-
     for state in 0..=u16::MAX {
         let masked = usize::from(state) & ((1 << (CDF_COUNT_SHIFT + 6)) - 1);
         let index = masked & RATE_INDEX_MASK as usize;
@@ -470,11 +427,12 @@ fn equal_adjacent_adaptation_determinism_trusted_and_rate_tables() {
         };
         let base = 3 + ti as i32 + PARA_ADJUSTMENT_LIST[list][ti];
         let inc = u32::from(count < 32) << CDF_COUNT_SHIFT;
-        assert_eq!(trusted_rate::<2>(state), (base + 1) as u32 | inc);
-        assert_eq!(trusted_rate::<4>(state), (base + 2) as u32 | inc);
+        assert_eq!(
+            (trusted_rate::<2>(state), trusted_rate::<4>(state)),
+            ((base + 1) as u32 | inc, (base + 2) as u32 | inc)
+        );
     }
 }
-
 #[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
 #[test]
 fn lane_bits_count_like_count_ones() {
@@ -482,17 +440,14 @@ fn lane_bits_count_like_count_ones() {
         assert_eq!(bits_set(bits), bits.count_ones(), "{bits:#x}");
     }
 }
-
 #[path = "symbol_kernel_tests.rs"]
 mod kernels;
-
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_cdf() {
     kernels::rows();
 }
-
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_trusted_cdf() {

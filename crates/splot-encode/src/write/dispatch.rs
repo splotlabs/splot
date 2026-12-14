@@ -3,26 +3,26 @@
 
 //! The unified complete-OBU payload writer (`ENC-BITSTREAM-WRITER`) — the inverse of [`splot_core::obu::dispatch_obu_payload`] + [`splot_core::obu::finish_obu_payload`].
 
+use crate::write::atlas_segment::write_atlas_segment;
 use crate::write::buffer_removal_timing::write_buffer_removal_timing;
 use crate::write::content_interpretation::write_content_interpretation;
+use crate::write::film_grain::write_film_grain;
 use crate::write::guard::{
     WriteError, WriteResult, reject_atlas, reject_brt, reject_ci, reject_fg, reject_lcr,
     reject_meta, reject_mfh, reject_msdo, reject_ops, reject_qm, reject_seq,
 };
+use crate::write::layer_config_record::write_layer_config_record;
 use crate::write::metadata::{write_metadata_group_obu_flat, write_metadata_short_obu};
+use crate::write::msdo::write_msdo;
 use crate::write::multi_frame_header::write_multi_frame_header;
 use crate::write::operating_point_set::write_operating_point_set;
 use crate::write::quantizer_matrix::write_quantizer_matrix;
+use crate::write::seq_tile::write_sequence_header;
 use splot_core::headers::padding::PaddingObu;
 use splot_core::obu::{ObuHeader, ParsedObu};
 use splot_core::types::{ExtendedLayerId, ObuType};
 use splot_core::write::BitWriter;
-use splot_core::write::atlas_segment::write_atlas_segment;
-use splot_core::write::film_grain::write_film_grain;
-use splot_core::write::layer_config_record::write_layer_config_record;
-use splot_core::write::msdo::write_msdo;
 use splot_core::write::obu::write_obu_header;
-use splot_core::write::seq_tile::write_sequence_header;
 
 /// Writes one complete OBU — the § 5.2.2 header then the payload + tail — the inverse of a parsed (`ObuHeader`, `ParsedObu`) pair. Equivalent to [`write_obu_header`] followed by [`write_obu_payload`] with `is_extensible` derived from `header.obu_type`. The Annex B size prefix is [`crate::write::write_annexb_obu`]'s job, not this writer's.
 ///

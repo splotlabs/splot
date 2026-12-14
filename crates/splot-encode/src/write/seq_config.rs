@@ -3,13 +3,14 @@
 
 //! AV2 sequence-header child-config writers (§ 5.4.3 – § 5.4.8, `ENC-BITSTREAM-WRITER`).
 
-use crate::headers::sequence::{
+use crate::write::SeqBitWriterExt as _;
+use crate::write::guard::{WriteError, WriteResult, reject_seq};
+use crate::write::segment::write_seg_info;
+use splot_core::headers::sequence::{
     DrlReorder, SequenceInterConfig, SequenceIntraConfig, SequencePartitionConfig,
     SequenceSccConfig, SequenceSegmentConfig, SequenceTqEntropyConfig,
 };
-use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult, reject_seq};
-use crate::write::segment::write_seg_info;
+use splot_core::write::BitWriter;
 
 const MOTION_MODES: usize = 5;
 const INTERINTRA: usize = 1;
@@ -19,7 +20,7 @@ const MAX_REF_BV_STACK_SIZE: u32 = 4;
 const SELECT_SCREEN_CONTENT_TOOLS: u8 = 2;
 const SELECT_INTEGER_MV: u8 = 2;
 
-/// Writes `sequence_partition_config()` (AV2 v1.0.0 § 5.4.3), the exact inverse of [`crate::headers::sequence::parse_sequence_partition_config`].
+/// Writes `sequence_partition_config()` (AV2 v1.0.0 § 5.4.3), the exact inverse of [`splot_core::headers::sequence::parse_sequence_partition_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -66,7 +67,7 @@ pub fn write_sequence_partition_config(
     })
 }
 
-/// Writes `sequence_segment_config()` (AV2 v1.0.0 § 5.4.4), the exact inverse of [`crate::headers::sequence::parse_sequence_segment_config`].
+/// Writes `sequence_segment_config()` (AV2 v1.0.0 § 5.4.4), the exact inverse of [`splot_core::headers::sequence::parse_sequence_segment_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -97,7 +98,7 @@ pub fn write_sequence_segment_config(
     })
 }
 
-/// Writes `sequence_intra_config()` (AV2 v1.0.0 § 5.4.5), the exact inverse of [`crate::headers::sequence::parse_sequence_intra_config`].
+/// Writes `sequence_intra_config()` (AV2 v1.0.0 § 5.4.5), the exact inverse of [`splot_core::headers::sequence::parse_sequence_intra_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -132,7 +133,7 @@ fn write_drl_reorder(writer: &mut BitWriter, reorder: DrlReorder) -> WriteResult
     writer.write_bits(bits, n)
 }
 
-/// Writes `sequence_inter_config()` (AV2 v1.0.0 § 5.4.6), the exact inverse of [`crate::headers::sequence::parse_sequence_inter_config`].
+/// Writes `sequence_inter_config()` (AV2 v1.0.0 § 5.4.6), the exact inverse of [`splot_core::headers::sequence::parse_sequence_inter_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -150,15 +151,13 @@ pub fn write_sequence_inter_config(
             .iter()
             .any(|&e| e);
         if single_picture {
-            let expected = SequenceInterConfig {
-                num_ref_frames: 2,
-                enable_refmvbank: config.enable_refmvbank,
-                drl_reorder: config.drl_reorder,
-                seq_max_bvp_drl_bits_minus_1: config.seq_max_bvp_drl_bits_minus_1,
-                allow_frame_max_bvp_drl_bits: config.allow_frame_max_bvp_drl_bits,
-                enable_bawp: config.enable_bawp,
-                ..SequenceInterConfig::default()
-            };
+            let mut expected = SequenceInterConfig::default();
+            expected.num_ref_frames = 2;
+            expected.enable_refmvbank = config.enable_refmvbank;
+            expected.drl_reorder = config.drl_reorder;
+            expected.seq_max_bvp_drl_bits_minus_1 = config.seq_max_bvp_drl_bits_minus_1;
+            expected.allow_frame_max_bvp_drl_bits = config.allow_frame_max_bvp_drl_bits;
+            expected.enable_bawp = config.enable_bawp;
             reject_seq(*config != expected, "single_picture_inter_inferred")?;
             w.write_flag(config.enable_refmvbank)?;
             write_drl_reorder(w, config.drl_reorder)?;
@@ -245,7 +244,7 @@ pub fn write_sequence_inter_config(
     })
 }
 
-/// Writes `sequence_scc_config()` (AV2 v1.0.0 § 5.4.7), the exact inverse of [`crate::headers::sequence::parse_sequence_scc_config`].
+/// Writes `sequence_scc_config()` (AV2 v1.0.0 § 5.4.7), the exact inverse of [`splot_core::headers::sequence::parse_sequence_scc_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -288,7 +287,7 @@ pub fn write_sequence_scc_config(
     })
 }
 
-/// Writes `sequence_transform_quant_entropy_config()` (AV2 v1.0.0 § 5.4.8), the exact inverse of [`crate::headers::sequence::parse_sequence_transform_quant_entropy_config`].
+/// Writes `sequence_transform_quant_entropy_config()` (AV2 v1.0.0 § 5.4.8), the exact inverse of [`splot_core::headers::sequence::parse_sequence_transform_quant_entropy_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -385,4 +384,5 @@ pub fn write_sequence_transform_quant_entropy_config(
 }
 
 #[cfg(test)]
-include!("seq_config_tests.rs");
+#[path = "seq_config_tests.rs"]
+mod seq_config_tests;

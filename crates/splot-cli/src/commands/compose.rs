@@ -52,23 +52,19 @@ pub(crate) fn run(args: &ComposeArgs) -> Result<ExitCode> {
     let input = File::open(&args.input)
         .with_context(|| format!("Cannot open {}.", args.input.display()))?;
     let mut units = TemporalUnitReader::new(BufReader::new(input));
-    let byte_limit = DecodeLimitThreshold::Max(args.max_bytes.get());
-    let limits = DecodeLimits::default().with_max_decoded_frame_bytes(byte_limit);
+    let limits = DecodeLimits::default()
+        .with_max_decoded_frame_bytes(DecodeLimitThreshold::Max(args.max_bytes.get()));
     let mut decoder = Decoder::new_with_external_atlases(
         DecoderSettings::default()
             .with_threads(args.threads)
             .with_limits(limits),
         super::decode::read_external_atlases(&args.external_atlas)?,
     )?;
-    let mut output = CompositeOutput {
-        compositor: AtlasCompositor::new(limits).with_resampling_filter(args.filter),
-        atlas_id: args.atlas_id,
-        pending: VecDeque::new(),
-        retained_bytes: 0,
-        max_bytes: args.max_bytes.get(),
-        completed: [None; REORDER_WINDOW],
-        latest_unit: 0,
-    };
+    let mut output = CompositeOutput::new(
+        AtlasCompositor::new(limits).with_resampling_filter(args.filter),
+        args.atlas_id,
+        args.max_bytes.get(),
+    );
     super::decode::publish_composite(&args.output, |writer| {
         while let Some(unit) = units.next_temporal_unit()? {
             let index = u64::try_from(unit.index)?;
@@ -76,30 +72,23 @@ pub(crate) fn run(args: &ComposeArgs) -> Result<ExitCode> {
                 .context("The presentation timestamp exceeds the signed 64-bit range.")?;
             let props = DataProps::default().with_pts(pts).with_user_data(index);
             while decoder.send_data(unit.bytes, props)? == SendStatus::Full {
-                if let Some(picture) = decoder.get_picture()? {
-                    output.push(picture, writer)?;
+                if let Some(pic) = decoder.get_picture()? {
+                    output.push(pic, writer)?;
                 }
             }
-            if index == 0
-                && units
-                    .ivf_header()
-                    .is_some_and(|header| header.fourcc != *b"AV02")
-            {
+            if index == 0 && units.ivf_header().is_some_and(|h| h.fourcc != *b"AV02") {
                 bail!("The IVF input must contain AV2.");
             }
         }
-        if let Some(warning) = units.ivf_warning() {
-            bail!("Invalid IVF input. {warning}");
+        if let Some(w) = units.ivf_warning() {
+            bail!("Invalid IVF input. {w}");
         }
         decoder.drain();
-        while let Some(picture) = decoder.get_picture()? {
-            output.push(picture, writer)?;
+        while let Some(pic) = decoder.get_picture()? {
+            output.push(pic, writer)?;
         }
-        if let Some(group) = output.pending.front() {
-            bail!(
-                "Temporal unit {} lacks one or more atlas pictures.",
-                group.unit
-            );
+        if let Some(g) = output.pending.front() {
+            bail!("Temporal unit {} lacks one or more atlas pictures.", g.unit);
         }
         ensure!(
             output.completed.iter().any(Option::is_some),
@@ -110,7 +99,7 @@ pub(crate) fn run(args: &ComposeArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-struct PresentationGroup {
+struct Group {
     unit: u64,
     pts: i64,
     layout: Arc<AtlasLayout>,
@@ -123,7 +112,7 @@ struct PresentationGroup {
 struct CompositeOutput {
     compositor: AtlasCompositor,
     atlas_id: Option<u8>,
-    pending: VecDeque<PresentationGroup>,
+    pending: VecDeque<Group>,
     retained_bytes: u64,
     max_bytes: u64,
     completed: [Option<u64>; REORDER_WINDOW],
@@ -131,16 +120,27 @@ struct CompositeOutput {
 }
 
 impl CompositeOutput {
+    fn new(compositor: AtlasCompositor, atlas_id: Option<u8>, max_bytes: u64) -> Self {
+        Self {
+            compositor,
+            atlas_id,
+            pending: VecDeque::new(),
+            retained_bytes: 0,
+            max_bytes,
+            completed: [None; REORDER_WINDOW],
+            latest_unit: 0,
+        }
+    }
     fn push(&mut self, picture: Picture, writer: &mut dyn Write) -> Result<()> {
         let mut candidates = picture
             .atlas_associations()
             .iter()
             .filter(|a| a.scope.is_global() && self.atlas_id.is_none_or(|id| a.atlas_id == id))
-            .filter_map(|association| {
-                let Some(layout) = &association.layout else {
+            .filter_map(|a| {
+                let Some(layout) = &a.layout else {
                     return Some(Err(anyhow::anyhow!(
                         "Global atlas {} is unavailable.",
-                        association.atlas_id
+                        a.atlas_id
                     )));
                 };
                 match &layout.atlas.mode_info {
@@ -163,9 +163,11 @@ impl CompositeOutput {
         let required = info
             .segments
             .iter()
-            .fold(0u32, |mask, segment| mask | 1 << segment.input_stream_id);
-        let layer = picture.extended_layer_id().get();
-        let layer_bit = 1u32 << layer;
+            .fold(0u32, |m, s| m | 1 << s.input_stream_id);
+        let (layer, layer_bit) = (
+            picture.extended_layer_id().get(),
+            1u32 << picture.extended_layer_id().get(),
+        );
         if required & layer_bit == 0 {
             return Ok(());
         }
@@ -174,17 +176,17 @@ impl CompositeOutput {
         self.latest_unit = self.latest_unit.max(unit);
         let oldest = self.latest_unit.saturating_sub(REORDER_WINDOW as u64 - 1);
         ensure!(
-            unit >= oldest && self.pending.iter().all(|group| group.unit >= oldest),
+            unit >= oldest && self.pending.iter().all(|g| g.unit >= oldest),
             "Pictures exceed the reorder window of {REORDER_WINDOW} temporal units."
         );
         ensure!(
             !self.completed.contains(&Some(unit)),
             "Temporal unit {unit} has an additional picture after composition."
         );
-        let group = if let Some(index) = self.pending.iter().position(|group| group.unit == unit) {
-            &mut self.pending[index]
+        let group = if let Some(i) = self.pending.iter().position(|g| g.unit == unit) {
+            &mut self.pending[i]
         } else {
-            self.pending.push_back_mut(PresentationGroup {
+            self.pending.push_back_mut(Group {
                 unit,
                 pts,
                 layout: Arc::clone(layout),
@@ -202,14 +204,14 @@ impl CompositeOutput {
             group.received & layer_bit == 0,
             "Temporal unit {unit} contains multiple pictures for extended layer {layer}."
         );
-        let bytes = [PlaneId::Y, PlaneId::U, PlaneId::V]
+        let bytes: u64 = [PlaneId::Y, PlaneId::U, PlaneId::V]
             .into_iter()
             .filter_map(|id| picture.plane(id))
-            .map(|plane| match plane {
-                PictureSamples::Eight(plane) => size_of_val(plane.samples()) as u64,
-                PictureSamples::Ten(plane) => size_of_val(plane.samples()) as u64,
+            .map(|p| match p {
+                PictureSamples::Eight(p) => size_of_val(p.samples()) as u64,
+                PictureSamples::Ten(p) => size_of_val(p.samples()) as u64,
             })
-            .sum::<u64>();
+            .sum();
         ensure!(
             bytes <= self.max_bytes - self.retained_bytes,
             "Pending atlas pictures exceed the storage limit of {} bytes.",
@@ -222,18 +224,17 @@ impl CompositeOutput {
         while self
             .pending
             .front()
-            .is_some_and(|group| group.required == group.received)
+            .is_some_and(|g| g.required == g.received)
         {
-            let Some(group) = self.pending.pop_front() else {
+            let Some(g) = self.pending.pop_front() else {
                 break;
             };
-            let pictures: Vec<_> = group.pictures.iter().collect();
-            let canvas = self
-                .compositor
-                .compose(&group.layout, group.pts, &pictures)?;
-            canvas.write_raw(writer)?;
-            self.retained_bytes -= group.bytes;
-            self.completed[(group.unit % REORDER_WINDOW as u64) as usize] = Some(group.unit);
+            let pics: Vec<_> = g.pictures.iter().collect();
+            self.compositor
+                .compose(&g.layout, g.pts, &pics)?
+                .write_raw(writer)?;
+            self.retained_bytes -= g.bytes;
+            self.completed[(g.unit % REORDER_WINDOW as u64) as usize] = Some(g.unit);
         }
         Ok(())
     }
@@ -247,48 +248,38 @@ mod tests {
         let stream = include_bytes!(
             "../../../../tests/conformance/vectors/valid/syn-atlas-alpha-paired-8bit.obu"
         );
-        let mut units = TemporalUnitReader::new(&stream[..]);
-        let first = units
+        let mut tu_reader = TemporalUnitReader::new(&stream[..]);
+        let first = tu_reader
             .next_temporal_unit()?
             .context("Missing first temporal unit")?;
         let decode_first = || -> Result<Decoder> {
-            let mut decoder =
+            let mut d =
                 Decoder::new(DecoderSettings::default().with_threads(ThreadCount::from(1usize)))?;
             assert_eq!(
-                decoder.send_data(
+                d.send_data(
                     first.bytes,
                     DataProps::default().with_pts(0).with_user_data(0)
                 )?,
-                SendStatus::Accepted,
+                SendStatus::Accepted
             );
-            decoder.drain();
-            Ok(decoder)
+            d.drain();
+            Ok(d)
         };
-        let mut output = CompositeOutput {
-            compositor: AtlasCompositor::new(DecodeLimits::default()),
-            atlas_id: None,
-            pending: VecDeque::new(),
-            retained_bytes: 0,
-            max_bytes: 1 << 20,
-            completed: [None; REORDER_WINDOW],
-            latest_unit: 0,
-        };
-        let mut raw = Vec::new();
-        let mut decoder = decode_first()?;
-        while let Some(picture) = decoder.get_picture()? {
-            output.push(picture, &mut raw)?;
+        let mut output =
+            CompositeOutput::new(AtlasCompositor::new(DecodeLimits::default()), None, 1 << 20);
+        let (mut raw, mut dec) = (Vec::new(), decode_first()?);
+        while let Some(p) = dec.get_picture()? {
+            output.push(p, &mut raw)?;
         }
-        let written = raw.len();
-        assert_eq!(written, 144 * 64 * 3 / 2);
+        assert_eq!(raw.len(), 144 * 64 * 3 / 2);
         let extra = decode_first()?
             .get_picture()?
             .context("Missing repeated picture")?;
-        let error = output.push(extra, &mut raw).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Temporal unit 0 has an additional picture after composition."
+        assert!(
+            output.push(extra, &mut raw).unwrap_err().to_string()
+                == "Temporal unit 0 has an additional picture after composition."
+                && raw.len() == 144 * 64 * 3 / 2
         );
-        assert_eq!(raw.len(), written);
         Ok(())
     }
 }

@@ -21,17 +21,19 @@ use common::{
     stream_decode_with_settings as stream_decode, stream_pictures, temporal_units,
 };
 use splot_core::annexb::{ObuEnvelope, parse_annex_b_obus};
-use splot_core::headers::atlas_segment::AtlasSegment;
+use splot_core::bitio::BitReader;
+use splot_core::headers::frame::ceil_log2;
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::headers::sequence::{
     FrameDimensionBits, FrameHeight, FrameWidth, LcrId, LevelIdx, SequenceHeader, SequenceHeaderId,
+    Tier,
 };
 use splot_core::hls::MultistreamDecoderOperation;
 use splot_core::obu::{ObuHeader, ParsedObu, PayloadStatus};
 use splot_core::types::{
     EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
 };
-use splot_core::write::{BitWriter, write_annexb_obu, write_complete_obu};
+use splot_core::write::{BitWriter, write_annexb_obu};
 use splot_decode::{
     BitDepth, DataProps, DecodeError, DecodeFrameReport, DecodeLimitThreshold, DecodeLimits,
     DecodeOptions, DecodeSourceIssue, DecodeSourceIssueKind, Decoder, DecoderSettings,
@@ -177,14 +179,48 @@ fn write_obu(out: &mut Vec<u8>, header: ObuHeader, payload: &[u8]) {
     out.extend_from_slice(&bw.into_bytes());
 }
 
-fn write_parsed(out: &mut Vec<u8>, header: ObuHeader, parsed: &ParsedObu) {
-    let mut full = BitWriter::new();
-    write_complete_obu(&mut full, &header, parsed, &[]).unwrap();
-    let full_bytes = full.into_bytes();
-    let mut framed = BitWriter::new();
-    framed.write_leb128(full_bytes.len() as u32).unwrap();
-    framed.write_le(&full_bytes).unwrap();
-    out.extend_from_slice(&framed.into_bytes());
+fn body_bit_len(payload: &[u8]) -> usize {
+    for (idx, &byte) in payload.iter().enumerate().rev() {
+        if byte != 0 {
+            return idx * 8 + (7 - byte.trailing_zeros() as usize);
+        }
+    }
+    0
+}
+
+fn copy_tail_and_pad(r: &mut BitReader<'_>, w: &mut BitWriter, total: usize) {
+    let mut pos = r.consumed_bits() as usize;
+    while pos < total {
+        w.write_bit(u8::from(r.read_flag().unwrap())).unwrap();
+        pos += 1;
+    }
+    w.write_trailing_bits(8 - w.bit_len() % 8).unwrap();
+}
+
+fn write_msdo_obu(out: &mut Vec<u8>, header: ObuHeader, msdo: &MultistreamDecoderOperation) {
+    let mut w = BitWriter::new();
+    let count = usize::from(msdo.num_streams_minus_2) + 2;
+    w.write_bits_u8(msdo.num_streams_minus_2, 3).unwrap();
+    w.write_bits_u8(msdo.multistream_profile_idc.get(), 5)
+        .unwrap();
+    w.write_bits_u8(msdo.multistream_level_idx, 5).unwrap();
+    w.write_bits_u8(msdo.multistream_tier, 1).unwrap();
+    w.write_flag(msdo.multistream_even_allocation_flag).unwrap();
+    if let Some(idc) = msdo.multistream_large_picture_idc {
+        w.write_bits_u8(idc, 3).unwrap();
+    }
+    for sub in &msdo.sub_streams[..count] {
+        w.write_bits_u8(sub.sub_xlayer_id, 5).unwrap();
+        w.write_bits_u8(sub.sub_stream_max_profile, 5).unwrap();
+        w.write_bits_u8(sub.sub_stream_max_level, 5).unwrap();
+        w.write_bits_u8(sub.sub_stream_max_tier, 1).unwrap();
+    }
+    w.write_flag(msdo.multistream_doh_constraint_flag).unwrap();
+    if header.obu_type.is_extensible_obu() {
+        w.write_bit(0).unwrap();
+    }
+    w.write_trailing_bits(8 - w.bit_len() % 8).unwrap();
+    write_obu(out, header, &w.into_bytes());
 }
 
 fn rewrite_obus(bytes: &[u8], mut f: impl FnMut(&ObuEnvelope<'_>, &mut Vec<u8>)) -> Vec<u8> {
@@ -210,31 +246,85 @@ fn edit_seq(out: &mut Vec<u8>, obu: &ObuEnvelope<'_>, edit: impl FnOnce(&mut Seq
     else {
         unreachable!();
     };
+    let old = seq.general;
     edit(&mut seq);
-    write_parsed(out, obu.header, &ParsedObu::SequenceHeader(seq));
+    let g = &seq.general;
+    let total = body_bit_len(obu.payload);
+    let mut r = BitReader::new(obu.payload, obu.offset);
+    let _ = r.read_uvlc().unwrap();
+    let _ = r.read_bits(5 + 1 + 5).unwrap();
+    if old.seq_level_idx.get() > 3 && !old.single_picture_header_flag {
+        let _ = r.read_flag().unwrap();
+    }
+    let _ = r.read_uvlc().unwrap();
+    let _ = r.read_uvlc().unwrap();
+    if !old.single_picture_header_flag {
+        let _ = r.read_bits(3 + 1 + 2 + 3).unwrap();
+        if old.max_mlayer_id.get() > 0 {
+            let _ = r
+                .read_bits(ceil_log2(u32::from(old.max_mlayer_id.get()) + 1))
+                .unwrap();
+        }
+        let _ = r.read_flag().unwrap();
+    }
+    let _ = r
+        .read_bits(
+            4 + 4 + u32::from(old.frame_width_bits.get()) + u32::from(old.frame_height_bits.get()),
+        )
+        .unwrap();
+    let mut w = BitWriter::new();
+    w.write_uvlc(u32::from(g.seq_header_id.get())).unwrap();
+    w.write_bits_u8(g.seq_profile_idc.get(), 5).unwrap();
+    w.write_flag(g.single_picture_header_flag).unwrap();
+    w.write_bits_u8(g.seq_level_idx.get(), 5).unwrap();
+    if g.seq_level_idx.get() > 3 && !g.single_picture_header_flag {
+        w.write_flag(matches!(g.seq_tier, Tier::High)).unwrap();
+    }
+    w.write_uvlc(u32::from(g.chroma_format_idc.get())).unwrap();
+    w.write_uvlc(u32::from(g.bit_depth_idc.get())).unwrap();
+    if !g.single_picture_header_flag {
+        w.write_bits_u8(g.seq_lcr_id.get(), 3).unwrap();
+        w.write_flag(g.still_picture).unwrap();
+        w.write_bits_u8(g.max_tlayer_id.get(), 2).unwrap();
+        w.write_bits_u8(g.max_mlayer_id.get(), 3).unwrap();
+        if g.max_mlayer_id.get() > 0 {
+            w.write_bits(
+                u32::from(g.seq_max_mlayer_count.get() - 1),
+                ceil_log2(u32::from(g.max_mlayer_id.get()) + 1),
+            )
+            .unwrap();
+        }
+        w.write_flag(g.monotonic_output_order_flag).unwrap();
+    }
+    w.write_bits_u8(g.frame_width_bits.get() - 1, 4).unwrap();
+    w.write_bits_u8(g.frame_height_bits.get() - 1, 4).unwrap();
+    w.write_bits(
+        g.max_frame_width.minus_1(),
+        u32::from(g.frame_width_bits.get()),
+    )
+    .unwrap();
+    w.write_bits(
+        g.max_frame_height.minus_1(),
+        u32::from(g.frame_height_bits.get()),
+    )
+    .unwrap();
+    copy_tail_and_pad(&mut r, &mut w, total);
+    write_obu(out, obu.header, &w.into_bytes());
 }
 
-fn edit_lcr(
-    out: &mut Vec<u8>,
-    obu: &ObuEnvelope<'_>,
-    edit: impl FnOnce(&mut LayerConfigurationRecord),
-) {
-    let PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(mut rec)) =
-        obu.payload_status().unwrap()
-    else {
-        unreachable!();
-    };
-    edit(&mut rec);
-    write_parsed(out, obu.header, &ParsedObu::LayerConfigurationRecord(rec));
-}
-
-fn edit_atlas(out: &mut Vec<u8>, obu: &ObuEnvelope<'_>, edit: impl FnOnce(&mut AtlasSegment)) {
-    let PayloadStatus::Parsed(ParsedObu::AtlasSegment(mut layout)) = obu.payload_status().unwrap()
-    else {
-        unreachable!();
-    };
-    edit(&mut layout);
-    write_parsed(out, obu.header, &ParsedObu::AtlasSegment(layout));
+fn patch_bits(payload: &[u8], start_bit: usize, width: usize, value: u32) -> Vec<u8> {
+    let mut buf = payload.to_vec();
+    for i in 0..width {
+        let bit = start_bit + i;
+        let on = (value >> (width - 1 - i)) & 1 != 0;
+        let mask = 1u8 << (7 - (bit % 8));
+        if on {
+            buf[bit / 8] |= mask;
+        } else {
+            buf[bit / 8] &= !mask;
+        }
+    }
+    buf
 }
 
 fn make_msdo_obu(ext_header: bool, lvl: u8, doh_flag: bool, subs: &[(u8, u8, u8, u8)]) -> Vec<u8> {
@@ -275,7 +365,7 @@ fn edit_msdo(bytes: &[u8], edit: impl Fn(&mut MultistreamDecoderOperation)) -> V
                 unreachable!();
             };
             edit(&mut msdo);
-            write_parsed(out, obu.header, &ParsedObu::Msdo(msdo));
+            write_msdo_obu(out, obu.header, &msdo);
         } else {
             write_obu(out, obu.header, obu.payload);
         }
@@ -931,7 +1021,7 @@ fn cmvs_end_transitions_reuse_hls_and_shadow_global_lcr() {
                     };
                     assert_eq!(msdo.sub_streams[1].sub_xlayer_id, 9);
                     msdo.sub_streams[1].sub_stream_max_level += 1;
-                    write_parsed(out, env.header, &ParsedObu::Msdo(msdo));
+                    write_msdo_obu(out, env.header, &msdo);
                 }
                 _ => write_obu(out, env.header, env.payload),
             }
@@ -952,12 +1042,9 @@ fn cmvs_end_transitions_reuse_hls_and_shadow_global_lcr() {
             write_obu(&mut msdo_buf, env.header, env.payload);
             out.extend(&msdo_buf);
         }
-        ObuType::LayerConfigurationRecord => edit_lcr(out, env, |rec| {
-            let LayerConfigurationRecord::Global(g) = rec else {
-                unreachable!();
-            };
-            g.doh_constraint_flag = false;
-        }),
+        ObuType::LayerConfigurationRecord => {
+            write_obu(out, env.header, &patch_bits(env.payload, 46, 1, 0));
+        }
         ObuType::SequenceHeader => {
             write_obu(
                 out,
@@ -1091,11 +1178,7 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
 
     let bad_interop = rewrite_obus(MSDO_10BIT, |env, out| {
         if env.header.obu_type == ObuType::LayerConfigurationRecord {
-            edit_lcr(out, env, |lcr| {
-                if let LayerConfigurationRecord::Global(info) = lcr {
-                    info.aggregate_info.as_mut().unwrap().max_interop = 1;
-                }
-            });
+            write_obu(out, env.header, &patch_bits(env.payload, 68, 4, 1));
         } else {
             write_obu(out, env.header, env.payload);
         }

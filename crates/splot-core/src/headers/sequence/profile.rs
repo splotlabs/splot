@@ -1,32 +1,18 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 `seq_profile_idc` / `multistream_profile_idc` profile value model (AV2 v1.0.0 § 5.4.1 / § 5.6, Annex A.2 Table A.1).
+//! AV2 `seq_profile_idc` / `multistream_profile_idc` profile value model (Annex A.2 Table A.1).
 
 use super::ChromaFormatIdc;
-
-/// The AV2 profile a `seq_profile_idc` (AV2 v1.0.0 § 5.4.1) or `multistream_profile_idc` (§ 5.6) value names. Both 5-bit fields share this value space, defined by Annex A.2 Table A.1 (docs/spec/av2/1.0.0/annex-a-profiles-levels-and-tiers.md, mirror lines 59-90). Feature: `AV2-A-PROFILES`.
-#[derive(Debug, Clone, Copy)]
-pub enum ProfileIdc {
-    /// `Main_420_10_IP0` (`seq_profile_idc == 0`, Table A.1 line 64).
-    Main420Ip0,
-    /// `Main_420_10_IP1` (`seq_profile_idc == 1`, Table A.1 line 67).
-    Main420Ip1,
-    /// `Main_420_10_IP2` (`seq_profile_idc == 2`, Table A.1 line 70).
-    Main420Ip2,
-    /// `Main_422_10_IP1` (`seq_profile_idc == 3`, Table A.1 line 73).
-    Main422Ip1,
-    /// `Main_444_10_IP1` (`seq_profile_idc == 4`, Table A.1 line 81).
-    Main444Ip1,
-    /// Reserved (`seq_profile_idc` in `5..=30`, Table A.1 line 85); conforms to no profile.
-    Reserved(u8),
-    /// `Configurable` (`seq_profile_idc == 31`, Table A.1 line 87): constraints come from `chroma_format_idc` / `bit_depth_idc` / `SeqMaxMlayerCnt` and the multi-sequence configuration, not the profile id.
-    Configurable,
+pub_enums! {
+    /// AV2 profile named by `seq_profile_idc` / `multistream_profile_idc` (Annex A.2 Table A.1).
+    #[derive(Debug, Clone, Copy)]
+    pub enum ProfileIdc {
+        Main420Ip0, Main420Ip1, Main420Ip2, Main422Ip1, Main444Ip1, Reserved(u8), Configurable,
+    }
 }
-
 impl ProfileIdc {
-    /// Creates a profile id from the 5-bit `seq_profile_idc` / `multistream_profile_idc` field. The argument is masked to 5 bits, so every input maps to a canonical value (reserved values `5..=30` keep their raw value in `Reserved`).
-    #[must_use]
+    /// Creates a profile id from the 5-bit `seq_profile_idc` field.
     pub const fn from_bits(value: u8) -> Self {
         match value & 0x1F {
             0 => Self::Main420Ip0,
@@ -38,9 +24,7 @@ impl ProfileIdc {
             other => Self::Reserved(other),
         }
     }
-
-    /// Returns the raw `seq_profile_idc` value (the canonical identity).
-    #[must_use]
+    /// Returns the raw `seq_profile_idc` value.
     pub const fn get(self) -> u8 {
         match self {
             Self::Main420Ip0 => 0,
@@ -48,46 +32,30 @@ impl ProfileIdc {
             Self::Main420Ip2 => 2,
             Self::Main422Ip1 => 3,
             Self::Main444Ip1 => 4,
-            Self::Reserved(value) => value,
+            Self::Reserved(v) => v,
             Self::Configurable => 31,
         }
     }
-
-    /// Returns `true` for a reserved profile (`seq_profile_idc` in `5..=30`, Table A.1 line 85), which conforms to no profile of this version. Defined on the raw value so a hand-constructed `Reserved(31)` is correctly not reserved (it is the value 31).
-    #[must_use]
+    /// Returns `true` for reserved profiles (`5..=30`).
     pub const fn is_reserved(self) -> bool {
         matches!(self.get(), 5..=30)
     }
-
-    /// Returns `true` for the Configurable profile (`seq_profile_idc == 31`, Table A.1 line 87).
-    #[must_use]
+    /// Returns `true` for the Configurable profile (`31`).
     pub const fn is_configurable(self) -> bool {
         self.get() == 31
     }
-
-    /// Returns `true` when `chroma` is in this profile's allowed `chroma_format_idc` set (Table A.1, mirror lines 61-90): 400 and 420 for profiles 0-2, plus 422 for profile 3, plus 444 for profile 4, and every format for Configurable. A reserved profile has no allowed set and returns `false`.
-    #[must_use]
+    /// Returns `true` when `chroma` is allowed by this profile (Table A.1).
     pub const fn allows_chroma(self, chroma: ChromaFormatIdc) -> bool {
+        use ChromaFormatIdc as C;
         match self.get() {
-            0..=2 => matches!(
-                chroma,
-                ChromaFormatIdc::Monochrome | ChromaFormatIdc::Yuv420
-            ),
-            3 => matches!(
-                chroma,
-                ChromaFormatIdc::Monochrome | ChromaFormatIdc::Yuv420 | ChromaFormatIdc::Yuv422
-            ),
-            4 => matches!(
-                chroma,
-                ChromaFormatIdc::Monochrome | ChromaFormatIdc::Yuv420 | ChromaFormatIdc::Yuv444
-            ),
+            0..=2 => matches!(chroma, C::Monochrome | C::Yuv420),
+            3 => matches!(chroma, C::Monochrome | C::Yuv420 | C::Yuv422),
+            4 => matches!(chroma, C::Monochrome | C::Yuv420 | C::Yuv444),
             31 => true,
             _ => false,
         }
     }
-
-    /// Returns `BitrateProfileFactor` (Annex A.2 Table A.2) in thousandths: 1000 for profiles 0-2, 1667 for 3 and 2500 for 4. The Configurable and reserved profiles define none.
-    #[must_use]
+    /// Returns `BitrateProfileFactor` (Table A.2) in thousandths.
     pub const fn bitrate_factor_milli(self) -> Option<u32> {
         match self.get() {
             0..=2 => Some(1000),
@@ -97,71 +65,51 @@ impl ProfileIdc {
         }
     }
 }
-
 impl PartialEq for ProfileIdc {
     fn eq(&self, other: &Self) -> bool {
         self.get() == other.get()
     }
 }
-
 impl Eq for ProfileIdc {}
-
 impl PartialOrd for ProfileIdc {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
-
 impl Ord for ProfileIdc {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.get().cmp(&other.get())
     }
 }
-
 impl core::hash::Hash for ProfileIdc {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.get().hash(state);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL_CHROMA: [ChromaFormatIdc; 4] = [
-        ChromaFormatIdc::Monochrome,
-        ChromaFormatIdc::Yuv420,
-        ChromaFormatIdc::Yuv422,
-        ChromaFormatIdc::Yuv444,
-    ];
+    use ChromaFormatIdc as C;
+    const ALL: [C; 4] = [C::Monochrome, C::Yuv420, C::Yuv422, C::Yuv444];
     #[test]
-    fn bitrate_factors_match_table_a2() {
-        let factor = |value| ProfileIdc::from_bits(value).bitrate_factor_milli();
+    fn profile_table_a1_a2() {
+        let factor = |v| ProfileIdc::from_bits(v).bitrate_factor_milli();
         assert_eq!(
             [0, 1, 2, 3, 4].map(factor),
             [1000, 1000, 1000, 1667, 2500].map(Some)
         );
         assert_eq!([5, 30, 31].map(factor), [None; 3]);
-    }
-    #[test]
-    fn allowed_chroma_sets_match_table_a1() {
-        for value in 0..=31 {
-            let profile = ProfileIdc::from_bits(value);
-            let allowed: Vec<ChromaFormatIdc> = ALL_CHROMA
-                .into_iter()
-                .filter(|&chroma| profile.allows_chroma(chroma))
-                .collect();
-            let expected: &[ChromaFormatIdc] = match value {
-                0..=2 => &ALL_CHROMA[..2],
-                3 => &ALL_CHROMA[..3],
-                4 => &[
-                    ChromaFormatIdc::Monochrome,
-                    ChromaFormatIdc::Yuv420,
-                    ChromaFormatIdc::Yuv444,
-                ],
-                31 => &ALL_CHROMA,
+        for v in 0..=31 {
+            let p = ProfileIdc::from_bits(v);
+            let got: Vec<_> = ALL.into_iter().filter(|&c| p.allows_chroma(c)).collect();
+            let exp: &[C] = match v {
+                0..=2 => &ALL[..2],
+                3 => &ALL[..3],
+                4 => &[C::Monochrome, C::Yuv420, C::Yuv444],
+                31 => &ALL,
                 _ => &[],
             };
-            assert_eq!(allowed, expected, "seq_profile_idc {value}");
+            assert_eq!(got, exp, "seq_profile_idc {v}");
         }
     }
 }

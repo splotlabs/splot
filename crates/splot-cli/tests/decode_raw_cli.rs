@@ -6,499 +6,382 @@
 #![expect(clippy::expect_used)]
 
 mod common;
-use common::{
-    PLANABLE_CLOSED_LOOP_KEY, conformance_vector, empty_avmenc_ivf, read_dir_names, splot,
-    temp_dir, temp_input, temp_output,
+use common::{Tmp, conformance_vector, decoded_fixture, empty_avmenc_ivf, run_flags};
+use splot_core::types::{EmbeddedLayerId, ExtendedLayerId};
+use splot_decode::{
+    DecodeContext, DecodeOptions, DecodeRuntimeConfig, EmbeddedLayerSelection,
+    ExtendedLayerSelection, OperatingPointSelection, TemporalLayerSelection, ThreadCount,
 };
 
-fn expected_minimal_raw() -> Vec<u8> {
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.raw")
-        .to_vec()
+const MINIMAL_RAW: &[u8] =
+    include_bytes!("../../../tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.raw");
+
+fn check_raw_cases(name: &str, cases: &[(&str, DecodeOptions)]) {
+    let input = conformance_vector(name);
+    let bytes = std::fs::read(&input).expect("read");
+    let ctx = DecodeContext::new(DecodeRuntimeConfig::default()).expect("ctx");
+    for &(flags, opts) in cases {
+        let out_p = Tmp::out("raw");
+        let out = run_flags(
+            &[
+                "decode",
+                "--output-format",
+                "raw",
+                input.to_str().expect("utf8"),
+                "-o",
+                out_p.s(),
+            ],
+            flags,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{flags}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut expected = Vec::new();
+        ctx.decode_raw_bytes(&bytes, opts, &mut expected)
+            .expect("ref");
+        assert_eq!(out_p.read(), expected);
+    }
+}
+
+fn assert_invalid_flags(name: &str, cases: &[&str]) {
+    let input = conformance_vector(name);
+    for flags in cases {
+        let out = run_flags(
+            &[
+                "decode",
+                "--output-format",
+                "raw",
+                input.to_str().expect("utf8"),
+                "-o",
+                Tmp::out("raw").s(),
+            ],
+            flags,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{flags}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]
 fn decode_explicit_raw_output_format_requires_output_path() {
-    let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-    let out = splot(&["decode", "--output-format", "raw", input.to_str().unwrap()]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty(), "stdout was not empty");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.contains("decode/unsupported-feature"),
-        "stderr was: {stderr}"
-    );
+    common::assert_format_requires_output("raw");
 }
-
 #[test]
 fn decode_explicit_raw_success_for_minimal_fixture() {
-    let bytes = common::decoded_fixture("syn-flat-intra-64x64-minimal.ivf", "raw", &[]);
-    assert_eq!(bytes, expected_minimal_raw());
-}
-
-#[test]
-fn decode_raw_skip_film_grain_leaves_the_grain_out() {
-    let input = conformance_vector("syn-filmgrain-intra-64x64.ivf");
-    let decode =
-        |flags: &[&str]| common::decoded_fixture("syn-filmgrain-intra-64x64.ivf", "raw", flags);
-    let context =
-        splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::default()).unwrap();
-    let mut expected = Vec::new();
-    context
-        .decode_raw_bytes(
-            &std::fs::read(&input).unwrap(),
-            splot_decode::DecodeOptions::default().with_skip_film_grain(true),
-            &mut expected,
-        )
-        .unwrap();
-    let skipped = decode(&["--skip-film-grain"]);
-    assert_eq!(skipped, expected);
-    let grained = decode(&[]);
-    assert_ne!(skipped, grained);
-    let stream = common::decode_file(
-        "raw",
-        &input,
-        std::path::Path::new("-"),
-        &["--threads", "3"],
+    assert_eq!(
+        decoded_fixture("syn-flat-intra-64x64-minimal.ivf", "raw", &[]),
+        MINIMAL_RAW
     );
-    assert!(stream.status.success());
-    assert_eq!(stream.stdout, grained);
 }
-
 #[cfg(unix)]
 #[test]
 fn decode_raw_writes_to_null_device() {
-    let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-    let out = common::decode_file("raw", &input, std::path::Path::new("/dev/null"), &[]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty(), "stdout was not empty");
-    assert!(out.stderr.is_empty(), "stderr was not empty");
+    common::assert_format_null_device("raw");
 }
-
 #[test]
 fn decode_empty_ivf_creates_empty_raw_output() {
-    let input = temp_input("ivf", &empty_avmenc_ivf());
-    let output = temp_output("raw");
-    let out = common::decode_file("raw", &input, &output, &[]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty(), "stdout was not empty");
-    assert!(out.stderr.is_empty(), "stderr was not empty");
-    assert_eq!(std::fs::read(&output).unwrap(), Vec::<u8>::new());
-}
-
-#[test]
-fn decode_raw_success_replaces_existing_output_and_cleans_temp_file() {
-    let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-    let dir = temp_dir("minimal-raw-output");
-    let output = dir.join("out.raw");
-    std::fs::write(&output, b"old raw bytes").expect("write temporary output sentinel");
-    let before_entries = read_dir_names(&dir);
-    let out = common::decode_file("raw", &input, &output, &[]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty(), "stdout was not empty");
-    assert!(out.stderr.is_empty(), "stderr was not empty");
-    assert_eq!(std::fs::read(&output).unwrap(), expected_minimal_raw());
-    assert_eq!(read_dir_names(&dir), before_entries);
-}
-
-#[test]
-fn decode_out_of_tier_raw_text_mode_emits_unsupported_feature_without_touching_output() {
-    let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-    let output = temp_output("raw");
-    let original_output = b"existing raw output sentinel";
-    std::fs::write(&output, original_output).expect("write temporary output sentinel");
-    let out = common::decode_file("raw", &input, &output, &[]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty(), "stdout was not empty");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    for expected in [
-        "rule_id: decode/unsupported-feature",
-        "severity: Error",
-        "spec_section: 7.1",
-        "detail_kind: unsupported_feature",
-        "unsupported_reason: unexpected_obu_order",
-        "output_format: raw",
-    ] {
-        assert!(
-            stderr.contains(expected),
-            "stderr did not contain {expected:?}: {stderr}"
-        );
-    }
-    assert_eq!(
-        std::fs::read(&output).expect("read temporary output sentinel"),
-        original_output
+    let (inp, out_p) = (Tmp::input("ivf", &empty_avmenc_ivf()), Tmp::out("raw"));
+    let out = common::decode_file("raw", &inp, &out_p, &[]);
+    assert!(
+        out.status.code() == Some(0)
+            && out.stdout.is_empty()
+            && out.stderr.is_empty()
+            && out_p.read().is_empty()
     );
 }
-
+#[test]
+fn decode_raw_success_replaces_existing_output_and_cleans_temp_file() {
+    common::assert_format_replaces_existing("raw", MINIMAL_RAW);
+}
+#[test]
+fn decode_out_of_tier_raw_text_mode_emits_unsupported_feature_without_touching_output() {
+    common::assert_format_out_of_tier_text("raw", false);
+}
 #[test]
 fn decode_raw_source_error_wins_before_missing_output_parent() {
     common::assert_source_error_first("raw");
 }
-
 #[test]
 fn decode_raw_outputs_are_thread_deterministic() {
-    let expected = expected_minimal_raw();
-    for value in ["1", "2", "auto"] {
-        let bytes = common::decoded_fixture(
-            "syn-flat-intra-64x64-minimal.ivf",
-            "raw",
-            &["--threads", value],
-        );
-        assert_eq!(bytes, expected, "thread={value}");
-    }
+    common::assert_format_deterministic(
+        "raw",
+        MINIMAL_RAW,
+        &[
+            &["--threads", "1"],
+            &["--threads", "2"],
+            &["--threads", "auto"],
+        ],
+    );
 }
-
 #[test]
 fn decode_raw_outputs_are_frame_delay_deterministic() {
-    let expected = expected_minimal_raw();
-    for value in ["1", "2", "auto"] {
-        let bytes = common::decoded_fixture(
-            "syn-flat-intra-64x64-minimal.ivf",
-            "raw",
-            &["--threads", "4", "--frame-delay", value],
-        );
-        assert_eq!(bytes, expected, "frame_delay={value}");
-    }
+    common::assert_format_deterministic(
+        "raw",
+        MINIMAL_RAW,
+        &[
+            &["--threads", "4", "--frame-delay", "1"],
+            &["--threads", "4", "--frame-delay", "2"],
+            &["--threads", "4", "--frame-delay", "auto"],
+        ],
+    );
 }
-
 #[test]
 fn decode_raw_missing_output_parent_emits_output_error_json() {
     common::assert_output_error("raw", "create_raw_temp_file");
 }
-
 #[test]
 fn decode_raw_directory_output_path_emits_output_error_text_and_cleans_temp_file() {
     common::assert_output_directory_preserved("raw", "rename_raw_output");
 }
 
-fn assert_raw_matches_library(
-    context: &splot_decode::DecodeContext,
-    input: &std::path::Path,
-    bytes: &[u8],
-    flags: &[&str],
-    options: &splot_decode::DecodeOptions,
-) {
-    let output = temp_output("raw");
-    let out = common::decode_file("raw", input, &output, flags);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{flags:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
+#[test]
+fn decode_raw_film_grain_layers_and_operating_points() {
+    let fg = conformance_vector("syn-filmgrain-intra-64x64.ivf");
+    let (ctx, mut expected) = (
+        DecodeContext::new(DecodeRuntimeConfig::default()).unwrap(),
+        Vec::new(),
     );
-    let mut expected = Vec::new();
-    context
-        .decode_raw_bytes(bytes, *options, &mut expected)
-        .expect("decode reference bytes");
-    assert_eq!(std::fs::read(&output).expect("read raw output"), expected);
-    std::fs::remove_file(output).expect("remove raw output");
-}
-
-fn assert_invalid_flags(input: &std::path::Path, flags: &[&str]) {
-    let out = common::decode_file("raw", input, &temp_output("raw"), flags);
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "expected exit 2 for {flags:?}, stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[test]
-fn decode_temporal_layer_and_output_mask_flags_match_library() {
-    let context =
-        splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::default()).unwrap();
-    let dep8 = conformance_vector("syn-tlayer2-dependent-8bit.ivf");
-    let dep8_bytes = std::fs::read(&dep8).unwrap();
-    for (flag_val, selection) in [
-        ("0", splot_decode::TemporalLayerSelection::BASE_ONLY),
-        ("all", splot_decode::TemporalLayerSelection::All),
-    ] {
-        assert_raw_matches_library(
-            &context,
-            &dep8,
-            &dep8_bytes,
-            &["--temporal-layer", flag_val],
-            &splot_decode::DecodeOptions::default().with_temporal_layer_selection(selection),
-        );
-    }
-    let sparse = conformance_vector("syn-tlayer4-sparse-dependencies.obu");
-    let sparse_bytes = std::fs::read(&sparse).unwrap();
-    for (mask_arg, mask) in [("4", 4u8), ("0x8", 8u8)] {
-        assert_raw_matches_library(
-            &context,
-            &sparse,
-            &sparse_bytes,
-            &["--temporal-output-mask", mask_arg],
-            &splot_decode::DecodeOptions::default().with_temporal_layer_selection(
-                splot_decode::TemporalLayerSelection::OutputMask(mask),
-            ),
-        );
-    }
-}
-
-#[test]
-fn decode_rejects_invalid_and_conflicting_temporal_flags() {
-    let input = conformance_vector("syn-tlayer2-dependent-8bit.ivf");
-    for extra in [
-        &["--temporal-layer", "0", "--temporal-output-mask", "2"][..],
-        &["--temporal-layer", "4"][..],
-        &["--temporal-output-mask", "0"][..],
-    ] {
-        assert_invalid_flags(&input, extra);
-    }
-}
-
-#[test]
-fn decode_embedded_layer_and_output_mask_flags_match_decode_options() {
-    let input = conformance_vector("syn-mlayer2-crossref-8bit.obu");
-    let bytes = std::fs::read(&input).unwrap();
-    let context =
-        splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::default()).unwrap();
-    for (args_extra, selection) in [
-        (
-            &["--embedded-layer", "all"][..],
-            splot_decode::EmbeddedLayerSelection::All,
-        ),
-        (
-            &["--embedded-layer", "0"][..],
-            splot_decode::EmbeddedLayerSelection::BASE_ONLY,
-        ),
-        (
-            &["--embedded-layer", "1"][..],
-            splot_decode::EmbeddedLayerSelection::Target(
-                splot_core::types::EmbeddedLayerId::from_bits(1),
-            ),
-        ),
-        (
-            &["--embedded-output-mask", "2"][..],
-            splot_decode::EmbeddedLayerSelection::OutputMask(0b10),
-        ),
-        (
-            &["--embedded-output-mask", "0x3"][..],
-            splot_decode::EmbeddedLayerSelection::OutputMask(0b11),
-        ),
-    ] {
-        assert_raw_matches_library(
-            &context,
-            &input,
-            &bytes,
-            args_extra,
-            &splot_decode::DecodeOptions::default().with_embedded_layer_selection(selection),
-        );
-    }
-}
-
-#[test]
-fn decode_rejects_invalid_and_conflicting_embedded_flags() {
-    let input = conformance_vector("syn-mlayer2-crossref-8bit.obu");
-    for extra in [
-        &["--embedded-layer", "0", "--embedded-output-mask", "2"][..],
-        &["--embedded-layer", "8"][..],
-        &["--embedded-output-mask", "0"][..],
-        &["--embedded-output-mask", "256"][..],
-    ] {
-        assert_invalid_flags(&input, extra);
-    }
-}
-
-#[test]
-fn decode_extended_layer_and_output_mask_flags_match_decode_options() {
-    let iso_input = conformance_vector("syn-xlayer3-7-global-lcr-isolation.obu");
-    let iso_bytes = std::fs::read(&iso_input).unwrap();
-    let context =
-        splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::default()).unwrap();
-    for (args_extra, selection) in [
-        (
-            &["--extended-layer", "3"][..],
-            splot_decode::ExtendedLayerSelection::Target(
-                splot_core::types::ExtendedLayerId::from_bits(3),
-            ),
-        ),
-        (
-            &["--extended-layer", "7"][..],
-            splot_decode::ExtendedLayerSelection::Target(
-                splot_core::types::ExtendedLayerId::from_bits(7),
-            ),
-        ),
-        (
-            &["--extended-output-mask", "8"][..],
-            splot_decode::ExtendedLayerSelection::OutputMask(1 << 3),
-        ),
-        (
-            &["--extended-output-mask", "0x80"][..],
-            splot_decode::ExtendedLayerSelection::OutputMask(1 << 7),
-        ),
-    ] {
-        assert_raw_matches_library(
-            &context,
-            &iso_input,
-            &iso_bytes,
-            args_extra,
-            &splot_decode::DecodeOptions::default().with_extended_layer_selection(selection),
-        );
-    }
-    let mixed_input = conformance_vector("syn-xlayer3-7-layered-mixed.obu");
-    let mixed_bytes = std::fs::read(&mixed_input).unwrap();
-    assert_raw_matches_library(
-        &context,
-        &mixed_input,
-        &mixed_bytes,
-        &[
-            "--extended-layer",
-            "3",
-            "--embedded-layer",
-            "0",
-            "--temporal-layer",
-            "0",
-        ],
-        &splot_decode::DecodeOptions::default()
-            .with_extended_layer_selection(splot_decode::ExtendedLayerSelection::Target(
-                splot_core::types::ExtendedLayerId::from_bits(3),
-            ))
-            .with_embedded_layer_selection(splot_decode::EmbeddedLayerSelection::BASE_ONLY)
-            .with_temporal_layer_selection(splot_decode::TemporalLayerSelection::BASE_ONLY),
-    );
-    for (format, flags) in [
-        ("raw", &["--extended-layer", "all"][..]),
-        (
-            "y4m",
-            &["--extended-layer", "all", "--frame-rate", "25:1"][..],
-        ),
-        ("raw", &["--extended-output-mask", "0x88"][..]),
-    ] {
-        let out = common::decode_file(format, &iso_input, &temp_output(format), flags);
-        assert_ne!(out.status.code(), Some(0));
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("multiple_extended_layers_flat_output"),
-            "stderr was: {stderr}"
-        );
-    }
-}
-
-#[test]
-fn decode_rejects_invalid_and_conflicting_extended_flags() {
-    let input = conformance_vector("syn-xlayer3-7-global-lcr-isolation.obu");
-    for extra in [
-        &["--extended-layer", "3", "--extended-output-mask", "8"][..],
-        &["--extended-layer", "31"][..],
-        &["--extended-output-mask", "0"][..],
-        &["--extended-output-mask", "0x80000000"][..],
-    ] {
-        assert_invalid_flags(&input, extra);
-    }
-}
-
-#[test]
-fn decode_operating_point_selection_and_conflict_flags() {
-    let input = conformance_vector("syn-msdo-ops-random-access.obu");
-    let bytes = std::fs::read(&input).unwrap();
-    let context = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(
-        splot_decode::ThreadCount::from(1usize),
-    ))
+    ctx.decode_raw_bytes(
+        &std::fs::read(&fg).unwrap(),
+        DecodeOptions::default().with_skip_film_grain(true),
+        &mut expected,
+    )
     .unwrap();
-    assert_raw_matches_library(
-        &context,
-        &input,
-        &bytes,
-        &["--operating-point", "global:0:1"],
-        &splot_decode::DecodeOptions::default().with_operating_point_selection(
-            splot_decode::OperatingPointSelection::Global {
-                ops_id: 0,
-                op_index: 1,
-            },
-        ),
+    let skipped = decoded_fixture(
+        "syn-filmgrain-intra-64x64.ivf",
+        "raw",
+        &["--skip-film-grain"],
     );
-    for (flag_val, op, expected_frames) in [
-        (
-            "global:0:0",
-            splot_decode::OperatingPointSelection::Global {
-                ops_id: 0,
-                op_index: 0,
-            },
-            6usize,
-        ),
-        (
-            "global:1:0",
-            splot_decode::OperatingPointSelection::Global {
-                ops_id: 1,
-                op_index: 0,
-            },
-            9usize,
-        ),
-        (
-            "local:3:2:0",
-            splot_decode::OperatingPointSelection::Local {
-                xlayer_id: splot_core::types::ExtendedLayerId::from_bits(3),
-                ops_id: 2,
-                op_index: 0,
-            },
-            9usize,
-        ),
+    let grained = decoded_fixture("syn-filmgrain-intra-64x64.ivf", "raw", &[]);
+    let stream = common::decode_file("raw", &fg, std::path::Path::new("-"), &["--threads", "3"]);
+    assert!(
+        skipped == expected
+            && skipped != grained
+            && stream.status.success()
+            && stream.stdout == grained
+    );
+
+    let t = |s| DecodeOptions::default().with_temporal_layer_selection(s);
+    let e = |s| DecodeOptions::default().with_embedded_layer_selection(s);
+    let x = |s| DecodeOptions::default().with_extended_layer_selection(s);
+    check_raw_cases(
+        "syn-tlayer2-dependent-8bit.ivf",
+        &[
+            ("--temporal-layer 0", t(TemporalLayerSelection::BASE_ONLY)),
+            ("--temporal-layer all", t(TemporalLayerSelection::All)),
+        ],
+    );
+    check_raw_cases(
+        "syn-tlayer4-sparse-dependencies.obu",
+        &[
+            (
+                "--temporal-output-mask 4",
+                t(TemporalLayerSelection::OutputMask(4)),
+            ),
+            (
+                "--temporal-output-mask 0x8",
+                t(TemporalLayerSelection::OutputMask(8)),
+            ),
+        ],
+    );
+    assert_invalid_flags(
+        "syn-tlayer2-dependent-8bit.ivf",
+        &[
+            "--temporal-layer 0 --temporal-output-mask 2",
+            "--temporal-layer 4",
+            "--temporal-output-mask 0",
+        ],
+    );
+    check_raw_cases(
+        "syn-mlayer2-crossref-8bit.obu",
+        &[
+            ("--embedded-layer all", e(EmbeddedLayerSelection::All)),
+            ("--embedded-layer 0", e(EmbeddedLayerSelection::BASE_ONLY)),
+            (
+                "--embedded-layer 1",
+                e(EmbeddedLayerSelection::Target(EmbeddedLayerId::from_bits(
+                    1,
+                ))),
+            ),
+            (
+                "--embedded-output-mask 2",
+                e(EmbeddedLayerSelection::OutputMask(0b10)),
+            ),
+            (
+                "--embedded-output-mask 0x3",
+                e(EmbeddedLayerSelection::OutputMask(0b11)),
+            ),
+        ],
+    );
+    assert_invalid_flags(
+        "syn-mlayer2-crossref-8bit.obu",
+        &[
+            "--embedded-layer 0 --embedded-output-mask 2",
+            "--embedded-layer 8",
+            "--embedded-output-mask 0",
+            "--embedded-output-mask 256",
+        ],
+    );
+    check_raw_cases(
+        "syn-xlayer3-7-global-lcr-isolation.obu",
+        &[
+            (
+                "--extended-layer 3",
+                x(ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(
+                    3,
+                ))),
+            ),
+            (
+                "--extended-layer 7",
+                x(ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(
+                    7,
+                ))),
+            ),
+            (
+                "--extended-output-mask 8",
+                x(ExtendedLayerSelection::OutputMask(1 << 3)),
+            ),
+            (
+                "--extended-output-mask 0x80",
+                x(ExtendedLayerSelection::OutputMask(1 << 7)),
+            ),
+        ],
+    );
+    check_raw_cases(
+        "syn-xlayer3-7-layered-mixed.obu",
+        &[(
+            "--extended-layer 3 --embedded-layer 0 --temporal-layer 0",
+            x(ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(
+                3,
+            )))
+            .with_embedded_layer_selection(EmbeddedLayerSelection::BASE_ONLY)
+            .with_temporal_layer_selection(TemporalLayerSelection::BASE_ONLY),
+        )],
+    );
+    assert_invalid_flags(
+        "syn-xlayer3-7-global-lcr-isolation.obu",
+        &[
+            "--extended-layer 3 --extended-output-mask 8",
+            "--extended-layer 31",
+            "--extended-output-mask 0",
+            "--extended-output-mask 0x80000000",
+        ],
+    );
+    let iso = conformance_vector("syn-xlayer3-7-global-lcr-isolation.obu");
+    for (fmt, flags) in [
+        ("raw", "--extended-layer all"),
+        ("y4m", "--extended-layer all --frame-rate 25:1"),
+        ("raw", "--extended-output-mask 0x88"),
     ] {
-        let out = splot(&[
+        let out = run_flags(
+            &[
+                "decode",
+                "--output-format",
+                fmt,
+                iso.to_str().unwrap(),
+                "-o",
+                Tmp::out(fmt).s(),
+            ],
+            flags,
+        );
+        assert!(
+            out.status.code() != Some(0)
+                && String::from_utf8_lossy(&out.stderr)
+                    .contains("multiple_extended_layers_flat_output")
+        );
+    }
+
+    let inp = conformance_vector("syn-msdo-ops-random-access.obu");
+    let (bytes, ctx1) = (
+        std::fs::read(&inp).unwrap(),
+        DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap(),
+    );
+    let op_g = |ops_id, op_index| OperatingPointSelection::Global { ops_id, op_index };
+    let op_l = |xl, ops_id, op_index| OperatingPointSelection::Local {
+        xlayer_id: ExtendedLayerId::from_bits(xl),
+        ops_id,
+        op_index,
+    };
+    check_raw_cases(
+        "syn-msdo-ops-random-access.obu",
+        &[(
+            "--operating-point global:0:1",
+            DecodeOptions::default().with_operating_point_selection(op_g(0, 1)),
+        )],
+    );
+    for (flag, op, n) in [
+        ("global:0:0", op_g(0, 0), 6usize),
+        ("global:1:0", op_g(1, 0), 9),
+        ("local:3:2:0", op_l(3, 2, 0), 9),
+    ] {
+        let out = common::splot(&[
             "decode",
             "--output-format",
             "hash",
             "--operating-point",
-            flag_val,
-            input.to_str().unwrap(),
+            flag,
+            inp.to_str().unwrap(),
         ]);
         assert_eq!(
             out.status.code(),
             Some(0),
-            "flag={flag_val}, stderr={}",
+            "{flag}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let expected_report = context
+        let rep = ctx1
             .decode_frame_report_bytes(
                 &bytes,
-                splot_decode::DecodeOptions::default().with_operating_point_selection(op),
-                |frame| {
+                DecodeOptions::default().with_operating_point_selection(op),
+                |f| {
                     let mut raw = Vec::new();
-                    frame.for_each_visible_byte_chunk(|chunk| raw.extend_from_slice(chunk));
+                    f.for_each_visible_byte_chunk(|c| raw.extend_from_slice(c));
                     common::sha256_hex(&raw)
                 },
             )
             .unwrap();
-        assert_eq!(expected_report.frames.len(), expected_frames);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        for frame in &expected_report.frames {
-            assert!(
-                stdout.contains(&frame.value),
-                "missing frame digest for {flag_val} in stdout: {stdout}"
-            );
-        }
-        let raw_fail = common::decode_file(
-            "raw",
-            &input,
-            &temp_output("raw"),
-            &["--operating-point", flag_val],
-        );
-        assert_ne!(raw_fail.status.code(), Some(0));
         assert!(
-            String::from_utf8_lossy(&raw_fail.stderr)
-                .contains("multiple_extended_layers_flat_output")
+            rep.frames.len() == n && rep.frames.iter().all(|f| stdout.contains(&f.value)),
+            "{flag}"
+        );
+        let fail = common::decode_file("raw", &inp, &Tmp::out("raw"), &["--operating-point", flag]);
+        assert!(
+            fail.status.code() != Some(0)
+                && String::from_utf8_lossy(&fail.stderr)
+                    .contains("multiple_extended_layers_flat_output")
         );
     }
-    for bad_args in [
-        &["bad"][..],
-        &["global:16:0"][..],
-        &["global:0:7"][..],
-        &["local:31:0:0"][..],
-        &["global:0:1", "--extended-layer", "3"][..],
-        &["global:0:1", "--temporal-layer", "0"][..],
-        &["local:3:2:0", "--embedded-layer", "0"][..],
+    for bad in [
+        "bad",
+        "global:16:0",
+        "global:0:7",
+        "local:31:0:0",
+        "global:0:1 --extended-layer 3",
+        "global:0:1 --temporal-layer 0",
+        "local:3:2:0 --embedded-layer 0",
     ] {
-        let mut args = vec!["decode", "--output-format", "hash", "--operating-point"];
-        args.extend_from_slice(bad_args);
-        args.push(input.to_str().unwrap());
-        let out = splot(&args);
         assert_eq!(
-            out.status.code(),
+            run_flags(
+                &[
+                    "decode",
+                    "--output-format",
+                    "hash",
+                    inp.to_str().unwrap(),
+                    "--operating-point"
+                ],
+                bad
+            )
+            .status
+            .code(),
             Some(2),
-            "expected exit 2 for {bad_args:?}, stderr={}",
-            String::from_utf8_lossy(&out.stderr)
+            "{bad}"
         );
     }
 }

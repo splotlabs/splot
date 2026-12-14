@@ -6,7 +6,7 @@
 use super::*;
 use crate::{ExternalHlsError, ExternalHlsMode, ExternalHlsObjects};
 
-fn external_options(bytes: &[u8]) -> ValidationOptions {
+fn ext_opts(bytes: &[u8]) -> ValidationOptions {
     ValidationOptions {
         external_hls: ExternalHlsMode::Objects(ExternalHlsObjects::from_annex_b(bytes).unwrap()),
     }
@@ -21,7 +21,7 @@ fn external_sequence_header_contents_apply_when_a_frame_activates_the_key() {
     ];
     let v = Validator::new(false);
     for (limit, exceeds) in [(1, true), (2, false)] {
-        let opts = external_options(&sequence_header_obu_for_xlayer(0, limit, 0));
+        let opts = ext_opts(&sequence_header_obu_for_xlayer(0, limit, 0));
         let r = v.validate_bytes_with_options(&stream, &opts);
         assert_no_err(&r, "hls/unavailable-sequence-header");
         assert_eq!(
@@ -40,7 +40,12 @@ fn external_sequence_header_contents_apply_when_a_frame_activates_the_key() {
 
 #[test]
 fn external_hls_batch_1() {
-    let opts0 = external_options(&sequence_header_obu_for_xlayer(0, 0, 0));
+    use splot_core::{annexb::parse_annex_b_obus, ivf::parse_ivf_partial, types::ObuType};
+    let (first, second) = (
+        sequence_header_obu_for_xlayer(0, 0, 0),
+        sequence_header_obu_for_xlayer(1, 0, 0),
+    );
+    let opts0 = ext_opts(&first);
     assert_err(
         &validate_opts(
             &obus![td(), frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 0)],
@@ -48,20 +53,7 @@ fn external_hls_batch_1() {
         ),
         "hls/unavailable-sequence-header",
     );
-    assert_no_errs(
-        &validate_opts(
-            &obus![
-                td_and_seq_header(0, 2, 0),
-                frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-                annex_b_obu_with_header(&layer_obu_header(6, 2, 0, 0), &[])
-            ],
-            &opts0,
-        ),
-        &[
-            "sequence-state/tlayer-exceeds-max",
-            "hls/repeated-sequence-header-not-identical",
-        ],
-    );
+    chk!(opt opts0, noerrs &["sequence-state/tlayer-exceeds-max", "hls/repeated-sequence-header-not-identical"]; td_and_seq_header(0, 2, 0), frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0), annex_b_obu_with_header(&layer_obu_header(6, 2, 0, 0), &[]));
     let r = validate_opts(
         &obus![
             td(),
@@ -71,19 +63,15 @@ fn external_hls_batch_1() {
             global_ops_obu(false, 3, 0),
             brt_dependent_obu(31, 3, 3)
         ],
-        &external_options(&global_ops_obu(false, 3, 2)),
+        &ext_opts(&global_ops_obu(false, 3, 2)),
     );
     assert_err_count(&r, "brt/ops-count-mismatch", 1);
     assert_err_msg(&r, "brt/ops-count-mismatch", "supplied externally");
     assert_err_count(&r, "brt/unavailable-operating-point-set", 1);
-}
 
-#[test]
-fn external_snapshot_checks_complete_objects_and_exact_unique_keys() {
-    let first = sequence_header_obu_for_xlayer(0, 0, 0);
-    let second = sequence_header_obu_for_xlayer(1, 0, 0);
-    let ops = global_ops_obu(false, 3, 2);
-    let objs = ExternalHlsObjects::from_annex_b(&obus![&second, &ops, &first]).unwrap();
+    let objs =
+        ExternalHlsObjects::from_annex_b(&obus![&second, global_ops_obu(false, 3, 2), &first])
+            .unwrap();
     assert_eq!(
         objs.sequence_headers()
             .map(|(x, id)| (x.get(), id.get()))
@@ -119,11 +107,7 @@ fn external_snapshot_checks_complete_objects_and_exact_unique_keys() {
         ExternalHlsObjects::from_annex_b(&global_ops_inherited_obu(0, 1, 0)),
         Err(ExternalHlsError::Unsupported { .. })
     ));
-}
 
-#[test]
-fn external_hls_batch_2() {
-    let opts = external_options(&sequence_header_obu_for_xlayer(0, 0, 0));
     for (ft, want) in [(4, false), (7, true)] {
         let s = obus![
             td(),
@@ -133,31 +117,27 @@ fn external_hls_batch_2() {
         ];
         assert_eq!(
             has_error(
-                &validate_opts(&s, &opts),
+                &validate_opts(&s, &opts0),
                 "hls/repeated-sequence-header-not-identical"
             ),
             want
         );
     }
-    let s = obus![td_and_seq(3), td(), frame_obu_direct_seq_ref(CLK_HEADER, 3)];
+    let s3 = obus![td_and_seq(3), td(), frame_obu_direct_seq_ref(CLK_HEADER, 3)];
     for (id, want) in [(3, false), (4, true)] {
-        let opts = external_options(&annex_b_obu(
+        let o = ext_opts(&annex_b_obu(
             0x04,
             &sequence_header_payload_with_id(id, 1, 1),
         ));
         assert_eq!(
             has_error(
-                &validate_opts(&s, &opts),
+                &validate_opts(&s3, &o),
                 "hls/unavailable-at-random-access-point"
             ),
             want
         );
     }
-}
 
-#[test]
-fn external_sequence_header_supplies_state_for_avm_fixture() {
-    use splot_core::{annexb::parse_annex_b_obus, ivf::parse_ivf_partial, types::ObuType};
     let fixture = include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-3frame-padded-filters-422-134x69-10bit-q150.ivf"
     );
@@ -178,7 +158,7 @@ fn external_sequence_header_supplies_state_for_avm_fixture() {
             (obu.header.obu_type == ObuType::SequenceHeader).then_some(r)
         })
         .unwrap();
-    let opts = external_options(&stream[range.clone()]);
+    let opts = ext_opts(&stream[range.clone()]);
     stream.drain(range);
     let v = Validator::new(false);
     assert_err(
@@ -195,6 +175,9 @@ fn external_sequence_header_supplies_state_for_avm_fixture() {
         },
         || false,
     );
-    assert!(matches!(exec.completion, ValidationCompletion::EndOfInput));
-    assert_eq!(exec.counts.errors, 0, "{}", exec.report);
+    assert!(
+        matches!(exec.completion, ValidationCompletion::EndOfInput) && exec.counts.errors == 0,
+        "{}",
+        exec.report
+    );
 }

@@ -4,7 +4,6 @@
 //! Layer-configuration-record (LCR) validation and Annex A Table A.4 checks (§ 6.8).
 
 use crate::headers::layer_config_record::LayerConfigurationRecord;
-
 /// Typed § 6.8.2 / § 6.8.3 LCR structural violation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LcrViolation {
@@ -15,7 +14,6 @@ pub enum LcrViolation {
     /// Local LCR `lcr_local_id == 0`.
     LocalIdZero,
 }
-
 /// Validates basic § 6.8.2 / § 6.8.3 id and xlayer-map bounds on `record`.
 pub fn validate_lcr_record(
     record: &LayerConfigurationRecord,
@@ -39,7 +37,6 @@ pub fn validate_lcr_record(
         }
     }
 }
-
 /// Returns `true` when Annex A Table A.4 LCR presence is satisfied for `profile_idc` and `max_mlayer_id`.
 #[must_use]
 pub const fn annex_a_lcr_satisfied(

@@ -2,12 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 #![no_main]
 
-
 use libfuzzer_sys::fuzz_target;
-use splot_decode::{
-    DecodeContext, DecodeLimitThreshold, DecodeLimits, DecodeOptions,
-};
-
+use splot_decode::{DecodeContext, DecodeLimitThreshold, DecodeLimits, DecodeOptions};
 
 fuzz_target!(|data: &[u8]| {
     let (flags, bitstream) = match data.split_first() {

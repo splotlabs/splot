@@ -37,14 +37,17 @@ fn local_atlas_lcr_without_global_parent() -> (LcrId, Vec<u8>) {
                 && !o.header.extended_layer_id.is_global()
         })
         .unwrap();
-    let (mut id, mut bytes) = (LcrId::from_bits(0), Vec::new());
-    edit_lcr(&mut bytes, obu, |rec| {
-        let LayerConfigurationRecord::Local(local) = rec else {
-            unreachable!();
-        };
-        local.global_id = 0;
-        id = LcrId::from_bits(local.local_id);
-    });
+    let PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(rec)) =
+        obu.payload_status().unwrap()
+    else {
+        unreachable!();
+    };
+    let LayerConfigurationRecord::Local(local) = rec.as_ref() else {
+        unreachable!();
+    };
+    let id = LcrId::from_bits(local.local_id);
+    let mut bytes = Vec::new();
+    write_obu(&mut bytes, obu.header, &patch_bits(obu.payload, 0, 3, 0));
     (id, bytes)
 }
 
@@ -163,12 +166,18 @@ fn atlas_snapshots_modes_and_geometry_limits() {
     let virtual_size = 1 << 28;
     let big_mode3 = rewrite_obus(modes[3], |obu, out| {
         if obu.header.obu_type == ObuType::AtlasSegment {
-            edit_atlas(out, obu, |layout| {
-                let AtlasModeInfo::Multistream(info) = &mut layout.mode_info else {
-                    panic!("expected mode 3");
-                };
-                (info.width, info.height) = (virtual_size, virtual_size);
-            });
+            let total = body_bit_len(obu.payload);
+            let mut r = BitReader::new(obu.payload, obu.offset);
+            let seg_id = r.read_bits(3).unwrap();
+            let mode = r.read_uvlc().unwrap();
+            let _ = (r.read_uvlc().unwrap(), r.read_uvlc().unwrap());
+            let mut w = BitWriter::new();
+            w.write_bits(seg_id, 3).unwrap();
+            w.write_uvlc(mode).unwrap();
+            w.write_uvlc(virtual_size).unwrap();
+            w.write_uvlc(virtual_size).unwrap();
+            copy_tail_and_pad(&mut r, &mut w, total);
+            write_obu(out, obu.header, &w.into_bytes());
         } else {
             write_obu(out, obu.header, obu.payload);
         }
@@ -280,7 +289,15 @@ fn external_atlas_optional_global_required_local_and_label_lookup() {
 
     let changed = rewrite_obus(COLLISION_8, |obu, out| {
         if obu.offset.get() == 37 {
-            edit_atlas(out, obu, |layout| layout.label.segment_ids[1] = 41);
+            let PayloadStatus::Parsed(ParsedObu::AtlasSegment(layout)) =
+                obu.payload_status().unwrap()
+            else {
+                unreachable!();
+            };
+            let body_end =
+                body_bit_len(obu.payload) - usize::from(obu.header.obu_type.is_extensible_obu());
+            let start = body_end - (layout.label.segment_ids.len() - 1) * 8;
+            write_obu(out, obu.header, &patch_bits(obu.payload, start, 8, 41));
         } else {
             write_obu(out, obu.header, obu.payload);
         }
@@ -332,7 +349,7 @@ fn local_atlas_precedence_and_lcr_shadowing_across_boundaries() {
                         panic!("expected MSDO");
                     };
                     msdo.multistream_level_idx += 1;
-                    write_parsed(&mut bytes, obu.header, &ParsedObu::Msdo(msdo));
+                    write_msdo_obu(&mut bytes, obu.header, &msdo);
                     continue;
                 }
                 if obu.header.extended_layer_id == xl(3) {
@@ -524,12 +541,7 @@ fn sequence_lcr_binding_invalid_local_id_and_derived_sef_atlas() {
             && !obu.header.extended_layer_id.is_global()
         {
             invalid_offset = Some(obu.offset);
-            edit_lcr(out, obu, |rec| {
-                let LayerConfigurationRecord::Local(local) = rec else {
-                    panic!("expected local LCR");
-                };
-                local.local_id = 0;
-            });
+            write_obu(out, obu.header, &patch_bits(obu.payload, 3, 3, 0));
         } else {
             write_obu(out, obu.header, obu.payload);
         }
@@ -555,25 +567,124 @@ fn sequence_lcr_binding_invalid_local_id_and_derived_sef_atlas() {
         .find(|o| o.header.obu_type == ObuType::AtlasSegment)
         .unwrap();
     let donor = find_obu(&obus, ObuType::LayerConfigurationRecord, GLOBAL_XLAYER_ID);
+    let PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(rec)) =
+        donor.payload_status().unwrap()
+    else {
+        panic!("expected global LCR");
+    };
+    let LayerConfigurationRecord::Global(global) = rec.as_ref() else {
+        panic!("expected global LCR");
+    };
     let mut prefix = Vec::new();
-    edit_lcr(&mut prefix, donor, |rec| {
-        let LayerConfigurationRecord::Global(global) = rec else {
-            panic!("expected global LCR");
-        };
-        global.xlayer_map = 1;
-        global.payloads.truncate(1);
-        let p = &mut global.payloads[0];
-        p.xlayer_id = 0;
-        p.data_size += 6;
-        let emb = p.xlayer_info.embedded_layer_info.as_mut().unwrap();
-        emb.mlayer_map = 3;
-        emb.layers[0].tlayer_map = 3;
-        let mut enh = emb.layers[0];
-        enh.mlayer_index = 1;
-        enh.atlas_segment_id = Some(77);
-        enh.dependent_layer_map = Some(1);
-        emb.layers.push(enh);
-    });
+    let mut w = BitWriter::new();
+    w.write_bits_u8(global.global_config_record_id, 3).unwrap();
+    w.write_bits(1, 31).unwrap();
+    w.write_flag(global.aggregate_info_present).unwrap();
+    w.write_flag(global.seq_ptl_info_present).unwrap();
+    w.write_flag(global.global_payload_present).unwrap();
+    w.write_flag(global.dependent_xlayers_flag).unwrap();
+    w.write_flag(global.global_atlas_id_present).unwrap();
+    w.write_bits_u8(global.global_purpose_id, 7).unwrap();
+    w.write_flag(global.doh_constraint_flag).unwrap();
+    w.write_flag(global.enforce_tile_alignment_flag).unwrap();
+    w.write_bits_u8(
+        global.global_atlas_id.unwrap_or(global.reserved_zero_3bits),
+        3,
+    )
+    .unwrap();
+    w.write_bits_u8(global.reserved_zero_5bits, 5).unwrap();
+    if let Some(agg) = &global.aggregate_info {
+        w.write_bits_u8(agg.config_idc, 6).unwrap();
+        w.write_bits_u8(agg.aggregate_level_idx, 5).unwrap();
+        w.write_flag(agg.max_tier_flag).unwrap();
+        w.write_bits_u8(agg.max_interop, 4).unwrap();
+    }
+    if global.seq_ptl_info_present {
+        let ptl = &global.seq_ptl_infos[0];
+        w.write_bits_u8(ptl.seq_profile_idc.get(), 5).unwrap();
+        w.write_bits_u8(ptl.max_level_idx, 5).unwrap();
+        w.write_flag(ptl.tier_flag).unwrap();
+        w.write_bits_u8(ptl.max_mlayer_count, 3).unwrap();
+        w.write_bits_u8(ptl.reserved_2bits, 2).unwrap();
+    }
+    let p = &global.payloads[0];
+    let emb = p.xlayer_info.embedded_layer_info.as_ref().unwrap();
+    let base = emb.layers[0];
+    let mut enh = base;
+    enh.mlayer_index = 1;
+    enh.atlas_segment_id = Some(77);
+    enh.dependent_layer_map = Some(1);
+    let mut body = BitWriter::new();
+    body.write_flag(p.xlayer_info.rep_info.is_some()).unwrap();
+    body.write_flag(p.xlayer_info.purpose_id.is_some()).unwrap();
+    body.write_flag(p.xlayer_info.color_info.is_some()).unwrap();
+    body.write_flag(true).unwrap();
+    if let Some(rep) = &p.xlayer_info.rep_info {
+        body.write_uvlc(rep.max_pic_width).unwrap();
+        body.write_uvlc(rep.max_pic_height).unwrap();
+        body.write_flag(rep.format_info.is_some()).unwrap();
+        body.write_flag(rep.cropping_window.is_some()).unwrap();
+        if let Some(f) = rep.format_info {
+            body.write_uvlc(f.bit_depth_idc).unwrap();
+            body.write_uvlc(f.chroma_format_idc).unwrap();
+        }
+        if let Some(c) = rep.cropping_window {
+            for v in [c.left, c.right, c.top, c.bottom] {
+                body.write_uvlc(v).unwrap();
+            }
+        }
+    }
+    if let Some(pid) = p.xlayer_info.purpose_id {
+        body.write_bits_u8(pid, 7).unwrap();
+    }
+    if let Some(col) = &p.xlayer_info.color_info {
+        body.write_rg(col.color_description_idc, 2).unwrap();
+        if let Some((pr, tr, mx)) = col.primaries {
+            body.write_bits_u8(pr, 8).unwrap();
+            body.write_bits_u8(tr, 8).unwrap();
+            body.write_bits_u8(mx, 8).unwrap();
+        }
+        body.write_flag(col.full_range_flag).unwrap();
+    }
+    body.align_to_byte();
+    body.write_bits_u8(3, 8).unwrap();
+    for (j, layer) in [(0u8, base), (1u8, enh)] {
+        body.write_bits_u8(3, 4).unwrap();
+        if global.global_atlas_id_present {
+            body.write_bits_u8(layer.atlas_segment_id.unwrap(), 8)
+                .unwrap();
+            body.write_bits_u8(layer.priority_order.unwrap(), 8)
+                .unwrap();
+            body.write_bits_u8(layer.rendering_method.unwrap(), 8)
+                .unwrap();
+        }
+        body.write_bits_u8(layer.layer_type, 8).unwrap();
+        if let Some(aux) = layer.auxiliary_type {
+            body.write_bits_u8(aux, 8).unwrap();
+        }
+        body.write_bits_u8(layer.view_type, 8).unwrap();
+        if let Some(vid) = layer.view_id {
+            body.write_bits_u8(vid, 8).unwrap();
+        }
+        if j > 0 {
+            body.write_bits(layer.dependent_layer_map.unwrap(), u32::from(j))
+                .unwrap();
+        }
+        body.write_flag(layer.same_sh_max_resolution_flag).unwrap();
+        if let (Some(mw), Some(mh)) = (layer.max_expected_width, layer.max_expected_height) {
+            body.write_uvlc(mw).unwrap();
+            body.write_uvlc(mh).unwrap();
+        }
+        body.align_to_byte();
+    }
+    let body_bytes = body.into_bytes();
+    w.write_leb128(body_bytes.len() as u32).unwrap();
+    w.write_le(&body_bytes).unwrap();
+    if donor.header.obu_type.is_extensible_obu() {
+        w.write_bit(0).unwrap();
+    }
+    w.write_trailing_bits(8 - w.bit_len() % 8).unwrap();
+    write_obu(&mut prefix, donor.header, &w.into_bytes());
     write_obu(&mut prefix, atlas.header, atlas.payload);
     let stream = rewrite_obus(
         valid_vec!("syn-mlayer2-derived-sef-8bit.obu"),

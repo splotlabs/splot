@@ -5,144 +5,135 @@
 
 use super::*;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TuPhase {
+    #[default]
+    Awaiting,
+    Global,
+    Coded,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct TemporalUnitState {
-    pub(super) phase: TemporalUnitPhase,
-    pub(super) current_coded_xlayer: Option<ExtendedLayerId>,
-    pub(super) reported_missing_delimiter: bool,
-    pub(super) saw_obu_since_delimiter: bool,
-    delimiter_offset: Option<ByteOffset>,
-    pub(super) saw_global_suffix_metadata: bool,
-    pub(super) coded_frame_started_xlayer: XLayerSet,
+    phase: TuPhase,
+    cur_x: Option<XId>,
+    rep_missing: bool,
+    saw_obu: bool,
+    delim_off: Option<Off>,
+    saw_suf: bool,
+    frame_started: XLayerSet,
 }
 
 impl TemporalUnitState {
-    pub(super) fn observe_obu(&mut self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-        let ty = obu.header.obu_type;
+    pub(super) fn observe_obu(&mut self, obu: &Env<'_>, rep: &mut Rep) {
+        let (ty, x, off) = (
+            obu.header.obu_type,
+            obu.header.extended_layer_id,
+            obu.offset,
+        );
         if ty.is_reserved() {
             return;
         }
-        let xlayer = obu.header.extended_layer_id;
         if ty == ObuType::TemporalDelimiter {
-            if xlayer.is_global() {
-                if !matches!(self.phase, TemporalUnitPhase::AwaitingDelimiter)
-                    && !self.saw_obu_since_delimiter
-                {
-                    emit_err!(report, obu.offset, "obu-order/duplicate-temporal-delimiter", "7.3.7"; "a temporal unit must start with exactly one global OBU_TEMPORAL_DELIMITER; found a second delimiter with no intervening OBU");
+            if x.is_global() {
+                if self.phase != TuPhase::Awaiting && !self.saw_obu {
+                    emit_err!(rep, off, "obu-order/duplicate-temporal-delimiter", "7.3.7"; "a temporal unit must start with exactly one global OBU_TEMPORAL_DELIMITER; found a second delimiter with no intervening OBU");
                 } else {
-                    self.finish(report);
+                    self.finish(rep);
                 }
-                self.phase = TemporalUnitPhase::GlobalPrefix;
-                self.current_coded_xlayer = None;
-                self.reported_missing_delimiter = false;
-                self.saw_obu_since_delimiter = false;
-                self.saw_global_suffix_metadata = false;
-                self.coded_frame_started_xlayer.clear();
-                self.delimiter_offset = Some(obu.offset);
-            } else if matches!(self.phase, TemporalUnitPhase::AwaitingDelimiter) {
-                self.report_missing_delimiter_once(obu, report);
+                *self = Self {
+                    phase: TuPhase::Global,
+                    delim_off: Some(off),
+                    ..Self::default()
+                };
+            } else if self.phase == TuPhase::Awaiting {
+                self.missing_delim_once(obu, rep);
             }
             return;
         }
-        if matches!(self.phase, TemporalUnitPhase::AwaitingDelimiter) {
-            self.report_missing_delimiter_once(obu, report);
+        if self.phase == TuPhase::Awaiting {
+            self.missing_delim_once(obu, rep);
         }
-        self.saw_obu_since_delimiter = true;
-        if ty == ObuType::Padding {
-            let inside = matches!(self.phase, TemporalUnitPhase::CodedLayers)
-                && self.current_coded_xlayer == Some(xlayer);
-            if !xlayer.is_global() && !inside {
-                emit_err!(report, obu.offset, "obu-order/padding-non-global-outside-coded-layer", "7.3.7"; "OBU_PADDING outside a coded extended layer unit must use obu_xlayer_id == GLOBAL_XLAYER_ID, found {}", xlayer.get());
+        self.saw_obu = true;
+        match ty {
+            ObuType::Padding => {
+                check_err!(!(x.is_global() || self.phase == TuPhase::Coded && self.cur_x == Some(x)) => rep, off, "obu-order/padding-non-global-outside-coded-layer", "7.3.7"; "OBU_PADDING outside a coded extended layer unit must use obu_xlayer_id == GLOBAL_XLAYER_ID, found {}", x.get());
             }
-        } else if matches!(ty, ObuType::MetadataShort | ObuType::MetadataGroup) {
-            if xlayer.is_global() {
+            ObuType::MetadataShort | ObuType::MetadataGroup if x.is_global() => {
                 match metadata_is_suffix(obu) {
-                    Some(false) => self.observe_global_hls_prefix(obu, report),
-                    Some(true) => self.saw_global_suffix_metadata = true,
+                    Some(false) => self.observe_global_prefix(obu, rep),
+                    Some(true) => self.saw_suf = true,
                     None => {}
                 }
-            } else {
-                self.observe_coded_extended_layer_obu(obu, report);
             }
-        } else if is_global_hls_prefix_obu(obu) {
-            self.observe_global_hls_prefix(obu, report);
-        } else if !xlayer.is_global() {
-            self.observe_coded_extended_layer_obu(obu, report);
+            ObuType::Msdo
+            | ObuType::LayerConfigurationRecord
+            | ObuType::OperatingPointSet
+            | ObuType::AtlasSegment
+                if x.is_global() =>
+            {
+                self.observe_global_prefix(obu, rep);
+            }
+            _ if !x.is_global() => self.observe_coded(obu, rep),
+            _ => {}
         }
     }
 
-    pub(super) fn finish(&self, report: &mut ValidationReport) {
-        if let (TemporalUnitPhase::GlobalPrefix, Some(off)) = (self.phase, self.delimiter_offset) {
-            emit_err!(report, off, "obu-order/temporal-unit-without-coded-layer", "7.3.1"; "a temporal unit must contain at least one coded output frame unit; this one ends without a coded extended layer unit (the stream may be truncated)");
+    pub(super) fn finish(&self, rep: &mut Rep) {
+        if let (TuPhase::Global, Some(off)) = (self.phase, self.delim_off) {
+            emit_err!(rep, off, "obu-order/temporal-unit-without-coded-layer", "7.3.1"; "a temporal unit must contain at least one coded output frame unit; this one ends without a coded extended layer unit (the stream may be truncated)");
         }
     }
 
-    fn report_missing_delimiter_once(
-        &mut self,
-        obu: &ObuEnvelope<'_>,
-        report: &mut ValidationReport,
-    ) {
-        if !self.reported_missing_delimiter {
-            self.reported_missing_delimiter = true;
-            emit_err!(report, obu.offset, "obu-order/temporal-unit-missing-delimiter", "7.3.7"; "{} appears before a global OBU_TEMPORAL_DELIMITER starts the temporal unit", obu.header.obu_type.spec_name());
+    fn missing_delim_once(&mut self, obu: &Env<'_>, rep: &mut Rep) {
+        if !core::mem::replace(&mut self.rep_missing, true) {
+            emit_err!(rep, obu.offset, "obu-order/temporal-unit-missing-delimiter", "7.3.7"; "{} appears before a global OBU_TEMPORAL_DELIMITER starts the temporal unit", obu.header.obu_type.spec_name());
         }
     }
 
-    fn observe_global_hls_prefix(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
+    fn observe_global_prefix(&self, obu: &Env<'_>, rep: &mut Rep) {
         let name = obu.header.obu_type.spec_name();
-        if self.saw_global_suffix_metadata {
-            emit_err!(report, obu.offset, "obu-order/global-hls-after-metadata-suffix", "7.3.7"; "{name} with GLOBAL_XLAYER_ID appears after a global suffix metadata OBU (metadata_is_suffix == 1); the global HLS prefix region must precede the coded extended layer units and their suffix metadata");
-        } else if matches!(self.phase, TemporalUnitPhase::CodedLayers) {
-            emit_err!(report, obu.offset, "obu-order/global-hls-after-coded-layer", "7.3.7"; "{name} with GLOBAL_XLAYER_ID appears after a coded extended layer unit");
+        if self.saw_suf {
+            emit_err!(rep, obu.offset, "obu-order/global-hls-after-metadata-suffix", "7.3.7"; "{name} with GLOBAL_XLAYER_ID appears after a global suffix metadata OBU (metadata_is_suffix == 1); the global HLS prefix region must precede the coded extended layer units and their suffix metadata");
+        } else if self.phase == TuPhase::Coded {
+            emit_err!(rep, obu.offset, "obu-order/global-hls-after-coded-layer", "7.3.7"; "{name} with GLOBAL_XLAYER_ID appears after a coded extended layer unit");
         }
     }
 
-    fn observe_coded_extended_layer_obu(
-        &mut self,
-        obu: &ObuEnvelope<'_>,
-        report: &mut ValidationReport,
-    ) {
-        let xlayer = obu.header.extended_layer_id;
-        match self.current_coded_xlayer {
-            Some(cur) if xlayer < cur => {
-                emit_err!(report, obu.offset, "obu-order/xlayer-order-not-ascending", "7.3.7"; "coded extended layer units must appear in ascending obu_xlayer_id order within a temporal unit (found {} after {})", xlayer.get(), cur.get());
-            }
-            Some(cur) if xlayer == cur => {}
-            _ => self.current_coded_xlayer = Some(xlayer),
-        }
-        self.phase = TemporalUnitPhase::CodedLayers;
-        let is_hls = matches!(
+    fn observe_coded(&mut self, obu: &Env<'_>, rep: &mut Rep) {
+        let (x, ty, off) = (
+            obu.header.extended_layer_id,
             obu.header.obu_type,
+            obu.offset,
+        );
+        match self.cur_x {
+            Some(cur) if x < cur => {
+                emit_err!(rep, off, "obu-order/xlayer-order-not-ascending", "7.3.7"; "coded extended layer units must appear in ascending obu_xlayer_id order within a temporal unit (found {} after {})", x.get(), cur.get());
+            }
+            Some(cur) if x == cur => {}
+            _ => self.cur_x = Some(x),
+        }
+        self.phase = TuPhase::Coded;
+        if matches!(
+            ty,
             ObuType::LayerConfigurationRecord
                 | ObuType::OperatingPointSet
                 | ObuType::AtlasSegment
                 | ObuType::SequenceHeader
-        );
-        if is_hls {
-            if self.coded_frame_started_xlayer.contains(xlayer) {
-                emit_err!(report, obu.offset, "obu-order/non-global-hls-before-coded-layer", "7.3.6"; "{} for obu_xlayer_id {} appears after the coded frame region of its coded extended layer unit has begun; the HLS header OBUs (LCR / OPS / atlas / sequence header) must precede the coded frame units", obu.header.obu_type.spec_name(), xlayer.get());
-            }
+        ) {
+            check_err!(self.frame_started.contains(x) => rep, off, "obu-order/non-global-hls-before-coded-layer", "7.3.6"; "{} for obu_xlayer_id {} appears after the coded frame region of its coded extended layer unit has begun; the HLS header OBUs (LCR / OPS / atlas / sequence header) must precede the coded frame units", ty.spec_name(), x.get());
         } else {
-            self.coded_frame_started_xlayer.insert(xlayer);
+            self.frame_started.insert(x);
         }
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TemporalUnitPhase {
-    #[default]
-    AwaitingDelimiter,
-    GlobalPrefix,
-    CodedLayers,
-}
-
-pub(super) fn sequence_header_can_activate(obu: &ObuEnvelope<'_>) -> bool {
+pub(super) fn sequence_header_can_activate(obu: &Env<'_>) -> bool {
     !obu.header.extended_layer_id.is_global()
         && obu.header.temporal_layer_id.get() == 0
         && obu.header.embedded_layer_id.get() == 0
 }
-
-pub(super) fn requires_active_sequence(obu: &ObuEnvelope<'_>) -> bool {
+pub(super) fn requires_active_sequence(obu: &Env<'_>) -> bool {
     !obu.header.extended_layer_id.is_global()
         && !matches!(
             obu.header.obu_type,
@@ -155,540 +146,327 @@ pub(super) fn requires_active_sequence(obu: &ObuEnvelope<'_>) -> bool {
                 | ObuType::AtlasSegment
         )
 }
-
-pub(super) fn metadata_is_suffix(obu: &ObuEnvelope<'_>) -> Option<bool> {
+pub(super) fn metadata_is_suffix(obu: &Env<'_>) -> Option<bool> {
     obu.payload.first().map(|&b| (b & 0x80) != 0)
-}
-
-pub(super) fn is_global_hls_prefix_obu(obu: &ObuEnvelope<'_>) -> bool {
-    // TODO(spec: AV2-7.3-OBU-ORDERING): diagnose global BRT ordering once § 7.3.8 state exists.
-    obu.header.extended_layer_id.is_global()
-        && matches!(
-            obu.header.obu_type,
-            ObuType::Msdo
-                | ObuType::LayerConfigurationRecord
-                | ObuType::OperatingPointSet
-                | ObuType::AtlasSegment
-        )
 }
 
 #[derive(Debug, Default)]
 pub(super) struct CvsTracker {
     pub(super) tu_index: u64,
-    pub(super) cvs_started_in_tu: [Option<u64>; 32],
-    pub(super) cvs_generation: u64,
-    pub(super) cvs_generation_for: [u64; 32],
-    pub(super) pending_cross_tu: Vec<PendingCrossTu>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PendingPolarity {
-    CvsScoped,
-    PreCvs,
-}
-
-#[derive(Debug)]
-pub(super) struct PendingCrossTu {
-    pub(super) xlayer: ExtendedLayerId,
-    pub(super) polarity: PendingPolarity,
-    pub(super) primary: Diagnostic,
-    pub(super) on_drop: Option<Diagnostic>,
+    pub(super) started_tu: [Option<u64>; 32],
+    gen_cnt: u64,
+    gen_for: [u64; 32],
+    pub(super) pending: Vec<(XId, bool, Diagnostic, Option<Diagnostic>)>,
 }
 
 impl CvsTracker {
-    pub(super) fn start_cvs(&mut self, xlayer: ExtendedLayerId, report: &mut ValidationReport) {
-        let idx = usize::from(xlayer.get());
-        if self.cvs_started_in_tu[idx] != Some(self.tu_index) {
-            self.cvs_generation += 1;
-            self.cvs_generation_for[idx] = self.cvs_generation;
+    pub(super) fn start_cvs(&mut self, x: XId, rep: &mut Rep) {
+        let i = usize::from(x.get());
+        if self.started_tu[i] != Some(self.tu_index) {
+            self.gen_cnt += 1;
+            self.gen_for[i] = self.gen_cnt;
         }
-        self.cvs_started_in_tu[idx] = Some(self.tu_index);
-        for entry in self.pending_cross_tu.extract_if(.., |e| e.xlayer == xlayer) {
-            match entry.polarity {
-                PendingPolarity::CvsScoped => {
-                    if let Some(rep) = entry.on_drop {
-                        report.push(rep);
-                    }
-                }
-                PendingPolarity::PreCvs => report.push(entry.primary),
+        self.started_tu[i] = Some(self.tu_index);
+        for (_, cvs_scoped, primary, on_drop) in self.pending.extract_if(.., |e| e.0 == x) {
+            if let Some(d) = if !cvs_scoped { Some(primary) } else { on_drop } {
+                rep.push(d);
             }
         }
     }
-    pub(super) fn cvs_epoch(&self, xlayer: ExtendedLayerId) -> Option<u64> {
-        self.cvs_started_in_tu[usize::from(xlayer.get())]
-    }
-    pub(super) fn cvs_generation_epoch(&self, xlayer: ExtendedLayerId) -> u64 {
-        if xlayer.is_global() {
-            self.cvs_generation
+    pub(super) fn gen_epoch(&self, x: XId) -> u64 {
+        if x.is_global() {
+            self.gen_cnt
         } else {
-            self.cvs_generation_for[usize::from(xlayer.get())]
+            self.gen_for[usize::from(x.get())]
         }
     }
-    pub(super) fn cvs_started(&self, xlayer: ExtendedLayerId) -> bool {
-        self.cvs_generation_epoch(xlayer) > 0
+    pub(super) fn defer_or_emit(&mut self, x: XId, rec_tu: u64, d: Diagnostic, rep: &mut Rep) {
+        self.defer_or_emit_rep(x, rec_tu, d, None, rep);
     }
-    pub(super) fn defer_or_emit(
+    pub(super) fn defer_or_emit_rep(
         &mut self,
-        xlayer: ExtendedLayerId,
-        record_tu: u64,
-        diagnostic: Diagnostic,
-        report: &mut ValidationReport,
-    ) {
-        self.defer_or_emit_with_replacement(xlayer, record_tu, diagnostic, None, report);
-    }
-    pub(super) fn defer_or_emit_with_replacement(
-        &mut self,
-        xlayer: ExtendedLayerId,
-        record_tu: u64,
-        diagnostic: Diagnostic,
+        x: XId,
+        rec_tu: u64,
+        d: Diagnostic,
         on_drop: Option<Diagnostic>,
-        report: &mut ValidationReport,
+        rep: &mut Rep,
     ) {
-        if record_tu == self.tu_index {
-            report.push(diagnostic);
+        if rec_tu == self.tu_index {
+            rep.push(d);
         } else {
-            self.pending_cross_tu.push(PendingCrossTu {
-                xlayer,
-                polarity: PendingPolarity::CvsScoped,
-                primary: diagnostic,
-                on_drop,
-            });
+            self.pending.push((x, true, d, on_drop));
         }
     }
-    pub(super) fn defer_pre_cvs(&mut self, xlayer: ExtendedLayerId, diagnostic: Diagnostic) {
-        debug_assert!(
-            !xlayer.is_global(),
-            "PreCvs deferral is for concrete extended layers only"
-        );
-        if !xlayer.is_global() {
-            self.pending_cross_tu.push(PendingCrossTu {
-                xlayer,
-                polarity: PendingPolarity::PreCvs,
-                primary: diagnostic,
-                on_drop: None,
-            });
-        }
-    }
-    pub(super) fn flush_completed_tu(&mut self, report: &mut ValidationReport) {
-        if self.pending_cross_tu.is_empty() {
+    pub(super) fn flush(&mut self, rep: &mut Rep) {
+        if self.pending.is_empty() {
             return;
         }
-        let tu = self.tu_index;
-        let any_started = self.cvs_started_in_tu.contains(&Some(tu));
-        for entry in std::mem::take(&mut self.pending_cross_tu) {
-            if entry.polarity == PendingPolarity::CvsScoped {
-                let started = if entry.xlayer.is_global() {
-                    any_started
-                } else {
-                    self.cvs_started_in_tu[usize::from(entry.xlayer.get())] == Some(tu)
-                };
-                if !started {
-                    report.push(entry.primary);
-                } else if let Some(rep) = entry.on_drop {
-                    report.push(rep);
-                }
+        let (tu, any) = (
+            self.tu_index,
+            self.started_tu.contains(&Some(self.tu_index)),
+        );
+        for (x, cvs_scoped, primary, on_drop) in core::mem::take(&mut self.pending) {
+            if !cvs_scoped {
+                continue;
+            }
+            let started = if x.is_global() {
+                any
+            } else {
+                self.started_tu[usize::from(x.get())] == Some(tu)
+            };
+            if let Some(d) = if !started { Some(primary) } else { on_drop } {
+                rep.push(d);
             }
         }
     }
-    pub(super) fn advance_temporal_unit(&mut self, report: &mut ValidationReport) {
-        self.flush_completed_tu(report);
-        self.tu_index += 1;
-    }
-    pub(super) fn drop_pending_for_rules(&mut self, xlayer: ExtendedLayerId, rule_ids: &[&str]) {
-        self.pending_cross_tu.retain(|e| {
-            !((e.xlayer == xlayer || e.xlayer.is_global())
-                && rule_ids.contains(&e.primary.rule_id.as_str()))
-        });
+    pub(super) fn drop_rules(&mut self, x: XId, ids: &[&str]) {
+        self.pending
+            .retain(|e| !((e.0 == x || e.0.is_global()) && ids.contains(&e.2.rule_id.as_str())));
     }
 }
 
 impl ValidatorContext {
-    pub(super) fn complete_tu(
-        &mut self,
-        end_of_stream: bool,
-        options: &ValidationOptions,
-        report: &mut ValidationReport,
-    ) {
-        let completed = self.cvs.tu_index;
-        if end_of_stream {
-            self.temporal_unit.finish(report);
-            self.cvs.flush_completed_tu(report);
-        } else {
-            self.cvs.advance_temporal_unit(report);
-            self.drop_pending_timecode_inference();
+    pub(super) fn complete_tu(&mut self, eos: bool, opt: &Opt, rep: &mut Rep) {
+        let done = self.cvs.tu_index;
+        if eos {
+            self.tu.finish(rep);
         }
-        let cmvs_window = self.cmvs.current_cmvs_start_tu_index();
-        self.cmvs
-            .complete_temporal_unit(completed, |d| report.push(d));
-        self.resolve_deferred_doh_constraint(options, report);
-        self.resolve_deferred_lcr_msdo_agreement(options, report);
-        self.resolve_deferred_cmvs_boundary(options, report);
-        self.resolve_global_lcr_group_agreement(completed, options, report);
-        self.commit_annex_a_iop_pending(completed, options, report);
-        if end_of_stream {
-            self.flush_annex_a_iop_window(options, report);
+        self.cvs.flush(rep);
+        if !eos {
+            self.cvs.tu_index += 1;
+            self.tc_pend.clear();
         }
-        self.complete_msdo_temporal_unit(report);
-        self.rap_replay
-            .complete_temporal_unit(completed, options, report);
-        if end_of_stream {
+        let cmvs_win = self.cmvs.current_cmvs_start_tu_index();
+        self.cmvs.complete_temporal_unit(done, |d| rep.push(d));
+        self.resolve_deferred_cmvs_checks(opt, rep);
+        self.resolve_glcr_group_agreement(done, opt, rep);
+        self.commit_iop_pending(done, eos, opt, rep);
+        self.complete_msdo_tu(rep);
+        self.rap.complete_tu(done, opt, rep);
+        if eos {
             for x in 0u8..32 {
-                if self.scan_type.scopes[usize::from(x)].is_some() {
-                    self.flush_scan_type_scope(ExtendedLayerId::from_bits(x), u64::MAX, report);
+                if !self.scan_scopes[usize::from(x)].is_empty() {
+                    self.flush_scan_scope(XId::from_bits(x), u64::MAX, rep);
                 }
             }
-            self.drop_pending_timecode_inference();
-            self.frame_unit.finish(report);
+            self.tc_pend.clear();
+            self.frame_unit.finish(rep);
         } else {
-            self.frames_seen_in_tu.clear();
-            self.frame_unit.reset_temporal_unit(report);
-            self.clear_frame_header_copy_records();
+            self.frames_in_tu.clear();
+            self.frame_unit.reset_temporal_unit(rep);
+            self.clear_fh_copy_records();
         }
         self.celu
-            .set_doh_flag_active(self.doh_constraint_flag_active_for_completed_tu(cmvs_window));
-        self.celu.reset_temporal_unit(report);
-        self.resolve_ci_first_celu_for_tu(completed, options, report);
-        if end_of_stream {
-            self.commit_pending_ref_update();
+            .set_doh_flag_active(self.doh_flag_active(cmvs_win));
+        self.celu.reset_temporal_unit(rep);
+        self.resolve_ci_first_celu(done, opt, rep);
+        if eos {
+            self.commit_pending_ref();
         } else {
-            self.distinct_mlayer.advance_temporal_unit();
+            self.dist_m.advance_tu();
         }
     }
 
-    pub(super) fn observe_cvs_boundary_events(
-        &mut self,
-        obu: &ObuEnvelope<'_>,
-        options: &ValidationOptions,
-        report: &mut ValidationReport,
-    ) {
-        let xlayer = obu.header.extended_layer_id;
-        match obu.header.obu_type {
-            ObuType::TemporalDelimiter if xlayer.is_global() => {
-                self.complete_tu(false, options, report);
-            }
+    pub(super) fn observe_cvs_boundary_events(&mut self, obu: &Env<'_>, opt: &Opt, rep: &mut Rep) {
+        let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
+        match ty {
+            ObuType::TemporalDelimiter if x.is_global() => self.complete_tu(false, opt, rep),
             ObuType::ClosedLoopKey | ObuType::OpenLoopKey | ObuType::RasFrame => {
-                if obu.header.obu_type == ObuType::ClosedLoopKey {
-                    self.start_cvs_for_xlayer(xlayer, report);
+                if ty == ObuType::ClosedLoopKey {
+                    self.start_cvs_for_xlayer(x, rep);
                     self.cmvs.note_clk();
-                    self.annex_a_iop.note_clk();
+                    self.iop.pending.has_clk = true;
                 }
-                if matches!(
-                    obu.header.obu_type,
-                    ObuType::ClosedLoopKey | ObuType::OpenLoopKey
-                ) {
-                    self.observe_ci_rap(xlayer);
-                    self.repair_post_rap_ci_pairings(xlayer, report);
+                if matches!(ty, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
+                    self.observe_ci_rap(x);
+                    self.repair_post_rap_ci(x, rep);
                 }
-                self.msdo_identity.note_random_access_point();
-                self.rap_replay.note_random_access_point(xlayer);
+                self.msdo_tu_rap = true;
+                self.rap.cur_rap.insert(x);
             }
             _ => {}
         }
     }
 
-    pub(super) fn start_cvs_for_xlayer(
-        &mut self,
-        xlayer: ExtendedLayerId,
-        report: &mut ValidationReport,
-    ) {
-        self.cvs.start_cvs(xlayer, report);
+    fn start_cvs_for_xlayer(&mut self, x: XId, rep: &mut Rep) {
+        self.cvs.start_cvs(x, rep);
         let tu = self.cvs.tu_index;
-        let ci_state = self.ci_first_celu[usize::from(xlayer.get())].get_or_insert_default();
-        if ci_state.first_celu_tu != Some(tu) {
-            *ci_state = CiFirstCeluState {
-                first_celu_tu: Some(tu),
-                ..CiFirstCeluState::default()
-            };
+        let ci_st = self.ci_first_celu[usize::from(x.get())].get_or_insert_default();
+        if ci_st.0 != Some(tu) {
+            *ci_st = (Some(tu), MLayerSet::default(), MLayerSet::default());
         }
-        for (key, baseline) in &mut self.ops_buffer_delay_sums {
-            if (key.xlayer == xlayer || key.xlayer.is_global()) && baseline.tu_index == tu {
-                baseline.scope.cvs_epoch = self.cvs.cvs_generation_epoch(key.xlayer);
+        for (k, base) in &mut self.ops_delay {
+            if (k.0 == x || k.0.is_global()) && base.2 == tu {
+                base.1.0 = self.cvs.gen_epoch(k.0);
             }
         }
-        self.flush_scan_type_scope(xlayer, tu, report);
-        if !xlayer.is_global() {
-            self.flush_scan_type_scope(GLOBAL_XLAYER_ID, tu, report);
+        self.flush_scan_scope(x, tu, rep);
+        if !x.is_global() {
+            self.flush_scan_scope(GLOBAL_XLAYER_ID, tu, rep);
         }
-        self.prune_timecode_scope(xlayer, tu);
-        self.emit_pending_timecode_inference(xlayer, report);
-        self.sequence_fingerprints
-            .retain(|(x, _), &mut (_, rtu)| !(*x == xlayer || x.is_global()) || rtu >= tu);
-        self.content_interpretations
-            .retain(|(x, _), r| !(*x == xlayer || x.is_global()) || r.tu_index >= tu);
-        self.hdr_baselines
-            .retain(|r| !r.association.touches_xlayer(xlayer) || r.tu_index >= tu);
-        self.embedded_layer_first_picture_seen[usize::from(xlayer.get())] = [None; 8];
-        self.distinct_mlayer.reset_cvs(xlayer, tu);
+        self.prune_tc_and_emit_pending(x, tu, rep);
+        self.seq_fps
+            .retain(|(kx, _), &mut (_, rtu)| !(*kx == x || kx.is_global()) || rtu >= tu);
+        self.cis
+            .retain(|(kx, _), r| !(*kx == x || kx.is_global()) || r.2 >= tu);
+        self.hdr_base
+            .retain(|r| !r.0.touches_xlayer(x) || r.4 >= tu);
+        self.emb_first_pic[usize::from(x.get())] = [None; 8];
+        self.dist_m.reset_cvs(x, tu);
+    }
+
+    pub(super) fn note_frame_rap_refs(
+        &mut self,
+        prefix: &FrameHeaderPrefix,
+        res: Option<SeqId>,
+        x: XId,
+        off: Off,
+    ) {
+        if !prefix.cur_mfh_id.is_zero()
+            && prefix.cur_mfh_id.in_range()
+            && self.hls.mfh(x, prefix.cur_mfh_id).is_some()
+        {
+            self.rap
+                .note_ref(RapHlsKey::Mfh(x, prefix.cur_mfh_id.get()), x, off);
+        }
+        if let Some(sid) = res {
+            self.rap
+                .note_ref(RapHlsKey::Seq(x, u32::from(sid.get())), x, off);
+        }
+    }
+
+    pub(super) fn note_seq_lcr_rap_ref(&mut self, obu: &Env<'_>, id: u8) {
+        if id == 0 {
+            return;
+        }
+        let x = obu.header.extended_layer_id;
+        let kx = if self.hls.llcr_parents.contains_key(&(x, id)) {
+            x.get()
+        } else if self.hls.glcr_map(id).is_some() {
+            GLOBAL_XLAYER_ID.get()
+        } else {
+            return;
+        };
+        self.rap.note_ref(RapHlsKey::Lcr(kx, id), x, obu.offset);
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum RapHlsKey {
-    SequenceHeader(ExtendedLayerId, u32),
-    MultiFrameHeader(ExtendedLayerId, u32),
-    OperatingPointSet { xlayer: u8, ops_id: u8 },
-    LayerConfigurationRecord { xlayer: u8, id: u8 },
-    Atlas { xlayer: u8, id: u8 },
-    FilmGrain { xlayer: ExtendedLayerId, slot: u8 },
-    QmLevel { xlayer: ExtendedLayerId, level: u8 },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RapResendEvent {
-    pub(super) tu: u64,
-    pub(super) senders: XLayerSet,
-    pub(super) tu_has_any_leading: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct RapPendingReference {
-    pub(super) key: RapHlsKey,
-    pub(super) governing_xlayer: ExtendedLayerId,
-    pub(super) this_tu_resend_xlayers: XLayerSet,
-    pub(super) offset: ByteOffset,
+    Seq(XId, u32),
+    Mfh(XId, u32),
+    Ops(u8, u8),
+    Lcr(u8, u8),
+    Atlas(u8, u8),
+    Fg(XId, u8),
+    Qm(XId, u8),
 }
 
 #[derive(Debug, Default)]
 pub(super) struct RapReplayTracker {
-    pub(super) resend_events: BTreeMap<RapHlsKey, Vec<RapResendEvent>>,
-    pub(super) resent_this_tu: BTreeMap<RapHlsKey, XLayerSet>,
-    pub(super) pending_this_tu: Vec<RapPendingReference>,
-    pub(super) current_tu_rap_xlayers: XLayerSet,
-    pub(super) current_tu_leading_xlayers: XLayerSet,
-    pub(super) rap_history: [BTreeMap<u64, bool>; 32],
-    pub(super) rap_history_any: BTreeMap<u64, bool>,
-    pub(super) emitted: BTreeSet<(RapHlsKey, u64)>,
+    events: BTreeMap<RapHlsKey, Vec<(u64, XLayerSet, bool)>>,
+    resent: BTreeMap<RapHlsKey, XLayerSet>,
+    pending: Vec<(RapHlsKey, XId, XLayerSet, Off)>,
+    pub(super) cur_rap: XLayerSet,
+    pub(super) cur_leading: XLayerSet,
+    history: [BTreeMap<u64, bool>; 32],
+    history_any: BTreeMap<u64, bool>,
+    emitted: BTreeSet<(RapHlsKey, u64)>,
+}
+
+macro_rules! rap_match {
+    ($k:expr => $rep:expr, $off:expr, $rap_tu:expr; $($p:pat $(if $g:expr)? => $fam:expr, $sec:expr, ($($d:tt)+);)*) => {
+        match $k {
+            $($p $(if $g)? => emit_err!($rep, $off, "hls/unavailable-at-random-access-point", "7.3.8.1"; "the referenced {} ({}, § {}) was last sent before the random access point at temporal unit {} and not resent in or after it; § 7.3.8.1 requires an HLS OBU referenced at a random access point to be resent in the random access point's temporal unit (or provided through external means), since decoding may start there and drop temporal units carrying leading frames", $fam, format_args!($($d)+), $sec, $rap_tu),)*
+        }
+    };
 }
 
 impl RapReplayTracker {
-    pub(super) fn note_resend(&mut self, key: RapHlsKey, xlayer: ExtendedLayerId) {
-        self.resent_this_tu.entry(key).or_default().insert(xlayer);
+    pub(super) fn note_resend(&mut self, k: RapHlsKey, x: XId) {
+        self.resent.entry(k).or_default().insert(x);
     }
-    pub(super) fn note_random_access_point(&mut self, xlayer: ExtendedLayerId) {
-        self.current_tu_rap_xlayers.insert(xlayer);
+    pub(super) fn note_ref(&mut self, k: RapHlsKey, x: XId, off: Off) {
+        self.pending
+            .push((k, x, self.resent.get(&k).copied().unwrap_or_default(), off));
     }
-    pub(super) fn note_leading_frame(&mut self, xlayer: ExtendedLayerId) {
-        self.current_tu_leading_xlayers.insert(xlayer);
-    }
-    pub(super) fn note_reference(
-        &mut self,
-        key: RapHlsKey,
-        governing_xlayer: ExtendedLayerId,
-        offset: ByteOffset,
-    ) {
-        let this_tu_resend_xlayers = self.resent_this_tu.get(&key).copied().unwrap_or_default();
-        self.pending_this_tu.push(RapPendingReference {
-            key,
-            governing_xlayer,
-            this_tu_resend_xlayers,
-            offset,
-        });
-    }
-    fn event_visible_at(&self, event: &RapResendEvent, rap_tu: u64) -> bool {
-        !(event.tu != rap_tu && event.tu_has_any_leading)
-            && event.senders.iter().any(|sender| {
-                sender.is_global()
-                    || self.rap_history[usize::from(sender.get())]
-                        .range(rap_tu..=event.tu)
-                        .any(|(&tu, &has_leading)| tu == rap_tu || !has_leading)
+    fn visible(&self, (tu, senders, lead): (u64, XLayerSet, bool), rap_tu: u64) -> bool {
+        !(tu != rap_tu && lead)
+            && senders.iter().any(|s| {
+                s.is_global()
+                    || self.history[usize::from(s.get())]
+                        .range(rap_tu..=tu)
+                        .any(|(&t, &l)| t == rap_tu || !l)
             })
     }
 
-    pub(super) fn complete_temporal_unit(
-        &mut self,
-        tu_index: u64,
-        options: &ValidationOptions,
-        report: &mut ValidationReport,
-    ) {
-        let has_leading = !self.current_tu_leading_xlayers.is_empty();
-        if !self.current_tu_rap_xlayers.is_empty() {
-            self.rap_history_any.insert(tu_index, has_leading);
-            for x in self.current_tu_rap_xlayers.iter() {
-                self.rap_history[usize::from(x.get())].insert(tu_index, has_leading);
+    pub(super) fn complete_tu(&mut self, tu: u64, opt: &Opt, rep: &mut Rep) {
+        use RapHlsKey as K;
+        let lead = !self.cur_leading.is_empty();
+        if !self.cur_rap.is_empty() {
+            self.history_any.insert(tu, lead);
+            for x in self.cur_rap.iter() {
+                self.history[usize::from(x.get())].insert(tu, lead);
             }
         }
-        for pending in &self.pending_this_tu {
-            let (layer, senders) = (pending.governing_xlayer, pending.this_tu_resend_xlayers);
+        for &(key, layer, senders, off) in &self.pending {
             if senders.contains(layer) || senders.contains(GLOBAL_XLAYER_ID) {
                 continue;
             }
-            let history = if layer.is_global() {
-                &self.rap_history_any
+            let hist = if layer.is_global() {
+                &self.history_any
             } else {
-                &self.rap_history[usize::from(layer.get())]
+                &self.history[usize::from(layer.get())]
             };
-            let current = RapResendEvent {
-                tu: tu_index,
-                senders,
-                tu_has_any_leading: has_leading,
-            };
-            let events = self
-                .resend_events
-                .get(&pending.key)
-                .map_or(&[][..], Vec::as_slice);
-            for &rap_tu in history.keys() {
-                if tu_index > rap_tu && has_leading {
-                    continue;
-                }
-                let first = events.partition_point(|e| e.tu < rap_tu);
-                if self.event_visible_at(&current, rap_tu)
-                    || events[first..]
-                        .iter()
-                        .any(|e| self.event_visible_at(e, rap_tu))
-                    || !self.emitted.insert((pending.key, rap_tu))
-                    || rap_replay_suppressed_by_external_hls(pending.key, &options.external_hls)
+            let evs = self.events.get(&key).map_or(&[][..], Vec::as_slice);
+            for &rap_tu in hist.keys() {
+                let first = evs.partition_point(|e| e.0 < rap_tu);
+                if (tu > rap_tu && lead)
+                    || self.visible((tu, senders, lead), rap_tu)
+                    || evs[first..].iter().any(|&e| self.visible(e, rap_tu))
+                    || !self.emitted.insert((key, rap_tu))
+                    || rap_suppressed(key, &opt.external_hls)
                 {
                     continue;
                 }
-                let (family, sec, desc) = match pending.key {
-                    RapHlsKey::SequenceHeader(x, id) => (
-                        "sequence header",
-                        "7.3.8.6",
-                        format!("seq_header_id {id} for obu_xlayer_id {}", x.get()),
-                    ),
-                    RapHlsKey::MultiFrameHeader(x, id) => (
-                        "multi-frame header",
-                        "7.3.8.7",
-                        format!("mfhId {id} for obu_xlayer_id {}", x.get()),
-                    ),
-                    RapHlsKey::OperatingPointSet { xlayer, ops_id } => (
-                        "operating point set",
-                        "7.3.8.5",
-                        format!("ops_id {ops_id} for obu_xlayer_id {xlayer}"),
-                    ),
-                    RapHlsKey::LayerConfigurationRecord { xlayer, id }
-                        if xlayer == GLOBAL_XLAYER_ID.get() =>
-                    {
-                        (
-                            "global layer configuration record",
-                            "7.3.8.3",
-                            format!("lcr_global_config_record_id {id}"),
-                        )
-                    }
-                    RapHlsKey::LayerConfigurationRecord { xlayer, id } => (
-                        "local layer configuration record",
-                        "7.3.8.3",
-                        format!("lcr_local_id {id} for obu_xlayer_id {xlayer}"),
-                    ),
-                    RapHlsKey::Atlas { xlayer, id } => (
-                        "local atlas segment",
-                        "7.3.8.4",
-                        format!("atlas_segment_id {id} for obu_xlayer_id {xlayer}"),
-                    ),
-                    RapHlsKey::FilmGrain { slot, .. } => {
-                        ("film grain model", "7.3.8.8", format!("fgm_id {slot}"))
-                    }
-                    RapHlsKey::QmLevel { level, .. } => (
-                        "quantizer matrix level",
-                        "7.3.8.9",
-                        format!("custom quantizer matrix level {level}"),
-                    ),
-                };
-                emit_err!(report, pending.offset, "hls/unavailable-at-random-access-point", "7.3.8.1"; "the referenced {family} ({desc}, § {sec}) was last sent before the random access point at temporal unit {rap_tu} and not resent in or after it; § 7.3.8.1 requires an HLS OBU referenced at a random access point to be resent in the random access point's temporal unit (or provided through external means), since decoding may start there and drop temporal units carrying leading frames");
+                rap_match! { key => rep, off, rap_tu;
+                    K::Seq(x, id) => "sequence header", "7.3.8.6", ("seq_header_id {id} for obu_xlayer_id {}", x.get());
+                    K::Mfh(x, id) => "multi-frame header", "7.3.8.7", ("mfhId {id} for obu_xlayer_id {}", x.get());
+                    K::Ops(x, id) => "operating point set", "7.3.8.5", ("ops_id {id} for obu_xlayer_id {x}");
+                    K::Lcr(x, id) if x == GLOBAL_XLAYER_ID.get() => "global layer configuration record", "7.3.8.3", ("lcr_global_config_record_id {id}");
+                    K::Lcr(x, id) => "local layer configuration record", "7.3.8.3", ("lcr_local_id {id} for obu_xlayer_id {x}");
+                    K::Atlas(x, id) => "local atlas segment", "7.3.8.4", ("atlas_segment_id {id} for obu_xlayer_id {x}");
+                    K::Fg(_, s) => "film grain model", "7.3.8.8", ("fgm_id {s}");
+                    K::Qm(_, lv) => "quantizer matrix level", "7.3.8.9", ("custom quantizer matrix level {lv}");
+                }
             }
         }
-        self.pending_this_tu.clear();
-        if !self.rap_history_any.is_empty() {
-            for (&key, &senders) in &self.resent_this_tu {
-                self.resend_events
-                    .entry(key)
-                    .or_default()
-                    .push(RapResendEvent {
-                        tu: tu_index,
-                        senders,
-                        tu_has_any_leading: has_leading,
-                    });
+        self.pending.clear();
+        if !self.history_any.is_empty() {
+            for (&k, &s) in &self.resent {
+                self.events.entry(k).or_default().push((tu, s, lead));
             }
         }
-        self.resent_this_tu.clear();
-        self.current_tu_rap_xlayers.clear();
-        self.current_tu_leading_xlayers.clear();
+        self.resent.clear();
+        self.cur_rap.clear();
+        self.cur_leading.clear();
     }
 }
 
-pub(super) fn rap_replay_suppressed_by_external_hls(
-    key: RapHlsKey,
-    external_hls: &ExternalHlsMode,
-) -> bool {
-    match external_hls {
+fn rap_suppressed(key: RapHlsKey, ext: &ExternalHlsMode) -> bool {
+    match ext {
         ExternalHlsMode::Disabled => false,
         ExternalHlsMode::Objects(o) => match key {
-            RapHlsKey::SequenceHeader(x, id) => {
-                SequenceHeaderId::try_new(id).is_some_and(|id| o.sequences.contains_key(&(x, id)))
+            RapHlsKey::Seq(x, id) => {
+                SeqId::try_new(id).is_some_and(|id| o.sequences.contains_key(&(x, id)))
             }
-            RapHlsKey::OperatingPointSet { xlayer, ops_id } => o
-                .operating_points
-                .contains_key(&(ExtendedLayerId::from_bits(xlayer), ops_id)),
+            RapHlsKey::Ops(x, id) => o.operating_points.contains_key(&(XId::from_bits(x), id)),
             _ => false,
         },
         ExternalHlsMode::Provided(set) => match key {
-            RapHlsKey::SequenceHeader(_, id) => set.has_sequence_header(id),
-            RapHlsKey::OperatingPointSet { xlayer, ops_id } => {
-                set.has_operating_point_set(xlayer, ops_id)
-            }
+            RapHlsKey::Seq(_, id) => set.has_sequence_header(id),
+            RapHlsKey::Ops(x, id) => set.has_operating_point_set(x, id),
             _ => true,
         },
-    }
-}
-
-impl ValidatorContext {
-    pub(super) fn note_rap_reference(
-        &mut self,
-        key: RapHlsKey,
-        xlayer: ExtendedLayerId,
-        offset: ByteOffset,
-    ) {
-        self.rap_replay.note_reference(key, xlayer, offset);
-    }
-
-    pub(super) fn note_frame_rap_references(
-        &mut self,
-        prefix: &FrameHeaderPrefix,
-        resolved: Option<SequenceHeaderId>,
-        xlayer: ExtendedLayerId,
-        offset: ByteOffset,
-    ) {
-        if !prefix.cur_mfh_id.is_zero()
-            && prefix.cur_mfh_id.in_range()
-            && self
-                .hls
-                .multi_frame_header(xlayer, prefix.cur_mfh_id)
-                .is_some()
-        {
-            self.note_rap_reference(
-                RapHlsKey::MultiFrameHeader(xlayer, prefix.cur_mfh_id.get()),
-                xlayer,
-                offset,
-            );
-        }
-        if let Some(seq_id) = resolved {
-            self.note_rap_reference(
-                RapHlsKey::SequenceHeader(xlayer, u32::from(seq_id.get())),
-                xlayer,
-                offset,
-            );
-        }
-    }
-
-    pub(super) fn note_seq_lcr_rap_reference(&mut self, obu: &ObuEnvelope<'_>, seq_lcr_id: u8) {
-        if seq_lcr_id == 0 {
-            return;
-        }
-        let xlayer = obu.header.extended_layer_id;
-        let key_x = if self.hls.has_local_lcr(xlayer, seq_lcr_id) {
-            xlayer.get()
-        } else if self.hls.global_lcr_xlayer_map(seq_lcr_id).is_some() {
-            GLOBAL_XLAYER_ID.get()
-        } else {
-            return;
-        };
-        self.note_rap_reference(
-            RapHlsKey::LayerConfigurationRecord {
-                xlayer: key_x,
-                id: seq_lcr_id,
-            },
-            xlayer,
-            obu.offset,
-        );
     }
 }

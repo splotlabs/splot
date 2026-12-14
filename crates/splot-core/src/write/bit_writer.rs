@@ -1,24 +1,18 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! A minimal, panic-free, MSB-first bit writer that is the exact inverse of [`crate::bitio::BitReader`] (`ENC-BITSTREAM-WRITER`).
+//! Panic-free MSB-first bit writer, the inverse of [`crate::bitio::BitReader`] (`ENC-BITSTREAM-WRITER`).
 
 use crate::write::error::{WriteError, WriteResult};
-
 /// Writes fixed-width bit fields MSB-first, the inverse of [`crate::bitio::BitReader`].
 #[derive(Debug, Default, Clone)]
 pub struct BitWriter {
-    /// Completed bytes, in emission order.
     bytes: Vec<u8>,
-    /// Bits accumulated into the in-progress byte, packed toward the LSB; the most significant of the `nbits` low bits is the first bit written.
     current: u8,
-    /// Number of bits held in `current` (`0..=7`); `0` means no partial byte.
     nbits: u8,
 }
-
 impl BitWriter {
     /// Creates an empty bit writer.
-    #[must_use]
     pub const fn new() -> Self {
         Self {
             bytes: Vec::new(),
@@ -26,9 +20,7 @@ impl BitWriter {
             nbits: 0,
         }
     }
-
     /// Creates an empty bit writer with room for at least `bytes` completed bytes.
-    #[must_use]
     pub fn with_capacity(bytes: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(bytes),
@@ -36,25 +28,20 @@ impl BitWriter {
             nbits: 0,
         }
     }
-
-    /// Returns `true` if the writer is positioned on a byte boundary.
-    #[must_use]
+    /// Returns `true` if positioned on a byte boundary.
     pub const fn is_byte_aligned(&self) -> bool {
         self.nbits == 0
     }
-
     /// Returns the number of bits written so far.
-    #[must_use]
     pub fn bit_len(&self) -> u64 {
         (self.bytes.len() as u64)
             .saturating_mul(8)
             .saturating_add(u64::from(self.nbits))
     }
-
     /// Writes a single bit (MSB-first).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError::ValueTooWide`] if `bit > 1`.
     #[inline]
     pub fn write_bit(&mut self, bit: u8) -> WriteResult<()> {
         if bit > 1 {
@@ -67,25 +54,22 @@ impl BitWriter {
         self.nbits += 1;
         if self.nbits == 8 {
             self.bytes.push(self.current);
-            self.current = 0;
-            self.nbits = 0;
+            (self.current, self.nbits) = (0, 0);
         }
         Ok(())
     }
-
-    /// Writes a boolean flag as a single bit, the inverse of [`crate::bitio::BitReader::read_flag`] and the boolean spelling of [`BitWriter::write_bit`] for the AV2 `f(1)` flag idiom.
+    /// Writes a boolean flag as a single bit (`f(1)`).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError`] on encoding failure.
     #[inline]
     pub fn write_flag(&mut self, flag: bool) -> WriteResult<()> {
         self.write_bit(u8::from(flag))
     }
-
-    /// Writes the low `n` bits of `value` (MSB-first), the inverse of [`crate::bitio::BitReader::read_bits`].
+    /// Writes the low `n` bits of `value` (MSB-first).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError`] if `n > 32` or `value` does not fit in `n` bits.
     #[inline]
     pub fn write_bits(&mut self, value: u32, n: u32) -> WriteResult<()> {
         if n > 32 {
@@ -113,11 +97,10 @@ impl BitWriter {
         self.current = (acc & ((1u64 << total) - 1)) as u8;
         Ok(())
     }
-
-    /// Writes the low `n` bits of a `u8` value (MSB-first), the inverse of [`crate::bitio::BitReader::read_bits_u8`].
+    /// Writes the low `n` bits of a `u8` value (MSB-first).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError`] if `n > 8` or `value` does not fit.
     #[inline]
     pub fn write_bits_u8(&mut self, value: u8, n: u32) -> WriteResult<()> {
         if n > 8 {
@@ -128,11 +111,10 @@ impl BitWriter {
         }
         self.write_bits(u32::from(value), n)
     }
-
-    /// Writes an AV2 `su(n)` signed integer descriptor (AV2 v1.0.0 § 4.11.7, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-7`), the inverse of [`crate::bitio::BitReader::read_su`].
+    /// Writes an AV2 `su(n)` signed integer descriptor (§ 4.11.7).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError`] if `n` or `value` is out of range.
     pub fn write_su(&mut self, value: i32, n: u32) -> WriteResult<()> {
         if n == 0 || n > 32 {
             return Err(WriteError::BitWidthTooLarge {
@@ -141,28 +123,24 @@ impl BitWriter {
             });
         }
         let sign_mask = 1i64 << (n - 1);
-        let lo = -sign_mask;
-        let hi = sign_mask - 1;
-        let value = i64::from(value);
-        if value < lo || value > hi {
+        let v = i64::from(value);
+        if v < -sign_mask || v > sign_mask - 1 {
             return Err(WriteError::ValueOutOfRange {
                 descriptor: "su",
-                value,
+                value: v,
             });
         }
-        let field_mask: i64 = if n == 32 {
+        let field_mask = if n == 32 {
             i64::from(u32::MAX)
         } else {
             (1i64 << n) - 1
         };
-        let coded = (value & field_mask) as u32;
-        self.write_bits(coded, n)
+        self.write_bits((v & field_mask) as u32, n)
     }
-
-    /// Writes an AV2 `uvlc()` descriptor (AV2 v1.0.0 § 4.11.3, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-3`), the inverse of [`crate::bitio::BitReader::read_uvlc`].
+    /// Writes an AV2 `uvlc()` descriptor (§ 4.11.3).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError::ValueOutOfRange`] if `value == u32::MAX`.
     pub fn write_uvlc(&mut self, value: u32) -> WriteResult<()> {
         let m = u64::from(value) + 1;
         if m > u64::from(u32::MAX) {
@@ -172,21 +150,20 @@ impl BitWriter {
             });
         }
         let m = m as u32;
-        let leading_zeros = m.ilog2();
-        if leading_zeros == 0 {
+        let lz = m.ilog2();
+        if lz == 0 {
             self.write_bit(1)
-        } else if leading_zeros <= 15 {
-            self.write_bits(m, 2 * leading_zeros + 1)
+        } else if lz <= 15 {
+            self.write_bits(m, 2 * lz + 1)
         } else {
-            self.write_bits(0, leading_zeros)?;
-            self.write_bits(m, leading_zeros + 1)
+            self.write_bits(0, lz)?;
+            self.write_bits(m, lz + 1)
         }
     }
-
-    /// Writes an AV2 `svlc()` signed variable-length descriptor (AV2 v1.0.0 § 4.11.4, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-4`), the inverse of [`crate::bitio::BitReader::read_svlc`].
+    /// Writes an AV2 `svlc()` descriptor (§ 4.11.4).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError::ValueOutOfRange`] if `value` cannot be encoded.
     pub fn write_svlc(&mut self, value: i32) -> WriteResult<()> {
         let v = if value > 0 {
             2 * i64::from(value) - 1
@@ -201,11 +178,10 @@ impl BitWriter {
         }
         self.write_uvlc(v as u32)
     }
-
-    /// Writes raw little-endian bytes for an AV2 `le(n)` descriptor (AV2 v1.0.0 § 4.11.5, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-5`).
+    /// Writes raw little-endian bytes for an AV2 `le(n)` descriptor (§ 4.11.5).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError`] on bit-write failure.
     pub fn write_le(&mut self, bytes: &[u8]) -> WriteResult<()> {
         if self.is_byte_aligned() {
             self.bytes.extend_from_slice(bytes);
@@ -216,11 +192,10 @@ impl BitWriter {
         }
         Ok(())
     }
-
-    /// Writes an AV2 `le(n)` descriptor from a `u64` (AV2 v1.0.0 § 4.11.5, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-5`).
+    /// Writes an AV2 `le(n)` descriptor from a `u64` (§ 4.11.5).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError`] if `n > 8` or `value` does not fit.
     pub fn write_le_u64(&mut self, value: u64, n: u32) -> WriteResult<()> {
         if n > 8 {
             return Err(WriteError::ByteWidthTooLarge {
@@ -228,22 +203,20 @@ impl BitWriter {
                 max: 8,
             });
         }
-        if n < 8 {
-            let width_bits = 8 * n;
-            if value >= (1u64 << width_bits) {
-                return Err(WriteError::ValueTooWide { value, width_bits });
-            }
+        if n < 8 && value >= (1u64 << (8 * n)) {
+            return Err(WriteError::ValueTooWide {
+                value,
+                width_bits: 8 * n,
+            });
         }
         self.write_le(&value.to_le_bytes()[..n as usize])
     }
-
-    /// Writes an AV2 `leb128()` descriptor (AV2 v1.0.0 § 4.11.6, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-6`) in its canonical minimal-length form, the inverse of [`crate::bitio::BitReader::read_leb128`].
+    /// Writes a canonical minimal-length AV2 `leb128()` descriptor (§ 4.11.6).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError`] on write failure.
     pub fn write_leb128(&mut self, mut remaining: u32) -> WriteResult<()> {
-        let mut buf = [0u8; 5];
-        let mut len = 0;
+        let (mut buf, mut len) = ([0u8; 5], 0);
         loop {
             let mut byte = (remaining & 0x7f) as u8;
             remaining >>= 7;
@@ -257,12 +230,10 @@ impl BitWriter {
             }
         }
     }
-
-    /// Writes an AV2 `ns(n)` non-symmetric integer descriptor (AV2 v1.0.0 § 4.11.8, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-8`), the inverse of [`crate::bitio::BitReader::read_ns`].
+    /// Writes an AV2 `ns(n)` non-symmetric integer descriptor (§ 4.11.8).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
-    #[expect(clippy::many_single_char_names)]
+    /// Returns [`WriteError`] if `n == 0` or `value >= n`.
     pub fn write_ns(&mut self, value: u32, n: u32) -> WriteResult<()> {
         if n == 0 {
             return Err(WriteError::ZeroWidth { descriptor: "ns" });
@@ -273,24 +244,21 @@ impl BitWriter {
                 value: i64::from(value),
             });
         }
-        let w = u32::BITS - n.leading_zeros();
-        let m = (1u64 << w) - u64::from(n);
+        let width = u32::BITS - n.leading_zeros();
+        let cutoff = (1u64 << width) - u64::from(n);
         let value = u64::from(value);
-        if value < m {
-            self.write_bits(value as u32, w - 1)
+        if value < cutoff {
+            self.write_bits(value as u32, width - 1)
         } else {
-            let t = value + m;
-            let v = (t >> 1) as u32;
-            let extra = (t & 1) as u8;
-            self.write_bits(v, w - 1)?;
-            self.write_bit(extra)
+            let shifted = value + cutoff;
+            self.write_bits((shifted >> 1) as u32, width - 1)?;
+            self.write_bit((shifted & 1) as u8)
         }
     }
-
-    /// Writes an AV2 `tu(mx)` truncated-unary descriptor (AV2 v1.0.0 § 4.11.9, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-9`), the inverse of the `read_tu` reader helper: `value` `1`-bits followed by a terminating `0`-bit, except that the final `0` is omitted when `value == mx` (the all-ones form, the descriptor's maximum).
+    /// Writes an AV2 `tu(mx)` truncated-unary descriptor (§ 4.11.9).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError::ValueOutOfRange`] if `value > mx`.
     pub fn write_tu(&mut self, value: u32, mx: u32) -> WriteResult<()> {
         if value > mx {
             return Err(WriteError::ValueOutOfRange {
@@ -304,19 +272,17 @@ impl BitWriter {
             rem -= 32;
         }
         if value < mx {
-            let pattern = (((1u64 << rem) - 1) << 1) as u32;
-            self.write_bits(pattern, rem + 1)
+            self.write_bits((((1u64 << rem) - 1) << 1) as u32, rem + 1)
         } else if rem > 0 {
             self.write_bits(((1u64 << rem) - 1) as u32, rem)
         } else {
             Ok(())
         }
     }
-
-    /// Writes an AV2 `rg(n)` Rice-Golomb descriptor (AV2 v1.0.0 § 4.11.10, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-10`), the inverse of [`crate::bitio::BitReader::read_rg`]: a unary quotient prefix of `value >> n` one bits, a terminating zero bit, then an `n`-bit remainder.
+    /// Writes an AV2 `rg(n)` Rice-Golomb descriptor (§ 4.11.10).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError`] if `n > 32` or quotient >= 32.
     pub fn write_rg(&mut self, value: u32, n: u32) -> WriteResult<()> {
         if n > 32 {
             return Err(WriteError::BitWidthTooLarge {
@@ -324,29 +290,25 @@ impl BitWriter {
                 max: 32,
             });
         }
-        let (quotient, remainder) = if n == 32 {
+        let (q, r) = if n == 32 {
             (0u32, value)
         } else {
             (value >> n, value & ((1u32 << n) - 1))
         };
-        if quotient >= 32 {
+        if q >= 32 {
             return Err(WriteError::ValueOutOfRange {
                 descriptor: "rg",
                 value: i64::from(value),
             });
         }
-        let prefix = (((1u64 << quotient) - 1) << 1) as u32;
-        self.write_bits(prefix, quotient + 1)?;
-        self.write_bits(remainder, n)
+        self.write_bits((((1u64 << q) - 1) << 1) as u32, q + 1)?;
+        self.write_bits(r, n)
     }
-
-    /// Pads the in-progress byte to the next byte boundary with zero bits, the inverse of [`crate::bitio::BitReader::byte_align_zero`] (AV2 v1.0.0 § 5.2.4 / § 6.2.4, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-4`). This is `byte_alignment()`, not `trailing_bits()` (§ 5.2.3) — see the type-level docs. A no-op when already byte-aligned.
+    /// Pads to the next byte boundary with zero bits (`byte_alignment()`, § 5.2.4).
     pub fn align_to_byte(&mut self) {
         if self.nbits != 0 {
-            let pad = 8 - u32::from(self.nbits);
-            self.bytes.push(self.current << pad);
-            self.current = 0;
-            self.nbits = 0;
+            self.bytes.push(self.current << (8 - u32::from(self.nbits)));
+            (self.current, self.nbits) = (0, 0);
         }
     }
     #[doc(hidden)]
@@ -361,21 +323,19 @@ impl BitWriter {
             self.align_to_byte();
             n -= pad;
         }
-        let full_bytes = (n / 8) as usize;
-        if full_bytes != 0 {
-            self.bytes.resize(self.bytes.len() + full_bytes, 0);
+        let full = (n / 8) as usize;
+        if full != 0 {
+            self.bytes.resize(self.bytes.len() + full, 0);
         }
         let rem = (n % 8) as u8;
         if rem != 0 {
-            self.current = 0;
-            self.nbits = rem;
+            (self.current, self.nbits) = (0, rem);
         }
     }
-
-    /// Writes AV2 `trailing_bits(nbBits)` (AV2 v1.0.0 § 5.2.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-3`): a single `trailing_one_bit == 1` followed by `nb_bits - 1` `trailing_zero_bit == 0` bits, the inverse of [`crate::obu::parse_trailing_bits`].
+    /// Writes AV2 `trailing_bits(nbBits)` (§ 5.2.3).
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError::EmptyTrailingBits`] if `nb_bits == 0`.
     pub fn write_trailing_bits(&mut self, nb_bits: u64) -> WriteResult<()> {
         if nb_bits == 0 {
             return Err(WriteError::EmptyTrailingBits);
@@ -384,11 +344,10 @@ impl BitWriter {
         self.write_zero_bits(nb_bits - 1);
         Ok(())
     }
-
-    /// Appends every bit `other` holds — its completed bytes and any in-progress partial byte — onto this writer, MSB-first, preserving the exact bit sequence regardless of either writer's current alignment.
+    /// Appends every bit from `other` onto `self`, MSB-first.
     ///
     /// # Errors
-    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    /// Returns [`WriteError`] on write failure.
     pub fn append(&mut self, other: &BitWriter) -> WriteResult<()> {
         self.write_le(&other.bytes)?;
         if other.nbits != 0 {
@@ -416,83 +375,41 @@ impl BitWriter {
         }
         self.draft(f)
     }
-
-    pub(super) fn write_flag_if_seq(
-        &mut self,
-        cond: bool,
-        val: bool,
-        what: &'static str,
-    ) -> WriteResult<()> {
-        self.write_flag_or_seq(cond, val, false, what)
-    }
-
-    pub(super) fn write_flag_or_seq(
-        &mut self,
-        cond: bool,
-        val: bool,
-        default: bool,
-        what: &'static str,
-    ) -> WriteResult<()> {
-        if cond {
-            self.write_flag(val)
-        } else {
-            crate::write::error::reject_seq(val != default, what)
-        }
-    }
-
-    pub(super) fn write_bits_u8_or_seq(
-        &mut self,
-        cond: bool,
-        val: u8,
-        n: u32,
-        default: u8,
-        what: &'static str,
-    ) -> WriteResult<()> {
-        if cond {
-            self.write_bits_u8(val, n)
-        } else {
-            crate::write::error::reject_seq(val != default, what)
-        }
-    }
-
-    /// Consumes the writer and returns the written bytes, zero-padding any trailing partial byte.
-    #[must_use]
+    /// Consumes the writer and returns zero-padded bytes.
     pub fn into_bytes(mut self) -> Vec<u8> {
         self.align_to_byte();
         self.bytes
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bitio::BitReader;
     use crate::test_bits::reader_at_zero;
-
     fn read_tu(r: &mut BitReader<'_>, mx: u32) -> u32 {
         (0..mx).find(|_| r.read_bit().unwrap() == 0).unwrap_or(mx)
     }
-
+    fn written(f: impl FnOnce(&mut BitWriter)) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        f(&mut w);
+        w.into_bytes()
+    }
     #[test]
     fn bit_writer_core_encoding_and_alignment_cases() {
         let mut w = BitWriter::new();
         w.write_bit(1).unwrap();
         w.write_bits(0b011, 3).unwrap();
         w.write_bits(0b0010, 4).unwrap();
-        assert!(w.is_byte_aligned());
-        assert_eq!(w.into_bytes(), vec![0b1011_0010]);
-
+        assert!(w.is_byte_aligned() && w.into_bytes() == vec![0b1011_0010]);
         let mut w = BitWriter::new();
         w.write_flag(true).unwrap();
         w.write_flag(false).unwrap();
-        assert_eq!(w.bit_len(), 2);
-        assert_eq!(w.into_bytes(), vec![0b1000_0000]);
-
-        let mut w2 = BitWriter::new();
-        for f in [true, false, true] {
-            w2.write_flag(f).unwrap();
-        }
-        let b2 = w2.into_bytes();
+        assert!(w.bit_len() == 2 && w.into_bytes() == vec![0b1000_0000]);
+        let b2 = written(|w| {
+            for f in [true, false, true] {
+                w.write_flag(f).unwrap();
+            }
+        });
         let mut r = reader_at_zero(&b2);
         assert_eq!(
             (
@@ -502,53 +419,54 @@ mod tests {
             ),
             (true, false, true)
         );
-
         let mut w = BitWriter::new();
         w.write_bit(1).unwrap();
         assert!(!w.is_byte_aligned() && w.bit_len() == 1);
         w.align_to_byte();
         assert!(w.is_byte_aligned() && w.into_bytes() == vec![0b1000_0000]);
-
-        for (value, expected) in [
+        for (v, exp) in [
             (0u32, &[0x00u8][..]),
             (127, &[0x7F]),
             (128, &[0x80, 0x01]),
             (624_485, &[0xE5, 0x8E, 0x26]),
             (u32::MAX, &[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]),
         ] {
-            let mut w = BitWriter::new();
-            w.write_leb128(value).unwrap();
-            assert_eq!(w.into_bytes(), expected, "leb128({value})");
+            assert_eq!(written(|w| w.write_leb128(v).unwrap()), exp, "leb128({v})");
         }
-
-        let mut max_rg = BitWriter::new();
-        max_rg.write_rg(127, 2).unwrap();
-        assert_eq!(max_rg.into_bytes(), vec![0xFF, 0xFF, 0xFF, 0xFE, 0xC0]);
-
-        for value in 0u32..5 {
-            let mut w = BitWriter::new();
-            w.write_ns(value, 5).unwrap();
-            assert_eq!(reader_at_zero(&w.into_bytes()).read_ns(5).unwrap(), value);
+        assert_eq!(
+            written(|w| w.write_rg(127, 2).unwrap()),
+            vec![0xFF, 0xFF, 0xFF, 0xFE, 0xC0]
+        );
+        for v in 0u32..5 {
+            assert_eq!(
+                reader_at_zero(&written(|w| w.write_ns(v, 5).unwrap()))
+                    .read_ns(5)
+                    .unwrap(),
+                v
+            );
         }
         for mx in [0u32, 1, 3, 7, 31] {
-            for value in 0..=mx {
-                let mut w = BitWriter::new();
-                w.write_tu(value, mx).unwrap();
-                assert_eq!(read_tu(&mut reader_at_zero(&w.into_bytes()), mx), value);
+            for v in 0..=mx {
+                assert_eq!(
+                    read_tu(
+                        &mut reader_at_zero(&written(|w| w.write_tu(v, mx).unwrap())),
+                        mx
+                    ),
+                    v
+                );
             }
         }
         let mut max_tu = BitWriter::new();
         max_tu.write_tu(7, 7).unwrap();
         assert_eq!(max_tu.bit_len(), 7);
-
-        let mut scratch = BitWriter::new();
-        scratch.write_bit(1).unwrap();
-        scratch.write_bits(0b010, 3).unwrap();
-        scratch.write_bits(0b1, 1).unwrap();
-        let mut dest = BitWriter::new();
-        dest.write_bits(0b11, 2).unwrap();
-        dest.append(&scratch).unwrap();
-        let b = dest.into_bytes();
+        let b = written(|dest| {
+            let mut s = BitWriter::new();
+            s.write_bit(1).unwrap();
+            s.write_bits(0b010, 3).unwrap();
+            s.write_bits(0b1, 1).unwrap();
+            dest.write_bits(0b11, 2).unwrap();
+            dest.append(&s).unwrap();
+        });
         let mut r = reader_at_zero(&b);
         assert_eq!(
             (
@@ -559,22 +477,22 @@ mod tests {
             ),
             (0b11, 1, 0b010, 1)
         );
-
         let mut dest = BitWriter::new();
         dest.write_bits(0b101, 3).unwrap();
         dest.append(&BitWriter::new()).unwrap();
         assert_eq!(dest.bit_len(), 3);
-
         for nb in 1u64..=16 {
-            let mut w = BitWriter::new();
-            w.write_trailing_bits(nb).unwrap();
-            crate::obu::parse_trailing_bits(&mut reader_at_zero(&w.into_bytes()), nb).unwrap();
+            crate::obu::parse_trailing_bits(
+                &mut reader_at_zero(&written(|w| w.write_trailing_bits(nb).unwrap())),
+                nb,
+            )
+            .unwrap();
         }
-        let mut one = BitWriter::new();
-        one.write_trailing_bits(1).unwrap();
-        assert_eq!(one.into_bytes(), vec![0b1000_0000]);
+        assert_eq!(
+            written(|w| w.write_trailing_bits(1).unwrap()),
+            vec![0b1000_0000]
+        );
     }
-
     #[test]
     fn bit_writer_error_validation_cases() {
         let mut w = BitWriter::new();
@@ -683,33 +601,31 @@ mod tests {
                 value: 8
             })
         ));
-        assert_eq!(w.bit_len(), 0);
-        assert!(w.write_uvlc(u32::MAX - 1).is_ok());
-        assert!(w.write_svlc(i32::MIN + 1).is_ok());
+        assert!(
+            w.bit_len() == 0
+                && w.write_uvlc(u32::MAX - 1).is_ok()
+                && w.write_svlc(i32::MIN + 1).is_ok()
+        );
         assert!(matches!(
             BitWriter::new().write_trailing_bits(0),
             Err(WriteError::EmptyTrailingBits)
         ));
     }
 }
-
 #[cfg(test)]
 mod proptests {
     use super::*;
     use crate::bitio::BitReader;
     use crate::test_bits::reader_at_zero;
     use proptest::prelude::*;
-
     fn read_tu(r: &mut BitReader<'_>, mx: u32) -> u32 {
         (0..mx).find(|_| r.read_bit().unwrap() == 0).unwrap_or(mx)
     }
-
     fn written(f: impl FnOnce(&mut BitWriter)) -> Vec<u8> {
         let mut w = BitWriter::new();
         f(&mut w);
         w.into_bytes()
     }
-
     proptest! {
         #[test]
         fn roundtrip_primitives_and_append(
@@ -719,57 +635,40 @@ mod proptests {
             a_bits in proptest::collection::vec(0u8..=1, 0..40),
             b_bits in proptest::collection::vec(0u8..=1, 0..40),
         ) {
-            let (raw, n, raw_su, n_su, uvlc, svlc) = p1;
-            let (raw64, n8, ns_n, frac, q, mx) = p2;
+            let ((raw, n, raw_su, n_su, uvlc, svlc), (raw64, n8, ns_n, frac, q, mx)) = (p1, p2);
             let bits_val = if n == 32 { raw } else { raw & ((1u32 << n) - 1) };
             prop_assert_eq!(reader_at_zero(&written(|w| w.write_bits(bits_val, n).unwrap())).read_bits(n).unwrap(), bits_val);
-
             let sign = 1i64 << (n_su - 1);
             let su_val = (-sign + raw_su.rem_euclid(sign * 2)) as i32;
             prop_assert_eq!(reader_at_zero(&written(|w| w.write_su(su_val, n_su).unwrap())).read_su(n_su).unwrap(), su_val);
             prop_assert_eq!(reader_at_zero(&written(|w| w.write_uvlc(uvlc).unwrap())).read_uvlc().unwrap(), uvlc);
             prop_assert_eq!(reader_at_zero(&written(|w| w.write_svlc(svlc).unwrap())).read_svlc().unwrap(), svlc);
-
             let le_val = if n8 == 8 { raw64 } else { raw64 & ((1u64 << (8 * n8)) - 1) };
             let le_bytes = written(|w| w.write_le_u64(le_val, n8).unwrap());
             prop_assert_eq!(le_bytes.as_slice(), &le_val.to_le_bytes()[..n8 as usize]);
             prop_assert_eq!(reader_at_zero(&written(|w| w.write_leb128(raw).unwrap())).read_leb128().unwrap(), raw);
-
             let ns_val = (((u64::from(frac) * u64::from(ns_n)) >> 32) as u32).min(ns_n - 1);
             prop_assert_eq!(reader_at_zero(&written(|w| w.write_ns(ns_val, ns_n).unwrap())).read_ns(ns_n).unwrap(), ns_val);
-
             let rem = match n { 0 => 0, 32 => raw, _ => raw & ((1u32 << n) - 1) };
             let rg_val = (u64::from(q) << n).checked_add(u64::from(rem)).and_then(|v| u32::try_from(v).ok()).unwrap_or(rem);
             prop_assert_eq!(reader_at_zero(&written(|w| w.write_rg(rg_val, n).unwrap())).read_rg(n).unwrap(), rg_val);
-
             let tu_val = (((u64::from(frac) * (u64::from(mx) + 1)) >> 32) as u32).min(mx);
             prop_assert_eq!(read_tu(&mut reader_at_zero(&written(|w| w.write_tu(tu_val, mx).unwrap())), mx), tu_val);
             prop_assert!(crate::obu::parse_trailing_bits(&mut reader_at_zero(&written(|w| w.write_trailing_bits(nb).unwrap())), nb).is_ok());
-
             let bytes = written(|dest| {
                 for &b in &a_bits { dest.write_bit(b).unwrap(); }
-                let mut scratch = BitWriter::new();
-                for &b in &b_bits { scratch.write_bit(b).unwrap(); }
-                dest.append(&scratch).unwrap();
+                let mut s = BitWriter::new();
+                for &b in &b_bits { s.write_bit(b).unwrap(); }
+                dest.append(&s).unwrap();
             });
             let mut r = reader_at_zero(&bytes);
-            for &expected in a_bits.iter().chain(b_bits.iter()) {
-                prop_assert_eq!(r.read_bit().unwrap(), expected);
-            }
+            for &expected in a_bits.iter().chain(b_bits.iter()) { prop_assert_eq!(r.read_bit().unwrap(), expected); }
         }
         #[test]
         fn writer_never_panics(value in any::<u32>(), signed in any::<i32>(), n in 0u32..=64) {
             let mut w = BitWriter::new();
-            let _ = w.write_bits(value, n);
-            let _ = w.write_bits_u8(value as u8, n);
-            let _ = w.write_su(signed, n);
-            let _ = w.write_uvlc(value);
-            let _ = w.write_svlc(signed);
-            let _ = w.write_le_u64(u64::from(value), n);
-            let _ = w.write_leb128(value);
-            let _ = w.write_ns(value, n);
-            let _ = w.write_rg(value, n.min(32));
-            let _ = w.write_tu(value % 130, 64);
+            let _ = (w.write_bits(value, n), w.write_bits_u8(value as u8, n), w.write_su(signed, n), w.write_uvlc(value), w.write_svlc(signed));
+            let _ = (w.write_le_u64(u64::from(value), n), w.write_leb128(value), w.write_ns(value, n), w.write_rg(value, n.min(32)), w.write_tu(value % 130, 64));
             w.align_to_byte();
         }
     }

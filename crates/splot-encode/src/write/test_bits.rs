@@ -39,6 +39,15 @@ impl Bits {
         }
         bytes
     }
+    pub(crate) fn align(&mut self) {
+        while !self.bits.len().is_multiple_of(8) {
+            self.bit(0);
+        }
+    }
+    pub(crate) fn leb128_byte(&mut self, value: u32) {
+        assert!(value < 128, "test helper only encodes single-byte leb128");
+        self.f(value, 8);
+    }
     pub(crate) fn pack_padded(bits: &[bool], zero_pad: usize) -> Vec<u8> {
         let mut out = Self::default();
         for &bit in bits {
@@ -91,4 +100,10 @@ pub(crate) use tbits;
 /// A `BitReader` over `bytes` starting at offset 0.
 pub(crate) fn reader_at_zero(bytes: &[u8]) -> splot_core::bitio::BitReader<'_> {
     splot_core::bitio::BitReader::new(bytes, splot_core::span::ByteOffset::new(0))
+}
+
+pub(crate) fn bits_bytes(build: impl FnOnce(&mut Bits)) -> Vec<u8> {
+    let mut b = Bits::default();
+    build(&mut b);
+    b.into_bytes()
 }

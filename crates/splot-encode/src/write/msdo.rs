@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The `multistream_decoder_operation_obu()` writer (AV2 v1.0.0 § 5.6, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-6`) — the inverse of [`crate::hls::parse_msdo`].
+//! The `multistream_decoder_operation_obu()` writer (AV2 v1.0.0 § 5.6, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-6`) — the inverse of [`splot_core::hls::parse_msdo`].
 
-use crate::hls::{MultistreamDecoderOperation, SubStreamConfig};
-use crate::write::bit_writer::BitWriter;
 #[cfg(test)]
-use crate::write::error::WriteError;
-use crate::write::error::{WriteResult, reject_msdo};
+use crate::write::guard::WriteError;
+use crate::write::guard::{WriteResult, reject_msdo};
+use splot_core::hls::{MultistreamDecoderOperation, SubStreamConfig};
+use splot_core::write::BitWriter;
 
 const NUM_STREAMS_MINUS_2_BITS: u32 = 3;
 const F5: u32 = 5;
 const LARGE_PICTURE_IDC_BITS: u32 = 3;
 const TIER_BITS: u32 = 1;
 
-/// Writes a `multistream_decoder_operation_obu()` body (AV2 v1.0.0 § 5.6), the inverse of [`crate::hls::parse_msdo`]. The OBU header and the `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
+/// Writes a `multistream_decoder_operation_obu()` body (AV2 v1.0.0 § 5.6), the inverse of [`splot_core::hls::parse_msdo`]. The OBU header and the `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
@@ -58,4 +58,5 @@ pub fn write_msdo(writer: &mut BitWriter, msdo: &MultistreamDecoderOperation) ->
 }
 
 #[cfg(test)]
-include!("msdo_tests.rs");
+#[path = "msdo_tests.rs"]
+mod msdo_tests;

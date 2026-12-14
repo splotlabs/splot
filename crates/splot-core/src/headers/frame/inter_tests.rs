@@ -5,35 +5,30 @@ use super::super::ref_state::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
 use super::*;
 use crate::headers::sequence::MLayerDependencyMap;
 use crate::test_bits::{Bits, bits_bytes, reader_at_zero, tbits};
-
 fn test_ref_state(slots: &[(usize, u32, u32, u32, u32)]) -> ReferenceHeaderState {
     let mut state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
     for &(idx, w, h, oh, q) in slots {
         let mut f = RefSlotFacts::minimal(w, h, oh);
         f.base_q_idx = q;
-        state.slots[idx] = RefSlotState::Valid(f);
-        state.counters[idx] = idx as u32;
+        (state.slots[idx], state.counters[idx]) = (RefSlotState::Valid(f), idx as u32);
     }
     state
 }
-
 fn inter_seq() -> SequenceHeader {
     let mut seq = SequenceHeader::minimal_intra(4096, 2304).unwrap();
-    let inter = seq.inter.as_mut().unwrap();
+    let ic = seq.inter.as_mut().unwrap();
     (
-        inter.num_ref_frames,
-        inter.explicit_ref_frame_map,
-        inter.enable_ref_frame_mvs,
+        ic.num_ref_frames,
+        ic.explicit_ref_frame_map,
+        ic.enable_ref_frame_mvs,
     ) = (8, true, true);
     seq
 }
-
 fn implicit_seq() -> SequenceHeader {
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     seq
 }
-
 fn inter_ctx() -> InterFrameContext {
     InterFrameContext {
         obu_type: ObuType::RegularTileGroup,
@@ -47,7 +42,6 @@ fn inter_ctx() -> InterFrameContext {
         ras_long_term_ref_mask: None,
     }
 }
-
 fn run_inter(
     seq: &SequenceHeader,
     ctx: &InterFrameContext,
@@ -56,94 +50,85 @@ fn run_inter(
     build: impl FnOnce(&mut Bits),
 ) -> (InterControl, u64) {
     let data = bits_bytes(build);
-    let mut reader = reader_at_zero(&data);
-    let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, seq, ctx, rs, size_override, &mut control).unwrap();
-    (control, reader.consumed_bits())
+    let mut r = reader_at_zero(&data);
+    let mut c = InterControl::default();
+    parse_inter_control_into(&mut r, seq, ctx, rs, size_override, &mut c).unwrap();
+    (c, r.consumed_bits())
 }
-
 #[test]
 fn frame_max_drl_bits_round_trips_the_reference_quniform_code_for_all_defaults() {
-    for seq_minus_1 in 0u32..=4 {
-        for frame_minus_1 in 0u32..=4 {
+    for seq_m1 in 0u32..=4 {
+        for frame_m1 in 0u32..=4 {
             let mut seq = inter_seq();
             let ic = seq.inter.as_mut().unwrap();
-            (ic.allow_frame_max_drl_bits, ic.seq_max_drl_bits_minus_1) = (true, seq_minus_1);
-            let mut expected_bits = 0u64;
-            let (c, consumed) = run_inter(&seq, &inter_ctx(), None, false, |b| {
+            (ic.allow_frame_max_drl_bits, ic.seq_max_drl_bits_minus_1) = (true, seq_m1);
+            let mut exp_bits = 0u64;
+            let (c, n) = run_inter(&seq, &inter_ctx(), None, false, |b| {
                 tbits! { b; raw("10"), f(2, 3), f(0, 8), bit(1), f(1, 3), f(0, 3), raw("00") }
-                if frame_minus_1 == seq_minus_1 {
+                if frame_m1 == seq_m1 {
                     b.bit(0);
                 } else {
-                    tbits! { b; bit(1), f(frame_minus_1 - u32::from(frame_minus_1 > seq_minus_1), 2) }
+                    tbits! { b; bit(1), f(frame_m1 - u32::from(frame_m1 > seq_m1), 2) }
                 }
                 b.raw("110");
-                expected_bits = b.bit_len() as u64;
+                exp_bits = b.bit_len() as u64;
             });
             assert_eq!(
-                (c.max_drl_bits_minus_1, consumed, c.stop),
-                (
-                    Some(frame_minus_1),
-                    expected_bits,
-                    Some(InterStop::ReachedSharedTail)
-                )
+                (c.max_drl_bits_minus_1, n, c.stop),
+                (Some(frame_m1), exp_bits, Some(InterStop::ReachedSharedTail))
             );
         }
     }
 }
-
 #[test]
 fn mv_precision_av2_codes_match_table_6_19() {
-    for (precision, code) in [
+    for (p, code) in [
         (MvPrecision::OnePel, 3),
         (MvPrecision::HalfPel, 4),
         (MvPrecision::QuarterPel, 5),
         (MvPrecision::EighthPel, 6),
     ] {
-        assert_eq!(precision.av2_code(), code);
+        assert_eq!(p.av2_code(), code);
     }
 }
-
 #[test]
 fn inter_mv_precision_paths_preserve_following_bit_alignment() {
-    let cases: [(bool, &str, MvPrecision, u8); 4] = [
+    for (force_imv, prec_bits, exp, code) in [
         (true, "", MvPrecision::OnePel, 3),
         (false, "00", MvPrecision::HalfPel, 4),
         (false, "1", MvPrecision::QuarterPel, 5),
         (false, "01", MvPrecision::EighthPel, 6),
-    ];
-    for (force_integer_mv, prec_bits, expected, code) in cases {
+    ] {
         let mut seq = inter_seq();
-        if force_integer_mv {
+        if force_imv {
             let scc = seq.screen_content.as_mut().unwrap();
             (scc.seq_force_screen_content_tools, scc.seq_force_integer_mv) = (1, 1);
         }
-        let mut expected_bits = 0u64;
-        let (c, consumed) = run_inter(&seq, &inter_ctx(), None, false, |b| {
+        let mut exp_bits = 0u64;
+        let (c, n) = run_inter(&seq, &inter_ctx(), None, false, |b| {
             tbits! { b; raw("10"), f(2, 3), f(0, 8), bit(1), f(1, 3), f(0, 3), raw("00"), raw(prec_bits), raw("10") }
-            expected_bits = b.bit_len() as u64;
+            exp_bits = b.bit_len() as u64;
         });
         assert_eq!(
             (
                 c.mv_precision,
-                expected.av2_code(),
+                exp.av2_code(),
                 c.force_integer_mv,
                 c.interpolation_filter,
-                consumed,
+                n,
                 c.stop
             ),
             (
-                Some(expected),
+                Some(exp),
                 code,
-                Some(force_integer_mv),
+                Some(force_imv),
                 Some(InterpolationFilter::Switchable),
-                expected_bits,
+                exp_bits,
                 Some(InterStop::ReachedSharedTail)
             )
         );
     }
 }
-
 #[test]
 fn inter_explicit_map_parses_through_to_shared_tail() {
     let (c, _) = run_inter(&inter_seq(), &inter_ctx(), None, false, |b| {
@@ -204,20 +189,18 @@ fn inter_explicit_map_parses_through_to_shared_tail() {
         )
     );
 }
-
 #[test]
 fn reached_shared_tail_consumes_disable_cdf_update() {
     for bit in [0u8, 1] {
-        let (c, consumed) = run_inter(&inter_seq(), &inter_ctx(), None, false, |b| {
+        let (c, n) = run_inter(&inter_seq(), &inter_ctx(), None, false, |b| {
             tbits! { b; raw("10"), f(2, 3), f(0b1010_1010, 8), bit(1), f(2, 3), f(3, 3), f(5, 3), raw("00000"), f(2, 2), bit(bit) }
         });
         assert_eq!(
-            (c.stop, c.disable_cdf_update, consumed),
+            (c.stop, c.disable_cdf_update, n),
             (Some(InterStop::ReachedSharedTail), Some(bit != 0), 31)
         );
     }
 }
-
 #[test]
 fn inter_control_short_refresh_opfl_and_ref_idx_bounds_cases() {
     let mut seq = inter_seq();
@@ -230,9 +213,13 @@ fn inter_control_short_refresh_opfl_and_ref_idx_bounds_cases() {
         ..inter_ctx()
     };
     let rs = test_ref_state(&[(2, 1280, 720, 0, 0)]);
-    let (c, n) = run_inter(&seq, &ctx, Some(&rs), false, |b| {
-        tbits! { b; raw("11"), f(5, 3), f(1919, 12), f(1079, 12) }
-    });
+    let (c, n) = run_inter(
+        &seq,
+        &ctx,
+        Some(&rs),
+        false,
+        |b| tbits! { b; raw("11"), f(5, 3), f(1919, 12), f(1079, 12) },
+    );
     assert_eq!(
         (c.refresh_frame_flags, c.frame_size, c.stop, n),
         (
@@ -242,13 +229,12 @@ fn inter_control_short_refresh_opfl_and_ref_idx_bounds_cases() {
             29
         )
     );
-
-    for (switchable, expected) in [(1u8, REFINE_SWITCHABLE), (0, REFINE_NONE)] {
+    for (sw, exp) in [(1u8, REFINE_SWITCHABLE), (0, REFINE_NONE)] {
         let mut seq = inter_seq();
         seq.inter.as_mut().unwrap().enable_opfl_refine = REFINE_AUTO;
         let (c, _) = run_inter(&seq, &inter_ctx(), None, false, |b| {
-            tbits! { b; raw("00"), f(0, 8), bit(1), f(1, 3), f(0, 3), bit(0), bit(switchable) }
-            if switchable == 0 {
+            tbits! { b; raw("00"), f(0, 8), bit(1), f(1, 3), f(0, 3), bit(0), bit(sw) }
+            if sw == 0 {
                 b.bit(0);
             }
             b.raw("00010");
@@ -264,7 +250,7 @@ fn inter_control_short_refresh_opfl_and_ref_idx_bounds_cases() {
             ),
             (
                 Some(TipFrameMode::Disabled),
-                Some(expected),
+                Some(exp),
                 Some(false),
                 Some(MvPrecision::HalfPel),
                 Some(InterpolationFilter::Switchable),
@@ -272,30 +258,32 @@ fn inter_control_short_refresh_opfl_and_ref_idx_bounds_cases() {
             )
         );
     }
-
-    for (idx, expect_invalid) in [(7u32, true), (5, false)] {
+    for (idx, exp_inv) in [(7u32, true), (5, false)] {
         let mut seq = inter_seq();
         seq.inter.as_mut().unwrap().num_ref_frames = 6;
-        let (c, _) = run_inter(&seq, &inter_ctx(), None, false, |b| {
-            tbits! { b; raw("00"), f(0, 6), bit(1), f(1, 3), f(idx, 3), raw("00001") }
-        });
+        let (c, _) = run_inter(
+            &seq,
+            &inter_ctx(),
+            None,
+            false,
+            |b| tbits! { b; raw("00"), f(0, 6), bit(1), f(1, 3), f(idx, 3), raw("00001") },
+        );
         assert_eq!(
             (
                 c.has_invalid_ref_frame_idx,
                 c.ref_frame_idx.as_slice(),
                 c.stop
             ),
-            (
-                expect_invalid,
-                &[idx][..],
-                Some(InterStop::ReachedSharedTail)
-            )
+            (exp_inv, &[idx][..], Some(InterStop::ReachedSharedTail))
         );
     }
-
-    let (c, _) = run_inter(&inter_seq(), &inter_ctx(), None, true, |b| {
-        tbits! { b; raw("00"), f(0, 8), bit(1), f(1, 3), f(2, 3), raw("1000010") }
-    });
+    let (c, _) = run_inter(
+        &inter_seq(),
+        &inter_ctx(),
+        None,
+        true,
+        |b| tbits! { b; raw("00"), f(0, 8), bit(1), f(1, 3), f(2, 3), raw("1000010") },
+    );
     assert_eq!(
         (
             c.frame_size,
@@ -315,26 +303,34 @@ fn inter_control_short_refresh_opfl_and_ref_idx_bounds_cases() {
         )
     );
 }
-
 #[test]
 fn inter_implicit_map_stops_unmodeled() {
-    let (c, _) = run_inter(&implicit_seq(), &inter_ctx(), None, false, |b| {
-        tbits! { b; raw("00"), f(0, 8) }
-    });
+    let (c, _) = run_inter(
+        &implicit_seq(),
+        &inter_ctx(),
+        None,
+        false,
+        |b| tbits! { b; raw("00"), f(0, 8) },
+    );
     assert_eq!(
         (c.explicit_ref_frame_map, c.num_total_refs, c.stop),
         (Some(false), None, Some(InterStop::UnmodeledDerivation))
     );
 }
-
 #[test]
 fn inter_implicit_map_one_valid_slot_reaches_shared_tail() {
-    let mut ctx = inter_ctx();
-    ctx.default_frame_size = Some(FrameSize::new(64, 64));
+    let ctx = InterFrameContext {
+        default_frame_size: Some(FrameSize::new(64, 64)),
+        ..inter_ctx()
+    };
     let rs = test_ref_state(&[(0, 64, 64, 0, 0)]);
-    let (c, _) = run_inter(&implicit_seq(), &ctx, Some(&rs), false, |b| {
-        tbits! { b; raw("00"), f(0, 8), raw("000010") }
-    });
+    let (c, _) = run_inter(
+        &implicit_seq(),
+        &ctx,
+        Some(&rs),
+        false,
+        |b| tbits! { b; raw("00"), f(0, 8), raw("000010") },
+    );
     assert_eq!(
         (
             c.explicit_ref_frame_map,
@@ -356,32 +352,40 @@ fn inter_implicit_map_one_valid_slot_reaches_shared_tail() {
         )
     );
 }
-
 #[test]
 fn inter_implicit_map_no_valid_slot_reaches_shared_tail_with_zero_refs() {
     let rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
-    let (c, _) = run_inter(&implicit_seq(), &inter_ctx(), Some(&rs), false, |b| {
-        tbits! { b; raw("00"), f(0, 8), raw("000010") }
-    });
+    let (c, _) = run_inter(
+        &implicit_seq(),
+        &inter_ctx(),
+        Some(&rs),
+        false,
+        |b| tbits! { b; raw("00"), f(0, 8), raw("000010") },
+    );
     assert_eq!(
         (c.num_total_refs, c.ref_frame_idx.is_empty(), c.stop),
         (Some(0), true, Some(InterStop::ReachedSharedTail))
     );
 }
-
 #[test]
 fn inter_implicit_map_two_valid_slots_with_base_q_idx_ranks_exact() {
     let seq = implicit_seq();
-    let mut ctx = inter_ctx();
-    ctx.order_hint = Some(10);
-    for (q0, q1, expected) in [(10, 200, &[0u32, 1][..]), (200, 10, &[1, 0][..])] {
+    let ctx = InterFrameContext {
+        order_hint: Some(10),
+        ..inter_ctx()
+    };
+    for (q0, q1, exp) in [(10, 200, &[0u32, 1][..]), (200, 10, &[1, 0][..])] {
         let rs = test_ref_state(&[(0, 4096, 2304, 8, q0), (1, 4096, 2304, 8, q1)]);
-        let (c, _) = run_inter(&seq, &ctx, Some(&rs), false, |b| {
-            tbits! { b; raw("00"), f(0, 8), raw("00000"), f(2, 2), bit(0) }
-        });
+        let (c, _) = run_inter(
+            &seq,
+            &ctx,
+            Some(&rs),
+            false,
+            |b| tbits! { b; raw("00"), f(0, 8), raw("00000"), f(2, 2), bit(0) },
+        );
         assert_eq!(
             (c.num_total_refs, c.ref_frame_idx.as_slice(), c.stop),
-            (Some(2), expected, Some(InterStop::ReachedSharedTail))
+            (Some(2), exp, Some(InterStop::ReachedSharedTail))
         );
     }
     let mut partial = ReferenceHeaderState::empty(2);
@@ -408,16 +412,16 @@ fn inter_implicit_map_two_valid_slots_with_base_q_idx_ranks_exact() {
         (2, &[None, Some([1i16; 12].as_slice())][..])
     );
 }
-
 #[test]
 fn inter_implicit_map_filtering_and_dependency_cases() {
     let seq = implicit_seq();
-    let mut ctx = inter_ctx();
-    ctx.order_hint = None;
     let rs = test_ref_state(&[(0, 4096, 2304, 8, 40), (1, 4096, 2304, 5, 40)]);
     let (c, _) = run_inter(
         &seq,
-        &ctx,
+        &InterFrameContext {
+            order_hint: None,
+            ..inter_ctx()
+        },
         Some(&rs),
         false,
         |b| tbits! { b; raw("00"), f(0, 8) },
@@ -426,7 +430,6 @@ fn inter_implicit_map_filtering_and_dependency_cases() {
         (c.num_total_refs, c.stop),
         (None, Some(InterStop::UnmodeledDerivation))
     );
-
     let mut rs = test_ref_state(&[(0, 4096, 2304, 8, 0), (3, 4096, 2304, 8, 0)]);
     rs.allowed_frames = Some(1 << 3);
     let m = derive_implicit_ref_map(&seq, &inter_ctx(), Some(&rs), false, None).unwrap();
@@ -434,35 +437,41 @@ fn inter_implicit_map_filtering_and_dependency_cases() {
         (m.num_total_refs, m.ref_frame_idx.as_slice()),
         (1, &[3u32][..])
     );
-
-    let mut ctx = inter_ctx();
-    ctx.order_hint = Some(4);
     let rs = test_ref_state(&[
         (0, 192, 192, 3, 140),
         (1, 192, 192, u32::MAX, 140),
         (2, 192, 192, u32::MAX, 140),
     ]);
-    let m = derive_implicit_ref_map(&seq, &ctx, Some(&rs), true, Some(FrameSize::new(192, 192)))
-        .unwrap();
+    let m = derive_implicit_ref_map(
+        &seq,
+        &InterFrameContext {
+            order_hint: Some(4),
+            ..inter_ctx()
+        },
+        Some(&rs),
+        true,
+        Some(FrameSize::new(192, 192)),
+    )
+    .unwrap();
     assert_eq!(
         (m.num_total_refs, m.ref_frame_idx.as_slice()),
         (3, &[0u32, 1, 2][..])
     );
-
-    let mut ctx = inter_ctx();
-    ctx.ras_long_term_ref_mask = Some((1 << 1) | (1 << 2));
     let mut rs = test_ref_state(&[
         (1, 4096, 2304, 8, 0),
         (2, 4096, 2304, 8, 0),
         (4, 4096, 2304, 8, 0),
     ]);
     rs.allowed_frames = Some((1 << 2) | (1 << 4));
+    let ctx = InterFrameContext {
+        ras_long_term_ref_mask: Some((1 << 1) | (1 << 2)),
+        ..inter_ctx()
+    };
     let m = derive_implicit_ref_map(&seq, &ctx, Some(&rs), false, None).unwrap();
     assert_eq!(
         (m.num_total_refs, m.ref_frame_idx.as_slice()),
         (1, &[2u32][..])
     );
-
     let mut seq = inter_seq();
     seq.general.max_mlayer_id = EmbeddedLayerId::from_bits(2);
     seq.general.mlayer_dependency_map =
@@ -473,23 +482,28 @@ fn inter_implicit_map_filtering_and_dependency_cases() {
     );
     let mut rs = test_ref_state(&[(0, 64, 64, 0, 100), (1, 64, 64, 10, 100)]);
     rs.slots[1].facts_mut().unwrap().mlayer_id = 2;
-    let mut ctx = inter_ctx();
-    ctx.order_hint = Some(12);
-    for (ml, expected) in [(1u8, &[0u32][..]), (2, &[1, 0][..])] {
+    let mut ctx = InterFrameContext {
+        order_hint: Some(12),
+        ..inter_ctx()
+    };
+    for (ml, exp) in [(1u8, &[0u32][..]), (2, &[1, 0][..])] {
         ctx.obu_mlayer_id = EmbeddedLayerId::from_bits(ml);
         let m = derive_implicit_ref_map(&seq, &ctx, Some(&rs), false, Some(FrameSize::new(64, 64)))
             .unwrap();
-        assert_eq!(&m.ref_frame_idx[..expected.len()], expected);
+        assert_eq!(&m.ref_frame_idx[..exp.len()], exp);
     }
 }
-
 #[test]
 fn inter_ref_idx_out_of_buffer_range_is_flagged() {
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().num_ref_frames = 20;
-    let (c, _) = run_inter(&seq, &inter_ctx(), None, false, |b| {
-        tbits! { b; raw("00"), f(0, 20), bit(1), f(1, 3), f(17, 5), raw("00001") }
-    });
+    let (c, _) = run_inter(
+        &seq,
+        &inter_ctx(),
+        None,
+        false,
+        |b| tbits! { b; raw("00"), f(0, 20), bit(1), f(1, 3), f(17, 5), raw("00001") },
+    );
     assert_eq!(
         (
             c.has_invalid_ref_frame_idx,
@@ -499,7 +513,6 @@ fn inter_ref_idx_out_of_buffer_range_is_flagged() {
         (true, &[17u32][..], Some(InterStop::ReachedSharedTail))
     );
 }
-
 #[test]
 fn switch_frame_infers_primary_ref_none_and_reads_explicit_map() {
     let ctx = InterFrameContext {
@@ -507,9 +520,13 @@ fn switch_frame_infers_primary_ref_none_and_reads_explicit_map() {
         obu_type: ObuType::Switch,
         ..inter_ctx()
     };
-    let (c, _) = run_inter(&inter_seq(), &ctx, None, true, |b| {
-        tbits! { b; f(0xFF, 8), f(1, 3), f(4, 3), f(1919, 12), f(1079, 12), raw("0001") }
-    });
+    let (c, _) = run_inter(
+        &inter_seq(),
+        &ctx,
+        None,
+        true,
+        |b| tbits! { b; f(0xFF, 8), f(1, 3), f(4, 3), f(1919, 12), f(1079, 12), raw("0001") },
+    );
     assert_eq!(
         (
             c.primary_ref_frame,
@@ -529,23 +546,29 @@ fn switch_frame_infers_primary_ref_none_and_reads_explicit_map() {
         )
     );
 }
-
 #[test]
 fn frame_size_with_refs_copies_valid_ref_dims() {
     let rs = test_ref_state(&[(2, 1280, 720, 0, 0)]);
-    let (c, _) = run_inter(&inter_seq(), &inter_ctx(), Some(&rs), true, |b| {
-        tbits! { b; raw("00"), f(0, 8), bit(1), f(1, 3), f(2, 3), raw("100001") }
-    });
+    let (c, _) = run_inter(
+        &inter_seq(),
+        &inter_ctx(),
+        Some(&rs),
+        true,
+        |b| tbits! { b; raw("00"), f(0, 8), bit(1), f(1, 3), f(2, 3), raw("100001") },
+    );
     assert_eq!(c.frame_size, Some(FrameSize::new(1280, 720)));
 }
-
 #[test]
 fn bru_triple_reads_and_inactive_returns() {
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().enable_bru = true;
-    let (c, _) = run_inter(&seq, &inter_ctx(), None, false, |b| {
-        tbits! { b; raw("00"), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3), bit(1), f(1, 1), bit(1) }
-    });
+    let (c, _) = run_inter(
+        &seq,
+        &inter_ctx(),
+        None,
+        false,
+        |b| tbits! { b; raw("00"), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3), bit(1), f(1, 1), bit(1) },
+    );
     assert_eq!(
         (
             c.use_bru,
@@ -563,17 +586,20 @@ fn bru_triple_reads_and_inactive_returns() {
         )
     );
 }
-
 #[test]
 fn tip_control_and_ref_count_cases() {
     for tip_out in [false, true] {
         let mut seq = inter_seq();
         let ic = seq.inter.as_mut().unwrap();
         (ic.enable_tip, ic.enable_tip_output) = (true, tip_out);
-        let mut ctx = inter_ctx();
-        if tip_out {
-            ctx.obu_type = ObuType::RegularTip;
-        }
+        let ctx = InterFrameContext {
+            obu_type: if tip_out {
+                ObuType::RegularTip
+            } else {
+                ObuType::RegularTileGroup
+            },
+            ..inter_ctx()
+        };
         let (c, _) = run_inter(&seq, &ctx, None, false, |b| {
             b.bit(0);
             if !tip_out {
@@ -584,11 +610,6 @@ fn tip_control_and_ref_count_cases() {
                 b.bit(1);
             }
         });
-        let mode = if tip_out {
-            TipFrameMode::AsOutput
-        } else {
-            TipFrameMode::AsRef
-        };
         assert_eq!(
             (
                 c.use_ref_frame_mvs,
@@ -601,16 +622,21 @@ fn tip_control_and_ref_count_cases() {
             (
                 Some(true),
                 Some(false),
-                Some(mode),
+                Some(if tip_out {
+                    TipFrameMode::AsOutput
+                } else {
+                    TipFrameMode::AsRef
+                }),
                 Some(false),
                 None,
                 Some(InterStop::PoisonedReferenceState)
             )
         );
     }
-
-    let mut tip_ctx = inter_ctx();
-    tip_ctx.obu_type = ObuType::RegularTip;
+    let tip_ctx = InterFrameContext {
+        obu_type: ObuType::RegularTip,
+        ..inter_ctx()
+    };
     let mut seq = inter_seq();
     let ic = seq.inter.as_mut().unwrap();
     (
@@ -619,9 +645,13 @@ fn tip_control_and_ref_count_cases() {
         ic.enable_tip_refinemv,
         ic.enable_opfl_refine,
     ) = (true, true, true, REFINE_AUTO);
-    let (c, n) = run_inter(&seq, &tip_ctx, None, false, |b| {
-        tbits! { b; bit(0), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3), raw("10") }
-    });
+    let (c, n) = run_inter(
+        &seq,
+        &tip_ctx,
+        None,
+        false,
+        |b| tbits! { b; bit(0), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3), raw("10") },
+    );
     assert_eq!(
         (
             c.tip_frame_mode,
@@ -642,16 +672,17 @@ fn tip_control_and_ref_count_cases() {
             21
         )
     );
-
     let mut seq = inter_seq();
-    (
-        seq.inter.as_mut().unwrap().enable_tip,
-        seq.inter.as_mut().unwrap().enable_tip_output,
-    ) = (true, true);
+    let ic = seq.inter.as_mut().unwrap();
+    (ic.enable_tip, ic.enable_tip_output) = (true, true);
     let rs = test_ref_state(&[(0, 4096, 2304, 1, 0), (1, 4096, 2304, 2, 0)]);
-    let (c, n) = run_inter(&seq, &tip_ctx, Some(&rs), false, |b| {
-        tbits! { b; f(0, 9), f(0b101_0000_0011_0101, 15), bit(0), f(3, 4), f(4, 4), raw("1001") }
-    });
+    let (c, n) = run_inter(
+        &seq,
+        &tip_ctx,
+        Some(&rs),
+        false,
+        |b| tbits! { b; f(0, 9), f(0b101_0000_0011_0101, 15), bit(0), f(3, 4), f(4, 4), raw("1001") },
+    );
     assert_eq!(
         (
             c.tip_frame_mode,
@@ -670,11 +701,10 @@ fn tip_control_and_ref_count_cases() {
             37
         )
     );
-
-    let eof_data = bits_bytes(|b| tbits! { b; f(0, 9), f(0b101_0000_0011_0101, 15) });
+    let eof = bits_bytes(|b| tbits! { b; f(0, 9), f(0b101_0000_0011_0101, 15) });
     assert!(matches!(
         parse_inter_control_into(
-            &mut reader_at_zero(&eof_data),
+            &mut reader_at_zero(&eof),
             &seq,
             &tip_ctx,
             Some(&rs),
@@ -683,11 +713,14 @@ fn tip_control_and_ref_count_cases() {
         ),
         Err(crate::error::Error::UnexpectedEof { .. })
     ));
-
     seq.inter.as_mut().unwrap().enable_tip_output = false;
-    let (c, n) = run_inter(&seq, &tip_ctx, None, false, |b| {
-        tbits! { b; bit(0), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3), raw("101") }
-    });
+    let (c, n) = run_inter(
+        &seq,
+        &tip_ctx,
+        None,
+        false,
+        |b| tbits! { b; bit(0), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3), raw("101") },
+    );
     assert_eq!(
         (c.tip_frame_mode, c.allow_tip_hole_fill, c.stop, n),
         (
@@ -697,7 +730,6 @@ fn tip_control_and_ref_count_cases() {
             22
         )
     );
-
     for eq_w in [false, true] {
         let mut seq = inter_seq();
         let ic = seq.inter.as_mut().unwrap();
@@ -707,8 +739,10 @@ fn tip_control_and_ref_count_cases() {
             ic.enable_tip_refinemv,
             ic.enable_opfl_refine,
         ) = (true, true, eq_w, if eq_w { REFINE_ALL as u8 } else { 0 });
-        let mut ctx = inter_ctx();
-        ctx.order_hint = Some(if eq_w { 5 } else { 0 });
+        let ctx = InterFrameContext {
+            order_hint: Some(if eq_w { 5 } else { 0 }),
+            ..inter_ctx()
+        };
         let rs = test_ref_state(&[
             (0, 4096, 2304, 1, 0),
             (1, 4096, 2304, if eq_w { 9 } else { 2 }, 0),
@@ -743,7 +777,6 @@ fn tip_control_and_ref_count_cases() {
             )
         );
     }
-
     let rs_skip = test_ref_state(&[
         (0, 4096, 2304, u32::MAX, 0),
         (1, 4096, 2304, 1, 0),
@@ -751,7 +784,6 @@ fn tip_control_and_ref_count_cases() {
     ]);
     assert_eq!(tip_ref_counts(Some(&rs_skip), &[0, 1, 2], 5), Some((1, 1)));
 }
-
 #[test]
 fn inter_eof_before_primary_ref_is_error() {
     assert!(
@@ -766,13 +798,12 @@ fn inter_eof_before_primary_ref_is_error() {
         .is_err()
     );
 }
-
 fn parse_inter_fixture(data: &[u8]) -> crate::headers::frame::info::FrameHeaderCore {
     use crate::headers::frame::info::{FrameHeaderParseInput, parse_frame_header_core};
     use crate::obu::{ParsedObu, PayloadStatus};
     use crate::stream::{ParsedBitstream, parse_bitstream_partial};
     let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(data) else {
-        panic!("fixture is an IVF container");
+        panic!("IVF")
     };
     let (mut seq, mut inter_obu) = (None, None);
     for obu in ivf.frames.iter().flat_map(|f| &f.obus) {
@@ -790,9 +821,9 @@ fn parse_inter_fixture(data: &[u8]) -> crate::headers::frame::info::FrameHeaderC
     }
     let (seq, obu) = (seq.unwrap(), inter_obu.unwrap());
     let rs = test_ref_state(&[(0, 64, 64, 0, 0)]);
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
+    let mut r = BitReader::new(obu.payload, obu.payload_offset());
     parse_frame_header_core(
-        &mut reader,
+        &mut r,
         &FrameHeaderParseInput {
             obu_type: obu.header.obu_type,
             obu_mlayer_id: obu.header.embedded_layer_id,
@@ -805,20 +836,19 @@ fn parse_inter_fixture(data: &[u8]) -> crate::headers::frame::info::FrameHeaderC
     )
     .unwrap()
 }
-
 #[test]
 fn frame_header_core_inter_implicit_map_reaches_shared_tail_on_fixture() {
-    let core = parse_inter_fixture(include_bytes!(
+    let c = parse_inter_fixture(include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-key-inter-64x64.ivf"
     ));
-    let inter = core.inter.as_ref().unwrap();
+    let i = c.inter.as_ref().unwrap();
     assert_eq!(
         (
-            core.frame_type,
-            inter.explicit_ref_frame_map,
-            inter.num_total_refs,
-            inter.ref_frame_idx.as_slice(),
-            inter.stop
+            c.frame_type,
+            i.explicit_ref_frame_map,
+            i.num_total_refs,
+            i.ref_frame_idx.as_slice(),
+            i.stop
         ),
         (
             Some(FrameType::Inter),
@@ -828,27 +858,28 @@ fn frame_header_core_inter_implicit_map_reaches_shared_tail_on_fixture() {
             Some(InterStop::ReachedSharedTail)
         )
     );
-    assert!(!core.status.is_truncated_in_modeled_region());
+    assert!(!c.status.is_truncated_in_modeled_region());
 }
-
 #[test]
 fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
     use crate::headers::frame::info::FrameHeaderParseStatus;
     use crate::headers::frame::tail::TxMode;
-    let core = parse_inter_fixture(include_bytes!(
+    let c = parse_inter_fixture(include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-2frame-inter-64x64.ivf"
     ));
-    let inter = core.inter.as_ref().unwrap();
-    let tile = core.tile_info.as_ref().unwrap();
-    let tail = core.inter_tail.as_ref().unwrap();
+    let (i, tile, tail) = (
+        c.inter.as_ref().unwrap(),
+        c.tile_info.as_ref().unwrap(),
+        c.inter_tail.as_ref().unwrap(),
+    );
     assert_eq!(
         (
-            core.status,
-            core.frame_type,
-            inter.stop,
-            inter.explicit_ref_frame_map,
-            inter.num_total_refs,
-            inter.ref_frame_idx.as_slice()
+            c.status,
+            c.frame_type,
+            i.stop,
+            i.explicit_ref_frame_map,
+            i.num_total_refs,
+            i.ref_frame_idx.as_slice()
         ),
         (
             FrameHeaderParseStatus::InterHeaderComplete,
@@ -859,16 +890,14 @@ fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
             &[0u32][..]
         )
     );
-    assert!(!core.status.is_truncated_in_modeled_region());
+    assert!(!c.status.is_truncated_in_modeled_region());
     assert_eq!(
         (
             tile.tile_cols,
             tile.tile_rows,
-            core.quantization_params.unwrap().base_q_idx,
-            core.segmentation_params.unwrap().segmentation_enabled,
-            core.deblocking_filter_params
-                .unwrap()
-                .apply_deblocking_filter
+            c.quantization_params.unwrap().base_q_idx,
+            c.segmentation_params.unwrap().segmentation_enabled,
+            c.deblocking_filter_params.unwrap().apply_deblocking_filter
         ),
         (1, 1, 119, false, [false; 4])
     );

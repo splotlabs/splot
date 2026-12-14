@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The user-facing frame-pipelining-depth policy ([`FrameDelay`]).
+//! Frame-pipelining-depth policy ([`FrameDelay`]).
+
 use core::num::NonZeroUsize;
 
 use crate::error::{FrameDelayParseError, impl_auto_or_count_policy};
 
 /// How many frames a pipelined decoder may keep in flight at once.
-///
-/// `Auto` resolves once per pipeline setup (never inside hot loops) to the worker-thread count. `Fixed(n)` requires `n > 0` (enforced by the `NonZeroUsize`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum FrameDelay {
     /// Resolve the pipelining depth from the worker-thread count.
@@ -22,15 +21,10 @@ impl FrameDelay {
     /// Builds a [`FrameDelay`] from a raw count, mapping `0` to [`FrameDelay::Auto`].
     #[must_use]
     pub fn from_count_or_auto(count: usize) -> Self {
-        match NonZeroUsize::new(count) {
-            Some(count) => Self::Fixed(count),
-            None => Self::Auto,
-        }
+        NonZeroUsize::new(count).map_or(Self::Auto, Self::Fixed)
     }
 
     /// Resolves to a concrete non-zero pipelining depth for a pool of `threads` workers.
-    ///
-    /// `Auto` uses the worker count. `Fixed(n)` preserves the requested policy; a consumer may cap its effective in-flight work at the worker count because a larger queue cannot add execution concurrency. A resolved depth of 1 means one admitted frame.
     #[must_use]
     pub fn resolve(self, threads: NonZeroUsize) -> NonZeroUsize {
         match self {
@@ -48,65 +42,48 @@ mod tests {
     fn nz(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
     }
+
     #[test]
-    fn parse_table_covers_auto_zero_and_positive_depths() {
-        for input in ["auto", "AUTO", "Auto", "0", "  auto  "] {
+    fn parse_display_from_and_resolve() {
+        assert!(
+            FrameDelay::default() == FrameDelay::Auto
+                && FrameDelay::Auto.to_string() == "auto"
+                && FrameDelay::Fixed(nz(4)).to_string() == "4"
+        );
+        for s in ["auto", "AUTO", "Auto", "0", "  auto  "] {
+            assert_eq!(s.parse::<FrameDelay>().unwrap(), FrameDelay::Auto);
+        }
+        assert!(
+            matches!(("1".parse(), "7".parse()), (Ok(FrameDelay::Fixed(a)), Ok(FrameDelay::Fixed(b))) if a == nz(1) && b == nz(7))
+        );
+        for s in ["", "   "] {
             assert_eq!(
-                input.parse::<FrameDelay>().unwrap(),
-                FrameDelay::Auto,
-                "expected Auto for {input:?}",
+                s.parse::<FrameDelay>().unwrap_err(),
+                FrameDelayParseError::Empty
             );
         }
-        assert_eq!("1".parse::<FrameDelay>().unwrap(), FrameDelay::Fixed(nz(1)));
-        assert_eq!("7".parse::<FrameDelay>().unwrap(), FrameDelay::Fixed(nz(7)));
-    }
-    #[test]
-    fn parse_error_table_covers_empty_and_non_numeric_inputs() {
-        let invalid = |input: &str| FrameDelayParseError::Invalid {
-            input: input.to_owned(),
-        };
-        let cases = [
-            ("", FrameDelayParseError::Empty),
-            ("   ", FrameDelayParseError::Empty),
-            ("-1", invalid("-1")),
-            ("x", invalid("x")),
-            ("3.5", invalid("3.5")),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(input.parse::<FrameDelay>().unwrap_err(), expected);
-        }
-    }
-    #[test]
-    fn display_round_trips_through_parse() {
-        for delay in [FrameDelay::Auto, FrameDelay::Fixed(nz(3))] {
-            assert_eq!(delay.to_string().parse::<FrameDelay>().unwrap(), delay);
-        }
-        assert_eq!(FrameDelay::Auto.to_string(), "auto");
-        assert_eq!(FrameDelay::Fixed(nz(4)).to_string(), "4");
-    }
-    #[test]
-    fn resolve_maps_auto_to_worker_count_and_honors_fixed_depths() {
-        for threads in 1..=10 {
-            assert_eq!(FrameDelay::Auto.resolve(nz(threads)), nz(threads));
-        }
-        for (depth, threads) in [(4, 10), (64, 10), (3, 2), (1, 2), (1, 1)] {
-            let delay = FrameDelay::Fixed(nz(depth));
+        for s in ["-1", "x", "3.5"] {
             assert_eq!(
-                delay.resolve(nz(threads)),
-                nz(depth),
-                "fixed depth {depth} changed at {threads} worker(s)",
+                s.parse::<FrameDelay>().unwrap_err(),
+                FrameDelayParseError::Invalid {
+                    input: s.to_owned()
+                }
             );
         }
-    }
-    #[test]
-    fn from_usize_maps_zero_to_auto() {
-        assert_eq!(FrameDelay::from_count_or_auto(0), FrameDelay::Auto);
-        assert_eq!(FrameDelay::from(0usize), FrameDelay::Auto);
-        assert_eq!(FrameDelay::from(4usize), FrameDelay::Fixed(nz(4)));
-        assert_eq!(FrameDelay::from(nz(4)), FrameDelay::Fixed(nz(4)));
-    }
-    #[test]
-    fn default_is_auto() {
-        assert_eq!(FrameDelay::default(), FrameDelay::Auto);
+        for d in [FrameDelay::Auto, FrameDelay::Fixed(nz(3))] {
+            assert_eq!(d.to_string().parse::<FrameDelay>().unwrap(), d);
+        }
+        for t in 1..=10 {
+            assert_eq!(FrameDelay::Auto.resolve(nz(t)), nz(t));
+        }
+        for (d, t) in [(4, 10), (64, 10), (3, 2), (1, 2), (1, 1)] {
+            assert_eq!(FrameDelay::Fixed(nz(d)).resolve(nz(t)), nz(d));
+        }
+        assert!(
+            FrameDelay::from_count_or_auto(0) == FrameDelay::Auto
+                && FrameDelay::from(0usize) == FrameDelay::Auto
+                && FrameDelay::from(4usize) == FrameDelay::Fixed(nz(4))
+                && FrameDelay::from(nz(4)) == FrameDelay::Fixed(nz(4))
+        );
     }
 }

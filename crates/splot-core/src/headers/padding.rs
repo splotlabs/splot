@@ -11,25 +11,18 @@ use crate::syntax::{
     NoopObserver, ScopeKind, SyntaxDescriptor, SyntaxErrorRef, SyntaxFieldRead, SyntaxObserver,
     SyntaxReader, SyntaxValue,
 };
-
-/// Parsed `padding_obu()` syntax (AV2 v1.0.0 § 5.16).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PaddingObu {
-    /// Number of leading `obu_padding_byte` values (the bytes before the last non-zero byte).
-    pub padding_len: usize,
-    /// Number of bytes occupied by `trailing_bits()` (from the last non-zero byte through the payload end).
-    pub trailing_len: usize,
+pub_structs! {
+    /// Parsed `padding_obu()` syntax (AV2 § 5.16).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PaddingObu { pub padding_len: usize, pub trailing_len: usize }
 }
-
-/// Parses `padding_obu()` from `payload` (AV2 v1.0.0 § 5.16 / § 6.15).
+/// Parses `padding_obu()` from `payload` (AV2 § 5.16 / § 6.15).
 ///
 /// # Errors
-/// Returns [`Error::InvalidPadding`] with [`PaddingErrorKind::AllZeroPayload`] for a non-empty all-zero payload, or [`PaddingErrorKind::InvalidTrailingBits`] if the bytes from the last non-zero byte are not a valid `trailing_bits()` pattern.
+/// Returns [`Error::InvalidPadding`] for an all-zero payload or invalid trailing bits.
 pub fn parse_padding_obu(payload: &[u8], payload_offset: ByteOffset) -> Result<PaddingObu> {
-    let mut noop = NoopObserver;
-    parse_padding_obu_impl(payload, payload_offset, &mut noop)
+    parse_padding_obu_impl(payload, payload_offset, &mut NoopObserver)
 }
-
 pub(crate) fn parse_padding_obu_impl<O: SyntaxObserver>(
     payload: &[u8],
     payload_offset: ByteOffset,
@@ -43,7 +36,6 @@ pub(crate) fn parse_padding_obu_impl<O: SyntaxObserver>(
     observer.exit_scope();
     result
 }
-
 fn parse_padding_obu_body<O: SyntaxObserver>(
     payload: &[u8],
     payload_offset: ByteOffset,
@@ -55,7 +47,7 @@ fn parse_padding_obu_body<O: SyntaxObserver>(
             trailing_len: 0,
         });
     }
-    let Some(last_nonzero) = payload.iter().rposition(|&byte| byte != 0) else {
+    let Some(padding_len) = payload.iter().rposition(|&byte| byte != 0) else {
         let error = Error::InvalidPadding {
             offset: payload_offset,
             bit_offset: BitOffset::from_bits(0),
@@ -68,7 +60,6 @@ fn parse_padding_obu_body<O: SyntaxObserver>(
         });
         return Err(error);
     };
-    let padding_len = last_nonzero;
     if padding_len > 0 {
         observer.on_field_read(SyntaxFieldRead {
             name: "obu_padding_byte",
@@ -79,17 +70,20 @@ fn parse_padding_obu_body<O: SyntaxObserver>(
     }
     let trailing = &payload[padding_len..];
     let trailing_len = trailing.len();
-    let trailing_offset = payload_offset.saturating_add(padding_len as u64);
-    let origin_abs_bit = payload_offset.get().saturating_mul(8);
-    let mut reader = BitReader::new(trailing, trailing_offset);
-    let nb_bits = (trailing_len as u64).saturating_mul(8);
-    let mut sr = SyntaxReader::with_origin(&mut reader, origin_abs_bit, observer);
-    if let Err(error) = parse_trailing_bits_with_reader(&mut sr, nb_bits) {
-        let (offset, bit_offset) = match error {
-            Error::InvalidTrailingBits {
-                offset, bit_offset, ..
-            } => (offset, bit_offset),
-            other => return Err(other),
+    let mut reader = BitReader::new(trailing, payload_offset.saturating_add(padding_len as u64));
+    let mut sr = SyntaxReader::with_origin(
+        &mut reader,
+        payload_offset.get().saturating_mul(8),
+        observer,
+    );
+    if let Err(err) =
+        parse_trailing_bits_with_reader(&mut sr, (trailing_len as u64).saturating_mul(8))
+    {
+        let Error::InvalidTrailingBits {
+            offset, bit_offset, ..
+        } = err
+        else {
+            return Err(err);
         };
         return Err(Error::InvalidPadding {
             offset,
@@ -102,63 +96,38 @@ fn parse_padding_obu_body<O: SyntaxObserver>(
         trailing_len,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn padding_empty_payload_is_valid() {
-        let padding = parse_padding_obu(&[], ByteOffset::new(1)).unwrap();
-        assert_eq!(padding.padding_len, 0);
-        assert_eq!(padding.trailing_len, 0);
-    }
-    #[test]
-    fn padding_one_byte_trailing_only_is_valid() {
-        let padding = parse_padding_obu(&[0x80], ByteOffset::new(1)).unwrap();
-        assert_eq!(padding.padding_len, 0);
-        assert_eq!(padding.trailing_len, 1);
-    }
-    #[test]
-    fn padding_arbitrary_bytes_before_trailing_bits_are_valid() {
-        let padding = parse_padding_obu(&[0xDE, 0xAD, 0xBE, 0x80], ByteOffset::new(1)).unwrap();
-        assert_eq!(padding.padding_len, 3);
-        assert_eq!(padding.trailing_len, 1);
-    }
-    #[test]
-    fn padding_trailing_byte_may_be_followed_by_zero_padding_bytes() {
-        let padding = parse_padding_obu(&[0xFF, 0x80], ByteOffset::new(1)).unwrap();
-        assert_eq!(padding.padding_len, 1);
-        assert_eq!(padding.trailing_len, 1);
-    }
-    #[test]
-    fn padding_all_zero_payload_is_rejected() {
+    fn padding_valid_and_rejected_cases() {
+        for (buf, pad, trail) in [
+            (&[][..], 0, 0),
+            (&[0x80], 0, 1),
+            (&[0xDE, 0xAD, 0xBE, 0x80], 3, 1),
+            (&[0xFF, 0x80], 1, 1),
+        ] {
+            let p = parse_padding_obu(buf, ByteOffset::new(1)).unwrap();
+            assert_eq!((p.padding_len, p.trailing_len), (pad, trail));
+        }
         assert!(matches!(
-            parse_padding_obu(&[0x00, 0x00, 0x00], ByteOffset::new(1)),
+            parse_padding_obu(&[0, 0, 0], ByteOffset::new(1)),
             Err(Error::InvalidPadding {
                 kind: PaddingErrorKind::AllZeroPayload,
                 ..
             })
         ));
-    }
-    #[test]
-    fn padding_invalid_trailing_bits_is_rejected() {
-        assert!(matches!(
-            parse_padding_obu(&[0x40], ByteOffset::new(1)),
-            Err(Error::InvalidPadding {
-                kind: PaddingErrorKind::InvalidTrailingBits,
-                ..
-            })
-        ));
-        assert!(matches!(
-            parse_padding_obu(&[0xC0], ByteOffset::new(1)),
-            Err(Error::InvalidPadding {
-                kind: PaddingErrorKind::InvalidTrailingBits,
-                ..
-            })
-        ));
+        for bad in [&[0x40u8][..], &[0xC0]] {
+            assert!(matches!(
+                parse_padding_obu(bad, ByteOffset::new(1)),
+                Err(Error::InvalidPadding {
+                    kind: PaddingErrorKind::InvalidTrailingBits,
+                    ..
+                })
+            ));
+        }
     }
 }
-
 #[cfg(test)]
 mod proptests {
     use super::*;

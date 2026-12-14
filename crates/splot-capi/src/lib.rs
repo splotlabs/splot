@@ -1,33 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `splot-capi` provides the C API of the Splot streaming AV2 decoder.
-//!
-//! Before Splot 1.0, C declarations and struct layouts may change in a minor release. The generated header is `include/splot.h`.
-//!
-//! Streaming model: open a decoder, send one complete temporal unit per `splot_send_data` call, take display-order pictures with `splot_get_picture` or settle submitted work with `splot_wait_picture`, end input with `splot_drain`, discard/reset for seeking or error recovery with `splot_flush`, and shut down with `splot_close`. A picture's plane pointers borrow the decoder's immutable sample storage without copying pixels.
-//!
-//! Progress and blocking:
-//! - `splot_send_data` copies one whole temporal unit (`SPLOT_OK` accepts all of it; `SPLOT_EAGAIN` accepts none when the input queue is full). A zero-length input (`size == 0`) is a no-op, not end of stream, and still checks session state and backpressure.
-//! - `splot_get_picture` is not an unconditional nonblocking poll: it returns `SPLOT_EAGAIN` while no picture is ready and the decoder can still accept more input (even while workers are still decoding submitted units), and may block when the input queue is full or after `splot_drain` until a picture is ready, draining finishes (`SPLOT_EOF`), or an error occurs.
-//! - `splot_wait_picture` returns an already-queued picture immediately, or waits until submitted units yield a picture (`SPLOT_OK`), settle with no further picture ready yet (`SPLOT_EAGAIN`, not end of stream), finish draining (`SPLOT_EOF`), or report an error.
-//! - An asynchronous decode failure is reported once as `SPLOT_EDECODE`; after that, `splot_send_data` returns `SPLOT_ESTATE`, and `splot_get_picture` / `splot_wait_picture` return any pictures already queued before the failure and then `SPLOT_ESTATE` until `splot_flush` or `splot_close`. `splot_flush` waits for in-flight frame tasks, discards queued input/output, restores initial external atlases, clears any retained decoder diagnostic, and resumes at a random-access point.
-//! - Diagnostics: `splot_strerror` maps any integer status to a static NUL-terminated string, and `splot_decoder_error` returns the decoder-owned diagnostic string for the last reported runtime `SPLOT_EDECODE` (retained across `SPLOT_ESTATE` until `splot_flush`). Failed `splot_open` / `splot_open_with_atlases` (no decoder handle) and context-free `splot_apply_grain` provide status text via `splot_strerror` only.
-//!
-//! Output ownership rules:
-//! - Owning outputs (`splot_open`, `splot_open_with_atlases`, `splot_get_picture`, `splot_wait_picture`, `splot_apply_grain`, `splot_picture_ref`) require an initialized, empty destination (`*out == NULL` for decoder handles; `out->internal == NULL` for pictures). Occupied destinations are rejected with `SPLOT_EINVAL` and left unchanged. Struct assignment or `memcpy` does not retain a picture; call `splot_picture_ref` for an independent owner and release every owned reference with `splot_picture_unref` exactly once.
-//! - Plain value/view outputs (`splot_default_settings`, `splot_picture_plane_storage`, `splot_picture_atlas_info`, `splot_picture_atlas_segment`) do not transfer ownership and require no release.
-//!
-//! Threading and lifetimes:
-//! - Serialize all calls on a single `SplotDecoder` handle.
-//! - Returned pictures and references from `splot_picture_ref` are immutable, remain valid after `splot_flush` and `splot_close`, and may be handed off and released on any thread.
-//! - `splot_picture_ref` and `splot_apply_grain` need no decoder and may run on any thread as long as the source picture stays alive and is not concurrently released during the call.
-//!
-//! Every `unsafe` block here relies only on the `# Safety` contract of the function it is in: the caller passes null or valid pointers, and each owned handle goes back to Rust once per acquired reference.
-//!
-//! Feature tracking: `CAPI-DECODER-ABI`.
-//!
-//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a separate written license from Bartosz Tomczyk.
+//! `splot-capi` — C ABI for the Splot streaming AV2 decoder (`CAPI-DECODER-ABI`; generated header: `include/splot.h`).
 
 #![allow(
     unsafe_code,
@@ -603,30 +577,22 @@ pub(crate) unsafe fn write_picture_view<T: Default>(
     }
 }
 
-fn open_decoder(
-    out: &mut *mut SplotDecoder,
-    settings: &SplotSettings,
-    atlases: ExternalAtlases,
-) -> c_int {
-    if settings.skip_film_grain > 1
-        || settings.temporal_output_mask > 0x0F
-        || settings.reserved0 != 0
-        || (settings.extended_output_mask & (1u32 << 31)) != 0
-        || settings.reserved.iter().any(|&byte| byte != 0)
-    {
-        return SPLOT_EINVAL;
-    }
-    let has_output_masks = settings.temporal_output_mask != 0
-        || settings.embedded_output_mask != 0
-        || settings.extended_output_mask != 0;
-    let op = settings.operating_point;
-    if op.ops_id > MAX_OPS_ID
+fn open_decoder(out: &mut *mut SplotDecoder, s: &SplotSettings, atlases: ExternalAtlases) -> c_int {
+    let op = s.operating_point;
+    let has_masks =
+        s.temporal_output_mask != 0 || s.embedded_output_mask != 0 || s.extended_output_mask != 0;
+    if s.skip_film_grain > 1
+        || s.temporal_output_mask > 0x0F
+        || s.reserved0 != 0
+        || (s.extended_output_mask & (1u32 << 31)) != 0
+        || s.reserved.iter().any(|&b| b != 0)
+        || op.ops_id > MAX_OPS_ID
         || op.index > MAX_OP_INDEX
-        || (has_output_masks && op.scope != SCOPE_NONE)
+        || (has_masks && op.scope != SCOPE_NONE)
     {
         return SPLOT_EINVAL;
     }
-    let operating_point_selection = match op.scope {
+    let op_sel = match op.scope {
         SCOPE_NONE if op == splot_op_none() => OperatingPointSelection::None,
         SCOPE_GLOBAL if op.xlayer_id == 0 => OperatingPointSelection::Global {
             ops_id: op.ops_id,
@@ -639,31 +605,28 @@ fn open_decoder(
         },
         _ => return SPLOT_EINVAL,
     };
-    let temporal_selection = if settings.temporal_output_mask != 0 {
-        TemporalLayerSelection::OutputMask(settings.temporal_output_mask)
-    } else {
-        TemporalLayerSelection::All
-    };
-    let embedded_selection = if settings.embedded_output_mask != 0 {
-        EmbeddedLayerSelection::OutputMask(settings.embedded_output_mask)
-    } else {
-        EmbeddedLayerSelection::All
-    };
-    let extended_selection = if settings.extended_output_mask != 0 {
-        ExtendedLayerSelection::OutputMask(settings.extended_output_mask)
-    } else {
-        ExtendedLayerSelection::All
-    };
     let settings = DecoderSettings::default()
-        .with_threads(ThreadCount::from_count_or_auto(settings.n_threads as usize))
+        .with_threads(ThreadCount::from_count_or_auto(s.n_threads as usize))
         .with_frame_delay(FrameDelay::from_count_or_auto(
-            settings.max_frames_in_flight as usize,
+            s.max_frames_in_flight as usize,
         ))
-        .with_skip_film_grain(settings.skip_film_grain == 1)
-        .with_temporal_layer_selection(temporal_selection)
-        .with_embedded_layer_selection(embedded_selection)
-        .with_extended_layer_selection(extended_selection)
-        .with_operating_point_selection(operating_point_selection);
+        .with_skip_film_grain(s.skip_film_grain == 1)
+        .with_temporal_layer_selection(if s.temporal_output_mask != 0 {
+            TemporalLayerSelection::OutputMask(s.temporal_output_mask)
+        } else {
+            TemporalLayerSelection::All
+        })
+        .with_embedded_layer_selection(if s.embedded_output_mask != 0 {
+            EmbeddedLayerSelection::OutputMask(s.embedded_output_mask)
+        } else {
+            EmbeddedLayerSelection::All
+        })
+        .with_extended_layer_selection(if s.extended_output_mask != 0 {
+            ExtendedLayerSelection::OutputMask(s.extended_output_mask)
+        } else {
+            ExtendedLayerSelection::All
+        })
+        .with_operating_point_selection(op_sel);
     match Decoder::new_with_external_atlases(settings, atlases) {
         Ok(decoder) => {
             *out = Box::into_raw(Box::new(SplotDecoder {

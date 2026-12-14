@@ -12,24 +12,16 @@ use crate::util::{extract_marker_region, read_text, write_bytes};
 
 const DOC_REL: &str = "docs/DIAGNOSTICS.md";
 const GENERATED_REL: &str = "crates/splot-validate/src/explain/generated.rs";
-const BEGIN_MARKER: &str = "<!-- validator-diagnostics-registry:begin -->";
-const END_MARKER: &str = "<!-- validator-diagnostics-registry:end -->";
+const BEGIN: &str = "<!-- validator-diagnostics-registry:begin -->";
+const END: &str = "<!-- validator-diagnostics-registry:end -->";
 
-#[derive(Debug, PartialEq, Eq)]
-struct Entry {
-    rule_id: String,
-    severity: String,
-    section: Option<String>,
-    summary: String,
-}
+type Entry = (String, String, Option<String>, String);
 
-/// Entry point for `cargo xtask gen-explain [--check]`.
 pub(crate) fn run_gen_explain(root: &Path, check: bool) -> Result<()> {
     let entries = parse_entries(&read_text(&root.join(DOC_REL))?)?;
-    let generated = render_generated(&entries);
-    let generated_path = root.join(GENERATED_REL);
+    let (generated, path) = (render_generated(&entries), root.join(GENERATED_REL));
     if check {
-        if read_text(&generated_path)? != generated {
+        if read_text(&path)? != generated {
             bail!(
                 "gen-explain --check: {GENERATED_REL} is out of date ({} entries); run `cargo xtask gen-explain`",
                 entries.len()
@@ -37,7 +29,7 @@ pub(crate) fn run_gen_explain(root: &Path, check: bool) -> Result<()> {
         }
         eprintln!("gen-explain --check: ok ({} entries)", entries.len());
     } else {
-        write_bytes(&generated_path, &generated)?;
+        write_bytes(&path, &generated)?;
         eprintln!(
             "gen-explain: wrote {} entries to {GENERATED_REL}",
             entries.len()
@@ -47,81 +39,69 @@ pub(crate) fn run_gen_explain(root: &Path, check: bool) -> Result<()> {
 }
 
 fn parse_entries(doc: &str) -> Result<Vec<Entry>> {
-    let region = extract_marker_region(doc, BEGIN_MARKER, END_MARKER)
+    let region = extract_marker_region(doc, BEGIN, END)
         .with_context(|| format!("gen-explain: in {DOC_REL}"))?;
-    let mut entries = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
     for line in region.lines().map(str::trim).filter(|l| l.starts_with('|')) {
         let mut cells: Vec<&str> = line.split('|').skip(1).collect();
         if cells.last().is_some_and(|c| c.trim().is_empty()) {
             cells.pop();
         }
-        if cells.len() < 4 {
-            continue;
-        }
-        let Some(rule_id) = cells[0]
-            .trim()
-            .strip_prefix('`')
-            .and_then(|s| s.strip_suffix('`'))
+        let Some(id) = (cells.len() >= 4)
+            .then(|| {
+                cells[0]
+                    .trim()
+                    .strip_prefix('`')
+                    .and_then(|s| s.strip_suffix('`'))
+            })
+            .flatten()
         else {
             continue;
         };
-        if !is_rule_id(rule_id) {
+        if !is_rule_id(id) {
             continue;
         }
-        let sev_cell = cells[1].trim();
-        if sev_cell.is_empty()
-            || !sev_cell
+        let sev = cells[1].trim();
+        if sev.is_empty()
+            || !sev
                 .split('/')
                 .all(|t| matches!(t.trim(), "error" | "warning" | "info"))
         {
-            bail!(
-                "gen-explain: rule `{rule_id}` in {DOC_REL} has an unparsable severity `{sev_cell}`"
-            );
+            bail!("gen-explain: rule `{id}` in {DOC_REL} has unparsable severity `{sev}`");
         }
-        let severity = sev_cell
-            .split('/')
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let severity = sev.split('/').map(str::trim).collect::<Vec<_>>().join(", ");
         let sec = cells[2].trim();
         let section = (!sec.is_empty() && sec != "—" && sec != "-").then(|| sec.to_owned());
         let summary = cells[3..].join("|").trim().to_owned();
         if summary.is_empty() {
-            bail!("gen-explain: empty condition for `{rule_id}` in {DOC_REL}");
+            bail!("gen-explain: empty condition for `{id}` in {DOC_REL}");
         }
-        entries.push(Entry {
-            rule_id: rule_id.to_owned(),
-            severity,
-            section,
-            summary,
-        });
+        entries.push((id.to_owned(), severity, section, summary));
     }
     if entries.is_empty() {
         bail!("gen-explain: parsed no diagnostics from {DOC_REL}");
     }
-    entries.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
-    for pair in entries.windows(2) {
-        if pair[0].rule_id == pair[1].rule_id {
-            bail!(
-                "gen-explain: duplicate rule id `{}` in {DOC_REL}",
-                pair[0].rule_id
-            );
-        }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(pair) = entries.windows(2).find(|p| p[0].0 == p[1].0) {
+        bail!(
+            "gen-explain: duplicate rule id `{}` in {DOC_REL}",
+            pair[0].0
+        );
     }
     Ok(entries)
 }
 
 fn is_rule_id(s: &str) -> bool {
-    let mut parts = s.split('/');
-    let (Some(ns), Some(id), None) = (parts.next(), parts.next(), parts.next()) else {
+    let Some((ns, id)) = s.split_once('/') else {
         return false;
     };
-    [ns, id].into_iter().all(|seg| {
-        !seg.is_empty()
-            && seg
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    })
+    !id.contains('/')
+        && [ns, id].into_iter().all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 fn render_generated(entries: &[Entry]) -> String {
@@ -134,15 +114,13 @@ fn render_generated(entries: &[Entry]) -> String {
          #[rustfmt::skip]\n\
          pub(super) const REGISTRY: &[super::DiagnosticInfo] = &[\n",
     );
-    for entry in entries {
-        let section = entry
-            .section
+    for (id, sev, sec, sum) in entries {
+        let section = sec
             .as_ref()
-            .map_or_else(|| "None".to_owned(), |s| format!("Some({s:?})"));
+            .map_or_else(|| "None".into(), |s| format!("Some({s:?})"));
         let _ = writeln!(
             out,
-            "    super::DiagnosticInfo {{ rule_id: {:?}, severity: {:?}, section: {section}, summary: {:?} }},",
-            entry.rule_id, entry.severity, entry.summary,
+            "    super::DiagnosticInfo {{ rule_id: {id:?}, severity: {sev:?}, section: {section}, summary: {sum:?} }},"
         );
     }
     out.push_str("];\n");
@@ -153,82 +131,70 @@ fn render_generated(entries: &[Entry]) -> String {
 mod tests {
     use super::*;
 
-    const DOC: &str = "\
-intro `ns/before`
-<!-- validator-diagnostics-registry:begin -->
-| Rule ID | Severity | Section | Condition |
-|---|---|---|---|
-| `ops/foo` | error | § 6.10.2 | a thing is wrong with \"quoted\" text |
-| `brt/bar` | warning |  | no section here |
-| `ops/dual` | error/warning | § 6.1 | emitted as either severity |
-| `ops/piped` | info | § 6.2 | left | right pipe in condition |
-| `ops/notrail` | warning | § 6.3 | a valid row without a trailing pipe
-| `atlas/syntax` | § 6.9 | bitstream/parse-error |
-<!-- validator-diagnostics-registry:end -->
-outro `ns/after`
-";
+    const DOC: &str = "intro `ns/before`\n<!-- validator-diagnostics-registry:begin -->\n\
+| Rule ID | Severity | Section | Condition |\n|---|---|---|---|\n\
+| `ops/foo` | error | § 6.10.2 | a thing is wrong with \"quoted\" text |\n\
+| `brt/bar` | warning |  | no section here |\n\
+| `ops/dual` | error/warning | § 6.1 | emitted as either severity |\n\
+| `ops/piped` | info | § 6.2 | left | right pipe in condition |\n\
+| `ops/notrail` | warning | § 6.3 | a valid row without a trailing pipe\n\
+| `atlas/syntax` | § 6.9 | bitstream/parse-error |\n\
+<!-- validator-diagnostics-registry:end -->\noutro `ns/after`\n";
 
     #[test]
     fn parses_renders_and_validates_entries() {
         let entries = parse_entries(DOC).unwrap();
+        let got: Vec<_> = entries
+            .iter()
+            .map(|e| (e.0.as_str(), e.1.as_str(), e.2.as_deref(), e.3.as_str()))
+            .collect();
         assert_eq!(
-            entries
-                .iter()
-                .map(|e| e.rule_id.as_str())
-                .collect::<Vec<_>>(),
-            ["brt/bar", "ops/dual", "ops/foo", "ops/notrail", "ops/piped"]
-        );
-        for (id, sev, sec, sum) in [
-            (
-                "ops/foo",
-                "error",
-                Some("§ 6.10.2"),
-                "a thing is wrong with \"quoted\" text",
-            ),
-            ("brt/bar", "warning", None, "no section here"),
-            (
-                "ops/dual",
-                "error, warning",
-                Some("§ 6.1"),
-                "emitted as either severity",
-            ),
-            (
-                "ops/piped",
-                "info",
-                Some("§ 6.2"),
-                "left | right pipe in condition",
-            ),
-            (
-                "ops/notrail",
-                "warning",
-                Some("§ 6.3"),
-                "a valid row without a trailing pipe",
-            ),
-        ] {
-            let e = entries.iter().find(|e| e.rule_id == id).unwrap();
-            assert_eq!(
+            got,
+            [
+                ("brt/bar", "warning", None, "no section here"),
                 (
-                    e.severity.as_str(),
-                    e.section.as_deref(),
-                    e.summary.as_str()
+                    "ops/dual",
+                    "error, warning",
+                    Some("§ 6.1"),
+                    "emitted as either severity"
                 ),
-                (sev, sec, sum)
-            );
-        }
-        assert!(parse_entries("<!-- validator-diagnostics-registry:begin -->\n| `ops/foo` | notasev | § 6.1 | x |\n<!-- validator-diagnostics-registry:end -->\n").is_err());
-        let generated = render_generated(&entries);
-        for needle in [
+                (
+                    "ops/foo",
+                    "error",
+                    Some("§ 6.10.2"),
+                    "a thing is wrong with \"quoted\" text"
+                ),
+                (
+                    "ops/notrail",
+                    "warning",
+                    Some("§ 6.3"),
+                    "a valid row without a trailing pipe"
+                ),
+                (
+                    "ops/piped",
+                    "info",
+                    Some("§ 6.2"),
+                    "left | right pipe in condition"
+                ),
+            ]
+        );
+        assert!(
+            parse_entries(&format!(
+                "{BEGIN}\n| `ops/foo` | notasev | § 6.1 | x |\n{END}\n"
+            ))
+            .is_err()
+        );
+        let out = render_generated(&entries);
+        for n in [
             r#"summary: "a thing is wrong with \"quoted\" text""#,
             r#"severity: "error""#,
             "section: None",
             "#[rustfmt::skip]",
         ] {
-            assert!(generated.contains(needle));
+            assert!(out.contains(n));
         }
-        assert_eq!(generated, render_generated(&parse_entries(DOC).unwrap()));
-        for good in ["ops/foo", "annex-a/frame-size-below-minimum"] {
-            assert!(is_rule_id(good));
-        }
+        assert_eq!(out, render_generated(&parse_entries(DOC).unwrap()));
+        assert!(is_rule_id("ops/foo") && is_rule_id("annex-a/frame-size-below-minimum"));
         for bad in ["parse-error", "a/b/c", "Ops/Foo", "ops//foo"] {
             assert!(!is_rule_id(bad));
         }

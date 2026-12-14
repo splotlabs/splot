@@ -1,64 +1,36 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 5.18.9 global-motion parameters and subexponential decoding (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-9`).
-
-use crate::bitio::BitReader;
-use crate::error::{GlobalMotionErrorKind, Result};
-use crate::math::{round2_signed, round2_unsigned};
-use crate::syntax::{SyntaxObserver, SyntaxReader};
+//! AV2 § 5.18.9 global-motion parameters and subexponential decoding.
 
 use super::get_ref_frames::{RESTRICTED_OH, RESTRICTED_ORDER_HINT, get_relative_dist};
 use super::info::FrameType;
 use super::ref_state::ReferenceHeaderState;
-
+use crate::bitio::BitReader;
+use crate::error::{GlobalMotionErrorKind, Result};
+use crate::math::{round2_signed, round2_unsigned};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 #[doc(hidden)]
 pub const WARPEDMODEL_PREC_BITS: u32 = 16;
-
 #[doc(hidden)]
 pub const GM_ALPHA_PREC_BITS: u32 = 10;
-
 #[doc(hidden)]
 pub const GM_TRANS_PREC_BITS: u32 = 3;
-
 const GM_ABS_ALPHA_BITS: u32 = 9;
-
 const GM_ABS_TRANS_BITS: u32 = 14;
-
 #[doc(hidden)]
 pub const GM_ALPHA_MAX: i32 = (1i32 << GM_ABS_ALPHA_BITS) - 1;
-
 #[doc(hidden)]
 pub const GM_TRANS_MAX: i32 = (1i32 << GM_ABS_TRANS_BITS) - 1;
-
 #[doc(hidden)]
 pub const GLOBAL_PARAM_K: u32 = 3;
-
-const IDENTITY: u8 = 0;
-
-const ROTZOOM: u8 = 1;
-
-const AFFINE: u8 = 2;
-
-/// `REFS_PER_FRAME` (AV2 v1.0.0 § 3): the per-frame `GmType` / `gm_params` table size (mirror :7778). Every reference is initialised to the identity warp before the inter arm overwrites the active `0..NumTotalRefs` entries.
+/// `REFS_PER_FRAME` (AV2 § 3): per-frame `GmType` / `gm_params` table size.
 pub const REFS_PER_FRAME: usize = 7;
-
 /// One frame's § 7.23 `SavedGmParams[slot]` table.
 pub type SavedGlobalMotionParams = [[i32; 6]; REFS_PER_FRAME];
-
-/// One frame's § 7.23 `SavedOrderHints[slot]` table, with [`RESTRICTED_ORDER_HINT`] for `RESTRICTED_OH` as in the rest of the frame-header reference-state API.
+/// One frame's § 7.23 `SavedOrderHints[slot]` table.
 pub type SavedGlobalMotionOrderHints = [u32; REFS_PER_FRAME];
-
-/// Cross-frame § 7.23 state consumed by the inter `global_motion_params()` arm.
-#[derive(Debug, Clone, Copy)]
-pub struct GlobalMotionReferenceState<'a> {
-    /// Current decoded `OrderHint`.
-    pub order_hint: u32,
-    /// Active § 7.23 reference-slot state.
-    pub state: &'a ReferenceHeaderState,
-}
-
-/// `Default_Warp_Params[6]` (AV2 v1.0.0 § 7, mirror :4702): the identity warp model. Index `i % 3 == 2` (the diagonal scale terms 2 and 5) is `1 << WARPEDMODEL_PREC_BITS`; every other term is `0` (mirror :7784-7786 derives the same identity initialiser).
+/// `Default_Warp_Params[6]` (AV2 § 7): identity warp model.
 pub const DEFAULT_WARP_PARAMS: [i32; 6] = [
     0,
     0,
@@ -67,89 +39,53 @@ pub const DEFAULT_WARP_PARAMS: [i32; 6] = [
     0,
     1 << WARPEDMODEL_PREC_BITS,
 ];
-
-/// The warp model kind selected for one reference by the § 5.18.9.1 per-reference loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum GmType {
-    /// `IDENTITY` — the reference has no signalled warp (loop gate skipped it, or `is_global == 0`).
-    Identity,
-    /// `ROTZOOM` — rotation + symmetric zoom (`is_global == 1 && is_rot_zoom == 1`).
-    RotZoom,
-    /// `AFFINE` — general affine (`is_global == 1 && is_rot_zoom == 0`).
-    Affine,
+pub_enums! {
+    /// Warp model kind selected for one reference by § 5.18.9.1.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum GmType { Identity, RotZoom, Affine }
+    /// Coverage stop reason for the § 5.18.9.1 inter global-motion parse.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum GlobalMotionStop { RefNumTotalRefsUnmodeled, OrderHintsUnmodeled }
 }
-
+pub_structs! {
+    /// Cross-frame § 7.23 state consumed by the inter `global_motion_params()` arm.
+    #[derive(Debug, Clone, Copy)]
+    pub struct GlobalMotionReferenceState<'a> { pub order_hint: u32, pub state: &'a ReferenceHeaderState }
+    /// Parsed § 5.18.9.1 inter global-motion state.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct GlobalMotionParams {
+        pub use_global_motion: bool, pub our_ref: Option<u32>,
+        pub stop: Option<GlobalMotionStop>, pub references: [GlobalMotionRef; REFS_PER_FRAME],
+    }
+    /// One reference's parsed warp model (AV2 § 5.18.9.1).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct GlobalMotionRef { pub gm_type: GmType, pub gm_params: [i32; 6] }
+    /// Inputs consumed by the § 5.18.9.1 inter global-motion parser.
+    #[derive(Debug, Clone, Copy)]
+    pub struct GlobalMotionInput<'a> {
+        pub frame_is_intra: bool, pub frame_type: FrameType, pub enable_global_motion: bool,
+        pub num_total_refs: u32, pub ref_frame_idx: &'a [u32],
+        pub reference_state: Option<GlobalMotionReferenceState<'a>>,
+    }
+}
+enum_labels! {
+    /// Stable snake-case label.
+    GmType.label { Self::Identity => "identity", Self::RotZoom => "rotzoom", Self::Affine => "affine" }
+    /// Stable snake-case label.
+    GlobalMotionStop.label { Self::RefNumTotalRefsUnmodeled => "ref_num_total_refs_unmodeled", Self::OrderHintsUnmodeled => "order_hints_unmodeled" }
+}
 impl GmType {
-    /// Returns a stable snake-case label for tools and JSON output.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Identity => "identity",
-            Self::RotZoom => "rotzoom",
-            Self::Affine => "affine",
-        }
-    }
-
-    /// The numeric `GmType` value (AV2 § 3): `IDENTITY = 0`, `ROTZOOM = 1`, `AFFINE = 2`.
-    #[must_use]
+    /// Numeric `GmType` value (AV2 § 3).
     pub const fn value(self) -> u8 {
-        match self {
-            Self::Identity => IDENTITY,
-            Self::RotZoom => ROTZOOM,
-            Self::Affine => AFFINE,
-        }
+        self as u8
     }
 }
-
-/// Why the § 5.18.9.1 inter global-motion parse stopped before reading every reference's warp model — a **coverage** stop, never a truncation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum GlobalMotionStop {
-    /// The base-warp `our_ref != NumTotalRefs` arm (mirror :7826-7846) needs `RefNumTotalRefs[ ref_frame_idx[ our_ref ] ]` (the referenced frame's reference count) to test `> 0` and to size the `their_ref ns(...)` read, plus the referenced frame's `SavedGmParams` / `SavedOrderHints`. None of that per-slot saved state is modeled, and the next read's width depends on it, so the parse stops here. The facts parsed before it (`use_global_motion`, `our_ref`) are preserved.
-    RefNumTotalRefsUnmodeled,
-    /// The per-reference warp loop (mirror :7853-7857) reads warp bits for a reference only when `dist != 0 && OrderHints[ ref ] != RESTRICTED_OH`, and `OrderHint` / `OrderHints[ ref ]` are cross-frame order-hint state. The *presence* of the first per-reference bit therefore depends on unmodeled state, so the parse stops at the loop boundary with `use_global_motion` and the base selection preserved.
-    OrderHintsUnmodeled,
-}
-
-impl GlobalMotionStop {
-    /// Returns a stable snake-case label for tools and JSON output.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::RefNumTotalRefsUnmodeled => "ref_num_total_refs_unmodeled",
-            Self::OrderHintsUnmodeled => "order_hints_unmodeled",
-        }
-    }
-}
-
-/// The parsed § 5.18.9.1 inter global-motion state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct GlobalMotionParams {
-    /// `use_global_motion` (mirror :7798).
-    pub use_global_motion: bool,
-    /// `our_ref` (mirror :7816-7822): the base-warp reference selector. `NumTotalRefs` for a `SWITCH_FRAME` (inferred, no bits), otherwise the `ns(NumTotalRefs + 1)` value. `None` when `use_global_motion == 0` (the structure returned before this).
-    pub our_ref: Option<u32>,
-    /// Where the parse stopped at the cross-frame boundary, when it did.
-    pub stop: Option<GlobalMotionStop>,
-    /// The per-reference warp models, indexed `0..REFS_PER_FRAME`. Populated only when the per-reference loop is reached (which requires the cross-frame `OrderHints` state); at the stop every entry is the identity initialiser (mirror :7780-7788).
-    pub references: [GlobalMotionRef; REFS_PER_FRAME],
-}
-
-/// One reference's parsed warp model (AV2 § 5.18.9.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct GlobalMotionRef {
-    /// `GmType[ ref ]`.
-    pub gm_type: GmType,
-    /// `gm_params[ ref ][ 0..6 ]` (the six warp coefficients at `WARPEDMODEL_PREC_BITS` fractional precision).
-    pub gm_params: [i32; 6],
-}
-
 impl GlobalMotionRef {
-    /// The identity warp model (mirror :7780-7788): `GmType = IDENTITY` and the `Default_Warp_Params` identity coefficients (mirror :4702).
-    #[must_use]
+    /// Identity warp model (`GmType = IDENTITY`, `DEFAULT_WARP_PARAMS`).
     pub const fn identity() -> Self {
         Self {
             gm_type: GmType::Identity,
@@ -157,28 +93,10 @@ impl GlobalMotionRef {
         }
     }
 }
-
-/// Inputs the § 5.18.9.1 inter arm consumes from the already-parsed frame / sequence state (AV2 v1.0.0 § 5.18.9.1).
-#[derive(Debug, Clone, Copy)]
-pub struct GlobalMotionInput<'a> {
-    /// `FrameIsIntra` — the structure returns immediately when set (mirror :7792).
-    pub frame_is_intra: bool,
-    /// The derived `FrameType` (selects the `SWITCH_FRAME` `our_ref` inference, mirror :7814).
-    pub frame_type: FrameType,
-    /// `enable_global_motion` (§ 5.4.6) — the structure returns immediately when clear (mirror :7792).
-    pub enable_global_motion: bool,
-    /// `NumTotalRefs` (the inter control region's reference count): the `our_ref` `ns(NumTotalRefs + 1)` range and the per-reference loop bound (mirror :7820/:7853).
-    pub num_total_refs: u32,
-    /// `ref_frame_idx[ 0..NumTotalRefs ]` (the inter control region's reference map): the base-warp arm reads `ref_frame_idx[ our_ref ]` (mirror :7828).
-    pub ref_frame_idx: &'a [u32],
-    /// Cross-frame state needed once `use_global_motion == 1`.
-    pub reference_state: Option<GlobalMotionReferenceState<'a>>,
-}
-
-/// Parses the § 5.18.9.1 `global_motion_params()` inter arm (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-9`, mirror :7776-7931).
+/// Parses `global_motion_params()` (AV2 § 5.18.9.1).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends before a mandated field (`use_global_motion`, `our_ref`) can be read.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or [`Error::InvalidGlobalMotion`](crate::error::Error::InvalidGlobalMotion).
 pub fn parse_global_motion_params(
     reader: &mut BitReader<'_>,
     input: &GlobalMotionInput<'_>,
@@ -187,7 +105,6 @@ pub fn parse_global_motion_params(
         parse_global_motion_params_with_reader(sr, input)
     })
 }
-
 fn fail_gm<T, O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     kind: GlobalMotionErrorKind,
@@ -195,11 +112,11 @@ fn fail_gm<T, O: SyntaxObserver>(
     let err = invalid_global_motion(sr.reader(), kind);
     sr.fail_here(None, err)
 }
-
 pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     input: &GlobalMotionInput<'_>,
 ) -> Result<GlobalMotionParams> {
+    use GlobalMotionErrorKind as K;
     sr.in_struct("global_motion_params", Some("5.18.9.1"), |sr| {
         let mut references = [GlobalMotionRef::identity(); REFS_PER_FRAME];
         let use_gm = sr.read_flag_or(
@@ -236,7 +153,7 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
         };
         let count = usize::try_from(input.num_total_refs).unwrap_or(usize::MAX);
         if count > REFS_PER_FRAME || input.ref_frame_idx.len() < count {
-            return fail_gm(sr, GlobalMotionErrorKind::ReferenceCountOutOfRange);
+            return fail_gm(sr, K::ReferenceCountOutOfRange);
         }
         if count == 0 {
             return done(None, references);
@@ -251,50 +168,44 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
                 references,
             );
         };
-        let mut base_params = DEFAULT_WARP_PARAMS;
-        let mut base_distance = 1;
+        let (mut base_params, mut base_distance) = (DEFAULT_WARP_PARAMS, 1);
         if our_ref != input.num_total_refs {
-            let Ok(our_ref_idx) = usize::try_from(our_ref) else {
-                return fail_gm(sr, GlobalMotionErrorKind::ReferenceCountOutOfRange);
+            let Ok(our_idx) = usize::try_from(our_ref) else {
+                return fail_gm(sr, K::ReferenceCountOutOfRange);
             };
-            let ref_idx =
-                mapped_reference_slot(sr.reader(), input.ref_frame_idx, our_ref_idx, state)
-                    .map_err(|err| {
-                        let _ = sr.fail_here::<()>(None, err);
-                        invalid_global_motion(
-                            sr.reader(),
-                            GlobalMotionErrorKind::ReferenceSlotOutOfRange,
-                        )
-                    })?;
+            let ref_idx = mapped_reference_slot(sr.reader(), input.ref_frame_idx, our_idx, state)
+                .map_err(|err| {
+                let _ = sr.fail_here::<()>(None, err);
+                invalid_global_motion(sr.reader(), K::ReferenceSlotOutOfRange)
+            })?;
             let Some(facts) = state.state.slot_facts_or_default(ref_idx) else {
                 return done(Some(GlobalMotionStop::RefNumTotalRefsUnmodeled), references);
             };
             let our_hint = order_hint_to_spec(sr.reader(), facts.order_hint)?;
             if our_hint == RESTRICTED_OH {
-                return fail_gm(sr, GlobalMotionErrorKind::OurReferenceRestricted);
+                return fail_gm(sr, K::OurReferenceRestricted);
             }
             let saved_count = facts.num_total_refs;
             if usize::try_from(saved_count).unwrap_or(usize::MAX) > REFS_PER_FRAME {
-                return fail_gm(sr, GlobalMotionErrorKind::ReferenceCountOutOfRange);
+                return fail_gm(sr, K::ReferenceCountOutOfRange);
             }
             if saved_count > 0 {
                 let their_ref = sr.read_ns("their_ref", saved_count)? as usize;
-                let (saved_order_hints, saved_gm_params) = state.state.saved_gm_for(ref_idx);
-                let (Some(&bp), Some(&raw_saved_hint)) = (
-                    saved_gm_params.get(their_ref),
-                    saved_order_hints.get(their_ref),
-                ) else {
-                    return fail_gm(sr, GlobalMotionErrorKind::ReferenceCountOutOfRange);
+                let (saved_hints, saved_gm) = state.state.saved_gm_for(ref_idx);
+                let (Some(&bp), Some(&raw_hint)) =
+                    (saved_gm.get(their_ref), saved_hints.get(their_ref))
+                else {
+                    return fail_gm(sr, K::ReferenceCountOutOfRange);
                 };
                 base_params = bp;
-                let saved_hint = order_hint_to_spec(sr.reader(), raw_saved_hint)?;
+                let saved_hint = order_hint_to_spec(sr.reader(), raw_hint)?;
                 if saved_hint == RESTRICTED_OH {
-                    return fail_gm(sr, GlobalMotionErrorKind::SavedReferenceRestricted);
+                    return fail_gm(sr, K::SavedReferenceRestricted);
                 }
                 base_distance = get_relative_dist(our_hint, saved_hint);
             }
         }
-        let current_order_hint = order_hint_to_spec(sr.reader(), state.order_hint)?;
+        let cur_hint = order_hint_to_spec(sr.reader(), state.order_hint)?;
         for (ref_idx, (reference, &slot)) in references
             .iter_mut()
             .zip(input.ref_frame_idx.iter())
@@ -305,17 +216,17 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
                 .ok()
                 .filter(|&s| s < state.state.active_len())
             else {
-                return fail_gm(sr, GlobalMotionErrorKind::ReferenceSlotOutOfRange);
+                return fail_gm(sr, K::ReferenceSlotOutOfRange);
             };
             let Some(facts) = state.state.slot_facts_or_default(slot) else {
                 return done(Some(GlobalMotionStop::OrderHintsUnmodeled), references);
             };
-            let order_hint = order_hint_to_spec(sr.reader(), facts.order_hint)?;
-            let dist = get_relative_dist(current_order_hint, order_hint);
-            if dist == 0 || order_hint == RESTRICTED_OH {
+            let oh = order_hint_to_spec(sr.reader(), facts.order_hint)?;
+            let dist = get_relative_dist(cur_hint, oh);
+            if dist == 0 || oh == RESTRICTED_OH {
                 continue;
             }
-            let previous = scale_warp_model(base_params, base_distance, dist);
+            let prev = scale_warp_model(base_params, base_distance, dist);
             sr.in_loop_item("ref", ref_idx, |sr| {
                 let gm_type = if !sr.read_flag("is_global")? {
                     GmType::Identity
@@ -328,27 +239,26 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
                 if gm_type == GmType::Identity {
                     return Ok(());
                 }
-                let mut read_param = |idx: usize, name| -> Result<i32> {
-                    sr.read_subexp(name, |r| read_global_param(r, idx, previous[idx]))
+                let mut read_p = |idx: usize, name| {
+                    sr.read_subexp(name, |r| read_global_param(r, idx, prev[idx]))
                 };
-                reference.gm_params[2] = read_param(2, "gm_params[2]")?;
-                reference.gm_params[3] = read_param(3, "gm_params[3]")?;
+                reference.gm_params[2] = read_p(2, "gm_params[2]")?;
+                reference.gm_params[3] = read_p(3, "gm_params[3]")?;
                 if gm_type == GmType::Affine {
-                    reference.gm_params[4] = read_param(4, "gm_params[4]")?;
-                    reference.gm_params[5] = read_param(5, "gm_params[5]")?;
+                    reference.gm_params[4] = read_p(4, "gm_params[4]")?;
+                    reference.gm_params[5] = read_p(5, "gm_params[5]")?;
                 } else {
-                    reference.gm_params[4] = -reference.gm_params[3];
-                    reference.gm_params[5] = reference.gm_params[2];
+                    (reference.gm_params[4], reference.gm_params[5]) =
+                        (-reference.gm_params[3], reference.gm_params[2]);
                 }
-                reference.gm_params[0] = read_param(0, "gm_params[0]")?;
-                reference.gm_params[1] = read_param(1, "gm_params[1]")?;
+                reference.gm_params[0] = read_p(0, "gm_params[0]")?;
+                reference.gm_params[1] = read_p(1, "gm_params[1]")?;
                 Ok(())
             })?;
         }
         done(None, references)
     })
 }
-
 fn mapped_reference_slot(
     reader: &BitReader<'_>,
     ref_frame_idx: &[u32],
@@ -365,7 +275,6 @@ fn mapped_reference_slot(
             invalid_global_motion(reader, GlobalMotionErrorKind::ReferenceSlotOutOfRange)
         })
 }
-
 fn order_hint_to_spec(reader: &BitReader<'_>, raw: u32) -> Result<i32> {
     if raw == RESTRICTED_ORDER_HINT {
         Ok(RESTRICTED_OH)
@@ -374,21 +283,20 @@ fn order_hint_to_spec(reader: &BitReader<'_>, raw: u32) -> Result<i32> {
             .map_err(|_| invalid_global_motion(reader, GlobalMotionErrorKind::OrderHintOutOfRange))
     }
 }
-
-/// `PrevGmParams` of a reference with order hint `ref_hint` ([`RESTRICTED_ORDER_HINT`] is `RESTRICTED_OH`) in a frame with order hint `order_hint` whose `baseParams` and `baseDistance` are `base` (§ 5.18.9.1); `None` where the reference reads no model.
+/// `PrevGmParams` of a reference with order hint `ref_hint` (§ 5.18.9.1).
 pub fn base_prediction(
     order_hint: u32,
     ref_hint: u32,
     (base_params, base_distance): ([i32; 6], i32),
 ) -> Option<[i32; 6]> {
-    let current = i32::try_from(order_hint).ok()?;
-    let hint = i32::try_from(ref_hint).ok()?;
+    let (current, hint) = (
+        i32::try_from(order_hint).ok()?,
+        i32::try_from(ref_hint).ok()?,
+    );
     let dist = get_relative_dist(current, hint);
     (dist != 0 && hint != RESTRICTED_OH).then(|| scale_warp_model(base_params, base_distance, dist))
 }
-
 /// `scale_warp_model()` from AV2 § 5.18.9.1.
-#[must_use]
 pub fn scale_warp_model(
     base_params: [i32; 6],
     mut base_distance: i32,
@@ -398,29 +306,27 @@ pub fn scale_warp_model(
         return DEFAULT_WARP_PARAMS;
     }
     if base_distance < 0 {
-        base_distance = -base_distance;
-        distance = -distance;
+        (base_distance, distance) = (-base_distance, -distance);
     }
     let (div_shift, div_factor) = resolve_positive_divisor(base_distance as u32);
     let mut params = DEFAULT_WARP_PARAMS;
-    for index in 0..6 {
-        let center = DEFAULT_WARP_PARAMS[index];
-        let input = (i64::from(base_params[index]) - i64::from(center))
-            .clamp(-(1 << 22) + 1, (1 << 22) - 1);
+    for i in 0..6 {
+        let center = DEFAULT_WARP_PARAMS[i];
+        let input =
+            (i64::from(base_params[i]) - i64::from(center)).clamp(-(1 << 22) + 1, (1 << 22) - 1);
         let scaled = round2_signed(input * div_factor, div_shift);
-        let (shift, limit) = if index < 2 {
+        let (shift, limit) = if i < 2 {
             (WARPEDMODEL_PREC_BITS - GM_TRANS_PREC_BITS, GM_TRANS_MAX)
         } else {
             (WARPEDMODEL_PREC_BITS - GM_ALPHA_PREC_BITS, GM_ALPHA_MAX)
         };
-        let output = round2_signed(scaled * i64::from(distance), shift)
+        let out = round2_signed(scaled * i64::from(distance), shift)
             .clamp(-i64::from(limit), i64::from(limit))
             << shift;
-        params[index] = center + output as i32;
+        params[i] = center + out as i32;
     }
     params
 }
-
 fn resolve_positive_divisor(denominator: u32) -> (u32, i64) {
     let n = denominator.ilog2();
     let excess = u64::from(denominator) - (1u64 << n);
@@ -430,10 +336,8 @@ fn resolve_positive_divisor(denominator: u32) -> (u32, i64) {
         excess << (7 - n)
     };
     let divisor = 128 + index;
-    let factor = (65_536 + divisor / 2) / divisor;
-    (n + 9, factor as i64)
+    (n + 9, ((65_536 + divisor / 2) / divisor) as i64)
 }
-
 fn invalid_global_motion(
     reader: &BitReader<'_>,
     kind: GlobalMotionErrorKind,
@@ -444,11 +348,10 @@ fn invalid_global_motion(
         kind,
     }
 }
-
-/// Reads `read_global_param( ref, idx )` (AV2 v1.0.0 § 5.18.9.2, mirror :7988-8014) for one `gm_params[ ref ][ idx ]`, given the reference value `prev_gm_param = PrevGmParams[ ref ][ idx ]` (`scale_warp_model()` output — cross-frame, supplied by the caller).
+/// Reads `read_global_param(ref, idx)` (AV2 § 5.18.9.2).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the subexp code is truncated, or [`Error::InvalidNs`](crate::error::Error::InvalidNs) for a degenerate `ns(0)` (unreachable for the spec `mx`).
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or [`Error::InvalidNs`](crate::error::Error::InvalidNs).
 pub fn read_global_param(
     reader: &mut BitReader<'_>,
     idx: usize,
@@ -460,22 +363,25 @@ pub fn read_global_param(
         (GM_ALPHA_PREC_BITS, GM_ALPHA_MAX)
     };
     let prec_diff = WARPEDMODEL_PREC_BITS - prec_bits;
-    let is_scale_term = (idx % 3) == 2;
-    let round = if is_scale_term {
-        1i32 << WARPEDMODEL_PREC_BITS
+    let is_scale = (idx % 3) == 2;
+    let (round, sub) = if is_scale {
+        (1i32 << WARPEDMODEL_PREC_BITS, 1i32 << prec_bits)
     } else {
-        0
+        (0, 0)
     };
-    let sub = if is_scale_term { 1i32 << prec_bits } else { 0 };
-    let r = (prev_gm_param >> prec_diff) - sub;
-    let decoded = decode_signed_subexp_with_ref(reader, -mx, mx + 1, r, GLOBAL_PARAM_K)?;
+    let decoded = decode_signed_subexp_with_ref(
+        reader,
+        -mx,
+        mx + 1,
+        (prev_gm_param >> prec_diff) - sub,
+        GLOBAL_PARAM_K,
+    )?;
     Ok((decoded << prec_diff) + round)
 }
-
-/// `decode_signed_subexp_with_ref( low, high, r, k )` (AV2 v1.0.0 § 5.18.9.3, mirror :8032-8038).
+/// `decode_signed_subexp_with_ref(low, high, r, k)` (AV2 § 5.18.9.3).
 ///
 /// # Errors
-/// Propagates a truncated subexp read or a degenerate `ns(0)`.
+/// Propagates truncated subexp reads or degenerate `ns(0)`.
 pub fn decode_signed_subexp_with_ref(
     reader: &mut BitReader<'_>,
     low: i32,
@@ -483,19 +389,20 @@ pub fn decode_signed_subexp_with_ref(
     r: i32,
     k: u32,
 ) -> Result<i32> {
-    let x = decode_unsigned_subexp_with_ref(
-        reader,
-        high.saturating_sub(low),
-        r.saturating_sub(low),
-        k,
-    )?;
-    Ok(x.saturating_add(low))
+    Ok(
+        decode_unsigned_subexp_with_ref(
+            reader,
+            high.saturating_sub(low),
+            r.saturating_sub(low),
+            k,
+        )?
+        .saturating_add(low),
+    )
 }
-
-/// `decode_unsigned_subexp_with_ref( mx, r, k )` (AV2 v1.0.0 § 5.18.9.4, mirror :8050-8064).
+/// `decode_unsigned_subexp_with_ref(mx, r, k)` (AV2 § 5.18.9.4).
 ///
 /// # Errors
-/// Propagates a truncated subexp read or a degenerate `ns(0)`.
+/// Propagates truncated subexp reads or degenerate `ns(0)`.
 pub fn decode_unsigned_subexp_with_ref(
     reader: &mut BitReader<'_>,
     mx: i32,
@@ -507,36 +414,30 @@ pub fn decode_unsigned_subexp_with_ref(
     if r <= mx / 2 {
         Ok(inverse_recenter(r, v))
     } else {
-        let mirrored = inverse_recenter(mx.wrapping_sub(1).wrapping_sub(r), v);
-        Ok(mx.wrapping_sub(1).wrapping_sub(mirrored))
+        Ok(mx
+            .wrapping_sub(1)
+            .wrapping_sub(inverse_recenter(mx.wrapping_sub(1).wrapping_sub(r), v)))
     }
 }
-
-/// `decode_subexp( numSyms, k )` (AV2 v1.0.0 § 5.18.9.5, mirror :8076-8122).
+/// `decode_subexp(numSyms, k)` (AV2 § 5.18.9.5).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the code is truncated, or [`Error::InvalidNs`](crate::error::Error::InvalidNs) for a degenerate `ns(0)` range.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or [`Error::InvalidNs`](crate::error::Error::InvalidNs).
 pub fn decode_subexp(reader: &mut BitReader<'_>, num_syms: i32, k: u32) -> Result<i32> {
-    let num_syms_u = u32::try_from(num_syms).unwrap_or(0);
-    let mut i: u32 = 0;
-    let mut mk = 0u32;
+    let (num_syms_u, mut i, mut mk) = (u32::try_from(num_syms).unwrap_or(0), 0u32, 0u32);
     loop {
-        let b2: u32 = if i == 0 {
+        let b2 = if i == 0 {
             k
         } else {
             k.saturating_add(i).saturating_sub(1)
         };
         let a = 1u32 << b2.min(31);
-        let three_a = a.saturating_mul(3);
-        let bound = mk.saturating_add(three_a);
-        if num_syms_u <= bound {
-            let n = num_syms_u - mk;
-            let final_bits = reader.read_ns(n)?;
+        if num_syms_u <= mk.saturating_add(a.saturating_mul(3)) {
+            let final_bits = reader.read_ns(num_syms_u - mk)?;
             return i32::try_from(final_bits.saturating_add(mk))
                 .map_err(|_| invalid_subexp_value(reader));
         }
-        let more_bits = reader.read_flag()?;
-        if more_bits {
+        if reader.read_flag()? {
             i = i.saturating_add(1);
             mk = mk.saturating_add(a);
         } else {
@@ -546,9 +447,7 @@ pub fn decode_subexp(reader: &mut BitReader<'_>, num_syms: i32, k: u32) -> Resul
         }
     }
 }
-
-/// `inverse_recenter( r, v )` (AV2 v1.0.0 § 5.18.9.6, mirror :8134-8142).
-#[must_use]
+/// `inverse_recenter(r, v)` (AV2 § 5.18.9.6).
 pub fn inverse_recenter(r: i32, v: i32) -> i32 {
     if v > r.wrapping_mul(2) {
         v
@@ -558,7 +457,6 @@ pub fn inverse_recenter(r: i32, v: i32) -> i32 {
         r.wrapping_add(v >> 1)
     }
 }
-
 fn invalid_subexp_value(reader: &BitReader<'_>) -> crate::error::Error {
     crate::error::Error::InvalidNs {
         offset: reader.byte_offset(),
@@ -566,14 +464,12 @@ fn invalid_subexp_value(reader: &BitReader<'_>) -> crate::error::Error {
         kind: crate::error::NsErrorKind::SubexpOverflow,
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::super::ref_state::{IDENTITY_GLOBAL_MOTION, RefSlotFacts, RefSlotState};
     use super::*;
     use crate::error::Error;
     use crate::test_bits::{bits_bytes, reader_at_zero, tbits};
-
     fn base_input(refs: &[u32]) -> GlobalMotionInput<'_> {
         GlobalMotionInput {
             frame_is_intra: false,
@@ -584,27 +480,23 @@ mod tests {
             reference_state: None,
         }
     }
-
     fn parse_with_state(raw: &str, state: &ReferenceHeaderState) -> Result<GlobalMotionParams> {
-        let data = bits_bytes(|b| b.raw(raw));
         let mut input = base_input(&[0]);
         input.reference_state = Some(GlobalMotionReferenceState {
             order_hint: 2,
             state,
         });
-        parse_global_motion_params(&mut reader_at_zero(&data), &input)
+        parse_global_motion_params(&mut reader_at_zero(&bits_bytes(|b| b.raw(raw))), &input)
     }
-
-    fn state_with_slot0(oh: u32, num_total_refs: u32) -> ReferenceHeaderState {
+    fn state_with_slot0(oh: u32, nref: u32) -> ReferenceHeaderState {
         let mut rs = ReferenceHeaderState::empty(1);
         let mut f = RefSlotFacts::minimal(64, 64, oh);
-        f.num_total_refs = num_total_refs;
+        f.num_total_refs = nref;
         rs.slots[0] = RefSlotState::Valid(f);
         rs
     }
-
     #[test]
-    fn subexp_and_global_param_vectors_and_bounds() {
+    fn subexp_models_gating_stops_and_errors() {
         for (r, v, exp) in [
             (0, 0, 0),
             (5, 12, 12),
@@ -635,7 +527,6 @@ mod tests {
             decode_subexp(&mut reader_at_zero(&[]), 100, 3),
             Err(Error::UnexpectedEof { .. })
         ));
-
         for (raw, n, rv, k, exp) in [("01", 9, 4, 1, 3), ("100", 9, 8, 1, 6)] {
             assert_eq!(
                 decode_unsigned_subexp_with_ref(
@@ -657,8 +548,7 @@ mod tests {
                 k,
             )
             .unwrap();
-            assert_eq!(v, exp);
-            assert!((lo..hi).contains(&v));
+            assert!(v == exp && (lo..hi).contains(&v));
         }
         for (raw, idx, prev, exp) in [
             ("0001", 0, 0, -8192),
@@ -688,23 +578,16 @@ mod tests {
         );
         let _ = decode_unsigned_subexp_with_ref(&mut reader_at_zero(&[0; 4]), 8, i32::MIN, 1);
         assert_eq!(
-            scale_warp_model(DEFAULT_WARP_PARAMS, 3, -7),
-            DEFAULT_WARP_PARAMS
-        );
-        assert_eq!(
             (
+                scale_warp_model(DEFAULT_WARP_PARAMS, 3, -7),
                 GmType::Identity.value(),
                 GmType::RotZoom.value(),
                 GmType::Affine.value()
             ),
-            (0, 1, 2)
+            (DEFAULT_WARP_PARAMS, 0, 1, 2)
         );
-    }
-
-    #[test]
-    fn complete_state_models_saved_predictor_and_errors() {
         let rs = state_with_slot0(1, 0);
-        for (raw, gm_type) in [
+        for (raw, ty) in [
             ("110", GmType::Identity),
             ("11110000000000000000", GmType::RotZoom),
             ("1110000000000000000000000000", GmType::Affine),
@@ -716,7 +599,7 @@ mod tests {
                     gm.references[0].gm_type,
                     gm.references[0].gm_params
                 ),
-                (None, gm_type, DEFAULT_WARP_PARAMS)
+                (None, ty, DEFAULT_WARP_PARAMS)
             );
         }
         assert!(matches!(
@@ -730,7 +613,6 @@ mod tests {
                 ..
             })
         ));
-
         let saved = [131_072, 65_536, 65_600, 256, -256, 65_600];
         let mut rs_saved = state_with_slot0(1, 1);
         let mut saved_gm = IDENTITY_GLOBAL_MOTION.2;
@@ -745,13 +627,12 @@ mod tests {
             ),
             (Some(0), GmType::RotZoom, saved)
         );
-
-        let mut rs_bad_saved = state_with_slot0(1, 1);
+        let mut rs_bad = state_with_slot0(1, 1);
         let mut hints = IDENTITY_GLOBAL_MOTION.1;
         hints[0] = u32::MAX;
-        rs_bad_saved.set_saved_gm(1, false, hints, IDENTITY_GLOBAL_MOTION.2);
+        rs_bad.set_saved_gm(1, false, hints, IDENTITY_GLOBAL_MOTION.2);
         assert!(matches!(
-            parse_with_state("1", &rs_bad_saved),
+            parse_with_state("1", &rs_bad),
             Err(Error::InvalidGlobalMotion {
                 kind: GlobalMotionErrorKind::SavedReferenceRestricted,
                 ..
@@ -761,23 +642,8 @@ mod tests {
             parse_with_state("10011100", &state_with_slot0(1, 3)),
             Err(Error::UnexpectedEof { .. })
         ));
-    }
-
-    #[test]
-    fn gating_stops_ns_boundaries_and_eof_cases() {
-        type StopCase<'a> = (
-            &'a str,
-            &'a [u32],
-            FrameType,
-            bool,
-            Option<u32>,
-            Option<GlobalMotionStop>,
-            u64,
-        );
-        let mut intra = base_input(&[0, 1]);
-        intra.frame_is_intra = true;
-        let mut disabled = base_input(&[0, 1]);
-        disabled.enable_global_motion = false;
+        let (mut intra, mut disabled) = (base_input(&[0, 1]), base_input(&[0, 1]));
+        (intra.frame_is_intra, disabled.enable_global_motion) = (true, false);
         for input in [intra, disabled] {
             let mut r = reader_at_zero(&[0xFF]);
             let gm = parse_global_motion_params(&mut r, &input).unwrap();
@@ -792,9 +658,16 @@ mod tests {
                 (false, None, None, GlobalMotionRef::identity(), 0)
             );
         }
-
-        let cases: [StopCase<'_>; 7] = [
-            ("1", &[], FrameType::Inter, true, Some(0), None, 1),
+        for (raw, refs, ft, use_gm, our_ref, stop, used) in [
+            (
+                "1",
+                &[0u32; 0][..],
+                FrameType::Inter,
+                true,
+                Some(0),
+                None,
+                1u64,
+            ),
             ("0", &[0, 1], FrameType::Inter, false, None, None, 1),
             (
                 "111",
@@ -841,8 +714,7 @@ mod tests {
                 Some(GlobalMotionStop::RefNumTotalRefsUnmodeled),
                 2,
             ),
-        ];
-        for (raw, refs, ft, use_gm, our_ref, stop, used) in cases {
+        ] {
             let d = bits_bytes(|b| b.raw(raw));
             let mut r = reader_at_zero(&d);
             let mut input = base_input(refs);
@@ -855,10 +727,9 @@ mod tests {
             assert!(
                 gm.references
                     .iter()
-                    .all(|ref_m| *ref_m == GlobalMotionRef::identity())
+                    .all(|m| *m == GlobalMotionRef::identity())
             );
         }
-
         assert!(matches!(
             parse_global_motion_params(&mut reader_at_zero(&[]), &base_input(&[0, 1])),
             Err(Error::UnexpectedEof { .. })
@@ -872,7 +743,6 @@ mod tests {
         ));
     }
 }
-
 #[cfg(test)]
 mod proptests {
     use super::*;
@@ -880,38 +750,21 @@ mod proptests {
     use proptest::prelude::*;
     proptest! {
         #[test]
-        fn global_motion_helpers_never_panic(
+        fn global_motion_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..64),
-            num_syms in any::<i32>(),
-            k in 0u32..=20,
-            low in -100_000i32..100_000,
-            span in 1i32..200_000,
-            r_val in -200_000i32..200_000,
-            idx in 0usize..6,
-            prev in any::<i32>(),
+            num_syms in any::<i32>(), k in 0u32..=20,
+            low in -100_000i32..100_000, span in 1i32..200_000,
+            r_val in -200_000i32..200_000, idx in 0usize..6, prev in any::<i32>(),
+            flags in any::<(bool, bool, bool)>(), ref_count in 0usize..=7, ref_seed in any::<u32>(),
         ) {
             let _ = decode_subexp(&mut reader_at_zero(&data), num_syms, k);
             let _ = decode_signed_subexp_with_ref(&mut reader_at_zero(&data), low, low + span, r_val, k);
             let _ = read_global_param(&mut reader_at_zero(&data), idx, prev);
             let _ = inverse_recenter(r_val, prev);
-        }
-        #[test]
-        fn parse_global_motion_params_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..64),
-            frame_is_intra in any::<bool>(),
-            switch in any::<bool>(),
-            enable_global_motion in any::<bool>(),
-            ref_count in 0usize..=7,
-            ref_seed in any::<u32>(),
-        ) {
             let refs: Vec<u32> = (0..ref_count).map(|i| ref_seed.wrapping_add(i as u32) % 16).collect();
             let input = GlobalMotionInput {
-                frame_is_intra,
-                frame_type: if switch { FrameType::Switch } else { FrameType::Inter },
-                enable_global_motion,
-                num_total_refs: ref_count as u32,
-                ref_frame_idx: &refs,
-                reference_state: None,
+                frame_is_intra: flags.0, frame_type: if flags.1 { FrameType::Switch } else { FrameType::Inter },
+                enable_global_motion: flags.2, num_total_refs: ref_count as u32, ref_frame_idx: &refs, reference_state: None,
             };
             let _ = parse_global_motion_params(&mut reader_at_zero(&data), &input);
         }

@@ -3,28 +3,29 @@
 
 //! AV2 sequence-header filter/tile writers and [`write_sequence_header`] (`ENC-BITSTREAM-WRITER`).
 
-#[cfg(test)]
-use crate::headers::sequence::Tier;
-use crate::headers::sequence::{
-    CdefOnSkipTxfm, SequenceFilterConfig, SequenceHeader, SequenceTileConfig, SuperblockSize,
-};
-use crate::tile::{
-    MAX_TILE_AREA, MAX_TILE_COLS, MAX_TILE_ROWS, MAX_TILE_WIDTH, TileLayout, TileParams,
-    TileParamsInput, TileStarts, mi_width_log2, num_4x4_blocks_wide, tile_log2,
-    tile_scaling_factors, uniform_spacing,
-};
-use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult, reject_seq};
+use crate::write::SeqBitWriterExt as _;
+use crate::write::guard::{WriteError, WriteResult, reject_seq};
 use crate::write::seq_config::{
     write_sequence_inter_config, write_sequence_intra_config, write_sequence_partition_config,
     write_sequence_scc_config, write_sequence_segment_config,
     write_sequence_transform_quant_entropy_config,
 };
 use crate::write::seq_header::write_sequence_header_general;
+#[cfg(test)]
+use splot_core::headers::sequence::Tier;
+use splot_core::headers::sequence::{
+    CdefOnSkipTxfm, SequenceFilterConfig, SequenceHeader, SequenceTileConfig, SuperblockSize,
+};
+use splot_core::tile::{
+    MAX_TILE_AREA, MAX_TILE_COLS, MAX_TILE_ROWS, MAX_TILE_WIDTH, TileLayout, TileParams,
+    TileParamsInput, TileStarts, mi_width_log2, num_4x4_blocks_wide, tile_log2,
+    tile_scaling_factors, uniform_spacing,
+};
+use splot_core::write::BitWriter;
 
 const NO_LEVEL_IDX: u8 = 31;
 
-/// Writes `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10), the exact inverse of [`crate::headers::sequence::parse_sequence_filter_config`].
+/// Writes `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10), the exact inverse of [`splot_core::headers::sequence::parse_sequence_filter_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -137,7 +138,7 @@ pub fn compute_tile_grid(input: &TileParamsInput) -> Option<TileGrid> {
     })
 }
 
-/// Writes `sequence_tile_config()` (AV2 v1.0.0 § 5.4.2), the exact inverse of [`crate::headers::sequence::parse_sequence_tile_config`].
+/// Writes `sequence_tile_config()` (AV2 v1.0.0 § 5.4.2), the exact inverse of [`splot_core::headers::sequence::parse_sequence_tile_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -388,7 +389,7 @@ pub fn valid_tile_starts(starts: &[u32], bound: u32) -> bool {
         && starts.windows(2).all(|w| w[1] > w[0])
 }
 
-/// Writes the `sequence_header_obu()` payload (AV2 v1.0.0 § 5.4.1), the inverse of [`crate::headers::sequence::parse_sequence_header`].
+/// Writes the `sequence_header_obu()` payload (AV2 v1.0.0 § 5.4.1), the inverse of [`splot_core::headers::sequence::parse_sequence_header`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -455,6 +456,8 @@ fn unwrap_config<'a, T>(config: Option<&'a T>, what: &'static str) -> WriteResul
 }
 
 #[cfg(test)]
-include!("seq_tile_tests.rs");
+#[path = "seq_tile_proptests.rs"]
+mod seq_tile_proptests;
 #[cfg(test)]
-include!("seq_tile_proptests.rs");
+#[path = "seq_tile_tests.rs"]
+mod seq_tile_tests;

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! End-to-end CLI round-trip for `--low-delay --bru`: verifies `splot encode`,
+//! End-to-end CLI round-trip for `--low-delay --bru`.
 
 #![cfg(not(coverage))]
 #![expect(clippy::expect_used)]
 
 mod common;
-use common::{splot, temp_input, temp_output};
+use common::{Tmp, run_flags_ok, splot, splot_ok};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
@@ -20,35 +20,34 @@ use splot_core::ivf::parse_ivf_partial;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 
-struct ParsedBruFrame {
-    use_bru: Option<bool>,
-    bru_inactive: Option<bool>,
-    tile_actives: Vec<bool>,
-}
+type BruFrameSummary = (Option<bool>, Option<bool>, Vec<bool>);
 
-fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<ParsedBruFrame>) {
+fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<BruFrameSummary>) {
     let ivf = parse_ivf_partial(ivf_bytes);
     assert!(ivf.error.is_none(), "{:?}", ivf.error);
-    let mut enable_bru = false;
-    let mut seq_hdr: Option<SequenceHeader> = None;
-    let mut ref_state = ReferenceHeaderState::empty(16);
-    let mut frames = Vec::new();
+    let (mut enable_bru, mut seq_hdr, mut ref_state, mut frames) = (
+        false,
+        None::<SequenceHeader>,
+        ReferenceHeaderState::empty(16),
+        Vec::new(),
+    );
     for frame in &ivf.frames {
         let parsed = parse_annex_b_obus_partial(frame.payload);
         assert!(parsed.error.is_none(), "{:?}", parsed.error);
         for obu in &parsed.obus {
             match obu.header.obu_type {
                 ObuType::SequenceHeader => {
-                    let mut r = BitReader::new(obu.payload, ByteOffset::new(0));
-                    let seq = parse_sequence_header(&mut r).expect("sequence header");
+                    let seq =
+                        parse_sequence_header(&mut BitReader::new(obu.payload, ByteOffset::new(0)))
+                            .expect("seq");
                     enable_bru = seq.inter.as_ref().is_some_and(|i| i.enable_bru);
                     ref_state = ReferenceHeaderState::empty(16);
                     seq_hdr = Some(seq);
                 }
                 ObuType::ClosedLoopKey | ObuType::RegularTileGroup => {
-                    let seq = seq_hdr.as_ref().expect("sequence header before frame");
+                    let seq = seq_hdr.as_ref().expect("seq before frame");
                     let mut r = BitReader::new(obu.payload, ByteOffset::new(0));
-                    assert_eq!(r.read_bit().expect("is_first_tile_group"), 1);
+                    assert_eq!(r.read_bit().expect("first tg"), 1);
                     let input = FrameHeaderParseInput {
                         obu_type: obu.header.obu_type,
                         obu_mlayer_id: EmbeddedLayerId::BASE,
@@ -59,7 +58,7 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<ParsedBruFrame>) {
                         reference_state: Some(&ref_state),
                     };
                     let core = parse_frame_header_core(&mut r, &input).expect("frame header");
-                    let mut tile_actives = Vec::new();
+                    let mut ta = Vec::new();
                     let inter = core.inter.as_ref();
                     if inter
                         .is_some_and(|i| i.use_bru == Some(true) && i.bru_inactive == Some(false))
@@ -70,25 +69,22 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<ParsedBruFrame>) {
                             &mut r,
                             layout,
                             obu.payload.len() as u64,
-                            Some(&mut tile_actives),
+                            Some(&mut ta),
                         )
-                        .expect("tile group structure");
+                        .expect("tg");
                     }
-                    frames.push(ParsedBruFrame {
-                        use_bru: inter.and_then(|i| i.use_bru),
-                        bru_inactive: inter.and_then(|i| i.bru_inactive),
-                        tile_actives,
-                    });
-                    let refreshed = core.refresh_frame_flags.unwrap_or(1);
+                    frames.push((
+                        inter.and_then(|i| i.use_bru),
+                        inter.and_then(|i| i.bru_inactive),
+                        ta,
+                    ));
                     let is_inter = obu.header.obu_type == ObuType::RegularTileGroup;
-                    let oh = core.display_order_hint().unwrap_or(0);
-                    let q = core.quantization_params.map_or(0, |qp| qp.base_q_idx);
                     let mut facts = RefSlotFacts::minimal(
                         seq.general.max_frame_width.get(),
                         seq.general.max_frame_height.get(),
-                        oh,
+                        core.display_order_hint().unwrap_or(0),
                     );
-                    facts.base_q_idx = q;
+                    facts.base_q_idx = core.quantization_params.map_or(0, |qp| qp.base_q_idx);
                     facts.frame_type = if is_inter {
                         FrameType::Inter
                     } else {
@@ -99,7 +95,11 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<ParsedBruFrame>) {
                         ref_state.slots[0] = RefSlotState::Valid(facts);
                         ref_state.counters[0] = ref_state.advance_counter();
                     } else {
-                        ref_state.apply_refresh(refreshed, false, facts);
+                        ref_state.apply_refresh(
+                            core.refresh_frame_flags.unwrap_or(1),
+                            false,
+                            facts,
+                        );
                     }
                 }
                 _ => {}
@@ -111,25 +111,17 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<ParsedBruFrame>) {
 
 #[test]
 fn bru_low_delay_cli_round_trip_validates_strict_and_decodes() {
-    let (w, h) = (256usize, 192usize);
-    let (cw, ch) = (w / 2, h / 2);
-    let mut y0 = vec![0u8; w * h];
-    let mut u0 = vec![0u8; cw * ch];
-    let mut v0 = vec![0u8; cw * ch];
-    for y in 0..h {
-        for x in 0..w {
-            y0[y * w + x] = ((x * 3 + y * 5) % 210 + 20) as u8;
-        }
-    }
-    for y in 0..ch {
-        for x in 0..cw {
-            u0[y * cw + x] = ((x * 2 + y * 3) % 160 + 48) as u8;
-            v0[y * cw + x] = ((x * 3 + y * 2) % 160 + 48) as u8;
-        }
-    }
-    let mut y2 = y0.clone();
-    let mut u2 = u0.clone();
-    let mut v2 = v0.clone();
+    let ((w, h), (cw, ch)) = ((256usize, 192usize), (128usize, 96usize));
+    let y0: Vec<u8> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| ((x * 3 + y * 5) % 210 + 20) as u8))
+        .collect();
+    let u0: Vec<u8> = (0..ch)
+        .flat_map(|y| (0..cw).map(move |x| ((x * 2 + y * 3) % 160 + 48) as u8))
+        .collect();
+    let v0: Vec<u8> = (0..ch)
+        .flat_map(|y| (0..cw).map(move |x| ((x * 3 + y * 2) % 160 + 48) as u8))
+        .collect();
+    let (mut y2, mut u2, mut v2) = (y0.clone(), u0.clone(), v0.clone());
     for y in 4..48 {
         for x in 4..48 {
             y2[y * w + x] = y2[y * w + x].wrapping_add(95);
@@ -153,73 +145,46 @@ fn bru_low_delay_cli_round_trip_validates_strict_and_decodes() {
         y4m.extend_from_slice(u);
         y4m.extend_from_slice(v);
     }
-    let input = temp_input("y4m", &y4m);
-    let ivf = temp_output("ivf");
-    let raw = temp_output("yuv");
-    let (input_s, ivf_s, raw_s) = (
-        input.to_str().unwrap(),
-        ivf.to_str().unwrap(),
-        raw.to_str().unwrap(),
-    );
-    let bad = splot(&["encode", input_s, "-o", ivf_s, "--bru"]);
+    let (inp, ivf, raw) = (Tmp::input("y4m", &y4m), Tmp::out("ivf"), Tmp::out("yuv"));
     assert!(
-        !bad.status.success(),
-        "expected --bru without --low-delay to fail"
+        !splot(&["encode", inp.s(), "-o", ivf.s(), "--bru"])
+            .status
+            .success()
     );
-    let encode = splot(&[
-        "encode",
-        input_s,
-        "-o",
-        ivf_s,
-        "--low-delay",
-        "--bru",
-        "--preset",
-        "8",
-        "--qp",
-        "120",
-        "--tiles",
-        "2x2",
-        "--preset-set",
-        "max_block_log2=6",
+    run_flags_ok(
+        &["encode", inp.s(), "-o", ivf.s()],
+        "--low-delay --bru --preset 8 --qp 120 --tiles 2x2 --preset-set max_block_log2=6",
+    );
+    splot_ok(&["validate", "--strict", ivf.s()]);
+    let (enable_bru, p) = inspect_ivf_bru_frames(&ivf.read());
+    assert!(enable_bru && p.len() == 4);
+    assert_eq!(
+        (p[1].0, p[1].1, p[2].0, p[2].1, p[3].0, p[3].1),
+        (
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(true)
+        )
+    );
+    assert!(p[2].2.contains(&true) && p[2].2.contains(&false));
+    splot_ok(&[
+        "decode",
+        ivf.s(),
+        "--output",
+        raw.s(),
+        "--output-format",
+        "raw",
     ]);
-    assert!(encode.status.success(), "{encode:?}");
-    let validate = splot(&["validate", "--strict", ivf_s]);
-    assert!(validate.status.success(), "{validate:?}");
-    let ivf_bytes = std::fs::read(&ivf).expect("read ivf");
-    let (enable_bru, parsed) = inspect_ivf_bru_frames(&ivf_bytes);
-    assert!(enable_bru, "sequence header must set enable_bru = 1");
-    assert_eq!(parsed.len(), 4);
-    assert_eq!(parsed[1].use_bru, Some(true));
-    assert_eq!(parsed[1].bru_inactive, Some(true));
-    assert_eq!(parsed[2].use_bru, Some(true));
-    assert_eq!(parsed[2].bru_inactive, Some(false));
-    assert!(parsed[2].tile_actives.contains(&true));
-    assert!(parsed[2].tile_actives.contains(&false));
-    assert_eq!(parsed[3].use_bru, Some(true));
-    assert_eq!(parsed[3].bru_inactive, Some(true));
-    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
-    assert!(decode.status.success(), "{decode:?}");
-    let bytes = std::fs::read(&raw).unwrap();
-    let frame_bytes = w * h + 2 * cw * ch;
-    assert_eq!(bytes.len(), 4 * frame_bytes);
-    assert_eq!(&bytes[frame_bytes..2 * frame_bytes], &bytes[..frame_bytes]);
-    assert!(
-        (4..48).any(|y| {
-            let row = y * w;
-            bytes[2 * frame_bytes + row + 4..2 * frame_bytes + row + 48] != bytes[row + 4..row + 48]
-        }),
-        "partial active frame 2 must differ from frame 0 inside patched rows/cols 4..48"
-    );
+    let (bytes, fb) = (raw.read(), w * h + 2 * cw * ch);
+    assert_eq!(bytes.len(), 4 * fb);
+    assert_eq!(&bytes[fb..2 * fb], &bytes[..fb]);
+    assert!((4..48).any(|y| bytes[2 * fb + y * w + 4..2 * fb + y * w + 48] != bytes[y * w + 4..y * w + 48]));
     assert_eq!(
-        &bytes[2 * frame_bytes + 128 * w..2 * frame_bytes + h * w],
-        &bytes[128 * w..h * w],
-        "inactive bottom rows of frame 2 must copy frame 0"
+        &bytes[2 * fb + 128 * w..2 * fb + h * w],
+        &bytes[128 * w..h * w]
     );
-    assert_eq!(
-        &bytes[3 * frame_bytes..4 * frame_bytes],
-        &bytes[2 * frame_bytes..3 * frame_bytes]
-    );
-    for path in [input, ivf, raw] {
-        let _ = std::fs::remove_file(path);
-    }
+    assert_eq!(&bytes[3 * fb..4 * fb], &bytes[2 * fb..3 * fb]);
 }

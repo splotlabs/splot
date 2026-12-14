@@ -17,15 +17,15 @@ use common::{
     stream_pictures, temporal_units, write_obu,
 };
 use splot_core::annexb::{ObuEnvelope, parse_annex_b_obus};
+use splot_core::bitio::BitReader;
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::headers::metadata::MetadataType;
-use splot_core::headers::sequence::{LcrId, SequenceHeaderId};
 use splot_core::obu::{ObuHeader, ParsedObu, PayloadStatus, read_obu_header_from_slice};
 use splot_core::span::ByteOffset;
 use splot_core::types::{
     EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
 };
-use splot_core::write::{BitWriter, write_complete_obu};
+use splot_core::write::BitWriter;
 use splot_decode::{
     DataProps, DecodeContext, DecodeError, DecodeFrameReport, DecodeLimitThreshold, DecodeLimits,
     DecodeOptions, Decoder, DecoderSettings, EmbeddedLayerSelection, ExtendedLayerSelection,
@@ -151,14 +151,28 @@ fn write_global_lcr_annexb(global_id: u8, xlayer_map: u32, doh: bool) -> Vec<u8>
     out
 }
 
-fn rewrite_complete_annexb(header: ObuHeader, payload: &ParsedObu) -> Vec<u8> {
-    let mut full = BitWriter::new();
-    write_complete_obu(&mut full, &header, payload, &[]).unwrap();
-    let full_bytes = full.into_bytes();
-    let mut framed = BitWriter::new();
-    framed.write_leb128(full_bytes.len() as u32).unwrap();
-    framed.write_le(&full_bytes).unwrap();
-    framed.into_bytes()
+fn body_bit_len(payload: &[u8]) -> usize {
+    for (idx, &byte) in payload.iter().enumerate().rev() {
+        if byte != 0 {
+            return idx * 8 + (7 - byte.trailing_zeros() as usize);
+        }
+    }
+    0
+}
+
+fn patch_bits(payload: &[u8], start_bit: usize, width: usize, value: u32) -> Vec<u8> {
+    let mut buf = payload.to_vec();
+    for i in 0..width {
+        let bit = start_bit + i;
+        let on = (value >> (width - 1 - i)) & 1 != 0;
+        let mask = 1u8 << (7 - (bit % 8));
+        if on {
+            buf[bit / 8] |= mask;
+        } else {
+            buf[bit / 8] &= !mask;
+        }
+    }
+    buf
 }
 
 fn append_obu_with_seq_id(
@@ -168,18 +182,18 @@ fn append_obu_with_seq_id(
     seq_id: u32,
 ) {
     if header.obu_type == ObuType::SequenceHeader || header.obu_type == ObuType::MultiFrameHeader {
-        let rewritten = match env.payload_status().unwrap() {
-            PayloadStatus::Parsed(ParsedObu::SequenceHeader(mut sh)) => {
-                sh.general.seq_header_id = SequenceHeaderId::try_new(seq_id).unwrap();
-                ParsedObu::SequenceHeader(sh)
-            }
-            PayloadStatus::Parsed(ParsedObu::MultiFrameHeader(mut mfh)) => {
-                mfh.mfh_seq_header_id = seq_id;
-                ParsedObu::MultiFrameHeader(mfh)
-            }
-            _ => unreachable!(),
-        };
-        out.extend_from_slice(&rewrite_complete_annexb(header, &rewritten));
+        let total = body_bit_len(env.payload);
+        let mut r = BitReader::new(env.payload, env.offset);
+        let _old_id = r.read_uvlc().unwrap();
+        let mut w = BitWriter::new();
+        w.write_uvlc(seq_id).unwrap();
+        let mut pos = r.consumed_bits() as usize;
+        while pos < total {
+            w.write_bit(u8::from(r.read_flag().unwrap())).unwrap();
+            pos += 1;
+        }
+        w.write_trailing_bits(8 - w.bit_len() % 8).unwrap();
+        push_obu(out, header, &w.into_bytes());
     } else {
         push_obu(out, header, env.payload);
     }
@@ -649,31 +663,33 @@ fn global_and_local_lcr_parent_and_agreement_rules() {
         for (tu, unit) in temporal_units(XLAYER3_7_ISOLATION).iter().enumerate() {
             for env in parse_annex_b_obus(unit).unwrap() {
                 let hdr = env.header;
-                if let PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(mut rec)) =
+                if let PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(rec)) =
                     env.payload_status().unwrap()
-                    && let LayerConfigurationRecord::Global(global) = rec.as_mut()
+                    && matches!(rec.as_ref(), LayerConfigurationRecord::Global(_))
                 {
                     if split_refs || tu < 2 {
                         push_obu(&mut bytes, hdr, env.payload);
                     }
                     if split_refs || tu >= 2 {
-                        global.global_config_record_id = 2;
-                        bytes.extend(rewrite_complete_annexb(
-                            hdr,
-                            &ParsedObu::LayerConfigurationRecord(rec),
-                        ));
+                        push_obu(&mut bytes, hdr, &patch_bits(env.payload, 0, 3, 2));
                     }
                     continue;
                 }
                 if (split_refs && hdr.extended_layer_id.get() == 7 || !split_refs && tu >= 2)
-                    && let PayloadStatus::Parsed(ParsedObu::SequenceHeader(mut seq)) =
+                    && let PayloadStatus::Parsed(ParsedObu::SequenceHeader(seq)) =
                         env.payload_status().unwrap()
                 {
-                    seq.general.seq_lcr_id = LcrId::from_bits(2);
-                    bytes.extend(rewrite_complete_annexb(
-                        hdr,
-                        &ParsedObu::SequenceHeader(seq),
-                    ));
+                    let mut r = BitReader::new(env.payload, env.offset);
+                    let _ = r.read_uvlc().unwrap();
+                    let _ = r.read_bits(11).unwrap();
+                    if seq.general.seq_level_idx.get() > 3
+                        && !seq.general.single_picture_header_flag
+                    {
+                        let _ = r.read_flag().unwrap();
+                    }
+                    let _ = (r.read_uvlc().unwrap(), r.read_uvlc().unwrap());
+                    let start = r.consumed_bits() as usize;
+                    push_obu(&mut bytes, hdr, &patch_bits(env.payload, start, 3, 2));
                 } else {
                     push_obu(&mut bytes, hdr, env.payload);
                 }

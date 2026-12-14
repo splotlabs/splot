@@ -1,70 +1,61 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use std::sync::{Mutex, MutexGuard};
-
 use super::{CDF_COUNT_SHIFT, CdfStorage};
-
-/// The arithmetic coding operation that produced a value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EntropyCoding {
-    /// One AV2 § 8.2.6 CDF-coded symbol.
-    Cdf,
-    /// One or more equiprobable AV2 § 8.2.3 bypass bits, most significant bit first.
-    Bypass,
-    /// A truncated unary value read through bypass coding.
-    Unary,
+use std::sync::{Mutex, MutexGuard};
+pub_enums! {
+    /// Arithmetic coding operation that produced a value.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum EntropyCoding { Cdf, Bypass, Unary }
+    /// Reason that a symbol observation stopped.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum EntropyCaptureStop { Limit, Cancelled, AllocationFailed }
 }
-
-/// The CDF row immediately before the decoder read the symbol.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct EntropyCdf {
-    /// Ascending Q15 cutoffs. Only the first `arity - 1` entries apply.
-    pub cutoffs: [u16; 7],
-    /// Number of symbols in the row.
-    pub arity: u8,
-    /// Index in the AV2 adaptation rate table.
-    pub rate_index: u8,
-    /// Number of adaptations, capped at 32.
-    pub adaptation_count: u8,
-    /// Whether this read adapts the row.
-    pub updates: bool,
+pub_structs! {
+    /// CDF row immediately before the decoder read the symbol.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct EntropyCdf { pub cutoffs: [u16; 7], pub arity: u8, pub rate_index: u8, pub adaptation_count: u8, pub updates: bool }
+    /// Authoritative syntax read and its CDF selection context.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct EntropySyntax { pub key: &'static str, pub context: &'static str, pub values: [u16; 3] }
+    /// One captured range decoder operation within a selected scope.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct EntropySymbol {
+        pub ordinal: u64, pub syntax: Option<EntropySyntax>, pub(super) scope_tag: Option<[u32; 4]>,
+        pub value: u32, pub coding: EntropyCoding, pub bypass_bits: u8,
+        pub cdf: Option<EntropyCdf>, pub range: u16, pub interval: u16,
+    }
+    /// Bounded entropy observations from one decoder scope.
+    #[derive(Debug, Default)]
+    #[non_exhaustive]
+    pub struct EntropyCapture {
+        pub symbols: Vec<EntropySymbol>, pub stopped: Option<EntropyCaptureStop>, pub end_ordinal: u64,
+        next_syntax: Option<EntropySyntax>, scope_tag: Option<[u32; 4]>,
+    }
 }
-
 impl EntropyCdf {
     pub(super) fn new<T: CdfStorage>(cdf: &[T], arity: usize, updates: bool) -> Self {
         let mut cutoffs = [0; 7];
-        for (cutoff, source) in cutoffs.iter_mut().zip(&cdf[..arity - 1]) {
-            *cutoff = source.to_u32() as u16;
+        for (dst, src) in cutoffs.iter_mut().zip(&cdf[..arity - 1]) {
+            *dst = src.to_u32() as u16;
         }
         let state = cdf[arity - 1].to_u32();
         Self {
             cutoffs,
             arity: arity as u8,
+            updates,
             rate_index: (state & ((1 << CDF_COUNT_SHIFT) - 1)) as u8,
             adaptation_count: (state >> CDF_COUNT_SHIFT) as u8,
-            updates,
         }
     }
 }
-
-/// An authoritative syntax read and its CDF selection context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct EntropySyntax {
-    /// Stable syntax name within the evidence schema.
-    pub key: &'static str,
-    /// CDF selector arguments in schema order.
-    pub context: &'static str,
-    /// CDF selector values in the same order as the argument names.
-    pub values: [u16; 3],
-}
-
 impl EntropySyntax {
     /// Identifies a syntax read and its CDF selector arguments.
-    #[must_use]
     pub const fn new(key: &'static str, context: &'static str, values: [u16; 3]) -> Self {
         Self {
             key,
@@ -73,39 +64,12 @@ impl EntropySyntax {
         }
     }
 }
-
-/// One captured range decoder operation within a selected scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct EntropySymbol {
-    /// Zero-based ordinal within the scope. A multi-bit read advances by its bit count.
-    pub ordinal: u64,
-    /// Syntax identity and CDF selection arguments, when captured.
-    pub syntax: Option<EntropySyntax>,
-    pub(super) scope_tag: Option<[u32; 4]>,
-    /// The decoded symbol or bypass value.
-    pub value: u32,
-    /// The coding operation.
-    pub coding: EntropyCoding,
-    /// Number of bypass bits. This is zero for CDF symbols.
-    pub bypass_bits: u8,
-    /// Pre-update probability state, available for CDF reads.
-    pub cdf: Option<EntropyCdf>,
-    /// The effective range before the read.
-    pub range: u16,
-    /// The chosen interval width before renormalization.
-    pub interval: u16,
-}
-
 impl EntropySymbol {
-    /// Returns the scope tag supplied by the caller for this read.
-    #[must_use]
+    /// Returns the caller-supplied scope tag for this read.
     pub const fn scope_tag(&self) -> Option<[u32; 4]> {
         self.scope_tag
     }
-
-    /// Estimates the coding cost as `log2(range / interval)` for CDF reads. Each equiprobable bypass bit costs one bit. Returns `None` if a CDF interval is empty or exceeds the range. The estimate excludes termination and padding.
-    #[must_use]
+    /// Estimates coding cost in bits (`log2(range / interval)` for CDF, `bypass_bits` otherwise).
     pub fn estimated_bits(self) -> Option<f64> {
         if self.coding != EntropyCoding::Cdf {
             return Some(f64::from(self.bypass_bits));
@@ -114,33 +78,6 @@ impl EntropySymbol {
             .then(|| (f64::from(self.range) / f64::from(self.interval)).log2())
     }
 }
-
-/// Reason that a symbol observation stopped.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum EntropyCaptureStop {
-    /// A record or byte limit prevented the next record.
-    Limit,
-    /// The cancellation predicate returned true.
-    Cancelled,
-    /// The capture could not reserve record storage.
-    AllocationFailed,
-}
-
-/// Bounded entropy observations from one decoder scope.
-#[derive(Debug, Default)]
-#[non_exhaustive]
-pub struct EntropyCapture {
-    /// The recorded reads in decode order, from the observer's start ordinal.
-    pub symbols: Vec<EntropySymbol>,
-    /// Why capture stopped before the end of the scope, if applicable.
-    pub stopped: Option<EntropyCaptureStop>,
-    /// The observed scope's end ordinal.
-    pub end_ordinal: u64,
-    next_syntax: Option<EntropySyntax>,
-    scope_tag: Option<[u32; 4]>,
-}
-
 /// Record sink shared by an observing decoder and its temporary state copies.
 pub struct EntropyObserver {
     capture: Mutex<EntropyCapture>,
@@ -148,16 +85,13 @@ pub struct EntropyObserver {
     limit: usize,
     cancelled: Box<dyn Fn() -> bool + Send + Sync>,
 }
-
 impl std::fmt::Debug for EntropyObserver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EntropyObserver").finish_non_exhaustive()
     }
 }
-
 impl EntropyObserver {
-    /// Creates a sink bounded by the number and reserved storage of records.
-    #[must_use]
+    /// Creates a sink bounded by event count and reserved bytes.
     pub fn new(
         max_events: usize,
         max_bytes: usize,
@@ -170,22 +104,18 @@ impl EntropyObserver {
             cancelled: Box::new(cancelled),
         }
     }
-
-    /// Records only reads that begin at or after this scope ordinal.
+    /// Records only reads starting at or after `ordinal`.
     #[must_use]
     pub fn with_start(mut self, ordinal: u64) -> Self {
         self.start = ordinal;
         self
     }
-
     fn lock(&self) -> MutexGuard<'_, EntropyCapture> {
         self.capture
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
     /// Returns the observations after all decoder copies release this observer.
-    #[must_use]
     pub fn into_capture(self) -> EntropyCapture {
         self.capture
             .into_inner()
@@ -211,10 +141,9 @@ impl EntropyObserver {
         } else if capture.symbols.len() == self.limit {
             Some(EntropyCaptureStop::Limit)
         } else {
-            let current = capture.symbols.capacity();
-            let next = current.saturating_mul(2).max(16).min(self.limit);
-            if capture.symbols.len() != current
-                || capture.symbols.try_reserve_exact(next - current).is_ok()
+            let cur = capture.symbols.capacity();
+            let next = cur.saturating_mul(2).max(16).min(self.limit);
+            if capture.symbols.len() != cur || capture.symbols.try_reserve_exact(next - cur).is_ok()
             {
                 capture.symbols.push(event);
                 None
@@ -224,46 +153,44 @@ impl EntropyObserver {
         };
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::symbol::SymbolDecoder;
     #[test]
-    fn cdf_observation_precedes_each_adaptation() {
-        use crate::symbol::SymbolDecoder;
-        let mut decoder = SymbolDecoder::new(&[0x00, 0x80]).unwrap();
-        let observer = EntropyObserver::new(2, usize::MAX, || false);
-        let mut row = [16384, 0, 0];
-        decoder.with_entropy_observer(&observer, |scoped| {
+    fn observation_precedes_adaptation_and_estimates_bits() {
+        let (mut dec, obs, mut row) = (
+            SymbolDecoder::new(&[0x00, 0x80]).unwrap(),
+            EntropyObserver::new(2, usize::MAX, || false),
+            [16384, 0, 0],
+        );
+        dec.with_entropy_observer(&obs, |scoped| {
             assert_eq!(scoped.read_trusted(&mut row), 0);
             assert_eq!(row, [17408, 1 << CDF_COUNT_SHIFT, 0]);
             let mut copied = scoped.clone();
             assert_eq!(copied.read_trusted(&mut row), 0);
             *scoped = copied;
         });
-        let mut ordinary = SymbolDecoder::new(&[0x00, 0x80]).unwrap();
-        let mut ordinary_row = [16384, 0, 0];
+        let (mut ord, mut orow) = (SymbolDecoder::new(&[0x00, 0x80]).unwrap(), [16384, 0, 0]);
         for _ in 0..2 {
-            assert_eq!(ordinary.read_trusted(&mut ordinary_row), 0);
+            assert_eq!(ord.read_trusted(&mut orow), 0);
         }
-        assert_eq!(decoder.checkpoint(), ordinary.checkpoint());
-        assert_eq!(row, ordinary_row);
         assert_eq!(
-            decoder.read_trusted(&mut row),
-            ordinary.read_trusted(&mut ordinary_row)
+            (dec.checkpoint(), row, dec.read_trusted(&mut row)),
+            (ord.checkpoint(), orow, ord.read_trusted(&mut orow))
         );
-        assert_eq!(decoder.checkpoint(), ordinary.checkpoint());
-        let capture = observer.into_capture();
-        assert_eq!(capture.stopped, None);
-        assert_eq!(capture.end_ordinal, 2);
-        let first = capture.symbols[0].cdf.unwrap();
-        let second = capture.symbols[1].cdf.unwrap();
-        assert_eq!((first.cutoffs[0], first.adaptation_count), (16384, 0));
-        assert_eq!((second.cutoffs[0], second.adaptation_count), (17408, 1));
-    }
-    #[test]
-    fn entropy_estimate_uses_the_effective_interval() {
-        let mut symbol = EntropySymbol {
+        assert_eq!(dec.checkpoint(), ord.checkpoint());
+        let cap = obs.into_capture();
+        assert_eq!((cap.stopped, cap.end_ordinal), (None, 2));
+        let (c0, c1) = (cap.symbols[0].cdf.unwrap(), cap.symbols[1].cdf.unwrap());
+        assert_eq!(
+            (
+                (c0.cutoffs[0], c0.adaptation_count),
+                (c1.cutoffs[0], c1.adaptation_count)
+            ),
+            ((16384, 0), (17408, 1))
+        );
+        let mut s = EntropySymbol {
             ordinal: 0,
             syntax: None,
             scope_tag: None,
@@ -274,15 +201,15 @@ mod tests {
             range: 32768,
             interval: 8192,
         };
-        assert_eq!(symbol.estimated_bits(), Some(2.0));
-        symbol.interval = 32768;
-        assert_eq!(symbol.estimated_bits(), Some(0.0));
-        symbol.interval = 0;
-        assert_eq!(symbol.estimated_bits(), None);
-        symbol.interval = 65535;
-        assert_eq!(symbol.estimated_bits(), None);
-        symbol.coding = EntropyCoding::Unary;
-        symbol.bypass_bits = 5;
-        assert_eq!(symbol.estimated_bits(), Some(5.0));
+        assert_eq!(s.estimated_bits(), Some(2.0));
+        s.interval = 32768;
+        assert_eq!(s.estimated_bits(), Some(0.0));
+        s.interval = 0;
+        assert_eq!(s.estimated_bits(), None);
+        s.interval = 65535;
+        assert_eq!(s.estimated_bits(), None);
+        s.coding = EntropyCoding::Unary;
+        s.bypass_bits = 5;
+        assert_eq!(s.estimated_bits(), Some(5.0));
     }
 }

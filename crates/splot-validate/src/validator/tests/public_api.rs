@@ -5,7 +5,7 @@
 
 use super::*;
 
-fn coded_layer_errors(r: &ValidationReport) -> Vec<Option<u64>> {
+fn cl_errs(r: &ValidationReport) -> Vec<Option<u64>> {
     r.errors()
         .filter(|d| d.rule_id == "obu-order/temporal-unit-without-coded-layer")
         .map(|d| d.byte_offset.map(splot_core::span::ByteOffset::get))
@@ -15,23 +15,20 @@ fn coded_layer_errors(r: &ValidationReport) -> Vec<Option<u64>> {
 #[test]
 fn public_api_batch_1() {
     let r = validate(&[0x01, 0x08]);
-    assert_eq!(coded_layer_errors(&r), [Some(1)]);
+    assert_eq!(cl_errs(&r), [Some(1)]);
     assert_eq!(r.errors().count(), 1);
     assert_eq!(
-        coded_layer_errors(&validate(&ivf_stream(&[&[0x01, 0x08]]))),
+        cl_errs(&validate(&ivf_stream(&[&[0x01, 0x08]]))),
         [Some(45)]
     );
 
     let ho = obus![td(), annex_b_obu(0x04, &sequence_header_payload(0, 1))];
-    assert_eq!(coded_layer_errors(&validate(&ho)), []);
+    assert_eq!(cl_errs(&validate(&ho)), []);
     let mid = ho.len() as u64;
-    let mut data = obus![&ho, global_padding_stream(&[0x80]), &ho];
-    let trail = data.len() as u64;
-    data.extend(td());
-    assert_eq!(
-        coded_layer_errors(&validate(&data)),
-        [Some(mid + 1), Some(trail + 1)]
-    );
+    let mut d = obus![&ho, global_padding_stream(&[0x80]), &ho];
+    let trail = d.len() as u64;
+    d.extend(td());
+    assert_eq!(cl_errs(&validate(&d)), [Some(mid + 1), Some(trail + 1)]);
 
     let trunc = obus![
         ivf_stream(&[&[0x01, 0x08]]),
@@ -43,8 +40,8 @@ fn public_api_batch_1() {
     assert!(!r.is_conformant());
     assert_eq!(
         r.errors()
-            .find(|d| d.rule_id == "ivf/truncated-frame-payload")
-            .map(|d| d.byte_offset),
+            .find(|e| e.rule_id == "ivf/truncated-frame-payload")
+            .map(|e| e.byte_offset),
         Some(Some(splot_core::span::ByteOffset::new(trunc.len() as u64)))
     );
 
@@ -57,8 +54,8 @@ fn public_api_batch_1() {
     assert!(only_lacks_coded_layer(&r), "{r}");
     assert_eq!(
         r.warnings()
-            .find(|d| d.rule_id == "ivf/trailing-partial-frame-header")
-            .map(|d| d.byte_offset),
+            .find(|e| e.rule_id == "ivf/trailing-partial-frame-header")
+            .map(|e| e.byte_offset),
         Some(Some(
             splot_core::span::ByteOffset::new(partial.len() as u64)
         ))
@@ -71,8 +68,8 @@ fn public_api_cases_1() {
     assert!(!r.is_conformant());
     assert_eq!(
         r.errors()
-            .find(|d| d.rule_id == "bitstream/parse-error")
-            .map(|d| d.byte_offset),
+            .find(|e| e.rule_id == "bitstream/parse-error")
+            .map(|e| e.byte_offset),
         Some(Some(splot_core::span::ByteOffset::new(45)))
     );
 

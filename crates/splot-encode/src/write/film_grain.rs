@@ -1,16 +1,29 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The `film_grain_obu()` writer (AV2 v1.0.0 § 5.14, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-14`, and the `film_grain_model()` syntax § 5.18.10.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-10-2`) — the inverse of [`crate::headers::film_grain::parse_film_grain`].
+//! The `film_grain_obu()` writer (AV2 v1.0.0 § 5.14, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-14`, and the `film_grain_model()` syntax § 5.18.10.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-10-2`) — the inverse of [`splot_core::headers::film_grain::parse_film_grain`].
 
-use crate::headers::film_grain::{
-    CHROMA_FORMAT_400, FilmGrainModel, FilmGrainObu, FilmGrainScalingPoint, MAX_FILM_GRAIN,
-    chroma_subsampling,
+use splot_core::headers::film_grain::{
+    FilmGrainModel, FilmGrainObu, FilmGrainScalingPoint, MAX_FILM_GRAIN,
 };
-use crate::write::bit_writer::BitWriter;
+
+const CHROMA_FORMAT_420: u32 = 0;
+const CHROMA_FORMAT_400: u32 = 1;
 #[cfg(test)]
-use crate::write::error::WriteError;
-use crate::write::error::{WriteResult, err_fg as non_canonical, reject_fg};
+const CHROMA_FORMAT_444: u32 = 2;
+const CHROMA_FORMAT_422: u32 = 3;
+
+const fn chroma_subsampling(chroma_idc: u32) -> (bool, bool) {
+    match chroma_idc {
+        CHROMA_FORMAT_420 | CHROMA_FORMAT_400 => (true, true),
+        CHROMA_FORMAT_422 => (true, false),
+        _ => (false, false),
+    }
+}
+#[cfg(test)]
+use crate::write::guard::WriteError;
+use crate::write::guard::{WriteResult, err_fg as non_canonical, reject_fg};
+use splot_core::write::BitWriter;
 
 const UPDATE_FLAGS_BITS: u32 = 8;
 const NUM_POINTS_BITS: u32 = 4;
@@ -26,7 +39,7 @@ const SCAL_WIDTH_MAX: u32 = 8;
 const COEF_WIDTH_MIN: u32 = 5;
 const COEF_WIDTH_MAX: u32 = 8;
 
-/// Writes a `film_grain_obu()` body (AV2 v1.0.0 § 5.14), the inverse of [`crate::headers::film_grain::parse_film_grain`]. The OBU header and the `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
+/// Writes a `film_grain_obu()` body (AV2 v1.0.0 § 5.14), the inverse of [`splot_core::headers::film_grain::parse_film_grain`]. The OBU header and the `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
@@ -258,4 +271,5 @@ fn minimal_coeff_width(coeffs: &[i32]) -> Option<u32> {
 }
 
 #[cfg(test)]
-include!("film_grain_tests.rs");
+#[path = "film_grain_tests.rs"]
+mod film_grain_tests;

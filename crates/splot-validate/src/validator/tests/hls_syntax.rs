@@ -5,31 +5,24 @@
 
 use super::*;
 
-pub(in crate::validator::tests) fn msdo_syntax_bits(num_streams_minus_2: u32) -> Bits {
+pub(crate) fn msdo_syntax_bits(n_m2: u32) -> Bits {
     let mut b = Bits::default();
-    tbits! { b; f(num_streams_minus_2, 3), zeros(11), bit(1) }
-    b.zeros(16 * (num_streams_minus_2 as usize + 2) + 1);
+    tbits! { b; f(n_m2, 3), zeros(11), bit(1), zeros(16 * (n_m2 as usize + 2) + 1) }
     b
 }
-
-pub(in crate::validator::tests) fn msdo_payload(num_streams_minus_2: u32) -> Vec<u8> {
-    let mut b = msdo_syntax_bits(num_streams_minus_2);
+pub(crate) fn msdo_payload(n_m2: u32) -> Vec<u8> {
+    let mut b = msdo_syntax_bits(n_m2);
     b.bit(1);
     b.into_bytes()
 }
-
-pub(in crate::validator::tests) fn single_picture_seq_header_payload(
-    seg_present: bool,
-    tile_present: bool,
-    uniform: bool,
-) -> Vec<u8> {
+pub(crate) fn single_picture_seq_header_payload(seg: bool, tile: bool, uniform: bool) -> Vec<u8> {
     let mut b = Bits::default();
-    tbits! { b; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(0), uvlc(0), f(3, 4), f(3, 4), f(15, 4), f(7, 4), zeros(7), bit(u8::from(seg_present)) }
-    if seg_present {
+    tbits! { b; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(0), uvlc(0), f(3, 4), f(3, 4), f(15, 4), f(7, 4), zeros(7), bit(u8::from(seg)) }
+    if seg {
         b.zeros(25);
     }
-    tbits! { b; zeros(9), bit(1), zeros(13), bit(1), zeros(13), bit(u8::from(tile_present)) }
-    if tile_present {
+    tbits! { b; zeros(9), bit(1), zeros(13), bit(1), zeros(13), bit(u8::from(tile)) }
+    if tile {
         tbits! { b; bit(0), bit(u8::from(uniform)) }
     }
     tbits! { b; zeros(2), bit(1) }
@@ -43,46 +36,6 @@ fn hls_syntax_cases_1() {
     let rep = "hls/repeated-sequence-header-not-identical";
     let mut bad_trail = msdo_syntax_bits(0);
     bad_trail.raw("11");
-    check_cases(&[
-        (
-            obus![td(), td()],
-            "obu-order/duplicate-temporal-delimiter",
-            true,
-        ),
-        (obus![td(), &s0, &s0], rep, false),
-        (obus![td(), &s1, &s0], rep, true),
-        (
-            obus![td(), &s1, annex_b_obu(0x10, &[]), td(), &s0],
-            rep,
-            true,
-        ),
-        (
-            obus![
-                td(),
-                annex_b_obu_with_header(&layer_obu_header(20, 0, 0, 5), &msdo_payload(0))
-            ],
-            "msdo/non-global-layer-id",
-            true,
-        ),
-        (
-            obus![td(), annex_b_obu(0x50, &bad_trail.into_bytes())],
-            "trailing-bits/zero-bit-not-zero",
-            true,
-        ),
-    ]);
-    let r = validate(&obus![td(), annex_b_obu(0x50, &msdo_payload(3))]);
-    assert_err(&r, "msdo/too-many-streams");
-    assert_no_err(&r, "msdo/non-global-layer-id");
-    assert!(
-        !validate(&obus![td(), annex_b_obu(0x50, &msdo_payload(0))])
-            .errors()
-            .any(|d| d.rule_id.starts_with("trailing-bits/"))
-    );
-    check_cnt(&obus![td(), &s1, td(), &s0, td(), &s0], rep, 1);
-}
-
-#[test]
-fn hls_syntax_batch_1() {
     let stream = |clk_x| {
         obus![
             td(),
@@ -93,15 +46,31 @@ fn hls_syntax_batch_1() {
             annex_b_obu_with_header(&layer_obu_header(4, 0, 0, clk_x), &[])
         ]
     };
-    check_err(&stream(1), "hls/repeated-sequence-header-not-identical");
-    check_ok(&stream(0), "hls/repeated-sequence-header-not-identical");
-    let mut b = Bits::default();
-    tbits! { b; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(0), uvlc(0), f(3, 4), f(3, 4), f(15, 4), f(7, 4), bit(0) }
-    check_err(&annex_b_obu(0x04, &b.into_bytes()), "bitstream/parse-error");
+    chk_cases! {
+        "obu-order/duplicate-temporal-delimiter" => [td(), td()] => true;
+        rep =>
+            [td(), &s0, &s0] => false,
+            [td(), &s1, &s0] => true,
+            [td(), &s1, annex_b_obu(0x10, &[]), td(), &s0] => true,
+            [stream(1)] => true,
+            [stream(0)] => false;
+        "msdo/non-global-layer-id" => [td(), annex_b_obu_with_header(&layer_obu_header(20, 0, 0, 5), &msdo_payload(0))] => true;
+        "trailing-bits/zero-bit-not-zero" => [td(), annex_b_obu(0x50, &bad_trail.into_bytes())] => true;
+        "bitstream/parse-error" => [bits_obu!(0x04; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(0), uvlc(0), f(3, 4), f(3, 4), f(15, 4), f(7, 4), bit(0))] => true;
+    }
+    let r = validate(&obus![td(), annex_b_obu(0x50, &msdo_payload(3))]);
+    assert_err(&r, "msdo/too-many-streams");
+    assert_no_err(&r, "msdo/non-global-layer-id");
+    assert!(
+        !validate(&obus![td(), annex_b_obu(0x50, &msdo_payload(0))])
+            .errors()
+            .any(|d| d.rule_id.starts_with("trailing-bits/"))
+    );
+    chk!(cnt rep, 1; td(), &s1, td(), &s0, td(), &s0);
 }
 
 #[test]
-fn hls_syntax_batch_2() {
+fn hls_syntax_cases_2() {
     for uniform in [true, false] {
         let r = validate(&obus![
             td(),
@@ -116,10 +85,6 @@ fn hls_syntax_batch_2() {
         );
         assert!(conformant_apart_from_header_only_celu(&r), "{r}");
     }
-}
-
-#[test]
-fn hls_syntax_cases_2() {
     let mut p = single_picture_seq_header_payload(true, false, false);
     assert!(conformant_apart_from_header_only_celu(&validate(&obus![
         td(),
@@ -131,13 +96,8 @@ fn hls_syntax_cases_2() {
             .errors()
             .any(|d| d.rule_id.starts_with("trailing-bits/"))
     );
-    check_err(
-        &obus![td(), malformed_tail_mfh_obu(0, 0)],
-        "obu-header/extension-flag-not-zero",
-    );
-    let mut b = Bits::default();
-    tbits! { b; uvlc(16), uvlc(16), zeros(3) }
-    let r = validate(&obus![td(), annex_b_obu(0x0C, &b.into_bytes())]);
+    chk!(err "obu-header/extension-flag-not-zero"; td(), malformed_tail_mfh_obu(0, 0));
+    let r = validate(&obus![td(), bits_obu!(0x0C; uvlc(16), uvlc(16), zeros(3))]);
     assert_err(&r, "mfh/seq-header-id-out-of-range");
     assert_err(&r, "mfh/id-out-of-range");
 }

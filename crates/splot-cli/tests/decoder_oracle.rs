@@ -7,14 +7,14 @@
 
 #[path = "decoder_oracle/atlas.rs"]
 mod atlas;
+mod common;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde::Deserialize;
-mod common;
 use common::sha256_hex;
+use serde::Deserialize;
 use splot_core::stream_reader::{StreamUnit, TemporalUnitReader};
 use splot_decode::{
     DataProps, DecodeContext, DecodeOptions, DecodeRuntimeConfig, Decoder, DecoderSettings,
@@ -23,7 +23,6 @@ use splot_decode::{
 use splot_parallel::ThreadCount;
 
 const THREAD_LEGS: [usize; 2] = [1, 8];
-
 const SB256_INTRA_FIXTURE: &[u8] =
     include_bytes!("../../../tests/conformance/vectors/valid/syn-sb256-intra-129x16-q180.ivf");
 const SB256_INTRA_IVF_SHA256: &str =
@@ -57,7 +56,6 @@ struct Manifest {
     #[serde(default)]
     fixture: Vec<Fixture>,
 }
-
 #[derive(Deserialize)]
 struct Fixture {
     id: String,
@@ -71,83 +69,67 @@ fn repo_root() -> PathBuf {
         .canonicalize()
         .expect("repo root")
 }
-
-fn decode_raw(bytes: &[u8], threads: usize) -> splot_decode::Result<Vec<u8>> {
-    decode_raw_with(bytes, threads, &DecodeOptions::default())
-}
-
 fn decode_raw_with(
     bytes: &[u8],
     threads: usize,
     options: &DecodeOptions,
 ) -> splot_decode::Result<Vec<u8>> {
-    let ctx = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(threads)))
-        .expect("decode context");
+    let ctx =
+        DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(threads))).expect("ctx");
     let mut out = Vec::new();
     ctx.decode_raw_bytes(bytes, *options, &mut out)?;
     Ok(out)
 }
-
 fn decode_streaming(bytes: &[u8], threads: usize) -> splot_decode::Result<Vec<u8>> {
-    let mut decoder =
-        Decoder::new(DecoderSettings::default().with_threads(ThreadCount::from(threads)))?;
-    let mut out = Vec::new();
-    let mut reader = TemporalUnitReader::new(bytes);
+    let (mut dec, mut out, mut reader) = (
+        Decoder::new(DecoderSettings::default().with_threads(ThreadCount::from(threads)))?,
+        Vec::new(),
+        TemporalUnitReader::new(bytes),
+    );
+    let mut drain = |d: &mut Decoder| -> splot_decode::Result<()> {
+        while let Some(pic) = d.get_picture()? {
+            append_raw(&pic, &mut out);
+        }
+        Ok(())
+    };
     while let Some(unit) = reader.next_unit().expect("IVF record") {
         let StreamUnit::IvfFrame { payload, .. } = unit else {
             continue;
         };
-        while decoder.send_data(payload, DataProps::default())? == SendStatus::Full {
-            while let Some(picture) = decoder.get_picture()? {
-                append_raw(&picture, &mut out);
-            }
+        while dec.send_data(payload, DataProps::default())? == SendStatus::Full {
+            drain(&mut dec)?;
         }
-        while let Some(picture) = decoder.get_picture()? {
-            append_raw(&picture, &mut out);
-        }
+        drain(&mut dec)?;
     }
-    decoder.drain();
-    while let Some(picture) = decoder.get_picture()? {
-        append_raw(&picture, &mut out);
-    }
+    dec.drain();
+    drain(&mut dec)?;
     Ok(out)
 }
-
 fn append_raw(picture: &Picture, out: &mut Vec<u8>) {
     for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
         match picture.plane(plane) {
-            Some(PictureSamples::Eight(plane)) => {
-                plane
-                    .visible_rows()
-                    .for_each(|row| out.extend_from_slice(row));
+            Some(PictureSamples::Eight(p)) => {
+                p.visible_rows().for_each(|r| out.extend_from_slice(r));
             }
-            Some(PictureSamples::Ten(plane)) => plane
+            Some(PictureSamples::Ten(p)) => p
                 .visible_rows()
                 .flatten()
-                .for_each(|sample| out.extend_from_slice(&sample.to_le_bytes())),
+                .for_each(|s| out.extend_from_slice(&s.to_le_bytes())),
             None => {}
         }
     }
 }
-
 fn check_fixture(vectors: &Path, fx: &Fixture, threads: usize) {
     let bytes = std::fs::read(vectors.join(format!("{}.ivf", fx.id)))
         .unwrap_or_else(|e| panic!("read {}.ivf: {e}", fx.id));
     assert_eq!(sha256_hex(&bytes), fx.ivf_sha256, "{} ivf hash", fx.id);
-    let raw = decode_raw(&bytes, threads)
-        .unwrap_or_else(|e| panic!("{} failed to decode at {threads} threads: {e}", fx.id));
-    assert_eq!(
-        sha256_hex(&raw),
-        fx.avm_raw_sha256,
-        "{} != AVM oracle at {threads} threads",
-        fx.id
-    );
+    let raw = decode_raw_with(&bytes, threads, &DecodeOptions::default())
+        .unwrap_or_else(|e| panic!("{} failed at {threads}t: {e}", fx.id));
     let streamed = decode_streaming(&bytes, threads)
-        .unwrap_or_else(|e| panic!("{} failed to stream at {threads} threads: {e}", fx.id));
-    assert_eq!(
-        sha256_hex(&streamed),
-        fx.avm_raw_sha256,
-        "{} streamed != AVM oracle at {threads} threads",
+        .unwrap_or_else(|e| panic!("{} stream failed at {threads}t: {e}", fx.id));
+    assert!(
+        sha256_hex(&raw) == fx.avm_raw_sha256 && sha256_hex(&streamed) == fx.avm_raw_sha256,
+        "{} != AVM oracle at {threads}t",
         fx.id
     );
 }
@@ -155,22 +137,22 @@ fn check_fixture(vectors: &Path, fx: &Fixture, threads: usize) {
 #[test]
 fn decoder_oracle_corpus_matches_manifest() {
     let root = repo_root();
-    let manifest_text = std::fs::read_to_string(root.join("tests/conformance/decoder-oracle.toml"))
-        .expect("read decoder-oracle.toml");
-    let manifest: Manifest = toml::from_str(&manifest_text).expect("parse decoder-oracle.toml");
-    assert_eq!(manifest.schema_version, 2, "decoder oracle schema");
+    let manifest: Manifest = toml::from_str(
+        &std::fs::read_to_string(root.join("tests/conformance/decoder-oracle.toml")).expect("read"),
+    )
+    .expect("parse");
     let vectors = root.join(&manifest.vectors_dir);
-    assert!(!manifest.fixture.is_empty(), "manifest has no fixtures");
-    let mut ids: BTreeSet<&str> = BTreeSet::new();
+    assert!(manifest.schema_version == 2 && !manifest.fixture.is_empty());
+    let mut ids = BTreeSet::new();
     for fx in &manifest.fixture {
-        assert!(ids.insert(&fx.id), "duplicate fixture id {}", fx.id);
+        assert!(ids.insert(fx.id.as_str()), "duplicate {}", fx.id);
     }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     for threads in THREAD_LEGS {
         let next = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
+        std::thread::scope(|s| {
             for _ in 0..(cores / threads).max(1) {
-                scope.spawn(|| {
+                s.spawn(|| {
                     while let Some(fx) = manifest.fixture.get(next.fetch_add(1, Ordering::Relaxed))
                     {
                         check_fixture(&vectors, fx, threads);
@@ -179,7 +161,7 @@ fn decoder_oracle_corpus_matches_manifest() {
             }
         });
     }
-    let orphans: Vec<String> = std::fs::read_dir(&vectors)
+    let orphans: Vec<_> = std::fs::read_dir(&vectors)
         .into_iter()
         .flatten()
         .flatten()
@@ -193,49 +175,57 @@ fn decoder_oracle_corpus_matches_manifest() {
         "valid .ivf missing from manifest: {orphans:?}"
     );
 }
-
 #[test]
 fn sequence_sb256_intra_uses_effective_sb128_at_serial_and_parallel_widths() {
     assert_eq!(sha256_hex(SB256_INTRA_FIXTURE), SB256_INTRA_IVF_SHA256);
     for threads in THREAD_LEGS {
-        let raw = decode_raw(SB256_INTRA_FIXTURE, threads)
-            .unwrap_or_else(|error| panic!("SB256 intra failed at {threads} threads: {error}"));
-        assert_eq!(sha256_hex(&raw), SB256_INTRA_RAW_SHA256);
+        assert_eq!(
+            sha256_hex(
+                &decode_raw_with(SB256_INTRA_FIXTURE, threads, &DecodeOptions::default())
+                    .unwrap_or_else(|e| panic!("{threads}t: {e}"))
+            ),
+            SB256_INTRA_RAW_SHA256
+        );
     }
-    let truncated = &SB256_INTRA_FIXTURE[..SB256_INTRA_FIXTURE.len() - 1];
     assert!(matches!(
-        decode_raw(truncated, 8),
+        decode_raw_with(
+            &SB256_INTRA_FIXTURE[..SB256_INTRA_FIXTURE.len() - 1],
+            8,
+            &DecodeOptions::default()
+        ),
         Err(splot_decode::DecodeError::MalformedSource { .. })
     ));
 }
-
 #[test]
 fn skipped_film_grain_output_matches_avmdec_skip_film_grain() {
     let options = DecodeOptions::default().with_skip_film_grain(true);
-    for (fixture, skipped_sha256) in FILM_GRAIN_SKIPPED {
+    for (fixture, sha) in FILM_GRAIN_SKIPPED {
         for threads in THREAD_LEGS {
-            let raw = decode_raw_with(fixture, threads, &options)
-                .unwrap_or_else(|error| panic!("film grain failed at {threads} threads: {error}"));
-            assert_eq!(sha256_hex(&raw), skipped_sha256);
+            assert_eq!(
+                sha256_hex(
+                    &decode_raw_with(fixture, threads, &options)
+                        .unwrap_or_else(|e| panic!("{threads}t: {e}"))
+                ),
+                sha
+            );
         }
     }
 }
-
 #[test]
 fn truncated_tile_payload_settles_at_every_width() {
-    let root = repo_root();
     let bytes = std::fs::read(
-        root.join("tests/conformance/vectors/valid/syn-4frame-mono-inter-256x128.ivf"),
+        repo_root().join("tests/conformance/vectors/valid/syn-4frame-mono-inter-256x128.ivf"),
     )
-    .expect("read fixture");
-    let full = decode_raw(&bytes, 1).expect("intact stream decodes");
-    assert!(!full.is_empty(), "fixture produced no samples");
+    .expect("read");
+    let full = decode_raw_with(&bytes, 1, &DecodeOptions::default()).expect("full");
+    assert!(!full.is_empty());
     for cut in [bytes.len() / 3, bytes.len() / 2, bytes.len() * 3 / 4] {
         for threads in THREAD_LEGS {
-            let outcome = decode_raw(&bytes[..cut], threads);
             assert!(
-                outcome.map_or(0, |raw| raw.len()) < full.len(),
-                "truncation at {cut} bytes decoded a whole stream at {threads} threads",
+                decode_raw_with(&bytes[..cut], threads, &DecodeOptions::default())
+                    .map_or(0, |r| r.len())
+                    < full.len(),
+                "{cut} @ {threads}t"
             );
         }
     }

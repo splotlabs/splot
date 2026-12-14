@@ -855,7 +855,6 @@ mod film_grain_layer_tests {
     use splot_core::bitio::BitReader;
     use splot_core::headers::sequence::parse_sequence_header;
     use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
-    use splot_core::write::{BitWriter, write_film_grain};
 
     const FGM_FIXTURE: &[u8] =
         include_bytes!("../../../../tests/conformance/vectors/valid/syn-filmgrain-intra-64x64.ivf");
@@ -887,16 +886,15 @@ mod film_grain_layer_tests {
         slots.update_from_obu(obu, &seq).unwrap();
         let first = snap(&slots);
         let original = (*first.model).clone();
-        let mut parsed =
-            splot_core::headers::parse_film_grain(&mut BitReader::new(obu.payload, obu.offset))
-                .unwrap();
-        parsed
-            .models
-            .iter_mut()
-            .for_each(|u| u.model.overlap_flag ^= true);
-        let mut w = BitWriter::new();
-        write_film_grain(&mut w, &parsed).unwrap();
-        let bytes = w.into_bytes();
+        let mut bytes = obu.payload.to_vec();
+        let trail_bit = bytes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, &b)| (b != 0).then(|| i * 8 + (7 - b.trailing_zeros() as usize)))
+            .unwrap();
+        let target = trail_bit - 1 - usize::from(obu.header.obu_type.is_extensible_obu());
+        bytes[target / 8] ^= 1u8 << (7 - (target % 8));
         slots
             .update_from_obu(
                 ObuEnvelope {

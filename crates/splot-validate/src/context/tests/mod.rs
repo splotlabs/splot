@@ -3,24 +3,26 @@
 
 //! Unit tests for validator-context helper state.
 
-use splot_core::bitio::BitReader;
-use splot_core::headers::sequence::{MLayerDependencyMap, TLayerDependencyMap};
-use splot_core::hls::parse_msdo;
-use splot_core::span::ByteOffset;
-use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
-use splot_core::write::BitWriter;
+use splot_core::{
+    bitio::BitReader,
+    headers::sequence::{MLayerDependencyMap, TLayerDependencyMap},
+    hls::parse_msdo,
+    span::ByteOffset,
+    types::{EmbeddedLayerId, TemporalLayerId},
+    write::BitWriter,
+};
 
 use super::{
     CmvsState, CmvsTracker, MsdoObservation, MsdoObserver, ValidationReport,
     mlayer_closure_violation, tlayer_closure_violation,
 };
 
-fn msdo_bytes_uneven(prof: u8, lvl: u8, tier: u8, n_m2: u8, large_idc: Option<u8>) -> Vec<u8> {
+fn msdo(p: u8, l: u8, t: u8, n_m2: u8, large: Option<u8>) -> Vec<u8> {
     let mut b = BitWriter::new();
-    for (v, w) in [(n_m2, 3), (prof, 5), (lvl, 5), (tier, 1)] {
+    for (v, w) in [(n_m2, 3), (p, 5), (l, 5), (t, 1)] {
         b.write_bits(u32::from(v), w).unwrap();
     }
-    match large_idc {
+    match large {
         None => b.write_bits(1, 1).unwrap(),
         Some(idc) => {
             b.write_bits(0, 1).unwrap();
@@ -33,61 +35,9 @@ fn msdo_bytes_uneven(prof: u8, lvl: u8, tier: u8, n_m2: u8, large_idc: Option<u8
     b.write_bits(0, 1).unwrap();
     b.into_bytes()
 }
-
-fn msdo_bytes(prof: u8, lvl: u8, tier: u8, n_m2: u8) -> Vec<u8> {
-    msdo_bytes_uneven(prof, lvl, tier, n_m2, None)
+fn obs(o: &mut MsdoObserver, bytes: &[u8]) -> MsdoObservation {
+    o.observe(&parse_msdo(&mut BitReader::new(bytes, ByteOffset::new(0))).unwrap())
 }
-
-fn obs(observer: &mut MsdoObserver, bytes: &[u8]) -> MsdoObservation {
-    let mut r = BitReader::new(bytes, ByteOffset::new(0));
-    observer.observe(&parse_msdo(&mut r).unwrap())
-}
-
-#[test]
-fn msdo_observer_reports_first_then_unchanged() {
-    let mut o = MsdoObserver::default();
-    assert_eq!(obs(&mut o, &msdo_bytes(1, 2, 0, 1)), MsdoObservation::First);
-    assert_eq!(
-        obs(&mut o, &msdo_bytes(1, 2, 0, 1)),
-        MsdoObservation::Unchanged
-    );
-}
-
-#[test]
-fn msdo_observer_detects_each_condition_two_key_field_change() {
-    let base = msdo_bytes(1, 2, 0, 1);
-    for ch in [
-        msdo_bytes(2, 2, 0, 1),
-        msdo_bytes(1, 3, 0, 1),
-        msdo_bytes(1, 2, 1, 1),
-        msdo_bytes(1, 2, 0, 2),
-        msdo_bytes_uneven(1, 2, 0, 1, Some(0)),
-    ] {
-        let mut o = MsdoObserver::default();
-        assert_eq!(obs(&mut o, &base), MsdoObservation::First);
-        assert_eq!(obs(&mut o, &ch), MsdoObservation::Changed);
-    }
-    let mut o = MsdoObserver::default();
-    assert_eq!(
-        obs(&mut o, &msdo_bytes_uneven(1, 2, 0, 1, Some(1))),
-        MsdoObservation::First
-    );
-    assert_eq!(
-        obs(&mut o, &msdo_bytes_uneven(1, 2, 0, 1, Some(2))),
-        MsdoObservation::Changed
-    );
-}
-
-#[test]
-fn msdo_observer_ignores_non_key_field_changes() {
-    let mut o = MsdoObserver::default();
-    assert_eq!(obs(&mut o, &msdo_bytes(0, 0, 0, 0)), MsdoObservation::First);
-    assert_eq!(
-        obs(&mut o, &msdo_bytes(0, 0, 0, 0)),
-        MsdoObservation::Unchanged
-    );
-}
-
 fn step(t: &mut CmvsTracker, clk: bool, m: Option<MsdoObservation>, lcr: bool) -> CmvsState {
     if clk {
         t.note_clk();
@@ -103,151 +53,126 @@ fn step(t: &mut CmvsTracker, clk: bool, m: Option<MsdoObservation>, lcr: bool) -
     t.state()
 }
 
+macro_rules! cmvs_tests {
+    ($($name:ident => $(($clk:expr, $m:expr, $lcr:expr) -> $st:ident),+;)*) => {
+        $(#[test] fn $name() {
+            let mut t = CmvsTracker::default();
+            $(assert_eq!(step(&mut t, $clk, $m, $lcr), CmvsState::$st);)+
+        })*
+    };
+}
+
+const F: Option<MsdoObservation> = Some(MsdoObservation::First);
+const C: Option<MsdoObservation> = Some(MsdoObservation::Changed);
+const U: Option<MsdoObservation> = Some(MsdoObservation::Unchanged);
+
+cmvs_tests! {
+    cmvs_begin_condition_1_clk_plus_msdo_enters_inside => (true, F, false) -> Inside;
+    cmvs_begin_condition_2_changed_msdo_keeps_inside => (true, F, false) -> Inside, (true, C, false) -> Inside, (true, U, false) -> Inside;
+    cmvs_begin_condition_3_global_lcr_only_is_unknown => (true, None, true) -> Unknown;
+    cmvs_end_condition_2_clk_without_msdo_exits_inside => (true, F, false) -> Inside, (true, None, false) -> Outside;
+    cmvs_end_condition_2_with_global_lcr_is_unknown => (true, F, false) -> Inside, (true, None, true) -> Unknown;
+    cmvs_inside_continues_across_non_boundary_tu => (true, F, false) -> Inside, (false, None, false) -> Inside;
+    cmvs_no_clk_temporal_unit_does_not_begin => (false, F, false) -> Outside;
+    cmvs_unknown_is_conservative_and_persists => (true, None, true) -> Unknown, (false, None, false) -> Unknown, (true, F, false) -> Inside;
+}
+
 #[test]
 fn cmvs_starts_outside() {
     assert_eq!(CmvsTracker::default().state(), CmvsState::Outside);
 }
 #[test]
-fn cmvs_begin_condition_1_clk_plus_msdo_enters_inside() {
+fn msdo_observer_reports_first_then_unchanged() {
+    let mut o = MsdoObserver::default();
     assert_eq!(
-        step(
-            &mut CmvsTracker::default(),
-            true,
-            Some(MsdoObservation::First),
-            false
+        (
+            obs(&mut o, &msdo(1, 2, 0, 1, None)),
+            obs(&mut o, &msdo(1, 2, 0, 1, None))
         ),
-        CmvsState::Inside
+        (MsdoObservation::First, MsdoObservation::Unchanged)
     );
 }
 #[test]
-fn cmvs_begin_condition_2_changed_msdo_keeps_inside() {
-    let mut t = CmvsTracker::default();
-    for m in [
-        MsdoObservation::First,
-        MsdoObservation::Changed,
-        MsdoObservation::Unchanged,
+fn msdo_observer_detects_each_condition_two_key_field_change() {
+    let base = msdo(1, 2, 0, 1, None);
+    for ch in [
+        msdo(2, 2, 0, 1, None),
+        msdo(1, 3, 0, 1, None),
+        msdo(1, 2, 1, 1, None),
+        msdo(1, 2, 0, 2, None),
+        msdo(1, 2, 0, 1, Some(0)),
     ] {
-        assert_eq!(step(&mut t, true, Some(m), false), CmvsState::Inside);
+        let mut o = MsdoObserver::default();
+        assert_eq!(
+            (obs(&mut o, &base), obs(&mut o, &ch)),
+            (MsdoObservation::First, MsdoObservation::Changed)
+        );
     }
-}
-#[test]
-fn cmvs_begin_condition_3_global_lcr_only_is_unknown() {
+    let mut o = MsdoObserver::default();
     assert_eq!(
-        step(&mut CmvsTracker::default(), true, None, true),
-        CmvsState::Unknown
-    );
-}
-#[test]
-fn cmvs_end_condition_2_clk_without_msdo_exits_inside() {
-    let mut t = CmvsTracker::default();
-    assert_eq!(
-        step(&mut t, true, Some(MsdoObservation::First), false),
-        CmvsState::Inside
-    );
-    assert_eq!(step(&mut t, true, None, false), CmvsState::Outside);
-}
-#[test]
-fn cmvs_end_condition_2_with_global_lcr_is_unknown() {
-    let mut t = CmvsTracker::default();
-    assert_eq!(
-        step(&mut t, true, Some(MsdoObservation::First), false),
-        CmvsState::Inside
-    );
-    assert_eq!(step(&mut t, true, None, true), CmvsState::Unknown);
-}
-#[test]
-fn cmvs_inside_continues_across_non_boundary_tu() {
-    let mut t = CmvsTracker::default();
-    assert_eq!(
-        step(&mut t, true, Some(MsdoObservation::First), false),
-        CmvsState::Inside
-    );
-    assert_eq!(step(&mut t, false, None, false), CmvsState::Inside);
-}
-#[test]
-fn cmvs_no_clk_temporal_unit_does_not_begin() {
-    assert_eq!(
-        step(
-            &mut CmvsTracker::default(),
-            false,
-            Some(MsdoObservation::First),
-            false
+        (
+            obs(&mut o, &msdo(1, 2, 0, 1, Some(1))),
+            obs(&mut o, &msdo(1, 2, 0, 1, Some(2)))
         ),
-        CmvsState::Outside
+        (MsdoObservation::First, MsdoObservation::Changed)
     );
 }
 #[test]
-fn cmvs_unknown_is_conservative_and_persists() {
-    let mut t = CmvsTracker::default();
-    assert_eq!(step(&mut t, true, None, true), CmvsState::Unknown);
-    assert_eq!(step(&mut t, false, None, false), CmvsState::Unknown);
+fn msdo_observer_ignores_non_key_field_changes() {
+    let mut o = MsdoObserver::default();
     assert_eq!(
-        step(&mut t, true, Some(MsdoObservation::First), false),
-        CmvsState::Inside
-    );
-}
-#[test]
-fn mlayer_closure_violation_reports_missing_required_dependency() {
-    assert_eq!(
-        mlayer_closure_violation(
-            0b10,
-            MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(1))
+        (
+            obs(&mut o, &msdo(0, 0, 0, 0, None)),
+            obs(&mut o, &msdo(0, 0, 0, 0, None))
         ),
-        Some((1, 0))
+        (MsdoObservation::First, MsdoObservation::Unchanged)
     );
 }
 #[test]
-fn mlayer_closure_violation_accepts_closed_and_independent_masks() {
-    let map = MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(1));
-    for mask in [0b11, 0b01, 0b1000_0000] {
-        assert_eq!(mlayer_closure_violation(mask, map), None);
-    }
-}
-#[test]
-fn tlayer_closure_violation_reports_missing_required_dependency() {
-    let map = TLayerDependencyMap::default_for(
-        TemporalLayerId::from_bits(1),
-        EmbeddedLayerId::from_bits(1),
-    );
-    assert_eq!(tlayer_closure_violation(0, 0b10, &map), Some((1, 0)));
-}
-#[test]
-fn tlayer_closure_violation_accepts_closed_masks_and_out_of_range_layers() {
-    let map = TLayerDependencyMap::default_for(
-        TemporalLayerId::from_bits(1),
-        EmbeddedLayerId::from_bits(1),
-    );
-    for (m, mask) in [(0, 0b11), (0, 0b01), (5, 0b10)] {
-        assert_eq!(tlayer_closure_violation(m, mask, &map), None);
-    }
-}
-#[test]
-fn repeated_headers_replace_the_same_id_only_in_their_layer()
--> Result<(), Box<dyn std::error::Error>> {
+fn closure_and_layer_replacement() -> Result<(), Box<dyn std::error::Error>> {
     use super::{ValidationOptions, ValidatorContext};
-    use splot_core::annexb::parse_annex_b_obus;
-    use splot_core::headers::sequence::SequenceHeaderId;
-    use splot_core::types::{ExtendedLayerId, ObuType};
+    use splot_core::{
+        annexb::parse_annex_b_obus,
+        headers::sequence::SequenceHeaderId,
+        types::{ExtendedLayerId, ObuType},
+    };
+    let mmap = MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(1));
+    assert_eq!(mlayer_closure_violation(0b10, mmap), Some((1, 0)));
+    for m in [0b11, 0b01, 0b1000_0000] {
+        assert_eq!(mlayer_closure_violation(m, mmap), None);
+    }
+    let tmap = TLayerDependencyMap::default_for(
+        TemporalLayerId::from_bits(1),
+        EmbeddedLayerId::from_bits(1),
+    );
+    assert_eq!(tlayer_closure_violation(0, 0b10, &tmap), Some((1, 0)));
+    for (m, mask) in [(0, 0b11), (0, 0b01), (5, 0b10)] {
+        assert_eq!(tlayer_closure_violation(m, mask, &tmap), None);
+    }
     let obus = parse_annex_b_obus(include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-xlayer-independent-reset-8bit.obu"
     ))?;
     let (mut ctx, mut report, opts) = (
         ValidatorContext::default(),
-        ValidationReport::default(),
+        ValidationReport::new(),
         ValidationOptions::default(),
     );
     for _ in 0..4 {
         for obu in &obus {
-            let mut parsed = crate::checks::ParsedObuPayload::parse(obu);
-            ctx.observe_obu(obu, &mut parsed, &opts, &mut report);
+            ctx.observe_obu(
+                obu,
+                &mut crate::checks::ParsedObuPayload::parse(obu),
+                &opts,
+                &mut report,
+            );
         }
     }
     assert_eq!(ctx.hls.layers.iter().flatten().count(), 2);
     for layer in [3, 7] {
-        let xlayer = ExtendedLayerId::from_bits(layer);
+        let x = ExtendedLayerId::from_bits(layer);
         assert_eq!(
             ctx.hls
-                .layer(xlayer)
+                .layer(x)
                 .ok_or("missing")?
                 .sequences
                 .iter()
@@ -257,12 +182,12 @@ fn repeated_headers_replace_the_same_id_only_in_their_layer()
         );
         let stored = ctx
             .hls
-            .sequence(xlayer, SequenceHeaderId::try_new(0).ok_or("bad id")?)
+            .sequence(x, SequenceHeaderId::try_new(0).ok_or("bad id")?)
             .ok_or("missing")?;
         let last = obus
             .iter()
             .rfind(|o| {
-                o.header.extended_layer_id == xlayer && o.header.obu_type == ObuType::SequenceHeader
+                o.header.extended_layer_id == x && o.header.obu_type == ObuType::SequenceHeader
             })
             .ok_or("missing")?;
         assert_eq!(stored.offset, Some(last.offset));

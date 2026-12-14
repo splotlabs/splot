@@ -532,9 +532,8 @@ mod tests {
         );
         assert!(matches!(rc.read_bits(1), Err(Error::UnexpectedEof { .. })));
 
-        let mut raw = reader_at_zero(&[0xF1, 0x23, 0x45]);
+        let (mut raw, mut field) = (reader_at_zero(&[0xF1, 0x23, 0x45]), [0; 2]);
         assert_eq!(raw.read_bits_u8(4).unwrap(), 0xF);
-        let mut field = [0; 2];
         raw.read_raw_bytes(2, |i, b| field[i] = b).unwrap();
         assert_eq!((field, raw.read_bits_u8(4).unwrap()), ([0x12, 0x34], 5));
 
@@ -562,30 +561,29 @@ mod tests {
         ));
         assert_eq!(wide.byte_offset(), ByteOffset::new(0));
 
-        let mut sub_parent = BitReader::new(&[0x11, 0x22, 0x33, 0x44], ByteOffset::new(10));
-        let mut sub = sub_parent.take_bytes(2).unwrap();
+        let mut sp = BitReader::new(&[0x11, 0x22, 0x33, 0x44], ByteOffset::new(10));
+        let mut sub = sp.take_bytes(2).unwrap();
         assert_eq!(
             (
-                sub_parent.byte_offset(),
+                sp.byte_offset(),
                 sub.byte_offset(),
                 sub.read_bits_u8(8).unwrap(),
                 sub.read_bits_u8(8).unwrap()
             ),
             (ByteOffset::new(12), ByteOffset::new(10), 0x11, 0x22)
         );
-        assert!(matches!(
-            sub.read_bits_u8(8),
-            Err(Error::UnexpectedEof { .. })
-        ));
-        assert_eq!(sub_parent.read_bits_u8(8).unwrap(), 0x33);
+        assert!(
+            matches!(sub.read_bits_u8(8), Err(Error::UnexpectedEof { .. }))
+                && sp.read_bits_u8(8).unwrap() == 0x33
+        );
 
-        let mut zparent = reader_at_zero(&[0xAB]);
-        let mut zsub = zparent.take_bytes(0).unwrap();
+        let mut zp = reader_at_zero(&[0xAB]);
+        let mut zsub = zp.take_bytes(0).unwrap();
         assert!(
             zsub.remaining_bits() == 0
                 && matches!(zsub.read_bit(), Err(Error::UnexpectedEof { .. }))
+                && zp.read_bits_u8(8).unwrap() == 0xAB
         );
-        assert_eq!(zparent.read_bits_u8(8).unwrap(), 0xAB);
 
         let mut short = reader_at_zero(&[0x01, 0x02]);
         assert!(
@@ -593,43 +591,35 @@ mod tests {
                 && short.byte_offset() == ByteOffset::new(0)
         );
 
-        let mut ok_align = reader_at_zero(&[0b1000_0000]);
-        ok_align.read_bit().unwrap();
-        ok_align.byte_align_zero().unwrap();
-        assert!(ok_align.is_byte_aligned());
-        let mut bad_align = reader_at_zero(&[0b1100_0000]);
-        bad_align.read_bit().unwrap();
+        let mut ok_a = reader_at_zero(&[0b1000_0000]);
+        ok_a.read_bit().unwrap();
+        ok_a.byte_align_zero().unwrap();
+        assert!(ok_a.is_byte_aligned());
+        let mut bad_a = reader_at_zero(&[0b1100_0000]);
+        bad_a.read_bit().unwrap();
         assert!(matches!(
-            bad_align.byte_align_zero(),
+            bad_a.byte_align_zero(),
             Err(Error::InvalidByteAlignment { .. })
         ));
     }
 
     #[test]
     fn descriptor_uvlc_svlc_leb128_ns_rg_su_vectors() {
-        for (b, exp) in [(0b1000_0000, 0), (0b0100_0000, 1), (0b0110_0000, 2)] {
+        for (b, exp) in [(0x80, 0), (0x40, 1), (0x60, 2)] {
             assert_eq!(reader_at_zero(&[b]).read_uvlc().unwrap(), exp);
         }
-        assert!(matches!(
-            reader_at_zero(&[]).read_uvlc(),
-            Err(Error::UnexpectedEof { .. })
-        ));
-        assert!(matches!(
-            reader_at_zero(&[0x00]).read_uvlc(),
-            Err(Error::UnexpectedEof { .. })
-        ));
+        for eof in [&[][..], &[0x00]] {
+            assert!(matches!(
+                reader_at_zero(eof).read_uvlc(),
+                Err(Error::UnexpectedEof { .. })
+            ));
+        }
         assert!(matches!(
             reader_at_zero(&[0; 4]).read_uvlc(),
             Err(Error::InvalidUvlc { .. })
         ));
 
-        for (b, exp) in [
-            (0b1000_0000, 0),
-            (0b0100_0000, 1),
-            (0b0110_0000, -1),
-            (0b0010_0000, 2),
-            (0b0010_1000, -2),
-        ] {
+        for (b, exp) in [(0x80, 0), (0x40, 1), (0x60, -1), (0x20, 2), (0x28, -2)] {
             assert_eq!(reader_at_zero(&[b]).read_svlc().unwrap(), exp);
         }
         assert!(matches!(
@@ -643,9 +633,9 @@ mod tests {
 
         for (bytes, exp, off) in [
             (&[0x00u8][..], 0, 1),
-            (&[0x7F][..], 127, 1),
-            (&[0x80, 0x01][..], 128, 2),
-            (&[0xE5, 0x8E, 0x26][..], 624_485, 3),
+            (&[0x7F], 127, 1),
+            (&[0x80, 0x01], 128, 2),
+            (&[0xE5, 0x8E, 0x26], 624_485, 3),
         ] {
             let mut r = reader_at_zero(bytes);
             assert_eq!(
@@ -678,10 +668,10 @@ mod tests {
         );
 
         for (bytes, exp) in [
-            (&[0b0100_0000u8][..], 2),
-            (&[0b1011_0000][..], 7),
-            (&[0][..], 0),
-            (&[0xFF, 0xFF, 0xFF, 0xFE, 0xC0][..], 127),
+            (&[0x40u8][..], 2),
+            (&[0xB0], 7),
+            (&[0], 0),
+            (&[0xFF, 0xFF, 0xFF, 0xFE, 0xC0], 127),
         ] {
             assert_eq!(reader_at_zero(bytes).read_rg(2).unwrap(), exp);
         }
@@ -703,14 +693,14 @@ mod tests {
 
         for (bytes, w, exp) in [
             (&[0x00u8][..], 1, 0),
-            (&[0x80][..], 1, -1),
-            (&[0x50][..], 4, 5),
-            (&[0xB0][..], 4, -5),
-            (&[0x80, 0x00][..], 10, -512),
-            (&[0x7F, 0xC0][..], 10, 511),
-            (&[0x80, 0, 0, 0][..], 32, i32::MIN),
-            (&[0x7F, 0xFF, 0xFF, 0xFF][..], 32, i32::MAX),
-            (&[0xFF; 4][..], 32, -1),
+            (&[0x80], 1, -1),
+            (&[0x50], 4, 5),
+            (&[0xB0], 4, -5),
+            (&[0x80, 0x00], 10, -512),
+            (&[0x7F, 0xC0], 10, 511),
+            (&[0x80, 0, 0, 0], 32, i32::MIN),
+            (&[0x7F, 0xFF, 0xFF, 0xFF], 32, i32::MAX),
+            (&[0xFF; 4], 32, -1),
         ] {
             assert_eq!(reader_at_zero(bytes).read_su(w).unwrap(), exp);
         }
@@ -795,10 +785,15 @@ mod tests {
                 let (mut a, mut e) = (reader_at_zero(&data), reader_at_zero(&data));
                 let _ = (a.read_bits(offset).unwrap(), e.read_bits(offset).unwrap());
                 assert_eq!(
-                    a.read_uvlc().map_err(|x| format!("{x:?}")),
-                    ref_uvlc(&mut e).map_err(|x| format!("{x:?}"))
+                    (
+                        a.read_uvlc().map_err(|x| format!("{x:?}")),
+                        a.consumed_bits()
+                    ),
+                    (
+                        ref_uvlc(&mut e).map_err(|x| format!("{x:?}")),
+                        e.consumed_bits()
+                    )
                 );
-                assert_eq!(a.consumed_bits(), e.consumed_bits());
             }
         }
         for &(n, q, rem) in &[
@@ -828,10 +823,15 @@ mod tests {
                 let (mut a, mut e) = (reader_at_zero(&data), reader_at_zero(&data));
                 let _ = (a.read_bits(offset).unwrap(), e.read_bits(offset).unwrap());
                 assert_eq!(
-                    a.read_rg(n).map_err(|x| format!("{x:?}")),
-                    ref_rg(&mut e, n).map_err(|x| format!("{x:?}"))
+                    (
+                        a.read_rg(n).map_err(|x| format!("{x:?}")),
+                        a.consumed_bits()
+                    ),
+                    (
+                        ref_rg(&mut e, n).map_err(|x| format!("{x:?}")),
+                        e.consumed_bits()
+                    )
                 );
-                assert_eq!(a.consumed_bits(), e.consumed_bits());
             }
         }
     }
@@ -860,19 +860,10 @@ mod proptests {
             }
         }
         #[test]
-        fn descriptor_readers_never_panic(
-            data in proptest::collection::vec(any::<u8>(), 0..64),
-            n in 0u32..=64,
-        ) {
-            let _ = reader_at_zero(&data).read_uvlc();
-            let _ = reader_at_zero(&data).read_svlc();
-            let _ = reader_at_zero(&data).read_leb128();
-            let _ = reader_at_zero(&data).read_ns(n);
-            let _ = reader_at_zero(&data).read_rg(n.min(32));
-            let _ = reader_at_zero(&data).read_su(n.min(32));
+        fn descriptor_readers_never_panic(data in proptest::collection::vec(any::<u8>(), 0..64), n in 0u32..=64) {
+            let _ = (reader_at_zero(&data).read_uvlc(), reader_at_zero(&data).read_svlc(), reader_at_zero(&data).read_leb128(), reader_at_zero(&data).read_ns(n), reader_at_zero(&data).read_rg(n.min(32)), reader_at_zero(&data).read_su(n.min(32)));
             let mut align = reader_at_zero(&data);
-            let _ = align.read_bits(n.min(7));
-            let _ = align.byte_align_zero();
+            let _ = (align.read_bits(n.min(7)), align.byte_align_zero());
         }
     }
 }

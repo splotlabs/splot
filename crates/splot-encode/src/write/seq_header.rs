@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 sequence-header **general-field** writers — the inverse of the § 5.4.1 general parser ([`crate::headers::sequence::parse_sequence_header_general`]; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`) and `seq_decoder_model_info()` (§ 5.4.13; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-13`) (`ENC-BITSTREAM-WRITER`).
+//! AV2 sequence-header **general-field** writers — the inverse of the § 5.4.1 general parser ([`splot_core::headers::sequence::parse_sequence_header_general`]; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`) and `seq_decoder_model_info()` (§ 5.4.13; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-13`) (`ENC-BITSTREAM-WRITER`).
 
-use crate::headers::frame::ceil_log2;
-use crate::headers::sequence::{
+use crate::write::SeqBitWriterExt as _;
+use crate::write::guard::{WriteError, WriteResult, ensure_seq};
+use splot_core::headers::frame::ceil_log2;
+use splot_core::headers::sequence::{
     CroppingWindow, MLayerDependencyMap, SequenceDecoderModelInfo, SequenceHeaderGeneral,
     TLayerDependencyMap, Tier,
 };
-use crate::types::{EmbeddedLayerId, TemporalLayerId};
-use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult, ensure_seq};
+use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
+use splot_core::write::BitWriter;
 
 const MAX_NUM_TLAYERS: u8 = 4;
 const MAX_NUM_MLAYERS: u8 = 8;
 
-/// Writes the general sequence-header fields through the dependency maps (AV2 v1.0.0 § 5.4.1), the exact inverse of [`crate::headers::sequence::parse_sequence_header_general`].
+/// Writes the general sequence-header fields through the dependency maps (AV2 v1.0.0 § 5.4.1), the exact inverse of [`splot_core::headers::sequence::parse_sequence_header_general`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -148,7 +149,7 @@ pub fn write_cropping_window(
     })
 }
 
-/// Writes `seq_decoder_model_info()` (AV2 v1.0.0 § 5.4.13), the inverse of [`crate::headers::sequence::parse_sequence_decoder_model_info`].
+/// Writes `seq_decoder_model_info()` (AV2 v1.0.0 § 5.4.13), the inverse of [`splot_core::headers::sequence::parse_sequence_decoder_model_info`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -278,10 +279,10 @@ pub fn write_dependency_maps(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::headers::sequence::{
+    use crate::write::test_bits::{Bits, bits_bytes, reader_at_zero, tbits};
+    use splot_core::headers::sequence::{
         ChromaFormatIdc, FrameWidth, LevelIdx, Tier, parse_sequence_header_general,
     };
-    use crate::test_bits::{Bits, bits_bytes, reader_at_zero, tbits};
 
     fn parse(bytes: &[u8]) -> SequenceHeaderGeneral {
         parse_sequence_header_general(&mut reader_at_zero(bytes)).unwrap()
@@ -561,9 +562,9 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::headers::sequence::parse_sequence_header_general;
-    use crate::test_bits::{bits_bytes, reader_at_zero, tbits};
+    use crate::write::test_bits::{bits_bytes, reader_at_zero, tbits};
     use proptest::prelude::*;
+    use splot_core::headers::sequence::parse_sequence_header_general;
 
     fn parse_ok(bytes: &[u8]) -> Option<SequenceHeaderGeneral> {
         parse_sequence_header_general(&mut reader_at_zero(bytes)).ok()

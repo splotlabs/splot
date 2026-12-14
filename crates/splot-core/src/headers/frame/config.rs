@@ -1,29 +1,29 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Frame-configuration helpers for the frame-header core parser (AV2 v1.0.0 § 5.18.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3`).
+//! Frame-configuration helpers for the frame-header core parser (AV2 § 5.18.3).
 
 #[cfg(any(test, feature = "bitstream-writer"))]
 use crate::bitio::BitReader;
 use crate::error::Result;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
-
-/// `SELECT_SCREEN_CONTENT_TOOLS`: `seq_force_screen_content_tools` value meaning the frame signals `allow_screen_content_tools` (AV2 v1.0.0 § 3 / § 6.4.7).
 const SELECT_SCREEN_CONTENT_TOOLS: u8 = 2;
-
-/// `SELECT_INTEGER_MV`: `seq_force_integer_mv` value meaning the frame signals `force_integer_mv` (AV2 v1.0.0 § 3 / § 6.4.7).
 const SELECT_INTEGER_MV: u8 = 2;
-
-/// The two flags `screen_content_params()` derives (AV2 v1.0.0 § 5.18.3.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct ScreenContentParams {
-    /// `allow_screen_content_tools`.
-    pub allow_screen_content_tools: bool,
-    /// `force_integer_mv` (`0` when screen-content tools are off, else read or forced).
-    pub force_integer_mv: bool,
+pub_structs! {
+    /// Flags derived by `screen_content_params()` (AV2 § 5.18.3.3).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[doc(hidden)]
+    pub struct ScreenContentParams {
+        pub allow_screen_content_tools: bool, pub force_integer_mv: bool,
+    }
+    /// Fields read by `intrabc_params()` (AV2 § 5.18.3.4).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct IntrabcParams {
+        pub allow_intrabc: bool, pub allow_global_intrabc: Option<bool>,
+        pub allow_local_intrabc: Option<bool>, pub change_bvp_drl: Option<bool>,
+        pub max_bvp_drl_bits_minus_1: Option<u32>,
+    }
 }
-
 #[cfg(any(test, feature = "bitstream-writer"))]
 #[doc(hidden)]
 pub fn parse_screen_content_params_full(
@@ -39,7 +39,6 @@ pub fn parse_screen_content_params_full(
         )
     })
 }
-
 pub(crate) fn parse_screen_content_params_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     seq_force_screen_content_tools: u8,
@@ -69,22 +68,6 @@ pub(crate) fn parse_screen_content_params_with_reader<O: SyntaxObserver>(
         })
     })
 }
-
-/// Every field `intrabc_params()` reads (AV2 v1.0.0 § 5.18.3.4). Each conditionally-read field is `Some` exactly when the bit was present in the bitstream, so the structure is a faithful, byte-exact record of the syntax (consumed by the § 5.18.3.4 writer).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct IntrabcParams {
-    /// `allow_intrabc` `f(1)` (always read).
-    pub allow_intrabc: bool,
-    /// `allow_global_intrabc` `f(1)`, read when `allow_intrabc && frame_is_intra`.
-    pub allow_global_intrabc: Option<bool>,
-    /// `allow_local_intrabc` `f(1)`, read only when `allow_global_intrabc == 1` (otherwise inferred `1`, no bit).
-    pub allow_local_intrabc: Option<bool>,
-    /// `change_bvp_drl` `f(1)`, read when `allow_intrabc && allow_frame_max_bvp_drl_bits`.
-    pub change_bvp_drl: Option<bool>,
-    /// `max_bvp_drl_bits_minus_1` `ns(2)`, read when `change_bvp_drl == 1`.
-    pub max_bvp_drl_bits_minus_1: Option<u32>,
-}
-
 #[cfg(any(test, feature = "bitstream-writer"))]
 #[doc(hidden)]
 pub fn parse_intrabc_params_full(
@@ -96,7 +79,6 @@ pub fn parse_intrabc_params_full(
         parse_intrabc_params_with_reader(sr, frame_is_intra, allow_frame_max_bvp_drl_bits)
     })
 }
-
 pub(crate) fn parse_intrabc_params_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     frame_is_intra: bool,
@@ -127,135 +109,102 @@ pub(crate) fn parse_intrabc_params_with_reader<O: SyntaxObserver>(
         Ok(params)
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::Error;
-    use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
+    use crate::test_bits::{bits_bytes, reader_at_zero};
     #[test]
-    fn screen_content_forced_reads_no_bits() {
-        let data = [0u8; 0];
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let allow = parse_screen_content_params_full(&mut reader, 0, 0)
-            .unwrap()
-            .allow_screen_content_tools;
-        assert!(!allow);
-        assert_eq!(reader.consumed_bits(), 0);
-    }
-    #[test]
-    fn screen_content_select_reads_flag_and_force_integer_mv() {
-        let mut bits = Bits::default();
-        bits.raw("11");
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let allow = parse_screen_content_params_full(
-            &mut reader,
-            SELECT_SCREEN_CONTENT_TOOLS,
-            SELECT_INTEGER_MV,
-        )
-        .unwrap()
-        .allow_screen_content_tools;
-        assert!(allow);
-        assert_eq!(reader.consumed_bits(), 2);
-    }
-    #[test]
-    fn screen_content_select_tools_off_skips_force_integer_mv() {
-        let mut bits = Bits::default();
-        bits.bit(0);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let allow = parse_screen_content_params_full(
-            &mut reader,
-            SELECT_SCREEN_CONTENT_TOOLS,
-            SELECT_INTEGER_MV,
-        )
-        .unwrap()
-        .allow_screen_content_tools;
-        assert!(!allow);
-        assert_eq!(reader.consumed_bits(), 1);
-    }
-    #[test]
-    fn intrabc_disallowed_reads_one_bit() {
-        let mut bits = Bits::default();
-        bits.bit(0);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let allow = parse_intrabc_params_full(&mut reader, true, false)
-            .unwrap()
-            .allow_intrabc;
-        assert!(!allow);
-        assert_eq!(reader.consumed_bits(), 1);
-    }
-    #[test]
-    fn intrabc_intra_global_reads_local_flag() {
-        let mut bits = Bits::default();
-        bits.raw("110");
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let allow = parse_intrabc_params_full(&mut reader, true, false)
-            .unwrap()
-            .allow_intrabc;
-        assert!(allow);
-        assert_eq!(reader.consumed_bits(), 3);
-    }
-    #[test]
-    fn intrabc_change_bvp_drl_reads_ns() {
-        let mut bits = Bits::default();
-        bits.raw("1010");
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let allow = parse_intrabc_params_full(&mut reader, true, true)
-            .unwrap()
-            .allow_intrabc;
-        assert!(allow);
-        assert_eq!(reader.consumed_bits(), 4);
-    }
-    #[test]
-    fn intrabc_full_surfaces_every_read_field() {
-        let mut bits = Bits::default();
-        bits.raw("11010");
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let p = parse_intrabc_params_full(&mut reader, true, true).unwrap();
-        assert_eq!(
-            p,
-            IntrabcParams {
-                allow_intrabc: true,
-                allow_global_intrabc: Some(true),
-                allow_local_intrabc: Some(false),
-                change_bvp_drl: Some(true),
-                max_bvp_drl_bits_minus_1: Some(0),
-            }
-        );
-        assert_eq!(reader.consumed_bits(), 5);
-    }
-    #[test]
-    fn intrabc_full_global_off_infers_local_no_bit() {
-        let mut bits = Bits::default();
-        bits.raw("10");
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let p = parse_intrabc_params_full(&mut reader, true, false).unwrap();
-        assert_eq!(
-            p,
-            IntrabcParams {
-                allow_intrabc: true,
-                allow_global_intrabc: Some(false),
-                allow_local_intrabc: None,
-                change_bvp_drl: None,
-                max_bvp_drl_bits_minus_1: None,
-            }
-        );
-        assert_eq!(reader.consumed_bits(), 2);
-    }
-    #[test]
-    fn intrabc_eof_is_structured_error() {
-        let data = [0u8; 0];
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
+    fn screen_content_and_intrabc_cases() {
+        for (raw, f_scc, f_imv, exp_allow, exp_bits) in [
+            ("", 0, 0, false, 0),
+            (
+                "11",
+                SELECT_SCREEN_CONTENT_TOOLS,
+                SELECT_INTEGER_MV,
+                true,
+                2,
+            ),
+            (
+                "0",
+                SELECT_SCREEN_CONTENT_TOOLS,
+                SELECT_INTEGER_MV,
+                false,
+                1,
+            ),
+        ] {
+            let d = bits_bytes(|b| b.raw(raw));
+            let mut r = reader_at_zero(&d);
+            let p = parse_screen_content_params_full(&mut r, f_scc, f_imv).unwrap();
+            assert_eq!(
+                (p.allow_screen_content_tools, r.consumed_bits()),
+                (exp_allow, exp_bits)
+            );
+        }
+        for (raw, intra, drl, exp, exp_bits) in [
+            ("0", true, false, IntrabcParams::default(), 1),
+            (
+                "110",
+                true,
+                false,
+                IntrabcParams {
+                    allow_intrabc: true,
+                    allow_global_intrabc: Some(true),
+                    allow_local_intrabc: Some(false),
+                    ..IntrabcParams::default()
+                },
+                3,
+            ),
+            (
+                "1010",
+                true,
+                true,
+                IntrabcParams {
+                    allow_intrabc: true,
+                    allow_global_intrabc: Some(false),
+                    change_bvp_drl: Some(true),
+                    max_bvp_drl_bits_minus_1: Some(0),
+                    ..IntrabcParams::default()
+                },
+                4,
+            ),
+            (
+                "11010",
+                true,
+                true,
+                IntrabcParams {
+                    allow_intrabc: true,
+                    allow_global_intrabc: Some(true),
+                    allow_local_intrabc: Some(false),
+                    change_bvp_drl: Some(true),
+                    max_bvp_drl_bits_minus_1: Some(0),
+                },
+                5,
+            ),
+            (
+                "10",
+                true,
+                false,
+                IntrabcParams {
+                    allow_intrabc: true,
+                    allow_global_intrabc: Some(false),
+                    ..IntrabcParams::default()
+                },
+                2,
+            ),
+        ] {
+            let d = bits_bytes(|b| b.raw(raw));
+            let mut r = reader_at_zero(&d);
+            assert_eq!(
+                (
+                    parse_intrabc_params_full(&mut r, intra, drl).unwrap(),
+                    r.consumed_bits()
+                ),
+                (exp, exp_bits)
+            );
+        }
         assert!(matches!(
-            parse_intrabc_params_full(&mut reader, true, false),
+            parse_intrabc_params_full(&mut reader_at_zero(&[]), true, false),
             Err(Error::UnexpectedEof { .. })
         ));
     }

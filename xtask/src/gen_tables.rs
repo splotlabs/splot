@@ -22,7 +22,6 @@ const CORE_REEXPORTS: &[&str] = &["loop_restoration"];
 const OUTPUT_DIRS: &[&str] = &[CORE_TABLES_DIR, SHARED_TABLES_DIR];
 
 type Section = (&'static str, &'static str, &'static str, &'static str);
-
 const SECTIONS: &[Section] = &[
     (
         "conversion",
@@ -67,7 +66,6 @@ const SECTIONS: &[Section] = &[
         "Loop restoration tables",
     ),
 ];
-
 const SKIP_ALLOWLIST: &[(&str, &str)] = &[
     (
         "Tile_Area_Scaling_Factor",
@@ -78,7 +76,6 @@ const SKIP_ALLOWLIST: &[(&str, &str)] = &[
         "`reserved` placeholder element tokens",
     ),
 ];
-
 const GENERATED_HEADER: &str = "\
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
@@ -90,27 +87,7 @@ const GENERATED_HEADER: &str = "\
 
 ";
 
-fn output_dirs_for(module: &str) -> &'static [&'static str] {
-    match module {
-        "transform_1d" | "secondary_transform" | "quantizer" | "loop_restoration" => {
-            &[SHARED_TABLES_DIR]
-        }
-        _ => &[CORE_TABLES_DIR],
-    }
-}
-
-struct Decl {
-    name: String,
-    dims: String,
-    numeric: bool,
-    body: String,
-}
-
-struct Outputs {
-    files: BTreeMap<String, String>,
-    generated: usize,
-    skipped: Vec<(String, String)>,
-}
+type Decl = (String, String, bool, String);
 
 fn stale_rs_files(
     root: &Path,
@@ -143,16 +120,11 @@ fn stale_rs_files(
 
 /// Entry point for `cargo xtask gen-tables [--check]`.
 pub(crate) fn run_gen_tables(root: &Path, check: bool) -> Result<()> {
-    let outputs = generate(root)?;
-    let stale = stale_rs_files(root, &outputs.files)?;
-    let mod_count = outputs
-        .files
-        .keys()
-        .filter(|r| !r.ends_with("/mod.rs"))
-        .count();
+    let (files, generated, skipped) = generate(root)?;
+    let stale = stale_rs_files(root, &files)?;
+    let mod_count = files.keys().filter(|r| !r.ends_with("/mod.rs")).count();
     if check {
-        let mut drift: Vec<String> = outputs
-            .files
+        let drift: Vec<String> = files
             .iter()
             .filter_map(
                 |(rel, content)| match std::fs::read_to_string(root.join(rel)) {
@@ -161,24 +133,23 @@ pub(crate) fn run_gen_tables(root: &Path, check: bool) -> Result<()> {
                     Err(_) => Some(format!("missing: {rel}")),
                 },
             )
+            .chain(
+                stale
+                    .into_iter()
+                    .map(|(rel, _)| format!("unexpected (would be removed): {rel}")),
+            )
             .collect();
-        drift.extend(
-            stale
-                .into_iter()
-                .map(|(rel, _)| format!("unexpected (would be removed): {rel}")),
-        );
         fail_if_nonempty(
             "gen-tables --check: ",
             &drift,
             format_args!(
-                "gen-tables --check: {} generated file(s) drifted; run `cargo xtask gen-tables`",
+                "gen-tables --check: {} file(s) drifted; run `cargo xtask gen-tables`",
                 drift.len()
             ),
         )?;
         eprintln!(
-            "gen-tables --check: ok ({mod_count} module(s), {} table(s) generated, {} skipped)",
-            outputs.generated,
-            outputs.skipped.len()
+            "gen-tables --check: ok ({mod_count} module(s), {generated} table(s) generated, {} skipped)",
+            skipped.len()
         );
         return Ok(());
     }
@@ -189,64 +160,67 @@ pub(crate) fn run_gen_tables(root: &Path, check: bool) -> Result<()> {
         std::fs::remove_file(&path).with_context(|| format!("failed to remove stale {rel}"))?;
         eprintln!("gen-tables: removed stale {rel}");
     }
-    for (rel, content) in &outputs.files {
+    for (rel, content) in &files {
         write_bytes(&root.join(rel), content)?;
     }
-    eprintln!(
-        "gen-tables: wrote {mod_count} module(s), {} table(s) generated.",
-        outputs.generated
-    );
-    if !outputs.skipped.is_empty() {
+    eprintln!("gen-tables: wrote {mod_count} module(s), {generated} table(s) generated.");
+    if !skipped.is_empty() {
         eprintln!(
-            "gen-tables: {} table(s) skipped (symbolic element values, see SKIP_ALLOWLIST):",
-            outputs.skipped.len()
+            "gen-tables: {} table(s) skipped (see SKIP_ALLOWLIST):",
+            skipped.len()
         );
-        for (name, reason) in &outputs.skipped {
+        for (name, reason) in &skipped {
             eprintln!("    - {name}: {reason}");
         }
     }
     Ok(())
 }
 
-fn generate(root: &Path) -> Result<Outputs> {
+type Generated = (BTreeMap<String, String>, usize, Vec<(String, &'static str)>);
+
+fn generate(root: &Path) -> Result<Generated> {
     let decls = parse_decls(&read_text(&root.join(ATTACHMENT_REL))?)?;
     let section_of = build_section_map(root, &decls)?;
-    let skip_reason: BTreeMap<&str, &str> = SKIP_ALLOWLIST.iter().copied().collect();
-    let mut by_module: BTreeMap<&'static str, Vec<(&Decl, Cow<'_, str>)>> = BTreeMap::new();
-    let (mut skipped, mut generated) = (Vec::new(), 0usize);
+    let (mut by_module, mut skipped, mut generated) = (
+        BTreeMap::<&'static str, Vec<(&Decl, Cow<'_, str>)>>::new(),
+        Vec::new(),
+        0usize,
+    );
     for decl in &decls {
-        let body = if decl.numeric {
-            Cow::Borrowed(decl.body.as_str())
-        } else if let Some(body) = block_symbols::resolve_body(&decl.name, &decl.body)? {
+        let body = if decl.2 {
+            Cow::Borrowed(decl.3.as_str())
+        } else if let Some(body) = block_symbols::resolve_body(&decl.0, &decl.3)? {
             Cow::Owned(body)
-        } else if let Some(reason) = skip_reason.get(decl.name.as_str()) {
-            skipped.push((decl.name.clone(), (*reason).to_owned()));
+        } else if let Some(&(_, reason)) = SKIP_ALLOWLIST.iter().find(|&&(n, _)| n == decl.0) {
+            skipped.push((decl.0.clone(), reason));
             continue;
         } else {
             bail!(
-                "gen-tables: table `{}` has symbolic element values but is not in \
-                 SKIP_ALLOWLIST — model it or add it to the allowlist (never silently skip)",
-                decl.name
+                "gen-tables: symbolic table `{}` not in SKIP_ALLOWLIST",
+                decl.0
             );
         };
-        let module = *section_of.get(decl.name.as_str()).ok_or_else(|| {
-            anyhow!(
-                "gen-tables: table `{}` could not be assigned to a § 9 module",
-                decl.name
-            )
-        })?;
+        let module = *section_of
+            .get(decl.0.as_str())
+            .ok_or_else(|| anyhow!("gen-tables: table `{}` unmapped", decl.0))?;
         by_module.entry(module).or_default().push((decl, body));
         generated += 1;
     }
-    let mut files = BTreeMap::new();
-    let mut emitted_by_dir: BTreeMap<&'static str, Vec<&Section>> = BTreeMap::new();
+    let (mut files, mut emitted_by_dir) = (
+        BTreeMap::new(),
+        BTreeMap::<&'static str, Vec<&Section>>::new(),
+    );
     for section in SECTIONS {
         if let Some(tables) = by_module.get(section.0) {
             let content = render_module(section, tables)?;
-            for dir in output_dirs_for(section.0) {
-                files.insert(format!("{dir}/{}.rs", section.0), content.clone());
-                emitted_by_dir.entry(dir).or_default().push(section);
-            }
+            let dir = match section.0 {
+                "transform_1d" | "secondary_transform" | "quantizer" | "loop_restoration" => {
+                    SHARED_TABLES_DIR
+                }
+                _ => CORE_TABLES_DIR,
+            };
+            files.insert(format!("{dir}/{}.rs", section.0), content);
+            emitted_by_dir.entry(dir).or_default().push(section);
         }
     }
     for (dir, sections) in &emitted_by_dir {
@@ -256,11 +230,7 @@ fn generate(root: &Path) -> Result<Outputs> {
             .collect();
         files.insert(format!("{dir}/mod.rs"), render_mod_rs(sections, &reexports));
     }
-    Ok(Outputs {
-        files,
-        generated,
-        skipped,
-    })
+    Ok((files, generated, skipped))
 }
 
 fn build_section_map(root: &Path, decls: &[Decl]) -> Result<BTreeMap<String, &'static str>> {
@@ -273,14 +243,13 @@ fn build_section_map(root: &Path, decls: &[Decl]) -> Result<BTreeMap<String, &'s
         }
     }
     for decl in decls {
-        if !map.contains_key(&decl.name) {
-            if decl.name.ends_with("_Cdf") {
-                map.insert(decl.name.clone(), "cdf");
+        if !map.contains_key(&decl.0) {
+            if decl.0.ends_with("_Cdf") {
+                map.insert(decl.0.clone(), "cdf");
             } else {
                 bail!(
-                    "gen-tables: table `{}` is not grouped by any § 9 mirror section and is \
-                     not a `*_Cdf` table; the section map cannot place it",
-                    decl.name
+                    "gen-tables: table `{}` not grouped by any § 9 mirror section",
+                    decl.0
                 );
             }
         }
@@ -331,26 +300,22 @@ fn parse_decls(raw: &str) -> Result<Vec<Decl>> {
                     }
                 }
                 if depth != 0 {
-                    bail!(
-                        "gen-tables: unbalanced braces in declaration `{name}` (malformed attachment)"
-                    );
+                    bail!("gen-tables: unbalanced braces in `{name}`");
                 }
                 let body = text[body_start..j].to_owned();
                 let numeric = is_numeric_body(&body);
-                decls.push(Decl {
-                    name: name.to_owned(),
-                    dims: text[dims_start..dims_end].trim().to_owned(),
+                decls.push((
+                    name.to_owned(),
+                    text[dims_start..dims_end].trim().to_owned(),
                     numeric,
                     body,
-                });
+                ));
                 i = j;
             }
         }
     }
     if decls.is_empty() {
-        bail!(
-            "gen-tables: parsed zero declarations from {ATTACHMENT_REL} (parser or attachment broken)"
-        );
+        bail!("gen-tables: parsed zero declarations from {ATTACHMENT_REL}");
     }
     Ok(decls)
 }
@@ -413,7 +378,7 @@ fn render_module(
          #![allow(clippy::all, clippy::pedantic)]\n#![allow(clippy::unreadable_literal)]\n\n"
     );
     for (decl, body) in decls {
-        let rust_name = decl.name.to_ascii_uppercase();
+        let rust_name = decl.0.to_ascii_uppercase();
         let elem_ty = match rust_name.as_str() {
             "GDF_ALPHA" => "u16",
             "GDF_WEIGHT" => "i16",
@@ -426,12 +391,11 @@ fn render_module(
             _ => "i32",
         };
         let (value, ty) = render_value_and_type(body, elem_ty)?;
-        let dims = decl.dims.split_whitespace().collect::<Vec<_>>().join(" ");
+        let dims = decl.1.split_whitespace().collect::<Vec<_>>().join(" ");
         let _ = writeln!(
             out,
-            "/// `{}{dims}` (AV2 § {spec}, generated from `{ATTACHMENT_REL}`).\n\
-             #[rustfmt::skip]\npub static {rust_name}: {ty} = {value};\n",
-            decl.name
+            "/// `{}{dims}` (AV2 § {spec}, generated from `{ATTACHMENT_REL}`).\n#[rustfmt::skip]\npub static {rust_name}: {ty} = {value};\n",
+            decl.0
         );
     }
     Ok(format!("{}\n", out.trim_end()))
@@ -484,12 +448,8 @@ fn tokenize_body(body: &str) -> Result<Vec<Tok>> {
     while i < n {
         match b[i] {
             c if c.is_ascii_whitespace() || c == b',' => i += 1,
-            b'{' => {
-                toks.push(Tok::Open);
-                i += 1;
-            }
-            b'}' => {
-                toks.push(Tok::Close);
+            b'{' | b'}' => {
+                toks.push(if b[i] == b'{' { Tok::Open } else { Tok::Close });
                 i += 1;
             }
             b'-' | b'0'..=b'9' => {
@@ -501,9 +461,9 @@ fn tokenize_body(body: &str) -> Result<Vec<Tok>> {
                 while i < n && b[i].is_ascii_digit() {
                     i += 1;
                 }
-                let mag: i64 = body[start..i].parse().with_context(|| {
-                    format!("gen-tables: bad integer literal `{}`", &body[start..i])
-                })?;
+                let mag: i64 = body[start..i]
+                    .parse()
+                    .with_context(|| format!("bad int `{}`", &body[start..i]))?;
                 toks.push(Tok::Int(if neg { -mag } else { mag }));
             }
             c => bail!("gen-tables: unexpected byte 0x{c:02x} in numeric body"),
@@ -524,7 +484,7 @@ fn parse_node(toks: &[Tok], idx: &mut usize, element_type: &str) -> Result<(Stri
                 _ => i32::try_from(*v).is_ok(),
             };
             if !fits {
-                bail!("table value {v} does not fit the generated {element_type} type");
+                bail!("table value {v} does not fit {element_type}");
             }
             Ok((v.to_string(), vec![]))
         }
@@ -539,9 +499,7 @@ fn parse_node(toks: &[Tok], idx: &mut usize, element_type: &str) -> Result<(Stri
                 if let Some(prev) = &child_shape
                     && *prev != shape
                 {
-                    bail!(
-                        "gen-tables: ragged array (sibling groups differ in shape: {prev:?} vs {shape:?})"
-                    );
+                    bail!("gen-tables: ragged array ({prev:?} vs {shape:?})");
                 }
                 child_shape = Some(shape);
                 parts.push(val);
@@ -565,20 +523,27 @@ mod tests {
         let s = strip_comments("A[2] = { 1, /* mid */ 2 } // tail\nB[1] = { 3 }\n");
         assert!(!s.contains("mid") && !s.contains("tail") && s.contains('3'));
         let decls = parse_decls("Foo[3] = { 1, 2, 3 }\nBar[2] = { TX_4X4, TX_8X8 }\n")?;
-        assert_eq!(decls.len(), 2);
-        assert_eq!((decls[0].name.as_str(), decls[0].numeric), ("Foo", true));
-        assert_eq!((decls[1].name.as_str(), decls[1].numeric), ("Bar", false));
+        assert!(
+            decls.len() == 2
+                && decls[0].0 == "Foo"
+                && decls[0].2
+                && decls[1].0 == "Bar"
+                && !decls[1].2
+        );
         assert_eq!(
             render_value_and_type("{ { 1, 2 }, { -3, 4 } }", "i32")?,
-            ("[[1, 2], [-3, 4]]".to_owned(), "[[i32; 2]; 2]".to_owned())
+            ("[[1, 2], [-3, 4]]".into(), "[[i32; 2]; 2]".into())
         );
         assert_eq!(
             render_value_and_type("{ 5, 6, 7 }", "u16")?,
-            ("[5, 6, 7]".to_owned(), "[u16; 3]".to_owned())
+            ("[5, 6, 7]".into(), "[u16; 3]".into())
         );
         assert!(render_value_and_type("{ { 1, 2 }, { 3 } }", "i32").is_err());
-        assert!(is_numeric_body("{ -1, 2, -3 }"));
-        assert!(!is_numeric_body("{ reserved, 2 }") && !is_numeric_body("{ TX_4X4 }"));
+        assert!(
+            is_numeric_body("{ -1, 2, -3 }")
+                && !is_numeric_body("{ reserved, 2 }")
+                && !is_numeric_body("{ TX_4X4 }")
+        );
         for (line, want) in [
             ("Foo_Bar[ 3 ] =", Some("Foo_Bar")),
             ("Foo [2][3]", Some("Foo")),
@@ -593,23 +558,24 @@ mod tests {
     #[test]
     fn regeneration_is_deterministic_matches_disk_and_allowlist() -> Result<()> {
         let root = crate::workspace_root()?;
-        let (a, b) = (generate(&root)?, generate(&root)?);
-        assert_eq!(a.files, b.files);
-        for (rel, content) in &a.files {
+        let ((files_a, gen_count, skipped), (files_b, ..)) = (generate(&root)?, generate(&root)?);
+        assert!(files_a == files_b && gen_count == 243 && skipped.len() == SKIP_ALLOWLIST.len());
+        for (rel, content) in &files_a {
             assert_eq!(
                 &read_text(&root.join(rel))?,
                 content,
                 "committed {rel} drifted"
             );
         }
-        assert_eq!((a.generated, a.skipped.len()), (243, SKIP_ALLOWLIST.len()));
         let decls = parse_decls(&read_text(&root.join(ATTACHMENT_REL))?)?;
         for (name, _) in SKIP_ALLOWLIST {
-            let decl = decls
-                .iter()
-                .find(|d| d.name == *name)
-                .with_context(|| format!("missing `{name}`"))?;
-            assert!(!decl.numeric, "allowlisted `{name}` is numeric");
+            assert!(
+                !decls
+                    .iter()
+                    .find(|d| d.0 == *name)
+                    .with_context(|| format!("missing `{name}`"))?
+                    .2
+            );
         }
         Ok(())
     }
