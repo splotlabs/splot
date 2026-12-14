@@ -572,7 +572,7 @@ mod tests {
     use crate::{DecodeContext, DecodeOptions, DecodeRuntimeConfig};
     use splot_core::headers::frame::{
         FrameSize, FrameType, InterControl, InterpolationFilter as FrameInterpolationFilter,
-        TipFrameMode,
+        RefSlotFacts, RefSlotState, ReferenceHeaderState, TipFrameMode, TipGlobalMv,
     };
     use splot_parallel::ThreadCount;
     use splot_recon::{
@@ -584,404 +584,160 @@ mod tests {
         "../../../../../../tests/conformance/vectors/valid/syn-frame-tip-families-64x64.ivf"
     );
 
-    #[test]
-    fn tip_publication_is_byte_exact_at_one_and_four_workers()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let decode = |threads| -> Result<Vec<u8>, crate::DecodeError> {
-            let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(threads)))?;
-            let mut output = Vec::new();
-            context.decode_raw_bytes(
-                TIP_FAMILIES_FIXTURE,
-                DecodeOptions::default(),
-                &mut output,
-            )?;
-            Ok(output)
-        };
+    macro_rules! helpers { ($($item:item)*) => { $($item)* }; }
+    macro_rules! test_fns { ($(fn $n:ident() $(-> $r:ty)? $b:block)*) => { $(#[test] fn $n() $(-> $r)? $b)* }; }
 
-        assert_eq!(decode(1)?, decode(4)?);
-        Ok(())
+    helpers! {
+        type Res = Result<(), Box<dyn std::error::Error>>;
+
+        fn tip_workspace() -> splot_recon::Result<CurrentFrameWorkspace<u8>> {
+            CurrentFrameWorkspace::new(DecodedFrameInfo::new(OutputIndex::new(0), BitDepth::Eight, PixelFormat::Yuv420, PlaneSize::new(8, 8)?, PlaneRect::new(0, 0, 8, 8)?)?, 0)
+        }
     }
 
-    #[test]
-    fn lower_tip_strip_waits_for_the_upper_strip_after_reuse()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::prediction::inter::{
-            FrameDecodeGeometry, MotionFieldHandle, ReferenceMetadata, test_support,
-        };
-        use splot_core::headers::frame::{
-            RefSlotFacts, RefSlotState, ReferenceHeaderState, TipGlobalMv,
-        };
-        let (sequence, mut core) =
-            test_support::fixture_sequence_and_key_core(TIP_FAMILIES_FIXTURE);
-        core.frame_is_intra = Some(false);
-        core.frame_type = Some(FrameType::Inter);
-        core.frame_size.as_mut().unwrap().width = 512;
-        core.order_hint = Some(2);
-        let inter = core.inter.get_or_insert_with(InterControl::default);
-        inter.ref_frame_idx = [0, 1].into_iter().collect();
-        inter.tip_frame_mode = Some(TipFrameMode::AsOutput);
-        inter.allow_tip_hole_fill = Some(false);
-        inter.tip_global_mv = Some(TipGlobalMv::default());
-        let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Eight, false)?;
-        let layout = geometry.motion_layout();
-        let mut reference = ReferenceMetadata {
-            header_state: ReferenceHeaderState::empty(2),
-            ..Default::default()
-        };
-        let hints = [1, 3];
-        reference.ref_motion_fields = super::RefSlots::from_iter_checked(
-            hints.into_iter().enumerate().map(|(slot, hint)| {
-                reference.header_state.slots[slot] =
-                    RefSlotState::Valid(RefSlotFacts::minimal(512, 64, hint));
+    test_fns! {
+        fn tip_publication_is_byte_exact_at_one_and_four_workers() -> Res {
+            let decode = |threads| -> Result<Vec<u8>, crate::DecodeError> {
+                let mut output = Vec::new();
+                DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(threads)))?.decode_raw_bytes(TIP_FAMILIES_FIXTURE, DecodeOptions::default(), &mut output)?;
+                Ok(output)
+            };
+            assert_eq!(decode(1)?, decode(4)?);
+            Ok(())
+        }
+
+        fn lower_tip_strip_waits_for_the_upper_strip_after_reuse() -> Res {
+            use crate::prediction::inter::{FrameDecodeGeometry, MotionFieldHandle, ReferenceMetadata, test_support};
+            let (sequence, mut core) = test_support::fixture_sequence_and_key_core(TIP_FAMILIES_FIXTURE);
+            (core.frame_is_intra, core.frame_type, core.order_hint) = (Some(false), Some(FrameType::Inter), Some(2));
+            core.frame_size.as_mut().unwrap().width = 512;
+            let inter = core.inter.get_or_insert_with(InterControl::default);
+            inter.ref_frame_idx = [0, 1].into_iter().collect();
+            (inter.tip_frame_mode, inter.allow_tip_hole_fill, inter.tip_global_mv) = (Some(TipFrameMode::AsOutput), Some(false), Some(TipGlobalMv::default()));
+            let geometry = FrameDecodeGeometry::new(&core, &sequence, BitDepth::Eight, false)?;
+            let layout = geometry.motion_layout();
+            let mut reference = ReferenceMetadata { header_state: ReferenceHeaderState::empty(2), ..Default::default() };
+            let hints = [1, 3];
+            reference.ref_motion_fields = super::RefSlots::from_iter_checked(hints.into_iter().enumerate().map(|(slot, hint)| {
+                reference.header_state.slots[slot] = RefSlotState::Valid(RefSlotFacts::minimal(512, 64, hint));
                 let handle = MotionFieldHandle::pending_with_layout(layout);
                 handle.publish_metadata(geometry.motion_field_header(&[Some(hint)]).metadata());
                 Some(handle)
-            }),
-        )
-        .unwrap();
-        let mut spares = None;
-        for _ in 0..2 {
-            let handle = MotionFieldHandle::pending_with_layout(layout);
-            let progress =
-                crate::pipeline::frame_progress::FrameProgress::<u8>::new(geometry.info())?;
-            let stages = crate::test_support::with_auto_backend!(backend => {
-                super::TipOutputStages::init(
-                    backend,
-                    spares,
-                    super::Arc::new(progress),
-                    &sequence,
-                    &core,
-                    &reference,
-                    geometry,
-                    super::ByteOffset::new(0),
-                    Some(handle.clone()),
-                )
-            })?;
-            assert_eq!(stages.output.rows, [(0, 32), (32, 64)]);
-            let record = |strip: usize| {
-                super::TemporalMotionBlock::new(
-                    strip * 8,
-                    0,
-                    2,
-                    2,
-                    16,
-                    128,
-                    2,
-                    [Some(hints[strip]), None],
-                    [super::MotionVector::ZERO; 2],
-                    [None, None],
-                )
-            };
-            stages.fold(1, &[record(1)])?;
-            assert!(handle.band_publication(0).is_none());
-            assert!(handle.field().is_none());
-            stages.fold(0, &[record(0)])?;
-            assert!(handle.band(0).is_some());
-            let field = handle.field().unwrap();
-            assert_eq!(field.stored_cell(0, 0).unwrap()[0], 0);
-            assert_eq!(field.stored_cell(4, 0).unwrap()[0], 1);
-            spares = Some(stages.finish()?);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn tip_reference_unit_size_follows_refinement_and_large_block_gates() {
-        assert_eq!(prediction_unit_size(64, 32, false), 16);
-        assert_eq!(prediction_unit_size(8, 32, false), 8);
-        assert_eq!(prediction_unit_size(64, 32, true), 8);
-        assert_eq!(prediction_unit_size(256, 256, true), 16);
-    }
-
-    #[test]
-    fn invalid_tip_output_filters_are_typed_header_state_errors() {
-        let mut inter = InterControl::default();
-        for filter in [
-            None,
-            Some(FrameInterpolationFilter::Bilinear),
-            Some(FrameInterpolationFilter::Switchable),
-        ] {
-            inter.tip_interpolation_filter = filter;
-            assert!(matches!(
-                output_interpolation_filter(&inter),
-                Err(crate::DecodeError::HeaderState {
-                    source: crate::DecodeHeaderStateError::IncompleteTipOutput
-                })
-            ));
-        }
-    }
-
-    #[test]
-    fn tip_prediction_controls_require_complete_bounded_tip_state() {
-        let invalid = |inter: InterControl| {
-            assert!(matches!(
-                tip_prediction_controls(Some(&inter)),
-                Err(crate::DecodeError::HeaderState {
-                    source: crate::DecodeHeaderStateError::InvalidInterTipPredictionState
-                })
-            ));
-        };
-        assert!(matches!(
-            tip_prediction_controls(None),
-            Err(crate::DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::MissingInterControlRegion
-            })
-        ));
-        let mut inter = InterControl::default();
-        invalid(inter.clone());
-        inter.tip_frame_mode = Some(TipFrameMode::AsRef);
-        invalid(inter.clone());
-        inter.tip_global_wtd_index = Some(0);
-        invalid(inter.clone());
-        inter.opfl_refine_type = Some(0);
-        assert!(tip_prediction_controls(Some(&inter)).is_ok());
-        inter.tip_global_wtd_index = Some(7);
-        inter.opfl_refine_type = Some(2);
-        inter.tip_frame_mode = Some(TipFrameMode::AsOutput);
-        assert!(tip_prediction_controls(Some(&inter)).is_ok());
-        inter.tip_frame_mode = Some(TipFrameMode::Disabled);
-        invalid(inter.clone());
-        inter.tip_frame_mode = Some(TipFrameMode::Other(3));
-        invalid(inter.clone());
-        inter.tip_frame_mode = Some(TipFrameMode::AsRef);
-        inter.tip_global_wtd_index = Some(8);
-        invalid(inter.clone());
-        inter.tip_global_wtd_index = Some(0);
-        inter.opfl_refine_type = Some(3);
-        invalid(inter);
-    }
-
-    #[test]
-    fn logical_compound_pair_survives_a_deduplicated_reference_borrow()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let reference = tip_workspace()?.freeze()?;
-        let held = TipHeldReferences {
-            past: ReferenceSamples::settled(&reference),
-            future: None,
-        };
-        let plan = TipReferencePlan {
-            past: 0,
-            future: Some(0),
-            lists: [0, 0],
-            interpolation_filter: InterpolationFilter::EightTapSharp,
-            blend: mc::CompoundBlend::default(),
-            optflow_distances: None,
-            use_refinemv: false,
-            search_refinemv: false,
-            optflow_sad_threshold: None,
-        };
-
-        let info = reference.info();
-        let scalings = [PlaneScaling::of_reference_planes(info, info.coded_luma_size()); 2];
-        assert!(held.prediction(&plan, &scalings).reference1.is_some());
-        Ok(())
-    }
-
-    /// A one-unit TIP block whose two flat predictions fall under the
-    /// § 7.13.3.8 SAD gate keeps its candidates.
-    #[test]
-    fn one_unit_tip_block_under_the_optflow_sad_gate_keeps_its_candidates()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut reference =
-            crate::prediction::inter::InterReferenceState::<u8>::with_slot_count(2)?;
-        for slot in 0..2 {
-            reference.put(
-                splot_recon::ReferenceSlot::new(slot)?,
-                crate::pipeline::inflight::RefFrameSlot::completed(splot_recon::SharedFrame::new(
-                    tip_workspace()?.freeze()?,
-                )),
-            )?;
-        }
-        let plan = TipReferencePlan {
-            past: 0,
-            future: Some(1),
-            lists: [0, 1],
-            interpolation_filter: InterpolationFilter::EightTapSharp,
-            blend: mc::CompoundBlend::default(),
-            optflow_distances: Some([1, -1]),
-            use_refinemv: false,
-            search_refinemv: false,
-            optflow_sad_threshold: Some(6),
-        };
-        let zero = [crate::prediction::inter::MotionVector::ZERO; 2];
-        let unit = super::TipUnit {
-            rect: mc::McBlockRect::from_luma_rect(0, 0, 8, 8),
-            has_chroma: false,
-            mvs: zero,
-        };
-        let info = tip_workspace()?.info();
-        let scalings = [PlaneScaling::of_reference_planes(info, info.coded_luma_size()); 2];
-        let held = plan.hold(&reference, &[None; 8], &scalings)?;
-        let block = held
-            .prediction(&plan, &scalings)
-            .block_params(&unit)
-            .into_compound()
-            .ok_or("compound TIP block")?;
-        let mut units = mc::TipUnits::default();
-        let mut workspace = tip_workspace()?;
-        let sink = CurrentFrameSurface::Frame(&mut workspace);
-        let offset = splot_core::span::ByteOffset::new(0);
-        crate::test_support::with_auto_backend!(backend => {
-            mc::refine_tip_units(backend, &sink, &block, &[zero], &mut units, (1, 8), offset)
-        })?;
-        assert_eq!(units.stored_mvs(0), Some(zero));
-        Ok(())
-    }
-
-    fn tip_workspace() -> splot_recon::Result<CurrentFrameWorkspace<u8>> {
-        let size = PlaneSize::new(8, 8)?;
-        let visible = PlaneRect::new(0, 0, 8, 8)?;
-        let info = DecodedFrameInfo::new(
-            OutputIndex::new(0),
-            BitDepth::Eight,
-            PixelFormat::Yuv420,
-            size,
-            visible,
-        )?;
-        CurrentFrameWorkspace::new(info, 0)
-    }
-
-    #[test]
-    fn tmvp_unit_size_uses_64_pixels_for_step_one_or_64_pixel_superblocks() {
-        assert!(
-            tmvp_unit_size8(1, 32) == 8
-                && tmvp_unit_size8(2, 16) == 8
-                && tmvp_unit_size8(2, 32) == 16
-        );
-    }
-
-    #[test]
-    fn tip_output_unit_size_requires_sharp_refinement() {
-        assert_eq!(
-            output_prediction_unit_size(true, InterpolationFilter::EightTapSharp),
-            8
-        );
-        assert_eq!(
-            output_prediction_unit_size(true, InterpolationFilter::EightTapSmooth),
-            16
-        );
-        assert_eq!(
-            output_prediction_unit_size(false, InterpolationFilter::EightTapSharp),
-            16
-        );
-    }
-
-    #[test]
-    fn tip_weight_sixteen_uses_only_the_past_reference() {
-        assert!(tip_uses_two_references(8));
-        assert!(!tip_uses_two_references(16));
-    }
-
-    #[test]
-    fn tip_refinemv_requires_both_sequence_tools_and_equal_weight() {
-        assert!(tip_uses_refinemv(false, true, true, 8));
-        assert!(!tip_uses_refinemv(true, true, true, 8));
-        assert!(!tip_uses_refinemv(false, false, true, 8));
-        assert!(!tip_uses_refinemv(false, true, false, 8));
-        assert!(!tip_uses_refinemv(false, true, true, 12));
-        assert!(!tip_uses_refinemv(false, true, true, 16));
-    }
-
-    #[test]
-    fn tip_refinemv_requires_symmetric_reference_offsets() {
-        assert!(tip_refinemv_offsets_allowed(4, -4));
-        assert!(!tip_refinemv_offsets_allowed(4, -5));
-        assert!(!tip_refinemv_offsets_allowed(0, 0));
-    }
-
-    #[test]
-    fn tip_optflow_accepts_unequal_opposite_direction_references() {
-        assert!(tip_optflow_offsets_allowed(1, -2));
-        assert!(!tip_optflow_offsets_allowed(1, 2));
-    }
-
-    #[test]
-    fn tip_output_optflow_needs_references_on_both_sides() {
-        assert!(tip_optflow_weight_and_references_allowed(true, 12, true));
-        assert!(!tip_optflow_weight_and_references_allowed(true, 8, false));
-        assert!(tip_optflow_weight_and_references_allowed(false, 8, true));
-        assert!(!tip_optflow_weight_and_references_allowed(false, 12, true));
-        assert!(!tip_optflow_weight_and_references_allowed(false, 8, false));
-    }
-
-    #[test]
-    fn tip_refinemv_reference_gate_maps_slots_and_rejects_ineligible_state() {
-        let make_state = |order_hints: &[u32], widths: &[u32], heights: &[u32]| {
-            let mut state =
-                splot_core::headers::frame::ReferenceHeaderState::empty(order_hints.len());
-            for i in 0..order_hints.len() {
-                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
-                    widths[i],
-                    heights[i],
-                    order_hints[i],
-                );
-                facts.order_hint = order_hints[i];
-                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
+            })).unwrap();
+            let mut spares = None;
+            for _ in 0..2 {
+                let handle = MotionFieldHandle::pending_with_layout(layout);
+                let progress = crate::pipeline::frame_progress::FrameProgress::<u8>::new(geometry.info())?;
+                let stages = crate::test_support::with_auto_backend!(b => super::TipOutputStages::init(b, spares, super::Arc::new(progress), &sequence, &core, &reference, geometry, super::ByteOffset::new(0), Some(handle.clone())))?;
+                assert_eq!(stages.output.rows, [(0, 32), (32, 64)]);
+                let record = |strip: usize| super::TemporalMotionBlock::new(strip * 8, 0, 2, 2, 16, 128, 2, [Some(hints[strip]), None], [super::MotionVector::ZERO; 2], [None, None]);
+                stages.fold(1, &[record(1)])?;
+                assert!(handle.band_publication(0).is_none() && handle.field().is_none());
+                stages.fold(0, &[record(0)])?;
+                assert!(handle.band(0).is_some());
+                let field = handle.field().unwrap();
+                assert_eq!((field.stored_cell(0, 0).unwrap()[0], field.stored_cell(4, 0).unwrap()[0]), (0, 1));
+                spares = Some(stages.finish()?);
             }
-            state
-        };
-        let allowed = |frame_type, frame_size, order_hints: &[u32], widths: &[u32]| {
-            let state = make_state(order_hints, widths, &[352, 1, 352]);
-            tip_references_unscaled(frame_type, frame_size, &[2, 0], &state, [0, 1])
-        };
-        let size = Some(FrameSize::new(352, 352));
+            Ok(())
+        }
 
-        assert!(allowed(
-            Some(FrameType::Inter),
-            size,
-            &[0, 0, 0],
-            &[352, 1, 352]
-        ));
-        assert!(!allowed(
-            Some(FrameType::Switch),
-            size,
-            &[0, 0, 0],
-            &[352, 1, 352]
-        ));
-        assert!(!allowed(
-            Some(FrameType::Inter),
-            None,
-            &[0, 0, 0],
-            &[352, 1, 352]
-        ));
-        assert!(!allowed(
-            Some(FrameType::Inter),
-            size,
-            &[u32::MAX, 0, 0],
-            &[352, 1, 352]
-        ));
-        assert!(!allowed(Some(FrameType::Inter), size, &[], &[352, 1, 352]));
-        assert!(!allowed(
-            Some(FrameType::Inter),
-            size,
-            &[0, 0, 0],
-            &[351, 1, 352]
-        ));
-        let state = make_state(&[0, 0, 0], &[352, 1, 352], &[352, 1, 352]);
-        assert!(!tip_references_unscaled(
-            Some(FrameType::Inter),
-            size,
-            &[2],
-            &state,
-            [0, 1],
-        ));
-    }
+        fn tip_reference_unit_size_follows_refinement_and_large_block_gates() {
+            assert_eq!([prediction_unit_size(64, 32, false), prediction_unit_size(8, 32, false), prediction_unit_size(64, 32, true), prediction_unit_size(256, 256, true)], [16, 8, 8, 16]);
+        }
 
-    #[test]
-    fn tip_refinemv_scale_gate_uses_spec_rounding() {
-        let mut state = splot_core::headers::frame::ReferenceHeaderState::empty(2);
-        state.slots[0] = splot_core::headers::frame::RefSlotState::Valid(
-            splot_core::headers::frame::RefSlotFacts::minimal(65_535, 65_535, 0),
-        );
-        state.slots[1] = splot_core::headers::frame::RefSlotState::Valid(
-            splot_core::headers::frame::RefSlotFacts::minimal(65_536, 65_536, 0),
-        );
-        assert!(tip_references_unscaled(
-            Some(FrameType::Inter),
-            Some(FrameSize::new(65_536, 65_536)),
-            &[0, 1],
-            &state,
-            [0, 1],
-        ));
+        fn tmvp_unit_size_uses_64_pixels_for_step_one_or_64_pixel_superblocks() {
+            assert!(tmvp_unit_size8(1, 32) == 8 && tmvp_unit_size8(2, 16) == 8 && tmvp_unit_size8(2, 32) == 16);
+        }
+
+        fn tip_output_unit_size_requires_sharp_refinement() {
+            assert_eq!([output_prediction_unit_size(true, InterpolationFilter::EightTapSharp), output_prediction_unit_size(true, InterpolationFilter::EightTapSmooth), output_prediction_unit_size(false, InterpolationFilter::EightTapSharp)], [8, 16, 16]);
+        }
+
+        fn tip_optflow_accepts_unequal_opposite_direction_references() {
+            assert!(tip_optflow_offsets_allowed(1, -2) && !tip_optflow_offsets_allowed(1, 2));
+        }
+
+        fn tip_output_optflow_needs_references_on_both_sides() {
+            assert!(tip_optflow_weight_and_references_allowed(true, 12, true) && !tip_optflow_weight_and_references_allowed(true, 8, false));
+            assert!(tip_optflow_weight_and_references_allowed(false, 8, true) && !tip_optflow_weight_and_references_allowed(false, 12, true) && !tip_optflow_weight_and_references_allowed(false, 8, false));
+        }
+
+        fn tip_controls_filters_and_refinemv_gates() {
+            let mut inter = InterControl::default();
+            for filter in [None, Some(FrameInterpolationFilter::Bilinear), Some(FrameInterpolationFilter::Switchable)] {
+                inter.tip_interpolation_filter = filter;
+                assert!(matches!(output_interpolation_filter(&inter), Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::IncompleteTipOutput })));
+            }
+            let invalid = |i: InterControl| assert!(matches!(tip_prediction_controls(Some(&i)), Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTipPredictionState })));
+            assert!(matches!(tip_prediction_controls(None), Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::MissingInterControlRegion })));
+            let mut i = InterControl::default();
+            invalid(i.clone());
+            i.tip_frame_mode = Some(TipFrameMode::AsRef); invalid(i.clone());
+            i.tip_global_wtd_index = Some(0); invalid(i.clone());
+            i.opfl_refine_type = Some(0); assert!(tip_prediction_controls(Some(&i)).is_ok());
+            (i.tip_global_wtd_index, i.opfl_refine_type, i.tip_frame_mode) = (Some(7), Some(2), Some(TipFrameMode::AsOutput));
+            assert!(tip_prediction_controls(Some(&i)).is_ok());
+            for mode in [TipFrameMode::Disabled, TipFrameMode::Other(3)] { i.tip_frame_mode = Some(mode); invalid(i.clone()); }
+            (i.tip_frame_mode, i.tip_global_wtd_index) = (Some(TipFrameMode::AsRef), Some(8)); invalid(i.clone());
+            (i.tip_global_wtd_index, i.opfl_refine_type) = (Some(0), Some(3)); invalid(i);
+
+            assert!(tip_uses_two_references(8) && !tip_uses_two_references(16));
+            assert!(tip_uses_refinemv(false, true, true, 8));
+            for args in [(true, true, true, 8), (false, false, true, 8), (false, true, false, 8), (false, true, true, 12), (false, true, true, 16)] {
+                assert!(!tip_uses_refinemv(args.0, args.1, args.2, args.3));
+            }
+            assert!(tip_refinemv_offsets_allowed(4, -4) && !tip_refinemv_offsets_allowed(4, -5) && !tip_refinemv_offsets_allowed(0, 0));
+
+            let mk_state = |oh: &[u32], ws: &[u32], hs: &[u32]| {
+                let mut st = ReferenceHeaderState::empty(oh.len());
+                for idx in 0..oh.len() { st.slots[idx] = RefSlotState::Valid(RefSlotFacts::minimal(ws[idx], hs[idx], oh[idx])); }
+                st
+            };
+            let allowed = |ft, fs, oh: &[u32], ws: &[u32]| tip_references_unscaled(ft, fs, &[2, 0], &mk_state(oh, ws, &[352, 1, 352]), [0, 1]);
+            let sz = Some(FrameSize::new(352, 352));
+            assert!(allowed(Some(FrameType::Inter), sz, &[0, 0, 0], &[352, 1, 352]));
+            for (ft, fs, oh, ws) in [
+                (Some(FrameType::Switch), sz, &[0u32, 0, 0][..], &[352u32, 1, 352][..]),
+                (Some(FrameType::Inter), None, &[0, 0, 0], &[352, 1, 352]),
+                (Some(FrameType::Inter), sz, &[u32::MAX, 0, 0], &[352, 1, 352]),
+                (Some(FrameType::Inter), sz, &[], &[352, 1, 352]),
+                (Some(FrameType::Inter), sz, &[0, 0, 0], &[351, 1, 352]),
+            ] {
+                assert!(!allowed(ft, fs, oh, ws));
+            }
+            assert!(!tip_references_unscaled(Some(FrameType::Inter), sz, &[2], &mk_state(&[0, 0, 0], &[352, 1, 352], &[352, 1, 352]), [0, 1]));
+            let mut big = ReferenceHeaderState::empty(2);
+            big.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(65_535, 65_535, 0));
+            big.slots[1] = RefSlotState::Valid(RefSlotFacts::minimal(65_536, 65_536, 0));
+            assert!(tip_references_unscaled(Some(FrameType::Inter), Some(FrameSize::new(65_536, 65_536)), &[0, 1], &big, [0, 1]));
+        }
+
+        fn tip_compound_borrow_and_optflow_sad_gate() -> Res {
+            let reference = tip_workspace()?.freeze()?;
+            let held = TipHeldReferences { past: ReferenceSamples::settled(&reference), future: None };
+            let plan0 = TipReferencePlan {
+                past: 0, future: Some(0), lists: [0, 0], interpolation_filter: InterpolationFilter::EightTapSharp,
+                blend: mc::CompoundBlend::default(), optflow_distances: None, use_refinemv: false, search_refinemv: false, optflow_sad_threshold: None,
+            };
+            let info = reference.info();
+            let scalings = [PlaneScaling::of_reference_planes(info, info.coded_luma_size()); 2];
+            assert!(held.prediction(&plan0, &scalings).reference1.is_some());
+
+            let mut ref_state = crate::prediction::inter::InterReferenceState::<u8>::with_slot_count(2)?;
+            for slot in 0..2 {
+                ref_state.put(splot_recon::ReferenceSlot::new(slot)?, crate::pipeline::inflight::RefFrameSlot::completed(splot_recon::SharedFrame::new(tip_workspace()?.freeze()?)))?;
+            }
+            let plan1 = TipReferencePlan { future: Some(1), lists: [0, 1], optflow_distances: Some([1, -1]), optflow_sad_threshold: Some(6), ..plan0 };
+            let zero = [crate::prediction::inter::MotionVector::ZERO; 2];
+            let unit = super::TipUnit { rect: mc::McBlockRect::from_luma_rect(0, 0, 8, 8), has_chroma: false, mvs: zero };
+            let held1 = plan1.hold(&ref_state, &[None; 8], &scalings)?;
+            let block = held1.prediction(&plan1, &scalings).block_params(&unit).into_compound().ok_or("compound TIP block")?;
+            let (mut units, mut ws) = (mc::TipUnits::default(), tip_workspace()?);
+            let sink = CurrentFrameSurface::Frame(&mut ws);
+            crate::test_support::with_auto_backend!(b => mc::refine_tip_units(b, &sink, &block, &[zero], &mut units, (1, 8), splot_core::span::ByteOffset::new(0)))?;
+            assert_eq!(units.stored_mvs(0), Some(zero));
+            Ok(())
+        }
     }
 }

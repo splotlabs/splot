@@ -689,89 +689,38 @@ mod tests {
     use super::XLayerTable;
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::types::ObuType;
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     #[test]
     fn grain_storage_survives_layer_retirement_and_failed_activation() {
         use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
-
-        let input = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/syn-filmgrain-intra-64x64.ivf"
-        );
-        let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(input) else {
-            panic!("fixture is IVF");
-        };
-        let mut grain = *ivf.frames[0]
-            .obus
-            .iter()
-            .find(|env| env.header.obu_type == ObuType::FilmGrain)
-            .unwrap();
-        let (sequence, _) =
-            crate::prediction::inter::test_support::fixture_sequence_and_key_core(input);
-        let location = crate::PictureProvenance::TEST.sequence_header;
-        let mut layers = XLayerTable::new(crate::ExternalAtlases::default(), false);
-        let mut spares = Vec::new();
+        let input = include_bytes!("../../../../tests/conformance/vectors/valid/syn-filmgrain-intra-64x64.ivf");
+        let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(input) else { panic!("fixture is IVF"); };
+        let mut grain = *ivf.frames[0].obus.iter().find(|env| env.header.obu_type == ObuType::FilmGrain).unwrap();
+        let (sequence, _) = crate::prediction::inter::test_support::fixture_sequence_and_key_core(input);
+        let (location, mut layers, mut spares) = (crate::PictureProvenance::TEST.sequence_header, XLayerTable::new(crate::ExternalAtlases::default(), false), Vec::new());
         for id in 0..2 {
             grain.header.extended_layer_id = super::ExtendedLayerId::from_bits(id);
-            layers
-                .init_layer(
-                    grain.header.extended_layer_id,
-                    &[grain],
-                    sequence.clone(),
-                    location.offset,
-                    location,
-                    1,
-                    false,
-                    &mut spares,
-                )
-                .unwrap();
-            if id == 0 {
-                layers.retired.push(layers.first.take().unwrap().into());
-            }
+            layers.init_layer(grain.header.extended_layer_id, &[grain], sequence.clone(), location.offset, location, 1, false, &mut spares).unwrap();
+            if id == 0 { layers.retired.push(layers.first.take().unwrap().into()); }
         }
         layers.retire_grain(&mut spares);
         assert_eq!(spares.len(), 2);
-
         let mut retry = XLayerTable::new(crate::ExternalAtlases::default(), false);
         grain.payload = &[];
-        assert!(
-            retry
-                .init_layer(
-                    grain.header.extended_layer_id,
-                    &[grain],
-                    sequence,
-                    location.offset,
-                    location,
-                    1,
-                    false,
-                    &mut spares
-                )
-                .is_err()
-        );
-        assert_eq!(spares.len(), 2);
+        assert!(retry.init_layer(grain.header.extended_layer_id, &[grain], sequence, location.offset, location, 1, false, &mut spares).is_err() && spares.len() == 2);
     }
 
     #[test]
     fn only_an_msdo_at_a_random_access_point_selects_mode_one() {
-        let stream = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/syn-msdo-two-streams-8bit.obu"
-        );
-        let obus = parse_annex_b_obus(stream).unwrap();
+        let obus = parse_annex_b_obus(include_bytes!("../../../../tests/conformance/vectors/valid/syn-msdo-two-streams-8bit.obu")).unwrap();
         let prefix = &obus[..2];
-        assert_eq!(prefix[0].header.obu_type, ObuType::TemporalDelimiter);
-        assert_eq!(prefix[1].header.obu_type, ObuType::Msdo);
+        assert_eq!((prefix[0].header.obu_type, prefix[1].header.obu_type), (ObuType::TemporalDelimiter, ObuType::Msdo));
         let mut layers = XLayerTable::new(crate::ExternalAtlases::default(), false);
-        for (has_msdo, rap, clk, mode) in [
-            (true, true, true, true),
-            (false, false, false, true),
-            (false, true, false, false),
-            (true, false, false, false),
-            (true, true, false, true),
-        ] {
-            let end = if has_msdo { 2 } else { 1 };
-            layers
-                .observe_global_obus(&prefix[..end], false, rap, clk, None)
-                .unwrap();
-            assert!(layers.global.active_msdo.is_some());
-            assert_eq!(layers.global.multistream_decoder_mode, mode);
+        for (has_msdo, rap, clk, mode) in [(true, true, true, true), (false, false, false, true), (false, true, false, false), (true, false, false, false), (true, true, false, true)] {
+            layers.observe_global_obus(&prefix[..if has_msdo { 2 } else { 1 }], false, rap, clk, None).unwrap();
+            assert!(layers.global.active_msdo.is_some() && layers.global.multistream_decoder_mode == mode);
         }
+    }
     }
 }

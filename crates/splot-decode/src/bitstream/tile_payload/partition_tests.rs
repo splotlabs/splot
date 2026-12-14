@@ -1,377 +1,98 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::super::cdf::FrameCdfSubset;
+use super::*;
+use PartitionType as P;
+use RectPartitionType as R;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, SymbolDecoderConfig};
 
-use super::super::cdf::FrameCdfSubset;
-use super::*;
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
 
-const BLOCK_4X4: u8 = 0;
-const BLOCK_16X16: usize = 6;
-const BLOCK_32X32: usize = 9;
+type DecOut = (
+    Result<P, PartitionDecisionError>,
+    TileCdfSubset,
+    SymbolDecoder<'static>,
+);
 
-fn allowed(partitions: &[PartitionType]) -> AllowedPartitions {
+fn allowed(ps: &[P]) -> AllowedPartitions {
     let mut flags = [false; EXT_PARTITION_TYPES];
-    for partition in partitions {
-        flags[partition.index()] = true;
+    for p in ps {
+        flags[p.index()] = true;
     }
     AllowedPartitions::new(flags)
 }
-
-fn partition_context() -> PartitionContextInput {
-    static LEFT0: [u8; 32] = [BLOCK_4X4; 32];
-    static LEFT1: [u8; 32] = [BLOCK_4X4; 32];
-    static ABOVE0: [u8; 32] = [BLOCK_4X4; 32];
-    static ABOVE1: [u8; 32] = [BLOCK_4X4; 32];
-    PartitionContextInput::new(BLOCK_32X32, 0, 0, 0, [&LEFT0, &LEFT1], [&ABOVE0, &ABOVE1]).unwrap()
+fn inp(a: AllowedPartitions, imp: Option<P>, rect: Option<R>) -> ReadPartitionDecisionInput {
+    static Z: [u8; 32] = [0; 32];
+    let pctx = PartitionContextInput::new(9, 0, 0, 0, [&Z, &Z], [&Z, &Z]).unwrap();
+    let sctx = SquareSplitContextInput::new(6, None, None).unwrap();
+    PartitionDecisionFacts::new(imp, a, rect).read_partition_decision_input(pctx, sctx)
 }
-
-fn square_context() -> SquareSplitContextInput {
-    SquareSplitContextInput::new(BLOCK_16X16, None, None).unwrap()
-}
-
-fn input(
-    allowed: AllowedPartitions,
-    implied_partition: Option<PartitionType>,
-    rect_type: Option<RectPartitionType>,
-) -> ReadPartitionDecisionInput {
-    PartitionDecisionFacts::new(implied_partition, allowed, rect_type)
-        .read_partition_decision_input(partition_context(), square_context())
-}
-
-fn decoder(payload: &'static [u8], update_mode: CdfUpdateMode) -> SymbolDecoder<'static> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        ByteOffset::new(0),
-        SymbolDecoderConfig::new().with_cdf_update_mode(update_mode),
-    )
-    .unwrap()
-}
-
-fn cdfs() -> TileCdfSubset {
-    FrameCdfSubset::from_defaults().tile_copy()
-}
-
-fn decision(
-    input: ReadPartitionDecisionInput,
-    payload: &'static [u8],
-) -> (
-    Result<PartitionType, PartitionDecisionError>,
-    TileCdfSubset,
-    SymbolDecoder<'static>,
-) {
-    let mut cdfs = cdfs();
-    let mut symbols = decoder(payload, CdfUpdateMode::Enabled);
-    let result = read_partition_decision(input, &mut cdfs, &mut symbols);
-    (result, cdfs, symbols)
+fn dec(i: ReadPartitionDecisionInput, pay: &'static [u8]) -> DecOut {
+    let mut cdfs = FrameCdfSubset::from_defaults().tile_copy();
+    let cfg = SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Enabled);
+    let mut syms = SymbolDecoder::with_base_and_config(pay, ByteOffset::new(0), cfg).unwrap();
+    let res = read_partition_decision(i, &mut cdfs, &mut syms);
+    (res, cdfs, syms)
 }
 
 #[test]
-fn implied_partition_returns_without_symbol_consumption() {
-    let mut cdfs = cdfs();
-    let before = cdfs.clone();
-    let mut symbols = decoder(&[0x00, 0x80], CdfUpdateMode::Enabled);
-
-    let result = read_partition_decision(
-        input(
-            allowed(&[PartitionType::Horz, PartitionType::Vert]),
-            Some(PartitionType::Vert),
-            None,
-        ),
-        &mut cdfs,
-        &mut symbols,
-    )
-    .unwrap();
-
-    assert_eq!(result, PartitionType::Vert);
-    assert_eq!(symbols.symbol_count(), 0);
-    assert_eq!(cdfs, before);
-}
-
-#[test]
-fn single_allowed_returns_in_spec_order_without_symbol_consumption() {
-    let (result, cdfs_after, symbols) = decision(
-        input(allowed(&[PartitionType::Horz4B]), None, None),
-        &[0xFF, 0xFF],
+fn partition_decision_matrix_errors_determinism_and_fuzz_safety() {
+    type PartCase<'a> = (
+        &'a [P],
+        Option<P>,
+        Option<R>,
+        &'a [u8],
+        P,
+        u64,
+        Option<bool>,
     );
-
-    assert_eq!(result.unwrap(), PartitionType::Horz4B);
-    assert_eq!(symbols.symbol_count(), 0);
-    assert_eq!(cdfs_after, cdfs());
-}
-
-#[test]
-fn disallowed_implied_partition_falls_through_to_single_allowed() {
-    let (result, cdfs_after, symbols) = decision(
-        input(
-            allowed(&[PartitionType::Horz]),
-            Some(PartitionType::Vert),
-            None,
-        ),
-        &[0xFF, 0xFF],
-    );
-
-    assert_eq!(result.unwrap(), PartitionType::Horz);
-    assert_eq!(symbols.symbol_count(), 0);
-    assert_eq!(cdfs_after, cdfs());
-}
-
-#[test]
-fn disallowed_implied_partition_falls_through_to_reached_syntax() {
-    let (result, _, symbols) = decision(
-        input(
-            allowed(&[PartitionType::None, PartitionType::Horz]),
-            Some(PartitionType::Vert),
-            Some(RectPartitionType::Horz),
-        ),
-        &[0x00, 0x80],
-    );
-    let result = result.unwrap();
-
-    assert_eq!(result, PartitionType::None);
-    assert_eq!(symbols.symbol_count(), 1);
-}
-
-#[test]
-fn do_split_false_returns_none_and_stops() {
-    let (result, cdfs_after, symbols) = decision(
-        input(
-            allowed(&[
-                PartitionType::None,
-                PartitionType::Split,
-                PartitionType::Horz,
-            ]),
-            None,
-            Some(RectPartitionType::Horz),
-        ),
-        &[0x00, 0x80],
-    );
-    let result = result.unwrap();
-
-    assert_eq!(result, PartitionType::None);
-    assert_eq!(symbols.symbol_count(), 1);
-    assert_ne!(cdfs_after, cdfs());
-}
-
-#[test]
-fn square_split_true_returns_split_before_rect_symbols() {
-    let (result, _, symbols) = decision(
-        input(
-            allowed(&[
-                PartitionType::Split,
-                PartitionType::Horz,
-                PartitionType::Vert,
-            ]),
-            None,
-            None,
-        ),
-        &[0xFF, 0xFF],
-    );
-    let result = result.unwrap();
-
-    assert_eq!(result, PartitionType::Split);
-    assert_eq!(symbols.symbol_count(), 1);
-}
-
-#[test]
-fn rect_type_symbol_selects_vertical_non_extended_partition() {
-    let (result, _, symbols) = decision(
-        input(
-            allowed(&[PartitionType::Horz, PartitionType::Vert]),
-            None,
-            None,
-        ),
-        &[0xFF, 0xFF],
-    );
-    let result = result.unwrap();
-
-    assert_eq!(result, PartitionType::Vert);
-    assert_eq!(symbols.symbol_count(), 1);
-}
-
-#[test]
-fn forced_horizontal_rect_reads_ext_symbol_once() {
-    let (result, _, symbols) = decision(
-        input(
-            allowed(&[PartitionType::Horz, PartitionType::Horz3]),
-            None,
-            Some(RectPartitionType::Horz),
-        ),
-        &[0xFF, 0xFF],
-    );
-    let result = result.unwrap();
-
-    assert_eq!(result, PartitionType::Horz3);
-    assert_eq!(symbols.symbol_count(), 1);
-}
-
-#[test]
-fn uneven_four_way_literal_selects_table_variant() {
-    let (result, _, symbols) = decision(
-        input(
-            allowed(&[
-                PartitionType::Horz,
-                PartitionType::Horz3,
-                PartitionType::Horz4A,
-                PartitionType::Horz4B,
-            ]),
-            None,
-            Some(RectPartitionType::Horz),
-        ),
-        &[0xFF, 0xFF],
-    );
-    let result = result.unwrap();
-
-    assert_eq!(result, PartitionType::Horz4B);
-    assert_eq!(symbols.symbol_count(), 3);
-}
-
-#[test]
-fn uneven_four_way_without_three_way_reads_only_literal() {
-    let (result, _, symbols) = decision(
-        input(
-            allowed(&[
-                PartitionType::Vert,
-                PartitionType::Vert4A,
-                PartitionType::Vert4B,
-            ]),
-            None,
-            Some(RectPartitionType::Vert),
-        ),
-        &[0xFF, 0xFF],
-    );
-    let result = result.unwrap();
-
-    assert_eq!(result, PartitionType::Vert4B);
-    assert_eq!(symbols.symbol_count(), 2);
-}
-
-#[test]
-fn empty_allowed_set_is_rejected_before_symbol_consumption() {
-    let mut cdfs = cdfs();
-    let before = cdfs.clone();
-    let mut symbols = decoder(&[0x80, 0x00], CdfUpdateMode::Enabled);
-
-    let err = read_partition_decision(
-        input(
-            AllowedPartitions::new([false; EXT_PARTITION_TYPES]),
-            None,
-            None,
-        ),
-        &mut cdfs,
-        &mut symbols,
-    )
-    .unwrap_err();
-
-    assert!(matches!(err, PartitionDecisionError::EmptyAllowedSet));
-    assert_eq!(symbols.symbol_count(), 0);
-    assert_eq!(cdfs, before);
-}
-
-#[test]
-fn impossible_final_table_result_is_rejected() {
-    let mut cdfs = cdfs();
-    let mut symbols = decoder(&[0x00, 0x80], CdfUpdateMode::Enabled);
-
-    let err = read_partition_decision(
-        input(
-            allowed(&[PartitionType::Vert, PartitionType::Vert3]),
-            None,
-            Some(RectPartitionType::Horz),
-        ),
-        &mut cdfs,
-        &mut symbols,
-    )
-    .unwrap_err();
-
-    assert!(matches!(
-        err,
-        PartitionDecisionError::FinalPartitionDisallowed {
-            partition: PartitionType::Horz
-        }
-    ));
-}
-
-#[test]
-fn empty_payload_literal_branch_is_deterministic() {
-    let mut cdfs = cdfs();
-    let mut symbols = decoder(&[], CdfUpdateMode::Enabled);
-
-    let result = read_partition_decision(
-        input(
-            allowed(&[PartitionType::Vert4A, PartitionType::Vert4B]),
-            None,
-            Some(RectPartitionType::Vert),
-        ),
-        &mut cdfs,
-        &mut symbols,
-    )
-    .unwrap();
-
-    assert_eq!(result, PartitionType::Vert4A);
-    assert_eq!(symbols.symbol_count(), 1);
-}
-
-#[test]
-fn repeated_inputs_are_deterministic() {
-    let input = input(
-        allowed(&[
-            PartitionType::Split,
-            PartitionType::Horz,
-            PartitionType::Vert,
-        ]),
-        None,
-        None,
-    );
-
-    let (first, first_cdfs, first_symbols) = decision(input, &[0x00, 0x80]);
-    let (second, second_cdfs, second_symbols) = decision(input, &[0x00, 0x80]);
-
-    assert_eq!(first.unwrap(), second.unwrap());
-    assert_eq!(first_cdfs, second_cdfs);
-    assert_eq!(
-        first_symbols.consumed_bits().get(),
-        second_symbols.consumed_bits().get()
-    );
-}
-
-#[test]
-fn bounded_payload_matrix_never_panics() {
-    let allowed_sets = [
-        allowed(&[
-            PartitionType::None,
-            PartitionType::Split,
-            PartitionType::Horz,
-        ]),
-        allowed(&[
-            PartitionType::Split,
-            PartitionType::Horz,
-            PartitionType::Vert,
-        ]),
-        allowed(&[
-            PartitionType::Horz,
-            PartitionType::Horz3,
-            PartitionType::Horz4A,
-        ]),
-        allowed(&[
-            PartitionType::Vert,
-            PartitionType::Vert3,
-            PartitionType::Vert4A,
-        ]),
+    #[rustfmt::skip]
+    const CASES: &[PartCase<'_>] = &[
+        (&[P::Horz, P::Vert], Some(P::Vert), None, &[0, 0x80], P::Vert, 0, Some(false)),
+        (&[P::Horz4B], None, None, &[0xFF, 0xFF], P::Horz4B, 0, Some(false)),
+        (&[P::Horz], Some(P::Vert), None, &[0xFF, 0xFF], P::Horz, 0, Some(false)),
+        (&[P::None, P::Horz], Some(P::Vert), Some(R::Horz), &[0, 0x80], P::None, 1, None),
+        (&[P::None, P::Split, P::Horz], None, Some(R::Horz), &[0, 0x80], P::None, 1, Some(true)),
+        (&[P::Split, P::Horz, P::Vert], None, None, &[0xFF, 0xFF], P::Split, 1, None),
+        (&[P::Horz, P::Vert], None, None, &[0xFF, 0xFF], P::Vert, 1, None),
+        (&[P::Horz, P::Horz3], None, Some(R::Horz), &[0xFF, 0xFF], P::Horz3, 1, None),
+        (&[P::Horz, P::Horz3, P::Horz4A, P::Horz4B], None, Some(R::Horz), &[0xFF, 0xFF], P::Horz4B, 3, None),
+        (&[P::Vert, P::Vert4A, P::Vert4B], None, Some(R::Vert), &[0xFF, 0xFF], P::Vert4B, 2, None),
+        (&[P::Vert4A, P::Vert4B], None, Some(R::Vert), &[], P::Vert4A, 1, None),
     ];
-    let payloads: [&[u8]; 5] = [&[], &[0x00], &[0x80], &[0x00, 0x80], &[0xFF, 0xFF]];
-
-    for allowed in allowed_sets {
-        for payload in payloads {
-            let mut cdfs = cdfs();
-            let mut symbols = SymbolDecoder::with_base_and_config(
-                payload,
-                ByteOffset::new(0),
-                SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Enabled),
-            )
-            .unwrap();
-            let _ = read_partition_decision(input(allowed, None, None), &mut cdfs, &mut symbols);
+    #[rustfmt::skip]
+    const SETS: [&[P]; 4] = [
+        &[P::None, P::Split, P::Horz], &[P::Split, P::Horz, P::Vert],
+        &[P::Horz, P::Horz3, P::Horz4A], &[P::Vert, P::Vert3, P::Vert4A],
+    ];
+    let init = FrameCdfSubset::from_defaults().tile_copy();
+    for &(set, imp, rect, pay, exp, cnt, chg) in CASES {
+        let (res, cdfs, syms) = dec(inp(allowed(set), imp, rect), pay);
+        eqs! { (res.unwrap(), syms.symbol_count()) => (exp, cnt); }
+        if let Some(c) = chg {
+            assert_eq!(cdfs != init, c);
+        }
+    }
+    let empty = AllowedPartitions::new([false; EXT_PARTITION_TYPES]);
+    let (e1, c_e, s_e) = dec(inp(empty, None, None), &[0x80, 0]);
+    let (e2, _, _) = dec(
+        inp(allowed(&[P::Vert, P::Vert3]), None, Some(R::Horz)),
+        &[0, 0x80],
+    );
+    ok! {
+        matches!(e1.unwrap_err(), PartitionDecisionError::EmptyAllowedSet);
+        matches!(e2.unwrap_err(), PartitionDecisionError::FinalPartitionDisallowed { partition: P::Horz });
+    }
+    eqs! { (s_e.symbol_count(), c_e) => (0, init); }
+    let di = inp(allowed(&[P::Split, P::Horz, P::Vert]), None, None);
+    let ((r1, c1, s1), (r2, c2, s2)) = (dec(di, &[0, 0x80]), dec(di, &[0, 0x80]));
+    eqs! { (r1.unwrap(), c1, s1.consumed_bits()) => (r2.unwrap(), c2, s2.consumed_bits()); }
+    for set in SETS {
+        for p in [&[][..], &[0], &[0x80], &[0, 0x80], &[0xFF, 0xFF]] {
+            let _ = dec(inp(allowed(set), None, None), p);
         }
     }
 }

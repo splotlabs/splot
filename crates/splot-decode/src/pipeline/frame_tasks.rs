@@ -880,33 +880,24 @@ mod tests {
     use crate::test_support::sha256::picture_digest;
     use splot_recon::{ReferenceSlot, SharedFrame};
 
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     #[test]
-    fn release_idle_frees_the_references_a_finished_split_frame_pins() {
+    fn split_pools_finish_claims_and_scheduler_invariants() {
         let pinned = RefFrameSlot::<u8>::completed(SharedFrame::new(decoded_frame(8, 8)));
         let mut state = inter::InterReferenceState::<u8>::empty().expect("reference state");
-        let slot = ReferenceSlot::new(0).expect("slot");
-        state.put(slot, pinned.share()).expect("store reference");
+        state.put(ReferenceSlot::new(0).expect("slot"), pinned.share()).expect("store reference");
         let mut pools = RowPools::new(1, 1, &DecodeBuffers::new());
         let split = &mut u8::pools(&mut pools).split;
-        let workers = Arc::clone(&split.workers);
-        let mut frame = SplitFrame::new(RowWake::detached(), &DecodeOptions::default(), workers);
-        let workspace = frame.workspace.get_mut();
-        let _ = workspace
-            .install_reference(state)
-            .expect("install reference");
+        let mut frame = SplitFrame::new(RowWake::detached(), &DecodeOptions::default(), Arc::clone(&split.workers));
+        let _ = frame.workspace.get_mut().install_reference(state).expect("install reference");
         split.slots.push(Arc::new(frame));
         assert!(!pinned.is_sole_handle());
-
         pools.retire_idle();
-
         assert!(pinned.is_sole_handle());
-    }
 
-    #[test]
-    fn each_sample_type_resets_its_own_parse_progress_after_readers_release() {
         let rows = DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows");
-        let mut pools = RowPools::new(2, 1, &DecodeBuffers::new());
-        let options = DecodeOptions::default();
+        let (mut pools, options) = (RowPools::new(2, 1, &DecodeBuffers::new()), DecodeOptions::default());
         let (index, first) = u8::pools(&mut pools).split.reserve(&rows, &options);
         assert_eq!(index, 0);
         first.cell().publish(1);
@@ -916,210 +907,96 @@ mod tests {
         drop(ten);
         let (pointer, wake) = (Arc::as_ptr(&first) as usize, rows.wake());
         let reader = splot_parallel::spawn_thread("reader", move || {
-            for _ in 0..1024 {
-                assert_eq!(first.cell().current(), 1);
-                std::thread::yield_now();
-            }
+            for _ in 0..1024 { assert_eq!(first.cell().current(), 1); std::thread::yield_now(); }
             drop(first);
             wake.notify();
-        })
-        .expect("reader thread");
+        }).expect("reader thread");
         let (index, reused) = u8::pools(&mut pools).split.reserve(&rows, &options);
-        assert_eq!((index, Arc::as_ptr(&reused) as usize), (0, pointer));
-        assert_eq!(reused.cell().current(), 0);
+        assert_eq!((index, Arc::as_ptr(&reused) as usize, reused.cell().current()), (0, pointer, 0));
         reader.join().expect("reader joins");
         drop((reused, second));
-        for _ in 0..128 {
-            drop(u8::pools(&mut pools).split.reserve(&rows, &options));
-        }
+        for _ in 0..128 { drop(u8::pools(&mut pools).split.reserve(&rows, &options)); }
         assert_eq!(u8::pools(&mut pools).split.parse.len(), 2);
-    }
 
-    #[test]
-    fn finish_advance_is_not_claimable_until_init_publishes_the_frontier() {
         let frame = FinishFrame::<u8>::new(RowWake::detached());
         frame.stages[FINISH_ADVANCE].set_rows(1);
         assert!(frame.claim().is_none());
         frame.started.store(true, Ordering::Release);
-        assert!(
-            frame
-                .claim()
-                .is_some_and(|claim| claim.stage == FINISH_ADVANCE)
-        );
-    }
+        assert!(frame.claim().is_some_and(|c| c.stage == FINISH_ADVANCE));
 
-    #[test]
-    fn decoder_work_size_and_typed_row_scheduler() {
         assert!(core::mem::size_of::<DecoderWork>() <= 2 * core::mem::size_of::<usize>());
-        let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .expect("auto backend");
-        assert!(
-            crate::pipeline::row_scheduler(core::num::NonZeroUsize::MIN, backend)
-                .expect("single-thread scheduler")
-                .is_none()
-        );
-        let rows = crate::pipeline::row_scheduler(
-            core::num::NonZeroUsize::new(3).expect("non-zero worker count"),
-            backend,
-        )
-        .expect("typed scheduler")
-        .expect("multi-thread scheduler");
+        let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).expect("auto backend");
+        assert!(crate::pipeline::row_scheduler(core::num::NonZeroUsize::MIN, backend).expect("single-thread scheduler").is_none());
+        let rows = crate::pipeline::row_scheduler(core::num::NonZeroUsize::new(3).expect("non-zero worker count"), backend).expect("typed scheduler").expect("multi-thread scheduler");
         let frame = Arc::new(FinishFrame::<u8>::new(rows.wake()));
         frame.stages[FINISH_ADVANCE].set_rows(1);
         frame.started.store(true, Ordering::Release);
         rows.push(DecoderWork::Finish8(Arc::clone(&frame)));
         rows.wait(|| Arc::strong_count(&frame) == 1);
-        assert!(frame.done());
-        assert!(frame.failed.load(Ordering::Acquire));
-    }
+        assert!(frame.done() && frame.failed.load(Ordering::Acquire));
 
-    #[test]
-    fn row_pools_initialize_each_bit_depth_lazily() {
-        let rows = DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows");
-        let mut pools = RowPools::new(2, 2, &DecodeBuffers::new());
-        assert!(pools.eight.is_none());
-        assert!(pools.ten.is_none());
-
+        let (rows, mut pools) = (DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows"), RowPools::new(2, 2, &DecodeBuffers::new()));
+        assert!(pools.eight.is_none() && pools.ten.is_none());
         pools.retire_idle();
         pools.drain(&rows);
-        let eight_slot = PipelineFrameSlot::Eight(RefFrameSlot::<u8>::completed(SharedFrame::new(
-            decoded_frame(8, 8),
-        )));
-        let ten_slot = PipelineFrameSlot::Ten(RefFrameSlot::<u16>::completed(SharedFrame::new(
-            crate::test_support::yuv420_workspace_with(BitDepth::Ten, 8, 8, 0)
-                .freeze()
-                .expect("ten frame"),
-        )));
+        let eight_slot = PipelineFrameSlot::Eight(RefFrameSlot::<u8>::completed(SharedFrame::new(decoded_frame(8, 8))));
+        let ten_slot = PipelineFrameSlot::Ten(RefFrameSlot::<u16>::completed(SharedFrame::new(crate::test_support::yuv420_workspace_with(BitDepth::Ten, 8, 8, 0).freeze().expect("ten frame"))));
         pools.recycle_frame_filter_records(&eight_slot, FrameFilterRecords::default());
         pools.recycle_frame_filter_records(&ten_slot, FrameFilterRecords::default());
-        assert!(pools.eight.is_none());
-        assert!(pools.ten.is_none());
-
+        assert!(pools.eight.is_none() && pools.ten.is_none());
         let _ = u8::pools(&mut pools);
-        assert!(pools.eight.is_some());
-        assert!(pools.ten.is_none());
-
+        assert!(pools.eight.is_some() && pools.ten.is_none());
         let _ = u16::pools(&mut pools);
         assert!(pools.ten.is_some());
-    }
 
-    #[test]
-    fn independent_frames_can_parse_until_their_own_jobs_finish() {
         let workers = Arc::new(inter::InterReconScratchPool::<u8>::new(4));
-        let mut first = SplitFrame::new(
-            RowWake::detached(),
-            &DecodeOptions::default(),
-            Arc::clone(&workers),
-        );
-        let mut later = SplitFrame::new(RowWake::detached(), &DecodeOptions::default(), workers);
-        for frame in [&mut first, &mut later] {
-            frame.stages[PARSE].reset(1);
-            assert_eq!(
-                frame.claim_critical(),
-                Some(Claim {
-                    stage: PARSE,
-                    row: 0
-                })
-            );
-        }
+        let (mut first, mut later) = (SplitFrame::new(RowWake::detached(), &options, Arc::clone(&workers)), SplitFrame::new(RowWake::detached(), &options, workers));
+        for f in [&mut first, &mut later] { f.stages[PARSE].reset(1); assert_eq!(f.claim_critical(), Some(Claim { stage: PARSE, row: 0 })); }
         later.stages[PARSE].finish(0);
         later.tiles.set_rows(3);
-        assert_eq!(
-            later.claim_critical(),
-            Some(Claim {
-                stage: TILE,
-                row: 0
-            })
-        );
+        assert_eq!(later.claim_critical(), Some(Claim { stage: TILE, row: 0 }));
         first.fail(inter::invalid_inter_tile_scheduling_state());
         assert!(first.claim_critical().is_none());
-        for row in 1..3 {
-            assert_eq!(later.claim_critical(), Some(Claim { stage: TILE, row }));
-        }
+        for row in 1..3 { assert_eq!(later.claim_critical(), Some(Claim { stage: TILE, row })); }
         assert!(later.claim_critical().is_none());
     }
 
     #[test]
-    fn scheduled_decode_returns_live_units_to_zero_on_normal_and_failed_streams()
-    -> core::result::Result<(), Box<dyn std::error::Error>> {
-        const EIGHT_BIT_FIXTURE: &[u8] = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/\
-             syn-3frame-derived-smvp-96x64-q100.ivf"
-        );
-        const TEN_BIT_FIXTURE: &[u8] = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/\
-             syn-2frame-multirow-inter-64x256-10bit-q100.ivf"
-        );
-        const TWO_TILE_FIXTURE: &[u8] = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/\
-             syn-4frame-bawp-tile-column-256x128.ivf"
-        );
-
-        let serial = crate::DecodeContext::new(crate::DecodeRuntimeConfig::new(
-            splot_parallel::ThreadCount::from(1usize),
-        ))?;
-        let context = crate::DecodeContext::new(crate::DecodeRuntimeConfig::new(
-            splot_parallel::ThreadCount::from(8usize),
-        ))?;
-        let live_units = |ctx: &crate::DecodeContext| {
-            ctx.decode_buffers()
-                .map_or(0, |buffers| buffers.live_units())
-        };
-        for fixture in [EIGHT_BIT_FIXTURE, TEN_BIT_FIXTURE, TWO_TILE_FIXTURE] {
-            let expected = serial.decode_frame_report_bytes(
-                fixture,
-                DecodeOptions::default(),
-                picture_digest,
-            )?;
-            let actual = context.decode_frame_report_bytes(
-                fixture,
-                DecodeOptions::default(),
-                picture_digest,
-            )?;
-            assert_eq!(actual.frames.len(), expected.frames.len());
-            for (got, want) in actual.frames.iter().zip(&expected.frames) {
-                assert_eq!(got.value, want.value);
+    fn scheduled_decode_returns_live_units_to_zero_on_normal_and_failed_streams() -> core::result::Result<(), Box<dyn std::error::Error>> {
+        const FIXTURES: [&[u8]; 3] = [
+            include_bytes!("../../../../tests/conformance/vectors/valid/syn-3frame-derived-smvp-96x64-q100.ivf"),
+            include_bytes!("../../../../tests/conformance/vectors/valid/syn-2frame-multirow-inter-64x256-10bit-q100.ivf"),
+            include_bytes!("../../../../tests/conformance/vectors/valid/syn-4frame-bawp-tile-column-256x128.ivf"),
+        ];
+        let serial = crate::DecodeContext::new(crate::DecodeRuntimeConfig::new(splot_parallel::ThreadCount::from(1usize)))?;
+        let context = crate::DecodeContext::new(crate::DecodeRuntimeConfig::new(splot_parallel::ThreadCount::from(8usize)))?;
+        let live_units = |ctx: &crate::DecodeContext| ctx.decode_buffers().map_or(0, |b| b.live_units());
+        let check_all = |exp_live: usize| -> core::result::Result<(), Box<dyn std::error::Error>> {
+            for fixture in FIXTURES {
+                let expected = serial.decode_frame_report_bytes(fixture, DecodeOptions::default(), picture_digest)?;
+                let actual = context.decode_frame_report_bytes(fixture, DecodeOptions::default(), picture_digest)?;
+                assert_eq!(actual.frames.len(), expected.frames.len());
+                for (got, want) in actual.frames.iter().zip(&expected.frames) { assert_eq!(got.value, want.value); }
+                assert_eq!(live_units(&context), exp_live);
             }
-            assert_eq!(live_units(&context), 0);
-        }
-
+            Ok(())
+        };
+        check_all(0)?;
         let buffers = context.decode_buffers().expect("retained decode buffers");
         let held: Vec<_> = (0..64).map(|_| buffers.checkout_unit_buffers()).collect();
         assert_eq!(buffers.live_units(), 64);
-        for fixture in [EIGHT_BIT_FIXTURE, TEN_BIT_FIXTURE, TWO_TILE_FIXTURE] {
-            let expected = serial.decode_frame_report_bytes(
-                fixture,
-                DecodeOptions::default(),
-                picture_digest,
-            )?;
-            let actual = context.decode_frame_report_bytes(
-                fixture,
-                DecodeOptions::default(),
-                picture_digest,
-            )?;
-            for (got, want) in actual.frames.iter().zip(&expected.frames) {
-                assert_eq!(got.value, want.value);
-            }
-            assert_eq!(live_units(&context), 64);
-        }
+        check_all(64)?;
         drop(held);
         assert_eq!(live_units(&context), 0);
 
-        let mut corrupted = TWO_TILE_FIXTURE.to_vec();
+        let mut corrupted = FIXTURES[2].to_vec();
         let last = corrupted.len().saturating_sub(1);
         corrupted[last] ^= 0xff;
-        assert!(
-            context
-                .decode_frame_report_bytes(&corrupted, DecodeOptions::default(), picture_digest)
-                .is_err()
-        );
+        assert!(context.decode_frame_report_bytes(&corrupted, DecodeOptions::default(), picture_digest).is_err());
         assert_eq!(live_units(&context), 0);
-        context.decode_frame_report_bytes(
-            TWO_TILE_FIXTURE,
-            DecodeOptions::default(),
-            picture_digest,
-        )?;
+        context.decode_frame_report_bytes(FIXTURES[2], DecodeOptions::default(), picture_digest)?;
         assert_eq!(live_units(&context), 0);
         Ok(())
+    }
     }
 }

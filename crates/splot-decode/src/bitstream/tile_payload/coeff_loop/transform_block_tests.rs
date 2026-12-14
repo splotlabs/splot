@@ -1,144 +1,107 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::super::coeff_is_low_frequency;
+use super::super::super::cdf::EobPtSize;
+use super::super::{TX_GEOMETRY, coeff_is_low_frequency};
 use super::*;
+use splot_recon::coefficient_scan_slice;
 
-#[test]
-fn low_frequency_positions_are_a_scan_prefix() {
-    use splot_recon::{TransformClass, coefficient_scan_slice};
-    fn check<const CLASS: usize, const LUMA: bool>(class: TransformClass) {
-        let tx_class = [
-            TransformClass::TwoD,
-            TransformClass::Horizontal,
-            TransformClass::Vertical,
-        ][CLASS];
-        for width_log2 in 2..=5u32 {
-            for height in [4, 8, 16, 32] {
-                let width = 1usize << width_log2;
-                let scan = coefficient_scan_slice(width, height, class).unwrap();
-                let end = lf_scan_end::<CLASS, LUMA>(width, height);
-                for (scan_index, &pos) in scan.iter().enumerate() {
-                    let pos = usize::from(pos);
-                    let entry =
-                        CoeffScanEntry::new(scan_index, pos, pos >> width_log2, pos % width);
-                    let is_lf = coeff_is_low_frequency(entry, usize::from(!LUMA), tx_class);
-                    assert_eq!(is_lf, scan_index < end, "{CLASS} {LUMA} {width}x{height}");
-                }
-            }
-        }
-    }
-    check::<0, true>(TransformClass::TwoD);
-    check::<0, false>(TransformClass::TwoD);
-    check::<1, true>(TransformClass::Horizontal);
-    check::<1, false>(TransformClass::Horizontal);
-    check::<2, true>(TransformClass::Vertical);
-    check::<2, false>(TransformClass::Vertical);
-}
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
 
-fn geometry(width: usize, height: usize) -> &'static TxGeometry {
-    super::super::TX_GEOMETRY
+fn geom(w: usize, h: usize) -> &'static TxGeometry {
+    TX_GEOMETRY
         .iter()
-        .find(|tx| usize::from(tx.width) == width && usize::from(tx.height) == height)
+        .find(|t| usize::from(t.width) == w && usize::from(t.height) == h)
         .unwrap()
 }
 
+fn check_lf<const C: usize, const LUMA: bool>(class: TransformClass) {
+    for wl in 2..=5u32 {
+        for ht in [4, 8, 16, 32] {
+            let wd = 1usize << wl;
+            let (scan, end) = (
+                coefficient_scan_slice(wd, ht, class).unwrap(),
+                lf_scan_end::<C, LUMA>(wd, ht),
+            );
+            for (idx, &pos) in scan.iter().enumerate() {
+                let pos = usize::from(pos);
+                let ent = CoeffScanEntry::new(idx, pos, pos >> wl, pos % wd);
+                assert_eq!(
+                    coeff_is_low_frequency(ent, usize::from(!LUMA), class),
+                    idx < end
+                );
+            }
+        }
+    }
+}
+
 #[test]
-fn grid_scans_hold_each_shape_scan_with_its_grid_index() {
-    for (class, recon_class) in [
-        (TransformClass::TwoD, TransformClass::TwoD),
-        (TransformClass::Horizontal, TransformClass::Horizontal),
-        (TransformClass::Vertical, TransformClass::Vertical),
-    ] {
-        for width in [4, 8, 16, 32] {
-            for height in [4, 8, 16, 32] {
-                let scan = splot_recon::coefficient_scan_slice(width, height, recon_class).unwrap();
-                let grid = grid_scan(class, geometry(width, height), scan.len()).unwrap();
-                for (i, (&pos, &entry)) in scan.iter().zip(grid).enumerate() {
+fn scans_low_frequency_extents_contexts_and_tx_geometry() {
+    use TransformClass as TC;
+    #[rustfmt::skip]
+    const EXT: [(usize, usize, usize, usize); 4] = [(4, 4, 0, 16), (4, 4, 17, 16), (32, 32, 1, 1), (32, 32, 1025, 1024)];
+    type GeomCase = (usize, (u8, u8, u8, u8, u8, EobPtSize));
+    #[rustfmt::skip]
+    const GEOMS: [GeomCase; 4] = [
+        (0, (1, 1, 4, 4, 0, EobPtSize::Pt16)), (4, (16, 16, 32, 32, 4, EobPtSize::Pt1024)),
+        (6, (2, 1, 8, 4, 1, EobPtSize::Pt32)), (18, (16, 4, 32, 16, 3, EobPtSize::Pt512)),
+    ];
+    check_lf::<0, true>(TC::TwoD);
+    check_lf::<0, false>(TC::TwoD);
+    check_lf::<1, true>(TC::Horizontal);
+    check_lf::<1, false>(TC::Horizontal);
+    check_lf::<2, true>(TC::Vertical);
+    check_lf::<2, false>(TC::Vertical);
+
+    for class in [TC::TwoD, TC::Horizontal, TC::Vertical] {
+        for wd in [4, 8, 16, 32] {
+            for ht in [4, 8, 16, 32] {
+                let (tx, scan) = (geom(wd, ht), coefficient_scan_slice(wd, ht, class).unwrap());
+                let grid = grid_scan(class, tx, scan.len()).unwrap();
+                let mut ext = 0;
+                for (idx, (&pos, &ent)) in scan.iter().zip(grid).enumerate() {
                     let pos = usize::from(pos);
-                    assert_eq!(entry_pos(entry), pos);
-                    assert_eq!(entry >> 22, i as u32);
-                    let expected = (pos / width) * LEVEL_STRIDE + pos % width;
-                    assert_eq!(entry_grid(entry), expected);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn scan_extent_bounds_every_scan_prefix() {
-    for (class, recon_class) in [
-        (TransformClass::TwoD, TransformClass::TwoD),
-        (TransformClass::Horizontal, TransformClass::Horizontal),
-        (TransformClass::Vertical, TransformClass::Vertical),
-    ] {
-        for width in [4, 8, 16, 32] {
-            for height in [4, 8, 16, 32] {
-                let scan = splot_recon::coefficient_scan_slice(width, height, recon_class).unwrap();
-                let mut extent = 0;
-                let tx = geometry(width, height);
-                for (eob, &pos) in (1..).zip(scan) {
-                    extent = extent.max(usize::from(pos) + 1);
-                    assert_eq!(scan_extent(class, tx, eob), extent);
-                }
-            }
-        }
-    }
-    let class = TransformClass::TwoD;
-    assert_eq!(scan_extent(class, geometry(4, 4), 0), 16);
-    assert_eq!(scan_extent(class, geometry(4, 4), 17), 16);
-    assert_eq!(scan_extent(class, geometry(32, 32), 1), 1);
-    assert_eq!(scan_extent(class, geometry(32, 32), 1025), 1024);
-}
-
-#[test]
-fn grid_scan_rejects_bad_eobs() {
-    let class = TransformClass::TwoD;
-    assert!(grid_scan(class, geometry(4, 4), 0).is_err());
-    assert!(grid_scan(class, geometry(4, 4), 17).is_err());
-    assert_eq!(grid_scan(class, geometry(4, 4), 16).unwrap().len(), 16);
-}
-
-#[test]
-fn scan_entry_context_classes_give_the_luma_2d_base_contexts() {
-    for width in [4, 8, 16, 32] {
-        for height in [4, 8, 16, 32] {
-            let len = width * height;
-            let scan = grid_scan(TransformClass::TwoD, geometry(width, height), len).unwrap();
-            for (scan_index, &entry) in scan.iter().enumerate().skip(1) {
-                let pos = entry_pos(entry);
-                let diagonal = pos / width + pos % width;
-                let class = ctx_class_of(entry);
-                let (hf, lf) = (&CTX_2D[0][class], &CTX_2D[1][class]);
-                for (mag, (&hf, &lf)) in hf.iter().zip(lf).enumerate() {
-                    let half = (mag + 1) >> 1;
-                    if scan_index < lf_scan_end::<0, true>(width, height) {
-                        let (cap, offset) =
-                            LF_2D_CONTEXT_CAP_AND_OFFSET[1 + usize::from(diagonal >= 2)];
-                        assert_eq!(usize::from(lf), half.min(cap) + offset);
-                    } else {
-                        let bucket = usize::from(diagonal >= 6) + usize::from(diagonal >= 8);
-                        let ctx = half.min(4) + HF_2D_CONTEXT_OFFSET[bucket];
-                        assert_eq!(usize::from(hf), 2 * ctx);
+                    ext = ext.max(pos + 1);
+                    eqs! {
+                        (entry_pos(ent), ent >> 22, entry_grid(ent)) => (pos, idx as u32, (pos / wd) * LEVEL_STRIDE + pos % wd);
+                        scan_extent(class, tx, idx + 1) => ext;
                     }
                 }
             }
         }
     }
-}
 
-#[test]
-fn tx_geometry_spot_checks() {
-    use super::super::super::cdf::EobPtSize;
-    use super::super::TX_GEOMETRY;
+    for (w, h, eob, exp) in EXT {
+        assert_eq!(scan_extent(TC::TwoD, geom(w, h), eob), exp);
+    }
+    assert!(
+        grid_scan(TC::TwoD, geom(4, 4), 0).is_err() && grid_scan(TC::TwoD, geom(4, 4), 17).is_err()
+    );
+    eqs! { grid_scan(TC::TwoD, geom(4, 4), 16).unwrap().len() => 16; }
 
-    let tx = |tx_size: usize| {
-        let tx = TX_GEOMETRY[tx_size];
-        (tx.w4, tx.h4, tx.width, tx.height, tx.size_ctx, tx.eob_size)
-    };
-    assert_eq!(tx(0), (1, 1, 4, 4, 0, EobPtSize::Pt16));
-    assert_eq!(tx(4), (16, 16, 32, 32, 4, EobPtSize::Pt1024));
-    assert_eq!(tx(6), (2, 1, 8, 4, 1, EobPtSize::Pt32));
-    assert_eq!(tx(18), (16, 4, 32, 16, 3, EobPtSize::Pt512));
+    for w in [4, 8, 16, 32] {
+        for h in [4, 8, 16, 32] {
+            let scan = grid_scan(TC::TwoD, geom(w, h), w * h).unwrap();
+            let lf_end = lf_scan_end::<0, true>(w, h);
+            for (si, &e) in scan.iter().enumerate().skip(1) {
+                let (pos, cls) = (entry_pos(e), ctx_class_of(e));
+                let diag = pos / w + pos % w;
+                for (mag, (&hf, &lf)) in CTX_2D[0][cls].iter().zip(&CTX_2D[1][cls]).enumerate() {
+                    let half = (mag + 1) >> 1;
+                    if si < lf_end {
+                        let (cap, off) = LF_2D_CONTEXT_CAP_AND_OFFSET[1 + usize::from(diag >= 2)];
+                        assert_eq!(usize::from(lf), half.min(cap) + off);
+                    } else {
+                        let b = usize::from(diag >= 6) + usize::from(diag >= 8);
+                        assert_eq!(usize::from(hf), 2 * (half.min(4) + HF_2D_CONTEXT_OFFSET[b]));
+                    }
+                }
+            }
+        }
+    }
+
+    for (i, exp) in GEOMS {
+        let t = TX_GEOMETRY[i];
+        assert_eq!((t.w4, t.h4, t.width, t.height, t.size_ctx, t.eob_size), exp);
+    }
 }

@@ -85,404 +85,110 @@ mod tests {
     use super::*;
     use splot_recon::{BitDepth, FramePlanes, PixelFormat, Plane, PlaneId};
 
-    fn test_partition(sb128: bool, sb256: bool) -> SequencePartitionConfig {
-        SequencePartitionConfig {
-            use_256x256_superblock: sb256,
-            use_128x128_superblock: sb128 && !sb256,
-            enable_sdp: false,
-            enable_extended_sdp: false,
-            enable_ext_partitions: true,
-            enable_uneven_4way_partitions: false,
-            reduce_pb_aspect_ratio: false,
-            max_pb_aspect_ratio: 8,
-        }
-    }
+    macro_rules! helpers { ($($item:item)*) => { $($item)* }; }
+    macro_rules! test_fns { ($(fn $n:ident() $(-> $r:ty)? $b:block)*) => { $(#[test] fn $n() $(-> $r)? $b)* }; }
 
-    #[test]
-    fn bridge_reconstruction_preserves_mi_padding_for_later_references() -> Result<()> {
-        let info = DecodedFrameInfo::new(
-            OutputIndex::new(0),
-            BitDepth::Eight,
-            PixelFormat::Yuv420,
-            PlaneSize::new(10, 14)?,
-            PlaneRect::new(0, 0, 10, 14)?,
-        )?
-        .with_storage_luma_size(PlaneSize::new(16, 16)?)?;
-        let mut source = CurrentFrameWorkspace::new(info, 0u8)?;
-        for (plane, side) in [(PlaneId::Y, 16), (PlaneId::U, 8), (PlaneId::V, 8)] {
-            let samples: Vec<u8> = (0..side * side).map(|i| (i % 251) as u8).collect();
-            source.write_rect_with(
-                crate::test_support::test_backend(),
-                plane,
-                PlaneRect::new(0, 0, side, side)?,
-                &samples,
-                side,
-            )?;
-        }
-        let source = source.freeze()?;
-        let partition = test_partition(true, false);
-        let bridge = crate::test_support::with_auto_backend!(backend => reconstruct(
-            backend,
-            &HeldFrameSamples::Settled(&source),
-            partition,
-            false,
-            FrameSize::new(10, 14),
-            info.visible_luma_rect(),
-            1,
-            ByteOffset::new(0),
-        ))?;
-        assert_eq!(bridge.coded_luma_size(), info.coded_luma_size());
-        assert_eq!(bridge.info().storage_luma_size(), info.storage_luma_size());
-        assert_eq!(bridge.info().visible_luma_rect(), info.visible_luma_rect());
-        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-            assert_eq!(bridge.plane(plane), source.plane(plane));
-        }
-
-        let from_source = crate::test_support::with_auto_backend!(backend => reconstruct(
-            backend,
-            &HeldFrameSamples::Settled(&source),
-            partition,
-            false,
-            FrameSize::new(8, 8),
-            PlaneRect::new(0, 0, 8, 8)?,
-            2,
-            ByteOffset::new(0),
-        ))?;
-        let from_bridge = crate::test_support::with_auto_backend!(backend => reconstruct(
-            backend,
-            &HeldFrameSamples::Settled(&bridge),
-            partition,
-            false,
-            FrameSize::new(8, 8),
-            PlaneRect::new(0, 0, 8, 8)?,
-            2,
-            ByteOffset::new(0),
-        ))?;
-        assert_eq!(from_bridge, from_source);
-        Ok(())
-    }
-
-    #[test]
-    fn bridge_reconstruction_scales_the_selected_reference() -> Result<()> {
-        let source_size = PlaneSize::new(4, 4)?;
-        let source_rect = PlaneRect::new(0, 0, 4, 4)?;
-        let source_info = DecodedFrameInfo::new(
-            OutputIndex::new(7),
-            BitDepth::Eight,
-            PixelFormat::Monochrome,
-            source_size,
-            source_rect,
-        )?;
-        let source = DecodedFrame::try_new(
-            source_info,
-            FramePlanes::new(
-                Plane::from_vec(source_size, 4, source_rect, (0..16).collect::<Vec<u8>>())?,
-                None,
-                None,
-            ),
-        )?;
-
-        let bridge = crate::test_support::with_auto_backend!(backend => reconstruct(
-            backend,
-            &HeldFrameSamples::Settled(&source),
-            test_partition(false, false),
-            false,
-            FrameSize::new(2, 3),
-            PlaneRect::new(0, 0, 2, 3)?,
-            11,
-            ByteOffset::new(0),
-        ))?;
-
-        assert_eq!(bridge.output_index(), OutputIndex::new(11));
-        assert_eq!(bridge.coded_luma_size(), PlaneSize::new(2, 3)?);
-        let visible: Vec<_> = bridge.y().visible_rows().flatten().copied().collect();
-        assert_ne!(visible, &[0, 1, 4, 5, 8, 9]);
-        Ok(())
-    }
-
-    #[test]
-    fn bru_inactive_motion_field_preserves_full_ref_order_hints_and_nonzero_bru_ref() {
-        let hints = [Some(10), Some(20), Some(30)];
-        let field = motion_field(FrameSize::new(16, 16), 16, 25, 20, &hints).expect("motion field");
-        let expected_meta = TemporalMotionField::new_with_metadata(4, 4, true, (16, 16), &hints)
-            .expect("expected metadata")
-            .metadata();
-        assert_eq!(field.metadata(), expected_meta);
-        for y8 in 0..2 {
-            for x8 in 0..2 {
-                assert_eq!(field.stored_cell(y8, x8), Some([1, 0, 0, 1, 0, 0]));
+    helpers! {
+        fn part(sb128: bool, sb256: bool) -> SequencePartitionConfig {
+            SequencePartitionConfig {
+                use_256x256_superblock: sb256, use_128x128_superblock: sb128 && !sb256,
+                enable_sdp: false, enable_extended_sdp: false, enable_ext_partitions: true,
+                enable_uneven_4way_partitions: false, reduce_pb_aspect_ratio: false, max_pb_aspect_ratio: 8,
             }
         }
-    }
 
-    #[test]
-    fn bridge_motion_field_sets_band_rows_from_superblock_height() {
-        let hints = [Some(10)];
-        for (partition, expected_band_rows8) in [
-            (test_partition(false, false), 8usize),
-            (test_partition(true, false), 16usize),
-            (test_partition(false, true), 32usize),
-        ] {
-            let sb_h4 = crate::tile::frame_superblock_h4(partition.seq_sb_size(), false);
-            let field = motion_field(FrameSize::new(128, 128), sb_h4, 20, 10, &hints)
-                .expect("bridge motion field");
-            assert_eq!(field.layout().band_rows8(), expected_band_rows8);
+        fn run_recon<T: ReconSample>(src: &DecodedFrame<T>, p: SequencePartitionConfig, intra: bool, (w, h): (u32, u32), out: u64) -> Result<DecodedFrame<T>> {
+            crate::test_support::with_auto_backend!(b => reconstruct(b, &HeldFrameSamples::Settled(src), p, intra, FrameSize::new(w, h), PlaneRect::new(0, 0, w as usize, h as usize)?, out, ByteOffset::new(0)))
         }
-        assert!(motion_field(FrameSize::new(128, 128), 0, 20, 10, &hints).is_none());
-        assert!(motion_field(FrameSize::new(128, 128), 8, 20, 10, &hints).is_none());
-    }
 
-    fn patterned_frame_u8(
-        width: usize,
-        height: usize,
-        pixel_format: PixelFormat,
-    ) -> Result<DecodedFrame<u8>> {
-        let storage_w = width.next_multiple_of(8);
-        let storage_h = height.next_multiple_of(8);
-        let info = DecodedFrameInfo::new(
-            OutputIndex::new(0),
-            BitDepth::Eight,
-            pixel_format,
-            PlaneSize::new(width, height)?,
-            PlaneRect::new(0, 0, width, height)?,
-        )?
-        .with_storage_luma_size(PlaneSize::new(storage_w, storage_h)?)?;
-        let mut ws = CurrentFrameWorkspace::new(info, 0u8)?;
-        let sub_x = usize::from(pixel_format.subsampling_x());
-        let sub_y = usize::from(pixel_format.subsampling_y());
-        let planes: &[(PlaneId, usize, usize)] = if pixel_format.is_monochrome() {
-            &[(PlaneId::Y, storage_w, storage_h)]
-        } else {
-            &[
-                (PlaneId::Y, storage_w, storage_h),
-                (PlaneId::U, storage_w >> sub_x, storage_h >> sub_y),
-                (PlaneId::V, storage_w >> sub_x, storage_h >> sub_y),
-            ]
-        };
-        for &(plane, pw, ph) in planes {
-            let mut samples = Vec::with_capacity(pw * ph);
-            let bias = match plane {
-                PlaneId::Y => 13usize,
-                PlaneId::U => 71,
-                PlaneId::V => 157,
+        fn patterned_frame<T: ReconSample>(bd: BitDepth, w: usize, h: usize, pf: PixelFormat, (mx, my, mo, biases): (usize, usize, usize, [usize; 3])) -> Result<DecodedFrame<T>> {
+            let (sw, sh) = (w.next_multiple_of(8), h.next_multiple_of(8));
+            let info = DecodedFrameInfo::new(OutputIndex::new(0), bd, pf, PlaneSize::new(w, h)?, PlaneRect::new(0, 0, w, h)?)?.with_storage_luma_size(PlaneSize::new(sw, sh)?)?;
+            let mut ws = CurrentFrameWorkspace::new(info, T::try_from_u16(0).unwrap())?;
+            let (sx, sy) = (usize::from(pf.subsampling_x()), usize::from(pf.subsampling_y()));
+            let planes: &[(PlaneId, usize, usize, usize)] = if pf.is_monochrome() {
+                &[(PlaneId::Y, sw, sh, biases[0])]
+            } else {
+                &[(PlaneId::Y, sw, sh, biases[0]), (PlaneId::U, sw >> sx, sh >> sy, biases[1]), (PlaneId::V, sw >> sx, sh >> sy, biases[2])]
             };
-            for y in 0..ph {
-                for x in 0..pw {
-                    samples.push(((x * 7 + y * 11 + bias) % 251) as u8);
-                }
+            for &(plane, pw, ph, bias) in planes {
+                let samples: Vec<T> = (0..ph).flat_map(|y| (0..pw).map(move |x| T::try_from_u16(((x * mx + y * my + bias) % mo) as u16).unwrap())).collect();
+                ws.write_rect_with(crate::test_support::test_backend(), plane, PlaneRect::new(0, 0, pw, ph)?, &samples, pw)?;
             }
-            ws.write_rect_with(
-                crate::test_support::test_backend(),
-                plane,
-                PlaneRect::new(0, 0, pw, ph)?,
-                &samples,
-                pw,
-            )?;
+            Ok(ws.freeze()?)
         }
-        Ok(ws.freeze()?)
+
+        fn pat8(w: usize, h: usize, pf: PixelFormat) -> Result<DecodedFrame<u8>> { patterned_frame(BitDepth::Eight, w, h, pf, (7, 11, 251, [13, 71, 157])) }
+        fn pat10(w: usize, h: usize, pf: PixelFormat) -> Result<DecodedFrame<u16>> { patterned_frame(BitDepth::Ten, w, h, pf, (13, 19, 1021, [29, 311, 641])) }
     }
 
-    fn patterned_frame_u16(
-        width: usize,
-        height: usize,
-        pixel_format: PixelFormat,
-    ) -> Result<DecodedFrame<u16>> {
-        let storage_w = width.next_multiple_of(8);
-        let storage_h = height.next_multiple_of(8);
-        let info = DecodedFrameInfo::new(
-            OutputIndex::new(0),
-            BitDepth::Ten,
-            pixel_format,
-            PlaneSize::new(width, height)?,
-            PlaneRect::new(0, 0, width, height)?,
-        )?
-        .with_storage_luma_size(PlaneSize::new(storage_w, storage_h)?)?;
-        let mut ws = CurrentFrameWorkspace::new(info, 0u16)?;
-        let sub_x = usize::from(pixel_format.subsampling_x());
-        let sub_y = usize::from(pixel_format.subsampling_y());
-        for (plane, pw, ph) in [
-            (PlaneId::Y, storage_w, storage_h),
-            (PlaneId::U, storage_w >> sub_x, storage_h >> sub_y),
-            (PlaneId::V, storage_w >> sub_x, storage_h >> sub_y),
-        ] {
-            let mut samples = Vec::with_capacity(pw * ph);
-            let bias = match plane {
-                PlaneId::Y => 29usize,
-                PlaneId::U => 311,
-                PlaneId::V => 641,
-            };
-            for y in 0..ph {
-                for x in 0..pw {
-                    samples.push(((x * 13 + y * 19 + bias) % 1021) as u16);
-                }
+    test_fns! {
+        fn bridge_reconstruction_preserves_mi_padding_for_later_references() -> Result<()> {
+            let info = DecodedFrameInfo::new(OutputIndex::new(0), BitDepth::Eight, PixelFormat::Yuv420, PlaneSize::new(10, 14)?, PlaneRect::new(0, 0, 10, 14)?)?.with_storage_luma_size(PlaneSize::new(16, 16)?)?;
+            let mut source = CurrentFrameWorkspace::new(info, 0u8)?;
+            for (plane, side) in [(PlaneId::Y, 16), (PlaneId::U, 8), (PlaneId::V, 8)] {
+                let samples: Vec<u8> = (0..side * side).map(|i| (i % 251) as u8).collect();
+                source.write_rect_with(crate::test_support::test_backend(), plane, PlaneRect::new(0, 0, side, side)?, &samples, side)?;
             }
-            ws.write_rect_with(
-                crate::test_support::test_backend(),
-                plane,
-                PlaneRect::new(0, 0, pw, ph)?,
-                &samples,
-                pw,
-            )?;
-        }
-        Ok(ws.freeze()?)
-    }
-
-    #[test]
-    fn bridge_reconstruction_tiles_unscaled_frames_over_256_samples() -> Result<()> {
-        let source_420 = patterned_frame_u8(320, 280, PixelFormat::Yuv420)?;
-        let rebuilt_420 = crate::test_support::with_auto_backend!(backend => reconstruct(
-            backend,
-            &HeldFrameSamples::Settled(&source_420),
-            test_partition(true, false),
-            false,
-            FrameSize::new(320, 280),
-            source_420.info().visible_luma_rect(),
-            1,
-            ByteOffset::new(0),
-        ))?;
-        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-            assert_eq!(rebuilt_420.plane(plane), source_420.plane(plane));
+            let (source, p) = (source.freeze()?, part(true, false));
+            let bridge = run_recon(&source, p, false, (10, 14), 1)?;
+            assert_eq!((bridge.coded_luma_size(), bridge.info().storage_luma_size(), bridge.info().visible_luma_rect()), (info.coded_luma_size(), info.storage_luma_size(), info.visible_luma_rect()));
+            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] { assert_eq!(bridge.plane(plane), source.plane(plane)); }
+            assert_eq!(run_recon(&bridge, p, false, (8, 8), 2)?, run_recon(&source, p, false, (8, 8), 2)?);
+            Ok(())
         }
 
-        let source_10bit_444 = patterned_frame_u16(300, 268, PixelFormat::Yuv444)?;
-        let rebuilt_10bit_444 = crate::test_support::with_auto_backend!(backend => reconstruct(
-            backend,
-            &HeldFrameSamples::Settled(&source_10bit_444),
-            test_partition(false, true),
-            false,
-            FrameSize::new(300, 268),
-            source_10bit_444.info().visible_luma_rect(),
-            2,
-            ByteOffset::new(0),
-        ))?;
-        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-            assert_eq!(
-                rebuilt_10bit_444.plane(plane),
-                source_10bit_444.plane(plane)
-            );
+        fn bridge_reconstruction_scaling_tiling_and_sb_boundaries() -> Result<()> {
+            let (sz, rect) = (PlaneSize::new(4, 4)?, PlaneRect::new(0, 0, 4, 4)?);
+            let src4 = DecodedFrame::try_new(DecodedFrameInfo::new(OutputIndex::new(7), BitDepth::Eight, PixelFormat::Monochrome, sz, rect)?, FramePlanes::new(Plane::from_vec(sz, 4, rect, (0..16).collect::<Vec<u8>>())?, None, None))?;
+            let br4 = run_recon(&src4, part(false, false), false, (2, 3), 11)?;
+            assert_eq!((br4.output_index(), br4.coded_luma_size()), (OutputIndex::new(11), PlaneSize::new(2, 3)?));
+            assert_ne!(br4.y().visible_rows().flatten().copied().collect::<Vec<_>>(), &[0, 1, 4, 5, 8, 9]);
+
+            let (s420, s444) = (pat8(320, 280, PixelFormat::Yuv420)?, pat10(300, 268, PixelFormat::Yuv444)?);
+            let (r420, r444) = (run_recon(&s420, part(true, false), false, (320, 280), 1)?, run_recon(&s444, part(false, true), false, (300, 268), 2)?);
+            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                assert_eq!(r420.plane(plane), s420.plane(plane));
+                assert_eq!(r444.plane(plane), s444.plane(plane));
+            }
+
+            let src8 = pat8(400, 320, PixelFormat::Yuv420)?;
+            for p in [part(false, false), part(true, false), part(false, true)] {
+                assert_eq!(run_recon(&src8, p, false, (320, 280), 3)?.coded_luma_size(), PlaneSize::new(320, 280)?);
+            }
+            let src10 = pat10(352, 240, PixelFormat::Yuv420)?;
+            assert_eq!(run_recon(&src10, part(true, false), false, (320, 200), 4)?.coded_luma_size(), PlaneSize::new(320, 200)?);
+
+            let src_m = pat8(320, 200, PixelFormat::Yuv420)?;
+            let (tsz, tvis, tst) = (PlaneSize::new(160, 100)?, PlaneRect::new(0, 0, 160, 100)?, PlaneSize::new(160, 104)?);
+            let held = HeldFrameSamples::Settled(&src_m);
+            let scalings = PlaneScaling::of_reference_planes(held.info(), tsz);
+            let info = DecodedFrameInfo::new(OutputIndex::new(5), BitDepth::Eight, PixelFormat::Yuv420, tsz, tvis)?.with_storage_luma_size(tst)?;
+            let mut single_ws = CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?;
+            crate::test_support::with_auto_backend!(b => motion_compensate_single_block_into(b, &mut CurrentFrameSurface::Frame(&mut single_ws), held.samples(&scalings), McBlockRect::from_luma_rect(0, 0, 160, 104), MotionVector::ZERO, InterpolationFilter::EightTapSharp, true, ByteOffset::new(0)))?;
+            let single = single_ws.freeze()?;
+            for p in [part(false, false), part(true, false)] { assert_eq!(run_recon(&src_m, p, false, (160, 100), 5)?, single); }
+
+            let src_sb = pat8(352, 240, PixelFormat::Yuv420)?;
+            let sb64 = run_recon(&src_sb, part(false, false), false, (320, 200), 6)?;
+            let sb128 = run_recon(&src_sb, part(true, false), false, (320, 200), 6)?;
+            let sb256_intra = run_recon(&src_sb, part(false, true), true, (320, 200), 6)?;
+            assert_ne!(sb64.y(), sb128.y());
+            assert_eq!(sb256_intra, sb128);
+            Ok(())
         }
-        Ok(())
-    }
 
-    #[test]
-    fn bridge_reconstruction_tiles_scaled_frames_over_256_samples() -> Result<()> {
-        let source_8bit = patterned_frame_u8(400, 320, PixelFormat::Yuv420)?;
-        for partition in [
-            test_partition(false, false),
-            test_partition(true, false),
-            test_partition(false, true),
-        ] {
-            let scaled = crate::test_support::with_auto_backend!(backend => reconstruct(
-                backend,
-                &HeldFrameSamples::Settled(&source_8bit),
-                partition,
-                false,
-                FrameSize::new(320, 280),
-                PlaneRect::new(0, 0, 320, 280)?,
-                3,
-                ByteOffset::new(0),
-            ))?;
-            assert_eq!(scaled.coded_luma_size(), PlaneSize::new(320, 280)?);
+        fn bridge_motion_field_metadata_and_bands() {
+            let hints = [Some(10), Some(20), Some(30)];
+            let field = motion_field(FrameSize::new(16, 16), 16, 25, 20, &hints).expect("motion field");
+            assert_eq!(field.metadata(), TemporalMotionField::new_with_metadata(4, 4, true, (16, 16), &hints).expect("expected metadata").metadata());
+            for y8 in 0..2 { for x8 in 0..2 { assert_eq!(field.stored_cell(y8, x8), Some([1, 0, 0, 1, 0, 0])); } }
+            for (p, expected) in [(part(false, false), 8usize), (part(true, false), 16), (part(false, true), 32)] {
+                let sb_h4 = crate::tile::frame_superblock_h4(p.seq_sb_size(), false);
+                assert_eq!(motion_field(FrameSize::new(128, 128), sb_h4, 20, 10, &[Some(10)]).expect("bridge motion field").layout().band_rows8(), expected);
+            }
+            assert!(motion_field(FrameSize::new(128, 128), 0, 20, 10, &[Some(10)]).is_none());
+            assert!(motion_field(FrameSize::new(128, 128), 8, 20, 10, &[Some(10)]).is_none());
         }
-
-        let source_10bit = patterned_frame_u16(352, 240, PixelFormat::Yuv420)?;
-        let scaled_10bit = crate::test_support::with_auto_backend!(backend => reconstruct(
-            backend,
-            &HeldFrameSamples::Settled(&source_10bit),
-            test_partition(true, false),
-            false,
-            FrameSize::new(320, 200),
-            PlaneRect::new(0, 0, 320, 200)?,
-            4,
-            ByteOffset::new(0),
-        ))?;
-        assert_eq!(scaled_10bit.coded_luma_size(), PlaneSize::new(320, 200)?);
-        Ok(())
-    }
-
-    #[test]
-    fn bridge_reconstruction_tiled_matches_single_block_within_256_samples() -> Result<()> {
-        let source = patterned_frame_u8(320, 200, PixelFormat::Yuv420)?;
-        let target_size = PlaneSize::new(160, 100)?;
-        let target_visible = PlaneRect::new(0, 0, 160, 100)?;
-        let target_storage = PlaneSize::new(160, 104)?;
-
-        let held = HeldFrameSamples::Settled(&source);
-        let scalings = PlaneScaling::of_reference_planes(held.info(), target_size);
-        let reference = held.samples(&scalings);
-        let info = DecodedFrameInfo::new(
-            OutputIndex::new(5),
-            BitDepth::Eight,
-            PixelFormat::Yuv420,
-            target_size,
-            target_visible,
-        )?
-        .with_storage_luma_size(target_storage)?;
-        let mut single_ws =
-            CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?;
-        crate::test_support::with_auto_backend!(backend => motion_compensate_single_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut single_ws),
-            reference,
-            McBlockRect::from_luma_rect(0, 0, 160, 104),
-            MotionVector::ZERO,
-            InterpolationFilter::EightTapSharp,
-            true,
-            ByteOffset::new(0),
-        ))?;
-        let single_frame = single_ws.freeze()?;
-
-        for partition in [test_partition(false, false), test_partition(true, false)] {
-            let tiled = crate::test_support::with_auto_backend!(backend => reconstruct(
-                backend,
-                &held,
-                partition,
-                false,
-                FrameSize::new(160, 100),
-                target_visible,
-                5,
-                ByteOffset::new(0),
-            ))?;
-            assert_eq!(tiled, single_frame);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn bridge_reconstruction_scaled_honors_superblock_boundaries() -> Result<()> {
-        let source = patterned_frame_u8(352, 240, PixelFormat::Yuv420)?;
-        let sb64 = crate::test_support::with_auto_backend!(backend => reconstruct(
-            backend,
-            &HeldFrameSamples::Settled(&source),
-            test_partition(false, false),
-            false,
-            FrameSize::new(320, 200),
-            PlaneRect::new(0, 0, 320, 200)?,
-            6,
-            ByteOffset::new(0),
-        ))?;
-        let sb128 = crate::test_support::with_auto_backend!(backend => reconstruct(
-            backend,
-            &HeldFrameSamples::Settled(&source),
-            test_partition(true, false),
-            false,
-            FrameSize::new(320, 200),
-            PlaneRect::new(0, 0, 320, 200)?,
-            6,
-            ByteOffset::new(0),
-        ))?;
-        let single_pic_sb256 = crate::test_support::with_auto_backend!(backend => reconstruct(
-            backend,
-            &HeldFrameSamples::Settled(&source),
-            test_partition(false, true),
-            true,
-            FrameSize::new(320, 200),
-            PlaneRect::new(0, 0, 320, 200)?,
-            6,
-            ByteOffset::new(0),
-        ))?;
-        assert_ne!(sb64.y(), sb128.y());
-        assert_eq!(single_pic_sb256, sb128);
-        Ok(())
     }
 }

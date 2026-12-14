@@ -63,90 +63,62 @@ pub_enums! {
         OutputError(DecodeOutputErrorDetails),
     }
 }
+macro_rules! diag_fns {
+    ($( $(#[$m:meta])* $vis:vis $(const)? fn $n:ident ($($a:tt)*) -> $t:ty => $b:block )*) => {
+        $($( #[$m] )* $vis fn $n ($($a)*) -> $t $b)*
+    };
+}
 impl DecodeDiagnosticReport {
-    /// Converts a user-facing decode error into a structured diagnostic report.
-    #[must_use]
-    pub fn from_decode_error(error: &E) -> Option<Self> {
-        let (rule_id, spec_section, message, details) = match error {
-            E::MalformedSource { issue } => (
-                MALFORMED_SOURCE_RULE_ID,
-                issue.spec_section(),
-                "decode source is malformed and could not be parsed.",
-                D::MalformedSource(DecodeMalformedSourceDetails {
-                    source_issue_kind: issue.kind().as_str(),
-                    parser_rule_id: issue.rule_id(),
-                    byte_offset: issue.offset().map(splot_core::span::ByteOffset::get),
-                    frame_index: issue.frame_index(),
-                    parser_message: issue.message().to_owned(),
-                }),
-            ),
-            E::Limit { source } => {
-                let (name, check) = (source.name(), source.check());
-                (
-                    RESOURCE_LIMIT_RULE_ID,
-                    resource_limit_spec_section(name),
-                    "decode planning stopped because a configured resource limit was exceeded.",
-                    D::ResourceLimit(DecodeResourceLimitDetails {
-                        limit_name: name.as_str(),
-                        limit: check.and_then(|c| c.threshold().max_value()),
-                        actual: source.actual(),
-                        unit: check.map_or_else(|| name.unit().as_str(), |c| c.unit().as_str()),
-                        byte_offset: None,
-                        bit_offset: None,
+    diag_fns! {
+        /// Converts a user-facing decode error into a structured diagnostic report.
+        #[must_use]
+        pub fn from_decode_error(error: &E) -> Option<Self> => {
+            let (rule_id, spec_section, message, details) = match error {
+                E::MalformedSource { issue } => (
+                    MALFORMED_SOURCE_RULE_ID, issue.spec_section(), "decode source is malformed and could not be parsed.",
+                    D::MalformedSource(DecodeMalformedSourceDetails {
+                        source_issue_kind: issue.kind().as_str(), parser_rule_id: issue.rule_id(),
+                        byte_offset: issue.offset().map(splot_core::span::ByteOffset::get),
+                        frame_index: issue.frame_index(), parser_message: issue.message().to_owned(),
                     }),
-                )
-            }
-            E::UnsupportedStructure { unsupported: u } => (
-                UNSUPPORTED_FEATURE_RULE_ID,
-                Some(u.spec_section()),
-                u.message(),
-                D::UnsupportedStructure(DecodeUnsupportedStructureDetails {
-                    unsupported_reason: u.reason().as_str(),
-                    obu_type: u.obu_type().spec_name(),
-                    byte_offset: u.offset().get(),
-                }),
-            ),
-            E::UnsupportedFeature { unsupported: u } => (
-                UNSUPPORTED_FEATURE_RULE_ID,
-                Some(u.spec_section()),
-                u.message(),
-                D::UnsupportedFeature(DecodeUnsupportedFeatureDetails {
-                    unsupported_reason: u.reason(),
-                    byte_offset: u.byte_offset().map(splot_core::span::ByteOffset::get),
-                }),
-            ),
-            E::Output { source } => (
-                OUTPUT_ERROR_RULE_ID,
-                None,
-                "decode output could not be serialized or written.",
-                D::OutputError(DecodeOutputErrorDetails {
-                    operation: source.operation().as_str(),
-                    source_kind: source.source_kind(),
-                    source_message: source.source_message(),
-                }),
-            ),
-            E::Pool { .. }
-            | E::QueueReservation { .. }
-            | E::HeaderState { .. }
-            | E::Reconstruction { .. }
-            | E::ReferenceState { .. }
-            | E::Input { .. }
-            | E::State { .. }
-            | E::UnsupportedBackend { .. }
-            | E::InvalidTemporalSelection { .. }
-            | E::InvalidEmbeddedSelection { .. }
-            | E::InvalidExtendedSelection { .. }
-            | E::InvalidOperatingPointSelection { .. } => return None,
-        };
-        Some(Self {
-            diagnostic: DecodeDiagnostic {
-                rule_id,
-                severity: DecodeSeverity::Error,
-                spec_section,
-                message,
-            },
-            details,
-        })
+                ),
+                E::Limit { source } => {
+                    let (name, check) = (source.name(), source.check());
+                    (
+                        RESOURCE_LIMIT_RULE_ID, resource_limit_spec_section(name),
+                        "decode planning stopped because a configured resource limit was exceeded.",
+                        D::ResourceLimit(DecodeResourceLimitDetails {
+                            limit_name: name.as_str(), limit: check.and_then(|c| c.threshold().max_value()),
+                            actual: source.actual(), unit: check.map_or_else(|| name.unit().as_str(), |c| c.unit().as_str()),
+                            byte_offset: None, bit_offset: None,
+                        }),
+                    )
+                }
+                E::UnsupportedStructure { unsupported: u } => (
+                    UNSUPPORTED_FEATURE_RULE_ID, Some(u.spec_section()), u.message(),
+                    D::UnsupportedStructure(DecodeUnsupportedStructureDetails {
+                        unsupported_reason: u.reason().as_str(), obu_type: u.obu_type().spec_name(), byte_offset: u.offset().get(),
+                    }),
+                ),
+                E::UnsupportedFeature { unsupported: u } => (
+                    UNSUPPORTED_FEATURE_RULE_ID, Some(u.spec_section()), u.message(),
+                    D::UnsupportedFeature(DecodeUnsupportedFeatureDetails {
+                        unsupported_reason: u.reason(), byte_offset: u.byte_offset().map(splot_core::span::ByteOffset::get),
+                    }),
+                ),
+                E::Output { source } => (
+                    OUTPUT_ERROR_RULE_ID, None, "decode output could not be serialized or written.",
+                    D::OutputError(DecodeOutputErrorDetails {
+                        operation: source.operation().as_str(), source_kind: source.source_kind(), source_message: source.source_message(),
+                    }),
+                ),
+                E::Pool { .. } | E::QueueReservation { .. } | E::HeaderState { .. } | E::Reconstruction { .. }
+                | E::ReferenceState { .. } | E::Input { .. } | E::State { .. } | E::UnsupportedBackend { .. }
+                | E::InvalidTemporalSelection { .. } | E::InvalidEmbeddedSelection { .. }
+                | E::InvalidExtendedSelection { .. } | E::InvalidOperatingPointSelection { .. } => return None,
+            };
+            Some(Self { diagnostic: DecodeDiagnostic { rule_id, severity: DecodeSeverity::Error, spec_section, message }, details })
+        }
     }
 }
 const fn resource_limit_spec_section(name: DecodeLimitName) -> Option<&'static str> {

@@ -5,82 +5,23 @@
 
 use super::*;
 
-type SubsampledSizeTable = [[[usize; 2]; 2]; 29];
-
-const BLOCK_16X16: usize = 6;
-const BLOCK_16X32: usize = 7;
-const BLOCK_32X16: usize = 8;
-const BLOCK_32X32: usize = 9;
-const BLOCK_32X64: usize = 10;
-const BLOCK_64X32: usize = 11;
-const BLOCK_128X128: usize = 15;
-const BLOCK_256X256: usize = 18;
-const BLOCK_16X64: usize = 23;
-const BLOCK_64X16: usize = 24;
-const BLOCK_32X4: usize = 26;
-const BLOCK_8X64: usize = 27;
-const BLOCK_64X8: usize = 28;
-const BLOCK_INVALID: usize = 29;
-
-const SUBSAMPLED_SIZE: SubsampledSizeTable = [
-    [[BLOCK_4X4, BLOCK_4X4], [BLOCK_4X4, BLOCK_4X4]],
-    [[BLOCK_4X8, BLOCK_4X4], [BLOCK_INVALID, BLOCK_4X4]],
-    [[BLOCK_8X4, BLOCK_INVALID], [BLOCK_4X4, BLOCK_4X4]],
-    [[BLOCK_8X8, BLOCK_8X4], [BLOCK_4X8, BLOCK_4X4]],
-    [[BLOCK_8X16, BLOCK_8X8], [BLOCK_4X16, BLOCK_4X8]],
-    [[BLOCK_16X8, BLOCK_16X4], [BLOCK_8X8, BLOCK_8X4]],
-    [[BLOCK_16X16, BLOCK_16X8], [BLOCK_8X16, BLOCK_8X8]],
-    [[BLOCK_16X32, BLOCK_16X16], [BLOCK_8X32, BLOCK_8X16]],
-    [[BLOCK_32X16, BLOCK_32X8], [BLOCK_16X16, BLOCK_16X8]],
-    [[BLOCK_32X32, BLOCK_32X16], [BLOCK_16X32, BLOCK_16X16]],
-    [[BLOCK_32X64, BLOCK_32X32], [BLOCK_16X64, BLOCK_16X32]],
-    [[BLOCK_64X32, BLOCK_64X16], [BLOCK_32X32, BLOCK_32X16]],
-    [[BLOCK_64X64, BLOCK_64X32], [BLOCK_32X64, BLOCK_32X32]],
-    [[BLOCK_64X128, BLOCK_64X64], [BLOCK_INVALID, BLOCK_32X64]],
-    [[BLOCK_128X64, BLOCK_INVALID], [BLOCK_64X64, BLOCK_64X32]],
-    [[BLOCK_128X128, BLOCK_128X64], [BLOCK_64X128, BLOCK_64X64]],
-    [
-        [BLOCK_128X256, BLOCK_128X128],
-        [BLOCK_INVALID, BLOCK_64X128],
-    ],
-    [
-        [BLOCK_256X128, BLOCK_INVALID],
-        [BLOCK_128X128, BLOCK_128X64],
-    ],
-    [
-        [BLOCK_256X256, BLOCK_256X128],
-        [BLOCK_128X256, BLOCK_128X128],
-    ],
-    [[BLOCK_4X16, BLOCK_4X8], [BLOCK_INVALID, BLOCK_4X8]],
-    [[BLOCK_16X4, BLOCK_INVALID], [BLOCK_8X4, BLOCK_8X4]],
-    [[BLOCK_8X32, BLOCK_8X16], [BLOCK_4X32, BLOCK_4X16]],
-    [[BLOCK_32X8, BLOCK_32X4], [BLOCK_16X8, BLOCK_16X4]],
-    [[BLOCK_16X64, BLOCK_16X32], [BLOCK_8X64, BLOCK_8X32]],
-    [[BLOCK_64X16, BLOCK_64X8], [BLOCK_32X16, BLOCK_32X8]],
-    [[BLOCK_4X32, BLOCK_4X16], [BLOCK_INVALID, BLOCK_4X16]],
-    [[BLOCK_32X4, BLOCK_INVALID], [BLOCK_16X4, BLOCK_16X4]],
-    [[BLOCK_8X64, BLOCK_8X32], [BLOCK_INVALID, BLOCK_4X32]],
-    [[BLOCK_64X8, BLOCK_INVALID], [BLOCK_32X8, BLOCK_32X4]],
+#[rustfmt::skip]
+const SUBSAMPLED_SIZE: [[usize; 4]; 29] = [
+    [0, 0, 0, 0], [1, 0, 29, 0], [2, 29, 0, 0], [3, 2, 1, 0], [4, 3, 19, 1],
+    [5, 20, 3, 2], [6, 5, 4, 3], [7, 6, 21, 4], [8, 22, 6, 5], [9, 8, 7, 6],
+    [10, 9, 23, 7], [11, 24, 9, 8], [12, 11, 10, 9], [13, 12, 29, 10], [14, 29, 12, 11],
+    [15, 14, 13, 12], [16, 15, 29, 13], [17, 29, 15, 14], [18, 17, 16, 15], [19, 1, 29, 1],
+    [20, 29, 2, 2], [21, 4, 25, 19], [22, 26, 5, 20], [23, 7, 27, 21], [24, 28, 8, 22],
+    [25, 19, 29, 19], [26, 29, 20, 20], [27, 21, 29, 25], [28, 29, 22, 26],
 ];
 
 #[test]
 fn get_plane_residual_size_matches_subsampled_size_table() {
-    for (b_size, subsampled) in SUBSAMPLED_SIZE.into_iter().enumerate() {
-        for (subsampling_x, by_y) in subsampled.into_iter().enumerate() {
-            for (subsampling_y, expected) in by_y.into_iter().enumerate() {
-                let expected = (expected != BLOCK_INVALID).then_some(expected);
-                let actual = get_plane_residual_size(
-                    BlockSize::new(b_size).unwrap(),
-                    1,
-                    subsampling_x == 1,
-                    subsampling_y == 1,
-                )
-                .map(BlockSize::index);
-                assert_eq!(
-                    actual, expected,
-                    "bSize={b_size} SubsamplingX={subsampling_x} SubsamplingY={subsampling_y}"
-                );
-            }
+    for (bs, row) in SUBSAMPLED_SIZE.into_iter().enumerate() {
+        let size = BlockSize::new(bs).unwrap();
+        for (i, exp) in row.into_iter().enumerate() {
+            let got = get_plane_residual_size(size, 1, i >= 2, i & 1 == 1).map(BlockSize::index);
+            assert_eq!(got, (exp != 29).then_some(exp));
         }
     }
 }

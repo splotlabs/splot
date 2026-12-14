@@ -1,243 +1,103 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use crate::bitstream::tile_payload::symbol_decoder;
+use crate::bitstream::tile_payload::{symbol_decoder, write_symbol};
 use crate::test_support::symbol_encoder::SymbolEncoder;
 use splot_core::Error as CoreError;
 use splot_core::error::SymbolDecoderErrorKind;
 use splot_core::span::ByteOffset;
-use splot_core::symbol::{CdfUpdateMode, Symbol};
+use splot_core::symbol::CdfUpdateMode;
 
 use super::super::cdf::block_read::BlockSymbolTraceReadError;
-use super::super::cdf::{FrameCdfSubset, TileCdfError, TileCdfSelector};
+use super::super::cdf::{FrameCdfSubset, TileCdfError, TileCdfSelector as S};
 use super::*;
 
-fn encode_refined_eob() -> (Vec<u8>, TileCdfSubset) {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut encoder = SymbolEncoder::new();
-    for (selector, symbol) in [
-        (
-            TileCdfSelector::EobPt {
-                size: EobPtSize::Pt128,
-                eob_ctx: 0,
-            },
-            3,
-        ),
-        (TileCdfSelector::EobExtra, 1),
-    ] {
-        tile.with_row_mut(selector, |row| {
-            encoder.write_symbol_u16(row, Symbol::new(symbol))
-        })
-        .unwrap()
-        .unwrap();
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
+
+fn eob_in(size: EobPtSize) -> NonZeroCoeffEobSymbolInput {
+    NonZeroCoeffEobSymbolInput { size, eob_ctx: 0 }
+}
+fn def_tile() -> TileCdfSubset {
+    FrameCdfSubset::from_defaults().tile_copy()
+}
+fn enc_refined() -> (Vec<u8>, TileCdfSubset) {
+    let (mut t, mut e) = (def_tile(), SymbolEncoder::new());
+    let sel = S::EobPt {
+        size: EobPtSize::Pt128,
+        eob_ctx: 0,
+    };
+    write_symbol(&mut t, &mut e, sel, 3);
+    write_symbol(&mut t, &mut e, S::EobExtra, 1);
+    e.write_literal(1, 1).unwrap();
+    (e.finish().unwrap().into_bytes(), t)
+}
+fn enc_pt7(size: EobPtSize, extra: u32, tail: Option<(u32, u32)>) -> Vec<u8> {
+    let (mut t, mut e) = (def_tile(), SymbolEncoder::new());
+    write_symbol(&mut t, &mut e, S::EobPt { size, eob_ctx: 0 }, 7);
+    e.write_literal(extra, 2).unwrap();
+    if let Some((v, w)) = tail {
+        write_symbol(&mut t, &mut e, S::EobExtra, 1);
+        e.write_literal(v, w).unwrap();
     }
-    encoder.write_literal(1, 1).unwrap();
-    (encoder.finish().unwrap().into_bytes(), tile)
+    e.finish().unwrap().into_bytes()
+}
+fn read_eob(size: EobPtSize, pay: &[u8]) -> Result<usize, CoeffLoopContextError> {
+    let mut syms = symbol_decoder(pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
+    read_nonzero_coeff_eob(&mut def_tile(), &mut syms, eob_in(size))
 }
 
 #[test]
 fn live_eob_read_uses_selected_cdfs_and_literal_refinement() {
-    let (payload, expected_tile) = encode_refined_eob();
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
-
-    let read = read_nonzero_coeff_eob(
-        &mut tile,
-        &mut symbols,
-        NonZeroCoeffEobSymbolInput {
-            size: EobPtSize::Pt128,
-            eob_ctx: 0,
-        },
-    )
-    .unwrap();
-
-    assert_eq!(read, 8);
-    assert_eq!(symbols.symbol_count(), 3);
-    assert_eq!(tile, expected_tile);
-    assert!(symbols.finish().is_ok());
+    let ((pay, exp_t), mut t) = (enc_refined(), def_tile());
+    let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
+    let read = read_nonzero_coeff_eob(&mut t, &mut syms, eob_in(EobPtSize::Pt128)).unwrap();
+    ok! { read == 8; syms.symbol_count() == 3; t == exp_t; syms.finish().is_ok(); }
 }
-
 #[test]
 fn live_eob_read_honors_disabled_cdf_updates() {
-    let (payload, _) = encode_refined_eob();
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let before = tile.clone();
-    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Disabled);
-
-    let read = read_nonzero_coeff_eob(
-        &mut tile,
-        &mut symbols,
-        NonZeroCoeffEobSymbolInput {
-            size: EobPtSize::Pt128,
-            eob_ctx: 0,
-        },
-    )
-    .unwrap();
-
-    assert_eq!(read, 8);
-    assert_eq!(symbols.symbol_count(), 3);
-    assert_eq!(tile, before);
+    let ((pay, _), mut t) = (enc_refined(), def_tile());
+    let before = t.clone();
+    let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Disabled);
+    let read = read_nonzero_coeff_eob(&mut t, &mut syms, eob_in(EobPtSize::Pt128)).unwrap();
+    ok! { read == 8; syms.symbol_count() == 3; t == before; }
 }
-
 #[test]
 fn live_eob_read_reports_truncation_and_wrapped_offsets() {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut truncated = symbol_decoder(&[], ByteOffset::new(23), CdfUpdateMode::Enabled);
-    let _ = read_nonzero_coeff_eob(
-        &mut tile,
-        &mut truncated,
-        NonZeroCoeffEobSymbolInput {
-            size: EobPtSize::Pt16,
-            eob_ctx: 0,
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        truncated.finish(),
-        Err(CoreError::InvalidSymbolDecoderState {
-            offset,
-            kind: SymbolDecoderErrorKind::SymbolMaxBitsTooSmall { .. },
-            ..
-        }) if offset == ByteOffset::new(23)
-    ));
-
-    let mut invalid_width = symbol_decoder(&[0x80], ByteOffset::new(31), CdfUpdateMode::Enabled);
-    let error = read_eob_literal(&mut invalid_width, 33, "eob_extra_bit").unwrap_err();
-    assert!(matches!(
-        error,
-        CoeffLoopContextError::EobLiteralRead {
-            syntax: "eob_extra_bit",
-            source: CoreError::InvalidSymbolDecoderState {
-                offset,
-                kind: SymbolDecoderErrorKind::LiteralWidthTooLarge {
-                    requested: 33,
-                    max: 32,
-                },
-                ..
-            },
-        } if offset == ByteOffset::new(32)
-    ));
+    let mut t = def_tile();
+    let mut trunc = symbol_decoder(&[], ByteOffset::new(23), CdfUpdateMode::Enabled);
+    let _ = read_nonzero_coeff_eob(&mut t, &mut trunc, eob_in(EobPtSize::Pt16)).unwrap();
+    let mut bad = symbol_decoder(&[0x80], ByteOffset::new(31), CdfUpdateMode::Enabled);
+    let err = read_eob_literal(&mut bad, 33, "eob_extra_bit").unwrap_err();
+    ok! {
+        matches!(trunc.finish(), Err(CoreError::InvalidSymbolDecoderState { offset, kind: SymbolDecoderErrorKind::SymbolMaxBitsTooSmall { .. }, .. }) if offset == ByteOffset::new(23));
+        matches!(err, CoeffLoopContextError::EobLiteralRead { syntax: "eob_extra_bit", source: CoreError::InvalidSymbolDecoderState { offset, kind: SymbolDecoderErrorKind::LiteralWidthTooLarge { requested: 33, max: 32 }, .. } } if offset == ByteOffset::new(32));
+    }
 }
-
 #[test]
-fn coefficient_error_classifier_preserves_leaf_taxonomy() {
-    let pt512 = CoeffLoopContextError::InvalidPt512EobExtra { eob_pt_extra: 3 };
-    assert_eq!(
-        classify_coeff_parse_error(&pt512, "5.20.7.27"),
-        CoeffParseErrorClass::Malformed {
-            spec_section: "6.19.7.23"
-        }
-    );
-
-    let golomb = read_quant::CoeffReadQuantError::OverlongGolombPrefix { index: 0 };
-    assert_eq!(
-        classify_coeff_parse_error(&golomb, "5.20.7.27"),
-        CoeffParseErrorClass::Malformed {
-            spec_section: "6.19.7.24"
-        }
-    );
-
-    let magnitude = quant_state::CoeffQuantStateWriteError::QuantMagnitudeOutOfRange {
-        index: 0,
-        magnitude: 1 << 20,
-    };
-    assert_eq!(
-        classify_coeff_parse_error(&magnitude, "5.20.7.27"),
-        CoeffParseErrorClass::Malformed {
-            spec_section: "6.19.7.23"
-        }
-    );
-
-    let entropy = BlockSymbolTraceReadError::Cdf(TileCdfError::UnexpectedSelector);
-    assert_eq!(
-        classify_coeff_parse_error(&entropy, "5.20.7.27"),
-        CoeffParseErrorClass::EntropyState
-    );
-
-    let invariant = CoeffLoopContextError::InvalidEobPoint { eob_pt: 12 };
-    assert_eq!(
-        classify_coeff_parse_error(&invariant, "5.20.7.27"),
-        CoeffParseErrorClass::CoefficientState
-    );
-
-    let mut allocation = Vec::<u8>::new();
-    let allocation = allocation.try_reserve(usize::MAX).unwrap_err();
-    assert_eq!(
-        classify_coeff_parse_error(&allocation, "5.20.7.27"),
-        CoeffParseErrorClass::Allocation
-    );
-}
-
-#[test]
-fn coefficient_error_classifier_keeps_defensive_eof_syntax_specific() {
+fn error_classifier_and_pt512_pt1024_eob_extra() {
+    use CoeffParseErrorClass as C;
     let eof = CoreError::UnexpectedEof {
         offset: ByteOffset::new(23),
         needed: 1,
     };
-    assert_eq!(
-        classify_coeff_parse_error(&eof, "5.20.6.3"),
-        CoeffParseErrorClass::Malformed {
-            spec_section: "5.20.6.3"
-        }
-    );
-
-    let read_quant = read_quant::CoeffReadQuantError::LiteralRead {
+    let alloc = Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
+    let c = classify_coeff_parse_error;
+    let rq = read_quant::CoeffReadQuantError::LiteralRead {
         index: 0,
         syntax: "coeff_rem",
         source: eof,
     };
-    assert_eq!(
-        classify_coeff_parse_error(&read_quant, "5.20.7.27"),
-        CoeffParseErrorClass::Malformed {
-            spec_section: "5.20.7.28"
-        }
-    );
-}
-
-fn encode_eob_pt_seven(size: EobPtSize, extra: u32, tail_bits: Option<(u32, u32)>) -> Vec<u8> {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut encoder = SymbolEncoder::new();
-    tile.with_row_mut(TileCdfSelector::EobPt { size, eob_ctx: 0 }, |row| {
-        encoder.write_symbol_u16(row, Symbol::new(7))
-    })
-    .unwrap()
-    .unwrap();
-    encoder.write_literal(extra, 2).unwrap();
-    if let Some((value, width)) = tail_bits {
-        tile.with_row_mut(TileCdfSelector::EobExtra, |row| {
-            encoder.write_symbol_u16(row, Symbol::new(1))
-        })
-        .unwrap()
-        .unwrap();
-        encoder.write_literal(value, width).unwrap();
+    eqs! {
+        c(&CoeffLoopContextError::InvalidPt512EobExtra { eob_pt_extra: 3 }, "5.20.7.27") => C::Malformed { spec_section: "6.19.7.23" };
+        c(&read_quant::CoeffReadQuantError::OverlongGolombPrefix { index: 0 }, "5.20.7.27") => C::Malformed { spec_section: "6.19.7.24" };
+        c(&quant_state::CoeffQuantStateWriteError::QuantMagnitudeOutOfRange { index: 0, magnitude: 1 << 20 }, "5.20.7.27") => C::Malformed { spec_section: "6.19.7.23" };
+        c(&BlockSymbolTraceReadError::Cdf(TileCdfError::UnexpectedSelector), "5.20.7.27") => C::EntropyState;
+        c(&CoeffLoopContextError::InvalidEobPoint { eob_pt: 12 }, "5.20.7.27") => C::CoefficientState;
+        c(&alloc, "5.20.7.27") => C::Allocation; c(&eof, "5.20.6.3") => C::Malformed { spec_section: "5.20.6.3" };
+        c(&rq, "5.20.7.27") => C::Malformed { spec_section: "5.20.7.28" };
+        read_eob(EobPtSize::Pt512, &enc_pt7(EobPtSize::Pt512, 2, Some((127, 7)))).unwrap() => 512;
+        read_eob(EobPtSize::Pt1024, &enc_pt7(EobPtSize::Pt1024, 3, Some((0, 8)))).unwrap() => 769;
     }
-    encoder.finish().unwrap().into_bytes()
-}
-
-fn read_eob(size: EobPtSize, payload: &[u8]) -> Result<usize, CoeffLoopContextError> {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
-    read_nonzero_coeff_eob(
-        &mut tile,
-        &mut symbols,
-        NonZeroCoeffEobSymbolInput { size, eob_ctx: 0 },
-    )
-}
-
-#[test]
-fn eob_pt_extra_three_is_rejected_for_pt512_and_accepted_for_pt1024() {
-    let payload = encode_eob_pt_seven(EobPtSize::Pt512, 3, None);
-    assert!(matches!(
-        read_eob(EobPtSize::Pt512, &payload),
-        Err(CoeffLoopContextError::InvalidPt512EobExtra { eob_pt_extra: 3 })
-    ));
-
-    let payload = encode_eob_pt_seven(EobPtSize::Pt512, 2, Some((127, 7)));
-    assert_eq!(
-        read_eob(EobPtSize::Pt512, &payload).unwrap(),
-        257 + 128 + 127
-    );
-
-    let payload = encode_eob_pt_seven(EobPtSize::Pt1024, 3, Some((0, 8)));
-    assert_eq!(read_eob(EobPtSize::Pt1024, &payload).unwrap(), 513 + 256);
+    ok! { matches!(read_eob(EobPtSize::Pt512, &enc_pt7(EobPtSize::Pt512, 3, None)), Err(CoeffLoopContextError::InvalidPt512EobExtra { eob_pt_extra: 3 })); }
 }

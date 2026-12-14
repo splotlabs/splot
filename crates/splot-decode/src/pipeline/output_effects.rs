@@ -364,6 +364,8 @@ mod tests {
     const OLK_FIXTURE: &[u8] =
         include_bytes!("../../../../tests/conformance/vectors/valid/syn-standalone-olk-64x64.ivf");
 
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     fn brt_bytes(br_time: u32) -> Vec<u8> {
         let mut w = BitWriter::new();
         w.write_bit(0).unwrap();
@@ -371,62 +373,35 @@ mod tests {
         w.write_trailing_bits(8 - w.bit_len() % 8).unwrap();
         w.into_bytes()
     }
-
     fn brt_env(payload: &[u8], offset: u64) -> ObuEnvelope<'_> {
         ObuEnvelope {
-            offset: ByteOffset::new(offset),
-            size: (payload.len() + 1) as u32,
+            offset: ByteOffset::new(offset), size: (payload.len() + 1) as u32, payload,
             header: ObuHeader {
-                has_header_extension: false,
-                obu_type: ObuType::BufferRemovalTiming,
-                temporal_layer_id: TemporalLayerId::BASE,
-                embedded_layer_id: EmbeddedLayerId::BASE,
-                extended_layer_id: ExtendedLayerId::BASE,
-                header_size_bytes: 1,
+                has_header_extension: false, obu_type: ObuType::BufferRemovalTiming,
+                temporal_layer_id: TemporalLayerId::BASE, embedded_layer_id: EmbeddedLayerId::BASE,
+                extended_layer_id: ExtendedLayerId::BASE, header_size_bytes: 1,
             },
-            payload,
         }
     }
-
     fn olk_frame() -> (ObuEnvelope<'static>, SequenceHeader, FrameHeaderCore) {
-        let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(OLK_FIXTURE) else {
-            unreachable!()
-        };
-        let find = |t| {
-            *ivf.frames
-                .iter()
-                .flat_map(|f| &f.obus)
-                .find(|o| o.header.obu_type == t)
-                .unwrap()
-        };
+        let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(OLK_FIXTURE) else { unreachable!() };
+        let find = |t| *ivf.frames.iter().flat_map(|f| &f.obus).find(|o| o.header.obu_type == t).unwrap();
         let (se, fe) = (find(ObuType::SequenceHeader), find(ObuType::OpenLoopKey));
         let seq = crate::pipeline::parse_sequence(se).unwrap();
         let core = crate::pipeline::parse_frame_core(fe, &seq).unwrap();
         (fe, seq, core)
     }
-
     fn store_md(s: &mut OutputEffectState, ml: u8, idc: u8, pers: u8, map: Option<u8>, cll: u16) {
         s.metadata.insert_layer_entry(
-            idc,
-            pers,
-            EmbeddedLayerId::from_bits(ml),
-            map,
-            MetadataUnit {
-                metadata_type: MetadataType::HdrCll,
-                payload_size: 4,
-                payload: MetadataPayload::HdrCll(MetadataHdrCll {
-                    max_cll: cll,
-                    max_fall: 0,
-                }),
-            },
+            idc, pers, EmbeddedLayerId::from_bits(ml), map,
+            MetadataUnit { metadata_type: MetadataType::HdrCll, payload_size: 4, payload: MetadataPayload::HdrCll(MetadataHdrCll { max_cll: cll, max_fall: 0 }) },
             s.tu_index,
         );
     }
 
     #[test]
     fn brt_classification_duplicate_and_malformed_cases() {
-        let mut ops = OutputEffectState::new();
-        let brt = brt_env(&[0b1001_1001, 0b0100_0000], 10);
+        let (mut ops, brt) = (OutputEffectState::new(), brt_env(&[0b1001_1001, 0b0100_0000], 10));
         assert!(ops.observe_brt(brt).is_err());
         ops.global_ops_counts[3] = 1;
         ops.observe_brt(brt).unwrap();
@@ -444,9 +419,7 @@ mod tests {
         ] {
             let mut s = OutputEffectState::new();
             s.observe_brt(brt_env(&first, 10)).unwrap();
-            if two {
-                s.observe_brt(brt_env(&second, 20)).unwrap();
-            }
+            if two { s.observe_brt(brt_env(&second, 20)).unwrap(); }
             let mut c = base.clone();
             (c.immediate_output_frame, c.implicit_output_frame) = (Some(imm), Some(imp));
             s.prepare_frame(env, &c, &seq, false, Some(4)).unwrap();
@@ -455,37 +428,23 @@ mod tests {
             assert_eq!(s.brt_count, BrtCount::None);
         }
         let mut dup = OutputEffectState::new();
-        for (b, o) in [(&first, 10), (&second, 20), (&first, 30)] {
-            dup.observe_brt(brt_env(b, o)).unwrap();
-        }
+        for (b, o) in [(&first, 10), (&second, 20), (&first, 30)] { dup.observe_brt(brt_env(b, o)).unwrap(); }
         store_md(&mut dup, 0, METADATA_LAYER_CURRENT, 1, None, 10);
         let mut c = base.clone();
         (c.immediate_output_frame, c.implicit_output_frame) = (Some(false), Some(false));
         assert!(matches!(
             dup.prepare_frame(env, &c, &seq, true, Some(7)),
-            Err(DecodeError::MalformedSource { issue })
-                if issue.spec_section() == Some("7.3.4")
-                    && issue.offset() == Some(ByteOffset::new(20))
-                    && issue.frame_index() == Some(7)
+            Err(DecodeError::MalformedSource { issue }) if issue.spec_section() == Some("7.3.4") && issue.offset() == Some(ByteOffset::new(20)) && issue.frame_index() == Some(7)
         ));
         assert_eq!(dup.metadata.len(), 1);
         let mut missing = base;
         missing.implicit_output_frame = None;
-        assert!(matches!(
-            OutputEffectState::new().prepare_frame(env, &missing, &seq, false, Some(8)),
-            Err(DecodeError::HeaderState {
-                source: DecodeHeaderStateError::MissingFrameOutputClassification
-            })
-        ));
+        assert!(matches!(OutputEffectState::new().prepare_frame(env, &missing, &seq, false, Some(8)), Err(DecodeError::HeaderState { source: DecodeHeaderStateError::MissingFrameOutputClassification })));
         let mut bad_tail = first.clone();
         bad_tail.push(0x80);
         for (payload, off) in [(&first[..0], 30u64), (bad_tail.as_slice(), 40)] {
             let mut s = OutputEffectState::new();
-            assert!(matches!(
-                s.observe_brt(brt_env(payload, off)),
-                Err(DecodeError::MalformedSource { issue })
-                    if issue.spec_section() == Some("5.12") && issue.offset() == Some(ByteOffset::new(off))
-            ));
+            assert!(matches!(s.observe_brt(brt_env(payload, off)), Err(DecodeError::MalformedSource { issue }) if issue.spec_section() == Some("5.12") && issue.offset() == Some(ByteOffset::new(off))));
             assert_eq!(s.brt_count, BrtCount::None);
         }
     }
@@ -493,57 +452,28 @@ mod tests {
     #[test]
     fn metadata_persistence_cancel_scoping_and_cvs_pruning() {
         let clls = |units: &[MetadataUnit]| -> Vec<u16> {
-            units
-                .iter()
-                .filter_map(|u| match &u.payload {
-                    MetadataPayload::HdrCll(c) => Some(c.max_cll),
-                    _ => None,
-                })
-                .collect()
+            units.iter().filter_map(|u| match &u.payload { MetadataPayload::HdrCll(c) => Some(c.max_cll), _ => None }).collect()
         };
         let mut s = OutputEffectState::new();
-        store_md(&mut s, 0, METADATA_LAYER_GLOBAL, 0, None, 10);
-        store_md(&mut s, 0, METADATA_LAYER_CURRENT, 1, None, 20);
-        store_md(&mut s, 0, METADATA_LAYER_GLOBAL, 0, None, 30);
+        for (idc, p, v) in [(METADATA_LAYER_GLOBAL, 0, 10), (METADATA_LAYER_CURRENT, 1, 20), (METADATA_LAYER_GLOBAL, 0, 30)] { store_md(&mut s, 0, idc, p, None, v); }
         assert_eq!(s.metadata.len(), 2);
-        s.apply_metadata_action(
-            ExtendedLayerId::BASE,
-            MetadataAction::Cancel(MetadataType::HdrCll),
-        );
-        assert!(
-            s.metadata.len() == 1
-                && s.metadata.items()[0].persistence == MetadataPersistence::Global
-        );
+        s.apply_metadata_action(ExtendedLayerId::BASE, MetadataAction::Cancel(MetadataType::HdrCll));
+        assert!(s.metadata.len() == 1 && s.metadata.items()[0].persistence == MetadataPersistence::Global);
 
         let mut s = OutputEffectState::new();
-        for (ml, p, v) in [(0, 1, 10), (0, 1, 20), (0, 3, 30), (1, 3, 50)] {
-            store_md(&mut s, ml, METADATA_LAYER_CURRENT, p, None, v);
-        }
+        for (ml, p, v) in [(0, 1, 10), (0, 1, 20), (0, 3, 30), (1, 3, 50)] { store_md(&mut s, ml, METADATA_LAYER_CURRENT, p, None, v); }
         assert_eq!(s.metadata.len(), 2);
-        s.apply_metadata_action(
-            ExtendedLayerId::BASE,
-            MetadataAction::Cancel(MetadataType::HdrCll),
-        );
+        s.apply_metadata_action(ExtendedLayerId::BASE, MetadataAction::Cancel(MetadataType::HdrCll));
         assert!(s.metadata.is_empty());
 
         let mut s = OutputEffectState::new();
-        store_md(&mut s, 0, METADATA_LAYER_GLOBAL, 0, None, 10);
-        store_md(&mut s, 0, METADATA_LAYER_CURRENT, 1, None, 20);
-        store_md(&mut s, 1, METADATA_LAYER_CURRENT, 2, None, 30);
-        store_md(&mut s, 0, METADATA_LAYER_VALUES, 1, Some(0b01), 40);
-        store_md(&mut s, 1, METADATA_LAYER_VALUES, 2, Some(0b10), 50);
-        assert_eq!(
-            clls(&s.finish_frame(EmbeddedLayerId::BASE).metadata),
-            [10, 20, 40]
-        );
-        assert_eq!(
-            clls(&s.finish_frame(EmbeddedLayerId::from_bits(1)).metadata),
-            [10, 30, 50]
-        );
-        assert_eq!(
-            clls(&s.finish_frame(EmbeddedLayerId::from_bits(1)).metadata),
-            [10]
-        );
+        for (ml, idc, p, map, v) in [
+            (0, METADATA_LAYER_GLOBAL, 0, None, 10), (0, METADATA_LAYER_CURRENT, 1, None, 20),
+            (1, METADATA_LAYER_CURRENT, 2, None, 30), (0, METADATA_LAYER_VALUES, 1, Some(0b01), 40), (1, METADATA_LAYER_VALUES, 2, Some(0b10), 50),
+        ] { store_md(&mut s, ml, idc, p, map, v); }
+        assert_eq!(clls(&s.finish_frame(EmbeddedLayerId::BASE).metadata), [10, 20, 40]);
+        assert_eq!(clls(&s.finish_frame(EmbeddedLayerId::from_bits(1)).metadata), [10, 30, 50]);
+        assert_eq!(clls(&s.finish_frame(EmbeddedLayerId::from_bits(1)).metadata), [10]);
 
         let (env, seq, core) = olk_frame();
         let mut s = OutputEffectState::new();
@@ -554,130 +484,64 @@ mod tests {
         assert_eq!(s.metadata.len(), 1);
     }
 
-    fn parse_seq_from(
-        bytes: &[u8],
-    ) -> (
-        Vec<splot_core::annexb::ObuEnvelope<'_>>,
-        splot_core::headers::sequence::SequenceHeader,
-    ) {
+    fn parse_seq_from(bytes: &[u8]) -> (Vec<splot_core::annexb::ObuEnvelope<'_>>, splot_core::headers::sequence::SequenceHeader) {
         let obus = splot_core::annexb::parse_annex_b_obus(bytes).unwrap();
-        let o = obus
-            .iter()
-            .find(|o| o.header.obu_type == ObuType::SequenceHeader)
-            .unwrap();
-        let seq = splot_core::headers::sequence::parse_sequence_header(&mut BitReader::new(
-            o.payload,
-            o.payload_offset(),
-        ))
-        .unwrap();
+        let o = obus.iter().find(|o| o.header.obu_type == ObuType::SequenceHeader).unwrap();
+        let seq = splot_core::headers::sequence::parse_sequence_header(&mut BitReader::new(o.payload, o.payload_offset())).unwrap();
         (obus, seq)
     }
 
     #[test]
     fn ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr() {
-        let ci = |scan: u8| {
-            parse_content_interpretation(&mut BitReader::new(&[scan << 6], ByteOffset::new(0)))
-                .unwrap()
-        };
+        let ci = |scan: u8| parse_content_interpretation(&mut BitReader::new(&[scan << 6], ByteOffset::new(0))).unwrap();
         let (mut env, mut seq, mut core) = olk_frame();
-        let (ci0, ci1) = (ci(0), ci(1));
-        let mut s = OutputEffectState::new();
+        let (ci0, ci1, mut s) = (ci(0), ci(1), OutputEffectState::new());
         s.ci.active = [Some(ci0), Some(ci1), None, None, None, None, None, None];
         s.ci.in_current_tu[0] = Some(ci1);
-        assert!(matches!(
-            s.prepare_frame(env, &core, &seq, false, None),
-            Err(DecodeError::UnsupportedFeature { unsupported }) if unsupported.reason() == "content_interpretation_changed_in_cvs"
-        ));
+        assert!(matches!(s.prepare_frame(env, &core, &seq, false, None), Err(DecodeError::UnsupportedFeature { unsupported }) if unsupported.reason() == "content_interpretation_changed_in_cvs"));
         s.ci.in_current_tu = [None, Some(ci1), None, None, None, None, None, None];
         let mut ml1_env = env;
         ml1_env.header.embedded_layer_id = EmbeddedLayerId::from_bits(1);
         s.prepare_frame(ml1_env, &core, &seq, false, None).unwrap();
-        assert_eq!(
-            (
-                s.finish_frame(EmbeddedLayerId::BASE).content_interpretation,
-                s.finish_frame(EmbeddedLayerId::from_bits(1))
-                    .content_interpretation
-            ),
-            (Some(ci0), Some(ci1))
-        );
+        assert_eq!((s.finish_frame(EmbeddedLayerId::BASE).content_interpretation, s.finish_frame(EmbeddedLayerId::from_bits(1)).content_interpretation), (Some(ci0), Some(ci1)));
 
-        let (_, sparse_seq) = parse_seq_from(include_bytes!(
-            "../../../../tests/conformance/vectors/valid/syn-tlayer4-sparse-dependencies.obu"
-        ));
+        let (_, sparse_seq) = parse_seq_from(include_bytes!("../../../../tests/conformance/vectors/valid/syn-tlayer4-sparse-dependencies.obu"));
         let mfh_id = MfhId::from_raw(1);
         s.mfh.insert(MultiFrameHeaderRecord {
-            mfh_id,
-            mfh_seq_header_id: sparse_seq.general.seq_header_id,
-            mfh_tlayer_id: TemporalLayerId::from_bits(1),
-            mfh_mlayer_id: EmbeddedLayerId::BASE,
-            mfh_frame_size: None,
-            mfh_seg_info_present_flag: false,
-            mfh_ext_seg_flag: None,
-            mfh_allow_seg_info_change: None,
-            mfh_segment_info: None,
-            mfh_deblocking_filter_update: false,
-            mfh_apply_deblocking_filter: [false; 4],
-            offset: ByteOffset::new(0),
+            mfh_id, mfh_seq_header_id: sparse_seq.general.seq_header_id, mfh_tlayer_id: TemporalLayerId::from_bits(1),
+            mfh_mlayer_id: EmbeddedLayerId::BASE, mfh_frame_size: None, mfh_seg_info_present_flag: false,
+            mfh_ext_seg_flag: None, mfh_allow_seg_info_change: None, mfh_segment_info: None,
+            mfh_deblocking_filter_update: false, mfh_apply_deblocking_filter: [false; 4], offset: ByteOffset::new(0),
         });
         env.header.temporal_layer_id = TemporalLayerId::from_bits(1);
         assert!(s.resolve_mfh_record(env, &sparse_seq, mfh_id).is_ok());
         env.header.temporal_layer_id = TemporalLayerId::from_bits(2);
-        assert!(matches!(
-            s.resolve_mfh_record(env, &sparse_seq, mfh_id),
-            Err(DecodeError::UnsupportedFeature { unsupported }) if unsupported.reason() == "multi_frame_header_layer_dependency"
-        ));
+        assert!(matches!(s.resolve_mfh_record(env, &sparse_seq, mfh_id), Err(DecodeError::UnsupportedFeature { unsupported }) if unsupported.reason() == "multi_frame_header_layer_dependency"));
 
-        let mk_slot = |m, t| {
-            Some(QmSlotRecord {
-                mlayer_id: Some(m),
-                tlayer_id: Some(t),
-                data_present: false,
-                num_planes: 3,
-                payload: None,
-            })
-        };
+        let mk_slot = |m, t| Some(QmSlotRecord { mlayer_id: Some(m), tlayer_id: Some(t), data_present: false, num_planes: 3, payload: None });
         s.qm.slots[2] = mk_slot(0, 1);
         let setup = core.setup_qm_params.as_mut().unwrap();
         (setup.using_qmatrix, setup.pic_qm_num_minus_1) = (true, 0);
-        (
-            setup.levels[0].qm_y,
-            setup.levels[0].qm_u,
-            setup.levels[0].qm_v,
-        ) = (2, 2, 2);
+        (setup.levels[0].qm_y, setup.levels[0].qm_u, setup.levels[0].qm_v) = (2, 2, 2);
         env.header.temporal_layer_id = TemporalLayerId::from_bits(1);
         assert!(s.validate_frame_qm(env, &core, &sparse_seq).is_ok());
         env.header.temporal_layer_id = TemporalLayerId::from_bits(2);
-        assert!(matches!(
-            s.validate_frame_qm(env, &core, &sparse_seq),
-            Err(DecodeError::UnsupportedFeature { unsupported }) if unsupported.reason() == "quantizer_matrix_tlayer_dependency"
-        ));
+        assert!(matches!(s.validate_frame_qm(env, &core, &sparse_seq), Err(DecodeError::UnsupportedFeature { unsupported }) if unsupported.reason() == "quantizer_matrix_tlayer_dependency"));
 
         let ml1 = EmbeddedLayerId::from_bits(1);
         seq.general.max_mlayer_id = ml1;
-        seq.general.mlayer_dependency_map =
-            splot_core::headers::sequence::MLayerDependencyMap::default_for(ml1);
+        seq.general.mlayer_dependency_map = splot_core::headers::sequence::MLayerDependencyMap::default_for(ml1);
         let pres = seq.general.mlayer_dependency_map.presence_map();
         s.qm.qm_protected = 0;
-        for (layer, expect) in [
-            (ml1, (true, false)),
-            (EmbeddedLayerId::BASE, (false, false)),
-        ] {
+        for (layer, expect) in [(ml1, (true, false)), (EmbeddedLayerId::BASE, (false, false))] {
             (s.qm.slots[0], s.qm.slots[1]) = (mk_slot(0, 0), mk_slot(1, 0));
             s.qm.reset_for_switch_or_ras(layer, Some(&pres));
             assert_eq!((s.qm.slots[0].is_some(), s.qm.slots[1].is_some()), expect);
         }
 
-        let (obus, mut ml_seq) = parse_seq_from(include_bytes!(
-            "../../../../tests/conformance/vectors/valid/syn-mlayer2-crossref-8bit.obu"
-        ));
-        let lcr_obu = *obus
-            .iter()
-            .find(|o| o.header.obu_type == ObuType::LayerConfigurationRecord)
-            .unwrap();
-        let frame_obu = *obus
-            .iter()
-            .find(|o| o.header.obu_type == ObuType::ClosedLoopKey)
-            .unwrap();
+        let (obus, mut ml_seq) = parse_seq_from(include_bytes!("../../../../tests/conformance/vectors/valid/syn-mlayer2-crossref-8bit.obu"));
+        let lcr_obu = *obus.iter().find(|o| o.header.obu_type == ObuType::LayerConfigurationRecord).unwrap();
+        let frame_obu = *obus.iter().find(|o| o.header.obu_type == ObuType::ClosedLoopKey).unwrap();
         let mut s = OutputEffectState::new();
         ml_seq.general.seq_profile_idc = splot_core::headers::sequence::ProfileIdc::from_bits(1);
         assert!(s.validate_annex_a_lcr(frame_obu, &ml_seq).is_err());
@@ -690,5 +554,6 @@ mod tests {
         s.observe_prefix_obu(lcr_obu, &ml_seq).unwrap();
         ml_seq.general.seq_profile_idc = splot_core::headers::sequence::ProfileIdc::from_bits(1);
         assert!(s.validate_annex_a_lcr(frame_obu, &ml_seq).is_ok());
+    }
     }
 }

@@ -341,62 +341,38 @@ mod sequence_profile_tests {
         ChromaFormatIdc::Yuv444,
     ];
 
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     #[test]
     fn profile_chroma_table_reserved_and_truncated_sequence_checks() {
-        let p31 = crate::prediction::inter::test_support::fixture_sequence_and_key_core(
-            PROFILE31_FIXTURE,
-        )
-        .0;
-        assert_eq!(
-            (p31.general.seq_profile_idc, p31.general.chroma_format_idc),
-            (ProfileIdc::Configurable, ChromaFormatIdc::Monochrome)
-        );
+        let p31 = crate::prediction::inter::test_support::fixture_sequence_and_key_core(PROFILE31_FIXTURE).0;
+        assert_eq!((p31.general.seq_profile_idc, p31.general.chroma_format_idc), (ProfileIdc::Configurable, ChromaFormatIdc::Monochrome));
         validate_sequence(&p31, ByteOffset::new(47)).unwrap();
 
-        let (base, mut core) =
-            crate::prediction::inter::test_support::fixture_sequence_and_key_core(INTRA_FIXTURE);
+        let (base, mut core) = crate::prediction::inter::test_support::fixture_sequence_and_key_core(INTRA_FIXTURE);
         for chroma in ALL_CHROMA {
             let mut s = base.clone();
-            (s.general.seq_profile_idc, s.general.chroma_format_idc) =
-                (ProfileIdc::Configurable, chroma);
+            (s.general.seq_profile_idc, s.general.chroma_format_idc) = (ProfileIdc::Configurable, chroma);
             validate_sequence(&s, ByteOffset::new(47)).unwrap();
         }
         for profile_idc in 0_u8..=4 {
             for chroma in ALL_CHROMA {
                 let ok = match profile_idc {
-                    0..=2 => matches!(
-                        chroma,
-                        ChromaFormatIdc::Monochrome | ChromaFormatIdc::Yuv420
-                    ),
+                    0..=2 => matches!(chroma, ChromaFormatIdc::Monochrome | ChromaFormatIdc::Yuv420),
                     3 => !matches!(chroma, ChromaFormatIdc::Yuv444),
                     _ => !matches!(chroma, ChromaFormatIdc::Yuv422),
                 };
-                assert_eq!(
-                    validate_profile_chroma(ProfileIdc::from_bits(profile_idc), chroma).is_ok(),
-                    ok
-                );
+                assert_eq!(validate_profile_chroma(ProfileIdc::from_bits(profile_idc), chroma).is_ok(), ok);
             }
         }
         for profile_idc in 5_u8..=30 {
             for chroma in ALL_CHROMA {
-                assert_eq!(
-                    validate_profile_chroma(ProfileIdc::from_bits(profile_idc), chroma)
-                        .unwrap_err(),
-                    SequenceProfileError::Reserved { profile_idc }
-                );
+                assert_eq!(validate_profile_chroma(ProfileIdc::from_bits(profile_idc), chroma).unwrap_err(), SequenceProfileError::Reserved { profile_idc });
             }
         }
         for (pid, chroma, needle) in [
-            (
-                ProfileIdc::from_bits(5),
-                base.general.chroma_format_idc,
-                "seq_profile_idc 5 is reserved",
-            ),
-            (
-                ProfileIdc::Main420Ip0,
-                ChromaFormatIdc::Yuv444,
-                "chroma_format_idc 2",
-            ),
+            (ProfileIdc::from_bits(5), base.general.chroma_format_idc, "seq_profile_idc 5 is reserved"),
+            (ProfileIdc::Main420Ip0, ChromaFormatIdc::Yuv444, "chroma_format_idc 2"),
         ] {
             let mut s = base.clone();
             (s.general.seq_profile_idc, s.general.chroma_format_idc) = (pid, chroma);
@@ -404,97 +380,39 @@ mod sequence_profile_tests {
                 validate_sequence(&s, ByteOffset::new(47)).unwrap_err(),
                 DecodeError::MalformedSource { issue }
                     if issue.kind() == DecodeSourceIssueKind::SequenceHeaderConformanceError
-                        && issue.spec_section() == Some("A.2")
-                        && issue.offset() == Some(ByteOffset::new(47))
-                        && issue.message().contains(needle)
+                        && issue.spec_section() == Some("A.2") && issue.offset() == Some(ByteOffset::new(47)) && issue.message().contains(needle)
             ));
         }
 
-        let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(INTRA_FIXTURE) else {
-            panic!("fixture is IVF");
-        };
-        let env = *parsed
-            .frames
-            .iter()
-            .flat_map(|f| &f.obus)
-            .find(|o| o.header.obu_type == ObuType::SequenceHeader)
-            .unwrap();
+        let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(INTRA_FIXTURE) else { panic!("fixture is IVF"); };
+        let env = *parsed.frames.iter().flat_map(|f| &f.obus).find(|o| o.header.obu_type == ObuType::SequenceHeader).unwrap();
         assert!(matches!(
             parse_sequence(ObuEnvelope { payload: &env.payload[..1], ..env }).unwrap_err(),
             DecodeError::MalformedSource { issue }
-                if issue.kind() == DecodeSourceIssueKind::SequenceHeaderParseError
-                    && issue.spec_section() == Some("5.4.1")
-                    && issue.offset() == Some(env.offset)
+                if issue.kind() == DecodeSourceIssueKind::SequenceHeaderParseError && issue.spec_section() == Some("5.4.1") && issue.offset() == Some(env.offset)
         ));
 
-        core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
-            feature_id: "AV2-5.18-FRAME-HEADER",
-        };
+        core.status = FrameHeaderParseStatus::UnsupportedUntilFeature { feature_id: "AV2-5.18-FRAME-HEADER" };
         assert!(matches!(
             ensure_intra_header_complete(&core, ByteOffset::new(74)),
             Err(DecodeError::UnsupportedFeature { unsupported })
-                if unsupported.reason() == "incomplete_frame_header"
-                    && unsupported.spec_section() == "7.1"
-                    && unsupported.byte_offset() == Some(ByteOffset::new(74))
+                if unsupported.reason() == "incomplete_frame_header" && unsupported.spec_section() == "7.1" && unsupported.byte_offset() == Some(ByteOffset::new(74))
         ));
+    }
     }
 }
 
 #[cfg(test)]
 mod crop_tests {
     use super::*;
-
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     #[test]
     fn crop_window_scaling_and_nonpositive_rejection() {
-        assert_eq!(
-            derive_visible_luma_rect_from_offsets(
-                CroppingWindow {
-                    left: 2,
-                    right: 4,
-                    top: 6,
-                    bottom: 8
-                },
-                64,
-                64,
-                64,
-                64,
-            )
-            .unwrap(),
-            PlaneRect::new(2, 6, 58, 50).unwrap()
-        );
-        assert_eq!(
-            derive_visible_luma_rect_from_offsets(
-                CroppingWindow {
-                    left: 3,
-                    right: 5,
-                    top: 7,
-                    bottom: 9
-                },
-                128,
-                128,
-                64,
-                64,
-            )
-            .unwrap(),
-            PlaneRect::new(1, 3, 61, 57).unwrap()
-        );
-        assert!(matches!(
-            derive_visible_luma_rect_from_offsets(
-                CroppingWindow {
-                    left: 3,
-                    right: 1,
-                    top: 0,
-                    bottom: 0
-                },
-                4,
-                4,
-                4,
-                4,
-            ),
-            Err(ReconError::ZeroDimension {
-                field: "visible width"
-            })
-        ));
+        assert_eq!(derive_visible_luma_rect_from_offsets(CroppingWindow { left: 2, right: 4, top: 6, bottom: 8 }, 64, 64, 64, 64).unwrap(), PlaneRect::new(2, 6, 58, 50).unwrap());
+        assert_eq!(derive_visible_luma_rect_from_offsets(CroppingWindow { left: 3, right: 5, top: 7, bottom: 9 }, 128, 128, 64, 64).unwrap(), PlaneRect::new(1, 3, 61, 57).unwrap());
+        assert!(matches!(derive_visible_luma_rect_from_offsets(CroppingWindow { left: 3, right: 1, top: 0, bottom: 0 }, 4, 4, 4, 4), Err(ReconError::ZeroDimension { field: "visible width" })));
+    }
     }
 }
 
@@ -511,17 +429,11 @@ mod film_grain_layer_tests {
     const FGM_FIXTURE: &[u8] =
         include_bytes!("../../../../tests/conformance/vectors/valid/syn-filmgrain-intra-64x64.ivf");
 
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     fn fgm_obus() -> (ObuEnvelope<'static>, ObuEnvelope<'static>) {
-        let ParsedBitstream::Ivf(p) = parse_bitstream_partial(FGM_FIXTURE) else {
-            panic!("fixture is IVF");
-        };
-        let find = |t| {
-            *p.frames
-                .iter()
-                .flat_map(|f| &f.obus)
-                .find(|o| o.header.obu_type == t)
-                .unwrap()
-        };
+        let ParsedBitstream::Ivf(p) = parse_bitstream_partial(FGM_FIXTURE) else { panic!("fixture is IVF"); };
+        let find = |t| *p.frames.iter().flat_map(|f| &f.obus).find(|o| o.header.obu_type == t).unwrap();
         (find(ObuType::FilmGrain), find(ObuType::ClosedLoopKey))
     }
 
@@ -530,143 +442,73 @@ mod film_grain_layer_tests {
         let (seq, core) = fixture_sequence_and_key_core(FGM_FIXTURE);
         let (obu, frame_obu) = fgm_obus();
         let mut slots = FilmGrainSlots::default();
-        let snap = |s: &FilmGrainSlots| {
-            s.active_for_core(obu, &core, &seq, obu.offset)
-                .unwrap()
-                .unwrap()
-        };
+        let snap = |s: &FilmGrainSlots| s.active_for_core(obu, &core, &seq, obu.offset).unwrap().unwrap();
         slots.update_from_obu(obu, &seq).unwrap();
         let first = snap(&slots);
         let original = (*first.model).clone();
         let mut bytes = obu.payload.to_vec();
-        let trail_bit = bytes
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, &b)| (b != 0).then(|| i * 8 + (7 - b.trailing_zeros() as usize)))
-            .unwrap();
+        let trail_bit = bytes.iter().enumerate().rev().find_map(|(i, &b)| (b != 0).then(|| i * 8 + (7 - b.trailing_zeros() as usize))).unwrap();
         let target = trail_bit - 1 - usize::from(obu.header.obu_type.is_extensible_obu());
         bytes[target / 8] ^= 1u8 << (7 - (target % 8));
-        slots
-            .update_from_obu(
-                ObuEnvelope {
-                    payload: &bytes,
-                    ..obu
-                },
-                &seq,
-            )
-            .unwrap();
+        slots.update_from_obu(ObuEnvelope { payload: &bytes, ..obu }, &seq).unwrap();
         let second = snap(&slots);
         assert!(*second.model != original && *first.model == original);
         let addr = Arc::as_ptr(&first.model);
         drop(first);
-        assert!(
-            slots
-                .update_from_obu(
-                    ObuEnvelope {
-                        payload: &bytes[..bytes.len() / 2],
-                        ..obu
-                    },
-                    &seq
-                )
-                .is_err()
-        );
+        assert!(slots.update_from_obu(ObuEnvelope { payload: &bytes[..bytes.len() / 2], ..obu }, &seq).is_err());
         assert_eq!(snap(&slots), second);
         slots.update_from_obu(obu, &seq).unwrap();
         let third = snap(&slots);
-        assert!(
-            *third.model == original
-                && Arc::as_ptr(&third.model) == addr
-                && *second.model != original
-        );
+        assert!(*third.model == original && Arc::as_ptr(&third.model) == addr && *second.model != original);
         let mut retired = Vec::new();
         slots.retire(&mut retired);
         let mut slots = retired.pop().unwrap();
-        assert!(
-            slots.active_for_core(obu, &core, &seq, obu.offset).is_err()
-                && *third.model == original
-        );
+        assert!(slots.active_for_core(obu, &core, &seq, obu.offset).is_err() && *third.model == original);
         drop(third);
         slots.update_from_obu(obu, &seq).unwrap();
         assert_eq!(Arc::as_ptr(&snap(&slots).model), addr);
 
-        let sparse_obu_bytes: &[u8] = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/syn-tlayer4-sparse-dependencies.obu"
-        );
-        let sparse_obu = parse_annex_b_obus(sparse_obu_bytes)
-            .unwrap()
-            .into_iter()
-            .find(|o| o.header.obu_type == ObuType::SequenceHeader)
-            .unwrap();
-        let sparse_seq = parse_sequence_header(&mut BitReader::new(
-            sparse_obu.payload,
-            sparse_obu.payload_offset(),
-        ))
-        .unwrap();
+        let sparse_obu_bytes: &[u8] = include_bytes!("../../../../tests/conformance/vectors/valid/syn-tlayer4-sparse-dependencies.obu");
+        let sparse_obu = parse_annex_b_obus(sparse_obu_bytes).unwrap().into_iter().find(|o| o.header.obu_type == ObuType::SequenceHeader).unwrap();
+        let sparse_seq = parse_sequence_header(&mut BitReader::new(sparse_obu.payload, sparse_obu.payload_offset())).unwrap();
         let mut tseq = seq.clone();
-        (
-            tseq.general.max_tlayer_id,
-            tseq.general.tlayer_dependency_map,
-        ) = (
-            sparse_seq.general.max_tlayer_id,
-            sparse_seq.general.tlayer_dependency_map,
-        );
+        (tseq.general.max_tlayer_id, tseq.general.tlayer_dependency_map) = (sparse_seq.general.max_tlayer_id, sparse_seq.general.tlayer_dependency_map);
         let (mut fg, mut fr) = (obu, frame_obu);
         fg.header.temporal_layer_id = TemporalLayerId::from_bits(1);
         let mut tslots = FilmGrainSlots::default();
         tslots.update_from_obus(&[fg], &tseq).unwrap();
         fr.header.temporal_layer_id = TemporalLayerId::from_bits(1);
-        assert!(
-            tslots
-                .active_for_core(fr, &core, &tseq, fr.offset)
-                .unwrap()
-                .is_some()
-        );
+        assert!(tslots.active_for_core(fr, &core, &tseq, fr.offset).unwrap().is_some());
         fr.header.temporal_layer_id = TemporalLayerId::from_bits(2);
         assert!(matches!(
             tslots.active_for_core(fr, &core, &tseq, fr.offset),
             Err(DecodeError::MalformedSource { issue })
-                if issue.kind() == DecodeSourceIssueKind::FrameHeaderConformanceError
-                    && issue.spec_section() == Some("6.17.10.1")
-                    && issue.message().contains("violates active layer dependency maps")
+                if issue.kind() == DecodeSourceIssueKind::FrameHeaderConformanceError && issue.spec_section() == Some("6.17.10.1") && issue.message().contains("violates active layer dependency maps")
         ));
 
         let mut mseq = seq;
         let ml1 = EmbeddedLayerId::from_bits(1);
         mseq.general.max_mlayer_id = ml1;
-        mseq.general.mlayer_dependency_map =
-            splot_core::headers::sequence::MLayerDependencyMap::default_for(ml1);
-        mseq.general.tlayer_dependency_map =
-            splot_core::headers::sequence::TLayerDependencyMap::default_for(
-                mseq.general.max_tlayer_id,
-                ml1,
-            );
+        mseq.general.mlayer_dependency_map = splot_core::headers::sequence::MLayerDependencyMap::default_for(ml1);
+        mseq.general.tlayer_dependency_map = splot_core::headers::sequence::TLayerDependencyMap::default_for(mseq.general.max_tlayer_id, ml1);
         let (mut fg, mut fr) = (obu, frame_obu);
         fg.header.embedded_layer_id = EmbeddedLayerId::from_bits(2);
         assert!(matches!(
             FilmGrainSlots::default().update_from_obus(&[fg], &mseq),
             Err(DecodeError::MalformedSource { issue })
-                if issue.kind() == DecodeSourceIssueKind::FrameHeaderConformanceError
-                    && issue.spec_section() == Some("6.2.2")
-                    && issue.message().contains("exceeds max_mlayer_id")
+                if issue.kind() == DecodeSourceIssueKind::FrameHeaderConformanceError && issue.spec_section() == Some("6.2.2") && issue.message().contains("exceeds max_mlayer_id")
         ));
         fg.header.embedded_layer_id = ml1;
         let mut mslots = FilmGrainSlots::default();
         mslots.update_from_obus(&[fg], &mseq).unwrap();
         fr.header.embedded_layer_id = ml1;
-        assert!(
-            mslots
-                .active_for_core(fr, &core, &mseq, fr.offset)
-                .unwrap()
-                .is_some()
-        );
+        assert!(mslots.active_for_core(fr, &core, &mseq, fr.offset).unwrap().is_some());
         fr.header.embedded_layer_id = EmbeddedLayerId::BASE;
         assert!(matches!(
             mslots.active_for_core(fr, &core, &mseq, fr.offset),
             Err(DecodeError::MalformedSource { issue })
-                if issue.kind() == DecodeSourceIssueKind::FrameHeaderConformanceError
-                    && issue.spec_section() == Some("6.17.10.1")
-                    && issue.message().contains("violates active layer dependency maps")
+                if issue.kind() == DecodeSourceIssueKind::FrameHeaderConformanceError && issue.spec_section() == Some("6.17.10.1") && issue.message().contains("violates active layer dependency maps")
         ));
+    }
     }
 }

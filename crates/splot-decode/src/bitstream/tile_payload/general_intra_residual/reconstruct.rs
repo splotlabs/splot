@@ -716,31 +716,26 @@ mod tests {
 
     #[test]
     fn dct_dc_residual_matches_full_transform_for_every_shape_and_bit_depth() {
-        let backend = crate::test_support::test_backend();
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let be = crate::test_support::test_backend();
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
             for lw in 2..=6 {
                 for lh in 2..=6 {
-                    let samples = (1usize << lw) * (1usize << lh);
-                    let setup = reconstruct_block_setup(
-                        (samples, 220, PlaneId::Y, bit_depth),
+                    let n = (1usize << lw) * (1usize << lh);
+                    let s = reconstruct_block_setup(
+                        (n, 220, PlaneId::Y, bd),
                         (lw, lh, DCT_DCT),
                         (true, true, false, None),
                     )
                     .unwrap();
-                    assert!(setup.params.qm.is_none());
+                    assert!(s.params.qm.is_none());
+                    let tf = s.transform().unwrap();
                     for qdc in [i32::MIN, -257, -1, 1, 257, i32::MAX] {
-                        let mut quant = vec![0; setup.adjusted];
-                        quant[0] = qdc;
-                        let (mut dq, mut res) = (vec![0; setup.adjusted], vec![0; setup.samples]);
-                        dequantize_block_with(backend, &setup.params, &quant, &mut dq).unwrap();
-                        inverse_transform_2d_outer_with(
-                            backend,
-                            &setup.transform().unwrap(),
-                            &dq,
-                            &mut res,
-                        )
-                        .unwrap();
-                        let dc = dct_dc_residual(qdc, &setup, setup.transform().unwrap());
+                        let (mut q, mut dq, mut res) =
+                            (vec![0; s.adjusted], vec![0; s.adjusted], vec![0; n]);
+                        q[0] = qdc;
+                        dequantize_block_with(be, &s.params, &q, &mut dq).unwrap();
+                        inverse_transform_2d_outer_with(be, &tf, &dq, &mut res).unwrap();
+                        let dc = dct_dc_residual(qdc, &s, tf);
                         assert!(res.iter().all(|&v| v == dc));
                     }
                 }

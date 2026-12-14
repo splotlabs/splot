@@ -1,211 +1,98 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::super::{
+    CdfSelectorAxis as Ax, FrameCdfSubset, TileCdfArray as A, TileCdfSelector as S,
+};
+use super::*;
+use crate::bitstream::tile_payload::MvCdfSelector as Mv;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, SymbolDecoderConfig};
 
-use crate::bitstream::tile_payload::MvCdfSelector;
-
-use super::super::FrameCdfSubset;
-use super::*;
-
 const PAYLOAD: [u8; 2] = [0x00, 0x80];
-const SUPPORTED_BLOCK_SYMBOL_SELECTORS: &[TileCdfSelector] = &[
-    TileCdfSelector::YModeSet,
-    TileCdfSelector::YModeIndex { ctx: 0 },
-    TileCdfSelector::TxbSkip {
-        plane_type: 0,
-        tx_size: 0,
-        ctx: 0,
-    },
-    TileCdfSelector::UvModeCflNotAllowed { ctx: 0 },
-    TileCdfSelector::IsCfl { ctx: 0 },
-    TileCdfSelector::CflIndex,
-    TileCdfSelector::CflSign,
-    TileCdfSelector::CflAlpha { ctx: 0 },
-    TileCdfSelector::CflMhccp,
-    TileCdfSelector::CflMhDir { size_group: 0 },
-    TileCdfSelector::PaletteYMode,
-    TileCdfSelector::IntrabcMode,
-    TileCdfSelector::IntrabcPrecision,
-    TileCdfSelector::MorphPred { ctx: 0 },
-    TileCdfSelector::FscMode {
-        ctx: 0,
-        bsize_group: 0,
-    },
-    TileCdfSelector::DeltaQ,
-    TileCdfSelector::IsWarp { ctx: 0 },
-    TileCdfSelector::WarpMv,
-    TileCdfSelector::WarpIdx { ctx: 0 },
-    TileCdfSelector::WarpWithMvd,
-    TileCdfSelector::WarpPrecision { block_size: 5 },
-    TileCdfSelector::WarpDeltaParamLow { index_type: 0 },
-    TileCdfSelector::WarpDeltaParamHigh { index_type: 1 },
-    TileCdfSelector::WarpDeltaParamSign,
-    TileCdfSelector::VTxbSkip { ctx: 3 },
-    TileCdfSelector::IsLongSideDct { is_inter: 0 },
-    TileCdfSelector::IntraTxTypeLong { tx_size_sqr: 2 },
-    TileCdfSelector::IntraTxTypeSet1 { tx_size_sqr: 0 },
-    TileCdfSelector::IntraTxTypeSet2 { tx_size_sqr: 1 },
-    TileCdfSelector::SecTxType {
-        is_inter: 0,
-        tx_size_sqr: 2,
-    },
-    TileCdfSelector::MostProbableStxSet,
-    TileCdfSelector::MostProbableStxSetAdst,
-    TileCdfSelector::CctxType,
-    TileCdfSelector::UseWienerNs,
-    TileCdfSelector::UsePcWiener,
-    TileCdfSelector::FlexRestorationType { tool: 0, plane: 0 },
-    TileCdfSelector::UseAmvd { index: 4, ctx: 0 },
-    TileCdfSelector::ReadMv(MvCdfSelector::AmvdJoint),
-    TileCdfSelector::ReadMv(MvCdfSelector::AmvdIndex { comp: 0 }),
-    TileCdfSelector::UseBawp,
-    TileCdfSelector::UseBawpChroma,
-    TileCdfSelector::ExplicitBawp { ctx: 0 },
-    TileCdfSelector::ExplicitBawpScale,
+#[rustfmt::skip]
+const SELECTORS: &[S] = &[
+    S::YModeSet, S::YModeIndex { ctx: 0 }, S::TxbSkip { plane_type: 0, tx_size: 0, ctx: 0 },
+    S::UvModeCflNotAllowed { ctx: 0 }, S::IsCfl { ctx: 0 }, S::CflIndex, S::CflSign,
+    S::CflAlpha { ctx: 0 }, S::CflMhccp, S::CflMhDir { size_group: 0 }, S::PaletteYMode,
+    S::IntrabcMode, S::IntrabcPrecision, S::MorphPred { ctx: 0 },
+    S::FscMode { ctx: 0, bsize_group: 0 }, S::DeltaQ, S::IsWarp { ctx: 0 }, S::WarpMv,
+    S::WarpIdx { ctx: 0 }, S::WarpWithMvd, S::WarpPrecision { block_size: 5 },
+    S::WarpDeltaParamLow { index_type: 0 }, S::WarpDeltaParamHigh { index_type: 1 },
+    S::WarpDeltaParamSign, S::VTxbSkip { ctx: 3 }, S::IsLongSideDct { is_inter: 0 },
+    S::IntraTxTypeLong { tx_size_sqr: 2 }, S::IntraTxTypeSet1 { tx_size_sqr: 0 },
+    S::IntraTxTypeSet2 { tx_size_sqr: 1 }, S::SecTxType { is_inter: 0, tx_size_sqr: 2 },
+    S::MostProbableStxSet, S::MostProbableStxSetAdst, S::CctxType, S::UseWienerNs, S::UsePcWiener,
+    S::FlexRestorationType { tool: 0, plane: 0 }, S::UseAmvd { index: 4, ctx: 0 },
+    S::ReadMv(Mv::AmvdJoint), S::ReadMv(Mv::AmvdIndex { comp: 0 }), S::UseBawp, S::UseBawpChroma,
+    S::ExplicitBawp { ctx: 0 }, S::ExplicitBawpScale,
 ];
 
-fn decoder(mode: CdfUpdateMode) -> SymbolDecoder<'static> {
-    SymbolDecoder::with_base_and_config(
-        &PAYLOAD,
-        ByteOffset::new(0),
-        SymbolDecoderConfig::new().with_cdf_update_mode(mode),
-    )
-    .unwrap()
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
+
+fn dec(mode: CdfUpdateMode) -> SymbolDecoder<'static> {
+    let cfg = SymbolDecoderConfig::new().with_cdf_update_mode(mode);
+    SymbolDecoder::with_base_and_config(&PAYLOAD, ByteOffset::new(0), cfg).unwrap()
+}
+fn row(t: &mut TileCdfSubset, s: S) -> Vec<u16> {
+    t.with_row_mut(s, |r| r.to_vec()).unwrap()
 }
 
 #[test]
 fn reads_supported_block_symbol_rows() {
     let frame = FrameCdfSubset::from_defaults();
-
-    for &selector in SUPPORTED_BLOCK_SYMBOL_SELECTORS {
-        let mut direct_tile = frame.tile_copy();
-        let mut helper_tile = frame.tile_copy();
-        let mut direct = decoder(CdfUpdateMode::Enabled);
-        let mut helper = decoder(CdfUpdateMode::Enabled);
-
-        let expected = direct_tile
-            .with_row_mut(selector, |row| direct.read_symbol_u16(row))
-            .unwrap()
+    for &sel in SELECTORS {
+        let (mut dt, mut ht) = (frame.tile_copy(), frame.tile_copy());
+        let (mut d, mut h) = (dec(CdfUpdateMode::Enabled), dec(CdfUpdateMode::Enabled));
+        let exp = dt
+            .with_row_mut(sel, |r| d.read_symbol_u16(r).unwrap())
             .unwrap();
-        let actual = helper_tile
-            .read_block_symbol_trace(selector, &mut helper)
-            .unwrap();
-
-        assert_eq!(actual, expected);
-        assert_eq!(helper.consumed_bits(), direct.consumed_bits());
-        assert_eq!(
-            helper_tile
-                .with_row_mut(selector, |row| row.to_vec())
-                .unwrap(),
-            direct_tile
-                .with_row_mut(selector, |row| row.to_vec())
-                .unwrap()
-        );
+        let got = ht.read_block_symbol_trace(sel, &mut h).unwrap();
+        eqs! { got => exp; h.consumed_bits() => d.consumed_bits(); row(&mut ht, sel) => row(&mut dt, sel); }
     }
 }
-
-#[test]
-fn invalid_block_symbol_selector_fails_before_symbol_read() {
-    let frame = FrameCdfSubset::from_defaults();
-    let valid = TileCdfSelector::YModeSet;
-    let invalid = TileCdfSelector::YModeIndex { ctx: 3 };
-    let mut tile = frame.tile_copy();
-    let before = tile.with_row_mut(valid, |row| row.to_vec()).unwrap();
-    let mut symbol = decoder(CdfUpdateMode::Enabled);
-    let consumed_before = symbol.consumed_bits();
-
-    let err = tile
-        .read_block_symbol_trace(invalid, &mut symbol)
-        .unwrap_err();
-
-    assert!(matches!(
-        err,
-        BlockSymbolTraceReadError::Cdf(TileCdfError::SelectorOutOfRange {
-            array: super::super::TileCdfArray::YModeIndex,
-            index_name: super::super::CdfSelectorAxis::Ctx,
-            actual: 3,
-            max_exclusive: 3,
-        })
-    ));
-    assert_eq!(symbol.consumed_bits(), consumed_before);
-    assert_eq!(
-        tile.with_row_mut(valid, |row| row.to_vec()).unwrap(),
-        before.as_slice()
-    );
-}
-
 #[test]
 fn update_mode_controls_only_selected_block_symbol_rows() {
+    #[rustfmt::skip]
+    const UNT: S = S::DoSplit { plane_start: 0, ctx: 0 };
     let frame = FrameCdfSubset::from_defaults();
-    let untouched = TileCdfSelector::DoSplit {
-        plane_start: 0,
-        ctx: 0,
-    };
-
-    for &selector in SUPPORTED_BLOCK_SYMBOL_SELECTORS {
-        let mut enabled = frame.tile_copy();
-        let selected_before = enabled.with_row_mut(selector, |row| row.to_vec()).unwrap();
-        let untouched_before = enabled.with_row_mut(untouched, |row| row.to_vec()).unwrap();
-        let mut symbol = decoder(CdfUpdateMode::Enabled);
-        let _ = enabled
-            .read_block_symbol_trace(selector, &mut symbol)
+    for &sel in SELECTORS {
+        let mut en = frame.tile_copy();
+        let (b_sel, b_unt) = (row(&mut en, sel), row(&mut en, UNT));
+        en.read_block_symbol_trace(sel, &mut dec(CdfUpdateMode::Enabled))
             .unwrap();
-        assert_ne!(
-            enabled.with_row_mut(selector, |row| row.to_vec()).unwrap(),
-            selected_before.as_slice()
-        );
-        assert_eq!(
-            enabled.with_row_mut(untouched, |row| row.to_vec()).unwrap(),
-            untouched_before.as_slice()
-        );
-
-        let mut disabled = frame.tile_copy();
-        let selected_before = disabled.with_row_mut(selector, |row| row.to_vec()).unwrap();
-        let mut symbol = decoder(CdfUpdateMode::Disabled);
-        let _ = disabled
-            .read_block_symbol_trace(selector, &mut symbol)
+        ok! { row(&mut en, sel) != b_sel; row(&mut en, UNT) == b_unt; }
+        let mut dis = frame.tile_copy();
+        let b_dis = row(&mut dis, sel);
+        dis.read_block_symbol_trace(sel, &mut dec(CdfUpdateMode::Disabled))
             .unwrap();
-        assert_eq!(
-            disabled.with_row_mut(selector, |row| row.to_vec()).unwrap(),
-            selected_before.as_slice()
-        );
+        eqs! { row(&mut dis, sel) => b_dis; }
     }
 }
-
 #[test]
-fn read_block_symbol_rejects_out_of_range_context_without_consuming_entropy() {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbol = decoder(CdfUpdateMode::Enabled);
-    let consumed_before = symbol.consumed_bits();
-    let valid = TileCdfSelector::YModeIndex { ctx: 2 };
-    let before = tile.with_row_mut(valid, |row| row.to_vec()).unwrap();
-
-    let err = tile
-        .read_block_symbol(TileCdfSelector::YModeIndex { ctx: 99 }, &mut symbol)
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        BlockSymbolTraceReadError::Cdf(TileCdfError::SelectorOutOfRange {
-            array: super::super::TileCdfArray::YModeIndex,
-            index_name: super::super::CdfSelectorAxis::Ctx,
-            actual: 99,
-            max_exclusive: 3,
-        })
-    ));
-    assert_eq!(symbol.consumed_bits(), consumed_before);
-    assert_eq!(
-        tile.with_row_mut(valid, |row| row.to_vec()).unwrap(),
-        before.as_slice()
-    );
-}
-
-#[test]
-fn row_at_clamps_an_out_of_range_context_to_the_last_row() {
+fn invalid_selectors_and_row_at_clamping() {
+    #[rustfmt::skip]
+    const CASES: [(S, S, u32, bool); 2] = [
+        (S::YModeSet, S::YModeIndex { ctx: 3 }, 3, true),
+        (S::YModeIndex { ctx: 2 }, S::YModeIndex { ctx: 99 }, 99, false),
+    ];
+    for (valid, inv, ctx, tr) in CASES {
+        let mut t = FrameCdfSubset::from_defaults().tile_copy();
+        let (before, mut sym) = (row(&mut t, valid), dec(CdfUpdateMode::Enabled));
+        let bits = sym.consumed_bits();
+        let err = if tr {
+            t.read_block_symbol_trace(inv, &mut sym).unwrap_err()
+        } else {
+            t.read_block_symbol(inv, &mut sym).unwrap_err()
+        };
+        ok! {
+            matches!(err, BlockSymbolTraceReadError::Cdf(TileCdfError::SelectorOutOfRange { array: A::YModeIndex, index_name: Ax::Ctx, actual, max_exclusive: 3 }) if actual == ctx);
+            sym.consumed_bits() == bits; row(&mut t, valid) == before;
+        }
+    }
     let mut rows = [0_u8, 1, 2];
-    assert_eq!(*row_at(&mut rows, 1), 1);
-    assert_eq!(*row_at(&mut rows, 2), 2);
-    assert_eq!(*row_at(&mut rows, 3), 2);
-    assert_eq!(*row_at(&mut rows, usize::MAX), 2);
+    for (i, e) in [(1, 1), (2, 2), (3, 2), (usize::MAX, 2)] {
+        assert_eq!(*row_at(&mut rows, i), e);
+    }
 }

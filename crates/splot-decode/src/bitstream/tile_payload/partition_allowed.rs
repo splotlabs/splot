@@ -343,18 +343,8 @@ mod memo_tests {
     use super::*;
     const FAR: usize = 1 << 12;
 
-    fn expand(
-        inputs: Vec<PartitionAllowedInput>,
-        count: usize,
-        vary: impl Fn(PartitionAllowedInput, usize) -> PartitionAllowedInput,
-    ) -> Vec<PartitionAllowedInput> {
-        inputs
-            .into_iter()
-            .flat_map(|i| (0..count).map(move |idx| (i, idx)))
-            .map(|(i, idx)| vary(i, idx))
-            .collect()
-    }
     fn far_input() -> PartitionAllowedInput {
+        let ff = PartitionFeatureFlags::new(false, false);
         PartitionAllowedInput::new(
             FAR,
             FAR,
@@ -364,7 +354,7 @@ mod memo_tests {
             PartitionTreeType::Shared,
             false,
             false,
-            PartitionFeatureFlags::new(false, false),
+            ff,
             false,
             false,
             8,
@@ -375,81 +365,49 @@ mod memo_tests {
         )
         .unwrap()
     }
-    fn frame_keys() -> Vec<PartitionAllowedInput> {
-        let keys = expand(vec![far_input()], 4, |i, idx| PartitionAllowedInput {
-            subsampling_x: idx & 2 != 0,
-            subsampling_y: idx & 1 != 0,
-            ..i
-        });
-        let keys = expand(keys, 4, |i, idx| PartitionAllowedInput {
-            features: PartitionFeatureFlags::new(idx & 2 != 0, idx & 1 != 0),
-            ..i
-        });
-        let keys = expand(keys, 2, |i, idx| PartitionAllowedInput {
-            frame_is_intra: idx != 0,
-            ..i
-        });
-        let keys = expand(keys, 2, |i, idx| PartitionAllowedInput {
-            max_pb_aspect_ratio: if idx == 0 { 4 } else { 8 },
-            ..i
-        });
-        expand(keys, 2, |i, idx| PartitionAllowedInput {
-            num_planes: if idx == 0 { 1 } else { 3 },
-            ..i
-        })
-    }
-    fn block_inputs(base: PartitionAllowedInput) -> Vec<PartitionAllowedInput> {
-        let keys = expand(vec![base], 29, |i, idx| PartitionAllowedInput {
-            b_size: BlockSize::new(idx).unwrap(),
-            ..i
-        });
-        let keys = expand(keys, 3, |i, idx| PartitionAllowedInput {
-            tree_type: [
-                PartitionTreeType::Shared,
-                PartitionTreeType::LumaPart,
-                PartitionTreeType::ChromaPart,
-            ][idx],
-            ..i
-        });
-        expand(keys, 8, |i, idx| PartitionAllowedInput {
-            chroma_offset: idx & 1 != 0,
-            has_chroma: idx & 2 != 0,
-            mixed_region: idx & 4 != 0,
-            ..i
-        })
-    }
-    #[test]
-    fn interior_memo_matches_direct_for_every_input() {
-        for base in frame_keys() {
-            let mut memo = PartitionDecisionMemo::default();
-            for input in block_inputs(base) {
-                let expected = partition_decision_facts(input).unwrap().0;
-                assert_eq!(memo.facts(input).unwrap(), expected);
-                assert_eq!(memo.facts(input).unwrap(), expected);
-            }
-        }
-    }
-    #[test]
-    fn boundary_memo_matches_direct_at_edge_distances() {
-        let base = PartitionAllowedInput {
-            subsampling_x: true,
-            subsampling_y: true,
-            features: PartitionFeatureFlags::new(true, true),
-            num_planes: 3,
-            ..far_input()
-        };
-        let mut memo = PartitionDecisionMemo::default();
-        for mut input in block_inputs(base) {
-            let [h, w] = input.b_size.num_4x4();
-            for dr in [1, (h / 2).max(1), h] {
-                for dc in [1, (w / 2).max(1), w] {
-                    input.mi_rows = input.r + dr;
-                    input.mi_cols = input.c + dc;
-                    let expected = partition_decision_facts(input).unwrap().0;
-                    assert_eq!(memo.facts(input).unwrap(), expected);
-                    assert_eq!(memo.facts(input).unwrap(), expected);
+    fn for_blocks(mut b: PartitionAllowedInput, mut f: impl FnMut(PartitionAllowedInput)) {
+        use PartitionTreeType as T;
+        for bs in 0..29 {
+            b.b_size = BlockSize::new(bs).unwrap();
+            for tt in [T::Shared, T::LumaPart, T::ChromaPart] {
+                b.tree_type = tt;
+                for m in 0..8u8 {
+                    (b.chroma_offset, b.has_chroma, b.mixed_region) =
+                        (m & 1 != 0, m & 2 != 0, m & 4 != 0);
+                    f(b);
                 }
             }
         }
+    }
+    #[test]
+    fn memo_matches_direct_for_interior_and_boundary() {
+        let base0 = far_input();
+        for bits in 0..128u8 {
+            let mut b = base0;
+            (b.subsampling_x, b.subsampling_y, b.frame_is_intra) =
+                (bits & 2 != 0, bits & 1 != 0, bits & 16 != 0);
+            b.features = PartitionFeatureFlags::new(bits & 8 != 0, bits & 4 != 0);
+            b.max_pb_aspect_ratio = if bits & 32 == 0 { 4 } else { 8 };
+            b.num_planes = if bits & 64 == 0 { 1 } else { 3 };
+            let mut memo = PartitionDecisionMemo::default();
+            for_blocks(b, |i| {
+                let exp = partition_decision_facts(i).unwrap().0;
+                assert!(memo.facts(i).unwrap() == exp && memo.facts(i).unwrap() == exp);
+            });
+        }
+        let mut edge = base0;
+        (edge.subsampling_x, edge.subsampling_y, edge.num_planes) = (true, true, 3);
+        edge.features = PartitionFeatureFlags::new(true, true);
+        let mut memo = PartitionDecisionMemo::default();
+        for_blocks(edge, |mut i| {
+            let [h, w] = i.b_size.num_4x4();
+            for dr in [1, (h / 2).max(1), h] {
+                for dc in [1, (w / 2).max(1), w] {
+                    (i.mi_rows, i.mi_cols) = (i.r + dr, i.c + dc);
+                    let exp = partition_decision_facts(i).unwrap().0;
+                    assert!(memo.facts(i).unwrap() == exp && memo.facts(i).unwrap() == exp);
+                }
+            }
+        });
     }
 }

@@ -13,50 +13,27 @@ use super::{FROZEN, FrameProgress, PublishedFrame};
 use crate::pipeline::inflight::{FrameSlotWriter, RefFrameSlot};
 use crate::prediction::inter::reference::HeldFrameSamples;
 
+macro_rules! t_items {
+    ($($i:item)*) => { $($i)* };
+}
+
+t_items! {
 fn info(w: usize, h: usize, fmt: PixelFormat) -> DecodedFrameInfo {
-    DecodedFrameInfo::new(
-        OutputIndex::new(0),
-        BitDepth::Eight,
-        fmt,
-        PlaneSize::new(w, h).unwrap(),
-        PlaneRect::new(0, 0, w, h).unwrap(),
-    )
-    .unwrap()
+    DecodedFrameInfo::new(OutputIndex::new(0), BitDepth::Eight, fmt, PlaneSize::new(w, h).unwrap(), PlaneRect::new(0, 0, w, h).unwrap()).unwrap()
 }
-
-fn new_progress(w: usize, h: usize, fmt: PixelFormat) -> FrameProgress<u8> {
-    FrameProgress::new(info(w, h, fmt)).unwrap()
-}
-
-fn pending<T: ReconSample>(
-    w: usize,
-    h: usize,
-    fmt: PixelFormat,
-) -> (RefFrameSlot<T>, FrameSlotWriter<T>, Arc<FrameProgress<T>>) {
+fn new_progress(w: usize, h: usize, fmt: PixelFormat) -> FrameProgress<u8> { FrameProgress::new(info(w, h, fmt)).unwrap() }
+fn pending<T: ReconSample>(w: usize, h: usize, fmt: PixelFormat) -> (RefFrameSlot<T>, FrameSlotWriter<T>, Arc<FrameProgress<T>>) {
     let (slot, writer) = RefFrameSlot::pending(info(w, h, fmt)).unwrap();
     let progress = writer.progress_handle();
     (slot, writer, progress)
 }
-
 fn fill_stripe<T: ReconSample>(progress: &Arc<FrameProgress<T>>, idx: usize, val: T) -> bool {
     let mut lease = progress.direct_stripe(idx).unwrap();
-    lease
-        .take_target()
-        .unwrap()
-        .take(PlaneId::Y)
-        .unwrap()
-        .samples_mut()
-        .fill(val);
+    lease.take_target().unwrap().take(PlaneId::Y).unwrap().samples_mut().fill(val);
     lease.submit()
 }
-
 fn is_filter_state_error(res: &crate::Result<()>) -> bool {
-    matches!(
-        res,
-        Err(crate::error::DecodeError::HeaderState {
-            source: crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState,
-        })
-    )
+    matches!(res, Err(crate::error::DecodeError::HeaderState { source: crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState }))
 }
 
 #[test]
@@ -67,10 +44,7 @@ fn direct_stripes_write_the_canonical_allocation_and_publish_out_of_order() {
     assert!(progress.direct_stripe(1).is_none());
     let mut luma = bottom.take_target().unwrap().take(PlaneId::Y).unwrap();
     luma.samples_mut().fill(22);
-    assert_eq!(
-        (luma.origin_y(), luma.end_y(), luma.width(), luma.row(3)),
-        (4, 8, 8, None)
-    );
+    assert_eq!((luma.origin_y(), luma.end_y(), luma.width(), luma.row(3)), (4, 8, 8, None));
     assert_eq!(luma.row(7).map(<[u16]>::len), Some(8));
     assert!((4..8).all(|y| luma.row(y).is_some_and(|r| r.iter().all(|&s| s == 22))));
     let st = luma.stride();
@@ -78,21 +52,15 @@ fn direct_stripes_write_the_canonical_allocation_and_publish_out_of_order() {
     assert_eq!(luma.row(7).map(|r| r[0]), Some(23));
     luma.samples_mut()[st * 3] = 22;
     drop(luma);
-    assert!(bottom.submit());
-    assert_eq!(progress.published_luma_rows(), 0);
-    assert!(fill_stripe(&progress, 0, 11));
-    assert_eq!(progress.published_luma_rows(), 8);
+    assert!(bottom.submit() && progress.published_luma_rows() == 0);
+    assert!(fill_stripe(&progress, 0, 11) && progress.published_luma_rows() == 8);
     let pub_f = PublishedFrame::of_slot(&slot).unwrap();
     let p = pub_f.plane(PlaneId::Y).unwrap();
     assert_eq!(p.border as usize, splot_recon::PLANE_BORDER);
-    for (r, s) in p.samples.chunks(p.stride).enumerate() {
-        assert!(s[..8].iter().all(|&v| v == if r < 4 { 11 } else { 22 }));
-    }
+    for (r, s) in p.samples.chunks(p.stride).enumerate() { assert!(s[..8].iter().all(|&v| v == if r < 4 { 11 } else { 22 })); }
     progress.freeze_workspace(writer).unwrap();
     let frame = slot.try_frozen().unwrap();
-    for (r, s) in frame.y().samples().chunks(p.stride).enumerate() {
-        assert!(s[..8].iter().all(|&v| v == if r < 4 { 11 } else { 22 }));
-    }
+    for (r, s) in frame.y().samples().chunks(p.stride).enumerate() { assert!(s[..8].iter().all(|&v| v == if r < 4 { 11 } else { 22 })); }
 
     let (slot, writer, p8) = pending::<u8>(8, 4, PixelFormat::Monochrome);
     p8.begin(&[(0, 4)]).unwrap();
@@ -121,19 +89,9 @@ fn detached_direct_targets_and_cross_thread_handoff() {
     p2.begin(&[(0, 4)]).unwrap();
     let mut lease = p2.direct_stripe(0).unwrap();
     let mut plane = lease.take_target().unwrap().take(PlaneId::Y).unwrap();
-    std::thread::spawn(move || plane.samples_mut().fill(33))
-        .join()
-        .unwrap();
+    std::thread::spawn(move || plane.samples_mut().fill(33)).join().unwrap();
     assert!(lease.submit());
-    let pub_f = PublishedFrame::of_slot(&slot).unwrap();
-    assert!(
-        pub_f
-            .plane(PlaneId::Y)
-            .unwrap()
-            .samples
-            .iter()
-            .all(|&s| s == 33)
-    );
+    assert!(PublishedFrame::of_slot(&slot).unwrap().plane(PlaneId::Y).unwrap().samples.iter().all(|&s| s == 33));
 }
 
 #[test]
@@ -141,25 +99,13 @@ fn watermarks_geometry_validation_and_chroma_row_truncation() {
     let p = new_progress(64, 192, PixelFormat::Monochrome);
     p.begin(&[(0, 64), (64, 128), (128, 192)]).unwrap();
     assert_eq!(p.published_luma_rows(), 0);
-    p.publish(2);
-    assert_eq!(p.published_luma_rows(), 0);
-    p.publish(1);
-    assert_eq!(p.published_luma_rows(), 0);
-    p.publish(0);
-    assert_eq!(p.published_luma_rows(), 192);
+    for (s, exp) in [(2, 0), (1, 0), (0, 192)] { p.publish(s); assert_eq!(p.published_luma_rows(), exp); }
 
     let p2 = new_progress(64, 160, PixelFormat::Monochrome);
     p2.begin(&[(0, 64), (64, 128), (128, 160)]).unwrap();
-    for (s, exp) in [(0, 64), (0, 64), (7, 64), (1, 128), (2, 160)] {
-        p2.publish(s);
-        assert_eq!(p2.published_luma_rows(), exp);
-    }
+    for (s, exp) in [(0, 64), (0, 64), (7, 64), (1, 128), (2, 160)] { p2.publish(s); assert_eq!(p2.published_luma_rows(), exp); }
 
-    for bad in [
-        &[(0, 64), (128, 192)][..],
-        &[(64, 128), (0, 64)],
-        &[(0, 0), (0, 128)],
-    ] {
+    for bad in [&[(0, 64), (128, 192)][..], &[(64, 128), (0, 64)], &[(0, 0), (0, 128)]] {
         let g = new_progress(64, bad.last().unwrap().1.max(128), PixelFormat::Monochrome);
         assert!(is_filter_state_error(&g.begin(bad)));
         g.publish(0);
@@ -181,10 +127,7 @@ fn watermarks_geometry_validation_and_chroma_row_truncation() {
         pr.begin(&ranges).unwrap();
         pr.publish(0);
         assert_eq!(PublishedFrame::of_slot(&slot).unwrap().chroma_rows(), c0);
-        if pub1 {
-            pr.publish(1);
-            assert_eq!(PublishedFrame::of_slot(&slot).unwrap().chroma_rows(), c1);
-        }
+        if pub1 { pr.publish(1); assert_eq!(PublishedFrame::of_slot(&slot).unwrap().chroma_rows(), c1); }
     }
 }
 
@@ -194,36 +137,21 @@ fn publication_lifecycle_freeze_terminal_and_failed_freeze() {
     p.begin(&[(0, 64), (64, 128)]).unwrap();
     assert!(PublishedFrame::of_slot(&slot).is_none());
     p.with_unpublished_workspace(|ws| {
-        ws.fill_rect(PlaneId::Y, PlaneRect::new(0, 0, 64, 64).unwrap(), 41)
-            .unwrap();
-        ws.fill_rect(PlaneId::Y, PlaneRect::new(0, 64, 64, 64).unwrap(), 82)
-            .unwrap();
-    })
-    .unwrap();
+        ws.fill_rect(PlaneId::Y, PlaneRect::new(0, 0, 64, 64).unwrap(), 41).unwrap();
+        ws.fill_rect(PlaneId::Y, PlaneRect::new(0, 64, 64, 64).unwrap(), 82).unwrap();
+    }).unwrap();
     p.publish(0);
     let pub_f = PublishedFrame::of_slot(&slot).unwrap();
     assert_eq!(pub_f.luma_rows(), 64);
     let rows = pub_f.plane(PlaneId::Y).unwrap().samples;
     p.freeze_workspace(writer).unwrap();
-    assert!(PublishedFrame::of_slot(&slot).is_none());
-    assert_eq!(p.published_luma_rows.current(), FROZEN);
-    assert_eq!(p.published_luma_rows(), 128);
+    assert!(PublishedFrame::of_slot(&slot).is_none() && p.published_luma_rows.current() == FROZEN && p.published_luma_rows() == 128);
     let frame = slot.try_frozen().unwrap();
-    assert!(core::ptr::eq(rows.as_ptr(), frame.y().samples().as_ptr()));
-    assert_eq!(rows, &frame.y().samples()[..rows.len()]);
-    assert_eq!(
-        (
-            frame.y().samples()[0],
-            frame.y().samples()[64 * frame.y().stride_samples()]
-        ),
-        (41, 82)
-    );
+    assert!(core::ptr::eq(rows.as_ptr(), frame.y().samples().as_ptr()) && rows == &frame.y().samples()[..rows.len()]);
+    assert_eq!((frame.y().samples()[0], frame.y().samples()[64 * frame.y().stride_samples()]), (41, 82));
     let b = splot_recon::PLANE_BORDER as u16;
     assert_eq!(frame.y().as_plane_ref().borders(), (b, b, b));
-    assert!(matches!(
-        slot.hold_samples(),
-        Some(HeldFrameSamples::Settled(_))
-    ));
+    assert!(matches!(slot.hold_samples(), Some(HeldFrameSamples::Settled(_))));
     let (_, other, _) = pending::<u8>(64, 128, PixelFormat::Monochrome);
     assert!(p.freeze_workspace(other).is_err());
     let mut owned = new_progress(64, 128, PixelFormat::Monochrome);
@@ -232,15 +160,10 @@ fn publication_lifecycle_freeze_terminal_and_failed_freeze() {
     for (ok, exp_rows) in [(false, 0), (true, 128)] {
         let (slot, _w, pr) = pending::<u8>(64, 128, PixelFormat::Yuv420);
         pr.begin(&[(0, 64), (64, 128)]).unwrap();
-        if !ok {
-            pr.publish(0);
-            assert_eq!(pr.published_luma_rows(), 64);
-        }
+        if !ok { pr.publish(0); assert_eq!(pr.published_luma_rows(), 64); }
         assert!(!pr.terminal_published.is_set());
         pr.publish_terminal(ok);
-        assert!(pr.terminal_published.is_set());
-        assert_eq!(pr.published_luma_rows(), exp_rows);
-        assert!(PublishedFrame::of_slot(&slot).is_none());
+        assert!(pr.terminal_published.is_set() && pr.published_luma_rows() == exp_rows && PublishedFrame::of_slot(&slot).is_none());
     }
 
     let (slot, writer, pr) = pending::<u16>(8, 4, PixelFormat::Monochrome);
@@ -249,14 +172,8 @@ fn publication_lifecycle_freeze_terminal_and_failed_freeze() {
     let pub_f = PublishedFrame::of_slot(&slot).unwrap();
     let held = pub_f.plane(PlaneId::Y).unwrap().samples;
     let taken = pr.workspace.lock().take();
-    assert!(pr.freeze_workspace(writer).is_err() && slot.ready().is_err());
-    assert!(PublishedFrame::of_slot(&slot).is_none());
-    assert!(
-        pub_f
-            .plane(PlaneId::Y)
-            .is_some_and(|p| p.samples.is_empty())
-    );
-    assert!(held.iter().all(|&s| s == 30));
+    assert!(pr.freeze_workspace(writer).is_err() && slot.ready().is_err() && PublishedFrame::of_slot(&slot).is_none());
+    assert!(pub_f.plane(PlaneId::Y).is_some_and(|p| p.samples.is_empty()) && held.iter().all(|&s| s == 30));
     drop(taken);
 }
 
@@ -265,14 +182,10 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     const STRIPES: usize = 6;
     const ROWS: usize = 4;
     const HEIGHT: usize = STRIPES * ROWS;
-    fn val(r: usize) -> u16 {
-        (r * 7 + 3) as u16
-    }
+    fn val(r: usize) -> u16 { (r * 7 + 3) as u16 }
     fn check(pub_f: PublishedFrame<'_, u16>) {
         let p = pub_f.plane(PlaneId::Y).unwrap();
-        for (r, s) in p.samples.chunks(p.stride).enumerate() {
-            assert!(r < pub_f.luma_rows() && s[..8].iter().all(|&v| v == val(r)));
-        }
+        for (r, s) in p.samples.chunks(p.stride).enumerate() { assert!(r < pub_f.luma_rows() && s[..8].iter().all(|&v| v == val(r))); }
     }
     let (slot, writer, progress) = pending::<u16>(8, HEIGHT, PixelFormat::Monochrome);
     let ranges: Vec<_> = (0..STRIPES).map(|s| (s * ROWS, (s + 1) * ROWS)).collect();
@@ -281,16 +194,12 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     let writers = (0..2).map(|_| {
         let (pr, next) = (Arc::clone(&progress), Arc::clone(&next));
         splot_parallel::spawn_thread("stripe writer", move || {
-            while let s = next.fetch_add(1, Ordering::Relaxed)
-                && s < STRIPES
-            {
+            while let s = next.fetch_add(1, Ordering::Relaxed) && s < STRIPES {
                 let mut lease = pr.direct_stripe(s).unwrap();
                 let mut target = lease.take_target().unwrap();
                 let mut luma = target.take(PlaneId::Y).unwrap();
                 let (origin, stride) = (luma.origin_y(), luma.stride());
-                for (r, samples) in luma.samples_mut().chunks_mut(stride).enumerate() {
-                    samples.fill(val(origin + r));
-                }
+                for (r, samples) in luma.samples_mut().chunks_mut(stride).enumerate() { samples.fill(val(origin + r)); }
                 drop((luma, target));
                 assert!(lease.submit());
             }
@@ -303,10 +212,7 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
             loop {
                 if let Some(p) = PublishedFrame::of_slot(&slot) {
                     check(p);
-                    if held.is_none() && p.luma_rows() == HEIGHT {
-                        whole.fetch_add(1, Ordering::Release);
-                        held = Some(p);
-                    }
+                    if held.is_none() && p.luma_rows() == HEIGHT { whole.fetch_add(1, Ordering::Release); held = Some(p); }
                 } else if let Some(frame) = slot.try_frozen() {
                     let held = held.unwrap();
                     check(held);
@@ -319,13 +225,9 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
         })
     });
     let threads: Vec<_> = writers.chain(readers).collect::<Result<_, _>>().unwrap();
-    while whole.load(Ordering::Acquire) < 2 && !threads[2..].iter().any(JoinHandle::is_finished) {
-        std::thread::yield_now();
-    }
+    while whole.load(Ordering::Acquire) < 2 && !threads[2..].iter().any(JoinHandle::is_finished) { std::thread::yield_now(); }
     progress.freeze_workspace(writer).unwrap();
-    for t in threads {
-        t.join().unwrap();
-    }
+    for t in threads { t.join().unwrap(); }
 
     let geom = info(8, 8, PixelFormat::Monochrome);
     let mut pr = FrameProgress::<u8>::new(geom).unwrap();
@@ -334,16 +236,9 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     let ptr = pr.layout.get().unwrap().lock().stripes.as_ptr();
     for cycle in 0..1200 {
         pr.publish_terminal(cycle % 2 == 0);
-        let ws = splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(
-            geom,
-            splot_recon::KernelSelection::default(),
-            &mut planes,
-            false,
-        )
-        .unwrap();
+        let ws = splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(geom, splot_recon::KernelSelection::default(), &mut planes, false).unwrap();
         pr.reset(ws).unwrap();
-        assert_eq!(pr.published_luma_rows(), 0);
-        assert!(!pr.terminal_published.is_set() && pr.layout.get().is_none());
+        assert!(pr.published_luma_rows() == 0 && !pr.terminal_published.is_set() && pr.layout.get().is_none());
         pr.begin(&[(0, 4), (4, 8)]).unwrap();
         assert_eq!(pr.layout.get().unwrap().lock().stripes.as_ptr(), ptr);
     }
@@ -353,36 +248,17 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     let mut rows = pr.frontier_rows().unwrap();
     assert!(pr.frontier_rows().is_none());
     rows.with_plane_rows_mut(PlaneId::Y, 0, 32, |samples, stride, _, _, _| {
-        for (y, row) in samples.chunks_mut(stride).enumerate() {
-            row.fill(y as u16);
-        }
-    })
-    .unwrap();
+        for (y, row) in samples.chunks_mut(stride).enumerate() { row.fill(y as u16); }
+    }).unwrap();
     assert!(rows.publish_final_rows(32) && pr.direct_stripe(0).is_none());
-    let (mut first, mut carry) = (
-        crate::filters::wienerns_lr::recon::StripeFringes::default(),
-        crate::filters::wienerns_lr::recon::StripeCarry::default(),
-    );
-    first
-        .capture(&mut rows, &mut carry, (0, 16), 4, [true; 3], [false; 3])
-        .unwrap();
+    let (mut first, mut carry) = (crate::filters::wienerns_lr::recon::StripeFringes::default(), crate::filters::wienerns_lr::recon::StripeCarry::default());
+    first.capture(&mut rows, &mut carry, (0, 16), 4, [true; 3], [false; 3]).unwrap();
     assert!(fill_stripe(&pr, 0, 99));
-    assert!(
-        rows.append_rows(PlaneId::Y, 12, 20, &mut splot_recon::plane_buf())
-            .is_none()
-    );
-    assert!(
-        rows.with_plane_rows_mut(PlaneId::Y, 24, 32, |_, _, _, _, _| ())
-            .is_none()
-    );
+    assert!(rows.append_rows(PlaneId::Y, 12, 20, &mut splot_recon::plane_buf()).is_none());
+    assert!(rows.with_plane_rows_mut(PlaneId::Y, 24, 32, |_, _, _, _, _| ()).is_none());
     let mut second = crate::filters::wienerns_lr::recon::StripeFringes::default();
-    second
-        .capture(&mut rows, &mut carry, (16, 32), 4, [true; 3], [false; 3])
-        .unwrap();
-    assert_eq!(
-        (second.row(PlaneId::Y, 12), second.row(PlaneId::Y, 20)),
-        (Some(&[12; 4][..]), None)
-    );
+    second.capture(&mut rows, &mut carry, (16, 32), 4, [true; 3], [false; 3]).unwrap();
+    assert_eq!((second.row(PlaneId::Y, 12), second.row(PlaneId::Y, 20)), (Some(&[12; 4][..]), None));
     assert!(pr.freeze_workspace(writer).is_err());
     drop(rows);
     assert!(pr.direct_stripe(1).is_some());
@@ -395,49 +271,28 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     let mut band = rows.lend_commit_rows(0, 16, scratch()).unwrap();
     assert!(rows.lend_commit_rows(16, 16, scratch()).is_err());
     band.fill_rect(PlaneId::Y, whole(0, 16), 1).unwrap();
-    band.fill_rect(PlaneId::U, PlaneRect::new(0, 0, 8, 8).unwrap(), 1)
-        .unwrap();
+    band.fill_rect(PlaneId::U, PlaneRect::new(0, 0, 8, 8).unwrap(), 1).unwrap();
     assert!(band.fill_rect(PlaneId::Y, whole(16, 1), 1).is_err());
     let kept = rows.return_commit_rows(band).unwrap();
     let mut band = rows.lend_commit_rows(16, 16, kept).unwrap();
-    assert!(
-        rows.with_plane_rows_mut(PlaneId::Y, 0, 16, |_, _, _, _, _| ())
-            .is_none()
-            && rows
-                .with_plane_rows_mut(PlaneId::U, 0, 8, |_, _, _, _, _| ())
-                .is_none()
-            && !rows.publish_final_rows(16)
-    );
+    assert!(rows.with_plane_rows_mut(PlaneId::Y, 0, 16, |_, _, _, _, _| ()).is_none() && rows.with_plane_rows_mut(PlaneId::U, 0, 8, |_, _, _, _, _| ()).is_none() && !rows.publish_final_rows(16));
     std::thread::scope(|s| {
         s.spawn(|| {
             assert_eq!(band.reconstructed_sample(PlaneId::Y, 3, 15).unwrap(), 1);
             band.fill_rect(PlaneId::Y, whole(16, 16), 2).unwrap();
         });
-        rows.with_plane_rows_mut(PlaneId::Y, 0, 15, |s, _, _, _, _| s.fill(7))
-            .unwrap();
-        rows.with_plane_rows_mut(PlaneId::U, 0, 7, |s, _, _, _, _| s.fill(7))
-            .unwrap();
+        rows.with_plane_rows_mut(PlaneId::Y, 0, 15, |s, _, _, _, _| s.fill(7)).unwrap();
+        rows.with_plane_rows_mut(PlaneId::U, 0, 7, |s, _, _, _, _| s.fill(7)).unwrap();
     });
-    let stranger = splot_recon::CurrentFrameWorkspace::new_band(
-        rows.info(),
-        splot_recon::KernelSelection::default(),
-        0,
-        None,
-    )
-    .unwrap();
+    let stranger = splot_recon::CurrentFrameWorkspace::new_band(rows.info(), splot_recon::KernelSelection::default(), 0, None).unwrap();
     assert!(rows.return_commit_rows(stranger).is_err());
     rows.return_commit_rows(band).unwrap();
     let mut seen = Vec::new();
-    rows.with_plane_rows_mut(PlaneId::Y, 0, 64, |s, st, _, _, _| {
-        seen.extend(s.chunks(st).map(|r| r[0]));
-    })
-    .unwrap();
-    assert_eq!(
-        (&seen[..14], seen[15], &seen[16..32]),
-        (&[7; 14][..], 1, &[2; 16][..])
-    );
+    rows.with_plane_rows_mut(PlaneId::Y, 0, 64, |s, st, _, _, _| seen.extend(s.chunks(st).map(|r| r[0]))).unwrap();
+    assert_eq!((&seen[..14], seen[15], &seen[16..32]), (&[7; 14][..], 1, &[2; 16][..]));
     assert!(rows.publish_final_rows(16));
     let _band = rows.lend_commit_rows(32, 16, scratch()).unwrap();
     drop(rows);
     assert!(pr.freeze_workspace(writer).is_err());
+}
 }

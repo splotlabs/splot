@@ -870,356 +870,221 @@ pub fn updated_chroma_offset(
 
 #[cfg(test)]
 mod row_cursor_tests {
-    const WHOLE_TILE: usize = crate::tile::SbRowWindow::WHOLE_TILE_SB_H4;
+    use super::super::{
+        IntraJointMode, IntraYMode, MrlSelection, PartitionFeatureFlags,
+        TilePartitionLoopRestorationState,
+    };
     use super::*;
     use crate::bitstream::tile_payload::make_test_work_unit;
     use splot_core::symbol::CdfUpdateMode;
 
-    fn frame() -> TilePartitionFrameFacts {
+    const WHOLE_TILE: usize = crate::tile::SbRowWindow::WHOLE_TILE_SB_H4;
+
+    macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+    macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
+
+    fn mk_frame(sb_size: usize, sdp: bool) -> TilePartitionFrameFacts {
+        let (lr, ff) = (
+            TilePartitionLoopRestorationState::NoSyntax,
+            PartitionFeatureFlags::new(true, true),
+        );
         TilePartitionFrameFacts::new(
-            64,
-            64,
-            9,
-            3,
-            true,
-            true,
-            true,
-            false,
-            false,
-            false,
-            super::super::TilePartitionLoopRestorationState::NoSyntax,
-            super::super::PartitionFeatureFlags::new(true, true),
-            4,
+            64, 64, sb_size, 3, true, true, true, sdp, false, false, lr, ff, 4,
         )
         .unwrap()
     }
-    fn sdp_frame() -> TilePartitionFrameFacts {
-        TilePartitionFrameFacts::new(
-            64,
-            64,
-            BLOCK_64X64,
-            3,
-            true,
-            true,
-            true,
-            true,
-            false,
-            false,
-            super::super::TilePartitionLoopRestorationState::NoSyntax,
-            super::super::PartitionFeatureFlags::new(true, true),
-            4,
-        )
-        .unwrap()
-    }
-    fn parser_states(frame: TilePartitionFrameFacts) -> TileMiSizeState {
-        TileMiSizeState::new_for_tile(0..frame.mi_rows, 0..frame.mi_cols, frame.sb_size).unwrap()
+    fn parser_states(f: TilePartitionFrameFacts) -> TileMiSizeState {
+        TileMiSizeState::new_for_tile(0..f.mi_rows, 0..f.mi_cols, f.sb_size).unwrap()
     }
     fn leaf_mode() -> GeneralIntraLeafMode {
-        GeneralIntraLeafMode::luma(
-            super::super::IntraJointMode::DC,
-            super::super::IntraYMode::Dc,
-            0,
-            0,
-            super::super::MrlSelection::Disabled,
-        )
-        .with_uv(0)
+        let m = MrlSelection::Disabled;
+        GeneralIntraLeafMode::luma(IntraJointMode::DC, IntraYMode::Dc, 0, 0, m).with_uv(0)
     }
-
-    #[test]
-    fn cursor_yields_each_superblock_in_raster_order() {
-        let payload = [0_u8; 4096];
-        let frame = frame();
-        let mut storage = TileTraversalStorage::default();
-        for _ in 0..32 {
-            let mut work = make_test_work_unit(&payload, CdfUpdateMode::Enabled);
-            let mut states = parser_states(frame);
-            let mut superblocks = Vec::new();
-            let mut cursor = GeneralIntraPartitionTreeCursor::new_with_bytes(
-                &work,
-                &payload,
-                frame,
-                DecodeLimits::DEFAULT,
-                storage,
-            )
-            .unwrap();
-            assert!(cursor.walker.intra_facts.grid_mut().cell(0, 0).is_none());
-            while let Some(sb) = cursor
-                .decode_next_superblock_with_publication(
-                    &mut work,
-                    &mut states,
-                    &mut leaf_fn(|_, _, _, _| Ok::<_, !>((leaf_mode(), ()))),
-                    &mut |_, ()| {},
-                )
-                .unwrap()
-            {
-                superblocks.push(sb);
-            }
-            assert_eq!(superblocks.len(), 64);
-            assert_eq!(
-                (
-                    superblocks[0],
-                    superblocks[7],
-                    superblocks[8],
-                    superblocks[63]
-                ),
-                ([0, 0], [0, 56], [8, 0], [56, 56])
-            );
-            storage = cursor.into_output().storage;
-        }
+    fn mk_cur<'p>(
+        w: &DecodeTileWorkUnit,
+        p: &'p [u8],
+        f: TilePartitionFrameFacts,
+        s: TileTraversalStorage,
+    ) -> GeneralIntraPartitionTreeCursor<SymbolDecoder<'p>> {
+        GeneralIntraPartitionTreeCursor::new_with_bytes(w, p, f, DecodeLimits::DEFAULT, s).unwrap()
     }
-
-    #[test]
-    fn publication_hook_keeps_prefix_before_later_leaf_error() {
-        let payload = [0_u8; 4096];
-        let frame = frame();
-        let mut work = make_test_work_unit(&payload, CdfUpdateMode::Enabled);
-        let mut states = parser_states(frame);
-        let mut cursor = GeneralIntraPartitionTreeCursor::new_with_bytes(
-            &work,
-            &payload,
-            frame,
-            DecodeLimits::DEFAULT,
-            TileTraversalStorage::default(),
-        )
+    fn run_sdp_sb(luma_leaf: GeneralIntraLeafMode) -> (Vec<DecodeBlockPart>, usize) {
+        let (p, f) = ([0_u8; 32], mk_frame(BLOCK_64X64, true));
+        let mut w = make_test_work_unit(&p, CdfUpdateMode::Enabled);
+        let (mut st, mut cur) = (
+            parser_states(f),
+            mk_cur(&w, &p, f, TileTraversalStorage::default()),
+        );
+        let (mut parts, mut pub_n) = (Vec::new(), 0);
+        let mut cb = leaf_fn(|_, _, fr, _| {
+            parts.push(fr.part());
+            let l = if fr.is_chroma_part() {
+                GeneralIntraLeafMode::chroma(0)
+            } else {
+                luma_leaf
+            };
+            Ok::<_, !>((l, ()))
+        });
+        cur.decode_next_superblock_with_publication(&mut w, &mut st, &mut cb, &mut |_, ()| {
+            pub_n += 1;
+        })
         .unwrap();
-        let (mut calls, mut published) = (0, Vec::new());
-        let result = loop {
-            let r = cursor.decode_next_superblock_with_publication(
-                &mut work,
-                &mut states,
-                &mut leaf_fn(|_, _, _, _| {
-                    calls += 1;
-                    if calls == 2 {
-                        Err("malformed second leaf")
-                    } else {
-                        Ok((leaf_mode(), calls))
-                    }
-                }),
-                &mut |_, cmd| published.push(cmd),
-            );
-            if !matches!(r, Ok(Some(_))) {
-                break r;
-            }
-        };
-        assert!(result.is_err());
-        assert_eq!((calls, published), (2, vec![1]));
+        (parts, pub_n)
     }
 
     #[test]
     fn ordinary_sdp_publishes_luma_mode_before_chroma_frontier() {
-        let payload = [0_u8; 32];
-        let frame = sdp_frame();
-        let mut work = make_test_work_unit(&payload, CdfUpdateMode::Enabled);
-        let mut states = parser_states(frame);
-        let mut cursor = GeneralIntraPartitionTreeCursor::new_with_bytes(
-            &work,
-            &payload,
-            frame,
-            DecodeLimits::DEFAULT,
-            TileTraversalStorage::default(),
-        )
-        .unwrap();
-        let (mut parts, mut published) = (Vec::new(), 0);
-        cursor
-            .decode_next_superblock_with_publication(
-                &mut work,
-                &mut states,
-                &mut leaf_fn(|_, _, f, _| {
-                    parts.push(f.part());
-                    let leaf = if f.is_chroma_part() {
-                        GeneralIntraLeafMode::chroma(0)
-                    } else {
-                        GeneralIntraLeafMode::luma(
-                            super::super::IntraJointMode::DC,
-                            super::super::IntraYMode::D67,
-                            2,
-                            0,
-                            super::super::MrlSelection::Disabled,
-                        )
-                    };
-                    Ok::<_, !>((leaf, ()))
-                }),
-                &mut |_, ()| published += 1,
-            )
-            .unwrap();
-        assert_eq!(
-            parts,
-            [
-                DecodeBlockPart::LumaPart,
-                DecodeBlockPart::ChromaPart {
-                    y_mode: super::super::IntraYMode::D67,
-                    angle_delta_y: 2
-                }
-            ]
-        );
-        assert_eq!(published, 2);
+        let m = MrlSelection::Disabled;
+        let leaf = GeneralIntraLeafMode::luma(IntraJointMode::DC, IntraYMode::D67, 2, 0, m);
+        let (parts, pub_n) = run_sdp_sb(leaf);
+        eqs! { parts => [DecodeBlockPart::LumaPart, DecodeBlockPart::ChromaPart { y_mode: IntraYMode::D67, angle_delta_y: 2 }]; pub_n => 2; }
     }
 
     #[test]
     fn sdp_intrabc_publishes_dc_mode_before_chroma_frontier() {
-        let payload = [0_u8; 32];
-        let frame = sdp_frame();
-        let mut work = make_test_work_unit(&payload, CdfUpdateMode::Enabled);
-        let mut states = parser_states(frame);
-        let mut cursor = GeneralIntraPartitionTreeCursor::new_with_bytes(
-            &work,
-            &payload,
-            frame,
-            DecodeLimits::DEFAULT,
-            TileTraversalStorage::default(),
-        )
-        .unwrap();
-        let mut parts = Vec::new();
-        cursor
-            .decode_next_superblock_with_publication(
-                &mut work,
-                &mut states,
-                &mut leaf_fn(|_, _, f, _| {
-                    parts.push(f.part());
-                    let leaf = if f.is_chroma_part() {
-                        GeneralIntraLeafMode::chroma(0)
-                    } else {
-                        GeneralIntraLeafMode::no_luma_mode().mark_intrabc()
-                    };
-                    Ok::<_, !>((leaf, ()))
-                }),
-                &mut |_, ()| {},
-            )
-            .unwrap();
-        assert_eq!(
-            parts,
-            [
-                DecodeBlockPart::LumaPart,
-                DecodeBlockPart::ChromaPart {
-                    y_mode: super::super::IntraYMode::Dc,
-                    angle_delta_y: 0
-                }
-            ]
-        );
+        let (parts, _) = run_sdp_sb(GeneralIntraLeafMode::no_luma_mode().mark_intrabc());
+        eqs! { parts => [DecodeBlockPart::LumaPart, DecodeBlockPart::ChromaPart { y_mode: IntraYMode::Dc, angle_delta_y: 0 }]; }
     }
 
     #[test]
     fn failed_sdp_luma_leaf_neither_publishes_mode_nor_reaches_chroma() {
-        let payload = [0_u8; 32];
-        let frame = sdp_frame();
-        let mut work = make_test_work_unit(&payload, CdfUpdateMode::Enabled);
-        let mut states = parser_states(frame);
-        let mut cursor = GeneralIntraPartitionTreeCursor::new_with_bytes(
-            &work,
-            &payload,
-            frame,
-            DecodeLimits::DEFAULT,
-            TileTraversalStorage::default(),
-        )
-        .unwrap();
-        let (mut leaf_calls, mut published) = (0, 0);
-        let result = cursor.decode_next_superblock_with_publication(
-            &mut work,
-            &mut states,
-            &mut leaf_fn(|_, _, f, _| {
-                leaf_calls += 1;
-                assert!(f.is_luma_part());
-                Err::<(GeneralIntraLeafMode, ()), _>("luma decode failed")
-            }),
-            &mut |_, ()| published += 1,
+        let (p, f) = ([0_u8; 32], mk_frame(BLOCK_64X64, true));
+        let mut w = make_test_work_unit(&p, CdfUpdateMode::Enabled);
+        let (mut st, mut cur) = (
+            parser_states(f),
+            mk_cur(&w, &p, f, TileTraversalStorage::default()),
         );
-        assert!(matches!(result, Err(GeneralIntraTreeWalkError::Leaf(_))));
-        assert_eq!(
-            (
-                leaf_calls,
-                published,
-                cursor.walker.intra_facts.y_mode_facts_at(0, 0)
-            ),
-            (1, 0, None)
-        );
+        let (mut calls, mut pub_n) = (0, 0);
+        let mut cb = leaf_fn(|_, _, fr, _| {
+            calls += 1;
+            assert!(fr.is_luma_part());
+            Err::<(GeneralIntraLeafMode, ()), _>("luma decode failed")
+        });
+        let r =
+            cur.decode_next_superblock_with_publication(&mut w, &mut st, &mut cb, &mut |_, ()| {
+                pub_n += 1;
+            });
+        ok! { matches!(r, Err(GeneralIntraTreeWalkError::Leaf(_))); }
+        eqs! { (calls, pub_n, cur.walker.intra_facts.y_mode_facts_at(0, 0)) => (1, 0, None); }
     }
 
     #[test]
-    fn missing_chroma_collocation_is_a_typed_construction_error() {
-        let intra_facts = TileIntraFactsState::new_for_tile(0..16, 0..16, WHOLE_TILE).unwrap();
-        let call =
-            TilePartitionCall::root(7, 11, BlockSize::new(BLOCK_64X64).unwrap(), ROOT_HAS_CHROMA)
-                .with_tree_type(T::ChromaPart);
-        assert!(matches!(
-            decode_block_part(call, &intra_facts),
-            Err(E::MissingSdpLumaModeState { r: 7, c: 11 })
-        ));
-    }
+    fn cursor_order_errors_and_child_bounds() {
+        let (pay, facts) = ([0_u8; 4096], mk_frame(9, false));
+        let mut stor = TileTraversalStorage::default();
+        for _ in 0..32 {
+            let mut wu = make_test_work_unit(&pay, CdfUpdateMode::Enabled);
+            let (mut st, mut sbs, mut cur) = (
+                parser_states(facts),
+                Vec::new(),
+                mk_cur(&wu, &pay, facts, stor),
+            );
+            assert!(cur.walker.intra_facts.grid_mut().cell(0, 0).is_none());
+            let mut ok_leaf = leaf_fn(|_, _, _, _| Ok::<_, !>((leaf_mode(), ())));
+            while let Some(sb) = cur
+                .decode_next_superblock_with_publication(
+                    &mut wu,
+                    &mut st,
+                    &mut ok_leaf,
+                    &mut |_, ()| {},
+                )
+                .unwrap()
+            {
+                sbs.push(sb);
+            }
+            eqs! { (sbs.len(), sbs[0], sbs[7], sbs[8], sbs[63]) => (64, [0, 0], [0, 56], [8, 0], [56, 56]); }
+            stor = cur.into_output().storage;
+        }
 
-    #[test]
-    fn partition_children_stay_within_their_parent() {
-        for [sub_x, sub_y] in [[false, false], [false, true], [true, false], [true, true]] {
-            let frame = TilePartitionFrameFacts {
-                subsampling_x: sub_x,
-                subsampling_y: sub_y,
-                enable_extended_sdp: true,
-                ..sdp_frame()
-            };
-            for index in 0..splot_core::tables::conversion::NUM_4X4_BLOCKS_WIDE.len() {
-                let size = BlockSize::new(index).unwrap();
-                let [height, width] = size.num_4x4();
-                let call = TilePartitionCall::root(0, 0, size, ROOT_HAS_CHROMA);
-                for partition in P::ALL {
-                    let Ok(subsize) = valid_subsize(partition, size) else {
+        let mut wu = make_test_work_unit(&pay, CdfUpdateMode::Enabled);
+        let (mut st, mut cur) = (
+            parser_states(facts),
+            mk_cur(&wu, &pay, facts, TileTraversalStorage::default()),
+        );
+        let (mut calls, mut pubd) = (0, Vec::new());
+        let res = loop {
+            let mut cb = leaf_fn(|_, _, _, _| {
+                calls += 1;
+                if calls == 2 {
+                    Err("malformed second leaf")
+                } else {
+                    Ok((leaf_mode(), calls))
+                }
+            });
+            let step = cur.decode_next_superblock_with_publication(
+                &mut wu,
+                &mut st,
+                &mut cb,
+                &mut |_, cmd| pubd.push(cmd),
+            );
+            if !matches!(step, Ok(Some(_))) {
+                break step;
+            }
+        };
+        ok! { res.is_err() && (calls, pubd) == (2, vec![1]); }
+
+        let ifs = TileIntraFactsState::new_for_tile(0..16, 0..16, WHOLE_TILE).unwrap();
+        let b64 = BlockSize::new(BLOCK_64X64).unwrap();
+        let bad =
+            TilePartitionCall::root(7, 11, b64, ROOT_HAS_CHROMA).with_tree_type(T::ChromaPart);
+        ok! { matches!(decode_block_part(bad, &ifs), Err(E::MissingSdpLumaModeState { r: 7, c: 11 })); }
+
+        let sdp = mk_frame(BLOCK_64X64, true);
+        for [sx, sy] in [[false, false], [false, true], [true, false], [true, true]] {
+            let mut sf = sdp;
+            (sf.subsampling_x, sf.subsampling_y, sf.enable_extended_sdp) = (sx, sy, true);
+            for idx in 0..splot_core::tables::conversion::NUM_4X4_BLOCKS_WIDE.len() {
+                let sz = BlockSize::new(idx).unwrap();
+                let ([mh, mw], call) = (
+                    sz.num_4x4(),
+                    TilePartitionCall::root(0, 0, sz, ROOT_HAS_CHROMA),
+                );
+                for part in P::ALL {
+                    let Ok(sub) = valid_subsize(part, sz) else {
                         continue;
                     };
-                    let mut sink = |child: TilePartitionCall, _| {
-                        let [h, w] = child.b_size.num_4x4();
-                        assert!(child.r() + h <= height && child.c() + w <= width);
+                    let mut sink = |ch: TilePartitionCall, _| {
+                        let [ht, wd] = ch.b_size.num_4x4();
+                        assert!(ch.r() + ht <= mh && ch.c() + wd <= mw);
                         Ok::<_, E>(())
                     };
                     let _ = child_calls_into(
                         &mut sink,
                         call,
                         call.own_chroma_ref(),
-                        partition,
-                        subsize,
-                        &frame,
+                        part,
+                        sub,
+                        &sf,
                         false,
                     );
                 }
             }
         }
-    }
 
-    #[test]
-    fn extended_sdp_visits_luma_children_before_collocated_chroma() {
-        let frame = sdp_frame();
-        let luma_call =
-            TilePartitionCall::root(0, 0, BlockSize::new(BLOCK_64X64).unwrap(), ROOT_HAS_CHROMA)
-                .with_tree_type(T::LumaPart)
-                .with_intra_region(true);
-        let sub_size = valid_subsize(P::Horz, luma_call.b_size).unwrap();
-        let children = super::super::child_calls(
-            luma_call,
-            luma_call.own_chroma_ref(),
-            P::Horz,
-            sub_size,
-            &frame,
-            false,
-        )
-        .unwrap();
-        let chroma_call = extended_sdp_chroma_call(luma_call);
-        let mut visited = Vec::new();
+        let lc = TilePartitionCall::root(0, 0, b64, ROOT_HAS_CHROMA)
+            .with_tree_type(T::LumaPart)
+            .with_intra_region(true);
+        let sub = valid_subsize(P::Horz, lc.b_size).unwrap();
+        let chs =
+            super::super::child_calls(lc, lc.own_chroma_ref(), P::Horz, sub, &sdp, false).unwrap();
+        let (cc, mut vis) = (extended_sdp_chroma_call(lc), Vec::new());
+        let mut sink = |call, _| {
+            vis.push(call);
+            Ok::<_, E>(())
+        };
         let ext = visit_partition_children(
-            &mut |call, _| {
-                visited.push(call);
-                Ok::<_, E>(())
-            },
-            luma_call,
-            luma_call.own_chroma_ref(),
+            &mut sink,
+            lc,
+            lc.own_chroma_ref(),
             P::Horz,
-            sub_size,
-            &frame,
+            sub,
+            &sdp,
             false,
             true,
         )
         .unwrap();
-        visited.extend(ext);
-        assert!(chroma_call.is_extended_sdp_chroma_block());
-        assert_eq!(
-            visited,
-            [children.as_slice()[0], children.as_slice()[1], chroma_call]
-        );
+        vis.extend(ext);
+        assert!(cc.is_extended_sdp_chroma_block());
+        eqs! { vis => [chs.as_slice()[0], chs.as_slice()[1], cc]; }
     }
 }

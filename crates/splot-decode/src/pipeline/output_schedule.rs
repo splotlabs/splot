@@ -261,7 +261,8 @@ def_fns! {
 #[cfg(test)]
 mod open_loop_tests {
     use super::*;
-
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     #[test]
     fn open_loop_boundaries_restricted_slots_and_layered_ordering() {
         let mut s = OutputScheduler::new(2);
@@ -283,11 +284,7 @@ mod open_loop_tests {
         assert!(out == [11, 10, 12] && s.pending.iter().all(Option::is_none));
 
         let mut s = OutputScheduler::new(3);
-        s.pending = vec![
-            Some((9, u64::MAX)),
-            Some((8, u64::MAX)),
-            Some((9, u64::MAX)),
-        ];
+        s.pending = vec![Some((9, u64::MAX)), Some((8, u64::MAX)), Some((9, u64::MAX))];
         s.note_frame(ObuType::OpenLoopKey, true, 0, false, false);
         s.flush_all(&mut out);
         assert!(out.is_empty());
@@ -296,27 +293,10 @@ mod open_loop_tests {
 
         let (ml0, ml1) = (EmbeddedLayerId::BASE, EmbeddedLayerId::from_bits(1));
         let mut s = OutputScheduler::new(3);
-        s.pending = vec![
-            Some((10, output_ordering(4, ml1, ml1))),
-            Some((11, output_ordering(5, ml0, ml1))),
-            Some((12, output_ordering(6, ml0, ml1))),
-        ];
-        s.note_frame(
-            ObuType::OpenLoopKey,
-            true,
-            output_ordering(5, ml0, ml1),
-            false,
-            true,
-        );
+        s.pending = vec![Some((10, output_ordering(4, ml1, ml1))), Some((11, output_ordering(5, ml0, ml1))), Some((12, output_ordering(6, ml0, ml1)))];
+        s.note_frame(ObuType::OpenLoopKey, true, output_ordering(5, ml0, ml1), false, true);
         s.prepare_for_frame(ObuType::RegularTileGroup, true, &mut out);
-        assert_eq!(out, [10]);
-        assert_eq!(
-            (s.pending[1], s.pending[2]),
-            (
-                Some((11, output_ordering(5, ml0, ml1))),
-                Some((12, output_ordering(6, ml0, ml1)))
-            )
-        );
+        assert_eq!((out.as_slice(), s.pending[1], s.pending[2]), (&[10][..], Some((11, output_ordering(5, ml0, ml1))), Some((12, output_ordering(6, ml0, ml1)))));
 
         for (derived, exp) in [(true, &[1][..]), (false, &[1, 2][..])] {
             let mut s = OutputScheduler::new(2);
@@ -327,26 +307,13 @@ mod open_loop_tests {
         }
 
         let mut s = OutputScheduler::new(8);
-        s.refresh(
-            1 << 1,
-            2,
-            output_ordering(3, ml0, ml1),
-            true,
-            false,
-            &mut out,
-        );
-        s.refresh(
-            1 << 3,
-            4,
-            output_ordering(3, ml1, ml1),
-            true,
-            false,
-            &mut out,
-        );
+        s.refresh(1 << 1, 2, output_ordering(3, ml0, ml1), true, false, &mut out);
+        s.refresh(1 << 3, 4, output_ordering(3, ml1, ml1), true, false, &mut out);
         s.on_immediate(6, output_ordering(2, ml0, ml1), &mut out);
         assert_eq!(out, [6]);
         s.on_immediate(7, output_ordering(2, ml1, ml1), &mut out);
         assert_eq!(out, [7, 2, 4]);
+    }
     }
 }
 
@@ -364,52 +331,32 @@ mod tests {
     use splot_recon::SharedFrame;
     use std::sync::Arc;
 
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     fn settled(w: usize, output_effects: FrameOutputEffects) -> PipelineFrame {
         PipelineFrame {
-            frame: PipelineFrameSlot::completed(PipelineDecodedFrame::Eight(SharedFrame::new(
-                crate::test_support::decoded_frame(w, 4),
-            ))),
-            display_grain: None,
-            output_effects,
-            frame_cdfs: crate::prediction::inter::FrameCdfHandle::settled(Arc::new(
-                FrameCdfSubset::from_defaults(),
-            )),
-            motion_field: MotionFieldHandle::pending_with_layout(
-                MotionFieldLayout::new(1, 1, 16).unwrap(),
-            ),
-            ccso_header: None,
-            ccso_grid: crate::prediction::inter::CcsoGridHandle::settled(None),
-            segment_ids: crate::prediction::inter::SegmentIdMapHandle::settled(Arc::new(
-                crate::bitstream::tile_payload::FrameSegmentIdMap::new(1, w.div_ceil(4)).unwrap(),
-            )),
-            frame_rate: crate::pipeline::PipelineFrameRate {
-                numerator: 1,
-                denominator: 1,
-            },
+            frame: PipelineFrameSlot::completed(PipelineDecodedFrame::Eight(SharedFrame::new(crate::test_support::decoded_frame(w, 4)))),
+            display_grain: None, output_effects,
+            frame_cdfs: crate::prediction::inter::FrameCdfHandle::settled(Arc::new(FrameCdfSubset::from_defaults())),
+            motion_field: MotionFieldHandle::pending_with_layout(MotionFieldLayout::new(1, 1, 16).unwrap()),
+            ccso_header: None, ccso_grid: crate::prediction::inter::CcsoGridHandle::settled(None),
+            segment_ids: crate::prediction::inter::SegmentIdMapHandle::settled(Arc::new(crate::bitstream::tile_payload::FrameSegmentIdMap::new(1, w.div_ceil(4)).unwrap())),
+            frame_rate: crate::pipeline::PipelineFrameRate { numerator: 1, denominator: 1 },
             extended_layer_id: splot_core::types::ExtendedLayerId::from_bits(0),
             embedded_layer_id: splot_core::types::EmbeddedLayerId::BASE,
             temporal_layer_id: splot_core::types::TemporalLayerId::BASE,
-            props: crate::DataProps::default(),
-            provenance: crate::PictureProvenance::TEST,
+            props: crate::DataProps::default(), provenance: crate::PictureProvenance::TEST,
         }
     }
-
     fn grain_frame() -> PipelineFrame {
         let mut f = settled(8, FrameOutputEffects::empty());
-        f.display_grain = Some(crate::pipeline::ActiveFilmGrain {
-            model: Arc::default(),
-            grain_seed: 1,
-        });
+        f.display_grain = Some(crate::pipeline::ActiveFilmGrain { model: Arc::default(), grain_seed: 1 });
         f
     }
-
     fn session(threads: usize) -> DecodeSession {
         let n = core::num::NonZeroUsize::new(threads).unwrap();
-        let backend =
-            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
-        let sched = (threads > 1)
-            .then(|| crate::pipeline::row_scheduler(n, backend).unwrap())
-            .flatten();
+        let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
+        let sched = (threads > 1).then(|| crate::pipeline::row_scheduler(n, backend).unwrap()).flatten();
         DecodeSession::new(n, sched, backend)
     }
 
@@ -418,16 +365,8 @@ mod tests {
         let frames = FrameStore::from(vec![Some(grain_frame())]);
         let par = session(2);
         let mut emitted = false;
-        let mut emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| {
-            emitted = true;
-            Ok(())
-        };
-        let mut q = EmissionQueue::new(
-            &par,
-            Arc::default(),
-            OutputProgress::writer(&DecodeOptions::default()),
-            &mut emit,
-        );
+        let mut emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| { emitted = true; Ok(()) };
+        let mut q = EmissionQueue::new(&par, Arc::default(), OutputProgress::writer(&DecodeOptions::default()), &mut emit);
         charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut q, &[0]).unwrap();
         drop(q);
         assert!(emitted);
@@ -435,20 +374,8 @@ mod tests {
         for fail in [false, true] {
             let frames = FrameStore::from(vec![Some(grain_frame())]);
             let mut attempts = 0;
-            let mut emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| {
-                attempts += 1;
-                if fail {
-                    Err(missing_display_frame())
-                } else {
-                    Ok(())
-                }
-            };
-            let mut q = EmissionQueue::new(
-                &par,
-                Arc::default(),
-                OutputProgress::writer(&DecodeOptions::default().with_independent_input(true)),
-                &mut emit,
-            );
+            let mut emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| { attempts += 1; if fail { Err(missing_display_frame()) } else { Ok(()) } };
+            let mut q = EmissionQueue::new(&par, Arc::default(), OutputProgress::writer(&DecodeOptions::default().with_independent_input(true)), &mut emit);
             let res = charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut q, &[0]);
             let fin = q.finish_input_error(&frames);
             assert_eq!(res.and(fin).is_err(), fail);
@@ -457,13 +384,11 @@ mod tests {
         }
 
         let mut f = grain_frame();
-        let (slot, writer) =
-            crate::pipeline::inflight::RefFrameSlot::pending(f.frame.info()).unwrap();
+        let (slot, writer) = crate::pipeline::inflight::RefFrameSlot::pending(f.frame.info()).unwrap();
         f.frame = PipelineFrameSlot::Eight(slot);
         let frames = FrameStore::from(vec![Some(f)]);
         let mut no_emit = |_: &PipelineFrame, _, _: &mut DisplayStorage| panic!("unsettled");
-        let mut q =
-            EmissionQueue::new(&par, Arc::default(), OutputProgress::Buffered, &mut no_emit);
+        let mut q = EmissionQueue::new(&par, Arc::default(), OutputProgress::Buffered, &mut no_emit);
         charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut q, &[0]).unwrap();
         let task = Arc::clone(q.pending[0].grain.as_ref().unwrap());
         assert!(!task.done());
@@ -473,40 +398,21 @@ mod tests {
         assert!(frames.get(0).unwrap().frame.is_sole_handle());
 
         let mut refused = FrameOutputEffects::empty();
-        refused.metadata = vec![MetadataUnit {
-            metadata_type: MetadataType::HdrMdcv,
-            payload_size: 4,
-            payload: MetadataPayload::HdrCll(MetadataHdrCll {
-                max_cll: 0,
-                max_fall: 0,
-            }),
-        }];
-        let frames = FrameStore::from(vec![
-            Some(settled(8, FrameOutputEffects::empty())),
-            Some(settled(16, refused)),
-        ]);
+        refused.metadata = vec![MetadataUnit { metadata_type: MetadataType::HdrMdcv, payload_size: 4, payload: MetadataPayload::HdrCll(MetadataHdrCll { max_cll: 0, max_fall: 0 }) }];
+        let frames = FrameStore::from(vec![Some(settled(8, FrameOutputEffects::empty())), Some(settled(16, refused))]);
         let s1 = session(1);
         let mut widths = Vec::new();
-        let mut emit = |f: &PipelineFrame, _, _: &mut DisplayStorage| {
-            widths.push(f.frame.info().coded_luma_size().width());
-            Ok(())
-        };
+        let mut emit = |f: &PipelineFrame, _, _: &mut DisplayStorage| { widths.push(f.frame.info().coded_luma_size().width()); Ok(()) };
         let mut q = EmissionQueue::new(&s1, Arc::default(), OutputProgress::Buffered, &mut emit);
-        assert!(
-            charge_emitted_outputs(&DecodeOptions::default(), &frames, 2, &mut q, &[0, 1]).is_err()
-        );
+        assert!(charge_emitted_outputs(&DecodeOptions::default(), &frames, 2, &mut q, &[0, 1]).is_err());
         drop(q);
         assert_eq!(widths, [8]);
     }
 
     #[test]
     fn frame_store_reservation_streaming_reuse_and_byte_accounting() {
-        let mut frames = FrameStore::new(1);
-        let layout = MotionFieldLayout::new(4, 4, 16).unwrap();
-        assert_eq!(
-            (frames.reserve().unwrap(), frames.reserve().unwrap()),
-            (0, 0)
-        );
+        let (mut frames, layout) = (FrameStore::new(1), MotionFieldLayout::new(4, 4, 16).unwrap());
+        assert_eq!((frames.reserve().unwrap(), frames.reserve().unwrap()), (0, 0));
         let first = frames.reserve_motion(layout).unwrap();
         assert!(frames.reserve_motion(layout).is_err());
         let mut f0 = settled(8, FrameOutputEffects::empty());
@@ -517,51 +423,27 @@ mod tests {
         let mut f1 = settled(16, FrameOutputEffects::empty());
         f1.motion_field = frames.reserve_motion(layout).unwrap();
         frames.push(f1).unwrap();
-        assert!(
-            frames.entries[0].frame.is_none()
-                && frames.entries[1].index == 1
-                && frames.entries[1].frame.is_some()
-        );
+        assert!(frames.entries[0].frame.is_none() && frames.entries[1].index == 1 && frames.entries[1].frame.is_some());
         drop(first);
         assert_eq!(frames.try_reserve(), Some(0));
 
         let mut frames = FrameStore::new(12);
         let (slots, ptr) = (frames.entries.len(), frames.entries.as_ptr());
         let (mut sched, mut newly) = (OutputScheduler::new(1), Vec::new());
-        for i in 0..slots {
-            frames
-                .push(settled(8, FrameOutputEffects::empty()))
-                .unwrap();
-            sched.emit(i, &mut newly);
-        }
+        for i in 0..slots { frames.push(settled(8, FrameOutputEffects::empty())).unwrap(); sched.emit(i, &mut newly); }
         assert_eq!(frames.try_reserve(), None);
         for ret in 0..1024 {
-            assert!(
-                frames
-                    .entries
-                    .iter_mut()
-                    .any(|e| e.index == ret && e.frame.take().is_some())
-            );
+            assert!(frames.entries.iter_mut().any(|e| e.index == ret && e.frame.take().is_some()));
             sched.forget(ret);
             let next = frames.len();
             let res = frames.try_reserve().unwrap();
             assert_eq!(frames.reserve().unwrap(), res);
-            frames
-                .push(settled(8, FrameOutputEffects::empty()))
-                .unwrap();
+            frames.push(settled(8, FrameOutputEffects::empty())).unwrap();
             newly.clear();
             sched.emit(next, &mut newly);
             sched.emit(next, &mut newly);
             assert!(newly == [next] && frames.get(ret).is_none() && frames.get(next).is_some());
-            assert_eq!(
-                (
-                    frames.entries.as_ptr(),
-                    frames.entries.len(),
-                    sched.emitted.len(),
-                    sched.emitted_count
-                ),
-                (ptr, slots, slots, next + 1)
-            );
+            assert_eq!((frames.entries.as_ptr(), frames.entries.len(), sched.emitted.len(), sched.emitted_count), (ptr, slots, slots, next + 1));
         }
 
         let src = settled(8, FrameOutputEffects::empty());
@@ -570,35 +452,17 @@ mod tests {
         let ext = src.frame.ready().unwrap();
         let mut frames = FrameStore::from(vec![Some(src), None]);
         frames.retained_bytes = bytes;
-        let mut layers =
-            crate::pipeline::XLayerTable::new(crate::ExternalAtlases::default(), false);
-        let id = splot_core::types::ExtendedLayerId::from_bits(0);
-        let loc = crate::PictureProvenance::TEST.sequence_header;
-        layers
-            .init_layer(
-                id,
-                &[],
-                crate::test_support::minimal_intra_sequence_and_core().0,
-                loc.offset,
-                loc,
-                1,
-                false,
-                &mut Vec::new(),
-            )
-            .unwrap();
+        let mut layers = crate::pipeline::XLayerTable::new(crate::ExternalAtlases::default(), false);
+        let (id, loc) = (splot_core::types::ExtendedLayerId::from_bits(0), crate::PictureProvenance::TEST.sequence_header);
+        layers.init_layer(id, &[], crate::test_support::minimal_intra_sequence_and_core().0, loc.offset, loc, 1, false, &mut Vec::new()).unwrap();
         layers.get_mut(id).unwrap().scheduler.pending[0] = Some((0, 0));
         let s1 = session(1);
         let mut noop = |_: &PipelineFrame, _, _: &mut DisplayStorage| Ok(());
         let q = EmissionQueue::new(&s1, Arc::default(), OutputProgress::Buffered, &mut noop);
-        let ring = crate::pipeline::inflight::InflightRing::new(
-            core::num::NonZeroUsize::MIN,
-            crate::support::decode_buffers::DecodeBuffers::new(),
-            1,
-        );
+        let ring = crate::pipeline::inflight::InflightRing::new(core::num::NonZeroUsize::MIN, crate::support::decode_buffers::DecodeBuffers::new(), 1);
         for _ in 0..128 {
             let mut alias = settled(8, FrameOutputEffects::empty());
-            alias.frame =
-                PipelineFrameSlot::completed(frames.get(0).unwrap().frame.ready().unwrap());
+            alias.frame = PipelineFrameSlot::completed(frames.get(0).unwrap().frame.ready().unwrap());
             assert_eq!(retained_decoded_frame_bytes(&alias).unwrap(), 0);
             frames.entries[1].frame = Some(alias);
             crate::pipeline::reclaim_unowned_frames(&mut frames, &mut layers, &q, &ring).unwrap();
@@ -619,13 +483,9 @@ mod tests {
         assert_eq!(retained_decoded_frame_bytes(&alias).unwrap(), 0);
         let mut frames = FrameStore::from(vec![Some(src), Some(alias)]);
         frames.retained_bytes = sb;
-        let mut layers =
-            crate::pipeline::XLayerTable::new(crate::ExternalAtlases::default(), false);
+        let mut layers = crate::pipeline::XLayerTable::new(crate::ExternalAtlases::default(), false);
         let mut q = EmissionQueue::new(&s1, Arc::default(), OutputProgress::Buffered, &mut noop);
-        q.pending.push_back(PendingOutput {
-            index: 1,
-            grain: None,
-        });
+        q.pending.push_back(PendingOutput { index: 1, grain: None });
         crate::pipeline::reclaim_unowned_frames(&mut frames, &mut layers, &q, &ring).unwrap();
         assert!(frames.get(0).is_some() && frames.retained_bytes == sb);
         q.drain_settled(&frames).unwrap();
@@ -636,8 +496,7 @@ mod tests {
 
     #[test]
     fn new_sequence_flushes_pending_output_and_recreates_slots() {
-        let (mut first, mut other, mut newly) =
-            (OutputScheduler::new(2), OutputScheduler::new(2), Vec::new());
+        let (mut first, mut other, mut newly) = (OutputScheduler::new(2), OutputScheduler::new(2), Vec::new());
         (first.pending[0], first.pending[1]) = (Some((10, 4)), Some((11, 5)));
         first.on_immediate(9, 3, &mut newly);
         assert_eq!(newly, [9, 10, 11]);
@@ -655,9 +514,7 @@ mod tests {
         s.refresh(0b11, 7, 5, true, false, &mut newly);
         assert!(newly.is_empty());
         s.start_new_sequence(4, &mut newly);
-        assert_eq!(
-            (newly, s.emitted, s.pending),
-            (vec![7], vec![7], vec![None; 4])
-        );
+        assert_eq!((newly, s.emitted, s.pending), (vec![7], vec![7], vec![None; 4]));
+    }
     }
 }

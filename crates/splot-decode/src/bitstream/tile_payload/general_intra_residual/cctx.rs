@@ -244,71 +244,53 @@ mod tests {
     use super::super::{DCT_DCT, LumaCoeffBlock};
     use super::*;
 
-    fn setups() -> [ReconstructBlockSetup; 2] {
-        [PlaneId::U, PlaneId::V].map(|p| {
-            reconstruct_block_setup(
-                (64, 99, p, BitDepth::Eight),
-                (3, 3, DCT_DCT),
-                (false, false, false, None),
-            )
-            .unwrap()
-        })
-    }
+    macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
 
-    fn block(eob: u16, len: usize) -> LumaCoeffBlock {
-        LumaCoeffBlock {
-            eob,
-            quant_len: len as u16,
-            zero_tail: (64 - len) as u16,
-            ..LumaCoeffBlock::empty(DCT_DCT, false)
-        }
+    fn block(eob: u16, len: usize, tail: u16) -> LumaCoeffBlock {
+        let mut b = LumaCoeffBlock::empty(DCT_DCT, false);
+        (b.eob, b.quant_len, b.zero_tail) = (eob, len as u16, tail);
+        b
     }
 
     #[test]
     fn cctx_pair_rotates_and_validates_blocks() {
         let quant = [3, -7, 5, 2, -2, 5, 11, 9, 1];
-        let s = setups();
-        let params = [&s[0].params, &s[1].params];
-        for (u_len, v_len) in [(0, 0), (0, 9), (9, 0), (9, 4), (4, 9), (9, 9)] {
+        let setups = [PlaneId::U, PlaneId::V].map(|plane| {
+            reconstruct_block_setup(
+                (64, 99, plane, BitDepth::Eight),
+                (3, 3, DCT_DCT),
+                (false, false, false, None),
+            )
+            .unwrap()
+        });
+        let (ps, ss) = (
+            [&setups[0].params, &setups[1].params],
+            [&setups[0], &setups[1]],
+        );
+        for (ul, vl) in [(0, 0), (0, 9), (9, 0), (9, 4), (4, 9), (9, 9)] {
             for (u_eob, v_eob) in [(1, 1), (0, 1), (1, 0)] {
-                let coded = [(u_eob, u_len), (v_eob, v_len)]
+                let coded = [(u_eob, ul), (v_eob, vl)]
                     .map(|(eob, len)| &quant[..if eob == 0 { 0 } else { len }]);
-                let (mut wu, mut wv, mut au, mut av) = (
-                    [i32::MAX; 64],
-                    [i32::MIN; 64],
-                    [i32::MAX; 64],
-                    [i32::MIN; 64],
+                let (mut wu, mut wv) = ([i32::MAX; 64], [i32::MIN; 64]);
+                let (mut au, mut av) = ([i32::MAX; 64], [i32::MIN; 64]);
+                let (bu, bv) = (
+                    block(u_eob, ul, (64 - ul) as u16),
+                    block(v_eob, vl, (64 - vl) as u16),
                 );
-                let (written, got) = crate::test_support::with_auto_backend!(b => (
-                    dequantize_cctx_pair_with(b, params, coded, CCTX_MTX[4], [&mut wu, &mut wv]).unwrap(),
-                    dequantize_cctx_pair(b, [block(u_eob, u_len).view(&quant[..u_len]), block(v_eob, v_len).view(&quant[..v_len])], [&s[0], &s[1]], [&mut au, &mut av], 5).unwrap(),
+                let blks = [bu.view(&quant[..ul]), bv.view(&quant[..vl])];
+                let (width, got) = crate::test_support::with_auto_backend!(bk => (
+                    dequantize_cctx_pair_with(bk, ps, coded, CCTX_MTX[4], [&mut wu, &mut wv]).unwrap(),
+                    dequantize_cctx_pair(bk, blks, ss, [&mut au, &mut av], 5).unwrap(),
                 ));
-                assert_eq!(got, [&wu[..written], &wv[..written]]);
-                assert_eq!((au, av), (wu, wv));
+                ok! { got == [&wu[..width], &wv[..width]] && (au, av) == (wu, wv); }
             }
         }
-        let (mut u, mut v) = ([7; 64], [9; 64]);
+        let (mut out_u, mut out_v) = ([7; 64], [9; 64]);
         for bad in [0, 7] {
-            let res = crate::test_support::with_auto_backend!(b => dequantize_cctx_pair(b, [block(1, 4).view(&quant[..4]); 2], [&s[0], &s[1]], [&mut u, &mut v], bad));
-            assert!(matches!(
-                res,
-                Err(GeneralIntraResidualError::InvalidReconstructionState {
-                    context: "CCTX type"
-                })
-            ));
+            let res = crate::test_support::with_auto_backend!(bk => dequantize_cctx_pair(bk, [block(1, 4, 60).view(&quant[..4]); 2], ss, [&mut out_u, &mut out_v], bad));
+            ok! { matches!(res, Err(GeneralIntraResidualError::InvalidReconstructionState { context: "CCTX type" })); }
         }
-        let short = LumaCoeffBlock {
-            zero_tail: 59,
-            ..block(1, 4)
-        };
-        let res = crate::test_support::with_auto_backend!(b => dequantize_cctx_pair(b, [block(1, 4).view(&quant[..4]), short.view(&quant[..4])], [&s[0], &s[1]], [&mut u, &mut v], 1));
-        assert!(matches!(
-            res,
-            Err(GeneralIntraResidualError::QuantLength {
-                expected: 64,
-                actual: 63
-            })
-        ));
-        assert_eq!((u, v), ([7; 64], [9; 64]));
+        let res = crate::test_support::with_auto_backend!(bk => dequantize_cctx_pair(bk, [block(1, 4, 60).view(&quant[..4]), block(1, 4, 59).view(&quant[..4])], ss, [&mut out_u, &mut out_v], 1));
+        ok! { matches!(res, Err(GeneralIntraResidualError::QuantLength { expected: 64, actual: 63 })); (out_u, out_v) == ([7; 64], [9; 64]); }
     }
 }

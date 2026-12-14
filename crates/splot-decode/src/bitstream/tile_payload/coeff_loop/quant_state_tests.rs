@@ -2,147 +2,55 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use CoeffQuantStateWriteError as E;
 
-fn entry(scan_index: usize, pos: usize) -> CoeffScanEntry {
-    CoeffScanEntry::new(scan_index, pos, pos / 8, pos % 8)
+const DC: CoeffScanEntry = CoeffScanEntry::new(0, 0, 0, 0);
+
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
+
+fn acc(is_hidden: bool, sum_abs1: u32, use_tcq: bool) -> CoeffQuantStateAccumulator {
+    let cfg = CoeffQuantStateConfig {
+        is_hidden,
+        sum_abs1,
+        use_tcq,
+        lossless: false,
+    };
+    CoeffQuantStateAccumulator::new(cfg)
 }
 
 #[test]
 fn accumulator_applies_sign_and_updates_context_summary() {
-    let dc = entry(0, 0);
-    let mut state = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
-        is_hidden: false,
-        sum_abs1: 0,
-        use_tcq: false,
-        lossless: false,
-    });
-    let quant = state.apply_entry(0, dc, true, 3).unwrap();
-    let summary = NonZeroCoeffQuantState::from_accumulator(state);
-
-    assert_eq!(quant, -3);
-    assert_eq!(summary.cul_level(), 3);
-    assert_eq!(summary.dc_category(), 1);
+    let mut s = acc(false, 0, false);
+    let q = s.apply_entry(0, DC, true, 3).unwrap();
+    let sum = NonZeroCoeffQuantState::from_accumulator(s);
+    eqs! { (q, sum.cul_level(), sum.dc_category()) => (-3, 3, 1); }
 }
-
 #[test]
 fn hidden_parity_and_tcq_adjust_quant() {
-    let dc = entry(0, 0);
-    let mut hidden = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
-        is_hidden: true,
-        sum_abs1: 1,
-        use_tcq: false,
-        lossless: false,
-    });
-    assert_eq!(hidden.apply_entry(0, dc, false, 2).unwrap(), 5);
-
-    let mut tcq = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
-        is_hidden: false,
-        sum_abs1: 0,
-        use_tcq: true,
-        lossless: false,
-    });
-    assert_eq!(tcq.apply_entry(0, dc, false, 1).unwrap(), 2);
+    #[rustfmt::skip]
+    const TCQ: [[usize; 2]; 8] = [[0, 4], [4, 0], [1, 5], [5, 1], [6, 2], [2, 6], [7, 3], [3, 7]];
+    eqs! { acc(true, 1, false).apply_entry(0, DC, false, 2).unwrap() => 5; acc(false, 0, true).apply_entry(0, DC, false, 1).unwrap() => 2; }
+    for (s, row) in TCQ.iter().enumerate() {
+        for (p, &next) in row.iter().enumerate() {
+            ok! { next_tcq_state(s, p as u32) == next && ((next >> 1) & 1) == ((s >> 2) & 1); }
+        }
+    }
 }
-
 #[test]
 fn hidden_parity_overflow_is_reported() {
-    let dc = entry(0, 0);
-    let mut state = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
-        is_hidden: true,
-        sum_abs1: 1,
-        use_tcq: false,
-        lossless: false,
-    });
-    assert!(matches!(
-        state.apply_entry(0, dc, false, u32::MAX),
-        Err(CoeffQuantStateWriteError::QuantOverflow {
-            operation: "2 * quant + sumAbs1",
-            ..
-        })
-    ));
+    ok! { matches!(acc(true, 1, false).apply_entry(0, DC, false, u32::MAX), Err(E::QuantOverflow { operation: "2 * quant + sumAbs1", .. })); }
 }
-
 #[test]
 fn strict_quant_magnitude_bounds_include_both_signs() {
-    let dc = entry(0, 0);
-    for (sign, expected) in [(false, (1 << 20) - 1), (true, -((1 << 20) - 1))] {
-        let mut state = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
-            is_hidden: false,
-            sum_abs1: 0,
-            use_tcq: false,
-            lossless: false,
-        });
-        assert_eq!(
-            state.apply_entry(0, dc, sign, (1 << 20) - 1).unwrap(),
-            expected
-        );
-    }
-
-    for sign in [false, true] {
-        let mut state = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
-            is_hidden: false,
-            sum_abs1: 0,
-            use_tcq: false,
-            lossless: false,
-        });
-        assert!(matches!(
-            state.apply_entry(0, dc, sign, 1 << 20),
-            Err(CoeffQuantStateWriteError::QuantMagnitudeOutOfRange {
-                index: 0,
-                magnitude: 1_048_576,
-            })
-        ));
+    for (sign, exp) in [(false, (1 << 20) - 1), (true, -((1 << 20) - 1))] {
+        eqs! { acc(false, 0, false).apply_entry(0, DC, sign, (1 << 20) - 1).unwrap() => exp; }
+        ok! { matches!(acc(false, 0, false).apply_entry(0, DC, sign, 1 << 20), Err(E::QuantMagnitudeOutOfRange { index: 0, magnitude: 1_048_576 })); }
     }
 }
-
 #[test]
 fn strict_quant_bound_is_checked_after_hidden_parity_and_tcq() {
-    let dc = entry(0, 0);
-    let mut hidden = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
-        is_hidden: true,
-        sum_abs1: 0,
-        use_tcq: false,
-        lossless: false,
-    });
-    assert!(matches!(
-        hidden.apply_entry(0, dc, false, 1 << 19),
-        Err(CoeffQuantStateWriteError::QuantMagnitudeOutOfRange {
-            magnitude: 1_048_576,
-            ..
-        })
-    ));
-
-    let mut tcq = CoeffQuantStateAccumulator::new(CoeffQuantStateConfig {
-        is_hidden: false,
-        sum_abs1: 0,
-        use_tcq: true,
-        lossless: false,
-    });
-    assert!(matches!(
-        tcq.apply_entry(0, dc, false, 1 << 19),
-        Err(CoeffQuantStateWriteError::QuantMagnitudeOutOfRange {
-            magnitude: 1_048_576,
-            ..
-        })
-    ));
-}
-
-#[test]
-fn next_tcq_state_matches_spec_table() {
-    const SPEC: [[usize; 2]; 8] = [
-        [0, 4],
-        [4, 0],
-        [1, 5],
-        [5, 1],
-        [6, 2],
-        [2, 6],
-        [7, 3],
-        [3, 7],
-    ];
-    for (state, row) in SPEC.iter().enumerate() {
-        for (parity, &next) in row.iter().enumerate() {
-            assert_eq!(next_tcq_state(state, parity as u32), next);
-            assert_eq!((next >> 1) & 1, (state >> 2) & 1);
-        }
+    for mut s in [acc(true, 0, false), acc(false, 0, true)] {
+        ok! { matches!(s.apply_entry(0, DC, false, 1 << 19), Err(E::QuantMagnitudeOutOfRange { magnitude: 1_048_576, .. })); }
     }
 }

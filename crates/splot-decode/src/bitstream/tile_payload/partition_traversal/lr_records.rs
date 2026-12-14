@@ -282,30 +282,30 @@ crate_getters! {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
 
     #[test]
-    fn stripe_runs_match_merged_per_row_blocks() {
+    fn stripe_runs_and_unit_mi_span_invariants() {
         let lr = super::super::TilePartitionLoopRestorationState::NoSyntax;
-        let features = super::super::PartitionFeatureFlags::new(true, true);
+        let feats = super::super::PartitionFeatureFlags::new(true, true);
         for (rows, cols, across) in [(270, 480, false), (135, 240, true), (37, 21, false)] {
             let frame = TilePartitionFrameFacts::new(
-                rows, cols, 12, 3, true, true, false, false, false, across, lr, features, 4,
+                rows, cols, 12, 3, true, true, false, false, false, across, lr, feats, 4,
             )
             .unwrap();
-            for tile_bounds in [
+            let tbs = [
                 TilePartitionBounds::new(0..rows, 0..cols),
                 TilePartitionBounds::new(rows / 3..rows, cols / 2..cols),
-            ] {
+            ];
+            for tile_bounds in tbs {
                 for (unit_size, sub) in [(64, 0), (128, 0), (32, 1), (64, 1), (256, 0)] {
-                    for unit in 0..12 {
-                        let input = LrSourceBlockDerivation {
+                    for u in 0..12 {
+                        let inp = LrSourceBlockDerivation {
                             restoration_type: LrUnitRestorationType::PcWiener,
                             plane: sub,
                             unit_size,
-                            unit_row: unit,
-                            unit_col: unit / 2,
+                            unit_row: u,
+                            unit_col: u / 2,
                             unit_filter_index: None,
                             frame,
                             tile_bounds,
@@ -313,35 +313,32 @@ mod tests {
                             sub_y: sub,
                         };
                         let mut runs = WienerNsLrUnitActivity::default();
-                        record_active_wiener_ns_source_blocks_for_unit(
-                            input,
-                            DecodeLimits::default(),
-                            &mut runs,
-                        )
-                        .unwrap();
                         let mut per_row = WienerNsLrUnitActivity::default();
-                        let g = lr_unit_geometry(input).unwrap();
-                        let axis = |offset, units, s, bias, mi_count| UnitMiAxis {
+                        let lim = DecodeLimits::default();
+                        record_active_wiener_ns_source_blocks_for_unit(inp, lim, &mut runs)
+                            .unwrap();
+                        let g = lr_unit_geometry(inp).unwrap();
+                        let ax = |offset, units, bias, mi_count| UnitMiAxis {
                             offset,
                             units,
                             unit_size,
-                            sub: s,
+                            sub,
                             bias,
                             mi_count,
                         };
-                        let rows = axis(g.lr_row_offset, g.unit_rows, sub, 8, g.mi_rows).span(unit);
-                        let cols =
-                            axis(g.lr_col_offset, g.unit_cols, sub, 0, g.mi_cols).span(unit / 2);
-                        if let (Some((r0, r1)), Some((c0, c1))) = (rows.unwrap(), cols.unwrap()) {
+                        let rs = ax(g.lr_row_offset, g.unit_rows, 8, g.mi_rows)
+                            .span(u)
+                            .unwrap();
+                        let cs = ax(g.lr_col_offset, g.unit_cols, 0, g.mi_cols)
+                            .span(u / 2)
+                            .unwrap();
+                        if let (Some((r0, r1)), Some((c0, c1))) = (rs, cs) {
+                            let c = tile_bounds.mi_col_start + c0;
                             for row in tile_bounds.mi_row_start + r0..tile_bounds.mi_row_start + r1
                             {
-                                let mut block =
-                                    lr_source_block_for(input, row, tile_bounds.mi_col_start + c0)
-                                        .unwrap();
-                                block.width *= c1 - c0;
-                                per_row
-                                    .record_source_block(block, DecodeLimits::default())
-                                    .unwrap();
+                                let mut blk = lr_source_block_for(inp, row, c).unwrap();
+                                blk.width *= c1 - c0;
+                                per_row.record_source_block(blk, lim).unwrap();
                             }
                         }
                         assert_eq!(runs.active_source_blocks, per_row.active_source_blocks);
@@ -349,16 +346,12 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn unit_mi_span_inverts_the_mi_to_unit_map() {
         for unit_size in [16, 18, 32, 64, 128, 256, 512] {
             for (sub, bias, offset) in [(0, 0, 0), (1, 0, 3), (0, 8, 2), (1, 8, 0)] {
                 for mi_count in (1..80).chain([270, 480]) {
-                    let samples = (MI_SIZE * mi_count) >> sub;
-                    let units = ((samples + (unit_size >> 1)) / unit_size).max(1);
-                    let axis = UnitMiAxis {
+                    let units =
+                        ((((MI_SIZE * mi_count) >> sub) + (unit_size >> 1)) / unit_size).max(1);
+                    let ax = UnitMiAxis {
                         offset,
                         units,
                         unit_size,
@@ -366,15 +359,15 @@ mod tests {
                         bias,
                         mi_count,
                     };
-                    for unit in 0..offset + units + 2 {
-                        let mapped: Vec<usize> = (0..mi_count)
+                    for u in 0..offset + units + 2 {
+                        let mapped: Vec<_> = (0..mi_count)
                             .filter(|&mi| {
-                                let local = ((MI_SIZE * mi + bias) >> sub) / unit_size;
-                                offset + local.min(units - 1) == unit
+                                offset + (((MI_SIZE * mi + bias) >> sub) / unit_size).min(units - 1)
+                                    == u
                             })
                             .collect();
-                        let expected = mapped.first().zip(mapped.last()).map(|(&s, &e)| (s, e + 1));
-                        assert_eq!(axis.span(unit).ok().flatten(), expected);
+                        let exp = mapped.first().zip(mapped.last()).map(|(&s, &e)| (s, e + 1));
+                        assert_eq!(ax.span(u).ok().flatten(), exp);
                     }
                 }
             }

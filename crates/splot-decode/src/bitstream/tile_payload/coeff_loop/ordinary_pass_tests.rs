@@ -7,286 +7,156 @@ use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, SymbolDecoder};
 
-use super::super::super::cdf::{CoeffCdfSelector, FrameCdfSubset, TileCdfSelector, TileCdfSubset};
+use super::super::super::cdf::{
+    CoeffCdfSelector as C, FrameCdfSubset, TileCdfSelector as S, TileCdfSubset,
+};
 use super::super::super::coeff_state::{CoeffBlockLines, TileCoeffContextState};
-use super::super::NonZeroCoeffBlockStart;
 use super::super::transform_block::{CoeffTransformBlockInput, decode_ordinary_transform_block};
-use super::super::{TX_GEOMETRY, read_nonzero_coeff_block_start};
-use super::geometry::CoeffOrdinaryBranchTxSetBaseConfig;
+use super::super::{
+    EobPtSize, NonZeroCoeffBlockStart, TX_GEOMETRY, read_nonzero_coeff_block_start,
+};
 
-const TX_4X4: usize = 0;
+#[rustfmt::skip]
+const EOB16: S = S::EobPt { size: EobPtSize::Pt16, eob_ctx: 0 };
+#[rustfmt::skip]
+const DC0: S = S::DcSign { plane_type: 0, group: 0, ctx: 0 };
 
-fn read_start(tile: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>) -> NonZeroCoeffBlockStart {
-    read_nonzero_coeff_block_start(tile, symbols, &TX_GEOMETRY[TX_4X4], 0, false).unwrap()
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
+
+type LiveOut<'a> = (
+    usize,
+    [i32; 16],
+    TileCoeffContextState,
+    TileCdfSubset,
+    SymbolDecoder<'a>,
+);
+
+fn new_tile() -> TileCdfSubset {
+    FrameCdfSubset::from_defaults().tile_copy()
 }
-
-fn levels_clear(state: &mut TileCoeffContextState) -> bool {
-    let (_, _, levels, _) = state.dc_lines_and_levels(0).unwrap();
-    levels.iter().all(|&word| word == 0)
+fn new_state() -> TileCoeffContextState {
+    TileCoeffContextState::new_for_tile_chroma(0..4, 0..4, ChromaFormatIdc::Yuv444).unwrap()
 }
-
-fn base_config(parity_hiding: bool, use_tcq: bool) -> CoeffOrdinaryBranchTxSetBaseConfig {
-    CoeffOrdinaryBranchTxSetBaseConfig {
-        enable_chroma_dctonly: false,
-        uv_mode: 0,
-        angle_delta_uv: 0,
-        luma_tx_type: 0,
-        chroma_inter_tx_type: 0,
-        parity_hiding,
-        use_tcq,
-    }
+fn read_start(t: &mut TileCdfSubset, syms: &mut SymbolDecoder<'_>) -> NonZeroCoeffBlockStart {
+    read_nonzero_coeff_block_start(t, syms, &TX_GEOMETRY[0], 0, false).unwrap()
 }
-
-fn staged_input(
+fn inp(
     lines: &CoeffBlockLines,
     start: NonZeroCoeffBlockStart,
-    lossless: bool,
-    base_config: CoeffOrdinaryBranchTxSetBaseConfig,
+    (lossless, parity_hiding, use_tcq): (bool, bool, bool),
 ) -> CoeffTransformBlockInput<'_> {
+    let tx_class = splot_recon::tx_class(0);
     CoeffTransformBlockInput {
         plane: 0,
         start,
         lines,
-        tx_class: splot_recon::tx_class(base_config.luma_tx_type),
-        parity_hiding: base_config.parity_hiding,
-        use_tcq: base_config.use_tcq,
+        tx_class,
+        parity_hiding,
+        use_tcq,
         lossless,
         scan_order: false,
     }
 }
-
-fn encode_lossless_extended_quant() -> (Vec<u8>, TileCdfSubset) {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut encoder = SymbolEncoder::new();
-    write_symbol(
-        &mut tile,
-        &mut encoder,
-        TileCdfSelector::EobPt {
-            size: super::super::EobPtSize::Pt16,
-            eob_ctx: 0,
-        },
-        0,
-    );
-    write_symbol(
-        &mut tile,
-        &mut encoder,
-        TileCdfSelector::Coeff(CoeffCdfSelector::BaseLfEob { tx_size: 0, ctx: 0 }),
-        4,
-    );
-    write_symbol(
-        &mut tile,
-        &mut encoder,
-        TileCdfSelector::Coeff(CoeffCdfSelector::BrLf { ctx: 0 }),
-        3,
-    );
-    write_symbol(
-        &mut tile,
-        &mut encoder,
-        TileCdfSelector::DcSign {
-            plane_type: 0,
-            group: 0,
-            ctx: 0,
-        },
-        1,
-    );
-    encoder.write_unary(1, 5).unwrap();
-    encoder.write_literal(1, 1).unwrap();
-    (encoder.finish().unwrap().into_bytes(), tile)
-}
-
-fn encode_evolving_tcq_levels() -> (Vec<u8>, TileCdfSubset) {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut encoder = SymbolEncoder::new();
-    let selectors = [
-        (
-            TileCdfSelector::EobPt {
-                size: super::super::EobPtSize::Pt16,
-                eob_ctx: 0,
-            },
-            2,
-        ),
-        (TileCdfSelector::EobExtra, 0),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::BaseLfEob { tx_size: 0, ctx: 1 }),
-            0,
-        ),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::BaseLf {
-                tx_size: 0,
-                ctx: 9,
-                tcq_ctx: 0,
-            }),
-            2,
-        ),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::BaseLf {
-                tx_size: 0,
-                ctx: 2,
-                tcq_ctx: 1,
-            }),
-            1,
-        ),
-    ];
-    for (selector, symbol) in selectors {
-        write_symbol(&mut tile, &mut encoder, selector, symbol);
+fn enc(
+    syms: &[(S, u8)],
+    tail: impl FnOnce(&mut TileCdfSubset, &mut SymbolEncoder),
+) -> (Vec<u8>, TileCdfSubset) {
+    let (mut t, mut e) = (new_tile(), SymbolEncoder::new());
+    for &(sel, sym) in syms {
+        write_symbol(&mut t, &mut e, sel, sym);
     }
-    encoder.write_literal(0, 1).unwrap();
-    encoder.write_literal(0, 1).unwrap();
-    write_symbol(
-        &mut tile,
-        &mut encoder,
-        TileCdfSelector::DcSign {
-            plane_type: 0,
-            group: 0,
-            ctx: 0,
-        },
-        0,
-    );
-    (encoder.finish().unwrap().into_bytes(), tile)
+    tail(&mut t, &mut e);
+    (e.finish().unwrap().into_bytes(), t)
 }
-
-fn encode_start_only() -> Vec<u8> {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut encoder = SymbolEncoder::new();
-    write_symbol(
-        &mut tile,
-        &mut encoder,
-        TileCdfSelector::EobPt {
-            size: super::super::EobPtSize::Pt16,
-            eob_ctx: 0,
-        },
-        0,
-    );
-    encoder.finish().unwrap().into_bytes()
+fn run_live(pay: &[u8], flags: (bool, bool, bool)) -> LiveOut<'_> {
+    let (mut t, mut st) = (new_tile(), new_state());
+    let mut syms = symbol_decoder(pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
+    let start = read_start(&mut t, &mut syms);
+    let (mut quant, lines) = ([0; 16], st.block_lines(0, [1, 1, 1, 1]).unwrap());
+    let i = inp(&lines, start, flags);
+    let end = decode_ordinary_transform_block(&mut st, &mut t, &mut syms, i, &mut quant).unwrap();
+    #[cfg(feature = "block-evidence")]
+    let end = end.quant_end;
+    (end, quant, st, t, syms)
+}
+fn check_st(st: &mut TileCoeffContextState, dc: u8) {
+    ok! { st.dc_lines_and_levels(0).unwrap().2.iter().all(|&w| w == 0); }
+    eqs! {
+        (st.above_level(0).unwrap()[1], st.left_level(0).unwrap()[1]) => (4, 4);
+        (st.above_dc(0).unwrap()[1], st.left_dc(0).unwrap()[1]) => (dc, dc);
+    }
 }
 
 #[test]
 fn staged_ordinary_live_path_reads_base_br_sign_quant_and_commits() {
-    let (payload, expected_tile) = encode_lossless_extended_quant();
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
-    let start = read_start(&mut tile, &mut symbols);
-    let mut state =
-        TileCoeffContextState::new_for_tile_chroma(0..4, 0..4, ChromaFormatIdc::Yuv444).unwrap();
-
-    let mut quant = [0; 16];
-    let lines = state.block_lines(0, [1, 1, 1, 1]).unwrap();
-    let end = decode_ordinary_transform_block(
-        &mut state,
-        &mut tile,
-        &mut symbols,
-        staged_input(&lines, start, true, base_config(true, true)),
-        &mut quant,
-    )
-    .unwrap();
-
-    #[cfg(feature = "block-evidence")]
-    let end = end.quant_end;
-    assert_eq!((end, quant[0]), (1, -11));
-    assert!(levels_clear(&mut state));
-    assert_eq!(state.above_level(0).unwrap()[1], 4);
-    assert_eq!(state.left_level(0).unwrap()[1], 4);
-    assert_eq!(state.above_dc(0).unwrap()[1], 1);
-    assert_eq!(state.left_dc(0).unwrap()[1], 1);
-    assert_eq!(symbols.symbol_count(), 7);
-    assert_eq!(tile, expected_tile);
-    assert!(symbols.finish().is_ok());
+    #[rustfmt::skip]
+    const SEQ: [(S, u8); 4] = [
+        (EOB16, 0), (S::Coeff(C::BaseLfEob { tx_size: 0, ctx: 0 }), 4),
+        (S::Coeff(C::BrLf { ctx: 0 }), 3), (DC0, 1),
+    ];
+    let (pay, exp_t) = enc(&SEQ, |_, e| {
+        e.write_unary(1, 5).unwrap();
+        e.write_literal(1, 1).unwrap();
+    });
+    let (end, quant, mut st, tile, syms) = run_live(&pay, (true, true, true));
+    eqs! { (end, quant[0], syms.symbol_count()) => (1, -11, 7); tile => exp_t; }
+    check_st(&mut st, 1);
+    assert!(syms.finish().is_ok());
 }
 
 #[test]
 fn staged_ordinary_live_path_applies_evolving_tcq_state() {
-    let mut default_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let (payload, mut expected_tile) = encode_evolving_tcq_levels();
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
-    let start = read_start(&mut tile, &mut symbols);
-    let mut state =
-        TileCoeffContextState::new_for_tile_chroma(0..4, 0..4, ChromaFormatIdc::Yuv444).unwrap();
-
-    let mut quant = [0; 16];
-    let lines = state.block_lines(0, [1, 1, 1, 1]).unwrap();
-    let end = decode_ordinary_transform_block(
-        &mut state,
-        &mut tile,
-        &mut symbols,
-        staged_input(&lines, start, false, base_config(false, true)),
-        &mut quant,
-    )
-    .unwrap();
-
-    #[cfg(feature = "block-evidence")]
-    let end = end.quant_end;
-    assert_eq!(end, 5);
-    assert_eq!(quant[..5], [1, 2, 0, 0, 4]);
-    assert!(levels_clear(&mut state));
-    assert_eq!(state.above_level(0).unwrap()[1], 4);
-    assert_eq!(state.left_level(0).unwrap()[1], 4);
-    assert_eq!(state.above_dc(0).unwrap()[1], 2);
-    assert_eq!(state.left_dc(0).unwrap()[1], 2);
-    let evolved_tcq_selector = TileCdfSelector::Coeff(CoeffCdfSelector::BaseLf {
-        tx_size: 0,
-        ctx: 2,
-        tcq_ctx: 1,
-    });
-    let initial_tcq_selector = TileCdfSelector::Coeff(CoeffCdfSelector::BaseLf {
-        tx_size: 0,
-        ctx: 2,
-        tcq_ctx: 0,
-    });
-    assert_ne!(
-        tile.with_row_mut(evolved_tcq_selector, |row| row.to_vec()),
-        default_tile.with_row_mut(evolved_tcq_selector, |row| row.to_vec())
-    );
-    assert_eq!(
-        tile.with_row_mut(evolved_tcq_selector, |row| row.to_vec()),
-        expected_tile.with_row_mut(evolved_tcq_selector, |row| row.to_vec())
-    );
-    assert_eq!(
-        tile.with_row_mut(initial_tcq_selector, |row| row.to_vec()),
-        default_tile.with_row_mut(initial_tcq_selector, |row| row.to_vec())
-    );
-    assert_eq!(symbols.symbol_count(), 8);
-    assert_eq!(tile, expected_tile);
-    assert!(symbols.finish().is_ok());
-}
-
-#[test]
-fn staged_ordinary_preflights_plane_and_bounds_without_consumption() {
-    for (plane, quant_len) in [(1, 16), (0, 17)] {
-        let payload = encode_start_only();
-        let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
-        let start = read_start(&mut tile, &mut symbols);
-        let tile_before = tile.clone();
-        let checkpoint = symbols.checkpoint();
-        let mut state =
-            TileCoeffContextState::new_for_tile_chroma(0..4, 0..4, ChromaFormatIdc::Yuv444)
-                .unwrap();
-        let state_before = state.clone();
-        let lines = state.block_lines(plane, [1, 1, 1, 1]).unwrap();
-
-        let result = decode_ordinary_transform_block(
-            &mut state,
-            &mut tile,
-            &mut symbols,
-            staged_input(&lines, start, true, base_config(false, false)),
-            &mut vec![0; quant_len],
-        );
-
-        assert!(result.is_err());
-        assert_eq!(state, state_before);
-        assert_eq!(tile, tile_before);
-        assert_eq!(symbols.checkpoint(), checkpoint);
+    const fn lf(ctx: usize, tcq_ctx: usize) -> S {
+        S::Coeff(C::BaseLf {
+            tx_size: 0,
+            ctx,
+            tcq_ctx,
+        })
     }
+    #[rustfmt::skip]
+    const SEQ: [(S, u8); 5] = [
+        (EOB16, 2), (S::EobExtra, 0), (S::Coeff(C::BaseLfEob { tx_size: 0, ctx: 1 }), 0),
+        (lf(9, 0), 2), (lf(2, 1), 1),
+    ];
+    let (pay, mut exp_t) = enc(&SEQ, |t, e| {
+        e.write_literal(0, 1).unwrap();
+        e.write_literal(0, 1).unwrap();
+        write_symbol(t, e, DC0, 0);
+    });
+    let mut def_t = new_tile();
+    let (end, quant, mut st, mut tile, syms) = run_live(&pay, (false, false, true));
+    let row = |t: &mut TileCdfSubset, s| t.with_row_mut(s, |r| r.to_vec());
+    eqs! {
+        (end, &quant[..5], syms.symbol_count()) => (5, &[1, 2, 0, 0, 4][..], 8);
+        row(&mut tile, lf(2, 1)) => row(&mut exp_t, lf(2, 1));
+        row(&mut tile, lf(2, 0)) => row(&mut def_t, lf(2, 0));
+    }
+    check_st(&mut st, 2);
+    ok! { row(&mut tile, lf(2, 1)) != row(&mut def_t, lf(2, 1)); tile == exp_t; syms.finish().is_ok(); }
 }
 
 #[test]
-fn block_lines_reject_a_block_outside_the_tile() {
-    let state =
-        TileCoeffContextState::new_for_tile_chroma(0..4, 0..4, ChromaFormatIdc::Yuv444).unwrap();
-    assert!(state.block_lines(0, [usize::MAX >> 2, 1, 1, 1]).is_err());
-    assert!(state.block_lines(0, [4, 1, 1, 1]).is_err());
-    assert!(state.block_lines(0, [3, 1, 0, 1]).is_err());
-    assert!(state.block_lines(3, [1, 1, 1, 1]).is_err());
-    assert_eq!(state.block_lines(0, [3, 1, 4, 1]).unwrap().x4, 3);
+fn staged_ordinary_preflight_and_block_lines_bounds() {
+    #[rustfmt::skip]
+    const BADS: [(usize, [usize; 4]); 4] = [
+        (0, [usize::MAX >> 2, 1, 1, 1]), (0, [4, 1, 1, 1]), (0, [3, 1, 0, 1]), (3, [1, 1, 1, 1]),
+    ];
+    let (pay, _) = enc(&[(EOB16, 0)], |_, _| {});
+    for (pl, qlen) in [(1, 16), (0, 17)] {
+        let (mut tile, mut st) = (new_tile(), new_state());
+        let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
+        let start = read_start(&mut tile, &mut syms);
+        let (tb, sb, cp) = (tile.clone(), st.clone(), syms.checkpoint());
+        let lines = st.block_lines(pl, [1, 1, 1, 1]).unwrap();
+        let i = inp(&lines, start, (true, false, false));
+        let res =
+            decode_ordinary_transform_block(&mut st, &mut tile, &mut syms, i, &mut vec![0; qlen]);
+        ok! { res.is_err(); st == sb; tile == tb; syms.checkpoint() == cp; }
+    }
+    let st = new_state();
+    for (p, r) in BADS {
+        assert!(st.block_lines(p, r).is_err());
+    }
+    eqs! { st.block_lines(0, [3, 1, 4, 1]).unwrap().x4 => 3; }
 }

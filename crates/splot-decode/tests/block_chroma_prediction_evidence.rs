@@ -5,104 +5,69 @@
 
 #![expect(clippy::unwrap_used)]
 
-use splot_core::stream_reader::TemporalUnitReader;
+mod common;
+
+use common::stream_pictures;
 use splot_decode::block_evidence::{
-    BlockChromaAngleDelta, BlockChromaPrediction, BlockEvidenceData, BlockEvidenceKind,
-    BlockEvidenceRecord, BlockEvidenceRequest, BlockEvidenceStatus, BlockEvidenceTree,
-    BlockLumaPrediction, BlockPrediction, ChromaIntraMode, IntraMode,
+    BlockChromaAngleDelta as Delta, BlockChromaPrediction as CPred, BlockEvidenceData as Data,
+    BlockEvidenceKind as Kind, BlockEvidenceRecord, BlockEvidenceRequest as Req,
+    BlockEvidenceStatus as St, BlockEvidenceTree as Tree, BlockLumaPrediction as LPred,
+    BlockPrediction as Pred, ChromaIntraMode as CMode, IntraMode,
 };
-use splot_decode::{DataProps, Decoder, DecoderSettings, PlaneRect, SendStatus};
-
-const D67_FOLLOW: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/valid/syn-lossless-sdp-nondc-luma-d67-chroma-follow-intra-64x64.ivf"
-);
-
-const D67_EXPLICIT: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/valid/syn-lossless-nondc-chroma-d67-intra-64x64.ivf"
-);
+use splot_decode::{Decoder, DecoderSettings, PlaneRect};
 
 fn capture_blocks(input: &[u8]) -> Vec<BlockEvidenceRecord> {
-    let settings = DecoderSettings::default();
-    let request =
-        BlockEvidenceRequest::new(|_| true, None, 8, 4096).with_kind(BlockEvidenceKind::Blocks);
-    let (mut decoder, capture) = Decoder::new_with_block_evidence(settings, request).unwrap();
-    let mut reader = TemporalUnitReader::new(input);
-    let unit = reader.next_temporal_unit().unwrap().unwrap();
-    assert_eq!(
-        decoder.send_data(unit.bytes, DataProps::default()).unwrap(),
-        SendStatus::Accepted
-    );
-    decoder.drain();
-    assert!(decoder.get_picture().unwrap().is_some());
-    let report = capture.take().unwrap();
-    assert_eq!(report.status, BlockEvidenceStatus::Complete);
-    report.records
+    let req = Req::new(|_| true, None, 8, 4096).with_kind(Kind::Blocks);
+    let (mut dec, cap) = Decoder::new_with_block_evidence(DecoderSettings::default(), req).unwrap();
+    assert!(!stream_pictures(&mut dec, input).unwrap().is_empty());
+    let rep = cap.take().unwrap();
+    assert_eq!(rep.status, St::Complete);
+    rep.records
 }
 
 #[test]
-fn chroma_tree_preserves_d67_follow_and_delta_source() {
+fn chroma_prediction_follow_and_independent_derived_delta() {
     let rect = PlaneRect::new(0, 0, 64, 64).unwrap();
-    let mut saw_luma = false;
-    let mut saw_chroma = false;
-    for record in capture_blocks(D67_FOLLOW) {
-        let BlockEvidenceData::Block(facts) = record.data else {
+    let follow = include_bytes!(
+        "../../../tests/conformance/vectors/valid/syn-lossless-sdp-nondc-luma-d67-chroma-follow-intra-64x64.ivf"
+    );
+    let (mut saw_l, mut saw_c) = (false, false);
+    for r in capture_blocks(follow) {
+        let Data::Block(f) = r.data else { continue };
+        let Pred::Intra(i) = f.prediction else {
             continue;
         };
-        let BlockPrediction::Intra(intra) = facts.prediction else {
-            continue;
-        };
-        assert_eq!(record.id.coded, rect);
-        match record.id.tree {
-            BlockEvidenceTree::Luma => {
-                assert!(intra.chroma.is_none());
-                assert!(matches!(
-                    intra.luma,
-                    Some(BlockLumaPrediction::Mode {
-                        mode: IntraMode::D67,
-                        direction: Some(direction),
-                        dpcm: None,
-                        ..
-                    }) if direction.angle_delta == 0 && direction.angle_degrees == 67
-                ));
-                saw_luma = true;
+        assert_eq!(r.id.coded, rect);
+        match r.id.tree {
+            Tree::Luma => {
+                assert!(i.chroma.is_none());
+                assert!(
+                    matches!(i.luma, Some(LPred::Mode { mode: IntraMode::D67, direction: Some(d), dpcm: None, .. }) if (d.angle_delta, d.angle_degrees) == (0, 67))
+                );
+                saw_l = true;
             }
-            BlockEvidenceTree::Chroma => {
-                assert!(intra.luma.is_none());
+            Tree::Chroma => {
+                assert!(i.luma.is_none());
                 assert!(matches!(
-                    intra.chroma,
-                    Some(BlockChromaPrediction::Mode {
-                        mode: ChromaIntraMode::D67Follow,
-                        angle_delta: Some(BlockChromaAngleDelta::FromLuma(0)),
+                    i.chroma,
+                    Some(CPred::Mode {
+                        mode: CMode::D67Follow,
+                        angle_delta: Some(Delta::FromLuma(0)),
                         dpcm: None,
                         ..
                     })
                 ));
-                saw_chroma = true;
+                saw_c = true;
             }
             _ => {}
         }
     }
-    assert!(saw_luma && saw_chroma);
-}
+    assert!(saw_l && saw_c);
 
-#[test]
-fn independent_chroma_prediction_reports_a_derived_delta() {
-    let records = capture_blocks(D67_EXPLICIT);
-    assert!(records.iter().any(|record| {
-        let BlockEvidenceData::Block(facts) = record.data else {
-            return false;
-        };
-        let BlockPrediction::Intra(intra) = facts.prediction else {
-            return false;
-        };
-        matches!(
-            intra.chroma,
-            Some(BlockChromaPrediction::Mode {
-                mode: ChromaIntraMode::D67,
-                angle_delta: Some(BlockChromaAngleDelta::Derived(0)),
-                dpcm: None,
-                ..
-            })
-        )
+    let explicit = include_bytes!(
+        "../../../tests/conformance/vectors/valid/syn-lossless-nondc-chroma-d67-intra-64x64.ivf"
+    );
+    assert!(capture_blocks(explicit).iter().any(|r| {
+        matches!(r.data, Data::Block(f) if matches!(f.prediction, Pred::Intra(i) if matches!(i.chroma, Some(CPred::Mode { mode: CMode::D67, angle_delta: Some(Delta::Derived(0)), dpcm: None, .. }))))
     }));
 }

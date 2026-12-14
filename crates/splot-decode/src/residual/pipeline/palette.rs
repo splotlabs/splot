@@ -187,19 +187,12 @@ mod tests {
     use super::*;
     use crate::bitstream::tile_payload::FrameCdfSubset;
 
-    /// The § 5.20.8.4 extension, one sample at a time.
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     fn extend_palette_map_oracle(map: &mut [u8], width: usize, cols: usize, rows: usize) {
         let height = map.len() / width;
-        for y in 0..rows {
-            for x in cols..width {
-                map[y * width + x] = map[y * width + cols - 1];
-            }
-        }
-        for y in rows..height {
-            for x in 0..width {
-                map[y * width + x] = map[(rows - 1) * width + x];
-            }
-        }
+        for y in 0..rows { for x in cols..width { map[y * width + x] = map[y * width + cols - 1]; } }
+        for y in rows..height { for x in 0..width { map[y * width + x] = map[(rows - 1) * width + x]; } }
     }
 
     #[test]
@@ -209,9 +202,7 @@ mod tests {
                 for cols in 1..=width {
                     let mut map = vec![0xff_u8; width * height];
                     for (y, row) in map.chunks_exact_mut(width).take(rows).enumerate() {
-                        for (x, index) in row[..cols].iter_mut().enumerate() {
-                            *index = ((x * 3 + y * 5) % 8) as u8;
-                        }
+                        for (x, index) in row[..cols].iter_mut().enumerate() { *index = ((x * 3 + y * 5) % 8) as u8; }
                     }
                     let mut expected = map.clone();
                     extend_palette_map_oracle(&mut expected, width, cols, rows);
@@ -230,64 +221,38 @@ mod tests {
     #[test]
     fn palette_cdf_alphabets_and_color_order_stay_inside_palette_size() {
         let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let palette_size_row = tile
-            .with_row_mut(TileCdfSelector::PaletteYSize, |row| row.to_vec())
-            .expect("palette-size selector");
-        assert_eq!(palette_size_row.len() - 1, PALETTE_MAX_SIZE - 1);
+        assert_eq!(tile.with_row_mut(TileCdfSelector::PaletteYSize, |row| row.to_vec()).expect("palette-size selector").len() - 1, PALETTE_MAX_SIZE - 1);
 
         for palette_size in 2..=PALETTE_MAX_SIZE {
             for ctx in 0..PALETTE_COLOR_CONTEXTS {
-                let row = tile
-                    .with_row_mut(
-                        TileCdfSelector::PaletteYColorIndex { palette_size, ctx },
-                        |row| row.to_vec(),
-                    )
-                    .expect("palette color-index selector");
+                let row = tile.with_row_mut(TileCdfSelector::PaletteYColorIndex { palette_size, ctx }, |row| row.to_vec()).expect("palette color-index selector");
                 assert_eq!(row.len() - 1, palette_size);
             }
-
             let natural: Vec<_> = (0..palette_size as u8).collect();
             let (ctx, origin) = palette_color_index_context(&[0], 1, 0, 0).unwrap();
-            assert_eq!(ctx, 0);
-            assert_eq!(&origin[..palette_size], natural);
+            assert!(ctx == 0 && origin[..palette_size] == natural[..]);
             for &neighbour in &natural {
                 let mut expected = natural.clone();
                 expected[..=usize::from(neighbour)].rotate_right(1);
                 for (stride, row, col) in [(1, 1, 0), (2, 0, 1)] {
-                    let (ctx, order) =
-                        palette_color_index_context(&[neighbour, 0], stride, row, col).unwrap();
-                    assert_eq!(ctx, 0);
-                    assert_eq!(&order[..palette_size], expected);
+                    let (ctx, order) = palette_color_index_context(&[neighbour, 0], stride, row, col).unwrap();
+                    assert!(ctx == 0 && order[..palette_size] == expected[..]);
                 }
             }
-
             for top_left in 0..palette_size {
                 for top in 0..palette_size {
                     for left in 0..palette_size {
-                        let map = [top_left as u8, top as u8, left as u8, 0];
-                        let (ctx, order) = palette_color_index_context(&map, 2, 1, 1).unwrap();
-                        let score = |color: usize| {
-                            2 * usize::from(color == left)
-                                + 2 * usize::from(color == top)
-                                + usize::from(color == top_left)
-                        };
+                        let (ctx, order) = palette_color_index_context(&[top_left as u8, top as u8, left as u8, 0], 2, 1, 1).unwrap();
+                        let score = |color: usize| 2 * usize::from(color == left) + 2 * usize::from(color == top) + usize::from(color == top_left);
                         let mut expected: Vec<_> = (0..palette_size as u8).collect();
-                        expected.sort_by_key(|&c| {
-                            core::cmp::Reverse((score(usize::from(c)), usize::from(c) == left))
-                        });
+                        expected.sort_by_key(|&c| core::cmp::Reverse((score(usize::from(c)), usize::from(c) == left)));
                         assert_eq!(&order[..palette_size], expected);
-                        let hash: usize = expected
-                            .iter()
-                            .zip(splot_core::tables::conversion::PALETTE_COLOR_HASH_MULTIPLIERS)
-                            .map(|(&c, weight)| score(usize::from(c)) * weight as usize)
-                            .sum();
-                        assert_eq!(
-                            ctx as i32,
-                            splot_core::tables::conversion::PALETTE_COLOR_CONTEXT[hash]
-                        );
+                        let hash: usize = expected.iter().zip(splot_core::tables::conversion::PALETTE_COLOR_HASH_MULTIPLIERS).map(|(&c, w)| score(usize::from(c)) * w as usize).sum();
+                        assert_eq!(ctx as i32, splot_core::tables::conversion::PALETTE_COLOR_CONTEXT[hash]);
                     }
                 }
             }
         }
+    }
     }
 }

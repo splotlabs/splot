@@ -499,99 +499,40 @@ impl TrajectoryBand<'_> {
     }
 
     #[cfg(test)]
-    pub(super) fn position_slots_len(&self) -> usize {
-        self.positions.len()
-    }
+    fms_fns! { pub(super) fn position_slots_len(&self) -> usize => self.positions.len(); }
 
     #[cfg(test)]
-    fn positions_at(&self, reference: usize, at: Position) -> Option<&TrajectoryPositions> {
-        self.positions_at_slot(self.position_slot(reference, self.band_index(at.0, at.1)?)?)
-    }
+    fms_fns! { fn positions_at(&self, r: usize, at: Position) -> Option<&TrajectoryPositions> => self.positions_at_slot(self.position_slot(r, self.band_index(at.0, at.1)?)?); }
 
     #[cfg(test)]
-    pub(super) fn check_intersection(
-        &mut self,
-        source: usize,
-        end: Option<usize>,
-        y8: usize,
-        x8: usize,
-        mv: MotionVector,
-    ) -> Option<Position> {
-        let end = end.filter(|&end| end < self.reference_count)?;
-        if source >= self.reference_count || y8 >= self.height8 || x8 >= self.width8 {
-            return None;
-        }
-        if let Some(slot) = self
-            .band_index(y8, x8)
-            .and_then(|index| self.position_slot(source, index))
-        {
-            self.extend_trajectories(source, end, slot, None, mv);
-        }
-        let end_position = self.sampled_position(y8, x8, mv)?;
-        if (end_position.0 & !self.unit_mask) == (y8 & !self.unit_mask)
-            && let Some(slot) = self
-                .band_index(end_position.0, end_position.1)
-                .and_then(|index| self.position_slot(end, index))
-        {
-            let back = MotionVector {
-                row: -mv.row,
-                col: -mv.col,
-            };
-            self.extend_trajectories(end, source, slot, Some(x8), back);
-        }
-        Some(end_position)
-    }
-
-    #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
-    pub(super) fn observe_projection(
-        &mut self,
-        source: usize,
-        end: Option<usize>,
-        y8: usize,
-        x8: usize,
-        mv: MotionVector,
-        source_to_current: i32,
-        reference_offset: i32,
-        backward: bool,
-    ) {
-        let reference_offset = reference_offset.abs();
-        if reference_offset > super::MAX_FRAME_DISTANCE || y8 >= self.height8 || x8 >= self.width8 {
-            return;
-        }
-        let numerator = if backward {
-            -source_to_current
-        } else {
-            source_to_current
+    fms_fns! {
+        pub(super) fn check_intersection(&mut self, source: usize, end: Option<usize>, y8: usize, x8: usize, mv: MotionVector) -> Option<Position> => {
+            let end = end.filter(|&e| e < self.reference_count)?;
+            if source >= self.reference_count || y8 >= self.height8 || x8 >= self.width8 { return None; }
+            if let Some(slot) = self.band_index(y8, x8).and_then(|i| self.position_slot(source, i)) { self.extend_trajectories(source, end, slot, None, mv); }
+            let end_pos = self.sampled_position(y8, x8, mv)?;
+            if (end_pos.0 & !self.unit_mask) == (y8 & !self.unit_mask) && let Some(slot) = self.band_index(end_pos.0, end_pos.1).and_then(|i| self.position_slot(end, i)) {
+                self.extend_trajectories(end, source, slot, Some(x8), MotionVector { row: -mv.row, col: -mv.col });
+            }
+            Some(end_pos)
         };
-        let projected = super::project_tmvp_mv(mv, numerator, reference_offset);
-        let Some(position) = self.sampled_position(y8, x8, projected) else {
-            return;
+    }
+
+    #[cfg(test)]
+    fms_fns! {
+        #[expect(clippy::too_many_arguments)]
+        pub(super) fn observe_projection(&mut self, source: usize, end: Option<usize>, y8: usize, x8: usize, mv: MotionVector, source_to_current: i32, reference_offset: i32, backward: bool) => {
+            let ro = reference_offset.abs();
+            if ro > super::MAX_FRAME_DISTANCE || y8 >= self.height8 || x8 >= self.width8 { return; }
+            let num = if backward { -source_to_current } else { source_to_current };
+            let proj = super::project_tmvp_mv(mv, num, ro);
+            let Some(pos) = self.sampled_position(y8, x8, proj) else { return; };
+            let b = self.position_bounds(pos);
+            let allowed = |(py, px): Position| py >= b.0 && py < b.1 && px >= b.2 && px < b.3;
+            if !allowed((y8, x8)) { return; }
+            let es = end.zip(self.sampled_position(y8, x8, mv)).filter(|&(_, t)| allowed(t)).and_then(|(e, t)| self.position_slot(e, self.band_index(t.0, t.1)?));
+            self.observe_projection_at(source, end, self.row_slot(source, y8, x8), self.band_index(pos.0, pos.1).unwrap_or(usize::MAX), proj, || super::project_tmvp_mv(mv, ro - num, ro), pos, es);
         };
-        let bounds = self.position_bounds(position);
-        let allowed =
-            |(py, px): Position| py >= bounds.0 && py < bounds.1 && px >= bounds.2 && px < bounds.3;
-        if !allowed((y8, x8)) {
-            return;
-        }
-        let target_position = self.sampled_position(y8, x8, mv);
-        let end_slot = end
-            .zip(target_position)
-            .filter(|&(_, target)| allowed(target))
-            .and_then(|(end, target)| {
-                self.position_slot(end, self.band_index(target.0, target.1)?)
-            });
-        self.observe_projection_at(
-            source,
-            end,
-            self.row_slot(source, y8, x8),
-            self.band_index(position.0, position.1)
-                .unwrap_or(usize::MAX),
-            projected,
-            || super::project_tmvp_mv(mv, reference_offset - numerator, reference_offset),
-            position,
-            end_slot,
-        );
     }
 }
 
@@ -608,270 +549,74 @@ fms_fns! {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
 
-    #[test]
-    fn trajectory_storage_stays_compact() {
-        assert_eq!(std::mem::size_of::<MotionVector>(), 8);
-        assert_eq!(std::mem::size_of::<PackedTrajectoryMv>(), 4);
-        assert_eq!(std::mem::size_of::<PhasePositions>(), 12);
-        assert_eq!(std::mem::size_of::<TrajectoryPositions>(), 16);
-        assert_eq!(
-            TrajectoryPositions::Multiple {
-                phases: [8192 * 8192 - 1, 0, 0],
-                mask: 1,
-                epoch: 1
+    macro_rules! test_fns { ($(fn $n:ident() $b:block)*) => { $(#[test] fn $n() $b)* }; }
+
+    test_fns! {
+        fn trajectory_storage_projections_intersections_and_gap_fills() {
+            const fn mv(row: i32, col: i32) -> MotionVector { MotionVector { row, col } }
+            assert_eq!((size_of::<MotionVector>(), size_of::<PackedTrajectoryMv>(), size_of::<PhasePositions>(), size_of::<TrajectoryPositions>()), (8, 4, 12, 16));
+            assert_eq!(TrajectoryPositions::Multiple { phases: [8192 * 8192 - 1, 0, 0], mask: 1, epoch: 1 }.phase_positions(1, 8192)[0], Some((8191, 8191)));
+            assert!(OwnedTrajectoryBand::new(1, 1, 0, 1, 8, 1, 8, None, &mut super::OwnedTrajectoryScratch::default()).is_err());
+
+            let mut s1 = TrajectoryState::new((8, 8), 2, 1, 8).unwrap();
+            s1.whole_band().unwrap().observe_projection(1, Some(0), 1, 1, mv(16, 32), 2, 4, false);
+            assert_eq!((s1.trajectory_cell(1, 1, 1), s1.trajectory_cell(0, 1, 1)), (Some(mv(-8, -16)), Some(mv(8, 16))));
+
+            let mut s2 = TrajectoryState::new((8, 8), 1, 1, 8).unwrap();
+            s2.whole_band().unwrap().observe_projection(0, None, 1, 1, MotionVector::ZERO, 2, 0, false);
+            assert_eq!(s2.trajectory_cell(0, 1, 1), Some(MotionVector::ZERO));
+
+            let mut s3 = TrajectoryState::new((4, 32), 2, 1, 8).unwrap();
+            s3.whole_band().unwrap().observe_projection(0, Some(1), 1, 7, mv(0, 1120), 2, 5, false);
+            assert_eq!((s3.trajectory_cell(0, 1, 14), s3.trajectory_cell(1, 1, 14)), (Some(mv(0, -448)), Some(mv(0, 672))));
+
+            let mut s4 = TrajectoryState::new((8, 8), 3, 1, 8).unwrap();
+            s4.whole_band().unwrap().observe_projection(0, Some(1), 1, 1, mv(0, 64), 2, 4, false);
+            s4.whole_band().unwrap().check_intersection(1, Some(2), 1, 2, mv(0, 64));
+            assert_eq!(s4.trajectory_cell(2, 1, 1), Some(mv(0, 96)));
+
+            let mut s5 = TrajectoryState::new((2, 2), 1, 1, 8).unwrap();
+            let mut b5 = s5.whole_band().unwrap();
+            let cells = b5.cells;
+            b5.observe_projection_at(0, None, 0, cells, MotionVector::ZERO, || MotionVector::ZERO, (0, 0), None);
+            assert_eq!(b5.positions_at(0, (0, 0)), None);
+
+            let mut s6 = TrajectoryState::new((2, 2), 1, 1, 8).unwrap();
+            for round in 0..600 {
+                let (mut grids, scratch) = s6.grids(1).unwrap();
+                let mut band = grids.next_band(scratch).unwrap();
+                assert_eq!(band.positions_at(0, (0, 0)), None, "round {round}");
+                if round == 0 {
+                    band.set_position(0, (0, 0), 1, 0);
+                    assert_eq!(band.positions_at(0, (0, 0)).unwrap().phase_positions(band.epoch, 1), [None, Some((0, 0)), None]);
+                }
             }
-            .phase_positions(1, 8192)[0],
-            Some((8191, 8191))
-        );
-    }
 
-    #[test]
-    fn owned_band_rejects_more_than_seven_references() {
-        assert!(
-            OwnedTrajectoryBand::new(
-                1,
-                1,
-                0,
-                1,
-                8,
-                1,
-                8,
-                None,
-                &mut super::OwnedTrajectoryScratch::default()
-            )
-            .is_err()
-        );
-    }
+            let mut s7 = TrajectoryState::new((8, 8), 1, 1, 8).unwrap();
+            let mut b7 = s7.whole_band().unwrap();
+            for (phase, index) in [(2, 1), (2, 2), (1, 3), (0, 4), (2, 5)] { b7.set_position(0, (0, 0), phase, index); }
+            assert_eq!(b7.positions_at(0, (0, 0)).unwrap().phase_positions(b7.epoch, 4), [Some((1, 0)), Some((0, 3)), Some((1, 1))]);
 
-    #[test]
-    fn direct_projection_records_reference_specific_trajectories() {
-        let mut state = TrajectoryState::new((8, 8), 2, 1, 8).unwrap();
-        state.whole_band().unwrap().observe_projection(
-            1,
-            Some(0),
-            1,
-            1,
-            MotionVector { row: 16, col: 32 },
-            2,
-            4,
-            false,
-        );
+            let mut s8 = TrajectoryState::new((8, 8), 2, 1, 8).unwrap();
+            let si = temporal_grid_index(s8.width8, s8.height8, 1, 2).unwrap();
+            s8.whole_band().unwrap();
+            s8.scratch.positions[si] = TrajectoryPositions::Multiple { phases: [si as u32 - 1, 0, si as u32 + 1], mask: 0b101, epoch: s8.scratch.epoch };
+            for (r, c, v) in [(0, 0, mv(4, 8)), (1, 1, mv(8, 16)), (1, 3, mv(24, 32))] { s8.set_trajectory_cell(0, r, c, v); }
+            s8.whole_band().unwrap().check_intersection(0, Some(1), 1, 2, MotionVector::ZERO);
+            assert_eq!((s8.trajectory_cell(1, 0, 0), s8.trajectory_cell(1, 1, 1), s8.trajectory_cell(1, 1, 3)), (None, Some(mv(8, 16)), Some(mv(24, 32))));
 
-        assert_eq!(
-            state.trajectory_cell(1, 1, 1),
-            Some(MotionVector { row: -8, col: -16 })
-        );
-        assert_eq!(
-            state.trajectory_cell(0, 1, 1),
-            Some(MotionVector { row: 8, col: 16 })
-        );
-    }
-
-    #[test]
-    fn zero_offset_projection_records_the_source_trajectory() {
-        let mut state = TrajectoryState::new((8, 8), 1, 1, 8).unwrap();
-
-        state.whole_band().unwrap().observe_projection(
-            0,
-            None,
-            1,
-            1,
-            MotionVector::ZERO,
-            2,
-            0,
-            false,
-        );
-
-        assert_eq!(state.trajectory_cell(0, 1, 1), Some(MotionVector::ZERO));
-    }
-
-    #[test]
-    fn direct_projection_checks_source_against_destination_unit() {
-        let mut state = TrajectoryState::new((4, 32), 2, 1, 8).unwrap();
-        state.whole_band().unwrap().observe_projection(
-            0,
-            Some(1),
-            1,
-            7,
-            MotionVector { row: 0, col: 1120 },
-            2,
-            5,
-            false,
-        );
-
-        assert_eq!(
-            state.trajectory_cell(0, 1, 14),
-            Some(MotionVector { row: 0, col: -448 })
-        );
-        assert_eq!(
-            state.trajectory_cell(1, 1, 14),
-            Some(MotionVector { row: 0, col: 672 })
-        );
-    }
-
-    #[test]
-    fn intersecting_projection_extends_the_reference_path() {
-        let mut state = TrajectoryState::new((8, 8), 3, 1, 8).unwrap();
-        state.whole_band().unwrap().observe_projection(
-            0,
-            Some(1),
-            1,
-            1,
-            MotionVector { row: 0, col: 64 },
-            2,
-            4,
-            false,
-        );
-        state.whole_band().unwrap().check_intersection(
-            1,
-            Some(2),
-            1,
-            2,
-            MotionVector { row: 0, col: 64 },
-        );
-
-        assert_eq!(
-            state.trajectory_cell(2, 1, 1),
-            Some(MotionVector { row: 0, col: 96 })
-        );
-    }
-
-    #[test]
-    fn observation_past_the_band_records_nothing() {
-        let mut state = TrajectoryState::new((2, 2), 1, 1, 8).unwrap();
-        let mut band = state.whole_band().unwrap();
-        let cells = band.cells;
-        band.observe_projection_at(
-            0,
-            None,
-            0,
-            cells,
-            MotionVector::ZERO,
-            || MotionVector::ZERO,
-            (0, 0),
-            None,
-        );
-        assert_eq!(band.positions_at(0, (0, 0)), None);
-    }
-
-    #[test]
-    fn band_reset_hides_positions_from_every_earlier_band() {
-        let mut state = TrajectoryState::new((2, 2), 1, 1, 8).unwrap();
-        for round in 0..600 {
-            let (mut grids, scratch) = state.grids(1).unwrap();
-            let mut band = grids.next_band(scratch).unwrap();
-            assert_eq!(band.positions_at(0, (0, 0)), None, "round {round}");
-            if round == 0 {
-                band.set_position(0, (0, 0), 1, 0);
-                assert_eq!(
-                    band.positions_at(0, (0, 0))
-                        .unwrap()
-                        .phase_positions(band.epoch, 1),
-                    [None, Some((0, 0)), None]
-                );
+            for (unit, c0, c1) in [(16, 14, 16), (8, 6, 8)] {
+                let mut sg = TrajectoryState::new((2, 36), 1, 2, unit).unwrap();
+                sg.set_trajectory_cell(0, 0, c0, mv(8, 16));
+                sg.set_trajectory_cell(0, 0, c1, mv(24, 80));
+                assert_eq!((sg.trajectory_cell(0, 0, c0 + 1), sg.trajectory_cell(0, 0, c1 + 1)), (sg.trajectory_cell(0, 0, c0), sg.trajectory_cell(0, 0, c1)));
             }
+            let mut sa = TrajectoryState::new((8, 36), 1, 2, 16).unwrap();
+            for (r, c, v) in [(0, 12, mv(8, 16)), (0, 14, mv(24, 80)), (2, 12, mv(40, 0))] { sa.set_trajectory_cell(0, r, c, v); }
+            assert_eq!((sa.trajectory_cell(0, 0, 13), sa.trajectory_cell(0, 1, 12), sa.trajectory_cell(0, 1, 13), sa.trajectory_cell(0, 1, 11)), (Some(mv(16, 48)), Some(mv(24, 8)), Some(mv(24, 32)), None));
         }
-    }
-
-    #[test]
-    fn colliding_phases_keep_the_latest_position_per_phase() {
-        let mut state = TrajectoryState::new((8, 8), 1, 1, 8).unwrap();
-        let mut band = state.whole_band().unwrap();
-        for (phase, index) in [(2, 1), (2, 2), (1, 3), (0, 4), (2, 5)] {
-            band.set_position(0, (0, 0), phase, index);
-        }
-        let positions = band.positions_at(0, (0, 0)).unwrap();
-        assert_eq!(
-            positions.phase_positions(band.epoch, 4),
-            [Some((1, 0)), Some((0, 3)), Some((1, 1))]
-        );
-    }
-
-    #[test]
-    fn intersection_visits_only_the_recorded_sparse_phases() {
-        let mut state = TrajectoryState::new((8, 8), 2, 1, 8).unwrap();
-        let source_index = temporal_grid_index(state.width8, state.height8, 1, 2).unwrap();
-        state.whole_band().unwrap();
-        state.scratch.positions[source_index] = TrajectoryPositions::Multiple {
-            phases: [source_index as u32 - 1, 0, source_index as u32 + 1],
-            mask: 0b101,
-            epoch: state.scratch.epoch,
-        };
-        state.set_trajectory_cell(0, 0, 0, MotionVector { row: 4, col: 8 });
-        state.set_trajectory_cell(0, 1, 1, MotionVector { row: 8, col: 16 });
-        state.set_trajectory_cell(0, 1, 3, MotionVector { row: 24, col: 32 });
-
-        state
-            .whole_band()
-            .unwrap()
-            .check_intersection(0, Some(1), 1, 2, MotionVector::ZERO);
-
-        assert_eq!(state.trajectory_cell(1, 0, 0), None);
-        assert_eq!(
-            state.trajectory_cell(1, 1, 1),
-            Some(MotionVector { row: 8, col: 16 })
-        );
-        assert_eq!(
-            state.trajectory_cell(1, 1, 3),
-            Some(MotionVector { row: 24, col: 32 })
-        );
-    }
-
-    #[test]
-    fn trajectory_gap_fill_stays_within_tmvp_units() {
-        let mut state = TrajectoryState::new((2, 36), 1, 2, 16).unwrap();
-        state.set_trajectory_cell(0, 0, 14, MotionVector { row: 8, col: 16 });
-        state.set_trajectory_cell(0, 0, 16, MotionVector { row: 24, col: 80 });
-
-        assert_eq!(
-            state.trajectory_cell(0, 0, 15),
-            state.trajectory_cell(0, 0, 14)
-        );
-        assert_eq!(
-            state.trajectory_cell(0, 0, 17),
-            state.trajectory_cell(0, 0, 16)
-        );
-    }
-
-    #[test]
-    fn step_two_trajectory_uses_64_pixel_superblock_units() {
-        let mut state = TrajectoryState::new((2, 36), 1, 2, 8).unwrap();
-        state.set_trajectory_cell(0, 0, 6, MotionVector { row: 8, col: 16 });
-        state.set_trajectory_cell(0, 0, 8, MotionVector { row: 24, col: 80 });
-
-        assert_eq!(
-            state.trajectory_cell(0, 0, 7),
-            state.trajectory_cell(0, 0, 6)
-        );
-        assert_eq!(
-            state.trajectory_cell(0, 0, 9),
-            state.trajectory_cell(0, 0, 8)
-        );
-    }
-
-    #[test]
-    fn gap_cells_average_their_anchor_with_written_unit_neighbours() {
-        let mut state = TrajectoryState::new((8, 36), 1, 2, 16).unwrap();
-        state.set_trajectory_cell(0, 0, 12, MotionVector { row: 8, col: 16 });
-        state.set_trajectory_cell(0, 0, 14, MotionVector { row: 24, col: 80 });
-        state.set_trajectory_cell(0, 2, 12, MotionVector { row: 40, col: 0 });
-
-        assert_eq!(
-            state.trajectory_cell(0, 0, 13),
-            Some(MotionVector { row: 16, col: 48 })
-        );
-        assert_eq!(
-            state.trajectory_cell(0, 1, 12),
-            Some(MotionVector { row: 24, col: 8 })
-        );
-        assert_eq!(
-            state.trajectory_cell(0, 1, 13),
-            Some(MotionVector { row: 24, col: 32 })
-        );
-        assert_eq!(state.trajectory_cell(0, 1, 11), None);
     }
 }
 

@@ -292,33 +292,17 @@ mod tests {
     use crate::bitstream::byte_stream::{UnitBytes, runtime_obus, unit_obus};
     use crate::{DecodeOptions, ExtendedLayerSelection};
     use splot_core::types::ExtendedLayerId;
-
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     #[test]
     fn skipped_leading_layer_retains_each_global_obu_once() {
-        let options = DecodeOptions::default().with_extended_layer_selection(
-            ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(3)),
-        );
+        let options = DecodeOptions::default().with_extended_layer_selection(ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(3)));
         let filter = ActiveLayerFilter::from_options(&options);
-        let unit = UnitBytes::new(
-            vec![
-                1,
-                ObuType::TemporalDelimiter.raw() << 2,
-                1,
-                ObuType::Msdo.raw() << 2,
-                1,
-                ObuType::ClosedLoopKey.raw() << 2,
-            ]
-            .into(),
-            9,
-        );
+        let unit = UnitBytes::new(vec![1, ObuType::TemporalDelimiter.raw() << 2, 1, ObuType::Msdo.raw() << 2, 1, ObuType::ClosedLoopKey.raw() << 2].into(), 9);
         let mut obus = Vec::new();
         runtime_obus(unit_obus(unit.view()), &mut obus).unwrap();
-        assert_eq!(
-            skipped_leading_unit(&filter, &mut obus).unwrap(),
-            Some((true, true))
-        );
-        assert_eq!(obus.len(), 2);
-        assert_eq!(obus[0].offset, ByteOffset::new(10));
-        assert_eq!(obus[1].offset, ByteOffset::new(12));
+        assert_eq!(skipped_leading_unit(&filter, &mut obus).unwrap(), Some((true, true)));
+        assert_eq!((obus.len(), obus[0].offset, obus[1].offset), (2, ByteOffset::new(10), ByteOffset::new(12)));
+    }
     }
 }

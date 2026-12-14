@@ -2,229 +2,136 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use IntraYMode as Y;
 
-fn mode_index(value: usize) -> ModeIndex {
-    ModeIndex::try_new(value).expect("test mode index")
+#[rustfmt::skip]
+const ALL_Y: [Y; 13] = [
+    Y::Dc, Y::Vertical, Y::Horizontal, Y::D45, Y::D135, Y::D113, Y::D157, Y::D203, Y::D67,
+    Y::Smooth, Y::SmoothVertical, Y::SmoothHorizontal, Y::Paeth,
+];
+
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
+
+fn mi(v: usize) -> ModeIndex {
+    ModeIndex::try_new(v).unwrap()
 }
-
-fn joint_mode(value: usize) -> IntraJointMode {
-    IntraJointMode::try_new(value).expect("test joint mode")
+fn jm(v: usize) -> IntraJointMode {
+    IntraJointMode::try_new(v).unwrap()
 }
 
 #[test]
 fn intra_mode_domains_uv_and_txb_skip_contexts() {
-    let modes = [
-        IntraYMode::Dc,
-        IntraYMode::Vertical,
-        IntraYMode::Horizontal,
-        IntraYMode::D45,
-        IntraYMode::D135,
-        IntraYMode::D113,
-        IntraYMode::D157,
-        IntraYMode::D203,
-        IntraYMode::D67,
-        IntraYMode::Smooth,
-        IntraYMode::SmoothVertical,
-        IntraYMode::SmoothHorizontal,
-        IntraYMode::Paeth,
+    #[rustfmt::skip]
+    const LUMA_SKIP: [(u32, u32, bool, bool, usize); 6] = [
+        (0, 0, true, false, 0), (0, 0, false, false, 1), (9, 9, false, false, 5),
+        (1, 2, false, false, 3), (0, 0, true, true, TXB_SKIP_CONTEXTS - 1),
+        (3, 3, false, true, TXB_SKIP_CONTEXTS - 1),
     ];
-    for (v, m) in modes.into_iter().enumerate() {
+    #[rustfmt::skip]
+    const V_SKIP: [(bool, bool, bool, bool, usize); 6] = [
+        (false, false, true, false, 3), (false, false, false, false, 0),
+        (true, false, false, false, 1), (true, true, false, false, 2),
+        (true, true, true, false, 5), (true, true, true, true, 11),
+    ];
+    for (v, m) in ALL_Y.into_iter().enumerate() {
         assert_eq!(m.value(), v);
     }
-    assert_eq!(modes[0].class(), IntraYModeClass::Dc);
-    assert_eq!(modes[4].mode_to_angle(), Some(135));
-    assert_eq!(
-        modes[10].class(),
-        IntraYModeClass::Smooth(IntraSmoothMode::SmoothVertical)
-    );
-    assert_eq!(modes[12].class(), IntraYModeClass::Paeth);
-
-    for value in 0..INTRA_JOINT_MODE_COUNT {
-        assert_eq!(mode_index(value).value(), value);
-        assert_eq!(joint_mode(value).value(), value);
+    eqs! {
+        ALL_Y[0].class() => IntraYModeClass::Dc; ALL_Y[4].mode_to_angle() => Some(135);
+        ALL_Y[10].class() => IntraYModeClass::Smooth(IntraSmoothMode::SmoothVertical);
+        ALL_Y[12].class() => IntraYModeClass::Paeth;
     }
-    assert!(matches!(
-        ModeIndex::try_new(INTRA_JOINT_MODE_COUNT),
-        Err(IntraModeStateError::InvalidModeIndex { value: 61 })
-    ));
-    assert!(matches!(
-        IntraJointMode::try_new(INTRA_JOINT_MODE_COUNT),
-        Err(IntraModeStateError::InvalidJointMode { value: 61 })
-    ));
-
-    for (mode, expected) in [
-        (IntraYMode::Dc, 0),
-        (IntraYMode::Vertical, 1),
-        (IntraYMode::D67, 1),
-        (IntraYMode::Paeth, 0),
-    ] {
-        assert_eq!(uv_mode_ctx(mode), expected);
+    ok! {
+        (0..INTRA_JOINT_MODE_COUNT).all(|v| mi(v).value() == v && jm(v).value() == v);
+        matches!(ModeIndex::try_new(INTRA_JOINT_MODE_COUNT), Err(IntraModeStateError::InvalidModeIndex { value: 61 }));
+        matches!(IntraJointMode::try_new(INTRA_JOINT_MODE_COUNT), Err(IntraModeStateError::InvalidJointMode { value: 61 }));
     }
-
-    for (a, l, fill, fsc, expected) in [
-        (0, 0, true, false, 0),
-        (0, 0, false, false, 1),
-        (9, 9, false, false, 5),
-        (1, 2, false, false, 3),
-        (0, 0, true, true, TXB_SKIP_CONTEXTS - 1),
-        (3, 3, false, true, TXB_SKIP_CONTEXTS - 1),
-    ] {
-        assert_eq!(txb_skip_ctx_luma(a, l, fill, fsc), expected);
+    for (m, e) in [(Y::Dc, 0), (Y::Vertical, 1), (Y::D67, 1), (Y::Paeth, 0)] {
+        assert_eq!(uv_mode_ctx(m), e);
     }
-    for (a, l, larger, u_eob, expected) in [
-        (false, false, true, false, 3),
-        (false, false, false, false, 0),
-        (true, false, false, false, 1),
-        (true, true, false, false, 2),
-        (true, true, true, false, 5),
-        (true, true, true, true, 11),
-    ] {
-        assert_eq!(v_txb_skip_ctx(a, l, larger, u_eob), expected);
+    for (a, l, fill, fsc, e) in LUMA_SKIP {
+        assert_eq!(txb_skip_ctx_luma(a, l, fill, fsc), e);
+    }
+    for (a, l, lg, u, e) in V_SKIP {
+        assert_eq!(v_txb_skip_ctx(a, l, lg, u), e);
     }
 }
 
 #[test]
 fn chroma_mode_resolution_covers_follow_explicit_and_full_domain() {
-    use IntraYMode as Y;
     use SupportedChromaMode as C;
-    for (y, uv, exp_raw, exp_mode) in [
-        (Y::D135, 0, Y::D135.value() as u8, C::D135Follow),
-        (Y::D113, 0, Y::D113.value() as u8, C::D113Follow),
-        (Y::D157, 0, Y::D157.value() as u8, C::D157Follow),
-        (Y::D203, 0, Y::D203.value() as u8, C::D203Follow),
-        (Y::D67, 0, Y::D67.value() as u8, C::D67Follow),
-        (Y::Vertical, 0, Y::Vertical.value() as u8, C::VerticalFollow),
-        (
-            Y::Horizontal,
-            0,
-            Y::Horizontal.value() as u8,
-            C::HorizontalFollow,
-        ),
-        (Y::Horizontal, 9, Y::D67.value() as u8, C::D67),
-        (Y::Dc, 8, Y::D135.value() as u8, C::D135),
-        (Y::Dc, 12, Y::D203.value() as u8, C::D203),
-        (Y::D67, 12, Y::D203.value() as u8, C::D203),
-        (Y::Dc, 11, Y::D157.value() as u8, C::D157),
-        (Y::Dc, 4, Y::Paeth.value() as u8, C::Paeth),
-        (Y::D45, 5, Y::Paeth.value() as u8, C::Paeth),
-        (Y::Dc, 6, Y::Horizontal.value() as u8, C::Horizontal),
-    ] {
-        assert_eq!(get_intra_uv_mode_set(y, uv), Some(exp_raw));
-        assert_eq!(resolve_chroma_mode(y, uv).map(|(_, m)| m), Some(exp_mode));
+    #[rustfmt::skip]
+    const MAP: [(Y, u8, Y, C); 15] = [
+        (Y::D135, 0, Y::D135, C::D135Follow), (Y::D113, 0, Y::D113, C::D113Follow),
+        (Y::D157, 0, Y::D157, C::D157Follow), (Y::D203, 0, Y::D203, C::D203Follow),
+        (Y::D67, 0, Y::D67, C::D67Follow), (Y::Vertical, 0, Y::Vertical, C::VerticalFollow),
+        (Y::Horizontal, 0, Y::Horizontal, C::HorizontalFollow), (Y::Horizontal, 9, Y::D67, C::D67),
+        (Y::Dc, 8, Y::D135, C::D135), (Y::Dc, 12, Y::D203, C::D203), (Y::D67, 12, Y::D203, C::D203),
+        (Y::Dc, 11, Y::D157, C::D157), (Y::Dc, 4, Y::Paeth, C::Paeth),
+        (Y::D45, 5, Y::Paeth, C::Paeth), (Y::Dc, 6, Y::Horizontal, C::Horizontal),
+    ];
+    #[rustfmt::skip]
+    const EX: [(Y, u8, C); 5] = [
+        (Y::D135, 1, C::Dc), (Y::Vertical, 1, C::Dc), (Y::Dc, 0, C::Dc),
+        (Y::Dc, 1, C::Smooth), (Y::Dc, 5, C::Vertical),
+    ];
+    for (y, uv, raw, mode) in MAP {
+        eqs! { get_intra_uv_mode_set(y, uv) => Some(raw.value() as u8); resolve_chroma_mode(y, uv).map(|(_, m)| m) => Some(mode); }
     }
-    for (y, uv, exp) in [
-        (Y::D135, 1, C::Dc),
-        (Y::Vertical, 1, C::Dc),
-        (Y::Dc, 0, C::Dc),
-        (Y::Dc, 1, C::Smooth),
-        (Y::Dc, 5, C::Vertical),
-    ] {
+    for (y, uv, exp) in EX {
         assert_eq!(resolve_chroma_mode(y, uv).map(|(_, m)| m), Some(exp));
     }
-    let all_y = [
-        Y::Dc,
-        Y::Vertical,
-        Y::Horizontal,
-        Y::D45,
-        Y::D135,
-        Y::D113,
-        Y::D157,
-        Y::D203,
-        Y::D67,
-        Y::Smooth,
-        Y::SmoothVertical,
-        Y::SmoothHorizontal,
-        Y::Paeth,
-    ];
-    for y in all_y {
+    for y in ALL_Y {
         for uv in 0..13u8 {
-            assert!(get_intra_uv_mode_set(y, uv).is_some());
-            assert!(resolve_chroma_mode(y, uv).is_some());
+            ok! { get_intra_uv_mode_set(y, uv).is_some(); resolve_chroma_mode(y, uv).is_some(); }
         }
     }
 }
 
 #[test]
 fn y_mode_reconstruction_and_neighbour_reordering() {
-    for (idx, exp_y, exp_delta, exp_joint) in [
-        (5, IntraYMode::Vertical, 0, Some(22)),
-        (6, IntraYMode::Horizontal, 0, Some(50)),
-        (9, IntraYMode::D113, 0, Some(29)),
-        (10, IntraYMode::D135, 0, None),
-        (13, IntraYMode::Vertical, -2, Some(20)),
-        (44, IntraYMode::D203, 1, Some(58)),
-    ] {
-        let r = reconstruct_y_mode_top_left(mode_index(idx)).unwrap();
-        assert_eq!((r.y_mode, r.angle_delta_y), (exp_y, exp_delta));
-        if let Some(j) = exp_joint {
+    #[rustfmt::skip]
+    const TOP: [(usize, Y, i8, Option<usize>); 6] = [
+        (5, Y::Vertical, 0, Some(22)), (6, Y::Horizontal, 0, Some(50)), (9, Y::D113, 0, Some(29)),
+        (10, Y::D135, 0, None), (13, Y::Vertical, -2, Some(20)), (44, Y::D203, 1, Some(58)),
+    ];
+    #[rustfmt::skip]
+    const WH: [(usize, usize, usize, Y); 5] = [
+        (1, 4, 18, Y::D67), (4, 1, 18, Y::D67), (1, 1, 22, Y::Vertical),
+        (1, 2, 22, Y::Vertical), (2, 1, 22, Y::Vertical),
+    ];
+    for (idx, ey, ed, ej) in TOP {
+        let r = reconstruct_y_mode_top_left(mi(idx)).unwrap();
+        eqs! { (r.y_mode, r.angle_delta_y) => (ey, ed); }
+        if let Some(j) = ej {
             assert_eq!(r.intra_joint_mode.value(), j);
         }
     }
-    for offset in 0..MODE_OFFSET_COUNT {
-        let r = reconstruct_y_mode_top_left(mode_index(
-            usize::from(MODE_INDEX_COUNT - 1) + usize::from(offset),
-        ))
-        .unwrap();
+    for off in 0..MODE_OFFSET_COUNT {
+        let idx = usize::from(MODE_INDEX_COUNT - 1) + usize::from(off);
+        let r = reconstruct_y_mode_top_left(mi(idx)).unwrap();
         assert!((-MAX_ANGLE_DELTA..=MAX_ANGLE_DELTA).contains(&r.angle_delta_y));
     }
-
-    let r1 = reconstruct_y_mode_with_neighbours(
-        mode_index(5),
-        [joint_mode(36), IntraJointMode::DC],
-        16,
-        16,
-    )
-    .unwrap();
-    assert_eq!(
-        (r1.intra_joint_mode.value(), r1.y_mode, r1.angle_delta_y),
-        (36, IntraYMode::D135, 0)
-    );
-    let r2 =
-        reconstruct_y_mode_with_neighbours(mode_index(6), [joint_mode(36), joint_mode(36)], 16, 16)
-            .unwrap();
-    assert_eq!(r2.intra_joint_mode.value(), 35);
-    let r3 = reconstruct_y_mode_with_neighbours(
-        mode_index(6),
-        [joint_mode(36), IntraJointMode::DC],
-        2,
-        2,
-    )
-    .unwrap();
-    assert_eq!(
-        (r3.intra_joint_mode.value(), r3.y_mode),
-        (22, IntraYMode::Vertical)
-    );
-
-    for (w, h, exp_joint, exp_y) in [
-        (1usize, 4usize, 18, IntraYMode::D67),
-        (4, 1, 18, IntraYMode::D67),
-        (1, 1, 22, IntraYMode::Vertical),
-        (1, 2, 22, IntraYMode::Vertical),
-        (2, 1, 22, IntraYMode::Vertical),
-    ] {
-        let r = reconstruct_y_mode_with_neighbours(
-            mode_index(5),
-            [joint_mode(18), joint_mode(19)],
-            w,
-            h,
-        )
-        .unwrap();
-        assert_eq!((r.intra_joint_mode.value(), r.y_mode), (exp_joint, exp_y));
+    let rec = |idx, n, w, h| reconstruct_y_mode_with_neighbours(mi(idx), n, w, h).unwrap();
+    let r1 = rec(5, [jm(36), IntraJointMode::DC], 16, 16);
+    let r3 = rec(6, [jm(36), IntraJointMode::DC], 2, 2);
+    eqs! {
+        (r1.intra_joint_mode.value(), r1.y_mode, r1.angle_delta_y) => (36, Y::D135, 0);
+        rec(6, [jm(36), jm(36)], 16, 16).intra_joint_mode.value() => 35;
+        (r3.intra_joint_mode.value(), r3.y_mode) => (22, Y::Vertical);
     }
-
+    for (w, h, ej, ey) in WH {
+        let r = rec(5, [jm(18), jm(19)], w, h);
+        eqs! { (r.intra_joint_mode.value(), r.y_mode) => (ej, ey); }
+    }
     for mode in 0..INTRA_JOINT_MODE_COUNT {
         for left in 0..INTRA_JOINT_MODE_COUNT {
             for above in 0..INTRA_JOINT_MODE_COUNT {
                 for (w, h) in [(1, 1), (2, 2), (16, 16)] {
-                    assert!(
-                        reconstruct_y_mode_with_neighbours(
-                            mode_index(mode),
-                            [joint_mode(left), joint_mode(above)],
-                            w,
-                            h,
-                        )
-                        .is_ok()
-                    );
+                    let r =
+                        reconstruct_y_mode_with_neighbours(mi(mode), [jm(left), jm(above)], w, h);
+                    assert!(r.is_ok());
                 }
             }
         }

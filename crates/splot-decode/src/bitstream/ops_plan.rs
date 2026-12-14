@@ -167,58 +167,46 @@ ops_fns! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+
     #[test]
-    fn tracker_clears_a_cancelled_local_selection() {
-        let stream = include_bytes!(
+    fn tracker_local_cancel_and_inherited_global_membership() {
+        const STREAM: &[u8] = include_bytes!(
             "../../../../tests/conformance/vectors/valid/syn-msdo-ops-random-access.obu"
         );
-        let obus = splot_core::annexb::parse_annex_b_obus(stream).unwrap();
-        let x3 = ExtendedLayerId::from_bits(3);
-        let mut tracker = OperatingPointTracker::new(OperatingPointSelection::Local {
+        let obus = splot_core::annexb::parse_annex_b_obus(STREAM).unwrap();
+        let (x3, x7) = (ExtendedLayerId::from_bits(3), ExtendedLayerId::from_bits(7));
+        let (m0, t0) = (EmbeddedLayerId::BASE, TemporalLayerId::BASE);
+        let lsel = OperatingPointSelection::Local {
             xlayer_id: x3,
             ops_id: 2,
             op_index: 0,
-        })
-        .unwrap();
-        let membership = |t: &OperatingPointTracker| {
-            t.contains(x3, EmbeddedLayerId::BASE, TemporalLayerId::BASE)
         };
-        assert_eq!(membership(&tracker), None);
-        tracker.observe(&obus[4]).unwrap();
-        assert_eq!(membership(&tracker), Some(true));
-        let cancel = ObuEnvelope {
+        let mut loc = OperatingPointTracker::new(lsel).unwrap();
+        eqs! { loc.contains(x3, m0, t0) => None; }
+        loc.observe(&obus[4]).unwrap();
+        eqs! { loc.contains(x3, m0, t0) => Some(true); }
+        loc.observe(&ObuEnvelope {
             payload: &[0x10, 0x40],
             ..obus[4]
-        };
-        tracker.observe(&cancel).unwrap();
-        assert_eq!(membership(&tracker), None);
-    }
-    #[test]
-    fn tracker_resolves_inherited_global_membership_from_stream() {
-        let stream = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/syn-msdo-ops-random-access.obu"
-        );
-        let obus = splot_core::annexb::parse_annex_b_obus(stream).unwrap();
-        let selection = OperatingPointSelection::Global {
+        })
+        .unwrap();
+        eqs! { loc.contains(x3, m0, t0) => None; }
+        let gsel = OperatingPointSelection::Global {
             ops_id: 1,
             op_index: 0,
         };
-        let mut tracker = OperatingPointTracker::new(selection).unwrap();
-        let x3 = ExtendedLayerId::from_bits(3);
-        let x7 = ExtendedLayerId::from_bits(7);
-        let m0 = EmbeddedLayerId::BASE;
-        let t0 = TemporalLayerId::BASE;
-        assert_eq!(tracker.contains(x3, m0, t0), None);
-        tracker.observe(&obus[3]).unwrap();
-        assert_eq!(tracker.contains(x3, m0, t0), None);
-        tracker.observe(&obus[2]).unwrap();
-        assert_eq!(tracker.contains(x3, m0, t0), Some(true));
-        assert_eq!(tracker.contains(x7, m0, t0), Some(true));
-        assert_eq!(tracker.contains(GLOBAL_XLAYER_ID, m0, t0), Some(false));
-        assert_eq!(
-            tracker.contains(x3, EmbeddedLayerId::from_bits(1), t0),
-            Some(false)
-        );
-        assert_eq!(tracker.unavailable_reason(), None);
+        let mut glb = OperatingPointTracker::new(gsel).unwrap();
+        eqs! { glb.contains(x3, m0, t0) => None; }
+        glb.observe(&obus[3]).unwrap();
+        eqs! { glb.contains(x3, m0, t0) => None; }
+        glb.observe(&obus[2]).unwrap();
+        eqs! {
+            glb.contains(x3, m0, t0) => Some(true); glb.contains(x7, m0, t0) => Some(true);
+            glb.contains(GLOBAL_XLAYER_ID, m0, t0) => Some(false);
+            glb.contains(x3, EmbeddedLayerId::from_bits(1), t0) => Some(false);
+            glb.unavailable_reason() => None;
+        }
     }
 }

@@ -615,524 +615,164 @@ inter_fns! {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::{TileCommit, project_temporal_band, safe_deblock_mi_end, take_active_commit};
     use crate::prediction::inter::MotionFieldLayout;
     use parking_lot::Mutex;
+    use std::sync::Arc;
 
-    #[test]
-    fn scheduled_reference_identity_retires_handles_before_reuse() -> crate::Result<()> {
-        let mut workspace = super::ScheduledTileWorkspace::<u8>::default();
-        let mut reference = super::InterReferenceState::with_slot_count(1)?;
-        let info = splot_recon::DecodedFrameInfo::new(
-            splot_recon::OutputIndex::new(0),
-            splot_recon::BitDepth::Eight,
-            splot_recon::PixelFormat::Monochrome,
-            splot_recon::PlaneSize::new(8, 8)?,
-            splot_recon::PlaneRect::new(0, 0, 8, 8)?,
-        )?;
-        let (slot, writer) = crate::pipeline::inflight::RefFrameSlot::<u8>::pending(info)?;
-        drop(writer);
-        reference.put(splot_recon::ReferenceSlot::new(0)?, slot.share())?;
-        assert!(!slot.is_sole_handle());
-        reference.header_state.slots[0] = splot_core::headers::frame::RefSlotState::Valid(
-            splot_core::headers::frame::RefSlotFacts::minimal(8, 8, 0),
-        );
-        let layout = super::MotionFieldLayout::new(2, 2, 16)
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        let handle = super::MotionFieldHandle::pending_with_layout(layout);
-        reference
-            .ref_motion_fields
-            .push(Some(handle.clone()))
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        assert_eq!(handle.owner_count(), 2);
-        let reference = Arc::new(reference);
-        let identity = Arc::as_ptr(&reference);
-        workspace.reference = Some(reference);
+    macro_rules! helpers { ($($item:item)*) => { $($item)* }; }
+    macro_rules! test_fns { ($(fn $n:ident() $(-> $r:ty)? $b:block)*) => { $(#[test] fn $n() $(-> $r)? $b)* }; }
 
-        let held = Arc::clone(
-            workspace
-                .reference
-                .as_ref()
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?,
-        );
-        assert!(!workspace.retire_reference_handles());
-        assert_eq!(held.header_state.active_len(), 1);
-        drop(held);
-
-        assert!(workspace.retire_reference_handles());
-        let retired = workspace
-            .reference
-            .as_ref()
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        assert_eq!(Arc::as_ptr(retired), identity);
-        assert!(retired.frame(splot_recon::ReferenceSlot::new(0)?).is_none());
-        assert!(retired.frame_info(0).is_none());
-        assert!(retired.ref_motion_fields.is_empty());
-        assert_eq!(handle.owner_count(), 1);
-        assert!(slot.is_sole_handle());
-        Ok(())
-    }
-
-    #[test]
-    fn scheduled_row_slots_survive_retirement_and_smaller_tiles() -> crate::Result<()> {
-        let mut batches = Vec::new();
-        super::reset_batches::<u8>(&mut batches, super::superblock_row_batches(65, 8, 4))?;
-        let storage = batches.as_ptr();
-        let rows: Vec<_> = batches
-            .iter_mut()
-            .map(|b| b.rows.get_mut().as_ptr())
-            .collect();
-        for units in [65, 3, 65] {
-            let active: Vec<_> = super::superblock_row_batches(units, 8, 4).collect();
-            let count =
-                super::reset_batches(&mut batches, super::superblock_row_batches(units, 8, 4))?;
-            assert_eq!(count, active.len());
-            assert_eq!(batches.as_ptr(), storage);
-            assert_eq!(batches.len(), rows.len());
-            for ((batch, range), &ptr) in batches.iter_mut().zip(active).zip(&rows) {
-                assert_eq!(batch.range, range);
-                assert!(batch.bounds.get().is_none());
-                batch
-                    .bounds
-                    .set(super::row_gate::RowReferenceBounds::default())
-                    .unwrap();
-                let held = batch.rows.get_mut();
-                assert!(held.is_empty());
-                assert_eq!(held.as_ptr(), ptr);
-                assert!(held.capacity() >= range.len());
-                held.push(super::ScheduledRow {
-                    row: super::ReconRow::default(),
-                    surface: None,
-                    surface_written: false,
-                });
-            }
-            super::retire_batches(&mut batches[..count]);
+    helpers! {
+        struct TemporalCase {
+            plan: super::TemporalBandPlan, temporal: super::TemporalMvContext,
+            fields: Vec<Option<super::MotionFieldHandle>>, source: super::TemporalMotionField,
         }
-        Ok(())
-    }
-
-    struct TemporalProjectionCase {
-        plan: super::TemporalBandPlan,
-        temporal: super::TemporalMvContext,
-        fields: Vec<Option<super::MotionFieldHandle>>,
-        source: super::TemporalMotionField,
-    }
-
-    fn temporal_projection_case() -> Result<TemporalProjectionCase, &'static str> {
-        let target_layout = MotionFieldLayout::new(16, 16, 16).ok_or("valid layout")?;
-        let source =
-            super::TemporalMotionField::new_with_metadata(16, 16, true, (64, 64), &[Some(3)])
-                .ok_or("valid source field")?;
-        let other =
-            super::TemporalMotionField::new_with_metadata(16, 16, true, (64, 64), &[Some(1)])
-                .ok_or("valid other field")?;
-        let metadata = vec![Some(source.metadata()), Some(other.metadata())];
-        let layouts = vec![Some(source.layout()), Some(other.layout())];
-        let mut temporal = super::TemporalMvContext::empty();
-        let mut ref_state = splot_core::headers::frame::ReferenceHeaderState::empty(2);
-        ref_state.slots[0] = splot_core::headers::frame::RefSlotState::Valid(
-            splot_core::headers::frame::RefSlotFacts::minimal(64, 64, 1),
-        );
-        ref_state.slots[1] = splot_core::headers::frame::RefSlotState::Valid(
-            splot_core::headers::frame::RefSlotFacts::minimal(64, 64, 3),
-        );
-        let plan = temporal
-            .begin_banded_refresh(
-                target_layout,
-                2,
-                super::TemporalProjectionConfig {
-                    frame_size: (64, 64),
-                    step: 1,
-                    unit_size8: 8,
-                    enable_tip: true,
-                    enable_trajectory: false,
-                    reduced: true,
-                    bru_ref: None,
-                },
-                &[0, 1],
-                &ref_state,
-                &metadata,
-                &layouts,
-                None,
-                false,
-                false,
-            )
-            .ok_or("valid banded plan")?;
-        if !plan.requirements(0).eq([(0, 0)]) {
-            return Err("expected one source-band requirement");
+        fn temporal_case() -> Result<TemporalCase, &'static str> {
+            let layout = MotionFieldLayout::new(16, 16, 16).ok_or("layout")?;
+            let source = super::TemporalMotionField::new_with_metadata(16, 16, true, (64, 64), &[Some(3)]).ok_or("src")?;
+            let other = super::TemporalMotionField::new_with_metadata(16, 16, true, (64, 64), &[Some(1)]).ok_or("other")?;
+            let (meta, lays) = (vec![Some(source.metadata()), Some(other.metadata())], vec![Some(source.layout()), Some(other.layout())]);
+            let mut temporal = super::TemporalMvContext::empty();
+            let mut rs = splot_core::headers::frame::ReferenceHeaderState::empty(2);
+            for (i, oh) in [(0, 1), (1, 3)] { rs.slots[i] = splot_core::headers::frame::RefSlotState::Valid(splot_core::headers::frame::RefSlotFacts::minimal(64, 64, oh)); }
+            let cfg = super::TemporalProjectionConfig { frame_size: (64, 64), step: 1, unit_size8: 8, enable_tip: true, enable_trajectory: false, reduced: true, bru_ref: None };
+            let plan = temporal.begin_banded_refresh(layout, 2, cfg, &[0, 1], &rs, &meta, &lays, None, false, false).ok_or("plan")?;
+            if !plan.requirements(0).eq([(0, 0)]) { return Err("expected one source-band requirement"); }
+            let handle = super::MotionFieldHandle::pending_with_layout(source.layout());
+            handle.publish_metadata(source.metadata());
+            Ok(TemporalCase { plan, temporal, fields: vec![Some(handle)], source })
         }
-        let handle = super::MotionFieldHandle::pending_with_layout(source.layout());
-        handle.publish_metadata(source.metadata());
-        Ok(TemporalProjectionCase {
-            plan,
-            temporal,
-            fields: vec![Some(handle)],
-            source,
-        })
+        fn frontier(done: usize, per_row: usize, sb_h4: usize, mi_rows: usize, terminal: bool) -> Option<usize> {
+            safe_deblock_mi_end(done, per_row, sb_h4, mi_rows, terminal).map(core::num::NonZeroUsize::get)
+        }
     }
 
-    #[test]
-    fn pending_reference_motion_band_is_a_scheduling_invariant() -> Result<(), &'static str> {
-        let TemporalProjectionCase {
-            plan,
-            temporal,
-            fields,
-            ..
-        } = temporal_projection_case()?;
-
-        let Err(error) = crate::test_support::with_auto_backend!(backend => {
-            project_temporal_band(backend, &plan, &temporal, &fields, 0)
-        }) else {
-            return Err("pending publication must fail");
-        };
-
-        assert!(matches!(
-            error,
-            crate::DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
+    test_fns! {
+        fn every_frontier_link_is_handed_over_exactly_once_in_order() {
+            for (uc, upr) in [(136usize, 15usize), (135, 15), (9, 3), (1, 1), (7, 4)] {
+                let (rows, mut handed) = (uc.div_ceil(upr).max(1), 0);
+                for done in 1..=uc {
+                    let closed = super::closed_frontier_rows(done, uc, upr, rows);
+                    assert!(closed >= handed && closed <= rows);
+                    handed = closed;
+                }
+                assert_eq!(handed, rows);
             }
-        ));
-        assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
-        Ok(())
-    }
+            assert_eq!((super::closed_frontier_rows(135, 136, 15, 10), super::closed_frontier_rows(136, 136, 15, 10)), (9, 10));
+        }
 
-    #[test]
-    fn failed_reference_motion_band_is_a_typed_dependency_error() -> Result<(), &'static str> {
-        let TemporalProjectionCase {
-            plan,
-            temporal,
-            fields,
-            ..
-        } = temporal_projection_case()?;
-        let handle = fields[0].as_ref().ok_or("reference handle")?;
-        handle.fail();
+        fn scheduled_retirement_batches_frontiers_and_motion_guards() -> Result<(), Box<dyn std::error::Error>> {
+            let mut ws = super::ScheduledTileWorkspace::<u8>::default();
+            let mut reference = super::InterReferenceState::with_slot_count(1)?;
+            let info = splot_recon::DecodedFrameInfo::new(splot_recon::OutputIndex::new(0), splot_recon::BitDepth::Eight, splot_recon::PixelFormat::Monochrome, splot_recon::PlaneSize::new(8, 8)?, splot_recon::PlaneRect::new(0, 0, 8, 8)?)?;
+            let (slot, writer) = crate::pipeline::inflight::RefFrameSlot::<u8>::pending(info)?;
+            drop(writer);
+            reference.put(splot_recon::ReferenceSlot::new(0)?, slot.share())?;
+            assert!(!slot.is_sole_handle());
+            reference.header_state.slots[0] = splot_core::headers::frame::RefSlotState::Valid(splot_core::headers::frame::RefSlotFacts::minimal(8, 8, 0));
+            let layout = MotionFieldLayout::new(2, 2, 16).ok_or("layout")?;
+            let handle = super::MotionFieldHandle::pending_with_layout(layout);
+            reference.ref_motion_fields.push(Some(handle.clone())).ok_or("push")?;
+            assert_eq!(handle.owner_count(), 2);
+            let reference = Arc::new(reference);
+            let id = Arc::as_ptr(&reference);
+            ws.reference = Some(reference);
+            let held = Arc::clone(ws.reference.as_ref().ok_or("ref")?);
+            assert!(!ws.retire_reference_handles() && held.header_state.active_len() == 1);
+            drop(held);
+            assert!(ws.retire_reference_handles());
+            let ret = ws.reference.as_ref().ok_or("ret")?;
+            assert_eq!((Arc::as_ptr(ret), handle.owner_count()), (id, 1));
+            assert!(ret.frame(splot_recon::ReferenceSlot::new(0)?).is_none() && ret.frame_info(0).is_none() && ret.ref_motion_fields.is_empty() && slot.is_sole_handle());
 
-        let Err(error) = crate::test_support::with_auto_backend!(backend => {
-            project_temporal_band(backend, &plan, &temporal, &fields, 0)
-        }) else {
-            return Err("failed publication must fail");
-        };
+            let mut batches = Vec::new();
+            super::reset_batches::<u8>(&mut batches, super::superblock_row_batches(65, 8, 4))?;
+            let storage = batches.as_ptr();
+            let rows: Vec<_> = batches.iter_mut().map(|b| b.rows.get_mut().as_ptr()).collect();
+            for units in [65, 3, 65] {
+                let active: Vec<_> = super::superblock_row_batches(units, 8, 4).collect();
+                let count = super::reset_batches(&mut batches, super::superblock_row_batches(units, 8, 4))?;
+                assert_eq!((count, batches.as_ptr(), batches.len()), (active.len(), storage, rows.len()));
+                for ((b, range), &ptr) in batches.iter_mut().zip(active).zip(&rows) {
+                    assert!(b.range == range && b.bounds.get().is_none());
+                    b.bounds.set(super::row_gate::RowReferenceBounds::default()).unwrap();
+                    let held = b.rows.get_mut();
+                    assert!(held.is_empty() && held.as_ptr() == ptr && held.capacity() >= range.len());
+                    held.push(super::ScheduledRow { row: super::ReconRow::default(), surface: None, surface_written: false });
+                }
+                super::retire_batches(&mut batches[..count]);
+            }
 
-        assert!(matches!(
-            error,
-            crate::DecodeError::ReferenceState {
-                source: crate::DecodeReferenceStateError::MissingMotionFieldBandPublication {
-                    slot: 0,
-                    band: 0
+            let tc1 = temporal_case()?;
+            let err1 = crate::test_support::with_auto_backend!(b => project_temporal_band(b, &tc1.plan, &tc1.temporal, &tc1.fields, 0)).unwrap_err();
+            assert!(matches!(err1, crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState }) && crate::DecodeDiagnosticReport::from_decode_error(&err1).is_none());
+
+            let tc2 = temporal_case()?;
+            tc2.fields[0].as_ref().ok_or("h")?.fail();
+            let err2 = crate::test_support::with_auto_backend!(b => project_temporal_band(b, &tc2.plan, &tc2.temporal, &tc2.fields, 0)).unwrap_err();
+            assert!(matches!(err2, crate::DecodeError::ReferenceState { source: crate::DecodeReferenceStateError::MissingMotionFieldBandPublication { slot: 0, band: 0 } }) && crate::DecodeDiagnosticReport::from_decode_error(&err2).is_none());
+
+            let tc3 = temporal_case()?;
+            let h3 = tc3.fields[0].as_ref().ok_or("h")?;
+            h3.publish(tc3.source);
+            h3.fail();
+            assert!(matches!(h3.band_publication(0), Some(Some(_))));
+            crate::test_support::with_auto_backend!(b => project_temporal_band(b, &tc3.plan, &tc3.temporal, &tc3.fields, 0))?;
+            let mut again = false;
+            crate::test_support::with_auto_backend!(b => tc3.plan.project(b, &tc3.temporal, 0, |_, _| { again = true; None }))?;
+            assert!(!again);
+
+            let holder = Mutex::new(None::<TileCommit<u8>>);
+            let cerr = take_active_commit(&holder).err().ok_or("commit")?;
+            assert!(matches!(cerr, crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState }) && crate::DecodeDiagnosticReport::from_decode_error(&cerr).is_none());
+
+            for (bad, rr, rc) in [(true, 1..1, 0..1), (false, 0..8, 0..8)] {
+                let field = super::TemporalMotionField::new(8, 8).ok_or("mf")?;
+                let mh = super::MotionFieldHandle::pending_with_layout(field.layout());
+                mh.publish_metadata(field.metadata());
+                let obs = mh.clone();
+                let res = super::prepare_scheduled_motion(&mut super::ScheduledTileWorkspace::<u8>::default(), &[super::GeometryTile { tile_offset: super::ByteOffset::new(0), mi_rows: rr, mi_cols: rc }], 16, field, 0, 1, &mh);
+                if bad {
+                    assert!(matches!(res, Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileConstructionState })) && obs.band(0).is_none() && obs.field().is_none());
+                } else {
+                    res?;
+                    assert!(obs.band(0).is_some() && obs.field().is_some());
                 }
             }
-        ));
-        assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
-        Ok(())
-    }
 
-    #[test]
-    fn published_reference_motion_band_survives_failure_and_projects() -> Result<(), &'static str> {
-        let TemporalProjectionCase {
-            plan,
-            temporal,
-            fields,
-            source,
-        } = temporal_projection_case()?;
-        let handle = fields[0].as_ref().ok_or("reference handle")?;
-        handle.publish(source);
-        handle.fail();
-
-        assert!(matches!(handle.band_publication(0), Some(Some(_))));
-        crate::test_support::with_auto_backend!(backend => {
-            project_temporal_band(backend, &plan, &temporal, &fields, 0)
-        })
-        .map_err(|_| "published band must project")?;
-        let mut read_again = false;
-        crate::test_support::with_auto_backend!(backend => {
-            plan.project(backend, &temporal, 0, |_, _| {
-                read_again = true;
-                None
-            })
-        })
-        .map_err(|_| "resuming resolution must reuse its projection")?;
-        assert!(!read_again);
-        Ok(())
-    }
-
-    #[test]
-    fn missing_active_commit_is_a_typed_scheduling_invariant() -> Result<(), &'static str> {
-        let holder = Mutex::new(None::<TileCommit<u8>>);
-
-        let error = take_active_commit(&holder)
-            .err()
-            .ok_or("missing commit state must fail")?;
-
-        assert!(matches!(
-            error,
-            crate::DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
+            for (done, exp) in [None, Some(10), Some(26), Some(42)].into_iter().enumerate() { assert_eq!(frontier(done, 1, 16, 64, false), exp); }
+            assert_eq!(frontier(4, 1, 16, 64, true), Some(64));
+            for done in 0..3 { assert_eq!(frontier(done, 3, 16, 64, false), None); }
+            for done in 3..6 { assert_eq!(frontier(done, 3, 16, 64, false), Some(10)); }
+            for (d, upr, sb, mr, exp) in [(6, 3, 16, 64, Some(26)), (9, 3, 16, 64, Some(42)), (12, 3, 16, 64, Some(58)), (15, 3, 16, 60, Some(54)), (1, 1, 4, 64, None), (2, 1, 4, 64, Some(2))] {
+                assert_eq!(frontier(d, upr, sb, mr, false), exp);
             }
-        ));
-        assert!(crate::DecodeDiagnosticReport::from_decode_error(&error).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn admission_grid_failure_precedes_empty_motion_band_publication() -> Result<(), &'static str> {
-        let field = super::TemporalMotionField::new(8, 8).ok_or("valid motion field")?;
-        let handle = super::MotionFieldHandle::pending_with_layout(field.layout());
-        handle.publish_metadata(field.metadata());
-        let observer = handle.clone();
-
-        let result = super::prepare_scheduled_motion(
-            &mut super::ScheduledTileWorkspace::<u8>::default(),
-            &[super::GeometryTile {
-                tile_offset: super::ByteOffset::new(0),
-                mi_rows: 1..1,
-                mi_cols: 0..1,
-            }],
-            16,
-            field,
-            0,
-            1,
-            &handle,
-        );
-
-        assert!(matches!(
-            result,
-            Err(crate::DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidInterTileConstructionState
-            })
-        ));
-        assert!(observer.band(0).is_none());
-        assert!(observer.field().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn successful_admission_grid_construction_allows_empty_band_publication()
-    -> Result<(), &'static str> {
-        let field = super::TemporalMotionField::new(8, 8).ok_or("valid motion field")?;
-        let handle = super::MotionFieldHandle::pending_with_layout(field.layout());
-        handle.publish_metadata(field.metadata());
-        let observer = handle.clone();
-
-        let _state = super::prepare_scheduled_motion(
-            &mut super::ScheduledTileWorkspace::<u8>::default(),
-            &[super::GeometryTile {
-                tile_offset: super::ByteOffset::new(0),
-                mi_rows: 0..8,
-                mi_cols: 0..8,
-            }],
-            16,
-            field,
-            0,
-            1,
-            &handle,
-        )
-        .map_err(|_| "valid scheduled motion")?;
-
-        assert!(observer.band(0).is_some());
-        assert!(observer.field().is_some());
-        Ok(())
-    }
-
-    fn frontier(
-        completed_units: usize,
-        units_per_row: usize,
-        sb_h4: usize,
-        mi_rows: usize,
-        terminal: bool,
-    ) -> Option<usize> {
-        safe_deblock_mi_end(completed_units, units_per_row, sb_h4, mi_rows, terminal)
-            .map(core::num::NonZeroUsize::get)
-    }
-
-    #[test]
-    fn raw_safe_deblock_frontier_keeps_the_reconstruction_read_lead() {
-        for (completed_units, expected) in
-            [None, Some(10), Some(26), Some(42)].into_iter().enumerate()
-        {
-            assert_eq!(frontier(completed_units, 1, 16, 64, false), expected);
-        }
-        assert_eq!(frontier(4, 1, 16, 64, true), Some(64));
-    }
-
-    #[test]
-    fn wide_frame_frontier_counts_only_complete_superblock_rows() {
-        for completed_units in 0..3 {
-            assert_eq!(frontier(completed_units, 3, 16, 64, false), None);
-        }
-        for completed_units in 3..6 {
-            assert_eq!(frontier(completed_units, 3, 16, 64, false), Some(10));
-        }
-        assert_eq!(frontier(6, 3, 16, 64, false), Some(26));
-        assert_eq!(frontier(9, 3, 16, 64, false), Some(42));
-    }
-
-    #[test]
-    fn frontier_never_reaches_the_frame_bottom_before_terminal_commit() {
-        assert_eq!(frontier(12, 3, 16, 64, false), Some(58));
-        assert_eq!(frontier(15, 3, 16, 60, false), Some(54));
-    }
-
-    #[test]
-    fn short_superblock_rows_keep_a_zero_frontier() {
-        assert_eq!(frontier(1, 1, 4, 64, false), None);
-        assert_eq!(frontier(2, 1, 4, 64, false), Some(2));
-    }
-
-    #[test]
-    fn precompute_batches_never_cross_a_superblock_row() {
-        let batches: Vec<_> = super::superblock_row_batches(35, 15, 4).collect();
-        assert_eq!(
-            batches,
-            vec![
-                0..4,
-                4..8,
-                8..12,
-                12..15,
-                15..19,
-                19..23,
-                23..27,
-                27..30,
-                30..34,
-                34..35,
-            ]
-        );
-        for batch in &batches {
-            assert_eq!(batch.start / 15, (batch.end - 1) / 15);
-        }
-    }
-
-    #[test]
-    fn precompute_batches_split_a_row_by_the_worker_count() {
-        assert_eq!(super::recon_batch_units(15, 4), 4);
-        assert_eq!(super::recon_batch_units(15, 8), 2);
-        assert_eq!(super::recon_batch_units(8, 8), 1);
-        assert_eq!(super::recon_batch_units(5, 8), 1);
-        assert_eq!(super::recon_batch_units(4, 12), 1);
-        assert_eq!(super::recon_batch_units(40, 1), 4);
-        assert_eq!(super::recon_batch_units(0, 0), 1);
-    }
-
-    #[test]
-    fn precompute_batches_cover_every_unit_once_and_in_order() {
-        for units_per_row in 1..8 {
-            for unit_count in 0..24 {
-                let batches: Vec<_> =
-                    super::superblock_row_batches(unit_count, units_per_row, 4).collect();
-                let mut next = 0;
-                for batch in &batches {
-                    assert_eq!(batch.start, next);
-                    assert!(batch.end > batch.start);
-                    assert!(batch.len() <= 4);
-                    next = batch.end;
+            let bs: Vec<_> = super::superblock_row_batches(35, 15, 4).collect();
+            assert_eq!(bs, [0..4, 4..8, 8..12, 12..15, 15..19, 19..23, 23..27, 27..30, 30..34, 34..35]);
+            for b in &bs { assert_eq!(b.start / 15, (b.end - 1) / 15); }
+            for (u, w, exp) in [(15, 4, 4), (15, 8, 2), (8, 8, 1), (5, 8, 1), (4, 12, 1), (40, 1, 4), (0, 0, 1)] { assert_eq!(super::recon_batch_units(u, w), exp); }
+            for upr in 1..8 {
+                for uc in 0..24 {
+                    let mut next = 0;
+                    for b in super::superblock_row_batches(uc, upr, 4) { assert!(b.start == next && b.end > b.start && b.len() <= 4); next = b.end; }
+                    assert_eq!(next, uc);
                 }
-                assert_eq!(next, unit_count);
             }
+
+            let fixture: &[u8] = include_bytes!("../../../../../../../tests/conformance/vectors/valid/syn-orderhint-wrap-64x64.ivf");
+            let (sequence, core) = crate::prediction::inter::test_support::fixture_sequence_and_key_core(fixture);
+            let empty_ref = super::InterReferenceState::<u8>::empty()?;
+            let ref_facts = super::super::FrameRefFacts::new(&core, &empty_ref, &[], 0);
+            let temporal = super::TemporalMvContext::empty();
+            let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?.backend();
+            let (mut scratch, mut block_decoded, mut exp_ord, mut dec_any) = (super::deferred_recon::InterReconScratch::<u8>::default(), super::TileBlockDecodedState::default(), 0, true);
+            let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, 16, 16, 0, false, false, splot_recon::BitDepth::Eight);
+            assert!(super::pixel_commit::replay_recon_row::<u8, false>(backend, &mut super::ReconRow::default(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
+            let mut nonempty = super::ReconRow { ordinal: 1, superblocks: vec![super::ReconSuperblock { origin: [0, 0], entries: 0..0, allow_extra_ibc_range: false, bru_inactive: false }], ..Default::default() };
+            let res = super::pixel_commit::replay_recon_row::<u8, false>(backend, &mut nonempty, &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared);
+            assert!(matches!(res, Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState })));
+            Ok(())
         }
-    }
-
-    #[test]
-    fn every_frontier_link_is_handed_over_exactly_once_in_order() {
-        for (unit_count, units_per_row) in [(136usize, 15usize), (135, 15), (9, 3), (1, 1), (7, 4)]
-        {
-            let frontier_rows = unit_count.div_ceil(units_per_row).max(1);
-            let mut handed = 0;
-            for committed in 1..=unit_count {
-                let closed = super::closed_frontier_rows(
-                    committed,
-                    unit_count,
-                    units_per_row,
-                    frontier_rows,
-                );
-                assert!(closed >= handed, "frontier rows went backwards");
-                assert!(closed <= frontier_rows, "frontier rows overran the chain");
-                handed = closed;
-            }
-            assert_eq!(handed, frontier_rows, "the terminal commit owes every link");
-        }
-    }
-
-    #[test]
-    fn a_trailing_empty_unit_closes_the_last_frontier_link_once() {
-        assert_eq!(super::closed_frontier_rows(135, 136, 15, 10), 9);
-        assert_eq!(super::closed_frontier_rows(136, 136, 15, 10), 10);
-    }
-
-    #[test]
-    fn lent_commit_replays_trailing_empty_unit_and_rejects_nonempty_row_without_workspace() {
-        const FIXTURE: &[u8] = include_bytes!(
-            "../../../../../../../tests/conformance/vectors/valid/syn-orderhint-wrap-64x64.ivf"
-        );
-        let (sequence, core) =
-            crate::prediction::inter::test_support::fixture_sequence_and_key_core(FIXTURE);
-        let reference = super::InterReferenceState::<u8>::empty().expect("refs");
-        let ref_facts = super::super::FrameRefFacts::new(&core, &reference, &[], 0);
-        let temporal = super::TemporalMvContext::empty();
-        let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .expect("backend")
-            .backend();
-        let mut scratch = super::deferred_recon::InterReconScratch::<u8>::default();
-        let mut block_decoded = super::TileBlockDecodedState::default();
-        let mut expected_ordinal = 0;
-        let mut decoded_any = true;
-
-        let shared = super::deferred_recon::ReconShared::new(
-            splot_core::span::ByteOffset::new(0),
-            &temporal,
-            &reference,
-            (&[], &ref_facts),
-            &sequence,
-            &core,
-            16,
-            16,
-            0,
-            false,
-            false,
-            splot_recon::BitDepth::Eight,
-        );
-
-        let mut empty = super::ReconRow::default();
-        let empty_result = super::pixel_commit::replay_recon_row::<u8, false>(
-            backend,
-            &mut empty,
-            &mut expected_ordinal,
-            &mut decoded_any,
-            true,
-            &mut scratch,
-            None,
-            &mut block_decoded,
-            &shared,
-        );
-        assert!(empty_result.is_ok());
-        assert_eq!(expected_ordinal, 1);
-
-        let mut nonempty = super::ReconRow {
-            ordinal: 1,
-            superblocks: vec![super::ReconSuperblock {
-                origin: [0, 0],
-                entries: 0..0,
-                allow_extra_ibc_range: false,
-                bru_inactive: false,
-            }],
-            ..Default::default()
-        };
-        let nonempty_result = super::pixel_commit::replay_recon_row::<u8, false>(
-            backend,
-            &mut nonempty,
-            &mut expected_ordinal,
-            &mut decoded_any,
-            true,
-            &mut scratch,
-            None,
-            &mut block_decoded,
-            &shared,
-        );
-        assert!(matches!(
-            nonempty_result,
-            Err(crate::DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState
-            })
-        ));
     }
 }
