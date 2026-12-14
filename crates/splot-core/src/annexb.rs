@@ -156,18 +156,13 @@ fn parse_one_obu(
             size: 0,
         });
     }
-    let size_usize = size as usize;
     let remaining = input.len().saturating_sub(header_start);
     let header_offset = base_offset.saturating_add(header_start as u64);
-    if size_usize > remaining {
-        return Err(Error::ObuPayloadOutOfRange {
-            offset: header_offset,
-            size,
-            remaining,
-        });
-    }
-    let obu_end = header_start.saturating_add(size_usize);
-    let Some(obu_bytes) = input.get(header_start..obu_end) else {
+    let obu_end = header_start.saturating_add(size as usize);
+    let Some(obu_bytes) = (size as usize <= remaining)
+        .then(|| input.get(header_start..obu_end))
+        .flatten()
+    else {
         return Err(Error::ObuPayloadOutOfRange {
             offset: header_offset,
             size,

@@ -171,23 +171,15 @@ pub(crate) fn parse_intra_tail_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     input: FrameTailInput,
 ) -> Result<FrameHeaderTail> {
-    let tx_mode = read_tx_mode_with_reader(sr, input.coded_lossless)?;
-    let reference_select = false;
-    let skip_mode_present = false;
-    let allow_bawp = false;
-    let allow_warpmv_mode = false;
-    let reduced_tx_set = sr.read_bits_u8("reduced_tx_set", 2)?;
-    let use_global_motion = false;
-    let film_grain = parse_film_grain_config_with_reader(sr, input)?;
     Ok(FrameHeaderTail {
-        tx_mode,
-        reference_select,
-        skip_mode_present,
-        allow_bawp,
-        allow_warpmv_mode,
-        reduced_tx_set,
-        use_global_motion,
-        film_grain,
+        tx_mode: read_tx_mode_with_reader(sr, input.coded_lossless)?,
+        reference_select: false,
+        skip_mode_present: false,
+        allow_bawp: false,
+        allow_warpmv_mode: false,
+        reduced_tx_set: sr.read_bits_u8("reduced_tx_set", 2)?,
+        use_global_motion: false,
+        film_grain: parse_film_grain_config_with_reader(sr, input)?,
     })
 }
 

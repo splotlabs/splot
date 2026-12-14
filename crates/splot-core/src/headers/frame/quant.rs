@@ -217,34 +217,34 @@ pub(crate) fn parse_quantization_params_with_reader<O: SyntaxObserver>(
         if seq.num_planes() > 1
             && (tq.uv_ac_delta_q_enabled || (!tip_frame_as_output && tq.uv_dc_delta_q_enabled))
         {
-            if tq.separate_uv_delta_q {
-                params.diff_uv_delta = sr.read_flag("diff_uv_delta")?;
-            } else {
-                sr.inferred_bool("diff_uv_delta", "!separate_uv_delta_q", false);
-            }
-            if !tip_frame_as_output && tq.uv_dc_delta_q_enabled {
-                params.delta_q_u_dc = read_delta_q_with_reader(sr)?;
-            }
-            if tq.uv_ac_delta_q_enabled {
-                params.delta_q_u_ac = read_delta_q_with_reader(sr)?;
-            }
-            if tq.equal_ac_dc_q {
-                params.delta_q_u_dc = params.delta_q_u_ac;
-            }
-            if params.diff_uv_delta {
-                if !tip_frame_as_output && tq.uv_dc_delta_q_enabled {
-                    params.delta_q_v_dc = read_delta_q_with_reader(sr)?;
-                }
-                if tq.uv_ac_delta_q_enabled {
-                    params.delta_q_v_ac = read_delta_q_with_reader(sr)?;
-                }
+            params.diff_uv_delta = sr.read_flag_or(
+                tq.separate_uv_delta_q,
+                "diff_uv_delta",
+                "!separate_uv_delta_q",
+                false,
+            )?;
+            let mut read_uv = || -> Result<(i32, i32)> {
+                let mut dc = if !tip_frame_as_output && tq.uv_dc_delta_q_enabled {
+                    read_delta_q_with_reader(sr)?
+                } else {
+                    0
+                };
+                let ac = if tq.uv_ac_delta_q_enabled {
+                    read_delta_q_with_reader(sr)?
+                } else {
+                    0
+                };
                 if tq.equal_ac_dc_q {
-                    params.delta_q_v_dc = params.delta_q_v_ac;
+                    dc = ac;
                 }
+                Ok((dc, ac))
+            };
+            (params.delta_q_u_dc, params.delta_q_u_ac) = read_uv()?;
+            (params.delta_q_v_dc, params.delta_q_v_ac) = if params.diff_uv_delta {
+                read_uv()?
             } else {
-                params.delta_q_v_dc = params.delta_q_u_dc;
-                params.delta_q_v_ac = params.delta_q_u_ac;
-            }
+                (params.delta_q_u_dc, params.delta_q_u_ac)
+            };
         }
         Ok(params)
     })
@@ -280,34 +280,37 @@ pub(crate) fn parse_setup_qm_params_with_reader<O: SyntaxObserver>(
         let mut pic_qm_num_minus_1 = 0u8;
         let mut levels = [QmSetLevels::default(); MAX_PIC_QM_NUM];
         if using_qmatrix {
-            if segmentation_enabled {
-                pic_qm_num_minus_1 = sr.read_bits_u8("pic_qm_num_minus_1", 2)?;
-            } else {
-                sr.inferred_u64("pic_qm_num_minus_1", "!segmentation_enabled", 0);
-            }
+            pic_qm_num_minus_1 = sr.read_bits_u8_or(
+                segmentation_enabled,
+                "pic_qm_num_minus_1",
+                2,
+                "!segmentation_enabled",
+                0,
+            )?;
             let qm_num = usize::from(pic_qm_num_minus_1) + 1;
             for (i, level) in levels.iter_mut().take(qm_num).enumerate() {
                 sr.in_loop_item("i", i, |sr| {
                     level.qm_y = sr.read_bits_u8("qm_y", 4)?;
                     if seq.num_planes() > 1 {
-                        let qm_uv_same_as_y = sr.read_flag("qm_uv_same_as_y")?;
-                        if qm_uv_same_as_y {
-                            sr.inferred_u64("qm_u", "qm_uv_same_as_y", u64::from(level.qm_y));
-                            sr.inferred_u64("qm_v", "qm_uv_same_as_y", u64::from(level.qm_y));
+                        if sr.read_flag("qm_uv_same_as_y")? {
+                            sr.inferred_u64s(
+                                "qm_uv_same_as_y",
+                                &[
+                                    ("qm_u", u64::from(level.qm_y)),
+                                    ("qm_v", u64::from(level.qm_y)),
+                                ],
+                            );
                             level.qm_u = level.qm_y;
                             level.qm_v = level.qm_y;
                         } else {
                             level.qm_u = sr.read_bits_u8("qm_u", 4)?;
-                            if tq.separate_uv_delta_q {
-                                level.qm_v = sr.read_bits_u8("qm_v", 4)?;
-                            } else {
-                                sr.inferred_u64(
-                                    "qm_v",
-                                    "!separate_uv_delta_q",
-                                    u64::from(level.qm_u),
-                                );
-                                level.qm_v = level.qm_u;
-                            }
+                            level.qm_v = sr.read_bits_u8_or(
+                                tq.separate_uv_delta_q,
+                                "qm_v",
+                                4,
+                                "!separate_uv_delta_q",
+                                level.qm_u,
+                            )?;
                         }
                     }
                     Ok(())
@@ -461,9 +464,9 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::headers::sequence::{BitDepthIdc, ChromaFormatIdc};
-    use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
+    use crate::test_bits::{Bits, bits_bytes, parse_bits, reader_at_zero, tbits};
     use crate::test_support::{base_seq, seg_params};
+
     fn quant_params(base_q_idx: u32) -> QuantizationParams {
         QuantizationParams {
             base_q_idx,
@@ -475,6 +478,7 @@ mod tests {
             diff_uv_delta: false,
         }
     }
+
     fn qm_disabled() -> SetupQmParams {
         SetupQmParams {
             using_qmatrix: false,
@@ -482,16 +486,18 @@ mod tests {
             levels: [QmSetLevels::default(); MAX_PIC_QM_NUM],
         }
     }
+
     fn no_delta_q() -> DeltaQParams {
         DeltaQParams {
             delta_q_present: false,
             delta_q_res: 0,
         }
     }
+
     #[test]
     fn read_delta_q_and_quantization_params_cases() {
         assert_eq!(QuantizationParams::inferred_tip(91, -3, 4).delta_q_v_ac, 4);
-        for (bits_fn, expected, consumed) in [
+        for (f, exp, used) in [
             (
                 (|b: &mut Bits| {
                     b.bit(0);
@@ -499,142 +505,119 @@ mod tests {
                 0,
                 1,
             ),
-            (
-                |b: &mut Bits| {
-                    crate::test_bits::tbits! { b; bit(1), su(5, 7) }
-                },
-                5,
-                8,
-            ),
-            (
-                |b: &mut Bits| {
-                    crate::test_bits::tbits! { b; bit(1), su(-64, 7) }
-                },
-                -64,
-                8,
-            ),
+            (|b| tbits! { b; bit(1), su(5, 7) }, 5, 8),
+            (|b| tbits! { b; bit(1), su(-64, 7) }, -64, 8),
         ] {
-            let mut b = Bits::default();
-            bits_fn(&mut b);
-            let d = b.into_bytes();
-            let mut r = BitReader::new(&d, ByteOffset::new(0));
+            let d = bits_bytes(f);
+            let mut r = reader_at_zero(&d);
             assert_eq!(
                 (read_delta_q(&mut r).unwrap(), r.consumed_bits()),
-                (expected, consumed)
+                (exp, used)
             );
         }
         assert!(matches!(
-            read_delta_q(&mut BitReader::new(&[], ByteOffset::new(0))),
+            read_delta_q(&mut reader_at_zero(&[])),
             Err(Error::UnexpectedEof { .. })
         ));
-        let mut r = BitReader::new(&[0b0010_0000], ByteOffset::new(0));
+        let mut r = reader_at_zero(&[0b0010_0000]);
         r.read_bits(2).unwrap();
         assert!(matches!(
             read_delta_q(&mut r),
             Err(Error::UnexpectedEof { .. })
         ));
-        let mut b = Bits::default();
-        b.f(100, 8);
-        let p = parse_quantization_params(
-            &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-            &base_seq(),
-            false,
+
+        let p = parse_bits(
+            |b| {
+                b.f(100, 8);
+            },
+            |r| parse_quantization_params(r, &base_seq(), false),
         )
         .unwrap();
         assert_eq!(
             (p.base_q_idx, p.delta_q_y_dc, p.diff_uv_delta),
             (100, 0, false)
         );
+
         let mut seq10 = base_seq();
         seq10.general.bit_depth_idc = BitDepthIdc::Ten;
-        let mut b = Bits::default();
-        b.f(300, 9);
         assert_eq!(
-            parse_quantization_params(
-                &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-                &seq10,
-                false
+            parse_bits(
+                |b| {
+                    b.f(300, 9);
+                },
+                |r| parse_quantization_params(r, &seq10, false)
             )
             .unwrap()
             .base_q_idx,
             300
         );
+
         let mut mono = base_seq();
         mono.general.chroma_format_idc = ChromaFormatIdc::Monochrome;
         let tq = mono.transform_quant_entropy.as_mut().unwrap();
-        tq.separate_uv_delta_q = true;
-        tq.uv_dc_delta_q_enabled = true;
-        tq.uv_ac_delta_q_enabled = true;
-        let mut b = Bits::default();
-        b.f(77, 8);
-        let p = parse_quantization_params(
-            &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-            &mono,
-            false,
+        (
+            tq.separate_uv_delta_q,
+            tq.uv_dc_delta_q_enabled,
+            tq.uv_ac_delta_q_enabled,
+        ) = (true, true, true);
+        let p = parse_bits(
+            |b| {
+                b.f(77, 8);
+            },
+            |r| parse_quantization_params(r, &mono, false),
         )
         .unwrap();
         assert_eq!(
             (p.base_q_idx, p.delta_q_u_dc, p.diff_uv_delta),
             (77, 0, false)
         );
+
         let mut seq_dc = base_seq();
         seq_dc
             .transform_quant_entropy
             .as_mut()
             .unwrap()
             .y_dc_delta_q_enabled = true;
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; f(50, 8), bit(1), su(-3, 7) }
         assert_eq!(
-            parse_quantization_params(
-                &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-                &seq_dc,
-                false
+            parse_bits(
+                |b| tbits! { b; f(50, 8), bit(1), su(-3, 7) },
+                |r| parse_quantization_params(r, &seq_dc, false)
             )
             .unwrap()
             .delta_q_y_dc,
             -3
         );
-        let mut b = Bits::default();
-        b.f(60, 8);
         assert_eq!(
-            parse_quantization_params(
-                &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-                &seq_dc,
-                true
+            parse_bits(
+                |b| {
+                    b.f(60, 8);
+                },
+                |r| parse_quantization_params(r, &seq_dc, true)
             )
             .unwrap()
             .delta_q_y_dc,
             0
         );
-        let mut b = Bits::default();
-        b.f(50, 8);
         assert!(matches!(
-            parse_quantization_params(
-                &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-                &seq_dc,
-                false
+            parse_bits(
+                |b| {
+                    b.f(50, 8);
+                },
+                |r| parse_quantization_params(r, &seq_dc, false)
             ),
             Err(Error::UnexpectedEof { .. })
         ));
         assert!(matches!(
-            parse_quantization_params(
-                &mut BitReader::new(&[], ByteOffset::new(0)),
-                &base_seq(),
-                false
-            ),
+            parse_quantization_params(&mut reader_at_zero(&[]), &base_seq(), false),
             Err(Error::UnexpectedEof { .. })
         ));
+
         let mut seq_uv = base_seq();
         let tq = seq_uv.transform_quant_entropy.as_mut().unwrap();
-        tq.uv_dc_delta_q_enabled = true;
-        tq.uv_ac_delta_q_enabled = true;
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; f(40, 8), bit(1), su(2, 7), bit(1), su(-5, 7) }
-        let p = parse_quantization_params(
-            &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-            &seq_uv,
-            false,
+        (tq.uv_dc_delta_q_enabled, tq.uv_ac_delta_q_enabled) = (true, true);
+        let p = parse_bits(
+            |b| tbits! { b; f(40, 8), bit(1), su(2, 7), bit(1), su(-5, 7) },
+            |r| parse_quantization_params(r, &seq_uv, false),
         )
         .unwrap();
         assert_eq!(
@@ -651,30 +634,26 @@ mod tests {
             .as_mut()
             .unwrap()
             .separate_uv_delta_q = true;
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; f(40, 8), raw("11"), su(1, 7), raw("01"), su(-2, 7) }
-        crate::test_bits::tbits! { b; bit(0) }
-        let p = parse_quantization_params(
-            &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-            &seq_uv,
-            false,
+        let p = parse_bits(
+            |b| tbits! { b; f(40, 8), raw("11"), su(1, 7), raw("01"), su(-2, 7), bit(0) },
+            |r| parse_quantization_params(r, &seq_uv, false),
         )
         .unwrap();
         assert_eq!(
             (p.diff_uv_delta, p.delta_q_u_dc, p.delta_q_v_dc),
             (true, 1, -2)
         );
+
         let mut seq_eq = base_seq();
         let tq = seq_eq.transform_quant_entropy.as_mut().unwrap();
-        tq.separate_uv_delta_q = true;
-        tq.equal_ac_dc_q = true;
-        tq.uv_ac_delta_q_enabled = true;
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; f(30, 8), raw("11"), su(-4, 7), bit(1), su(6, 7) }
-        let p = parse_quantization_params(
-            &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-            &seq_eq,
-            false,
+        (
+            tq.separate_uv_delta_q,
+            tq.equal_ac_dc_q,
+            tq.uv_ac_delta_q_enabled,
+        ) = (true, true, true);
+        let p = parse_bits(
+            |b| tbits! { b; f(30, 8), raw("11"), su(-4, 7), bit(1), su(6, 7) },
+            |r| parse_quantization_params(r, &seq_eq, false),
         )
         .unwrap();
         assert_eq!(
@@ -687,48 +666,42 @@ mod tests {
             (-4, -4, 6, 6)
         );
     }
+
     #[test]
     fn setup_qm_delta_q_and_lossless_cases() {
-        let mut b = Bits::default();
-        b.bit(0);
         assert!(
-            !parse_setup_qm_params(
-                &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-                &base_seq(),
-                true
+            !parse_bits(
+                |b| {
+                    b.bit(0);
+                },
+                |r| parse_setup_qm_params(r, &base_seq(), true)
             )
             .unwrap()
             .using_qmatrix
         );
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; bit(1), f(9, 4), bit(1) }
-        let qm = parse_setup_qm_params(
-            &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-            &base_seq(),
-            false,
-        )
-        .unwrap();
         assert_eq!(
-            qm.levels[0],
+            parse_bits(
+                |b| tbits! { b; bit(1), f(9, 4), bit(1) },
+                |r| parse_setup_qm_params(r, &base_seq(), false)
+            )
+            .unwrap()
+            .levels[0],
             QmSetLevels {
                 qm_y: 9,
                 qm_u: 9,
                 qm_v: 9
             }
         );
+
         let mut seq_sep = base_seq();
         seq_sep
             .transform_quant_entropy
             .as_mut()
             .unwrap()
             .separate_uv_delta_q = true;
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; bit(1), f(2, 2), f(1, 4), bit(1), f(2, 4), bit(0) }
-        crate::test_bits::tbits! { b; f(3, 4), f(4, 4), f(5, 4), bit(0), f(6, 4), f(7, 4) }
-        let qm = parse_setup_qm_params(
-            &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-            &seq_sep,
-            true,
+        let qm = parse_bits(
+            |b| tbits! { b; bit(1), f(2, 2), f(1, 4), bit(1), f(2, 4), bit(0), f(3, 4), f(4, 4), f(5, 4), bit(0), f(6, 4), f(7, 4) },
+            |r| parse_setup_qm_params(r, &seq_sep, true),
         )
         .unwrap();
         assert_eq!(
@@ -747,13 +720,10 @@ mod tests {
                 }
             )
         );
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; bit(1), f(8, 4), bit(0), f(2, 4) }
         assert_eq!(
-            parse_setup_qm_params(
-                &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-                &base_seq(),
-                false
+            parse_bits(
+                |b| tbits! { b; bit(1), f(8, 4), bit(0), f(2, 4) },
+                |r| parse_setup_qm_params(r, &base_seq(), false)
             )
             .unwrap()
             .levels[0],
@@ -765,13 +735,10 @@ mod tests {
         );
         let mut mono = base_seq();
         mono.general.chroma_format_idc = ChromaFormatIdc::Monochrome;
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; bit(1), f(12, 4) }
         assert_eq!(
-            parse_setup_qm_params(
-                &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-                &mono,
-                false
+            parse_bits(
+                |b| tbits! { b; bit(1), f(12, 4) },
+                |r| parse_setup_qm_params(r, &mono, false)
             )
             .unwrap()
             .levels[0],
@@ -782,25 +749,24 @@ mod tests {
             }
         );
         assert!(matches!(
-            parse_setup_qm_params(
-                &mut BitReader::new(&[], ByteOffset::new(0)),
-                &base_seq(),
-                false
-            ),
+            parse_setup_qm_params(&mut reader_at_zero(&[]), &base_seq(), false),
             Err(Error::UnexpectedEof { .. })
         ));
+
         assert!(
-            !parse_delta_q_params(&mut BitReader::new(&[], ByteOffset::new(0)), 0)
+            !parse_delta_q_params(&mut reader_at_zero(&[]), 0)
                 .unwrap()
                 .delta_q_present
         );
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; bit(1), f(2, 2) }
-        let dq = parse_delta_q_params(&mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)), 10)
-            .unwrap();
+        let dq = parse_bits(
+            |b| tbits! { b; bit(1), f(2, 2) },
+            |r| parse_delta_q_params(r, 10),
+        )
+        .unwrap();
         assert_eq!((dq.delta_q_present, dq.delta_q_res), (true, 2));
+
         let info = parse_lossless_info(
-            &mut BitReader::new(&[], ByteOffset::new(0)),
+            &mut reader_at_zero(&[]),
             &base_seq(),
             &quant_params(0),
             &qm_disabled(),
@@ -810,24 +776,31 @@ mod tests {
         )
         .unwrap();
         assert!(info.coded_lossless && info.has_lossless_segment && !info.allow_tcq);
+
         let mut seq_tcq = base_seq();
         let tq = seq_tcq.transform_quant_entropy.as_mut().unwrap();
-        tq.enable_tcq = true;
-        tq.choose_tcq_per_frame = true;
-        tq.enable_parity_hiding = true;
-        let mut b = Bits::default();
-        b.raw("01");
-        let info = parse_lossless_info(
-            &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
-            &seq_tcq,
-            &quant_params(40),
-            &qm_disabled(),
-            &no_delta_q(),
-            &seg_params(false),
-            8,
+        (
+            tq.enable_tcq,
+            tq.choose_tcq_per_frame,
+            tq.enable_parity_hiding,
+        ) = (true, true, true);
+        let info = parse_bits(
+            |b| b.raw("01"),
+            |r| {
+                parse_lossless_info(
+                    r,
+                    &seq_tcq,
+                    &quant_params(40),
+                    &qm_disabled(),
+                    &no_delta_q(),
+                    &seg_params(false),
+                    8,
+                )
+            },
         )
         .unwrap();
         assert!(!info.coded_lossless && !info.allow_tcq && info.allow_parity_hiding);
+
         let mut seg = seg_params(true);
         seg.features[0][0] = SegmentFeature {
             enabled: true,
@@ -844,10 +817,10 @@ mod tests {
             pic_qm_num_minus_1: 2,
             levels,
         };
-        let mut b = Bits::default();
-        b.f(2, 2);
-        let bytes = b.into_bytes();
-        let mut r = BitReader::new(&bytes, ByteOffset::new(0));
+        let bytes = bits_bytes(|b| {
+            b.f(2, 2);
+        });
+        let mut r = reader_at_zero(&bytes);
         let info = parse_lossless_info(
             &mut r,
             &base_seq(),
@@ -858,20 +831,23 @@ mod tests {
             2,
         )
         .unwrap();
-        assert_eq!(r.consumed_bits(), 2);
+        assert_eq!(
+            (
+                r.consumed_bits(),
+                info.seg_qm_levels[0][0],
+                info.seg_qm_levels[1][0]
+            ),
+            (2, 15, 7)
+        );
         assert!(
             info.lossless_array[0]
                 && !info.lossless_array[1]
                 && !info.coded_lossless
                 && info.has_lossless_segment
         );
-        assert_eq!(
-            (info.seg_qm_levels[0][0], info.seg_qm_levels[1][0]),
-            (15, 7)
-        );
         assert!(matches!(
             parse_lossless_info(
-                &mut BitReader::new(&[], ByteOffset::new(0)),
+                &mut reader_at_zero(&[]),
                 &seq_tcq,
                 &quant_params(40),
                 &qm_disabled(),
@@ -888,74 +864,51 @@ mod tests {
 mod proptests {
     use super::*;
     use crate::segment::SEG_LVL_MAX;
-    use crate::span::ByteOffset;
+    use crate::test_bits::reader_at_zero;
     use crate::test_support::arbitrary_quant_seq;
     use proptest::prelude::*;
     proptest! {
         #[test]
-        fn read_delta_q_never_panics(data in proptest::collection::vec(any::<u8>(), 0..4)) {
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = read_delta_q(&mut reader);
-            prop_assert!(reader.consumed_bits() <= (data.len() as u64) * 8);
-        }
-        #[test]
-        fn quantization_params_never_panics(
+        fn quant_parsers_never_panic(
             data in proptest::collection::vec(any::<u8>(), 0..16),
             seq in arbitrary_quant_seq(),
-            tip in any::<bool>(),
-        ) {
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_quantization_params(&mut reader, &seq, tip);
-            prop_assert!(reader.consumed_bits() <= (data.len() as u64) * 8);
-        }
-        #[test]
-        fn setup_qm_params_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..16),
-            seq in arbitrary_quant_seq(),
-            segmentation_enabled in any::<bool>(),
-        ) {
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_setup_qm_params(&mut reader, &seq, segmentation_enabled);
-            prop_assert!(reader.consumed_bits() <= (data.len() as u64) * 8);
-        }
-        #[test]
-        fn delta_q_params_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..2),
-            base_q_idx in any::<u32>(),
-        ) {
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_delta_q_params(&mut reader, base_q_idx);
-            prop_assert!(reader.consumed_bits() <= (data.len() as u64) * 8);
-        }
-        #[test]
-        fn lossless_info_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..8),
-            seq in arbitrary_quant_seq(),
+            flags in any::<(bool, bool, bool, bool)>(),
             base_q_idx in any::<u32>(),
             deltas in any::<[i32; 5]>(),
-            using_qmatrix in any::<bool>(),
             pic_qm_num_minus_1 in 0u8..4,
-            segmentation_enabled in any::<bool>(),
             alt_q in any::<(bool, i32)>(),
-            delta_q_present in any::<bool>(),
             max_segments in any::<u8>(),
         ) {
-            let quantization = QuantizationParams {
+            let (tip, segmentation_enabled, using_qmatrix, delta_q_present) = flags;
+            let limit = (data.len() as u64) * 8;
+            let mut r = reader_at_zero(&data);
+            let _ = read_delta_q(&mut r);
+            prop_assert!(r.consumed_bits() <= limit);
+            let mut r = reader_at_zero(&data);
+            let _ = parse_quantization_params(&mut r, &seq, tip);
+            prop_assert!(r.consumed_bits() <= limit);
+            let mut r = reader_at_zero(&data);
+            let _ = parse_setup_qm_params(&mut r, &seq, segmentation_enabled);
+            prop_assert!(r.consumed_bits() <= limit);
+            let mut r = reader_at_zero(&data);
+            let _ = parse_delta_q_params(&mut r, base_q_idx);
+            prop_assert!(r.consumed_bits() <= limit);
+            let quant = QuantizationParams {
                 base_q_idx, delta_q_y_dc: deltas[0], delta_q_u_dc: deltas[1], delta_q_u_ac: deltas[2],
                 delta_q_v_dc: deltas[3], delta_q_v_ac: deltas[4], diff_uv_delta: false,
             };
             let qm = SetupQmParams { using_qmatrix, pic_qm_num_minus_1, levels: [QmSetLevels::default(); MAX_PIC_QM_NUM] };
-            let delta_q = DeltaQParams { delta_q_present, delta_q_res: 0 };
-            let mut segmentation = SegmentationParams {
+            let dq = DeltaQParams { delta_q_present, delta_q_res: 0 };
+            let mut seg = SegmentationParams {
                 segmentation_enabled, reuse_seg_info: false,
                 features: [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS],
                 segmentation_update_map: segmentation_enabled, segmentation_temporal_update: false,
                 seg_id_pre_skip: false, last_active_seg_id: 0,
             };
-            segmentation.features[0][0] = SegmentFeature { enabled: alt_q.0, data: alt_q.1 };
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_lossless_info(&mut reader, &seq, &quantization, &qm, &delta_q, &segmentation, max_segments);
-            prop_assert!(reader.consumed_bits() <= (data.len() as u64) * 8);
+            seg.features[0][0] = SegmentFeature { enabled: alt_q.0, data: alt_q.1 };
+            let mut r = reader_at_zero(&data);
+            let _ = parse_lossless_info(&mut r, &seq, &quant, &qm, &dq, &seg, max_segments);
+            prop_assert!(r.consumed_bits() <= limit);
         }
     }
 }

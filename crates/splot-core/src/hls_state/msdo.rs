@@ -371,33 +371,35 @@ pub fn check_msdo_global_lcr_agreement(
                 });
                 continue;
             };
-            if sub.sub_stream_max_profile != ptl.seq_profile_idc.get() {
-                on_violation(MsdoLcrViolation::SubStreamPtlMismatch {
-                    sub_index,
-                    sub_xlayer_id: sub.sub_xlayer_id,
-                    field: SubStreamPtlField::Profile,
-                    msdo: sub.sub_stream_max_profile,
-                    lcr: ptl.seq_profile_idc.get(),
-                });
-            }
-            if sub.sub_stream_max_level != ptl.max_level_idx {
-                on_violation(MsdoLcrViolation::SubStreamPtlMismatch {
-                    sub_index,
-                    sub_xlayer_id: sub.sub_xlayer_id,
-                    field: SubStreamPtlField::Level,
-                    msdo: sub.sub_stream_max_level,
-                    lcr: ptl.max_level_idx,
-                });
-            }
-            if (sub.sub_stream_max_tier != 0) != ptl.tier_flag {
-                on_violation(MsdoLcrViolation::SubStreamPtlMismatch {
-                    sub_index,
-                    sub_xlayer_id: sub.sub_xlayer_id,
-                    field: SubStreamPtlField::Tier,
-                    msdo: sub.sub_stream_max_tier,
-                    lcr: u8::from(ptl.tier_flag),
-                });
-            }
+            let mut check = |mismatch: bool, field, msdo_v, lcr_v| {
+                if mismatch {
+                    on_violation(MsdoLcrViolation::SubStreamPtlMismatch {
+                        sub_index,
+                        sub_xlayer_id: sub.sub_xlayer_id,
+                        field,
+                        msdo: msdo_v,
+                        lcr: lcr_v,
+                    });
+                }
+            };
+            check(
+                sub.sub_stream_max_profile != ptl.seq_profile_idc.get(),
+                SubStreamPtlField::Profile,
+                sub.sub_stream_max_profile,
+                ptl.seq_profile_idc.get(),
+            );
+            check(
+                sub.sub_stream_max_level != ptl.max_level_idx,
+                SubStreamPtlField::Level,
+                sub.sub_stream_max_level,
+                ptl.max_level_idx,
+            );
+            check(
+                (sub.sub_stream_max_tier != 0) != ptl.tier_flag,
+                SubStreamPtlField::Tier,
+                sub.sub_stream_max_tier,
+                u8::from(ptl.tier_flag),
+            );
         }
     }
 }

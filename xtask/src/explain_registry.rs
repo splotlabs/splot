@@ -1,56 +1,35 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `cargo xtask gen-explain [--check]`: generate the `splot explain` diagnostic registry from `docs/DIAGNOSTICS.md`.
-//!
-//! The doc is the CI-enforced single source of truth for emitted validator rule ids (see `check-diagnostic-registry`). This generator parses its 4-column emitted- diagnostics tables (rule id, severity, `§ section`, condition) inside the registry markers and emits `crates/splot-validate/src/explain/generated.rs`, a sorted `DiagnosticInfo` table the `explain` command reads. Every field is taken **directly** from the doc; nothing is hand-transcribed or invented. The separate 3-column `*/syntax` "Check registry identifiers" table is excluded (those ids are not user-visible diagnostics — they route through `bitstream/parse-error`).
-//!
-//! `--check` regenerates into memory and diffs against the committed file, failing on drift; it is wired into `cargo xtask ci`, so the registry can never silently diverge from the doc.
+//! `cargo xtask gen-explain [--check]`: generate `crates/splot-validate/src/explain/generated.rs` from `docs/DIAGNOSTICS.md`.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 
-/// Source doc (the single source of truth) relative to the workspace root.
+use crate::util::{extract_marker_region, read_text, write_bytes};
+
 const DOC_REL: &str = "docs/DIAGNOSTICS.md";
-/// Generated registry file relative to the workspace root.
 const GENERATED_REL: &str = "crates/splot-validate/src/explain/generated.rs";
 const BEGIN_MARKER: &str = "<!-- validator-diagnostics-registry:begin -->";
 const END_MARKER: &str = "<!-- validator-diagnostics-registry:end -->";
 
-/// One parsed diagnostic catalog entry. `severity` and `section` are stored verbatim from the doc (so a dual `error/warning` and non-AV2 section labels like `IVF` / `varies` survive); only `summary` and surrounding whitespace are trimmed.
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
     rule_id: String,
-    /// The doc's `Severity` cell, e.g. `error` / `warning`; a dual cell is rendered with a comma (`error, warning`) rather than a slash so the value cannot be mistaken for a `ns/id` rule id by the registry scanners.
     severity: String,
-    /// The doc's `Section` cell verbatim (e.g. `§ 6.2.2`, `§ A.4`, `IVF`, `varies`). `None` when the cell is empty or a dash.
     section: Option<String>,
     summary: String,
 }
 
-/// `true` when `token` (trimmed) is one of the doc's severity words.
-fn is_severity_token(token: &str) -> bool {
-    matches!(token.trim(), "error" | "warning" | "info")
-}
-
-/// `true` when a severity cell is a non-empty `/`-separated list of severity words (e.g. `error`, `warning`, or a dual `error/warning`).
-fn is_severity_cell(cell: &str) -> bool {
-    !cell.trim().is_empty() && cell.split('/').all(is_severity_token)
-}
-
 /// Entry point for `cargo xtask gen-explain [--check]`.
 pub(crate) fn run_gen_explain(root: &Path, check: bool) -> Result<()> {
-    let doc_path = root.join(DOC_REL);
-    let doc =
-        std::fs::read_to_string(&doc_path).with_context(|| format!("failed to read {DOC_REL}"))?;
-    let entries = parse_entries(&doc)?;
+    let entries = parse_entries(&read_text(&root.join(DOC_REL))?)?;
     let generated = render_generated(&entries);
     let generated_path = root.join(GENERATED_REL);
     if check {
-        let committed = std::fs::read_to_string(&generated_path)
-            .with_context(|| format!("failed to read {GENERATED_REL}"))?;
-        if committed != generated {
+        if read_text(&generated_path)? != generated {
             bail!(
                 "gen-explain --check: {GENERATED_REL} is out of date ({} entries); run `cargo xtask gen-explain`",
                 entries.len()
@@ -58,8 +37,7 @@ pub(crate) fn run_gen_explain(root: &Path, check: bool) -> Result<()> {
         }
         eprintln!("gen-explain --check: ok ({} entries)", entries.len());
     } else {
-        std::fs::write(&generated_path, &generated)
-            .with_context(|| format!("failed to write {GENERATED_REL}"))?;
+        write_bytes(&generated_path, &generated)?;
         eprintln!(
             "gen-explain: wrote {} entries to {GENERATED_REL}",
             entries.len()
@@ -68,45 +46,45 @@ pub(crate) fn run_gen_explain(root: &Path, check: bool) -> Result<()> {
     Ok(())
 }
 
-/// Parses the 4-column emitted-diagnostics tables inside the registry markers.
 fn parse_entries(doc: &str) -> Result<Vec<Entry>> {
-    let region = registry_region(doc)?;
-    let mut entries: Vec<Entry> = Vec::new();
-    for line in region.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('|') {
-            continue;
-        }
-        let mut cells: Vec<&str> = trimmed.split('|').collect();
-        cells.remove(0); // the empty before the opening `|` (row is `starts_with('|')`)
-        if cells.last().is_some_and(|cell| cell.trim().is_empty()) {
-            cells.pop(); // the empty after a closing `|`, when present
+    let region = extract_marker_region(doc, BEGIN_MARKER, END_MARKER)
+        .with_context(|| format!("gen-explain: in {DOC_REL}"))?;
+    let mut entries = Vec::new();
+    for line in region.lines().map(str::trim).filter(|l| l.starts_with('|')) {
+        let mut cells: Vec<&str> = line.split('|').skip(1).collect();
+        if cells.last().is_some_and(|c| c.trim().is_empty()) {
+            cells.pop();
         }
         if cells.len() < 4 {
-            continue; // separator, prose, or the 3-column `*/syntax` table
+            continue;
         }
         let Some(rule_id) = cells[0]
             .trim()
             .strip_prefix('`')
             .and_then(|s| s.strip_suffix('`'))
         else {
-            continue; // header row / separator / prose, not a diagnostics row
+            continue;
         };
         if !is_rule_id(rule_id) {
-            continue; // a backtick token that is not a rule id
+            continue;
         }
-        let severity_cell = cells[1].trim();
-        if !is_severity_cell(severity_cell) {
+        let sev_cell = cells[1].trim();
+        if sev_cell.is_empty()
+            || !sev_cell
+                .split('/')
+                .all(|t| matches!(t.trim(), "error" | "warning" | "info"))
+        {
             bail!(
-                "gen-explain: rule `{rule_id}` in {DOC_REL} has an unparsable severity `{severity_cell}`"
+                "gen-explain: rule `{rule_id}` in {DOC_REL} has an unparsable severity `{sev_cell}`"
             );
         }
-        let severity = severity_cell
+        let severity = sev_cell
             .split('/')
             .map(str::trim)
             .collect::<Vec<_>>()
             .join(", ");
-        let section = parse_section(cells[2].trim());
+        let sec = cells[2].trim();
+        let section = (!sec.is_empty() && sec != "—" && sec != "-").then(|| sec.to_owned());
         let summary = cells[3..].join("|").trim().to_owned();
         if summary.is_empty() {
             bail!("gen-explain: empty condition for `{rule_id}` in {DOC_REL}");
@@ -133,20 +111,9 @@ fn parse_entries(doc: &str) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Returns the `Section` cell verbatim (trimmed), or `None` for an empty / dash cell. Kept verbatim — including the leading `§` for AV2 sections and non-AV2 labels like `IVF` / `varies` — so `explain` never mis-labels a section.
-fn parse_section(cell: &str) -> Option<String> {
-    let section = cell.trim();
-    if section.is_empty() || section == "—" || section == "-" {
-        None
-    } else {
-        Some(section.to_owned())
-    }
-}
-
-/// `true` for a `<ns>/<id>` rule id: lowercase ascii / digits / `-`, exactly one `/`, non-empty segments.
 fn is_rule_id(s: &str) -> bool {
-    let mut segments = s.split('/');
-    let (Some(ns), Some(id), None) = (segments.next(), segments.next(), segments.next()) else {
+    let mut parts = s.split('/');
+    let (Some(ns), Some(id), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
     [ns, id].into_iter().all(|seg| {
@@ -157,42 +124,25 @@ fn is_rule_id(s: &str) -> bool {
     })
 }
 
-/// Returns the slice between the registry markers (exactly one of each required).
-fn registry_region(text: &str) -> Result<&str> {
-    if text.matches(BEGIN_MARKER).count() != 1 || text.matches(END_MARKER).count() != 1 {
-        bail!("gen-explain: expected exactly one begin and one end registry marker in {DOC_REL}");
-    }
-    let begin = text.find(BEGIN_MARKER).context("missing begin marker")? + BEGIN_MARKER.len();
-    let end_rel = text[begin..]
-        .find(END_MARKER)
-        .context("end marker precedes begin marker")?;
-    Ok(&text[begin..begin + end_rel])
-}
-
-/// Renders the generated Rust file. `#[rustfmt::skip]` on the table plus fully-qualified type paths (no `use` items) make the output rustfmt-stable, so `--check` can diff it byte-for-byte.
 fn render_generated(entries: &[Entry]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    out.push_str("// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n");
-    out.push_str("// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>\n\n");
-    out.push_str(
-        "//! @generated by `cargo xtask gen-explain` from docs/DIAGNOSTICS.md — DO NOT EDIT.\n",
+    let mut out = String::from(
+        "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n\
+         // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>\n\n\
+         //! @generated by `cargo xtask gen-explain` from docs/DIAGNOSTICS.md — DO NOT EDIT.\n\
+         //! Regenerate with `cargo xtask gen-explain`; the drift check runs in `cargo xtask ci`.\n\n\
+         /// Every emitted validator diagnostic, sorted by rule id (for binary search).\n\
+         #[rustfmt::skip]\n\
+         pub(super) const REGISTRY: &[super::DiagnosticInfo] = &[\n",
     );
-    out.push_str("//! Regenerate with `cargo xtask gen-explain`; the drift check runs in `cargo xtask ci`.\n\n");
-    out.push_str(
-        "/// Every emitted validator diagnostic, sorted by rule id (for binary search).\n",
-    );
-    out.push_str("#[rustfmt::skip]\n");
-    out.push_str("pub(super) const REGISTRY: &[super::DiagnosticInfo] = &[\n");
     for entry in entries {
-        let section = match &entry.section {
-            Some(section) => format!("Some({section:?})"),
-            None => "None".to_owned(),
-        };
+        let section = entry
+            .section
+            .as_ref()
+            .map_or_else(|| "None".to_owned(), |s| format!("Some({s:?})"));
         let _ = writeln!(
             out,
-            "    super::DiagnosticInfo {{ rule_id: {:?}, severity: {:?}, section: {}, summary: {:?} }},",
-            entry.rule_id, entry.severity, section, entry.summary,
+            "    super::DiagnosticInfo {{ rule_id: {:?}, severity: {:?}, section: {section}, summary: {:?} }},",
+            entry.rule_id, entry.severity, entry.summary,
         );
     }
     out.push_str("];\n");
@@ -202,10 +152,10 @@ fn render_generated(entries: &[Entry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     const DOC: &str = "\
 intro `ns/before`
 <!-- validator-diagnostics-registry:begin -->
-### `ops/`
 | Rule ID | Severity | Section | Condition |
 |---|---|---|---|
 | `ops/foo` | error | § 6.10.2 | a thing is wrong with \"quoted\" text |
@@ -213,81 +163,74 @@ intro `ns/before`
 | `ops/dual` | error/warning | § 6.1 | emitted as either severity |
 | `ops/piped` | info | § 6.2 | left | right pipe in condition |
 | `ops/notrail` | warning | § 6.3 | a valid row without a trailing pipe
-
-### check registry identifiers
-| Registry ID | Parse § | Routed through |
-|---|---|---|
 | `atlas/syntax` | § 6.9 | bitstream/parse-error |
 <!-- validator-diagnostics-registry:end -->
 outro `ns/after`
 ";
 
     #[test]
-    fn parses_four_column_rows_only() {
+    fn parses_renders_and_validates_entries() {
         let entries = parse_entries(DOC).unwrap();
-        let ids: Vec<&str> = entries.iter().map(|e| e.rule_id.as_str()).collect();
         assert_eq!(
-            ids,
+            entries
+                .iter()
+                .map(|e| e.rule_id.as_str())
+                .collect::<Vec<_>>(),
             ["brt/bar", "ops/dual", "ops/foo", "ops/notrail", "ops/piped"]
         );
-    }
-    #[test]
-    fn row_without_a_trailing_pipe_is_parsed() {
-        let entries = parse_entries(DOC).unwrap();
-        let notrail = entries.iter().find(|e| e.rule_id == "ops/notrail").unwrap();
-        assert_eq!(notrail.severity, "warning");
-        assert_eq!(notrail.section.as_deref(), Some("§ 6.3"));
-        assert_eq!(notrail.summary, "a valid row without a trailing pipe");
-    }
-    #[test]
-    fn dual_severity_preserved_as_comma_list() {
-        let entries = parse_entries(DOC).unwrap();
-        let dual = entries.iter().find(|e| e.rule_id == "ops/dual").unwrap();
-        assert_eq!(dual.severity, "error, warning");
-    }
-    #[test]
-    fn pipe_inside_a_condition_is_rejoined_not_dropped() {
-        let entries = parse_entries(DOC).unwrap();
-        let piped = entries.iter().find(|e| e.rule_id == "ops/piped").unwrap();
-        assert_eq!(piped.summary, "left | right pipe in condition");
-    }
-    #[test]
-    fn valid_id_row_with_unparsable_severity_bails() {
-        let bad = "\
-<!-- validator-diagnostics-registry:begin -->
-| `ops/foo` | notasev | § 6.1 | x |
-<!-- validator-diagnostics-registry:end -->
-";
-        assert!(parse_entries(bad).is_err());
-    }
-    #[test]
-    fn extracts_severity_section_and_summary() {
-        let entries = parse_entries(DOC).unwrap();
-        let foo = entries.iter().find(|e| e.rule_id == "ops/foo").unwrap();
-        assert_eq!(foo.severity, "error");
-        assert_eq!(foo.section.as_deref(), Some("§ 6.10.2"));
-        assert_eq!(foo.summary, "a thing is wrong with \"quoted\" text");
-        let bar = entries.iter().find(|e| e.rule_id == "brt/bar").unwrap();
-        assert_eq!(bar.severity, "warning");
-        assert_eq!(bar.section, None);
-    }
-    #[test]
-    fn generated_output_escapes_and_is_stable() {
-        let entries = parse_entries(DOC).unwrap();
+        for (id, sev, sec, sum) in [
+            (
+                "ops/foo",
+                "error",
+                Some("§ 6.10.2"),
+                "a thing is wrong with \"quoted\" text",
+            ),
+            ("brt/bar", "warning", None, "no section here"),
+            (
+                "ops/dual",
+                "error, warning",
+                Some("§ 6.1"),
+                "emitted as either severity",
+            ),
+            (
+                "ops/piped",
+                "info",
+                Some("§ 6.2"),
+                "left | right pipe in condition",
+            ),
+            (
+                "ops/notrail",
+                "warning",
+                Some("§ 6.3"),
+                "a valid row without a trailing pipe",
+            ),
+        ] {
+            let e = entries.iter().find(|e| e.rule_id == id).unwrap();
+            assert_eq!(
+                (
+                    e.severity.as_str(),
+                    e.section.as_deref(),
+                    e.summary.as_str()
+                ),
+                (sev, sec, sum)
+            );
+        }
+        assert!(parse_entries("<!-- validator-diagnostics-registry:begin -->\n| `ops/foo` | notasev | § 6.1 | x |\n<!-- validator-diagnostics-registry:end -->\n").is_err());
         let generated = render_generated(&entries);
-        assert!(generated.contains(r#"summary: "a thing is wrong with \"quoted\" text""#));
-        assert!(generated.contains(r#"severity: "error""#));
-        assert!(generated.contains("section: None"));
-        assert!(generated.contains("#[rustfmt::skip]"));
+        for needle in [
+            r#"summary: "a thing is wrong with \"quoted\" text""#,
+            r#"severity: "error""#,
+            "section: None",
+            "#[rustfmt::skip]",
+        ] {
+            assert!(generated.contains(needle));
+        }
         assert_eq!(generated, render_generated(&parse_entries(DOC).unwrap()));
-    }
-    #[test]
-    fn rule_id_grammar() {
-        assert!(is_rule_id("ops/foo"));
-        assert!(is_rule_id("annex-a/frame-size-below-minimum"));
-        assert!(!is_rule_id("parse-error"));
-        assert!(!is_rule_id("a/b/c"));
-        assert!(!is_rule_id("Ops/Foo"));
-        assert!(!is_rule_id("ops//foo"));
+        for good in ["ops/foo", "annex-a/frame-size-below-minimum"] {
+            assert!(is_rule_id(good));
+        }
+        for bad in ["parse-error", "a/b/c", "Ops/Foo", "ops//foo"] {
+            assert!(!is_rule_id(bad));
+        }
     }
 }

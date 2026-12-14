@@ -235,32 +235,19 @@ mod tests {
     use proptest::prelude::*;
     use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
     use std::io::Cursor;
-    fn signature(report: &ValidationReport) -> Vec<String> {
-        report
-            .diagnostics
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect()
+    fn sig(r: &ValidationReport) -> Vec<String> {
+        r.diagnostics.iter().map(ToString::to_string).collect()
     }
-    fn streamed_signature(data: &[u8]) -> Vec<String> {
+    fn streamed_sig(data: &[u8]) -> Vec<String> {
         let reader =
             TemporalUnitReader::with_max_unit_bytes(Cursor::new(data.to_vec()), usize::MAX);
-        let report = legacy_report(run_stream(
+        sig(&legacy_report(run_stream(
             reader,
             &ValidationOptions::default(),
             None,
             || false,
         ))
-        .expect("cursor never errors");
-        signature(&report)
-    }
-    fn assert_equivalent(data: &[u8]) {
-        let in_memory = Validator::new(false).validate_bytes(data);
-        assert_eq!(
-            streamed_signature(data),
-            signature(&in_memory),
-            "stream/in-memory mismatch for input {data:02X?}"
-        );
+        .unwrap())
     }
     fn ivf(frames: &[&[u8]]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -274,50 +261,67 @@ mod tests {
         }
         bytes
     }
+    fn ev(
+        reader: impl Read,
+        max_obus: u64,
+        max_diagnostics: usize,
+        cancel: impl FnMut() -> bool,
+    ) -> ValidationExecution {
+        Validator::new(false).validate_reader_with_evidence(
+            reader,
+            &ValidationOptions::default(),
+            ValidationLimits {
+                max_unit_bytes: 16,
+                max_obus,
+                max_diagnostics,
+            },
+            cancel,
+        )
+    }
     #[test]
     fn equivalent_on_curated_cases() {
-        let mut cases: Vec<Vec<u8>> = vec![
-            vec![],                             // empty
-            vec![0x01, 0x08],                   // one temporal delimiter
-            vec![0x01, 0x08, 0x02, 0x04, 0xAB], // TD + sequence header w/ payload
-            vec![0x02, 0x88, 0x05],             // TD with non-global xlayer -> error diag
-            vec![0x80],                         // truncated leb128
-            vec![0x05, 0x08],                   // truncated OBU payload
-            vec![0x00],                         // zero-size OBU
-            vec![0x02, 0x88, 0x05, 0x05, 0x08], // good OBU then truncated OBU
-            vec![0x44, 0x4B, 0x49],             // "DKI" -> Annex B (not IVF)
-            b"DKIF".to_vec(),                   // IVF signature only -> truncated header
-        ];
-        cases.push(ivf(&[&[0x01, 0x08]]));
-        cases.push(ivf(&[&[0x01, 0x08], &[0x01, 0x08]]));
-        cases.push(ivf(&[&[0x01, 0x08, 0x02, 0x04, 0xAB]]));
-        cases.push(ivf(&[&[0x02, 0x88, 0x05]])); // frame OBU producing an error diag
-        cases.push(ivf(&[&[0x05, 0x08]])); // Annex B error inside a frame payload
-        let mut truncated_header = ivf(&[]);
-        truncated_header.extend_from_slice(&[0x05, 0x00]);
-        cases.push(truncated_header);
+        let mut trunc_h = ivf(&[]);
+        trunc_h.extend_from_slice(&[0x05, 0x00]);
         let mut trailing = ivf(&[&[0x01, 0x08]]);
         trailing.extend_from_slice(&[0x05, 0x00]);
-        cases.push(trailing);
-        let mut truncated_payload = ivf(&[&[0x01, 0x08]]);
-        truncated_payload.extend_from_slice(&5u32.to_le_bytes());
-        truncated_payload.extend_from_slice(&0u64.to_le_bytes());
-        truncated_payload.extend_from_slice(&[0x01, 0x08]);
-        cases.push(truncated_payload);
+        let mut trunc_p = ivf(&[&[0x01, 0x08]]);
+        trunc_p.extend_from_slice(&5u32.to_le_bytes());
+        trunc_p.extend_from_slice(&0u64.to_le_bytes());
+        trunc_p.extend_from_slice(&[0x01, 0x08]);
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0x01, 0x08],
+            vec![0x01, 0x08, 0x02, 0x04, 0xAB],
+            vec![0x02, 0x88, 0x05],
+            vec![0x80],
+            vec![0x05, 0x08],
+            vec![0x00],
+            vec![0x02, 0x88, 0x05, 0x05, 0x08],
+            vec![0x44, 0x4B, 0x49],
+            b"DKIF".to_vec(),
+            ivf(&[&[0x01, 0x08]]),
+            ivf(&[&[0x01, 0x08], &[0x01, 0x08]]),
+            ivf(&[&[0x01, 0x08, 0x02, 0x04, 0xAB]]),
+            ivf(&[&[0x02, 0x88, 0x05]]),
+            ivf(&[&[0x05, 0x08]]),
+            trunc_h,
+            trailing,
+            trunc_p,
+        ];
         for case in &cases {
-            assert_equivalent(case);
+            assert_eq!(
+                streamed_sig(case),
+                sig(&Validator::new(false).validate_bytes(case))
+            );
         }
     }
     #[test]
     fn validate_reader_matches_validate_bytes_via_default_cap() {
         let data = ivf(&[&[0x01, 0x08]]);
-        let validator = Validator::new(false);
-        let streamed = validator
-            .validate_reader(Cursor::new(data.clone()))
-            .unwrap();
+        let v = Validator::new(false);
         assert_eq!(
-            signature(&streamed),
-            signature(&validator.validate_bytes(&data))
+            sig(&v.validate_reader(Cursor::new(data.clone())).unwrap()),
+            sig(&v.validate_bytes(&data))
         );
     }
     #[test]
@@ -341,85 +345,73 @@ mod tests {
             }
         ));
     }
-    fn evidence(reader: impl Read, max_diagnostics: usize) -> ValidationExecution {
-        Validator::new(false).validate_reader_with_evidence(
-            reader,
-            &ValidationOptions::default(),
-            ValidationLimits {
-                max_unit_bytes: 16,
-                max_obus: 128,
-                max_diagnostics,
-            },
-            || false,
-        )
-    }
     #[test]
     fn evidence_records_bounded_findings_and_counts_all_severities() {
         let data = [0x02, 0x88, 0x05, 0x02, 0x88, 0x05];
         let legacy = Validator::new(false)
             .validate_reader(data.as_slice())
             .unwrap();
-        let execution = evidence(data.as_slice(), 1);
-        assert!(matches!(
-            execution.completion,
-            ValidationCompletion::EndOfInput
-        ));
-        assert!(execution.coverage.finalized);
-        assert_eq!(execution.coverage.checked_obus, 2);
+        let ex = ev(data.as_slice(), 128, 1, || false);
+        assert!(matches!(ex.completion, ValidationCompletion::EndOfInput) && ex.coverage.finalized);
         assert_eq!(
-            execution.coverage.last_checked_obu_end,
-            Some(ByteOffset::new(6))
+            (ex.coverage.checked_obus, ex.coverage.last_checked_obu_end),
+            (2, Some(ByteOffset::new(6)))
         );
-        assert_eq!(execution.report.diagnostics.len(), 1);
-        assert_eq!(signature(&execution.report), signature(&legacy)[..1],);
-        assert_eq!(execution.counts.errors, legacy.errors().count());
-        assert_eq!(execution.counts.warnings, legacy.warnings().count());
-        assert!(execution.counts.errors > 1);
+        assert_eq!(sig(&ex.report), sig(&legacy)[..1]);
+        assert_eq!(
+            (ex.counts.errors, ex.counts.warnings),
+            (legacy.errors().count(), legacy.warnings().count())
+        );
+        assert!(ex.counts.errors > 1);
     }
     #[test]
     fn evidence_distinguishes_terminal_and_recoverable_framing_errors() {
-        let data = [0x02, 0x88, 0x05, 0x05, 0x08];
-        let execution = evidence(data.as_slice(), 16);
-        assert!(matches!(
-            execution.completion,
-            ValidationCompletion::MalformedInput
-        ));
-        assert_eq!(execution.coverage.checked_obus, 1);
-        assert_eq!(
-            execution.coverage.last_checked_obu_end,
-            Some(ByteOffset::new(3))
+        let ex = ev([0x02u8, 0x88, 0x05, 0x05, 0x08].as_slice(), 128, 16, || {
+            false
+        });
+        assert!(
+            matches!(ex.completion, ValidationCompletion::MalformedInput) && !ex.coverage.finalized
         );
-        assert_eq!(execution.coverage.malformed_units, 1);
-        assert!(!execution.coverage.finalized);
+        assert_eq!(
+            (
+                ex.coverage.checked_obus,
+                ex.coverage.last_checked_obu_end,
+                ex.coverage.malformed_units
+            ),
+            (1, Some(ByteOffset::new(3)), 1)
+        );
         let data = ivf(&[&[0x05, 0x08], &[0x01, 0x08]]);
-        let execution = evidence(data.as_slice(), 16);
-        assert!(matches!(
-            execution.completion,
-            ValidationCompletion::EndOfInput
-        ));
-        assert_eq!(execution.coverage.checked_obus, 1);
+        let ex = ev(data.as_slice(), 128, 16, || false);
+        assert!(matches!(ex.completion, ValidationCompletion::EndOfInput) && ex.coverage.finalized);
         assert_eq!(
-            execution.coverage.last_checked_obu_end,
-            Some(ByteOffset::new(60))
+            (
+                ex.coverage.checked_obus,
+                ex.coverage.last_checked_obu_end,
+                ex.coverage.malformed_units
+            ),
+            (1, Some(ByteOffset::new(60)), 1)
         );
-        assert_eq!(execution.coverage.malformed_units, 1);
-        assert!(execution.coverage.finalized);
     }
     #[test]
     fn evidence_keeps_the_trailing_ivf_warning_without_finalizing() {
         let mut data = ivf(&[&[0x01, 0x08]]);
         data.push(0x05);
-        let execution = evidence(data.as_slice(), 16);
-        assert!(matches!(
-            execution.completion,
-            ValidationCompletion::MalformedInput
-        ));
-        assert_eq!(execution.coverage.checked_obus, 1);
-        assert_eq!(execution.coverage.malformed_units, 1);
-        assert!(!execution.coverage.finalized);
-        let warning = execution.report.warnings().next().unwrap();
-        assert_eq!(warning.rule_id, "ivf/trailing-partial-frame-header");
-        assert_eq!(warning.byte_offset, Some(ByteOffset::new(47)));
+        let ex = ev(data.as_slice(), 128, 16, || false);
+        assert!(
+            matches!(ex.completion, ValidationCompletion::MalformedInput) && !ex.coverage.finalized
+        );
+        assert_eq!(
+            (ex.coverage.checked_obus, ex.coverage.malformed_units),
+            (1, 1)
+        );
+        let w = ex.report.warnings().next().unwrap();
+        assert_eq!(
+            (w.rule_id.as_str(), w.byte_offset),
+            (
+                "ivf/trailing-partial-frame-header",
+                Some(ByteOffset::new(47))
+            )
+        );
     }
     struct FailingRead;
     impl Read for FailingRead {
@@ -432,138 +424,99 @@ mod tests {
         let data = [0x02, 0x88, 0x05, 0x02, 0x88, 0x05];
         let mut oversized = data.to_vec();
         oversized.extend_from_slice(&[0xE8, 0x07]);
-        let execution = evidence(oversized.as_slice(), 16);
+        let ex = ev(oversized.as_slice(), 128, 16, || false);
         assert!(matches!(
-            execution.completion,
+            ex.completion,
             ValidationCompletion::InputError(StreamValidateError::UnitTooLarge {
                 declared: 1000,
                 cap: 16,
                 ..
-            }),
+            })
         ));
-        assert_eq!(execution.coverage.checked_obus, 2);
-        assert!(!execution.coverage.finalized);
-        assert!(execution.counts.errors > 0);
-        let execution = evidence(data.as_slice().chain(FailingRead), 16);
-        assert!(matches!(
-            execution.completion,
-            ValidationCompletion::InputError(StreamValidateError::Io(_)),
-        ));
-        assert_eq!(execution.coverage.checked_obus, 2);
-        assert!(!execution.coverage.finalized);
-        assert!(execution.counts.errors > 0);
-        let mut polls = 0;
-        let execution = Validator::new(false).validate_reader_with_evidence(
-            data.as_slice(),
-            &ValidationOptions::default(),
-            ValidationLimits {
-                max_unit_bytes: 16,
-                max_obus: 128,
-                max_diagnostics: 16,
-            },
-            || {
-                polls += 1;
-                polls == 3
-            },
+        assert_eq!(
+            (ex.coverage.checked_obus, ex.coverage.finalized),
+            (2, false)
         );
+        assert!(ex.counts.errors > 0);
+        let ex = ev(data.as_slice().chain(FailingRead), 128, 16, || false);
         assert!(matches!(
-            execution.completion,
-            ValidationCompletion::Cancelled
+            ex.completion,
+            ValidationCompletion::InputError(StreamValidateError::Io(_))
         ));
-        assert_eq!(execution.coverage.checked_obus, 1);
-        assert!(!execution.coverage.finalized);
-        assert!(execution.counts.errors > 0);
+        assert_eq!(
+            (ex.coverage.checked_obus, ex.coverage.finalized),
+            (2, false)
+        );
+        assert!(ex.counts.errors > 0);
+        let mut polls = 0;
+        let ex = ev(data.as_slice(), 128, 16, || {
+            polls += 1;
+            polls == 3
+        });
+        assert!(matches!(ex.completion, ValidationCompletion::Cancelled));
+        assert_eq!(
+            (ex.coverage.checked_obus, ex.coverage.finalized),
+            (1, false)
+        );
+        assert!(ex.counts.errors > 0);
     }
     #[test]
     fn cancellation_stops_before_parsing_the_next_obu_in_an_ivf_record() {
         let data = ivf(&[&[0x02, 0x88, 0x05, 0x05, 0x08]]);
         let mut polls = 0;
-        let execution = Validator::new(false).validate_reader_with_evidence(
-            data.as_slice(),
-            &ValidationOptions::default(),
-            ValidationLimits {
-                max_unit_bytes: 16,
-                max_obus: 128,
-                max_diagnostics: 16,
-            },
-            || {
-                polls += 1;
-                polls == 3
-            },
+        let ex = ev(data.as_slice(), 128, 16, || {
+            polls += 1;
+            polls == 3
+        });
+        assert!(matches!(ex.completion, ValidationCompletion::Cancelled));
+        assert_eq!(
+            (ex.coverage.checked_obus, ex.coverage.malformed_units),
+            (1, 0)
         );
-        assert!(matches!(
-            execution.completion,
-            ValidationCompletion::Cancelled
-        ));
-        assert_eq!(execution.coverage.checked_obus, 1);
-        assert_eq!(execution.coverage.malformed_units, 0);
-        assert!(execution.counts.errors > 0);
+        assert!(ex.counts.errors > 0);
     }
     #[test]
     fn cancellation_at_end_of_input_skips_finalization() {
         let mut polls = 0;
-        let execution = Validator::new(false).validate_reader_with_evidence(
-            &[][..],
-            &ValidationOptions::default(),
-            ValidationLimits {
-                max_unit_bytes: 16,
-                max_obus: 1,
-                max_diagnostics: 0,
-            },
-            || {
-                polls += 1;
-                polls == 2
-            },
-        );
-        assert!(matches!(
-            execution.completion,
-            ValidationCompletion::Cancelled
-        ));
-        assert!(!execution.coverage.finalized);
+        let ex = ev(&[][..], 1, 0, || {
+            polls += 1;
+            polls == 2
+        });
+        assert!(matches!(ex.completion, ValidationCompletion::Cancelled) && !ex.coverage.finalized);
     }
     #[test]
     fn obu_limit_keeps_checked_prefix_and_skips_finalization() {
         let data = ivf(&[&[0x02, 0x88, 0x05, 0x01, 0x08]]);
-        let validator = Validator::new(false);
-        let limits = ValidationLimits {
-            max_unit_bytes: 16,
-            max_obus: 1,
-            max_diagnostics: 0,
-        };
-        let options = ValidationOptions::default();
-        let execution =
-            validator.validate_reader_with_evidence(data.as_slice(), &options, limits, || false);
+        let ex = ev(data.as_slice(), 1, 0, || false);
         assert!(matches!(
-            execution.completion,
+            ex.completion,
             ValidationCompletion::ObuLimit { max_obus: 1 }
         ));
-        assert_eq!(execution.coverage.checked_obus, 1);
-        assert!(!execution.coverage.finalized);
-        assert!(execution.report.diagnostics.is_empty());
-        assert!(execution.counts.errors > 0);
+        assert_eq!(
+            (
+                ex.coverage.checked_obus,
+                ex.coverage.finalized,
+                ex.report.diagnostics.is_empty()
+            ),
+            (1, false, true)
+        );
+        assert!(ex.counts.errors > 0);
         let data = ivf(&[&[0x02, 0x88, 0x05]]);
-        let execution =
-            validator.validate_reader_with_evidence(data.as_slice(), &options, limits, || false);
-        assert!(matches!(
-            execution.completion,
-            ValidationCompletion::EndOfInput
-        ));
-        assert_eq!(execution.coverage.checked_obus, 1);
-        assert!(execution.coverage.finalized);
+        let ex = ev(data.as_slice(), 1, 0, || false);
+        assert!(matches!(ex.completion, ValidationCompletion::EndOfInput) && ex.coverage.finalized);
+        assert_eq!(ex.coverage.checked_obus, 1);
     }
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
         #[test]
         fn streamed_matches_in_memory(data in proptest::collection::vec(any::<u8>(), 0..512)) {
-            let in_memory = Validator::new(false).validate_bytes(&data);
-            prop_assert_eq!(streamed_signature(&data), signature(&in_memory));
+            prop_assert_eq!(streamed_sig(&data), sig(&Validator::new(false).validate_bytes(&data)));
         }
         #[test]
         fn streamed_matches_in_memory_ivf(tail in proptest::collection::vec(any::<u8>(), 0..512)) {
             let mut data = b"DKIF".to_vec();
             data.extend_from_slice(&tail);
-            let in_memory = Validator::new(false).validate_bytes(&data);
-            prop_assert_eq!(streamed_signature(&data), signature(&in_memory));
+            prop_assert_eq!(streamed_sig(&data), sig(&Validator::new(false).validate_bytes(&data)));
         }
     }
 }

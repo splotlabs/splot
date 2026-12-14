@@ -21,7 +21,9 @@ use crate::headers::sequence::{SequenceHeader, SuperblockSize};
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 
-use super::info::FrameType;
+use super::info::{
+    FrameType, all_frames_mask, read_explicit_frame_dims, read_short_or_full_refresh_flags,
+};
 use super::ref_state::ReferenceHeaderState;
 
 /// `NUM_REF_FRAMES` (AV2 v1.0.0 § 3): the number of reference-frame buffer slots.
@@ -396,23 +398,19 @@ pub(crate) fn parse_inter_control_into_with_reader<O: SyntaxObserver>(
     } else {
         let signal = sr.read_flag("signal_primary_ref_frame")?;
         control.signal_primary_ref_frame = Some(signal);
-        if !ctx.obu_type.is_tip_frame() {
-            control.disable_cross_frame_cdf_init =
-                Some(sr.read_flag("disable_cross_frame_cdf_init")?);
-        } else {
-            sr.inferred_bool("disable_cross_frame_cdf_init", "is_tip_frame", false);
-            control.disable_cross_frame_cdf_init = Some(false);
-        }
-        if signal {
-            control.primary_ref_frame = Some(sr.read_bits_u8("primary_ref_frame", 3)?);
-        } else {
-            sr.inferred_u64(
-                "primary_ref_frame",
-                "!signal_primary_ref_frame",
-                u64::from(PRIMARY_REF_CHOOSE),
-            );
-            control.primary_ref_frame = Some(PRIMARY_REF_CHOOSE);
-        }
+        control.disable_cross_frame_cdf_init = Some(sr.read_flag_or(
+            !ctx.obu_type.is_tip_frame(),
+            "disable_cross_frame_cdf_init",
+            "is_tip_frame",
+            false,
+        )?);
+        control.primary_ref_frame = Some(sr.read_bits_u8_or(
+            signal,
+            "primary_ref_frame",
+            3,
+            "!signal_primary_ref_frame",
+            PRIMARY_REF_CHOOSE,
+        )?);
     }
     if ctx.is_bridge {
         control.bridge_frame_overwrite_flag = Some(sr.read_flag("bridge_frame_overwrite_flag")?);
@@ -444,10 +442,8 @@ fn read_inter_refresh_frame_flags<O: SyntaxObserver>(
     };
     let num_ref_frames = u32::from(inter.num_ref_frames);
     if ctx.is_bridge {
-        let overwrite = control.bridge_frame_overwrite_flag.unwrap_or(false);
-        if !overwrite {
-            let idx = ctx.bridge_frame_ref_idx.unwrap_or(0);
-            let mask = 1u32.wrapping_shl(idx);
+        if !control.bridge_frame_overwrite_flag.unwrap_or(false) {
+            let mask = 1u32.wrapping_shl(ctx.bridge_frame_ref_idx.unwrap_or(0));
             sr.inferred_u64(
                 "refresh_frame_flags",
                 "IsBridge && !bridge_frame_overwrite_flag",
@@ -455,26 +451,17 @@ fn read_inter_refresh_frame_flags<O: SyntaxObserver>(
             );
             return Ok(Some(mask));
         }
-        if inter.enable_short_refresh_frame_flags {
-            return if sr.read_flag("has_refresh_frame_flags")? {
-                let idx = sr.read_bits("frame_to_refresh", ceil_log2(num_ref_frames))?;
-                Ok(Some(1u32.wrapping_shl(idx)))
-            } else {
-                sr.inferred_u64("refresh_frame_flags", "!has_refresh_frame_flags", 0);
-                Ok(Some(0))
-            };
-        }
-        return Ok(Some(sr.read_bits("refresh_frame_flags", num_ref_frames)?));
+        return Ok(Some(read_short_or_full_refresh_flags(
+            sr,
+            num_ref_frames,
+            inter.enable_short_refresh_frame_flags,
+        )?));
     }
     if ctx.obu_type == ObuType::RasFrame && seq.general.max_mlayer_id.get() == 0 {
         let Some(long_term_refs) = ctx.ras_long_term_ref_mask else {
             return Ok(None);
         };
-        let all_frames = 1u32
-            .checked_shl(num_ref_frames)
-            .unwrap_or(0)
-            .wrapping_sub(1);
-        let mask = all_frames & !long_term_refs;
+        let mask = all_frames_mask(num_ref_frames) & !long_term_refs;
         sr.inferred_u64(
             "refresh_frame_flags",
             "obu_type == OBU_RAS_FRAME && max_mlayer_id == 0",
@@ -485,16 +472,11 @@ fn read_inter_refresh_frame_flags<O: SyntaxObserver>(
     if ctx.frame_type == FrameType::Switch {
         return Ok(Some(sr.read_bits("refresh_frame_flags", num_ref_frames)?));
     }
-    if inter.enable_short_refresh_frame_flags {
-        let has = sr.read_flag("has_refresh_frame_flags")?;
-        if has {
-            let frame_to_refresh = sr.read_bits("frame_to_refresh", ceil_log2(num_ref_frames))?;
-            return Ok(Some(1u32.wrapping_shl(frame_to_refresh)));
-        }
-        sr.inferred_u64("refresh_frame_flags", "!has_refresh_frame_flags", 0);
-        return Ok(Some(0));
-    }
-    Ok(Some(sr.read_bits("refresh_frame_flags", num_ref_frames)?))
+    Ok(Some(read_short_or_full_refresh_flags(
+        sr,
+        num_ref_frames,
+        inter.enable_short_refresh_frame_flags,
+    )?))
 }
 
 fn parse_inter_reference_region<O: SyntaxObserver>(
@@ -510,8 +492,6 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         return Ok(());
     };
     let num_ref_frames = u32::from(inter.num_ref_frames);
-    let frame_width_bits = u32::from(seq.general.frame_width_bits.get());
-    let frame_height_bits = u32::from(seq.general.frame_height_bits.get());
     let is_tip = ctx.obu_type.is_tip_frame();
     let explicit_ref_frame_map = if ctx.frame_type == FrameType::Switch || ctx.is_bridge {
         sr.inferred_bool(
@@ -520,15 +500,13 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
             true,
         );
         true
-    } else if inter.explicit_ref_frame_map {
-        sr.read_flag("frame_explicit_ref_frame_map")?
     } else {
-        sr.inferred_bool(
+        sr.read_flag_or(
+            inter.explicit_ref_frame_map,
             "frame_explicit_ref_frame_map",
             "!explicit_ref_frame_map",
             false,
-        );
-        false
+        )?
     };
     control.explicit_ref_frame_map = Some(explicit_ref_frame_map);
     let mut num_total_refs = if ctx.is_bridge {
@@ -566,12 +544,12 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         control.ref_frame_idx = ref_frame_idx;
     }
     if ctx.is_bridge {
-        let bridge_w = sr
-            .read_bits("bridge_frame_width_minus_1", frame_width_bits)?
-            .saturating_add(1);
-        let bridge_h = sr
-            .read_bits("bridge_frame_height_minus_1", frame_height_bits)?
-            .saturating_add(1);
+        let (bridge_w, bridge_h) = read_explicit_frame_dims(
+            sr,
+            seq,
+            "bridge_frame_width_minus_1",
+            "bridge_frame_height_minus_1",
+        )?;
         if let Some((ref_w, ref_h)) = ctx
             .bridge_frame_ref_idx
             .and_then(|idx| ref_dims(reference_state, idx))
@@ -585,12 +563,8 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         control.frame_size =
             parse_frame_size_with_refs(sr, seq, reference_state, &control.ref_frame_idx)?;
     } else if frame_size_override_flag {
-        let w = sr
-            .read_bits("frame_width_minus_1", frame_width_bits)?
-            .saturating_add(1);
-        let h = sr
-            .read_bits("frame_height_minus_1", frame_height_bits)?
-            .saturating_add(1);
+        let (w, h) =
+            read_explicit_frame_dims(sr, seq, "frame_width_minus_1", "frame_height_minus_1")?;
         control.frame_size = Some(FrameSize::new(w, h));
     } else if let Some(size) = ctx.default_frame_size {
         control.frame_size = Some(size);
@@ -714,19 +688,15 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
                     col: read_tip_mv_sign(sr, "tip_global_mv_col_sign", col)?,
                 }
             };
-            let tip_sharp = sr.read_flag("tip_interpolation_filter_sharp")?;
-            let tip_interpolation_filter = if tip_sharp {
-                InterpolationFilter::EighttapSharp
-            } else {
-                let tip_regular = sr.read_flag("tip_interpolation_filter_regular")?;
-                if tip_regular {
+            control.tip_global_mv = Some(tip_global_mv);
+            control.tip_interpolation_filter =
+                Some(if sr.read_flag("tip_interpolation_filter_sharp")? {
+                    InterpolationFilter::EighttapSharp
+                } else if sr.read_flag("tip_interpolation_filter_regular")? {
                     InterpolationFilter::Eighttap
                 } else {
                     InterpolationFilter::EighttapSmooth
-                }
-            };
-            control.tip_global_mv = Some(tip_global_mv);
-            control.tip_interpolation_filter = Some(tip_interpolation_filter);
+                });
             control.stop = Some(InterStop::TipAsOutputReturn);
             return Ok(());
         }
@@ -765,36 +735,29 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         }
     }
     control.max_drl_bits_minus_1 = Some(max_drl_bits_minus_1);
-    let mv_precision = if scc_params.force_integer_mv {
+    control.mv_precision = Some(if scc_params.force_integer_mv {
         sr.absent("use_qtr_precision_mv", "force_integer_mv");
         MvPrecision::OnePel
+    } else if sr.read_flag("use_qtr_precision_mv")? {
+        MvPrecision::QuarterPel
+    } else if sr.read_flag("allow_high_precision_mv")? {
+        MvPrecision::EighthPel
     } else {
-        let use_qtr_precision_mv = sr.read_flag("use_qtr_precision_mv")?;
-        if use_qtr_precision_mv {
-            MvPrecision::QuarterPel
-        } else {
-            let allow_high_precision_mv = sr.read_flag("allow_high_precision_mv")?;
-            if allow_high_precision_mv {
-                MvPrecision::EighthPel
-            } else {
-                MvPrecision::HalfPel
-            }
-        }
-    };
-    control.mv_precision = Some(mv_precision);
+        MvPrecision::HalfPel
+    });
     control.force_integer_mv = Some(scc_params.force_integer_mv);
     control.interpolation_filter = Some(read_interpolation_filter_with_reader(sr)?);
     let mut motion_modes = [false; MOTION_MODES];
     for (mode, enabled) in motion_modes.iter_mut().enumerate().skip(INTERINTRA) {
-        if !inter.seq_frame_motion_modes_present_flag {
-            *enabled = inter.seq_enabled_motion_modes[mode];
+        *enabled = if !inter.seq_frame_motion_modes_present_flag {
+            inter.seq_enabled_motion_modes[mode]
         } else if inter.seq_enabled_motion_modes[mode] {
-            *enabled = sr.in_loop_item("mode", mode, |sr| {
+            sr.in_loop_item("mode", mode, |sr| {
                 sr.read_flag("frame_enabled_motion_modes")
-            })?;
+            })?
         } else {
-            *enabled = false;
-        }
+            false
+        };
     }
     control.frame_enabled_motion_modes = Some(motion_modes);
     control.disable_cdf_update = Some(sr.read_flag("disable_cdf_update")?);
@@ -860,18 +823,8 @@ fn parse_frame_size_with_refs<O: SyntaxObserver>(
                 return Ok(ref_dims(reference_state, idx).map(|(w, h)| FrameSize::new(w, h)));
             }
         }
-        let w = sr
-            .read_bits(
-                "frame_width_minus_1",
-                u32::from(seq.general.frame_width_bits.get()),
-            )?
-            .saturating_add(1);
-        let h = sr
-            .read_bits(
-                "frame_height_minus_1",
-                u32::from(seq.general.frame_height_bits.get()),
-            )?
-            .saturating_add(1);
+        let (w, h) =
+            read_explicit_frame_dims(sr, seq, "frame_width_minus_1", "frame_height_minus_1")?;
         Ok(Some(FrameSize::new(w, h)))
     })
 }
@@ -911,17 +864,7 @@ fn derive_implicit_ref_map(
         }
         ctx.order_hint?
     };
-    let default_slot = RefSlot {
-        valid: false,
-        order_hint: 0,
-        base_q_idx: 0,
-        counter: 0,
-        mlayer_id: 0,
-        tlayer_id: 0,
-        width: 0,
-        height: 0,
-    };
-    let mut slots = [default_slot; NUM_REF_FRAMES];
+    let mut slots = [RefSlot::default(); NUM_REF_FRAMES];
     for (i, slot) in slots.iter_mut().enumerate().take(num_ref_frames) {
         if let Some(f) = state.valid_facts(i) {
             slot.valid = true;

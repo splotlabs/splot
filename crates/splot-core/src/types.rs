@@ -8,92 +8,68 @@ use serde::{Deserialize, Serialize};
 /// `obu_xlayer_id` value (31) denoting global scope (AV2 v1.0.0 § 3, `GLOBAL_XLAYER_ID`).
 pub const GLOBAL_XLAYER_ID: ExtendedLayerId = ExtendedLayerId::from_bits(31);
 
-/// `obu_tlayer_id`: temporal layer id of an OBU (2 bits; AV2 § 6.2.2).
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-pub struct TemporalLayerId(u8);
+macro_rules! define_layer_id {
+    (
+        $(#[$meta:meta])*
+        $name:ident, max = $max:literal, label = $label:literal, bits = $bits:literal, field = $field:literal
+    ) => {
+        $(#[$meta])*
+        #[derive(
+            Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+        )]
+        pub struct $name(u8);
 
-impl TemporalLayerId {
-    /// Temporal layer id 0 (the base temporal layer).
-    pub const BASE: Self = Self(0);
+        impl $name {
+            #[doc = concat!($label, " 0 (the base ", $label, ").")]
+            pub const BASE: Self = Self(0);
 
-    /// Creates a temporal layer id from a value already known to fit the 2-bit `obu_tlayer_id` field (for example, just read from the bitstream).
-    #[must_use]
-    pub const fn from_bits(value: u8) -> Self {
-        Self(value)
-    }
+            #[doc = concat!("Creates a ", $label, " from a value already known to fit the ", $bits, "-bit `", $field, "` field.")]
+            #[must_use]
+            pub const fn from_bits(value: u8) -> Self {
+                Self(value)
+            }
 
-    /// Creates a temporal layer id, returning `None` if `value > 3` (2 bits).
-    #[must_use]
-    pub const fn try_new(value: u8) -> Option<Self> {
-        if value <= 3 { Some(Self(value)) } else { None }
-    }
+            #[doc = concat!("Creates a ", $label, ", returning `None` if `value > ", $max, "` (", $bits, " bits).")]
+            #[must_use]
+            pub const fn try_new(value: u8) -> Option<Self> {
+                if value <= $max { Some(Self(value)) } else { None }
+            }
 
-    /// Returns the raw value.
-    #[must_use]
-    pub const fn get(self) -> u8 {
-        self.0
-    }
+            /// Returns the raw value.
+            #[must_use]
+            pub const fn get(self) -> u8 {
+                self.0
+            }
+        }
+    };
 }
 
-/// `obu_mlayer_id`: embedded layer id of an OBU (3 bits; AV2 § 6.2.2).
-#[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-pub struct EmbeddedLayerId(u8);
-
-impl EmbeddedLayerId {
-    /// Embedded layer id 0 (the base embedded layer).
-    pub const BASE: Self = Self(0);
-
-    /// Creates an embedded layer id from a value already known to fit the 3-bit `obu_mlayer_id` field.
-    #[must_use]
-    pub const fn from_bits(value: u8) -> Self {
-        Self(value)
-    }
-
-    /// Creates an embedded layer id, returning `None` if `value > 7` (3 bits).
-    #[must_use]
-    pub const fn try_new(value: u8) -> Option<Self> {
-        if value <= 7 { Some(Self(value)) } else { None }
-    }
-
-    /// Returns the raw value.
-    #[must_use]
-    pub const fn get(self) -> u8 {
-        self.0
-    }
-}
-
-/// `obu_xlayer_id`: extended layer id of an OBU (5 bits; AV2 § 6.2.2).
-#[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-pub struct ExtendedLayerId(u8);
+define_layer_id!(
+    /// `obu_tlayer_id`: temporal layer id of an OBU (2 bits; AV2 § 6.2.2).
+    TemporalLayerId,
+    max = 3,
+    label = "temporal layer id",
+    bits = "2",
+    field = "obu_tlayer_id"
+);
+define_layer_id!(
+    /// `obu_mlayer_id`: embedded layer id of an OBU (3 bits; AV2 § 6.2.2).
+    EmbeddedLayerId,
+    max = 7,
+    label = "embedded layer id",
+    bits = "3",
+    field = "obu_mlayer_id"
+);
+define_layer_id!(
+    /// `obu_xlayer_id`: extended layer id of an OBU (5 bits; AV2 § 6.2.2).
+    ExtendedLayerId,
+    max = 31,
+    label = "extended layer id",
+    bits = "5",
+    field = "obu_xlayer_id"
+);
 
 impl ExtendedLayerId {
-    /// Extended layer id 0 (the base extended layer).
-    pub const BASE: Self = Self(0);
-
-    /// Creates an extended layer id from a value already known to fit the 5-bit `obu_xlayer_id` field.
-    #[must_use]
-    pub const fn from_bits(value: u8) -> Self {
-        Self(value)
-    }
-
-    /// Creates an extended layer id, returning `None` if `value > 31` (5 bits).
-    #[must_use]
-    pub const fn try_new(value: u8) -> Option<Self> {
-        if value <= 31 { Some(Self(value)) } else { None }
-    }
-
-    /// Returns the raw value.
-    #[must_use]
-    pub const fn get(self) -> u8 {
-        self.0
-    }
-
     /// Returns `true` if this is [`GLOBAL_XLAYER_ID`].
     #[must_use]
     pub const fn is_global(self) -> bool {
@@ -101,57 +77,96 @@ impl ExtendedLayerId {
     }
 }
 
-fn pop_lowest_bit(mask: &mut u32) -> Option<u8> {
-    if *mask == 0 {
-        return None;
-    }
-    let bit = mask.trailing_zeros() as u8;
-    *mask &= *mask - 1;
-    Some(bit)
+macro_rules! define_layer_set {
+    (
+        $(#[$meta:meta])*
+        $set:ident($raw:ty), iter = $iter:ident, item = $item:ident, limit = $limit:literal, bits = $bits:literal, plural = $plural:literal
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub struct $set($raw);
+
+        impl $set {
+            #[doc = concat!("Builds a set from a raw ", $bits, "-bit mask.")]
+            #[must_use]
+            pub const fn from_mask(mask: $raw) -> Self {
+                Self(mask)
+            }
+
+            #[doc = concat!("Returns the raw ", $bits, "-bit mask.")]
+            #[must_use]
+            pub const fn bits(self) -> $raw {
+                self.0
+            }
+
+            /// Returns `true` when no layer bit is set.
+            #[must_use]
+            pub const fn is_empty(self) -> bool {
+                self.0 == 0
+            }
+
+            #[doc = concat!("Number of ", $plural, " in the set.")]
+            #[must_use]
+            pub const fn len(self) -> usize {
+                self.0.count_ones() as usize
+            }
+
+            const fn bit(id: $item) -> $raw {
+                const ONE: $raw = 1;
+                let raw = id.get();
+                if raw < $limit { ONE << raw } else { 0 }
+            }
+
+            /// Returns `true` if `id` is present.
+            #[must_use]
+            pub const fn contains(self, id: $item) -> bool {
+                (self.0 & Self::bit(id)) != 0
+            }
+
+            /// Inserts `id`, returning `true` if it was not previously set.
+            pub const fn insert(&mut self, id: $item) -> bool {
+                let prev = self.0;
+                self.0 |= Self::bit(id);
+                self.0 != prev
+            }
+
+            #[doc = concat!("Iterates present ", $plural, " in ascending id order.")]
+            #[must_use]
+            pub const fn iter(self) -> $iter {
+                $iter(self.0)
+            }
+        }
+
+        #[doc = concat!("Ascending iterator over [`", stringify!($set), "`].")]
+        #[derive(Debug, Clone)]
+        pub struct $iter($raw);
+
+        impl Iterator for $iter {
+            type Item = $item;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.0 == 0 {
+                    return None;
+                }
+                let bit = self.0.trailing_zeros() as u8;
+                self.0 &= self.0 - 1;
+                Some($item::from_bits(bit))
+            }
+        }
+    };
 }
 
-/// Compact 32-bit bitset of [`ExtendedLayerId`] (`0..32`), iterating in ascending id order.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct XLayerSet(u32);
+define_layer_set!(
+    /// Compact 32-bit bitset of [`ExtendedLayerId`] (`0..32`), iterating in ascending id order.
+    XLayerSet(u32),
+    iter = XLayerIter,
+    item = ExtendedLayerId,
+    limit = 32,
+    bits = "32",
+    plural = "extended layers"
+);
 
 impl XLayerSet {
-    /// Builds a set from a raw 32-bit mask.
-    #[must_use]
-    pub const fn from_mask(mask: u32) -> Self {
-        Self(mask)
-    }
-
-    /// Returns the raw 32-bit mask.
-    #[must_use]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    /// Returns `true` when no layer bit is set.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    /// Number of extended layers in the set.
-    #[must_use]
-    pub const fn len(self) -> usize {
-        self.0.count_ones() as usize
-    }
-
-    /// Returns `true` if `id` is present.
-    #[must_use]
-    pub const fn contains(self, id: ExtendedLayerId) -> bool {
-        (self.0 & layer_bit(id.get(), 32)) != 0
-    }
-
-    /// Inserts `id`, returning `true` if it was not previously set.
-    pub const fn insert(&mut self, id: ExtendedLayerId) -> bool {
-        let prev = self.0;
-        self.0 |= layer_bit(id.get(), 32);
-        self.0 != prev
-    }
-
     /// Clears all bits.
     pub const fn clear(&mut self) {
         self.0 = 0;
@@ -161,90 +176,17 @@ impl XLayerSet {
     pub const fn union_with(&mut self, other: Self) {
         self.0 |= other.0;
     }
-
-    /// Iterates present extended layers in ascending id order.
-    #[must_use]
-    pub const fn iter(self) -> XLayerIter {
-        XLayerIter(self.0)
-    }
 }
 
-/// Ascending iterator over [`XLayerSet`].
-#[derive(Debug, Clone)]
-pub struct XLayerIter(u32);
-
-impl Iterator for XLayerIter {
-    type Item = ExtendedLayerId;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        pop_lowest_bit(&mut self.0).map(ExtendedLayerId::from_bits)
-    }
-}
-
-/// Compact 8-bit bitset of [`EmbeddedLayerId`] (`0..8`), iterating in ascending id order.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MLayerSet(u8);
-
-impl MLayerSet {
-    /// Builds a set from a raw 8-bit mask.
-    #[must_use]
-    pub const fn from_mask(mask: u8) -> Self {
-        Self(mask)
-    }
-
-    /// Returns the raw 8-bit mask.
-    #[must_use]
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
-    /// Returns `true` when no layer bit is set.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    /// Number of embedded layers in the set.
-    #[must_use]
-    pub const fn len(self) -> usize {
-        self.0.count_ones() as usize
-    }
-
-    /// Returns `true` if `id` is present.
-    #[must_use]
-    pub const fn contains(self, id: EmbeddedLayerId) -> bool {
-        (self.0 & layer_bit(id.get(), 8) as u8) != 0
-    }
-
-    /// Inserts `id`, returning `true` if it was not previously set.
-    pub const fn insert(&mut self, id: EmbeddedLayerId) -> bool {
-        let prev = self.0;
-        self.0 |= layer_bit(id.get(), 8) as u8;
-        self.0 != prev
-    }
-
-    /// Iterates present embedded layers in ascending id order.
-    #[must_use]
-    pub const fn iter(self) -> MLayerIter {
-        MLayerIter(self.0 as u32)
-    }
-}
-
-const fn layer_bit(id: u8, limit: u8) -> u32 {
-    if id < limit { 1u32 << id } else { 0 }
-}
-
-/// Ascending iterator over [`MLayerSet`].
-#[derive(Debug, Clone)]
-pub struct MLayerIter(u32);
-
-impl Iterator for MLayerIter {
-    type Item = EmbeddedLayerId;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        pop_lowest_bit(&mut self.0).map(EmbeddedLayerId::from_bits)
-    }
-}
+define_layer_set!(
+    /// Compact 8-bit bitset of [`EmbeddedLayerId`] (`0..8`), iterating in ascending id order.
+    MLayerSet(u8),
+    iter = MLayerIter,
+    item = EmbeddedLayerId,
+    limit = 8,
+    bits = "8",
+    plural = "embedded layers"
+);
 
 /// AV2 OBU type (`obu_type`; AV2 v1.0.0 Table 6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

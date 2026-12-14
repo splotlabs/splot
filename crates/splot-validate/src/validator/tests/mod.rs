@@ -5,7 +5,7 @@
 
 pub(in crate::validator::tests) use super::*;
 pub(in crate::validator::tests) use crate::context::ValidatorContext;
-pub(in crate::validator::tests) use crate::diagnostic::{Diagnostic, ValidationReport};
+pub(in crate::validator::tests) use crate::diagnostic::ValidationReport;
 pub(in crate::validator::tests) use crate::options::ValidationOptions;
 
 macro_rules! obus {

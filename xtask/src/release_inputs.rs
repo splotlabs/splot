@@ -5,14 +5,13 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{cargo, sha256_hex};
+use crate::util::{cargo_bin, load_toml, read_bytes, sha256_hex, write_bytes};
 
 const CLI_PACKAGE: &str = "splot-cli";
 const MANIFEST: &str = "release-inputs.sha256";
@@ -23,12 +22,13 @@ const TARGETS: [&str; 3] = [
 ];
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
+/// Generates or checks `crates/splot-cli/release-inputs.sha256`.
 pub(crate) fn run(root: &Path, check: bool) -> Result<()> {
     let path = root.join("crates/splot-cli").join(MANIFEST);
     let rendered = render(root)?;
     if check {
         ensure!(
-            path.is_file() && fs::read(&path)? == rendered.as_bytes(),
+            path.is_file() && std::fs::read(&path)? == rendered.as_bytes(),
             "The release input manifest is stale or missing. Run `cargo xtask release-inputs`."
         );
         let files = cargo_stdout(
@@ -47,7 +47,7 @@ pub(crate) fn run(root: &Path, check: bool) -> Result<()> {
             "Include `{MANIFEST}` in the `{CLI_PACKAGE}` Cargo package."
         );
     } else {
-        fs::write(&path, rendered).with_context(|| format!("Write {}", path.display()))?;
+        write_bytes(&path, rendered)?;
     }
     Ok(())
 }
@@ -55,7 +55,7 @@ pub(crate) fn run(root: &Path, check: bool) -> Result<()> {
 fn render(root: &Path) -> Result<String> {
     let mut manifest = String::new();
     let mut record = |name: &str, bytes: &[u8]| writeln!(manifest, "{}  {name}", sha256_hex(bytes));
-    let mut config = read_toml(root, ".cargo/config.toml")?;
+    let mut config: toml::Table = load_toml(&root.join(".cargo/config.toml"))?;
     config.remove("alias");
     if let Some(env) = config.get_mut("env").and_then(toml::Value::as_table_mut) {
         env.remove("RUST_MIN_STACK");
@@ -67,17 +67,17 @@ fn render(root: &Path) -> Result<String> {
         ".cargo/config.toml (build settings)",
         toml::to_string(&config)?.as_bytes(),
     )?;
-    let workspace = read_toml(root, "Cargo.toml")?;
-    let workspace_config = workspace
+    let workspace: toml::Table = load_toml(&root.join("Cargo.toml"))?;
+    let ws_cfg = workspace
         .get("workspace")
         .context("Read workspace settings.")?;
-    let package = workspace_config
+    let pkg = ws_cfg
         .get("package")
         .context("Read workspace package settings.")?;
     let compiler = [
-        workspace_config.get("resolver"),
-        package.get("edition"),
-        package.get("rust-version"),
+        ws_cfg.get("resolver"),
+        pkg.get("edition"),
+        pkg.get("rust-version"),
     ];
     record(
         "Cargo.toml (workspace compiler settings)",
@@ -85,21 +85,21 @@ fn render(root: &Path) -> Result<String> {
     )?;
     let profile = workspace
         .get("profile")
-        .and_then(|profiles| profiles.get("release"))
+        .and_then(|p| p.get("release"))
         .and_then(toml::Value::as_table)
         .context("Add the `[profile.release]` table to `Cargo.toml`.")?;
     record(
         "Cargo.toml (release profile)",
         toml::to_string(profile)?.as_bytes(),
     )?;
-    let toolchain = read_toml(root, "rust-toolchain.toml")?;
+    let toolchain: toml::Table = load_toml(&root.join("rust-toolchain.toml"))?;
     let channel = toolchain
         .get("toolchain")
-        .and_then(|toolchain| toolchain.get("channel"))
+        .and_then(|t| t.get("channel"))
         .and_then(toml::Value::as_str)
         .context("Read the Rust toolchain channel.")?;
     record("rust-toolchain.toml (channel)", channel.as_bytes())?;
-    let lockfile: Lockfile = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
+    let lockfile: Lockfile = load_toml(&root.join("Cargo.lock"))?;
     for target in TARGETS {
         record(
             &format!("Cargo (locked product dependencies and features for {target})"),
@@ -111,22 +111,13 @@ fn render(root: &Path) -> Result<String> {
         "docs/references/THIRD-PARTY-NOTICES.md",
         "scripts/release/bundle.py",
     ] {
-        record(
-            path,
-            &fs::read(root.join(path)).with_context(|| format!("Read {path}"))?,
-        )?;
+        record(path, &read_bytes(&root.join(path))?)?;
     }
     Ok(manifest)
 }
 
-fn read_toml(root: &Path, name: &str) -> Result<toml::Table> {
-    fs::read_to_string(root.join(name))?
-        .parse()
-        .with_context(|| format!("Read TOML in `{name}`."))
-}
-
 fn cargo_stdout(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new(cargo())
+    let output = Command::new(cargo_bin())
         .current_dir(root)
         .args(args)
         .output()?;
@@ -189,20 +180,16 @@ fn product_dependency<'a>(
     line: &'a str,
 ) -> Result<(&'a str, Option<&'a LockedPackage>, &'a str)> {
     let (package, features) = line.rsplit_once('|').context("Read Cargo tree output.")?;
-    let (name, version_and_source) = package
+    let (name, ver_src) = package
         .split_once(" v")
         .context("Read the Cargo package name and version.")?;
-    let (version, source) = version_and_source
-        .split_once(' ')
-        .unwrap_or((version_and_source, ""));
+    let (version, source) = ver_src.split_once(' ').unwrap_or((ver_src, ""));
     let source = source
         .strip_prefix("(proc-macro)")
         .unwrap_or(source)
         .trim_start();
-    let location = source
-        .strip_prefix('(')
-        .and_then(|location| location.strip_suffix(')'));
-    if location.is_some_and(|location| Path::new(location).starts_with(root)) {
+    let location = source.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+    if location.is_some_and(|loc| Path::new(loc).starts_with(root)) {
         return Ok((name, None, features));
     }
     Ok((
@@ -217,21 +204,19 @@ impl Lockfile {
         let mut matches: Vec<_> = self
             .package
             .iter()
-            .filter(|pkg| pkg.name == name && pkg.version == version && pkg.source.is_some())
+            .filter(|p| p.name == name && p.version == version && p.source.is_some())
             .collect();
         if matches.len() > 1 {
-            matches.retain(|pkg| match (location, pkg.source.as_deref()) {
-                (None, Some(source)) => source == CRATES_IO,
-                (Some(location), Some(source)) => source
+            matches.retain(|p| match (location, p.source.as_deref()) {
+                (None, Some(src)) => src == CRATES_IO,
+                (Some(loc), Some(src)) => src
                     .strip_prefix("git+")
-                    .is_some_and(|source| source.starts_with(location) && location.contains('#')),
+                    .is_some_and(|s| s.starts_with(loc) && loc.contains('#')),
                 _ => false,
             });
         }
         let [package] = matches.as_slice() else {
-            anyhow::bail!(
-                "Find one locked source for `{name}` version `{version}` ({location:?})."
-            );
+            bail!("Find one locked source for `{name}` version `{version}` ({location:?}).");
         };
         Ok(package)
     }
@@ -240,22 +225,16 @@ impl Lockfile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn product_dependencies_use_exact_external_sources() {
-        let lockfile = toml::from_str::<Lockfile>(
-            r#"
-            [[package]]
-            name = "codec"
-            version = "0.1.0"
-            source = "git+https://example.com/codec#12345678abcdef"
 
-            [[package]]
-            name = "codec"
-            version = "0.1.0"
-            source = "registry+https://github.com/rust-lang/crates.io-index"
-            checksum = "registry-checksum"
-            "#,
-        )
+    #[test]
+    fn product_dependencies_resolve_external_and_ignore_local() {
+        let lockfile: Lockfile = toml::from_str(concat!(
+            "[[package]]\nname = \"codec\"\nversion = \"0.1.0\"\n",
+            "source = \"git+https://example.com/codec#12345678abcdef\"\n",
+            "[[package]]\nname = \"codec\"\nversion = \"0.1.0\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "checksum = \"registry-checksum\"\n",
+        ))
         .unwrap();
         let root = Path::new("/repo");
         let (_, git, features) = product_dependency(
@@ -269,12 +248,9 @@ mod tests {
             git.unwrap().source.as_deref(),
             Some("git+https://example.com/codec#12345678abcdef")
         );
-        let (_, registry, _) =
+        let (_, reg, _) =
             product_dependency(root, &lockfile, "codec v0.1.0 (proc-macro)|").unwrap();
-        assert_eq!(
-            registry.unwrap().checksum.as_deref(),
-            Some("registry-checksum")
-        );
+        assert_eq!(reg.unwrap().checksum.as_deref(), Some("registry-checksum"));
         assert!(
             product_dependency(
                 root,
@@ -283,20 +259,23 @@ mod tests {
             )
             .is_err()
         );
-    }
-    #[test]
-    fn product_dependencies_ignore_local_paths_and_versions() {
-        let empty_lockfile = Lockfile {
+
+        let empty = Lockfile {
             package: Vec::new(),
         };
-        let local =
-            |path, line| product_dependency(Path::new(path), &empty_lockfile, line).unwrap();
         assert_eq!(
-            local("/repo", "splot-cli v0.0.0 (/repo/crates/splot-cli)|default"),
-            local(
-                "/repo | clone",
+            product_dependency(
+                Path::new("/repo"),
+                &empty,
+                "splot-cli v0.0.0 (/repo/crates/splot-cli)|default"
+            )
+            .unwrap(),
+            product_dependency(
+                Path::new("/repo | clone"),
+                &empty,
                 "splot-cli v0.1.0 (proc-macro) (/repo | clone/crates/splot-cli)|default"
-            ),
+            )
+            .unwrap(),
         );
     }
 }

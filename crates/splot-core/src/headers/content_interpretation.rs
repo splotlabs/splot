@@ -301,23 +301,17 @@ pub(crate) fn parse_content_interpretation_with_reader<O: SyntaxObserver>(
         let reserved_2bit = sr.read_bits_u8("ci_reserved_2bit", 2)?;
         let color_description = if color_description_present_flag {
             let color_description_idc = sr.read_rg("ci_color_description_idc", 2)?;
-            let primaries = if color_description_idc == 0 {
-                Some(ColorPrimariesTriple {
-                    color_primaries: sr.read_bits_u8("ci_color_primaries", 8)?,
-                    transfer_characteristics: sr.read_bits_u8("ci_transfer_characteristics", 8)?,
-                    matrix_coefficients: sr.read_bits_u8("ci_matrix_coefficients", 8)?,
-                })
-            } else {
-                sr.absents(
+            let primaries = sr
+                .read_rgb_u8(
+                    color_description_idc == 0,
                     "ci_color_description_idc != 0",
-                    &[
+                    [
                         "ci_color_primaries",
                         "ci_transfer_characteristics",
                         "ci_matrix_coefficients",
                     ],
-                );
-                None
-            };
+                )?
+                .map(|(p, t, m)| triple(p, t, m));
             let full_range_flag = sr.read_flag("ci_full_range_flag")?;
             Some(ColorDescription {
                 color_description_idc,
@@ -373,11 +367,7 @@ pub(crate) fn parse_content_interpretation_with_reader<O: SyntaxObserver>(
             sr.absent("ci_aspect_ratio_idc", "!ci_aspect_ratio_info_present_flag");
             None
         };
-        let timing_info = if timing_info_present_flag {
-            Some(parse_timing_info_with_reader(sr)?)
-        } else {
-            None
-        };
+        let timing_info = sr.read_if(timing_info_present_flag, parse_timing_info_with_reader)?;
         Ok(ContentInterpretation {
             scan_type_idc,
             color_description,
@@ -393,220 +383,119 @@ pub(crate) fn parse_content_interpretation_with_reader<O: SyntaxObserver>(
 mod tests {
     use super::*;
     use crate::error::Error;
-    use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
-    fn fixed_header(scan_type: u32, reserved_2bit: u32) -> Bits {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(scan_type, 2), raw("0000"), f(reserved_2bit, 2) }
-        bits
+    use crate::test_bits::{Bits, parse_bits, reader_at_zero, tbits};
+
+    fn parse_ci(f: impl FnOnce(&mut Bits)) -> Result<ContentInterpretation> {
+        parse_bits(f, parse_content_interpretation)
     }
-    fn timing_info_bits(
-        display_tick: u32,
-        time_scale: u32,
-        equal_picture_interval: bool,
-        num_ticks_minus_1: u32,
-    ) -> Bits {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(display_tick, 32), f(time_scale, 32) }
-        crate::test_bits::tbits! { bits; bit(u8::from(equal_picture_interval)) }
-        if equal_picture_interval {
-            bits.uvlc(num_ticks_minus_1);
-        }
-        bits
-    }
-    #[test]
-    fn parses_with_all_optional_flags_false() {
-        let data = fixed_header(0, 0).into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let ci = parse_content_interpretation(&mut reader).unwrap();
-        assert_eq!(ci.scan_type_idc.get(), 0);
-        assert_eq!(ci.color_description, None);
-        assert_eq!(ci.chroma_sample_position, None);
-        assert_eq!(ci.aspect_ratio, None);
-        assert_eq!(ci.timing_info, None);
-        assert_eq!(ci.reserved_2bit, 0);
-    }
+
     #[test]
     fn parses_with_timing_info_present() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(1, 2), raw("0001"), f(0, 2) }
-        let timing = timing_info_bits(1000, 30000, true, 1);
-        bits.bits.extend(timing.bits);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let ci = parse_content_interpretation(&mut reader).unwrap();
-        let timing = ci.timing_info.unwrap();
-        assert_eq!(timing.num_units_in_display_tick, 1000);
-        assert_eq!(timing.time_scale, 30000);
-        assert!(timing.equal_picture_interval);
-        assert_eq!(timing.num_ticks_per_picture_minus_1, Some(1));
+        let ci = parse_ci(|b| {
+            tbits! { b; f(1, 2), raw("0001"), f(0, 2), f(1000, 32), f(30000, 32), bit(1), uvlc(1) }
+        })
+        .unwrap();
+        let t = ci.timing_info.unwrap();
+        assert_eq!(
+            (
+                t.num_units_in_display_tick,
+                t.time_scale,
+                t.equal_picture_interval,
+                t.num_ticks_per_picture_minus_1
+            ),
+            (1000, 30000, true, Some(1)),
+        );
     }
+
     #[test]
-    fn parses_color_description_with_primaries_and_full_range() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(0, 2), raw("1000"), f(0, 2), rg(0, 2), f(1, 8) }
-        crate::test_bits::tbits! { bits; f(13, 8), f(6, 8), bit(1) }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let ci = parse_content_interpretation(&mut reader).unwrap();
-        let color = ci.color_description.unwrap();
-        assert_eq!(color.color_description_idc, 0);
-        let primaries = color.primaries.unwrap();
-        assert_eq!(primaries.color_primaries, 1);
-        assert_eq!(primaries.transfer_characteristics, 13);
-        assert_eq!(primaries.matrix_coefficients, 6);
-        assert!(color.full_range_flag);
-    }
-    #[test]
-    fn parses_color_description_nonzero_idc_skips_primaries() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(0, 2), bit(1) }
-        crate::test_bits::tbits! { bits; raw("000"), f(0, 2) }
-        crate::test_bits::tbits! { bits; rg(2, 2), bit(0) }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let ci = parse_content_interpretation(&mut reader).unwrap();
-        let color = ci.color_description.unwrap();
-        assert_eq!(color.color_description_idc, 2);
-        assert_eq!(color.primaries, None);
-        assert!(!color.full_range_flag);
-    }
-    #[test]
-    fn parses_chroma_sample_position_with_bottom_when_not_progressive() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(2, 2), raw("0100"), f(0, 2), uvlc(2), uvlc(5) }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let ci = parse_content_interpretation(&mut reader).unwrap();
-        let chroma = ci.chroma_sample_position.unwrap();
-        assert_eq!(chroma.top, 2);
-        assert_eq!(chroma.bottom, 5);
-    }
-    #[test]
-    fn chroma_sample_position_infers_bottom_when_progressive() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(1, 2), raw("01") }
-        crate::test_bits::tbits! { bits; raw("00"), f(0, 2) }
-        bits.uvlc(3);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let ci = parse_content_interpretation(&mut reader).unwrap();
-        let chroma = ci.chroma_sample_position.unwrap();
-        assert_eq!(chroma.top, 3);
-        assert_eq!(chroma.bottom, 3);
-    }
-    #[test]
-    fn parses_aspect_ratio_extended_sar_path() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(0, 2), raw("00") }
-        bits.bit(1);
-        crate::test_bits::tbits! { bits; bit(0), f(0, 2) }
-        crate::test_bits::tbits! { bits; f(255, 8), uvlc(16), uvlc(9) }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let ci = parse_content_interpretation(&mut reader).unwrap();
-        let aspect = ci.aspect_ratio.unwrap();
-        assert_eq!(aspect.aspect_ratio_idc, 255);
-        let sar = aspect.extended_sar.unwrap();
-        assert_eq!(sar.sar_width, 16);
-        assert_eq!(sar.sar_height, 9);
-    }
-    #[test]
-    fn parses_aspect_ratio_indexed_path() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(0, 2), raw("00") }
-        bits.bit(1);
-        crate::test_bits::tbits! { bits; bit(0), f(0, 2) }
-        bits.f(1, 8);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let ci = parse_content_interpretation(&mut reader).unwrap();
-        let aspect = ci.aspect_ratio.unwrap();
-        assert_eq!(aspect.aspect_ratio_idc, 1);
-        assert_eq!(aspect.extended_sar, None);
-    }
-    #[test]
-    fn preserves_reserved_2bit_value() {
-        let data = fixed_header(0, 0b10).into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let ci = parse_content_interpretation(&mut reader).unwrap();
+    fn parses_content_interpretation_fields_and_errors() {
+        let ci = parse_ci(|b| {
+            tbits! { b; f(0, 2), raw("0000"), f(0, 2) }
+        })
+        .unwrap();
+        assert_eq!((ci.scan_type_idc.get(), ci.reserved_2bit), (0, 0));
+        assert!(
+            ci.color_description.is_none()
+                && ci.chroma_sample_position.is_none()
+                && ci.aspect_ratio.is_none()
+                && ci.timing_info.is_none()
+        );
+
+        let ci = parse_ci(|b| {
+            tbits! { b; f(0, 2), raw("0000"), f(0b10, 2) }
+        })
+        .unwrap();
         assert_eq!(ci.reserved_2bit, 0b10);
-    }
-    #[test]
-    fn reports_eof_in_fixed_header() {
-        let mut reader = BitReader::new(&[], ByteOffset::new(0));
+
+        let ci = parse_ci(|b| { tbits! { b; f(0, 2), raw("1000"), f(0, 2), rg(0, 2), f(1, 8), f(13, 8), f(6, 8), bit(1) } }).unwrap();
+        let c = ci.color_description.unwrap();
+        assert_eq!(
+            (c.color_description_idc, c.primaries, c.full_range_flag),
+            (0, Some(triple(1, 13, 6)), true)
+        );
+
+        let ci = parse_ci(|b| {
+            tbits! { b; f(0, 2), raw("1000"), f(0, 2), rg(2, 2), bit(0) }
+        })
+        .unwrap();
+        let c = ci.color_description.unwrap();
+        assert_eq!(
+            (c.color_description_idc, c.primaries, c.full_range_flag),
+            (2, None, false)
+        );
+
+        let ci = parse_ci(|b| {
+            tbits! { b; f(2, 2), raw("0100"), f(0, 2), uvlc(2), uvlc(5) }
+        })
+        .unwrap();
+        let ch = ci.chroma_sample_position.unwrap();
+        assert_eq!((ch.top, ch.bottom), (2, 5));
+
+        let ci = parse_ci(|b| {
+            tbits! { b; f(1, 2), raw("0100"), f(0, 2), uvlc(3) }
+        })
+        .unwrap();
+        let ch = ci.chroma_sample_position.unwrap();
+        assert_eq!((ch.top, ch.bottom), (3, 3));
+
+        let ci = parse_ci(|b| {
+            tbits! { b; f(0, 2), raw("0010"), f(0, 2), f(255, 8), uvlc(16), uvlc(9) }
+        })
+        .unwrap();
+        let ar = ci.aspect_ratio.unwrap();
+        assert_eq!(
+            (
+                ar.aspect_ratio_idc,
+                ar.extended_sar.map(|s| (s.sar_width, s.sar_height))
+            ),
+            (255, Some((16, 9)))
+        );
+
+        let ci = parse_ci(|b| {
+            tbits! { b; f(0, 2), raw("0010"), f(0, 2), f(1, 8) }
+        })
+        .unwrap();
+        let ar = ci.aspect_ratio.unwrap();
+        assert_eq!((ar.aspect_ratio_idc, ar.extended_sar), (1, None));
+
         assert!(matches!(
-            parse_content_interpretation(&mut reader),
+            parse_content_interpretation(&mut reader_at_zero(&[])),
             Err(Error::UnexpectedEof { .. })
         ));
-    }
-    #[test]
-    fn reports_eof_inside_timing_info() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(0, 2), raw("000") }
-        crate::test_bits::tbits! { bits; bit(1), f(0, 2), f(0xFFFF, 16) }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
         assert!(matches!(
-            parse_content_interpretation(&mut reader),
+            parse_ci(|b| {
+                tbits! { b; f(0, 2), raw("0001"), f(0, 2), f(0xFFFF, 16) }
+            }),
             Err(Error::UnexpectedEof { .. })
         ));
-    }
-    #[test]
-    fn derived_color_normalizes_presets_and_explicit() {
-        let preset = ColorDescription {
-            color_description_idc: 1,
-            primaries: None,
-            full_range_flag: false,
-        };
-        let explicit = ColorDescription {
-            color_description_idc: 0,
-            primaries: Some(ColorPrimariesTriple {
-                color_primaries: 1,
-                transfer_characteristics: 1,
-                matrix_coefficients: 1,
+        assert!(matches!(
+            parse_ci(|b| {
+                tbits! { b; f(0, 2), raw("0001"), f(0, 2), f(0, 32), f(1, 32), bit(0) }
             }),
-            full_range_flag: false,
-        };
-        assert_eq!(preset.derived(), explicit.derived());
-        assert_eq!(preset.derived().code_points, triple(1, 1, 1));
-        let preset_triple = |idc: u32| {
-            ColorDescription {
-                color_description_idc: idc,
-                primaries: None,
-                full_range_flag: false,
-            }
-            .derived()
-            .code_points
-        };
-        assert_eq!(preset_triple(2), triple(9, 16, 9)); // BT.2100 PQ
-        assert_eq!(preset_triple(3), triple(9, 18, 9)); // BT.2100 HLG
-        assert_eq!(preset_triple(4), triple(1, 13, 0)); // sRGB
-        assert_eq!(preset_triple(5), triple(1, 13, 5)); // sYCC
-        let bt2100_pq = ColorDescription {
-            color_description_idc: 2,
-            primaries: None,
-            full_range_flag: false,
-        };
-        assert_ne!(preset.derived(), bt2100_pq.derived());
-        let reserved = ColorDescription {
-            color_description_idc: 50,
-            primaries: None,
-            full_range_flag: true,
-        };
-        assert_eq!(reserved.derived().code_points, triple(2, 2, 2));
-        assert!(reserved.derived().full_range);
-        let explicit_unspecified = ColorDescription {
-            color_description_idc: 0,
-            primaries: Some(ColorPrimariesTriple {
-                color_primaries: 2,
-                transfer_characteristics: 2,
-                matrix_coefficients: 2,
-            }),
-            full_range_flag: true,
-        };
-        assert_eq!(reserved.derived(), explicit_unspecified.derived());
+            Err(Error::InvalidSequenceHeader { .. })
+        ));
     }
+
     #[test]
     fn shortest_descriptions_keep_the_derived_values() {
         for (code_points, idc) in [
@@ -615,100 +504,111 @@ mod tests {
             (triple(1, 13, 5), 5),
         ] {
             let color = ColorDescription::from_code_points(code_points, true);
-            assert_eq!((color.color_description_idc, color.primaries), (idc, None));
-            assert_eq!(color.derived().code_points, code_points);
-            assert!(color.full_range_flag);
+            assert_eq!(
+                (
+                    color.color_description_idc,
+                    color.primaries,
+                    color.derived().code_points,
+                    color.full_range_flag
+                ),
+                (idc, None, code_points, true)
+            );
         }
         let explicit = ColorDescription::from_code_points(triple(9, 16, 0), false);
-        assert_eq!(explicit.color_description_idc, 0);
-        assert_eq!(explicit.derived().code_points, triple(9, 16, 0));
+        assert_eq!(
+            (
+                explicit.color_description_idc,
+                explicit.derived().code_points
+            ),
+            (0, triple(9, 16, 0))
+        );
         for (sar, idc) in [((1, 1), 1), ((8, 8), 1), ((80, 33), 9), ((4, 2), 16)] {
             let aspect = AspectRatioInfo::from_sample_aspect_ratio(sar.0, sar.1);
             assert_eq!((aspect.aspect_ratio_idc, aspect.extended_sar), (idc, None));
         }
-        let explicit = AspectRatioInfo::from_sample_aspect_ratio(5, 7);
-        assert_eq!(explicit.aspect_ratio_idc, 255);
-        assert_eq!(explicit.derived_sar(), Some((5, 7)));
+        let explicit_ar = AspectRatioInfo::from_sample_aspect_ratio(5, 7);
+        assert_eq!(
+            (explicit_ar.aspect_ratio_idc, explicit_ar.derived_sar()),
+            (255, Some((5, 7)))
+        );
         let ci = ContentInterpretation::progressive();
-        assert!(ci.scan_type_idc.is_progressive_frame());
-        assert_eq!(ci.derived_color(), DerivedColorInfo::UNSPECIFIED);
+        assert!(
+            ci.scan_type_idc.is_progressive_frame()
+                && ci.derived_color() == DerivedColorInfo::UNSPECIFIED
+        );
     }
+
     #[test]
-    fn derived_sar_normalizes_table_and_explicit() {
-        let preset = AspectRatioInfo {
-            aspect_ratio_idc: 1,
-            extended_sar: None,
+    fn derived_color_and_sar_normalization_cases() {
+        let preset_cd = |idc, full| {
+            ColorDescription {
+                color_description_idc: idc,
+                primaries: None,
+                full_range_flag: full,
+            }
+            .derived()
         };
-        let explicit = AspectRatioInfo {
-            aspect_ratio_idc: 255,
-            extended_sar: Some(ExtendedSampleAspectRatio {
-                sar_width: 1,
-                sar_height: 1,
-            }),
+        let explicit_cd = |t, full| {
+            ColorDescription {
+                color_description_idc: 0,
+                primaries: Some(t),
+                full_range_flag: full,
+            }
+            .derived()
         };
-        assert_eq!(preset.derived_sar(), Some((1, 1)));
-        assert_eq!(preset.derived_sar(), explicit.derived_sar());
-        let other = AspectRatioInfo {
-            aspect_ratio_idc: 2,
-            extended_sar: None,
+        assert_eq!(preset_cd(1, false), explicit_cd(triple(1, 1, 1), false));
+        assert_eq!(preset_cd(1, false).code_points, triple(1, 1, 1));
+        for (idc, exp) in [
+            (2, triple(9, 16, 9)),
+            (3, triple(9, 18, 9)),
+            (4, triple(1, 13, 0)),
+            (5, triple(1, 13, 5)),
+        ] {
+            assert_eq!(preset_cd(idc, false).code_points, exp);
+        }
+        assert_ne!(preset_cd(1, false), preset_cd(2, false));
+        assert_eq!(preset_cd(50, true), explicit_cd(triple(2, 2, 2), true));
+        assert!(
+            preset_cd(50, true).full_range && preset_cd(50, true).code_points == triple(2, 2, 2)
+        );
+
+        let ar_idc = |idc| {
+            AspectRatioInfo {
+                aspect_ratio_idc: idc,
+                extended_sar: None,
+            }
+            .derived_sar()
         };
-        assert_eq!(other.derived_sar(), Some((12, 11)));
-        assert_ne!(preset.derived_sar(), other.derived_sar());
-        let reserved = AspectRatioInfo {
-            aspect_ratio_idc: 17,
-            extended_sar: None,
+        let ar_ext = |w, h| {
+            AspectRatioInfo {
+                aspect_ratio_idc: 255,
+                extended_sar: Some(ExtendedSampleAspectRatio {
+                    sar_width: w,
+                    sar_height: h,
+                }),
+            }
+            .derived_sar()
         };
-        assert_eq!(reserved.derived_sar(), None);
-        let unreduced = AspectRatioInfo {
-            aspect_ratio_idc: 255,
-            extended_sar: Some(ExtendedSampleAspectRatio {
-                sar_width: 2,
-                sar_height: 2,
-            }),
-        };
-        assert_eq!(unreduced.derived_sar(), Some((1, 1)));
-        assert_eq!(unreduced.derived_sar(), preset.derived_sar());
-        let explicit_zero = AspectRatioInfo {
-            aspect_ratio_idc: 255,
-            extended_sar: Some(ExtendedSampleAspectRatio {
-                sar_width: 0,
-                sar_height: 1,
-            }),
-        };
-        let preset_zero = AspectRatioInfo {
-            aspect_ratio_idc: 0,
-            extended_sar: None,
-        };
-        assert_eq!(explicit_zero.derived_sar(), Some((0, 0)));
-        assert_eq!(explicit_zero.derived_sar(), preset_zero.derived_sar());
-    }
-    #[test]
-    fn propagates_timing_range_violation() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(0, 2), raw("000") }
-        crate::test_bits::tbits! { bits; bit(1), f(0, 2), f(0, 32) }
-        crate::test_bits::tbits! { bits; f(1, 32), bit(0) }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        assert!(matches!(
-            parse_content_interpretation(&mut reader),
-            Err(Error::InvalidSequenceHeader { .. })
-        ));
+        assert_eq!(ar_idc(1), Some((1, 1)));
+        assert_eq!(ar_idc(1), ar_ext(1, 1));
+        assert_eq!(ar_idc(1), ar_ext(2, 2));
+        assert_eq!(ar_idc(2), Some((12, 11)));
+        assert_ne!(ar_idc(1), ar_idc(2));
+        assert_eq!(ar_idc(17), None);
+        assert_eq!(ar_ext(0, 1), Some((0, 0)));
+        assert_eq!(ar_ext(0, 1), ar_idc(0));
     }
 }
 
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::span::ByteOffset;
+    use crate::test_bits::reader_at_zero;
     use proptest::prelude::*;
     proptest! {
         #[test]
-        fn content_interpretation_parser_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..128),
-        ) {
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_content_interpretation(&mut reader);
+        fn content_interpretation_parser_never_panics(data in proptest::collection::vec(any::<u8>(), 0..128)) {
+            let _ = parse_content_interpretation(&mut reader_at_zero(&data));
         }
     }
 }

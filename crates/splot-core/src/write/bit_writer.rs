@@ -241,33 +241,21 @@ impl BitWriter {
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
-    pub fn write_leb128(&mut self, value: u32) -> WriteResult<()> {
-        let mut remaining = value;
-        if self.is_byte_aligned() {
-            loop {
-                let mut byte = (remaining & 0x7f) as u8;
-                remaining >>= 7;
-                if remaining != 0 {
-                    byte |= 0x80;
-                }
-                self.bytes.push(byte);
-                if remaining == 0 {
-                    return Ok(());
-                }
-            }
-        }
+    pub fn write_leb128(&mut self, mut remaining: u32) -> WriteResult<()> {
+        let mut buf = [0u8; 5];
+        let mut len = 0;
         loop {
             let mut byte = (remaining & 0x7f) as u8;
             remaining >>= 7;
             if remaining != 0 {
                 byte |= 0x80;
             }
-            self.write_bits_u8(byte, 8)?;
+            buf[len] = byte;
+            len += 1;
             if remaining == 0 {
-                break;
+                return self.write_le(&buf[..len]);
             }
         }
-        Ok(())
     }
 
     /// Writes an AV2 `ns(n)` non-symmetric integer descriptor (AV2 v1.0.0 § 4.11.8, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-8`), the inverse of [`crate::bitio::BitReader::read_ns`].
@@ -429,6 +417,44 @@ impl BitWriter {
         self.draft(f)
     }
 
+    pub(super) fn write_flag_if_seq(
+        &mut self,
+        cond: bool,
+        val: bool,
+        what: &'static str,
+    ) -> WriteResult<()> {
+        self.write_flag_or_seq(cond, val, false, what)
+    }
+
+    pub(super) fn write_flag_or_seq(
+        &mut self,
+        cond: bool,
+        val: bool,
+        default: bool,
+        what: &'static str,
+    ) -> WriteResult<()> {
+        if cond {
+            self.write_flag(val)
+        } else {
+            crate::write::error::reject_seq(val != default, what)
+        }
+    }
+
+    pub(super) fn write_bits_u8_or_seq(
+        &mut self,
+        cond: bool,
+        val: u8,
+        n: u32,
+        default: u8,
+        what: &'static str,
+    ) -> WriteResult<()> {
+        if cond {
+            self.write_bits_u8(val, n)
+        } else {
+            crate::write::error::reject_seq(val != default, what)
+        }
+    }
+
     /// Consumes the writer and returns the written bytes, zero-padding any trailing partial byte.
     #[must_use]
     pub fn into_bytes(mut self) -> Vec<u8> {
@@ -441,284 +467,229 @@ impl BitWriter {
 mod tests {
     use super::*;
     use crate::bitio::BitReader;
-
     use crate::test_bits::reader_at_zero;
-    #[test]
-    fn writes_msb_first_matching_the_reader_doctest() {
-        let mut writer = BitWriter::new();
-        writer.write_bit(1).unwrap();
-        writer.write_bits(0b011, 3).unwrap();
-        writer.write_bits(0b0010, 4).unwrap();
-        assert!(writer.is_byte_aligned());
-        let bytes = writer.into_bytes();
-        assert_eq!(bytes, vec![0b1011_0010]);
+
+    fn read_tu(r: &mut BitReader<'_>, mx: u32) -> u32 {
+        (0..mx).find(|_| r.read_bit().unwrap() == 0).unwrap_or(mx)
     }
+
     #[test]
-    fn write_flag_emits_single_bit_and_round_trips() {
-        let mut writer = BitWriter::new();
-        writer.write_flag(true).unwrap();
-        writer.write_flag(false).unwrap();
-        assert_eq!(writer.bit_len(), 2);
-        let bytes = writer.into_bytes();
-        assert_eq!(bytes, vec![0b1000_0000]);
+    fn bit_writer_core_encoding_and_alignment_cases() {
+        let mut w = BitWriter::new();
+        w.write_bit(1).unwrap();
+        w.write_bits(0b011, 3).unwrap();
+        w.write_bits(0b0010, 4).unwrap();
+        assert!(w.is_byte_aligned());
+        assert_eq!(w.into_bytes(), vec![0b1011_0010]);
+
+        let mut w = BitWriter::new();
+        w.write_flag(true).unwrap();
+        w.write_flag(false).unwrap();
+        assert_eq!(w.bit_len(), 2);
+        assert_eq!(w.into_bytes(), vec![0b1000_0000]);
+
         let mut w2 = BitWriter::new();
         for f in [true, false, true] {
             w2.write_flag(f).unwrap();
         }
-        let w2_bytes = w2.into_bytes();
-        let mut r = reader_at_zero(&w2_bytes);
-        assert!(r.read_flag().unwrap());
-        assert!(!r.read_flag().unwrap());
-        assert!(r.read_flag().unwrap());
+        let b2 = w2.into_bytes();
+        let mut r = reader_at_zero(&b2);
+        assert_eq!(
+            (
+                r.read_flag().unwrap(),
+                r.read_flag().unwrap(),
+                r.read_flag().unwrap()
+            ),
+            (true, false, true)
+        );
+
+        let mut w = BitWriter::new();
+        w.write_bit(1).unwrap();
+        assert!(!w.is_byte_aligned() && w.bit_len() == 1);
+        w.align_to_byte();
+        assert!(w.is_byte_aligned() && w.into_bytes() == vec![0b1000_0000]);
+
+        for (value, expected) in [
+            (0u32, &[0x00u8][..]),
+            (127, &[0x7F]),
+            (128, &[0x80, 0x01]),
+            (624_485, &[0xE5, 0x8E, 0x26]),
+            (u32::MAX, &[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]),
+        ] {
+            let mut w = BitWriter::new();
+            w.write_leb128(value).unwrap();
+            assert_eq!(w.into_bytes(), expected, "leb128({value})");
+        }
+
+        let mut max_rg = BitWriter::new();
+        max_rg.write_rg(127, 2).unwrap();
+        assert_eq!(max_rg.into_bytes(), vec![0xFF, 0xFF, 0xFF, 0xFE, 0xC0]);
+
+        for value in 0u32..5 {
+            let mut w = BitWriter::new();
+            w.write_ns(value, 5).unwrap();
+            assert_eq!(reader_at_zero(&w.into_bytes()).read_ns(5).unwrap(), value);
+        }
+        for mx in [0u32, 1, 3, 7, 31] {
+            for value in 0..=mx {
+                let mut w = BitWriter::new();
+                w.write_tu(value, mx).unwrap();
+                assert_eq!(read_tu(&mut reader_at_zero(&w.into_bytes()), mx), value);
+            }
+        }
+        let mut max_tu = BitWriter::new();
+        max_tu.write_tu(7, 7).unwrap();
+        assert_eq!(max_tu.bit_len(), 7);
+
+        let mut scratch = BitWriter::new();
+        scratch.write_bit(1).unwrap();
+        scratch.write_bits(0b010, 3).unwrap();
+        scratch.write_bits(0b1, 1).unwrap();
+        let mut dest = BitWriter::new();
+        dest.write_bits(0b11, 2).unwrap();
+        dest.append(&scratch).unwrap();
+        let b = dest.into_bytes();
+        let mut r = reader_at_zero(&b);
+        assert_eq!(
+            (
+                r.read_bits(2).unwrap(),
+                r.read_bit().unwrap(),
+                r.read_bits(3).unwrap(),
+                r.read_bit().unwrap()
+            ),
+            (0b11, 1, 0b010, 1)
+        );
+
+        let mut dest = BitWriter::new();
+        dest.write_bits(0b101, 3).unwrap();
+        dest.append(&BitWriter::new()).unwrap();
+        assert_eq!(dest.bit_len(), 3);
+
+        for nb in 1u64..=16 {
+            let mut w = BitWriter::new();
+            w.write_trailing_bits(nb).unwrap();
+            crate::obu::parse_trailing_bits(&mut reader_at_zero(&w.into_bytes()), nb).unwrap();
+        }
+        let mut one = BitWriter::new();
+        one.write_trailing_bits(1).unwrap();
+        assert_eq!(one.into_bytes(), vec![0b1000_0000]);
     }
+
     #[test]
-    fn write_bit_rejects_values_above_one() {
-        let mut writer = BitWriter::new();
+    fn bit_writer_error_validation_cases() {
+        let mut w = BitWriter::new();
         assert!(matches!(
-            writer.write_bit(2),
+            w.write_bit(2),
             Err(WriteError::ValueTooWide {
                 value: 2,
                 width_bits: 1
             })
         ));
-    }
-    #[test]
-    fn write_bits_rejects_wide_widths_and_values() {
-        let mut writer = BitWriter::new();
         assert!(matches!(
-            writer.write_bits(0, 33),
+            w.write_bits(0, 33),
             Err(WriteError::BitWidthTooLarge {
                 requested: 33,
                 max: 32
             })
         ));
         assert!(matches!(
-            writer.write_bits(0b1_0000, 4),
+            w.write_bits(0b1_0000, 4),
             Err(WriteError::ValueTooWide {
                 value: 16,
                 width_bits: 4
             })
         ));
-        assert!(writer.write_bits(0, 0).is_ok());
+        assert!(w.write_bits(0, 0).is_ok());
         assert!(matches!(
-            writer.write_bits(1, 0),
+            w.write_bits(1, 0),
             Err(WriteError::ValueTooWide { .. })
         ));
-        assert_eq!(writer.bit_len(), 0);
-    }
-    #[test]
-    fn align_to_byte_zero_pads_the_partial_byte() {
-        let mut writer = BitWriter::new();
-        writer.write_bit(1).unwrap();
-        assert!(!writer.is_byte_aligned());
-        assert_eq!(writer.bit_len(), 1);
-        writer.align_to_byte();
-        assert!(writer.is_byte_aligned());
-        assert_eq!(writer.into_bytes(), vec![0b1000_0000]);
-    }
-    #[test]
-    fn write_leb128_emits_canonical_encodings() {
-        for (value, expected) in [
-            (0u32, vec![0x00]),
-            (127, vec![0x7F]),
-            (128, vec![0x80, 0x01]),
-            (624_485, vec![0xE5, 0x8E, 0x26]),
-            (u32::MAX, vec![0xFF, 0xFF, 0xFF, 0xFF, 0x0F]),
-        ] {
-            let mut writer = BitWriter::new();
-            writer.write_leb128(value).unwrap();
-            assert_eq!(writer.into_bytes(), expected, "leb128({value})");
-        }
-    }
-    #[test]
-    fn write_su_rejects_out_of_range_and_invalid_widths() {
-        let mut writer = BitWriter::new();
         assert!(matches!(
-            writer.write_su(8, 4),
+            w.write_su(8, 4),
             Err(WriteError::ValueOutOfRange {
                 descriptor: "su",
                 value: 8
             })
         ));
         assert!(matches!(
-            writer.write_su(-9, 4),
+            w.write_su(-9, 4),
             Err(WriteError::ValueOutOfRange { .. })
         ));
         assert!(matches!(
-            writer.write_su(0, 0),
+            w.write_su(0, 0),
             Err(WriteError::BitWidthTooLarge { .. })
         ));
         assert!(matches!(
-            writer.write_su(0, 33),
+            w.write_su(0, 33),
             Err(WriteError::BitWidthTooLarge { .. })
         ));
-    }
-    #[test]
-    fn write_uvlc_rejects_the_unencodable_max() {
-        let mut writer = BitWriter::new();
         assert!(matches!(
-            writer.write_uvlc(u32::MAX),
+            w.write_uvlc(u32::MAX),
             Err(WriteError::ValueOutOfRange {
                 descriptor: "uvlc",
                 ..
             })
         ));
-        assert!(writer.write_uvlc(u32::MAX - 1).is_ok());
-    }
-    #[test]
-    fn write_svlc_rejects_i32_min() {
-        let mut writer = BitWriter::new();
         assert!(matches!(
-            writer.write_svlc(i32::MIN),
+            w.write_svlc(i32::MIN),
             Err(WriteError::ValueOutOfRange {
                 descriptor: "svlc",
                 ..
             })
         ));
-        assert!(writer.write_svlc(i32::MIN + 1).is_ok());
-    }
-    #[test]
-    fn write_le_u64_rejects_too_many_bytes_and_too_wide_values() {
-        let mut writer = BitWriter::new();
         assert!(matches!(
-            writer.write_le_u64(0, 9),
+            w.write_le_u64(0, 9),
             Err(WriteError::ByteWidthTooLarge {
                 requested: 9,
                 max: 8
             })
         ));
         assert!(matches!(
-            writer.write_le_u64(0x1_00, 1),
+            w.write_le_u64(0x1_00, 1),
             Err(WriteError::ValueTooWide {
                 value: 256,
                 width_bits: 8
             })
         ));
-    }
-    #[test]
-    fn write_ns_rejects_zero_width_and_out_of_range() {
-        let mut writer = BitWriter::new();
         assert!(matches!(
-            writer.write_ns(0, 0),
+            w.write_ns(0, 0),
             Err(WriteError::ZeroWidth { descriptor: "ns" })
         ));
         assert!(matches!(
-            writer.write_ns(5, 5),
+            w.write_ns(5, 5),
             Err(WriteError::ValueOutOfRange {
                 descriptor: "ns",
                 value: 5
             })
         ));
-    }
-    #[test]
-    fn write_rg_rejects_wide_widths_and_non_terminating_quotients() {
-        let mut writer = BitWriter::new();
         assert!(matches!(
-            writer.write_rg(0, 33),
+            w.write_rg(0, 33),
             Err(WriteError::BitWidthTooLarge {
                 requested: 33,
                 max: 32
             })
         ));
         assert!(matches!(
-            writer.write_rg(128, 2),
+            w.write_rg(128, 2),
             Err(WriteError::ValueOutOfRange {
                 descriptor: "rg",
                 value: 128
             })
         ));
-        let mut max = BitWriter::new();
-        max.write_rg(127, 2).unwrap();
-        assert_eq!(max.into_bytes(), vec![0xFF, 0xFF, 0xFF, 0xFE, 0xC0]);
-    }
-    #[test]
-    fn ns_round_trips_a_non_power_of_two_range() {
-        for value in 0u32..5 {
-            let mut writer = BitWriter::new();
-            writer.write_ns(value, 5).unwrap();
-            let bytes = writer.into_bytes();
-            assert_eq!(
-                reader_at_zero(&bytes).read_ns(5).unwrap(),
-                value,
-                "ns({value}, 5)"
-            );
-        }
-    }
-    fn read_tu(r: &mut BitReader<'_>, mx: u32) -> u32 {
-        for idx in 0..mx {
-            if r.read_bit().unwrap() == 0 {
-                return idx;
-            }
-        }
-        mx
-    }
-    #[test]
-    fn write_tu_round_trips_and_rejects_out_of_range() {
-        for mx in [0u32, 1, 3, 7, 31] {
-            for value in 0..=mx {
-                let mut writer = BitWriter::new();
-                writer.write_tu(value, mx).unwrap();
-                let bytes = writer.into_bytes();
-                assert_eq!(
-                    read_tu(&mut reader_at_zero(&bytes), mx),
-                    value,
-                    "tu({value}, {mx})"
-                );
-            }
-        }
-        let mut max = BitWriter::new();
-        max.write_tu(7, 7).unwrap();
-        assert_eq!(max.bit_len(), 7);
-        let mut writer = BitWriter::new();
         assert!(matches!(
-            writer.write_tu(8, 7),
+            w.write_tu(8, 7),
             Err(WriteError::ValueOutOfRange {
                 descriptor: "tu",
                 value: 8
             })
         ));
-        assert_eq!(writer.bit_len(), 0);
-    }
-    #[test]
-    fn append_preserves_bits_across_alignment() {
-        let mut scratch = BitWriter::new();
-        scratch.write_bit(1).unwrap();
-        scratch.write_bits(0b010, 3).unwrap();
-        scratch.write_bits(0b1, 1).unwrap(); // 5 bits total, partial byte
-        let mut dest = BitWriter::new();
-        dest.write_bits(0b11, 2).unwrap(); // dest starts mid-byte (2 bits)
-        dest.append(&scratch).unwrap();
-        let bytes = dest.into_bytes();
-        let mut r = reader_at_zero(&bytes);
-        assert_eq!(r.read_bits(2).unwrap(), 0b11);
-        assert_eq!(r.read_bit().unwrap(), 1);
-        assert_eq!(r.read_bits(3).unwrap(), 0b010);
-        assert_eq!(r.read_bit().unwrap(), 1);
-    }
-    #[test]
-    fn append_empty_scratch_is_a_noop() {
-        let mut dest = BitWriter::new();
-        dest.write_bits(0b101, 3).unwrap();
-        let before = dest.bit_len();
-        dest.append(&BitWriter::new()).unwrap();
-        assert_eq!(dest.bit_len(), before);
-    }
-    #[test]
-    fn trailing_bits_round_trip_and_reject_empty() {
+        assert_eq!(w.bit_len(), 0);
+        assert!(w.write_uvlc(u32::MAX - 1).is_ok());
+        assert!(w.write_svlc(i32::MIN + 1).is_ok());
         assert!(matches!(
             BitWriter::new().write_trailing_bits(0),
             Err(WriteError::EmptyTrailingBits)
         ));
-        for nb in 1u64..=16 {
-            let mut writer = BitWriter::new();
-            writer.write_trailing_bits(nb).unwrap();
-            let bytes = writer.into_bytes();
-            let mut r = reader_at_zero(&bytes);
-            crate::obu::parse_trailing_bits(&mut r, nb).unwrap();
-        }
-        let mut one = BitWriter::new();
-        one.write_trailing_bits(1).unwrap();
-        assert_eq!(one.into_bytes(), vec![0b1000_0000]);
     }
 }
 
@@ -726,149 +697,80 @@ mod tests {
 mod proptests {
     use super::*;
     use crate::bitio::BitReader;
-    use crate::span::ByteOffset;
+    use crate::test_bits::reader_at_zero;
     use proptest::prelude::*;
-    fn read_back(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
-    }
+
     fn read_tu(r: &mut BitReader<'_>, mx: u32) -> u32 {
-        for idx in 0..mx {
-            if r.read_bit().unwrap() == 0 {
-                return idx;
-            }
-        }
-        mx
+        (0..mx).find(|_| r.read_bit().unwrap() == 0).unwrap_or(mx)
     }
+
+    fn written(f: impl FnOnce(&mut BitWriter)) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        f(&mut w);
+        w.into_bytes()
+    }
+
     proptest! {
         #[test]
-        fn roundtrip_bits(raw in any::<u32>(), n in 0u32..=32) {
-            let value = if n == 32 { raw } else { raw & ((1u32 << n) - 1) };
-            let mut writer = BitWriter::new();
-            writer.write_bits(value, n).unwrap();
-            let bytes = writer.into_bytes();
-            prop_assert_eq!(read_back(&bytes).read_bits(n).unwrap(), value);
-        }
-        #[test]
-        fn roundtrip_su(raw in any::<i64>(), n in 1u32..=32) {
-            let sign_mask = 1i64 << (n - 1);
-            let lo = -sign_mask;
-            let hi = sign_mask - 1;
-            let span = hi - lo + 1;
-            let value = (lo + raw.rem_euclid(span)) as i32;
-            let mut writer = BitWriter::new();
-            writer.write_su(value, n).unwrap();
-            let bytes = writer.into_bytes();
-            prop_assert_eq!(read_back(&bytes).read_su(n).unwrap(), value);
-        }
-        #[test]
-        fn roundtrip_uvlc(value in 0u32..=(u32::MAX - 1)) {
-            let mut writer = BitWriter::new();
-            writer.write_uvlc(value).unwrap();
-            let bytes = writer.into_bytes();
-            prop_assert_eq!(read_back(&bytes).read_uvlc().unwrap(), value);
-        }
-        #[test]
-        fn roundtrip_svlc(value in (i32::MIN + 1)..=i32::MAX) {
-            let mut writer = BitWriter::new();
-            writer.write_svlc(value).unwrap();
-            let bytes = writer.into_bytes();
-            prop_assert_eq!(read_back(&bytes).read_svlc().unwrap(), value);
-        }
-        #[test]
-        fn le_u64_writes_little_endian_bytes(raw in any::<u64>(), n in 0u32..=8) {
-            let value = if n == 8 { raw } else { raw & ((1u64 << (8 * n)) - 1) };
-            let mut writer = BitWriter::new();
-            writer.write_le_u64(value, n).unwrap();
-            let bytes = writer.into_bytes();
-            prop_assert_eq!(bytes.as_slice(), &value.to_le_bytes()[..n as usize]);
-        }
-        #[test]
-        fn roundtrip_leb128(value in any::<u32>()) {
-            let mut writer = BitWriter::new();
-            writer.write_leb128(value).unwrap();
-            let bytes = writer.into_bytes();
-            prop_assert_eq!(read_back(&bytes).read_leb128().unwrap(), value);
-        }
-        #[test]
-        fn roundtrip_ns(
-            n in prop_oneof![1u32..=100_000, (1u32 << 31)..=u32::MAX],
-            frac in 0u32..=u32::MAX,
-        ) {
-            let value = ((u64::from(frac) * u64::from(n)) >> 32) as u32;
-            let value = value.min(n - 1);
-            let mut writer = BitWriter::new();
-            writer.write_ns(value, n).unwrap();
-            let bytes = writer.into_bytes();
-            prop_assert_eq!(read_back(&bytes).read_ns(n).unwrap(), value);
-        }
-        #[test]
-        fn roundtrip_rg(quotient in 0u32..32, remainder_bits in any::<u32>(), n in 0u32..=32) {
-            let remainder = match n {
-                0 => 0,
-                32 => remainder_bits,
-                _ => remainder_bits & ((1u32 << n) - 1),
-            };
-            let value = (u64::from(quotient) << n)
-                .checked_add(u64::from(remainder))
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(remainder);
-            let mut writer = BitWriter::new();
-            writer.write_rg(value, n).unwrap();
-            let bytes = writer.into_bytes();
-            prop_assert_eq!(read_back(&bytes).read_rg(n).unwrap(), value);
-        }
-        #[test]
-        fn roundtrip_tu(mx in 0u32..=64, frac in 0u32..=u32::MAX) {
-            let value = ((u64::from(frac) * (u64::from(mx) + 1)) >> 32) as u32;
-            let value = value.min(mx);
-            let mut writer = BitWriter::new();
-            writer.write_tu(value, mx).unwrap();
-            let bytes = writer.into_bytes();
-            prop_assert_eq!(read_tu(&mut read_back(&bytes), mx), value);
-        }
-        #[test]
-        fn roundtrip_trailing_bits(nb in 1u64..=512) {
-            let mut writer = BitWriter::new();
-            writer.write_trailing_bits(nb).unwrap();
-            let bytes = writer.into_bytes();
-            let mut r = read_back(&bytes);
-            prop_assert!(crate::obu::parse_trailing_bits(&mut r, nb).is_ok());
-        }
-        #[test]
-        fn roundtrip_append(
+        fn roundtrip_primitives_and_append(
+            p1 in (any::<u32>(), 0u32..=32, any::<i64>(), 1u32..=32, 0u32..=(u32::MAX - 1), (i32::MIN + 1)..=i32::MAX),
+            p2 in (any::<u64>(), 0u32..=8, prop_oneof![1u32..=100_000, (1u32 << 31)..=u32::MAX], any::<u32>(), 0u32..32, 0u32..=64),
+            nb in 1u64..=512,
             a_bits in proptest::collection::vec(0u8..=1, 0..40),
             b_bits in proptest::collection::vec(0u8..=1, 0..40),
         ) {
-            let mut dest = BitWriter::new();
-            for &b in &a_bits {
-                dest.write_bit(b).unwrap();
-            }
-            let mut scratch = BitWriter::new();
-            for &b in &b_bits {
-                scratch.write_bit(b).unwrap();
-            }
-            dest.append(&scratch).unwrap();
-            let bytes = dest.into_bytes();
-            let mut r = read_back(&bytes);
+            let (raw, n, raw_su, n_su, uvlc, svlc) = p1;
+            let (raw64, n8, ns_n, frac, q, mx) = p2;
+            let bits_val = if n == 32 { raw } else { raw & ((1u32 << n) - 1) };
+            prop_assert_eq!(reader_at_zero(&written(|w| w.write_bits(bits_val, n).unwrap())).read_bits(n).unwrap(), bits_val);
+
+            let sign = 1i64 << (n_su - 1);
+            let su_val = (-sign + raw_su.rem_euclid(sign * 2)) as i32;
+            prop_assert_eq!(reader_at_zero(&written(|w| w.write_su(su_val, n_su).unwrap())).read_su(n_su).unwrap(), su_val);
+            prop_assert_eq!(reader_at_zero(&written(|w| w.write_uvlc(uvlc).unwrap())).read_uvlc().unwrap(), uvlc);
+            prop_assert_eq!(reader_at_zero(&written(|w| w.write_svlc(svlc).unwrap())).read_svlc().unwrap(), svlc);
+
+            let le_val = if n8 == 8 { raw64 } else { raw64 & ((1u64 << (8 * n8)) - 1) };
+            let le_bytes = written(|w| w.write_le_u64(le_val, n8).unwrap());
+            prop_assert_eq!(le_bytes.as_slice(), &le_val.to_le_bytes()[..n8 as usize]);
+            prop_assert_eq!(reader_at_zero(&written(|w| w.write_leb128(raw).unwrap())).read_leb128().unwrap(), raw);
+
+            let ns_val = (((u64::from(frac) * u64::from(ns_n)) >> 32) as u32).min(ns_n - 1);
+            prop_assert_eq!(reader_at_zero(&written(|w| w.write_ns(ns_val, ns_n).unwrap())).read_ns(ns_n).unwrap(), ns_val);
+
+            let rem = match n { 0 => 0, 32 => raw, _ => raw & ((1u32 << n) - 1) };
+            let rg_val = (u64::from(q) << n).checked_add(u64::from(rem)).and_then(|v| u32::try_from(v).ok()).unwrap_or(rem);
+            prop_assert_eq!(reader_at_zero(&written(|w| w.write_rg(rg_val, n).unwrap())).read_rg(n).unwrap(), rg_val);
+
+            let tu_val = (((u64::from(frac) * (u64::from(mx) + 1)) >> 32) as u32).min(mx);
+            prop_assert_eq!(read_tu(&mut reader_at_zero(&written(|w| w.write_tu(tu_val, mx).unwrap())), mx), tu_val);
+            prop_assert!(crate::obu::parse_trailing_bits(&mut reader_at_zero(&written(|w| w.write_trailing_bits(nb).unwrap())), nb).is_ok());
+
+            let bytes = written(|dest| {
+                for &b in &a_bits { dest.write_bit(b).unwrap(); }
+                let mut scratch = BitWriter::new();
+                for &b in &b_bits { scratch.write_bit(b).unwrap(); }
+                dest.append(&scratch).unwrap();
+            });
+            let mut r = reader_at_zero(&bytes);
             for &expected in a_bits.iter().chain(b_bits.iter()) {
                 prop_assert_eq!(r.read_bit().unwrap(), expected);
             }
         }
         #[test]
         fn writer_never_panics(value in any::<u32>(), signed in any::<i32>(), n in 0u32..=64) {
-            let mut writer = BitWriter::new();
-            let _ = writer.write_bits(value, n);
-            let _ = writer.write_bits_u8(value as u8, n);
-            let _ = writer.write_su(signed, n);
-            let _ = writer.write_uvlc(value);
-            let _ = writer.write_svlc(signed);
-            let _ = writer.write_le_u64(u64::from(value), n);
-            let _ = writer.write_leb128(value);
-            let _ = writer.write_ns(value, n);
-            let _ = writer.write_rg(value, n.min(32));
-            let tu_value = value % 130;
-            let _ = writer.write_tu(tu_value, 64);
-            writer.align_to_byte();
+            let mut w = BitWriter::new();
+            let _ = w.write_bits(value, n);
+            let _ = w.write_bits_u8(value as u8, n);
+            let _ = w.write_su(signed, n);
+            let _ = w.write_uvlc(value);
+            let _ = w.write_svlc(signed);
+            let _ = w.write_le_u64(u64::from(value), n);
+            let _ = w.write_leb128(value);
+            let _ = w.write_ns(value, n);
+            let _ = w.write_rg(value, n.min(32));
+            let _ = w.write_tu(value % 130, 64);
+            w.align_to_byte();
         }
     }
 }

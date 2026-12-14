@@ -4,274 +4,30 @@
 use super::*;
 use proptest::prelude::*;
 
-proptest! {
-    #[test]
-    fn symbol_decoder_never_panics(
-        data in proptest::collection::vec(any::<u8>(), 0..64),
-        literal_width in 0u32..40,
-        count in 0i32..=32,
-    ) {
-        let mut decoder = SymbolDecoder::new(&data).unwrap();
-        let _ = decoder.read_bool();
-        let _ = decoder.read_literal(literal_width);
-        let mut cdf = [8192, 16_384, 24_576, count << CDF_COUNT_SHIFT, 0];
-        let _ = decoder.read_symbol(&mut cdf);
-        let _ = decoder.finish();
+fn build_i32_row(n: usize, gaps: &[i32], rate_index: usize, count: i32) -> Vec<i32> {
+    let mut row = vec![0i32; n + 1];
+    let mut acc = 0i32;
+    for (entry, &gap) in row.iter_mut().take(n - 1).zip(gaps) {
+        acc += gap;
+        *entry = acc;
     }
-    #[test]
-    fn read_symbol_random_valid_cdf_preserves_invariants(
-        n in MIN_SYMBOLS..=MAX_SYMBOLS,
-        gaps in proptest::collection::vec(1i32..=4000, MAX_SYMBOLS - 1),
-        rate_index in 0usize..PARA_ADJUSTMENT_LIST.len(),
-        count in 0i32..=MAX_CDF_COUNT,
-        data in proptest::collection::vec(any::<u8>(), 2..16),
-        update_enabled in any::<bool>(),
-    ) {
-        let mut row = vec![0i32; n + 1];
-        let mut acc = 0i32;
-        for (entry, gap) in row.iter_mut().take(n - 1).zip(gaps.iter()) {
-            acc += *gap; // gap >= 1 keeps the cumulative values strictly increasing
-            *entry = acc; // bounded by (MAX_SYMBOLS - 1) * 4000 < CDF_PROB_MAX
-        }
-        row[n - 1] = rate_index as i32 | count << CDF_COUNT_SHIFT;
-        let config = SymbolDecoderConfig::new().with_cdf_update_mode(if update_enabled {
-            CdfUpdateMode::Enabled
-        } else {
-            CdfUpdateMode::Disabled
-        });
-        let before = row.clone();
-        let mut first = SymbolDecoder::with_config(&data, config).unwrap();
-        let mut first_row = row.clone();
-        let first_symbol = first.read_symbol(&mut first_row).unwrap();
-        prop_assert!((first_symbol.get() as usize) < n);
-        let mut second = SymbolDecoder::with_config(&data, config).unwrap();
-        let mut second_row = row.clone();
-        let second_symbol = second.read_symbol(&mut second_row).unwrap();
-        prop_assert_eq!(first_symbol, second_symbol);
-        prop_assert_eq!(&first_row, &second_row);
-        if update_enabled {
-            for value in first_row.iter().take(n - 1) {
-                prop_assert!(*value >= 1 && *value <= CDF_PROB_MAX);
-            }
-            prop_assert!(first_row[n - 1] >> CDF_COUNT_SHIFT <= MAX_CDF_COUNT);
-        } else {
-            prop_assert_eq!(&first_row, &before);
-        }
-    }
-    #[test]
-    fn compact_rows_decode_and_adapt_like_i32_rows(
-        n in MIN_SYMBOLS..=MAX_SYMBOLS,
-        mut probs in proptest::collection::vec(0i32..=CDF_PROB_SCALE as i32, MAX_SYMBOLS - 1),
-        rate_index in 0usize..PARA_ADJUSTMENT_LIST.len(),
-        count in 0i32..=MAX_CDF_COUNT,
-        data in proptest::collection::vec(any::<u8>(), 2..16),
-    ) {
-        probs[..n - 1].sort_unstable();
-        let mut row = vec![0i32; n + 1];
-        row[..n - 1].copy_from_slice(&probs[..n - 1]);
-        row[n - 1] = rate_index as i32 | count << CDF_COUNT_SHIFT;
-        let mut compact: Vec<u16> = row.iter().map(|&value| value as u16).collect();
-        let trusted = SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
-        let mut wide = SymbolDecoder::with_config(&data, trusted).unwrap();
-        let wide_symbol = wide.read_symbol(&mut row);
-        let mut narrow = SymbolDecoder::with_config(&data, trusted).unwrap();
-        let narrow_symbol = narrow.read_symbol_u16(&mut compact);
-        prop_assert_eq!(wide_symbol.is_ok(), narrow_symbol.is_ok());
-        if let (Ok(wide_symbol), Ok(narrow_symbol)) = (wide_symbol, narrow_symbol) {
-            prop_assert_eq!(wide_symbol, narrow_symbol);
-            let widened: Vec<i32> = compact.iter().map(|&value| i32::from(value)).collect();
-            prop_assert_eq!(widened, row);
-        }
-    }
-    #[test]
-    fn trusted_cdf_rows_match_validated_decoding(
-        n in MIN_SYMBOLS..=MAX_SYMBOLS,
-        gaps in proptest::collection::vec(1i32..=4000, MAX_SYMBOLS - 1),
-        rate_index in 0usize..PARA_ADJUSTMENT_LIST.len(),
-        count in 0i32..=MAX_CDF_COUNT,
-        data in proptest::collection::vec(any::<u8>(), 2..16),
-    ) {
-        let mut row = vec![0i32; n + 1];
-        let mut acc = 0i32;
-        for (entry, gap) in row.iter_mut().take(n - 1).zip(gaps.iter()) {
-            acc += *gap;
-            *entry = acc;
-        }
-        row[n - 1] = rate_index as i32 | count << CDF_COUNT_SHIFT;
-        let trusted_config =
-            SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
-        let mut validated = SymbolDecoder::new(&data).unwrap();
-        let mut validated_row = row.clone();
-        let validated_symbol = validated.read_symbol(&mut validated_row).unwrap();
-        let mut trusted = SymbolDecoder::with_config(&data, trusted_config).unwrap();
-        let mut trusted_row = row.clone();
-        let trusted_symbol = trusted.read_symbol(&mut trusted_row).unwrap();
-        prop_assert_eq!(validated_symbol, trusted_symbol);
-        prop_assert_eq!(&validated_row, &trusted_row);
-        prop_assert_eq!(validated.checkpoint(), trusted.checkpoint());
-    }
-    #[test]
-    fn read_trusted_matches_checked_reads(
-        n in MIN_SYMBOLS..=MAX_SYMBOLS,
-        gaps in proptest::collection::vec(1u16..=4000, MAX_SYMBOLS - 1),
-        rate_index in 0u16..PARA_ADJUSTMENT_LIST.len() as u16,
-        count in 0u16..=MAX_CDF_COUNT as u16,
-        update in any::<bool>(),
-        validated in any::<bool>(),
-        data in proptest::collection::vec(any::<u8>(), 2..24),
-    ) {
-        let mut row = [0u16; MAX_SYMBOLS + 1];
-        let mut acc = 0u16;
-        for (entry, gap) in row.iter_mut().take(n - 1).zip(&gaps) {
-            acc += gap;
-            *entry = acc;
-        }
-        row[n - 1] = rate_index | count << CDF_COUNT_SHIFT;
-        let mode = if update { CdfUpdateMode::Enabled } else { CdfUpdateMode::Disabled };
-        let config = SymbolDecoderConfig::new().with_cdf_update_mode(mode);
-        let mut checked = SymbolDecoder::with_config(&data, config).unwrap();
-        let row_config = config.with_cdf_validation_mode(CdfValidationMode::Trusted);
-        let typed_config = if validated { config } else { row_config };
-        let mut trusted = SymbolDecoder::with_config(&data, typed_config).unwrap();
-        let mut row_reader = SymbolDecoder::with_config(&data, row_config).unwrap();
-        let (mut checked_row, mut trusted_row, mut sliced_row) = (row, row, row);
-        prop_assert_eq!(checked.read_trusted_row(&mut sliced_row[..=n]), None);
-        for _ in 0..12 {
-            let expected = checked.read_symbol_u16(&mut checked_row[..=n]).unwrap();
-            let got = match n {
-                2 => trusted_read::<3>(&mut trusted, &mut trusted_row),
-                3 => trusted_read::<4>(&mut trusted, &mut trusted_row),
-                4 => trusted_read::<5>(&mut trusted, &mut trusted_row),
-                5 => trusted_read::<6>(&mut trusted, &mut trusted_row),
-                6 => trusted_read::<7>(&mut trusted, &mut trusted_row),
-                7 => trusted_read::<8>(&mut trusted, &mut trusted_row),
-                _ => trusted_read::<9>(&mut trusted, &mut trusted_row),
-            };
-            prop_assert_eq!(u32::from(expected.get()), got);
-            prop_assert_eq!(checked_row, trusted_row);
-            prop_assert_eq!(checked.checkpoint(), trusted.checkpoint());
-            prop_assert_eq!(row_reader.read_trusted_row(&mut sliced_row[..=n]), Some(got));
-            prop_assert_eq!(sliced_row, trusted_row);
-            prop_assert_eq!(row_reader.checkpoint(), trusted.checkpoint());
-        }
-    }
-    #[test]
-    fn read_bool_trusted_matches_read_literal(
-        data in proptest::collection::vec(any::<u8>(), 2..24),
-        skew in 0usize..8,
-    ) {
-        let mut checked = SymbolDecoder::new(&data).unwrap();
-        let mut trusted = SymbolDecoder::new(&data).unwrap();
-        let mut row = [16384u16, 0, 0];
-        for step in 0..40 {
-            if step % 8 == skew {
-                checked.read_symbol_u16(&mut row.clone()).unwrap();
-                trusted.read_symbol_u16(&mut row).unwrap();
-            }
-            prop_assert_eq!(checked.read_literal(1).unwrap() != 0, trusted.read_bool_trusted());
-            prop_assert_eq!(checked.checkpoint(), trusted.checkpoint());
-        }
-    }
-    #[test]
-    fn bypass_run_matches_read_literal(
-        data in proptest::collection::vec(any::<u8>(), 2..40),
-        runs in proptest::collection::vec(0usize..70, 1..5),
-    ) {
-        let mut checked = SymbolDecoder::new(&data).unwrap();
-        let mut bulk = SymbolDecoder::new(&data).unwrap();
-        let (mut checked_row, mut bulk_row) = ([12000u16, 0, 0], [12000u16, 0, 0]);
-        for len in runs {
-            checked.read_symbol_u16(&mut checked_row).unwrap();
-            bulk.read_symbol_u16(&mut bulk_row).unwrap();
-            let mut run = bulk.bypass_run();
-            for _ in 0..len {
-                prop_assert_eq!(checked.read_literal(1).unwrap() != 0, bulk.read_bool_in(&mut run));
-            }
-            bulk.end_bypass_run(run);
-            prop_assert_eq!(checked.checkpoint(), bulk.checkpoint());
-        }
-    }
-    #[test]
-    fn read_trusted_never_panics_on_hostile_rows(
-        mut row in proptest::array::uniform6(any::<u16>()),
-        data in proptest::collection::vec(any::<u8>(), 2..16),
-    ) {
-        let mut decoder = SymbolDecoder::new(&data).unwrap();
-        for _ in 0..8 {
-            prop_assert!(decoder.read_trusted(&mut row) < 5);
-        }
-    }
-    #[test]
-    fn trusted_mode_survives_hostile_probability_entries(
-        n in MIN_SYMBOLS..=MAX_SYMBOLS,
-        rate_index in 0usize..PARA_ADJUSTMENT_LIST.len(),
-        probs in proptest::collection::vec(any::<i32>(), MAX_SYMBOLS - 1),
-        count in any::<i32>(),
-        data in proptest::collection::vec(any::<u8>(), 2..16),
-    ) {
-        let mut row = vec![0i32; n + 1];
-        row[..n - 1].copy_from_slice(&probs[..n - 1]);
-        row[n - 1] = rate_index as i32 | count << CDF_COUNT_SHIFT;
-        let trusted_config =
-            SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
-        let mut decoder = SymbolDecoder::with_config(&data, trusted_config).unwrap();
-        match decoder.read_symbol(&mut row) {
-            Ok(symbol) => prop_assert!(usize::from(symbol.get()) < n),
-            Err(
-                Error::InvalidSymbolCdf { .. }
-                | Error::InvalidSymbolDecoderState { .. }
-                | Error::UnexpectedEof { .. },
-            ) => {}
-            Err(other) => prop_assert!(false, "unexpected error kind: {other:?}"),
-        }
-    }
-    #[test]
-    fn scaled_bypass_value_matches_per_bit_reference(
-        data in proptest::collection::vec(any::<u8>(), 2..16),
-        advance in 0u32..=32,
-        bits in 0u32..=MAX_LITERAL_BITS,
-    ) {
-        let mut decoder = SymbolDecoder::new(&data).unwrap();
-        let _ = decoder.read_literal(advance);
-        let checkpoint = decoder.checkpoint();
-        let num_bits = decoder
-            .symbol_max_bits()
-            .clamp(0, i64::from(bits)) as u32;
-        let start = checkpoint.consumed_bits.get();
-        let mut value = 0u64;
-        for offset in 0..num_bits {
-            value = (value << 1)
-                | u64::from(decoder.bit_at(start + u64::from(offset)).unwrap_or(0));
-        }
-        let reference = (u64::from(checkpoint.symbol_value) << bits)
-            | ((value << (bits - num_bits)) ^ mask_for_bits(bits));
-        prop_assert_eq!(decoder.scaled_bypass_value(bits), reference);
-        prop_assert_eq!(decoder.checkpoint(), checkpoint);
-    }
-    #[test]
-    fn read_symbol_never_panics_on_arbitrary_cdf_rows(
-        data in proptest::collection::vec(any::<u8>(), 0..64),
-        row in proptest::collection::vec(any::<i32>(), 0..12),
-    ) {
-        let mut decoder = SymbolDecoder::new(&data).unwrap();
-        let mut cdf = row;
-        match decoder.read_symbol(&mut cdf) {
-            Ok(symbol) => prop_assert!(usize::from(symbol.get()) < cdf.len().saturating_sub(1)),
-            Err(
-                Error::InvalidSymbolCdf { .. }
-                | Error::InvalidSymbolDecoderState { .. }
-                | Error::UnexpectedEof { .. },
-            ) => {}
-            Err(other) => prop_assert!(false, "unexpected error kind: {other:?}"),
-        }
-    }
+    row[n - 1] = rate_index as i32 | count << CDF_COUNT_SHIFT;
+    row
 }
 
-fn read_unary_bit_loop(decoder: &mut SymbolDecoder<'_>, max_bits: u32) -> (u32, u32) {
+fn is_expected_symbol_err(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::InvalidSymbolCdf { .. }
+            | Error::InvalidSymbolDecoderState { .. }
+            | Error::UnexpectedEof { .. }
+    )
+}
+
+fn read_unary_bit_loop(decoder: &mut SymbolDecoder<'_>, max_bits: u32) -> u32 {
     let mut split = u64::from(decoder.range()) << max_bits;
     let mut scaled_value = decoder.scaled_bypass_value(max_bits);
-    let mut value = 0;
-    let mut consumed = 0;
+    let (mut value, mut consumed) = (0, 0);
     for _ in 0..max_bits {
         split >>= 1;
         consumed += 1;
@@ -284,144 +40,277 @@ fn read_unary_bit_loop(decoder: &mut SymbolDecoder<'_>, max_bits: u32) -> (u32, 
     let symbol_value = u32::try_from(scaled_value >> (max_bits - consumed)).unwrap();
     decoder.advance_bypass(consumed, symbol_value);
     decoder.count_symbols(u64::from(consumed));
-    (value, consumed)
+    value
 }
 
-fn arithmetic_state(decoder: &SymbolDecoder<'_>) -> (u64, i32, u64, u32, u64) {
+fn arithmetic_state(d: &SymbolDecoder<'_>) -> (u64, i32, u64, u32, u64) {
     (
-        decoder.dif,
-        decoder.buffered,
-        decoder.fed_bits,
-        decoder.range_hi,
-        decoder.frame_symbol_count,
+        d.dif,
+        d.buffered,
+        d.fed_bits,
+        d.range_hi,
+        d.frame_symbol_count,
     )
 }
 
-fn prime_unary_decoder(decoder: &mut SymbolDecoder<'_>, lead: &[(u8, u32)]) {
-    let mut row = [8192u16, 16_384, 24_576, 0, 0];
-    for &(_, bits) in lead {
-        decoder.read_symbol_u16(&mut row).unwrap();
-        decoder.read_literal(bits).unwrap();
-    }
+fn trusted_read<const L: usize>(
+    d: &mut SymbolDecoder<'_>,
+    row: &mut [u16; MAX_SYMBOLS + 1],
+) -> u32 {
+    row.first_chunk_mut::<L>()
+        .map_or(u32::MAX, |prefix| d.read_trusted(prefix))
 }
 
 proptest! {
     #[test]
+    fn symbol_decoder_and_hostile_cdfs_never_panic(
+        data in proptest::collection::vec(any::<u8>(), 0..64),
+        p in (0u32..40, 0i32..=32, MIN_SYMBOLS..=MAX_SYMBOLS, 0usize..PARA_ADJUSTMENT_LIST.len(), any::<i32>()),
+        arb_row in proptest::collection::vec(any::<i32>(), 0..12),
+        probs in proptest::collection::vec(any::<i32>(), MAX_SYMBOLS - 1),
+        mut u16_row in proptest::array::uniform6(any::<u16>()),
+    ) {
+        let (literal_width, count, n, rate_index, hostile_count) = p;
+        let mut d = SymbolDecoder::new(&data).unwrap();
+        let _ = d.read_bool();
+        let _ = d.read_literal(literal_width);
+        let mut cdf = [8192, 16_384, 24_576, count << CDF_COUNT_SHIFT, 0];
+        let _ = d.read_symbol(&mut cdf);
+        let _ = d.finish();
+
+        let mut d_arb = SymbolDecoder::new(&data).unwrap();
+        let mut arb = arb_row;
+        match d_arb.read_symbol(&mut arb) {
+            Ok(sym) => prop_assert!(usize::from(sym.get()) < arb.len().saturating_sub(1)),
+            Err(err) => prop_assert!(is_expected_symbol_err(&err), "unexpected error: {err:?}"),
+        }
+
+        if data.len() >= 2 {
+            let mut d_hostile_u16 = SymbolDecoder::new(&data).unwrap();
+            for _ in 0..8 {
+                prop_assert!(d_hostile_u16.read_trusted(&mut u16_row) < 5);
+            }
+            let mut row = vec![0i32; n + 1];
+            row[..n - 1].copy_from_slice(&probs[..n - 1]);
+            row[n - 1] = rate_index as i32 | hostile_count << CDF_COUNT_SHIFT;
+            let cfg = SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
+            let mut d_trusted = SymbolDecoder::with_config(&data, cfg).unwrap();
+            match d_trusted.read_symbol(&mut row) {
+                Ok(sym) => prop_assert!(usize::from(sym.get()) < n),
+                Err(err) => prop_assert!(is_expected_symbol_err(&err), "unexpected error: {err:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn valid_cdf_invariants_trusted_and_compact_match(
+        n in MIN_SYMBOLS..=MAX_SYMBOLS,
+        gaps in proptest::collection::vec(1i32..=4000, MAX_SYMBOLS - 1),
+        mut sorted_probs in proptest::collection::vec(0i32..=CDF_PROB_SCALE as i32, MAX_SYMBOLS - 1),
+        p in (0usize..PARA_ADJUSTMENT_LIST.len(), 0i32..=MAX_CDF_COUNT, any::<bool>()),
+        data in proptest::collection::vec(any::<u8>(), 2..16),
+    ) {
+        let (rate_index, count, update_enabled) = p;
+        let row = build_i32_row(n, &gaps, rate_index, count);
+        let mode = if update_enabled { CdfUpdateMode::Enabled } else { CdfUpdateMode::Disabled };
+        let cfg = SymbolDecoderConfig::new().with_cdf_update_mode(mode);
+        let (mut r1, mut r2) = (row.clone(), row.clone());
+        let s1 = SymbolDecoder::with_config(&data, cfg).unwrap().read_symbol(&mut r1).unwrap();
+        let s2 = SymbolDecoder::with_config(&data, cfg).unwrap().read_symbol(&mut r2).unwrap();
+        prop_assert!((s1.get() as usize) < n && s1 == s2 && r1 == r2);
+        if update_enabled {
+            for &v in r1.iter().take(n - 1) {
+                prop_assert!((1..=CDF_PROB_MAX).contains(&v));
+            }
+            prop_assert!(r1[n - 1] >> CDF_COUNT_SHIFT <= MAX_CDF_COUNT);
+        } else {
+            prop_assert_eq!(&r1, &row);
+        }
+
+        let trusted_cfg = SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
+        let (mut d_val, mut d_trusted) = (SymbolDecoder::new(&data).unwrap(), SymbolDecoder::with_config(&data, trusted_cfg).unwrap());
+        let (mut v_row, mut t_row) = (row.clone(), row);
+        prop_assert_eq!(d_val.read_symbol(&mut v_row).unwrap(), d_trusted.read_symbol(&mut t_row).unwrap());
+        prop_assert_eq!(v_row, t_row);
+        prop_assert_eq!(d_val.checkpoint(), d_trusted.checkpoint());
+
+        sorted_probs[..n - 1].sort_unstable();
+        let mut wide_row = vec![0i32; n + 1];
+        wide_row[..n - 1].copy_from_slice(&sorted_probs[..n - 1]);
+        wide_row[n - 1] = rate_index as i32 | count << CDF_COUNT_SHIFT;
+        let mut compact: Vec<u16> = wide_row.iter().map(|&v| v as u16).collect();
+        let ws = SymbolDecoder::with_config(&data, trusted_cfg).unwrap().read_symbol(&mut wide_row);
+        let ns = SymbolDecoder::with_config(&data, trusted_cfg).unwrap().read_symbol_u16(&mut compact);
+        prop_assert_eq!(ws.is_ok(), ns.is_ok());
+        if let (Ok(ws), Ok(ns)) = (ws, ns) {
+            prop_assert_eq!(ws, ns);
+            prop_assert_eq!(compact.into_iter().map(i32::from).collect::<Vec<_>>(), wide_row);
+        }
+    }
+
+    #[test]
+    fn read_trusted_matches_checked_reads(
+        n in MIN_SYMBOLS..=MAX_SYMBOLS,
+        gaps in proptest::collection::vec(1u16..=4000, MAX_SYMBOLS - 1),
+        p in (0u16..PARA_ADJUSTMENT_LIST.len() as u16, 0u16..=MAX_CDF_COUNT as u16, any::<bool>(), any::<bool>()),
+        data in proptest::collection::vec(any::<u8>(), 2..24),
+    ) {
+        let (rate_index, count, update, validated) = p;
+        let mut row = [0u16; MAX_SYMBOLS + 1];
+        let mut acc = 0u16;
+        for (entry, &gap) in row.iter_mut().take(n - 1).zip(&gaps) {
+            acc += gap;
+            *entry = acc;
+        }
+        row[n - 1] = rate_index | count << CDF_COUNT_SHIFT;
+        let mode = if update { CdfUpdateMode::Enabled } else { CdfUpdateMode::Disabled };
+        let cfg = SymbolDecoderConfig::new().with_cdf_update_mode(mode);
+        let row_cfg = cfg.with_cdf_validation_mode(CdfValidationMode::Trusted);
+        let mut checked = SymbolDecoder::with_config(&data, cfg).unwrap();
+        let mut trusted = SymbolDecoder::with_config(&data, if validated { cfg } else { row_cfg }).unwrap();
+        let mut row_reader = SymbolDecoder::with_config(&data, row_cfg).unwrap();
+        let (mut c_row, mut t_row, mut s_row) = (row, row, row);
+        prop_assert_eq!(checked.read_trusted_row(&mut s_row[..=n]), None);
+        for _ in 0..12 {
+            let expected = checked.read_symbol_u16(&mut c_row[..=n]).unwrap();
+            let got = match n {
+                2 => trusted_read::<3>(&mut trusted, &mut t_row),
+                3 => trusted_read::<4>(&mut trusted, &mut t_row),
+                4 => trusted_read::<5>(&mut trusted, &mut t_row),
+                5 => trusted_read::<6>(&mut trusted, &mut t_row),
+                6 => trusted_read::<7>(&mut trusted, &mut t_row),
+                7 => trusted_read::<8>(&mut trusted, &mut t_row),
+                _ => trusted_read::<9>(&mut trusted, &mut t_row),
+            };
+            prop_assert_eq!((u32::from(expected.get()), c_row, checked.checkpoint()), (got, t_row, trusted.checkpoint()));
+            prop_assert_eq!(row_reader.read_trusted_row(&mut s_row[..=n]), Some(got));
+            prop_assert_eq!((s_row, row_reader.checkpoint()), (t_row, trusted.checkpoint()));
+        }
+    }
+
+    #[test]
+    fn bypass_bool_run_and_scaled_bypass_match_reference(
+        data in proptest::collection::vec(any::<u8>(), 2..40),
+        p in (0usize..8, 0u32..=32, 0u32..=MAX_LITERAL_BITS),
+        runs in proptest::collection::vec(0usize..70, 1..5),
+    ) {
+        let (skew, advance, bits) = p;
+        let (mut checked, mut trusted) = (SymbolDecoder::new(&data).unwrap(), SymbolDecoder::new(&data).unwrap());
+        let mut row = [16384u16, 0, 0];
+        for step in 0..40 {
+            if step % 8 == skew {
+                checked.read_symbol_u16(&mut row.clone()).unwrap();
+                trusted.read_symbol_u16(&mut row).unwrap();
+            }
+            prop_assert_eq!(checked.read_literal(1).unwrap() != 0, trusted.read_bool_trusted());
+            prop_assert_eq!(checked.checkpoint(), trusted.checkpoint());
+        }
+
+        let (mut c2, mut bulk) = (SymbolDecoder::new(&data).unwrap(), SymbolDecoder::new(&data).unwrap());
+        let (mut cr, mut br) = ([12000u16, 0, 0], [12000u16, 0, 0]);
+        for len in runs {
+            c2.read_symbol_u16(&mut cr).unwrap();
+            bulk.read_symbol_u16(&mut br).unwrap();
+            let mut run = bulk.bypass_run();
+            for _ in 0..len {
+                prop_assert_eq!(c2.read_literal(1).unwrap() != 0, bulk.read_bool_in(&mut run));
+            }
+            bulk.end_bypass_run(run);
+            prop_assert_eq!(c2.checkpoint(), bulk.checkpoint());
+        }
+
+        let mut d = SymbolDecoder::new(&data).unwrap();
+        let _ = d.read_literal(advance);
+        let cp = d.checkpoint();
+        let num_bits = d.symbol_max_bits().clamp(0, i64::from(bits)) as u32;
+        let value = (0..num_bits).fold(0u64, |acc, off| {
+            (acc << 1) | u64::from(d.bit_at(cp.consumed_bits.get() + u64::from(off)).unwrap_or(0))
+        });
+        let reference = (u64::from(cp.symbol_value) << bits) | ((value << (bits - num_bits)) ^ mask_for_bits(bits));
+        prop_assert_eq!(d.scaled_bypass_value(bits), reference);
+        prop_assert_eq!(d.checkpoint(), cp);
+    }
+
+    #[test]
     fn read_unary_matches_bit_loop_on_arbitrary_payloads(
         data in proptest::collection::vec(any::<u8>(), 0..24),
-        lead in proptest::collection::vec((0u8..4, 0u32..=32), 0..4),
+        lead in proptest::collection::vec(0u32..=32, 0..4),
         widths in proptest::collection::vec(0u32..=MAX_LITERAL_BITS, 1..12),
     ) {
-        let mut fast = SymbolDecoder::new(&data).unwrap();
-        let mut oracle = SymbolDecoder::new(&data).unwrap();
-        prime_unary_decoder(&mut fast, &lead);
-        prime_unary_decoder(&mut oracle, &lead);
+        let (mut fast, mut oracle) = (SymbolDecoder::new(&data).unwrap(), SymbolDecoder::new(&data).unwrap());
+        for d in [&mut fast, &mut oracle] {
+            let mut row = [8192u16, 16_384, 24_576, 0, 0];
+            for &bits in &lead {
+                d.read_symbol_u16(&mut row).unwrap();
+                d.read_literal(bits).unwrap();
+            }
+        }
         for max_bits in widths {
-            let (value, _) = read_unary_bit_loop(&mut oracle, max_bits);
-            prop_assert_eq!(fast.read_unary(max_bits).unwrap(), value);
+            let expected = read_unary_bit_loop(&mut oracle, max_bits);
+            prop_assert_eq!(fast.read_unary(max_bits).unwrap(), expected);
             prop_assert_eq!(arithmetic_state(&fast), arithmetic_state(&oracle));
         }
     }
-}
-
-fn trusted_read<const L: usize>(
-    decoder: &mut SymbolDecoder<'_>,
-    row: &mut [u16; MAX_SYMBOLS + 1],
-) -> u32 {
-    match row.first_chunk_mut::<L>() {
-        Some(prefix) => decoder.read_trusted(prefix),
-        None => u32::MAX,
-    }
-}
-
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn word_and_lane_read<const N: usize>(
-    token: LaneToken,
-    (word, word_row): (&mut SymbolDecoder<'_>, &mut [u16]),
-    (lane, lane_row): (&mut SymbolDecoder<'_>, &mut [u16]),
-    update: bool,
-) -> (u32, u32) {
-    (
-        word.read_selected::<N>(word_row, update, ReadPath::Word),
-        lane.read_selected::<N>(lane_row, update, ReadPath::Lanes(token)),
-    )
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn word_and_lane_read_n(
     n: usize,
     token: LaneToken,
-    word: (&mut SymbolDecoder<'_>, &mut [u16]),
-    lane: (&mut SymbolDecoder<'_>, &mut [u16]),
+    (w, wr): (&mut SymbolDecoder<'_>, &mut [u16]),
+    (l, lr): (&mut SymbolDecoder<'_>, &mut [u16]),
     update: bool,
 ) -> (u32, u32) {
     match n {
-        3 => word_and_lane_read::<3>(token, word, lane, update),
-        4 => word_and_lane_read::<4>(token, word, lane, update),
-        5 => word_and_lane_read::<5>(token, word, lane, update),
-        _ => word_and_lane_read::<6>(token, word, lane, update),
+        3 => (
+            w.read_selected::<3>(wr, update, ReadPath::Word),
+            l.read_selected::<3>(lr, update, ReadPath::Lanes(token)),
+        ),
+        4 => (
+            w.read_selected::<4>(wr, update, ReadPath::Word),
+            l.read_selected::<4>(lr, update, ReadPath::Lanes(token)),
+        ),
+        5 => (
+            w.read_selected::<5>(wr, update, ReadPath::Word),
+            l.read_selected::<5>(lr, update, ReadPath::Lanes(token)),
+        ),
+        _ => (
+            w.read_selected::<6>(wr, update, ReadPath::Word),
+            l.read_selected::<6>(lr, update, ReadPath::Lanes(token)),
+        ),
     }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 proptest! {
     #[test]
-    fn trusted_word_and_lane_paths_match(
+    fn trusted_word_and_lane_paths_match_and_survive_hostile(
         n in 3usize..=6,
         gaps in proptest::collection::vec(prop_oneof![Just(0u32), 1u32..=20_000], MAX_SYMBOLS - 1),
-        rate_index in 0u16..PARA_ADJUSTMENT_LIST.len() as u16,
-        count in 0u16..=MAX_CDF_COUNT as u16,
-        update in any::<bool>(),
+        hostile in proptest::array::uniform9(any::<u16>()),
+        p in (0u16..PARA_ADJUSTMENT_LIST.len() as u16, 0u16..=MAX_CDF_COUNT as u16, any::<bool>()),
         data in proptest::collection::vec(any::<u8>(), 2..24),
     ) {
-        let Some(token) = lane_token() else {
-            return Ok(());
-        };
+        let Some(token) = lane_token() else { return Ok(()); };
+        let (rate_index, count, update) = p;
         let mut row = [0u16; MAX_SYMBOLS + 1];
         let mut acc = 0u32;
-        for (entry, gap) in row.iter_mut().take(n - 1).zip(&gaps) {
+        for (entry, &gap) in row.iter_mut().take(n - 1).zip(&gaps) {
             acc = (acc + gap).min(CDF_PROB_SCALE);
             *entry = acc as u16;
         }
         row[n - 1] = rate_index | count << CDF_COUNT_SHIFT;
-        let (mut word_row, mut lane_row) = (row, row);
-        let mut word = SymbolDecoder::new(&data).unwrap();
-        let mut lane = SymbolDecoder::new(&data).unwrap();
+        let (mut wr, mut lr) = (row, row);
+        let (mut w, mut l) = (SymbolDecoder::new(&data).unwrap(), SymbolDecoder::new(&data).unwrap());
         for _ in 0..12 {
-            let (from_word, from_lanes) = word_and_lane_read_n(
-                n,
-                token,
-                (&mut word, &mut word_row[..=n]),
-                (&mut lane, &mut lane_row[..=n]),
-                update,
-            );
-            prop_assert_eq!(from_word, from_lanes);
-            prop_assert_eq!(word_row, lane_row);
-            prop_assert_eq!(word.checkpoint(), lane.checkpoint());
+            let (fw, fl) = word_and_lane_read_n(n, token, (&mut w, &mut wr[..=n]), (&mut l, &mut lr[..=n]), update);
+            prop_assert_eq!((fw, wr, w.checkpoint()), (fl, lr, l.checkpoint()));
         }
-    }
-    #[test]
-    fn trusted_word_and_lane_paths_survive_hostile_rows(
-        n in 3usize..=6,
-        row in proptest::array::uniform9(any::<u16>()),
-        update in any::<bool>(),
-        data in proptest::collection::vec(any::<u8>(), 2..16),
-    ) {
-        let Some(token) = lane_token() else {
-            return Ok(());
-        };
-        let (mut word_row, mut lane_row) = (row, row);
-        let mut word = SymbolDecoder::new(&data).unwrap();
-        let mut lane = SymbolDecoder::new(&data).unwrap();
+        let (mut hwr, mut hlr) = (hostile, hostile);
+        let (mut hw, mut hl) = (SymbolDecoder::new(&data).unwrap(), SymbolDecoder::new(&data).unwrap());
         for _ in 0..8 {
-            let (from_word, from_lanes) = word_and_lane_read_n(
-                n,
-                token,
-                (&mut word, &mut word_row[..=n]),
-                (&mut lane, &mut lane_row[..=n]),
-                update,
-            );
-            prop_assert!((from_word as usize) < n && (from_lanes as usize) < n);
+            let (fw, fl) = word_and_lane_read_n(n, token, (&mut hw, &mut hwr[..=n]), (&mut hl, &mut hlr[..=n]), update);
+            prop_assert!((fw as usize) < n && (fl as usize) < n);
         }
     }
 }

@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Result, TrailingBitsErrorKind};
 use crate::headers::frame::size::ceil_log2;
-use crate::headers::frame::tail::{FrameTailInput, parse_film_grain_config_with_reader};
+use crate::headers::frame::tail::parse_film_grain_config_with_reader;
 use crate::headers::sequence::SequenceHeader;
 use crate::obu::parse_trailing_bits_with_reader;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
@@ -13,7 +13,7 @@ use crate::syntax::{SyntaxObserver, SyntaxReader};
 use super::super::ref_state::ReferenceHeaderState;
 use super::{
     FRAME_HEADER_INFO_FEATURE, FrameHeaderCore, FrameHeaderParseStatus, FrameLayerIds,
-    SefTrailingBits, get_disp_order_hint,
+    SefTrailingBits, frame_tail_input, read_order_hint, stop_unsupported,
 };
 
 fn classify_sef_trailing_bits<O: SyntaxObserver>(
@@ -39,10 +39,7 @@ pub(super) fn parse_show_existing_frame<O: SyntaxObserver>(
     layer_ids: FrameLayerIds,
 ) -> Result<()> {
     let Some(inter) = seq.inter.as_ref() else {
-        core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
-            feature_id: FRAME_HEADER_INFO_FEATURE,
-        };
-        return Ok(());
+        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
     };
     let frame_to_show_map_idx = sr.read_bits(
         "frame_to_show_map_idx",
@@ -52,17 +49,14 @@ pub(super) fn parse_show_existing_frame<O: SyntaxObserver>(
     let derive_sef_order_hint = sr.read_flag("derive_sef_order_hint")?;
     core.derive_sef_order_hint = Some(derive_sef_order_hint);
     if !derive_sef_order_hint {
-        core.order_hint_lsb =
-            Some(sr.read_bits("order_hint_lsb", u32::from(inter.order_hint_bits))?);
-        core.order_hint = get_disp_order_hint(
-            core.obu_type,
-            core.frame_type,
-            core.restricted_prediction_switch,
-            core.order_hint_lsb.unwrap_or(0),
+        read_order_hint(
+            sr,
+            core,
             seq,
+            inter.order_hint_bits,
             reference_state,
             layer_ids,
-        );
+        )?;
     } else if let Ok(index) = usize::try_from(frame_to_show_map_idx) {
         sr.absent("order_hint_lsb", "derive_sef_order_hint");
         core.order_hint = reference_state
@@ -72,18 +66,8 @@ pub(super) fn parse_show_existing_frame<O: SyntaxObserver>(
     core.refresh_frame_flags = Some(0);
     core.immediate_output_frame = Some(true);
     core.implicit_output_frame = Some(false);
-    let Some(film_grain_params_present) = seq.film_grain_params_present else {
-        core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
-            feature_id: FRAME_HEADER_INFO_FEATURE,
-        };
-        return Ok(());
-    };
-    let input = FrameTailInput {
-        coded_lossless: false,
-        film_grain_params_present,
-        single_picture_header_flag: false,
-        immediate_output_frame: true,
-        implicit_output_frame: false,
+    let Some(input) = frame_tail_input(core, seq, false) else {
+        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
     };
     match parse_film_grain_config_with_reader(sr, input) {
         Ok(film_grain) => {

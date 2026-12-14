@@ -9,54 +9,6 @@ pub(in crate::validator::tests) fn celu_output_clk_at(xlayer: u8, order_hint: u8
     celu_output_clk_ref(xlayer, 0, 1, u32::from(order_hint))
 }
 
-#[test]
-fn celu_batch_1() {
-    {
-        let data = obus![
-            seg_td_and_seq(),
-            celu_output_clk_at(0, 0),
-            celu_output_clk_at(0, 1)
-        ];
-        assert_err(&validate(&data), "celu/output-order-hint-mismatch");
-    }
-    {
-        let data = obus![
-            seg_td_and_seq(),
-            celu_output_clk_at(0, 1),
-            celu_output_clk_at(0, 1)
-        ];
-        assert_no_err(&validate(&data), "celu/output-order-hint-mismatch");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            annex_b_obu(0x04, &frame_core_seq_payload(FrameCoreSeq::base()),),
-            celu_output_clk_at(0, 0),
-            annex_b_obu_with_header(
-                &layer_obu_header(1, 0, 0, 1),
-                &frame_core_seq_payload(FrameCoreSeq::base()),
-            ),
-            celu_output_clk_at(1, 1)
-        ];
-        assert_err(&validate(&data), "celu/doh-order-hint-mismatch");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            annex_b_obu(0x04, &frame_core_seq_payload(FrameCoreSeq::base()),),
-            celu_output_clk_at(0, 0),
-            annex_b_obu_with_header(
-                &layer_obu_header(1, 0, 0, 1),
-                &frame_core_seq_payload(FrameCoreSeq::base()),
-            ),
-            celu_output_clk_at(1, 1)
-        ];
-        assert_no_err(&validate(&data), "celu/doh-order-hint-mismatch");
-    }
-}
-
 pub(in crate::validator::tests) fn celu_output_clk_ref(
     xlayer: u8,
     seq_header_id: u32,
@@ -74,9 +26,7 @@ pub(in crate::validator::tests) fn celu_clk_ref(
     immediate_output: bool,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(seq_header_id) }
-    crate::validator::tests::fixtures::tbits! { fb; bit(u8::from(immediate_output)), bit(0) }
-    crate::validator::tests::fixtures::tbits! { fb; f(order_hint, order_hint_bits), zeros(3) }
+    tbits! { fb; bit(1), uvlc(0), uvlc(seq_header_id), bit(u8::from(immediate_output)), bit(0), f(order_hint, order_hint_bits), zeros(3) }
     intra_structure_tail(&mut fb, 0);
     annex_b_obu_with_header(&layer_obu_header(4, 0, 0, xlayer), &fb.into_bytes())
 }
@@ -91,90 +41,7 @@ pub(in crate::validator::tests) fn celu_seq_header_obu(
         order_hint_bits_minus_1: order_hint_bits - 1,
         ..FrameCoreSeq::base()
     };
-    let payload = frame_core_seq_payload(seq);
-    sequence_obu(xlayer, &payload)
-}
-
-#[test]
-fn celu_cases_1() {
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            celu_seq_header_obu(0, 0, 1),
-            celu_seq_header_obu(1, 1, 2),
-            celu_output_clk_ref(0, 0, 1, 0),
-            celu_output_clk_ref(1, 1, 2, 1)
-        ];
-        let report = validate(&data);
-        assert_err(&report, "celu/doh-order-hint-bits-mismatch");
-        assert_no_err(&report, "celu/doh-order-hint-mismatch");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            celu_seq_header_obu(0, 0, 1),
-            celu_seq_header_obu(1, 1, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            celu_output_clk_ref(1, 1, 1, 1)
-        ];
-        let report = validate(&data);
-        assert_err(&report, "celu/doh-order-hint-mismatch");
-        assert_no_err(&report, "celu/doh-order-hint-bits-mismatch");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            celu_seq_header_obu(0, 0, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            temporal_delimiter_obu(),
-            celu_clk_ref(0, 1, 1, 0, false),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "celu/missing-output-frame-unit");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            celu_seq_header_obu(0, 0, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            temporal_delimiter_obu(),
-            celu_clk_ref(0, 0, 1, 0, false),
-            temporal_delimiter_obu()
-        ];
-        assert_err(&validate(&data), "celu/missing-output-frame-unit");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            celu_seq_header_obu(0, 0, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            temporal_delimiter_obu(),
-            celu_seq_header_obu(1, 1, 2),
-            celu_output_clk_ref(1, 1, 2, 0),
-            temporal_delimiter_obu(),
-            celu_seq_header_obu(0, 0, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            celu_seq_header_obu(1, 1, 2),
-            celu_output_clk_ref(1, 5, 2, 0),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "celu/doh-order-hint-bits-mismatch");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            celu_seq_header_obu(0, 0, 1),
-            celu_seq_header_obu(1, 1, 2),
-            celu_output_clk_ref(0, 0, 1, 0),
-            celu_output_clk_ref(1, 1, 2, 0),
-            temporal_delimiter_obu()
-        ];
-        assert_err(&validate(&data), "celu/doh-order-hint-bits-mismatch");
-    }
+    sequence_obu(xlayer, &frame_core_seq_payload(seq))
 }
 
 pub(in crate::validator::tests) fn celu_clk_non_first_tile(xlayer: u8) -> Vec<u8> {
@@ -183,143 +50,10 @@ pub(in crate::validator::tests) fn celu_clk_non_first_tile(xlayer: u8) -> Vec<u8
     annex_b_obu_with_header(&layer_obu_header(4, 0, 0, xlayer), &fb.into_bytes())
 }
 
-#[test]
-fn celu_batch_2() {
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            celu_seq_header_obu(0, 0, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            temporal_delimiter_obu(),
-            celu_seq_header_obu(1, 1, 2),
-            celu_output_clk_ref(1, 1, 2, 0),
-            temporal_delimiter_obu(),
-            celu_seq_header_obu(0, 0, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            celu_clk_non_first_tile(0),
-            celu_seq_header_obu(1, 1, 2),
-            celu_output_clk_ref(1, 1, 2, 0),
-            temporal_delimiter_obu()
-        ];
-        assert_err(&validate(&data), "celu/doh-order-hint-bits-mismatch");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            celu_seq_header_obu(0, 0, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            celu_clk_non_first_tile(0),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "celu/doh-order-hint-bits-mismatch");
-    }
-}
-
 pub(in crate::validator::tests) fn celu_global_frame_obu() -> Vec<u8> {
     let mut fb = Bits::default();
-    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(7) }
+    tbits! { fb; bit(1), uvlc(0), uvlc(7) }
     annex_b_obu_with_header(&layer_obu_header(4, 0, 0, 31), &fb.into_bytes())
-}
-
-#[test]
-fn celu_cases_2() {
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            celu_seq_header_obu(0, 0, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            temporal_delimiter_obu(),
-            celu_seq_header_obu(1, 1, 2),
-            celu_output_clk_ref(1, 1, 2, 0),
-            temporal_delimiter_obu(),
-            celu_seq_header_obu(0, 0, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            celu_global_frame_obu(),
-            celu_seq_header_obu(1, 1, 2),
-            celu_output_clk_ref(1, 1, 2, 0),
-            temporal_delimiter_obu()
-        ];
-        let report = validate(&data);
-        assert_err(&report, "celu/doh-order-hint-bits-mismatch");
-        assert_err(&report, "obu-header/global-xlayer-allowed-types");
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, true);
-        let data = obus![
-            temporal_delimiter_obu(),
-            global,
-            msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            celu_output_clk_ref(1, 1, 1, 0),
-            temporal_delimiter_obu(),
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            celu_output_clk_ref(1, 1, 1, 1),
-            temporal_delimiter_obu()
-        ];
-        assert_err(&validate(&data), "celu/doh-order-hint-mismatch");
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            global,
-            msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            celu_output_clk_ref(1, 1, 1, 0),
-            temporal_delimiter_obu(),
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            celu_output_clk_ref(1, 1, 1, 1),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "celu/doh-order-hint-mismatch");
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, true);
-        let data = obus![
-            temporal_delimiter_obu(),
-            global,
-            msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            celu_output_clk_ref(1, 1, 1, 0),
-            temporal_delimiter_obu(),
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            celu_output_clk_ref(1, 1, 1, 1)
-        ];
-        assert_err(&validate(&data), "celu/doh-order-hint-mismatch");
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            global,
-            msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            celu_output_clk_ref(1, 1, 1, 0),
-            temporal_delimiter_obu(),
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            celu_output_clk_ref(0, 0, 1, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            celu_output_clk_ref(1, 1, 1, 1)
-        ];
-        assert_no_err(&validate(&data), "celu/doh-order-hint-mismatch");
-    }
 }
 
 pub(in crate::validator::tests) fn celu_clk_mfh_ref(
@@ -330,48 +64,10 @@ pub(in crate::validator::tests) fn celu_clk_mfh_ref(
     immediate_output: bool,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(cur_mfh_id) }
-    crate::validator::tests::fixtures::tbits! { fb; bit(u8::from(immediate_output)), bit(0) }
-    crate::validator::tests::fixtures::tbits! { fb; f(order_hint, order_hint_bits), zeros(3) }
+    tbits! { fb; bit(1), uvlc(cur_mfh_id), bit(u8::from(immediate_output)), bit(0), f(order_hint, order_hint_bits), zeros(3) }
     intra_structure_tail(&mut fb, 0);
     fb.f(0, 8);
     annex_b_obu_with_header(&layer_obu_header(4, 0, 0, xlayer), &fb.into_bytes())
-}
-
-#[test]
-fn celu_cases_3() {
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload_with_id(0, 1, 1)),
-            multi_frame_header_obu(0),
-            celu_clk_mfh_ref(0, 1, 1, 0, false),
-            temporal_delimiter_obu()
-        ];
-        assert_err(&validate(&data), "celu/missing-output-frame-unit");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload_with_id(0, 1, 1)),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0),
-            temporal_delimiter_obu(),
-            multi_frame_header_obu(1),
-            celu_clk_mfh_ref(0, 1, 1, 0, false),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "celu/missing-output-frame-unit");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload_with_id(0, 1, 1)),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0),
-            celu_clk_mfh_ref(0, 2, 1, 0, false),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "celu/missing-output-frame-unit");
-    }
 }
 
 pub(in crate::validator::tests) fn celu_clk_layer_prefix(
@@ -379,7 +75,7 @@ pub(in crate::validator::tests) fn celu_clk_layer_prefix(
     seq_header_id: u32,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(seq_header_id) }
+    tbits! { fb; bit(1), uvlc(0), uvlc(seq_header_id) }
     annex_b_obu_with_header(&layer_obu_header(4, 0, mlayer, 0), &fb.into_bytes())
 }
 
@@ -389,38 +85,293 @@ pub(in crate::validator::tests) fn celu_clk_layer_non_first_tile(mlayer: u8) -> 
     annex_b_obu_with_header(&layer_obu_header(4, 0, mlayer, 0), &fb.into_bytes())
 }
 
+fn msdo2(doh: bool) -> Vec<u8> {
+    msdo_obu_configured(0, doh, &[(0, 0, 0, 0), (1, 0, 0, 0)])
+}
+
+#[test]
+fn celu_batch_1() {
+    let seq_p = frame_core_seq_payload(FrameCoreSeq::base());
+    let s0 = annex_b_obu(0x04, &seq_p);
+    let s1 = annex_b_obu_with_header(&layer_obu_header(1, 0, 0, 1), &seq_p);
+    check_cases(&[
+        (
+            obus![
+                seg_td_and_seq(),
+                celu_output_clk_at(0, 0),
+                celu_output_clk_at(0, 1)
+            ],
+            "celu/output-order-hint-mismatch",
+            true,
+        ),
+        (
+            obus![
+                seg_td_and_seq(),
+                celu_output_clk_at(0, 1),
+                celu_output_clk_at(0, 1)
+            ],
+            "celu/output-order-hint-mismatch",
+            false,
+        ),
+        (
+            obus![
+                td(),
+                msdo2(true),
+                &s0,
+                celu_output_clk_at(0, 0),
+                &s1,
+                celu_output_clk_at(1, 1)
+            ],
+            "celu/doh-order-hint-mismatch",
+            true,
+        ),
+        (
+            obus![
+                td(),
+                msdo2(false),
+                &s0,
+                celu_output_clk_at(0, 0),
+                &s1,
+                celu_output_clk_at(1, 1)
+            ],
+            "celu/doh-order-hint-mismatch",
+            false,
+        ),
+    ]);
+}
+
+#[test]
+fn celu_cases_1() {
+    let m = msdo2(true);
+    let s0 = celu_seq_header_obu(0, 0, 1);
+    let s1_2 = celu_seq_header_obu(1, 1, 2);
+    let c0 = celu_output_clk_ref(0, 0, 1, 0);
+    let c1_2_0 = celu_output_clk_ref(1, 1, 2, 0);
+
+    let r = validate(&obus![
+        td(),
+        &m,
+        &s0,
+        &s1_2,
+        &c0,
+        celu_output_clk_ref(1, 1, 2, 1)
+    ]);
+    assert_err(&r, "celu/doh-order-hint-bits-mismatch");
+    assert_no_err(&r, "celu/doh-order-hint-mismatch");
+
+    let r = validate(&obus![
+        td(),
+        &m,
+        &s0,
+        celu_seq_header_obu(1, 1, 1),
+        &c0,
+        celu_output_clk_ref(1, 1, 1, 1)
+    ]);
+    assert_err(&r, "celu/doh-order-hint-mismatch");
+    assert_no_err(&r, "celu/doh-order-hint-bits-mismatch");
+
+    check_cases(&[
+        (
+            obus![td(), &s0, &c0, td(), celu_clk_ref(0, 1, 1, 0, false), td()],
+            "celu/missing-output-frame-unit",
+            false,
+        ),
+        (
+            obus![td(), &s0, &c0, td(), celu_clk_ref(0, 0, 1, 0, false), td()],
+            "celu/missing-output-frame-unit",
+            true,
+        ),
+        (
+            obus![
+                td(),
+                &m,
+                &s0,
+                &c0,
+                td(),
+                &s1_2,
+                &c1_2_0,
+                td(),
+                &s0,
+                &c0,
+                &s1_2,
+                celu_output_clk_ref(1, 5, 2, 0),
+                td()
+            ],
+            "celu/doh-order-hint-bits-mismatch",
+            false,
+        ),
+        (
+            obus![td(), &m, &s0, &s1_2, &c0, &c1_2_0, td()],
+            "celu/doh-order-hint-bits-mismatch",
+            true,
+        ),
+    ]);
+}
+
+#[test]
+fn celu_batch_2() {
+    let m = msdo2(true);
+    let s0 = celu_seq_header_obu(0, 0, 1);
+    let s1 = celu_seq_header_obu(1, 1, 2);
+    let c0 = celu_output_clk_ref(0, 0, 1, 0);
+    let c1 = celu_output_clk_ref(1, 1, 2, 0);
+    check_cases(&[
+        (
+            obus![
+                td(),
+                &m,
+                &s0,
+                &c0,
+                td(),
+                &s1,
+                &c1,
+                td(),
+                &s0,
+                &c0,
+                celu_clk_non_first_tile(0),
+                &s1,
+                &c1,
+                td()
+            ],
+            "celu/doh-order-hint-bits-mismatch",
+            true,
+        ),
+        (
+            obus![td(), &m, &s0, &c0, celu_clk_non_first_tile(0), td()],
+            "celu/doh-order-hint-bits-mismatch",
+            false,
+        ),
+    ]);
+}
+
+#[test]
+fn celu_cases_2() {
+    let m_t = msdo2(true);
+    let s0 = celu_seq_header_obu(0, 0, 1);
+    let s1 = celu_seq_header_obu(1, 1, 2);
+    let c0 = celu_output_clk_ref(0, 0, 1, 0);
+    let c1 = celu_output_clk_ref(1, 1, 2, 0);
+    let r = validate(&obus![
+        td(),
+        &m_t,
+        &s0,
+        &c0,
+        td(),
+        &s1,
+        &c1,
+        td(),
+        &s0,
+        &c0,
+        celu_global_frame_obu(),
+        &s1,
+        &c1,
+        td()
+    ]);
+    assert_err(&r, "celu/doh-order-hint-bits-mismatch");
+    assert_err(&r, "obu-header/global-xlayer-allowed-types");
+
+    let l0 = seq_header_obu_lcr_ref(0, 0, 0, true, 1);
+    let l1 = seq_header_obu_lcr_ref(1, 1, 0, true, 1);
+    let o1_0 = celu_output_clk_ref(1, 1, 1, 0);
+    let o1_1 = celu_output_clk_ref(1, 1, 1, 1);
+    let m_f = msdo2(false);
+    for (doh, trailing_td) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut data = obus![
+            td(),
+            global_lcr_obu_agreement(1, 0b11, None, None, doh),
+            &m_f,
+            &l0,
+            &c0,
+            &l1,
+            &o1_0,
+            td(),
+            &l0,
+            &c0,
+            &l1,
+            &o1_1
+        ];
+        if trailing_td {
+            data.extend(td());
+        }
+        if doh {
+            check_err(&data, "celu/doh-order-hint-mismatch");
+        } else {
+            check_ok(&data, "celu/doh-order-hint-mismatch");
+        }
+    }
+}
+
+#[test]
+fn celu_cases_3() {
+    let s = annex_b_obu(0x04, &sequence_header_payload_with_id(0, 1, 1));
+    let clk = frame_obu_direct_seq_ref(CLK_HEADER, 0);
+    let rule = "celu/missing-output-frame-unit";
+    check_cases(&[
+        (
+            obus![
+                td(),
+                &s,
+                multi_frame_header_obu(0),
+                celu_clk_mfh_ref(0, 1, 1, 0, false),
+                td()
+            ],
+            rule,
+            true,
+        ),
+        (
+            obus![
+                td(),
+                &s,
+                &clk,
+                td(),
+                multi_frame_header_obu(1),
+                celu_clk_mfh_ref(0, 1, 1, 0, false),
+                td()
+            ],
+            rule,
+            false,
+        ),
+        (
+            obus![td(), &s, &clk, celu_clk_mfh_ref(0, 2, 1, 0, false), td()],
+            rule,
+            false,
+        ),
+    ]);
+}
+
 #[test]
 fn celu_batch_3() {
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload_with_id(0, 1, 1)),
-            celu_clk_layer_prefix(0, 0),
-            celu_clk_layer_prefix(1, 0),
-            celu_clk_layer_non_first_tile(0),
-            temporal_delimiter_obu()
-        ];
-        assert_err(&validate(&data), "celu/in-unit-order");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload_with_id(0, 1, 1)),
-            celu_clk_layer_prefix(0, 0),
-            celu_clk_layer_non_first_tile(0),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "celu/in-unit-order");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload_with_id(0, 1, 1)),
-            annex_b_obu_with_header(&layer_obu_header(14, 0, 0, 0), &[0x80],),
-            celu_clk_layer_prefix(1, 0),
-            annex_b_obu_with_header(&layer_obu_header(14, 0, 0, 0), &[0x80],),
-            temporal_delimiter_obu()
-        ];
-        assert_err(&validate(&data), "celu/in-unit-order");
-    }
+    let s = annex_b_obu(0x04, &sequence_header_payload_with_id(0, 1, 1));
+    let tip = annex_b_obu_with_header(&layer_obu_header(14, 0, 0, 0), &[0x80]);
+    let rule = "celu/in-unit-order";
+    check_cases(&[
+        (
+            obus![
+                td(),
+                &s,
+                celu_clk_layer_prefix(0, 0),
+                celu_clk_layer_prefix(1, 0),
+                celu_clk_layer_non_first_tile(0),
+                td()
+            ],
+            rule,
+            true,
+        ),
+        (
+            obus![
+                td(),
+                &s,
+                celu_clk_layer_prefix(0, 0),
+                celu_clk_layer_non_first_tile(0),
+                td()
+            ],
+            rule,
+            false,
+        ),
+        (
+            obus![td(), &s, &tip, celu_clk_layer_prefix(1, 0), &tip, td()],
+            rule,
+            true,
+        ),
+    ]);
 }

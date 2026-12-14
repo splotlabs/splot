@@ -345,14 +345,15 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
         let sb_cols = mi_cols.saturating_add(sb4x4 - 1) >> sb_shift;
         let sb_rows = mi_rows.saturating_add(sb4x4 - 1) >> sb_shift;
         let level_idx = input.seq_level_idx.get();
-        let (max_tile_width_sb, mut max_tile_area_sb) = if level_idx != NO_LEVEL_IDX {
+        let (max_tile_width_sb, max_tile_area_sb) = if level_idx != NO_LEVEL_IDX {
             let (width_sf, area_sf) =
                 tile_scaling_factors(input.seq_tier, level_idx).ok_or(Error::Unimplemented {
                     feature: "AV2-5.18.7.3-TILE-PARAMS",
                 })?;
-            let max_tile_width_sb = (width_sf * MAX_TILE_WIDTH) >> (sb_shift + 4);
-            let max_tile_area_sb = (area_sf * MAX_TILE_AREA) >> (2 * (sb_shift + 2) + 2);
-            (max_tile_width_sb, max_tile_area_sb)
+            (
+                (width_sf * MAX_TILE_WIDTH) >> (sb_shift + 4),
+                (area_sf * MAX_TILE_AREA) >> (2 * (sb_shift + 2) + 2),
+            )
         } else {
             (sb_cols, sb_cols.saturating_mul(sb_rows))
         };
@@ -376,43 +377,36 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
             covers_cols,
             covers_rows,
         ) = if uniform {
-            let mut tile_cols_log2 = min_log2_tile_cols;
-            if !input.is_bridge {
-                let mut col_inc = 0usize;
-                while tile_cols_log2 < max_log2_tile_cols {
-                    let inc = sr.in_loop_item("col_inc", col_inc, |sr| {
-                        sr.read_bit("increment_tile_cols_log2")
-                    })?;
-                    col_inc += 1;
+            let mut inc_log2 = |mut l2: u8, max: u8, item, field| -> Result<u8> {
+                let mut step = 0;
+                while !input.is_bridge && l2 < max {
+                    let inc = sr.in_loop_item(item, step, |sr| sr.read_bit(field))?;
+                    step += 1;
                     if inc == 1 {
-                        tile_cols_log2 += 1;
+                        l2 += 1;
                     } else {
                         break;
                     }
                 }
-            }
-            let cols = uniform_spacing(tile_cols_log2, mi_cols, input.uniform_sb_size);
-            let tile_cols = cols.count;
-            let tile_cols_log2 = tile_log2(1, tile_cols);
-            let min_log2_tile_rows = min_log2_tiles.saturating_sub(tile_cols_log2);
-            let mut tile_rows_log2 = min_log2_tile_rows;
-            if !input.is_bridge {
-                let mut row_inc = 0usize;
-                while tile_rows_log2 < max_log2_tile_rows {
-                    let inc = sr.in_loop_item("row_inc", row_inc, |sr| {
-                        sr.read_bit("increment_tile_rows_log2")
-                    })?;
-                    row_inc += 1;
-                    if inc == 1 {
-                        tile_rows_log2 += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            let rows = uniform_spacing(tile_rows_log2, mi_rows, input.uniform_sb_size);
+                Ok(l2)
+            };
+            let cols_l2 = inc_log2(
+                min_log2_tile_cols,
+                max_log2_tile_cols,
+                "col_inc",
+                "increment_tile_cols_log2",
+            )?;
+            let cols = uniform_spacing(cols_l2, mi_cols, input.uniform_sb_size);
+            let tile_cols_log2 = tile_log2(1, cols.count);
+            let rows_l2 = inc_log2(
+                min_log2_tiles.saturating_sub(tile_cols_log2),
+                max_log2_tile_rows,
+                "row_inc",
+                "increment_tile_rows_log2",
+            )?;
+            let rows = uniform_spacing(rows_l2, mi_rows, input.uniform_sb_size);
             (
-                tile_cols,
+                cols.count,
                 tile_cols_log2,
                 rows.count,
                 cols.starts,
@@ -421,58 +415,50 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
                 true,
             )
         } else {
-            let mut widest_tile_sb = 1u32;
-            let mut start_sb = 0u32;
-            let mut tile_cols = 0u32;
-            let mut sb_col_starts = TileStarts::default();
-            while start_sb < sb_cols {
-                if tile_cols >= MAX_TILE_COLS || sb_col_starts.push(start_sb).is_none() {
-                    let err = Error::InvalidTileParams {
-                        offset: sr.byte_offset(),
-                        bit_offset: sr.bit_offset(),
-                        kind: TileParamsErrorKind::TileColsOutOfRange,
-                    };
-                    return sr.fail(sr.rel_bit(), Some("width_in_sbs_minus_1"), err);
+            let mut read_starts = |total, max_sb, max_n, item, field, kind| -> Result<_> {
+                let (mut widest, mut start_sb, mut count) = (1u32, 0u32, 0u32);
+                let mut starts = TileStarts::default();
+                while start_sb < total {
+                    if count >= max_n || starts.push(start_sb).is_none() {
+                        let err = Error::InvalidTileParams {
+                            offset: sr.byte_offset(),
+                            bit_offset: sr.bit_offset(),
+                            kind,
+                        };
+                        return sr.fail_here(Some(field), err);
+                    }
+                    let n = (total - start_sb).min(max_sb);
+                    let size =
+                        sr.in_loop_item(item, count as usize, |sr| sr.read_ns(field, n))? + 1;
+                    widest = widest.max(size);
+                    start_sb += size;
+                    count += 1;
                 }
-                let n = (sb_cols - start_sb).min(max_tile_width_sb);
-                let width_in_sbs_minus_1 = sr.in_loop_item("col", tile_cols as usize, |sr| {
-                    sr.read_ns("width_in_sbs_minus_1", n)
-                })?;
-                let size_sb = width_in_sbs_minus_1 + 1;
-                widest_tile_sb = widest_tile_sb.max(size_sb);
-                start_sb += size_sb;
-                tile_cols += 1;
-            }
-            let covers_cols = start_sb == sb_cols;
+                Ok((starts, count, widest, start_sb == total))
+            };
+            let (sb_col_starts, tile_cols, widest, covers_cols) = read_starts(
+                sb_cols,
+                max_tile_width_sb,
+                MAX_TILE_COLS,
+                "col",
+                "width_in_sbs_minus_1",
+                TileParamsErrorKind::TileColsOutOfRange,
+            )?;
             let tile_cols_log2 = tile_log2(1, tile_cols);
-            if min_log2_tiles > 0 {
-                max_tile_area_sb =
-                    sb_rows.saturating_mul(sb_cols) >> (u32::from(min_log2_tiles) + 1);
-            } else {
-                max_tile_area_sb = sb_rows.saturating_mul(sb_cols);
-            }
-            let max_tile_height_sb = (max_tile_area_sb / widest_tile_sb).max(1);
-            let mut start_sb = 0u32;
-            let mut tile_rows = 0u32;
-            let mut sb_row_starts = TileStarts::default();
-            while start_sb < sb_rows {
-                if tile_rows >= MAX_TILE_ROWS || sb_row_starts.push(start_sb).is_none() {
-                    let err = Error::InvalidTileParams {
-                        offset: sr.byte_offset(),
-                        bit_offset: sr.bit_offset(),
-                        kind: TileParamsErrorKind::TileRowsOutOfRange,
-                    };
-                    return sr.fail(sr.rel_bit(), Some("height_in_sbs_minus_1"), err);
-                }
-                let max_height = (sb_rows - start_sb).min(max_tile_height_sb);
-                let height_in_sbs_minus_1 = sr.in_loop_item("row", tile_rows as usize, |sr| {
-                    sr.read_ns("height_in_sbs_minus_1", max_height)
-                })?;
-                let size_sb = height_in_sbs_minus_1 + 1;
-                start_sb += size_sb;
-                tile_rows += 1;
-            }
-            let covers_rows = start_sb == sb_rows;
+            let area = sb_rows.saturating_mul(sb_cols)
+                >> if min_log2_tiles > 0 {
+                    u32::from(min_log2_tiles) + 1
+                } else {
+                    0
+                };
+            let (sb_row_starts, tile_rows, _, covers_rows) = read_starts(
+                sb_rows,
+                (area / widest).max(1),
+                MAX_TILE_ROWS,
+                "row",
+                "height_in_sbs_minus_1",
+                TileParamsErrorKind::TileRowsOutOfRange,
+            )?;
             (
                 tile_cols,
                 tile_cols_log2,
@@ -484,11 +470,11 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
             )
         };
         let tile_rows_log2 = tile_log2(1, tile_rows);
-        let sb_shift2 = if uniform {
-            mi_width_log2(input.uniform_sb_size)
+        let sb_shift2 = mi_width_log2(if uniform {
+            input.uniform_sb_size
         } else {
-            mi_width_log2(input.sb_size)
-        };
+            input.sb_size
+        });
         Ok(TileLayout {
             params: TileParams {
                 tile_cols,
@@ -589,8 +575,9 @@ pub fn reuse_tile_params(input: ReuseTileParamsInput<'_>) -> ReuseTileParams {
 mod tests {
     use super::*;
     use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
-    fn input(frame_width: u32, frame_height: u32) -> TileParamsInput {
+    use crate::test_bits::{Bits, bits_bytes};
+
+    fn input(frame_width: u32, frame_height: u32, level: u8) -> TileParamsInput {
         TileParamsInput {
             frame_width,
             frame_height,
@@ -598,31 +585,31 @@ mod tests {
             sb_size: SuperblockSize::Block64x64,
             is_bridge: false,
             seq_tier: Tier::Main,
-            seq_level_idx: LevelIdx::from_bits(0),
+            seq_level_idx: LevelIdx::from_bits(level),
         }
     }
-    fn unconstrained_input(frame_width: u32, frame_height: u32) -> TileParamsInput {
-        TileParamsInput {
-            seq_level_idx: LevelIdx::from_bits(NO_LEVEL_IDX),
-            ..input(frame_width, frame_height)
-        }
-    }
+
     fn unit_tile_run(bits: &mut Bits, mut remaining: u32, count: u32) {
         for _ in 0..count {
             bits.ns(0, remaining);
             remaining -= 1;
         }
     }
-    #[test]
-    fn inline_lists_compare_live_entries_after_truncation() {
-        let mut truncated = InlineVec::<u8, 3>::from_iter_checked([1, 2]).unwrap();
-        truncated.truncate(1);
-        let direct = InlineVec::<u8, 3>::from_iter_checked([1]).unwrap();
-        assert_eq!(truncated, direct);
-        assert_ne!(truncated, InlineVec::default());
+
+    fn parse_layout(tp: TileParamsInput, f: impl FnOnce(&mut Bits)) -> (Result<TileLayout>, u64) {
+        let data = bits_bytes(f);
+        let mut r = BitReader::new(&data, ByteOffset::new(0));
+        let res = parse_tile_layout(&mut r, tp);
+        (res, r.consumed_bits())
     }
+
     #[test]
-    fn inline_list_supports_its_declared_capacity() {
+    fn inline_vec_tile_log2_and_uniform_spacing_cases() {
+        let mut trunc = InlineVec::<u8, 3>::from_iter_checked([1, 2]).unwrap();
+        trunc.truncate(1);
+        assert_eq!(trunc, InlineVec::<u8, 3>::from_iter_checked([1]).unwrap());
+        assert_ne!(trunc, InlineVec::default());
+
         let mut list = InlineVec::<(), 65536>::from_iter_checked([(); 65536]).unwrap();
         assert_eq!(list.len(), 65536);
         assert!(list.push(()).is_none());
@@ -630,56 +617,46 @@ mod tests {
         assert_eq!(list.len(), 65536);
         list.truncate(0);
         assert!(list.is_empty());
-    }
-    #[test]
-    fn inline_list_from_array_matches_pushes() {
-        let full = InlineVec::<u8, 3>::from_array(0, [1, 2, 3]);
-        assert_eq!(full, InlineVec::from_iter_checked([1, 2, 3]).unwrap());
+
         let mut partial = InlineVec::<u8, 3>::from_array(0, [1]);
-        assert_eq!(&*partial, [1].as_slice());
-        assert!(partial.push(2).is_some());
-        assert_eq!(&*partial, [1, 2].as_slice());
+        assert_eq!(
+            InlineVec::<u8, 3>::from_array(0, [1, 2, 3]),
+            InlineVec::from_iter_checked([1, 2, 3]).unwrap()
+        );
+        assert!(partial.push(2).is_some() && *partial == [1, 2]);
         assert!(InlineVec::<u8, 3>::from_array(0, []).is_empty());
-    }
-    #[test]
-    fn tile_log2_returns_smallest_k() {
-        assert_eq!(tile_log2(64, 1), 0);
-        assert_eq!(tile_log2(1, 1), 0);
-        assert_eq!(tile_log2(1, 2), 1);
-        assert_eq!(tile_log2(1, 3), 2);
-        assert_eq!(tile_log2(1, 64), 6);
-        assert_eq!(tile_log2(2, 8), 2);
-        assert_eq!(tile_log2(0, 5), 32);
+
+        for (size, target, exp) in [
+            (64, 1, 0),
+            (1, 1, 0),
+            (1, 2, 1),
+            (1, 3, 2),
+            (1, 64, 6),
+            (2, 8, 2),
+            (0, 5, 32),
+        ] {
+            assert_eq!(tile_log2(size, target), exp);
+        }
         for size in [0, 1, 2, 3, 5, 16, 63, 128, u32::MAX] {
             for target in [0, 1, 2, 3, 5, 6, 7, 63, 64, 65, u32::MAX - 1, u32::MAX] {
                 let k = tile_log2(size, target);
                 let covered = u64::from(size) << k;
-                assert!(covered >= u64::from(target) || k == 32);
-                assert!(k == 0 || covered / 2 < u64::from(target));
+                assert!(
+                    (covered >= u64::from(target) || k == 32)
+                        && (k == 0 || covered / 2 < u64::from(target))
+                );
             }
         }
-    }
-    #[test]
-    fn uniform_spacing_single_tile() {
-        let spacing = uniform_spacing(0, 4, SuperblockSize::Block64x64);
-        assert_eq!(spacing.count, 1);
-        assert_eq!(spacing.starts.as_ref(), [0].as_slice());
-    }
-    #[test]
-    fn uniform_spacing_two_tiles() {
-        let spacing = uniform_spacing(1, 32, SuperblockSize::Block64x64);
-        assert_eq!(spacing.count, 2);
-        assert_eq!(spacing.starts.as_ref(), [0, 1].as_slice());
-    }
-    #[test]
-    fn uniform_spacing_keeps_the_partial_last_superblock() {
+        let s1 = uniform_spacing(0, 4, SuperblockSize::Block64x64);
+        assert_eq!((s1.count, s1.starts.as_ref()), (1, &[0u32][..]));
+        let s2 = uniform_spacing(1, 32, SuperblockSize::Block64x64);
+        assert_eq!((s2.count, s2.starts.as_ref()), (2, &[0u32, 1][..]));
         for size in [
             SuperblockSize::Block64x64,
             SuperblockSize::Block128x128,
             SuperblockSize::Block256x256,
         ] {
-            let unit = num_4x4_blocks_wide(size);
-            let mis = 5 * unit + 1;
+            let mis = 5 * num_4x4_blocks_wide(size) + 1;
             assert_eq!(uniform_spacing(2, mis, size).starts.as_ref(), [0, 2, 3, 4]);
             assert_eq!(
                 uniform_spacing(3, mis, size).starts.as_ref(),
@@ -691,165 +668,106 @@ mod tests {
             );
         }
     }
+
     #[test]
-    fn parse_uniform_single_tile_reads_only_uniform_flag() {
-        let mut bits = Bits::default();
-        bits.bit(1);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let params = parse_tile_layout(&mut reader, input(16, 8)).unwrap().params;
-        assert!(params.uniform_spacing);
-        assert_eq!(params.tile_cols, 1);
-        assert_eq!(params.tile_rows, 1);
-        assert_eq!(params.sb_cols, 1);
-        assert_eq!(params.sb_rows, 1);
-        assert!(params.covers_cols);
-        assert!(params.covers_rows);
-        assert_eq!(reader.consumed_bits(), 1);
-    }
-    #[test]
-    fn parse_non_uniform_single_tile() {
-        let mut bits = Bits::default();
-        bits.bit(0);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let params = parse_tile_layout(&mut reader, input(16, 8)).unwrap().params;
-        assert!(!params.uniform_spacing);
-        assert_eq!(params.tile_cols, 1);
-        assert_eq!(params.tile_rows, 1);
-        assert!(params.covers_cols);
-        assert!(params.covers_rows);
-    }
-    #[test]
-    fn parse_non_uniform_two_columns() {
-        let mut bits = Bits::default();
-        bits.raw("00");
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let params = parse_tile_layout(&mut reader, input(128, 8))
-            .unwrap()
-            .params;
-        assert!(!params.uniform_spacing);
-        assert_eq!(params.sb_cols, 2);
-        assert_eq!(params.tile_cols, 2);
-        assert_eq!(params.tile_rows, 1);
-        assert!(params.covers_cols);
-        assert!(params.covers_rows);
-        assert_eq!(reader.consumed_bits(), 2);
-    }
-    #[test]
-    fn parse_non_uniform_accepts_exact_tile_count_limits() {
-        let mut bits = Bits::default();
-        bits.bit(0);
-        unit_tile_run(&mut bits, MAX_TILE_COLS, MAX_TILE_COLS);
-        unit_tile_run(&mut bits, MAX_TILE_ROWS, MAX_TILE_ROWS);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let params = parse_tile_layout(
-            &mut reader,
-            unconstrained_input(MAX_TILE_COLS * 64, MAX_TILE_ROWS * 64),
-        )
-        .unwrap()
-        .params;
-        assert!(!params.uniform_spacing);
-        assert_eq!(params.tile_cols, MAX_TILE_COLS);
-        assert_eq!(params.tile_rows, MAX_TILE_ROWS);
-    }
-    #[test]
-    fn parse_non_uniform_rejects_column_above_limit() {
-        let mut bits = Bits::default();
-        bits.bit(0);
-        unit_tile_run(&mut bits, MAX_TILE_COLS + 1, MAX_TILE_COLS);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        assert!(matches!(
-            parse_tile_layout(
-                &mut reader,
-                unconstrained_input((MAX_TILE_COLS + 1) * 64, 64),
+    fn parse_tile_layout_and_reuse_cases() {
+        let (res, used) = parse_layout(input(16, 8, 0), |b| {
+            b.bit(1);
+        });
+        let p = res.unwrap().params;
+        assert_eq!(
+            (
+                p.uniform_spacing,
+                p.tile_cols,
+                p.tile_rows,
+                p.sb_cols,
+                p.sb_rows,
+                p.covers_cols,
+                p.covers_rows,
+                used
             ),
-            Err(Error::InvalidTileParams {
-                kind: TileParamsErrorKind::TileColsOutOfRange,
-                ..
-            })
-        ));
-    }
-    #[test]
-    fn parse_non_uniform_rejects_row_above_limit() {
-        let mut bits = Bits::default();
-        bits.bit(0);
-        unit_tile_run(&mut bits, 1, 1);
-        unit_tile_run(&mut bits, MAX_TILE_ROWS + 1, MAX_TILE_ROWS);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        assert!(matches!(
-            parse_tile_layout(
-                &mut reader,
-                unconstrained_input(64, (MAX_TILE_ROWS + 1) * 64),
+            (true, 1, 1, 1, 1, true, true, 1)
+        );
+
+        let (res, _) = parse_layout(input(16, 8, 0), |b| {
+            b.bit(0);
+        });
+        let p = res.unwrap().params;
+        assert_eq!(
+            (
+                p.uniform_spacing,
+                p.tile_cols,
+                p.tile_rows,
+                p.covers_cols,
+                p.covers_rows
             ),
-            Err(Error::InvalidTileParams {
-                kind: TileParamsErrorKind::TileRowsOutOfRange,
-                ..
-            })
-        ));
-    }
-    #[test]
-    fn parse_uniform_layout_remains_bounded_at_max_columns() {
-        let mut bits = Bits::default();
-        bits.bit(1);
-        for _ in 0..tile_log2(1, MAX_TILE_COLS) {
-            bits.bit(1);
-        }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let params = parse_tile_layout(
-            &mut reader,
-            unconstrained_input((MAX_TILE_COLS + 1) * 64, 64),
-        )
-        .unwrap()
-        .params;
-        assert!(params.uniform_spacing);
-        assert_eq!(params.tile_cols, MAX_TILE_COLS);
-        assert_eq!(params.tile_rows, 1);
-    }
-    #[test]
-    fn parse_non_uniform_tile_run_reports_eof() {
-        let mut bits = Bits::default();
-        bits.bit(0);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        assert!(matches!(
-            parse_tile_layout(&mut reader, unconstrained_input(MAX_TILE_COLS * 64, 64),),
-            Err(Error::UnexpectedEof { .. })
-        ));
-    }
-    #[test]
-    fn tile_layout_exposes_starts_and_sb_shift() {
-        let mut bits = Bits::default();
-        bits.raw("1100");
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let layout = parse_tile_layout(&mut reader, input(256, 8)).unwrap();
-        assert_eq!(layout.params.tile_cols, 2);
-        assert_eq!(layout.params.tile_rows, 1);
-        assert_eq!(layout.sb_col_starts.as_ref(), [0, 2].as_slice());
-        assert_eq!(layout.sb_row_starts.as_ref(), [0].as_slice());
-        assert_eq!(layout.sb_shift2, 4);
-    }
-    #[test]
-    fn tile_layout_non_uniform_exposes_starts() {
-        let mut bits = Bits::default();
-        bits.raw("00");
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let layout = parse_tile_layout(&mut reader, input(128, 8)).unwrap();
-        assert_eq!(layout.params.tile_cols, 2);
-        assert_eq!(layout.sb_col_starts.as_ref(), [0, 1].as_slice());
-        assert_eq!(layout.sb_row_starts.as_ref(), [0].as_slice());
-        assert_eq!(layout.sb_shift2, 4);
-    }
-    #[test]
-    fn reuse_tile_params_uniform_recomputes_at_frame_size() {
-        let result = reuse_tile_params(ReuseTileParamsInput {
+            (false, 1, 1, true, true)
+        );
+
+        let (res, used) = parse_layout(input(128, 8, 0), |b| b.raw("00"));
+        let l = res.unwrap();
+        assert_eq!(
+            (
+                l.params.uniform_spacing,
+                l.params.sb_cols,
+                l.params.tile_cols,
+                l.params.tile_rows,
+                l.sb_shift2,
+                used
+            ),
+            (false, 2, 2, 1, 4, 2)
+        );
+        assert_eq!(
+            (l.sb_col_starts.as_ref(), l.sb_row_starts.as_ref()),
+            (&[0u32, 1][..], &[0u32][..])
+        );
+
+        let (res, _) = parse_layout(input(256, 8, 0), |b| b.raw("1100"));
+        let l = res.unwrap();
+        assert_eq!(
+            (
+                l.params.tile_cols,
+                l.params.tile_rows,
+                l.sb_shift2,
+                l.sb_col_starts.as_ref(),
+                l.sb_row_starts.as_ref()
+            ),
+            (2, 1, 4, &[0u32, 2][..], &[0u32][..])
+        );
+
+        let (res, _) = parse_layout(input(16, 8, NO_LEVEL_IDX), |b| {
+            b.bit(1);
+        });
+        let p = res.unwrap().params;
+        assert_eq!((p.tile_cols, p.tile_rows), (1, 1));
+
+        let (res, _) = parse_layout(
+            input(MAX_TILE_COLS * 64, MAX_TILE_ROWS * 64, NO_LEVEL_IDX),
+            |b| {
+                b.bit(0);
+                unit_tile_run(b, MAX_TILE_COLS, MAX_TILE_COLS);
+                unit_tile_run(b, MAX_TILE_ROWS, MAX_TILE_ROWS);
+            },
+        );
+        let p = res.unwrap().params;
+        assert_eq!(
+            (p.uniform_spacing, p.tile_cols, p.tile_rows),
+            (false, MAX_TILE_COLS, MAX_TILE_ROWS)
+        );
+
+        let (res, _) = parse_layout(input((MAX_TILE_COLS + 1) * 64, 64, NO_LEVEL_IDX), |b| {
+            b.bit(1);
+            for _ in 0..tile_log2(1, MAX_TILE_COLS) {
+                b.bit(1);
+            }
+        });
+        let p = res.unwrap().params;
+        assert_eq!(
+            (p.uniform_spacing, p.tile_cols, p.tile_rows),
+            (true, MAX_TILE_COLS, 1)
+        );
+
+        let r_uni = reuse_tile_params(ReuseTileParamsInput {
             uniform_spacing: true,
             seq_sb_row_starts: &[],
             seq_tile_rows: 0,
@@ -862,17 +780,22 @@ mod tests {
             mi_cols: 64,
             mi_rows: 64,
         });
-        assert_eq!(result.tile_cols, 2);
-        assert_eq!(result.tile_rows, 2);
-        assert_eq!(result.tile_cols_log2, 1);
-        assert_eq!(result.tile_rows_log2, 1);
-        assert_eq!(result.sb_col_starts.as_ref(), [0, 2].as_slice());
-        assert_eq!(result.sb_row_starts.as_ref(), [0, 2].as_slice());
-        assert_eq!(result.sb_shift2, 4);
-    }
-    #[test]
-    fn reuse_tile_params_non_uniform_passes_starts_through() {
-        let result = reuse_tile_params(ReuseTileParamsInput {
+        assert_eq!(
+            (
+                r_uni.tile_cols,
+                r_uni.tile_rows,
+                r_uni.tile_cols_log2,
+                r_uni.tile_rows_log2,
+                r_uni.sb_shift2
+            ),
+            (2, 2, 1, 1, 4)
+        );
+        assert_eq!(
+            (r_uni.sb_col_starts.as_ref(), r_uni.sb_row_starts.as_ref()),
+            (&[0u32, 2][..], &[0u32, 2][..])
+        );
+
+        let r_non = reuse_tile_params(ReuseTileParamsInput {
             uniform_spacing: false,
             seq_sb_row_starts: &[0, 3],
             seq_tile_rows: 2,
@@ -885,63 +808,76 @@ mod tests {
             mi_cols: 64,
             mi_rows: 64,
         });
-        assert_eq!(result.tile_cols, 3);
-        assert_eq!(result.tile_rows, 2);
-        assert_eq!(result.tile_cols_log2, 2);
-        assert_eq!(result.tile_rows_log2, 1);
-        assert_eq!(result.sb_col_starts.as_ref(), [0, 1, 2].as_slice());
-        assert_eq!(result.sb_row_starts.as_ref(), [0, 3].as_slice());
-        assert_eq!(result.sb_shift2, 5);
+        assert_eq!(
+            (
+                r_non.tile_cols,
+                r_non.tile_rows,
+                r_non.tile_cols_log2,
+                r_non.tile_rows_log2,
+                r_non.sb_shift2
+            ),
+            (3, 2, 2, 1, 5)
+        );
+        assert_eq!(
+            (r_non.sb_col_starts.as_ref(), r_non.sb_row_starts.as_ref()),
+            (&[0u32, 1, 2][..], &[0u32, 3][..])
+        );
     }
+
     #[test]
-    fn reserved_level_is_unimplemented_without_reading_bits() {
-        let mut reader = BitReader::new(&[0xFF], ByteOffset::new(0));
-        let mut tp = input(16, 8);
-        tp.seq_level_idx = LevelIdx::from_bits(22);
+    fn parse_tile_layout_limits_and_error_cases() {
+        let (res, _) = parse_layout(input((MAX_TILE_COLS + 1) * 64, 64, NO_LEVEL_IDX), |b| {
+            b.bit(0);
+            unit_tile_run(b, MAX_TILE_COLS + 1, MAX_TILE_COLS);
+        });
         assert!(matches!(
-            parse_tile_layout(&mut reader, tp),
+            res,
+            Err(Error::InvalidTileParams {
+                kind: TileParamsErrorKind::TileColsOutOfRange,
+                ..
+            })
+        ));
+
+        let (res, _) = parse_layout(input(64, (MAX_TILE_ROWS + 1) * 64, NO_LEVEL_IDX), |b| {
+            b.bit(0);
+            unit_tile_run(b, 1, 1);
+            unit_tile_run(b, MAX_TILE_ROWS + 1, MAX_TILE_ROWS);
+        });
+        assert!(matches!(
+            res,
+            Err(Error::InvalidTileParams {
+                kind: TileParamsErrorKind::TileRowsOutOfRange,
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            parse_layout(input(MAX_TILE_COLS * 64, 64, NO_LEVEL_IDX), |b| {
+                b.bit(0);
+            })
+            .0,
+            Err(Error::UnexpectedEof { .. })
+        ));
+
+        let mut r = BitReader::new(&[0xFF], ByteOffset::new(0));
+        assert!(matches!(
+            parse_tile_layout(&mut r, input(16, 8, 22)),
             Err(Error::Unimplemented {
                 feature: "AV2-5.18.7.3-TILE-PARAMS"
             })
         ));
-        assert_eq!(reader.consumed_bits(), 0);
-    }
-    #[test]
-    fn no_level_idx_uses_unconstrained_fallback() {
-        let mut bits = Bits::default();
-        bits.bit(1);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let mut tp = input(16, 8);
-        tp.seq_level_idx = LevelIdx::from_bits(31);
-        let params = parse_tile_layout(&mut reader, tp).unwrap().params;
-        assert_eq!(params.tile_cols, 1);
-        assert_eq!(params.tile_rows, 1);
-    }
-    #[test]
-    fn reports_eof_without_panicking() {
-        let mut reader = BitReader::new(&[], ByteOffset::new(0));
-        assert!(matches!(
-            parse_tile_layout(&mut reader, input(16, 8)),
-            Err(Error::UnexpectedEof { .. })
-        ));
-    }
-    #[test]
-    fn extreme_frame_dimensions_do_not_panic() {
-        let mut tp = input(16, 8);
-        tp.frame_width = u32::MAX;
-        tp.frame_height = u32::MAX;
-        let mut reader = BitReader::new(&[], ByteOffset::new(0));
-        assert!(matches!(
-            parse_tile_layout(&mut reader, tp),
-            Err(Error::UnexpectedEof { .. })
-        ));
-        tp.seq_level_idx = LevelIdx::from_bits(31);
-        let mut reader = BitReader::new(&[], ByteOffset::new(0));
-        assert!(matches!(
-            parse_tile_layout(&mut reader, tp),
-            Err(Error::UnexpectedEof { .. })
-        ));
+        assert_eq!(r.consumed_bits(), 0);
+
+        for tp in [
+            input(16, 8, 0),
+            input(u32::MAX, u32::MAX, 0),
+            input(u32::MAX, u32::MAX, NO_LEVEL_IDX),
+        ] {
+            assert!(matches!(
+                parse_tile_layout(&mut BitReader::new(&[], ByteOffset::new(0)), tp),
+                Err(Error::UnexpectedEof { .. })
+            ));
+        }
     }
 }
 
@@ -950,6 +886,7 @@ mod proptests {
     use super::*;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
+
     fn sb_size(idx: u8) -> SuperblockSize {
         match idx % 3 {
             0 => SuperblockSize::Block64x64,
@@ -957,36 +894,22 @@ mod proptests {
             _ => SuperblockSize::Block256x256,
         }
     }
+
     proptest! {
         #[test]
-        fn parse_tile_params_never_panics(
+        fn parse_tile_params_and_helpers_never_panic(
             data in proptest::collection::vec(any::<u8>(), 0..64),
-            frame_width in 1u32..=65536,
-            frame_height in 1u32..=65536,
-            sb in any::<u8>(),
-            level in 0u8..=31,
-            tier_high in any::<bool>(),
-            is_bridge in any::<bool>(),
+            p in (1u32..=65536, 1u32..=65536, any::<u8>(), 0u8..=31, any::<bool>(), any::<bool>()),
+            h in (any::<u32>(), any::<u32>(), 0u8..=8, any::<u32>()),
         ) {
+            let (frame_width, frame_height, sb, level, tier_high, is_bridge) = p;
+            let (blk, target, tile_log2_small, mis) = h;
             let mut reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = parse_tile_layout(&mut reader, TileParamsInput {
-                frame_width,
-                frame_height,
-                uniform_sb_size: sb_size(sb),
-                sb_size: sb_size(sb),
-                is_bridge,
+                frame_width, frame_height, uniform_sb_size: sb_size(sb), sb_size: sb_size(sb), is_bridge,
                 seq_tier: if tier_high { Tier::High } else { Tier::Main },
                 seq_level_idx: LevelIdx::from_bits(level),
             });
-        }
-        #[test]
-        fn tile_helpers_never_panic(
-            blk in any::<u32>(),
-            target in any::<u32>(),
-            tile_log2_small in 0u8..=8,
-            mis in any::<u32>(),
-            sb in any::<u8>(),
-        ) {
             let _ = tile_log2(blk, target);
             let _ = uniform_spacing(tile_log2_small, mis, sb_size(sb));
         }

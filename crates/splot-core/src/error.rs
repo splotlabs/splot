@@ -511,62 +511,28 @@ pub enum Error {
 
 impl Error {
     const fn offsets(&self) -> (Option<ByteOffset>, Option<BitOffset>) {
-        match *self {
-            Self::InvalidUvlc {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidNs {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidRg {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidQuantizerMatrix {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidTrailingBits {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidByteAlignment {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidSequenceHeader {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidTileParams {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidGlobalMotion {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidObuExtension {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidLayerConfigRecord {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidAtlasSegment {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidPadding {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidMetadata {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidSymbolCdf {
-                offset, bit_offset, ..
-            }
-            | Self::InvalidSymbolDecoderState {
-                offset, bit_offset, ..
-            } => (Some(offset), Some(bit_offset)),
-            Self::UnexpectedEof { offset, .. }
-            | Self::InvalidLeb128 { offset, .. }
-            | Self::InvalidObuHeader { offset, .. }
-            | Self::ObuSizeOutOfRange { offset, .. }
-            | Self::ObuPayloadOutOfRange { offset, .. } => (Some(offset), None),
-            Self::Unimplemented { .. } | Self::BitWidthTooLarge { .. } => (None, None),
+        macro_rules! match_offsets {
+            (pair: [$($p:ident),+], byte: [$($b:ident),+], none: [$($n:ident),+]) => {
+                match *self {
+                    $(Self::$p { offset, bit_offset, .. } => (Some(offset), Some(bit_offset)),)+
+                    $(Self::$b { offset, .. } => (Some(offset), None),)+
+                    $(Self::$n { .. } => (None, None),)+
+                }
+            };
         }
+        match_offsets!(
+            pair: [
+                InvalidUvlc, InvalidNs, InvalidRg, InvalidQuantizerMatrix, InvalidTrailingBits,
+                InvalidByteAlignment, InvalidSequenceHeader, InvalidTileParams, InvalidGlobalMotion,
+                InvalidObuExtension, InvalidLayerConfigRecord, InvalidAtlasSegment, InvalidPadding,
+                InvalidMetadata, InvalidSymbolCdf, InvalidSymbolDecoderState
+            ],
+            byte: [
+                UnexpectedEof, InvalidLeb128, InvalidObuHeader, ObuSizeOutOfRange,
+                ObuPayloadOutOfRange
+            ],
+            none: [Unimplemented, BitWidthTooLarge]
+        )
     }
 
     /// Returns the byte offset associated with this error, if any.

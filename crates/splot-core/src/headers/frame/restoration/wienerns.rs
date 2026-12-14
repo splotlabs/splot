@@ -7,7 +7,7 @@
 use crate::bitio::BitReader;
 use crate::error::Result;
 use crate::headers::frame::decode_signed_subexp_with_ref;
-use crate::syntax::{SyntaxDescriptor, SyntaxObserver, SyntaxReader, SyntaxValue};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::tables::loop_restoration::PC_WIENER_FILTERS;
 #[cfg(any(test, feature = "bitstream-writer"))]
 use crate::write::bit_writer::BitWriter;
@@ -34,41 +34,14 @@ const WIENER_NS_TAPS_K: [[u8; WIENER_NS_CHROMA_COEFFS]; 2] = [
     [6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4],
 ];
 
-const WIENER_NS_TAPS_PRESENT: [[[bool; WIENER_NS_CHROMA_COEFFS]; 4]; 2] = [
-    [
-        [
-            true, true, true, true, true, true, false, false, false, false, false, false, false,
-            false, false, false, false, false,
-        ],
-        [
-            true, true, false, false, false, false, true, true, true, true, true, true, false,
-            false, false, false, false, false,
-        ],
-        [
-            true, true, true, true, true, true, true, true, true, true, true, true, false, false,
-            false, false, false, false,
-        ],
-        [
-            true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, false, false,
-        ],
-    ],
-    [
-        [
-            true, true, true, true, true, true, false, false, false, false, false, false, false,
-            false, false, false, false, false,
-        ],
-        [
-            true, true, true, true, true, true, true, true, true, true, false, false, false, false,
-            false, false, false, false,
-        ],
-        [
-            true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true, true,
-        ],
-        [false; WIENER_NS_CHROMA_COEFFS],
-    ],
+const WIENER_NS_TAPS_MASK: [[u32; 4]; 2] = [
+    [0x0003F, 0x00FC3, 0x00FFF, 0x0FFFF],
+    [0x0003F, 0x003FF, 0x3FFFF, 0],
 ];
+
+const fn tap_present(plane: usize, subset: usize, j: usize) -> bool {
+    subset < 4 && j < WIENER_NS_CHROMA_COEFFS && (WIENER_NS_TAPS_MASK[plane][subset] >> j) & 1 != 0
+}
 
 const SHUFFLED_INDEX: [usize; 64] = [
     16, 7, 58, 21, 12, 61, 26, 38, 18, 30, 50, 45, 23, 49, 43, 62, 42, 54, 27, 36, 17, 44, 32, 34,
@@ -150,8 +123,9 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
             WIENER_NS_LUMA_COEFFS
         };
         let nopcw = view.lr_pc_wiener_disabled;
-        let match_indices = read_match_indices(sr, plane, num_classes, num_ref_filters, nopcw)?;
-        let capped_ref = capped_reference_filter_count(plane, num_classes, num_ref_filters, nopcw);
+        let counts = wiener_group_counts(plane, num_classes, num_ref_filters, nopcw);
+        let capped_ref = counts[1];
+        let match_indices = read_match_indices(sr, num_classes, counts)?;
         let ref_taps = ref_taps
             .get(..capped_ref.min(ref_taps.len()))
             .unwrap_or(&[]);
@@ -164,14 +138,23 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
                 });
             }
         }
-        let merged = read_merged_flags(sr, num_classes)?;
+        let mut merged = crate::tile::InlineVec::<bool, MAX_WIENER_NS_CLASSES>::default();
+        for c in 0..num_classes {
+            let flag = sr.in_loop_item("class", c, |sr| sr.read_flag("wiener_ns_merged"))?;
+            merged
+                .push(flag)
+                .ok_or(crate::error::Error::Unimplemented {
+                    feature: "wienerns_filter_bank_classes",
+                })?;
+        }
         let mut classes = crate::tile::InlineVec::default();
         for c in 0..num_classes {
             let class = sr.in_loop_item("class", c, |sr| {
                 let mut subset = None;
                 let mut wiener_ns_uv_sym = false;
                 if !merged[c] {
-                    let read_subset = read_wiener_ns_subset(sr, plane_is_chroma)?;
+                    let read_subset =
+                        sr.read_tu("wiener_ns_length", if plane_is_chroma { 2 } else { 3 })? as u8;
                     if plane_is_chroma && read_subset > 0 {
                         wiener_ns_uv_sym = sr.read_flag("wiener_ns_uv_sym")?;
                     }
@@ -192,43 +175,29 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
                     );
                     if !merged[c] {
                         let tap_subset = usize::from(subset.unwrap_or(0));
-                        if WIENER_NS_TAPS_PRESENT[plane_index][tap_subset][j] {
+                        value = if tap_present(plane_index, tap_subset, j) {
                             let min = i32::from(WIENER_NS_TAPS_MIN[plane_index][j]);
                             let k = u32::from(WIENER_NS_TAPS_K[plane_index][j]);
-                            let start = sr.rel_bit();
-                            let decoded = match decode_signed_subexp_with_ref(
-                                sr.reader_mut(),
-                                min,
-                                min + (1i32 << k),
-                                i32::from(value),
-                                k.saturating_sub(3),
-                            ) {
-                                Ok(v) => v,
-                                Err(err) => return sr.fail(start, Some("wiener_ns_coeff"), err),
-                            };
-                            sr.emit_read(
-                                "wiener_ns_coeff",
-                                SyntaxDescriptor::Subexp,
-                                SyntaxValue::Signed(i64::from(decoded)),
-                                start,
-                            );
-                            value = decoded as i16;
+                            sr.read_subexp("wiener_ns_coeff", |r| {
+                                decode_signed_subexp_with_ref(
+                                    r,
+                                    min,
+                                    min + (1i32 << k),
+                                    i32::from(value),
+                                    k.saturating_sub(3),
+                                )
+                            })? as i16
                         } else {
-                            value = 0;
-                        }
+                            0
+                        };
                     }
                     coeffs[j] = value;
-                    if !merged[c]
-                        && plane_is_chroma
-                        && j >= WIENER_NS_SHORT_COEFFS
-                        && wiener_ns_uv_sym
-                        && j + 1 < n_coeffs
-                    {
+                    let paired =
+                        is_uv_sym_pair(merged[c], plane_is_chroma, wiener_ns_uv_sym, j, n_coeffs);
+                    if paired {
                         coeffs[j + 1] = value;
-                        j += 2;
-                    } else {
-                        j += 1;
                     }
+                    j += 1 + usize::from(paired);
                 }
                 Ok(WienerNsFrameFilterClass {
                     match_index: match_indices[c] as u8,
@@ -260,11 +229,7 @@ pub fn wiener_ns_coeff_range(chroma: bool, j: usize) -> Option<(i16, i16)> {
 /// Whether `wiener_ns_length` subset `subset` codes coefficient `j` (`Wiener_Ns_Taps_Present`, § 5.20.10.6).
 #[must_use]
 pub fn wiener_ns_tap_present(chroma: bool, subset: usize, j: usize) -> bool {
-    WIENER_NS_TAPS_PRESENT[usize::from(chroma)]
-        .get(subset)
-        .and_then(|taps| taps.get(j))
-        .copied()
-        .unwrap_or(false)
+    tap_present(usize::from(chroma), subset, j)
 }
 
 /// Writes `bank` as `read_wienerns_filter(plane, 0, 0, 1)` (§ 5.20.10.6), the inverse of the § 5.18.7.11 bank parse with the same reference inputs.
@@ -292,16 +257,16 @@ pub fn write_frame_wiener_ns_filter(
     } else {
         WIENER_NS_LUMA_COEFFS
     };
-    let nopcw = view.lr_pc_wiener_disabled;
-    let capped_ref = capped_reference_filter_count(plane, num_classes, num_ref_filters, nopcw);
+    let counts = wiener_group_counts(
+        plane,
+        num_classes,
+        num_ref_filters,
+        view.lr_pc_wiener_disabled,
+    );
+    let capped_ref = counts[1];
     let ref_taps = ref_taps
         .get(..capped_ref.min(ref_taps.len()))
         .unwrap_or(&[]);
-    let counts = [
-        num_classes,
-        capped_ref,
-        sampled_pc_wiener_filter_count(plane, num_classes, capped_ref, nopcw),
-    ];
     let mut w = BitWriter::with_capacity(64);
     let mut prior = crate::tile::InlineVec::<usize, MAX_WIENER_NS_CLASSES>::default();
     for (c, class) in bank.classes.iter().enumerate() {
@@ -312,11 +277,7 @@ pub fn write_frame_wiener_ns_filter(
         if m >= base + n {
             return Err(bad());
         }
-        let pred = if c == 0 {
-            most_probable_group(c, counts)
-        } else {
-            predict_group_from_prior_matches(&prior, counts)
-        };
+        let pred = predict_group(c, &prior, counts);
         if only_group_available(counts, pred) {
             if group != pred {
                 return Err(bad());
@@ -351,12 +312,7 @@ pub fn write_frame_wiener_ns_filter(
             if class.subset.is_none() || subset >= num_subsets {
                 return Err(bad());
             }
-            for _ in 0..subset {
-                w.write_bit(1)?;
-            }
-            if subset < num_subsets - 1 {
-                w.write_bit(0)?;
-            }
+            w.write_tu(subset as u32, (num_subsets - 1) as u32)?;
             if chroma && subset > 0 {
                 w.write_flag(class.wiener_ns_uv_sym)?;
             } else if class.wiener_ns_uv_sym {
@@ -379,7 +335,7 @@ pub fn write_frame_wiener_ns_filter(
                 if value != reference {
                     return Err(bad());
                 }
-            } else if WIENER_NS_TAPS_PRESENT[usize::from(chroma)][subset][j] {
+            } else if tap_present(usize::from(chroma), subset, j) {
                 let min = i32::from(WIENER_NS_TAPS_MIN[usize::from(chroma)][j]);
                 let k = u32::from(WIENER_NS_TAPS_K[usize::from(chroma)][j]);
                 write_signed_subexp_with_ref(
@@ -392,11 +348,7 @@ pub fn write_frame_wiener_ns_filter(
             } else if value != 0 {
                 return Err(bad());
             }
-            let paired = !class.merged
-                && chroma
-                && j >= WIENER_NS_SHORT_COEFFS
-                && class.wiener_ns_uv_sym
-                && j + 1 < n_coeffs;
+            let paired = is_uv_sym_pair(class.merged, chroma, class.wiener_ns_uv_sym, j, n_coeffs);
             if paired && class.coeffs[j + 1] != value {
                 return Err(bad());
             }
@@ -460,41 +412,23 @@ const fn recenter(r: i32, x: i32) -> i32 {
 
 fn read_match_indices<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
-    plane: usize,
     num_classes: usize,
-    num_ref_filters: usize,
-    nopcw: bool,
+    group_counts: [usize; 3],
 ) -> Result<crate::tile::InlineVec<usize, MAX_WIENER_NS_CLASSES>> {
-    let capped_ref = capped_reference_filter_count(plane, num_classes, num_ref_filters, nopcw);
-    let group_counts = [
-        num_classes,
-        capped_ref,
-        sampled_pc_wiener_filter_count(plane, num_classes, capped_ref, nopcw),
-    ];
     let mut match_indices = crate::tile::InlineVec::default();
     for c in 0..num_classes {
         let match_index = sr.in_loop_item("class", c, |sr| {
-            let pred_group = if c == 0 {
-                most_probable_group(c, group_counts)
-            } else {
-                predict_group_from_prior_matches(&match_indices, group_counts)
-            };
+            let pred_group = predict_group(c, &match_indices, group_counts);
             let group = if only_group_available(group_counts, pred_group)
                 || sr.read_bit("wiener_ns_match_group_diff")? == 0
             {
                 pred_group
+            } else if let Some(zero_group) = first_zero_group(group_counts, pred_group) {
+                3usize.saturating_sub(pred_group + zero_group)
+            } else if sr.read_bit("wiener_ns_match_group_bit")? != 0 {
+                [2usize, 2, 1][pred_group]
             } else {
-                let zero_group = first_zero_group(group_counts, pred_group);
-                if let Some(zero_group) = zero_group {
-                    3usize.saturating_sub(pred_group + zero_group)
-                } else {
-                    let group_bit = sr.read_bit("wiener_ns_match_group_bit")?;
-                    if group_bit != 0 {
-                        [2usize, 2, 1][pred_group]
-                    } else {
-                        [1usize, 0, 0][pred_group]
-                    }
-                }
+                [1usize, 0, 0][pred_group]
             };
             let n = if group == 0 {
                 c + 1
@@ -502,30 +436,20 @@ fn read_match_indices<O: SyntaxObserver>(
                 group_counts[group]
             };
             let base = group_base(group, group_counts);
-            let match_index = if n == 1 {
-                base
+            if n == 1 {
+                Ok(base)
             } else {
-                let ref_index = base + (n >> 1);
-                let start = sr.rel_bit();
-                let decoded = match decode_signed_subexp_with_ref(
-                    sr.reader_mut(),
-                    base as i32,
-                    (base + n) as i32,
-                    ref_index as i32,
-                    4,
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return sr.fail(start, Some("wiener_ns_match_index"), err),
-                };
-                sr.emit_read(
-                    "wiener_ns_match_index",
-                    SyntaxDescriptor::Subexp,
-                    SyntaxValue::Signed(i64::from(decoded)),
-                    start,
-                );
-                usize::try_from(decoded).unwrap_or(base)
-            };
-            Ok(match_index)
+                let decoded = sr.read_subexp("wiener_ns_match_index", |r| {
+                    decode_signed_subexp_with_ref(
+                        r,
+                        base as i32,
+                        (base + n) as i32,
+                        (base + (n >> 1)) as i32,
+                        4,
+                    )
+                })?;
+                Ok(usize::try_from(decoded).unwrap_or(base))
+            }
         })?;
         match_indices
             .push(match_index)
@@ -538,110 +462,63 @@ fn read_match_indices<O: SyntaxObserver>(
 
 pub(crate) const MAX_WIENER_DICTIONARY_SLOTS: usize = 64;
 
-fn num_dictionary_slots(nopcw: bool) -> usize {
-    if nopcw {
+const fn is_uv_sym_pair(
+    merged: bool,
+    chroma: bool,
+    uv_sym: bool,
+    j: usize,
+    n_coeffs: usize,
+) -> bool {
+    !merged && chroma && j >= WIENER_NS_SHORT_COEFFS && uv_sym && j + 1 < n_coeffs
+}
+
+fn wiener_group_counts(
+    plane: usize,
+    num_classes: usize,
+    num_ref_filters: usize,
+    nopcw: bool,
+) -> [usize; 3] {
+    let slots = if nopcw {
         16
     } else {
         MAX_WIENER_DICTIONARY_SLOTS
-    }
-}
-
-fn max_num_base_filters(num_classes: usize, nopcw: bool) -> usize {
-    num_dictionary_slots(nopcw).saturating_sub(num_classes)
-}
-
-fn sampled_pc_wiener_filter_count(
-    plane: usize,
-    num_classes: usize,
-    num_ref_filters: usize,
-    nopcw: bool,
-) -> usize {
-    if plane != 0 || nopcw {
+    };
+    let max_base = slots.saturating_sub(num_classes);
+    let min_pcw = if plane == 0 && !nopcw { 16 } else { 0 };
+    let capped_ref = num_ref_filters.min(max_base.saturating_sub(min_pcw));
+    let sampled_pcw = if plane != 0 || nopcw {
         0
     } else {
-        max_num_base_filters(num_classes, false).saturating_sub(num_ref_filters)
-    }
+        max_base.saturating_sub(capped_ref)
+    };
+    [num_classes, capped_ref, sampled_pcw]
 }
 
-fn capped_reference_filter_count(
-    plane: usize,
-    num_classes: usize,
-    num_ref_filters: usize,
-    nopcw: bool,
-) -> usize {
-    let min_pc_wiener = if plane == 0 && !nopcw { 16 } else { 0 };
-    let allowed = max_num_base_filters(num_classes, nopcw).saturating_sub(min_pc_wiener);
-    num_ref_filters.min(allowed)
-}
-
-fn read_merged_flags<O: SyntaxObserver>(
-    sr: &mut SyntaxReader<'_, '_, O>,
-    num_classes: usize,
-) -> Result<crate::tile::InlineVec<bool, MAX_WIENER_NS_CLASSES>> {
-    let mut merged = crate::tile::InlineVec::default();
-    for c in 0..num_classes {
-        let flag = sr.in_loop_item("class", c, |sr| sr.read_flag("wiener_ns_merged"))?;
-        merged
-            .push(flag)
-            .ok_or(crate::error::Error::Unimplemented {
-                feature: "wienerns_filter_bank_classes",
-            })?;
-    }
-    Ok(merged)
-}
-
-fn read_wiener_ns_subset<O: SyntaxObserver>(
-    sr: &mut SyntaxReader<'_, '_, O>,
-    plane_is_chroma: bool,
-) -> Result<u8> {
-    let num_subsets = if plane_is_chroma { 3u32 } else { 4u32 };
-    let start = sr.rel_bit();
-    let mut subset = 0u8;
-    while u32::from(subset) < num_subsets - 1 {
-        let bit = match sr.reader_mut().read_bit() {
-            Ok(b) => b,
-            Err(err) => return sr.fail(start, Some("wiener_ns_length"), err),
-        };
-        if bit == 0 {
-            break;
+fn predict_group(c: usize, prior: &[usize], group_counts: [usize; 3]) -> usize {
+    if c == 0 {
+        let g0 = c + 1;
+        if g0 > 2 || group_counts[1] > 2 {
+            usize::from(g0 <= group_counts[1])
+        } else if g0 >= group_counts[1] && g0 >= group_counts[2] {
+            0
+        } else if group_counts[1] >= group_counts[2] {
+            1
+        } else {
+            2
         }
-        subset = subset.saturating_add(1);
-    }
-    sr.emit_read(
-        "wiener_ns_length",
-        SyntaxDescriptor::Tu(num_subsets - 1),
-        SyntaxValue::Unsigned(u64::from(subset)),
-        start,
-    );
-    Ok(subset)
-}
-
-fn most_probable_group(c: usize, counts: [usize; 3]) -> usize {
-    let group_count_0 = c + 1;
-    if group_count_0 > 2 || counts[1] > 2 {
-        return usize::from(group_count_0 <= counts[1]);
-    }
-    if group_count_0 >= counts[1] && group_count_0 >= counts[2] {
-        0
-    } else if counts[1] >= counts[2] {
-        1
     } else {
-        2
-    }
-}
-
-fn predict_group_from_prior_matches(match_indices: &[usize], group_counts: [usize; 3]) -> usize {
-    let mut counts = [0usize; 3];
-    for &match_index in match_indices {
-        counts[index_to_group(match_index, group_counts)] += 1;
-    }
-    let mut pred = 0usize;
-    for i in 1..=2 {
-        if counts[i] > counts[pred] {
-            pred = i;
+        let mut counts = [0usize; 3];
+        for &match_index in prior {
+            counts[index_to_group(match_index, group_counts)] += 1;
         }
+        let mut pred = 0;
+        for i in 1..=2 {
+            if counts[i] > counts[pred] {
+                pred = i;
+            }
+        }
+        pred
     }
-    pred
 }
 
 fn index_to_group(match_index: usize, group_counts: [usize; 3]) -> usize {
@@ -730,11 +607,8 @@ fn translated_pc_wiener(match_index: usize, j: usize) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
-    fn reader(data: &[u8]) -> BitReader<'_> {
-        BitReader::new(data, ByteOffset::new(0))
-    }
+    use crate::test_bits::{bits_bytes, reader_at_zero};
+
     fn restoration_without_pc_wiener() -> SequenceFilterConfig {
         SequenceFilterConfig {
             enable_restoration: true,
@@ -743,162 +617,66 @@ mod tests {
             ..SequenceFilterConfig::default()
         }
     }
+
+    fn parse_raw(
+        raw: &str,
+        num_classes: u8,
+        num_ref: usize,
+        ref_taps: &[Option<&[i16]>],
+        view: &SequenceFilterConfig,
+    ) -> (Result<WienerNsFrameFilterBank>, u64) {
+        let data = bits_bytes(|b| b.raw(raw));
+        let mut r = reader_at_zero(&data);
+        let res =
+            parse_frame_wiener_ns_filter_for_test(&mut r, 0, num_classes, num_ref, ref_taps, view);
+        (res, r.consumed_bits())
+    }
+
     #[test]
     fn luma_two_class_merged_bank_shape() {
-        let mut bits = Bits::default();
-        bits.raw("011");
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let bank = parse_frame_wiener_ns_filter_for_test(
-            &mut r,
-            0,
-            2,
-            0,
-            &[],
-            &restoration_without_pc_wiener(),
-        )
-        .unwrap();
-        assert_eq!(r.consumed_bits(), 3);
-        assert_eq!(bank.classes.len(), 2);
-        assert_eq!(bank.classes[0].match_index, 0);
-        assert_eq!(bank.classes[1].match_index, 1);
-        assert!(bank.classes.iter().all(|class| class.merged));
-        assert!(bank.classes.iter().all(|class| class.ref_bank == 0));
-        assert!(bank.classes.iter().all(|class| class.coeffs.len() == 16));
+        let (res, used) = parse_raw("011", 2, 0, &[], &restoration_without_pc_wiener());
+        let bank = res.unwrap();
+        assert_eq!(
+            (
+                used,
+                bank.classes.len(),
+                bank.classes[0].match_index,
+                bank.classes[1].match_index
+            ),
+            (3, 2, 0, 1)
+        );
         assert!(
             bank.classes
                 .iter()
-                .all(|class| class.coeffs.as_ref() == [0; 16].as_slice())
+                .all(|c| c.merged && c.ref_bank == 0 && c.coeffs.as_ref() == [0; 16])
         );
     }
-    #[test]
-    fn luma_reference_match_resolves_retained_taps() {
-        let taps: Vec<i16> = (0..WIENER_NS_LUMA_COEFFS as i16).map(|v| v - 3).collect();
-        let ref_taps: [Option<&[i16]>; 1] = [Some(taps.as_slice())];
-        let mut bits = Bits::default();
-        bits.raw("11");
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let bank = parse_frame_wiener_ns_filter_for_test(
-            &mut r,
-            0,
-            1,
-            1,
-            &ref_taps,
-            &restoration_without_pc_wiener(),
-        )
-        .unwrap();
-        assert_eq!(bank.classes.len(), 1);
-        assert_eq!(bank.classes[0].match_index, 1);
-        assert_eq!(bank.classes[0].coeffs.as_ref(), taps.as_slice());
-    }
-    #[test]
-    fn luma_reference_match_counts_only_parses_without_taps() {
-        let mut bits = Bits::default();
-        bits.raw("11");
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let bank = parse_frame_wiener_ns_filter_for_test(
-            &mut r,
-            0,
-            1,
-            1,
-            &[],
-            &restoration_without_pc_wiener(),
-        )
-        .unwrap();
-        assert_eq!(bank.classes.len(), 1);
-        assert_eq!(bank.classes[0].match_index, 1);
-        assert_eq!(
-            bank.classes[0].coeffs.as_ref(),
-            [0; WIENER_NS_LUMA_COEFFS].as_slice()
-        );
-    }
-    #[test]
-    fn luma_reference_match_without_retained_taps_fails_closed() {
-        let ref_taps: [Option<&[i16]>; 1] = [None];
-        let mut bits = Bits::default();
-        bits.raw("11");
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let outcome = parse_frame_wiener_ns_filter_for_test(
-            &mut r,
-            0,
-            1,
-            1,
-            &ref_taps,
-            &restoration_without_pc_wiener(),
-        );
-        assert!(matches!(
-            outcome,
-            Err(crate::error::Error::Unimplemented {
-                feature: "lr_temporal_reference_filter_match"
-            })
-        ));
-    }
-    #[test]
-    fn luma_reference_filter_group_reads_selection_bit() {
-        let mut bits = Bits::default();
-        bits.raw("01");
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let bank = parse_frame_wiener_ns_filter_for_test(
-            &mut r,
-            0,
-            1,
-            1,
-            &[],
-            &restoration_without_pc_wiener(),
-        )
-        .unwrap();
-        assert_eq!(r.consumed_bits(), 2);
-        assert_eq!(bank.classes.len(), 1);
-        assert_eq!(bank.classes[0].match_index, 0);
-        assert!(bank.classes[0].merged);
-    }
+
     #[test]
     fn luma_nonmerged_subset_zero_reads_present_taps() {
-        let mut bits = Bits::default();
-        bits.raw("00010100100101001001010010100101001010");
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let bank = parse_frame_wiener_ns_filter_for_test(
-            &mut r,
-            0,
+        let bank = parse_raw(
+            "00010100100101001001010010100101001010",
             1,
             0,
             &[],
             &restoration_without_pc_wiener(),
         )
+        .0
         .unwrap();
         assert_eq!(bank.classes.len(), 1);
-        let class = &bank.classes[0];
-        assert!(!class.merged);
-        assert_eq!(class.subset, Some(0));
-        assert_eq!(&class.coeffs[..6], &[-3, 1, 1, -3, -1, 1]);
-        assert!(class.coeffs[6..].iter().all(|&coeff| coeff == 0));
+        let c = &bank.classes[0];
+        assert_eq!(
+            (c.merged, c.subset, &c.coeffs[..6]),
+            (false, Some(0), &[-3, 1, 1, -3, -1, 1][..])
+        );
+        assert!(c.coeffs[6..].iter().all(|&v| v == 0));
     }
-    #[test]
-    fn pc_wiener_group_is_sized_from_the_capped_reference_count() {
-        let mut view = restoration_without_pc_wiener();
-        view.lr_pc_wiener_disabled = false;
-        let mut bits = Bits::default();
-        bits.raw("1101101");
-        let data = bits.into_bytes();
-        let parse = |num_ref_filters| {
-            let mut r = reader(&data);
-            let bank =
-                parse_frame_wiener_ns_filter_for_test(&mut r, 0, 1, num_ref_filters, &[], &view);
-            (bank.unwrap(), r.consumed_bits())
-        };
-        assert_eq!(parse(50), parse(47));
-    }
+
     #[test]
     fn eof_inside_frame_bank_is_structured_error() {
-        let mut r = reader(&[]);
         assert!(
             parse_frame_wiener_ns_filter_for_test(
-                &mut r,
+                &mut reader_at_zero(&[]),
                 0,
                 1,
                 0,
@@ -908,6 +686,69 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn luma_reference_match_pc_wiener_and_group_invariants() {
+        let view = restoration_without_pc_wiener();
+        let taps: Vec<i16> = (0..WIENER_NS_LUMA_COEFFS as i16).map(|v| v - 3).collect();
+        let b1 = parse_raw("11", 1, 1, &[Some(taps.as_slice())], &view)
+            .0
+            .unwrap();
+        assert_eq!(
+            (
+                b1.classes.len(),
+                b1.classes[0].match_index,
+                b1.classes[0].coeffs.as_ref()
+            ),
+            (1, 1, taps.as_slice())
+        );
+
+        let b2 = parse_raw("11", 1, 1, &[], &view).0.unwrap();
+        assert_eq!(
+            (b2.classes[0].match_index, b2.classes[0].coeffs.as_ref()),
+            (1, &[0; WIENER_NS_LUMA_COEFFS][..])
+        );
+
+        assert!(matches!(
+            parse_raw("11", 1, 1, &[None], &view).0,
+            Err(crate::error::Error::Unimplemented {
+                feature: "lr_temporal_reference_filter_match"
+            })
+        ));
+
+        let (b3, used) = parse_raw("01", 1, 1, &[], &view);
+        let b3 = b3.unwrap();
+        assert_eq!(
+            (
+                used,
+                b3.classes.len(),
+                b3.classes[0].match_index,
+                b3.classes[0].merged
+            ),
+            (2, 1, 0, true)
+        );
+
+        let mut pcw_view = view;
+        pcw_view.lr_pc_wiener_disabled = false;
+        let run = |nref| {
+            let (bank, used) = parse_raw("1101101", 1, nref, &[], &pcw_view);
+            (bank.unwrap(), used)
+        };
+        assert_eq!(run(50), run(47));
+
+        for plane in 0..3usize {
+            for num_classes in 1..=16usize {
+                let classes = if plane > 0 { 1 } else { num_classes };
+                for nopcw in [false, true] {
+                    for num_ref in 0..64usize {
+                        let counts = wiener_group_counts(plane, classes, num_ref, nopcw);
+                        assert!(counts[predict_group(0, &[], counts)] > 0);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn frame_filter_header_never_panics_on_pseudo_random_bits() {
         let mut state: u64 = 0x1234_5678_9abc_def1;
@@ -919,56 +760,27 @@ mod tests {
         };
         let mut parsed = 0u32;
         for _ in 0..2_000 {
-            let plane = (next() % 3) as usize;
-            let num_classes = (1 + next() % 16) as u8;
-            let num_ref_filters = (next() % 64) as usize;
             let mut view = restoration_without_pc_wiener();
+            let (plane, num_classes, num_ref) = (
+                (next() % 3) as usize,
+                (1 + next() % 16) as u8,
+                (next() % 64) as usize,
+            );
             view.lr_pc_wiener_disabled = next() & 1 == 1;
             let len = 4 + (next() % 60) as usize;
             let data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
-            let mut r = reader(&data);
-            let result = parse_frame_wiener_ns_filter_for_test(
-                &mut r,
-                plane,
-                num_classes,
-                num_ref_filters,
-                &[],
-                &view,
+            parsed += u32::from(
+                parse_frame_wiener_ns_filter_for_test(
+                    &mut reader_at_zero(&data),
+                    plane,
+                    num_classes,
+                    num_ref,
+                    &[],
+                    &view,
+                )
+                .is_ok(),
             );
-            parsed += u32::from(result.is_ok());
         }
         assert!(parsed > 0);
-    }
-    #[test]
-    fn no_reachable_group_count_combination_has_a_zero_sized_prediction_group() {
-        for plane in 0..3usize {
-            for num_classes in 1..=16usize {
-                let classes = if plane > 0 { 1 } else { num_classes };
-                for pc_wiener_disabled in [false, true] {
-                    for num_ref_filters in 0..64usize {
-                        let capped = capped_reference_filter_count(
-                            plane,
-                            classes,
-                            num_ref_filters,
-                            pc_wiener_disabled,
-                        );
-                        let counts = [
-                            classes,
-                            capped,
-                            sampled_pc_wiener_filter_count(
-                                plane,
-                                classes,
-                                capped,
-                                pc_wiener_disabled,
-                            ),
-                        ];
-                        assert!(
-                            counts[most_probable_group(0, counts)] > 0,
-                            "{plane} {num_classes} {num_ref_filters} {pc_wiener_disabled} {counts:?}"
-                        );
-                    }
-                }
-            }
-        }
     }
 }

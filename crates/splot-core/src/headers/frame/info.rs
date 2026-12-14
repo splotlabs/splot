@@ -278,9 +278,114 @@ fn get_disp_order_hint(
 const FRAME_HEADER_INFO_FEATURE: &str = "AV2-5.18.2-FRAME-HEADER-INFO";
 
 #[expect(clippy::unnecessary_wraps)]
-fn stop_unsupported(core: &mut FrameHeaderCore, feature_id: &'static str) -> Result<()> {
+pub(super) fn stop_unsupported(core: &mut FrameHeaderCore, feature_id: &'static str) -> Result<()> {
     core.status = FrameHeaderParseStatus::UnsupportedUntilFeature { feature_id };
     Ok(())
+}
+
+pub(super) fn frame_tail_input(
+    core: &FrameHeaderCore,
+    seq: &SequenceHeader,
+    coded_lossless: bool,
+) -> Option<FrameTailInput> {
+    Some(FrameTailInput {
+        coded_lossless,
+        film_grain_params_present: seq.film_grain_params_present?,
+        single_picture_header_flag: seq.general.single_picture_header_flag,
+        immediate_output_frame: core.immediate_output_frame.unwrap_or(false),
+        implicit_output_frame: core.implicit_output_frame.unwrap_or(false),
+    })
+}
+
+pub(super) fn read_order_hint<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    core: &mut FrameHeaderCore,
+    seq: &SequenceHeader,
+    order_hint_bits: u8,
+    reference_state: Option<&ReferenceHeaderState>,
+    layer_ids: FrameLayerIds,
+) -> Result<()> {
+    let lsb = sr.read_bits("order_hint_lsb", u32::from(order_hint_bits))?;
+    core.order_hint_lsb = Some(lsb);
+    core.order_hint = get_disp_order_hint(
+        core.obu_type,
+        core.frame_type,
+        core.restricted_prediction_switch,
+        lsb,
+        seq,
+        reference_state,
+        layer_ids,
+    );
+    Ok(())
+}
+
+pub(super) fn read_short_or_full_refresh_flags<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    num_ref_frames: u32,
+    enable_short: bool,
+) -> Result<u32> {
+    if enable_short {
+        if sr.read_flag("has_refresh_frame_flags")? {
+            Ok(1u32.wrapping_shl(sr.read_bits("frame_to_refresh", ceil_log2(num_ref_frames))?))
+        } else {
+            sr.inferred_u64("refresh_frame_flags", "!has_refresh_frame_flags", 0);
+            Ok(0)
+        }
+    } else {
+        sr.read_bits("refresh_frame_flags", num_ref_frames)
+    }
+}
+
+pub(super) fn read_explicit_frame_dims<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    seq: &SequenceHeader,
+    w_name: &'static str,
+    h_name: &'static str,
+) -> Result<(u32, u32)> {
+    let w = sr
+        .read_bits(w_name, u32::from(seq.general.frame_width_bits.get()))?
+        .saturating_add(1);
+    let h = sr
+        .read_bits(h_name, u32::from(seq.general.frame_height_bits.get()))?
+        .saturating_add(1);
+    Ok((w, h))
+}
+
+pub(super) fn parse_gdf_with_tile_info<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    core: &FrameHeaderCore,
+    seq: &SequenceHeader,
+    coded_lossless: bool,
+    frame_is_intra: bool,
+) -> Result<Option<GdfParams>> {
+    let Some(tile_info) = core.tile_info.as_ref() else {
+        return Ok(None);
+    };
+    let geometry = GdfGeometry {
+        sb_size: seq.frame_sb_size(frame_is_intra),
+        mi_cols: tile_info.mi_col_starts.last().copied().unwrap_or(0),
+        mi_rows: tile_info.mi_row_starts.last().copied().unwrap_or(0),
+        tile_cols: tile_info.tile_cols,
+        tile_rows: tile_info.tile_rows,
+        mi_col_starts: &tile_info.mi_col_starts,
+        mi_row_starts: &tile_info.mi_row_starts,
+    };
+    parse_gdf_params_with_reader(sr, coded_lossless, seq, geometry).map(Some)
+}
+
+fn default_dims(
+    core: &FrameHeaderCore,
+    seq: &SequenceHeader,
+    mfh: Option<&MultiFrameHeaderRecord>,
+) -> Option<(u32, u32)> {
+    if core.cur_mfh_id.is_zero() {
+        Some((
+            seq.general.max_frame_width.get(),
+            seq.general.max_frame_height.get(),
+        ))
+    } else {
+        mfh.map(|record| record.default_dims(seq))
+    }
 }
 
 /// Parses the frame-header core (AV2 v1.0.0 § 5.18.2).
@@ -533,18 +638,12 @@ pub(super) fn parse_core_body_with_reader<O: SyntaxObserver>(
         && long_term_frame_id_bits != 0
     {
         let reserved_long_term_id = (1u32 << long_term_frame_id_bits).wrapping_sub(1);
-        let num_key_ref_frames = sr.read_bits("num_key_ref_frames", 3)?;
-        let mut ref_long_term_ids = Vec::with_capacity(num_key_ref_frames as usize);
-        for i in 0..num_key_ref_frames {
-            let ref_long_term_id = sr.in_loop_item("i", i as usize, |sr| {
-                sr.read_bits("ref_long_term_id", long_term_frame_id_bits)
-            })?;
-            if ref_long_term_id == reserved_long_term_id {
-                core.forbidden_ref_long_term_id = true;
-            }
-            ref_long_term_ids.push(ref_long_term_id);
-        }
-        core.ref_long_term_ids = ref_long_term_ids;
+        let num_key_ref_frames = sr.read_bits("num_key_ref_frames", 3)? as usize;
+        core.ref_long_term_ids = sr.read_loop_vec("i", num_key_ref_frames, |sr, _| {
+            let id = sr.read_bits("ref_long_term_id", long_term_frame_id_bits)?;
+            core.forbidden_ref_long_term_id |= id == reserved_long_term_id;
+            Ok(id)
+        })?;
     }
     core.reached_qm_reset = obu_type == ObuType::RasFrame
         || (obu_type == ObuType::Switch && core.restricted_prediction_switch == Some(true));
@@ -603,17 +702,14 @@ fn parse_inter_path<O: SyntaxObserver>(
             true,
         )?;
         core.frame_size_override_flag = Some(frame_size_override_flag);
-        let order_hint = sr.read_bits("order_hint_lsb", u32::from(inter.order_hint_bits))?;
-        core.order_hint_lsb = Some(order_hint);
-        core.order_hint = get_disp_order_hint(
-            core.obu_type,
-            core.frame_type,
-            core.restricted_prediction_switch,
-            order_hint,
+        read_order_hint(
+            sr,
+            core,
             seq,
+            inter.order_hint_bits,
             reference_state,
             layer_ids,
-        );
+        )?;
         let ras_long_term_ref_mask = ras_long_term_ref_mask(core, seq, reference_state);
         let ctx = InterFrameContext {
             obu_type,
@@ -622,14 +718,7 @@ fn parse_inter_path<O: SyntaxObserver>(
             frame_type,
             is_bridge: false,
             bridge_frame_ref_idx: None,
-            default_frame_size: if core.cur_mfh_id.is_zero() {
-                Some(seq.default_frame_size())
-            } else {
-                mfh.map(|record| {
-                    let (w, h) = record.default_dims(seq);
-                    FrameSize::new(w, h)
-                })
-            },
+            default_frame_size: default_dims(core, seq, mfh).map(|(w, h)| FrameSize::new(w, h)),
             order_hint: core.order_hint,
             ras_long_term_ref_mask,
         };
@@ -726,20 +815,10 @@ fn parse_tip_output_tail<O: SyntaxObserver>(
             Err(error) => return Err(error),
         };
     }
-    let Some(film_grain_params_present) = seq.film_grain_params_present else {
+    let Some(tail_input) = frame_tail_input(core, seq, false) else {
         return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
     };
-    let film_grain = parse_film_grain_config_with_reader(
-        sr,
-        FrameTailInput {
-            coded_lossless: false,
-            film_grain_params_present,
-            single_picture_header_flag: seq.general.single_picture_header_flag,
-            immediate_output_frame: core.immediate_output_frame.unwrap_or(false),
-            implicit_output_frame: core.implicit_output_frame.unwrap_or(false),
-        },
-    )?;
-    control.tip_film_grain = Some(film_grain);
+    control.tip_film_grain = Some(parse_film_grain_config_with_reader(sr, tail_input)?);
     core.status = FrameHeaderParseStatus::InterHeaderComplete;
     Ok(())
 }
@@ -819,6 +898,25 @@ fn parse_bridge_inter_path<O: SyntaxObserver>(
     finish_inter_control_with_tail(core, control, result, tail_ran)
 }
 
+fn finish_inferred_quant_and_grain<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    core: &mut FrameHeaderCore,
+    seq: &SequenceHeader,
+    facts: &super::ref_state::RefSlotFacts,
+) -> Result<()> {
+    core.quantization_params = Some(QuantizationParams::inferred_tip(
+        facts.base_q_idx,
+        facts.delta_q_u_ac,
+        facts.delta_q_v_ac,
+    ));
+    let Some(tail_input) = frame_tail_input(core, seq, false) else {
+        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
+    };
+    core.bridge_film_grain = Some(parse_film_grain_config_with_reader(sr, tail_input)?);
+    core.status = FrameHeaderParseStatus::InterHeaderComplete;
+    Ok(())
+}
+
 fn parse_bridge_return_tail<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     core: &mut FrameHeaderCore,
@@ -827,38 +925,16 @@ fn parse_bridge_return_tail<O: SyntaxObserver>(
     bridge_frame_ref_idx: u32,
     reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
-    let Some(frame_size) = control.frame_size else {
-        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
-    };
-    let Some(facts) = usize::try_from(bridge_frame_ref_idx)
+    let facts = usize::try_from(bridge_frame_ref_idx)
         .ok()
-        .and_then(|index| reference_state.and_then(|s| s.slot_facts_or_default(index)))
-    else {
+        .and_then(|index| reference_state.and_then(|s| s.slot_facts_or_default(index)));
+    let (Some(frame_size), Some(facts)) = (control.frame_size, facts) else {
         return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
     };
     core.tile_info = Some(parse_tile_info_with_reader(
         sr, seq, frame_size, false, true, false,
     )?);
-    core.quantization_params = Some(QuantizationParams::inferred_tip(
-        facts.base_q_idx,
-        facts.delta_q_u_ac,
-        facts.delta_q_v_ac,
-    ));
-    let Some(film_grain_params_present) = seq.film_grain_params_present else {
-        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
-    };
-    core.bridge_film_grain = Some(parse_film_grain_config_with_reader(
-        sr,
-        FrameTailInput {
-            coded_lossless: false,
-            film_grain_params_present,
-            single_picture_header_flag: false,
-            immediate_output_frame: false,
-            implicit_output_frame: false,
-        },
-    )?);
-    core.status = FrameHeaderParseStatus::InterHeaderComplete;
-    Ok(())
+    finish_inferred_quant_and_grain(sr, core, seq, facts)
 }
 
 fn parse_bru_inactive_tail<O: SyntaxObserver>(
@@ -874,27 +950,32 @@ fn parse_bru_inactive_tail<O: SyntaxObserver>(
         .and_then(|bru_ref| control.ref_frame_idx.get(bru_ref).copied())
         .and_then(|slot| usize::try_from(slot).ok())
         .and_then(|index| reference_state.and_then(|s| s.slot_facts_or_default(index)));
-    let (Some(facts), Some(film_grain_params_present)) = (facts, seq.film_grain_params_present)
-    else {
+    let Some(facts) = facts else {
         return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
     };
-    core.quantization_params = Some(QuantizationParams::inferred_tip(
-        facts.base_q_idx,
-        facts.delta_q_u_ac,
-        facts.delta_q_v_ac,
-    ));
-    core.bridge_film_grain = Some(parse_film_grain_config_with_reader(
+    if seq.film_grain_params_present.is_none() {
+        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
+    }
+    finish_inferred_quant_and_grain(sr, core, seq, facts)
+}
+
+fn read_scc_and_intrabc<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    core: &mut FrameHeaderCore,
+    scc: crate::headers::sequence::SequenceSccConfig,
+    allow_frame_max_bvp_drl_bits: bool,
+) -> Result<(bool, bool)> {
+    let scc_params = parse_screen_content_params_with_reader(
         sr,
-        FrameTailInput {
-            coded_lossless: false,
-            film_grain_params_present,
-            single_picture_header_flag: false,
-            immediate_output_frame: core.immediate_output_frame == Some(true),
-            implicit_output_frame: core.implicit_output_frame == Some(true),
-        },
-    )?);
-    core.status = FrameHeaderParseStatus::InterHeaderComplete;
-    Ok(())
+        scc.seq_force_screen_content_tools,
+        scc.seq_force_integer_mv,
+    )?;
+    core.allow_screen_content_tools = Some(scc_params.allow_screen_content_tools);
+    core.force_integer_mv = Some(scc_params.force_integer_mv);
+    let intrabc = parse_intrabc_params_with_reader(sr, true, allow_frame_max_bvp_drl_bits)?;
+    core.allow_intrabc = Some(intrabc.allow_intrabc);
+    core.intrabc = Some(intrabc);
+    Ok((scc_params.allow_screen_content_tools, intrabc.allow_intrabc))
 }
 
 fn parse_single_picture_bridge_tail<O: SyntaxObserver>(
@@ -915,7 +996,7 @@ fn parse_single_picture_bridge_tail<O: SyntaxObserver>(
     let result = (|| -> Result<()> {
         let bridge_frame_overwrite_flag = sr.read_flag("bridge_frame_overwrite_flag")?;
         control.bridge_frame_overwrite_flag = Some(bridge_frame_overwrite_flag);
-        let refresh_frame_flags = if !bridge_frame_overwrite_flag {
+        control.refresh_frame_flags = Some(if !bridge_frame_overwrite_flag {
             let mask = 1u32.wrapping_shl(bridge_frame_ref_idx);
             sr.inferred_u64(
                 "refresh_frame_flags",
@@ -923,29 +1004,19 @@ fn parse_single_picture_bridge_tail<O: SyntaxObserver>(
                 u64::from(mask),
             );
             mask
-        } else if inter.enable_short_refresh_frame_flags {
-            if sr.read_flag("has_refresh_frame_flags")? {
-                1u32.wrapping_shl(sr.read_bits("frame_to_refresh", ceil_log2(num_ref_frames))?)
-            } else {
-                sr.inferred_u64("refresh_frame_flags", "!has_refresh_frame_flags", 0);
-                0
-            }
         } else {
-            sr.read_bits("refresh_frame_flags", num_ref_frames)?
-        };
-        control.refresh_frame_flags = Some(refresh_frame_flags);
-        let bridge_max_width = sr
-            .read_bits(
-                "bridge_frame_width_minus_1",
-                u32::from(seq.general.frame_width_bits.get()),
+            read_short_or_full_refresh_flags(
+                sr,
+                num_ref_frames,
+                inter.enable_short_refresh_frame_flags,
             )?
-            .saturating_add(1);
-        let bridge_max_height = sr
-            .read_bits(
-                "bridge_frame_height_minus_1",
-                u32::from(seq.general.frame_height_bits.get()),
-            )?
-            .saturating_add(1);
+        });
+        let (bridge_max_width, bridge_max_height) = read_explicit_frame_dims(
+            sr,
+            seq,
+            "bridge_frame_width_minus_1",
+            "bridge_frame_height_minus_1",
+        )?;
         let valid_facts = usize::try_from(bridge_frame_ref_idx)
             .ok()
             .and_then(|index| reference_state.and_then(|s| s.valid_facts(index)));
@@ -955,19 +1026,10 @@ fn parse_single_picture_bridge_tail<O: SyntaxObserver>(
                 bridge_max_height.min(facts.height),
             ));
         }
-        let scc_params = parse_screen_content_params_with_reader(
-            sr,
-            scc.seq_force_screen_content_tools,
-            scc.seq_force_integer_mv,
-        )?;
-        core.allow_screen_content_tools = Some(scc_params.allow_screen_content_tools);
-        core.force_integer_mv = Some(scc_params.force_integer_mv);
-        control.allow_screen_content_tools = Some(scc_params.allow_screen_content_tools);
-        let intrabc =
-            parse_intrabc_params_with_reader(sr, true, inter.allow_frame_max_bvp_drl_bits)?;
-        core.allow_intrabc = Some(intrabc.allow_intrabc);
-        core.intrabc = Some(intrabc);
-        control.allow_intrabc = Some(intrabc.allow_intrabc);
+        let (allow_scc, allow_intrabc) =
+            read_scc_and_intrabc(sr, core, *scc, inter.allow_frame_max_bvp_drl_bits)?;
+        control.allow_screen_content_tools = Some(allow_scc);
+        control.allow_intrabc = Some(allow_intrabc);
         control.num_total_refs = Some(0);
         control.tip_frame_mode = Some(TipFrameMode::Disabled);
         control.primary_ref_frame = Some(PRIMARY_REF_NONE);
@@ -976,34 +1038,11 @@ fn parse_single_picture_bridge_tail<O: SyntaxObserver>(
             core.tile_info = Some(parse_tile_info_with_reader(
                 sr, seq, frame_size, true, true, false,
             )?);
-            core.quantization_params = Some(QuantizationParams::inferred_tip(
-                facts.base_q_idx,
-                facts.delta_q_u_ac,
-                facts.delta_q_v_ac,
-            ));
-            if let Some(film_grain_params_present) = seq.film_grain_params_present {
-                let input = FrameTailInput {
-                    coded_lossless: false,
-                    film_grain_params_present,
-                    single_picture_header_flag: true,
-                    immediate_output_frame: true,
-                    implicit_output_frame: false,
-                };
-                core.bridge_film_grain = Some(parse_film_grain_config_with_reader(sr, input)?);
-            }
+            finish_inferred_quant_and_grain(sr, core, seq, facts)?;
+        } else {
+            stop_unsupported(core, FRAME_HEADER_INFO_FEATURE)?;
         }
         control.stop = Some(InterStop::BruInactiveOrBridgeReturn);
-        core.status = if control.frame_size.is_some()
-            && core.tile_info.is_some()
-            && core.quantization_params.is_some()
-            && core.bridge_film_grain.is_some()
-        {
-            FrameHeaderParseStatus::InterHeaderComplete
-        } else {
-            FrameHeaderParseStatus::UnsupportedUntilFeature {
-                feature_id: FRAME_HEADER_INFO_FEATURE,
-            }
-        };
         tail_ran = true;
         Ok(())
     })();
@@ -1030,50 +1069,113 @@ fn parse_intra_tail<O: SyntaxObserver>(
         false,
     )?;
     core.frame_size_override_flag = Some(frame_size_override_flag);
-    let order_hint_lsb = sr.read_bits("order_hint_lsb", u32::from(inter.order_hint_bits))?;
-    core.order_hint_lsb = Some(order_hint_lsb);
-    core.order_hint = get_disp_order_hint(
-        core.obu_type,
-        core.frame_type,
-        core.restricted_prediction_switch,
-        order_hint_lsb,
+    read_order_hint(
+        sr,
+        core,
         seq,
+        inter.order_hint_bits,
         reference_state,
         layer_ids,
-    );
+    )?;
     core.refresh_frame_flags = Some(read_refresh_frame_flags(
         sr,
         seq,
         core.obu_type,
         frame_type,
     )?);
-    let default_dims = if core.cur_mfh_id.is_zero() {
-        Some((
-            seq.general.max_frame_width.get(),
-            seq.general.max_frame_height.get(),
-        ))
-    } else {
-        mfh.map(|record| record.default_dims(seq))
-    };
     core.frame_size = parse_frame_size_with_reader(
         sr,
         frame_size_override_flag,
         u32::from(seq.general.frame_width_bits.get()),
         u32::from(seq.general.frame_height_bits.get()),
-        default_dims,
+        default_dims(core, seq, mfh),
     )?;
-    let scc_params = parse_screen_content_params_with_reader(
-        sr,
-        scc.seq_force_screen_content_tools,
-        scc.seq_force_integer_mv,
-    )?;
-    core.allow_screen_content_tools = Some(scc_params.allow_screen_content_tools);
-    core.force_integer_mv = Some(scc_params.force_integer_mv);
-    let intrabc = parse_intrabc_params_with_reader(sr, true, inter.allow_frame_max_bvp_drl_bits)?;
-    core.allow_intrabc = Some(intrabc.allow_intrabc);
-    core.intrabc = Some(intrabc);
+    read_scc_and_intrabc(sr, core, *scc, inter.allow_frame_max_bvp_drl_bits)?;
     core.disable_cdf_update = Some(sr.read_flag("disable_cdf_update")?);
     parse_intra_structures(sr, core, seq, mfh)
+}
+
+pub(super) fn parse_shared_quant_stage<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    core: &mut FrameHeaderCore,
+    seq: &SequenceHeader,
+    mfh: Option<&MultiFrameHeaderRecord>,
+    frame_is_intra: bool,
+    parse_seg: impl FnOnce(
+        &mut SyntaxReader<'_, '_, O>,
+        &crate::headers::sequence::SequenceSegmentConfig,
+    ) -> Result<Option<SegmentationParams>>,
+) -> Result<Option<bool>> {
+    let (Some(seg), Some(frame_size)) = (seq.segment.as_ref(), core.frame_size) else {
+        stop_unsupported(core, FRAME_HEADER_INFO_FEATURE)?;
+        return Ok(None);
+    };
+    core.tile_info =
+        match parse_tile_info_with_reader(sr, seq, frame_size, frame_is_intra, false, false) {
+            Ok(tile_info) => Some(tile_info),
+            Err(Error::Unimplemented { feature }) => {
+                stop_unsupported(core, feature)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+    let quantization = parse_quantization_params_with_reader(sr, seq, false)?;
+    core.quantization_params = Some(quantization);
+    if !core.cur_mfh_id.is_zero() && mfh.is_none() {
+        stop_unsupported(core, FRAME_HEADER_INFO_FEATURE)?;
+        return Ok(None);
+    }
+    let Some(segmentation) = parse_seg(sr, seg)? else {
+        stop_unsupported(core, FRAME_HEADER_INFO_FEATURE)?;
+        return Ok(None);
+    };
+    let qm = parse_setup_qm_params_with_reader(sr, seq, segmentation.segmentation_enabled)?;
+    let delta_q = parse_delta_q_params_with_reader(sr, quantization.base_q_idx)?;
+    let lossless = parse_lossless_info_with_reader(
+        sr,
+        seq,
+        &quantization,
+        &qm,
+        delta_q,
+        &segmentation,
+        seg.max_segments,
+    )?;
+    let coded_lossless = lossless.coded_lossless;
+    core.segmentation_params = Some(segmentation);
+    core.setup_qm_params = Some(qm);
+    core.delta_q_params = Some(delta_q);
+    core.lossless_info = Some(lossless);
+    Ok(Some(coded_lossless))
+}
+
+pub(super) fn parse_shared_pre_lr_filters<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    core: &mut FrameHeaderCore,
+    seq: &SequenceHeader,
+    mfh: Option<&MultiFrameHeaderRecord>,
+    coded_lossless: bool,
+    frame_is_intra: bool,
+    read_allow_df_sub_pu: bool,
+) -> Result<bool> {
+    let Some(filter) = seq.filter.as_ref() else {
+        stop_unsupported(core, FRAME_HEADER_INFO_FEATURE)?;
+        return Ok(false);
+    };
+    core.deblocking_filter_params = Some(parse_deblocking_filter_params_with_reader(
+        sr,
+        coded_lossless,
+        seq.num_planes(),
+        filter.df_par_bits_minus_2,
+        read_allow_df_sub_pu,
+        mfh,
+    )?);
+    let Some(gdf) = parse_gdf_with_tile_info(sr, core, seq, coded_lossless, frame_is_intra)? else {
+        stop_unsupported(core, FRAME_HEADER_INFO_FEATURE)?;
+        return Ok(false);
+    };
+    core.gdf_params = Some(gdf);
+    core.cdef_params = Some(parse_cdef_params_with_reader(sr, coded_lossless, seq)?);
+    Ok(true)
 }
 
 fn parse_intra_structures<O: SyntaxObserver>(
@@ -1082,41 +1184,12 @@ fn parse_intra_structures<O: SyntaxObserver>(
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
 ) -> Result<()> {
-    let Some(seg) = seq.segment.as_ref() else {
-        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
+    let Some(coded_lossless) = parse_shared_quant_stage(sr, core, seq, mfh, true, |sr, seg| {
+        parse_segmentation_params_with_reader(sr, seg, mfh).map(Some)
+    })?
+    else {
+        return Ok(());
     };
-    let Some(frame_size) = core.frame_size else {
-        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
-    };
-    core.tile_info = match parse_tile_info_with_reader(sr, seq, frame_size, true, false, false) {
-        Ok(tile_info) => Some(tile_info),
-        Err(Error::Unimplemented { feature }) => return stop_unsupported(core, feature),
-        Err(error) => return Err(error),
-    };
-    let quantization = parse_quantization_params_with_reader(sr, seq, false)?;
-    core.quantization_params = Some(quantization);
-    if !core.cur_mfh_id.is_zero() && mfh.is_none() {
-        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
-    }
-    let segmentation = parse_segmentation_params_with_reader(sr, seg, mfh)?;
-    let qm = parse_setup_qm_params_with_reader(sr, seq, segmentation.segmentation_enabled)?;
-    let delta_q = parse_delta_q_params_with_reader(sr, quantization.base_q_idx)?;
-    core.lossless_info = Some(parse_lossless_info_with_reader(
-        sr,
-        seq,
-        &quantization,
-        &qm,
-        delta_q,
-        &segmentation,
-        seg.max_segments,
-    )?);
-    let coded_lossless = core
-        .lossless_info
-        .as_ref()
-        .is_some_and(|info| info.coded_lossless);
-    core.segmentation_params = Some(segmentation);
-    core.setup_qm_params = Some(qm);
-    core.delta_q_params = Some(delta_q);
     match parse_filter_cluster(sr, core, seq, mfh, coded_lossless) {
         Ok(()) => Ok(()),
         Err(Error::UnexpectedEof { .. }) => {
@@ -1134,34 +1207,12 @@ fn parse_filter_cluster<O: SyntaxObserver>(
     mfh: Option<&MultiFrameHeaderRecord>,
     coded_lossless: bool,
 ) -> Result<()> {
+    if !parse_shared_pre_lr_filters(sr, core, seq, mfh, coded_lossless, true, false)? {
+        return Ok(());
+    }
     let Some(filter) = seq.filter.as_ref() else {
         return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
     };
-    core.deblocking_filter_params = Some(parse_deblocking_filter_params_with_reader(
-        sr,
-        coded_lossless,
-        seq.num_planes(),
-        filter.df_par_bits_minus_2,
-        false,
-        mfh,
-    )?);
-    let gdf = {
-        let Some(tile_info) = core.tile_info.as_ref() else {
-            return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
-        };
-        let geometry = GdfGeometry {
-            sb_size: seq.frame_sb_size(true),
-            mi_cols: tile_info.mi_col_starts.last().copied().unwrap_or(0),
-            mi_rows: tile_info.mi_row_starts.last().copied().unwrap_or(0),
-            tile_cols: tile_info.tile_cols,
-            tile_rows: tile_info.tile_rows,
-            mi_col_starts: &tile_info.mi_col_starts,
-            mi_row_starts: &tile_info.mi_row_starts,
-        };
-        parse_gdf_params_with_reader(sr, coded_lossless, seq, geometry)?
-    };
-    core.gdf_params = Some(gdf);
-    core.cdef_params = Some(parse_cdef_params_with_reader(sr, coded_lossless, seq)?);
     let lr_geometry = LrGeometry::new(seq.frame_sb_size(true), seq.general.chroma_format_idc);
     core.lr_params = Some(parse_lr_params_with_reader(
         sr,
@@ -1180,15 +1231,8 @@ fn parse_intra_tail_structures<O: SyntaxObserver>(
     seq: &SequenceHeader,
     coded_lossless: bool,
 ) -> Result<()> {
-    let Some(film_grain_params_present) = seq.film_grain_params_present else {
+    let Some(input) = frame_tail_input(core, seq, coded_lossless) else {
         return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
-    };
-    let input = FrameTailInput {
-        coded_lossless,
-        film_grain_params_present,
-        single_picture_header_flag: seq.general.single_picture_header_flag,
-        immediate_output_frame: core.immediate_output_frame.unwrap_or(false),
-        implicit_output_frame: core.implicit_output_frame.unwrap_or(false),
     };
     match parse_intra_tail_grammar(sr, input) {
         Ok(tail) => {
@@ -1229,17 +1273,8 @@ fn read_refresh_frame_flags<O: SyntaxObserver>(
         } else {
             sr.read_bits("refresh_frame_flags", num_ref_frames)
         }
-    } else if inter.enable_short_refresh_frame_flags {
-        let has_refresh_frame_flags = sr.read_flag("has_refresh_frame_flags")?;
-        if has_refresh_frame_flags {
-            let frame_to_refresh = sr.read_bits("frame_to_refresh", ceil_log2(num_ref_frames))?;
-            Ok(1u32.wrapping_shl(frame_to_refresh))
-        } else {
-            sr.inferred_u64("refresh_frame_flags", "!has_refresh_frame_flags", 0);
-            Ok(0)
-        }
     } else {
-        sr.read_bits("refresh_frame_flags", num_ref_frames)
+        read_short_or_full_refresh_flags(sr, num_ref_frames, inter.enable_short_refresh_frame_flags)
     }
 }
 

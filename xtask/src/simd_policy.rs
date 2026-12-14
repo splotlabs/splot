@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Startup-only SIMD policy check.
-//!
-//! Decoder runtime crates must resolve CPU SIMD capabilities once at session or decoder startup and hand the chosen `SimdBackend` to their kernels by value. Runtime ISA probing (`Level::new`, `is_x86_feature_detected!`, `is_aarch64_feature_detected!`) is restricted to `crates/splot-core/src/simd.rs` in decoder crates. Shared reconstruction kernels cannot select a new `Level`. Ambient or per-call dispatch in decoder crates (`Level::baseline`, `baseline_simd!`, `fearless_simd::dispatch!`) is banned outside tests. The build-floor constant and symbol helper can use the compile-time baseline.
 
 use std::fmt;
 use std::path::Path;
@@ -11,29 +9,21 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::concurrency_policy::{SourceLine, scan_source_lines};
+use crate::util::{report_policy_violations, visit_crate_sources};
 
-/// Crate paths governed by the startup-only decoder SIMD policy.
 const DECODER_RUNTIME_CRATE_PREFIXES: &[&str] = &[
     "crates/splot-core/",
     "crates/splot-decode/",
     "crates/splot-capi/",
     "crates/splot-cli/",
 ];
-
-/// File permitted to perform runtime CPU capability detection once and cache it.
 const RUNTIME_PROBE_ALLOWLIST: &str = "crates/splot-core/src/simd.rs";
-
-/// File permitted to read compile-time baseline tokens on its symbol read path.
 const BASELINE_DISPATCH_ALLOWLIST: &str = "crates/splot-core/src/symbol.rs";
-
-/// Needles indicating runtime ISA probing.
 const RUNTIME_PROBE_NEEDLES: &[&str] = &[
     "Level::new",
     "is_x86_feature_detected!",
     "is_aarch64_feature_detected!",
 ];
-
-/// Needles indicating ambient baseline or per-call dynamic SIMD dispatch.
 const AMBIENT_DISPATCH_NEEDLES: &[&str] = &[
     "Level::baseline",
     "baseline_simd!",
@@ -65,15 +55,12 @@ impl fmt::Display for SimdViolation {
 }
 
 /// Evaluates startup-only SIMD rules against pre-collected source lines.
-pub(crate) fn evaluate_simd_policy(sources: &[SourceLine]) -> Vec<SimdViolation> {
+pub(crate) fn evaluate_simd_policy(sources: &[SourceLine<'_>]) -> Vec<SimdViolation> {
     let mut violations = Vec::new();
-    for line in sources {
-        if line.in_test {
-            continue;
-        }
+    for line in sources.iter().filter(|l| !l.in_test) {
         let decoder_runtime = DECODER_RUNTIME_CRATE_PREFIXES
             .iter()
-            .any(|prefix| line.path.starts_with(prefix));
+            .any(|p| line.path.starts_with(p));
         let shared_recon = line.path.starts_with("crates/splot-recon/");
         if !decoder_runtime && !shared_recon {
             continue;
@@ -95,9 +82,9 @@ pub(crate) fn evaluate_simd_policy(sources: &[SourceLine]) -> Vec<SimdViolation>
             let build_floor = line.path == RUNTIME_PROBE_ALLOWLIST
                 && code.trim_start().starts_with("const STATIC_AVX2: bool =");
             for &needle in AMBIENT_DISPATCH_NEEDLES {
-                let baseline_allowed = needle == "Level::baseline"
+                let allowed = needle == "Level::baseline"
                     && (line.path == BASELINE_DISPATCH_ALLOWLIST || build_floor);
-                if code.contains(needle) && !baseline_allowed {
+                if code.contains(needle) && !allowed {
                     violations.push(SimdViolation {
                         path: line.path.to_owned(),
                         line_no: line.line_no,
@@ -113,25 +100,23 @@ pub(crate) fn evaluate_simd_policy(sources: &[SourceLine]) -> Vec<SimdViolation>
     violations
 }
 
-/// Verifies decoder crates perform SIMD probing and dispatch only at designated startup boundaries.
-///
-/// # Errors
-/// Returns an error if workspace sources cannot be collected or any violation is found.
+/// Verifies decoder crates perform SIMD probing and dispatch only at startup boundaries.
 pub(crate) fn check_simd_policy(root: &Path) -> Result<()> {
     let mut violations = Vec::new();
-    crate::util::visit_crate_sources(
+    visit_crate_sources(
         root,
         |_| true,
         |path, text| {
             violations.extend(evaluate_simd_policy(&scan_source_lines(path, text)));
         },
     )?;
-    crate::util::report_policy_violations("check-simd-policy", violations)
+    report_policy_violations("check-simd-policy", violations)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn src<'a>(path: &'a str, line_no: usize, text: &'a str, in_test: bool) -> SourceLine<'a> {
         SourceLine {
             path,
@@ -140,9 +125,10 @@ mod tests {
             in_test,
         }
     }
+
     #[test]
-    fn allows_clean_decoder_code_allowlisted_files_and_tests() {
-        let lines = vec![
+    fn allows_clean_allowlisted_and_test_lines() {
+        let lines = [
             src(
                 "crates/splot-decode/src/filters/gdf_simd.rs",
                 10,
@@ -150,13 +136,13 @@ mod tests {
                 false,
             ),
             src(
-                "crates/splot-core/src/simd.rs",
+                RUNTIME_PROBE_ALLOWLIST,
                 561,
                 "*CACHED_LEVEL.get_or_init(Level::new)",
                 false,
             ),
             src(
-                "crates/splot-core/src/symbol.rs",
+                BASELINE_DISPATCH_ALLOWLIST,
                 222,
                 "Level::baseline().as_avx2()",
                 false,
@@ -173,32 +159,26 @@ mod tests {
                 "fearless_simd::Level::baseline().as_avx2()",
                 true,
             ),
-        ];
-        assert!(evaluate_simd_policy(&lines).is_empty());
-    }
-    #[test]
-    fn allows_the_build_floor_but_rejects_per_call_baseline_in_startup_module() {
-        let lines = [
             src(
                 RUNTIME_PROBE_ALLOWLIST,
                 1,
                 "const STATIC_AVX2: bool = matches!(Level::baseline(), Level::Avx2(_) | Level::Avx512(_));",
                 false,
             ),
-            src(
-                RUNTIME_PROBE_ALLOWLIST,
-                2,
-                "let level = Level::baseline();",
-                false,
-            ),
         ];
-        let violations = evaluate_simd_policy(&lines);
-        assert_eq!(violations.len(), 1);
-        assert_eq!(violations[0].line_no, 2);
+        assert!(evaluate_simd_policy(&lines).is_empty());
+        let v = evaluate_simd_policy(&[src(
+            RUNTIME_PROBE_ALLOWLIST,
+            2,
+            "let level = Level::baseline();",
+            false,
+        )]);
+        assert_eq!((v.len(), v[0].line_no), (1, 2));
     }
+
     #[test]
-    fn flags_imported_dispatch_and_shared_kernel_probes() {
-        let lines = [
+    fn flags_probes_and_ambient_dispatch_across_crates() {
+        let imported = evaluate_simd_policy(&[
             src(
                 "crates/splot-decode/src/example.rs",
                 1,
@@ -224,21 +204,22 @@ mod tests {
                 false,
             ),
             src(
-                "crates/splot-core/src/symbol.rs",
+                BASELINE_DISPATCH_ALLOWLIST,
                 5,
                 "fearless_simd::dispatch!(level, simd => read_symbol(simd));",
                 false,
             ),
-        ];
-        let violations = evaluate_simd_policy(&lines);
-        assert_eq!(violations.len(), 3);
-        assert_eq!(violations[0].needle, "fearless_simd::dispatch!");
-        assert_eq!(violations[1].needle, "use fearless_simd::dispatch");
-        assert_eq!(violations[2].needle, "Level::new");
-    }
-    #[test]
-    fn flags_runtime_probing_and_ambient_dispatch_in_decode_and_capi() {
-        let lines = vec![
+        ]);
+        assert_eq!(
+            imported.iter().map(|v| v.needle).collect::<Vec<_>>(),
+            [
+                "fearless_simd::dispatch!",
+                "use fearless_simd::dispatch",
+                "Level::new"
+            ]
+        );
+
+        let all = evaluate_simd_policy(&[
             src(
                 "crates/splot-decode/src/filters/example.rs",
                 12,
@@ -275,40 +256,23 @@ mod tests {
                 "let has = is_aarch64_feature_detected!(\"neon\");",
                 false,
             ),
-        ];
-        let violations = evaluate_simd_policy(&lines);
-        assert_eq!(violations.len(), 6);
-        let rendered: Vec<String> = violations.iter().map(ToString::to_string).collect();
-        assert!(
-            rendered
-                .iter()
-                .any(|s| s.contains("example.rs:12") && s.contains("Level::new"))
-        );
-        assert!(
-            rendered
-                .iter()
-                .any(|s| s.contains("example.rs:13") && s.contains("Level::baseline"))
-        );
-        assert!(
-            rendered
-                .iter()
-                .any(|s| s.contains("example.rs:14") && s.contains("baseline_simd!"))
-        );
-        assert!(
-            rendered
-                .iter()
-                .any(|s| s.contains("example.rs:15") && s.contains("fearless_simd::dispatch!"))
-        );
-        assert!(
-            rendered
-                .iter()
-                .any(|s| s.contains("example.rs:16") && s.contains("is_x86_feature_detected!"))
-        );
-        assert!(
-            rendered
-                .iter()
-                .any(|s| s.contains("splot-capi/src/lib.rs:99")
-                    && s.contains("is_aarch64_feature_detected!"))
-        );
+        ]);
+        let rendered: Vec<String> = all.iter().map(ToString::to_string).collect();
+        assert_eq!(rendered.len(), 6);
+        for (loc, needle) in [
+            ("example.rs:12", "Level::new"),
+            ("example.rs:13", "Level::baseline"),
+            ("example.rs:14", "baseline_simd!"),
+            ("example.rs:15", "fearless_simd::dispatch!"),
+            ("example.rs:16", "is_x86_feature_detected!"),
+            ("splot-capi/src/lib.rs:99", "is_aarch64_feature_detected!"),
+        ] {
+            assert!(
+                rendered
+                    .iter()
+                    .any(|s| s.contains(loc) && s.contains(needle)),
+                "{loc} {needle}"
+            );
+        }
     }
 }

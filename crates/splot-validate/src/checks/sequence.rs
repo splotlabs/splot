@@ -7,10 +7,8 @@ use splot_core::annexb::ObuEnvelope;
 use splot_core::error::Error;
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileParams};
 
-use super::{
-    ParsedSequenceHeader, emit_tail_error, payload_parse_error_diagnostic, syntax_error_diagnostic,
-};
-use crate::diagnostic::ValidationReport;
+use super::{ParsedSequenceHeader, emit_syntax_or_parse_error, emit_tail_error};
+use crate::diagnostic::{ValidationReport, emit_err};
 
 pub(super) fn check_sequence_header(
     obu: &ObuEnvelope<'_>,
@@ -26,10 +24,7 @@ pub(super) fn check_sequence_header(
                 emit_tail_error(tail, report);
             }
         }
-        Err(error) => report.push(
-            syntax_error_diagnostic(error)
-                .unwrap_or_else(|| payload_parse_error_diagnostic(error, "5.4")),
-        ),
+        Err(error) => emit_syntax_or_parse_error(error, "5.4", report),
     }
 }
 
@@ -38,50 +33,33 @@ pub(crate) fn check_tile_params(
     obu: &ObuEnvelope<'_>,
     report: &mut ValidationReport,
 ) {
-    if params.tile_cols > MAX_TILE_COLS {
-        report.err(
+    let off = obu.offset;
+    for (rule, name, val, max_name, max) in [
+        (
             "tile-params/tile-cols-out-of-range",
-            "6.17.7.2",
-            obu.offset,
-            format!(
-                "TileCols {} must be less than or equal to MAX_TILE_COLS ({MAX_TILE_COLS})",
-                params.tile_cols
-            ),
-        );
-    }
-    if params.tile_rows > MAX_TILE_ROWS {
-        report.err(
+            "TileCols",
+            params.tile_cols,
+            "MAX_TILE_COLS",
+            MAX_TILE_COLS,
+        ),
+        (
             "tile-params/tile-rows-out-of-range",
-            "6.17.7.2",
-            obu.offset,
-            format!(
-                "TileRows {} must be less than or equal to MAX_TILE_ROWS ({MAX_TILE_ROWS})",
-                params.tile_rows
-            ),
-        );
+            "TileRows",
+            params.tile_rows,
+            "MAX_TILE_ROWS",
+            MAX_TILE_ROWS,
+        ),
+    ] {
+        if val > max {
+            emit_err!(report, off, rule, "6.17.7.2"; "{name} {val} must be less than or equal to {max_name} ({max})");
+        }
     }
     if !params.uniform_spacing {
         if !params.covers_cols {
-            report.err(
-                "tile-params/nonuniform-cols-do-not-cover-frame",
-                "6.17.7.3",
-                obu.offset,
-                format!(
-                    "non-uniform tile column widths must sum to sbCols ({})",
-                    params.sb_cols
-                ),
-            );
+            emit_err!(report, off, "tile-params/nonuniform-cols-do-not-cover-frame", "6.17.7.3"; "non-uniform tile column widths must sum to sbCols ({})", params.sb_cols);
         }
         if !params.covers_rows {
-            report.err(
-                "tile-params/nonuniform-rows-do-not-cover-frame",
-                "6.17.7.3",
-                obu.offset,
-                format!(
-                    "non-uniform tile row heights must sum to sbRows ({})",
-                    params.sb_rows
-                ),
-            );
+            emit_err!(report, off, "tile-params/nonuniform-rows-do-not-cover-frame", "6.17.7.3"; "non-uniform tile row heights must sum to sbRows ({})", params.sb_rows);
         }
     }
 }
@@ -107,7 +85,7 @@ mod tests {
             },
             payload: &[],
         };
-        let base = TileParams {
+        let b = TileParams {
             tile_cols: 1,
             tile_rows: 1,
             tile_cols_log2: 0,
@@ -119,12 +97,12 @@ mod tests {
             covers_rows: true,
         };
         let cases: &[(TileParams, &[&str])] = &[
-            (base, &[]),
+            (b, &[]),
             (
                 TileParams {
                     tile_cols: MAX_TILE_COLS + 1,
                     tile_rows: MAX_TILE_ROWS + 1,
-                    ..base
+                    ..b
                 },
                 &[
                     "tile-params/tile-cols-out-of-range",
@@ -136,7 +114,7 @@ mod tests {
                     uniform_spacing: false,
                     covers_cols: false,
                     covers_rows: false,
-                    ..base
+                    ..b
                 },
                 &[
                     "tile-params/nonuniform-cols-do-not-cover-frame",
@@ -148,7 +126,7 @@ mod tests {
                     uniform_spacing: true,
                     covers_cols: false,
                     covers_rows: false,
-                    ..base
+                    ..b
                 },
                 &[],
             ),

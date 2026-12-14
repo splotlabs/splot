@@ -204,73 +204,55 @@ pub(crate) fn parse_tile_group_structure_with_reader<O: SyntaxObserver>(
 ) -> Result<TileGroupStructure> {
     sr.in_struct("tile_group_header", Some("5.19"), |sr| {
         let num_tiles = layout.num_tiles;
-        let mut structure = TileGroupStructure {
-            tile_start_and_end_present_flag: false,
-            tg_start: 0,
-            tg_end: num_tiles.saturating_sub(1),
-            outcome: TileGroupStructureOutcome::Complete,
-            header_bytes: None,
-            payload_size: None,
-        };
-        if num_tiles > 1 {
-            let Ok(flag) = sr.read_flag("tile_start_and_end_present_flag") else {
-                structure.outcome = TileGroupStructureOutcome::Truncated;
-                return Ok(structure);
-            };
-            structure.tile_start_and_end_present_flag = flag;
-        } else {
-            sr.inferred_bool("tile_start_and_end_present_flag", "NumTiles <= 1", false);
-        }
-        if num_tiles > 1 && structure.tile_start_and_end_present_flag {
-            let tile_bits = layout.tile_bits();
-            let Ok(tg_start) = sr.read_bits("tg_start", tile_bits) else {
-                structure.outcome = TileGroupStructureOutcome::Truncated;
-                return Ok(structure);
-            };
-            structure.tg_start = tg_start;
-            let Ok(tg_end) = sr.read_bits("tg_end", tile_bits) else {
-                structure.outcome = TileGroupStructureOutcome::Truncated;
-                return Ok(structure);
-            };
-            structure.tg_end = tg_end;
-        } else {
-            sr.inferred_u64("tg_start", "!tile_start_and_end_present_flag", 0);
-            sr.inferred_u64(
-                "tg_end",
-                "!tile_start_and_end_present_flag",
-                u64::from(structure.tg_end),
-            );
-        }
-        if let Some(actives) = bru_tile_active {
-            actives.clear();
-            for tile_num in structure.tg_start..=structure.tg_end {
-                let active = if num_tiles > 1 {
-                    let Ok(flag) = sr.in_loop_item("tile", tile_num as usize, |sr| {
-                        sr.read_flag("bru_tile_active")
-                    }) else {
-                        structure.outcome = TileGroupStructureOutcome::Truncated;
-                        return Ok(structure);
-                    };
-                    flag
-                } else {
-                    sr.inferred_bool("bru_tile_active", "NumTiles <= 1", true);
-                    true
-                };
-                actives.push(active);
+        let mut structure = TileGroupStructure::whole_frame(num_tiles);
+        let result = (|| -> Result<()> {
+            structure.tile_start_and_end_present_flag = sr.read_flag_or(
+                num_tiles > 1,
+                "tile_start_and_end_present_flag",
+                "NumTiles <= 1",
+                false,
+            )?;
+            if num_tiles > 1 && structure.tile_start_and_end_present_flag {
+                let tile_bits = layout.tile_bits();
+                structure.tg_start = sr.read_bits("tg_start", tile_bits)?;
+                structure.tg_end = sr.read_bits("tg_end", tile_bits)?;
+            } else {
+                sr.inferred_u64("tg_start", "!tile_start_and_end_present_flag", 0);
+                sr.inferred_u64(
+                    "tg_end",
+                    "!tile_start_and_end_present_flag",
+                    u64::from(structure.tg_end),
+                );
             }
-        }
-        match sr.byte_align_zero() {
-            Ok(()) => {}
+            if let Some(actives) = bru_tile_active {
+                actives.clear();
+                for tile_num in structure.tg_start..=structure.tg_end {
+                    let active = if num_tiles > 1 {
+                        sr.in_loop_item("tile", tile_num as usize, |sr| {
+                            sr.read_flag("bru_tile_active")
+                        })?
+                    } else {
+                        sr.inferred_bool("bru_tile_active", "NumTiles <= 1", true);
+                        true
+                    };
+                    actives.push(active);
+                }
+            }
+            sr.byte_align_zero()
+        })();
+        match result {
+            Ok(()) => {
+                let header_bytes = sr.consumed_bits() / 8;
+                structure.header_bytes = Some(header_bytes);
+                structure.payload_size = Some(sz.saturating_sub(header_bytes));
+                Ok(structure)
+            }
             Err(Error::UnexpectedEof { .. }) => {
                 structure.outcome = TileGroupStructureOutcome::Truncated;
-                return Ok(structure);
+                Ok(structure)
             }
-            Err(other) => return Err(other),
+            Err(other) => Err(other),
         }
-        let header_bytes = sr.consumed_bits() / 8;
-        structure.header_bytes = Some(header_bytes);
-        structure.payload_size = Some(sz.saturating_sub(header_bytes));
-        Ok(structure)
     })
 }
 
@@ -441,6 +423,12 @@ pub fn parse_tile_group_framing(
     framing
 }
 
+fn clamped_tile_group_end(tg_start: u32, tg_end: u32) -> Option<u32> {
+    let max_tiles = crate::tile::MAX_TILE_COLS * crate::tile::MAX_TILE_ROWS;
+    let clamped = tg_end.min(tg_start.saturating_add(max_tiles - 1));
+    (clamped >= tg_start).then_some(clamped)
+}
+
 /// Parses tile framing into storage retained by the caller.
 pub fn parse_tile_group_framing_into(
     framing: &mut TileGroupFraming,
@@ -452,11 +440,9 @@ pub fn parse_tile_group_framing_into(
 ) {
     framing.tiles.clear();
     framing.defect = None;
-    let max_tiles = crate::tile::MAX_TILE_COLS * crate::tile::MAX_TILE_ROWS;
-    let clamped_end = tg_end.min(tg_start.saturating_add(max_tiles - 1));
-    if clamped_end < tg_start {
+    let Some(clamped_end) = clamped_tile_group_end(tg_start, tg_end) else {
         return;
-    }
+    };
     framing
         .tiles
         .try_reserve_exact(usize::try_from(clamped_end.saturating_sub(tg_start)).unwrap_or(0) + 1)
@@ -480,11 +466,7 @@ pub fn check_tile_group_framing(
     tile_size_bytes: u32,
     is_bridge: bool,
 ) -> Option<TileFramingDefect> {
-    let max_tiles = crate::tile::MAX_TILE_COLS * crate::tile::MAX_TILE_ROWS;
-    let clamped_end = tg_end.min(tg_start.saturating_add(max_tiles - 1));
-    if clamped_end < tg_start {
-        return None;
-    }
+    let clamped_end = clamped_tile_group_end(tg_start, tg_end)?;
     walk_tile_group_framing(
         payload,
         tg_start,
@@ -752,337 +734,338 @@ pub fn parse_frame_header_copy(
 mod tests {
     use super::*;
     use crate::error::Error;
-    use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
+    use crate::test_bits::{Bits, bits_bytes, parse_bits, reader_at_zero, tbits};
+
+    fn record_bits(bits: &str) -> (RecordedFrameHeaderBits, Vec<u8>) {
+        let data = bits_bytes(|b| b.raw(bits));
+        let rec =
+            RecordedFrameHeaderBits::record(&mut reader_at_zero(&data), bits.len() as u64).unwrap();
+        (rec, data)
+    }
+
+    fn run_structure(
+        prefix_bits: usize,
+        body: impl FnOnce(&mut Bits),
+        resize_to: Option<usize>,
+        layout: TileGroupLayout,
+        sz: u64,
+    ) -> Result<TileGroupStructure> {
+        let mut data = bits_bytes(|b| {
+            for _ in 0..prefix_bits {
+                b.bit(1);
+            }
+            body(b);
+        });
+        if let Some(n) = resize_to {
+            data.resize(n, 0);
+        }
+        let mut r = reader_at_zero(&data);
+        for _ in 0..prefix_bits {
+            r.read_bit().unwrap();
+        }
+        parse_tile_group_structure(&mut r, layout, sz)
+    }
+
+    fn le_size(v: u64, n: u32) -> Vec<u8> {
+        (0..n).map(|i| ((v >> (i * 8)) & 0xFF) as u8).collect()
+    }
+
     #[test]
     fn tile_group_prefix_reads_first_tile_group_and_frame_header() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(1), uvlc(0), uvlc(2) }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let prefix =
-            parse_tile_group_prefix(&mut reader, ObuType::ClosedLoopKey, Some(true)).unwrap();
-        assert!(prefix.is_first_tile_group);
-        assert!(prefix.frame_header_present_flag);
-        let frame_header = prefix.frame_header.expect("first tile group has a header");
-        assert!(frame_header.cur_mfh_id.is_zero());
-        assert_eq!(frame_header.seq_header_id_in_frame_header, Some(2));
-        assert_eq!(frame_header.starts_cvs, Some(true)); // CLK + FirstPictureInTU
-    }
-    #[test]
-    fn tile_group_prefix_non_first_without_header_stops_at_present_flag() {
-        let mut bits = Bits::default();
-        bits.raw("00");
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let prefix =
-            parse_tile_group_prefix(&mut reader, ObuType::RegularTileGroup, Some(false)).unwrap();
-        assert!(!prefix.is_first_tile_group);
-        assert!(!prefix.frame_header_present_flag);
-        assert_eq!(prefix.frame_header, None);
-        assert_eq!(prefix.consumed_bits, 2);
-    }
-    #[test]
-    fn tile_group_prefix_non_first_header_copy_is_not_parsed() {
-        let mut bits = Bits::default();
-        bits.raw("01");
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let prefix =
-            parse_tile_group_prefix(&mut reader, ObuType::RegularTileGroup, Some(false)).unwrap();
-        assert!(!prefix.is_first_tile_group);
-        assert!(prefix.frame_header_present_flag);
-        assert_eq!(prefix.frame_header, None);
-    }
-    #[test]
-    fn tile_group_prefix_eof_is_structured_error() {
-        let mut reader = BitReader::new(&[], ByteOffset::new(0));
+        let p = parse_bits(
+            |b| tbits! { b; bit(1), uvlc(0), uvlc(2) },
+            |r| parse_tile_group_prefix(r, ObuType::ClosedLoopKey, Some(true)),
+        )
+        .unwrap();
+        let fh = p.frame_header.unwrap();
+        assert_eq!(
+            (
+                p.is_first_tile_group,
+                p.frame_header_present_flag,
+                fh.cur_mfh_id.is_zero(),
+                fh.seq_header_id_in_frame_header,
+                fh.starts_cvs
+            ),
+            (true, true, true, Some(2), Some(true))
+        );
+        for (raw, expected_present, expected_bits) in [("00", false, 2), ("01", true, 2)] {
+            let p = parse_bits(
+                |b| b.raw(raw),
+                |r| parse_tile_group_prefix(r, ObuType::RegularTileGroup, Some(false)),
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    p.is_first_tile_group,
+                    p.frame_header_present_flag,
+                    p.frame_header,
+                    p.consumed_bits
+                ),
+                (false, expected_present, None, expected_bits)
+            );
+        }
         assert!(matches!(
-            parse_tile_group_prefix(&mut reader, ObuType::ClosedLoopKey, Some(true)),
+            parse_tile_group_prefix(&mut reader_at_zero(&[]), ObuType::ClosedLoopKey, Some(true)),
             Err(Error::UnexpectedEof { .. })
         ));
     }
-    fn record_bits(bit_pattern: &[u8]) -> (RecordedFrameHeaderBits, Vec<u8>) {
-        let mut bits = Bits::default();
-        for &b in bit_pattern {
-            bits.bit(b);
-        }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let recorded =
-            RecordedFrameHeaderBits::record(&mut reader, bit_pattern.len() as u64).unwrap();
-        (recorded, data)
-    }
-    #[test]
-    fn parsed_header_prefix_discards_trailing_bits() {
-        let bytes = [0x93, 0x7d, 0xff];
-        for count in 0..=24 {
-            let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
-            assert_eq!(
-                RecordedFrameHeaderBits::from_parsed_prefix(bytes.to_vec(), count),
-                RecordedFrameHeaderBits::record(&mut reader, count).unwrap()
-            );
-        }
-    }
+
     #[test]
     fn recorded_frame_header_bits_round_trips_through_copy() {
-        let pattern = [1u8, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0]; // 11 bits
-        let (recorded, copy_bytes) = record_bits(&pattern);
-        assert_eq!(recorded.num_frame_header_bits(), 11);
-        let mut reader = BitReader::new(&copy_bytes, ByteOffset::new(0));
+        let bytes = [0x93, 0x7d, 0xff];
+        for count in 0..=24 {
+            assert_eq!(
+                RecordedFrameHeaderBits::from_parsed_prefix(bytes.to_vec(), count),
+                RecordedFrameHeaderBits::record(&mut reader_at_zero(&bytes), count).unwrap()
+            );
+        }
+        let (rec, data) = record_bits("10110010110");
+        assert_eq!(rec.num_frame_header_bits(), 11);
+        let mut r = reader_at_zero(&data);
         assert_eq!(
-            parse_frame_header_copy(&mut reader, &recorded),
+            parse_frame_header_copy(&mut r, &rec),
             FrameHeaderCopyOutcome::Matches
         );
-        assert_eq!(reader.consumed_bits(), 11);
+        assert_eq!(r.consumed_bits(), 11);
+        for (buf, count) in [
+            (&[0b1010_0000u8][..], 16u64),
+            (&[][..], u64::MAX),
+            (&[0xFF; 4][..], 1u64 << 40),
+        ] {
+            assert!(matches!(
+                RecordedFrameHeaderBits::record(&mut reader_at_zero(buf), count),
+                Err(Error::UnexpectedEof { .. })
+            ));
+        }
     }
+
     #[test]
     fn frame_header_copy_reports_first_mismatch_bit() {
-        let pattern = [1u8, 0, 1, 1, 0, 0, 1, 0, 1]; // 9 bits
-        let (recorded, _) = record_bits(&pattern);
-        let mut copy = pattern;
-        copy[5] = 1;
-        let mut bits = Bits::default();
-        for &b in &copy {
-            bits.bit(b);
-        }
-        let copy_bytes = bits.into_bytes();
-        let mut reader = BitReader::new(&copy_bytes, ByteOffset::new(0));
+        let (rec, _) = record_bits("101100101");
+        let copy = bits_bytes(|b| b.raw("101101101"));
         assert_eq!(
-            parse_frame_header_copy(&mut reader, &recorded),
+            parse_frame_header_copy(&mut reader_at_zero(&copy), &rec),
             FrameHeaderCopyOutcome::Mismatch { mismatch_bit: 5 }
         );
     }
+
     #[test]
     fn frame_header_copy_reports_truncation_when_payload_short() {
-        let pattern = [1u8, 0, 1, 1, 0, 0, 1, 0, 1, 1]; // 10 bits recorded
-        let (recorded, _) = record_bits(&pattern);
-        let mut bits = Bits::default();
-        for &b in &pattern[..6] {
-            bits.bit(b);
-        }
-        let copy_bytes = bits.into_bytes();
-        let mut reader = BitReader::new(&copy_bytes, ByteOffset::new(0));
+        let (r10, _) = record_bits("1011001011");
         assert_eq!(
-            parse_frame_header_copy(&mut reader, &recorded),
+            parse_frame_header_copy(&mut reader_at_zero(&bits_bytes(|b| b.raw("101100"))), &r10),
             FrameHeaderCopyOutcome::Mismatch { mismatch_bit: 6 }
         );
-        let pattern = [1u8, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 1, 0];
-        let (recorded, _) = record_bits(&pattern);
-        let mut bits = Bits::default();
-        for &b in &pattern[..12] {
-            bits.bit(b);
-        }
-        let copy_bytes = bits.into_bytes(); // 12 bits padded to 16
-        let mut reader = BitReader::new(&copy_bytes, ByteOffset::new(0));
+        let (r20, _) = record_bits("10110010110100111010");
         assert_eq!(
-            parse_frame_header_copy(&mut reader, &recorded),
+            parse_frame_header_copy(
+                &mut reader_at_zero(&bits_bytes(|b| b.raw("101100101101"))),
+                &r20
+            ),
             FrameHeaderCopyOutcome::Mismatch { mismatch_bit: 14 }
         );
-        let mut bits = Bits::default();
-        for &b in &pattern[..8] {
-            bits.bit(b);
-        }
-        let copy_bytes = bits.into_bytes(); // exactly 1 byte = 8 bits, no pad
-        let mut reader = BitReader::new(&copy_bytes, ByteOffset::new(0));
         assert_eq!(
-            parse_frame_header_copy(&mut reader, &recorded),
+            parse_frame_header_copy(
+                &mut reader_at_zero(&bits_bytes(|b| b.raw("10110010"))),
+                &r20
+            ),
             FrameHeaderCopyOutcome::Truncated { available_bits: 8 }
         );
     }
-    #[test]
-    fn record_frame_header_bits_eof_is_structured_error() {
-        let data = [0b1010_0000u8]; // 8 bits available
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        assert!(matches!(
-            RecordedFrameHeaderBits::record(&mut reader, 16),
-            Err(Error::UnexpectedEof { .. })
-        ));
-    }
-    #[test]
-    fn record_frame_header_bits_huge_count_short_reader_is_eof_not_oom() {
-        let mut empty = BitReader::new(&[], ByteOffset::new(0));
-        assert!(matches!(
-            RecordedFrameHeaderBits::record(&mut empty, u64::MAX),
-            Err(Error::UnexpectedEof { .. })
-        ));
-        let data = [0xFFu8; 4]; // 32 bits available
-        let mut short = BitReader::new(&data, ByteOffset::new(0));
-        assert!(matches!(
-            RecordedFrameHeaderBits::record(&mut short, 1u64 << 40),
-            Err(Error::UnexpectedEof { .. })
-        ));
-    }
-    fn structure_reader(prefix_bits: u32, structure: &Bits) -> Vec<u8> {
-        let mut bits = Bits::default();
-        for _ in 0..prefix_bits {
-            bits.bit(1);
-        }
-        for &b in &structure.bits {
-            bits.bit(b);
-        }
-        bits.into_bytes()
-    }
-    #[test]
-    fn tile_group_layout_tile_bits_sums_and_caps() {
-        assert_eq!(TileGroupLayout::new(2, 1, 1, 0).tile_bits(), 1);
-        assert_eq!(TileGroupLayout::new(4, 4, 2, 2).tile_bits(), 4);
-        assert_eq!(TileGroupLayout::new(64, 64, 6, 6).tile_bits(), 12);
-        assert_eq!(TileGroupLayout::new(0, 0, 200, 200).tile_bits(), 32);
-        assert_eq!(TileGroupLayout::new(64, 64, 6, 6).num_tiles, 4096);
-    }
+
     #[test]
     fn structure_single_tile_infers_range_and_payload_boundary() {
-        let structure = Bits::default(); // no structure bits before byte_alignment
-        let data = structure_reader(1, &structure);
-        let mut data = data;
-        data.resize(4, 0);
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        reader.read_bit().unwrap();
-        let layout = TileGroupLayout::new(1, 1, 0, 0);
-        let s = parse_tile_group_structure(&mut reader, layout, 4).unwrap();
-        assert!(!s.tile_start_and_end_present_flag);
-        assert_eq!(s.tg_start, 0);
-        assert_eq!(s.tg_end, 0);
-        assert_eq!(s.outcome, TileGroupStructureOutcome::Complete);
-        assert_eq!(s.header_bytes, Some(1));
-        assert_eq!(s.payload_size, Some(3));
+        for (c, r, cl, rl, bits, tiles) in [
+            (2, 1, 1, 0, 1, 2),
+            (4, 4, 2, 2, 4, 16),
+            (64, 64, 6, 6, 12, 4096),
+            (0, 0, 200, 200, 32, 0),
+        ] {
+            let l = TileGroupLayout::new(c, r, cl, rl);
+            assert_eq!((l.tile_bits(), l.num_tiles), (bits, tiles));
+        }
+        let s = run_structure(1, |_| {}, Some(4), TileGroupLayout::new(1, 1, 0, 0), 4).unwrap();
+        assert_eq!(
+            (
+                s.tile_start_and_end_present_flag,
+                s.tg_start,
+                s.tg_end,
+                s.outcome,
+                s.header_bytes,
+                s.payload_size
+            ),
+            (
+                false,
+                0,
+                0,
+                TileGroupStructureOutcome::Complete,
+                Some(1),
+                Some(3)
+            )
+        );
     }
+
     #[test]
     fn structure_multi_tile_reads_flag_and_explicit_range() {
-        let mut structure = Bits::default();
-        crate::test_bits::tbits! { structure; bit(1), f(1, 2), f(3, 2) }
-        let mut data = structure_reader(1, &structure);
-        data.resize(8, 0);
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        reader.read_bit().unwrap(); // consume the prefix bit
-        let layout = TileGroupLayout::new(2, 2, 1, 1);
-        let s = parse_tile_group_structure(&mut reader, layout, 8).unwrap();
-        assert!(s.tile_start_and_end_present_flag);
-        assert_eq!(s.tg_start, 1);
-        assert_eq!(s.tg_end, 3);
-        assert_eq!(s.outcome, TileGroupStructureOutcome::Complete);
-        assert_eq!(s.header_bytes, Some(1));
-        assert_eq!(s.payload_size, Some(7));
+        let s = run_structure(
+            1,
+            |b| tbits! { b; bit(1), f(1, 2), f(3, 2) },
+            Some(8),
+            TileGroupLayout::new(2, 2, 1, 1),
+            8,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                s.tile_start_and_end_present_flag,
+                s.tg_start,
+                s.tg_end,
+                s.outcome,
+                s.header_bytes,
+                s.payload_size
+            ),
+            (
+                true,
+                1,
+                3,
+                TileGroupStructureOutcome::Complete,
+                Some(1),
+                Some(7)
+            )
+        );
     }
+
     #[test]
     fn structure_multi_tile_flag_zero_infers_full_range() {
-        let mut structure = Bits::default();
-        structure.bit(0);
-        let mut data = structure_reader(1, &structure);
-        data.resize(4, 0);
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        reader.read_bit().unwrap();
-        let layout = TileGroupLayout::new(2, 2, 1, 1);
-        let s = parse_tile_group_structure(&mut reader, layout, 4).unwrap();
-        assert!(!s.tile_start_and_end_present_flag);
-        assert_eq!(s.tg_start, 0);
-        assert_eq!(s.tg_end, 3);
-        assert_eq!(s.outcome, TileGroupStructureOutcome::Complete);
+        for (resize, sz, payload) in [(Some(4), 4, 3), (None, 1, 0)] {
+            let s = run_structure(
+                1,
+                |b| {
+                    b.bit(0);
+                },
+                resize,
+                TileGroupLayout::new(2, 2, 1, 1),
+                sz,
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    s.tile_start_and_end_present_flag,
+                    s.tg_start,
+                    s.tg_end,
+                    s.outcome,
+                    s.header_bytes,
+                    s.payload_size
+                ),
+                (
+                    false,
+                    0,
+                    3,
+                    TileGroupStructureOutcome::Complete,
+                    Some(1),
+                    Some(payload)
+                )
+            );
+        }
     }
+
     #[test]
     fn structure_eof_inside_range_is_truncation_preserving_facts() {
-        let mut s = Bits::default();
-        s.raw("10");
-        let data = structure_reader(6, &s); // 6 prefix + 1 flag + 1 = 8 bits = 1 byte
-        let one_byte = vec![data[0]];
-        let mut reader = BitReader::new(&one_byte, ByteOffset::new(0));
-        for _ in 0..6 {
-            reader.read_bit().unwrap(); // consume the 6 prefix bits
-        }
-        let layout = TileGroupLayout::new(2, 2, 1, 1);
-        let parsed = parse_tile_group_structure(&mut reader, layout, 1).unwrap();
-        assert!(parsed.tile_start_and_end_present_flag); // flag survived
-        assert_eq!(parsed.outcome, TileGroupStructureOutcome::Truncated);
-        assert!(parsed.header_bytes.is_none());
-        assert!(parsed.payload_size.is_none());
+        let s = run_structure(
+            6,
+            |b| b.raw("10"),
+            Some(1),
+            TileGroupLayout::new(2, 2, 1, 1),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                s.tile_start_and_end_present_flag,
+                s.outcome,
+                s.header_bytes,
+                s.payload_size
+            ),
+            (true, TileGroupStructureOutcome::Truncated, None, None)
+        );
     }
+
     #[test]
     fn structure_eof_before_flag_is_truncation() {
-        let data = vec![0b1000_0000u8]; // 1 byte; we consume all 8 bits as prefix
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        for _ in 0..8 {
-            reader.read_bit().unwrap();
-        }
-        let layout = TileGroupLayout::new(2, 2, 1, 1);
-        let parsed = parse_tile_group_structure(&mut reader, layout, 1).unwrap();
-        assert!(!parsed.tile_start_and_end_present_flag);
-        assert_eq!(parsed.tg_start, 0);
-        assert_eq!(parsed.tg_end, 3); // NumTiles - 1 default preserved
-        assert_eq!(parsed.outcome, TileGroupStructureOutcome::Truncated);
+        let s = run_structure(8, |_| {}, Some(1), TileGroupLayout::new(2, 2, 1, 1), 1).unwrap();
+        assert_eq!(
+            (
+                s.tile_start_and_end_present_flag,
+                s.tg_start,
+                s.tg_end,
+                s.outcome
+            ),
+            (false, 0, 3, TileGroupStructureOutcome::Truncated)
+        );
     }
+
     #[test]
     fn structure_nonzero_byte_alignment_pad_is_invalid() {
-        let mut bits = Bits::default();
-        bits.raw("11");
-        let mut data = bits.into_bytes();
-        data.resize(4, 0);
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        reader.read_bit().unwrap(); // consume the prefix bit; reader now at bit 1
-        let layout = TileGroupLayout::new(1, 1, 0, 0);
         assert!(matches!(
-            parse_tile_group_structure(&mut reader, layout, 4),
+            run_structure(
+                1,
+                |b| {
+                    b.bit(1);
+                },
+                Some(4),
+                TileGroupLayout::new(1, 1, 0, 0),
+                4
+            ),
             Err(Error::InvalidByteAlignment { .. })
         ));
     }
-    #[test]
-    fn structure_alignment_boundary_at_buffer_end_completes() {
-        let mut bits = Bits::default();
-        bits.raw("10");
-        let data = bits.into_bytes(); // exactly 1 byte (6 zero pad)
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        reader.read_bit().unwrap();
-        let layout = TileGroupLayout::new(2, 2, 1, 1);
-        let s = parse_tile_group_structure(&mut reader, layout, 1).unwrap();
-        assert_eq!(s.outcome, TileGroupStructureOutcome::Complete);
-        assert_eq!(s.tg_start, 0);
-        assert_eq!(s.tg_end, 3);
-        assert_eq!(s.header_bytes, Some(1));
-        assert_eq!(s.payload_size, Some(0));
-    }
-    fn le_size_field(tile_size_minus_1: u64, tile_size_bytes: u32) -> Vec<u8> {
-        (0..tile_size_bytes)
-            .map(|i| ((tile_size_minus_1 >> (i * 8)) & 0xFF) as u8)
-            .collect()
-    }
+
     #[test]
     fn framing_single_tile_takes_whole_region_no_size_field() {
-        let region = vec![0xAA; 5];
-        let framing = parse_tile_group_framing(&region, 0, 0, 1, false);
-        assert_eq!(framing.defect, None);
-        assert_eq!(framing.tiles.len(), 1);
-        let t = framing.tiles[0];
-        assert_eq!(t.tile_num, 0);
-        assert_eq!(t.size_field_offset, None);
-        assert_eq!(t.tile_data_offset, 0);
-        assert_eq!(t.tile_size, 5);
-    }
-    #[test]
-    fn framing_into_reuses_storage_and_replaces_prior_defect() {
-        let mut framing = TileGroupFraming::empty();
-        parse_tile_group_framing_into(&mut framing, &[], 0, 0, 1, false);
+        let f = parse_tile_group_framing(&[0xAA; 5], 0, 0, 1, false);
+        assert_eq!((f.defect, f.tiles.len()), (None, 1));
+        let t = f.tiles[0];
+        assert_eq!(
+            (
+                t.tile_num,
+                t.size_field_offset,
+                t.tile_data_offset,
+                t.tile_size
+            ),
+            (0, None, 0, 5)
+        );
+
+        let mut reuse = TileGroupFraming::empty();
+        parse_tile_group_framing_into(&mut reuse, &[], 0, 0, 1, false);
         assert!(matches!(
-            framing.defect,
+            reuse.defect,
             Some(TileFramingDefect::ZeroSizeTile { .. })
         ));
-        let capacity = framing.tiles.capacity();
-        parse_tile_group_framing_into(&mut framing, &[0x80], 0, 0, 1, false);
-        assert_eq!(framing.defect, None);
-        assert_eq!(framing.tiles.len(), 1);
-        assert!(framing.tiles.capacity() >= capacity);
-        parse_tile_group_framing_into(&mut framing, &[], 0, 1, 1, false);
-        assert!(matches!(
-            framing.defect,
-            Some(TileFramingDefect::SizeFieldTruncated { .. })
-        ));
-        assert!(framing.tiles.is_empty());
+        let cap = reuse.tiles.capacity();
+        parse_tile_group_framing_into(&mut reuse, &[0x80], 0, 0, 1, false);
+        assert!(reuse.defect.is_none() && reuse.tiles.len() == 1 && reuse.tiles.capacity() >= cap);
+        parse_tile_group_framing_into(&mut reuse, &[], 0, 1, 1, false);
+        assert!(
+            matches!(
+                reuse.defect,
+                Some(TileFramingDefect::SizeFieldTruncated { .. })
+            ) && reuse.tiles.is_empty()
+        );
+
+        let bounded = parse_tile_group_framing(&[], 0, u32::MAX, 1, true);
+        assert!(bounded.tiles.len() <= 4096 && bounded.tiles.capacity() <= 4096);
+        let empty = parse_tile_group_framing(&[0u8; 4], 2, 1, 1, false);
+        assert!(empty.tiles.is_empty() && empty.defect.is_none());
     }
+
     #[test]
     fn single_tile_constructor_matches_parser() {
-        let region = vec![0xAA; 5];
-        let parsed = parse_tile_group_framing(&region, 0, 0, 1, false);
-        assert_eq!(TileGroupFraming::single_tile(5), parsed);
+        assert_eq!(
+            TileGroupFraming::single_tile(5),
+            parse_tile_group_framing(&[0xAA; 5], 0, 0, 1, false)
+        );
     }
+
     #[test]
     fn single_tile_constructor_matches_parser_for_zero_size() {
         let parsed = parse_tile_group_framing(&[], 0, 0, 1, false);
@@ -1092,179 +1075,167 @@ mod tests {
         ));
         assert_eq!(TileGroupFraming::single_tile(0), parsed);
     }
+
     #[test]
     fn single_tile_first_group_structure_has_canonical_fields() {
         let s = TileGroupStructure::single_tile_first_group();
-        assert!(!s.tile_start_and_end_present_flag);
-        assert_eq!(s.tg_start, 0);
-        assert_eq!(s.tg_end, 0);
-        assert_eq!(s.outcome, TileGroupStructureOutcome::Complete);
-        assert_eq!(s.header_bytes, None);
-        assert_eq!(s.payload_size, None);
+        assert_eq!(
+            (
+                s.tile_start_and_end_present_flag,
+                s.tg_start,
+                s.tg_end,
+                s.outcome,
+                s.header_bytes,
+                s.payload_size
+            ),
+            (false, 0, 0, TileGroupStructureOutcome::Complete, None, None)
+        );
     }
+
     #[test]
     fn framing_multi_tile_records_sizes_and_offsets() {
-        let mut region = Vec::new();
-        region.extend(le_size_field(3 - 1, 2)); // tile0 tile_size_minus_1 = 2 -> tileSize 3
-        region.extend([0x10, 0x11, 0x12]); // tile0 data (3 bytes)
-        region.extend(le_size_field(2 - 1, 2)); // tile1 tile_size_minus_1 = 1 -> tileSize 2
-        region.extend([0x20, 0x21]); // tile1 data (2 bytes)
-        region.extend([0x30, 0x31, 0x32, 0x33, 0x34]); // tile2 (last) data (5 bytes)
-        assert_eq!(region.len(), 2 + 3 + 2 + 2 + 5);
-        let framing = parse_tile_group_framing(&region, 0, 2, 2, false);
-        assert_eq!(framing.defect, None);
-        assert_eq!(framing.tiles.len(), 3);
-        assert_eq!(framing.tiles[0].size_field_offset, Some(0));
-        assert_eq!(framing.tiles[0].tile_data_offset, 2);
-        assert_eq!(framing.tiles[0].tile_size, 3);
-        assert_eq!(framing.tiles[1].size_field_offset, Some(5));
-        assert_eq!(framing.tiles[1].tile_data_offset, 7);
-        assert_eq!(framing.tiles[1].tile_size, 2);
-        assert_eq!(framing.tiles[2].size_field_offset, None);
-        assert_eq!(framing.tiles[2].tile_data_offset, 9);
-        assert_eq!(framing.tiles[2].tile_size, 5);
+        let mut r = Vec::new();
+        r.extend(le_size(2, 2));
+        r.extend([0x10, 0x11, 0x12]);
+        r.extend(le_size(1, 2));
+        r.extend([0x20, 0x21, 0x30, 0x31, 0x32, 0x33, 0x34]);
+        let f = parse_tile_group_framing(&r, 0, 2, 2, false);
+        assert_eq!((f.defect, f.tiles.len()), (None, 3));
+        for (i, exp) in [(Some(0), 2, 3), (Some(5), 7, 2), (None, 9, 5)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                (
+                    f.tiles[i].size_field_offset,
+                    f.tiles[i].tile_data_offset,
+                    f.tiles[i].tile_size
+                ),
+                exp
+            );
+        }
     }
+
     #[test]
     fn framing_bridge_tiles_read_no_size_field() {
-        let region = vec![0xCC; 8];
-        let framing = parse_tile_group_framing(&region, 0, 2, 2, true);
-        assert_eq!(framing.defect, None);
-        assert_eq!(framing.tiles.len(), 3);
-        assert_eq!(framing.tiles[0].size_field_offset, None);
-        assert_eq!(framing.tiles[0].tile_size, 0);
-        assert_eq!(framing.tiles[1].size_field_offset, None);
-        assert_eq!(framing.tiles[2].size_field_offset, None);
-        assert_eq!(framing.tiles[2].tile_size, 8);
+        let f = parse_tile_group_framing(&[0xCC; 8], 0, 2, 2, true);
+        assert_eq!((f.defect, f.tiles.len()), (None, 3));
+        assert_eq!(
+            (
+                f.tiles[0].size_field_offset,
+                f.tiles[0].tile_size,
+                f.tiles[1].size_field_offset,
+                f.tiles[2].size_field_offset,
+                f.tiles[2].tile_size
+            ),
+            (None, 0, None, None, 8)
+        );
     }
+
     #[test]
     fn framing_flags_size_field_truncated() {
-        let region = vec![0x01, 0x02];
-        let framing = parse_tile_group_framing(&region, 0, 1, 3, false);
-        assert!(framing.tiles.is_empty());
+        let f = parse_tile_group_framing(&[0x01, 0x02], 0, 1, 3, false);
+        assert!(f.tiles.is_empty());
         assert_eq!(
-            framing.defect,
+            f.defect,
             Some(TileFramingDefect::SizeFieldTruncated {
                 tile_num: 0,
                 size_field_offset: 0,
-                available: 2,
+                available: 2
             })
         );
     }
+
     #[test]
     fn framing_flags_tile_size_overflows_payload() {
-        let mut region = Vec::new();
-        region.extend(le_size_field(250, 1)); // tile0 size field: tileSize = 251
-        region.extend([0u8; 5]); // 5 more bytes (far short of 251)
-        let framing = parse_tile_group_framing(&region, 0, 1, 1, false);
-        assert!(framing.tiles.is_empty());
+        let f = parse_tile_group_framing(&[250, 0, 0, 0, 0, 0], 0, 1, 1, false);
+        assert!(f.tiles.is_empty());
         assert_eq!(
-            framing.defect,
+            f.defect,
             Some(TileFramingDefect::TileSizeOverflowsPayload {
                 tile_num: 0,
                 size_field_offset: 0,
                 tile_size: 251,
                 tile_size_bytes: 1,
-                remaining: 6,
+                remaining: 6
             })
         );
     }
+
     #[test]
     fn framing_exact_fit_two_tiles_is_conformant() {
-        let mut region = Vec::new();
-        region.extend(le_size_field(2 - 1, 1)); // tile0 tileSize = 2
-        region.extend([0xA0, 0xA1]); // tile0 data
-        region.extend([0xB0]); // tile1 (last) data
-        assert_eq!(region.len(), 4);
-        let framing = parse_tile_group_framing(&region, 0, 1, 1, false);
-        assert_eq!(framing.defect, None);
-        assert_eq!(framing.tiles.len(), 2);
-        assert_eq!(framing.tiles[1].tile_size, 1); // last tile = remaining 1 byte
+        let f = parse_tile_group_framing(&[1, 0xA0, 0xA1, 0xB0], 0, 1, 1, false);
+        assert_eq!(
+            (f.defect, f.tiles.len(), f.tiles[1].tile_size),
+            (None, 2, 1)
+        );
     }
+
     #[test]
     fn framing_zero_size_last_tile_is_a_defect() {
-        let mut region = Vec::new();
-        region.extend(le_size_field(2 - 1, 1)); // tile0 tileSize = 2 -> consumes 1 + 2 = 3
-        region.extend([0xA0, 0xA1]); // tile0 data; region length == 3, last tile gets 0
-        assert_eq!(region.len(), 3);
-        let framing = parse_tile_group_framing(&region, 0, 1, 1, false);
+        let f = parse_tile_group_framing(&[1, 0xA0, 0xA1], 0, 1, 1, false);
         assert!(matches!(
-            framing.defect,
+            f.defect,
             Some(TileFramingDefect::ZeroSizeTile { tile_num: 1, .. })
         ));
-        assert_eq!(framing.tiles[1].tile_size, 0);
+        assert_eq!(f.tiles[1].tile_size, 0);
     }
+
     #[test]
     fn framing_zero_size_last_bridge_tile_is_exempt() {
-        let framing = parse_tile_group_framing(&[], 0, 0, 1, true);
-        assert_eq!(framing.defect, None);
-        assert_eq!(framing.tiles[0].tile_size, 0);
+        let f = parse_tile_group_framing(&[], 0, 0, 1, true);
+        assert_eq!((f.defect, f.tiles[0].tile_size), (None, 0));
     }
+
     #[test]
-    fn framing_huge_range_is_bounded_by_the_spec_tile_ceiling() {
-        let framing = parse_tile_group_framing(&[], 0, u32::MAX, 1, true);
-        assert!(framing.tiles.len() <= 4096);
-        assert!(framing.tiles.capacity() <= 4096);
-    }
-    #[test]
-    fn framing_empty_range_records_nothing() {
-        let framing = parse_tile_group_framing(&[0u8; 4], 2, 1, 1, false);
-        assert!(framing.tiles.is_empty());
-        assert_eq!(framing.defect, None);
-    }
-    #[test]
-    fn bru_tile_group_reads_one_tile_active_flag_per_tile_before_alignment() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(1), f(1, 2), f(3, 2), raw("101") }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
+    fn bru_tile_group_active_flags_cases() {
+        let d = bits_bytes(|b| tbits! { b; bit(1), f(1, 2), f(3, 2), raw("101") });
         let mut actives = vec![false; 9];
-        let structure = parse_tile_group_structure_with_bru(
-            &mut reader,
+        let s = parse_tile_group_structure_with_bru(
+            &mut reader_at_zero(&d),
             TileGroupLayout::new(2, 2, 1, 1),
             8,
             Some(&mut actives),
         )
         .unwrap();
-        assert_eq!(structure.outcome, TileGroupStructureOutcome::Complete);
-        assert_eq!((structure.tg_start, structure.tg_end), (1, 3));
+        assert_eq!(
+            (s.outcome, s.tg_start, s.tg_end, s.header_bytes),
+            (TileGroupStructureOutcome::Complete, 1, 3, Some(1))
+        );
         assert_eq!(actives, [true, false, true]);
-        assert_eq!(structure.header_bytes, Some(1));
-    }
-    #[test]
-    fn bru_single_tile_infers_active_without_reading() {
-        let data = [0x00];
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let mut actives = Vec::new();
-        let structure = parse_tile_group_structure_with_bru(
-            &mut reader,
+
+        let mut a1 = Vec::new();
+        let s1 = parse_tile_group_structure_with_bru(
+            &mut reader_at_zero(&[0]),
             TileGroupLayout::new(1, 1, 0, 0),
             1,
-            Some(&mut actives),
+            Some(&mut a1),
         )
         .unwrap();
-        assert_eq!(actives, [true]);
-        assert_eq!(structure.header_bytes, Some(0));
-    }
-    #[test]
-    fn bru_tile_active_flag_at_eof_is_truncation() {
-        let mut actives = Vec::new();
-        let mut reader = BitReader::new(&[0b0110_0000], ByteOffset::new(0));
-        let structure = parse_tile_group_structure_with_bru(
-            &mut reader,
+        assert_eq!((a1.as_slice(), s1.header_bytes), (&[true][..], Some(0)));
+
+        let mut a2 = Vec::new();
+        let s2 = parse_tile_group_structure_with_bru(
+            &mut reader_at_zero(&[0b0110_0000]),
             TileGroupLayout::new(16, 1, 4, 0),
             1,
-            Some(&mut actives),
+            Some(&mut a2),
         )
         .unwrap();
-        assert_eq!(structure.outcome, TileGroupStructureOutcome::Truncated);
-        assert_eq!(actives, [true, true, false, false, false, false, false]);
+        assert_eq!(
+            (s2.outcome, a2.as_slice()),
+            (
+                TileGroupStructureOutcome::Truncated,
+                &[true, true, false, false, false, false, false][..]
+            )
+        );
     }
 }
 
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::span::ByteOffset;
+    use crate::test_bits::reader_at_zero;
     use proptest::prelude::*;
     proptest! {
         #[test]
@@ -1273,55 +1244,41 @@ mod proptests {
             raw_type in 0u8..=31,
             first_picture in any::<Option<bool>>(),
         ) {
-            let obu_type = ObuType::from_raw(raw_type);
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_tile_group_prefix(&mut reader, obu_type, first_picture);
+            let _ = parse_tile_group_prefix(&mut reader_at_zero(&data), ObuType::from_raw(raw_type), first_picture);
         }
         #[test]
         fn frame_header_copy_never_panics(
-            recorded_data in proptest::collection::vec(any::<u8>(), 0..32),
+            rec_data in proptest::collection::vec(any::<u8>(), 0..32),
             copy_data in proptest::collection::vec(any::<u8>(), 0..32),
             num_bits in 0u64..=200,
         ) {
-            let mut rec_reader = BitReader::new(&recorded_data, ByteOffset::new(0));
-            if let Ok(recorded) = RecordedFrameHeaderBits::record(&mut rec_reader, num_bits) {
-                prop_assert_eq!(recorded.num_frame_header_bits(), num_bits);
-                let mut copy_reader = BitReader::new(&copy_data, ByteOffset::new(0));
-                let outcome = parse_frame_header_copy(&mut copy_reader, &recorded);
-                prop_assert!(copy_reader.consumed_bits() <= num_bits);
-                prop_assert!(copy_reader.consumed_bits() <= (copy_data.len() as u64) * 8);
-                if let FrameHeaderCopyOutcome::Truncated { available_bits } = outcome {
+            if let Ok(rec) = RecordedFrameHeaderBits::record(&mut reader_at_zero(&rec_data), num_bits) {
+                prop_assert_eq!(rec.num_frame_header_bits(), num_bits);
+                let mut r = reader_at_zero(&copy_data);
+                let out = parse_frame_header_copy(&mut r, &rec);
+                prop_assert!(r.consumed_bits() <= num_bits && r.consumed_bits() <= (copy_data.len() as u64) * 8);
+                if let FrameHeaderCopyOutcome::Truncated { available_bits } = out {
                     prop_assert!(available_bits < num_bits);
                 }
             }
-        }
-        #[test]
-        fn record_huge_count_short_reader_never_oom(
-            data in proptest::collection::vec(any::<u8>(), 0..16),
-            num_bits in (1u64 << 32)..=u64::MAX,
-        ) {
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let result = RecordedFrameHeaderBits::record(&mut reader, num_bits);
-            let is_eof = matches!(result, Err(crate::error::Error::UnexpectedEof { .. }));
+            let eof_res = RecordedFrameHeaderBits::record(
+                &mut reader_at_zero(&rec_data[..rec_data.len().min(16)]),
+                num_bits | (1u64 << 40),
+            );
+            let is_eof = matches!(eof_res, Err(crate::error::Error::UnexpectedEof { .. }));
             prop_assert!(is_eof);
         }
         #[test]
         fn parse_tile_group_structure_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..64),
-            tile_cols in 0u32..=64,
-            tile_rows in 0u32..=64,
-            cols_log2 in 0u8..=8,
-            rows_log2 in 0u8..=8,
-            sz in 0u64..=256,
+            tc in 0u32..=64, tr in 0u32..=64, cl in 0u8..=8, rl in 0u8..=8, sz in 0u64..=256,
         ) {
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let layout = TileGroupLayout::new(tile_cols, tile_rows, cols_log2, rows_log2);
-            match parse_tile_group_structure(&mut reader, layout, sz) {
-                Ok(structure) => {
-                    prop_assert!(reader.consumed_bits() <= (data.len() as u64) * 8);
-                    if structure.outcome == TileGroupStructureOutcome::Complete {
-                        prop_assert!(structure.header_bytes.is_some());
-                        prop_assert!(structure.payload_size.is_some());
+            let mut r = reader_at_zero(&data);
+            match parse_tile_group_structure(&mut r, TileGroupLayout::new(tc, tr, cl, rl), sz) {
+                Ok(s) => {
+                    prop_assert!(r.consumed_bits() <= (data.len() as u64) * 8);
+                    if s.outcome == TileGroupStructureOutcome::Complete {
+                        prop_assert!(s.header_bytes.is_some() && s.payload_size.is_some());
                     }
                 }
                 Err(crate::error::Error::InvalidByteAlignment { .. }) => {}
@@ -1331,24 +1288,16 @@ mod proptests {
         #[test]
         fn parse_tile_group_framing_never_panics(
             payload in proptest::collection::vec(any::<u8>(), 0..128),
-            tg_start in 0u32..=8,
-            tg_end in 0u32..=8,
-            tile_size_bytes in any::<u32>(),
-            is_bridge in any::<bool>(),
+            tg_start in 0u32..=8, tg_end in 0u32..=8, tile_size_bytes in any::<u32>(), is_bridge in any::<bool>(),
         ) {
-            let framing =
-                parse_tile_group_framing(&payload, tg_start, tg_end, tile_size_bytes, is_bridge);
-            let region_len = payload.len() as u64;
-            for t in &framing.tiles {
-                if let Some(sf) = t.size_field_offset {
-                    prop_assert!(sf <= region_len);
-                }
-                prop_assert!(t.tile_data_offset <= region_len);
-                prop_assert!(t.tile_size <= region_len);
-                prop_assert!(t.tile_data_offset.saturating_add(t.tile_size) <= region_len);
+            let f = parse_tile_group_framing(&payload, tg_start, tg_end, tile_size_bytes, is_bridge);
+            let len = payload.len() as u64;
+            for t in &f.tiles {
+                prop_assert!(t.size_field_offset.is_none_or(|sf| sf <= len));
+                prop_assert!(t.tile_data_offset <= len && t.tile_size <= len && t.tile_data_offset.saturating_add(t.tile_size) <= len);
             }
-            if let Some(defect) = framing.defect {
-                prop_assert!(defect.size_field_offset() <= region_len);
+            if let Some(d) = f.defect {
+                prop_assert!(d.size_field_offset() <= len);
             }
         }
     }

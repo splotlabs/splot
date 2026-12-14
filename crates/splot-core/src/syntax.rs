@@ -104,29 +104,22 @@ pub enum SyntaxValue {
     },
 }
 
-impl From<bool> for SyntaxValue {
-    fn from(v: bool) -> Self {
-        Self::Bool(v)
-    }
+macro_rules! impl_syntax_value_from {
+    ($($src:ty => $v:ident($conv:expr)),+ $(,)?) => {
+        $(impl From<$src> for SyntaxValue {
+            fn from(v: $src) -> Self {
+                Self::$v($conv(v))
+            }
+        })+
+    };
 }
 
-impl From<u8> for SyntaxValue {
-    fn from(v: u8) -> Self {
-        Self::Unsigned(u64::from(v))
-    }
-}
-
-impl From<u32> for SyntaxValue {
-    fn from(v: u32) -> Self {
-        Self::Unsigned(u64::from(v))
-    }
-}
-
-impl From<i32> for SyntaxValue {
-    fn from(v: i32) -> Self {
-        Self::Signed(i64::from(v))
-    }
-}
+impl_syntax_value_from!(
+    bool => Bool(|v| v),
+    u8 => Unsigned(u64::from),
+    u32 => Unsigned(u64::from),
+    i32 => Signed(i64::from),
+);
 
 impl fmt::Display for SyntaxValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -555,13 +548,16 @@ impl SyntaxRecorder {
         true
     }
 
+    fn record_dropped(&mut self) {
+        self.total_observed = self.total_observed.saturating_add(1);
+        if self.actual_depth > self.limits.max_depth {
+            self.depth_truncated = true;
+        }
+    }
+
     fn record_leaf(&mut self, event: SyntaxEvent) {
-        let parent_recorded = self.scope_recorded_stack.last().copied().unwrap_or(true);
-        if !parent_recorded {
-            self.total_observed = self.total_observed.saturating_add(1);
-            if self.actual_depth > self.limits.max_depth {
-                self.depth_truncated = true;
-            }
+        if !self.scope_recorded_stack.last().copied().unwrap_or(true) {
+            self.record_dropped();
             return;
         }
         if self.can_record_element() {
@@ -574,15 +570,9 @@ impl SyntaxRecorder {
 impl SyntaxObserver for SyntaxRecorder {
     fn enter_scope(&mut self, scope: ScopeKind) {
         self.actual_depth = self.actual_depth.saturating_add(1);
-        if self.actual_depth > self.max_depth_reached {
-            self.max_depth_reached = self.actual_depth;
-        }
-        let parent_recorded = self.scope_recorded_stack.last().copied().unwrap_or(true);
-        let recorded = if !parent_recorded {
-            self.total_observed = self.total_observed.saturating_add(1);
-            if self.actual_depth > self.limits.max_depth {
-                self.depth_truncated = true;
-            }
+        self.max_depth_reached = self.max_depth_reached.max(self.actual_depth);
+        let recorded = if !self.scope_recorded_stack.last().copied().unwrap_or(true) {
+            self.record_dropped();
             false
         } else if self.can_record_element() {
             self.recorded_elements = self.recorded_elements.saturating_add(1);

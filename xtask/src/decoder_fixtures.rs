@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `cargo xtask decoder-fixtures {verify,coverage}` — the decoder-output oracle harness (CONF-AVM-DECODE-ORACLE), CI-safe, no AVM. `verify` checks the manifest/taxonomy shape, fixture hashes, feature ids, and that every committed valid `.ivf` has an entry. `coverage` (re)generates the optional `docs/decoder/DECODER-ORACLE-COVERAGE.md` report. The bit-exact assertions live in `crates/splot-cli/tests/decoder_oracle.rs`.
+//! `cargo xtask decoder-fixtures {verify,coverage}` — decoder-output oracle harness (`CONF-AVM-DECODE-ORACLE`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use crate::util::{load_toml, sha256_hex};
+use crate::util::{ensure_dir, is_sha256_hex, load_toml, sha256_hex, write_bytes};
 
 const MANIFEST: &str = "tests/conformance/decoder-oracle.toml";
 const TAXONOMY: &str = "tests/conformance/decoder-oracle-coverage.toml";
@@ -59,8 +59,7 @@ fn load_fixtures(root: &Path) -> Result<(Manifest, Taxonomy)> {
             manifest.schema_version
         );
     }
-    let taxonomy: Taxonomy = load_toml(&root.join(TAXONOMY))?;
-    Ok((manifest, taxonomy))
+    Ok((manifest, load_toml(&root.join(TAXONOMY))?))
 }
 
 /// `cargo xtask decoder-fixtures verify` — metadata-integrity gate (no decode).
@@ -74,10 +73,9 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
         bail!("{TAXONOMY} has duplicate capability ids");
     }
     let vectors = root.join(&manifest.vectors_dir);
-    let mut ids: BTreeSet<&str> = BTreeSet::new();
-    let mut by_bytes = BTreeMap::new();
+    let (mut ids, mut by_bytes) = (BTreeSet::new(), BTreeMap::new());
     for fx in &manifest.fixture {
-        if !ids.insert(&fx.id) {
+        if !ids.insert(fx.id.as_str()) {
             bail!("duplicate fixture id {}", fx.id);
         }
         let first = *by_bytes.entry(fx.ivf_sha256.as_str()).or_insert(fx);
@@ -93,7 +91,7 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
             );
         }
         for h in [&fx.ivf_sha256, &fx.avm_raw_sha256] {
-            if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !is_sha256_hex(h, false) {
                 bail!("fixture {}: bad sha256 {h:?}", fx.id);
             }
         }
@@ -108,18 +106,22 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
             bail!("fixture {}: committed bytes do not match ivf_sha256", fx.id);
         }
     }
-    let mut committed: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&vectors) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("ivf")
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && !ids.contains(stem)
-            {
-                committed.push(stem.to_owned());
-            }
-        }
-    }
+    let committed: Vec<String> = std::fs::read_dir(&vectors)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            (p.extension().and_then(|x| x.to_str()) == Some("ivf"))
+                .then(|| {
+                    p.file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !ids.contains(*s))
+                        .map(str::to_owned)
+                })
+                .flatten()
+        })
+        .collect();
     if !committed.is_empty() {
         bail!("valid .ivf missing from {MANIFEST}: {committed:?}");
     }
@@ -134,12 +136,11 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
 /// `cargo xtask decoder-fixtures coverage`.
 pub(crate) fn run_coverage(root: &Path) -> Result<()> {
     let (manifest, taxonomy) = load_fixtures(root)?;
-    let rendered = render_coverage(&manifest, &taxonomy);
     let path = root.join(COVERAGE_DOC);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        ensure_dir(parent)?;
     }
-    std::fs::write(&path, &rendered).with_context(|| format!("write {}", path.display()))?;
+    write_bytes(&path, render_coverage(&manifest, &taxonomy))?;
     eprintln!("decoder-fixtures coverage: wrote {COVERAGE_DOC}");
     Ok(())
 }
@@ -154,24 +155,17 @@ fn render_coverage(manifest: &Manifest, taxonomy: &Taxonomy) -> String {
     for fixtures in by_feature.values_mut() {
         fixtures.sort_unstable();
     }
-    let mut out = String::new();
-    out.push_str("<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->\n");
-    out.push_str(
-        "<!-- SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com> -->\n\n",
-    );
-    out.push_str("# Decoder-oracle coverage\n\n");
-    let _ = writeln!(
-        out,
-        "Generated from `{MANIFEST}` + `{TAXONOMY}` by `{REGEN}`. Do not edit by hand.\n"
-    );
-    let _ = writeln!(
-        out,
-        "Corpus: {} strict fixtures. Taxonomy: {} capabilities.\n",
+    let mut out = format!(
+        "<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->\n\
+         <!-- SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com> -->\n\n\
+         # Decoder-oracle coverage\n\n\
+         Generated from `{MANIFEST}` + `{TAXONOMY}` by `{REGEN}`. Do not edit by hand.\n\n\
+         Corpus: {} strict fixtures. Taxonomy: {} capabilities.\n\n\
+         ## Capability coverage\n\n| Category | Capability | Status | Spec | Fixtures |\n|---|---|---|---|---|\n",
         manifest.fixture.len(),
         taxonomy.capability.len()
     );
     let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
-    out.push_str("## Capability coverage\n\n| Category | Capability | Status | Spec | Fixtures |\n|---|---|---|---|---|\n");
     for cap in &taxonomy.capability {
         let fixtures = by_feature
             .get(cap.id.as_str())
@@ -210,13 +204,19 @@ fn render_coverage(manifest: &Manifest, taxonomy: &Taxonomy) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn fixture_rejects_obsolete_fields() {
-        let field = concat!("sta", "tus");
         let text = format!(
-            "id = \"a\"\nfeatures = []\nivf_sha256 = \"0\"\navm_raw_sha256 = \"1\"\n{field} = \"old\"\n"
+            "id=\"a\"\nfeatures=[]\nivf_sha256=\"0\"\navm_raw_sha256=\"1\"\n{} = \"old\"\n",
+            concat!("sta", "tus")
         );
-        let error = toml::from_str::<Fixture>(&text).err().unwrap();
-        assert!(error.to_string().contains("unknown field"));
+        assert!(
+            toml::from_str::<Fixture>(&text)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("unknown field")
+        );
     }
 }

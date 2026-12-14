@@ -186,84 +186,63 @@ pub(super) fn parse_dependency_maps<O: SyntaxObserver>(
 ) -> Result<DependencyMaps> {
     let mut mlayer_dependency_map = MLayerDependencyMap::default_for(max_mlayer_id);
     let mut tlayer_dependency_map = TLayerDependencyMap::default_for(max_tlayer_id, max_mlayer_id);
-    let mut mlayer_dependency_present_flag = false;
-    if max_mlayer_id.get() > 0 {
-        mlayer_dependency_present_flag = sr.read_flag("mlayer_dependency_present_flag")?;
-        if mlayer_dependency_present_flag {
-            for curr_layer in 1..=max_mlayer_id.get() {
-                sr.in_loop_item("curr_layer", usize::from(curr_layer), |sr| {
-                    for ref_layer in (0..=curr_layer).rev() {
-                        let bit = sr.in_loop_item("ref_layer", usize::from(ref_layer), |sr| {
-                            sr.read_flag("mlayer_dependency_map")
-                        })?;
-                        mlayer_dependency_map.set(curr_layer, ref_layer, bit);
-                    }
-                    Ok(())
-                })?;
-            }
+    let mlayer_dependency_present_flag = sr.read_flag_or(
+        max_mlayer_id.get() > 0,
+        "mlayer_dependency_present_flag",
+        "max_mlayer_id == 0",
+        false,
+    )?;
+    if mlayer_dependency_present_flag {
+        for curr_layer in 1..=max_mlayer_id.get() {
+            sr.in_loop_item("curr_layer", usize::from(curr_layer), |sr| {
+                for ref_layer in (0..=curr_layer).rev() {
+                    let bit = sr.in_loop_item("ref_layer", usize::from(ref_layer), |sr| {
+                        sr.read_flag("mlayer_dependency_map")
+                    })?;
+                    mlayer_dependency_map.set(curr_layer, ref_layer, bit);
+                }
+                Ok(())
+            })?;
         }
-    } else {
-        sr.inferred_bool(
-            "mlayer_dependency_present_flag",
+    }
+    let tlayer_dependency_present_flag = sr.read_flag_or(
+        max_tlayer_id.get() > 0,
+        "tlayer_dependency_present_flag",
+        "max_tlayer_id == 0",
+        false,
+    )?;
+    let mut multi_tlayer_dependency_map_present_flag = false;
+    if tlayer_dependency_present_flag {
+        multi_tlayer_dependency_map_present_flag = sr.read_flag_or(
+            max_mlayer_id.get() > 0,
+            "multi_tlayer_dependency_map_present_flag",
             "max_mlayer_id == 0",
             false,
-        );
-    }
-    let mut tlayer_dependency_present_flag = false;
-    let mut multi_tlayer_dependency_map_present_flag = false;
-    if max_tlayer_id.get() > 0 {
-        tlayer_dependency_present_flag = sr.read_flag("tlayer_dependency_present_flag")?;
-        if tlayer_dependency_present_flag {
-            multi_tlayer_dependency_map_present_flag = sr.read_flag_or(
-                max_mlayer_id.get() > 0,
-                "multi_tlayer_dependency_map_present_flag",
-                "max_mlayer_id == 0",
-                false,
-            )?;
-            for m_layer in 0..=max_mlayer_id.get() {
-                sr.in_loop_item("m_layer", usize::from(m_layer), |sr| {
-                    for curr_tlayer in 1..=max_tlayer_id.get() {
-                        sr.in_loop_item("curr_tlayer", usize::from(curr_tlayer), |sr| {
-                            for ref_tlayer in (0..=curr_tlayer).rev() {
-                                if multi_tlayer_dependency_map_present_flag || m_layer == 0 {
-                                    let bit = sr.in_loop_item(
-                                        "ref_tlayer",
-                                        usize::from(ref_tlayer),
-                                        |sr| sr.read_flag("tlayer_dependency_map"),
-                                    )?;
-                                    tlayer_dependency_map.set(
-                                        m_layer,
-                                        curr_tlayer,
-                                        ref_tlayer,
-                                        bit,
-                                    );
-                                } else {
-                                    let bit = tlayer_dependency_map.depends_on(
-                                        EmbeddedLayerId::from_bits(0),
-                                        TemporalLayerId::from_bits(curr_tlayer),
-                                        TemporalLayerId::from_bits(ref_tlayer),
-                                    );
-                                    tlayer_dependency_map.set(
-                                        m_layer,
-                                        curr_tlayer,
-                                        ref_tlayer,
-                                        bit,
-                                    );
-                                }
-                            }
-                            Ok(())
-                        })?;
-                    }
-                    Ok(())
-                })?;
-            }
+        )?;
+        for m_layer in 0..=max_mlayer_id.get() {
+            sr.in_loop_item("m_layer", usize::from(m_layer), |sr| {
+                for curr_tlayer in 1..=max_tlayer_id.get() {
+                    sr.in_loop_item("curr_tlayer", usize::from(curr_tlayer), |sr| {
+                        for ref_tlayer in (0..=curr_tlayer).rev() {
+                            let bit = if multi_tlayer_dependency_map_present_flag || m_layer == 0 {
+                                sr.in_loop_item("ref_tlayer", usize::from(ref_tlayer), |sr| {
+                                    sr.read_flag("tlayer_dependency_map")
+                                })?
+                            } else {
+                                tlayer_dependency_map.depends_on(
+                                    EmbeddedLayerId::from_bits(0),
+                                    TemporalLayerId::from_bits(curr_tlayer),
+                                    TemporalLayerId::from_bits(ref_tlayer),
+                                )
+                            };
+                            tlayer_dependency_map.set(m_layer, curr_tlayer, ref_tlayer, bit);
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })?;
         }
-    } else {
-        sr.inferred_bool(
-            "tlayer_dependency_present_flag",
-            "max_tlayer_id == 0",
-            false,
-        );
     }
     Ok(DependencyMaps {
         mlayer_dependency_present_flag,

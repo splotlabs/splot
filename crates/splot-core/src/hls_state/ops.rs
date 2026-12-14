@@ -199,18 +199,13 @@ impl<T> OpsStore<T> {
                 *self.local_reset_generation.entry(xlayer).or_default() += 1;
                 self.by_xlayer.remove(&xlayer);
             }
-            if let Some(record) = record {
-                self.by_xlayer
-                    .entry(xlayer)
-                    .or_default()
-                    .insert(ops_id, record);
-            }
-        } else if let Some(record) = record {
+        }
+        if let Some(record) = record {
             self.by_xlayer
                 .entry(xlayer)
                 .or_default()
                 .insert(ops_id, record);
-        } else {
+        } else if !reset_flag {
             *self
                 .targeted_reset_generation
                 .entry((xlayer, ops_id))

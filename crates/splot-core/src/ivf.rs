@@ -488,176 +488,133 @@ pub(crate) fn short_frame_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn header_bytes() -> Vec<u8> {
         let mut bytes = Vec::new();
         write_ivf_header(&mut bytes, &IvfHeader::new(*b"AV02", 1920, 1080, 24, 1, 1)).unwrap();
         bytes
     }
-    #[test]
-    fn parses_valid_header() {
-        let header = parse_ivf_header(&header_bytes()).unwrap();
-        assert_eq!(header.version, 0);
-        assert_eq!(header.header_len, IVF_HEADER_SIZE);
-        assert_eq!(header.fourcc, *b"AV02");
-        assert_eq!(header.width, 1920);
-        assert_eq!(header.height, 1080);
-        assert_eq!(header.timebase_denominator, 24);
-        assert_eq!(header.timebase_numerator, 1);
-        assert_eq!(header.frame_count, 1);
-    }
-    #[test]
-    fn invalid_signature_is_error() {
-        let mut bytes = header_bytes();
-        bytes[0..4].copy_from_slice(b"FIKD");
-        assert!(matches!(
-            parse_ivf_header(&bytes),
-            Err(IvfError::InvalidSignature { signature, .. }) if signature == *b"FIKD"
-        ));
-    }
-    #[test]
-    fn truncated_header_is_error() {
-        assert!(matches!(
-            parse_ivf_header(&header_bytes()[..20]),
-            Err(IvfError::TruncatedHeader {
-                offset,
-                needed: 12
-            }) if offset == ByteOffset::new(20)
-        ));
-    }
-    #[test]
-    fn short_header_length_is_error() {
-        let mut bytes = header_bytes();
-        bytes[6..8].copy_from_slice(&31u16.to_le_bytes());
-        assert!(matches!(
-            parse_ivf_header(&bytes),
-            Err(IvfError::InvalidHeaderLength {
-                offset,
-                header_len: 31
-            }) if offset == ByteOffset::new(6)
-        ));
-    }
-    #[test]
-    fn parses_frame_payload_and_offsets() {
-        let mut bytes = header_bytes();
-        write_ivf_frame(&mut bytes, 7, &[0x01, 0x08]).unwrap();
-        let parsed = parse_ivf_partial(&bytes);
-        assert!(parsed.error.is_none());
-        assert_eq!(parsed.warnings, Vec::new());
-        assert_eq!(parsed.frames.len(), 1);
-        let frame = parsed.frames[0];
-        assert_eq!(frame.index, 0);
-        assert_eq!(frame.header_offset, ByteOffset::new(32));
-        assert_eq!(frame.payload_offset, ByteOffset::new(44));
-        assert_eq!(frame.size, 2);
-        assert_eq!(frame.pts, 7);
-        assert_eq!(frame.payload, &[0x01, 0x08]);
-    }
-    #[test]
-    fn trailing_partial_frame_header_after_prefix_is_warning() {
-        let mut bytes = header_bytes();
-        write_ivf_frame(&mut bytes, 0, &[0x01, 0x08]).unwrap();
-        bytes.extend_from_slice(&[0x05, 0x00]);
-        let parsed = parse_ivf_partial(&bytes);
-        assert_eq!(parsed.frames.len(), 1);
-        assert_eq!(parsed.error, None);
-        assert_eq!(
-            parsed.warnings,
-            vec![IvfWarning::TrailingPartialFrameHeader {
-                frame_index: 1,
-                offset: ByteOffset::new(bytes.len() as u64),
-                needed: 10,
-            }]
-        );
-    }
-    #[test]
-    fn cursor_consumes_a_trailing_warning_only_once() {
-        let mut bytes = header_bytes();
-        write_ivf_frame(&mut bytes, 0, &[]).unwrap();
-        bytes.push(5);
-        let mut cursor = IvfFrameCursor::new(&bytes, parse_ivf_header(&bytes).unwrap());
-        assert!(matches!(
-            cursor.next_frame_record(),
-            Ok(IvfFrameRead::Frame(_))
-        ));
-        assert!(cursor.has_remaining());
-        assert!(matches!(
-            cursor.next_frame_record(),
-            Ok(IvfFrameRead::Warning(_))
-        ));
-        assert!(!cursor.has_remaining());
-        assert_eq!(cursor.next_frame_record(), Ok(IvfFrameRead::End));
-    }
 
     #[test]
-    fn truncated_initial_frame_header_is_error() {
+    fn ivf_header_frames_warnings_and_errors() {
+        let h = parse_ivf_header(&header_bytes()).unwrap();
+        assert_eq!(
+            (
+                h.version,
+                h.header_len,
+                h.fourcc,
+                h.width,
+                h.height,
+                h.timebase_denominator,
+                h.timebase_numerator,
+                h.frame_count
+            ),
+            (0, IVF_HEADER_SIZE, *b"AV02", 1920, 1080, 24, 1, 1)
+        );
+
+        let mut bad_sig = header_bytes();
+        bad_sig[0..4].copy_from_slice(b"FIKD");
+        assert!(
+            matches!(parse_ivf_header(&bad_sig), Err(IvfError::InvalidSignature { signature, .. }) if signature == *b"FIKD")
+        );
+        assert!(
+            matches!(parse_ivf_header(&header_bytes()[..20]), Err(IvfError::TruncatedHeader { offset, needed: 12 }) if offset == ByteOffset::new(20))
+        );
+        let mut short_len = header_bytes();
+        short_len[6..8].copy_from_slice(&31u16.to_le_bytes());
+        assert!(
+            matches!(parse_ivf_header(&short_len), Err(IvfError::InvalidHeaderLength { offset, header_len: 31 }) if offset == ByteOffset::new(6))
+        );
+
         let mut bytes = header_bytes();
-        bytes.extend_from_slice(&[0x05, 0x00]);
-        let parsed = parse_ivf_partial(&bytes);
-        assert_eq!(parsed.frames.len(), 0);
-        assert_eq!(parsed.warnings, Vec::new());
-        assert!(matches!(
-            parsed.error,
-            Some(IvfError::TruncatedFrameHeader {
-                frame_index: 0,
-                offset,
-                needed: 10
-            }) if offset == ByteOffset::new(bytes.len() as u64)
-        ));
-    }
-    #[test]
-    fn frame_cursor_retry_preserves_truncated_initial_frame_header_error() {
-        let mut bytes = header_bytes();
-        bytes.extend_from_slice(&[0x05, 0x00]);
-        let header = parse_ivf_header(&bytes).unwrap();
-        let mut cursor = IvfFrameCursor::new(&bytes, header);
-        let first = cursor.next_frame_record();
-        let second = cursor.next_frame_record();
-        assert_eq!(first, second);
-        assert!(matches!(
-            first,
-            Err(IvfError::TruncatedFrameHeader {
-                frame_index: 0,
-                offset,
-                needed: 10
-            }) if offset == ByteOffset::new(bytes.len() as u64)
-        ));
-    }
-    #[test]
-    fn truncated_frame_payload_keeps_prefix() {
-        let mut bytes = header_bytes();
-        write_ivf_frame(&mut bytes, 0, &[0x01, 0x08]).unwrap();
-        bytes.extend_from_slice(&5u32.to_le_bytes());
-        bytes.extend_from_slice(&3u64.to_le_bytes());
-        bytes.extend_from_slice(&[0x01, 0x08]);
-        let parsed = parse_ivf_partial(&bytes);
-        assert_eq!(parsed.frames.len(), 1);
-        assert!(matches!(
-            parsed.error,
-            Some(IvfError::TruncatedFramePayload {
+        write_ivf_frame(&mut bytes, 7, &[0x01, 0x08]).unwrap();
+        let p = parse_ivf_partial(&bytes);
+        assert!(p.error.is_none() && p.warnings.is_empty() && p.frames.len() == 1);
+        let f = p.frames[0];
+        assert_eq!(
+            (
+                f.index,
+                f.header_offset,
+                f.payload_offset,
+                f.size,
+                f.pts,
+                f.payload
+            ),
+            (
+                0,
+                ByteOffset::new(32),
+                ByteOffset::new(44),
+                2,
+                7,
+                &[0x01u8, 0x08][..]
+            )
+        );
+
+        let mut warn = header_bytes();
+        write_ivf_frame(&mut warn, 0, &[0x01, 0x08]).unwrap();
+        warn.extend_from_slice(&[0x05, 0x00]);
+        let pw = parse_ivf_partial(&warn);
+        assert!(pw.frames.len() == 1 && pw.error.is_none());
+        assert_eq!(
+            pw.warnings,
+            vec![IvfWarning::TrailingPartialFrameHeader {
                 frame_index: 1,
-                offset,
-                size: 5,
-                remaining: 2
-            }) if offset == ByteOffset::new(bytes.len() as u64)
-        ));
-    }
-    #[test]
-    fn writer_round_trips() {
-        let mut bytes = Vec::new();
-        let header = IvfHeader::new(*b"AV02", 16, 16, 30, 1, 1);
-        write_ivf_header(&mut bytes, &header).unwrap();
-        write_ivf_frame(&mut bytes, 9, &[0x01, 0x08]).unwrap();
-        let parsed = parse_ivf_partial(&bytes);
-        assert_eq!(parsed.header, Some(header));
-        assert_eq!(parsed.frames[0].pts, 9);
-        assert_eq!(parsed.frames[0].payload, &[0x01, 0x08]);
-    }
-    #[test]
-    fn parsers_never_panic_on_short_inputs() {
+                offset: ByteOffset::new(warn.len() as u64),
+                needed: 10
+            }]
+        );
+
+        let mut cur_bytes = header_bytes();
+        write_ivf_frame(&mut cur_bytes, 0, &[]).unwrap();
+        cur_bytes.push(5);
+        let mut cur = IvfFrameCursor::new(&cur_bytes, parse_ivf_header(&cur_bytes).unwrap());
+        assert!(
+            matches!(cur.next_frame_record(), Ok(IvfFrameRead::Frame(_))) && cur.has_remaining()
+        );
+        assert!(
+            matches!(cur.next_frame_record(), Ok(IvfFrameRead::Warning(_))) && !cur.has_remaining()
+        );
+        assert_eq!(cur.next_frame_record(), Ok(IvfFrameRead::End));
+
+        let mut trunc_init = header_bytes();
+        trunc_init.extend_from_slice(&[0x05, 0x00]);
+        let pt = parse_ivf_partial(&trunc_init);
+        assert!(pt.frames.is_empty() && pt.warnings.is_empty());
+        assert!(
+            matches!(pt.error, Some(IvfError::TruncatedFrameHeader { frame_index: 0, offset, needed: 10 }) if offset == ByteOffset::new(trunc_init.len() as u64))
+        );
+        let mut retry = IvfFrameCursor::new(&trunc_init, parse_ivf_header(&trunc_init).unwrap());
+        let first = retry.next_frame_record();
+        assert_eq!(first, retry.next_frame_record());
+        assert!(
+            matches!(first, Err(IvfError::TruncatedFrameHeader { frame_index: 0, offset, needed: 10 }) if offset == ByteOffset::new(trunc_init.len() as u64))
+        );
+
+        let mut trunc_pay = header_bytes();
+        write_ivf_frame(&mut trunc_pay, 0, &[0x01, 0x08]).unwrap();
+        trunc_pay.extend_from_slice(&5u32.to_le_bytes());
+        trunc_pay.extend_from_slice(&3u64.to_le_bytes());
+        trunc_pay.extend_from_slice(&[0x01, 0x08]);
+        let pp = parse_ivf_partial(&trunc_pay);
+        assert_eq!(pp.frames.len(), 1);
+        assert!(
+            matches!(pp.error, Some(IvfError::TruncatedFramePayload { frame_index: 1, offset, size: 5, remaining: 2 }) if offset == ByteOffset::new(trunc_pay.len() as u64))
+        );
+
+        let mut rt = Vec::new();
+        let hdr = IvfHeader::new(*b"AV02", 16, 16, 30, 1, 1);
+        write_ivf_header(&mut rt, &hdr).unwrap();
+        write_ivf_frame(&mut rt, 9, &[0x01, 0x08]).unwrap();
+        let prt = parse_ivf_partial(&rt);
+        assert_eq!(
+            (prt.header, prt.frames[0].pts, prt.frames[0].payload),
+            (Some(hdr), 9, &[0x01u8, 0x08][..])
+        );
+
         for len in 0..IVF_HEADER_SIZE {
-            let bytes = vec![0; usize::from(len)];
-            let _ = parse_ivf_header(&bytes);
-            let _ = parse_ivf_partial(&bytes);
+            let zeros = vec![0; usize::from(len)];
+            let _ = parse_ivf_header(&zeros);
+            let _ = parse_ivf_partial(&zeros);
         }
     }
 }

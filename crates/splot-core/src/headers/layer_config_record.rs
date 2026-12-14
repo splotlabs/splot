@@ -281,13 +281,27 @@ pub(crate) fn parse_layer_config_record_with_reader<O: SyntaxObserver>(
     })
 }
 
+fn read_atlas_or_reserved_3bits<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    present: bool,
+    atlas_name: &'static str,
+    absent_reason: &'static str,
+    reserved_name: &'static str,
+) -> Result<(Option<u8>, u8)> {
+    if present {
+        Ok((Some(sr.read_bits_u8(atlas_name, 3)?), 0))
+    } else {
+        sr.absent(atlas_name, absent_reason);
+        Ok((None, sr.read_bits_u8(reserved_name, 3)?))
+    }
+}
+
 fn parse_lcr_global_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<LcrGlobalInfo> {
     sr.in_struct("lcr_global_info", Some("5.8.1"), |sr| {
         let global_config_record_id = sr.read_bits_u8("lcr_global_config_record_id", 3)?;
         let xlayer_map = sr.read_bits("lcr_xlayer_map", 31)?;
-        let xlayer_count = (xlayer_map & 0x7FFF_FFFF).count_ones() as usize;
         let aggregate_info_present = sr.read_flag("lcr_aggregate_info_present_flag")?;
         let seq_ptl_info_present = sr.read_flag("lcr_seq_profile_tier_level_info_present_flag")?;
         let global_payload_present = sr.read_flag("lcr_global_payload_present_flag")?;
@@ -296,57 +310,39 @@ fn parse_lcr_global_info<O: SyntaxObserver>(
         let global_purpose_id = sr.read_bits_u8("lcr_global_purpose_id", 7)?;
         let doh_constraint_flag = sr.read_flag("lcr_doh_constraint_flag")?;
         let enforce_tile_alignment_flag = sr.read_flag("lcr_enforce_tile_alignment_flag")?;
-        let (global_atlas_id, reserved_zero_3bits) = if global_atlas_id_present {
-            (Some(sr.read_bits_u8("lcr_global_atlas_id", 3)?), 0)
-        } else {
-            sr.absent("lcr_global_atlas_id", "!lcr_global_atlas_id_present_flag");
-            (None, sr.read_bits_u8("lcr_global_reserved_zero_3bits", 3)?)
-        };
+        let (global_atlas_id, reserved_zero_3bits) = read_atlas_or_reserved_3bits(
+            sr,
+            global_atlas_id_present,
+            "lcr_global_atlas_id",
+            "!lcr_global_atlas_id_present_flag",
+            "lcr_global_reserved_zero_3bits",
+        )?;
         let reserved_zero_5bits = sr.read_bits_u8("lcr_global_reserved_zero_5bits", 5)?;
-        let aggregate_info = if aggregate_info_present {
-            Some(parse_lcr_aggregate_info(sr)?)
-        } else {
-            None
-        };
-        let mut seq_ptl_infos = if seq_ptl_info_present {
-            Vec::with_capacity(xlayer_count)
-        } else {
-            Vec::new()
-        };
-        if seq_ptl_info_present {
-            for xlayer in 0u8..31 {
-                if xlayer_map & (1u32 << u32::from(xlayer)) == 0 {
-                    continue;
-                }
-                let info = sr.in_loop_item("xlayer", usize::from(xlayer), |sr| {
-                    parse_lcr_seq_profile_tier_level_info(sr, xlayer)
-                })?;
-                seq_ptl_infos.push(info);
-            }
-        }
-        let mut payloads = if global_payload_present {
-            Vec::with_capacity(xlayer_count)
+        let aggregate_info = sr.read_if(aggregate_info_present, parse_lcr_aggregate_info)?;
+        let seq_ptl_infos = if seq_ptl_info_present {
+            sr.read_mask_vec(
+                "xlayer",
+                xlayer_map,
+                31,
+                parse_lcr_seq_profile_tier_level_info,
+            )?
         } else {
             Vec::new()
         };
-        if global_payload_present {
-            for xlayer in 0u8..31 {
-                if xlayer_map & (1u32 << u32::from(xlayer)) == 0 {
-                    continue;
-                }
-                let payload = sr.in_loop_item("xlayer", usize::from(xlayer), |sr| {
-                    let data_size = sr.read_leb128("lcr_data_size")?;
-                    parse_lcr_global_payload(
-                        sr,
-                        xlayer,
-                        data_size,
-                        dependent_xlayers_flag,
-                        global_atlas_id_present,
-                    )
-                })?;
-                payloads.push(payload);
-            }
-        }
+        let payloads = if global_payload_present {
+            sr.read_mask_vec("xlayer", xlayer_map, 31, |sr, xlayer| {
+                let data_size = sr.read_leb128("lcr_data_size")?;
+                parse_lcr_global_payload(
+                    sr,
+                    xlayer,
+                    data_size,
+                    dependent_xlayers_flag,
+                    global_atlas_id_present,
+                )
+            })?
+        } else {
+            Vec::new()
+        };
         Ok(LcrGlobalInfo {
             global_config_record_id,
             xlayer_map,
@@ -378,17 +374,16 @@ fn parse_lcr_local_info<O: SyntaxObserver>(
         let profile_tier_level_info_present =
             sr.read_flag("lcr_profile_tier_level_info_present_flag")?;
         let local_atlas_id_present = sr.read_flag("lcr_local_atlas_id_present_flag")?;
-        let seq_ptl_info = if profile_tier_level_info_present {
-            Some(parse_lcr_seq_profile_tier_level_info(sr, xlayer_id.get())?)
-        } else {
-            None
-        };
-        let (local_atlas_id, reserved_zero_3bits) = if local_atlas_id_present {
-            (Some(sr.read_bits_u8("lcr_local_atlas_id", 3)?), 0)
-        } else {
-            sr.absent("lcr_local_atlas_id", "!lcr_local_atlas_id_present_flag");
-            (None, sr.read_bits_u8("lcr_local_reserved_zero_3bits", 3)?)
-        };
+        let seq_ptl_info = sr.read_if(profile_tier_level_info_present, |sr| {
+            parse_lcr_seq_profile_tier_level_info(sr, xlayer_id.get())
+        })?;
+        let (local_atlas_id, reserved_zero_3bits) = read_atlas_or_reserved_3bits(
+            sr,
+            local_atlas_id_present,
+            "lcr_local_atlas_id",
+            "!lcr_local_atlas_id_present_flag",
+            "lcr_local_reserved_zero_3bits",
+        )?;
         let reserved_zero_5bits = sr.read_bits_u8("lcr_local_reserved_zero_5bits", 5)?;
         let xlayer_info = parse_lcr_xlayer_info(sr, false, local_atlas_id_present)?;
         Ok(LcrLocalInfo {
@@ -456,11 +451,10 @@ fn parse_lcr_global_payload<O: SyntaxObserver>(
 ) -> Result<LcrGlobalPayload> {
     sr.in_struct("lcr_global_payload", Some("5.8.5"), |sr| {
         let start_bits = sr.consumed_bits();
-        let num_dependent_xlayer_map = if dependent_xlayers_flag && xlayer_id > 0 {
-            Some(sr.read_bits("lcr_num_dependent_xlayer_map", u32::from(xlayer_id))?)
-        } else {
-            None
-        };
+        let num_dependent_xlayer_map = sr
+            .read_if(dependent_xlayers_flag && xlayer_id > 0, |sr| {
+                sr.read_bits("lcr_num_dependent_xlayer_map", u32::from(xlayer_id))
+            })?;
         let xlayer_info = parse_lcr_xlayer_info(sr, true, global_atlas_id_present)?;
         let parsed_bits = sr.consumed_bits().saturating_sub(start_bits);
         let total_bits = u64::from(data_size).saturating_mul(8);
@@ -470,7 +464,7 @@ fn parse_lcr_global_payload<O: SyntaxObserver>(
                 bit_offset: sr.bit_offset(),
                 kind: LayerConfigRecordErrorKind::PayloadSizeOverflow,
             };
-            return sr.fail(sr.rel_bit(), None, err);
+            return sr.fail_here(None, err);
         }
         let remaining_payload_bits = total_bits - parsed_bits;
         if remaining_payload_bits > sr.remaining_bits() {
@@ -479,18 +473,15 @@ fn parse_lcr_global_payload<O: SyntaxObserver>(
                 offset: sr.byte_offset(),
                 needed: usize::try_from(deficit.div_ceil(8)).unwrap_or(usize::MAX),
             };
-            return sr.fail(sr.rel_bit(), Some("lcr_remaining_payload_bit"), err);
+            return sr.fail_here(Some("lcr_remaining_payload_bit"), err);
         }
         if remaining_payload_bits > 0 {
             let rem_start = sr.rel_bit();
             let mut left = remaining_payload_bits;
-            while left >= 32 {
-                sr.reader_mut().read_bits(32)?;
-                left -= 32;
-            }
-            if left > 0 {
-                sr.reader_mut()
-                    .read_bits(u32::try_from(left).unwrap_or(0))?;
+            while left > 0 {
+                let step = u32::try_from(left.min(32)).unwrap_or(32);
+                sr.reader_mut().read_bits(step)?;
+                left -= u64::from(step);
             }
             sr.emit_read(
                 "lcr_remaining_payload_bit",
@@ -519,22 +510,14 @@ fn parse_lcr_xlayer_info<O: SyntaxObserver>(
         let xlayer_purpose_present = sr.read_flag("lcr_xlayer_purpose_present_flag")?;
         let xlayer_color_info_present = sr.read_flag("lcr_xlayer_color_info_present_flag")?;
         let embedded_layer_info_present = sr.read_flag("lcr_embedded_layer_info_present_flag")?;
-        let rep_info = if rep_info_present {
-            Some(parse_lcr_rep_info(sr)?)
-        } else {
-            None
-        };
+        let rep_info = sr.read_if(rep_info_present, parse_lcr_rep_info)?;
         let purpose_id = sr.read_opt_bits_u8(
             xlayer_purpose_present,
             "lcr_purpose_id",
             7,
             "!lcr_xlayer_purpose_present_flag",
         )?;
-        let color_info = if xlayer_color_info_present {
-            Some(parse_lcr_xlayer_color_info(sr)?)
-        } else {
-            None
-        };
+        let color_info = sr.read_if(xlayer_color_info_present, parse_lcr_xlayer_color_info)?;
         sr.byte_align_zero()?;
         let (embedded_layer_info, xlayer_atlas) = if embedded_layer_info_present {
             (
@@ -607,23 +590,15 @@ fn parse_lcr_xlayer_color_info<O: SyntaxObserver>(
 ) -> Result<LcrXlayerColorInfo> {
     sr.in_struct("lcr_xlayer_color_info", Some("5.8.9"), |sr| {
         let color_description_idc = sr.read_rg("lcr_color_description_idc", 2)?;
-        let primaries = if color_description_idc == 0 {
-            Some((
-                sr.read_bits_u8("lcr_color_primaries", 8)?,
-                sr.read_bits_u8("lcr_transfer_characteristics", 8)?,
-                sr.read_bits_u8("lcr_matrix_coefficients", 8)?,
-            ))
-        } else {
-            sr.absents(
-                "lcr_color_description_idc != 0",
-                &[
-                    "lcr_color_primaries",
-                    "lcr_transfer_characteristics",
-                    "lcr_matrix_coefficients",
-                ],
-            );
-            None
-        };
+        let primaries = sr.read_rgb_u8(
+            color_description_idc == 0,
+            "lcr_color_description_idc != 0",
+            [
+                "lcr_color_primaries",
+                "lcr_transfer_characteristics",
+                "lcr_matrix_coefficients",
+            ],
+        )?;
         let full_range_flag = sr.read_flag("lcr_full_range_flag")?;
         Ok(LcrXlayerColorInfo {
             color_description_idc,
@@ -639,76 +614,63 @@ fn parse_lcr_embedded_layer_info<O: SyntaxObserver>(
 ) -> Result<LcrEmbeddedLayerInfo> {
     sr.in_struct("lcr_embedded_layer_info", Some("5.8.8"), |sr| {
         let mlayer_map = sr.read_bits_u8("lcr_mlayer_map", 8)?;
-        let mut layers = Vec::with_capacity(mlayer_map.count_ones() as usize);
-        for j in 0u8..8 {
-            if mlayer_map & (1u8 << j) == 0 {
-                continue;
-            }
-            let layer = sr.in_loop_item("mlayer", usize::from(j), |sr| {
-                let tlayer_map = sr.read_bits_u8("lcr_tlayer_map", MAX_NUM_TLAYERS)?;
-                let (atlas_segment_id, priority_order, rendering_method) = if atlas_segment_present
-                {
-                    (
-                        Some(sr.read_bits_u8("lcr_atlas_segment_id", 8)?),
-                        Some(sr.read_bits_u8("lcr_priority_order", 8)?),
-                        Some(sr.read_bits_u8("lcr_rendering_method", 8)?),
-                    )
-                } else {
-                    (None, None, None)
-                };
-                let layer_type = sr.read_bits_u8("lcr_layer_type", 8)?;
-                let auxiliary_type = sr.read_opt_bits_u8(
-                    layer_type == AUX_LAYER,
-                    "lcr_auxiliary_type",
-                    8,
-                    "lcr_layer_type != AUX_LAYER",
-                )?;
-                let view_type = sr.read_bits_u8("lcr_view_type", 8)?;
-                let view_id = sr.read_opt_bits_u8(
-                    view_type == VIEW_EXPLICIT,
-                    "lcr_view_id",
-                    8,
-                    "lcr_view_type != VIEW_EXPLICIT",
-                )?;
-                let dependent_layer_map = if j > 0 {
-                    Some(sr.read_bits("lcr_dependent_layer_map", u32::from(j))?)
-                } else {
-                    sr.absent("lcr_dependent_layer_map", "j == 0");
-                    None
-                };
-                let same_sh_max_resolution_flag =
-                    sr.read_flag("lcr_same_sh_max_resolution_flag")?;
-                let (max_expected_width, max_expected_height) = if same_sh_max_resolution_flag {
-                    sr.absents(
-                        "lcr_same_sh_max_resolution_flag",
-                        &["lcr_max_expected_width", "lcr_max_expected_height"],
-                    );
-                    (None, None)
-                } else {
-                    (
-                        Some(sr.read_uvlc("lcr_max_expected_width")?),
-                        Some(sr.read_uvlc("lcr_max_expected_height")?),
-                    )
-                };
-                sr.byte_align_zero()?;
-                Ok(LcrEmbeddedLayer {
-                    mlayer_index: j,
-                    tlayer_map,
-                    atlas_segment_id,
-                    priority_order,
-                    rendering_method,
-                    layer_type,
-                    auxiliary_type,
-                    view_type,
-                    view_id,
-                    dependent_layer_map,
-                    same_sh_max_resolution_flag,
-                    max_expected_width,
-                    max_expected_height,
-                })
-            })?;
-            layers.push(layer);
-        }
+        let layers = sr.read_mask_vec("mlayer", u32::from(mlayer_map), 8, |sr, j| {
+            let tlayer_map = sr.read_bits_u8("lcr_tlayer_map", MAX_NUM_TLAYERS)?;
+            let (atlas_segment_id, priority_order, rendering_method) = if atlas_segment_present {
+                (
+                    Some(sr.read_bits_u8("lcr_atlas_segment_id", 8)?),
+                    Some(sr.read_bits_u8("lcr_priority_order", 8)?),
+                    Some(sr.read_bits_u8("lcr_rendering_method", 8)?),
+                )
+            } else {
+                (None, None, None)
+            };
+            let layer_type = sr.read_bits_u8("lcr_layer_type", 8)?;
+            let auxiliary_type = sr.read_opt_bits_u8(
+                layer_type == AUX_LAYER,
+                "lcr_auxiliary_type",
+                8,
+                "lcr_layer_type != AUX_LAYER",
+            )?;
+            let view_type = sr.read_bits_u8("lcr_view_type", 8)?;
+            let view_id = sr.read_opt_bits_u8(
+                view_type == VIEW_EXPLICIT,
+                "lcr_view_id",
+                8,
+                "lcr_view_type != VIEW_EXPLICIT",
+            )?;
+            let dependent_layer_map =
+                sr.read_opt_bits(j > 0, "lcr_dependent_layer_map", u32::from(j), "j == 0")?;
+            let same_sh_max_resolution_flag = sr.read_flag("lcr_same_sh_max_resolution_flag")?;
+            let (max_expected_width, max_expected_height) = if same_sh_max_resolution_flag {
+                sr.absents(
+                    "lcr_same_sh_max_resolution_flag",
+                    &["lcr_max_expected_width", "lcr_max_expected_height"],
+                );
+                (None, None)
+            } else {
+                (
+                    Some(sr.read_uvlc("lcr_max_expected_width")?),
+                    Some(sr.read_uvlc("lcr_max_expected_height")?),
+                )
+            };
+            sr.byte_align_zero()?;
+            Ok(LcrEmbeddedLayer {
+                mlayer_index: j,
+                tlayer_map,
+                atlas_segment_id,
+                priority_order,
+                rendering_method,
+                layer_type,
+                auxiliary_type,
+                view_type,
+                view_id,
+                dependent_layer_map,
+                same_sh_max_resolution_flag,
+                max_expected_width,
+                max_expected_height,
+            })
+        })?;
         Ok(LcrEmbeddedLayerInfo { mlayer_map, layers })
     })
 }
@@ -716,220 +678,223 @@ fn parse_lcr_embedded_layer_info<O: SyntaxObserver>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
+    use crate::test_bits::{Bits, bits_bytes, reader_at_zero, tbits};
     use crate::types::GLOBAL_XLAYER_ID;
+
     fn global_prefix(
         global_id: u32,
         xlayer_map: u32,
         agg: bool,
-        ptl: bool,
         payload: bool,
         atlas: bool,
+        res5: u32,
     ) -> Bits {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(global_id, 3), f(xlayer_map, 31) }
-        crate::test_bits::tbits! { bits; bit(u8::from(agg)), bit(u8::from(ptl)) }
-        crate::test_bits::tbits! { bits; bit(u8::from(payload)), bit(0), bit(u8::from(atlas)) }
-        let _ = atlas;
-        crate::test_bits::tbits! { bits; f(0, 7), raw("00"), f(0, 3), f(0, 5) }
-        bits
+        let mut b = Bits::default();
+        tbits! { b; f(global_id, 3), f(xlayer_map, 31), bit(u8::from(agg)), bit(0), bit(u8::from(payload)), bit(0), bit(u8::from(atlas)), f(0, 7), raw("00"), f(if atlas { 5 } else { 0 }, 3), f(res5, 5) }
+        b
     }
-    fn minimal_xlayer_info(global_atlas: bool) -> Bits {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; raw("0000"), align() }
-        if global_atlas {
-            crate::test_bits::tbits! { bits; f(0, 8), f(0, 8), f(0, 8) }
-        }
-        bits
+
+    fn minimal_xlayer_info() -> Bits {
+        let mut b = Bits::default();
+        tbits! { b; raw("0000"), align() }
+        b
     }
+
     fn parse(bytes: &[u8], xlayer: ExtendedLayerId) -> Result<LayerConfigurationRecord> {
-        let mut reader = BitReader::new(bytes, ByteOffset::new(0));
-        parse_layer_config_record(&mut reader, xlayer)
+        parse_layer_config_record(&mut reader_at_zero(bytes), xlayer)
     }
-    #[test]
-    fn parses_minimal_global_lcr() {
-        let data = global_prefix(1, 0b1, false, false, false, false).into_bytes();
-        let record = parse(&data, GLOBAL_XLAYER_ID).unwrap();
-        let LayerConfigurationRecord::Global(info) = record else {
-            panic!("expected a global LCR");
-        };
-        assert_eq!(info.global_config_record_id, 1);
-        assert_eq!(info.xlayer_map, 0b1);
-        assert!(!info.global_atlas_id_present);
-        assert_eq!(info.global_atlas_id, None);
-        assert!(info.aggregate_info.is_none());
-        assert!(info.seq_ptl_infos.is_empty());
-        assert!(info.payloads.is_empty());
-        assert!(!info.has_nonzero_reserved_bits());
-    }
-    #[test]
-    fn parses_global_lcr_with_aggregate_info() {
-        let mut bits = global_prefix(7, 0b101, true, false, false, false);
-        crate::test_bits::tbits! { bits; f(0b10_1010, 6), f(0b1_0101, 5), bit(1), f(0b1001, 4) }
-        let data = bits.into_bytes();
-        let record = parse(&data, GLOBAL_XLAYER_ID).unwrap();
-        let LayerConfigurationRecord::Global(info) = record else {
-            panic!("expected a global LCR");
-        };
-        let aggregate = info.aggregate_info.unwrap();
-        assert_eq!(aggregate.config_idc, 0b10_1010);
-        assert_eq!(aggregate.aggregate_level_idx, 0b1_0101);
-        assert!(aggregate.max_tier_flag);
-        assert_eq!(aggregate.max_interop, 0b1001);
-    }
-    #[test]
-    fn parses_global_lcr_with_payload_and_remaining_bits() {
-        let mut bits = global_prefix(2, 0b1, false, false, true, false);
-        bits.leb128_byte(2);
-        bits.bits.extend(minimal_xlayer_info(false).bits); // lcr_xlayer_info(1, 0)
-        bits.f(0, 8);
-        let data = bits.into_bytes();
-        let record = parse(&data, GLOBAL_XLAYER_ID).unwrap();
-        let LayerConfigurationRecord::Global(info) = record else {
-            panic!("expected a global LCR");
-        };
-        assert_eq!(info.payloads.len(), 1);
-        let payload = &info.payloads[0];
-        assert_eq!(payload.xlayer_id, 0);
-        assert_eq!(payload.data_size, 2);
-        assert_eq!(payload.num_dependent_xlayer_map, None);
-        assert_eq!(payload.remaining_payload_bits, 8);
-    }
-    #[test]
-    fn global_payload_exact_size_has_no_remaining_bits() {
-        let mut bits = global_prefix(2, 0b1, false, false, true, false);
-        bits.leb128_byte(1);
-        bits.bits.extend(minimal_xlayer_info(false).bits);
-        let data = bits.into_bytes();
-        let record = parse(&data, GLOBAL_XLAYER_ID).unwrap();
-        let LayerConfigurationRecord::Global(info) = record else {
-            panic!("expected a global LCR");
-        };
-        assert_eq!(info.payloads[0].remaining_payload_bits, 0);
-    }
+
     #[test]
     fn global_payload_too_small_size_is_overflow() {
-        let mut bits = global_prefix(2, 0b1, false, false, true, false);
-        bits.leb128_byte(0);
-        bits.bits.extend(minimal_xlayer_info(false).bits);
-        let data = bits.into_bytes();
+        let mut b = global_prefix(2, 0b1, false, true, false, 0);
+        b.leb128_byte(0);
+        b.bits.extend(minimal_xlayer_info().bits);
         assert!(matches!(
-            parse(&data, GLOBAL_XLAYER_ID),
+            parse(&b.into_bytes(), GLOBAL_XLAYER_ID),
             Err(Error::InvalidLayerConfigRecord {
                 kind: LayerConfigRecordErrorKind::PayloadSizeOverflow,
                 ..
             })
         ));
     }
+
     #[test]
-    fn parses_global_lcr_with_atlas_id() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(3, 3), f(0b1, 31), raw("00001"), f(0, 7), raw("00") }
-        crate::test_bits::tbits! { bits; f(5, 3), f(0, 5) }
-        let data = bits.into_bytes();
-        let record = parse(&data, GLOBAL_XLAYER_ID).unwrap();
-        let LayerConfigurationRecord::Global(info) = record else {
-            panic!("expected a global LCR");
+    fn lcr_global_local_embedded_and_error_cases() {
+        let LayerConfigurationRecord::Global(g) = parse(
+            &global_prefix(1, 0b1, false, false, false, 0).into_bytes(),
+            GLOBAL_XLAYER_ID,
+        )
+        .unwrap() else {
+            panic!("global")
         };
-        assert!(info.global_atlas_id_present);
-        assert_eq!(info.global_atlas_id, Some(5));
-        assert_eq!(info.reserved_zero_3bits, 0);
-    }
-    #[test]
-    fn parses_minimal_local_lcr_referencing_global() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(3, 3), f(1, 3), raw("00"), f(0, 3), f(0, 5) }
-        bits.bits.extend(minimal_xlayer_info(false).bits); // lcr_xlayer_info(0, xId)
-        let data = bits.into_bytes();
-        let record = parse(&data, ExtendedLayerId::from_bits(2)).unwrap();
-        let LayerConfigurationRecord::Local(info) = record else {
-            panic!("expected a local LCR");
+        assert_eq!(
+            (
+                g.global_config_record_id,
+                g.xlayer_map,
+                g.global_atlas_id_present,
+                g.global_atlas_id,
+                g.has_nonzero_reserved_bits()
+            ),
+            (1, 0b1, false, None, false)
+        );
+        assert!(g.aggregate_info.is_none() && g.seq_ptl_infos.is_empty() && g.payloads.is_empty());
+
+        let mut b = global_prefix(7, 0b101, true, false, false, 0);
+        tbits! { b; f(0b10_1010, 6), f(0b1_0101, 5), bit(1), f(0b1001, 4) }
+        let LayerConfigurationRecord::Global(g) = parse(&b.into_bytes(), GLOBAL_XLAYER_ID).unwrap()
+        else {
+            panic!("global")
         };
-        assert_eq!(info.xlayer_id, 2);
-        assert_eq!(info.global_id, 3);
-        assert_eq!(info.local_id, 1);
-        assert_eq!(info.local_atlas_id, None);
-        assert!(!info.has_nonzero_reserved_bits());
-    }
-    #[test]
-    fn parses_local_lcr_with_local_atlas_id() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(0, 3), f(2, 3), raw("01"), f(4, 3), f(0, 5) }
-        bits.bits.extend(minimal_xlayer_info(false).bits);
-        let data = bits.into_bytes();
-        let record = parse(&data, ExtendedLayerId::from_bits(1)).unwrap();
-        let LayerConfigurationRecord::Local(info) = record else {
-            panic!("expected a local LCR");
+        let agg = g.aggregate_info.unwrap();
+        assert_eq!(
+            (
+                agg.config_idc,
+                agg.aggregate_level_idx,
+                agg.max_tier_flag,
+                agg.max_interop
+            ),
+            (0b10_1010, 0b1_0101, true, 0b1001)
+        );
+
+        for (size, extra_bits, rem) in [(2u8, true, 8u64), (1, false, 0)] {
+            let mut b = global_prefix(2, 0b1, false, true, false, 0);
+            b.leb128_byte(u32::from(size));
+            b.bits.extend(minimal_xlayer_info().bits);
+            if extra_bits {
+                b.f(0, 8);
+            }
+            let LayerConfigurationRecord::Global(g) =
+                parse(&b.into_bytes(), GLOBAL_XLAYER_ID).unwrap()
+            else {
+                panic!("global")
+            };
+            assert_eq!(
+                (
+                    g.payloads.len(),
+                    g.payloads[0].xlayer_id,
+                    g.payloads[0].data_size,
+                    g.payloads[0].num_dependent_xlayer_map,
+                    g.payloads[0].remaining_payload_bits
+                ),
+                (1, 0, u32::from(size), None, rem)
+            );
+        }
+
+        let LayerConfigurationRecord::Global(g) = parse(
+            &global_prefix(3, 0b1, false, false, true, 0).into_bytes(),
+            GLOBAL_XLAYER_ID,
+        )
+        .unwrap() else {
+            panic!("global")
         };
-        assert!(info.local_atlas_id_present);
-        assert_eq!(info.local_atlas_id, Some(4));
-        assert_eq!(info.global_id, 0);
-    }
-    #[test]
-    fn local_lcr_embedded_layer_with_atlas_and_color() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(0, 3), f(1, 3), raw("01"), f(1, 3), f(0, 5) }
-        crate::test_bits::tbits! { bits; raw("0011"), rg(0, 2), f(1, 8), f(13, 8), f(6, 8) }
-        crate::test_bits::tbits! { bits; bit(1), align(), f(0b0000_0001, 8) }
-        crate::test_bits::tbits! { bits; f(0b0101, MAX_NUM_TLAYERS), f(7, 8), f(2, 8), f(0, 8) }
-        crate::test_bits::tbits! { bits; f(AUX_LAYER as u32, 8), f(9, 8) }
-        crate::test_bits::tbits! { bits; f(VIEW_EXPLICIT as u32, 8), f(3, 8), bit(0) }
-        crate::test_bits::tbits! { bits; uvlc(1920), uvlc(1080), align() }
-        let data = bits.into_bytes();
-        let record = parse(&data, ExtendedLayerId::from_bits(1)).unwrap();
-        let LayerConfigurationRecord::Local(info) = record else {
-            panic!("expected a local LCR");
+        assert_eq!(
+            (
+                g.global_atlas_id_present,
+                g.global_atlas_id,
+                g.reserved_zero_3bits
+            ),
+            (true, Some(5), 0)
+        );
+        assert!(
+            parse(
+                &global_prefix(1, 0b1, false, false, false, 0b1_0001).into_bytes(),
+                GLOBAL_XLAYER_ID
+            )
+            .unwrap()
+            .has_nonzero_reserved_bits()
+        );
+
+        let local_min = bits_bytes(|b| {
+            tbits! { b; f(3, 3), f(1, 3), raw("00"), f(0, 3), f(0, 5) }
+            b.bits.extend(minimal_xlayer_info().bits);
+        });
+        let LayerConfigurationRecord::Local(l) =
+            parse(&local_min, ExtendedLayerId::from_bits(2)).unwrap()
+        else {
+            panic!("local")
         };
-        let color = info.xlayer_info.color_info.unwrap();
-        assert_eq!(color.primaries, Some((1, 13, 6)));
-        assert!(color.full_range_flag);
-        let embedded = info.xlayer_info.embedded_layer_info.unwrap();
-        assert_eq!(embedded.mlayer_map, 0b0000_0001);
-        assert_eq!(embedded.layers.len(), 1);
-        let layer = embedded.layers[0];
-        assert_eq!(layer.mlayer_index, 0);
-        assert_eq!(layer.tlayer_map, 0b0101);
-        assert_eq!(layer.atlas_segment_id, Some(7));
-        assert_eq!(layer.layer_type, AUX_LAYER);
-        assert_eq!(layer.auxiliary_type, Some(9));
-        assert_eq!(layer.view_type, VIEW_EXPLICIT);
-        assert_eq!(layer.view_id, Some(3));
-        assert_eq!(layer.max_expected_width, Some(1920));
-        assert_eq!(layer.max_expected_height, Some(1080));
-    }
-    #[test]
-    fn detects_nonzero_reserved_bits() {
-        let mut bits = global_prefix(1, 0b1, false, false, false, false);
-        bits.bits.clear();
-        crate::test_bits::tbits! { bits; f(1, 3), f(0b1, 31), raw("00000"), f(0, 7), raw("00") }
-        crate::test_bits::tbits! { bits; f(0, 3), f(0b1_0001, 5) }
-        let data = bits.into_bytes();
-        let record = parse(&data, GLOBAL_XLAYER_ID).unwrap();
-        assert!(record.has_nonzero_reserved_bits());
-    }
-    #[test]
-    fn reports_eof_in_global_prefix() {
+        assert_eq!(
+            (
+                l.xlayer_id,
+                l.global_id,
+                l.local_id,
+                l.local_atlas_id,
+                l.has_nonzero_reserved_bits()
+            ),
+            (2, 3, 1, None, false)
+        );
+
+        let local_atlas = bits_bytes(|b| {
+            tbits! { b; f(0, 3), f(2, 3), raw("01"), f(4, 3), f(0, 5) }
+            b.bits.extend(minimal_xlayer_info().bits);
+        });
+        let LayerConfigurationRecord::Local(l) =
+            parse(&local_atlas, ExtendedLayerId::from_bits(1)).unwrap()
+        else {
+            panic!("local")
+        };
+        assert_eq!(
+            (l.local_atlas_id_present, l.local_atlas_id, l.global_id),
+            (true, Some(4), 0)
+        );
+
+        let local_emb = bits_bytes(|b| {
+            tbits! { b; f(0, 3), f(1, 3), raw("01"), f(1, 3), f(0, 5), raw("0011"), rg(0, 2), f(1, 8), f(13, 8), f(6, 8), bit(1), align(), f(0b0000_0001, 8), f(0b0101, MAX_NUM_TLAYERS), f(7, 8), f(2, 8), f(0, 8), f(u32::from(AUX_LAYER), 8), f(9, 8), f(u32::from(VIEW_EXPLICIT), 8), f(3, 8), bit(0), uvlc(1920), uvlc(1080), align() }
+        });
+        let LayerConfigurationRecord::Local(l) =
+            parse(&local_emb, ExtendedLayerId::from_bits(1)).unwrap()
+        else {
+            panic!("local")
+        };
+        let color = l.xlayer_info.color_info.unwrap();
+        assert_eq!(
+            (color.primaries, color.full_range_flag),
+            (Some((1, 13, 6)), true)
+        );
+        let emb = l.xlayer_info.embedded_layer_info.unwrap();
+        let layer = emb.layers[0];
+        assert_eq!(
+            (
+                emb.mlayer_map,
+                emb.layers.len(),
+                layer.mlayer_index,
+                layer.tlayer_map,
+                layer.atlas_segment_id
+            ),
+            (1, 1, 0, 0b0101, Some(7))
+        );
+        assert_eq!(
+            (
+                layer.layer_type,
+                layer.auxiliary_type,
+                layer.view_type,
+                layer.view_id,
+                layer.max_expected_width,
+                layer.max_expected_height
+            ),
+            (
+                AUX_LAYER,
+                Some(9),
+                VIEW_EXPLICIT,
+                Some(3),
+                Some(1920),
+                Some(1080)
+            )
+        );
+
         assert!(matches!(
             parse(&[0x00], GLOBAL_XLAYER_ID),
             Err(Error::UnexpectedEof { .. })
         ));
-    }
-    #[test]
-    fn reports_eof_in_local_prefix() {
         assert!(matches!(
             parse(&[0x00], ExtendedLayerId::from_bits(1)),
             Err(Error::UnexpectedEof { .. })
         ));
-    }
-    #[test]
-    fn rejects_nonzero_byte_alignment_bits() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(0, 3), f(1, 3), raw("00"), f(0, 3), f(0, 5) }
-        crate::test_bits::tbits! { bits; raw("00001"), f(0, 3) }
-        let data = bits.into_bytes();
+        let bad_align = bits_bytes(|b| {
+            tbits! { b; f(0, 3), f(1, 3), raw("00"), f(0, 3), f(0, 5), raw("00001"), f(0, 3) }
+        });
         assert!(matches!(
-            parse(&data, ExtendedLayerId::from_bits(1)),
+            parse(&bad_align, ExtendedLayerId::from_bits(1)),
             Err(Error::InvalidByteAlignment { .. })
         ));
     }
@@ -938,18 +903,14 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::span::ByteOffset;
+    use crate::test_bits::reader_at_zero;
     use crate::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
     use proptest::prelude::*;
     proptest! {
         #[test]
-        fn layer_config_record_parser_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..256),
-        ) {
-            let mut global = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_layer_config_record(&mut global, GLOBAL_XLAYER_ID);
-            let mut local = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_layer_config_record(&mut local, ExtendedLayerId::from_bits(1));
+        fn layer_config_record_parser_never_panics(data in proptest::collection::vec(any::<u8>(), 0..256)) {
+            let _ = parse_layer_config_record(&mut reader_at_zero(&data), GLOBAL_XLAYER_ID);
+            let _ = parse_layer_config_record(&mut reader_at_zero(&data), ExtendedLayerId::from_bits(1));
         }
     }
 }

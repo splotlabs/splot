@@ -127,12 +127,7 @@ impl ChromaFormatIdc {
     /// Returns the raw `chroma_format_idc` value.
     #[must_use]
     pub const fn get(self) -> u8 {
-        match self {
-            Self::Yuv420 => 0,
-            Self::Monochrome => 1,
-            Self::Yuv444 => 2,
-            Self::Yuv422 => 3,
-        }
+        self as u8
     }
 
     /// Returns `true` for `CHROMA_FORMAT_400`.
@@ -176,10 +171,7 @@ impl BitDepthIdc {
     /// Returns the raw `bit_depth_idc` value.
     #[must_use]
     pub const fn get(self) -> u8 {
-        match self {
-            Self::Ten => 0,
-            Self::Eight => 1,
-        }
+        self as u8
     }
 
     /// Returns the sample bit depth derived by AV2 Table 6.3.
@@ -228,53 +220,46 @@ impl FrameDimensionBits {
     }
 }
 
-/// Maximum frame width derived from `max_frame_width_minus_1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FrameWidth(u32);
+macro_rules! define_frame_dim {
+    ($(#[$meta:meta])* $name:ident, field = $field:literal, dim = $dim:literal) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(u32);
 
-impl FrameWidth {
-    /// Creates a frame width from `max_frame_width_minus_1`.
-    #[must_use]
-    pub const fn from_minus_1(value: u32) -> Self {
-        Self(value + 1)
-    }
+        impl $name {
+            #[doc = concat!("Creates a frame ", $dim, " from `", $field, "`.")]
+            #[must_use]
+            pub const fn from_minus_1(value: u32) -> Self {
+                Self(value + 1)
+            }
 
-    /// Returns the frame width in pixels.
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
+            #[doc = concat!("Returns the frame ", $dim, " in pixels.")]
+            #[must_use]
+            pub const fn get(self) -> u32 {
+                self.0
+            }
 
-    /// Returns `max_frame_width_minus_1`.
-    #[must_use]
-    pub const fn minus_1(self) -> u32 {
-        self.0 - 1
-    }
+            #[doc = concat!("Returns `", $field, "`.")]
+            #[must_use]
+            pub const fn minus_1(self) -> u32 {
+                self.0 - 1
+            }
+        }
+    };
 }
 
-/// Maximum frame height derived from `max_frame_height_minus_1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FrameHeight(u32);
-
-impl FrameHeight {
-    /// Creates a frame height from `max_frame_height_minus_1`.
-    #[must_use]
-    pub const fn from_minus_1(value: u32) -> Self {
-        Self(value + 1)
-    }
-
-    /// Returns the frame height in pixels.
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Returns `max_frame_height_minus_1`.
-    #[must_use]
-    pub const fn minus_1(self) -> u32 {
-        self.0 - 1
-    }
-}
+define_frame_dim!(
+    /// Maximum frame width derived from `max_frame_width_minus_1`.
+    FrameWidth,
+    field = "max_frame_width_minus_1",
+    dim = "width"
+);
+define_frame_dim!(
+    /// Maximum frame height derived from `max_frame_height_minus_1`.
+    FrameHeight,
+    field = "max_frame_height_minus_1",
+    dim = "height"
+);
 
 /// Cropping window offsets of a sequence header (AV2 v1.0.0 § 5.4.1 / § 6.4.1) or of an `lcr_rep_info()` (`lcr_cropping_win_*_offset`, § 5.8.7).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -473,22 +458,18 @@ pub(crate) fn parse_sequence_header_general_with_reader<O: SyntaxObserver>(
         let max_mlayer_id = EmbeddedLayerId::from_bits(sr.read_bits_u8("max_mlayer_id", 3)?);
         let seq_max_mlayer_count = if max_mlayer_id.get() > 0 {
             let n = ceil_log2(u32::from(max_mlayer_id.get()) + 1);
-            let count_start = sr.rel_bit();
-            let count_offset = sr.byte_offset();
-            let count_bit_offset = sr.bit_offset();
+            let pos = sr.pos();
             let seq_max_mlayer_cnt_minus_1 = sr.read_bits("seq_max_mlayer_cnt_minus_1", n)?;
             let Some(count) =
                 EmbeddedLayerCount::try_from_minus_1(seq_max_mlayer_cnt_minus_1, max_mlayer_id)
             else {
-                return sr.fail(
-                    count_start,
-                    Some("seq_max_mlayer_cnt_minus_1"),
+                return sr.fail_at(pos, Some("seq_max_mlayer_cnt_minus_1"), |o, b| {
                     invalid_sequence_header(
-                        count_offset,
-                        count_bit_offset,
+                        o,
+                        b,
                         SequenceHeaderErrorKind::SeqMaxMlayerCountOutOfRange,
-                    ),
-                );
+                    )
+                });
             };
             count
         } else {
@@ -509,14 +490,13 @@ pub(crate) fn parse_sequence_header_general_with_reader<O: SyntaxObserver>(
         FrameDimensionBits::from_minus_1(sr.read_bits_u8("frame_width_bits_minus_1", 4)?);
     let frame_height_bits =
         FrameDimensionBits::from_minus_1(sr.read_bits_u8("frame_height_bits_minus_1", 4)?);
-    let max_frame_width_minus_1 =
-        sr.read_bits("max_frame_width_minus_1", u32::from(frame_width_bits.get()))?;
-    let max_frame_height_minus_1 = sr.read_bits(
+    let max_frame_width = FrameWidth::from_minus_1(
+        sr.read_bits("max_frame_width_minus_1", u32::from(frame_width_bits.get()))?,
+    );
+    let max_frame_height = FrameHeight::from_minus_1(sr.read_bits(
         "max_frame_height_minus_1",
         u32::from(frame_height_bits.get()),
-    )?;
-    let max_frame_width = FrameWidth::from_minus_1(max_frame_width_minus_1);
-    let max_frame_height = FrameHeight::from_minus_1(max_frame_height_minus_1);
+    )?);
     let (seq_cropping_window_present_flag, cropping_window) =
         parse_cropping_window(sr, max_frame_width, max_frame_height)?;
     let (
@@ -545,28 +525,17 @@ pub(crate) fn parse_sequence_header_general_with_reader<O: SyntaxObserver>(
         )?;
         let decoder_model_info_present_flag = sr.read_flag("decoder_model_info_present_flag")?;
         if decoder_model_info_present_flag {
-            let num_units_start = sr.rel_bit();
-            let num_units_offset = sr.byte_offset();
-            let num_units_bit_offset = sr.bit_offset();
-            let num_units_in_decoding_tick = sr.read_bits("num_units_in_decoding_tick", 32)?;
-            if num_units_in_decoding_tick == 0 {
-                return sr.fail(
-                    num_units_start,
-                    Some("num_units_in_decoding_tick"),
-                    invalid_sequence_header(
-                        num_units_offset,
-                        num_units_bit_offset,
-                        SequenceHeaderErrorKind::TimingNumUnitsZero,
-                    ),
-                );
-            }
+            let num_units_in_decoding_tick = read_nonzero_seq_u32(
+                sr,
+                "num_units_in_decoding_tick",
+                SequenceHeaderErrorKind::TimingNumUnitsZero,
+            )?;
             let seq_decoder_model_info_present_flag =
                 sr.read_flag("seq_decoder_model_info_present_flag")?;
-            let decoder_model_info = if seq_decoder_model_info_present_flag {
-                Some(parse_sequence_decoder_model_info_with_reader(sr)?)
-            } else {
-                None
-            };
+            let decoder_model_info = sr.read_if(
+                seq_decoder_model_info_present_flag,
+                parse_sequence_decoder_model_info_with_reader,
+            )?;
             (
                 seq_initial_display_delay_minus_1,
                 true,
@@ -890,11 +859,9 @@ pub(crate) fn parse_sequence_header_with_reader<O: SyntaxObserver>(
             previous.and_then(|seq| seq.tile.as_ref()),
         )?;
         let unimplemented_at = tile.unimplemented_at();
-        let film_grain_params_present = if unimplemented_at.is_none() {
-            Some(sr.read_flag("film_grain_params_present")?)
-        } else {
-            None
-        };
+        let film_grain_params_present = sr.read_if(unimplemented_at.is_none(), |sr| {
+            sr.read_flag("film_grain_params_present")
+        })?;
         Ok(SequenceHeader {
             general,
             partition: Some(partition),
@@ -972,14 +939,10 @@ fn read_nonzero_seq_u32<O: SyntaxObserver>(
     name: &'static str,
     kind: SequenceHeaderErrorKind,
 ) -> Result<u32> {
-    let (start, offset, bit_offset) = (sr.rel_bit(), sr.byte_offset(), sr.bit_offset());
+    let pos = sr.pos();
     let value = sr.read_bits(name, 32)?;
     if value == 0 {
-        return sr.fail(
-            start,
-            Some(name),
-            invalid_sequence_header(offset, bit_offset, kind),
-        );
+        return sr.fail_at(pos, Some(name), |o, b| invalid_sequence_header(o, b, kind));
     }
     Ok(value)
 }
@@ -1027,6 +990,7 @@ fn parse_cropping_window<O: SyntaxObserver>(
     max_frame_width: FrameWidth,
     max_frame_height: FrameHeight,
 ) -> Result<(bool, CroppingWindow)> {
+    use SequenceHeaderErrorKind as K;
     let seq_cropping_window_present_flag = sr.read_flag("seq_cropping_window_present_flag")?;
     if !seq_cropping_window_present_flag {
         sr.inferred_u64s(
@@ -1040,40 +1004,29 @@ fn parse_cropping_window<O: SyntaxObserver>(
         );
         return Ok((false, CroppingWindow::default()));
     }
-    let [w, h] = [max_frame_width.minus_1(), max_frame_height.minus_1()];
-    let mut vals = [0u32; 4];
-    let fields = [
-        (
-            "seq_cropping_win_left_offset",
-            w,
-            SequenceHeaderErrorKind::CropLeftOutOfRange,
-        ),
-        (
-            "seq_cropping_win_right_offset",
-            w,
-            SequenceHeaderErrorKind::CropRightOutOfRange,
-        ),
-        (
-            "seq_cropping_win_top_offset",
-            h,
-            SequenceHeaderErrorKind::CropTopOutOfRange,
-        ),
-        (
-            "seq_cropping_win_bottom_offset",
-            h,
-            SequenceHeaderErrorKind::CropBottomOutOfRange,
-        ),
-    ];
-    for (slot, (name, max, kind)) in vals.iter_mut().zip(fields) {
-        *slot = read_checked_seq_uvlc(sr, name, max, kind)?;
-    }
+    let (w, h) = (max_frame_width.minus_1(), max_frame_height.minus_1());
     Ok((
         true,
         CroppingWindow {
-            left: vals[0],
-            right: vals[1],
-            top: vals[2],
-            bottom: vals[3],
+            left: read_checked_seq_uvlc(
+                sr,
+                "seq_cropping_win_left_offset",
+                w,
+                K::CropLeftOutOfRange,
+            )?,
+            right: read_checked_seq_uvlc(
+                sr,
+                "seq_cropping_win_right_offset",
+                w,
+                K::CropRightOutOfRange,
+            )?,
+            top: read_checked_seq_uvlc(sr, "seq_cropping_win_top_offset", h, K::CropTopOutOfRange)?,
+            bottom: read_checked_seq_uvlc(
+                sr,
+                "seq_cropping_win_bottom_offset",
+                h,
+                K::CropBottomOutOfRange,
+            )?,
         },
     ))
 }
@@ -1084,16 +1037,11 @@ fn read_checked_seq_uvlc<O: SyntaxObserver>(
     max: u32,
     kind: SequenceHeaderErrorKind,
 ) -> Result<u32> {
-    let (start, offset, bit_offset) = (sr.rel_bit(), sr.byte_offset(), sr.bit_offset());
-    let value = sr.read_uvlc(name)?;
-    if value > max {
-        return sr.fail(
-            start,
-            Some(name),
-            invalid_sequence_header(offset, bit_offset, kind),
-        );
-    }
-    Ok(value)
+    sr.read_checked_uvlc(
+        name,
+        |v| (v <= max).then_some(v),
+        |o, b| invalid_sequence_header(o, b, kind),
+    )
 }
 
 fn invalid_sequence_header(

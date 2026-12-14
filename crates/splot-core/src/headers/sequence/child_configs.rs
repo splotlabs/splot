@@ -67,16 +67,10 @@ impl SequencePartitionConfig {
     #[inline]
     #[must_use]
     pub const fn frame_sb_size(&self, frame_is_intra: bool) -> SuperblockSize {
-        if self.use_256x256_superblock {
-            if frame_is_intra {
-                SuperblockSize::Block128x128
-            } else {
-                SuperblockSize::Block256x256
-            }
-        } else if self.use_128x128_superblock {
+        if self.use_256x256_superblock && frame_is_intra {
             SuperblockSize::Block128x128
         } else {
-            SuperblockSize::Block64x64
+            self.seq_sb_size()
         }
     }
 }
@@ -101,32 +95,31 @@ pub(crate) fn parse_sequence_partition_config_with_reader<O: SyntaxObserver>(
     single_picture: bool,
 ) -> Result<SequencePartitionConfig> {
     sr.in_struct("sequence_partition_config", Some("5.4.3"), |sr| {
-        let use_256x256_superblock = sr.read_flag("use_256x256_superblock")?;
-        let use_128x128_superblock = sr.read_flag_or(
-            !use_256x256_superblock,
+        let mut c = SequencePartitionConfig::default();
+        c.use_256x256_superblock = sr.read_flag("use_256x256_superblock")?;
+        c.use_128x128_superblock = sr.read_flag_or(
+            !c.use_256x256_superblock,
             "use_128x128_superblock",
             "use_256x256_superblock",
             false,
         )?;
-        let enable_sdp = sr.read_flag_or(!monochrome, "enable_sdp", "monochrome", false)?;
-        let enable_extended_sdp = sr.read_flag_or(
-            enable_sdp && !single_picture,
+        c.enable_sdp = sr.read_flag_or(!monochrome, "enable_sdp", "monochrome", false)?;
+        c.enable_extended_sdp = sr.read_flag_or(
+            c.enable_sdp && !single_picture,
             "enable_extended_sdp",
             "!(enable_sdp && !single_picture_header_flag)",
             false,
         )?;
-        let enable_ext_partitions = sr.read_flag("enable_ext_partitions")?;
-        let enable_uneven_4way_partitions = sr.read_flag_or(
-            enable_ext_partitions,
+        c.enable_ext_partitions = sr.read_flag("enable_ext_partitions")?;
+        c.enable_uneven_4way_partitions = sr.read_flag_or(
+            c.enable_ext_partitions,
             "enable_uneven_4way_partitions",
             "!enable_ext_partitions",
             false,
         )?;
-        let reduce_pb_aspect_ratio = sr.read_flag("reduce_pb_aspect_ratio")?;
-        let max_pb_aspect_ratio = if reduce_pb_aspect_ratio {
-            let max_pb_aspect_ratio_log2_minus_1 =
-                sr.read_bits_u8("max_pb_aspect_ratio_log2_minus_1", 1)?;
-            1u32 << (u32::from(max_pb_aspect_ratio_log2_minus_1) + 1)
+        c.reduce_pb_aspect_ratio = sr.read_flag("reduce_pb_aspect_ratio")?;
+        c.max_pb_aspect_ratio = if c.reduce_pb_aspect_ratio {
+            1u32 << (u32::from(sr.read_bits_u8("max_pb_aspect_ratio_log2_minus_1", 1)?) + 1)
         } else {
             sr.absent(
                 "max_pb_aspect_ratio_log2_minus_1",
@@ -134,16 +127,7 @@ pub(crate) fn parse_sequence_partition_config_with_reader<O: SyntaxObserver>(
             );
             8
         };
-        Ok(SequencePartitionConfig {
-            use_256x256_superblock,
-            use_128x128_superblock,
-            enable_sdp,
-            enable_extended_sdp,
-            enable_ext_partitions,
-            enable_uneven_4way_partitions,
-            reduce_pb_aspect_ratio,
-            max_pb_aspect_ratio,
-        })
+        Ok(c)
     })
 }
 
@@ -232,22 +216,20 @@ pub(crate) fn parse_sequence_intra_config_with_reader<O: SyntaxObserver>(
     monochrome: bool,
 ) -> Result<SequenceIntraConfig> {
     sr.in_struct("sequence_intra_config", Some("5.4.5"), |sr| {
-        let enable_dip = sr.read_flag("enable_dip")?;
-        let enable_intra_edge_filter = sr.read_flag("enable_intra_edge_filter")?;
-        let enable_mrls = sr.read_flag("enable_mrls")?;
-        let enable_cfl_intra = sr.read_flag("enable_cfl_intra")?;
-        let cfl_ds_filter_index =
-            sr.read_bits_u8_or(!monochrome, "cfl_ds_filter_index", 2, "monochrome", 0)?;
-        let enable_mhccp = sr.read_flag("enable_mhccp")?;
-        let enable_ibp = sr.read_flag("enable_ibp")?;
         Ok(SequenceIntraConfig {
-            enable_dip,
-            enable_intra_edge_filter,
-            enable_mrls,
-            enable_cfl_intra,
-            cfl_ds_filter_index,
-            enable_mhccp,
-            enable_ibp,
+            enable_dip: sr.read_flag("enable_dip")?,
+            enable_intra_edge_filter: sr.read_flag("enable_intra_edge_filter")?,
+            enable_mrls: sr.read_flag("enable_mrls")?,
+            enable_cfl_intra: sr.read_flag("enable_cfl_intra")?,
+            cfl_ds_filter_index: sr.read_bits_u8_or(
+                !monochrome,
+                "cfl_ds_filter_index",
+                2,
+                "monochrome",
+                0,
+            )?,
+            enable_mhccp: sr.read_flag("enable_mhccp")?,
+            enable_ibp: sr.read_flag("enable_ibp")?,
         })
     })
 }
@@ -340,19 +322,33 @@ pub struct SequenceInterConfig {
     pub enable_short_refresh_frame_flags: bool,
 }
 
-fn read_drl_reorder<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result<DrlReorder> {
-    let disable_drl_reorder = sr.read_flag("disable_drl_reorder")?;
-    if disable_drl_reorder {
-        sr.absent("constrain_drl_reorder", "disable_drl_reorder");
-        Ok(DrlReorder::Disabled)
+fn read_two_flag_mode<O: SyntaxObserver, T>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    first: &'static str,
+    second: &'static str,
+    on_first: T,
+    on_second: T,
+    on_neither: T,
+) -> Result<T> {
+    if sr.read_flag(first)? {
+        sr.absent(second, first);
+        Ok(on_first)
+    } else if sr.read_flag(second)? {
+        Ok(on_second)
     } else {
-        let constrain_drl_reorder = sr.read_flag("constrain_drl_reorder")?;
-        Ok(if constrain_drl_reorder {
-            DrlReorder::Constraint
-        } else {
-            DrlReorder::Always
-        })
+        Ok(on_neither)
     }
+}
+
+fn read_drl_reorder<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result<DrlReorder> {
+    read_two_flag_mode(
+        sr,
+        "disable_drl_reorder",
+        "constrain_drl_reorder",
+        DrlReorder::Disabled,
+        DrlReorder::Constraint,
+        DrlReorder::Always,
+    )
 }
 
 /// Parses `sequence_inter_config()` (AV2 v1.0.0 § 5.4.6).
@@ -505,44 +501,38 @@ pub(crate) fn parse_sequence_scc_config_with_reader<O: SyntaxObserver>(
 ) -> Result<SequenceSccConfig> {
     sr.in_struct("sequence_scc_config", Some("5.4.7"), |sr| {
         if single_picture {
-            sr.inferred_u64(
-                "seq_force_screen_content_tools",
+            sr.inferred_u64s(
                 "single_picture_header_flag",
-                u64::from(SELECT_SCREEN_CONTENT_TOOLS),
-            );
-            sr.inferred_u64(
-                "seq_force_integer_mv",
-                "single_picture_header_flag",
-                u64::from(SELECT_INTEGER_MV),
+                &[
+                    (
+                        "seq_force_screen_content_tools",
+                        u64::from(SELECT_SCREEN_CONTENT_TOOLS),
+                    ),
+                    ("seq_force_integer_mv", u64::from(SELECT_INTEGER_MV)),
+                ],
             );
             return Ok(SequenceSccConfig {
                 seq_force_screen_content_tools: SELECT_SCREEN_CONTENT_TOOLS,
                 seq_force_integer_mv: SELECT_INTEGER_MV,
             });
         }
-        let seq_choose_screen_content_tools = sr.read_flag("seq_choose_screen_content_tools")?;
-        let seq_force_screen_content_tools = if seq_choose_screen_content_tools {
-            sr.inferred_u64(
-                "seq_force_screen_content_tools",
-                "seq_choose_screen_content_tools",
-                u64::from(SELECT_SCREEN_CONTENT_TOOLS),
-            );
-            SELECT_SCREEN_CONTENT_TOOLS
-        } else {
-            sr.read_bits_u8("seq_force_screen_content_tools", 1)?
-        };
+        let seq_choose_scc = sr.read_flag("seq_choose_screen_content_tools")?;
+        let seq_force_screen_content_tools = sr.read_bits_u8_or(
+            !seq_choose_scc,
+            "seq_force_screen_content_tools",
+            1,
+            "seq_choose_screen_content_tools",
+            SELECT_SCREEN_CONTENT_TOOLS,
+        )?;
         let seq_force_integer_mv = if seq_force_screen_content_tools > 0 {
-            let seq_choose_integer_mv = sr.read_flag("seq_choose_integer_mv")?;
-            if seq_choose_integer_mv {
-                sr.inferred_u64(
-                    "seq_force_integer_mv",
-                    "seq_choose_integer_mv",
-                    u64::from(SELECT_INTEGER_MV),
-                );
-                SELECT_INTEGER_MV
-            } else {
-                sr.read_bits_u8("seq_force_integer_mv", 1)?
-            }
+            let seq_choose_imv = sr.read_flag("seq_choose_integer_mv")?;
+            sr.read_bits_u8_or(
+                !seq_choose_imv,
+                "seq_force_integer_mv",
+                1,
+                "seq_choose_integer_mv",
+                SELECT_INTEGER_MV,
+            )?
         } else {
             sr.inferred_u64(
                 "seq_force_integer_mv",
@@ -629,99 +619,71 @@ pub(crate) fn parse_sequence_transform_quant_entropy_config_with_reader<O: Synta
         "sequence_transform_quant_entropy_config",
         Some("5.4.8"),
         |sr| {
-            let enable_fsc = sr.read_flag("enable_fsc")?;
-            let enable_idtx_intra =
-                sr.read_flag_or(!enable_fsc, "enable_idtx_intra", "enable_fsc", true)?;
-            let enable_intra_ist = sr.read_flag("enable_intra_ist")?;
-            let enable_inter_ist = sr.read_flag("enable_inter_ist")?;
-            let enable_chroma_dctonly =
+            let mut c = SequenceTqEntropyConfig::default();
+            c.enable_fsc = sr.read_flag("enable_fsc")?;
+            c.enable_idtx_intra =
+                sr.read_flag_or(!c.enable_fsc, "enable_idtx_intra", "enable_fsc", true)?;
+            c.enable_intra_ist = sr.read_flag("enable_intra_ist")?;
+            c.enable_inter_ist = sr.read_flag("enable_inter_ist")?;
+            c.enable_chroma_dctonly =
                 sr.read_flag_or(!monochrome, "enable_chroma_dctonly", "monochrome", false)?;
-            let enable_inter_ddt = sr.read_flag_or(
+            c.enable_inter_ddt = sr.read_flag_or(
                 !single_picture,
                 "enable_inter_ddt",
                 "single_picture_header_flag",
                 false,
             )?;
-            let reduced_tx_part_set = sr.read_flag("reduced_tx_part_set")?;
-            let enable_cctx = sr.read_flag_or(!monochrome, "enable_cctx", "monochrome", false)?;
-            let enable_tcq = sr.read_flag("enable_tcq")?;
-            let choose_tcq_per_frame = sr.read_flag_or(
-                enable_tcq && !single_picture,
+            c.reduced_tx_part_set = sr.read_flag("reduced_tx_part_set")?;
+            c.enable_cctx = sr.read_flag_or(!monochrome, "enable_cctx", "monochrome", false)?;
+            c.enable_tcq = sr.read_flag("enable_tcq")?;
+            c.choose_tcq_per_frame = sr.read_flag_or(
+                c.enable_tcq && !single_picture,
                 "choose_tcq_per_frame",
                 "!(enable_tcq && !single_picture_header_flag)",
                 false,
             )?;
-            let enable_parity_hiding = sr.read_flag_or(
-                !enable_tcq || choose_tcq_per_frame,
+            c.enable_parity_hiding = sr.read_flag_or(
+                !c.enable_tcq || c.choose_tcq_per_frame,
                 "enable_parity_hiding",
                 "enable_tcq && !choose_tcq_per_frame",
                 false,
             )?;
-            let (enable_avg_cdf, avg_cdf_type) = if single_picture {
+            if single_picture {
                 sr.inferred_bool("enable_avg_cdf", "single_picture_header_flag", true);
                 sr.inferred_u64("avg_cdf_type", "single_picture_header_flag", 1);
-                (true, 1)
+                (c.enable_avg_cdf, c.avg_cdf_type) = (true, 1);
             } else {
-                let enable_avg_cdf = sr.read_flag("enable_avg_cdf")?;
-                let avg_cdf_type =
-                    sr.read_bits_u8_or(enable_avg_cdf, "avg_cdf_type", 1, "!enable_avg_cdf", 0)?;
-                (enable_avg_cdf, avg_cdf_type)
-            };
-            let separate_uv_delta_q =
+                c.enable_avg_cdf = sr.read_flag("enable_avg_cdf")?;
+                c.avg_cdf_type =
+                    sr.read_bits_u8_or(c.enable_avg_cdf, "avg_cdf_type", 1, "!enable_avg_cdf", 0)?;
+            }
+            c.separate_uv_delta_q =
                 sr.read_flag_or(!monochrome, "separate_uv_delta_q", "monochrome", false)?;
-            let equal_ac_dc_q = sr.read_flag("equal_ac_dc_q")?;
-            let mut base_y_dc_delta_q = 0;
-            let mut y_dc_delta_q_enabled = false;
-            if !equal_ac_dc_q {
-                base_y_dc_delta_q = sr.read_bits_u8("base_y_dc_delta_q", 5)?;
-                y_dc_delta_q_enabled = sr.read_flag("y_dc_delta_q_enabled")?;
+            c.equal_ac_dc_q = sr.read_flag("equal_ac_dc_q")?;
+            if !c.equal_ac_dc_q {
+                c.base_y_dc_delta_q = sr.read_bits_u8("base_y_dc_delta_q", 5)?;
+                c.y_dc_delta_q_enabled = sr.read_flag("y_dc_delta_q_enabled")?;
             } else {
                 sr.inferred_u64("base_y_dc_delta_q", "equal_ac_dc_q", 0);
                 sr.inferred_bool("y_dc_delta_q_enabled", "equal_ac_dc_q", false);
             }
-            let mut base_uv_dc_delta_q = 0;
-            let mut uv_dc_delta_q_enabled = false;
-            let mut base_uv_ac_delta_q = 0;
-            let mut uv_ac_delta_q_enabled = false;
             if !monochrome {
-                if !equal_ac_dc_q {
-                    base_uv_dc_delta_q = sr.read_bits_u8("base_uv_dc_delta_q", 5)?;
-                    uv_dc_delta_q_enabled = sr.read_flag("uv_dc_delta_q_enabled")?;
+                if !c.equal_ac_dc_q {
+                    c.base_uv_dc_delta_q = sr.read_bits_u8("base_uv_dc_delta_q", 5)?;
+                    c.uv_dc_delta_q_enabled = sr.read_flag("uv_dc_delta_q_enabled")?;
                 }
-                base_uv_ac_delta_q = sr.read_bits_u8("base_uv_ac_delta_q", 5)?;
-                uv_ac_delta_q_enabled = sr.read_flag("uv_ac_delta_q_enabled")?;
-                if equal_ac_dc_q {
-                    base_uv_dc_delta_q = base_uv_ac_delta_q;
+                c.base_uv_ac_delta_q = sr.read_bits_u8("base_uv_ac_delta_q", 5)?;
+                c.uv_ac_delta_q_enabled = sr.read_flag("uv_ac_delta_q_enabled")?;
+                if c.equal_ac_dc_q {
+                    c.base_uv_dc_delta_q = c.base_uv_ac_delta_q;
                     sr.inferred_u64(
                         "base_uv_dc_delta_q",
                         "equal_ac_dc_q",
-                        u64::from(base_uv_dc_delta_q),
+                        u64::from(c.base_uv_dc_delta_q),
                     );
                 }
             }
-            Ok(SequenceTqEntropyConfig {
-                enable_fsc,
-                enable_idtx_intra,
-                enable_intra_ist,
-                enable_inter_ist,
-                enable_chroma_dctonly,
-                enable_inter_ddt,
-                reduced_tx_part_set,
-                enable_cctx,
-                enable_tcq,
-                choose_tcq_per_frame,
-                enable_parity_hiding,
-                enable_avg_cdf,
-                avg_cdf_type,
-                separate_uv_delta_q,
-                equal_ac_dc_q,
-                base_y_dc_delta_q,
-                y_dc_delta_q_enabled,
-                base_uv_dc_delta_q,
-                uv_dc_delta_q_enabled,
-                base_uv_ac_delta_q,
-                uv_ac_delta_q_enabled,
-            })
+            Ok(c)
         },
     )
 }
@@ -806,78 +768,52 @@ pub(crate) fn parse_sequence_filter_config_with_reader<O: SyntaxObserver>(
     seq_sb_size: SuperblockSize,
 ) -> Result<SequenceFilterConfig> {
     sr.in_struct("sequence_filter_config", Some("5.4.10"), |sr| {
-        let disable_loopfilters_across_tiles = sr.read_flag("disable_loopfilters_across_tiles")?;
-        let enable_cdef = sr.read_flag("enable_cdef")?;
-        let enable_gdf = sr.read_flag("enable_gdf")?;
-        let gdf_unit_matches_sb_size = sr.read_flag_or(
-            enable_gdf && seq_sb_size == SuperblockSize::Block64x64,
+        let mut c = SequenceFilterConfig::default();
+        c.disable_loopfilters_across_tiles = sr.read_flag("disable_loopfilters_across_tiles")?;
+        c.enable_cdef = sr.read_flag("enable_cdef")?;
+        c.enable_gdf = sr.read_flag("enable_gdf")?;
+        c.gdf_unit_matches_sb_size = sr.read_flag_or(
+            c.enable_gdf && seq_sb_size == SuperblockSize::Block64x64,
             "gdf_unit_matches_sb_size",
             "!(enable_gdf && SeqSbSize == BLOCK_64X64)",
             false,
         )?;
-        let enable_restoration = sr.read_flag("enable_restoration")?;
-        let mut lr_pc_wiener_disabled = false;
-        let mut lr_wiener_nonsep_disabled = false;
-        let mut lr_tools_uv_present = false;
-        let mut lr_uv_wiener_nonsep_disabled = false;
-        let lr_uv_pc_wiener_disabled = enable_restoration;
-        if enable_restoration {
-            lr_pc_wiener_disabled = sr.read_flag("lr_tools_disable[0][RESTORE_PC_WIENER]")?;
-            lr_wiener_nonsep_disabled =
+        c.enable_restoration = sr.read_flag("enable_restoration")?;
+        c.lr_uv_pc_wiener_disabled = c.enable_restoration;
+        if c.enable_restoration {
+            c.lr_pc_wiener_disabled = sr.read_flag("lr_tools_disable[0][RESTORE_PC_WIENER]")?;
+            c.lr_wiener_nonsep_disabled =
                 sr.read_flag("lr_tools_disable[0][RESTORE_WIENER_NONSEP]")?;
-            lr_tools_uv_present = sr.read_flag("lr_tools_uv_present")?;
-            lr_uv_wiener_nonsep_disabled = if lr_tools_uv_present {
-                sr.read_flag("lr_tools_disable[1][RESTORE_WIENER_NONSEP]")?
-            } else {
-                sr.inferred_bool(
-                    "lr_tools_disable[1][RESTORE_WIENER_NONSEP]",
-                    "!lr_tools_uv_present",
-                    lr_wiener_nonsep_disabled,
-                );
-                lr_wiener_nonsep_disabled
-            };
+            c.lr_tools_uv_present = sr.read_flag("lr_tools_uv_present")?;
+            c.lr_uv_wiener_nonsep_disabled = sr.read_flag_or(
+                c.lr_tools_uv_present,
+                "lr_tools_disable[1][RESTORE_WIENER_NONSEP]",
+                "!lr_tools_uv_present",
+                c.lr_wiener_nonsep_disabled,
+            )?;
         }
-        let enable_ccso = sr.read_flag("enable_ccso")?;
-        let ccso_unit_matches_sb_size = sr.read_flag_or(
-            enable_ccso,
+        c.enable_ccso = sr.read_flag("enable_ccso")?;
+        c.ccso_unit_matches_sb_size = sr.read_flag_or(
+            c.enable_ccso,
             "ccso_unit_matches_sb_size",
             "!enable_ccso",
             false,
         )?;
-        let cdef_on_skip_txfm = if single_picture {
+        c.cdef_on_skip_txfm = if single_picture {
             sr.absent("cdef_on_skip_txfm_always_on", "single_picture_header_flag");
             CdefOnSkipTxfm::Adaptive
         } else {
-            let cdef_on_skip_txfm_always_on = sr.read_flag("cdef_on_skip_txfm_always_on")?;
-            if cdef_on_skip_txfm_always_on {
-                sr.absent("cdef_on_skip_txfm_disabled", "cdef_on_skip_txfm_always_on");
-                CdefOnSkipTxfm::AlwaysOn
-            } else {
-                let cdef_on_skip_txfm_disabled = sr.read_flag("cdef_on_skip_txfm_disabled")?;
-                if cdef_on_skip_txfm_disabled {
-                    CdefOnSkipTxfm::Disabled
-                } else {
-                    CdefOnSkipTxfm::Adaptive
-                }
-            }
+            read_two_flag_mode(
+                sr,
+                "cdef_on_skip_txfm_always_on",
+                "cdef_on_skip_txfm_disabled",
+                CdefOnSkipTxfm::AlwaysOn,
+                CdefOnSkipTxfm::Disabled,
+                CdefOnSkipTxfm::Adaptive,
+            )?
         };
-        let df_par_bits_minus_2 = sr.read_bits_u8("df_par_bits_minus_2", 2)?;
-        Ok(SequenceFilterConfig {
-            disable_loopfilters_across_tiles,
-            enable_cdef,
-            enable_gdf,
-            gdf_unit_matches_sb_size,
-            enable_restoration,
-            lr_pc_wiener_disabled,
-            lr_wiener_nonsep_disabled,
-            lr_uv_pc_wiener_disabled,
-            lr_tools_uv_present,
-            lr_uv_wiener_nonsep_disabled,
-            enable_ccso,
-            ccso_unit_matches_sb_size,
-            cdef_on_skip_txfm,
-            df_par_bits_minus_2,
-        })
+        c.df_par_bits_minus_2 = sr.read_bits_u8("df_par_bits_minus_2", 2)?;
+        Ok(c)
     })
 }
 

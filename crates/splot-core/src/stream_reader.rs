@@ -254,6 +254,18 @@ impl<R: Read> TemporalUnitReader<R> {
         unit
     }
 
+    fn check_cap(&mut self, offset: u64, declared: u64) -> Result<(), ReaderError> {
+        if declared > self.cap as u64 {
+            self.done = true;
+            return Err(ReaderError::UnitTooLarge {
+                offset: ByteOffset::new(offset),
+                declared,
+                cap: self.cap,
+            });
+        }
+        Ok(())
+    }
+
     fn read_temporal_unit<'reader, 'bytes>(
         &'reader mut self,
         view: impl FnOnce(&'reader mut Vec<u8>) -> &'bytes [u8],
@@ -297,14 +309,7 @@ impl<R: Read> TemporalUnitReader<R> {
                 self.unit_offset = offset.get();
             }
             let size = self.unit.len() as u64 + self.buf.len() as u64;
-            if size > self.cap as u64 {
-                self.done = true;
-                return Err(ReaderError::UnitTooLarge {
-                    offset: ByteOffset::new(self.unit_offset),
-                    declared: size,
-                    cap: self.cap,
-                });
-            }
+            self.check_cap(self.unit_offset, size)?;
             self.unit.extend_from_slice(&self.buf);
         }
         if self.unit.is_empty() {
@@ -442,14 +447,7 @@ impl<R: Read> TemporalUnitReader<R> {
             }));
         };
         let size = u64::from(leb.value);
-        if size > self.cap as u64 {
-            self.done = true;
-            return Err(ReaderError::UnitTooLarge {
-                offset: ByteOffset::new(unit_offset),
-                declared: size,
-                cap: self.cap,
-            });
-        }
+        self.check_cap(unit_offset, size)?;
         let want = size as usize;
         let got = self.read_into_buf(want)?;
         if got < want {
@@ -505,15 +503,8 @@ impl<R: Read> TemporalUnitReader<R> {
             return Ok(Some(StreamUnit::IvfWarning(warning)));
         };
         let (size, pts) = decode_frame_header(header);
-        let payload_offset = self.pos; // == frame header offset + 12
-        if u64::from(size) > self.cap as u64 {
-            self.done = true;
-            return Err(ReaderError::UnitTooLarge {
-                offset: ByteOffset::new(payload_offset),
-                declared: u64::from(size),
-                cap: self.cap,
-            });
-        }
+        let payload_offset = self.pos;
+        self.check_cap(payload_offset, u64::from(size))?;
         self.buf.clear();
         let want = size as usize;
         let got = self.read_into_buf(want)?;
@@ -565,6 +556,7 @@ mod tests {
     use super::*;
     use crate::ivf::{IvfHeader, write_ivf_header};
     use crate::test_support::ivf_with_frame;
+
     struct OneByteAtATime<'a> {
         data: &'a [u8],
         pos: usize,
@@ -579,25 +571,18 @@ mod tests {
             Ok(1)
         }
     }
-    fn collect_annexb_units(data: &[u8]) -> Vec<(u64, Vec<u8>)> {
-        let mut reader = TemporalUnitReader::new(data);
+
+    const TWO_ANNEX_B_UNITS: [u8; 10] =
+        [0x01, 0x08, 0x02, 0x04, 0xAB, 0x01, 0x08, 0x02, 0x04, 0xCD];
+
+    fn collect_annexb_units<R: Read>(mut reader: TemporalUnitReader<R>) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::new();
         while let Some(StreamUnit::AnnexBObu { offset, bytes }) = reader.next_unit().unwrap() {
             out.push((offset.get(), bytes.to_vec()));
         }
         out
     }
-    #[test]
-    fn annexb_yields_each_obu_with_base_offset() {
-        let data = [0x01, 0x08, 0x02, 0x04, 0xAB];
-        let units = collect_annexb_units(&data);
-        assert_eq!(
-            units,
-            vec![(0, vec![0x01, 0x08]), (2, vec![0x02, 0x04, 0xAB])]
-        );
-    }
-    const TWO_ANNEX_B_UNITS: [u8; 10] =
-        [0x01, 0x08, 0x02, 0x04, 0xAB, 0x01, 0x08, 0x02, 0x04, 0xCD];
+
     fn collect_temporal_units<R: Read>(reader: &mut TemporalUnitReader<R>) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::new();
         while let Some(unit) = reader.next_temporal_unit().unwrap() {
@@ -606,42 +591,177 @@ mod tests {
         }
         out
     }
+
     #[test]
-    fn annexb_obus_group_into_temporal_units() {
-        let expected = vec![
+    fn annexb_units_grouping_trickle_cap_and_eof_cases() {
+        let data = [0x01, 0x08, 0x02, 0x04, 0xAB];
+        let expected_obus = vec![(0, vec![0x01, 0x08]), (2, vec![0x02, 0x04, 0xAB])];
+        assert_eq!(
+            collect_annexb_units(TemporalUnitReader::new(&data[..])),
+            expected_obus
+        );
+        assert_eq!(
+            collect_annexb_units(TemporalUnitReader::new(OneByteAtATime {
+                data: &data,
+                pos: 0
+            })),
+            expected_obus
+        );
+        assert!(
+            TemporalUnitReader::new(&[][..])
+                .next_unit()
+                .unwrap()
+                .is_none()
+        );
+        for trunc in [[0x05, 0x08], [0x81, 0x80]] {
+            assert_eq!(
+                collect_annexb_units(TemporalUnitReader::new(&trunc[..])),
+                vec![(0, trunc.to_vec())]
+            );
+        }
+
+        let expected_tus = vec![
             (0, TWO_ANNEX_B_UNITS[..5].to_vec()),
             (5, TWO_ANNEX_B_UNITS[5..].to_vec()),
         ];
-        let mut whole = TemporalUnitReader::new(&TWO_ANNEX_B_UNITS[..]);
-        assert_eq!(collect_temporal_units(&mut whole), expected);
-        let mut trickled = TemporalUnitReader::new(OneByteAtATime {
-            data: &TWO_ANNEX_B_UNITS,
-            pos: 0,
-        });
-        assert_eq!(collect_temporal_units(&mut trickled), expected);
-    }
-    #[test]
-    fn temporal_unit_into_keeps_the_next_annex_b_delimiter() {
+        assert_eq!(
+            collect_temporal_units(&mut TemporalUnitReader::new(&TWO_ANNEX_B_UNITS[..])),
+            expected_tus
+        );
+        assert_eq!(
+            collect_temporal_units(&mut TemporalUnitReader::new(OneByteAtATime {
+                data: &TWO_ANNEX_B_UNITS,
+                pos: 0
+            })),
+            expected_tus
+        );
+
         let mut reader = TemporalUnitReader::new(&TWO_ANNEX_B_UNITS[..]);
         let mut owned = Vec::new();
-        let first = reader.next_temporal_unit_into(&mut owned).unwrap().unwrap();
+        assert_eq!(
+            reader
+                .next_temporal_unit_into(&mut owned)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            &TWO_ANNEX_B_UNITS[..5]
+        );
         let second = reader.next_temporal_unit().unwrap().unwrap();
-        assert_eq!(first.bytes, &TWO_ANNEX_B_UNITS[..5]);
         assert_eq!(
             (second.index, second.offset.get(), second.bytes),
             (1, 5, &TWO_ANNEX_B_UNITS[5..])
         );
-    }
-    #[test]
-    fn annexb_temporal_unit_over_cap_is_error() {
-        let mut reader = TemporalUnitReader::with_max_unit_bytes(&TWO_ANNEX_B_UNITS[..], 4);
+
         assert!(matches!(
-            reader.next_temporal_unit(),
+            TemporalUnitReader::with_max_unit_bytes(&TWO_ANNEX_B_UNITS[..], 4).next_temporal_unit(),
             Err(ReaderError::UnitTooLarge { declared: 5, .. })
         ));
+        let mut over = vec![0xE8, 0x07];
+        over.extend_from_slice(&[0u8; 8]);
+        assert!(matches!(
+            TemporalUnitReader::with_max_unit_bytes(&over[..], 16).next_unit(),
+            Err(ReaderError::UnitTooLarge {
+                declared: 1000,
+                cap: 16,
+                ..
+            })
+        ));
     }
+
     #[test]
-    fn seek_reads_a_unit_again_in_both_formats() {
+    fn ivf_frames_chunking_transfer_warnings_and_errors() {
+        let payload = [0x01, 0x08];
+        let mut data = ivf_with_frame(&payload);
+        crate::ivf::write_ivf_frame(&mut data, 7, &[]).unwrap();
+        let mut r = TemporalUnitReader::new(io::Cursor::new(data.as_slice()));
+        assert_eq!(r.last_ivf_payload(), None);
+        let pos = r.next_temporal_unit().unwrap().unwrap().position();
+        assert_eq!(r.last_ivf_payload(), Some(payload.as_slice()));
+        r.seek(pos).unwrap();
+        assert_eq!(r.last_ivf_payload(), None);
+        assert!(
+            matches!(r.next_unit().unwrap(), Some(StreamUnit::IvfFrame { payload_offset, payload: p, .. }) if payload_offset == ByteOffset::new(44) && p == [0x01u8, 0x08].as_slice())
+        );
+        assert_eq!(r.last_ivf_payload(), Some(payload.as_slice()));
+        assert!(r.next_unit().unwrap().is_some() && r.last_ivf_payload() == Some([].as_slice()));
+        assert!(r.next_unit().unwrap().is_none() && r.last_ivf_payload().is_none());
+
+        let expected: Vec<u8> = (0..=u8::MAX).cycle().take(READ_CHUNK_BYTES + 3).collect();
+        let chunk_ivf = ivf_with_frame(&expected);
+        let mut cr = TemporalUnitReader::new(OneByteAtATime {
+            data: &chunk_ivf,
+            pos: 0,
+        });
+        assert!(
+            matches!(cr.next_unit().unwrap(), Some(StreamUnit::IvfFrame { payload, .. }) if payload == expected)
+        );
+        assert!(cr.next_unit().unwrap().is_none());
+
+        let mut xfer = ivf_with_frame(&[1, 2]);
+        crate::ivf::write_ivf_frame(&mut xfer, 7, &[3]).unwrap();
+        let mut xr = TemporalUnitReader::new(&xfer[..]);
+        let mut dest = vec![99];
+        let first = xr.next_temporal_unit_into(&mut dest).unwrap().unwrap();
+        assert_eq!(xr.last_ivf_payload(), None);
+        assert_eq!(xr.next_temporal_unit().unwrap().unwrap().bytes, &[3]);
+        assert_eq!(
+            (xr.last_ivf_payload(), first.bytes),
+            (Some([3].as_slice()), &[1, 2][..])
+        );
+
+        let multi = ivf_with_frame(&[0x01, 0x08, 0x02, 0x04, 0xAB]);
+        let mut mr = TemporalUnitReader::new(&multi[..]);
+        assert!(
+            matches!(mr.next_unit().unwrap(), Some(StreamUnit::IvfFrame { payload, .. }) if payload == [0x01u8, 0x08, 0x02, 0x04, 0xAB].as_slice())
+        );
+        assert!(mr.next_unit().unwrap().is_none());
+
+        let mut trunc_hdr = Vec::new();
+        write_ivf_header(&mut trunc_hdr, &IvfHeader::new(*b"AV02", 16, 16, 24, 1, 1)).unwrap();
+        trunc_hdr.extend_from_slice(&[0x05, 0x00]);
+        assert!(matches!(
+            TemporalUnitReader::new(&trunc_hdr[..]).next_unit().unwrap_err(),
+            ReaderError::Ivf(IvfError::TruncatedFrameHeader { frame_index: 0, offset, needed: 10 }) if offset == ByteOffset::new(trunc_hdr.len() as u64)
+        ));
+
+        let mut warn_ivf = ivf_with_frame(&[0x01, 0x08]);
+        warn_ivf.extend_from_slice(&[0x05, 0x00]);
+        let mut wr = TemporalUnitReader::new(&warn_ivf[..]);
+        assert!(matches!(
+            wr.next_unit().unwrap(),
+            Some(StreamUnit::IvfFrame { .. })
+        ));
+        assert!(matches!(
+            wr.next_unit().unwrap(),
+            Some(StreamUnit::IvfWarning(IvfWarning::TrailingPartialFrameHeader { frame_index: 1, offset, needed: 10 })) if offset == ByteOffset::new(warn_ivf.len() as u64)
+        ));
+        assert!(wr.last_ivf_payload().is_none() && wr.next_unit().unwrap().is_none());
+        let mut grouped = TemporalUnitReader::new(&warn_ivf[..]);
+        assert!(grouped.next_temporal_unit().unwrap().is_some() && grouped.ivf_warning().is_none());
+        assert!(grouped.next_temporal_unit().unwrap().is_none());
+        assert!(matches!(
+            grouped.ivf_warning(),
+            Some(IvfWarning::TrailingPartialFrameHeader { frame_index: 1, .. })
+        ));
+
+        let mut trunc_pay = ivf_with_frame(&[0x01, 0x08]);
+        trunc_pay.extend_from_slice(&5u32.to_le_bytes());
+        trunc_pay.extend_from_slice(&3u64.to_le_bytes());
+        trunc_pay.extend_from_slice(&[0x01, 0x08]);
+        let mut pr = TemporalUnitReader::new(&trunc_pay[..]);
+        assert!(matches!(
+            pr.next_unit().unwrap(),
+            Some(StreamUnit::IvfFrame { .. })
+        ));
+        assert!(matches!(
+            pr.next_unit().unwrap_err(),
+            ReaderError::Ivf(IvfError::TruncatedFramePayload { frame_index: 1, offset, size: 5, remaining: 2 }) if offset == ByteOffset::new(trunc_pay.len() as u64)
+        ));
+        assert_eq!(pr.last_ivf_payload(), None);
+    }
+
+    #[test]
+    fn seek_and_bounded_buffer_allocation_cases() {
         let mut ivf = ivf_with_frame(&[0x01, 0x08, 0x02, 0x04, 0xAB]);
         crate::ivf::write_ivf_frame(&mut ivf, 7, &[0x01, 0x08]).unwrap();
         let annex_b = [
@@ -657,233 +777,38 @@ mod tests {
             let units = collect_temporal_units(&mut reader);
             assert_eq!(units.len(), 2);
             let cap = units[1].1.len();
-            assert!(cap < units[0].1.len(), "the first unit is over the cap");
+            assert!(cap < units[0].1.len());
             let mut fresh = TemporalUnitReader::with_max_unit_bytes(io::Cursor::new(data), cap);
             fresh.seek(positions[1]).unwrap();
             let last = fresh.next_temporal_unit().unwrap().unwrap();
             assert_eq!((last.index, last.bytes), (1, &units[1].1[..]));
             assert!(fresh.next_temporal_unit().unwrap().is_none());
         }
-    }
-    #[test]
-    fn annexb_clean_eof_yields_none() {
-        let mut reader = TemporalUnitReader::new(&[][..]);
-        assert!(reader.next_unit().unwrap().is_none());
-    }
-    #[test]
-    fn reused_buffer_stays_bounded_by_largest_unit() {
-        let data: Vec<u8> = [0x01u8, 0x08].repeat(1000);
-        let mut reader = TemporalUnitReader::new(&data[..]);
+
+        let repeated: Vec<u8> = [0x01u8, 0x08].repeat(1000);
+        let mut rr = TemporalUnitReader::new(&repeated[..]);
         let mut count = 0;
-        while reader.next_unit().unwrap().is_some() {
+        while rr.next_unit().unwrap().is_some() {
             count += 1;
         }
-        assert_eq!(count, 1000);
-        assert!(
-            reader.buf_capacity() < 64,
-            "reused buffer grew with the stream: capacity {} vs stream {}",
-            reader.buf_capacity(),
-            data.len()
-        );
-    }
-    #[test]
-    fn declared_large_but_truncated_unit_does_not_eagerly_allocate() {
-        let mut data = vec![0x80, 0x80, 0x80, 0x64]; // leb128(200 MiB)
-        data.extend_from_slice(&[0x08; 4]);
-        let mut reader = TemporalUnitReader::new(&data[..]);
-        let _ = reader.next_unit().unwrap(); // yields the partial tail
-        assert!(
-            reader.buf_capacity() < (1 << 20),
-            "reused buffer eagerly grew toward the declared size: capacity {}",
-            reader.buf_capacity()
-        );
-    }
-    #[test]
-    fn ivf_declared_large_but_truncated_frame_does_not_eagerly_allocate() {
-        let mut data = Vec::new();
-        write_ivf_header(&mut data, &IvfHeader::new(*b"AV02", 16, 16, 24, 1, 1)).unwrap();
-        data.extend_from_slice(&(200u32 * 1024 * 1024).to_le_bytes()); // frame size ~200 MiB
-        data.extend_from_slice(&0u64.to_le_bytes()); // pts; no payload follows
-        let mut reader = TemporalUnitReader::new(&data[..]);
-        let err = reader.next_unit().unwrap_err();
-        assert_eq!(reader.last_ivf_payload(), None);
+        assert!(count == 1000 && rr.buf_capacity() < 64);
+
+        let mut big_ab = vec![0x80, 0x80, 0x80, 0x64];
+        big_ab.extend_from_slice(&[0x08; 4]);
+        let mut abr = TemporalUnitReader::new(&big_ab[..]);
+        let _ = abr.next_unit().unwrap();
+        assert!(abr.buf_capacity() < (1 << 20));
+
+        let mut big_ivf = Vec::new();
+        write_ivf_header(&mut big_ivf, &IvfHeader::new(*b"AV02", 16, 16, 24, 1, 1)).unwrap();
+        big_ivf.extend_from_slice(&(200u32 * 1024 * 1024).to_le_bytes());
+        big_ivf.extend_from_slice(&0u64.to_le_bytes());
+        let mut ir = TemporalUnitReader::new(&big_ivf[..]);
         assert!(matches!(
-            err,
+            ir.next_unit().unwrap_err(),
             ReaderError::Ivf(IvfError::TruncatedFramePayload { .. })
         ));
-        assert!(
-            reader.buf_capacity() < (1 << 20),
-            "reused buffer eagerly grew toward the declared frame size: capacity {}",
-            reader.buf_capacity()
-        );
-    }
-    #[test]
-    fn annexb_one_byte_at_a_time_matches_whole_buffer() {
-        let data = [0x01, 0x08, 0x02, 0x04, 0xAB];
-        let whole = collect_annexb_units(&data);
-        let mut reader = TemporalUnitReader::new(OneByteAtATime {
-            data: &data,
-            pos: 0,
-        });
-        let mut chunked = Vec::new();
-        while let Some(StreamUnit::AnnexBObu { offset, bytes }) = reader.next_unit().unwrap() {
-            chunked.push((offset.get(), bytes.to_vec()));
-        }
-        assert_eq!(whole, chunked);
-    }
-    #[test]
-    fn annexb_truncated_payload_yields_partial_tail() {
-        for data in [[0x05, 0x08], [0x81, 0x80]] {
-            let units = collect_annexb_units(&data);
-            assert_eq!(units, vec![(0, data.to_vec())]);
-        }
-    }
-    #[test]
-    fn ivf_yields_frame_payload_with_offset() {
-        let payload = [0x01, 0x08];
-        let mut data = ivf_with_frame(&payload);
-        crate::ivf::write_ivf_frame(&mut data, 7, &[]).unwrap();
-        let mut reader = TemporalUnitReader::new(io::Cursor::new(data.as_slice()));
-        assert_eq!(reader.last_ivf_payload(), None);
-        let position = reader.next_temporal_unit().unwrap().unwrap().position();
-        assert_eq!(reader.last_ivf_payload(), Some(payload.as_slice()));
-        reader.seek(position).unwrap();
-        assert_eq!(reader.last_ivf_payload(), None);
-        assert!(matches!(
-            reader.next_unit().unwrap(),
-            Some(StreamUnit::IvfFrame { payload_offset, payload, .. })
-                if payload_offset == ByteOffset::new(44) && payload == [0x01u8, 0x08].as_slice()
-        ));
-        assert_eq!(reader.last_ivf_payload(), Some(payload.as_slice()));
-        assert!(reader.next_unit().unwrap().is_some());
-        assert_eq!(reader.last_ivf_payload(), Some([].as_slice()));
-        assert!(reader.next_unit().unwrap().is_none());
-        assert_eq!(reader.last_ivf_payload(), None);
-    }
-    #[test]
-    fn ivf_short_reads_reassemble_a_frame_across_chunk_boundaries() {
-        let expected: Vec<u8> = (0..=u8::MAX).cycle().take(READ_CHUNK_BYTES + 3).collect();
-        let data = ivf_with_frame(&expected);
-        let mut reader = TemporalUnitReader::new(OneByteAtATime {
-            data: &data,
-            pos: 0,
-        });
-        assert!(matches!(
-            reader.next_unit().unwrap(),
-            Some(StreamUnit::IvfFrame { payload, .. })
-                if payload == expected
-        ));
-        assert!(reader.next_unit().unwrap().is_none());
-    }
-    #[test]
-    fn transferred_ivf_payload_belongs_to_the_destination() {
-        let mut data = ivf_with_frame(&[1, 2]);
-        crate::ivf::write_ivf_frame(&mut data, 7, &[3]).unwrap();
-        let mut reader = TemporalUnitReader::new(&data[..]);
-        let mut destination = vec![99];
-        let first = reader
-            .next_temporal_unit_into(&mut destination)
-            .unwrap()
-            .unwrap();
-        assert_eq!(reader.last_ivf_payload(), None);
-        assert_eq!(reader.next_temporal_unit().unwrap().unwrap().bytes, &[3]);
-        assert_eq!(reader.last_ivf_payload(), Some([3].as_slice()));
-        assert_eq!(first.bytes, &[1, 2]);
-    }
-    #[test]
-    fn ivf_truncated_initial_frame_header_is_error() {
-        let mut data = Vec::new();
-        write_ivf_header(&mut data, &IvfHeader::new(*b"AV02", 16, 16, 24, 1, 1)).unwrap();
-        data.extend_from_slice(&[0x05, 0x00]);
-        let mut reader = TemporalUnitReader::new(&data[..]);
-        let err = reader.next_unit().unwrap_err();
-        assert!(matches!(
-            err,
-            ReaderError::Ivf(IvfError::TruncatedFrameHeader {
-                frame_index: 0,
-                offset,
-                needed: 10,
-            }) if offset == ByteOffset::new(data.len() as u64)
-        ));
-    }
-    #[test]
-    fn ivf_trailing_partial_header_after_frame_is_warning() {
-        let mut data = ivf_with_frame(&[0x01, 0x08]);
-        data.extend_from_slice(&[0x05, 0x00]);
-        let mut reader = TemporalUnitReader::new(&data[..]);
-        assert!(matches!(
-            reader.next_unit().unwrap(),
-            Some(StreamUnit::IvfFrame { .. })
-        ));
-        let warning = reader.next_unit().unwrap().expect("a warning");
-        assert!(matches!(
-            warning,
-            StreamUnit::IvfWarning(IvfWarning::TrailingPartialFrameHeader {
-                frame_index: 1,
-                offset,
-                needed: 10,
-            }) if offset == ByteOffset::new(data.len() as u64)
-        ));
-        assert_eq!(reader.last_ivf_payload(), None);
-        assert!(reader.next_unit().unwrap().is_none());
-        let mut grouped = TemporalUnitReader::new(&data[..]);
-        assert!(grouped.next_temporal_unit().unwrap().is_some());
-        assert!(grouped.ivf_warning().is_none());
-        assert!(grouped.next_temporal_unit().unwrap().is_none());
-        assert!(matches!(
-            grouped.ivf_warning(),
-            Some(IvfWarning::TrailingPartialFrameHeader { frame_index: 1, .. })
-        ));
-    }
-    #[test]
-    fn annexb_unit_over_cap_is_error() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&[0xE8, 0x07]);
-        data.extend_from_slice(&[0u8; 8]);
-        let mut reader = TemporalUnitReader::with_max_unit_bytes(&data[..], 16);
-        let err = reader.next_unit().unwrap_err();
-        assert!(matches!(
-            err,
-            ReaderError::UnitTooLarge {
-                declared: 1000,
-                cap: 16,
-                ..
-            }
-        ));
-    }
-    #[test]
-    fn ivf_truncated_frame_payload_is_error() {
-        let mut data = ivf_with_frame(&[0x01, 0x08]);
-        data.extend_from_slice(&5u32.to_le_bytes());
-        data.extend_from_slice(&3u64.to_le_bytes());
-        data.extend_from_slice(&[0x01, 0x08]);
-        let mut reader = TemporalUnitReader::new(&data[..]);
-        assert!(matches!(
-            reader.next_unit().unwrap(),
-            Some(StreamUnit::IvfFrame { .. })
-        ));
-        let err = reader.next_unit().unwrap_err();
-        assert_eq!(reader.last_ivf_payload(), None);
-        assert!(matches!(
-            err,
-            ReaderError::Ivf(IvfError::TruncatedFramePayload {
-                frame_index: 1,
-                offset,
-                size: 5,
-                remaining: 2,
-            }) if offset == ByteOffset::new(data.len() as u64)
-        ));
-    }
-    #[test]
-    fn ivf_yields_each_obu_of_a_multi_obu_frame_as_one_payload() {
-        let data = ivf_with_frame(&[0x01, 0x08, 0x02, 0x04, 0xAB]);
-        let mut reader = TemporalUnitReader::new(&data[..]);
-        assert!(matches!(
-            reader.next_unit().unwrap(),
-            Some(StreamUnit::IvfFrame { payload, .. })
-                if payload == [0x01u8, 0x08, 0x02, 0x04, 0xAB].as_slice()
-        ));
-        assert!(reader.next_unit().unwrap().is_none());
+        assert!(ir.last_ivf_payload().is_none() && ir.buf_capacity() < (1 << 20));
     }
 }
 
@@ -891,12 +816,12 @@ mod tests {
 mod proptests {
     use super::*;
     use proptest::prelude::*;
+
     fn drain(data: &[u8]) {
         let mut reader = TemporalUnitReader::new(data);
         for _ in 0..100_000 {
-            match reader.next_unit() {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
+            if !matches!(reader.next_unit(), Ok(Some(_))) {
+                break;
             }
         }
         let mut reader = TemporalUnitReader::new(io::Cursor::new(data));
@@ -909,17 +834,15 @@ mod proptests {
             assert!(matches!(reader.next_temporal_unit(), Ok(Some(unit)) if unit.bytes == bytes));
         }
     }
+
     proptest! {
         #[test]
-        fn reader_never_panics(data in proptest::collection::vec(any::<u8>(), 0..2048)) {
+        fn reader_and_ivf_never_panic(data in proptest::collection::vec(any::<u8>(), 0..2048)) {
             drain(&data);
-        }
-        #[test]
-        fn ivf_reader_never_panics(tail in proptest::collection::vec(any::<u8>(), 0..2048)) {
-            let mut data = Vec::with_capacity(IVF_SIGNATURE.len() + tail.len());
-            data.extend_from_slice(&IVF_SIGNATURE);
-            data.extend_from_slice(&tail);
-            drain(&data);
+            let mut ivf = Vec::with_capacity(IVF_SIGNATURE.len() + data.len());
+            ivf.extend_from_slice(&IVF_SIGNATURE);
+            ivf.extend_from_slice(&data);
+            drain(&ivf);
         }
     }
 }

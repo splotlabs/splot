@@ -21,77 +21,80 @@ fn obu(obu_type: ObuType, xlayer: u8, mlayer: u8, offset: u64) -> ObuEnvelope<'s
     }
 }
 
-fn frame_with(
-    obu_type: ObuType,
-    boundary: FrameBoundary,
-    output: Option<bool>,
-    order_hint: Option<u32>,
-    order_hint_bits: Option<u32>,
-) -> (ObuType, CeluRole) {
+type RoleStep = (ObuType, CeluRole);
+type Step = (u8, u8, RoleStep);
+type DohStep = (Option<Option<u32>>, Option<Step>);
+
+const fn mk(
+    ty: ObuType,
+    b: FrameBoundary,
+    out: Option<bool>,
+    oh: Option<u32>,
+    bits: Option<u32>,
+) -> RoleStep {
     (
-        obu_type,
+        ty,
         CeluRole::Frame(FrameFacts {
-            boundary,
-            output,
-            order_hint,
-            order_hint_bits,
+            boundary: b,
+            output: out,
+            order_hint: oh,
+            order_hint_bits: bits,
         }),
     )
 }
-
-fn opens(ty: ObuType, output: Option<bool>, hint: Option<u32>) -> (ObuType, CeluRole) {
-    frame_with(ty, FrameBoundary::OpensNewUnit, output, hint, None)
+const fn opens(ty: ObuType, out: Option<bool>, oh: Option<u32>) -> RoleStep {
+    mk(ty, FrameBoundary::OpensNewUnit, out, oh, None)
 }
-
-fn cont(ty: ObuType, output: Option<bool>, hint: Option<u32>) -> (ObuType, CeluRole) {
-    frame_with(ty, FrameBoundary::ContinuesUnit, output, hint, None)
+const fn cont(ty: ObuType, out: Option<bool>, oh: Option<u32>) -> RoleStep {
+    mk(ty, FrameBoundary::ContinuesUnit, out, oh, None)
 }
-
-fn ambig(ty: ObuType, output: Option<bool>, hint: Option<u32>) -> (ObuType, CeluRole) {
-    frame_with(ty, FrameBoundary::Ambiguous, output, hint, None)
+const fn ambig(ty: ObuType, out: Option<bool>, oh: Option<u32>) -> RoleStep {
+    mk(ty, FrameBoundary::Ambiguous, out, oh, None)
 }
-
-fn out_frame(hint: u32) -> (ObuType, CeluRole) {
-    opens(ObuType::RegularTileGroup, Some(true), Some(hint))
+const fn out_f(oh: u32) -> RoleStep {
+    opens(ObuType::RegularTileGroup, Some(true), Some(oh))
 }
-
-fn out_frame_bits(hint: u32, bits: u32) -> (ObuType, CeluRole) {
-    frame_with(
-        ObuType::RegularTileGroup,
-        FrameBoundary::OpensNewUnit,
-        Some(true),
-        Some(hint),
-        Some(bits),
-    )
-}
-
-fn non_out(ty: ObuType) -> (ObuType, CeluRole) {
+const fn non_out(ty: ObuType) -> RoleStep {
     opens(ty, Some(false), Some(0))
 }
-
-fn clk(output: bool) -> (ObuType, CeluRole) {
-    opens(ObuType::ClosedLoopKey, Some(output), Some(0))
+const fn clk(out: bool) -> RoleStep {
+    opens(ObuType::ClosedLoopKey, Some(out), Some(0))
 }
-
-fn olk() -> (ObuType, CeluRole) {
-    opens(ObuType::OpenLoopKey, Some(true), Some(0))
-}
-
-fn lead(ty: ObuType) -> (ObuType, CeluRole) {
+const fn lead(ty: ObuType) -> RoleStep {
     opens(ty, Some(true), Some(0))
+}
+const fn s(m: u8, r: RoleStep) -> Step {
+    (0, m, r)
+}
+const fn df(x: u8, oh: u32, bits: u32) -> DohStep {
+    (
+        Some(Some(bits)),
+        Some((
+            x,
+            0,
+            mk(
+                ObuType::RegularTileGroup,
+                FrameBoundary::OpensNewUnit,
+                Some(true),
+                Some(oh),
+                Some(bits),
+            ),
+        )),
+    )
+}
+const fn db(bits: Option<u32>) -> DohStep {
+    (Some(bits), None)
 }
 
 fn has(report: &ValidationReport, rule: &str) -> bool {
     report.errors().any(|d| d.rule_id == rule)
 }
 
-type RoleStep = (ObuType, CeluRole);
-type Step = (u8, u8, RoleStep);
-type DohStep = (Option<Option<u32>>, Option<Step>);
-
 fn run(steps: &[Step], flush: bool) -> ValidationReport {
-    let mut t = CodedExtendedLayerTracker::default();
-    let mut r = ValidationReport::new();
+    let (mut t, mut r) = (
+        CodedExtendedLayerTracker::default(),
+        ValidationReport::new(),
+    );
     for (i, &(x, m, (ty, role))) in steps.iter().enumerate() {
         t.observe(&obu(ty, x, m, i as u64), role, &mut r);
     }
@@ -102,8 +105,10 @@ fn run(steps: &[Step], flush: bool) -> ValidationReport {
 }
 
 fn run_doh(doh_active: bool, steps: &[DohStep]) -> ValidationReport {
-    let mut t = CodedExtendedLayerTracker::default();
-    let mut r = ValidationReport::new();
+    let (mut t, mut r) = (
+        CodedExtendedLayerTracker::default(),
+        ValidationReport::new(),
+    );
     for (i, &(bits, obs)) in steps.iter().enumerate() {
         if let Some(b) = bits {
             t.note_order_hint_bits(b, ByteOffset::new(i as u64));
@@ -140,112 +145,32 @@ fn in_unit_order_and_output_slot_grammar() {
     let tip_amb = ambig(ObuType::RegularTip, None, None);
     let tip_non = non_out(ObuType::RegularTip);
     let tg_non = non_out(ObuType::RegularTileGroup);
-    let cases: &[(&str, &[Step], bool)] = &[
-        ("hls out of order", &[(0, 0, ops), (0, 0, lcr)], true),
+    let cases: &[(&[Step], bool)] = &[
+        (&[s(0, ops), s(0, lcr)], true),
         (
-            "hls in order",
-            &[
-                (0, 0, lcr),
-                (0, 0, lcr),
-                (0, 0, ops),
-                (0, 0, atlas),
-                (0, 0, seq),
-            ],
+            &[s(0, lcr), s(0, lcr), s(0, ops), s(0, atlas), s(0, seq)],
             false,
         ),
-        (
-            "hls after frame region deferred",
-            &[(0, 0, out_frame(0)), (0, 0, lcr)],
-            false,
-        ),
-        (
-            "descending mlayer",
-            &[(0, 1, out_frame(0)), (0, 0, out_frame(0))],
-            true,
-        ),
-        (
-            "ascending mlayer",
-            &[(0, 0, out_frame(0)), (0, 1, out_frame(0))],
-            false,
-        ),
-        (
-            "padding transparent",
-            &[(0, 0, ops), (0, 0, pad), (0, 0, lcr)],
-            true,
-        ),
-        (
-            "second output in layer",
-            &[(0, 0, out_frame(0)), (0, 0, out_frame(0))],
-            true,
-        ),
-        (
-            "non-output after output",
-            &[(0, 0, out_frame(0)), (0, 0, tg_non)],
-            true,
-        ),
-        (
-            "unknown after output",
-            &[(0, 0, out_frame(0)), (0, 0, unk)],
-            true,
-        ),
-        (
-            "unknown before non-output",
-            &[(0, 0, unk), (0, 0, tg_non)],
-            false,
-        ),
-        (
-            "non-outputs then output",
-            &[(0, 0, tg_non), (0, 0, tg_non), (0, 0, out_frame(0))],
-            false,
-        ),
-        (
-            "decided after output across ambiguous",
-            &[(0, 0, tip_out), (0, 0, tip_amb), (0, 0, tip_non)],
-            true,
-        ),
-        (
-            "output then ambiguous only",
-            &[(0, 0, tip_out), (0, 0, tip_amb)],
-            false,
-        ),
-        (
-            "tip brt tip two units",
-            &[(0, 0, tip_out), (0, 0, tip_non)],
-            true,
-        ),
-        (
-            "ci higher mlayer then frame lower",
-            &[(0, 1, ci), (0, 0, out_frame(0))],
-            true,
-        ),
-        (
-            "interior higher mlayer then frame lower",
-            &[(0, 1, qm), (0, 0, out_frame(0))],
-            true,
-        ),
-        (
-            "ascending with ci heads",
-            &[
-                (0, 0, ci),
-                (0, 0, out_frame(0)),
-                (0, 1, ci),
-                (0, 1, out_frame(0)),
-            ],
-            false,
-        ),
-        (
-            "suffix interior same mlayer",
-            &[(0, 0, out_frame(0)), (0, 0, meta), (0, 1, out_frame(0))],
-            false,
-        ),
+        (&[s(0, out_f(0)), s(0, lcr)], false),
+        (&[s(1, out_f(0)), s(0, out_f(0))], true),
+        (&[s(0, out_f(0)), s(1, out_f(0))], false),
+        (&[s(0, ops), s(0, pad), s(0, lcr)], true),
+        (&[s(0, out_f(0)), s(0, out_f(0))], true),
+        (&[s(0, out_f(0)), s(0, tg_non)], true),
+        (&[s(0, out_f(0)), s(0, unk)], true),
+        (&[s(0, unk), s(0, tg_non)], false),
+        (&[s(0, tg_non), s(0, tg_non), s(0, out_f(0))], false),
+        (&[s(0, tip_out), s(0, tip_amb), s(0, tip_non)], true),
+        (&[s(0, tip_out), s(0, tip_amb)], false),
+        (&[s(0, tip_out), s(0, tip_non)], true),
+        (&[s(1, ci), s(0, out_f(0))], true),
+        (&[s(1, qm), s(0, out_f(0))], true),
+        (&[s(0, ci), s(0, out_f(0)), s(1, ci), s(1, out_f(0))], false),
+        (&[s(0, out_f(0)), s(0, meta), s(1, out_f(0))], false),
     ];
-    for &(label, steps, expect_error) in cases {
+    for (i, &(steps, want)) in cases.iter().enumerate() {
         let r = run(steps, false);
-        assert_eq!(
-            has(&r, "celu/in-unit-order"),
-            expect_error,
-            "{label}; report: {r}"
-        );
+        assert_eq!(has(&r, "celu/in-unit-order"), want, "case {i}; {r}");
     }
 }
 
@@ -263,449 +188,202 @@ fn output_presence_and_non_output_without_output_rules() {
     let tip_amb_non = ambig(ObuType::RegularTip, Some(false), Some(0));
     let br_non = opens(ObuType::BridgeFrame, Some(false), None);
     let br_amb = ambig(ObuType::BridgeFrame, Some(false), None);
-    let cases: &[(&str, &[Step], &str, bool)] = &[
+    let miss = "celu/missing-output-frame-unit";
+    let no_out = "celu/non-output-without-output";
+    let cases: &[(&[Step], &str, bool)] = &[
+        (&[s(0, tg_non)], miss, true),
+        (&[s(0, out_f(0))], miss, false),
+        (&[s(0, tg_unk)], miss, false),
+        (&[s(0, lcr)], miss, true),
+        (&[s(0, pad)], miss, false),
+        (&[s(0, out_f(0)), s(1, tg_non)], no_out, true),
+        (&[s(0, tg_non), s(0, out_f(0))], no_out, false),
+        (&[s(1, out_f(0)), s(0, tg_non), s(0, tg_unk)], no_out, false),
+        (&[s(0, tip_non), s(0, tip_amb_unk)], miss, false),
         (
-            "no output unit",
-            &[(0, 0, tg_non)],
-            "celu/missing-output-frame-unit",
-            true,
-        ),
-        (
-            "has output unit",
-            &[(0, 0, out_frame(0))],
-            "celu/missing-output-frame-unit",
+            &[s(0, out_f(0)), s(1, tip_non), s(1, tip_amb_unk)],
+            no_out,
             false,
         ),
-        (
-            "unknown output drops presence",
-            &[(0, 0, tg_unk)],
-            "celu/missing-output-frame-unit",
-            false,
-        ),
-        (
-            "header-only fires missing output",
-            &[(0, 0, lcr)],
-            "celu/missing-output-frame-unit",
-            true,
-        ),
-        (
-            "padding-only group is silent",
-            &[(0, 0, pad)],
-            "celu/missing-output-frame-unit",
-            false,
-        ),
-        (
-            "non-output without output in layer",
-            &[(0, 0, out_frame(0)), (0, 1, tg_non)],
-            "celu/non-output-without-output",
-            true,
-        ),
-        (
-            "non-output with output in same layer",
-            &[(0, 0, tg_non), (0, 0, out_frame(0))],
-            "celu/non-output-without-output",
-            false,
-        ),
-        (
-            "non-output drops when layer output unknown",
-            &[(0, 1, out_frame(0)), (0, 0, tg_non), (0, 0, tg_unk)],
-            "celu/non-output-without-output",
-            false,
-        ),
-        (
-            "ambiguous undecided poisons missing output",
-            &[(0, 0, tip_non), (0, 0, tip_amb_unk)],
-            "celu/missing-output-frame-unit",
-            false,
-        ),
-        (
-            "ambiguous undecided poisons non-output",
-            &[(0, 0, out_frame(0)), (0, 1, tip_non), (0, 1, tip_amb_unk)],
-            "celu/non-output-without-output",
-            false,
-        ),
-        (
-            "ambiguous bridge does not poison missing output",
-            &[(0, 0, br_non), (0, 0, br_amb)],
-            "celu/missing-output-frame-unit",
-            true,
-        ),
-        (
-            "ambiguous bridge does not poison non-output",
-            &[(0, 0, out_frame(0)), (0, 1, br_non), (0, 1, br_amb)],
-            "celu/non-output-without-output",
-            true,
-        ),
+        (&[s(0, br_non), s(0, br_amb)], miss, true),
+        (&[s(0, out_f(0)), s(1, br_non), s(1, br_amb)], no_out, true),
     ];
-    for &(label, steps, rule, expect_error) in cases {
+    for (i, &(steps, rule, want)) in cases.iter().enumerate() {
         let r = run(steps, true);
-        assert_eq!(has(&r, rule), expect_error, "{label}; report: {r}");
+        assert_eq!(has(&r, rule), want, "case {i}; {r}");
     }
-    let r_amb = run(&[(0, 1, tip_non), (0, 1, tip_amb_non)], true);
+    let r_amb = run(&[s(1, tip_non), s(1, tip_amb_non)], true);
     assert!(
-        has(&r_amb, "celu/missing-output-frame-unit") && !has(&r_amb, "celu/in-unit-order"),
-        "report: {r_amb}"
+        has(&r_amb, miss) && !has(&r_amb, "celu/in-unit-order"),
+        "{r_amb}"
     );
-    let r_unk = run_doh(true, &[(None, Some((0, 0, tg_unk)))]);
-    assert!(r_unk.diagnostics.is_empty(), "report: {r_unk}");
+    assert!(
+        run_doh(true, &[(None, Some(s(0, tg_unk)))])
+            .diagnostics
+            .is_empty()
+    );
 }
 
 #[test]
 fn intra_celu_order_hint_key_leading_and_ci_rules() {
-    let out_unk_hint = opens(ObuType::RegularTileGroup, Some(true), None);
+    let unk_oh = opens(ObuType::RegularTileGroup, Some(true), None);
     let ci = (
         ObuType::ContentInterpretation,
         CeluRole::ContentInterpretation,
     );
+    let olk = opens(ObuType::OpenLoopKey, Some(true), Some(0));
     let tip_non = non_out(ObuType::RegularTip);
     let tip_amb_non = ambig(ObuType::RegularTip, Some(false), Some(0));
     let tip_amb_unk = ambig(ObuType::RegularTip, None, None);
     let clk_amb = ambig(ObuType::ClosedLoopKey, Some(true), Some(0));
-    let cases: &[(&str, &[Step], bool, &str, bool)] = &[
+    let lead_tg = lead(ObuType::LeadingTileGroup);
+    let oh_r = "celu/output-order-hint-mismatch";
+    let mix_r = "celu/clk-olk-mixed";
+    let key_r = "celu/key-not-in-first-unit";
+    let low_r = "celu/lowest-layer-not-key";
+    let lead_r = "celu/leading-frame-mix";
+    let ci_r = "celu/content-interpretation-not-in-first-unit";
+    let cases: &[(&[Step], bool, &str, bool)] = &[
+        (&[s(0, out_f(3)), s(1, out_f(7))], true, oh_r, true),
+        (&[s(0, out_f(5)), s(1, out_f(5))], true, oh_r, false),
         (
-            "different order_hint",
-            &[(0, 0, out_frame(3)), (0, 1, out_frame(7))],
+            &[s(0, out_f(3)), s(1, unk_oh), s(2, out_f(7))],
             true,
-            "celu/output-order-hint-mismatch",
+            oh_r,
             true,
         ),
+        (&[s(0, out_f(3)), s(1, unk_oh)], true, oh_r, false),
+        (&[s(0, clk(true)), s(1, olk)], false, mix_r, true),
+        (&[s(0, olk), s(0, clk_amb)], false, mix_r, true),
         (
-            "same order_hint",
-            &[(0, 0, out_frame(5)), (0, 1, out_frame(5))],
-            true,
-            "celu/output-order-hint-mismatch",
-            false,
-        ),
-        (
-            "mismatch despite third unknown hint",
             &[
-                (0, 0, out_frame(3)),
-                (0, 1, out_unk_hint),
-                (0, 2, out_frame(7)),
-            ],
-            true,
-            "celu/output-order-hint-mismatch",
-            true,
-        ),
-        (
-            "single known plus unknown hint silent",
-            &[(0, 0, out_frame(3)), (0, 1, out_unk_hint)],
-            true,
-            "celu/output-order-hint-mismatch",
-            false,
-        ),
-        (
-            "clk and olk mixed",
-            &[(0, 0, clk(true)), (0, 1, olk())],
-            false,
-            "celu/clk-olk-mixed",
-            true,
-        ),
-        (
-            "olk then ambiguous clk",
-            &[(0, 0, olk()), (0, 0, clk_amb)],
-            false,
-            "celu/clk-olk-mixed",
-            true,
-        ),
-        (
-            "clk opener then olk continuation",
-            &[
-                (0, 0, clk(true)),
-                (0, 0, cont(ObuType::OpenLoopKey, Some(true), Some(0))),
+                s(0, clk(true)),
+                s(0, cont(ObuType::OpenLoopKey, Some(true), Some(0))),
             ],
             false,
-            "celu/clk-olk-mixed",
+            mix_r,
             true,
         ),
+        (&[s(0, out_f(0)), s(0, clk(true))], false, key_r, true),
+        (&[s(0, clk(true))], false, key_r, false),
         (
-            "clk not in first unit",
-            &[(0, 0, out_frame(0)), (0, 0, clk(true))],
+            &[s(0, tip_non), s(0, tip_amb_non), s(0, clk(false))],
             false,
-            "celu/key-not-in-first-unit",
+            key_r,
             true,
         ),
+        (&[s(0, tip_amb_non), s(0, clk(false))], false, key_r, false),
+        (&[s(0, out_f(0)), s(1, clk(true))], true, low_r, true),
+        (&[s(0, clk(true)), s(1, clk(true))], true, low_r, false),
+        (&[s(0, lead_tg), s(1, out_f(0))], false, lead_r, true),
+        (&[s(0, clk(true)), s(1, out_f(0))], false, lead_r, false),
+        (&[s(0, clk(true)), s(1, lead_tg)], false, lead_r, false),
         (
-            "clk in first unit",
-            &[(0, 0, clk(true))],
+            &[s(0, lead_tg), s(1, lead(ObuType::LeadingSef))],
             false,
-            "celu/key-not-in-first-unit",
-            false,
-        ),
-        (
-            "decided then ambiguous then clk",
-            &[(0, 0, tip_non), (0, 0, tip_amb_non), (0, 0, clk(false))],
-            false,
-            "celu/key-not-in-first-unit",
-            true,
-        ),
-        (
-            "ambiguous then decided clk silent",
-            &[(0, 0, tip_amb_non), (0, 0, clk(false))],
-            false,
-            "celu/key-not-in-first-unit",
+            lead_r,
             false,
         ),
+        (&[s(0, lead_tg), s(0, tip_amb_unk)], false, lead_r, true),
+        (&[s(0, lead_tg), s(0, clk_amb)], false, lead_r, false),
         (
-            "clk lowest layer not key",
-            &[(0, 0, out_frame(0)), (0, 1, clk(true))],
-            true,
-            "celu/lowest-layer-not-key",
-            true,
-        ),
-        (
-            "clk lowest layer is key",
-            &[(0, 0, clk(true)), (0, 1, clk(true))],
-            true,
-            "celu/lowest-layer-not-key",
-            false,
-        ),
-        (
-            "mixed leading and regular",
             &[
-                (0, 0, lead(ObuType::LeadingTileGroup)),
-                (0, 1, out_frame(0)),
+                s(0, lead_tg),
+                s(0, cont(ObuType::RegularTileGroup, Some(true), Some(0))),
             ],
             false,
-            "celu/leading-frame-mix",
+            lead_r,
             true,
         ),
-        (
-            "clk with regular silent on leading mix",
-            &[(0, 0, clk(true)), (0, 1, out_frame(0))],
-            false,
-            "celu/leading-frame-mix",
-            false,
-        ),
-        (
-            "clk with leading silent on leading mix",
-            &[(0, 0, clk(true)), (0, 1, lead(ObuType::LeadingTileGroup))],
-            false,
-            "celu/leading-frame-mix",
-            false,
-        ),
-        (
-            "all leading silent",
-            &[
-                (0, 0, lead(ObuType::LeadingTileGroup)),
-                (0, 1, lead(ObuType::LeadingSef)),
-            ],
-            false,
-            "celu/leading-frame-mix",
-            false,
-        ),
-        (
-            "leading then ambiguous regular",
-            &[(0, 0, lead(ObuType::LeadingTileGroup)), (0, 0, tip_amb_unk)],
-            false,
-            "celu/leading-frame-mix",
-            true,
-        ),
-        (
-            "leading then ambiguous clk excluded",
-            &[(0, 0, lead(ObuType::LeadingTileGroup)), (0, 0, clk_amb)],
-            false,
-            "celu/leading-frame-mix",
-            false,
-        ),
-        (
-            "leading opener then regular continuation",
-            &[
-                (0, 0, lead(ObuType::LeadingTileGroup)),
-                (0, 0, cont(ObuType::RegularTileGroup, Some(true), Some(0))),
-            ],
-            false,
-            "celu/leading-frame-mix",
-            true,
-        ),
-        (
-            "ci outside first frame unit",
-            &[(0, 0, out_frame(0)), (0, 0, ci)],
-            false,
-            "celu/content-interpretation-not-in-first-unit",
-            true,
-        ),
-        (
-            "ci in first frame unit",
-            &[(0, 0, ci), (0, 0, out_frame(0))],
-            false,
-            "celu/content-interpretation-not-in-first-unit",
-            false,
-        ),
+        (&[s(0, out_f(0)), s(0, ci)], false, ci_r, true),
+        (&[s(0, ci), s(0, out_f(0))], false, ci_r, false),
     ];
-    for &(label, steps, flush, rule, expect_error) in cases {
+    for (i, &(steps, flush, rule, want)) in cases.iter().enumerate() {
         let r = run(steps, flush);
-        assert_eq!(has(&r, rule), expect_error, "{label}; report: {r}");
+        assert_eq!(has(&r, rule), want, "case {i}; {r}");
     }
 }
 
 #[test]
 fn doh_cross_celu_order_hint_and_bits_rules() {
-    let out_unk_hint = opens(ObuType::RegularTileGroup, Some(true), None);
+    let unk_oh = opens(ObuType::RegularTileGroup, Some(true), None);
     let tg_non = non_out(ObuType::RegularTileGroup);
-    let cases: &[(&str, bool, &[DohStep], bool, bool)] = &[
+    let cases: &[(bool, &[DohStep], bool, bool)] = &[
+        (true, &[df(0, 1, 4), df(1, 2, 4)], true, false),
+        (true, &[df(0, 1, 4), df(1, 2, 5)], false, true),
         (
-            "mismatch under flag",
             true,
-            &[
-                (Some(Some(4)), Some((0, 0, out_frame_bits(1, 4)))),
-                (Some(Some(4)), Some((1, 0, out_frame_bits(2, 4)))),
-            ],
-            true,
+            &[df(0, 1, 4), (Some(None), Some((1, 0, out_f(2))))],
+            false,
             false,
         ),
         (
-            "drops when bits differ",
-            true,
-            &[
-                (Some(Some(4)), Some((0, 0, out_frame_bits(1, 4)))),
-                (Some(Some(5)), Some((1, 0, out_frame_bits(2, 5)))),
-            ],
             false,
-            true,
-        ),
-        (
-            "drops when bits unknown",
-            true,
             &[
-                (Some(Some(4)), Some((0, 0, out_frame_bits(1, 4)))),
-                (Some(None), Some((1, 0, out_frame(2)))),
+                (None, Some((0, 0, out_f(1)))),
+                (None, Some((1, 0, out_f(2)))),
             ],
             false,
             false,
         ),
         (
-            "silent without flag",
-            false,
+            true,
             &[
-                (None, Some((0, 0, out_frame(1)))),
-                (None, Some((1, 0, out_frame(2)))),
+                (None, Some((0, 0, out_f(4)))),
+                (None, Some((1, 0, out_f(4)))),
             ],
             false,
             false,
         ),
         (
-            "agreement under flag silent",
             true,
-            &[
-                (None, Some((0, 0, out_frame(4)))),
-                (None, Some((1, 0, out_frame(4)))),
-            ],
+            &[(None, Some((0, 0, out_f(1)))), (None, Some((1, 0, unk_oh)))],
             false,
             false,
         ),
         (
-            "drops when a celu hint unknown",
             true,
             &[
-                (None, Some((0, 0, out_frame(1)))),
-                (None, Some((1, 0, out_unk_hint))),
-            ],
-            false,
-            false,
-        ),
-        (
-            "fires despite third undecidable celu",
-            true,
-            &[
-                (Some(Some(4)), Some((0, 0, out_frame_bits(1, 4)))),
-                (Some(Some(4)), Some((1, 0, out_frame_bits(2, 4)))),
-                (Some(Some(4)), Some((2, 0, out_unk_hint))),
+                df(0, 1, 4),
+                df(1, 2, 4),
+                (Some(Some(4)), Some((2, 0, unk_oh))),
             ],
             true,
             false,
         ),
         (
-            "fires despite unknown-bits non-output unit",
             true,
-            &[
-                (Some(Some(4)), Some((0, 0, out_frame_bits(1, 4)))),
-                (Some(Some(4)), Some((1, 0, out_frame_bits(2, 4)))),
-                (Some(None), Some((2, 0, tg_non))),
-            ],
+            &[df(0, 1, 4), df(1, 2, 4), (Some(None), Some((2, 0, tg_non)))],
             true,
             false,
         ),
+        (true, &[df(0, 0, 4), df(1, 1, 5), df(2, 2, 5)], true, true),
+        (true, &[df(0, 0, 4), df(1, 7, 5), df(2, 7, 5)], false, true),
         (
-            "fires within later bits group",
             true,
             &[
-                (Some(Some(4)), Some((0, 0, out_frame_bits(0, 4)))),
-                (Some(Some(5)), Some((1, 0, out_frame_bits(1, 5)))),
-                (Some(Some(5)), Some((2, 0, out_frame_bits(2, 5)))),
-            ],
-            true,
-            true,
-        ),
-        (
-            "groups agree within each bits group",
-            true,
-            &[
-                (Some(Some(4)), Some((0, 0, out_frame_bits(0, 4)))),
-                (Some(Some(5)), Some((1, 0, out_frame_bits(7, 5)))),
-                (Some(Some(5)), Some((2, 0, out_frame_bits(7, 5)))),
+                (Some(Some(4)), Some((0, 0, out_f(0)))),
+                (Some(Some(5)), Some((1, 0, out_f(0)))),
             ],
             false,
             true,
         ),
-        (
-            "bits mismatch under flag",
-            true,
-            &[
-                (Some(Some(4)), Some((0, 0, out_frame(0)))),
-                (Some(Some(5)), Some((1, 0, out_frame(0)))),
-            ],
-            false,
-            true,
-        ),
-        (
-            "bits mismatch without flag silent",
-            false,
-            &[(Some(Some(4)), None), (Some(Some(5)), None)],
-            false,
-            false,
-        ),
-        (
-            "bits mismatch fires despite trailing undecidable",
-            true,
-            &[
-                (Some(Some(4)), None),
-                (Some(Some(5)), None),
-                (Some(None), None),
-            ],
-            false,
-            true,
-        ),
-        (
-            "bits mismatch fires with middle undecidable",
-            true,
-            &[
-                (Some(Some(4)), None),
-                (Some(None), None),
-                (Some(Some(5)), None),
-            ],
-            false,
-            true,
-        ),
-        (
-            "one known bits plus undecidable silent",
-            true,
-            &[(Some(Some(4)), None), (Some(None), None)],
-            false,
-            false,
-        ),
+        (false, &[db(Some(4)), db(Some(5))], false, false),
+        (true, &[db(Some(4)), db(Some(5)), db(None)], false, true),
+        (true, &[db(Some(4)), db(None), db(Some(5))], false, true),
+        (true, &[db(Some(4)), db(None)], false, false),
     ];
-    for &(label, active, steps, expect_hint, expect_bits) in cases {
+    for (i, &(active, steps, want_oh, want_bits)) in cases.iter().enumerate() {
         let r = run_doh(active, steps);
         assert_eq!(
             has(&r, "celu/doh-order-hint-mismatch"),
-            expect_hint,
-            "{label}; report: {r}"
+            want_oh,
+            "case {i}; {r}"
         );
         assert_eq!(
             has(&r, "celu/doh-order-hint-bits-mismatch"),
-            expect_bits,
-            "{label}; report: {r}"
+            want_bits,
+            "case {i}; {r}"
         );
     }
 }

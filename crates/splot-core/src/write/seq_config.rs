@@ -31,30 +31,23 @@ pub fn write_sequence_partition_config(
 ) -> WriteResult<()> {
     writer.draft(|w| {
         w.write_flag(config.use_256x256_superblock)?;
-        if config.use_256x256_superblock {
-            reject_seq(config.use_128x128_superblock, "use_128x128_superblock")?;
-        } else {
-            w.write_flag(config.use_128x128_superblock)?;
-        }
-        if monochrome {
-            reject_seq(config.enable_sdp, "enable_sdp")?;
-        } else {
-            w.write_flag(config.enable_sdp)?;
-        }
-        if config.enable_sdp && !single_picture {
-            w.write_flag(config.enable_extended_sdp)?;
-        } else {
-            reject_seq(config.enable_extended_sdp, "enable_extended_sdp")?;
-        }
+        w.write_flag_if_seq(
+            !config.use_256x256_superblock,
+            config.use_128x128_superblock,
+            "use_128x128_superblock",
+        )?;
+        w.write_flag_if_seq(!monochrome, config.enable_sdp, "enable_sdp")?;
+        w.write_flag_if_seq(
+            config.enable_sdp && !single_picture,
+            config.enable_extended_sdp,
+            "enable_extended_sdp",
+        )?;
         w.write_flag(config.enable_ext_partitions)?;
-        if config.enable_ext_partitions {
-            w.write_flag(config.enable_uneven_4way_partitions)?;
-        } else {
-            reject_seq(
-                config.enable_uneven_4way_partitions,
-                "enable_uneven_4way_partitions",
-            )?;
-        }
+        w.write_flag_if_seq(
+            config.enable_ext_partitions,
+            config.enable_uneven_4way_partitions,
+            "enable_uneven_4way_partitions",
+        )?;
         w.write_flag(config.reduce_pb_aspect_ratio)?;
         if config.reduce_pb_aspect_ratio {
             let log2_minus_1 = match config.max_pb_aspect_ratio {
@@ -66,11 +59,10 @@ pub fn write_sequence_partition_config(
                     });
                 }
             };
-            w.write_bits_u8(log2_minus_1, 1)?;
+            w.write_bits_u8(log2_minus_1, 1)
         } else {
-            reject_seq(config.max_pb_aspect_ratio != 8, "max_pb_aspect_ratio")?;
+            reject_seq(config.max_pb_aspect_ratio != 8, "max_pb_aspect_ratio")
         }
-        Ok(())
     })
 }
 
@@ -119,28 +111,25 @@ pub fn write_sequence_intra_config(
         w.write_flag(config.enable_intra_edge_filter)?;
         w.write_flag(config.enable_mrls)?;
         w.write_flag(config.enable_cfl_intra)?;
-        if monochrome {
-            reject_seq(config.cfl_ds_filter_index != 0, "cfl_ds_filter_index")?;
-        } else {
-            w.write_bits_u8(config.cfl_ds_filter_index, 2)?;
-        }
+        w.write_bits_u8_or_seq(
+            !monochrome,
+            config.cfl_ds_filter_index,
+            2,
+            0,
+            "cfl_ds_filter_index",
+        )?;
         w.write_flag(config.enable_mhccp)?;
         w.write_flag(config.enable_ibp)
     })
 }
 
 fn write_drl_reorder(writer: &mut BitWriter, reorder: DrlReorder) -> WriteResult<()> {
-    match reorder {
-        DrlReorder::Disabled => writer.write_bit(1),
-        DrlReorder::Constraint => {
-            writer.write_bit(0)?;
-            writer.write_bit(1)
-        }
-        DrlReorder::Always => {
-            writer.write_bit(0)?;
-            writer.write_bit(0)
-        }
-    }
+    let (bits, n) = match reorder {
+        DrlReorder::Disabled => (1, 1),
+        DrlReorder::Constraint => (0b01, 2),
+        DrlReorder::Always => (0b00, 2),
+    };
+    writer.write_bits(bits, n)
 }
 
 /// Writes `sequence_inter_config()` (AV2 v1.0.0 § 5.4.6), the exact inverse of [`crate::headers::sequence::parse_sequence_inter_config`].
@@ -161,37 +150,16 @@ pub fn write_sequence_inter_config(
             .iter()
             .any(|&e| e);
         if single_picture {
-            let ok = !any_motion
-                && !config.seq_frame_motion_modes_present_flag
-                && !config.enable_six_param_warp_delta
-                && !config.enable_masked_compound
-                && !config.enable_ref_frame_mvs
-                && !config.reduced_ref_frame_mvs_mode
-                && config.order_hint_bits == 0
-                && !config.explicit_ref_frame_map
-                && config.num_ref_frames == 2
-                && config.long_term_frame_id_bits == 0
-                && config.seq_max_drl_bits_minus_1 == 0
-                && !config.allow_frame_max_drl_bits
-                && config.num_same_ref_compound == 0
-                && !config.enable_tip
-                && !config.enable_tip_output
-                && !config.enable_tip_hole_fill
-                && !config.enable_mv_traj
-                && !config.enable_cwp
-                && !config.enable_imp_msk_bld
-                && !config.enable_df_sub_pu
-                && !config.enable_tip_explicit_qp
-                && config.enable_opfl_refine == 0
-                && !config.enable_refinemv
-                && !config.enable_tip_refinemv
-                && !config.enable_bru
-                && !config.enable_adaptive_mvd
-                && !config.enable_mvd_sign_derive
-                && !config.enable_flex_mvres
-                && !config.enable_global_motion
-                && !config.enable_short_refresh_frame_flags;
-            reject_seq(!ok, "single_picture_inter_inferred")?;
+            let expected = SequenceInterConfig {
+                num_ref_frames: 2,
+                enable_refmvbank: config.enable_refmvbank,
+                drl_reorder: config.drl_reorder,
+                seq_max_bvp_drl_bits_minus_1: config.seq_max_bvp_drl_bits_minus_1,
+                allow_frame_max_bvp_drl_bits: config.allow_frame_max_bvp_drl_bits,
+                enable_bawp: config.enable_bawp,
+                ..SequenceInterConfig::default()
+            };
+            reject_seq(*config != expected, "single_picture_inter_inferred")?;
             w.write_flag(config.enable_refmvbank)?;
             write_drl_reorder(w, config.drl_reorder)?;
             w.write_ns(
@@ -204,32 +172,23 @@ pub fn write_sequence_inter_config(
         for mode in INTERINTRA..MOTION_MODES {
             w.write_flag(config.seq_enabled_motion_modes[mode])?;
         }
-        if any_motion {
-            w.write_flag(config.seq_frame_motion_modes_present_flag)?;
-        } else {
-            reject_seq(
-                config.seq_frame_motion_modes_present_flag,
-                "seq_frame_motion_modes_present_flag",
-            )?;
-        }
-        if config.seq_enabled_motion_modes[DELTAWARP] {
-            w.write_flag(config.enable_six_param_warp_delta)?;
-        } else {
-            reject_seq(
-                config.enable_six_param_warp_delta,
-                "enable_six_param_warp_delta",
-            )?;
-        }
+        w.write_flag_if_seq(
+            any_motion,
+            config.seq_frame_motion_modes_present_flag,
+            "seq_frame_motion_modes_present_flag",
+        )?;
+        w.write_flag_if_seq(
+            config.seq_enabled_motion_modes[DELTAWARP],
+            config.enable_six_param_warp_delta,
+            "enable_six_param_warp_delta",
+        )?;
         w.write_flag(config.enable_masked_compound)?;
         w.write_flag(config.enable_ref_frame_mvs)?;
-        if config.enable_ref_frame_mvs {
-            w.write_flag(config.reduced_ref_frame_mvs_mode)?;
-        } else {
-            reject_seq(
-                config.reduced_ref_frame_mvs_mode,
-                "reduced_ref_frame_mvs_mode",
-            )?;
-        }
+        w.write_flag_if_seq(
+            config.enable_ref_frame_mvs,
+            config.reduced_ref_frame_mvs_mode,
+            "reduced_ref_frame_mvs_mode",
+        )?;
         reject_seq(config.order_hint_bits == 0, "order_hint_bits")?;
         w.write_bits_u8(config.order_hint_bits - 1, 4)?;
         w.write_flag(config.enable_refmvbank)?;
@@ -265,18 +224,18 @@ pub fn write_sequence_inter_config(
         w.write_flag(config.enable_cwp)?;
         w.write_flag(config.enable_imp_msk_bld)?;
         w.write_flag(config.enable_df_sub_pu)?;
-        if config.enable_tip_output && config.enable_df_sub_pu {
-            w.write_flag(config.enable_tip_explicit_qp)?;
-        } else {
-            reject_seq(config.enable_tip_explicit_qp, "enable_tip_explicit_qp")?;
-        }
+        w.write_flag_if_seq(
+            config.enable_tip_output && config.enable_df_sub_pu,
+            config.enable_tip_explicit_qp,
+            "enable_tip_explicit_qp",
+        )?;
         w.write_bits_u8(config.enable_opfl_refine, 2)?;
         w.write_flag(config.enable_refinemv)?;
-        if config.enable_tip && (config.enable_opfl_refine != 0 || config.enable_refinemv) {
-            w.write_flag(config.enable_tip_refinemv)?;
-        } else {
-            reject_seq(config.enable_tip_refinemv, "enable_tip_refinemv")?;
-        }
+        w.write_flag_if_seq(
+            config.enable_tip && (config.enable_opfl_refine != 0 || config.enable_refinemv),
+            config.enable_tip_refinemv,
+            "enable_tip_refinemv",
+        )?;
         w.write_flag(config.enable_bru)?;
         w.write_flag(config.enable_adaptive_mvd)?;
         w.write_flag(config.enable_mvd_sign_derive)?;
@@ -341,11 +300,12 @@ pub fn write_sequence_transform_quant_entropy_config(
 ) -> WriteResult<()> {
     writer.draft(|w| {
         w.write_flag(config.enable_fsc)?;
-        if config.enable_fsc {
-            reject_seq(!config.enable_idtx_intra, "enable_idtx_intra")?;
-        } else {
-            w.write_flag(config.enable_idtx_intra)?;
-        }
+        w.write_flag_or_seq(
+            !config.enable_fsc,
+            config.enable_idtx_intra,
+            true,
+            "enable_idtx_intra",
+        )?;
         w.write_flag(config.enable_intra_ist)?;
         w.write_flag(config.enable_inter_ist)?;
         if monochrome {
@@ -362,26 +322,22 @@ pub fn write_sequence_transform_quant_entropy_config(
         } else {
             w.write_flag(config.enable_chroma_dctonly)?;
         }
-        if single_picture {
-            reject_seq(config.enable_inter_ddt, "enable_inter_ddt")?;
-        } else {
-            w.write_flag(config.enable_inter_ddt)?;
-        }
+        w.write_flag_if_seq(!single_picture, config.enable_inter_ddt, "enable_inter_ddt")?;
         w.write_flag(config.reduced_tx_part_set)?;
         if !monochrome {
             w.write_flag(config.enable_cctx)?;
         }
         w.write_flag(config.enable_tcq)?;
-        if config.enable_tcq && !single_picture {
-            w.write_flag(config.choose_tcq_per_frame)?;
-        } else {
-            reject_seq(config.choose_tcq_per_frame, "choose_tcq_per_frame")?;
-        }
-        if config.enable_tcq && !config.choose_tcq_per_frame {
-            reject_seq(config.enable_parity_hiding, "enable_parity_hiding")?;
-        } else {
-            w.write_flag(config.enable_parity_hiding)?;
-        }
+        w.write_flag_if_seq(
+            config.enable_tcq && !single_picture,
+            config.choose_tcq_per_frame,
+            "choose_tcq_per_frame",
+        )?;
+        w.write_flag_if_seq(
+            !config.enable_tcq || config.choose_tcq_per_frame,
+            config.enable_parity_hiding,
+            "enable_parity_hiding",
+        )?;
         if single_picture {
             reject_seq(
                 !config.enable_avg_cdf || config.avg_cdf_type != 1,
@@ -389,11 +345,13 @@ pub fn write_sequence_transform_quant_entropy_config(
             )?;
         } else {
             w.write_flag(config.enable_avg_cdf)?;
-            if config.enable_avg_cdf {
-                w.write_bits_u8(config.avg_cdf_type, 1)?;
-            } else {
-                reject_seq(config.avg_cdf_type != 0, "avg_cdf_type")?;
-            }
+            w.write_bits_u8_or_seq(
+                config.enable_avg_cdf,
+                config.avg_cdf_type,
+                1,
+                0,
+                "avg_cdf_type",
+            )?;
         }
         if !monochrome {
             w.write_flag(config.separate_uv_delta_q)?;

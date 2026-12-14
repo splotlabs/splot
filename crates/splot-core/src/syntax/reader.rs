@@ -54,11 +54,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
     }
 
     #[inline]
-    pub(crate) const fn origin_abs_bit(&self) -> u64 {
-        self.origin_abs_bit
-    }
-
-    #[inline]
     pub(crate) const fn rel_bit(&self) -> u64 {
         self.reader
             .abs_bit_offset()
@@ -141,6 +136,11 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
     }
 
     #[inline]
+    pub(crate) const fn pos(&self) -> (u64, ByteOffset, BitOffset) {
+        (self.rel_bit(), self.byte_offset(), self.bit_offset())
+    }
+
+    #[inline]
     pub(crate) fn fail<T>(
         &mut self,
         bit_offset: u64,
@@ -156,44 +156,57 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
     }
 
     #[inline]
+    pub(crate) fn fail_at<T>(
+        &mut self,
+        (bit_offset, offset, bit): (u64, ByteOffset, BitOffset),
+        field: Option<&'static str>,
+        make: impl FnOnce(ByteOffset, BitOffset) -> Error,
+    ) -> Result<T> {
+        self.fail(bit_offset, field, make(offset, bit))
+    }
+
+    #[inline]
+    pub(crate) fn fail_here<T>(&mut self, field: Option<&'static str>, error: Error) -> Result<T> {
+        self.fail(self.rel_bit(), field, error)
+    }
+
+    #[inline]
+    fn emit_absent(
+        &mut self,
+        name: &'static str,
+        condition: &'static str,
+        inferred: Option<SyntaxValue>,
+    ) {
+        self.observer.on_field_absent(SyntaxFieldAbsent {
+            name,
+            condition,
+            inferred,
+        });
+    }
+
+    #[inline]
     pub(crate) fn inferred_bool(
         &mut self,
         name: &'static str,
         condition: &'static str,
         value: bool,
     ) {
-        self.observer.on_field_absent(SyntaxFieldAbsent {
-            name,
-            condition,
-            inferred: Some(SyntaxValue::Bool(value)),
-        });
+        self.emit_absent(name, condition, Some(SyntaxValue::Bool(value)));
     }
 
     #[inline]
     pub(crate) fn inferred_u64(&mut self, name: &'static str, condition: &'static str, value: u64) {
-        self.observer.on_field_absent(SyntaxFieldAbsent {
-            name,
-            condition,
-            inferred: Some(SyntaxValue::Unsigned(value)),
-        });
+        self.emit_absent(name, condition, Some(SyntaxValue::Unsigned(value)));
     }
 
     #[inline]
     pub(crate) fn inferred_i64(&mut self, name: &'static str, condition: &'static str, value: i64) {
-        self.observer.on_field_absent(SyntaxFieldAbsent {
-            name,
-            condition,
-            inferred: Some(SyntaxValue::Signed(value)),
-        });
+        self.emit_absent(name, condition, Some(SyntaxValue::Signed(value)));
     }
 
     #[inline]
     pub(crate) fn absent(&mut self, name: &'static str, condition: &'static str) {
-        self.observer.on_field_absent(SyntaxFieldAbsent {
-            name,
-            condition,
-            inferred: None,
-        });
+        self.emit_absent(name, condition, None);
     }
 
     #[inline]
@@ -353,11 +366,11 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         map: impl FnOnce(u32) -> Option<T>,
         err: impl FnOnce(ByteOffset, BitOffset) -> Error,
     ) -> Result<T> {
-        let (start, offset, bit_offset) = (self.rel_bit(), self.byte_offset(), self.bit_offset());
+        let pos = self.pos();
         let raw = self.read_uvlc(name)?;
         match map(raw) {
             Some(v) => Ok(v),
-            None => self.fail(start, Some(name), err(offset, bit_offset)),
+            None => self.fail_at(pos, Some(name), err),
         }
     }
 
@@ -375,6 +388,115 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
             self.absent(name, reason);
             Ok(None)
         }
+    }
+
+    #[inline]
+    pub(crate) fn read_opt_bits(
+        &mut self,
+        present: bool,
+        name: &'static str,
+        n: u32,
+        reason: &'static str,
+    ) -> Result<Option<u32>> {
+        if present {
+            Ok(Some(self.read_bits(name, n)?))
+        } else {
+            self.absent(name, reason);
+            Ok(None)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_if<T>(
+        &mut self,
+        present: bool,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if present {
+            Ok(Some(f(self)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn read_loop_vec<T>(
+        &mut self,
+        item: &'static str,
+        count: usize,
+        mut f: impl FnMut(&mut Self, usize) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            out.push(self.in_loop_item(item, i, |sr| f(sr, i))?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn read_mask_vec<T>(
+        &mut self,
+        item: &'static str,
+        mask: u32,
+        limit: u8,
+        mut f: impl FnMut(&mut Self, u8) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let cap = (u64::from(mask) & ((1u64 << limit) - 1)).count_ones() as usize;
+        let mut out = Vec::with_capacity(cap);
+        for bit in 0..limit {
+            if mask & (1u32 << bit) != 0 {
+                out.push(self.in_loop_item(item, usize::from(bit), |sr| f(sr, bit))?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn read_rgb_u8(
+        &mut self,
+        present: bool,
+        reason: &'static str,
+        names: [&'static str; 3],
+    ) -> Result<Option<(u8, u8, u8)>> {
+        if present {
+            Ok(Some((
+                self.read_bits_u8(names[0], 8)?,
+                self.read_bits_u8(names[1], 8)?,
+                self.read_bits_u8(names[2], 8)?,
+            )))
+        } else {
+            self.absents(reason, &names);
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn read_tu(&mut self, name: &'static str, mx: u32) -> Result<u32> {
+        self.read_elem(name, SyntaxDescriptor::Tu(mx), |r| {
+            for idx in 0..mx {
+                if r.read_bit()? == 0 {
+                    return Ok(idx);
+                }
+            }
+            Ok(mx)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn read_subexp(
+        &mut self,
+        name: &'static str,
+        read: impl FnOnce(&mut BitReader<'a>) -> Result<i32>,
+    ) -> Result<i32> {
+        self.read_elem(name, SyntaxDescriptor::Subexp, read)
+    }
+
+    pub(crate) fn with_sub_bytes<T>(
+        &mut self,
+        n: usize,
+        field: &'static str,
+        f: impl FnOnce(&mut SyntaxReader<'_, 'a, O>) -> Result<T>,
+    ) -> Result<T> {
+        let origin = self.origin_abs_bit;
+        let mut sub_reader = self.take_bytes_sub(n, field)?;
+        let mut sub = SyntaxReader::with_origin(&mut sub_reader, origin, self.observer);
+        f(&mut sub)
     }
 
     #[inline]
@@ -421,19 +543,15 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         }
         self.in_struct("byte_alignment", Some("5.2.4"), |sr| {
             while !sr.is_byte_aligned() {
-                let start = sr.rel_bit();
-                let offset = sr.byte_offset();
-                let bit_offset = sr.bit_offset();
+                let pos = sr.pos();
                 if sr.read_flag("zero_bit")? {
-                    return sr.fail(
-                        start,
-                        Some("zero_bit"),
+                    return sr.fail_at(pos, Some("zero_bit"), |offset, bit_offset| {
                         Error::InvalidByteAlignment {
                             offset,
                             bit_offset,
                             kind: ByteAlignmentErrorKind::ZeroBitNotZero,
-                        },
-                    );
+                        }
+                    });
                 }
             }
             Ok(())

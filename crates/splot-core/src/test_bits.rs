@@ -115,3 +115,17 @@ pub(crate) use tbits;
 pub(crate) fn reader_at_zero(bytes: &[u8]) -> crate::bitio::BitReader<'_> {
     crate::bitio::BitReader::new(bytes, crate::span::ByteOffset::new(0))
 }
+
+pub(crate) fn bits_bytes(build: impl FnOnce(&mut Bits)) -> Vec<u8> {
+    let mut b = Bits::default();
+    build(&mut b);
+    b.into_bytes()
+}
+
+pub(crate) fn parse_bits<T>(
+    build: impl FnOnce(&mut Bits),
+    parse: impl FnOnce(&mut crate::bitio::BitReader<'_>) -> crate::error::Result<T>,
+) -> crate::error::Result<T> {
+    let bytes = bits_bytes(build);
+    parse(&mut reader_at_zero(&bytes))
+}

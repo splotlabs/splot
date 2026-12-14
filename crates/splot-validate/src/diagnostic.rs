@@ -99,6 +99,27 @@ impl Diagnostic {
         self.bit_offset = Some(offset);
         self
     }
+
+    pub(crate) fn err_fmt(
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        args: fmt::Arguments<'_>,
+    ) -> Self {
+        Self::error(rule_id, std::fmt::format(args))
+            .with_spec_section(section)
+            .with_byte_offset(offset)
+    }
+
+    pub(crate) fn err_bit(
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        bit: BitOffset,
+        args: fmt::Arguments<'_>,
+    ) -> Self {
+        Self::err_fmt(rule_id, section, offset, args).with_bit_offset(bit)
+    }
 }
 
 impl fmt::Display for Diagnostic {
@@ -161,6 +182,34 @@ impl ValidationReport {
                 .with_byte_offset(offset),
         );
     }
+    pub(crate) fn err_fmt(
+        &mut self,
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        args: fmt::Arguments<'_>,
+    ) {
+        self.err(rule_id, section, offset, std::fmt::format(args));
+    }
+    pub(crate) fn warn_fmt(
+        &mut self,
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        args: fmt::Arguments<'_>,
+    ) {
+        self.warn(rule_id, section, offset, std::fmt::format(args));
+    }
+    pub(crate) fn err_bit(
+        &mut self,
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        bit: BitOffset,
+        args: fmt::Arguments<'_>,
+    ) {
+        self.push(Diagnostic::err_bit(rule_id, section, offset, bit, args));
+    }
     pub(crate) fn info(
         &mut self,
         rule_id: &'static str,
@@ -198,6 +247,23 @@ impl ValidationReport {
             .filter(|d| d.severity == Severity::Warning)
     }
 }
+
+macro_rules! emit_err {
+    ($r:expr, $off:expr, $id:expr, $sec:expr; $($fmt:tt)+) => {
+        $r.err_fmt($id, $sec, $off, format_args!($($fmt)+))
+    };
+}
+macro_rules! emit_warn {
+    ($r:expr, $off:expr, $id:expr, $sec:expr; $($fmt:tt)+) => {
+        $r.warn_fmt($id, $sec, $off, format_args!($($fmt)+))
+    };
+}
+macro_rules! diag_err {
+    ($off:expr, $id:expr, $sec:expr; $($fmt:tt)+) => {
+        $crate::diagnostic::Diagnostic::err_fmt($id, $sec, $off, format_args!($($fmt)+))
+    };
+}
+pub(crate) use {diag_err, emit_err, emit_warn};
 
 #[cfg(test)]
 mod tests {

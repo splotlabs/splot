@@ -9,7 +9,7 @@ use crate::headers::frame::size::ceil_log2;
 use crate::headers::sequence::{
     ChromaFormatIdc, SequenceFilterConfig, SequenceHeader, SuperblockSize,
 };
-use crate::syntax::{SyntaxDescriptor, SyntaxObserver, SyntaxReader, SyntaxValue};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 
 mod wienerns;
 
@@ -262,64 +262,45 @@ pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
         let mut uses_luma_lr = false;
         let mut uses_chroma_lr = false;
         let mut planes = crate::tile::InlineVec::default();
-        let mut temporal_pred_flags = [false; MAX_LR_PLANES];
-        let mut temporal_ref_indices = [0usize; MAX_LR_PLANES];
         for plane in 0..usize::from(num_planes) {
-            let is_chroma = plane > 0;
-            let (index_to_tool, n) = lr_plane_tool_table(filter, is_chroma);
+            let (index_to_tool, n) = lr_plane_tool_table(filter, plane > 0);
             let plane_params = sr.in_loop_item("plane", plane, |sr| {
                 let tool_index = sr.read_ns("tool_index", n)?;
-                let tool = index_to_tool.get(tool_index as usize).copied().unwrap_or(0);
-                let restoration_type = FrameRestorationType::from_tool(tool);
+                let restoration_type = FrameRestorationType::from_tool(
+                    index_to_tool.get(tool_index as usize).copied().unwrap_or(0),
+                );
                 if restoration_type != FrameRestorationType::None {
-                    if plane == 0 {
-                        uses_luma_lr = true;
+                    *(if plane == 0 {
+                        &mut uses_luma_lr
                     } else {
-                        uses_chroma_lr = true;
-                    }
+                        &mut uses_chroma_lr
+                    }) = true;
                 }
-                let mut frame_filters_on = false;
-                let mut num_filter_classes: Option<u8> = None;
-                let mut temporal_pred_flag = false;
-                let mut temporal_ref_index = 0usize;
+                let mut p = LrPlaneParams {
+                    restoration_type,
+                    ..LrPlaneParams::default()
+                };
                 if matches!(
                     restoration_type,
                     FrameRestorationType::WienerNonsep | FrameRestorationType::Switchable
                 ) {
-                    frame_filters_on = sr.read_flag("frame_filters_on")?;
-                    if frame_filters_on && plane == 0 {
-                        if num_ref_frames > 0 {
-                            temporal_pred_flag = sr.read_flag("temporal_pred_flag")?;
-                        }
-                        if temporal_pred_flag && num_ref_frames > 1 {
-                            let n = ceil_log2(num_ref_frames);
-                            temporal_ref_index = sr.read_bits("rst_ref_pic_idx", n)? as usize;
-                        }
-                        if !temporal_pred_flag {
+                    p.frame_filters_on = sr.read_flag("frame_filters_on")?;
+                    if p.frame_filters_on {
+                        if num_ref_frames > 0 && sr.read_flag("temporal_pred_flag")? {
+                            let idx = if num_ref_frames > 1 {
+                                sr.read_bits("rst_ref_pic_idx", ceil_log2(num_ref_frames))? as u8
+                            } else {
+                                0
+                            };
+                            p.rst_ref_pic_idx = Some(idx);
+                        } else if plane == 0 {
                             let idx = sr.read_bits_u8("num_filter_classes_idx", 3)?;
-                            num_filter_classes = Some(DECODE_NUM_FILTER_CLASSES[usize::from(idx)]);
-                        }
-                    } else if frame_filters_on && num_ref_frames > 0 {
-                        temporal_pred_flag = sr.read_flag("temporal_pred_flag")?;
-                        if temporal_pred_flag && num_ref_frames > 1 {
-                            let n = ceil_log2(num_ref_frames);
-                            temporal_ref_index = sr.read_bits("rst_ref_pic_idx", n)? as usize;
+                            p.num_filter_classes =
+                                Some(DECODE_NUM_FILTER_CLASSES[usize::from(idx)]);
                         }
                     }
                 }
-                if let Some(slot) = temporal_pred_flags.get_mut(plane) {
-                    *slot = temporal_pred_flag;
-                }
-                if let Some(slot) = temporal_ref_indices.get_mut(plane) {
-                    *slot = temporal_ref_index;
-                }
-                Ok(LrPlaneParams {
-                    restoration_type,
-                    frame_filters_on,
-                    num_filter_classes,
-                    frame_filter_bank: None,
-                    rst_ref_pic_idx: temporal_pred_flag.then_some(temporal_ref_index as u8),
-                })
+                Ok(p)
             })?;
             planes
                 .push(plane_params)
@@ -345,7 +326,6 @@ pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
             loop_restoration_size[0] = RESTORATION_TILESIZE_MAX >> shift;
         }
         if uses_chroma_lr {
-            let base = RESTORATION_TILESIZE_MAX >> max_subsampling;
             let shift = read_lr_size_shift(
                 sr,
                 geometry.sb_size,
@@ -353,18 +333,18 @@ pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
                 "lr_uv_use_max_size",
                 "lr_uv_use_quarter_size",
             )?;
-            loop_restoration_size[1] = base >> shift;
+            loop_restoration_size[1] = (RESTORATION_TILESIZE_MAX >> max_subsampling) >> shift;
         }
         loop_restoration_size[2] = loop_restoration_size[1];
         for (plane, plane_params) in planes.iter_mut().enumerate() {
             if !plane_params.frame_filters_on {
                 continue;
             }
-            if temporal_pred_flags.get(plane).copied().unwrap_or(false) {
+            if let Some(ref_idx) = plane_params.rst_ref_pic_idx {
                 copy_temporal_frame_filter(
                     plane_params,
                     plane,
-                    temporal_ref_indices.get(plane).copied().unwrap_or(0),
+                    usize::from(ref_idx),
                     ref_frame_idx,
                     reference_state,
                 );
@@ -404,7 +384,7 @@ fn copy_temporal_frame_filter(
     };
     let Some(slot) = ref_frame_idx
         .get(reference_index)
-        .and_then(|slot| usize::try_from(*slot).ok())
+        .and_then(|&slot| usize::try_from(slot).ok())
     else {
         return;
     };
@@ -414,10 +394,8 @@ fn copy_temporal_frame_filter(
     let counts = facts.lr_frame_filter_class_counts;
     let ref_plane = if counts.get(plane).copied().unwrap_or(0) > 0 {
         plane
-    } else if plane == 1 {
-        2
-    } else if plane == 2 {
-        1
+    } else if plane == 1 || plane == 2 {
+        3 - plane
     } else {
         return;
     };
@@ -433,23 +411,21 @@ fn copy_temporal_frame_filter(
         .lr_filter_taps(slot)
         .and_then(|planes| planes.get(ref_plane))
         .filter(|classes| classes.len() >= class_count)
+        .and_then(|classes| {
+            crate::tile::InlineVec::from_iter_checked(
+                classes
+                    .iter()
+                    .take(class_count)
+                    .enumerate()
+                    .map(|(index, &coeffs)| WienerNsFrameFilterClass {
+                        match_index: u8::try_from(index).unwrap_or_default(),
+                        merged: true,
+                        coeffs,
+                        ..WienerNsFrameFilterClass::default()
+                    }),
+            )
+        })
     else {
-        return;
-    };
-    let Some(classes) = crate::tile::InlineVec::from_iter_checked(
-        classes
-            .iter()
-            .take(class_count)
-            .enumerate()
-            .map(|(index, coeffs)| WienerNsFrameFilterClass {
-                match_index: u8::try_from(index).unwrap_or_default(),
-                merged: true,
-                ref_bank: 0,
-                subset: None,
-                wiener_ns_uv_sym: false,
-                coeffs: *coeffs,
-            }),
-    ) else {
         return;
     };
     plane_params.frame_filter_bank = Some(WienerNsFrameFilterBank { classes });
@@ -463,18 +439,10 @@ fn read_lr_size_shift<O: SyntaxObserver>(
     quarter_name: &'static str,
 ) -> Result<u32> {
     if sr.read_flag(half_name)? {
-        return Ok(1);
-    }
-    if sb_size == SuperblockSize::Block256x256 {
-        return Ok(0);
-    }
-    if sr.read_flag(max_name)? {
-        return Ok(0);
-    }
-    if sb_size == SuperblockSize::Block128x128 {
-        return Ok(2);
-    }
-    if sr.read_flag(quarter_name)? {
+        Ok(1)
+    } else if sb_size == SuperblockSize::Block256x256 || sr.read_flag(max_name)? {
+        Ok(0)
+    } else if sb_size == SuperblockSize::Block128x128 || sr.read_flag(quarter_name)? {
         Ok(2)
     } else {
         Ok(3)
@@ -647,9 +615,9 @@ fn parse_ccso_params_with_references<O: SyntaxObserver>(
                     if reuse_ccso {
                         return Ok(plane_params);
                     }
-                    let ccso_bo_only = sr.read_flag("ccso_bo_only")?;
-                    let ccso_scale_idx = sr.read_bits_u8("ccso_scale_idx", 2)?;
-                    let (ccso_quant_idx, ccso_ext_filter, ccso_edge_clf) = if ccso_bo_only {
+                    let bo = sr.read_flag("ccso_bo_only")?;
+                    let scale = sr.read_bits_u8("ccso_scale_idx", 2)?;
+                    let (quant, ext, edge) = if bo {
                         sr.inferred_u64s(
                             "ccso_bo_only",
                             &[("ccso_quant_idx", 0), ("ccso_ext_filter", 0)],
@@ -657,44 +625,39 @@ fn parse_ccso_params_with_references<O: SyntaxObserver>(
                         sr.inferred_bool("ccso_edge_clf", "ccso_bo_only", false);
                         (0u8, 0u8, false)
                     } else {
-                        let ccso_quant_idx = sr.read_bits_u8("ccso_quant_idx", 2)?;
-                        let ccso_ext_filter = sr.read_bits_u8("ccso_ext_filter", 3)?;
-                        let quant_step = ccso_quant_step(ccso_scale_idx, ccso_quant_idx);
-                        let ccso_edge_clf = sr.read_flag_or(
-                            quant_step != 0,
+                        let q = sr.read_bits_u8("ccso_quant_idx", 2)?;
+                        let e = sr.read_bits_u8("ccso_ext_filter", 3)?;
+                        let edge = sr.read_flag_or(
+                            ccso_quant_step(scale, q) != 0,
                             "ccso_edge_clf",
                             "quantStep == 0",
                             false,
                         )?;
-                        (ccso_quant_idx, ccso_ext_filter, ccso_edge_clf)
+                        (q, e, edge)
                     };
-                    let band_bits = 2 + u32::from(ccso_bo_only);
-                    let ccso_max_band_log2 = sr.read_bits_u8("ccso_max_band_log2", band_bits)?;
-                    let max_edge_interval = if ccso_bo_only {
+                    let band_log2 = sr.read_bits_u8("ccso_max_band_log2", 2 + u32::from(bo))?;
+                    let max_edge = if bo {
                         1u32
                     } else {
-                        CCSO_INPUT_INTERVAL - u32::from(ccso_edge_clf)
+                        CCSO_INPUT_INTERVAL - u32::from(edge)
                     };
-                    let max_band = 1u32 << u32::from(ccso_max_band_log2);
-                    let offset_count = (max_edge_interval * max_edge_interval * max_band) as usize;
-                    let mut ccso_offset_idx = CcsoOffsets::default();
+                    let offset_count =
+                        (max_edge * max_edge * (1u32 << u32::from(band_log2))) as usize;
                     for idx in 0..offset_count {
-                        let val = sr.in_loop_item("offset", idx, |sr| {
-                            read_tu_observed(sr, "ccso_offset_idx", 7)
-                        })?;
-                        ccso_offset_idx.push(val as u8).ok_or(
+                        let val =
+                            sr.in_loop_item("offset", idx, |sr| sr.read_tu("ccso_offset_idx", 7))?;
+                        plane_params.ccso_offset_idx.push(val as u8).ok_or(
                             crate::error::Error::Unimplemented {
                                 feature: "ccso_offset_idx_count",
                             },
                         )?;
                     }
-                    plane_params.ccso_bo_only = Some(ccso_bo_only);
-                    plane_params.ccso_scale_idx = Some(ccso_scale_idx);
-                    plane_params.ccso_quant_idx = Some(ccso_quant_idx);
-                    plane_params.ccso_ext_filter = Some(ccso_ext_filter);
-                    plane_params.ccso_edge_clf = Some(ccso_edge_clf);
-                    plane_params.ccso_max_band_log2 = Some(ccso_max_band_log2);
-                    plane_params.ccso_offset_idx = ccso_offset_idx;
+                    plane_params.ccso_bo_only = Some(bo);
+                    plane_params.ccso_scale_idx = Some(scale);
+                    plane_params.ccso_quant_idx = Some(quant);
+                    plane_params.ccso_ext_filter = Some(ext);
+                    plane_params.ccso_edge_clf = Some(edge);
+                    plane_params.ccso_max_band_log2 = Some(band_log2);
                 }
                 Ok(plane_params)
             })?;
@@ -711,372 +674,321 @@ fn parse_ccso_params_with_references<O: SyntaxObserver>(
     })
 }
 
-fn read_tu_observed<O: SyntaxObserver>(
-    sr: &mut SyntaxReader<'_, '_, O>,
-    name: &'static str,
-    mx: u32,
-) -> Result<u32> {
-    let start = sr.rel_bit();
-    let mut val = mx;
-    for idx in 0..mx {
-        match sr.reader_mut().read_bit() {
-            Ok(0) => {
-                val = idx;
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => return sr.fail(start, Some(name), err),
-        }
-    }
-    sr.emit_read(
-        name,
-        SyntaxDescriptor::Tu(mx),
-        SyntaxValue::Unsigned(u64::from(val)),
-        start,
-    );
-    Ok(val)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
     use super::*;
-    use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
+    use crate::test_bits::{bits_bytes, parse_bits, reader_at_zero, tbits};
     use crate::test_support::base_seq;
-    fn reader(data: &[u8]) -> BitReader<'_> {
-        BitReader::new(data, ByteOffset::new(0))
-    }
-    fn restoration_enabled() -> SequenceFilterConfig {
+
+    fn lr_cfg(no_luma_pc: bool) -> SequenceFilterConfig {
         SequenceFilterConfig {
             enable_restoration: true,
+            lr_pc_wiener_disabled: no_luma_pc,
             lr_uv_pc_wiener_disabled: true,
             ..SequenceFilterConfig::default()
         }
     }
-    fn restoration_enabled_without_luma_pc() -> SequenceFilterConfig {
-        let mut f = restoration_enabled();
-        f.lr_pc_wiener_disabled = true;
-        f
-    }
-    fn geom_128_420() -> LrGeometry {
+
+    fn geom_128() -> LrGeometry {
         LrGeometry::new(SuperblockSize::Block128x128, ChromaFormatIdc::Yuv420)
     }
-    #[test]
-    fn lr_coded_lossless_reads_no_bits() {
-        let mut r = reader(&[]);
-        let params =
-            parse_lr_params(&mut r, true, 3, &restoration_enabled(), geom_128_420()).unwrap();
-        assert!(!params.uses_lr);
-        assert!(params.planes.is_empty());
-        assert_eq!(r.consumed_bits(), 0);
-    }
-    #[test]
-    fn lr_disabled_seq_flag_reads_no_bits() {
-        let mut view = restoration_enabled();
-        view.enable_restoration = false;
-        let mut r = reader(&[]);
-        let params = parse_lr_params(&mut r, false, 3, &view, geom_128_420()).unwrap();
-        assert!(!params.uses_lr);
-        assert_eq!(r.consumed_bits(), 0);
-    }
-    #[test]
-    fn lr_all_planes_restore_none_completes_no_size_bits() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; ns(0, 4), ns(0, 2), ns(0, 2) }
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params =
-            parse_lr_params(&mut r, false, 3, &restoration_enabled(), geom_128_420()).unwrap();
-        assert!(!params.uses_lr);
-        assert_eq!(params.planes.len(), 3);
-        for plane in &params.planes {
-            assert_eq!(plane.restoration_type, FrameRestorationType::None);
-            assert!(!plane.frame_filters_on);
-        }
-        assert_eq!(params.loop_restoration_size, [64, 32, 32]);
-    }
-    #[test]
-    fn lr_luma_pc_wiener_no_frame_filters_reads_no_size_bits() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; ns(1, 4), ns(0, 2), ns(0, 2), bit(1) }
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params =
-            parse_lr_params(&mut r, false, 3, &restoration_enabled(), geom_128_420()).unwrap();
-        assert!(params.uses_lr);
-        assert_eq!(
-            params.planes[0].restoration_type,
-            FrameRestorationType::PcWiener
-        );
-        assert!(!params.planes[0].frame_filters_on);
-        assert_eq!(params.loop_restoration_size[0], 256);
-    }
-    #[test]
-    fn lr_frame_filters_on_parses_wienerns_bank() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; ns(1, 2), bit(1), f(1, 3), ns(0, 2), ns(0, 2) }
-        bits.raw("1011");
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params = parse_lr_params(
-            &mut r,
-            false,
-            3,
-            &restoration_enabled_without_luma_pc(),
-            geom_128_420(),
-        )
-        .unwrap();
-        assert_eq!(
-            params.planes[0].restoration_type,
-            FrameRestorationType::WienerNonsep
-        );
-        assert!(params.planes[0].frame_filters_on);
-        assert_eq!(params.planes[0].num_filter_classes, Some(2));
-        assert!(params.uses_lr);
-        assert_eq!(params.loop_restoration_size[0], 256);
-        let bank = params.planes[0]
-            .frame_filter_bank
-            .as_ref()
-            .expect("frame_filters_on carries the parsed bank");
-        assert_eq!(bank.classes.len(), 2);
-        assert_eq!(bank.classes[0].match_index, 0);
-        assert_eq!(bank.classes[1].match_index, 1);
-        assert!(bank.classes.iter().all(|class| class.merged));
-        assert!(
-            bank.classes
-                .iter()
-                .all(|class| class.coeffs.as_ref() == [0; 16].as_slice())
-        );
-    }
-    #[test]
-    fn lr_inter_temporal_flag_zero_still_parses_local_wienerns_bank() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; ns(1, 2), raw("10"), f(1, 3), ns(0, 2), ns(0, 2) }
-        bits.raw("1011");
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params = parse_lr_params_for_inter(
-            &mut r,
-            false,
-            3,
-            &restoration_enabled_without_luma_pc(),
-            geom_128_420(),
-            1,
-            [0; 3],
-            &[&[], &[], &[]],
-            &[0],
-            None,
-        )
-        .unwrap();
-        assert!(params.planes[0].frame_filters_on);
-        assert_eq!(params.planes[0].num_filter_classes, Some(2));
-        assert!(params.planes[0].frame_filter_bank.is_some());
-    }
-    #[test]
-    fn lr_inter_missing_reference_taps_returns_typed_error() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; ns(1, 2), raw("10"), f(0, 3), ns(0, 2), ns(0, 2) }
-        bits.raw("11");
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let error = parse_lr_params_for_inter(
-            &mut r,
-            false,
-            3,
-            &restoration_enabled_without_luma_pc(),
-            geom_128_420(),
-            1,
-            [1, 0, 0],
-            &[&[None], &[], &[]],
-            &[0],
-            None,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            crate::error::Error::Unimplemented {
-                feature: "lr_temporal_reference_filter_match"
-            }
-        ));
-    }
-    #[test]
-    fn lr_inter_temporal_flag_one_copies_reference_bank() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; ns(1, 2), raw("11"), f(1, 1), ns(0, 2), ns(0, 2) }
-        bits.bit(1);
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let mut state = super::super::ReferenceHeaderState::empty(2);
-        for (slot, counts) in [(0, [1, 0, 0]), (1, [2, 0, 0])] {
-            let mut f = super::super::RefSlotFacts::minimal(64, 64, slot as u32);
-            f.lr_frame_filter_class_counts = counts;
-            state.slots[slot] = super::super::RefSlotState::Valid(f);
-        }
-        state.lr_frame_filter_taps = Some(std::sync::Arc::from([
-            slot_taps([&[&[1; 16]], &[], &[]]),
-            slot_taps([&[&[3; 16], &[7; 16]], &[], &[]]),
-        ]));
-        let params = parse_lr_params_for_inter(
-            &mut r,
-            false,
-            3,
-            &restoration_enabled_without_luma_pc(),
-            geom_128_420(),
-            2,
-            [0; 3],
-            &[&[], &[], &[]],
-            &[0, 1],
-            Some(&state),
-        )
-        .unwrap();
-        assert!(params.planes[0].frame_filters_on);
-        assert_eq!(params.planes[0].num_filter_classes, Some(2));
-        let bank = params.planes[0]
-            .frame_filter_bank
-            .as_ref()
-            .expect("temporal reference coefficients are retained");
-        assert_eq!(bank.classes[0].coeffs.as_ref(), [3; 16].as_slice());
-        assert_eq!(bank.classes[1].coeffs.as_ref(), [7; 16].as_slice());
-    }
+
     fn slot_taps(planes: [&[&[i16]]; 3]) -> SlotFrameFilterTaps {
         planes.map(|classes| {
             let mut bank = crate::tile::InlineVec::default();
             bank.extend_within(classes.iter().map(|coeffs| {
-                let mut class = WienerNsCoeffs::default();
-                class.extend_within(coeffs.iter().copied());
-                class
+                let mut c = WienerNsCoeffs::default();
+                c.extend_within(coeffs.iter().copied());
+                c
             }));
             bank
         })
     }
+
     #[test]
-    fn temporal_filter_copy_uses_alternate_chroma_and_rejects_short_bank() {
-        let mut state = super::super::ReferenceHeaderState::empty(1);
-        let mut f = super::super::RefSlotFacts::minimal(64, 64, 0);
-        f.lr_frame_filter_class_counts = [2, 0, 1];
-        state.slots[0] = super::super::RefSlotState::Valid(f);
-        state.lr_frame_filter_taps =
-            Some(std::sync::Arc::from([slot_taps([&[], &[], &[&[9; 8]]])]));
-        let mut chroma = LrPlaneParams {
-            restoration_type: FrameRestorationType::WienerNonsep,
-            frame_filters_on: true,
-            num_filter_classes: None,
-            frame_filter_bank: None,
-            rst_ref_pic_idx: None,
-        };
-        copy_temporal_frame_filter(&mut chroma, 1, 0, &[0], Some(&state));
-        let bank = chroma
-            .frame_filter_bank
-            .as_ref()
-            .expect("U falls back to the retained V bank");
-        assert_eq!(bank.classes[0].coeffs.as_ref(), [9; 8].as_slice());
-        let mut luma = LrPlaneParams {
-            restoration_type: FrameRestorationType::WienerNonsep,
-            frame_filters_on: true,
-            num_filter_classes: None,
-            frame_filter_bank: None,
-            rst_ref_pic_idx: None,
-        };
-        copy_temporal_frame_filter(&mut luma, 0, 0, &[0], Some(&state));
-        assert_eq!(luma.num_filter_classes, Some(2));
-        assert!(luma.frame_filter_bank.is_none());
-    }
-    #[test]
-    fn lr_eof_mid_tool_index_is_structured_error() {
-        let mut r = reader(&[]);
-        assert!(matches!(
-            parse_lr_params(&mut r, false, 3, &restoration_enabled(), geom_128_420()),
-            Err(crate::error::Error::UnexpectedEof { .. })
-        ));
-    }
-    #[test]
-    fn lr_256x256_luma_size_single_flag() {
-        let geom = LrGeometry::new(SuperblockSize::Block256x256, ChromaFormatIdc::Yuv420);
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; ns(1, 4), ns(0, 2), ns(0, 2), bit(0) }
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params = parse_lr_params(&mut r, false, 3, &restoration_enabled(), geom).unwrap();
-        assert_eq!(params.loop_restoration_size[0], 512);
-    }
-    #[test]
-    fn lr_monochrome_skips_chroma_planes() {
-        let mut bits = Bits::default();
-        bits.ns(0, 4);
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params = parse_lr_params(
-            &mut r,
-            false,
-            1,
-            &restoration_enabled(),
-            LrGeometry::new(SuperblockSize::Block128x128, ChromaFormatIdc::Monochrome),
+    fn lr_frame_filters_on_parses_wienerns_bank() {
+        let p = parse_bits(
+            |b| tbits! { b; ns(1, 2), bit(1), f(1, 3), ns(0, 2), ns(0, 2), raw("1011") },
+            |r| parse_lr_params(r, false, 3, &lr_cfg(true), geom_128()),
         )
         .unwrap();
-        assert_eq!(params.planes.len(), 1);
+        assert_eq!(
+            (
+                p.planes[0].restoration_type,
+                p.planes[0].frame_filters_on,
+                p.planes[0].num_filter_classes,
+                p.uses_lr,
+                p.loop_restoration_size[0]
+            ),
+            (FrameRestorationType::WienerNonsep, true, Some(2), true, 256)
+        );
+        let bank = p.planes[0].frame_filter_bank.as_ref().unwrap();
+        assert_eq!(
+            (
+                bank.classes.len(),
+                bank.classes[0].match_index,
+                bank.classes[1].match_index
+            ),
+            (2, 0, 1)
+        );
+        assert!(
+            bank.classes
+                .iter()
+                .all(|c| c.merged && c.coeffs.as_ref() == [0; 16].as_slice())
+        );
     }
-    fn ccso_enabled() -> SequenceHeader {
-        let mut seq = base_seq();
-        seq.filter.as_mut().unwrap().enable_ccso = true;
-        seq
+
+    #[test]
+    fn frame_restoration_lr_modes_temporal_and_eof_cases() {
+        let mut r = reader_at_zero(&[]);
+        let p = parse_lr_params(&mut r, true, 3, &lr_cfg(false), geom_128()).unwrap();
+        assert!(!p.uses_lr && p.planes.is_empty() && r.consumed_bits() == 0);
+
+        let mut off = lr_cfg(false);
+        off.enable_restoration = false;
+        let mut r = reader_at_zero(&[]);
+        assert!(
+            !parse_lr_params(&mut r, false, 3, &off, geom_128())
+                .unwrap()
+                .uses_lr
+                && r.consumed_bits() == 0
+        );
+
+        let p = parse_bits(
+            |b| tbits! { b; ns(0, 4), ns(0, 2), ns(0, 2) },
+            |r| parse_lr_params(r, false, 3, &lr_cfg(false), geom_128()),
+        )
+        .unwrap();
+        assert_eq!(
+            (p.uses_lr, p.planes.len(), p.loop_restoration_size),
+            (false, 3, [64, 32, 32])
+        );
+        assert!(p.planes.iter().all(|pl| pl.restoration_type == FrameRestorationType::None && !pl.frame_filters_on));
+
+        let p = parse_bits(
+            |b| tbits! { b; ns(1, 4), ns(0, 2), ns(0, 2), bit(1) },
+            |r| parse_lr_params(r, false, 3, &lr_cfg(false), geom_128()),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                p.uses_lr,
+                p.planes[0].restoration_type,
+                p.planes[0].frame_filters_on,
+                p.loop_restoration_size[0]
+            ),
+            (true, FrameRestorationType::PcWiener, false, 256)
+        );
+
+        let p = parse_bits(
+            |b| tbits! { b; ns(1, 2), raw("10"), f(1, 3), ns(0, 2), ns(0, 2), raw("1011") },
+            |r| {
+                parse_lr_params_for_inter(
+                    r,
+                    false,
+                    3,
+                    &lr_cfg(true),
+                    geom_128(),
+                    1,
+                    [0; 3],
+                    &[&[], &[], &[]],
+                    &[0],
+                    None,
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                p.planes[0].frame_filters_on,
+                p.planes[0].num_filter_classes,
+                p.planes[0].frame_filter_bank.is_some()
+            ),
+            (true, Some(2), true)
+        );
+
+        assert!(matches!(
+            parse_bits(
+                |b| tbits! { b; ns(1, 2), raw("10"), f(0, 3), ns(0, 2), ns(0, 2), raw("11") },
+                |r| {
+                    parse_lr_params_for_inter(
+                        r,
+                        false,
+                        3,
+                        &lr_cfg(true),
+                        geom_128(),
+                        1,
+                        [1, 0, 0],
+                        &[&[None], &[], &[]],
+                        &[0],
+                        None,
+                    )
+                }
+            ),
+            Err(crate::error::Error::Unimplemented {
+                feature: "lr_temporal_reference_filter_match"
+            })
+        ));
+
+        let mut st = ReferenceHeaderState::empty(2);
+        for (slot, counts) in [(0, [1, 0, 0]), (1, [2, 0, 0])] {
+            let mut f = RefSlotFacts::minimal(64, 64, slot as u32);
+            f.lr_frame_filter_class_counts = counts;
+            st.slots[slot] = RefSlotState::Valid(f);
+        }
+        st.lr_frame_filter_taps = Some(std::sync::Arc::from([
+            slot_taps([&[&[1; 16]], &[], &[]]),
+            slot_taps([&[&[3; 16], &[7; 16]], &[], &[]]),
+        ]));
+        let p = parse_bits(
+            |b| tbits! { b; ns(1, 2), raw("11"), f(1, 1), ns(0, 2), ns(0, 2), bit(1) },
+            |r| {
+                parse_lr_params_for_inter(
+                    r,
+                    false,
+                    3,
+                    &lr_cfg(true),
+                    geom_128(),
+                    2,
+                    [0; 3],
+                    &[&[], &[], &[]],
+                    &[0, 1],
+                    Some(&st),
+                )
+            },
+        )
+        .unwrap();
+        let bank = p.planes[0].frame_filter_bank.as_ref().unwrap();
+        assert_eq!(
+            (p.planes[0].frame_filters_on, p.planes[0].num_filter_classes),
+            (true, Some(2))
+        );
+        assert_eq!(
+            (
+                bank.classes[0].coeffs.as_ref(),
+                bank.classes[1].coeffs.as_ref()
+            ),
+            ([3; 16].as_slice(), [7; 16].as_slice())
+        );
+
+        let mut st_alt = ReferenceHeaderState::empty(1);
+        let mut f = RefSlotFacts::minimal(64, 64, 0);
+        f.lr_frame_filter_class_counts = [2, 0, 1];
+        st_alt.slots[0] = RefSlotState::Valid(f);
+        st_alt.lr_frame_filter_taps =
+            Some(std::sync::Arc::from([slot_taps([&[], &[], &[&[9; 8]]])]));
+        let mk_pl = || LrPlaneParams {
+            restoration_type: FrameRestorationType::WienerNonsep,
+            frame_filters_on: true,
+            num_filter_classes: None,
+            frame_filter_bank: None,
+            rst_ref_pic_idx: None,
+        };
+        let (mut chroma, mut luma) = (mk_pl(), mk_pl());
+        copy_temporal_frame_filter(&mut chroma, 1, 0, &[0], Some(&st_alt));
+        copy_temporal_frame_filter(&mut luma, 0, 0, &[0], Some(&st_alt));
+        assert_eq!(
+            chroma.frame_filter_bank.as_ref().unwrap().classes[0]
+                .coeffs
+                .as_ref(),
+            [9; 8].as_slice()
+        );
+        assert_eq!(
+            (luma.num_filter_classes, luma.frame_filter_bank.is_none()),
+            (Some(2), true)
+        );
+
+        assert!(matches!(
+            parse_lr_params(
+                &mut reader_at_zero(&[]),
+                false,
+                3,
+                &lr_cfg(false),
+                geom_128()
+            ),
+            Err(crate::error::Error::UnexpectedEof { .. })
+        ));
+        let g256 = LrGeometry::new(SuperblockSize::Block256x256, ChromaFormatIdc::Yuv420);
+        assert_eq!(
+            parse_bits(
+                |b| tbits! { b; ns(1, 4), ns(0, 2), ns(0, 2), bit(0) },
+                |r| parse_lr_params(r, false, 3, &lr_cfg(false), g256)
+            )
+            .unwrap()
+            .loop_restoration_size[0],
+            512
+        );
+        let gmono = LrGeometry::new(SuperblockSize::Block128x128, ChromaFormatIdc::Monochrome);
+        assert_eq!(
+            parse_bits(
+                |b| b.ns(0, 4),
+                |r| parse_lr_params(r, false, 1, &lr_cfg(false), gmono)
+            )
+            .unwrap()
+            .planes
+            .len(),
+            1
+        );
     }
+
     #[test]
     fn ccso_unit_cases() {
-        assert_eq!(
-            parse_ccso_params(&mut reader(&[]), true, &ccso_enabled())
-                .unwrap()
-                .ccso_frame_flag,
-            None
-        );
-        let mut no_ccso = ccso_enabled();
+        let mut seq = base_seq();
+        seq.filter.as_mut().unwrap().enable_ccso = true;
+        let mut no_ccso = seq.clone();
         no_ccso.filter.as_mut().unwrap().enable_ccso = false;
+        let mut sp = seq.clone();
+        sp.general.single_picture_header_flag = true;
+
         assert_eq!(
-            parse_ccso_params(&mut reader(&[]), false, &no_ccso)
+            parse_ccso_params(&mut reader_at_zero(&[]), true, &seq)
                 .unwrap()
                 .ccso_frame_flag,
             None
         );
-        let mut b = Bits::default();
-        b.bit(0);
         assert_eq!(
-            parse_ccso_params(&mut reader(&b.into_bytes()), false, &ccso_enabled())
+            parse_ccso_params(&mut reader_at_zero(&[]), false, &no_ccso)
                 .unwrap()
                 .ccso_frame_flag,
+            None
+        );
+        assert_eq!(
+            parse_bits(
+                |b| {
+                    b.bit(0);
+                },
+                |r| parse_ccso_params(r, false, &seq)
+            )
+            .unwrap()
+            .ccso_frame_flag,
             Some(false)
         );
-        let mut sp = ccso_enabled();
-        sp.general.single_picture_header_flag = true;
-        let mut b = Bits::default();
-        b.raw("000");
         assert_eq!(
-            parse_ccso_params(&mut reader(&b.into_bytes()), false, &sp)
+            parse_bits(|b| b.raw("000"), |r| parse_ccso_params(r, false, &sp))
                 .unwrap()
                 .ccso_frame_flag,
             Some(true)
         );
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; raw("111"), f(0, 2), f(2, 3), tu(0, 7), tu(1, 7) }
-        crate::test_bits::tbits! { b; tu(2, 7), tu(7, 7), raw("00") }
         assert_eq!(
-            parse_ccso_params(&mut reader(&b.into_bytes()), false, &ccso_enabled())
-                .unwrap()
-                .planes[0]
-                .ccso_offset_idx[..],
+            parse_bits(|b| tbits! { b; raw("111"), f(0, 2), f(2, 3), tu(0, 7), tu(1, 7), tu(2, 7), tu(7, 7), raw("00") }, |r| parse_ccso_params(r, false, &seq)).unwrap().planes[0].ccso_offset_idx[..],
             [0, 1, 2, 7]
         );
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; raw("11001"), f(1, 2), f(0, 3), tu(2, 7), raw("00") }
         assert!(
-            !parse_ccso_params_for_inter(&mut reader(&b.into_bytes()), false, &ccso_enabled(), 1)
-                .unwrap()
-                .planes[0]
+            !parse_bits(
+                |b| tbits! { b; raw("11001"), f(1, 2), f(0, 3), tu(2, 7), raw("00") },
+                |r| parse_ccso_params_for_inter(r, false, &seq, 1)
+            )
+            .unwrap()
+            .planes[0]
                 .reuse_ccso
         );
-        let mut b = Bits::default();
-        b.raw("111000");
-        let p =
-            parse_ccso_params_for_inter(&mut reader(&b.into_bytes()), false, &ccso_enabled(), 1)
-                .unwrap();
+
+        let p = parse_bits(
+            |b| b.raw("111000"),
+            |r| parse_ccso_params_for_inter(r, false, &seq, 1),
+        )
+        .unwrap();
         assert_eq!(
             (
                 p.planes[0].reuse_ccso,
@@ -1085,25 +997,28 @@ mod tests {
             ),
             (true, false, Some(0))
         );
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; raw("1111"), f(2, 2), raw("00") }
-        let p =
-            parse_ccso_params_for_inter(&mut reader(&b.into_bytes()), false, &ccso_enabled(), 3)
-                .unwrap();
+
+        let p = parse_bits(
+            |b| tbits! { b; raw("1111"), f(2, 2), raw("00") },
+            |r| parse_ccso_params_for_inter(r, false, &seq, 3),
+        )
+        .unwrap();
         assert_eq!(
             (p.planes[0].sb_reuse_ccso, p.planes[0].ccso_ref_idx),
             (true, Some(2))
         );
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; raw("110"), f(0, 2), f(0, 2), f(1, 3), bit(1), f(0, 2) }
-        for _ in 0..4 {
-            b.tu(0, 7);
-        }
-        b.raw("00");
-        let expected_bits = b.bits.len() as u64;
-        let bytes = b.into_bytes();
-        let mut r = reader(&bytes);
-        let p = parse_ccso_params(&mut r, false, &ccso_enabled()).unwrap();
+
+        let mut exp_bits = 0u64;
+        let d_ext = bits_bytes(|b| {
+            tbits! { b; raw("110"), f(0, 2), f(0, 2), f(1, 3), bit(1), f(0, 2) }
+            for _ in 0..4 {
+                b.tu(0, 7);
+            }
+            b.raw("00");
+            exp_bits = b.bit_len() as u64;
+        });
+        let mut r = reader_at_zero(&d_ext);
+        let p = parse_ccso_params(&mut r, false, &seq).unwrap();
         assert_eq!(
             (
                 p.planes[0].ccso_ext_filter,
@@ -1111,30 +1026,34 @@ mod tests {
                 p.planes[0].ccso_offset_idx.len(),
                 r.consumed_bits()
             ),
-            (Some(1), Some(true), 4, expected_bits)
+            (Some(1), Some(true), 4, exp_bits)
         );
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; raw("110"), f(0, 2), f(3, 2), f(0, 3), f(0, 2) }
-        for _ in 0..9 {
-            b.tu(0, 7);
-        }
-        b.raw("00");
-        let p = parse_ccso_params(&mut reader(&b.into_bytes()), false, &ccso_enabled()).unwrap();
+
+        let p = parse_bits(
+            |b| {
+                tbits! { b; raw("110"), f(0, 2), f(3, 2), f(0, 3), f(0, 2) }
+                for _ in 0..9 {
+                    b.tu(0, 7);
+                }
+                b.raw("00");
+            },
+            |r| parse_ccso_params(r, false, &seq),
+        )
+        .unwrap();
         assert_eq!(
             (p.planes[0].ccso_edge_clf, &p.planes[0].ccso_offset_idx[..]),
             (Some(false), [0u8; 9].as_slice())
         );
+
         assert!(matches!(
-            parse_ccso_params(&mut reader(&[]), false, &ccso_enabled()),
+            parse_ccso_params(&mut reader_at_zero(&[]), false, &seq),
             Err(crate::error::Error::UnexpectedEof { .. })
         ));
-        let mut b = Bits::default();
-        crate::test_bits::tbits! { b; f(0, 3), raw("11110") }
-        let d = b.into_bytes();
-        let mut r = reader(&d);
+        let d_eof = bits_bytes(|b| tbits! { b; f(0, 3), raw("11110") });
+        let mut r = reader_at_zero(&d_eof);
         r.read_bits(3).unwrap();
         assert!(matches!(
-            parse_ccso_params_for_inter(&mut r, false, &ccso_enabled(), 3),
+            parse_ccso_params_for_inter(&mut r, false, &seq, 3),
             Err(crate::error::Error::UnexpectedEof { .. })
         ));
     }
@@ -1144,63 +1063,33 @@ mod tests {
 mod proptests {
     use super::*;
     use crate::headers::sequence::{ChromaFormatIdc, SuperblockSize};
-    use crate::span::ByteOffset;
+    use crate::test_bits::reader_at_zero;
     use crate::test_support::base_seq;
     use proptest::prelude::*;
-    fn arbitrary_sb_size() -> impl Strategy<Value = SuperblockSize> {
-        prop_oneof![
-            Just(SuperblockSize::Block64x64),
-            Just(SuperblockSize::Block128x128),
-            Just(SuperblockSize::Block256x256)
-        ]
-    }
-    fn arbitrary_chroma() -> impl Strategy<Value = ChromaFormatIdc> {
-        prop_oneof![
-            Just(ChromaFormatIdc::Yuv420),
-            Just(ChromaFormatIdc::Monochrome),
-            Just(ChromaFormatIdc::Yuv444),
-            Just(ChromaFormatIdc::Yuv422)
-        ]
-    }
     proptest! {
         #[test]
-        fn parse_lr_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..48),
-            coded_lossless in any::<bool>(),
-            enable_restoration in any::<bool>(),
+        fn restoration_parsers_never_panic(
+            data in proptest::collection::vec(any::<u8>(), 0..256),
+            flags in any::<(bool, bool, bool, bool, bool, bool, bool)>(),
             num_planes in prop_oneof![Just(1u8), Just(3u8)],
-            lr_pc_wiener_disabled in any::<bool>(),
-            lr_wiener_nonsep_disabled in any::<bool>(),
-            lr_uv_wiener_nonsep_disabled in any::<bool>(),
-            sb_size in arbitrary_sb_size(),
-            chroma in arbitrary_chroma(),
+            sb_size in prop_oneof![Just(SuperblockSize::Block64x64), Just(SuperblockSize::Block128x128), Just(SuperblockSize::Block256x256)],
+            chroma in prop_oneof![Just(ChromaFormatIdc::Yuv420), Just(ChromaFormatIdc::Monochrome), Just(ChromaFormatIdc::Yuv444), Just(ChromaFormatIdc::Yuv422)],
         ) {
+            let (lossless, enable_lr, no_pc, no_ns, no_uv_ns, enable_ccso, sp) = flags;
             let filter = SequenceFilterConfig {
-                enable_restoration,
-                lr_pc_wiener_disabled,
-                lr_wiener_nonsep_disabled,
-                lr_uv_pc_wiener_disabled: enable_restoration,
-                lr_uv_wiener_nonsep_disabled,
+                enable_restoration: enable_lr,
+                lr_pc_wiener_disabled: no_pc,
+                lr_wiener_nonsep_disabled: no_ns,
+                lr_uv_pc_wiener_disabled: enable_lr,
+                lr_uv_wiener_nonsep_disabled: no_uv_ns,
                 ..SequenceFilterConfig::default()
             };
-            let geometry = LrGeometry::new(sb_size, chroma);
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_lr_params(&mut reader, coded_lossless, num_planes, &filter, geometry);
-        }
-        #[test]
-        fn parse_ccso_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..256),
-            coded_lossless in any::<bool>(),
-            enable_ccso in any::<bool>(),
-            mono in any::<bool>(),
-            single_picture_header_flag in any::<bool>(),
-        ) {
+            let _ = parse_lr_params(&mut reader_at_zero(&data), lossless, num_planes, &filter, LrGeometry::new(sb_size, chroma));
             let mut seq = base_seq();
-            seq.general.single_picture_header_flag = single_picture_header_flag;
-            seq.general.chroma_format_idc = if mono { ChromaFormatIdc::Monochrome } else { ChromaFormatIdc::Yuv420 };
+            seq.general.single_picture_header_flag = sp;
+            seq.general.chroma_format_idc = chroma;
             seq.filter.as_mut().unwrap().enable_ccso = enable_ccso;
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_ccso_params(&mut reader, coded_lossless, &seq);
+            let _ = parse_ccso_params(&mut reader_at_zero(&data), lossless, &seq);
         }
     }
 }

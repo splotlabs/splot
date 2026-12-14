@@ -295,161 +295,151 @@ mod tests {
     use super::*;
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
+
+    const CI_2FRAME: &[u8] = include_bytes!(
+        "../../../../tests/conformance/vectors/valid/syn-output-ci-2frame-64x64.ivf"
+    );
+
     #[test]
     fn content_interpretation_at_completed_tu_uses_rap_and_ci_offsets() {
-        let bytes = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/syn-output-ci-2frame-64x64.ivf"
-        );
-        let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(bytes) else {
-            panic!("Expected an IVF stream.");
+        let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(CI_2FRAME) else {
+            panic!("Expected IVF")
         };
-        let mut tracker = LayerMetadataTracker::new(ValidationOptions::default());
-        let x = ExtendedLayerId::from_bits(0);
-        let m = EmbeddedLayerId::BASE;
+        let mut t = LayerMetadataTracker::new(ValidationOptions::default());
+        let (x, m) = (ExtendedLayerId::from_bits(0), EmbeddedLayerId::BASE);
         for obu in &parsed.frames[0].obus {
-            assert_eq!(tracker.observe(obu), None);
+            assert_eq!(t.observe(obu), None);
         }
         assert_eq!(
-            tracker.content_interpretation(x, m),
+            t.content_interpretation(x, m),
             EffectiveContentInterpretation::Unavailable
         );
-        assert_eq!(tracker.observe(&parsed.frames[1].obus[0]), Some(1));
+        assert_eq!(t.observe(&parsed.frames[1].obus[0]), Some(1));
         assert!(matches!(
-            tracker.content_interpretation(x, m),
+            t.content_interpretation(x, m),
             EffectiveContentInterpretation::Signaled { reset, origin, inherited_from, .. }
                 if reset.get() == 83 && origin.get() == 71 && inherited_from.is_empty()
         ));
         assert_eq!(
-            tracker.content_interpretation(GLOBAL_XLAYER_ID, m),
+            t.content_interpretation(GLOBAL_XLAYER_ID, m),
             EffectiveContentInterpretation::Unavailable
         );
     }
+
     #[test]
     fn content_interpretation_preserves_the_first_group_of_a_split_clk() {
         let bytes = include_bytes!(
             "../../../../tests/conformance/vectors/valid/syn-2tile-2group-intra-128x64-q80.ivf"
         );
         let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(bytes) else {
-            panic!("Expected an IVF stream.");
+            panic!("Expected IVF")
         };
-        let mut tracker = LayerMetadataTracker::new(ValidationOptions::default());
+        let mut t = LayerMetadataTracker::new(ValidationOptions::default());
         for obu in &parsed.frames[0].obus {
-            tracker.observe(obu);
+            t.observe(obu);
         }
-        assert_eq!(tracker.finish(), Some(1));
+        assert_eq!(t.finish(), Some(1));
         assert_eq!(
-            tracker.content_interpretation(ExtendedLayerId::from_bits(0), EmbeddedLayerId::BASE),
+            t.content_interpretation(ExtendedLayerId::from_bits(0), EmbeddedLayerId::BASE),
             EffectiveContentInterpretation::Unspecified {
                 reset: ByteOffset::new(60),
-                inherited_from: &[],
+                inherited_from: &[]
             }
         );
     }
+
     #[test]
     fn content_interpretation_resets_at_olk_during_sequential_inspection() {
         let bytes = include_bytes!(
             "../../../../tests/conformance/vectors/valid/syn-frame-olk-leading-64x64.ivf"
         );
-        let ci_fixture = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/syn-output-ci-2frame-64x64.ivf"
-        );
         let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(bytes) else {
-            panic!("Expected an IVF stream.");
+            panic!("Expected IVF")
         };
-        let ci = parse_annex_b_obus(&ci_fixture[70..82]).unwrap()[0];
-        let mut tracker = LayerMetadataTracker::new(ValidationOptions::default());
-        let x = ExtendedLayerId::from_bits(0);
-        let m = EmbeddedLayerId::BASE;
+        let ci = parse_annex_b_obus(&CI_2FRAME[70..82]).unwrap()[0];
+        let mut t = LayerMetadataTracker::new(ValidationOptions::default());
+        let (x, m) = (ExtendedLayerId::from_bits(0), EmbeddedLayerId::BASE);
         for obu in &parsed.frames[0].obus[..2] {
-            tracker.observe(obu);
+            t.observe(obu);
         }
-        tracker.observe(&ObuEnvelope {
+        t.observe(&ObuEnvelope {
             offset: ByteOffset::new(69),
             ..ci
         });
-        tracker.observe(&parsed.frames[0].obus[2]);
+        t.observe(&parsed.frames[0].obus[2]);
         for obu in &parsed.frames[1].obus[..3] {
-            if tracker.observe(obu).is_some() {
-                assert!(matches!(
-                    tracker.content_interpretation(x, m),
-                    EffectiveContentInterpretation::Signaled { origin, .. } if origin.get() == 69
-                ));
+            if t.observe(obu).is_some() {
+                assert!(
+                    matches!(t.content_interpretation(x, m), EffectiveContentInterpretation::Signaled { origin, .. } if origin.get() == 69)
+                );
             }
         }
-        assert_eq!(tracker.observe(&parsed.frames[1].obus[3]), Some(2));
-        assert!(matches!(
-            tracker.content_interpretation(x, m),
-            EffectiveContentInterpretation::Unspecified { reset, .. } if reset.get() == 141
-        ));
+        assert_eq!(t.observe(&parsed.frames[1].obus[3]), Some(2));
+        assert!(
+            matches!(t.content_interpretation(x, m), EffectiveContentInterpretation::Unspecified { reset, .. } if reset.get() == 141)
+        );
     }
+
     #[test]
     fn content_interpretation_inherits_defaults_from_the_nearest_source() {
         let bytes = include_bytes!(
             "../../../../tests/conformance/vectors/valid/syn-mlayer3-ci-default-priority.obu"
         );
-        let mut tracker = LayerMetadataTracker::new(ValidationOptions::default());
+        let mut t = LayerMetadataTracker::new(ValidationOptions::default());
         for obu in parse_annex_b_obus(bytes).unwrap() {
-            tracker.observe(&obu);
+            t.observe(&obu);
         }
-        assert_eq!(tracker.finish(), Some(1));
-        let xlayer = ExtendedLayerId::from_bits(0);
+        assert_eq!(t.finish(), Some(1));
+        let x = ExtendedLayerId::from_bits(0);
         assert!(matches!(
-            tracker.content_interpretation(xlayer, EmbeddedLayerId::BASE),
+            t.content_interpretation(x, EmbeddedLayerId::BASE),
             EffectiveContentInterpretation::Signaled { origin, content, .. }
                 if origin == ByteOffset::new(35) && content.derived_color().code_points.color_primaries == 1
         ));
-        let lower = EmbeddedLayerId::from_bits(1);
-        let upper = EmbeddedLayerId::from_bits(2);
+        let (lower, upper) = (EmbeddedLayerId::from_bits(1), EmbeddedLayerId::from_bits(2));
         assert_eq!(
-            tracker.content_interpretation(xlayer, lower),
+            t.content_interpretation(x, lower),
             EffectiveContentInterpretation::Unspecified {
                 reset: ByteOffset::new(504),
-                inherited_from: &[],
+                inherited_from: &[]
             }
         );
         assert_eq!(
-            tracker.content_interpretation(xlayer, upper),
+            t.content_interpretation(x, upper),
             EffectiveContentInterpretation::Unspecified {
                 reset: ByteOffset::new(504),
-                inherited_from: &[lower],
+                inherited_from: &[lower]
             }
         );
     }
+
     #[test]
     fn content_interpretation_inherits_and_resets_in_a_new_cvs() {
-        let multilayer = include_bytes!(
+        let ml = include_bytes!(
             "../../../../tests/conformance/vectors/valid/syn-mlayer2-reproducible-8bit.obu"
         );
-        let ci_fixture = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/syn-output-ci-2frame-64x64.ivf"
-        );
-        let mut bytes = multilayer[..33].to_vec();
-        bytes.extend_from_slice(&ci_fixture[70..82]);
-        bytes.extend_from_slice(&multilayer[33..525]);
-        bytes.extend_from_slice(&multilayer[..525]);
+        let mut bytes = ml[..33].to_vec();
+        bytes.extend_from_slice(&CI_2FRAME[70..82]);
+        bytes.extend_from_slice(&ml[33..525]);
+        bytes.extend_from_slice(&ml[..525]);
         let obus = parse_annex_b_obus(&bytes).unwrap();
-        let snapshot = crate::ExternalHlsObjects::from_annex_b(&ci_fixture[46..70]).unwrap();
-        for external_hls in [
-            ExternalHlsMode::Disabled,
-            ExternalHlsMode::Objects(snapshot),
-        ] {
-            let mut tracker = LayerMetadataTracker::new(ValidationOptions { external_hls });
-            let x = ExtendedLayerId::from_bits(0);
-            let enhancement = EmbeddedLayerId::from_bits(1);
+        let snap = crate::ExternalHlsObjects::from_annex_b(&CI_2FRAME[46..70]).unwrap();
+        let (x, enh) = (ExtendedLayerId::from_bits(0), EmbeddedLayerId::from_bits(1));
+        for external_hls in [ExternalHlsMode::Disabled, ExternalHlsMode::Objects(snap)] {
+            let mut t = LayerMetadataTracker::new(ValidationOptions { external_hls });
             for obu in &obus {
-                if tracker.observe(obu).is_some() {
+                if t.observe(obu).is_some() {
                     assert!(matches!(
-                        tracker.content_interpretation(x, enhancement),
+                        t.content_interpretation(x, enh),
                         EffectiveContentInterpretation::Signaled { origin, inherited_from, .. }
                             if origin.get() == 34 && inherited_from == [EmbeddedLayerId::BASE]
                     ));
                 }
             }
-            assert!(tracker.finish().is_some());
-            assert!(matches!(
-                tracker.content_interpretation(x, enhancement),
-                EffectiveContentInterpretation::Unspecified { reset, .. } if reset.get() == 572
-            ));
+            assert!(t.finish().is_some());
+            assert!(
+                matches!(t.content_interpretation(x, enh), EffectiveContentInterpretation::Unspecified { reset, .. } if reset.get() == 572)
+            );
         }
     }
 }

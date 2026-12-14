@@ -302,30 +302,28 @@ fn parse_film_grain_model<O: SyntaxObserver>(
         )?;
         model.ar_coeff_shift_minus_6 = sr.read_bits_u8("ar_coeff_shift_minus_6", 2)?;
         model.grain_scale_shift = sr.read_bits_u8("grain_scale_shift", 2)?;
-        (model.cb_mult, model.cb_luma_mult, model.cb_offset) = if model.num_cb_points > 0 {
-            let mult = sr.read_bits_u8("cb_mult", 8)?;
-            let luma_mult = sr.read_bits_u8("cb_luma_mult", 8)?;
-            let offset = sr.read_bits("cb_offset", 9)? as u16;
-            (Some(mult), Some(luma_mult), Some(offset))
-        } else {
-            sr.absents(
-                "num_cb_points == 0",
-                &["cb_mult", "cb_luma_mult", "cb_offset"],
-            );
-            (None, None, None)
+        let mut read_chroma = |present, reason, names: [&'static str; 3]| -> Result<_> {
+            if present {
+                Ok((
+                    Some(sr.read_bits_u8(names[0], 8)?),
+                    Some(sr.read_bits_u8(names[1], 8)?),
+                    Some(sr.read_bits(names[2], 9)? as u16),
+                ))
+            } else {
+                sr.absents(reason, &names);
+                Ok((None, None, None))
+            }
         };
-        (model.cr_mult, model.cr_luma_mult, model.cr_offset) = if model.num_cr_points > 0 {
-            let mult = sr.read_bits_u8("cr_mult", 8)?;
-            let luma_mult = sr.read_bits_u8("cr_luma_mult", 8)?;
-            let offset = sr.read_bits("cr_offset", 9)? as u16;
-            (Some(mult), Some(luma_mult), Some(offset))
-        } else {
-            sr.absents(
-                "num_cr_points == 0",
-                &["cr_mult", "cr_luma_mult", "cr_offset"],
-            );
-            (None, None, None)
-        };
+        (model.cb_mult, model.cb_luma_mult, model.cb_offset) = read_chroma(
+            model.num_cb_points > 0,
+            "num_cb_points == 0",
+            ["cb_mult", "cb_luma_mult", "cb_offset"],
+        )?;
+        (model.cr_mult, model.cr_luma_mult, model.cr_offset) = read_chroma(
+            model.num_cr_points > 0,
+            "num_cr_points == 0",
+            ["cr_mult", "cr_luma_mult", "cr_offset"],
+        )?;
         model.overlap_flag = sr.read_flag("overlap_flag")?;
         model.clip_to_restricted_range = sr.read_flag("clip_to_restricted_range")?;
         model.mc_identity = sr.read_flag_or(

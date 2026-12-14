@@ -92,26 +92,12 @@ const DOMAINS: &[SymbolDomain] = &[
     },
 ];
 
-fn resolve_symbol(domain: &SymbolDomain, symbol: &str) -> Option<i32> {
-    if let Some(pos) = domain.sequential.iter().position(|&s| s == symbol) {
-        return i32::try_from(pos).ok();
-    }
-    domain
-        .extra
-        .and_then(|(name, value)| (name == symbol).then_some(value))
-}
-
 /// Resolves supported symbolic table bodies into numeric bodies.
 pub(super) fn resolve_body(table_name: &str, body: &str) -> Result<Option<String>> {
-    let Some(domain) = DOMAINS
-        .iter()
-        .find(|domain| domain.tables.contains(&table_name))
-    else {
+    let Some(domain) = DOMAINS.iter().find(|d| d.tables.contains(&table_name)) else {
         return Ok(None);
     };
-    let bytes = body.as_bytes();
-    let mut out = String::with_capacity(body.len());
-    let mut i = 0usize;
+    let (bytes, mut out, mut i) = (body.as_bytes(), String::with_capacity(body.len()), 0);
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_alphabetic() || b == b'_' {
@@ -120,7 +106,13 @@ pub(super) fn resolve_body(table_name: &str, body: &str) -> Result<Option<String
                 i += 1;
             }
             let symbol = &body[start..i];
-            let Some(value) = resolve_symbol(domain, symbol) else {
+            let resolved = domain
+                .sequential
+                .iter()
+                .position(|&s| s == symbol)
+                .and_then(|pos| i32::try_from(pos).ok())
+                .or_else(|| domain.extra.and_then(|(n, v)| (n == symbol).then_some(v)));
+            let Some(value) = resolved else {
                 bail!(
                     "gen-tables: unsupported symbol `{symbol}` in `{table_name}`; \
                      this table's symbolic enum domain is not modeled"
@@ -138,76 +130,47 @@ pub(super) fn resolve_body(table_name: &str, body: &str) -> Result<Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn resolves_supported_block_size_table_body() -> Result<()> {
-        assert_eq!(
-            resolve_body(
+    fn resolves_and_rejects_symbol_domains() -> Result<()> {
+        for (table, input, expected) in [
+            (
                 "Partition_Subsize",
                 "{ BLOCK_4X4, BLOCK_64X8, BLOCK_INVALID }",
-            )?,
-            Some("{ 0, 28, 29 }".to_string())
-        );
-        Ok(())
-    }
-    #[test]
-    fn resolves_supported_tx_size_table_body() -> Result<()> {
-        assert_eq!(
-            resolve_body(
+                Some("{ 0, 28, 29 }"),
+            ),
+            (
                 "Adjusted_Tx_Size",
                 "{ TX_4X4, TX_64X64, TX_4X64, TX_64X4, TX_INVALID }",
-            )?,
-            Some("{ 0, 4, 23, 24, 255 }".to_string())
-        );
-        Ok(())
-    }
-    #[test]
-    fn resolves_supported_tx_type_table_body() -> Result<()> {
-        assert_eq!(
-            resolve_body(
+                Some("{ 0, 4, 23, 24, 255 }"),
+            ),
+            (
                 "Mode_To_Txfm",
                 "{ DCT_DCT, ADST_DCT, DCT_ADST, ADST_ADST, IDTX, H_FLIPADST }",
-            )?,
-            Some("{ 0, 1, 2, 3, 9, 15 }".to_string())
-        );
-        Ok(())
-    }
-    #[test]
-    fn rejects_non_block_symbol_in_supported_table() {
-        assert!(resolve_body("H_Partition_Midsize", "{ TX_4X4 }").is_err());
-    }
-    #[test]
-    fn rejects_non_tx_size_symbol_in_supported_table() {
-        assert!(resolve_body("Tx_Size_Sqr", "{ BLOCK_4X4 }").is_err());
-    }
-    #[test]
-    fn rejects_non_tx_type_symbol_in_supported_table() {
-        assert!(resolve_body("Mode_To_Txfm", "{ TX_4X4 }").is_err());
-    }
-    #[test]
-    fn ignores_other_symbolic_tables() -> Result<()> {
-        assert_eq!(resolve_body("Unsupported_Table", "{ TX_4X4 }")?, None);
-        Ok(())
-    }
-    #[test]
-    fn resolves_selectable_transform_symbol_tables() -> Result<()> {
-        assert_eq!(
-            resolve_body("Max_Tx_Size_Rect", "{ TX_4X4, TX_64X64 }")?,
-            Some("{ 0, 4 }".to_string())
-        );
-        assert_eq!(
-            resolve_body(
+                Some("{ 0, 1, 2, 3, 9, 15 }"),
+            ),
+            ("Max_Tx_Size_Rect", "{ TX_4X4, TX_64X64 }", Some("{ 0, 4 }")),
+            (
                 "Size_To_Tx_Type_Group_Vert_And_Horz",
                 "{ BLOCK_4X4, BLOCK_INVALID }",
-            )?,
-            Some("{ 0, 29 }".to_string())
-        );
-        assert_eq!(
-            resolve_body(
+                Some("{ 0, 29 }"),
+            ),
+            (
                 "Size_To_Tx_Type_Group_Vert_Or_Horz",
                 "{ BLOCK_16X16, BLOCK_INVALID }",
-            )?,
-            Some("{ 6, 29 }".to_string())
-        );
+                Some("{ 6, 29 }"),
+            ),
+            ("Unsupported_Table", "{ TX_4X4 }", None),
+        ] {
+            assert_eq!(resolve_body(table, input)?.as_deref(), expected, "{table}");
+        }
+        for (table, input) in [
+            ("H_Partition_Midsize", "{ TX_4X4 }"),
+            ("Tx_Size_Sqr", "{ BLOCK_4X4 }"),
+            ("Mode_To_Txfm", "{ TX_4X4 }"),
+        ] {
+            assert!(resolve_body(table, input).is_err(), "{table}");
+        }
         Ok(())
     }
 }

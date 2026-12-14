@@ -6,8 +6,6 @@
 #[cfg(any(test, feature = "bitstream-writer"))]
 use crate::bitio::BitReader;
 use crate::error::Result;
-#[cfg(any(test, feature = "bitstream-writer"))]
-use crate::syntax::NoopObserver;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 
 /// `SELECT_SCREEN_CONTENT_TOOLS`: `seq_force_screen_content_tools` value meaning the frame signals `allow_screen_content_tools` (AV2 v1.0.0 § 3 / § 6.4.7).
@@ -33,13 +31,13 @@ pub fn parse_screen_content_params_full(
     seq_force_screen_content_tools: u8,
     seq_force_integer_mv: u8,
 ) -> Result<ScreenContentParams> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_screen_content_params_with_reader(
-        &mut sr,
-        seq_force_screen_content_tools,
-        seq_force_integer_mv,
-    )
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_screen_content_params_with_reader(
+            sr,
+            seq_force_screen_content_tools,
+            seq_force_integer_mv,
+        )
+    })
 }
 
 pub(crate) fn parse_screen_content_params_with_reader<O: SyntaxObserver>(
@@ -48,30 +46,19 @@ pub(crate) fn parse_screen_content_params_with_reader<O: SyntaxObserver>(
     seq_force_integer_mv: u8,
 ) -> Result<ScreenContentParams> {
     sr.in_struct("screen_content_params", Some("5.18.3.3"), |sr| {
-        let allow_screen_content_tools =
-            if seq_force_screen_content_tools == SELECT_SCREEN_CONTENT_TOOLS {
-                sr.read_flag("allow_screen_content_tools")?
-            } else {
-                let val = seq_force_screen_content_tools != 0;
-                sr.inferred_bool(
-                    "allow_screen_content_tools",
-                    "seq_force_screen_content_tools != SELECT_SCREEN_CONTENT_TOOLS",
-                    val,
-                );
-                val
-            };
+        let allow_screen_content_tools = sr.read_flag_or(
+            seq_force_screen_content_tools == SELECT_SCREEN_CONTENT_TOOLS,
+            "allow_screen_content_tools",
+            "seq_force_screen_content_tools != SELECT_SCREEN_CONTENT_TOOLS",
+            seq_force_screen_content_tools != 0,
+        )?;
         let force_integer_mv = if allow_screen_content_tools {
-            if seq_force_integer_mv == SELECT_INTEGER_MV {
-                sr.read_flag("force_integer_mv")?
-            } else {
-                let val = seq_force_integer_mv != 0;
-                sr.inferred_bool(
-                    "force_integer_mv",
-                    "seq_force_integer_mv != SELECT_INTEGER_MV",
-                    val,
-                );
-                val
-            }
+            sr.read_flag_or(
+                seq_force_integer_mv == SELECT_INTEGER_MV,
+                "force_integer_mv",
+                "seq_force_integer_mv != SELECT_INTEGER_MV",
+                seq_force_integer_mv != 0,
+            )?
         } else {
             sr.inferred_bool("force_integer_mv", "!allow_screen_content_tools", false);
             false
@@ -84,7 +71,7 @@ pub(crate) fn parse_screen_content_params_with_reader<O: SyntaxObserver>(
 }
 
 /// Every field `intrabc_params()` reads (AV2 v1.0.0 § 5.18.3.4). Each conditionally-read field is `Some` exactly when the bit was present in the bitstream, so the structure is a faithful, byte-exact record of the syntax (consumed by the § 5.18.3.4 writer).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IntrabcParams {
     /// `allow_intrabc` `f(1)` (always read).
     pub allow_intrabc: bool,
@@ -105,9 +92,9 @@ pub fn parse_intrabc_params_full(
     frame_is_intra: bool,
     allow_frame_max_bvp_drl_bits: bool,
 ) -> Result<IntrabcParams> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_intrabc_params_with_reader(&mut sr, frame_is_intra, allow_frame_max_bvp_drl_bits)
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_intrabc_params_with_reader(sr, frame_is_intra, allow_frame_max_bvp_drl_bits)
+    })
 }
 
 pub(crate) fn parse_intrabc_params_with_reader<O: SyntaxObserver>(
@@ -116,31 +103,25 @@ pub(crate) fn parse_intrabc_params_with_reader<O: SyntaxObserver>(
     allow_frame_max_bvp_drl_bits: bool,
 ) -> Result<IntrabcParams> {
     sr.in_struct("intrabc_params", Some("5.18.3.4"), |sr| {
-        let allow_intrabc = sr.read_flag("allow_intrabc")?;
         let mut params = IntrabcParams {
-            allow_intrabc,
-            allow_global_intrabc: None,
-            allow_local_intrabc: None,
-            change_bvp_drl: None,
-            max_bvp_drl_bits_minus_1: None,
+            allow_intrabc: sr.read_flag("allow_intrabc")?,
+            ..IntrabcParams::default()
         };
-        if allow_intrabc {
+        if params.allow_intrabc {
             if frame_is_intra {
-                let allow_global_intrabc = sr.read_flag("allow_global_intrabc")?;
-                params.allow_global_intrabc = Some(allow_global_intrabc);
-                if allow_global_intrabc {
+                let global = sr.read_flag("allow_global_intrabc")?;
+                params.allow_global_intrabc = Some(global);
+                if global {
                     params.allow_local_intrabc = Some(sr.read_flag("allow_local_intrabc")?);
                 } else {
                     sr.inferred_bool("allow_local_intrabc", "!allow_global_intrabc", true);
                 }
             }
             if allow_frame_max_bvp_drl_bits {
-                let change_bvp_drl = sr.read_flag("change_bvp_drl")?;
-                params.change_bvp_drl = Some(change_bvp_drl);
-                if change_bvp_drl {
-                    params.max_bvp_drl_bits_minus_1 =
-                        Some(sr.read_ns("max_bvp_drl_bits_minus_1", 2)?);
-                }
+                let change = sr.read_flag("change_bvp_drl")?;
+                params.change_bvp_drl = Some(change);
+                params.max_bvp_drl_bits_minus_1 =
+                    sr.read_if(change, |sr| sr.read_ns("max_bvp_drl_bits_minus_1", 2))?;
             }
         }
         Ok(params)

@@ -212,15 +212,12 @@ pub(crate) fn parse_msdo_with_reader<O: SyntaxObserver>(
         let multistream_level_idx = sr.read_bits_u8("multistream_level_idx", 5)?;
         let multistream_tier = sr.read_bits_u8("multistream_tier", 1)?;
         let multistream_even_allocation_flag = sr.read_flag("multistream_even_allocation_flag")?;
-        let multistream_large_picture_idc = if multistream_even_allocation_flag {
-            sr.absent(
-                "multistream_large_picture_idc",
-                "multistream_even_allocation_flag",
-            );
-            None
-        } else {
-            Some(sr.read_bits_u8("multistream_large_picture_idc", 3)?)
-        };
+        let multistream_large_picture_idc = sr.read_opt_bits_u8(
+            !multistream_even_allocation_flag,
+            "multistream_large_picture_idc",
+            3,
+            "multistream_even_allocation_flag",
+        )?;
         let mut sub_streams = [SubStreamConfig::ZERO; MAX_SUB_STREAMS];
         let count = usize::from(num_streams_minus_2) + 2;
         for (i, entry) in sub_streams.iter_mut().take(count).enumerate() {
@@ -345,22 +342,15 @@ pub(crate) fn parse_multi_frame_header_with_reader<O: SyntaxObserver>(
         };
         let mfh_deblocking_filter_update = sr.read_flag("mfh_deblocking_filter_update")?;
         let mut mfh_apply_deblocking_filter = [false; 4];
-        if mfh_deblocking_filter_update {
-            for (i, flag) in mfh_apply_deblocking_filter.iter_mut().enumerate() {
-                *flag =
-                    sr.in_loop_item("i", i, |sr| sr.read_flag("mfh_apply_deblocking_filter"))?;
-            }
-        } else {
-            for i in 0..4 {
-                let _ = sr.in_loop_item("i", i, |sr| {
-                    sr.inferred_bool(
-                        "mfh_apply_deblocking_filter",
-                        "!mfh_deblocking_filter_update",
-                        false,
-                    );
-                    Ok(())
-                });
-            }
+        for (i, flag) in mfh_apply_deblocking_filter.iter_mut().enumerate() {
+            *flag = sr.in_loop_item("i", i, |sr| {
+                sr.read_flag_or(
+                    mfh_deblocking_filter_update,
+                    "mfh_apply_deblocking_filter",
+                    "!mfh_deblocking_filter_update",
+                    false,
+                )
+            })?;
         }
         let mfh_seg_info_present_flag = sr.read_flag("mfh_seg_info_present_flag")?;
         let (mfh_ext_seg_flag, mfh_allow_seg_info_change, segment_info) =
@@ -394,41 +384,49 @@ pub(crate) fn parse_multi_frame_header_with_reader<O: SyntaxObserver>(
 mod tests {
     use super::*;
     use crate::error::Error;
-    use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
+    use crate::test_bits::{Bits, parse_bits, reader_at_zero, tbits};
+    use crate::types::ExtendedLayerId;
+
     fn msdo_bits(num_streams_minus_2: u32) -> Bits {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(num_streams_minus_2, 3), f(0, 5), f(0, 5) }
-        bits.raw("01");
+        let mut b = Bits::default();
+        tbits! { b; f(num_streams_minus_2, 3), f(0, 5), f(0, 5), raw("01") }
         for i in 0..(num_streams_minus_2 + 2) {
-            crate::test_bits::tbits! { bits; f(i & 0x1F, 5), f(0, 5), f(0, 5), bit(0) }
+            tbits! { b; f(i & 0x1F, 5), f(0, 5), f(0, 5), bit(0) }
         }
-        bits.bit(0);
-        bits
+        b.bit(0);
+        b
     }
+
     #[test]
     fn msdo_allocation_combines_native_and_aggregate_levels_by_xlayer() {
-        use crate::types::ExtendedLayerId;
-        let bytes = msdo_bits(0).into_bytes();
-        let mut msdo = parse_msdo(&mut BitReader::new(&bytes, ByteOffset::new(0))).unwrap();
-        let large = ExtendedLayerId::from_bits(11);
-        let small = ExtendedLayerId::from_bits(3);
+        let mut msdo = parse_msdo(&mut reader_at_zero(&msdo_bits(0).into_bytes())).unwrap();
+        let (large, small) = (
+            ExtendedLayerId::from_bits(11),
+            ExtendedLayerId::from_bits(3),
+        );
         msdo.sub_streams[0].sub_xlayer_id = small.get();
         msdo.sub_streams[1].sub_xlayer_id = large.get();
         for level in 0..=4 {
             msdo.multistream_level_idx = level;
-            let even = msdo.frame_level_limits(21, small).unwrap();
+            let e = msdo.frame_level_limits(21, small).unwrap();
             assert_eq!(
                 (
-                    even.max_width,
-                    even.max_height,
-                    even.max_tile_cols,
-                    even.max_header_rate
+                    e.max_width,
+                    e.max_height,
+                    e.max_tile_cols,
+                    e.max_header_rate,
+                    e.max_pic_size,
+                    e.max_tiles
                 ),
-                (576, 960, 4, 132)
+                (
+                    576,
+                    960,
+                    4,
+                    132,
+                    552_960,
+                    [2, 2, 4, 4, 8][usize::from(level)]
+                ),
             );
-            assert_eq!(even.max_pic_size, 552_960);
-            assert_eq!(even.max_tiles, [2, 2, 4, 4, 8][usize::from(level)]);
         }
         msdo.multistream_even_allocation_flag = false;
         msdo.multistream_large_picture_idc = Some(1);
@@ -442,23 +440,23 @@ mod tests {
             ),
             (896, 1600, 21, 7)
         );
-        let reduced = msdo.frame_level_limits(21, small).unwrap();
+        let red = msdo.frame_level_limits(21, small).unwrap();
         assert_eq!(
             (
-                reduced.max_width,
-                reduced.max_height,
-                reduced.max_tiles,
-                reduced.max_tile_cols
+                red.max_width,
+                red.max_height,
+                red.max_tiles,
+                red.max_tile_cols
             ),
             (384, 640, 3, 3)
         );
-        let native = msdo.frame_level_limits(0, large).unwrap();
+        let nat = msdo.frame_level_limits(0, large).unwrap();
         assert_eq!(
             (
-                native.max_pic_size,
-                native.max_width,
-                native.max_height,
-                native.max_tiles
+                nat.max_pic_size,
+                nat.max_width,
+                nat.max_height,
+                nat.max_tiles
             ),
             (147_456, 640, 640, 8)
         );
@@ -469,144 +467,141 @@ mod tests {
             crate::level::level_limits(4)
         );
     }
+
     #[test]
-    fn parses_minimal_msdo() {
-        let data = msdo_bits(0).into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let msdo = parse_msdo(&mut reader).unwrap();
-        assert_eq!(msdo.num_streams_minus_2, 0);
-        assert_eq!(msdo.num_streams(), 2);
-        assert_eq!(msdo.sub_streams().len(), 2);
-        assert!(msdo.multistream_even_allocation_flag);
-        assert_eq!(msdo.multistream_large_picture_idc, None);
-    }
-    #[test]
-    fn parses_msdo_uneven_allocation_reads_large_picture_idc() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(1, 3), f(2, 5), f(4, 5), raw("10"), f(5, 3) }
-        for _ in 0..3 {
-            crate::test_bits::tbits! { bits; f(0, 5), f(0, 5), f(0, 5), bit(0) }
-        }
-        bits.bit(1);
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let msdo = parse_msdo(&mut reader).unwrap();
-        assert_eq!(msdo.num_streams(), 3);
-        assert_eq!(msdo.multistream_large_picture_idc, Some(5));
-        assert_eq!(msdo.multistream_tier, 1);
-        assert!(msdo.multistream_doh_constraint_flag);
-    }
-    #[test]
-    fn parses_msdo_with_too_many_streams_for_validator_to_flag() {
-        let data = msdo_bits(5).into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let msdo = parse_msdo(&mut reader).unwrap();
-        assert_eq!(msdo.num_streams_minus_2, 5);
-        assert_eq!(msdo.num_streams(), 7);
-        assert_eq!(msdo.sub_streams().len(), 7);
-    }
-    #[test]
-    fn msdo_reports_eof() {
-        let mut reader = BitReader::new(&[], ByteOffset::new(0));
+    fn msdo_and_mfh_parsing_cases() {
+        let m0 = parse_msdo(&mut reader_at_zero(&msdo_bits(0).into_bytes())).unwrap();
+        assert_eq!(
+            (
+                m0.num_streams_minus_2,
+                m0.num_streams(),
+                m0.sub_streams().len(),
+                m0.multistream_even_allocation_flag,
+                m0.multistream_large_picture_idc
+            ),
+            (0, 2, 2, true, None)
+        );
+
+        let m_uneven = parse_bits(
+            |b| {
+                tbits! { b; f(1, 3), f(2, 5), f(4, 5), raw("10"), f(5, 3) }
+                for _ in 0..3 {
+                    tbits! { b; f(0, 5), f(0, 5), f(0, 5), bit(0) }
+                }
+                b.bit(1);
+            },
+            parse_msdo,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                m_uneven.num_streams(),
+                m_uneven.multistream_large_picture_idc,
+                m_uneven.multistream_tier,
+                m_uneven.multistream_doh_constraint_flag
+            ),
+            (3, Some(5), 1, true)
+        );
+
+        let m7 = parse_msdo(&mut reader_at_zero(&msdo_bits(5).into_bytes())).unwrap();
+        assert_eq!(
+            (
+                m7.num_streams_minus_2,
+                m7.num_streams(),
+                m7.sub_streams().len()
+            ),
+            (5, 7, 7)
+        );
         assert!(matches!(
-            parse_msdo(&mut reader),
+            parse_msdo(&mut reader_at_zero(&[])),
             Err(Error::UnexpectedEof { .. })
         ));
-    }
-    #[test]
-    fn parses_minimal_mfh_without_segment_info() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("000") }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let mfh = parse_multi_frame_header(&mut reader).unwrap();
-        assert_eq!(mfh.mfh_seq_header_id, 0);
-        assert_eq!(mfh.mfh_id(), 1);
-        assert!(mfh.seq_header_id_in_range());
-        assert!(mfh.mfh_id_in_range());
-        assert_eq!(mfh.mfh_frame_size, None);
-        assert!(!mfh.mfh_deblocking_filter_update);
-        assert_eq!(mfh.segment_info, None);
-    }
-    #[test]
-    fn parses_mfh_with_frame_size_and_deblocking() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; uvlc(3), uvlc(2), bit(1), f(3, 4), f(3, 4), f(15, 4) }
-        crate::test_bits::tbits! { bits; f(7, 4), raw("110100") }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let mfh = parse_multi_frame_header(&mut reader).unwrap();
-        assert_eq!(mfh.mfh_seq_header_id, 3);
-        assert_eq!(mfh.mfh_id(), 3);
-        let size = mfh.mfh_frame_size.unwrap();
-        assert_eq!(size.width_minus_1, 15);
-        assert_eq!(size.height_minus_1, 7);
-        assert_eq!(mfh.mfh_apply_deblocking_filter, [true, false, true, false]);
-        assert_eq!(mfh.segment_info, None);
-    }
-    #[test]
-    fn mfh_with_segment_info_is_parsed() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("00101") }
-        for _ in 0..(8 * 3) {
-            bits.bit(0);
+
+        let mfh = parse_bits(
+            |b| {
+                tbits! { b; uvlc(0), uvlc(0), raw("000") }
+            },
+            parse_multi_frame_header,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                mfh.mfh_seq_header_id,
+                mfh.mfh_id(),
+                mfh.seq_header_id_in_range(),
+                mfh.mfh_id_in_range(),
+                mfh.mfh_deblocking_filter_update
+            ),
+            (0, 1, true, true, false)
+        );
+        assert!(mfh.mfh_frame_size.is_none() && mfh.segment_info.is_none());
+
+        let mfh = parse_bits(|b| { tbits! { b; uvlc(3), uvlc(2), bit(1), f(3, 4), f(3, 4), f(15, 4), f(7, 4), raw("110100") } }, parse_multi_frame_header).unwrap();
+        let sz = mfh.mfh_frame_size.unwrap();
+        assert_eq!(
+            (
+                mfh.mfh_seq_header_id,
+                mfh.mfh_id(),
+                sz.width_minus_1,
+                sz.height_minus_1,
+                mfh.mfh_apply_deblocking_filter
+            ),
+            (3, 3, 15, 7, [true, false, true, false])
+        );
+        assert!(mfh.segment_info.is_none());
+
+        for (raw, ext, allow, count) in [("00101", false, true, 8u8), ("00110", true, false, 16)] {
+            let mfh = parse_bits(
+                |b| {
+                    tbits! { b; uvlc(0), uvlc(0), raw(raw) }
+                    for _ in 0..(usize::from(count) * 3) {
+                        b.bit(0);
+                    }
+                },
+                parse_multi_frame_header,
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    mfh.mfh_seg_info_present_flag,
+                    mfh.mfh_ext_seg_flag,
+                    mfh.mfh_allow_seg_info_change,
+                    mfh.segment_info.unwrap().num_segments
+                ),
+                (true, Some(ext), Some(allow), count)
+            );
         }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let mfh = parse_multi_frame_header(&mut reader).unwrap();
-        assert!(mfh.mfh_seg_info_present_flag);
-        assert_eq!(mfh.mfh_ext_seg_flag, Some(false));
-        assert_eq!(mfh.mfh_allow_seg_info_change, Some(true));
-        let info = mfh.segment_info.expect("segment info parsed when present");
-        assert_eq!(info.num_segments, 8);
-    }
-    #[test]
-    fn mfh_with_ext_segment_info_uses_sixteen_segments() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("00110") }
-        for _ in 0..(16 * 3) {
-            bits.bit(0);
-        }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let mfh = parse_multi_frame_header(&mut reader).unwrap();
-        assert_eq!(mfh.mfh_ext_seg_flag, Some(true));
-        let info = mfh.segment_info.expect("segment info parsed when present");
-        assert_eq!(info.num_segments, 16);
-    }
-    #[test]
-    fn mfh_out_of_range_ids_are_detectable() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; uvlc(16), uvlc(16), raw("000") }
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let mfh = parse_multi_frame_header(&mut reader).unwrap();
-        assert!(!mfh.seq_header_id_in_range());
-        assert!(!mfh.mfh_id_in_range());
-    }
-    #[test]
-    fn mfh_id_models_zero_and_range() {
-        assert!(MfhId::zero().is_zero());
-        assert!(MfhId::zero().in_range());
-        assert_eq!(MfhId::from_raw(3).get(), 3);
-        assert!(!MfhId::from_raw(3).is_zero());
-        assert!(MfhId::from_raw(MAX_MFH_NUM - 1).in_range());
-        assert!(!MfhId::from_raw(MAX_MFH_NUM).in_range());
+
+        let oor = parse_bits(
+            |b| {
+                tbits! { b; uvlc(16), uvlc(16), raw("000") }
+            },
+            parse_multi_frame_header,
+        )
+        .unwrap();
+        assert!(!oor.seq_header_id_in_range() && !oor.mfh_id_in_range());
+        assert!(
+            MfhId::zero().is_zero()
+                && MfhId::zero().in_range()
+                && MfhId::from_raw(3).get() == 3
+                && !MfhId::from_raw(3).is_zero()
+        );
+        assert!(
+            MfhId::from_raw(MAX_MFH_NUM - 1).in_range() && !MfhId::from_raw(MAX_MFH_NUM).in_range()
+        );
     }
 }
 
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::span::ByteOffset;
+    use crate::test_bits::reader_at_zero;
     use proptest::prelude::*;
     proptest! {
         #[test]
         fn hls_parsers_never_panic(data in proptest::collection::vec(any::<u8>(), 0..128)) {
-            let mut msdo_reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_msdo(&mut msdo_reader);
-            let mut mfh_reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_multi_frame_header(&mut mfh_reader);
+            let _ = parse_msdo(&mut reader_at_zero(&data));
+            let _ = parse_multi_frame_header(&mut reader_at_zero(&data));
         }
     }
 }

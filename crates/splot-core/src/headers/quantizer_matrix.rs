@@ -181,28 +181,22 @@ pub(crate) fn parse_quantizer_matrix_with_reader<O: SyntaxObserver>(
         let qm_bit_map = sr.read_bits("qm_bit_map", QM_BIT_MAP_BITS)? as u16;
         let chroma_info_present = sr.read_flag("qm_chroma_info_present_flag")?;
         let num_planes: u8 = if chroma_info_present { 3 } else { 1 };
-        let mut levels = Vec::with_capacity(qm_bit_map.count_ones() as usize);
-        if qm_bit_map != 0 {
-            for level in 0..NUM_CUSTOM_QMS {
-                if qm_bit_map & (1 << level) == 0 {
-                    continue;
-                }
-                let entry = sr.in_loop_item("level", level, |sr| {
-                    let is_default = sr.read_flag("is_default_qm")?;
-                    let matrices = if is_default {
-                        None
-                    } else {
-                        Some(parse_user_defined_qm_level(sr, num_planes)?)
-                    };
-                    Ok(QuantizerMatrixLevel {
-                        level: level as u8,
-                        is_default,
-                        matrices,
-                    })
+        let levels = sr.read_mask_vec(
+            "level",
+            u32::from(qm_bit_map),
+            NUM_CUSTOM_QMS as u8,
+            |sr, level| {
+                let is_default = sr.read_flag("is_default_qm")?;
+                let matrices = sr.read_if(!is_default, |sr| {
+                    parse_user_defined_qm_level(sr, num_planes)
                 })?;
-                levels.push(entry);
-            }
-        }
+                Ok(QuantizerMatrixLevel {
+                    level,
+                    is_default,
+                    matrices,
+                })
+            },
+        )?;
         Ok(QuantizerMatrixObu {
             qm_bit_map,
             chroma_info_present,
@@ -242,82 +236,59 @@ fn user_defined_qm<O: SyntaxObserver>(
     plane: usize,
 ) -> Result<()> {
     sr.in_struct("user_defined_qm", Some("5.4.11"), |sr| {
-        let transform = FundamentalQmTransform::ALL[t];
-        let (width, height) = transform.dimensions();
+        let (width, height) = FundamentalQmTransform::ALL[t].dimensions();
         let (w, h) = (width as usize, height as usize);
-        if plane > 0 {
-            let copy_from_previous_plane = sr.read_flag("copy_from_previous_plane")?;
-            if copy_from_previous_plane {
-                let values = transforms[t].planes[plane - 1].values.clone();
-                transforms[t].planes.push(UserDefinedQmPlane {
-                    width,
-                    height,
-                    values,
-                });
-                return Ok(());
-            }
+        let values = if plane > 0 && sr.read_flag("copy_from_previous_plane")? {
+            transforms[t].planes[plane - 1].values.clone()
         } else {
-            sr.inferred_bool("copy_from_previous_plane", "plane == 0", false);
-        }
-        let mut symmetric = false;
-        if t == 0 {
-            symmetric = sr.read_flag("symmetric")?;
-        } else if t == 2 {
-            let is_transpose_of_8x4 = sr.read_flag("is_transpose_of_8x4")?;
-            if is_transpose_of_8x4 {
+            if plane == 0 {
+                sr.inferred_bool("copy_from_previous_plane", "plane == 0", false);
+            }
+            if t == 2 && sr.read_flag("is_transpose_of_8x4")? {
                 let source = &transforms[1].planes[plane];
-                let source_width = source.width as usize;
-                let mut values = vec![0u8; w * h];
+                let sw = source.width as usize;
+                let mut v = vec![0u8; w * h];
                 for i in 0..h {
                     for j in 0..w {
-                        values[i * w + j] = source.values[j * source_width + i];
+                        v[i * w + j] = source.values[j * sw + i];
                     }
                 }
-                transforms[t].planes.push(UserDefinedQmPlane {
-                    width,
-                    height,
-                    values,
-                });
-                return Ok(());
-            }
-        }
-        let scan = diagonal_scan_2d(w, h);
-        let mut values = vec![0u8; w * h];
-        let mut quant = INITIAL_QM_QUANT;
-        let mut coef_repeat = false;
-        for &pos in scan {
-            let row = pos / w;
-            let col = pos % w;
-            if t == 0 && symmetric && col > row {
-                quant = values[col * w + row];
-                values[pos] = quant;
-            } else if coef_repeat {
-                values[pos] = quant;
+                v
             } else {
-                let delta_start = sr.rel_bit();
-                let delta_offset = sr.byte_offset();
-                let delta_bit_offset = sr.bit_offset();
-                let quant_delta = sr.read_svlc("quant_delta")?;
-                if !(QUANT_DELTA_MIN..=QUANT_DELTA_MAX).contains(&quant_delta) {
-                    return sr.fail(
-                        delta_start,
-                        Some("quant_delta"),
-                        Error::InvalidQuantizerMatrix {
-                            offset: delta_offset,
-                            bit_offset: delta_bit_offset,
-                            quant_delta,
-                        },
-                    );
+                let symmetric = t == 0 && sr.read_flag("symmetric")?;
+                let mut vals = vec![0u8; w * h];
+                let mut quant = INITIAL_QM_QUANT;
+                let mut coef_repeat = false;
+                for &pos in diagonal_scan_2d(w, h) {
+                    let (row, col) = (pos / w, pos % w);
+                    if symmetric && col > row {
+                        quant = vals[col * w + row];
+                    } else if !coef_repeat {
+                        let start_pos = sr.pos();
+                        let quant_delta = sr.read_svlc("quant_delta")?;
+                        if !(QUANT_DELTA_MIN..=QUANT_DELTA_MAX).contains(&quant_delta) {
+                            return sr.fail_at(
+                                start_pos,
+                                Some("quant_delta"),
+                                |offset, bit_offset| Error::InvalidQuantizerMatrix {
+                                    offset,
+                                    bit_offset,
+                                    quant_delta,
+                                },
+                            );
+                        }
+                        let quant2 = (i32::from(quant) + quant_delta) & 0xFF;
+                        if quant2 == 0 {
+                            coef_repeat = true;
+                        } else {
+                            quant = quant2 as u8;
+                        }
+                    }
+                    vals[pos] = quant;
                 }
-                let quant2 = (i32::from(quant) + quant_delta) & 0xFF;
-                if quant2 == 0 {
-                    coef_repeat = true;
-                } else {
-                    quant = quant2 as u8;
-                }
-                values[pos] = quant;
+                vals
             }
-        }
+        };
         transforms[t].planes.push(UserDefinedQmPlane {
             width,
             height,

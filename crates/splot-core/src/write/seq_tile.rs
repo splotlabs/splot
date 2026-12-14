@@ -38,11 +38,11 @@ pub fn write_sequence_filter_config(
         w.write_flag(config.disable_loopfilters_across_tiles)?;
         w.write_flag(config.enable_cdef)?;
         w.write_flag(config.enable_gdf)?;
-        if config.enable_gdf && seq_sb_size == SuperblockSize::Block64x64 {
-            w.write_flag(config.gdf_unit_matches_sb_size)?;
-        } else {
-            reject_seq(config.gdf_unit_matches_sb_size, "gdf_unit_matches_sb_size")?;
-        }
+        w.write_flag_if_seq(
+            config.enable_gdf && seq_sb_size == SuperblockSize::Block64x64,
+            config.gdf_unit_matches_sb_size,
+            "gdf_unit_matches_sb_size",
+        )?;
         reject_seq(
             config.lr_uv_pc_wiener_disabled != config.enable_restoration,
             "lr_uv_pc_wiener_disabled",
@@ -52,14 +52,12 @@ pub fn write_sequence_filter_config(
             w.write_flag(config.lr_pc_wiener_disabled)?;
             w.write_flag(config.lr_wiener_nonsep_disabled)?;
             w.write_flag(config.lr_tools_uv_present)?;
-            if config.lr_tools_uv_present {
-                w.write_flag(config.lr_uv_wiener_nonsep_disabled)?;
-            } else {
-                reject_seq(
-                    config.lr_uv_wiener_nonsep_disabled != config.lr_wiener_nonsep_disabled,
-                    "lr_uv_wiener_nonsep_disabled",
-                )?;
-            }
+            w.write_flag_or_seq(
+                config.lr_tools_uv_present,
+                config.lr_uv_wiener_nonsep_disabled,
+                config.lr_wiener_nonsep_disabled,
+                "lr_uv_wiener_nonsep_disabled",
+            )?;
         } else {
             reject_seq(
                 config.lr_pc_wiener_disabled
@@ -70,31 +68,23 @@ pub fn write_sequence_filter_config(
             )?;
         }
         w.write_flag(config.enable_ccso)?;
-        if config.enable_ccso {
-            w.write_flag(config.ccso_unit_matches_sb_size)?;
-        } else {
-            reject_seq(
-                config.ccso_unit_matches_sb_size,
-                "ccso_unit_matches_sb_size",
-            )?;
-        }
+        w.write_flag_if_seq(
+            config.enable_ccso,
+            config.ccso_unit_matches_sb_size,
+            "ccso_unit_matches_sb_size",
+        )?;
         if single_picture {
             reject_seq(
                 config.cdef_on_skip_txfm != CdefOnSkipTxfm::Adaptive,
                 "cdef_on_skip_txfm",
             )?;
         } else {
-            match config.cdef_on_skip_txfm {
-                CdefOnSkipTxfm::AlwaysOn => w.write_bit(1)?,
-                CdefOnSkipTxfm::Disabled => {
-                    w.write_bit(0)?;
-                    w.write_bit(1)?;
-                }
-                CdefOnSkipTxfm::Adaptive => {
-                    w.write_bit(0)?;
-                    w.write_bit(0)?;
-                }
-            }
+            let (bits, n) = match config.cdef_on_skip_txfm {
+                CdefOnSkipTxfm::AlwaysOn => (1, 1),
+                CdefOnSkipTxfm::Disabled => (0b01, 2),
+                CdefOnSkipTxfm::Adaptive => (0b00, 2),
+            };
+            w.write_bits(bits, n)?;
         }
         w.write_bits_u8(config.df_par_bits_minus_2, 2)
     })
@@ -254,29 +244,27 @@ pub fn write_tile_params(
                 "tile_params_uniform",
             )?;
         } else {
-            let mut widest_tile_sb = 1u32;
-            for (i, &start_sb) in sb_col_starts.iter().enumerate() {
-                let size_sb = sb_col_starts.get(i + 1).copied().unwrap_or(grid.sb_cols) - start_sb;
-                widest_tile_sb = widest_tile_sb.max(size_sb);
-                w.write_ns(
-                    size_sb - 1,
-                    (grid.sb_cols - start_sb).min(grid.max_tile_width_sb),
-                )?;
-            }
+            let mut write_axis = |starts: &[u32], total: u32, max_sb: u32| -> WriteResult<u32> {
+                let mut widest = 1u32;
+                for (i, &start_sb) in starts.iter().enumerate() {
+                    let size_sb = starts.get(i + 1).copied().unwrap_or(total) - start_sb;
+                    widest = widest.max(size_sb);
+                    w.write_ns(size_sb - 1, (total - start_sb).min(max_sb))?;
+                }
+                Ok(widest)
+            };
+            let widest_tile_sb = write_axis(sb_col_starts, grid.sb_cols, grid.max_tile_width_sb)?;
             let area = grid.sb_rows.saturating_mul(grid.sb_cols);
             let max_area = if grid.min_log2_tiles > 0 {
                 area >> (u32::from(grid.min_log2_tiles) + 1)
             } else {
                 area
             };
-            let max_tile_height_sb = (max_area / widest_tile_sb).max(1);
-            for (i, &start_sb) in sb_row_starts.iter().enumerate() {
-                let size_sb = sb_row_starts.get(i + 1).copied().unwrap_or(grid.sb_rows) - start_sb;
-                w.write_ns(
-                    size_sb - 1,
-                    (grid.sb_rows - start_sb).min(max_tile_height_sb),
-                )?;
-            }
+            write_axis(
+                sb_row_starts,
+                grid.sb_rows,
+                (max_area / widest_tile_sb).max(1),
+            )?;
             reject_seq(
                 tile_log2(1, sb_col_starts.len() as u32) != params.tile_cols_log2
                     || tile_log2(1, sb_row_starts.len() as u32) != params.tile_rows_log2

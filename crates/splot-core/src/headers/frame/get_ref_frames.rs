@@ -23,7 +23,7 @@ const DECAY_DIST_CAP: i32 = 6;
 
 const DIST_SCORE_LOOKUP: [i32; (DECAY_DIST_CAP as usize) + 1] = [0, 64, 96, 112, 120, 124, 126];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RefSlot {
     /// `RefValid[ i ]` (§ 7.23): whether the slot holds a usable reference frame.
     pub valid: bool,
@@ -387,44 +387,28 @@ fn new_score_or_dist(ranked: &[Ranked], d: i32, score: i32, m_layer: u8) -> bool
 }
 
 fn get_unmapped_ref(ranked: &[Ranked], q_thresh: u32) -> Option<usize> {
-    let mut n_past = 0u32;
-    let mut n_future = 0u32;
-    let mut max_past_distance = 0i32;
-    let mut max_future_distance = 0i32;
-    let mut past_idx = 0usize;
-    let mut future_idx = 0usize;
+    let mut sides = [(0u32, 0i32, 0usize); 2];
     for (i, r) in ranked.iter().enumerate() {
-        if r.base_q_idx >= q_thresh {
-            let d = r.distance;
-            if d > 0 {
-                if d > max_past_distance {
-                    max_past_distance = d;
-                    past_idx = i;
-                }
-                n_past += 1;
-            } else if d < 0 {
-                if -d > max_future_distance {
-                    max_future_distance = -d;
-                    future_idx = i;
-                }
-                n_future += 1;
+        if r.base_q_idx >= q_thresh && r.distance != 0 {
+            let (count, max_dist, idx) = &mut sides[usize::from(r.distance < 0)];
+            let dist = r.distance.abs();
+            if dist > *max_dist {
+                (*max_dist, *idx) = (dist, i);
             }
+            *count += 1;
         }
     }
-    if n_past > n_future {
-        return Some(past_idx);
+    let [
+        (n_past, max_past, past_idx),
+        (n_future, max_future, future_idx),
+    ] = sides;
+    if n_past > n_future || (n_past == n_future && n_past > 0 && max_past >= max_future) {
+        Some(past_idx)
+    } else if n_future > 0 {
+        Some(future_idx)
+    } else {
+        None
     }
-    if n_past < n_future {
-        return Some(future_idx);
-    }
-    if n_past > 0 {
-        return Some(if max_past_distance >= max_future_distance {
-            past_idx
-        } else {
-            future_idx
-        });
-    }
-    None
 }
 
 #[cfg(test)]

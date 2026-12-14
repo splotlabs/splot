@@ -6,7 +6,7 @@
 use crate::bitio::BitReader;
 use crate::error::{GlobalMotionErrorKind, Result};
 use crate::math::{round2_signed, round2_unsigned};
-use crate::syntax::{SyntaxDescriptor, SyntaxObserver, SyntaxReader, SyntaxValue};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 
 use super::get_ref_frames::{RESTRICTED_OH, RESTRICTED_ORDER_HINT, get_relative_dist};
 use super::info::FrameType;
@@ -188,6 +188,14 @@ pub fn parse_global_motion_params(
     })
 }
 
+fn fail_gm<T, O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    kind: GlobalMotionErrorKind,
+) -> Result<T> {
+    let err = invalid_global_motion(sr.reader(), kind);
+    sr.fail_here(None, err)
+}
+
 pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     input: &GlobalMotionInput<'_>,
@@ -216,103 +224,72 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
             );
             input.num_total_refs
         } else {
-            let n = input.num_total_refs.saturating_add(1);
-            sr.read_ns("our_ref", n)?
+            sr.read_ns("our_ref", input.num_total_refs.saturating_add(1))?
+        };
+        let done = |stop, references| {
+            Ok(GlobalMotionParams {
+                use_global_motion: true,
+                our_ref: Some(our_ref),
+                stop,
+                references,
+            })
         };
         let count = usize::try_from(input.num_total_refs).unwrap_or(usize::MAX);
         if count > REFS_PER_FRAME || input.ref_frame_idx.len() < count {
-            let err =
-                invalid_global_motion(sr.reader(), GlobalMotionErrorKind::ReferenceCountOutOfRange);
-            return sr.fail(sr.rel_bit(), None, err);
+            return fail_gm(sr, GlobalMotionErrorKind::ReferenceCountOutOfRange);
         }
         if count == 0 {
-            return Ok(GlobalMotionParams {
-                use_global_motion: true,
-                our_ref: Some(our_ref),
-                stop: None,
-                references,
-            });
+            return done(None, references);
         }
         let Some(state) = input.reference_state else {
-            return Ok(GlobalMotionParams {
-                use_global_motion: true,
-                our_ref: Some(our_ref),
-                stop: Some(if our_ref == input.num_total_refs {
+            return done(
+                Some(if our_ref == input.num_total_refs {
                     GlobalMotionStop::OrderHintsUnmodeled
                 } else {
                     GlobalMotionStop::RefNumTotalRefsUnmodeled
                 }),
                 references,
-            });
+            );
         };
         let mut base_params = DEFAULT_WARP_PARAMS;
         let mut base_distance = 1;
         if our_ref != input.num_total_refs {
             let Ok(our_ref_idx) = usize::try_from(our_ref) else {
-                let err = invalid_global_motion(
-                    sr.reader(),
-                    GlobalMotionErrorKind::ReferenceCountOutOfRange,
-                );
-                return sr.fail(sr.rel_bit(), None, err);
+                return fail_gm(sr, GlobalMotionErrorKind::ReferenceCountOutOfRange);
             };
             let ref_idx =
                 mapped_reference_slot(sr.reader(), input.ref_frame_idx, our_ref_idx, state)
                     .map_err(|err| {
-                        let _ = sr.fail::<()>(sr.rel_bit(), None, err);
+                        let _ = sr.fail_here::<()>(None, err);
                         invalid_global_motion(
                             sr.reader(),
                             GlobalMotionErrorKind::ReferenceSlotOutOfRange,
                         )
                     })?;
             let Some(facts) = state.state.slot_facts_or_default(ref_idx) else {
-                return Ok(GlobalMotionParams {
-                    use_global_motion: true,
-                    our_ref: Some(our_ref),
-                    stop: Some(GlobalMotionStop::RefNumTotalRefsUnmodeled),
-                    references,
-                });
+                return done(Some(GlobalMotionStop::RefNumTotalRefsUnmodeled), references);
             };
             let our_hint = order_hint_to_spec(sr.reader(), facts.order_hint)?;
             if our_hint == RESTRICTED_OH {
-                let err = invalid_global_motion(
-                    sr.reader(),
-                    GlobalMotionErrorKind::OurReferenceRestricted,
-                );
-                return sr.fail(sr.rel_bit(), None, err);
+                return fail_gm(sr, GlobalMotionErrorKind::OurReferenceRestricted);
             }
             let saved_count = facts.num_total_refs;
             if usize::try_from(saved_count).unwrap_or(usize::MAX) > REFS_PER_FRAME {
-                let err = invalid_global_motion(
-                    sr.reader(),
-                    GlobalMotionErrorKind::ReferenceCountOutOfRange,
-                );
-                return sr.fail(sr.rel_bit(), None, err);
+                return fail_gm(sr, GlobalMotionErrorKind::ReferenceCountOutOfRange);
             }
             if saved_count > 0 {
                 let their_ref = sr.read_ns("their_ref", saved_count)? as usize;
                 let (saved_order_hints, saved_gm_params) = state.state.saved_gm_for(ref_idx);
-                let Some(&bp) = saved_gm_params.get(their_ref) else {
-                    let err = invalid_global_motion(
-                        sr.reader(),
-                        GlobalMotionErrorKind::ReferenceCountOutOfRange,
-                    );
-                    return sr.fail(sr.rel_bit(), None, err);
+                let (Some(&bp), Some(&raw_saved_hint)) = (
+                    saved_gm_params.get(their_ref),
+                    saved_order_hints.get(their_ref),
+                ) else {
+                    return fail_gm(sr, GlobalMotionErrorKind::ReferenceCountOutOfRange);
                 };
                 base_params = bp;
-                let Some(&raw_saved_hint) = saved_order_hints.get(their_ref) else {
-                    let err = invalid_global_motion(
-                        sr.reader(),
-                        GlobalMotionErrorKind::ReferenceCountOutOfRange,
-                    );
-                    return sr.fail(sr.rel_bit(), None, err);
-                };
                 let saved_hint = order_hint_to_spec(sr.reader(), raw_saved_hint)?;
                 if saved_hint == RESTRICTED_OH {
-                    let err = invalid_global_motion(
-                        sr.reader(),
-                        GlobalMotionErrorKind::SavedReferenceRestricted,
-                    );
-                    return sr.fail(sr.rel_bit(), None, err);
+                    return fail_gm(sr, GlobalMotionErrorKind::SavedReferenceRestricted);
                 }
                 base_distance = get_relative_dist(our_hint, saved_hint);
             }
@@ -328,19 +305,10 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
                 .ok()
                 .filter(|&s| s < state.state.active_len())
             else {
-                let err = invalid_global_motion(
-                    sr.reader(),
-                    GlobalMotionErrorKind::ReferenceSlotOutOfRange,
-                );
-                return sr.fail(sr.rel_bit(), None, err);
+                return fail_gm(sr, GlobalMotionErrorKind::ReferenceSlotOutOfRange);
             };
             let Some(facts) = state.state.slot_facts_or_default(slot) else {
-                return Ok(GlobalMotionParams {
-                    use_global_motion: true,
-                    our_ref: Some(our_ref),
-                    stop: Some(GlobalMotionStop::OrderHintsUnmodeled),
-                    references,
-                });
+                return done(Some(GlobalMotionStop::OrderHintsUnmodeled), references);
             };
             let order_hint = order_hint_to_spec(sr.reader(), facts.order_hint)?;
             let dist = get_relative_dist(current_order_hint, order_hint);
@@ -360,53 +328,25 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
                 if gm_type == GmType::Identity {
                     return Ok(());
                 }
-                reference.gm_params[2] =
-                    read_global_param_with_reader(sr, 2, previous[2], "gm_params[2]")?;
-                reference.gm_params[3] =
-                    read_global_param_with_reader(sr, 3, previous[3], "gm_params[3]")?;
+                let mut read_param = |idx: usize, name| -> Result<i32> {
+                    sr.read_subexp(name, |r| read_global_param(r, idx, previous[idx]))
+                };
+                reference.gm_params[2] = read_param(2, "gm_params[2]")?;
+                reference.gm_params[3] = read_param(3, "gm_params[3]")?;
                 if gm_type == GmType::Affine {
-                    reference.gm_params[4] =
-                        read_global_param_with_reader(sr, 4, previous[4], "gm_params[4]")?;
-                    reference.gm_params[5] =
-                        read_global_param_with_reader(sr, 5, previous[5], "gm_params[5]")?;
+                    reference.gm_params[4] = read_param(4, "gm_params[4]")?;
+                    reference.gm_params[5] = read_param(5, "gm_params[5]")?;
                 } else {
                     reference.gm_params[4] = -reference.gm_params[3];
                     reference.gm_params[5] = reference.gm_params[2];
                 }
-                reference.gm_params[0] =
-                    read_global_param_with_reader(sr, 0, previous[0], "gm_params[0]")?;
-                reference.gm_params[1] =
-                    read_global_param_with_reader(sr, 1, previous[1], "gm_params[1]")?;
+                reference.gm_params[0] = read_param(0, "gm_params[0]")?;
+                reference.gm_params[1] = read_param(1, "gm_params[1]")?;
                 Ok(())
             })?;
         }
-        Ok(GlobalMotionParams {
-            use_global_motion: true,
-            our_ref: Some(our_ref),
-            stop: None,
-            references,
-        })
+        done(None, references)
     })
-}
-
-fn read_global_param_with_reader<O: SyntaxObserver>(
-    sr: &mut SyntaxReader<'_, '_, O>,
-    idx: usize,
-    prev_gm_param: i32,
-    name: &'static str,
-) -> Result<i32> {
-    let start = sr.rel_bit();
-    let val = match read_global_param(sr.reader_mut(), idx, prev_gm_param) {
-        Ok(v) => v,
-        Err(err) => return sr.fail(start, Some(name), err),
-    };
-    sr.emit_read(
-        name,
-        SyntaxDescriptor::Subexp,
-        SyntaxValue::Signed(i64::from(val)),
-        start,
-    );
-    Ok(val)
 }
 
 fn mapped_reference_slot(
@@ -418,16 +358,12 @@ fn mapped_reference_slot(
     let slot = *ref_frame_idx.get(logical_ref).ok_or_else(|| {
         invalid_global_motion(reader, GlobalMotionErrorKind::ReferenceCountOutOfRange)
     })?;
-    let slot = usize::try_from(slot).map_err(|_| {
-        invalid_global_motion(reader, GlobalMotionErrorKind::ReferenceSlotOutOfRange)
-    })?;
-    if slot >= state.state.active_len() {
-        return Err(invalid_global_motion(
-            reader,
-            GlobalMotionErrorKind::ReferenceSlotOutOfRange,
-        ));
-    }
-    Ok(slot)
+    usize::try_from(slot)
+        .ok()
+        .filter(|&s| s < state.state.active_len())
+        .ok_or_else(|| {
+            invalid_global_motion(reader, GlobalMotionErrorKind::ReferenceSlotOutOfRange)
+        })
 }
 
 fn order_hint_to_spec(reader: &BitReader<'_>, raw: u32) -> Result<i32> {
@@ -472,15 +408,10 @@ pub fn scale_warp_model(
         let input = (i64::from(base_params[index]) - i64::from(center))
             .clamp(-(1 << 22) + 1, (1 << 22) - 1);
         let scaled = round2_signed(input * div_factor, div_shift);
-        let shift = if index < 2 {
-            WARPEDMODEL_PREC_BITS - GM_TRANS_PREC_BITS
+        let (shift, limit) = if index < 2 {
+            (WARPEDMODEL_PREC_BITS - GM_TRANS_PREC_BITS, GM_TRANS_MAX)
         } else {
-            WARPEDMODEL_PREC_BITS - GM_ALPHA_PREC_BITS
-        };
-        let limit = if index < 2 {
-            GM_TRANS_MAX
-        } else {
-            GM_ALPHA_MAX
+            (WARPEDMODEL_PREC_BITS - GM_ALPHA_PREC_BITS, GM_ALPHA_MAX)
         };
         let output = round2_signed(scaled * i64::from(distance), shift)
             .clamp(-i64::from(limit), i64::from(limit))
@@ -638,515 +569,331 @@ fn invalid_subexp_value(reader: &BitReader<'_>) -> crate::error::Error {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ref_state::{IDENTITY_GLOBAL_MOTION, RefSlotFacts, RefSlotState};
     use super::*;
     use crate::error::Error;
+    use crate::test_bits::{bits_bytes, reader_at_zero, tbits};
 
-    use crate::test_bits::Bits;
-    use crate::test_bits::reader_at_zero;
-    #[test]
-    fn inverse_recenter_hand_vectors() {
-        assert_eq!(inverse_recenter(0, 0), 0);
-        assert_eq!(inverse_recenter(5, 12), 12);
-        assert_eq!(inverse_recenter(5, 3), 3);
-        assert_eq!(inverse_recenter(5, 4), 7);
-        assert_eq!(inverse_recenter(10, 7), 6);
-        assert_eq!(inverse_recenter(16383, 1), 16382);
-    }
-    #[test]
-    fn decode_subexp_first_iteration_ns_branch() {
-        let mut bits = Bits::default();
-        bits.raw("101");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        assert_eq!(decode_subexp(&mut r, 10, 3).unwrap(), 5);
-        assert_eq!(r.consumed_bits(), 3);
-    }
-    #[test]
-    fn decode_subexp_immediate_subexp_bits_branch() {
-        let mut bits = Bits::default();
-        bits.raw("0110");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        assert_eq!(decode_subexp(&mut r, 100, 3).unwrap(), 6);
-        assert_eq!(r.consumed_bits(), 4);
-    }
-    #[test]
-    fn decode_subexp_more_bits_then_subexp_bits_branch() {
-        let mut bits = Bits::default();
-        bits.raw("10010");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        assert_eq!(decode_subexp(&mut r, 100, 3).unwrap(), 10);
-        assert_eq!(r.consumed_bits(), 5);
-    }
-    #[test]
-    fn decode_subexp_zero_numsyms_is_invalid_ns_not_panic() {
-        let mut r = reader_at_zero(&[0xFF]);
-        assert!(matches!(
-            decode_subexp(&mut r, 0, 3),
-            Err(Error::InvalidNs { .. })
-        ));
-    }
-    #[test]
-    fn decode_subexp_eof_is_error() {
-        let mut r = reader_at_zero(&[]);
-        assert!(matches!(
-            decode_subexp(&mut r, 100, 3),
-            Err(Error::UnexpectedEof { .. })
-        ));
-    }
-    #[test]
-    fn decode_unsigned_subexp_with_ref_recenter_branch() {
-        let mut bits = Bits::default();
-        bits.raw("01");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        assert_eq!(decode_unsigned_subexp_with_ref(&mut r, 9, 4, 1).unwrap(), 3);
-    }
-    #[test]
-    fn decode_unsigned_subexp_with_ref_mirror_branch() {
-        let mut bits = Bits::default();
-        bits.raw("100");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        assert_eq!(decode_unsigned_subexp_with_ref(&mut r, 9, 8, 1).unwrap(), 6);
-    }
-    #[test]
-    fn decode_signed_subexp_with_ref_hand_vector() {
-        let mut bits = Bits::default();
-        bits.raw("01");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        assert_eq!(
-            decode_signed_subexp_with_ref(&mut r, -4, 5, 0, 1).unwrap(),
-            -1
-        );
-    }
-    #[test]
-    fn decode_signed_subexp_with_ref_returns_in_low_high_range() {
-        let mut bits = Bits::default();
-        bits.raw("01");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        let value = decode_signed_subexp_with_ref(&mut r, 10, 15, 10, 1).unwrap();
-        assert_eq!(value, 11);
-        assert!((10..15).contains(&value));
-    }
-    #[test]
-    fn read_global_param_translational_idx0_prev_zero() {
-        let mut bits = Bits::default();
-        bits.raw("0001");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        assert_eq!(read_global_param(&mut r, 0, 0).unwrap(), -8192);
-        assert_eq!(r.consumed_bits(), 4);
-    }
-    #[test]
-    fn read_global_param_scale_term_idx2_identity_prev_recovers_identity_round() {
-        let mut bits = Bits::default();
-        bits.raw("0000");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        assert_eq!(
-            read_global_param(&mut r, 2, 1i32 << WARPEDMODEL_PREC_BITS).unwrap(),
-            65536
-        );
-        assert_eq!(r.consumed_bits(), 4);
-    }
-    #[test]
-    fn read_global_param_eof_is_error() {
-        let mut r = reader_at_zero(&[]);
-        assert!(matches!(
-            read_global_param(&mut r, 0, 0),
-            Err(Error::UnexpectedEof { .. })
-        ));
-    }
-    fn base_input(ref_frame_idx: &[u32]) -> GlobalMotionInput<'_> {
+    fn base_input(refs: &[u32]) -> GlobalMotionInput<'_> {
         GlobalMotionInput {
             frame_is_intra: false,
             frame_type: FrameType::Inter,
             enable_global_motion: true,
-            num_total_refs: u32::try_from(ref_frame_idx.len()).unwrap(),
-            ref_frame_idx,
+            num_total_refs: u32::try_from(refs.len()).unwrap(),
+            ref_frame_idx: refs,
             reference_state: None,
         }
     }
-    fn parse_with_single_reference(bits: &str) -> Result<GlobalMotionParams> {
-        let mut ref_state = ReferenceHeaderState::empty(1);
-        ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(
-            super::super::ref_state::RefSlotFacts::minimal(64, 64, 1),
-        );
-        let mut coded = Bits::default();
-        coded.raw(bits);
-        let data = coded.into_bytes();
-        let mut r = reader_at_zero(&data);
-        parse_global_motion_params(
-            &mut r,
-            &GlobalMotionInput {
-                frame_is_intra: false,
-                frame_type: FrameType::Inter,
-                enable_global_motion: true,
-                num_total_refs: 1,
-                ref_frame_idx: &[0],
-                reference_state: Some(GlobalMotionReferenceState {
-                    order_hint: 2,
-                    state: &ref_state,
-                }),
-            },
-        )
+
+    fn parse_with_state(raw: &str, state: &ReferenceHeaderState) -> Result<GlobalMotionParams> {
+        let data = bits_bytes(|b| b.raw(raw));
+        let mut input = base_input(&[0]);
+        input.reference_state = Some(GlobalMotionReferenceState {
+            order_hint: 2,
+            state,
+        });
+        parse_global_motion_params(&mut reader_at_zero(&data), &input)
     }
-    #[test]
-    fn complete_state_parses_identity_rotzoom_and_affine_models() {
-        let identity = parse_with_single_reference("110").unwrap();
-        assert_eq!(identity.stop, None);
-        assert_eq!(identity.references[0].gm_type, GmType::Identity);
-        let rotzoom = parse_with_single_reference("11110000000000000000").unwrap();
-        assert_eq!(rotzoom.references[0].gm_type, GmType::RotZoom);
-        assert_eq!(rotzoom.references[0].gm_params, DEFAULT_WARP_PARAMS);
-        let affine = parse_with_single_reference("1110000000000000000000000000").unwrap();
-        assert_eq!(affine.references[0].gm_type, GmType::Affine);
-        assert_eq!(affine.references[0].gm_params, DEFAULT_WARP_PARAMS);
+
+    fn state_with_slot0(oh: u32, num_total_refs: u32) -> ReferenceHeaderState {
+        let mut rs = ReferenceHeaderState::empty(1);
+        let mut f = RefSlotFacts::minimal(64, 64, oh);
+        f.num_total_refs = num_total_refs;
+        rs.slots[0] = RefSlotState::Valid(f);
+        rs
     }
+
     #[test]
-    fn complete_state_reports_eof_inside_global_model() {
+    fn subexp_and_global_param_vectors_and_bounds() {
+        for (r, v, exp) in [
+            (0, 0, 0),
+            (5, 12, 12),
+            (5, 3, 3),
+            (5, 4, 7),
+            (10, 7, 6),
+            (16383, 1, 16382),
+        ] {
+            assert_eq!(inverse_recenter(r, v), exp);
+        }
+        for (raw, n, k, exp, used) in [
+            ("101", 10, 3, 5, 3),
+            ("0110", 100, 3, 6, 4),
+            ("10010", 100, 3, 10, 5),
+        ] {
+            let d = bits_bytes(|b| b.raw(raw));
+            let mut r = reader_at_zero(&d);
+            assert_eq!(
+                (decode_subexp(&mut r, n, k).unwrap(), r.consumed_bits()),
+                (exp, used)
+            );
+        }
         assert!(matches!(
-            parse_with_single_reference("1111"),
+            decode_subexp(&mut reader_at_zero(&[0xFF]), 0, 3),
+            Err(Error::InvalidNs { .. })
+        ));
+        assert!(matches!(
+            decode_subexp(&mut reader_at_zero(&[]), 100, 3),
             Err(Error::UnexpectedEof { .. })
         ));
-    }
-    #[test]
-    fn complete_state_rejects_restricted_base_reference() {
-        let mut ref_state = ReferenceHeaderState::empty(1);
-        ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(
-            super::super::ref_state::RefSlotFacts::minimal(64, 64, u32::MAX),
-        );
-        let mut r = reader_at_zero(&[0b1000_0000]);
-        let error = parse_global_motion_params(
-            &mut r,
-            &GlobalMotionInput {
-                frame_is_intra: false,
-                frame_type: FrameType::Inter,
-                enable_global_motion: true,
-                num_total_refs: 1,
-                ref_frame_idx: &[0],
-                reference_state: Some(GlobalMotionReferenceState {
-                    order_hint: 2,
-                    state: &ref_state,
-                }),
-            },
-        )
-        .unwrap_err();
+
+        for (raw, n, rv, k, exp) in [("01", 9, 4, 1, 3), ("100", 9, 8, 1, 6)] {
+            assert_eq!(
+                decode_unsigned_subexp_with_ref(
+                    &mut reader_at_zero(&bits_bytes(|b| b.raw(raw))),
+                    n,
+                    rv,
+                    k
+                )
+                .unwrap(),
+                exp
+            );
+        }
+        for (raw, lo, hi, rv, k, exp) in [("01", -4, 5, 0, 1, -1), ("01", 10, 15, 10, 1, 11)] {
+            let v = decode_signed_subexp_with_ref(
+                &mut reader_at_zero(&bits_bytes(|b| b.raw(raw))),
+                lo,
+                hi,
+                rv,
+                k,
+            )
+            .unwrap();
+            assert_eq!(v, exp);
+            assert!((lo..hi).contains(&v));
+        }
+        for (raw, idx, prev, exp) in [
+            ("0001", 0, 0, -8192),
+            ("0000", 2, 1 << WARPEDMODEL_PREC_BITS, 65536),
+        ] {
+            let d = bits_bytes(|b| b.raw(raw));
+            let mut r = reader_at_zero(&d);
+            assert_eq!(
+                (
+                    read_global_param(&mut r, idx, prev).unwrap(),
+                    r.consumed_bits()
+                ),
+                (exp, 4)
+            );
+        }
         assert!(matches!(
-            error,
-            Error::InvalidGlobalMotion {
-                kind: GlobalMotionErrorKind::OurReferenceRestricted,
-                ..
-            }
+            read_global_param(&mut reader_at_zero(&[]), 0, 0),
+            Err(Error::UnexpectedEof { .. })
         ));
-    }
-    #[test]
-    fn complete_state_uses_saved_model_as_cross_frame_predictor() {
-        let saved = [131_072, 65_536, 65_600, 256, -256, 65_600];
-        let mut ref_state = ReferenceHeaderState::empty(1);
-        let mut facts = super::super::ref_state::RefSlotFacts::minimal(64, 64, 1);
-        facts.num_total_refs = 1;
-        let mut saved_gm = super::super::ref_state::IDENTITY_GLOBAL_MOTION.2;
-        saved_gm[0] = saved;
-        ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(facts);
-        ref_state.set_saved_gm(
+        let _ =
+            decode_signed_subexp_with_ref(&mut reader_at_zero(&[0; 4]), i32::MIN, i32::MAX, 0, 1);
+        let _ = decode_unsigned_subexp_with_ref(
+            &mut reader_at_zero(&[0; 4]),
+            i32::MAX,
+            i32::MAX - 1,
             1,
-            false,
-            super::super::ref_state::IDENTITY_GLOBAL_MOTION.1,
-            saved_gm,
         );
-        let mut coded = Bits::default();
-        coded.raw("10110000000000000000");
-        let data = coded.into_bytes();
-        let mut r = reader_at_zero(&data);
-        let parsed = parse_global_motion_params(
-            &mut r,
-            &GlobalMotionInput {
-                frame_is_intra: false,
-                frame_type: FrameType::Inter,
-                enable_global_motion: true,
-                num_total_refs: 1,
-                ref_frame_idx: &[0],
-                reference_state: Some(GlobalMotionReferenceState {
-                    order_hint: 2,
-                    state: &ref_state,
-                }),
-            },
-        )
-        .unwrap();
-        assert_eq!(parsed.our_ref, Some(0));
-        assert_eq!(parsed.references[0].gm_type, GmType::RotZoom);
-        assert_eq!(parsed.references[0].gm_params, saved);
-    }
-    #[test]
-    fn complete_state_reports_eof_inside_model_after_saved_base() {
-        let mut ref_state = ReferenceHeaderState::empty(1);
-        let mut facts = super::super::ref_state::RefSlotFacts::minimal(64, 64, 1);
-        facts.num_total_refs = 3;
-        ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(facts);
-        let mut r = reader_at_zero(&[0b1001_1100]);
-        let error = parse_global_motion_params(
-            &mut r,
-            &GlobalMotionInput {
-                frame_is_intra: false,
-                frame_type: FrameType::Inter,
-                enable_global_motion: true,
-                num_total_refs: 1,
-                ref_frame_idx: &[0],
-                reference_state: Some(GlobalMotionReferenceState {
-                    order_hint: 2,
-                    state: &ref_state,
-                }),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, Error::UnexpectedEof { .. }));
-    }
-    #[test]
-    fn complete_state_rejects_restricted_saved_reference() {
-        let mut ref_state = ReferenceHeaderState::empty(1);
-        let mut facts = super::super::ref_state::RefSlotFacts::minimal(64, 64, 1);
-        facts.num_total_refs = 1;
-        let mut saved_hints = super::super::ref_state::IDENTITY_GLOBAL_MOTION.1;
-        saved_hints[0] = u32::MAX;
-        ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(facts);
-        ref_state.set_saved_gm(
-            1,
-            false,
-            saved_hints,
-            super::super::ref_state::IDENTITY_GLOBAL_MOTION.2,
-        );
-        let mut r = reader_at_zero(&[0b1000_0000]);
-        let error = parse_global_motion_params(
-            &mut r,
-            &GlobalMotionInput {
-                frame_is_intra: false,
-                frame_type: FrameType::Inter,
-                enable_global_motion: true,
-                num_total_refs: 1,
-                ref_frame_idx: &[0],
-                reference_state: Some(GlobalMotionReferenceState {
-                    order_hint: 2,
-                    state: &ref_state,
-                }),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            Error::InvalidGlobalMotion {
-                kind: GlobalMotionErrorKind::SavedReferenceRestricted,
-                ..
-            }
-        ));
-    }
-    #[test]
-    fn scale_warp_model_preserves_identity() {
+        let _ = decode_unsigned_subexp_with_ref(&mut reader_at_zero(&[0; 4]), 8, i32::MIN, 1);
         assert_eq!(
             scale_warp_model(DEFAULT_WARP_PARAMS, 3, -7),
             DEFAULT_WARP_PARAMS
         );
-    }
-    #[test]
-    fn zero_total_refs_completes_without_stop() {
-        let input = base_input(&[]);
-        let mut r = reader_at_zero(&[0b1000_0000]);
-        let gm = parse_global_motion_params(&mut r, &input).unwrap();
-        assert!(gm.use_global_motion);
-        assert_eq!(gm.our_ref, Some(0));
         assert_eq!(
-            gm.stop, None,
-            "a zero-reference loop is complete, not stopped"
+            (
+                GmType::Identity.value(),
+                GmType::RotZoom.value(),
+                GmType::Affine.value()
+            ),
+            (0, 1, 2)
         );
     }
+
     #[test]
-    fn signed_subexp_extreme_bounds_do_not_panic() {
-        let mut r = reader_at_zero(&[0x00, 0x00, 0x00, 0x00]);
-        let _ = decode_signed_subexp_with_ref(&mut r, i32::MIN, i32::MAX, 0, 1);
-    }
-    #[test]
-    fn unsigned_subexp_extreme_recenter_does_not_panic() {
-        let mut r = reader_at_zero(&[0x00, 0x00, 0x00, 0x00]);
-        let _ = decode_unsigned_subexp_with_ref(&mut r, i32::MAX, i32::MAX - 1, 1);
-        let mut r2 = reader_at_zero(&[0x00, 0x00, 0x00, 0x00]);
-        let _ = decode_unsigned_subexp_with_ref(&mut r2, 8, i32::MIN, 1);
-    }
-    #[test]
-    fn intra_returns_identity_no_bits() {
-        let mut input = base_input(&[0, 1]);
-        input.frame_is_intra = true;
-        let mut r = reader_at_zero(&[0xFF]);
-        let gm = parse_global_motion_params(&mut r, &input).unwrap();
-        assert!(!gm.use_global_motion);
-        assert_eq!(gm.our_ref, None);
-        assert_eq!(gm.stop, None);
-        assert_eq!(gm.references[0], GlobalMotionRef::identity());
-        assert_eq!(r.consumed_bits(), 0);
-    }
-    #[test]
-    fn disabled_returns_identity_no_bits() {
-        let mut input = base_input(&[0, 1]);
-        input.enable_global_motion = false;
-        let mut r = reader_at_zero(&[0xFF]);
-        let gm = parse_global_motion_params(&mut r, &input).unwrap();
-        assert!(!gm.use_global_motion);
-        assert_eq!(gm.stop, None);
-        assert_eq!(r.consumed_bits(), 0);
-    }
-    #[test]
-    fn use_global_motion_zero_returns_after_one_bit() {
-        let mut bits = Bits::default();
-        bits.bit(0);
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        let gm = parse_global_motion_params(&mut r, &base_input(&[0, 1])).unwrap();
-        assert!(!gm.use_global_motion);
-        assert_eq!(gm.our_ref, None);
-        assert_eq!(gm.stop, None);
-        assert_eq!(r.consumed_bits(), 1);
-    }
-    #[test]
-    fn our_ref_equal_num_total_refs_stops_at_order_hints_boundary() {
-        let mut bits = Bits::default();
-        bits.raw("111");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        let gm = parse_global_motion_params(&mut r, &base_input(&[0, 1])).unwrap();
-        assert!(gm.use_global_motion);
-        assert_eq!(gm.our_ref, Some(2));
-        assert_eq!(gm.stop, Some(GlobalMotionStop::OrderHintsUnmodeled));
-        assert_eq!(r.consumed_bits(), 3);
-    }
-    #[test]
-    fn our_ref_not_num_total_refs_stops_at_ref_num_total_refs() {
-        let mut bits = Bits::default();
-        bits.raw("10");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        let gm = parse_global_motion_params(&mut r, &base_input(&[3, 5])).unwrap();
-        assert!(gm.use_global_motion);
-        assert_eq!(gm.our_ref, Some(0));
-        assert_eq!(gm.stop, Some(GlobalMotionStop::RefNumTotalRefsUnmodeled));
-        assert_eq!(r.consumed_bits(), 2);
-    }
-    #[test]
-    fn switch_frame_infers_our_ref_num_total_refs_no_ns_bits() {
-        let mut input = base_input(&[0, 1, 2]);
-        input.frame_type = FrameType::Switch;
-        let mut bits = Bits::default();
-        bits.bit(1);
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        let gm = parse_global_motion_params(&mut r, &input).unwrap();
-        assert!(gm.use_global_motion);
-        assert_eq!(gm.our_ref, Some(3)); // == NumTotalRefs, no ns read
-        assert_eq!(gm.stop, Some(GlobalMotionStop::OrderHintsUnmodeled));
-        assert_eq!(r.consumed_bits(), 1);
-    }
-    #[test]
-    fn ns_boundary_max_our_ref_value() {
-        let mut bits = Bits::default();
-        bits.raw("11");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        let gm = parse_global_motion_params(&mut r, &base_input(&[4])).unwrap();
-        assert_eq!(gm.our_ref, Some(1));
-        assert_eq!(gm.stop, Some(GlobalMotionStop::OrderHintsUnmodeled));
-        let mut bits = Bits::default();
-        bits.raw("10");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        let gm = parse_global_motion_params(&mut r, &base_input(&[4])).unwrap();
-        assert_eq!(gm.our_ref, Some(0));
-        assert_eq!(gm.stop, Some(GlobalMotionStop::RefNumTotalRefsUnmodeled));
-    }
-    #[test]
-    fn eof_before_use_global_motion_is_error() {
-        let mut r = reader_at_zero(&[]);
-        assert!(matches!(
-            parse_global_motion_params(&mut r, &base_input(&[0, 1])),
-            Err(Error::UnexpectedEof { .. })
-        ));
-    }
-    #[test]
-    fn eof_inside_our_ref_ns_is_error() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; f(0, 7), bit(1) }
-        let data = bits.into_bytes(); // exactly 1 byte
-        let mut r = reader_at_zero(&data);
-        r.read_bits(7).unwrap(); // consume the pad; reader now at bit 7
-        let input = base_input(&[0, 1, 2, 3, 4, 5, 6]); // NumTotalRefs=7 -> our_ref ns(8)
-        assert!(matches!(
-            parse_global_motion_params(&mut r, &input),
-            Err(Error::UnexpectedEof { .. })
-        ));
-    }
-    #[test]
-    fn references_table_is_refs_per_frame_identity_at_stop() {
-        let mut bits = Bits::default();
-        bits.raw("111");
-        let data = bits.into_bytes();
-        let mut r = reader_at_zero(&data);
-        let gm = parse_global_motion_params(&mut r, &base_input(&[0, 1])).unwrap();
-        assert_eq!(gm.references.len(), REFS_PER_FRAME);
-        for reference in &gm.references {
-            assert_eq!(*reference, GlobalMotionRef::identity());
-            assert_eq!(reference.gm_type, GmType::Identity);
-            assert_eq!(reference.gm_params[2], 1 << WARPEDMODEL_PREC_BITS);
-            assert_eq!(reference.gm_params[0], 0);
+    fn complete_state_models_saved_predictor_and_errors() {
+        let rs = state_with_slot0(1, 0);
+        for (raw, gm_type) in [
+            ("110", GmType::Identity),
+            ("11110000000000000000", GmType::RotZoom),
+            ("1110000000000000000000000000", GmType::Affine),
+        ] {
+            let gm = parse_with_state(raw, &rs).unwrap();
+            assert_eq!(
+                (
+                    gm.stop,
+                    gm.references[0].gm_type,
+                    gm.references[0].gm_params
+                ),
+                (None, gm_type, DEFAULT_WARP_PARAMS)
+            );
         }
+        assert!(matches!(
+            parse_with_state("1111", &rs),
+            Err(Error::UnexpectedEof { .. })
+        ));
+        assert!(matches!(
+            parse_with_state("1", &state_with_slot0(u32::MAX, 0)),
+            Err(Error::InvalidGlobalMotion {
+                kind: GlobalMotionErrorKind::OurReferenceRestricted,
+                ..
+            })
+        ));
+
+        let saved = [131_072, 65_536, 65_600, 256, -256, 65_600];
+        let mut rs_saved = state_with_slot0(1, 1);
+        let mut saved_gm = IDENTITY_GLOBAL_MOTION.2;
+        saved_gm[0] = saved;
+        rs_saved.set_saved_gm(1, false, IDENTITY_GLOBAL_MOTION.1, saved_gm);
+        let gm = parse_with_state("10110000000000000000", &rs_saved).unwrap();
+        assert_eq!(
+            (
+                gm.our_ref,
+                gm.references[0].gm_type,
+                gm.references[0].gm_params
+            ),
+            (Some(0), GmType::RotZoom, saved)
+        );
+
+        let mut rs_bad_saved = state_with_slot0(1, 1);
+        let mut hints = IDENTITY_GLOBAL_MOTION.1;
+        hints[0] = u32::MAX;
+        rs_bad_saved.set_saved_gm(1, false, hints, IDENTITY_GLOBAL_MOTION.2);
+        assert!(matches!(
+            parse_with_state("1", &rs_bad_saved),
+            Err(Error::InvalidGlobalMotion {
+                kind: GlobalMotionErrorKind::SavedReferenceRestricted,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_with_state("10011100", &state_with_slot0(1, 3)),
+            Err(Error::UnexpectedEof { .. })
+        ));
     }
+
     #[test]
-    fn gm_type_values_match_spec() {
-        assert_eq!(GmType::Identity.value(), 0);
-        assert_eq!(GmType::RotZoom.value(), 1);
-        assert_eq!(GmType::Affine.value(), 2);
+    fn gating_stops_ns_boundaries_and_eof_cases() {
+        type StopCase<'a> = (
+            &'a str,
+            &'a [u32],
+            FrameType,
+            bool,
+            Option<u32>,
+            Option<GlobalMotionStop>,
+            u64,
+        );
+        let mut intra = base_input(&[0, 1]);
+        intra.frame_is_intra = true;
+        let mut disabled = base_input(&[0, 1]);
+        disabled.enable_global_motion = false;
+        for input in [intra, disabled] {
+            let mut r = reader_at_zero(&[0xFF]);
+            let gm = parse_global_motion_params(&mut r, &input).unwrap();
+            assert_eq!(
+                (
+                    gm.use_global_motion,
+                    gm.our_ref,
+                    gm.stop,
+                    gm.references[0],
+                    r.consumed_bits()
+                ),
+                (false, None, None, GlobalMotionRef::identity(), 0)
+            );
+        }
+
+        let cases: [StopCase<'_>; 7] = [
+            ("1", &[], FrameType::Inter, true, Some(0), None, 1),
+            ("0", &[0, 1], FrameType::Inter, false, None, None, 1),
+            (
+                "111",
+                &[0, 1],
+                FrameType::Inter,
+                true,
+                Some(2),
+                Some(GlobalMotionStop::OrderHintsUnmodeled),
+                3,
+            ),
+            (
+                "10",
+                &[3, 5],
+                FrameType::Inter,
+                true,
+                Some(0),
+                Some(GlobalMotionStop::RefNumTotalRefsUnmodeled),
+                2,
+            ),
+            (
+                "1",
+                &[0, 1, 2],
+                FrameType::Switch,
+                true,
+                Some(3),
+                Some(GlobalMotionStop::OrderHintsUnmodeled),
+                1,
+            ),
+            (
+                "11",
+                &[4],
+                FrameType::Inter,
+                true,
+                Some(1),
+                Some(GlobalMotionStop::OrderHintsUnmodeled),
+                2,
+            ),
+            (
+                "10",
+                &[4],
+                FrameType::Inter,
+                true,
+                Some(0),
+                Some(GlobalMotionStop::RefNumTotalRefsUnmodeled),
+                2,
+            ),
+        ];
+        for (raw, refs, ft, use_gm, our_ref, stop, used) in cases {
+            let d = bits_bytes(|b| b.raw(raw));
+            let mut r = reader_at_zero(&d);
+            let mut input = base_input(refs);
+            input.frame_type = ft;
+            let gm = parse_global_motion_params(&mut r, &input).unwrap();
+            assert_eq!(
+                (gm.use_global_motion, gm.our_ref, gm.stop, r.consumed_bits()),
+                (use_gm, our_ref, stop, used)
+            );
+            assert!(
+                gm.references
+                    .iter()
+                    .all(|ref_m| *ref_m == GlobalMotionRef::identity())
+            );
+        }
+
+        assert!(matches!(
+            parse_global_motion_params(&mut reader_at_zero(&[]), &base_input(&[0, 1])),
+            Err(Error::UnexpectedEof { .. })
+        ));
+        let d_eof = bits_bytes(|b| tbits! { b; f(0, 7), bit(1) });
+        let mut r = reader_at_zero(&d_eof);
+        r.read_bits(7).unwrap();
+        assert!(matches!(
+            parse_global_motion_params(&mut r, &base_input(&[0, 1, 2, 3, 4, 5, 6])),
+            Err(Error::UnexpectedEof { .. })
+        ));
     }
 }
 
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::span::ByteOffset;
+    use crate::test_bits::reader_at_zero;
     use proptest::prelude::*;
     proptest! {
         #[test]
-        fn decode_subexp_never_panics(
+        fn global_motion_helpers_never_panic(
             data in proptest::collection::vec(any::<u8>(), 0..64),
             num_syms in any::<i32>(),
-            k in 0u32..=40,
-        ) {
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = decode_subexp(&mut reader, num_syms, k);
-        }
-        #[test]
-        fn decode_signed_subexp_with_ref_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..64),
+            k in 0u32..=20,
             low in -100_000i32..100_000,
             span in 1i32..200_000,
-            r in -200_000i32..200_000,
-            k in 0u32..=20,
-        ) {
-            let high = low + span;
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = decode_signed_subexp_with_ref(&mut reader, low, high, r, k);
-        }
-        #[test]
-        fn read_global_param_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..64),
+            r_val in -200_000i32..200_000,
             idx in 0usize..6,
             prev in any::<i32>(),
         ) {
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = read_global_param(&mut reader, idx, prev);
-        }
-        #[test]
-        fn inverse_recenter_never_panics(r in any::<i32>(), v in any::<i32>()) {
-            let _ = inverse_recenter(r, v);
+            let _ = decode_subexp(&mut reader_at_zero(&data), num_syms, k);
+            let _ = decode_signed_subexp_with_ref(&mut reader_at_zero(&data), low, low + span, r_val, k);
+            let _ = read_global_param(&mut reader_at_zero(&data), idx, prev);
+            let _ = inverse_recenter(r_val, prev);
         }
         #[test]
         fn parse_global_motion_params_never_panics(
@@ -1157,19 +904,16 @@ mod proptests {
             ref_count in 0usize..=7,
             ref_seed in any::<u32>(),
         ) {
-            let ref_frame_idx: Vec<u32> = (0..ref_count)
-                .map(|i| ref_seed.wrapping_add(i as u32) % 16)
-                .collect();
+            let refs: Vec<u32> = (0..ref_count).map(|i| ref_seed.wrapping_add(i as u32) % 16).collect();
             let input = GlobalMotionInput {
                 frame_is_intra,
                 frame_type: if switch { FrameType::Switch } else { FrameType::Inter },
                 enable_global_motion,
                 num_total_refs: ref_count as u32,
-                ref_frame_idx: &ref_frame_idx,
+                ref_frame_idx: &refs,
                 reference_state: None,
             };
-            let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_global_motion_params(&mut reader, &input);
+            let _ = parse_global_motion_params(&mut reader_at_zero(&data), &input);
         }
     }
 }

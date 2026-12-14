@@ -217,17 +217,16 @@ impl MetadataScopeStore {
                 mlayer_maps,
                 unit,
             } => {
-                let projected_map = if source_xlayer.is_global() {
-                    if let Some(map) = xlayer_map {
-                        let mask = 1u32 << u32::from(active_xlayer.get());
-                        if map & mask == 0 {
-                            return;
-                        }
-                        let slot = (map & (mask - 1)).count_ones() as usize;
-                        mlayer_maps.get(slot).copied()
-                    } else {
-                        mlayer_maps.first().copied()
+                let projected_map = if source_xlayer.is_global()
+                    && let Some(map) = xlayer_map
+                {
+                    let mask = 1u32 << u32::from(active_xlayer.get());
+                    if map & mask == 0 {
+                        return;
                     }
+                    mlayer_maps
+                        .get((map & (mask - 1)).count_ones() as usize)
+                        .copied()
                 } else {
                     mlayer_maps.first().copied()
                 };
@@ -530,13 +529,7 @@ impl<U> QmSlotTable<U> {
 
     /// Poisons unprotected levels when a SWITCH/RAS reset could not be confirmed.
     pub const fn poison_unconfirmed_reset(&mut self) {
-        let mut level = 0;
-        while level < NUM_CUSTOM_QMS {
-            if (self.qm_protected >> level) & 1 == 0 {
-                self.availability_poisoned |= 1u16 << level;
-            }
-            level += 1;
-        }
+        self.availability_poisoned |= !self.qm_protected & ((1u16 << NUM_CUSTOM_QMS) - 1);
     }
 
     /// Returns whether `level` is poisoned.
@@ -555,11 +548,9 @@ impl<U> QmSlotTable<U> {
                 None
             };
         }
-        let overlap = self.seen_since_frame & qm.qm_bit_map;
-        if overlap != 0 {
-            Some(QmObserveViolation::DuplicateLevelBetweenFrames {
-                overlap_mask: overlap,
-            })
+        let overlap_mask = self.seen_since_frame & qm.qm_bit_map;
+        if overlap_mask != 0 {
+            Some(QmObserveViolation::DuplicateLevelBetweenFrames { overlap_mask })
         } else {
             None
         }
@@ -619,11 +610,7 @@ impl<U> QmSlotTable<U> {
         if !setup_qm.using_qmatrix {
             return 0;
         }
-        let num_planes: u8 = if sequence.general.chroma_format_idc.is_monochrome() {
-            1
-        } else {
-            3
-        };
+        let num_planes = sequence.num_planes();
         let qm_num = usize::from(setup_qm.pic_qm_num_minus_1) + 1;
         let mut referenced_mask = 0u16;
         for set in setup_qm.levels.iter().take(qm_num) {

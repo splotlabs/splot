@@ -93,28 +93,23 @@ pub(crate) fn parse_buffer_removal_timing_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<BufferRemovalTiming> {
     sr.in_struct("buffer_removal_timing_obu", Some("5.12"), |sr| {
-        let ops_dependent = sr.read_flag("br_ops_dependent_flag")?;
-        if ops_dependent {
+        if sr.read_flag("br_ops_dependent_flag")? {
             let br_ops_id = sr.read_bits_u8("br_ops_id", BR_OPS_ID_BITS)?;
             let br_ops_cnt = sr.read_bits_u8("br_ops_cnt", BR_OPS_COUNT_BITS)?;
-            let mut op_times = Vec::with_capacity(usize::from(br_ops_cnt));
-            for index in 0..br_ops_cnt {
-                let op = sr.in_loop_item("op", usize::from(index), |sr| {
-                    let decoder_model_present = sr.read_flag("br_decoder_model_present_flag")?;
-                    let br_time_op = if decoder_model_present {
-                        Some(sr.read_rg("br_time_op", BR_TIME_RG_ORDER)?)
-                    } else {
-                        sr.absent("br_time_op", "!br_decoder_model_present_flag");
-                        None
-                    };
-                    Ok(BufferRemovalOpTiming {
-                        index,
-                        decoder_model_present,
-                        br_time_op,
-                    })
-                })?;
-                op_times.push(op);
-            }
+            let op_times = sr.read_loop_vec("op", usize::from(br_ops_cnt), |sr, idx| {
+                let decoder_model_present = sr.read_flag("br_decoder_model_present_flag")?;
+                let br_time_op = if decoder_model_present {
+                    Some(sr.read_rg("br_time_op", BR_TIME_RG_ORDER)?)
+                } else {
+                    sr.absent("br_time_op", "!br_decoder_model_present_flag");
+                    None
+                };
+                Ok(BufferRemovalOpTiming {
+                    index: idx as u8,
+                    decoder_model_present,
+                    br_time_op,
+                })
+            })?;
             sr.absent("br_time", "br_ops_dependent_flag");
             Ok(BufferRemovalTiming::OperatingPointSet {
                 br_ops_id,

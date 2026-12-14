@@ -257,11 +257,11 @@ macro_rules! non_canonical_guard {
 
 non_canonical_guard!(NonCanonicalSequenceValue, err_seq, reject_seq, ensure_seq);
 non_canonical_guard!(NonCanonicalMsdo, err_msdo, reject_msdo);
-non_canonical_guard!(NonCanonicalAtlasSegment, err_atlas);
+non_canonical_guard!(NonCanonicalAtlasSegment, err_atlas, reject_atlas);
 non_canonical_guard!(
     NonCanonicalLayerConfigRecord,
     err_lcr,
     reject_lcr,
     ensure_lcr
 );
-non_canonical_guard!(NonCanonicalFilmGrain, err_fg);
+non_canonical_guard!(NonCanonicalFilmGrain, err_fg, reject_fg);

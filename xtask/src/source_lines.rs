@@ -5,10 +5,9 @@
 
 use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 
-use crate::comment_density::rust_source_files;
-use crate::feature_status::display_path;
+use crate::util::{read_text, rel_slash_path, tracked_files};
 
 const SOFT_LINE_LIMIT: usize = 1_000;
 const HARD_LINE_LIMIT: usize = 2_500;
@@ -27,19 +26,28 @@ struct SourceLineReport {
 
 /// Checks Rust source files against the source-line budget.
 pub(crate) fn check_source_lines(root: &Path) -> Result<()> {
-    let files = rust_source_files(root, &["*.rs"])?;
-    let mut counts = Vec::with_capacity(files.len());
-    for path in files {
-        let displayed_path = normalized_display_path(root, &path);
-        let contents = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {displayed_path}"))?;
-        counts.push(SourceFileLineCount {
-            path: displayed_path,
-            lines: physical_line_count(&contents),
-        });
-    }
+    let counts: Vec<SourceFileLineCount> = tracked_files(root, &["*.rs"], Some("rs"))?
+        .into_iter()
+        .map(|path| {
+            Ok(SourceFileLineCount {
+                path: rel_slash_path(root, &path),
+                lines: read_text(&path)?.lines().count(),
+            })
+        })
+        .collect::<Result<_>>()?;
     let report = evaluate_source_lines(&counts);
-    emit_report(&report);
+    for w in &report.soft_warnings {
+        eprintln!(
+            "source-line advisory: {} has {} line(s), above soft limit {SOFT_LINE_LIMIT}",
+            w.path, w.lines
+        );
+    }
+    for v in &report.hard_violations {
+        eprintln!(
+            "source-line hard violation: {} has {} line(s), above hard cap {HARD_LINE_LIMIT}",
+            v.path, v.lines
+        );
+    }
     if !report.hard_violations.is_empty() {
         bail!(
             "check-source-lines: {} hard violation(s)",
@@ -54,22 +62,18 @@ pub(crate) fn check_source_lines(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn physical_line_count(text: &str) -> usize {
-    text.lines().count()
-}
-
 fn evaluate_source_lines(files: &[SourceFileLineCount]) -> SourceLineReport {
     let mut report = SourceLineReport::default();
     for file in files {
-        let file = SourceFileLineCount {
-            path: normalize_source_path(&file.path),
+        let entry = SourceFileLineCount {
+            path: file.path.replace('\\', "/"),
             lines: file.lines,
         };
-        if file.lines > SOFT_LINE_LIMIT {
-            report.soft_warnings.push(file.clone());
+        if entry.lines > SOFT_LINE_LIMIT {
+            report.soft_warnings.push(entry.clone());
         }
-        if file.lines > HARD_LINE_LIMIT {
-            report.hard_violations.push(file);
+        if entry.lines > HARD_LINE_LIMIT {
+            report.hard_violations.push(entry);
         }
     }
     report.soft_warnings.sort_by(|a, b| a.path.cmp(&b.path));
@@ -77,66 +81,29 @@ fn evaluate_source_lines(files: &[SourceFileLineCount]) -> SourceLineReport {
     report
 }
 
-fn emit_report(report: &SourceLineReport) {
-    for warning in &report.soft_warnings {
-        eprintln!(
-            "source-line advisory: {} has {} line(s), above soft limit {SOFT_LINE_LIMIT}",
-            warning.path, warning.lines
-        );
-    }
-    for violation in &report.hard_violations {
-        eprintln!(
-            "source-line hard violation: {} has {} line(s), above hard cap {HARD_LINE_LIMIT}",
-            violation.path, violation.lines
-        );
-    }
-}
-
-fn normalized_display_path(root: &Path, path: &Path) -> String {
-    normalize_source_path(&display_path(root, path))
-}
-
-fn normalize_source_path(path: &str) -> String {
-    path.replace('\\', "/")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn file(path: &str, lines: usize) -> SourceFileLineCount {
         SourceFileLineCount {
             path: path.to_owned(),
             lines,
         }
     }
+
     #[test]
-    fn soft_warning_does_not_create_hard_violation() {
-        let report = evaluate_source_lines(&[file("src/lib.rs", SOFT_LINE_LIMIT + 1)]);
-        assert_eq!(report.soft_warnings, vec![file("src/lib.rs", 1_001)]);
-        assert!(report.hard_violations.is_empty());
-    }
-    #[test]
-    fn hard_cap_fails() {
-        let report = evaluate_source_lines(&[file("src/lib.rs", HARD_LINE_LIMIT + 1)]);
-        assert_eq!(report.hard_violations, vec![file("src/lib.rs", 2_501)]);
-    }
-    #[test]
-    fn limits_are_inclusive_and_paths_are_normalized() {
-        let report = evaluate_source_lines(&[
+    fn enforces_inclusive_soft_and_hard_limits_with_normalized_paths() {
+        let soft = evaluate_source_lines(&[file("src/lib.rs", SOFT_LINE_LIMIT + 1)]);
+        assert_eq!(soft.soft_warnings, [file("src/lib.rs", 1_001)]);
+        assert!(soft.hard_violations.is_empty());
+        let hard = evaluate_source_lines(&[file("src/lib.rs", HARD_LINE_LIMIT + 1)]);
+        assert_eq!(hard.hard_violations, [file("src/lib.rs", 2_501)]);
+        let eq = evaluate_source_lines(&[
             file("src/soft.rs", SOFT_LINE_LIMIT),
             file(r"src\hard.rs", HARD_LINE_LIMIT),
         ]);
-        assert_eq!(
-            report.soft_warnings,
-            vec![file("src/hard.rs", HARD_LINE_LIMIT)]
-        );
-        assert!(report.hard_violations.is_empty());
-    }
-    #[test]
-    fn physical_line_count_counts_final_unterminated_line() {
-        assert_eq!(physical_line_count(""), 0);
-        assert_eq!(physical_line_count("one"), 1);
-        assert_eq!(physical_line_count("one\n"), 1);
-        assert_eq!(physical_line_count("one\n\n"), 2);
+        assert_eq!(eq.soft_warnings, [file("src/hard.rs", HARD_LINE_LIMIT)]);
+        assert!(eq.hard_violations.is_empty());
     }
 }

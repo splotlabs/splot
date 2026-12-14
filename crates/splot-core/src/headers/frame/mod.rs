@@ -7,7 +7,7 @@ use crate::bitio::BitReader;
 use crate::error::Result;
 use crate::headers::sequence::SequenceHeaderId;
 use crate::hls::MfhId;
-use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::types::ObuType;
 
 mod config;
@@ -136,9 +136,9 @@ pub fn parse_frame_header_prefix(
     obu_type: ObuType,
     first_picture_in_tu: Option<bool>,
 ) -> Result<FrameHeaderPrefix> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_frame_header_prefix_with_reader(&mut sr, obu_type, first_picture_in_tu)
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_frame_header_prefix_with_reader(sr, obu_type, first_picture_in_tu)
+    })
 }
 
 pub(crate) fn parse_frame_header_prefix_with_reader<O: SyntaxObserver>(

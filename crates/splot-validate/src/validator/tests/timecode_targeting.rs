@@ -10,20 +10,13 @@ pub(in crate::validator::tests) fn global_timecode_group_layer_values_obu(
     mlayer_map: u8,
     unit: &[u8],
 ) -> Vec<u8> {
-    assert!(unit.len() < 128, "timecode unit fits a 1-byte leb128");
-    assert!(
-        xlayer_bit < 31,
-        "muh_xlayer_map bit 31 must be 0 (§ 6.16.3)"
-    );
-    let payload_size = unit.len() as u8;
-    let xlayer_map = 1u32 << xlayer_bit;
-    let xlayer_map_bytes = xlayer_map.to_be_bytes();
-    let mut payload = vec![0x00, 0x00, 0x04, 0x10, payload_size, 0x60, 0x00];
-    payload.extend_from_slice(&xlayer_map_bytes);
-    payload.push(mlayer_map);
-    payload.extend_from_slice(unit);
-    payload.push(0x80);
-    annex_b_obu_with_header(&layer_obu_header(9, 0, 0, 31), &payload)
+    assert!(unit.len() < 128 && xlayer_bit < 31);
+    let mut p = vec![0x00, 0x00, 0x04, 0x10, unit.len() as u8, 0x60, 0x00];
+    p.extend_from_slice(&(1u32 << xlayer_bit).to_be_bytes());
+    p.push(mlayer_map);
+    p.extend_from_slice(unit);
+    p.push(0x80);
+    annex_b_obu_with_header(&layer_obu_header(9, 0, 0, 31), &p)
 }
 
 pub(in crate::validator::tests) fn global_timecode_group_layer_values(
@@ -31,118 +24,16 @@ pub(in crate::validator::tests) fn global_timecode_group_layer_values(
     unit: &[u8],
 ) -> Vec<u8> {
     obus![
-        temporal_delimiter_obu(),
+        td(),
         global_timecode_group_layer_values_obu(0, mlayer_map, unit)
     ]
 }
 
-#[test]
-fn timecode_targeting_batch_1() {
-    {
-        let low_rate = CiTiming {
-            time_scale: 1000,
-            ..BASE_TIMING
-        };
-        let mut data = temporal_delimiter_obu();
-        data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
-        data.extend(content_interpretation_obu(0, 0, Some(low_rate)));
-        data.extend(content_interpretation_obu(1, 0, Some(BASE_TIMING)));
-        let unit = timecode_unit_bits(2, Some(0), Some(0), Some(0));
-        data.extend(global_timecode_group_layer_values(0x02, &unit));
-        assert_no_err(&validate(&data), "metadata/timecode-n-frames-exceeds-rate");
-    }
-    {
-        let low_rate = CiTiming {
-            time_scale: 1000,
-            ..BASE_TIMING
-        };
-        let mut data = temporal_delimiter_obu();
-        data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
-        data.extend(content_interpretation_obu(0, 0, Some(BASE_TIMING)));
-        data.extend(content_interpretation_obu(1, 0, Some(low_rate)));
-        let unit = timecode_unit_bits(2, Some(0), Some(0), Some(0));
-        data.extend(global_timecode_group_layer_values(0x02, &unit));
-        assert_err(&validate(&data), "metadata/timecode-n-frames-exceeds-rate");
-    }
-    {
-        let low_rate = CiTiming {
-            time_scale: 1000,
-            ..BASE_TIMING
-        };
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 1)),
-            annex_b_obu_with_header(
-                &layer_obu_header(8, 0, 0, 31),
-                &timecode_flagged_payload(5, Some(0), Some(0), Some(0)),
-            ),
-            temporal_delimiter_obu(),
-            content_interpretation_obu(0, 0, Some(low_rate)),
-            open_loop_key_obu()
-        ];
-        assert_no_err(&validate(&data), "metadata/timecode-n-frames-exceeds-rate");
-    }
-}
-
-#[test]
-fn metadata_timecode_n_frames_rap_resent_identical_ci_repairs() {
-    let low_rate = CiTiming {
-        time_scale: 1000,
-        ..BASE_TIMING
-    };
-    let mut data = temporal_delimiter_obu();
-    data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
-    data.extend(content_interpretation_obu(0, 0, Some(low_rate)));
-    data.extend(temporal_delimiter_obu());
-    let timecode_offset = data.len() as u64 + 1;
-    data.extend(annex_b_obu_with_header(
-        &layer_obu_header(8, 0, 0, 31),
-        &timecode_flagged_payload(5, Some(0), Some(0), Some(0)),
-    ));
-    data.extend(content_interpretation_obu(0, 0, Some(low_rate)));
-    data.extend(annex_b_obu(0x10, &[]));
-    let report = validate(&data);
-    assert!(
-        report.errors().any(|d| {
-            d.rule_id == "metadata/timecode-n-frames-exceeds-rate"
-                && d.byte_offset.map(splot_core::span::ByteOffset::get) == Some(timecode_offset)
-        }),
-        "the post-RAP re-sent CI must re-pair the RAP-temporal-unit timecode even \
-         though its timing equals the pre-RAP copy's; report was: {report}"
-    );
-}
-
-#[test]
-fn metadata_timecode_n_frames_rap_resent_identical_ci_before_timecode_reports_once() {
-    let low_rate = CiTiming {
-        time_scale: 1000,
-        ..BASE_TIMING
-    };
-    let data = obus![
-        temporal_delimiter_obu(),
-        annex_b_obu(0x04, &sequence_header_payload(0, 1)),
-        content_interpretation_obu(0, 0, Some(low_rate)),
-        temporal_delimiter_obu(),
-        content_interpretation_obu(0, 0, Some(low_rate)),
-        annex_b_obu_with_header(
-            &layer_obu_header(8, 0, 0, 31),
-            &timecode_flagged_payload(5, Some(0), Some(0), Some(0)),
-        ),
-        annex_b_obu(0x10, &[])
-    ];
-    assert_err_count(
-        &validate(&data),
-        "metadata/timecode-n-frames-exceeds-rate",
-        1,
-    );
-}
-
 pub(in crate::validator::tests) fn n_frames_errors_for_xlayer(
-    report: &ValidationReport,
+    r: &ValidationReport,
     xlayer: u8,
 ) -> usize {
-    report
-        .errors()
+    r.errors()
         .filter(|d| {
             d.rule_id == "metadata/timecode-n-frames-exceeds-rate"
                 && d.message
@@ -151,65 +42,133 @@ pub(in crate::validator::tests) fn n_frames_errors_for_xlayer(
         .count()
 }
 
-#[test]
-fn metadata_timecode_n_frames_rap_eager_pairing_for_one_layer_does_not_suppress_other() {
-    let low_rate = CiTiming {
+fn low_rate() -> CiTiming {
+    CiTiming {
         time_scale: 1000,
         ..BASE_TIMING
-    };
-    let data = obus![
-        temporal_delimiter_obu(),
-        annex_b_obu(0x04, &sequence_header_payload(0, 1)),
-        content_interpretation_scan_obu_at(0, 0, 0, Some(low_rate)),
-        content_interpretation_scan_obu_at(1, 0, 0, Some(low_rate)),
-        temporal_delimiter_obu(),
-        content_interpretation_scan_obu_at(0, 0, 0, Some(low_rate)),
-        annex_b_obu_with_header(
-            &layer_obu_header(8, 0, 0, 31),
-            &timecode_flagged_payload(5, Some(0), Some(0), Some(0)),
+    }
+}
+
+fn tc5_obu() -> Vec<u8> {
+    annex_b_obu_with_header(
+        &layer_obu_header(8, 0, 0, 31),
+        &timecode_flagged_payload(5, Some(0), Some(0), Some(0)),
+    )
+}
+
+fn seq01() -> Vec<u8> {
+    annex_b_obu(0x04, &sequence_header_payload(0, 1))
+}
+
+fn check_rap_resent_repairs(rap: &[u8]) {
+    let ci = content_interpretation_obu(0, 0, Some(low_rate()));
+    let prefix = obus![td(), seq01(), &ci, td()];
+    let off = prefix.len() as u64 + 1;
+    let r = validate(&obus![prefix, tc5_obu(), &ci, rap]);
+    assert!(
+        r.errors().any(|d| {
+            d.rule_id == "metadata/timecode-n-frames-exceeds-rate"
+                && d.byte_offset.map(splot_core::span::ByteOffset::get) == Some(off)
+        }),
+        "{r}"
+    );
+}
+
+#[test]
+fn timecode_targeting_batch_1() {
+    let s = seq01();
+    let lr = low_rate();
+    let unit = timecode_unit_bits(2, Some(0), Some(0), Some(0));
+    let grp = global_timecode_group_layer_values(0x02, &unit);
+    let rule = "metadata/timecode-n-frames-exceeds-rate";
+    check_cases(&[
+        (
+            obus![
+                td(),
+                &s,
+                content_interpretation_obu(0, 0, Some(lr)),
+                content_interpretation_obu(1, 0, Some(BASE_TIMING)),
+                &grp
+            ],
+            rule,
+            false,
         ),
-        content_interpretation_scan_obu_at(1, 0, 0, Some(low_rate)),
+        (
+            obus![
+                td(),
+                &s,
+                content_interpretation_obu(0, 0, Some(BASE_TIMING)),
+                content_interpretation_obu(1, 0, Some(lr)),
+                &grp
+            ],
+            rule,
+            true,
+        ),
+        (
+            obus![
+                td(),
+                &s,
+                tc5_obu(),
+                td(),
+                content_interpretation_obu(0, 0, Some(lr)),
+                open_loop_key_obu()
+            ],
+            rule,
+            false,
+        ),
+    ]);
+}
+
+#[test]
+fn metadata_timecode_n_frames_rap_resent_identical_ci_repairs() {
+    check_rap_resent_repairs(&annex_b_obu(0x10, &[]));
+}
+
+#[test]
+fn metadata_timecode_n_frames_rap_resent_identical_ci_before_timecode_reports_once() {
+    let ci = content_interpretation_obu(0, 0, Some(low_rate()));
+    check_cnt(
+        &obus![
+            td(),
+            seq01(),
+            &ci,
+            td(),
+            &ci,
+            tc5_obu(),
+            annex_b_obu(0x10, &[])
+        ],
+        "metadata/timecode-n-frames-exceeds-rate",
+        1,
+    );
+}
+
+#[test]
+fn metadata_timecode_n_frames_rap_eager_pairing_for_one_layer_does_not_suppress_other() {
+    let ci0 = content_interpretation_scan_obu_at(0, 0, 0, Some(low_rate()));
+    let ci1 = content_interpretation_scan_obu_at(1, 0, 0, Some(low_rate()));
+    let r = validate(&obus![
+        td(),
+        seq01(),
+        &ci0,
+        &ci1,
+        td(),
+        &ci0,
+        tc5_obu(),
+        &ci1,
         annex_b_obu_with_header(&layer_obu_header(4, 0, 0, 0), &[]),
         annex_b_obu_with_header(&layer_obu_header(4, 0, 0, 1), &[])
-    ];
-    let report = validate(&data);
-    assert_eq!(
-        n_frames_errors_for_xlayer(&report, 0),
-        1,
-        "extended layer 0's violation (paired eagerly before the timecode) must report \
-         exactly once; report was: {report}"
-    );
-    assert_eq!(
-        n_frames_errors_for_xlayer(&report, 1),
-        1,
-        "extended layer 1's violation (re-paired at the CLK after a deferred-and-dropped \
-         pairing) must report exactly once — a per-observation eager flag would wrongly \
-         suppress it; report was: {report}"
-    );
-    assert_err_count(&report, "metadata/timecode-n-frames-exceeds-rate", 2);
+    ]);
+    assert_eq!(n_frames_errors_for_xlayer(&r, 0), 1, "{r}");
+    assert_eq!(n_frames_errors_for_xlayer(&r, 1), 1, "{r}");
+    assert_err_count(&r, "metadata/timecode-n-frames-exceeds-rate", 2);
 }
 
 #[test]
 fn metadata_timecode_n_frames_double_clk_same_layer_same_tu_repairs_once() {
-    let low_rate = CiTiming {
-        time_scale: 1000,
-        ..BASE_TIMING
-    };
-    let data = obus![
-        temporal_delimiter_obu(),
-        annex_b_obu(0x04, &sequence_header_payload(0, 1)),
-        content_interpretation_obu(0, 0, Some(low_rate)),
-        temporal_delimiter_obu(),
-        annex_b_obu_with_header(
-            &layer_obu_header(8, 0, 0, 31),
-            &timecode_flagged_payload(5, Some(0), Some(0), Some(0)),
-        ),
-        content_interpretation_obu(0, 0, Some(low_rate)),
-        annex_b_obu_with_header(&layer_obu_header(4, 0, 0, 0), &[]),
-        annex_b_obu_with_header(&layer_obu_header(4, 0, 0, 0), &[])
-    ];
-    assert_err_count(
-        &validate(&data),
+    let ci = content_interpretation_obu(0, 0, Some(low_rate()));
+    let clk = annex_b_obu_with_header(&layer_obu_header(4, 0, 0, 0), &[]);
+    check_cnt(
+        &obus![td(), seq01(), &ci, td(), tc5_obu(), &ci, &clk, &clk],
         "metadata/timecode-n-frames-exceeds-rate",
         1,
     );
@@ -217,230 +176,133 @@ fn metadata_timecode_n_frames_double_clk_same_layer_same_tu_repairs_once() {
 
 #[test]
 fn metadata_timecode_n_frames_olk_rap_resent_identical_ci_repairs() {
-    let low_rate = CiTiming {
-        time_scale: 1000,
-        ..BASE_TIMING
-    };
-    let mut data = temporal_delimiter_obu();
-    data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
-    data.extend(content_interpretation_obu(0, 0, Some(low_rate)));
-    data.extend(temporal_delimiter_obu());
-    let timecode_offset = data.len() as u64 + 1;
-    data.extend(annex_b_obu_with_header(
-        &layer_obu_header(8, 0, 0, 31),
-        &timecode_flagged_payload(5, Some(0), Some(0), Some(0)),
-    ));
-    data.extend(content_interpretation_obu(0, 0, Some(low_rate)));
-    data.extend(open_loop_key_obu());
-    let report = validate(&data);
-    assert!(
-        report.errors().any(|d| {
-            d.rule_id == "metadata/timecode-n-frames-exceeds-rate"
-                && d.byte_offset.map(splot_core::span::ByteOffset::get) == Some(timecode_offset)
-        }),
-        "the post-OLK re-sent CI must re-pair the RAP-temporal-unit timecode even \
-         though its timing equals the pre-RAP copy's; report was: {report}"
-    );
+    check_rap_resent_repairs(&open_loop_key_obu());
 }
 
 #[test]
 fn timecode_targeting_batch_2() {
-    {
-        let low_rate = CiTiming {
-            time_scale: 1000,
-            ..BASE_TIMING
-        };
-        let changed_rate = CiTiming {
-            display_tick: 1000,
-            time_scale: 3000,
-            equal_picture_interval: true,
-            num_ticks_minus_1: 1,
-        };
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 1)),
-            content_interpretation_obu(0, 0, Some(low_rate)),
-            temporal_delimiter_obu(),
-            annex_b_obu_with_header(
-                &layer_obu_header(8, 0, 0, 31),
-                &timecode_flagged_payload(5, Some(0), Some(0), Some(0)),
-            ),
-            content_interpretation_obu(0, 0, Some(changed_rate)),
+    let s = seq01();
+    let lr = low_rate();
+    let ci = content_interpretation_obu(0, 0, Some(lr));
+    let changed = CiTiming {
+        display_tick: 1000,
+        time_scale: 3000,
+        equal_picture_interval: true,
+        num_ticks_minus_1: 1,
+    };
+    check_cnt(
+        &obus![
+            td(),
+            &s,
+            &ci,
+            td(),
+            tc5_obu(),
+            content_interpretation_obu(0, 0, Some(changed)),
             annex_b_obu(0x10, &[])
-        ];
-        assert_err_count(
-            &validate(&data),
-            "metadata/timecode-n-frames-exceeds-rate",
-            1,
-        );
+        ],
+        "metadata/timecode-n-frames-exceeds-rate",
+        1,
+    );
+    check_cnt(
+        &obus![td(), &s, &ci, tc5_obu(), td(), &ci],
+        "metadata/timecode-n-frames-exceeds-rate",
+        1,
+    );
+    let ci2 = content_interpretation_scan_obu(2, None);
+    check_cnt(
+        &obus![td(), &s, &ci2, global_scan_type_obu(0x00, 0), td(), &ci2],
+        "metadata/scan-type-ci-scan-type-mismatch",
+        1,
+    );
+    let u5 = timecode_unit_bits(5, Some(0), Some(0), Some(0));
+    check_err(
+        &obus![
+            td(),
+            &s,
+            global_timecode_group_layer_values_obu(1, 0x01, &u5),
+            td(),
+            annex_b_obu_with_header(&layer_obu_header(4, 0, 0, 0), &[]),
+            content_interpretation_scan_obu_at(1, 0, 0, Some(lr))
+        ],
+        "metadata/timecode-n-frames-exceeds-rate",
+    );
+
+    let seed = global_timecode_group_layer_values_obu(
+        1,
+        0x01,
+        &timecode_unit_bits(0, Some(0), Some(0), Some(0)),
+    );
+    let omit =
+        global_timecode_group_layer_values_obu(1, 0x01, &timecode_unit_bits(0, None, None, None));
+    for same_tu in [true, false] {
+        for clk_x in [0u8, 1] {
+            let clk = annex_b_obu_with_header(&layer_obu_header(4, 0, 0, clk_x), &[]);
+            let data = if same_tu {
+                obus![td(), &s, &seed, td(), &omit, clk]
+            } else {
+                obus![td(), &s, &seed, td(), clk, td(), &omit]
+            };
+            if clk_x == 0 {
+                check_ok(&data, "metadata/timecode-inferred-without-previous");
+            } else {
+                check_msg(
+                    &data,
+                    "metadata/timecode-inferred-without-previous",
+                    "seconds_value",
+                );
+            }
+        }
     }
-    {
-        let low_rate = CiTiming {
-            time_scale: 1000,
-            ..BASE_TIMING
-        };
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 1)),
-            content_interpretation_obu(0, 0, Some(low_rate)),
-            annex_b_obu_with_header(
-                &layer_obu_header(8, 0, 0, 31),
-                &timecode_flagged_payload(5, Some(0), Some(0), Some(0)),
-            ),
-            temporal_delimiter_obu(),
-            content_interpretation_obu(0, 0, Some(low_rate))
-        ];
-        assert_err_count(
-            &validate(&data),
-            "metadata/timecode-n-frames-exceeds-rate",
-            1,
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 1)),
-            content_interpretation_scan_obu(2, None),
-            global_scan_type_obu(0x00, 0),
-            temporal_delimiter_obu(),
-            content_interpretation_scan_obu(2, None)
-        ];
-        assert_err_count(
-            &validate(&data),
-            "metadata/scan-type-ci-scan-type-mismatch",
-            1,
-        );
-    }
-    {
-        let low_rate = CiTiming {
-            time_scale: 1000,
-            ..BASE_TIMING
-        };
-        let mut data = temporal_delimiter_obu();
-        data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
-        let unit = timecode_unit_bits(5, Some(0), Some(0), Some(0));
-        data.extend(global_timecode_group_layer_values_obu(1, 0x01, &unit));
-        data.extend(temporal_delimiter_obu());
-        data.extend(annex_b_obu_with_header(&layer_obu_header(4, 0, 0, 0), &[]));
-        data.extend(content_interpretation_scan_obu_at(1, 0, 0, Some(low_rate)));
-        assert_err(&validate(&data), "metadata/timecode-n-frames-exceeds-rate");
-    }
-    {
-        let build = |clk_xlayer: u8| {
-            let mut data = temporal_delimiter_obu();
-            data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
-            let seed = timecode_unit_bits(0, Some(0), Some(0), Some(0));
-            data.extend(global_timecode_group_layer_values_obu(1, 0x01, &seed));
-            data.extend(temporal_delimiter_obu());
-            let omitting = timecode_unit_bits(0, None, None, None);
-            data.extend(global_timecode_group_layer_values_obu(1, 0x01, &omitting));
-            data.extend(annex_b_obu_with_header(
-                &layer_obu_header(4, 0, 0, clk_xlayer),
-                &[],
-            ));
-            data
-        };
-        let report = validate(&build(0));
-        assert_no_err(&report, "metadata/timecode-inferred-without-previous");
-        assert_err_msg(
-            &validate(&build(1)),
-            "metadata/timecode-inferred-without-previous",
-            "seconds_value",
-        );
-    }
-    {
-        let build = |clk_xlayer: u8| {
-            let mut data = temporal_delimiter_obu();
-            data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
-            let seed = timecode_unit_bits(0, Some(0), Some(0), Some(0));
-            data.extend(global_timecode_group_layer_values_obu(1, 0x01, &seed));
-            data.extend(temporal_delimiter_obu());
-            data.extend(annex_b_obu_with_header(
-                &layer_obu_header(4, 0, 0, clk_xlayer),
-                &[],
-            ));
-            data.extend(temporal_delimiter_obu());
-            let omitting = timecode_unit_bits(0, None, None, None);
-            data.extend(global_timecode_group_layer_values_obu(1, 0x01, &omitting));
-            data
-        };
-        let report = validate(&build(0));
-        assert_no_err(&report, "metadata/timecode-inferred-without-previous");
-        assert_err_msg(
-            &validate(&build(1)),
-            "metadata/timecode-inferred-without-previous",
-            "seconds_value",
-        );
-    }
-    {
-        const LAYER_CURRENT_FIRST: u8 = 0x20;
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 1)),
+
+    let mut b0 = Bits::default();
+    tbits! { b0; f(0, 5), bit(1), zeros(33), align() }
+    check_msg(
+        &obus![
+            td(),
+            &s,
             annex_b_obu_with_header(
                 &layer_obu_header(8, 0, 0, 0),
-                &metadata_short_payload(LAYER_CURRENT_FIRST, 4, &{
-                    let mut bits = Bits::default();
-                    crate::validator::tests::fixtures::tbits! { bits; f(0, 5), bit(1) }
-                    crate::validator::tests::fixtures::tbits! { bits; zeros(33), align() }
-                    bits.into_bytes()
-                }),
+                &metadata_short_payload(0x20, 4, &b0.into_bytes())
             ),
             annex_b_obu_with_header(
                 &layer_obu_header(8, 0, 1, 0),
-                &metadata_short_payload(
-                    LAYER_CURRENT_FIRST,
-                    4,
-                    &timecode_unit_bits(0, None, None, None),
-                ),
+                &metadata_short_payload(0x20, 4, &timecode_unit_bits(0, None, None, None))
             )
-        ];
-        assert_err_msg(
-            &validate(&data),
-            "metadata/timecode-inferred-without-previous",
-            "seconds_value",
+        ],
+        "metadata/timecode-inferred-without-previous",
+        "seconds_value",
+    );
+
+    let mut b1 = Bits::default();
+    tbits! { b1; f(0, 5), bit(1), zeros(2), f(5, 9), zeros(22), align() }
+    check_ok(
+        &obus![
+            td(),
+            &s,
+            &ci,
+            annex_b_obu_with_header(
+                &layer_obu_header(8, 0, 0, 31),
+                &metadata_short_payload(0x00, 4, &b1.into_bytes())
+            )
+        ],
+        "metadata/timecode-n-frames-exceeds-rate",
+    );
+
+    for (ct, want_warn) in [(7, true), (6, false)] {
+        let mut b = Bits::default();
+        tbits! { b; f(ct, 5), bit(1), zeros(33), align() }
+        let r = validate(&global_metadata_short_stream(&metadata_short_payload(
+            0x00,
+            4,
+            &b.into_bytes(),
+        )));
+        assert_eq!(
+            has_warning(&r, "metadata/timecode-counting-type-reserved"),
+            want_warn,
+            "{r}"
         );
-    }
-    {
-        let low_rate = CiTiming {
-            time_scale: 1000,
-            ..BASE_TIMING
-        };
-        let mut data = temporal_delimiter_obu();
-        data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
-        data.extend(content_interpretation_obu(0, 0, Some(low_rate)));
-        let mut bits = Bits::default();
-        crate::validator::tests::fixtures::tbits! { bits; f(0, 5), bit(1), zeros(2), f(5, 9) }
-        crate::validator::tests::fixtures::tbits! { bits; zeros(22), align() }
-        data.extend(annex_b_obu_with_header(
-            &layer_obu_header(8, 0, 0, 31),
-            &metadata_short_payload(0x00, 4, &bits.into_bytes()),
-        ));
-        assert_no_err(&validate(&data), "metadata/timecode-n-frames-exceeds-rate");
-    }
-    {
-        let mut bits = Bits::default();
-        crate::validator::tests::fixtures::tbits! { bits; f(7, 5), bit(1), zeros(33), align() }
-        let payload = metadata_short_payload(0x00, 4, &bits.into_bytes());
-        let report = validate(&global_metadata_short_stream(&payload));
-        assert!(
-            has_warning(&report, "metadata/timecode-counting-type-reserved"),
-            "report was: {report}"
-        );
-        assert!(
-            only_lacks_coded_layer(&report),
-            "a reserved counting_type is decoder-ignored, not a violation; \
-         report was: {report}"
-        );
-    }
-    {
-        let mut bits = Bits::default();
-        crate::validator::tests::fixtures::tbits! { bits; f(6, 5), bit(1), zeros(33), align() }
-        let payload = metadata_short_payload(0x00, 4, &bits.into_bytes());
-        let report = validate(&global_metadata_short_stream(&payload));
-        assert!(
-            !has_warning(&report, "metadata/timecode-counting-type-reserved"),
-            "counting_type 6 is defined; report was: {report}"
-        );
+        if want_warn {
+            assert!(only_lacks_coded_layer(&r), "{r}");
+        }
     }
 }

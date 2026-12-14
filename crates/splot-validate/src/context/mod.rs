@@ -35,6 +35,10 @@ use splot_core::headers::tile_group::{
     parse_tile_group_prefix, parse_tile_group_structure,
 };
 use splot_core::hls::{MAX_MFH_NUM, MfhId, MultiFrameHeaderRecord, MultistreamDecoderOperation};
+use splot_core::level::{
+    InteroperabilityPoint, MIN_FRAME_DIMENSION, interoperability_point, is_reserved_level,
+    level_limits,
+};
 use splot_core::obu::ObuHeader;
 use splot_core::span::{BitOffset, ByteOffset};
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS};
@@ -44,14 +48,10 @@ use splot_core::types::{
 
 use crate::celu::{CeluRole, CodedExtendedLayerTracker, FrameFacts};
 use crate::checks::ParsedObuPayload;
-use crate::diagnostic::{Diagnostic, ValidationReport};
+use crate::diagnostic::{Diagnostic, ValidationReport, diag_err, emit_err, emit_warn};
 use crate::frame_unit::{FrameBoundary, FrameUnitSegmenter, SegRole};
 use crate::options::{ExternalHlsMode, ValidationOptions};
 use crate::{MLayerSet, XLayerSet};
-use splot_core::level::{
-    InteroperabilityPoint, MIN_FRAME_DIMENSION, interoperability_point, is_reserved_level,
-    level_limits,
-};
 
 mod ancillary;
 mod frames;
@@ -135,7 +135,8 @@ impl ValidatorContext {
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        let first_picture_in_tu = self.first_picture_in_tu(obu.header.extended_layer_id);
+        let xlayer = obu.header.extended_layer_id;
+        let first_picture_in_tu = self.first_picture_in_tu(xlayer);
         self.observe_cvs_boundary_events(obu, options, report);
         self.temporal_unit.observe_obu(obu, report);
         if obu.header.obu_type == ObuType::TemporalDelimiter {
@@ -143,13 +144,12 @@ impl ValidatorContext {
                 state.qm.clear_protected();
             }
         }
-        self.annex_a_iop.note_xlayer(obu.header.extended_layer_id);
+        self.annex_a_iop.note_xlayer(xlayer);
         if obu.header.obu_type.is_leading_frame() {
-            self.rap_replay
-                .note_leading_frame(obu.header.extended_layer_id);
+            self.rap_replay.note_leading_frame(xlayer);
         }
         let frame_bearing = is_frame_bearing(obu.header.obu_type);
-        let is_first_tile_group = Self::frame_is_first_tile_group(obu);
+        let is_first_tg = Self::frame_is_first_tile_group(obu);
         let core = if obu.header.obu_type == ObuType::SequenceHeader {
             if let ParsedObuPayload::SequenceHeader(Ok(seq)) = parsed
                 && seq.tail.as_ref().is_none_or(Result::is_ok)
@@ -159,17 +159,17 @@ impl ValidatorContext {
             }
             None
         } else {
-            let observed = if frame_bearing {
-                self.observe_frame_bearing_obu(
-                    obu,
-                    first_picture_in_tu,
-                    is_first_tile_group,
-                    options,
-                    report,
-                )
-            } else {
-                None
-            };
+            let observed = frame_bearing
+                .then(|| {
+                    self.observe_frame_bearing_obu(
+                        obu,
+                        first_picture_in_tu,
+                        is_first_tg,
+                        options,
+                        report,
+                    )
+                })
+                .flatten();
             self.validate_active_sequence_limits(obu, options, report);
             observed
         };
@@ -181,11 +181,11 @@ impl ValidatorContext {
             ParsedObuPayload::MultiFrameHeader(Ok((mfh, tail))) => {
                 self.observe_multi_frame_header(obu, mfh, tail.is_ok(), options, report);
             }
-            ParsedObuPayload::LayerConfigurationRecord(Ok((record, Ok(())))) => {
-                self.observe_layer_config_record(obu, record, options, report);
+            ParsedObuPayload::LayerConfigurationRecord(Ok((r, Ok(())))) => {
+                self.observe_layer_config_record(obu, r, options, report);
             }
-            ParsedObuPayload::AtlasSegment(Ok((atlas, Ok(())))) => {
-                self.observe_atlas_segment(obu, atlas.atlas_segment_id);
+            ParsedObuPayload::AtlasSegment(Ok((a, Ok(())))) => {
+                self.observe_atlas_segment(obu, a.atlas_segment_id);
             }
             ParsedObuPayload::OperatingPointSet(Ok((ops, Ok(())))) => {
                 self.observe_operating_point_set(obu, ops, options, report);
@@ -199,33 +199,31 @@ impl ValidatorContext {
             ParsedObuPayload::FilmGrain(Ok((fg, Ok(())))) => {
                 self.observe_film_grain(obu, fg, report);
             }
-            ParsedObuPayload::MetadataShort(Ok((short, _))) => {
-                self.observe_metadata_short(obu, short, report);
+            ParsedObuPayload::MetadataShort(Ok((s, _))) => {
+                self.observe_metadata_short(obu, s, report);
             }
-            ParsedObuPayload::MetadataGroup(Ok((group, _))) => {
-                self.observe_metadata_group(obu, group, report);
+            ParsedObuPayload::MetadataGroup(Ok((g, _))) => {
+                self.observe_metadata_group(obu, g, report);
             }
-            ParsedObuPayload::Msdo(result) => {
-                let valid_msdo = match result {
+            ParsedObuPayload::Msdo(res) => {
+                let valid = match res {
                     Ok((msdo, Ok(()))) => Some(*msdo),
                     _ => None,
                 };
-                self.observe_msdo(obu, valid_msdo, options, report);
+                self.observe_msdo(obu, valid, options, report);
             }
             _ => {}
         }
         if frame_bearing {
-            self.reset_coded_frame_window(obu.header.extended_layer_id);
+            self.reset_coded_frame_window(xlayer);
         }
         let core = core.as_ref();
-        let role = self.seg_role_for(obu, is_first_tile_group, core);
+        let role = self.seg_role_for(obu, is_first_tg, core);
         let boundary = self.frame_unit.observe(obu, role, report);
         self.observe_frame_header_copy(obu, core, boundary, report);
         let celu_role = if frame_bearing {
             let facts = self.frame_celu_facts(obu, core, role, boundary);
-            if !obu.header.extended_layer_id.is_global()
-                && facts.boundary == FrameBoundary::OpensNewUnit
-            {
+            if !xlayer.is_global() && facts.boundary == FrameBoundary::OpensNewUnit {
                 self.celu
                     .note_order_hint_bits(facts.order_hint_bits, obu.offset);
             }
@@ -236,43 +234,18 @@ impl ValidatorContext {
         self.celu.observe(obu, celu_role, report);
         if frame_bearing {
             self.observe_reference_state(obu, first_picture_in_tu, core, boundary, report);
-            if !obu.header.extended_layer_id.is_global() {
-                self.embedded_layer_first_picture_seen
-                    [usize::from(obu.header.extended_layer_id.get())]
+            if !xlayer.is_global() {
+                self.embedded_layer_first_picture_seen[usize::from(xlayer.get())]
                     [usize::from(obu.header.embedded_layer_id.get())]
                 .get_or_insert(self.cvs.tu_index);
             }
         }
     }
+
     pub(crate) fn finish(&mut self, options: &ValidationOptions, report: &mut ValidationReport) {
-        self.temporal_unit.finish(report);
-        self.cvs.flush_completed_tu(report);
-        let cmvs_window_before_completion = self.cmvs.current_cmvs_start_tu_index();
-        self.cmvs
-            .complete_temporal_unit(self.cvs.tu_index, |d| report.push(d));
-        self.resolve_deferred_doh_constraint(options, report);
-        self.resolve_deferred_lcr_msdo_agreement(options, report);
-        self.resolve_deferred_cmvs_boundary(options, report);
-        self.resolve_global_lcr_group_agreement(self.cvs.tu_index, options, report);
-        self.commit_annex_a_iop_pending(self.cvs.tu_index, options, report);
-        self.flush_annex_a_iop_window(options, report);
-        self.complete_msdo_temporal_unit(report);
-        self.rap_replay
-            .complete_temporal_unit(self.cvs.tu_index, options, report);
-        for x in 0u8..32 {
-            if self.scan_type.scopes[usize::from(x)].is_some() {
-                self.flush_scan_type_scope(ExtendedLayerId::from_bits(x), u64::MAX, report);
-            }
-        }
-        self.drop_pending_timecode_inference();
-        self.frame_unit.finish(report);
-        self.celu.set_doh_flag_active(
-            self.doh_constraint_flag_active_for_completed_tu(cmvs_window_before_completion),
-        );
-        self.celu.reset_temporal_unit(report);
-        self.resolve_ci_first_celu_for_tu(self.cvs.tu_index, options, report);
-        self.commit_pending_ref_update();
+        self.complete_tu(true, options, report);
     }
+
     pub(crate) fn first_picture_in_tu(&self, xlayer: ExtendedLayerId) -> bool {
         !self.frames_seen_in_tu.contains(xlayer)
     }

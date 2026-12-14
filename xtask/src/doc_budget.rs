@@ -5,11 +5,10 @@
 
 use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use serde::Deserialize;
 
-use crate::feature_status::display_path;
-use crate::util::run_git;
+use crate::util::{load_toml, read_text, rel_slash_path, tracked_files};
 
 const BUDGET_PATH: &str = "tools/docs/budget.toml";
 
@@ -33,7 +32,6 @@ struct MarkdownEntry {
     lines: usize,
 }
 
-#[derive(Debug)]
 struct BudgetReport {
     manual_files: usize,
     manual_lines: usize,
@@ -43,9 +41,17 @@ struct BudgetReport {
 
 /// Verifies committed manual markdown stays within the documentation budget.
 pub(crate) fn check_doc_budget(root: &Path) -> Result<()> {
-    let budget_path = root.join(BUDGET_PATH);
-    let budget: Budget = crate::util::load_toml(&budget_path)?;
-    let entries = markdown_entries(root)?;
+    let budget: Budget = load_toml(&root.join(BUDGET_PATH))?;
+    let entries: Vec<MarkdownEntry> = tracked_files(root, &["*.md"], None)?
+        .into_iter()
+        .map(|path| {
+            let text = read_text(&path)?;
+            Ok(MarkdownEntry {
+                path: rel_slash_path(root, &path),
+                lines: text.lines().count(),
+            })
+        })
+        .collect::<Result<_>>()?;
     let report = evaluate_doc_budget(&budget, &entries);
     if report.problems.is_empty() {
         eprintln!(
@@ -66,39 +72,8 @@ pub(crate) fn check_doc_budget(root: &Path) -> Result<()> {
     bail!("check-doc-budget: documentation budget failed")
 }
 
-fn markdown_entries(root: &Path) -> Result<Vec<MarkdownEntry>> {
-    let output = run_git(
-        root,
-        &[
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-            "*.md",
-        ],
-    )?;
-    let mut entries = Vec::new();
-    for rel in output.lines() {
-        let path = root.join(rel);
-        if !path.exists() {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", display_path(root, &path)))?;
-        entries.push(MarkdownEntry {
-            path: rel.to_owned(),
-            lines: text.lines().count(),
-        });
-    }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    entries.dedup_by(|a, b| a.path == b.path);
-    Ok(entries)
-}
-
 fn evaluate_doc_budget(budget: &Budget, entries: &[MarkdownEntry]) -> BudgetReport {
-    let mut manual = Vec::new();
-    let mut problems = Vec::new();
+    let (mut manual, mut problems) = (Vec::new(), Vec::new());
     for entry in entries {
         if matches_any(&budget.generated_status_docs, &entry.path) {
             problems.push(format!(
@@ -126,7 +101,7 @@ fn evaluate_doc_budget(budget: &Budget, entries: &[MarkdownEntry]) -> BudgetRepo
         }
     }
     let manual_files = manual.len();
-    let manual_lines = manual.iter().map(|entry| entry.lines).sum::<usize>();
+    let manual_lines: usize = manual.iter().map(|e| e.lines).sum();
     if manual_files > budget.max_manual_markdown_files {
         problems.push(format!(
             "{manual_files} manual markdown files exceed the budget of {}",
@@ -150,15 +125,13 @@ fn evaluate_doc_budget(budget: &Budget, entries: &[MarkdownEntry]) -> BudgetRepo
 }
 
 fn matches_any(patterns: &[String], path: &str) -> bool {
-    patterns
-        .iter()
-        .any(|pattern| matches_pattern(pattern, path))
+    patterns.iter().any(|p| matches_pattern(p, path))
 }
 
 fn matches_pattern(pattern: &str, path: &str) -> bool {
     let pattern = pattern.replace('\\', "/").to_ascii_lowercase();
     let path = path.replace('\\', "/").to_ascii_lowercase();
-    let basename = path.rsplit('/').next().unwrap_or(path.as_str());
+    let basename = path.rsplit('/').next().unwrap_or(&path);
     if let Some(prefix) = pattern.strip_suffix("/**") {
         let prefix = prefix.trim_end_matches('/');
         return path == prefix || path.starts_with(&format!("{prefix}/"));
@@ -185,76 +158,61 @@ fn matches_pattern(pattern: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn budget() -> Budget {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect();
         Budget {
             max_manual_markdown_files: 2,
             max_manual_markdown_lines: 8,
-            exclude: vec!["docs/spec/av2/1.0.0/**".to_owned(), "LICENSE*".to_owned()],
-            allowed_manual_docs: vec!["README.md".to_owned(), "docs/README.md".to_owned()],
-            banned_paths: vec![
-                ".codex/skills/**".to_owned(),
-                "docs/archive/**".to_owned(),
-                "openspec/changes/archive/**".to_owned(),
-                "openspec/**".to_owned(),
-                "docs/**/*roadmap*.md".to_owned(),
-            ],
-            generated_status_docs: vec!["docs/feature-status.md".to_owned()],
+            exclude: s(&["docs/spec/av2/1.0.0/**", "LICENSE*"]),
+            allowed_manual_docs: s(&["README.md", "docs/README.md"]),
+            banned_paths: s(&[
+                ".codex/skills/**",
+                "docs/archive/**",
+                "openspec/changes/archive/**",
+                "openspec/**",
+                "docs/**/*roadmap*.md",
+            ]),
+            generated_status_docs: s(&["docs/feature-status.md"]),
         }
     }
+
     fn entry(path: &str, lines: usize) -> MarkdownEntry {
         MarkdownEntry {
             path: path.to_owned(),
             lines,
         }
     }
+
     #[test]
-    fn excludes_spec_legal_and_openspec_paths() {
-        let budget = budget();
-        for path in ["docs/spec/av2/1.0.0/index.md", "LICENSE.md"] {
-            assert!(matches_any(&budget.exclude, path));
-        }
-        assert!(!matches_any(
-            &budget.exclude,
-            "openspec/specs/process/spec.md"
-        ));
+    fn budget_exclusions_rejections_and_globs() {
+        let b = budget();
+        assert!(matches_any(&b.exclude, "docs/spec/av2/1.0.0/index.md"));
+        assert!(matches_any(&b.exclude, "LICENSE.md"));
+        assert!(!matches_any(&b.exclude, "openspec/specs/process/spec.md"));
         assert!(matches_any(
-            &budget.banned_paths,
+            &b.banned_paths,
             "openspec/specs/process/spec.md"
         ));
-    }
-    #[test]
-    fn rejects_unallowed_and_over_budget_manual_docs() {
-        let report = evaluate_doc_budget(
-            &budget(),
+
+        let over = evaluate_doc_budget(
+            &b,
             &[
                 entry("README.md", 4),
                 entry("docs/README.md", 4),
                 entry("docs/EXTRA.md", 1),
             ],
         );
-        assert!(
-            report
-                .problems
-                .iter()
-                .any(|problem| problem.contains("not in allowed_manual_docs"))
-        );
-        assert!(
-            report
-                .problems
-                .iter()
-                .any(|problem| problem.contains("manual markdown files exceed"))
-        );
-        assert!(
-            report
-                .problems
-                .iter()
-                .any(|problem| problem.contains("manual markdown lines exceed"))
-        );
-    }
-    #[test]
-    fn rejects_generated_status_and_banned_paths_even_when_excluded() {
-        let report = evaluate_doc_budget(
-            &budget(),
+        for needle in [
+            "not in allowed_manual_docs",
+            "manual markdown files exceed",
+            "manual markdown lines exceed",
+        ] {
+            assert!(over.problems.iter().any(|p| p.contains(needle)), "{needle}");
+        }
+
+        let banned = evaluate_doc_budget(
+            &b,
             &[
                 entry("docs/FEATURE-STATUS.md", 4),
                 entry("docs/ROADMAP.md", 4),
@@ -263,39 +221,44 @@ mod tests {
                 entry("openspec/changes/archive/old/proposal.md", 4),
             ],
         );
-        assert!(report.problems.len() >= 5, "{:?}", report.problems);
+        assert!(banned.problems.len() >= 5);
         assert!(
-            report
+            banned
                 .problems
                 .iter()
-                .any(|problem| problem.contains("generated status markdown"))
+                .any(|p| p.contains("generated status markdown"))
         );
         assert!(
-            report
+            banned
                 .problems
                 .iter()
-                .filter(|problem| problem.contains("banned documentation path"))
+                .filter(|p| p.contains("banned documentation path"))
                 .count()
                 >= 4
         );
-    }
-    #[test]
-    fn pattern_matching_handles_targeted_globs() {
-        assert!(matches_pattern(
-            "docs/spec/av2/1.0.0/**",
-            "docs/spec/av2/1.0.0/index.md"
-        ));
-        assert!(matches_pattern("LICENSE*", "LICENSE.md"));
-        assert!(matches_pattern("docs/**/*roadmap*.md", "docs/ROADMAP.md"));
-        assert!(matches_pattern("docs/archive/**", "docs/archive/a.md"));
-        assert!(matches_pattern(
-            "openspec/changes/archive/**",
-            "openspec/changes/archive/old/proposal.md"
-        ));
-        assert!(matches_pattern(
-            ".codex/skills/**",
-            ".codex/skills/splot-doc-audit/SKILL.md"
-        ));
-        assert!(!matches_pattern("docs/archive/**", "docs/ARCHITECTURE.md"));
+
+        for (pat, path, want) in [
+            (
+                "docs/spec/av2/1.0.0/**",
+                "docs/spec/av2/1.0.0/index.md",
+                true,
+            ),
+            ("LICENSE*", "LICENSE.md", true),
+            ("docs/**/*roadmap*.md", "docs/ROADMAP.md", true),
+            ("docs/archive/**", "docs/archive/a.md", true),
+            (
+                "openspec/changes/archive/**",
+                "openspec/changes/archive/old/proposal.md",
+                true,
+            ),
+            (
+                ".codex/skills/**",
+                ".codex/skills/splot-doc-audit/SKILL.md",
+                true,
+            ),
+            ("docs/archive/**", "docs/ARCHITECTURE.md", false),
+        ] {
+            assert_eq!(matches_pattern(pat, path), want, "{pat} vs {path}");
+        }
     }
 }

@@ -216,7 +216,7 @@ pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
         let mut color_info_present = false;
         let mut mlayer_info_idc = None;
         let mut local_reserved_2bits = None;
-        let mut payloads = Vec::with_capacity(usize::from(ops_cnt));
+        let mut payloads = Vec::new();
         if ops_cnt > 0 {
             priority = Some(sr.read_bits_u8("ops_priority", OPS_PRIORITY_BITS)?);
             intent = Some(sr.read_bits_u8("ops_intent", OPS_INTENT_BITS)?);
@@ -235,12 +235,9 @@ pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
                 color_info_present,
                 mlayer_info_idc,
             };
-            for index in 0..ops_cnt {
-                let payload = sr.in_loop_item("i", usize::from(index), |sr| {
-                    parse_operating_point_payload(sr, xlayer_id, index, &header)
-                })?;
-                payloads.push(payload);
-            }
+            payloads = sr.read_loop_vec("i", usize::from(ops_cnt), |sr, index| {
+                parse_operating_point_payload(sr, xlayer_id, index as u8, &header)
+            })?;
         } else {
             sr.absents("ops_cnt == 0", &["ops_priority", "ops_intent"]);
             sr.inferred_bools(
@@ -292,27 +289,18 @@ fn parse_operating_point_payload<O: SyntaxObserver>(
             OPS_INTENT_BITS,
             "!ops_intent_present_flag",
         )?;
-        let mut aggregate_info = None;
-        let mut local_ptl_info = None;
-        if flags.ptl_present {
-            if is_global {
-                aggregate_info = Some(parse_ops_aggregate_info(sr)?);
-            } else {
-                local_ptl_info = Some(parse_ops_seq_profile_tier_level_info(sr, xlayer_id)?);
-            }
-        }
-        let color_info = if flags.color_info_present {
-            Some(parse_ops_color_info(sr)?)
-        } else {
-            None
+        let (aggregate_info, local_ptl_info) = match (flags.ptl_present, is_global) {
+            (true, true) => (Some(parse_ops_aggregate_info(sr)?), None),
+            (true, false) => (
+                None,
+                Some(parse_ops_seq_profile_tier_level_info(sr, xlayer_id)?),
+            ),
+            (false, _) => (None, None),
         };
+        let color_info = sr.read_if(flags.color_info_present, parse_ops_color_info)?;
         let decoder_model_present =
             sr.read_flag("ops_decoder_model_info_for_this_op_present_flag")?;
-        let decoder_model_info = if decoder_model_present {
-            Some(parse_ops_decoder_model_info(sr)?)
-        } else {
-            None
-        };
+        let decoder_model_info = sr.read_if(decoder_model_present, parse_ops_decoder_model_info)?;
         let initial_display_delay_present =
             sr.read_flag("ops_initial_display_delay_present_flag")?;
         let initial_display_delay_minus_1 = sr.read_opt_bits_u8(
@@ -321,40 +309,30 @@ fn parse_operating_point_payload<O: SyntaxObserver>(
             OPS_INITIAL_DISPLAY_DELAY_BITS,
             "!ops_initial_display_delay_present_flag",
         )?;
-        let mut xlayer_map = None;
-        let mut xlayer_entries = Vec::new();
-        if is_global {
+        let (xlayer_map, xlayer_entries) = if is_global {
             let map = sr.read_bits("ops_xlayer_map", OPS_XLAYER_MAP_BITS)?;
-            xlayer_map = Some(map);
-            xlayer_entries.reserve((map & 0x7FFF_FFFF).count_ones() as usize);
-            for j in 0u8..31 {
-                if map & (1u32 << u32::from(j)) == 0 {
-                    continue;
-                }
+            let entries = sr.read_mask_vec("xlayer", map, 31, |sr, j| {
                 let entry_xlayer = ExtendedLayerId::from_bits(j);
-                let entry = sr.in_loop_item("xlayer", usize::from(j), |sr| {
-                    let ptl_info = if flags.ptl_present {
-                        Some(parse_ops_seq_profile_tier_level_info(sr, entry_xlayer)?)
-                    } else {
-                        None
-                    };
-                    let mlayer = parse_global_mlayer_source(sr, flags.mlayer_info_idc)?;
-                    Ok(OpsXlayerEntry {
-                        xlayer_id: entry_xlayer,
-                        ptl_info,
-                        mlayer,
-                    })
-                })?;
-                xlayer_entries.push(entry);
-            }
+                Ok(OpsXlayerEntry {
+                    xlayer_id: entry_xlayer,
+                    ptl_info: sr.read_if(flags.ptl_present, |sr| {
+                        parse_ops_seq_profile_tier_level_info(sr, entry_xlayer)
+                    })?,
+                    mlayer: parse_global_mlayer_source(sr, flags.mlayer_info_idc)?,
+                })
+            })?;
+            (Some(map), entries)
         } else {
             let mlayer = OpsMlayerSource::Explicit(parse_ops_mlayer_info(sr)?);
-            xlayer_entries.push(OpsXlayerEntry {
-                xlayer_id,
-                ptl_info: local_ptl_info,
-                mlayer,
-            });
-        }
+            (
+                None,
+                vec![OpsXlayerEntry {
+                    xlayer_id,
+                    ptl_info: local_ptl_info,
+                    mlayer,
+                }],
+            )
+        };
         sr.byte_align_zero()?;
         let consumed = sr.consumed_bits().saturating_sub(start_bits);
         let computed_size_bytes = u32::try_from(consumed / 8).unwrap_or(0);
@@ -462,30 +440,21 @@ fn parse_ops_color_info<O: SyntaxObserver>(
 ) -> Result<OpsColorInfo> {
     sr.in_struct("ops_color_info", Some("5.11.4"), |sr| {
         let color_description_idc = sr.read_rg("ops_color_description_idc", 2)?;
-        let (color_primaries, transfer_characteristics, matrix_coefficients) =
-            if color_description_idc == 0 {
-                (
-                    Some(sr.read_bits_u8("ops_color_primaries", 8)?),
-                    Some(sr.read_bits_u8("ops_transfer_characteristics", 8)?),
-                    Some(sr.read_bits_u8("ops_matrix_coefficients", 8)?),
-                )
-            } else {
-                sr.absents(
-                    "ops_color_description_idc != 0",
-                    &[
-                        "ops_color_primaries",
-                        "ops_transfer_characteristics",
-                        "ops_matrix_coefficients",
-                    ],
-                );
-                (None, None, None)
-            };
+        let primaries = sr.read_rgb_u8(
+            color_description_idc == 0,
+            "ops_color_description_idc != 0",
+            [
+                "ops_color_primaries",
+                "ops_transfer_characteristics",
+                "ops_matrix_coefficients",
+            ],
+        )?;
         let full_range_flag = sr.read_flag("ops_full_range_flag")?;
         Ok(OpsColorInfo {
             color_description_idc,
-            color_primaries,
-            transfer_characteristics,
-            matrix_coefficients,
+            color_primaries: primaries.map(|p| p.0),
+            transfer_characteristics: primaries.map(|p| p.1),
+            matrix_coefficients: primaries.map(|p| p.2),
             full_range_flag,
         })
     })
@@ -496,16 +465,9 @@ fn parse_ops_mlayer_info<O: SyntaxObserver>(
 ) -> Result<OpsMlayerInfo> {
     sr.in_struct("ops_mlayer_info", Some("5.11.5"), |sr| {
         let mlayer_map = sr.read_bits_u8("ops_mlayer_map", OPS_MLAYER_MAP_BITS)?;
-        let mut tlayer_maps = Vec::with_capacity(mlayer_map.count_ones() as usize);
-        for j in 0u8..8 {
-            if mlayer_map & (1u8 << j) == 0 {
-                continue;
-            }
-            let tlayer_map = sr.in_loop_item("mlayer", usize::from(j), |sr| {
-                sr.read_bits_u8("ops_tlayer_map", OPS_TLAYER_MAP_BITS)
-            })?;
-            tlayer_maps.push((j, tlayer_map));
-        }
+        let tlayer_maps = sr.read_mask_vec("mlayer", u32::from(mlayer_map), 8, |sr, j| {
+            Ok((j, sr.read_bits_u8("ops_tlayer_map", OPS_TLAYER_MAP_BITS)?))
+        })?;
         Ok(OpsMlayerInfo {
             mlayer_map,
             tlayer_maps,
@@ -516,211 +478,207 @@ fn parse_ops_mlayer_info<O: SyntaxObserver>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::span::ByteOffset;
-    use crate::test_bits::Bits;
+    use crate::test_bits::{Bits, bits_bytes, reader_at_zero, tbits};
     use crate::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
-    fn parse(bytes: &[u8], xlayer: ExtendedLayerId) -> Result<OperatingPointSet> {
-        let mut reader = BitReader::new(bytes, ByteOffset::new(0));
-        parse_operating_point_set(&mut reader, xlayer)
+
+    fn parse_ops(xlayer: ExtendedLayerId, f: impl FnOnce(&mut Bits)) -> Result<OperatingPointSet> {
+        parse_operating_point_set(&mut reader_at_zero(&bits_bytes(f)), xlayer)
     }
-    fn local_payload_body(mlayer_map: u8) -> (Bits, u32) {
+
+    fn with_one_payload(
+        ops_id: u32,
+        flags: &str,
+        tail2: u32,
+        size_delta: u32,
+        body_fn: impl FnOnce(&mut Bits),
+    ) -> Bits {
         let mut body = Bits::default();
-        crate::test_bits::tbits! { body; raw("00"), f(u32::from(mlayer_map), 8), align() }
-        let byte_len = (body.bit_len() / 8) as u32;
-        (body, byte_len)
+        body_fn(&mut body);
+        let len = (body.bit_len() / 8) as u32 + size_delta;
+        let mut b = Bits::default();
+        tbits! { b; bit(0), f(ops_id, 4), f(1, 3), f(0, 4), f(0, 7), raw(flags), f(tail2, 2), f(len, 8) }
+        b.append(&body);
+        b
     }
+
     #[test]
-    fn ops_reset_only_local() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(0), f(3, 4), f(0, 3) }
-        let data = bits.into_bytes();
-        let ops = parse(&data, ExtendedLayerId::from_bits(2)).unwrap();
-        assert!(!ops.reset_flag);
-        assert_eq!(ops.ops_id, 3);
-        assert_eq!(ops.ops_cnt, 0);
-        assert!(ops.payloads.is_empty());
-        assert!(ops.priority.is_none());
-        assert!(ops.local_reserved_2bits.is_none());
-        assert!(!ops.is_global());
-    }
-    #[test]
-    fn ops_global_one_payload_no_optional_fields() {
-        let mut payload = Bits::default();
-        crate::test_bits::tbits! { payload; raw("00"), f(0b1, 31), align() }
-        let payload_bytes = (payload.bit_len() / 8) as u32;
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(0), f(0, 4), f(1, 3), f(0, 4), f(0, 7) }
-        crate::test_bits::tbits! { bits; raw("000"), f(0, 2), f(payload_bytes, 8) }
-        bits.append(&payload);
-        let data = bits.into_bytes();
-        let ops = parse(&data, GLOBAL_XLAYER_ID).unwrap();
-        assert!(ops.is_global());
-        assert_eq!(ops.ops_cnt, 1);
-        assert_eq!(ops.mlayer_info_idc, Some(0));
-        assert_eq!(ops.payloads.len(), 1);
-        let payload = &ops.payloads[0];
-        assert_eq!(payload.xlayer_map, Some(0b1));
-        assert_eq!(payload.xlayer_entries.len(), 1);
+    fn ops_global_local_payload_and_error_cases() {
+        let ops = parse_ops(ExtendedLayerId::from_bits(2), |b| {
+            tbits! { b; bit(0), f(3, 4), f(0, 3) }
+        })
+        .unwrap();
         assert_eq!(
-            payload.xlayer_entries[0].xlayer_id,
+            (ops.reset_flag, ops.ops_id, ops.ops_cnt, ops.is_global()),
+            (false, 3, 0, false)
+        );
+        assert!(
+            ops.payloads.is_empty() && ops.priority.is_none() && ops.local_reserved_2bits.is_none()
+        );
+
+        let g_min = with_one_payload(0, "000", 0, 0, |p| {
+            tbits! { p; raw("00"), f(0b1, 31), align() }
+        });
+        let ops =
+            parse_operating_point_set(&mut reader_at_zero(&g_min.into_bytes()), GLOBAL_XLAYER_ID)
+                .unwrap();
+        let p0 = &ops.payloads[0];
+        assert_eq!(
+            (
+                ops.is_global(),
+                ops.ops_cnt,
+                ops.mlayer_info_idc,
+                p0.xlayer_map,
+                p0.xlayer_entries.len(),
+                p0.has_size_mismatch()
+            ),
+            (true, 1, Some(0), Some(0b1), 1, false)
+        );
+        assert_eq!(
+            p0.xlayer_entries[0].xlayer_id,
             ExtendedLayerId::from_bits(0)
         );
         assert!(matches!(
-            payload.xlayer_entries[0].mlayer,
+            p0.xlayer_entries[0].mlayer,
             OpsMlayerSource::Absent
         ));
-        assert!(!payload.has_size_mismatch());
-    }
-    #[test]
-    fn ops_local_reserved_bits_nonzero_is_preserved_for_validator() {
-        let (body, body_len) = local_payload_body(0);
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(0), f(1, 4), f(1, 3), f(0, 4), f(0, 7) }
-        crate::test_bits::tbits! { bits; raw("000"), f(0b10, 2), f(body_len, 8) }
-        bits.append(&body);
-        let data = bits.into_bytes();
-        let ops = parse(&data, ExtendedLayerId::from_bits(4)).unwrap();
-        assert_eq!(ops.local_reserved_2bits, Some(0b10));
-        assert!(ops.has_nonzero_local_reserved_bits());
-        assert!(!ops.has_reserved_mlayer_info_idc());
-    }
-    #[test]
-    fn ops_mlayer_info_idc_reserved_is_preserved_for_validator() {
-        let mut payload = Bits::default();
-        crate::test_bits::tbits! { payload; raw("00"), f(0b1, 31), align() }
-        let payload_bytes = (payload.bit_len() / 8) as u32;
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(0), f(0, 4), f(1, 3), f(0, 4), f(0, 7) }
-        crate::test_bits::tbits! { bits; raw("000"), f(3, 2), f(payload_bytes, 8) }
-        bits.append(&payload);
-        let data = bits.into_bytes();
-        let ops = parse(&data, GLOBAL_XLAYER_ID).unwrap();
-        assert_eq!(ops.mlayer_info_idc, Some(3));
-        assert!(ops.has_reserved_mlayer_info_idc());
+
+        let loc_res = with_one_payload(1, "000", 0b10, 0, |p| {
+            tbits! { p; raw("00"), f(0, 8), align() }
+        });
+        let ops = parse_operating_point_set(
+            &mut reader_at_zero(&loc_res.into_bytes()),
+            ExtendedLayerId::from_bits(4),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                ops.local_reserved_2bits,
+                ops.has_nonzero_local_reserved_bits(),
+                ops.has_reserved_mlayer_info_idc()
+            ),
+            (Some(0b10), true, false)
+        );
+
+        let g_res = with_one_payload(0, "000", 3, 0, |p| {
+            tbits! { p; raw("00"), f(0b1, 31), align() }
+        });
+        let ops =
+            parse_operating_point_set(&mut reader_at_zero(&g_res.into_bytes()), GLOBAL_XLAYER_ID)
+                .unwrap();
+        assert_eq!(
+            (ops.mlayer_info_idc, ops.has_reserved_mlayer_info_idc()),
+            (Some(3), true)
+        );
         assert!(matches!(
             ops.payloads[0].xlayer_entries[0].mlayer,
             OpsMlayerSource::Absent
         ));
-    }
-    #[test]
-    fn ops_payload_size_mismatch_is_detected() {
-        let (body, body_len) = local_payload_body(0);
-        let declared = body_len + 1; // deliberately wrong ops_data_size
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(0), f(0, 4), f(1, 3), f(0, 4), f(0, 7) }
-        crate::test_bits::tbits! { bits; raw("000"), f(0, 2), f(declared, 8) }
-        bits.append(&body);
-        let data = bits.into_bytes();
-        let ops = parse(&data, ExtendedLayerId::from_bits(1)).unwrap();
-        let payload = &ops.payloads[0];
-        assert_eq!(payload.declared_size_bytes, declared);
-        assert_eq!(payload.computed_size_bytes, body_len);
-        assert!(payload.has_size_mismatch());
-    }
-    #[test]
-    fn ops_ptl_reserved_bits_nonzero_is_detected() {
-        let mut body = Bits::default();
-        crate::test_bits::tbits! { body; f(0, 5), f(0, 5), bit(0), f(0, 3), f(0b01, 2) }
-        crate::test_bits::tbits! { body; raw("00"), f(0, 8), align() }
-        let body_len = (body.bit_len() / 8) as u32;
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(0), f(0, 4), f(1, 3), f(0, 4), f(0, 7) }
-        crate::test_bits::tbits! { bits; raw("010"), f(0, 2), f(body_len, 8) }
-        bits.append(&body);
-        let data = bits.into_bytes();
-        let ops = parse(&data, ExtendedLayerId::from_bits(2)).unwrap();
-        let entry = &ops.payloads[0].xlayer_entries[0];
-        let ptl = entry.ptl_info.as_ref().expect("local ptl info present");
-        assert_eq!(ptl.reserved_2bits, 0b01);
-        assert_eq!(ptl.target_xlayer_id, ExtendedLayerId::from_bits(2));
-    }
-    #[test]
-    fn ops_inherited_op_index_out_of_range_is_detected() {
-        let mut payload = Bits::default();
-        crate::test_bits::tbits! { payload; raw("00"), f(0b11, 31), bit(1), f(0, 8), bit(0) }
-        crate::test_bits::tbits! { payload; f(0, 4), f(5, 3), align() }
-        let payload_bytes = (payload.bit_len() / 8) as u32;
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(0), f(0, 4), f(1, 3), f(0, 4), f(0, 7) }
-        crate::test_bits::tbits! { bits; raw("000"), f(2, 2), f(payload_bytes, 8) }
-        bits.append(&payload);
-        let data = bits.into_bytes();
-        let ops = parse(&data, GLOBAL_XLAYER_ID).unwrap();
-        let entries = &ops.payloads[0].xlayer_entries;
-        assert_eq!(entries.len(), 2);
-        assert!(matches!(entries[0].mlayer, OpsMlayerSource::Explicit(_)));
-        match entries[1].mlayer {
-            OpsMlayerSource::Inherited {
-                embedded_ops_id,
-                embedded_op_index,
-            } => {
-                assert_eq!(embedded_ops_id, 0);
-                assert_eq!(embedded_op_index, 5);
-                assert!(u32::from(embedded_op_index) >= u32::from(ops.ops_cnt));
-            }
-            _ => panic!("expected inherited mlayer source"),
-        }
-    }
-    #[test]
-    fn ops_local_color_and_decoder_model_info_parse() {
-        let mut body = Bits::default();
-        crate::test_bits::tbits! { body; rg(0, 2), f(1, 8), f(13, 8), f(6, 8), raw("11") }
-        crate::test_bits::tbits! { body; uvlc(10), uvlc(20), raw("11"), f(3, 4), f(0b1, 8) }
-        crate::test_bits::tbits! { body; f(0b101, 4), align() }
-        let body_len = (body.bit_len() / 8) as u32;
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(0), f(2, 4), f(1, 3), f(0, 4), f(0, 7) }
-        crate::test_bits::tbits! { bits; raw("001"), f(0, 2), f(body_len, 8) }
-        bits.append(&body);
-        let data = bits.into_bytes();
-        let ops = parse(&data, ExtendedLayerId::from_bits(1)).unwrap();
-        let payload = &ops.payloads[0];
-        assert!(!payload.has_size_mismatch());
-        let color = payload.color_info.as_ref().expect("color info present");
-        assert_eq!(color.color_description_idc, 0);
-        assert_eq!(color.color_primaries, Some(1));
-        assert_eq!(color.transfer_characteristics, Some(13));
-        assert_eq!(color.matrix_coefficients, Some(6));
-        assert!(color.full_range_flag);
-        let dm = payload
-            .decoder_model_info
-            .as_ref()
-            .expect("decoder model info present");
-        assert_eq!(dm.decoder_buffer_delay, 10);
-        assert_eq!(dm.encoder_buffer_delay, 20);
-        assert!(dm.low_delay_mode_flag);
-        assert_eq!(payload.initial_display_delay_minus_1, Some(3));
-        let OpsMlayerSource::Explicit(mlayer) = &payload.xlayer_entries[0].mlayer else {
-            panic!("expected explicit local mlayer info");
+
+        let mismatch = with_one_payload(0, "000", 0, 1, |p| {
+            tbits! { p; raw("00"), f(0, 8), align() }
+        });
+        let ops = parse_operating_point_set(
+            &mut reader_at_zero(&mismatch.into_bytes()),
+            ExtendedLayerId::from_bits(1),
+        )
+        .unwrap();
+        let pm = &ops.payloads[0];
+        assert_eq!(
+            (
+                pm.declared_size_bytes,
+                pm.computed_size_bytes,
+                pm.has_size_mismatch()
+            ),
+            (pm.computed_size_bytes + 1, pm.computed_size_bytes, true)
+        );
+
+        let ptl_res = with_one_payload(0, "010", 0, 0, |p| {
+            tbits! { p; f(0, 5), f(0, 5), bit(0), f(0, 3), f(0b01, 2), raw("00"), f(0, 8), align() }
+        });
+        let ops = parse_operating_point_set(
+            &mut reader_at_zero(&ptl_res.into_bytes()),
+            ExtendedLayerId::from_bits(2),
+        )
+        .unwrap();
+        let ptl = ops.payloads[0].xlayer_entries[0].ptl_info.as_ref().unwrap();
+        assert_eq!(
+            (ptl.reserved_2bits, ptl.target_xlayer_id),
+            (0b01, ExtendedLayerId::from_bits(2))
+        );
+
+        let inherited = with_one_payload(0, "000", 2, 0, |p| {
+            tbits! { p; raw("00"), f(0b11, 31), bit(1), f(0, 8), bit(0), f(0, 4), f(5, 3), align() }
+        });
+        let ops = parse_operating_point_set(
+            &mut reader_at_zero(&inherited.into_bytes()),
+            GLOBAL_XLAYER_ID,
+        )
+        .unwrap();
+        let es = &ops.payloads[0].xlayer_entries;
+        assert!(es.len() == 2 && matches!(es[0].mlayer, OpsMlayerSource::Explicit(_)));
+        assert!(
+            matches!(es[1].mlayer, OpsMlayerSource::Inherited { embedded_ops_id: 0, embedded_op_index: 5 } if 5 >= ops.ops_cnt)
+        );
+
+        let rich = with_one_payload(2, "001", 0, 0, |p| {
+            tbits! { p; rg(0, 2), f(1, 8), f(13, 8), f(6, 8), raw("11"), uvlc(10), uvlc(20), raw("11"), f(3, 4), f(0b1, 8), f(0b101, 4), align() }
+        });
+        let ops = parse_operating_point_set(
+            &mut reader_at_zero(&rich.into_bytes()),
+            ExtendedLayerId::from_bits(1),
+        )
+        .unwrap();
+        let pr = &ops.payloads[0];
+        let c = pr.color_info.as_ref().unwrap();
+        let dm = pr.decoder_model_info.as_ref().unwrap();
+        assert_eq!(
+            (
+                pr.has_size_mismatch(),
+                c.color_description_idc,
+                c.color_primaries,
+                c.transfer_characteristics,
+                c.matrix_coefficients,
+                c.full_range_flag
+            ),
+            (false, 0, Some(1), Some(13), Some(6), true)
+        );
+        assert_eq!(
+            (
+                dm.decoder_buffer_delay,
+                dm.encoder_buffer_delay,
+                dm.low_delay_mode_flag,
+                pr.initial_display_delay_minus_1
+            ),
+            (10, 20, true, Some(3))
+        );
+        let OpsMlayerSource::Explicit(ml) = &pr.xlayer_entries[0].mlayer else {
+            panic!("explicit")
         };
-        assert_eq!(mlayer.mlayer_map, 0b1);
-        assert_eq!(mlayer.tlayer_maps, vec![(0, 0b101)]);
-    }
-    #[test]
-    fn truncated_input_is_error_not_panic() {
-        let mut bits = Bits::default();
-        crate::test_bits::tbits! { bits; bit(0), f(0, 4) }
-        bits.f(1, 3);
-        let data = bits.into_bytes();
-        assert!(parse(&data, ExtendedLayerId::from_bits(0)).is_err());
+        assert_eq!(
+            (ml.mlayer_map, ml.tlayer_maps.as_slice()),
+            (1, &[(0, 0b101)][..])
+        );
+
+        assert!(
+            parse_ops(ExtendedLayerId::from_bits(0), |b| {
+                tbits! { b; bit(0), f(0, 4), f(1, 3) }
+            })
+            .is_err()
+        );
     }
 }
 
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::span::ByteOffset;
+    use crate::test_bits::reader_at_zero;
     use crate::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
     use proptest::prelude::*;
     proptest! {
         #[test]
-        fn operating_point_set_parser_never_panics(
-            data in proptest::collection::vec(any::<u8>(), 0..256),
-        ) {
-            let mut global = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_operating_point_set(&mut global, GLOBAL_XLAYER_ID);
-            let mut local = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_operating_point_set(&mut local, ExtendedLayerId::from_bits(2));
+        fn operating_point_set_parser_never_panics(data in proptest::collection::vec(any::<u8>(), 0..256)) {
+            let _ = parse_operating_point_set(&mut reader_at_zero(&data), GLOBAL_XLAYER_ID);
+            let _ = parse_operating_point_set(&mut reader_at_zero(&data), ExtendedLayerId::from_bits(2));
         }
     }
 }

@@ -21,6 +21,23 @@ pub(in crate::validator::tests) struct GlobalPtl {
     pub(in crate::validator::tests) max_mlayer_count: u32,
 }
 
+fn agg(c: u32, l: u32, t: u8, i: u32) -> AggInfo {
+    AggInfo {
+        config_idc: c,
+        aggregate_level_idx: l,
+        max_tier_flag: t,
+        max_interop: i,
+    }
+}
+fn gptl(p: u32, l: u32, t: u8, m: u32) -> GlobalPtl {
+    GlobalPtl {
+        seq_profile_idc: p,
+        max_level_idx: l,
+        tier_flag: t,
+        max_mlayer_count: m,
+    }
+}
+
 pub(in crate::validator::tests) fn global_lcr_obu_agreement(
     global_id: u32,
     xlayer_map: u32,
@@ -28,30 +45,18 @@ pub(in crate::validator::tests) fn global_lcr_obu_agreement(
     ptls: Option<&[GlobalPtl]>,
     doh_constraint_flag: bool,
 ) -> Vec<u8> {
-    let mut bits = Bits::default();
-    crate::validator::tests::fixtures::tbits! { bits; f(global_id, 3), f(xlayer_map, 31) }
-    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(agg.is_some())) }
-    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(ptls.is_some())) }
-    crate::validator::tests::fixtures::tbits! { bits; zeros(10) }
-    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(doh_constraint_flag)) }
-    crate::validator::tests::fixtures::tbits! { bits; zeros(9) }
-    if let Some(agg) = agg {
-        crate::validator::tests::fixtures::tbits! { bits; f(agg.config_idc, 6) }
-        crate::validator::tests::fixtures::tbits! { bits; f(agg.aggregate_level_idx, 5) }
-        crate::validator::tests::fixtures::tbits! { bits; bit(agg.max_tier_flag) }
-        crate::validator::tests::fixtures::tbits! { bits; f(agg.max_interop, 4) }
+    let mut b = Bits::default();
+    tbits! { b; f(global_id, 3), f(xlayer_map, 31), bit(u8::from(agg.is_some())), bit(u8::from(ptls.is_some())), zeros(10), bit(u8::from(doh_constraint_flag)), zeros(9) }
+    if let Some(a) = agg {
+        tbits! { b; f(a.config_idc, 6), f(a.aggregate_level_idx, 5), bit(a.max_tier_flag), f(a.max_interop, 4) }
     }
     if let Some(ptls) = ptls {
-        for ptl in ptls {
-            crate::validator::tests::fixtures::tbits! { bits; f(ptl.seq_profile_idc, 5) }
-            crate::validator::tests::fixtures::tbits! { bits; f(ptl.max_level_idx, 5) }
-            crate::validator::tests::fixtures::tbits! { bits; bit(ptl.tier_flag) }
-            crate::validator::tests::fixtures::tbits! { bits; f(ptl.max_mlayer_count, 3) }
-            crate::validator::tests::fixtures::tbits! { bits; f(0, 2) }
+        for p in ptls {
+            tbits! { b; f(p.seq_profile_idc, 5), f(p.max_level_idx, 5), bit(p.tier_flag), f(p.max_mlayer_count, 3), f(0, 2) }
         }
     }
-    extensible_obu_tail(&mut bits);
-    annex_b_obu_with_header(&layer_obu_header(16, 0, 0, 31), &bits.into_bytes())
+    extensible_obu_tail(&mut b);
+    annex_b_obu_with_header(&layer_obu_header(16, 0, 0, 31), &b.into_bytes())
 }
 
 pub(in crate::validator::tests) fn seq_header_payload_lcr_ref(
@@ -63,24 +68,21 @@ pub(in crate::validator::tests) fn seq_header_payload_lcr_ref(
     seq_lcr_id: u32,
     max_mlayer_id: u32,
 ) -> Vec<u8> {
-    let mut bits = Bits::default();
-    crate::validator::tests::fixtures::tbits! { bits; uvlc(seq_header_id), f(profile_idc, 5) }
-    crate::validator::tests::fixtures::tbits! { bits; bit(0), f(level_idx, 5) }
+    let mut b = Bits::default();
+    tbits! { b; uvlc(seq_header_id), f(profile_idc, 5), bit(0), f(level_idx, 5) }
     if level_idx > 3 {
-        bits.bit(u8::from(tier_high));
+        b.bit(u8::from(tier_high));
     }
-    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), uvlc(0), f(seq_lcr_id, 3) }
-    crate::validator::tests::fixtures::tbits! { bits; zeros(3), f(max_mlayer_id, 3) }
+    tbits! { b; uvlc(0), uvlc(0), f(seq_lcr_id, 3), zeros(3), f(max_mlayer_id, 3) }
     if max_mlayer_id > 0 {
-        bits.f(max_mlayer_id, ceil_log2_u32(max_mlayer_id + 1));
+        b.f(max_mlayer_id, ceil_log2_u32(max_mlayer_id + 1));
     }
-    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(monotonic)), f(3, 4) }
-    crate::validator::tests::fixtures::tbits! { bits; f(3, 4), f(15, 4), f(7, 4), zeros(3) }
+    tbits! { b; bit(u8::from(monotonic)), f(3, 4), f(3, 4), f(15, 4), f(7, 4), zeros(3) }
     if max_mlayer_id > 0 {
-        bits.bit(0);
+        b.bit(0);
     }
-    append_non_single_child_configs(&mut bits);
-    bits.into_bytes()
+    append_non_single_child_configs(&mut b);
+    b.into_bytes()
 }
 
 pub(in crate::validator::tests) fn seq_header_obu_lcr_ref(
@@ -90,16 +92,22 @@ pub(in crate::validator::tests) fn seq_header_obu_lcr_ref(
     monotonic: bool,
     seq_lcr_id: u32,
 ) -> Vec<u8> {
-    let payload = seq_header_payload_lcr_ref(
-        seq_header_id,
-        profile_idc,
-        0,
-        false,
-        monotonic,
-        seq_lcr_id,
-        0,
-    );
-    sequence_obu(xlayer, &payload)
+    sequence_obu(
+        xlayer,
+        &seq_header_payload_lcr_ref(
+            seq_header_id,
+            profile_idc,
+            0,
+            false,
+            monotonic,
+            seq_lcr_id,
+            0,
+        ),
+    )
+}
+
+fn clk_x(x: u8, seq: u32) -> Vec<u8> {
+    frame_obu_direct_seq_ref_layer(4, 0, 0, x, seq)
 }
 
 pub(in crate::validator::tests) fn lcr_msdo_stream(
@@ -109,273 +117,254 @@ pub(in crate::validator::tests) fn lcr_msdo_stream(
     agg: Option<AggInfo>,
     ptls: Option<&[GlobalPtl]>,
     global_doh: bool,
-    msdo: Vec<u8>,
+    msdo: impl AsRef<[u8]>,
 ) -> Vec<u8> {
-    let global = global_lcr_obu_agreement(global_id, global_xlayer_map, agg, ptls, global_doh);
-    let headers_and_frames = {
-        let mut d = global;
-        d.extend(seq_header_obu_lcr_ref(0, 0, 0, true, global_id));
-        d.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0));
-        d.extend(seq_header_obu_lcr_ref(1, 1, 0, true, global_id));
-        d.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1));
-        d
-    };
-    let mut data = temporal_delimiter_obu();
+    let body = obus![
+        global_lcr_obu_agreement(global_id, global_xlayer_map, agg, ptls, global_doh),
+        seq_header_obu_lcr_ref(0, 0, 0, true, global_id),
+        clk_x(0, 0),
+        seq_header_obu_lcr_ref(1, 1, 0, true, global_id),
+        clk_x(1, 1)
+    ];
     if msdo_first {
-        data.extend(msdo);
-        data.extend(headers_and_frames);
+        obus![td(), msdo, body]
     } else {
-        data.extend(headers_and_frames);
-        data.extend(msdo);
+        obus![td(), body, msdo]
     }
-    data
 }
+
+const SUB01: &[(u32, u32, u32, u32)] = &[(0, 0, 0, 0), (1, 0, 0, 0)];
 
 #[test]
 fn lcr_msdo_cmvs_batch_1() {
-    {
-        for msdo_first in [true, false] {
-            let msdo = msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]);
-            let data = lcr_msdo_stream(msdo_first, 1, 0b111, None, None, false, msdo);
-            assert_err_sec(&validate(&data), "lcr/msdo-stream-count-mismatch", "6.8.2");
-        }
-    }
-    {
-        {
-            let msdo = msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]);
-            let data = lcr_msdo_stream(true, 1, 0b11, None, None, false, msdo);
-            assert_no_err(&validate(&data), "lcr/msdo-stream-count-mismatch");
-        }
-        {
-            let msdo = msdo_obu_configured(31, false, &[(0, 0, 0, 0), (2, 0, 0, 0)]);
-            let data = lcr_msdo_stream(true, 1, 0b11, None, None, false, msdo);
-            assert_err_sec(&validate(&data), "lcr/msdo-sub-xlayer-not-in-lcr", "6.8.2");
-        }
-        {
-            let msdo = msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]);
-            let data = lcr_msdo_stream(true, 1, 0b11, None, None, false, msdo);
-            assert_no_err(&validate(&data), "lcr/msdo-sub-xlayer-not-in-lcr");
-        }
-    }
-    {
-        let agg = AggInfo {
-            config_idc: 0,
-            aggregate_level_idx: 5,
-            max_tier_flag: 1,
-            max_interop: 0,
-        };
-        let msdo = msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]);
-        let data = lcr_msdo_stream(true, 1, 0b11, Some(agg), None, false, msdo);
-        let report = validate(&data);
-        assert!(
-            report.errors().any(|d| {
-                d.rule_id == "lcr/msdo-aggregate-mismatch"
-                    && d.spec_section.as_deref() == Some("6.8.2")
-                    && d.message.contains("multistream_level_idx")
-            }),
-            "an aggregate level mismatch must fire; report was: {report}"
+    for msdo_first in [true, false] {
+        let d = lcr_msdo_stream(
+            msdo_first,
+            1,
+            0b111,
+            None,
+            None,
+            false,
+            msdo_obu_configured(31, false, SUB01),
         );
-        assert_err_msg(&report, "lcr/msdo-aggregate-mismatch", "multistream_tier");
+        check_sec(&d, "lcr/msdo-stream-count-mismatch", "6.8.2");
     }
-    {
-        let agg = AggInfo {
-            config_idc: 0,
-            aggregate_level_idx: 0,
-            max_tier_flag: 0,
-            max_interop: 0,
-        };
-        let msdo = msdo_obu_configured(4, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]);
-        let data = lcr_msdo_stream(true, 1, 0b11, Some(agg), None, false, msdo);
-        let report = validate(&data);
-        assert_err_msg(&report, "lcr/msdo-aggregate-mismatch", "lcr_config_idc");
-        assert_err_msg(
-            &report,
-            "lcr/msdo-aggregate-mismatch",
-            "interoperability point",
+    let ok01 = lcr_msdo_stream(
+        true,
+        1,
+        0b11,
+        None,
+        None,
+        false,
+        msdo_obu_configured(31, false, SUB01),
+    );
+    assert_no_errs(
+        &validate(&ok01),
+        &[
+            "lcr/msdo-stream-count-mismatch",
+            "lcr/msdo-sub-xlayer-not-in-lcr",
+        ],
+    );
+    check_sec(
+        &lcr_msdo_stream(
+            true,
+            1,
+            0b11,
+            None,
+            None,
+            false,
+            msdo_obu_configured(31, false, &[(0, 0, 0, 0), (2, 0, 0, 0)]),
+        ),
+        "lcr/msdo-sub-xlayer-not-in-lcr",
+        "6.8.2",
+    );
+    let r = validate(&lcr_msdo_stream(
+        true,
+        1,
+        0b11,
+        Some(agg(0, 5, 1, 0)),
+        None,
+        false,
+        msdo_obu_configured(0, false, SUB01),
+    ));
+    assert_err_sec(&r, "lcr/msdo-aggregate-mismatch", "6.8.2");
+    assert_err_msg(&r, "lcr/msdo-aggregate-mismatch", "multistream_level_idx");
+    assert_err_msg(&r, "lcr/msdo-aggregate-mismatch", "multistream_tier");
+
+    let r2 = validate(&lcr_msdo_stream(
+        true,
+        1,
+        0b11,
+        Some(agg(0, 0, 0, 0)),
+        None,
+        false,
+        msdo_obu_configured(4, false, SUB01),
+    ));
+    assert_err_msg(&r2, "lcr/msdo-aggregate-mismatch", "lcr_config_idc");
+    assert_err_msg(&r2, "lcr/msdo-aggregate-mismatch", "interoperability point");
+
+    check_ok(
+        &lcr_msdo_stream(
+            true,
+            1,
+            0b11,
+            Some(agg(0, 0, 0, 0)),
+            None,
+            false,
+            msdo_obu_configured(0, false, SUB01),
+        ),
+        "lcr/msdo-aggregate-mismatch",
+    );
+
+    let sub_l4 = &[(0, 0, 0, 0), (1, 0, 4, 0)];
+    let bad_ptls = [gptl(0, 0, 0, 0), gptl(0, 7, 0, 0)];
+    for msdo_first in [true, false] {
+        check_sec(
+            &lcr_msdo_stream(
+                msdo_first,
+                1,
+                0b11,
+                None,
+                Some(&bad_ptls),
+                false,
+                msdo_obu_configured(31, false, sub_l4),
+            ),
+            "lcr/msdo-substream-ptl-mismatch",
+            "6.8.2",
         );
     }
-    {
-        let agg = AggInfo {
-            config_idc: 0,
-            aggregate_level_idx: 0,
-            max_tier_flag: 0,
-            max_interop: 0,
-        };
-        let msdo = msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]);
-        let data = lcr_msdo_stream(true, 1, 0b11, Some(agg), None, false, msdo);
-        assert_no_err(&validate(&data), "lcr/msdo-aggregate-mismatch");
-    }
-    {
-        let ptls = [
-            GlobalPtl {
-                seq_profile_idc: 0,
-                max_level_idx: 0,
-                tier_flag: 0,
-                max_mlayer_count: 0,
-            },
-            GlobalPtl {
-                seq_profile_idc: 0,
-                max_level_idx: 7,
-                tier_flag: 0,
-                max_mlayer_count: 0,
-            },
-        ];
-        for msdo_first in [true, false] {
-            let msdo = msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 4, 0)]);
-            let data = lcr_msdo_stream(msdo_first, 1, 0b11, None, Some(&ptls), false, msdo);
-            assert_err_sec(&validate(&data), "lcr/msdo-substream-ptl-mismatch", "6.8.2");
-        }
-    }
-    {
-        let ptls = [
-            GlobalPtl {
-                seq_profile_idc: 0,
-                max_level_idx: 0,
-                tier_flag: 0,
-                max_mlayer_count: 0,
-            },
-            GlobalPtl {
-                seq_profile_idc: 0,
-                max_level_idx: 4,
-                tier_flag: 0,
-                max_mlayer_count: 0,
-            },
-        ];
-        let msdo = msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 4, 0)]);
-        let data = lcr_msdo_stream(true, 1, 0b11, None, Some(&ptls), false, msdo);
-        assert_no_err(&validate(&data), "lcr/msdo-substream-ptl-mismatch");
-    }
+    let ok_ptls = [gptl(0, 0, 0, 0), gptl(0, 4, 0, 0)];
+    check_ok(
+        &lcr_msdo_stream(
+            true,
+            1,
+            0b11,
+            None,
+            Some(&ok_ptls),
+            false,
+            msdo_obu_configured(31, false, sub_l4),
+        ),
+        "lcr/msdo-substream-ptl-mismatch",
+    );
 }
 
 #[test]
 fn lcr_msdo_cmvs_cases_2() {
-    {
-        let msdo = msdo_obu_configured(31, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]);
-        let data = lcr_msdo_stream(true, 1, 0b11, None, None, false, msdo);
-        let report = validate(&data);
-        assert_err_sec(&report, "lcr/msdo-doh-flag-mismatch", "6.8.2");
-    }
-    {
-        let msdo = msdo_obu_configured(31, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]);
-        let data = lcr_msdo_stream(true, 1, 0b11, None, None, true, msdo);
-        assert_no_err(&validate(&data), "lcr/msdo-doh-flag-mismatch");
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b111, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            global,
-            seq_header_obu_lcr_ref(0, 0, 0, true, 0),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 0),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1)
-        ];
-        let report = validate(&data);
-        assert!(
-            !report.errors().any(|d| d.rule_id.starts_with("lcr/msdo-")),
-            "an unactivated global LCR triggers no § 6.8.2 agreement diagnostic; report: {report}"
-        );
-    }
+    check_sec(
+        &lcr_msdo_stream(
+            true,
+            1,
+            0b11,
+            None,
+            None,
+            false,
+            msdo_obu_configured(31, true, SUB01),
+        ),
+        "lcr/msdo-doh-flag-mismatch",
+        "6.8.2",
+    );
+    check_ok(
+        &lcr_msdo_stream(
+            true,
+            1,
+            0b11,
+            None,
+            None,
+            true,
+            msdo_obu_configured(31, true, SUB01),
+        ),
+        "lcr/msdo-doh-flag-mismatch",
+    );
+    let data = obus![
+        td(),
+        msdo_obu_configured(31, true, SUB01),
+        global_lcr_obu_agreement(1, 0b111, None, None, false),
+        seq_header_obu_lcr_ref(0, 0, 0, true, 0),
+        clk_x(0, 0),
+        seq_header_obu_lcr_ref(1, 1, 0, true, 0),
+        clk_x(1, 1)
+    ];
+    assert!(
+        !validate(&data)
+            .errors()
+            .any(|d| d.rule_id.starts_with("lcr/msdo-"))
+    );
 }
 
 #[test]
 fn lcr_msdo_cmvs_batch_2() {
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
+    for doh in [false, true] {
         let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)],),
-            global,
+            td(),
+            msdo_obu_configured(31, doh, SUB01),
+            global_lcr_obu_agreement(1, 0b11, None, None, doh),
             seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
+            clk_x(0, 0),
             seq_header_obu_lcr_ref(1, 1, 0, false, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1)
+            clk_x(1, 1)
         ];
-        assert_err_sec(&validate(&data), "lcr/doh-constraint-required", "6.8.2");
+        if doh {
+            check_ok(&data, "lcr/doh-constraint-required");
+        } else {
+            check_sec(&data, "lcr/doh-constraint-required", "6.8.2");
+        }
     }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, true);
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            global,
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, false, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1)
-        ];
-        assert_no_err(&validate(&data), "lcr/doh-constraint-required");
-    }
-    {
-        let msdo = msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]);
-        let data = lcr_msdo_stream(true, 1, 0b111, None, None, false, msdo);
-        let options = ext_hls_seq(0);
-        let report = validate_opts(&data, &options);
-        assert!(
-            !report.errors().any(|d| d.rule_id.starts_with("lcr/msdo-")),
-            "external HLS suppresses the § 6.8.2 agreement; report was: {report}"
-        );
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-            global,
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1),
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0), (2, 0, 0, 0)],),
-            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1),
-            temporal_delimiter_obu()
-        ];
-        let report = validate(&data);
-        assert!(
-            !report.errors().any(|d| d.rule_id.starts_with("lcr/msdo-")),
-            "a global LCR absent from this CMVS must not be evaluated against its MSDO; \
-         report was: {report}"
-        );
-    }
+    let ext_d = lcr_msdo_stream(
+        true,
+        1,
+        0b111,
+        None,
+        None,
+        false,
+        msdo_obu_configured(31, false, SUB01),
+    );
+    assert!(
+        !validate_opts(&ext_d, &ext_hls_seq(0))
+            .errors()
+            .any(|d| d.rule_id.starts_with("lcr/msdo-"))
+    );
+
+    let data = obus![
+        td(),
+        msdo_obu_configured(0, false, SUB01),
+        global_lcr_obu_agreement(1, 0b11, None, None, false),
+        seq_header_obu_lcr_ref(0, 0, 0, true, 1),
+        clk_x(0, 0),
+        seq_header_obu_lcr_ref(1, 1, 0, true, 1),
+        clk_x(1, 1),
+        td(),
+        msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0), (2, 0, 0, 0)]),
+        seq_header_obu_lcr_ref(0, 0, 0, true, 1),
+        clk_x(0, 0),
+        seq_header_obu_lcr_ref(1, 1, 0, true, 1),
+        clk_x(1, 1),
+        td()
+    ];
+    assert!(
+        !validate(&data)
+            .errors()
+            .any(|d| d.rule_id.starts_with("lcr/msdo-"))
+    );
 }
 
 #[test]
 fn lcr_msdo_agreement_uses_association_time_global_lcr_snapshot() {
-    let global_a = global_lcr_obu_agreement(1, 0b11, None, None, true);
-    let global_b = global_lcr_obu_agreement(1, 0b11, None, None, false);
-    let data = obus![
-        temporal_delimiter_obu(),
-        msdo_obu_configured(0, true, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-        global_a,
-        seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-        frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-        seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-        frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1),
-        global_b,
-        temporal_delimiter_obu()
-    ];
-    let report = validate(&data);
-    assert_no_err(&report, "lcr/msdo-doh-flag-mismatch");
-    let global_a = global_lcr_obu_agreement(1, 0b11, None, None, true);
-    let global_b = global_lcr_obu_agreement(1, 0b11, None, None, false);
-    let data = obus![
-        temporal_delimiter_obu(),
-        msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
-        global_a,
-        seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-        frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-        seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-        frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1),
-        global_b,
-        temporal_delimiter_obu()
-    ];
-    assert_err_msg(
-        &validate(&data),
+    let mk = |msdo_doh| {
+        obus![
+            td(),
+            msdo_obu_configured(0, msdo_doh, SUB01),
+            global_lcr_obu_agreement(1, 0b11, None, None, true),
+            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
+            clk_x(0, 0),
+            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
+            clk_x(1, 1),
+            global_lcr_obu_agreement(1, 0b11, None, None, false),
+            td()
+        ]
+    };
+    check_ok(&mk(true), "lcr/msdo-doh-flag-mismatch");
+    check_msg(
+        &mk(false),
         "lcr/msdo-doh-flag-mismatch",
         "lcr_doh_constraint_flag (1)",
     );
@@ -383,204 +372,193 @@ fn lcr_msdo_agreement_uses_association_time_global_lcr_snapshot() {
 
 #[test]
 fn lcr_msdo_cmvs_batch_3() {
-    {
-        let global = global_lcr_obu_agreement(1, 0b1, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            global,
+    let g = || global_lcr_obu_agreement(1, 0b11, None, None, false);
+    let m01 = || msdo_obu_configured(31, false, SUB01);
+    check_sec(
+        &obus![
+            td(),
+            global_lcr_obu_agreement(1, 0b1, None, None, false),
             seq_header_obu_lcr_ref(0, 0, 0, false, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu()
-        ];
-        assert_err_sec(&validate(&data), "lcr/doh-constraint-required", "6.8.2");
-    }
-    {
-        let mut data = temporal_delimiter_obu();
-        data.extend(seq_header_obu_lcr_ref(1, 5, 0, false, 0));
-        data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 5));
-        data.extend(temporal_delimiter_obu());
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
-        data.extend(global);
-        data.extend(msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]));
-        data.extend(seq_header_obu_lcr_ref(0, 0, 0, true, 1));
-        data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0));
-        data.extend(temporal_delimiter_obu());
-        assert_no_err(&validate(&data), "lcr/doh-constraint-required");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
+            clk_x(0, 0),
+            td()
+        ],
+        "lcr/doh-constraint-required",
+        "6.8.2",
+    );
+    check_ok(
+        &obus![
+            td(),
             seq_header_obu_lcr_ref(1, 5, 0, false, 0),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 5),
-            temporal_delimiter_obu(),
-            msdo_obu_configured(0, false, &[(0, 0, 0, 0), (1, 0, 0, 0)]),
+            clk_x(1, 5),
+            td(),
+            g(),
+            msdo_obu_configured(0, false, SUB01),
+            seq_header_obu_lcr_ref(0, 0, 0, true, 1),
+            clk_x(0, 0),
+            td()
+        ],
+        "lcr/doh-constraint-required",
+    );
+    check_ok(
+        &obus![
+            td(),
+            seq_header_obu_lcr_ref(1, 5, 0, false, 0),
+            clk_x(1, 5),
+            td(),
+            msdo_obu_configured(0, false, SUB01),
             seq_header_obu_lcr_ref(0, 0, 0, true, 0),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "msdo/doh-constraint-required");
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)],),
-            &global,
+            clk_x(0, 0),
+            td()
+        ],
+        "msdo/doh-constraint-required",
+    );
+
+    check_sec(
+        &obus![
+            td(),
+            m01(),
+            g(),
             seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
-            global,
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu()
-        ];
-        assert_err_sec(&validate(&data), "cmvs/boundary-set-mismatch", "7.3.2");
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)],),
-            &global,
+            clk_x(0, 0),
+            td(),
+            g(),
+            clk_x(0, 0),
+            td()
+        ],
+        "cmvs/boundary-set-mismatch",
+        "7.3.2",
+    );
+    for d in [
+        obus![
+            td(),
+            m01(),
+            g(),
             seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)],),
-            global,
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "cmvs/boundary-set-mismatch");
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)],),
+            clk_x(0, 0),
+            td(),
+            m01(),
+            g(),
+            clk_x(0, 0),
+            td()
+        ],
+        obus![
+            td(),
+            m01(),
             seq_header_obu_lcr_ref(0, 0, 0, true, 0),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
-            global,
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "cmvs/boundary-set-mismatch");
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)],),
-            &global,
+            clk_x(0, 0),
+            td(),
+            g(),
+            clk_x(0, 0),
+            td()
+        ],
+        obus![
+            td(),
+            m01(),
+            g(),
             seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
-            global,
+            clk_x(0, 0),
+            td(),
+            g(),
             seq_header_obu_lcr_ref(1, 1, 0, true, 0),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1),
-            temporal_delimiter_obu()
-        ];
-        assert_no_err(&validate(&data), "cmvs/boundary-set-mismatch");
+            clk_x(1, 1),
+            td()
+        ],
+    ] {
+        check_ok(&d, "cmvs/boundary-set-mismatch");
     }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            global,
+    check_sec(
+        &obus![
+            td(),
+            g(),
             seq_header_obu_lcr_ref(0, 0, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
+            clk_x(0, 0),
+            td(),
             seq_header_obu_lcr_ref(1, 1, 0, false, 1),
             frame_obu_direct_seq_ref_layer(7, 0, 0, 1, 1),
-            temporal_delimiter_obu()
-        ];
-        assert_err_sec(&validate(&data), "lcr/doh-constraint-required", "6.8.2");
-    }
-    {
-        let global = global_lcr_obu_agreement(1, 0b11, None, None, false);
-        let data = obus![
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, false, &[(0, 0, 0, 0), (2, 0, 0, 0)],),
-            seq_header_obu_lcr_ref(0, 0, 0, true, 0),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
-            msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0)],),
-            global,
-            seq_header_obu_lcr_ref(1, 1, 0, true, 1),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1),
-            temporal_delimiter_obu()
-        ];
-        let report = validate(&data);
-        assert!(
-            report.errors().any(|d| {
-                d.rule_id == "lcr/msdo-sub-xlayer-not-in-lcr"
-                    && d.spec_section.as_deref() == Some("6.8.2")
-                    && d.message.contains("sub_xlayer_id 2")
-            }),
-            "every MSDO in the CMVS must be evaluated, so the earlier non-conforming MSDO-A \
-         (sub_xlayer_id 2 ∉ LcrXLayerID[]) must fire even though the later conforming MSDO-B \
-         overwrote the live MSDO record; report was: {report}"
-        );
-    }
-    {
-        let mut data = Vec::new();
-        for id in [1, 2] {
-            data.extend(temporal_delimiter_obu());
-            data.extend(global_lcr_obu_agreement(id, 0b1001, None, None, false));
-            for xlayer in [0, 3] {
-                data.extend(seq_header_obu_lcr_ref(xlayer, 0, 2, true, id));
-                data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, xlayer, 0));
-            }
+            td()
+        ],
+        "lcr/doh-constraint-required",
+        "6.8.2",
+    );
+
+    let r = validate(&obus![
+        td(),
+        msdo_obu_configured(31, false, &[(0, 0, 0, 0), (2, 0, 0, 0)]),
+        seq_header_obu_lcr_ref(0, 0, 0, true, 0),
+        clk_x(0, 0),
+        td(),
+        m01(),
+        g(),
+        seq_header_obu_lcr_ref(1, 1, 0, true, 1),
+        clk_x(1, 1),
+        td()
+    ]);
+    assert_err_sec(&r, "lcr/msdo-sub-xlayer-not-in-lcr", "6.8.2");
+    assert_err_msg(&r, "lcr/msdo-sub-xlayer-not-in-lcr", "sub_xlayer_id 2");
+
+    let mut data = Vec::new();
+    for id in [1, 2] {
+        data.extend(obus![
+            td(),
+            global_lcr_obu_agreement(id, 0b1001, None, None, false)
+        ]);
+        for x in [0, 3] {
+            data.extend(obus![
+                seq_header_obu_lcr_ref(x, 0, 2, true, id),
+                clk_x(x, 0)
+            ]);
         }
-        assert_no_err(&validate(&data), "lcr/global-reference-mismatch");
     }
+    check_ok(&data, "lcr/global-reference-mismatch");
 }
 
 #[test]
 fn lcr_global_group_checks_direct_and_local_references() {
-    for (local_parent, peer_reference, expect_error) in [
+    for (local_parent, peer_ref, expect) in [
         (None, 2, true),
         (None, 0, true),
         (Some(0), 1, true),
         (Some(2), 1, true),
         (Some(1), 1, false),
     ] {
-        let mut data = temporal_delimiter_obu();
-        for id in [1, 2] {
-            data.extend(global_lcr_obu_agreement(id, 0b1001, None, None, false));
+        let mut d = obus![
+            td(),
+            global_lcr_obu_agreement(1, 0b1001, None, None, false),
+            global_lcr_obu_agreement(2, 0b1001, None, None, false),
+            seq_header_obu_lcr_ref(0, 0, 2, true, 1),
+            clk_x(0, 0)
+        ];
+        if let Some(p) = local_parent {
+            d.extend(super::lcr_atlas::local_lcr_obu(3, p, 1, None));
         }
-        data.extend(seq_header_obu_lcr_ref(0, 0, 2, true, 1));
-        data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0));
-        if let Some(parent) = local_parent {
-            data.extend(super::lcr_atlas::local_lcr_obu(3, parent, 1, None));
+        d.extend(obus![
+            seq_header_obu_lcr_ref(3, 1, 2, true, peer_ref),
+            clk_x(3, 1)
+        ]);
+        if expect {
+            check_sec(&d, "lcr/global-reference-mismatch", "6.8.2");
+        } else {
+            check_ok(&d, "lcr/global-reference-mismatch");
         }
-        data.extend(seq_header_obu_lcr_ref(3, 1, 2, true, peer_reference));
-        data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, 3, 1));
-        let report = validate(&data);
-        assert_eq!(
-            report
-                .errors()
-                .any(|d| d.rule_id == "lcr/global-reference-mismatch"
-                    && d.spec_section.as_deref() == Some("6.8.2")),
-            expect_error,
-            "{report}"
-        );
     }
 }
 
 #[test]
 fn lcr_global_group_excludes_retired_layers() {
-    let mut data = temporal_delimiter_obu();
-    data.extend(global_lcr_obu_agreement(1, 0b1001, None, None, false));
-    for xlayer in [0, 3] {
-        data.extend(seq_header_obu_lcr_ref(xlayer, 0, 2, true, 1));
-        data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, xlayer, 0));
-    }
-    data.extend(temporal_delimiter_obu());
-    data.extend(seq_header_obu_lcr_ref(7, 1, 2, true, 0));
-    data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, 7, 1));
-    data.extend(temporal_delimiter_obu());
-    data.extend(frame_obu_direct_seq_ref_layer(7, 0, 0, 7, 1));
-    assert_no_err(&validate(&data), "lcr/global-reference-mismatch");
+    let data = obus![
+        td(),
+        global_lcr_obu_agreement(1, 0b1001, None, None, false),
+        seq_header_obu_lcr_ref(0, 0, 2, true, 1),
+        clk_x(0, 0),
+        seq_header_obu_lcr_ref(3, 0, 2, true, 1),
+        clk_x(3, 0),
+        td(),
+        seq_header_obu_lcr_ref(7, 1, 2, true, 0),
+        clk_x(7, 1),
+        td(),
+        clk_x(7, 1)
+    ];
+    check_ok(&data, "lcr/global-reference-mismatch");
 }
 
 #[test]
@@ -591,52 +569,43 @@ fn lcr_global_group_keeps_the_key_binding_across_inter_frames() {
     let fixture = include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-xlayer3-7-9-shared-global-parent.obu"
     );
-    let mut data = Vec::new();
-    let mut x7_sequence = None;
-    let mut tu = 0;
-    let mut inserted = false;
-    for envelope in parse_annex_b_obus(fixture).unwrap() {
-        let header = envelope.header;
-        if header.obu_type == ObuType::TemporalDelimiter {
-            tu += 1;
-        }
-        if header.extended_layer_id.get() == 7 {
-            if tu == 1 && header.obu_type == ObuType::SequenceHeader {
-                x7_sequence = Some(envelope);
+    let (mut data, mut x7_seq, mut tu, mut inserted) = (Vec::new(), None, 0, false);
+    for env in parse_annex_b_obus(fixture).unwrap() {
+        let h = env.header;
+        tu += usize::from(h.obu_type == ObuType::TemporalDelimiter);
+        if h.extended_layer_id.get() == 7 {
+            if tu == 1 && h.obu_type == ObuType::SequenceHeader {
+                x7_seq = Some(env);
             }
-            if tu == 2 && header.obu_type == ObuType::RegularTileGroup && !inserted {
+            if tu == 2 && h.obu_type == ObuType::RegularTileGroup && !inserted {
                 data.extend(super::lcr_atlas::local_lcr_obu(7, 0, 1, None));
-                let sequence = x7_sequence.unwrap();
-                let mut writer = BitWriter::new();
-                write_annexb_obu(&mut writer, &sequence.header, sequence.payload).unwrap();
-                data.extend(writer.into_bytes());
+                let s = x7_seq.unwrap();
+                let mut w = BitWriter::new();
+                write_annexb_obu(&mut w, &s.header, s.payload).unwrap();
+                data.extend(w.into_bytes());
                 inserted = true;
             }
         }
-        let mut writer = BitWriter::new();
-        write_annexb_obu(&mut writer, &header, envelope.payload).unwrap();
-        data.extend(writer.into_bytes());
+        let mut w = BitWriter::new();
+        write_annexb_obu(&mut w, &h, env.payload).unwrap();
+        data.extend(w.into_bytes());
     }
-    assert!(inserted);
-    let report = Validator::new(true).validate_bytes(&data);
-    assert_eq!(report.errors().count(), 0, "{report}");
+    assert!(inserted && Validator::new(true).validate_bytes(&data).errors().count() == 0);
 }
 
 #[test]
 fn lcr_global_group_checks_a_peer_that_did_not_switch() {
-    let mut data = temporal_delimiter_obu();
-    data.extend(global_lcr_obu_agreement(1, 0b1001, None, None, false));
-    for xlayer in [0, 3] {
-        data.extend(seq_header_obu_lcr_ref(xlayer, 0, 2, true, 1));
-        data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, xlayer, 0));
-    }
-    data.extend(temporal_delimiter_obu());
-    data.extend(global_lcr_obu_agreement(2, 0b1001, None, None, false));
-    data.extend(seq_header_obu_lcr_ref(0, 0, 2, true, 2));
-    data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0));
-    assert_err_msg(
-        &validate(&data),
-        "lcr/global-reference-mismatch",
-        "Extended layer 3",
-    );
+    let data = obus![
+        td(),
+        global_lcr_obu_agreement(1, 0b1001, None, None, false),
+        seq_header_obu_lcr_ref(0, 0, 2, true, 1),
+        clk_x(0, 0),
+        seq_header_obu_lcr_ref(3, 0, 2, true, 1),
+        clk_x(3, 0),
+        td(),
+        global_lcr_obu_agreement(2, 0b1001, None, None, false),
+        seq_header_obu_lcr_ref(0, 0, 2, true, 2),
+        clk_x(0, 0)
+    ];
+    check_msg(&data, "lcr/global-reference-mismatch", "Extended layer 3");
 }
