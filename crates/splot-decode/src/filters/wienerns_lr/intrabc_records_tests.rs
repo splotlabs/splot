@@ -11,7 +11,7 @@ use super::*;
 use crate::bitstream::tile_payload::{FrameCdfSubset, MvCdfSelector};
 use crate::error::DecodeError;
 use crate::filters::wienerns_lr::intrabc_ref_mv_stack::{
-    IntrabcStackGeometry, build_intrabc_ref_mv_stack_from_candidates,
+    IntrabcStackGeometry, WeightedBv, build_intrabc_ref_mv_stack_from_candidates,
     select_intrabc_ref_mv_from_candidates,
 };
 use crate::prediction::inter::find_mv_stack::{
@@ -595,8 +595,10 @@ fn contexts_sb_size_capping_tile_state_and_grid_cells() {
     };
     grid.record_flags(31, 11, 1, 1, skip_intrabc);
     grid.record_motion(31, 11, 1, 1, ZERO_NEIGHBOUR_MOTION_VALUES);
-    let intra_ctx = block_neighbour_ctx(&grid, &mv_block(geom(32, 8, 6, 4, 4), intra_sb));
-    let inter_ctx = block_neighbour_ctx(&grid, &mv_block(geom(32, 8, 6, 4, 4), inter_sb));
+    let intra_block = mv_block(geom(32, 8, 6, 4, 4), intra_sb);
+    let inter_block = mv_block(geom(32, 8, 6, 4, 4), inter_sb);
+    let intra_ctx = block_neighbour_ctx(&grid, &intra_block);
+    let inter_ctx = block_neighbour_ctx(&grid, &inter_block);
     assert_eq!(
         (
             intra_ctx.intrabc_ctx(),
@@ -607,5 +609,18 @@ fn contexts_sb_size_capping_tile_state_and_grid_cells() {
             inter_ctx.morph_pred_ctx(),
         ),
         (0, 1, 1, 1, 0, 1)
+    );
+    let resolve_spatial = |block: &MvBlockContext| {
+        grid.capture_spatial_intrabc_probes(block)
+            .resolve(|r, c| (r == 31 && c == 11).then_some(MotionVector { row: -512, col: 0 }))
+            .candidates
+    };
+    assert!(resolve_spatial(&intra_block).is_empty());
+    assert_eq!(
+        &resolve_spatial(&inter_block)[..],
+        &[WeightedBv {
+            mv: MotionVector { row: -512, col: 0 },
+            weight: 1,
+        }]
     );
 }

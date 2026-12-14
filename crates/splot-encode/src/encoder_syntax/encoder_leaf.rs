@@ -184,11 +184,23 @@ fn grid_edge(grid: &NeighbourMvGrid, rows: Range<usize>, cols: Range<usize>) -> 
                 let count = (leaf.model_bits()
                     & (LeafRecord::SPLAT0 | LeafRecord::SPLAT1 | LeafRecord::STORED_OWN))
                     .count_ones() as usize;
-                let models = planes
-                    .models
-                    .get(leaf.models as usize..leaf.models as usize + count);
-                if let (Some(models), Ok(model_base)) = (models, u16::try_from(edge.models.len())) {
-                    leaf.models = model_base;
+                let base = leaf.models_index();
+                let models = if count == 0 {
+                    Some(&[][..])
+                } else {
+                    planes.models.get(base..base + count)
+                };
+                let model_base = if count == 0 {
+                    Some(0)
+                } else {
+                    edge.models
+                        .len()
+                        .checked_add(count)
+                        .filter(|&end| end <= LeafRecord::MAX_MODELS + 1)
+                        .map(|_| edge.models.len())
+                };
+                if let (Some(models), Some(model_base)) = (models, model_base) {
+                    leaf.set_models_index(model_base);
                     edge.models.extend_from_slice(models);
                     edge.leaves.push(leaf);
                     let name = u32::try_from(edge.leaves.len()).unwrap_or(0);
@@ -211,24 +223,21 @@ fn grid_edge(grid: &NeighbourMvGrid, rows: Range<usize>, cols: Range<usize>) -> 
 
 fn grid_import_edge(grid: &mut NeighbourMvGrid, edge: &GridEdge) {
     let planes = grid.planes_mut();
-    let (Ok(leaves), Ok(models)) = (
-        u32::try_from(planes.leaves.len().saturating_sub(1)),
-        u16::try_from(planes.models.len()),
-    ) else {
+    let Ok(leaves) = u32::try_from(planes.leaves.len().saturating_sub(1)) else {
         return;
     };
-    if planes
-        .models
-        .len()
+    let models = planes.models.len();
+    if models
         .checked_add(edge.models.len())
-        .and_then(|total| u16::try_from(total).ok())
-        .is_none()
+        .is_none_or(|total| total > LeafRecord::MAX_MODELS + 1)
     {
         return;
     }
     planes.leaves.extend(edge.leaves.iter().map(|leaf| {
         let mut updated = *leaf;
-        updated.models = leaf.models.saturating_add(models);
+        if updated.model_bits() != 0 {
+            updated.set_models_index(leaf.models_index().saturating_add(models));
+        }
         updated
     }));
     planes.models.extend_from_slice(&edge.models);

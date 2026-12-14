@@ -263,7 +263,7 @@ fn cfl_predict_pairs_gather_models_and_mhccp_match_oracle() {
 }
 
 mod prediction_fixtures {
-    use super::{ReconSample, cfl_predict, cfl_predict_block, cfl_predict_rows};
+    use super::{ReconSample, cfl_predict, cfl_predict_rows};
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     use super::{
         cfl_native_token_pair, cfl_native_token_single, cfl_predict_pair_u8, cfl_predict_pair_u16,
@@ -468,9 +468,56 @@ mod prediction_fixtures {
                 let [mut u, mut v] = initial.clone();
                 let want = reference.each_ref().map(Vec::as_slice);
                 if !use_native {
-                    check(label, &fixture, [&mut u, &mut v], want, |[u, v]| {
-                        cfl_predict_block(backend, models[0], &luma, width, u, stride).unwrap();
-                        cfl_predict_block(backend, models[1], &luma, width, v, stride).unwrap();
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                    let native_tokens =
+                        models.map(|m| cfl_native_token_single::<T>(backend, m, luma.len()));
+                    splot_core::with_simd!(backend, simd => {
+                        if let (Some(u), Some(v)) =
+                            (T::u16_slice_mut(&mut u), T::u16_slice_mut(&mut v))
+                        {
+                            check(label, &fixture, [u, v], want, |[u, v]| {
+                                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                                {
+                                    if let Some(t) = native_tokens[0] {
+                                        cfl_predict_u16(t, models[0], &luma, width, u, stride);
+                                    } else {
+                                        cfl_predict_rows(simd, models[0], &luma, width, u, stride);
+                                    }
+                                    if let Some(t) = native_tokens[1] {
+                                        cfl_predict_u16(t, models[1], &luma, width, v, stride);
+                                    } else {
+                                        cfl_predict_rows(simd, models[1], &luma, width, v, stride);
+                                    }
+                                }
+                                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                                {
+                                    cfl_predict_rows(simd, models[0], &luma, width, u, stride);
+                                    cfl_predict_rows(simd, models[1], &luma, width, v, stride);
+                                }
+                            });
+                        } else {
+                            let outs = [&mut u, &mut v].map(|o| T::u8_slice_mut(o).unwrap());
+                            check(label, &fixture, outs, want, |[u, v]| {
+                                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                                {
+                                    if let Some(t) = native_tokens[0] {
+                                        cfl_predict_u8(t, models[0], &luma, width, u, stride);
+                                    } else {
+                                        cfl_predict_rows(simd, models[0], &luma, width, u, stride);
+                                    }
+                                    if let Some(t) = native_tokens[1] {
+                                        cfl_predict_u8(t, models[1], &luma, width, v, stride);
+                                    } else {
+                                        cfl_predict_rows(simd, models[1], &luma, width, v, stride);
+                                    }
+                                }
+                                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                                {
+                                    cfl_predict_rows(simd, models[0], &luma, width, u, stride);
+                                    cfl_predict_rows(simd, models[1], &luma, width, v, stride);
+                                }
+                            });
+                        }
                     });
                 } else {
                     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

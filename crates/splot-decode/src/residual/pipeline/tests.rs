@@ -250,6 +250,29 @@ fn plans_shapes_bounds_and_invariants() {
     assert_eq!(make(64, 64).unwrap().len(), MAX_RESIDUAL_PLANES);
     assert_eq!(make(65, 64), Err(ResidualPlanError::InvalidGeometry));
 
+    let partial = collect_planes(
+        BlockCtx::new(
+            BlockRect::new(0, 0, 64, 64),
+            TxShape::from_luma_4x4(64, 64).unwrap(),
+            66,
+            34,
+            B8,
+            ChromaFormatIdc::Yuv420,
+        ),
+        ResidualPlanInput::Rect {
+            luma_plan: Rlp::Dc { use_tcq: false },
+            chroma_plan: Some(dc_uv()),
+            luma_fsc_mode: false,
+            luma_lossless_tx_size: None,
+            lossless: false,
+        },
+    )
+    .unwrap();
+    let luma: Vec<_> = partial.iter().filter(|p| p.plane_id == Pl::Y).collect();
+    assert_eq!(luma.len(), 12);
+    assert!(luma.iter().all(|p| p.y < 34 * 4));
+    assert_eq!(partial.iter().filter(|p| p.plane_id != Pl::Y).count(), 8);
+
     for (tx, (&wl, &hl)) in TX_WIDTH_LOG2.iter().zip(&TX_HEIGHT_LOG2).enumerate() {
         assert_eq!(splot_recon::tx_size_index(wl as u32, hl as u32), Ok(tx));
     }

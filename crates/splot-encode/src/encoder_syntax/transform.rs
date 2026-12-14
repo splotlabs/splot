@@ -24,11 +24,11 @@ use splot_decode::codec_shared::prediction::inter::FixedStack;
 use splot_decode::codec_shared::tile_payload::CoeffBlock;
 use splot_decode::codec_shared::tile_payload::general_intra_residual::reconstruct::resolve_secondary_inverse_transform;
 use splot_decode::codec_shared::tile_payload::general_intra_residual::{
-    IST_DIR_SIZE, IntraIstSyntax, LumaCoeffBlock, LumaTransformPartitionContext, TX_SET_HIGH_32,
-    TX_SET_HIGH_64, TX_SET_INTRA_2, TX_SET_WIDE_32, TX_SET_WIDE_64, block_size_table_usize,
-    dct_forced, inter_tx_type_symbols, ist_eob_limit, long_tx_set_shape, long_tx_type_from_index,
-    luma_transform_records_for_partition, luma_tx_partition_allows, md_idx_luma_tx_type,
-    transform_set_from_flags,
+    GeneralIntraResidualError, IST_DIR_SIZE, IntraIstSyntax, LumaCoeffBlock,
+    LumaTransformPartitionContext, TX_SET_HIGH_32, TX_SET_HIGH_64, TX_SET_INTRA_2, TX_SET_WIDE_32,
+    TX_SET_WIDE_64, block_size_table_usize, dct_forced, inter_tx_type_symbols, ist_eob_limit,
+    long_tx_set_shape, long_tx_type_from_index, luma_transform_records_for_partition,
+    luma_tx_partition_allows, md_idx_luma_tx_type, transform_set_from_flags,
 };
 
 pub use splot_decode::codec_shared::tile_payload::general_intra_residual::LumaTxPartition as TxPartition;
@@ -341,7 +341,12 @@ impl IntraTileSyntax {
     }
 
     fn ist_set_row(tx: &TransformBlock) -> Result<TileCdfSelector> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (log2_w, log2_h) = tx_log2(tx.tx_size).map_err(|_| {
+            rule("IST set row")(GeneralIntraResidualError::TransformPartitionGeometry {
+                table: "TX_WIDTH_LOG2",
+                index: tx.tx_size,
+            })
+        })?;
         Ok(
             if tx.tx_type == TxType::AdstAdst && log2_w >= 3 && log2_h >= 3 {
                 TileCdfSelector::MostProbableStxSetAdst

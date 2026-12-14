@@ -84,9 +84,19 @@ impl NeighbourFlags {
     }
 
     #[inline]
-    const fn with_resolved(self, cwp_weight: i8, byte7: u8) -> Self {
-        let clear = self.0 & !((0xffu64 << 32) | (0xffu64 << 56));
-        Self(clear | (((cwp_weight as u8) as u64) << 32) | ((byte7 as u64) << 56))
+    const fn with_byte5(self, byte5: u8) -> Self {
+        Self((self.0 & !(0xffu64 << 40)) | ((byte5 as u64) << 40))
+    }
+
+    #[inline]
+    const fn with_resolved(self, cwp_weight: i8, models_hi: u8, byte7: u8) -> Self {
+        let clear = self.0 & !((0xffu64 << 32) | (0xffu64 << 40) | (0xffu64 << 56));
+        Self(
+            clear
+                | (((cwp_weight as u8) as u64) << 32)
+                | ((models_hi as u64) << 40)
+                | ((byte7 as u64) << 56),
+        )
     }
 
     #[inline]
@@ -240,13 +250,15 @@ pub struct LeafRecord {
     pub mv1: MotionVector,
     pub base_r: u16,
     pub base_c: u16,
-    /// Index of the leaf's first warp model in the grid's model table.
-    pub models: u16,
+    /// Low 16 bits of the leaf's first warp-model index; high 8 bits live in `flags` byte 5.
+    models: u16,
     bw4: u8,
     bh4: u8,
 }
 
 impl LeafRecord {
+    /// Maximum 24-bit warp-model table index representable by a `LeafRecord`.
+    pub const MAX_MODELS: usize = (1 << 24) - 1;
     /// List-0 § 7.12.2.2 sub-MV splat model.
     pub const SPLAT0: u8 = 1 << 0;
     /// List-1 § 7.12.2.2 sub-MV splat model.
@@ -265,6 +277,19 @@ impl LeafRecord {
         bw4: 0,
         bh4: 0,
     };
+
+    /// Index of the leaf's first warp model in the grid's model table.
+    #[inline]
+    pub const fn models_index(&self) -> usize {
+        ((self.flags.byte(5) as usize) << 16) | (self.models as usize)
+    }
+
+    /// Sets the 24-bit index of the leaf's first warp model in the grid's model table.
+    #[inline]
+    pub const fn set_models_index(&mut self, index: usize) {
+        self.models = index as u16;
+        self.flags = self.flags.with_byte5((index >> 16) as u8);
+    }
 
     #[inline]
     pub const fn bw4(&self) -> u8 {
@@ -340,7 +365,7 @@ impl ProbedLeaf<'_> {
     }
 
     fn model(&self, offset: usize) -> Option<[i32; 6]> {
-        self.models.get(self.leaf.models as usize + offset).copied()
+        self.models.get(self.leaf.models_index() + offset).copied()
     }
 
     fn splat(&self, list: usize) -> Option<[i32; 6]> {
@@ -944,25 +969,40 @@ impl NeighbourMvGrid {
         {
             return;
         }
-        let Ok(models) = u16::try_from(self.planes.models.len()) else {
-            return;
-        };
-        let mut model_bits = 0u8;
         let [splat0, splat1] = values.splat_warp;
-        for (bit, model) in [(LeafRecord::SPLAT0, splat0), (LeafRecord::SPLAT1, splat1)] {
-            if let Some(params) = model {
-                self.planes.models.push(params);
-                model_bits |= bit;
+        let has_models = splat0.is_some() || splat1.is_some() || values.stored_warp.is_some();
+        let mut model_bits = 0u8;
+        let models = if has_models {
+            let base = self.planes.models.len();
+            let needed = usize::from(splat0.is_some())
+                + usize::from(splat1.is_some())
+                + usize::from(values.stored_warp.is_some() && values.stored_warp != splat0);
+            if base
+                .checked_add(needed)
+                .is_none_or(|end| end > LeafRecord::MAX_MODELS + 1)
+            {
+                return;
             }
-        }
-        match values.stored_warp {
-            Some(params) if splat0 == Some(params) => model_bits |= LeafRecord::STORED_IS_SPLAT0,
-            Some(params) => {
-                self.planes.models.push(params);
-                model_bits |= LeafRecord::STORED_OWN;
+            for (bit, model) in [(LeafRecord::SPLAT0, splat0), (LeafRecord::SPLAT1, splat1)] {
+                if let Some(params) = model {
+                    self.planes.models.push(params);
+                    model_bits |= bit;
+                }
             }
-            None => {}
-        }
+            match values.stored_warp {
+                Some(params) if splat0 == Some(params) => {
+                    model_bits |= LeafRecord::STORED_IS_SPLAT0;
+                }
+                Some(params) => {
+                    self.planes.models.push(params);
+                    model_bits |= LeafRecord::STORED_OWN;
+                }
+                None => {}
+            }
+            base
+        } else {
+            0
+        };
         let Some(record) = self.planes.leaves.get_mut(leaf as usize) else {
             return;
         };
@@ -971,10 +1011,13 @@ impl NeighbourMvGrid {
             | (u8::from(values.global_mv[0]) * NeighbourFlags::GLOBAL_MV0)
             | (u8::from(values.global_mv[1]) * NeighbourFlags::GLOBAL_MV1)
             | (model_bits << NeighbourFlags::MODEL_BITS_SHIFT);
-        record.flags = record.flags.with_resolved(values.cwp_weight as i8, byte7);
+        record.flags =
+            record
+                .flags
+                .with_resolved(values.cwp_weight as i8, (models >> 16) as u8, byte7);
         record.mv = values.mv[0];
         record.mv1 = values.mv[1];
-        record.models = models;
+        record.models = models as u16;
     }
 
     #[cfg(test)]
@@ -1247,7 +1290,7 @@ impl NeighbourMvGrid {
         let models = self
             .planes
             .models
-            .get(leaf.models as usize..)
+            .get(leaf.models_index()..)
             .unwrap_or_default();
         let bits = leaf.model_bits();
         let splat0 = bits & LeafRecord::SPLAT0 != 0;
@@ -1316,14 +1359,12 @@ impl NeighbourMvGrid {
         self.planes.leaves.truncate(remaining_leaves);
 
         let drop_models = self.sb_start_models;
-        if drop_models > 0
-            && let Ok(model_shift) = u16::try_from(drop_models)
-        {
+        if drop_models > 0 && drop_models <= LeafRecord::MAX_MODELS {
             let remaining_models = self.planes.models.len().saturating_sub(drop_models);
             self.planes.models.copy_within(drop_models.., 0);
             self.planes.models.truncate(remaining_models);
             for leaf in &mut self.planes.leaves[1..] {
-                leaf.models = leaf.models.saturating_sub(model_shift);
+                leaf.set_models_index(leaf.models_index().saturating_sub(drop_models));
             }
         }
 
@@ -1497,7 +1538,7 @@ impl NeighbourMvGrid {
         c: i32,
     ) -> (NeighbourMotionModel, MotionVector, MotionVector) {
         let bits = leaf.model_bits();
-        let mut models = self.planes.models.get(leaf.models as usize..);
+        let mut models = self.planes.models.get(leaf.models_index()..);
         let mut take = |bit: u8| {
             let (first, rest) = models.filter(|_| bits & bit != 0)?.split_first()?;
             models = Some(rest);

@@ -430,6 +430,16 @@ pub struct DecodeUnsupportedFeature {
     byte_offset: Option<ByteOffset>,
 }
 
+macro_rules! feature_getters {
+    ($($(#[$m:meta])* $name:ident -> $ty:ty;)*) => {
+        $(
+            $(#[$m])*
+            #[must_use]
+            pub const fn $name(&self) -> $ty { self.$name }
+        )*
+    };
+}
+
 impl DecodeUnsupportedFeature {
     /// Creates unsupported runtime feature metadata.
     #[must_use]
@@ -446,29 +456,15 @@ impl DecodeUnsupportedFeature {
             byte_offset,
         }
     }
-
-    /// Stable unsupported reason.
-    #[must_use]
-    pub const fn reason(&self) -> &'static str {
-        self.reason
-    }
-
-    /// AV2 spec section associated with the rejection.
-    #[must_use]
-    pub const fn spec_section(&self) -> &'static str {
-        self.spec_section
-    }
-
-    /// Human-readable unsupported message.
-    #[must_use]
-    pub const fn message(&self) -> &'static str {
-        self.message
-    }
-
-    /// Byte offset associated with the unsupported feature, when known.
-    #[must_use]
-    pub const fn byte_offset(&self) -> Option<ByteOffset> {
-        self.byte_offset
+    feature_getters! {
+        /// Stable unsupported reason.
+        reason -> &'static str;
+        /// AV2 spec section associated with the rejection.
+        spec_section -> &'static str;
+        /// Human-readable unsupported message.
+        message -> &'static str;
+        /// Byte offset associated with the unsupported feature, when known.
+        byte_offset -> Option<ByteOffset>;
     }
 }
 
@@ -525,33 +521,27 @@ pub enum DecodeOutputOperation {
     CleanupRawTempFile,
 }
 
-impl DecodeOutputOperation {
-    /// Returns the stable snake_case operation identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SerializeY4m => "serialize_y4m",
-            Self::WriteY4mStream => "write_y4m_stream",
-            Self::WriteRawStream => "write_raw_stream",
-            Self::ResolveY4mOutputPath => "resolve_y4m_output_path",
-            Self::ResolveRawOutputPath => "resolve_raw_output_path",
-            Self::CreateY4mTempFile => "create_y4m_temp_file",
-            Self::CreateRawTempFile => "create_raw_temp_file",
-            Self::WriteY4mTempFile => "write_y4m_temp_file",
-            Self::WriteRawTempFile => "write_raw_temp_file",
-            Self::FlushY4mTempFile => "flush_y4m_temp_file",
-            Self::FlushRawTempFile => "flush_raw_temp_file",
-            Self::SyncY4mTempFile => "sync_y4m_temp_file",
-            Self::SyncRawTempFile => "sync_raw_temp_file",
-            Self::RenameY4mOutput => "rename_y4m_output",
-            Self::RenameRawOutput => "rename_raw_output",
-            Self::SyncY4mOutputDirectory => "sync_y4m_output_directory",
-            Self::SyncRawOutputDirectory => "sync_raw_output_directory",
-            Self::CleanupY4mTempFile => "cleanup_y4m_temp_file",
-            Self::CleanupRawTempFile => "cleanup_raw_temp_file",
-        }
-    }
-}
+crate::impl_reason_labels!(pub DecodeOutputOperation {
+    SerializeY4m => "serialize_y4m",
+    WriteY4mStream => "write_y4m_stream",
+    WriteRawStream => "write_raw_stream",
+    ResolveY4mOutputPath => "resolve_y4m_output_path",
+    ResolveRawOutputPath => "resolve_raw_output_path",
+    CreateY4mTempFile => "create_y4m_temp_file",
+    CreateRawTempFile => "create_raw_temp_file",
+    WriteY4mTempFile => "write_y4m_temp_file",
+    WriteRawTempFile => "write_raw_temp_file",
+    FlushY4mTempFile => "flush_y4m_temp_file",
+    FlushRawTempFile => "flush_raw_temp_file",
+    SyncY4mTempFile => "sync_y4m_temp_file",
+    SyncRawTempFile => "sync_raw_temp_file",
+    RenameY4mOutput => "rename_y4m_output",
+    RenameRawOutput => "rename_raw_output",
+    SyncY4mOutputDirectory => "sync_y4m_output_directory",
+    SyncRawOutputDirectory => "sync_raw_output_directory",
+    CleanupY4mTempFile => "cleanup_y4m_temp_file",
+    CleanupRawTempFile => "cleanup_raw_temp_file",
+});
 
 impl fmt::Display for DecodeOutputOperation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -632,10 +632,23 @@ fn avm_digest_parity_timelines_chunked_streaming_and_flush_recovery() {
         DecodeError::MalformedSource { .. }
     ));
     decoder.flush();
-    assert_eq!(
-        all_sha(&stream_pictures(&mut decoder, MSDO_8BIT).unwrap()),
-        SHA_MSDO_8BIT_ALL
-    );
+    let mut recovered = Vec::new();
+    for (idx, unit) in temporal_units(MSDO_8BIT).iter().enumerate() {
+        assert_eq!(
+            decoder
+                .send_data(unit, DataProps::default().with_pts(idx as i64))
+                .unwrap(),
+            SendStatus::Accepted
+        );
+        while let Some(pic) = decoder.get_picture().unwrap() {
+            recovered.push(pic);
+        }
+    }
+    decoder.drain();
+    while let Some(pic) = decoder.get_picture().unwrap() {
+        recovered.push(pic);
+    }
+    assert_eq!(all_sha(&recovered), SHA_MSDO_8BIT_ALL);
 }
 
 #[test]
@@ -1147,7 +1160,16 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
         DecodeError::MalformedSource { .. }
     ));
     dec.flush();
-    let _ = stream_pictures(&mut dec, MSDO_OPS_RA).unwrap();
+    for (idx, unit) in temporal_units(MSDO_OPS_RA).iter().enumerate() {
+        assert_eq!(
+            dec.send_data(unit, DataProps::default().with_pts(idx as i64))
+                .unwrap(),
+            SendStatus::Accepted
+        );
+        while dec.get_picture().unwrap().is_some() {}
+    }
+    dec.drain();
+    while dec.get_picture().unwrap().is_some() {}
 
     for limits in [
         DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::Max(11)),

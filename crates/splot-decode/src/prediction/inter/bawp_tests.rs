@@ -248,23 +248,23 @@ fn inter_bawp_adapts_luma_and_enforces_published_row_bound() -> TestResult {
 
     let needed = bawp_reference_luma_rows(16, 128, 0) as usize;
     assert_eq!(needed, 32);
-    let try_published = |rows| -> TestResult<u8> {
+    let run_with_rows = |rows| -> TestResult<(CurrentFrameWorkspace<u8>, TestResult)> {
         let (slot, _writer) = published_reference(160, 160, rows, 20)?;
         let frame = PublishedFrame::of_slot(&slot).ok_or("published frame")?;
         let mut ws = workspace(PixelFormat::Yuv420, 160, 160, 40)?;
-        run_bawp(
+        let res = run_bawp(
             &mut ws,
             ReferenceSamples::publishing(&frame),
             (16, 16, 128, 128),
             bawp_syntax(false, true, true),
-        )?;
-        Ok(ws.reconstructed_sample(PlaneId::Y, 16, 16)?)
+        );
+        Ok((ws, res))
     };
-    assert_eq!(try_published(needed)?, 60);
-    let refused = try_published(needed - 1)
-        .err()
-        .map(|e| format!("{e}"))
-        .unwrap_or_default();
+    let (ws_ok, ok_res) = run_with_rows(needed)?;
+    ok_res?;
+    assert_eq!(ws_ok.reconstructed_sample(PlaneId::Y, 16, 16)?, 60);
+    let (_, short_res) = run_with_rows(needed - 1)?;
+    let refused = format!("{}", short_res.unwrap_err());
     assert!(refused.contains("published"), "got {refused:?}");
     Ok(())
 }

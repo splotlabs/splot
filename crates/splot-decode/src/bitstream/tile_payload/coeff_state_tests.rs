@@ -261,13 +261,10 @@ fn tile_coeff_context_init_clipping_overhang_and_reset() {
         dc_category: 2,
     })
     .unwrap();
-    for (r, (lv, dc)) in bot
-        .left_level(0)
-        .unwrap()
-        .into_iter()
-        .zip(bot.left_dc(0).unwrap())
-        .enumerate()
-    {
+    let bot_left_level = bot.left_level(0).unwrap();
+    let bot_left_dc = bot.left_dc(0).unwrap();
+    assert_eq!((bot_left_level.len(), bot_left_dc.len()), (270, 270));
+    for (r, (&lv, &dc)) in bot_left_level.iter().zip(bot_left_dc.iter()).enumerate() {
         assert_eq!((lv, dc), if r >= 256 { (3, 2) } else { (0, 0) });
     }
     assert!(
@@ -288,7 +285,9 @@ fn tile_coeff_context_init_clipping_overhang_and_reset() {
         dc_category: 1,
     })
     .unwrap();
-    for (c, lv) in rgt.above_level(0).unwrap().into_iter().enumerate() {
+    let rgt_above_level = rgt.above_level(0).unwrap();
+    assert_eq!(rgt_above_level.len(), 480);
+    for (c, &lv) in rgt_above_level.iter().enumerate() {
         assert_eq!(lv, if c >= 466 { 4 } else { 0 });
     }
     assert!(

@@ -261,6 +261,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         }
     }
 
+    /// Attaches the frame-level deblock, skip, and restoration filter records collected during decoding.
     pub fn set_filter_records(&mut self, records: super::FrameFilterRecords) {
         self.filter_records = records;
     }
@@ -274,18 +275,23 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
     pub(crate) fn set_stage_capture(&mut self, capture: Option<Arc<BlockEvidenceState>>) {
         self.stage_capture = capture;
     }
+    /// Sets the frame-matching CDEF unit grid, or `None` when CDEF is inactive.
     pub fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
         self.cdef_grid = grid;
     }
+    /// Sets the frame-matching CCSO unit grid, or `None` when CCSO is inactive.
     pub fn set_ccso_grid(&mut self, grid: Option<Arc<crate::filters::ccso::CcsoUnitGrid>>) {
         self.ccso_grid = grid;
     }
+    /// Sets the frame-matching GDF block grid, or `None` when GDF is inactive.
     pub fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
         self.gdf_grid = grid;
     }
+    /// Sets the CfL downsampling filter index applied during CCSO luma preparation.
     pub const fn set_cfl_ds_filter_index(&mut self, index: u8) {
         self.cfl_ds_filter_index = index;
     }
+    /// Sets the GDF reference-frame context, or `None` when GDF reference guidance is absent.
     pub const fn set_gdf_reference_context(
         &mut self,
         context: Option<crate::filters::gdf::GdfReferenceContext>,
@@ -435,6 +441,10 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         Ok(setup)
     }
 
+    /// Runs the full rolling loop-filter pipeline inline and returns the filtered frame with recycled records.
+    ///
+    /// When `writer` is `None`, the sink filters its owned workspace and returns `Some(frame)`.
+    /// When `writer` is `Some`, filtered planes are published into the writer slot and the returned frame is `None`.
     pub fn into_filtered_frame(
         self,
         backend: SimdBackend,
