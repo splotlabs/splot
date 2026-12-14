@@ -8,9 +8,19 @@
 
 - *(decode)* capture selected DC and horizontal prediction operands ([#2415](https://github.com/splotlabs/splot/pull/2415))
 
+### Breaking changes in the Rust API
+
+- `splot-core` removed `SequenceHeader::minimal_intra_single_picture`. For test streams, start with `SequenceHeader::minimal_intra` and set the single-picture flags and tool defaults explicitly. See the [0.5.0 helper](https://github.com/splotlabs/splot/blob/v0.5.0/crates/splot-core/src/headers/sequence.rs#L829-L852) for the previous settings. Replace `layer_config_record::LcrAggregateInfo` with `headers::AggregateInfo`.
+- `splot-decode` removed `hash_report`, the `DecodeHash*` types, `DecodeOutputVariant` and the `DECODE_HASH_REPORT_*` constants. Replace `DecodeContext::decode_hash_report_bytes` and `decode_hash_report_reader` with `decode_frame_report_bytes` and `decode_frame_report_reader`. Pass a callback that returns one value per picture. The result is a `DecodeFrameReport<T>` with `DecodeFrameSummary<T>` entries.
+- `splot-recon` removed `DecodedFrameHashInput` and `DecodedFrameHash`. Feed `for_each_visible_byte_chunk` to your digest or use `DecodedFrame::write_raw`. The CLI still supports `decode --output-format hash` with the same SHA-256 report format ([#2395](https://github.com/splotlabs/splot/pull/2395)).
+- `splot-recon` replaced the geometry and sampling fields of `WienerNsChromaFilter` and its `luma_window` method with the `window` field of type `WienerNsChromaLumaWindow`. Replace `wiener_ns_filter_chroma_block_padded_into_with` with `wiener_ns_chroma_luma_window_with` and `wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with`. Replace `WienerNsLumaFilter::subclasses` with one `u8` subclass per 4 × 4 cell. Pass the slice to `wiener_ns_filter_luma_block_padded_cells_into_with`. Replace `loop_restoration_source_sample` with `LoopRestorationPlaneBounds::new` and `sample`.
+- In `splot-recon`, replace `OwnedFrameRect::retarget` with `reshape`. Replace `PlaneBuf::append_strided_rows` with `append_samples` for each active row. Replace `CurrentFrameIntraEdges::as_dc_edges` with `IntraDcEdges::new` using `left_samples()` and `above_samples()`. The rounding and clipping helpers remain available through `splot_recon::math` as re-exports from `splot_core::math`.
+- `splot-encode` removed `FrameStats::ssim_y` and `stats::ssim`. Remove the field from struct literals and compute SSIM separately from the source and reconstructed luma planes. For comparisons with 0.5.0, use the same bit depth and non-overlapping 8 × 8 windows with smaller windows at the edges.
+
+The C header and ABI are unchanged. The C decoder shares picture storage when `splot_apply_grain` has no pending grain to apply. Release each returned picture reference as before.
+
 ### Other
 
-- *(cli)* [**breaking**] move decoded frame SHA-256 out of the codec ([#2395](https://github.com/splotlabs/splot/pull/2395))
 - simplify AV2 frame state, reconstruction and header handling ([#2381](https://github.com/splotlabs/splot/pull/2381))
 - *(decode)* overlap display grain and reduce temporal projection work ([#2376](https://github.com/splotlabs/splot/pull/2376))
 - reuse parsed headers and remove redundant mux and validation work ([#2380](https://github.com/splotlabs/splot/pull/2380))
