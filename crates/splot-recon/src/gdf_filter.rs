@@ -75,6 +75,7 @@ struct ClassScratch {
     errors: Vec<i8>,
     table: Vec<i8>,
     table_key: Option<RunParamsKey>,
+    classes: [[i32; 8]; TILE_COLS / 16],
 }
 
 /// Reusable worker-local scratch for [`gdf_filter_run_with`].
@@ -231,10 +232,14 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
     .is_some()
 }
 
+#[inline]
 fn grow_scratch<T: Clone + Default>(buffer: &mut Vec<T>, len: usize) -> bool {
-    if len <= buffer.len() {
-        return true;
-    }
+    len <= buffer.len() || grow_scratch_cold(buffer, len)
+}
+
+#[cold]
+#[inline(never)]
+fn grow_scratch_cold<T: Clone + Default>(buffer: &mut Vec<T>, len: usize) -> bool {
     if buffer.try_reserve_exact(len - buffer.len()).is_ok() {
         buffer.resize(len, T::default());
         return true;
@@ -1425,8 +1430,7 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
     for (source, out) in tiled_gradient_sources(rows).zip(&mut *buffers[0]) {
         store_gradients(pair_gradients(simd, source), out);
     }
-    let mut chunk_classes = [[0; 8]; TILE_COLS / 16];
-    let chunk_classes = chunk_classes.get_mut(..run.div_ceil(16))?;
+    let chunk_classes = scratch.classes.get_mut(..run.div_ceil(16))?;
     let full = run / 16 * 16;
     for (row_pair, rows) in source.array_windows::<WINDOW_ROWS>().step_by(2).enumerate() {
         let [first, second] = &mut buffers;

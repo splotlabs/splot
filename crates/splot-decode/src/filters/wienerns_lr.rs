@@ -231,6 +231,7 @@ impl WienerNsLrTxSkipGrid {
     }
 
     /// Row `row` from column `col` to its end, checked to hold `len` values.
+    #[inline]
     pub fn run(&self, row: usize, col: usize, len: usize) -> ReconResult<&[u8]> {
         col.checked_add(len)
             .filter(|&end| row < self.rows && end <= self.cols)
@@ -349,6 +350,8 @@ fn write_wienerns_lr_tx_skip_record(
         4 => write_tx_skip_rows::<4>(values, run, value, populated),
         8 => write_tx_skip_rows::<8>(values, run, value, populated),
         16 => write_tx_skip_rows::<16>(values, run, value, populated),
+        32 => write_tx_skip_rows::<32>(values, run, value, populated),
+        64 => write_tx_skip_rows::<64>(values, run, value, populated),
         _ => {
             let mut at = start;
             for _ in 0..run.2 {

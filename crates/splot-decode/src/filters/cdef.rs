@@ -79,7 +79,8 @@ impl<T> PlaneStripMut<'_, T> {
         self.samples.get_mut(strip_row_range(g, y)?)
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "called 3x per interior CDEF segment")]
+    #[inline(always)]
     fn rows_from(&mut self, x: usize, y: usize, w: usize, h: usize) -> Option<(&mut [T], usize)> {
         if x.checked_add(w)? > self.width || y < self.origin_y || y.checked_add(h)? > self.end_y() {
             return None;
@@ -124,16 +125,13 @@ pub(crate) fn cdef_frame_strengths(
         return None;
     }
     let damping = i32::from(cdef.cdef_damping?);
-    strengths.reserve(cdef.strengths.len());
-    for set in cdef.strengths.as_slice() {
-        strengths.push(CdefFrameParams {
-            y_pri: i32::from(set.y_pri_strength),
-            y_sec: i32::from(set.y_sec_strength),
-            uv_pri: i32::from(set.uv_pri_strength),
-            uv_sec: i32::from(set.uv_sec_strength),
-            damping,
-        });
-    }
+    strengths.extend(cdef.strengths.as_slice().iter().map(|s| CdefFrameParams {
+        y_pri: i32::from(s.y_pri_strength),
+        y_sec: i32::from(s.y_sec_strength),
+        uv_pri: i32::from(s.uv_pri_strength),
+        uv_sec: i32::from(s.uv_sec_strength),
+        damping,
+    }));
     Some(())
 }
 
@@ -156,6 +154,7 @@ impl CdefUnitGrid {
         self.values
     }
 
+    #[inline]
     fn strength_for_mi(&self, mi_row: usize, mi_col: usize) -> Result<Option<usize>, CdefError> {
         let (r, c) = (mi_row / CDEF_UNIT_MI, mi_col / CDEF_UNIT_MI);
         if r >= self.rows || c >= self.cols {
@@ -209,16 +208,15 @@ impl CdefSkipGrid {
         self.skipped_8x8
     }
 
+    #[inline]
     fn segment_skipped(&self, mi_row: usize, mi_col: usize) -> Option<[bool; CDEF_SEGMENT_BLOCKS]> {
-        if mi_col + SEGMENT_MI > self.cols {
-            return None;
-        }
-        let start = mi_row / STEP4 * self.cols.div_ceil(STEP4) + mi_col / STEP4;
-        let blocks = self
-            .skipped_8x8
-            .get(start..)?
-            .first_chunk::<CDEF_SEGMENT_BLOCKS>()?;
-        Some(blocks.map(|skipped| skipped != 0))
+        (mi_col + SEGMENT_MI <= self.cols).then(|| {
+            let start = mi_row / STEP4 * self.cols.div_ceil(STEP4) + mi_col / STEP4;
+            self.skipped_8x8
+                .get(start..)?
+                .first_chunk::<CDEF_SEGMENT_BLOCKS>()
+                .map(|b| b.map(|s| s != 0))
+        })?
     }
 
     fn all_skipped_8x8(&self, mi_row: usize, mi_col: usize) -> Result<bool, CdefError> {
@@ -258,11 +256,9 @@ impl CdefSkipGrid {
 }
 
 fn validate_grid_len(rows: usize, cols: usize, len: usize) -> Result<(), CdefError> {
-    if len == rows.checked_mul(cols).ok_or(CdefError::Geometry)? {
-        Ok(())
-    } else {
-        Err(CdefError::Geometry)
-    }
+    (len == rows.checked_mul(cols).ok_or(CdefError::Geometry)?)
+        .then_some(())
+        .ok_or(CdefError::Geometry)
 }
 
 /// Reusable worker-local scratch for [`cdef_filter_range`].
@@ -329,16 +325,13 @@ pub(crate) fn cdef_stripe_identity(
         let Some(skip_grid) = skip_grid.filter(|_| zero != [true; 2]) else {
             return Ok(zero);
         };
-        if skip_grid.unit_all_skipped(
+        let all_skip = skip_grid.unit_all_skipped(
             r0.max(r_start),
             (r0 + CDEF_UNIT_MI).min(r_end),
             c0,
             (c0 + CDEF_UNIT_MI).min(mi_cols),
-        )? {
-            Ok([true; 2])
-        } else {
-            Ok(zero)
-        }
+        )?;
+        Ok(if all_skip { [true; 2] } else { zero })
     };
     let floor = [
         strengths.iter().all(|p| p.y_pri == 0 && p.y_sec == 0),
@@ -360,19 +353,15 @@ pub(crate) fn cdef_stripe_identity(
     identity
 }
 
-fn cdef_strengths(
-    params: CdefFrameParams,
-    coeff_shift: u32,
-    (sub_x, sub_y): (usize, usize),
-) -> CdefStrengths {
+fn cdef_strengths(p: CdefFrameParams, coeff_shift: u32, (sx, sy): (usize, usize)) -> CdefStrengths {
     CdefStrengths {
-        y_pri: params.y_pri,
-        y_sec: params.y_sec,
-        uv_pri: params.uv_pri,
-        uv_sec: params.uv_sec,
-        damping: params.damping,
+        y_pri: p.y_pri,
+        y_sec: p.y_sec,
+        uv_pri: p.uv_pri,
+        uv_sec: p.uv_sec,
+        damping: p.damping,
         coeff_shift,
-        uv_dir: CDEF_UV_DIR[sub_x][sub_y],
+        uv_dir: CDEF_UV_DIR[sx][sy],
     }
 }
 
@@ -381,13 +370,10 @@ pub(crate) fn cdef_units(
     coeff_shift: u32,
     subsampling: (usize, usize),
 ) -> [Option<CdefUnitFilters>; 8] {
-    core::array::from_fn(|index| {
-        let params = *strengths.get(index)?;
-        Some(CdefUnitFilters::new(&cdef_strengths(
-            params,
-            coeff_shift,
-            subsampling,
-        )))
+    core::array::from_fn(|i| {
+        strengths
+            .get(i)
+            .map(|&p| CdefUnitFilters::new(&cdef_strengths(p, coeff_shift, subsampling)))
     })
 }
 
@@ -404,12 +390,9 @@ impl CdefLookup<'_> {
         {
             return Ok(None);
         }
-        let luma_lossless = self
-            .lossless_grid
-            .is_some_and(|grid| grid.cdef_luma_lossless(r, c));
-        let chroma_lossless = self
-            .lossless_grid
-            .is_some_and(|grid| grid.cdef_chroma_lossless(r, c));
+        let (luma_lossless, chroma_lossless) = self.lossless_grid.map_or((false, false), |g| {
+            (g.cdef_luma_lossless(r, c), g.cdef_chroma_lossless(r, c))
+        });
         if luma_lossless && (!has_chroma || chroma_lossless) {
             return Ok(None);
         }
@@ -419,6 +402,8 @@ impl CdefLookup<'_> {
         }))
     }
 
+    #[expect(clippy::inline_always, reason = "fast-path for interior CDEF segments")]
+    #[inline(always)]
     fn segment_planes(
         &self,
         r: usize,
@@ -426,17 +411,30 @@ impl CdefLookup<'_> {
         has_chroma: bool,
     ) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> {
         if self.lossless_grid.is_none() {
-            let skipped = match self.skip_grid {
-                None => Some([false; CDEF_SEGMENT_BLOCKS]),
-                Some(grid) => grid.segment_skipped(r, c),
-            };
-            if let Some(skipped) = skipped {
-                return Ok(skipped.map(|s| CdefSegmentBlock {
+            if self.skip_grid.is_none() {
+                return Ok([CdefSegmentBlock {
+                    luma: true,
+                    chroma: true,
+                }; CDEF_SEGMENT_BLOCKS]);
+            }
+            if let Some(sk) = self.skip_grid.and_then(|g| g.segment_skipped(r, c)) {
+                return Ok(sk.map(|s| CdefSegmentBlock {
                     luma: !s,
                     chroma: !s,
                 }));
             }
         }
+        self.segment_planes_slow(r, c, has_chroma)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn segment_planes_slow(
+        &self,
+        r: usize,
+        c: usize,
+        has_chroma: bool,
+    ) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> {
         let mut blocks = [CdefSegmentBlock::default(); CDEF_SEGMENT_BLOCKS];
         for (block, planes) in blocks.iter_mut().enumerate() {
             if let Some(filtered) = self.block_planes(r, c + STEP4 * block, has_chroma)? {
@@ -653,7 +651,7 @@ fn flat_window<S: ReconSample, const W: usize, const H: usize>(
 }
 
 #[expect(clippy::too_many_arguments)]
-#[inline(never)]
+#[inline]
 fn cdef_segment<S: ReconSample>(
     backend: SimdBackend,
     lookup: &CdefLookup<'_>,
@@ -720,7 +718,7 @@ fn cdef_segment<S: ReconSample>(
             left + CDEF_TAP_REACH,
             top + CDEF_TAP_REACH - y_plane.origin_y,
         );
-        let ok = if let Some(y) = S::u16_slice(y_plane.samples) {
+        if let Some(y) = S::u16_slice(y_plane.samples) {
             scratch
                 .luma
                 .gather_with(backend, y, y_plane.width, y_plane.stride, lo)
@@ -736,13 +734,12 @@ fn cdef_segment<S: ReconSample>(
             }
         } else {
             false
-        };
-        if !ok {
-            return Err(CdefError::Workspace);
         }
+        .then_some(())
+        .ok_or(CdefError::Workspace)?;
     }
     if let Some((u, v, cw, cs, co)) = chroma {
-        let ok = if let (Some(u), Some(v)) = (S::u16_slice(u), S::u16_slice(v)) {
+        if let (Some(u), Some(v)) = (S::u16_slice(u), S::u16_slice(v)) {
             scratch.pair.gather_with(backend, u, v, cw, cs, co)
         } else if let (Some(u), Some(v)) = (S::u8_slice(u), S::u8_slice(v)) {
             if unit.chroma_bytes_suffice() {
@@ -752,10 +749,9 @@ fn cdef_segment<S: ReconSample>(
             }
         } else {
             false
-        };
-        if !ok {
-            return Err(CdefError::Workspace);
         }
+        .then_some(())
+        .ok_or(CdefError::Workspace)?;
     }
     let (x0, y0) = origin;
     let mut discarded;
@@ -791,6 +787,8 @@ fn cdef_segment<S: ReconSample>(
     Ok(true)
 }
 
+#[cold]
+#[inline(never)]
 #[expect(clippy::too_many_arguments)]
 fn compute_cdef_block<S: ReconSample>(
     backend: SimdBackend,
@@ -856,7 +854,12 @@ fn compute_cdef_block<S: ReconSample>(
     {
         if luma_pad_ready {
             filter_pad_into(
-                backend, dst_y, pad, x0, y0, block_w, block_h, &y_filter, false,
+                backend,
+                dst_y,
+                pad,
+                (x0, y0, block_w, block_h),
+                &y_filter,
+                false,
             )?;
         } else {
             filter_plane_block(backend, luma_snap, bounds, (0, 0), &y_filter, pad, dst_y)?;
@@ -893,18 +896,19 @@ fn compute_chroma_pair<S: ReconSample>(
     (u_snap, v_snap): (PlaneStrip<'_, S>, PlaneStrip<'_, S>),
     (dst_u, dst_v): (&mut PlaneStripMut<'_, S>, &mut PlaneStripMut<'_, S>),
 ) -> Result<bool, CdefError> {
-    let (w, h) = (8 >> lookup.sub_x, 8 >> lookup.sub_y);
+    let (sub_x, sub_y) = (lookup.sub_x, lookup.sub_y);
+    let (w, h) = (8 >> sub_x, 8 >> sub_y);
     if (w, h) != (CHROMA_PAIR_SIDE, CHROMA_PAIR_SIDE) {
         return Ok(false);
     }
-    let (x0, y0) = ((c * MI_SIZE) >> lookup.sub_x, (r * MI_SIZE) >> lookup.sub_y);
+    let (x0, y0) = ((c * MI_SIZE) >> sub_x, (r * MI_SIZE) >> sub_y);
     let inside = (
-        ((mi_cols * MI_SIZE) >> lookup.sub_x).min(u_snap.width),
-        ((mi_rows * MI_SIZE) >> lookup.sub_y).min(u_snap.frame_height),
+        ((mi_cols * MI_SIZE) >> sub_x).min(u_snap.width),
+        ((mi_rows * MI_SIZE) >> sub_y).min(u_snap.frame_height),
     );
     let start = (
-        (mi_col_start * MI_SIZE) >> lookup.sub_x,
-        (mi_row_start * MI_SIZE) >> lookup.sub_y,
+        (mi_col_start * MI_SIZE) >> sub_x,
+        (mi_row_start * MI_SIZE) >> sub_y,
     );
     if !(block_is_interior((x0, y0), (w, h), start, inside)
         && y0 >= dst_u.origin_y
@@ -972,7 +976,7 @@ fn filter_plane_block<S: ReconSample>(
     );
     if block_is_interior((x0, y0), (w, h), (start_x, start_y), (inside_x, inside_y)) {
         gather_interior_pad(backend, snap, pad, (x0, y0, w, h))?;
-        return filter_pad_into(backend, dst, pad, x0, y0, w, h, filter, false);
+        return filter_pad_into(backend, dst, pad, (x0, y0, w, h), filter, false);
     }
     pad[..CDEF_PADDED_SIDE * CDEF_PADDED_SIDE].fill(CDEF_UNAVAILABLE);
     let src_x0 = x0.saturating_sub(CDEF_TAP_REACH).max(start_x);
@@ -986,7 +990,7 @@ fn filter_plane_block<S: ReconSample>(
         y0 as isize - CDEF_TAP_REACH as isize,
         Some(&(start_y as isize..inside_y as isize)),
     )?;
-    filter_pad_into(backend, dst, pad, x0, y0, w, h, filter, true)
+    filter_pad_into(backend, dst, pad, (x0, y0, w, h), filter, true)
 }
 
 #[inline]
@@ -1062,15 +1066,11 @@ fn gather_interior_pad<S: ReconSample>(
     )
 }
 
-#[expect(clippy::too_many_arguments)]
 fn filter_pad_into<T: ReconSample>(
     backend: SimdBackend,
     dst: &mut PlaneStripMut<'_, T>,
     pad: &[u16; CDEF_PADDED_AREA],
-    x0: usize,
-    y0: usize,
-    w: usize,
-    h: usize,
+    (x0, y0, w, h): (usize, usize, usize, usize),
     filter: &CdefBlockFilter,
     has_unavailable: bool,
 ) -> Result<(), CdefError> {

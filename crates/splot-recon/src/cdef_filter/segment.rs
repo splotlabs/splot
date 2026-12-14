@@ -237,7 +237,8 @@ impl CdefPairSegment {
     }
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
+#[inline(always)]
 fn reach_rows<T>(
     samples: &[T],
     width: usize,

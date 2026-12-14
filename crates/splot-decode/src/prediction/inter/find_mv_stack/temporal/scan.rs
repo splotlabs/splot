@@ -320,11 +320,13 @@ impl<'a> ChunkWalk<'a> {
         }
     }
 
+    #[inline]
     fn ints(&self, lane: usize) -> Option<LaneInts<'a>> {
         let ints = self.lanes.ints.as_flattened().as_flattened();
         ints.get(lane..)?.first_chunk().map(LaneInts)
     }
 
+    #[inline]
     fn target<'t>(
         &self,
         targets: &'t [ProjectionTarget],
@@ -345,7 +347,7 @@ impl<'a> ChunkWalk<'a> {
         let scanned_slot = trajectories.row_slot(source, self.y8, self.x_base);
         let mut walk = self.walk;
         while walk != 0 {
-            let lane = walk.trailing_zeros() as usize;
+            let lane = (walk.trailing_zeros() as usize) & (CHUNK - 1);
             walk &= walk - 1;
             let (Some(target), Some(ints)) =
                 (self.target(&prepared.targets, lane), self.ints(lane))
@@ -400,7 +402,7 @@ impl<'a> ChunkWalk<'a> {
     fn project(&self, prepared: &TemporalProjectionSource, output: &mut ProjectedFieldBand<'_>) {
         let mut walk = self.walk;
         while walk != 0 {
-            let lane = walk.trailing_zeros() as usize;
+            let lane = (walk.trailing_zeros() as usize) & (CHUNK - 1);
             walk &= walk - 1;
             if let (Some(target), Some(ints)) =
                 (self.target(&prepared.targets, lane), self.ints(lane))
@@ -411,6 +413,7 @@ impl<'a> ChunkWalk<'a> {
     }
 }
 
+#[inline]
 fn write_projection(
     output: &mut ProjectedFieldBand<'_>,
     target: &ProjectionTarget,
