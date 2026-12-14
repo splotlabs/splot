@@ -864,14 +864,14 @@ fn banks_blending_selectors_save_policy_and_resets() {
     f.rows.block.tip_mode()[1] = [10_000, 28 + (9 << cs), 0];
     sv.rows.block.tip_mode()[1] = [14_000, 30 + (32 << cs), 0];
     let (odq, sdq) = (*f.rows.delta_q(), *sv.rows.delta_q());
-    let (otip, stip) = (f.rows.block.tip_mode()[1], sv.rows.block.tip_mode()[1]);
+    let (otip, saved_tip) = (f.rows.block.tip_mode()[1], sv.rows.block.tip_mode()[1]);
     f.blend_from_saved(&sv);
     for i in 0..DELTA_Q_CDF_ROW_LEN - 2 {
         assert_eq!(f.rows.delta_q()[i], blend_prob(odq[i], sdq[i]));
     }
     eqs! {
         f.rows.delta_q()[DELTA_Q_CDF_ROW_LEN - 2..] => [30 + (blend_cnt(12, 28) << cs), 0];
-        f.rows.block.tip_mode()[1] => [blend_prob(otip[0], stip[0]), 28 + (blend_cnt(9, 32) << cs), 0];
+        f.rows.block.tip_mode()[1] => [blend_prob(otip[0], saved_tip[0]), 28 + (blend_cnt(9, 32) << cs), 0];
     }
 
     for (q, q_idx) in Q_CONTEXT_BASE_Q_IDX.into_iter().enumerate() {

@@ -112,24 +112,13 @@ impl From<AtlasResamplingFilter> for ResamplingFunction {
 }
 
 fn normalized_key_eq(input: &str, candidate: &[u8]) -> bool {
-    let mut a = input.bytes().filter(|&b| b != b'-' && b != b'_');
-    let mut b = candidate
-        .iter()
-        .copied()
-        .filter(|&b| b != b'-' && b != b'_');
-    let mut saw_any = false;
-    loop {
-        match (a.next(), b.next()) {
-            (Some(x), Some(y)) => {
-                if !x.is_ascii_alphanumeric() || !x.eq_ignore_ascii_case(&y) {
-                    return false;
-                }
-                saw_any = true;
-            }
-            (None, None) => return saw_any,
-            _ => return false,
-        }
-    }
+    let mut a = input.bytes().filter(|&b| b != b'-' && b != b'_').peekable();
+    a.peek().is_some()
+        && a.clone().all(|x| x.is_ascii_alphanumeric())
+        && a.map(|x| x.to_ascii_lowercase()).eq(candidate
+            .iter()
+            .filter(|&&b| b != b'-' && b != b'_')
+            .map(u8::to_ascii_lowercase))
 }
 
 impl fmt::Display for AtlasResamplingFilter {

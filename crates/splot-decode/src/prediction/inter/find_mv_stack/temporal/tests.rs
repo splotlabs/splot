@@ -754,10 +754,10 @@ fn bands_recycling_merging_and_slot_resolution() {
         f2.record_blocks(&kept);
         assert_eq!(f1.contiguous_cells(), f2.contiguous_cells());
         for bi in 0..lay.band_count() {
-            let (mut ba, mut bb) = (ready_band(lay, &m32, bi), ready_band(lay, &m32, bi));
-            ba.record_blocks(&every).unwrap();
+            let (mut band_a, mut bb) = (ready_band(lay, &m32, bi), ready_band(lay, &m32, bi));
+            band_a.record_blocks(&every).unwrap();
             bb.record_blocks(&kept).unwrap();
-            assert_eq!(ba.cells.cells(), bb.cells.cells());
+            assert_eq!(band_a.cells.cells(), bb.cells.cells());
         }
     }
 }

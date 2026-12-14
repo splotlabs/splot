@@ -668,8 +668,8 @@ fn geometry_sdp_bounds_and_child_order() {
     let r64 = root_call(B64);
     let g = r64.chroma_ref(ChromaRefGeometry::new(4, 4, bs(B32)));
     assert_eq!((g.row, g.col, g.size.index()), (0, 0, B64));
-    for (child, inh) in children_of(r64, Part::Horz, &frame(B64), true) {
-        let g = child.chroma_ref(inh);
+    for (child, inherit) in children_of(r64, Part::Horz, &frame(B64), true) {
+        let g = child.chroma_ref(inherit);
         assert_eq!((g.row, g.col, g.size.index()), (0, 0, B64));
     }
 

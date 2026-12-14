@@ -438,10 +438,10 @@ fn dispatcher_optflow_and_refinemv_grids() {
             [MotionVector::ZERO; 2]
         );
         let dec = dispatch_freeze(ws, params);
-        let clen = 64 >> (fmt.subsampling_x() + fmt.subsampling_y());
+        let chroma_len = 64 >> (fmt.subsampling_x() + fmt.subsampling_y());
         assert_eq!(visible_samples(&dec, PlaneId::Y), vec![60; 64]);
-        assert_eq!(visible_samples(&dec, PlaneId::U), vec![100; clen]);
-        assert_eq!(visible_samples(&dec, PlaneId::V), vec![130; clen]);
+        assert_eq!(visible_samples(&dec, PlaneId::U), vec![100; chroma_len]);
+        assert_eq!(visible_samples(&dec, PlaneId::V), vec![130; chroma_len]);
     }
 
     let [r0, r1] = shifted_references(32, 32);
@@ -983,15 +983,15 @@ fn patterned_frame_with_format(
             .map(|i| ((i * 29 + seed + off) % 251) as u8)
             .collect()
     };
-    let clen = w.div_ceil(1 << fmt.subsampling_x()) * h.div_ceil(1 << fmt.subsampling_y());
+    let chroma_len = w.div_ceil(1 << fmt.subsampling_x()) * h.div_ceil(1 << fmt.subsampling_y());
     frame_for(
         BitDepth::Eight,
         fmt,
         w,
         h,
         samples(w * h, 0),
-        samples(clen, 37),
-        samples(clen, 83),
+        samples(chroma_len, 37),
+        samples(chroma_len, 83),
     )
 }
 
@@ -1007,15 +1007,16 @@ fn flat_frame_with_format(
     u: u8,
     v: u8,
 ) -> DecodedFrame<u8> {
-    let clen = width.div_ceil(1 << fmt.subsampling_x()) * height.div_ceil(1 << fmt.subsampling_y());
+    let chroma_len =
+        width.div_ceil(1 << fmt.subsampling_x()) * height.div_ceil(1 << fmt.subsampling_y());
     frame_for(
         BitDepth::Eight,
         fmt,
         width,
         height,
         vec![y; width * height],
-        vec![u; clen],
-        vec![v; clen],
+        vec![u; chroma_len],
+        vec![v; chroma_len],
     )
 }
 

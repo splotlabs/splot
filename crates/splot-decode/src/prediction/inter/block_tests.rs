@@ -16,8 +16,8 @@ use crate::DecodeReferenceStateError as RE;
 use crate::bitstream::tile_payload::{
     BlockSize, BlockSymbolTraceReadError, FrameCdfSubset, GeneralIntraMultiblockError,
     GeneralIntraTreeWalkError, PartitionDecisionError, TileBlockDecodedState,
-    TileCdfSelector as Sel, TilePartitionTraversalError as Tpe, TilePartitionTraversalUnsupported,
-    try_write_symbol as write_symbol,
+    TileCdfSelector as Sel, TilePartitionTraversalError as PartErr,
+    TilePartitionTraversalUnsupported, try_write_symbol as write_symbol,
 };
 use crate::error::{DecodeError as DE, DecodeHeaderStateError as HE};
 use crate::filters::wienerns_lr::intrabc_records::IntrabcRefSelection;
@@ -214,13 +214,13 @@ fn partition_walk_failures_keep_typed_boundaries() {
         )
     };
     assert!(matches!(
-        map(Tpe::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration)),
+        map(PartErr::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration)),
         DE::UnsupportedFeature { unsupported }
             if unsupported.reason() == "inter_partition_loop_restoration"
                 && unsupported.byte_offset() == Some(offset)
                 && unsupported.spec_section() == "5.20.10.4"
     ));
-    let sdp = map(Tpe::MissingSdpLumaModeState { r: 7, c: 11 });
+    let sdp = map(PartErr::MissingSdpLumaModeState { r: 7, c: 11 });
     assert_hdr_err(
         &sdp,
         &HE::MissingSdpLumaModeState {
@@ -231,7 +231,7 @@ fn partition_walk_failures_keep_typed_boundaries() {
     assert!(crate::diagnostic::DecodeDiagnosticReport::from_decode_error(&sdp).is_none());
     let alloc = Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
     assert!(matches!(
-        map(Tpe::Allocation(alloc)),
+        map(PartErr::Allocation(alloc)),
         DE::Reconstruction {
             source: splot_recon::ReconError::WorkspaceAllocationFailed {
                 context: "inter partition traversal state",
@@ -243,15 +243,15 @@ fn partition_walk_failures_keep_typed_boundaries() {
         name: crate::DecodeLimitName::MaxTilePartitionSteps,
         actual: u64::MAX,
     };
-    assert!(matches!(map(Tpe::Limit(limit)), DE::Limit { source } if source == limit));
+    assert!(matches!(map(PartErr::Limit(limit)), DE::Limit { source } if source == limit));
     for e in [
-        Tpe::CoordinateOverflow {
+        PartErr::CoordinateOverflow {
             coordinate: "partition-test",
             base: usize::MAX,
             offset: 1,
         },
-        Tpe::Decision(PartitionDecisionError::EmptyAllowedSet),
-        Tpe::LoopRestorationSymbol(splot_core::Error::InvalidSymbolCdf {
+        PartErr::Decision(PartitionDecisionError::EmptyAllowedSet),
+        PartErr::LoopRestorationSymbol(splot_core::Error::InvalidSymbolCdf {
             offset: ByteOffset::new(0),
             bit_offset: BitOffset::from_bits(0),
             kind: SymbolCdfErrorKind::UnsupportedLength { len: 0 },
@@ -265,11 +265,11 @@ fn partition_walk_failures_keep_typed_boundaries() {
     };
     for (e, spec) in [
         (
-            Tpe::Decision(PartitionDecisionError::Literal(eof())),
+            PartErr::Decision(PartitionDecisionError::Literal(eof())),
             "5.20.3.2",
         ),
-        (Tpe::Symbol(eof()), "5.20.3.1"),
-        (Tpe::LoopRestorationSymbol(eof()), "5.20.10.5"),
+        (PartErr::Symbol(eof()), "5.20.3.1"),
+        (PartErr::LoopRestorationSymbol(eof()), "5.20.10.5"),
     ] {
         assert_malformed_spec(&map(e), offset, spec);
     }
