@@ -69,7 +69,7 @@ fn direct_stripes_write_the_canonical_allocation_and_publish_out_of_order() {
     luma.samples_mut().fill(22);
     assert_eq!(
         (luma.origin_y(), luma.end_y(), luma.width(), luma.row(3)),
-        (4, Some(8), 8, None)
+        (4, 8, 8, None)
     );
     assert_eq!(luma.row(7).map(<[u16]>::len), Some(8));
     assert!((4..8).all(|y| luma.row(y).is_some_and(|r| r.iter().all(|&s| s == 22))));

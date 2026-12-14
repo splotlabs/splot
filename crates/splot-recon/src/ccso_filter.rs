@@ -44,6 +44,7 @@ pub struct CcsoRowConfig {
 
 /// Applies AV2 § 7.19 CCSO in place to `destination[span.0..span.1]` using deblocked luma rows
 /// clamped to `tile_clamp` (`(min_luma_x, max_luma_x)`). Returns `false` if slices are short.
+#[inline]
 pub fn ccso_filter_row_with<D: ReconSample, L: ReconSample>(
     backend: SimdBackend,
     destination: &mut [D],
@@ -71,6 +72,7 @@ type CcsoRowArgs<'a, D, L> = (
 );
 
 /// Borrows a complete luma span or replicates the nearest sample at each tile edge.
+#[inline]
 fn ccso_taps<'a, L: ReconSample>(
     row: &'a [L],
     start: isize,

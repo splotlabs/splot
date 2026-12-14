@@ -186,6 +186,7 @@ impl CdefPairSegment {
         self.gather_with_mode::<T, false>(backend, u, v, width, stride, origin)
     }
 
+    #[inline]
     fn gather_with_mode<T: crate::ReconSample, const PACKED: bool>(
         &mut self,
         backend: SimdBackend,
@@ -236,6 +237,7 @@ impl CdefPairSegment {
     }
 }
 
+#[inline]
 fn reach_rows<T>(
     samples: &[T],
     width: usize,

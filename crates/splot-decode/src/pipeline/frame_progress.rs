@@ -94,6 +94,7 @@ struct DirectPlaneRegion<T> {
     stride: usize,
     frame_height: usize,
     origin_y: usize,
+    end_y: usize,
 }
 
 unsafe impl<T: Send> Send for DirectPlaneRegion<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
@@ -118,10 +119,9 @@ impl<T: ReconSample> DirectPlaneTarget<T> {
     pub(crate) const fn origin_y(&self) -> usize {
         self.region.origin_y
     }
-    pub(crate) fn end_y(&self) -> Option<usize> {
-        self.region
-            .origin_y
-            .checked_add(self.region.len.checked_div(self.region.stride)?)
+    #[inline]
+    pub(crate) const fn end_y(&self) -> usize {
+        self.region.end_y
     }
     pub(crate) const fn holds_deblocked(&self) -> bool {
         self.deblocked
@@ -479,6 +479,7 @@ impl<T: ReconSample> FrameProgress<T> {
             stride: storage.stride,
             frame_height: storage.height,
             origin_y: start,
+            end_y: end,
         })
     }
 
@@ -772,6 +773,9 @@ impl<T: ReconSample> FrontierRows<T> {
         let storage = self.progress.planes[plane.index()]?;
         Some((storage.size.width(), storage.height))
     }
+    pub(crate) fn plane_stride(&self, plane: PlaneId) -> Option<usize> {
+        Some(self.progress.planes[plane.index()]?.stride)
+    }
     pub(crate) const fn final_luma_rows(&self) -> usize {
         self.final_luma_rows
     }
@@ -883,11 +887,7 @@ impl<T: ReconSample> FrontierRows<T> {
         let (samples, len) = self.span(plane, start, end)?;
         // SAFETY: final rows at or past `released_luma_rows` are, as in `with_plane_rows_mut`, viewed by no stripe or reader, and no deblock pass writes below `final_luma_rows`.
         let rows = unsafe { slice::from_raw_parts(samples, len) };
-        let (width, stride) = (
-            self.plane_size(plane)?.0,
-            self.progress.planes[plane.index()]?.stride,
-        );
-        out.append_strided_rows(rows, stride, width);
+        out.append_samples(rows);
         Some(())
     }
 
