@@ -5,6 +5,7 @@
 
 use fearless_simd::{Bytes as _, Simd, SimdBase, u8x16, u16x8, u16x16};
 
+use crate::error::{len_err, ovf};
 use crate::intra::IntraRectBlockSize;
 #[cfg(target_arch = "x86_64")]
 use crate::wide_kernels::{PaethFn, WideKernels};
@@ -212,10 +213,7 @@ pub(crate) fn validate_intra_edge_samples<T: ReconSample>(
     bit_depth: BitDepth,
 ) -> Result<()> {
     if samples.len() != expected_len {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: expected_len,
-            actual: samples.len(),
-        });
+        return Err(len_err(expected_len, samples.len()));
     }
     let max = bit_depth.max_sample();
     if samples.len() == 1 {
@@ -225,10 +223,10 @@ pub(crate) fn validate_intra_edge_samples<T: ReconSample>(
             Ok(())
         };
     }
-    if !crate::sample_range::samples_exceed(samples, max) {
-        return Ok(());
+    if crate::sample_range::samples_exceed(samples, max) {
+        return find_exceeded_sample(samples, max);
     }
-    find_exceeded_sample(samples, max)
+    Ok(())
 }
 
 #[cold]
@@ -252,10 +250,7 @@ pub(crate) fn validate_dc_edge<T: ReconSample>(
     expected_len: usize,
     bit_depth: BitDepth,
 ) -> Result<Option<u32>> {
-    Ok(
-        validate_dc_edge_sampled_sum(samples, expected_len, 1, bit_depth)?
-            .map(|sampled| sampled.sum),
-    )
+    Ok(validate_dc_edge_sampled_sum(samples, expected_len, 1, bit_depth)?.map(|edge| edge.sum))
 }
 
 pub(crate) fn validate_dc_edge_sampled_sum<T: ReconSample>(
@@ -265,42 +260,32 @@ pub(crate) fn validate_dc_edge_sampled_sum<T: ReconSample>(
     bit_depth: BitDepth,
 ) -> Result<Option<DcEdgeSum>> {
     if step == 0 {
-        return Err(ReconError::ArithmeticOverflow {
-            context: "intra DC edge sampling step",
-        });
+        return Err(ovf("intra DC edge sampling step"));
     }
     let Some(samples) = samples else {
         return Ok(None);
     };
     if samples.len() != expected_len {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: expected_len,
-            actual: samples.len(),
-        });
+        return Err(len_err(expected_len, samples.len()));
     }
     let max = bit_depth.max_sample();
     if (step == 1 || step == 2)
         && let Some(sum) = dense_dc_edge_sum(samples, max, step == 2)
     {
-        let count = if step == 1 {
-            samples.len()
-        } else {
-            samples.len().div_ceil(2)
-        } as u32;
-        return Ok(Some(DcEdgeSum { sum, count }));
+        return Ok(Some(DcEdgeSum {
+            sum,
+            count: samples.len().div_ceil(step) as u32,
+        }));
     }
-    let mut sum = 0u32;
-    let mut count = 0u32;
     validate_intra_edge_samples(samples, expected_len, bit_depth)?;
+    let (mut sum, mut count) = (0u32, 0u32);
     for sample in samples.iter().step_by(step) {
-        sum =
-            sum.checked_add(u32::from(sample.to_u16()))
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "intra DC edge sample sum",
-                })?;
-        count = count.checked_add(1).ok_or(ReconError::ArithmeticOverflow {
-            context: "intra DC edge sample count",
-        })?;
+        sum = sum
+            .checked_add(u32::from(sample.to_u16()))
+            .ok_or(ovf("intra DC edge sample sum"))?;
+        count = count
+            .checked_add(1)
+            .ok_or(ovf("intra DC edge sample count"))?;
     }
     Ok(Some(DcEdgeSum { sum, count }))
 }
@@ -332,16 +317,12 @@ pub(crate) fn validate_output_shape(
             storage_width: width,
         });
     }
-
     let required = (size.height() - 1)
         .checked_mul(stride_samples)
         .and_then(|prefix| prefix.checked_add(width))
-        .ok_or(ReconError::ArithmeticOverflow { context })?;
+        .ok_or(ovf(context))?;
     if output_len < required {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: required,
-            actual: output_len,
-        });
+        return Err(len_err(required, output_len));
     }
     Ok(required)
 }
@@ -370,10 +351,9 @@ pub(crate) fn fill_validated_output_shape<T: ReconSample>(
     required: usize,
     sample: T,
 ) {
-    for row_index in 0..size.height() {
-        let row_start = row_index * stride_samples;
-        let row_end = row_start + size.width();
-        output[row_start..row_end].fill(sample);
+    for row in 0..size.height() {
+        let start = row * stride_samples;
+        output[start..start + size.width()].fill(sample);
     }
     debug_assert!(required <= output.len());
 }
@@ -381,40 +361,35 @@ pub(crate) fn fill_validated_output_shape<T: ReconSample>(
 #[inline]
 pub(crate) fn approx_divide(num: u32, den: u32) -> Result<u16> {
     if den == 0 {
-        return Err(ReconError::ArithmeticOverflow {
-            context: "intra DC approximate divisor",
-        });
+        return Err(ovf("intra DC approximate divisor"));
     }
     let (shift, scale) = resolve_divisor_32(den)?;
     let scaled = num
         .checked_mul(u32::from(scale))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "intra DC approximate division product",
-        })?;
-    u16::try_from(round2_u32(scaled, shift)).map_err(|_| ReconError::ArithmeticOverflow {
-        context: "intra DC approximate division result",
-    })
+        .ok_or(ovf("intra DC approximate division product"))?;
+    u16::try_from(round2_u32(scaled, shift))
+        .map_err(|_| ovf("intra DC approximate division result"))
 }
 
 pub(crate) fn resolve_division(num: i32, den: i32, shift: u8) -> i16 {
     if num == 0 || den <= 0 {
         return 0;
     }
-    let scale_lut = |val: u32, s: u8| {
-        if s > DIV_LUT_BITS {
-            round2_u32(val, s - DIV_LUT_BITS)
+    let scale_lut = |val: u32, bits: u8| {
+        if bits > DIV_LUT_BITS {
+            round2_u32(val, bits - DIV_LUT_BITS)
         } else {
-            val << (DIV_LUT_BITS - s)
+            val << (DIV_LUT_BITS - bits)
         }
     };
-    let (n_abs, d) = (num.unsigned_abs(), den as u32);
-    let (shift_n, shift_d) = (n_abs.ilog2() as u8, d.ilog2() as u8);
-    let f_d = scale_lut(d - (1u32 << shift_d), shift_d) as usize;
+    let (n_abs, d_val) = (num.unsigned_abs(), den as u32);
+    let (shift_n, shift_d) = (n_abs.ilog2() as u8, d_val.ilog2() as u8);
+    let f_d = scale_lut(d_val - (1u32 << shift_d), shift_d) as usize;
     let f_n = scale_lut(n_abs, shift_n);
     let shift_add = i32::from(shift_d) - i32::from(shift_n) - i32::from(shift);
     let max = (2i32 << shift) - 1;
-    let mut ret = if shift_add <= 1 {
-        let shift0 = i32::from(DIV_LUT_PREC_BITS) + i32::from(DIV_LUT_BITS) + shift_add;
+    let ret = if shift_add <= 1 {
+        let shift0 = i32::from(DIV_LUT_PREC_BITS + DIV_LUT_BITS) + shift_add;
         if shift0 >= 0 {
             (i32::from(DIV_LUT.get(f_d).copied().unwrap_or(0)) * f_n as i32) >> shift0
         } else {
@@ -424,39 +399,32 @@ pub(crate) fn resolve_division(num: i32, den: i32, shift: u8) -> i16 {
         0
     }
     .min(max);
-    if num < 0 {
-        ret = -ret;
-    }
-    ret as i16
+    (if num < 0 { -ret } else { ret }) as i16
 }
 
 pub(crate) fn round2_u32(value: u32, shift: u8) -> u32 {
     splot_core::math::round2_unsigned(u64::from(value), u32::from(shift)) as u32
 }
 
-/// AV2 §7.13.2.9 / §7.13.2.12 `resolve_divisor(D)`: decomposes `D` so that `1/D ≈ scale / 2^shift`, returning `(shift, scale)` with `scale` at `DIV_LUT_PREC_BITS` precision.
+/// AV2 §7.13.2.9 / §7.13.2.12 `resolve_divisor(D)`: returns `(shift, scale)` for `1/D ≈ scale / 2^shift`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn resolve_divisor(den: u64) -> Result<(u8, u16)> {
     if den == 0 {
-        return Err(ReconError::ArithmeticOverflow {
-            context: "intra DC divisor resolution",
-        });
+        return Err(ovf("intra DC divisor resolution"));
     }
-    let n = den.ilog2() as u8;
-    let e = den - (1u64 << n);
-    let f = if n > DIV_LUT_BITS {
-        let s = n - DIV_LUT_BITS;
-        ((e + (1u64 << (s - 1))) >> s) as usize
+    let bits = den.ilog2() as u8;
+    let frac = den - (1u64 << bits);
+    let idx = if bits > DIV_LUT_BITS {
+        let shift = bits - DIV_LUT_BITS;
+        ((frac + (1u64 << (shift - 1))) >> shift) as usize
     } else {
-        (e << (DIV_LUT_BITS - n)) as usize
+        (frac << (DIV_LUT_BITS - bits)) as usize
     };
     let scale = DIV_LUT
-        .get(f)
+        .get(idx)
         .copied()
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "intra DC divisor lookup",
-        })?;
-    Ok((n + DIV_LUT_PREC_BITS, scale))
+        .ok_or(ovf("intra DC divisor lookup"))?;
+    Ok((bits + DIV_LUT_PREC_BITS, scale))
 }
 
 #[inline]

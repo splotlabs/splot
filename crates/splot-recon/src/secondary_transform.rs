@@ -14,6 +14,7 @@ use splot_core::simd::SimdBackend;
 use splot_tables::tables::secondary_transform::{IST_4X4_KERNEL, IST_8X8_KERNEL, STX_SCAN_MAP};
 
 use crate::coefficient_scan::TransformClass;
+use crate::error::len_err;
 use crate::{BitDepth, KernelSelection, ReconError, Result};
 
 const IST_4X4_HEIGHT: usize = 8;
@@ -85,26 +86,24 @@ pub fn secondary_transform_layout(
         ..
     } = *params;
     let (scan, bound) = validated(params, w.wrapping_mul(h), 0)?;
-    let large = w >= 8 && h >= 8;
-    let width = if large { IST_8X8_WIDTH } else { IST_4X4_WIDTH };
+    let (large, stx) = (w >= 8 && h >= 8, sec_tx_type - 1);
+    let (width, scan_bwl, scan_w) = if large {
+        (IST_8X8_WIDTH, 3u32, 8usize)
+    } else {
+        (IST_4X4_WIDTH, 2, 4)
+    };
     let invalid = || ReconError::InvalidParameter {
         context: "SecondaryTransformInvalidParams",
     };
-    let stx = sec_tx_type - 1;
     let mut inputs = [0u16; IST_8X8_HEIGHT];
     inputs[..n].copy_from_slice(&scan[..n]); // splot-copy-ok: primary scan prefix of secondary transform inputs
-    let (scan_bwl, scan_w) = if large {
-        (3u32, 8usize)
-    } else {
-        (2u32, 4usize)
-    };
     let mut outputs = [0u16; IST_8X8_WIDTH];
-    for (i, slot) in outputs[..width].iter_mut().enumerate() {
+    for (idx, slot) in outputs[..width].iter_mut().enumerate() {
         let pos = if large {
             STX_SCAN_ORDER_8X8
-                [usize::try_from(STX_SCAN_MAP[kernel][stx][i]).map_err(|_| invalid())?]
+                [usize::try_from(STX_SCAN_MAP[kernel][stx][idx]).map_err(|_| invalid())?]
         } else {
-            STX_SCAN_ORDER_4X4[i]
+            STX_SCAN_ORDER_4X4[idx]
         };
         let (x, y) = (pos & (scan_w - 1), pos >> scan_bwl);
         *slot =
@@ -346,12 +345,9 @@ fn dequantized_inputs_with(
             }
         }
         SecondaryQuant::Scan(values) => {
-            let dst = coefs[..params.n].get_mut(..values.len()).ok_or(
-                ReconError::BufferLengthMismatch {
-                    expected: 0,
-                    actual: 0,
-                },
-            )?;
+            let dst = coefs[..params.n]
+                .get_mut(..values.len())
+                .ok_or(len_err(0, 0))?;
             dst.copy_from_slice(values); // splot-copy-ok: scan-ordered inputs go directly into the dequantization lanes.
         }
     }
@@ -400,10 +396,7 @@ fn validated(
     }
     let scan = crate::coefficient_scan_slice(w, h, primary_scan_class)?;
     if len != w * h || coded > len {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
+        return Err(len_err(0, 0));
     }
     Ok((scan, 1i32 << (u32::from(bit_depth.bits()) + 7)))
 }
@@ -580,32 +573,24 @@ fn raster_rows<S: Simd>(
 }
 
 static IST_4X4_PAIRS: [[[[i16; 2 * IST_4X4_WIDTH]; IST_4X4_HEIGHT / 2]; STX_TYPES - 1];
-    IST_SET_SIZE_4X4] = pair_kernels(&IST_4X4_KERNEL, &STX_SCAN_ORDER_4X4);
-
-const fn pair_kernels<
-    const W: usize,
-    const H: usize,
-    const T: usize,
-    const S: usize,
-    const W2: usize,
-    const H2: usize,
->(
-    kernels: &[[[[i8; W]; H]; T]; S],
-    raster_positions: &[usize; W],
-) -> [[[[i16; W2]; H2]; T]; S] {
-    assert!(W2 == 2 * W && 2 * H2 == H);
-    let mut out = [[[[0i16; W2]; H2]; T]; S];
-    let mut index = 0;
-    while index < S * T * H * W {
-        let (set, rest) = (index / (T * H * W), index % (T * H * W));
-        let (kind, rest) = (rest / (H * W), rest % (H * W));
-        let (row, col) = (rest / W, rest % W);
-        let weight = kernels[set][kind][row][col];
-        out[set][kind][row / 2][2 * raster_positions[col] + row % 2] = weight as i16;
-        index += 1;
+    IST_SET_SIZE_4X4] = {
+    let mut out =
+        [[[[0i16; 2 * IST_4X4_WIDTH]; IST_4X4_HEIGHT / 2]; STX_TYPES - 1]; IST_SET_SIZE_4X4];
+    let stride = (STX_TYPES - 1) * IST_4X4_HEIGHT * IST_4X4_WIDTH;
+    let mut idx = 0;
+    while idx < IST_SET_SIZE_4X4 * stride {
+        let (set, rem) = (idx / stride, idx % stride);
+        let (kind, rem) = (
+            rem / (IST_4X4_HEIGHT * IST_4X4_WIDTH),
+            rem % (IST_4X4_HEIGHT * IST_4X4_WIDTH),
+        );
+        let (row, col) = (rem / IST_4X4_WIDTH, rem % IST_4X4_WIDTH);
+        out[set][kind][row / 2][2 * STX_SCAN_ORDER_4X4[col] + row % 2] =
+            IST_4X4_KERNEL[set][kind][row][col] as i16;
+        idx += 1;
     }
     out
-}
+};
 
 #[inline]
 fn accumulate_kernel_pairs<S: Simd, const W2: usize, const N: usize>(
@@ -758,10 +743,9 @@ mod tests {
         dc[0] = 128;
         run_ist(&mut dc, &mk(4, 4, IST_4X4_HEIGHT, 0, 1, false)).unwrap();
         assert_eq!((dc[0], dc[1], dc[4]), (102, -45, -53));
-
-        let b16: [i32; 16] = core::array::from_fn(|i| (i as i32) * 5 - 30);
+        let b16: [i32; 16] = core::array::from_fn(|idx| (idx as i32) * 5 - 30);
         let p_plain = mk(4, 4, IST_4X4_HEIGHT, 1, 1, false);
-        for p in [
+        for prm in [
             p_plain,
             mk(4, 4, IST_4X4_HEIGHT, 1, 1, true),
             SecondaryInverseTransform {
@@ -769,21 +753,20 @@ mod tests {
                 ..p_plain
             },
         ] {
-            check_ref(b16, &p);
+            check_ref(b16, &prm);
         }
-
         let mut st = 0x9e37_79b9_7f4a_7c15u64;
         for (bd, range) in [(BitDepth::Eight, 8), (BitDepth::Ten, 6)] {
             let bound = 1i32 << (u32::from(bd.bits()) + 7);
             for kernel in [0, 5, 10] {
                 for sec in 1..STX_TYPES {
-                    for transpose in [false, true] {
+                    for tr in [false, true] {
                         for pat in 0..4u8 {
-                            let base: [i32; 64] = core::array::from_fn(|i| match pat {
+                            let base: [i32; 64] = core::array::from_fn(|idx| match pat {
                                 0 => 0,
                                 1 => bound - 1,
                                 2 => {
-                                    if i & 1 == 0 {
+                                    if idx & 1 == 0 {
                                         -bound
                                     } else {
                                         bound - 1
@@ -793,19 +776,19 @@ mod tests {
                                     (((crate::lcg_next(&mut st) >> 40) as i32) - (1 << 23)) >> range
                                 }
                             });
-                            for n in [IST_8X8_HEIGHT, 20, 7] {
+                            for cnt in [IST_8X8_HEIGHT, 20, 7] {
                                 check_ref(
                                     base,
                                     &SecondaryInverseTransform {
                                         bit_depth: bd,
-                                        ..mk(8, 8, n, kernel, sec, transpose)
+                                        ..mk(8, 8, cnt, kernel, sec, tr)
                                     },
                                 );
                             }
                         }
                     }
                 }
-                let small: [i32; 16] = core::array::from_fn(|i| match i % 4 {
+                let small: [i32; 16] = core::array::from_fn(|idx| match idx % 4 {
                     0 => 0,
                     1 => bound - 1,
                     2 => -bound,
@@ -848,7 +831,6 @@ mod tests {
             ));
         }
         assert_eq!(blk, [0; 16]);
-
         let resolved =
             splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
         let pairs = [
@@ -861,9 +843,9 @@ mod tests {
             (16, 8, 32, 5, false),
         ] {
             let par = mk(bw, bh, cnt, krn, 2, tr);
-            let init: Vec<i32> = (0..bw * bh).map(|i| (i as i32 * 53) - 310).collect();
+            let init: Vec<i32> = (0..bw * bh).map(|idx| (idx as i32 * 53) - 310).collect();
             let quant: Vec<i32> = (0..(bw * bh).min(36))
-                .map(|i| (i as i32 * 19) - 100)
+                .map(|idx| (idx as i32 * 19) - 100)
                 .collect();
             let (coded, qz) = ((bw * bh).min(bw * 2), (96, 144, 2));
             let res = pairs.map(|(be, ks)| {

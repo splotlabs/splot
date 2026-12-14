@@ -12,6 +12,7 @@ use splot_core::simd::SimdBackend;
 
 use splot_tables::tables::quantizer::QUANTIZER_MATRIX;
 
+use crate::error::len_err;
 use crate::intra_dc_math::round2_u32;
 use crate::sample_range::zero_padded_group;
 use crate::{BitDepth, ReconError, Result};
@@ -21,20 +22,19 @@ mod cctx;
 pub use cctx::{CCTX_MTX, dequantize_cctx_pair_with};
 
 const MAX_DEQUANT_DIM: usize = 32;
-
 const QUANT_TABLE_BITS: u32 = 3;
-
 const QM_WEIGHT_SHIFT: u32 = 5;
 
 /// AV2 § 7.14.4 per-coefficient dequantization (steps 3-8).
 #[must_use]
 pub fn dequant_coefficient(quant_coeff: i32, q2: u32, dq_denom: u32, bit_depth: BitDepth) -> i32 {
     let sign = if quant_coeff < 0 { -1 } else { 1 };
-    let dq_high = quant_coeff.unsigned_abs().wrapping_mul(q2);
-    let dq = round2_u32(dq_high & 0xFF_FFFF, QUANT_TABLE_BITS as u8);
-    let dq2 = sign * (dq / dq_denom.max(1)) as i32;
+    let dq = round2_u32(
+        quant_coeff.unsigned_abs().wrapping_mul(q2) & 0xFF_FFFF,
+        QUANT_TABLE_BITS as u8,
+    );
     let bound = 1i32 << (7 + u32::from(bit_depth.bits()));
-    dq2.clamp(-bound, bound - 1)
+    (sign * (dq / dq_denom.max(1)) as i32).clamp(-bound, bound - 1)
 }
 
 /// Caller-resolved parameters for the AV2 § 7.14.4 transform-block dequantization (the non-quantization-matrix path).
@@ -138,10 +138,7 @@ fn dequant_block_prefix(
     debug_assert!(tx_width <= MAX_DEQUANT_DIM && tx_height <= MAX_DEQUANT_DIM);
     let expected = tx_width * tx_height;
     if quant_len > expected || out_len != expected {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
+        return Err(len_err(0, 0));
     }
     if !params.dq_denom.max(1).is_power_of_two() {
         return Err(ReconError::InvalidParameter {
@@ -412,7 +409,7 @@ mod tests {
     #[test]
     fn scalar_dequant_qm_and_validation_invariants() {
         use BitDepth::{Eight as B8, Ten as B10};
-        for (c, q, d, bd, want) in [
+        for (coeff, q2, denom, bd, want) in [
             (4, 16, 1, B8, 8),
             (-4, 16, 1, B8, -8),
             (0, 16, 1, B8, 0),
@@ -423,7 +420,7 @@ mod tests {
             (-0xFF_FFFF, 1, 1, B8, -32768),
             (0xFF_FFFF, 1, 1, B10, 131_071),
         ] {
-            assert_eq!(dequant_coefficient(c, q, d, bd), want);
+            assert_eq!(dequant_coefficient(coeff, q2, denom, bd), want);
         }
         assert_eq!(
             [
@@ -437,16 +434,14 @@ mod tests {
             dequant_coefficient(i32::MIN, u32::MAX, 0, B8),
             qm_weighted_quantizer(u32::MAX, i32::MAX),
         );
-
         let mut out = [0i32; 16];
-        let p = DequantBlockParams {
+        let prm = DequantBlockParams {
             dc_quant: 16,
             ac_quant: 32,
             ..mk_params(4, 4)
         };
-        dequantize_block(&p, &[1; 16], &mut out).unwrap();
+        dequantize_block(&prm, &[1; 16], &mut out).unwrap();
         assert_eq!((out[0], &out[1..]), (2, &[4; 15][..]));
-
         let qm = QmDequant {
             seg_level: 0,
             plane_is_chroma: false,
@@ -468,15 +463,20 @@ mod tests {
             quantization_matrix_weight(&qm, 0, 0, 4, 4).unwrap(),
             i32::from(QUANTIZER_MATRIX[0][0][0])
         );
-        let qmc = QmDequant {
-            plane_is_chroma: true,
-            ..qm.clone()
-        };
         assert_eq!(
-            quantization_matrix_weight(&qmc, 0, 0, 4, 4).unwrap(),
+            quantization_matrix_weight(
+                &QmDequant {
+                    plane_is_chroma: true,
+                    ..qm.clone()
+                },
+                0,
+                0,
+                4,
+                4
+            )
+            .unwrap(),
             i32::from(QUANTIZER_MATRIX[0][1][0])
         );
-
         let bad_qm = QmDequant {
             seg_level: 99,
             ..qm.clone()
@@ -485,16 +485,15 @@ mod tests {
             dq_denom: 3,
             ..mk_params(4, 4)
         };
-        let errs = [
-            quantization_matrix_weight(&bad_qm, 0, 0, 4, 4).unwrap_err(),
-            quantization_matrix_weight(&qm, 4, 0, 4, 4).unwrap_err(),
-            quantization_matrix_weight(&qm, 0, 4, 4, 4).unwrap_err(),
-            dequantize_block(&bad_d, &[7; 16], &mut out).unwrap_err(),
-            dequantize_block(&mk_params(5, 4), &[0; 20], &mut [0; 20]).unwrap_err(),
-            dequantize_block(&mk_params(4, 4), &[0; 17], &mut out).unwrap_err(),
-        ];
         assert!(matches!(
-            errs,
+            [
+                quantization_matrix_weight(&bad_qm, 0, 0, 4, 4).unwrap_err(),
+                quantization_matrix_weight(&qm, 4, 0, 4, 4).unwrap_err(),
+                quantization_matrix_weight(&qm, 0, 4, 4, 4).unwrap_err(),
+                dequantize_block(&bad_d, &[7; 16], &mut out).unwrap_err(),
+                dequantize_block(&mk_params(5, 4), &[0; 20], &mut [0; 20]).unwrap_err(),
+                dequantize_block(&mk_params(4, 4), &[0; 17], &mut out).unwrap_err(),
+            ],
             [
                 ReconError::InvalidParameter { .. },
                 ReconError::InvalidParameter { .. },
@@ -542,7 +541,7 @@ mod tests {
                                 user,
                             })
                         };
-                        let p = DequantBlockParams {
+                        let prm = DequantBlockParams {
                             dc_quant: qf(crate::lcg_next(&mut st)),
                             ac_quant: qf(crate::lcg_next(&mut st)),
                             tx_width: tw,
@@ -562,11 +561,11 @@ mod tests {
                         let samples = tw * th;
                         for pat in 0..4u8 {
                             let quant: Vec<i32> = (0..samples)
-                                .map(|i| match pat {
+                                .map(|idx| match pat {
                                     0 => 0,
                                     1 => i32::MAX,
                                     2 => {
-                                        if i & 1 == 0 {
+                                        if idx & 1 == 0 {
                                             i32::MIN
                                         } else {
                                             i32::MAX
@@ -580,19 +579,19 @@ mod tests {
                                     continue;
                                 }
                                 let rows = len.next_multiple_of(tw);
-                                let exp = reference_dequantize(&p, &quant[..len]).map(|mut v| {
+                                let exp = reference_dequantize(&prm, &quant[..len]).map(|mut v| {
                                     v.resize(rows, 0);
                                     v
                                 });
                                 let mut act = vec![i32::MIN; rows];
-                                let got = splot_core::with_simd!(backend, simd => dequantize_groups(simd, &p, &quant[..len], &mut act));
+                                let got = splot_core::with_simd!(backend, simd => dequantize_groups(simd, &prm, &quant[..len], &mut act));
                                 match exp {
-                                    Ok(e) => {
+                                    Ok(ev) => {
                                         got.unwrap();
-                                        assert_eq!(act, e);
+                                        assert_eq!(act, ev);
                                     }
-                                    Err(e) => {
-                                        assert_eq!(got.unwrap_err().to_string(), e.to_string());
+                                    Err(err) => {
+                                        assert_eq!(got.unwrap_err().to_string(), err.to_string());
                                     }
                                 }
                             }

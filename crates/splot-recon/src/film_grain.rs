@@ -82,8 +82,7 @@ impl<'a, T: ReconSample> SourcePlane<'a, T> {
         let samples = if height == 0 {
             &[]
         } else {
-            let start = rect.y() * stride + rect.x();
-            &plane.samples()[start..]
+            &plane.samples()[rect.y() * stride + rect.x()..]
         };
         Ok(Self {
             samples,
@@ -107,12 +106,12 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
     mut spare: FramePlaneSamples<T>,
 ) -> Result<DecodedFrame<T>> {
     let grain = ActiveFilmGrain { model, grain_seed };
-    let visible = frame.visible_luma_rect();
-    let width = visible.width();
-    let height = visible.height();
-    let pixel_format = frame.pixel_format();
-    let sub_x = usize::from(pixel_format.subsampling_x());
-    let sub_y = usize::from(pixel_format.subsampling_y());
+    let (visible, pixel_format) = (frame.visible_luma_rect(), frame.pixel_format());
+    let (width, height) = (visible.width(), visible.height());
+    let (sub_x, sub_y) = (
+        usize::from(pixel_format.subsampling_x()),
+        usize::from(pixel_format.subsampling_y()),
+    );
     let geometry = GrainGeometry {
         widths: plane_axis_lengths(width, sub_x),
         heights: plane_axis_lengths(height, sub_y),
@@ -120,14 +119,13 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
         sub_y,
         bit_depth: frame.bit_depth().bits(),
     };
-    let planes = [Some(frame.y()), frame.u(), frame.v()];
     let mut sources = [SourcePlane {
         samples: &[],
         stride: 0,
         width: 0,
     }; 3];
     let mut num_planes = 0usize;
-    for (index, plane) in planes
+    for (index, plane) in [Some(frame.y()), frame.u(), frame.v()]
         .into_iter()
         .take(pixel_format.num_planes())
         .map_while(|plane| plane)
@@ -185,11 +183,7 @@ impl<T: ReconSample> GrainDestination<T> {
             pool.recycle(core::mem::take(&mut samples));
             samples = pool.take(len);
         }
-        if samples.len() < len {
-            samples.resize(len, T::default());
-        } else {
-            samples.truncate(len);
-        }
+        samples.resize(len, T::default());
         Self { samples, stride }
     }
 
@@ -307,21 +301,26 @@ fn synthesize<S: Simd, T: ReconSample>(
             &mut grain_scratch.templates,
         )?;
         let luma_size = if model.film_grain_block_size { 32 } else { 16 };
-        let width = geometry.widths[0];
         let chroma_width = if num_planes > 1 {
             geometry.widths[1]
         } else {
             0
         };
-        let widths = &geometry.widths[..num_planes];
         for stripe in &mut grain_scratch.stripes {
-            stripe.prepare(widths, luma_size, geometry.sub_x, geometry.sub_y);
+            stripe.prepare(
+                &geometry.widths[..num_planes],
+                luma_size,
+                geometry.sub_x,
+                geometry.sub_y,
+            );
         }
-        grain_scratch.rows.prepare(width, chroma_width);
+        grain_scratch.rows.prepare(geometry.widths[0], chroma_width);
         let active: [bool; 3] = noise.each_ref().map(Option::is_some);
-        let templates = &grain_scratch.templates;
-        let stripes = &mut grain_scratch.stripes;
-        let scratch = &mut grain_scratch.rows;
+        let (templates, stripes, scratch) = (
+            &grain_scratch.templates,
+            &mut grain_scratch.stripes,
+            &mut grain_scratch.rows,
+        );
         for luma_num in 0..stripe_count(geometry.heights[0], luma_size) {
             let current = luma_num & 1;
             fill_stripe(
@@ -342,8 +341,8 @@ fn synthesize<S: Simd, T: ReconSample>(
                 let plane_sub_y = if plane > 0 { geometry.sub_y } else { 0 };
                 let stripe_shift = 4 + usize::from(model.film_grain_block_size) - plane_sub_y;
                 let blend_rows = if plane_sub_y == 0 { 2 } else { 1 };
-                let plane_width = geometry.widths[plane];
-                let stripe_width = stripes[current].widths[plane];
+                let (plane_width, stripe_width) =
+                    (geometry.widths[plane], stripes[current].widths[plane]);
                 let params = NoiseParams {
                     shift: model.grain_scaling_minus_8 + 8,
                     min: min_value,
@@ -380,9 +379,11 @@ fn synthesize<S: Simd, T: ReconSample>(
                         } else {
                             fresh
                         };
-                    let src = sources[plane].row(row);
-                    let output = outputs[plane].row_mut(row, plane_width);
-                    let lut = &plane_noise.lut;
+                    let (src, output, lut) = (
+                        sources[plane].row(row),
+                        outputs[plane].row_mut(row, plane_width),
+                        &plane_noise.lut,
+                    );
                     if plane == 0 {
                         add_luma_noise_row(simd, output, src, lut, noise_row, params)?;
                         continue;
@@ -404,19 +405,17 @@ fn synthesize<S: Simd, T: ReconSample>(
                             scale_index_row(simd, scale, index, lut);
                             add_noise_row(simd, output, src, scale, noise_row, params)?;
                         }
-                        ScaleTable::Wide { planes, tail } => {
-                            add_wide_scale_noise_row(
-                                simd,
-                                output,
-                                src,
-                                Some(index),
-                                noise_row,
-                                planes,
-                                *tail,
-                                lut.bit_depth,
-                                params,
-                            )?;
-                        }
+                        ScaleTable::Wide { planes, tail } => add_wide_scale_noise_row(
+                            simd,
+                            output,
+                            src,
+                            Some(index),
+                            noise_row,
+                            planes,
+                            *tail,
+                            lut.bit_depth,
+                            params,
+                        )?,
                     }
                 }
             }
@@ -503,13 +502,10 @@ impl ScaleLut {
         let fits = bit_depth <= 10
             && coarse[256] == coarse[255]
             && coarse[..256].iter().zip(&mut bytes).all(|(&value, slot)| {
-                match u8::try_from(value) {
-                    Ok(byte) => {
-                        *slot = byte;
-                        true
-                    }
-                    Err(_) => false,
-                }
+                u8::try_from(value).is_ok_and(|byte| {
+                    *slot = byte;
+                    true
+                })
             });
         let table = if !fits {
             let planes = Box::new(core::array::from_fn(|byte| {
@@ -524,31 +520,24 @@ impl ScaleLut {
         } else {
             let packed = (bit_depth > 8)
                 .then(|| {
-                    let (mut min_s, mut max_s) = (coarse[0], coarse[0]);
-                    let (mut min_d, mut max_d) = (i32::MAX, i32::MIN);
-                    for x in 0..256 {
-                        let s = coarse[x];
-                        let d = coarse[x + 1] - s;
-                        min_s = min_s.min(s);
-                        max_s = max_s.max(s);
-                        min_d = min_d.min(d);
-                        max_d = max_d.max(d);
+                    let (mut min_s, mut max_s, mut min_d, mut max_d) =
+                        (coarse[0], coarse[0], i32::MAX, i32::MIN);
+                    for pair in coarse.windows(2) {
+                        let (s, d) = (pair[0], pair[1] - pair[0]);
+                        (min_s, max_s, min_d, max_d) =
+                            (min_s.min(s), max_s.max(s), min_d.min(d), max_d.max(d));
                     }
                     let bits = |span: u32| (u32::BITS - span.leading_zeros()) as u8;
-                    let s_bits = bits((max_s - min_s) as u32);
-                    let d_bits = bits((max_d - min_d) as u32);
-                    (s_bits < 8 && s_bits + d_bits <= 8).then(|| {
-                        let packed_bytes = core::array::from_fn(|x| {
-                            let s = (coarse[x] - min_s) as u8;
-                            let d = (coarse[x + 1] - coarse[x] - min_d) as u8;
-                            s | (d << s_bits)
-                        });
-                        PackedScaleLut {
-                            bytes: packed_bytes,
-                            min_s: min_s as i16,
-                            min_d: min_d as i16,
-                            s_bits,
-                        }
+                    let (s_bits, d_bits) =
+                        (bits((max_s - min_s) as u32), bits((max_d - min_d) as u32));
+                    (s_bits < 8 && s_bits + d_bits <= 8).then(|| PackedScaleLut {
+                        bytes: core::array::from_fn(|x| {
+                            ((coarse[x] - min_s) as u8)
+                                | (((coarse[x + 1] - coarse[x] - min_d) as u8) << s_bits)
+                        }),
+                        min_s: min_s as i16,
+                        min_d: min_d as i16,
+                        s_bits,
                     })
                 })
                 .flatten();
@@ -908,33 +897,26 @@ fn scaling_points_for_plane(model: &FilmGrainModel, plane: usize) -> &[FilmGrain
 }
 
 fn init_scaling_lut(points: &[FilmGrainScalingPoint], lut: &mut [i32; SCALING_LUT_LEN]) {
-    if points.is_empty() {
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
         return;
-    }
-    let first_x = points[0].value.min(255) as usize;
-    let first_y = points[0].scaling as i32;
-    for value in lut[..256].iter_mut().take(first_x) {
-        *value = first_y;
-    }
+    };
+    lut[..first.value.min(255) as usize].fill(first.scaling as i32);
     for pair in points.windows(2) {
-        let start = pair[0];
-        let end = pair[1];
-        let start_x = start.value.min(255) as usize;
-        let end_x = end.value.min(255) as usize;
+        let (start_x, end_x) = (
+            pair[0].value.min(255) as usize,
+            pair[1].value.min(255) as usize,
+        );
         if end_x <= start_x {
             continue;
         }
-        let delta_y = end.scaling as i32 - start.scaling as i32;
         let delta_x = (end_x - start_x) as i32;
-        let delta = delta_y * ((65536 + (delta_x >> 1)) / delta_x);
+        let delta = (pair[1].scaling as i32 - pair[0].scaling as i32)
+            * ((65536 + (delta_x >> 1)) / delta_x);
         for x in 0..(end_x - start_x) {
-            lut[start_x + x] = start.scaling as i32 + (((x as i32) * delta + 32768) >> 16);
+            lut[start_x + x] = pair[0].scaling as i32 + (((x as i32) * delta + 32768) >> 16);
         }
     }
-    let last = points[points.len() - 1];
-    for value in lut[..256].iter_mut().skip(last.value.min(255) as usize) {
-        *value = last.scaling as i32;
-    }
+    lut[last.value.min(255) as usize..256].fill(last.scaling as i32);
     lut[256] = lut[255];
 }
 
@@ -1043,26 +1025,25 @@ fn fill_stripe_plane<S: Simd>(
     templates: &GrainTemplates,
     (grain_min, grain_max): (i32, i32),
 ) {
-    let plane_sub_x = if plane > 0 { geometry.sub_x } else { 0 };
-    let plane_sub_y = if plane > 0 { geometry.sub_y } else { 0 };
-    let plane_offset_x = if plane_sub_x == 1 {
-        6 + offset_x
+    let (plane_sub_x, plane_sub_y) = if plane > 0 {
+        (geometry.sub_x, geometry.sub_y)
     } else {
-        9 + offset_x * 2
+        (0, 0)
     };
-    let plane_offset_y = if plane_sub_y == 1 {
-        6 + offset_y
-    } else {
-        9 + offset_y * 2
-    };
-    let block_height = (luma_size + 2) >> plane_sub_y;
-    let block_width = (luma_size + 2) >> plane_sub_x;
+    let plane_offset = |off: usize, sub: usize| if sub == 1 { 6 + off } else { 9 + off * 2 };
+    let (plane_offset_x, plane_offset_y) = (
+        plane_offset(offset_x, plane_sub_x),
+        plane_offset(offset_y, plane_sub_y),
+    );
+    let (block_height, block_width) = (
+        (luma_size + 2) >> plane_sub_y,
+        (luma_size + 2) >> plane_sub_x,
+    );
     let (template, template_width) = match plane {
         0 => (&templates.y[..], LUMA_GRAIN_WIDTH),
         1 => (&templates.cb[..], templates.chroma_width),
         _ => (&templates.cr[..], templates.chroma_width),
     };
-    let dst_col = block_x << (1 - plane_sub_x);
     let blend: &'static [[i16; 2]] = if !grain.model.overlap_flag || block_x == 0 {
         &[]
     } else if plane_sub_x == 0 {
@@ -1075,7 +1056,7 @@ fn fill_stripe_plane<S: Simd>(
         template_width,
         source: plane_offset_y * template_width + plane_offset_x,
         stripe_width: stripe.widths[plane],
-        target: dst_col,
+        target: block_x << (1 - plane_sub_x),
         rows: block_height,
         blend,
         range: (grain_min as i16, grain_max as i16),
@@ -1150,25 +1131,26 @@ impl GrainBlock<'_> {
 }
 
 fn output_ranges(grain: &ActiveFilmGrain<'_>, bit_depth: u8) -> (i32, i32, i32) {
+    let shift = bit_depth - 8;
     if grain.model.clip_to_restricted_range {
-        let min_value = 16 << (bit_depth - 8);
-        let max_luma = 235 << (bit_depth - 8);
-        let max_chroma = if grain.model.mc_identity {
-            max_luma
-        } else {
-            240 << (bit_depth - 8)
-        };
-        (min_value, max_luma, max_chroma)
+        let max_luma = 235 << shift;
+        (
+            16 << shift,
+            max_luma,
+            if grain.model.mc_identity {
+                max_luma
+            } else {
+                240 << shift
+            },
+        )
     } else {
-        let max = (256 << (bit_depth - 8)) - 1;
+        let max = (256 << shift) - 1;
         (0, max, max)
     }
 }
 
 fn stripe_count(height: usize, luma_size: usize) -> usize {
-    let step = luma_size >> 1;
-    let half_height = height.div_ceil(2);
-    half_height.div_ceil(step)
+    height.div_ceil(2).div_ceil(luma_size >> 1)
 }
 
 fn plane_axis_lengths(length: usize, subsampling: usize) -> [usize; 3] {

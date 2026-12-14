@@ -2,11 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Canonical byte order for visible frame samples.
-#![expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+#![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use std::io::{self, Write};
 
-use crate::{BitDepth, DecodedFrame, DecodedFrameInfo, Plane, ReconError, ReconSample, Result};
+use crate::error::ovf;
+use crate::{BitDepth, DecodedFrame, DecodedFrameInfo, Plane, ReconSample, Result};
 
 macro_rules! with_sample_simd {
     ($simd:ident => $body:expr) => {
@@ -18,83 +19,65 @@ macro_rules! with_sample_simd {
     };
 }
 
-impl<T: ReconSample> DecodedFrame<T> {
-    /// Writes canonical decoded output sample bytes to `writer`.
-    pub fn write_raw<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
-        let bit_depth = self.bit_depth();
-        for plane in self.planes() {
-            write_visible_plane(bit_depth, plane.as_plane_ref(), writer)?;
-        }
-        Ok(())
-    }
-
-    /// Visits visible Y, U and V samples in raw output order, without stride or padding.
-    /// Eight-bit samples occupy one byte. Ten-bit samples occupy two little-endian bytes.
-    pub fn for_each_visible_byte_chunk(&self, mut visit: impl FnMut(&[u8])) {
-        let bit_depth = self.bit_depth();
-        let bps = bytes_per_sample(bit_depth);
-        let mut chunk = [0u8; 4096];
-        with_sample_simd!(simd => {
-            for plane in self.planes() {
-                for row in plane.visible_rows() {
-                    if bit_depth == BitDepth::Eight
-                        && let Some(bytes) = T::u8_slice(row)
-                    {
-                        visit(bytes);
-                    } else {
-                        for samples in row.chunks(chunk.len() / bps) {
-                            let filled = &mut chunk[..samples.len() * bps];
-                            fill_sample_bytes_simd(simd, bit_depth, samples, filled);
-                            visit(filled);
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    fn planes(&self) -> impl Iterator<Item = &Plane<T>> {
-        [Some(self.y()), self.u(), self.v()].into_iter().flatten()
-    }
-}
-
-/// Returns the exact number of canonical decoded-output sample bytes a frame described by `info` serializes to.
-pub fn visible_byte_len(info: DecodedFrameInfo) -> Result<usize> {
-    let bps = bytes_per_sample(info.bit_depth());
-    let luma = info.visible_luma_rect().size();
-    let chroma = info.pixel_format().chroma_size(luma)?;
-    let err = ReconError::ArithmeticOverflow {
-        context: "decoded frame byte length",
-    };
-    [Some(luma), chroma, chroma]
-        .into_iter()
-        .flatten()
-        .try_fold(0usize, |total, size| {
-            let plane_len = size
-                .width()
-                .checked_mul(size.height())
-                .and_then(|n| n.checked_mul(bps))
-                .ok_or(err)?;
-            total.checked_add(plane_len).ok_or(err)
-        })
-}
-
-const fn bytes_per_sample(bit_depth: BitDepth) -> usize {
-    match bit_depth {
+const fn bytes_per_sample(bd: BitDepth) -> usize {
+    match bd {
         BitDepth::Eight => 1,
         BitDepth::Ten => 2,
     }
 }
 
+#[inline]
+fn visit_converted<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
+    bd: BitDepth,
+    samples: &[T],
+    chunk: &mut [u8],
+    visit: &mut impl FnMut(&[u8]),
+) {
+    let bps = bytes_per_sample(bd);
+    for slice in samples.chunks(chunk.len() / bps) {
+        let filled = &mut chunk[..slice.len() * bps];
+        fill_sample_bytes_simd(simd, bd, slice, filled);
+        visit(filled);
+    }
+}
+
+impl<T: ReconSample> DecodedFrame<T> {
+    /// Writes canonical decoded output sample bytes to `writer`.
+    pub fn write_raw<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
+        for plane in self.planes() {
+            write_visible_plane(self.bit_depth(), plane.as_plane_ref(), writer)?;
+        }
+        Ok(())
+    }
+    crate::pub_getters! {
+        "Visits visible Y, U and V samples in raw output order (1 byte/sample for 8-bit, 2 LE bytes for 10-bit)."
+        fn for_each_visible_byte_chunk(&self, mut visit: impl FnMut(&[u8])) => {
+            let (bd, mut chunk) = (self.bit_depth(), [0u8; 4096]);
+            with_sample_simd!(simd => for plane in self.planes() { for row in plane.visible_rows() { if bd == BitDepth::Eight && let Some(bytes) = T::u8_slice(row) { visit(bytes); } else { visit_converted(simd, bd, row, &mut chunk, &mut visit); } } });
+        };
+    }
+    fn planes(&self) -> impl Iterator<Item = &Plane<T>> {
+        [Some(self.y()), self.u(), self.v()].into_iter().flatten()
+    }
+}
+
+crate::pub_getters! {
+    "Returns the exact number of canonical decoded-output sample bytes for `info`."
+    fn visible_byte_len(info: DecodedFrameInfo) -> Result<usize> => {
+        let (bps, luma, err) = (bytes_per_sample(info.bit_depth()), info.visible_luma_rect().size(), ovf("decoded frame byte length"));
+        let chroma = info.pixel_format().chroma_size(luma)?;
+        [Some(luma), chroma, chroma].into_iter().flatten().try_fold(0usize, |tot, sz| sz.width().checked_mul(sz.height()).and_then(|n| n.checked_mul(bps)).and_then(|len| tot.checked_add(len)).ok_or(err))
+    };
+}
+
 /// Writes the visible plane in raw output order.
 pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
-    bit_depth: BitDepth,
+    bd: BitDepth,
     plane: crate::PlaneRef<'_, T>,
     writer: &mut W,
 ) -> io::Result<()> {
-    let bps = bytes_per_sample(bit_depth);
-    let mut batch = [0u8; 16 * 1024];
-    let mut filled = 0;
+    let (bps, mut batch, mut filled) = (bytes_per_sample(bd), [0u8; 16 * 1024], 0);
     with_sample_simd!(simd => {
         for row in plane.visible_rows() {
             for samples in row.chunks(batch.len() / bps) {
@@ -104,12 +87,10 @@ pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
                     filled = 0;
                 }
                 let dst = &mut batch[filled..filled + len];
-                if bit_depth == BitDepth::Eight
-                    && let Some(bytes) = T::u8_slice(samples)
-                {
+                if bd == BitDepth::Eight && let Some(bytes) = T::u8_slice(samples) {
                     dst.copy_from_slice(bytes); // splot-copy-ok: batch 8-bit plane rows for output writer
                 } else {
-                    fill_sample_bytes_simd(simd, bit_depth, samples, dst);
+                    fill_sample_bytes_simd(simd, bd, samples, dst);
                 }
                 filled += len;
             }
@@ -121,25 +102,19 @@ pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
 #[inline]
 fn fill_sample_bytes_simd<S: fearless_simd::Simd, T: ReconSample>(
     simd: S,
-    bit_depth: BitDepth,
+    bd: BitDepth,
     row: &[T],
-    row_bytes: &mut [u8],
+    out: &mut [u8],
 ) {
     use fearless_simd::{Bytes as _, SimdBase, u8x16, u16x8};
-
     let Some(words) = T::u16_slice(row) else {
         return;
     };
-    match bit_depth {
+    match bd {
         BitDepth::Eight => {
-            let len = words.len().min(row_bytes.len());
+            let len = words.len().min(out.len());
             let (chunks, rest) = words[..len].as_chunks::<16>();
-            for (dst, src) in row_bytes[..len]
-                .as_chunks_mut::<16>()
-                .0
-                .iter_mut()
-                .zip(chunks)
-            {
+            for (dst, src) in out[..len].as_chunks_mut::<16>().0.iter_mut().zip(chunks) {
                 simd.relaxed_narrow_u16x8(
                     u16x8::from_slice(simd, &src[..8]),
                     u16x8::from_slice(simd, &src[8..]),
@@ -147,14 +122,14 @@ fn fill_sample_bytes_simd<S: fearless_simd::Simd, T: ReconSample>(
                 .store_array(dst);
             }
             if !rest.is_empty() {
-                let padded = crate::sample_range::zero_padded_group::<u16, 16>(rest);
+                let p = crate::sample_range::zero_padded_group::<u16, 16>(rest);
                 let bytes: [u8; 16] = simd
                     .relaxed_narrow_u16x8(
-                        u16x8::from_slice(simd, &padded[..8]),
-                        u16x8::from_slice(simd, &padded[8..]),
+                        u16x8::from_slice(simd, &p[..8]),
+                        u16x8::from_slice(simd, &p[8..]),
                     )
                     .into();
-                row_bytes[chunks.len() * 16..len].copy_from_slice(&bytes[..rest.len()]); // splot-copy-ok: serialize 8-bit tail into output byte stream
+                out[chunks.len() * 16..len].copy_from_slice(&bytes[..rest.len()]); // splot-copy-ok: serialize 8-bit tail into output byte stream
             }
         }
         BitDepth::Ten => {
@@ -166,9 +141,9 @@ fn fill_sample_bytes_simd<S: fearless_simd::Simd, T: ReconSample>(
                 })
                 .bitcast()
             };
-            let count = words.len().min(row_bytes.len() / 2);
+            let count = words.len().min(out.len() / 2);
             let (chunks, rest) = words[..count].as_chunks::<8>();
-            for (dst, src) in row_bytes[..count * 2]
+            for (dst, src) in out[..count * 2]
                 .as_chunks_mut::<16>()
                 .0
                 .iter_mut()
@@ -177,9 +152,9 @@ fn fill_sample_bytes_simd<S: fearless_simd::Simd, T: ReconSample>(
                 to_le(u16x8::from_slice(simd, src)).store_array(dst);
             }
             if !rest.is_empty() {
-                let padded = crate::sample_range::zero_padded_group::<u16, 8>(rest);
-                let bytes: [u8; 16] = to_le(u16x8::from_slice(simd, &padded)).into();
-                row_bytes[chunks.len() * 16..count * 2].copy_from_slice(&bytes[..rest.len() * 2]); // splot-copy-ok: serialize 10-bit tail into output byte stream
+                let p = crate::sample_range::zero_padded_group::<u16, 8>(rest);
+                let bytes: [u8; 16] = to_le(u16x8::from_slice(simd, &p)).into();
+                out[chunks.len() * 16..count * 2].copy_from_slice(&bytes[..rest.len() * 2]); // splot-copy-ok: serialize 10-bit tail into output byte stream
             }
         }
     }
@@ -329,28 +304,21 @@ fn kernel_timing_output_words() {
     }
 }
 
-/// Passes the § 6.16.13 hash input bytes of `samples`, in order, to `update` in chunks: one byte per 8-bit sample, two little-endian bytes per 10-bit sample.
+/// Passes the § 6.16.13 hash input bytes of `samples` to `update` in chunks.
 pub fn for_each_sample_byte_chunk<T: ReconSample>(
-    bit_depth: BitDepth,
+    bd: BitDepth,
     samples: &[T],
     mut update: impl FnMut(&[u8]),
 ) {
     const CHUNK_BYTES: usize = 4096;
-    if bit_depth == BitDepth::Eight
+    if bd == BitDepth::Eight
         && let Some(bytes) = T::u8_slice(samples)
     {
         bytes.chunks(CHUNK_BYTES).for_each(update);
         return;
     }
-    let bps = bytes_per_sample(bit_depth);
     let mut chunk = [0u8; CHUNK_BYTES];
-    with_sample_simd!(simd => {
-        for slice in samples.chunks(chunk.len() / bps) {
-            let filled = &mut chunk[..slice.len() * bps];
-            fill_sample_bytes_simd(simd, bit_depth, slice, filled);
-            update(filled);
-        }
-    });
+    with_sample_simd!(simd => visit_converted(simd, bd, samples, &mut chunk, &mut update));
 }
 
 #[cfg(test)]

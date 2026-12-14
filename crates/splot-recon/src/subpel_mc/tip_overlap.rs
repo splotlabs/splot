@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::error::{len_err, ovf};
 use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{Neon, SimdFrom};
@@ -80,14 +81,9 @@ fn prepare_12x12_overlap<'a, 'o, T: ReconSample>(
     let needed = stride
         .checked_mul(SIZE - 1)
         .and_then(|rows| rows.checked_add(SIZE))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "12x12 bilinear overlap output length",
-        })?;
+        .ok_or(ovf("12x12 bilinear overlap output length"))?;
     if output.len() < needed {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: needed,
-            actual: output.len(),
-        });
+        return Err(len_err(needed, output.len()));
     }
     let output = &mut output[..needed];
     let h_phase = (params.start_x >> 6) & SUBPEL_MASK;

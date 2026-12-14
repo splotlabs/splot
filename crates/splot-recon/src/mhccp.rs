@@ -73,24 +73,25 @@ pub fn derive_mhccp_params_with<const N: usize>(
     }
     let mid = 1i32 << (bits - 1);
     let [s00, s01, s11, s0, s1] = luma.sums;
-    let count = luma.count as i32;
     let mut ata = [
         [s00, s01, s0.wrapping_mul(mid)],
         [0, s11, s1.wrapping_mul(mid)],
-        [0, 0, count.wrapping_mul(mid).wrapping_mul(mid)],
+        [
+            0,
+            0,
+            (luma.count as i32).wrapping_mul(mid).wrapping_mul(mid),
+        ],
     ];
     let mut b = cross.map(|c| [c[0], c[1], c[2].wrapping_mul(mid)]);
-    let matrix_shift = MHCCP_BITS as i32 + 6
-        - 2 * i32::from(bit_depth.bits())
-        - ceil_log2_usize(luma.count) as i32;
+    let matrix_shift = MHCCP_BITS as i32 + 6 - 2 * bits as i32 - ceil_log2_usize(luma.count) as i32;
     if matrix_shift != 0 {
         let shift = matrix_shift.unsigned_abs();
         let scale = |v: &mut i32| {
-            if matrix_shift.is_positive() {
-                *v = v.saturating_mul(1i32 << shift);
+            *v = if matrix_shift > 0 {
+                v.saturating_mul(1i32 << shift)
             } else {
-                *v >>= shift;
-            }
+                *v >> shift
+            };
         };
         for (row, col) in UPPER_TRIANGLE {
             scale(&mut ata[row][col]);
@@ -177,11 +178,7 @@ fn solve_mhccp<const N: usize>(
     let reg = 2i32 << (u32::from(bit_depth.bits()) - 8);
     let mut c = core::array::from_fn(|row| {
         core::array::from_fn(|col| {
-            let v = if col >= row {
-                ata[row][col]
-            } else {
-                ata[col][row]
-            };
+            let v = ata[row.min(col)][row.max(col)];
             if row == col { v.saturating_add(reg) } else { v }
         })
     });
@@ -234,17 +231,16 @@ fn mhccp_division_scale_shift(denom: u32) -> (i32, u32) {
     let normalized = if delta >= 0 {
         let right = delta as u32;
         let bias = right.checked_sub(1).map_or(0, |bits| 1u32 << bits);
-        ((denom.saturating_add(bias)) >> right) as i32
+        (denom.saturating_add(bias) >> right) as i32
     } else {
         (denom << (-delta) as u32) as i32
     };
     let norm_diff =
         normalized.clamp(1, (1i32 << (DIV_PREC_BITS + 1)) - 1) & ((1i32 << DIV_PREC_BITS) - 1);
     let index = ((norm_diff >> DIV_INTR_BITS) as usize).min(DIVISION_POW2_W.len() - 1);
-    let norm_diff2 = norm_diff - DIVISION_POW2_O[index];
-    let squared = (norm_diff2.saturating_mul(norm_diff2)) >> DIV_PREC_BITS;
-    let scale = (((DIVISION_POW2_W[index].saturating_mul(squared)) >> DIV_PREC_BITS_POW2)
-        - (norm_diff2 >> 1)
+    let diff = norm_diff - DIVISION_POW2_O[index];
+    let sq = diff.saturating_mul(diff) >> DIV_PREC_BITS;
+    let scale = (((DIVISION_POW2_W[index].saturating_mul(sq)) >> DIV_PREC_BITS_POW2) - (diff >> 1)
         + DIVISION_POW2_B[index])
         << (MHCCP_BITS - DIV_PREC_BITS);
     (scale, shift)
@@ -311,44 +307,25 @@ impl MhccpPredictor {
         {
             return false;
         }
-        let wide = predictors.iter().any(|predictor| !predictor.narrow);
+        let wide = predictors.iter().any(|p| !p.narrow);
         let strides = outs.each_ref().map(|out| out.1);
-        let bits = predictors.first().map_or(8, |predictor| predictor.bits);
+        let bits = predictors.first().map_or(8, |p| p.bits);
+        macro_rules! run {
+            ($slice_mut:ident) => {{
+                let outs = outs.map(|out| T::$slice_mut(out.0).unwrap_or_default());
+                if wide {
+                    splot_core::with_simd!(backend, simd => predict_rows::<_, _, N, true>(simd, bits, predictors, linear, centre, width, outs, strides));
+                } else {
+                    splot_core::with_simd!(backend, simd => predict_rows::<_, _, N, false>(simd, bits, predictors, linear, centre, width, outs, strides));
+                }
+            }};
+        }
         if T::u16_slice(&[T::default()]).is_some() {
-            let outs = outs.map(|out| T::u16_slice_mut(out.0).unwrap_or_default());
-            dispatch_planes(
-                backend, wide, bits, predictors, linear, centre, width, outs, strides,
-            );
+            run!(u16_slice_mut);
         } else {
-            let outs = outs.map(|out| T::u8_slice_mut(out.0).unwrap_or_default());
-            dispatch_planes(
-                backend, wide, bits, predictors, linear, centre, width, outs, strides,
-            );
+            run!(u8_slice_mut);
         }
         true
-    }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn dispatch_planes<P: PredictedSample, const N: usize>(
-    backend: SimdBackend,
-    wide: bool,
-    bits: u32,
-    predictors: [&MhccpPredictor; N],
-    linear: &[i16],
-    centre: &[i16],
-    width: usize,
-    outs: [&mut [P]; N],
-    strides: [usize; N],
-) {
-    if wide {
-        splot_core::with_simd!(backend, simd => {
-            predict_rows::<_, _, N, true>(simd, bits, predictors, linear, centre, width, outs, strides);
-        });
-    } else {
-        splot_core::with_simd!(backend, simd => {
-            predict_rows::<_, _, N, false>(simd, bits, predictors, linear, centre, width, outs, strides);
-        });
     }
 }
 
@@ -651,35 +628,34 @@ mod tests {
             ),
             [[0, 0, 1 << MHCCP_BITS]]
         );
-
         let (mut st, mut wide_hits) = (0x5eed, 0usize);
         for bd in [BitDepth::Eight, BitDepth::Ten] {
             let (bits, max) = (u32::from(bd.bits()), u32::from(bd.max_sample()));
             for round in 0..64 {
                 let lens = [round % 25, (round * 7) % 25];
-                let luma: [[Vec<i16>; 2]; 2] = core::array::from_fn(|e| {
-                    core::array::from_fn(|c| {
-                        (0..lens[e] + (round + c) % 2 * 3)
-                            .map(|i| q3(pat_val(&mut st, round % 4, i, max), &mut st))
+                let luma: [[Vec<i16>; 2]; 2] = core::array::from_fn(|ed| {
+                    core::array::from_fn(|ch| {
+                        (0..lens[ed] + (round + ch) % 2 * 3)
+                            .map(|idx| q3(pat_val(&mut st, round % 4, idx, max), &mut st))
                             .collect()
                     })
                 });
                 let ch: [[Vec<u16>; 2]; 2] = core::array::from_fn(|_| {
-                    core::array::from_fn(|e| {
-                        (0..lens[e] + 3)
-                            .map(|i| pat_val(&mut st, round % 4, i, max) as u16)
+                    core::array::from_fn(|ed| {
+                        (0..lens[ed] + 3)
+                            .map(|idx| pat_val(&mut st, round % 4, idx, max) as u16)
                             .collect()
                     })
                 });
-                let edges = [0, 1].map(|e| MhccpEdge {
-                    linear: &luma[e][0],
-                    centre: &luma[e][1],
+                let edges = [0, 1].map(|ed| MhccpEdge {
+                    linear: &luma[ed][0],
+                    centre: &luma[ed][1],
                 });
                 let planes = ch.each_ref().map(|p| [p[0].as_slice(), p[1].as_slice()]);
                 assert_eq!(
                     derive_mhccp_params_with(backend, edges, planes, bd).as_slice(),
                     spec_params(
-                        [0, 1].map(|e| (luma[e][0].as_slice(), luma[e][1].as_slice())),
+                        [0, 1].map(|ed| (luma[ed][0].as_slice(), luma[ed][1].as_slice())),
                         &planes,
                         bd
                     )
@@ -694,25 +670,25 @@ mod tests {
                 let pred = MhccpPredictor::new(params, bd);
                 let other = MhccpPredictor::new([params[1], params[0], params[2] / 2], bd);
                 wide_hits += usize::from(!pred.narrow);
-                for (w, h) in [(4, 4), (4, 8), (8, 4), (16, 8), (32, 8)] {
-                    let (len, stride) = (w * h, w + 3);
+                for (bw, bh) in [(4, 4), (4, 8), (8, 4), (16, 8), (32, 8)] {
+                    let (len, stride) = (bw * bh, bw + 3);
                     for pat in 0..4 {
-                        let [lin, cen] = [pat, (pat + 1) % 4].map(|p| {
+                        let [lin, cen] = [pat, (pat + 1) % 4].map(|pt| {
                             (0..len)
-                                .map(|i| q3(pat_val(&mut st, p, i, max), &mut st))
+                                .map(|idx| q3(pat_val(&mut st, pt, idx, max), &mut st))
                                 .collect::<Vec<_>>()
                         });
                         let (mut out, mut out8, mut first, mut second, mut alone) = (
-                            vec![0u16; (h - 1) * stride + w],
-                            vec![0u8; (h - 1) * stride + w],
-                            vec![0u16; (h - 1) * stride + w],
+                            vec![0u16; (bh - 1) * stride + bw],
+                            vec![0u8; (bh - 1) * stride + bw],
+                            vec![0u16; (bh - 1) * stride + bw],
                             vec![0u16; 2 * len],
                             vec![0u16; 2 * len],
                         );
-                        assert!(pred.predict_block_with(backend, &lin, &cen, w, &mut out, stride));
+                        assert!(pred.predict_block_with(backend, &lin, &cen, bw, &mut out, stride));
                         if bits == 8 {
                             assert!(
-                                pred.predict_block_with(backend, &lin, &cen, w, &mut out8, stride)
+                                pred.predict_block_with(backend, &lin, &cen, bw, &mut out8, stride)
                             );
                         }
                         assert!(MhccpPredictor::predict_planes_with(
@@ -720,16 +696,16 @@ mod tests {
                             [&pred, &other],
                             &lin,
                             &cen,
-                            w,
-                            [(&mut first, stride), (&mut second, 2 * w)]
+                            bw,
+                            [(&mut first, stride), (&mut second, 2 * bw)]
                         ));
                         assert!(other.predict_block_with(
                             backend,
                             &lin,
                             &cen,
-                            w,
+                            bw,
                             &mut alone,
-                            2 * w
+                            2 * bw
                         ));
                         assert_eq!((&first, &second), (&out, &alone));
                         for idx in 0..len {
@@ -740,13 +716,13 @@ mod tests {
                                 1 << (bits - 1),
                             ];
                             let exp = (0..3)
-                                .fold(0i32, |t, k| {
-                                    t.saturating_add(mul_fixed32_adapt(
-                                        params[k], vec[k], MHCCP_BITS,
+                                .fold(0i32, |acc, ki| {
+                                    acc.saturating_add(mul_fixed32_adapt(
+                                        params[ki], vec[ki], MHCCP_BITS,
                                     ))
                                 })
                                 .clamp(0, max as i32);
-                            let at = (idx / w) * stride + idx % w;
+                            let at = (idx / bw) * stride + idx % bw;
                             assert_eq!(i32::from(out[at]), exp);
                             if bits == 8 {
                                 assert_eq!(i32::from(out8[at]), exp);
@@ -759,7 +735,7 @@ mod tests {
         assert!(wide_hits >= 4);
         let pred = MhccpPredictor::new([0, 0, 1 << MHCCP_BITS], BitDepth::Eight);
         let (luma, mut out) = ([0i16; 64], [0u8; 64]);
-        for (l, r, w, olen, st_w) in [
+        for (l, r, bw, olen, st_w) in [
             (12, 12, 4, 64, 4),
             (24, 24, 12, 64, 12),
             (15, 16, 4, 64, 4),
@@ -769,7 +745,7 @@ mod tests {
                 backend,
                 &luma[..l],
                 &luma[..r],
-                w,
+                bw,
                 &mut out[..olen],
                 st_w
             ));

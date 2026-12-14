@@ -2,11 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 Annex D.5 alpha blending within the intersection of texture and alpha rows.
-#![expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+#![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u32x8};
 use splot_core::simd::SimdBackend;
 
+use crate::error::{len_err, ovf};
 use crate::{ReconError, ReconSample, Result, intra_dc_math::IntraLaneSample};
 
 /// Samples from the visible part of an alpha plane row.
@@ -46,18 +47,13 @@ impl<T: IntraLaneSample> AtlasSample for T {
         texture: &[T],
         alpha: AtlasAlphaRow<'_>,
     ) -> Result<()> {
-        for len in [
-            texture.len(),
-            match alpha {
-                AtlasAlphaRow::Eight(row) => row.len(),
-                AtlasAlphaRow::Ten(row) => row.len(),
-            },
-        ] {
+        let alen = match alpha {
+            AtlasAlphaRow::Eight(row) => row.len(),
+            AtlasAlphaRow::Ten(row) => row.len(),
+        };
+        for len in [texture.len(), alen] {
             if len != canvas.len() {
-                return Err(ReconError::BufferLengthMismatch {
-                    expected: canvas.len(),
-                    actual: len,
-                });
+                return Err(len_err(canvas.len(), len));
             }
         }
         splot_core::with_simd!(backend, simd => match alpha {
@@ -83,110 +79,90 @@ impl<T: IntraLaneSample> AtlasSample for T {
                 field: "atlas source width",
             });
         }
-        let source_width =
-            u32::try_from(source.len()).map_err(|_| ReconError::ArithmeticOverflow {
-                context: "atlas source width",
-            })?;
+        let src_w = u32::try_from(source.len()).map_err(|_| ovf("atlas source width"))?;
         let step = 1 + u32::from(subsampled_x);
-        let available = width.saturating_sub(first).div_ceil(step) as usize;
-        if out.len() > available {
-            return Err(ReconError::BufferLengthMismatch {
-                expected: out.len(),
-                actual: available,
-            });
+        let avail = width.saturating_sub(first).div_ceil(step) as usize;
+        if out.len() > avail {
+            return Err(len_err(out.len(), avail));
         }
-        if width == source_width && step == 1 {
+        if width == src_w && step == 1 {
             out.copy_from_slice(&source[first as usize..][..out.len()]); // splot-copy-ok: place a native row in the presentation canvas
             return Ok(());
         }
         splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
-            if width == source_width && step == 2 {
-                for (group, out) in out.chunks_mut(8).enumerate() {
-                    let start = first as usize + group * 16;
-                    let lo = load(simd, &source[start..]);
-                    let hi = load(simd, source.get(start + 8..).unwrap_or(&[]));
-                    store(simd, simd.unzip_low_u16x8(lo, hi), out);
+            let (wid, delta) = (u64::from(width), u64::from(step) * u64::from(src_w));
+            let first_num = u64::from(first) * u64::from(src_w);
+            let (mut idx, mut phase) = (first_num / wid, first_num % wid);
+            if width == src_w && step == 2 {
+                for (grp, dst) in out.chunks_mut(8).enumerate() {
+                    let s = first as usize + grp * 16;
+                    let lo = load(simd, &source[s..]);
+                    let hi = load(simd, source.get(s + 8..).unwrap_or(&[]));
+                    store(simd, simd.unzip_low_u16x8(lo, hi), dst);
                 }
-            } else if u64::from(step) * u64::from(source_width) <= u64::from(width) {
-                let width = u64::from(width);
-                let delta = u64::from(step) * u64::from(source_width);
-                let mut offsets = [0u32; 8];
-                let mut thresholds = [0u32; 8];
-                let (mut advance, mut fraction) = (0u64, 0u64);
-                for (offset, threshold) in offsets.iter_mut().zip(&mut thresholds) {
-                    *offset = advance as u32;
-                    *threshold = (width - fraction) as u32;
-                    fraction += delta;
-                    if fraction >= width {
-                        fraction -= width;
-                        advance += 1;
+            } else if delta <= wid {
+                let (mut offsets, mut thresh) = ([0u32; 8], [0u32; 8]);
+                let (mut adv, mut frac) = (0u64, 0u64);
+                for (off, th) in offsets.iter_mut().zip(&mut thresh) {
+                    (*off, *th) = (adv as u32, (wid - frac) as u32);
+                    frac += delta;
+                    if frac >= wid {
+                        frac -= wid;
+                        adv += 1;
                     }
                 }
-                let offsets = u32x8::load_array(simd, offsets);
-                let thresholds = u32x8::load_array(simd, thresholds);
-                let first = u64::from(first) * u64::from(source_width);
-                let mut index = first / width;
-                let mut phase = first % width;
-                let shuffle_mask = |phase: u64| {
-                    let crosses = u32x8::splat(simd, phase as u32).simd_ge(thresholds);
-                    let indices = offsets + crosses.select(u32x8::splat(simd, 1), u32x8::splat(simd, 0));
-                    let (lo, hi) = simd.split_u32x8(indices);
-                    let mask = simd.narrow_u32x4(lo, hi) * 0x0202 + u16::from_ne_bytes([0, 1]);
-                    mask.bitcast::<u8x16<_>>()
+                let (offsets, thresh) = (u32x8::load_array(simd, offsets), u32x8::load_array(simd, thresh));
+                let shuf = |ph: u64| {
+                    let cross = u32x8::splat(simd, ph as u32).simd_ge(thresh);
+                    let (lo, hi) = simd.split_u32x8(offsets + cross.select(u32x8::splat(simd, 1), u32x8::splat(simd, 0)));
+                    (simd.narrow_u32x4(lo, hi) * 0x0202 + u16::from_ne_bytes([0, 1])).bitcast::<u8x16<_>>()
                 };
-                let write_group = |out: &mut [T], index: u64, mask| {
-                    let samples = load(simd, &source[index as usize..]).bitcast::<u8x16<_>>();
-                    store(simd, samples.swizzle_dyn_precise(mask).bitcast(), out);
+                let write_grp = |dst: &mut [T], at: u64, mask| {
+                    let s = load(simd, &source[at as usize..]).bitcast::<u8x16<_>>();
+                    store(simd, s.swizzle_dyn_precise(mask).bitcast(), dst);
                 };
-                if fraction == 0 {
-                    let mask = shuffle_mask(phase);
-                    for out in out.chunks_mut(8) {
-                        write_group(out, index, mask);
-                        index += advance;
+                if frac == 0 {
+                    let mask = shuf(phase);
+                    for dst in out.chunks_mut(8) {
+                        write_grp(dst, idx, mask);
+                        idx += adv;
                     }
                 } else {
-                    for out in out.chunks_mut(8) {
-                        write_group(out, index, shuffle_mask(phase));
-                        index += advance;
-                        phase += fraction;
-                        if phase >= width {
-                            phase -= width;
-                            index += 1;
+                    for dst in out.chunks_mut(8) {
+                        write_grp(dst, idx, shuf(phase));
+                        idx += adv;
+                        phase += frac;
+                        if phase >= wid {
+                            phase -= wid;
+                            idx += 1;
                         }
                     }
                 }
             } else {
-                let width = u64::from(width);
-                let delta = u64::from(step) * u64::from(source_width);
-                let (step_q, step_r) = (delta / width, delta % width);
-                let first_num = u64::from(first) * u64::from(source_width);
-                let (mut index, mut rem) = (first_num / width, first_num % width);
-                for out in out.chunks_mut(8) {
+                let (step_q, step_r) = (delta / wid, delta % wid);
+                for dst in out.chunks_mut(8) {
                     let mut indices = [0; 8];
-                    for slot in indices.iter_mut().take(out.len()) {
-                        *slot = index as usize;
-                        index += step_q;
-                        rem += step_r;
-                        if rem >= width {
-                            rem -= width;
-                            index += 1;
+                    for slot in indices.iter_mut().take(dst.len()) {
+                        *slot = idx as usize;
+                        idx += step_q;
+                        phase += step_r;
+                        if phase >= wid {
+                            phase -= wid;
+                            idx += 1;
                         }
                     }
-                    let mut value = u8x16::splat(simd, 0);
-                    let mut lane = 0;
-                    while lane < out.len() {
-                        let start = indices[lane];
-                        let mut select = [0x80; 16];
-                        while lane < out.len() && indices[lane] - start < 8 {
+                    let (mut val, mut lane) = (u8x16::splat(simd, 0), 0);
+                    while lane < dst.len() {
+                        let (start, mut sel) = (indices[lane], [0x80; 16]);
+                        while lane < dst.len() && indices[lane] - start < 8 {
                             let byte = 2 * (indices[lane] - start) as u8;
-                            select[2 * lane] = byte;
-                            select[2 * lane + 1] = byte + 1;
+                            (sel[2 * lane], sel[2 * lane + 1]) = (byte, byte + 1);
                             lane += 1;
                         }
-                        let samples = load(simd, &source[start..]).bitcast::<u8x16<_>>();
-                        value |= samples.swizzle_dyn_precise(u8x16::load_array(simd, select));
+                        let s = load(simd, &source[start..]).bitcast::<u8x16<_>>();
+                        val |= s.swizzle_dyn_precise(u8x16::load_array(simd, sel));
                     }
-                    store(simd, value.bitcast(), out);
+                    store(simd, val.bitcast(), dst);
                 }
             }
         }));
@@ -194,12 +170,12 @@ impl<T: IntraLaneSample> AtlasSample for T {
     }
 }
 
-fn load<S: Simd, T: IntraLaneSample>(simd: S, source: &[T]) -> u16x8<S> {
-    if let Some(full) = source.first_chunk::<8>() {
+fn load<S: Simd, T: IntraLaneSample>(simd: S, src: &[T]) -> u16x8<S> {
+    if let Some(full) = src.first_chunk::<8>() {
         return T::load8(simd, full);
     }
     let mut padded = [T::default(); 8];
-    padded[..source.len()].copy_from_slice(source); // splot-copy-ok: pad a partial SIMD load
+    padded[..src.len()].copy_from_slice(src); // splot-copy-ok: pad a partial SIMD load
     T::load8(simd, &padded)
 }
 
@@ -213,25 +189,20 @@ fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
     splot_core::in_scope!(simd, {
         let alpha_max = 1 << depth;
         let bias = u32x4::splat(simd, alpha_max / 2);
-        for ((out, foreground), mask) in canvas
+        for ((out, fg), mask) in canvas
             .chunks_mut(8)
             .zip(texture.chunks(8))
             .zip(alpha.chunks(8))
         {
-            let weights = load(simd, mask);
-            let background = load(simd, out);
-            let front = load(simd, foreground);
-            let result = if T::MAX_VALUE == 255 && A::MAX_VALUE == 255 {
-                ((background << 8) + (front - background) * weights + u16x8::splat(simd, 128)) >> 8
+            let (wts, bg, front) = (load(simd, mask), load(simd, out), load(simd, fg));
+            let res = if T::MAX_VALUE == 255 && A::MAX_VALUE == 255 {
+                ((bg << 8) + (front - bg) * wts + u16x8::splat(simd, 128)) >> 8
             } else {
-                let inverse = u16x8::splat(simd, alpha_max as u16) - weights;
-                let (back_lo, back_hi) = background.widening_mul(inverse);
-                let (front_lo, front_hi) = front.widening_mul(weights);
-                let low = (back_lo + front_lo + bias) >> depth;
-                let high = (back_hi + front_hi + bias) >> depth;
-                low.narrow(high)
+                let (bg_lo, bg_hi) = bg.widening_mul(u16x8::splat(simd, alpha_max as u16) - wts);
+                let (fg_lo, fg_hi) = front.widening_mul(wts);
+                ((bg_lo + fg_lo + bias) >> depth).narrow((bg_hi + fg_hi + bias) >> depth)
             };
-            store(simd, result, out);
+            store(simd, res, out);
         }
     });
 }
@@ -255,7 +226,7 @@ mod tests {
         use splot_core::simd::{SimdPolicy, resolve_backend};
 
         fn check_blend<T: AtlasSample>(depth: u8, ad: u8) {
-            let (b, mask, amax) = (crate::test_backend(), (1u16 << depth) - 1, 1u32 << ad);
+            let (be, mask, amax) = (crate::test_backend(), (1u16 << depth) - 1, 1u32 << ad);
             let mut rng = 0x75ed_c04au32;
             let mut mk = |pat: u8, off: usize, lim: u16| -> Vec<u16> {
                 (0..33)
@@ -289,7 +260,7 @@ mod tests {
                     } else {
                         AtlasAlphaRow::Ten(&alpha[..len])
                     };
-                    T::blend_atlas_row(b, &mut out[..len], &tex[..len], row).unwrap();
+                    T::blend_atlas_row(be, &mut out[..len], &tex[..len], row).unwrap();
                     for (i, &s) in out.iter().enumerate() {
                         let (bg, fg, a) = (
                             u32::from(init[i].to_u16()),
@@ -306,7 +277,7 @@ mod tests {
                 }
             }
         }
-        fn check_nearest<T: AtlasSample>(b: SimdBackend, mask: u16) {
+        fn check_nearest<T: AtlasSample>(be: SimdBackend, mask: u16) {
             let src: Vec<_> = (0..80u16)
                 .map(|i| T::try_from_u16((i * 193 + 37) & mask).unwrap())
                 .collect();
@@ -319,15 +290,17 @@ mod tests {
                                 continue;
                             }
                             let mut out = vec![guard; len + 2];
-                            T::nearest_atlas_row(b, &mut out[1..=len], &src, w, first, step == 2)
+                            T::nearest_atlas_row(be, &mut out[1..=len], &src, w, first, step == 2)
                                 .unwrap();
                             assert_eq!(
                                 [out[0].to_u16(), out[len + 1].to_u16()],
                                 [guard.to_u16(); 2]
                             );
                             for (i, &got) in out[1..=len].iter().enumerate() {
-                                let x = u64::from(first) + i as u64 * u64::from(step);
-                                let idx = (x * src.len() as u64 / u64::from(w)) as usize;
+                                let idx = ((u64::from(first) + i as u64 * u64::from(step))
+                                    * src.len() as u64
+                                    / u64::from(w))
+                                    as usize;
                                 assert_eq!(got.to_u16(), src[idx].to_u16());
                             }
                         }

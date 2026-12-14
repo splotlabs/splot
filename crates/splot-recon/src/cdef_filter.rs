@@ -1640,7 +1640,7 @@ mod tests {
                 cdef_window_mode(&mk(-4, 0, 6), 0),
                 cdef_window_mode(&mk(0, -2, 6), 0),
                 cdef_window_mode(&mk(4, 2, 200), 70_000),
-                cdef_window_mode(&mk(4, 0, 200), 3)
+                cdef_window_mode(&mk(4, 0, 200), 3),
             ],
             [CDEF_GENERAL, CDEF_GENERAL, CDEF_CLAMPED, CDEF_LINEAR],
         );
@@ -1670,9 +1670,9 @@ mod tests {
             let exp = cdef_direction(&block);
             dirs[exp.0] += 1;
             let mut pad = [0u16; CDEF_PADDED_AREA];
-            for (row_idx, row) in block.iter().enumerate() {
-                for (col_idx, &val) in row.iter().enumerate() {
-                    pad[(row_idx + 2) * CDEF_PADDED_SIDE + col_idx + 2] = (val + 128) as u16;
+            for (r, row) in block.iter().enumerate() {
+                for (c, &val) in row.iter().enumerate() {
+                    pad[(r + 2) * CDEF_PADDED_SIDE + c + 2] = (val + 128) as u16;
                 }
             }
             assert_eq!(cdef_direction_padded_with(backend, &pad, 0), exp);
@@ -1680,10 +1680,10 @@ mod tests {
         assert!(dirs.iter().all(|&count| count > 0));
         for shift in [0u32, 2, 4] {
             let (mut pad, mut block) = ([0u16; CDEF_PADDED_AREA], [[0i32; 8]; 8]);
-            for (row_idx, row) in block.iter_mut().enumerate() {
-                for (col_idx, slot) in row.iter_mut().enumerate() {
+            for (r, row) in block.iter_mut().enumerate() {
+                for (c, slot) in row.iter_mut().enumerate() {
                     let sample = ((lcg(&mut state) >> 16) & ((256 << shift) - 1)) as u16;
-                    pad[(row_idx + 2) * CDEF_PADDED_SIDE + col_idx + 2] = sample;
+                    pad[(r + 2) * CDEF_PADDED_SIDE + c + 2] = sample;
                     *slot = (i32::from(sample) >> shift) - 128;
                 }
             }
@@ -1702,13 +1702,7 @@ mod tests {
                 let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|idx| match pat {
                     0 => 0,
                     1 => max_s as u16,
-                    2 => {
-                        if idx.is_multiple_of(2) {
-                            0
-                        } else {
-                            max_s as u16
-                        }
-                    }
+                    2 => [0, max_s as u16][idx & 1],
                     _ => ((lcg(&mut state) >> 16) % (max_s + 1)) as u16,
                 });
                 for dir in 0..8 {
@@ -1725,10 +1719,10 @@ mod tests {
                             assert!(cdef_filter_block_interior_to_valid_stride_with(
                                 backend, &pad, width, height, &flt, &mut out, 13
                             ));
-                            assert!((0..height).all(|row| {
-                                (0..width).all(|col| {
-                                    i32::from(out[row * 13 + col])
-                                        == per_sample_reference(&pad, row, col, &flt)
+                            assert!((0..height).all(|r| {
+                                (0..width).all(|c| {
+                                    i32::from(out[r * 13 + c])
+                                        == per_sample_reference(&pad, r, c, &flt)
                                 })
                             }));
                         }
@@ -1776,8 +1770,7 @@ mod tests {
         assert!(!cdef_window_flat_with::<CDEF_PADDED_SIDE, 12, 12, 1>(
             backend, &luma_pad
         ));
-        let mut pair_pad: [u16; CDEF_PADDED_AREA] =
-            core::array::from_fn(|idx| if idx.is_multiple_of(2) { 120 } else { 880 });
+        let mut pair_pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|i| [120, 880][i & 1]);
         assert!(cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2>(
             backend, &pair_pad
         ));

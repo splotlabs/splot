@@ -4,6 +4,7 @@
 //! DC, palette and prediction-average intra primitives.
 
 use crate::KernelSelection;
+use crate::error::len_err;
 use crate::intra_dc_math::IntraLaneSample;
 use crate::intra_dc_math::{
     fill_dc_rect_into, predict_intra_dc_rect_value_from_sums, validate_dc_edge,
@@ -40,36 +41,18 @@ impl IntraRectBlockSize {
                 context: "intra block log2 size outside 2..=6",
             });
         }
-
         Ok(Self {
             log2_width,
             log2_height,
         })
     }
 
-    /// Returns `log2(width)`.
-    pub const fn log2_width(self) -> u8 {
-        self.log2_width
-    }
-
-    /// Returns `log2(height)`.
-    pub const fn log2_height(self) -> u8 {
-        self.log2_height
-    }
-
-    /// Returns the block width in samples.
-    pub const fn width(self) -> usize {
-        1usize << self.log2_width
-    }
-
-    /// Returns the block height in samples.
-    pub const fn height(self) -> usize {
-        1usize << self.log2_height
-    }
-
-    /// Returns the number of samples in the rectangular block.
-    pub const fn sample_count(self) -> usize {
-        1usize << (self.log2_width + self.log2_height)
+    crate::pub_getters! {
+        "Returns `log2(width)`." const fn log2_width(self) -> u8 => self.log2_width;
+        "Returns `log2(height)`." const fn log2_height(self) -> u8 => self.log2_height;
+        "Returns the block width in samples." const fn width(self) -> usize => 1usize << self.log2_width;
+        "Returns the block height in samples." const fn height(self) -> usize => 1usize << self.log2_height;
+        "Returns the number of samples in the rectangular block." const fn sample_count(self) -> usize => 1usize << (self.log2_width + self.log2_height);
     }
 }
 
@@ -81,39 +64,21 @@ pub struct IntraDcEdges<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> IntraDcEdges<'a, T> {
-    /// Creates an edge set from optional left and above edge samples.
-    pub const fn new(left: Option<&'a [T]>, above: Option<&'a [T]>) -> Self {
-        Self { left, above }
-    }
-
-    /// Creates an edge set with no available neighboring samples.
-    pub const fn none() -> Self {
-        Self::new(None, None)
-    }
-
-    /// Creates an edge set with only left samples available.
-    pub const fn left(left: &'a [T]) -> Self {
-        Self::new(Some(left), None)
-    }
-
-    /// Creates an edge set with only above samples available.
-    pub const fn above(above: &'a [T]) -> Self {
-        Self::new(None, Some(above))
-    }
-
-    /// Creates an edge set with both left and above samples available.
-    pub const fn both(left: &'a [T], above: &'a [T]) -> Self {
-        Self::new(Some(left), Some(above))
-    }
-
-    /// Returns left edge samples when available.
-    pub const fn left_samples(self) -> Option<&'a [T]> {
-        self.left
-    }
-
-    /// Returns above edge samples when available.
-    pub const fn above_samples(self) -> Option<&'a [T]> {
-        self.above
+    crate::pub_getters! {
+        "Creates an edge set from optional left and above edge samples."
+        const fn new(left: Option<&'a [T]>, above: Option<&'a [T]>) -> Self => Self { left, above };
+        "Creates an edge set with no available neighboring samples."
+        const fn none() -> Self => Self::new(None, None);
+        "Creates an edge set with only left samples available."
+        const fn left(left: &'a [T]) -> Self => Self::new(Some(left), None);
+        "Creates an edge set with only above samples available."
+        const fn above(above: &'a [T]) -> Self => Self::new(None, Some(above));
+        "Creates an edge set with both left and above samples available."
+        const fn both(left: &'a [T], above: &'a [T]) -> Self => Self::new(Some(left), Some(above));
+        "Returns left edge samples when available."
+        const fn left_samples(self) -> Option<&'a [T]> => self.left;
+        "Returns above edge samples when available."
+        const fn above_samples(self) -> Option<&'a [T]> => self.above;
     }
 }
 
@@ -183,10 +148,7 @@ pub fn predict_intra_palette_into_with<T: ReconSample>(
     output: &mut [T],
 ) -> Result<u8> {
     if map.len() != output.len() || !map.len().is_multiple_of(16) {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: output.len().next_multiple_of(16),
-            actual: map.len(),
-        });
+        return Err(len_err(output.len().next_multiple_of(16), map.len()));
     }
     let byte = |shift: u32| -> [u8; 16] {
         core::array::from_fn(|i| colors.get(i).map_or(0, |&color| (color >> shift) as u8))
@@ -333,10 +295,7 @@ pub fn average_intra_predictions_with<T: ReconSample>(
     secondary: &[T],
 ) -> Result<()> {
     if primary.len() != secondary.len() || !primary.len().is_multiple_of(16) {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: primary.len(),
-            actual: secondary.len(),
-        });
+        return Err(len_err(primary.len(), secondary.len()));
     }
     if let (Some(primary), Some(secondary)) = (T::u8_slice_mut(primary), T::u8_slice(secondary)) {
         splot_core::with_simd!(backend, simd => average_lanes(simd, primary, secondary));
@@ -391,7 +350,7 @@ mod tests {
                     .map(|i| match pat {
                         0 => 0,
                         1 => 5,
-                        2 => 5 * u8::from(i % 2 == 1),
+                        2 => 5 * u8::from(!i.is_multiple_of(2)),
                         _ => ((i * 5 + i / 7) % 6) as u8,
                     })
                     .collect();
@@ -415,20 +374,20 @@ mod tests {
                     .map(|i| match pat {
                         0 => 0,
                         1 => 1023,
-                        2 => 1023 * u16::from(i % 2 == 0),
+                        2 => 1023 * u16::from(i.is_multiple_of(2)),
                         _ => (i * 31 % 1024) as u16,
                     })
                     .collect();
+                let o8: Vec<u8> = oth.iter().map(|&v| (v >> 2) as u8).collect();
                 let want: Vec<u16> = w16
                     .iter()
                     .zip(&oth)
-                    .map(|(&av, &bv)| (av + bv + 1) >> 1)
+                    .map(|(&a, &b)| (a + b + 1) >> 1)
                     .collect();
-                let o8: Vec<u8> = oth.iter().map(|&v| (v >> 2) as u8).collect();
                 let want8: Vec<u8> = n8
                     .iter()
                     .zip(&o8)
-                    .map(|(&av, &bv)| ((u16::from(av) + u16::from(bv) + 1) >> 1) as u8)
+                    .map(|(&a, &b)| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8)
                     .collect();
                 avg_pred(be, &mut w16, &oth).unwrap();
                 avg_pred(be, &mut n8, &o8).unwrap();
@@ -447,7 +406,7 @@ mod tests {
         assert!(
             [(1, 1), (7, 7), (1, 2), (2, 7)]
                 .into_iter()
-                .all(|(lw, lh)| IntraRectBlockSize::new(lw, lh).is_err())
+                .all(|(w, h)| IntraRectBlockSize::new(w, h).is_err())
         );
         let mut out = [99u8; 48];
         dc_into(
@@ -458,7 +417,7 @@ mod tests {
             6,
         )
         .unwrap();
-        assert!(out.chunks_exact(6).all(|row| row == [5, 5, 5, 5, 99, 99]));
+        assert!(out.chunks_exact(6).all(|r| r == [5, 5, 5, 5, 99, 99]));
         assert_eq!(dc_val::<u8>(B8, rs(2, 2), DcE::none()).unwrap(), 128);
         assert_eq!(dc_val::<u16>(B10, rs(2, 3), DcE::none()).unwrap(), 512);
         assert_eq!(

@@ -75,8 +75,7 @@ pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconS
         residual_scratch,
         transform.bit_depth,
         out,
-    )?;
-    Ok(())
+    )
 }
 
 /// Runs AV2 § 7.14.4 dequantization of `quant` into `dequant`, then the optional § 7.15.3 secondary inverse transform, using `backend` and `kernels`.
@@ -132,7 +131,6 @@ mod tests {
     fn reconstruct_zero_dc_prefix_secondary_and_backend_parity() {
         let resv = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
         let (be, ks) = (resv.backend(), crate::KernelSelection::of(resv));
-
         for (log2, na, no) in [(2u32, 16usize, 16usize), (6, 1024, 4096)] {
             let tx = InverseTransform2dOuter::resolve(
                 0,
@@ -145,7 +143,7 @@ mod tests {
             )
             .unwrap();
             let par = dq_params(1 << log2.min(5), 1 << log2.min(5), 100, BitDepth::Eight);
-            let pred: Vec<u8> = (0..no).map(|i| 100 + (i as u8 % 11)).collect();
+            let pred: Vec<u8> = (0..no).map(|idx| 100 + (idx as u8 % 11)).collect();
             let (mut dq, mut res, mut out) = (vec![0i32; na], vec![0i32; no], vec![0u8; no]);
             reconstruct_transform_block_residual_with(
                 be,
@@ -193,7 +191,6 @@ mod tests {
             Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert_eq!(untouched, [7u8; 16]);
-
         for (lw, lh, ll) in [(2, 2, false), (2, 2, true), (3, 4, false), (6, 4, false)] {
             let (aw, ah, cnt) = (
                 1usize << lw.min(5),
@@ -237,7 +234,6 @@ mod tests {
                 }
             }
         }
-
         let mut seed = 0x9E37_79B9u32;
         let mk_sec = |bw, bh, cnt, transpose, bit_depth| SecondaryInverseTransform {
             w: bw,
@@ -285,13 +281,12 @@ mod tests {
                 assert!(slow[len..slen].iter().all(|&v| v == 0));
             }
         }
-
         let par = dq_params(8, 8, 140, BitDepth::Eight);
         let tx =
             InverseTransform2dOuter::resolve(0, 3, 3, false, false, BitDepth::Eight, None).unwrap();
-        let pred: Vec<u8> = (0..64).map(|i| ((i * 37 + 15) % 251) as u8).collect();
+        let pred: Vec<u8> = (0..64).map(|idx| ((idx * 37 + 15) % 251) as u8).collect();
         let quant: Vec<i32> = (0..64)
-            .map(|i| if i < 16 { ((i * 23) % 61) - 30 } else { 0 })
+            .map(|idx| if idx < 16 { ((idx * 23) % 61) - 30 } else { 0 })
             .collect();
         let sec = mk_sec(8, 8, 16, false, BitDepth::Eight);
         let run = |sel| {

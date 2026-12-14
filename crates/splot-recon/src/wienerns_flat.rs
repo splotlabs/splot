@@ -171,17 +171,12 @@ mod tests {
 
     #[test]
     fn flat_chunks_match_the_callback_reference() {
-        let backend = test_backend();
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = |limit: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % limit as u64) as usize
-        };
+        let (backend, mut state) = (test_backend(), 0x9e37_79b9_7f4a_7c15u64);
+        let mut next = |limit: usize| (crate::lcg_next(&mut state) % limit as u64) as usize;
         let coeffs: Vec<[i16; WIENER_NS_LUMA_COEFFS]> = (0..2)
-            .map(|class| core::array::from_fn(|tap| (tap as i16 * 5 + class * 7) % 23 - 11))
+            .map(|c| core::array::from_fn(|t| (t as i16 * 5 + c * 7) % 23 - 11))
             .collect();
+        let mut scratch = WienerNsLumaScratch::default();
         for (width, height) in [(96, 16), (67, 13), (128, 9), (40, 64)] {
             let stride = width + 2 * R;
             let mut padded = vec![300u16; (height + 2 * R) * stride];
@@ -199,10 +194,11 @@ mod tests {
             let cells: Vec<u8> = (0..width.div_ceil(4) * height.div_ceil(4))
                 .map(|cell| (cell / 3 % 2) as u8)
                 .collect();
-            let mut scratch = WienerNsLumaScratch::default();
             for bit_depth in [BitDepth::Ten, BitDepth::Eight] {
-                let max_val = bit_depth.max_sample();
-                let padded: Vec<u16> = padded.iter().map(|&val| val % (max_val + 1)).collect();
+                let padded: Vec<u16> = padded
+                    .iter()
+                    .map(|&v| v % (bit_depth.max_sample() + 1))
+                    .collect();
                 let rows: Vec<_> = padded.chunks(stride).collect();
                 let checked = CheckedRows::new_with(backend, &rows, bit_depth).unwrap();
                 let params = WienerNsLumaFilter {
@@ -230,7 +226,7 @@ mod tests {
                         coeffs_by_class: &coeffs[..1],
                         ..params
                     };
-                    let bytes: Vec<u8> = padded.iter().map(|&val| val as u8).collect();
+                    let bytes: Vec<u8> = padded.iter().map(|&v| v as u8).collect();
                     let rows8: Vec<_> = bytes.chunks(stride).collect();
                     let checked8 = CheckedRows::new_with(backend, &rows8, bit_depth).unwrap();
                     let (mut ref8, mut got8) =
@@ -256,19 +252,15 @@ mod tests {
                 let win: Vec<&[u16]> = samples.iter().map(Vec::as_slice).collect();
                 let mut flat = FlatChunks::<R>::new();
                 flat.update(backend, &win, 0, 64);
-                assert_eq!(
-                    flat.mask & 1 == 0,
-                    col < CHUNK + 2 * R,
-                    "row {row} col {col}"
-                );
+                assert_eq!(flat.mask & 1 == 0, col < CHUNK + 2 * R);
             }
         }
-        for odd in [(17, 3, 6), (20, 0, 9)] {
+        for (odd_row, odd_col, val) in [(17, 3, 6), (20, 0, 9)] {
             let mut source = vec![vec![5u16; 32 + 2 * R]; 40];
-            if odd.1 == 0 {
-                source[odd.0].fill(odd.2);
+            if odd_col == 0 {
+                source[odd_row].fill(val);
             } else {
-                source[odd.0][odd.1] = odd.2;
+                source[odd_row][odd_col] = val;
             }
             let mut flat = FlatChunks::<R>::new();
             for first in (0..source.len() - rows).step_by(4) {
@@ -277,18 +269,16 @@ mod tests {
                     .map(Vec::as_slice)
                     .collect();
                 flat.update(backend, &win, first, 32);
-                assert_eq!(
-                    flat.any(),
-                    !(first..first + rows).contains(&odd.0),
-                    "{odd:?} first {first}"
-                );
+                assert_eq!(flat.any(), !(first..first + rows).contains(&odd_row));
             }
         }
         let source = vec![vec![5u16; 64 + 2 * R]; rows];
         let win: Vec<&[u16]> = source.iter().map(Vec::as_slice).collect();
         let mut flat = FlatChunks::<R>::new();
         flat.update(backend, &win, 0, 64);
-        assert_eq!(flat.split(0, 40), (0, Some((5, 32))));
-        assert_eq!(flat.split(32, 40), (32, Some((5, 40))));
+        assert_eq!(
+            (flat.split(0, 40), flat.split(32, 40)),
+            ((0, Some((5, 32))), (32, Some((5, 40))))
+        );
     }
 }

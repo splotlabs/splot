@@ -4,20 +4,12 @@
 //! The kernels a decoder selects once, at its start, beyond those its backend runs.
 
 #[cfg(target_arch = "x86_64")]
-use std::sync::OnceLock;
-
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::Avx512;
-
-#[cfg(target_arch = "x86_64")]
-use crate::IntraRectBlockSize;
+use {crate::IntraRectBlockSize, fearless_simd::Avx512, std::sync::OnceLock};
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) type PaethFn<O> = fn(IntraRectBlockSize, (&[O], &[O], u16), &mut [O], usize);
-
 #[cfg(target_arch = "x86_64")]
 pub(crate) type PaletteFn<O> = fn([u8; 16], Option<[u8; 16]>, &[u8], &mut [O]) -> u8;
-
 #[cfg(target_arch = "x86_64")]
 pub(crate) type IstSumsFn = fn(
     &[[i16; 2 * crate::secondary_transform::IST_8X8_WIDTH];
@@ -81,9 +73,7 @@ impl PartialEq for KernelSelection {
         self.holds_avx512() == other.holds_avx512()
     }
 }
-
 impl Eq for KernelSelection {}
-
 impl core::fmt::Debug for KernelSelection {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter

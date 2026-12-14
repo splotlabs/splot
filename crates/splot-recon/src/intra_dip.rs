@@ -3,6 +3,7 @@
 
 //! Data-driven intra prediction primitive.
 
+use crate::error::ovf;
 use crate::intra_dc_math::{
     IntraLaneSample, load_lanes, store_lanes, validate_intra_edge_samples, validate_output_shape,
     validate_sample_type,
@@ -27,23 +28,13 @@ pub struct IntraDipEdges<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> IntraDipEdges<'a, T> {
-    /// Creates a prepared DIP edge set.
-    pub const fn new(left: &'a [T], above: &'a [T], top_left: T) -> Self {
-        Self {
-            left,
-            above,
-            top_left,
-        }
-    }
-
-    /// Returns prepared left edge samples.
-    pub const fn left_samples(self) -> &'a [T] {
-        self.left
-    }
-
-    /// Returns prepared above edge samples.
-    pub const fn above_samples(self) -> &'a [T] {
-        self.above
+    crate::pub_getters! {
+        "Creates a prepared DIP edge set."
+        const fn new(left: &'a [T], above: &'a [T], top_left: T) -> Self => Self { left, above, top_left };
+        "Returns prepared left edge samples."
+        const fn left_samples(self) -> &'a [T] => self.left;
+        "Returns prepared above edge samples."
+        const fn above_samples(self) -> &'a [T] => self.above;
     }
 }
 
@@ -61,11 +52,11 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     stride_samples: usize,
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
-    let Some(rows) = DIP_ROW_WEIGHTS[usize::from(dip_transpose)].get(dip_mode) else {
-        return Err(ReconError::InvalidParameter {
+    let rows = DIP_ROW_WEIGHTS[usize::from(dip_transpose)]
+        .get(dip_mode)
+        .ok_or(ReconError::InvalidParameter {
             context: "UnsupportedIntraDipMode",
-        });
-    };
+        })?;
     let extended = |edge: &[T], len: usize| edge.len().clamp(len, len + (len >> 2));
     validate_intra_edge_samples(edges.left, extended(edges.left, size.height()), bit_depth)?;
     validate_intra_edge_samples(edges.above, extended(edges.above, size.width()), bit_depth)?;
@@ -82,9 +73,7 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
         max: i32::from(bit_depth.max_sample()),
         stride: stride_samples,
     };
-    let shape_error = || ReconError::ArithmeticOverflow {
-        context: "DIP intra prediction output shape",
-    };
+    let err = || ovf("DIP intra prediction output shape");
     macro_rules! predict {
         ($view:ident, $view_mut:ident) => {
             if let (Some(left), Some(above), Some(output)) = (
@@ -95,13 +84,13 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
                 return splot_core::with_simd!(backend, simd => {
                     predict_dip_samples(simd, block, &features, rows, left, above, output)
                 })
-                .ok_or_else(shape_error);
+                .ok_or_else(err);
             }
         };
     }
     predict!(u8_slice, u8_slice_mut);
     predict!(u16_slice, u16_slice_mut);
-    Err(shape_error())
+    Err(err())
 }
 
 #[derive(Clone, Copy)]
@@ -195,33 +184,29 @@ const DIP_FEATURE_PAIRS: usize = DIP_FEATURE_COUNT.div_ceil(2);
 const fn dip_row_weights() -> [[[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2]
 {
     let mut table = [[[[[0i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2];
-    let mut transpose = 0;
-    while transpose < 2 {
-        let mut mode = 0;
-        while mode < DIP_MODE_COUNT {
-            let mut iy = 0;
-            while iy < DIP_GRID_SIDE {
-                let mut gx = 0;
-                while gx < DIP_GRID_SIDE {
-                    let index = if transpose == 1 {
-                        gx * DIP_GRID_SIDE + iy
-                    } else {
-                        iy * DIP_GRID_SIDE + gx
-                    };
-                    let weights = &splot_tables::tables::loop_restoration::DIP_WEIGHTS[mode][index];
-                    let mut feature = 0;
-                    while feature < DIP_FEATURE_COUNT {
-                        table[transpose][mode][iy][feature / 2][2 * gx + feature % 2] =
-                            weights[feature] as i16;
-                        feature += 1;
-                    }
-                    gx += 1;
-                }
-                iy += 1;
-            }
-            mode += 1;
+    let mut idx = 0;
+    while idx < 2 * DIP_MODE_COUNT * DIP_GRID_SIDE * DIP_GRID_SIDE {
+        let (tr, rem) = (
+            idx / (DIP_MODE_COUNT * DIP_GRID_SIDE * DIP_GRID_SIDE),
+            idx % (DIP_MODE_COUNT * DIP_GRID_SIDE * DIP_GRID_SIDE),
+        );
+        let (mode, cell) = (
+            rem / (DIP_GRID_SIDE * DIP_GRID_SIDE),
+            rem % (DIP_GRID_SIDE * DIP_GRID_SIDE),
+        );
+        let (iy, gx) = (cell / DIP_GRID_SIDE, cell % DIP_GRID_SIDE);
+        let src = if tr == 1 {
+            gx * DIP_GRID_SIDE + iy
+        } else {
+            cell
+        };
+        let weights = &splot_tables::tables::loop_restoration::DIP_WEIGHTS[mode][src];
+        let mut feat = 0;
+        while feat < DIP_FEATURE_COUNT {
+            table[tr][mode][iy][feat / 2][2 * gx + feat % 2] = weights[feat] as i16;
+            feat += 1;
         }
-        transpose += 1;
+        idx += 1;
     }
     table
 }
@@ -312,36 +297,25 @@ fn dip_bands<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
 
 static DIP_LERP_WEIGHTS: [[[u16; 16]; 2]; 4] = {
     let mut table = [[[0u16; 16]; 2]; 4];
-    let mut up = 0;
-    while up < 4 {
-        let mut lane = 0;
-        while lane < 16 {
-            let w1 = (lane & ((1 << up) - 1)) + 1;
-            table[up][0][lane] = ((1 << up) - w1) as u16;
-            table[up][1][lane] = w1 as u16;
-            lane += 1;
-        }
-        up += 1;
+    let mut idx = 0;
+    while idx < 64 {
+        let (up, lane) = (idx / 16, idx % 16);
+        let w1 = (lane & ((1 << up) - 1)) + 1;
+        table[up][0][lane] = ((1 << up) - w1) as u16;
+        table[up][1][lane] = w1 as u16;
+        idx += 1;
     }
     table
 };
 
 static DIP_POINT_INDEX: [[[u8; 32]; 4]; 2] = {
     let mut table = [[[0u8; 32]; 4]; 2];
-    let mut class = 0;
-    while class < 2 {
-        let mut k = 0;
-        while k < 4 {
-            let mut byte = 0;
-            while byte < 32 {
-                let x = 16 * k + (byte % 16) / 2 + 8 * (byte / 16);
-                let point = (x >> (class + 2)) % 8;
-                table[class][k][byte] = (2 * point + byte % 2) as u8;
-                byte += 1;
-            }
-            k += 1;
-        }
-        class += 1;
+    let mut idx = 0;
+    while idx < 256 {
+        let (class, k, byte) = (idx / 128, idx / 32 % 4, idx % 32);
+        let point = ((16 * k + (byte % 16) / 2 + 8 * (byte / 16)) >> (class + 2)) % 8;
+        table[class][k][byte] = (2 * point + byte % 2) as u8;
+        idx += 1;
     }
     table
 };
@@ -364,25 +338,16 @@ mod tests {
     #[test]
     fn dip_matches_spec_short_edges_and_validation() {
         fn check<T: ReconSample + TryFrom<u16>>(bd: BitDepth) {
-            let (be, max, mut state) = (
-                crate::test_backend(),
-                bd.max_sample(),
-                0x1234_5678_9abc_def0u64,
-            );
+            let (be, max, mut state) = (crate::test_backend(), bd.max_sample(), 0x1234_5678u64);
             for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 3), (4, 4), (5, 5), (6, 4)] {
                 let sz = rs(lw, lh);
                 let (bw, bh, st) = (sz.width(), sz.height(), sz.width() + 3);
                 for pat in 0..4u8 {
-                    let mut sample = |i: usize| match pat {
+                    let mut sample = |idx: usize| match pat {
                         0 => max,
                         1 => 0,
-                        2 => [max, 0][i % 2],
-                        _ => {
-                            state = state
-                                .wrapping_mul(6_364_136_223_846_793_005)
-                                .wrapping_add(1);
-                            ((state >> 33) as u32 % (u32::from(max) + 1)) as u16
-                        }
+                        2 => [max, 0][idx % 2],
+                        _ => (crate::lcg_next(&mut state) % (u64::from(max) + 1)) as u16,
                     };
                     let (lt, ab, tl): (Vec<u16>, Vec<u16>, u16) = (
                         (0..bh + bh / 4).map(&mut sample).collect(),
@@ -415,12 +380,14 @@ mod tests {
                             )
                             .unwrap();
                             let want = spec_dip((bw, bh, i32::from(max)), (mode, tr), &lt, &ab, tl);
-                            assert!((0..bh * st).all(|i| i32::from(out[i].to_u16())
-                                == if i % st < bw {
-                                    want[i / st * bw + i % st]
-                                } else {
-                                    i32::from(max / 3)
-                                }));
+                            assert!((0..bh * st).all(|idx| {
+                                i32::from(out[idx].to_u16())
+                                    == if idx % st < bw {
+                                        want[idx / st * bw + idx % st]
+                                    } else {
+                                        i32::from(max / 3)
+                                    }
+                            }));
                         }
                     }
                 }
@@ -429,14 +396,10 @@ mod tests {
         let be = crate::test_backend();
         check::<u8>(B8);
         check::<u16>(B10);
-        let (lt, ab): (Vec<u8>, Vec<u8>) = (
-            (0..10).map(|i| (37 * i % 251) as u8).collect(),
-            (0..20).map(|i| (53 * i % 241) as u8).collect(),
-        );
-        let (fl, fa): (Vec<u8>, Vec<u8>) = (
-            (0..10).map(|i| lt[i.min(7)]).collect(),
-            (0..20).map(|i| ab[i.min(15)]).collect(),
-        );
+        let lt: Vec<u8> = (0..10).map(|idx| (37 * idx % 251) as u8).collect();
+        let ab: Vec<u8> = (0..20).map(|idx| (53 * idx % 241) as u8).collect();
+        let fl: Vec<u8> = (0..10).map(|idx| lt[idx.min(7)]).collect();
+        let fa: Vec<u8> = (0..20).map(|idx| ab[idx.min(15)]).collect();
         let (mut sh, mut fu) = (vec![0u8; 128], vec![0u8; 128]);
         dip(
             be,

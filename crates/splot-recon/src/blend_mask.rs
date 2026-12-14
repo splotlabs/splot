@@ -122,7 +122,7 @@ pub fn blend_diff_weighted_u8_with(
     });
 }
 
-/// `blend_mask_u8_with` of `i32` compound predictors at either bit depth, into `u8` or `u16` samples: `Clip1` clips to `0..=bit_depth.max_sample()`.
+/// `blend_mask_u8_with` of `i32` compound predictors at either bit depth, into `u8` or `u16` samples.
 pub fn blend_mask_wide_with<O: ReconSample>(
     backend: SimdBackend,
     output: &mut [O],
@@ -134,13 +134,9 @@ pub fn blend_mask_wide_with<O: ReconSample>(
 ) {
     let max = i32::from(bit_depth.max_sample());
     if let Some(output) = O::u8_slice_mut(&mut *output) {
-        splot_core::with_simd!(backend, simd => {
-            blend_wide_simd(simd, (output, output_stride), preds, mask, size, max);
-        });
+        splot_core::with_simd!(backend, simd => blend_wide_simd(simd, (output, output_stride), preds, mask, size, max));
     } else if let Some(output) = O::u16_slice_mut(output) {
-        splot_core::with_simd!(backend, simd => {
-            blend_wide_simd(simd, (output, output_stride), preds, mask, size, max);
-        });
+        splot_core::with_simd!(backend, simd => blend_wide_simd(simd, (output, output_stride), preds, mask, size, max));
     }
 }
 
@@ -156,15 +152,11 @@ pub fn blend_diff_weighted_wide_with<O: ReconSample>(
 ) {
     let max = i32::from(bit_depth.max_sample());
     let diff_round = u32::from(bit_depth.bits() - 8) + 4;
-    let weights = (1 << (diff_round - 1), diff_round + 4);
+    let params = (inverse, max, (1 << (diff_round - 1), diff_round + 4));
     if let Some(output) = O::u8_slice_mut(&mut *output) {
-        splot_core::with_simd!(backend, simd => {
-            diff_wide_simd(simd, (output, output_stride), preds, size, (inverse, max, weights), chroma_mask);
-        });
+        splot_core::with_simd!(backend, simd => diff_wide_simd(simd, (output, output_stride), preds, size, params, chroma_mask));
     } else if let Some(output) = O::u16_slice_mut(output) {
-        splot_core::with_simd!(backend, simd => {
-            diff_wide_simd(simd, (output, output_stride), preds, size, (inverse, max, weights), chroma_mask);
-        });
+        splot_core::with_simd!(backend, simd => diff_wide_simd(simd, (output, output_stride), preds, size, params, chroma_mask));
     }
 }
 

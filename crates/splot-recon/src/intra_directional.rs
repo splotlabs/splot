@@ -19,12 +19,9 @@ pub enum IntraCardinalDirection {
 }
 
 impl IntraCardinalDirection {
-    /// Returns the AV2 pAngle value.
-    pub const fn p_angle(self) -> u16 {
-        match self {
-            Self::Vertical => 90,
-            Self::Horizontal => 180,
-        }
+    crate::pub_getters! {
+        "Returns the AV2 pAngle value."
+        const fn p_angle(self) -> u16 => match self { Self::Vertical => 90, Self::Horizontal => 180 };
     }
 }
 
@@ -45,13 +42,12 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
         stride_samples,
         "cardinal directional intra prediction output buffer length",
     )?;
-
     let vertical = matches!(direction, IntraCardinalDirection::Vertical);
-    let edge = (if vertical {
+    let edge = if vertical {
         edges.above_samples()
     } else {
         edges.left_samples()
-    })
+    }
     .ok_or(ReconError::InvalidParameter {
         context: "missing cardinal directional intra edge",
     })?;
@@ -61,7 +57,6 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
         size.height()
     };
     validate_intra_edge_samples(edge, edge_len, bit_depth)?;
-
     let height = size.height();
     match size.width() {
         4 => write_cardinal_rows::<T, 4>(vertical, edge, output, stride_samples, height),
@@ -83,9 +78,8 @@ fn write_cardinal_rows<T: Copy, const N: usize>(
     let rows = output.chunks_mut(stride).take(height);
     if vertical {
         if let Some(above) = edge.first_chunk::<N>() {
-            for row in rows.filter_map(<[T]>::first_chunk_mut::<N>) {
-                *row = *above;
-            }
+            rows.filter_map(<[T]>::first_chunk_mut::<N>)
+                .for_each(|row| *row = *above);
         }
     } else {
         for (row, &left) in rows.zip(edge) {
@@ -109,45 +103,28 @@ mod tests {
     }
 
     #[test]
-    fn vertical_cardinal_prediction_copies_above_edge() {
-        let (ab, mut out) = ([10u8, 20, 30, 40], [0u8; 32]);
+    fn cardinal_prediction_copies_edges_with_stride_and_validates() {
+        let (ab, lt) = ([10u8, 20, 30, 40], [1u8, 3, 5, 7, 9, 11, 13, 15]);
+        let mut out = [0u8; 32];
         run(B8, rs(2, 3), V, E::above(&ab), &mut out, 4).unwrap();
         assert!(out.chunks_exact(4).all(|row| row == ab));
-    }
-    #[test]
-    fn horizontal_cardinal_prediction_copies_left_edge() {
-        let (lt, mut out) = ([1u8, 3, 5, 7, 9, 11, 13, 15], [0u8; 32]);
         run(B8, rs(2, 3), H, E::left(&lt), &mut out, 4).unwrap();
+        assert!(out.chunks_exact(4).zip(lt).all(|(r, v)| r == [v; 4]));
+        let mut strided = [99u8; 48];
+        run(B8, rs(2, 3), V, E::above(&ab), &mut strided, 6).unwrap();
         assert!(
-            out.chunks_exact(4)
-                .zip(lt)
-                .all(|(row, val)| row == [val; 4])
+            strided
+                .chunks_exact(6)
+                .all(|r| r == [10, 20, 30, 40, 99, 99])
         );
-    }
-    #[test]
-    fn cardinal_prediction_fills_rectangle_with_stride() {
-        let mut out = [99u8; 48];
-        run(B8, rs(2, 3), V, E::above(&[10, 20, 30, 40]), &mut out, 6).unwrap();
-        assert!(
-            out.chunks_exact(6)
-                .all(|row| row == [10, 20, 30, 40, 99, 99])
-        );
-    }
-    #[test]
-    fn cardinal_prediction_validates_required_edge_presence() {
-        let mut out = [0u8; 16];
         assert!(matches!(
-            run(B8, rs(2, 2), V, E::left(&[1; 4]), &mut out, 4),
+            run(B8, rs(2, 2), V, E::left(&[1; 4]), &mut out[..16], 4),
             Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
-            run(B8, rs(2, 2), H, E::above(&[1; 4]), &mut out, 4),
+            run(B8, rs(2, 2), H, E::above(&[1; 4]), &mut out[..16], 4),
             Err(ReconError::InvalidParameter { .. })
         ));
-    }
-    #[test]
-    fn cardinal_prediction_validates_edge_lengths_by_direction() {
-        let mut out = [0u8; 32];
         assert!(matches!(
             run(B8, rs(2, 3), V, E::above(&[1; 3]), &mut out, 4),
             Err(ReconError::BufferLengthMismatch { .. })
@@ -156,15 +133,12 @@ mod tests {
             run(B8, rs(2, 3), H, E::left(&[1; 7]), &mut out, 4),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
-    }
-    #[test]
-    fn cardinal_prediction_validates_edge_samples_against_bit_depth() {
-        let mut out = [7u16; 32];
+        let mut o16 = [7u16; 32];
         assert!(
             matches!(
-                run(B8, rs(2, 3), V, E::above(&[1, 2, 256, 4]), &mut out, 4),
+                run(B8, rs(2, 3), V, E::above(&[1, 2, 256, 4]), &mut o16, 4),
                 Err(ReconError::SampleOutOfRange { .. })
-            ) && out == [7; 32]
+            ) && o16 == [7; 32]
         );
         assert!(matches!(
             run(
@@ -172,33 +146,23 @@ mod tests {
                 rs(2, 3),
                 H,
                 E::left(&[1, 2, 256, 4, 5, 6, 7, 8]),
-                &mut out,
+                &mut o16,
                 4
             ),
             Err(ReconError::SampleOutOfRange { .. })
         ));
-    }
-    #[test]
-    fn cardinal_prediction_validates_sample_type_against_bit_depth() {
         assert!(matches!(
-            run(B10, rs(2, 3), H, E::left(&[1u8; 8]), &mut [0; 32], 4),
+            run(B10, rs(2, 3), H, E::left(&[1u8; 8]), &mut out, 4),
             Err(ReconError::SampleTypeUnsupportedBitDepth { .. })
         ));
-    }
-    #[test]
-    fn cardinal_prediction_validates_output_stride_and_length() {
-        let (ed, mut out) = (E::above(&[1u8; 4]), [0u8; 31]);
         assert!(matches!(
-            run(B8, rs(2, 3), V, ed, &mut out, 3),
+            run(B8, rs(2, 3), V, E::above(&[1; 4]), &mut out[..31], 3),
             Err(ReconError::StrideTooSmall { .. })
         ));
         assert!(matches!(
-            run(B8, rs(2, 3), V, ed, &mut out, 4),
+            run(B8, rs(2, 3), V, E::above(&[1; 4]), &mut out[..31], 4),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
-    }
-    #[test]
-    fn cardinal_prediction_rejects_overflowing_output_shape() {
         assert!(matches!(
             run(B8, rs(2, 3), V, E::above(&[1u8; 4]), &mut [], usize::MAX),
             Err(ReconError::ArithmeticOverflow { .. })

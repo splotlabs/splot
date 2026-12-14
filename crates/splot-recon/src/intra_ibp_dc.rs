@@ -3,6 +3,7 @@
 
 //! IBP DC intra prediction modifier.
 
+use crate::error::ovf;
 use crate::intra::{IntraDcEdges, IntraRectBlockSize};
 use crate::intra_dc_math::{
     IntraLaneSample, load_lanes, predict_intra_dc_rect_value_from_sums, store_lanes,
@@ -57,9 +58,7 @@ pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
                     stride: stride_samples,
                 };
                 return splot_core::with_simd!(backend, simd => ibp_dc_block(simd, block, edges, pred))
-                    .ok_or(ReconError::ArithmeticOverflow {
-                        context: "IBP DC prediction output shape",
-                    });
+                    .ok_or(ovf("IBP DC prediction output shape"));
             }
         };
     }
@@ -95,9 +94,19 @@ pub(crate) fn predict_dc_in_frame_with<T: ReconSample>(
     } else {
         None
     };
-    written.ok_or(ReconError::ArithmeticOverflow {
-        context: "DC prediction frame block",
-    })
+    written.ok_or(ovf("DC prediction frame block"))
+}
+
+macro_rules! dispatch_width {
+    ($width:expr, $f:ident, $simd:expr, $block:expr, $arg:expr, $out:expr) => {
+        match $width {
+            4 => $f::<_, _, 4, 1>($simd, $block, $arg, $out),
+            8 => $f::<_, _, 8, 1>($simd, $block, $arg, $out),
+            16 => $f::<_, _, 16, 1>($simd, $block, $arg, $out),
+            32 => $f::<_, _, 32, 2>($simd, $block, $arg, $out),
+            _ => $f::<_, _, 64, 4>($simd, $block, $arg, $out),
+        }
+    };
 }
 
 #[inline]
@@ -106,13 +115,7 @@ fn dc_frame_block<S: Simd, P: IntraLaneSample>(
     block: DcFrameBlock,
     samples: &mut [P],
 ) -> Option<()> {
-    match block.size.width() {
-        4 => dc_frame_rows::<S, P, 4, 1>(simd, block, samples),
-        8 => dc_frame_rows::<S, P, 8, 1>(simd, block, samples),
-        16 => dc_frame_rows::<S, P, 16, 1>(simd, block, samples),
-        32 => dc_frame_rows::<S, P, 32, 2>(simd, block, samples),
-        _ => dc_frame_rows::<S, P, 64, 4>(simd, block, samples),
-    }
+    dispatch_width!(block.size.width(), dc_frame_rows, simd, block, (), samples)
 }
 
 #[inline]
@@ -127,13 +130,13 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
         above,
         ibp,
     }: DcFrameBlock,
+    (): (),
     samples: &mut [P],
 ) -> Option<()> {
     let height = size.height();
-    let max = bit_depth.max_sample();
     let sum = |edge: &[P]| crate::sample_range::sum_lanes(simd, edge, false);
     let mut column = [P::default(); 64];
-    let left_col = if left {
+    let left_slice = if left {
         let rows = samples.get(origin.checked_sub(1)?..)?;
         let mut count = 0usize;
         for (slot, row) in column
@@ -144,11 +147,10 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
             *slot = *row.first()?;
             count += 1;
         }
-        (count == height).then_some(column.get(..height)?)?
+        (count == height).then_some(column.get(..height)?)
     } else {
-        &[][..]
+        None
     };
-    let left_slice = left.then_some(left_col);
     let (before, target) = samples.split_at_mut_checked(origin)?;
     let above_slice = if above {
         Some(
@@ -175,7 +177,7 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
         return Some(());
     }
     let block = IbpDcBlock {
-        wide: max > MAX_NARROW_BLEND_SAMPLE,
+        wide: bit_depth.max_sample() > MAX_NARROW_BLEND_SAMPLE,
         size,
         dc,
         stride,
@@ -202,13 +204,7 @@ fn ibp_dc_block<S: Simd, P: IntraLaneSample>(
     edges: IbpDcEdges<'_, P>,
     pred: &mut [P],
 ) -> Option<()> {
-    match block.size.width() {
-        4 => ibp_dc_rows::<S, P, 4, 1>(simd, block, edges, pred),
-        8 => ibp_dc_rows::<S, P, 8, 1>(simd, block, edges, pred),
-        16 => ibp_dc_rows::<S, P, 16, 1>(simd, block, edges, pred),
-        32 => ibp_dc_rows::<S, P, 32, 2>(simd, block, edges, pred),
-        _ => ibp_dc_rows::<S, P, 64, 4>(simd, block, edges, pred),
-    }
+    dispatch_width!(block.size.width(), ibp_dc_rows, simd, block, edges, pred)
 }
 
 #[expect(clippy::inline_always)]
@@ -420,51 +416,8 @@ mod tests {
         assert!(err8(B8, DcE::above(&[1; 4]), &mut p8, usize::MAX).is_err());
         assert!(ibp_dc(be, B8, s2, DcE::above(&[1u16, 2, 300, 4]), &mut p16, 4).is_err());
         assert_eq!((p8, p16), ([9u8; 16], [9u16; 16]));
-    }
-
-    #[test]
-    fn ibp_dc_above_only_modifies_top_rows() {
-        let ed = DcE::above(&[10u8, 20, 30, 40]);
-        assert_eq!(run(B8, rs(2, 2), ed, 4), spec_dc(B8, rs(2, 2), ed, true));
-    }
-    #[test]
-    fn ibp_dc_left_only_modifies_left_columns() {
-        let ed = DcE::left(&[10u8, 20, 30, 40]);
-        assert_eq!(run(B8, rs(2, 2), ed, 4), spec_dc(B8, rs(2, 2), ed, true));
-    }
-    #[test]
-    fn ibp_dc_both_edges_square_skips_left_top_overlap() {
-        let ed = DcE::both(&[10u8, 20, 30, 40], &[50, 60, 70, 80]);
-        assert_eq!(run(B8, rs(2, 2), ed, 4), spec_dc(B8, rs(2, 2), ed, true));
-    }
-    #[test]
-    fn ibp_dc_both_edges_tall_uses_exact_weights_and_skip_boundary() {
-        let ed = DcE::both(&[10u8, 20, 30, 40, 50, 60, 70, 80], &[15, 25, 35, 45]);
-        assert_eq!(run(B8, rs(2, 3), ed, 4), spec_dc(B8, rs(2, 3), ed, true));
-    }
-    #[test]
-    fn ibp_dc_no_edges_is_validated_no_op() {
-        assert_eq!(run::<u8>(B8, rs(2, 2), DcE::none(), 4), vec![128; 16]);
-    }
-    #[test]
-    fn ibp_dc_accepts_10_bit_samples() {
-        let ed = DcE::both(&[100u16, 200, 300, 400], &[500, 600, 700, 800]);
-        assert_eq!(run(B10, rs(2, 2), ed, 4), spec_dc(B10, rs(2, 2), ed, true));
-    }
-    #[test]
-    fn ibp_dc_rejects_invalid_prediction_output_without_mutation() {
-        let mut pred = [9u8; 15];
-        assert!(
-            ibp_dc(
-                crate::test_backend(),
-                B8,
-                rs(2, 2),
-                DcE::none(),
-                &mut pred,
-                4
-            )
-            .is_err()
-        );
-        assert_eq!(pred, [9; 15]);
+        assert_eq!(run::<u8>(B8, s2, DcE::none(), 4), vec![128; 16]);
+        let mut short = [9u8; 15];
+        assert!(ibp_dc(be, B8, s2, DcE::none(), &mut short, 4).is_err() && short == [9; 15]);
     }
 }

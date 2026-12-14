@@ -23,23 +23,13 @@ pub struct IntraPaethEdges<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> IntraPaethEdges<'a, T> {
-    /// Creates a prepared PAETH edge set.
-    pub const fn new(left: &'a [T], above: &'a [T], top_left: T) -> Self {
-        Self {
-            left,
-            above,
-            top_left,
-        }
-    }
-
-    /// Returns prepared left edge samples.
-    pub const fn left_samples(self) -> &'a [T] {
-        self.left
-    }
-
-    /// Returns prepared above edge samples.
-    pub const fn above_samples(self) -> &'a [T] {
-        self.above
+    crate::pub_getters! {
+        "Creates a prepared PAETH edge set."
+        const fn new(left: &'a [T], above: &'a [T], top_left: T) -> Self => Self { left, above, top_left };
+        "Returns prepared left edge samples."
+        const fn left_samples(self) -> &'a [T] => self.left;
+        "Returns prepared above edge samples."
+        const fn above_samples(self) -> &'a [T] => self.above;
     }
 }
 
@@ -72,15 +62,7 @@ fn run_paeth<O: IntraLaneSample>(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = selection;
     splot_core::with_simd!(backend, simd => {
-        paeth_rows(
-            simd,
-            size,
-            left,
-            above,
-            top_left,
-            output,
-            stride_samples,
-        );
+        paeth_rows(simd, size, left, above, top_left, output, stride_samples);
     });
 }
 
@@ -280,29 +262,20 @@ mod tests {
         )
     }
 
-    fn fill(lt: [u8; 8], ab: [u8; 4], tl: u8, exp: u8) {
-        let mut out = [99u8; 48];
-        run(B8, rs(2, 3), (&lt, &ab, tl), &mut out, 6).unwrap();
-        assert!(
-            out.chunks_exact(6)
-                .all(|row| row == [exp, exp, exp, exp, 99, 99])
-        );
-    }
-
     #[test]
-    fn paeth_prediction_selects_left_candidate() {
-        fill([30; 8], [12; 4], 10, 30);
-    }
-    #[test]
-    fn paeth_prediction_selects_above_candidate() {
-        fill([12; 8], [30; 4], 10, 30);
-    }
-    #[test]
-    fn paeth_prediction_selects_top_left_candidate() {
-        fill([0; 8], [20; 4], 10, 10);
-    }
-    #[test]
-    fn paeth_prediction_tie_order_is_left_then_above() {
+    fn paeth_candidates_validation_and_lanes_match_oracle() {
+        for (lt, ab, tl, exp) in [
+            ([30u8; 8], [12u8; 4], 10u8, 30u8),
+            ([12; 8], [30; 4], 10, 30),
+            ([0; 8], [20; 4], 10, 10),
+        ] {
+            let mut out = [99u8; 48];
+            run(B8, rs(2, 3), (&lt, &ab, tl), &mut out, 6).unwrap();
+            assert!(
+                out.chunks_exact(6)
+                    .all(|r| r == [exp, exp, exp, exp, 99, 99])
+            );
+        }
         assert_eq!(
             (
                 predict_paeth_sample(10u8, 25, 20),
@@ -310,51 +283,30 @@ mod tests {
             ),
             (10, 10)
         );
-    }
-    #[test]
-    fn paeth_prediction_validates_edge_lengths_by_dimension() {
-        let mut out = [0u8; 32];
-        assert!(run(B8, rs(2, 3), (&[1; 4], &[1; 4], 1), &mut out, 4).is_err());
-        assert!(run(B8, rs(2, 3), (&[1; 8], &[1; 8], 1), &mut out, 4).is_err());
-    }
-    #[test]
-    fn paeth_prediction_validates_edge_samples_against_bit_depth() {
-        let mut out = [7u16; 32];
+        let (mut o8, mut o16) = ([0u8; 32], [7u16; 32]);
+        assert!(run(B8, rs(2, 3), (&[1; 4], &[1; 4], 1), &mut o8, 4).is_err());
+        assert!(run(B8, rs(2, 3), (&[1; 8], &[1; 8], 1), &mut o8, 4).is_err());
         assert!(
-            run(B8, rs(2, 3), (&[1; 8], &[1, 2, 256, 4], 1), &mut out, 4).is_err()
-                && out == [7; 32]
+            run(B8, rs(2, 3), (&[1; 8], &[1, 2, 256, 4], 1), &mut o16, 4).is_err()
+                && o16 == [7; 32]
         );
-        assert!(run(B8, rs(2, 3), (&[1; 8], &[1; 4], 256), &mut out, 4).is_err());
-    }
-    #[test]
-    fn paeth_prediction_validates_sample_type_against_bit_depth() {
+        assert!(run(B8, rs(2, 3), (&[1; 8], &[1; 4], 256), &mut o16, 4).is_err());
         assert!(matches!(
-            run(B10, rs(2, 3), (&[1u8; 8], &[1; 4], 1), &mut [0; 32], 4),
+            run(B10, rs(2, 3), (&[1u8; 8], &[1; 4], 1), &mut o8, 4),
             Err(ReconError::SampleTypeUnsupportedBitDepth { .. })
         ));
-    }
-    #[test]
-    fn paeth_prediction_validates_output_stride_and_length() {
-        let mut out = [0u8; 31];
         assert!(matches!(
-            run(B8, rs(2, 3), (&[1; 8], &[1; 4], 1), &mut out, 3),
+            run(B8, rs(2, 3), (&[1; 8], &[1; 4], 1), &mut o8[..31], 3),
             Err(ReconError::StrideTooSmall { .. })
         ));
         assert!(matches!(
-            run(B8, rs(2, 3), (&[1; 8], &[1; 4], 1), &mut out, 4),
+            run(B8, rs(2, 3), (&[1; 8], &[1; 4], 1), &mut o8[..31], 4),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
-    }
-    #[test]
-    fn paeth_prediction_rejects_overflowing_output_shape() {
         assert!(matches!(
             run(B8, rs(2, 3), (&[1u8; 8], &[1; 4], 1), &mut [], usize::MAX),
             Err(ReconError::ArithmeticOverflow { .. })
         ));
-    }
-
-    #[test]
-    fn paeth_lanes_match_the_per_sample_choice() {
         let mut state = 0x2545_f491_4f6c_dd1du64;
         for bd in [B8, B10] {
             let max = bd.max_sample();
@@ -366,35 +318,27 @@ mod tests {
                             .map(|i| match pat {
                                 0 => 0,
                                 1 => max,
-                                2 => max * u16::from((i + sh) % 2 == 1),
-                                _ => {
-                                    state ^= state << 13;
-                                    state ^= state >> 7;
-                                    state ^= state << 17;
-                                    (state % (u64::from(max) + 1)) as u16
-                                }
+                                2 => max * u16::from(!(i + sh).is_multiple_of(2)),
+                                _ => (crate::lcg_next(&mut state) % (u64::from(max) + 1)) as u16,
                             })
                             .collect()
                     };
                     let (lt, ab, tl) = (mk(sz.height(), 0), mk(sz.width(), 1), mk(1, 0)[0]);
                     let mut w16 = vec![7u16; st * sz.height()];
                     run(bd, sz, (&lt, &ab, tl), &mut w16, st).unwrap();
-                    for (i, &got) in w16.iter().enumerate() {
-                        let (row, col) = (i / st, i % st);
-                        assert_eq!(
-                            got,
-                            if col < sz.width() {
-                                predict_paeth_sample(lt[row], ab[col], tl)
-                            } else {
-                                7
-                            }
-                        );
-                    }
+                    assert!(w16.iter().enumerate().all(|(idx, &got)| {
+                        let (row, col) = (idx / st, idx % st);
+                        got == if col < sz.width() {
+                            predict_paeth_sample(lt[row], ab[col], tl)
+                        } else {
+                            7
+                        }
+                    }));
                     if bd == B8 {
                         let nar = |vs: &[u16]| vs.iter().map(|&sv| sv as u8).collect::<Vec<_>>();
-                        let (l8, a8, mut o8) = (nar(&lt), nar(&ab), vec![7u8; w16.len()]);
-                        run(bd, sz, (&l8, &a8, tl as u8), &mut o8, st).unwrap();
-                        assert_eq!(o8, nar(&w16));
+                        let (l8, a8, mut out8) = (nar(&lt), nar(&ab), vec![7u8; w16.len()]);
+                        run(bd, sz, (&l8, &a8, tl as u8), &mut out8, st).unwrap();
+                        assert_eq!(out8, nar(&w16));
                     }
                 }
             }

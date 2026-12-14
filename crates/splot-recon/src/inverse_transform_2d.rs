@@ -11,36 +11,34 @@ use crate::inverse_transform_2d_8bit::{Transform8, inverse_transform_2d_8bit_wit
 use crate::{BitDepth, ReconError, Result};
 
 const MAX_DIM: usize = 32;
-
 const MIN_LOG2_DIM: u32 = 2;
-
 const MAX_LOG2_DIM: u32 = 6;
 
 /// AV2 § 7.15.4.1 per-dimension 1D transform selection for the non-lossless passes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InverseTransform2dDim {
-    /// The § 7.15.2.3 inverse identity transform (the Table 7.1 `IDT` type).
+    /// The § 7.15.2.3 inverse identity transform.
     Identity,
-    /// A § 7.15.2.1 kernel transform of the given type.
+    /// A § 7.15.2.1 kernel transform.
     Kernel(InverseTransform1dType),
 }
 
 /// Caller-resolved parameters for the AV2 § 7.15.4.1 2D matrix transform.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InverseTransform2d {
-    /// Original (unadjusted) transform width base-2 logarithm (`log2W`), 2..=6.
+    /// Original transform width base-2 logarithm (`2..=6`).
     pub log2_width: u32,
-    /// Original (unadjusted) transform height base-2 logarithm (`log2H`), 2..=6.
+    /// Original transform height base-2 logarithm (`2..=6`).
     pub log2_height: u32,
-    /// Whether the block is lossless (forces the Walsh-Hadamard transform).
+    /// Whether the block is lossless (Walsh-Hadamard).
     pub lossless: bool,
-    /// Row (first pass) transform selection when not lossless.
+    /// Row-pass transform selection.
     pub row_type: InverseTransform2dDim,
-    /// Column (second pass) transform selection when not lossless.
+    /// Column-pass transform selection.
     pub col_type: InverseTransform2dDim,
-    /// Row-pass down-shift (`rowShift`).
+    /// Row-pass down-shift.
     pub row_shift: u8,
-    /// Column-pass down-shift (`colShift`).
+    /// Column-pass down-shift.
     pub col_shift: u8,
     /// Active decoded bit depth.
     pub bit_depth: BitDepth,
@@ -64,63 +62,13 @@ pub fn inverse_transform_2d_with(
     dequant: &[i32],
     residual: &mut [i32],
 ) -> Result<()> {
-    let mut intermediate = [0i32; MAX_DIM * MAX_DIM];
     inverse_transform_2d_with_scratch_and_backend(
         backend,
         params,
         dequant,
         residual,
-        &mut intermediate,
+        &mut [0i32; MAX_DIM * MAX_DIM],
     )
-}
-
-#[derive(Clone, Copy)]
-enum Transform2dStage {
-    Walsh,
-    Matrix(Transform8),
-}
-
-fn prepare_inverse_transform_2d(
-    params: &InverseTransform2d,
-    dequant_len: usize,
-    residual_len: usize,
-) -> Result<(usize, Transform2dStage)> {
-    let (log2_w, log2_h) = (params.log2_width, params.log2_height);
-    if !(MIN_LOG2_DIM..=MAX_LOG2_DIM).contains(&log2_w)
-        || !(MIN_LOG2_DIM..=MAX_LOG2_DIM).contains(&log2_h)
-        || (params.lossless && (log2_w != MIN_LOG2_DIM || log2_h != MIN_LOG2_DIM))
-    {
-        return Err(ReconError::InvalidParameter {
-            context: "InvalidInverseTransform2dShape",
-        });
-    }
-
-    let w = 1usize << log2_w.min(5);
-    let h = 1usize << log2_h.min(5);
-    let expected = w * h;
-    if dequant_len > expected || !dequant_len.is_multiple_of(w) || residual_len != expected {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
-    }
-
-    let stage = if params.lossless {
-        Transform2dStage::Walsh
-    } else {
-        Transform2dStage::Matrix(Transform8 {
-            bit_depth: params.bit_depth,
-            row: params.row_type,
-            col: params.col_type,
-            w,
-            h,
-            rescale: log2_w.abs_diff(log2_h) % 2 == 1,
-            row_shift: params.row_shift,
-            col_shift: params.col_shift,
-            dequant: None,
-        })
-    };
-    Ok((expected, stage))
 }
 
 #[inline]
@@ -131,22 +79,45 @@ pub(super) fn inverse_transform_2d_with_scratch_and_backend(
     residual: &mut [i32],
     intermediate: &mut [i32; MAX_DIM * MAX_DIM],
 ) -> Result<()> {
-    let (expected, stage) = prepare_inverse_transform_2d(params, dequant.len(), residual.len())?;
-    match stage {
-        Transform2dStage::Walsh => {
-            splot_core::with_simd!(backend, simd => walsh_hadamard_4x4(simd, dequant, residual));
-            Ok(())
-        }
-        Transform2dStage::Matrix(transform) => {
-            if inverse_transform_2d_8bit_with(backend, transform, dequant, residual, intermediate) {
-                return Ok(());
-            }
-            Err(ReconError::BufferLengthMismatch {
-                expected,
-                actual: residual.len(),
-            })
-        }
+    let (log2_w, log2_h) = (params.log2_width, params.log2_height);
+    if !(MIN_LOG2_DIM..=MAX_LOG2_DIM).contains(&log2_w)
+        || !(MIN_LOG2_DIM..=MAX_LOG2_DIM).contains(&log2_h)
+        || (params.lossless && (log2_w != MIN_LOG2_DIM || log2_h != MIN_LOG2_DIM))
+    {
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidInverseTransform2dShape",
+        });
     }
+    let (w, h) = (1usize << log2_w.min(5), 1usize << log2_h.min(5));
+    let expected = w * h;
+    if dequant.len() > expected || !dequant.len().is_multiple_of(w) || residual.len() != expected {
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
+    }
+    if params.lossless {
+        splot_core::with_simd!(backend, simd => walsh_hadamard_4x4(simd, dequant, residual));
+        return Ok(());
+    }
+    let transform = Transform8 {
+        bit_depth: params.bit_depth,
+        row: params.row_type,
+        col: params.col_type,
+        w,
+        h,
+        rescale: log2_w.abs_diff(log2_h) % 2 == 1,
+        row_shift: params.row_shift,
+        col_shift: params.col_shift,
+        dequant: None,
+    };
+    if inverse_transform_2d_8bit_with(backend, transform, dequant, residual, intermediate) {
+        return Ok(());
+    }
+    Err(ReconError::BufferLengthMismatch {
+        expected,
+        actual: residual.len(),
+    })
 }
 
 #[inline]
@@ -247,13 +218,11 @@ mod tests {
         let mut st = 0x005e_ed0f_ab1e_u64;
         for trial in 0..16 {
             for slot in &mut dq {
-                st ^= st << 13;
-                st ^= st >> 7;
-                st ^= st << 17;
+                let r = crate::lcg_next(&mut st);
                 *slot = if trial % 2 == 0 {
-                    [i32::MIN, i32::MAX, 1 << 17, -(1 << 17) - 1][(st % 4) as usize]
+                    [i32::MIN, i32::MAX, 1 << 17, -(1 << 17) - 1][(r % 4) as usize]
                 } else {
-                    (st % 512) as i32 - 256
+                    (r % 512) as i32 - 256
                 };
             }
             for coded in [0, 4, 12, 16] {
@@ -264,8 +233,7 @@ mod tests {
                 assert_eq!(got, exp);
             }
         }
-        let (mut dq64, mut pre, mut o64, mut opre) =
-            ([0i32; 1024], [0i32; 1024], [0; 1024], [0; 1024]);
+        let (mut dq64, mut pre, mut o64, mut opre) = ([0; 1024], [0; 1024], [0; 1024], [0; 1024]);
         (dq64[0], pre[0]) = (4096, round2_2896(4096));
         tx2d(
             &mk(6, 5, false, (K(Dct), K(Dct)), (6, 12), B8),
@@ -280,41 +248,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(o64, opre);
-        assert!(
-            tx2d(
-                &mk(7, 2, false, (K(Dct), K(Dct)), (0, 0), B8),
-                &[0; 16],
-                &mut [0; 16]
-            )
-            .is_err()
-        );
-        assert!(
-            tx2d(
-                &mk(3, 2, true, (K(Dct), K(Dct)), (0, 0), B8),
-                &[0; 32],
-                &mut [0; 32]
-            )
-            .is_err()
-        );
-        assert!(
-            tx2d(
-                &mk(2, 2, false, (K(Dct), K(Dct)), (0, 0), B8),
-                &[0; 15],
-                &mut [0; 16]
-            )
-            .is_err()
-        );
+        for (lw, lh, ll, n) in [(7, 2, false, 16), (3, 2, true, 32), (2, 2, false, 15)] {
+            assert!(
+                tx2d(
+                    &mk(lw, lh, ll, (K(Dct), K(Dct)), (0, 0), B8),
+                    &vec![0; n],
+                    &mut vec![0; n.next_multiple_of(16)]
+                )
+                .is_err()
+            );
+        }
         let types = [Id, K(Dct), K(Adst), K(Fdst), K(Ddtx), K(Fddt)];
         let shifts = [(1u8, 20u8), (5, 12), (0, 31), (40, 0), (5, 255)];
         for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 3), (4, 4), (5, 3), (5, 5)] {
             let (bw, bh) = (1usize << lw, 1usize << lh);
             for (ti, &rt) in types.iter().enumerate() {
-                let (ct, sh, bd) = (
-                    types[(ti + 2) % 6],
+                let prm = mk(
+                    lw,
+                    lh,
+                    false,
+                    (rt, types[(ti + 2) % 6]),
                     shifts[ti % 5],
                     if ti % 2 == 0 { B8 } else { B10 },
                 );
-                let prm = mk(lw, lh, false, (rt, ct), sh, bd);
                 for pat in 0..4 {
                     let dq: Vec<i32> = (0..bw * bh)
                         .map(|i| match pat {
@@ -327,15 +283,10 @@ mod tests {
                                     (1 << 17) - 1
                                 }
                             }
-                            _ => {
-                                st ^= st << 13;
-                                st ^= st >> 7;
-                                st ^= st << 17;
-                                (st % (1 << 15)) as i32 - (1 << 14)
-                            }
+                            _ => (crate::lcg_next(&mut st) % (1 << 15)) as i32 - (1 << 14),
                         })
                         .collect();
-                    let rows = dq.iter().rposition(|&cv| cv != 0).map_or(0, |i| i / bw + 1);
+                    let rows = dq.iter().rposition(|&c| c != 0).map_or(0, |i| i / bw + 1);
                     let (mut got, mut exp, mut scr) = (
                         vec![i32::MIN; bw * bh],
                         vec![0; bw * bh],
