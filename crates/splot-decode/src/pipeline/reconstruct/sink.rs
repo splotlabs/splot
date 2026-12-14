@@ -147,6 +147,61 @@ pub(crate) fn add_residual_if_nonzero<T: ReconSample>(
     Ok(())
 }
 
+#[cfg(feature = "block-evidence")]
+#[inline]
+fn observe_dc<T: ReconSample>(
+    frame: &splot_recon::IntraBlockFrame<'_, T>,
+    t: IntraTarget,
+    availability: IntraEdgeAvailability,
+) {
+    use crate::block_evidence::{PredictionOperand, PredictionOperation};
+    stages::prediction(|selection| {
+        let Some(block) = stages::block_rect(t.x, t.y, t.size) else {
+            return;
+        };
+        if selection.plane != t.plane_id || !selection.inside(block) {
+            return;
+        }
+        match (availability.left, availability.above) {
+            (true, false) if t.x > 0 => {
+                let mut column = [T::default(); 64];
+                let Some(edge) = column.get_mut(..block.height()) else {
+                    return;
+                };
+                if frame.left_column(edge) == edge.len() {
+                    selection.record(
+                        block,
+                        PredictionOperation::DcLeft {
+                            shift: t.size.log2_height(),
+                        },
+                        edge.iter().enumerate().map(|(i, v)| PredictionOperand {
+                            x: t.x - 1,
+                            y: t.y + i,
+                            value: v.to_u16(),
+                        }),
+                    );
+                }
+            }
+            (false, true) if t.y > 0 => {
+                if let Some(edge) = frame.above_row().get(..block.width()) {
+                    selection.record(
+                        block,
+                        PredictionOperation::DcAbove {
+                            shift: t.size.log2_width(),
+                        },
+                        edge.iter().enumerate().map(|(i, v)| PredictionOperand {
+                            x: t.x + i,
+                            y: t.y - 1,
+                            value: v.to_u16(),
+                        }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
 pub(crate) fn reconstruct_dc_block<T: ReconSample>(
     backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
@@ -156,6 +211,10 @@ pub(crate) fn reconstruct_dc_block<T: ReconSample>(
     availability: IntraEdgeAvailability,
 ) -> core::result::Result<(), GeneralIntraResidualError> {
     let in_frame = workspace.with_intra_block_frame(t.plane_id, t.x, t.y, t.size, |frame| {
+        #[cfg(feature = "block-evidence")]
+        if !ibp_dc {
+            observe_dc(frame, t, availability);
+        }
         frame.predict_dc_with(
             backend,
             t.size,

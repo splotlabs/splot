@@ -14,7 +14,40 @@ pub struct UnscaledPut {
     pub last: [i32; 2],
 }
 
+/// Horizontal-only single-reference filter in AV2 § 7.13.3.18 units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct HorizontalFilter {
+    /// Unclipped reference coordinates of the first tap for the top left output.
+    pub origin: [i32; 2],
+    /// Fractional horizontal position in sixteenths of a plane sample.
+    pub phase: u8,
+    /// Q7 coefficients in increasing column order, excluding unused outer pairs.
+    pub weights: &'static [i32],
+    /// Round2 shifts for the horizontal pass and vertical identity pass.
+    pub shifts: [u32; 2],
+}
+
 impl UnscaledPut {
+    /// Returns the active horizontal filter when no vertical interpolation is needed.
+    #[must_use]
+    pub fn horizontal_filter(&self, interp: InterpolationFilter) -> Option<HorizontalFilter> {
+        let (window, _) = self.window(interp)?;
+        if window.vertical.is_some() {
+            return None;
+        }
+        let taps = window.horizontal?;
+        let phase = ((self.start[0] >> 6) & SUBPEL_MASK) as u8;
+        let index = interp.pass_index(self.rect.width() as u32);
+        let row = &SUBPEL_FILTERS[usize::from(index)][usize::from(phase)];
+        Some(HorizontalFilter {
+            origin: [window.column, window.row],
+            phase,
+            weights: &row[taps.start..taps.start + taps.span()],
+            shifts: [INTER_ROUND0, INTER_ROUND1_NON_COMPOUND],
+        })
+    }
+
     #[inline]
     fn window(&self, interp: InterpolationFilter) -> Option<(block::Window, [i32; 4])> {
         let (w, h) = (self.rect.width(), self.rect.height());

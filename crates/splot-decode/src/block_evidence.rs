@@ -6,10 +6,12 @@
 //! Feature tracking: `DECODE-STREAMING-API`.
 
 mod entropy;
+mod operands;
 mod prediction;
 pub(crate) mod stages;
 mod transform;
 pub use entropy::*;
+pub use operands::*;
 pub use prediction::*;
 pub use stages::{DecodeStage, StageEvidence, StageEvidenceStatus};
 pub use transform::{
@@ -69,6 +71,13 @@ impl BlockEvidenceKind {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StageSelection {
+    plane: PlaneId,
+    region: PlaneRect,
+    prediction: bool,
+}
+
 /// Selects coded frames for one decode session.
 pub struct BlockEvidenceRequest {
     matches_coded: Box<dyn Fn(ObuLocation) -> bool + Send + Sync>,
@@ -79,7 +88,7 @@ pub struct BlockEvidenceRequest {
     kind: BlockEvidenceKind,
     transform_details: Option<BlockTransformId>,
     transform_coefficients: bool,
-    stage_samples: Option<(PlaneId, PlaneRect)>,
+    stage_samples: Option<StageSelection>,
     entropy: Option<BlockEntropyScope>,
     entropy_start: u64,
     cancelled: Option<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -143,13 +152,38 @@ impl BlockEvidenceRequest {
 
     /// Captures sample stages for one plane. The region uses native plane coordinates. The decoder intersects the region with the visible plane. The byte budget counts allocated sample storage. The event budget applies to structural records. The selected frame uses ordered reconstruction before its filter stages.
     #[must_use]
-    pub fn with_stage_samples(mut self, plane: PlaneId, region: PlaneRect) -> Self {
-        self.stage_samples = Some((plane, region));
-        self.entropy = None;
-        self.transform_details = None;
-        self.transform_coefficients = false;
-        self.kind = BlockEvidenceKind::Stages;
-        self
+    pub fn with_stage_samples(self, plane: PlaneId, region: PlaneRect) -> Self {
+        self.stages(StageSelection {
+            plane,
+            region,
+            prediction: false,
+        })
+    }
+
+    fn stages(self, selection: StageSelection) -> Self {
+        let mut request = self.with_kind(BlockEvidenceKind::Stages);
+        request.stage_samples = Some(selection);
+        request
+    }
+
+    /// Captures the stages and the prediction operands for one native plane sample.
+    /// The operands cost one event and their allocated bytes. A missing hook or
+    /// incomplete prediction yields `Unavailable` and no operands.
+    ///
+    /// # Errors
+    ///
+    /// Returns a geometry error if the sample rectangle cannot be represented.
+    pub fn with_prediction_sample(
+        self,
+        plane: PlaneId,
+        x: usize,
+        y: usize,
+    ) -> Result<Self, splot_recon::ReconError> {
+        Ok(self.stages(StageSelection {
+            plane,
+            region: PlaneRect::new(x, y, 1, 1)?,
+            prediction: true,
+        }))
     }
 
     /// Selects one transform and includes its exact coefficient grids.
@@ -281,6 +315,8 @@ pub struct BlockEvidenceReport {
     pub coefficients: Option<BlockTransformCoefficients>,
     /// Sample stages during a region capture.
     pub stages: Vec<StageEvidence>,
+    /// Actual operands for the single sample in the prediction stage on a complete request.
+    pub prediction: Option<PredictionEvidence>,
     /// Symbol observations when the decoder found the requested scope.
     pub entropy: Option<BlockEntropyEvidence>,
 }
@@ -319,6 +355,7 @@ struct CaptureState {
     records: Vec<BlockEvidenceRecord>,
     coefficients: Option<BlockTransformCoefficients>,
     stages: Option<stages::StageSamples>,
+    prediction: Option<PredictionEvidence>,
     stage_depth: Option<BitDepth>,
     reports: VecDeque<BlockEvidenceReport>,
     last_report: Option<BlockEvidenceReport>,
@@ -387,7 +424,7 @@ impl BlockEvidenceState {
     ) -> BlockEvidenceRecorder {
         let mut state = self.state.lock();
         state.walking = true;
-        if let Some((plane, region)) = self.request.stage_samples {
+        if let Some(StageSelection { plane, region, .. }) = self.request.stage_samples {
             let sx = 1 << usize::from(plane != PlaneId::Y && subsampling.0);
             let sy = 1 << usize::from(plane != PlaneId::Y && subsampling.1);
             let x = visible.x() / sx;
@@ -477,12 +514,27 @@ impl BlockEvidenceState {
             } else {
                 Vec::new()
             };
+        let prediction = state.prediction.take().filter(|_| {
+            status == BlockEvidenceStatus::Complete
+                && stages.iter().any(|stage| {
+                    stage.stage == DecodeStage::Prediction
+                        && stage.status == StageEvidenceStatus::Applied
+                        && stage.samples.len() == 1
+                })
+        });
+        if self.request.stage_samples.is_some_and(|s| s.prediction)
+            && prediction.is_none()
+            && status == BlockEvidenceStatus::Complete
+        {
+            status = BlockEvidenceStatus::Unavailable;
+        }
         let mut report = BlockEvidenceReport {
             status,
             frame,
             records,
             coefficients,
             stages,
+            prediction,
             entropy,
         };
         state.finished = session_ended
@@ -498,6 +550,7 @@ impl BlockEvidenceState {
             }
             state.finished = true;
             report.status = BlockEvidenceStatus::AllocationFailed;
+            report.prediction = None;
         }
         state.last_report = Some(report);
     }
@@ -580,7 +633,11 @@ impl BlockEvidenceState {
         let state = &mut *self.state.lock();
         state.stage_depth = Some(depth);
         if state.stages.is_none()
-            && let Some((requested, region)) = self.request.stage_samples
+            && let Some(StageSelection {
+                plane: requested,
+                region,
+                ..
+            }) = self.request.stage_samples
             && requested == plane
             && let Some(region) = intersection(bounds, region)
         {

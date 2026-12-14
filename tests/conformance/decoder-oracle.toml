@@ -136,7 +136,7 @@ avm_raw_sha256 = "a3109f9f21810ac7dc529212e5978fd9a038aedf4f1c9e680fb1990581c91f
 
 [[fixture]]
 id = "syn-2frame-subpel-inter-64x64"
-features = ["container.ivf", "frame.inter", "frame.key_closed_loop", "frame.reference_refresh", "frame.show_existing", "inter.single_ref", "inter.subpel_mc", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "partition.square", "quant.base_q", "seq.bit_depth.10", "seq.chroma.420", "seq.layers.single", "tile.single"]
+features = ["container.ivf", "frame.inter", "frame.key_closed_loop", "frame.multi_frame", "frame.reference_refresh", "inter.single_ref", "inter.subpel_mc", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "partition.square", "quant.base_q", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single"]
 ivf_sha256 = "4bb2504e5c47e3431cdb705e588dbd6325af1f95a9cb2021e5a5343031091d40"
 avm_raw_sha256 = "ccab74f625ac644739e9ba9e075811f8c120a5644e6700faa9c4bd070bd6919d"
 
