@@ -19,6 +19,7 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
     /// Checks every sample of every row against `bit_depth` using `backend`.
     /// # Errors
     /// Returns an error when `T` cannot hold `bit_depth` samples or a sample exceeds its maximum.
+    #[inline]
     pub fn new_with(
         backend: SimdBackend,
         rows: &'a [&'a [T]],
@@ -56,12 +57,14 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
 
     /// The checked rows.
     #[must_use]
+    #[inline]
     pub const fn rows(self) -> &'a [&'a [T]] {
         self.rows
     }
 
     /// Rows `start..end`, still checked; `None` when the range is out of bounds.
     #[must_use]
+    #[inline]
     pub fn sub_rows(self, start: usize, end: usize) -> Option<Self> {
         Some(Self {
             rows: self.rows.get(start..end)?,

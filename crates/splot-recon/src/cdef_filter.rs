@@ -1250,37 +1250,27 @@ pub fn cdef_row_holds_value_with<S: ReconSample>(
     samples: &[S],
     value: u16,
 ) -> Option<bool> {
-    match (S::u16_slice(samples), S::u8_slice(samples)) {
-        (Some(samples), _) => splot_core::with_simd!(backend, simd => {
-            let value = u16x16::splat(simd, value);
-            let last = samples.last_chunk::<16>()?;
-            let diff = samples[..samples.len() - 1]
-                .as_chunks::<16>()
-                .0
-                .iter()
-                .fold(u16x16::load_array_ref(simd, last) ^ value, |acc, chunk| {
-                    acc | (u16x16::load_array_ref(simd, chunk) ^ value)
-                });
-            Some(!simd.any_true_mask16x16(diff.simd_ne(u16x16::splat(simd, 0))))
-        }),
-        (_, Some(samples)) => {
-            let Ok(value) = u8::try_from(value) else {
-                return (samples.len() >= 16).then_some(false);
-            };
-            splot_core::with_simd!(backend, simd => {
-                let value = u8x16::splat(simd, value);
-                let last = samples.last_chunk::<16>()?;
-                let diff = samples[..samples.len() - 1]
-                    .as_chunks::<16>()
-                    .0
-                    .iter()
-                    .fold(u8x16::load_array_ref(simd, last) ^ value, |acc, chunk| {
-                        acc | (u8x16::load_array_ref(simd, chunk) ^ value)
-                    });
-                Some(!simd.any_true_mask8x16(diff.simd_ne(u8x16::splat(simd, 0))))
-            })
-        }
-        _ => None,
+    macro_rules! check {
+        ($vec:ident, $any:ident, $slice:expr, $val:expr) => {
+            splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
+                let target = $vec::splat(simd, $val);
+                let mut diff = $vec::load_array_ref(simd, $slice.last_chunk::<16>()?) ^ target;
+                for chunk in $slice[..$slice.len() - 1].as_chunks::<16>().0 {
+                    diff |= $vec::load_array_ref(simd, chunk) ^ target;
+                }
+                Some(!simd.$any(diff.simd_ne($vec::splat(simd, 0))))
+            }))
+        };
+    }
+    if let Some(samples) = S::u16_slice(samples) {
+        check!(u16x16, any_true_mask16x16, samples, value)
+    } else if let Some(samples) = S::u8_slice(samples) {
+        let Ok(value) = u8::try_from(value) else {
+            return (samples.len() >= 16).then_some(false);
+        };
+        check!(u8x16, any_true_mask8x16, samples, value)
+    } else {
+        None
     }
 }
 
