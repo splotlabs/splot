@@ -3,10 +3,10 @@
 
 //! Frame-configuration helpers for the frame-header core parser (AV2 v1.0.0 § 5.18.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3`).
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bitstream-writer"))]
 use crate::bitio::BitReader;
 use crate::error::Result;
-#[cfg(test)]
+#[cfg(any(test, feature = "bitstream-writer"))]
 use crate::syntax::NoopObserver;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 
@@ -18,15 +18,17 @@ const SELECT_INTEGER_MV: u8 = 2;
 
 /// The two flags `screen_content_params()` derives (AV2 v1.0.0 § 5.18.3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScreenContentParams {
+#[doc(hidden)]
+pub struct ScreenContentParams {
     /// `allow_screen_content_tools`.
     pub allow_screen_content_tools: bool,
     /// `force_integer_mv` (`0` when screen-content tools are off, else read or forced).
     pub force_integer_mv: bool,
 }
 
-#[cfg(test)]
-pub(crate) fn parse_screen_content_params_full(
+#[cfg(any(test, feature = "bitstream-writer"))]
+#[doc(hidden)]
+pub fn parse_screen_content_params_full(
     reader: &mut BitReader<'_>,
     seq_force_screen_content_tools: u8,
     seq_force_integer_mv: u8,
@@ -96,8 +98,9 @@ pub struct IntrabcParams {
     pub max_bvp_drl_bits_minus_1: Option<u32>,
 }
 
-#[cfg(test)]
-pub(crate) fn parse_intrabc_params_full(
+#[cfg(any(test, feature = "bitstream-writer"))]
+#[doc(hidden)]
+pub fn parse_intrabc_params_full(
     reader: &mut BitReader<'_>,
     frame_is_intra: bool,
     allow_frame_max_bvp_drl_bits: bool,

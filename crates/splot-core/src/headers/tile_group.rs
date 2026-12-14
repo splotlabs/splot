@@ -276,7 +276,6 @@ pub(crate) fn parse_tile_group_structure_with_reader<O: SyntaxObserver>(
 
 /// The byte framing of one tile inside `tile_group_payload()` (AV2 v1.0.0 § 5.20.1, mirror :8553-8640): where its `tile_size_minus_1 le(TileSizeBytes)` length field (if any) and its `tileSize`-byte coded-tile region sit relative to the start of the `tile_group_payload()` region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct TileFraming {
     /// `TileNum` (AV2 § 5.20.1, mirror :8553): the zero-based tile index within the frame.
     pub tile_num: u32,
@@ -363,7 +362,6 @@ impl TileFramingDefect {
 
 /// The result of parsing the § 5.20.1 per-tile framing over a `tile_group_payload()` region (AV2 v1.0.0 § 5.20.1, mirror :8553-8640).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct TileGroupFraming {
     /// Per-tile framing records, in `TileNum` order from `tg_start`.
     pub tiles: Vec<TileFraming>,
@@ -1095,18 +1093,6 @@ mod tests {
         assert_eq!(TileGroupFraming::single_tile(0), parsed);
     }
     #[test]
-    fn single_tile_framing_write_then_reparse_round_trips() {
-        use crate::write::bit_writer::BitWriter;
-        use crate::write::tile_group::write_tile_group_payload;
-        let coded = [0x12u8, 0x34, 0x56, 0x78];
-        let framing = TileGroupFraming::single_tile(coded.len() as u64);
-        let mut writer = BitWriter::new();
-        write_tile_group_payload(&mut writer, &framing, &[&coded], 1, false).unwrap();
-        let region = writer.into_bytes();
-        assert_eq!(region, coded, "single-tile payload is the coded bytes");
-        assert_eq!(parse_tile_group_framing(&region, 0, 0, 1, false), framing);
-    }
-    #[test]
     fn single_tile_first_group_structure_has_canonical_fields() {
         let s = TileGroupStructure::single_tile_first_group();
         assert!(!s.tile_start_and_end_present_flag);
@@ -1115,23 +1101,6 @@ mod tests {
         assert_eq!(s.outcome, TileGroupStructureOutcome::Complete);
         assert_eq!(s.header_bytes, None);
         assert_eq!(s.payload_size, None);
-    }
-    #[test]
-    fn single_tile_first_group_structure_round_trips() {
-        use crate::span::ByteOffset;
-        use crate::write::bit_writer::BitWriter;
-        use crate::write::tile_group::write_tile_group_structure;
-        let layout = TileGroupLayout::new(1, 1, 0, 0);
-        let s = TileGroupStructure::single_tile_first_group();
-        let mut writer = BitWriter::new();
-        write_tile_group_structure(&mut writer, &s, layout).unwrap();
-        let bytes = writer.into_bytes();
-        let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
-        let parsed = parse_tile_group_structure(&mut reader, layout, bytes.len() as u64).unwrap();
-        assert!(!parsed.tile_start_and_end_present_flag);
-        assert_eq!(parsed.tg_start, 0);
-        assert_eq!(parsed.tg_end, 0);
-        assert_eq!(parsed.outcome, TileGroupStructureOutcome::Complete);
     }
     #[test]
     fn framing_multi_tile_records_sizes_and_offsets() {

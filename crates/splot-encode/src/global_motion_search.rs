@@ -18,8 +18,8 @@
 //! pixel-descended translation (including identity) by at least
 //! `1 - MAX_ERROR_RATIO_NUM / MAX_ERROR_RATIO_DEN`.
 
-use splot_core::write::BitWriter;
-use splot_core::write::global_motion::write_global_param;
+use crate::write::BitWriter;
+use crate::write::global_motion::write_global_param;
 use splot_recon::{
     BitDepth, InterpolationFilter, PlaneSlice, SubpelPredictParams, WarpPredictBlockParams,
     subpel_predict_block_into_with, warp_predict_block_into_with, warp_shear_is_valid,

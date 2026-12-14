@@ -10,13 +10,13 @@ use crate::prediction::inter::compound::CompoundBlockSyntax;
 use crate::prediction::inter::find_mv_stack::{
     CompoundMvCandidate, CompoundMvStack, find_mode_ctx,
 };
+use crate::test_support::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use crate::{DecodeHeaderStateError as HE, DecodeReferenceStateError as RE};
 use CompoundMode as CM;
 use CompoundOrderHint as OH;
 use mc::CompoundBlend as Blend;
 use splot_core::headers::frame::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
 use splot_core::symbol::{CdfUpdateMode, Symbol};
-use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 
 const TILE_OFFSET: ByteOffset = ByteOffset::new(0);
 const INTER_64X64_FIXTURE: &[u8] = include_bytes!(

@@ -4,9 +4,9 @@
 //! Tile parse, reconstruction-state, and production-path determinism tests.
 
 use crate::bitstream::tile_payload::{BlockSize, TilePartitionCall};
+use crate::test_support::symbol_encoder::SymbolEncoder;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
-use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::*;
 

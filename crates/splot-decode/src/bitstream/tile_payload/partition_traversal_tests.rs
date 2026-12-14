@@ -11,13 +11,13 @@ use super::super::cdf::{
 use super::tree_walk::{TileTraversalStorage, leaf_fn};
 use super::*;
 use crate::bitstream::tile_payload::encode_symbol_sequence;
+use crate::test_support::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use crate::{DecodeLimitError, DecodeLimitThreshold};
 use splot_core::segment::MAX_SEGMENTS;
 use splot_core::span::{ByteOffset, ByteSpan};
 use splot_core::symbol::{
     CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderCheckpoint, SymbolDecoderConfig,
 };
-use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::tables::cdf::DEFAULT_Y_MODE_SET_CDF;
 
 use PartitionTreeType as Tree;

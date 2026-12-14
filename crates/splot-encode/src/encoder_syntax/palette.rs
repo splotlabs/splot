@@ -4,9 +4,9 @@
 //! Luma palette syntax and color maps of the encoder facade: § 5.20.8.1
 //! `palette_mode_info` and § 5.20.8.4 `palette_tokens`.
 
+use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::ceil_log2;
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolSink;
 
 use super::{EncoderSyntaxError, IntraMode, IntraModes, IntraTileSyntax, LeafBlock, Result, rule};
 use splot_decode::codec_shared::residual::pipeline::palette_color_index_context;

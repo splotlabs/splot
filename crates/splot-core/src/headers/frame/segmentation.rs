@@ -523,13 +523,18 @@ mod tests {
         };
         let seg = no_seq_info_view(8);
         let mut writer = crate::write::BitWriter::new();
-        crate::write::write_inter_segmentation_params(
+        writer.write_flag(true).unwrap();
+        crate::write::write_seg_info(
             &mut writer,
-            &params,
-            (&seg, None),
-            Some(false),
+            &SegmentInfo {
+                num_segments: seg.max_segments,
+                features: params.features,
+            },
+            seg.max_segments,
         )
         .unwrap();
+        writer.write_flag(true).unwrap();
+        writer.write_flag(false).unwrap();
         let bits = writer.bit_len();
         let data = writer.into_bytes();
         let parse = |bytes: &[u8]| {

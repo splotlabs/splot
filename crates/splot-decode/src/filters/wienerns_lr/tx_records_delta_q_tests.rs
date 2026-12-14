@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::test_support::symbol_encoder::SymbolEncoder;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
-use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::{DELTA_Q_SMALL, delta_q_is_coded_for_block, read_delta_q_abs};
 use crate::bitstream::tile_payload::{FrameCdfSubset, TileCdfSelector, make_test_work_unit};

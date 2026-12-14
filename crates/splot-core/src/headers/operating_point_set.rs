@@ -154,7 +154,6 @@ pub struct OpsSeqProfileTierLevelInfo {
 
 /// Parsed `ops_decoder_model_info()` syntax (AV2 v1.0.0 § 5.11.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct OpsDecoderModelInfo {
     /// `ops_decoder_buffer_delay` (`uvlc()`).
     pub decoder_buffer_delay: u32,
@@ -166,7 +165,6 @@ pub struct OpsDecoderModelInfo {
 
 /// Parsed `ops_color_info()` syntax (AV2 v1.0.0 § 5.11.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct OpsColorInfo {
     /// `ops_color_description_idc` (`rg(2)`).
     pub color_description_idc: u32,

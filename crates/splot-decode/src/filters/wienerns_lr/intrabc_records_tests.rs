@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::test_support::symbol_encoder::SymbolEncoder;
 use splot_core::headers::frame::{FrameSize, InterControl, IntrabcParams, MvPrecision, TxMode};
 use splot_core::headers::sequence::DrlReorder;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
-use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::*;
 use crate::bitstream::tile_payload::{FrameCdfSubset, MvCdfSelector};

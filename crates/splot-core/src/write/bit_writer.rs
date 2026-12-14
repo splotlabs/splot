@@ -361,7 +361,8 @@ impl BitWriter {
             self.nbits = 0;
         }
     }
-    pub(crate) fn write_zero_bits(&mut self, mut n: u64) {
+    #[doc(hidden)]
+    pub fn write_zero_bits(&mut self, mut n: u64) {
         if self.nbits != 0 {
             let pad = u64::from(8 - self.nbits);
             if n < pad {
@@ -407,10 +408,8 @@ impl BitWriter {
         }
         Ok(())
     }
-    pub(crate) fn draft(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> WriteResult<()>,
-    ) -> WriteResult<()> {
+    #[doc(hidden)]
+    pub fn draft(&mut self, f: impl FnOnce(&mut Self) -> WriteResult<()>) -> WriteResult<()> {
         let (len, current, nbits) = (self.bytes.len(), self.current, self.nbits);
         let res = f(self);
         if res.is_err() {
@@ -419,7 +418,8 @@ impl BitWriter {
         }
         res
     }
-    pub(crate) fn draft_aligned(
+    #[doc(hidden)]
+    pub fn draft_aligned(
         &mut self,
         f: impl FnOnce(&mut Self) -> WriteResult<()>,
     ) -> WriteResult<()> {

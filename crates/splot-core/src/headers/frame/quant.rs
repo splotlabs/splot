@@ -50,7 +50,9 @@ impl QuantizationParams {
             diff_uv_delta: false,
         }
     }
-    pub(crate) fn deltas_non_positive(&self, seq: &SequenceHeader, delta_q: DeltaQParams) -> bool {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn deltas_non_positive(&self, seq: &SequenceHeader, delta_q: DeltaQParams) -> bool {
         let base_y_dc = seq.base_y_dc_delta_q();
         let base_uv_dc = seq.base_uv_dc_delta_q();
         let base_uv_ac = seq.base_uv_ac_delta_q();
@@ -91,7 +93,6 @@ pub struct SetupQmParams {
 
 /// Parsed `delta_q_params()` (AV2 v1.0.0 § 5.18.7.8, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[non_exhaustive]
 pub struct DeltaQParams {
     /// `delta_q_present` (read only when `base_q_idx > 0`, else inferred `0`).
     pub delta_q_present: bool,

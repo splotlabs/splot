@@ -26,8 +26,9 @@ mod tail;
 mod tiling;
 
 pub use config::IntrabcParams;
-#[cfg(test)]
-pub(crate) use config::{parse_intrabc_params_full, parse_screen_content_params_full};
+#[cfg(any(test, feature = "bitstream-writer"))]
+#[doc(hidden)]
+pub use config::{parse_intrabc_params_full, parse_screen_content_params_full};
 pub use filtering::gdf_per_block_is_coded;
 pub use filtering::{
     CdefParams, CdefStrengthSet, CdefStrengthSets, DeblockingFilterParams, GdfGeometry, GdfParams,
@@ -76,8 +77,9 @@ pub use restoration::{
     CCSO_INPUT_INTERVAL, RESTORATION_TILESIZE_MAX, default_restoration_size, lr_plane_tool_table,
 };
 pub use segmentation::{SegmentationParams, parse_segmentation_params};
-#[cfg(test)]
-pub(crate) use size::parse_frame_size;
+#[cfg(any(test, feature = "bitstream-writer"))]
+#[doc(hidden)]
+pub use size::parse_frame_size;
 pub use size::{FrameSize, ceil_log2, floor_log2, floor_log2_u32};
 pub use tail::{
     FilmGrainConfig, FrameHeaderTail, FrameTailInput, TxMode, parse_film_grain_config,
@@ -88,7 +90,6 @@ pub use tiling::{TileInfo, parse_tile_info};
 
 /// A prefix-only parse of the AV2 frame header (AV2 v1.0.0 § 5.18.1 / § 5.18.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct FrameHeaderPrefix {
     /// The OBU type whose payload carried this frame header.
     pub obu_type: ObuType,
@@ -113,14 +114,16 @@ pub struct FrameHeaderPrefix {
 }
 
 /// Returns `true` if `obu_type` is `keyFrame` per AV2 § 5.18.2.
+#[doc(hidden)]
 #[must_use]
-pub(crate) fn derive_key_frame(obu_type: ObuType) -> bool {
+pub fn derive_key_frame(obu_type: ObuType) -> bool {
     matches!(obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey)
 }
 
 /// Returns `IsRegular` per AV2 § 5.18.2.
+#[doc(hidden)]
 #[must_use]
-pub(crate) const fn derive_is_regular(obu_type: ObuType) -> bool {
+pub const fn derive_is_regular(obu_type: ObuType) -> bool {
     obu_type.is_regular_frame()
 }
 

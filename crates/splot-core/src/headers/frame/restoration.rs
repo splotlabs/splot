@@ -89,7 +89,9 @@ impl FrameRestorationType {
     }
 
     #[cfg(any(test, feature = "bitstream-writer"))]
-    pub(crate) const fn to_tool(self) -> u8 {
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn to_tool(self) -> u8 {
         match self {
             Self::None => 0,
             Self::PcWiener => 1,
@@ -538,7 +540,6 @@ pub struct CcsoPlaneParams {
 
 /// Parsed `ccso_params()` (AV2 v1.0.0 § 5.18.7.12) on the intra path.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct CcsoParams {
     /// `ccso_frame_flag`: `1` for a single picture (no bit), else read; `None` when CCSO is disabled (the early return leaves all `ccso_planes` `0`).
     pub ccso_frame_flag: Option<bool>,

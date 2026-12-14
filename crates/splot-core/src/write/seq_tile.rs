@@ -100,19 +100,22 @@ pub fn write_sequence_filter_config(
     })
 }
 
-pub(crate) struct TileGrid {
-    mi_cols: u32,
-    mi_rows: u32,
-    sb_cols: u32,
-    sb_rows: u32,
-    max_tile_width_sb: u32,
-    min_log2_tile_cols: u8,
-    max_log2_tile_cols: u8,
-    max_log2_tile_rows: u8,
-    min_log2_tiles: u8,
+#[doc(hidden)]
+pub struct TileGrid {
+    pub mi_cols: u32,
+    pub mi_rows: u32,
+    pub sb_cols: u32,
+    pub sb_rows: u32,
+    pub max_tile_width_sb: u32,
+    pub min_log2_tile_cols: u8,
+    pub max_log2_tile_cols: u8,
+    pub max_log2_tile_rows: u8,
+    pub min_log2_tiles: u8,
 }
 
-pub(crate) fn compute_tile_grid(input: &TileParamsInput) -> Option<TileGrid> {
+#[doc(hidden)]
+#[must_use]
+pub fn compute_tile_grid(input: &TileParamsInput) -> Option<TileGrid> {
     let sb4x4 = num_4x4_blocks_wide(input.sb_size);
     let sb_shift = mi_width_log2(input.sb_size);
     let mi_cols = 2 * (input.frame_width.saturating_add(7) >> 3);
@@ -389,7 +392,9 @@ fn uniform_axis_log2_target(
         .ok_or(WriteError::NonCanonicalSequenceValue { what })
 }
 
-pub(super) fn valid_tile_starts(starts: &[u32], bound: u32) -> bool {
+#[doc(hidden)]
+#[must_use]
+pub fn valid_tile_starts(starts: &[u32], bound: u32) -> bool {
     starts.first() == Some(&0)
         && starts.last().is_some_and(|&last| last < bound)
         && starts.windows(2).all(|w| w[1] > w[0])

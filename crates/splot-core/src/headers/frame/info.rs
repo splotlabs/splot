@@ -49,7 +49,9 @@ pub use status::{FrameHeaderParseStatus, FrameType, SefTrailingBits};
 
 use show_existing::parse_show_existing_frame;
 
-pub(crate) fn all_frames_mask(num_ref_frames: u32) -> u32 {
+#[doc(hidden)]
+#[must_use]
+pub fn all_frames_mask(num_ref_frames: u32) -> u32 {
     if num_ref_frames >= u32::BITS {
         u32::MAX
     } else {

@@ -6,7 +6,7 @@ use libfuzzer_sys::fuzz_target;
 use splot_core::symbol::{
     CDF_COUNT_SHIFT, CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig,
 };
-use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
+use splot_encode::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::write::WriteError;
 
 const UPDATE_MODE_FLAG: u8 = 0b0000_0001;

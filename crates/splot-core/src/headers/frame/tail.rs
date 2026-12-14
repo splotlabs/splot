@@ -33,7 +33,6 @@ impl TxMode {
 
 /// Parsed `film_grain_config()` (AV2 v1.0.0 § 5.18.10.1, mirror :8163).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[non_exhaustive]
 pub struct FilmGrainConfig {
     /// `apply_grain`.
     pub apply_grain: bool,
@@ -47,7 +46,6 @@ pub struct FilmGrainConfig {
 
 /// Parsed § 5.18.2 intra-tail structures (AV2 v1.0.0 § 5.18.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`, mirror :5307-5341).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct FrameHeaderTail {
     /// `TxMode` from `read_tx_mode()` (§ 5.18.8.1).
     pub tx_mode: TxMode,

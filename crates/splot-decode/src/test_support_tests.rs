@@ -217,3 +217,184 @@ pub(crate) fn lcg_next(state: &mut u64) -> u64 {
         .wrapping_add(1_442_695_040_888_963_407);
     *state >> 33
 }
+
+/// Minimal test-only AV2 § 8.2 symbol encoder for `splot-decode` unit tests.
+pub(crate) mod symbol_encoder {
+    use splot_core::headers::frame::size::floor_log2_u32;
+    use splot_core::symbol::{
+        CDF_PROB_SCALE, CdfUpdateMode, EC_PROB_SHIFT, SYMBOL_RANGE_INIT, Symbol, update_cdf,
+        validate_cdf_shape,
+    };
+    use splot_core::tables::conversion::PROB_INC;
+    use splot_core::write::{WriteError, WriteResult};
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct SymbolEncoderConfig {
+        cdf_update: CdfUpdateMode,
+    }
+
+    impl SymbolEncoderConfig {
+        pub(crate) const fn new() -> Self {
+            Self {
+                cdf_update: CdfUpdateMode::Enabled,
+            }
+        }
+        pub(crate) const fn with_cdf_update_mode(mut self, mode: CdfUpdateMode) -> Self {
+            self.cdf_update = mode;
+            self
+        }
+    }
+
+    pub(crate) struct SymbolEncoderOutput(Vec<u8>);
+    impl SymbolEncoderOutput {
+        pub(crate) fn into_bytes(self) -> Vec<u8> {
+            self.0
+        }
+    }
+
+    pub(crate) struct SymbolEncoder {
+        update: CdfUpdateMode,
+        range: u32,
+        low: u64,
+        low_bits: u32,
+        settled: Vec<u8>,
+        coded_bits: u64,
+    }
+
+    impl SymbolEncoder {
+        pub(crate) const fn new() -> Self {
+            Self::with_config(SymbolEncoderConfig::new())
+        }
+        pub(crate) const fn with_config(cfg: SymbolEncoderConfig) -> Self {
+            Self {
+                update: cfg.cdf_update,
+                range: SYMBOL_RANGE_INIT,
+                low: 0,
+                low_bits: 15,
+                settled: Vec::new(),
+                coded_bits: 0,
+            }
+        }
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "matches SymbolEncoder test call sites"
+        )]
+        pub(crate) fn write_bool(&mut self, value: bool) -> WriteResult<()> {
+            self.write_bypass(u32::from(value), 1);
+            Ok(())
+        }
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "matches SymbolEncoder test call sites"
+        )]
+        pub(crate) fn write_literal(&mut self, value: u32, mut rem: u32) -> WriteResult<()> {
+            while rem > 0 {
+                let c = rem.min(8);
+                rem -= c;
+                self.write_bypass((value >> rem) & ((1u32 << c) - 1), c);
+            }
+            Ok(())
+        }
+        pub(crate) fn write_symbol_u16(&mut self, cdf: &mut [u16], sym: Symbol) -> WriteResult<()> {
+            let shape =
+                validate_cdf_shape(cdf).map_err(|kind| WriteError::InvalidSymbolCdf { kind })?;
+            let target = usize::from(sym.get());
+            if target >= shape.n {
+                return Err(WriteError::SymbolOutOfRange {
+                    symbol: sym.get(),
+                    symbols: shape.n,
+                });
+            }
+            let split = |s: usize| {
+                let f = if s == shape.n - 1 {
+                    0
+                } else {
+                    CDF_PROB_SCALE.saturating_sub(u32::from(cdf[s]))
+                };
+                ((f >> EC_PROB_SHIFT) << 4) + PROB_INC[shape.n - 2][s] as u32
+            };
+            let r8 = self.range >> 8;
+            let prev = if target == 0 {
+                self.range
+            } else {
+                ((r8 * split(target - 1)) >> 7) << 3
+            };
+            let cur = if target == shape.n - 1 {
+                0
+            } else {
+                ((r8 * split(target)) >> 7) << 3
+            };
+            let width = prev
+                .checked_sub(cur)
+                .filter(|&w| w != 0)
+                .ok_or(WriteError::SymbolArithmeticRange)?;
+            let bits = 15 - floor_log2_u32(width);
+            self.low = (self.low + u64::from(cur)) << bits;
+            self.range = width << bits;
+            self.advance(bits);
+            if self.update == CdfUpdateMode::Enabled {
+                update_cdf(cdf, shape, target);
+            }
+            Ok(())
+        }
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "matches SymbolEncoder test call sites"
+        )]
+        pub(crate) fn finish(mut self) -> WriteResult<SymbolEncoderOutput> {
+            let len = (self.coded_bits + 8) as usize / 8;
+            self.low += ((1u64 << 14) - 1).wrapping_sub(self.low) & ((1 << 15) - 1);
+            let pad = (8 - self.low_bits % 8) % 8;
+            self.low = (self.low << pad) | ((1 << pad) - 1);
+            self.low_bits += pad;
+            while self.low_bits > 0 {
+                self.settle_byte();
+            }
+            self.settled.truncate(len);
+            for b in &mut self.settled {
+                *b = !*b;
+            }
+            Ok(SymbolEncoderOutput(self.settled))
+        }
+        pub(crate) fn write_unary(&mut self, value: u32, max_ones: u32) -> WriteResult<()> {
+            if value > max_ones {
+                return Err(WriteError::SymbolArithmeticRange);
+            }
+            for _ in 0..value {
+                self.write_bool(false)?;
+            }
+            if value < max_ones {
+                self.write_bool(true)?;
+            }
+            Ok(())
+        }
+        fn write_bypass(&mut self, value: u32, bits: u32) {
+            let zeros = !value & ((1 << bits) - 1);
+            self.low = (self.low << bits) + u64::from(self.range) * u64::from(zeros);
+            self.advance(bits);
+        }
+        fn advance(&mut self, bits: u32) {
+            self.low_bits += bits;
+            self.coded_bits += u64::from(bits);
+            while self.low_bits >= 32 {
+                self.settle_byte();
+            }
+        }
+        fn settle_byte(&mut self) {
+            let shift = self.low_bits - 8;
+            let byte = self.low >> shift;
+            if byte > 0xff {
+                for s in self.settled.iter_mut().rev() {
+                    let (sum, ov) = s.overflowing_add(1);
+                    *s = sum;
+                    if !ov {
+                        break;
+                    }
+                }
+            }
+            self.settled.push(byte as u8);
+            self.low &= (1 << shift) - 1;
+            self.low_bits = shift;
+        }
+    }
+}

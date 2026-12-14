@@ -5,9 +5,9 @@
 //! own walk into a [`RateSink`], and the CDF-backed RDOQ rate model.
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
+use crate::symbol_encoder::{SymbolSink, adapt_cdf_u16};
+use crate::write::WriteResult;
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::{SymbolSink, adapt_cdf_u16};
-use splot_core::write::WriteResult;
 
 use super::{Bits, row_costs, symbol_cost, unary_cost};
 use crate::kernels::rdoq::{BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, LevelContext, RdoqBlock};

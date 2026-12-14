@@ -234,11 +234,14 @@ pub enum WriteError {
 pub type WriteResult<T> = core::result::Result<T, WriteError>;
 
 macro_rules! non_canonical_guard {
-    ($variant:ident, $err:ident, $reject:ident $(, $ensure:ident)?) => {
+    ($variant:ident, $err:ident) => {
         #[inline]
         pub(super) const fn $err(what: &'static str) -> WriteError {
             WriteError::$variant { what }
         }
+    };
+    ($variant:ident, $err:ident, $reject:ident $(, $ensure:ident)?) => {
+        non_canonical_guard!($variant, $err);
         #[inline]
         pub(super) fn $reject(cond: bool, what: &'static str) -> WriteResult<()> {
             if cond { Err($err(what)) } else { Ok(()) }
@@ -253,25 +256,12 @@ macro_rules! non_canonical_guard {
 }
 
 non_canonical_guard!(NonCanonicalSequenceValue, err_seq, reject_seq, ensure_seq);
-non_canonical_guard!(NonCanonicalFrameHeader, err_fh, reject_fh, ensure_fh);
-non_canonical_guard!(NonCanonicalTileGroup, err_tg, reject_tg);
-non_canonical_guard!(NonCanonicalMetadata, err_meta, reject_meta, ensure_meta);
-non_canonical_guard!(NonCanonicalBufferRemovalTiming, err_brt, reject_brt);
 non_canonical_guard!(NonCanonicalMsdo, err_msdo, reject_msdo);
-non_canonical_guard!(
-    NonCanonicalOperatingPointSet,
-    err_ops,
-    reject_ops,
-    ensure_ops
-);
-non_canonical_guard!(NonCanonicalMultiFrameHeader, err_mfh, reject_mfh);
-non_canonical_guard!(NonCanonicalContentInterpretation, err_ci, reject_ci);
-non_canonical_guard!(NonCanonicalAtlasSegment, err_atlas, reject_atlas);
+non_canonical_guard!(NonCanonicalAtlasSegment, err_atlas);
 non_canonical_guard!(
     NonCanonicalLayerConfigRecord,
     err_lcr,
     reject_lcr,
     ensure_lcr
 );
-non_canonical_guard!(NonCanonicalFilmGrain, err_fg, reject_fg);
-non_canonical_guard!(NonCanonicalQuantizationMatrix, err_qm, reject_qm);
+non_canonical_guard!(NonCanonicalFilmGrain, err_fg);

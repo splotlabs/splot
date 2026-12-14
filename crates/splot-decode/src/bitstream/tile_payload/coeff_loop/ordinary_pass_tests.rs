@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use crate::bitstream::tile_payload::{symbol_decoder, write_symbol};
+use crate::test_support::symbol_encoder::SymbolEncoder;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, SymbolDecoder};
-use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::super::super::cdf::{CoeffCdfSelector, FrameCdfSubset, TileCdfSelector, TileCdfSubset};
 use super::super::super::coeff_state::{CoeffBlockLines, TileCoeffContextState};

@@ -72,7 +72,6 @@ impl BufferRemovalTiming {
 
 /// One per-operating-point entry of an OPS-dependent buffer removal timing OBU (AV2 v1.0.0 § 5.12).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct BufferRemovalOpTiming {
     /// Operating point index `i` within the referenced OPS.
     pub index: u8,

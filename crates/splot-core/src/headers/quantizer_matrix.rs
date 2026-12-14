@@ -353,7 +353,9 @@ const DIAGONAL_SCAN_8X8: [usize; 64] = build_diagonal_scan_2d(8, 8);
 const DIAGONAL_SCAN_8X4: [usize; 32] = build_diagonal_scan_2d(8, 4);
 const DIAGONAL_SCAN_4X8: [usize; 32] = build_diagonal_scan_2d(4, 8);
 
-pub(crate) const fn diagonal_scan_2d(width: usize, height: usize) -> &'static [usize] {
+#[doc(hidden)]
+#[must_use]
+pub const fn diagonal_scan_2d(width: usize, height: usize) -> &'static [usize] {
     match (width, height) {
         (8, 8) => &DIAGONAL_SCAN_8X8,
         (8, 4) => &DIAGONAL_SCAN_8X4,

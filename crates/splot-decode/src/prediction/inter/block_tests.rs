@@ -37,12 +37,12 @@ use crate::prediction::inter::{
     mc::{CompoundBlend, McBlockRect},
 };
 use crate::reference::buffer::RefSlots;
+use crate::test_support::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::error::SymbolCdfErrorKind;
 use splot_core::headers::frame::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
 use splot_core::headers::sequence::{DrlReorder, SuperblockSize};
 use splot_core::span::{BitOffset, ByteOffset};
 use splot_core::symbol::{CdfUpdateMode, SymbolDecoder, SymbolDecoderConfig};
-use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, InterIntraMode as IIM,
     InterpolationFilter as ReconInterpolationFilter, OutputIndex, PixelFormat, PlaneId, PlaneRect,

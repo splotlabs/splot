@@ -13,11 +13,11 @@
 
 use core::ops::Range;
 
+use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{ChromaFormatIdc, SequenceHeader};
 use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolSink;
 use splot_recon::{
     BitDepth, DequantBlockParams, InverseTransform2dOuter, PlaneId, QmFrameLevels, QuantizerDeltas,
     TransformClass, coefficient_scan_slice, tx_class,

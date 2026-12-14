@@ -27,7 +27,6 @@ const fn block_width(sb_size: SuperblockSize) -> u32 {
 
 /// Parsed `deblocking_filter_params()` (AV2 v1.0.0 § 5.18.5.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct DeblockingFilterParams {
     /// `allow_df_sub_pu`: enables prediction-subunit edges in the deblocking process (§ 5.18.5.2 / § 7.17.2).
     pub allow_df_sub_pu: bool,

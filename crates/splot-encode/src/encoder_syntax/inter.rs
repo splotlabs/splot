@@ -14,10 +14,10 @@
 
 use std::sync::Arc;
 
+use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, FrameType, ReferenceHeaderState};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::span::ByteOffset;
-use splot_core::symbol_encoder::SymbolSink;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use splot_recon::{
     BitDepth, DecodedFrame, InterIntraMode, InterpolationFilter, PlaneSlice, SharedFrame,

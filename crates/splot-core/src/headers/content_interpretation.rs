@@ -224,7 +224,6 @@ const fn gcd(mut a: u32, mut b: u32) -> u32 {
 
 /// Parsed `content_interpretation_obu()` syntax (AV2 v1.0.0 § 5.15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct ContentInterpretation {
     /// `ci_scan_type_idc`.
     pub scan_type_idc: ScanTypeIdc,

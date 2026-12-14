@@ -3,10 +3,10 @@
 
 //! Frame-size helpers for the frame-header core parser (AV2 v1.0.0 § 5.18.4).
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bitstream-writer"))]
 use crate::bitio::BitReader;
 use crate::error::Result;
-#[cfg(test)]
+#[cfg(any(test, feature = "bitstream-writer"))]
 use crate::syntax::NoopObserver;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 
@@ -53,8 +53,9 @@ pub const fn floor_log2_u32(x: u32) -> u32 {
     if x < 2 { 0 } else { x.ilog2() }
 }
 
-#[cfg(test)]
-pub(crate) fn parse_frame_size(
+#[cfg(any(test, feature = "bitstream-writer"))]
+#[doc(hidden)]
+pub fn parse_frame_size(
     reader: &mut BitReader<'_>,
     frame_size_override_flag: bool,
     frame_width_bits: u32,

@@ -9,10 +9,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, SegmentationParams, get_qindex};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolSink;
 
 use super::{EncoderSyntaxError, IntraTileSyntax, LeafBlock, Result, rule};
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;

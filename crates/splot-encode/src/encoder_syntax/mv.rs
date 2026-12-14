@@ -5,9 +5,9 @@
 //! decoder's own `read_mv` reads each difference while [`MvWriter`] answers
 //! its symbols for the target, then the facade writes the answers.
 
+use crate::symbol_encoder::SymbolSink;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolSink;
 
 use super::encoder_leaf::MvdCoding;
 use super::inter::{MV_PRECISION_EIGHTH_PEL, MotionVector};

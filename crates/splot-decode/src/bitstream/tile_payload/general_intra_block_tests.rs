@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use crate::bitstream::tile_payload::symbol_decoder;
+use crate::test_support::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, Symbol};
-use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::tables::conversion::{
     NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, TX_HEIGHT, TX_WIDTH,
 };

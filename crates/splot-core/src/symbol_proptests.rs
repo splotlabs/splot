@@ -307,35 +307,6 @@ fn prime_unary_decoder(decoder: &mut SymbolDecoder<'_>, lead: &[(u8, u32)]) {
 
 proptest! {
     #[test]
-    fn read_unary_matches_bit_loop_at_every_terminator(
-        lead in proptest::collection::vec((0u8..4, 0u32..=32), 0..4),
-        tail in any::<u32>(),
-    ) {
-        for max_bits in 0..=MAX_LITERAL_BITS {
-            for value in 0..=max_bits {
-                let mut encoder = crate::symbol_encoder::SymbolEncoder::new();
-                let mut row = [8192u16, 16_384, 24_576, 0, 0];
-                for &(symbol, bits) in &lead {
-                    encoder.write_symbol_u16(&mut row, Symbol::new(symbol)).unwrap();
-                    encoder.write_literal(tail & mask_for_bits(bits) as u32, bits).unwrap();
-                }
-                encoder.write_unary(value, max_bits).unwrap();
-                encoder.write_literal(tail, 32).unwrap();
-                let output = encoder.finish().unwrap();
-                let mut fast = SymbolDecoder::new(output.bytes()).unwrap();
-                let mut oracle = SymbolDecoder::new(output.bytes()).unwrap();
-                prime_unary_decoder(&mut fast, &lead);
-                prime_unary_decoder(&mut oracle, &lead);
-                let (oracle_value, consumed) = read_unary_bit_loop(&mut oracle, max_bits);
-                prop_assert_eq!(oracle_value, value);
-                prop_assert_eq!(consumed, (value + 1).min(max_bits));
-                prop_assert_eq!(fast.read_unary(max_bits).unwrap(), value);
-                prop_assert_eq!(arithmetic_state(&fast), arithmetic_state(&oracle));
-                prop_assert_eq!(fast.read_literal(32).unwrap(), tail);
-            }
-        }
-    }
-    #[test]
     fn read_unary_matches_bit_loop_on_arbitrary_payloads(
         data in proptest::collection::vec(any::<u8>(), 0..24),
         lead in proptest::collection::vec((0u8..4, 0u32..=32), 0..4),

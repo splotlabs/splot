@@ -786,7 +786,6 @@ fn metadata_order_error(envelope: ObuEnvelope<'_>, expected_suffix: bool) -> cra
 #[cfg(test)]
 mod tests {
     use super::*;
-    use splot_core::headers::buffer_removal_timing::BufferRemovalTiming;
     use splot_core::headers::metadata::{MetadataHdrCll, MetadataPayload, MetadataType};
     use splot_core::hls_state::ancillary::{
         METADATA_LAYER_CURRENT, METADATA_LAYER_GLOBAL, METADATA_LAYER_VALUES, MetadataPersistence,
@@ -795,18 +794,16 @@ mod tests {
     use splot_core::obu::ObuHeader;
     use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
     use splot_core::types::TemporalLayerId;
-    use splot_core::write::{BitWriter, write_buffer_removal_timing};
+    use splot_core::write::BitWriter;
 
     const OLK_FIXTURE: &[u8] =
         include_bytes!("../../../../tests/conformance/vectors/valid/syn-standalone-olk-64x64.ivf");
 
     fn brt_bytes(br_time: u32) -> Vec<u8> {
         let mut w = BitWriter::new();
-        write_buffer_removal_timing(&mut w, &BufferRemovalTiming::ExtendedLayer { br_time })
-            .unwrap();
-        let rem = w.bit_len() % 8;
-        w.write_trailing_bits(if rem == 0 { 8 } else { 8 - rem })
-            .unwrap();
+        w.write_bit(0).unwrap();
+        w.write_rg(br_time, 4).unwrap();
+        w.write_trailing_bits(8 - w.bit_len() % 8).unwrap();
         w.into_bytes()
     }
 

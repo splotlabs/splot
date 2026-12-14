@@ -3,9 +3,9 @@
 
 //! Shared tile-payload test helpers.
 
+use crate::test_support::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
-use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 
 use super::cdf::{FrameCdfSubset, TileCdfSelector, TileCdfSubset};
 

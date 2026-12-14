@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+use super::*;
+use crate::write::test_bits::Bits;
+use splot_core::bitio::BitReader;
+use splot_core::headers::quantizer_matrix::parse_quantizer_matrix;
+use splot_core::span::ByteOffset;
+fn parse(bytes: &[u8]) -> QuantizerMatrixObu {
+    parse_quantizer_matrix(&mut BitReader::new(bytes, ByteOffset::new(0))).unwrap()
+}
+#[test]
+fn quantizer_matrix_round_trips_and_rejects() {
+    let mut b = Bits::default();
+    b.f(0, 15);
+    let reset = parse(&b.into_bytes());
+    let mut w = BitWriter::new();
+    write_quantizer_matrix(&mut w, &reset).unwrap();
+    assert_eq!(parse(&w.into_bytes()), reset);
+    let mut b = Bits::default();
+    crate::write::test_bits::tbits! { b; f(1, 15), raw("01") }
+    let data = b.into_bytes();
+    let def = parse(&data);
+    let mut w = BitWriter::new();
+    write_quantizer_matrix(&mut w, &def).unwrap();
+    assert_eq!(w.into_bytes(), data);
+    assert_eq!(parse(&data), def);
+    let mut wc = BitWriter::new();
+    write_quantizer_matrix_compact(&mut wc, &def).unwrap();
+    assert_eq!(parse(&wc.into_bytes()), def);
+    let mut bad_bm = def.clone();
+    bad_bm.qm_bit_map = 1 << 15;
+    let mut bad_len = def;
+    bad_len.levels.clear();
+    for bad in [bad_bm, bad_len] {
+        let mut w = BitWriter::new();
+        assert!(write_quantizer_matrix(&mut w, &bad).is_err());
+        assert_eq!(w.bit_len(), 0);
+    }
+}

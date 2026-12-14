@@ -8,12 +8,12 @@ use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
     build_encoder_sequence_header, build_key_frame_header,
 };
+use crate::symbol_encoder::SymbolEncoder;
 use crate::test_support::{Rng, refs_for};
 use proptest::prelude::*;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolEncoder;
 use splot_recon::{BitDepth, PlaneId, reconstruct_transform_block_residual_with};
 
 use super::coeff_rate::{RateSink, block_rate};

@@ -4,8 +4,8 @@
 //! Extended SDP regions (§ 5.20.3.1 `region_type`): an inter-frame node whose
 //! `LUMA_PART` tree codes intra blocks only and whose chroma is one block.
 
+use crate::symbol_encoder::SymbolSink;
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolSink;
 
 use super::{EncoderSyntaxError, IntraTileSyntax, Partition, PartitionNode, Result, rule};
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;

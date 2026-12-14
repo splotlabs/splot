@@ -38,8 +38,6 @@ pub mod span;
 pub mod stream;
 pub mod stream_reader;
 pub mod symbol;
-#[cfg(any(test, feature = "bitstream-writer"))]
-pub mod symbol_encoder;
 pub mod syntax;
 pub mod tables;
 #[cfg(test)]

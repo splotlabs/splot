@@ -5,7 +5,7 @@
 use libfuzzer_sys::fuzz_target;
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::obu::PayloadStatus;
-use splot_core::write::{RoundtripOutcome, roundtrip_obu};
+use splot_encode::write::{RoundtripOutcome, roundtrip_obu};
 
 fuzz_target!(|data: &[u8]| {
     let parsed = parse_annex_b_obus_partial(data);

@@ -44,7 +44,9 @@ impl AtlasSegmentMode {
             None
         }
     }
-    pub(crate) const fn requires_global_scope(self) -> bool {
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn requires_global_scope(self) -> bool {
         matches!(self, Self::Multistream | Self::MultistreamAlpha)
     }
 

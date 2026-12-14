@@ -268,8 +268,8 @@ pub(super) fn lowered_pred_mv(
 #[cfg(test)]
 mod tests {
 
+    use crate::test_support::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
     use splot_core::symbol::{CdfUpdateMode, Symbol};
-    use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 
     use super::*;
     use crate::bitstream::tile_payload::{FrameCdfSubset, symbol_decoder};

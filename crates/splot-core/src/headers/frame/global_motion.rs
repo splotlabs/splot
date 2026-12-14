@@ -12,21 +12,27 @@ use super::get_ref_frames::{RESTRICTED_OH, RESTRICTED_ORDER_HINT, get_relative_d
 use super::info::FrameType;
 use super::ref_state::ReferenceHeaderState;
 
-pub(crate) const WARPEDMODEL_PREC_BITS: u32 = 16;
+#[doc(hidden)]
+pub const WARPEDMODEL_PREC_BITS: u32 = 16;
 
-pub(crate) const GM_ALPHA_PREC_BITS: u32 = 10;
+#[doc(hidden)]
+pub const GM_ALPHA_PREC_BITS: u32 = 10;
 
-pub(crate) const GM_TRANS_PREC_BITS: u32 = 3;
+#[doc(hidden)]
+pub const GM_TRANS_PREC_BITS: u32 = 3;
 
 const GM_ABS_ALPHA_BITS: u32 = 9;
 
 const GM_ABS_TRANS_BITS: u32 = 14;
 
-pub(crate) const GM_ALPHA_MAX: i32 = (1i32 << GM_ABS_ALPHA_BITS) - 1;
+#[doc(hidden)]
+pub const GM_ALPHA_MAX: i32 = (1i32 << GM_ABS_ALPHA_BITS) - 1;
 
-pub(crate) const GM_TRANS_MAX: i32 = (1i32 << GM_ABS_TRANS_BITS) - 1;
+#[doc(hidden)]
+pub const GM_TRANS_MAX: i32 = (1i32 << GM_ABS_TRANS_BITS) - 1;
 
-pub(crate) const GLOBAL_PARAM_K: u32 = 3;
+#[doc(hidden)]
+pub const GLOBAL_PARAM_K: u32 = 3;
 
 const IDENTITY: u8 = 0;
 

@@ -740,7 +740,6 @@ pub enum CdefOnSkipTxfm {
 
 /// `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10 / § 6.4.10).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct SequenceFilterConfig {
     /// `disable_loopfilters_across_tiles`.
     pub disable_loopfilters_across_tiles: bool,

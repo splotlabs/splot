@@ -61,8 +61,8 @@ fn multi_block_bru_leaf_gdf_and_ccso_reads_stay_entropy_synchronized() {
     };
     use crate::filters::wienerns_lr::tx_records::ccso::CcsoState;
     use crate::prediction::inter::test_support::fixture_sequence_and_key_core;
+    use crate::test_support::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
     use splot_core::symbol::Symbol;
-    use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 
     struct SyncDecoder {
         gdf: GdfState,

@@ -4,10 +4,10 @@
 //! Unit tests for general intra transform-block coefficient decode helpers.
 
 use crate::bitstream::tile_payload::{TileCoeffFrameFacts, symbol_decoder};
+use crate::test_support::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::segment::MAX_SEGMENTS;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, Symbol};
-use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, TX_WIDTH_LOG2};
 
 use super::*;

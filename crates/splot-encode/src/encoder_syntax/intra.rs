@@ -9,10 +9,10 @@
 
 use core::ops::Range;
 
+use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, TxMode};
 use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolSink;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
     PlaneId, PlaneRect, PlaneSize, QmFrameLevels, QuantizerDeltas,
