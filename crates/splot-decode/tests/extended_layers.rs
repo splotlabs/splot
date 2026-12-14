@@ -7,13 +7,16 @@
 
 mod common;
 
+#[path = "extended_layers/regenerated.rs"]
+mod regenerated;
+
 use std::io;
 
 use common::{
     ChunkedReader, append_picture_raw, context, sha256_hex, stream_decode_with_settings,
-    temporal_units, write_obu,
+    stream_pictures, temporal_units, write_obu,
 };
-use splot_core::annexb::parse_annex_b_obus;
+use splot_core::annexb::{ObuEnvelope, parse_annex_b_obus};
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::headers::metadata::MetadataType;
 use splot_core::headers::sequence::{LcrId, SequenceHeaderId};
@@ -24,21 +27,22 @@ use splot_core::types::{
 };
 use splot_core::write::{BitWriter, write_complete_obu};
 use splot_decode::{
-    DataProps, DecodeContext, DecodeError, DecodeLimitThreshold, DecodeLimits, DecodeOptions,
-    Decoder, DecoderSettings, EmbeddedLayerSelection, ExtendedLayerSelection, FrameDelay, Picture,
-    SendStatus, TemporalLayerSelection, ThreadCount,
+    DataProps, DecodeContext, DecodeError, DecodeFrameReport, DecodeLimitThreshold, DecodeLimits,
+    DecodeOptions, Decoder, DecoderSettings, EmbeddedLayerSelection, ExtendedLayerSelection,
+    FrameDelay, Picture, TemporalLayerSelection, ThreadCount,
 };
 use splot_recon::Y4mFrameRate;
 
-const XLAYER3_7_ISOLATION: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/valid/syn-xlayer3-7-global-lcr-isolation.obu"
-);
-const XLAYER3_7_10BIT: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-xlayer3-7-global-lcr-10bit.obu");
-const XLAYER3_7_LAYERED_MIXED: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-xlayer3-7-layered-mixed.obu");
-const XLAYER1_ONLY_176X144: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-5frame-xlayer1-only-176x144.ivf");
+macro_rules! fixture {
+    ($name:literal) => {
+        include_bytes!(concat!("../../../tests/conformance/vectors/valid/", $name))
+    };
+}
+
+const XLAYER3_7_ISOLATION: &[u8] = fixture!("syn-xlayer3-7-global-lcr-isolation.obu");
+const XLAYER3_7_10BIT: &[u8] = fixture!("syn-xlayer3-7-global-lcr-10bit.obu");
+const XLAYER3_7_LAYERED_MIXED: &[u8] = fixture!("syn-xlayer3-7-layered-mixed.obu");
+const XLAYER1_ONLY_176X144: &[u8] = fixture!("syn-5frame-xlayer1-only-176x144.ivf");
 
 const SHA_ISO_INPUT: &str = "87e62f3da20ce7690dfe0d7a69cb97e15b1ad279e651650d86b4722e410456b2";
 const SHA_ISO_X3: &str = "8bdd46a3f2c2af0d989621bd90253a101ee29a5e2274062301dcce60f9398c46";
@@ -48,6 +52,45 @@ const SHA_10B_X7: &str = "32ea1a187f3332e64a900fea920db9e32c82ac0fb68e86af36c917
 const SHA_LAY_X3: &str = "80f2b107ff4512837e25b724f380259077ad451f73e7cb2c046e64feee8062cc";
 const SHA_LAY_X7: &str = "8762b65ff05fd6aa3b144f2b0675544f17c61ae8fd8431dbe9f2c7aad9c1598b";
 const SHA_X1_ONLY: &str = "027375b43be1226e72df68a996edbc937ae747db39e4ab5da964e50811fa0b4d";
+
+fn xl(bits: u8) -> ExtendedLayerId {
+    ExtendedLayerId::from_bits(bits)
+}
+
+fn xl_target(bits: u8) -> ExtendedLayerSelection {
+    ExtendedLayerSelection::Target(xl(bits))
+}
+
+fn xl_opts(sel: ExtendedLayerSelection) -> DecodeOptions {
+    DecodeOptions::default().with_extended_layer_selection(sel)
+}
+
+fn decode_xl(bytes: &[u8], sel: ExtendedLayerSelection) -> Result<Vec<Picture>, DecodeError> {
+    stream_decode_with_settings(
+        bytes,
+        &DecoderSettings::default().with_extended_layer_selection(sel),
+    )
+}
+
+#[expect(
+    clippy::large_types_passed_by_value,
+    reason = "matches DecodeContext::decode_frame_report_bytes signature"
+)]
+fn report(bytes: &[u8], opts: DecodeOptions) -> Result<DecodeFrameReport<String>, DecodeError> {
+    context(1, 2).decode_frame_report_bytes(bytes, opts, common::picture_digest)
+}
+
+fn assert_x3_x7(pics: &[Picture], sha3: &str, sha7: &str) {
+    assert_eq!(sha256_hex(&raw_for_xlayer(pics, 3)), sha3);
+    assert_eq!(sha256_hex(&raw_for_xlayer(pics, 7)), sha7);
+}
+
+fn assert_malformed_sec(err: &DecodeError, sec: &str) {
+    assert!(
+        matches!(err, DecodeError::MalformedSource { issue } if issue.spec_section() == Some(sec)),
+        "got {err:?}"
+    );
+}
 
 fn pictures_to_raw(pictures: &[&Picture]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -73,35 +116,39 @@ fn raw_via_context(bytes: &[u8], options: &DecodeOptions) -> Vec<u8> {
     out
 }
 
+fn push_obu(out: &mut Vec<u8>, header: ObuHeader, payload: &[u8]) {
+    let mut bw = BitWriter::new();
+    write_obu(&mut bw, header, payload);
+    out.extend_from_slice(&bw.into_bytes());
+}
+
 fn write_global_lcr_annexb(global_id: u8, xlayer_map: u32, doh: bool) -> Vec<u8> {
     let mut body = BitWriter::new();
     body.write_bits_u8(global_id, 3).unwrap();
     body.write_bits(xlayer_map, 31).unwrap();
-    body.write_flag(false).unwrap();
-    body.write_flag(false).unwrap();
-    body.write_flag(false).unwrap();
-    body.write_flag(false).unwrap();
-    body.write_flag(false).unwrap();
+    body.write_bits_u8(0, 5).unwrap();
     body.write_bits_u8(0, 7).unwrap();
     body.write_flag(doh).unwrap();
     body.write_flag(false).unwrap();
-    body.write_bits_u8(0, 3).unwrap();
-    body.write_bits_u8(0, 5).unwrap();
+    body.write_bits_u8(0, 8).unwrap();
     body.write_bit(0).unwrap();
     let rem = body.bit_len() % 8;
-    let nb = if rem == 0 { 8 } else { 8 - rem };
-    body.write_trailing_bits(nb).unwrap();
-    let header = ObuHeader {
-        has_header_extension: true,
-        obu_type: ObuType::LayerConfigurationRecord,
-        temporal_layer_id: TemporalLayerId::from_bits(0),
-        embedded_layer_id: EmbeddedLayerId::from_bits(0),
-        extended_layer_id: GLOBAL_XLAYER_ID,
-        header_size_bytes: 2,
-    };
-    let mut out = BitWriter::new();
-    write_obu(&mut out, header, &body.into_bytes());
-    out.into_bytes()
+    body.write_trailing_bits(if rem == 0 { 8 } else { 8 - rem })
+        .unwrap();
+    let mut out = Vec::new();
+    push_obu(
+        &mut out,
+        ObuHeader {
+            has_header_extension: true,
+            obu_type: ObuType::LayerConfigurationRecord,
+            temporal_layer_id: TemporalLayerId::BASE,
+            embedded_layer_id: EmbeddedLayerId::BASE,
+            extended_layer_id: GLOBAL_XLAYER_ID,
+            header_size_bytes: 2,
+        },
+        &body.into_bytes(),
+    );
+    out
 }
 
 fn rewrite_complete_annexb(header: ObuHeader, payload: &ParsedObu) -> Vec<u8> {
@@ -116,7 +163,7 @@ fn rewrite_complete_annexb(header: ObuHeader, payload: &ParsedObu) -> Vec<u8> {
 
 fn append_obu_with_seq_id(
     out: &mut Vec<u8>,
-    env: &splot_core::annexb::ObuEnvelope<'_>,
+    env: &ObuEnvelope<'_>,
     header: ObuHeader,
     seq_id: u32,
 ) {
@@ -130,154 +177,160 @@ fn append_obu_with_seq_id(
                 mfh.mfh_seq_header_id = seq_id;
                 ParsedObu::MultiFrameHeader(mfh)
             }
-            _ => unreachable!("header already filtered to SequenceHeader or MultiFrameHeader"),
+            _ => unreachable!(),
         };
         out.extend_from_slice(&rewrite_complete_annexb(header, &rewritten));
     } else {
-        let mut bw = BitWriter::new();
-        write_obu(&mut bw, header, env.payload);
-        out.extend_from_slice(&bw.into_bytes());
+        push_obu(out, header, env.payload);
     }
 }
 
 #[test]
-fn routing_header_unit_vectors() {
+fn routing_header_unit_vectors_and_flat_output_rejection() {
     assert_eq!(sha256_hex(XLAYER3_7_ISOLATION), SHA_ISO_INPUT);
-    let seq_x3 = read_obu_header_from_slice(&[0x84, 0x03], ByteOffset::new(0)).unwrap();
-    assert_eq!(seq_x3.obu_type, ObuType::SequenceHeader);
-    assert!(seq_x3.has_header_extension);
-    assert_eq!(seq_x3.extended_layer_id, ExtendedLayerId::from_bits(3));
-    assert_eq!(seq_x3.embedded_layer_id, EmbeddedLayerId::from_bits(0));
-    let seq_x7 = read_obu_header_from_slice(&[0x84, 0x07], ByteOffset::new(0)).unwrap();
-    assert_eq!(seq_x7.obu_type, ObuType::SequenceHeader);
-    assert!(seq_x7.has_header_extension);
-    assert_eq!(seq_x7.extended_layer_id, ExtendedLayerId::from_bits(7));
-    let td = read_obu_header_from_slice(&[0x08], ByteOffset::new(0)).unwrap();
-    assert_eq!(td.obu_type, ObuType::TemporalDelimiter);
-    assert!(!td.has_header_extension);
-    assert_eq!(td.extended_layer_id, GLOBAL_XLAYER_ID);
-    let annexb = [0x01, 0x08, 0x02, 0x84, 0x03, 0x02, 0x84, 0x07];
-    let plan = DecodeContext::plan_bytes(&annexb, DecodeOptions::DEFAULT).unwrap();
-    let planned: Vec<_> = plan.obus().collect();
-    assert_eq!(planned.len(), 3);
-    assert_eq!(planned[0].header().extended_layer_id, GLOBAL_XLAYER_ID);
-    assert_eq!(
-        planned[1].header().extended_layer_id,
-        ExtendedLayerId::from_bits(3)
-    );
-    assert_eq!(
-        planned[2].header().extended_layer_id,
-        ExtendedLayerId::from_bits(7)
-    );
+    for (bytes, obu_type, ext, xlayer) in [
+        (&[0x84u8, 0x03][..], ObuType::SequenceHeader, true, xl(3)),
+        (&[0x84, 0x07][..], ObuType::SequenceHeader, true, xl(7)),
+        (
+            &[0x08][..],
+            ObuType::TemporalDelimiter,
+            false,
+            GLOBAL_XLAYER_ID,
+        ),
+    ] {
+        let hdr = read_obu_header_from_slice(bytes, ByteOffset::new(0)).unwrap();
+        assert_eq!(
+            (
+                hdr.obu_type,
+                hdr.has_header_extension,
+                hdr.extended_layer_id
+            ),
+            (obu_type, ext, xlayer)
+        );
+        if ext {
+            assert_eq!(hdr.embedded_layer_id, EmbeddedLayerId::BASE);
+        }
+    }
+    let plan = DecodeContext::plan_bytes(
+        &[0x01, 0x08, 0x02, 0x84, 0x03, 0x02, 0x84, 0x07],
+        DecodeOptions::DEFAULT,
+    )
+    .unwrap();
+    let xlayers: Vec<_> = plan.obus().map(|o| o.header().extended_layer_id).collect();
+    assert_eq!(xlayers, [GLOBAL_XLAYER_ID, xl(3), xl(7)]);
+
+    let fps = Y4mFrameRate::new(25, 1).unwrap();
+    for sel in [
+        ExtendedLayerSelection::All,
+        ExtendedLayerSelection::OutputMask((1 << 3) | (1 << 7)),
+    ] {
+        let opts = xl_opts(sel);
+        for err in [
+            context(1, 2)
+                .decode_raw_bytes(XLAYER3_7_ISOLATION, opts, io::sink())
+                .unwrap_err(),
+            context(1, 2)
+                .decode_y4m_bytes(
+                    XLAYER3_7_10BIT,
+                    opts.with_y4m_frame_rate_override(Some(fps)),
+                    io::sink(),
+                )
+                .unwrap_err(),
+        ] {
+            assert!(matches!(
+                err,
+                DecodeError::UnsupportedFeature { ref unsupported }
+                    if unsupported.reason() == "multiple_extended_layers_flat_output"
+            ));
+        }
+    }
+    let mut y4m_out = Vec::new();
+    context(1, 2)
+        .decode_y4m_bytes(
+            XLAYER3_7_ISOLATION,
+            xl_opts(xl_target(7)).with_y4m_frame_rate_override(Some(fps)),
+            &mut y4m_out,
+        )
+        .unwrap();
+    assert!(y4m_out.starts_with(b"YUV4MPEG2 W96 H64 "));
 }
 
 #[test]
 fn avm_digest_parity_across_full_target_mask_and_3d_selections() {
-    for selection in [
+    let iso_meta = [
+        (3, 64, 64),
+        (7, 96, 64),
+        (3, 64, 64),
+        (7, 96, 64),
+        (3, 80, 64),
+        (7, 96, 64),
+        (3, 80, 64),
+        (7, 96, 64),
+    ];
+    for sel in [
         ExtendedLayerSelection::All,
         ExtendedLayerSelection::OutputMask((1 << 3) | (1 << 7)),
     ] {
-        let pics = stream_decode_with_settings(
-            XLAYER3_7_ISOLATION,
-            &DecoderSettings::default()
-                .with_threads(ThreadCount::from(1usize))
-                .with_frame_delay(FrameDelay::from(2usize))
-                .with_extended_layer_selection(selection),
-        )
-        .unwrap();
-        let meta: Vec<(u8, usize, usize)> = pics
+        let settings = DecoderSettings::default()
+            .with_threads(ThreadCount::from(1usize))
+            .with_frame_delay(FrameDelay::from(2usize))
+            .with_extended_layer_selection(sel);
+        let pics = stream_decode_with_settings(XLAYER3_7_ISOLATION, &settings).unwrap();
+        let meta: Vec<_> = pics
             .iter()
             .map(|p| (p.extended_layer_id().get(), p.width(), p.height()))
             .collect();
-        assert_eq!(
-            meta,
-            vec![
-                (3, 64, 64),
-                (7, 96, 64),
-                (3, 64, 64),
-                (7, 96, 64),
-                (3, 80, 64),
-                (7, 96, 64),
-                (3, 80, 64),
-                (7, 96, 64),
-            ]
-        );
-        assert_eq!(sha256_hex(&raw_for_xlayer(&pics, 3)), SHA_ISO_X3);
-        assert_eq!(sha256_hex(&raw_for_xlayer(&pics, 7)), SHA_ISO_X7);
+        assert_eq!(meta, iso_meta);
+        assert_x3_x7(&pics, SHA_ISO_X3, SHA_ISO_X7);
     }
-    for (selection, xlayer, expected_sha, expected_dims) in [
-        (
-            ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(3)),
-            3u8,
-            SHA_ISO_X3,
-            vec![(64usize, 64usize), (64, 64), (80, 64), (80, 64)],
-        ),
+    let d3 = [(64usize, 64usize), (64, 64), (80, 64), (80, 64)];
+    let d7 = [(96usize, 64usize); 4];
+    for (sel, xlayer, sha, dims) in [
+        (xl_target(3), 3u8, SHA_ISO_X3, d3),
         (
             ExtendedLayerSelection::OutputMask(1 << 3),
-            3u8,
+            3,
             SHA_ISO_X3,
-            vec![(64, 64), (64, 64), (80, 64), (80, 64)],
+            d3,
         ),
-        (
-            ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(7)),
-            7u8,
-            SHA_ISO_X7,
-            vec![(96, 64); 4],
-        ),
+        (xl_target(7), 7, SHA_ISO_X7, d7),
         (
             ExtendedLayerSelection::OutputMask(1 << 7),
-            7u8,
+            7,
             SHA_ISO_X7,
-            vec![(96, 64); 4],
+            d7,
         ),
     ] {
-        let opts = DecodeOptions::default().with_extended_layer_selection(selection);
-        let raw = raw_via_context(XLAYER3_7_ISOLATION, &opts);
-        assert_eq!(sha256_hex(&raw), expected_sha);
-        let pics = stream_decode_with_settings(
-            XLAYER3_7_ISOLATION,
-            &DecoderSettings::default().with_extended_layer_selection(selection),
-        )
-        .unwrap();
-        let dims: Vec<(usize, usize)> = pics.iter().map(|p| (p.width(), p.height())).collect();
-        assert_eq!(dims, expected_dims);
-        for p in &pics {
-            assert_eq!(p.extended_layer_id().get(), xlayer);
-        }
+        let raw = raw_via_context(XLAYER3_7_ISOLATION, &xl_opts(sel));
+        assert_eq!(sha256_hex(&raw), sha);
+        let pics = decode_xl(XLAYER3_7_ISOLATION, sel).unwrap();
+        assert_eq!(
+            pics.iter()
+                .map(|p| (p.width(), p.height()))
+                .collect::<Vec<_>>(),
+            dims
+        );
+        assert!(pics.iter().all(|p| p.extended_layer_id().get() == xlayer));
         assert_eq!(raw_for_xlayer(&pics, xlayer), raw);
     }
-    let pics_10b = stream_decode_with_settings(
-        XLAYER3_7_10BIT,
-        &DecoderSettings::default().with_extended_layer_selection(ExtendedLayerSelection::All),
-    )
-    .unwrap();
-    assert_eq!(pics_10b.len(), 6);
-    assert_eq!(sha256_hex(&raw_for_xlayer(&pics_10b, 3)), SHA_10B_X3);
-    assert_eq!(sha256_hex(&raw_for_xlayer(&pics_10b, 7)), SHA_10B_X7);
-    assert_eq!(
-        sha256_hex(&raw_via_context(
-            XLAYER3_7_10BIT,
-            &DecodeOptions::default().with_extended_layer_selection(
-                ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(3)),
-            ),
-        )),
-        SHA_10B_X3
-    );
-    assert_eq!(
-        sha256_hex(&raw_via_context(
-            XLAYER3_7_10BIT,
-            &DecodeOptions::default().with_extended_layer_selection(
-                ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(7)),
-            ),
-        )),
-        SHA_10B_X7
-    );
-    let pics_mixed =
-        stream_decode_with_settings(XLAYER3_7_LAYERED_MIXED, &DecoderSettings::default()).unwrap();
-    assert_eq!(pics_mixed.len(), 12);
-    assert_eq!(sha256_hex(&raw_for_xlayer(&pics_mixed, 3)), SHA_LAY_X3);
-    assert_eq!(sha256_hex(&raw_for_xlayer(&pics_mixed, 7)), SHA_LAY_X7);
-    let pics_3d_base = stream_decode_with_settings(
+    for (fixture, count, sha3, sha7) in [
+        (XLAYER3_7_10BIT, 6, SHA_10B_X3, SHA_10B_X7),
+        (XLAYER3_7_LAYERED_MIXED, 12, SHA_LAY_X3, SHA_LAY_X7),
+    ] {
+        let pics = decode_xl(fixture, ExtendedLayerSelection::All).unwrap();
+        assert_eq!(pics.len(), count);
+        assert_x3_x7(&pics, sha3, sha7);
+    }
+    for (layer, sha) in [(3, SHA_10B_X3), (7, SHA_10B_X7)] {
+        assert_eq!(
+            sha256_hex(&raw_via_context(
+                XLAYER3_7_10BIT,
+                &xl_opts(xl_target(layer))
+            )),
+            sha
+        );
+    }
+    let pics_3d = stream_decode_with_settings(
         XLAYER3_7_LAYERED_MIXED,
         &DecoderSettings::default()
             .with_extended_layer_selection(ExtendedLayerSelection::OutputMask((1 << 3) | (1 << 7)))
@@ -285,79 +338,52 @@ fn avm_digest_parity_across_full_target_mask_and_3d_selections() {
             .with_temporal_layer_selection(TemporalLayerSelection::BASE_ONLY),
     )
     .unwrap();
-    let summary_3d: Vec<(u8, u8, u8)> = pics_3d_base
-        .iter()
-        .map(|p| {
-            (
-                p.extended_layer_id().get(),
-                p.embedded_layer_id().get(),
-                p.temporal_layer_id().get(),
-            )
-        })
-        .collect();
+    let triple = |p: &Picture| {
+        (
+            p.extended_layer_id().get(),
+            p.embedded_layer_id().get(),
+            p.temporal_layer_id().get(),
+        )
+    };
     assert_eq!(
-        summary_3d,
-        vec![(3, 0, 0), (7, 0, 0), (7, 0, 0), (7, 0, 0), (7, 0, 0)]
+        pics_3d.iter().map(triple).collect::<Vec<_>>(),
+        [(3, 0, 0), (7, 0, 0), (7, 0, 0), (7, 0, 0), (7, 0, 0)]
     );
     let x3_ml1_tl1 = stream_decode_with_settings(
         XLAYER3_7_LAYERED_MIXED,
         &DecoderSettings::default()
-            .with_extended_layer_selection(ExtendedLayerSelection::Target(
-                ExtendedLayerId::from_bits(3),
-            ))
+            .with_extended_layer_selection(xl_target(3))
             .with_embedded_layer_selection(EmbeddedLayerSelection::OutputMask(0b10))
             .with_temporal_layer_selection(TemporalLayerSelection::OutputMask(0b10)),
     )
     .unwrap();
     assert_eq!(x3_ml1_tl1.len(), 3);
-    for p in &x3_ml1_tl1 {
-        assert_eq!(p.extended_layer_id().get(), 3);
-        assert_eq!(p.embedded_layer_id().get(), 1);
-        assert_eq!(p.temporal_layer_id().get(), 1);
+    assert!(x3_ml1_tl1.iter().all(|p| triple(p) == (3, 1, 1)));
+
+    for sel in [ExtendedLayerSelection::All, xl_target(1)] {
+        let pics = decode_xl(XLAYER1_ONLY_176X144, sel).unwrap();
+        assert_eq!(pics.len(), 5);
+        assert!(
+            pics.iter()
+                .all(|p| (p.extended_layer_id().get(), p.width(), p.height()) == (1, 176, 144))
+        );
+        assert_eq!(sha256_hex(&raw_for_xlayer(&pics, 1)), SHA_X1_ONLY);
     }
-    for sel in [
-        ExtendedLayerSelection::All,
-        ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(1)),
-    ] {
-        let pics_x1 = stream_decode_with_settings(
-            XLAYER1_ONLY_176X144,
-            &DecoderSettings::default().with_extended_layer_selection(sel),
-        )
-        .unwrap();
-        assert_eq!(pics_x1.len(), 5);
-        for p in &pics_x1 {
-            assert_eq!(p.extended_layer_id().get(), 1);
-            assert_eq!((p.width(), p.height()), (176, 144));
-        }
-        assert_eq!(sha256_hex(&raw_for_xlayer(&pics_x1, 1)), SHA_X1_ONLY);
-    }
-    let absent = stream_decode_with_settings(
-        XLAYER1_ONLY_176X144,
-        &DecoderSettings::default().with_extended_layer_selection(ExtendedLayerSelection::Target(
-            ExtendedLayerId::from_bits(0),
-        )),
-    );
     assert!(matches!(
-        absent,
+        decode_xl(XLAYER1_ONLY_176X144, xl_target(0)),
         Err(DecodeError::UnsupportedFeature { unsupported })
             if unsupported.reason() == "missing_frame_candidate"
     ));
 }
 
-#[path = "extended_layers/regenerated.rs"]
-mod regenerated;
-
 #[test]
-fn shared_numeric_hls_ids_isolate_sequence_mfh_and_film_grain() {
+fn shared_numeric_hls_ids_global_metadata_and_streaming_recovery() {
     let mut collided_a = Vec::new();
     for env in parse_annex_b_obus(XLAYER3_7_ISOLATION).unwrap() {
-        let hdr = env.header;
-        if hdr.extended_layer_id.get() == 7 {
-            append_obu_with_seq_id(&mut collided_a, &env, hdr, 0);
+        if env.header.extended_layer_id.get() == 7 {
+            append_obu_with_seq_id(&mut collided_a, &env, env.header, 0);
         } else {
-            let mut bw = BitWriter::new();
-            write_obu(&mut bw, hdr, env.payload);
-            collided_a.extend_from_slice(&bw.into_bytes());
+            push_obu(&mut collided_a, env.header, env.payload);
         }
     }
     let pics_a = stream_decode_with_settings(
@@ -366,184 +392,55 @@ fn shared_numeric_hls_ids_isolate_sequence_mfh_and_film_grain() {
     )
     .unwrap();
     assert_eq!(pics_a.len(), 8);
-    assert_eq!(sha256_hex(&raw_for_xlayer(&pics_a, 3)), SHA_ISO_X3);
-    assert_eq!(sha256_hex(&raw_for_xlayer(&pics_a, 7)), SHA_ISO_X7);
-    let tus_8b = temporal_units(XLAYER3_7_LAYERED_MIXED);
-    let tus_10b = temporal_units(XLAYER3_7_10BIT);
+    assert_x3_x7(&pics_a, SHA_ISO_X3, SHA_ISO_X7);
+
+    let (tus_8b, tus_10b) = (
+        temporal_units(XLAYER3_7_LAYERED_MIXED),
+        temporal_units(XLAYER3_7_10BIT),
+    );
     let mut collided_b = Vec::new();
     for i in 0..3 {
-        for (tu, src_xlayer, dst_xlayer) in [(&tus_10b[i], 7u8, 3u8), (&tus_8b[i], 7u8, 7u8)] {
+        for (tu, dst) in [(&tus_10b[i], 3u8), (&tus_8b[i], 7u8)] {
             for env in parse_annex_b_obus(tu).unwrap() {
                 let mut hdr = env.header;
-                if hdr.obu_type == ObuType::TemporalDelimiter {
-                    if src_xlayer == 7 && dst_xlayer == 3 {
-                        let mut bw = BitWriter::new();
-                        write_obu(&mut bw, hdr, env.payload);
-                        collided_b.extend_from_slice(&bw.into_bytes());
+                let global = hdr.obu_type == ObuType::TemporalDelimiter
+                    || (hdr.obu_type == ObuType::LayerConfigurationRecord
+                        && hdr.extended_layer_id == GLOBAL_XLAYER_ID);
+                if global {
+                    if dst == 3 {
+                        push_obu(&mut collided_b, hdr, env.payload);
                     }
-                    continue;
+                } else if hdr.extended_layer_id.get() == 7 {
+                    hdr.extended_layer_id = xl(dst);
+                    append_obu_with_seq_id(&mut collided_b, &env, hdr, 0);
                 }
-                if hdr.obu_type == ObuType::LayerConfigurationRecord
-                    && hdr.extended_layer_id == GLOBAL_XLAYER_ID
-                {
-                    if dst_xlayer == 3 {
-                        let mut bw = BitWriter::new();
-                        write_obu(&mut bw, hdr, env.payload);
-                        collided_b.extend_from_slice(&bw.into_bytes());
-                    }
-                    continue;
-                }
-                if hdr.extended_layer_id.get() != src_xlayer {
-                    continue;
-                }
-                hdr.extended_layer_id = ExtendedLayerId::from_bits(dst_xlayer);
-                append_obu_with_seq_id(&mut collided_b, &env, hdr, 0);
             }
         }
     }
-    let pics_b = stream_decode_with_settings(&collided_b, &DecoderSettings::default()).unwrap();
+    let pics_b = decode_xl(&collided_b, ExtendedLayerSelection::All).unwrap();
     assert_eq!(pics_b.len(), 6);
     assert_eq!(sha256_hex(&raw_for_xlayer(&pics_b, 3)), SHA_10B_X7);
-    let x7_3frames = raw_via_context(
-        &collided_b,
-        &DecodeOptions::default().with_extended_layer_selection(ExtendedLayerSelection::Target(
-            ExtendedLayerId::from_bits(7),
-        )),
+    assert_eq!(
+        raw_via_context(&collided_b, &xl_opts(xl_target(7))),
+        raw_for_xlayer(&pics_b, 7)
     );
-    assert_eq!(x7_3frames, raw_for_xlayer(&pics_b, 7));
-}
 
-#[test]
-fn streaming_chunks_thread_counts_and_flush_recovery() {
-    let expected_report = context(1, 2)
-        .decode_frame_report_bytes(
-            XLAYER3_7_ISOLATION,
-            DecodeOptions::DEFAULT,
-            common::picture_digest,
-        )
-        .unwrap();
-    for threads in [1usize, 3, 12] {
-        for chunk_size in [1usize, 7] {
-            let report = context(threads, 2)
-                .decode_frame_report_reader(
-                    ChunkedReader::new(XLAYER3_7_ISOLATION, &[chunk_size]),
-                    DecodeOptions::DEFAULT,
-                    common::picture_digest,
-                )
-                .unwrap();
-            assert_eq!(report.frames.len(), expected_report.frames.len());
-            for (got, exp) in report.frames.iter().zip(&expected_report.frames) {
-                assert_eq!(got.value, exp.value);
-            }
-            for (xlayer, sha) in [(3u8, SHA_ISO_X3), (7u8, SHA_ISO_X7)] {
-                let mut raw = Vec::new();
-                context(threads, 2)
-                    .decode_raw_reader(
-                        ChunkedReader::new(XLAYER3_7_ISOLATION, &[chunk_size]),
-                        DecodeOptions::default().with_extended_layer_selection(
-                            ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(xlayer)),
-                        ),
-                        &mut raw,
-                    )
-                    .unwrap();
-                assert_eq!(sha256_hex(&raw), sha);
-            }
-        }
-    }
-    let tus = temporal_units(XLAYER3_7_ISOLATION);
-    let mut decoder = Decoder::new(DecoderSettings::default()).unwrap();
-    for tu in &tus[..2] {
-        let _ = decoder.send_data(tu, DataProps::default()).unwrap();
-        while decoder.get_picture().unwrap().is_some() {}
-    }
-    decoder.flush();
-    while decoder.get_picture().unwrap().is_some() {}
-    let mut post_flush = Vec::new();
-    for tu in &tus {
-        loop {
-            match decoder.send_data(tu, DataProps::default()).unwrap() {
-                SendStatus::Accepted => break,
-                SendStatus::Full => {
-                    while let Some(p) = decoder.get_picture().unwrap() {
-                        post_flush.push(p);
-                    }
-                }
-            }
-        }
-        while let Some(p) = decoder.get_picture().unwrap() {
-            post_flush.push(p);
-        }
-    }
-    decoder.drain();
-    while let Some(p) = decoder.get_picture().unwrap() {
-        post_flush.push(p);
-    }
-    assert_eq!(post_flush.len(), 8);
-    assert_eq!(sha256_hex(&raw_for_xlayer(&post_flush, 3)), SHA_ISO_X3);
-    assert_eq!(sha256_hex(&raw_for_xlayer(&post_flush, 7)), SHA_ISO_X7);
-}
-
-#[test]
-fn skipped_leading_layer_rejects_a_frame_prefix_after_the_last_frame() {
-    let units = temporal_units(XLAYER3_7_ISOLATION);
-    let obus = parse_annex_b_obus(&units[0]).unwrap();
-    let mut leading = BitWriter::new();
-    for obu in &obus {
-        if obu.header.obu_type == ObuType::TemporalDelimiter
-            || obu.header.extended_layer_id.get() == 3
-        {
-            write_obu(&mut leading, obu.header, obu.payload);
-        }
-    }
-    let grain = obus
-        .iter()
-        .find(|obu| obu.header.obu_type == ObuType::FilmGrain)
-        .unwrap();
-    write_obu(&mut leading, grain.header, grain.payload);
-    let mut bytes = leading.into_bytes();
-    let offset = parse_annex_b_obus(&bytes).unwrap().last().unwrap().offset;
-    bytes.extend_from_slice(XLAYER3_7_ISOLATION);
-    for layer in [3, 7] {
-        let options = DecodeOptions::default().with_extended_layer_selection(
-            ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(layer)),
-        );
-        assert!(
-            matches!(
-                context(1, 1).decode_frame_report_bytes(&bytes, options, common::picture_digest),
-                Err(DecodeError::UnsupportedFeature { unsupported })
-                    if unsupported.reason() == "unexpected_leading_obu_after_key"
-                        && unsupported.byte_offset() == Some(offset)
-            ),
-            "selected layer {layer}"
-        );
-    }
-}
-
-#[test]
-fn global_metadata_group_targets_single_xlayer_only() {
-    let mut mg_payload = vec![
-        0x00, // is_suffix=0, necessity=0, app_id=0
-        0x00, // metadata_unit_cnt_minus_1 = 0
-        0x01, // metadata_type = 1 (HDR_CLL)
-        0x10, // muh_header_size = 8, cancel = 0
-        0x04, // payload_size = 4
-        0x68, 0x00, // layer_idc=LAYER_VALUES(3), persistence=2 (no), priority=0
-    ];
+    let mut mg_payload = vec![0x00, 0x00, 0x01, 0x10, 0x04, 0x68, 0x00];
     mg_payload.extend_from_slice(&(1u32 << 3).to_be_bytes());
-    mg_payload.push(0x01); // mlayer_map = bit 0
-    mg_payload.extend_from_slice(&[0x00, 0x64, 0x00, 0x32]); // max_cll=100, max_fall=50
-    mg_payload.push(0x80); // obu trailing byte
-    let mut mg_bw = BitWriter::new();
-    let mg_hdr = ObuHeader {
-        has_header_extension: true,
-        obu_type: ObuType::MetadataGroup,
-        temporal_layer_id: TemporalLayerId::from_bits(0),
-        embedded_layer_id: EmbeddedLayerId::from_bits(0),
-        extended_layer_id: GLOBAL_XLAYER_ID,
-        header_size_bytes: 2,
-    };
-    write_obu(&mut mg_bw, mg_hdr, &mg_payload);
-    let mg_obu = mg_bw.into_bytes();
+    mg_payload.extend_from_slice(&[0x01, 0x00, 0x64, 0x00, 0x32, 0x80]);
+    let mut mg_obu = Vec::new();
+    push_obu(
+        &mut mg_obu,
+        ObuHeader {
+            has_header_extension: true,
+            obu_type: ObuType::MetadataGroup,
+            temporal_layer_id: TemporalLayerId::BASE,
+            embedded_layer_id: EmbeddedLayerId::BASE,
+            extended_layer_id: GLOBAL_XLAYER_ID,
+            header_size_bytes: 2,
+        },
+        &mg_payload,
+    );
     assert!(matches!(
         parse_annex_b_obus(&mg_obu).unwrap()[0]
             .payload_status()
@@ -551,13 +448,9 @@ fn global_metadata_group_targets_single_xlayer_only() {
         PayloadStatus::Parsed(ParsedObu::MetadataGroup(_))
     ));
     let tus = temporal_units(XLAYER3_7_ISOLATION);
-    let mut with_mg = Vec::new();
-    let tu0_obus = parse_annex_b_obus(&tus[0]).unwrap();
-    let mut inserted = false;
-    for env in &tu0_obus {
-        let mut bw = BitWriter::new();
-        write_obu(&mut bw, env.header, env.payload);
-        with_mg.extend_from_slice(&bw.into_bytes());
+    let (mut with_mg, mut inserted) = (Vec::new(), false);
+    for env in parse_annex_b_obus(&tus[0]).unwrap() {
+        push_obu(&mut with_mg, env.header, env.payload);
         if env.header.obu_type == ObuType::LayerConfigurationRecord && !inserted {
             with_mg.extend_from_slice(&mg_obu);
             inserted = true;
@@ -567,72 +460,93 @@ fn global_metadata_group_targets_single_xlayer_only() {
     for tu in &tus[1..] {
         with_mg.extend_from_slice(tu);
     }
-    let pics = stream_decode_with_settings(&with_mg, &DecoderSettings::default()).unwrap();
+    let pics = decode_xl(&with_mg, ExtendedLayerSelection::All).unwrap();
     assert_eq!(pics.len(), 8);
-    assert_eq!(pics[0].extended_layer_id().get(), 3);
-    assert_eq!(pics[0].metadata().len(), 1);
+    assert_eq!(
+        (pics[0].extended_layer_id().get(), pics[0].metadata().len()),
+        (3, 1)
+    );
     assert_eq!(pics[0].metadata()[0].metadata_type, MetadataType::HdrCll);
     assert_eq!(pics[1].extended_layer_id().get(), 7);
-    assert!(pics[1].metadata().is_empty());
-    assert!(pics[2].metadata().is_empty());
-}
+    assert!(pics[1].metadata().is_empty() && pics[2].metadata().is_empty());
 
-#[test]
-fn flat_raw_and_y4m_reject_multiple_emitting_xlayers() {
-    let fps = Y4mFrameRate::new(25, 1).unwrap();
-    for selection in [
-        ExtendedLayerSelection::All,
-        ExtendedLayerSelection::OutputMask((1 << 3) | (1 << 7)),
-    ] {
-        let opts = DecodeOptions::default().with_extended_layer_selection(selection);
-        let err_raw = context(1, 2)
-            .decode_raw_bytes(XLAYER3_7_ISOLATION, opts, io::sink())
-            .unwrap_err();
-        assert!(matches!(
-            err_raw,
-            DecodeError::UnsupportedFeature { ref unsupported }
-                if unsupported.reason() == "multiple_extended_layers_flat_output"
-        ));
-        let err_y4m = context(1, 2)
-            .decode_y4m_bytes(
-                XLAYER3_7_10BIT,
-                opts.with_y4m_frame_rate_override(Some(fps)),
-                io::sink(),
-            )
-            .unwrap_err();
-        assert!(matches!(
-            err_y4m,
-            DecodeError::UnsupportedFeature { ref unsupported }
-                if unsupported.reason() == "multiple_extended_layers_flat_output"
-        ));
+    let expected = report(XLAYER3_7_ISOLATION, DecodeOptions::DEFAULT).unwrap();
+    for threads in [1usize, 3, 12] {
+        for chunk in [1usize, 7] {
+            let rep = context(threads, 2)
+                .decode_frame_report_reader(
+                    ChunkedReader::new(XLAYER3_7_ISOLATION, &[chunk]),
+                    DecodeOptions::DEFAULT,
+                    common::picture_digest,
+                )
+                .unwrap();
+            assert_eq!(rep.frames.len(), expected.frames.len());
+            for (got, exp) in rep.frames.iter().zip(&expected.frames) {
+                assert_eq!(got.value, exp.value);
+            }
+            for (xlayer, sha) in [(3u8, SHA_ISO_X3), (7u8, SHA_ISO_X7)] {
+                let mut raw = Vec::new();
+                context(threads, 2)
+                    .decode_raw_reader(
+                        ChunkedReader::new(XLAYER3_7_ISOLATION, &[chunk]),
+                        xl_opts(xl_target(xlayer)),
+                        &mut raw,
+                    )
+                    .unwrap();
+                assert_eq!(sha256_hex(&raw), sha);
+            }
+        }
     }
-    let mut y4m_out = Vec::new();
-    context(1, 2)
-        .decode_y4m_bytes(
-            XLAYER3_7_ISOLATION,
-            DecodeOptions::default()
-                .with_y4m_frame_rate_override(Some(fps))
-                .with_extended_layer_selection(ExtendedLayerSelection::Target(
-                    ExtendedLayerId::from_bits(7),
-                )),
-            &mut y4m_out,
-        )
-        .unwrap();
-    assert!(y4m_out.starts_with(b"YUV4MPEG2 W96 H64 "));
+    let mut dec = Decoder::new(DecoderSettings::default()).unwrap();
+    for tu in &tus[..2] {
+        let _ = dec.send_data(tu, DataProps::default()).unwrap();
+        while dec.get_picture().unwrap().is_some() {}
+    }
+    dec.flush();
+    while dec.get_picture().unwrap().is_some() {}
+    let post_flush = stream_pictures(&mut dec, XLAYER3_7_ISOLATION).unwrap();
+    assert_eq!(post_flush.len(), 8);
+    assert_x3_x7(&post_flush, SHA_ISO_X3, SHA_ISO_X7);
 }
 
 #[test]
-fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
+fn negative_lcr_scope_leading_prefix_corruption_and_aggregate_bounds() {
+    let iso_units = temporal_units(XLAYER3_7_ISOLATION);
+    let tu0_obus = parse_annex_b_obus(&iso_units[0]).unwrap();
+    let mut leading = Vec::new();
+    for obu in &tu0_obus {
+        if obu.header.obu_type == ObuType::TemporalDelimiter
+            || obu.header.extended_layer_id.get() == 3
+        {
+            push_obu(&mut leading, obu.header, obu.payload);
+        }
+    }
+    let grain = tu0_obus
+        .iter()
+        .find(|o| o.header.obu_type == ObuType::FilmGrain)
+        .unwrap();
+    push_obu(&mut leading, grain.header, grain.payload);
+    let offset = parse_annex_b_obus(&leading).unwrap().last().unwrap().offset;
+    leading.extend_from_slice(XLAYER3_7_ISOLATION);
+    for layer in [3, 7] {
+        assert!(
+            matches!(
+                context(1, 1).decode_frame_report_bytes(&leading, xl_opts(xl_target(layer)), common::picture_digest),
+                Err(DecodeError::UnsupportedFeature { unsupported })
+                    if unsupported.reason() == "unexpected_leading_obu_after_key"
+                        && unsupported.byte_offset() == Some(offset)
+            ),
+            "selected layer {layer}"
+        );
+    }
+
     for invalid in [
-        ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(31)),
+        xl_target(31),
         ExtendedLayerSelection::OutputMask(0),
         ExtendedLayerSelection::OutputMask(1u32 << 31),
     ] {
         assert!(matches!(
-            DecodeContext::plan_bytes(
-                XLAYER3_7_ISOLATION,
-                DecodeOptions::default().with_extended_layer_selection(invalid),
-            ),
+            DecodeContext::plan_bytes(XLAYER3_7_ISOLATION, xl_opts(invalid)),
             Err(DecodeError::InvalidExtendedSelection { .. })
         ));
         assert!(matches!(
@@ -640,179 +554,128 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
             Err(DecodeError::InvalidExtendedSelection { .. })
         ));
     }
-    let mut missing_lcr = BitWriter::new();
-    for env in parse_annex_b_obus(XLAYER3_7_ISOLATION).unwrap() {
-        if env.header.obu_type == ObuType::LayerConfigurationRecord {
-            continue;
-        }
-        write_obu(&mut missing_lcr, env.header, env.payload);
-    }
-    assert!(matches!(
-        context(1, 2).decode_frame_report_bytes(
-            &missing_lcr.into_bytes(),
-            DecodeOptions::DEFAULT,
-            common::picture_digest
-        ),
-        Err(DecodeError::MalformedSource { .. })
-    ));
+
     let partial_lcr = write_global_lcr_annexb(1, 1 << 3, true);
-    let mut mismatched_lcr = BitWriter::new();
+    let (mut missing_lcr, mut mismatched_lcr) = (Vec::new(), Vec::new());
+    let (mut global_seq, mut bad_td, mut corrupted_x7) = (Vec::new(), Vec::new(), Vec::new());
     for env in parse_annex_b_obus(XLAYER3_7_ISOLATION).unwrap() {
         if env.header.obu_type == ObuType::LayerConfigurationRecord {
-            mismatched_lcr.write_le(&partial_lcr).unwrap();
+            mismatched_lcr.extend_from_slice(&partial_lcr);
         } else {
-            write_obu(&mut mismatched_lcr, env.header, env.payload);
+            push_obu(&mut missing_lcr, env.header, env.payload);
+            push_obu(&mut mismatched_lcr, env.header, env.payload);
         }
-    }
-    assert!(matches!(
-        context(1, 2).decode_frame_report_bytes(
-            &mismatched_lcr.into_bytes(),
-            DecodeOptions::DEFAULT,
-            common::picture_digest
-        ),
-        Err(DecodeError::MalformedSource { .. })
-    ));
-    let mut global_seq = BitWriter::new();
-    let mut bad_td = BitWriter::new();
-    for env in parse_annex_b_obus(XLAYER3_7_ISOLATION).unwrap() {
         let mut h_seq = env.header;
         if h_seq.obu_type == ObuType::SequenceHeader {
             h_seq.extended_layer_id = GLOBAL_XLAYER_ID;
         }
-        write_obu(&mut global_seq, h_seq, env.payload);
+        push_obu(&mut global_seq, h_seq, env.payload);
         let mut h_td = env.header;
         if h_td.obu_type == ObuType::TemporalDelimiter {
             h_td.has_header_extension = true;
-            h_td.extended_layer_id = ExtendedLayerId::from_bits(3);
+            h_td.extended_layer_id = xl(3);
             h_td.header_size_bytes = 2;
         }
-        write_obu(&mut bad_td, h_td, env.payload);
-    }
-    assert!(matches!(
-        DecodeContext::plan_bytes(&global_seq.into_bytes(), DecodeOptions::DEFAULT),
-        Err(DecodeError::UnsupportedStructure { .. })
-    ));
-    assert!(matches!(
-        DecodeContext::plan_bytes(&bad_td.into_bytes(), DecodeOptions::DEFAULT),
-        Err(DecodeError::UnsupportedStructure { .. })
-    ));
-    let mut corrupted_x7 = BitWriter::new();
-    for env in parse_annex_b_obus(XLAYER3_7_ISOLATION).unwrap() {
+        push_obu(&mut bad_td, h_td, env.payload);
         if env.header.obu_type == ObuType::RegularTileGroup
             && env.header.extended_layer_id.get() == 7
         {
-            let mut bad_payload = env.payload.to_vec();
-            let last = bad_payload.len() - 1;
-            let mid = bad_payload.len() / 2;
-            bad_payload[last] ^= 0xff;
-            if bad_payload.len() > 8 {
-                bad_payload[mid] ^= 0xa5;
+            let mut bad = env.payload.to_vec();
+            let len = bad.len();
+            bad[len - 1] ^= 0xff;
+            if len > 8 {
+                bad[len / 2] ^= 0xa5;
             }
-            write_obu(&mut corrupted_x7, env.header, &bad_payload);
+            push_obu(&mut corrupted_x7, env.header, &bad);
         } else {
-            write_obu(&mut corrupted_x7, env.header, env.payload);
+            push_obu(&mut corrupted_x7, env.header, env.payload);
         }
     }
-    let corrupted_x7_bytes = corrupted_x7.into_bytes();
-    let isolated_x3 = raw_via_context(
-        &corrupted_x7_bytes,
-        &DecodeOptions::default().with_extended_layer_selection(ExtendedLayerSelection::Target(
-            ExtendedLayerId::from_bits(3),
-        )),
+    for stream in [&missing_lcr, &mismatched_lcr] {
+        assert!(matches!(
+            report(stream, DecodeOptions::DEFAULT),
+            Err(DecodeError::MalformedSource { .. })
+        ));
+    }
+    for stream in [&global_seq, &bad_td] {
+        assert!(matches!(
+            DecodeContext::plan_bytes(stream, DecodeOptions::DEFAULT),
+            Err(DecodeError::UnsupportedStructure { .. })
+        ));
+    }
+    assert_eq!(
+        sha256_hex(&raw_via_context(&corrupted_x7, &xl_opts(xl_target(3)))),
+        SHA_ISO_X3
     );
-    assert_eq!(sha256_hex(&isolated_x3), SHA_ISO_X3);
-    assert!(
-        context(1, 2)
-            .decode_frame_report_bytes(
-                &corrupted_x7_bytes,
-                DecodeOptions::DEFAULT,
-                common::picture_digest
-            )
-            .is_err()
-    );
-    let budget_frames =
-        DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::Max(4));
-    assert!(
-        context(1, 2)
-            .decode_raw_bytes(
-                XLAYER3_7_ISOLATION,
-                DecodeOptions::new(budget_frames).with_extended_layer_selection(
-                    ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(3)),
-                ),
-                io::sink(),
-            )
-            .is_ok()
-    );
-    assert!(matches!(
-        context(1, 2).decode_frame_report_bytes(
+    assert!(report(&corrupted_x7, DecodeOptions::DEFAULT).is_err());
+
+    for (fixture, delay, limits) in [
+        (
             XLAYER3_7_ISOLATION,
-            DecodeOptions::new(budget_frames),
-            common::picture_digest
+            2usize,
+            DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::Max(4)),
         ),
-        Err(DecodeError::Limit { .. })
-    ));
-    let tight_ref_budget =
-        DecodeLimits::default().with_max_reference_store_bytes(DecodeLimitThreshold::Max(80_000));
-    assert!(
-        context(1, 1)
-            .decode_raw_bytes(
-                XLAYER3_7_10BIT,
-                DecodeOptions::new(tight_ref_budget).with_extended_layer_selection(
-                    ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(3)),
-                ),
-                io::sink(),
+        (
+            XLAYER3_7_10BIT,
+            1,
+            DecodeLimits::default()
+                .with_max_reference_store_bytes(DecodeLimitThreshold::Max(80_000)),
+        ),
+    ] {
+        let ctx = context(1, delay);
+        assert!(
+            ctx.decode_raw_bytes(
+                fixture,
+                DecodeOptions::new(limits).with_extended_layer_selection(xl_target(3)),
+                io::sink()
             )
             .is_ok()
-    );
-    assert!(matches!(
-        context(1, 1).decode_frame_report_bytes(
-            XLAYER3_7_10BIT,
-            DecodeOptions::new(tight_ref_budget),
-            common::picture_digest
-        ),
-        Err(DecodeError::Limit { .. })
-    ));
+        );
+        assert!(matches!(
+            ctx.decode_frame_report_bytes(
+                fixture,
+                DecodeOptions::new(limits),
+                common::picture_digest
+            ),
+            Err(DecodeError::Limit { .. })
+        ));
+    }
 }
 
 #[test]
-fn global_lcr_ids_must_agree_after_all_xlayer_activations() {
-    for split_references in [false, true] {
+fn global_and_local_lcr_parent_and_agreement_rules() {
+    for split_refs in [false, true] {
         let mut bytes = Vec::new();
         for (tu, unit) in temporal_units(XLAYER3_7_ISOLATION).iter().enumerate() {
-            for envelope in parse_annex_b_obus(unit).unwrap() {
-                let header = envelope.header;
-                if let PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(mut record)) =
-                    envelope.payload_status().unwrap()
-                    && let LayerConfigurationRecord::Global(global) = record.as_mut()
+            for env in parse_annex_b_obus(unit).unwrap() {
+                let hdr = env.header;
+                if let PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(mut rec)) =
+                    env.payload_status().unwrap()
+                    && let LayerConfigurationRecord::Global(global) = rec.as_mut()
                 {
-                    if split_references || tu < 2 {
-                        let mut obu = BitWriter::new();
-                        write_obu(&mut obu, header, envelope.payload);
-                        bytes.extend(obu.into_bytes());
+                    if split_refs || tu < 2 {
+                        push_obu(&mut bytes, hdr, env.payload);
                     }
-                    if split_references || tu >= 2 {
+                    if split_refs || tu >= 2 {
                         global.global_config_record_id = 2;
                         bytes.extend(rewrite_complete_annexb(
-                            header,
-                            &ParsedObu::LayerConfigurationRecord(record),
+                            hdr,
+                            &ParsedObu::LayerConfigurationRecord(rec),
                         ));
                     }
                     continue;
                 }
-                if (split_references && header.extended_layer_id.get() == 7
-                    || !split_references && tu >= 2)
-                    && let PayloadStatus::Parsed(ParsedObu::SequenceHeader(mut sequence)) =
-                        envelope.payload_status().unwrap()
+                if (split_refs && hdr.extended_layer_id.get() == 7 || !split_refs && tu >= 2)
+                    && let PayloadStatus::Parsed(ParsedObu::SequenceHeader(mut seq)) =
+                        env.payload_status().unwrap()
                 {
-                    sequence.general.seq_lcr_id = LcrId::from_bits(2);
+                    seq.general.seq_lcr_id = LcrId::from_bits(2);
                     bytes.extend(rewrite_complete_annexb(
-                        header,
-                        &ParsedObu::SequenceHeader(sequence),
+                        hdr,
+                        &ParsedObu::SequenceHeader(seq),
                     ));
                 } else {
-                    let mut obu = BitWriter::new();
-                    write_obu(&mut obu, header, envelope.payload);
-                    bytes.extend(obu.into_bytes());
+                    push_obu(&mut bytes, hdr, env.payload);
                 }
             }
         }
@@ -821,80 +684,48 @@ fn global_lcr_ids_must_agree_after_all_xlayer_activations() {
             DecodeOptions::default(),
             common::picture_digest,
         );
-        let streaming = stream_decode_with_settings(&bytes, &DecoderSettings::default());
-        if split_references {
-            for error in [batch.unwrap_err(), streaming.unwrap_err()] {
-                assert!(
-                    matches!(
-                        error,
-                        DecodeError::MalformedSource { ref issue }
-                            if issue.spec_section() == Some("6.8.2")
-                    ),
-                    "got {error:?}"
-                );
-            }
+        let streaming = decode_xl(&bytes, ExtendedLayerSelection::All);
+        if split_refs {
+            assert_malformed_sec(&batch.unwrap_err(), "6.8.2");
+            assert_malformed_sec(&streaming.unwrap_err(), "6.8.2");
         } else {
             assert_eq!(batch.unwrap().frames.len(), 8);
-            let pictures = streaming.unwrap();
-            assert_eq!(sha256_hex(&raw_for_xlayer(&pictures, 3)), SHA_ISO_X3);
-            assert_eq!(sha256_hex(&raw_for_xlayer(&pictures, 7)), SHA_ISO_X7);
+            assert_x3_x7(&streaming.unwrap(), SHA_ISO_X3, SHA_ISO_X7);
         }
     }
-}
 
-#[test]
-fn global_lcr_ids_must_include_the_parent_of_each_local_lcr() {
-    let mut bytes = BitWriter::new();
-    for envelope in parse_annex_b_obus(XLAYER3_7_LAYERED_MIXED).unwrap() {
-        let mut payload = envelope.payload.to_vec();
-        if envelope.header.obu_type == ObuType::LayerConfigurationRecord
-            && envelope.header.extended_layer_id.get() == 3
+    let mut bad_parent = Vec::new();
+    for env in parse_annex_b_obus(XLAYER3_7_LAYERED_MIXED).unwrap() {
+        let mut payload = env.payload.to_vec();
+        if env.header.obu_type == ObuType::LayerConfigurationRecord
+            && env.header.extended_layer_id.get() == 3
         {
             assert_eq!(payload[0], 0x24);
             payload[0] = 0x04;
         }
-        write_obu(&mut bytes, envelope.header, &payload);
+        push_obu(&mut bad_parent, env.header, &payload);
     }
-    let bytes = bytes.into_bytes();
-    let error = context(1, 2)
-        .decode_frame_report_bytes(&bytes, DecodeOptions::default(), common::picture_digest)
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            DecodeError::MalformedSource { ref issue }
-                if issue.spec_section() == Some("6.8.2")
-        ),
-        "got {error:?}"
+    assert_malformed_sec(
+        &report(&bad_parent, DecodeOptions::default()).unwrap_err(),
+        "6.8.2",
     );
-}
 
-#[test]
-fn filtered_local_lcr_peers_keep_the_common_parent_without_direct_activation() {
-    let bytes = include_bytes!(
-        "../../../tests/conformance/vectors/valid/syn-xlayer3-7-9-shared-global-parent.obu"
-    );
-    for (selection, expected_count) in [
+    let shared = fixture!("syn-xlayer3-7-9-shared-global-parent.obu");
+    for (sel, expected_count) in [
         (ExtendedLayerSelection::All, 12),
         (ExtendedLayerSelection::OutputMask((1 << 7) | (1 << 9)), 8),
     ] {
         let batch = context(3, 2)
-            .decode_frame_report_bytes(
-                bytes,
-                DecodeOptions::default().with_extended_layer_selection(selection),
-                common::picture_digest,
-            )
+            .decode_frame_report_bytes(shared, xl_opts(sel), common::picture_digest)
             .unwrap();
-        let streaming = stream_decode_with_settings(
-            bytes,
-            &DecoderSettings::default().with_extended_layer_selection(selection),
-        )
-        .unwrap();
-        assert_eq!(batch.frames.len(), expected_count);
-        assert_eq!(streaming.len(), expected_count);
+        let streaming = decode_xl(shared, sel).unwrap();
+        assert_eq!(
+            (batch.frames.len(), streaming.len()),
+            (expected_count, expected_count)
+        );
         assert_eq!(sha256_hex(&raw_for_xlayer(&streaming, 7)), SHA_ISO_X7);
         assert_eq!(sha256_hex(&raw_for_xlayer(&streaming, 9)), SHA_ISO_X7);
-        if selection == ExtendedLayerSelection::All {
+        if sel == ExtendedLayerSelection::All {
             assert_eq!(sha256_hex(&raw_for_xlayer(&streaming, 3)), SHA_ISO_X3);
         } else {
             assert!(raw_for_xlayer(&streaming, 3).is_empty());

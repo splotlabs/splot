@@ -11,6 +11,26 @@ const fn mv(row: i32, col: i32) -> MotionVector {
     MotionVector { row, col }
 }
 
+fn pcell(v: MotionVector, offset: i32) -> ProjectedTemporalMotionCell {
+    ProjectedTemporalMotionCell::new(true, v, offset)
+}
+
+const fn tip_pair(
+    past_ref: i8,
+    future_ref: i8,
+    past_offset: i32,
+    future_offset: i32,
+    ref_offset: i32,
+) -> TipReferencePair {
+    TipReferencePair {
+        past_ref,
+        future_ref,
+        past_offset,
+        future_offset,
+        ref_offset,
+    }
+}
+
 const fn proj_cfg(
     frame_size: (usize, usize),
     step: usize,
@@ -28,13 +48,35 @@ const fn proj_cfg(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn project_whole_temporal_motion_field(
+fn tmv_field(mr: usize, mc: usize, hints: &[Option<u32>]) -> TemporalMotionField {
+    TemporalMotionField::new_with_metadata(mr, mc, true, (mc * 4, mr * 4), hints).unwrap()
+}
+
+fn tmv_block(
+    (r, c, w, h): (usize, usize, usize, usize),
+    (mr, mc): (usize, usize),
+    oh: u32,
+    hints: [Option<u32>; 2],
+    mvs: [MotionVector; 2],
+    warp: [Option<[i32; 6]>; 2],
+) -> TemporalMotionBlock {
+    TemporalMotionBlock::new(r, c, w, h, mr, mc, oh, hints, mvs, warp)
+}
+
+fn set_cell(
+    field: &mut TemporalMotionField,
+    y: usize,
+    x: usize,
+    ref_indices: [u8; 2],
+    mvs: [CompressedTemporalMv; 2],
+) {
+    field.set_cell(y, x, TemporalMotionCell { ref_indices, mvs });
+}
+
+fn project_field(
     source: &TemporalMotionField,
-    source_order_hint: u32,
-    current_order_hint: u32,
-    (projection_step, tmvp_unit_size8): (usize, usize),
-    (source_ref, side, target_ref): (usize, usize, Option<usize>),
+    (src_oh, cur_oh): (u32, u32),
+    (src_ref, side, target_ref): (usize, usize, Option<usize>),
     ref_order_hints: &[Option<u32>],
     trajectories: Option<&mut TrajectoryState>,
     output: &mut ProjectedTemporalMotionField,
@@ -42,31 +84,71 @@ fn project_whole_temporal_motion_field(
     let Some(prepared) = TemporalProjectionSource::new(
         &source.metadata(),
         source.layout(),
-        source_order_hint,
-        current_order_hint,
-        source_ref,
+        src_oh,
+        cur_oh,
+        src_ref,
         side,
         target_ref,
         ref_order_hints,
     ) else {
         return;
     };
-    let height8 = output.height8;
+    let h8 = output.height8;
     let mut band = trajectories.and_then(TrajectoryState::whole_band);
-    if let Some(mut rows) = output.bands(height8.max(1)).next() {
-        crate::test_support::with_auto_backend!(backend => {
+    if let Some(mut rows) = output.bands(h8.max(1)).next() {
+        crate::test_support::with_auto_backend!(b => {
             project_temporal_motion_field(
-                backend,
-                &mut ChunkLanes::default(),
-                &prepared,
-                source,
-                0..height8,
-                (projection_step, tmvp_unit_size8),
-                band.as_mut().map(|b| (b, true)),
-                &mut rows,
+                b, &mut ChunkLanes::default(), &prepared, source, 0..h8, (1, 8),
+                band.as_mut().map(|b| (b, true)), &mut rows,
             );
         });
     }
+}
+
+fn ready_band(
+    layout: MotionFieldLayout,
+    meta: &TemporalMotionFieldMetadata,
+    idx: usize,
+) -> TemporalMotionBand {
+    let mut band = TemporalMotionBand::vacant(layout, meta);
+    band.reset(layout, meta, idx).unwrap();
+    band
+}
+
+fn project_empty_band(
+    plan: &TemporalBandPlan,
+    ctx: &TemporalMvContext,
+    idx: usize,
+) -> Result<(), crate::DecodeError> {
+    crate::test_support::with_auto_backend!(b => plan.project(b, ctx, idx, |_, _| None))
+}
+
+fn begin_banded(
+    ctx: &mut TemporalMvContext,
+    lay: MotionFieldLayout,
+    oh: u32,
+    traj: bool,
+    refs: &[u32],
+    state: &splot_core::headers::frame::ReferenceHeaderState,
+    (metas, layouts): (
+        &[Option<TemporalMotionFieldMetadata>],
+        &[Option<MotionFieldLayout>],
+    ),
+) -> TemporalBandPlan {
+    let sz = (lay.width8() * 8, lay.height8() * 8);
+    ctx.begin_banded_refresh(
+        lay,
+        oh,
+        proj_cfg(sz, 1, 8, traj),
+        refs,
+        state,
+        metas,
+        layouts,
+        None,
+        false,
+        false,
+    )
+    .unwrap()
 }
 
 fn tip_context(
@@ -143,8 +225,41 @@ fn tile_leaves(
 }
 
 fn divide_tip_average(value: i32, count: usize) -> i32 {
-    let weight = i64::from(TIP_AVERAGE_WEIGHTS[count]);
-    splot_recon::math::round2_signed(i64::from(value) * weight, 16) as i32
+    splot_recon::math::round2_signed(i64::from(value) * i64::from(TIP_AVERAGE_WEIGHTS[count]), 16)
+        as i32
+}
+
+fn for_each_tip_cell(
+    (h8, w8): (usize, usize),
+    unit: usize,
+    step: usize,
+    mut f: impl FnMut(usize, &[usize]),
+) {
+    for by in (0..h8).step_by(unit) {
+        let ey = (by + unit).min(h8);
+        for bx in (0..w8).step_by(unit) {
+            let ex = (bx + unit).min(w8);
+            for y8 in (by..ey).step_by(step) {
+                for x8 in (bx..ex).step_by(step) {
+                    let idx = y8 * w8 + x8;
+                    let mut nbs = [0usize; 4];
+                    let mut n = 0;
+                    for (ok, dst) in [
+                        (y8 >= by + step, idx.wrapping_sub(step * w8)),
+                        (x8 >= bx + step, idx.wrapping_sub(step)),
+                        (y8 + step < ey, idx + step * w8),
+                        (x8 + step < ex, idx + step),
+                    ] {
+                        if ok {
+                            nbs[n] = dst;
+                            n += 1;
+                        }
+                    }
+                    f(idx, &nbs[..n]);
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn reference_prepare_tip_field(
@@ -154,9 +269,9 @@ pub(super) fn reference_prepare_tip_field(
     unit: usize,
     fill_holes: bool,
 ) {
-    let (width8, height8) = (field.width8, field.height8);
+    let (w8, h8) = (field.width8, field.height8);
     for (index, cell) in field.cells.iter_mut().enumerate() {
-        *cell = if (index / width8).is_multiple_of(step) && (index % width8).is_multiple_of(step) {
+        *cell = if (index / w8).is_multiple_of(step) && (index % w8).is_multiple_of(step) {
             let projected = cell.valid.then(|| {
                 let v = project_tmvp_mv(cell.mv(), references.ref_offset, cell.ref_offset());
                 mv(
@@ -174,87 +289,41 @@ pub(super) fn reference_prepare_tip_field(
         };
     }
     if fill_holes {
-        let units = |range: usize| {
-            (0..range)
-                .step_by(unit)
-                .map(move |s| (s, (s + unit).min(range)))
-        };
-        for (by, ey) in units(height8) {
-            for (bx, ex) in units(width8) {
-                for y8 in (by..ey).step_by(step) {
-                    for x8 in (bx..ex).step_by(step) {
-                        let idx = y8 * width8 + x8;
-                        let src = field.cells[idx];
-                        let mut fill = |dst: usize| {
-                            if !field.cells[dst].valid {
-                                field.cells[dst] = src;
-                            }
-                        };
-                        if y8 >= by + step {
-                            fill(idx - step * width8);
-                        }
-                        if x8 >= bx + step {
-                            fill(idx - step);
-                        }
-                        if y8 + step < ey {
-                            fill(idx + step * width8);
-                        }
-                        if x8 + step < ex {
-                            fill(idx + step);
-                        }
-                    }
+        for_each_tip_cell((h8, w8), unit, step, |idx, nbs| {
+            let src = field.cells[idx];
+            for &dst in nbs {
+                if !field.cells[dst].valid {
+                    field.cells[dst] = src;
                 }
             }
-        }
+        });
         let filled = field.cells.clone();
-        for (by, ey) in units(height8) {
-            for (bx, ex) in units(width8) {
-                for y8 in (by..ey).step_by(step) {
-                    for x8 in (bx..ex).step_by(step) {
-                        let idx = y8 * width8 + x8;
-                        let mut nbrs = vec![idx];
-                        if y8 >= by + step {
-                            nbrs.push(idx - step * width8);
-                        }
-                        if x8 >= bx + step {
-                            nbrs.push(idx - step);
-                        }
-                        if y8 + step < ey {
-                            nbrs.push(idx + step * width8);
-                        }
-                        if x8 + step < ex {
-                            nbrs.push(idx + step);
-                        }
-                        let valid: Vec<_> = nbrs
-                            .iter()
-                            .map(|&i| filled[i])
-                            .filter(|c| c.valid)
-                            .collect();
-                        field.cells[idx] = if valid.is_empty() {
-                            ProjectedTemporalMotionCell::default()
-                        } else {
-                            let sr: i32 = valid.iter().map(|c| c.mv().row).sum();
-                            let sc: i32 = valid.iter().map(|c| c.mv().col).sum();
-                            ProjectedTemporalMotionCell::new(
-                                true,
-                                mv(
-                                    divide_tip_average(sr, valid.len()),
-                                    divide_tip_average(sc, valid.len()),
-                                ),
-                                filled[idx].ref_offset(),
-                            )
-                        };
-                    }
-                }
-            }
-        }
+        for_each_tip_cell((h8, w8), unit, step, |idx, nbs| {
+            let valid: Vec<_> = core::iter::once(idx)
+                .chain(nbs.iter().copied())
+                .map(|i| filled[i])
+                .filter(|c| c.valid)
+                .collect();
+            field.cells[idx] = if valid.is_empty() {
+                ProjectedTemporalMotionCell::default()
+            } else {
+                let sr: i32 = valid.iter().map(|c| c.mv().row).sum();
+                let sc: i32 = valid.iter().map(|c| c.mv().col).sum();
+                pcell(
+                    mv(
+                        divide_tip_average(sr, valid.len()),
+                        divide_tip_average(sc, valid.len()),
+                    ),
+                    filled[idx].ref_offset(),
+                )
+            };
+        });
     }
     if step == 2 {
         let anchors = field.cells.clone();
         for (i, dst) in field.cells.iter_mut().enumerate() {
-            let (y, x) = (i / width8, i % width8);
-            let (ay, ax) = (y & !1, x & !1);
-            let anchor = anchors[ay * width8 + ax];
+            let ((y, x), (ay, ax)) = ((i / w8, i % w8), ((i / w8) & !1, (i % w8) & !1));
+            let anchor = anchors[ay * w8 + ax];
             if (y, x) == (ay, ax) || !anchor.valid {
                 continue;
             }
@@ -263,14 +332,14 @@ pub(super) fn reference_prepare_tip_field(
                 for dx in (0..=2 * (x - ax)).step_by(2) {
                     let (ny, nx) = (ay + dy, ax + dx);
                     if (dy, dx) == (0, 0)
-                        || ny >= height8
-                        || nx >= width8
+                        || ny >= h8
+                        || nx >= w8
                         || ny / unit != ay / unit
                         || nx / unit != ax / unit
                     {
                         continue;
                     }
-                    let nb = anchors[ny * width8 + nx];
+                    let nb = anchors[ny * w8 + nx];
                     if nb.valid {
                         let v = project_tmvp_mv(nb.mv(), anchor.ref_offset(), nb.ref_offset());
                         sum.row += v.row.clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
@@ -281,11 +350,7 @@ pub(super) fn reference_prepare_tip_field(
             }
             let weight = (256 + count / 2) / count;
             let avg = |v: i32| splot_recon::math::round2_signed(i64::from(v * weight), 8) as i32;
-            *dst = ProjectedTemporalMotionCell::new(
-                true,
-                mv(avg(sum.row), avg(sum.col)),
-                anchor.ref_offset(),
-            );
+            *dst = pcell(mv(avg(sum.row), avg(sum.col)), anchor.ref_offset());
         }
     }
 }
@@ -345,15 +410,10 @@ fn layout_allocation_compression_and_warp_storage() {
         }
     }
     let params = [1 << 16, 0, 2 << 16, 3 << 10, 5 << 10, (1 << 16) - (7 << 10)];
-    let mut field =
-        TemporalMotionField::new_with_metadata(32, 32, true, (128, 128), &[Some(2)]).unwrap();
-    field.record_block(TemporalMotionBlock::new(
-        3,
-        5,
-        4,
-        4,
-        32,
-        32,
+    let mut field = tmv_field(32, 32, &[Some(2)]);
+    field.record_block(tmv_block(
+        (3, 5, 4, 4),
+        (32, 32),
         4,
         [Some(2), None],
         [MotionVector::ZERO; 2],
@@ -373,16 +433,12 @@ fn layout_allocation_compression_and_warp_storage() {
         .to_vec();
     assert_eq!(found, expected);
     assert_ne!(expected[0].2, expected[2].2);
+
     let layout = MotionFieldLayout::new(32, 32, 16).unwrap();
-    let mut band = TemporalMotionBand::vacant(layout, &field.metadata());
-    band.reset(layout, &field.metadata(), 1).unwrap();
-    band.record_blocks(&[TemporalMotionBlock::new(
-        15,
-        5,
-        4,
-        4,
-        32,
-        32,
+    let mut band = ready_band(layout, &field.metadata(), 1);
+    band.record_blocks(&[tmv_block(
+        (15, 5, 4, 4),
+        (32, 32),
         4,
         [Some(2), None],
         [MotionVector::ZERO; 2],
@@ -399,18 +455,16 @@ fn layout_allocation_compression_and_warp_storage() {
 
 #[test]
 fn bands_recycling_merging_and_slot_resolution() {
-    let mut field = TemporalMotionField::new(4, 4).unwrap();
-    field.set_reference_metadata(true, (16, 16), &[Some(0)]);
-    field.set_cell(
+    let mut field = tmv_field(4, 4, &[Some(0)]);
+    set_cell(
+        &mut field,
         0,
         0,
-        TemporalMotionCell {
-            ref_indices: [0, INVALID_TEMPORAL_REF],
-            mvs: [
-                CompressedTemporalMv { row: 1, col: 2 },
-                CompressedTemporalMv::ZERO,
-            ],
-        },
+        [0, INVALID_TEMPORAL_REF],
+        [
+            CompressedTemporalMv { row: 1, col: 2 },
+            CompressedTemporalMv::ZERO,
+        ],
     );
     let (layout, meta, expected) = (field.layout(), field.metadata(), field.cell(0, 0));
     let bands: Vec<_> = field
@@ -424,34 +478,26 @@ fn bands_recycling_merging_and_slot_resolution() {
         (rebuilt.row(0).unwrap().as_ptr(), rebuilt.cell(0, 0)),
         (first.row(0).unwrap().as_ptr(), expected)
     );
-    let clear = TemporalMotionBlock::new(
-        0,
-        0,
-        2,
-        2,
-        4,
-        4,
+    let clear = tmv_block(
+        (0, 0, 2, 2),
+        (4, 4),
         1,
         [None; 2],
         [MotionVector::ZERO; 2],
+        [None; 2],
+    );
+    let marked = tmv_block(
+        (0, 0, 2, 2),
+        (4, 4),
+        1,
+        [Some(0), None],
+        [mv(8, -12), MotionVector::ZERO],
         [None; 2],
     );
     first.record_blocks(&[]).unwrap();
     assert!(first.record_blocks(&[clear, clear]).is_err());
     drop(rebuilt);
     let addr = first.row(0).unwrap().as_ptr();
-    let marked = TemporalMotionBlock::new(
-        0,
-        0,
-        2,
-        2,
-        4,
-        4,
-        1,
-        [Some(0), None],
-        [mv(8, -12), MotionVector::ZERO],
-        [None; 2],
-    );
     first.record_blocks(&[clear, marked]).unwrap();
     assert_eq!(
         TemporalMotionCell::load(first.row(0).unwrap()[0])
@@ -462,11 +508,11 @@ fn bands_recycling_merging_and_slot_resolution() {
     first.record_blocks(&[marked, clear]).unwrap();
     assert_eq!(first.row(0).unwrap().as_ptr(), addr);
 
-    let l40 = MotionFieldLayout::new(40, 8, 16).unwrap();
-    let empty_meta = TemporalMotionField::empty().metadata();
-    let mut b40 = TemporalMotionBand::vacant(l40, &empty_meta);
-    b40.reset(l40, &empty_meta, 0).unwrap();
-    b40 = b40.into_shared();
+    let (l40, empty_meta) = (
+        MotionFieldLayout::new(40, 8, 16).unwrap(),
+        TemporalMotionField::empty().metadata(),
+    );
+    let mut b40 = ready_band(l40, &empty_meta, 0).into_shared();
     let a40 = b40.row(0).unwrap().as_ptr();
     for _ in 0..64 {
         let reader = b40.clone();
@@ -475,19 +521,15 @@ fn bands_recycling_merging_and_slot_resolution() {
         b40.reset(l40, &empty_meta, 0).unwrap();
         assert_eq!(b40.row(0).unwrap().as_ptr(), a40);
     }
-    let l16 = MotionFieldLayout::new(16, 16, 16).unwrap();
-    let m16 = TemporalMotionField::new_with_metadata(16, 16, true, (64, 64), &[Some(2)])
-        .unwrap()
-        .metadata();
-    let mut b16 = TemporalMotionBand::vacant(l16, &m16);
-    b16.reset(l16, &m16, 0).unwrap();
-    b16.record_blocks(&[TemporalMotionBlock::new(
-        0,
-        0,
-        16,
-        16,
-        16,
-        16,
+
+    let (l16, m16) = (
+        MotionFieldLayout::new(16, 16, 16).unwrap(),
+        tmv_field(16, 16, &[Some(2)]).metadata(),
+    );
+    let mut b16 = ready_band(l16, &m16, 0);
+    b16.record_blocks(&[tmv_block(
+        (0, 0, 16, 16),
+        (16, 16),
         4,
         [Some(2), None],
         [mv(8, -12), MotionVector::ZERO],
@@ -522,16 +564,10 @@ fn bands_recycling_merging_and_slot_resolution() {
         ([Some(3), Some(1)], [2, 0]),
         ([Some(u32::MAX), Some(1)], [0, RESTRICTED_TEMPORAL_REF]),
     ] {
-        let mut f =
-            TemporalMotionField::new_with_metadata(2, 2, true, (8, 8), &[Some(1), None, Some(3)])
-                .unwrap();
-        f.record_block(TemporalMotionBlock::new(
-            0,
-            0,
-            2,
-            2,
-            2,
-            2,
+        let mut f = tmv_field(2, 2, &[Some(1), None, Some(3)]);
+        f.record_block(tmv_block(
+            (0, 0, 2, 2),
+            (2, 2),
             4,
             block_hints,
             [mv(8, 16), mv(24, 32)],
@@ -540,13 +576,10 @@ fn bands_recycling_merging_and_slot_resolution() {
         assert_eq!(f.cell(0, 0).unwrap().ref_indices, exp);
     }
     for src_list in 0..2 {
-        let mut f = TemporalMotionField::new_with_metadata(2, 2, true, (8, 8), &[Some(7)]).unwrap();
+        let mut f = tmv_field(2, 2, &[Some(7)]);
         let (mut hints, mut mvs) = ([None; 2], [MotionVector::ZERO; 2]);
-        hints[src_list] = Some(7);
-        mvs[src_list] = mv(8, -12);
-        f.record_block(TemporalMotionBlock::new(
-            0, 0, 2, 2, 2, 2, 8, hints, mvs, [None; 2],
-        ));
+        (hints[src_list], mvs[src_list]) = (Some(7), mv(8, -12));
+        f.record_block(tmv_block((0, 0, 2, 2), (2, 2), 8, hints, mvs, [None; 2]));
         let c = f.cell(0, 0).unwrap();
         assert_eq!(
             (c.ref_indices, c.mvs.map(uncompress_tmvp_mv)),
@@ -559,21 +592,10 @@ fn bands_recycling_merging_and_slot_resolution() {
         ([Some(6), Some(3)], [Some(3), Some(6)]),
         ([Some(3), Some(6)], [Some(3), Some(6)]),
     ] {
-        let mut f = TemporalMotionField::new_with_metadata(
-            2,
-            2,
-            true,
-            (8, 8),
-            &[Some(1), Some(3), Some(5), Some(6)],
-        )
-        .unwrap();
-        f.record_block(TemporalMotionBlock::new(
-            0,
-            0,
-            2,
-            2,
-            2,
-            2,
+        let mut f = tmv_field(2, 2, &[Some(1), Some(3), Some(5), Some(6)]);
+        f.record_block(tmv_block(
+            (0, 0, 2, 2),
+            (2, 2),
             4,
             input,
             [mv(8, 16), mv(24, 32)],
@@ -584,17 +606,19 @@ fn bands_recycling_merging_and_slot_resolution() {
             c.ref_indices.map(|i| f.ref_order_hints[usize::from(i)]),
             exp
         );
-        let swapped = input != exp;
         assert_eq!(
             (
                 uncompress_tmvp_mv(c.mvs[0]).row,
                 uncompress_tmvp_mv(c.mvs[1]).row
             ),
-            if swapped { (24, 8) } else { (8, 24) }
+            if input != exp { (24, 8) } else { (8, 24) }
         );
     }
-    let f_hints = [Some(1), None, Some(3), Some(1), Some(6), None, Some(9)];
-    let raw = [1, 5, 3, 1, 6, 2, 9];
+
+    let (f_hints, raw) = (
+        [Some(1), None, Some(3), Some(1), Some(6), None, Some(9)],
+        [1, 5, 3, 1, 6, 2, 9],
+    );
     let lists = || (0..raw.len()).map(Some).chain([None]);
     let (near, far) = (mv(8, -24), mv(4096, 8));
     let mut specs = Vec::new();
@@ -610,14 +634,13 @@ fn bands_recycling_merging_and_slot_resolution() {
         .into_iter()
         .enumerate()
         .map(|(i, (h0, h1, mvs))| {
-            TemporalMotionBlock::new(0, i * 2, 2, 2, 2, mi_cols, 4, [h0, h1], mvs, [None; 2])
+            tmv_block((0, i * 2, 2, 2), (2, mi_cols), 4, [h0, h1], mvs, [None; 2])
         })
         .collect();
-    let mk_f = || {
-        TemporalMotionField::new_with_metadata(2, mi_cols, true, (mi_cols * 4, 8), &f_hints)
-            .unwrap()
-    };
-    let (mut per, mut carried) = (mk_f(), mk_f());
+    let (mut per, mut carried) = (
+        tmv_field(2, mi_cols, &f_hints),
+        tmv_field(2, mi_cols, &f_hints),
+    );
     for &b in &blocks {
         per.record_block(b);
     }
@@ -625,43 +648,40 @@ fn bands_recycling_merging_and_slot_resolution() {
     assert_eq!(carried, per);
 
     let hints = [Some(2), Some(6)];
-    let rec = |c, w, mvs| TemporalMotionBlock::new(0, c, w, 2, 4, 11, 4, hints, mvs, [None; 2]);
+    let rec = |c, w, mvs| tmv_block((0, c, w, 2), (4, 11), 4, hints, mvs, [None; 2]);
+    let (m_a, m_b) = (
+        [mv(8, -12), MotionVector::ZERO],
+        [MotionVector::ZERO, mv(8, -12)],
+    );
     let seq = [
-        rec(0, 2, [mv(8, -12), MotionVector::ZERO]),
-        rec(2, 2, [mv(8, -12), MotionVector::ZERO]),
-        rec(4, 2, [MotionVector::ZERO, mv(8, -12)]),
-        rec(6, 2, [MotionVector::ZERO, mv(8, -12)]),
-        rec(8, 2, [MotionVector::ZERO, mv(8, -12)]),
-        rec(10, 1, [MotionVector::ZERO, mv(8, -12)]),
+        rec(0, 2, m_a),
+        rec(2, 2, m_a),
+        rec(4, 2, m_b),
+        rec(6, 2, m_b),
+        rec(8, 2, m_b),
+        rec(10, 1, m_b),
     ];
     let mut merged = Vec::new();
     for b in seq {
         TemporalMotionBlock::push_merged(&mut merged, 0, b);
     }
     assert_eq!(merged.len(), 2);
-    let mut kept = vec![rec(0, 2, [mv(8, -12), MotionVector::ZERO])];
-    TemporalMotionBlock::push_merged(&mut kept, 1, rec(2, 2, [mv(8, -12), MotionVector::ZERO]));
-    TemporalMotionBlock::push_merged(&mut kept, 0, rec(4, 1, [mv(8, -12), MotionVector::ZERO]));
-    TemporalMotionBlock::push_merged(&mut kept, 0, rec(5, 2, [mv(8, -12), MotionVector::ZERO]));
+    let mut kept = vec![rec(0, 2, m_a)];
+    for (p, c, w) in [(1, 2, 2), (0, 4, 1), (0, 5, 2)] {
+        TemporalMotionBlock::push_merged(&mut kept, p, rec(c, w, m_a));
+    }
     assert_eq!(kept.len(), 3);
     let mk_m = |recs: &[TemporalMotionBlock]| {
-        let mut f = TemporalMotionField::new_with_metadata(4, 11, true, (44, 16), &hints).unwrap();
+        let mut f = tmv_field(4, 11, &hints);
         f.record_blocks(recs);
         f
     };
     assert_eq!(mk_m(&merged), mk_m(&seq));
 
-    let mk_w = || {
-        TemporalMotionField::new_with_metadata(11, 13, true, (52, 44), &[Some(1), Some(6)]).unwrap()
-    };
     let wb = |r, c, w, h| {
-        TemporalMotionBlock::new(
-            r,
-            c,
-            w,
-            h,
-            11,
-            13,
+        tmv_block(
+            (r, c, w, h),
+            (11, 13),
             4,
             [Some(1), Some(6)],
             [mv(8, -16), mv(-24, 40)],
@@ -669,7 +689,10 @@ fn bands_recycling_merging_and_slot_resolution() {
         )
     };
     for (r, c, w, h) in [(1, 3, 4, 6), (5, 7, 8, 8), (8, 10, 6, 4), (0, 0, 2, 2)] {
-        let (mut whole, mut split) = (mk_w(), mk_w());
+        let (mut whole, mut split) = (
+            tmv_field(11, 13, &[Some(1), Some(6)]),
+            tmv_field(11, 13, &[Some(1), Some(6)]),
+        );
         whole.record_block(wb(r, c, w, h));
         let subs: Vec<_> = (0..h)
             .step_by(2)
@@ -684,9 +707,10 @@ fn bands_recycling_merging_and_slot_resolution() {
     }
 
     let (mr, mc) = (32, 32);
-    let nf = || TemporalMotionField::new_with_metadata(mr, mc, true, (128, 128), &hints).unwrap();
-    let lay = MotionFieldLayout::new(mr, mc, 16).unwrap();
-    let m32 = nf().metadata();
+    let (lay, m32) = (
+        MotionFieldLayout::new(mr, mc, 16).unwrap(),
+        tmv_field(mr, mc, &hints).metadata(),
+    );
     for seed in 1..=6u64 {
         let mut st = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut next = |b: u32| xorshift(&mut st, u64::from(b)) as usize;
@@ -700,40 +724,24 @@ fn bands_recycling_merging_and_slot_resolution() {
             .into_iter()
             .map(|[r, c, h, w]| {
                 let inter = next(2) == 0;
-                let blk = if inter {
+                let (bh, mvs) = if inter {
                     let rmv =
                         |n: &mut dyn FnMut(u32) -> usize| mv(1 + n(255) as i32, -1 - n(255) as i32);
                     let sec = next(2) == 0;
-                    TemporalMotionBlock::new(
-                        r,
-                        c,
-                        w,
-                        h,
-                        mr,
-                        mc,
-                        4,
+                    (
                         [hints[0], hints[1].filter(|_| sec)],
                         [rmv(&mut next), rmv(&mut next)],
-                        [None; 2],
                     )
                 } else {
-                    TemporalMotionBlock::new(
-                        r,
-                        c,
-                        w,
-                        h,
-                        mr,
-                        mc,
-                        4,
-                        [None; 2],
-                        [MotionVector::ZERO; 2],
-                        [None; 2],
-                    )
+                    ([None; 2], [MotionVector::ZERO; 2])
                 };
-                (blk, inter || (r | c | w | h) & 1 != 0)
+                (
+                    tmv_block((r, c, w, h), (mr, mc), 4, bh, mvs, [None; 2]),
+                    inter || (r | c | w | h) & 1 != 0,
+                )
             })
             .collect();
-        if seed % 2 == 0 {
+        if seed.is_multiple_of(2) {
             for i in (1..recs.len()).rev() {
                 recs.swap(i, next(i as u32 + 1));
             }
@@ -741,17 +749,12 @@ fn bands_recycling_merging_and_slot_resolution() {
         let every: Vec<_> = recs.iter().map(|&(b, _)| b).collect();
         let kept: Vec<_> = recs.iter().filter_map(|&(b, k)| k.then_some(b)).collect();
         assert!(kept.len() < every.len());
-        let (mut f1, mut f2) = (nf(), nf());
+        let (mut f1, mut f2) = (tmv_field(mr, mc, &hints), tmv_field(mr, mc, &hints));
         f1.record_blocks(&every);
         f2.record_blocks(&kept);
         assert_eq!(f1.contiguous_cells(), f2.contiguous_cells());
         for bi in 0..lay.band_count() {
-            let (mut ba, mut bb) = (
-                TemporalMotionBand::vacant(lay, &m32),
-                TemporalMotionBand::vacant(lay, &m32),
-            );
-            ba.reset(lay, &m32, bi).unwrap();
-            bb.reset(lay, &m32, bi).unwrap();
+            let (mut ba, mut bb) = (ready_band(lay, &m32, bi), ready_band(lay, &m32, bi));
             ba.record_blocks(&every).unwrap();
             bb.record_blocks(&kept).unwrap();
             assert_eq!(ba.cells.cells(), bb.cells.cells());
@@ -761,14 +764,17 @@ fn bands_recycling_merging_and_slot_resolution() {
 
 #[test]
 fn spatial_derivation_tip_pairs_and_projection_rules() {
-    let mut cand = TrajectoryMotionField::new(2, 2).unwrap();
-    cand.set(0, 0, mv(-10, -192));
-    let mut dst0 = TrajectoryMotionField::new(2, 2).unwrap();
-    dst0.set(0, 0, mv(12, 240));
-    let mut dst1 = TrajectoryMotionField::new(2, 2).unwrap();
-    dst1.set(0, 0, mv(-8, 100));
+    let mk_traj = |v| {
+        let mut f = TrajectoryMotionField::new(2, 2).unwrap();
+        f.set(0, 0, v);
+        f
+    };
     let mut ctx = tip_context(4, vec![Some(0), Some(9), Some(6)], 2, 2);
-    ctx.trajectories = Some(TrajectoryState::from_fields(&[cand, dst0, dst1]));
+    ctx.trajectories = Some(TrajectoryState::from_fields(&[
+        mk_traj(mv(-10, -192)),
+        mk_traj(mv(12, 240)),
+        mk_traj(mv(-8, 100)),
+    ]));
     assert_eq!(
         ctx.derive_spatial_mv(1, 0, mv(-12, -67), 0, 0),
         Some(mv(10, 365))
@@ -783,8 +789,10 @@ fn spatial_derivation_tip_pairs_and_projection_rules() {
     );
 
     let st = ref_state(&[true; 3], &[3, u32::MAX, u32::MAX]);
-    let hints = reference_order_hints(&[0, 1, 2], &st);
-    let restricted = restricted_reference_mask(&[0, 1, 2], &st);
+    let (hints, restricted) = (
+        reference_order_hints(&[0, 1, 2], &st),
+        restricted_reference_mask(&[0, 1, 2], &st),
+    );
     assert_eq!(restricted, 0b110);
     assert_eq!(
         OrderHintMvContext::new(4, &hints, restricted).derive_spatial_mv(0, 2, mv(-80, 32)),
@@ -799,17 +807,11 @@ fn spatial_derivation_tip_pairs_and_projection_rules() {
         mv(MV_LIMIT, -MV_LIMIT)
     );
 
-    let tip_cases: &[(u32, &[Option<u32>], TipReferencePair)] = &[
+    for &(cur, rh, exp) in &[
         (
             10,
-            &[Some(6), Some(9), Some(12), Some(15)],
-            TipReferencePair {
-                past_ref: 1,
-                future_ref: 2,
-                past_offset: 1,
-                future_offset: -2,
-                ref_offset: 3,
-            },
+            &[Some(6), Some(9), Some(12), Some(15)][..],
+            tip_pair(1, 2, 1, -2, 3),
         ),
         (
             8,
@@ -822,38 +824,11 @@ fn spatial_derivation_tip_pairs_and_projection_rules() {
                 Some(4),
                 Some(3),
             ],
-            TipReferencePair {
-                past_ref: 1,
-                future_ref: 3,
-                past_offset: 1,
-                future_offset: -2,
-                ref_offset: 3,
-            },
+            tip_pair(1, 3, 1, -2, 3),
         ),
-        (
-            10,
-            &[Some(2), Some(6), Some(9)],
-            TipReferencePair {
-                past_ref: 2,
-                future_ref: 1,
-                past_offset: 1,
-                future_offset: 4,
-                ref_offset: 3,
-            },
-        ),
-        (
-            1,
-            &[Some(0), Some(3), Some(1)],
-            TipReferencePair {
-                past_ref: 0,
-                future_ref: 2,
-                past_offset: 1,
-                future_offset: 0,
-                ref_offset: 1,
-            },
-        ),
-    ];
-    for &(cur, rh, exp) in tip_cases {
+        (10, &[Some(2), Some(6), Some(9)], tip_pair(2, 1, 1, 4, 3)),
+        (1, &[Some(0), Some(3), Some(1)], tip_pair(0, 2, 1, 0, 1)),
+    ] {
         assert_eq!(
             tip_context(cur, rh.to_vec(), 4, 4).tip_reference_pair(),
             Some(exp)
@@ -884,34 +859,20 @@ fn spatial_derivation_tip_pairs_and_projection_rules() {
     let wide = mv(REFMVS_LIMIT + 1, -(REFMVS_LIMIT + 1));
     assert_eq!(project_tmvp_mv(wide, 31, 1), project_mv(wide, 31, 1));
 
-    let mut s_bwd =
-        TemporalMotionField::new_with_metadata(4, 4, true, (16, 16), &[Some(1)]).unwrap();
+    let mut s_bwd = tmv_field(4, 4, &[Some(1)]);
     for (x8, r) in [0, RESTRICTED_TEMPORAL_REF].into_iter().enumerate() {
-        s_bwd.set_cell(
+        set_cell(
+            &mut s_bwd,
             0,
             x8,
-            TemporalMotionCell {
-                ref_indices: [INVALID_TEMPORAL_REF, r],
-                mvs: [CompressedTemporalMv::ZERO, compress_tmvp_mv(mv(16, -8))],
-            },
+            [INVALID_TEMPORAL_REF, r],
+            [CompressedTemporalMv::ZERO, compress_tmvp_mv(mv(16, -8))],
         );
     }
     let mut out = ProjectedTemporalMotionField::new(4, 4).unwrap();
-    project_whole_temporal_motion_field(
-        &s_bwd,
-        1,
-        2,
-        (1, 8),
-        (0, 1, None),
-        &[Some(1)],
-        None,
-        &mut out,
-    );
+    project_field(&s_bwd, (1, 2), (0, 1, None), &[Some(1)], None, &mut out);
     for x8 in 0..2 {
-        assert_eq!(
-            out.cell(0, x8),
-            Some(ProjectedTemporalMotionCell::new(true, mv(-16, 8), 0))
-        );
+        assert_eq!(out.cell(0, x8), Some(pcell(mv(-16, 8), 0)));
     }
 
     let proj_dir = |threads| {
@@ -926,128 +887,82 @@ fn spatial_derivation_tip_pairs_and_projection_rules() {
                     &[Some(9)],
                 )
                 .unwrap();
-                src.set_cell(
+                set_cell(
+                    &mut src,
                     8,
                     26,
-                    TemporalMotionCell {
-                        ref_indices: [INVALID_TEMPORAL_REF, 0],
-                        mvs: [CompressedTemporalMv::ZERO, compress_tmvp_mv(mv(10, 232))],
-                    },
+                    [INVALID_TEMPORAL_REF, 0],
+                    [CompressedTemporalMv::ZERO, compress_tmvp_mv(mv(10, 232))],
                 );
                 let mut o = ProjectedTemporalMotionField::new(18, 56).unwrap();
-                project_whole_temporal_motion_field(
-                    &src,
-                    4,
-                    2,
-                    (1, 8),
-                    (0, 1, None),
-                    &[],
-                    None,
-                    &mut o,
-                );
+                project_field(&src, (4, 2), (0, 1, None), &[], None, &mut o);
                 o
             })
     };
     let o1 = proj_dir(1);
-    assert_eq!(
-        o1.cell(8, 25),
-        Some(ProjectedTemporalMotionCell::new(true, mv(-10, -232), 5))
-    );
+    assert_eq!(o1.cell(8, 25), Some(pcell(mv(-10, -232), 5)));
     assert!(!o1.cell(8, 27).unwrap().valid && o1 == proj_dir(4));
 
-    let mut s_z = TemporalMotionField::new_with_metadata(4, 4, true, (16, 16), &[Some(4)]).unwrap();
-    s_z.set_cell(
-        0,
-        0,
-        TemporalMotionCell {
-            ref_indices: [0, INVALID_TEMPORAL_REF],
-            mvs: [CompressedTemporalMv::ZERO; 2],
-        },
-    );
+    let mk_zero_src = |h| {
+        let mut s = tmv_field(4, 4, &[Some(h)]);
+        set_cell(
+            &mut s,
+            0,
+            0,
+            [0, INVALID_TEMPORAL_REF],
+            [CompressedTemporalMv::ZERO; 2],
+        );
+        s
+    };
     let mut o_z = ProjectedTemporalMotionField::new(4, 4).unwrap();
-    project_whole_temporal_motion_field(
-        &s_z,
-        4,
-        2,
-        (1, 8),
+    project_field(
+        &mk_zero_src(4),
+        (4, 2),
         (0, 0, None),
         &[Some(4)],
         None,
         &mut o_z,
     );
-    assert_eq!(
-        o_z.cell(0, 0),
-        Some(ProjectedTemporalMotionCell::new(
-            true,
-            MotionVector::ZERO,
-            0
-        ))
-    );
+    assert_eq!(o_z.cell(0, 0), Some(pcell(MotionVector::ZERO, 0)));
 
     let r_hints = reference_order_hints(&[0, 1], &ref_state(&[true, true], &[2, u32::MAX]));
-    let mut s_r = TemporalMotionField::new_with_metadata(4, 4, true, (16, 16), &r_hints).unwrap();
-    s_r.record_block(TemporalMotionBlock::new(
-        0,
-        0,
-        4,
-        4,
-        4,
-        4,
+    let mut s_r = tmv_field(4, 4, &r_hints);
+    s_r.record_block(tmv_block(
+        (0, 0, 4, 4),
+        (4, 4),
         8,
         [Some(u32::MAX), None],
         [mv(8, -16), MotionVector::ZERO],
         [None; 2],
     ));
     let mut o_r = ProjectedTemporalMotionField::new(4, 4).unwrap();
-    project_whole_temporal_motion_field(
+    project_field(
         &s_r,
-        8,
-        6,
-        (1, 8),
+        (8, 6),
         (0, 0, None),
         &[Some(2), Some(8)],
         None,
         &mut o_r,
     );
     for (y8, x8) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-        assert_eq!(
-            o_r.cell(y8, x8),
-            Some(ProjectedTemporalMotionCell::new(true, mv(8, -16), 0))
-        );
+        assert_eq!(o_r.cell(y8, x8), Some(pcell(mv(8, -16), 0)));
     }
 
-    let mk_src = |h| {
-        let mut s =
-            TemporalMotionField::new_with_metadata(4, 4, true, (16, 16), &[Some(h)]).unwrap();
-        s.set_cell(
-            0,
-            0,
-            TemporalMotionCell {
-                ref_indices: [0, INVALID_TEMPORAL_REF],
-                mvs: [CompressedTemporalMv::ZERO; 2],
-            },
-        );
-        s
-    };
     let rh = [Some(6), Some(6), Some(7), Some(4)];
     let repl = |target| {
         let mut tr = TrajectoryState::new((4, 4), 4, 1, 8).unwrap();
         let mut o = ProjectedTemporalMotionField::new(4, 4).unwrap();
-        project_whole_temporal_motion_field(
-            &mk_src(0),
-            4,
-            8,
-            (1, 8),
+        project_field(
+            &mk_zero_src(0),
+            (4, 8),
             (3, 0, None),
             &rh,
             Some(&mut tr),
             &mut o,
         );
-        project_whole_temporal_motion_field(
-            &mk_src(6),
-            7,
-            8,
-            (1, 8),
+        project_field(
+            &mk_zero_src(6),
+            (7, 8),
             (2, 0, target),
             &rh,
             Some(&mut tr),
@@ -1067,26 +982,19 @@ fn spatial_derivation_tip_pairs_and_projection_rules() {
     tr.whole_band()
         .unwrap()
         .observe_projection(0, Some(1), 54, 125, mv(64, -256), 1, 2, false);
-    let mut s_rej =
-        TemporalMotionField::new_with_metadata(112, 252, true, (1008, 448), &[Some(0)]).unwrap();
-    s_rej.record_block(TemporalMotionBlock::new(
-        110,
-        242,
-        2,
-        2,
-        112,
-        252,
+    let mut s_rej = tmv_field(112, 252, &[Some(0)]);
+    s_rej.record_block(tmv_block(
+        (110, 242, 2, 2),
+        (112, 252),
         4,
         [Some(0), None],
         [mv(36, -160), MotionVector::ZERO],
         [None; 2],
     ));
     let mut o_rej = ProjectedTemporalMotionField::new(112, 252).unwrap();
-    project_whole_temporal_motion_field(
+    project_field(
         &s_rej,
-        4,
-        5,
-        (1, 8),
+        (4, 5),
         (1, 1, None),
         &[Some(6), Some(4), None, None, None, Some(0)],
         Some(&mut tr),
@@ -1098,18 +1006,16 @@ fn spatial_derivation_tip_pairs_and_projection_rules() {
 
 #[test]
 fn sampling_gaps_unit_bounds_and_tip_edge_cases() {
-    let mut src = TemporalMotionField::new_with_metadata(8, 8, true, (32, 32), &[Some(0)]).unwrap();
+    let mut src = tmv_field(8, 8, &[Some(0)]);
     for x8 in 0..src.width8 {
-        src.set_cell(
+        set_cell(
+            &mut src,
             0,
             x8,
-            TemporalMotionCell {
-                ref_indices: [0, INVALID_TEMPORAL_REF],
-                mvs: [compress_tmvp_mv(mv(0, -64)), CompressedTemporalMv::ZERO],
-            },
+            [0, INVALID_TEMPORAL_REF],
+            [compress_tmvp_mv(mv(0, -64)), CompressedTemporalMv::ZERO],
         );
     }
-    let other = TemporalMotionField::new_with_metadata(8, 8, true, (32, 32), &[]).unwrap();
     let mut c2 = TemporalMvContext::from_references(
         (8, 8),
         2,
@@ -1117,7 +1023,7 @@ fn sampling_gaps_unit_bounds_and_tip_edge_cases() {
         &[0, 1],
         &[true, true],
         &[1, 3],
-        &[Some(Arc::new(src)), Some(Arc::new(other))],
+        &[Some(Arc::new(src)), Some(Arc::new(tmv_field(8, 8, &[])))],
     )
     .unwrap();
     assert!(c2.field.cell(0, 0).unwrap().valid && !c2.field.cell(0, 1).unwrap().valid);
@@ -1155,10 +1061,7 @@ fn sampling_gaps_unit_bounds_and_tip_edge_cases() {
         (1, 3, 5, 1, 2),
         (1, 4, -2048, 2047, 0),
     ] {
-        assert_eq!(
-            g_avg.field.cell(y, x),
-            Some(ProjectedTemporalMotionCell::new(true, mv(r, c), o))
-        );
+        assert_eq!(g_avg.field.cell(y, x), Some(pcell(mv(r, c), o)));
     }
     assert!(!g_avg.field.cell(2, 4).unwrap().valid);
 
@@ -1176,42 +1079,28 @@ fn sampling_gaps_unit_bounds_and_tip_edge_cases() {
     }
 
     let mut t_abs = tip_context(4, vec![Some(2), Some(6)], 2, 2);
-    t_abs.tip = Some(tip_projection(TipReferencePair {
-        past_ref: 0,
-        future_ref: 1,
-        past_offset: 2,
-        future_offset: -2,
-        ref_offset: 4,
-    }));
+    t_abs.tip = Some(tip_projection(tip_pair(0, 1, 2, -2, 4)));
     assert_eq!(t_abs.tip_candidate(0, 0, mv(3, -5)), Some([mv(3, -5); 2]));
     t_abs.field = ProjectedTemporalMotionField::default();
     assert_eq!(t_abs.tip_candidate(0, 0, mv(3, -5)), None);
 
-    let t_clamp = TemporalMvContext::with_tip_sample(
-        4,
-        4,
-        TipReferencePair {
-            past_ref: 0,
-            future_ref: 1,
-            past_offset: -1,
-            future_offset: 1,
-            ref_offset: 1,
-        },
-        1,
-        1,
-        mv(16, 32),
-    )
-    .unwrap();
+    let t_clamp =
+        TemporalMvContext::with_tip_sample(4, 4, tip_pair(0, 1, -1, 1, 1), 1, 1, mv(16, 32))
+            .unwrap();
     assert_eq!(
         t_clamp.tip_candidate(usize::MAX, usize::MAX, MotionVector::ZERO),
         t_clamp.tip_candidate(1, 1, MotionVector::ZERO)
     );
 
-    let mut t_fill = tip_context(10, vec![Some(8), Some(12)], 4, 4);
-    t_fill.field.set(0, 0, mv(8, -16), 4, true);
-    let r_fill = t_fill.tip_reference_pair().unwrap();
-    crate::test_support::with_auto_backend!(b => t_fill.prepare_tip(b, r_fill, 2, 2, false))
-        .unwrap();
+    let prep = |rh: [u32; 2], (mr, mc), (y, x, v, off), (step, unit, holes)| {
+        let mut t = tip_context(10, vec![Some(rh[0]), Some(rh[1])], mr, mc);
+        t.field.set(y, x, v, off, true);
+        let r = t.tip_reference_pair().unwrap();
+        crate::test_support::with_auto_backend!(b => t.prepare_tip(b, r, step, unit, holes))
+            .unwrap();
+        (t, r)
+    };
+    let (t_fill, r_fill) = prep([8, 12], (4, 4), (0, 0, mv(8, -16), 4), (2, 2, false));
     assert_eq!(t_fill.tip_references(), Some(r_fill));
     for y8 in 0..2 {
         for x8 in 0..2 {
@@ -1221,37 +1110,18 @@ fn sampling_gaps_unit_bounds_and_tip_edge_cases() {
             );
         }
     }
-
-    let mut t_sc = tip_context(10, vec![Some(6), Some(15)], 2, 2);
-    t_sc.field.set(0, 0, mv(-256, 256), 1, true);
-    let r_sc = t_sc.tip_reference_pair().unwrap();
-    crate::test_support::with_auto_backend!(b => t_sc.prepare_tip(b, r_sc, 1, 8, false)).unwrap();
+    let (t_sc, _) = prep([6, 15], (2, 2), (0, 0, mv(-256, 256), 1), (1, 8, false));
     assert_eq!(
         t_sc.field.cell(0, 0),
-        Some(ProjectedTemporalMotionCell::new(
-            true,
-            mv(-REFMVS_LIMIT, REFMVS_LIMIT),
-            9
-        ))
+        Some(pcell(mv(-REFMVS_LIMIT, REFMVS_LIMIT), 9))
     );
-
-    let mut t_hf = tip_context(10, vec![Some(8), Some(12)], 2, 32);
-    t_hf.field.set(0, 7, mv(8, -16), 4, true);
-    let r_hf = t_hf.tip_reference_pair().unwrap();
-    crate::test_support::with_auto_backend!(b => t_hf.prepare_tip(b, r_hf, 1, 8, true)).unwrap();
+    let (t_hf, _) = prep([8, 12], (2, 32), (0, 7, mv(8, -16), 4), (1, 8, true));
     assert_eq!(
         t_hf.tip_candidate(0, 8, MotionVector::ZERO),
         Some([MotionVector::ZERO; 2])
     );
-
-    let mut t_off = tip_context(10, vec![Some(6), Some(15)], 2, 32);
-    t_off.field.set(0, 14, mv(18, -36), 9, true);
-    let r_off = t_off.tip_reference_pair().unwrap();
-    crate::test_support::with_auto_backend!(b => t_off.prepare_tip(b, r_off, 2, 16, true)).unwrap();
-    assert_eq!(
-        t_off.field.cell(0, 11),
-        Some(ProjectedTemporalMotionCell::new(true, mv(18, -36), 9))
-    );
+    let (t_off, _) = prep([6, 15], (2, 32), (0, 14, mv(18, -36), 9), (2, 16, true));
+    assert_eq!(t_off.field.cell(0, 11), Some(pcell(mv(18, -36), 9)));
 
     let mut t_rst = tip_context(10, vec![Some(6), Some(15)], 4, 8);
     for y8 in 0..2 {
@@ -1288,8 +1158,7 @@ fn tip_preparation_matches_reference_across_wide_and_narrow_cases() {
         (2, 4),
     ];
     for case in 0..1200 {
-        let (step, unit) = units[case % units.len()];
-        let fill_holes = case % 3 != 0;
+        let ((step, unit), fill_holes) = (units[case % units.len()], !case.is_multiple_of(3));
         let density = [0, 100, 50, 90, 97][(case / 5) % 5];
         let (h8, w8) = (
             1 + xorshift(&mut state, 40) as usize,
@@ -1305,12 +1174,10 @@ fn tip_preparation_matches_reference_across_wide_and_narrow_cases() {
                 3 => xorshift(&mut state, 5000) as i32 - 2500,
                 _ => xorshift(&mut state, 65_535) as i32 - 32_767,
             };
-            let col = if shape == 2 {
-                [2047, -2047][xorshift(&mut state, 2) as usize]
-            } else if shape == 3 {
-                xorshift(&mut state, 65_535) as i32 - 32_767
-            } else {
-                xorshift(&mut state, 4095) as i32 - 2047
+            let col = match shape {
+                2 => [2047, -2047][xorshift(&mut state, 2) as usize],
+                3 => xorshift(&mut state, 65_535) as i32 - 32_767,
+                _ => xorshift(&mut state, 4095) as i32 - 2047,
             };
             let offset = if (case / 7).is_multiple_of(2) {
                 xorshift(&mut state, 40) as i32 - 4
@@ -1323,18 +1190,13 @@ fn tip_preparation_matches_reference_across_wide_and_narrow_cases() {
                 offset,
             );
         }
-        let refs = TipReferencePair {
-            past_ref: 0,
-            future_ref: 1,
-            past_offset: -1,
-            future_offset: 1,
-            ref_offset: [
-                xorshift(&mut state, 33) as i32 - 1,
-                31,
-                -31,
-                xorshift(&mut state, 80) as i32 - 40,
-            ][(case / 11) % 4],
-        };
+        let ref_offset = [
+            xorshift(&mut state, 33) as i32 - 1,
+            31,
+            -31,
+            xorshift(&mut state, 80) as i32 - 40,
+        ][(case / 11) % 4];
+        let refs = tip_pair(0, 1, -1, 1, ref_offset);
         let mut expected = field.clone();
         reference_prepare_tip_field(&mut expected, refs, step, unit, fill_holes);
         crate::test_support::with_auto_backend!(b => prepare_tip_field(b, &mut field, refs, step, unit, fill_holes)).unwrap();
@@ -1351,49 +1213,39 @@ fn refresh_banded_projection_and_pool_recycling() {
     let mut ctx =
         TemporalMvContext::from_references((16, 16), 0, cfg, &[0], &[false], &[u32::MAX], &[None])
             .unwrap();
-    let (fptr, tptr, pptr) = (
-        ctx.field.cells.as_ptr(),
-        ctx.trajectories.as_ref().unwrap().cells.as_ptr(),
-        ctx.trajectories
-            .as_ref()
-            .unwrap()
-            .scratch
-            .positions
-            .as_ptr(),
-    );
-    let parked = TemporalProjectionConfig {
-        enable_trajectory: false,
-        ..cfg
+    let ptrs = |c: &TemporalMvContext| {
+        let tr = c.trajectories.as_ref().unwrap();
+        (
+            c.field.cells.as_ptr(),
+            tr.cells.as_ptr(),
+            tr.scratch.positions.as_ptr(),
+        )
     };
-    let st = ref_state(&[false], &[u32::MAX]);
+    let orig_ptrs = ptrs(&ctx);
+    let (parked, st) = (
+        TemporalProjectionConfig {
+            enable_trajectory: false,
+            ..cfg
+        },
+        ref_state(&[false], &[u32::MAX]),
+    );
     for c in [parked, parked, cfg] {
         crate::test_support::with_auto_backend!(b => ctx.refresh_from_references(b, (16, 16), 1, c, &[0], &st, &[None])).unwrap();
         assert!(ctx.trajectories.is_some() || ctx.trajectory_scratch.is_some());
     }
-    let tr = ctx.trajectories.as_ref().unwrap();
-    assert_eq!(
-        (
-            ctx.field.cells.as_ptr(),
-            tr.cells.as_ptr(),
-            tr.scratch.positions.as_ptr()
-        ),
-        (fptr, tptr, pptr)
-    );
+    assert_eq!(ptrs(&ctx), orig_ptrs);
 
     let run_tr = |en| {
-        let mut s =
-            TemporalMotionField::new_with_metadata(8, 8, true, (32, 32), &[Some(1)]).unwrap();
+        let mut s = tmv_field(8, 8, &[Some(1)]);
         for x8 in 0..s.width8 {
-            s.set_cell(
+            set_cell(
+                &mut s,
                 1,
                 x8,
-                TemporalMotionCell {
-                    ref_indices: [0, INVALID_TEMPORAL_REF],
-                    mvs: [compress_tmvp_mv(mv(12, -40)), CompressedTemporalMv::ZERO],
-                },
+                [0, INVALID_TEMPORAL_REF],
+                [compress_tmvp_mv(mv(12, -40)), CompressedTemporalMv::ZERO],
             );
         }
-        let o = TemporalMotionField::new_with_metadata(8, 8, true, (32, 32), &[]).unwrap();
         TemporalMvContext::from_references(
             (8, 8),
             2,
@@ -1401,7 +1253,7 @@ fn refresh_banded_projection_and_pool_recycling() {
             &[0, 1],
             &[true, true],
             &[3, 1],
-            &[Some(Arc::new(s)), Some(Arc::new(o))],
+            &[Some(Arc::new(s)), Some(Arc::new(tmv_field(8, 8, &[])))],
         )
         .unwrap()
     };
@@ -1427,24 +1279,22 @@ fn refresh_banded_projection_and_pool_recycling() {
     ));
     assert!(crate::DecodeDiagnosticReport::from_decode_error(&err).is_none());
 
-    let mut bc = TemporalMvContext::empty();
-    let lay = MotionFieldLayout::new(64, 64, 16).unwrap();
+    let (mut bc, lay, s_true0) = (
+        TemporalMvContext::empty(),
+        MotionFieldLayout::new(64, 64, 16).unwrap(),
+        ref_state(&[true], &[0]),
+    );
     let mut addrs = Vec::new();
-    for it in 0..32 {
-        let plan = bc
-            .begin_banded_refresh(
-                lay,
-                1,
-                proj_cfg((256, 256), 1, 8, it % 2 == 0),
-                &[0],
-                &ref_state(&[true], &[0]),
-                &[None],
-                &[None],
-                None,
-                false,
-                false,
-            )
-            .unwrap();
+    for it in 0..32usize {
+        let plan = begin_banded(
+            &mut bc,
+            lay,
+            1,
+            it.is_multiple_of(2),
+            &[0],
+            &s_true0,
+            (&[None], &[None]),
+        );
         for idx in 0..plan.len() {
             assert!(
                 bc.banded.as_ref().unwrap().bands[idx]
@@ -1452,8 +1302,7 @@ fn refresh_banded_projection_and_pool_recycling() {
                     .get()
                     .is_none()
             );
-            crate::test_support::with_auto_backend!(b => plan.project(b, &bc, idx, |_, _| None))
-                .unwrap();
+            project_empty_band(&plan, &bc, idx).unwrap();
             let res = bc.banded.as_ref().unwrap().bands[idx]
                 .published
                 .get()
@@ -1480,20 +1329,15 @@ fn refresh_banded_projection_and_pool_recycling() {
     let s1 = TemporalMotionField::metadata_only(l_gate, true, (64, 256), &[Some(3)]);
     let metas = [Some(s0.metadata()), Some(s1.metadata())];
     let mut gc = TemporalMvContext::empty();
-    let gplan = gc
-        .begin_banded_refresh(
-            l_gate,
-            2,
-            proj_cfg((64, 256), 1, 8, false),
-            &[0, 1],
-            &ref_state(&[true, true], &[3, 1]),
-            &metas,
-            &[Some(l_gate), Some(l_gate)],
-            None,
-            false,
-            false,
-        )
-        .unwrap();
+    let gplan = begin_banded(
+        &mut gc,
+        l_gate,
+        2,
+        false,
+        &[0, 1],
+        &ref_state(&[true, true], &[3, 1]),
+        (&metas, &[Some(l_gate), Some(l_gate)]),
+    );
     let handles = [s0, s1].map(|f| {
         let h = MotionFieldHandle::pending_with_layout(l_gate);
         h.begin_bands(&f.metadata()).unwrap();
@@ -1520,43 +1364,26 @@ fn refresh_banded_projection_and_pool_recycling() {
 
     let buffers = crate::support::decode_buffers::DecodeBuffers::new();
     let pool = Arc::clone(buffers.temporal_cells());
-    let f1 = TemporalMotionField::new_with_metadata_in(
-        32,
-        32,
-        true,
-        (128, 128),
-        &[Some(1)],
-        Some(Arc::clone(&pool)),
-    )
-    .unwrap();
+    let mk_pooled = |h| {
+        TemporalMotionField::new_with_metadata_in(
+            32,
+            32,
+            true,
+            (128, 128),
+            &[Some(h)],
+            Some(Arc::clone(&pool)),
+        )
+        .unwrap()
+    };
+    let f1 = mk_pooled(1);
     let p_cross = f1.contiguous_cells().as_ptr();
     std::thread::spawn(move || drop(f1)).join().unwrap();
-    let f2 = TemporalMotionField::new_with_metadata_in(
-        32,
-        32,
-        true,
-        (128, 128),
-        &[Some(2)],
-        Some(Arc::clone(&pool)),
-    )
-    .unwrap();
+    let f2 = mk_pooled(2);
     assert_eq!(f2.contiguous_cells().as_ptr(), p_cross);
     drop(f2);
     pool.lock().clear();
 
-    let mut fields: Vec<_> = (0..8)
-        .map(|_| {
-            TemporalMotionField::new_with_metadata_in(
-                32,
-                32,
-                true,
-                (128, 128),
-                &[Some(1)],
-                Some(Arc::clone(&pool)),
-            )
-            .unwrap()
-        })
-        .collect();
+    let mut fields: Vec<_> = (0..8).map(|_| mk_pooled(1)).collect();
     let f_addrs: Vec<_> = fields
         .iter()
         .map(|f| f.contiguous_cells().as_ptr())
@@ -1565,8 +1392,8 @@ fn refresh_banded_projection_and_pool_recycling() {
         f.retire_bands();
     }
     for a in f_addrs.into_iter().rev() {
-        let recycled = pool.lock().pop().unwrap();
-        assert_eq!(recycled.as_ptr(), a);
+        let popped = pool.lock().pop().unwrap();
+        assert_eq!(popped.as_ptr(), a);
     }
     drop(fields);
     assert!(pool.lock().is_empty());
@@ -1574,21 +1401,8 @@ fn refresh_banded_projection_and_pool_recycling() {
     let l32 = MotionFieldLayout::new(32, 32, 16).unwrap();
     let mut rc = TemporalMvContext::empty();
     rc.set_decode_buffers(&buffers);
-    let rplan = rc
-        .begin_banded_refresh(
-            l32,
-            1,
-            proj_cfg((128, 128), 1, 8, true),
-            &[0],
-            &ref_state(&[true], &[0]),
-            &[None],
-            &[None],
-            None,
-            false,
-            false,
-        )
-        .unwrap();
-    crate::test_support::with_auto_backend!(b => rplan.project(b, &rc, 0, |_, _| None)).unwrap();
+    let rplan = begin_banded(&mut rc, l32, 1, true, &[0], &s_true0, (&[None], &[None]));
+    project_empty_band(&rplan, &rc, 0).unwrap();
     let g = rc.acquire_band_trajectories(0);
     assert!(g.view().band_trajectories().is_some());
     g.retain();
@@ -1601,7 +1415,7 @@ fn refresh_banded_projection_and_pool_recycling() {
             .band_trajectories()
             .is_none()
     );
-    crate::test_support::with_auto_backend!(b => rplan.project(b, &rc, 1, |_, _| None)).unwrap();
+    project_empty_band(&rplan, &rc, 1).unwrap();
     assert_eq!(
         rc.acquire_band_trajectories(1)
             .view()
@@ -1616,45 +1430,27 @@ fn refresh_banded_projection_and_pool_recycling() {
     ec.set_decode_buffers(&err_bufs);
     let e0 = TemporalMotionField::metadata_only(l32, true, (128, 128), &[Some(1)]);
     let e1 = TemporalMotionField::metadata_only(l32, true, (128, 128), &[Some(3)]);
-    let eplan = ec
-        .begin_banded_refresh(
-            l32,
-            2,
-            proj_cfg((128, 128), 1, 8, true),
-            &[0, 1],
-            &ref_state(&[true, true], &[3, 1]),
+    let eplan = begin_banded(
+        &mut ec,
+        l32,
+        2,
+        true,
+        &[0, 1],
+        &ref_state(&[true, true], &[3, 1]),
+        (
             &[Some(e0.metadata()), Some(e1.metadata())],
             &[Some(l32), Some(l32)],
-            None,
-            false,
-            false,
-        )
-        .unwrap();
-    assert!(
-        crate::test_support::with_auto_backend!(b => eplan.project(b, &ec, 0, |_, _| None))
-            .is_err()
+        ),
     );
+    assert!(project_empty_band(&eplan, &ec, 0).is_err());
     assert!(
         err_bufs.take_trajectory_fields().is_some()
             && err_bufs.take_trajectory_scratch().positions.capacity() > 0
     );
 
     let mut nc = TemporalMvContext::empty();
-    let nplan = nc
-        .begin_banded_refresh(
-            l32,
-            1,
-            proj_cfg((128, 128), 1, 8, false),
-            &[0],
-            &ref_state(&[true], &[0]),
-            &[None],
-            &[None],
-            None,
-            false,
-            false,
-        )
-        .unwrap();
-    crate::test_support::with_auto_backend!(b => nplan.project(b, &nc, 0, |_, _| None)).unwrap();
+    let nplan = begin_banded(&mut nc, l32, 1, false, &[0], &s_true0, (&[None], &[None]));
+    project_empty_band(&nplan, &nc, 0).unwrap();
     let ng = nc.acquire_band_trajectories(0);
     assert!(
         matches!(ng.view().trajectories, TrajectoryView::None)
@@ -1666,16 +1462,13 @@ fn refresh_banded_projection_and_pool_recycling() {
     scratch.reset(32, 2).unwrap();
     let (fl, fc) = (scratch.positions.len(), scratch.positions.capacity());
     assert_eq!(fl, 64);
-    scratch.reset(8, 2).unwrap();
-    assert_eq!(
-        (scratch.positions.len(), scratch.positions.capacity()),
-        (fl, fc)
-    );
-    scratch.reset(32, 2).unwrap();
-    assert_eq!(
-        (scratch.positions.len(), scratch.positions.capacity()),
-        (fl, fc)
-    );
+    for len in [8, 32] {
+        scratch.reset(len, 2).unwrap();
+        assert_eq!(
+            (scratch.positions.len(), scratch.positions.capacity()),
+            (fl, fc)
+        );
+    }
     let mut ob = OwnedTrajectoryBand::new(8, 2, 1, 1, 1, 1, 8, None, &mut scratch).unwrap();
     let bv = ob.as_band();
     assert!(bv.position_slots_len() == 8 && bv.slot(1, 0) >= bv.position_slots_len());

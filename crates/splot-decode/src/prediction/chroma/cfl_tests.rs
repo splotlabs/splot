@@ -44,9 +44,8 @@ fn randomise<T: ReconSample>(frame: &mut CurrentFrameWorkspace<T>, st: &mut u64,
                 } else {
                     (x * 3 + y * 5 + lcg(st) % 9) % (max + 1)
                 };
-                frame
-                    .set_reconstructed_sample(plane, x, y, T::try_from_u16(s as u16).unwrap())
-                    .unwrap();
+                let sample = T::try_from_u16(s as u16).unwrap();
+                frame.set_reconstructed_sample(plane, x, y, sample).unwrap();
             }
         }
     }
@@ -61,27 +60,27 @@ fn scalar_models<T: ReconSample>(
     derive: bool,
 ) -> (i32, (i32, i32)) {
     let (w, h) = (block.width, block.height);
-    let step_of = |n: usize| if n > 32 { 2 } else { 1 };
+    let step = |n: usize| if n > 32 { 2 } else { 1 };
     let sum_i16 = |e: &[i16]| {
         e.iter()
-            .step_by(step_of(e.len()))
+            .step_by(step(e.len()))
             .map(|&v| v as u32)
             .sum::<u32>()
     };
     let sum_t = |e: &[T]| {
         e.iter()
-            .step_by(step_of(e.len()))
+            .step_by(step(e.len()))
             .map(|v| u32::from(v.to_u16()))
             .sum::<u32>()
     };
     let (mut lsum, mut cnt) = (0, 0);
     if nbrs.has_above() && block.y > 0 {
         lsum += sum_i16(&edges.above[..w]);
-        cnt += (w / step_of(w)) as u32;
+        cnt += (w / step(w)) as u32;
     }
     if nbrs.has_left() && block.x > 0 {
         lsum += sum_i16(&edges.left[..h]);
-        cnt += (h / step_of(h)) as u32;
+        cnt += (h / step(h)) as u32;
     }
     let bits = block.bit_depth.bits();
     let avg = if cnt == 0 {
@@ -111,8 +110,8 @@ fn scalar_models<T: ReconSample>(
         if num == 0 {
             continue;
         }
-        let (samples, step) = (samples.unwrap(), len / num);
-        for i in (step / 2..len).step_by(step) {
+        let (samples, st) = (samples.unwrap(), len / num);
+        for i in (st / 2..len).step_by(st) {
             let (x, y) = (i32::from(luma[i] >> 3), i32::from(samples[i].to_u16()));
             (sx, sxx, sy, sxy) = (sx + x, sxx + x * x, sy + y, sxy + x * y);
         }
@@ -148,8 +147,10 @@ fn check_cfl_predict_pair<T: ReconSample>(max: i32, st: &mut u64) {
     let mut outs = strides.map(|s| vec![T::try_from_u16(7).unwrap(); s * h]);
     let [u, v] = &mut outs;
     crate::test_support::with_auto_backend!(backend => {
-        cfl_predict_pair(backend, models, &luma, w, [(u.as_mut_slice(), strides[0]), (v.as_mut_slice(), strides[1])])
-    }).unwrap();
+        let dst = [(u.as_mut_slice(), strides[0]), (v.as_mut_slice(), strides[1])];
+        cfl_predict_pair(backend, models, &luma, w, dst)
+    })
+    .unwrap();
     for ((out, m), s) in outs.iter().zip(models).zip(strides) {
         for (i, &got) in out.iter().enumerate() {
             let exp = if i % s < w {
@@ -162,6 +163,35 @@ fn check_cfl_predict_pair<T: ReconSample>(max: i32, st: &mut u64) {
     }
 }
 
+fn recon_cfl<T: ReconSample>(
+    frame: &mut CurrentFrameWorkspace<T>,
+    scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
+    params: CflParams,
+    filter: u8,
+    bd: BitDepth,
+) {
+    let blk = zero_block();
+    reconstruct_general_intra_chroma_cfl_pair_into(
+        crate::test_support::test_backend(),
+        scratch,
+        frame,
+        blk.view(&[]),
+        blk.view(&[]),
+        8,
+        8,
+        3,
+        3,
+        0,
+        params,
+        filter,
+        16,
+        interior(),
+        interior(),
+        bd,
+    )
+    .unwrap();
+}
+
 #[test]
 fn cfl_predict_pairs_gather_models_and_mhccp_match_oracle() {
     let mut st = 0x9a12;
@@ -170,7 +200,6 @@ fn cfl_predict_pairs_gather_models_and_mhccp_match_oracle() {
         check_cfl_predict_pair::<u16>(255, &mut st);
         check_cfl_predict_pair::<u16>(1023, &mut st);
     }
-    let blk = zero_block();
     let backend = crate::test_support::test_backend();
     for fmt in [
         PixelFormat::Yuv420,
@@ -197,50 +226,20 @@ fn cfl_predict_pairs_gather_models_and_mhccp_match_oracle() {
             },
         ] {
             for f in 0..3 {
-                reconstruct_general_intra_chroma_cfl_pair_into(
-                    backend,
-                    &mut scratch,
-                    &mut frame,
-                    blk.view(&[]),
-                    blk.view(&[]),
-                    8,
-                    8,
-                    3,
-                    3,
-                    0,
-                    params,
-                    f,
-                    16,
-                    interior(),
-                    interior(),
-                    BitDepth::Eight,
-                )
-                .unwrap();
+                recon_cfl(&mut frame, &mut scratch, params, f, BitDepth::Eight);
             }
         }
     }
     let mut f10 = workspace_of::<u16>(PixelFormat::Yuv420, BitDepth::Ten, 64, 64);
     randomise(&mut f10, &mut st, 1023);
     let mut s10 = crate::pipeline::general_intra::GeneralIntraReconScratch::default();
-    reconstruct_general_intra_chroma_cfl_pair_into(
-        backend,
-        &mut s10,
+    recon_cfl(
         &mut f10,
-        blk.view(&[]),
-        blk.view(&[]),
-        8,
-        8,
-        3,
-        3,
-        0,
+        &mut s10,
         CflParams::DerivedAlpha,
         1,
-        16,
-        interior(),
-        interior(),
         BitDepth::Ten,
-    )
-    .unwrap();
+    );
 
     let mut edges = CflLumaEdges::default();
     for (i, dst) in edges.above.iter_mut().chain(&mut edges.left).enumerate() {
@@ -254,16 +253,10 @@ fn cfl_predict_pairs_gather_models_and_mhccp_match_oracle() {
         edges.average_q3(backend, block, interior()).unwrap(),
         want_avg
     );
+    let s = Some([line.as_slice()]);
     assert_eq!(
         edges
-            .chroma_models(
-                backend,
-                Some([line.as_slice()]),
-                Some([line.as_slice()]),
-                block,
-                interior(),
-                true
-            )
+            .chroma_models(backend, s, s, block, interior(), true)
             .unwrap(),
         [want_model]
     );
@@ -293,9 +286,9 @@ mod prediction_fixtures {
             fixture,
             &mut outputs,
             |outputs| {
-                run(outputs.each_mut().map(|output| {
-                    let len = output.len();
-                    &mut output[1..len - 1]
+                run(outputs.each_mut().map(|o| {
+                    let len = o.len();
+                    &mut o[1..len - 1]
                 }));
             },
             |outputs, ()| {
@@ -310,8 +303,28 @@ mod prediction_fixtures {
         );
     }
 
-    pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), max: i32) {
-        let backend = resolved.backend();
+    fn mk_fix<'a>(
+        (policy, resolved): (SimdPolicy, ResolvedBackend),
+        workload_id: &'a str,
+        descriptor: &'a str,
+        input_fingerprint: u64,
+        implementation: &'a str,
+        source: KernelSource<'a>,
+    ) -> Fixture<'a> {
+        Fixture {
+            workload_id,
+            descriptor,
+            input_fingerprint,
+            requested_policy: policy.as_str(),
+            resolved_backend: resolved.name(),
+            implementation,
+            source,
+            production_dispatch: false,
+        }
+    }
+
+    pub(super) fn run<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), max: i32) {
+        let backend = selection.1.backend();
         let isa = backend.kind().as_str();
         let sample_type = T::TYPE_NAME;
         for (width, height, alpha_mode) in [
@@ -332,35 +345,34 @@ mod prediction_fixtures {
                 [max / 2, alphas[0], max * 4, max],
                 [max / 3, alphas[1], max * 4, max],
             ];
-            let stride = width + 3;
+            let (stride, len) = (width + 3, (width + 3) * height + 2);
             let luma: Vec<_> = (0..width * height)
                 .map(|i| ((i * 197) as i32 % (8 * max)) as i16)
                 .collect();
             let guard = T::try_from_u16(GUARD).unwrap();
-            let len = stride * height + 2;
             let reference = models.map(|model| {
-                let mut output = vec![GUARD; len];
-                for (dst, src) in output[1..]
+                let mut out = vec![GUARD; len];
+                for (dst, src) in out[1..]
                     .chunks_exact_mut(stride)
                     .zip(luma.chunks_exact(width))
                 {
-                    for (value, input) in dst[..width].iter_mut().zip(src) {
-                        *value = cfl_predict(model, i32::from(*input)) as u16;
+                    for (v, &inp) in dst[..width].iter_mut().zip(src) {
+                        *v = cfl_predict(model, i32::from(inp)) as u16;
                     }
                 }
-                output
+                out
             });
-            let initial = reference.each_ref().map(|reference| {
-                let mut output = vec![guard; len];
-                for (dst, want) in output[1..]
+            let initial = reference.each_ref().map(|r| {
+                let mut out = vec![guard; len];
+                let rows = out[1..]
                     .chunks_exact_mut(stride)
-                    .zip(reference[1..].chunks_exact(stride))
-                {
-                    for (value, &want) in dst[..width].iter_mut().zip(want) {
-                        *value = T::try_from_u16(want ^ 1).unwrap();
+                    .zip(r[1..].chunks_exact(stride));
+                for (dst, want) in rows {
+                    for (v, &w) in dst[..width].iter_mut().zip(want) {
+                        *v = T::try_from_u16(w ^ 1).unwrap();
                     }
                 }
-                output
+                out
             });
             let shape = format!("{width}x{height}{alpha_mode}");
             let layout = format!(
@@ -368,6 +380,13 @@ mod prediction_fixtures {
                 size_of::<T>(),
                 (max as u32).count_ones()
             );
+            let fp = |desc: &str| {
+                fingerprint(
+                    desc.bytes()
+                        .chain(luma.iter().flat_map(|x| x.to_le_bytes())),
+                )
+            };
+
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             let selected = cfl_native_token_single::<T>(backend, models[0], luma.len());
             #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -377,40 +396,27 @@ mod prediction_fixtures {
                 r#"{{"version":1,"operation":"cfl-single","parity":true,{layout},"model":{:?}}}"#,
                 models[0]
             );
-            let input_fingerprint = fingerprint(
-                descriptor
-                    .bytes()
-                    .chain(luma.iter().flat_map(|x| x.to_le_bytes())),
-            );
+            let input_fp = fp(&descriptor);
             let single = |label: &str, use_native: bool| {
                 let (kind, source) = if use_native {
                     ("native", KernelSource::NativeSimd(isa))
                 } else {
-                    ("rows", KernelSource::generic(backend.kind().as_str()))
+                    ("rows", KernelSource::generic(isa))
                 };
-                let implementation = format!("cfl.single.{sample_type}.{kind}.{isa}");
-                let fixture = Fixture {
-                    workload_id: &workload,
-                    descriptor: &descriptor,
-                    input_fingerprint,
-                    requested_policy: policy.as_str(),
-                    resolved_backend: resolved.name(),
-                    implementation: &implementation,
-                    source,
-                    production_dispatch: false,
-                };
+                let imp = format!("cfl.single.{sample_type}.{kind}.{isa}");
+                let fixture = mk_fix(selection, &workload, &descriptor, input_fp, &imp, source);
                 let mut output = initial[0].clone();
                 let want: [&[u16]; 1] = [&reference[0]];
                 if !use_native {
                     splot_core::with_simd!(backend, simd => {
                         if let Some(out) = T::u16_slice_mut(&mut output) {
-                            check(label, &fixture, [out], want, |[out]| {
-                                cfl_predict_rows(simd, models[0], &luma, width, out, stride);
+                            check(label, &fixture, [out], want, |[o]| {
+                                cfl_predict_rows(simd, models[0], &luma, width, o, stride);
                             });
                         } else {
                             let out = T::u8_slice_mut(&mut output).unwrap();
-                            check(label, &fixture, [out], want, |[out]| {
-                                cfl_predict_rows(simd, models[0], &luma, width, out, stride);
+                            check(label, &fixture, [out], want, |[o]| {
+                                cfl_predict_rows(simd, models[0], &luma, width, o, stride);
                             });
                         }
                     });
@@ -418,13 +424,13 @@ mod prediction_fixtures {
                     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                     if let Some(token) = selected {
                         if let Some(out) = T::u16_slice_mut(&mut output) {
-                            check(label, &fixture, [out], want, |[out]| {
-                                cfl_predict_u16(token, models[0], &luma, width, out, stride);
+                            check(label, &fixture, [out], want, |[o]| {
+                                cfl_predict_u16(token, models[0], &luma, width, o, stride);
                             });
                         } else {
                             let out = T::u8_slice_mut(&mut output).unwrap();
-                            check(label, &fixture, [out], want, |[out]| {
-                                cfl_predict_u8(token, models[0], &luma, width, out, stride);
+                            check(label, &fixture, [out], want, |[o]| {
+                                cfl_predict_u8(token, models[0], &luma, width, o, stride);
                             });
                         }
                     }
@@ -434,6 +440,7 @@ mod prediction_fixtures {
             if selected.is_some() {
                 single(&format!("{workload}/rows"), false);
             }
+
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             let selected_pair = cfl_native_token_pair::<T>(
                 backend,
@@ -449,28 +456,15 @@ mod prediction_fixtures {
             let descriptor = format!(
                 r#"{{"version":1,"operation":"cfl-pair","parity":true,{layout},"models":{models:?}}}"#
             );
-            let input_fingerprint = fingerprint(
-                descriptor
-                    .bytes()
-                    .chain(luma.iter().flat_map(|x| x.to_le_bytes())),
-            );
+            let input_fp = fp(&descriptor);
             let pair = |label: &str, use_native: bool| {
                 let (kind, source) = if use_native {
                     ("native", KernelSource::NativeSimd(isa))
                 } else {
                     ("two-blocks", KernelSource::Composite)
                 };
-                let implementation = format!("cfl.pair.{sample_type}.{kind}.{isa}");
-                let fixture = Fixture {
-                    workload_id: &workload,
-                    descriptor: &descriptor,
-                    input_fingerprint,
-                    requested_policy: policy.as_str(),
-                    resolved_backend: resolved.name(),
-                    implementation: &implementation,
-                    source,
-                    production_dispatch: false,
-                };
+                let imp = format!("cfl.pair.{sample_type}.{kind}.{isa}");
+                let fixture = mk_fix(selection, &workload, &descriptor, input_fp, &imp, source);
                 let [mut u, mut v] = initial.clone();
                 let want = reference.each_ref().map(Vec::as_slice);
                 if !use_native {
@@ -488,8 +482,8 @@ mod prediction_fixtures {
                                 cfl_predict_pair_u16(token, models, &luma, width, out, [stride; 2]);
                             });
                         } else {
-                            let outputs = [&mut u, &mut v].map(|o| T::u8_slice_mut(o).unwrap());
-                            check(label, &fixture, outputs, want, |out| {
+                            let outs = [&mut u, &mut v].map(|o| T::u8_slice_mut(o).unwrap());
+                            check(label, &fixture, outs, want, |out| {
                                 cfl_predict_pair_u8(token, models, &luma, width, out, [stride; 2]);
                             });
                         }
@@ -513,7 +507,7 @@ mod gather_fixtures {
     const GUARD: i16 = -12345;
 
     pub(super) fn gather_cases<T: ReconSample + CflLaneSample>(depth: BitDepth) {
-        let selection = crate::kernel_backend::policy_and_backend();
+        let sel = crate::kernel_backend::policy_and_backend();
         for format in [
             PixelFormat::Yuv420,
             PixelFormat::Yuv422,
@@ -521,7 +515,7 @@ mod gather_fixtures {
         ] {
             let mut frame = workspace_of::<T>(format, depth, 96, 96);
             randomise(&mut frame, &mut 1_234_567, usize::from(depth.max_sample()));
-            for (x, y, width, height, suffix) in [
+            for (x, y, w, h, suffix) in [
                 (8, 8, 16, 16, ""),
                 (8, 8, 4, 8, "/4x8-interior"),
                 (8, 8, 8, 8, "/8x8-interior"),
@@ -534,19 +528,19 @@ mod gather_fixtures {
                 if format != PixelFormat::Yuv420 && !suffix.is_empty() {
                     continue;
                 }
-                let block = cfl_block(x, y, width, height, 16, depth);
+                let block = cfl_block(x, y, w, h, 16, depth);
                 for filter in 0..3 {
                     match (format, filter) {
                         (PixelFormat::Yuv420, 0) => {
-                            gather::<T, 0>(selection, &frame, block, filter, suffix);
+                            gather::<T, 0>(sel, &frame, block, filter, suffix);
                         }
                         (PixelFormat::Yuv420, 1) => {
-                            gather::<T, 1>(selection, &frame, block, filter, suffix);
+                            gather::<T, 1>(sel, &frame, block, filter, suffix);
                         }
                         (PixelFormat::Yuv420, 2) => {
-                            gather::<T, 2>(selection, &frame, block, filter, suffix);
+                            gather::<T, 2>(sel, &frame, block, filter, suffix);
                         }
-                        _ => gather::<T, RUNTIME_WEIGHTS>(selection, &frame, block, filter, suffix),
+                        _ => gather::<T, RUNTIME_WEIGHTS>(sel, &frame, block, filter, suffix),
                     }
                 }
             }
@@ -577,9 +571,9 @@ mod gather_fixtures {
         let input = plane.samples();
         let luma = CflLuma::<T, F>::new(frame, input, filter).unwrap();
         let (above, left) = (y > 0, x > 0);
-        let neighbours = NeighbourAvailability::new(above, left, 0, 0);
         let coeffs = zero_block();
-        let planes = [(PlaneId::U, coeffs.view(&[]), neighbours)];
+        let nbrs = NeighbourAvailability::new(above, left, 0, 0);
+        let planes = [(PlaneId::U, coeffs.view(&[]), nbrs)];
         let len = width * (height + 1) + 8;
         let descriptor = format!(
             r#"{{"version":1,"parity":true,"operation":"cfl-luma-gather","timed_work":"gather-pipeline","pixel_format":"{format:?}","filter":{filter},"bit_depth":{},"sample_bytes":{},"source_shape":[{},{}],"source_stride":{},"coordinates":[{x},{y}],"shape":[{width},{height}],"above":{above},"left":{left},"scratch_len":{len},"guard":{GUARD},"sb_mib":{}}}"#,
@@ -591,23 +585,21 @@ mod gather_fixtures {
             block.sb_mib,
         );
         let backend = resolved.backend();
-        let input_fingerprint = fingerprint(
+        let fp = fingerprint(
             descriptor
                 .bytes()
-                .chain(input.iter().flat_map(|x| x.to_u16().to_le_bytes())),
+                .chain(input.iter().flat_map(|s| s.to_u16().to_le_bytes())),
         );
-        let mut state = (
-            CflLumaEdges {
-                above: [GUARD; MAX_CFL_AXIS],
-                left: [GUARD; MAX_CFL_AXIS],
-            },
-            vec![GUARD; len],
-        );
+        let edges = CflLumaEdges {
+            above: [GUARD; MAX_CFL_AXIS],
+            left: [GUARD; MAX_CFL_AXIS],
+        };
+        let mut state = (edges, vec![GUARD; len]);
         splot_core::with_simd!(backend, simd => {
             check_kernel(
-                &label, &descriptor, input_fingerprint, ("cfl.gather-pipeline", KernelSource::Composite, true), &mut state,
-                |(edges, scratch)| edges.gather(backend, simd, &luma, &planes, block, scratch).unwrap(),
-                |(edges, scratch), start| check_gather(&label, frame, (block, filter), edges, scratch, start),
+                &label, &descriptor, fp, ("cfl.gather-pipeline", KernelSource::Composite, true), &mut state,
+                |(e, s)| e.gather(backend, simd, &luma, &planes, block, s).unwrap(),
+                |(e, s), start| check_gather(&label, frame, (block, filter), e, s, start),
             );
         });
     }
@@ -641,6 +633,8 @@ mod gather_fixtures {
             _ => [[0; 3], [0, 8, 0], [0; 3]],
         };
         let coord = |v: usize, s: u8, m: usize| (v << s).min(m & !((1 << s) - 1));
+        let stride = plane.stride_samples();
+        let samples = plane.samples();
         let sample = |cx, cy, clamp_x, clamp_y, min_y| -> i16 {
             let (lx, ly) = (coord(cx, sub_x, max_x), coord(cy, sub_y, max_y));
             let cols = [
@@ -659,9 +653,7 @@ mod gather_fixtures {
                     let r = r.max(min_y).min(max_y);
                     cols.into_iter()
                         .zip(ws)
-                        .map(|(c, w)| {
-                            i32::from(plane.samples()[r * plane.stride_samples() + c].to_u16()) * w
-                        })
+                        .map(|(c, w)| i32::from(samples[r * stride + c].to_u16()) * w)
                         .sum::<i32>()
                 })
                 .sum::<i32>() as i16
@@ -685,15 +677,13 @@ mod gather_fixtures {
             let ly = coord(y + r, sub_y, max_y);
             for (c, &val) in actual.iter().enumerate() {
                 let lx = coord(x + c, sub_x, max_x);
+                let (cx, cy) = (
+                    c == 0 || lx.is_multiple_of(64),
+                    r == 0 || ly.is_multiple_of(64),
+                );
                 assert_eq!(
                     val,
-                    sample(
-                        x + c,
-                        y + r,
-                        c == 0 || lx.is_multiple_of(64),
-                        r == 0 || ly.is_multiple_of(64),
-                        0
-                    ),
+                    sample(x + c, y + r, cx, cy, 0),
                     "{label} luma ({c}, {r})"
                 );
             }
@@ -708,8 +698,7 @@ mod gather_fixtures {
     }
 
     pub(super) fn model_case<T: ReconSample>(depth: BitDepth) {
-        let (_, resolved) = crate::kernel_backend::policy_and_backend();
-        let backend = resolved.backend();
+        let backend = crate::kernel_backend::policy_and_backend().1.backend();
         let mask = depth.max_sample();
         let line = |seed: u16| -> [T; 16] {
             core::array::from_fn(|i| T::try_from_u16((seed + 37 * i as u16) & mask).unwrap())
@@ -720,15 +709,14 @@ mod gather_fixtures {
             *dst = (8 * ((53 * i as u16 + 17) & mask)) as i16;
         }
         let block = cfl_block(8, 8, 16, 16, 16, depth);
-        let neighbours = interior();
-        let planes = [u.as_slice(), v.as_slice()];
+        let (nbrs, planes) = (interior(), [u.as_slice(), v.as_slice()]);
         let label = format!("cfl/implicit-alpha/{}/16x16", depth.bits());
         let descriptor = format!(
             r#"{{"version":1,"parity":true,"operation":"cfl-implicit-alpha","bit_depth":{},"shape":[16,16],"coordinates":[8,8],"chroma_edges_per_plane":[16,16],"luma_fractional_bits":3,"planes":2,"sample_bytes":{}}}"#,
             depth.bits(),
             size_of::<T>(),
         );
-        let input_fingerprint = fingerprint(
+        let input_fp = fingerprint(
             descriptor
                 .bytes()
                 .chain(
@@ -740,23 +728,21 @@ mod gather_fixtures {
                 )
                 .chain(u.iter().chain(&v).flat_map(|x| x.to_u16().to_le_bytes())),
         );
-        let expected =
-            planes.map(|p| scalar_models(&edges, Some(p), Some(p), block, neighbours, true).1);
+        let expected = planes.map(|p| scalar_models(&edges, Some(p), Some(p), block, nbrs, true).1);
         let initial = (edges.above, edges.left);
         check_kernel(
             &label,
             &descriptor,
-            input_fingerprint,
+            input_fp,
             ("cfl.models.dc-and-alpha", KernelSource::Composite, true),
             &mut edges,
-            |edges| {
-                edges
-                    .chroma_models(backend, Some(planes), Some(planes), block, neighbours, true)
+            |e| {
+                e.chroma_models(backend, Some(planes), Some(planes), block, nbrs, true)
                     .unwrap()
             },
-            |edges, models| {
+            |e, models| {
                 assert_eq!(models, expected, "Check CfL DC and implicit alpha");
-                assert_eq!((edges.above, edges.left), initial, "Check CfL source edges");
+                assert_eq!((e.above, e.left), initial, "Check CfL source edges");
             },
         );
     }
