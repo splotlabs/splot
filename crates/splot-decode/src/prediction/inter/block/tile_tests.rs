@@ -51,37 +51,6 @@ fn tile_symbol_exit_accepts_writer_output_and_reports_eof_as_malformed() {
     assert_tile_payload_error(&malformed_tile_error(offset), offset);
 }
 
-fn assert_terminal_failure_wins(precompute_first: bool) {
-    let mut failure = ReconRowFailure::default();
-    if precompute_first {
-        failure.record_precompute(
-            13,
-            crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into(),
-        );
-    }
-    failure.record_terminal(crate::DecodeHeaderStateError::InvalidInterTileTraversalState.into());
-    failure.record_terminal(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
-    if !precompute_first {
-        failure.record_precompute(
-            11,
-            crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into(),
-        );
-    }
-    let terminal = failure.take_terminal().expect("terminal failure retained");
-    assert_invalid_tile_traversal(&terminal);
-    assert!(failure.take_precompute().is_none());
-}
-
-#[test]
-fn terminal_failure_cannot_be_overwritten_by_precompute_failure() {
-    assert_terminal_failure_wins(false);
-}
-
-#[test]
-fn terminal_failure_replaces_precompute_failure() {
-    assert_terminal_failure_wins(true);
-}
-
 #[test]
 fn tile_parser_walk_reuse_and_second_finish_are_typed_errors() {
     let mut walk = TileParserWalk::Active(23);
@@ -513,12 +482,7 @@ fn resolved_record_publication_keeps_the_unit_capacity() {
         };
         let mut row = row;
         row.filter_records
-            .publish_into(
-                &mut progress.publication.lock().records,
-                &row.residual_blocks,
-                ChromaFormatIdc::Yuv420,
-            )
-            .expect("publish records");
+            .publish_into(&mut progress.publication.lock().records);
         records = core::mem::take(&mut row.filter_records);
         progress.publish_row(row).expect("unit slot");
         assert!(records.tx_skip_records.is_empty());

@@ -270,9 +270,12 @@ fn cfl_predict_pairs_gather_models_and_mhccp_match_oracle() {
 }
 
 mod prediction_fixtures {
-    use super::{CflBlockKernel, CflPairKernel, ReconSample, cfl_predict, cfl_predict_rows};
+    use super::{ReconSample, cfl_predict, cfl_predict_block, cfl_predict_rows};
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    use super::{cfl_predict_pair_u8, cfl_predict_pair_u16, cfl_predict_u8, cfl_predict_u16};
+    use super::{
+        cfl_native_token_pair, cfl_native_token_single, cfl_predict_pair_u8, cfl_predict_pair_u16,
+        cfl_predict_u8, cfl_predict_u16,
+    };
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     use splot_core::simd::{ResolvedBackend, SimdPolicy};
 
@@ -365,7 +368,10 @@ mod prediction_fixtures {
                 size_of::<T>(),
                 (max as u32).count_ones()
             );
-            let selected = CflBlockKernel::select::<T>(backend, models[0], luma.len());
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            let selected = cfl_native_token_single::<T>(backend, models[0], luma.len());
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            let selected: Option<()> = None;
             let workload = format!("cfl/single/{max}/{shape}");
             let descriptor = format!(
                 r#"{{"version":1,"operation":"cfl-single","parity":true,{layout},"model":{:?}}}"#,
@@ -376,13 +382,11 @@ mod prediction_fixtures {
                     .bytes()
                     .chain(luma.iter().flat_map(|x| x.to_le_bytes())),
             );
-            let single = |label: &str, kernel| {
-                let (kind, source) = match kernel {
-                    CflBlockKernel::Rows(level) => {
-                        ("rows", KernelSource::generic(level.kind().as_str()))
-                    }
-                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                    CflBlockKernel::Native(_) => ("native", KernelSource::NativeSimd(isa)),
+            let single = |label: &str, use_native: bool| {
+                let (kind, source) = if use_native {
+                    ("native", KernelSource::NativeSimd(isa))
+                } else {
+                    ("rows", KernelSource::generic(backend.kind().as_str()))
                 };
                 let implementation = format!("cfl.single.{sample_type}.{kind}.{isa}");
                 let fixture = Fixture {
@@ -397,8 +401,8 @@ mod prediction_fixtures {
                 };
                 let mut output = initial[0].clone();
                 let want: [&[u16]; 1] = [&reference[0]];
-                match kernel {
-                    CflBlockKernel::Rows(level) => splot_core::with_simd!(level, simd => {
+                if !use_native {
+                    splot_core::with_simd!(backend, simd => {
                         if let Some(out) = T::u16_slice_mut(&mut output) {
                             check(label, &fixture, [out], want, |[out]| {
                                 cfl_predict_rows(simd, models[0], &luma, width, out, stride);
@@ -409,9 +413,10 @@ mod prediction_fixtures {
                                 cfl_predict_rows(simd, models[0], &luma, width, out, stride);
                             });
                         }
-                    }),
+                    });
+                } else {
                     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                    CflBlockKernel::Native(token) => {
+                    if let Some(token) = selected {
                         if let Some(out) = T::u16_slice_mut(&mut output) {
                             check(label, &fixture, [out], want, |[out]| {
                                 cfl_predict_u16(token, models[0], &luma, width, out, stride);
@@ -425,12 +430,12 @@ mod prediction_fixtures {
                     }
                 }
             };
-            single(&workload, selected);
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            if matches!(selected, CflBlockKernel::Native(_)) {
-                single(&format!("{workload}/rows"), CflBlockKernel::Rows(backend));
+            single(&workload, selected.is_some());
+            if selected.is_some() {
+                single(&format!("{workload}/rows"), false);
             }
-            let selected = CflPairKernel::select::<T>(
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            let selected_pair = cfl_native_token_pair::<T>(
                 backend,
                 models,
                 luma.len(),
@@ -438,6 +443,8 @@ mod prediction_fixtures {
                 luma.len() / width.max(1),
                 [(len - 2, stride); 2],
             );
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            let selected_pair: Option<()> = None;
             let workload = format!("cfl/pair/{max}/{shape}");
             let descriptor = format!(
                 r#"{{"version":1,"operation":"cfl-pair","parity":true,{layout},"models":{models:?}}}"#
@@ -447,11 +454,11 @@ mod prediction_fixtures {
                     .bytes()
                     .chain(luma.iter().flat_map(|x| x.to_le_bytes())),
             );
-            let pair = |label: &str, kernel| {
-                let (kind, source) = match kernel {
-                    CflPairKernel::Blocks(_) => ("two-blocks", KernelSource::Composite),
-                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                    CflPairKernel::Native(_) => ("native", KernelSource::NativeSimd(isa)),
+            let pair = |label: &str, use_native: bool| {
+                let (kind, source) = if use_native {
+                    ("native", KernelSource::NativeSimd(isa))
+                } else {
+                    ("two-blocks", KernelSource::Composite)
                 };
                 let implementation = format!("cfl.pair.{sample_type}.{kind}.{isa}");
                 let fixture = Fixture {
@@ -466,18 +473,14 @@ mod prediction_fixtures {
                 };
                 let [mut u, mut v] = initial.clone();
                 let want = reference.each_ref().map(Vec::as_slice);
-                match kernel {
-                    CflPairKernel::Blocks(level) => {
-                        let [uk, vk] =
-                            models.map(|m| CflBlockKernel::select::<T>(level, m, luma.len()));
-                        check(label, &fixture, [&mut u, &mut v], want, |[u, v]| {
-                            let h = luma.len() / width.max(1);
-                            uk.apply(models[0], &luma, width, h, u, stride).unwrap();
-                            vk.apply(models[1], &luma, width, h, v, stride).unwrap();
-                        });
-                    }
+                if !use_native {
+                    check(label, &fixture, [&mut u, &mut v], want, |[u, v]| {
+                        cfl_predict_block(backend, models[0], &luma, width, u, stride).unwrap();
+                        cfl_predict_block(backend, models[1], &luma, width, v, stride).unwrap();
+                    });
+                } else {
                     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                    CflPairKernel::Native(token) => {
+                    if let Some(token) = selected_pair {
                         if let (Some(u), Some(v)) =
                             (T::u16_slice_mut(&mut u), T::u16_slice_mut(&mut v))
                         {
@@ -493,13 +496,9 @@ mod prediction_fixtures {
                     }
                 }
             };
-            pair(&workload, selected);
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            if matches!(selected, CflPairKernel::Native(_)) {
-                pair(
-                    &format!("{workload}/two-blocks"),
-                    CflPairKernel::Blocks(backend),
-                );
+            pair(&workload, selected_pair.is_some());
+            if selected_pair.is_some() {
+                pair(&format!("{workload}/two-blocks"), false);
             }
         }
     }

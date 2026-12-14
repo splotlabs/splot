@@ -284,7 +284,7 @@ impl EncoderInterTile {
             false,
             self.bit_depth,
         )
-        .reconstruct_u16(backend, &[], &[], workspace)
+        .reconstruct(backend, &[], &[], workspace)
     }
 
     /// Publishes a coded IntraBC leaf with block vector `mv`, `morph_pred =

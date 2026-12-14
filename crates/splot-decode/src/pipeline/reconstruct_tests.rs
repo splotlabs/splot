@@ -9,7 +9,7 @@ use crate::bitstream::tile_payload::{
     SupportedChromaMode,
 };
 use crate::test_support::test_backend;
-use splot_recon::CurrentFrameSurface;
+use splot_recon::{CurrentFrameSurface, IntraCardinalDirection};
 
 fn zero_block() -> LumaCoeffBlock {
     LumaCoeffBlock::empty(0, false)
@@ -77,7 +77,7 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
         let size = IntraRectBlockSize::new(lw, lh).unwrap();
         let mut n = 0;
         let pred = crate::test_support::with_auto_backend!(b => {
-            super::sink::build_mrl_luma_prediction(b, &mut ws, size, true, |_, sec, out| {
+            super::build_mrl_luma_prediction(b, &mut ws, size, true, |_, sec, out| {
                 n += 1;
                 out.fill(if sec { 150 } else { 76 });
                 Ok(())

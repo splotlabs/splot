@@ -25,7 +25,7 @@ use splot_recon::{
     InterpolationFilter as ReconInterpolationFilter,
 };
 
-use splot_decode::codec_shared::prediction::inter::block::filter_records::InterDeblockLeaf;
+use splot_decode::codec_shared::prediction::inter::block::filter_records::record_inter_deblock_leaf;
 use splot_decode::codec_shared::prediction::inter::block::residual::{
     InterLumaTxTypeMap, push_inter_residual_block,
 };
@@ -836,7 +836,7 @@ impl EncoderInterTile {
             return Ok(mvs);
         }
         if placed.block.interintra.is_some() || placed.block.bawp.enabled {
-            prediction::reconstruct_placed_inter_block_u16(
+            prediction::reconstruct_placed_inter_block(
                 backend,
                 &mut self.interintra_scratch,
                 workspace,
@@ -858,7 +858,7 @@ impl EncoderInterTile {
             predicted?;
             return Ok(mvs);
         }
-        prediction::reconstruct_pure_inter_block_u16(
+        prediction::reconstruct_pure_inter_block(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &placed,
@@ -993,7 +993,7 @@ impl EncoderInterTile {
         units: &mut mc::RefinedUnits,
         predict: bool,
     ) -> Result<()> {
-        prediction::predict_refined_inter_block_u16(
+        prediction::predict_refined_inter_block(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             units,
@@ -1005,7 +1005,7 @@ impl EncoderInterTile {
             ),
             predict,
             ByteOffset::new(0),
-            &mut |_| Ok(()),
+            |_| Ok(()),
         )
     }
 
@@ -1033,7 +1033,7 @@ impl EncoderInterTile {
             &self.ref_frame_idx,
             &self.reference,
         )?;
-        tip::predict_block_u16(
+        tip::predict_block(
             backend,
             &mut self.tip_scratch,
             &mut sink,
@@ -1306,7 +1306,7 @@ impl EncoderInterTile {
             .ref_facts
             .scalings(ref_frame)
             .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-        let (view, _, params) = mc::plane_prediction_u16(
+        let (view, _, params) = mc::plane_prediction(
             self.frame_info()?,
             held.samples(scalings),
             ReconPlaneId::Y,
@@ -1357,15 +1357,17 @@ impl EncoderInterTile {
                 )
             }
         };
-        InterDeblockLeaf::new(frontier, range.as_ref(), sub_pu_size, self.qindex, false)
-            .record_into(
-                deblock,
-                chroma,
-                tx_skip,
-                splot_decode::codec_shared::filters::wienerns_lr::FilterRecordNeeds::ALL,
-                self.chroma,
-                blocks,
-            )
+        record_inter_deblock_leaf(
+            frontier,
+            range.as_ref(),
+            sub_pu_size,
+            self.qindex,
+            false,
+            (deblock, chroma, tx_skip),
+            splot_decode::codec_shared::filters::wienerns_lr::FilterRecordNeeds::ALL,
+            self.chroma,
+            blocks,
+        )
     }
 
     /// Clears the coefficient contexts a skipped leaf covers (§ 5.20.4).

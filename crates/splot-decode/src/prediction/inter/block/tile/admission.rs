@@ -602,9 +602,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 return Err(invalid_inter_tile_scheduling_state());
             };
             row.replay_flags(grid, frame_mv_precision(context.core)?)?;
-            if let Some(error) = row.failure.take_terminal() {
-                return Err(error);
-            }
             state.resolve_unit(
                 grid,
                 &context,
@@ -719,13 +716,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 let Some(mut row) = self.parse_progress.take_row(range.start + rows.len()) else {
                     break 'batches;
                 };
-                if let Err(error) = row.filter_records.publish_into(
-                    &mut publication.records,
-                    &row.residual_blocks,
-                    self.recon.sequence.general.chroma_format_idc,
-                ) {
-                    row.failure.record_terminal(error);
-                }
+                row.filter_records.publish_into(&mut publication.records);
                 rows.push(ScheduledRow {
                     row,
                     surface: None,

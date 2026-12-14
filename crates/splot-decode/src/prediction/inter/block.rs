@@ -1478,13 +1478,15 @@ fn decode_block(
                     tile_offset,
                 )?)
             };
-            filter_records.defer_inter_leaf(
+            filter_records.record_inter_leaf(
                 frontier,
                 residual.as_ref(),
                 None,
                 block_qindex,
                 lossless,
-            );
+                sequence.general.chroma_format_idc,
+                residual_blocks,
+            )?;
             mv_grid.record_flags(
                 mi_row,
                 mi_col,
@@ -2047,13 +2049,15 @@ fn finish_inter_leaf(
         )?;
         None
     };
-    filter_records.defer_inter_leaf(
+    filter_records.record_inter_leaf(
         frontier,
         residual.as_ref(),
         sub_pu_size,
         block_qindex,
         lossless,
-    );
+        sequence.general.chroma_format_idc,
+        residual_blocks,
+    )?;
     let flags = syntax.flag_syntax(block.ref_frame0);
     block.residual = residual;
     let placed = placed_inter_block_at(

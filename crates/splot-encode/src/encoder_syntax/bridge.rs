@@ -70,7 +70,7 @@ impl EncoderReferences {
             .ok_or(EncoderSyntaxError::Unsupported("missing frame_is_intra"))?;
         let visible = derive_visible_luma_rect(&self.sequence, frame_size.width, frame_size.height)
             .map_err(rule("bridge visible rect"))?;
-        bridge::reconstruct_u16(
+        bridge::reconstruct(
             self.backend,
             &source,
             partition,

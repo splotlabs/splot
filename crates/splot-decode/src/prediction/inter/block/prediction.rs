@@ -69,7 +69,7 @@ pub fn placed_inter_block_at<B>(
 #[cold]
 #[inline(never)]
 #[expect(clippy::too_many_arguments)]
-pub(super) fn reconstruct_placed_inter_block<T: ReconSample>(
+pub fn reconstruct_placed_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
     workspace: &mut CurrentFrameWorkspace<T>,
@@ -148,7 +148,7 @@ pub(super) fn reconstruct_placed_inter_block<T: ReconSample>(
 }
 
 #[inline]
-pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
+pub fn reconstruct_pure_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     placed: &PlacedInterBlock,
@@ -167,7 +167,7 @@ pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn predict_refined_inter_block<T: ReconSample>(
+pub fn predict_refined_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     units: &mut mc::RefinedUnits,
@@ -191,69 +191,6 @@ pub(super) fn predict_refined_inter_block<T: ReconSample>(
         mc::predict_refined_block(backend, sink, &block, units, tile_offset)?;
     }
     Ok(())
-}
-
-#[expect(clippy::too_many_arguments)]
-pub fn reconstruct_placed_inter_block_u16(
-    backend: splot_core::simd::SimdBackend,
-    interintra_scratch: &mut super::interintra::InterIntraScratch<u16>,
-    workspace: &mut CurrentFrameWorkspace<u16>,
-    placed: &PlacedInterBlock,
-    block_decoded: &TileBlockDecodedState,
-    lists: super::super::BlockLists<'_, u16>,
-    reference: &InterReferenceState<u16>,
-    bit_depth: BitDepth,
-    enable_ibp: bool,
-    tile_offset: ByteOffset,
-) -> Result<()> {
-    reconstruct_placed_inter_block(
-        backend,
-        interintra_scratch,
-        workspace,
-        placed,
-        block_decoded,
-        lists,
-        reference,
-        bit_depth,
-        enable_ibp,
-        tile_offset,
-    )
-}
-
-pub fn reconstruct_pure_inter_block_u16(
-    backend: splot_core::simd::SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, u16>,
-    placed: &PlacedInterBlock,
-    lists: super::super::BlockLists<'_, u16>,
-    reference: &InterReferenceState<u16>,
-    tile_offset: ByteOffset,
-) -> Result<()> {
-    reconstruct_pure_inter_block(backend, sink, placed, lists, reference, tile_offset)
-}
-
-#[expect(clippy::too_many_arguments)]
-pub fn predict_refined_inter_block_u16(
-    backend: splot_core::simd::SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, u16>,
-    units: &mut mc::RefinedUnits,
-    placed: &PlacedInterBlock,
-    refine: (bool, bool),
-    refs: (super::super::BlockLists<'_, u16>, &InterReferenceState<u16>),
-    predict: bool,
-    tile_offset: ByteOffset,
-    records: &mut dyn FnMut(&mc::RefinedUnits) -> Result<()>,
-) -> Result<()> {
-    predict_refined_inter_block(
-        backend,
-        sink,
-        units,
-        placed,
-        refine,
-        refs,
-        predict,
-        tile_offset,
-        records,
-    )
 }
 
 #[cfg(feature = "block-evidence")]

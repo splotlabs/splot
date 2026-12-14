@@ -390,7 +390,7 @@ sources = [
     "docs/spec/av2/1.0.0/07-decoding-process.md#s-7-13-2-8",
 ]
 crate = "splot-decode"
-module = "crates/splot-decode/src/pipeline/reconstruct/one_sided.rs"
+module = "crates/splot-decode/src/pipeline/reconstruct/directional.rs"
 change_id = "decode-intra-cardinal-mrl-bottom-edge"
 owner = "decoder"
 risk = "medium"
@@ -9177,7 +9177,7 @@ fixtures = [
     "crates/splot-decode/src/filters/wienerns_lr/tx_records.rs",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records/ccso.rs",
     "crates/splot-decode/src/pipeline/reconstruct.rs",
-    "crates/splot-decode/src/prediction/chroma/directional.rs",
+    "crates/splot-decode/src/pipeline/reconstruct/directional.rs",
     "crates/splot-decode/src/pipeline/reconstruct_tests.rs",
     "crates/splot-decode/src/filters/wienerns_lr/recon.rs",
     "crates/splot-decode/src/bitstream/tile_payload.rs",

@@ -17,36 +17,13 @@ pub mod tx_records;
 
 pub(crate) use self::recon::chroma_transform_deblock_block;
 
-pub(crate) fn recon_final_filter_sink<T: splot_recon::ReconSample>(
+pub fn recon_final_filter_sink<T: splot_recon::ReconSample>(
     workspace: splot_recon::CurrentFrameWorkspace<T>,
     luma_width: usize,
     luma_height: usize,
     bit_depth: splot_recon::BitDepth,
 ) -> recon::WienerNsLrReconSink<T> {
     recon::WienerNsLrReconSink::for_final_filtering(workspace, luma_width, luma_height, bit_depth)
-}
-
-#[expect(clippy::too_many_arguments)]
-pub fn recon_final_filter_sink_u16(
-    workspace: splot_recon::CurrentFrameWorkspace<u16>,
-    luma_width: usize,
-    luma_height: usize,
-    bit_depth: splot_recon::BitDepth,
-    records: FrameFilterRecords,
-    cdef_grid: Option<crate::filters::cdef::CdefUnitGrid>,
-    ccso_grid: Option<std::sync::Arc<crate::filters::ccso::CcsoUnitGrid>>,
-    cfl_ds_filter_index: u8,
-    gdf_grid: Option<crate::filters::gdf::GdfBlockGrid>,
-    gdf_reference: Option<crate::filters::gdf::GdfReferenceContext>,
-) -> recon::WienerNsLrReconSink<u16> {
-    let mut sink = recon_final_filter_sink(workspace, luma_width, luma_height, bit_depth);
-    sink.set_filter_records(records);
-    sink.set_cdef_grid(cdef_grid);
-    sink.set_ccso_grid(ccso_grid);
-    sink.set_cfl_ds_filter_index(cfl_ds_filter_index);
-    sink.set_gdf_grid(gdf_grid);
-    sink.set_gdf_reference_context(gdf_reference);
-    sink
 }
 pub use self::tx_records::WienerNsLrTxSkipTransformRecord;
 
@@ -119,12 +96,21 @@ fn lr_uses_tx_skip(core: &splot_core::headers::frame::FrameHeaderCore) -> bool {
         })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DirectDeblockFacts {
+    pub(crate) mi_rows: usize,
+    pub(crate) mi_cols: usize,
+    pub(crate) luma_active: bool,
+    pub(crate) chroma_sub: Option<(usize, usize)>,
+}
+
 #[derive(Default)]
 pub struct FrameFilterRecords {
     pub deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
     pub chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
     /// Whether any luma / chroma deblock block carries `sub_pu_size.is_some()`.
     pub has_deblock_sub_pu: [bool; 2],
+    pub(crate) direct_deblock_facts: Option<DirectDeblockFacts>,
     pub tx_skip_records: Vec<WienerNsLrTxSkipTransformRecord>,
     pub lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
     pub lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
@@ -154,9 +140,51 @@ impl FrameFilterRecords {
         self.deblock_blocks.clear();
         self.chroma_deblock_blocks.clear();
         self.has_deblock_sub_pu = [false; 2];
+        self.direct_deblock_facts = None;
         self.tx_skip_records.clear();
         self.lr_source_blocks.clear();
         self.lr_unit_filters.clear();
+    }
+
+    pub(crate) fn arm_direct_deblock_facts(
+        &mut self,
+        mi_rows: usize,
+        mi_cols: usize,
+        filter: splot_core::headers::frame::DeblockingFilterParams,
+        chroma: splot_core::headers::sequence::ChromaFormatIdc,
+    ) -> Result<()> {
+        let luma_active = filter.apply_deblocking_filter[0] || filter.apply_deblocking_filter[1];
+        let chroma_sub = (chroma != splot_core::headers::sequence::ChromaFormatIdc::Monochrome
+            && filter.apply_deblocking_filter[2..] != [false; 2])
+            .then(|| {
+                let (sx, sy) = chroma.subsampling();
+                (usize::from(sx), usize::from(sy))
+            });
+        if !self.deblock_grids.has_storage()
+            && let Some(pool) = &self.buffers
+        {
+            self.deblock_grids = pool.take_deblock_grids();
+        }
+        self.deblock_grids
+            .init_direct_facts(mi_rows, mi_cols, luma_active, chroma_sub)
+            .map_err(|err| match err {
+                crate::filters::deblock::DeblockError::Allocation { plane, context } => {
+                    DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed {
+                        plane,
+                        context,
+                    })
+                }
+                _ => DecodeError::from(
+                    crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState,
+                ),
+            })?;
+        self.direct_deblock_facts = Some(DirectDeblockFacts {
+            mi_rows,
+            mi_cols,
+            luma_active,
+            chroma_sub,
+        });
+        Ok(())
     }
 }
 

@@ -143,6 +143,7 @@ pub(crate) struct OwnedDeblockRecords {
     pub(crate) blocks: Vec<DeblockBlock>,
     pub(crate) chroma: ChromaDeblockRecords,
     pub(crate) has_sub_pu: [bool; 2],
+    pub(crate) prepainted_facts: bool,
     pub(crate) bru_modes: Option<std::sync::Arc<crate::filters::bru::BruModeMap>>,
     pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
 }
@@ -159,11 +160,13 @@ impl OwnedDeblockRecords {
         {
             grids = pool.take_deblock_grids();
         }
+        let prepainted_facts = records.direct_deblock_facts.take().is_some() && !clear_records;
         let mut storage = Self {
             grids,
             blocks: core::mem::take(&mut records.deblock_blocks),
             chroma: core::mem::take(&mut records.chroma_deblock_blocks),
             has_sub_pu: core::mem::take(&mut records.has_deblock_sub_pu),
+            prepainted_facts,
             bru_modes: records.bru_modes.clone(),
             buffers,
         };
@@ -217,8 +220,10 @@ impl FrameDeblock {
         let grid = MiGridStorage::new(mi_cols, &mut records.grids);
         let facts = core::mem::take(&mut records.grids.facts);
         let edges = core::mem::take(&mut records.grids.edges).map(PassEdges::for_frame);
-        let streamed = records.blocks.is_empty() && records.chroma.is_empty();
-        let has_sub_pu = filter.allow_df_sub_pu
+        let prepainted = records.prepainted_facts;
+        let streamed = prepainted || (records.blocks.is_empty() && records.chroma.is_empty());
+        let has_sub_pu = !prepainted
+            && filter.allow_df_sub_pu
             && ((luma_active && records.has_sub_pu[0])
                 || (chroma.is_some() && records.has_sub_pu[1]));
         Some(Self {
@@ -229,7 +234,7 @@ impl FrameDeblock {
             lossless: None,
             streamed,
             has_sub_pu,
-            facts_initialized: false,
+            facts_initialized: prepainted,
             mi_grids_initialized: false,
             laid_out: [0; 2],
             mi_rows,
@@ -639,6 +644,7 @@ impl FrameDeblock {
                 ],
                 blocks: blocks.to_vec(),
                 chroma: chroma_blocks.to_vec(),
+                prepainted_facts: false,
                 bru_modes: None,
                 buffers: None,
             },

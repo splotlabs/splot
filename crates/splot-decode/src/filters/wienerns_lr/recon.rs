@@ -261,7 +261,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         }
     }
 
-    pub(crate) fn set_filter_records(&mut self, records: super::FrameFilterRecords) {
+    pub fn set_filter_records(&mut self, records: super::FrameFilterRecords) {
         self.filter_records = records;
     }
     pub(crate) fn take_workspace(&mut self) -> Option<CurrentFrameWorkspace<T>> {
@@ -274,19 +274,19 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
     pub(crate) fn set_stage_capture(&mut self, capture: Option<Arc<BlockEvidenceState>>) {
         self.stage_capture = capture;
     }
-    pub(crate) fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
+    pub fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
         self.cdef_grid = grid;
     }
-    pub(crate) fn set_ccso_grid(&mut self, grid: Option<Arc<crate::filters::ccso::CcsoUnitGrid>>) {
+    pub fn set_ccso_grid(&mut self, grid: Option<Arc<crate::filters::ccso::CcsoUnitGrid>>) {
         self.ccso_grid = grid;
     }
-    pub(crate) fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
+    pub fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
         self.gdf_grid = grid;
     }
-    pub(crate) const fn set_cfl_ds_filter_index(&mut self, index: u8) {
+    pub const fn set_cfl_ds_filter_index(&mut self, index: u8) {
         self.cfl_ds_filter_index = index;
     }
-    pub(crate) const fn set_gdf_reference_context(
+    pub const fn set_gdf_reference_context(
         &mut self,
         context: Option<crate::filters::gdf::GdfReferenceContext>,
     ) {
@@ -435,7 +435,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         Ok(setup)
     }
 
-    pub(crate) fn into_filtered_frame(
+    pub fn into_filtered_frame(
         self,
         backend: SimdBackend,
         core: Arc<FrameHeaderCore>,
@@ -467,22 +467,6 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
 }
 
 impl WienerNsLrReconSink<u16> {
-    pub fn into_filtered_frame_u16(
-        self,
-        backend: SimdBackend,
-        core: Arc<FrameHeaderCore>,
-        disable_loopfilters_across_tiles: bool,
-        deblock_quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
-    ) -> FrozenFrame<u16> {
-        self.into_filtered_frame(
-            backend,
-            core,
-            disable_loopfilters_across_tiles,
-            deblock_quant_deltas,
-            None,
-        )
-    }
-
     /// Runs loop restoration alone over a workspace holding post-CDEF/CCSO samples
     /// while reading § 7.20.2 rows past each stripe (and lossless samples) from `deblocked`.
     pub fn into_restored_frame(

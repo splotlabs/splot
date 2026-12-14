@@ -85,7 +85,7 @@ pub(super) struct TileFilterRecords {
     pub(super) deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
     pub(super) chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
     pub(super) tx_skip_records: Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
-    pub(super) inter_leaves: Vec<super::filter_records::InterDeblockLeaf>,
+    pub(super) has_sub_pu: [bool; 2],
 }
 
 #[derive(Clone)]
@@ -315,12 +315,6 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
                 .push(ReconRowEntry::new(publication, EntryState::OutOfFrame));
         }
     }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum WalkSpan {
-    Superblock,
-    Row,
 }
 
 pub(super) struct TileParser<S> {
@@ -592,7 +586,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         tile: &mut DecodeTileWorkUnit,
         context: &TileParseContext<'_>,
         recon_row: &mut ReconRow,
-        span: WalkSpan,
     ) -> Result<bool> {
         let tile_offset = tile.tile_byte_span().start;
         recon_row.ordinal = self.numbering.map_or(self.parser_ordinal, |numbering| {
@@ -600,13 +593,21 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         });
         recon_row.tile = self.tile;
         recon_row.intrabc_end = 0;
-        recon_row.failure = ReconRowFailure::None;
+        recon_row.precompute_error = None;
         self.parser_ordinal = self.parser_ordinal.saturating_add(1);
         recon_row.residual_planes.frame = self.frame;
         recon_row.filter_records.needs = context.params.filter_record_needs;
-        let more = self.walk_leaves(tile, context, recon_row, span)?;
+        let more = self.walk_leaves(tile, context, recon_row)?;
         self.close_walk(more, tile_offset)?;
         Ok(!more)
+    }
+
+    #[cfg(test)]
+    fn at_row_start(&self) -> bool {
+        match &self.walk {
+            TileParserWalk::Active(walk) => walk.at_row_start(),
+            TileParserWalk::Finished => true,
+        }
     }
 
     fn walk_leaves(
@@ -614,7 +615,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         tile: &mut DecodeTileWorkUnit,
         context: &TileParseContext<'_>,
         row: &mut ReconRow,
-        span: WalkSpan,
     ) -> Result<bool> {
         let tile_offset = tile.tile_byte_span().start;
         let walk = self.walk.active_mut()?;
@@ -647,33 +647,28 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             arena: &mut row.residual_planes,
         };
         let mut on_published = |_: DecodedLeafPublication, ()| {};
-        loop {
-            let first = block_context.entries.len();
-            block_context.sink.sb_has_intrabc = false;
-            let Some(origin) = walk
-                .decode_next_superblock(tile, &mut block_context, &mut on_published)
-                .map_err(|error| map_inter_multiblock_error(error, tile_offset))?
-            else {
-                return Ok(false);
-            };
-            if let Some(superblock) = ReconSuperblock::new(
-                origin,
-                first..block_context.entries.len(),
-                walk.allow_extra_ibc_range(),
-                walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE,
-            ) {
-                row.superblocks.push(superblock);
-                if block_context.sink.sb_has_intrabc {
-                    row.intrabc_end = row.superblocks.len();
-                }
-            }
-            if let Some(modes) = &context.params.bru_modes {
-                modes.set(origin[0], origin[1], walk.bru_mode());
-            }
-            if span != WalkSpan::Row || walk.at_row_start() {
-                return Ok(true);
+        let first = block_context.entries.len();
+        let Some(origin) = walk
+            .decode_next_superblock(tile, &mut block_context, &mut on_published)
+            .map_err(|error| map_inter_multiblock_error(error, tile_offset))?
+        else {
+            return Ok(false);
+        };
+        if let Some(superblock) = ReconSuperblock::new(
+            origin,
+            first..block_context.entries.len(),
+            walk.allow_extra_ibc_range(),
+            walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE,
+        ) {
+            row.superblocks.push(superblock);
+            if block_context.sink.sb_has_intrabc {
+                row.intrabc_end = row.superblocks.len();
             }
         }
+        if let Some(modes) = &context.params.bru_modes {
+            modes.set(origin[0], origin[1], walk.bru_mode());
+        }
+        Ok(true)
     }
 
     fn close_walk(&mut self, more: bool, tile_offset: ByteOffset) -> Result<()> {
@@ -906,7 +901,7 @@ pub(crate) struct ReconRow {
     pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
     pub(super) filter_records: TileFilterRecords,
     pub(super) intrabc_end: usize,
-    failure: ReconRowFailure,
+    precompute_error: Option<(usize, crate::DecodeError)>,
 }
 
 impl ReconRow {
@@ -951,52 +946,7 @@ impl ReconRow {
     }
 
     pub(super) fn take_precompute_error(&mut self) -> Option<(usize, crate::DecodeError)> {
-        self.failure.take_precompute()
-    }
-}
-
-#[derive(Default)]
-enum ReconRowFailure {
-    #[default]
-    None,
-    Terminal(crate::DecodeError),
-    Precompute {
-        index: usize,
-        error: crate::DecodeError,
-    },
-}
-
-impl ReconRowFailure {
-    fn record_terminal(&mut self, error: crate::DecodeError) {
-        if !matches!(self, Self::Terminal(_)) {
-            *self = Self::Terminal(error);
-        }
-    }
-
-    fn record_precompute(&mut self, index: usize, error: crate::DecodeError) {
-        if matches!(self, Self::None) {
-            *self = Self::Precompute { index, error };
-        }
-    }
-
-    fn take_terminal(&mut self) -> Option<crate::DecodeError> {
-        match core::mem::take(self) {
-            Self::Terminal(error) => Some(error),
-            failure => {
-                *self = failure;
-                None
-            }
-        }
-    }
-
-    fn take_precompute(&mut self) -> Option<(usize, crate::DecodeError)> {
-        match core::mem::take(self) {
-            Self::Precompute { index, error } => Some((index, error)),
-            failure => {
-                *self = failure;
-                None
-            }
-        }
+        self.precompute_error.take()
     }
 }
 
@@ -1220,7 +1170,8 @@ fn precompute_recon_row<T: ReconSample>(
             };
             if let Err(error) = result {
                 row.temporal.truncate(start);
-                row.failure.record_precompute(entry_start + offset, error);
+                row.precompute_error
+                    .get_or_insert((entry_start + offset, error));
                 break 'superblocks;
             }
         }
@@ -1658,7 +1609,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         parse_progress: &ParseProgress,
     ) -> Result<bool> {
         let mut row = parse_progress.take_row_buffers();
-        let last = self.fill_next_unit(tile, context, &mut row, WalkSpan::Superblock)?;
+        let last = self.fill_next_unit(tile, context, &mut row)?;
         if last
             && self
                 .numbering
@@ -1803,6 +1754,23 @@ pub(super) fn decode_tiles<T: ReconSample>(
         ..
     } = params;
     frame_filter_records.clear();
+    let any_lossless = plan
+        .work_units()
+        .first()
+        .is_some_and(|u| u.coeff_frame_facts().lossless_array.iter().any(|&b| b));
+    if params.filter_record_needs.deblock
+        && !any_lossless
+        && let Some(df) = core
+            .deblocking_filter_params
+            .filter(|df| !df.allow_df_sub_pu && df.apply_deblocking_filter != [false; 4])
+    {
+        frame_filter_records.arm_direct_deblock_facts(
+            mi_rows,
+            mi_cols,
+            df,
+            sequence.general.chroma_format_idc,
+        )?;
+    }
     let mut decoded_any = false;
     let single_tile = plan.work_units().len() == 1;
     let mut block_decoded = TileBlockDecodedState::default();
@@ -1873,24 +1841,27 @@ pub(super) fn decode_tiles<T: ReconSample>(
             let mut parsed = 0;
             let mut reached_last = false;
             while !reached_last && parsed < unit_count {
-                reached_last = parser.fill_next_unit(tile, &parse, row, WalkSpan::Row)?;
+                reached_last = parser.fill_next_unit(tile, &parse, row)?;
+                let local_ibc_end = if params.allow_local_intrabc {
+                    row.superblocks.len()
+                } else {
+                    0
+                };
                 resolve.resolve_unit(
                     &mut parser.mv_grid,
                     &context,
                     &temporal_view,
-                    row.intrabc_end,
+                    local_ibc_end,
                     row,
                     tile_offset,
                 )?;
                 #[cfg(test)]
-                crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(
-                    &parser.mv_grid,
-                );
-                row.filter_records.publish_into(
-                    frame_filter_records,
-                    &row.residual_blocks,
-                    context.sequence.general.chroma_format_idc,
-                )?;
+                if reached_last || parser.at_row_start() {
+                    crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(
+                        &parser.mv_grid,
+                    );
+                }
+                row.filter_records.publish_into(frame_filter_records);
                 pixel_commit::replay_recon_row::<T, true>(
                     backend,
                     row,

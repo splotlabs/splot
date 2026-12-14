@@ -169,17 +169,7 @@ impl IntrabcReconCommand {
         }
     }
 
-    pub fn reconstruct_u16(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        residual_blocks: &[InterResidualBlock],
-        residual_coeffs: &[i32],
-        workspace: &mut CurrentFrameWorkspace<u16>,
-    ) -> Result<()> {
-        self.reconstruct(backend, residual_blocks, residual_coeffs, workspace)
-    }
-
-    pub(crate) fn reconstruct<T: ReconSample>(
+    pub fn reconstruct<T: ReconSample>(
         &self,
         backend: splot_core::simd::SimdBackend,
         residual_blocks: &[InterResidualBlock],

@@ -183,34 +183,7 @@ fn plan_rect<E: From<ResidualPlanError>>(
         Some(ResidualReconstructionPlan::ChromaCfl { .. })
     ) && (width_chunks > 1 || height_chunks > 1);
     let chroma_block = block_ctx.plane_block(PlaneId::U);
-    if width_chunks == 1 && height_chunks == 1 {
-        if block.row4() < block_ctx.frame_mi_rows() && block.col4() < block_ctx.frame_mi_cols() {
-            planes(ResidualPlanePlan::new(
-                block_ctx,
-                PlaneId::Y,
-                luma_reconstruction.for_luma_transform_row(true),
-                block.width4(),
-                block.height4(),
-                luma_fsc_mode,
-                luma_fsc_mode,
-                luma_lossless_tx_size,
-                false,
-            )?)?;
-            if let Some(reconstruction) = chroma_reconstruction {
-                push_chroma_plans(
-                    planes,
-                    block_ctx,
-                    reconstruction,
-                    chroma_block.width4(),
-                    chroma_block.height4(),
-                    luma_fsc_mode,
-                    false,
-                )?;
-            }
-        }
-        return Ok(());
-    }
-
+    let single_chunk = width_chunks == 1 && height_chunks == 1;
     for start_chunk_y in (0..height_chunks).step_by(2) {
         for start_chunk_x in (0..width_chunks).step_by(2) {
             for chunk_y in start_chunk_y..(start_chunk_y + 2).min(height_chunks) {
@@ -220,12 +193,15 @@ fn plan_rect<E: From<ResidualPlanError>>(
                     {
                         continue;
                     }
-                    let chunk_luma_reconstruction =
-                        luma_reconstruction.for_luma_transform_row(chunk_y == 0);
+                    let y_ctx = if single_chunk {
+                        block_ctx
+                    } else {
+                        residual_chunk_ctx(block_ctx, chunk_x, chunk_y, 1, 1)?
+                    };
                     planes(ResidualPlanePlan::new(
-                        residual_chunk_ctx(block_ctx, chunk_x, chunk_y, 1, 1)?,
+                        y_ctx,
                         PlaneId::Y,
-                        chunk_luma_reconstruction,
+                        luma_reconstruction.for_luma_transform_row(chunk_y == 0),
                         block.width4(),
                         block.height4(),
                         luma_fsc_mode,
@@ -237,15 +213,17 @@ fn plan_rect<E: From<ResidualPlanError>>(
                         && (!double_chroma_w || chunk_x.is_multiple_of(2))
                         && (!double_chroma_h || chunk_y.is_multiple_of(2))
                     {
-                        let chunk_width = if double_chroma_w { 2 } else { 1 };
-                        let chunk_height = if double_chroma_h { 2 } else { 1 };
-                        let chroma_ctx = residual_chunk_ctx(
-                            block_ctx,
-                            chunk_x,
-                            chunk_y,
-                            chunk_width,
-                            chunk_height,
-                        )?;
+                        let chroma_ctx = if single_chunk {
+                            block_ctx
+                        } else {
+                            residual_chunk_ctx(
+                                block_ctx,
+                                chunk_x,
+                                chunk_y,
+                                if double_chroma_w { 2 } else { 1 },
+                                if double_chroma_h { 2 } else { 1 },
+                            )?
+                        };
                         push_chroma_plans(
                             planes,
                             chroma_ctx,
