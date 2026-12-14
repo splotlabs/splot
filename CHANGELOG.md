@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+## [0.6.0](https://github.com/splotlabs/splot/compare/v0.5.0...v0.6.0) - 2026-12-14
+
+### Added
+
+- *(decode)* capture selected DC and horizontal prediction operands ([#2415](https://github.com/splotlabs/splot/pull/2415))
+
+### Other
+
+- *(cli)* [**breaking**] move decoded frame SHA-256 out of the codec ([#2395](https://github.com/splotlabs/splot/pull/2395))
+- simplify AV2 frame state, reconstruction and header handling ([#2381](https://github.com/splotlabs/splot/pull/2381))
+- *(decode)* overlap display grain and reduce temporal projection work ([#2376](https://github.com/splotlabs/splot/pull/2376))
+- reuse parsed headers and remove redundant mux and validation work ([#2380](https://github.com/splotlabs/splot/pull/2380))
+- simplify codec data flow, test fixtures and policy checks ([#2377](https://github.com/splotlabs/splot/pull/2377))
+- *(decode)* reuse sequence, input and digest storage across decoder calls ([#2390](https://github.com/splotlabs/splot/pull/2390))
+- *(decode)* reuse grain models and display storage ([#2388](https://github.com/splotlabs/splot/pull/2388))
+- *(decode)* reuse parsed records, tile spans and frame scratch ([#2384](https://github.com/splotlabs/splot/pull/2384))
+- *(recon)* maximize ARM and x86 SIMD kernel speed, deduplicate multi-version kernels ([#2368](https://github.com/splotlabs/splot/pull/2368))
+- deep slop, duplication, and wasted-work cleanup ([#2369](https://github.com/splotlabs/splot/pull/2369))
+- *(decode)* move pixel filter kernels to splot-recon and adopt rolling loop-filter pipeline (Pass 3 Phase 4) ([#2412](https://github.com/splotlabs/splot/pull/2412))
+- *(decode)* simplify reconstruction rows and ordered filter publication ([#2410](https://github.com/splotlabs/splot/pull/2410))
+- *(decode)* finish ready reconstruction batches in place and simplify packed rectangles ([#2409](https://github.com/splotlabs/splot/pull/2409))
+- *(decode)* reuse the output batch across layers and sequences ([#2408](https://github.com/splotlabs/splot/pull/2408))
+- *(decode)* share inter prediction and skip completed replay ranges ([#2406](https://github.com/splotlabs/splot/pull/2406))
+- *(decode)* publish motion bands at ordered row boundaries ([#2405](https://github.com/splotlabs/splot/pull/2405))
+- *(decode)* reconstruct the next ordered batch directly in the frame ([#2403](https://github.com/splotlabs/splot/pull/2403))
+- *(decode)* simplify frame task ownership and reuse TIP band storage ([#2401](https://github.com/splotlabs/splot/pull/2401))
+- *(decode)* simplify residual replay and reconstruction row storage ([#2400](https://github.com/splotlabs/splot/pull/2400))
+- *(decode)* store record positions in each deferred filter leaf ([#2397](https://github.com/splotlabs/splot/pull/2397))
+- *(decode)* keep scheduled rows in reusable batches ([#2396](https://github.com/splotlabs/splot/pull/2396))
+- *(decode)* borrow direct tile storage during reconstruction ([#2394](https://github.com/splotlabs/splot/pull/2394))
+- *(decode)* transfer filter records without frame capacity hints ([#2393](https://github.com/splotlabs/splot/pull/2393))
+- *(decode)* grow spare storage with decoder demand ([#2391](https://github.com/splotlabs/splot/pull/2391))
+- *(decode)* reuse reconstruction rows, tile results and scheduler storage ([#2389](https://github.com/splotlabs/splot/pull/2389))
+- *(decode)* reduce trajectory scans and motion plane copies ([#2385](https://github.com/splotlabs/splot/pull/2385))
+- *(decode)* skip zero GDF corrections and unify CCSO row filtering ([#2383](https://github.com/splotlabs/splot/pull/2383))
+- share test builds and parallelize checks and instruction counts ([#2379](https://github.com/splotlabs/splot/pull/2379))
+- *(decode)* simplify frame admission and retained byte accounting ([#2378](https://github.com/splotlabs/splot/pull/2378))
+- *(recon)* finish missing-docs cleanup; per-file audit ledger ([#2371](https://github.com/splotlabs/splot/pull/2371))
+- *(encode)* reuse identical streams and reduce encoder CI work ([#2373](https://github.com/splotlabs/splot/pull/2373))
+- *(recon)* keep ext-warp intermediate in SIMD and dedup GDF zero-reach loads ([#2414](https://github.com/splotlabs/splot/pull/2414))
+- *(recon)* select the row copy width once per rectangle ([#2402](https://github.com/splotlabs/splot/pull/2402))
+- *(recon)* simplify optical flow precision and quotient rounding ([#2387](https://github.com/splotlabs/splot/pull/2387))
+- *(recon)* share AVX2 filter setup across paired chroma cells ([#2386](https://github.com/splotlabs/splot/pull/2386))
+- *(recon)* share AVX2 motion dispatch and check search windows once ([#2382](https://github.com/splotlabs/splot/pull/2382))
+
 ## [0.5.0](https://github.com/splotlabs/splot/compare/v0.4.0...v0.5.0) - 2026-12-10
 
 ### Added
