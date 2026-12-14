@@ -6,12 +6,14 @@
 //! Feature tracking: `DECODE-STREAMING-API`.
 
 mod entropy;
+mod filtering;
 mod operands;
 mod prediction;
 mod residual;
 pub(crate) mod stages;
 mod transform;
 pub use entropy::*;
+pub use filtering::*;
 pub use operands::*;
 pub use prediction::*;
 pub use residual::*;
@@ -285,6 +287,8 @@ pub struct BlockEvidenceReport {
     pub prediction: Option<PredictionEvidence>,
     /// Signed residual arithmetic on a complete single-sample request.
     pub residual: Option<ResidualEvidence>,
+    /// One verified reconstruction or filter operation at the selected point.
+    pub calculation: Option<SampleCalculation>,
     /// Symbol observations when the decoder found the requested scope.
     pub entropy: Option<BlockEntropyEvidence>,
 }
@@ -325,6 +329,7 @@ struct CaptureState {
     stages: Option<stages::StageSamples>,
     prediction: Option<PredictionEvidence>,
     residual: Option<ResidualEvidence>,
+    ccso: Option<CcsoEvidence>,
     stage_depth: Option<BitDepth>,
     reports: VecDeque<BlockEvidenceReport>,
     last_report: Option<BlockEvidenceReport>,
@@ -495,8 +500,10 @@ impl BlockEvidenceState {
             status == BlockEvidenceStatus::Complete
                 && stages.iter().any(|stage| evidence.matches(stage))
         });
+        let operation = self.request.stage_samples.and_then(|s| s.operation);
+        let calculation = state.finish_calculation(operation, &stages, &mut status);
         if status == BlockEvidenceStatus::Complete
-            && match self.request.stage_samples.and_then(|s| s.operation) {
+            && match operation {
                 Some(DecodeStage::Prediction) => prediction.is_none(),
                 Some(DecodeStage::Residual) => residual.is_none(),
                 _ => false,
@@ -512,6 +519,7 @@ impl BlockEvidenceState {
             stages,
             prediction,
             residual,
+            calculation,
             entropy,
         };
         state.finished = session_ended
@@ -529,6 +537,7 @@ impl BlockEvidenceState {
             report.status = BlockEvidenceStatus::AllocationFailed;
             report.prediction = None;
             report.residual = None;
+            report.calculation = None;
         }
         state.last_report = Some(report);
     }

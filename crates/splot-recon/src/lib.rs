@@ -122,7 +122,8 @@ pub use blend_mask::{
     blend_mask_wide_with,
 };
 pub use ccso_filter::{
-    CCSO_LUT_LEN, CCSO_OFFSET, CcsoRowConfig, CcsoUnitPlanes, ccso_filter_unit_with,
+    CCSO_LUT_LEN, CCSO_OFFSET, CcsoLuma, CcsoProbe, CcsoRowConfig, CcsoSample, CcsoUnitPlanes,
+    ccso_filter_unit_observed_with, ccso_filter_unit_with,
 };
 pub use cdef_filter::{
     CDEF_DIRECTIONS, CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT,

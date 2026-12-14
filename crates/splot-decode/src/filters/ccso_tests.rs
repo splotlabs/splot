@@ -141,6 +141,8 @@ fn ccso_tile_clamp_and_lossless_preservation() {
             Some((&starts, &starts)),
             None,
             &mut saved,
+            #[cfg(feature = "block-evidence")]
+            None,
         )
         .unwrap();
     });

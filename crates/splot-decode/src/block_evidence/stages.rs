@@ -64,6 +64,38 @@ impl BlockEvidenceRequest {
         self.sample(plane, x, y, DecodeStage::Residual)
     }
 
+    /// Captures the § 7.14.3 luma prediction, signed residual and reconstruction
+    /// at one point. Requires one event and the storage for the stage samples.
+    ///
+    /// # Errors
+    ///
+    /// Returns a geometry error if the sample rectangle cannot be represented.
+    pub fn with_reconstruction_sample(
+        self,
+        plane: PlaneId,
+        x: usize,
+        y: usize,
+    ) -> Result<Self, splot_recon::ReconError> {
+        self.sample(plane, x, y, DecodeStage::Reconstruction)
+    }
+
+    /// Captures the § 7.19 CCSO branch and luma dependencies of one native
+    /// plane sample. Active stripes with a lossless override or inactive reference
+    /// update at the selected point return unavailable. Requires one event and
+    /// the storage for the stage samples.
+    ///
+    /// # Errors
+    ///
+    /// Returns a geometry error if the sample rectangle cannot be represented.
+    pub fn with_ccso_sample(
+        self,
+        plane: PlaneId,
+        x: usize,
+        y: usize,
+    ) -> Result<Self, splot_recon::ReconError> {
+        self.sample(plane, x, y, DecodeStage::Ccso)
+    }
+
     fn sample(
         self,
         plane: PlaneId,
