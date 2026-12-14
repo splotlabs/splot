@@ -58,37 +58,22 @@ pub(super) fn horizontal<S: Simd>(
 #[inline(always)]
 pub(super) fn vertical<S: Simd>(
     simd: S,
-    intermediate: &[i16; 36],
+    intermediate: &[i16x8<S>; 5],
     phase: usize,
     round1: u32,
-) -> [i32; 16] {
+) -> [i32x8<S>; 2] {
     let pairs = &VERTICAL[phase % PHASES];
-    let line = |k: usize| {
-        let lanes = intermediate
-            .get(4 * k..)
-            .and_then(<[i16]>::first_chunk::<16>);
-        lanes.map_or(i16x16::splat(simd, 0), |lanes| {
-            i16x16::load_array_ref(simd, lanes)
-        })
-    };
     let bias = i32x8::splat(simd, 1 << (round1 - 1));
     let (mut low, mut high) = (bias, bias);
     for (pair, weights) in pairs.iter().enumerate() {
-        let ((a0, a1), (b0, b1)) = (line(2 * pair).split(), line(2 * pair + 1).split());
+        let (a0, a1) = (intermediate[pair], intermediate[pair + 1]);
+        let b0 = a0.slide::<4>(a1);
+        let b1 = a1.slide::<4>(intermediate[pair + 2]);
         let weights = i16x16::load_array_ref(simd, weights);
         let (near, far) = (a0.interleave(b0), a1.interleave(b1));
         low += near.0.combine(far.0).pairwise_dot_product(weights);
         high += near.1.combine(far.1).pairwise_dot_product(weights);
     }
     let ((row0, row2), (row1, row3)) = ((low >> round1).split(), (high >> round1).split());
-    let mut rows = [0; 16];
-    for (rows, row) in rows
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip([row0, row1, row2, row3])
-    {
-        *rows = row.to_array();
-    }
-    rows
+    [row0.combine(row1), row2.combine(row3)]
 }
