@@ -80,8 +80,16 @@ struct Window<'a> {
 
 impl<'a> Window<'a> {
     fn new(reference: &PlaneSlice<'a, u8>, (first_col, first_row): (usize, usize)) -> Option<Self> {
+        Self::new_rows(reference, (first_col, first_row), 15)
+    }
+
+    fn new_rows(
+        reference: &PlaneSlice<'a, u8>,
+        (first_col, first_row): (usize, usize),
+        src_rows: usize,
+    ) -> Option<Self> {
         let (rows, stride) = reference.rows_from(first_row)?;
-        (first_col + 14 * stride + 16 <= rows.len()).then_some(Self {
+        (first_col + (src_rows - 1) * stride + 16 <= rows.len()).then_some(Self {
             rows,
             column: first_col,
             stride,
@@ -186,6 +194,17 @@ impl RowProjection {
         section: usize,
         two_tap: bool,
     ) -> Option<(Window<'a>, [i32; 2])> {
+        self.place_window_rows(reference, section, two_tap, 15)
+    }
+
+    #[inline]
+    fn place_window_rows<'a>(
+        &self,
+        reference: &PlaneSlice<'a, u8>,
+        section: usize,
+        two_tap: bool,
+        src_rows: usize,
+    ) -> Option<(Window<'a>, [i32; 2])> {
         let [first_x, first_y, last_x, last_y] = self.bounds;
         let [width, height] = self.size;
         let x4 = (self.first[0] + section as i64 * self.step[0]) >> self.sub[0];
@@ -195,15 +214,16 @@ impl RowProjection {
         if two_tap && two_tap_phase(phases[0]).is_some() {
             return None;
         }
+        let max_row = src_rows as i64 - 1;
         if col >= first_x
             && col + 14 <= last_x
             && col + 15 < width
             && row >= first_y
-            && row + 14 <= last_y
-            && row + 14 < height
+            && row + max_row <= last_y
+            && row + max_row < height
         {
             return Some((
-                Window::new(reference, (col as usize, row as usize))?,
+                Window::new_rows(reference, (col as usize, row as usize), src_rows)?,
                 phases,
             ));
         }
@@ -211,7 +231,7 @@ impl RowProjection {
             i32::try_from(col).ok()?,
             i32::try_from(row).ok()?,
             15,
-            15,
+            src_rows,
             16,
             self.bounds.map(|b| b as i32),
         )?;
@@ -257,12 +277,16 @@ pub(super) fn put_row<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     shear: &Shear,
-    sections: usize,
+    [width, section_h]: [usize; 2],
     output: &mut [T],
     stride: usize,
 ) -> u64 {
     const LIMIT: i32 = 1 << 20;
-    if sections > 64
+    let sections = width.div_ceil(8);
+    if sections == 0
+        || sections > 64
+        || !(section_h == 8 || section_h == 4)
+        || !(width.is_multiple_of(8) || width % 8 == 4)
         || !(0..LIMIT).contains(&params.block_x)
         || !(0..LIMIT).contains(&params.block_y)
     {
@@ -276,13 +300,53 @@ pub(super) fn put_row<T: ReconSample>(
     let placed = (&projection, shear, sections, stride);
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token() {
-        return avx2::put_row(token, reference, placed, output);
+        if section_h == 8 && width.is_multiple_of(8) {
+            return avx2::put_row(token, reference, placed, output);
+        }
+        return avx2::put_row_sized(token, reference, placed, [width, section_h], output);
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(token) = backend.neon_token() {
+    if section_h == 8
+        && width.is_multiple_of(8)
+        && let Some(token) = backend.neon_token()
+    {
         return neon::put_row(token, reference, placed, output);
     }
     let _ = (backend, placed, output);
+    0
+}
+
+pub(super) fn compound_row<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
+    reference: &PlaneSlice<'_, T>,
+    params: &WarpPredictBlockParams,
+    shear: &Shear,
+    [width, section_h]: [usize; 2],
+    output: &mut [i32],
+    stride: usize,
+) -> u64 {
+    const LIMIT: i32 = 1 << 20;
+    let sections = width.div_ceil(8);
+    if sections == 0
+        || sections > 64
+        || !(section_h == 8 || section_h == 4)
+        || !(width.is_multiple_of(8) || width % 8 == 4)
+        || !(0..LIMIT).contains(&params.block_x)
+        || !(0..LIMIT).contains(&params.block_y)
+    {
+        return 0;
+    }
+    let Some(reference) = reference.as_u8() else {
+        return 0;
+    };
+    #[cfg(target_arch = "x86_64")]
+    if let Some(token) = backend.avx2_token() {
+        let projection = RowProjection::new(reference, params);
+        let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
+        let placed = (&projection, shear, sections, stride);
+        return avx2::compound_row_sized(token, reference, placed, [width, section_h], output);
+    }
+    let _ = (backend, reference, params, shear, output, stride);
     0
 }
 
@@ -291,9 +355,9 @@ mod avx2 {
     use super::{EVEN_ODD, NATURAL, Placed, WARPEDDIFF_PREC_BITS, Window, key, sections};
     use crate::PlaneSlice;
     use crate::gather::rows_u64;
-    use crate::warp_prediction::INTER_ROUND1_NON_COMPOUND;
+    use crate::warp_prediction::{INTER_ROUND1_COMPOUND, INTER_ROUND1_NON_COMPOUND};
     use core::arch::x86_64::*;
-    use fearless_simd::{Avx2, SimdBase, SimdFrom, i32x8, u8x16, u8x32};
+    use fearless_simd::{Avx2, SimdBase, SimdFrom, i32x4, i32x8, u8x16, u8x32};
 
     const fn shuffle(first: usize) -> [u8; 32] {
         let mut out = [0; 32];
@@ -319,9 +383,9 @@ mod avx2 {
             phases: [i32; 2],
             round1: u32,
         ) -> [[i32; 8]; 8] {
-            let pairs = horizontal_pairs(t, window, shear, phases[0]);
+            let pairs = horizontal_pairs::<14>(t, window, shear, phases[0]);
             let shift = _mm_cvtsi32_si128(round1 as i32 + 8);
-            sums(&pairs, shear, phases[1], round1)
+            sums::<14, 8>(&pairs, shear, phases[1], round1)
                 .map(|sum| i32x8::<Avx2>::simd_from(t, _mm256_sra_epi32(sum, shift)).to_array())
         }
     );
@@ -385,33 +449,163 @@ mod avx2 {
             placed: Placed<'_>,
             output: &mut [u8],
         ) -> u64 {
-            const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
             let (_, shear, _, stride) = placed;
             sections(reference, placed, output, |window, phases, target| {
-                let pairs = horizontal_pairs(t, window, shear, phases[0]);
-                let rows = sums(&pairs, shear, phases[1], INTER_ROUND1_NON_COMPOUND);
-                for (pair, rows) in rows.chunks_exact(2).enumerate() {
-                    let words = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(
-                        _mm256_srai_epi32::<{ ROUND1 + 8 }>(rows[0]),
-                        _mm256_srai_epi32::<{ ROUND1 + 8 }>(rows[1]),
-                    ));
-                    let bytes = _mm256_packus_epi16(words, words);
-                    let lines = [
-                        _mm_cvtsi128_si64(_mm256_castsi256_si128(bytes)),
-                        _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(bytes)),
-                    ];
-                    for (row, line) in (2 * pair..).zip(lines) {
-                        if let Some(slot) = target
-                            .get_mut(row * stride..)
-                            .and_then(<[u8]>::first_chunk_mut::<8>)
-                        {
-                            *slot = line.to_le_bytes();
-                        }
-                    }
-                }
+                let pairs = horizontal_pairs::<14>(t, window, shear, phases[0]);
+                let rows = sums::<14, 8>(&pairs, shear, phases[1], INTER_ROUND1_NON_COMPOUND);
+                store_put_section::<8>(rows, target, stride, 8);
             })
         }
     );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn put_row_sized(
+            t: Avx2,
+            reference: &PlaneSlice<'_, u8>,
+            placed: Placed<'_>,
+            size: [usize; 2],
+            output: &mut [u8],
+        ) -> u64 {
+            let [width, section_h] = size;
+            if section_h == 4 {
+                put_sections::<10, 4>(t, reference, placed, width, output)
+            } else {
+                put_sections::<14, 8>(t, reference, placed, width, output)
+            }
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn compound_row_sized(
+            t: Avx2,
+            reference: &PlaneSlice<'_, u8>,
+            placed: Placed<'_>,
+            size: [usize; 2],
+            output: &mut [i32],
+        ) -> u64 {
+            let [width, section_h] = size;
+            if section_h == 4 {
+                compound_sections::<10, 4>(t, reference, placed, width, output)
+            } else {
+                compound_sections::<14, 8>(t, reference, placed, width, output)
+            }
+        }
+    );
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn store_put_section<const H: usize>(
+        rows: [__m256i; H],
+        target: &mut [u8],
+        stride: usize,
+        section_w: usize,
+    ) {
+        const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
+        for (pair, rows) in rows.chunks_exact(2).enumerate() {
+            let words = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(
+                _mm256_srai_epi32::<{ ROUND1 + 8 }>(rows[0]),
+                _mm256_srai_epi32::<{ ROUND1 + 8 }>(rows[1]),
+            ));
+            let bytes = _mm256_packus_epi16(words, words);
+            let lines = [
+                _mm_cvtsi128_si64(_mm256_castsi256_si128(bytes)),
+                _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(bytes)),
+            ];
+            for (row, line) in (2 * pair..).zip(lines) {
+                if section_w == 8 {
+                    if let Some(slot) = target
+                        .get_mut(row * stride..)
+                        .and_then(<[u8]>::first_chunk_mut::<8>)
+                    {
+                        *slot = line.to_le_bytes();
+                    }
+                } else if let Some(slot) = target
+                    .get_mut(row * stride..)
+                    .and_then(<[u8]>::first_chunk_mut::<4>)
+                {
+                    *slot = (line as u32).to_le_bytes();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn put_sections<const PAIRS: usize, const H: usize>(
+        t: Avx2,
+        reference: &PlaneSlice<'_, u8>,
+        (projection, shear, sections, stride): Placed<'_>,
+        width: usize,
+        output: &mut [u8],
+    ) -> u64 {
+        let two_tap = shear[0] == 0 && shear[1] == 0;
+        let mut written = 0;
+        for index in 0..sections {
+            let section_w = (width - 8 * index).min(8);
+            let Some((window, phases)) =
+                projection.place_window_rows(reference, index, two_tap, H + 7)
+            else {
+                continue;
+            };
+            let Some(target) = output.get_mut(8 * index..8 * index + (H - 1) * stride + section_w)
+            else {
+                continue;
+            };
+            let pairs = horizontal_pairs::<PAIRS>(t, &window, shear, phases[0]);
+            let rows = sums::<PAIRS, H>(&pairs, shear, phases[1], INTER_ROUND1_NON_COMPOUND);
+            store_put_section::<H>(rows, target, stride, section_w);
+            written |= 1 << index;
+        }
+        written
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn compound_sections<const PAIRS: usize, const H: usize>(
+        t: Avx2,
+        reference: &PlaneSlice<'_, u8>,
+        (projection, shear, sections, stride): Placed<'_>,
+        width: usize,
+        output: &mut [i32],
+    ) -> u64 {
+        const SHIFT: i32 = INTER_ROUND1_COMPOUND as i32 + 8;
+        let two_tap = shear[0] == 0 && shear[1] == 0;
+        let mut written = 0;
+        for index in 0..sections {
+            let section_w = (width - 8 * index).min(8);
+            let Some((window, phases)) =
+                projection.place_window_rows(reference, index, two_tap, H + 7)
+            else {
+                continue;
+            };
+            let Some(target) = output.get_mut(8 * index..8 * index + (H - 1) * stride + section_w)
+            else {
+                continue;
+            };
+            let pairs = horizontal_pairs::<PAIRS>(t, &window, shear, phases[0]);
+            let rows = sums::<PAIRS, H>(&pairs, shear, phases[1], INTER_ROUND1_COMPOUND);
+            for (row, sum) in rows.into_iter().enumerate() {
+                let shifted = _mm256_srai_epi32::<SHIFT>(sum);
+                if section_w == 8 {
+                    if let Some(slot) = target
+                        .get_mut(row * stride..)
+                        .and_then(<[i32]>::first_chunk_mut::<8>)
+                    {
+                        i32x8::<Avx2>::simd_from(t, shifted).store_array(slot);
+                    }
+                } else if let Some(slot) = target
+                    .get_mut(row * stride..)
+                    .and_then(<[i32]>::first_chunk_mut::<4>)
+                {
+                    i32x4::<Avx2>::simd_from(t, _mm256_castsi256_si128(shifted)).store_array(slot);
+                }
+            }
+            written |= 1 << index;
+        }
+        written
+    }
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -447,28 +641,28 @@ mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn horizontal_pairs(
+    fn horizontal_pairs<const PAIRS: usize>(
         t: Avx2,
         window: &Window<'_>,
         [alpha, beta, ..]: [i32; 4],
         sx4: i32,
-    ) -> [__m256i; 14] {
+    ) -> [__m256i; PAIRS] {
         if shared_shear(alpha) {
-            horizontal::<true>(t, window, alpha, beta, sx4)
+            horizontal::<true, PAIRS>(t, window, alpha, beta, sx4)
         } else {
-            horizontal::<false>(t, window, alpha, beta, sx4)
+            horizontal::<false, PAIRS>(t, window, alpha, beta, sx4)
         }
     }
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn horizontal<const SHARED: bool>(
+    fn horizontal<const SHARED: bool, const PAIRS: usize>(
         t: Avx2,
         window: &Window<'_>,
         alpha: i32,
         beta: i32,
         sx4: i32,
-    ) -> [__m256i; 14] {
+    ) -> [__m256i; PAIRS] {
         let shuffle_a: __m256i = u8x32::load_array(t, SHUFFLE_A).into();
         let shuffle_b: __m256i = u8x32::load_array(t, SHUFFLE_B).into();
         let (scale, bias) = (_mm256_set1_epi16(1 << 13), _mm256_set1_epi32(1 << 15));
@@ -504,28 +698,28 @@ mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn sums(
-        pairs: &[__m256i; 14],
+    fn sums<const PAIRS: usize, const H: usize>(
+        pairs: &[__m256i; PAIRS],
         [.., gamma, delta]: [i32; 4],
         sy4: i32,
         round1: u32,
-    ) -> [__m256i; 8] {
+    ) -> [__m256i; H] {
         if shared_shear(gamma) {
-            vertical::<true>(pairs, gamma, delta, sy4, round1)
+            vertical::<true, PAIRS, H>(pairs, gamma, delta, sy4, round1)
         } else {
-            vertical::<false>(pairs, gamma, delta, sy4, round1)
+            vertical::<false, PAIRS, H>(pairs, gamma, delta, sy4, round1)
         }
     }
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn vertical<const SHARED: bool>(
-        pairs: &[__m256i; 14],
+    fn vertical<const SHARED: bool, const PAIRS: usize, const H: usize>(
+        pairs: &[__m256i; PAIRS],
         gamma: i32,
         delta: i32,
         sy4: i32,
         round1: u32,
-    ) -> [__m256i; 8] {
+    ) -> [__m256i; H] {
         let step = |shear: i32| shear << (23 - WARPEDDIFF_PREC_BITS);
         let round = _mm256_set1_epi32(1 << (round1 + 7));
         let zero = _mm256_setzero_si256();

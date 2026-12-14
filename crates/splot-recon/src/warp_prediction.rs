@@ -186,12 +186,32 @@ impl PreparedWarpPrediction {
         splot_core::with_simd!(backend, simd => {
             for local_y in (0..height).step_by(WARPED_BLOCK_SIZE) {
                 let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
-                for local_x in (0..width).step_by(WARPED_BLOCK_SIZE) {
+                let row = WarpPredictBlockParams {
+                    block_x: x as i32,
+                    block_y: (y + local_y) as i32,
+                    ..self.params
+                };
+                let written = output
+                    .get_mut(local_y * width..)
+                    .map_or(0, |target| {
+                        eight_bit::compound_row(
+                            backend,
+                            reference,
+                            &row,
+                            &self.shear,
+                            [width, section_h],
+                            target,
+                            width,
+                        )
+                    });
+                for (section, local_x) in (0..width).step_by(WARPED_BLOCK_SIZE).enumerate() {
+                    if section < 64 && written >> section & 1 != 0 {
+                        continue;
+                    }
                     let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
                     let params = WarpPredictBlockParams {
                         block_x: (x + local_x) as i32,
-                        block_y: (y + local_y) as i32,
-                        ..self.params
+                        ..row
                     };
                     warp_predict_section(
                         backend,
@@ -291,21 +311,17 @@ impl PreparedWarpPrediction {
                     block_y: (y + local_y) as i32,
                     ..self.params
                 };
-                let written = match output.get_mut(local_y * stride..) {
-                    Some(target) if section_h == WARPED_BLOCK_SIZE => {
-                        let sections = width / WARPED_BLOCK_SIZE;
-                        eight_bit::put_row(
-                            backend,
-                            reference,
-                            &row,
-                            &self.shear,
-                            sections,
-                            target,
-                            stride,
-                        )
-                    }
-                    _ => 0,
-                };
+                let written = output.get_mut(local_y * stride..).map_or(0, |target| {
+                    eight_bit::put_row(
+                        backend,
+                        reference,
+                        &row,
+                        &self.shear,
+                        [width, section_h],
+                        target,
+                        stride,
+                    )
+                });
                 for (section, local_x) in (0..width).step_by(WARPED_BLOCK_SIZE).enumerate() {
                     if section < 64 && written >> section & 1 != 0 {
                         continue;
@@ -603,48 +619,69 @@ pub fn ext_warp_predict_block_with<T: ReconSample>(
                 };
                 for i4 in top..(top + 2).min(rows) {
                     for j4 in left..(left + 2).min(columns) {
-                        let predicted = ext_warp_predict_unit_simd(
+                        let [rows01, rows23] = ext_warp_predict_unit_simd(
                             simd, reference, &bounded, i4, j4, round1,
                         )?;
                         match &mut target {
                             ExtWarpOutput::Clipped { output, stride } => {
                                 let actual = output.len();
-                                let mut store_pair = |row: usize, values: &[i32; 8]| -> Result<()> {
-                                    let (low, high) = i32x8::load_array_ref(simd, values).split();
-                                    let narrowed = low.saturating_narrow(high);
-                                    for half in 0..2 {
-                                        let start = (i4 * 4 + row + half) * *stride + j4 * 4;
-                                        let dst = output
-                                            .get_mut(start..start + 4)
+                                let (r0, r1) = rows01.split();
+                                let (r2, r3) = rows23.split();
+                                let c01 = r0
+                                    .saturating_narrow(r1)
+                                    .clamp(0, max_sample)
+                                    .bitcast::<u16x8<_>>();
+                                let c23 = r2
+                                    .saturating_narrow(r3)
+                                    .clamp(0, max_sample)
+                                    .bitcast::<u16x8<_>>();
+                                if let Some(u8_out) = T::u8_slice_mut(output) {
+                                    let bytes = c01.narrow(c23).to_array();
+                                    for (row, src) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                                        let start = (i4 * 4 + row) * *stride + j4 * 4;
+                                        *u8_out
+                                            .get_mut(start..)
+                                            .and_then(<[u8]>::first_chunk_mut::<4>)
                                             .ok_or(ReconError::BufferLengthMismatch {
                                                 expected: start + 4,
                                                 actual,
-                                            })?;
-                                        let shifted = if half == 0 {
-                                            narrowed
-                                        } else {
-                                            let [_, _, _, _, a, b, c, d] = narrowed.to_array();
-                                            i16x8::load_array(simd, [a, b, c, d, 0, 0, 0, 0])
-                                        };
-                                        store_clipped_row(simd, dst, shifted, max_sample);
+                                            })? = *src;
                                     }
-                                    Ok(())
-                                };
-                                let pairs = predicted.as_chunks::<8>().0;
-                                store_pair(0, &pairs[0])?;
-                                store_pair(2, &pairs[1])?;
+                                } else if let Some(u16_out) = T::u16_slice_mut(output) {
+                                    let top_rows = c01.to_array();
+                                    let bot_rows = c23.to_array();
+                                    for (row, src) in top_rows
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .chain(bot_rows.as_chunks::<4>().0.iter())
+                                        .enumerate()
+                                    {
+                                        let start = (i4 * 4 + row) * *stride + j4 * 4;
+                                        *u16_out
+                                            .get_mut(start..)
+                                            .and_then(<[u16]>::first_chunk_mut::<4>)
+                                            .ok_or(ReconError::BufferLengthMismatch {
+                                                expected: start + 4,
+                                                actual,
+                                            })? = *src;
+                                    }
+                                }
                             }
                             ExtWarpOutput::Compound(samples) => {
                                 let actual = samples.len();
-                                for (row, src) in predicted.as_chunks::<4>().0.iter().enumerate() {
+                                let (r0, r1) = rows01.split();
+                                let (r2, r3) = rows23.split();
+                                for (row, vec) in [r0, r1, r2, r3].into_iter().enumerate() {
                                     let start = (i4 * 4 + row) * width + j4 * 4;
-                                    *samples
+                                    let slot = samples
                                         .get_mut(start..)
                                         .and_then(<[i32]>::first_chunk_mut::<4>)
                                         .ok_or(ReconError::BufferLengthMismatch {
                                             expected: start + 4,
                                             actual,
-                                        })? = *src;
+                                        })?;
+                                    vec.store_array(slot);
                                 }
                             }
                         }
@@ -673,7 +710,13 @@ pub fn ext_warp_predict_unit_with<T: ReconSample>(
     };
     validate_params(params)?;
     splot_core::with_simd!(backend, simd => {
-        ext_warp_predict_unit_simd(simd, reference, params, i4, j4, round1)
+        let [rows01, rows23] =
+            ext_warp_predict_unit_simd(simd, reference, params, i4, j4, round1)?;
+        let mut out = [0i32; 16];
+        let halves = out.as_chunks_mut::<8>().0;
+        rows01.store_array(&mut halves[0]);
+        rows23.store_array(&mut halves[1]);
+        Ok(out)
     })
 }
 
@@ -685,7 +728,7 @@ fn ext_warp_predict_unit_simd<S: Simd, T: ReconSample>(
     i4: usize,
     j4: usize,
     round1: u32,
-) -> Result<[i32; 16]> {
+) -> Result<[i32x8<S>; 2]> {
     let (sub_x, sub_y) = (
         u32::from(params.subsampling_x),
         u32::from(params.subsampling_y),
@@ -725,7 +768,12 @@ fn ext_warp_predict_unit_simd<S: Simd, T: ReconSample>(
             scale_step(params.reference_scale_x),
             scale_step(params.reference_scale_y),
         ];
-        return ext_warp_predict_scaled(simd, reference, params, [x4, y4], steps, round1);
+        let out = ext_warp_predict_scaled(simd, reference, params, [x4, y4], steps, round1)?;
+        let halves = out.as_chunks::<8>().0;
+        return Ok([
+            i32x8::load_array_ref(simd, &halves[0]),
+            i32x8::load_array_ref(simd, &halves[1]),
+        ]);
     }
     let to_i32 = |v: i64, context: &'static str| {
         i32::try_from(v).map_err(|_| ReconError::ArithmeticOverflow { context })
@@ -754,38 +802,48 @@ fn ext_warp_intermediate<S: Simd, T: ReconSample>(
     params: &WarpPredictBlockParams,
     [ix4, iy4]: [i32; 2],
     phase_x: usize,
-) -> [i16; 36] {
-    let mut intermediate = [0i16; 36];
+) -> [i16x8<S>; 5] {
     let (x, y) = (i64::from(ix4), i64::from(iy4));
     let interior = x - 4 >= i64::from(params.first_x.max(0))
         && x + 4 <= i64::from(params.last_x)
         && x + 5 <= reference.width() as i64
         && y - 4 >= i64::from(params.first_y.max(0))
         && y + 4 <= i64::from(params.last_y);
-    let rounded = |sum: i32x4<S>| {
-        let sum = (sum + (1 << (INTER_ROUND0 - 1))) >> INTER_ROUND0;
-        let lanes = sum.saturating_narrow(sum).to_array();
-        [lanes[0], lanes[1], lanes[2], lanes[3]]
-    };
+    let round_row = |sum: i32x4<S>| (sum + (1 << (INTER_ROUND0 - 1))) >> INTER_ROUND0;
     if interior {
         let col = (ix4 - 4) as usize;
-        for (k, intermediate) in intermediate.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let row_sum = |k: usize| {
             let row = reference.row((iy4 + k as i32 - 4) as usize);
             let first = warp_source_lanes(simd, row, col);
             let second = warp_source_lanes(simd, row, col + 1);
-            *intermediate = rounded(ext_unit::horizontal(simd, first, second, phase_x));
-        }
+            round_row(ext_unit::horizontal(simd, first, second, phase_x))
+        };
+        let r8 = row_sum(8);
+        [
+            row_sum(0).saturating_narrow(row_sum(1)),
+            row_sum(2).saturating_narrow(row_sum(3)),
+            row_sum(4).saturating_narrow(row_sum(5)),
+            row_sum(6).saturating_narrow(row_sum(7)),
+            r8.saturating_narrow(r8),
+        ]
     } else {
         let bounds = [params.first_x, params.last_x];
         let columns = clamped_columns(simd, reference.width(), ix4 - 4, bounds);
-        for (k, intermediate) in intermediate.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let row_sum = |k: usize| {
             let row = (iy4 + k as i32 - 4).clamp(params.first_y, params.last_y) as usize;
             let (first, rest) = clamped_span(simd, reference.row(row), columns);
             let second = first.slide::<1>(rest);
-            *intermediate = rounded(ext_unit::horizontal(simd, first, second, phase_x));
-        }
+            round_row(ext_unit::horizontal(simd, first, second, phase_x))
+        };
+        let r8 = row_sum(8);
+        [
+            row_sum(0).saturating_narrow(row_sum(1)),
+            row_sum(2).saturating_narrow(row_sum(3)),
+            row_sum(4).saturating_narrow(row_sum(5)),
+            row_sum(6).saturating_narrow(row_sum(7)),
+            r8.saturating_narrow(r8),
+        ]
     }
-    intermediate
 }
 
 const _: () = {

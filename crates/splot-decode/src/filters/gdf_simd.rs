@@ -132,10 +132,16 @@ fn window_range<S: Simd, W: WindowRows>(
                         TAP_COLUMN_REACH[if above < below { above } else { below }]
                     };
                     let row = window.row(ROW);
-                    for col in [TAP_REACH - REACH, TAP_REACH + REACH] {
-                        let samples = u16x16::from_slice(simd, &row[col..col + 16]);
+                    if REACH == 0 {
+                        let samples = u16x16::from_slice(simd, &row[TAP_REACH..TAP_REACH + 16]);
                         low = low.min(samples);
                         high = high.max(samples);
+                    } else {
+                        for col in [TAP_REACH - REACH, TAP_REACH + REACH] {
+                            let samples = u16x16::from_slice(simd, &row[col..col + 16]);
+                            low = low.min(samples);
+                            high = high.max(samples);
+                        }
                     }
                 })*
             };

@@ -325,3 +325,160 @@ fn ext_warp_and_validation_match_oracle() {
         Err(ReconError::ArithmeticOverflow { .. })
     ));
 }
+
+#[test]
+fn narrow_and_compound_warp_and_ext_warp_match_oracle() {
+    let backend = crate::test_backend();
+    let sse2 = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
+        .ok()
+        .map(splot_core::simd::ResolvedBackend::backend);
+    let model = [20_480, 12_288, 66_236, -900, 1100, 64_936];
+    let (w, h) = (48usize, 48usize);
+    let src_u8: Vec<u8> = (0..w * h)
+        .map(|i| ((i * 53 + (i / w) * 37 + 19) % 256) as u8)
+        .collect();
+    let src_u16: Vec<u16> = (0..w * h)
+        .map(|i| ((i * 197 + (i / w) * 89 + 41) % 1024) as u16)
+        .collect();
+    let ref_u8 = crate::PlaneSlice::from_contiguous(&src_u8, w, h).unwrap();
+    let ref_u16 = crate::PlaneSlice::from_contiguous(&src_u16, w, h).unwrap();
+    for (bx, by) in [(16, 16), (0, 0), (w - 16, h - 16)] {
+        let mut p8 = default_params(bx as i32, by as i32, w as i32, h as i32);
+        p8.warp_params = model;
+        p8.bit_depth = BitDepth::Eight;
+        let prep8 = PreparedWarpPrediction::new(&p8).unwrap();
+        let mut p10 = p8;
+        p10.bit_depth = BitDepth::Ten;
+        let prep10 = PreparedWarpPrediction::new(&p10).unwrap();
+        for [bw, bh] in [[4, 4], [4, 8], [8, 4], [16, 4], [4, 16], [8, 8], [16, 16]] {
+            if bx + bw > w || by + bh > h {
+                continue;
+            }
+            let stride = bw + 3;
+            let mut got8 = vec![0xA5u8; bh * stride];
+            let mut want8 = vec![0xA5u8; bh * stride];
+            let mut got_c8 = vec![0i32; bw * bh];
+            let mut want_c8 = vec![0i32; bw * bh];
+            for ly in (0..bh).step_by(8) {
+                let sh = (bh - ly).min(8);
+                for lx in (0..bw).step_by(8) {
+                    let sw = (bw - lx).min(8);
+                    let sp = WarpPredictBlockParams {
+                        block_x: (bx + lx) as i32,
+                        block_y: (by + ly) as i32,
+                        ..p8
+                    };
+                    let non_comp = oracle::section(&ref_u8, &sp, INTER_ROUND1_NON_COMPOUND);
+                    let comp = oracle::section(&ref_u8, &sp, INTER_ROUND1_COMPOUND);
+                    for r in 0..sh {
+                        for c in 0..sw {
+                            want8[(ly + r) * stride + lx + c] =
+                                non_comp[r * 8 + c].clamp(0, 255) as u8;
+                            want_c8[(ly + r) * bw + lx + c] = comp[r * 8 + c];
+                        }
+                    }
+                }
+            }
+            prep8
+                .predict_clipped_into_with(backend, &ref_u8, [bx, by, bw, bh], &mut got8, stride)
+                .unwrap();
+            assert_eq!(got8, want8, "clipped u8 ({bx},{by}) {bw}x{bh}");
+
+            prep8
+                .predict_compound_into_with(backend, &ref_u8, [bx, by, bw, bh], &mut got_c8)
+                .unwrap();
+            assert_eq!(got_c8, want_c8, "compound u8 ({bx},{by}) {bw}x{bh}");
+
+            let mut got_ext8 = vec![0x5Au8; bh * stride];
+            let mut want_ext8 = vec![0x5Au8; bh * stride];
+            let mut got_ec = vec![0i32; bw * bh];
+            let mut want_ec = vec![0i32; bw * bh];
+            let mut got_ext10 = vec![0x5Au16; bh * stride];
+            let mut want_ext10 = vec![0x5Au16; bh * stride];
+            for i4 in 0..bh / 4 {
+                for j4 in 0..bw / 4 {
+                    let u8_nc =
+                        ext_warp_predict_unit_with(backend, &ref_u8, &p8, i4, j4, false).unwrap();
+                    let u8_c =
+                        ext_warp_predict_unit_with(backend, &ref_u8, &p8, i4, j4, true).unwrap();
+                    let u10_nc =
+                        ext_warp_predict_unit_with(backend, &ref_u16, &p10, i4, j4, false).unwrap();
+                    for r in 0..4 {
+                        for c in 0..4 {
+                            want_ext8[(i4 * 4 + r) * stride + j4 * 4 + c] =
+                                u8_nc[r * 4 + c].clamp(0, 255) as u8;
+                            want_ec[(i4 * 4 + r) * bw + j4 * 4 + c] = u8_c[r * 4 + c];
+                            want_ext10[(i4 * 4 + r) * stride + j4 * 4 + c] =
+                                u10_nc[r * 4 + c].clamp(0, 1023) as u16;
+                        }
+                    }
+                }
+            }
+            ext_warp_predict_block_with(
+                backend,
+                &ref_u8,
+                &p8,
+                [bw, bh],
+                |_, _| [0, 0, w as i32 - 1, h as i32 - 1],
+                ExtWarpOutput::Clipped {
+                    output: &mut got_ext8,
+                    stride,
+                },
+            )
+            .unwrap();
+            assert_eq!(got_ext8, want_ext8, "ext clipped u8 ({bx},{by}) {bw}x{bh}");
+
+            ext_warp_predict_block_with(
+                backend,
+                &ref_u8,
+                &p8,
+                [bw, bh],
+                |_, _| [0, 0, w as i32 - 1, h as i32 - 1],
+                ExtWarpOutput::Compound(&mut got_ec),
+            )
+            .unwrap();
+            assert_eq!(got_ec, want_ec, "ext compound u8 ({bx},{by}) {bw}x{bh}");
+
+            ext_warp_predict_block_with(
+                backend,
+                &ref_u16,
+                &p10,
+                [bw, bh],
+                |_, _| [0, 0, w as i32 - 1, h as i32 - 1],
+                ExtWarpOutput::Clipped {
+                    output: &mut got_ext10,
+                    stride,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                got_ext10, want_ext10,
+                "ext clipped u10 ({bx},{by}) {bw}x{bh}"
+            );
+
+            if let Some(portable) = sse2 {
+                let mut got10 = vec![0x5Au16; bh * stride];
+                let mut want10 = vec![0x5Au16; bh * stride];
+                prep10
+                    .predict_clipped_into_with(
+                        backend,
+                        &ref_u16,
+                        [bx, by, bw, bh],
+                        &mut got10,
+                        stride,
+                    )
+                    .unwrap();
+                prep10
+                    .predict_clipped_into_with(
+                        portable,
+                        &ref_u16,
+                        [bx, by, bw, bh],
+                        &mut want10,
+                        stride,
+                    )
+                    .unwrap();
+                assert_eq!(got10, want10, "clipped u10 ({bx},{by}) {bw}x{bh}");
+            }
+        }
+    }
+}
