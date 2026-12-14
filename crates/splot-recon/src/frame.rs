@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Immutable decoded output frame model.
+#![expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use std::sync::Arc;
 
@@ -24,7 +25,6 @@ pub struct DecodedFrameInfo {
 
 impl DecodedFrameInfo {
     /// Creates decoded output frame metadata after validating crop geometry.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(
         output_index: OutputIndex,
         bit_depth: BitDepth,
@@ -34,7 +34,6 @@ impl DecodedFrameInfo {
     ) -> Result<Self> {
         visible_luma_rect.ensure_within(coded_luma_size)?;
         validate_crop_alignment(pixel_format, visible_luma_rect)?;
-
         Ok(Self {
             output_index,
             bit_depth,
@@ -66,7 +65,6 @@ impl DecodedFrameInfo {
     }
 
     /// Sets reconstruction storage dimensions without changing the header size or crop.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn with_storage_luma_size(mut self, storage: PlaneSize) -> Result<Self> {
         PlaneRect::new(
             0,
@@ -137,7 +135,7 @@ impl<T: ReconSample> FramePlanes<T> {
 #[derive(Debug, Default)]
 pub struct FramePlaneSamples<T: ReconSample> {
     planes: [crate::PlaneBuf<T>; 3],
-    pub(crate) pool: Option<std::sync::Arc<crate::PlanePool>>,
+    pub(crate) pool: Option<Arc<crate::PlanePool>>,
 }
 
 impl<T: ReconSample> FramePlaneSamples<T> {
@@ -156,8 +154,8 @@ impl<T: ReconSample> FramePlaneSamples<T> {
 
     /// Names the pool this set's storage returns to.
     #[must_use]
-    pub fn with_pool(mut self, pool: Option<&std::sync::Arc<crate::PlanePool>>) -> Self {
-        self.pool = pool.map(std::sync::Arc::clone);
+    pub fn with_pool(mut self, pool: Option<&Arc<crate::PlanePool>>) -> Self {
+        self.pool = pool.map(Arc::clone);
         self
     }
 
@@ -191,18 +189,16 @@ pub enum RetiredFramePlanes {
 
 impl RetiredFramePlanes {
     pub(crate) fn take_eight(&mut self) -> FramePlaneSamples<u8> {
-        if let Self::Eight(samples) = core::mem::take(self) {
-            samples
-        } else {
-            FramePlaneSamples::default()
+        match core::mem::take(self) {
+            Self::Eight(s) => s,
+            _ => FramePlaneSamples::default(),
         }
     }
 
     pub(crate) fn take_ten(&mut self) -> FramePlaneSamples<u16> {
-        if let Self::Ten(samples) = core::mem::take(self) {
-            samples
-        } else {
-            FramePlaneSamples::default()
+        match core::mem::take(self) {
+            Self::Ten(s) => s,
+            _ => FramePlaneSamples::default(),
         }
     }
 }
@@ -216,7 +212,6 @@ pub struct DecodedFrame<T: ReconSample> {
 
 impl<T: ReconSample> DecodedFrame<T> {
     /// Creates a decoded output frame after validating AV2-derived invariants.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn try_new(info: DecodedFrameInfo, planes: FramePlanes<T>) -> Result<Self> {
         Self::validate(info, &planes, true)?;
         Ok(Self { info, planes })
@@ -275,14 +270,11 @@ impl<T: ReconSample> DecodedFrame<T> {
     #[must_use]
     pub fn into_plane_samples(self) -> FramePlaneSamples<T> {
         let FramePlanes { y, u, v } = self.planes;
-        FramePlaneSamples {
-            planes: [
-                y.into_samples(),
-                u.map(Plane::into_samples).unwrap_or_default(),
-                v.map(Plane::into_samples).unwrap_or_default(),
-            ],
-            pool: None,
-        }
+        FramePlaneSamples::new(
+            y.into_samples(),
+            u.map(Plane::into_samples),
+            v.map(Plane::into_samples),
+        )
     }
 
     /// Returns the decoded output frame metadata.
@@ -393,8 +385,10 @@ impl<T: ReconSample> SharedFrame<T> {
             info: frame.info,
             planes: FramePlanes::new(crate::plane::Plane::vacant(), None, None),
         };
-        let taken = core::mem::replace(frame, vacant);
-        Some((taken, Some(SharedFrameShell(inner))))
+        Some((
+            core::mem::replace(frame, vacant),
+            Some(SharedFrameShell(inner)),
+        ))
     }
 
     /// Takes the frame when this is its last handle, else drops this handle.
@@ -405,16 +399,13 @@ impl<T: ReconSample> SharedFrame<T> {
 
     /// Wraps an owned decoded frame, in a retired handle's allocation when `shell` carries one.
     pub fn new_in(shell: Option<SharedFrameShell<T>>, frame: DecodedFrame<T>) -> Self {
-        let Some(SharedFrameShell(mut inner)) = shell else {
-            return Self::new(frame);
-        };
-        match Arc::get_mut(&mut inner) {
-            Some(slot) => {
-                *slot = frame;
-                Self { inner }
-            }
-            None => Self::new(frame),
+        if let Some(SharedFrameShell(mut inner)) = shell
+            && let Some(slot) = Arc::get_mut(&mut inner)
+        {
+            *slot = frame;
+            return Self { inner };
         }
+        Self::new(frame)
     }
 
     /// Returns the number of live handles sharing this frame storage.
@@ -425,7 +416,6 @@ impl<T: ReconSample> SharedFrame<T> {
 
 impl<T: ReconSample> core::ops::Deref for SharedFrame<T> {
     type Target = DecodedFrame<T>;
-
     fn deref(&self) -> &Self::Target {
         self.get()
     }
@@ -435,15 +425,18 @@ fn validate_crop_alignment(pixel_format: PixelFormat, rect: PlaneRect) -> Result
     if pixel_format.is_monochrome() {
         return Ok(());
     }
-    let (sub_x, sub_y) = (pixel_format.subsampling_x(), pixel_format.subsampling_y());
-    if rect.x().is_multiple_of(1_usize << sub_x) && rect.y().is_multiple_of(1_usize << sub_y) {
+    let (subsampling_x, subsampling_y) =
+        (pixel_format.subsampling_x(), pixel_format.subsampling_y());
+    if rect.x().is_multiple_of(1_usize << subsampling_x)
+        && rect.y().is_multiple_of(1_usize << subsampling_y)
+    {
         Ok(())
     } else {
         Err(ReconError::CropOriginNotAligned {
             x: rect.x(),
             y: rect.y(),
-            subsampling_x: sub_x,
-            subsampling_y: sub_y,
+            subsampling_x,
+            subsampling_y,
         })
     }
 }
@@ -460,10 +453,7 @@ fn validate_plane_samples<T: ReconSample>(
     let (sample_index, value) = values
         .iter()
         .enumerate()
-        .find_map(|(sample_index, sample)| {
-            let value = sample.to_u16();
-            (value > max).then_some((sample_index, value))
-        })
+        .find_map(|(i, s)| (s.to_u16() > max).then_some((i, s.to_u16())))
         .unwrap_or((0, max));
     Err(ReconError::SampleOutOfRange {
         plane,
@@ -492,43 +482,31 @@ mod tests {
 
     #[test]
     fn frame_construction_storage_validation_and_shared_handles() {
+        use BitDepth::{Eight as B8, Ten as B10};
+        use PixelFormat::{Monochrome as Mono, Yuv420, Yuv422, Yuv444};
+
         let mono = DecodedFrame::try_new(
-            info(BitDepth::Eight, PixelFormat::Monochrome, 4, 2),
+            info(B8, Mono, 4, 2),
             FramePlanes::new(pl(4, 2, 7u8), None, None),
         )
         .unwrap();
-        assert_eq!(
-            (
-                mono.output_index().get(),
-                mono.pixel_format(),
-                mono.u().is_none(),
-                mono.v().is_none()
-            ),
-            (0, PixelFormat::Monochrome, true, true)
-        );
+        assert_eq!((mono.output_index().get(), mono.pixel_format()), (0, Mono));
+        assert!(mono.u().is_none() && mono.v().is_none());
 
+        let yi = DecodedFrameInfo::new(OutputIndex::new(3), B8, Yuv420, sz(5, 3), rc(0, 0, 5, 3))
+            .unwrap();
         let yuv = DecodedFrame::try_new(
-            DecodedFrameInfo::new(
-                OutputIndex::new(3),
-                BitDepth::Eight,
-                PixelFormat::Yuv420,
-                sz(5, 3),
-                rc(0, 0, 5, 3),
-            )
-            .unwrap(),
+            yi,
             FramePlanes::new(pl(5, 3, 10u8), Some(pl(3, 2, 20u8)), Some(pl(3, 2, 30u8))),
         )
         .unwrap();
         assert_eq!(
-            (
-                yuv.output_index().get(),
-                yuv.u().map(Plane::visible_size),
-                yuv.v().map(Plane::visible_size)
-            ),
-            (3, Some(sz(3, 2)), Some(sz(3, 2)))
+            (yuv.output_index().get(), yuv.u().map(Plane::visible_size)),
+            (3, Some(sz(3, 2)))
         );
+        assert_eq!(yuv.v().map(Plane::visible_size), Some(sz(3, 2)));
 
-        let stor_info = info(BitDepth::Eight, PixelFormat::Yuv420, 4, 4)
+        let si = info(B8, Yuv420, 4, 4)
             .with_storage_luma_size(sz(8, 8))
             .unwrap();
         for mismatch in [None, Some(PlaneId::Y), Some(PlaneId::U), Some(PlaneId::V)] {
@@ -538,7 +516,7 @@ mod tests {
                 Plane::from_vec(sz(st, st), st, rc(0, 0, vis, vis), vec![0u8; st * st]).unwrap()
             };
             let res = DecodedFrame::try_new(
-                stor_info,
+                si,
                 FramePlanes::new(mk(PlaneId::Y), Some(mk(PlaneId::U)), Some(mk(PlaneId::V))),
             );
             match mismatch {
@@ -549,98 +527,84 @@ mod tests {
             }
         }
 
-        assert!(matches!(
+        let errs = [
             DecodedFrame::try_new(
-                info(BitDepth::Eight, PixelFormat::Monochrome, 4, 2),
-                FramePlanes::new(pl(4, 2, 0u8), Some(pl(2, 1, 0u8)), None)
-            ),
-            Err(ReconError::UnexpectedChromaPlane { plane: PlaneId::U })
-        ));
-        assert!(matches!(
+                info(B8, Mono, 4, 2),
+                FramePlanes::new(pl(4, 2, 0u8), Some(pl(2, 1, 0u8)), None),
+            )
+            .unwrap_err(),
             DecodedFrame::try_new(
-                info(BitDepth::Eight, PixelFormat::Yuv444, 2, 2),
-                FramePlanes::new(pl(2, 2, 0u8), None, Some(pl(2, 2, 0u8)))
-            ),
-            Err(ReconError::MissingChromaPlane { plane: PlaneId::U })
-        ));
-        assert!(matches!(
+                info(B8, Yuv444, 2, 2),
+                FramePlanes::new(pl(2, 2, 0u8), None, Some(pl(2, 2, 0u8))),
+            )
+            .unwrap_err(),
             DecodedFrame::try_new(
-                info(BitDepth::Eight, PixelFormat::Monochrome, 4, 4),
-                FramePlanes::new(pl(4, 3, 0u8), None, None)
-            ),
-            Err(ReconError::PlaneSizeMismatch {
-                plane: PlaneId::Y,
-                ..
-            })
-        ));
-        assert!(matches!(
+                info(B8, Mono, 4, 4),
+                FramePlanes::new(pl(4, 3, 0u8), None, None),
+            )
+            .unwrap_err(),
             DecodedFrame::try_new(
-                info(BitDepth::Eight, PixelFormat::Yuv422, 5, 3),
-                FramePlanes::new(pl(5, 3, 0u8), Some(pl(2, 3, 0u8)), Some(pl(3, 3, 0u8)))
-            ),
-            Err(ReconError::PlaneSizeMismatch {
-                plane: PlaneId::U,
-                ..
-            })
-        ));
-        assert!(matches!(
-            DecodedFrameInfo::new(
-                OutputIndex::new(0),
-                BitDepth::Eight,
-                PixelFormat::Monochrome,
-                sz(4, 4),
-                rc(1, 1, 4, 4)
-            ),
-            Err(ReconError::VisibleRectOutOfBounds { .. })
-        ));
-        assert!(matches!(
-            DecodedFrameInfo::new(
-                OutputIndex::new(0),
-                BitDepth::Eight,
-                PixelFormat::Yuv420,
-                sz(6, 4),
-                rc(1, 0, 4, 4)
-            ),
-            Err(ReconError::CropOriginNotAligned {
-                x: 1,
-                y: 0,
-                subsampling_x: 1,
-                subsampling_y: 1
-            })
-        ));
-        assert!(matches!(
+                info(B8, Yuv422, 5, 3),
+                FramePlanes::new(pl(5, 3, 0u8), Some(pl(2, 3, 0u8)), Some(pl(3, 3, 0u8))),
+            )
+            .unwrap_err(),
+            DecodedFrameInfo::new(OutputIndex::new(0), B8, Mono, sz(4, 4), rc(1, 1, 4, 4))
+                .unwrap_err(),
+            DecodedFrameInfo::new(OutputIndex::new(0), B8, Yuv420, sz(6, 4), rc(1, 0, 4, 4))
+                .unwrap_err(),
             DecodedFrame::try_new(
-                info(BitDepth::Ten, PixelFormat::Monochrome, 2, 2),
-                FramePlanes::new(pl(2, 2, 0u8), None, None)
-            ),
-            Err(ReconError::SampleTypeUnsupportedBitDepth {
-                sample_type: "u8",
-                bit_depth: BitDepth::Ten
-            })
-        ));
-        assert!(matches!(
+                info(B10, Mono, 2, 2),
+                FramePlanes::new(pl(2, 2, 0u8), None, None),
+            )
+            .unwrap_err(),
             DecodedFrame::try_new(
-                info(BitDepth::Ten, PixelFormat::Monochrome, 2, 2),
-                FramePlanes::new(pl(2, 2, 1024u16), None, None)
-            ),
-            Err(ReconError::SampleOutOfRange {
-                plane: PlaneId::Y,
-                sample_index: 0,
-                value: 1024,
-                max: 1023
-            })
+                info(B10, Mono, 2, 2),
+                FramePlanes::new(pl(2, 2, 1024u16), None, None),
+            )
+            .unwrap_err(),
+        ];
+        assert!(matches!(
+            errs,
+            [
+                ReconError::UnexpectedChromaPlane { plane: PlaneId::U },
+                ReconError::MissingChromaPlane { plane: PlaneId::U },
+                ReconError::PlaneSizeMismatch {
+                    plane: PlaneId::Y,
+                    ..
+                },
+                ReconError::PlaneSizeMismatch {
+                    plane: PlaneId::U,
+                    ..
+                },
+                ReconError::VisibleRectOutOfBounds { .. },
+                ReconError::CropOriginNotAligned {
+                    x: 1,
+                    y: 0,
+                    subsampling_x: 1,
+                    subsampling_y: 1
+                },
+                ReconError::SampleTypeUnsupportedBitDepth {
+                    sample_type: "u8",
+                    bit_depth: B10
+                },
+                ReconError::SampleOutOfRange {
+                    plane: PlaneId::Y,
+                    sample_index: 0,
+                    value: 1024,
+                    max: 1023
+                },
+            ]
         ));
 
         let shared = SharedFrame::new(mono);
-        assert_eq!(shared.handle_count(), 1);
         let survivor = shared.share();
+        assert_eq!(shared.handle_count(), 2);
         assert_eq!(
-            (shared.handle_count(), shared.get().y().samples().as_ptr()),
-            (2, survivor.get().y().samples().as_ptr())
+            shared.get().y().samples().as_ptr(),
+            survivor.get().y().samples().as_ptr()
         );
         drop(shared);
         assert_eq!(survivor.handle_count(), 1);
         assert!(survivor.get().y().samples().iter().all(|&s| s == 7));
-        drop(survivor);
     }
 }

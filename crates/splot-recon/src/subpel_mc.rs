@@ -146,17 +146,6 @@ pub type CellPlacement = ([i32; 2], [i32; 4]);
 
 const MAX_BLOCK_DIM: usize = 256;
 
-#[cfg(test)]
-pub(crate) fn subpel_predict_block<T: ReconSample>(
-    reference: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-) -> Result<Vec<u16>> {
-    validate_subpel_params(params)?;
-    let mut output = vec![0; params.w * params.h];
-    subpel_predict_block_into_with(crate::test_backend(), reference, params, &mut output)?;
-    Ok(output)
-}
-
 /// Writes one single-reference prediction into contiguous `u16` storage using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn subpel_predict_block_into_with<T: ReconSample>(
@@ -261,24 +250,6 @@ fn validate_output_len(
         });
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn subpel_predict_block_compound_intermediate<T: ReconSample>(
-    reference: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-) -> Result<Vec<i32>> {
-    validate_subpel_params(params)?;
-    let mut output = vec![0; params.w * params.h];
-    subpel_predict_block_compound_intermediate_into_with(
-        crate::test_backend(),
-        reference,
-        params,
-        None,
-        &mut output,
-        params.w,
-    )?;
-    Ok(output)
 }
 
 /// Writes one compound intermediate predictor into strided storage using `backend`.
@@ -588,53 +559,6 @@ pub(super) fn with_compound_pred0_narrow<R>(len: usize, f: impl FnOnce(&mut [i16
 
 pub(super) fn with_compound_pred0<R>(len: usize, f: impl FnOnce(&mut [i32]) -> R) -> R {
     COMPOUND_PRED0.with(|slot| with_scratch_slot(slot, len, f))
-}
-
-#[doc(hidden)]
-#[inline]
-#[cfg(test)]
-pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
-    references: [&PlaneSlice<'_, T>; 2],
-    interp: InterpolationFilter,
-    size: usize,
-    placements: [CellPlacement; 2],
-    (cwp_weight, bit_depth): (i16, BitDepth),
-    output: &mut [O],
-    stride: usize,
-) -> bool {
-    let backend = crate::test_backend();
-    let forward = i32::from(cwp_weight);
-    let fits = stride >= size
-        && size
-            .checked_sub(1)
-            .is_some_and(|rows| rows * stride + size <= output.len());
-    if !fits {
-        return false;
-    }
-    let clip = (forward, bit_depth.max_sample());
-    if let ([Some(first), Some(second)], Some(output)) =
-        (references.map(PlaneSlice::as_u8), O::u8_slice_mut(output))
-    {
-        let references = [first, second];
-        return cell::compound_at(
-            backend, references, interp, size, placements, clip, output, stride,
-        );
-    }
-    let ([Some(first), Some(second)], Some(output)) =
-        (references.map(PlaneSlice::as_u16), O::u16_slice_mut(output))
-    else {
-        return false;
-    };
-    cell::compound_at(
-        backend,
-        [first, second],
-        interp,
-        size,
-        placements,
-        clip,
-        output,
-        stride,
-    )
 }
 
 #[expect(clippy::inline_always)]

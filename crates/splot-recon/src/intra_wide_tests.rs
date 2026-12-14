@@ -8,9 +8,8 @@ use std::hint::black_box;
 const COLORS: [u16; 8] = [3, 1000, 77, 512, 9, 1023, 0, 600];
 
 fn tables(colors: &[u16; 8]) -> ([u8; 16], [u8; 16]) {
-    let byte = |shift: u32| -> [u8; 16] {
-        core::array::from_fn(|i| colors.get(i).map_or(0, |&color| (color >> shift) as u8))
-    };
+    let byte =
+        |shift: u32| core::array::from_fn(|i| colors.get(i).map_or(0, |&c| (c >> shift) as u8));
     (byte(0), byte(8))
 }
 
@@ -23,26 +22,33 @@ fn check<P: PaletteSample + Default + Clone + PartialEq + core::fmt::Debug>(wide
     let (low, high) = tables(&COLORS);
     let high = wide_samples.then_some(high);
     for (len, colors) in [(64, 2), (128, 8), (256, 5), (4096, 8)] {
-        let map = map(len, colors);
-        let (mut narrow, mut wide) = (vec![P::default(); len], vec![P::default(); len]);
-        let (max, wide_max) = baseline_simd!(simd => (
-            palette_lanes(simd, low, high, &map, &mut narrow),
-            palette_lanes_wide(simd, low, high, &map, &mut wide),
-        ));
-        assert_eq!((wide_max, &wide), (max, &narrow), "{len} samples");
-        assert_eq!(usize::from(max), colors - 1);
-        if let Some(simd) = native {
-            let mut wide = vec![P::default(); len];
-            let palette = P::wide_palette(WideKernels::of(simd));
-            assert_eq!(palette(low, high, &map, &mut wide), max);
-            assert_eq!(wide, narrow, "native {len} samples");
+        for pat in 0..4u8 {
+            let indices: Vec<u8> = match pat {
+                0 => vec![0; len],
+                1 => vec![(colors - 1) as u8; len],
+                2 => (0..len)
+                    .map(|i| if i % 2 == 0 { 0 } else { (colors - 1) as u8 })
+                    .collect(),
+                _ => map(len, colors),
+            };
+            let (mut narrow, mut wide) = (vec![P::default(); len], vec![P::default(); len]);
+            let (max, wide_max) = baseline_simd!(simd => (
+                palette_lanes(simd, low, high, &indices, &mut narrow),
+                palette_lanes_wide(simd, low, high, &indices, &mut wide),
+            ));
+            assert_eq!((wide_max, &wide), (max, &narrow), "{len} samples pat {pat}");
+            if let Some(simd) = native {
+                let mut wide = vec![P::default(); len];
+                assert_eq!(
+                    P::wide_palette(WideKernels::of(simd))(low, high, &indices, &mut wide),
+                    max
+                );
+                assert_eq!(wide, narrow, "native {len} samples pat {pat}");
+            }
         }
     }
 }
 
-/// The 64-lane lookup writes what the 16-lane lookup writes and returns the
-/// same largest index, into bytes and words; on a host with AVX-512 also
-/// through the bound kernel pointers.
 #[test]
 fn wide_palette_lookup_matches_the_16_lane_lookup() {
     check::<u8>(false);
@@ -78,21 +84,12 @@ impl<P: PaletteSample + crate::ReconSample + Eq + core::fmt::Debug>
                 length + 2,
                 P::MAX_VALUE
             );
-            let arguments = || black_box((low, high, indices.as_slice()));
+            let args = || black_box((low, high, indices.as_slice()));
             splot_core::with_simd!(row.backend(), simd => row.compare(
                 (&length.to_string(), &layout), input, initial,
-                |output| {
-                    let (low, high, indices) = arguments();
-                    palette_lanes(simd, low, high, indices, &mut output[1..=length])
-                },
-                entry.map(|call| move |output: &mut Vec<P>| {
-                    let (low, high, indices) = arguments();
-                    call(low, high, indices, &mut output[1..=length])
-                }),
-                |output, max| {
-                    assert_eq!(output, &expected);
-                    assert_eq!(max, 7);
-                },
+                |out| { let (l, h, idx) = args(); palette_lanes(simd, l, h, idx, &mut out[1..=length]) },
+                entry.map(|call| move |out: &mut Vec<P>| { let (l, h, idx) = args(); call(l, h, idx, &mut out[1..=length]) }),
+                |out, max| assert_eq!((out, max), (&expected, 7)),
             ));
         }
     }

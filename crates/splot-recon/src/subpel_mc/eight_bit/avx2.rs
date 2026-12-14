@@ -931,66 +931,50 @@ pub(in crate::subpel_mc) fn store_rows<const W: usize, S: RowStart>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subpel_mc::InterpolationFilter;
-    use crate::subpel_mc::tests::{full_pel_params, reference_subpel};
+    use crate::subpel_mc::{
+        InterpolationFilter,
+        tests::{full_pel_params, reference_subpel},
+    };
     use std::collections::BTreeSet;
 
     #[test]
     fn declared_byte_put_entries_are_unique_and_fall_through_on_cell_decline() {
-        let mut variants = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        for entry in BYTE_PUT_KERNELS {
-            assert!(!entry.variant.is_empty());
-            assert!(!entry.id.is_empty());
-            assert!(!entry.required_features.is_empty());
-            assert!(!entry.constraints.is_empty());
+        let (mut vars, mut ids) = (BTreeSet::new(), BTreeSet::new());
+        for e in BYTE_PUT_KERNELS {
             assert!(
-                variants.insert(entry.variant),
-                "duplicate variant {}",
-                entry.variant
+                !e.variant.is_empty()
+                    && !e.id.is_empty()
+                    && !e.required_features.is_empty()
+                    && !e.constraints.is_empty()
             );
-            assert!(ids.insert(entry.id), "duplicate id {}", entry.id);
+            assert!(vars.insert(e.variant) && ids.insert(e.id));
         }
         let Some(token) = crate::test_backend().avx2_token() else {
             return;
         };
-        let (src_w, src_h) = (12usize, 16usize);
-        let input: Vec<u8> = (0..src_w * src_h)
-            .map(|i| ((i * 73 + (i / src_w) * 29) & 0xff) as u8)
+        let input: Vec<u8> = (0..192)
+            .map(|i| ((i * 73 + (i / 12) * 29) & 0xff) as u8)
             .collect();
         let words: Vec<u16> = input.iter().copied().map(u16::from).collect();
-        let mut params = full_pel_params(
-            InterpolationFilter::Bilinear,
-            4,
-            4,
-            3,
-            4,
-            src_w as i32,
-            src_h as i32,
+        let mut p = full_pel_params(InterpolationFilter::Bilinear, 4, 4, 3, 4, 12, 16);
+        (p.start_x, p.start_y) = (p.start_x + 320, p.start_y + 640);
+        let win = Window::new(p.interp, 4, 4, [p.start_x, p.start_y]);
+        let blk = win.block(
+            &input,
+            12,
+            win.origin([12, 12, 16, 192], [0, 0, 11, 15]).unwrap(),
         );
-        params.start_x += 320;
-        params.start_y += 640;
-        let window = Window::new(params.interp, 4, 4, [params.start_x, params.start_y]);
-        let origin = window
-            .origin(
-                [src_w, src_w, src_h, input.len()],
-                [0, 0, src_w as i32 - 1, src_h as i32 - 1],
-            )
-            .unwrap();
-        let block = window.block(&input, src_w, origin);
-        assert!(admits_put_cell(&block));
-        let mut cell_out = [0xa5u8; 16];
-        assert!(!put_cell(token, &block, &mut cell_out, 4));
+        assert!(admits_put_cell(&blk) && !put_cell(token, &blk, &mut [0xa5u8; 16], 4));
         assert_eq!(
-            selected_byte_put(token, &block, 4).map(|entry| entry.id),
+            selected_byte_put(token, &blk, 4).map(|e| e.id),
             Some("subpel.byte-put.strips.avx2")
         );
         let mut out = [0xa5u8; 16];
-        assert!(put(token, &block, &mut out, 4));
-        let expected: Vec<u8> = reference_subpel(&words, src_w, src_h, &params)
-            .into_iter()
-            .map(|v| u8::try_from(v).unwrap())
-            .collect();
-        assert_eq!(out.as_slice(), expected.as_slice());
+        assert!(put(token, &blk, &mut out, 4));
+        assert!(
+            out.iter()
+                .map(|&v| u16::from(v))
+                .eq(reference_subpel(&words, 12, 16, &p))
+        );
     }
 }

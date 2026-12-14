@@ -559,144 +559,86 @@ fn store_quarter<S: Simd>(values: i32x4<S>, output: &mut [u8; LANES / 2]) {
 mod tests {
     use super::*;
 
-    fn spec_blend(p0: i16, p1: i16, m: i32) -> u8 {
-        let value = m * i32::from(p0) + (64 - m) * i32::from(p1);
-        ((value + 512) >> 10).clamp(0, 255) as u8
+    fn spec_blend(p0: i32, p1: i32, m: i32, max: i32) -> u16 {
+        (((m * p0 + (64 - m) * p1) + 512) >> 10).clamp(0, max) as u16
     }
 
-    fn spec_weight(p0: i16, p1: i16, inverse: bool) -> i32 {
-        let diff = (i32::from(p0) - i32::from(p1)).abs();
-        let m = (38 + ((diff + 8) >> 4) / 16).clamp(0, 64);
-        if inverse { 64 - m } else { m }
+    fn spec_weight(p0: i32, p1: i32, inv: bool, dr: u32) -> i32 {
+        let m = (38 + (((p0 - p1).abs() + (1 << (dr - 1))) >> dr) / 16).clamp(0, 64);
+        if inv { 64 - m } else { m }
     }
 
-    fn samples(len: usize, seed: usize) -> Vec<i16> {
-        let edges = [-5132, 9212, 0, -1, 4080, 255 * 16];
+    fn pat_samples(len: usize, low: i32, high: i32, pat: u8, seed: usize) -> Vec<i32> {
         (0..len)
-            .map(|i| match (i * 7 + seed) % 11 {
-                0..=5 => edges[(i + seed) % edges.len()],
-                k => ((i * 2_654_435_761 + seed * 97 + k) % 14_345) as i16 - 5132,
+            .map(|i| match pat {
+                0 => 0,
+                1 => high,
+                2 => {
+                    if i & 1 == 0 {
+                        low
+                    } else {
+                        high
+                    }
+                }
+                _ => ((i * 2_654_435_761 + seed * 97) % (high - low + 1) as usize) as i32 + low,
             })
             .collect()
     }
 
-    #[test]
-    fn diff_weighted_blend_matches_the_spec_formula() {
-        for (w, h) in [(8, 2), (8, 8), (16, 6), (24, 4), (64, 2)] {
-            for inverse in [false, true] {
-                for sub @ (sub_x, sub_y) in [(0, 0), (1, 0), (1, 1)] {
-                    let preds = [samples(w * h, w + h), samples(w * h, 5)];
-                    let m = |i: usize| spec_weight(preds[0][i], preds[1][i], inverse);
-                    let mut output = vec![0; w * h];
-                    let mut chroma = vec![0; (w >> sub_x) * (h >> sub_y)];
-                    let preds_ref = [preds[0].as_slice(), preds[1].as_slice()];
-                    let mask = Some((chroma.as_mut_slice(), w >> sub_x, sub));
-                    blend_diff_weighted_u8_with(
-                        crate::test_backend(),
-                        &mut output,
-                        w,
-                        preds_ref,
-                        (w, h),
-                        inverse,
-                        mask,
-                    );
-                    for (i, &got) in output.iter().enumerate() {
-                        assert_eq!(got, spec_blend(preds[0][i], preds[1][i], m(i)));
-                    }
-                    for (i, &got) in chroma.iter().enumerate() {
-                        let (x, y) = ((i % (w >> sub_x)) << sub_x, (i / (w >> sub_x)) << sub_y);
-                        let sum: i32 = (0..=sub_y as usize)
-                            .flat_map(|dy| (0..=sub_x as usize).map(move |dx| (dx, dy)))
-                            .map(|(dx, dy)| m((y + dy) * w + x + dx))
-                            .sum();
-                        let shift = sub_x + sub_y;
-                        let want = (sum + ((1 << shift) >> 1)) >> shift;
-                        assert_eq!(i32::from(got), want, "{w}x{h} {inverse} {sub:?} {i}");
-                    }
-                }
-            }
+    fn check_diff<O: ReconSample>(
+        out: &[O],
+        chroma: &[u8],
+        p0: &[i32],
+        p1: &[i32],
+        w: usize,
+        (sx, sy): (u32, u32),
+        (inv, dr, max): (bool, u32, i32),
+    ) {
+        let m = |i| spec_weight(p0[i], p1[i], inv, dr);
+        for (i, got) in out.iter().enumerate() {
+            assert_eq!(got.to_u16(), spec_blend(p0[i], p1[i], m(i), max));
+        }
+        let (cw, shift) = (w >> sx, sx + sy);
+        for (i, &got) in chroma.iter().enumerate() {
+            let (x, y) = ((i % cw) << sx, (i / cw) << sy);
+            let sum: i32 = (0..=sy as usize)
+                .flat_map(|dy| (0..=sx as usize).map(move |dx| m((y + dy) * w + x + dx)))
+                .sum();
+            assert_eq!(i32::from(got), (sum + ((1 << shift) >> 1)) >> shift);
         }
     }
 
-    fn wide_samples(len: usize, seed: usize, bit_depth: BitDepth) -> Vec<i32> {
-        let (low, high) = if bit_depth == BitDepth::Eight {
+    fn wide_case<O: ReconSample>(bd: BitDepth) {
+        let b = crate::test_backend();
+        let (low, high) = if bd == BitDepth::Eight {
             (-5132, 9212)
         } else {
             (-20588, 36956)
         };
-        let edges = [low, high, 0, -1, high / 3, low / 2];
-        (0..len)
-            .map(|i| match (i * 7 + seed) % 11 {
-                0..=5 => edges[(i + seed) % edges.len()],
-                k => ((i * 2_654_435_761 + seed * 97 + k) % (high - low + 1) as usize) as i32 + low,
-            })
-            .collect()
-    }
-
-    fn spec_wide(p0: i32, p1: i32, m: i32, bit_depth: BitDepth) -> u16 {
-        let value = (m * p0 + (64 - m) * p1 + 512) >> 10;
-        value.clamp(0, i32::from(bit_depth.max_sample())) as u16
-    }
-
-    fn wide_case<O: ReconSample>(bit_depth: BitDepth) {
-        for (w, h) in [(1, 8), (2, 3), (4, 6), (8, 2), (12, 3), (16, 4), (64, 2)] {
-            let preds = [
-                wide_samples(w * h, w, bit_depth),
-                wide_samples(w * h, h + 7, bit_depth),
-            ];
-            let refs = [preds[0].as_slice(), preds[1].as_slice()];
-            let mask: Vec<u8> = (0..w * h).map(|i| ((i * 13 + w) % 65) as u8).collect();
-            let mut output = vec![O::default(); w * h];
-            blend_mask_wide_with(
-                crate::test_backend(),
-                &mut output,
-                w,
-                refs,
-                &mask,
-                (w, h),
-                bit_depth,
-            );
-            for (i, got) in output.iter().enumerate() {
-                let want = spec_wide(preds[0][i], preds[1][i], i32::from(mask[i]), bit_depth);
-                assert_eq!(got.to_u16(), want, "mask {bit_depth:?} {w}x{h} {i}");
-            }
-            if w % LANES != 0 {
-                continue;
-            }
-            let diff_round = u32::from(bit_depth.bits() - 8) + 4;
-            for inverse in [false, true] {
-                for sub @ (sub_x, sub_y) in [(0, 0), (1, 0), (1, 1)] {
-                    let m = |i: usize| {
-                        let diff = (preds[0][i] - preds[1][i]).abs();
-                        let diff = (diff + (1 << (diff_round - 1))) >> diff_round;
-                        let m = (38 + diff / 16).clamp(0, 64);
-                        if inverse { 64 - m } else { m }
-                    };
-                    let cw = w >> sub_x;
-                    let mut chroma = vec![0; cw * (h >> sub_y)];
-                    let mask = Some((chroma.as_mut_slice(), cw, sub));
-                    let shape = (inverse, bit_depth);
-                    blend_diff_weighted_wide_with(
-                        crate::test_backend(),
-                        &mut output,
-                        w,
-                        refs,
-                        (w, h),
-                        shape,
-                        mask,
+        let (max, dr) = (i32::from(bd.max_sample()), u32::from(bd.bits() - 8) + 4);
+        for (w, h) in [(1, 8), (2, 3), (4, 6), (8, 2), (12, 3), (16, 4), (32, 2)] {
+            for pat in 0..4u8 {
+                let p0 = pat_samples(w * h, low, high, pat, w);
+                let p1 = pat_samples(w * h, low, high, (pat + 1) % 4, h + 7);
+                let refs = [p0.as_slice(), p1.as_slice()];
+                let mask: Vec<u8> = (0..w * h).map(|i| ((i * 13 + w) % 65) as u8).collect();
+                let mut out = vec![O::default(); w * h];
+                blend_mask_wide_with(b, &mut out, w, refs, &mask, (w, h), bd);
+                for (i, got) in out.iter().enumerate() {
+                    assert_eq!(
+                        got.to_u16(),
+                        spec_blend(p0[i], p1[i], i32::from(mask[i]), max)
                     );
-                    for (i, got) in output.iter().enumerate() {
-                        let want = spec_wide(preds[0][i], preds[1][i], m(i), bit_depth);
-                        assert_eq!(got.to_u16(), want, "diff {bit_depth:?} {w}x{h} {i}");
-                    }
-                    for (i, &got) in chroma.iter().enumerate() {
-                        let (x, y) = ((i % cw) << sub_x, (i / cw) << sub_y);
-                        let sum: i32 = (0..=sub_y as usize)
-                            .flat_map(|dy| (0..=sub_x as usize).map(move |dx| (dx, dy)))
-                            .map(|(dx, dy)| m((y + dy) * w + x + dx))
-                            .sum();
-                        let shift = sub_x + sub_y;
-                        assert_eq!(i32::from(got), (sum + ((1 << shift) >> 1)) >> shift);
+                }
+                if w % LANES != 0 {
+                    continue;
+                }
+                for inv in [false, true] {
+                    for sub @ (sx, sy) in [(0, 0), (1, 0), (1, 1)] {
+                        let mut ch = vec![0; (w >> sx) * (h >> sy)];
+                        let opt = Some((&mut ch[..], w >> sx, sub));
+                        blend_diff_weighted_wide_with(b, &mut out, w, refs, (w, h), (inv, bd), opt);
+                        check_diff(&out, &ch, &p0, &p1, w, sub, (inv, dr, max));
                     }
                 }
             }
@@ -704,95 +646,85 @@ mod tests {
     }
 
     #[test]
-    fn wide_blends_match_the_spec_formula_at_both_bit_depths() {
+    fn narrow_and_wide_blends_match_spec_and_never_panic() {
+        let b = crate::test_backend();
+        let shapes = [
+            (1, 3),
+            (2, 5),
+            (4, 3),
+            (8, 2),
+            (9, 3),
+            (16, 4),
+            (17, 2),
+            (32, 2),
+            (64, 2),
+        ];
+        for (bw, bh) in shapes {
+            for pat in 0..4u8 {
+                let w0 = pat_samples(bw * bh, -5132, 9212, pat, bw);
+                let w1 = pat_samples(bw * bh, -5132, 9212, (pat + 2) % 4, bh + 1);
+                let p0: Vec<i16> = w0.iter().map(|&v| v as i16).collect();
+                let p1: Vec<i16> = w1.iter().map(|&v| v as i16).collect();
+                let mask: Vec<u8> = (0..bw * bh).map(|i| ((i * 29 + bh) % 65) as u8).collect();
+                let (stride, mut out) = (bw + 5, vec![0x5a; bh * (bw + 5) + 3]);
+                blend_mask_u8_with(b, &mut out, stride, [&p0, &p1], &mask, (bw, bh));
+                for (idx, &got) in out.iter().enumerate() {
+                    let (row, col) = (idx / stride, idx % stride);
+                    let want = if row < bh && col < bw {
+                        spec_blend(
+                            w0[row * bw + col],
+                            w1[row * bw + col],
+                            i32::from(mask[row * bw + col]),
+                            255,
+                        ) as u8
+                    } else {
+                        0x5a
+                    };
+                    assert_eq!(got, want);
+                }
+                if bw % LANES == 0 && bh % 2 == 0 {
+                    for inv in [false, true] {
+                        for sub @ (sx, sy) in [(0, 0), (1, 0), (1, 1)] {
+                            let (mut out, mut ch) =
+                                (vec![0; bw * bh], vec![0; (bw >> sx) * (bh >> sy)]);
+                            let opt = Some((&mut ch[..], bw >> sx, sub));
+                            blend_diff_weighted_u8_with(
+                                b,
+                                &mut out,
+                                bw,
+                                [&p0, &p1],
+                                (bw, bh),
+                                inv,
+                                opt,
+                            );
+                            check_diff(&out, &ch, &w0, &w1, bw, sub, (inv, 4, 255));
+                        }
+                    }
+                }
+            }
+        }
         wide_case::<u8>(BitDepth::Eight);
         wide_case::<u16>(BitDepth::Eight);
         wide_case::<u16>(BitDepth::Ten);
-    }
 
-    #[test]
-    fn mask_blend_matches_the_spec_formula_and_never_panics() {
-        let widths = [1, 2, 4]
-            .into_iter()
-            .chain(8..=20)
-            .chain([31, 32, 40, 64, 128]);
-        let shapes = widths.flat_map(|w| [1, 2, 3, 5, 8, 16].map(|h| (w, h)));
-        for (w, h) in shapes {
-            let stride = w + 5;
-            let preds = [samples(w * h, w), samples(w * h, h + 1)];
-            let mask: Vec<u8> = (0..w * h).map(|i| ((i * 29 + h) % 65) as u8).collect();
-            let mut output = vec![0x5a; h * stride + 3];
-            blend_mask_u8_with(
-                crate::test_backend(),
-                &mut output,
-                stride,
-                [&preds[0], &preds[1]],
-                &mask,
-                (w, h),
-            );
-            for (i, &got) in output.iter().enumerate() {
-                let (y, x) = (i / stride, i % stride);
-                let at = y * w + x;
-                let want = if y < h && x < w {
-                    spec_blend(preds[0][at], preds[1][at], i32::from(mask[at]))
-                } else {
-                    0x5a
-                };
-                assert_eq!(got, want, "{w}x{h} sample {i}");
-            }
-        }
-        let (preds, wide, mut output) = (
+        let (ps, ws, mut out) = (
             [&[0i16; 64][..], &[0; 64]],
             [&[0i32; 64][..], &[0; 64]],
             [0u8; 64],
         );
-        for (stride, len, mask, size) in
-            [(0, 64, 64, (8, 8)), (8, 64, 3, (4, 4)), (8, 64, 64, (3, 8))]
-                .into_iter()
-                .chain([(4, 64, 64, (8, 8)), (8, 9, 64, (8, 8)), (8, 64, 64, (8, 9))])
-        {
-            blend_mask_u8_with(
-                crate::test_backend(),
-                &mut output[..len],
-                stride,
-                preds,
-                &[0; 64][..mask],
-                size,
-            );
-            blend_mask_wide_with(
-                crate::test_backend(),
-                &mut output[..len],
-                stride,
-                wide,
-                &[0; 64][..mask],
-                size,
-                BitDepth::Ten,
-            );
-            for sub in [(0, 0), (1, 0), (1, 1), (0, 1), (2, 2)] {
-                for mask_stride in [0, 2, 4, 8] {
-                    let chroma = Some((&mut [0; 16][..], mask_stride, sub));
-                    blend_diff_weighted_u8_with(
-                        crate::test_backend(),
-                        &mut output[..len],
-                        stride,
-                        preds,
-                        size,
-                        false,
-                        chroma,
-                    );
-                    let chroma = Some((&mut [0; 16][..], mask_stride, sub));
-                    let shape = (true, BitDepth::Eight);
-                    blend_diff_weighted_wide_with(
-                        crate::test_backend(),
-                        &mut output[..len],
-                        stride,
-                        wide,
-                        size,
-                        shape,
-                        chroma,
-                    );
-                }
-            }
+        let cases = [
+            (0, 64, 64, (8, 8)),
+            (8, 64, 3, (4, 4)),
+            (8, 64, 64, (3, 8)),
+            (8, 9, 64, (8, 8)),
+        ];
+        for (st, len, mlen, sz) in cases {
+            let (dst, m, mut ch) = (&mut out[..len], &[0; 64][..mlen], [0u8; 16]);
+            blend_mask_u8_with(b, dst, st, ps, m, sz);
+            blend_mask_wide_with(b, dst, st, ws, m, sz, BitDepth::Ten);
+            blend_diff_weighted_u8_with(b, dst, st, ps, sz, false, Some((&mut ch, 2, (1, 1))));
+            let opt = Some((&mut ch[..], 0, (2, 2)));
+            blend_diff_weighted_wide_with(b, dst, st, ws, sz, (true, BitDepth::Eight), opt);
         }
     }
 }

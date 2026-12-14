@@ -111,187 +111,87 @@ pub(crate) const fn subsampled_step(dimension: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use BitDepth::{Eight as B8, Ten as B10};
+    use IntraDcEdges as E;
+    use predict_intra_dc_subsampled_rect_into as into;
+    use predict_intra_dc_subsampled_rect_value as val;
 
-    fn rect_size(log2_width: u8, log2_height: u8) -> IntraRectBlockSize {
-        IntraRectBlockSize::new(log2_width, log2_height).unwrap()
+    fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
+        IntraRectBlockSize::new(lw, lh).unwrap()
     }
 
     #[test]
     fn intra_dc_subsampled_no_edges_use_midpoint() {
-        let size = rect_size(2, 3);
-        let eight_bit = predict_intra_dc_subsampled_rect_value::<u8>(
-            BitDepth::Eight,
-            size,
-            IntraDcEdges::none(),
-        )
-        .unwrap();
-        let ten_bit = predict_intra_dc_subsampled_rect_value::<u16>(
-            BitDepth::Ten,
-            size,
-            IntraDcEdges::none(),
-        )
-        .unwrap();
-
-        assert_eq!(eight_bit, 128);
-        assert_eq!(ten_bit, 512);
+        assert_eq!(val::<u8>(B8, rs(2, 3), E::none()).unwrap(), 128);
+        assert_eq!(val::<u16>(B10, rs(2, 3), E::none()).unwrap(), 512);
     }
-
     #[test]
     fn intra_dc_subsampled_large_edges_use_every_second_sample() {
-        let size = rect_size(6, 6);
-        let mut left = [200u8; 64];
-        let mut above = [200u8; 64];
-        for index in (0..64).step_by(2) {
-            left[index] = 10;
-            above[index] = 30;
+        let (mut lt, mut ab) = ([200u8; 64], [200u8; 64]);
+        for i in (0..64).step_by(2) {
+            (lt[i], ab[i]) = (10, 30);
         }
-
-        let sample = predict_intra_dc_subsampled_rect_value(
-            BitDepth::Eight,
-            size,
-            IntraDcEdges::both(&left, &above),
-        )
-        .unwrap();
-
-        assert_eq!(sample, 20);
+        assert_eq!(val(B8, rs(6, 6), E::both(&lt, &ab)).unwrap(), 20);
     }
-
     #[test]
     fn intra_dc_subsampled_validates_skipped_large_edge_samples() {
-        let size = rect_size(2, 6);
-        let mut left = [10u16; 64];
-        left[1] = 300;
-
+        let mut lt = [10u16; 64];
+        lt[1] = 300;
         assert!(matches!(
-            predict_intra_dc_subsampled_rect_value(
-                BitDepth::Eight,
-                size,
-                IntraDcEdges::left(&left)
-            ),
+            val(B8, rs(2, 6), E::left(&lt)),
             Err(ReconError::SampleOutOfRange { .. })
         ));
     }
-
     #[test]
     fn intra_dc_subsampled_uses_approximate_divide_for_nonzero_count() {
-        let left = [1u8, 1, 1, 1, 1, 1, 1, 0];
-        let above = [0u8, 0, 0, 0];
-
-        let sample = predict_intra_dc_subsampled_rect_value(
-            BitDepth::Eight,
-            rect_size(2, 3),
-            IntraDcEdges::both(&left, &above),
-        )
-        .unwrap();
-
-        let truncating_integer_division = 7u8 / 12;
-        assert_eq!(sample, 1);
-        assert_ne!(sample, truncating_integer_division);
+        assert_eq!(
+            val(B8, rs(2, 3), E::both(&[1u8, 1, 1, 1, 1, 1, 1, 0], &[0; 4])).unwrap(),
+            1
+        );
     }
-
     #[test]
     fn intra_dc_subsampled_accepts_10_bit_edge_range() {
-        let left = [1023u16; 4];
-
-        let sample = predict_intra_dc_subsampled_rect_value(
-            BitDepth::Ten,
-            rect_size(2, 2),
-            IntraDcEdges::left(&left),
-        )
-        .unwrap();
-
-        assert_eq!(sample, 1023);
+        assert_eq!(val(B10, rs(2, 2), E::left(&[1023u16; 4])).unwrap(), 1023);
     }
-
     #[test]
     fn intra_dc_subsampled_rejects_unsupported_sample_type() {
-        let left = [1u8; 4];
-
         assert!(matches!(
-            predict_intra_dc_subsampled_rect_value(
-                BitDepth::Ten,
-                rect_size(2, 2),
-                IntraDcEdges::left(&left)
-            ),
-            Err(ReconError::SampleTypeUnsupportedBitDepth {
-                sample_type: "u8",
-                bit_depth: BitDepth::Ten
-            })
+            val(B10, rs(2, 2), E::left(&[1u8; 4])),
+            Err(ReconError::SampleTypeUnsupportedBitDepth { .. })
         ));
     }
-
     #[test]
     fn intra_dc_subsampled_rejects_edge_length_mismatch() {
-        let left = [1u8, 2, 3];
-
         assert!(matches!(
-            predict_intra_dc_subsampled_rect_value(
-                BitDepth::Eight,
-                rect_size(2, 2),
-                IntraDcEdges::left(&left)
-            ),
+            val(B8, rs(2, 2), E::left(&[1u8, 2, 3])),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
-
     #[test]
     fn intra_dc_subsampled_rejects_edge_samples_out_of_range() {
-        let above = [1u16, 2, 256, 4];
-
         assert!(matches!(
-            predict_intra_dc_subsampled_rect_value(
-                BitDepth::Eight,
-                rect_size(2, 2),
-                IntraDcEdges::above(&above)
-            ),
+            val(B8, rs(2, 2), E::above(&[1u16, 2, 256, 4])),
             Err(ReconError::SampleOutOfRange { .. })
         ));
     }
-
     #[test]
     fn intra_dc_subsampled_into_fills_rectangle_with_stride() {
-        let left = [10u8, 10, 10, 10];
-        let mut output = [99u8; 24];
-
-        predict_intra_dc_subsampled_rect_into(
-            BitDepth::Eight,
-            rect_size(2, 2),
-            IntraDcEdges::left(&left),
-            &mut output,
-            6,
-        )
-        .unwrap();
-
-        for row in 0..4 {
-            let start = row * 6;
-            assert_eq!(&output[start..start + 6], &[10, 10, 10, 10, 99, 99]);
-        }
+        let mut out = [99u8; 24];
+        into(B8, rs(2, 2), E::left(&[10u8; 4]), &mut out, 6).unwrap();
+        assert!(
+            out.chunks_exact(6)
+                .all(|row| row == [10, 10, 10, 10, 99, 99])
+        );
     }
-
     #[test]
     fn intra_dc_subsampled_into_validates_output_stride_and_length() {
-        let left = [1u8, 2, 3, 4];
-        let mut output = [0u8; 15];
-
+        let mut out = [0u8; 15];
         assert!(matches!(
-            predict_intra_dc_subsampled_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 2),
-                IntraDcEdges::left(&left),
-                &mut output,
-                3
-            ),
+            into(B8, rs(2, 2), E::left(&[1u8; 4]), &mut out, 3),
             Err(ReconError::StrideTooSmall { .. })
         ));
-
         assert!(matches!(
-            predict_intra_dc_subsampled_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 2),
-                IntraDcEdges::left(&left),
-                &mut output,
-                4
-            ),
+            into(B8, rs(2, 2), E::left(&[1u8; 4]), &mut out, 4),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
     }

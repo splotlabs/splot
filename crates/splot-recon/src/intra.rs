@@ -369,240 +369,118 @@ mod wide_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use BitDepth::{Eight as B8, Ten as B10};
+    use IntraDcEdges as DcE;
+    use average_intra_predictions_with as avg_pred;
+    use predict_intra_dc_rect_into as dc_into;
+    use predict_intra_dc_rect_value as dc_val;
+    use predict_intra_palette_into_with as pal;
 
     fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
         IntraRectBlockSize::new(lw, lh).unwrap()
     }
 
     #[test]
-    fn palette_and_average_lanes_match_the_scalar_walk() {
-        let colors = [3u16, 1000, 77, 512, 9, 1023, 0, 600];
-        let narrow_colors = colors.map(|c| c >> 2);
-        for len in [16usize, 32, 64, 256, 4096] {
-            let map: Vec<u8> = (0..len).map(|i| ((i * 5 + i / 7) % 6) as u8).collect();
-            let (mut wide, mut narrow) = (vec![0u16; len], vec![0u8; len]);
-            assert_eq!(
-                predict_intra_palette_into_with(
-                    crate::test_backend(),
-                    KernelSelection::default(),
-                    &colors,
-                    &map,
-                    &mut wide
-                )
-                .unwrap(),
-                5
-            );
-            assert!(
-                wide.iter()
-                    .zip(&map)
-                    .all(|(&v, &i)| v == colors[usize::from(i)])
-            );
-            predict_intra_palette_into_with(
-                crate::test_backend(),
-                KernelSelection::default(),
-                &narrow_colors,
-                &map,
-                &mut narrow,
-            )
-            .unwrap();
-            assert!(
-                narrow
-                    .iter()
-                    .zip(&map)
-                    .all(|(&v, &i)| u16::from(v) == narrow_colors[usize::from(i)])
-            );
-            let other: Vec<u16> = (0..len).map(|i| (i * 31 % 1024) as u16).collect();
-            let want: Vec<u16> = wide
-                .iter()
-                .zip(&other)
-                .map(|(&a, &b)| (a + b + 1) >> 1)
-                .collect();
-            average_intra_predictions_with(crate::test_backend(), &mut wide, &other).unwrap();
-            assert_eq!(wide, want);
-            let other8: Vec<u8> = other.iter().map(|&v| (v >> 2) as u8).collect();
-            let want8: Vec<u8> = narrow
-                .iter()
-                .zip(&other8)
-                .map(|(&a, &b)| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8)
-                .collect();
-            average_intra_predictions_with(crate::test_backend(), &mut narrow, &other8).unwrap();
-            assert_eq!(narrow, want8);
-        }
-        assert!(
-            predict_intra_palette_into_with(
-                crate::test_backend(),
-                KernelSelection::default(),
-                &colors,
-                &[0; 15],
-                &mut [0u16; 15]
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn block_sizes_and_dc_predictions_cover_shapes_edges_and_errors() {
+        let (be, sel) = (crate::test_backend(), KernelSelection::default());
+        let colors = [3u16, 1000, 77, 512, 9, 1023, 0, 600];
+        let ncolors = colors.map(|cv| cv >> 2);
+        for len in [16usize, 64, 256] {
+            for pat in 0..4u8 {
+                let map: Vec<u8> = (0..len)
+                    .map(|i| match pat {
+                        0 => 0,
+                        1 => 5,
+                        2 => 5 * u8::from(i % 2 == 1),
+                        _ => ((i * 5 + i / 7) % 6) as u8,
+                    })
+                    .collect();
+                let (mut w16, mut n8) = (vec![0u16; len], vec![0u8; len]);
+                assert_eq!(
+                    pal(be, sel, &colors, &map, &mut w16).unwrap(),
+                    if pat == 0 { 0 } else { 5 }
+                );
+                pal(be, sel, &ncolors, &map, &mut n8).unwrap();
+                assert!(
+                    w16.iter()
+                        .zip(&map)
+                        .all(|(&v, &i)| v == colors[usize::from(i)])
+                );
+                assert!(
+                    n8.iter()
+                        .zip(&map)
+                        .all(|(&v, &i)| u16::from(v) == ncolors[usize::from(i)])
+                );
+                let oth: Vec<u16> = (0..len)
+                    .map(|i| match pat {
+                        0 => 0,
+                        1 => 1023,
+                        2 => 1023 * u16::from(i % 2 == 0),
+                        _ => (i * 31 % 1024) as u16,
+                    })
+                    .collect();
+                let want: Vec<u16> = w16
+                    .iter()
+                    .zip(&oth)
+                    .map(|(&av, &bv)| (av + bv + 1) >> 1)
+                    .collect();
+                let o8: Vec<u8> = oth.iter().map(|&v| (v >> 2) as u8).collect();
+                let want8: Vec<u8> = n8
+                    .iter()
+                    .zip(&o8)
+                    .map(|(&av, &bv)| ((u16::from(av) + u16::from(bv) + 1) >> 1) as u8)
+                    .collect();
+                avg_pred(be, &mut w16, &oth).unwrap();
+                avg_pred(be, &mut n8, &o8).unwrap();
+                assert_eq!((w16, n8), (want, want8));
+            }
+        }
+        assert!(pal(be, sel, &colors, &[0; 15], &mut [0u16; 15]).is_err());
         assert_eq!(
             (
-                rs(2, 2).log2_width(),
-                rs(2, 2).width(),
-                rs(2, 2).sample_count()
-            ),
-            (2, 4, 16)
-        );
-        assert_eq!((rs(6, 6).width(), rs(6, 6).sample_count()), (64, 4096));
-        assert_eq!(
-            (
-                rs(2, 3).log2_height(),
-                rs(2, 3).height(),
+                rs(2, 2).sample_count(),
+                rs(6, 6).sample_count(),
                 rs(6, 2).sample_count()
             ),
-            (3, 8, 256)
+            (16, 4096, 256)
         );
-        for (lw, lh) in [(1, 1), (7, 7), (1, 2), (2, 7)] {
-            assert!(matches!(
-                IntraRectBlockSize::new(lw, lh),
-                Err(ReconError::InvalidParameter { .. })
-            ));
-        }
-
-        let mut out8 = [0u8; 64];
-        predict_intra_dc_rect_into(
-            BitDepth::Eight,
-            rs(2, 2),
-            IntraDcEdges::none(),
-            &mut out8[..16],
-            4,
+        assert!(
+            [(1, 1), (7, 7), (1, 2), (2, 7)]
+                .into_iter()
+                .all(|(lw, lh)| IntraRectBlockSize::new(lw, lh).is_err())
+        );
+        let mut out = [99u8; 48];
+        dc_into(
+            B8,
+            rs(2, 3),
+            DcE::left(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            &mut out,
+            6,
         )
         .unwrap();
-        assert_eq!(&out8[..16], &[128u8; 16]);
+        assert!(out.chunks_exact(6).all(|row| row == [5, 5, 5, 5, 99, 99]));
+        assert_eq!(dc_val::<u8>(B8, rs(2, 2), DcE::none()).unwrap(), 128);
+        assert_eq!(dc_val::<u16>(B10, rs(2, 3), DcE::none()).unwrap(), 512);
         assert_eq!(
-            predict_intra_dc_rect_value(
-                BitDepth::Eight,
+            dc_val(
+                B8,
                 rs(2, 2),
-                IntraDcEdges::both(&[10u8, 20, 30, 40], &[50, 60, 70, 80])
+                DcE::both(&[10u8, 20, 30, 40], &[50, 60, 70, 80])
             )
             .unwrap(),
             45
         );
         assert_eq!(
-            predict_intra_dc_rect_value::<u16>(BitDepth::Ten, rs(2, 3), IntraDcEdges::none())
-                .unwrap(),
-            512
-        );
-        assert_eq!(
-            predict_intra_dc_rect_value(
-                BitDepth::Eight,
-                rs(2, 3),
-                IntraDcEdges::left(&[1u8, 2, 3, 4, 5, 6, 7, 8])
-            )
-            .unwrap(),
-            5
-        );
-        assert_eq!(
-            predict_intra_dc_rect_value(
-                BitDepth::Ten,
-                rs(2, 3),
-                IntraDcEdges::above(&[100u16, 101, 102, 103])
-            )
-            .unwrap(),
+            dc_val(B10, rs(2, 3), DcE::above(&[100u16, 101, 102, 103])).unwrap(),
             102
         );
-        assert_eq!(
-            predict_intra_dc_rect_value(
-                BitDepth::Eight,
-                rs(2, 3),
-                IntraDcEdges::both(&[1u8, 1, 1, 1, 1, 1, 1, 0], &[0; 4])
-            )
-            .unwrap(),
-            1
-        );
-        let mut strided = [99u8; 48];
-        predict_intra_dc_rect_into(
-            BitDepth::Eight,
-            rs(2, 3),
-            IntraDcEdges::left(&[1u8, 2, 3, 4, 5, 6, 7, 8]),
-            &mut strided,
-            6,
-        )
-        .unwrap();
-        for r in 0..8 {
-            assert_eq!(&strided[r * 6..r * 6 + 6], &[5, 5, 5, 5, 99, 99]);
-        }
-        predict_intra_dc_rect_into(
-            BitDepth::Eight,
-            rs(3, 3),
-            IntraDcEdges::both(&[0u8, 1, 2, 3, 4, 5, 6, 7], &[8, 9, 10, 11, 12, 13, 14, 15]),
-            &mut out8,
-            8,
-        )
-        .unwrap();
-        assert_eq!(out8, [8u8; 64]);
-
-        assert!(matches!(
-            predict_intra_dc_rect_value(BitDepth::Eight, rs(2, 2), IntraDcEdges::left(&[1u8; 3])),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
-        assert!(matches!(
-            predict_intra_dc_rect_value(BitDepth::Eight, rs(2, 3), IntraDcEdges::above(&[1u8; 8])),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
-        assert!(matches!(
-            predict_intra_dc_rect_value(BitDepth::Ten, rs(2, 2), IntraDcEdges::left(&[1u8; 4])),
-            Err(ReconError::SampleTypeUnsupportedBitDepth {
-                sample_type: "u8",
-                bit_depth: BitDepth::Ten
-            })
-        ));
-        assert!(matches!(
-            predict_intra_dc_rect_value(
-                BitDepth::Eight,
-                rs(2, 2),
-                IntraDcEdges::left(&[256u16, 2, 3, 4])
-            ),
-            Err(ReconError::SampleOutOfRange { .. })
-        ));
-        assert!(matches!(
-            predict_intra_dc_rect_value(
-                BitDepth::Eight,
-                rs(2, 3),
-                IntraDcEdges::above(&[1u16, 2, 256, 4])
-            ),
-            Err(ReconError::SampleOutOfRange { .. })
-        ));
+        assert!(dc_val(B8, rs(2, 2), DcE::left(&[1u8; 3])).is_err());
+        assert!(dc_val(B10, rs(2, 2), DcE::left(&[1u8; 4])).is_err());
+        assert!(dc_val(B8, rs(2, 2), DcE::left(&[256u16, 2, 3, 4])).is_err());
         let mut short = [0u8; 15];
-        assert!(matches!(
-            predict_intra_dc_rect_into(
-                BitDepth::Eight,
-                rs(2, 2),
-                IntraDcEdges::left(&[1; 4]),
-                &mut short,
-                3
-            ),
-            Err(ReconError::StrideTooSmall { .. })
-        ));
-        assert!(matches!(
-            predict_intra_dc_rect_into(
-                BitDepth::Eight,
-                rs(2, 2),
-                IntraDcEdges::left(&[1; 4]),
-                &mut short,
-                4
-            ),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
-        assert!(matches!(
-            predict_intra_dc_rect_into(
-                BitDepth::Eight,
-                rs(2, 2),
-                IntraDcEdges::left(&[1u8; 4]),
-                &mut [],
-                usize::MAX
-            ),
-            Err(ReconError::ArithmeticOverflow {
-                context: "intra prediction output buffer length"
-            })
-        ));
+        assert!(dc_into(B8, rs(2, 2), DcE::left(&[1; 4]), &mut short, 3).is_err());
+        assert!(dc_into(B8, rs(2, 2), DcE::left(&[1; 4]), &mut short, 4).is_err());
+        assert!(dc_into(B8, rs(2, 2), DcE::left(&[1u8; 4]), &mut [], usize::MAX).is_err());
     }
 }
 

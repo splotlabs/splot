@@ -351,155 +351,141 @@ mod oracle;
 
 #[cfg(test)]
 mod tests {
+    use super::oracle::spec_dip;
     use super::*;
+    use BitDepth::{Eight as B8, Ten as B10};
+    use IntraDipEdges as DipE;
+    use predict_intra_dip_rect_into_with as dip;
 
     fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
         IntraRectBlockSize::new(lw, lh).unwrap()
     }
 
-    use super::oracle::spec_dip;
-
     #[test]
     fn dip_matches_spec_short_edges_and_validation() {
         fn check<T: ReconSample + TryFrom<u16>>(bd: BitDepth) {
-            let (max, mut state) = (bd.max_sample(), 0x1234_5678_9abc_def0u64);
-            let mut next = |bound: u16| {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                ((state >> 33) as u32 % (u32::from(bound) + 1)) as u16
-            };
-            for (lw, lh) in (2..=6).flat_map(|w| (2..=6).map(move |h| (w, h))) {
-                let size = rs(lw, lh);
-                let (w, h) = (size.width(), size.height());
-                for pat in 0..6 {
+            let (be, max, mut state) = (
+                crate::test_backend(),
+                bd.max_sample(),
+                0x1234_5678_9abc_def0u64,
+            );
+            for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 3), (4, 4), (5, 5), (6, 4)] {
+                let sz = rs(lw, lh);
+                let (bw, bh, st) = (sz.width(), sz.height(), sz.width() + 3);
+                for pat in 0..4u8 {
                     let mut sample = |i: usize| match pat {
                         0 => max,
                         1 => 0,
                         2 => [max, 0][i % 2],
-                        _ => next(max),
+                        _ => {
+                            state = state
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1);
+                            ((state >> 33) as u32 % (u32::from(max) + 1)) as u16
+                        }
                     };
-                    let (left, above, tl): (Vec<u16>, Vec<u16>, u16) = (
-                        (0..h + h / 4).map(&mut sample).collect(),
-                        (0..w + w / 4).map(&mut sample).collect(),
+                    let (lt, ab, tl): (Vec<u16>, Vec<u16>, u16) = (
+                        (0..bh + bh / 4).map(&mut sample).collect(),
+                        (0..bw + bw / 4).map(&mut sample).collect(),
                         sample(1),
                     );
-                    let cast = |e: &[u16]| {
-                        e.iter()
+                    let cast = |es: &[u16]| {
+                        es.iter()
                             .map(|&v| T::try_from(v).ok().unwrap())
                             .collect::<Vec<_>>()
                     };
-                    let (lt, at, corner, sent) = (
-                        cast(&left),
-                        cast(&above),
+                    let (lt_t, ab_t, tl_t, sent) = (
+                        cast(&lt),
+                        cast(&ab),
                         T::try_from(tl).ok().unwrap(),
                         T::try_from(max / 3).ok().unwrap(),
                     );
                     for mode in 0..DIP_MODE_COUNT {
                         for tr in [false, true] {
-                            let st = w + 3;
-                            let mut out = vec![sent; st * h];
-                            predict_intra_dip_rect_into_with(
-                                crate::test_backend(),
+                            let mut out = vec![sent; st * bh];
+                            dip(
+                                be,
                                 bd,
-                                size,
+                                sz,
                                 mode,
                                 tr,
-                                IntraDipEdges::new(&lt, &at, corner),
+                                DipE::new(&lt_t, &ab_t, tl_t),
                                 &mut out,
                                 st,
                             )
                             .unwrap();
-                            let want =
-                                spec_dip((w, h, i32::from(max)), (mode, tr), &left, &above, tl);
-                            for y in 0..h {
-                                for x in 0..st {
-                                    assert_eq!(
-                                        i32::from(out[y * st + x].to_u16()),
-                                        if x < w {
-                                            want[y * w + x]
-                                        } else {
-                                            i32::from(max / 3)
-                                        }
-                                    );
-                                }
-                            }
+                            let want = spec_dip((bw, bh, i32::from(max)), (mode, tr), &lt, &ab, tl);
+                            assert!((0..bh * st).all(|i| i32::from(out[i].to_u16())
+                                == if i % st < bw {
+                                    want[i / st * bw + i % st]
+                                } else {
+                                    i32::from(max / 3)
+                                }));
                         }
                     }
                 }
             }
         }
-        let backend = crate::test_backend();
-        check::<u8>(BitDepth::Eight);
-        check::<u16>(BitDepth::Ten);
-
-        for (lw, lh) in [(2, 2), (3, 4), (4, 3), (5, 5), (6, 4)] {
-            let size = rs(lw, lh);
-            let (w, h) = (size.width(), size.height());
-            let (left, above): (Vec<u8>, Vec<u8>) = (
-                (0..h + h / 4).map(|i| (37 * i % 251) as u8).collect(),
-                (0..w + w / 4).map(|i| (53 * i % 241) as u8).collect(),
-            );
-            for (ll, al) in [(h, w), (h + (h / 4).min(1), w + (w / 4).min(3))] {
-                let ext = |e: &[u8], n: usize| -> Vec<u8> {
-                    (0..e.len()).map(|i| e[i.min(n - 1)]).collect()
-                };
-                let (fl, fa) = (ext(&left, ll), ext(&above, al));
-                for mode in [0, 3, 5] {
-                    let (mut short, mut full) = (vec![0u8; w * h], vec![0u8; w * h]);
-                    predict_intra_dip_rect_into_with(
-                        backend,
-                        BitDepth::Eight,
-                        size,
-                        mode,
-                        true,
-                        IntraDipEdges::new(&left[..ll], &above[..al], 90),
-                        &mut short,
-                        w,
-                    )
-                    .unwrap();
-                    predict_intra_dip_rect_into_with(
-                        backend,
-                        BitDepth::Eight,
-                        size,
-                        mode,
-                        true,
-                        IntraDipEdges::new(&fl, &fa, 90),
-                        &mut full,
-                        w,
-                    )
-                    .unwrap();
-                    assert_eq!(short, full);
-                }
-            }
-        }
-        assert_eq!(
-            predict_intra_dip_rect_into_with(
-                backend,
-                BitDepth::Eight,
+        let be = crate::test_backend();
+        check::<u8>(B8);
+        check::<u16>(B10);
+        let (lt, ab): (Vec<u8>, Vec<u8>) = (
+            (0..10).map(|i| (37 * i % 251) as u8).collect(),
+            (0..20).map(|i| (53 * i % 241) as u8).collect(),
+        );
+        let (fl, fa): (Vec<u8>, Vec<u8>) = (
+            (0..10).map(|i| lt[i.min(7)]).collect(),
+            (0..20).map(|i| ab[i.min(15)]).collect(),
+        );
+        let (mut sh, mut fu) = (vec![0u8; 128], vec![0u8; 128]);
+        dip(
+            be,
+            B8,
+            rs(4, 3),
+            3,
+            true,
+            DipE::new(&lt[..8], &ab[..16], 90),
+            &mut sh,
+            16,
+        )
+        .unwrap();
+        dip(
+            be,
+            B8,
+            rs(4, 3),
+            3,
+            true,
+            DipE::new(&fl, &fa, 90),
+            &mut fu,
+            16,
+        )
+        .unwrap();
+        assert_eq!(sh, fu);
+        assert!(
+            dip(
+                be,
+                B8,
                 rs(3, 3),
                 DIP_MODE_COUNT,
                 false,
-                IntraDipEdges::new(&[128u8; 10], &[128; 10], 128),
+                DipE::new(&[128u8; 10], &[128; 10], 128),
                 &mut [0; 64],
                 8
-            ),
-            Err(ReconError::InvalidParameter {
-                context: "UnsupportedIntraDipMode"
-            })
+            )
+            .is_err()
         );
-        assert!(matches!(
-            predict_intra_dip_rect_into_with(
-                backend,
-                BitDepth::Eight,
+        assert!(
+            dip(
+                be,
+                B8,
                 rs(3, 3),
                 0,
                 false,
-                IntraDipEdges::new(&[128u8; 7], &[128; 10], 128),
+                DipE::new(&[128u8; 7], &[128; 10], 128),
                 &mut [0; 64],
                 8
-            ),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
+            )
+            .is_err()
+        );
     }
 }

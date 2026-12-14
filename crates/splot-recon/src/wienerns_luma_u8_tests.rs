@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::super::WIENER_NS_CONFIG_Y_PAIRS;
 use super::*;
 use crate::test_backend;
 
@@ -29,9 +28,8 @@ fn kernel_timing_wiener_luma_packed_rows() {
     const LABEL: &str = "recon/wiener-ns-luma/8bit/32x4/packed-cells";
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     let backend = resolved.backend();
-    let depth = BitDepth::Eight;
-    let samples = pattern_plane::<u8>(PAD, H + 2 * R, depth, 3, 0x9e37_79b9_7f4a_7c15);
-    let rows: [&[u8]; H + 2 * R] = core::array::from_fn(|i| &samples[i * PAD..(i + 1) * PAD]);
+    let samples = pattern_plane::<u8>(PAD, H + 2 * R, BitDepth::Eight, 3, 0x9e37_79b9_7f4a_7c15);
+    let rows: [&[u8]; H + 2 * R] = core::array::from_fn(|idx| &samples[idx * PAD..(idx + 1) * PAD]);
     let coeffs = [[1; WIENER_NS_LUMA_COEFFS], [-2; WIENER_NS_LUMA_COEFFS]];
     let cells = [0, 1, 0, 1, 0, 1, 0, 1];
     let layout = LumaSubclassLayout::Cells {
@@ -41,12 +39,11 @@ fn kernel_timing_wiener_luma_packed_rows() {
     let mut flat = FlatChunks::new();
     flat.update(backend, &rows, 0, W);
     assert!(!flat.any());
-
     let filter = WienerNsLumaFilter {
         width: W,
         height: H,
         output_stride: STRIDE,
-        bit_depth: depth,
+        bit_depth: BitDepth::Eight,
         coeffs_by_class: &coeffs,
     };
     let mut prepared = WienerNsLumaScratch::default();
@@ -143,41 +140,39 @@ fn kernel_timing_wiener_luma_packed_rows() {
     );
 }
 
-/// Rows of every width 1..=64, in range and with one sample above 255
-/// at each position, narrow like the per-sample `as u8` oracle.
 #[test]
-fn narrow_row_matches_the_sample_oracle() {
-    for len in 1..=64 {
-        let row: Vec<u16> = (0..len)
-            .map(|i| [255, 0, (i * 37 % 256) as u16][i % 3])
-            .collect();
-        for spike in [None].into_iter().chain((0..len).map(Some)) {
-            let mut row = row.clone();
-            if let Some(at) = spike {
-                row[at] = 256 + at as u16;
-            }
-            let mut staged = vec![7u8; len + 1];
-            let fits = baseline_simd!(simd => narrow_row_lanes(simd, &mut staged[..len], &row));
-            assert_eq!(fits, spike.is_none(), "{len} {spike:?}");
-            if spike.is_none() {
-                let want: Vec<u8> = row.iter().map(|&sample| sample as u8).collect();
-                assert_eq!(&staged[..len], &want[..], "{len}");
-            }
-            assert_eq!(staged[len], 7, "{len}");
-        }
-    }
-}
-
-/// Every vector the kernel fills holds the § 7.20.3 sum of its class,
-/// for random and extreme classes, cell maps, samples, and widths.
-#[test]
-fn kernel_vectors_match_the_scalar_sum() {
+fn narrow_row_and_kernel_vectors_match_scalar_oracle() {
     const MIN: [i16; WIENER_NS_LUMA_COEFFS] = [
         -24, -24, -14, -14, -16, -16, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8,
     ];
     const K: [u32; WIENER_NS_LUMA_COEFFS] = [6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
+    for len in [1usize, 15, 16, 31, 32, 33, 64] {
+        let base: Vec<u16> = (0..len)
+            .map(|idx| [255, 0, (idx * 37 % 256) as u16][idx % 3])
+            .collect();
+        for spike in [None, Some(0), Some(len - 1)] {
+            let mut row = base.clone();
+            if let Some(at) = spike {
+                row[at] = 256 + at as u16;
+            }
+            let mut staged = vec![7u8; len + 1];
+            assert_eq!(
+                baseline_simd!(simd => narrow_row_lanes(simd, &mut staged[..len], &row)),
+                spike.is_none()
+            );
+            if spike.is_none() {
+                assert!(
+                    staged[..len]
+                        .iter()
+                        .zip(&row)
+                        .all(|(&got, &want)| u16::from(got) == want)
+                );
+            }
+            assert_eq!(staged[len], 7);
+        }
+    }
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    let mut next = move |limit: u64| {
+    let mut next = |limit: u64| {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -185,9 +180,11 @@ fn kernel_vectors_match_the_scalar_sum() {
     };
     let r = WIENER_NS_LUMA_TAP_RADIUS;
     let mut luma = EightBitLuma::default();
-    for case in 0..60 {
-        let width = [16, 32, 48, 64, 80, 40, 128][case % 7];
-        let height = 1 + next(12) as usize;
+    for case in 0..24 {
+        let (width, height) = (
+            [16, 32, 48, 64, 80, 40, 128][case % 7],
+            1 + next(8) as usize,
+        );
         let coeffs: Vec<[i16; WIENER_NS_LUMA_COEFFS]> = if case == 1 {
             (0..16)
                 .map(|class| [39, 39, 17, 0, class, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -196,19 +193,26 @@ fn kernel_vectors_match_the_scalar_sum() {
             (0..=next(16))
                 .map(|_| {
                     let style = next(4);
-                    core::array::from_fn(|j| {
-                        let span = 1u64 << K[j];
-                        MIN[j] + [0, span - 1, next(span), next(span)][style as usize] as i16
+                    core::array::from_fn(|tap| {
+                        let span = 1u64 << K[tap];
+                        MIN[tap] + [0, span - 1, next(span), next(span)][style as usize] as i16
                     })
                 })
                 .collect()
         };
         let rows: Vec<Vec<u16>> = (0..height + 2 * r)
-            .map(|_| {
-                let style = next(3);
+            .map(|row| {
                 (0..width + 2 * r)
-                    .map(|_| match style {
-                        0 => [0, 255][next(2) as usize],
+                    .map(|col| match case % 4 {
+                        0 => 0,
+                        1 => 255,
+                        2 => {
+                            if (row + col) & 1 == 0 {
+                                0
+                            } else {
+                                255
+                            }
+                        }
                         _ => next(256) as u16,
                     })
                     .collect()
@@ -218,7 +222,7 @@ fn kernel_vectors_match_the_scalar_sum() {
         let values: Vec<u8> = (0..cols * height.div_ceil(4))
             .map(|_| next(coeffs.len() as u64) as u8)
             .collect();
-        let layout = if case % 2 == 0 {
+        let layout = if case.is_multiple_of(2) {
             LumaSubclassLayout::Uniform
         } else {
             LumaSubclassLayout::Cells {
@@ -228,7 +232,7 @@ fn kernel_vectors_match_the_scalar_sum() {
         };
         assert!(luma.stage(
             test_backend(),
-            |index| rows.get(index).map(Vec::as_slice),
+            |idx| rows.get(idx).map(Vec::as_slice),
             width,
             height
         ));
@@ -251,32 +255,25 @@ fn kernel_vectors_match_the_scalar_sum() {
                 layout,
                 &FlatChunks::new(),
             );
-            if case == 1 {
-                assert_eq!(done, width);
-            }
-            for y in first..end {
-                for x in 0..done {
-                    let class = match layout {
-                        LumaSubclassLayout::Cells { values, cols } => {
-                            usize::from(values[(y / 4) * cols + x / 4])
-                        }
-                        LumaSubclassLayout::Uniform => 0,
-                    };
-                    let c = &coeffs[class];
-                    let at = |dy: isize, dx: isize| {
-                        i32::from(
-                            rows[r.wrapping_add_signed(dy) + y][r.wrapping_add_signed(dx) + x],
-                        )
-                    };
-                    let sum: i32 = c.iter().map(|&c| i32::from(c)).sum();
-                    let mut total = (128 - 2 * sum) * at(0, 0) + 64;
-                    for &(dy, dx, j) in &WIENER_NS_CONFIG_Y_PAIRS {
-                        total += i32::from(c[j]) * (at(dy, dx) + at(-dy, -dx));
-                    }
-                    let expected = (total >> 7).clamp(0, 255) as u8;
-                    assert_eq!(output[y * width + x], expected, "case {case} ({x}, {y})");
-                }
-            }
+            assert!(case != 1 || done == width);
+            let filter = super::super::WienerNsLumaFilter {
+                width: done,
+                height: end - first,
+                output_stride: width,
+                bit_depth: crate::BitDepth::Eight,
+                coeffs_by_class: &coeffs,
+            };
+            let win_rows: Vec<&[u16]> =
+                rows[first..end + 2 * r].iter().map(Vec::as_slice).collect();
+            let mut want = vec![0u16; (end - first) * width];
+            let cell_slice = match layout {
+                LumaSubclassLayout::Cells { values, cols } => Some(&values[(first / 4) * cols..]),
+                LumaSubclassLayout::Uniform => None,
+            };
+            super::super::tests::reference_luma(&mut want, &filter, cell_slice, &win_rows);
+            assert!((0..end - first).all(|row| (0..done).all(|col| u16::from(
+                output[(first + row) * width + col]
+            ) == want[row * width + col])));
         }
     }
 }

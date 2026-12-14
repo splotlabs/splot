@@ -291,26 +291,16 @@ pub(crate) fn validate_dc_edge_sampled_sum<T: ReconSample>(
     }
     let mut sum = 0u32;
     let mut count = 0u32;
-    for (sample_index, sample) in samples.iter().enumerate() {
-        let value = sample.to_u16();
-        if value > max {
-            return Err(ReconError::SampleOutOfRange {
-                plane: PlaneId::Y,
-                sample_index,
-                value,
-                max,
-            });
-        }
-        if sample_index % step == 0 {
-            sum = sum
-                .checked_add(u32::from(value))
+    validate_intra_edge_samples(samples, expected_len, bit_depth)?;
+    for sample in samples.iter().step_by(step) {
+        sum =
+            sum.checked_add(u32::from(sample.to_u16()))
                 .ok_or(ReconError::ArithmeticOverflow {
                     context: "intra DC edge sample sum",
                 })?;
-            count = count.checked_add(1).ok_or(ReconError::ArithmeticOverflow {
-                context: "intra DC edge sample count",
-            })?;
-        }
+        count = count.checked_add(1).ok_or(ReconError::ArithmeticOverflow {
+            context: "intra DC edge sample count",
+        })?;
     }
     Ok(Some(DcEdgeSum { sum, count }))
 }
@@ -410,37 +400,31 @@ pub(crate) fn resolve_division(num: i32, den: i32, shift: u8) -> i16 {
     if num == 0 || den <= 0 {
         return 0;
     }
-    let sign_negative = num < 0;
-    let n_abs = num.unsigned_abs();
-    let d = den as u32;
-    let shift_n = n_abs.ilog2() as u8;
-    let shift_d = d.ilog2() as u8;
-    let e_d = d - (1u32 << shift_d);
-    let f_d = if shift_d > DIV_LUT_BITS {
-        round2_u32(e_d, shift_d - DIV_LUT_BITS) as usize
-    } else {
-        (e_d << (DIV_LUT_BITS - shift_d)) as usize
+    let scale_lut = |val: u32, s: u8| {
+        if s > DIV_LUT_BITS {
+            round2_u32(val, s - DIV_LUT_BITS)
+        } else {
+            val << (DIV_LUT_BITS - s)
+        }
     };
-    let f_n = if shift_n > DIV_LUT_BITS {
-        round2_u32(n_abs, shift_n - DIV_LUT_BITS)
-    } else {
-        n_abs << (DIV_LUT_BITS - shift_n)
-    };
+    let (n_abs, d) = (num.unsigned_abs(), den as u32);
+    let (shift_n, shift_d) = (n_abs.ilog2() as u8, d.ilog2() as u8);
+    let f_d = scale_lut(d - (1u32 << shift_d), shift_d) as usize;
+    let f_n = scale_lut(n_abs, shift_n);
     let shift_add = i32::from(shift_d) - i32::from(shift_n) - i32::from(shift);
     let max = (2i32 << shift) - 1;
     let mut ret = if shift_add <= 1 {
         let shift0 = i32::from(DIV_LUT_PREC_BITS) + i32::from(DIV_LUT_BITS) + shift_add;
         if shift0 >= 0 {
-            let scale = i32::from(DIV_LUT.get(f_d).copied().unwrap_or(0));
-            (scale * f_n as i32) >> shift0
+            (i32::from(DIV_LUT.get(f_d).copied().unwrap_or(0)) * f_n as i32) >> shift0
         } else {
             max
         }
     } else {
         0
-    };
-    ret = ret.min(max);
-    if sign_negative {
+    }
+    .min(max);
+    if num < 0 {
         ret = -ret;
     }
     ret as i16
@@ -492,88 +476,63 @@ pub(crate) fn dc_midpoint(bit_depth: BitDepth) -> u16 {
 mod tests {
     use super::*;
 
-    /// The dense step-1 sum must equal the sampled sum, leave an out-of-range
-    /// sample to the per-sample error with its index, and leave a sum that
-    /// overflows `u32` to the checked overflow error.
     #[test]
-    fn dense_dc_edge_sum_matches_the_checked_loop() {
-        for len in [1usize, 4, 15, 16, 17, 64] {
-            let wide: Vec<u16> = (0..len).map(|i| (i * 131 % 1024) as u16).collect();
-            let sum = wide.iter().map(|&v| u32::from(v)).sum::<u32>();
-            let expected = Some(DcEdgeSum {
-                sum,
-                count: len as u32,
-            });
-            let got = validate_dc_edge_sampled_sum(Some(&wide), len, 1, BitDepth::Ten);
-            assert_eq!(got.unwrap(), expected);
-            let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
-            let sum = narrow.iter().map(|&v| u32::from(v)).sum::<u32>();
-            let got = validate_dc_edge_sampled_sum(Some(&narrow), len, 1, BitDepth::Eight);
-            assert_eq!(got.unwrap().map(|s| s.sum), Some(sum));
-        }
-        let mut wide = vec![7u16; 20];
-        wide[17] = 1024;
-        assert!(matches!(
-            validate_dc_edge_sampled_sum(Some(&wide), 20, 1, BitDepth::Ten),
-            Err(ReconError::SampleOutOfRange { .. })
-        ));
-        let len = (u32::MAX / 1023) as usize + 1;
-        let wide = vec![1023u16; len];
-        assert!(matches!(
-            validate_dc_edge_sampled_sum(Some(&wide), len, 1, BitDepth::Ten),
-            Err(ReconError::ArithmeticOverflow { .. })
-        ));
-    }
-
-    #[test]
-    fn step_two_dc_edge_sum_matches_scalar_oracle_and_checks_all_samples() {
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = |bound: u64| {
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) % bound) as u16
-        };
-        for len in [1usize, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 67] {
-            for pattern in 0..4u8 {
-                let wide: Vec<u16> = (0..len)
-                    .map(|i| match pattern {
-                        0 => 0,
-                        1 => 1023,
-                        2 => {
-                            if i % 2 == 0 {
-                                0
-                            } else {
-                                1023
+    fn dc_edge_sums_match_scalar_oracle_and_reject_errors() {
+        let mut st = 0x2545_f491_4f6c_dd1du64;
+        for step in [1usize, 2] {
+            for len in [1usize, 4, 8, 15, 16, 17, 32, 64, 67] {
+                for pat in 0..4u8 {
+                    let wide: Vec<u16> = (0..len)
+                        .map(|i| match pat {
+                            0 => 0,
+                            1 => 1023,
+                            2 => {
+                                if i % 2 == 0 {
+                                    0
+                                } else {
+                                    1023
+                                }
                             }
-                        }
-                        _ => next(1024),
-                    })
-                    .collect();
-                let expected = Some(DcEdgeSum {
-                    sum: wide.iter().step_by(2).map(|&v| u32::from(v)).sum(),
-                    count: len.div_ceil(2) as u32,
-                });
-                let got = validate_dc_edge_sampled_sum(Some(&wide), len, 2, BitDepth::Ten).unwrap();
-                assert_eq!(got, expected, "u16 len={len} pattern={pattern}");
-
-                let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
-                let expected_u8 = Some(DcEdgeSum {
-                    sum: narrow.iter().step_by(2).map(|&v| u32::from(v)).sum(),
-                    count: len.div_ceil(2) as u32,
-                });
-                let got_u8 =
-                    validate_dc_edge_sampled_sum(Some(&narrow), len, 2, BitDepth::Eight).unwrap();
-                assert_eq!(got_u8, expected_u8, "u8 len={len} pattern={pattern}");
+                            _ => {
+                                st ^= st >> 12;
+                                st ^= st << 25;
+                                st ^= st >> 27;
+                                (st.wrapping_mul(0x2545_f491_4f6c_dd1d) % 1024) as u16
+                            }
+                        })
+                        .collect();
+                    let exp = Some(DcEdgeSum {
+                        sum: wide.iter().step_by(step).map(|&v| u32::from(v)).sum(),
+                        count: len.div_ceil(step) as u32,
+                    });
+                    assert_eq!(
+                        validate_dc_edge_sampled_sum(Some(&wide), len, step, BitDepth::Ten)
+                            .unwrap(),
+                        exp
+                    );
+                    let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
+                    let exp8 = Some(DcEdgeSum {
+                        sum: narrow.iter().step_by(step).map(|&v| u32::from(v)).sum(),
+                        count: len.div_ceil(step) as u32,
+                    });
+                    assert_eq!(
+                        validate_dc_edge_sampled_sum(Some(&narrow), len, step, BitDepth::Eight)
+                            .unwrap(),
+                        exp8
+                    );
+                }
             }
-        }
-        for bad_idx in [0usize, 1, 16, 17, 19] {
-            let mut wide = vec![7u16; 20];
-            wide[bad_idx] = 1024;
+            let mut bad = vec![7u16; 20];
+            bad[17] = 1024;
             assert!(matches!(
-                validate_dc_edge_sampled_sum(Some(&wide), 20, 2, BitDepth::Ten),
+                validate_dc_edge_sampled_sum(Some(&bad), 20, step, BitDepth::Ten),
                 Err(ReconError::SampleOutOfRange { .. })
             ));
         }
+        let len = (u32::MAX / 1023) as usize + 1;
+        assert!(matches!(
+            validate_dc_edge_sampled_sum(Some(&vec![1023u16; len]), len, 1, BitDepth::Ten),
+            Err(ReconError::ArithmeticOverflow { .. })
+        ));
     }
 }

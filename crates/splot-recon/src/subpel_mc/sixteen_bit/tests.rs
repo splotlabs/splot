@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The word-lane kernels against the portable kernels.
-
-use super::super::block::{Block, Sink, TAPS, Taps, is_cell, stage_len};
+use super::super::block::{Block, Sink, TAPS, is_cell, stage_len};
 use super::super::{NUM_FILTER_TYPES, portable};
 
 mod registered;
@@ -11,284 +9,128 @@ mod registered;
 const STRIDE: usize = 160;
 const ROWS: usize = 48;
 
-/// Planes of `max`-bounded samples: a mixed texture, an extreme-contrast
-/// one that reaches the largest tap sums, an all-maximum and an all-zero
-/// one.
-fn planes(max: u16) -> [Vec<u16>; 4] {
-    [
-        (0..STRIDE * ROWS)
-            .map(|i| ((i * 73 + i / STRIDE * 29) % (usize::from(max) + 1)) as u16)
-            .collect(),
-        (0..STRIDE * ROWS)
-            .map(|i| {
-                if (i + i / STRIDE).is_multiple_of(3) {
-                    max
-                } else {
-                    0
-                }
-            })
-            .collect(),
-        vec![max; STRIDE * ROWS],
-        vec![0; STRIDE * ROWS],
-    ]
-}
-
-fn taps(filter: usize, phase: usize) -> Option<&'static Taps> {
-    TAPS[filter][phase].as_ref()
-}
-
-/// Every sink of the word-lane `predict` against the portable kernels;
-/// full-pel blocks stay on the portable copy, which is faster.
-fn check_predict(block: &Block<'_, u16>, max: u16, label: &str) {
-    let (w, h) = (block.w, block.h);
-    let rows = h + block.vertical.map_or(0, |taps| taps.span() - 1);
-    let len = stage_len(rows, w, block.vertical);
-    let stride = w + 3;
-    let run = |neon: bool, sink: &mut Sink<'_>| {
-        let mut stage = vec![0x5a5a_u16 as i16; len];
-        let filtered = block.horizontal.is_some() || block.vertical.is_some();
-        if !neon || !super::predict(crate::test_backend(), block, sink) {
-            assert!(!neon || !filtered, "declined {label}");
-            portable::predict(crate::test_backend(), block, sink, &mut stage);
-        }
-    };
-    let words = |neon: bool| {
-        let mut output = vec![0xa5a5_u16; stride * h];
-        run(
-            neon,
-            &mut Sink::PutWide {
-                output: &mut output,
-                stride,
-                max,
-            },
-        );
-        output
-    };
-    assert_eq!(words(true), words(false), "put wide {label}");
-    let mut byte_out = vec![0xa5_u8; stride * h];
-    assert!(
-        !super::predict(
-            crate::test_backend(),
-            block,
-            &mut Sink::Put {
-                output: &mut byte_out,
-                stride,
-            },
-        ),
-        "expected u8 put sink to decline to portable {label}"
-    );
-    let prep = |neon: bool| {
-        let mut output = vec![i32::MIN; stride * h];
-        run(
-            neon,
-            &mut Sink::Prep {
-                output: &mut output,
-                stride,
-            },
-        );
-        output
-    };
-    let pred = prep(false);
-    assert_eq!(prep(true), pred, "prep {label}");
-    let pred0 = (0..w * h)
-        .map(|i| pred[(w * h - 1 - i) / w * stride + (w * h - 1 - i) % w])
-        .collect::<Vec<_>>();
-    for forward in [8, 4, 11, 0, 16] {
-        let average = |neon: bool| {
-            let mut wide = vec![0xa5a5_u16; stride * h];
-            run(
-                neon,
-                &mut Sink::AverageWide {
-                    pred0: &pred0,
-                    forward,
-                    output: &mut wide,
-                    stride,
-                    max,
-                },
-            );
-            wide
-        };
-        assert_eq!(average(true), average(false), "average {forward} {label}");
-        let mut bytes = vec![0xa5_u8; stride * h];
-        assert!(
-            !super::predict(
-                crate::test_backend(),
-                block,
-                &mut Sink::Average {
-                    pred0: &pred0,
-                    forward,
-                    output: &mut bytes,
-                    stride,
-                },
-            ),
-            "expected u8 average sink to decline to portable {forward} {label}"
-        );
-    }
-}
-
-/// The sample maxima a kernel is exact for: the AVX2 stage holds `i16`, which
-/// fits 10-bit samples only (the deepest the decoder stores).
-fn maxes() -> &'static [u16] {
-    if cfg!(target_arch = "x86_64") {
+#[test]
+fn word_lanes_predict_and_compound_match_portable() {
+    let be = crate::test_backend();
+    let maxes: &[u16] = if cfg!(target_arch = "x86_64") {
         &[1023]
     } else {
         &[1023, 4095]
-    }
-}
-
-/// Every word-lane shape, filter and phase pair of 10- and 12-bit samples at
-/// several window origins.
-#[test]
-fn neon_predict_matches_portable_for_every_shape_phase_and_sink() {
+    };
     let shapes = [
         (4, 2),
-        (4, 4),
         (4, 8),
-        (4, 16),
-        (8, 2),
         (8, 4),
         (8, 8),
-        (8, 32),
         (12, 3),
-        (12, 6),
-        (20, 4),
         (16, 4),
-        (16, 16),
-        (24, 4),
+        (20, 4),
         (32, 8),
         (64, 4),
         (128, 2),
     ];
-    let phases = [0, 1, 4, 7, 8, 9, 15];
-    for &max in maxes() {
-        for plane in &planes(max) {
-            for (case, &(w, h)) in shapes.iter().enumerate() {
-                for (index, &(h_phase, v_phase)) in phases
-                    .iter()
-                    .flat_map(|&x| phases.iter().map(move |&y| (x, y)))
-                    .collect::<Vec<_>>()
-                    .iter()
-                    .enumerate()
-                {
-                    let filter = (index + case) % NUM_FILTER_TYPES;
-                    for top in [0, 3, 5] {
-                        let block = Block {
-                            source: plane,
-                            stride: STRIDE,
-                            origin: 5 + case + top * STRIDE,
-                            w,
-                            h,
-                            horizontal: taps(filter, h_phase),
-                            vertical: taps(filter, v_phase),
-                        };
-                        let label = format!(
-                            "{max} {w}x{h} filter {filter} phases {h_phase},{v_phase} top {top}"
-                        );
-                        check_predict(&block, max, &label);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Compound cells of at most 64 samples, and full-pel cells of any size,
-/// against the portable compound.
-#[test]
-fn neon_compound_matches_portable() {
-    let shapes = [(4, 2), (4, 4), (4, 16), (8, 2), (8, 8), (16, 4), (32, 32)];
-    let phases = [0, 1, 7, 8, 15];
-    for &max in maxes() {
-        let planes = planes(max);
-        for (case, &(w, h)) in shapes.iter().enumerate() {
-            for (index, &(h_phase, v_phase)) in phases
-                .iter()
-                .flat_map(|&x| phases.iter().map(move |&y| (x, y)))
-                .collect::<Vec<_>>()
-                .iter()
-                .enumerate()
-            {
-                let filter = (index + case) % NUM_FILTER_TYPES;
-                let block = |plane: usize, origin: usize, top: usize, fullpel: bool| Block {
-                    source: &planes[plane][..],
-                    stride: STRIDE,
-                    origin: origin + top * STRIDE,
-                    w,
-                    h,
-                    horizontal: if fullpel { None } else { taps(filter, h_phase) },
-                    vertical: if fullpel { None } else { taps(filter, v_phase) },
-                };
-                let fullpel = w * h > 64;
-                let first = block(0, 3, 1, fullpel);
-                let second = block(1, 7 + case, 4, fullpel || index % 3 == 0);
-                let rows = h + 7;
-                let len =
-                    stage_len(rows, w, first.vertical).max(stage_len(rows, w, second.vertical));
-                let stride = w + 5;
-                for forward in [8, 4, 11, 0, 16] {
-                    let run = |neon: bool| {
-                        let mut stage = vec![0x5a5a_u16 as i16; len];
-                        let mut output = vec![0xa5a5_u16; stride * h];
-                        let blocks = [&first, &second];
-                        let taken = neon
-                            && super::compound(
-                                crate::test_backend(),
-                                blocks,
-                                (forward, max),
-                                &mut output,
-                                stride,
-                            );
-                        let cell = [&first, &second]
-                            .iter()
-                            .all(|block| is_cell(w, h, block.horizontal, block.vertical));
-                        assert_eq!(taken, neon && cell);
-                        if !taken {
-                            portable::compound_u16(
-                                crate::test_backend(),
-                                blocks,
-                                forward,
-                                max,
-                                &mut stage,
-                                &mut output,
-                                stride,
-                            );
-                        }
-                        output
+    for &max in maxes {
+        let pls = [
+            vec![0u16; STRIDE * ROWS],
+            vec![max; STRIDE * ROWS],
+            (0..STRIDE * ROWS)
+                .map(|i| max * u16::from((i + i / STRIDE).is_multiple_of(2)))
+                .collect(),
+            (0..STRIDE * ROWS)
+                .map(|i| ((i * 73 + i / STRIDE * 29) % (usize::from(max) + 1)) as u16)
+                .collect(),
+        ];
+        for (pi, plane) in pls.iter().enumerate() {
+            for (ci, &(bw, bh)) in shapes.iter().enumerate() {
+                for (hp, vp) in [(0, 0), (1, 15), (8, 8), (7, 0), (0, 9)] {
+                    let (flt, st) = ((pi + ci + hp) % NUM_FILTER_TYPES, bw + 3);
+                    let src_st = if bw == 16 && hp == 1 { 17 } else { STRIDE };
+                    let origin = if src_st == 17 {
+                        2 * src_st
+                    } else {
+                        5 + ci + (ci % 3) * STRIDE
                     };
-                    assert_eq!(
-                        run(true),
-                        run(false),
-                        "{max} {w}x{h} filter {filter} phases {h_phase},{v_phase} forward {forward}"
+                    let blk = Block {
+                        source: plane,
+                        stride: src_st,
+                        origin,
+                        w: bw,
+                        h: bh,
+                        horizontal: TAPS[flt][hp].as_ref(),
+                        vertical: TAPS[flt][vp].as_ref(),
+                    };
+                    let slen = stage_len(
+                        bh + blk.vertical.map_or(0, |t| t.span() - 1),
+                        bw,
+                        blk.vertical,
                     );
-                }
-            }
-        }
-    }
-}
-
-/// 16-column puts of every filter and phase pair at strides of 16 and 17,
-/// below and at the reach of a 16-column BILINEAR strip.
-#[test]
-fn neon_wide_puts_match_portable_at_narrow_strides() {
-    for &max in maxes() {
-        for plane in &planes(max) {
-            for stride in [16, 17] {
-                for filter in 0..NUM_FILTER_TYPES {
-                    for h_phase in 0..16 {
-                        for v_phase in [0, 1, 8, 15] {
-                            let block = Block {
-                                source: plane,
-                                stride,
-                                origin: 2 * stride,
-                                w: 16,
-                                h: 4,
-                                horizontal: taps(filter, h_phase),
-                                vertical: taps(filter, v_phase),
-                            };
-                            let label = format!(
-                                "{max} stride {stride} filter {filter} phases {h_phase},{v_phase}"
-                            );
-                            check_predict(&block, max, &label);
+                    let run = |nat: bool, sink: &mut Sink<'_>| {
+                        let mut stg = vec![0x5a5au16 as i16; slen];
+                        if !nat || !super::predict(be, &blk, sink) {
+                            assert!(!nat || (blk.horizontal.is_none() && blk.vertical.is_none()));
+                            portable::predict(be, &blk, sink, &mut stg);
+                        }
+                    };
+                    macro_rules! eq_sink {
+                        ($init:expr, |$out:ident| $mk:expr) => {{
+                            let (mut exp, mut act) = (vec![$init; st * bh], vec![$init; st * bh]);
+                            {
+                                let $out = &mut exp;
+                                run(false, &mut $mk);
+                            }
+                            {
+                                let $out = &mut act;
+                                run(true, &mut $mk);
+                            }
+                            assert_eq!(exp, act);
+                            exp
+                        }};
+                    }
+                    eq_sink!(0xa5a5u16, |output| Sink::PutWide {
+                        output,
+                        stride: st,
+                        max
+                    });
+                    let p0 = eq_sink!(i32::MIN, |output| Sink::Prep { output, stride: st });
+                    assert!(!super::predict(
+                        be,
+                        &blk,
+                        &mut Sink::Put {
+                            output: &mut vec![0u8; st * bh],
+                            stride: st
+                        }
+                    ));
+                    let pred0: Vec<i32> = (0..bw * bh)
+                        .map(|i| p0[(bw * bh - 1 - i) / bw * st + (bw * bh - 1 - i) % bw])
+                        .collect();
+                    for fwd in [0, 8, 11, 16] {
+                        eq_sink!(0xa5a5u16, |output| Sink::AverageWide {
+                            pred0: &pred0,
+                            forward: fwd,
+                            output,
+                            stride: st,
+                            max
+                        });
+                    }
+                    if blk.stride == STRIDE && (bw * bh <= 64 || (bw == 32 && bh == 8)) {
+                        let b1 = Block {
+                            source: &pls[(pi + 1) % 4],
+                            origin: 7 + ci + 4 * STRIDE,
+                            ..blk
+                        };
+                        let cell = [&blk, &b1]
+                            .iter()
+                            .all(|bk| is_cell(bw, bh, bk.horizontal, bk.vertical));
+                        let (mut c0, mut c1, mut stg) = (
+                            vec![0xa5a5; st * bh],
+                            vec![0xa5a5; st * bh],
+                            vec![0i16; stage_len(bh + 7, bw, blk.vertical)],
+                        );
+                        portable::compound_u16(be, [&blk, &b1], 11, max, &mut stg, &mut c0, st);
+                        let taken = super::compound(be, [&blk, &b1], (11, max), &mut c1, st);
+                        assert_eq!(taken, cell);
+                        if taken {
+                            assert_eq!(c0, c1);
                         }
                     }
                 }

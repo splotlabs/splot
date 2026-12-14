@@ -509,33 +509,6 @@ fn pair_eighths<S: SimdToken>(simd: S, row: &[u16; PAIR_SPAN]) -> [u16x8<S>; 3] 
     [eighth(0), eighth(8), eighth(PAIR_SPAN - 8)]
 }
 
-#[cfg(test)]
-pub(crate) fn cdef_filter_block_chroma_pair_segment(
-    segment: &CdefPairSegment,
-    block: usize,
-    filter: &CdefBlockFilter,
-    out: &mut [u16; CDEF_PAIR_OUTPUT],
-) -> bool {
-    let (Some(pad), Some(range)) = (segment.block(block), segment.range(block)) else {
-        return false;
-    };
-    let bytes = segment.block_bytes(block);
-    let plan = &CdefFilterPlan::new(*filter);
-    let backend = crate::test_backend();
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = backend.avx2_token() {
-        return pair_segment_with(avx2, InLane, (pad, bytes), range, plan, out);
-    }
-    splot_core::with_simd!(backend, simd => pair_segment_with(
-        simd,
-        Ordered,
-        (pad, bytes),
-        range,
-        plan,
-        out,
-    ))
-}
-
 #[inline(always)]
 fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
     simd: S,
@@ -783,42 +756,6 @@ impl QuadLanes<Avx2> for InLane {
     ) -> i8x32<Avx2> {
         signed_min(simd, diff, magnitude, clip)
     }
-}
-
-#[cfg(test)]
-pub(crate) fn cdef_filter_block_segment<T: crate::ReconSample>(
-    segment: &CdefLumaSegment,
-    block: usize,
-    filter: &CdefBlockFilter,
-    use_range: bool,
-    out: &mut [T],
-    out_stride: usize,
-) -> bool {
-    let (Some(pad), Some(range)) = (segment.block(block), segment.range(block)) else {
-        return false;
-    };
-    let end = out_stride
-        .checked_mul(7)
-        .and_then(|rows| rows.checked_add(8));
-    if out_stride < 8 || end.is_none_or(|end| out.len() < end) {
-        return false;
-    }
-    let range = use_range.then_some(range);
-    let pad = (pad, segment.block_bytes(block));
-    let plan = &CdefFilterPlan::new(*filter);
-    let backend = crate::test_backend();
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = backend.avx2_token() {
-        return luma_segment_with(avx2, InLane, pad, range, plan, (out, out_stride));
-    }
-    splot_core::with_simd!(backend, simd => luma_segment_with(
-        simd,
-        Ordered,
-        pad,
-        range,
-        plan,
-        (out, out_stride),
-    ))
 }
 
 #[inline(always)]

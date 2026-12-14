@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::wide_kernels::WideKernels;
-use crate::wide_kernels::test_support::native_avx512;
+use crate::wide_kernels::{WideKernels, test_support::native_avx512};
 use std::hint::black_box;
 
 fn inputs<T: ReconSample>(width: usize, max: u32) -> (Vec<T>, Vec<T>, u16) {
@@ -12,55 +11,61 @@ fn inputs<T: ReconSample>(width: usize, max: u32) -> (Vec<T>, Vec<T>, u16) {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         T::try_from_u16(((state >> 8) % (max + 1)) as u16).unwrap()
     };
-    let left = (0..64).map(|_| next()).collect();
-    let above = (0..width).map(|_| next()).collect();
-    (left, above, (max / 3) as u16)
+    (
+        (0..64).map(|_| next()).collect(),
+        (0..width).map(|_| next()).collect(),
+        (max / 3) as u16,
+    )
 }
 
-fn check<O: IntraLaneSample + PartialEq + core::fmt::Debug>(max: u32, extreme: bool) {
+fn check<O: IntraLaneSample + PartialEq + core::fmt::Debug>(max: u32) {
     let native = native_avx512();
-    for (log2_width, log2_height) in [(5u8, 3u8), (5, 6), (6, 4), (6, 6)] {
-        let (width, height) = (1usize << log2_width, 1usize << log2_height);
-        let size = IntraRectBlockSize::new(log2_width, log2_height).unwrap();
-        let (mut left, mut above, mut top_left) = inputs::<O>(width, max);
-        if extreme {
-            let edge = |index: usize| {
-                O::from_lane(if index.is_multiple_of(3) {
-                    max as u16
-                } else {
-                    0
-                })
+    for (lw, lh) in [(5u8, 3u8), (5, 6), (6, 4), (6, 6)] {
+        let (width, height) = (1usize << lw, 1usize << lh);
+        let size = IntraRectBlockSize::new(lw, lh).unwrap();
+        let (stride, len) = (width + 3, (width + 3) * (height - 1) + width);
+        for pat in 0..4u8 {
+            let (left, above, top_left) = match pat {
+                0 => (vec![O::from_lane(0); 64], vec![O::from_lane(0); width], 0),
+                1 => (
+                    vec![O::from_lane(max as u16); 64],
+                    vec![O::from_lane(max as u16); width],
+                    max as u16,
+                ),
+                2 => {
+                    let edge = |i: usize| O::from_lane(if i % 2 == 0 { max as u16 } else { 0 });
+                    (
+                        (0..64).map(edge).collect(),
+                        (1..=width).map(edge).collect(),
+                        max as u16,
+                    )
+                }
+                _ => inputs::<O>(width, max),
             };
-            left = (0..64).map(edge).collect();
-            above = (1..=width).map(edge).collect();
-            top_left = max as u16;
-        }
-        let stride = width + 3;
-        let len = stride * (height - 1) + width;
-        let (mut narrow, mut wide) = (vec![O::default(); len], vec![O::default(); len]);
-        baseline_simd!(simd => {
-            paeth_rows(simd, size, &left, &above, top_left, &mut narrow, stride);
-            paeth_rows_wide(simd, size, (&left, &above, top_left), &mut wide, stride);
-        });
-        assert_eq!(wide, narrow, "{width}x{height}");
-        if let Some(simd) = native {
-            let mut wide = vec![O::default(); len];
-            let paeth = O::wide_paeth(WideKernels::of(simd));
-            paeth(size, (&left, &above, top_left), &mut wide, stride);
-            assert_eq!(wide, narrow, "native {width}x{height}");
+            let (mut narrow, mut wide) = (vec![O::default(); len], vec![O::default(); len]);
+            baseline_simd!(simd => {
+                paeth_rows(simd, size, &left, &above, top_left, &mut narrow, stride);
+                paeth_rows_wide(simd, size, (&left, &above, top_left), &mut wide, stride);
+            });
+            assert_eq!(wide, narrow, "{width}x{height} pat {pat}");
+            if let Some(simd) = native {
+                let mut wide = vec![O::default(); len];
+                O::wide_paeth(WideKernels::of(simd))(
+                    size,
+                    (&left, &above, top_left),
+                    &mut wide,
+                    stride,
+                );
+                assert_eq!(wide, narrow, "native {width}x{height} pat {pat}");
+            }
         }
     }
 }
 
-/// The 32-lane rows write what the 16-lane rows write, into bytes and
-/// words, on random and extreme edges; on a host with AVX-512 also through
-/// the bound kernel pointers.
 #[test]
 fn wide_paeth_rows_match_the_16_lane_rows() {
-    for extreme in [false, true] {
-        check::<u8>(255, extreme);
-        check::<u16>(1023, extreme);
-    }
+    check::<u8>(255);
+    check::<u16>(1023);
 }
 
 impl<O: IntraLaneSample + Eq + core::fmt::Debug> crate::wide_kernels::catalog::RegisteredFixture
@@ -68,12 +73,14 @@ impl<O: IntraLaneSample + Eq + core::fmt::Debug> crate::wide_kernels::catalog::R
 {
     fn cases(row: &crate::wide_kernels::catalog::Row, entry: Option<Self>) {
         use crate::kernel_timing::fingerprint;
-        for (log_width, log_height) in [(5, 3), (5, 5), (6, 4), (6, 6)] {
-            let size = IntraRectBlockSize::new(log_width, log_height).unwrap();
+        for (lw, lh) in [(5, 3), (5, 5), (6, 4), (6, 6)] {
+            let size = IntraRectBlockSize::new(lw, lh).unwrap();
             let (width, height) = (size.width(), size.height());
-            let stride = width + 3;
-            let length = 2 + stride * height;
-            let depth = if O::MAX_VALUE == 255 { 8 } else { 10 };
+            let (stride, length, depth) = (
+                width + 3,
+                2 + (width + 3) * height,
+                if O::MAX_VALUE == 255 { 8 } else { 10 },
+            );
             let (left, above, corner) = inputs::<O>(width, (1 << depth) - 1);
             let edges = (&left[..height], above.as_slice(), corner);
             let input = fingerprint(
@@ -84,13 +91,12 @@ impl<O: IntraLaneSample + Eq + core::fmt::Debug> crate::wide_kernels::catalog::R
                     .flat_map(|x| x.to_u16().to_le_bytes())
                     .chain(corner.to_le_bytes()),
             );
-            let guard = O::from_lane(O::MAX_VALUE);
-            let initial = vec![guard; length];
+            let initial = vec![O::from_lane(O::MAX_VALUE); length];
             let mut expected = initial.clone();
-            for (r, &left) in edges.0.iter().enumerate() {
-                for (c, &above) in edges.1.iter().enumerate() {
+            for (r, &l) in edges.0.iter().enumerate() {
+                for (c, &a) in edges.1.iter().enumerate() {
                     expected[1 + stride * r + c] =
-                        predict_paeth_sample(left, above, O::from_lane(corner));
+                        super::tests::predict_paeth_sample(l, a, O::from_lane(corner));
                 }
             }
             let layout = format!(
@@ -99,18 +105,12 @@ impl<O: IntraLaneSample + Eq + core::fmt::Debug> crate::wide_kernels::catalog::R
                 O::MAX_VALUE,
                 width * height
             );
-            let arguments = || black_box((size, edges, stride));
+            let args = || black_box((size, edges, stride));
             splot_core::with_simd!(row.backend(), simd => row.compare(
                 (&format!("{width}x{height}"), &layout), input, initial,
-                |output| {
-                    let (size, (left, above, corner), stride) = arguments();
-                    paeth_rows(simd, size, left, above, corner, &mut output[1..], stride);
-                },
-                entry.map(|call| move |output: &mut Vec<O>| {
-                    let (size, edges, stride) = arguments();
-                    call(size, edges, &mut output[1..], stride);
-                }),
-                |output, ()| assert_eq!(output, &expected),
+                |out| { let (sz, (l, a, c), st) = args(); paeth_rows(simd, sz, l, a, c, &mut out[1..], st); },
+                entry.map(|call| move |out: &mut Vec<O>| { let (sz, ed, st) = args(); call(sz, ed, &mut out[1..], st); }),
+                |out, ()| assert_eq!(out, &expected),
             ));
         }
     }

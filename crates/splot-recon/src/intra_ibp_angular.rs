@@ -220,26 +220,23 @@ fn blend_rows<S: Simd, O: IntraLaneSample, const W: usize>(
         let row = first >> width_log2;
         let weight = match width {
             4 | 8 => {
-                fn expand<const N: usize>(group: &mut [u16; 16], row: impl Fn(usize) -> [u16; N]) {
+                fn expand<'w, const N: usize>(
+                    group: &mut [u16; 16],
+                    row: usize,
+                    row_weights: impl Fn(usize) -> &'w [u16; IBP_WEIGHT_SIZE],
+                ) {
                     for (r, lanes) in group.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-                        *lanes = row(r);
+                        *lanes = row_weights(row + r)
+                            .first_chunk()
+                            .copied()
+                            .unwrap_or([0; N]);
                     }
                 }
                 let mut group = [0u16; 16];
                 if width == 4 {
-                    expand::<4>(&mut group, |r| {
-                        row_weights(row + r)
-                            .first_chunk()
-                            .copied()
-                            .unwrap_or_default()
-                    });
+                    expand::<4>(&mut group, row, row_weights);
                 } else {
-                    expand::<8>(&mut group, |r| {
-                        row_weights(row + r)
-                            .first_chunk()
-                            .copied()
-                            .unwrap_or_default()
-                    });
+                    expand::<8>(&mut group, row, row_weights);
                 }
                 u16x16::from_slice(simd, &group)
             }

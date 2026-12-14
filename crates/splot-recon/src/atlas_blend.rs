@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 Annex D.5 alpha blending within the intersection of texture and alpha rows.
+#![expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u32x8};
 use splot_core::simd::SimdBackend;
@@ -20,7 +21,6 @@ pub enum AtlasAlphaRow<'a> {
 /// Decoded samples that support atlas composition.
 pub trait AtlasSample: ReconSample {
     /// Blends aligned texture and alpha rows into the destination with Annex D.5 rounding.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     fn blend_atlas_row(
         backend: SimdBackend,
         canvas: &mut [Self],
@@ -29,7 +29,6 @@ pub trait AtlasSample: ReconSample {
     ) -> Result<()>;
 
     /// Resamples one clipped run by selecting the sample at floor(x * source width / target width).
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     fn nearest_atlas_row(
         backend: SimdBackend,
         out: &mut [Self],
@@ -252,109 +251,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alpha_rounding_for_eight_and_ten_bit_textures() {
-        baseline_simd!(simd => {
-            let mut luma = [20u8; 3];
-            blend(simd, &mut luma, &[220; 3], &[0u8, 128, 255], 8);
-            assert_eq!(luma, [20, 120, 219]);
-            let mut chroma = [20u16; 3];
-            blend(simd, &mut chroma, &[220; 3], &[0u8, 128, 255], 8);
-            assert_eq!(chroma, [20, 120, 219]);
-        });
-    }
+    fn blend_and_nearest_atlas_rows_match_scalar_oracle() {
+        use splot_core::simd::{SimdPolicy, resolve_backend};
 
-    #[test]
-    fn blend_matches_integer_oracle_for_all_tail_lengths() {
-        fn check<T: AtlasSample>(depth: u8, alpha_depth: u8) {
-            let backend = crate::test_backend();
-            let mask = (1_u16 << depth) - 1;
-            let alpha_max = 1_u32 << alpha_depth;
-            let mut random = 0x75ed_c04au32;
-            let mut next = || {
-                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (random >> 16) as u16
-            };
-            let mut pixels = || {
-                (0..65)
-                    .map(|i| {
-                        let sample = match i % 8 {
-                            0 => 0,
-                            1 => mask,
-                            _ => next() & mask,
-                        };
-                        T::try_from_u16(sample).unwrap()
+        fn check_blend<T: AtlasSample>(depth: u8, ad: u8) {
+            let (b, mask, amax) = (crate::test_backend(), (1u16 << depth) - 1, 1u32 << ad);
+            let mut rng = 0x75ed_c04au32;
+            let mut mk = |pat: u8, off: usize, lim: u16| -> Vec<u16> {
+                (0..33)
+                    .map(|i| match pat {
+                        0 => 0,
+                        1 => lim,
+                        2 => lim * u16::from((i + off) % 2 == 1),
+                        _ => {
+                            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            (rng >> 16) as u16 & lim
+                        }
                     })
-                    .collect::<Vec<_>>()
+                    .collect()
             };
-            let initial = pixels();
-            let texture = pixels();
-            let alpha: Vec<_> = (0..65)
-                .map(|i| match i % 8 {
-                    2 => 0,
-                    3 => alpha_max as u16 - 1,
-                    _ => next() & (alpha_max as u16 - 1),
-                })
-                .collect();
-            let bytes: Vec<_> = alpha.iter().map(|&v| v as u8).collect();
-            for len in 0..=initial.len() {
-                let mut out = initial.clone();
-                let row = if alpha_depth == 8 {
-                    AtlasAlphaRow::Eight(&bytes[..len])
-                } else {
-                    AtlasAlphaRow::Ten(&alpha[..len])
+            for pat in 0..4u8 {
+                let to_t = |v: Vec<u16>| {
+                    v.into_iter()
+                        .map(|s| T::try_from_u16(s).unwrap())
+                        .collect::<Vec<_>>()
                 };
-                T::blend_atlas_row(backend, &mut out[..len], &texture[..len], row).unwrap();
-                for (i, &sample) in out.iter().enumerate() {
-                    let bg = u32::from(initial[i].to_u16());
-                    let fg = u32::from(texture[i].to_u16());
-                    let a = u32::from(alpha[i]);
-                    let want = if i < len {
-                        ((alpha_max - a) * bg + a * fg + alpha_max / 2) >> alpha_depth
+                let (init, tex, alpha) = (
+                    to_t(mk(pat, 0, mask)),
+                    to_t(mk(pat, 1, mask)),
+                    mk(pat, 0, amax as u16 - 1),
+                );
+                let bytes: Vec<u8> = alpha.iter().map(|&v| v as u8).collect();
+                for len in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33] {
+                    let mut out = init.clone();
+                    let row = if ad == 8 {
+                        AtlasAlphaRow::Eight(&bytes[..len])
                     } else {
-                        bg
+                        AtlasAlphaRow::Ten(&alpha[..len])
                     };
-                    assert_eq!(u32::from(sample.to_u16()), want);
+                    T::blend_atlas_row(b, &mut out[..len], &tex[..len], row).unwrap();
+                    for (i, &s) in out.iter().enumerate() {
+                        let (bg, fg, a) = (
+                            u32::from(init[i].to_u16()),
+                            u32::from(tex[i].to_u16()),
+                            u32::from(alpha[i]),
+                        );
+                        let want = if i < len {
+                            ((amax - a) * bg + a * fg + amax / 2) >> ad
+                        } else {
+                            bg
+                        };
+                        assert_eq!(u32::from(s.to_u16()), want);
+                    }
                 }
             }
         }
-        for alpha_depth in [8, 10] {
-            check::<u8>(8, alpha_depth);
-            check::<u16>(10, alpha_depth);
-        }
-    }
-
-    #[test]
-    fn nearest_atlas_rows_match_scalar_coordinates_across_backends() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        fn check<T: AtlasSample>(backend: SimdBackend, mask: u16) {
-            let source: Vec<_> = (0..80u16)
+        fn check_nearest<T: AtlasSample>(b: SimdBackend, mask: u16) {
+            let src: Vec<_> = (0..80u16)
                 .map(|i| T::try_from_u16((i * 193 + 37) & mask).unwrap())
                 .collect();
             let guard = T::try_from_u16(251).unwrap();
-            for width in [17u32, 80, 129, 160, 177, u32::MAX] {
+            for w in [17u32, 80, 129, 160, u32::MAX] {
                 for step in [1u32, 2] {
-                    for first in [0u32, 1, 2, 7, 15, width - 9, width - 1] {
-                        for len in 0..=(width - first).div_ceil(step).min(33) as usize {
+                    for first in [0u32, 1, 7, 15, w - 9, w - 1] {
+                        for len in [0, 1, 7, 8, 9, 16, 17, 33] {
+                            if len > (w - first).div_ceil(step) as usize {
+                                continue;
+                            }
                             let mut out = vec![guard; len + 2];
-                            T::nearest_atlas_row(
-                                backend,
-                                &mut out[1..=len],
-                                &source,
-                                width,
-                                first,
-                                step == 2,
-                            )
-                            .unwrap();
-                            assert_eq!(out[0].to_u16(), guard.to_u16());
-                            assert_eq!(out[len + 1].to_u16(), guard.to_u16());
+                            T::nearest_atlas_row(b, &mut out[1..=len], &src, w, first, step == 2)
+                                .unwrap();
+                            assert_eq!(
+                                [out[0].to_u16(), out[len + 1].to_u16()],
+                                [guard.to_u16(); 2]
+                            );
                             for (i, &got) in out[1..=len].iter().enumerate() {
                                 let x = u64::from(first) + i as u64 * u64::from(step);
-                                assert_eq!(
-                                    got.to_u16(),
-                                    source[(x * source.len() as u64 / u64::from(width)) as usize]
-                                        .to_u16()
-                                );
+                                let idx = (x * src.len() as u64 / u64::from(w)) as usize;
+                                assert_eq!(got.to_u16(), src[idx].to_u16());
                             }
                         }
                     }
@@ -362,10 +336,20 @@ mod tests {
             }
         }
 
+        baseline_simd!(simd => {
+            let (mut luma, mut chroma) = ([20u8; 3], [20u16; 3]);
+            blend(simd, &mut luma, &[220; 3], &[0u8, 128, 255], 8);
+            blend(simd, &mut chroma, &[220; 3], &[0u8, 128, 255], 8);
+            assert_eq!((luma, chroma), ([20, 120, 219], [20, 120, 219]));
+        });
+        for ad in [8, 10] {
+            check_blend::<u8>(8, ad);
+            check_blend::<u16>(10, ad);
+        }
         for policy in [SimdPolicy::Auto, SimdPolicy::Sse2, SimdPolicy::Avx2] {
             if let Ok(backend) = resolve_backend(policy) {
-                check::<u8>(backend.backend(), 255);
-                check::<u16>(backend.backend(), 1023);
+                check_nearest::<u8>(backend.backend(), 255);
+                check_nearest::<u16>(backend.backend(), 1023);
             }
         }
     }

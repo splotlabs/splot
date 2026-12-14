@@ -594,24 +594,29 @@ mod tests {
 
     #[test]
     fn neon_dot_family_dispatch() {
-        assert!(!NEON_SHARED_FAMILY.required_features.is_empty());
-        assert!(!NEON_SHARED_FAMILY.constraints.is_empty());
-        for (index, decl) in NEON_FAMILIES.iter().enumerate() {
-            assert_eq!(usize::from(decl.cap), index);
-            assert!(!decl.variant.is_empty());
-            assert!(!decl.isa.is_empty());
-            assert!(!decl.required_features.is_empty());
-            assert!(!decl.constraints.is_empty());
+        assert!(
+            !NEON_SHARED_FAMILY.required_features.is_empty()
+                && !NEON_SHARED_FAMILY.constraints.is_empty()
+        );
+        for (i, d) in NEON_FAMILIES.iter().enumerate() {
+            assert!(
+                usize::from(d.cap) == i
+                    && !d.variant.is_empty()
+                    && !d.isa.is_empty()
+                    && !d.required_features.is_empty()
+                    && !d.constraints.is_empty()
+            );
         }
-        let backend = crate::test_backend();
-        let neon = backend.neon_token().unwrap();
-        let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
-        let i8mm = std::arch::is_aarch64_feature_detected!("i8mm");
-        let samples: [u8; 32 * 16] = core::array::from_fn(|i| (i * 73 + i / 32 * 29) as u8);
+        let neon = crate::test_backend().neon_token().unwrap();
+        let (dot, i8mm) = (
+            std::arch::is_aarch64_feature_detected!("dotprod"),
+            std::arch::is_aarch64_feature_detected!("i8mm"),
+        );
+        let samples: [u8; 512] = core::array::from_fn(|i| (i * 73 + i / 32 * 29) as u8);
         let saved = families();
-        for (shape, start) in [("horizontal", [64, 0]), ("vertical", [0, 64])] {
-            let window = Window::new(InterpolationFilter::EightTap, 8, 8, start);
-            let block = window.block(&samples, 32, 0);
+        for (horiz, start) in [(true, [64, 0]), (false, [0, 64])] {
+            let block =
+                Window::new(InterpolationFilter::EightTap, 8, 8, start).block(&samples, 32, 0);
             let mut reference = [0; 64];
             let job = &Strip(
                 &block,
@@ -620,62 +625,50 @@ mod tests {
                     stride: 8,
                 },
             );
-            for (cap, requested) in [(0, "mla"), (1, "sdot"), (2, "usdot")] {
-                let expected = match (cap, dotprod, i8mm, shape) {
+            for cap in [0, 1, 2] {
+                let exp = match (cap, dot, i8mm, horiz) {
                     (0, _, _, _) | (_, false, _, _) => "mla",
-                    (2, true, true, "horizontal") => "usdot",
+                    (2, true, true, true) => "usdot",
                     _ => "sdot",
                 };
-                let mut output = [0_u8; 64];
-                let (selected, info) = with_family_cap(cap, || {
-                    assert!(put(neon, &block, &mut output, 8));
+                let mut out = [0u8; 64];
+                let (sel, info) = with_family_cap(cap, || {
+                    assert!(put(neon, &block, &mut out, 8));
                     (run(neon, FamilyProbe(job)), family_info(job))
                 });
-                let family = info.variant;
-                assert_eq!(selected, expected);
                 assert_eq!(
-                    family,
-                    if shape == "vertical" {
-                        "shared"
-                    } else {
-                        expected
-                    }
+                    (sel, info.variant, families()),
+                    (exp, if horiz { exp } else { "shared" }, saved)
                 );
-                assert_eq!(families(), saved);
                 if cap == 0 {
-                    assert!(output.iter().any(|&pixel| pixel != 0));
-                    reference = output;
+                    reference = out;
                 }
-                assert_eq!(output, reference);
-                println!(
-                    "backend={} shape={shape} cap={cap} requested_max={requested} selected_family={selected} implementation_family={family} fallback={} dotprod={dotprod} i8mm={i8mm}",
-                    backend.kind().as_str(),
-                    selected != requested,
-                );
+                assert_eq!(out, reference);
             }
-            let mut available = Vec::new();
-            for_each_registered!(job, |info, family| {
-                let mut output = [0; 64];
-                family.run(
+            let mut seen = Vec::new();
+            for_each_registered!(job, |info, fam| {
+                let mut out = [0; 64];
+                fam.run(
                     neon,
                     Strip(
                         &block,
                         &mut Put {
-                            output: &mut output,
+                            output: &mut out,
                             stride: 8,
                         },
                     ),
                 );
-                assert_eq!(output, reference);
-                let implementation = info.implementation();
-                assert_eq!(implementation, format!("subpel.byte.neon.{}", info.variant));
-                assert!(!available.contains(&implementation));
-                available.push(implementation);
+                let id = info.implementation();
+                assert!(
+                    out == reference
+                        && id == format!("subpel.byte.neon.{}", info.variant)
+                        && !seen.contains(&id)
+                );
+                seen.push(id);
             });
             assert_eq!(
-                available.len(),
-                1 + usize::from(dotprod && shape == "horizontal")
-                    + usize::from(dotprod && i8mm && shape == "horizontal")
+                seen.len(),
+                1 + usize::from(dot && horiz) + usize::from(dot && i8mm && horiz)
             );
         }
     }

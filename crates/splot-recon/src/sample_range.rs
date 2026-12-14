@@ -73,20 +73,18 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
     }
 
     pub(crate) fn for_depth(self, bit_depth: BitDepth) -> Result<&'a [&'a [T]]> {
-        if self.bit_depth == bit_depth {
-            Ok(self.rows)
-        } else {
-            Err(ReconError::InvalidParameter {
+        (self.bit_depth == bit_depth)
+            .then_some(self.rows)
+            .ok_or(ReconError::InvalidParameter {
                 context: "checked rows bit depth differs from the filter bit depth",
             })
-        }
     }
 }
 
 #[inline]
 pub(crate) fn samples_exceed<T: ReconSample>(samples: &[T], max_sample: u16) -> bool {
     max_sample < T::MAX_VALUE
-        && T::u16_slice(samples).is_some_and(|samples| u16_samples_exceed(samples, max_sample))
+        && T::u16_slice(samples).is_some_and(|s| u16_samples_exceed(s, max_sample))
 }
 
 #[inline]
@@ -96,8 +94,7 @@ pub(crate) fn samples_exceed_with<T: ReconSample>(
     max_sample: u16,
 ) -> bool {
     max_sample < T::MAX_VALUE
-        && T::u16_slice(samples)
-            .is_some_and(|samples| u16_samples_exceed_with(backend, samples, max_sample))
+        && T::u16_slice(samples).is_some_and(|s| u16_samples_exceed_with(backend, s, max_sample))
 }
 
 #[inline]
@@ -124,11 +121,9 @@ fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max_sample: u16) -> bool 
         .last_chunk::<16>()
         .copied()
         .unwrap_or_else(|| overlapped(samples));
-    let peak = chunks
-        .iter()
-        .fold(u16x16::from_slice(simd, &tail), |peak, chunk| {
-            peak.max(u16x16::from_slice(simd, chunk))
-        });
+    let peak = chunks.iter().fold(u16x16::from_slice(simd, &tail), |p, c| {
+        p.max(u16x16::from_slice(simd, c))
+    });
     simd.any_true_mask16x16(peak.simd_gt(u16x16::splat(simd, max_sample)))
 }
 
@@ -160,8 +155,7 @@ pub(crate) fn zero_padded_group<T: Copy + Default, const N: usize>(tail: &[T]) -
             lanes[..W].copy_from_slice(head); // splot-copy-ok: the start of the padded group
         }
     }
-    debug_assert!(N <= 64);
-    debug_assert!(tail.len() < N);
+    debug_assert!(N <= 64 && tail.len() < N);
     let mut lanes = [T::default(); N];
     match tail.len() {
         1 => cover::<T, 1, N>(&mut lanes, tail),
@@ -459,41 +453,8 @@ mod tests {
     }
 
     #[test]
-    fn sums_and_peaks_match_the_scalar_walk_at_every_length() {
-        for len in 0..=80usize {
-            let wide: Vec<u16> = (0..len).map(|i| ((i * 7919 + 13) % 1024) as u16).collect();
-            let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
-            let signed: Vec<i16> = wide.iter().map(|&v| (v * 8) as i16).collect();
-            let as_u32 = |v: &[u16]| v.iter().map(|&x| u32::from(x)).collect::<Vec<_>>();
-            for every_second in [false, true] {
-                let step = if every_second { 2 } else { 1 };
-                let want = |values: &[u32]| values.iter().step_by(step).sum::<u32>();
-                assert_eq!(
-                    sum_samples_with(crate::test_backend(), &wide, every_second),
-                    want(&as_u32(&wide))
-                );
-                let n: Vec<u16> = narrow.iter().map(|&v| u16::from(v)).collect();
-                assert_eq!(
-                    sum_samples_with(crate::test_backend(), &narrow, every_second),
-                    want(&as_u32(&n))
-                );
-                let q: Vec<u16> = signed.iter().map(|&v| v as u16).collect();
-                assert_eq!(
-                    sum_samples_with(crate::test_backend(), &signed, every_second),
-                    want(&as_u32(&q))
-                );
-            }
-            for hot in 0..len {
-                let mut samples = wide.iter().map(|&v| v.min(1000)).collect::<Vec<_>>();
-                assert!(!u16_samples_exceed(&samples, 1000));
-                samples[hot] = 1001;
-                assert!(u16_samples_exceed(&samples, 1000), "len {len} hot {hot}");
-            }
-        }
-    }
-
-    #[test]
-    fn sums_match_scalar_oracle_on_random_and_extreme_inputs() {
+    fn sums_and_peaks_match_scalar_oracle_across_lengths_and_extremes() {
+        let backend = crate::test_backend();
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut next_u16 = || {
             state ^= state << 13;
@@ -501,10 +462,9 @@ mod tests {
             state ^= state << 17;
             state as u16
         };
-        let backend = crate::test_backend();
-        for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65] {
-            let cases: [Vec<u16>; 5] = [
-                vec![0; len],
+        for len in 0..=65usize {
+            let cases = [
+                vec![0u16; len],
                 vec![u16::MAX; len],
                 (0..len)
                     .map(|i| if i & 1 == 0 { 0 } else { u16::MAX })
@@ -514,22 +474,31 @@ mod tests {
                     .collect(),
                 (0..len).map(|_| next_u16()).collect(),
             ];
-            for wide in cases {
+            for wide in &cases {
                 let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 8) as u8).collect();
                 let signed: Vec<i16> = wide.iter().map(|&v| (v >> 1) as i16).collect();
                 for every_second in [false, true] {
-                    let step = if every_second { 2 } else { 1 };
-                    let want_u16: u32 = wide.iter().step_by(step).map(|&v| u32::from(v)).sum();
-                    let want_u8: u32 = narrow.iter().step_by(step).map(|&v| u32::from(v)).sum();
-                    let want_i16: u32 = signed
-                        .iter()
-                        .step_by(step)
-                        .map(|&v| u32::from(v as u16))
-                        .sum();
-                    assert_eq!(sum_samples_with(backend, &wide, every_second), want_u16);
-                    assert_eq!(sum_samples_with(backend, &narrow, every_second), want_u8);
-                    assert_eq!(sum_samples_with(backend, &signed, every_second), want_i16);
+                    let step = 1 + usize::from(every_second);
+                    let sum = |it: Vec<u32>| it.into_iter().step_by(step).sum::<u32>();
+                    assert_eq!(
+                        sum_samples_with(backend, wide, every_second),
+                        sum(wide.iter().map(|&v| u32::from(v)).collect())
+                    );
+                    assert_eq!(
+                        sum_samples_with(backend, &narrow, every_second),
+                        sum(narrow.iter().map(|&v| u32::from(v)).collect())
+                    );
+                    assert_eq!(
+                        sum_samples_with(backend, &signed, every_second),
+                        sum(signed.iter().map(|&v| u32::from(v as u16)).collect())
+                    );
                 }
+            }
+            for hot in 0..len {
+                let mut samples: Vec<u16> = cases[4].iter().map(|&v| v % 1001).collect();
+                assert!(!u16_samples_exceed(&samples, 1000));
+                samples[hot] = 1001;
+                assert!(u16_samples_exceed(&samples, 1000), "len {len} hot {hot}");
             }
         }
     }

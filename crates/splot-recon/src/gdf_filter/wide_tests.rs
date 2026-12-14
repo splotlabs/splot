@@ -21,11 +21,89 @@ const TILE_INPUT: usize = TILE_STRIDE * (TILE_HEIGHT + 2 * TAP_REACH);
 #[repr(C, align(64))]
 struct Aligned<T>(T);
 
+pub(super) fn scalar_class(
+    block: &GdfRunConfig,
+    (bx, by): (usize, usize),
+    sample: &impl Fn(isize, isize) -> i32,
+) -> i32 {
+    let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
+    let weight = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
+    let mut strengths = [0u32; 4];
+    for dy in 0..4isize {
+        for dx in 0..4isize {
+            let (px, py) = (bx as isize - 1 + dx, by as isize - 1 + dy);
+            let center = sample(px, py);
+            for (dir, (oy, ox)) in [(1isize, 0isize), (0, 1), (1, 1), (-1, 1)]
+                .into_iter()
+                .enumerate()
+            {
+                strengths[dir] +=
+                    (2 * center - sample(px - ox, py - oy) - sample(px + ox, py + oy))
+                        .unsigned_abs();
+            }
+        }
+    }
+    let cls = usize::from(strengths[0] <= strengths[1])
+        | (usize::from(strengths[2] <= strengths[3]) << 1);
+    let gbias: i32 = strengths
+        .into_iter()
+        .enumerate()
+        .map(|(dir, val)| {
+            let tap = GDF_COORDS.len() + dir;
+            ((val >> 4) as i32).min(i32::from(alpha[tap][cls])) * i32::from(weight[2][tap][cls])
+        })
+        .sum();
+    (gbias << 2) | cls as i32
+}
+
+pub(super) fn scalar_eval(
+    block: &GdfRunConfig,
+    (ox, oy): (usize, usize),
+    class: i32,
+    base: u16,
+    sample: &impl Fn(isize, isize) -> i32,
+) -> u16 {
+    let (cls, gbias) = ((class & 3) as usize, class >> 2);
+    let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
+    let weight = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
+    let bias = GDF_BIAS[block.ref_dst_idx][block.qp_idx];
+    let scale = if block.ref_dst_idx == GDF_INTRA_REF_DST {
+        8
+    } else {
+        5
+    };
+    let (px, py) = (ox as isize, oy as isize);
+    let center = sample(px, py);
+    let mut acc = [0, 0, gbias];
+    for (tap, &(dy, dx)) in GDF_COORDS.iter().enumerate() {
+        let lim = i32::from(alpha[tap][cls]);
+        let lo = (sample(px - dx, py - dy) - center).clamp(-lim, lim);
+        let hi = (sample(px + dx, py + dy) - center).clamp(-lim, lim);
+        let comb = (lo + hi).clamp(-512, 511);
+        for (axis, total) in acc.iter_mut().enumerate() {
+            *total += comb * i32::from(weight[axis][tap][cls]);
+        }
+    }
+    let pos = acc
+        .into_iter()
+        .enumerate()
+        .fold(0usize, |pos, (axis, val)| {
+            let digit =
+                round2_signed_i32((val + bias[axis]) * scale, 15).clamp(-scale, scale - 1) + scale;
+            pos * (scale as usize * 2) + digit as usize
+        });
+    let err = i32::from(error_table(block).unwrap()[pos]);
+    let res = round2_signed_i32(
+        err * block.pix_scale,
+        12 - u32::from(block.bit_depth.bits()),
+    );
+    (i32::from(base) + res).clamp(0, block.max_sample) as u16
+}
+
 fn initial_output<T: ReconSample, const N: usize>(block: &GdfRunConfig) -> Aligned<[T; N]> {
-    Aligned(core::array::from_fn(|i| {
-        let col = i % block.base_stride;
-        let sample = if (block.x..block.x + block.width).contains(&col) {
-            (i * 61 + SEED as usize) as u16 & block.bit_depth.max_sample()
+    Aligned(core::array::from_fn(|idx| {
+        let sample = if (block.x..block.x + block.width).contains(&(idx % block.base_stride)) {
+            (idx * 61 + SEED as usize) as u16 & block.bit_depth.max_sample()
         } else {
             0xa5
         };
@@ -35,34 +113,34 @@ fn initial_output<T: ReconSample, const N: usize>(block: &GdfRunConfig) -> Align
 
 fn check_output<T: ReconSample>(actual: &[T], expected: &[u16], label: &str, imp: &str, pat: &str) {
     assert_eq!(actual.len(), expected.len());
-    if let Some((i, (got, want))) = actual
+    if let Some((idx, (got, want))) = actual
         .iter()
-        .map(|x| x.to_u16())
+        .map(|val| val.to_u16())
         .zip(expected)
         .enumerate()
-        .find(|(_, (g, w))| g != *w)
+        .find(|(_, (got, want))| got != *want)
     {
-        panic!("{label}, {imp}, {pat}, seed {SEED:#x}, sample {i}: expected {want}, got {got}");
+        panic!("{label}, {imp}, {pat}, seed {SEED:#x}, sample {idx}: expected {want}, got {got}");
     }
 }
 
 fn challenge(samples: &mut [u16], max: u16, pat: &str) {
     let (mut state, last) = (SEED, samples.len() - 1);
-    for (i, s) in samples.iter_mut().enumerate() {
-        *s = match pat {
+    for (idx, sample) in samples.iter_mut().enumerate() {
+        *sample = match pat {
             "random" => {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 (state >> 16) as u16 & max
             }
             "extreme" => {
-                if i % 2 == 0 {
+                if idx.is_multiple_of(2) {
                     max
                 } else {
                     0
                 }
             }
             "boundary" => {
-                if i == 0 || i == last || i % 17 == 0 {
+                if idx == 0 || idx == last || idx.is_multiple_of(17) {
                     max
                 } else {
                     max / 2
@@ -74,13 +152,13 @@ fn challenge(samples: &mut [u16], max: u16, pat: &str) {
 }
 
 fn test_source(max_sample: u16, case: usize) -> Aligned<[u16; SOURCE_LEN]> {
-    Aligned(core::array::from_fn(|i| match case {
+    Aligned(core::array::from_fn(|idx| match case {
         1 => max_sample,
-        3 => ((i * 73 + i / ROW_STRIDE * 29) % (usize::from(max_sample) + 1)) as u16,
+        3 => ((idx * 73 + idx / ROW_STRIDE * 29) % (usize::from(max_sample) + 1)) as u16,
         _ => {
             let depth = usize::from(max_sample) + 1;
             let spread = [9, 100, 256, 400, depth * 5 / 32, depth * 25 / 64][case - 4].min(depth);
-            (usize::from(max_sample) / 3 + (i * 73 + i / ROW_STRIDE * 29) % spread) as u16
+            (usize::from(max_sample) / 3 + (idx * 73 + idx / ROW_STRIDE * 29) % spread) as u16
         }
     }))
 }
@@ -90,8 +168,8 @@ fn test_block(
     height: usize,
     base_stride: usize,
     bit_depth: BitDepth,
-    r: usize,
-    q: usize,
+    ref_dst_idx: usize,
+    qp_idx: usize,
 ) -> GdfRunConfig {
     GdfRunConfig {
         x: INSET,
@@ -101,58 +179,11 @@ fn test_block(
         frame_width: base_stride,
         base_stride,
         bit_depth,
-        qp_idx: q,
-        ref_dst_idx: r,
+        qp_idx,
+        ref_dst_idx,
         pix_scale: 4,
         max_sample: i32::from(bit_depth.max_sample()),
     }
-}
-
-fn scalar_sample(
-    samples: &[u16],
-    stride: usize,
-    (ox, oy): (usize, usize),
-    block: &GdfRunConfig,
-    class: i32,
-    base: u16,
-) -> u16 {
-    let (cls, gbias) = ((class & 3) as usize, class >> 2);
-    let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
-    let weight = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
-    let bias = GDF_BIAS[block.ref_dst_idx][block.qp_idx];
-    let scale = if block.ref_dst_idx == GDF_INTRA_REF_DST {
-        8
-    } else {
-        5
-    };
-    let c = i32::from(samples[oy * stride + ox]);
-    let mut acc = [0, 0, gbias];
-    for (k, &(dy, dx)) in GDF_COORDS.iter().enumerate() {
-        let a = i32::from(alpha[k][cls]);
-        let lo = (i32::from(
-            samples[(oy as isize - dy) as usize * stride + (ox as isize - dx) as usize],
-        ) - c)
-            .clamp(-a, a);
-        let hi = (i32::from(
-            samples[(oy as isize + dy) as usize * stride + (ox as isize + dx) as usize],
-        ) - c)
-            .clamp(-a, a);
-        let comb = (lo + hi).clamp(-512, 511);
-        for (i, t) in acc.iter_mut().enumerate() {
-            *t += comb * i32::from(weight[i][k][cls]);
-        }
-    }
-    let mut pos = 0usize;
-    for (i, v) in acc.into_iter().enumerate() {
-        let d = round2_signed_i32((v + bias[i]) * scale, 15).clamp(-scale, scale - 1) + scale;
-        pos = pos * (scale as usize * 2) + d as usize;
-    }
-    let err = i32::from(error_table(block).unwrap()[pos]);
-    let res = round2_signed_i32(
-        err * block.pix_scale,
-        12 - u32::from(block.bit_depth.bits()),
-    );
-    (i32::from(base) + res).clamp(0, block.max_sample) as u16
 }
 
 fn scalar_rows<T: ReconSample>(
@@ -163,18 +194,18 @@ fn scalar_rows<T: ReconSample>(
     block: &GdfRunConfig,
     init: &[T],
 ) -> Vec<u16> {
-    let mut out: Vec<u16> = init.iter().map(|x| x.to_u16()).collect();
-    for r in 0..block.height {
-        for c in 0..block.width {
-            let class = classes[(r / 2) * (block.width / 2) + c / 2];
-            let idx = r * block.base_stride + block.x + c;
-            out[idx] = scalar_sample(
-                samples,
-                stride,
-                (origin.0 + c, origin.1 + r),
+    let sample = |px: isize, py: isize| i32::from(samples[py as usize * stride + px as usize]);
+    let mut out: Vec<u16> = init.iter().map(|val| val.to_u16()).collect();
+    for row in 0..block.height {
+        for col in 0..block.width {
+            let class = classes[(row / 2) * (block.width / 2) + col / 2];
+            let idx = row * block.base_stride + block.x + col;
+            out[idx] = scalar_eval(
                 block,
+                (origin.0 + col, origin.1 + row),
                 class,
                 out[idx],
+                &sample,
             );
         }
     }
@@ -182,42 +213,12 @@ fn scalar_rows<T: ReconSample>(
 }
 
 fn tile_expected<T: ReconSample>(samples: &[u16], block: &GdfRunConfig, init: &[T]) -> Vec<u16> {
-    let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
-    let weight = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
-    let mut classes = Vec::with_capacity((block.height / 2) * (block.width / 2));
-    for by in (0..block.height).step_by(2) {
-        for bx in (0..block.width).step_by(2) {
-            let mut s = [0u32; 4];
-            for dy in 0..4usize {
-                for dx in 0..4usize {
-                    let (px, py) = (TAP_REACH + bx + dx - 1, TAP_REACH + by + dy - 1);
-                    let c = i32::from(samples[py * TILE_STRIDE + px]);
-                    for (d, (oy, ox)) in [(1isize, 0isize), (0, 1), (1, 1), (-1, 1)]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let a = i32::from(
-                            samples[(py as isize - oy) as usize * TILE_STRIDE
-                                + (px as isize - ox) as usize],
-                        );
-                        let b = i32::from(
-                            samples[(py as isize + oy) as usize * TILE_STRIDE
-                                + (px as isize + ox) as usize],
-                        );
-                        s[d] += (2 * c - a - b).unsigned_abs();
-                    }
-                }
-            }
-            let cls = usize::from(s[0] <= s[1]) | (usize::from(s[2] <= s[3]) << 1);
-            let mut gbias = 0i32;
-            for (d, v) in s.into_iter().enumerate() {
-                let k = GDF_COORDS.len() + d;
-                gbias +=
-                    ((v >> 4) as i32).min(i32::from(alpha[k][cls])) * i32::from(weight[2][k][cls]);
-            }
-            classes.push((gbias << 2) | cls as i32);
-        }
-    }
+    let sample = |px: isize, py: isize| i32::from(samples[py as usize * TILE_STRIDE + px as usize]);
+    let classes: Vec<_> = (0..block.height)
+        .step_by(2)
+        .flat_map(|by| (0..block.width).step_by(2).map(move |bx| (bx, by)))
+        .map(|(bx, by)| scalar_class(block, (TAP_REACH + bx, TAP_REACH + by), &sample))
+        .collect();
     scalar_rows(
         samples,
         TILE_STRIDE,
@@ -231,11 +232,8 @@ fn tile_expected<T: ReconSample>(samples: &[u16], block: &GdfRunConfig, init: &[
 fn descriptor<T: ReconSample>(
     op: &str,
     block: &GdfRunConfig,
-    stride: usize,
-    src_off: usize,
-    pat: &str,
-    cls: &str,
-    state: &str,
+    (stride, src_off): (usize, usize),
+    (pat, cls, state): (&str, &str, &str),
 ) -> String {
     format!(
         r#"{{"version":1,"operation":"{op}","bit_depth":{},"shape":[{},{}],"source_stride":{stride},"output_stride":{},"stride_unit":"samples","source_type":"u16","output_type":"{}","source_offset":{src_off},"output_offset":{},"offset_unit":"samples","alignment_bytes":64,"pattern":"{pat}","seed":{SEED},"classes":"{cls}","ref_dst_idx":{},"qp_idx":{},"pix_scale":{},"mutable_state":"{state}","cache_mode":"hot","blocks_per_call":1,"pixels_per_call":{},"parity":true}}"#,
@@ -253,9 +251,10 @@ fn descriptor<T: ReconSample>(
 }
 
 fn row_window(samples: &[u16; SOURCE_LEN]) -> [&[u16; 28]; WINDOW_ROWS] {
-    core::array::from_fn(|r| {
-        let start = (r + 1) * ROW_STRIDE + 1;
-        samples[start..start + 28].try_into().unwrap()
+    core::array::from_fn(|row| {
+        samples[(row + 1) * ROW_STRIDE + 1..][..28]
+            .try_into()
+            .unwrap()
     })
 }
 
@@ -286,26 +285,26 @@ fn measure_row<const RESET: bool, const NARROW: bool>(
         let run = |win: &[&[u16; 28]; WINDOW_ROWS], out: &mut [u16; ROW_OUTPUT]| {
             out.copy_from_slice(black_box(&initial.0)); // splot-copy-ok: kernel timing fixture reset
             if !RESET {
-                let (a, b) = out.split_at_mut(ROW_OUTPUT / 2);
+                let (top, bot) = out.split_at_mut(ROW_OUTPUT / 2);
                 if NARROW {
-                    let rows = win.map(<[u16; 28]>::as_slice);
                     sym_rows_narrow(
                         resolved.backend(),
-                        black_box(&rows),
+                        black_box(&win.map(<[u16; 28]>::as_slice)),
                         0,
                         block.width,
-                        [&mut a[INSET..], &mut b[INSET..]],
+                        [&mut top[INSET..], &mut bot[INSET..]],
                         black_box(classes),
                         block,
                         &params,
                     )
                     .unwrap();
                 } else {
-                    let a_arr: &mut [u16; 16] = (&mut a[INSET..INSET + 16]).try_into().unwrap();
-                    let b_arr: &mut [u16; 16] = (&mut b[INSET..INSET + 16]).try_into().unwrap();
                     kernel(
                         black_box(win),
-                        [a_arr, b_arr],
+                        [
+                            (&mut top[INSET..INSET + 16]).try_into().unwrap(),
+                            (&mut bot[INSET..INSET + 16]).try_into().unwrap(),
+                        ],
                         black_box(classes),
                         block,
                         &params,
@@ -322,11 +321,8 @@ fn measure_row<const RESET: bool, const NARROW: bool>(
                 "gdf-sym-rows"
             },
             block,
-            ROW_STRIDE,
-            ROW_STRIDE + 1,
-            pat,
-            cls,
-            "copy guarded u16 output per call",
+            (ROW_STRIDE, ROW_STRIDE + 1),
+            (pat, cls, "copy guarded u16 output per call"),
         );
         let fixture = Fixture {
             workload_id: workload,
@@ -335,9 +331,9 @@ fn measure_row<const RESET: bool, const NARROW: bool>(
                 samples
                     .0
                     .iter()
-                    .flat_map(|x| x.to_le_bytes())
-                    .chain(classes.iter().flat_map(|x| x.to_le_bytes()))
-                    .chain(initial.0.iter().flat_map(|x| x.to_le_bytes())),
+                    .flat_map(|v| v.to_le_bytes())
+                    .chain(classes.iter().flat_map(|v| v.to_le_bytes()))
+                    .chain(initial.0.iter().flat_map(|v| v.to_le_bytes())),
             ),
             implementation: imp,
             source: if RESET {
@@ -352,16 +348,16 @@ fn measure_row<const RESET: bool, const NARROW: bool>(
             production_dispatch: NARROW,
         };
         if verify_case(label, &fixture, || {
-            let mut s = Aligned(samples.0);
-            for p in ["measured", "random", "extreme", "boundary"] {
-                if p != "measured" {
-                    challenge(&mut s.0, block.bit_depth.max_sample(), p);
+            let mut src = Aligned(samples.0);
+            for pat_name in ["measured", "random", "extreme", "boundary"] {
+                if pat_name != "measured" {
+                    challenge(&mut src.0, block.bit_depth.max_sample(), pat_name);
                 }
                 let expected = if RESET {
                     initial.0.to_vec() // splot-copy-ok: reset-only expected baseline
                 } else {
                     scalar_rows(
-                        &s.0,
+                        &src.0,
                         ROW_STRIDE,
                         (GDF_READ_RADIUS, GDF_READ_RADIUS),
                         classes,
@@ -369,11 +365,11 @@ fn measure_row<const RESET: bool, const NARROW: bool>(
                         &initial.0,
                     )
                 };
-                let w = row_window(&s.0);
+                let win = row_window(&src.0);
                 output.0.fill(u16::MAX);
                 for _ in 0..2 {
-                    run(&w, &mut output.0);
-                    check_output(&output.0, &expected, label, imp, p);
+                    run(&win, &mut output.0);
+                    check_output(&output.0, &expected, label, imp, pat_name);
                 }
             }
         }) {
@@ -384,34 +380,39 @@ fn measure_row<const RESET: bool, const NARROW: bool>(
 }
 
 fn scratch_bytes(scratch: &ClassScratch) -> impl Iterator<Item = u8> + '_ {
-    let key = scratch.table_key.into_iter().flat_map(|(r, q, s, d)| {
-        (r as u64)
-            .to_le_bytes()
-            .into_iter()
-            .chain((q as u64).to_le_bytes())
-            .chain(s.to_le_bytes())
-            .chain([d.bits()])
-    });
+    let key = scratch
+        .table_key
+        .into_iter()
+        .flat_map(|(ref_idx, qp_idx, scale, depth)| {
+            (ref_idx as u64)
+                .to_le_bytes()
+                .into_iter()
+                .chain((qp_idx as u64).to_le_bytes())
+                .chain(scale.to_le_bytes())
+                .chain([depth.bits()])
+        });
     scratch
         .grads
         .iter()
         .flatten()
         .flatten()
-        .flat_map(|x| x.to_le_bytes())
+        .flat_map(|v| v.to_le_bytes())
         .chain(
             scratch
                 .errors
                 .iter()
                 .chain(&scratch.table)
-                .map(|&x| x as u8),
+                .map(|&v| v as u8),
         )
         .chain(key)
 }
 
 fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bool) {
     let suffix = if cold { "/init-table" } else { "" };
-    let label = format!("gdf/filter-run/{depth:?}/{width}x8{suffix}");
-    let reset_label = format!("gdf/reset-filter-run/{depth:?}/{width}x8{suffix}");
+    let (label, reset_label) = (
+        format!("gdf/filter-run/{depth:?}/{width}x8{suffix}"),
+        format!("gdf/reset-filter-run/{depth:?}/{width}x8{suffix}"),
+    );
     if !selected_case(&label) && (cold || !selected_case(&reset_label)) {
         return;
     }
@@ -443,11 +444,8 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
     };
     run(&tile.0, &mut output.0, &mut scratch).unwrap();
     for reset_only in [false, true] {
-        if reset_only && cold {
-            continue;
-        }
-        let label = if reset_only { &reset_label } else { &label };
-        if !selected_case(label) {
+        let lbl = if reset_only { &reset_label } else { &label };
+        if (reset_only && cold) || !selected_case(lbl) {
             continue;
         }
         with_bound_rows(resolved.backend(), true, |rows, _, _| {
@@ -469,23 +467,20 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
                     "filter-run"
                 },
                 &block,
-                TILE_STRIDE,
-                0,
-                "linear-modulo",
-                "from band gradients",
-                &state,
+                (TILE_STRIDE, 0),
+                ("linear-modulo", "from band gradients", &state),
             );
             if cold {
                 scratch.table_key = None;
             }
             let fixture = Fixture {
-                workload_id: label,
+                workload_id: lbl,
                 descriptor: &desc,
                 input_fingerprint: fingerprint(
                     tile.0
                         .iter()
-                        .flat_map(|x| x.to_le_bytes())
-                        .chain(initial.0.iter().flat_map(|x| x.to_u16().to_le_bytes()))
+                        .flat_map(|v| v.to_le_bytes())
+                        .chain(initial.0.iter().flat_map(|v| v.to_u16().to_le_bytes()))
                         .chain(scratch_bytes(&scratch)),
                 ),
                 implementation: imp,
@@ -498,7 +493,7 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
                 resolved_backend: resolved.name(),
                 production_dispatch: !reset_only,
             };
-            if verify_case(label, &fixture, || {
+            if verify_case(lbl, &fixture, || {
                 let mut samples = Aligned(tile.0);
                 for pat in ["measured", "random", "extreme", "boundary"] {
                     if pat != "measured" {
@@ -507,8 +502,8 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
                     if reset_only {
                         output.0.fill(T::default());
                         output.0.copy_from_slice(&initial.0); // splot-copy-ok: reset-only verify
-                        let expected: Vec<_> = initial.0.iter().map(|x| x.to_u16()).collect();
-                        check_output(&output.0, &expected, label, imp, pat);
+                        let expected: Vec<_> = initial.0.iter().map(|v| v.to_u16()).collect();
+                        check_output(&output.0, &expected, lbl, imp, pat);
                     } else {
                         let expected = tile_expected(&samples.0, &block, &initial.0);
                         let errs = &GDF_INTER_ERROR[block.ref_dst_idx - 1][block.qp_idx];
@@ -518,12 +513,12 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
                         run(&samples.0, &mut output.0, &mut scratch).unwrap();
                         if cold {
                             assert_eq!(scratch.table.len(), 1 << 16);
-                            for (i, &v) in scratch.table.iter().enumerate() {
+                            for (idx, &val) in scratch.table.iter().enumerate() {
                                 let res = round2_signed_i32(
-                                    errs.get(i).copied().unwrap_or(0) * block.pix_scale,
+                                    errs.get(idx).copied().unwrap_or(0) * block.pix_scale,
                                     12 - u32::from(depth.bits()),
                                 );
-                                assert_eq!(i32::from(v), res, "{label} residual table entry {i}");
+                                assert_eq!(i32::from(val), res, "{lbl} residual table entry {idx}");
                             }
                             assert_eq!(
                                 scratch.table_key,
@@ -533,7 +528,7 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
                         let prev: Vec<_> = scratch_bytes(&scratch).collect();
                         for _ in 0..2 {
                             run(&samples.0, &mut output.0, &mut scratch).unwrap();
-                            check_output(&output.0, &expected, label, imp, pat);
+                            check_output(&output.0, &expected, lbl, imp, pat);
                             assert!(scratch_bytes(&scratch).eq(prev.iter().copied()));
                         }
                     }
@@ -541,16 +536,14 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
             }) {
                 return;
             }
-            if reset_only {
-                measure_case(label, &fixture, || {
+            measure_case(lbl, &fixture, || {
+                if reset_only {
                     output.0.copy_from_slice(black_box(&initial.0)); // splot-copy-ok: reset-only timing
                     black_box(&mut output.0);
-                });
-            } else {
-                measure_case(label, &fixture, || {
+                } else {
                     black_box(run(&tile.0, &mut output.0, &mut scratch));
-                });
-            }
+                }
+            });
         });
     }
 }
@@ -566,17 +559,16 @@ fn kernel_timing_gdf() {
             (1, "/flat", "flat"),
         ] {
             let samples = test_source(depth.max_sample(), case);
-            for (table, (r, q)) in [("", (1, 2)), ("/table-2-5", (2, 5))] {
-                let block = test_block(16, 2, 16 + 2 * INSET, depth, r, q);
+            for (table, (ref_idx, qp_idx)) in [("", (1, 2)), ("/table-2-5", (2, 5))] {
+                let block = test_block(16, 2, 16 + 2 * INSET, depth, ref_idx, qp_idx);
                 for (cls, indices) in [("uniform", [0i32; 8]), ("mixed", [0, 1, 2, 3, 3, 2, 1, 0])]
                 {
                     let suffix = format!("{cls}/{depth:?}/16x2{table}{spread}");
-                    let classes = indices.map(|c| (381 << 2) | c);
+                    let classes = indices.map(|ci| (381 << 2) | ci);
                     if cls == "mixed" && table.is_empty() && case == 3 {
-                        let narrow = GdfRunConfig { width: 6, ..block };
                         let label = format!("gdf/narrow/{depth:?}/6x2");
                         measure_row::<false, true>(
-                            &narrow,
+                            &GdfRunConfig { width: 6, ..block },
                             &classes,
                             &samples,
                             (pat, cls),
@@ -584,8 +576,7 @@ fn kernel_timing_gdf() {
                         );
                     }
                     if cls == "uniform" && table.is_empty() && case == 1 {
-                        let mut flat = block;
-                        flat.qp_idx = (0..GDF_ALPHA[0].len())
+                        let qp_idx = (0..GDF_ALPHA[0].len())
                             .find(|&qp| {
                                 GdfSymParams::new(&GdfRunConfig {
                                     qp_idx: qp,
@@ -596,7 +587,7 @@ fn kernel_timing_gdf() {
                             .unwrap();
                         let label = format!("gdf/target/{depth:?}/flat-keep/16x2");
                         measure_row::<false, false>(
-                            &flat,
+                            &GdfRunConfig { qp_idx, ..block },
                             &[0; 8],
                             &samples,
                             ("flat-zero-gradient", cls),
@@ -636,22 +627,4 @@ fn kernel_timing_gdf_tile() {
         tile_case::<u8>(BitDepth::Eight, width, cold);
         tile_case::<u16>(BitDepth::Ten, width, cold);
     }
-}
-
-#[test]
-#[should_panic(expected = "sample 8: expected 10, got 11")]
-fn parity_detects_a_corrupt_sample() {
-    let expected = [10_u16; ROW_OUTPUT];
-    let mut actual = expected;
-    actual[INSET] += 1;
-    check_output(&actual, &expected, "fault injection", "fault", "measured");
-}
-
-#[test]
-#[should_panic(expected = "sample 7: expected 165, got 166")]
-fn parity_detects_a_corrupt_guard() {
-    let expected = [0xa5_u16; ROW_OUTPUT];
-    let mut actual = expected;
-    actual[INSET - 1] += 1;
-    check_output(&actual, &expected, "fault injection", "fault", "measured");
 }

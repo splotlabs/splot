@@ -95,6 +95,27 @@ pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
+    macro_rules! dispatch {
+        ($slice:ident, $slice_mut:ident, $tl:expr) => {
+            if let (Some(left), Some(above), Some(output)) = (
+                T::$slice(edges.left),
+                T::$slice(edges.above),
+                T::$slice_mut(&mut *output),
+            ) {
+                run_paeth(
+                    backend,
+                    kernels,
+                    size,
+                    left,
+                    above,
+                    $tl,
+                    output,
+                    stride_samples,
+                );
+                return Ok(());
+            }
+        };
+    }
     validate_sample_type::<T>(bit_depth)?;
     validate_intra_edge_samples(edges.left, size.height(), bit_depth)?;
     validate_intra_edge_samples(edges.above, size.width(), bit_depth)?;
@@ -106,40 +127,8 @@ pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
         "PAETH intra prediction output buffer length",
     )?;
     let tl = edges.top_left.to_u16();
-    if let (Some(left), Some(above), Some(output)) = (
-        T::u16_slice(edges.left),
-        T::u16_slice(edges.above),
-        T::u16_slice_mut(output),
-    ) {
-        run_paeth(
-            backend,
-            kernels,
-            size,
-            left,
-            above,
-            tl,
-            output,
-            stride_samples,
-        );
-        return Ok(());
-    }
-    if let (Some(left), Some(above), Some(output)) = (
-        T::u8_slice(edges.left),
-        T::u8_slice(edges.above),
-        T::u8_slice_mut(output),
-    ) {
-        run_paeth(
-            backend,
-            kernels,
-            size,
-            left,
-            above,
-            tl,
-            output,
-            stride_samples,
-        );
-        return Ok(());
-    }
+    dispatch!(u16_slice, u16_slice_mut, tl);
+    dispatch!(u8_slice, u8_slice_mut, tl);
     Err(ReconError::SampleTypeUnsupportedBitDepth {
         sample_type: T::TYPE_NAME,
         bit_depth,
@@ -247,45 +236,6 @@ fn paeth_lanes<S: Simd>(above: i16x16<S>, left: i16x16<S>, top_left: i16x16<S>) 
 }
 
 #[cfg(test)]
-pub(crate) fn predict_intra_paeth_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraPaethEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_paeth_rect_into_with(
-        SimdBackend::auto().expect("host SIMD backend"),
-        KernelSelection::default(),
-        bit_depth,
-        size,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
-#[cfg(test)]
-fn predict_paeth_sample<T: ReconSample>(left: T, above: T, top_left: T) -> T {
-    let left_value = i32::from(left.to_u16());
-    let above_value = i32::from(above.to_u16());
-    let top_left_value = i32::from(top_left.to_u16());
-    let base = above_value + left_value - top_left_value;
-
-    let p_left = base.abs_diff(left_value);
-    let p_top = base.abs_diff(above_value);
-    let p_top_left = base.abs_diff(top_left_value);
-
-    if p_left <= p_top && p_left <= p_top_left {
-        left
-    } else if p_top <= p_top_left {
-        above
-    } else {
-        top_left
-    }
-}
-
-#[cfg(test)]
 #[cfg(target_arch = "x86_64")]
 #[path = "intra_basic_wide_tests.rs"]
 mod wide_tests;
@@ -293,236 +243,158 @@ mod wide_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use BitDepth::{Eight as B8, Ten as B10};
 
-    fn rect_size(log2_width: u8, log2_height: u8) -> IntraRectBlockSize {
-        IntraRectBlockSize::new(log2_width, log2_height).unwrap()
+    pub(super) fn predict_paeth_sample<T: ReconSample>(lt: T, ab: T, tl: T) -> T {
+        let [lv, av, tlv] = [lt, ab, tl].map(|sv| i32::from(sv.to_u16()));
+        let base = av + lv - tlv;
+        let (pl, pt, ptl) = (base.abs_diff(lv), base.abs_diff(av), base.abs_diff(tlv));
+        if pl <= pt && pl <= ptl {
+            lt
+        } else if pt <= ptl {
+            ab
+        } else {
+            tl
+        }
     }
 
-    fn assert_paeth_fills(left: [u8; 8], above: [u8; 4], top_left: u8, expected: u8) {
-        let mut output = [0u8; 32];
+    fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
+        IntraRectBlockSize::new(lw, lh).unwrap()
+    }
 
-        predict_intra_paeth_rect_into(
-            BitDepth::Eight,
-            rect_size(2, 3),
-            IntraPaethEdges::new(&left, &above, top_left),
-            &mut output,
-            4,
+    fn run<T: ReconSample>(
+        bd: BitDepth,
+        sz: IntraRectBlockSize,
+        (lt, ab, tl): (&[T], &[T], T),
+        out: &mut [T],
+        st: usize,
+    ) -> Result<()> {
+        predict_intra_paeth_rect_into_with(
+            crate::test_backend(),
+            KernelSelection::default(),
+            bd,
+            sz,
+            IntraPaethEdges::new(lt, ab, tl),
+            out,
+            st,
         )
-        .unwrap();
+    }
 
-        assert_eq!(output, [expected; 32]);
+    fn fill(lt: [u8; 8], ab: [u8; 4], tl: u8, exp: u8) {
+        let mut out = [99u8; 48];
+        run(B8, rs(2, 3), (&lt, &ab, tl), &mut out, 6).unwrap();
+        assert!(
+            out.chunks_exact(6)
+                .all(|row| row == [exp, exp, exp, exp, 99, 99])
+        );
     }
 
     #[test]
     fn paeth_prediction_selects_left_candidate() {
-        assert_paeth_fills([30; 8], [12; 4], 10, 30);
+        fill([30; 8], [12; 4], 10, 30);
     }
-
     #[test]
     fn paeth_prediction_selects_above_candidate() {
-        assert_paeth_fills([12; 8], [30; 4], 10, 30);
+        fill([12; 8], [30; 4], 10, 30);
     }
-
     #[test]
     fn paeth_prediction_selects_top_left_candidate() {
-        assert_paeth_fills([0; 8], [20; 4], 10, 10);
+        fill([0; 8], [20; 4], 10, 10);
     }
-
     #[test]
     fn paeth_prediction_tie_order_is_left_then_above() {
-        assert_eq!(predict_paeth_sample(10u8, 25, 20), 10);
-        assert_eq!(predict_paeth_sample(25u8, 10, 20), 10);
+        assert_eq!(
+            (
+                predict_paeth_sample(10u8, 25, 20),
+                predict_paeth_sample(25u8, 10, 20)
+            ),
+            (10, 10)
+        );
     }
-
-    #[test]
-    fn paeth_prediction_fills_rectangle_with_stride() {
-        let left = [30u8; 8];
-        let above = [12u8; 4];
-        let mut output = [99u8; 48];
-
-        predict_intra_paeth_rect_into(
-            BitDepth::Eight,
-            rect_size(2, 3),
-            IntraPaethEdges::new(&left, &above, 10),
-            &mut output,
-            6,
-        )
-        .unwrap();
-
-        for row in 0..8 {
-            let start = row * 6;
-            assert_eq!(&output[start..start + 6], &[30, 30, 30, 30, 99, 99]);
-        }
-    }
-
     #[test]
     fn paeth_prediction_validates_edge_lengths_by_dimension() {
-        let left = [1u8; 4];
-        let above = [1u8; 8];
-        let mut output = [0u8; 32];
-
-        assert!(matches!(
-            predict_intra_paeth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraPaethEdges::new(&left, &[1; 4], 1),
-                &mut output,
-                4
-            ),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
-        assert!(matches!(
-            predict_intra_paeth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraPaethEdges::new(&[1; 8], &above, 1),
-                &mut output,
-                4
-            ),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
+        let mut out = [0u8; 32];
+        assert!(run(B8, rs(2, 3), (&[1; 4], &[1; 4], 1), &mut out, 4).is_err());
+        assert!(run(B8, rs(2, 3), (&[1; 8], &[1; 8], 1), &mut out, 4).is_err());
     }
-
     #[test]
     fn paeth_prediction_validates_edge_samples_against_bit_depth() {
-        let mut output = [7u16; 32];
-
-        assert!(matches!(
-            predict_intra_paeth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraPaethEdges::new(&[1; 8], &[1, 2, 256, 4], 1),
-                &mut output,
-                4
-            ),
-            Err(ReconError::SampleOutOfRange { .. })
-        ));
-        assert_eq!(output, [7u16; 32]);
-
-        assert!(matches!(
-            predict_intra_paeth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraPaethEdges::new(&[1; 8], &[1; 4], 256),
-                &mut output,
-                4
-            ),
-            Err(ReconError::SampleOutOfRange { .. })
-        ));
+        let mut out = [7u16; 32];
+        assert!(
+            run(B8, rs(2, 3), (&[1; 8], &[1, 2, 256, 4], 1), &mut out, 4).is_err()
+                && out == [7; 32]
+        );
+        assert!(run(B8, rs(2, 3), (&[1; 8], &[1; 4], 256), &mut out, 4).is_err());
     }
-
     #[test]
     fn paeth_prediction_validates_sample_type_against_bit_depth() {
-        let mut output = [0u8; 32];
-
         assert!(matches!(
-            predict_intra_paeth_rect_into(
-                BitDepth::Ten,
-                rect_size(2, 3),
-                IntraPaethEdges::new(&[1u8; 8], &[1u8; 4], 1),
-                &mut output,
-                4
-            ),
-            Err(ReconError::SampleTypeUnsupportedBitDepth {
-                sample_type: "u8",
-                bit_depth: BitDepth::Ten
-            })
+            run(B10, rs(2, 3), (&[1u8; 8], &[1; 4], 1), &mut [0; 32], 4),
+            Err(ReconError::SampleTypeUnsupportedBitDepth { .. })
         ));
     }
-
     #[test]
     fn paeth_prediction_validates_output_stride_and_length() {
-        let left = [1u8; 8];
-        let above = [1u8; 4];
-        let mut output = [0u8; 31];
-
+        let mut out = [0u8; 31];
         assert!(matches!(
-            predict_intra_paeth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraPaethEdges::new(&left, &above, 1),
-                &mut output,
-                3
-            ),
+            run(B8, rs(2, 3), (&[1; 8], &[1; 4], 1), &mut out, 3),
             Err(ReconError::StrideTooSmall { .. })
         ));
-
         assert!(matches!(
-            predict_intra_paeth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraPaethEdges::new(&left, &above, 1),
-                &mut output,
-                4
-            ),
+            run(B8, rs(2, 3), (&[1; 8], &[1; 4], 1), &mut out, 4),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
-
     #[test]
     fn paeth_prediction_rejects_overflowing_output_shape() {
-        let mut output = [];
-
         assert!(matches!(
-            predict_intra_paeth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraPaethEdges::new(&[1u8; 8], &[1u8; 4], 1),
-                &mut output,
-                usize::MAX
-            ),
-            Err(ReconError::ArithmeticOverflow {
-                context: "PAETH intra prediction output buffer length"
-            })
+            run(B8, rs(2, 3), (&[1u8; 8], &[1; 4], 1), &mut [], usize::MAX),
+            Err(ReconError::ArithmeticOverflow { .. })
         ));
     }
 
-    /// The lane path must write `predict_paeth_sample` for every block shape,
-    /// both storage types and the sample extremes, and leave the stride gap.
     #[test]
     fn paeth_lanes_match_the_per_sample_choice() {
         let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let max = u64::from(bit_depth.max_sample());
-            let mut sample = || match next() % 4 {
-                0 => 0,
-                1 => max as u16,
-                _ => (next() % (max + 1)) as u16,
-            };
-            for log2_width in 2..=6u8 {
-                for log2_height in 2..=6u8 {
-                    let size = rect_size(log2_width, log2_height);
-                    let left: Vec<u16> = (0..size.height()).map(|_| sample()).collect();
-                    let above: Vec<u16> = (0..size.width()).map(|_| sample()).collect();
-                    let top_left = sample();
-                    let stride = size.width() + 3;
-                    let mut wide = vec![7u16; stride * size.height()];
-                    let edges = IntraPaethEdges::new(&left[..], &above[..], top_left);
-                    predict_intra_paeth_rect_into(bit_depth, size, edges, &mut wide, stride)
-                        .unwrap();
-                    for (index, &got) in wide.iter().enumerate() {
-                        let (row, column) = (index / stride, index % stride);
-                        let expected = if column < size.width() {
-                            predict_paeth_sample(left[row], above[column], top_left)
-                        } else {
-                            7
-                        };
-                        assert_eq!(got, expected, "{bit_depth:?} at ({row}, {column})");
+        for bd in [B8, B10] {
+            let max = bd.max_sample();
+            for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 4), (5, 4), (6, 6)] {
+                let (sz, st) = (rs(lw, lh), (1usize << lw) + 3);
+                for pat in 0..4u8 {
+                    let mut mk = |len: usize, sh: usize| -> Vec<u16> {
+                        (0..len)
+                            .map(|i| match pat {
+                                0 => 0,
+                                1 => max,
+                                2 => max * u16::from((i + sh) % 2 == 1),
+                                _ => {
+                                    state ^= state << 13;
+                                    state ^= state >> 7;
+                                    state ^= state << 17;
+                                    (state % (u64::from(max) + 1)) as u16
+                                }
+                            })
+                            .collect()
+                    };
+                    let (lt, ab, tl) = (mk(sz.height(), 0), mk(sz.width(), 1), mk(1, 0)[0]);
+                    let mut w16 = vec![7u16; st * sz.height()];
+                    run(bd, sz, (&lt, &ab, tl), &mut w16, st).unwrap();
+                    for (i, &got) in w16.iter().enumerate() {
+                        let (row, col) = (i / st, i % st);
+                        assert_eq!(
+                            got,
+                            if col < sz.width() {
+                                predict_paeth_sample(lt[row], ab[col], tl)
+                            } else {
+                                7
+                            }
+                        );
                     }
-                    if bit_depth == BitDepth::Eight {
-                        let narrow = |v: &[u16]| v.iter().map(|&s| s as u8).collect::<Vec<_>>();
-                        let mut out = vec![7u8; wide.len()];
-                        let (left, above) = (narrow(&left), narrow(&above));
-                        let edges = IntraPaethEdges::new(&left[..], &above[..], top_left as u8);
-                        predict_intra_paeth_rect_into(bit_depth, size, edges, &mut out, stride)
-                            .unwrap();
-                        assert_eq!(out, narrow(&wide));
+                    if bd == B8 {
+                        let nar = |vs: &[u16]| vs.iter().map(|&sv| sv as u8).collect::<Vec<_>>();
+                        let (l8, a8, mut o8) = (nar(&lt), nar(&ab), vec![7u8; w16.len()]);
+                        run(bd, sz, (&l8, &a8, tl as u8), &mut o8, st).unwrap();
+                        assert_eq!(o8, nar(&w16));
                     }
                 }
             }

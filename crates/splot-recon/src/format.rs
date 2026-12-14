@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2-derived decoded output format facts.
+#![expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use crate::{PlaneSize, ReconError, Result};
 
@@ -16,7 +17,6 @@ pub enum BitDepth {
 
 impl BitDepth {
     /// Converts AV2 § 6.4.1 `bit_depth_idc` into a bit-depth value.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn from_av2_bit_depth_idc(idc: u8) -> Result<Self> {
         match idc {
             0 => Ok(Self::Ten),
@@ -57,7 +57,6 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// Converts AV2 § 6.4.1 `chroma_format_idc` into a pixel format.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn from_av2_chroma_format_idc(idc: u8) -> Result<Self> {
         match idc {
             0 => Ok(Self::Yuv420),
@@ -80,17 +79,15 @@ impl PixelFormat {
 
     /// Returns AV2 § 6.4.1 `SubsamplingX`.
     pub const fn subsampling_x(self) -> u8 {
-        match self {
-            Self::Yuv444 => 0,
-            Self::Monochrome | Self::Yuv420 | Self::Yuv422 => 1,
-        }
+        if matches!(self, Self::Yuv444) { 0 } else { 1 }
     }
 
     /// Returns AV2 § 6.4.1 `SubsamplingY`.
     pub const fn subsampling_y(self) -> u8 {
-        match self {
-            Self::Yuv422 | Self::Yuv444 => 0,
-            Self::Monochrome | Self::Yuv420 => 1,
+        if matches!(self, Self::Monochrome | Self::Yuv420) {
+            1
+        } else {
+            0
         }
     }
 
@@ -125,7 +122,6 @@ impl PixelFormat {
     }
 
     /// Derives the § 7.21.2 chroma output size from a visible luma size.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn chroma_size(self, luma_size: PlaneSize) -> Result<Option<PlaneSize>> {
         if self.is_monochrome() {
             return Ok(None);
@@ -236,7 +232,6 @@ pub trait ReconSample:
     fn to_u16(self) -> u16;
 
     /// Converts a decoded sample value into this storage type.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     fn try_from_u16(value: u16) -> Result<Self>;
 
     /// Returns whether this storage type can represent the supplied bit depth.
@@ -245,10 +240,14 @@ pub trait ReconSample:
     }
 
     /// Reinterprets a sample slice as `u16` storage when this type is `u16`, letting reference readers borrow plane storage without a widening copy; `None` for narrower storage types.
-    fn u16_slice(samples: &[Self]) -> Option<&[u16]>;
+    fn u16_slice(_samples: &[Self]) -> Option<&[u16]> {
+        None
+    }
 
     /// Reinterprets a mutable sample slice as `u16` storage when this type is `u16`; `None` for narrower storage types.
-    fn u16_slice_mut(samples: &mut [Self]) -> Option<&mut [u16]>;
+    fn u16_slice_mut(_samples: &mut [Self]) -> Option<&mut [u16]> {
+        None
+    }
 
     /// Tags a frame's retired plane buffers with this storage depth.
     fn retire_planes(samples: crate::FramePlaneSamples<Self>) -> crate::RetiredFramePlanes;
@@ -257,10 +256,14 @@ pub trait ReconSample:
     fn reclaim_planes(retired: &mut crate::RetiredFramePlanes) -> crate::FramePlaneSamples<Self>;
 
     /// Reinterprets a mutable sample slice as `u8` storage when this type is `u8`; `None` for wider storage types.
-    fn u8_slice_mut(samples: &mut [Self]) -> Option<&mut [u8]>;
+    fn u8_slice_mut(_samples: &mut [Self]) -> Option<&mut [u8]> {
+        None
+    }
 
     /// Reinterprets a sample slice as `u8` storage when this type is `u8`; `None` for wider storage types.
-    fn u8_slice(samples: &[Self]) -> Option<&[u8]>;
+    fn u8_slice(_samples: &[Self]) -> Option<&[u8]> {
+        None
+    }
 
     /// This storage depth's buffer of a pair kept for both depths.
     fn depth_vec<'a>(eight: &'a mut Vec<u8>, ten: &'a mut Vec<u16>) -> &'a mut Vec<Self>;
@@ -289,22 +292,13 @@ impl ReconSample for u8 {
             max: Self::MAX_VALUE,
         })
     }
-    fn u16_slice(_samples: &[Self]) -> Option<&[u16]> {
-        None
-    }
-
-    fn u16_slice_mut(_samples: &mut [Self]) -> Option<&mut [u16]> {
-        None
-    }
 
     fn u8_slice_mut(samples: &mut [Self]) -> Option<&mut [u8]> {
         Some(samples)
     }
-
     fn u8_slice(samples: &[Self]) -> Option<&[u8]> {
         Some(samples)
     }
-
     fn depth_vec<'a>(eight: &'a mut Vec<u8>, _ten: &'a mut Vec<u16>) -> &'a mut Vec<Self> {
         eight
     }
@@ -325,26 +319,15 @@ impl ReconSample for u16 {
     fn to_u16(self) -> u16 {
         self
     }
-
     fn try_from_u16(value: u16) -> Result<Self> {
         Ok(value)
     }
     fn u16_slice(samples: &[Self]) -> Option<&[u16]> {
         Some(samples)
     }
-
     fn u16_slice_mut(samples: &mut [Self]) -> Option<&mut [u16]> {
         Some(samples)
     }
-
-    fn u8_slice_mut(_samples: &mut [Self]) -> Option<&mut [u8]> {
-        None
-    }
-
-    fn u8_slice(_samples: &[Self]) -> Option<&[u8]> {
-        None
-    }
-
     fn depth_vec<'a>(_eight: &'a mut Vec<u8>, ten: &'a mut Vec<u16>) -> &'a mut Vec<Self> {
         ten
     }
@@ -354,27 +337,32 @@ impl ReconSample for u16 {
 mod tests {
     use super::*;
 
-    fn size(width: usize, height: usize) -> PlaneSize {
-        PlaneSize::new(width, height).unwrap()
-    }
-
     #[test]
-    fn bit_depth_idc_matches_av2_table() {
-        assert_eq!(BitDepth::from_av2_bit_depth_idc(0), Ok(BitDepth::Ten));
-        assert_eq!(BitDepth::from_av2_bit_depth_idc(1), Ok(BitDepth::Eight));
+    fn format_tables_and_sample_conversions_match_spec() {
+        assert_eq!(
+            (
+                BitDepth::from_av2_bit_depth_idc(0),
+                BitDepth::from_av2_bit_depth_idc(1)
+            ),
+            (Ok(BitDepth::Ten), Ok(BitDepth::Eight))
+        );
         assert!(matches!(
             BitDepth::from_av2_bit_depth_idc(2),
             Err(ReconError::UnsupportedBitDepthIdc { idc: 2 })
         ));
-        assert_eq!(BitDepth::Eight.bits(), 8);
-        assert_eq!(BitDepth::Ten.bits(), 10);
-        assert_eq!(BitDepth::Eight.max_sample(), 255);
-        assert_eq!(BitDepth::Ten.max_sample(), 1023);
-    }
-
-    #[test]
-    fn sample_conversion_rejects_values_outside_storage_type() {
-        assert_eq!(u8::try_from_u16(255), Ok(255));
+        assert_eq!(
+            (
+                BitDepth::Eight.bits(),
+                BitDepth::Ten.bits(),
+                BitDepth::Eight.max_sample(),
+                BitDepth::Ten.max_sample()
+            ),
+            (8, 10, 255, 1023)
+        );
+        assert_eq!(
+            (u8::try_from_u16(255), u16::try_from_u16(1023)),
+            (Ok(255), Ok(1023))
+        );
         assert!(matches!(
             u8::try_from_u16(256),
             Err(ReconError::SampleValueUnsupportedStorage {
@@ -383,44 +371,25 @@ mod tests {
                 max: 255
             })
         ));
-        assert_eq!(u16::try_from_u16(1023), Ok(1023));
-    }
 
-    #[test]
-    fn chroma_format_idc_matches_av2_table() {
-        assert_eq!(
-            PixelFormat::from_av2_chroma_format_idc(0),
-            Ok(PixelFormat::Yuv420)
-        );
-        assert_eq!(
-            PixelFormat::from_av2_chroma_format_idc(1),
-            Ok(PixelFormat::Monochrome)
-        );
-        assert_eq!(
-            PixelFormat::from_av2_chroma_format_idc(2),
-            Ok(PixelFormat::Yuv444)
-        );
-        assert_eq!(
-            PixelFormat::from_av2_chroma_format_idc(3),
-            Ok(PixelFormat::Yuv422)
-        );
+        let sz = |w, h| PlaneSize::new(w, h).unwrap();
+        let luma = sz(5, 3);
+        for (idc, fmt, sub, planes, chroma) in [
+            (0, PixelFormat::Yuv420, (1, 1), 3, Some(sz(3, 2))),
+            (1, PixelFormat::Monochrome, (1, 1), 1, None),
+            (2, PixelFormat::Yuv444, (0, 0), 3, Some(sz(5, 3))),
+            (3, PixelFormat::Yuv422, (1, 0), 3, Some(sz(3, 3))),
+        ] {
+            assert_eq!(PixelFormat::from_av2_chroma_format_idc(idc), Ok(fmt));
+            assert_eq!(
+                (fmt.subsampling_x(), fmt.subsampling_y(), fmt.num_planes()),
+                (sub.0, sub.1, planes)
+            );
+            assert_eq!(fmt.chroma_size(luma), Ok(chroma));
+        }
         assert!(matches!(
             PixelFormat::from_av2_chroma_format_idc(4),
             Err(ReconError::UnsupportedChromaFormatIdc { idc: 4 })
         ));
-
-        assert_eq!(PixelFormat::Yuv420.subsampling_x(), 1);
-        assert_eq!(PixelFormat::Yuv420.subsampling_y(), 1);
-        assert_eq!(PixelFormat::Monochrome.num_planes(), 1);
-        assert_eq!(PixelFormat::Yuv444.num_planes(), 3);
-    }
-
-    #[test]
-    fn chroma_size_uses_output_process_rounding() {
-        let luma = size(5, 3);
-        assert_eq!(PixelFormat::Yuv420.chroma_size(luma), Ok(Some(size(3, 2))));
-        assert_eq!(PixelFormat::Yuv422.chroma_size(luma), Ok(Some(size(3, 3))));
-        assert_eq!(PixelFormat::Yuv444.chroma_size(luma), Ok(Some(size(5, 3))));
-        assert_eq!(PixelFormat::Monochrome.chroma_size(luma), Ok(None));
     }
 }

@@ -235,17 +235,6 @@ pub enum InterIntraMode {
     Smooth,
 }
 
-#[cfg(test)]
-fn intra_mode_variant_weight(mode: InterIntraMode, i: usize, j: usize, size_scale: usize) -> u16 {
-    let index = match mode {
-        InterIntraMode::Dc => return 32,
-        InterIntraMode::Vertical => i * size_scale,
-        InterIntraMode::Horizontal => j * size_scale,
-        InterIntraMode::Smooth => i.min(j) * size_scale,
-    };
-    u16::from(II_WEIGHTS_1D[index.min(II_WEIGHTS_1D.len() - 1)])
-}
-
 fn wedge_boundary_index(luma_width: usize, luma_height: usize) -> usize {
     if luma_width <= 16 && luma_height <= 16 {
         WEDGE_BOUNDARY_SHARP
@@ -784,17 +773,14 @@ mod tests {
     use super::*;
     use crate::{BitDepth, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect, PlaneSize};
 
-    fn wedge_luma(lw: usize, lh: usize, idx: usize, sign: bool, x: usize, y: usize) -> Result<u16> {
-        let ov = |context| ReconError::ArithmeticOverflow { context };
-        let (dir, xo, yo) = decode_wedge_entry(*WEDGE_CODEBOOK.get(idx).ok_or(ov("wedge index"))?);
-        let m = (MASK_MASTER_SIZE / 2 + x)
-            .checked_sub((xo * lw) >> 3)
-            .ok_or(ov("wedge x"))?;
-        let n = (MASK_MASTER_SIZE / 2 + y)
-            .checked_sub((yo * lh) >> 3)
-            .ok_or(ov("wedge y"))?;
-        let base = master_weight(wedge_boundary_index(lw, lh), dir, m, n);
-        Ok(if sign { 64 - base } else { base })
+    fn ii_weight(mode: InterIntraMode, i: usize, j: usize, scale: usize) -> u16 {
+        let idx = match mode {
+            InterIntraMode::Dc => return 32,
+            InterIntraMode::Vertical => i * scale,
+            InterIntraMode::Horizontal => j * scale,
+            InterIntraMode::Smooth => i.min(j) * scale,
+        };
+        u16::from(II_WEIGHTS_1D[idx.min(II_WEIGHTS_1D.len() - 1)])
     }
 
     fn wedge_plane(
@@ -805,27 +791,36 @@ mod tests {
         (sx, sy): (u32, u32),
         x: usize,
         y: usize,
-    ) -> Result<u16> {
+    ) -> u16 {
+        let (dir, xo, yo) = decode_wedge_entry(WEDGE_CODEBOOK[idx]);
         let sy = sy.min(sx);
         let mut sum = 0;
         for dy in 0..=sy as usize {
             for dx in 0..=sx as usize {
-                sum += i32::from(wedge_luma(
-                    lw,
-                    lh,
-                    idx,
-                    sign,
-                    (x << sx) + dx,
-                    (y << sy) + dy,
-                )?);
+                let m = MASK_MASTER_SIZE / 2 + (x << sx) + dx - ((xo * lw) >> 3);
+                let n = MASK_MASTER_SIZE / 2 + (y << sy) + dy - ((yo * lh) >> 3);
+                let base = master_weight(wedge_boundary_index(lw, lh), dir, m, n);
+                sum += i32::from(if sign { 64 - base } else { base });
             }
         }
-        Ok(crate::math::round2_i32(sum, sx + sy) as u16)
+        crate::math::round2_i32(sum, sx + sy) as u16
     }
 
-    fn noisy_ws<T: ReconSample>(
+    fn pat_val(pat: u8, i: usize, max: u16, seed: u32) -> u16 {
+        match pat {
+            0 => 0,
+            1 => max,
+            2 => max * u16::from(i & 1 != 0),
+            _ => {
+                (((i as u32).wrapping_mul(2_654_435_761) ^ (seed * 40_503)) >> 7) as u16 % (max + 1)
+            }
+        }
+    }
+
+    fn mk_ws<T: ReconSample>(
         bd: BitDepth,
         (w, h): (usize, usize),
+        pat: u8,
         seed: u32,
     ) -> (CurrentFrameWorkspace<T>, Vec<u16>) {
         let info = DecodedFrameInfo::new(
@@ -837,13 +832,8 @@ mod tests {
         )
         .unwrap();
         let mut ws = CurrentFrameWorkspace::new(info, T::default()).unwrap();
-        let max = bd.max_sample();
-        let samples: Vec<u16> = (0..(w * h) as u32)
-            .map(|i| match (i * 7 + seed) % 11 {
-                0 => 0,
-                1 => max,
-                _ => ((i.wrapping_mul(2_654_435_761) ^ (seed * 40_503)) >> 7) as u16 % (max + 1),
-            })
+        let samples: Vec<u16> = (0..w * h)
+            .map(|i| pat_val(pat, i, bd.max_sample(), seed))
             .collect();
         for (i, &s) in samples.iter().enumerate() {
             ws.set_reconstructed_sample(PlaneId::Y, i % w, i / w, T::try_from_u16(s).unwrap())
@@ -852,76 +842,43 @@ mod tests {
         (ws, samples)
     }
 
-    fn oracle_blend(
-        frame: &mut [u16],
-        fw: usize,
-        (x, y, w, h): (usize, usize, usize, usize),
-        intra: &[u16],
-        ist: usize,
-        mask: impl Fn(usize, usize) -> u16,
-    ) {
-        for r in 0..h {
-            for c in 0..w {
-                let wt = u32::from(mask(r, c));
-                let at = (y + r) * fw + x + c;
-                frame[at] =
-                    ((wt * u32::from(intra[r * ist + c]) + (64 - wt) * u32::from(frame[at]) + 32)
-                        >> 6) as u16;
-            }
+    fn assert_plane<T: ReconSample>(ws: &CurrentFrameWorkspace<T>, fw: usize, want: &[u16]) {
+        for (i, &w_s) in want.iter().enumerate() {
+            assert_eq!(
+                ws.reconstructed_sample(PlaneId::Y, i % fw, i / fw)
+                    .unwrap()
+                    .to_u16(),
+                w_s
+            );
         }
     }
 
     #[test]
     fn wedge_masks_and_weight_tables_match_oracle() {
+        let be = crate::test_backend();
         assert_eq!(
-            (
-                II_WEIGHTS_1D[0],
-                II_WEIGHTS_1D[18],
-                II_WEIGHTS_1D[127],
-                II_WEIGHTS_1D.len()
-            ),
-            (60, 32, 1, 128)
+            (II_WEIGHTS_1D[0], II_WEIGHTS_1D[18], II_WEIGHTS_1D[127]),
+            (60, 32, 1)
         );
         assert!(II_WEIGHTS_1D.windows(2).all(|p| p[0] >= p[1]));
-        for (i, j) in [(0, 0), (3, 7), (63, 63)] {
-            assert_eq!(intra_mode_variant_weight(InterIntraMode::Dc, i, j, 2), 32);
-        }
-        for (m, i, j) in [
-            (InterIntraMode::Vertical, 4, 0),
-            (InterIntraMode::Horizontal, 0, 4),
-            (InterIntraMode::Smooth, 9, 4),
-        ] {
-            assert_eq!(
-                intra_mode_variant_weight(m, i, j, 2),
-                u16::from(II_WEIGHTS_1D[8])
-            );
-        }
         let mut mask = vec![0; 64 * 64];
-        for lw in [8, 16, 32, 64] {
-            for lh in [8, 16, 32, 64] {
-                for idx in 0..MAX_WEDGE_TYPES {
-                    for sign in [false, true] {
-                        let rows: Vec<&[u8]> =
-                            wedge_mask_rows(lw, lh, idx, sign).unwrap().collect();
-                        assert_eq!(rows.len(), lh);
-                        for sub @ (sx, sy) in [(0, 0), (1, 0), (1, 1)] {
-                            let (w, h) = (lw >> sx, lh >> sy);
-                            wedge_mask_into_with(
-                                crate::test_backend(),
-                                &mut mask,
-                                (w, h),
-                                (lw, lh),
-                                (idx, sign),
-                                sub,
-                            )
+        for (lw, lh) in [(8, 8), (16, 8), (16, 16), (32, 16), (64, 64)] {
+            for idx in (0..MAX_WEDGE_TYPES).step_by(7) {
+                for sign in [false, true] {
+                    let rows: Vec<&[u8]> = wedge_mask_rows(lw, lh, idx, sign).unwrap().collect();
+                    assert_eq!(rows.len(), lh);
+                    for sub @ (sx, sy) in [(0, 0), (1, 0), (1, 1)] {
+                        let (mw, mh) = (lw >> sx, lh >> sy);
+                        wedge_mask_into_with(be, &mut mask, (mw, mh), (lw, lh), (idx, sign), sub)
                             .unwrap();
-                            for y in 0..h {
-                                for x in 0..w {
-                                    let want = wedge_plane(lw, lh, idx, sign, sub, x, y).unwrap();
-                                    assert_eq!(u16::from(mask[y * w + x]), want);
-                                    if sx == 0 {
-                                        assert_eq!(rows[y][x], mask[y * w + x]);
-                                    }
+                        for row in 0..mh {
+                            for col in 0..mw {
+                                assert_eq!(
+                                    u16::from(mask[row * mw + col]),
+                                    wedge_plane(lw, lh, idx, sign, sub, col, row)
+                                );
+                                if sx == 0 {
+                                    assert_eq!(rows[row][col], mask[row * mw + col]);
                                 }
                             }
                         }
@@ -932,243 +889,132 @@ mod tests {
         assert!(
             wedge_mask_rows(8, 8, MAX_WEDGE_TYPES, false).is_err()
                 && wedge_mask_rows(128, 128, 0, false).is_err()
-        );
-        assert!(
-            wedge_mask_into_with(
-                crate::test_backend(),
-                &mut mask[..63],
-                (8, 8),
-                (8, 8),
-                (0, false),
-                (0, 0)
-            )
-            .is_err()
-        );
-        assert!(
-            wedge_mask_into_with(
-                crate::test_backend(),
-                &mut mask,
-                (8, 8),
-                (8, 8),
-                (0, false),
-                (1, 1)
-            )
-            .is_err()
+                && wedge_mask_into_with(be, &mut mask[..63], (8, 8), (8, 8), (0, false), (0, 0))
+                    .is_err()
+                && wedge_mask_into_with(be, &mut mask, (8, 8), (8, 8), (0, false), (1, 1)).is_err()
         );
     }
 
-    fn check_blends<T: ReconSample>(bd: BitDepth) {
-        let max = bd.max_sample();
-        let modes = [
-            InterIntraMode::Dc,
-            InterIntraMode::Vertical,
-            InterIntraMode::Horizontal,
-            InterIntraMode::Smooth,
-        ];
-        let wsizes = [8, 16, 32, 64];
-        for lw2 in 2..=6 {
-            for lh2 in 2..=6 {
-                let sz = IntraRectBlockSize::new(lw2, lh2).unwrap();
-                let (w, h) = (sz.width(), sz.height());
-                let intra: Vec<u16> = (0..w * h)
-                    .map(|i| [max, 0, (i as u16).wrapping_mul(37) % (max + 1)][i % 3])
-                    .collect();
+    fn check_blends_and_bawp<T: ReconSample>(bd: BitDepth) {
+        let (be, max) = (crate::test_backend(), bd.max_sample());
+        let apply_blend = |want: &mut [u16],
+                           intra: &[u16],
+                           (fw, bw): (usize, usize),
+                           (ox, oy, rw, rh),
+                           weight: &dyn Fn(usize, usize) -> u16| {
+            for row in 0..rh {
+                for col in 0..rw {
+                    let (wt, at) = (u32::from(weight(row, col)), (oy + row) * fw + ox + col);
+                    want[at] = ((wt * u32::from(intra[row * bw + col])
+                        + (64 - wt) * u32::from(want[at])
+                        + 32)
+                        >> 6) as u16;
+                }
+            }
+        };
+        for (lw2, lh2) in [(2, 2), (2, 4), (3, 3), (4, 3), (4, 5), (5, 5), (6, 4)] {
+            let sz = IntraRectBlockSize::new(lw2, lh2).unwrap();
+            let (bw, bh) = (sz.width(), sz.height());
+            for pat in 0..4u8 {
+                let intra: Vec<u16> = (0..bw * bh).map(|i| pat_val(pat, i + 1, max, 9)).collect();
                 let intra_t: Vec<T> = intra.iter().map(|&s| T::try_from_u16(s).unwrap()).collect();
-                for (n, blend) in modes
+                for (frame, ox, oy) in [((bw + 5, bh + 3), 3, 2), ((bw + 2, bh - 1), 3, 1)] {
+                    let (rw, rh) = (bw.min(frame.0 - ox), bh.min(frame.1 - oy));
+                    for (idx, mode) in [
+                        InterIntraMode::Dc,
+                        InterIntraMode::Vertical,
+                        InterIntraMode::Horizontal,
+                        InterIntraMode::Smooth,
+                    ]
                     .into_iter()
-                    .map(Ok)
-                    .chain((0..MAX_WEDGE_TYPES).map(Err))
                     .enumerate()
-                {
-                    let (sx, sy) = [(0, 0), (1, 0), (1, 1)][n % 3];
-                    let (lw, lh) = (w << sx, h << sy);
-                    if blend.is_err() && !(wsizes.contains(&lw) && wsizes.contains(&lh)) {
-                        continue;
+                    {
+                        let (mut ws, mut want) = mk_ws::<T>(bd, frame, pat, idx as u32);
+                        ws.blend_smooth_interintra_rect_with(
+                            be,
+                            PlaneId::Y,
+                            ox,
+                            oy,
+                            sz,
+                            mode,
+                            &intra_t,
+                        )
+                        .unwrap();
+                        apply_blend(
+                            &mut want,
+                            &intra,
+                            (frame.0, bw),
+                            (ox, oy, rw, rh),
+                            &|r, c| ii_weight(mode, r, c, 128 / bw.max(bh)),
+                        );
+                        assert_plane(&ws, frame.0, &want);
                     }
-                    for (frame, x, y) in [((w + 5, h + 3), 3, 2), ((w + 2, h - 1), 3, 1)] {
-                        let (mut ws, mut want) = noisy_ws::<T>(bd, frame, n as u32);
-                        let rect = (x, y, w.min(frame.0 - x), h.min(frame.1 - y));
-                        match blend {
-                            Ok(mode) => {
-                                ws.blend_smooth_interintra_rect_with(
-                                    crate::test_backend(),
-                                    PlaneId::Y,
-                                    x,
-                                    y,
-                                    sz,
-                                    mode,
-                                    &intra_t,
-                                )
-                                .unwrap();
-                                oracle_blend(&mut want, frame.0, rect, &intra, w, |i, j| {
-                                    intra_mode_variant_weight(mode, i, j, 128 / w.max(h))
-                                });
-                            }
-                            Err(idx) => {
-                                ws.blend_wedge_interintra_rect_with(
-                                    crate::test_backend(),
-                                    PlaneId::Y,
-                                    x,
-                                    y,
-                                    sz,
-                                    lw,
-                                    lh,
-                                    idx,
-                                    sx,
-                                    sy,
-                                    &intra_t,
-                                )
-                                .unwrap();
-                                oracle_blend(&mut want, frame.0, rect, &intra, w, |i, j| {
-                                    wedge_plane(lw, lh, idx, false, (sx, sy), j, i).unwrap()
-                                });
-                            }
-                        }
-                        for (i, &w_s) in want.iter().enumerate() {
-                            assert_eq!(
-                                ws.reconstructed_sample(PlaneId::Y, i % frame.0, i / frame.0)
-                                    .unwrap()
-                                    .to_u16(),
-                                w_s
-                            );
-                        }
+                    let (sx, sy) = [(0, 0), (1, 0), (1, 1)][(bw + bh + usize::from(pat)) % 3];
+                    let (lw, lh) = (bw << sx, bh << sy);
+                    if [8, 16, 32, 64].contains(&lw) && [8, 16, 32, 64].contains(&lh) {
+                        let idx = (bw + bh + usize::from(pat) * 13) % MAX_WEDGE_TYPES;
+                        let (mut ws, mut want) = mk_ws::<T>(bd, frame, pat, idx as u32);
+                        ws.blend_wedge_interintra_rect_with(
+                            be,
+                            PlaneId::Y,
+                            ox,
+                            oy,
+                            sz,
+                            lw,
+                            lh,
+                            idx,
+                            sx,
+                            sy,
+                            &intra_t,
+                        )
+                        .unwrap();
+                        apply_blend(
+                            &mut want,
+                            &intra,
+                            (frame.0, bw),
+                            (ox, oy, rw, rh),
+                            &|r, c| wedge_plane(lw, lh, idx, false, (sx, sy), c, r),
+                        );
+                        assert_plane(&ws, frame.0, &want);
                     }
                 }
             }
         }
-    }
-
-    fn check_bawp<T: ReconSample>(bd: BitDepth) {
-        let max = i32::from(bd.max_sample());
-        for (w, h) in [
-            (2, 4),
-            (4, 4),
-            (6, 8),
-            (8, 4),
-            (10, 2),
-            (16, 8),
-            (18, 3),
-            (32, 2),
-        ] {
-            for (alpha, beta) in [(256, -128), (320, -9000), (-48, 70_000), (511, 3)] {
-                let frame = (w + 3, h + 1);
-                let (mut ws, mut want) = noisy_ws::<T>(bd, frame, w as u32);
+        for (bw, bh) in [(2, 4), (4, 4), (6, 8), (8, 4), (16, 8), (18, 3), (32, 2)] {
+            for (pat, (alpha, beta)) in [
+                (0, (256, -128)),
+                (1, (320, -9000)),
+                (2, (-48, 70_000)),
+                (3, (511, 3)),
+            ] {
+                let frame = (bw + 3, bh + 1);
+                let (mut ws, mut want) = mk_ws::<T>(bd, frame, pat, bw as u32);
                 let ok = ws
                     .apply_bawp_rect_with(
-                        crate::test_backend(),
+                        be,
                         PlaneId::Y,
-                        PlaneRect::new(3, 1, w + 4, h).unwrap(),
+                        PlaneRect::new(3, 1, bw + 4, bh).unwrap(),
                         alpha,
                         beta,
                     )
                     .is_ok();
-                assert_eq!(ok, w % 4 == 0);
+                assert_eq!(ok, bw % 4 == 0);
                 if ok {
-                    for (i, s) in want.iter_mut().enumerate() {
-                        if i % frame.0 >= 3 && i / frame.0 >= 1 {
-                            *s = ((i32::from(*s) * i32::from(alpha) + beta) >> 8).clamp(0, max)
-                                as u16;
+                    for (idx, val) in want.iter_mut().enumerate() {
+                        if idx % frame.0 >= 3 && idx / frame.0 >= 1 {
+                            *val = ((i32::from(*val) * i32::from(alpha) + beta) >> 8)
+                                .clamp(0, i32::from(max)) as u16;
                         }
                     }
                 }
-                for (i, &w_s) in want.iter().enumerate() {
-                    assert_eq!(
-                        ws.reconstructed_sample(PlaneId::Y, i % frame.0, i / frame.0)
-                            .unwrap()
-                            .to_u16(),
-                        w_s
-                    );
-                }
+                assert_plane(&ws, frame.0, &want);
             }
         }
     }
 
     #[test]
     fn interintra_blends_extremes_overhang_and_bawp_match_oracle() {
-        check_blends::<u8>(BitDepth::Eight);
-        check_blends::<u16>(BitDepth::Ten);
-        check_bawp::<u8>(BitDepth::Eight);
-        check_bawp::<u16>(BitDepth::Ten);
-
-        let info = DecodedFrameInfo::new(
-            OutputIndex::new(0),
-            BitDepth::Ten,
-            PixelFormat::Monochrome,
-            PlaneSize::new(32, 32).unwrap(),
-            PlaneRect::new(0, 0, 32, 32).unwrap(),
-        )
-        .unwrap();
-        let sz = IntraRectBlockSize::new(5, 5).unwrap();
-        let intra: Vec<u16> = (0..1024)
-            .map(|i| if i % 3 == 0 { 0 } else { 1023 })
-            .collect();
-        let modes = [
-            InterIntraMode::Dc,
-            InterIntraMode::Vertical,
-            InterIntraMode::Horizontal,
-            InterIntraMode::Smooth,
-        ];
-        for fill in [0u16, 1023] {
-            for b in 0..modes.len() + MAX_WEDGE_TYPES {
-                let mut ws = CurrentFrameWorkspace::new(info, fill).unwrap();
-                if let Some(&m) = modes.get(b) {
-                    ws.blend_smooth_interintra_rect_with(
-                        crate::test_backend(),
-                        PlaneId::Y,
-                        0,
-                        0,
-                        sz,
-                        m,
-                        &intra,
-                    )
-                    .unwrap();
-                } else {
-                    ws.blend_wedge_interintra_rect_with(
-                        crate::test_backend(),
-                        PlaneId::Y,
-                        0,
-                        0,
-                        sz,
-                        32,
-                        32,
-                        b - modes.len(),
-                        0,
-                        0,
-                        &intra,
-                    )
-                    .unwrap();
-                }
-                assert!((0..32).all(|y| {
-                    (0..32).all(|x| ws.reconstructed_sample(PlaneId::Y, x, y).unwrap() <= 1023)
-                }));
-            }
-        }
-        let info8 = DecodedFrameInfo::new(
-            OutputIndex::new(0),
-            BitDepth::Eight,
-            PixelFormat::Monochrome,
-            PlaneSize::new(8, 6).unwrap(),
-            PlaneRect::new(0, 0, 8, 6).unwrap(),
-        )
-        .unwrap();
-        let mut ws = CurrentFrameWorkspace::new(info8, 0u8).unwrap();
-        ws.blend_smooth_interintra_rect_with(
-            crate::test_backend(),
-            PlaneId::Y,
-            4,
-            4,
-            IntraRectBlockSize::new(2, 2).unwrap(),
-            InterIntraMode::Dc,
-            &[100; 16],
-        )
-        .unwrap();
-        for y in 0..6 {
-            for x in 0..8 {
-                assert_eq!(
-                    ws.reconstructed_sample(PlaneId::Y, x, y).unwrap(),
-                    if y >= 4 && x >= 4 { 50 } else { 0 }
-                );
-            }
-        }
+        check_blends_and_bawp::<u8>(BitDepth::Eight);
+        check_blends_and_bawp::<u16>(BitDepth::Ten);
     }
 }

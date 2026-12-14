@@ -225,53 +225,6 @@ fn map_row_with_noise<T: Copy + Default, const N: usize>(
     }
 }
 
-#[cfg(test)]
-#[expect(clippy::inline_always)]
-#[inline(always)]
-pub(super) fn luma_scale_row<S: Simd, T: ReconSample>(
-    simd: S,
-    scale: &mut [i16],
-    row: &[T],
-    lut: &ScaleLut,
-) {
-    splot_core::in_scope!(simd, {
-        let extra_bits = lut.bit_depth - 8;
-        match &lut.table {
-            ScaleTable::Flat(flat) => {
-                let len = scale.len().min(row.len());
-                scale[..len].fill(i16::from(*flat));
-            }
-            ScaleTable::Bytes { table, packed } => {
-                if let Some(row) = T::u8_slice(row) {
-                    let tables = load_byte_tables(simd, table);
-                    map_row_to_i16::<u8, 64>(scale, row, |src, dst| {
-                        let vals = lookup_256(simd, &tables, u8x64::load_array_ref(simd, src));
-                        store_i16_blocks(widen_u8_64(simd, vals), dst);
-                    });
-                } else if let Some(row) = T::u16_slice(row) {
-                    if let Some(packed) = packed.as_ref() {
-                        let tables = load_byte_tables(simd, &packed.bytes);
-                        map_row_to_i16::<u16, 64>(scale, row, |src, dst| {
-                            let idx = load_u16_64(simd, src);
-                            store_i16_blocks(
-                                lookup_packed_u16_64(simd, &tables, packed, idx, extra_bits),
-                                dst,
-                            );
-                        });
-                    } else {
-                        let tables = load_byte_tables(simd, table);
-                        map_row_to_i16::<u16, 64>(scale, row, |src, dst| {
-                            let idx = load_u16_64(simd, src);
-                            store_i16_blocks(lookup_u16_64(simd, &tables, idx, extra_bits), dst);
-                        });
-                    }
-                }
-            }
-            ScaleTable::Wide { .. } => {}
-        }
-    });
-}
-
 #[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16], lut: &ScaleLut) {

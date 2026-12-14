@@ -29,28 +29,16 @@ pub const fn deblock_filter_max_width(
     is_chroma: bool,
     sb_edge: bool,
 ) -> (usize, usize) {
-    let max_width_pos = if filter_size <= 4 {
-        1
-    } else if filter_size == 8 {
-        3
-    } else if filter_size == 16 {
-        if is_chroma { 4 } else { 6 }
-    } else if is_chroma {
-        4
-    } else {
-        8
+    let pos = match filter_size {
+        ..=4 => 1,
+        8 => 3,
+        16 if !is_chroma => 6,
+        _ if is_chroma => 4,
+        _ => 8,
     };
-    let max_width_neg = if sb_edge {
-        let cap = if is_chroma { 2 } else { 6 };
-        if max_width_pos < cap {
-            max_width_pos
-        } else {
-            cap
-        }
-    } else {
-        max_width_pos
-    };
-    (max_width_neg, max_width_pos)
+    let cap = if is_chroma { 2 } else { 6 };
+    let neg = if sb_edge && cap < pos { cap } else { pos };
+    (neg, pos)
 }
 
 const _MAX_WIDTH_CONST_CHECK: () =
@@ -58,8 +46,7 @@ const _MAX_WIDTH_CONST_CHECK: () =
 
 /// Derives AV2 § 7.17.5 `qInd` into `Side_Thresholds`.
 pub const fn deblock_side_threshold_index(lvl: u32, bit_depth: BitDepth) -> usize {
-    let adjustment = 24 * (bit_depth.bits() - 8) as u32;
-    let q = lvl.saturating_sub(adjustment) as usize;
+    let q = lvl.saturating_sub(24 * (bit_depth.bits() - 8) as u32) as usize;
     if q < MAX_SIDE_TABLE {
         q
     } else {

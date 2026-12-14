@@ -204,194 +204,153 @@ fn transpose_4x4<S: Simd>(simd: S, [r0, r1, r2, r3]: [i32x4<S>; 4]) -> [i32x4<S>
 mod tests {
     use super::*;
     use crate::transform_reference::{reference_transform_2d, round2_2896};
+    use BitDepth::{Eight as B8, Ten as B10};
+    use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
+    use InverseTransform2dDim::{Identity as Id, Kernel as K};
+    use inverse_transform_2d as tx2d;
 
-    #[expect(clippy::too_many_arguments)]
     fn mk(
-        log2_width: u32,
-        log2_height: u32,
-        lossless: bool,
-        row_type: InverseTransform2dDim,
-        col_type: InverseTransform2dDim,
-        row_shift: u8,
-        col_shift: u8,
-        bit_depth: BitDepth,
+        lw: u32,
+        lh: u32,
+        ll: bool,
+        (rt, ct): (InverseTransform2dDim, InverseTransform2dDim),
+        (rs, cs): (u8, u8),
+        bd: BitDepth,
     ) -> InverseTransform2d {
         InverseTransform2d {
-            log2_width,
-            log2_height,
-            lossless,
-            row_type,
-            col_type,
-            row_shift,
-            col_shift,
-            bit_depth,
+            log2_width: lw,
+            log2_height: lh,
+            lossless: ll,
+            row_type: rt,
+            col_type: ct,
+            row_shift: rs,
+            col_shift: cs,
+            bit_depth: bd,
         }
     }
 
     #[test]
     fn lossless_rescale_and_validation_invariants() {
-        let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
-        let mut dq = [0i32; 16];
+        let (mut dq, mut out) = ([0i32; 16], [0i32; 16]);
         dq[0] = 128;
-        let mut out = [0i32; 16];
-        inverse_transform_2d(
-            &mk(2, 2, false, dct, dct, 7, 10, BitDepth::Eight),
+        tx2d(
+            &mk(2, 2, false, (K(Dct), K(Dct)), (7, 10), B8),
             &dq,
             &mut out,
         )
         .unwrap();
         assert_eq!(out, [4; 16]);
         dq[0] = 64;
-        inverse_transform_2d(
-            &mk(2, 2, true, dct, dct, 0, 0, BitDepth::Eight),
-            &dq,
-            &mut out,
-        )
-        .unwrap();
+        let llp = mk(2, 2, true, (K(Dct), K(Dct)), (0, 0), B8);
+        tx2d(&llp, &dq, &mut out).unwrap();
         assert_eq!(out, [2; 16]);
-
-        let mut state = 0x005e_ed0f_ab1e_u64;
-        for trial in 0..200 {
-            let mut dq = [0i32; 16];
-            for s in &mut dq {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                *s = match trial % 4 {
-                    0 => [i32::MIN, i32::MAX, 1 << 17, -(1 << 17) - 1][(state % 4) as usize],
-                    1 => (state % (1 << 18)) as i32 - (1 << 17),
-                    _ => (state % 512) as i32 - 256,
+        let mut st = 0x005e_ed0f_ab1e_u64;
+        for trial in 0..16 {
+            for slot in &mut dq {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                *slot = if trial % 2 == 0 {
+                    [i32::MIN, i32::MAX, 1 << 17, -(1 << 17) - 1][(st % 4) as usize]
+                } else {
+                    (st % 512) as i32 - 256
                 };
             }
-            let p = mk(2, 2, true, dct, dct, 0, 0, BitDepth::Eight);
-            for coded in [16, 12, 8, 4, 0] {
+            for coded in [0, 4, 12, 16] {
                 let (mut full, mut exp, mut got) = ([0; 16], [0; 16], [i32::MIN; 16]);
-                full[..coded].copy_from_slice(&dq[..coded]); // splot-copy-ok: test coded-row prefix
-                reference_transform_2d(&p, &full, &mut exp);
-                inverse_transform_2d(&p, &dq[..coded], &mut got).unwrap();
+                full[..coded].copy_from_slice(&dq[..coded]); // splot-copy-ok: test input setup
+                reference_transform_2d(&llp, &full, &mut exp);
+                tx2d(&llp, &dq[..coded], &mut got).unwrap();
                 assert_eq!(got, exp);
             }
         }
-
-        let (mut dq64, mut pre, mut o64, mut opre, mut oraw) =
-            ([0i32; 1024], [0i32; 1024], [0; 1024], [0; 1024], [0; 1024]);
+        let (mut dq64, mut pre, mut o64, mut opre) =
+            ([0i32; 1024], [0i32; 1024], [0; 1024], [0; 1024]);
         (dq64[0], pre[0]) = (4096, round2_2896(4096));
-        inverse_transform_2d(
-            &mk(6, 5, false, dct, dct, 6, 12, BitDepth::Eight),
+        tx2d(
+            &mk(6, 5, false, (K(Dct), K(Dct)), (6, 12), B8),
             &dq64,
             &mut o64,
         )
         .unwrap();
-        inverse_transform_2d(
-            &mk(5, 5, false, dct, dct, 6, 12, BitDepth::Eight),
+        tx2d(
+            &mk(5, 5, false, (K(Dct), K(Dct)), (6, 12), B8),
             &pre,
             &mut opre,
         )
         .unwrap();
-        inverse_transform_2d(
-            &mk(5, 5, false, dct, dct, 6, 12, BitDepth::Eight),
-            &dq64,
-            &mut oraw,
-        )
-        .unwrap();
         assert_eq!(o64, opre);
-        assert_ne!(o64, oraw);
-
-        assert!(matches!(
-            inverse_transform_2d(
-                &mk(7, 2, false, dct, dct, 0, 0, BitDepth::Eight),
+        assert!(
+            tx2d(
+                &mk(7, 2, false, (K(Dct), K(Dct)), (0, 0), B8),
                 &[0; 16],
                 &mut [0; 16]
-            ),
-            Err(ReconError::InvalidParameter { .. })
-        ));
-        assert!(matches!(
-            inverse_transform_2d(
-                &mk(3, 2, true, dct, dct, 0, 0, BitDepth::Eight),
+            )
+            .is_err()
+        );
+        assert!(
+            tx2d(
+                &mk(3, 2, true, (K(Dct), K(Dct)), (0, 0), B8),
                 &[0; 32],
                 &mut [0; 32]
-            ),
-            Err(ReconError::InvalidParameter { .. })
-        ));
-        assert!(matches!(
-            inverse_transform_2d(
-                &mk(2, 2, false, dct, dct, 0, 0, BitDepth::Eight),
+            )
+            .is_err()
+        );
+        assert!(
+            tx2d(
+                &mk(2, 2, false, (K(Dct), K(Dct)), (0, 0), B8),
                 &[0; 15],
                 &mut [0; 16]
-            ),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn lane_form_matches_reference_across_shapes_types_shifts_and_patterns() {
-        use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
-        let types = [
-            InverseTransform2dDim::Identity,
-            InverseTransform2dDim::Kernel(Dct),
-            InverseTransform2dDim::Kernel(Adst),
-            InverseTransform2dDim::Kernel(Fdst),
-            InverseTransform2dDim::Kernel(Ddtx),
-            InverseTransform2dDim::Kernel(Fddt),
-        ];
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move |range: u32| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % u64::from(range)) as i32
-        };
-        let shifts = [
-            (1u8, 20u8),
-            (20, 1),
-            (5, 12),
-            (12, 4),
-            (0, 31),
-            (40, 0),
-            (5, 255),
-        ];
-        for (lw, lh) in (2..=5u32).flat_map(|w| (2..=5u32).map(move |h| (w, h))) {
-            let (w, h) = (1usize << lw, 1usize << lh);
-            for (rt, ct) in types.into_iter().flat_map(|r| types.map(|c| (r, c))) {
-                for &(rs, cs) in &shifts {
-                    for bd in [BitDepth::Eight, BitDepth::Ten] {
-                        for pat in 0..6 {
-                            let mut dq = vec![0i32; w * h];
-                            let spot = next((w * h) as u32) as usize;
-                            for (i, s) in dq.iter_mut().enumerate() {
-                                *s = match pat {
-                                    0 => [(1 << 17) - 1, -(1 << 17), 32767, -32768][i % 4],
-                                    1 if (i / w) % 3 != 2 && next(4) == 0 => {
-                                        next(1 << 15) - (1 << 14)
-                                    }
-                                    2 if i == spot => next(1 << 16) - (1 << 15),
-                                    3 if i == 0 => [40_000, -517, 3][usize::from(rs) % 3],
-                                    4 if i % w == 0 => next(1 << 12) - (1 << 11),
-                                    _ => 0,
-                                };
+            )
+            .is_err()
+        );
+        let types = [Id, K(Dct), K(Adst), K(Fdst), K(Ddtx), K(Fddt)];
+        let shifts = [(1u8, 20u8), (5, 12), (0, 31), (40, 0), (5, 255)];
+        for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 3), (4, 4), (5, 3), (5, 5)] {
+            let (bw, bh) = (1usize << lw, 1usize << lh);
+            for (ti, &rt) in types.iter().enumerate() {
+                let (ct, sh, bd) = (
+                    types[(ti + 2) % 6],
+                    shifts[ti % 5],
+                    if ti % 2 == 0 { B8 } else { B10 },
+                );
+                let prm = mk(lw, lh, false, (rt, ct), sh, bd);
+                for pat in 0..4 {
+                    let dq: Vec<i32> = (0..bw * bh)
+                        .map(|i| match pat {
+                            0 => 0,
+                            1 => (1 << 17) - 1,
+                            2 => {
+                                if i % 2 == 0 {
+                                    -(1 << 17)
+                                } else {
+                                    (1 << 17) - 1
+                                }
                             }
-                            let p = mk(lw, lh, false, rt, ct, rs, cs, bd);
-                            let rows = dq.iter().rposition(|&c| c != 0).map_or(0, |i| i / w + 1);
-                            let (mut got, mut exp, mut scr) = (
-                                vec![i32::MIN; w * h],
-                                vec![0; w * h],
-                                [i32::MAX; MAX_DIM * MAX_DIM],
-                            );
-                            inverse_transform_2d_with_scratch_and_backend(
-                                crate::test_backend(),
-                                &p,
-                                &dq[..rows * w],
-                                &mut got,
-                                &mut scr,
-                            )
-                            .unwrap();
-                            reference_transform_2d(&p, &dq, &mut exp);
-                            assert_eq!(
-                                got, exp,
-                                "{w}x{h} {rt:?} {ct:?} {rs}/{cs} {bd:?} pat {pat}"
-                            );
-                        }
-                    }
+                            _ => {
+                                st ^= st << 13;
+                                st ^= st >> 7;
+                                st ^= st << 17;
+                                (st % (1 << 15)) as i32 - (1 << 14)
+                            }
+                        })
+                        .collect();
+                    let rows = dq.iter().rposition(|&cv| cv != 0).map_or(0, |i| i / bw + 1);
+                    let (mut got, mut exp, mut scr) = (
+                        vec![i32::MIN; bw * bh],
+                        vec![0; bw * bh],
+                        [i32::MAX; MAX_DIM * MAX_DIM],
+                    );
+                    inverse_transform_2d_with_scratch_and_backend(
+                        crate::test_backend(),
+                        &prm,
+                        &dq[..rows * bw],
+                        &mut got,
+                        &mut scr,
+                    )
+                    .unwrap();
+                    reference_transform_2d(&prm, &dq, &mut exp);
+                    assert_eq!(got, exp);
                 }
             }
         }

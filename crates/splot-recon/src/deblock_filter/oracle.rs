@@ -46,9 +46,7 @@ pub fn deblock_sample_filter<T: ReconSample>(
     line: &mut [T],
     params: &DeblockSampleFilter,
 ) -> Result<()> {
-    validate_sample_type::<T>(params.bit_depth)?;
-    validate_span(line.len(), params, 1)?;
-    apply_lanes(line, params, 1, 1, 1)
+    deblock_sample_filter_strided(line, NonZeroUsize::MIN, params)
 }
 
 /// Applies `deblock_sample_filter` to samples separated by `stride`.
@@ -62,7 +60,7 @@ pub fn deblock_sample_filter_strided<T: ReconSample>(
     params: &DeblockSampleFilter,
 ) -> Result<()> {
     validate_sample_type::<T>(params.bit_depth)?;
-    validate_span(samples.len(), params, stride.get())?;
+    validate_span(samples.len(), params.boundary, params, stride.get())?;
     apply_lanes(samples, params, stride.get(), 1, 1)
 }
 
@@ -78,42 +76,40 @@ pub fn deblock_sample_filter_strided_4<T: ReconSample>(
     params: &DeblockSampleFilter,
 ) -> Result<()> {
     validate_sample_type::<T>(params.bit_depth)?;
-    let stride = stride.get();
-    validate_span(samples.len(), params, stride)?;
-    let last_boundary = lane_stride
-        .get()
+    let (stride, lane) = (stride.get(), lane_stride.get());
+    let last = lane
         .checked_mul(3)
-        .and_then(|offset| params.boundary.checked_add(offset))
+        .and_then(|o| params.boundary.checked_add(o))
         .ok_or(ReconError::InvalidBounds {
             context: "DeblockFilterLineTooShort",
         })?;
-    validate_span(
-        samples.len(),
-        &DeblockSampleFilter {
-            boundary: last_boundary,
-            ..*params
-        },
-        stride,
-    )?;
-    apply_lanes(samples, params, stride, lane_stride.get(), 4)
+    for boundary in [params.boundary, last] {
+        validate_span(samples.len(), boundary, params, stride)?;
+    }
+    apply_lanes(samples, params, stride, lane, 4)
 }
 
-fn validate_span(len: usize, params: &DeblockSampleFilter, stride: usize) -> Result<()> {
-    let (neg, pos) = (params.max_width_neg, params.max_width_pos);
+fn check_widths(neg: usize, pos: usize) -> Result<()> {
     if !(1..=MAX_DBL_FLT_LEN).contains(&neg) || !(1..=MAX_DBL_FLT_LEN).contains(&pos) {
         return Err(ReconError::InvalidParameter {
             context: "DeblockFilterInvalidWidth",
         });
     }
-    let low = neg.max(2).checked_mul(stride);
-    let high = neg
-        .max(pos)
-        .max(2)
-        .checked_sub(1)
-        .and_then(|e| e.checked_mul(stride));
-    let ok = low.is_some_and(|s| params.boundary >= s)
-        && high
-            .and_then(|s| params.boundary.checked_add(s))
+    Ok(())
+}
+
+fn check_strided_bounds(
+    len: usize,
+    boundary: usize,
+    neg: usize,
+    pos: usize,
+    stride: usize,
+) -> Result<()> {
+    let ok = neg.checked_mul(stride).is_some_and(|s| boundary >= s)
+        && pos
+            .checked_sub(1)
+            .and_then(|e| e.checked_mul(stride))
+            .and_then(|s| boundary.checked_add(s))
             .is_some_and(|last| last < len);
     if !ok {
         return Err(ReconError::InvalidBounds {
@@ -123,45 +119,56 @@ fn validate_span(len: usize, params: &DeblockSampleFilter, stride: usize) -> Res
     Ok(())
 }
 
+fn validate_span(
+    len: usize,
+    boundary: usize,
+    params: &DeblockSampleFilter,
+    stride: usize,
+) -> Result<()> {
+    let (neg, pos) = (params.max_width_neg, params.max_width_pos);
+    check_widths(neg, pos)?;
+    check_strided_bounds(len, boundary, neg.max(2), neg.max(pos).max(2), stride)
+}
+
 fn apply_lanes<T: ReconSample>(
     line: &mut [T],
-    p: &DeblockSampleFilter,
+    params: &DeblockSampleFilter,
     stride: usize,
     lane_stride: usize,
     lanes: usize,
 ) -> Result<()> {
-    let shift = 3 + DF_SHIFT;
-    let max_sample = i32::from(p.bit_depth.max_sample());
-    let width = p.max_width_neg.max(p.max_width_pos);
+    let max_sample = i32::from(params.bit_depth.max_sample());
+    let width = params.max_width_neg.max(params.max_width_pos);
+    let clamp = params.q_thr.saturating_mul(params.q_thresh_mult).max(0);
     for lane in 0..lanes {
-        let b = p.boundary + lane * lane_stride;
-        let (q0, q1) = (
-            i32::from(line[b].to_u16()),
-            i32::from(line[b + stride].to_u16()),
-        );
-        let (p0, p1) = (
-            i32::from(line[b - stride].to_u16()),
-            i32::from(line[b - 2 * stride].to_u16()),
-        );
-        let clamp = p.q_thr.saturating_mul(p.q_thresh_mult).max(0);
-        let delta = ((p1 - q1 + 3 * (q0 - p0)) * 4).clamp(-clamp, clamp);
+        let base = params.boundary + lane * lane_stride;
+        let sample =
+            |off: isize| i32::from(line[(base as isize + off * stride as isize) as usize].to_u16());
+        let delta =
+            ((sample(-2) - sample(1) + 3 * (sample(0) - sample(-1))) * 4).clamp(-clamp, clamp);
         let (d_neg, d_pos) = (
-            delta.saturating_mul(p.w_mult_neg),
-            delta.saturating_mul(p.w_mult_pos),
+            delta.saturating_mul(params.w_mult_neg),
+            delta.saturating_mul(params.w_mult_pos),
         );
-        for i in 0..width {
-            let si = i as i32;
-            if !p.curr_lossless {
-                let diff = round2_i32(d_pos.saturating_mul(p.max_width_pos as i32 - si), shift);
-                let idx = b + i * stride;
-                let v = (i32::from(line[idx].to_u16()) - diff).clamp(0, max_sample);
-                line[idx] = T::try_from_u16(v as u16)?;
+        for step in 0..width {
+            let mut apply = |idx: usize, diff: i32| -> Result<()> {
+                let value = (i32::from(line[idx].to_u16()) + diff).clamp(0, max_sample);
+                line[idx] = T::try_from_u16(value as u16)?;
+                Ok(())
+            };
+            if !params.curr_lossless {
+                let diff = round2_i32(
+                    d_pos.saturating_mul((params.max_width_pos - step) as i32),
+                    3 + DF_SHIFT,
+                );
+                apply(base + step * stride, -diff)?;
             }
-            if i < p.max_width_neg && !p.prev_lossless {
-                let diff = round2_i32(d_neg.saturating_mul(p.max_width_neg as i32 - si), shift);
-                let idx = b - (i + 1) * stride;
-                let v = (i32::from(line[idx].to_u16()) + diff).clamp(0, max_sample);
-                line[idx] = T::try_from_u16(v as u16)?;
+            if step < params.max_width_neg && !params.prev_lossless {
+                let diff = round2_i32(
+                    d_neg.saturating_mul((params.max_width_neg - step) as i32),
+                    3 + DF_SHIFT,
+                );
+                apply(base - (step + 1) * stride, diff)?;
             }
         }
     }
@@ -185,22 +192,18 @@ pub struct DeblockFilterChoice {
     pub q_first: [i32; DBL_REG_DECIS_LEN],
 }
 
-fn validate_choice_widths(p: &DeblockFilterChoice) -> Result<(usize, usize)> {
-    if !(1..=MAX_DBL_FLT_LEN).contains(&p.max_width_neg)
-        || !(1..=MAX_DBL_FLT_LEN).contains(&p.max_width_pos)
-    {
-        return Err(ReconError::InvalidParameter {
-            context: "DeblockFilterInvalidWidth",
-        });
-    }
-    let neg = (p.max_width_neg + 1).clamp(3, MAX_DBL_FLT_LEN);
-    let pos_base = (p.max_width_pos + 1).clamp(3, MAX_DBL_FLT_LEN);
-    let pos = if p.max_width_pos == 1 {
-        pos_base
-    } else {
-        pos_base.max(4)
-    };
-    Ok((neg, pos))
+fn validate_choice_widths(params: &DeblockFilterChoice) -> Result<(usize, usize)> {
+    check_widths(params.max_width_neg, params.max_width_pos)?;
+    let neg = (params.max_width_neg + 1).clamp(3, MAX_DBL_FLT_LEN);
+    let pos_base = (params.max_width_pos + 1).clamp(3, MAX_DBL_FLT_LEN);
+    Ok((
+        neg,
+        if params.max_width_pos == 1 {
+            pos_base
+        } else {
+            pos_base.max(4)
+        },
+    ))
 }
 
 /// Chooses the AV2 § 7.17.7.2 deblocking filter width from two perpendicular lines.
@@ -217,15 +220,11 @@ pub fn deblock_filter_choice<T: ReconSample>(
     }
     let (neg, pos) = validate_choice_widths(params)?;
     for line in [s, t] {
-        if params.boundary < neg || params.boundary + pos > line.len() {
-            return Err(ReconError::InvalidBounds {
-                context: "DeblockFilterLineTooShort",
-            });
-        }
+        check_strided_bounds(line.len(), params.boundary, neg, pos, 1)?;
     }
     Ok(choice_cascade(params, |offset| {
-        let i = (params.boundary as isize + offset) as usize;
-        (i32::from(s[i].to_u16()), i32::from(t[i].to_u16()))
+        let idx = (params.boundary as isize + offset) as usize;
+        (i32::from(s[idx].to_u16()), i32::from(t[idx].to_u16()))
     }))
 }
 
@@ -245,22 +244,18 @@ pub fn deblock_filter_choice_strided<T: ReconSample>(
     }
     let (neg, pos) = validate_choice_widths(params)?;
     let stride = stride.get();
-    let neg_span = neg.checked_mul(stride);
-    let pos_span = pos.checked_sub(1).and_then(|s| s.checked_mul(stride));
-    for b in [params.boundary, last_boundary] {
-        let ok = neg_span.is_some_and(|s| b >= s)
-            && pos_span
-                .and_then(|s| b.checked_add(s))
-                .is_some_and(|l| l < samples.len());
-        if !ok {
-            return Err(ReconError::InvalidBounds {
-                context: "DeblockFilterLineTooShort",
-            });
-        }
+    for boundary in [params.boundary, last_boundary] {
+        check_strided_bounds(samples.len(), boundary, neg, pos, stride)?;
     }
     Ok(choice_cascade(params, |offset| {
         let dist = offset.unsigned_abs() * stride;
-        let idx = |b| if offset < 0 { b - dist } else { b + dist };
+        let idx = |boundary| {
+            if offset < 0 {
+                boundary - dist
+            } else {
+                boundary + dist
+            }
+        };
         (
             i32::from(samples[idx(params.boundary)].to_u16()),
             i32::from(samples[idx(last_boundary)].to_u16()),
@@ -268,56 +263,55 @@ pub fn deblock_filter_choice_strided<T: ReconSample>(
     }))
 }
 
-fn choice_cascade(p: &DeblockFilterChoice, mut load: impl FnMut(isize) -> (i32, i32)) -> usize {
+fn choice_cascade(
+    params: &DeblockFilterChoice,
+    mut load: impl FnMut(isize) -> (i32, i32),
+) -> usize {
+    let avg = |a: i32, b: i32| (a + b + 1) >> 1;
     let second = |l: (i32, i32), c: (i32, i32), r: (i32, i32)| {
-        ((l.0 - (c.0 << 1) + r.0).abs() + (l.1 - (c.1 << 1) + r.1).abs() + 1) >> 1
+        avg(
+            (l.0 - (c.0 << 1) + r.0).abs(),
+            (l.1 - (c.1 << 1) + r.1).abs(),
+        )
     };
-    let dir = |i: (i32, i32), j: (i32, i32), g: (i32, i32), n: i32| {
-        ((i.0 - j.0 - n * (i.0 - g.0)).abs() + (i.1 - j.1 - n * (i.1 - g.1)).abs() + 1) >> 1
+    let dir = |a: (i32, i32), b: (i32, i32), c: (i32, i32), n: i32| {
+        avg(
+            (a.0 - b.0 - n * (a.0 - c.0)).abs(),
+            (a.1 - b.1 - n * (a.1 - c.1)).abs(),
+        )
     };
-    let (m3, m2, m1) = (load(-3), load(-2), load(-1));
-    let (z, p1, p2) = (load(0), load(1), load(2));
-    let (sd_m2, sd_m1, sd_0, sd_1) = (
-        second(m3, m2, m1),
-        second(m2, m1, z),
-        second(m1, z, p1),
-        second(z, p1, p2),
-    );
-    let outer = sd_m2.max(sd_1);
-    let inner = sd_m1 + sd_0;
-    if outer > p.side_thr {
+    let (m3, m2, m1, z, p1, p2) = (load(-3), load(-2), load(-1), load(0), load(1), load(2));
+    let outer = second(m3, m2, m1).max(second(z, p1, p2));
+    let inner = second(m2, m1, z) + second(m1, z, p1);
+    if outer > params.side_thr {
         return 0;
     }
-    if p.max_width_pos == 1 || outer > (p.side_thr >> 2) || inner > p.q_thr * 4 {
+    if params.max_width_pos == 1 || outer > (params.side_thr >> 2) || inner > params.q_thr * 4 {
         return 1;
     }
-    if outer > (p.side_thr >> 3) || inner > p.q_thr * 3 {
+    let end3 = (params.side_thr * 3) >> 4;
+    if outer > (params.side_thr >> 3)
+        || inner > params.q_thr * 3
+        || (params.max_width_neg > 2 && dir(m1, load(-4), m2, 3) > end3)
+        || dir(z, load(3), p1, 3) > end3
+    {
         return 2;
     }
-    let end3 = (p.side_thr * 3) >> 4;
-    if (p.max_width_neg > 2 && dir(m1, load(-4), m2, 3) > end3) || dir(z, load(3), p1, 3) > end3 {
-        return 2;
-    }
-    if p.max_width_pos == 3 {
-        return 3;
-    }
-    let transition = inner << 4;
-    let mut prev_dist = 3usize;
+    let (transition, mut prev) = (inner << 4, 3usize);
     for dist in [4usize, 6, 8] {
-        if dist > p.max_width_pos {
+        if dist > params.max_width_pos {
             break;
         }
-        let q_thr4 = p.q_thr.saturating_mul(p.q_first[dist - 4]);
-        let end_thr4 = p.side_thr.saturating_mul(dist as i32) >> 4;
+        let end_thr = params.side_thr.saturating_mul(dist as i32) >> 4;
         let d2 = dist.min(7);
-        let d2s = d2 as isize;
-        if transition > q_thr4
-            || (p.max_width_neg >= d2 && dir(m1, load(-d2s - 1), m2, d2 as i32) > end_thr4)
-            || dir(z, load(d2s), p1, d2 as i32) > end_thr4
+        if transition > params.q_thr.saturating_mul(params.q_first[dist - 4])
+            || (params.max_width_neg >= d2
+                && dir(m1, load(-(d2 as isize) - 1), m2, d2 as i32) > end_thr)
+            || dir(z, load(d2 as isize), p1, d2 as i32) > end_thr
         {
-            return prev_dist;
+            return prev;
         }
-        prev_dist = dist;
+        prev = dist;
     }
-    p.max_width_pos
+    params.max_width_pos
 }

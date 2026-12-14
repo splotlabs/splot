@@ -13,8 +13,7 @@ use crate::subpel_mc::tests::{
 };
 use crate::subpel_mc::{InterpolationFilter, portable};
 use crate::{BitDepth, SubpelPredictParams};
-use std::fmt::Debug;
-use std::hint::black_box;
+use std::{fmt::Debug, hint::black_box};
 
 const SIDE: usize = 64;
 const DEPTH: BitDepth = BitDepth::Ten;
@@ -23,13 +22,16 @@ const WORD_GUARD: u16 = u16::MAX;
 const PREP_GUARD: i32 = i32::MIN;
 const SEED: u32 = 0xfe13_1aa0;
 const WEIGHT: i16 = 11;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const BOUNDS: [i32; 4] = [0, 0, SIDE as i32 - 1, SIDE as i32 - 1];
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const CLIP: (i32, u16) = (WEIGHT as i32, MAX);
 
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_word_interpolation() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
-    let isa = backend.kind().as_str();
+    let (backend, isa) = (resolved.backend(), resolved.backend().kind().as_str());
     let mut seed = SEED;
     let input: [u16; SIDE * SIDE] = std::array::from_fn(|i| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -39,110 +41,105 @@ fn kernel_timing_word_interpolation() {
             _ => ((seed >> 16) as u16) & MAX,
         }
     });
-    let fixture = Fixture {
+    let fix = Fixture {
         workload_id: "",
         descriptor: "",
-        input_fingerprint: fingerprint(input.iter().flat_map(|x| x.to_le_bytes())),
+        input_fingerprint: fingerprint(input.iter().flat_map(|v| v.to_le_bytes())),
         requested_policy: policy.as_str(),
         resolved_backend: resolved.name(),
         implementation: "",
-        source: if isa == "fallback" {
-            KernelSource::Scalar
-        } else {
-            KernelSource::GenericSimd(isa)
-        },
+        source: KernelSource::generic(isa),
         production_dispatch: false,
     };
-    let predict_id = format!("subpel.word.predict-staged.{isa}");
-    let pair_id = format!("subpel.word.compound-u16.{isa}");
     register(
         "shared",
-        &fixture,
+        &fix,
         &input,
-        [&predict_id, &pair_id],
-        |block, sink| {
-            portable::predict_staged(backend, block, sink);
-        },
-        |blocks, output, stride, stage| {
-            portable::compound_u16(
-                backend,
-                blocks,
-                i32::from(WEIGHT),
-                MAX,
-                stage,
-                output,
-                stride,
-            );
+        [
+            &format!("subpel.word.predict-staged.{isa}"),
+            &format!("subpel.word.compound-u16.{isa}"),
+        ],
+        |blk, sk| portable::predict_staged(backend, blk, sk),
+        |blks, out, st, stg| {
+            portable::compound_u16(backend, blks, i32::from(WEIGHT), MAX, stg, out, st);
         },
     );
     #[cfg(target_arch = "aarch64")]
-    let native_token = backend.neon_token().map(|token| ("neon", token));
+    let native_tok = backend.neon_token().map(|tok| ("neon", tok));
     #[cfg(target_arch = "x86_64")]
-    let native_token = backend.avx2_token().map(|token| ("avx2", token));
+    let native_tok = backend.avx2_token().map(|tok| ("avx2", tok));
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if let Some((isa, token)) = native_token {
-        let fixture = Fixture {
-            source: KernelSource::NativeSimd(isa),
-            ..fixture
+    if let Some((nisa, tok)) = native_tok {
+        let nfix = Fixture {
+            source: KernelSource::NativeSimd(nisa),
+            ..fix
         };
         register(
-            isa,
-            &fixture,
+            nisa,
+            &nfix,
             &input,
             [
-                &format!("subpel.word.predict-lanes.{isa}"),
-                &format!("subpel.word.compound-cell.{isa}"),
+                &format!("subpel.word.predict-lanes.{nisa}"),
+                &format!("subpel.word.compound-cell.{nisa}"),
             ],
-            |block, sink| {
-                native::predict(token, block, sink);
+            |blk, sk| {
+                native::predict(tok, blk, sk);
             },
-            |blocks, output, stride, _| {
-                native::compound_cell(token, blocks, CLIP, output, stride);
+            |blks, out, st, _| {
+                native::compound_cell(tok, blks, CLIP, out, st);
             },
         );
         register_cell_routes(
-            isa,
-            &fixture,
+            nisa,
+            &nfix,
             &input,
-            |views, windows, output, stride| {
-                native::compound_windows(token, views, windows, [BOUNDS; 2], CLIP, output, stride)
-            },
-            |planes, shape, cells| native::program(token, planes, shape, cells, CLIP),
+            |vs, ws, out, st| native::compound_windows(tok, vs, ws, [BOUNDS; 2], CLIP, out, st),
+            |pls, sh, cells| native::program(tok, pls, sh, cells, CLIP),
         );
     }
 }
 
 fn params(
-    filter: InterpolationFilter,
-    [w, h]: [usize; 2],
-    [x, y]: [i32; 2],
+    flt: InterpolationFilter,
+    [bw, bh]: [usize; 2],
+    [px, py]: [i32; 2],
     [dx, dy]: [i32; 2],
 ) -> SubpelPredictParams {
-    let mut params = full_pel_params(filter, w, h, x, y, SIDE as i32, SIDE as i32);
-    params.start_x += dx;
-    params.start_y += dy;
-    params.bit_depth = DEPTH;
-    params
+    let mut prm = full_pel_params(flt, bw, bh, px, py, SIDE as i32, SIDE as i32);
+    (prm.start_x, prm.start_y, prm.bit_depth) = (prm.start_x + dx, prm.start_y + dy, DEPTH);
+    prm
 }
 
-fn block<'a>(input: &'a [u16], p: &SubpelPredictParams) -> Block<'a, u16> {
-    let limit = SIDE as i32 - 1;
-    let window = Window::new(p.interp, p.w, p.h, pos(p));
-    let origin = window
-        .origin([SIDE, SIDE, SIDE, input.len()], [0, 0, limit, limit])
+fn block<'a>(input: &'a [u16], prm: &SubpelPredictParams) -> Block<'a, u16> {
+    let lim = SIDE as i32 - 1;
+    let win = Window::new(prm.interp, prm.w, prm.h, [prm.start_x, prm.start_y]);
+    let org = win
+        .origin([SIDE, SIDE, SIDE, input.len()], [0, 0, lim, lim])
         .unwrap();
-    window.block(input, SIDE, origin)
+    win.block(input, SIDE, org)
+}
+
+fn prep(input: &[u16], prm: &SubpelPredictParams) -> Vec<i32> {
+    reference_subpel_compound(input, SIDE, SIDE, prm)
+}
+
+fn blend(first: impl Iterator<Item = i32>, second: Vec<i32>) -> Vec<u16> {
+    first
+        .zip(second)
+        .map(|(p0, p1)| blend_compound_average_weighted_sample(p0, p1, DEPTH, WEIGHT))
+        .collect()
 }
 
 fn register(
-    variant: &str,
+    var: &str,
     base: &Fixture<'_>,
     input: &[u16],
-    [predict_id, pair_id]: [&str; 2],
+    [pred_id, pair_id]: [&str; 2],
     mut predict: impl FnMut(&Block<'_, u16>, &mut Sink<'_>),
     mut pair: impl FnMut([&Block<'_, u16>; 2], &mut [u16], usize, &mut [i16]),
 ) {
-    for (direction, shape, filter, phase) in [
+    let pos = |prm: &SubpelPredictParams| [prm.start_x, prm.start_y];
+    for (dir, shape, flt, ph) in [
         (
             "horizontal",
             [4, 8],
@@ -157,35 +154,30 @@ fn register(
             [320, 640],
         ),
     ] {
-        let [w, h] = shape;
-        let p = params(filter, shape, [12, 12], phase);
-        let block = block(input, &p);
-        let workload = format!("subpel/10/{w}x{h}/{direction}/word");
-        let fixture = Fixture {
-            implementation: predict_id,
+        let ([bw, bh], prm) = (shape, params(flt, shape, [12, 12], ph));
+        let (blk, wl) = (
+            block(input, &prm),
+            format!("subpel/10/{bw}x{bh}/{dir}/word"),
+        );
+        let fix = Fixture {
+            implementation: pred_id,
             ..*base
         };
         let first = SubpelPredictParams {
-            start_x: p.start_x + 2048,
-            start_y: p.start_y + 1088,
-            ..p
+            start_x: prm.start_x + 2048,
+            start_y: prm.start_y + 1088,
+            ..prm
         };
-        let positions = [pos(&p)];
-        let input_case = WordCase {
-            variant,
-            workload: &workload,
-            shape,
-            filter,
-        };
-        input_case.check(
+        let case = WordCase(var, &wl, shape, flt);
+        case.check(
             "put",
-            &fixture,
-            &positions,
+            &fix,
+            &[pos(&prm)],
             WORD_GUARD,
             None,
             |output, stride| {
                 predict(
-                    black_box(&block),
+                    black_box(&blk),
                     &mut Sink::PutWide {
                         output,
                         stride,
@@ -193,42 +185,39 @@ fn register(
                     },
                 );
             },
-            || (reference_subpel(input, SIDE, SIDE, &p), ()),
+            || (reference_subpel(input, SIDE, SIDE, &prm), ()),
         );
-        input_case.check(
+        case.check(
             "prep",
-            &fixture,
-            &positions,
+            &fix,
+            &[pos(&prm)],
             PREP_GUARD,
             None,
-            |output, stride| {
-                predict(black_box(&block), &mut Sink::Prep { output, stride });
-            },
-            || (prep(input, &p), ()),
+            |output, stride| predict(black_box(&blk), &mut Sink::Prep { output, stride }),
+            || (prep(input, &prm), ()),
         );
-        let positions = [pos(&first), pos(&p)];
-        if selected_case(&format!("{workload}/average-weighted/{variant}")) {
-            let first = prep(input, &first);
-            let fixture = Fixture {
+        if selected_case(&format!("{wl}/average-weighted/{var}")) {
+            let p0 = prep(input, &first);
+            let afix = Fixture {
                 input_fingerprint: fingerprint(
                     input
                         .iter()
-                        .flat_map(|x| x.to_le_bytes())
-                        .chain(first.iter().flat_map(|x| x.to_le_bytes())),
+                        .flat_map(|v| v.to_le_bytes())
+                        .chain(p0.iter().flat_map(|v| v.to_le_bytes())),
                 ),
-                ..fixture
+                ..fix
             };
-            input_case.check(
+            case.check(
                 "average-weighted",
-                &fixture,
-                &positions,
+                &afix,
+                &[pos(&first), pos(&prm)],
                 WORD_GUARD,
                 Some(WEIGHT),
                 |output, stride| {
                     predict(
-                        black_box(&block),
+                        black_box(&blk),
                         &mut Sink::AverageWide {
-                            pred0: black_box(&first),
+                            pred0: black_box(&p0),
                             forward: i32::from(WEIGHT),
                             output,
                             stride,
@@ -236,241 +225,203 @@ fn register(
                         },
                     );
                 },
-                || (blend(first.iter().copied(), prep(input, &p)), ()),
+                || (blend(p0.iter().copied(), prep(input, &prm)), ()),
             );
         }
     }
-    for (phase, offsets) in [
+    for (ph, offs) in [
         ("integer", [[0, 0]; 2]),
         ("fractional", [[320, 640], [192, 384]]),
     ] {
-        let filter = InterpolationFilter::EightTap;
-        let shape = [8; 2];
-        let left = params(filter, shape, [12, 12], offsets[0]);
-        let right = params(filter, shape, [16, 20], offsets[1]);
-        let blocks = [block(input, &left), block(input, &right)];
-        assert!(blocks.iter().all(|block| is_cell(
-            block.w,
-            block.h,
-            block.horizontal,
-            block.vertical
-        )));
-        let lengths = blocks.each_ref().map(block::stage_needed);
-        let mut stage = vec![0; lengths[0].max(lengths[1])];
-        let workload = format!("subpel/10/8x8/word-compound-cell/{phase}");
-        let fixture = Fixture {
-            implementation: pair_id,
-            ..*base
-        };
-        let input_case = WordCase {
-            variant,
-            workload: &workload,
-            shape,
-            filter,
-        };
-        input_case.check(
+        let (flt, shape) = (InterpolationFilter::EightTap, [8; 2]);
+        let (lhs, rhs) = (
+            params(flt, shape, [12, 12], offs[0]),
+            params(flt, shape, [16, 20], offs[1]),
+        );
+        let blks = [block(input, &lhs), block(input, &rhs)];
+        assert!(
+            blks.iter()
+                .all(|blk| is_cell(blk.w, blk.h, blk.horizontal, blk.vertical))
+        );
+        let lens = blks.each_ref().map(block::stage_needed);
+        let mut stg = vec![0; lens[0].max(lens[1])];
+        let wl = format!("subpel/10/8x8/word-compound-cell/{ph}");
+        WordCase(var, &wl, shape, flt).check(
             "",
-            &fixture,
-            &[pos(&left), pos(&right)],
+            &Fixture {
+                implementation: pair_id,
+                ..*base
+            },
+            &[pos(&lhs), pos(&rhs)],
             WORD_GUARD,
             Some(WEIGHT),
-            |output, stride| {
-                pair(black_box(blocks.each_ref()), output, stride, &mut stage);
-            },
-            || {
-                (
-                    blend(prep(input, &left).into_iter(), prep(input, &right)),
-                    (),
-                )
-            },
+            |out, st| pair(black_box(blks.each_ref()), out, st, &mut stg),
+            || (blend(prep(input, &lhs).into_iter(), prep(input, &rhs)), ()),
         );
     }
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-const BOUNDS: [i32; 4] = [0, 0, SIDE as i32 - 1, SIDE as i32 - 1];
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-const CLIP: (i32, u16) = (WEIGHT as i32, MAX);
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn register_cell_routes(
-    variant: &str,
+    var: &str,
     base: &Fixture<'_>,
     input: &[u16],
     mut window: impl FnMut([&PlaneSlice<'_, u16>; 2], &[Window; 2], &mut [u16], usize) -> bool,
     mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], (usize, usize), &[Cell]) -> Written,
 ) {
-    const SIZE: usize = 8;
-    let filter = InterpolationFilter::EightTap;
+    const SZ: usize = 8;
+    let (flt, pos) = (
+        InterpolationFilter::EightTap,
+        |prm: &SubpelPredictParams| [prm.start_x, prm.start_y],
+    );
     let clamped = [
-        params(filter, [SIZE; 2], [-2, 12], [320, 640]),
-        params(filter, [SIZE; 2], [16, 20], [192, 384]),
+        params(flt, [SZ; 2], [-2, 12], [320, 640]),
+        params(flt, [SZ; 2], [16, 20], [192, 384]),
     ];
     let interior = [
-        params(filter, [SIZE; 2], [8, 12], [576, 384]),
-        params(filter, [SIZE; 2], [16, 20], [128, 512]),
+        params(flt, [SZ; 2], [8, 12], [576, 384]),
+        params(flt, [SZ; 2], [16, 20], [128, 512]),
     ];
     let view = PlaneSlice::from_contiguous(input, SIDE, SIDE).unwrap();
-    let views = [&view; 2];
-    let windows = clamped.map(|p| Window::new(filter, SIZE, SIZE, pos(&p)));
-    assert!(windows[0].origin(view.geometry(), BOUNDS).is_none());
-    assert!(windows[1].origin(view.geometry(), BOUNDS).is_some());
-    let samples = |[left, right]: &[SubpelPredictParams; 2]| {
-        blend(prep(input, left).into_iter(), prep(input, right))
+    let wins = clamped.map(|prm| Window::new(flt, SZ, SZ, pos(&prm)));
+    assert!(
+        wins[0].origin(view.geometry(), BOUNDS).is_none()
+            && wins[1].origin(view.geometry(), BOUNDS).is_some()
+    );
+    let samples = |[lhs, rhs]: &[SubpelPredictParams; 2]| {
+        blend(prep(input, lhs).into_iter(), prep(input, rhs))
     };
-    WordCase {
-        variant,
-        workload: "subpel/10/8x8/word-compound-windows/clamped",
-        shape: [SIZE; 2],
-        filter,
-    }
+    WordCase(
+        var,
+        "subpel/10/8x8/word-compound-windows/clamped",
+        [SZ; 2],
+        flt,
+    )
     .check(
         "",
         &Fixture {
-            implementation: &format!("subpel.word.compound-windows.{variant}"),
+            implementation: &format!("subpel.word.compound-windows.{var}"),
             ..*base
         },
         &clamped.each_ref().map(pos),
         WORD_GUARD,
         Some(WEIGHT),
-        |output, stride| window(views, black_box(&windows), output, stride),
+        |out, st| window([&view; 2], black_box(&wins), out, st),
         || (samples(&clamped), true),
     );
-    let starts = [clamped, interior].map(|pair| pair.each_ref().map(pos));
+    let starts = [clamped, interior].map(|pr| pr.each_ref().map(pos));
     let cells = [
-        ([0, 0], starts[0].map(|start| (start, BOUNDS))),
-        ([0, SIZE as u32], starts[1].map(|start| (start, BOUNDS))),
+        ([0, 0], starts[0].map(|st| (st, BOUNDS))),
+        ([0, SZ as u32], starts[1].map(|st| (st, BOUNDS))),
     ];
-    let shape = (usize::from(filter.pass_index(SIZE as u32)), SIZE);
-    let input_fingerprint = fingerprint(
-        input.iter().flat_map(|x| x.to_le_bytes()).chain(
+    let fp = fingerprint(
+        input.iter().flat_map(|v| v.to_le_bytes()).chain(
             cells
                 .iter()
-                .flat_map(|(position, _)| position.iter().flat_map(|x| x.to_le_bytes())),
+                .flat_map(|(cp, _)| cp.iter().flat_map(|v| v.to_le_bytes())),
         ),
     );
-    WordCase {
-        variant,
-        workload: "subpel/10/16x8/word-compound-program/two-cells",
-        shape: [2 * SIZE, SIZE],
-        filter,
-    }
+    let key = (usize::from(flt.pass_index(SZ as u32)), SZ);
+    WordCase(
+        var,
+        "subpel/10/16x8/word-compound-program/two-cells",
+        [2 * SZ, SZ],
+        flt,
+    )
     .check(
         "",
         &Fixture {
-            implementation: &format!("subpel.word.compound-program.{variant}"),
-            input_fingerprint,
+            implementation: &format!("subpel.word.compound-program.{var}"),
+            input_fingerprint: fp,
             ..*base
         },
         starts.as_flattened(),
         WORD_GUARD,
         Some(WEIGHT),
-        |output, stride| {
+        |out, st| {
             program(
-                &mut [Some((&[view; 2], output, stride)), None],
-                shape,
+                &mut [Some((&[view; 2], out, st)), None],
+                key,
                 black_box(&cells),
             )
         },
         || {
-            let a = samples(&clamped);
-            let b = samples(&interior);
-            let pixels = a
-                .chunks_exact(SIZE)
-                .zip(b.chunks_exact(SIZE))
-                .flat_map(|(a, b)| a.iter().chain(b).copied())
+            let (lhs, rhs) = (samples(&clamped), samples(&interior));
+            let px = lhs
+                .chunks_exact(SZ)
+                .zip(rhs.chunks_exact(SZ))
+                .flat_map(|(r0, r1)| r0.iter().chain(r1).copied())
                 .collect();
-            (pixels, [[3, 0, 0, 0], [0; 4]])
+            (px, [[3, 0, 0, 0], [0; 4]])
         },
     );
 }
 
-fn pos(params: &SubpelPredictParams) -> [i32; 2] {
-    [params.start_x, params.start_y]
-}
-
-fn prep(input: &[u16], params: &SubpelPredictParams) -> Vec<i32> {
-    reference_subpel_compound(input, SIDE, SIDE, params)
-}
-
-fn blend(first: impl Iterator<Item = i32>, second: Vec<i32>) -> Vec<u16> {
-    first
-        .zip(second)
-        .map(|(a, b)| blend_compound_average_weighted_sample(a, b, DEPTH, WEIGHT))
-        .collect()
-}
-
-struct WordCase<'a> {
-    variant: &'a str,
-    workload: &'a str,
-    shape: [usize; 2],
-    filter: InterpolationFilter,
-}
+struct WordCase<'a>(&'a str, &'a str, [usize; 2], InterpolationFilter);
 
 impl WordCase<'_> {
     #[expect(clippy::too_many_arguments)]
     fn check<O: Copy + Eq + Debug + Into<i32>, R: Eq + Debug>(
         &self,
         sink: &str,
-        fixture: &Fixture<'_>,
+        fix: &Fixture<'_>,
         positions: &[[i32; 2]],
         guard: O,
         weight: Option<i16>,
         mut run: impl FnMut(&mut [O], usize) -> R,
         expected: impl FnOnce() -> (Vec<O>, R),
     ) {
-        let workload_with_sink;
-        let workload = if sink.is_empty() {
-            self.workload
+        let wl_buf;
+        let wl = if sink.is_empty() {
+            self.1
         } else {
-            workload_with_sink = format!("{}/{sink}", self.workload);
-            &workload_with_sink
+            wl_buf = format!("{}/{sink}", self.1);
+            &wl_buf
         };
-        let label = format!("{workload}/{}", self.variant);
+        let label = format!("{wl}/{}", self.0);
         if !selected_case(&label) {
             return;
         }
-        let [w, h] = self.shape;
-        let stride = w + 3;
-        let area = h * stride;
-        let weight =
-            weight.map_or_else(String::new, |value| format!(r#","forward_weight":{value}"#));
-        let position_json = match positions {
-            [position] => format!("{position:?}"),
+        let ([bw, bh], st) = (self.2, self.2[0] + 3);
+        let area = bh * st;
+        let wt_s = weight.map_or_else(String::new, |wt| format!(r#","forward_weight":{wt}"#));
+        let pos_s = match positions {
+            [one] => format!("{one:?}"),
             _ => format!("{positions:?}"),
         };
-        let sink_field = if sink.is_empty() {
+        let sk_s = if sink.is_empty() {
             String::new()
         } else {
             format!(r#","sink":"{sink}""#)
         };
-        let fixture = Fixture {
-            workload_id: workload,
-            descriptor: &format!(
-                r#"{{"version":1,"parity":true,"bit_depth":10,"shape":[{w},{h}],"source_shape":[{SIDE},{SIDE}],"source_stride":{SIDE},"filter":"{:?}","positions_q10":{position_json},"destination_stride":{stride},"destination_offset":1,"seed":{SEED},"guard":{},"pixels_per_call":{}{sink_field}{weight}}}"#,
-                self.filter,
-                guard.into(),
-                w * h,
-            ),
-            ..*fixture
+        let desc = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":10,"shape":[{bw},{bh}],"source_shape":[{SIDE},{SIDE}],"source_stride":{SIDE},"filter":"{:?}","positions_q10":{pos_s},"destination_stride":{st},"destination_offset":1,"seed":{SEED},"guard":{},"pixels_per_call":{}{sk_s}{wt_s}}}"#,
+            self.3,
+            guard.into(),
+            bw * bh
+        );
+        let case_fix = Fixture {
+            workload_id: wl,
+            descriptor: &desc,
+            ..*fix
         };
         checked_case(
             &label,
-            &fixture,
+            &case_fix,
             &mut vec![guard; area + 2][..],
-            |dst| run(&mut dst[1..], stride),
-            |dst, result| {
-                let (pixels, expected_result) = expected();
-                assert_eq!(result, expected_result, "{label}: result");
+            |dst| run(&mut dst[1..], st),
+            |dst, res| {
+                let (pixels, exp_res) = expected();
+                assert_eq!(res, exp_res, "{label}: result");
                 let mut dense = pixels.into_iter();
                 assert_eq!(dst[0], guard, "{label}: leading guard");
-                for (i, &actual) in dst[1..].iter().enumerate() {
-                    let expected = if i < area && i % stride < w {
+                for (idx, &act) in dst[1..].iter().enumerate() {
+                    let want = if idx < area && idx % st < bw {
                         dense.next().unwrap()
                     } else {
                         guard
                     };
-                    assert_eq!(actual, expected, "{label}: storage offset {}", i + 1);
+                    assert_eq!(act, want, "{label}: storage offset {}", idx + 1);
                 }
             },
         );

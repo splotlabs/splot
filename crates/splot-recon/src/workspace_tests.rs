@@ -22,134 +22,92 @@ fn info(bd: BitDepth, fmt: PixelFormat, w: usize, h: usize) -> DecodedFrameInfo 
 
 #[test]
 fn workspace_alloc_copy_freeze_and_validation() {
-    let b = crate::test_backend();
+    let (b, y) = (crate::test_backend(), PlaneId::Y);
     let fi = info(BitDepth::Ten, PixelFormat::Yuv420, 16, 16);
     let mut ws = CurrentFrameWorkspace::<u16>::new(fi, 512).unwrap();
     assert_eq!(
-        (
-            ws.plane(PlaneId::Y).unwrap().storage_size(),
-            ws.plane(PlaneId::U).unwrap().storage_size(),
-            ws.plane(PlaneId::V).unwrap().storage_size()
-        ),
-        (sz(16, 16), sz(8, 8), sz(8, 8))
+        [y, PlaneId::U, PlaneId::V].map(|p| ws.plane(p).unwrap().storage_size()),
+        [sz(16, 16), sz(8, 8), sz(8, 8)]
     );
-    let patch: Vec<u16> = (0..16).map(|i| 100 + i).collect();
-    ws.write_rect_with(b, PlaneId::Y, rc(4, 4, 4, 4), &patch, 4)
+    let patch: Vec<u16> = (100..116).collect();
+    ws.write_rect_with(b, y, rc(4, 4, 4, 4), &patch, 4).unwrap();
+    let sample = |ws: &CurrentFrameWorkspace<u16>, x, r| ws.reconstructed_sample(y, x, r).unwrap();
+    assert!((0..16).all(|i| sample(&ws, 4 + i % 4, 4 + i / 4) == 100 + i as u16));
+    let mut rows = ws.rect_rows(y, rc(4, 4, 4, 4)).unwrap();
+    assert_eq!(rows.next(), Some(&[100, 101, 102, 103][..]));
+    assert_eq!(rows.nth(2), Some(&[112, 113, 114, 115][..]));
+    ws.copy_rect_within_plane(y, rc(4, 4, 4, 4), rc(6, 6, 4, 4))
         .unwrap();
-    assert!((0..16).all(|i| {
-        ws.reconstructed_sample(PlaneId::Y, 4 + i % 4, 4 + i / 4)
-            .unwrap()
-            == 100 + i as u16
-    }));
-    let rows: Vec<_> = ws
-        .rect_rows(PlaneId::Y, rc(4, 4, 4, 4))
-        .unwrap()
-        .map(<[u16]>::to_vec)
-        .collect();
-    assert_eq!(
-        (rows[0].as_slice(), rows[3].as_slice()),
-        (&[100, 101, 102, 103][..], &[112, 113, 114, 115][..])
-    );
-    ws.copy_rect_within_plane(PlaneId::Y, rc(4, 4, 4, 4), rc(6, 6, 4, 4))
-        .unwrap();
-    assert_eq!(
-        (
-            ws.reconstructed_sample(PlaneId::Y, 6, 6).unwrap(),
-            ws.reconstructed_sample(PlaneId::Y, 9, 9).unwrap()
-        ),
-        (100, 115)
-    );
+    assert_eq!((sample(&ws, 6, 6), sample(&ws, 9, 9)), (100, 115));
     let frame = ws.freeze().unwrap();
     assert_eq!(
         (frame.y().storage_size(), frame.u().unwrap().storage_size()),
         (sz(16, 16), sz(8, 8))
     );
 
-    let mut ws8 =
-        CurrentFrameWorkspace::<u8>::new(info(BitDepth::Eight, PixelFormat::Monochrome, 8, 8), 128)
-            .unwrap();
-    assert!(matches!(
-        ws8.plane(PlaneId::U),
-        Err(ReconError::MissingChromaPlane { plane: PlaneId::U })
-    ));
-    assert!(matches!(
-        ws8.reconstructed_sample(PlaneId::Y, 8, 0),
-        Err(ReconError::WorkspaceRectOutOfBounds { .. })
-    ));
-    assert!(matches!(
-        ws8.write_rect_with(b, PlaneId::Y, rc(0, 0, 4, 4), &[0; 16], 3),
-        Err(ReconError::StrideTooSmall { .. })
-    ));
-    assert!(matches!(
-        ws8.write_rect_with(b, PlaneId::Y, rc(0, 0, 4, 4), &[0; 8], 4),
-        Err(ReconError::BufferLengthMismatch { .. })
-    ));
-    assert!(matches!(
-        ws8.copy_rect_within_plane(PlaneId::Y, rc(0, 0, 4, 4), rc(0, 0, 2, 2)),
-        Err(ReconError::InvalidBounds { .. })
-    ));
-    assert!(matches!(
-        ws8.take_intra_prediction_buffer(
-            IntraPredictionScratchBuffer::Primary,
-            PlaneId::Y,
-            65 * 65
-        ),
-        Err(ReconError::InvalidBounds { .. })
-    ));
+    let fi8 = info(BitDepth::Eight, PixelFormat::Monochrome, 8, 8);
     let fi10 = info(BitDepth::Ten, PixelFormat::Monochrome, 8, 8);
+    let mut w8 = CurrentFrameWorkspace::<u8>::new(fi8, 128).unwrap();
+    let mut w10 = CurrentFrameWorkspace::<u16>::new(fi10, 0).unwrap();
+    let errs = [
+        w8.plane(PlaneId::U).unwrap_err(),
+        w8.reconstructed_sample(y, 8, 0).unwrap_err(),
+        w8.write_rect_with(b, y, rc(0, 0, 4, 4), &[0; 16], 3)
+            .unwrap_err(),
+        w8.write_rect_with(b, y, rc(0, 0, 4, 4), &[0; 8], 4)
+            .unwrap_err(),
+        w8.copy_rect_within_plane(y, rc(0, 0, 4, 4), rc(0, 0, 2, 2))
+            .unwrap_err(),
+        w8.take_intra_prediction_buffer(IntraPredictionScratchBuffer::Primary, y, 65 * 65)
+            .unwrap_err(),
+        CurrentFrameWorkspace::<u8>::new(fi10, 0).unwrap_err(),
+        w10.write_rect_with(b, y, rc(0, 0, 2, 2), &[0, 0, 1024, 0], 2)
+            .unwrap_err(),
+    ];
     assert!(matches!(
-        CurrentFrameWorkspace::<u8>::new(fi10, 0),
-        Err(ReconError::SampleTypeUnsupportedBitDepth { .. })
-    ));
-    let mut ws10 = CurrentFrameWorkspace::<u16>::new(fi10, 0).unwrap();
-    assert!(matches!(
-        ws10.write_rect_with(b, PlaneId::Y, rc(0, 0, 2, 2), &[0, 0, 1024, 0], 2),
-        Err(ReconError::SampleOutOfRange { .. })
+        errs,
+        [
+            ReconError::MissingChromaPlane { plane: PlaneId::U },
+            ReconError::WorkspaceRectOutOfBounds { .. },
+            ReconError::StrideTooSmall { .. },
+            ReconError::BufferLengthMismatch { .. },
+            ReconError::InvalidBounds { .. },
+            ReconError::InvalidBounds { .. },
+            ReconError::SampleTypeUnsupportedBitDepth { .. },
+            ReconError::SampleOutOfRange { .. },
+        ]
     ));
 }
 
 #[test]
 fn clipped_residuals_surfaces_bands_and_packed_publish() {
     fn check_res<T: ReconSample>(bd: BitDepth, base: u16) {
-        let max = i32::from(bd.max_sample());
-        let res_at = |r: usize, c: usize| (r as i32 * 7 + c as i32 * 3) % 41 - 20;
+        let (max, be, py) = (
+            i32::from(bd.max_sample()),
+            crate::test_backend(),
+            PlaneId::Y,
+        );
+        let res_at = |row: usize, col: usize| (row as i32 * 7 + col as i32 * 3) % 41 - 20;
         for (frame, log2, adj) in [(12, 4, false), (20, 5, false), (40, 6, true)] {
-            let mut ws = CurrentFrameWorkspace::<T>::new(
-                info(bd, PixelFormat::Monochrome, frame, frame),
-                T::try_from_u16(base).unwrap(),
-            )
-            .unwrap();
-            let side = 1usize << log2;
-            let src = if adj { side / 2 } else { side };
+            let fi = info(bd, PixelFormat::Monochrome, frame, frame);
+            let mut ws =
+                CurrentFrameWorkspace::<T>::new(fi, T::try_from_u16(base).unwrap()).unwrap();
+            let src = (1usize << log2) >> usize::from(adj);
             let res: Vec<i32> = (0..src * src).map(|i| res_at(i / src, i % src)).collect();
-            let mut s = CurrentFrameSurface::Frame(&mut ws);
-            if adj {
-                s.add_adjusted_residual_rect_block_with(
-                    crate::test_backend(),
-                    PlaneId::Y,
-                    0,
-                    0,
-                    block(log2, log2),
-                    &res,
-                )
-                .unwrap();
+            let mut surf = CurrentFrameSurface::Frame(&mut ws);
+            let op = if adj {
+                CurrentFrameSurface::add_adjusted_residual_rect_block_with
             } else {
-                s.add_residual_rect_block_with(
-                    crate::test_backend(),
-                    PlaneId::Y,
-                    0,
-                    0,
-                    block(log2, log2),
-                    &res,
-                )
-                .unwrap();
-            }
-            for r in 0..frame {
-                for c in 0..frame {
-                    let (sr, sc) = if adj { (r / 2, c / 2) } else { (r, c) };
+                CurrentFrameSurface::add_residual_rect_block_with
+            };
+            op(&mut surf, be, py, 0, 0, block(log2, log2), &res).unwrap();
+            for row in 0..frame {
+                for col in 0..frame {
+                    let (sr, sc) = if adj { (row / 2, col / 2) } else { (row, col) };
+                    let want = (i32::from(base) + res_at(sr, sc)).clamp(0, max) as u16;
                     assert_eq!(
-                        ws.reconstructed_sample(PlaneId::Y, c, r).unwrap().to_u16(),
-                        (i32::from(base) + res_at(sr, sc)).clamp(0, max) as u16
+                        ws.reconstructed_sample(py, col, row).unwrap().to_u16(),
+                        want
                     );
                 }
             }
@@ -158,16 +116,18 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
     check_res::<u8>(BitDepth::Eight, 128);
     check_res::<u16>(BitDepth::Ten, 512);
 
-    let b = crate::test_backend();
+    let (be, ks, py) = (
+        crate::test_backend(),
+        crate::KernelSelection::default(),
+        PlaneId::Y,
+    );
     let fi = info(BitDepth::Eight, PixelFormat::Yuv420, 16, 16);
-    let ks = crate::KernelSelection::default();
     let orig = rc(0, 0, 4, 4);
     let mut owned = OwnedFrameRect::<u8>::new(fi, ks, orig, 7).unwrap();
     for rect in [rc(20, 0, 4, 4), rc(0, 20, 4, 4)] {
-        for err in [
-            owned.reshape(fi, ks, rect),
-            CurrentFrameRect::<u8>::from_bands(fi, ks, rect, [None, None, None]).map(drop),
-        ] {
+        let e1 = owned.reshape(fi, ks, rect);
+        let e2 = CurrentFrameRect::<u8>::from_bands(fi, ks, rect, [None, None, None]).map(drop);
+        for err in [e1, e2] {
             assert!(matches!(
                 err,
                 Err(ReconError::WorkspaceRectOutOfBounds {
@@ -181,44 +141,42 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
 
     let mut ws = CurrentFrameWorkspace::<u8>::new(fi, 10).unwrap();
     let mut surf = CurrentFrameSurface::Frame(&mut ws);
-    surf.write_u16_rect_with(b, PlaneId::Y, rc(0, 0, 4, 4), &[20; 16], 4)
+    surf.write_u16_rect_with(be, py, orig, &[20; 16], 4)
         .unwrap();
-    surf.add_residual_rect_block_with(b, PlaneId::Y, 0, 0, block(2, 2), &[5; 16])
+    surf.add_residual_rect_block_with(be, py, 0, 0, block(2, 2), &[5; 16])
         .unwrap();
-    surf.add_constant_residual_rect_block_with(b, PlaneId::Y, 0, 0, block(2, 2), -3)
+    surf.add_constant_residual_rect_block_with(be, py, 0, 0, block(2, 2), -3)
         .unwrap();
-    assert_eq!(ws.reconstructed_sample(PlaneId::Y, 0, 0).unwrap(), 22);
+    assert_eq!(ws.reconstructed_sample(py, 0, 0).unwrap(), 22);
 
     let mut owned = OwnedFrameRect::<u8>::new(fi, ks, rc(0, 0, 8, 8), 7).unwrap();
     let mut surf = CurrentFrameSurface::OwnedRect(&mut owned);
-    surf.write_rect_with(b, PlaneId::Y, rc(0, 0, 4, 4), &[50; 16], 4)
-        .unwrap();
-    surf.add_residual_rect_block_with(b, PlaneId::Y, 0, 0, block(2, 2), &[10; 16])
+    surf.write_rect_with(be, py, orig, &[50; 16], 4).unwrap();
+    surf.add_residual_rect_block_with(be, py, 0, 0, block(2, 2), &[10; 16])
         .unwrap();
     assert_eq!(
-        surf.rect_rows(PlaneId::Y, rc(0, 0, 4, 1)).unwrap().next(),
+        surf.rect_rows(py, rc(0, 0, 4, 1)).unwrap().next(),
         Some(&[60u8; 4][..])
     );
     owned.publish_into(&mut ws).unwrap();
-    assert_eq!(ws.reconstructed_sample(PlaneId::Y, 0, 0).unwrap(), 60);
     owned.reshape(fi, ks, rc(8, 8, 8, 8)).unwrap();
     owned.fill(99);
     owned.publish_into(&mut ws).unwrap();
-    assert_eq!(ws.reconstructed_sample(PlaneId::Y, 8, 8).unwrap(), 99);
+    assert_eq!(ws.reconstructed_sample(py, 0, 0).unwrap(), 60);
+    assert_eq!(ws.reconstructed_sample(py, 8, 8).unwrap(), 99);
 
     let (mut yb, mut ub, mut vb) = (vec![0u8; 128], vec![0u8; 32], vec![0u8; 32]);
-    let mut rt = CurrentFrameRect::from_bands(
-        fi,
-        ks,
-        rc(0, 8, 16, 8),
-        [Some((&mut yb, 16)), Some((&mut ub, 8)), Some((&mut vb, 8))],
-    )
-    .unwrap();
+    let bands = [
+        Some((&mut yb[..], 16)),
+        Some((&mut ub[..], 8)),
+        Some((&mut vb[..], 8)),
+    ];
+    let mut rt = CurrentFrameRect::from_bands(fi, ks, rc(0, 8, 16, 8), bands).unwrap();
     let mut surf = CurrentFrameSurface::Rect(&mut rt);
-    surf.write_rect_with(b, PlaneId::Y, rc(0, 8, 4, 4), &[33; 16], 4)
+    surf.write_rect_with(be, py, rc(0, 8, 4, 4), &[33; 16], 4)
         .unwrap();
     assert!(matches!(
-        surf.write_rect_with(b, PlaneId::Y, rc(0, 0, 4, 4), &[1; 16], 4),
+        surf.write_rect_with(be, py, orig, &[1; 16], 4),
         Err(ReconError::InvalidBounds { .. })
     ));
     assert_eq!(yb[0], 33);
@@ -230,90 +188,67 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
             .is_err()
     );
     let mut ws = CurrentFrameWorkspace::<u8>::new(fi, 42).unwrap();
-    let edges = ws
-        .intra_dc_edges_for_rect(PlaneId::Y, 4, 4, block(2, 2))
-        .unwrap();
-    let corner = ws
-        .intra_dc_edges_for_rect(PlaneId::Y, 0, 0, block(2, 2))
-        .unwrap();
+    let edg = ws.intra_dc_edges_for_rect(py, 4, 4, block(2, 2)).unwrap();
+    let crn = ws.intra_dc_edges_for_rect(py, 0, 0, block(2, 2)).unwrap();
     assert_eq!(
-        (
-            edges.left_samples(),
-            edges.above_samples(),
-            corner.left_samples(),
-            corner.above_samples()
-        ),
-        (Some(&[42u8; 4][..]), Some(&[42u8; 4][..]), None, None)
+        (edg.left_samples(), edg.above_samples()),
+        (Some(&[42u8; 4][..]), Some(&[42u8; 4][..]))
     );
+    assert_eq!((crn.left_samples(), crn.above_samples()), (None, None));
     let mut sc = IntraPredictionScratch::with_capacity(64);
     let buf = sc
-        .take_buffer(IntraPredictionScratchBuffer::Primary, PlaneId::Y, 16)
+        .take_buffer(IntraPredictionScratchBuffer::Primary, py, 16)
         .unwrap();
     assert_eq!(buf.len(), 16);
     sc.recycle_buffer(IntraPredictionScratchBuffer::Primary, buf);
     ws.swap_intra_prediction_scratch(&mut sc);
     let mut rec = ws.freeze_in_place_clamped().unwrap().into_plane_samples();
-    let mut ws2 =
+    let mut w2 =
         CurrentFrameWorkspace::<u8>::new_recycled_for_frame(fi, ks, &mut rec, true).unwrap();
-    assert_eq!(ws2.plane(PlaneId::Y).unwrap().storage_size(), sz(16, 16));
-    ws2.fill_rect(PlaneId::Y, rc(0, 0, 16, 16), 10).unwrap();
-    ws2.set_reconstructed_sample(PlaneId::Y, 0, 0, 99).unwrap();
-    let f2 = ws2.freeze_in_place_clamped_with_borders(false).unwrap();
+    w2.fill_rect(py, rc(0, 0, 16, 16), 10).unwrap();
+    w2.set_reconstructed_sample(py, 0, 0, 99).unwrap();
+    let f2 = w2.freeze_in_place_clamped_with_borders(false).unwrap();
     let pb = crate::PLANE_BORDER as u16;
-    assert_eq!(
-        (
-            f2.y().as_plane_ref().borders(),
-            f2.y().as_plane_ref().samples()[0]
-        ),
-        ((pb, pb, pb), 99)
-    );
-    assert_eq!(f2.into_plane_samples().take(PlaneId::Y)[0], 99);
+    assert_eq!(f2.y().as_plane_ref().borders(), (pb, pb, pb));
+    assert_eq!(f2.y().as_plane_ref().samples()[0], 99);
+    assert_eq!(f2.into_plane_samples().take(py)[0], 99);
 
     let fi288 = info(BitDepth::Ten, PixelFormat::Yuv420, 288, 16);
-    for width in [32, 64, 128, 256, 268] {
-        let rect = rc(8, 4, width, 8);
+    for wid in [32, 64, 128, 256, 268] {
+        let rect = rc(8, 4, wid, 8);
         let mut ws = CurrentFrameWorkspace::<u16>::new(fi288, 0).unwrap();
         let mut owned = OwnedFrameRect::new(fi288, ks, rect, 9).unwrap();
-        let samples: Vec<_> = (0..width * 8).map(|i| (i % 1023 + 1) as u16).collect();
-        let mut surface = CurrentFrameSurface::OwnedRect(&mut owned);
-        surface
-            .write_rect_with(b, PlaneId::Y, rect, &samples, width)
-            .unwrap();
-        let chroma = rc(4, 2, width / 2, 4);
-        let planes = [(PlaneId::U, 31), (PlaneId::V, 83)];
-        for (plane, value) in planes {
+        let samples: Vec<_> = (0..wid * 8).map(|i| (i % 1023 + 1) as u16).collect();
+        let mut surf = CurrentFrameSurface::OwnedRect(&mut owned);
+        surf.write_rect_with(be, py, rect, &samples, wid).unwrap();
+        let chroma = rc(4, 2, wid / 2, 4);
+        for (plane, val) in [(PlaneId::U, 31), (PlaneId::V, 83)] {
             assert!(
-                surface
-                    .rect_rows(plane, chroma)
+                surf.rect_rows(plane, chroma)
                     .unwrap()
                     .flatten()
-                    .all(|&v| v == 9)
+                    .all(|&x| x == 9)
             );
-            surface
-                .write_rect_with(b, plane, chroma, &vec![value; width * 2], width / 2)
+            surf.write_rect_with(be, plane, chroma, &vec![val; wid * 2], wid / 2)
                 .unwrap();
         }
         owned.publish_into(&mut ws).unwrap();
-        for (plane, value) in planes {
-            assert_eq!(ws.reconstructed_sample(plane, 4, 2).unwrap(), value);
-            assert_eq!(ws.reconstructed_sample(plane, 5, 3).unwrap(), value);
+        for (plane, val) in [(PlaneId::U, 31), (PlaneId::V, 83)] {
+            let at = |x, r| ws.reconstructed_sample(plane, x, r).unwrap();
             assert_eq!(
-                ws.reconstructed_sample(plane, 3 + width / 2, 5).unwrap(),
-                value
+                [at(4, 2), at(3 + wid / 2, 5), at(4 + wid / 2, 5)],
+                [val, val, 0]
             );
-            assert_eq!(ws.reconstructed_sample(plane, 4 + width / 2, 5).unwrap(), 0);
         }
-        for (r, exp) in samples.chunks_exact(width).enumerate() {
+        for (row, exp) in samples.chunks_exact(wid).enumerate() {
             assert!(
                 exp.iter()
                     .enumerate()
-                    .all(|(c, &s)| ws.reconstructed_sample(PlaneId::Y, c + 8, r + 4).unwrap() == s)
+                    .all(
+                        |(col, &val)| ws.reconstructed_sample(py, col + 8, row + 4).unwrap() == val
+                    )
             );
-            assert_eq!(
-                ws.reconstructed_sample(PlaneId::Y, width + 8, r + 4)
-                    .unwrap(),
-                0
-            );
+            assert_eq!(ws.reconstructed_sample(py, wid + 8, row + 4).unwrap(), 0);
         }
     }
 }

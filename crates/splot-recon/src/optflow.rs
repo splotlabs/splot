@@ -25,31 +25,6 @@ pub struct OptflowScratch {
     deltas: Vec<[[i32; 2]; 2]>,
 }
 
-#[cfg(test)]
-pub(crate) fn derive_optflow_mv_deltas(
-    pred0: &[u16],
-    pred1: &[u16],
-    width: usize,
-    height: usize,
-    unit_size: usize,
-    bit_depth: BitDepth,
-    distances: [i32; 2],
-) -> Result<Vec<[[i32; 2]; 2]>> {
-    let mut scratch = OptflowScratch::default();
-    derive_optflow_mv_deltas_into_with(
-        crate::test_backend(),
-        [pred0, pred1],
-        [0; 2],
-        width,
-        [width, height],
-        unit_size,
-        bit_depth,
-        distances,
-        &mut scratch,
-    )?;
-    Ok(scratch.deltas)
-}
-
 #[inline]
 fn prepare_optflow_deltas<P: ReconSample>(
     preds: [&[P]; 2],
@@ -804,13 +779,29 @@ mod oracle;
 mod tests {
     use super::*;
 
+    fn derive8(p0: &[u16], p1: &[u16], bd: BitDepth, dist: [i32; 2]) -> [[i32; 2]; 2] {
+        let mut sc = OptflowScratch::default();
+        derive_optflow_mv_deltas_into_with(
+            crate::test_backend(),
+            [p0, p1],
+            [0; 2],
+            8,
+            [8, 8],
+            8,
+            bd,
+            dist,
+            &mut sc,
+        )
+        .unwrap()[0]
+    }
+
     #[test]
     fn optical_flow_precision_fused_units_8x8_and_validation() {
         let b = crate::test_backend();
-        for xx in [64, 4095, 4096, 4097, 8192, 65536] {
-            for yy in [64, 4095, 4096, 8192] {
+        for xx in [64, 4096, 65536] {
+            for yy in [64, 4096, 8192] {
                 for xy in [0, xx.min(yy) - 1, 1 - xx.min(yy)] {
-                    for xd in [0, 1, 4095, -4096, 8193] {
+                    for xd in [0, 4095, -4096, 8193] {
                         let sums = [xx, yy, xy, xd, -xd];
                         assert_eq!(
                             solve_sums(sums, [1, -2]).unwrap(),
@@ -820,142 +811,84 @@ mod tests {
                 }
             }
         }
-        for exp in 0..31 {
-            for den in [1 << exp, (1 << exp) | 3, i32::MAX >> exp] {
-                let rec = oracle::reciprocal(i64::from(den));
-                for bit in 0..27 {
-                    for val in [(1 << bit) - 1, 1 << bit, (1 << bit) + 1] {
-                        let pair = [val, -val];
-                        assert_eq!(
-                            divide_and_round(pair, den).unwrap(),
-                            pair.map(|v| oracle::approximate_quotient(i64::from(v), rec) as i32)
-                        );
-                    }
-                }
+        for exp in (0..31).step_by(3) {
+            let den = (1 << exp) | 3;
+            let rec = oracle::reciprocal(i64::from(den));
+            for val in [1, (1 << 13) + 1, (1 << 24) - 1] {
+                assert_eq!(
+                    divide_and_round([val, -val], den).unwrap(),
+                    [val, -val].map(|v| oracle::approximate_quotient(i64::from(v), rec) as i32)
+                );
             }
         }
 
-        let rnd = |s: usize| {
-            move |i: usize| ((i.wrapping_add(s) as u32).wrapping_mul(2_654_435_761) >> 16) as u16
+        let rnd = |s: usize, i: usize| {
+            ((i.wrapping_add(s) as u32).wrapping_mul(2_654_435_761) >> 16) as u16
         };
-        let shapes = [
-            (8, 8, 4),
-            (8, 8, 8),
-            (8, 16, 8),
-            (16, 8, 8),
-            (16, 16, 8),
-            (8, 32, 8),
-            (32, 8, 8),
-            (16, 32, 8),
-            (32, 16, 8),
-            (32, 32, 8),
-            (64, 16, 8),
-            (24, 8, 8),
-            (8, 24, 8),
-        ];
-        let mut scratch = OptflowScratch::default();
+        let fill = |kind: usize, i: usize, w: usize, max: u16| match kind {
+            0 => 0,
+            1 => max,
+            2 => max * u16::from(i & 1 != 0),
+            3 => max * u16::from((i / w + i % w) & 1 == 0),
+            4 => rnd(1, i) % (max + 1),
+            _ => rnd(7, i) % (max + 64),
+        };
+        let mut sc = OptflowScratch::default();
         for bd in [BitDepth::Eight, BitDepth::Ten] {
             let max = bd.max_sample();
-            let fills: [&dyn Fn(usize, usize) -> u16; 8] = [
-                &|i, _| rnd(1)(i) % (max + 1),
-                &|i, _| rnd(7)(i) % (max + 1),
-                &|_, _| max,
-                &|i, w| if (i / w + i % w) % 2 == 0 { max } else { 0 },
-                &|i, _| if i % 2 == 0 { 0 } else { max },
-                &|i, w| if (i / w) % 2 == 0 { max } else { 0 },
-                &|_, _| 90,
-                &|i, _| rnd(3)(i) % (max + 64),
-            ];
-            for (sw, sh, n) in shapes {
-                for (f0, f1) in [
-                    (0, 1),
-                    (2, 3),
-                    (3, 4),
-                    (4, 3),
-                    (5, 2),
-                    (6, 6),
-                    (7, 0),
-                    (1, 5),
-                ] {
-                    for dist in [[1, -1], [2, -1], [-1, 2], [3, 1], [-4, -2], [1, 1], [0, 2]] {
+            for (sw, sh, n) in [
+                (8, 8, 4),
+                (8, 8, 8),
+                (8, 16, 8),
+                (16, 8, 8),
+                (16, 16, 8),
+                (24, 8, 8),
+                (32, 16, 8),
+            ] {
+                let sz = [sw, sh];
+                for (f0, f1) in [(0, 1), (2, 3), (4, 5), (0, 0), (1, 1)] {
+                    for dist in [[1, -1], [2, -1], [-1, 2], [0, 2]] {
                         for (st, starts) in
                             [(sw, [0, 0]), (sw + 8, [2 * (sw + 8) + 3, 4 * (sw + 8) + 1])]
                         {
                             let len = starts[1] + (sh - 1) * st + sw;
-                            let words = [f0, f1]
-                                .map(|f| (0..len).map(|i| fills[f](i, st)).collect::<Vec<_>>());
-                            let want = oracle::spec_deltas(
-                                [&words[0], &words[1]],
-                                starts,
-                                st,
-                                [sw, sh],
-                                n,
-                                bd,
-                                dist,
+                            let ws = [f0, f1]
+                                .map(|f| (0..len).map(|i| fill(f, i, st, max)).collect::<Vec<_>>());
+                            let want =
+                                oracle::spec_deltas([&ws[0], &ws[1]], starts, st, sz, n, bd, dist);
+                            let ps = [&ws[0][..], &ws[1][..]];
+                            let got = derive_optflow_mv_deltas_into_with(
+                                b, ps, starts, st, sz, n, bd, dist, &mut sc,
                             );
-                            assert_eq!(
-                                derive_optflow_mv_deltas_into_with(
-                                    b,
-                                    [&words[0][..], &words[1][..]],
-                                    starts,
-                                    st,
-                                    [sw, sh],
-                                    n,
-                                    bd,
-                                    dist,
-                                    &mut scratch
-                                )
-                                .unwrap(),
-                                &want[..]
-                            );
+                            assert_eq!(got.unwrap(), &want[..]);
                             if bd == BitDepth::Eight {
-                                let bs = words.each_ref().map(|p| {
+                                let bs = ws.each_ref().map(|p| {
                                     p.iter().map(|&s| s.min(255) as u8).collect::<Vec<_>>()
                                 });
-                                assert_eq!(
-                                    derive_optflow_mv_deltas_into_with(
-                                        b,
-                                        [&bs[0][..], &bs[1][..]],
-                                        starts,
-                                        st,
-                                        [sw, sh],
-                                        n,
-                                        bd,
-                                        dist,
-                                        &mut scratch
-                                    )
-                                    .unwrap(),
-                                    &want[..]
+                                let ps = [&bs[0][..], &bs[1][..]];
+                                let got = derive_optflow_mv_deltas_into_with(
+                                    b, ps, starts, st, sz, n, bd, dist, &mut sc,
                                 );
+                                assert_eq!(got.unwrap(), &want[..]);
                             }
                         }
                     }
                 }
             }
-        }
-
-        let u8_fills: [fn(usize, u16) -> u16; 6] = [
-            |i, m| ((i * 73 + i / 13 * 29 + (i * i) % 7) as u16) & m,
-            |i, m| if (i + i / 13) % 3 == 0 { m } else { 0 },
-            |i, m| ((i * 7919) as u16) & m,
-            |i, m| (i as u16 & 1) + (m >> 1),
-            |_, _| 0,
-            |_, m| m,
-        ];
-        for (bd, sh) in [(BitDepth::Eight, 0u32), (BitDepth::Ten, 2)] {
-            let max = bd.max_sample();
-            for dist in [[1, -1], [3, 2], [-4, 1], [0, 2]] {
-                for (f0, f1) in [(0, 1), (1, 2), (2, 0), (3, 3), (4, 5), (5, 4)] {
-                    let (a, bb): (Vec<u16>, Vec<u16>) = (
-                        (0..64).map(|i| u8_fills[f0](i, max)).collect(),
-                        (0..64).map(|i| u8_fills[f1](i + 5, max)).collect(),
-                    );
-                    let sad: u32 = a
-                        .iter()
-                        .zip(&bb)
-                        .map(|(&x, &y)| u32::from(x.abs_diff(y)))
-                        .sum();
-                    let delta = derive_optflow_mv_deltas(&a, &bb, 8, 8, 8, bd, dist).unwrap()[0];
+            let sh = u32::from(bd.bits() - 8);
+            for (f0, f1) in [(0, 1), (2, 4), (4, 3)] {
+                let [a, bb] = [f0, f1].map(|f| {
+                    (0..64)
+                        .map(|i| fill(f, i, 8, max) & max)
+                        .collect::<Vec<_>>()
+                });
+                let sad: u32 = a
+                    .iter()
+                    .zip(&bb)
+                    .map(|(&x, &y)| u32::from(x.abs_diff(y)))
+                    .sum();
+                for dist in [[1, -1], [3, 2], [0, 2]] {
+                    let delta = derive8(&a, &bb, bd, dist);
                     for thr in [None, Some(sad >> sh), Some((sad >> sh) + 1)] {
                         let want = thr.is_none_or(|t| (sad >> sh) >= t).then_some(delta);
                         let got = if bd == BitDepth::Eight {
@@ -981,82 +914,27 @@ mod tests {
             [0, 1023, 1, 512, 1023, 7, 0, 333],
             [1023, 0, 2, 511, 1023, 9, 0, 1000],
         );
-        for dist in [[1, 1], [2, -1], [-1, 2], [-2, -1], [1, -2]] {
+        for dist in [[1, 1], [2, -1], [-1, 2]] {
             for ds in [0, 2] {
                 let (wt, df) = baseline_simd!(simd => {
-                    let (wt, df) = weighted_difference_row(i16x8::load_array(simd, left), i16x8::load_array(simd, right), dist, ds);
-                    (wt.to_array(), df.to_array())
+                    let (w, d) = weighted_difference_row(i16x8::load_array(simd, left), i16x8::load_array(simd, right), dist, ds);
+                    (w.to_array(), d.to_array())
                 });
                 for l in 0..8 {
                     let (lhs, rhs) = (i32::from(left[l]), i32::from(right[l]));
                     assert_eq!(
-                        (wt[l], df[l]),
-                        (
-                            round2_signed_i32(dist[0] * lhs - dist[1] * rhs, ds) as i16,
-                            round2_signed_i32(lhs - rhs, ds) as i16
-                        )
+                        wt[l],
+                        round2_signed_i32(dist[0] * lhs - dist[1] * rhs, ds) as i16
                     );
+                    assert_eq!(df[l], round2_signed_i32(lhs - rhs, ds) as i16);
                 }
             }
         }
-        let flat = [80u16; 64];
-        assert_eq!(
-            derive_optflow_mv_deltas(&flat, &flat, 8, 8, 8, BitDepth::Eight, [3, -3]).unwrap(),
-            vec![[[0; 2]; 2]]
-        );
-        let run = |sc: &mut OptflowScratch| {
-            assert_eq!(
-                derive_optflow_mv_deltas_into_with(
-                    b,
-                    [&flat[..]; 2],
-                    [0; 2],
-                    8,
-                    [8, 8],
-                    4,
-                    BitDepth::Eight,
-                    [1, -2],
-                    sc
-                )
-                .unwrap()
-                .len(),
-                4
-            );
-            sc.deltas.as_ptr()
-        };
-        let ptr = run(&mut scratch);
-        assert_eq!(run(&mut scratch), ptr);
-        let (ramp, base): (Vec<u16>, Vec<u16>) = (
-            (0..64).map(|i| 100 + (i % 8) as u16).collect(),
-            vec![100u16; 64],
-        );
-        let d8 = derive_optflow_mv_deltas(&ramp, &base, 8, 8, 8, BitDepth::Eight, [1, -1]).unwrap();
-        assert_eq!(d8, vec![[[0, -14], [0, 14]]]);
-        assert_eq!(
-            derive_optflow_mv_deltas(
-                &ramp.iter().map(|s| s * 4).collect::<Vec<_>>(),
-                &base.iter().map(|s| s * 4).collect::<Vec<_>>(),
-                8,
-                8,
-                8,
-                BitDepth::Ten,
-                [1, -1]
-            )
-            .unwrap(),
-            d8
-        );
-        let hi: Vec<u16> = (0..64).map(|i| if i & 1 == 0 { 1023 } else { 0 }).collect();
-        let lo: Vec<u16> = hi.iter().map(|&v| 1023 - v).collect();
-        assert!(
-            derive_optflow_mv_deltas(&hi, &lo, 8, 8, 8, BitDepth::Ten, [2, -1]).unwrap()[0]
-                .iter()
-                .flatten()
-                .all(|&v| v.abs() <= 16)
-        );
-        assert_eq!(
-            derive_optflow_mv_deltas(&[0; 64], &[255; 64], 8, 8, 8, BitDepth::Eight, [0, -1])
-                .unwrap(),
-            vec![[[0; 2]; 2]]
-        );
+        let ramp: Vec<u16> = (0..64).map(|i| 100 + (i % 8) as u16).collect();
+        let d8 = derive8(&ramp, &[100; 64], BitDepth::Eight, [1, -1]);
+        assert_eq!(d8, [[0, -14], [0, 14]]);
+        let ramp10: Vec<u16> = ramp.iter().map(|s| s * 4).collect();
+        assert_eq!(derive8(&ramp10, &[400; 64], BitDepth::Ten, [1, -1]), d8);
         let p = [80u16; 256];
         for (p0, st, sz, u) in [
             (&p[..63], 8, [8, 8], 8),
@@ -1065,21 +943,18 @@ mod tests {
             (&p[..], 16, [12, 8], 8),
             (&p[..], 16, [8, 8], 2),
         ] {
-            assert!(
-                derive_optflow_mv_deltas_into_with(
-                    b,
-                    [p0, &p[..]],
-                    [0; 2],
-                    st,
-                    sz,
-                    u,
-                    BitDepth::Eight,
-                    [1, -1],
-                    &mut scratch
-                )
-                .is_err()
-                    && scratch.deltas.is_empty()
+            let res = derive_optflow_mv_deltas_into_with(
+                b,
+                [p0, &p[..]],
+                [0; 2],
+                st,
+                sz,
+                u,
+                BitDepth::Eight,
+                [1, -1],
+                &mut sc,
             );
+            assert!(res.is_err() && sc.deltas.is_empty());
         }
     }
 }

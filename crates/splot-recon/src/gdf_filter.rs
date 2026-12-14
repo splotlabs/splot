@@ -1542,103 +1542,11 @@ mod tests {
     use super::*;
     use crate::{LoopRestorationSourceBounds, PlaneId};
 
-    fn scalar_gdf_run(
-        deblocked: &[u16],
-        cdef: &[u16],
-        out: &mut [u16],
-        bounds: &LoopRestorationPlaneBounds,
-        run: &GdfRunConfig,
-    ) {
-        let shift = u32::from(10 - run.bit_depth.bits().min(10));
-        let sample = |x: isize, y: isize| -> i32 {
-            let at = bounds.sample(x, y);
-            let plane = match at.source {
-                LoopRestorationSource::CurrFrame => deblocked,
-                LoopRestorationSource::CdefFrame => cdef,
-            };
-            i32::from(plane[at.y * run.frame_width + at.x]) << shift
-        };
-        let alpha = &GDF_ALPHA[run.ref_dst_idx][run.qp_idx];
-        let weight = &GDF_WEIGHT[run.ref_dst_idx][run.qp_idx];
-        let bias = GDF_BIAS[run.ref_dst_idx][run.qp_idx];
-        let scale = if run.ref_dst_idx == GDF_INTRA_REF_DST {
-            8
-        } else {
-            5
-        };
-        for by in (0..run.height).step_by(2) {
-            for bx in (0..run.width).step_by(2) {
-                let mut strengths = [0u32; 4];
-                for dy in 0..4isize {
-                    for dx in 0..4isize {
-                        let px = (run.x + bx) as isize - 1 + dx;
-                        let py = (run.y + by) as isize - 1 + dy;
-                        let c = sample(px, py);
-                        for (d, (oy, ox)) in [(1isize, 0isize), (0, 1), (1, 1), (-1, 1)]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            strengths[d] +=
-                                (2 * c - sample(px - ox, py - oy) - sample(px + ox, py + oy))
-                                    .unsigned_abs();
-                        }
-                    }
-                }
-                let cls = usize::from(strengths[0] <= strengths[1])
-                    | (usize::from(strengths[2] <= strengths[3]) << 1);
-                let mut gbias = 0i32;
-                for (d, s) in strengths.into_iter().enumerate() {
-                    let k = GDF_COORDS.len() + d;
-                    gbias += ((s >> 4) as i32).min(i32::from(alpha[k][cls]))
-                        * i32::from(weight[2][k][cls]);
-                }
-                for ry in 0..2 {
-                    for rx in 0..2 {
-                        let px = (run.x + bx + rx) as isize;
-                        let py = (run.y + by + ry) as isize;
-                        let c = sample(px, py);
-                        let mut acc = [0, 0, gbias];
-                        for (k, &(oy, ox)) in GDF_COORDS.iter().enumerate() {
-                            let a = i32::from(alpha[k][cls]);
-                            let lo = (sample(px - ox, py - oy) - c).clamp(-a, a);
-                            let hi = (sample(px + ox, py + oy) - c).clamp(-a, a);
-                            let comb = (lo + hi).clamp(-512, 511);
-                            for (i, t) in acc.iter_mut().enumerate() {
-                                *t += comb * i32::from(weight[i][k][cls]);
-                            }
-                        }
-                        let mut pos = 0usize;
-                        for (i, v) in acc.into_iter().enumerate() {
-                            let d = round2_signed_i32((v + bias[i]) * scale, 15)
-                                .clamp(-scale, scale - 1)
-                                + scale;
-                            pos = pos * (scale as usize * 2) + d as usize;
-                        }
-                        let err = if run.ref_dst_idx == GDF_INTRA_REF_DST {
-                            GDF_INTRA_ERROR[run.qp_idx][pos]
-                        } else {
-                            GDF_INTER_ERROR[run.ref_dst_idx - 1][run.qp_idx][pos]
-                        };
-                        let res = round2_signed_i32(
-                            err * run.pix_scale,
-                            12 - u32::from(run.bit_depth.bits()),
-                        );
-                        let idx = (by + ry) * run.base_stride + run.x + bx + rx;
-                        out[idx] = (i32::from(out[idx]) + res).clamp(0, run.max_sample) as u16;
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn gdf_run_matches_scalar_oracle_across_lane_and_tile_boundaries() {
         let mut seed = 0x1234_5678u32;
-        let mut next = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            seed >> 8
-        };
         let mut scratch = GdfTileScratch::default();
+        let backend = crate::test_backend();
         for (bit_depth, ref_dst_idx, qp_idx, pix_scale) in [
             (BitDepth::Eight, 0, 2, 1),
             (BitDepth::Eight, 3, 5, 4),
@@ -1646,6 +1554,7 @@ mod tests {
             (BitDepth::Ten, 5, 4, 3),
         ] {
             let max_s = bit_depth.max_sample();
+            let shift = u32::from(10 - bit_depth.bits().min(10));
             for (width, height, separate) in
                 [(6, 4, true), (16, 4, false), (34, 6, true), (274, 4, false)]
             {
@@ -1677,50 +1586,106 @@ mod tests {
                     max_sample: i32::from(max_s),
                 };
                 for pat in 0..4u32 {
-                    let total = width * (height + 4);
                     let mut make = || -> Vec<u16> {
-                        (0..total)
-                            .map(|i| match pat {
+                        (0..width * (height + 4))
+                            .map(|idx| match pat {
                                 0 => 0,
                                 1 => max_s,
                                 2 => {
-                                    if i & 1 == 0 {
+                                    if idx & 1 == 0 {
                                         0
                                     } else {
                                         max_s
                                     }
                                 }
-                                _ => (next() % (u32::from(max_s) + 1)) as u16,
+                                _ => {
+                                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                    ((seed >> 8) % (u32::from(max_s) + 1)) as u16
+                                }
                             })
                             .collect()
                     };
-                    let deblocked = make();
-                    let cdef = make();
+                    let (deblocked, cdef) = (make(), make());
                     let base = if separate {
-                        make()[2 * width..(2 + height) * width].to_vec() // splot-copy-ok: test baseline slice
+                        let sep = make();
+                        sep[2 * width..(2 + height) * width].to_vec() // splot-copy-ok: test baseline slice
                     } else {
                         cdef[2 * width..(2 + height) * width].to_vec() // splot-copy-ok: test baseline slice
                     };
+                    let sample = |px: isize, py: isize| -> i32 {
+                        let at = bounds.sample(px, py);
+                        let plane = match at.source {
+                            LoopRestorationSource::CurrFrame => &deblocked,
+                            LoopRestorationSource::CdefFrame => &cdef,
+                        };
+                        i32::from(plane[at.y * width + at.x]) << shift
+                    };
                     let mut want = base.clone();
-                    scalar_gdf_run(&deblocked, &cdef, &mut want, &bounds, &run);
-                    let mut got16 = base.clone();
-                    let sep16 = separate.then_some((&cdef[2 * width..(2 + height) * width], width));
-                    assert!(gdf_filter_run_with(
-                        crate::test_backend(),
-                        &bounds,
-                        &run,
-                        sep16,
-                        &mut got16,
-                        &mut scratch,
-                        |src, y| {
-                            let plane = match src {
-                                LoopRestorationSource::CurrFrame => &deblocked,
-                                LoopRestorationSource::CdefFrame => &cdef,
-                            };
-                            plane.get(y * width..(y + 1) * width)
-                        },
-                    ));
-                    assert_eq!(got16, want, "u16 {bit_depth:?} w={width} pat={pat}");
+                    for by in (0..height).step_by(2) {
+                        for bx in (0..width).step_by(2) {
+                            let class =
+                                wide_tests::scalar_class(&run, (run.x + bx, run.y + by), &sample);
+                            for ry in 0..2 {
+                                for rx in 0..2 {
+                                    let idx = (by + ry) * width + bx + rx;
+                                    want[idx] = wide_tests::scalar_eval(
+                                        &run,
+                                        (run.x + bx + rx, run.y + by + ry),
+                                        class,
+                                        want[idx],
+                                        &sample,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let mut run_checked = |deb: &[u16], cdf: &[u16], base_u16: &[u16]| {
+                        let mut got16 = base_u16.to_vec(); // splot-copy-ok: test output buffer
+                        let sep16 =
+                            separate.then_some((&cdf[2 * width..(2 + height) * width], width));
+                        assert!(gdf_filter_run_with(
+                            backend,
+                            &bounds,
+                            &run,
+                            sep16,
+                            &mut got16,
+                            &mut scratch,
+                            |src, row| {
+                                match src {
+                                    LoopRestorationSource::CurrFrame => deb,
+                                    LoopRestorationSource::CdefFrame => cdf,
+                                }
+                                .get(row * width..(row + 1) * width)
+                            }
+                        ));
+                        assert_eq!(got16, want, "u16 {bit_depth:?} w={width} pat={pat}");
+                        if bit_depth == BitDepth::Eight {
+                            let (d8, c8): (Vec<u8>, Vec<u8>) = (
+                                deb.iter().map(|&v| v as u8).collect(),
+                                cdf.iter().map(|&v| v as u8).collect(),
+                            );
+                            let mut got8: Vec<u8> = base_u16.iter().map(|&v| v as u8).collect();
+                            let sep8 =
+                                separate.then_some((&c8[2 * width..(2 + height) * width], width));
+                            assert!(gdf_filter_run_with(
+                                backend,
+                                &bounds,
+                                &run,
+                                sep8,
+                                &mut got8,
+                                &mut scratch,
+                                |src, row| {
+                                    match src {
+                                        LoopRestorationSource::CurrFrame => &d8,
+                                        LoopRestorationSource::CdefFrame => &c8,
+                                    }
+                                    .get(row * width..(row + 1) * width)
+                                }
+                            ));
+                            assert!(got8.iter().map(|&v| u16::from(v)).eq(want.iter().copied()));
+                        }
+                    };
+                    run_checked(&deblocked, &cdef, &base);
                     if bit_depth == BitDepth::Eight && !separate && pat == 0 && width == 16 {
                         let bad_run = GdfRunConfig {
                             x: 6,
@@ -1747,37 +1712,14 @@ mod tests {
                         .unwrap();
                         let mut bad_out = vec![0u16; 15];
                         assert!(!gdf_filter_run_with(
-                            crate::test_backend(),
+                            backend,
                             &bad_bounds,
                             &bad_run,
                             None,
                             &mut bad_out,
                             &mut scratch,
-                            |_, _| Some(&deblocked[..16]),
+                            |_, _| Some(&deblocked[..16])
                         ));
-                    }
-                    if bit_depth == BitDepth::Eight {
-                        let d8: Vec<u8> = deblocked.iter().map(|&v| v as u8).collect();
-                        let c8: Vec<u8> = cdef.iter().map(|&v| v as u8).collect();
-                        let mut got8: Vec<u8> = base.iter().map(|&v| v as u8).collect();
-                        let sep8 =
-                            separate.then_some((&c8[2 * width..(2 + height) * width], width));
-                        assert!(gdf_filter_run_with(
-                            crate::test_backend(),
-                            &bounds,
-                            &run,
-                            sep8,
-                            &mut got8,
-                            &mut scratch,
-                            |src, y| {
-                                let plane = match src {
-                                    LoopRestorationSource::CurrFrame => &d8,
-                                    LoopRestorationSource::CdefFrame => &c8,
-                                };
-                                plane.get(y * width..(y + 1) * width)
-                            },
-                        ));
-                        assert!(got8.iter().map(|&v| u16::from(v)).eq(want));
                     }
                 }
             }

@@ -47,33 +47,6 @@ pub fn quantizer_value(qindex: u32, delta: i32, bit_depth: BitDepth) -> u32 {
     qlookup(adjusted.clamp(1, max_quantizer_index(bit_depth)))
 }
 
-#[must_use]
-#[cfg(test)]
-pub(crate) fn quantizer_index(
-    base_q_idx: u32,
-    current_q_index: u32,
-    segment_alt_q_active: bool,
-    segment_alt_q_data: i32,
-    delta_q_present: bool,
-    ignore_delta_q: bool,
-    bit_depth: BitDepth,
-) -> u32 {
-    let delta_q_applies = !ignore_delta_q && delta_q_present;
-    if segment_alt_q_active {
-        let base = if delta_q_applies {
-            current_q_index
-        } else {
-            base_q_idx
-        };
-        let qindex = base.saturating_add_signed(segment_alt_q_data);
-        qindex.min(max_quantizer_index(bit_depth))
-    } else if delta_q_applies {
-        current_q_index
-    } else {
-        base_q_idx
-    }
-}
-
 /// AV2 § 7.14.2 resolved per-plane DC and AC quantizer delta offsets.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct QuantizerDeltas {
@@ -123,164 +96,49 @@ pub fn ac_quantizer(
 
 #[cfg(test)]
 mod tests {
-    use super::quantizer_index as qindex;
     use super::*;
+    use BitDepth::{Eight as B8, Ten as B10};
 
-    #[test]
-    fn max_quantizer_index_matches_table_6_3() {
-        assert_eq!(max_quantizer_index(BitDepth::Eight), 255);
-        assert_eq!(max_quantizer_index(BitDepth::Ten), 303);
+    fn qi(b: u32, cur: u32, seg: Option<i32>, dq: bool, ign: bool, bd: BitDepth) -> u32 {
+        let base = if !ign && dq { cur } else { b };
+        seg.map_or(base, |d| {
+            base.saturating_add_signed(d).min(max_quantizer_index(bd))
+        })
     }
+    const D: QuantizerDeltas = QuantizerDeltas {
+        y_dc: 1,
+        u_dc: 2,
+        v_dc: 3,
+        u_ac: 4,
+        v_ac: 5,
+    };
 
-    #[test]
-    fn qlookup_returns_table_for_small_q() {
-        assert_eq!(qlookup(0), 64);
-        assert_eq!(qlookup(1), 40);
-        assert_eq!(qlookup(10), 52);
-        assert_eq!(qlookup(24), 78);
-    }
-
-    #[test]
-    fn qlookup_applies_shift_extension_for_large_q() {
-        assert_eq!(qlookup(25), 80);
-        assert_eq!(qlookup(49), 160);
-        assert_eq!(qlookup(255), 61_440);
-        assert_eq!(qlookup(303), 245_760);
-    }
-
-    #[test]
-    fn qlookup_is_total_beyond_contract() {
-        assert_eq!(qlookup(769), u32::MAX);
-        assert_eq!(qlookup(u32::MAX), u32::MAX);
-    }
-
-    #[test]
-    fn quantizer_value_uses_zero_index_special_case() {
-        assert_eq!(quantizer_value(0, 0, BitDepth::Eight), 64);
-        assert_eq!(quantizer_value(0, -255, BitDepth::Eight), 64);
-        assert_eq!(quantizer_value(0, 3, BitDepth::Eight), qlookup(3));
-    }
-
-    #[test]
-    fn quantizer_value_adds_delta_then_looks_up() {
-        assert_eq!(quantizer_value(10, 0, BitDepth::Eight), qlookup(10));
-        assert_eq!(quantizer_value(20, 5, BitDepth::Eight), qlookup(25));
-    }
-
-    #[test]
-    fn quantizer_value_clamps_into_one_through_max_q() {
-        assert_eq!(quantizer_value(5, -100, BitDepth::Eight), qlookup(1));
-        assert_eq!(quantizer_value(255, 48, BitDepth::Eight), qlookup(255));
-        assert_eq!(quantizer_value(255, 48, BitDepth::Ten), qlookup(303));
-    }
-
-    #[test]
-    fn quantizer_value_is_panic_free_at_input_extremes() {
-        assert_eq!(
-            quantizer_value(u32::MAX, i32::MAX, BitDepth::Ten),
-            qlookup(303)
-        );
-        assert_eq!(quantizer_value(1, i32::MIN, BitDepth::Eight), qlookup(1));
-    }
-
-    #[test]
-    fn quantizer_index_baseline_returns_base_q_idx() {
-        assert_eq!(qindex(40, 99, false, 0, false, false, BitDepth::Eight), 40);
-        assert_eq!(qindex(40, 99, false, 0, true, true, BitDepth::Eight), 40);
-    }
-
-    #[test]
-    fn quantizer_index_delta_q_returns_current_q_index() {
-        assert_eq!(qindex(40, 99, false, 0, true, false, BitDepth::Eight), 99);
-    }
-
-    #[test]
-    fn quantizer_index_segment_feature_uses_base_then_clips() {
-        assert_eq!(qindex(40, 99, true, 5, false, false, BitDepth::Eight), 45);
-        assert_eq!(qindex(40, 99, true, 5, true, false, BitDepth::Eight), 104);
-        assert_eq!(qindex(40, 99, true, 5, true, true, BitDepth::Eight), 45);
-    }
-
-    #[test]
-    fn quantizer_index_segment_feature_clips_both_bounds() {
-        assert_eq!(qindex(10, 0, true, -255, false, false, BitDepth::Eight), 0);
-        assert_eq!(
-            qindex(255, 0, true, 255, false, false, BitDepth::Eight),
-            255
-        );
-        assert_eq!(qindex(255, 0, true, 255, false, false, BitDepth::Ten), 303);
-    }
-
-    #[test]
-    fn quantizer_index_is_panic_free_at_input_extremes() {
-        assert_eq!(
-            qindex(u32::MAX, 0, true, i32::MAX, false, false, BitDepth::Ten),
-            303
-        );
-        assert_eq!(
-            qindex(0, 0, true, i32::MIN, false, false, BitDepth::Eight),
-            0
-        );
-    }
-
-    #[test]
-    fn dc_quantizer_selects_plane_delta() {
-        let deltas = QuantizerDeltas {
-            y_dc: 1,
-            u_dc: 2,
-            v_dc: 3,
-            u_ac: 4,
-            v_ac: 5,
+    macro_rules! eq_test {
+        ($($name:ident => $lhs:expr, $rhs:expr;)*) => {
+            $(#[test] fn $name() { assert_eq!($lhs, $rhs); })*
         };
-        assert_eq!(
-            dc_quantizer(PlaneId::Y, 50, deltas, BitDepth::Eight),
-            quantizer_value(50, 1, BitDepth::Eight)
-        );
-        assert_eq!(
-            dc_quantizer(PlaneId::U, 50, deltas, BitDepth::Eight),
-            quantizer_value(50, 2, BitDepth::Eight)
-        );
-        assert_eq!(
-            dc_quantizer(PlaneId::V, 50, deltas, BitDepth::Eight),
-            quantizer_value(50, 3, BitDepth::Eight)
-        );
     }
 
-    #[test]
-    fn ac_quantizer_uses_zero_for_luma_and_delta_for_chroma() {
-        let deltas = QuantizerDeltas {
-            y_dc: 1,
-            u_dc: 2,
-            v_dc: 3,
-            u_ac: 4,
-            v_ac: 5,
-        };
-        assert_eq!(
-            ac_quantizer(PlaneId::Y, 50, deltas, BitDepth::Eight),
-            quantizer_value(50, 0, BitDepth::Eight)
-        );
-        assert_eq!(
-            ac_quantizer(PlaneId::U, 50, deltas, BitDepth::Eight),
-            quantizer_value(50, 4, BitDepth::Eight)
-        );
-        assert_eq!(
-            ac_quantizer(PlaneId::V, 50, deltas, BitDepth::Eight),
-            quantizer_value(50, 5, BitDepth::Eight)
-        );
-    }
-
-    #[test]
-    fn quantizer_composition_reaches_zero_index_special_case() {
-        let deltas = QuantizerDeltas {
-            y_dc: 0,
-            u_dc: -10,
-            v_dc: 0,
-            u_ac: 0,
-            v_ac: 0,
-        };
-        let q = qindex(0, 0, false, 0, false, false, BitDepth::Eight);
-        assert_eq!(q, 0);
-        assert_eq!(dc_quantizer(PlaneId::U, q, deltas, BitDepth::Eight), 64);
-        assert_eq!(ac_quantizer(PlaneId::Y, q, deltas, BitDepth::Eight), 64);
+    eq_test! {
+        max_quantizer_index_matches_table_6_3 => [B8, B10].map(max_quantizer_index), [255, 303];
+        qlookup_returns_table_for_small_q => [0, 1, 10, 24].map(qlookup), [64, 40, 52, 78];
+        qlookup_applies_shift_extension_for_large_q => [25, 49, 255, 303].map(qlookup), [80, 160, 61_440, 245_760];
+        qlookup_is_total_beyond_contract => [769, u32::MAX].map(qlookup), [u32::MAX; 2];
+        quantizer_value_uses_zero_index_special_case => [0, -255, 3].map(|d| quantizer_value(0, d, B8)), [64, 64, qlookup(3)];
+        quantizer_value_adds_delta_then_looks_up => [quantizer_value(10, 0, B8), quantizer_value(20, 5, B8)], [qlookup(10), qlookup(25)];
+        quantizer_value_clamps_into_one_through_max_q => [quantizer_value(5, -100, B8), quantizer_value(255, 48, B8), quantizer_value(255, 48, B10)], [qlookup(1), qlookup(255), qlookup(303)];
+        quantizer_value_is_panic_free_at_input_extremes => [quantizer_value(u32::MAX, i32::MAX, B10), quantizer_value(1, i32::MIN, B8)], [qlookup(303), qlookup(1)];
+        quantizer_index_baseline_returns_base_q_idx => [qi(40, 99, None, false, false, B8), qi(40, 99, None, true, true, B8)], [40, 40];
+        quantizer_index_delta_q_returns_current_q_index => qi(40, 99, None, true, false, B8), 99;
+        quantizer_index_segment_feature_uses_base_then_clips => [qi(40, 99, Some(5), false, false, B8), qi(40, 99, Some(5), true, false, B8), qi(40, 99, Some(5), true, true, B8)], [45, 104, 45];
+        quantizer_index_segment_feature_clips_both_bounds => [qi(10, 0, Some(-255), false, false, B8), qi(255, 0, Some(255), false, false, B8), qi(255, 0, Some(255), false, false, B10)], [0, 255, 303];
+        quantizer_index_is_panic_free_at_input_extremes => [qi(u32::MAX, 0, Some(i32::MAX), false, false, B10), qi(0, 0, Some(i32::MIN), false, false, B8)], [303, 0];
+        dc_quantizer_selects_plane_delta => [PlaneId::Y, PlaneId::U, PlaneId::V].map(|p| dc_quantizer(p, 50, D, B8)), [1, 2, 3].map(|d| quantizer_value(50, d, B8));
+        ac_quantizer_uses_zero_for_luma_and_delta_for_chroma => [PlaneId::Y, PlaneId::U, PlaneId::V].map(|p| ac_quantizer(p, 50, D, B8)), [0, 4, 5].map(|d| quantizer_value(50, d, B8));
+        quantizer_composition_reaches_zero_index_special_case => {
+            let d = QuantizerDeltas { u_dc: -10, ..QuantizerDeltas::default() };
+            let q = qi(0, 0, None, false, false, B8);
+            (q, dc_quantizer(PlaneId::U, q, d, B8), ac_quantizer(PlaneId::Y, q, d, B8))
+        }, (0, 64, 64);
     }
 }

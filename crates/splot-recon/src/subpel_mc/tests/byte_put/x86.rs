@@ -16,152 +16,135 @@ pub(super) fn cells(
     backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     pixels: &[u16],
-    predictions: [&[i32]; 2],
+    preds: [&[i32]; 2],
     words: &[u16],
 ) {
-    let [first, _] = blocks;
-    let [w, h] = case.dimensions;
-    let stride = case.stride;
-    let expected = case.pixels(pixels);
-    let isa = backend.kind().as_str();
-    let generic = format!("subpel.byte-put.portable.{isa}");
+    let ([first, _], [bw, bh], st, exp) =
+        (blocks, case.dimensions, case.stride, case.pixels(pixels));
+    let (isa, gen_id) = (
+        backend.kind().as_str(),
+        format!("subpel.byte-put.portable.{}", backend.kind().as_str()),
+    );
     let mut stage = vec![0; block::stage_needed(first)];
     splot_core::with_simd!(backend, simd => case.measure(
-        "byte-put",
-        ("portable", &generic, false),
-        KernelSource::generic(isa),
-        (&expected, ()),
-        |output| portable::run(simd, black_box(first), &mut Sink::Put { output, stride }, &mut stage),
+        "byte-put", ("portable", &gen_id, false), KernelSource::generic(isa), (&exp, ()),
+        |output| portable::run(simd, black_box(first), &mut Sink::Put { output, stride: st }, &mut stage),
     ));
-    let Some(token) = backend.avx2_token() else {
+    let Some(tok) = backend.avx2_token() else {
         case.measure(
             "byte-put",
-            ("dispatch", &generic, true),
+            ("dispatch", &gen_id, true),
             KernelSource::generic(isa),
-            (&expected, ()),
-            |output| eight_bit::put(backend, black_box(first), output, stride),
+            (&exp, ()),
+            |out| eight_bit::put(backend, black_box(first), out, st),
         );
         return;
     };
-    assert!(blocks.iter().all(|b| eight_bit::fits(b) && avx2::fits(b)));
+    assert!(
+        blocks
+            .iter()
+            .all(|blk| eight_bit::fits(blk) && avx2::fits(blk))
+    );
     exercise_sinks(
         case,
         pixels,
-        predictions[0],
+        preds[0],
         ("avx2", "avx2"),
-        |sink| format!("subpel.{sink}.strips.avx2"),
-        |sink| avx2::predict_on(token, black_box(first), sink),
+        |sk| format!("subpel.{sk}.strips.avx2"),
+        |sk| avx2::predict_on(tok, black_box(first), sk),
     );
-    let chosen = avx2::selected_byte_put(token, first, stride)
+    let chosen = avx2::selected_byte_put(tok, first, st)
         .expect("8x8 2d byte-put must select an AVX2 kernel");
     case.measure(
         "byte-put",
         ("dispatch", chosen.id, true),
         KernelSource::NativeSimd(chosen.isa),
-        (&expected, true),
-        |output| avx2::put(token, black_box(first), output, stride),
+        (&exp, true),
+        |out| avx2::put(tok, black_box(first), out, st),
     );
-    for entry in avx2::BYTE_PUT_KERNELS {
-        if (entry.admits)(first) {
-            case.measure(
-                "byte-put",
-                (entry.variant, entry.id, false),
-                KernelSource::NativeSimd(entry.isa),
-                (&expected, true),
-                |output| (entry.call)(token, black_box(first), output, stride),
-            );
-        }
+    for entry in avx2::BYTE_PUT_KERNELS
+        .iter()
+        .filter(|ent| (ent.admits)(first))
+    {
+        case.measure(
+            "byte-put",
+            (entry.variant, entry.id, false),
+            KernelSource::NativeSimd(entry.isa),
+            (&exp, true),
+            |out| (entry.call)(tok, black_box(first), out, st),
+        );
     }
-    let source = KernelSource::NativeSimd("avx2");
+    let src = KernelSource::NativeSimd("avx2");
     assert!(
         blocks
             .iter()
-            .all(|b| block::is_cell(w, h, b.horizontal, b.vertical))
+            .all(|blk| block::is_cell(bw, bh, blk.horizontal, blk.vertical))
     );
-    let expected = case.compound_pixels(predictions);
+    let cexp = case.compound_pixels(preds);
     case.measure(
         "compound-direct",
         ("cell", "subpel.compound.cell.avx2", false),
-        source,
-        (&expected, true),
-        |output| avx2::cell::compound(token, black_box(blocks), w, FORWARD, output, stride),
+        src,
+        (&cexp, true),
+        |out| avx2::cell::compound(tok, black_box(blocks), bw, FORWARD, out, st),
     );
-    let mut pred0 = vec![0; w * h];
+    let mut pred0 = vec![0; bw * bh];
     case.measure(
         "compound-direct",
         ("strips", "subpel.compound.strips.avx2", false),
-        source,
-        (&expected, ()),
-        |output| {
-            avx2::compound_on(
-                token,
-                black_box(blocks),
-                FORWARD,
-                &mut pred0,
-                output,
-                stride,
-            );
+        src,
+        (&cexp, ()),
+        |out| {
+            avx2::compound_on(tok, black_box(blocks), FORWARD, &mut pred0, out, st);
         },
     );
-    clamped_cells(case, token, first.source, words);
-}
-
-fn clamped_cells(case: &MotionCase<'_>, token: fearless_simd::Avx2, input: &[u8], words: &[u16]) {
-    let [w, h] = case.dimensions;
-    let filter = InterpolationFilter::EightTap;
-    let [_, y] = case.phase;
-    let starts = [[320, y], [320 + SECOND_X, y]];
-    let case = MotionCase {
-        label: &format!("subpel/8/{w}x{h}/2d-clamped"),
+    let (flt, [_, py]) = (InterpolationFilter::EightTap, case.phase);
+    let starts = [[320, py], [320 + SECOND_X, py]];
+    let clamped = MotionCase {
+        label: &format!("subpel/8/{bw}x{bh}/2d-clamped"),
         direction: "2d-clamped",
         phase: starts[0],
         ..*case
     };
-    let view = PlaneSlice::from_contiguous(input, SOURCE, SOURCE).unwrap();
-    let windows = starts.map(|start| Window::new(filter, w, h, start));
-    assert!(
-        windows
-            .iter()
-            .all(|window| window.origin(GEOMETRY, BOUNDS).is_none()
-                && window.direct_padded_block(&view, BOUNDS).is_none())
-    );
-    let predictions = starts.map(|[x, y]| {
-        let mut p = full_pel_params(filter, w, h, 0, 0, SOURCE as i32, SOURCE as i32);
-        p.start_x = x;
-        p.start_y = y;
-        reference_subpel_compound(words, SOURCE, SOURCE, &p)
+    let view = PlaneSlice::from_contiguous(first.source, SOURCE, SOURCE).unwrap();
+    let wins = starts.map(|start| Window::new(flt, bw, bh, start));
+    assert!(wins.iter().all(|win| win.origin(GEOMETRY, BOUNDS).is_none()
+        && win.direct_padded_block(&view, BOUNDS).is_none()));
+    let cpreds = starts.map(|[sx, sy]| {
+        let mut params = full_pel_params(flt, bw, bh, 0, 0, SOURCE as i32, SOURCE as i32);
+        (params.start_x, params.start_y) = (sx, sy);
+        reference_subpel_compound(words, SOURCE, SOURCE, &params)
     });
-    let expected = case.compound_pixels(predictions.each_ref().map(Vec::as_slice));
-    let stride = case.stride;
-    let source = KernelSource::NativeSimd("avx2");
-    case.measure(
+    let wexp = clamped.compound_pixels(cpreds.each_ref().map(Vec::as_slice));
+    clamped.measure(
         "cell-windows",
         ("avx2", "subpel.cell-windows.avx2", false),
-        source,
-        (&expected, true),
-        |output| {
+        src,
+        (&wexp, true),
+        |out| {
             avx2::cell::compound_windows(
-                token,
+                tok,
                 [&view; 2],
-                black_box(&windows),
+                black_box(&wins),
                 [BOUNDS; 2],
                 FORWARD,
-                output,
-                stride,
+                out,
+                st,
             )
         },
     );
     let cells = [([0, 0], starts.map(|start| (start, BOUNDS)))];
-    case.measure(
+    let key = (usize::from(flt.pass_index(u32::from(wins[0].w))), bw);
+    clamped.measure(
         "cell-program",
         ("avx2", "subpel.cell-program.avx2", false),
-        source,
-        (&expected, [[1, 0, 0, 0], [0; 4]]),
-        |output| {
+        src,
+        (&wexp, [[1, 0, 0, 0], [0; 4]]),
+        |out| {
             avx2::cell::program(
-                token,
-                &mut [Some((&[view; 2], output, stride)), None],
-                (usize::from(filter.pass_index(u32::from(windows[0].w))), w),
+                tok,
+                &mut [Some((&[view; 2], out, st)), None],
+                key,
                 black_box(&cells),
                 (FORWARD, 255),
             )
@@ -176,37 +159,32 @@ pub(super) fn bilinear(
     params: &SubpelPredictParams,
     pixels: &[u16],
 ) {
-    let [w, h] = case.dimensions;
-    let stride = if w == 8 { w } else { case.stride };
-    let case = MotionCase { stride, ..*case };
+    let [bw, bh] = case.dimensions;
+    let st = if bw == 8 { bw } else { case.stride };
+    let case = MotionCase {
+        stride: st,
+        ..*case
+    };
     let view = PlaneSlice::from_contiguous(input, SOURCE, SOURCE).unwrap();
-    let expected = guarded(w, h, stride, u16::MAX, pixels.iter().copied());
-    let (samples, geometry, phases) =
-        search_window::prepare_bilinear_u8(&view, params, &expected[1..], stride).unwrap();
-    let isa = backend.kind().as_str();
-    let generic = format!("subpel.bilinear-u8-u16.generic.{isa}");
+    let exp = guarded(bw, bh, st, u16::MAX, pixels.iter().copied());
+    let (samples, geom, phs) =
+        search_window::prepare_bilinear_u8(&view, params, &exp[1..], st).unwrap();
+    let (isa, gen_id) = (
+        backend.kind().as_str(),
+        format!("subpel.bilinear-u8-u16.generic.{}", backend.kind().as_str()),
+    );
     splot_core::with_simd!(backend, simd => case.measure(
-        "bilinear-u8-u16",
-        ("portable", &generic, false),
-        KernelSource::generic(isa),
-        (&expected, ()),
-        |output| search_window::generic::block(simd, black_box(samples), geometry, phases, output, stride),
+        "bilinear-u8-u16", ("portable", &gen_id, false), KernelSource::generic(isa), (&exp, ()),
+        |out| search_window::generic::block(simd, black_box(samples), geom, phs, out, st),
     ));
-    if let Some(token) = backend.avx2_token() {
+    if let Some(tok) = backend.avx2_token() {
         case.measure(
             "bilinear-u8-u16",
             ("avx2", "subpel.bilinear-u8-u16.avx2", false),
             KernelSource::NativeSimd("avx2"),
-            (&expected, ()),
-            |output| {
-                search_window::avx2::block(
-                    token,
-                    black_box(samples),
-                    geometry,
-                    phases,
-                    output,
-                    stride,
-                );
+            (&exp, ()),
+            |out| {
+                search_window::avx2::block(tok, black_box(samples), geom, phs, out, st);
             },
         );
     }

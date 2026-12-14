@@ -600,25 +600,6 @@ fn words_chunk_avx2<const VERTICAL: bool>(
     );
 }
 
-#[cfg(test)]
-fn dispatch_u16_chunk<const VERTICAL: bool>(
-    backend: SimdBackend,
-    samples: &mut [u16],
-    stride: usize,
-    first: usize,
-    edges: &[DeblockEdge; SEGMENTS],
-    max_sample: i16,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(token) = backend.avx2_token() {
-        words_chunk_avx2::<VERTICAL>(token, samples, stride, first, edges, max_sample);
-        return;
-    }
-    splot_core::with_simd!(backend, simd => {
-        portable_chunk::<_, u16, VERTICAL>(simd, samples, stride, first, edges, max_sample, ramp_step);
-    });
-}
-
 #[inline]
 fn run_chunks<E: EdgeSample, const VERTICAL: bool>(
     samples: &mut [E],

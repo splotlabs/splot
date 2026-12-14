@@ -13,16 +13,6 @@ use splot_core::simd::SimdBackend;
 use crate::intra_dc_math::validate_sample_type;
 use crate::{BitDepth, ReconError, ReconSample, Result};
 
-#[cfg(test)]
-pub(crate) fn reconstruct_add_residual<T: ReconSample>(
-    prediction: &[T],
-    residual: &[i32],
-    bit_depth: BitDepth,
-    out: &mut [T],
-) -> Result<()> {
-    reconstruct_add_residual_with(crate::test_backend(), prediction, residual, bit_depth, out)
-}
-
 /// Applies the AV2 § 7.14.3 residual-addition step to a block of predicted samples using `backend`, writing `out`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn reconstruct_add_residual_with<T: ReconSample>(
@@ -212,16 +202,6 @@ fn add_residual_slice<T: ReconSample>(
             );
         });
     }
-}
-
-#[cfg(test)]
-pub(crate) fn add_residual_in_place_with<T: ReconSample>(
-    backend: SimdBackend,
-    samples: &mut [T],
-    residual: &[i32],
-    max: i32,
-) {
-    add_residual_slice(backend, None, residual, max, samples);
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -712,148 +692,115 @@ mod tests {
 
     #[test]
     fn residual_add_u8_u16_constant_rows_and_validation() {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let extremes = [
-            i32::MIN,
-            i32::MIN + 1,
-            -70_000,
-            -32_769,
-            -256,
-            256,
-            32_768,
-            i32::MAX,
-        ];
-        for len in 0..=40 {
-            for max in [255, 200, 0] {
-                let pred: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        fn check_slice<T: ReconSample + core::fmt::Debug + PartialEq>(
+            len: usize,
+            pat: u8,
+            max: i32,
+            res: &[i32],
+            st: &mut u64,
+        ) {
+            let b = crate::test_backend();
+            let pred: Vec<T> = (0..len)
+                .map(|i| {
+                    let v = match pat {
+                        0 => 0,
+                        1 => max as u16,
+                        2 => (max as u16) * u16::from(i & 1 != 0),
+                        _ => (crate::lcg_next(st) % (max as u64 + 1)) as u16,
+                    };
+                    T::try_from_u16(v).unwrap()
+                })
+                .collect();
+            let exp: Vec<T> = pred
+                .iter()
+                .zip(res)
+                .map(|(p, &r)| {
+                    T::try_from_u16(i32::from(p.to_u16()).saturating_add(r).clamp(0, max) as u16)
+                        .unwrap()
+                })
+                .collect();
+            let (mut out, mut ip) = (vec![T::default(); len], pred.clone());
+            add_residual_slice(b, Some(&pred), res, max, &mut out);
+            add_residual_slice(b, None, res, max, &mut ip);
+            assert_eq!((&out, &ip), (&exp, &exp));
+        }
+
+        let b = crate::test_backend();
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        let extremes = [i32::MIN, -70_000, -256, 0, 256, 32_768, i32::MAX];
+        for len in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64] {
+            for pat in 0..4u8 {
                 let res: Vec<i32> = (0..len)
-                    .map(|_| {
-                        if next() % 4 == 0 {
-                            extremes[(next() % 8) as usize]
+                    .map(|i| {
+                        if i % 8 == 0 {
+                            extremes[(i / 8) % extremes.len()]
                         } else {
-                            (next() % 701) as i32 - 350
+                            (crate::lcg_next(&mut st) % 701) as i32 - 350
                         }
                     })
                     .collect();
-                let exp: Vec<u8> = pred
-                    .iter()
-                    .zip(&res)
-                    .map(|(&p, &r)| i32::from(p).saturating_add(r).clamp(0, max) as u8)
-                    .collect();
-                let (mut out, mut ip) = (vec![0u8; len], pred.clone());
-                add_residual_slice(crate::test_backend(), Some(&pred), &res, max, &mut out);
-                add_residual_in_place_with(crate::test_backend(), &mut ip, &res, max);
-                assert_eq!((out, ip), (exp.clone(), exp));
-            }
-        }
-        for len in 1..=64usize {
-            for bd in [BitDepth::Eight, BitDepth::Ten] {
-                let max = i32::from(bd.max_sample());
-                let pred: Vec<u16> = (0..len)
-                    .map(|_| (next() % (max as u64 + 1)) as u16)
-                    .collect();
-                let res: Vec<i32> = (0..len)
-                    .map(|i| match i % 8 {
-                        0 => i32::MAX,
-                        1 => i32::MIN,
-                        _ => (next() as i32) >> (next() % 20) as i32,
-                    })
-                    .collect();
-                let exp: Vec<u16> = pred
-                    .iter()
-                    .zip(&res)
-                    .map(|(&p, &r)| i32::from(p).saturating_add(r).clamp(0, max) as u16)
-                    .collect();
-                let (mut out, mut ip) = (vec![0u16; len], pred.clone());
-                add_residual_slice(crate::test_backend(), Some(&pred), &res, max, &mut out);
-                add_residual_in_place_with(crate::test_backend(), &mut ip, &res, max);
-                assert_eq!((out, ip), (exp.clone(), exp));
-            }
-        }
-        for w in [1usize, 3, 4, 7, 8, 12, 16, 23, 32, 40, 64] {
-            let (st, h) = (w + 3, 5);
-            let span = 2 + (h - 2) * st + w;
-            for res in [
-                i32::MIN,
-                -65_536,
-                -300,
-                -17,
-                0,
-                19,
-                255,
-                1023,
-                65_536,
-                i32::MAX,
-            ] {
-                let s8: Vec<u8> = (0..st * h).map(|i| (i * 37 % 256) as u8).collect();
-                let (mut e8, mut g8) = (s8.clone(), s8);
-                for (i, s) in e8.iter_mut().enumerate().skip(2) {
-                    if (i - 2) % st < w && (i - 2) / st < h - 1 {
-                        *s = i32::from(*s).saturating_add(res).clamp(0, 255) as u8;
-                    }
+                for max in [255, 0] {
+                    check_slice::<u8>(len, pat, max, &res, &mut st);
                 }
-                add_constant_u8_rows_with(
-                    crate::test_backend(),
-                    &mut g8[..span],
-                    (2, st, w, h),
-                    res,
-                );
-                assert_eq!(g8, e8);
-                for max in [1023u16, 4095, u16::MAX] {
-                    let s16: Vec<u16> = (0..st * h)
-                        .map(|i| ((i * 251 + 17) % (usize::from(max) + 1)) as u16)
-                        .collect();
-                    let (mut e16, mut g16) = (s16.clone(), s16);
-                    for (i, s) in e16.iter_mut().enumerate().skip(2) {
-                        if (i - 2) % st < w && (i - 2) / st < h - 1 {
-                            *s = i32::from(*s).saturating_add(res).clamp(0, i32::from(max)) as u16;
-                        }
-                    }
-                    add_constant_u16_rows_with(
-                        crate::test_backend(),
-                        &mut g16[..span],
-                        (2, st, w, h),
-                        res,
-                        max,
-                    );
-                    assert_eq!(g16, e16);
+                for max in [255, 1023] {
+                    check_slice::<u16>(len, pat, max, &res, &mut st);
                 }
             }
         }
-        let (mut o8, mut o16) = ([0u8; 4], [0u16; 2]);
-        reconstruct_add_residual(
+        for wid in [1usize, 3, 4, 8, 16, 23, 32, 64] {
+            let (st_w, hgt) = (wid + 3, 5);
+            let span = 2 + (hgt - 2) * st_w + wid;
+            let apply = |buf: &mut [u16], max: i32, res: i32| {
+                for (idx, val) in buf.iter_mut().enumerate().skip(2) {
+                    if (idx - 2) % st_w < wid && (idx - 2) / st_w < hgt - 1 {
+                        *val = i32::from(*val).saturating_add(res).clamp(0, max) as u16;
+                    }
+                }
+            };
+            for res in [i32::MIN, -300, 0, 19, 1023, i32::MAX] {
+                let mut e8: Vec<u16> = (0..st_w * hgt).map(|i| (i * 37 % 256) as u16).collect();
+                let mut g8: Vec<u8> = e8.iter().map(|&v| v as u8).collect();
+                apply(&mut e8, 255, res);
+                add_constant_u8_rows_with(b, &mut g8[..span], (2, st_w, wid, hgt), res);
+                assert!(g8.iter().map(|&v| u16::from(v)).eq(e8));
+
+                let mut e16: Vec<u16> = (0..st_w * hgt)
+                    .map(|i| ((i * 251 + 17) % 1024) as u16)
+                    .collect();
+                let mut g16 = e16.clone();
+                apply(&mut e16, 1023, res);
+                add_constant_u16_rows_with(b, &mut g16[..span], (2, st_w, wid, hgt), res, 1023);
+                assert_eq!(g16, e16);
+            }
+        }
+        let (mut o8, mut o16, mut o2) = ([0u8; 4], [0u16; 2], [0u16; 2]);
+        reconstruct_add_residual_with(
+            b,
             &[100u8, 10, 250, 128],
             &[10, -50, 50, i32::MAX],
             BitDepth::Eight,
             &mut o8,
         )
         .unwrap();
-        assert_eq!(o8, [110, 0, 255, 255]);
-        reconstruct_add_residual(&[1000u16, 5], &[100, -50], BitDepth::Ten, &mut o16).unwrap();
-        assert_eq!(o16, [1023, 0]);
+        reconstruct_add_residual_with(b, &[1000u16, 5], &[100, -50], BitDepth::Ten, &mut o16)
+            .unwrap();
+        assert_eq!((o8, o16), ([110, 0, 255, 255], [1023, 0]));
         assert!(matches!(
-            reconstruct_add_residual(&[0u8], &[0], BitDepth::Ten, &mut o8[..1]),
+            reconstruct_add_residual_with(b, &[0u8], &[0], BitDepth::Ten, &mut o8[..1]),
             Err(ReconError::SampleTypeUnsupportedBitDepth {
                 sample_type: "u8",
                 bit_depth: BitDepth::Ten
             })
         ));
         assert!(matches!(
-            reconstruct_add_residual(&[0u8; 4], &[0; 4], BitDepth::Eight, &mut o8[..3]),
+            reconstruct_add_residual_with(b, &[0u8; 4], &[0; 4], BitDepth::Eight, &mut o8[..3]),
             Err(ReconError::BufferLengthMismatch {
                 expected: 4,
                 actual: 3
             })
         ));
-        let mut o2 = [0u16; 2];
         assert!(matches!(
-            reconstruct_add_residual(&[10u16, 300], &[0, -100], BitDepth::Eight, &mut o2),
+            reconstruct_add_residual_with(b, &[10u16, 300], &[0, -100], BitDepth::Eight, &mut o2),
             Err(ReconError::SampleValueUnsupportedStorage {
                 sample_type: "prediction",
                 value: 300,

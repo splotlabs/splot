@@ -11,28 +11,27 @@ use crate::film_grain::{
     ActiveFilmGrain, GrainRng, LUMA_GRAIN_BASE, LUMA_GRAIN_HEIGHT, LUMA_GRAIN_WIDTH, round2,
 };
 
-fn ar_offsets(lag: u8, stride: usize) -> ([isize; 24], usize) {
-    let (lag, mut out, mut n) = (i32::from(lag), [0; 24], 0);
-    'outer: for dr in -lag..=0 {
-        for dc in -lag..=lag {
-            if dr == 0 && dc == 0 {
-                break 'outer;
-            }
-            out[n] = dr as isize * stride as isize + dc as isize;
-            n += 1;
-        }
-    }
-    (out, n)
+fn ar_offsets(lag: u8, stride: usize) -> Vec<isize> {
+    let lag = i32::from(lag);
+    (-lag..=0)
+        .flat_map(|dr| (-lag..=lag).map(move |dc| (dr, dc)))
+        .take_while(|&(dr, dc)| dr != 0 || dc != 0)
+        .map(|(dr, dc)| dr as isize * stride as isize + dc as isize)
+        .collect()
 }
 
 pub(in crate::film_grain) fn scalar_templates(
     grain: &ActiveFilmGrain<'_>,
     sub_x: usize,
     sub_y: usize,
-    bd: u8,
+    depth: u8,
     (gmin, gmax): (i32, i32),
 ) -> GrainTemplates {
-    let (m, shift) = (grain.model, 12 - bd + grain.model.grain_scale_shift);
+    let (model, shift, ar_shift) = (
+        grain.model,
+        12 - depth + grain.model.grain_scale_shift,
+        grain.model.ar_coeff_shift_minus_6 + 6,
+    );
     let fill = |w: usize, h: usize, seed: u16, active: bool| -> Vec<i32> {
         let mut rng = GrainRng::new(seed);
         (0..w * h)
@@ -52,19 +51,18 @@ pub(in crate::film_grain) fn scalar_templates(
         LUMA_GRAIN_WIDTH,
         LUMA_GRAIN_HEIGHT,
         grain.grain_seed,
-        m.num_y_points > 0,
+        model.num_y_points > 0,
     );
-    let (yoff, yn) = ar_offsets(m.ar_coeff_lag, LUMA_GRAIN_WIDTH);
-    let ar_shift = m.ar_coeff_shift_minus_6 + 6;
-    for r in LUMA_GRAIN_BASE..LUMA_GRAIN_HEIGHT {
-        for c in LUMA_GRAIN_BASE..(LUMA_GRAIN_WIDTH - LUMA_GRAIN_BASE) {
-            let idx = r * LUMA_GRAIN_WIDTH + c;
-            let s: i32 = yoff[..yn]
+    let y_off = ar_offsets(model.ar_coeff_lag, LUMA_GRAIN_WIDTH);
+    for row in LUMA_GRAIN_BASE..LUMA_GRAIN_HEIGHT {
+        for col in LUMA_GRAIN_BASE..(LUMA_GRAIN_WIDTH - LUMA_GRAIN_BASE) {
+            let idx = row * LUMA_GRAIN_WIDTH + col;
+            let sum: i32 = y_off
                 .iter()
-                .zip(&m.ar_coeffs_y)
-                .map(|(&o, &k)| luma[(idx as isize + o) as usize] * k)
+                .zip(&model.ar_coeffs_y)
+                .map(|(&off, &c)| luma[(idx as isize + off) as usize] * c)
                 .sum();
-            luma[idx] = (luma[idx] + round2(s, ar_shift)).clamp(gmin, gmax);
+            luma[idx] = (luma[idx] + round2(sum, ar_shift)).clamp(gmin, gmax);
         }
     }
     let (cw, ch) = (
@@ -75,48 +73,55 @@ pub(in crate::film_grain) fn scalar_templates(
         cw,
         ch,
         grain.grain_seed ^ 0xb524,
-        m.num_cb_points > 0 || m.chroma_scaling_from_luma,
+        model.num_cb_points > 0 || model.chroma_scaling_from_luma,
     );
     let mut cr = fill(
         cw,
         ch,
         grain.grain_seed ^ 0x49d8,
-        m.num_cr_points > 0 || m.chroma_scaling_from_luma,
+        model.num_cr_points > 0 || model.chroma_scaling_from_luma,
     );
-    let (coff, cn) = ar_offsets(m.ar_coeff_lag, cw);
+    let c_off = ar_offsets(model.ar_coeff_lag, cw);
     let (lcb, lcr) = (
-        m.ar_coeffs_cb.get(cn).copied().unwrap_or(0),
-        m.ar_coeffs_cr.get(cn).copied().unwrap_or(0),
+        model.ar_coeffs_cb.get(c_off.len()).copied().unwrap_or(0),
+        model.ar_coeffs_cr.get(c_off.len()).copied().unwrap_or(0),
     );
-    for r in LUMA_GRAIN_BASE..ch {
-        for c in LUMA_GRAIN_BASE..(cw - LUMA_GRAIN_BASE) {
-            let idx = r * cw + c;
-            let (mut scb, mut scr) = (0, 0);
-            for (pos, &o) in coff[..cn].iter().enumerate() {
-                let src = (idx as isize + o) as usize;
-                scb += cb[src] * m.ar_coeffs_cb.get(pos).copied().unwrap_or(0);
-                scr += cr[src] * m.ar_coeffs_cr.get(pos).copied().unwrap_or(0);
-            }
-            if m.num_y_points > 0 {
+    for row in LUMA_GRAIN_BASE..ch {
+        for col in LUMA_GRAIN_BASE..(cw - LUMA_GRAIN_BASE) {
+            let idx = row * cw + col;
+            let (mut sum_cb, mut sum_cr) =
+                c_off
+                    .iter()
+                    .enumerate()
+                    .fold((0, 0), |(sb, sr), (pos, &off)| {
+                        let src = (idx as isize + off) as usize;
+                        (
+                            sb + cb[src] * model.ar_coeffs_cb.get(pos).copied().unwrap_or(0),
+                            sr + cr[src] * model.ar_coeffs_cr.get(pos).copied().unwrap_or(0),
+                        )
+                    });
+            if model.num_y_points > 0 {
                 let (lx, ly) = (
-                    ((c - LUMA_GRAIN_BASE) << sub_x) + LUMA_GRAIN_BASE,
-                    ((r - LUMA_GRAIN_BASE) << sub_y) + LUMA_GRAIN_BASE,
+                    ((col - LUMA_GRAIN_BASE) << sub_x) + LUMA_GRAIN_BASE,
+                    ((row - LUMA_GRAIN_BASE) << sub_y) + LUMA_GRAIN_BASE,
                 );
-                let mut avg = 0;
-                for yo in 0..=sub_y {
-                    for xo in 0..=sub_x {
-                        avg += luma[(ly + yo) * LUMA_GRAIN_WIDTH + lx + xo];
-                    }
-                }
+                let avg: i32 = (0..=sub_y)
+                    .flat_map(|yo| (0..=sub_x).map(move |xo| (xo, yo)))
+                    .map(|(xo, yo)| luma[(ly + yo) * LUMA_GRAIN_WIDTH + lx + xo])
+                    .sum();
                 let avg = round2(avg, (sub_x + sub_y) as u8);
-                scb += avg * lcb;
-                scr += avg * lcr;
+                sum_cb += avg * lcb;
+                sum_cr += avg * lcr;
             }
-            cb[idx] = (cb[idx] + round2(scb, ar_shift)).clamp(gmin, gmax);
-            cr[idx] = (cr[idx] + round2(scr, ar_shift)).clamp(gmin, gmax);
+            cb[idx] = (cb[idx] + round2(sum_cb, ar_shift)).clamp(gmin, gmax);
+            cr[idx] = (cr[idx] + round2(sum_cr, ar_shift)).clamp(gmin, gmax);
         }
     }
-    let narrow = |v: Vec<i32>| v.into_iter().map(|s| s.clamp(gmin, gmax) as i16).collect();
+    let narrow = |vals: Vec<i32>| {
+        vals.into_iter()
+            .map(|s| s.clamp(gmin, gmax) as i16)
+            .collect()
+    };
     GrainTemplates {
         y: narrow(luma),
         cb: narrow(cb),
@@ -139,23 +144,24 @@ fn templates_match_scalar<S: Simd>(simd: S) {
         for ar_shift in [0, 3] {
             for fill in 0..4u8 {
                 for (pts, from_luma) in planes {
-                    let mut m = build_model(&mut rng, lag, pts, from_luma, fill);
-                    m.ar_coeff_shift_minus_6 = ar_shift;
+                    let mut model = build_model(&mut rng, lag, pts, from_luma, fill);
+                    model.ar_coeff_shift_minus_6 = ar_shift;
                     let seed = match rng.next() % 4 {
                         0 => 0,
                         1 => u16::MAX,
                         _ => rng.next() as u16,
                     };
                     let grain = ActiveFilmGrain {
-                        model: &m,
+                        model: &model,
                         grain_seed: seed,
                     };
-                    for (sx, sy) in [(1, 1), (1, 0), (0, 0)] {
-                        for bd in [8, 10] {
-                            let range = (-(1 << (bd - 1)), (1 << (bd - 1)) - 1);
-                            let want = scalar_templates(&grain, sx, sy, bd, range);
+                    for (sub_x, sub_y) in [(1, 1), (1, 0), (0, 0)] {
+                        for depth in [8, 10] {
+                            let range = (-(1 << (depth - 1)), (1 << (depth - 1)) - 1);
+                            let want = scalar_templates(&grain, sub_x, sub_y, depth, range);
                             let mut got = GrainTemplates::default();
-                            generate_grain(simd, &grain, sx, sy, bd, range, &mut got).unwrap();
+                            generate_grain(simd, &grain, sub_x, sub_y, depth, range, &mut got)
+                                .unwrap();
                             assert_eq!(
                                 (got.chroma_width, got.y, got.cb, got.cr),
                                 (want.chroma_width, want.y, want.cb, want.cr)
@@ -176,36 +182,26 @@ fn templates_match_the_scalar_process() {
         templates_match_scalar(simd);
     }
     let valid = || build_model(&mut TestRng(2), 2, [true; 3], false, 0);
-    for m in [
+    for model in [
         {
-            let mut x = valid();
-            x.ar_coeff_lag = 4;
-            x
+            let mut bad = valid();
+            bad.ar_coeff_lag = 4;
+            bad
         },
         {
-            let mut x = valid();
-            x.ar_coeffs_cb.pop();
-            x
+            let mut bad = valid();
+            bad.ar_coeffs_cb.pop();
+            bad
         },
         {
-            let mut x = valid();
-            x.ar_coeffs_cr[3] = 128;
-            x
+            let mut bad = valid();
+            bad.ar_coeffs_cr[3] = 128;
+            bad
         },
     ] {
-        let g = ActiveFilmGrain {
-            model: &m,
-            grain_seed: 0,
-        };
         assert_eq!(
-            baseline_simd!(simd => {
-                let mut got = GrainTemplates::default();
-                generate_grain(simd, &g, 1, 1, 8, (-128, 127), &mut got)
-            })
-            .err(),
-            Some(ReconError::InvalidParameter {
-                context: "FilmGrainModelOutOfRange"
-            })
+            baseline_simd!(simd => generate_grain(simd, &ActiveFilmGrain { model: &model, grain_seed: 0 }, 1, 1, 8, (-128, 127), &mut GrainTemplates::default())).err(),
+            Some(ReconError::InvalidParameter { context: "FilmGrainModelOutOfRange" })
         );
     }
 }
