@@ -4,7 +4,6 @@
 use super::facts::PlaneFacts;
 use super::{DeblockBlock, DeblockError};
 
-/// A cell holds its record index plus one, so that an empty cell is zero.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) struct MiCell {
     pub(super) base: u32,
@@ -20,7 +19,6 @@ pub(super) fn reset<T: Copy>(
     resize(cells, len, fill, plane)
 }
 
-/// Sizes `cells` to `len`, keeping the values of the cells it already had.
 pub(super) fn resize<T: Copy>(
     cells: &mut Vec<T>,
     len: usize,
@@ -38,13 +36,10 @@ pub(super) fn resize<T: Copy>(
     Ok(())
 }
 
-/// The record a cell value names; an empty cell names none.
 const fn record(cell: u32) -> usize {
     (cell as usize).wrapping_sub(1)
 }
 
-/// One plane's mode-info record grid (luma or subsampled chroma), lazily
-/// allocated only when sub-PU edge decisions are active.
 pub(super) struct MiGridStorage {
     pub(super) cell_cols: usize,
     pub(super) sub_x: usize,
@@ -58,8 +53,6 @@ pub(super) struct MiGrid<'a> {
     pub(super) chroma: Option<&'a MiGridStorage>,
     pub(super) base_blocks: &'a [DeblockBlock],
     pub(super) overlay_blocks: &'a [DeblockBlock],
-    /// The plane's cell facts, which the edge decisions of a frame without
-    /// sub-PU edges read instead of the records.
     pub(super) facts: Option<&'a PlaneFacts>,
 }
 
@@ -79,7 +72,6 @@ impl MiGrid<'_> {
         }
     }
 
-    /// The first `cols` cells of plane `PLANE` along mode-info row `row`.
     #[inline]
     pub(super) fn row_cells<const PLANE: usize>(
         &self,
@@ -99,7 +91,6 @@ impl MiGrid<'_> {
             .ok_or_else(uncovered)
     }
 
-    /// The record `cell`, at mode-info (`row`, `col`) of plane `PLANE`, names.
     #[expect(clippy::inline_always, reason = "measured deblock hot path")]
     #[inline(always)]
     pub(super) fn record<const PLANE: usize>(
@@ -117,20 +108,8 @@ impl MiGrid<'_> {
             .get(record(cell.base))
             .ok_or(DeblockError::UncoveredMi { row, col })
     }
-
-    /// The record of the cell over mode-info (`row`, `col`).
-    #[cfg(test)]
-    pub(super) fn cell<const PLANE: usize>(&self, row: usize, col: usize) -> Option<&DeblockBlock> {
-        let sub_x = if PLANE == 0 { 0 } else { self.chroma?.sub_x };
-        let cells = self.row_cells::<PLANE>(row, (col >> sub_x) + 1).ok()?;
-        self.record::<PLANE>(*cells.last()?, row, col).ok()
-    }
 }
 
-/// The grid vectors one frame's deblock fills.
-///
-/// They travel on the frame filter records, so the next frame lays its grids
-/// out over the ones the last frame left rather than sizing new ones.
 #[derive(Default)]
 pub(crate) struct DeblockGridStorage {
     pub(super) cells: Vec<MiCell>,
@@ -148,13 +127,10 @@ impl DeblockGridStorage {
     }
 }
 
-/// Ceiling right-shift by `shift` (`0` or `1`) without hardware integer division.
 pub(super) const fn shr_ceil(value: usize, shift: usize) -> usize {
     (value + ((1usize << shift) - 1)) >> shift
 }
 
-/// The cell rows and columns `block` covers in a grid whose cells are
-/// `1 << sub` mode-info units wide and high.
 pub(super) fn block_cells(
     block: &DeblockBlock,
     (mi_rows, mi_cols): (usize, usize),
@@ -197,18 +173,6 @@ impl MiGridStorage {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn from_cells(mi_cols: usize, cells: Vec<MiCell>) -> Self {
-        Self {
-            cell_cols: mi_cols,
-            sub_x: 0,
-            sub_y: 0,
-            plane: splot_recon::PlaneId::Y,
-            cells,
-        }
-    }
-
-    /// Marks every cell of a `mi_rows`-row frame empty.
     pub(super) fn reset(&mut self, mi_rows: usize) -> Result<(), DeblockError> {
         let cell_rows = shr_ceil(mi_rows, self.sub_y);
         let len = cell_rows
@@ -217,7 +181,6 @@ impl MiGridStorage {
         reset(&mut self.cells, len, MiCell::default(), self.plane)
     }
 
-    /// Lays `records` from record index `first` out over the plane grid.
     pub(super) fn fill(
         &mut self,
         extent: (usize, usize),

@@ -119,12 +119,12 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::lossless_luma_uses_generic_prediction_planner",
-    "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_luma_10bit_frames_decode_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra.rs::tests::luma_and_chroma_planners_cover_all_modes_mrl_dip_cfl_and_dpcm",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
-    "cargo test -p splot-decode lossless_luma --locked",
+    "cargo test -p splot-decode pipeline::general_intra::tests::luma_and_chroma_planners_cover_all_modes_mrl_dip_cfl_and_dpcm --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask check-reference-evidence",
     "cargo xtask check-decoder-support",
@@ -173,13 +173,13 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/residual/pipeline/tests.rs::chroma_directional_plan_uses_transform_unit_wide_angle_mapping",
-    "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nondc_chroma_v_and_lossless_sdp_nondc_chroma_v_frames_decode_to_oracle",
+    "crates/splot-decode/src/residual/pipeline/tests.rs::mrl_directional_and_palette_unit_replanning",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
-    "cargo test -p splot-decode chroma_directional_plan_uses_transform_unit_wide_angle_mapping --locked",
-    "cargo test -p splot-decode lossless_nondc_chroma_v_and_lossless_sdp_nondc_chroma_v_frames_decode_to_oracle --locked",
+    "cargo test -p splot-decode pipeline::general_intra_tests::ten_bit_intra_fixtures_decode_to_oracles --locked",
+    "cargo test -p splot-decode pipeline::general_intra_tests::ten_bit_intra_fixtures_decode_to_oracles --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask check-reference-evidence",
     "cargo xtask check-decoder-support",
@@ -229,11 +229,11 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_fsc_d135_10bit_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
-    "cargo test -p splot-decode lossless_fsc_d135_10bit_frame_decodes_to_oracle --locked",
+    "cargo test -p splot-decode pipeline::general_intra_tests --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
     "cargo xtask check-reference-evidence",
@@ -352,30 +352,20 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::every_block_size_context_derives_its_table_max_tx_size",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::every_transform_partition_has_spec_geometry_order_and_middle_flags",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::writer_uses_sequence_selected_transform_partition_cdf",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::sequence_partition_reduction_suppresses_one_axis_four_way_symbol",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::sequence_partition_and_frame_transform_type_reductions_are_independent",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::writer_produced_narrow_four_and_five_way_partitions_are_nonconforming",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::luma_transform_partitions_geometry_cdfs_and_bounds",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::sparse_partition_filter_keeps_record_order_and_original_count",
-    "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::invalid_transform_partition_dimensions_are_a_typed_conformance_error",
-    "crates/splot-decode/src/residual/pipeline/tests.rs::cfl_chroma_keeps_read_order_and_defers_reconstruction",
-    "crates/splot-decode/src/residual/pipeline/tests.rs::palette_map_is_sliced_for_each_partitioned_transform_size",
-    "crates/splot-decode/src/residual/pipeline/tests.rs::smooth_first_partition_handoff_replans_the_origin_transform_unit",
-    "crates/splot-decode/src/residual/pipeline/tests.rs::active_mrl_directional_plan_uses_transform_unit_wide_angle_mapping",
-    "crates/splot-decode/src/residual/pipeline/tests.rs::mrl_chunk_rows_use_transform_local_superblock_boundary",
-    "crates/splot-decode/src/residual/pipeline/tests.rs::four_way_partition_clipped_to_one_unit_keeps_unit_reconstruction_and_deblock_geometry",
-    "crates/splot-decode/src/output/report_tests.rs::reduced_tx_partition_fixtures_match_reference_output_hashes_at_one_and_eight_threads",
-    "crates/splot-decode/src/output/report_tests.rs::reduced_tx_partition_fixtures_eof_fail_closed",
-    "crates/splot-decode/src/output/report_tests.rs::directional_tx_partition_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::general_intra_mode_residual_and_palette_error_taxonomy",
+    "crates/splot-decode/src/residual/pipeline/tests.rs::deblock_recorder_and_chroma_ref_and_chunk_ordering",
+    "crates/splot-decode/src/residual/pipeline/tests.rs::mrl_directional_and_palette_unit_replanning",
+    "crates/splot-decode/src/residual/pipeline/tests.rs::lossless_u_handoff_publication_clipped_partition_and_tile_top_masking",
+    "crates/splot-decode/src/output/report_tests.rs::malformed_truncated_and_mutated_inputs_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
     "cargo test -p splot-decode --lib transform_partition --locked",
-    "cargo test -p splot-decode partition_handoff --locked",
-    "cargo test -p splot-decode directional_tx_partition_fixture --locked",
+    "cargo test -p splot-decode bitstream::tile_payload::general_intra_residual::tests::luma_transform_partitions_geometry_cdfs_and_bounds --locked",
+    "cargo test -p splot-decode bitstream::tile_payload::general_intra_residual::tests::luma_transform_partitions_geometry_cdfs_and_bounds --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
     "cargo xtask check-reference-evidence",
@@ -420,11 +410,10 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::horizontal_cardinal_mrl_tx32_clamps_bottom_edge_rows",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::vertical_cardinal_mrl_tx32_clamps_right_edge_columns",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
 ]
 commands = [
-    "cargo test -p splot-decode cardinal_mrl_tx32_clamps --locked",
+    "cargo test -p splot-decode pipeline::reconstruct::tests --locked",
     "cargo xtask check-feature-status",
 ]
 fixtures = []
@@ -522,13 +511,13 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/output/report_tests.rs::rect_noedge_d113follow_chroma_fixture_matches_reference_output_hash",
+    "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes",
     "crates/splot-decode/src/output/report_tests.rs::partition_symbol_mutation_fails_closed_at_exit_symbol",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
-    "cargo test -p splot-decode pipeline::general_intra::tests --locked",
-    "cargo test -p splot-decode rect_noedge_d113follow_chroma --locked",
+    "cargo test -p splot-decode output::report::tests --locked",
+    "cargo test -p splot-decode output::report::tests --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
     "cargo xtask check-reference-evidence",
@@ -574,16 +563,15 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/residual/pipeline/tests.rs::oversized_explicit_chroma_ref_is_chunked_in_spec_read_order",
-    "crates/splot-decode/src/residual/pipeline/tests.rs::every_av2_block_shape_maps_to_valid_luma_and_chroma_chunk_tx_sizes",
-    "crates/splot-decode/src/residual/pipeline/tests.rs::plans_no_chunk_that_starts_outside_the_frame",
-    "crates/splot-decode/src/output/report_tests.rs::rect_chroma_chunks_444_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/residual/pipeline/tests.rs::deblock_recorder_and_chroma_ref_and_chunk_ordering",
+    "crates/splot-decode/src/residual/pipeline/tests.rs::av2_block_shapes_bounds_alloc_tx_sizes_and_frame_clipping",
+    "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes",
+    "crates/splot-decode/src/output/report_tests.rs::malformed_truncated_and_mutated_inputs_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
     "cargo test -p splot-decode residual::pipeline --locked",
-    "cargo test -p splot-decode rect_chroma_chunks_444 --locked",
+    "cargo test -p splot-decode output::report::tests::fixtures_decode_to_expected_metadata_and_reference_hashes --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
     "cargo xtask check-reference-evidence",
@@ -637,13 +625,13 @@ tests = [
     "crates/splot-decode/src/prediction/inter/mc_tests.rs::dispatcher_copies_reference_planes_across_formats_extents_and_modes",
     "crates/splot-decode/src/prediction/inter/bawp_tests.rs::inter_bawp_uses_full_resolution_444_chroma_geometry",
     "crates/splot-decode/src/prediction/inter/block_tests.rs::interintra_chroma_planes_follow_non420_subsampling",
-    "crates/splot-decode/src/output/report_tests.rs::inter_444_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes",
+    "crates/splot-decode/src/output/report_tests.rs::malformed_truncated_and_mutated_inputs_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
     "cargo test -p splot-decode non420 --locked",
-    "cargo test -p splot-decode inter_444_fixture --locked",
+    "cargo test -p splot-decode output::report::tests::fixtures_decode_to_expected_metadata_and_reference_hashes --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
     "cargo xtask check-reference-evidence",
@@ -804,7 +792,7 @@ tests = [
     "fuzz/decode_tile_payload_harness.rs",
     "crates/splot-decode/src/bitstream/tile_payload/tests.rs",
     "crates/splot-decode/src/bitstream/tile_payload/tile_frontier.rs::tests",
-    "crates/splot-decode/src/output/report.rs::tests::tile_payload_byte_mutations_return_typed_results",
+    "crates/splot-decode/src/output/report.rs::tests::malformed_truncated_and_mutated_inputs_fail_closed",
 ]
 commands = [
     "cargo check --manifest-path fuzz/Cargo.toml --bins --locked",
@@ -1251,7 +1239,7 @@ perf = "not-applicable"
 tests = [
     "crates/splot-validate/src/validator/tests/obu_header_and_syntax.rs::obu_header_and_syntax_batch_1",
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::reserved_obus_and_frame_candidates_and_continuations",
-    "crates/splot-decode/src/pipeline/mod_tests.rs::prepared_byte_stream_discards_reserved_obus_from_annex_b_and_ivf",
+    "crates/splot-decode/src/pipeline/mod_tests.rs::obu_limits_reserved_filtering_and_frame_unit_ordering",
 ]
 commands = [
     "cargo test -p splot-validate validator::tests::obu_header_and_syntax --locked",
@@ -2868,7 +2856,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/metadata.rs::tests", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_truncated_observer_is_silent", "crates/splot-core/src/write/metadata_tests.rs::tests", "crates/splot-decode/src/pipeline/output_effects.rs::tests::metadata_persistence_cancel_scoping_and_cvs_pruning", "crates/splot-decode/src/pipeline/output_effects.rs::tests::brt_classification_duplicate_and_malformed_cases", "crates/splot-decode/src/pipeline/output_effects.rs::tests::ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr", "crates/splot-decode/src/output/report_tests.rs::output_effect_single_frame_fixtures_match_reference_hashes"]
+tests = ["crates/splot-core/src/headers/metadata.rs::tests", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_truncated_observer_is_silent", "crates/splot-core/src/write/metadata_tests.rs::tests", "crates/splot-decode/src/pipeline/output_effects.rs::tests::metadata_persistence_cancel_scoping_and_cvs_pruning", "crates/splot-decode/src/pipeline/output_effects.rs::tests::brt_classification_duplicate_and_malformed_cases", "crates/splot-decode/src/pipeline/output_effects.rs::tests::ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr", "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes"]
 commands = ["cargo test -p splot-core metadata", "cargo test -p splot-validate metadata", "cargo test -p splot-decode output_effect --locked"]
 fixtures = ["tests/fixtures/metadata-short.av2", "tests/fixtures/metadata-group.av2"]
 diagnostics = ["metadata/unit-payload-underflow", "metadata/short-layer-idc-out-of-range", "metadata/group-unit-count-too-large", "metadata/group-header-underflow", "metadata/group-reserved-bits-nonzero", "metadata/group-xlayer-map-global-bit-set", "metadata/group-mlayer-map-below-obu-mlayer", "metadata/temporal-point-info-not-short", "metadata/timecode-seconds-out-of-range", "metadata/timecode-minutes-out-of-range", "metadata/timecode-hours-out-of-range", "metadata/scan-type-pic-struct-reserved", "metadata/persistence-idc-reserved", "metadata/group-layer-idc-reserved", "metadata/hdr-cll-repeat-content-differs", "metadata/hdr-mdcv-repeat-content-differs", "metadata/scan-type-ci-scan-type-mismatch", "metadata/scan-type-ci-scan-type-unestablished", "metadata/scan-type-equal-picture-interval-required", "metadata/scan-type-pic-struct-group-inconsistent"]
@@ -2964,7 +2952,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/metadata.rs::tests", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_semantics_batch_1", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::cancel_unknown_type_emits_nothing", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_truncated_observer_is_silent", "crates/splot-decode/src/pipeline/output_effects.rs::tests::metadata_persistence_cancel_scoping_and_cvs_pruning", "crates/splot-decode/src/pipeline/output_effects.rs::tests::brt_classification_duplicate_and_malformed_cases", "crates/splot-decode/src/pipeline/output_effects.rs::tests::ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr", "crates/splot-decode/src/output/report_tests.rs::output_effect_single_frame_fixtures_match_reference_hashes"]
+tests = ["crates/splot-core/src/headers/metadata.rs::tests", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_semantics_batch_1", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::cancel_unknown_type_emits_nothing", "crates/splot-validate/src/validator/tests/metadata_semantics.rs::metadata_truncated_observer_is_silent", "crates/splot-decode/src/pipeline/output_effects.rs::tests::metadata_persistence_cancel_scoping_and_cvs_pruning", "crates/splot-decode/src/pipeline/output_effects.rs::tests::brt_classification_duplicate_and_malformed_cases", "crates/splot-decode/src/pipeline/output_effects.rs::tests::ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr", "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes"]
 commands = ["cargo test -p splot-core metadata", "cargo test -p splot-validate metadata", "cargo test -p splot-decode output_effect --locked"]
 fixtures = ["tests/fixtures/metadata-group.av2"]
 diagnostics = ["metadata/group-unit-count-too-large", "metadata/group-header-underflow", "metadata/group-reserved-bits-nonzero", "metadata/group-xlayer-map-global-bit-set", "metadata/group-mlayer-map-below-obu-mlayer", "metadata/persistence-idc-reserved", "metadata/group-layer-idc-reserved"]
@@ -3741,7 +3729,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/frame/tail.rs::tests::parse_intra_tail_full_lossy_with_grain", "crates/splot-core/src/headers/frame/global_motion.rs::tests", "crates/splot-decode/src/reference/buffer_tests.rs::refresh_preserves_order_hints_gm_state_and_retained_pipeline_products", "crates/splot-decode/src/prediction/inter/tests.rs::global_motion_fixtures_match_reference_hashes", "crates/splot-core/src/write/frame_tail.rs::tests::intra_tail_inference_true_is_rejected"]
+tests = ["crates/splot-core/src/headers/frame/tail.rs::tests::parse_intra_tail_full_lossy_with_grain", "crates/splot-core/src/headers/frame/global_motion.rs::tests", "crates/splot-decode/src/reference/buffer_tests.rs::retained_products_error_paths_lr_taps_and_ccso_sb_reuse", "crates/splot-decode/src/prediction/inter/tests.rs::global_motion_fixtures_match_reference_hashes", "crates/splot-core/src/write/frame_tail.rs::tests::intra_tail_inference_true_is_rejected"]
 commands = ["cargo test -p splot-core global_motion --locked", "cargo test -p splot-decode global_motion --locked", "cargo xtask conformance", "cargo xtask check-reference-evidence"]
 fixtures = ["tests/fixtures/frame-header-core.av2", "tests/conformance/vectors/valid/syn-2frame-global-translation-64x64-q80.ivf", "tests/conformance/vectors/valid/syn-2frame-global-rotzoom-64x64-q80.ivf", "tests/conformance/vectors/valid/syn-2frame-global-affine-64x64-q80.ivf"]
 diagnostics = []
@@ -7864,16 +7852,15 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/reconstruct/edge_tests.rs::middle_directional_clamps_right_edge_columns",
-    "crates/splot-decode/src/pipeline/reconstruct/edge_tests.rs::secondary_mrl_blends_only_prediction_units_larger_than_4x4",
-    "crates/splot-decode/src/pipeline/reconstruct/edge_tests.rs::middle_directional_mrl_top_row_clamps_bottom_edge_rows",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::fallbacks_ibp_cardinal_mrl_right_edge_and_all_modes",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
     "crates/splot-decode/src/residual/pipeline/tests.rs::cctx_prediction_clips_frame_edges_and_preserves_band_bounds",
     "crates/splot-decode/src/support/pipeline_limits.rs::frame_budget_charges_reconstruction_padding_before_allocation",
-    "crates/splot-recon/src/workspace_tests.rs::band_workspace_and_intra_edges_behave_as_expected",
+    "crates/splot-recon/src/workspace_tests.rs::clipped_residuals_surfaces_bands_and_packed_publish",
     "crates/splot-recon/src/frame.rs::tests::frame_construction_storage_validation_and_shared_handles",
     "crates/splot-decode/src/prediction/inter/reference_tests.rs::reference_waits_for_mi_padding_rows_to_be_published",
     "crates/splot-decode/src/prediction/inter/mv_scaling_tests.rs::reference_storage_bounds_preserve_header_scaling",
-    "crates/splot-decode/src/filters/source_tests.rs::finalized_lease_includes_reconstructed_padding_beyond_coded_height",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
 ]
 commands = [
     "python3 scripts/check-external-vectors.py ewouth-av2 .work/ewouth-av2",
@@ -9131,7 +9118,7 @@ perf = "not-applicable"
 tests = [
     "crates/splot-decode/src/tile/block_context.rs::tests",
     "crates/splot-decode/src/support/capability.rs::tests",
-    "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::lossless_luma_uses_generic_prediction_planner",
+    "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::luma_and_chroma_planners_cover_all_modes_mrl_dip_cfl_and_dpcm",
     "crates/splot-decode/src/residual/pipeline.rs::tests",
     "crates/splot-decode/src/filters/cdef.rs::tests",
     "crates/splot-decode/src/filters/deblock.rs::tests",
@@ -9139,7 +9126,7 @@ tests = [
     "crates/splot-decode/src/pipeline/reconstruct.rs::tests",
     "crates/splot-decode/src/prediction/inter/mc.rs::tests",
     "crates/splot-decode/src/pipeline/general_intra_tests",
-    "crates/splot-decode/src/pipeline/general_intra_tests/general_intra_cdef_tests.rs",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::cdef_deblock_and_chroma_pair_fixtures_decode_to_oracles",
     "crates/splot-decode/src/prediction/inter/tests",
     "crates/splot-decode/src/bitstream/tile_payload",
     "crates/splot-decode/src/bitstream/tile_payload/cdf",
@@ -9165,7 +9152,7 @@ fixtures = [
     "crates/splot-decode/src/filters/deblock.rs",
     "crates/splot-decode/src/pipeline/general_intra.rs",
     "crates/splot-decode/src/pipeline/general_intra_tests.rs",
-    "crates/splot-decode/src/pipeline/general_intra_tests/general_intra_cdef_tests.rs",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::cdef_deblock_and_chroma_pair_fixtures_decode_to_oracles",
     "crates/splot-decode/src/prediction/intra.rs",
     "crates/splot-decode/src/support/pipeline_limits.rs",
     "crates/splot-decode/src/reference/buffer.rs",
@@ -9877,7 +9864,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-recon/src/intra.rs::tests::block_sizes_and_dc_predictions_cover_shapes_edges_and_errors",
-    "crates/splot-recon/src/workspace_tests.rs::workspace_allocates_planes_writes_reads_and_freezes",
+    "crates/splot-recon/src/workspace_tests.rs::workspace_alloc_copy_freeze_and_validation",
 ]
 commands = [
     "cargo test -p splot-recon --locked",
@@ -9997,7 +9984,7 @@ tests = [
     "crates/splot-recon/src/intra_dc_subsampled.rs::tests::intra_dc_subsampled_rejects_edge_samples_out_of_range",
     "crates/splot-recon/src/intra_dc_subsampled.rs::tests::intra_dc_subsampled_into_fills_rectangle_with_stride",
     "crates/splot-recon/src/intra_dc_subsampled.rs::tests::intra_dc_subsampled_into_validates_output_stride_and_length",
-    "crates/splot-recon/src/workspace_tests.rs::workspace_allocates_planes_writes_reads_and_freezes",
+    "crates/splot-recon/src/workspace_tests.rs::workspace_alloc_copy_freeze_and_validation",
 ]
 commands = [
     "cargo test -p splot-recon intra_dc_subsampled --locked",
@@ -10051,7 +10038,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-recon/src/intra_smooth.rs::tests::smooth_golden_vectors_stride_and_validation",
+    "crates/splot-recon/src/intra_smooth.rs::tests::smooth_golden_vectors_stride_validation_and_lane_oracle",
 ]
 commands = [
     "cargo test -p splot-recon --locked",
@@ -10166,7 +10153,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_bilinear_and_idif_match_oracle",
+    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_and_middle_bilinear_and_idif_match_oracle",
     "crates/splot-recon/src/intra_directional_angle.rs::tests::directional_validation_and_edge_filter_invariants",
 ]
 commands = [
@@ -10221,8 +10208,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_bilinear_and_idif_match_oracle",
-    "crates/splot-recon/src/intra_directional_angle.rs::tests::middle_bilinear_and_idif_match_oracle",
+    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_and_middle_bilinear_and_idif_match_oracle",
 ]
 commands = [
     "cargo test -p splot-recon intra_directional_angle --locked",
@@ -10284,9 +10270,9 @@ tests = [
     "crates/splot-recon/src/intra_ibp_dc.rs::tests::ibp_dc_no_edges_is_validated_no_op",
     "crates/splot-recon/src/intra_ibp_dc.rs::tests::ibp_dc_accepts_10_bit_samples",
     "crates/splot-recon/src/intra_ibp_dc.rs::tests::ibp_dc_rejects_invalid_prediction_output_without_mutation",
-    "crates/splot-recon/src/workspace_tests.rs::workspace_allocates_planes_writes_reads_and_freezes",
+    "crates/splot-recon/src/workspace_tests.rs::workspace_alloc_copy_freeze_and_validation",
     "crates/splot-recon/src/workspace_tests.rs::workspace_ibp_dc_top_left_uses_dc_midpoint_without_edges",
-    "crates/splot-recon/src/workspace_tests.rs::surfaces_frame_rect_and_owned_rect_support_writes_and_residuals",
+    "crates/splot-recon/src/workspace_tests.rs::clipped_residuals_surfaces_bands_and_packed_publish",
 ]
 commands = [
     "cargo test -p splot-recon ibp --locked",
@@ -10348,9 +10334,9 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-recon/src/workspace_tests.rs",
-    "crates/splot-recon/src/workspace_tests.rs::workspace_allocates_planes_writes_reads_and_freezes",
+    "crates/splot-recon/src/workspace_tests.rs::workspace_alloc_copy_freeze_and_validation",
     "crates/splot-recon/src/workspace_tests.rs::workspace_ibp_dc_top_left_uses_dc_midpoint_without_edges",
-    "crates/splot-recon/src/workspace_tests.rs::surfaces_frame_rect_and_owned_rect_support_writes_and_residuals",
+    "crates/splot-recon/src/workspace_tests.rs::clipped_residuals_surfaces_bands_and_packed_publish",
 ]
 commands = [
     "cargo test -p splot-recon workspace --locked",
@@ -10398,8 +10384,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-recon/src/workspace_tests.rs::workspace_allocates_planes_writes_reads_and_freezes",
-    "crates/splot-recon/src/workspace_tests.rs::workspace_rejects_invalid_geometry_and_out_of_range_samples",
+    "crates/splot-recon/src/workspace_tests.rs::workspace_alloc_copy_freeze_and_validation",
 ]
 commands = [
     "cargo test -p splot-recon workspace_copy_rect_within_plane --locked",
@@ -10511,11 +10496,11 @@ tests = [
     "crates/splot-recon/src/dequant.rs::tests::dc_quantizer_selects_plane_delta",
     "crates/splot-recon/src/dequant.rs::tests::ac_quantizer_uses_zero_for_luma_and_delta_for_chroma",
     "crates/splot-recon/src/dequant.rs::tests::quantizer_composition_reaches_zero_index_special_case",
-    "crates/splot-decode/src/pipeline/general_intra_tests.rs::seqdeltaq_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles",
 ]
 commands = [
     "cargo test -p splot-recon dequant --locked",
-    "cargo test -p splot-decode seqdeltaq_intra_frame_decodes_to_oracle --locked",
+    "cargo test -p splot-decode pipeline::general_intra_tests --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo clippy -p splot-recon --all-targets --locked -- -D warnings",
     "RUSTDOCFLAGS=\"-D warnings\" cargo doc -p splot-recon --no-deps --locked",
@@ -11521,8 +11506,8 @@ perf = "not-applicable"
 tests = [
     "crates/splot-recon/src/dequant_process.rs::tests::scalar_dequant_qm_and_validation_invariants",
     "crates/splot-recon/src/dequant_process.rs::tests::lane_groups_match_the_per_coefficient_reference",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::resolve_block_qm_selects_level_plane_and_offset",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::qmseg_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::eight_bit_lossless_and_directional_oracles",
 ]
 commands = [
     "cargo test -p splot-recon dequant_process --locked",
@@ -11943,18 +11928,12 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::tests::empty_ivf_decodes_to_empty_frame_set",
-    "crates/splot-decode/src/output/report.rs::tests::empty_ivf_decodes_to_deterministic_empty_hash_report",
-    "crates/splot-decode/src/output/report.rs::tests::truncated_empty_ivf_fails_as_malformed_source",
-    "crates/splot-decode/src/output/report.rs::tests::standalone_open_loop_key_matches_expected_output_hash",
-    "crates/splot-decode/src/output/report.rs::tests::minimal_fixture_decodes_to_hash_report",
-    "crates/splot-decode/src/output/report.rs::tests::zero_ivf_timebase_does_not_block_hash_output",
-    "crates/splot-decode/src/output/report.rs::tests::hash_report_records_resolved_thread_count",
-    "crates/splot-decode/src/output/report.rs::tests::raw_annex_b_payload_decodes_to_hash_report",
+    "crates/splot-decode/src/pipeline/mod.rs::tests::output_adapters_and_bitstream_fixtures_enforce_pipeline_contracts",
+    "crates/splot-decode/src/output/report.rs::tests::fixtures_decode_to_expected_metadata_and_reference_hashes",
+    "crates/splot-decode/src/output/report.rs::tests::malformed_truncated_and_mutated_inputs_fail_closed",
+    "crates/splot-decode/src/output/report.rs::tests::multithreaded_and_random_access_fixtures_match_oracles",
     "crates/splot-decode/src/output/report.rs::tests::tile_trace_mismatch_fails_closed_as_unsupported",
-    "crates/splot-decode/src/output/report.rs::tests::tile_payload_byte_mutations_return_typed_results",
-    "crates/splot-decode/src/output/report.rs::tests::long_hash_decode_keeps_reference_storage_bounded",
-    "crates/splot-decode/src/output/report.rs::tests::decoded_hash_is_deterministic_across_thread_policies",
+    "crates/splot-decode/src/output/report.rs::tests::limits_reference_store_bounds_and_mt_order_hint_wrap_parity",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_for_minimal_fixture",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_creates_no_implicit_output_file",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_leaves_existing_output_path_untouched",
@@ -12060,11 +12039,9 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::luma_txtype_residual_lr_handoff_retains_non_dct_luma_tx_type",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::luma_txtype_residual_lr_handoff_skips_intra_ist_for_non_sec_tx_type",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::luma_txtype_residual_adst_adst_uses_reduced_ist_eob_limit",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::luma_txtype_residual_staged_base_config_uses_retained_luma_tx_type",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::fsc_idtx_block_reconstructs_without_tcq_dequant_shift",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::transform_tool_handoff_lossless_fsc_ist_and_cctx_rules",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::tx_type_tables_ist_domains_and_staged_configs",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -12215,7 +12192,7 @@ tests = [
     "crates/splot-core/src/headers/frame/info.rs::tests::frame_header_core_inter_missing_lr_reference_taps_is_a_coverage_stop",
     "crates/splot-decode/src/bitstream/tile_payload/tile_frontier_tests.rs::temporal_frame_wiener_ns_without_local_bank_keeps_lr_unit_syntax_enabled",
     "crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs::current_cursor_retains_active_frame_level_wiener_ns_source_blocks",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::owned_multi_stripe_10bit_filter_matches_monolithic_and_publishes_contiguously",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -12331,13 +12308,13 @@ tests = [
     "crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs::switchable_lr_rejects_chroma_before_symbol_read",
     "crates/splot-decode/src/bitstream/tile_payload/tile_frontier_tests.rs::switchable_luma_without_frame_filter_keeps_lr_unit_syntax_enabled",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::keeps_switchable_restoration_types_in_separate_runs",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::switchable_luma_dispatches_mixed_units_from_one_snapshot",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
     "cargo test -p splot-decode tile_payload::cdf --locked",
     "cargo test -p splot-decode partition_traversal --locked",
-    "cargo test -p splot-decode wienerns --locked",
+    "cargo test -p splot-decode bitstream::tile_payload::cdf::block_read::tests::reads_supported_block_symbol_rows --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
     "cargo xtask check-reference-evidence",
@@ -12550,14 +12527,13 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::lr_source_window_reuses_storage_after_an_error",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::lr_block_destination_lands_in_its_rectangle",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::predeblocked_filter_tail_matches_the_combined_path",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_and_out_of_order_mt_stripes_match_across_tile_seams_depths_and_lossless",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
 ]
 commands = [
     "cargo xtask check-feature-status",
     "cargo xtask check-decoder-support",
-    "cargo test -p splot-decode lr_source_window_reuses_storage_after_an_error --locked",
+    "cargo test -p splot-decode final_filters --locked",
 ]
 fixtures = [
     "local decoder mission fixture",
@@ -12654,14 +12630,12 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::tx_skip_grid_retention_preserves_skip_flag_for_nonzero_eob_record",
-    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::tx_skip_grid_retention_clamps_bottom_edge_overhang",
-    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::tx_skip_grid_retention_rejects_out_of_frame_origin",
+    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::tx_skip_and_cdef_skip_grids_reuse_clamp_and_reject_conflicts",
 ]
 commands = [
     "cargo xtask check-feature-status",
     "cargo xtask check-decoder-support",
-    "cargo test -p splot-decode tx_skip_grid_retention --locked",
+    "cargo test -p splot-decode filters::wienerns_lr::tx_records::grid_tests --locked",
 ]
 fixtures = [
     "crates/splot-decode/src/filters/wienerns_lr.rs",
@@ -12704,13 +12678,13 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::wiener_ns_luma_worker_scratch_retention_is_bounded",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::bru_unset_mode_fails_closed_and_active_mask_gates_lr_blocks",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::lr_source_scratch_does_not_retain_oversized_buffers",
 ]
 commands = [
     "cargo xtask check-feature-status",
     "cargo xtask check-decoder-support",
-    "cargo test -p splot-decode wiener_ns_luma_worker_scratch_retention_is_bounded --locked",
+    "cargo test -p splot-decode final_filters --locked",
 ]
 fixtures = [
     "local decoder mission fixture",
@@ -12753,13 +12727,12 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::owned_setup_derives_lossless_grid_before_deblock_records_move",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::owned_multi_stripe_10bit_filter_matches_monolithic_and_publishes_contiguously",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
 ]
 commands = [
     "cargo xtask check-feature-status",
     "cargo xtask check-decoder-support",
-    "cargo test -p splot-decode owned_multi_stripe_10bit_filter_matches_monolithic_and_publishes_contiguously --locked",
+    "cargo test -p splot-decode inline_mt_restored_bru_and_lr_block_helpers --locked",
 ]
 fixtures = [
     "local decoder mission fixture",
@@ -12835,12 +12808,12 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::selectable_tx_records_populate_live_tx_skip_grid",
+    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::tx_skip_and_cdef_skip_grids_reuse_clamp_and_reject_conflicts",
 ]
 commands = [
     "cargo xtask check-feature-status",
     "cargo xtask check-decoder-support",
-    "cargo test -p splot-decode selectable_tx_records_populate_live_tx_skip_grid --locked",
+    "cargo test -p splot-decode filters::wienerns_lr::tx_records::grid_tests --locked",
 ]
 fixtures = [
     "local decoder mission fixture",
@@ -12926,35 +12899,31 @@ tests = [
     "crates/splot-decode/src/prediction/inter/block/resolve.rs::tests::local_intrabc_replays_chroma_partition_padding_in_leaf_order",
     "crates/splot-decode/tests/frame_pipelining.rs::intrabc_morph_offset_vector_outside_the_tile_is_rejected_at_every_width",
     "crates/splot-decode/tests/frame_pipelining.rs::intrabc_vectors_outside_the_local_and_global_areas_are_rejected_at_every_width",
-    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::inter_partition_reader_uses_sequence_selected_reduced_cdf",
-    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::inter_reduced_partition_set_suppresses_one_axis_four_way_symbol",
-    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::writer_produced_inter_narrow_four_and_five_way_partitions_are_malformed",
-    "crates/splot-decode/src/output/report_tests.rs::reduced_tx_partition_fixtures_match_reference_output_hashes_at_one_and_eight_threads",
-    "crates/splot-decode/src/output/report_tests.rs::reduced_tx_partition_fixtures_eof_fail_closed",
+    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::tx_partition_symbols_and_error_mapping",
+    "crates/splot-decode/src/output/report_tests.rs::malformed_truncated_and_mutated_inputs_fail_closed",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::selectable_tx_grid_records_observed_luma_only_block_8x32_region",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::selectable_tx_grid_rejects_empty_transform_dimensions",
-    "crates/splot-decode/src/filters/wienerns_lr/tx_records.rs::tests::tx_skip_grid_retention_preserves_skip_flag_for_nonzero_eob_record",
+    "crates/splot-decode/src/filters/wienerns_lr/tx_records.rs::tests::tx_skip_and_cdef_skip_grids_reuse_clamp_and_reject_conflicts",
     "crates/splot-decode/src/filters/wienerns_lr/intrabc_records.rs::tests::parser_bounds_drl_selection_and_reads_syntax_variants",
     "crates/splot-decode/src/filters/wienerns_lr/intrabc_records.rs::tests::luma_prediction_geometry_valid_clamped_and_rejected_cases",
     "crates/splot-decode/src/filters/wienerns_lr/intrabc_records.rs::tests::drl_bits_force_int_mv_and_non_mixed_region_gating",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block.rs::tests::active_fsc_mode_metadata_is_retained",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::fsc_mode_luma_transform_handoff_derives_idtx_without_luma_context",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::non_fsc_luma_transform_handoff_still_requires_luma_context",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::transform_tool_handoff_lossless_fsc_ist_and_cctx_rules",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop_tests.rs::nonzero_eob_covers_direct_refined_and_max_values",
-    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::selectable_tx_records_populate_live_tx_skip_grid",
-    "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs::tx_skip_and_cdef_skip_grids_reuse_clamp_and_reject_conflicts",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
     "cargo test -p splot-decode filters::wienerns_lr::tx_records --locked",
     "cargo test -p splot-decode bitstream::tile_payload::general_intra_block::tests::active_fsc_mode_metadata_is_retained --locked",
     "cargo test -p splot-decode --tests active_fsc_mode_metadata_is_retained --locked",
-    "cargo test -p splot-decode --tests luma_transform_handoff --locked",
+    "cargo test -p splot-decode --tests transform_tool_handoff_lossless_fsc_ist_and_cctx_rules --locked",
     "SPLOT_LOCAL_DECODER_MISSION_IVF=<local mission fixture> cargo run -p splot-cli --locked -- decode --json --output-format hash $SPLOT_LOCAL_DECODER_MISSION_IVF",
     "cargo test -p splot-decode bitstream::tile_payload::general_intra_block::tests::active_fsc_mode_metadata_is_retained --locked",
     "cargo test -p splot-decode bitstream::tile_payload::general_intra_block::tests::active_fsc_mode_metadata_is_retained --locked",
     "cargo test -p splot-decode bitstream::tile_payload::general_intra_block::tests::active_fsc_mode_metadata_is_retained --locked",
-    "cargo test -p splot-decode general_intra_residual --locked",
+    "cargo test -p splot-decode bitstream::tile_payload::general_intra_block::tests::active_fsc_mode_metadata_is_retained --locked",
 ]
 fixtures = [
     "tests/conformance/vectors/invalid/syn-intrabc-morph-offset-dv-512x128.ivf",
@@ -13128,14 +13097,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::cfl_above_average_uses_block_left_not_internal_64_pixel_boundaries",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::cfl_left_average_uses_block_top_not_internal_64_pixel_boundaries",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::cfl_derived_alpha_above_uses_transform_local_boundary",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::cfl_luma_sample_repeats_last_downsampled_row_at_frame_edge",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::cfl_reconstruction_supports_non_420_chroma_geometry",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::cfl_luma_sample_uses_422_and_444_filters",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::mhccp_reference_extensions_use_non_420_subsampling",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::mhccp_reference_extensions_use_luma_pixel_threshold_for_420",
+    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::cfl_predict_pairs_gather_models_and_mhccp_match_oracle",
     "crates/splot-cli/tests/conformance.rs::conformance_corpus_matches_manifest",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
@@ -13187,14 +13149,11 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-recon/src/mhccp.rs::tests::parameter_derivation_ignores_uncaptured_prediction_padding",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::mhccp_bottom_edge_keeps_full_prediction_with_clipped_reference_extent",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::mhccp_rejects_reference_origin_outside_frame",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::mhccp_reference_extensions_use_luma_pixel_threshold_for_420",
-    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::mhccp_reference_extensions_use_non_420_subsampling",
+    "crates/splot-decode/src/prediction/chroma/cfl_tests.rs::cfl_predict_pairs_gather_models_and_mhccp_match_oracle",
 ]
 commands = [
     "cargo test -p splot-recon mhccp --locked",
-    "cargo test -p splot-decode --lib 'prediction::chroma::cfl::tests::mhccp_' --locked",
+    "cargo test -p splot-decode --lib 'prediction::chroma::cfl::tests::cfl_predict_pairs_gather_models_and_mhccp_match_oracle' --locked",
     "cargo xtask check-feature-status",
 ]
 fixtures = []
@@ -13357,7 +13316,7 @@ tests = [
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block.rs::tests::directional_luma_mrl_zero_is_consumed_when_mrls_are_enabled",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block.rs::tests::active_mrl_metadata_is_retained_after_mrl_sec_index_is_consumed",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block.rs::tests::mrl_symbols_use_retained_neighbour_contexts",
-    "crates/splot-decode/src/pipeline/reconstruct/edge_tests.rs::secondary_mrl_blends_only_prediction_units_larger_than_4x4",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
 ]
 commands = [
     "cargo test -p splot-decode tile_payload::cdf --locked",
@@ -13414,10 +13373,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::dctonly_residual_admits_luma_when_ist_cannot_read_after_eob_limit",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::dctonly_residual_maps_nonzero_intra_tx_type_to_non_dct",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::dctonly_residual_maps_intra_tx_type_zero_to_dct_dct",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::dctonly_residual_long_set_maps_dct_symbol_only_for_long_side_dct",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::transform_tool_handoff_lossless_fsc_ist_and_cctx_rules",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::tx_type_tables_ist_domains_and_staged_configs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs::tx_partition_rows_load_defaults_and_report_selector_errors",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_read.rs::tests::reads_supported_block_symbol_rows",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
@@ -13482,8 +13439,7 @@ tests = [
     "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs::tx_partition_rows_load_defaults_and_report_selector_errors",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_read.rs::tests::reads_supported_block_symbol_rows",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_read.rs::tests::update_mode_controls_only_selected_block_symbol_rows",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::dctonly_residual_admits_luma_when_intra_ist_reads_zero_sec_tx_type",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::dctonly_residual_rejects_intra_ist_without_luma_context",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::transform_tool_handoff_lossless_fsc_ist_and_cctx_rules",
 ]
 commands = [
     "cargo test -p splot-decode tile_payload::cdf --locked",
@@ -13536,7 +13492,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::dctonly_residual_lr_handoff_admits_active_intra_ist_metadata",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::transform_tool_handoff_lossless_fsc_ist_and_cctx_rules",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -13589,15 +13545,14 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::dctonly_residual_lr_handoff_reads_cctx_metadata",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::transform_tool_handoff_lossless_fsc_ist_and_cctx_rules",
     "crates/splot-recon/src/dequant_process/cctx.rs::tests::minus_30_degrees_rotates_a_u_only_pair",
     "crates/splot-recon/src/dequant_process/cctx.rs::tests::pair_groups_match_the_per_coefficient_reference",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs::tests::cctx_pair_uses_u_transform_type_for_all_zero_v_block",
 ]
 commands = [
-    "cargo test -p splot-decode dctonly_residual_lr_handoff_reads_cctx_metadata --locked",
+    "cargo test -p splot-decode transform_tool_handoff_lossless_fsc_ist_and_cctx_rules --locked",
     "cargo test -p splot-recon dequant_process::cctx --locked",
-    "cargo test -p splot-decode cctx_pair_uses_u_transform_type_for_all_zero_v_block --locked",
+    "cargo test -p splot-decode transform_tool_handoff_lossless_fsc_ist_and_cctx_rules --locked",
     "cargo xtask check-feature-status",
     "cargo xtask check-decoder-support",
 ]
@@ -14550,7 +14505,7 @@ tests = [
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::planner_limits_enforced_for_stream_and_bytes",
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::byte_planning_is_deterministic_across_thread_policies",
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::reserved_obus_and_frame_candidates_and_continuations",
-    "crates/splot-decode/src/pipeline/mod_tests.rs::prepared_byte_stream_discards_reserved_obus_from_annex_b_and_ivf",
+    "crates/splot-decode/src/pipeline/mod_tests.rs::obu_limits_reserved_filtering_and_frame_unit_ordering",
     "crates/splot-decode/src/output/raw_tests.rs::advisory_ivf_metadata_and_empty_record_preserve_raw_output",
     "crates/splot-decode/src/output/raw_tests.rs::empty_ivf_record_is_charged_to_the_record_limit",
     "crates/splot-decode/src/output/raw_tests.rs::non_av2_ivf_codec_is_a_typed_source_rejection",
@@ -14667,9 +14622,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod_tests.rs::multiple_tile_groups_decode_bit_exact",
-    "crates/splot-decode/src/pipeline/mod_tests.rs::continuation_prefix_locates_structure_with_and_without_header_copy",
-    "crates/splot-decode/src/pipeline/mod_tests.rs::continuation_prefix_rejects_mismatch_and_eof_in_header_copy",
+    "crates/splot-decode/src/pipeline/mod_tests.rs::output_adapters_and_bitstream_fixtures_enforce_pipeline_contracts",
+    "crates/splot-decode/src/pipeline/mod_tests.rs::in_band_long_term_prelude_and_continuation_prefix_rules",
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs::reserved_obus_and_frame_candidates_and_continuations",
     "crates/splot-cli/tests/conformance.rs::conformance_corpus_matches_manifest",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
@@ -14786,13 +14740,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_rejects_candidate_envelope_mismatch_before_slicing",
-    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_rejects_absent_frame_header_facts_without_guessing",
-    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_rejects_incomplete_tile_group_structure",
-    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_rejects_invalid_locally_parsed_tile_group_structure",
-    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_enforces_tile_count_and_payload_limits",
-    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_rejects_unsupported_position_and_frame_paths",
-    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_is_deterministic_across_decode_context_thread_policies",
+    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_rejections_limits_and_bru_gating",
+    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_single_multi_ivf_parser_facts_and_determinism",
 ]
 commands = [
     "cargo test -p splot-core frame_header_core --locked",
@@ -14959,8 +14908,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_state_tests.rs::update_after_coeffs_writes_above_and_left_ranges_only", "crates/splot-decode/src/bitstream/tile_payload/coeff_state_tests.rs::update_after_coeffs_rejects_bad_facts_without_mutation", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::coefficient_context_state_failures_have_exhaustive_typed_taxonomy", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
-commands = ["cargo test -p splot-decode coeff_state --locked", "cargo test -p splot-decode coefficient_context_state --locked", "cargo xtask decoder-fixtures verify", "cargo test -p splot-cli --test decoder_oracle --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_state_tests.rs::update_after_coeffs_writes_above_and_left_ranges_only", "crates/splot-decode/src/bitstream/tile_payload/coeff_state_tests.rs::update_after_coeffs_rejects_bad_facts_without_mutation", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::general_intra_mode_residual_and_palette_error_taxonomy", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
+commands = ["cargo test -p splot-decode coeff_state --locked", "cargo test -p splot-decode bitstream::tile_payload::coeff_state::tests::update_after_coeffs_rejects_bad_facts_without_mutation --locked", "cargo xtask decoder-fixtures verify", "cargo test -p splot-cli --test decoder_oracle --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_state.rs",
@@ -14998,8 +14947,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::luma_skip_fixture_decodes_skip_branch_through_general_path", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::cctx_pair_uses_u_transform_type_for_all_zero_v_block"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails"]
+commands = ["cargo test -p splot-decode bitstream::tile_payload::general_intra_residual::tests::secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
@@ -15036,8 +14985,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::luma_skip_fixture_decodes_skip_branch_through_general_path", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::cctx_pair_uses_u_transform_type_for_all_zero_v_block"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails"]
+commands = ["cargo test -p splot-decode bitstream::tile_payload::general_intra_residual::tests::secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_state.rs",
@@ -15238,8 +15187,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::luma_skip_fixture_decodes_skip_branch_through_general_path", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_live_path_reads_base_br_sign_quant_and_commits"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_live_path_reads_base_br_sign_quant_and_commits"]
+commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode bitstream::tile_payload::coeff_loop::ordinary_pass::tests::staged_ordinary_live_path_reads_base_br_sign_quant_and_commits --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop_tests.rs",
@@ -15360,7 +15309,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/pipeline/frame_lifecycle.rs::crop_tests",
-    "crates/splot-decode/src/output/report.rs::tests::crop_window_fixture_reports_and_hashes_only_visible_samples",
+    "crates/splot-decode/src/output/report.rs::tests::fixtures_decode_to_expected_metadata_and_reference_hashes",
 ]
 commands = [
     "cargo test -p splot-decode crop_window --locked",
@@ -15510,9 +15459,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::palette_source_failures_are_malformed_at_the_palette_token_boundary",
-    "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::palette_first_line_copy_is_a_typed_conformance_error",
-    "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::palette_entropy_failures_are_typed_internal_and_fail_atomic",
+    "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::general_intra_mode_residual_and_palette_error_taxonomy",
     "crates/splot-decode/src/residual/pipeline/palette.rs::tests::palette_cdf_alphabets_and_color_order_stay_inside_palette_size",
     "crates/splot-decode/src/output/raw_tests.rs::truncated_palette_tile_terminal_fails_closed_before_raw_output",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
@@ -15565,8 +15512,8 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant_tests.rs::golomb_prefix_boundary_is_writer_backed", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state_tests.rs::strict_quant_magnitude_bounds_include_both_signs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state_tests.rs::strict_quant_bound_is_checked_after_hidden_parity_and_tcq", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::coefficient_parse_failures_have_typed_recursive_taxonomy", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::coefficient_entropy_and_geometry_failures_are_typed_header_state", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::coefficient_defensive_eof_keeps_each_syntax_owner", "crates/splot-decode/src/output/raw_tests.rs::truncated_palette_tile_terminal_fails_closed_before_raw_output", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask decoder-fixtures verify", "cargo test -p splot-cli --test decoder_oracle --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant_tests.rs::golomb_prefix_boundary_is_writer_backed", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state_tests.rs::strict_quant_magnitude_bounds_include_both_signs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state_tests.rs::strict_quant_bound_is_checked_after_hidden_parity_and_tcq", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::general_intra_mode_residual_and_palette_error_taxonomy", "crates/splot-decode/src/output/raw_tests.rs::truncated_palette_tile_terminal_fails_closed_before_raw_output", "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
+commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode bitstream::tile_payload::coeff_loop::quant_state::tests::strict_quant_bound_is_checked_after_hidden_parity_and_tcq --locked", "cargo xtask decoder-fixtures verify", "cargo test -p splot-cli --test decoder_oracle --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "tests/conformance/vectors/valid/syn-golomb-lossless-mono-16x16.ivf",
     "tests/conformance/decoder-oracle.toml",
@@ -15610,14 +15557,12 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::general_intra_reconstruction_failures_have_typed_taxonomy",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::reconstruct_into_keeps_output_on_truncated_inputs",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::intra_residual_error_does_not_publish_or_lose_scratch_storage",
+    "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs::general_intra_mode_residual_and_palette_error_taxonomy",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
     "crates/splot-recon/src/workspace_rows.rs::tests::rejected_inputs_leave_the_plane_unchanged",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::q80_intra_frame_reconstructs_flat_planes",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::q80_intra_frame_hash_is_stable",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::q180_cos_intra_frame_decodes_multi_coefficient_luma",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::luma_skip_fixture_decodes_skip_branch_through_general_path",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::eight_bit_lossless_and_directional_oracles",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
     "crates/splot-cli/tests/decode_cli.rs::general_intra_fixtures_decode_to_distinct_pinned_hashes",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
@@ -15676,8 +15621,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::quad_multiblock_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::q80_intra_frame_reconstructs_flat_planes",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::eight_bit_lossless_and_directional_oracles",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -15728,7 +15673,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::deep_split_sub_32x32_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -15777,7 +15722,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::smooth_chroma_split_subblock_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
     "crates/splot-decode/src/tile/block_context.rs::tests::large_chroma_smooth_corner_cap_fixture_decodes_to_oracle",
     "crates/splot-decode/src/tile/block_context.rs::tests::chroma_corner_counts_follow_large_transform_dimension_caps",
     "crates/splot-decode/src/tile/block_context.rs::tests::large_chroma_smooth_repeats_top_edge_instead_of_decoded_above_right",
@@ -15834,8 +15779,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::vsmooth_single_block_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::hsmooth_single_block_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -15886,8 +15830,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::smooth_single_block_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::smooth_luma_with_non_dc_h_pred_chroma_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::eight_bit_lossless_and_directional_oracles",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -15937,7 +15881,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::hedge_directional_d135_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context.rs::tests::y_mode_offset_escape_reconstructs_d135",
 ]
 commands = [
@@ -15990,7 +15934,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::mbvg_multiblock_smooth_v_neighbour_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block.rs::tests::directional_neighbour_ctx_reads_with_the_real_context",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block.rs::tests::non_directional_left_neighbour_keeps_ctx_zero_and_decodes",
     "crates/splot-decode/src/bitstream/tile_payload/intra_joint_modes.rs::tests::directional_left_neighbour_raises_context_to_one",
@@ -16044,8 +15988,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::two_superblock_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::quad_multiblock_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16095,8 +16038,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::multi_row_superblock_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::two_superblock_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::eight_bit_lossless_and_directional_oracles",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16143,8 +16086,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::grid_2d_intra_frame_decodes_to_oracle",
-    "crates/splot-recon/src/workspace_tests.rs::workspace_allocates_planes_writes_reads_and_freezes",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-recon/src/workspace_tests.rs::workspace_alloc_copy_freeze_and_validation",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16196,9 +16139,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::vgrid_multirow_smooth_v_above_row_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::mbvg_multiblock_smooth_v_neighbour_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::grid_2d_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::eight_bit_lossless_and_directional_oracles",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block.rs::tests::directional_neighbour_ctx_reads_with_the_real_context",
 ]
 commands = [
@@ -16249,10 +16191,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::shgrid_multirow_smooth_h_above_right_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::vgrid_multirow_smooth_v_above_row_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::grid_2d_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::smooth_chroma_split_subblock_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16301,12 +16240,12 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::dirneigh_directional_neighbour_ctx_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block.rs::tests::directional_neighbour_ctx_reads_with_the_real_context",
     "crates/splot-decode/src/bitstream/tile_payload/intra_joint_modes.rs::tests::directional_left_neighbour_raises_context_to_one",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context.rs::tests::neighbour_reorder_is_total_for_every_typed_mode_and_neighbour_pair",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block.rs::tests::writer_produced_luma_path_truncations_fail_at_exit_without_neighbour_publication",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::general_intra_cdf_failures_are_typed_internal_and_do_not_mutate_rows",
+    "crates/splot-decode/src/pipeline/general_intra.rs::tests::general_intra_mode_residual_and_palette_error_taxonomy",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16360,16 +16299,15 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::dfchroma_directional_follow_chroma_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_d135_tests::d135_chroma_nonfull_no_neighbour_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context.rs::tests::supported_chroma_mode_directional_follow_resolves_d135_for_uv_mode_zero",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context.rs::tests::supported_chroma_mode_explicit_d135_uses_non_follow_mode",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::chroma_d135_top_row_filters_available_left_edge",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
     "cargo test -p splot-decode block_context --locked",
-    "cargo test -p splot-decode --lib chroma_d135_top_row_filters_available_left_edge --locked",
+    "cargo test -p splot-decode --lib eight_bit_lossless_and_directional_oracles --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo test -p splot-cli --test conformance --locked",
     "cargo xtask check-decoder-support",
@@ -16417,7 +16355,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::rdir_neighbour_directional_d135_intra_frame_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16467,11 +16405,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::vpred_cardinal_multirow_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::hpred_cardinal_multicolumn_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::lossless_cardinal_y_and_top_left_angle_delta_variants_decode_to_oracle",
-    "crates/splot-decode/src/pipeline/general_intra_horizontal_tests.rs::horizontal_chroma_tile_origin_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::cardinal_horizontal_follow_chroma_top_left_uses_no_neighbour_left_fallback",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context.rs::tests::intra_y_mode_encodes_the_complete_thirteen_mode_domain",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context.rs::tests::mode_and_joint_domains_are_bounded_to_zero_through_sixty",
 ]
@@ -16492,7 +16427,7 @@ fixtures = [
     "crates/splot-decode/src/pipeline/mod.rs",
     "crates/splot-decode/src/pipeline/reconstruct.rs",
     "crates/splot-decode/src/pipeline/general_intra.rs",
-    "crates/splot-decode/src/pipeline/general_intra_horizontal_tests.rs",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -16530,9 +16465,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::d157_neighbour_directional_idif_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/general_intra_d157_tests.rs::d157_chroma_nonfull_no_neighbour_frame_decodes_to_oracle",
-    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_bilinear_and_idif_match_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_and_middle_bilinear_and_idif_match_oracle",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16584,14 +16518,9 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::d135row_neighbour_directional_row_gt0_corner_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::rdir_neighbour_directional_d135_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::d157_neighbour_directional_idif_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::directional_edge_failure_is_typed_internal_state",
-    "crates/splot-decode/src/pipeline/reconstruct_tests/directional_edge.rs::one_sided_edge_state_failures_do_not_mutate_luma_plane",
-    "crates/splot-decode/src/pipeline/reconstruct_tests/directional_edge.rs::chroma_mrl_edge_state_failure_does_not_mutate_plane",
-    "crates/splot-decode/src/pipeline/reconstruct_tests/directional_edge.rs::middle_edge_state_failure_does_not_mutate_luma_plane",
-    "crates/splot-decode/src/pipeline/reconstruct_tests/directional_edge.rs::dip_edge_state_failure_does_not_mutate_luma_plane",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-decode/src/pipeline/general_intra.rs::tests::general_intra_mode_residual_and_palette_error_taxonomy",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16639,12 +16568,12 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::d113_neighbour_directional_idif_above_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::directional_luma_always_plans_through_the_rect_planner",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::d113_chroma_top_left_uses_no_neighbour_middle_edges",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::classifies_rect_directional_luma_angles",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-decode/src/pipeline/general_intra.rs::tests::luma_and_chroma_planners_cover_all_modes_mrl_dip_cfl_and_dpcm",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::fallbacks_ibp_cardinal_mrl_right_edge_and_all_modes",
+    "crates/splot-decode/src/pipeline/general_intra.rs::tests::general_intra_mode_residual_and_palette_error_taxonomy",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context.rs::tests::y_mode_offset_escape_reconstructs_d113",
-    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_bilinear_and_idif_match_oracle",
+    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_and_middle_bilinear_and_idif_match_oracle",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16696,13 +16625,11 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::d45_neighbour_one_sided_above_right_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::d45_top_left_no_neighbour_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::d45_right_edge_clamped_above_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::d45_follow_chroma_top_left_uses_no_neighbour_above_fallback",
-    "crates/splot-decode/src/pipeline/reconstruct.rs::tests::zone1_d45_top_left_synthesizes_no_neighbour_above_fallback",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::directional_luma_always_plans_through_the_rect_planner",
-    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_bilinear_and_idif_match_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
+    "crates/splot-decode/src/pipeline/reconstruct.rs::tests::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
+    "crates/splot-decode/src/pipeline/general_intra.rs::tests::luma_and_chroma_planners_cover_all_modes_mrl_dip_cfl_and_dpcm",
+    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_and_middle_bilinear_and_idif_match_oracle",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16757,18 +16684,14 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::d203_neighbour_one_sided_left_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::classifies_rect_directional_luma_angles",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::directional_luma_always_plans_through_the_rect_planner",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::admits_rect_luma_mrl_cases",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::zone3_d203_interior_leaf_reads_diagonal_above_left_corner",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::zone3_d203_mrl_index_1_matches_inline_avm_z3_idif_reference",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::zone3_d203_top_left_synthesizes_no_neighbour_left_fallback",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::one_sided_ibp_p45_synthesizes_both_missing_edges",
-    "crates/splot-decode/src/residual/pipeline/tests.rs::single_luma_chunk_publication_exposes_top_right_to_later_chunk",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::plans_rect_directional_luma_from_modes_and_geometry",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-decode/src/pipeline/general_intra.rs::tests::general_intra_mode_residual_and_palette_error_taxonomy",
+    "crates/splot-decode/src/pipeline/general_intra.rs::tests::luma_and_chroma_planners_cover_all_modes_mrl_dip_cfl_and_dpcm",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::fallbacks_ibp_cardinal_mrl_right_edge_and_all_modes",
+    "crates/splot-decode/src/residual/pipeline/tests.rs::lossless_u_handoff_publication_clipped_partition_and_tile_top_masking",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context.rs::tests::supported_chroma_mode_directional_follow_resolves_d203_for_uv_mode_zero",
-    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_bilinear_and_idif_match_oracle",
+    "crates/splot-recon/src/intra_directional_angle.rs::tests::one_sided_and_middle_bilinear_and_idif_match_oracle",
     "crates/splot-recon/src/intra_directional_angle.rs::tests::directional_validation_and_edge_filter_invariants",
 ]
 commands = [
@@ -16826,14 +16749,11 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::horz_rectangular_partition_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::plans_rect_cardinal_luma_from_modes_and_geometry",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::classifies_rect_directional_luma_angles",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::plans_rect_directional_luma_from_modes_and_geometry",
-    "crates/splot-decode/src/pipeline/general_intra.rs::tests::admits_rect_luma_mrl_cases",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::rect_cardinal_horizontal_32x64_fills_each_row_from_tall_left_column",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::rect_cardinal_horizontal_32x64_no_left_fallback_is_flat_above_corner",
-    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::one_sided_ibp_p45_synthesizes_both_missing_edges",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-decode/src/pipeline/general_intra.rs::tests::luma_and_chroma_planners_cover_all_modes_mrl_dip_cfl_and_dpcm",
+    "crates/splot-decode/src/pipeline/general_intra.rs::tests::general_intra_mode_residual_and_palette_error_taxonomy",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors",
+    "crates/splot-decode/src/pipeline/reconstruct_tests.rs::fallbacks_ibp_cardinal_mrl_right_edge_and_all_modes",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16886,12 +16806,11 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::q80_10bit_intra_frame_reconstructs_flat_planes",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::q80_10bit_intra_frame_hash_is_stable",
-    "crates/splot-decode/src/output/report_tests.rs::ten_bit_d45_fixtures_match_reference_output_hashes",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles",
+    "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes",
 ]
 commands = [
-    "cargo test -p splot-decode general_intra --locked",
+    "cargo test -p splot-decode output::report::tests --locked",
     "cargo xtask conformance",
     "cargo xtask check-decoder-support",
     "cargo xtask check-decoder-conformance-coverage",
@@ -16939,8 +16858,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::ten_bit_dc_luma_smooth_chroma_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::ten_bit_multi_sb_smooth_chroma_decodes_to_oracle",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles",
 ]
 commands = [
     "cargo test -p splot-decode general_intra --locked",
@@ -16990,10 +16908,9 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::deblock_active_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::deblock_off_frame_is_byte_identical",
-    "crates/splot-decode/src/filters/deblock.rs::tests::gather_apply_strength_cache_and_edge_unit_invariants",
-    "crates/splot-recon/src/workspace_tests.rs::surfaces_frame_rect_and_owned_rect_support_writes_and_residuals",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::cdef_deblock_and_chroma_pair_fixtures_decode_to_oracles",
+    "crates/splot-decode/src/filters/deblock.rs::tests::tile_boundary_flag_and_strength_cache_behave_as_specified",
+    "crates/splot-recon/src/workspace_tests.rs::clipped_residuals_surfaces_bands_and_packed_publish",
 ]
 commands = [
     "cargo test -p splot-decode deblock --locked",
@@ -17049,11 +16966,9 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::general_intra_cdef_tests::cdef_active_intra_frame_decodes_to_oracle",
-    "crates/splot-decode/src/filters/cdef.rs::tests::small_ringing_step_is_deringed_within_bounds",
-    "crates/splot-decode/src/filters/cdef.rs::tests::flat_frame_is_unchanged",
-    "crates/splot-decode/src/filters/cdef.rs::tests::nonzero_uv_strengths_dering_chroma_only",
-    "crates/splot-decode/src/filters/cdef.rs::tests::uv_dir_selection_tracks_luma_direction_only_when_uv_pri_nonzero",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::cdef_deblock_and_chroma_pair_fixtures_decode_to_oracles",
+    "crates/splot-decode/src/filters/cdef.rs::tests::cdef_strip_oracle_and_stripe_identity",
+    "crates/splot-decode/src/filters/cdef_tests.rs::cdef_strip_matches_scalar_oracle_across_formats_depths_tiles_and_masks",
 ]
 commands = [
     "cargo test -p splot-decode cdef --locked",
@@ -17108,7 +17023,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/prediction/inter/tests/header_state.rs::complete_intra_only_tile_group_is_admitted_for_regular_and_leading_carriers", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::contradictory_intra_only_tile_group_state_is_typed", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::truncated_inter_header_regions_are_malformed_source_diagnostics", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::intra_only_tile_group_never_enters_split_inter_walk", "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_admits_intra_only_regular_and_leading_tile_groups", "crates/splot-decode/src/output/raw.rs::tests::intra_only_tile_group_fixture_matches_exact_raw_bytes", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
+tests = ["crates/splot-decode/src/prediction/inter/tests/header_state.rs::complete_intra_only_tile_group_is_admitted_for_regular_and_leading_carriers", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::contradictory_intra_only_tile_group_state_is_typed", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::truncated_inter_header_regions_are_malformed_source_diagnostics", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::intra_only_tile_group_never_enters_split_inter_walk", "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_single_multi_ivf_parser_facts_and_determinism", "crates/splot-decode/src/output/raw.rs::tests::intra_only_tile_group_fixture_matches_exact_raw_bytes", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
 commands = ["cargo test -p splot-decode intra_only --locked", "cargo xtask conformance", "cargo xtask decoder-fixtures verify", "cargo test -p splot-cli --test decoder_oracle --locked", "cargo xtask check-decoder-support", "cargo xtask check-feature-status"]
 fixtures = ["tests/conformance/vectors/valid/syn-2frame-intra-only-mono-16x16-q255.ivf"]
 diagnostics = ["decode/malformed-source"]
@@ -17171,7 +17086,7 @@ tests = [
     "crates/splot-decode/src/prediction/inter/tests.rs::inter_frame_is_a_bit_exact_copy_of_the_key_frame",
     "crates/splot-decode/src/prediction/inter/tests.rs::two_frame_inter_fixture_per_frame_hash_is_stable",
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs::reserved_obus_and_frame_candidates_and_continuations",
-    "crates/splot-decode/src/pipeline/general_intra_tests.rs::two_frame_key_frame_reconstructs_flat_h_pred_chroma",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::eight_bit_lossless_and_directional_oracles",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::extend_warp_uses_retained_compound_list1_mv",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/global_motion_tests.rs::globalmv_neighbour_uses_current_global_mv_and_retains_list0_model",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/global_motion_tests.rs::global_globalmv_neighbour_uses_current_global_mv_and_retains_list1_model",
@@ -17185,15 +17100,9 @@ tests = [
     "crates/splot-decode/src/prediction/inter/block/warp_tests.rs::maximum_av2_local_least_squares_state_remains_total",
     "crates/splot-decode/src/prediction/inter/block/warp_tests.rs::every_warp_delta_add_overflow_is_typed",
     "crates/splot-decode/src/prediction/inter/block/warp_tests.rs::rotzoom_negation_overflow_is_typed",
-    "crates/splot-decode/src/output/report.rs::tests::standalone_open_loop_key_matches_expected_output_hash",
-    "crates/splot-decode/src/output/report.rs::tests::bridge_celu_matches_expected_output_hashes",
-    "crates/splot-decode/src/output/report.rs::tests::scaled_bridge_matches_expected_output_hashes",
+    "crates/splot-decode/src/output/report.rs::tests::fixtures_decode_to_expected_metadata_and_reference_hashes",
     "crates/splot-decode/src/prediction/inter/bridge.rs::tests::bridge_reconstruction_preserves_mi_padding_for_later_references",
-    "crates/splot-decode/src/output/report.rs::tests::single_picture_bridge_matches_expected_output_hashes",
-    "crates/splot-decode/src/pipeline/mod_tests.rs::in_band_long_term_prelude_accepts_hidden_clk_then_olk_in_sequential_slots",
-    "crates/splot-decode/src/pipeline/mod_tests.rs::in_band_long_term_prelude_rejects_missing_or_visible_reference",
-    "crates/splot-decode/src/pipeline/mod_tests.rs::in_band_long_term_prelude_rejects_overwritten_slot_and_clk_after_olk",
-    "crates/splot-decode/src/pipeline/mod_tests.rs::in_band_long_term_prelude_does_not_cross_temporal_unit_boundary",
+    "crates/splot-decode/src/pipeline/mod_tests.rs::in_band_long_term_prelude_and_continuation_prefix_rules",
     "crates/splot-core/src/headers/frame/inter.rs::tests::mv_precision_av2_codes_match_table_6_19",
     "crates/splot-core/src/headers/frame/inter.rs::tests::inter_mv_precision_paths_preserve_following_bit_alignment",
     "crates/splot-core/src/headers/frame/info/tests/tail.rs::frame_header_core_inter_mv_precision_eof_boundaries_are_truncation",
@@ -17741,17 +17650,14 @@ tests = [
     "crates/splot-decode/src/prediction/inter/tests.rs::multiref_frame2_reads_retained_inter_frame_not_key",
     "crates/splot-decode/src/prediction/inter/tests.rs::multiref_fixture_per_frame_hash_is_stable",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::single_ref_ctx_no_neighbour_is_one",
-    "crates/splot-decode/src/reference/buffer.rs::tests::refresh_rules_cover_key_inter_and_multi_slot_updates",
-    "crates/splot-decode/src/reference/buffer.rs::tests::retention_bounds_and_reference_state_error_paths",
-    "crates/splot-decode/src/output/report.rs::tests::long_hash_decode_keeps_reference_storage_bounded",
-    "crates/splot-decode/src/output/report.rs::tests::long_hash_decode_rejects_live_store_cap_below_peak",
-    "crates/splot-decode/src/output/report.rs::tests::requested_hash_output_limit_emits_one_frame",
+    "crates/splot-decode/src/reference/buffer.rs::tests::reset_refresh_open_loop_key_and_sef_rules",
+    "crates/splot-decode/src/reference/buffer.rs::tests::retained_products_error_paths_lr_taps_and_ccso_sb_reuse",
+    "crates/splot-decode/src/output/report.rs::tests::limits_reference_store_bounds_and_mt_order_hint_wrap_parity",
     "crates/splot-decode/src/prediction/inter/tests.rs::resolve_cdf_load_models_choose_resolution_and_load_decision",
     "crates/splot-decode/src/prediction/inter/tests.rs::choose_primary_ref_frame_skips_non_inter_slots",
     "crates/splot-decode/src/prediction/inter/tests.rs::choose_primary_ref_frame_ranks_two_inter_slots_by_qp_diff",
     "crates/splot-core/src/headers/frame/info/tests.rs::wrapped_display_order_hint_drives_implicit_reference_ranking",
     "crates/splot-core/src/headers/frame/info/tests.rs::display_order_hint_extends_past_the_coded_lsb_window",
-    "crates/splot-decode/src/reference/buffer.rs::tests::refresh_preserves_order_hints_gm_state_and_retained_pipeline_products",
     "crates/splot-core/src/headers/frame/size.rs::tests::floor_log2_matches_spec_definition",
     "crates/splot-core/src/headers/frame/inter.rs::tests::inter_implicit_map_two_valid_slots_with_base_q_idx_ranks_exact",
     "crates/splot-core/src/headers/frame/inter.rs::tests::inter_explicit_map_parses_through_to_shared_tail",
@@ -17891,7 +17797,7 @@ tests = [
     "crates/splot-decode/src/prediction/inter/block/compound_path.rs::tests::refine_all_requires_equal_weight_non_global_average",
     "crates/splot-decode/src/prediction/inter/tests.rs::opfl_refine_all_fixture_decodes_eight_frames_bit_exact",
     "crates/splot-decode/src/prediction/inter/tests.rs::opfl_refine_all_fixture_rejects_truncated_payload",
-    "crates/splot-recon/src/optflow.rs::tests::fused_units_match_the_spec_oracle",
+    "crates/splot-recon/src/optflow.rs::tests::optical_flow_precision_fused_units_8x8_and_validation",
     "crates/splot-decode/src/prediction/inter/mc/optflow.rs::tests::temporal_mvs_average_four_by_four_optflow_deltas_over_eight_by_eight",
     "crates/splot-decode/src/prediction/inter/mc/optflow.rs::tests::temporal_mvs_treat_cropped_four_by_four_units_as_zero_delta",
     "crates/splot-decode/src/prediction/inter/mc/optflow.rs::tests::reference_areas_keep_nominal_luma_and_chroma_subblock_sizes",
@@ -18162,13 +18068,13 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-core/src/headers/frame/quant.rs::tests::read_delta_q_and_quantization_params_cases",
-    "crates/splot-decode/src/filters/deblock_tests.rs::tip_and_sub_pu_geometry_and_cross_tile_rules",
+    "crates/splot-decode/src/filters/deblock_tests.rs::sectioned_deblock_matches_whole_frame_across_depths_and_formats",
     "crates/splot-decode/src/prediction/inter/block/tip.rs::tests::tip_output_edge_units_keep_nominal_prediction_size",
     "crates/splot-decode/src/prediction/inter/block/tip.rs::tests::tip_output_optflow_needs_references_on_both_sides",
     "crates/splot-decode/src/prediction/inter/block/tip.rs::tests::tip_output_unit_size_requires_sharp_refinement",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/temporal.rs::tests::tip_reference_pair_matches_sort_ref_order_for_equal_future_hints",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/temporal/selection.rs::tests::tip_projection_pair_matches_sort_ref_order_for_equal_future_hints",
-    "crates/splot-decode/src/reference/buffer_tests.rs::refresh_rules_cover_key_inter_and_multi_slot_updates",
+    "crates/splot-decode/src/reference/buffer_tests.rs::reset_refresh_open_loop_key_and_sef_rules",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -18682,8 +18588,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_fsc_d135_10bit_frame_decodes_to_oracle", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles"]
+commands = ["cargo test -p splot-decode pipeline::general_intra_tests --locked", "cargo test -p splot-decode pipeline::general_intra_tests --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block.rs",
@@ -18721,8 +18627,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_fsc_d135_10bit_frame_decodes_to_oracle", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles"]
+commands = ["cargo test -p splot-decode pipeline::general_intra_tests --locked", "cargo test -p splot-decode pipeline::general_intra_tests --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -18760,8 +18666,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_fsc_d135_10bit_frame_decodes_to_oracle", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles"]
+commands = ["cargo test -p splot-decode pipeline::general_intra_tests --locked", "cargo test -p splot-decode pipeline::general_intra_tests --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -18839,8 +18745,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::luma_txtype_residual_staged_base_config_derives_coeff_tool_flags", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::lossless_fsc_staged_plane_tx_type_remains_idtx", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_fsc_d135_10bit_frame_decodes_to_oracle"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::tx_type_tables_ist_domains_and_staged_configs", "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles"]
+commands = ["cargo test -p splot-decode bitstream::tile_payload::general_intra_residual::tests::tx_type_tables_ist_domains_and_staged_configs --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload.rs",
     "crates/splot-decode/src/bitstream/tile_payload/input.rs",
@@ -18883,7 +18789,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::luma_txtype_residual_staged_base_config_derives_coeff_tool_flags", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_live_path_applies_evolving_tcq_state", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state_tests.rs::strict_quant_bound_is_checked_after_hidden_parity_and_tcq", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::fsc_idtx_block_reconstructs_without_tcq_dequant_shift", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::tx_type_tables_ist_domains_and_staged_configs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_live_path_applies_evolving_tcq_state", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state_tests.rs::strict_quant_bound_is_checked_after_hidden_parity_and_tcq", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
 commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload.rs",
@@ -20011,8 +19917,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::luma_txtype_residual_staged_base_config_uses_retained_luma_tx_type", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_preflights_geometry_and_bounds_without_consumption"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::tx_type_tables_ist_domains_and_staged_configs", "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_preflights_geometry_and_bounds_without_consumption"]
+commands = ["cargo test -p splot-decode bitstream::tile_payload::general_intra_residual::tests::tx_type_tables_ist_domains_and_staged_configs --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -20054,8 +19960,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::luma_txtype_residual_staged_base_config_uses_retained_luma_tx_type", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_preflights_geometry_and_bounds_without_consumption"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::tx_type_tables_ist_domains_and_staged_configs", "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_preflights_geometry_and_bounds_without_consumption"]
+commands = ["cargo test -p splot-decode bitstream::tile_payload::general_intra_residual::tests::tx_type_tables_ist_domains_and_staged_configs --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -20096,8 +20002,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::luma_txtype_residual_staged_base_config_uses_retained_luma_tx_type", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_preflights_geometry_and_bounds_without_consumption"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::tx_type_tables_ist_domains_and_staged_configs", "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_preflights_geometry_and_bounds_without_consumption"]
+commands = ["cargo test -p splot-decode bitstream::tile_payload::general_intra_residual::tests::tx_type_tables_ist_domains_and_staged_configs --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -20137,8 +20043,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::luma_txtype_residual_staged_base_config_uses_retained_luma_tx_type", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_preflights_geometry_and_bounds_without_consumption"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::tx_type_tables_ist_domains_and_staged_configs", "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_preflights_geometry_and_bounds_without_consumption"]
+commands = ["cargo test -p splot-decode bitstream::tile_payload::general_intra_residual::tests::tx_type_tables_ist_domains_and_staged_configs --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -20179,8 +20085,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::luma_txtype_residual_staged_base_config_uses_retained_luma_tx_type", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_preflights_geometry_and_bounds_without_consumption"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::tx_type_tables_ist_domains_and_staged_configs", "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_preflights_geometry_and_bounds_without_consumption"]
+commands = ["cargo test -p splot-decode bitstream::tile_payload::general_intra_residual::tests::tx_type_tables_ist_domains_and_staged_configs --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -20221,8 +20127,8 @@ avm_diff = "partial"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_live_path_reads_base_br_sign_quant_and_commits", "crates/splot-decode/src/pipeline/general_intra_tests.rs::lossless_nonzero_intra_frame_decodes_to_oracle"]
-commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs::staged_ordinary_live_path_reads_base_br_sign_quant_and_commits", "crates/splot-decode/src/pipeline/general_intra_tests.rs::ten_bit_intra_fixtures_decode_to_oracles"]
+commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode bitstream::tile_payload::coeff_loop::ordinary_pass::tests::staged_ordinary_live_path_reads_base_br_sign_quant_and_commits --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "tests/conformance/vectors/valid/syn-lossless-intra-64x64.ivf",
     "tests/conformance/vectors/valid/syn-lossless-nonzero-intra-64x64.ivf",
@@ -20464,7 +20370,7 @@ tests = [
     "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs::disabled_cdf_update_keeps_saved_subset_at_initial_rows",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs::frame_end_update_copies_saved_rows_and_scales_counts",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs::work_unit_boundary_applies_saved_and_frame_updates_transactionally",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::luma_skip_fixture_decodes_skip_branch_through_general_path",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
 ]
 commands = [
     "cargo test -p splot-decode tile_payload::cdf --locked",
@@ -20810,8 +20716,8 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/bitstream/tile_payload/mi_size_state.rs::tests",
-    "crates/splot-decode/src/pipeline/mod.rs::general_intra_tests::luma_skip_fixture_decodes_skip_branch_through_general_path",
-    "crates/splot-decode/src/output/report.rs::tests::minimal_fixture_decodes_to_hash_report",
+    "crates/splot-decode/src/pipeline/general_intra_tests.rs::multiblock_edge_and_directional_spatial_invariants_match_oracles",
+    "crates/splot-decode/src/output/report.rs::tests::fixtures_decode_to_expected_metadata_and_reference_hashes",
     "crates/splot-decode/src/output/raw.rs::tests::minimal_fixture_decodes_to_exact_raw_bytes",
     "crates/splot-decode/src/output/y4m.rs::tests::minimal_fixture_decodes_to_exact_y4m_bytes",
 ]
@@ -21422,20 +21328,11 @@ tests = [
     "crates/splot-decode/src/filters/deblock.rs::tests::contiguous_source_plane_parallel_pass_matches_serial_output",
     "crates/splot-decode/src/pipeline/frame_engine/intra_tests.rs::frame_gdf_is_bit_exact_across_worker_counts",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::coalesces_all_planes_in_place_and_returns_ordered_partitions",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::predeblocked_filter_tail_matches_the_combined_path",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::inline_mt_restored_bru_and_lr_block_helpers",
     "crates/splot-recon/src/wienerns_chroma_filter.rs::tests::wiener_ns_chroma_rejects_invalid_inputs",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::loop_restoration_requires_exact_full_plane_coverage",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::loop_restoration_coverage_accepts_supported_kernels_and_terminal_clipping",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_direct_tests.rs::poisoned_u16_targets_are_fully_written_for_all_plane_formats_and_odd_dimensions",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_direct_tests.rs::every_post_lr_plane_is_preflighted_before_any_target_mutation",
-    "crates/splot-decode/src/filters/source_tests.rs::completed_direct_u8_and_staged_fallback_planes_publish_together",
-    "crates/splot-decode/src/filters/source_tests.rs::invalid_direct_u8_geometry_drops_without_publication_and_releases_lease",
     "crates/splot-decode/src/pipeline/frame_progress_tests.rs::direct_stripes_write_the_canonical_allocation_and_publish_out_of_order",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::owned_multi_stripe_u8_direct_output_matches_u16_storage_exactly",
     "crates/splot-recon/src/wienerns_filter.rs::tests::flat_chunks_match_the_callback_reference",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs::terminal_luma_wiener_direct_u8_matches_u16_staging_for_class_layouts",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_direct_tests.rs::terminal_luma_direct_u8_eligibility_keeps_every_non_class_a_fallback",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_direct_tests.rs::direct_u8_poison_oracle_exposes_one_suppressed_lr_block_write",
 ]
 commands = [
     "cargo test -p splot-core --lib",
@@ -21518,11 +21415,10 @@ perf = "partial"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/cdef.rs::tests::stripe_frames_match_full_frame_across_restoration_boundaries",
-    "crates/splot-decode/src/filters/ccso.rs::tests::stripe_outputs_match_full_frame_across_restoration_boundaries",
-    "crates/splot-decode/src/filters/gdf.rs::tests::stripe_tasks_follow_restoration_boundaries_and_clip_to_tiles",
-    "crates/splot-decode/src/filters/gdf.rs::tests::stripe_source_matches_per_block_windows_at_halo_boundaries",
-    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters.rs::tests::inactive_filter_planes_reuse_cdef_storage",
+    "crates/splot-decode/src/filters/cdef.rs::tests::cdef_strip_oracle_and_stripe_identity",
+    "crates/splot-decode/src/filters/ccso.rs::tests::ccso_tile_clamp_and_lossless_preservation",
+    "crates/splot-decode/src/filters/gdf.rs::tests::gdf_stripe_ranges_and_block_grid_runs",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters.rs::tests::inline_and_out_of_order_mt_stripes_match_across_tile_seams_depths_and_lossless",
     "crates/splot-decode/src/filters/deblock.rs::tests::contiguous_source_plane_parallel_pass_matches_serial_output",
     "crates/splot-decode/src/prediction/inter/block/tile_tests.rs::orderhint_wrap_fixture_decodes_identically_across_thread_counts",
     "crates/splot-decode/src/prediction/inter/block/tile/admission.rs::tests::every_frontier_link_is_handed_over_exactly_once_in_order",
@@ -21582,8 +21478,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/filters/deblock_tests.rs::inherited_chroma_residual_transform_retains_prediction_metadata",
-    "crates/splot-decode/src/filters/deblock_tests.rs::grid_overlays_edge_gating_and_pass_direction_filters",
-    "crates/splot-decode/src/filters/deblock_tests.rs::tip_and_sub_pu_geometry_and_cross_tile_rules",
+    "crates/splot-decode/src/filters/deblock_tests.rs::sectioned_deblock_matches_whole_frame_across_depths_and_formats",
     "crates/splot-decode/src/prediction/inter/block/compound_path.rs::tests::refinemv_deblock_subpu_geometry_preserves_rectangular_blocks",
     "crates/splot-decode/src/prediction/inter/block/compound_path.rs::tests::optflow_deblock_subpu_geometry_takes_precedence_over_refinemv",
     "crates/splot-decode/src/prediction/inter/block/filter_records.rs::tests::ordinary_chroma_residual_retains_parent_prediction_and_rectangular_subpu",
@@ -21641,11 +21536,10 @@ perf = "not-applicable"
 tests = [
     "crates/splot-decode/src/filters/wienerns_lr/tx_records/gdf_tests.rs::multi_block_bru_leaf_gdf_and_ccso_reads_stay_entropy_synchronized",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records/gdf_tests.rs::gdf_state_inactive_unvisited_read_and_tile_merge",
-    "crates/splot-decode/src/filters/gdf.rs::tests::per_block_grid_selects_units_by_restoration_stripe_row",
-    "crates/splot-decode/src/filters/gdf.rs::tests::per_block_grid_rejects_invalid_shape_and_values",
-    "crates/splot-decode/src/filters/gdf.rs::tests::disabled_gdf_unit_copies_base_samples",
-    "crates/splot-decode/src/output/report_tests.rs::per_block_gdf_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/filters/gdf.rs::tests::gdf_stripe_ranges_and_block_grid_runs",
+    "crates/splot-decode/src/filters/gdf.rs::tests::gdf_ref_dst_idx_and_qp_mapping",
+    "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes",
+    "crates/splot-decode/src/output/report_tests.rs::malformed_truncated_and_mutated_inputs_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
@@ -21694,15 +21588,14 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/filters/gdf.rs::tests::stripe_row_switches_before_the_next_sixty_four_pixel_band",
-    "crates/splot-decode/src/filters/gdf.rs::tests::tile_axis_bounds_select_the_containing_tile",
-    "crates/splot-decode/src/output/report_tests.rs::multi_tile_gdf_fixture_matches_reference_output_hash",
-    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/filters/gdf.rs::tests::gdf_stripe_ranges_and_block_grid_runs",
+    "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes",
+    "crates/splot-decode/src/output/report_tests.rs::malformed_truncated_and_mutated_inputs_fail_closed",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
-    "cargo test -p splot-decode multi_tile_gdf --locked",
-    "cargo test -p splot-decode filters::gdf --locked",
+    "cargo test -p splot-decode filters::gdf::tests::gdf_stripe_ranges_and_block_grid_runs --locked",
+    "cargo test -p splot-decode filters::gdf::tests::gdf_stripe_ranges_and_block_grid_runs --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
     "cargo xtask check-reference-evidence",
@@ -21750,8 +21643,8 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = [
-    "crates/splot-decode/src/output/report_tests.rs::reference_scaling_fixture_matches_reference_output_hashes",
-    "crates/splot-decode/src/output/report_tests.rs::truncated_fixtures_fail_closed",
+    "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes",
+    "crates/splot-decode/src/output/report_tests.rs::malformed_truncated_and_mutated_inputs_fail_closed",
     "crates/splot-decode/src/prediction/inter/mv_scaling_tests.rs::scaled_reference_uses_spec_ratio_and_independent_axis_steps",
     "crates/splot-decode/src/prediction/inter/mv_scaling_tests.rs::reference_scale_detection_uses_rounded_spec_scale",
     "crates/splot-decode/src/prediction/inter/mc_tests.rs::compound_blend_weighted_rows_and_scaled_implicit_mask",
@@ -21760,9 +21653,9 @@ tests = [
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]
 commands = [
-    "cargo test -p splot-decode reference_scaling --locked",
+    "cargo test -p splot-decode output::report::tests::fixtures_decode_to_expected_metadata_and_reference_hashes --locked",
     "cargo test -p splot-decode mv_scaling --locked",
-    "cargo test -p splot-decode output::report::tests::reference_scaling_fixture_matches_reference_output_hashes --locked",
+    "cargo test -p splot-decode output::report::tests::fixtures_decode_to_expected_metadata_and_reference_hashes --locked",
     "cargo test -p splot-recon scaled_ext_warp_identity_samples_the_reference_at_scaled_steps --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
@@ -21821,9 +21714,8 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs::layer_scopes_msdo_and_invalid_selections",
-    "crates/splot-decode/src/output/report_tests.rs::output_effect_single_frame_fixtures_match_reference_hashes",
-    "crates/splot-decode/src/output/report_tests.rs::content_interpretation_fixture_decodes_both_frames",
-    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::resolve_block_qm_limits_user_matrix_to_eight_by_eight",
+    "crates/splot-decode/src/output/report_tests.rs::fixtures_decode_to_expected_metadata_and_reference_hashes",
+    "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs::secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails",
     "crates/splot-decode/src/pipeline/output_effects.rs::tests::metadata_persistence_cancel_scoping_and_cvs_pruning",
     "crates/splot-decode/src/pipeline/output_effects.rs::tests::brt_classification_duplicate_and_malformed_cases",
     "crates/splot-decode/src/pipeline/output_effects.rs::tests::ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr",
@@ -21831,7 +21723,7 @@ tests = [
 ]
 commands = [
     "cargo test -p splot-decode output_effect --locked",
-    "cargo test -p splot-decode content_interpretation_fixture_decodes_both_frames --locked",
+    "cargo test -p splot-decode bitstream::stream_plan::tests::layer_scopes_msdo_and_invalid_selections --locked",
     "cargo test -p splot-cli --test decoder_oracle --locked",
     "cargo xtask decoder-fixtures verify",
     "cargo xtask check-reference-evidence",
@@ -21887,7 +21779,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-core/src/headers/frame/global_motion.rs::tests",
-    "crates/splot-decode/src/reference/buffer_tests.rs::refresh_preserves_order_hints_gm_state_and_retained_pipeline_products",
+    "crates/splot-decode/src/reference/buffer_tests.rs::retained_products_error_paths_lr_taps_and_ccso_sb_reuse",
     "crates/splot-decode/src/prediction/inter/tests.rs::global_motion_fixtures_match_reference_hashes",
     "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest",
 ]

@@ -730,143 +730,43 @@ pub(crate) fn predict_smooth_sample<T: ReconSample>(
     mode: IntraSmoothMode,
     edges: IntraSmoothEdges<'_, T>,
     row: usize,
-    column: usize,
+    col: usize,
 ) -> Result<T> {
-    predict_smooth_sample_values(
-        bit_depth,
-        size,
-        mode,
-        SmoothSampleEdges {
-            left: edges.left[row],
-            top: edges.above[column],
-            bottom_left: edges.left[size.height()],
-            top_right: edges.above[size.width()],
-        },
-        SmoothSamplePosition { row, column },
-    )
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SmoothSampleEdges<T: ReconSample> {
-    pub(crate) left: T,
-    pub(crate) top: T,
-    pub(crate) bottom_left: T,
-    pub(crate) top_right: T,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SmoothSamplePosition {
-    pub(crate) row: usize,
-    pub(crate) column: usize,
-}
-
-#[cfg(test)]
-pub(crate) fn predict_smooth_sample_values<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    mode: IntraSmoothMode,
-    samples: SmoothSampleEdges<T>,
-    position: SmoothSamplePosition,
-) -> Result<T> {
-    let top = i32::from(samples.top.to_u16());
-    let left = i32::from(samples.left.to_u16());
-    let top_right = i32::from(samples.top_right.to_u16());
-    let bottom_left = i32::from(samples.bottom_left.to_u16());
+    let (top, left, bl, tr) = (
+        i32::from(edges.above[col].to_u16()),
+        i32::from(edges.left[row].to_u16()),
+        i32::from(edges.left[size.height()].to_u16()),
+        i32::from(edges.above[size.width()].to_u16()),
+    );
     let scale = round2_i32(
         i32::from(size.log2_width()) + i32::from(size.log2_height()) - 4,
         2,
-    );
-    let scale = u8::try_from(scale).map_err(|_| ReconError::ArithmeticOverflow {
-        context: "smooth intra prediction scale",
-    })?;
-
-    let top_weight_shift = position
-        .row
-        .checked_shl(1)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "smooth intra prediction top weight row shift",
-        })?
-        >> scale;
-    let left_weight_shift =
-        position
-            .column
-            .checked_shl(1)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "smooth intra prediction left weight column shift",
-            })?
-            >> scale;
-    let s_top = BLEND_WEIGHT_MAX >> core::cmp::min(6usize, top_weight_shift);
-    let s_left = BLEND_WEIGHT_MAX >> core::cmp::min(6usize, left_weight_shift);
-    let h_factor = i32::try_from(size.width() - 1 - position.column).map_err(|_| {
-        ReconError::ArithmeticOverflow {
-            context: "smooth intra prediction horizontal factor",
-        }
-    })?;
-    let v_factor = i32::try_from(size.height() - 1 - position.row).map_err(|_| {
-        ReconError::ArithmeticOverflow {
-            context: "smooth intra prediction vertical factor",
-        }
-    })?;
-
-    let pred_h = top_right
+    ) as u8;
+    let s_top = BLEND_WEIGHT_MAX >> ((row << 1) >> scale).min(6);
+    let s_left = BLEND_WEIGHT_MAX >> ((col << 1) >> scale).min(6);
+    let pred_h = tr
         + round2_i32(
-            (left - top_right)
-                .checked_mul(h_factor)
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "smooth intra prediction horizontal product",
-                })?,
+            (left - tr) * (size.width() - 1 - col) as i32,
             u32::from(size.log2_width()),
         );
-    let pred_v = bottom_left
+    let pred_v = bl
         + round2_i32(
-            (top - bottom_left)
-                .checked_mul(v_factor)
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "smooth intra prediction vertical product",
-                })?,
+            (top - bl) * (size.height() - 1 - row) as i32,
             u32::from(size.log2_height()),
         );
-    let pred_h2 = pred_h
-        + round2_i32(
-            (left - pred_h)
-                .checked_mul(s_left)
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "smooth intra prediction horizontal blend product",
-                })?,
-            6,
-        );
-    let pred_v2 = pred_v
-        + round2_i32(
-            (top - pred_v)
-                .checked_mul(s_top)
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "smooth intra prediction vertical blend product",
-                })?,
-            6,
-        );
-    let predicted = match mode {
+    let pred_h2 = pred_h + round2_i32((left - pred_h) * s_left, 6);
+    let pred_v2 = pred_v + round2_i32((top - pred_v) * s_top, 6);
+    let pred = match mode {
         IntraSmoothMode::SmoothHorizontal => pred_h2,
         IntraSmoothMode::SmoothVertical => pred_v2,
-        IntraSmoothMode::Smooth => round2_i32(
-            pred_v2
-                .checked_add(pred_h2)
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "smooth intra prediction combined sample",
-                })?,
-            1,
-        ),
+        IntraSmoothMode::Smooth => round2_i32(pred_v2 + pred_h2, 1),
     };
-
-    let max = i32::from(bit_depth.max_sample());
-    if predicted < 0 || predicted > max {
+    if pred < 0 || pred > i32::from(bit_depth.max_sample()) {
         return Err(ReconError::InvalidBounds {
             context: "IntraSmoothPredictionOutOfRange",
         });
     }
-
-    T::try_from_u16(predicted as u16)
+    T::try_from_u16(pred as u16)
 }
 
 #[cfg(test)]
@@ -878,8 +778,8 @@ mod tests {
     }
 
     #[test]
-    fn smooth_golden_vectors_stride_and_validation() {
-        let backend = crate::test_backend();
+    fn smooth_golden_vectors_stride_validation_and_lane_oracle() {
+        let b = crate::test_backend();
         let (left, above) = ([20u8, 40, 60, 80, 100], [10u8, 30, 50, 70, 90]);
         for (mode, want) in [
             (
@@ -903,7 +803,7 @@ mod tests {
         ] {
             let mut out = [99u8; 24];
             predict_intra_smooth_rect_into_with(
-                backend,
+                b,
                 BitDepth::Eight,
                 rs(2, 2),
                 mode,
@@ -913,15 +813,17 @@ mod tests {
             )
             .unwrap();
             for r in 0..4 {
-                assert_eq!(&out[r * 6..r * 6 + 4], &want[r * 4..r * 4 + 4]);
-                assert_eq!(&out[r * 6 + 4..r * 6 + 6], &[99, 99]);
+                assert_eq!(
+                    (&out[r * 6..r * 6 + 4], &out[r * 6 + 4..r * 6 + 6]),
+                    (&want[r * 4..r * 4 + 4], &[99, 99][..])
+                );
             }
         }
         let mut o8 = [9u8; 16];
         for (l, a) in [(&[1u8; 4][..], &[1u8; 5][..]), (&[1; 5], &[1; 4])] {
             assert!(matches!(
                 predict_intra_smooth_rect_into_with(
-                    backend,
+                    b,
                     BitDepth::Eight,
                     rs(2, 2),
                     IntraSmoothMode::Smooth,
@@ -937,7 +839,7 @@ mod tests {
         for (l, a) in [([1, 300, 1, 1, 1], [1; 5]), ([1; 5], [1, 1, 1, 1, 300])] {
             assert!(matches!(
                 predict_intra_smooth_rect_into_with(
-                    backend,
+                    b,
                     BitDepth::Eight,
                     rs(2, 2),
                     IntraSmoothMode::Smooth,
@@ -949,23 +851,19 @@ mod tests {
             ));
         }
         assert!(matches!(
-            predict_smooth_sample_values(
+            predict_smooth_sample(
                 BitDepth::Eight,
                 rs(2, 2),
                 IntraSmoothMode::SmoothHorizontal,
-                SmoothSampleEdges {
-                    left: 65535u16,
-                    top: 0,
-                    bottom_left: 0,
-                    top_right: 65535
-                },
-                SmoothSamplePosition { row: 0, column: 0 }
+                IntraSmoothEdges::new(&[65535u16, 0, 0, 0, 0], &[0, 0, 0, 0, 65535]),
+                0,
+                0
             ),
             Err(ReconError::InvalidBounds { .. })
         ));
         assert!(matches!(
             predict_intra_smooth_rect_into_with(
-                backend,
+                b,
                 BitDepth::Ten,
                 rs(2, 2),
                 IntraSmoothMode::Smooth,
@@ -980,7 +878,7 @@ mod tests {
         ));
         assert!(matches!(
             predict_intra_smooth_rect_into_with(
-                backend,
+                b,
                 BitDepth::Eight,
                 rs(2, 2),
                 IntraSmoothMode::Smooth,
@@ -992,7 +890,7 @@ mod tests {
         ));
         assert!(matches!(
             predict_intra_smooth_rect_into_with(
-                backend,
+                b,
                 BitDepth::Eight,
                 rs(2, 2),
                 IntraSmoothMode::Smooth,
@@ -1004,7 +902,7 @@ mod tests {
         ));
         assert!(matches!(
             predict_intra_smooth_rect_into_with(
-                backend,
+                b,
                 BitDepth::Eight,
                 rs(6, 6),
                 IntraSmoothMode::Smooth,
@@ -1016,65 +914,62 @@ mod tests {
                 context: "smooth intra prediction output buffer length"
             })
         ));
-    }
 
-    #[test]
-    fn u16_lane_groups_match_the_per_sample_reference() {
-        let backend = crate::test_backend();
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
         };
         for bd in [BitDepth::Eight, BitDepth::Ten] {
-            let max = bd.max_sample();
-            let span = u64::from(max) + 1;
+            let (max, span) = (bd.max_sample(), u64::from(bd.max_sample()) + 1);
             for lw in 2..=6u8 {
                 for lh in 2..=6u8 {
-                    let size = rs(lw, lh);
+                    let sz = rs(lw, lh);
                     let mut mk = |n: usize, pat: u8| -> Vec<u16> {
                         (0..=n)
                             .map(|i| match pat {
                                 0 => 0,
                                 1 => max,
-                                2 => max * u16::from(i % 2 == 1),
+                                2 => max * u16::from(i & 1 != 0),
                                 _ => (next() % span) as u16,
                             })
                             .collect()
                     };
                     let pat = (lw + lh) % 4;
-                    let (left, above) = (mk(size.height(), pat), mk(size.width(), (pat + 1) % 4));
+                    let (left, above) = (mk(sz.height(), pat), mk(sz.width(), (pat + 1) % 4));
                     for mode in [
                         IntraSmoothMode::Smooth,
                         IntraSmoothMode::SmoothVertical,
                         IntraSmoothMode::SmoothHorizontal,
                     ] {
-                        let stride = size.width() + 3;
-                        let mut actual = vec![0u16; stride * size.height()];
+                        let stride = sz.width() + 3;
+                        let mut act = vec![0u16; stride * sz.height()];
                         predict_intra_smooth_rect_into_with(
-                            backend,
+                            b,
                             bd,
-                            size,
+                            sz,
                             mode,
                             IntraSmoothEdges::new(&left, &above),
-                            &mut actual,
+                            &mut act,
                             stride,
                         )
                         .unwrap();
-                        for r in 0..size.height() {
-                            for c in 0..size.width() {
-                                let exp: u16 = predict_smooth_sample(
-                                    bd,
-                                    size,
-                                    mode,
-                                    IntraSmoothEdges::new(&left, &above),
-                                    r,
-                                    c,
-                                )
-                                .unwrap();
-                                assert_eq!(actual[r * stride + c], exp);
+                        for r in 0..sz.height() {
+                            for c in 0..sz.width() {
+                                assert_eq!(
+                                    act[r * stride + c],
+                                    predict_smooth_sample(
+                                        bd,
+                                        sz,
+                                        mode,
+                                        IntraSmoothEdges::new(&left, &above),
+                                        r,
+                                        c
+                                    )
+                                    .unwrap()
+                                );
                             }
                         }
                         if bd == BitDepth::Eight {
@@ -1082,18 +977,18 @@ mod tests {
                                 left.iter().map(|&v| v as u8).collect(),
                                 above.iter().map(|&v| v as u8).collect(),
                             );
-                            let mut n = vec![0u8; actual.len()];
+                            let mut n = vec![0u8; act.len()];
                             predict_intra_smooth_rect_into_with(
-                                backend,
+                                b,
                                 bd,
-                                size,
+                                sz,
                                 mode,
                                 IntraSmoothEdges::new(&l8, &a8),
                                 &mut n,
                                 stride,
                             )
                             .unwrap();
-                            assert!(n.iter().map(|&v| u16::from(v)).eq(actual.iter().copied()));
+                            assert!(n.iter().map(|&v| u16::from(v)).eq(act.iter().copied()));
                         }
                     }
                 }

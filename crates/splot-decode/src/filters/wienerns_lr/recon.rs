@@ -1,32 +1,44 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Wiener-NS loop-restoration final-filter sink.
-//!
-//! [`WienerNsLrReconSink`] wraps a reconstructed [`CurrentFrameWorkspace`] produced
-//! by the unified decode engine and runs the shared §7.2 in-loop filter chain
-//! (deblock → CDEF → CCSO → loop-restoration) over it via
-//! `WienerNsLrReconSink::into_filtered_frame`. The module also exposes the
-//! §7.13.2.17 intra edge-filter-strength selection and the §7.17 chroma-transform
-//! deblock helper used by the surrounding filter code.
+//! Rolling in-place loop-filter pipeline (deblock → CDEF → CCSO → LR → GDF).
 
-use crate::tile::block_context::TxShape;
-use splot_recon::{BitDepth, CurrentFrameWorkspace, DecodedFrame, PlaneId, ReconSample};
+use parking_lot::Mutex;
+use splot_core::headers::frame::FrameHeaderCore;
+use splot_core::simd::SimdBackend;
+use splot_recon::{
+    BitDepth, CurrentFrameWorkspace, DecodedFrame, FramePlaneSamples, LoopRestorationSource,
+    PlaneId, PlaneSize, ReconError, ReconSample,
+};
 use std::sync::Arc;
 
 use crate::Result;
+use crate::filters::cdef::{CdefLookup, PlaneStrip};
+use crate::pipeline::frame_progress::{
+    DirectPlaneTarget, DirectStripeLease, DirectStripeTarget, FrameProgress, FrontierRows,
+};
 use crate::pipeline::inflight::FrameSlotWriter;
-use parking_lot::Mutex;
+use crate::tile::block_context::TxShape;
 
 #[cfg(feature = "block-evidence")]
 use crate::block_evidence::{BlockEvidenceState, DecodeStage};
 
 const MI_SIZE: usize = 4;
+const CDEF_STRIP_ROWS: usize = 8;
+const CDEF_TAP_REACH: usize = 2;
+const STRIPE_WINDOW_MARGIN: usize = 2;
+const TILE_ROW_FRINGE_MARGIN: usize = 8;
+mod rolling;
+use rolling::{
+    StripMeta, WorkerFilterScratch, copy_target_rows, stage_deblocked_rows, target_strip,
+    target_strip_mut, with_worker_filter_scratch,
+};
+pub(crate) use rolling::{StripeCarry, StripeFringes};
 
 pub struct WienerNsLrReconSink<T: ReconSample> {
     workspace: Option<CurrentFrameWorkspace<T>>,
     info: splot_recon::DecodedFrameInfo,
-    plane_sizes: [Option<splot_recon::PlaneSize>; 3],
+    plane_sizes: [Option<PlaneSize>; 3],
     bit_depth: BitDepth,
     #[cfg(feature = "block-evidence")]
     stage_capture: Option<Arc<BlockEvidenceState>>,
@@ -35,22 +47,15 @@ pub struct WienerNsLrReconSink<T: ReconSample> {
     luma_height: usize,
     filter_records: super::FrameFilterRecords,
     cdef_grid: Option<crate::filters::cdef::CdefUnitGrid>,
-    ccso_grid: Option<std::sync::Arc<crate::filters::ccso::CcsoUnitGrid>>,
+    ccso_grid: Option<Arc<crate::filters::ccso::CcsoUnitGrid>>,
     gdf_grid: Option<crate::filters::gdf::GdfBlockGrid>,
     tx_skip_grid: Option<super::WienerNsLrTxSkipGrid>,
     gdf_reference: Option<crate::filters::gdf::GdfReferenceContext>,
     lossless_grid: Option<crate::filters::lossless::LosslessBlockGrid>,
 }
 
-/// One frame's owned final-filter state after reconstruction and deblock have
-/// separated their sample ownership.
-///
-/// Every immutable grid and filter record lives here, so a stripe job with its
-/// private input window can run on any worker.
-/// The output sink and pending stripe list stay frame-owned until the single
-/// terminal freeze consumes this value.
 pub(crate) struct OwnedFilterSetup<T: ReconSample> {
-    core: Arc<splot_core::headers::frame::FrameHeaderCore>,
+    core: Arc<FrameHeaderCore>,
     disable_loopfilters_across_tiles: bool,
     mi_rows: usize,
     mi_cols: usize,
@@ -61,27 +66,19 @@ pub(crate) struct OwnedFilterSetup<T: ReconSample> {
     cfl_ds_filter_index: u8,
     luma_width: usize,
     luma_height: usize,
-    pixel_format: splot_recon::PixelFormat,
     cdef_grid: Option<crate::filters::cdef::CdefUnitGrid>,
     cdef_skip_grid: Option<crate::filters::cdef::CdefSkipGrid>,
     cdef_strengths: Option<Vec<crate::filters::cdef::CdefFrameParams>>,
-    ccso_grid: Option<std::sync::Arc<crate::filters::ccso::CcsoUnitGrid>>,
+    ccso_grid: Option<Arc<crate::filters::ccso::CcsoUnitGrid>>,
     ccso_config: Option<crate::filters::ccso::CcsoFrameConfig>,
     gdf_grid: Option<crate::filters::gdf::GdfBlockGrid>,
     tx_skip_grid: Option<super::WienerNsLrTxSkipGrid>,
     gdf_reference: Option<crate::filters::gdf::GdfReferenceContext>,
     gdf_active: bool,
-    /// The planes whose deblocked window rows a filter of this frame may read.
-    ///
-    /// A plane is left out only when CDEF is off, no `cdef_overlap_planes`
-    /// fringe is built, and the stripe target already holds the
-    /// deblocked rows, so CDEF initializes it without a read. Then GDF and
-    /// CCSO read only luma, and loop restoration of any plane reads luma and
-    /// its own plane.
     window_reads: [bool; 3],
     cdef_units: [Option<splot_recon::CdefUnitFilters>; 8],
     lossless_grid: Option<crate::filters::lossless::LosslessBlockGrid>,
-    plane_sizes: [Option<splot_recon::PlaneSize>; 3],
+    plane_sizes: [Option<PlaneSize>; 3],
     max_sample_fits: bool,
     lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
     lr_plane_ends: [usize; 2],
@@ -89,58 +86,100 @@ pub(crate) struct OwnedFilterSetup<T: ReconSample> {
     lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
     ranges: Vec<(usize, usize)>,
     filter_records: super::FrameFilterRecords,
-    /// Where the filtered stripes are published: the progress a pipelined
-    /// frame's slot already shares, or a private one over an inline frame's
-    /// workspace, so both keep one in-place filter path.
-    progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
+    progress: Arc<FrameProgress<T>>,
     stripe_state: Mutex<Vec<StripeLifecycle>>,
     deblock_records: Mutex<Option<crate::filters::deblock::OwnedDeblockRecords>>,
-    /// Spent stripe windows of a frame that has no decode-wide pool.
     windows: Mutex<Vec<splot_recon::RetiredFramePlanes>>,
 }
 
-pub(crate) type OwnedFilterShell<T> = Arc<Option<OwnedFilterSetup<T>>>;
+fn setup_ref<T: ReconSample>(shell: &OwnedFilterShell<T>) -> Result<&OwnedFilterSetup<T>> {
+    shell.as_ref().as_ref().ok_or_else(lr_pipeline_state_error)
+}
 
-/// A stripe window's planes, and the rows the last CDEF block row reads of
-/// each plane that holds only the rows of its first and last block rows.
-type WindowPlanes<'a, T> = (
-    crate::filters::source::DeblockedPlanes<'a, T>,
-    [Option<crate::filters::source::FramePlane<'a, T>>; 3],
+fn strip_if<T: ReconSample>(
+    on: bool,
+    target: Option<&mut DirectPlaneTarget<T>>,
+) -> Option<crate::filters::cdef::PlaneStripMut<'_, T>> {
+    on.then(|| target.map(target_strip_mut)).flatten()
+}
+
+pub(crate) type OwnedFilterShell<T> = Arc<Option<OwnedFilterSetup<T>>>;
+type ExternalDeblocked<'a, T> = [Option<PlaneStrip<'a, T>>; 3];
+type LrPreparedPlane<'a, T> = (
+    Option<final_filters::LrPlaneSources<'a, T>>,
+    Option<crate::filters::cdef::PlaneStripMut<'a, T>>,
 );
 
-type ExternalDeblocked<'a, T> = [Option<crate::filters::source::FramePlane<'a, T>>; 3];
+#[expect(clippy::too_many_arguments)]
+fn prep_lr_plane<'a, T: ReconSample>(
+    p: usize,
+    plane_id: PlaneId,
+    dest: &'a mut Option<DirectPlaneTarget<T>>,
+    active: bool,
+    (pc, pc_y0, pc_rows): (&'a [T], usize, usize),
+    external_deblocked: Option<ExternalDeblocked<'a, T>>,
+    fringes: &'a StripeFringes<T>,
+    overlap: [Option<PlaneStrip<'a, T>>; 2],
+) -> Result<LrPreparedPlane<'a, T>> {
+    if p != 0 && !active {
+        return Ok((None, None));
+    }
+    let d = dest.as_mut().ok_or_else(lr_pipeline_state_error)?;
+    let (w, stride, fh) = (d.width(), d.stride(), d.frame_height());
+    let (cdef, out) = if active {
+        (
+            PlaneStrip {
+                samples: pc
+                    .get(..pc_rows * stride)
+                    .ok_or_else(lr_pipeline_state_error)?,
+                width: w,
+                stride,
+                frame_height: fh,
+                origin_y: pc_y0,
+                rows: pc_rows,
+            },
+            Some(target_strip_mut(d)),
+        )
+    } else {
+        (target_strip(d), None)
+    };
+    Ok((
+        Some(final_filters::LrPlaneSources {
+            plane_id,
+            cdef,
+            external_deblocked: external_deblocked.and_then(|ext| ext[p]),
+            fringes,
+            overlap,
+        }),
+        out,
+    ))
+}
 
 type LrBlockRanges = [core::ops::Range<usize>; 3];
 
 struct StripePlan {
     blocks: LrBlockRanges,
+    cdef_id: [bool; 2],
     in_place: [bool; 3],
     skip: [bool; 3],
-    edges: [bool; 3],
 }
 
-type FilledWindow<T> = (crate::filters::source::DeblockedFringes<T>, StripePlan);
-
+type FilledStripe<T> = (StripeFringes<T>, StripePlan);
 type ClaimedStripe<'a, T> = (
     &'a (usize, usize),
-    crate::pipeline::frame_progress::DirectStripeLease<T>,
-    crate::pipeline::frame_progress::DirectStripeTarget<T>,
+    DirectStripeLease<T>,
+    DirectStripeTarget<T>,
 );
-
-/// The terminal freeze's result: the frame of a private sink, or `None` once a
-/// slot writer settled it, plus the records handed back to the scratch.
 pub(crate) type FrozenFrame<T> = Result<(Option<DecodedFrame<T>>, super::FrameFilterRecords)>;
 
-/// One scheduled stripe with its private deblocked input window.
 pub(crate) struct OwnedFilterJob<T: ReconSample> {
     setup: OwnedFilterShell<T>,
     stripe: usize,
-    window: FilledWindow<T>,
+    window: FilledStripe<T>,
 }
 
-/// The sole setup owner after every scheduled stripe has settled.
 pub(crate) struct OwnedFilterFinish<T: ReconSample> {
-    setup: OwnedFilterShell<T>,
+    pub(crate) setup: OwnedFilterShell<T>,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -152,36 +191,22 @@ pub(crate) enum StripeLifecycle {
 }
 
 pub(crate) fn intra_edge_filter_strength(w: u32, h: u32, filter_type: u8, delta: i32) -> u8 {
-    let d = delta.unsigned_abs();
-    let blk_wh = w + h;
-    if filter_type == 0 {
-        match blk_wh {
-            ..=8 => u8::from(d >= 56),
-            9..=16 => u8::from(d >= 40),
-            17..=24 => u8::from(d >= 8) + u8::from(d >= 16) + u8::from(d >= 32),
-            25..=32 => 1 + u8::from(d >= 4) + u8::from(d >= 32),
-            _ => 3,
-        }
-    } else {
-        match blk_wh {
-            ..=8 => u8::from(d >= 40) + u8::from(d >= 64),
-            9..=16 => u8::from(d >= 20) + u8::from(d >= 48),
-            17..=24 => {
-                if d >= 4 {
-                    3
-                } else {
-                    0
-                }
-            }
-            _ => 3,
-        }
+    let (d, wh) = (delta.unsigned_abs(), w + h);
+    match (filter_type, wh) {
+        (0, ..=8) => u8::from(d >= 56),
+        (0, 9..=16) => u8::from(d >= 40),
+        (0, 17..=24) => u8::from(d >= 8) + u8::from(d >= 16) + u8::from(d >= 32),
+        (0, 25..=32) => 1 + u8::from(d >= 4) + u8::from(d >= 32),
+        (_, ..=8) => u8::from(d >= 40) + u8::from(d >= 64),
+        (_, 9..=16) => u8::from(d >= 20) + u8::from(d >= 48),
+        (_, 17..=24) => 3 * u8::from(d >= 4),
+        _ => 3,
     }
 }
 
-/// The three plane storage sizes a filter setup needs from a workspace.
 pub(crate) fn plane_storage_sizes<T: ReconSample>(
     workspace: &CurrentFrameWorkspace<T>,
-) -> [Option<splot_recon::PlaneSize>; 3] {
+) -> [Option<PlaneSize>; 3] {
     [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| {
         workspace
             .plane(plane)
@@ -205,11 +230,9 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         }
     }
 
-    /// Builds the sink for a scheduled frame whose workspace remains with
-    /// reconstruction until its finalized rows are published for filtering.
     pub(crate) fn for_deferred_filtering(
         info: splot_recon::DecodedFrameInfo,
-        plane_sizes: [Option<splot_recon::PlaneSize>; 3],
+        plane_sizes: [Option<PlaneSize>; 3],
         luma_width: usize,
         luma_height: usize,
         bit_depth: BitDepth,
@@ -254,10 +277,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
     pub(crate) fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
         self.cdef_grid = grid;
     }
-    pub(crate) fn set_ccso_grid(
-        &mut self,
-        grid: Option<std::sync::Arc<crate::filters::ccso::CcsoUnitGrid>>,
-    ) {
+    pub(crate) fn set_ccso_grid(&mut self, grid: Option<Arc<crate::filters::ccso::CcsoUnitGrid>>) {
         self.ccso_grid = grid;
     }
     pub(crate) fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
@@ -279,30 +299,29 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         self.lossless_grid = grid;
     }
 
-    /// Builds a filter setup whose progressive output handle is owned by
-    /// scheduled row tasks.
     pub(crate) fn into_owned_filter_setup_published(
         self,
-        core: Arc<splot_core::headers::frame::FrameHeaderCore>,
+        core: Arc<FrameHeaderCore>,
         disable_loopfilters_across_tiles: bool,
-        progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
+        progress: Arc<FrameProgress<T>>,
     ) -> Result<OwnedFilterSetup<T>> {
         self.into_owned_filter_setup(core, disable_loopfilters_across_tiles, Some(progress))
     }
 
     pub(crate) fn into_owned_filter_setup(
         mut self,
-        core: Arc<splot_core::headers::frame::FrameHeaderCore>,
+        core: Arc<FrameHeaderCore>,
         disable_loopfilters_across_tiles: bool,
-        progress: Option<Arc<crate::pipeline::frame_progress::FrameProgress<T>>>,
+        progress: Option<Arc<FrameProgress<T>>>,
     ) -> Result<OwnedFilterSetup<T>> {
-        let mi_rows = self.luma_height.div_ceil(MI_SIZE);
-        let mi_cols = self.luma_width.div_ceil(MI_SIZE);
-        let info = self.info;
-        let pixel_format = info.pixel_format();
+        let (mi_rows, mi_cols) = (
+            self.luma_height.div_ceil(MI_SIZE),
+            self.luma_width.div_ceil(MI_SIZE),
+        );
+        let fmt = self.info.pixel_format();
         let subsampling = (
-            usize::from(pixel_format.subsampling_x()),
-            usize::from(pixel_format.subsampling_y()),
+            usize::from(fmt.subsampling_x()),
+            usize::from(fmt.subsampling_y()),
         );
         if self.lossless_grid.is_none() {
             self.lossless_grid = lossless_grid(
@@ -322,7 +341,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             subsampling,
         )?;
         #[cfg(test)]
-        if let Some(pre_bru_blocks) = bru_lr_pre_blocks {
+        if let Some(pre) = bru_lr_pre_blocks {
             record_bru_lr_audit(
                 &core,
                 disable_loopfilters_across_tiles,
@@ -330,18 +349,14 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
                 mi_cols,
                 self.filter_records.bru_modes.as_deref(),
                 self.gdf_grid.as_ref(),
-                pre_bru_blocks,
+                pre,
                 &lr_source_blocks,
             );
         }
         let lr_unit_filters = core::mem::take(&mut self.filter_records.lr_unit_filters);
         let (lr_source_blocks, lr_plane_ends) =
             final_filters::lr_source_blocks_by_plane(lr_source_blocks);
-        let lr_max_block_height = lr_source_blocks
-            .iter()
-            .map(|block| block.height)
-            .max()
-            .unwrap_or(0);
+        let lr_max_block_height = lr_source_blocks.iter().map(|b| b.height).max().unwrap_or(0);
         if super::lr_uses_tx_skip(&core) && lr_plane_ends[0] > 0 {
             self.ensure_tx_skip_grid(mi_rows, mi_cols)?;
         }
@@ -351,18 +366,17 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             &mut self.filter_records.cdef_strengths,
         )
         .map(|()| core::mem::take(&mut self.filter_records.cdef_strengths));
-        let mut stripes = core::mem::take(&mut self.filter_records.stripes);
-        let mut ranges = core::mem::take(&mut stripes.ranges);
-        crate::filters::gdf::stripe_ranges_into(&core, self.luma_height, &mut ranges)?;
-        let mut stripe_lifecycles = core::mem::take(&mut stripes.lifecycles);
+        let mut s = core::mem::take(&mut self.filter_records.stripes);
+        crate::filters::gdf::stripe_ranges_into(&core, self.luma_height, &mut s.ranges)?;
+        s.lifecycles.clear();
+        s.lifecycles
+            .resize(s.ranges.len(), StripeLifecycle::Pending);
         let ccso_config = self
             .ccso_grid
             .as_ref()
-            .map(|grid| {
-                crate::filters::ccso::prepare_ccso(&core, grid, self.bit_depth, subsampling)
-            })
+            .map(|g| crate::filters::ccso::prepare_ccso(&core, g, self.bit_depth, subsampling))
             .transpose()
-            .map_err(|error| ccso_filter_error(&error))?;
+            .map_err(|e| ccso_filter_error(&e))?;
         let gdf_active = crate::filters::gdf::is_active(
             &core,
             self.gdf_grid.as_ref(),
@@ -375,76 +389,47 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             subsampling,
         );
         let progress = match (progress, self.workspace.take()) {
-            (Some(progress), None) => progress,
-            (None, Some(workspace)) => Arc::new(
-                crate::pipeline::frame_progress::FrameProgress::from_workspace(workspace, None)?,
-            ),
+            (Some(p), None) => p,
+            (None, Some(w)) => Arc::new(FrameProgress::from_workspace(w, None)?),
             _ => return Err(lr_pipeline_state_error()),
         };
-        progress.begin(&ranges)?;
-        let stripe_count = ranges.len();
-        let plane_sizes = self.plane_sizes;
-
-        let Self {
-            workspace: _,
-            info: _,
-            plane_sizes: _,
-            bit_depth,
-            cfl_ds_filter_index,
-            luma_width,
-            luma_height,
-            mut filter_records,
-            #[cfg(feature = "block-evidence")]
-            stage_capture,
-            cdef_grid,
-            ccso_grid,
-            gdf_grid,
-            tx_skip_grid,
-            gdf_reference,
-            lossless_grid,
-        } = self;
-        let windows = Mutex::new(core::mem::take(&mut filter_records.filter_windows));
+        progress.begin(&s.ranges)?;
         let mut setup = OwnedFilterSetup {
             core,
             disable_loopfilters_across_tiles,
             mi_rows,
             mi_cols,
             subsampling,
-            bit_depth,
-            cfl_ds_filter_index,
-            luma_width,
-            luma_height,
-            pixel_format,
+            bit_depth: self.bit_depth,
+            cfl_ds_filter_index: self.cfl_ds_filter_index,
+            luma_width: self.luma_width,
+            luma_height: self.luma_height,
             #[cfg(feature = "block-evidence")]
-            stage_capture,
-            cdef_grid,
+            stage_capture: self.stage_capture,
+            cdef_grid: self.cdef_grid,
             cdef_skip_grid,
             cdef_strengths,
-            ccso_grid,
+            ccso_grid: self.ccso_grid,
             ccso_config,
-            gdf_grid,
-            tx_skip_grid,
-            gdf_reference,
+            gdf_grid: self.gdf_grid,
+            tx_skip_grid: self.tx_skip_grid,
+            gdf_reference: self.gdf_reference,
             gdf_active,
             window_reads: [true; 3],
             cdef_units,
-            lossless_grid,
-            plane_sizes,
-            max_sample_fits: T::try_from_u16(bit_depth.max_sample()).is_ok(),
+            lossless_grid: self.lossless_grid,
+            plane_sizes: self.plane_sizes,
+            max_sample_fits: T::try_from_u16(self.bit_depth.max_sample()).is_ok(),
             lr_source_blocks,
             lr_plane_ends,
             lr_max_block_height,
             lr_unit_filters,
-            ranges,
-            filter_records,
+            ranges: s.ranges,
+            windows: Mutex::new(core::mem::take(&mut self.filter_records.filter_windows)),
+            filter_records: self.filter_records,
             progress,
-            stripe_state: Mutex::new({
-                stripe_lifecycles.clear();
-                stripe_lifecycles.resize(stripe_count, StripeLifecycle::Pending);
-                stripe_lifecycles
-            }),
+            stripe_state: Mutex::new(s.lifecycles),
             deblock_records: Mutex::new(None),
-            windows,
         };
         setup.window_reads = setup.frame_window_reads();
         Ok(setup)
@@ -452,8 +437,8 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
 
     pub(crate) fn into_filtered_frame(
         self,
-        backend: splot_core::simd::SimdBackend,
-        core: Arc<splot_core::headers::frame::FrameHeaderCore>,
+        backend: SimdBackend,
+        core: Arc<FrameHeaderCore>,
         disable_loopfilters_across_tiles: bool,
         deblock_quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
         writer: Option<FrameSlotWriter<T>>,
@@ -462,16 +447,30 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         let setup =
             self.into_owned_filter_setup(core, disable_loopfilters_across_tiles, progress)?;
         let frontier = OwnedFilterFrontier::start(setup, deblock_quant_deltas, None)?;
-        let (frame, _shell) = frontier.run_inline(backend)?.finish(writer);
-        frame
+        frontier.run_inline(backend)?.finish(writer).0
+    }
+
+    fn ensure_tx_skip_grid(&mut self, mi_rows: usize, mi_cols: usize) -> Result<()> {
+        if self.tx_skip_grid.is_some() {
+            return Ok(());
+        }
+        let grid = super::derive_wienerns_lr_tx_skip_grid_reusing(
+            mi_rows,
+            mi_cols,
+            &self.filter_records.tx_skip_records,
+            core::mem::take(&mut self.filter_records.tx_skip_grid_values),
+        )
+        .map_err(|_| lr_pipeline_state_error())?;
+        self.tx_skip_grid = Some(grid);
+        Ok(())
     }
 }
 
 impl WienerNsLrReconSink<u16> {
     pub fn into_filtered_frame_u16(
         self,
-        backend: splot_core::simd::SimdBackend,
-        core: Arc<splot_core::headers::frame::FrameHeaderCore>,
+        backend: SimdBackend,
+        core: Arc<FrameHeaderCore>,
         disable_loopfilters_across_tiles: bool,
         deblock_quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
     ) -> FrozenFrame<u16> {
@@ -484,83 +483,72 @@ impl WienerNsLrReconSink<u16> {
         )
     }
 
-    /// Runs loop restoration alone over a workspace that already holds the
-    /// post-CDEF/CCSO frame while reading § 7.20.2
-    /// (`docs/spec/av2/1.0.0/07-decoding-process.md`) rows past each stripe
-    /// (and lossless samples) from `deblocked`.
+    /// Runs loop restoration alone over a workspace holding post-CDEF/CCSO samples
+    /// while reading § 7.20.2 rows past each stripe (and lossless samples) from `deblocked`.
     pub fn into_restored_frame(
         self,
-        backend: splot_core::simd::SimdBackend,
-        mut core: splot_core::headers::frame::FrameHeaderCore,
+        backend: SimdBackend,
+        mut core: FrameHeaderCore,
         disable_loopfilters_across_tiles: bool,
         deblocked: &DecodedFrame<u16>,
     ) -> FrozenFrame<u16> {
-        let (a, b) = (deblocked.info(), self.info);
-        if a.bit_depth() != b.bit_depth()
-            || a.pixel_format() != b.pixel_format()
-            || a.coded_luma_size() != b.coded_luma_size()
-            || a.storage_luma_size() != b.storage_luma_size()
-        {
+        let key = |i: splot_recon::DecodedFrameInfo| {
+            (
+                i.bit_depth(),
+                i.pixel_format(),
+                i.coded_luma_size(),
+                i.storage_luma_size(),
+            )
+        };
+        if key(deblocked.info()) != key(self.info) {
             return Err(lr_pipeline_state_error());
         }
-        let mut external_deblocked = [None; 3];
-        for (index, id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
-            match (deblocked.plane(id), self.plane_sizes[index]) {
-                (Some(plane), Some(expected)) if plane.storage_size() == expected => {
-                    let size = plane.storage_size();
-                    external_deblocked[index] = Some(
-                        crate::filters::source::FramePlane::strided(
-                            plane.samples(),
-                            (size.width(), size.height()),
-                            plane.stride_samples(),
-                            0,
-                            size.height(),
-                        )
-                        .ok_or_else(lr_pipeline_state_error)?,
-                    );
+        let mut ext = [None; 3];
+        for (i, id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
+            match (deblocked.plane(id), self.plane_sizes[i]) {
+                (Some(p), Some(exp)) if p.storage_size() == exp => {
+                    let s = p.storage_size();
+                    ext[i] = Some(PlaneStrip {
+                        samples: p.samples(),
+                        width: s.width(),
+                        stride: p.stride_samples(),
+                        frame_height: s.height(),
+                        origin_y: 0,
+                        rows: s.height(),
+                    });
                 }
                 (None, None) => {}
                 _ => return Err(lr_pipeline_state_error()),
             }
         }
-        if external_deblocked[0].is_none() {
+        if ext[0].is_none() {
             return Err(lr_pipeline_state_error());
         }
-        core.deblocking_filter_params = None;
-        core.cdef_params = None;
-        core.ccso_params = None;
-        core.gdf_params = None;
+        (
+            core.deblocking_filter_params,
+            core.cdef_params,
+            core.ccso_params,
+            core.gdf_params,
+        ) = (None, None, None, None);
         let setup =
             self.into_owned_filter_setup(Arc::new(core), disable_loopfilters_across_tiles, None)?;
-        let frontier = OwnedFilterFrontier::start(
-            setup,
-            crate::filters::deblock::DeblockQuantDeltas::default(),
-            None,
-        )?;
-        let (frame, _shell) = frontier
-            .run_inline_with(backend, Some(external_deblocked))?
-            .finish(None);
-        frame
+        let deltas = crate::filters::deblock::DeblockQuantDeltas::default();
+        OwnedFilterFrontier::start(setup, deltas, None)?
+            .run_inline_with(backend, Some(ext))?
+            .finish(None)
+            .0
     }
 }
 
-/// Deblocks a reconstructed frame stripe by stripe and hands each stripe's
-/// filter job out as soon as its input window is final, so a scheduler runs
-/// the stripes concurrently while the deblock continues below them.
 pub(crate) struct OwnedFilterFrontier<T: ReconSample> {
     setup: OwnedFilterShell<T>,
-    rows: crate::pipeline::frame_progress::FrontierRows<T>,
+    rows: FrontierRows<T>,
     deblock: Option<crate::filters::deblock::FrameDeblock>,
-    carry: crate::filters::source::DeblockedWindow<T>,
+    carry: StripeCarry<T>,
     next: usize,
 }
 
 impl<T: ReconSample> OwnedFilterFrontier<T> {
-    /// Opens the frontier over the frame's rows, with the deblock owning the
-    /// records it reads.
-    ///
-    /// # Errors
-    /// Returns the state error of a frame whose frontier is already claimed.
     pub(crate) fn start(
         mut setup: OwnedFilterSetup<T>,
         deblock_quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
@@ -594,25 +582,26 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             );
         }
         let deblock = match setup.core.deblocking_filter_params {
-            Some(filter) if filter.apply_deblocking_filter == [false; 4] => None,
-            Some(filter) => crate::filters::deblock::FrameDeblock::prepare_owned(
-                setup.detach_deblock_records(),
-                setup.mi_rows,
-                setup.mi_cols,
-                filter,
-                setup.core.tile_info.clone(),
-                setup.disable_loopfilters_across_tiles,
-                deblock_quant_deltas,
-                setup.subsampling,
-            ),
-            None => None,
+            Some(f) if f.apply_deblocking_filter != [false; 4] => {
+                crate::filters::deblock::FrameDeblock::prepare_owned(
+                    setup.detach_deblock_records(),
+                    setup.mi_rows,
+                    setup.mi_cols,
+                    f,
+                    setup.core.tile_info.clone(),
+                    setup.disable_loopfilters_across_tiles,
+                    deblock_quant_deltas,
+                    setup.subsampling,
+                )
+            }
+            _ => None,
         };
         if deblock.is_none() && !rows.publish_final_rows(setup.luma_height) {
             return Err(lr_pipeline_state_error());
         }
         let carry = setup
             .take_spare_planes()
-            .map(crate::filters::source::DeblockedWindow::from_samples)
+            .map(StripeCarry::from_samples)
             .unwrap_or_default();
         let setup = if let Some(mut shell) = shell
             && let Some(slot) = Arc::get_mut(&mut shell)
@@ -631,23 +620,12 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
         })
     }
 
-    /// The stripes the frame owes.
     pub(crate) fn stripes(&self) -> usize {
-        self.setup
-            .as_ref()
-            .as_ref()
-            .map_or(0, |setup| setup.ranges.len())
+        self.setup.as_ref().as_ref().map_or(0, |s| s.ranges.len())
     }
 
-    fn deblock_next_stripe(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-    ) -> Result<Option<usize>> {
-        let setup = self
-            .setup
-            .as_ref()
-            .as_ref()
-            .ok_or_else(lr_pipeline_state_error)?;
+    fn deblock_next_stripe(&mut self, backend: SimdBackend) -> Result<Option<usize>> {
+        let setup = setup_ref(&self.setup)?;
         let Some(range) = setup.ranges.get(self.next) else {
             return Ok(None);
         };
@@ -665,107 +643,72 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
         Ok(Some(stripe))
     }
 
-    /// Deblocks up to the next stripe's window and returns that stripe's job,
-    /// or `None` once every stripe is out.
-    ///
-    /// # Errors
-    /// Returns the deblock's or the window copy's own diagnostic.
-    pub(crate) fn advance(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-    ) -> Result<Option<OwnedFilterJob<T>>> {
+    pub(crate) fn advance(&mut self, backend: SimdBackend) -> Result<Option<OwnedFilterJob<T>>> {
         let Some(stripe) = self.deblock_next_stripe(backend)? else {
             return Ok(None);
         };
-        let job =
-            OwnedFilterSetup::window_job(&self.setup, stripe, &mut self.rows, &mut self.carry)?
-                .ok_or_else(lr_pipeline_state_error)?;
-        Ok(Some(job))
+        OwnedFilterSetup::window_job(&self.setup, stripe, &mut self.rows, &mut self.carry)?
+            .ok_or_else(lr_pipeline_state_error)
+            .map(Some)
     }
 
-    pub(crate) fn run_inline(
-        self,
-        backend: splot_core::simd::SimdBackend,
-    ) -> Result<OwnedFilterFinish<T>> {
+    pub(crate) fn run_inline(self, backend: SimdBackend) -> Result<OwnedFilterFinish<T>> {
         self.run_inline_with(backend, None)
     }
 
     fn run_inline_with(
         mut self,
-        backend: splot_core::simd::SimdBackend,
+        backend: SimdBackend,
         external_deblocked: Option<ExternalDeblocked<'_, T>>,
     ) -> Result<OwnedFilterFinish<T>> {
+        let mut fringes = setup_ref(&self.setup)
+            .ok()
+            .filter(|s| !s.ranges.is_empty())
+            .and_then(OwnedFilterSetup::take_spare_planes)
+            .map(StripeFringes::from_samples)
+            .unwrap_or_default();
         while let Some(stripe) = self.deblock_next_stripe(backend)? {
-            let setup = self
-                .setup
-                .as_ref()
-                .as_ref()
+            let setup = setup_ref(&self.setup)?;
+            let range = setup
+                .ready_stripe(stripe, self.rows.final_luma_rows())?
                 .ok_or_else(lr_pipeline_state_error)?;
-            setup.run_inline_stripe(
-                backend,
-                stripe,
+            let plan = setup.stripe_plan(range);
+            fringes.capture(
                 &mut self.rows,
                 &mut self.carry,
-                external_deblocked,
+                range,
+                setup.window_margin(),
+                setup.window_reads,
+                plan.skip,
             )?;
+            setup.run_stripe(backend, stripe, &fringes, plan, external_deblocked)?;
+        }
+        if let Ok(setup) = setup_ref(&self.setup)
+            && !setup.ranges.is_empty()
+        {
+            setup.give_spare_planes(fringes.into_samples());
         }
         self.finish()
     }
 
-    /// Hands the deblock records back and transfers the setup to the freeze,
-    /// once every stripe job ran.
-    ///
-    /// # Errors
-    /// Returns the state error of a deblock that did not finish.
     pub(crate) fn finish(self) -> Result<OwnedFilterFinish<T>> {
-        let Self {
-            setup,
-            rows,
-            deblock,
-            carry,
-            next: _,
-        } = self;
-        let owner = setup
-            .as_ref()
-            .as_ref()
-            .ok_or_else(lr_pipeline_state_error)?;
-        owner.give_spare_planes(carry.into_samples());
-        if let Some(deblock) = deblock {
+        let owner = setup_ref(&self.setup)?;
+        owner.give_spare_planes(self.carry.into_samples());
+        if let Some(deblock) = self.deblock {
             owner.restore_deblock_records(deblock.finish())?;
         }
-        drop(rows);
-        Ok(OwnedFilterSetup::owned_finish(setup))
+        drop(self.rows);
+        Ok(OwnedFilterFinish { setup: self.setup })
     }
 }
 
 impl<T: ReconSample> OwnedFilterSetup<T> {
-    /// Transfers deblock geometry to the incremental deblock owner after every
-    /// setup grid that reads it has been derived.
     pub(crate) fn detach_deblock_records(
         &mut self,
     ) -> crate::filters::deblock::OwnedDeblockRecords {
         crate::filters::deblock::OwnedDeblockRecords::take_from(&mut self.filter_records, false)
     }
 
-    fn chain(&self) -> StripeChain<'_> {
-        StripeChain {
-            bit_depth: self.bit_depth,
-            cfl_ds_filter_index: self.cfl_ds_filter_index,
-            luma_width: self.luma_width,
-            luma_height: self.luma_height,
-            pixel_format: self.pixel_format,
-            cdef_grid: self.cdef_grid.as_ref(),
-            ccso_grid: self.ccso_grid.as_deref(),
-            gdf_grid: self.gdf_grid.as_ref(),
-            tx_skip_grid: self.tx_skip_grid.as_ref(),
-            gdf_reference: self.gdf_reference,
-            lossless_grid: self.lossless_grid.as_ref(),
-            plane_sizes: self.plane_sizes,
-            max_sample_fits: self.max_sample_fits,
-        }
-    }
-
-    /// Returns the ordered luma ranges this frame still owes.
     pub(crate) fn stripe_ranges(&self) -> &[(usize, usize)] {
         &self.ranges
     }
@@ -777,8 +720,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             .is_none_or(|tile| tile.mi_row_starts.len() <= 2)
     }
 
-    /// A stripe cut short by an internal tile row can read post-CCSO rows
-    /// across that boundary when § 7.20.1 permits filtering across tiles.
     fn tile_row_fringes(&self, (start, end): (usize, usize)) -> [bool; 2] {
         let Some(tile) = self.core.tile_info.as_ref() else {
             return [false; 2];
@@ -792,7 +733,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         })
     }
 
-    /// The plane rows a stripe's window holds past each end of the stripe.
     fn window_margin(&self) -> usize {
         STRIPE_WINDOW_MARGIN + usize::from(!self.one_tile_row()) * TILE_ROW_FRINGE_MARGIN
     }
@@ -802,15 +742,13 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             return [true; 3];
         }
         let [y_end, u_end] = self.lr_plane_ends;
-        let lr = [
-            y_end > 0,
-            u_end > y_end,
-            self.lr_source_blocks.len() > u_end,
-        ];
-        let luma = lr.contains(&true)
+        let (lu, lv) = (u_end > y_end, self.lr_source_blocks.len() > u_end);
+        let luma = y_end > 0
+            || lu
+            || lv
             || (self.ccso_grid.is_some() && self.ccso_config.is_some())
             || self.gdf_active;
-        [luma, lr[1], lr[2]]
+        [luma, lu, lv]
     }
 
     fn lr_block_ranges(&self, (start, end): (usize, usize)) -> LrBlockRanges {
@@ -835,7 +773,11 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
     }
 
     fn ready_stripe(&self, stripe: usize, final_rows: usize) -> Result<Option<(usize, usize)>> {
-        let (start, end) = self.stripe_bounds(stripe)?;
+        let (start, end) = self
+            .ranges
+            .get(stripe)
+            .copied()
+            .ok_or_else(lr_pipeline_state_error)?;
         let needed = end
             .checked_add(self.window_margin() << self.subsampling.1)
             .ok_or_else(lr_pipeline_state_error)?
@@ -850,57 +792,68 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             .map_or(&self.windows, |buffers| &buffers.filter_windows)
     }
 
-    fn take_spare_planes(&self) -> Option<splot_recon::FramePlaneSamples<T>> {
+    fn take_spare_planes(&self) -> Option<FramePlaneSamples<T>> {
         self.spare_windows()
             .lock()
             .pop()
             .map(|mut spent| T::reclaim_planes(&mut spent))
     }
 
-    fn give_spare_planes(&self, samples: splot_recon::FramePlaneSamples<T>) {
+    fn give_spare_planes(&self, samples: FramePlaneSamples<T>) {
         let mut windows = self.spare_windows().lock();
         if windows.try_reserve(1).is_ok() {
             windows.push(T::retire_planes(samples));
         }
     }
 
-    fn give_fringes(&self, fringes: crate::filters::source::DeblockedFringes<T>) {
-        self.give_spare_planes(fringes.into_samples());
-    }
-
     fn stripe_plan(&self, range: (usize, usize)) -> StripePlan {
         let blocks = self.lr_block_ranges(range);
         let active_lr = blocks.each_ref().map(|rows| !rows.is_empty());
-        let in_place = self.stripe_in_place(range, active_lr);
+        let ccso = self.ccso_grid.as_ref().and(self.ccso_config.as_ref());
+        let unfiltered = |plane: PlaneId| {
+            !active_lr[plane.index()] && !ccso.is_some_and(|config| config.filters_plane(plane))
+        };
+        let cdef_id = if self.cdef_strengths.is_some() && self.cdef_grid.is_some() {
+            crate::filters::cdef::cdef_stripe_identity(
+                self.cdef_strengths.as_deref(),
+                self.cdef_grid.as_ref(),
+                self.cdef_skip_grid.as_ref(),
+                (self.mi_rows, self.mi_cols),
+                range,
+            )
+        } else {
+            [true; 2]
+        };
+        let in_place = if unfiltered(PlaneId::U) && unfiltered(PlaneId::V) {
+            let luma = cdef_id[0] && !self.gdf_active && unfiltered(PlaneId::Y);
+            [cdef_id[1] && luma, cdef_id[1], luma && !cdef_id[1]]
+        } else {
+            [false; 3]
+        };
         let [all, chroma, luma] = in_place;
-        let skip = [all || luma, chroma, chroma];
-        let edges = self.edge_planes(range, active_lr, skip);
         StripePlan {
             blocks,
+            cdef_id,
             in_place,
-            skip,
-            edges,
+            skip: [all || luma, chroma, chroma],
         }
     }
 
-    /// Saves only the inter-stripe overlap border rows (`margin` rows above and
-    /// below the stripe) so `FILTER` workers can lazily materialize the window
-    /// from untouched interior frame rows regardless of execution order.
     fn fill_window(
         &self,
         stripe: usize,
-        frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
-        carry: &mut crate::filters::source::DeblockedWindow<T>,
-    ) -> Result<FilledWindow<T>> {
+        frame: &mut FrontierRows<T>,
+        carry: &mut StripeCarry<T>,
+    ) -> Result<FilledStripe<T>> {
         let range = self
             .ready_stripe(stripe, frame.final_luma_rows())?
             .ok_or_else(lr_pipeline_state_error)?;
         let plan = self.stripe_plan(range);
         let mut fringes = self
             .take_spare_planes()
-            .map(crate::filters::source::DeblockedFringes::from_samples)
+            .map(StripeFringes::from_samples)
             .unwrap_or_default();
-        if let Err(error) = fringes.capture_fringes(
+        if let Err(error) = fringes.capture(
             frame,
             carry,
             range,
@@ -908,40 +861,33 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             self.window_reads,
             plan.skip,
         ) {
-            self.give_fringes(fringes);
+            self.give_spare_planes(fringes.into_samples());
             return Err(error);
         }
         Ok((fringes, plan))
     }
 
-    /// The planes whose window holds only the rows the first and the last
-    /// CDEF block row of the stripe read: no cross-tile fringe, and loop restoration
-    /// filters the plane in the stripe, so CDEF reads the deblocked rows
-    /// inside the stripe from its target before loop restoration writes it,
-    /// with the CDEF output in the samples it does not filter. CDEF reads U
-    /// and V at one offset, so both chroma planes or neither. A frame with a
-    /// lossless segment keeps the full window: loop restoration copies its
-    /// lossless samples from the deblocked rows inside the stripe.
-    fn edge_planes(
+    fn transition_stripe(
         &self,
-        range: (usize, usize),
-        active_lr: [bool; 3],
-        skip: [bool; 3],
-    ) -> [bool; 3] {
-        let lossless = self
-            .core
-            .lossless_info
-            .as_ref()
-            .is_some_and(|lossless| lossless.has_lossless_segment);
-        if lossless || self.tile_row_fringes(range).contains(&true) {
-            return [false; 3];
+        stripe: usize,
+        expected: StripeLifecycle,
+        next: StripeLifecycle,
+    ) -> Result<()> {
+        let mut state = self.stripe_state.lock();
+        let lc = state.get_mut(stripe).ok_or_else(lr_pipeline_state_error)?;
+        if *lc != expected {
+            return Err(lr_pipeline_state_error());
         }
-        let [luma, u, v] = core::array::from_fn(|index| active_lr[index] && !skip[index]);
-        [luma, u && v, u && v]
+        *lc = next;
+        Ok(())
     }
 
     fn claim_direct_stripe(&self, stripe: usize) -> Result<ClaimedStripe<'_, T>> {
-        let range = self.claim(stripe)?;
+        let range = self
+            .ranges
+            .get(stripe)
+            .ok_or_else(lr_pipeline_state_error)?;
+        self.transition_stripe(stripe, StripeLifecycle::Pending, StripeLifecycle::Claimed)?;
         let mut direct = self
             .progress
             .direct_stripe(stripe)
@@ -950,137 +896,589 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         Ok((range, direct, target))
     }
 
-    #[cfg_attr(not(feature = "block-evidence"), expect(clippy::unused_self))]
-    fn capture_active(&self) -> bool {
-        #[cfg(feature = "block-evidence")]
-        {
-            self.stage_capture
-                .as_ref()
-                .and_then(|capture| capture.stage_region())
-                .is_some()
-        }
-        #[cfg(not(feature = "block-evidence"))]
-        {
-            false
-        }
-    }
-
-    fn finish_window_stripe(
+    fn submit_stripe(
         &self,
-        backend: splot_core::simd::SimdBackend,
         stripe: usize,
-        range: &(usize, usize),
-        (window, external_deblocked): (
-            &crate::filters::source::DeblockedWindow<T>,
-            Option<ExternalDeblocked<'_, T>>,
-        ),
-        (target, direct): (
-            crate::pipeline::frame_progress::DirectStripeTarget<T>,
-            crate::pipeline::frame_progress::DirectStripeLease<T>,
-        ),
-        (blocks, in_place): (LrBlockRanges, [bool; 3]),
+        target: DirectStripeTarget<T>,
+        direct: DirectStripeLease<T>,
     ) -> Result<()> {
-        let planes = window.planes().ok_or_else(lr_pipeline_state_error)?;
-        let lower = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| window.lower(plane));
-        let frame = self.run_planes(
-            backend,
-            range,
-            (&(planes, lower), external_deblocked),
-            target,
-            blocks,
-            in_place,
-        )?;
-        self.publish(stripe, frame, direct)
-    }
-
-    /// Fills, filters, and publishes one sequential inline stripe using a
-    /// single reused `window` (zero per-stripe pool locks, `Arc` clones, or
-    /// fringe double-copies).
-    fn run_inline_stripe(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        stripe: usize,
-        frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
-        window: &mut crate::filters::source::DeblockedWindow<T>,
-        external_deblocked: Option<ExternalDeblocked<'_, T>>,
-    ) -> Result<()> {
-        let range = self
-            .ready_stripe(stripe, frame.final_luma_rows())?
-            .ok_or_else(lr_pipeline_state_error)?;
-        let plan = self.stripe_plan(range);
-        window.fill_inline(
-            frame,
-            range,
-            self.window_margin(),
-            self.window_reads,
-            plan.skip,
-            plan.edges,
-        )?;
-        let (range, direct, mut target) = self.claim_direct_stripe(stripe)?;
-        if plan.in_place[0] && !self.capture_active() {
-            return self.publish(stripe, take_all_in_place(&mut target)?, direct);
-        }
-        self.finish_window_stripe(
-            backend,
-            stripe,
-            range,
-            (window, external_deblocked),
-            (target, direct),
-            (plan.blocks, plan.in_place),
-        )
-    }
-
-    /// Claims, lazily materializes the input window into worker-local scratch,
-    /// filters, and publishes one stripe.
-    fn run_window(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        stripe: usize,
-        (fringes, plan): FilledWindow<T>,
-    ) -> Result<()> {
-        let (range, direct, mut target) = match self.claim_direct_stripe(stripe) {
-            Ok(claimed) => claimed,
-            Err(error) => {
-                self.give_fringes(fringes);
-                return Err(error);
-            }
-        };
-        if plan.in_place[0] && !self.capture_active() {
-            self.give_fringes(fringes);
-            return self.publish(stripe, take_all_in_place(&mut target)?, direct);
-        }
-        crate::filters::source::with_worker_deblocked_window(|window| {
-            let materialized = window.materialize_from_fringes(
-                &fringes,
-                &target,
-                *range,
-                self.window_margin(),
-                self.window_reads,
-                plan.skip,
-                plan.edges,
-                self.subsampling.1,
-            );
-            self.give_fringes(fringes);
-            materialized?;
-            self.finish_window_stripe(
-                backend,
-                stripe,
-                range,
-                (window, None),
-                (target, direct),
-                (plan.blocks, plan.in_place),
-            )
-        })
-    }
-
-    fn stripe_bounds(&self, stripe: usize) -> Result<(usize, usize)> {
-        self.ranges
-            .get(stripe)
-            .copied()
+        drop(target);
+        self.transition_stripe(stripe, StripeLifecycle::Claimed, StripeLifecycle::Submitted)?;
+        direct
+            .submit()
+            .then_some(())
             .ok_or_else(lr_pipeline_state_error)
     }
 
-    /// Restores the moved deblock vectors exactly once before terminal freeze.
+    #[cfg(feature = "block-evidence")]
+    fn capture_active(&self) -> bool {
+        self.stage_capture
+            .as_ref()
+            .and_then(|capture| capture.stage_region())
+            .is_some()
+    }
+
+    fn tile_starts(&self) -> Option<(&[u32], &[u32])> {
+        if !self.disable_loopfilters_across_tiles {
+            return None;
+        }
+        self.core
+            .tile_info
+            .as_ref()
+            .map(|tile| (tile.mi_row_starts.as_ref(), tile.mi_col_starts.as_ref()))
+    }
+
+    fn cdef_lookup(&self) -> Option<CdefLookup<'_>> {
+        let (strengths, grid) = (self.cdef_strengths.as_deref()?, self.cdef_grid.as_ref()?);
+        let tile = self.tile_starts();
+        Some(CdefLookup {
+            strengths,
+            grid,
+            tile_row_starts: tile.map(|t| t.0),
+            tile_col_starts: tile.map(|t| t.1),
+            skip_grid: self.cdef_skip_grid.as_ref(),
+            lossless_grid: self.lossless_grid.as_ref(),
+            mi_rows: self.mi_rows,
+            mi_cols: self.mi_cols,
+            sub_x: self.subsampling.0,
+            sub_y: self.subsampling.1,
+            coeff_shift: u32::from(self.bit_depth.bits()) - 8,
+            units: &self.cdef_units,
+        })
+    }
+
+    fn validate_target(&self, target: &DirectStripeTarget<T>) -> Result<()> {
+        if !self.max_sample_fits {
+            return Err(lr_pipeline_state_error());
+        }
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            let ok = match (self.plane_sizes[plane.index()], target.get(plane)) {
+                (Some(s), Some(d)) => {
+                    d.holds_deblocked()
+                        && (d.width(), d.frame_height()) == (s.width(), s.height())
+                        && d.origin_y() <= d.end_y()
+                        && d.end_y() <= s.height()
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !ok {
+                return Err(lr_pipeline_state_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn run_window(
+        &self,
+        backend: SimdBackend,
+        stripe: usize,
+        (fringes, plan): FilledStripe<T>,
+    ) -> Result<()> {
+        let result = self.run_stripe(backend, stripe, &fringes, plan, None);
+        self.give_spare_planes(fringes.into_samples());
+        result
+    }
+
+    fn run_stripe(
+        &self,
+        backend: SimdBackend,
+        stripe: usize,
+        fringes: &StripeFringes<T>,
+        plan: StripePlan,
+        external_deblocked: Option<ExternalDeblocked<'_, T>>,
+    ) -> Result<()> {
+        let (&(start, end), direct, mut target) = self.claim_direct_stripe(stripe)?;
+        let [all_in_place, chroma_in_place, luma_in_place] = plan.in_place;
+        #[cfg(feature = "block-evidence")]
+        let capture_active = self.capture_active();
+        #[cfg(not(feature = "block-evidence"))]
+        let capture_active = false;
+        if all_in_place && !capture_active {
+            return self.submit_stripe(stripe, target, direct);
+        }
+        self.validate_target(&target)?;
+        #[cfg(feature = "block-evidence")]
+        if capture_active {
+            self.capture_target(DecodeStage::Deblock, (start, end), &target, |plane| {
+                self.core.deblocking_filter_params.is_some_and(|params| {
+                    let switches = params.apply_deblocking_filter;
+                    match plane {
+                        PlaneId::Y => switches[0] || switches[1],
+                        PlaneId::U => switches[2],
+                        PlaneId::V => switches[3],
+                    }
+                })
+            });
+            if all_in_place {
+                for stage in [
+                    DecodeStage::Cdef,
+                    DecodeStage::Ccso,
+                    DecodeStage::Restoration,
+                    DecodeStage::Gdf,
+                ] {
+                    self.capture_target(stage, (start, end), &target, |_| false);
+                }
+            }
+        }
+        if all_in_place {
+            return self.submit_stripe(stripe, target, direct);
+        }
+        if !start.is_multiple_of(CDEF_STRIP_ROWS) || start >= end {
+            return Err(lr_pipeline_state_error());
+        }
+        let plane_blocks = plan.blocks.map(|range| &self.lr_source_blocks[range]);
+        let active_lr = plane_blocks.map(|runs| !runs.is_empty());
+        let any_lr = active_lr.contains(&true);
+        let lookup = self.cdef_lookup();
+        let ccso = self.ccso_grid.as_deref().zip(self.ccso_config.as_ref());
+
+        let planes = [PlaneId::Y, PlaneId::U, PlaneId::V];
+        let has_chroma = target.get(PlaneId::U).is_some() && target.get(PlaneId::V).is_some();
+        let in_place = [luma_in_place, chroma_in_place, chroma_in_place];
+        let cdef_id = plan.cdef_id;
+        let cdef_y = lookup.is_some() && !luma_in_place && !cdef_id[0];
+        let cdef_uv = lookup.is_some() && !chroma_in_place && !cdef_id[1] && has_chroma;
+        let ccso_on: [bool; 3] = core::array::from_fn(|p| {
+            ccso.is_some_and(|(_, cfg)| cfg.filters_plane(planes[p]))
+                && !in_place[p]
+                && target.get(planes[p]).is_some()
+        });
+
+        with_worker_filter_scratch(|scratch| -> Result<()> {
+            let overlap_spans = if self.gdf_active || any_lr {
+                self.compute_overlap_bands(
+                    backend,
+                    (start, end),
+                    active_lr[1] || active_lr[2],
+                    &target,
+                    fringes,
+                    lookup.as_ref(),
+                    ccso,
+                    scratch,
+                )?
+            } else {
+                [[StripMeta::default(); 2]; 3]
+            };
+
+            if lookup.is_some() || ccso.is_some() {
+                self.run_stripe_cdef_ccso(
+                    backend,
+                    (start, end),
+                    (cdef_id, cdef_y, cdef_uv, ccso_on),
+                    &mut target,
+                    fringes,
+                    lookup.as_ref(),
+                    ccso,
+                    scratch,
+                )?;
+            } else {
+                #[cfg(feature = "block-evidence")]
+                if capture_active {
+                    self.capture_target(DecodeStage::Cdef, (start, end), &target, |_| false);
+                    self.capture_target(DecodeStage::Ccso, (start, end), &target, |_| false);
+                }
+            }
+
+            if any_lr {
+                let mut pc_span = [(0usize, 0usize); 3];
+                for (p, plane_id) in planes.into_iter().enumerate() {
+                    if !active_lr[p] {
+                        continue;
+                    }
+                    let dest = target.get(plane_id).ok_or_else(lr_pipeline_state_error)?;
+                    let (oy, ey) = (dest.origin_y(), dest.end_y());
+                    let (y0, y1) = if p == 0 && (self.gdf_active || active_lr[1] || active_lr[2]) {
+                        (oy, ey)
+                    } else {
+                        let rad = if p == 0 { 7 } else { 3 };
+                        let min_b = plane_blocks[p].first().map_or(oy, |b| b.y);
+                        let max_b = plane_blocks[p]
+                            .iter()
+                            .map(|b| b.y + b.height)
+                            .max()
+                            .unwrap_or(ey);
+                        let y0 = min_b.saturating_sub(rad).clamp(oy, ey);
+                        (y0, max_b.saturating_add(rad).clamp(y0, ey))
+                    };
+                    copy_target_rows(dest, (y0, y1), scratch.post_ccso[p].get::<T>(), plane_id)?;
+                    pc_span[p] = (y0, y1 - y0);
+                }
+                let [[y0, y1], [u0, u1], [v0, v1]] = &mut scratch.overlap;
+                let [[sy0, sy1], [su0, su1], [sv0, sv1]] = overlap_spans;
+                let ov_strips = [
+                    [sy0.opt_strip(y0), sy1.opt_strip(y1)],
+                    [su0.opt_strip(u0), su1.opt_strip(u1)],
+                    [sv0.opt_strip(v0), sv1.opt_strip(v1)],
+                ];
+                let [pc_y, pc_u, pc_v] = &mut scratch.post_ccso;
+                let pc: [&[T]; 3] = [pc_y.get::<T>(), pc_u.get::<T>(), pc_v.get::<T>()];
+                let [t_y, t_u, t_v] = target.planes_mut();
+                let prep = |p, id, t| {
+                    prep_lr_plane(
+                        p,
+                        id,
+                        t,
+                        active_lr[p],
+                        (pc[p], pc_span[p].0, pc_span[p].1),
+                        external_deblocked,
+                        fringes,
+                        ov_strips[p],
+                    )
+                };
+                let [(s0, d0), (s1, d1), (s2, d2)] = [
+                    prep(0, PlaneId::Y, t_y)?,
+                    prep(1, PlaneId::U, t_u)?,
+                    prep(2, PlaneId::V, t_v)?,
+                ];
+                self.apply_lr_stripe_in_place(
+                    backend,
+                    &[s0, s1, s2],
+                    [d0, d1, d2],
+                    plane_blocks,
+                    active_lr,
+                )?;
+            }
+            #[cfg(feature = "block-evidence")]
+            if capture_active {
+                self.capture_target(DecodeStage::Restoration, (start, end), &target, |plane| {
+                    active_lr[plane.index()]
+                });
+            }
+
+            if self.gdf_active {
+                let y_dest = target
+                    .get_mut(PlaneId::Y)
+                    .ok_or_else(lr_pipeline_state_error)?;
+                let (width, frame_height, y0, stride) = (
+                    y_dest.width(),
+                    y_dest.frame_height(),
+                    y_dest.origin_y(),
+                    y_dest.stride(),
+                );
+                let height = y_dest
+                    .end_y()
+                    .checked_sub(y0)
+                    .ok_or_else(lr_pipeline_state_error)?;
+                let separate_cdef = active_lr[0]
+                    .then(|| (&scratch.post_ccso[0].get::<T>()[..height * stride], stride));
+                let [ov0_buf, ov1_buf] = &mut scratch.overlap[0];
+                let ov0 = overlap_spans[0][0].opt_strip::<T>(ov0_buf);
+                let ov1 = overlap_spans[0][1].opt_strip::<T>(ov1_buf);
+                let ext_y = external_deblocked.and_then(|ext| ext[0]);
+                crate::filters::gdf::apply_stripe(
+                    backend,
+                    &self.core,
+                    (width, frame_height, y0, height, stride),
+                    separate_cdef,
+                    y_dest.samples_mut(),
+                    (self.gdf_grid.as_ref(), self.lossless_grid.as_ref()),
+                    self.bit_depth,
+                    self.disable_loopfilters_across_tiles,
+                    self.gdf_reference,
+                    self.filter_records.bru_modes.as_deref(),
+                    false,
+                    |src, row_y| match src {
+                        LoopRestorationSource::CurrFrame => ext_y
+                            .and_then(|e| e.row(row_y))
+                            .or_else(|| fringes.row(PlaneId::Y, row_y)),
+                        LoopRestorationSource::CdefFrame => ov0
+                            .and_then(|b| b.row(row_y))
+                            .or_else(|| ov1.and_then(|b| b.row(row_y))),
+                    },
+                )?;
+            }
+            #[cfg(feature = "block-evidence")]
+            if capture_active {
+                self.capture_target(DecodeStage::Gdf, (start, end), &target, |plane| {
+                    self.gdf_active && plane == PlaneId::Y
+                });
+            }
+            Ok(())
+        })?;
+        self.submit_stripe(stripe, target, direct)
+    }
+
+    fn stage_ring_plane(
+        plane_id: PlaneId,
+        (y0, y1): (usize, usize),
+        dest: &DirectPlaneTarget<T>,
+        fringes: &StripeFringes<T>,
+        buf: &mut rolling::DepthBufs,
+        ctx: &'static str,
+    ) -> Result<StripMeta> {
+        let (win_start, win_end) = fringes.window_bounds(plane_id, dest.origin_y(), dest.end_y());
+        let want_start = y0.saturating_sub(CDEF_TAP_REACH).max(win_start);
+        let want_end = (y1 + CDEF_TAP_REACH).min(win_end);
+        stage_deblocked_rows(
+            buf.get::<T>(),
+            (want_start, want_end),
+            dest,
+            plane_id,
+            fringes,
+            ctx,
+        )?;
+        Ok(StripMeta {
+            width: dest.width(),
+            stride: dest.stride(),
+            frame_height: dest.frame_height(),
+            origin_y: want_start,
+            rows: want_end - want_start,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn compute_overlap_bands(
+        &self,
+        backend: SimdBackend,
+        (start, end): (usize, usize),
+        need_chroma: bool,
+        target: &DirectStripeTarget<T>,
+        fringes: &StripeFringes<T>,
+        lookup: Option<&CdefLookup<'_>>,
+        ccso: Option<(
+            &crate::filters::ccso::CcsoUnitGrid,
+            &crate::filters::ccso::CcsoFrameConfig,
+        )>,
+        scratch: &mut WorkerFilterScratch,
+    ) -> Result<[[StripMeta; 2]; 3]> {
+        let mut spans = [[StripMeta::default(); 2]; 3];
+        let [above, below] = self.tile_row_fringes((start, end));
+        if !above && !below {
+            return Ok(spans);
+        }
+        let need_plane = [true, need_chroma, need_chroma];
+        let frame_height = self.ranges.last().map_or(0, |&(_, e)| e);
+        let rad = crate::filters::gdf::GDF_READ_RADIUS;
+        let back_start = start.saturating_sub(rad) / CDEF_STRIP_ROWS * CDEF_STRIP_ROWS;
+        let fwd_start = end / CDEF_STRIP_ROWS * CDEF_STRIP_ROWS;
+        let fwd_end = end
+            .saturating_add(rad)
+            .next_multiple_of(CDEF_STRIP_ROWS)
+            .min(frame_height);
+        let bands = [
+            (above && back_start < start).then_some((back_start, start)),
+            (below && fwd_end > end && fwd_start < fwd_end).then_some((fwd_start, fwd_end)),
+        ];
+        for (slot, band) in bands.into_iter().enumerate() {
+            let Some((band_start, band_end)) = band else {
+                continue;
+            };
+            let mut ring_meta = [StripMeta::default(); 3];
+            for (p, plane_id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
+                let Some(dest) = need_plane[p].then(|| target.get(plane_id)).flatten() else {
+                    continue;
+                };
+                let shift = usize::from(plane_id != PlaneId::Y) * self.subsampling.1;
+                let (p_start, p_end) = (band_start >> shift, band_end.div_ceil(1 << shift));
+                stage_deblocked_rows(
+                    scratch.overlap[p][slot].get::<T>(),
+                    (p_start, p_end),
+                    dest,
+                    plane_id,
+                    fringes,
+                    "CDEF overlap band",
+                )?;
+                spans[p][slot] = StripMeta {
+                    width: dest.width(),
+                    stride: dest.stride(),
+                    frame_height: dest.frame_height(),
+                    origin_y: p_start,
+                    rows: p_end - p_start,
+                };
+                if lookup.is_some() || (p == 0 && ccso.is_some()) {
+                    ring_meta[p] = Self::stage_ring_plane(
+                        plane_id,
+                        (p_start, p_end),
+                        dest,
+                        fringes,
+                        &mut scratch.ring[p],
+                        "CDEF overlap ring",
+                    )?;
+                }
+            }
+            let [s0, s1, s2] = [spans[0][slot], spans[1][slot], spans[2][slot]];
+            if let Some(lookup) = lookup {
+                let [ry, ru, rv] = &mut scratch.ring;
+                let src = (
+                    ring_meta[0].strip::<T>(ry),
+                    (s1.rows > 0).then(|| ring_meta[1].strip::<T>(ru)),
+                    (s2.rows > 0).then(|| ring_meta[2].strip::<T>(rv)),
+                );
+                let [oy, ou, ov] = &mut scratch.overlap;
+                let dst = (
+                    s0.strip_mut::<T>(&mut oy[slot]),
+                    s1.strip_mut::<T>(&mut ou[slot]),
+                    s2.strip_mut::<T>(&mut ov[slot]),
+                );
+                let r_range = band_start / MI_SIZE..band_end.div_ceil(MI_SIZE).min(self.mi_rows);
+                crate::filters::cdef::cdef_filter_range(
+                    backend,
+                    lookup,
+                    r_range,
+                    src,
+                    dst,
+                    &mut scratch.cdef,
+                )
+                .map_err(|e| filter_error(e.alloc_plane(), "CDEF overlap strip"))?;
+            }
+            if let Some((grid, config)) = ccso {
+                let src_y = ring_meta[0].strip::<T>(&mut scratch.ring[0]);
+                let [oy, ou, ov] = &mut scratch.overlap;
+                let dst = [
+                    s0.strip_mut::<T>(&mut oy[slot]),
+                    s1.strip_mut::<T>(&mut ou[slot]),
+                    s2.strip_mut::<T>(&mut ov[slot]),
+                ];
+                crate::filters::ccso::ccso_filter_strip(
+                    backend,
+                    dst,
+                    src_y,
+                    grid,
+                    config,
+                    self.lossless_grid.as_ref(),
+                    self.tile_starts(),
+                    self.filter_records.bru_modes.as_deref(),
+                    scratch.lossless_saved.get::<T>(),
+                )
+                .map_err(|e| ccso_filter_error(&e))?;
+            }
+        }
+        Ok(spans)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn run_stripe_cdef_ccso(
+        &self,
+        backend: SimdBackend,
+        (start, end): (usize, usize),
+        (cdef_id, cdef_y, cdef_uv, ccso_on): ([bool; 2], bool, bool, [bool; 3]),
+        target: &mut DirectStripeTarget<T>,
+        fringes: &StripeFringes<T>,
+        lookup: Option<&CdefLookup<'_>>,
+        ccso: Option<(
+            &crate::filters::ccso::CcsoUnitGrid,
+            &crate::filters::ccso::CcsoFrameConfig,
+        )>,
+        scratch: &mut WorkerFilterScratch,
+    ) -> Result<()> {
+        #[cfg(not(feature = "block-evidence"))]
+        let _ = cdef_id;
+        let planes = [PlaneId::Y, PlaneId::U, PlaneId::V];
+        let need_y_ring = cdef_y || cdef_uv || ccso_on != [false; 3];
+        let need_full_ring = [need_y_ring, cdef_uv, cdef_uv];
+        let mut full_ring = [StripMeta::default(); 3];
+        for (p, plane_id) in planes.into_iter().enumerate() {
+            if !need_full_ring[p] {
+                continue;
+            }
+            let dest = target.get(plane_id).ok_or_else(lr_pipeline_state_error)?;
+            full_ring[p] = Self::stage_ring_plane(
+                plane_id,
+                (dest.origin_y(), dest.end_y()),
+                dest,
+                fringes,
+                &mut scratch.ring[p],
+                "CDEF rolling ring",
+            )?;
+        }
+
+        if let Some(lk) = lookup
+            && (cdef_y || cdef_uv)
+        {
+            let r_range = start / MI_SIZE..end.div_ceil(MI_SIZE).min(self.mi_rows);
+            let [ry, ru, rv] = &mut scratch.ring;
+            let src = (
+                full_ring[0].strip::<T>(ry),
+                cdef_uv.then(|| full_ring[1].strip::<T>(ru)),
+                cdef_uv.then(|| full_ring[2].strip::<T>(rv)),
+            );
+            let [t_y, t_u, t_v] = target.planes_mut();
+            crate::filters::cdef::cdef_filter_range(
+                backend,
+                lk,
+                r_range,
+                src,
+                (
+                    strip_if(cdef_y, t_y.as_mut()),
+                    strip_if(cdef_uv, t_u.as_mut()),
+                    strip_if(cdef_uv, t_v.as_mut()),
+                ),
+                &mut scratch.cdef,
+            )
+            .map_err(|e| filter_error(e.alloc_plane(), "CDEF stripe output"))?;
+        }
+        #[cfg(feature = "block-evidence")]
+        if self.capture_active() {
+            self.capture_target(DecodeStage::Cdef, (start, end), target, |p| {
+                lookup.is_some() && !cdef_id[usize::from(p != PlaneId::Y)]
+            });
+        }
+
+        if let Some((grid, config)) = ccso
+            && ccso_on != [false; 3]
+        {
+            let [t_y, t_u, t_v] = target.planes_mut();
+            crate::filters::ccso::ccso_filter_strip(
+                backend,
+                [
+                    strip_if(ccso_on[0], t_y.as_mut()),
+                    strip_if(ccso_on[1], t_u.as_mut()),
+                    strip_if(ccso_on[2], t_v.as_mut()),
+                ],
+                full_ring[0].strip::<T>(&mut scratch.ring[0]),
+                grid,
+                config,
+                self.lossless_grid.as_ref(),
+                self.tile_starts(),
+                self.filter_records.bru_modes.as_deref(),
+                scratch.lossless_saved.get::<T>(),
+            )
+            .map_err(|e| ccso_filter_error(&e))?;
+        }
+        #[cfg(feature = "block-evidence")]
+        if self.capture_active() {
+            self.capture_target(DecodeStage::Ccso, (start, end), target, |p| {
+                ccso.is_some_and(|(_, cfg)| cfg.filters_plane(p))
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "block-evidence")]
+    fn capture_target(
+        &self,
+        stage: DecodeStage,
+        range: (usize, usize),
+        target: &DirectStripeTarget<T>,
+        applied: impl FnOnce(PlaneId) -> bool,
+    ) {
+        let Some(capture) = &self.stage_capture else {
+            return;
+        };
+        let Some((id, _)) = capture.stage_region() else {
+            return;
+        };
+        let Some(plane) = target.get(id) else {
+            return;
+        };
+        let scale = 1
+            << (if id == PlaneId::Y {
+                0
+            } else {
+                self.subsampling.1
+            });
+        let top = range.0 / scale;
+        let bottom = range.1.div_ceil(scale);
+        if let Ok(rect) = splot_recon::PlaneRect::new(0, top, plane.width(), bottom - top) {
+            capture.record_stage(stage, id, rect, applied(id), |x, y| {
+                plane.row(y)?.get(x).map(|value| i32::from(value.to_u16()))
+            });
+        }
+    }
+
     pub(crate) fn restore_deblock_records(
         &self,
         records: crate::filters::deblock::OwnedDeblockRecords,
@@ -1092,535 +1490,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         )
     }
 
-    fn publish(
-        &self,
-        stripe: usize,
-        frame: final_filters::FilteredStripe<T>,
-        direct: crate::pipeline::frame_progress::DirectStripeLease<T>,
-    ) -> Result<()> {
-        let chain = self.chain();
-        chain.validate_filter_stripe(PlaneId::Y, &frame.y)?;
-        if let Some(plane) = frame.u.as_ref() {
-            chain.validate_filter_stripe(PlaneId::U, plane)?;
-        }
-        if let Some(plane) = frame.v.as_ref() {
-            chain.validate_filter_stripe(PlaneId::V, plane)?;
-        }
-        {
-            let mut state = self.stripe_state.lock();
-            let Some(lifecycle) = state.get_mut(stripe) else {
-                return Err(lr_pipeline_state_error());
-            };
-            if *lifecycle != StripeLifecycle::Claimed {
-                return Err(lr_pipeline_state_error());
-            }
-            *lifecycle = StripeLifecycle::Submitted;
-        }
-        if !frame.y.is_direct()
-            || frame.u.as_ref().is_some_and(|plane| !plane.is_direct())
-            || frame.v.as_ref().is_some_and(|plane| !plane.is_direct())
-        {
-            return Err(lr_pipeline_state_error());
-        }
-        drop(frame);
-        direct
-            .submit()
-            .then_some(())
-            .ok_or_else(lr_pipeline_state_error)
-    }
-
-    fn claim(&self, stripe: usize) -> Result<&(usize, usize)> {
-        let range = self
-            .ranges
-            .get(stripe)
-            .ok_or_else(lr_pipeline_state_error)?;
-        let mut state = self.stripe_state.lock();
-        let lifecycle = state.get_mut(stripe).ok_or_else(lr_pipeline_state_error)?;
-        if *lifecycle != StripeLifecycle::Pending {
-            return Err(lr_pipeline_state_error());
-        }
-        *lifecycle = StripeLifecycle::Claimed;
-        Ok(range)
-    }
-
-    /// Tile MI starts when § 7.5's in-loop filters must stay inside their tile.
-    fn tile_starts(&self) -> Option<(&[u32], &[u32])> {
-        if !self.disable_loopfilters_across_tiles {
-            return None;
-        }
-        self.core
-            .tile_info
-            .as_ref()
-            .map(|tile| (tile.mi_row_starts.as_ref(), tile.mi_col_starts.as_ref()))
-    }
-
-    #[cfg(feature = "block-evidence")]
-    fn capture_filter(
-        &self,
-        stage: DecodeStage,
-        range: (usize, usize),
-        applied: bool,
-        plane: Option<crate::filters::source::FramePlane<'_, T>>,
-    ) {
-        let Some(capture) = &self.stage_capture else {
-            return;
-        };
-        let Some((id, _)) = capture.stage_region() else {
-            return;
-        };
-        let Some(plane) = plane else { return };
-        let scale = 1
-            << (if id == PlaneId::Y {
-                0
-            } else {
-                self.subsampling.1
-            });
-        let top = range.0 / scale;
-        let bottom = range.1.div_ceil(scale);
-        if let Ok(rect) = splot_recon::PlaneRect::new(0, top, plane.width(), bottom - top) {
-            capture.record_stage(stage, id, rect, applied, |x, y| {
-                plane.row(y)?.get(x).map(|value| i32::from(value.to_u16()))
-            });
-        }
-    }
-
-    #[cfg(feature = "block-evidence")]
-    fn capture_cdef_ccso(
-        &self,
-        stage: DecodeStage,
-        range: (usize, usize),
-        cdef: &crate::filters::cdef::CdefFrame<'_, T>,
-        applied: impl FnOnce(PlaneId) -> bool,
-    ) {
-        let Some((plane, _)) = self
-            .stage_capture
-            .as_ref()
-            .and_then(|capture| capture.stage_region())
-        else {
-            return;
-        };
-        let filtered = match plane {
-            PlaneId::Y => Some(&cdef.filtered_y),
-            PlaneId::U => cdef.filtered_u.as_ref(),
-            PlaneId::V => cdef.filtered_v.as_ref(),
-        };
-        self.capture_filter(
-            stage,
-            range,
-            applied(plane),
-            filtered.and_then(|filtered| filtered.view().ok()),
-        );
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn cdef_ccso_range<'d>(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        deblocked: crate::filters::source::DeblockedPlanes<'d, T>,
-        chain: &StripeChain<'_>,
-        start: usize,
-        end: usize,
-        target: Option<crate::pipeline::frame_progress::DirectStripeTarget<T>>,
-        luma_output: bool,
-    ) -> Result<crate::filters::cdef::CdefFrame<'d, T>> {
-        #[cfg(feature = "block-evidence")]
-        let primary = target.is_some()
-            && self
-                .stage_capture
-                .as_ref()
-                .and_then(|capture| capture.stage_region())
-                .is_some_and(|(plane, _)| luma_output || plane != PlaneId::Y);
-        let mut cdef = crate::filters::cdef::cdef_stripe_into(
-            backend,
-            deblocked,
-            self.cdef_strengths.as_deref(),
-            &self.cdef_units,
-            chain.cdef_grid,
-            self.cdef_skip_grid.as_ref(),
-            chain.lossless_grid,
-            (self.mi_rows, self.mi_cols),
-            self.subsampling,
-            self.bit_depth,
-            self.tile_starts(),
-            start,
-            end,
-            target,
-            luma_output,
-        )
-        .map_err(|error| match error {
-            crate::filters::cdef::CdefError::Allocation(plane) => Some(plane),
-            _ => None,
-        })
-        .map_err(|plane| filter_error(plane, "CDEF stripe output"))?;
-        #[cfg(feature = "block-evidence")]
-        if primary {
-            self.capture_cdef_ccso(DecodeStage::Cdef, (start, end), &cdef, |plane| {
-                let identity = crate::filters::cdef::cdef_stripe_identity(
-                    self.cdef_strengths.as_deref(),
-                    chain.cdef_grid,
-                    self.cdef_skip_grid.as_ref(),
-                    (self.mi_rows, self.mi_cols),
-                    (start, end),
-                );
-                !identity[usize::from(plane != PlaneId::Y)]
-            });
-        }
-        if let Some((grid, config)) = chain.ccso_grid.zip(self.ccso_config.as_ref()) {
-            crate::filters::ccso::ccso_stripe(
-                backend,
-                &mut cdef,
-                grid,
-                config,
-                chain.lossless_grid,
-                self.tile_starts(),
-                self.filter_records.bru_modes.as_deref(),
-            )
-            .map_err(|error| ccso_filter_error(&error))?;
-        }
-        #[cfg(feature = "block-evidence")]
-        if primary {
-            self.capture_cdef_ccso(DecodeStage::Ccso, (start, end), &cdef, |plane| {
-                chain
-                    .ccso_grid
-                    .and(self.ccso_config.as_ref())
-                    .is_some_and(|config| config.filters_plane(plane))
-            });
-        }
-        Ok(cdef)
-    }
-
-    /// Builds the post-CCSO rows GDF and § 7.20.2 read outside this stripe.
-    ///
-    /// § 7.20.1 clips a stripe to its tile row, but § 7.20.2 still sources the
-    /// in-stripe filter neighbourhood from `CdefFrame`, so a stripe abutting a
-    /// tile row boundary needs rows the stripe itself never covers.
-    /// Ranges are aligned to CDEF's `STEP4 * MI_SIZE` step on both ends; rows
-    /// the stripe already holds are resolved from it first, so any overlap
-    /// between the two is redundant rather than wrong. `GDF_READ_RADIUS` is the
-    /// widest of the stripe-crossing readers, so one fringe serves them all.
-    fn cdef_overlap_planes(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        deblocked: crate::filters::source::DeblockedPlanes<'_, T>,
-        chain: &StripeChain<'_>,
-        start: usize,
-        end: usize,
-    ) -> Result<final_filters::CdefOverlap<T>> {
-        const CDEF_START_ALIGN: usize = 8;
-        let [above, below] = self.tile_row_fringes((start, end));
-        if !above && !below {
-            return Ok(final_filters::CdefOverlap::default());
-        }
-        let frame_height = self.ranges.last().map_or(0, |&(_, last_end)| last_end);
-        let fringe = |enabled: bool, from, to| -> Result<_> {
-            if !enabled {
-                return Ok([None, None, None]);
-            }
-            let frame = self.cdef_ccso_range(backend, deblocked, chain, from, to, None, true)?;
-            Ok([Some(frame.filtered_y), frame.filtered_u, frame.filtered_v])
-        };
-        let back_start = start.saturating_sub(crate::filters::gdf::GDF_READ_RADIUS)
-            / CDEF_START_ALIGN
-            * CDEF_START_ALIGN;
-        let [ay, au, av] = fringe(above && back_start < start, back_start, start)?;
-        let forward_start = end / CDEF_START_ALIGN * CDEF_START_ALIGN;
-        let forward_end = end
-            .saturating_add(crate::filters::gdf::GDF_READ_RADIUS)
-            .next_multiple_of(CDEF_START_ALIGN)
-            .min(frame_height);
-        let [by, bu, bv] = fringe(
-            below && forward_end > end && forward_start < forward_end,
-            forward_start,
-            forward_end,
-        )?;
-        Ok([
-            final_filters::PlaneFringes::new(ay, by),
-            final_filters::PlaneFringes::new(au, bu),
-            final_filters::PlaneFringes::new(av, bv),
-        ])
-    }
-
-    /// Whether no filter changes stripe `(start, end)`, whether none changes
-    /// its chroma planes, so their targets keep the deblocked rows, and
-    /// whether none changes its luma and the chroma filters read no luma past
-    /// the stripe, so the luma target serves as the deblocked luma.
-    fn stripe_in_place(&self, (start, end): (usize, usize), active_lr: [bool; 3]) -> [bool; 3] {
-        let ccso = self.ccso_grid.as_ref().and(self.ccso_config.as_ref());
-        let unfiltered = |plane: PlaneId| {
-            !active_lr[plane.index()] && !ccso.is_some_and(|config| config.filters_plane(plane))
-        };
-
-        if !unfiltered(PlaneId::U) || !unfiltered(PlaneId::V) {
-            return [false; 3];
-        }
-        let [luma, chroma] = crate::filters::cdef::cdef_stripe_identity(
-            self.cdef_strengths.as_deref(),
-            self.cdef_grid.as_ref(),
-            self.cdef_skip_grid.as_ref(),
-            (self.mi_rows, self.mi_cols),
-            (start, end),
-        );
-        let luma = luma && !self.gdf_active && unfiltered(PlaneId::Y);
-        [chroma && luma, chroma, luma && !chroma]
-    }
-
-    fn run_planes(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        &(start, end): &(usize, usize),
-        (&(deblocked, lower), external_deblocked): (
-            &WindowPlanes<'_, T>,
-            Option<ExternalDeblocked<'_, T>>,
-        ),
-        mut target: crate::pipeline::frame_progress::DirectStripeTarget<T>,
-        blocks: LrBlockRanges,
-        [all_in_place, chroma_in_place, luma_in_place]: [bool; 3],
-    ) -> Result<final_filters::FilteredStripe<T>> {
-        let chain = self.chain();
-        #[cfg(feature = "block-evidence")]
-        if let Some((plane, _)) = self
-            .stage_capture
-            .as_ref()
-            .and_then(|capture| capture.stage_region())
-        {
-            let views = [Some(deblocked.y), deblocked.u, deblocked.v];
-            let direct = target
-                .get(plane)
-                .filter(|dest| dest.holds_deblocked())
-                .and_then(crate::pipeline::frame_progress::DirectPlaneTarget::rows);
-            let view = direct.or(views[plane.index()]);
-            let deb = self.core.deblocking_filter_params.is_some_and(|params| {
-                let switches = params.apply_deblocking_filter;
-                match plane {
-                    PlaneId::Y => switches[0] || switches[1],
-                    PlaneId::U => switches[2],
-                    PlaneId::V => switches[3],
-                }
-            });
-            self.capture_filter(DecodeStage::Deblock, (start, end), deb, view);
-            if all_in_place
-                || (luma_in_place && plane == PlaneId::Y)
-                || (chroma_in_place && plane != PlaneId::Y)
-            {
-                for stage in [
-                    DecodeStage::Cdef,
-                    DecodeStage::Ccso,
-                    DecodeStage::Restoration,
-                    DecodeStage::Gdf,
-                ] {
-                    self.capture_filter(stage, (start, end), false, view);
-                }
-            }
-        }
-        if all_in_place {
-            return take_all_in_place(&mut target);
-        }
-        let chroma = if chroma_in_place {
-            Some([
-                take_in_place_plane(&mut target, PlaneId::U)?,
-                take_in_place_plane(&mut target, PlaneId::V)?,
-            ])
-        } else {
-            None
-        };
-        if luma_in_place {
-            let luma = take_in_place_plane(&mut target, PlaneId::Y)?
-                .ok_or_else(lr_pipeline_state_error)?;
-            let deblocked = crate::filters::source::DeblockedPlanes {
-                y: luma.view().map_err(|_| lr_pipeline_state_error())?,
-                ..deblocked
-            };
-            let crate::filters::cdef::CdefFrame {
-                filtered_u: u,
-                filtered_v: v,
-                ..
-            } =
-                self.cdef_ccso_range(backend, deblocked, &chain, start, end, Some(target), false)?;
-            #[cfg(feature = "block-evidence")]
-            if let Some((plane, _)) = self
-                .stage_capture
-                .as_ref()
-                .and_then(|capture| capture.stage_region())
-            {
-                let filtered = match plane {
-                    PlaneId::Y => None,
-                    PlaneId::U => u.as_ref(),
-                    PlaneId::V => v.as_ref(),
-                };
-                self.capture_filter(
-                    DecodeStage::Restoration,
-                    (start, end),
-                    false,
-                    filtered.and_then(|filtered| filtered.view().ok()),
-                );
-                self.capture_filter(
-                    DecodeStage::Gdf,
-                    (start, end),
-                    false,
-                    filtered.and_then(|filtered| filtered.view().ok()),
-                );
-            }
-            return Ok(final_filters::FilteredStripe { y: luma, u, v });
-        }
-        let deblocked = if chroma_in_place {
-            crate::filters::source::DeblockedPlanes {
-                u: None,
-                v: None,
-                ..deblocked
-            }
-        } else {
-            deblocked
-        };
-        let plane_blocks = blocks.map(|range| &self.lr_source_blocks[range]);
-        let active_lr = plane_blocks.map(|runs| !runs.is_empty());
-        let edges = lower.map(|plane| plane.is_some());
-        let lr_copies: [bool; 3] = core::array::from_fn(|index| {
-            edges[index]
-                || active_lr[index]
-                    && !target
-                        .get([PlaneId::Y, PlaneId::U, PlaneId::V][index])
-                        .is_some_and(
-                            crate::pipeline::frame_progress::DirectPlaneTarget::holds_deblocked,
-                        )
-        });
-        let (cdef_target, lr_target) = target.split(lr_copies);
-        let lr_initializations = final_filters::lr_initializations(active_lr, &lr_target);
-        let planes = [Some(deblocked.y), deblocked.u, deblocked.v];
-        let mut edged = [None; 3];
-        let mut cores = [None; 3];
-        for (index, plane) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
-            let Some(lower) = lower[index].as_ref() else {
-                continue;
-            };
-            let core = lr_target
-                .get(plane)
-                .filter(|target| target.holds_deblocked())
-                .and_then(crate::pipeline::frame_progress::DirectPlaneTarget::rows)
-                .filter(|_| {
-                    lr_initializations[index]
-                        != crate::filters::source::StripeInitialization::CopyAll
-                });
-            edged[index] = planes[index].map(|plane| plane.over(lower));
-            cores[index] = Some(core.ok_or_else(lr_pipeline_state_error)?);
-        }
-        let full: [_; 3] = core::array::from_fn(|index| {
-            cores[index]
-                .zip(edged[index].as_ref())
-                .map(|(core, edged)| core.over(edged))
-        });
-        let cdef = self.cdef_ccso_range(
-            backend,
-            crate::filters::source::DeblockedPlanes {
-                y: full[0].or(planes[0]).ok_or_else(lr_pipeline_state_error)?,
-                u: full[1].or(planes[1]),
-                v: full[2].or(planes[2]),
-            },
-            &chain,
-            start,
-            end,
-            Some(cdef_target),
-            true,
-        )?;
-        let cdef = crate::filters::cdef::CdefFrame {
-            deblocked_y: external_deblocked
-                .and_then(|planes| planes[0])
-                .or(edged[0])
-                .or(planes[0])
-                .ok_or_else(lr_pipeline_state_error)?,
-            deblocked_u: external_deblocked
-                .map_or_else(|| edged[1].or(planes[1]), |planes| planes[1]),
-            deblocked_v: external_deblocked
-                .map_or_else(|| edged[2].or(planes[2]), |planes| planes[2]),
-            filtered_y: cdef.filtered_y,
-            filtered_u: cdef.filtered_u,
-            filtered_v: cdef.filtered_v,
-        };
-        let cdef_overlap = if self.gdf_active || active_lr.contains(&true) {
-            self.cdef_overlap_planes(backend, deblocked, &chain, start, end)?
-        } else {
-            final_filters::CdefOverlap::default()
-        };
-        let mut frame = chain.apply_lr_stripe(
-            backend,
-            &self.core,
-            cdef,
-            &cdef_overlap,
-            plane_blocks,
-            &self.lr_unit_filters,
-            final_filters::LrStripeOutput {
-                active_planes: active_lr,
-                initializations: lr_initializations,
-                target: lr_target,
-            },
-        )?;
-        #[cfg(feature = "block-evidence")]
-        if let Some((plane, _)) = self
-            .stage_capture
-            .as_ref()
-            .and_then(|capture| capture.stage_region())
-        {
-            let filtered = match plane {
-                PlaneId::Y => Some(frame.post_lr_y.as_ref().unwrap_or(&frame.cdef_y)),
-                PlaneId::U => frame.post_lr_u.as_ref().or(frame.cdef_u.as_ref()),
-                PlaneId::V => frame.post_lr_v.as_ref().or(frame.cdef_v.as_ref()),
-            };
-            self.capture_filter(
-                DecodeStage::Restoration,
-                (start, end),
-                active_lr[plane.index()],
-                filtered.and_then(|filtered| filtered.view().ok()),
-            );
-        }
-        if self.gdf_active {
-            let (separate_cdef_luma, output_luma) =
-                if let Some(post_lr_y) = frame.post_lr_y.as_mut() {
-                    (Some(&frame.cdef_y), post_lr_y)
-                } else {
-                    (None, &mut frame.cdef_y)
-                };
-            crate::filters::gdf::apply_stripe(
-                backend,
-                &self.core,
-                frame.deblocked_y,
-                separate_cdef_luma,
-                cdef_overlap[PlaneId::Y.index()].rows(),
-                output_luma,
-                chain.gdf_grid,
-                chain.lossless_grid,
-                self.bit_depth,
-                self.disable_loopfilters_across_tiles,
-                chain.gdf_reference,
-                self.filter_records.bru_modes.as_deref(),
-            )?;
-        }
-        let mut filtered = frame.into_filtered();
-        #[cfg(feature = "block-evidence")]
-        if let Some((plane, _)) = self
-            .stage_capture
-            .as_ref()
-            .and_then(|capture| capture.stage_region())
-            && !(chroma_in_place && plane != PlaneId::Y)
-        {
-            let output = match plane {
-                PlaneId::Y => Some(&filtered.y),
-                PlaneId::U => filtered.u.as_ref(),
-                PlaneId::V => filtered.v.as_ref(),
-            };
-            self.capture_filter(
-                DecodeStage::Gdf,
-                (start, end),
-                self.gdf_active && plane == PlaneId::Y,
-                output.and_then(|output| output.view().ok()),
-            );
-        }
-        if let Some([u, v]) = chroma {
-            (filtered.u, filtered.v) = (u, v);
-        }
-        Ok(filtered)
-    }
-
-    /// Publishes every completed stripe, then consumes the sole output owner to
-    /// freeze exactly once.
     pub(crate) fn finish(mut self, writer: Option<FrameSlotWriter<T>>) -> FrozenFrame<T> {
         let complete = self
             .stripe_state
@@ -1630,41 +1499,38 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         if !complete {
             return Err(lr_pipeline_state_error());
         }
-        self.filter_records.lr_source_blocks = self.lr_source_blocks;
-        self.filter_records.lr_unit_filters = self.lr_unit_filters;
-        self.filter_records.stripes.ranges = core::mem::take(&mut self.ranges);
-        self.filter_records.stripes.lifecycles = core::mem::take(self.stripe_state.get_mut());
-        self.filter_records.filter_windows = core::mem::take(self.windows.get_mut());
-        let has_restored_deblock = self.deblock_records.get_mut().is_some();
-        if has_restored_deblock
-            && (!self.filter_records.deblock_blocks.is_empty()
-                || !self.filter_records.chroma_deblock_blocks.is_empty())
-        {
-            return Err(lr_pipeline_state_error());
+        let rec = &mut self.filter_records;
+        rec.lr_source_blocks = self.lr_source_blocks;
+        rec.lr_unit_filters = self.lr_unit_filters;
+        rec.stripes.ranges = core::mem::take(&mut self.ranges);
+        rec.stripes.lifecycles = core::mem::take(self.stripe_state.get_mut());
+        rec.filter_windows = core::mem::take(self.windows.get_mut());
+        if let Some(r) = self.deblock_records.into_inner() {
+            if !rec.deblock_blocks.is_empty() || !rec.chroma_deblock_blocks.is_empty() {
+                return Err(lr_pipeline_state_error());
+            }
+            rec.deblock_grids = r.grids;
+            rec.deblock_blocks = r.blocks;
+            rec.chroma_deblock_blocks = r.chroma;
+            rec.has_deblock_sub_pu = r.has_sub_pu;
         }
-        if let Some(records) = self.deblock_records.into_inner() {
-            self.filter_records.deblock_grids = records.grids;
-            self.filter_records.deblock_blocks = records.blocks;
-            self.filter_records.chroma_deblock_blocks = records.chroma;
-            self.filter_records.has_deblock_sub_pu = records.has_sub_pu;
+        if let Some(g) = self.cdef_grid.take() {
+            rec.cdef_grid_values = g.into_values();
         }
-        if let Some(grid) = self.cdef_grid.take() {
-            self.filter_records.cdef_grid_values = grid.into_values();
+        if let Some(g) = self.gdf_grid.take() {
+            rec.gdf_grid_values = g.into_values();
         }
-        if let Some(grid) = self.gdf_grid.take() {
-            self.filter_records.gdf_grid_values = grid.into_values();
+        if let Some(s) = self.cdef_strengths.take() {
+            rec.cdef_strengths = s;
         }
-        if let Some(strengths) = self.cdef_strengths.take() {
-            self.filter_records.cdef_strengths = strengths;
+        if let Some(g) = self.tx_skip_grid.take() {
+            rec.tx_skip_grid_values = g.into_values();
         }
-        if let Some(grid) = self.tx_skip_grid.take() {
-            self.filter_records.tx_skip_grid_values = grid.into_values();
+        if let Some(g) = self.cdef_skip_grid.take() {
+            rec.cdef_skip_grid_values = g.into_values();
         }
-        if let Some(grid) = self.cdef_skip_grid.take() {
-            self.filter_records.cdef_skip_grid_values = grid.into_values();
-        }
-        if let Some(grid) = self.lossless_grid.take() {
-            self.filter_records.lossless_cells = grid.into_cells();
+        if let Some(g) = self.lossless_grid.take() {
+            rec.lossless_cells = g.into_cells();
         }
         let frame = match writer {
             Some(writer) => self.progress.freeze_workspace(writer).map(|()| None),
@@ -1675,52 +1541,14 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         }?;
         Ok((frame, self.filter_records))
     }
-}
 
-impl<T: ReconSample> OwnedFilterJob<T> {
-    /// Stable stripe index used by the scheduler's completion table.
-    pub(crate) const fn stripe(&self) -> usize {
-        self.stripe
-    }
-
-    /// Claims and runs one stripe, then publishes it exactly once.
-    pub(crate) fn run(self, backend: splot_core::simd::SimdBackend) -> Result<()> {
-        self.setup
-            .as_ref()
-            .as_ref()
-            .ok_or_else(lr_pipeline_state_error)?
-            .run_window(backend, self.stripe, self.window)
-    }
-}
-
-impl<T: ReconSample> OwnedFilterFinish<T> {
-    /// Freezes only when this is the last live setup owner.
-    pub(crate) fn finish(
-        self,
-        writer: Option<FrameSlotWriter<T>>,
-    ) -> (FrozenFrame<T>, OwnedFilterShell<T>) {
-        let mut setup = self.setup;
-        let result = Arc::get_mut(&mut setup)
-            .ok_or_else(lr_pipeline_state_error)
-            .and_then(|setup| setup.take().ok_or_else(lr_pipeline_state_error))
-            .and_then(|setup| setup.finish(writer));
-        (result, setup)
-    }
-}
-
-impl<T: ReconSample> OwnedFilterSetup<T> {
-    /// Copies one stripe's input window out of the frame once its rows are
-    /// final, and wraps it in the stripe's job; `None` while they are not.
     pub(crate) fn window_job(
         setup: &OwnedFilterShell<T>,
         stripe: usize,
-        frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
-        carry: &mut crate::filters::source::DeblockedWindow<T>,
+        frame: &mut FrontierRows<T>,
+        carry: &mut StripeCarry<T>,
     ) -> Result<Option<OwnedFilterJob<T>>> {
-        let owner = setup
-            .as_ref()
-            .as_ref()
-            .ok_or_else(lr_pipeline_state_error)?;
+        let owner = setup_ref(setup)?;
         if owner
             .ready_stripe(stripe, frame.final_luma_rows())?
             .is_none()
@@ -1733,18 +1561,35 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             window: owner.fill_window(stripe, frame, carry)?,
         }))
     }
+}
 
-    /// Transfers terminal ownership to the exactly-once freeze job.
-    pub(crate) fn owned_finish(setup: OwnedFilterShell<T>) -> OwnedFilterFinish<T> {
-        OwnedFilterFinish { setup }
+impl<T: ReconSample> OwnedFilterJob<T> {
+    pub(crate) const fn stripe(&self) -> usize {
+        self.stripe
+    }
+
+    pub(crate) fn run(self, backend: SimdBackend) -> Result<()> {
+        setup_ref(&self.setup)?.run_window(backend, self.stripe, self.window)
     }
 }
 
-/// The lossless grid of a frame with a lossless segment, laid out from its
-/// deblock records.
+impl<T: ReconSample> OwnedFilterFinish<T> {
+    pub(crate) fn finish(
+        self,
+        writer: Option<FrameSlotWriter<T>>,
+    ) -> (FrozenFrame<T>, OwnedFilterShell<T>) {
+        let mut setup = self.setup;
+        let result = Arc::get_mut(&mut setup)
+            .and_then(Option::take)
+            .ok_or_else(lr_pipeline_state_error)
+            .and_then(|setup| setup.finish(writer));
+        (result, setup)
+    }
+}
+
 fn lossless_grid(
-    core: &splot_core::headers::frame::FrameHeaderCore,
-    (mi_rows, mi_cols): (usize, usize),
+    core: &FrameHeaderCore,
+    mi_size: (usize, usize),
     blocks: &[crate::filters::deblock::DeblockBlock],
     chroma: &crate::filters::deblock::ChromaDeblockRecords,
     cells: &mut [Vec<bool>; 2],
@@ -1752,69 +1597,50 @@ fn lossless_grid(
     if !core
         .lossless_info
         .as_ref()
-        .is_some_and(|lossless| lossless.has_lossless_segment)
+        .is_some_and(|l| l.has_lossless_segment)
     {
         return Ok(None);
     }
     crate::filters::lossless::LosslessBlockGrid::from_deblock_blocks_reusing(
-        (mi_rows, mi_cols),
+        mi_size,
         blocks,
         chroma,
         core::mem::take(cells),
     )
     .map(Some)
-    .map_err(|error| match error {
-        crate::filters::lossless::LosslessGridError::Allocation(plane) => {
-            splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane,
-                context: "lossless block grid",
-            }
-            .into()
+    .map_err(|e| match e {
+        crate::filters::lossless::LosslessGridError::Allocation(p) => {
+            filter_error(Some(p), "lossless block grid")
         }
         crate::filters::lossless::LosslessGridError::Geometry => lr_pipeline_state_error(),
     })
 }
 
-/// How many plane rows past each end of a stripe the § 7.2 chain reads.
-///
-/// CDEF reaches two samples past the stripe and § 7.17 loop restoration clamps
-/// its own reads to the stripe it is filtering plus one row. Every read outside
-/// the window is refused rather than served from another stripe's rows.
-const STRIPE_WINDOW_MARGIN: usize = 2;
-
-/// The extra rows the post-CCSO fringes of a frame with more than one tile row
-/// read past each stripe end (`cdef_overlap_planes`).
-const TILE_ROW_FRINGE_MARGIN: usize = 8;
-
-/// Deblocks far enough to copy one stripe's finalized input window.
-///
-/// The private window lets the stripe chain run while deblock continues in
-/// place below it.
 fn advance_deblock_for_stripe<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
+    backend: SimdBackend,
     sections: Option<&mut crate::filters::deblock::FrameDeblock>,
-    source: &mut crate::pipeline::frame_progress::FrontierRows<T>,
+    source: &mut FrontierRows<T>,
     range: &(usize, usize),
     margin: usize,
     subsampling_y: usize,
     bit_depth: BitDepth,
 ) -> Result<()> {
     let needed = range.1 + (margin << subsampling_y);
-    if let Some(sections) = sections {
-        let reach = crate::filters::deblock::DEBLOCK_PASS_1_REACH << subsampling_y;
-        sections
-            .advance_source(
-                backend,
-                source,
-                needed.saturating_add(reach).div_ceil(MI_SIZE),
-                bit_depth,
-            )
-            .map_err(|_| lr_pipeline_state_error())?;
-        if sections.final_luma_rows(subsampling_y) < needed.min(sections.luma_rows()) {
-            return Err(lr_pipeline_state_error());
-        }
-    }
-    Ok(())
+    let Some(sections) = sections else {
+        return Ok(());
+    };
+    let reach = crate::filters::deblock::DEBLOCK_PASS_1_REACH << subsampling_y;
+    sections
+        .advance_source(
+            backend,
+            source,
+            needed.saturating_add(reach).div_ceil(MI_SIZE),
+            bit_depth,
+        )
+        .map_err(|_| lr_pipeline_state_error())?;
+    (sections.final_luma_rows(subsampling_y) >= needed.min(sections.luma_rows()))
+        .then_some(())
+        .ok_or_else(lr_pipeline_state_error)
 }
 
 pub(crate) fn deblock_prepare_error(
@@ -1822,148 +1648,27 @@ pub(crate) fn deblock_prepare_error(
 ) -> crate::error::DecodeError {
     match error {
         crate::filters::deblock::DeblockError::Allocation { plane, context } => {
-            splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane: *plane,
-                context,
-            }
-            .into()
+            filter_error(Some(*plane), context)
         }
         _ => lr_pipeline_state_error(),
     }
 }
 
-/// The allocation failure of `plane` in `context`, or the state error.
 fn filter_error(plane: Option<PlaneId>, context: &'static str) -> crate::error::DecodeError {
     plane.map_or_else(lr_pipeline_state_error, |plane| {
-        splot_recon::ReconError::WorkspaceAllocationFailed { plane, context }.into()
+        ReconError::WorkspaceAllocationFailed { plane, context }.into()
     })
 }
 
 fn ccso_filter_error(error: &crate::filters::ccso::CcsoError) -> crate::error::DecodeError {
-    let plane = match error {
-        crate::filters::ccso::CcsoError::Allocation(plane) => Some(*plane),
-        _ => None,
+    let crate::filters::ccso::CcsoError::Allocation(p) = error else {
+        return lr_pipeline_state_error();
     };
-    filter_error(plane, "CCSO lookup table")
-}
-
-fn take_in_place_plane<T: ReconSample>(
-    target: &mut crate::pipeline::frame_progress::DirectStripeTarget<T>,
-    plane: PlaneId,
-) -> Result<Option<crate::filters::source::StripePlane<T>>> {
-    target
-        .take(plane)
-        .map(|target| {
-            target
-                .holds_deblocked()
-                .then(|| crate::filters::source::StripePlane::from_target(target))
-                .ok_or_else(lr_pipeline_state_error)
-        })
-        .transpose()
-}
-
-fn take_all_in_place<T: ReconSample>(
-    target: &mut crate::pipeline::frame_progress::DirectStripeTarget<T>,
-) -> Result<final_filters::FilteredStripe<T>> {
-    Ok(final_filters::FilteredStripe {
-        y: take_in_place_plane(target, PlaneId::Y)?.ok_or_else(lr_pipeline_state_error)?,
-        u: take_in_place_plane(target, PlaneId::U)?,
-        v: take_in_place_plane(target, PlaneId::V)?,
-    })
+    filter_error(Some(*p), "CCSO lookup table")
 }
 
 pub fn lr_pipeline_state_error() -> crate::error::DecodeError {
     crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState.into()
-}
-
-/// Immutable setup state one filter stripe reads alongside its source lease.
-pub(crate) struct StripeChain<'a> {
-    pub(crate) bit_depth: BitDepth,
-    pub(crate) cfl_ds_filter_index: u8,
-    pub(crate) luma_width: usize,
-    pub(crate) luma_height: usize,
-    pub(crate) pixel_format: splot_recon::PixelFormat,
-    pub(crate) cdef_grid: Option<&'a crate::filters::cdef::CdefUnitGrid>,
-    pub(crate) ccso_grid: Option<&'a crate::filters::ccso::CcsoUnitGrid>,
-    pub(crate) gdf_grid: Option<&'a crate::filters::gdf::GdfBlockGrid>,
-    pub(crate) tx_skip_grid: Option<&'a super::WienerNsLrTxSkipGrid>,
-    pub(crate) gdf_reference: Option<crate::filters::gdf::GdfReferenceContext>,
-    pub(crate) lossless_grid: Option<&'a crate::filters::lossless::LosslessBlockGrid>,
-    pub(crate) plane_sizes: [Option<splot_recon::PlaneSize>; 3],
-    /// Whether the sink's sample type can hold the frame's largest sample,
-    /// which the stripe validation reports without naming that type.
-    pub(crate) max_sample_fits: bool,
-}
-
-#[cfg(test)]
-impl<T: ReconSample> WienerNsLrReconSink<T> {
-    /// Borrows the sink's stripe-side state, which is what the filter phase
-    /// hands the stripes once the deblock has taken the frame.
-    pub(crate) fn stripe_chain(&self) -> StripeChain<'_> {
-        StripeChain {
-            bit_depth: self.bit_depth,
-            cfl_ds_filter_index: self.cfl_ds_filter_index,
-            luma_width: self.luma_width,
-            luma_height: self.luma_height,
-            pixel_format: self.info.pixel_format(),
-            cdef_grid: self.cdef_grid.as_ref(),
-            ccso_grid: self.ccso_grid.as_deref(),
-            gdf_grid: self.gdf_grid.as_ref(),
-            tx_skip_grid: self.tx_skip_grid.as_ref(),
-            gdf_reference: self.gdf_reference,
-            lossless_grid: self.lossless_grid.as_ref(),
-            plane_sizes: self.plane_sizes,
-            max_sample_fits: T::try_from_u16(self.bit_depth.max_sample()).is_ok(),
-        }
-    }
-}
-
-impl StripeChain<'_> {
-    fn validate_filter_stripe<T: ReconSample>(
-        &self,
-        plane: PlaneId,
-        stripe: &crate::filters::source::StripePlane<T>,
-    ) -> Result<()> {
-        let error = || lr_pipeline_state_error();
-        let size = self.plane_sizes[plane.index()].ok_or_else(error)?;
-        let end_y = stripe.end_y().ok_or_else(error)?;
-        if stripe.width() != size.width()
-            || stripe.frame_height() != size.height()
-            || stripe.origin_y() > end_y
-            || end_y > size.height()
-            || !self.max_sample_fits
-        {
-            return Err(error());
-        }
-        Ok(())
-    }
-}
-
-impl<T: ReconSample> WienerNsLrReconSink<T> {
-    #[cfg(test)]
-    fn needs_lr_tx_skip_grid(&self, core: &splot_core::headers::frame::FrameHeaderCore) -> bool {
-        super::lr_uses_tx_skip(core)
-            && self
-                .filter_records
-                .lr_source_blocks
-                .iter()
-                .any(|block| block.plane == PlaneId::Y.index())
-    }
-
-    fn ensure_tx_skip_grid(&mut self, mi_rows: usize, mi_cols: usize) -> Result<()> {
-        if self.tx_skip_grid.is_some() {
-            return Ok(());
-        }
-        let grid = super::derive_wienerns_lr_tx_skip_grid_reusing(
-            mi_rows,
-            mi_cols,
-            &self.filter_records.tx_skip_records,
-            core::mem::take(&mut self.filter_records.tx_skip_grid_values),
-        )
-        .map_err(|_| lr_pipeline_state_error())?;
-        self.tx_skip_grid = Some(grid);
-        Ok(())
-    }
 }
 
 pub(crate) fn chroma_transform_deblock_block(
@@ -2039,7 +1744,7 @@ fn has_bru_lr_audit_sink() -> bool {
 #[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 fn record_bru_lr_audit(
-    core: &splot_core::headers::frame::FrameHeaderCore,
+    core: &FrameHeaderCore,
     disable_loopfilters_across_tiles: bool,
     mi_rows: usize,
     mi_cols: usize,

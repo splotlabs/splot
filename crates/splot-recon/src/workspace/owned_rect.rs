@@ -161,22 +161,6 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         self.kernels
     }
 
-    /// Points this rectangle's storage at another region of the same frame.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-    pub fn retarget(&mut self, luma_rect: PlaneRect) -> Result<()> {
-        let (y, u) = Self::regions(self.info, luma_rect)?;
-        let total = Self::sample_count(y, u);
-        if total != self.active_len() {
-            return Err(ReconError::WorkspaceRectOutOfBounds {
-                plane: PlaneId::Y,
-                storage: y.storage_size.into(),
-                rect: luma_rect.into(),
-            });
-        }
-        (self.y, self.u) = (y, u);
-        Ok(())
-    }
-
     fn sample_count(y: OwnedFramePlaneRect, u: Option<OwnedFramePlaneRect>) -> usize {
         u.map_or_else(|| y.end(), |u| u.end().saturating_add(u.len))
     }

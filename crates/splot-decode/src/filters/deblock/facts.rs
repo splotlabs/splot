@@ -1,42 +1,26 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! One plane's § 7.17.2 per-4x4 inputs, painted straight from the deblock
-//! records as they arrive: a transform-base key, an info word and the
-//! `qindex` of every cell, row-major at a stride padded so that sixteen-lane
-//! loads past a row's last cell stay inside the row.
-
 use splot_core::tables::conversion::{TX_HEIGHT_LOG2, TX_WIDTH_LOG2};
 
 use super::grid::{block_cells, reset, resize};
 use super::{DeblockBlock, DeblockError, DeblockPredictionUnit, MI_SIZE};
 use crate::support::fill_mi_run;
 
-/// Info bits past the § 7.17.4 size codes (`log2 - 1` of `Tx_Width` in bits
-/// `0..3`, of `Tx_Height` in bits `3..6`): the cell's record is skipped or
-/// lossless, the cell starts its prediction unit's column (`EDGE_V`) or row
-/// (`EDGE_H`), and a record covers the cell.
 pub(super) const SKIP: u16 = 1 << 6;
 pub(super) const LOSSLESS: u16 = 1 << 7;
 pub(super) const EDGE_V: u16 = 1 << 8;
 pub(super) const EDGE_H: u16 = 1 << 9;
 pub(super) const COVERED: u16 = 1 << 10;
 
-/// The § 7.17.2 `TxRowBase`/`TxColBase` pair of a cell as its low eight bits
-/// each. Two neighbouring cells lie inside the blocks their bases start, at
-/// most 64 mode-info units across, so their bases differ exactly when these
-/// keys do.
 const fn key(row: u16, col: u16) -> u16 {
     (row & 0xff) << 8 | col & 0xff
 }
 
-/// Cells per row of a plane `cols` cells wide: padded so that a sixteen-lane
-/// group from any cell of the row stays inside it.
 pub(super) const fn padded_stride(cols: usize) -> usize {
     cols.next_multiple_of(16) + 16
 }
 
-/// The size codes (`log2 - 1`) of every transform size.
 const SIZE_CODES_BY_TX: [u16; TX_WIDTH_LOG2.len()] = {
     let mut codes = [0; TX_WIDTH_LOG2.len()];
     let mut tx = 0;
@@ -47,19 +31,15 @@ const SIZE_CODES_BY_TX: [u16; TX_WIDTH_LOG2.len()] = {
     codes
 };
 
-/// The size codes of transform `tx`.
 fn size_codes(tx: u8) -> u16 {
     SIZE_CODES_BY_TX.get(usize::from(tx)).copied().unwrap_or(0)
 }
 
-/// A record's own info bits.
 fn block_bits(block: &DeblockBlock) -> u16 {
     let flags = if block.skip { SKIP } else { 0 } | if block.lossless { LOSSLESS } else { 0 };
     flags | COVERED
 }
 
-/// The plane sample origin of `prediction`, kept to 16 bits as the cell
-/// positions it is compared with.
 fn origin(prediction: DeblockPredictionUnit, (sub_x, sub_y): (usize, usize)) -> [usize; 2] {
     let at = |base: u16, sub: usize| usize::from(((base as usize * MI_SIZE) >> sub) as u16);
     [at(prediction.base_c, sub_x), at(prediction.base_r, sub_y)]
@@ -67,8 +47,6 @@ fn origin(prediction: DeblockPredictionUnit, (sub_x, sub_y): (usize, usize)) -> 
 
 const NO_EDGE: u8 = u8::MAX;
 
-/// The cell from cell `first` on, along one axis, whose cells start the
-/// prediction unit at plane sample `origin` on that axis, or [`NO_EDGE`].
 fn edge(origin: usize, first: usize) -> u8 {
     if origin.is_multiple_of(MI_SIZE)
         && let Some(delta) = (origin / MI_SIZE).checked_sub(first)
@@ -93,7 +71,6 @@ impl PlaneFacts {
         self.keys.capacity() != 0 || self.info.capacity() != 0 || self.qindex.capacity() != 0
     }
 
-    /// Marks every cell of a `rows` by `cols` plane uncovered.
     pub(super) fn reset(
         &mut self,
         (rows, cols): (usize, usize),
@@ -108,8 +85,6 @@ impl PlaneFacts {
         resize(&mut self.qindex, len, 0, plane)
     }
 
-    /// The keys, info and `qindex` of the `len` cells from column `from` of
-    /// cell row `row`.
     #[expect(clippy::inline_always, reason = "measured deblock hot path")]
     #[inline(always)]
     pub(super) fn row(&self, row: usize, from: usize, len: usize) -> Option<[&[u16]; 3]> {
@@ -122,9 +97,6 @@ impl PlaneFacts {
         ])
     }
 
-    /// Paints `records` over a `mi_rows` by `mi_cols` frame whose cells are
-    /// `1 << sub` mode-info units wide and high, in record order, so that a
-    /// later record overwrites an earlier one.
     pub(super) fn paint_records(
         &mut self,
         records: &[DeblockBlock],
@@ -184,7 +156,6 @@ impl PlaneFacts {
         }
     }
 
-    /// Writes one record's [`Rect`] of `N` cells per row.
     #[expect(clippy::inline_always, reason = "one fixed-width store per row")]
     #[inline(always)]
     fn fill_rect<const N: usize>(&mut self, rect: Rect) {
@@ -254,9 +225,6 @@ impl PlaneFacts {
     }
 }
 
-/// One record's cells: the first, its row count, the key, info and `qindex`
-/// it writes, and the column and row (from its first) that start its
-/// prediction unit (or [`NO_EDGE`]).
 #[derive(Clone, Copy)]
 struct Rect {
     at: usize,

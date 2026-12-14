@@ -157,46 +157,37 @@ pub(super) fn continuation_structure_start_bits(
     envelope: ObuEnvelope<'_>,
     recorded: &RecordedFrameHeaderBits,
 ) -> Result<u64> {
+    let err = |reason, msg| unsupported_at(reason, envelope.offset, msg);
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
     if reader.read_bit().ok() != Some(0) {
-        return Err(unsupported_at(
+        return Err(err(
             "unexpected_first_tile_group",
-            envelope.offset,
             "tile-group continuation must set is_first_tile_group to 0",
         ));
     }
     let frame_header_present = reader.read_bit().map_err(|_| {
-        unsupported_at(
+        err(
             "tile_group_prefix_parse",
-            envelope.offset,
             "tile-group continuation ends before frame_header_present_flag",
         )
     })? != 0;
     if frame_header_present {
-        match parse_frame_header_copy(&mut reader, recorded) {
-            FrameHeaderCopyOutcome::Matches => {}
-            FrameHeaderCopyOutcome::Mismatch { .. } => {
-                return Err(unsupported_at(
-                    "frame_header_copy_mismatch",
-                    envelope.offset,
-                    "tile-group continuation frame_header_copy differs from the first group",
-                ));
-            }
-            FrameHeaderCopyOutcome::Truncated { .. } => {
-                return Err(unsupported_at(
-                    "frame_header_copy_truncated",
-                    envelope.offset,
-                    "tile-group continuation ends inside frame_header_copy",
-                ));
-            }
-            _ => {
-                return Err(unsupported_at(
-                    "frame_header_copy_invalid",
-                    envelope.offset,
-                    "tile-group continuation frame_header_copy is invalid",
-                ));
-            }
-        }
+        let (reason, msg) = match parse_frame_header_copy(&mut reader, recorded) {
+            FrameHeaderCopyOutcome::Matches => return Ok(reader.consumed_bits()),
+            FrameHeaderCopyOutcome::Mismatch { .. } => (
+                "frame_header_copy_mismatch",
+                "tile-group continuation frame_header_copy differs from the first group",
+            ),
+            FrameHeaderCopyOutcome::Truncated { .. } => (
+                "frame_header_copy_truncated",
+                "tile-group continuation ends inside frame_header_copy",
+            ),
+            _ => (
+                "frame_header_copy_invalid",
+                "tile-group continuation frame_header_copy is invalid",
+            ),
+        };
+        return Err(err(reason, msg));
     }
     Ok(reader.consumed_bits())
 }

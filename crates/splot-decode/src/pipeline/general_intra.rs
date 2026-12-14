@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_recon::{
-    CurrentFrameWorkspace, DpcmDirection, IntraCardinalDirection, IntraPredictionScratch, PlaneId,
-    ReconSample,
-};
+use splot_recon::{CurrentFrameWorkspace, IntraPredictionScratch, PlaneId, ReconSample};
 
 use super::*;
 use crate::bitstream::tile_payload::{
     BlockSize, BlockSymbolTraceReadError, CoeffParseErrorClass, GeneralIntraBlockModes,
     GeneralIntraChromaBlockMode, GeneralIntraChromaModeContext, GeneralIntraChromaToolConfig,
     GeneralIntraLeafMode, IntraYMode, IntraYModeClass, LumaTransformPartitionContext,
-    LumaTransformTypeContext, MrlSelection, SupportedChromaMode, TileCoeffStateError,
-    TransformToolResidualPolicy, classify_coeff_parse_error, read_lossless_luma_tx_size,
+    LumaTransformTypeContext, TileCoeffStateError, TransformToolResidualPolicy,
+    classify_coeff_parse_error, read_lossless_luma_tx_size,
 };
 #[cfg(feature = "block-evidence")]
 use crate::block_evidence::{
     BlockChromaPrediction, BlockIntraEvidence, BlockIntraPrediction, BlockLumaPrediction,
 };
 use crate::residual::pipeline::{
-    ParsedGeneralIntraResidual, RectChromaPlan, RectLumaPlan, ResidualParseError,
+    LumaMrlPlan, ParsedGeneralIntraResidual, RectChromaPlan, RectLumaPlan, ResidualParseError,
     ResidualPlanError, ResidualPlanInput,
 };
 use crate::tile::block_context::{BlockCtx, BlockRect, FrameTileCtx, TxShape, plane_subsampling};
@@ -292,7 +289,7 @@ pub(crate) fn decode_one_general_intra_block(
                     luma: None,
                     chroma: Some(BlockChromaPrediction::from_plan(
                         chroma_plan,
-                        chroma_uses_luma_angle_delta(chroma.coeff_uv_mode(), y_mode),
+                        chroma.coeff_uv_mode() == y_mode.value(),
                     )),
                 },
                 command.segment_id(),
@@ -375,7 +372,7 @@ pub(crate) fn decode_one_general_intra_block(
                 chroma: chroma_plan.map(|plan| {
                     BlockChromaPrediction::from_plan(
                         plan,
-                        chroma_uses_luma_angle_delta(modes.coeff_uv_mode(), modes.y_mode),
+                        modes.coeff_uv_mode() == modes.y_mode.value(),
                     )
                 }),
             },
@@ -461,6 +458,7 @@ pub fn rect_luma_plan(
     use_tcq: bool,
     sb_mib: usize,
 ) -> core::result::Result<RectLumaPlan, crate::DecodeHeaderStateError> {
+    let invalid = || crate::DecodeHeaderStateError::InvalidGeneralIntraModeState;
     if let Some(palette) = modes.palette_y() {
         return Ok(RectLumaPlan::Palette { palette, use_tcq });
     }
@@ -471,156 +469,47 @@ pub fn rect_luma_plan(
             use_tcq,
         });
     }
-    if modes.uses_active_mrl() {
-        return rect_luma_mrl_plan_for_parts(
-            modes.y_mode,
-            modes.angle_delta_y,
-            modes.mrl,
-            block_ctx,
-            use_tcq,
-            sb_mib,
-        );
-    }
-    rect_luma_plan_for_mode(
-        modes.y_mode,
-        directional_p_angle_for_luma(modes.y_mode, modes.angle_delta_y, block_ctx)?,
+    let nominal = match modes.y_mode.class() {
+        IntraYModeClass::Dc if !modes.uses_active_mrl() => return Ok(RectLumaPlan::Dc { use_tcq }),
+        IntraYModeClass::Paeth if !modes.uses_active_mrl() => {
+            return Ok(RectLumaPlan::Paeth { use_tcq });
+        }
+        IntraYModeClass::Smooth(mode) if !modes.uses_active_mrl() => {
+            return Ok(RectLumaPlan::Smooth { mode, use_tcq });
+        }
+        IntraYModeClass::Directional { base_angle } => base_angle,
+        _ => return Err(invalid()),
+    };
+    let block = block_ctx.block();
+    let width = block.width4().checked_mul(MI_SIZE).ok_or_else(invalid)?;
+    let height = block.height4().checked_mul(MI_SIZE).ok_or_else(invalid)?;
+    let (mrl_delta, mrl) = if modes.uses_active_mrl() {
+        let mrl_index = u8::try_from(modes.mrl.index()).map_err(|_| invalid())?;
+        let is_sb_boundary = sb_mib != 0 && block.row4().is_multiple_of(sb_mib);
+        (
+            MRL_INDEX_TO_DELTA[usize::from(mrl_index)],
+            Some(LumaMrlPlan {
+                mrl_index,
+                above_mrl_index: if is_sb_boundary { 0 } else { mrl_index },
+                is_sb_boundary,
+                secondary_mrl: modes.mrl.is_secondary() && !(width == MI_SIZE && height == MI_SIZE),
+            }),
+        )
+    } else {
+        (0, None)
+    };
+    let angle = i32::from(nominal)
+        .checked_add(i32::from(modes.angle_delta_y) * ANGLE_STEP + mrl_delta)
+        .ok_or_else(invalid)?;
+    let p_angle = u16::try_from(wide_angle_mapped_p_angle(width, height, angle))
+        .ok()
+        .filter(|&a| (1..=269).contains(&a))
+        .ok_or_else(invalid)?;
+    Ok(RectLumaPlan::Directional {
+        p_angle,
+        mrl,
         use_tcq,
-    )
-}
-
-fn rect_luma_mrl_plan_for_parts(
-    y_mode: IntraYMode,
-    angle_delta_y: i8,
-    mrl: MrlSelection,
-    block_ctx: &BlockCtx,
-    use_tcq: bool,
-    sb_mib: usize,
-) -> core::result::Result<RectLumaPlan, crate::DecodeHeaderStateError> {
-    let IntraYModeClass::Directional {
-        base_angle: nominal,
-    } = y_mode.class()
-    else {
-        return Err(crate::DecodeHeaderStateError::InvalidGeneralIntraModeState);
-    };
-    if !mrl.is_active() {
-        return Err(crate::DecodeHeaderStateError::InvalidGeneralIntraModeState);
-    }
-    let mrl_index = u8::try_from(mrl.index())
-        .map_err(|_| crate::DecodeHeaderStateError::InvalidGeneralIntraModeState)?;
-    let mrl_delta = MRL_INDEX_TO_DELTA[usize::from(mrl_index)];
-    let block = block_ctx.block();
-    let width = block.width4().saturating_mul(MI_SIZE);
-    let height = block.height4().saturating_mul(MI_SIZE);
-    let nominal_angle = i32::from(nominal) + i32::from(angle_delta_y) * ANGLE_STEP + mrl_delta;
-    let p_angle = wide_angle_mapped_p_angle(width, height, nominal_angle);
-    let is_sb_boundary = sb_mib != 0 && block.row4().is_multiple_of(sb_mib);
-    let above_mrl_index = if is_sb_boundary { 0 } else { mrl_index };
-    let secondary_mrl = mrl.is_secondary() && !(width == MI_SIZE && height == MI_SIZE);
-    let p_angle = u16::try_from(p_angle)
-        .map_err(|_| crate::DecodeHeaderStateError::InvalidGeneralIntraModeState)?;
-    match p_angle {
-        90 => Ok(RectLumaPlan::CardinalMrl {
-            direction: IntraCardinalDirection::Vertical,
-            mrl_index,
-            above_mrl_index,
-            secondary_mrl,
-            use_tcq,
-        }),
-        180 => Ok(RectLumaPlan::CardinalMrl {
-            direction: IntraCardinalDirection::Horizontal,
-            mrl_index,
-            above_mrl_index,
-            secondary_mrl,
-            use_tcq,
-        }),
-        1..=89 => Ok(RectLumaPlan::OneSidedAboveMrl {
-            p_angle,
-            mrl_index,
-            above_mrl_index,
-            secondary_mrl,
-            use_tcq,
-        }),
-        91..=179 => Ok(RectLumaPlan::MiddleMrl {
-            p_angle,
-            mrl_index,
-            above_mrl_index,
-            is_sb_boundary,
-            secondary_mrl,
-            use_tcq,
-        }),
-        181..=269 => Ok(RectLumaPlan::OneSidedLeftMrl {
-            p_angle,
-            mrl_index,
-            above_mrl_index,
-            is_sb_boundary,
-            secondary_mrl,
-            use_tcq,
-        }),
-        _ => Err(crate::DecodeHeaderStateError::InvalidGeneralIntraModeState),
-    }
-}
-
-fn rect_luma_plan_for_mode(
-    y_mode: IntraYMode,
-    directional_p_angle: Option<u16>,
-    use_tcq: bool,
-) -> core::result::Result<RectLumaPlan, crate::DecodeHeaderStateError> {
-    match y_mode.class() {
-        IntraYModeClass::Dc => return Ok(RectLumaPlan::Dc { use_tcq }),
-        IntraYModeClass::Paeth => return Ok(RectLumaPlan::Paeth { use_tcq }),
-        IntraYModeClass::Smooth(mode) => return Ok(RectLumaPlan::Smooth { mode, use_tcq }),
-        IntraYModeClass::Directional { .. } => {}
-    }
-    match directional_p_angle {
-        Some(90) => {
-            return Ok(RectLumaPlan::Cardinal {
-                direction: IntraCardinalDirection::Vertical,
-                use_tcq,
-            });
-        }
-        Some(180) => {
-            return Ok(RectLumaPlan::Cardinal {
-                direction: IntraCardinalDirection::Horizontal,
-                use_tcq,
-            });
-        }
-        Some(p_angle @ 91..=179) => {
-            return Ok(RectLumaPlan::Middle { p_angle, use_tcq });
-        }
-        _ => {}
-    }
-    if let Some(p_angle @ 1..=89) = directional_p_angle {
-        return Ok(RectLumaPlan::OneSidedAbove { p_angle, use_tcq });
-    }
-    if let Some(p_angle @ 181..=269) = directional_p_angle {
-        return Ok(RectLumaPlan::OneSidedLeft { p_angle, use_tcq });
-    }
-    Err(crate::DecodeHeaderStateError::InvalidGeneralIntraModeState)
-}
-
-fn directional_p_angle_for_luma(
-    y_mode: IntraYMode,
-    angle_delta_y: i8,
-    block_ctx: &BlockCtx,
-) -> core::result::Result<Option<u16>, crate::DecodeHeaderStateError> {
-    let Some(base) = y_mode.mode_to_angle() else {
-        return Ok(None);
-    };
-    let angle = i32::from(base)
-        .checked_add(i32::from(angle_delta_y) * ANGLE_STEP)
-        .ok_or(crate::DecodeHeaderStateError::InvalidGeneralIntraModeState)?;
-    let block = block_ctx.block();
-    let width = block
-        .width4()
-        .checked_mul(4)
-        .ok_or(crate::DecodeHeaderStateError::InvalidGeneralIntraModeState)?;
-    let height = block
-        .height4()
-        .checked_mul(4)
-        .ok_or(crate::DecodeHeaderStateError::InvalidGeneralIntraModeState)?;
-    u16::try_from(wide_angle_mapped_p_angle(width, height, angle))
-        .map(Some)
-        .map_err(|_| crate::DecodeHeaderStateError::InvalidGeneralIntraModeState)
+    })
 }
 
 pub fn rect_chroma_plan(
@@ -639,31 +528,12 @@ pub fn rect_chroma_plan(
     })
 }
 
-fn rect_chroma_plan_for_mode(
-    mode: SupportedChromaMode,
-    angle_delta_uv: i8,
-    dpcm: Option<DpcmDirection>,
-) -> RectChromaPlan {
-    if mode.directional_base_angle().is_none() {
-        return RectChromaPlan::Mode(mode, dpcm);
-    }
-    RectChromaPlan::Directional {
-        mode,
-        angle_delta_uv,
-        dpcm,
-    }
-}
-
-const fn chroma_uses_luma_angle_delta(uv_mode: usize, y_mode: IntraYMode) -> bool {
-    uv_mode == y_mode.value()
-}
-
 pub const fn inherited_chroma_angle_delta(
     uv_mode: usize,
     y_mode: IntraYMode,
     angle_delta_y: i8,
 ) -> i8 {
-    if chroma_uses_luma_angle_delta(uv_mode, y_mode) {
+    if uv_mode == y_mode.value() {
         angle_delta_y
     } else {
         0
@@ -682,11 +552,18 @@ fn chroma_plan_for_parts(
             mode,
             coeff_uv_mode,
             dpcm,
-        } => rect_chroma_plan_for_mode(
+        } if mode.directional_base_angle().is_some() => RectChromaPlan::Directional {
             mode,
-            inherited_chroma_angle_delta(usize::from(coeff_uv_mode), y_mode, angle_delta_y),
+            angle_delta_uv: inherited_chroma_angle_delta(
+                usize::from(coeff_uv_mode),
+                y_mode,
+                angle_delta_y,
+            ),
             dpcm,
-        ),
+        },
+        GeneralIntraChromaBlockMode::Prediction { mode, dpcm, .. } => {
+            RectChromaPlan::Mode(mode, dpcm)
+        }
         GeneralIntraChromaBlockMode::Cfl(params) => RectChromaPlan::Cfl {
             params,
             cfl_ds_filter_index,
@@ -777,96 +654,64 @@ fn general_intra_residual_error(
     error: GeneralIntraResidualError,
     offset: ByteOffset,
 ) -> DecodeError {
+    use crate::DecodeHeaderStateError as Hse;
+    use GeneralIntraResidualError as E;
     match error {
-        GeneralIntraResidualError::CoeffSpanOutOfRange => {
-            DecodeError::from(crate::DecodeHeaderStateError::InvalidInterResidualReconstruction)
-        }
-        error @ (GeneralIntraResidualError::NonZeroStart { .. }
-        | GeneralIntraResidualError::StagedNonZeroPass { .. }
-        | GeneralIntraResidualError::StagedFscPass { .. }) => {
+        E::CoeffSpanOutOfRange => Hse::InvalidInterResidualReconstruction.into(),
+        error
+        @ (E::NonZeroStart { .. } | E::StagedNonZeroPass { .. } | E::StagedFscPass { .. }) => {
             general_intra_coeff_error(&error, offset, GENERAL_INTRA_RESIDUAL_SPEC_SECTION)
         }
-        error @ GeneralIntraResidualError::TransformTypeRead { .. } => {
+        error @ E::TransformTypeRead { .. } => {
             general_intra_coeff_error(&error, offset, "5.20.8.2")
         }
-        error @ (GeneralIntraResidualError::TransformPartitionRead { .. }
-        | GeneralIntraResidualError::TransformPartitionGeometry { .. }) => {
+        error @ (E::TransformPartitionRead { .. } | E::TransformPartitionGeometry { .. }) => {
             general_intra_coeff_error(&error, offset, "5.20.6.3")
         }
-        GeneralIntraResidualError::InvalidTransformPartitionDimensions { .. } => {
+        E::InvalidTransformPartitionDimensions { .. } => {
             malformed_tile_payload(offset, "6.19.6.3", error)
         }
-        GeneralIntraResidualError::CoeffContextState { source } => {
-            general_intra_coeff_context_error(&source)
-        }
-        GeneralIntraResidualError::PaletteSymbolRead {
-            source:
-                BlockSymbolTraceReadError::Cdf(_)
-                | BlockSymbolTraceReadError::Symbol(
-                    splot_core::Error::InvalidSymbolCdf { .. }
-                    | splot_core::Error::InvalidSymbolDecoderState { .. },
-                ),
-        }
-        | GeneralIntraResidualError::PaletteLiteral {
-            source: splot_core::Error::InvalidSymbolDecoderState { .. },
-            ..
-        } => crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState.into(),
-        GeneralIntraResidualError::PaletteSymbolRead {
-            source: BlockSymbolTraceReadError::Symbol(_),
-        }
-        | GeneralIntraResidualError::PaletteLiteral {
-            source: splot_core::Error::UnexpectedEof { .. },
-            ..
-        } => malformed_tile_payload(offset, "5.20.8.4", error),
-        GeneralIntraResidualError::PaletteLiteral { .. } => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState.into()
-        }
-        GeneralIntraResidualError::PaletteInvalidIdentityRow => {
-            malformed_tile_payload(offset, "6.19.8.3", error)
-        }
-        GeneralIntraResidualError::PaletteColorIndex { .. } => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteColorState.into()
-        }
-        GeneralIntraResidualError::InvalidReconstructionState { .. }
-        | GeneralIntraResidualError::QuantLength { .. }
-        | GeneralIntraResidualError::PredictionLength { .. } => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraReconstructionState.into()
-        }
-        GeneralIntraResidualError::Reconstruct { source } => {
-            general_intra_reconstruction_error(source)
-        }
-        GeneralIntraResidualError::InvalidDirectionalEdgeState => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraDirectionalEdgeState.into()
-        }
-    }
-}
-
-fn general_intra_reconstruction_error(error: splot_recon::ReconError) -> DecodeError {
-    match error {
-        error @ splot_recon::ReconError::WorkspaceAllocationFailed { .. } => error.into(),
-        _ => crate::DecodeHeaderStateError::InvalidGeneralIntraReconstructionState.into(),
-    }
-}
-
-fn general_intra_coeff_context_error(error: &TileCoeffStateError) -> DecodeError {
-    match error {
-        TileCoeffStateError::Allocation(_) => splot_recon::ReconError::WorkspaceAllocationFailed {
+        E::CoeffContextState {
+            source: TileCoeffStateError::Allocation(_),
+        } => splot_recon::ReconError::WorkspaceAllocationFailed {
             plane: PlaneId::Y,
             context: "general-intra coefficient context state",
         }
         .into(),
-        TileCoeffStateError::EmptyTileDimensions { .. }
-        | TileCoeffStateError::InvalidAdjustedTransformExtent { .. }
-        | TileCoeffStateError::ArithmeticOverflow { .. }
-        | TileCoeffStateError::InvalidPlane { .. }
-        | TileCoeffStateError::InvalidDcCategory { .. }
-        | TileCoeffStateError::EmptyContextRange { .. }
-        | TileCoeffStateError::CoordinateOverflow { .. }
-        | TileCoeffStateError::ContextRangeOutOfBounds { .. }
-        | TileCoeffStateError::TransformCoordinateOutOfBounds { .. }
-        | TileCoeffStateError::InvalidSubsampling { .. } => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientContextState.into()
+        E::CoeffContextState { .. } => Hse::InvalidGeneralIntraCoefficientContextState.into(),
+        E::PaletteSymbolRead {
+            source: BlockSymbolTraceReadError::Symbol(source),
+        } if !matches!(
+            source,
+            splot_core::Error::InvalidSymbolCdf { .. }
+                | splot_core::Error::InvalidSymbolDecoderState { .. }
+        ) =>
+        {
+            malformed_tile_payload(
+                offset,
+                "5.20.8.4",
+                E::PaletteSymbolRead {
+                    source: BlockSymbolTraceReadError::Symbol(source),
+                },
+            )
         }
+        E::PaletteLiteral {
+            source: splot_core::Error::UnexpectedEof { .. },
+            ..
+        } => malformed_tile_payload(offset, "5.20.8.4", error),
+        E::PaletteSymbolRead { .. } | E::PaletteLiteral { .. } => {
+            Hse::InvalidGeneralIntraPaletteEntropyState.into()
+        }
+        E::PaletteInvalidIdentityRow => malformed_tile_payload(offset, "6.19.8.3", error),
+        E::PaletteColorIndex { .. } => Hse::InvalidGeneralIntraPaletteColorState.into(),
+        E::Reconstruct {
+            source: error @ splot_recon::ReconError::WorkspaceAllocationFailed { .. },
+        } => error.into(),
+        E::InvalidReconstructionState { .. }
+        | E::QuantLength { .. }
+        | E::PredictionLength { .. }
+        | E::Reconstruct { .. } => Hse::InvalidGeneralIntraReconstructionState.into(),
+        E::InvalidDirectionalEdgeState => Hse::InvalidGeneralIntraDirectionalEdgeState.into(),
     }
 }
 
@@ -875,6 +720,7 @@ fn general_intra_coeff_error(
     offset: ByteOffset,
     syntax_spec_section: &'static str,
 ) -> DecodeError {
+    use crate::DecodeHeaderStateError as Hse;
     match classify_coeff_parse_error(error, syntax_spec_section) {
         CoeffParseErrorClass::Allocation => splot_recon::ReconError::WorkspaceAllocationFailed {
             plane: PlaneId::Y,
@@ -885,11 +731,9 @@ fn general_intra_coeff_error(
             malformed_tile_payload(offset, spec_section, error)
         }
         CoeffParseErrorClass::EntropyState => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientEntropyState.into()
+            Hse::InvalidGeneralIntraCoefficientEntropyState.into()
         }
-        CoeffParseErrorClass::CoefficientState => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientState.into()
-        }
+        CoeffParseErrorClass::CoefficientState => Hse::InvalidGeneralIntraCoefficientState.into(),
     }
 }
 
@@ -897,38 +741,29 @@ fn general_intra_block_mode_error(
     error: GeneralIntraBlockModeError,
     offset: ByteOffset,
 ) -> DecodeError {
+    use crate::DecodeHeaderStateError as Hse;
+    use GeneralIntraBlockModeError as E;
     match error {
-        GeneralIntraBlockModeError::SymbolRead {
-            source:
-                BlockSymbolTraceReadError::Cdf(_)
-                | BlockSymbolTraceReadError::Symbol(
-                    splot_core::Error::InvalidSymbolCdf { .. }
-                    | splot_core::Error::InvalidSymbolDecoderState { .. },
-                ),
+        ref error @ E::SymbolRead {
+            source: BlockSymbolTraceReadError::Symbol(ref source),
             ..
+        } if !matches!(
+            source,
+            splot_core::Error::InvalidSymbolCdf { .. }
+                | splot_core::Error::InvalidSymbolDecoderState { .. }
+        ) =>
+        {
+            malformed_tile_payload(offset, GENERAL_INTRA_MODE_SPEC_SECTION, error)
         }
-        | GeneralIntraBlockModeError::Literal {
-            source: splot_core::Error::InvalidSymbolDecoderState { .. },
-            ..
-        } => crate::DecodeHeaderStateError::InvalidGeneralIntraModeState.into(),
-        GeneralIntraBlockModeError::SymbolRead {
-            source: BlockSymbolTraceReadError::Symbol(_),
-            ..
-        }
-        | GeneralIntraBlockModeError::Literal {
+        E::Literal {
             source: splot_core::Error::UnexpectedEof { .. },
             ..
         }
-        | GeneralIntraBlockModeError::InvalidUvMode { .. } => {
+        | E::InvalidUvMode { .. } => {
             malformed_tile_payload(offset, GENERAL_INTRA_MODE_SPEC_SECTION, error)
         }
-        GeneralIntraBlockModeError::Literal { .. }
-        | GeneralIntraBlockModeError::InvalidModeState(_) => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraModeState.into()
-        }
-        GeneralIntraBlockModeError::InvalidCflMhDirection { .. } => {
-            crate::DecodeHeaderStateError::InvalidGeneralIntraMhccpDirection.into()
-        }
+        E::InvalidCflMhDirection { .. } => Hse::InvalidGeneralIntraMhccpDirection.into(),
+        _ => Hse::InvalidGeneralIntraModeState.into(),
     }
 }
 

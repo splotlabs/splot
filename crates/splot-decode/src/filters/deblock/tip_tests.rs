@@ -3,6 +3,88 @@
 
 use super::tests::{coded_plane_dimensions, with_plane_ctx};
 use super::*;
+use splot_core::tables::conversion::{Q_FIRST, Q_THRESH_MULTS, W_MULT};
+use splot_recon::{
+    DeblockFilterChoice, DeblockSampleFilter, deblock_filter_choice, deblock_sample_filter,
+};
+
+#[expect(clippy::too_many_arguments)]
+fn apply_tip_filter_edge<T: ReconSample>(
+    ctx: &mut PlaneCtx<'_, T>,
+    x: usize,
+    y: usize,
+    dx: usize,
+    dy: usize,
+    lanes: usize,
+    q_thr: i32,
+    side: i32,
+    (max_neg, max_pos): (usize, usize),
+    bit_depth: BitDepth,
+) -> Result<(), DeblockError> {
+    if q_thr == 0 || side == 0 {
+        return Ok(());
+    }
+    let gather = |ctx: &PlaneCtx<'_, T>, bx: usize, by: usize| -> [T; GATHER_HALF * 2] {
+        let mut line = [T::default(); GATHER_HALF * 2];
+        for (i, slot) in line.iter_mut().enumerate() {
+            let off = i as isize - GATHER_HALF as isize;
+            let fx = (bx as isize + off * dx as isize).clamp(0, ctx.width as isize - 1) as usize;
+            let fy = (by as isize + off * dy as isize).clamp(0, ctx.height as isize - 1) as usize;
+            *slot = ctx.samples[(fy - ctx.y_origin) * ctx.stride + fx];
+        }
+        line
+    };
+    let s = gather(ctx, x, y);
+    let t = gather(ctx, x + dy * (MI_SIZE - 1), y + dx * (MI_SIZE - 1));
+    let width = deblock_filter_choice(
+        &s,
+        &t,
+        &DeblockFilterChoice {
+            boundary: GATHER_HALF,
+            q_thr,
+            side_thr: side,
+            max_width_pos: max_pos,
+            max_width_neg: max_neg,
+            q_first: Q_FIRST,
+        },
+    )
+    .map_err(|_| DeblockError::SampleFilter)?;
+    if width == 0 {
+        return Ok(());
+    }
+    let eff_neg = width.min(max_neg);
+    let eff_pos = width.min(max_pos);
+    let params = DeblockSampleFilter {
+        boundary: GATHER_HALF,
+        q_thr,
+        max_width_neg: eff_neg,
+        max_width_pos: eff_pos,
+        q_thresh_mult: Q_THRESH_MULTS[eff_neg.max(eff_pos) - 1],
+        w_mult_neg: W_MULT[eff_neg - 1],
+        w_mult_pos: W_MULT[eff_pos - 1],
+        prev_lossless: false,
+        curr_lossless: false,
+        bit_depth,
+    };
+    for lane in 0..lanes {
+        let (lx, ly) = (x + dy * lane, y + dx * lane);
+        let mut line = gather(ctx, lx, ly);
+        deblock_sample_filter(&mut line, &params).map_err(|_| DeblockError::SampleFilter)?;
+        for off in -(eff_neg as isize)..(eff_pos as isize) {
+            let fx = lx as isize + off * dx as isize;
+            let fy = ly as isize + off * dy as isize;
+            if fx >= 0
+                && fy >= ctx.y_origin as isize
+                && (fx as usize) < ctx.width
+                && (fy as usize) < ctx.height
+            {
+                ctx.samples[(fy as usize - ctx.y_origin) * ctx.stride + fx as usize] =
+                    line[(GATHER_HALF as isize + off) as usize];
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Filters the TIP unit edges of one 4:2:0 plane edge by edge, in the old
 /// order: each row of 4-line vertical edges, then each column of 4-column
@@ -16,7 +98,7 @@ fn per_edge_tip_plane<T: ReconSample>(
     let sub = usize::from(plane != 0);
     let unit = luma_unit_size >> sub;
     let (q_thr, side) = adaptive_strength(200, bit_depth);
-    with_plane_ctx(ws, plane_index_to_id(plane), |ctx| {
+    with_plane_ctx(ws, [PlaneId::Y, PlaneId::U, PlaneId::V][plane], |ctx| {
         let (width, height) = (ctx.width, ctx.height);
         let max_widths = deblock_filter_max_width(unit, plane != 0, false);
         for y in (0..height).step_by(MI_SIZE) {
@@ -66,7 +148,10 @@ fn tip_runs_match_per_edge_filter<T: ReconSample>(bit_depth: BitDepth) {
         ws
     };
     let samples = |ws: &CurrentFrameWorkspace<T>, plane| -> Vec<u16> {
-        let samples = ws.plane(plane_index_to_id(plane)).unwrap().samples();
+        let samples = ws
+            .plane([PlaneId::Y, PlaneId::U, PlaneId::V][plane])
+            .unwrap()
+            .samples();
         samples.iter().map(|&sample| sample.to_u16()).collect()
     };
     for (width, height) in [(64, 48), (46, 38), (40, 6), (6, 40)] {

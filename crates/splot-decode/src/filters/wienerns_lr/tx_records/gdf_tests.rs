@@ -10,7 +10,7 @@ use crate::bitstream::tile_payload::{
 
 #[test]
 fn gdf_state_inactive_unvisited_read_and_tile_merge() {
-    let inactive = GdfState::inactive();
+    let inactive = GdfState::default();
     assert!(!inactive.active && inactive.into_grid().unwrap().is_none());
 
     let unvisited = GdfState {

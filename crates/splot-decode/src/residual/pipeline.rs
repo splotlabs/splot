@@ -3,7 +3,7 @@
 
 //! Runtime residual transform dispatch.
 
-use splot_recon::{DpcmDirection, IntraCardinalDirection, IntraSmoothMode, PlaneId};
+use splot_recon::{DpcmDirection, IntraSmoothMode, PlaneId};
 
 use crate::bitstream::tile_payload::{CflParams, LumaPalette, SupportedChromaMode};
 use crate::tile::block_context::{BlockRect, FrameTileCtx, TxShape};
@@ -27,9 +27,7 @@ pub(crate) use plane_execution::{
     ParsedGeneralIntraResidual, ResidualParseError, ResidualPlaneArena,
 };
 #[cfg(test)]
-use plane_execution::{
-    ParsedResidualPlane, ParsedResidualPlaneKind, ParsedTransformUnit, chroma_angle_delta_uv,
-};
+use plane_execution::{ParsedResidualPlane, ParsedResidualPlaneKind, ParsedTransformUnit};
 #[cfg(test)]
 use splot_core::tables::conversion::TX_WIDTH_LOG2;
 pub(crate) use transform_units::tx_size_log2;
@@ -47,6 +45,14 @@ pub struct GeneralIntraResidualPlan {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LumaMrlPlan {
+    pub mrl_index: u8,
+    pub above_mrl_index: u8,
+    pub is_sb_boundary: bool,
+    pub secondary_mrl: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RectLumaPlan {
     Palette {
         palette: LumaPalette,
@@ -60,50 +66,9 @@ pub enum RectLumaPlan {
         transpose: bool,
         use_tcq: bool,
     },
-    Middle {
+    Directional {
         p_angle: u16,
-        use_tcq: bool,
-    },
-    MiddleMrl {
-        p_angle: u16,
-        mrl_index: u8,
-        above_mrl_index: u8,
-        is_sb_boundary: bool,
-        secondary_mrl: bool,
-        use_tcq: bool,
-    },
-    OneSidedAboveMrl {
-        p_angle: u16,
-        mrl_index: u8,
-        above_mrl_index: u8,
-        secondary_mrl: bool,
-        use_tcq: bool,
-    },
-    OneSidedLeftMrl {
-        p_angle: u16,
-        mrl_index: u8,
-        above_mrl_index: u8,
-        is_sb_boundary: bool,
-        secondary_mrl: bool,
-        use_tcq: bool,
-    },
-    CardinalMrl {
-        direction: IntraCardinalDirection,
-        mrl_index: u8,
-        above_mrl_index: u8,
-        secondary_mrl: bool,
-        use_tcq: bool,
-    },
-    OneSidedAbove {
-        p_angle: u16,
-        use_tcq: bool,
-    },
-    OneSidedLeft {
-        p_angle: u16,
-        use_tcq: bool,
-    },
-    Cardinal {
-        direction: IntraCardinalDirection,
+        mrl: Option<LumaMrlPlan>,
         use_tcq: bool,
     },
     Paeth {

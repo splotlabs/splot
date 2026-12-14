@@ -1,52 +1,36 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! First-block, DIP, and Paeth intra entries with their edge helpers.
+//! DIP and Paeth intra entries with their edge helpers.
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, IntraBlockFrame, IntraDipEdges, IntraPaethEdges,
-    IntraRectBlockSize, PlaneId, ReconSample, predict_intra_dip_rect_into_with,
-    predict_intra_paeth_rect_into_with,
+    BitDepth, CurrentFrameWorkspace, IntraBlockFrame, IntraDipEdges, IntraPaethEdges, PlaneId,
+    ReconSample, predict_intra_dip_rect_into_with, predict_intra_paeth_rect_into_with,
 };
 
 use super::one_sided::{gather_column_clamped, gather_row_clamped};
 use super::sink::{
-    IntraEdgeAvailability, invalid_directional_edge_state, noneighbour_above, noneighbour_corner,
-    noneighbour_left, predict_intra_block,
+    IntraEdgeAvailability, IntraTarget, add_residual_if_nonzero, invalid_directional_edge_state,
+    noneighbour_above, noneighbour_corner, noneighbour_left, predict_intra_block,
 };
-use crate::bitstream::tile_payload::{
-    CoeffBlock, GeneralIntraResidualError, LumaTransformTypeContext,
-    add_general_intra_coeff_block_residual_in_place_with,
-};
+use crate::bitstream::tile_payload::{CoeffBlock, GeneralIntraResidualError};
 
 const MI_SIZE: usize = 4;
 const MAX_DIP_EDGE_SAMPLES: usize = 80;
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_luma_dip_rect_block_into<T: ReconSample>(
+pub(crate) fn reconstruct_luma_dip_block<T: ReconSample>(
     backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
+    t: IntraTarget,
     dip_mode: u8,
     dip_transpose: bool,
-    x: usize,
-    y: usize,
-    log2_width: u32,
-    log2_height: u32,
-    qindex: u32,
-    use_tcq: bool,
-    num4_above_right: usize,
-    num4_below_left: usize,
-    luma_context: LumaTransformTypeContext,
+    (num4_above_right, num4_below_left): (usize, usize),
     availability: IntraEdgeAvailability,
 ) -> core::result::Result<(), GeneralIntraResidualError> {
-    let bit_depth = workspace.info().bit_depth();
-    let width = 1usize << log2_width;
-    let height = 1usize << log2_height;
-    let log2_w = u8::try_from(log2_width).unwrap_or(u8::MAX);
-    let log2_h = u8::try_from(log2_height).unwrap_or(u8::MAX);
-    let block_size = IntraRectBlockSize::new(log2_w, log2_h)?;
+    let (width, height) = (t.size.width(), t.size.height());
     let mut above_buf = [T::default(); MAX_DIP_EDGE_SAMPLES];
     let mut left_buf = [T::default(); MAX_DIP_EDGE_SAMPLES];
     let (above_len, left_len) = (width + (width >> 2), height + (height >> 2));
@@ -54,12 +38,12 @@ pub(crate) fn reconstruct_general_intra_luma_dip_rect_block_into<T: ReconSample>
         (width + num4_above_right * MI_SIZE).min(above_len),
         (height + num4_below_left * MI_SIZE).min(left_len),
     );
-    let in_frame = workspace.with_intra_block_frame(PlaneId::Y, x, y, block_size, |frame| {
+    let in_frame = workspace.with_intra_block_frame(PlaneId::Y, t.x, t.y, t.size, |frame| {
         let Some((left, top_left)) = gather_dip_edges(
             frame,
             availability,
             readable,
-            bit_depth,
+            t.bit_depth,
             [&mut above_buf[..above_len], &mut left_buf[..left_len]],
         ) else {
             return Ok(false);
@@ -71,8 +55,8 @@ pub(crate) fn reconstruct_general_intra_luma_dip_rect_block_into<T: ReconSample>
         };
         predict_intra_dip_rect_into_with(
             backend,
-            bit_depth,
-            block_size,
+            t.bit_depth,
+            t.size,
             usize::from(dip_mode),
             dip_transpose,
             IntraDipEdges::new(&left_buf[..left], above, top_left),
@@ -82,42 +66,23 @@ pub(crate) fn reconstruct_general_intra_luma_dip_rect_block_into<T: ReconSample>
         Ok::<_, GeneralIntraResidualError>(true)
     })?;
     if in_frame == Some(true) {
-        if block.eob != 0 {
-            add_general_intra_coeff_block_residual_in_place_with(
-                backend,
-                workspace,
-                block,
-                PlaneId::Y,
-                x,
-                y,
-                block_size,
-                qindex,
-                use_tcq,
-                Some(luma_context),
-                None,
-                bit_depth,
-            )?;
-        }
-        return Ok(());
+        return add_residual_if_nonzero(backend, workspace, block, t);
     }
     let (left, above, top_left) = dip_reference_edges(
         workspace,
-        x,
-        y,
-        width,
-        height,
-        num4_above_right,
-        num4_below_left,
+        (t.x, t.y),
+        (width, height),
+        (num4_above_right, num4_below_left),
         availability,
-        bit_depth,
+        t.bit_depth,
         &mut above_buf,
         &mut left_buf,
     )?;
-    let predict = |output: &mut [T], stride: usize| {
+    predict_intra_block(backend, workspace, block, t, |output, stride| {
         predict_intra_dip_rect_into_with(
             backend,
-            bit_depth,
-            block_size,
+            t.bit_depth,
+            t.size,
             usize::from(dip_mode),
             dip_transpose,
             IntraDipEdges::new(left, above, top_left),
@@ -125,58 +90,60 @@ pub(crate) fn reconstruct_general_intra_luma_dip_rect_block_into<T: ReconSample>
             stride,
         )
         .map_err(Into::into)
-    };
-    predict_intra_block(
-        backend,
-        workspace,
-        block,
-        PlaneId::Y,
-        x,
-        y,
-        block_size,
-        qindex,
-        use_tcq,
-        Some(luma_context),
-        None,
-        bit_depth,
-        predict,
-    )
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
 fn dip_reference_edges<'a, T: ReconSample>(
     workspace: &CurrentFrameWorkspace<T>,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-    num4_above_right: usize,
-    num4_below_left: usize,
+    (x, y): (usize, usize),
+    (width, height): (usize, usize),
+    (num4_above_right, num4_below_left): (usize, usize),
     availability: IntraEdgeAvailability,
     bit_depth: BitDepth,
     above_buf: &'a mut [T; MAX_DIP_EDGE_SAMPLES],
     left_buf: &'a mut [T; MAX_DIP_EDGE_SAMPLES],
 ) -> core::result::Result<(&'a [T], &'a [T], T), GeneralIntraResidualError> {
-    let above_len = width + (width >> 2);
-    let left_len = height + (height >> 2);
-    let (above_row, left_col) = neighbour_origin(availability, x, y)?;
+    let (above_len, left_len) = (width + (width >> 2), height + (height >> 2));
+    let resolve = |avail: bool, coord: usize| {
+        if avail {
+            coord.checked_sub(1).map(Some)
+        } else {
+            Some(None)
+        }
+    };
+    let (above_row, left_col) = resolve(availability.above, y)
+        .zip(resolve(availability.left, x))
+        .ok_or_else(invalid_directional_edge_state)?;
+    let storage = workspace.plane(PlaneId::Y)?.storage_size();
+    let collect =
+        |above: bool, out: &mut [T]| -> core::result::Result<(), GeneralIntraResidualError> {
+            let (fixed, storage_len, start, init_len, extra) = if above {
+                (above_row, storage.width(), x, width, num4_above_right)
+            } else {
+                (left_col, storage.height(), y, height, num4_below_left)
+            };
+            let fixed = fixed.ok_or_else(invalid_directional_edge_state)?;
+            let readable = init_len.saturating_add(extra * MI_SIZE).min(out.len());
+            let limit = start
+                .checked_add(readable)
+                .and_then(|end| end.min(storage_len).checked_sub(1))
+                .filter(|&limit| limit >= start)
+                .ok_or_else(invalid_directional_edge_state)?;
+            if above {
+                gather_row_clamped(workspace, PlaneId::Y, (start, fixed), limit, out)?;
+            } else {
+                gather_column_clamped(workspace, PlaneId::Y, (fixed, start), limit, out)?;
+            }
+            Ok(())
+        };
     let above_slice = above_buf
         .get_mut(..above_len)
         .ok_or_else(invalid_directional_edge_state)?;
     if availability.above {
-        collect_available_dip_edge(
-            workspace,
-            DipEdge::Above,
-            x,
-            y,
-            width,
-            above_len,
-            num4_above_right,
-            above_slice,
-        )?;
+        collect(true, above_slice)?;
     } else if let Some(left_col) = left_col {
-        let seed = workspace.reconstructed_sample(PlaneId::Y, left_col, y)?;
-        above_slice.fill(seed);
+        above_slice.fill(workspace.reconstructed_sample(PlaneId::Y, left_col, y)?);
     } else {
         above_slice.fill(noneighbour_above::<T>(bit_depth));
     }
@@ -184,28 +151,16 @@ fn dip_reference_edges<'a, T: ReconSample>(
         .get_mut(..left_len)
         .ok_or_else(invalid_directional_edge_state)?;
     if availability.left {
-        collect_available_dip_edge(
-            workspace,
-            DipEdge::Left,
-            x,
-            y,
-            height,
-            left_len,
-            num4_below_left,
-            left_slice,
-        )?;
+        collect(false, left_slice)?;
     } else if let Some(above_row) = above_row {
-        let seed = workspace.reconstructed_sample(PlaneId::Y, x, above_row)?;
-        left_slice.fill(seed);
+        left_slice.fill(workspace.reconstructed_sample(PlaneId::Y, x, above_row)?);
     } else {
         left_slice.fill(noneighbour_left::<T>(bit_depth));
     }
     let top_left = match (above_row, left_col) {
-        (Some(above_row), Some(left_col)) => {
-            workspace.reconstructed_sample(PlaneId::Y, left_col, above_row)?
-        }
-        (Some(above_row), None) => workspace.reconstructed_sample(PlaneId::Y, x, above_row)?,
-        (None, Some(left_col)) => workspace.reconstructed_sample(PlaneId::Y, left_col, y)?,
+        (Some(ar), Some(lc)) => workspace.reconstructed_sample(PlaneId::Y, lc, ar)?,
+        (Some(ar), None) => workspace.reconstructed_sample(PlaneId::Y, x, ar)?,
+        (None, Some(lc)) => workspace.reconstructed_sample(PlaneId::Y, lc, y)?,
         (None, None) => noneighbour_corner::<T>(bit_depth),
     };
     Ok((left_slice, above_slice, top_left))
@@ -235,8 +190,7 @@ fn gather_dip_edges<T: ReconSample>(
         }
         (copied, Some(left[0]))
     } else {
-        let fill = first_above.unwrap_or_else(|| noneighbour_left::<T>(bit_depth));
-        left.fill(fill);
+        left.fill(first_above.unwrap_or_else(|| noneighbour_left::<T>(bit_depth)));
         (left.len(), None)
     };
     if !availability.above {
@@ -250,153 +204,80 @@ fn gather_dip_edges<T: ReconSample>(
     Some((left_len, top_left))
 }
 
-#[derive(Clone, Copy)]
-enum DipEdge {
-    Above,
-    Left,
-}
-
-#[expect(clippy::too_many_arguments)]
-fn collect_available_dip_edge<T: ReconSample>(
-    workspace: &CurrentFrameWorkspace<T>,
-    direction: DipEdge,
-    x: usize,
-    y: usize,
-    initial_len: usize,
-    edge_len: usize,
-    extra_units: usize,
-    out: &mut [T],
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let fixed = match direction {
-        DipEdge::Above => y,
-        DipEdge::Left => x,
+pub(crate) fn synth_edge<'a, T: ReconSample>(
+    primary: Option<&'a [T]>,
+    fallback: Option<&[T]>,
+    default_fill: T,
+    len: usize,
+    synth: &'a mut [T; 128],
+) -> core::result::Result<&'a [T], GeneralIntraResidualError> {
+    if let Some(edge) = primary {
+        return edge
+            .get(..len)
+            .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState);
     }
-    .checked_sub(1)
-    .ok_or_else(invalid_directional_edge_state)?;
-    let storage_size = workspace.plane(PlaneId::Y)?.storage_size();
-    let storage_len = match direction {
-        DipEdge::Above => storage_size.width(),
-        DipEdge::Left => storage_size.height(),
-    };
-    let start = match direction {
-        DipEdge::Above => x,
-        DipEdge::Left => y,
-    };
-    let readable = initial_len
-        .saturating_add(extra_units.saturating_mul(MI_SIZE))
-        .min(edge_len);
-    let Some(limit) = start
-        .checked_add(readable)
-        .and_then(|end| end.min(storage_len).checked_sub(1))
-        .filter(|&limit| limit >= start)
-    else {
-        return Err(invalid_directional_edge_state());
-    };
-    match direction {
-        DipEdge::Above => gather_row_clamped(workspace, PlaneId::Y, (start, fixed), limit, out),
-        DipEdge::Left => gather_column_clamped(workspace, PlaneId::Y, (fixed, start), limit, out),
-    }?;
-    Ok(())
+    let fill = fallback
+        .and_then(|e| e.first().copied())
+        .unwrap_or(default_fill);
+    synth[..len.min(128)].fill(fill);
+    synth
+        .get(..len)
+        .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState)
 }
 
-fn neighbour_origin(
-    availability: IntraEdgeAvailability,
-    x: usize,
-    y: usize,
-) -> core::result::Result<(Option<usize>, Option<usize>), GeneralIntraResidualError> {
-    let resolve = |available: bool, coord: usize| {
-        if available {
-            coord.checked_sub(1).map(Some)
-        } else {
-            Some(None)
-        }
-    };
-    resolve(availability.above, y)
-        .zip(resolve(availability.left, x))
-        .ok_or_else(invalid_directional_edge_state)
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_luma_paeth_neighbour_block_into<T: ReconSample>(
+pub(crate) fn reconstruct_paeth_block<T: ReconSample>(
     backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    log2_width: u32,
-    log2_height: u32,
-    qindex: u32,
-    use_tcq: bool,
+    t: IntraTarget,
     availability: IntraEdgeAvailability,
 ) -> core::result::Result<(), GeneralIntraResidualError> {
-    let bit_depth = workspace.info().bit_depth();
-    let width = 1usize << log2_width;
-    let height = 1usize << log2_height;
-    let log2_w = u8::try_from(log2_width).unwrap_or(u8::MAX);
-    let log2_h = u8::try_from(log2_height).unwrap_or(u8::MAX);
-    let block_size = IntraRectBlockSize::new(log2_w, log2_h)?;
+    let (width, height) = (t.size.width(), t.size.height());
     let mut edges = splot_recon::CurrentFrameIntraEdges::default();
-    workspace.intra_dc_edges_for_rect_into(plane_id, x, y, block_size, &mut edges)?;
+    workspace.intra_dc_edges_for_rect_into(t.plane_id, t.x, t.y, t.size, &mut edges)?;
     let above_samples = availability.above.then(|| edges.above_samples()).flatten();
     let left_samples = availability.left.then(|| edges.left_samples()).flatten();
-
-    let above_synth;
-    let above = if let Some(a) = above_samples {
-        a.get(..width)
-            .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState)?
-    } else {
-        let fill = left_samples
-            .and_then(|l| l.first().copied())
-            .unwrap_or_else(|| noneighbour_above::<T>(bit_depth));
-        above_synth = [fill; 128];
-        above_synth
-            .get(..width)
-            .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState)?
-    };
-    let left_synth;
-    let left = if let Some(l) = left_samples {
-        l.get(..height)
-            .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState)?
-    } else {
-        let fill = above_samples
-            .and_then(|a| a.first().copied())
-            .unwrap_or_else(|| noneighbour_left::<T>(bit_depth));
-        left_synth = [fill; 128];
-        left_synth
-            .get(..height)
-            .ok_or(GeneralIntraResidualError::InvalidDirectionalEdgeState)?
-    };
+    let (mut above_synth, mut left_synth) = ([T::default(); 128], [T::default(); 128]);
+    let above = synth_edge(
+        above_samples,
+        left_samples,
+        noneighbour_above(t.bit_depth),
+        width,
+        &mut above_synth,
+    )?;
+    let left = synth_edge(
+        left_samples,
+        above_samples,
+        noneighbour_left(t.bit_depth),
+        height,
+        &mut left_synth,
+    )?;
     let top_left = match (above_samples, left_samples) {
         (Some(_), Some(_)) => {
-            let (Some(corner_x), Some(corner_y)) = (x.checked_sub(1), y.checked_sub(1)) else {
+            let (Some(cx), Some(cy)) = (t.x.checked_sub(1), t.y.checked_sub(1)) else {
                 return Err(GeneralIntraResidualError::InvalidDirectionalEdgeState);
             };
-            workspace.reconstructed_sample(plane_id, corner_x, corner_y)?
+            workspace.reconstructed_sample(t.plane_id, cx, cy)?
         }
         (Some(edge), None) | (None, Some(edge)) => edge
             .first()
             .copied()
-            .unwrap_or_else(|| noneighbour_corner(bit_depth)),
-        (None, None) => noneighbour_corner(bit_depth),
+            .unwrap_or_else(|| noneighbour_corner(t.bit_depth)),
+        (None, None) => noneighbour_corner(t.bit_depth),
     };
     let kernels = workspace.kernels();
-    let predict = |output: &mut [T], stride: usize| {
+    predict_intra_block(backend, workspace, block, t, |output, stride| {
         predict_intra_paeth_rect_into_with(
             backend,
             kernels,
-            bit_depth,
-            block_size,
+            t.bit_depth,
+            t.size,
             IntraPaethEdges::new(left, above, top_left),
             output,
             stride,
         )
         .map_err(Into::into)
-    };
-    predict_intra_block(
-        backend, workspace, block, plane_id, x, y, block_size, qindex, use_tcq, None, None,
-        bit_depth, predict,
-    )
+    })
 }
 
 #[cfg(test)]
@@ -404,9 +285,6 @@ mod tests {
     use super::*;
     use splot_recon::PixelFormat;
 
-    /// The gathered DIP edge must equal the per-sample read of every readable
-    /// position inside the storage, extended with the last one, and must fail
-    /// when no position is readable.
     #[test]
     fn available_dip_edge_matches_the_per_sample_reads() {
         let (width, height) = (24, 20);
@@ -418,56 +296,64 @@ mod tests {
         )
         .unwrap();
         for row in 0..height {
-            for column in 0..width {
-                ws.set_reconstructed_sample(PlaneId::Y, column, row, (row * 40 + column) as u16)
+            for col in 0..width {
+                ws.set_reconstructed_sample(PlaneId::Y, col, row, (row * 40 + col) as u16)
                     .unwrap();
             }
         }
-        for direction in [DipEdge::Above, DipEdge::Left] {
-            for (start, initial_len, edge_len, extra_units) in [
-                (4, 4, 5, 0),
-                (4, 8, 10, 1),
-                (16, 8, 10, 4),
-                (19, 4, 5, 3),
-                (23, 4, 5, 3),
-                (24, 4, 5, 0),
-                (8, 0, 5, 0),
-            ] {
-                let (x, y) = match direction {
-                    DipEdge::Above => (start, 3),
-                    DipEdge::Left => (3, start),
-                };
-                let storage_len = match direction {
-                    DipEdge::Above => width,
-                    DipEdge::Left => height,
-                };
-                let readable = (initial_len + extra_units * MI_SIZE).min(edge_len);
-                let reads: Vec<u16> = (start..(start + readable).min(storage_len))
-                    .map(|at| match direction {
-                        DipEdge::Above => ws.reconstructed_sample(PlaneId::Y, at, 2).unwrap(),
-                        DipEdge::Left => ws.reconstructed_sample(PlaneId::Y, 2, at).unwrap(),
-                    })
-                    .collect();
-                let mut out = vec![u16::MAX; edge_len];
-                let gathered = collect_available_dip_edge(
-                    &ws,
-                    direction,
-                    x,
-                    y,
-                    initial_len,
-                    edge_len,
-                    extra_units,
-                    &mut out,
-                );
-                let Some(&last) = reads.last() else {
-                    assert!(gathered.is_err(), "start {start} readable {readable}");
-                    continue;
-                };
-                let mut expected = reads.clone();
-                expected.resize(edge_len, last);
-                assert!(gathered.is_ok());
-                assert_eq!(out.as_slice(), expected.as_slice());
-            }
+        for (x, y, w, h, ar, bl) in [
+            (4, 3, 4, 4, 0, 0),
+            (4, 3, 8, 4, 1, 0),
+            (16, 3, 8, 4, 4, 0),
+            (19, 3, 4, 4, 3, 0),
+            (3, 16, 4, 4, 0, 3),
+        ] {
+            let mut above_buf = [u16::MAX; MAX_DIP_EDGE_SAMPLES];
+            let mut left_buf = [u16::MAX; MAX_DIP_EDGE_SAMPLES];
+            let (left, above, tl) = dip_reference_edges(
+                &ws,
+                (x, y),
+                (w, h),
+                (ar, bl),
+                IntraEdgeAvailability::new(true, true),
+                BitDepth::Ten,
+                &mut above_buf,
+                &mut left_buf,
+            )
+            .unwrap();
+            assert_eq!(
+                tl,
+                ws.reconstructed_sample(PlaneId::Y, x - 1, y - 1).unwrap()
+            );
+            let above_len = w + (w >> 2);
+            let above_rd = (w + ar * MI_SIZE).min(above_len);
+            let mut exp_a: Vec<u16> = (x..(x + above_rd).min(width))
+                .map(|c| ws.reconstructed_sample(PlaneId::Y, c, y - 1).unwrap())
+                .collect();
+            exp_a.resize(above_len, *exp_a.last().unwrap());
+            assert_eq!(above, exp_a);
+            let left_len = h + (h >> 2);
+            let left_rd = (h + bl * MI_SIZE).min(left_len);
+            let mut exp_l: Vec<u16> = (y..(y + left_rd).min(height))
+                .map(|r| ws.reconstructed_sample(PlaneId::Y, x - 1, r).unwrap())
+                .collect();
+            exp_l.resize(left_len, *exp_l.last().unwrap());
+            assert_eq!(left, exp_l);
         }
+        let mut above_buf = [0u16; MAX_DIP_EDGE_SAMPLES];
+        let mut left_buf = [0u16; MAX_DIP_EDGE_SAMPLES];
+        assert!(
+            dip_reference_edges(
+                &ws,
+                (width, 3),
+                (4, 4),
+                (0, 0),
+                IntraEdgeAvailability::new(true, true),
+                BitDepth::Ten,
+                &mut above_buf,
+                &mut left_buf,
+            )
+            .is_err()
+        );
     }
 }

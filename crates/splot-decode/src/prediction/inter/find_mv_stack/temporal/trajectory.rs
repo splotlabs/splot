@@ -31,11 +31,11 @@ impl PackedTrajectoryMv {
         col: 0,
     };
 
-    fn new(mv: MotionVector) -> Self {
-        let mv = clamp_mv(mv);
+    #[inline]
+    fn pack_mv(mv: MotionVector) -> Self {
         Self {
-            row: mv.row as i16,
-            col: mv.col as i16,
+            row: mv.row.clamp(-REFMVS_LIMIT, REFMVS_LIMIT) as i16,
+            col: mv.col.clamp(-REFMVS_LIMIT, REFMVS_LIMIT) as i16,
         }
     }
 
@@ -147,12 +147,12 @@ impl TrajectoryMotionField {
         if let Some(index) = temporal_grid_index(self.width8, self.height8, y8, x8)
             && let Some(cell) = self.cells.get_mut(index)
         {
-            *cell = PackedTrajectoryMv::new(mv);
+            *cell = PackedTrajectoryMv::pack_mv(mv);
         }
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct TrajectoryState {
     pub(super) cells: Vec<PackedTrajectoryMv>,
     pub(super) reference_count: usize,
@@ -170,15 +170,7 @@ impl TrajectoryState {
         step: usize,
         unit_size8: usize,
     ) -> Option<Self> {
-        let mut state = Self {
-            cells: Vec::new(),
-            reference_count,
-            scratch: OwnedTrajectoryScratch::default(),
-            step,
-            unit_size8,
-            width8: 0,
-            height8: 0,
-        };
+        let mut state = Self::default();
         state.reset(mi_dimensions, reference_count, step, unit_size8)?;
         Some(state)
     }
@@ -197,7 +189,7 @@ impl TrajectoryState {
         if let Some(index) = temporal_grid_index(self.width8, self.height8, y8, x8)
             && let Some(slot) = self.cells.get_mut(index * self.reference_count + reference)
         {
-            *slot = PackedTrajectoryMv::new(mv);
+            *slot = PackedTrajectoryMv::pack_mv(mv);
         }
     }
 
@@ -328,6 +320,15 @@ impl TrajectoryState {
     }
 }
 
+#[inline]
+fn recip63(d: usize) -> u64 {
+    if d <= 1 {
+        1u64 << 63
+    } else {
+        ((1u128 << 63) / d as u128 + 1) as u64
+    }
+}
+
 pub(super) struct TrajectoryBand<'a> {
     fields: &'a mut [PackedTrajectoryMv],
     reference_count: usize,
@@ -341,6 +342,7 @@ pub(super) struct TrajectoryBand<'a> {
     unit_mask: usize,
     unit_shift: u32,
     width8: usize,
+    width8_recip63: u64,
     height8: usize,
 }
 
@@ -394,6 +396,7 @@ impl<'a> TrajectoryGrids<'a> {
             unit_mask: self.unit_size8 - 1,
             unit_shift: self.unit_size8.trailing_zeros(),
             width8: self.width8,
+            width8_recip63: recip63(self.width8),
             height8: self.height8,
         })
     }
@@ -487,13 +490,6 @@ impl GridRows {
             .and_then(PackedTrajectoryMv::unpack)
     }
 
-    fn same_unit(self, a: usize, b: usize) -> bool {
-        let unit = self.unit_size8;
-        debug_assert!(unit.is_power_of_two());
-        let shift = unit.trailing_zeros();
-        (a >> shift) == (b >> shift)
-    }
-
     fn cell(
         self,
         cells: &[PackedTrajectoryMv],
@@ -509,24 +505,26 @@ impl GridRows {
         if y8 >= self.row_end || x8 >= self.width8 {
             return None;
         }
+        let shift = self.unit_size8.trailing_zeros();
         let (y8, x8) = (y8 - dy, x8 - dx);
         let mut sum = self.stored(cells, reference, y8, x8)?;
         let mut count = 1;
-        for (source_y, source_x, enabled) in [
+        for (sy, sx, enabled) in [
             (y8, x8 + 2, dx > 0),
             (y8 + 2, x8, dy > 0),
             (y8 + 2, x8 + 2, dy & dx > 0),
         ] {
             if enabled
-                && self.same_unit(source_y, y8)
-                && self.same_unit(source_x, x8)
-                && let Some(mv) = self.stored(cells, reference, source_y, source_x)
+                && (sy >> shift) == (y8 >> shift)
+                && (sx >> shift) == (x8 >> shift)
+                && let Some(mv) = self.stored(cells, reference, sy, sx)
             {
-                sum = add_mv(sum, mv);
+                sum.row += mv.row;
+                sum.col += mv.col;
                 count += 1;
             }
         }
-        PackedTrajectoryMv::new(MotionVector {
+        PackedTrajectoryMv::pack_mv(MotionVector {
             row: average(sum.row, count),
             col: average(sum.col, count),
         })
@@ -547,32 +545,27 @@ impl<'s> OwnedTrajectoryBand<'s> {
         fields: Option<OwnedTrajectoryFields>,
         scratch: &'s mut OwnedTrajectoryScratch,
     ) -> crate::Result<Self> {
+        let err = || crate::DecodeHeaderStateError::InvalidInterTemporalMotionState;
         if reference_count > MAX_TRAJECTORY_REFERENCES {
-            return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
+            return Err(err().into());
         }
-        let cell_count = width8
-            .checked_mul(row_count)
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        let total_cells = cell_count
-            .checked_mul(reference_count)
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        let allocation = || {
+        let cell_count = width8.checked_mul(row_count).ok_or_else(err)?;
+        let total_cells = cell_count.checked_mul(reference_count).ok_or_else(err)?;
+        let alloc = || {
             crate::DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed {
                 plane: splot_recon::PlaneId::Y,
                 context: "inter temporal trajectory band",
             })
         };
         let mut fields = fields
-            .map(|mut fields| core::mem::take(&mut fields.cells))
+            .map(|mut f| core::mem::take(&mut f.cells))
             .unwrap_or_default();
         fields.clear();
-        fields
-            .try_reserve_exact(total_cells)
-            .map_err(|_| allocation())?;
+        fields.try_reserve_exact(total_cells).map_err(|_| alloc())?;
         fields.resize(total_cells, PackedTrajectoryMv::INVALID);
         scratch
             .reset(cell_count, reference_count)
-            .ok_or_else(allocation)?;
+            .ok_or_else(alloc)?;
         Ok(Self {
             fields,
             scratch,
@@ -588,7 +581,6 @@ impl<'s> OwnedTrajectoryBand<'s> {
     }
 
     pub(super) fn as_band(&mut self) -> TrajectoryBand<'_> {
-        let unit_mask = self.unit_size8 - 1;
         let total = self
             .cells_per_reference
             .saturating_mul(self.reference_count)
@@ -603,9 +595,10 @@ impl<'s> OwnedTrajectoryBand<'s> {
             step: self.step,
             step_mask: self.step - 1,
             unit_size8: self.unit_size8,
-            unit_mask,
+            unit_mask: self.unit_size8 - 1,
             unit_shift: self.unit_size8.trailing_zeros(),
             width8: self.width8,
+            width8_recip63: recip63(self.width8),
             height8: self.height8,
         }
     }
@@ -671,6 +664,8 @@ impl TrajectoryBand<'_> {
         }
     }
 
+    #[expect(clippy::inline_always, reason = "hot trajectory lookup")]
+    #[inline(always)]
     fn positions_at_slot(&self, slot: usize) -> Option<&TrajectoryPositions> {
         let slots = self.positions.get(slot)?;
         (slots.epoch() == self.epoch).then_some(slots)
@@ -686,6 +681,8 @@ impl TrajectoryBand<'_> {
         self.positions_at_slot(self.position_slot(reference, self.band_index(at.0, at.1)?)?)
     }
 
+    #[expect(clippy::inline_always, reason = "hot trajectory MV lookup")]
+    #[inline(always)]
     fn trajectory_mv(&self, reference: usize, index: usize) -> Option<MotionVector> {
         debug_assert!(reference < self.reference_count);
         self.fields
@@ -694,6 +691,8 @@ impl TrajectoryBand<'_> {
             .and_then(PackedTrajectoryMv::unpack)
     }
 
+    #[expect(clippy::inline_always, reason = "hot trajectory position update")]
+    #[inline(always)]
     fn set_position_slot(&mut self, slot: usize, phase: usize, index: u32) {
         let epoch = self.epoch;
         if let Some(cell) = self.positions.get_mut(slot) {
@@ -722,18 +721,6 @@ impl TrajectoryBand<'_> {
         }
     }
 
-    fn phase(&self, x8: usize) -> usize {
-        (x8 >> self.unit_shift) % 3
-    }
-
-    fn unit_base(&self, value: usize) -> usize {
-        value & !self.unit_mask
-    }
-
-    fn round_step(&self, value: usize) -> usize {
-        value & !self.step_mask
-    }
-
     fn col_offset8(&self) -> usize {
         if self.step == 1 {
             self.unit_size8 / 2
@@ -743,43 +730,38 @@ impl TrajectoryBand<'_> {
     }
 
     fn position_bounds(&self, base: Position) -> (usize, usize, usize, usize) {
-        let base_y = self.unit_base(base.0);
-        let base_x = self.unit_base(base.1);
-        let col_offset = self.col_offset8();
+        let (y, x, col_off) = (
+            base.0 & !self.unit_mask,
+            base.1 & !self.unit_mask,
+            self.col_offset8(),
+        );
         (
-            base_y,
-            base_y + self.unit_size8,
-            base_x.saturating_sub(col_offset),
-            base_x + self.unit_size8 + col_offset,
+            y,
+            y + self.unit_size8,
+            x.saturating_sub(col_off),
+            x + self.unit_size8 + col_off,
         )
-    }
-
-    fn position_allowed(
-        candidate: Position,
-        (min_y, max_y, min_x, max_x): (usize, usize, usize, usize),
-    ) -> bool {
-        candidate.0 >= min_y && candidate.0 < max_y && candidate.1 >= min_x && candidate.1 < max_x
     }
 
     fn sampled_position(&self, y8: usize, x8: usize, mv: MotionVector) -> Option<(usize, usize)> {
         let y8 = project_no_constraint(y8, mv.row, self.height8)?;
         let x8 = project_no_constraint(x8, mv.col, self.width8)?;
-        Some((self.round_step(y8), self.round_step(x8)))
+        Some((y8 & !self.step_mask, x8 & !self.step_mask))
     }
 
     fn set_field_at(&mut self, reference: usize, index: usize, mv: MotionVector) -> MotionVector {
         debug_assert!(reference < self.reference_count);
-        let mv = clamp_mv(mv);
+        let packed = PackedTrajectoryMv::pack_mv(mv);
         if let Some(slot) = self
             .fields
             .get_mut(index * self.reference_count + reference)
         {
-            *slot = PackedTrajectoryMv {
-                row: mv.row as i16,
-                col: mv.col as i16,
-            };
+            *slot = packed;
         }
-        mv
+        MotionVector {
+            row: i32::from(packed.row),
+            col: i32::from(packed.col),
+        }
     }
 
     #[cfg(test)]
@@ -802,7 +784,7 @@ impl TrajectoryBand<'_> {
             self.extend_trajectories(source, end, slot, None, mv);
         }
         let end_position = self.sampled_position(y8, x8, mv)?;
-        if self.unit_base(end_position.0) == self.unit_base(y8)
+        if (end_position.0 & !self.unit_mask) == (y8 & !self.unit_mask)
             && let Some(slot) = self
                 .band_index(end_position.0, end_position.1)
                 .and_then(|index| self.position_slot(end, index))
@@ -858,6 +840,17 @@ impl TrajectoryBand<'_> {
 
     #[expect(
         clippy::inline_always,
+        reason = "avoids runtime division in project_tracked"
+    )]
+    #[inline(always)]
+    fn index_pos(&self, index: u32) -> Position {
+        let idx = index as usize;
+        let row = ((u128::from(index) * u128::from(self.width8_recip63)) >> 63) as usize;
+        (self.row_base + row, idx - row * self.width8)
+    }
+
+    #[expect(
+        clippy::inline_always,
         reason = "keep single-phase extension in the projection loop"
     )]
     #[inline(always)]
@@ -877,12 +870,16 @@ impl TrajectoryBand<'_> {
         let Some(from_mv) = self.trajectory_mv(from, traj_index) else {
             return;
         };
-        let to_mv = add_mv(from_mv, delta);
+        let to_mv = MotionVector {
+            row: from_mv.row + delta.row,
+            col: from_mv.col + delta.col,
+        };
         let stationary = to_mv.row.unsigned_abs().max(to_mv.col.unsigned_abs()) < 64;
-        let (base, width) = (self.row_base, self.width8);
-        let position = || (base + traj_index / width, traj_index % width);
+        let mut cached_pos = None;
         if let Some(x8) = column {
-            let bounds = self.position_bounds(position());
+            let pos = self.index_pos(index);
+            cached_pos = Some(pos);
+            let bounds = self.position_bounds(pos);
             if x8 < bounds.2 || x8 >= bounds.3 {
                 return;
             }
@@ -894,13 +891,13 @@ impl TrajectoryBand<'_> {
             }
             return;
         }
-        let trajectory = position();
+        let trajectory = cached_pos.unwrap_or_else(|| self.index_pos(index));
         let bounds = self.position_bounds(trajectory);
-        if let Some(position) = self
+        if let Some(p) = self
             .sampled_position(trajectory.0, trajectory.1, to_mv)
-            .filter(|&position| Self::position_allowed(position, bounds))
+            .filter(|&(py, px)| py >= bounds.0 && py < bounds.1 && px >= bounds.2 && px < bounds.3)
         {
-            self.set_position(to, position, phase, index);
+            self.set_position(to, p, phase, index);
         }
     }
 
@@ -931,13 +928,15 @@ impl TrajectoryBand<'_> {
             return;
         };
         let bounds = self.position_bounds(position);
-        if !Self::position_allowed((y8, x8), bounds) {
+        let allowed =
+            |(py, px): Position| py >= bounds.0 && py < bounds.1 && px >= bounds.2 && px < bounds.3;
+        if !allowed((y8, x8)) {
             return;
         }
         let target_position = self.sampled_position(y8, x8, mv);
         let end_slot = end
             .zip(target_position)
-            .filter(|&(_, target)| Self::position_allowed(target, bounds))
+            .filter(|&(_, target)| allowed(target))
             .and_then(|(end, target)| {
                 self.position_slot(end, self.band_index(target.0, target.1)?)
             });
@@ -970,7 +969,7 @@ impl TrajectoryBand<'_> {
         if index >= self.cells {
             return;
         }
-        let phase = self.phase(position.1);
+        let phase = (position.1 >> self.unit_shift) % 3;
         let Ok(cell) = u32::try_from(index) else {
             return;
         };
@@ -990,20 +989,6 @@ impl TrajectoryBand<'_> {
         if let Some(end_slot) = end_slot {
             self.set_position_slot(end_slot, phase, cell);
         }
-    }
-}
-
-fn add_mv(a: MotionVector, b: MotionVector) -> MotionVector {
-    MotionVector {
-        row: a.row + b.row,
-        col: a.col + b.col,
-    }
-}
-
-fn clamp_mv(mv: MotionVector) -> MotionVector {
-    MotionVector {
-        row: mv.row.clamp(-REFMVS_LIMIT, REFMVS_LIMIT),
-        col: mv.col.clamp(-REFMVS_LIMIT, REFMVS_LIMIT),
     }
 }
 

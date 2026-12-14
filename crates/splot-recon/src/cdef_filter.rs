@@ -6,8 +6,8 @@
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto};
 use fearless_simd::{
-    Bytes, Select as _, Simd as SimdToken, SimdBase, SimdInt as _, i8x16, i16x8, i16x16, i32x4,
-    u8x16, u16x8, u16x16,
+    Bytes, Select as _, Simd as SimdToken, SimdBase, SimdInt as _, SimdMask as _, i8x16, i16x8,
+    i16x16, i32x4, u8x16, u16x8, u16x16, u64x2,
 };
 
 use crate::ReconSample;
@@ -22,15 +22,10 @@ fn cdef_primary_taps(strength: i32, coeff_shift: u32) -> [i32; 2] {
 }
 
 /// AV2 § 7.18.3 `Cdef_Directions8`2`: `(dy, dx)` neighbour offsets.
+#[rustfmt::skip]
 pub const CDEF_DIRECTIONS: [[[i32; 2]; 2]; 8] = [
-    [[-1, 1], [-2, 2]],
-    [[0, 1], [-1, 2]],
-    [[0, 1], [0, 2]],
-    [[0, 1], [1, 2]],
-    [[1, 1], [2, 2]],
-    [[1, 0], [2, 1]],
-    [[1, 0], [2, 0]],
-    [[1, 0], [2, -1]],
+    [[-1, 1], [-2, 2]], [[0, 1], [-1, 2]], [[0, 1], [0, 2]], [[0, 1], [1, 2]],
+    [[1, 1], [2, 2]], [[1, 0], [2, 1]], [[1, 0], [2, 0]], [[1, 0], [2, -1]],
 ];
 
 /// AV2 § 7.18.1 `Cdef_Uv_Dir2`8`: chroma direction remap.
@@ -75,6 +70,7 @@ pub(crate) fn cdef_direction_with_stride<const STRIDE: usize, const AREA: usize>
 }
 
 /// AV2 § 7.18.2 CDEF direction search over the interior padded block layout using the caller's startup-selected SIMD backend `backend`.
+#[inline]
 pub fn cdef_direction_padded_with(
     backend: SimdBackend,
     pad: &[u16; CDEF_PADDED_AREA],
@@ -370,30 +366,18 @@ type CdefTapOffsets = [(CdefPrimaryOffsets, CdefSecondaryOffsets); 8];
 
 const fn cdef_tap_offsets(stride: isize, col_step: isize) -> CdefTapOffsets {
     let mut offsets = [([[0; 2]; 2], [[[0; 2]; 2]; 2]); 8];
-    let mut dir = 0;
-    while dir < 8 {
-        let mut tap = 0;
-        while tap < 2 {
-            let mut sign_index = 0;
-            while sign_index < 2 {
-                let sign = if sign_index == 0 { -1 } else { 1 };
-                let mut slot = 0;
-                while slot < 3 {
-                    let rotated = [dir, dir + 6, dir + 2][slot];
-                    let [dy, dx] = CDEF_DIRECTIONS[rotated & 7][tap];
-                    let offset = (sign * dy) as isize * stride + (sign * dx) as isize * col_step;
-                    if slot == 0 {
-                        offsets[dir].0[tap][sign_index] = offset;
-                    } else {
-                        offsets[dir].1[tap][sign_index][slot - 1] = offset;
-                    }
-                    slot += 1;
-                }
-                sign_index += 1;
-            }
-            tap += 1;
+    let mut i = 0;
+    while i < 96 {
+        let (dir, tap, sign_index, slot) = (i / 12, i / 6 % 2, i / 3 % 2, i % 3);
+        let sign = if sign_index == 0 { -1 } else { 1 };
+        let [dy, dx] = CDEF_DIRECTIONS[[dir, dir + 6, dir + 2][slot] & 7][tap];
+        let offset = (sign * dy) as isize * stride + (sign * dx) as isize * col_step;
+        if slot == 0 {
+            offsets[dir].0[tap][sign_index] = offset;
+        } else {
+            offsets[dir].1[tap][sign_index][slot - 1] = offset;
         }
-        dir += 1;
+        i += 1;
     }
     offsets
 }
@@ -404,22 +388,15 @@ type CdefTapStarts = [[u8; 12]; 8];
 
 const fn cdef_tap_starts(offsets: &CdefTapOffsets, center: usize) -> CdefTapStarts {
     let mut starts = [[0; 12]; 8];
-    let mut dir = 0;
-    while dir < 8 {
+    let mut i = 0;
+    while i < 32 {
+        let (dir, tap, sign) = (i / 4, i / 2 % 2, i % 2);
         let (primary, secondary) = &offsets[dir];
-        let mut tap = 0;
-        while tap < 2 {
-            let mut sign = 0;
-            while sign < 2 {
-                let center = center as isize;
-                starts[dir][tap * 2 + sign] = tap_start(center + primary[tap][sign]);
-                starts[dir][4 + tap * 4 + sign * 2] = tap_start(center + secondary[tap][sign][0]);
-                starts[dir][5 + tap * 4 + sign * 2] = tap_start(center + secondary[tap][sign][1]);
-                sign += 1;
-            }
-            tap += 1;
-        }
-        dir += 1;
+        let c = center as isize;
+        starts[dir][tap * 2 + sign] = tap_start(c + primary[tap][sign]);
+        starts[dir][4 + tap * 4 + sign * 2] = tap_start(c + secondary[tap][sign][0]);
+        starts[dir][5 + tap * 4 + sign * 2] = tap_start(c + secondary[tap][sign][1]);
+        i += 1;
     }
     starts
 }
@@ -1090,6 +1067,7 @@ fn cdef_filter_block_rows<
 
 /// SIMD CDEF filtering for an interior block written to an already-validated output view.
 #[doc(hidden)]
+#[inline]
 pub fn cdef_filter_block_interior_to_valid_stride_with<T: ReconSample>(
     backend: SimdBackend,
     pad: &[u16; CDEF_PADDED_AREA],
@@ -1108,6 +1086,7 @@ pub fn cdef_filter_block_interior_to_valid_stride_with<T: ReconSample>(
 
 /// SIMD CDEF filtering for a padded boundary block using `backend`.
 #[doc(hidden)]
+#[inline]
 pub fn cdef_filter_block_boundary_to_valid_stride_with<T: ReconSample>(
     backend: SimdBackend,
     pad: &[u16; CDEF_PADDED_AREA],
@@ -1263,6 +1242,195 @@ pub use segment::{
 };
 #[cfg(test)]
 pub(crate) use segment::{cdef_filter_block_chroma_pair_segment, cdef_filter_block_segment};
+
+/// Returns whether every sample in `samples` equals `value`, or `None` when fewer than 16 samples.
+#[inline]
+pub fn cdef_row_holds_value_with<S: ReconSample>(
+    backend: SimdBackend,
+    samples: &[S],
+    value: u16,
+) -> Option<bool> {
+    macro_rules! check {
+        ($vec:ident, $any:ident, $slice:expr, $val:expr) => {
+            splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
+                let target = $vec::splat(simd, $val);
+                let mut diff = $vec::load_array_ref(simd, $slice.last_chunk::<16>()?) ^ target;
+                for chunk in $slice[..$slice.len() - 1].as_chunks::<16>().0 {
+                    diff |= $vec::load_array_ref(simd, chunk) ^ target;
+                }
+                Some(!simd.$any(diff.simd_ne($vec::splat(simd, 0))))
+            }))
+        };
+    }
+    if let Some(samples) = S::u16_slice(samples) {
+        check!(u16x16, any_true_mask16x16, samples, value)
+    } else if let Some(samples) = S::u8_slice(samples) {
+        let Ok(value) = u8::try_from(value) else {
+            return (samples.len() >= 16).then_some(false);
+        };
+        check!(u8x16, any_true_mask8x16, samples, value)
+    } else {
+        None
+    }
+}
+
+/// Returns whether each of the `PLANES` interleaved planes in a `ROWS`x`WIDTH` (`WIDTH <= 16`)
+/// window of padded CDEF scratch `pad` (stride `STRIDE`) is completely flat.
+#[inline]
+pub fn cdef_window_flat_with<
+    const STRIDE: usize,
+    const ROWS: usize,
+    const WIDTH: usize,
+    const PLANES: usize,
+>(
+    backend: SimdBackend,
+    pad: &[u16; CDEF_PADDED_AREA],
+) -> bool {
+    const {
+        let end = (ROWS - 1) * STRIDE + 16;
+        assert!(ROWS > 0 && PLANES > 0 && WIDTH >= PLANES && WIDTH <= 16 && WIDTH <= STRIDE);
+        assert!(end <= CDEF_PADDED_AREA);
+    }
+    let last = (ROWS - 1) * STRIDE;
+    if WIDTH.is_multiple_of(PLANES)
+        && (pad[last + WIDTH - PLANES..last + WIDTH] != pad[..PLANES]
+            || pad[last..last + PLANES] != pad[WIDTH - PLANES..WIDTH])
+    {
+        return false;
+    }
+    let lanes: [u16; 16] = core::array::from_fn(|lane| pad[lane % PLANES]);
+    let width: [u16; 16] = core::array::from_fn(|lane| if lane < WIDTH { u16::MAX } else { 0 });
+    splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
+        let lanes = u16x16::from_slice(simd, &lanes);
+        let diff = (0..ROWS).fold(u16x16::splat(simd, 0), |diff, row| {
+            diff | (u16x16::from_slice(simd, &pad[row * STRIDE..row * STRIDE + 16]) ^ lanes)
+        });
+        (diff & u16x16::from_slice(simd, &width))
+            .simd_eq(u16x16::splat(simd, 0))
+            .all_true()
+    }))
+}
+
+/// Interleaves an interior 4x4 chroma pair (8x8 tap window) from `u_samples` and `v_samples`
+/// starting at `base` (row stride `stride`) into `pad` at `CDEF_PAIR_STRIDE` lanes per row.
+#[inline(never)]
+pub fn cdef_gather_chroma_pair_with<T: ReconSample>(
+    backend: SimdBackend,
+    u_samples: &[T],
+    v_samples: &[T],
+    mut base: usize,
+    stride: usize,
+    pad: &mut [u16; CDEF_PADDED_AREA],
+) -> bool {
+    const CHROMA_PAIR_SPAN: usize = 8;
+    splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
+        for row in 0..CHROMA_PAIR_SPAN {
+            let (Some(u_row), Some(v_row), Some(lanes)) = (
+                u_samples.get(base..).and_then(<[T]>::first_chunk::<CHROMA_PAIR_SPAN>),
+                v_samples.get(base..).and_then(<[T]>::first_chunk::<CHROMA_PAIR_SPAN>),
+                pad.get_mut(row * CDEF_PAIR_STRIDE..)
+                    .and_then(<[u16]>::first_chunk_mut::<{ 2 * CHROMA_PAIR_SPAN }>),
+            ) else {
+                return false;
+            };
+            if let (Some(u), Some(v)) = (T::u8_slice(u_row), T::u8_slice(v_row)) {
+                let bytes = |row: &[u8]| {
+                    let word = row.first_chunk::<8>().map_or(0, |r| u64::from_le_bytes(*r));
+                    u64x2::load_array(simd, [word, 0]).bitcast::<u8x16<_>>()
+                };
+                let (low, high) = simd.widen_u8x16(simd.zip_low_u8x16(bytes(u), bytes(v)));
+                *lanes = simd.combine_u16x8(low, high).into();
+            } else if let (Some(u), Some(v)) = (T::u16_slice(u_row), T::u16_slice(v_row)) {
+                let (u, v) = (u16x8::from_slice(simd, u), u16x8::from_slice(simd, v));
+                *lanes = simd
+                    .combine_u16x8(simd.zip_low_u16x8(u, v), simd.zip_high_u16x8(u, v))
+                    .into();
+            } else {
+                return false;
+            }
+            base += stride;
+        }
+        true
+    }))
+}
+
+/// Widens an interior `(w + 4) x (h + 4)` CDEF tap window from `samples` into `pad`.
+#[expect(clippy::too_many_arguments)]
+#[inline]
+pub fn cdef_gather_interior_rows<T: ReconSample>(
+    backend: SimdBackend,
+    samples: &[T],
+    width: usize,
+    stride: usize,
+    pad: &mut [u16; CDEF_PADDED_AREA],
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> Option<bool> {
+    fn copy_rows<const SPAN: usize, const ROWS: usize, T: ReconSample>(
+        backend: SimdBackend,
+        samples: &[T],
+        width: usize,
+        stride: usize,
+        pad: &mut [u16; CDEF_PADDED_AREA],
+        x0: usize,
+        y0: usize,
+    ) -> bool {
+        const { assert!(SPAN >= 8 && SPAN <= 16) };
+        let Some(left) = x0.checked_sub(2) else {
+            return false;
+        };
+        if left + SPAN > width {
+            return false;
+        }
+        let Some(mut base) = y0
+            .checked_sub(2)
+            .and_then(|top| top.checked_mul(stride))
+            .and_then(|row| row.checked_add(left))
+        else {
+            return false;
+        };
+        splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
+            for r in 0..ROWS {
+                let (Some(src), Some(dst)) = (
+                    samples.get(base..).and_then(<[T]>::first_chunk::<SPAN>),
+                    pad.get_mut(r * CDEF_PADDED_SIDE..)
+                        .and_then(<[u16]>::first_chunk_mut::<SPAN>),
+                ) else {
+                    return false;
+                };
+                if let Some(words) = T::u16_slice(src) {
+                    u16x8::from_slice(simd, &words[..8]).store_slice(&mut dst[..8]);
+                    if SPAN > 8 {
+                        u16x8::from_slice(simd, &words[SPAN - 8..])
+                            .store_slice(&mut dst[SPAN - 8..]);
+                    }
+                } else if let Some(bytes) = T::u8_slice(src) {
+                    let lo64 = bytes.first_chunk::<8>().map_or(0, |r| u64::from_le_bytes(*r));
+                    let hi64 = bytes.last_chunk::<8>().map_or(0, |r| u64::from_le_bytes(*r));
+                    let (lo, hi) = simd.widen_u8x16(
+                        u64x2::load_array(simd, [lo64, hi64]).bitcast::<u8x16<_>>(),
+                    );
+                    lo.store_slice(&mut dst[..8]);
+                    if SPAN > 8 {
+                        hi.store_slice(&mut dst[SPAN - 8..]);
+                    }
+                } else {
+                    return false;
+                }
+                base += stride;
+            }
+            true
+        }))
+    }
+    Some(match (w, h) {
+        (8, 8) => copy_rows::<12, 12, T>(backend, samples, width, stride, pad, x0, y0),
+        (4, 4) => copy_rows::<8, 8, T>(backend, samples, width, stride, pad, x0, y0),
+        (4, 8) => copy_rows::<8, 12, T>(backend, samples, width, stride, pad, x0, y0),
+        _ => return None,
+    })
+}
 
 const fn constrain_damping_adj(threshold: i32, damping: i32) -> i32 {
     if threshold == 0 {
@@ -1758,7 +1926,6 @@ mod tests {
             }
         }
 
-        // Rebased / clamped / linear / saturated diff windows
         let (mut samples, mut single) =
             ([0u16; 12 * CDEF_SEGMENT_STRIDE], [0u16; CDEF_PADDED_AREA]);
         for (base, range) in [(0u16, 256u32), (767, 256), (300, 41), (500, 4), (400, 128)] {
@@ -1794,6 +1961,30 @@ mod tests {
                 }
             }
         }
+        let backend = crate::test_backend();
+        let mut luma_pad = [333u16; CDEF_PADDED_AREA];
+        luma_pad[12 * CDEF_PADDED_SIDE] = 999; // trailing padding past row 11 must be ignored
+        assert!(cdef_window_flat_with::<CDEF_PADDED_SIDE, 12, 12, 1>(
+            backend, &luma_pad
+        ));
+        luma_pad[5 * CDEF_PADDED_SIDE + 11] = 334;
+        assert!(!cdef_window_flat_with::<CDEF_PADDED_SIDE, 12, 12, 1>(
+            backend, &luma_pad
+        ));
+        let mut pair_pad: [u16; CDEF_PADDED_AREA] =
+            core::array::from_fn(|i| if i % 2 == 0 { 120 } else { 880 });
+        assert!(cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2>(
+            backend, &pair_pad
+        ));
+        pair_pad[3 * CDEF_PAIR_STRIDE + 15] = 881;
+        assert!(!cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2>(
+            backend, &pair_pad
+        ));
+        let mut odd_pad = [0u16; CDEF_PADDED_AREA];
+        (odd_pad[0], odd_pad[1], odd_pad[2]) = (10, 20, 10);
+        assert!(cdef_window_flat_with::<3, 1, 3, 2>(backend, &odd_pad));
+        odd_pad[2] = 11;
+        assert!(!cdef_window_flat_with::<3, 1, 3, 2>(backend, &odd_pad));
         Ok(())
     }
 }

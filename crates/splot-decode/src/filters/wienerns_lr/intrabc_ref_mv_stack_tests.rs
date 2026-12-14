@@ -39,17 +39,6 @@ fn drl(index: usize) -> IntrabcRefSelection {
     IntrabcRefSelection::new(2, index).expect("frontier ref_bv_idx is within the DRL bound")
 }
 
-fn bounds(mi_row: i32, mi_col: i32) -> RmbCandBounds {
-    RmbCandBounds {
-        mi_row,
-        mi_col,
-        block_w: 32,
-        block_h: 64,
-        frame_w: 1920,
-        frame_h: 1080,
-    }
-}
-
 fn no_spatial() -> SpatialIntrabcScan {
     SpatialIntrabcScan {
         candidates: FixedStack::new(),
@@ -119,21 +108,37 @@ fn frontier_stacks_and_rmb_admission_match_spec() {
         assert_eq!(stack, expected);
     }
 
-    assert!(!check_rmb_cand(mv(-512, 0), &[], bounds(0, 112), &mut 0));
-    assert!(check_rmb_cand(mv(0, -256), &[], bounds(0, 232), &mut 0));
     let cand = mv(0, -256);
-    assert!(!check_rmb_cand(cand, &[cand], bounds(0, 232), &mut 0));
-    let mut spent = MAX_PR_NUM;
-    assert!(check_rmb_cand(cand, &[cand], bounds(0, 232), &mut spent));
-    let mut almost = MAX_PR_NUM - 1;
-    assert!(!check_rmb_cand(
-        mv(-512, 0),
-        &[cand],
-        bounds(0, 112),
-        &mut almost
-    ));
-    assert_eq!(almost, MAX_PR_NUM);
-    assert!(check_rmb_cand(cand, &[cand], bounds(0, 232), &mut almost));
+    assert_eq!(
+        build_intrabc_ref_mv_stack_from_candidates(
+            &[cand],
+            frontier_geometry(0, 232),
+            true,
+            &[cand],
+            0
+        )[..2],
+        [cand, mv(-1024, 0)]
+    );
+    assert_eq!(
+        build_intrabc_ref_mv_stack_from_candidates(
+            &[cand],
+            frontier_geometry(0, 232),
+            true,
+            &[cand],
+            MAX_PR_NUM
+        )[..2],
+        [cand, cand]
+    );
+    assert_eq!(
+        build_intrabc_ref_mv_stack_from_candidates(
+            &[mv(-512, 0), cand],
+            frontier_geometry(0, 232),
+            true,
+            &[cand],
+            MAX_PR_NUM - 1,
+        )[..2],
+        [cand, cand]
+    );
 }
 
 #[test]

@@ -127,13 +127,8 @@ impl EightBitLuma {
         backend: SimdBackend,
         width: usize,
         coeffs_by_class: &[[i16; WIENER_NS_LUMA_COEFFS]],
-        layout: LumaSubclassLayout<'_>,
     ) -> bool {
-        if packed_token(backend).is_none()
-            || width < LANES
-            || coeffs_by_class.len() > MAX_CLASSES
-            || matches!(layout, LumaSubclassLayout::Samples(_))
-        {
+        if packed_token(backend).is_none() || width < LANES || coeffs_by_class.len() > MAX_CLASSES {
             return false;
         }
         if self.prepared == coeffs_by_class {
@@ -555,7 +550,6 @@ mod avx2 {
                         mixed_weights(t, &luma.tables, cells)
                     }
                 }
-                LumaSubclassLayout::Samples(_) => break,
             };
             for r in first..end {
                 let Some(rows) = group.get(r - first..).and_then(<[Row]>::first_chunk::<9>) else {

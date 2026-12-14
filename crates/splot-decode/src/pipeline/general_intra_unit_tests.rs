@@ -3,993 +3,450 @@
 
 use super::*;
 use crate::bitstream::tile_payload::{
-    CflMultiDirection, CflParams, CoeffOrdinaryBranchError, CoeffOrdinaryPassError,
-    CoeffQuantPassError, CoeffQuantStateWriteError, FrameCdfSubset, GeneralIntraChromaBlockMode,
-    TileCdfSelector,
+    CflMultiDirection, CflParams, CoeffLoopContextError, CoeffOrdinaryBranchError,
+    CoeffOrdinaryPassError, CoeffQuantPassError, CoeffQuantStateWriteError, CoeffReadQuantError,
+    FrameCdfSubset, GeneralIntraChromaBlockMode, GeneralIntraLumaBlockMode, IntraJointMode,
+    MrlSelection, SupportedChromaMode, TileCdfSelector, TileCoeffStateError,
 };
 use crate::{DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeSourceIssueKind};
 use splot_core::symbol::SymbolDecoder;
 use splot_recon::BitDepth;
 
-#[test]
-fn invalid_uv_mode_is_malformed_tile_syntax() {
-    let error = general_intra_block_mode_error(
-        GeneralIntraBlockModeError::InvalidUvMode { uv_mode: 13 },
-        ByteOffset::new(42),
-    );
+const FULL: usize = 16;
+
+macro_rules! each {
+    ($body:expr; $( $row:expr );* $(;)?) => {{
+        let f = $body;
+        $( f($row); )*
+    }};
+}
+
+fn assert_malformed(err: &DecodeError, section: &str, offset: ByteOffset, needle: &str) {
     assert!(matches!(
-        &error,
+        err,
         DecodeError::MalformedSource { issue }
             if issue.kind() == DecodeSourceIssueKind::TilePayloadParseError
                 && issue.rule_id().is_none()
-                && issue.spec_section() == Some(GENERAL_INTRA_MODE_SPEC_SECTION)
-                && issue.offset() == Some(ByteOffset::new(42))
-                && issue.message().contains("out-of-range uv_mode 13")
+                && issue.spec_section() == Some(section)
+                && issue.offset() == Some(offset)
+                && issue.message().contains(needle)
     ));
-
-    let report = DecodeDiagnosticReport::from_decode_error(&error)
-        .expect("malformed source has a diagnostic report");
-    assert_eq!(
-        report.diagnostic.spec_section,
-        Some(GENERAL_INTRA_MODE_SPEC_SECTION)
-    );
+    let report = DecodeDiagnosticReport::from_decode_error(err).unwrap();
+    assert_eq!(report.diagnostic.spec_section, Some(section));
     assert!(matches!(
         report.details,
         DecodeDiagnosticDetails::MalformedSource(_)
     ));
 }
 
-#[test]
-fn impossible_mhccp_direction_is_typed_internal_state() {
-    let error = general_intra_block_mode_error(
-        GeneralIntraBlockModeError::InvalidCflMhDirection { direction: 3 },
-        ByteOffset::new(42),
-    );
-    assert!(matches!(
-        error,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraMhccpDirection,
-        }
-    ));
-    assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
+fn assert_header_state(err: &DecodeError, expected: &crate::DecodeHeaderStateError) {
+    assert!(matches!(err, DecodeError::HeaderState { source } if source == expected));
+    assert!(DecodeDiagnosticReport::from_decode_error(err).is_none());
 }
 
-#[test]
-fn luma_mode_source_eof_contract_is_malformed_at_each_syntax_boundary() {
-    let offset = ByteOffset::new(42);
-    let source_offset = ByteOffset::new(47);
-    let failures = [
-        GeneralIntraBlockModeError::SymbolRead {
-            reason: "intra_y_mode_set",
-            source: BlockSymbolTraceReadError::Symbol(splot_core::Error::UnexpectedEof {
-                offset: source_offset,
-                needed: 1,
-            }),
-        },
-        GeneralIntraBlockModeError::SymbolRead {
-            reason: "intra_y_mode_offset",
-            source: BlockSymbolTraceReadError::Symbol(splot_core::Error::UnexpectedEof {
-                offset: source_offset,
-                needed: 1,
-            }),
-        },
-        GeneralIntraBlockModeError::Literal {
-            reason: "intra_y_second_mode",
-            source: splot_core::Error::UnexpectedEof {
-                offset: source_offset,
-                needed: 1,
-            },
-        },
-    ];
-
-    for failure in failures {
-        let error = general_intra_block_mode_error(failure, offset);
-        assert!(matches!(
-            &error,
-            DecodeError::MalformedSource { issue }
-                if issue.kind() == DecodeSourceIssueKind::TilePayloadParseError
-                    && issue.spec_section() == Some(GENERAL_INTRA_MODE_SPEC_SECTION)
-                    && issue.offset() == Some(offset)
-                    && issue.message().contains("unexpected end of input at byte 47")
-        ));
-        assert!(matches!(
-            DecodeDiagnosticReport::from_decode_error(&error).map(|report| report.details),
-            Some(DecodeDiagnosticDetails::MalformedSource(_))
-        ));
+fn cdf_trace_err(sel: TileCdfSelector, zero_first: bool) -> BlockSymbolTraceReadError {
+    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
+    if zero_first {
+        tile.with_row_mut(sel, |row| row[0] = 0).unwrap();
     }
+    let before = tile.clone();
+    let err = tile
+        .read_block_symbol_trace(sel, &mut SymbolDecoder::new(&[0x80]).unwrap())
+        .unwrap_err();
+    assert_eq!(tile, before);
+    err
 }
 
 #[test]
-fn general_intra_cdf_failures_are_typed_internal_and_do_not_mutate_rows() {
-    let offset = ByteOffset::new(42);
-    let mut selector_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let selector_before = selector_tile.clone();
-    let mut selector_symbols = SymbolDecoder::new(&[0x80]).expect("symbol decoder");
-    let selector_source = selector_tile
-        .read_block_symbol_trace(
-            TileCdfSelector::YModeIndex { ctx: usize::MAX },
-            &mut selector_symbols,
-        )
-        .expect_err("out-of-range selector");
-    assert_eq!(selector_tile, selector_before);
-    let selector_error = general_intra_block_mode_error(
-        GeneralIntraBlockModeError::SymbolRead {
-            reason: "intra_y_mode_index",
-            source: selector_source,
-        },
-        offset,
+fn general_intra_mode_residual_and_palette_error_taxonomy() {
+    fn assert_send<T: Send>() {}
+    use crate::DecodeHeaderStateError as H;
+    use GeneralIntraBlockModeError as M;
+    use GeneralIntraResidualError as R;
+    let (off, src_off) = (ByteOffset::new(42), ByteOffset::new(47));
+    let eof = |o| splot_core::Error::UnexpectedEof {
+        offset: o,
+        needed: 1,
+    };
+    let bad_sym = || splot_core::Error::InvalidSymbolDecoderState {
+        offset: ByteOffset::new(48),
+        bit_offset: splot_core::span::BitOffset::from_bits(3),
+        kind: splot_core::error::SymbolDecoderErrorKind::InvalidArithmeticRange,
+    };
+
+    assert_malformed(
+        &general_intra_block_mode_error(M::InvalidUvMode { uv_mode: 13 }, off),
+        GENERAL_INTRA_MODE_SPEC_SECTION,
+        off,
+        "out-of-range uv_mode 13",
     );
-    assert!(matches!(
-        &selector_error,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraModeState,
-        }
-    ));
-    assert!(DecodeDiagnosticReport::from_decode_error(&selector_error).is_none());
-
-    let selector = TileCdfSelector::YModeSet;
-    let mut invalid_tile = FrameCdfSubset::from_defaults().tile_copy();
-    invalid_tile
-        .with_row_mut(selector, |row| row[0] = 0)
-        .expect("YModeSet selector");
-    let invalid_before = invalid_tile.clone();
-    let mut invalid_symbols = SymbolDecoder::new(&[0x80]).expect("symbol decoder");
-    let invalid_source = invalid_tile
-        .read_block_symbol_trace(selector, &mut invalid_symbols)
-        .expect_err("invalid CDF row");
-    assert_eq!(invalid_tile, invalid_before);
-    let invalid_error = general_intra_block_mode_error(
-        GeneralIntraBlockModeError::SymbolRead {
-            reason: "intra_y_mode_set",
-            source: invalid_source,
-        },
-        offset,
+    assert_header_state(
+        &general_intra_block_mode_error(M::InvalidCflMhDirection { direction: 3 }, off),
+        &H::InvalidGeneralIntraMhccpDirection,
     );
-    assert!(matches!(
-        &invalid_error,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraModeState,
-        }
-    ));
-    assert!(DecodeDiagnosticReport::from_decode_error(&invalid_error).is_none());
-
-    let state_error = general_intra_block_mode_error(
-        GeneralIntraBlockModeError::SymbolRead {
-            reason: "intra_y_mode_set",
-            source: BlockSymbolTraceReadError::Symbol(
-                splot_core::Error::InvalidSymbolDecoderState {
-                    offset: ByteOffset::new(48),
-                    bit_offset: splot_core::span::BitOffset::from_bits(3),
-                    kind: splot_core::error::SymbolDecoderErrorKind::InvalidArithmeticRange,
-                },
-            ),
-        },
-        offset,
+    each!(|f| assert_malformed(&general_intra_block_mode_error(f, off), GENERAL_INTRA_MODE_SPEC_SECTION, off, "unexpected end of input at byte 47");
+        M::SymbolRead { reason: "intra_y_mode_set", source: BlockSymbolTraceReadError::Symbol(eof(src_off)) };
+        M::SymbolRead { reason: "intra_y_mode_offset", source: BlockSymbolTraceReadError::Symbol(eof(src_off)) };
+        M::Literal { reason: "intra_y_second_mode", source: eof(src_off) };
     );
-    assert!(matches!(
-        &state_error,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraModeState,
-        }
-    ));
-    assert!(DecodeDiagnosticReport::from_decode_error(&state_error).is_none());
-}
-
-#[test]
-fn palette_source_failures_are_malformed_at_the_palette_token_boundary() {
-    let offset = ByteOffset::new(42);
-    let source_offset = ByteOffset::new(47);
-    let failures = [
-        GeneralIntraResidualError::PaletteSymbolRead {
-            source: BlockSymbolTraceReadError::Symbol(splot_core::Error::UnexpectedEof {
-                offset: source_offset,
-                needed: 1,
-            }),
-        },
-        GeneralIntraResidualError::PaletteLiteral {
-            reason: "palette_direction",
-            source: splot_core::Error::UnexpectedEof {
-                offset: source_offset,
-                needed: 1,
-            },
-        },
-    ];
-
-    for failure in failures {
-        let error = general_intra_residual_error(failure, offset);
-        assert!(matches!(
-            &error,
-            DecodeError::MalformedSource { issue }
-                if issue.kind() == DecodeSourceIssueKind::TilePayloadParseError
-                    && issue.rule_id().is_none()
-                    && issue.spec_section() == Some("5.20.8.4")
-                    && issue.offset() == Some(offset)
-                    && issue.message().contains("unexpected end of input at byte 47")
-        ));
-        assert!(matches!(
-            DecodeDiagnosticReport::from_decode_error(&error).map(|report| report.details),
-            Some(DecodeDiagnosticDetails::MalformedSource(_))
-        ));
-    }
-}
-
-#[test]
-fn palette_first_line_copy_is_a_typed_conformance_error() {
-    let offset = ByteOffset::new(42);
-    let error =
-        general_intra_residual_error(GeneralIntraResidualError::PaletteInvalidIdentityRow, offset);
-
-    assert!(matches!(
-        &error,
-        DecodeError::MalformedSource { issue }
-            if issue.kind() == DecodeSourceIssueKind::TilePayloadParseError
-                && issue.rule_id().is_none()
-                && issue.spec_section() == Some("6.19.8.3")
-                && issue.offset() == Some(offset)
-                && issue.message().contains("invalid on the first row")
-    ));
-    assert!(matches!(
-        DecodeDiagnosticReport::from_decode_error(&error).map(|report| report.details),
-        Some(DecodeDiagnosticDetails::MalformedSource(_))
-    ));
-}
-
-#[test]
-fn invalid_transform_partition_dimensions_are_a_typed_conformance_error() {
-    let offset = ByteOffset::new(42);
-    let error = general_intra_residual_error(
-        GeneralIntraResidualError::InvalidTransformPartitionDimensions {
-            width: 4,
-            height: 1,
-        },
-        offset,
+    each!(|src| assert_header_state(&general_intra_block_mode_error(M::SymbolRead { reason: "intra_y_mode_set", source: src }, off), &H::InvalidGeneralIntraModeState);
+        cdf_trace_err(TileCdfSelector::YModeIndex { ctx: usize::MAX }, false);
+        cdf_trace_err(TileCdfSelector::YModeSet, true);
+        BlockSymbolTraceReadError::Symbol(bad_sym());
     );
 
-    assert!(matches!(
-        &error,
-        DecodeError::MalformedSource { issue }
-            if issue.kind() == DecodeSourceIssueKind::TilePayloadParseError
-                && issue.rule_id().is_none()
-                && issue.spec_section() == Some("6.19.6.3")
-                && issue.offset() == Some(offset)
-                && issue.message().contains("invalid dimensions 4x1")
-    ));
-    assert!(matches!(
-        DecodeDiagnosticReport::from_decode_error(&error).map(|report| report.details),
-        Some(DecodeDiagnosticDetails::MalformedSource(_))
-    ));
-}
-
-#[test]
-fn palette_entropy_failures_are_typed_internal_and_fail_atomic() {
-    let offset = ByteOffset::new(42);
-    let selector = TileCdfSelector::IdentityRowY { ctx: usize::MAX };
-    let mut selector_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let selector_before = selector_tile.clone();
-    let mut selector_symbols = SymbolDecoder::new(&[0x80]).expect("symbol decoder");
-    let selector_source = selector_tile
-        .read_block_symbol_trace(selector, &mut selector_symbols)
-        .expect_err("out-of-range selector");
-    assert_eq!(selector_tile, selector_before);
-    let selector_error = general_intra_residual_error(
-        GeneralIntraResidualError::PaletteSymbolRead {
-            source: selector_source,
-        },
-        offset,
-    );
-    assert!(matches!(
-        selector_error,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState,
-        }
-    ));
-
-    let selector = TileCdfSelector::IdentityRowY { ctx: 0 };
-    let mut invalid_tile = FrameCdfSubset::from_defaults().tile_copy();
-    invalid_tile
-        .with_row_mut(selector, |row| row[0] = 0)
-        .expect("identity-row selector");
-    let invalid_before = invalid_tile.clone();
-    let mut invalid_symbols = SymbolDecoder::new(&[0x80]).expect("symbol decoder");
-    let invalid_source = invalid_tile
-        .read_block_symbol_trace(selector, &mut invalid_symbols)
-        .expect_err("invalid CDF row");
-    assert_eq!(invalid_tile, invalid_before);
-    let invalid_error = general_intra_residual_error(
-        GeneralIntraResidualError::PaletteSymbolRead {
-            source: invalid_source,
-        },
-        offset,
-    );
-    assert!(matches!(
-        invalid_error,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState,
-        }
-    ));
-
-    let state_error = general_intra_residual_error(
-        GeneralIntraResidualError::PaletteLiteral {
-            reason: "palette_direction",
-            source: splot_core::Error::InvalidSymbolDecoderState {
-                offset: ByteOffset::new(48),
-                bit_offset: splot_core::span::BitOffset::from_bits(3),
-                kind: splot_core::error::SymbolDecoderErrorKind::InvalidArithmeticRange,
-            },
-        },
-        offset,
-    );
-    assert!(matches!(
-        state_error,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteEntropyState,
-        }
-    ));
-}
-
-#[test]
-fn palette_color_index_escape_is_typed_internal_state() {
-    let error = general_intra_residual_error(
-        GeneralIntraResidualError::PaletteColorIndex {
-            color_index: 3,
-            palette_size: 2,
-        },
-        ByteOffset::new(42),
+    each!(|(f, sec, needle)| assert_malformed(&general_intra_residual_error(f, off), sec, off, needle);
+        (R::PaletteSymbolRead { source: BlockSymbolTraceReadError::Symbol(eof(src_off)) }, "5.20.8.4", "unexpected end of input at byte 47");
+        (R::PaletteLiteral { reason: "palette_direction", source: eof(src_off) }, "5.20.8.4", "unexpected end of input at byte 47");
+        (R::PaletteInvalidIdentityRow, "6.19.8.3", "invalid on the first row");
+        (R::InvalidTransformPartitionDimensions { width: 4, height: 1 }, "6.19.6.3", "invalid dimensions 4x1");
+        (R::NonZeroStart { source: CoeffLoopContextError::InvalidPt512EobExtra { eob_pt_extra: 3 } }, "6.19.7.23", "");
+        (R::StagedNonZeroPass { source: CoeffOrdinaryBranchError::Ordinary(CoeffOrdinaryPassError::Quant(CoeffQuantPassError::ReadQuant(CoeffReadQuantError::OverlongGolombPrefix { index: 0 }))) }, "6.19.7.24", "");
+        (R::StagedNonZeroPass { source: CoeffOrdinaryBranchError::Ordinary(CoeffOrdinaryPassError::Quant(CoeffQuantPassError::QuantState(CoeffQuantStateWriteError::QuantMagnitudeOutOfRange { index: 0, magnitude: 1 << 20 }))) }, "6.19.7.23", "");
+        (R::TransformPartitionRead { source: BlockSymbolTraceReadError::Symbol(eof(off)) }, "5.20.6.3", "");
+        (R::TransformTypeRead { source: BlockSymbolTraceReadError::Symbol(eof(off)) }, "5.20.8.2", "");
     );
 
-    assert!(matches!(
-        &error,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraPaletteColorState,
-        }
-    ));
-    assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
-}
+    each!(|(f, exp)| assert_header_state(&general_intra_residual_error(f, off), &exp);
+        (R::PaletteSymbolRead { source: cdf_trace_err(TileCdfSelector::IdentityRowY { ctx: usize::MAX }, false) }, H::InvalidGeneralIntraPaletteEntropyState);
+        (R::PaletteSymbolRead { source: cdf_trace_err(TileCdfSelector::IdentityRowY { ctx: 0 }, true) }, H::InvalidGeneralIntraPaletteEntropyState);
+        (R::PaletteLiteral { reason: "palette_direction", source: bad_sym() }, H::InvalidGeneralIntraPaletteEntropyState);
+        (R::PaletteColorIndex { color_index: 3, palette_size: 2 }, H::InvalidGeneralIntraPaletteColorState);
+        (R::QuantLength { expected: 64, actual: 63 }, H::InvalidGeneralIntraReconstructionState);
+        (R::PredictionLength { expected: 64, actual: 63 }, H::InvalidGeneralIntraReconstructionState);
+        (R::InvalidReconstructionState { context: "test" }, H::InvalidGeneralIntraReconstructionState);
+        (R::InvalidDirectionalEdgeState, H::InvalidGeneralIntraDirectionalEdgeState);
+        (R::TransformTypeRead { source: cdf_trace_err(TileCdfSelector::IdentityRowY { ctx: usize::MAX }, false) }, H::InvalidGeneralIntraCoefficientEntropyState);
+        (R::TransformPartitionGeometry { table: "test", index: usize::MAX }, H::InvalidGeneralIntraCoefficientState);
+        (R::Reconstruct { source: splot_recon::ReconError::InvalidParameter { context: "InvalidPlaneTxType" } }, H::InvalidGeneralIntraReconstructionState);
+        (R::Reconstruct { source: splot_recon::ReconError::WorkspaceRectOutOfBounds { plane: PlaneId::Y, storage: splot_recon::PlaneSize::new(4, 4).unwrap().into(), rect: splot_recon::PlaneRect::new(4, 0, 1, 1).unwrap().into() } }, H::InvalidGeneralIntraReconstructionState);
+    );
 
-#[test]
-fn residual_plan_failures_keep_internal_and_resource_taxonomy() {
-    let geometry = general_intra_residual_plan_error(ResidualPlanError::InvalidGeometry);
+    assert_header_state(
+        &general_intra_residual_plan_error(ResidualPlanError::InvalidGeometry),
+        &H::InvalidBlockGeometry,
+    );
     assert!(matches!(
-        geometry,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidBlockGeometry,
-        }
-    ));
-    assert!(DecodeDiagnosticReport::from_decode_error(&geometry).is_none());
-
-    let allocation =
-        general_intra_residual_plan_error(ResidualPlanError::Allocation { plane: PlaneId::U });
-    assert!(matches!(
-        allocation,
+        general_intra_residual_plan_error(ResidualPlanError::Allocation { plane: PlaneId::U }),
         DecodeError::Reconstruction {
             source: splot_recon::ReconError::WorkspaceAllocationFailed {
                 plane: PlaneId::U,
-                context: "general-intra residual plan",
-            },
-        }
-    ));
-    assert!(DecodeDiagnosticReport::from_decode_error(&allocation).is_none());
-}
-
-#[test]
-fn coefficient_parse_failures_have_typed_recursive_taxonomy() {
-    let offset = ByteOffset::new(42);
-    let pt512 = general_intra_residual_error(
-        GeneralIntraResidualError::NonZeroStart {
-            source: crate::bitstream::tile_payload::CoeffLoopContextError::InvalidPt512EobExtra {
-                eob_pt_extra: 3,
-            },
-        },
-        offset,
-    );
-    assert!(matches!(
-        pt512,
-        DecodeError::MalformedSource { issue }
-            if issue.spec_section() == Some("6.19.7.23") && issue.offset() == Some(offset)
-    ));
-
-    let overlong = general_intra_residual_error(
-        GeneralIntraResidualError::StagedNonZeroPass {
-            source: CoeffOrdinaryBranchError::Ordinary(CoeffOrdinaryPassError::Quant(
-                CoeffQuantPassError::ReadQuant(
-                    crate::bitstream::tile_payload::CoeffReadQuantError::OverlongGolombPrefix {
-                        index: 0,
-                    },
-                ),
-            )),
-        },
-        offset,
-    );
-    assert!(matches!(
-        overlong,
-        DecodeError::MalformedSource { issue }
-            if issue.spec_section() == Some("6.19.7.24") && issue.offset() == Some(offset)
-    ));
-
-    let magnitude = general_intra_residual_error(
-        GeneralIntraResidualError::StagedNonZeroPass {
-            source: CoeffOrdinaryBranchError::Ordinary(CoeffOrdinaryPassError::Quant(
-                CoeffQuantPassError::QuantState(
-                    CoeffQuantStateWriteError::QuantMagnitudeOutOfRange {
-                        index: 0,
-                        magnitude: 1 << 20,
-                    },
-                ),
-            )),
-        },
-        offset,
-    );
-    assert!(matches!(
-        magnitude,
-        DecodeError::MalformedSource { issue }
-            if issue.spec_section() == Some("6.19.7.23") && issue.offset() == Some(offset)
-    ));
-
-    let mut allocation = Vec::<u8>::new();
-    let allocation = general_intra_residual_error(
-        GeneralIntraResidualError::NonZeroStart {
-            source: crate::bitstream::tile_payload::CoeffLoopContextError::State(
-                crate::bitstream::tile_payload::TileCoeffStateError::Allocation(
-                    allocation
-                        .try_reserve(usize::MAX)
-                        .expect_err("oversized allocation must fail"),
-                ),
-            ),
-        },
-        offset,
-    );
-    assert!(matches!(
-        allocation,
-        DecodeError::Reconstruction {
-            source: splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane: PlaneId::Y,
-                context: "general-intra coefficient parse state",
+                context: "general-intra residual plan"
             }
         }
     ));
-}
 
-#[test]
-fn coefficient_context_state_failures_have_exhaustive_typed_taxonomy() {
-    let mut allocation = Vec::<u8>::new();
-    let allocation = general_intra_coeff_context_error(
-        &crate::bitstream::tile_payload::TileCoeffStateError::Allocation(
-            allocation
-                .try_reserve(usize::MAX)
-                .expect_err("oversized allocation must fail"),
-        ),
+    let alloc = || Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
+    each!(|(err, ctx)| assert!(matches!(
+        general_intra_residual_error(err, off),
+        DecodeError::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context } } if context == ctx
+    ));
+        (R::NonZeroStart { source: CoeffLoopContextError::State(TileCoeffStateError::Allocation(alloc())) }, "general-intra coefficient parse state");
+        (R::CoeffContextState { source: TileCoeffStateError::Allocation(alloc()) }, "general-intra coefficient context state");
     );
-    assert!(matches!(
-        &allocation,
-        DecodeError::Reconstruction {
-            source: splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane: PlaneId::Y,
-                context: "general-intra coefficient context state",
+    each!(|src| assert_header_state(&general_intra_residual_error(R::CoeffContextState { source: src }, off), &H::InvalidGeneralIntraCoefficientContextState);
+        TileCoeffStateError::EmptyTileDimensions { mi_rows: 0, mi_cols: 1 };
+        TileCoeffStateError::InvalidAdjustedTransformExtent { axis: "width", value: 0 };
+        TileCoeffStateError::ArithmeticOverflow { operation: "test", left: usize::MAX, right: 1 };
+        TileCoeffStateError::InvalidPlane { plane: 3 };
+        TileCoeffStateError::InvalidDcCategory { dc_category: 3 };
+        TileCoeffStateError::EmptyContextRange { axis: "columns" };
+        TileCoeffStateError::CoordinateOverflow { coordinate: "above", base: 1, offset: usize::MAX };
+        TileCoeffStateError::ContextRangeOutOfBounds { context: "above", start: 2, end: 3, len: 2 };
+        TileCoeffStateError::TransformCoordinateOutOfBounds { row: 4, col: 0, height: 4, width: 4 };
+        TileCoeffStateError::InvalidSubsampling { axis: "x", value: 2 };
+    );
+    for ctx_str in ["general-intra reconstruction test", "intra prediction"] {
+        let err = general_intra_residual_error(
+            R::Reconstruct {
+                source: splot_recon::ReconError::WorkspaceAllocationFailed {
+                    plane: PlaneId::Y,
+                    context: ctx_str,
+                },
             },
-        }
-    ));
-    assert!(DecodeDiagnosticReport::from_decode_error(&allocation).is_none());
-
-    let invariant_failures = [
-        crate::bitstream::tile_payload::TileCoeffStateError::EmptyTileDimensions {
-            mi_rows: 0,
-            mi_cols: 1,
-        },
-        crate::bitstream::tile_payload::TileCoeffStateError::InvalidAdjustedTransformExtent {
-            axis: "width",
-            value: 0,
-        },
-        crate::bitstream::tile_payload::TileCoeffStateError::ArithmeticOverflow {
-            operation: "test",
-            left: usize::MAX,
-            right: 1,
-        },
-        crate::bitstream::tile_payload::TileCoeffStateError::InvalidPlane { plane: 3 },
-        crate::bitstream::tile_payload::TileCoeffStateError::InvalidDcCategory { dc_category: 3 },
-        crate::bitstream::tile_payload::TileCoeffStateError::EmptyContextRange { axis: "columns" },
-        crate::bitstream::tile_payload::TileCoeffStateError::CoordinateOverflow {
-            coordinate: "above",
-            base: 1,
-            offset: usize::MAX,
-        },
-        crate::bitstream::tile_payload::TileCoeffStateError::ContextRangeOutOfBounds {
-            context: "above",
-            start: 2,
-            end: 3,
-            len: 2,
-        },
-        crate::bitstream::tile_payload::TileCoeffStateError::TransformCoordinateOutOfBounds {
-            row: 4,
-            col: 0,
-            height: 4,
-            width: 4,
-        },
-        crate::bitstream::tile_payload::TileCoeffStateError::InvalidSubsampling {
-            axis: "x",
-            value: 2,
-        },
-    ];
-    for failure in invariant_failures {
-        let error = general_intra_coeff_context_error(&failure);
-        assert!(matches!(
-            &error,
-            DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientContextState,
-            }
-        ));
-        assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
+            off,
+        );
+        assert!(
+            matches!(err, DecodeError::Reconstruction { .. })
+                && DecodeDiagnosticReport::from_decode_error(&err).is_none()
+        );
     }
-}
-
-#[test]
-fn general_intra_reconstruction_failures_have_typed_taxonomy() {
-    let offset = ByteOffset::new(42);
-    let length_failures = [
-        GeneralIntraResidualError::QuantLength {
-            expected: 64,
-            actual: 63,
-        },
-        GeneralIntraResidualError::PredictionLength {
-            expected: 64,
-            actual: 63,
-        },
-        GeneralIntraResidualError::InvalidReconstructionState {
-            context: "test reconstruction state",
-        },
-    ];
-    for failure in length_failures {
-        let error = general_intra_residual_error(failure, offset);
-        assert!(matches!(
-            &error,
-            DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidGeneralIntraReconstructionState,
-            }
-        ));
-        assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
-    }
-
-    let invariant_failures = [
-        splot_recon::ReconError::InvalidParameter {
-            context: "InvalidPlaneTxType",
-        },
-        splot_recon::ReconError::WorkspaceRectOutOfBounds {
-            plane: PlaneId::Y,
-            storage: splot_recon::PlaneSize::new(4, 4)
-                .expect("valid plane size")
-                .into(),
-            rect: splot_recon::PlaneRect::new(4, 0, 1, 1)
-                .expect("valid plane rectangle")
-                .into(),
-        },
-    ];
-    for failure in invariant_failures {
-        let error = general_intra_reconstruction_error(failure);
-        assert!(matches!(
-            &error,
-            DecodeError::HeaderState {
-                source: crate::DecodeHeaderStateError::InvalidGeneralIntraReconstructionState,
-            }
-        ));
-        assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
-    }
-
-    let resource_failures = [
-        splot_recon::ReconError::WorkspaceAllocationFailed {
-            plane: PlaneId::Y,
-            context: "general-intra reconstruction test",
-        },
-        splot_recon::ReconError::WorkspaceAllocationFailed {
-            plane: splot_recon::PlaneId::Y,
-            context: "intra prediction",
-        },
-    ];
-    for failure in resource_failures {
-        let error = general_intra_reconstruction_error(failure);
-        assert!(matches!(&error, DecodeError::Reconstruction { .. }));
-        assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
-    }
-}
-
-#[test]
-fn directional_edge_failure_is_typed_internal_state() {
-    let error = general_intra_residual_error(
-        GeneralIntraResidualError::InvalidDirectionalEdgeState,
-        ByteOffset::new(42),
-    );
-
-    assert!(matches!(
-        &error,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraDirectionalEdgeState,
-        }
-    ));
-    assert!(DecodeDiagnosticReport::from_decode_error(&error).is_none());
-}
-
-#[test]
-fn coefficient_entropy_and_geometry_failures_are_typed_header_state() {
-    let offset = ByteOffset::new(42);
-    let selector = TileCdfSelector::IdentityRowY { ctx: usize::MAX };
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = SymbolDecoder::new(&[0x80]).expect("symbol decoder");
-    let source = tile
-        .read_block_symbol_trace(selector, &mut symbols)
-        .expect_err("out-of-range selector");
-    let entropy = general_intra_residual_error(
-        GeneralIntraResidualError::TransformTypeRead { source },
-        offset,
-    );
-    assert!(matches!(
-        entropy,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientEntropyState,
-        }
-    ));
-
-    let geometry = general_intra_residual_error(
-        GeneralIntraResidualError::TransformPartitionGeometry {
-            table: "test",
-            index: usize::MAX,
-        },
-        offset,
-    );
-    assert!(matches!(
-        geometry,
-        DecodeError::HeaderState {
-            source: crate::DecodeHeaderStateError::InvalidGeneralIntraCoefficientState,
-        }
-    ));
-}
-
-#[test]
-fn coefficient_defensive_eof_keeps_each_syntax_owner() {
-    let offset = ByteOffset::new(42);
-    for (failure, expected_section) in [
-        (
-            GeneralIntraResidualError::TransformPartitionRead {
-                source: BlockSymbolTraceReadError::Symbol(splot_core::Error::UnexpectedEof {
-                    offset,
-                    needed: 1,
-                }),
-            },
-            "5.20.6.3",
-        ),
-        (
-            GeneralIntraResidualError::TransformTypeRead {
-                source: BlockSymbolTraceReadError::Symbol(splot_core::Error::UnexpectedEof {
-                    offset,
-                    needed: 1,
-                }),
-            },
-            "5.20.8.2",
-        ),
-    ] {
-        let error = general_intra_residual_error(failure, offset);
-        assert!(matches!(
-            error,
-            DecodeError::MalformedSource { issue }
-                if issue.spec_section() == Some(expected_section) && issue.offset() == Some(offset)
-        ));
-    }
-}
-
-#[test]
-fn general_intra_recon_command_is_send() {
-    fn assert_send<T: Send>() {}
 
     assert_send::<GeneralIntraReconCommand>();
+    let bs = BlockSize::new(6).unwrap();
+    assert_eq!(
+        luma_tx_partition_context(Some(TxMode::Select), bs, false),
+        Some(LumaTransformPartitionContext::new(bs))
+    );
+    assert_eq!(
+        luma_tx_partition_context(Some(TxMode::Select), bs, true),
+        None
+    );
+    assert_eq!(
+        luma_tx_partition_context(Some(TxMode::Largest), bs, false),
+        None
+    );
 }
 
-fn ctx(row4: usize, col4: usize, width4: usize, height4: usize) -> BlockCtx {
-    ctx_with_bit_depth(row4, col4, width4, height4, BitDepth::Ten)
-}
-
-fn ctx_with_bit_depth(
-    row4: usize,
-    col4: usize,
-    width4: usize,
-    height4: usize,
-    bit_depth: BitDepth,
-) -> BlockCtx {
+fn ctx_bd(r: usize, c: usize, w: usize, h: usize, bd: BitDepth) -> BlockCtx {
     BlockCtx::new(
-        BlockRect::new(row4, col4, width4, height4),
-        TxShape::from_luma_4x4(width4, height4).expect("valid transform shape"),
+        BlockRect::new(r, c, w, h),
+        TxShape::from_luma_4x4(w, h).unwrap(),
         480,
         270,
-        bit_depth,
+        bd,
         splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
     )
 }
 
-fn assert_rect_chroma_plan(
-    mode: SupportedChromaMode,
-    angle_delta: i8,
-    expected: RectChromaPlan,
-    label: &str,
-) {
-    assert_eq!(
-        rect_chroma_plan_for_mode(mode, angle_delta, None),
-        expected,
-        "{label}"
-    );
+fn ctx(r: usize, c: usize, w: usize, h: usize) -> BlockCtx {
+    ctx_bd(r, c, w, h, BitDepth::Ten)
 }
 
-fn assert_rect_luma_plan_for_parts(
-    mode: IntraYMode,
-    directional_p_angle: Option<u16>,
-    expected: RectLumaPlan,
-    label: &str,
-) {
-    assert_eq!(
-        rect_luma_plan_for_mode(mode, directional_p_angle, false),
-        Ok(expected),
-        "{label}"
-    );
-}
-
-fn assert_rect_luma_mrl_plan(
-    y_mode: IntraYMode,
-    angle_delta_y: i8,
-    mrl_index: u8,
-    mrl_sec_index: Option<u8>,
-    block: BlockCtx,
-    expected: RectLumaPlan,
-    label: &str,
-) {
-    let mrl = MrlSelection::from_symbols(mrl_index, mrl_sec_index).expect("valid test MRL");
-    assert_eq!(
-        rect_luma_mrl_plan_for_parts(y_mode, angle_delta_y, mrl, &block, false, 32,),
-        Ok(expected),
-        "{label}"
-    );
-}
-
-fn luma_modes(y_mode: IntraYMode) -> GeneralIntraBlockModes {
-    luma_modes_with_angle(y_mode, 0)
-}
-
-fn luma_modes_with_angle(y_mode: IntraYMode, angle_delta_y: i8) -> GeneralIntraBlockModes {
-    luma_modes_with_parts(y_mode, angle_delta_y, 0, 0)
-}
-
-fn luma_modes_with_parts(
-    y_mode: IntraYMode,
-    angle_delta_y: i8,
-    use_dpcm_y: u8,
-    dpcm_mode_y: u8,
-) -> GeneralIntraBlockModes {
-    GeneralIntraBlockModes::luma_only(crate::bitstream::tile_payload::GeneralIntraLumaBlockMode {
+fn luma_mode(y_mode: IntraYMode, angle_delta_y: i8) -> GeneralIntraLumaBlockMode {
+    GeneralIntraLumaBlockMode {
         y_mode,
         angle_delta_y,
-        intra_joint_mode: crate::bitstream::tile_payload::IntraJointMode::DC,
+        intra_joint_mode: IntraJointMode::DC,
         mrl: MrlSelection::Disabled,
         fsc_mode: 0,
         use_dip: 0,
         dip_transpose: 0,
         dip_mode: 0,
-        use_dpcm_y,
-        dpcm_mode_y,
-    })
+        use_dpcm_y: 0,
+        dpcm_mode_y: 0,
+    }
+}
+
+fn dir(p_angle: u16) -> RectLumaPlan {
+    RectLumaPlan::Directional {
+        p_angle,
+        mrl: None,
+        use_tcq: false,
+    }
+}
+
+fn dir_mrl(
+    p_angle: u16,
+    mrl_index: u8,
+    above_mrl_index: u8,
+    is_sb_boundary: bool,
+    secondary_mrl: bool,
+) -> RectLumaPlan {
+    RectLumaPlan::Directional {
+        p_angle,
+        mrl: Some(LumaMrlPlan {
+            mrl_index,
+            above_mrl_index,
+            is_sb_boundary,
+            secondary_mrl,
+        }),
+        use_tcq: false,
+    }
 }
 
 #[test]
-fn luma_tx_partition_context_uses_current_block_lossless_flag() {
-    let block_size = BlockSize::new(6).expect("valid block size");
-
-    assert_eq!(
-        luma_tx_partition_context(Some(TxMode::Select), block_size, false),
-        Some(LumaTransformPartitionContext::new(block_size))
-    );
-    assert_eq!(
-        luma_tx_partition_context(Some(TxMode::Select), block_size, true),
-        None
-    );
-    assert_eq!(
-        luma_tx_partition_context(Some(TxMode::Largest), block_size, false),
-        None
-    );
-}
-
-/// Luma 4x4 units spanning a full AV2 superblock axis.
-const FULL_SB_N4_LUMA: usize = 16;
-
-#[test]
-fn lossless_luma_uses_generic_prediction_planner() {
-    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-        let block_ctx = ctx_with_bit_depth(0, 0, FULL_SB_N4_LUMA, FULL_SB_N4_LUMA, bit_depth);
-        for mode in [
-            IntraYMode::Vertical,
-            IntraYMode::Horizontal,
-            IntraYMode::D45,
-            IntraYMode::D67,
-            IntraYMode::D113,
-            IntraYMode::D135,
-            IntraYMode::D157,
-            IntraYMode::D203,
-            IntraYMode::Smooth,
-        ] {
-            let modes = luma_modes(mode);
+fn luma_and_chroma_planners_cover_all_modes_mrl_dip_cfl_and_dpcm() {
+    use IntraYMode as Y;
+    use SupportedChromaMode as C;
+    const DIR_MODES: [Y; 8] = [
+        Y::Vertical,
+        Y::Horizontal,
+        Y::D45,
+        Y::D67,
+        Y::D113,
+        Y::D135,
+        Y::D157,
+        Y::D203,
+    ];
+    for bd in [BitDepth::Eight, BitDepth::Ten] {
+        let b = ctx_bd(0, 0, FULL, FULL, bd);
+        for m in DIR_MODES.into_iter().chain([Y::Smooth]) {
             assert!(
-                rect_luma_plan(&modes, &block_ctx, false, FULL_SB_N4_LUMA).is_ok(),
-                "lossless {bit_depth:?} {mode:?}"
+                rect_luma_plan(
+                    &GeneralIntraBlockModes::luma_only(luma_mode(m, 0)),
+                    &b,
+                    false,
+                    FULL
+                )
+                .is_ok()
             );
         }
     }
-}
-
-#[test]
-fn lossless_adjusted_directional_luma_uses_rect_planner() {
-    let block_ctx = ctx_with_bit_depth(0, 0, FULL_SB_N4_LUMA, FULL_SB_N4_LUMA, BitDepth::Eight);
-
-    for (mode, angle_delta_y, p_angle) in [
-        (IntraYMode::Vertical, 1, 93),
-        (IntraYMode::Horizontal, -1, 177),
-        (IntraYMode::D135, -1, 132),
-        (IntraYMode::D135, 1, 138),
+    for b in [
+        ctx_bd(0, 0, FULL, FULL, BitDepth::Eight),
+        ctx(0, 0, FULL, FULL),
+        ctx_bd(0, 0, 4, 4, BitDepth::Eight),
+        ctx_bd(FULL, FULL, 4, 4, BitDepth::Ten),
     ] {
-        let modes = luma_modes_with_angle(mode, angle_delta_y);
-
-        assert_eq!(
-            rect_luma_plan(&modes, &block_ctx, false, FULL_SB_N4_LUMA),
-            Ok(RectLumaPlan::Middle {
-                p_angle,
-                use_tcq: false,
-            })
-        );
-    }
-}
-
-#[test]
-fn chroma_part_cfl_reaches_cfl_plan() {
-    let params = CflParams::Explicit {
-        alpha_u: 1,
-        alpha_v: -1,
-    };
-    let chroma = GeneralIntraChromaBlockMode::Cfl(params);
-
-    assert_eq!(
-        chroma_plan_for_parts(chroma, IntraYMode::Horizontal, 0, 1, 32),
-        RectChromaPlan::Cfl {
-            params,
-            cfl_ds_filter_index: 1,
-            sb_mib: 32,
-        }
-    );
-}
-
-#[test]
-fn lossless_chroma_block_cfl_reaches_cfl_plan() {
-    let params = CflParams::Multi {
-        direction: CflMultiDirection::Left,
-    };
-    let luma = crate::bitstream::tile_payload::GeneralIntraLumaBlockMode {
-        y_mode: IntraYMode::Horizontal,
-        angle_delta_y: 0,
-        intra_joint_mode: crate::bitstream::tile_payload::IntraJointMode::DC,
-        mrl: MrlSelection::Disabled,
-        fsc_mode: 1,
-        use_dip: 0,
-        dip_transpose: 0,
-        dip_mode: 0,
-        use_dpcm_y: 0,
-        dpcm_mode_y: 0,
-    };
-    let chroma = GeneralIntraChromaBlockMode::Cfl(params);
-    let modes = GeneralIntraBlockModes::from_luma_chroma_palette(luma, chroma, None);
-
-    let result = rect_chroma_plan(&modes, 1, 16);
-    assert_eq!(
-        result,
-        Some(RectChromaPlan::Cfl {
-            params,
-            cfl_ds_filter_index: 1,
-            sb_mib: 16,
-        })
-    );
-}
-
-#[test]
-fn directional_luma_always_plans_through_the_rect_planner() {
-    let shapes = [
-        ctx_with_bit_depth(0, 0, FULL_SB_N4_LUMA, FULL_SB_N4_LUMA, BitDepth::Eight),
-        ctx_with_bit_depth(0, 0, FULL_SB_N4_LUMA, FULL_SB_N4_LUMA, BitDepth::Ten),
-        ctx(0, 0, FULL_SB_N4_LUMA, FULL_SB_N4_LUMA),
-        ctx_with_bit_depth(0, 0, 4, 4, BitDepth::Eight),
-        ctx_with_bit_depth(FULL_SB_N4_LUMA, FULL_SB_N4_LUMA, 4, 4, BitDepth::Ten),
-    ];
-    let modes = [
-        IntraYMode::Vertical,
-        IntraYMode::Horizontal,
-        IntraYMode::D45,
-        IntraYMode::D67,
-        IntraYMode::D113,
-        IntraYMode::D135,
-        IntraYMode::D157,
-        IntraYMode::D203,
-    ];
-
-    for block_ctx in shapes {
-        for mode in modes {
-            for angle_delta_y in [-3, 0, 2] {
-                let modes = luma_modes_with_angle(mode, angle_delta_y);
+        for m in DIR_MODES {
+            for d in [-3, 0, 2] {
                 assert!(
-                    rect_luma_plan(&modes, &block_ctx, false, FULL_SB_N4_LUMA).is_ok(),
-                    "rect planner must serve directional luma {mode:?} {angle_delta_y}"
+                    rect_luma_plan(
+                        &GeneralIntraBlockModes::luma_only(luma_mode(m, d)),
+                        &b,
+                        false,
+                        FULL
+                    )
+                    .is_ok()
                 );
             }
         }
     }
-}
-
-#[test]
-fn plans_every_chroma_mode() {
-    for mode in [
-        SupportedChromaMode::Dc,
-        SupportedChromaMode::Smooth,
-        SupportedChromaMode::D135Follow,
-        SupportedChromaMode::D113Follow,
-        SupportedChromaMode::D157Follow,
-        SupportedChromaMode::VerticalFollow,
-        SupportedChromaMode::Vertical,
-        SupportedChromaMode::HorizontalFollow,
-        SupportedChromaMode::Horizontal,
-        SupportedChromaMode::D45Follow,
-        SupportedChromaMode::D67Follow,
-        SupportedChromaMode::D45,
-        SupportedChromaMode::D67,
-        SupportedChromaMode::D135,
-        SupportedChromaMode::D113,
-        SupportedChromaMode::D203Follow,
-        SupportedChromaMode::D203,
-        SupportedChromaMode::D157,
-        SupportedChromaMode::Paeth,
-        SupportedChromaMode::SmoothVertical,
-        SupportedChromaMode::SmoothHorizontal,
+    let b8 = ctx_bd(0, 0, FULL, FULL, BitDepth::Eight);
+    each!(|(mode, d, blk, sb, exp)| assert_eq!(rect_luma_plan(&GeneralIntraBlockModes::luma_only(luma_mode(mode, d)), &blk, false, sb), Ok(dir(exp)));
+        (Y::Vertical, 1, b8, FULL, 93); (Y::Horizontal, -1, b8, FULL, 177);
+        (Y::D135, -1, b8, FULL, 132); (Y::D135, 1, b8, FULL, 138);
+        (Y::D45, 0, ctx(8, 479, 1, 2), FULL, 225); (Y::Vertical, 0, ctx(FULL, 256, 32, FULL), FULL, 90);
+        (Y::Vertical, 0, ctx(0, FULL, FULL, FULL), FULL, 90); (Y::Horizontal, 0, ctx(80, 0, FULL, FULL), FULL, 180);
+        (Y::Vertical, 0, ctx(24, 204, 1, 2), FULL, 90); (Y::Vertical, 0, ctx(0, 0, 4, FULL), FULL, 90);
+        (Y::Horizontal, 0, ctx(0, 0, FULL, 4), FULL, 180); (Y::D67, 3, ctx(28, 216, 2, 4), FULL, 76);
+        (Y::Horizontal, 2, ctx(0, 264, 8, 4), FULL, 186); (Y::Horizontal, 1, ctx(80, 0, FULL, 4), FULL, 183);
+        (Y::D203, 0, ctx(46, 0, 4, 2), FULL, 203); (Y::D157, -2, ctx(26, 204, 1, 2), FULL, 151);
+        (Y::D67, -2, ctx(8, 336, FULL, 8), FULL, 61); (Y::D135, -3, ctx(FULL, 320, 8, FULL), FULL, 126);
+        (Y::Vertical, 1, ctx(4, 0, 8, 4), FULL, 93); (Y::D157, 0, ctx(0, 4, 2, 1), FULL, 157);
+        (Y::D67, -1, ctx(128, 0, 32, 32), 32, 64); (Y::D45, 0, ctx(0, 0, 4, 4), 16, 45);
+        (Y::D157, 0, ctx(0, 0, 4, 4), 16, 157); (Y::D203, 0, ctx(0, 0, 4, 4), 16, 203);
+    );
+    for (ym, sm) in [
+        (
+            Y::SmoothVertical,
+            splot_recon::IntraSmoothMode::SmoothVertical,
+        ),
+        (Y::Smooth, splot_recon::IntraSmoothMode::Smooth),
+        (
+            Y::SmoothHorizontal,
+            splot_recon::IntraSmoothMode::SmoothHorizontal,
+        ),
     ] {
-        let planned = match rect_chroma_plan_for_mode(mode, 0, None) {
-            RectChromaPlan::Mode(planned, None)
-            | RectChromaPlan::Directional {
-                mode: planned,
-                angle_delta_uv: 0,
-                dpcm: None,
-            } => Some(planned),
-            _ => None,
-        };
-        assert_eq!(planned, Some(mode));
+        assert_eq!(
+            rect_luma_plan(
+                &GeneralIntraBlockModes::luma_only(luma_mode(ym, 0)),
+                &ctx(0, 0, 4, 4),
+                false,
+                16
+            ),
+            Ok(RectLumaPlan::Smooth {
+                mode: sm,
+                use_tcq: false
+            })
+        );
     }
-}
+    assert_eq!(
+        rect_luma_plan(
+            &GeneralIntraBlockModes::luma_only(luma_mode(Y::Paeth, 0)),
+            &ctx(0, 0, 4, 4),
+            false,
+            16
+        ),
+        Ok(RectLumaPlan::Paeth { use_tcq: false })
+    );
+    let dip = GeneralIntraBlockModes::luma_only(GeneralIntraLumaBlockMode {
+        use_dip: 1,
+        dip_transpose: 1,
+        dip_mode: 2,
+        ..luma_mode(Y::Dc, 0)
+    });
+    assert_eq!(
+        rect_luma_plan(&dip, &ctx(0, 10, 2, 4), true, 16),
+        Ok(RectLumaPlan::Dip {
+            mode: 2,
+            transpose: true,
+            use_tcq: true
+        })
+    );
 
-#[test]
-fn shared_and_chroma_part_planners_are_total_over_typed_chroma_states() {
-    let luma = crate::bitstream::tile_payload::GeneralIntraLumaBlockMode {
-        y_mode: IntraYMode::Horizontal,
-        angle_delta_y: -2,
-        intra_joint_mode: crate::bitstream::tile_payload::IntraJointMode::DC,
-        mrl: MrlSelection::Disabled,
-        fsc_mode: 0,
-        use_dip: 0,
-        dip_transpose: 0,
-        dip_mode: 0,
-        use_dpcm_y: 0,
-        dpcm_mode_y: 0,
+    let c0 = ctx(0, 0, 4, 4);
+    each!(|(ym, d, idx, sec, blk, exp)| {
+        let modes = GeneralIntraBlockModes::luma_only(GeneralIntraLumaBlockMode {
+            mrl: MrlSelection::from_symbols(idx, sec).unwrap(),
+            ..luma_mode(ym, d)
+        });
+        assert_eq!(rect_luma_plan(&modes, &blk, false, 32), Ok(exp));
     };
-    let prediction = GeneralIntraChromaBlockMode::Prediction {
-        mode: SupportedChromaMode::HorizontalFollow,
-        coeff_uv_mode: IntraYMode::Horizontal.value() as u8,
+        (Y::D135, 0, 3, Some(0), ctx(20, 216, 1, 4), dir_mrl(135, 3, 3, false, false));
+        (Y::Vertical, 0, 3, Some(1), ctx(16, 264, 4, 4), dir_mrl(90, 3, 3, false, true));
+        (Y::D45, -2, 1, Some(0), ctx(32, 216, 4, 4), dir_mrl(40, 1, 0, true, false));
+        (Y::D157, 3, 1, Some(0), ctx(26, 222, 2, 2), dir_mrl(167, 1, 1, false, false));
+        (Y::D113, -1, 2, Some(1), ctx(0, 316, 4, 8), dir_mrl(109, 2, 0, true, true));
+        (Y::Vertical, 0, 1, Some(0), ctx(4, 0, 1, 4), dir_mrl(91, 1, 1, false, false));
+        (Y::D67, -1, 3, Some(0), ctx(0, 8, 8, 2), dir_mrl(64, 3, 0, true, false));
+        (Y::D67, 0, 2, Some(0), ctx(22, 313, 2, 8), dir_mrl(246, 2, 2, false, false));
+        (Y::Vertical, 0, 3, Some(0), c0, dir_mrl(90, 3, 0, true, false));
+        (Y::Horizontal, 0, 3, Some(0), c0, dir_mrl(180, 3, 0, true, false));
+        (Y::D45, 0, 3, Some(0), c0, dir_mrl(45, 3, 0, true, false));
+        (Y::D135, 0, 3, Some(0), c0, dir_mrl(135, 3, 0, true, false));
+        (Y::D203, 0, 3, Some(0), c0, dir_mrl(203, 3, 0, true, false));
+    );
+
+    let plan_uv = |mode, delta, dpcm| {
+        chroma_plan_for_parts(
+            GeneralIntraChromaBlockMode::Prediction {
+                mode,
+                coeff_uv_mode: Y::Vertical.value() as u8,
+                dpcm,
+            },
+            Y::Vertical,
+            delta,
+            0,
+            16,
+        )
+    };
+    for m in [
+        C::Dc,
+        C::Smooth,
+        C::D135Follow,
+        C::D113Follow,
+        C::D157Follow,
+        C::VerticalFollow,
+        C::Vertical,
+        C::HorizontalFollow,
+        C::Horizontal,
+        C::D45Follow,
+        C::D67Follow,
+        C::D45,
+        C::D67,
+        C::D135,
+        C::D113,
+        C::D203Follow,
+        C::D203,
+        C::D157,
+        C::Paeth,
+        C::SmoothVertical,
+        C::SmoothHorizontal,
+    ] {
+        assert!(matches!(
+            plan_uv(m, 0, None),
+            RectChromaPlan::Mode(p, None) | RectChromaPlan::Directional { mode: p, angle_delta_uv: 0, dpcm: None } if p == m
+        ));
+    }
+    let luma = luma_mode(Y::Horizontal, -2);
+    let pred = GeneralIntraChromaBlockMode::Prediction {
+        mode: C::HorizontalFollow,
+        coeff_uv_mode: Y::Horizontal.value() as u8,
         dpcm: None,
     };
-    let expected_prediction = RectChromaPlan::Directional {
-        mode: SupportedChromaMode::HorizontalFollow,
+    let exp = RectChromaPlan::Directional {
+        mode: C::HorizontalFollow,
         angle_delta_uv: -2,
         dpcm: None,
     };
     assert_eq!(
-        chroma_plan_for_parts(prediction, luma.y_mode, luma.angle_delta_y, 1, 32),
-        expected_prediction
+        chroma_plan_for_parts(pred, luma.y_mode, luma.angle_delta_y, 1, 32),
+        exp
     );
-    let modes = GeneralIntraBlockModes::from_luma_chroma_palette(luma, prediction, None);
-    assert_eq!(rect_chroma_plan(&modes, 1, 32), Some(expected_prediction));
-
+    assert_eq!(
+        rect_chroma_plan(
+            &GeneralIntraBlockModes::from_luma_chroma_palette(luma, pred, None),
+            1,
+            32
+        ),
+        Some(exp)
+    );
+    assert_eq!(
+        rect_chroma_plan(&GeneralIntraBlockModes::luma_only(luma), 1, 32),
+        None
+    );
     for params in [
         CflParams::Explicit {
             alpha_u: 3,
@@ -1007,640 +464,28 @@ fn shared_and_chroma_part_planners_are_total_over_typed_chroma_states() {
         },
     ] {
         let chroma = GeneralIntraChromaBlockMode::Cfl(params);
-        let expected = RectChromaPlan::Cfl {
+        let exp = RectChromaPlan::Cfl {
             params,
             cfl_ds_filter_index: 1,
             sb_mib: 32,
         };
         assert_eq!(
             chroma_plan_for_parts(chroma, luma.y_mode, luma.angle_delta_y, 1, 32),
-            expected
+            exp
         );
-        let modes = GeneralIntraBlockModes::from_luma_chroma_palette(luma, chroma, None);
-        assert_eq!(rect_chroma_plan(&modes, 1, 32), Some(expected));
-    }
-
-    assert_eq!(
-        rect_chroma_plan(&GeneralIntraBlockModes::luma_only(luma), 1, 32),
-        None
-    );
-}
-
-#[test]
-fn classifies_smooth_luma_plans() {
-    for (label, y_mode, mode) in [
-        (
-            "smooth vertical",
-            IntraYMode::SmoothVertical,
-            splot_recon::IntraSmoothMode::SmoothVertical,
-        ),
-        (
-            "smooth",
-            IntraYMode::Smooth,
-            splot_recon::IntraSmoothMode::Smooth,
-        ),
-        (
-            "smooth horizontal",
-            IntraYMode::SmoothHorizontal,
-            splot_recon::IntraSmoothMode::SmoothHorizontal,
-        ),
-    ] {
-        assert_rect_luma_plan_for_parts(
-            y_mode,
-            None,
-            RectLumaPlan::Smooth {
-                mode,
-                use_tcq: false,
-            },
-            label,
-        );
-    }
-}
-
-#[test]
-fn classifies_paeth_luma_plan() {
-    assert_eq!(
-        rect_luma_plan_for_mode(IntraYMode::Paeth, None, false),
-        Ok(RectLumaPlan::Paeth { use_tcq: false })
-    );
-}
-
-#[test]
-fn active_dip_luma_routes_before_dc() {
-    let modes = GeneralIntraBlockModes::luma_only(
-        crate::bitstream::tile_payload::GeneralIntraLumaBlockMode {
-            y_mode: IntraYMode::Dc,
-            angle_delta_y: 0,
-            intra_joint_mode: crate::bitstream::tile_payload::IntraJointMode::DC,
-            mrl: MrlSelection::Disabled,
-            fsc_mode: 0,
-            use_dip: 1,
-            dip_transpose: 1,
-            dip_mode: 2,
-            use_dpcm_y: 0,
-            dpcm_mode_y: 0,
-        },
-    );
-    let block = ctx(0, 10, 2, 4);
-
-    assert_eq!(
-        rect_luma_plan(&modes, &block, true, 16),
-        Ok(RectLumaPlan::Dip {
-            mode: 2,
-            transpose: true,
-            use_tcq: true,
-        })
-    );
-}
-
-#[test]
-fn admits_rect_luma_mrl_cases() {
-    for (label, y_mode, angle_delta_y, mrl_index, mrl_sec_index, block, expected) in [
-        (
-            "small rect d135 middle",
-            IntraYMode::D135,
-            0,
-            3,
-            Some(0),
-            ctx(20, 216, 1, 4),
-            RectLumaPlan::MiddleMrl {
-                p_angle: 135,
-                mrl_index: 3,
-                above_mrl_index: 3,
-                is_sb_boundary: false,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-        (
-            "small square vertical cardinal secondary",
-            IntraYMode::Vertical,
-            0,
-            3,
-            Some(1),
-            ctx(16, 264, 4, 4),
-            RectLumaPlan::CardinalMrl {
-                direction: IntraCardinalDirection::Vertical,
-                mrl_index: 3,
-                above_mrl_index: 3,
-                secondary_mrl: true,
-                use_tcq: false,
-            },
-        ),
-        (
-            "d45 one-sided above sb boundary",
-            IntraYMode::D45,
-            -2,
-            1,
-            Some(0),
-            ctx(32, 216, 4, 4),
-            RectLumaPlan::OneSidedAboveMrl {
-                p_angle: 40,
-                mrl_index: 1,
-                above_mrl_index: 0,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-        (
-            "small square d157 middle",
-            IntraYMode::D157,
-            3,
-            1,
-            Some(0),
-            ctx(26, 222, 2, 2),
-            RectLumaPlan::MiddleMrl {
-                p_angle: 167,
-                mrl_index: 1,
-                above_mrl_index: 1,
-                is_sb_boundary: false,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-        (
-            "top-row rect d113 middle",
-            IntraYMode::D113,
-            -1,
-            2,
-            Some(1),
-            ctx(0, 316, 4, 8),
-            RectLumaPlan::MiddleMrl {
-                p_angle: 109,
-                mrl_index: 2,
-                above_mrl_index: 0,
-                is_sb_boundary: true,
-                secondary_mrl: true,
-                use_tcq: false,
-            },
-        ),
-        (
-            "left-edge active-mrl vpred middle",
-            IntraYMode::Vertical,
-            0,
-            1,
-            Some(0),
-            ctx(4, 0, 1, 4),
-            RectLumaPlan::MiddleMrl {
-                p_angle: 91,
-                mrl_index: 1,
-                above_mrl_index: 1,
-                is_sb_boundary: false,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-        (
-            "top-row rect d67 one-sided above from left edge",
-            IntraYMode::D67,
-            -1,
-            3,
-            Some(0),
-            ctx(0, 8, 8, 2),
-            RectLumaPlan::OneSidedAboveMrl {
-                p_angle: 64,
-                mrl_index: 3,
-                above_mrl_index: 0,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-        (
-            "rect d67 one-sided left after wide-angle mapping",
-            IntraYMode::D67,
-            0,
-            2,
-            Some(0),
-            ctx(22, 313, 2, 8),
-            RectLumaPlan::OneSidedLeftMrl {
-                p_angle: 246,
-                mrl_index: 2,
-                above_mrl_index: 2,
-                is_sb_boundary: false,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-        (
-            "top-left vertical cardinal without neighbours",
-            IntraYMode::Vertical,
-            0,
-            3,
-            Some(0),
-            ctx(0, 0, 4, 4),
-            RectLumaPlan::CardinalMrl {
-                direction: IntraCardinalDirection::Vertical,
-                mrl_index: 3,
-                above_mrl_index: 0,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-        (
-            "top-left horizontal cardinal without neighbours",
-            IntraYMode::Horizontal,
-            0,
-            3,
-            Some(0),
-            ctx(0, 0, 4, 4),
-            RectLumaPlan::CardinalMrl {
-                direction: IntraCardinalDirection::Horizontal,
-                mrl_index: 3,
-                above_mrl_index: 0,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-        (
-            "top-left d45 without neighbours",
-            IntraYMode::D45,
-            0,
-            3,
-            Some(0),
-            ctx(0, 0, 4, 4),
-            RectLumaPlan::OneSidedAboveMrl {
-                p_angle: 45,
-                mrl_index: 3,
-                above_mrl_index: 0,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-        (
-            "top-left d135 without neighbours",
-            IntraYMode::D135,
-            0,
-            3,
-            Some(0),
-            ctx(0, 0, 4, 4),
-            RectLumaPlan::MiddleMrl {
-                p_angle: 135,
-                mrl_index: 3,
-                above_mrl_index: 0,
-                is_sb_boundary: true,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-        (
-            "top-left d203 without neighbours",
-            IntraYMode::D203,
-            0,
-            3,
-            Some(0),
-            ctx(0, 0, 4, 4),
-            RectLumaPlan::OneSidedLeftMrl {
-                p_angle: 203,
-                mrl_index: 3,
-                above_mrl_index: 0,
-                is_sb_boundary: true,
-                secondary_mrl: false,
-                use_tcq: false,
-            },
-        ),
-    ] {
-        assert_rect_luma_mrl_plan(
-            y_mode,
-            angle_delta_y,
-            mrl_index,
-            mrl_sec_index,
-            block,
-            expected,
-            label,
-        );
-    }
-}
-
-#[test]
-fn maps_4x8_d45_to_one_sided_left_luma() {
-    let modes = luma_modes(IntraYMode::D45);
-
-    assert_eq!(
-        rect_luma_plan(&modes, &ctx(8, 479, 1, 2), false, FULL_SB_N4_LUMA),
-        Ok(RectLumaPlan::OneSidedLeft {
-            p_angle: 225,
-            use_tcq: false,
-        })
-    );
-}
-
-#[test]
-fn plans_rect_cardinal_luma_from_modes_and_geometry() {
-    for (label, mode, block, direction) in [
-        (
-            "128x64 vertical",
-            IntraYMode::Vertical,
-            ctx(FULL_SB_N4_LUMA, 256, 32, FULL_SB_N4_LUMA),
-            IntraCardinalDirection::Vertical,
-        ),
-        (
-            "64x64 vertical",
-            IntraYMode::Vertical,
-            ctx(0, FULL_SB_N4_LUMA, FULL_SB_N4_LUMA, FULL_SB_N4_LUMA),
-            IntraCardinalDirection::Vertical,
-        ),
-        (
-            "64x64 horizontal",
-            IntraYMode::Horizontal,
-            ctx(80, 0, FULL_SB_N4_LUMA, FULL_SB_N4_LUMA),
-            IntraCardinalDirection::Horizontal,
-        ),
-        (
-            "4x8 vertical",
-            IntraYMode::Vertical,
-            ctx(24, 204, 1, 2),
-            IntraCardinalDirection::Vertical,
-        ),
-        (
-            "16x64 vertical",
-            IntraYMode::Vertical,
-            ctx(0, 0, 4, FULL_SB_N4_LUMA),
-            IntraCardinalDirection::Vertical,
-        ),
-        (
-            "64x16 horizontal",
-            IntraYMode::Horizontal,
-            ctx(0, 0, FULL_SB_N4_LUMA, 4),
-            IntraCardinalDirection::Horizontal,
-        ),
-    ] {
         assert_eq!(
-            rect_luma_plan(&luma_modes(mode), &block, false, FULL_SB_N4_LUMA),
-            Ok(RectLumaPlan::Cardinal {
-                direction,
-                use_tcq: false,
-            }),
-            "{label}"
-        );
-    }
-}
-
-#[test]
-fn plans_rect_directional_luma_from_modes_and_geometry() {
-    for (label, mode, angle_delta, block, expected) in [
-        (
-            "8x16 d67 +3",
-            IntraYMode::D67,
-            3,
-            ctx(28, 216, 2, 4),
-            RectLumaPlan::OneSidedAbove {
-                p_angle: 76,
-                use_tcq: false,
-            },
-        ),
-        (
-            "32x16 horizontal +2",
-            IntraYMode::Horizontal,
-            2,
-            ctx(0, 264, 8, 4),
-            RectLumaPlan::OneSidedLeft {
-                p_angle: 186,
-                use_tcq: false,
-            },
-        ),
-        (
-            "64x16 horizontal +1",
-            IntraYMode::Horizontal,
-            1,
-            ctx(80, 0, FULL_SB_N4_LUMA, 4),
-            RectLumaPlan::OneSidedLeft {
-                p_angle: 183,
-                use_tcq: false,
-            },
-        ),
-        (
-            "16x8 d203",
-            IntraYMode::D203,
-            0,
-            ctx(46, 0, 4, 2),
-            RectLumaPlan::OneSidedLeft {
-                p_angle: 203,
-                use_tcq: false,
-            },
-        ),
-        (
-            "4x8 d157 -2",
-            IntraYMode::D157,
-            -2,
-            ctx(26, 204, 1, 2),
-            RectLumaPlan::Middle {
-                p_angle: 151,
-                use_tcq: false,
-            },
-        ),
-        (
-            "64x32 d67 -2",
-            IntraYMode::D67,
-            -2,
-            ctx(8, 336, FULL_SB_N4_LUMA, 8),
-            RectLumaPlan::OneSidedAbove {
-                p_angle: 61,
-                use_tcq: false,
-            },
-        ),
-        (
-            "32x64 d135 -3",
-            IntraYMode::D135,
-            -3,
-            ctx(FULL_SB_N4_LUMA, 320, 8, FULL_SB_N4_LUMA),
-            RectLumaPlan::Middle {
-                p_angle: 126,
-                use_tcq: false,
-            },
-        ),
-        (
-            "32x16 vertical +1",
-            IntraYMode::Vertical,
-            1,
-            ctx(4, 0, 8, 4),
-            RectLumaPlan::Middle {
-                p_angle: 93,
-                use_tcq: false,
-            },
-        ),
-        (
-            "8x4 d157",
-            IntraYMode::D157,
-            0,
-            ctx(0, 4, 2, 1),
-            RectLumaPlan::Middle {
-                p_angle: 157,
-                use_tcq: false,
-            },
-        ),
-    ] {
-        assert_eq!(
-            rect_luma_plan(
-                &luma_modes_with_angle(mode, angle_delta),
-                &block,
-                false,
-                FULL_SB_N4_LUMA,
+            rect_chroma_plan(
+                &GeneralIntraBlockModes::from_luma_chroma_palette(luma, chroma, None),
+                1,
+                32
             ),
-            Ok(expected),
-            "{label}"
+            Some(exp)
         );
     }
-}
-
-#[test]
-fn classifies_rect_directional_luma_angles() {
-    for (p_angle, expected) in [
-        (
-            45,
-            RectLumaPlan::OneSidedAbove {
-                p_angle: 45,
-                use_tcq: false,
-            },
-        ),
-        (
-            157,
-            RectLumaPlan::Middle {
-                p_angle: 157,
-                use_tcq: false,
-            },
-        ),
-        (
-            203,
-            RectLumaPlan::OneSidedLeft {
-                p_angle: 203,
-                use_tcq: false,
-            },
-        ),
-    ] {
-        assert_eq!(
-            rect_luma_plan_for_mode(IntraYMode::D135, Some(p_angle), false),
-            Ok(expected),
-        );
-    }
-}
-
-#[test]
-fn square_d67_angle_delta_uses_rect_residual_path_when_square_plan_rejects() {
-    let first_col_block = ctx(128, 0, 32, 32);
-    let modes = GeneralIntraBlockModes::luma_only(
-        crate::bitstream::tile_payload::GeneralIntraLumaBlockMode {
-            y_mode: IntraYMode::D67,
-            angle_delta_y: -1,
-            intra_joint_mode: crate::bitstream::tile_payload::IntraJointMode::DC,
-            mrl: MrlSelection::Disabled,
-            fsc_mode: 0,
-            use_dip: 0,
-            dip_transpose: 0,
-            dip_mode: 0,
-            use_dpcm_y: 0,
-            dpcm_mode_y: 0,
-        },
-    );
-
-    assert_eq!(
-        rect_luma_plan(&modes, &first_col_block, false, 32),
-        Ok(RectLumaPlan::OneSidedAbove {
-            p_angle: 64,
-            use_tcq: false,
-        })
-    );
-}
-
-#[test]
-fn retains_rect_directional_chroma_context() {
-    for (label, mode, angle_delta, expected) in [
-        (
-            "above-left d135 follow",
-            SupportedChromaMode::D135Follow,
-            -3,
-            RectChromaPlan::Directional {
-                mode: SupportedChromaMode::D135Follow,
-                angle_delta_uv: -3,
-                dpcm: None,
-            },
-        ),
-        (
-            "top-row d113 follow with left-only edge",
-            SupportedChromaMode::D113Follow,
-            -1,
-            RectChromaPlan::Directional {
-                mode: SupportedChromaMode::D113Follow,
-                angle_delta_uv: -1,
-                dpcm: None,
-            },
-        ),
-        (
-            "top-row d157 follow with left-only edge",
-            SupportedChromaMode::D157Follow,
-            -1,
-            RectChromaPlan::Directional {
-                mode: SupportedChromaMode::D157Follow,
-                angle_delta_uv: -1,
-                dpcm: None,
-            },
-        ),
-        (
-            "top-row d135 with left-only edge",
-            SupportedChromaMode::D135,
-            0,
-            RectChromaPlan::Directional {
-                mode: SupportedChromaMode::D135,
-                angle_delta_uv: 0,
-                dpcm: None,
-            },
-        ),
-    ] {
-        assert_rect_chroma_plan(mode, angle_delta, expected, label);
-    }
-}
-
-#[test]
-fn follows_luma_angle_delta_for_directional_chroma() {
-    assert_eq!(
-        rect_chroma_plan_for_mode(SupportedChromaMode::VerticalFollow, -1, None),
-        RectChromaPlan::Directional {
-            mode: SupportedChromaMode::VerticalFollow,
-            angle_delta_uv: -1,
-            dpcm: None,
-        }
-    );
-    assert_eq!(
-        rect_chroma_plan_for_mode(SupportedChromaMode::VerticalFollow, 1, None),
-        RectChromaPlan::Directional {
-            mode: SupportedChromaMode::VerticalFollow,
-            angle_delta_uv: 1,
-            dpcm: None,
-        }
-    );
-    assert_eq!(
-        rect_chroma_plan_for_mode(SupportedChromaMode::Vertical, 0, None),
-        RectChromaPlan::Directional {
-            mode: SupportedChromaMode::Vertical,
-            angle_delta_uv: 0,
-            dpcm: None,
-        }
-    );
-    assert_eq!(
-        rect_chroma_plan_for_mode(
-            SupportedChromaMode::Vertical,
-            0,
-            Some(DpcmDirection::Vertical),
-        ),
-        RectChromaPlan::Directional {
-            mode: SupportedChromaMode::Vertical,
-            angle_delta_uv: 0,
-            dpcm: Some(DpcmDirection::Vertical),
-        }
-    );
-
-    let horizontal_dpcm = Some(DpcmDirection::Horizontal);
-    let angle_delta =
-        inherited_chroma_angle_delta(IntraYMode::Horizontal.value(), IntraYMode::Horizontal, 2);
-    assert_eq!(
-        rect_chroma_plan_for_mode(
-            SupportedChromaMode::Horizontal,
-            angle_delta,
-            horizontal_dpcm,
-        ),
-        RectChromaPlan::Directional {
-            mode: SupportedChromaMode::Horizontal,
-            angle_delta_uv: 2,
-            dpcm: horizontal_dpcm,
-        }
+    each!(|(mode, d, dpcm)| assert_eq!(plan_uv(mode, d, dpcm), RectChromaPlan::Directional { mode, angle_delta_uv: d, dpcm });
+        (C::D135Follow, -3, None); (C::D113Follow, -1, None); (C::D157Follow, -1, None);
+        (C::D135, 0, None); (C::VerticalFollow, -1, None); (C::VerticalFollow, 1, None); (C::Vertical, 0, None);
+        (C::Vertical, 0, Some(splot_recon::DpcmDirection::Vertical));
+        (C::Horizontal, inherited_chroma_angle_delta(Y::Horizontal.value(), Y::Horizontal, 2), Some(splot_recon::DpcmDirection::Horizontal));
     );
 }

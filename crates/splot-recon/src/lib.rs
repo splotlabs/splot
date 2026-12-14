@@ -48,6 +48,7 @@ mod kernel_timing;
 
 mod atlas_blend;
 mod blend_mask;
+mod ccso_filter;
 mod cdef_filter;
 mod coefficient_scan;
 mod deblock_filter;
@@ -59,6 +60,7 @@ mod format;
 mod frame;
 #[cfg(target_arch = "x86_64")]
 mod gather;
+mod gdf_filter;
 mod geometry;
 mod intra;
 mod intra_basic;
@@ -119,6 +121,9 @@ pub use blend_mask::{
     blend_diff_weighted_u8_with, blend_diff_weighted_wide_with, blend_mask_u8_with,
     blend_mask_wide_with,
 };
+pub use ccso_filter::{
+    CCSO_LUT_LEN, CCSO_OFFSET, CcsoRowConfig, CcsoUnitPlanes, ccso_filter_unit_with,
+};
 pub use cdef_filter::{
     CDEF_DIRECTIONS, CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT,
     CDEF_PAIR_SEGMENT_STRIDE, CDEF_PAIR_STRIDE, CDEF_SEGMENT_BLOCKS, CDEF_SEGMENT_STRIDE,
@@ -126,7 +131,8 @@ pub use cdef_filter::{
     CdefSegmentBlock, CdefSegmentOutput, CdefStrengths, CdefUnitFilters,
     cdef_direction_padded_with, cdef_filter_block_boundary_to_valid_stride_with,
     cdef_filter_block_chroma_pair_with, cdef_filter_block_interior_to_valid_stride_with,
-    cdef_filter_segment_with, cdef_publish_chroma_pair_with,
+    cdef_filter_segment_with, cdef_gather_chroma_pair_with, cdef_gather_interior_rows,
+    cdef_publish_chroma_pair_with, cdef_row_holds_value_with, cdef_window_flat_with,
 };
 #[cfg(any(test, feature = "test-oracle"))]
 pub use cdef_filter::{CdefSampleTaps, CdefTap, cdef_direction, cdef_filter_sample};
@@ -156,6 +162,9 @@ pub use format::{BitDepth, PixelFormat, PlaneId, ReconSample};
 pub use frame::{
     DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, RetiredFramePlanes,
     SharedFrame, SharedFrameShell,
+};
+pub use gdf_filter::{
+    GDF_INTRA_REF_DST, GDF_READ_RADIUS, GdfRunConfig, GdfTileScratch, gdf_filter_run_with,
 };
 pub use geometry::{OutputIndex, PlaneRect, PlaneSize};
 pub use intra::{
@@ -254,8 +263,7 @@ pub use wide_kernels::KernelSelection;
 pub use wienerns_chroma_filter::{
     WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CONFIG_UV,
     WienerNsChromaFilter, WienerNsChromaLumaWindow, WienerNsChromaScratch,
-    wiener_ns_chroma_luma_window_with, wiener_ns_filter_chroma_block_padded_into_with,
-    wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with,
+    wiener_ns_chroma_luma_window_with, wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with,
 };
 pub use wienerns_filter::{
     WIENER_NS_CONFIG_Y_PAIRS, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS, WienerNsLumaFilter,

@@ -142,27 +142,6 @@ impl<T: ReconSample> PlaneBuf<T> {
         self.len = len;
     }
 
-    /// Appends the leading `width` samples of each `stride`-spaced row in `rows` with one reserve.
-    pub fn append_strided_rows(&mut self, rows: &[T], stride: usize, width: usize) {
-        if width == 0 || stride < width || rows.len() < width {
-            return;
-        }
-        if width == stride {
-            let count = rows.len() / width;
-            self.append_samples(&rows[..count * width]);
-            return;
-        }
-        let count = (rows.len() - width) / stride + 1;
-        let total = count * width;
-        if let Ok(dst) = self.grow_samples(self.len + total, false) {
-            for (i, dst_row) in dst.chunks_exact_mut(width).enumerate() {
-                let start = i * stride;
-                dst_row.write_copy_of_slice(&rows[start..start + width]);
-            }
-        }
-        self.len += total;
-    }
-
     fn grow_samples(
         &mut self,
         len: usize,

@@ -319,9 +319,8 @@ mod avx2 {
             phases: [i32; 2],
             round1: u32,
         ) -> [[i32; 8]; 8] {
-            let pairs = horizontal_pairs(t, window, shear, phases[0]);
             let shift = _mm_cvtsi32_si128(round1 as i32 + 8);
-            sums(&pairs, shear, phases[1], round1)
+            warp_sums(t, window, shear, phases, round1)
                 .map(|sum| i32x8::<Avx2>::simd_from(t, _mm256_sra_epi32(sum, shift)).to_array())
         }
     );
@@ -388,8 +387,7 @@ mod avx2 {
             const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
             let (_, shear, _, stride) = placed;
             sections(reference, placed, output, |window, phases, target| {
-                let pairs = horizontal_pairs(t, window, shear, phases[0]);
-                let rows = sums(&pairs, shear, phases[1], INTER_ROUND1_NON_COMPOUND);
+                let rows = warp_sums(t, window, shear, phases, INTER_ROUND1_NON_COMPOUND);
                 for (pair, rows) in rows.chunks_exact(2).enumerate() {
                     let words = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(
                         _mm256_srai_epi32::<{ ROUND1 + 8 }>(rows[0]),
@@ -447,16 +445,22 @@ mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn horizontal_pairs(
+    fn warp_sums(
         t: Avx2,
         window: &Window<'_>,
-        [alpha, beta, ..]: [i32; 4],
-        sx4: i32,
-    ) -> [__m256i; 14] {
-        if shared_shear(alpha) {
+        [alpha, beta, gamma, delta]: [i32; 4],
+        [sx4, sy4]: [i32; 2],
+        round1: u32,
+    ) -> [__m256i; 8] {
+        let pairs = if shared_shear(alpha) {
             horizontal::<true>(t, window, alpha, beta, sx4)
         } else {
             horizontal::<false>(t, window, alpha, beta, sx4)
+        };
+        if shared_shear(gamma) {
+            vertical::<true>(&pairs, gamma, delta, sy4, round1)
+        } else {
+            vertical::<false>(&pairs, gamma, delta, sy4, round1)
         }
     }
 
@@ -500,21 +504,6 @@ mod avx2 {
             previous = next;
             pair
         })
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn sums(
-        pairs: &[__m256i; 14],
-        [.., gamma, delta]: [i32; 4],
-        sy4: i32,
-        round1: u32,
-    ) -> [__m256i; 8] {
-        if shared_shear(gamma) {
-            vertical::<true>(pairs, gamma, delta, sy4, round1)
-        } else {
-            vertical::<false>(pairs, gamma, delta, sy4, round1)
-        }
     }
 
     #[inline]

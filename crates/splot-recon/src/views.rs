@@ -147,16 +147,7 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         readable_rows: usize,
         border: u16,
     ) -> Result<Self> {
-        if width == 0 {
-            return Err(ReconError::ZeroDimension {
-                field: "plane slice width",
-            });
-        }
-        if height == 0 {
-            return Err(ReconError::ZeroDimension {
-                field: "plane slice height",
-            });
-        }
+        let size = PlaneSize::new(width, height)?;
         if readable_rows == 0 || readable_rows > height {
             return Err(ReconError::BufferLengthMismatch {
                 expected: width,
@@ -185,7 +176,7 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
             backing,
             coded_origin,
             stride,
-            PlaneSize::new_unchecked(width, height),
+            size,
             PlaneRect::new_unchecked(0, 0, width, height),
             crate::error::sat_u32(readable_rows),
             border,

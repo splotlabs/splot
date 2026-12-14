@@ -10,7 +10,11 @@ fn ccso_state_alignment_context_bounds_and_tile_merge() {
         shift,
         [true, false, false],
         [false; CCSO_PLANES],
-        ccso_grid(270, 480, shift).unwrap(),
+        (
+            270usize.div_ceil(1 << shift),
+            480usize.div_ceil(1 << shift),
+            40,
+        ),
         std::array::from_fn(|_| Vec::new()),
     )
     .unwrap();
@@ -39,19 +43,6 @@ fn ccso_state_alignment_context_bounds_and_tile_merge() {
     let inactive = CcsoState::inactive();
     assert!(!inactive.active && inactive.window.rows == 0);
 
-    for (matches_sb, sb_log2, cols, rows, cs, rs, expected) in [
-        (false, 4, 1, 1, &[0, 16][..], &[0, 16][..], 6),
-        (false, 4, 2, 1, &[0, 16, 32][..], &[0, 16][..], 4),
-        (false, 5, 2, 1, &[0, 32, 64][..], &[0, 16][..], 5),
-        (false, 6, 2, 1, &[0, 64, 128][..], &[0, 16][..], 6),
-        (true, 4, 2, 1, &[0, 64, 128][..], &[0, 16][..], 4),
-    ] {
-        assert_eq!(
-            ccso_mi_width_log2_for_layout(matches_sb, sb_log2, cols, rows, cs, rs),
-            expected
-        );
-    }
-
     let mut frame = CcsoState::active(
         4,
         [true, false, false],
@@ -71,8 +62,7 @@ fn ccso_state_alignment_context_bounds_and_tile_merge() {
 
 #[test]
 fn first_sb_block_16x64_horz4_partition_matches_avm_tx_16x16() {
-    use super::super::grid_tests::{Block4x4Extent, collect_inter_luma_transforms};
-    use super::super::{MI_SIZE, table_usize};
+    use super::super::{MI_SIZE, inter_luma_transforms, table_usize};
     use crate::bitstream::tile_payload::{LumaTxPartition, tx_size_from_dimensions};
     use splot_core::tables::conversion::MAX_TX_SIZE_RECT;
 
@@ -80,17 +70,9 @@ fn first_sb_block_16x64_horz4_partition_matches_avm_tx_16x16() {
         table_usize("Max_Tx_Size_Rect", &MAX_TX_SIZE_RECT, 23).unwrap(),
         17
     );
-    let mut records = Vec::new();
-    let extent = Block4x4Extent { rows: 16, cols: 4 };
-    collect_inter_luma_transforms(
-        (0, 0),
-        extent,
-        (16, 4),
-        17,
-        LumaTxPartition::Horz4,
-        &mut records,
-    )
-    .unwrap();
+    let records: Vec<_> = inter_luma_transforms((0, 0), (16, 4), 17, LumaTxPartition::Horz4)
+        .unwrap()
+        .collect();
     assert_eq!(records.len(), 4);
     for r in &records {
         assert_eq!(
@@ -102,17 +84,8 @@ fn first_sb_block_16x64_horz4_partition_matches_avm_tx_16x16() {
             (4, 4, Some(2))
         );
     }
-    collect_inter_luma_transforms(
-        (0, 0),
-        extent,
-        (16, 4),
-        17,
-        LumaTxPartition::Horz,
-        &mut records,
-    )
-    .unwrap();
-    assert_eq!(
-        (records.len(), tx_size_from_dimensions(16, 32)),
-        (2, Some(9))
-    );
+    let horz: Vec<_> = inter_luma_transforms((0, 0), (16, 4), 17, LumaTxPartition::Horz)
+        .unwrap()
+        .collect();
+    assert_eq!((horz.len(), tx_size_from_dimensions(16, 32)), (2, Some(9)));
 }

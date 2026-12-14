@@ -65,6 +65,7 @@ macro_rules! run_gather {
 
 impl CdefLumaSegment {
     /// Copies the tap rows of the segment whose first block starts at column `origin.0`, row `origin.1` of `samples` using `backend`.
+    #[inline]
     pub fn gather_with<T: crate::ReconSample>(
         &mut self,
         backend: SimdBackend,
@@ -172,6 +173,7 @@ impl Default for CdefPairSegment {
 
 impl CdefPairSegment {
     /// Gathers the two chroma planes `u` and `v` using `backend`.
+    #[inline]
     pub fn gather_with<T: crate::ReconSample>(
         &mut self,
         backend: SimdBackend,
@@ -184,6 +186,7 @@ impl CdefPairSegment {
         self.gather_with_mode::<T, false>(backend, u, v, width, stride, origin)
     }
 
+    #[inline]
     fn gather_with_mode<T: crate::ReconSample, const PACKED: bool>(
         &mut self,
         backend: SimdBackend,
@@ -234,6 +237,8 @@ impl CdefPairSegment {
     }
 }
 
+#[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
+#[inline(always)]
 fn reach_rows<T>(
     samples: &[T],
     width: usize,
@@ -1332,6 +1337,7 @@ fn fill_rows<T: crate::ReconSample>(
 }
 
 /// Writes the interleaved chroma pair `output` of `cdef_filter_block_chroma_pair` into the four rows of the U and V `planes` using the caller's startup-selected SIMD backend `backend`; `false` when a plane cannot hold them.
+#[inline]
 pub fn cdef_publish_chroma_pair_with<T: crate::ReconSample>(
     backend: SimdBackend,
     output: &[u16; CDEF_PAIR_OUTPUT],

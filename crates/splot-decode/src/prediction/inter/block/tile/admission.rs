@@ -29,7 +29,7 @@ struct TileCommit<T: ReconSample> {
 struct ScheduledFrontier<T: ReconSample> {
     sealed: Option<crate::pipeline::frame_progress::FrontierRows<T>>,
     sealed_rows: usize,
-    carry: crate::filters::source::DeblockedWindow<T>,
+    carry: crate::filters::wienerns_lr::recon::StripeCarry<T>,
     deblock: Option<crate::filters::deblock::FrameDeblock>,
     filter: Option<crate::filters::wienerns_lr::recon::OwnedFilterShell<T>>,
     next_filter_stripe: usize,
@@ -175,7 +175,7 @@ pub struct ScheduledTileWorkspace<T: ReconSample> {
     filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
     reference: Option<Arc<InterReferenceState<T>>>,
     initial_cdfs: Option<Arc<FrameCdfSubset>>,
-    carry: crate::filters::source::DeblockedWindow<T>,
+    carry: crate::filters::wienerns_lr::recon::StripeCarry<T>,
     pub(crate) recon_band: Option<CurrentFrameWorkspace<T>>,
     intra_prediction_scratch: splot_recon::IntraPredictionScratch<T>,
 }
@@ -931,7 +931,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         stripes: usize,
         next_filter_stripe: &mut usize,
         rows: &mut crate::pipeline::frame_progress::FrontierRows<T>,
-        carry: &mut crate::filters::source::DeblockedWindow<T>,
+        carry: &mut crate::filters::wienerns_lr::recon::StripeCarry<T>,
         filters: &mut Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
         require_all: bool,
     ) -> Result<()> {
@@ -1000,9 +1000,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         Ok(ScheduledFrameProgress {
             filters,
             handed_rows: 0,
-            output: Some(
-                crate::filters::wienerns_lr::recon::OwnedFilterSetup::owned_finish(filter),
-            ),
+            output: Some(crate::filters::wienerns_lr::recon::OwnedFilterFinish { setup: filter }),
         })
     }
 

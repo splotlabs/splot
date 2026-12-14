@@ -48,32 +48,12 @@ const WIENER_FILTERS_420: [[[u16; 2]; 2]; 2] = [[[1, 1], [1, 1]], [[2, 0], [2, 0
 /// Caller-resolved parameters for AV2 § 7.20.3 chroma Wiener NS filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WienerNsChromaFilter<'a> {
-    /// Block origin x in chroma-plane samples.
-    pub x: usize,
-    /// Block origin y in chroma-plane samples.
-    pub y: usize,
-    /// Block width in samples.
-    pub width: usize,
-    /// Block height in samples.
-    pub height: usize,
+    /// Chroma block and luma downsampling window geometry.
+    pub window: WienerNsChromaLumaWindow,
     /// Stride of the output rows in samples.
     pub output_stride: usize,
-    /// Sample bit depth.
-    pub bit_depth: BitDepth,
     /// Chroma Wiener NS coefficients.
     pub coeffs: &'a [i16; WIENER_NS_CHROMA_COEFFS],
-    /// Horizontal chroma subsampling shift.
-    pub subsampling_x: u8,
-    /// Vertical chroma subsampling shift.
-    pub subsampling_y: u8,
-    /// First luma column of the source area.
-    pub luma_start_x: usize,
-    /// Last luma column of the source area (inclusive).
-    pub luma_end_x: usize,
-    /// Frame height in mi rows.
-    pub mi_rows: usize,
-    /// CFL downsampled-filter index (0..=3).
-    pub cfl_ds_filter_index: u8,
 }
 
 /// Subset of `WienerNsChromaFilter` governing § 7.20.3 `get_luma_sample`.
@@ -103,25 +83,14 @@ pub struct WienerNsChromaLumaWindow {
     pub cfl_ds_filter_index: u8,
 }
 
-impl WienerNsChromaFilter<'_> {
-    /// Returns the luma downsampling window geometry matching this chroma filter block.
-    #[must_use]
-    pub fn luma_window(&self) -> WienerNsChromaLumaWindow {
-        WienerNsChromaLumaWindow {
-            x: self.x,
-            y: self.y,
-            width: self.width,
-            height: self.height,
-            bit_depth: self.bit_depth,
-            subsampling_x: self.subsampling_x,
-            subsampling_y: self.subsampling_y,
-            luma_start_x: self.luma_start_x,
-            luma_end_x: self.luma_end_x,
-            mi_rows: self.mi_rows,
-            cfl_ds_filter_index: self.cfl_ds_filter_index,
-        }
+impl core::ops::Deref for WienerNsChromaFilter<'_> {
+    type Target = WienerNsChromaLumaWindow;
+    fn deref(&self) -> &Self::Target {
+        &self.window
     }
+}
 
+impl WienerNsChromaFilter<'_> {
     /// Returns `true` when any cross-component luma tap coefficient is nonzero.
     #[must_use]
     pub fn reads_luma(&self) -> bool {
@@ -221,9 +190,9 @@ where
 }
 
 /// Applies chroma Wiener NS filtering from padded `(chroma_rows, col)` and optional luma rows.
+#[cfg(test)]
 #[inline]
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSample>(
+pub(crate) fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSample>(
     backend: SimdBackend,
     output: &mut [O],
     params: &WienerNsChromaFilter<'_>,
@@ -258,7 +227,7 @@ pub fn wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with<
     let chroma_shape = padded_window_shape(params.width, params.height, 0, 0)?;
     validate_padded_window(chroma, chroma_shape)?;
     validate_padded_samples(backend, chroma, chroma_shape, max_sample)?;
-    if params.reads_luma() && luma.luma_window != Some(params.luma_window()) {
+    if params.reads_luma() && luma.luma_window != Some(params.window) {
         return Err(ReconError::InvalidParameter {
             context: "Wiener NS chroma luma scratch holds another window",
         });
@@ -296,7 +265,10 @@ fn filter_chroma_padded_output<O: ChromaOutputSample, T: ReconSample>(
     let padded_width = params.width + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
     for first in (0..params.height).step_by(BAND_ROWS) {
         let band = WienerNsChromaFilter {
-            height: (params.height - first).min(BAND_ROWS),
+            window: WienerNsChromaLumaWindow {
+                height: (params.height - first).min(BAND_ROWS),
+                ..params.window
+            },
             ..*params
         };
         let rows = band.height + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
@@ -346,6 +318,7 @@ fn band_rows<'a, T, S>(
     })
 }
 
+#[cfg(test)]
 fn prepare_chroma_padded<T: ReconSample>(
     backend: SimdBackend,
     output_len: usize,
@@ -367,7 +340,7 @@ fn prepare_chroma_padded<T: ReconSample>(
         return Ok(context);
     }
     let luma = luma.unwrap_or((&[], 0));
-    prepare_luma_ds(backend, &params.luma_window(), luma, &context, scratch)?;
+    prepare_luma_ds(backend, &params.window, luma, &context, scratch)?;
     Ok(context)
 }
 
@@ -1159,7 +1132,7 @@ fn validate_chroma_params(
     output_len: usize,
     params: &WienerNsChromaFilter<'_>,
 ) -> Result<ChromaFilterContext> {
-    let context = luma_context(&params.luma_window())?;
+    let context = luma_context(&params.window)?;
     if params.output_stride < params.width {
         return Err(ReconError::StrideTooSmall {
             stride_samples: 0,

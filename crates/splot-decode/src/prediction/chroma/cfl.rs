@@ -14,8 +14,6 @@ use splot_recon::{
 };
 use splot_recon::{MhccpEdge, MhccpPredictor, PredictedSample, derive_mhccp_params_with};
 
-#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
-use super::cfl_luma::luma_token;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::cfl_luma::{
     Luma420Block, cfl_alpha_fits_i16, cfl_predict_pair_u8, cfl_predict_pair_u16, cfl_predict_u8,
@@ -25,7 +23,7 @@ use crate::bitstream::tile_payload::{
     CflMultiDirection, CflParams, CoeffBlock, GeneralIntraResidualError,
     add_general_intra_coeff_block_residual_in_place_with,
 };
-use crate::pipeline::reconstruct::{commit_intra_prediction, predict_intra_in_frame};
+use crate::pipeline::reconstruct::{IntraTarget, commit_intra_prediction, predict_intra_in_frame};
 use crate::tile::block_context::NeighbourAvailability;
 
 const MI_SIZE: usize = 4;
@@ -169,6 +167,46 @@ impl CflBlock {
             bit_depth,
         })
     }
+
+    fn target(self, plane_id: PlaneId) -> IntraTarget {
+        IntraTarget {
+            plane_id,
+            x: self.x,
+            y: self.y,
+            size: self.size,
+            qindex: self.qindex,
+            use_tcq: false,
+            luma_context: None,
+            dpcm: None,
+            bit_depth: self.bit_depth,
+        }
+    }
+
+    fn add_residual<T: ReconSample>(
+        self,
+        backend: SimdBackend,
+        workspace: &mut CurrentFrameWorkspace<T>,
+        plane_id: PlaneId,
+        coeffs: CoeffBlock<'_>,
+    ) -> core::result::Result<(), GeneralIntraResidualError> {
+        if coeffs.eob != 0 {
+            add_general_intra_coeff_block_residual_in_place_with(
+                backend,
+                workspace,
+                coeffs,
+                plane_id,
+                self.x,
+                self.y,
+                self.size,
+                self.qindex,
+                false,
+                None,
+                None,
+                self.bit_depth,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 fn reconstruct_cfl_planes<T: ReconSample>(
@@ -299,22 +337,7 @@ fn reconstruct_cfl_planes<T: ReconSample>(
             })?;
         if predicted.is_some() {
             for (plane_id, coeffs, _) in [u, v] {
-                if coeffs.eob != 0 {
-                    add_general_intra_coeff_block_residual_in_place_with(
-                        backend,
-                        workspace,
-                        coeffs,
-                        plane_id,
-                        block.x,
-                        block.y,
-                        block.size,
-                        block.qindex,
-                        false,
-                        None,
-                        None,
-                        block.bit_depth,
-                    )?;
-                }
+                block.add_residual(backend, workspace, plane_id, coeffs)?;
             }
             return Ok(());
         }
@@ -331,41 +354,14 @@ fn reconstruct_cfl_planes<T: ReconSample>(
                 .then_some(())
                 .ok_or(MHCCP_GEOMETRY)
         };
-        if predict_intra_in_frame(
-            backend,
-            workspace,
-            coeffs,
-            plane_id,
-            block.x,
-            block.y,
-            block.size,
-            block.qindex,
-            false,
-            None,
-            None,
-            block.bit_depth,
-            predict,
-        )? {
+        let target = block.target(plane_id);
+        if predict_intra_in_frame(backend, workspace, coeffs, target, predict)? {
             continue;
         }
         cfl_prediction.clear();
         cfl_prediction.resize(width * height, T::default());
         predict(cfl_prediction.as_mut_slice(), width)?;
-        commit_intra_prediction(
-            backend,
-            workspace,
-            coeffs,
-            cfl_prediction,
-            plane_id,
-            block.x,
-            block.y,
-            block.size,
-            block.qindex,
-            false,
-            None,
-            None,
-            block.bit_depth,
-        )?;
+        commit_intra_prediction(backend, workspace, coeffs, cfl_prediction, target)?;
     }
     Ok(())
 }
@@ -413,8 +409,6 @@ impl LinearCfl<'_> {
             width,
             height,
             size,
-            qindex,
-            bit_depth,
             ..
         } = self.block;
         let neighbours = u.2;
@@ -463,12 +457,8 @@ impl LinearCfl<'_> {
             return Ok(false);
         }
         for (plane_id, coeffs, _) in [u, v] {
-            if coeffs.eob != 0 {
-                add_general_intra_coeff_block_residual_in_place_with(
-                    backend, workspace, coeffs, plane_id, x, y, size, qindex, false, None, None,
-                    bit_depth,
-                )?;
-            }
+            self.block
+                .add_residual(backend, workspace, plane_id, coeffs)?;
         }
         Ok(true)
     }
@@ -486,7 +476,6 @@ impl LinearCfl<'_> {
             width,
             height,
             size,
-            qindex,
             bit_depth,
             ..
         } = self.block;
@@ -521,13 +510,9 @@ impl LinearCfl<'_> {
                 )
             })?;
             if predicted.is_some() {
-                if coeffs.eob != 0 {
-                    add_general_intra_coeff_block_residual_in_place_with(
-                        backend, workspace, coeffs, plane_id, x, y, size, qindex, false, None,
-                        None, bit_depth,
-                    )?;
-                }
-                return Ok(());
+                return self
+                    .block
+                    .add_residual(backend, workspace, plane_id, coeffs);
             }
         }
         let chroma = PlaneSamples::of(workspace, plane_id)?;
@@ -542,8 +527,11 @@ impl LinearCfl<'_> {
         let staged = &mut staged[..staged_len];
         cfl_predict_block(backend, model, self.luma, width, staged, width)?;
         commit_intra_prediction(
-            backend, workspace, coeffs, staged, plane_id, x, y, size, qindex, false, None, None,
-            bit_depth,
+            backend,
+            workspace,
+            coeffs,
+            staged,
+            self.block.target(plane_id),
         )
     }
 }
@@ -1656,30 +1644,6 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
             }
         };
         Ok([edge(-1, weights[0])?, middle, edge(1, weights[2])?])
-    }
-
-    #[cfg(test)]
-    fn q3(&self, rows: &[&[P]; 3], chroma_x: usize, clamp_x: bool) -> i32 {
-        let max_x = self.plane.width - 1;
-        let luma_x = clamped_cfl_luma_coordinate(chroma_x, self.sub_x, max_x);
-        let columns = [
-            if clamp_x {
-                luma_x
-            } else {
-                luma_x.saturating_sub(1)
-            },
-            luma_x,
-            (luma_x + 1).min(max_x),
-        ];
-        let mut total = 0;
-        for (row, weights) in rows.iter().zip(&self.weights()) {
-            for (&column, &weight) in columns.iter().zip(weights) {
-                if weight != 0 {
-                    total += weight * i32::from(row[column].to_u16());
-                }
-            }
-        }
-        total
     }
 
     #[inline]

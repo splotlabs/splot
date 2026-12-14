@@ -18,7 +18,6 @@ use splot_recon::DecodedFrame;
 use splot_decode::codec_shared::filters::gdf::{
     GDF_ERROR_BASE, GdfBlockGrid, GdfReferenceContext, gdf_stripe_row,
 };
-use splot_decode::codec_shared::filters::source::{FramePlane, StripePlane};
 use splot_decode::codec_shared::filters::wienerns_lr::tx_records::gdf::GdfState;
 
 impl IntraTileSyntax {
@@ -227,27 +226,13 @@ pub fn gdf_errors_with_recorder(
     let (grid, reference) = GdfFlags::decoder_inputs(Some(gdf), seq, core)?;
     let size = cdef.y().storage_size();
     let (width, height) = (size.width(), size.height());
-    let packed = |frame: &DecodedFrame<u16>| -> Result<Vec<u16>> {
-        let y = frame.y();
-        if y.storage_size() != size {
-            return Err(EncoderSyntaxError::Unsupported(
-                "GDF frames of another size",
-            ));
-        }
-        let stride = y.stride_samples();
-        Ok((0..height)
-            .flat_map(|row| &y.samples()[row * stride..row * stride + width])
-            .copied()
-            .collect())
-    };
-    let shape = || EncoderSyntaxError::Unsupported("GDF stripe shape");
-    let (deblocked_y, cdef_y) = (packed(deblocked)?, packed(cdef)?);
-    let deblocked_plane =
-        FramePlane::window(&deblocked_y, width, height, 0, height).ok_or_else(shape)?;
-    let stripe = |samples: Vec<u16>, start: usize| {
-        StripePlane::from_samples(width, height, start, samples).ok_or_else(shape)
-    };
-    let cdef_frame = [stripe(cdef_y.clone(), 0)?];
+    if deblocked.y().storage_size() != size {
+        return Err(EncoderSyntaxError::Unsupported(
+            "GDF frames of another size",
+        ));
+    }
+    let (deblocked_y, deblocked_stride) = (deblocked.y().samples(), deblocked.y().stride_samples());
+    let (cdef_y, cdef_stride) = (cdef.y().samples(), cdef.y().stride_samples());
     let disable_across_tiles = seq
         .filter
         .is_some_and(|filter| filter.disable_loopfilters_across_tiles);
@@ -255,18 +240,20 @@ pub fn gdf_errors_with_recorder(
     let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
         .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
         .backend();
+    let mut output = Vec::new();
     for range in splot_decode::codec_shared::filters::gdf::stripe_ranges(core, height) {
         let (start, end) = range.map_err(rule("GDF stripe"))?;
+        let stripe_h = end - start;
         let rows = start * width..end * width;
-        let separate = stripe(cdef_y[rows.clone()].to_vec(), start)?;
-        let mut output = stripe(vec![GDF_ERROR_BASE; rows.len()], start)?;
+        output.clear();
+        output.resize(rows.len(), GDF_ERROR_BASE);
         splot_decode::codec_shared::filters::gdf::error_stripe(
             backend,
             core,
-            deblocked_plane,
-            Some(&separate),
-            &cdef_frame,
-            &mut output,
+            (deblocked_y, deblocked_stride),
+            (cdef_y, cdef_stride),
+            (&mut output, width),
+            (width, height, start, stripe_h),
             grid.as_ref(),
             cdef.bit_depth(),
             disable_across_tiles,
@@ -274,7 +261,7 @@ pub fn gdf_errors_with_recorder(
             bru_modes.as_deref(),
         )
         .map_err(rule("GDF"))?;
-        for (error, &sample) in errors[rows].iter_mut().zip(output.samples()) {
+        for (error, &sample) in errors[rows].iter_mut().zip(&output) {
             *error = sample as i16 - GDF_ERROR_BASE as i16;
         }
     }

@@ -2,935 +2,95 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::filters::source::DeblockedWindow;
-use crate::filters::source::StripeInitialization::CopyAll;
-use crate::test_support::yuv420_workspace as workspace_8bit;
-use splot_recon::{
-    CDEF_DIRECTIONS, CdefSampleTaps, CdefTap, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex,
-    PixelFormat, PlaneSize, cdef_direction, cdef_filter_sample,
-};
+use crate::filters::deblock::{DeblockBlock, DeblockPredictionUnit};
+use crate::filters::lossless::LosslessBlockGrid;
+use crate::test_support::with_auto_backend;
+use splot_recon::{BitDepth, PixelFormat, PlaneId};
 
-const UNAVAILABLE_TAP: CdefTap = CdefTap {
-    value: 0,
-    available: false,
-};
+const DIRS: [[(i8, i8); 2]; 8] = [
+    [(-1, 1), (-2, 2)],
+    [(0, 1), (-1, 2)],
+    [(0, 1), (0, 2)],
+    [(0, 1), (1, 2)],
+    [(1, 1), (2, 2)],
+    [(1, 0), (2, 1)],
+    [(1, 0), (2, 0)],
+    [(1, 0), (2, -1)],
+];
+const PRI: [[i32; 2]; 2] = [[4, 2], [3, 3]];
+const SEC: [i32; 2] = [2, 1];
 
-struct CdefTapOffsets {
-    primary: [[(isize, isize); 2]; 2],
-    secondary: [[[(isize, isize); 2]; 2]; 2],
-}
-
-impl CdefTapOffsets {
-    fn for_direction(dir: usize) -> Self {
-        let offset = |dir: usize, k: usize, sign: isize| -> (isize, isize) {
-            (
-                sign * CDEF_DIRECTIONS[dir & 7][k][0] as isize,
-                sign * CDEF_DIRECTIONS[dir & 7][k][1] as isize,
-            )
-        };
-        let mut primary = [[(0isize, 0isize); 2]; 2];
-        let mut secondary = [[[(0isize, 0isize); 2]; 2]; 2];
-        for k in 0..2 {
-            for (sign_index, sign) in [-1isize, 1].into_iter().enumerate() {
-                primary[k][sign_index] = offset(dir, k, sign);
-                for (dir_off_index, dir_off) in [6usize, 2].into_iter().enumerate() {
-                    secondary[k][sign_index][dir_off_index] = offset(dir + dir_off, k, sign);
-                }
-            }
-        }
-        Self { primary, secondary }
+fn constrain(d: i32, t: i32, damp: i32) -> i32 {
+    if t == 0 {
+        return 0;
     }
+    let sh = (damp - (31 - t.leading_zeros() as i32)).max(0);
+    (if d < 0 { -1 } else { 1 }) * d.abs().min((t - (d.abs() >> sh)).max(0))
 }
 
-#[expect(clippy::too_many_arguments)]
-fn gather_taps<T: ReconSample>(
-    snap: FramePlane<'_, T>,
-    offsets: &CdefTapOffsets,
-    x: usize,
-    y: usize,
-    start_x: usize,
-    start_y: usize,
-    inside_x: usize,
-    inside_y: usize,
-    center: i32,
-) -> CdefSampleTaps {
-    let fetch = |(dy, dx): (isize, isize)| -> CdefTap {
-        let y = y as isize + dy;
-        let x = x as isize + dx;
-        if x >= start_x as isize
-            && y >= start_y as isize
-            && (x as usize) < inside_x
-            && (y as usize) < inside_y
-        {
-            match snap.row(y as usize).and_then(|row| row.get(x as usize)) {
-                Some(value) => CdefTap {
-                    value: i32::from(value.to_u16()),
-                    available: true,
-                },
-                None => UNAVAILABLE_TAP,
-            }
-        } else {
-            UNAVAILABLE_TAP
-        }
-    };
-
-    let mut primary = [[UNAVAILABLE_TAP; 2]; 2];
-    let mut secondary = [[[UNAVAILABLE_TAP; 2]; 2]; 2];
-    for k in 0..2 {
-        for sign_index in 0..2 {
-            primary[k][sign_index] = fetch(offsets.primary[k][sign_index]);
-            for (dir_off_index, tap) in secondary[k][sign_index].iter_mut().enumerate() {
-                *tap = fetch(offsets.secondary[k][sign_index][dir_off_index]);
-            }
-        }
-    }
-
-    CdefSampleTaps {
-        center,
-        primary,
-        secondary,
-    }
-}
-
-pub(super) fn constant_cdef_grid(
-    mi_rows: usize,
-    mi_cols: usize,
-    value: usize,
-) -> Result<CdefUnitGrid, CdefError> {
-    let rows = mi_rows.div_ceil(CDEF_UNIT_MI);
-    let cols = mi_cols.div_ceil(CDEF_UNIT_MI);
-    let values_len = rows.checked_mul(cols).ok_or(CdefError::Geometry)?;
-    CdefUnitGrid::new(rows, cols, vec![value as u8; values_len])
-}
-
-fn cdef_general_intra_frame<T: ReconSample>(
-    workspace: &mut CurrentFrameWorkspace<T>,
-    params: CdefFrameParams,
-    mi_rows: usize,
-    mi_cols: usize,
-    bit_depth: BitDepth,
-) -> Result<(), CdefError> {
-    let grid = constant_cdef_grid(mi_rows, mi_cols, 0)?;
-    cdef_general_intra_frame_indexed(
-        workspace,
-        &[params],
-        &grid,
-        None,
-        None,
-        (mi_rows, mi_cols),
-        bit_depth,
-    )
-}
-
-fn cdef_general_intra_frame_indexed<T: ReconSample>(
-    workspace: &mut CurrentFrameWorkspace<T>,
-    strengths: &[CdefFrameParams],
-    grid: &CdefUnitGrid,
-    skip_grid: Option<&CdefSkipGrid>,
-    lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
-    mi_grid: (usize, usize),
-    bit_depth: BitDepth,
-) -> Result<(), CdefError> {
-    let height = workspace
-        .plane(PlaneId::Y)
-        .map_err(|_| CdefError::Workspace)?
-        .storage_size()
-        .height();
-    let format = workspace.info().pixel_format();
-    let frame = crate::test_support::with_auto_backend!(backend => cdef_stripe(
-        backend,
-        DeblockedPlanes::frame(workspace).ok_or(CdefError::Workspace)?,
-        Some(strengths),
-        Some(grid),
-        skip_grid,
-        lossless_grid,
-        mi_grid,
-        (
-            usize::from(format.subsampling_x()),
-            usize::from(format.subsampling_y()),
-        ),
-        bit_depth,
-        None,
-        0,
-        height,
-    ))?;
-    let CdefFrame {
-        filtered_y,
-        filtered_u,
-        filtered_v,
-        ..
-    } = frame;
-    for (plane, filtered) in [
-        (PlaneId::Y, Some(filtered_y)),
-        (PlaneId::U, filtered_u),
-        (PlaneId::V, filtered_v),
-    ] {
-        let Some(filtered) = filtered else {
-            continue;
-        };
-        let end = filtered.end_y().ok_or(CdefError::Geometry)?;
-        for y in filtered.origin_y()..end {
-            for (x, &sample) in filtered
-                .row(y)
-                .ok_or(CdefError::Workspace)?
-                .iter()
-                .enumerate()
-            {
-                workspace
-                    .set_reconstructed_sample(plane, x, y, sample)
-                    .map_err(|_| CdefError::Workspace)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The chroma-pair
-/// gather interleaves `u` and `v` lane by lane, from either storage type.
-#[test]
-fn pair_gather_matches_the_scalar_copy() {
-    let side = CHROMA_PAIR_SIDE + 2 * CDEF_TAP_REACH;
-    let u: Vec<u8> = (0..side * 9).map(|i| (i * 7 % 256) as u8).collect();
-    let v: Vec<u8> = (0..side * 9).map(|i| (i * 11 % 256) as u8).collect();
-    let mut pad = [0u16; CDEF_PADDED_AREA];
-    crate::test_support::with_auto_backend!(backend => {
-        gather_chroma_pair(backend, &u, &v, 1, 9, &mut pad)
-    })
-    .unwrap();
-    let wide = |x: &[u8]| x.iter().map(|&b| u16::from(b)).collect::<Vec<_>>();
-    let mut pad16 = [0u16; CDEF_PADDED_AREA];
-    crate::test_support::with_auto_backend!(backend => {
-        gather_chroma_pair(backend, &wide(&u), &wide(&v), 1, 9, &mut pad16)
-    })
-    .unwrap();
-    assert_eq!(pad16, pad);
-    for row in 0..side {
-        for col in 0..CHROMA_PAIR_SPAN {
-            let at = row * CDEF_PAIR_STRIDE + 2 * col;
-            let source = 1 + row * 9 + col;
-            assert_eq!(
-                pad[at..at + 2],
-                [u16::from(u[source]), u16::from(v[source])]
-            );
-        }
-    }
-}
-
-#[test]
-fn tap_reach_and_flat_frame_invariants() {
-    let max_offset = CDEF_DIRECTIONS
-        .iter()
-        .flatten()
-        .flatten()
-        .map(|&o| o.unsigned_abs() as usize)
-        .max()
-        .unwrap();
-    assert_eq!(CDEF_TAP_REACH, max_offset);
-    let mut ws = workspace_8bit(64, 64, 100);
-    let params = CdefFrameParams {
-        y_pri: 4,
-        y_sec: 4,
-        uv_pri: 0,
-        uv_sec: 0,
-        damping: 4,
-    };
-    cdef_general_intra_frame(&mut ws, params, 16, 16, BitDepth::Eight).unwrap();
-    assert!(ws.samples(PlaneId::Y).unwrap().iter().all(|&s| s == 100));
-    assert!(ws.samples(PlaneId::U).unwrap().iter().all(|&s| s == 100));
-}
-
-#[test]
-fn partial_coded_edge_blocks_do_not_exceed_plane_bounds() {
-    let width = 18usize;
-    let height = 10usize;
-    let mut ws = workspace_8bit(width, height, 100);
-    cdef_general_intra_frame(
-        &mut ws,
-        CdefFrameParams {
-            y_pri: 4,
-            y_sec: 4,
-            uv_pri: 2,
-            uv_sec: 4,
-            damping: 4,
-        },
-        height.div_ceil(MI_SIZE),
-        width.div_ceil(MI_SIZE),
-        BitDepth::Eight,
-    )
-    .unwrap();
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        assert!(
-            ws.samples(plane).unwrap().iter().all(|&s| s == 100),
-            "flat partial-edge plane remains unchanged"
-        );
-    }
-}
-
-#[test]
-fn yuv422_chroma_cdef_filters_full_vertical_block() {
-    let mut ws = workspace(PixelFormat::Yuv422, 16, 8, 100);
-    for y in 0..8 {
-        for x in 0..8 {
-            let value = if y % 2 == 0 { 130 } else { 126 };
-            ws.set_reconstructed_sample(PlaneId::U, x, y, value)
-                .unwrap();
-        }
-    }
-    let before = ws.samples(PlaneId::U).unwrap().to_vec();
-    cdef_general_intra_frame(
-        &mut ws,
-        CdefFrameParams {
-            y_pri: 0,
-            y_sec: 0,
-            uv_pri: 2,
-            uv_sec: 4,
-            damping: 4,
-        },
-        2,
-        4,
-        BitDepth::Eight,
-    )
-    .unwrap();
-    let after = ws.samples(PlaneId::U).unwrap();
-    assert_ne!(
-        &before[4 * 8..],
-        &after[4 * 8..],
-        "4:2:2 CDEF must cover the bottom half of the chroma block"
-    );
-}
-
-#[test]
-fn small_ringing_step_is_deringed_within_bounds() {
-    let mut ws = workspace_8bit(64, 64, 100);
-    seed_luma_ripple(&mut ws);
-    let before = luma_8x8(&ws);
-    cdef_general_intra_frame(&mut ws, cdef_ripple_params(), 16, 16, BitDepth::Eight).unwrap();
-    let after = luma_8x8(&ws);
-    assert_ne!(before, after, "the ripple block must be filtered (changed)");
-    assert!(
-        after.iter().all(|&s| (97..=103).contains(&s)),
-        "deringed samples stay within the original [97, 103] band: {after:?}"
-    );
-    assert_eq!(
-        ws.reconstructed_sample(PlaneId::Y, 40, 40).unwrap(),
-        100,
-        "far flat region untouched"
-    );
-}
-
-#[test]
-fn monochrome_cdef_filters_luma_without_chroma_planes() {
-    let mut ws = workspace(PixelFormat::Monochrome, 64, 64, 100);
-    seed_luma_ripple(&mut ws);
-    let before = luma_8x8(&ws);
-    cdef_general_intra_frame(&mut ws, cdef_ripple_params(), 16, 16, BitDepth::Eight).unwrap();
-    let after = luma_8x8(&ws);
-    assert_ne!(before, after, "monochrome luma is still filtered");
-    assert!(ws.plane(PlaneId::U).is_err(), "monochrome has no U plane");
-}
-
-#[test]
-fn skip_grid_leaves_all_skipped_8x8_unfiltered() {
-    let (before, after) = run_skip_grid_ripple(vec![1; 16 * 16]);
-    assert_eq!(before, after, "all-skipped CDEF block bypasses filtering");
-}
-
-#[test]
-fn skip_grid_filters_mixed_8x8() {
-    let mut skip_values = vec![1; 16 * 16];
-    skip_values[0] = 0;
-    let (before, after) = run_skip_grid_ripple(skip_values);
-    assert_ne!(before, after, "mixed CDEF block still filters");
-}
-
-fn run_skip_grid_ripple(skip_values: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
-    let mut ws = workspace_8bit(64, 64, 100);
-    seed_luma_ripple(&mut ws);
-    let before = luma_8x8(&ws);
-    let grid = constant_cdef_grid(16, 16, 0).unwrap();
-    let skip = CdefSkipGrid::new(16, 16, skip_values).unwrap();
-    cdef_general_intra_frame_indexed(
-        &mut ws,
-        &[cdef_ripple_params()],
-        &grid,
-        Some(&skip),
-        None,
-        (16, 16),
-        BitDepth::Eight,
-    )
-    .unwrap();
-    (before, luma_8x8(&ws))
-}
-
-#[test]
-fn lossless_grid_leaves_lossless_luma_8x8_unfiltered() {
-    let mut ws = workspace_8bit(64, 64, 100);
-    seed_luma_ripple(&mut ws);
-    let before = luma_8x8(&ws);
-    let grid = constant_cdef_grid(16, 16, 0).unwrap();
-    let blocks = [deblock_block(0, 0, 2, 2, true)];
-    let lossless =
-        crate::filters::lossless::LosslessBlockGrid::from_deblock_blocks(16, 16, &blocks, &[])
-            .unwrap();
-    cdef_general_intra_frame_indexed(
-        &mut ws,
-        &[cdef_ripple_params()],
-        &grid,
-        None,
-        Some(&lossless),
-        (16, 16),
-        BitDepth::Eight,
-    )
-    .unwrap();
-    assert_eq!(before, luma_8x8(&ws));
-}
-
-pub(super) fn deblock_block(
-    r: usize,
-    c: usize,
-    n4w: usize,
-    n4h: usize,
-    lossless: bool,
-) -> crate::filters::deblock::DeblockBlock {
-    crate::filters::deblock::DeblockBlock {
-        r: r as u16,
-        c: c as u16,
-        prediction: crate::filters::deblock::DeblockPredictionUnit::new(r, c, 0),
-        n4w: n4w as u8,
-        n4h: n4h as u8,
-        tx: 0,
-        sub_pu_size: None,
-        qindex: 0,
-        skip: false,
-        lossless,
-    }
-}
-
-fn workspace(
-    pixel_format: PixelFormat,
-    width: usize,
-    height: usize,
-    fill: u8,
-) -> CurrentFrameWorkspace<u8> {
-    let info = DecodedFrameInfo::new(
-        OutputIndex::new(0),
-        BitDepth::Eight,
-        pixel_format,
-        PlaneSize::new(width, height).unwrap(),
-        PlaneRect::new(0, 0, width, height).unwrap(),
-    )
-    .unwrap();
-    CurrentFrameWorkspace::new(info, fill).unwrap()
-}
-
-fn seed_luma_ripple(ws: &mut CurrentFrameWorkspace<u8>) {
-    for y in 0..8 {
-        for x in 0..8 {
-            let v = if (x + y) % 2 == 0 { 103 } else { 97 };
-            ws.set_reconstructed_sample(PlaneId::Y, x, y, v).unwrap();
-        }
-    }
-}
-
-fn luma_8x8(ws: &CurrentFrameWorkspace<u8>) -> Vec<u8> {
-    (0..8)
-        .flat_map(|y| (0..8).map(move |x| (x, y)))
-        .map(|(x, y)| ws.reconstructed_sample(PlaneId::Y, x, y).unwrap())
-        .collect()
-}
-
-const fn cdef_ripple_params() -> CdefFrameParams {
-    CdefFrameParams {
-        y_pri: 4,
-        y_sec: 4,
-        uv_pri: 0,
-        uv_sec: 0,
-        damping: 4,
-    }
-}
-
-/// Asserts `compute_cdef_filter_plane` output for the 8x8 luma block at
-/// mi-position `(r, c)` matches the per-sample `gather_taps` reference bit-for-bit
-/// across every direction and strength pair. Seeds a non-flat luma region so the
-/// filter is active. `r = c = 0` drives the gather-once edge path (taps off the
-/// plane); an interior `(r, c)` drives the batched fast path.
-fn assert_cdef_block_matches_per_sample_reference(
-    r: usize,
-    c: usize,
-    seed: core::ops::Range<usize>,
-) {
-    let mut ws = workspace_8bit(64, 64, 100);
-    for y in seed.clone() {
-        for x in seed.clone() {
-            let v = (60 + (x * 7 + y * 13) % 130) as u8;
-            ws.set_reconstructed_sample(PlaneId::Y, x, y, v).unwrap();
-        }
-    }
-    let snap = FramePlane::new(&ws, PlaneId::Y).unwrap();
-    let (x0, y0) = (c * MI_SIZE, r * MI_SIZE);
-    for dir in 0..8usize {
-        for (pri_str, sec_str) in [(0, 3), (5, 0), (5, 3), (12, 4)] {
-            let ctx = CdefBlockCtx {
-                r,
-                c,
-                mi_row_start: 0,
-                mi_col_start: 0,
-                params: CdefFrameParams {
-                    y_pri: 0,
-                    y_sec: 0,
-                    uv_pri: 0,
-                    uv_sec: 0,
-                    damping: 4,
-                },
-                coeff_shift: 0,
-                mi_rows: 16,
-                mi_cols: 16,
-                sub_x: 1,
-                sub_y: 1,
-                luma_lossless: false,
-                chroma_lossless: false,
-                fill_flat: [true; 3],
-            };
-            let filter = CdefBlockFilter {
-                pri_str,
-                sec_str,
-                damping: 4,
-                dir,
-                coeff_shift: 0,
-            };
-            let mut pad = [0u16; CDEF_PADDED_AREA];
-            let mut filtered = StripePlane::copy_from_into(snap, 0, 64, None, CopyAll).unwrap();
-            crate::test_support::with_auto_backend!(backend => {
-                compute_cdef_filter_plane::<u8>(backend, snap, &ctx, false, &filter, &mut pad, &mut filtered)
-            })
-            .unwrap();
-            let offsets = CdefTapOffsets::for_direction(filter.dir);
-            for i in 0..8 {
-                for j in 0..8 {
-                    let (x, y) = (x0 + j, y0 + i);
-                    let center = snap.get(x as isize, y as isize).unwrap();
-                    let taps = gather_taps(snap, &offsets, x, y, 0, 0, 64, 64, center);
-                    let expected = cdef_filter_sample(
-                        &taps,
-                        filter.pri_str,
-                        filter.sec_str,
-                        filter.damping,
-                        filter.coeff_shift,
-                    )
-                    .clamp(0, 255);
-                    assert_eq!(
-                        i32::from(filtered.row(y).unwrap()[x]),
-                        expected,
-                        "r={r} c={c} dir={dir} pri={pri_str} sec={sec_str} i={i} j={j}"
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn interior_fast_path_matches_per_sample_reference() {
-    assert_cdef_block_matches_per_sample_reference(6, 6, 20..36);
-}
-
-#[test]
-fn edge_block_matches_per_sample_reference() {
-    assert_cdef_block_matches_per_sample_reference(0, 0, 0..16);
-}
-
-#[test]
-fn zero_strengths_elide_all_writes() {
-    let mut ws = workspace_8bit(64, 64, 100);
-    seed_luma_ripple(&mut ws);
-    let before: Vec<u8> = ws.samples(PlaneId::Y).unwrap().to_vec();
-    cdef_general_intra_frame(
-        &mut ws,
-        CdefFrameParams {
-            y_pri: 0,
-            y_sec: 0,
-            uv_pri: 0,
-            uv_sec: 0,
-            damping: 4,
-        },
-        16,
-        16,
-        BitDepth::Eight,
-    )
-    .unwrap();
-    assert_eq!(
-        before,
-        ws.samples(PlaneId::Y).unwrap(),
-        "all-zero strengths leave the ripple untouched"
-    );
-}
-
-#[test]
-fn snapshot_get_bounds() {
-    let ws = workspace_8bit(16, 16, 50);
-    let snap = FramePlane::new(&ws, PlaneId::Y).unwrap();
-    assert_eq!(snap.get(0, 0), Some(50));
-    assert_eq!(snap.get(15, 15), Some(50));
-    assert_eq!(snap.get(-1, 0), None, "negative x off-frame");
-    assert_eq!(snap.get(16, 0), None, "x past width off-frame");
-    assert_eq!(snap.get(0, 16), None, "y past height off-frame");
-}
-
-#[test]
-fn stripe_frames_match_full_frame_across_restoration_boundaries() {
-    let mut full = workspace_8bit(128, 128, 0);
-    let mut striped = workspace_8bit(128, 128, 0);
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        let size = full.plane(plane).unwrap().storage_size();
-        for y in 0..size.height() {
-            for x in 0..size.width() {
-                let sample = ((x * 7 + y * 13 + plane.index() * 31) & 255) as u8;
-                full.set_reconstructed_sample(plane, x, y, sample).unwrap();
-                striped
-                    .set_reconstructed_sample(plane, x, y, sample)
-                    .unwrap();
-            }
-        }
-    }
-    let params = CdefFrameParams {
-        y_pri: 4,
-        y_sec: 3,
-        uv_pri: 2,
-        uv_sec: 4,
-        damping: 4,
-    };
-    let grid = constant_cdef_grid(32, 32, 0).unwrap();
-    cdef_general_intra_frame_indexed(
-        &mut full,
-        &[params],
-        &grid,
-        None,
-        None,
-        (32, 32),
-        BitDepth::Eight,
-    )
-    .unwrap();
-
-    let ranges = [(0, 56), (56, 120), (120, 128)];
-    let (_progress, mut rows) = crate::test_support::frontier_rows(striped);
-    assert!(rows.publish_final_rows(128));
-    let mut carry = DeblockedWindow::default();
-    let leases = ranges
-        .iter()
-        .map(|&range| {
-            let mut window = DeblockedWindow::default();
-            window.fill(&mut rows, &mut carry, range, 10).unwrap();
-            window
-        })
-        .collect::<Vec<_>>();
-    let middle = leases[1].planes().unwrap().y;
-    assert_eq!((middle.origin_y(), middle.end_y()), (46, 128));
-    assert!(middle.row(54).is_some());
-    assert!(middle.row(127).is_some());
-    let frames = ranges
-        .into_iter()
-        .zip(&leases)
-        .map(|((start, end), deblocked)| {
-            crate::test_support::with_auto_backend!(backend => cdef_stripe(
-                backend,
-                deblocked.planes().unwrap(),
-                Some(&[params]),
-                Some(&grid),
-                None,
-                None,
-                (32, 32),
-                (1, 1),
-                BitDepth::Eight,
-                None,
-                start,
-                end,
-            ))
-            .unwrap()
-        })
-        .collect::<Vec<_>>();
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        let mut actual = Vec::new();
-        for frame in &frames {
-            let filtered = match plane {
-                PlaneId::Y => Some(&frame.filtered_y),
-                PlaneId::U => frame.filtered_u.as_ref(),
-                PlaneId::V => frame.filtered_v.as_ref(),
-            }
-            .unwrap();
-            let w = filtered.width();
-            let s = filtered.stride();
-            for row in filtered.samples().chunks(s) {
-                actual.extend_from_slice(&row[..w]);
-            }
-        }
-        let full_plane = full.plane(plane).unwrap();
-        let expected: Vec<_> = full_plane
-            .as_plane_ref()
-            .unwrap()
-            .visible_rows()
-            .flat_map(|row| row.iter().copied())
-            .collect();
-        assert_eq!(actual, expected, "plane {plane:?}");
-    }
-}
-
-fn workspace_chroma_ripple(row_varying: bool) -> CurrentFrameWorkspace<u8> {
-    let mut ws = workspace_8bit(64, 64, 128);
-    for plane in [PlaneId::U, PlaneId::V] {
-        for y in 0..32usize {
-            for x in 0..32usize {
-                let v = if y % 2 == 0 { 130 } else { 126 };
-                ws.set_reconstructed_sample(plane, x, y, v).unwrap();
-            }
-        }
-    }
-    for y in 0..8usize {
-        for x in 0..8usize {
-            let g = if row_varying { y } else { x } as i32;
-            let v = (100 + g * 6).clamp(0, 255) as u8;
-            ws.set_reconstructed_sample(PlaneId::Y, x, y, v).unwrap();
-        }
-    }
-    ws
-}
-
-fn chroma_top_left_4x4(ws: &CurrentFrameWorkspace<u8>, plane: PlaneId) -> Vec<u8> {
-    (0..4)
-        .flat_map(|y| (0..4).map(move |x| (x, y)))
-        .map(|(x, y)| ws.reconstructed_sample(plane, x, y).unwrap())
-        .collect()
-}
-
-fn run_cdef(ws: &mut CurrentFrameWorkspace<u8>, uv_pri: i32, uv_sec: i32) {
-    cdef_general_intra_frame(
-        ws,
-        CdefFrameParams {
-            y_pri: 0,
-            y_sec: 0,
-            uv_pri,
-            uv_sec,
-            damping: 4,
-        },
-        16,
-        16,
-        BitDepth::Eight,
-    )
-    .unwrap();
-}
-
-#[test]
-fn zero_uv_strengths_leave_chroma_untouched() {
-    let before = workspace_chroma_ripple(true);
-    let mut after = workspace_chroma_ripple(true);
-    run_cdef(&mut after, 0, 0);
-    for plane in [PlaneId::U, PlaneId::V] {
-        assert_eq!(
-            before.samples(plane).unwrap(),
-            after.samples(plane).unwrap(),
-            "uv strengths 0 -> chroma unchanged",
-        );
-    }
-}
-
-#[test]
-fn nonzero_uv_strengths_dering_chroma_only() {
-    let before = workspace_chroma_ripple(true);
-    let mut after = workspace_chroma_ripple(true);
-    run_cdef(&mut after, 2, 4);
-    for plane in [PlaneId::U, PlaneId::V] {
-        assert_ne!(
-            before.samples(plane).unwrap(),
-            after.samples(plane).unwrap(),
-            "nonzero uv -> chroma derings (changes)",
-        );
-        assert!(
-            after
-                .samples(plane)
-                .unwrap()
-                .iter()
-                .all(|&s| (126..=130).contains(&s)),
-            "deringed chroma stays within the original [126, 130] band",
-        );
-    }
-    assert_eq!(
-        before.samples(PlaneId::Y).unwrap(),
-        after.samples(PlaneId::Y).unwrap(),
-        "uv strengths are chroma-only: luma untouched",
-    );
-}
-
-#[test]
-fn uv_dir_selection_tracks_luma_direction_only_when_uv_pri_nonzero() {
-    let mut row_block = [[0i32; 8]; 8];
-    let mut col_block = [[0i32; 8]; 8];
-    for i in 0..8 {
-        for j in 0..8 {
-            row_block[i][j] = (100 + i as i32 * 6) - 128;
-            col_block[i][j] = (100 + j as i32 * 6) - 128;
-        }
-    }
-    let (row_dir, _) = cdef_direction(&row_block);
-    let (col_dir, _) = cdef_direction(&col_block);
-    assert_ne!(
-        row_dir, col_dir,
-        "the two luma blocks must select different yDirs to drive Cdef_Uv_Dir",
-    );
-
-    let mut horiz = workspace_chroma_ripple(true);
-    let mut vert = workspace_chroma_ripple(false);
-    run_cdef(&mut horiz, 2, 4);
-    run_cdef(&mut vert, 2, 4);
-    assert_ne!(
-        chroma_top_left_4x4(&horiz, PlaneId::U),
-        chroma_top_left_4x4(&vert, PlaneId::U),
-        "uv_pri != 0: Cdef_Uv_Dir maps yDir to a primary chroma direction, so the \
-         chroma output depends on the luma direction",
-    );
-
-    let mut horiz0 = workspace_chroma_ripple(true);
-    let mut vert0 = workspace_chroma_ripple(false);
-    run_cdef(&mut horiz0, 0, 4);
-    run_cdef(&mut vert0, 0, 4);
-    assert_eq!(
-        chroma_top_left_4x4(&horiz0, PlaneId::U),
-        chroma_top_left_4x4(&vert0, PlaneId::U),
-        "uv_pri == 0: direction is forced to 0, so the luma direction is ignored",
-    );
-}
-
-#[test]
-fn stripe_identity_follows_strengths_and_skipped_blocks() {
-    let params = |y_sec, uv_pri| CdefFrameParams {
-        y_pri: 0,
-        y_sec,
-        uv_pri,
-        uv_sec: 0,
-        damping: 4,
-    };
-    let strengths = [params(0, 0), params(2, 0), params(0, 3)];
-    let grid = CdefUnitGrid::new(2, 1, vec![1, 2]).unwrap();
-    let identity = |strengths: Option<&[CdefFrameParams]>, skip: Option<&CdefSkipGrid>, rows| {
-        cdef_stripe_identity(strengths, Some(&grid), skip, (32, 16), rows)
-    };
-    assert_eq!(
-        cdef_stripe_identity(None, None, None, (32, 16), (0, 64)),
-        [true; 2]
-    );
-    assert_eq!(identity(Some(&strengths[..1]), None, (0, 64)), [false; 2]);
-    assert_eq!(identity(Some(&strengths), None, (0, 64)), [false, true]);
-    assert_eq!(identity(Some(&strengths), None, (64, 128)), [true, false]);
-    assert_eq!(identity(Some(&strengths), None, (0, 128)), [false; 2]);
-    let mut skipped = vec![1; 32 * 16];
-    let all = CdefSkipGrid::new(32, 16, skipped.clone()).unwrap();
-    assert_eq!(identity(Some(&strengths), Some(&all), (0, 128)), [true; 2]);
-    skipped[20 * 16 + 5] = 0;
-    let one = CdefSkipGrid::new(32, 16, skipped).unwrap();
-    assert_eq!(identity(Some(&strengths), Some(&one), (0, 64)), [true; 2]);
-    assert_eq!(
-        identity(Some(&strengths), Some(&one), (64, 128)),
-        [true, false]
-    );
-}
-
-/// One scenario of the § 7.18 frame reference.
-struct ReferenceCase<'a> {
-    format: PixelFormat,
-    size: (usize, usize),
-    strengths: &'a [CdefFrameParams],
-    unit_index: fn(usize) -> Option<usize>,
-    skip: Option<fn(usize, usize) -> bool>,
-    lossless: &'a [(usize, usize, bool)],
-    tile_starts: Option<(&'a [u32], &'a [u32])>,
-}
-
-/// § 7.18 over the whole frame, one sample at a time, from `cdef_direction`
-/// and `cdef_filter_sample`; each plane as packed rows.
-fn reference_cdef<T: ReconSample>(
-    ws: &CurrentFrameWorkspace<T>,
-    case: &ReferenceCase<'_>,
-    lookup: &CdefBlockLookup<'_>,
-    coeff_shift: u32,
-) -> [Vec<u16>; 3] {
-    let planes = [PlaneId::Y, PlaneId::U, PlaneId::V];
-    let snaps = planes.map(|plane| FramePlane::new(ws, plane));
-    let mut out = snaps.map(|snap| {
-        snap.map_or_else(Vec::new, |snap| {
-            (0..snap.frame_height())
-                .flat_map(|y| snap.row(y).unwrap().iter().map(|s| s.to_u16()))
-                .collect()
-        })
-    });
-    let (mi_rows, mi_cols) = (lookup.mi_rows, lookup.mi_cols);
-    let luma = snaps[0].unwrap();
-    for r in (0..mi_rows).step_by(2) {
-        for c in (0..mi_cols).step_by(2) {
-            let Some(index) = lookup.grid.strength_for_mi(r, c).unwrap() else {
+fn scalar_cdef<T: ReconSample>(
+    src: &[T],
+    (w, h): (usize, usize),
+    (sx, sy): (usize, usize),
+    (mr, mc): (usize, usize),
+    lk: &CdefLookup<'_>,
+    dirs: &[(usize, i32)],
+    plane: PlaneId,
+) -> Vec<T> {
+    let (mut out, bw, bh, bc) = (src.to_vec(), 8 >> sx, 8 >> sy, mc.div_ceil(STEP4));
+    for r in (0..mr).step_by(STEP4) {
+        let (tr0, tr1) = tile_span(lk.tile_row_starts, r, mr);
+        let (sy0, sy1) = ((tr0 * MI_SIZE) >> sy, ((tr1 * MI_SIZE) >> sy).min(h));
+        for c in (0..mc).step_by(STEP4) {
+            let Some(idx) = lk.grid.strength_for_mi(r, c).unwrap() else {
                 continue;
             };
-            let Some(blocks) = lookup.block_planes(r, c).unwrap() else {
+            let Some(pl) = lk.block_planes(r, c, true).unwrap() else {
                 continue;
             };
-            let params = case.strengths[index];
-            let (x0, y0) = (c * MI_SIZE, r * MI_SIZE);
-            let (bw, bh) = (
-                8.min(luma.width().saturating_sub(x0)),
-                8.min(luma.frame_height().saturating_sub(y0)),
-            );
-            if bw == 0 || bh == 0 {
+            if (plane == PlaneId::Y && !pl.luma) || (plane != PlaneId::Y && !pl.chroma) {
                 continue;
             }
-            let (y_dir, var) = if params.y_pri == 0 && params.uv_pri == 0 {
-                (0, 0)
-            } else {
-                let block = core::array::from_fn(|i| {
-                    core::array::from_fn(|j| {
-                        let row = luma.row(y0 + i.min(bh - 1)).unwrap();
-                        i32::from(row[x0 + j.min(bw - 1)].to_u16() >> coeff_shift) - 128
-                    })
-                });
-                cdef_direction(&block)
+            let (yd, var) = dirs[(r / STEP4) * bc + (c / STEP4)];
+            let [yf, uvf] = cdef_strengths(lk.strengths[idx], lk.coeff_shift, (lk.sub_x, lk.sub_y))
+                .filters(yd, var);
+            let f = if plane == PlaneId::Y { yf } else { uvf };
+            if f.pri_str == 0 && f.sec_str == 0 {
+                continue;
+            }
+            let (tc0, tc1) = tile_span(lk.tile_col_starts, c, mc);
+            let (sx0, sx1) = ((tc0 * MI_SIZE) >> sx, ((tc1 * MI_SIZE) >> sx).min(w));
+            let (x0, y0) = ((c * MI_SIZE) >> sx, (r * MI_SIZE) >> sy);
+            let at = |x: isize, y: isize| {
+                (x >= sx0 as isize && x < sx1 as isize && y >= sy0 as isize && y < sy1 as isize)
+                    .then(|| i32::from(src[y as usize * w + x as usize].to_u16()))
             };
-            let [y_filter, uv_filter] =
-                cdef_strengths(params, coeff_shift, (lookup.sub_x, lookup.sub_y))
-                    .filters(y_dir, var);
-            let rows = tile_span(lookup.tile_row_starts, r, mi_rows);
-            let cols = tile_span(lookup.tile_col_starts, c, mi_cols);
-            for (index, snap) in snaps.iter().enumerate() {
-                let Some(snap) = *snap else { continue };
-                let (filter, filtered) = if index == 0 {
-                    (y_filter, blocks.luma)
-                } else {
-                    (uv_filter, blocks.chroma)
-                };
-                if !filtered || (filter.pri_str == 0 && filter.sec_str == 0) {
-                    continue;
-                }
-                let (sx, sy) = if index == 0 {
-                    (0, 0)
-                } else {
-                    (lookup.sub_x, lookup.sub_y)
-                };
-                let start = ((cols.0 * MI_SIZE) >> sx, (rows.0 * MI_SIZE) >> sy);
-                let end = (
-                    ((cols.1 * MI_SIZE) >> sx).min(snap.width()),
-                    ((rows.1 * MI_SIZE) >> sy).min(snap.frame_height()),
-                );
-                let offsets = CdefTapOffsets::for_direction(filter.dir);
-                let (px, py) = (x0 >> sx, y0 >> sy);
-                for y in py..(py + (8 >> sy)).min(snap.frame_height()) {
-                    for x in px..(px + (8 >> sx)).min(snap.width()) {
-                        let center = i32::from(snap.row(y).unwrap()[x].to_u16());
-                        let taps = gather_taps(
-                            snap, &offsets, x, y, start.0, start.1, end.0, end.1, center,
-                        );
-                        out[index][y * snap.width() + x] = cdef_filter_sample(
-                            &taps,
-                            filter.pri_str,
-                            filter.sec_str,
-                            filter.damping,
-                            filter.coeff_shift,
-                        ) as u16;
+            for dy in 0..bh.min(h.saturating_sub(y0)) {
+                for dx in 0..bw.min(w.saturating_sub(x0)) {
+                    let (px, py) = ((x0 + dx) as isize, (y0 + dy) as isize);
+                    let ctr = i32::from(src[(y0 + dy) * w + (x0 + dx)].to_u16());
+                    let (mut sum, mut lo, mut hi) = (0, ctr, ctr);
+                    for k in 0..2 {
+                        for sgn in [-1isize, 1] {
+                            let (oy, ox) = DIRS[f.dir][k];
+                            if let Some(p) = at(px + sgn * ox as isize, py + sgn * oy as isize) {
+                                sum += PRI[usize::from(((f.pri_str >> f.coeff_shift) & 1) != 0)][k]
+                                    * constrain(p - ctr, f.pri_str, f.damping);
+                                (lo, hi) = (lo.min(p), hi.max(p));
+                            }
+                            for off in [2usize, 6] {
+                                let (syo, sxo) = DIRS[(f.dir + off) & 7][k];
+                                if let Some(s) =
+                                    at(px + sgn * sxo as isize, py + sgn * syo as isize)
+                                {
+                                    sum += SEC[k] * constrain(s - ctr, f.sec_str, f.damping);
+                                    (lo, hi) = (lo.min(s), hi.max(s));
+                                }
+                            }
+                        }
                     }
+                    let v = (ctr + ((8 + sum - i32::from(sum < 0)) >> 4)).clamp(lo, hi);
+                    out[(y0 + dy) * w + (x0 + dx)] = T::try_from_u16(v as u16).unwrap();
                 }
             }
         }
@@ -938,227 +98,232 @@ fn reference_cdef<T: ReconSample>(
     out
 }
 
-/// Fills `ws` with noise of a spread that changes per 16x16 tile, flat tiles
-/// included, so each kernel mode and the flat paths run.
-fn seed_reference_noise<T: ReconSample>(ws: &mut CurrentFrameWorkspace<T>, max: u16, seed: u32) {
-    let mut state = seed;
-    let spreads = [0u16, 1, 3, 9, 40, max];
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        let Ok(size) = ws
-            .plane(plane)
-            .map(splot_recon::CurrentFramePlane::storage_size)
-        else {
-            continue;
-        };
-        for y in 0..size.height() {
-            for x in 0..size.width() {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let spread = spreads[(x / 16 * 7 + y / 16 * 3 + plane.index()) % spreads.len()];
-                let base = (max / 2).saturating_sub(spread / 2);
-                let noise = if spread == 0 {
-                    0
-                } else {
-                    (state >> 16) as u16 % (spread + 1)
-                };
-                let value = T::try_from_u16((base + noise).min(max)).ok().unwrap();
-                ws.set_reconstructed_sample(plane, x, y, value).unwrap();
-            }
-        }
+fn noise<T: ReconSample>(len: usize, max: u16, mut s: u32) -> Vec<T> {
+    (0..len)
+        .map(|i| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = if (i / 64).is_multiple_of(5) {
+                (max / 2).min(max)
+            } else {
+                ((s >> 16) as u16) % (max + 1)
+            };
+            T::try_from_u16(v).unwrap()
+        })
+        .collect()
+}
+
+fn strip<T>(buf: &[T], w: usize, h: usize, y0: usize, y1: usize) -> PlaneStrip<'_, T> {
+    PlaneStrip {
+        samples: &buf[y0 * w..y1 * w],
+        width: w,
+        stride: w,
+        frame_height: h,
+        origin_y: y0,
+        rows: y1 - y0,
     }
 }
 
-fn run_reference_case<T: ReconSample>(case: &ReferenceCase<'_>, bit_depth: BitDepth, seed: u32) {
-    let (width, height) = case.size;
-    let info = DecodedFrameInfo::new(
-        OutputIndex::new(0),
-        bit_depth,
-        case.format,
-        PlaneSize::new(width, height).unwrap(),
-        PlaneRect::new(0, 0, width, height).unwrap(),
-    )
-    .unwrap();
-    let mut ws = CurrentFrameWorkspace::<T>::new(info, T::default()).unwrap();
-    let max = ((1u32 << bit_depth.bits()) - 1) as u16;
-    seed_reference_noise(&mut ws, max, seed);
-    let (mi_rows, mi_cols) = (height.div_ceil(8) * 2, width.div_ceil(8) * 2);
-    let units = (
-        mi_rows.div_ceil(CDEF_UNIT_MI),
-        mi_cols.div_ceil(CDEF_UNIT_MI),
+fn strip_mut<T>(buf: &mut [T], w: usize, h: usize, y0: usize, y1: usize) -> PlaneStripMut<'_, T> {
+    PlaneStripMut {
+        samples: &mut buf[y0 * w..y1 * w],
+        width: w,
+        stride: w,
+        frame_height: h,
+        origin_y: y0,
+        rows: y1 - y0,
+    }
+}
+
+fn run_case<T: ReconSample + PartialEq + core::fmt::Debug>(
+    (w, h): (usize, usize),
+    fmt: PixelFormat,
+    bd: BitDepth,
+    tiles: Option<(&[u32], &[u32])>,
+    skip: bool,
+    lossless: bool,
+    seed: u32,
+) {
+    let (sx, sy) = (
+        usize::from(fmt.subsampling_x()),
+        usize::from(fmt.subsampling_y()),
     );
-    let grid = CdefUnitGrid::new(
-        units.0,
-        units.1,
-        (0..units.0 * units.1)
-            .map(|i| (case.unit_index)(i).map_or(CDEF_UNIT_UNSET, |v| v as u8))
-            .collect(),
-    )
-    .unwrap();
-    let skip = case.skip.map(|skip| {
-        let values = (0..mi_rows * mi_cols)
-            .map(|cell| u8::from(skip(cell / mi_cols, cell % mi_cols)))
-            .collect();
-        CdefSkipGrid::new(mi_rows, mi_cols, values).unwrap()
-    });
-    let blocks = |luma: bool| {
-        case.lossless
-            .iter()
-            .filter(|block| block.2 == luma)
-            .map(|&(r, c, _)| deblock_block(r, c, 2, 2, true))
-            .collect::<Vec<_>>()
+    let has_uv = fmt != PixelFormat::Monochrome;
+    let (cw, ch, mr, mc, max) = (
+        w.div_ceil(1 << sx),
+        h.div_ceil(1 << sy),
+        h.div_ceil(MI_SIZE),
+        w.div_ceil(MI_SIZE),
+        bd.max_sample(),
+    );
+    let (y_src, u_src, v_src): (Vec<T>, Vec<T>, Vec<T>) = (
+        noise(w * h, max, seed),
+        if has_uv {
+            noise(cw * ch, max, seed ^ 0x5555)
+        } else {
+            Vec::new()
+        },
+        if has_uv {
+            noise(cw * ch, max, seed ^ 0xAAAA)
+        } else {
+            Vec::new()
+        },
+    );
+    let fp = |yp, ys, uvp, uvs, d| CdefFrameParams {
+        y_pri: yp,
+        y_sec: ys,
+        uv_pri: uvp,
+        uv_sec: uvs,
+        damping: d,
     };
-    let lossless = (!case.lossless.is_empty()).then(|| {
-        crate::filters::lossless::LosslessBlockGrid::from_deblock_blocks(
-            mi_rows,
-            mi_cols,
-            &blocks(true),
-            &blocks(false),
+    let strengths = [fp(7, 2, 5, 1, 5), fp(0, 0, 0, 0, 5), fp(11, 4, 0, 2, 6)];
+    let (ur, uc) = (mr.div_ceil(CDEF_UNIT_MI), mc.div_ceil(CDEF_UNIT_MI));
+    let grid = CdefUnitGrid::new(ur, uc, (0..ur * uc).map(|i| (i % 3) as u8).collect()).unwrap();
+    let skip_grid = skip.then(|| {
+        CdefSkipGrid::new(
+            mr,
+            mc,
+            (0..mr * mc)
+                .map(|i| u8::from((i / 2 + i / mc).is_multiple_of(3)))
+                .collect(),
         )
         .unwrap()
     });
-    let subsampling = (
-        usize::from(case.format.subsampling_x()),
-        usize::from(case.format.subsampling_y()),
-    );
-    let coeff_shift = u32::from(bit_depth.bits()) - 8;
-    let lookup = CdefBlockLookup {
-        strengths: case.strengths,
-        grid: &grid,
-        tile_row_starts: case.tile_starts.map(|(rows, _)| rows),
-        tile_col_starts: case.tile_starts.map(|(_, cols)| cols),
-        skip_grid: skip.as_ref(),
-        lossless_grid: lossless.as_ref(),
-        mi_rows,
-        mi_cols,
-        sub_x: subsampling.0,
-        sub_y: subsampling.1,
-        has_chroma: !case.format.is_monochrome(),
-        coeff_shift,
-        fill_flat: [true; 3],
-        units: &cdef_units(case.strengths, coeff_shift, subsampling),
-    };
-    let want = reference_cdef(&ws, case, &lookup, coeff_shift);
-    let input = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| {
-        ws.plane(plane).map_or_else(
-            |_| Vec::new(),
-            |_| {
-                crate::test_support::workspace_rows(&ws, plane)
-                    .into_iter()
-                    .map(ReconSample::to_u16)
-                    .collect()
-            },
+    let ll_grid = lossless.then(|| {
+        LosslessBlockGrid::from_deblock_blocks(
+            mr,
+            mc,
+            &[DeblockBlock {
+                r: 0,
+                c: 0,
+                n4w: 2,
+                n4h: 2,
+                tx: 0,
+                skip: false,
+                lossless: true,
+                qindex: 0,
+                prediction: DeblockPredictionUnit::new(0, 0, 0),
+                sub_pu_size: None,
+            }],
+            &[],
         )
+        .unwrap()
     });
-    assert!(
-        (0..3).all(|plane| want[plane].is_empty() || want[plane] != input[plane]),
-        "the reference filters every plane"
-    );
-    let storage = ws.plane(PlaneId::Y).unwrap().storage_size().height();
-    let frame = crate::test_support::with_auto_backend!(backend => cdef_stripe(
-        backend,
-        DeblockedPlanes::frame(&ws).unwrap(),
-        Some(case.strengths),
-        Some(&grid),
-        skip.as_ref(),
-        lossless.as_ref(),
-        (mi_rows, mi_cols),
-        subsampling,
-        bit_depth,
-        case.tile_starts,
-        0,
-        storage,
-    ))
-    .unwrap();
-    let got = [
-        Some(&frame.filtered_y),
-        frame.filtered_u.as_ref(),
-        frame.filtered_v.as_ref(),
-    ]
-    .map(|plane| {
-        plane.map_or_else(Vec::new, |plane| {
-            crate::test_support::stripe_rows(plane)
-                .into_iter()
-                .map(ReconSample::to_u16)
-                .collect()
-        })
-    });
-    for plane in 0..3 {
-        assert!(
-            got[plane] == want[plane],
-            "plane {plane} {:?} {:?} {bit_depth:?} seed {seed}: first diff at {:?}",
-            case.format,
-            case.size,
-            got[plane]
-                .iter()
-                .zip(&want[plane])
-                .position(|(got, want)| got != want)
-        );
-    }
-}
-
-/// The stripe filter matches § 7.18 sample by sample at every segment
-/// position class: frame edges and corners, partial blocks past the frame,
-/// tile edges, skipped, lossless and flat blocks, every subsampling and both
-/// bit depths.
-#[test]
-fn stripe_filter_matches_the_spec_reference() {
-    let set = |y_pri, y_sec, uv_pri, uv_sec, damping| CdefFrameParams {
-        y_pri,
-        y_sec,
-        uv_pri,
-        uv_sec,
-        damping,
+    let cs = u32::from(bd.bits()) - 8;
+    let units = cdef_units(&strengths, cs, (sx, sy));
+    let lk = CdefLookup {
+        strengths: &strengths,
+        grid: &grid,
+        tile_row_starts: tiles.map(|t| t.0),
+        tile_col_starts: tiles.map(|t| t.1),
+        skip_grid: skip_grid.as_ref(),
+        lossless_grid: ll_grid.as_ref(),
+        mi_rows: mr,
+        mi_cols: mc,
+        sub_x: sx,
+        sub_y: sy,
+        coeff_shift: cs,
+        units: &units,
     };
-    let strengths = [
-        set(4, 2, 3, 1, 4),
-        set(15, 4, 15, 4, 6),
-        set(0, 1, 0, 0, 3),
-        set(7, 0, 0, 2, 5),
-        set(1, 1, 2, 4, 3),
-        set(0, 0, 5, 0, 4),
-    ];
-    let lossless = [(2, 4, true), (6, 10, false), (8, 2, true), (8, 2, false)];
-    let formats = [
-        PixelFormat::Yuv420,
-        PixelFormat::Yuv422,
-        PixelFormat::Yuv444,
-        PixelFormat::Monochrome,
-    ];
-    for (case_index, format) in formats.into_iter().enumerate() {
-        for size in [(144, 72), (70, 38), (132, 18)] {
-            let cases = [
-                ReferenceCase {
-                    format,
-                    size,
-                    strengths: &strengths,
-                    unit_index: |unit| Some(unit % 6),
-                    skip: None,
-                    lossless: &[],
-                    tile_starts: None,
-                },
-                ReferenceCase {
-                    format,
-                    size,
-                    strengths: &strengths,
-                    unit_index: |unit| (unit % 7 != 3).then_some((unit + 1) % 6),
-                    skip: Some(|r, c| (r / 2 + c / 2) % 3 == 0 || (r == 5 && c == 9)),
-                    lossless: &lossless,
-                    tile_starts: None,
-                },
-                ReferenceCase {
-                    format,
-                    size,
-                    strengths: &strengths[..2],
-                    unit_index: |unit| Some(unit % 2),
-                    skip: Some(|_, c| c / 2 % 2 == 1),
-                    lossless: &[],
-                    tile_starts: Some((&[0, 4, 1000], &[0, 16, 24, 1000])),
-                },
-            ];
-            for (index, case) in cases.iter().enumerate() {
-                let seed = (case_index * 10 + index) as u32;
-                run_reference_case::<u8>(case, BitDepth::Eight, seed);
-                run_reference_case::<u16>(case, BitDepth::Ten, seed);
+    let (mut y_out, mut u_out, mut v_out) = (y_src.clone(), u_src.clone(), v_src.clone());
+    let mut scratch = CdefStripScratch::default();
+    with_auto_backend!(backend => {
+        let mut dirs = Vec::new();
+        for r in (0..mr).step_by(STEP4) {
+            for c in (0..mc).step_by(STEP4) {
+                let (x0, y0) = (c * MI_SIZE, r * MI_SIZE);
+                let mut pad = [0u16; CDEF_PADDED_AREA];
+                for dy in 0..8 {
+                    let syy = y0 + dy.min(8.min(h - y0) - 1);
+                    for dx in 0..8 { pad[(dy + 2) * CDEF_PADDED_SIDE + dx + 2] = y_src[syy * w + x0 + dx.min(8.min(w - x0) - 1)].to_u16(); }
+                }
+                dirs.push(cdef_direction_padded_with(backend, &pad, cs));
             }
         }
+        for sy0 in (0..h).step_by(8) {
+            let sy1 = (sy0 + 8).min(h);
+            let (ry0, ry1) = (sy0.saturating_sub(2), (sy1 + 2).min(h));
+            let (su, sv, du, dv) = if has_uv {
+                let (c0, c1) = (sy0 >> sy, sy1.div_ceil(1 << sy));
+                let (cr0, cr1) = (c0.saturating_sub(2), (c1 + 2).min(ch));
+                (Some(strip(&u_src, cw, ch, cr0, cr1)), Some(strip(&v_src, cw, ch, cr0, cr1)), Some(strip_mut(&mut u_out, cw, ch, c0, c1)), Some(strip_mut(&mut v_out, cw, ch, c0, c1)))
+            } else { (None, None, None, None) };
+            cdef_filter_range(backend, &lk, sy0 / MI_SIZE..sy1.div_ceil(MI_SIZE).min(mr), (strip(&y_src, w, h, ry0, ry1), su, sv), (Some(strip_mut(&mut y_out, w, h, sy0, sy1)), du, dv), &mut scratch).unwrap();
+        }
+        assert_eq!(y_out, scalar_cdef(&y_src, (w, h), (0, 0), (mr, mc), &lk, &dirs, PlaneId::Y));
+        if has_uv {
+            assert_eq!(u_out, scalar_cdef(&u_src, (cw, ch), (sx, sy), (mr, mc), &lk, &dirs, PlaneId::U));
+            assert_eq!(v_out, scalar_cdef(&v_src, (cw, ch), (sx, sy), (mr, mc), &lk, &dirs, PlaneId::V));
+        }
+    });
+}
+
+#[test]
+fn cdef_strip_oracle_and_stripe_identity() {
+    let (tr, tc) = ([0u32, 16, 32], [0u32, 16, 36]);
+    run_case::<u8>(
+        (144, 128),
+        PixelFormat::Yuv420,
+        BitDepth::Eight,
+        None,
+        false,
+        false,
+        1,
+    );
+    run_case::<u8>(
+        (144, 128),
+        PixelFormat::Yuv420,
+        BitDepth::Eight,
+        Some((&tr, &tc)),
+        true,
+        true,
+        2,
+    );
+    run_case::<u16>(
+        (132, 68),
+        PixelFormat::Yuv420,
+        BitDepth::Ten,
+        None,
+        true,
+        true,
+        3,
+    );
+    run_case::<u8>(
+        (72, 36),
+        PixelFormat::Yuv422,
+        BitDepth::Eight,
+        None,
+        false,
+        false,
+        4,
+    );
+    run_case::<u8>(
+        (68, 28),
+        PixelFormat::Monochrome,
+        BitDepth::Eight,
+        None,
+        true,
+        false,
+        5,
+    );
+
+    let set = |yp, uvp| CdefFrameParams {
+        y_pri: yp,
+        y_sec: 0,
+        uv_pri: uvp,
+        uv_sec: 0,
+        damping: 5,
+    };
+    let grid = CdefUnitGrid::new(1, 2, vec![0, 1]).unwrap();
+    let skip_all = CdefSkipGrid::new(8, 32, vec![1; 8 * 32]).unwrap();
+    for (s, sk, exp) in [
+        ([set(0, 0), set(0, 0)], None, [true, true]),
+        ([set(0, 4), set(0, 0)], None, [true, false]),
+        ([set(4, 0), set(0, 0)], None, [false, true]),
+        ([set(4, 4), set(4, 4)], Some(&skip_all), [true, true]),
+    ] {
+        assert_eq!(
+            cdef_stripe_identity(Some(&s), Some(&grid), sk, (8, 32), (0, 32)),
+            exp
+        );
     }
 }

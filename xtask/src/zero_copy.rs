@@ -31,7 +31,6 @@ const AUDITED_UNSAFE_MEDIA_MODULES: &[&str] = &[
     "crates/splot-recon/src/gather.rs",
     "crates/splot-recon/src/subpel_mc/eight_bit/neon/dot.rs",
     "crates/splot-recon/src/warp_prediction/eight_bit.rs",
-    "crates/splot-decode/src/filters/source.rs",
     "crates/splot-decode/src/pipeline/frame_progress.rs",
 ];
 
@@ -649,7 +648,7 @@ mod tests {
     #[test]
     fn reviewed_direct_lease_modules_are_the_only_unsafe_exception() {
         let reviewed = check_source(
-            "crates/splot-decode/src/filters/source.rs",
+            AUDITED_UNSAFE_MEDIA_MODULES[0],
             &[
                 "    // SAFETY: the lease owns this disjoint sample range.",
                 "    unsafe { do_it(); }",
@@ -658,7 +657,7 @@ mod tests {
         );
         assert!(reviewed.is_empty());
         let unreviewed = check_source(
-            "crates/splot-decode/src/filters/source.rs",
+            AUDITED_UNSAFE_MEDIA_MODULES[0],
             &["    unsafe { do_it(); }"],
         );
         assert!(!unreviewed.is_empty());

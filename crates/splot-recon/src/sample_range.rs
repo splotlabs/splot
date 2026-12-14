@@ -19,6 +19,7 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
     /// Checks every sample of every row against `bit_depth` using `backend`.
     /// # Errors
     /// Returns an error when `T` cannot hold `bit_depth` samples or a sample exceeds its maximum.
+    #[inline]
     pub fn new_with(
         backend: SimdBackend,
         rows: &'a [&'a [T]],
@@ -26,35 +27,44 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
     ) -> Result<Self> {
         crate::intra_dc_math::validate_sample_type::<T>(bit_depth)?;
         let max = bit_depth.max_sample();
-        let mut offset = 0;
-        for row in rows {
-            if samples_exceed_with(backend, row, max)
-                && let Some((index, value)) = row
-                    .iter()
-                    .map(|sample| sample.to_u16())
-                    .enumerate()
-                    .find(|&(_, value)| value > max)
-            {
-                return Err(ReconError::SampleOutOfRange {
-                    plane: PlaneId::Y,
-                    sample_index: offset + index,
-                    value,
-                    max,
-                });
+        if T::MAX_VALUE > max {
+            let mut offset = 0;
+            let mut prev: Option<(*const T, usize)> = None;
+            for row in rows {
+                let key = (row.as_ptr(), row.len());
+                if prev != Some(key) {
+                    if samples_exceed_with(backend, row, max)
+                        && let Some((index, value)) = row
+                            .iter()
+                            .map(|sample| sample.to_u16())
+                            .enumerate()
+                            .find(|&(_, value)| value > max)
+                    {
+                        return Err(ReconError::SampleOutOfRange {
+                            plane: PlaneId::Y,
+                            sample_index: offset + index,
+                            value,
+                            max,
+                        });
+                    }
+                    prev = Some(key);
+                }
+                offset += row.len();
             }
-            offset += row.len();
         }
         Ok(Self { rows, bit_depth })
     }
 
     /// The checked rows.
     #[must_use]
+    #[inline]
     pub const fn rows(self) -> &'a [&'a [T]] {
         self.rows
     }
 
     /// Rows `start..end`, still checked; `None` when the range is out of bounds.
     #[must_use]
+    #[inline]
     pub fn sub_rows(self, start: usize, end: usize) -> Option<Self> {
         Some(Self {
             rows: self.rows.get(start..end)?,
@@ -203,22 +213,7 @@ pub fn sum_samples_with<T: SummedSample>(
 }
 
 const EVEN_LANE_MASK: [u16; 16] = [
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
-    u16::MAX,
-    0,
+    0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0,
 ];
 
 #[inline]

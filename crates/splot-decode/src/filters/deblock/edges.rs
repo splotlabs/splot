@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! One plane pass's § 7.17.2 edge decisions, laid out for the batched
-//! kernels: every edge segment the pass owes gets its [`DeblockEdge`], and the
-//! kernels then filter whole columns (vertical edges) and rows (horizontal
-//! edges) of them.
-
 use splot_recon::{
     BitDepth, DeblockEdge, ReconSample, deblock_filter_max_width, deblock_horizontal_edges_with,
     deblock_vertical_edge_band_with, deblock_vertical_edges_with,
@@ -20,38 +15,21 @@ use super::{
     SB_SIZE, StrengthCache, edge_decision, on_sub_pu_edge, starts_tile, sub_pu_base,
 };
 
-/// The edges of one plane pass over the mode-info rows it owes, row-major by
-/// plane 4x4 cell; a vertical-pass column is read at a stride of one row.
 #[derive(Default)]
 pub(crate) struct PassEdges {
     edges: Vec<DeblockEdge>,
     rows: usize,
     cols: usize,
-    /// Edges per row: `cols` padded so that a row's last lane group stores
-    /// inside it.
     stride: usize,
     first_row: usize,
-    /// The vertical pass's per-column lane controls of luma, then of
-    /// chroma, each with the geometry it was laid out for, then the pass's
-    /// per-column filtered-edge marks.
     controls: [(Vec<u16>, ControlKey); 2],
     marks: Vec<u16>,
-    /// Whether each column (vertical pass) or row (horizontal pass) holds
-    /// an edge to filter.
     live: Vec<bool>,
-    /// The last left and current cells of each vertical-pass column that
-    /// differ, and their edge, which every row they meet again repeats.
     seen: Vec<(MiCell, MiCell, DeblockEdge)>,
-    /// Whether each vertical-pass group of [`GROUP`] columns from column 1
-    /// decided its last row's edges only from cells that, met again in the
-    /// next row, decide the same.
     repeat: Vec<bool>,
-    /// Per-plane cached adaptive deblock strengths reused across sections and frames.
     strengths: [Option<Box<StrengthCache>>; 3],
 }
 
-/// Where one plane pass's edges sit: its plane geometry and the frame
-/// geometry its edge decisions read.
 pub(super) struct PassGeometry<'a> {
     pub(super) mi_rows: usize,
     pub(super) mi_cols: usize,
@@ -61,22 +39,14 @@ pub(super) struct PassGeometry<'a> {
     pub(super) height: usize,
 }
 
-/// The geometry a vertical pass's controls follow: its padded stride, plane
-/// width and subsampling, the tile starts (by address and length) and
-/// whether loop filters cross tiles.
 type ControlKey = (usize, usize, usize, (usize, usize), bool);
 
-/// Lane control bits past the 8-bit filter size limit: the edge is a
-/// § 7.17.2 `sbEdge`, or one no filtering crosses.
 const SB_EDGE: u16 = 1 << 8;
 const NO_FILTER: u16 = 1 << 9;
-
-/// Lanes one decision group holds.
 const GROUP: usize = 16;
 
 const LANE_INDEX: [u16; GROUP] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
-/// One lane group's cells on one side of an edge: their [`PlaneFacts`].
 #[derive(Clone, Copy)]
 struct Side<S: Simd> {
     keys: u16x16<S>,
@@ -84,17 +54,12 @@ struct Side<S: Simd> {
     qindex: u16x16<S>,
 }
 
-/// The § 7.17.5 `qThr` and `side` of the `qindex` of each lane, remembering
-/// the last `qindex` met: a frame without delta-q costs two compares per
-/// lane group. Each is kept to 15 bits, so that the 16-bit sum of two sides
-/// cannot wrap; [`DeblockEdge::from_words`] caps both far below that.
 struct Strengths<'a> {
     cache: &'a StrengthCache,
     last: (u16, [u16; 2]),
 }
 
 impl<'a> Strengths<'a> {
-    /// Strengths that have met no `qindex`: `u16::MAX` is above every `MaxQ`.
     fn new(cache: &'a StrengthCache) -> Self {
         Self {
             cache,
@@ -108,7 +73,6 @@ impl<'a> Strengths<'a> {
         (curr.simd_eq(last) & prev.simd_eq(last)).all_true()
     }
 
-    /// `qThr` and `side` of the current, then the previous, side's lanes.
     #[expect(clippy::inline_always, reason = "measured deblock hot path")]
     #[inline(always)]
     fn of<S: Simd>(&mut self, simd: S, curr: u16x16<S>, prev: u16x16<S>) -> [u16x16<S>; 4] {
@@ -119,8 +83,6 @@ impl<'a> Strengths<'a> {
         self.of_distinct(simd, [curr, prev])
     }
 
-    /// [`Self::of`] for lanes that differ: one lookup per distinct `qindex`,
-    /// given to every lane of both sides that holds it.
     #[cold]
     #[inline(never)]
     fn of_distinct<S: Simd>(&mut self, simd: S, sides: [u16x16<S>; 2]) -> [u16x16<S>; 4] {
@@ -148,14 +110,6 @@ impl<'a> Strengths<'a> {
     }
 }
 
-/// The § 7.17.2 decisions of sixteen edges between `prev` and `curr` cells,
-/// as `qThr`, `sideThr`, `maxWidthPos | maxWidthNeg << 8` and the lossless
-/// flags of each lane, zero where it does not filter, plus whether a `valid`
-/// lane has an uncovered side. An edge filters when it is a transform edge,
-/// its current side is coded or starts its prediction unit (`isBlockEdge ||
-/// !skip`), and either side's strengths are both nonzero; its size is
-/// § 7.17.4 `filterSize` clipped by `control`, its widths § 7.17.3, and its
-/// thresholds the § 7.17.2 combination of both sides'.
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
 #[inline(always)]
 fn decide_lanes<S: Simd, const PLANE: usize, const PASS: usize>(
@@ -198,9 +152,6 @@ fn decide_lanes<S: Simd, const PLANE: usize, const PASS: usize>(
     )
 }
 
-/// § 7.17.3 `maxWidthPos` then `maxWidthNeg` on a superblock edge, by luma
-/// or chroma and [`size_code`] filter size, as a lookup on 16-byte lanes:
-/// bytes `0..8` by code, bytes `8..16` the superblock-edge negative widths.
 const WIDTHS: [[u8; 32]; 2] = {
     let mut tables = [[0; 32]; 2];
     let mut entry = 0;
@@ -216,8 +167,6 @@ const WIDTHS: [[u8; 32]; 2] = {
     tables
 };
 
-/// The filter size code of a transform or clipped dimension: `log2(size) - 1`
-/// for the § 7.17.4 sizes 4 to 64, which [`WIDTHS`] maps.
 const fn size_code(size: u32) -> u32 {
     match size.checked_ilog2() {
         Some(log) => log.saturating_sub(1),
@@ -235,7 +184,6 @@ impl PassEdges {
             || self.repeat.capacity() != 0
     }
 
-    /// This storage for the next frame, whose tiles may differ.
     pub(super) fn for_frame(mut self) -> Self {
         for (controls, _) in &mut self.controls {
             controls.clear();
@@ -243,8 +191,6 @@ impl PassEdges {
         self
     }
 
-    /// Drops the decided edges whose luma position lies in a superblock that
-    /// is not `BRU_ACTIVE` (§ 7.17.2).
     pub(super) fn clear_bru_inactive(
         &mut self,
         modes: &crate::filters::bru::BruModeMap,
@@ -252,8 +198,10 @@ impl PassEdges {
     ) {
         let first = self.first_row << plane_pass.plane_sub_y;
         for row_index in 0..self.rows {
-            let r = first + row_index * plane_pass.row_step;
-            let row = row_index * self.stride;
+            let (r, row) = (
+                first + row_index * plane_pass.row_step,
+                row_index * self.stride,
+            );
             for col in 0..self.cols {
                 if !modes.active(r, col << plane_pass.plane_sub_x)
                     && let Some(edge) = self.edges.get_mut(row + col)
@@ -264,7 +212,6 @@ impl PassEdges {
         }
     }
 
-    /// Decides every edge of `plane_pass` from the records on its two sides.
     pub(super) fn build(
         &mut self,
         backend: splot_core::simd::SimdBackend,
@@ -738,7 +685,7 @@ impl PassEdges {
     pub(super) fn apply<T: ReconSample, const PASS: usize>(
         &self,
         backend: splot_core::simd::SimdBackend,
-        ctx: &mut PlaneCtx<'_, '_, T>,
+        ctx: &mut PlaneCtx<'_, T>,
         bit_depth: BitDepth,
     ) -> Result<(), DeblockError> {
         let (width, height, y_origin) = (ctx.width, ctx.height, ctx.y_origin);
@@ -764,7 +711,7 @@ impl PassEdges {
             next += 1;
             if PASS == 0 && line == band.0.start && !band.0.is_empty() {
                 let columns = band.0.clone();
-                let (samples, stride) = ctx.rows.contiguous_mut();
+                let (samples, stride) = (&mut *ctx.samples, ctx.stride);
                 let first =
                     (self.first_row * MI_SIZE - y_origin) * stride + columns.start * MI_SIZE;
                 let edges = self
@@ -810,7 +757,7 @@ impl PassEdges {
                 let fits = y_p >= y_origin + GATHER_HALF && y_p + GATHER_HALF <= height;
                 let full = if fits { lines(inner, 0, width) } else { 0 };
                 if full > 0 {
-                    let (samples, stride) = ctx.rows.contiguous_mut();
+                    let (samples, stride) = (&mut *ctx.samples, ctx.stride);
                     let first = (y_p - y_origin) * stride + x_p;
                     let row = self
                         .edges
@@ -851,24 +798,6 @@ impl PassEdges {
         }
         Ok(())
     }
-}
-
-/// The edge at mode-info (`row`, `col`) of `ctx`, which is on screen.
-#[cfg(test)]
-pub(super) fn edge_at<const PLANE: usize, const PASS: usize>(
-    grid: &MiGrid<'_>,
-    ctx: EdgeContext,
-    geometry: &PassGeometry<'_>,
-    strengths: &StrengthCache,
-) -> Result<DeblockEdge, DeblockError> {
-    let blocks = super::edge_blocks::<PLANE, PASS>(
-        grid,
-        ctx.row,
-        ctx.col,
-        ctx.plane_sub_x,
-        ctx.plane_sub_y,
-    )?;
-    edge_at_blocks::<PLANE, PASS>(blocks, ctx, geometry, strengths)
 }
 
 #[expect(clippy::inline_always, reason = "measured deblock hot path")]
@@ -918,9 +847,6 @@ fn edge_at_blocks<const PLANE: usize, const PASS: usize>(
     .ok_or(DeblockError::SampleFilter)
 }
 
-/// Whether the edge `ctx` between two records repeats along its pass's
-/// other axis: § 7.17.2 reads that axis only through whether their sub-PU
-/// bases match, which holds or fails all along it unless both bases move.
 fn repeats<const PASS: usize>(
     (curr, prev): (&DeblockBlock, &DeblockBlock),
     ctx: EdgeContext,
@@ -941,7 +867,6 @@ fn repeats<const PASS: usize>(
             ))
 }
 
-/// Whether any of `new` differs from `old`, sample by sample.
 fn differs<T: ReconSample>(new: &[T], old: impl IntoIterator<Item = T>) -> bool {
     new.iter()
         .zip(old)
@@ -949,16 +874,9 @@ fn differs<T: ReconSample>(new: &[T], old: impl IntoIterator<Item = T>) -> bool 
         != 0
 }
 
-/// Edges one [`LoneRun`] window holds.
 pub(super) const LONE_RUN: usize = 8;
-
-/// Samples a [`LoneRun`] window holds: four lines of `2 * GATHER_HALF` per
-/// edge.
 const WINDOW: usize = LONE_RUN * MI_SIZE * 2 * GATHER_HALF;
 
-/// Up to [`LONE_RUN`] edges along one line of edge segments from plane
-/// position (`x_p`, `y_p`): side by side for horizontal edges, stacked for
-/// vertical ones.
 #[derive(Clone, Copy)]
 pub(super) struct LoneRun<'a> {
     pub(super) x_p: usize,
@@ -967,16 +885,10 @@ pub(super) struct LoneRun<'a> {
 }
 
 impl LoneRun<'_> {
-    /// Filters the run with the batched kernel on a copy of its lines whose
-    /// samples past the plane or band repeat the last ones inside, across
-    /// the edges and along them, as the per-line path gathers them, then
-    /// writes back the samples inside. A changed sample outside the plane or
-    /// band is the error the per-line path gives; it is checked against the
-    /// plane only when the widest `maxWidthPos` of the run reaches outside.
     pub(super) fn filter<T: ReconSample, const PASS: usize>(
         self,
         backend: splot_core::simd::SimdBackend,
-        ctx: &mut PlaneCtx<'_, '_, T>,
+        ctx: &mut PlaneCtx<'_, T>,
         bit_depth: BitDepth,
     ) -> Result<(), DeblockError> {
         let (x, y, count) = (self.x_p, self.y_p, self.edges.len());
@@ -1009,7 +921,6 @@ impl LoneRun<'_> {
             let start = base + first - GATHER_HALF;
             for (lane, samples) in window.chunks_exact_mut(line).enumerate() {
                 let row = ctx
-                    .rows
                     .row(y + lane.min(real - 1) - ctx.y_origin)
                     .and_then(|row| row.get(start..start + end - first))
                     .ok_or(DeblockError::Workspace)?;
@@ -1022,7 +933,7 @@ impl LoneRun<'_> {
         } else {
             for (i, samples) in window.chunks_exact_mut(lines).enumerate() {
                 let row = base + i.clamp(first, end - 1) - GATHER_HALF - ctx.y_origin;
-                let row = ctx.rows.row(row).ok_or(DeblockError::Workspace)?;
+                let row = ctx.row(row).ok_or(DeblockError::Workspace)?;
                 let (inside, past) = samples.split_at_mut(real);
                 inside.copy_from_slice(row.get(x..x + real).ok_or(DeblockError::Workspace)?); // splot-copy-ok: stage a lone run's window
                 past.fill(inside[real - 1]);
@@ -1051,7 +962,7 @@ impl LoneRun<'_> {
                 let start = base + first - GATHER_HALF;
                 (0..real).any(|lane| {
                     let new = &window[lane * line..(lane + 1) * line];
-                    let row = ctx.rows.row(y + lane - ctx.y_origin);
+                    let row = ctx.row(y + lane - ctx.y_origin);
                     row.and_then(|row| row.get(start..start + end - first))
                         .is_none_or(|old| {
                             differs(&new[..first], core::iter::repeat(old[0]))
@@ -1061,7 +972,7 @@ impl LoneRun<'_> {
             } else {
                 (0..first).chain(end..line).any(|i| {
                     let row = base + i.clamp(first, end - 1) - GATHER_HALF - ctx.y_origin;
-                    let old = ctx.rows.row(row).and_then(|row| row.get(x..x + real));
+                    let old = ctx.row(row).and_then(|row| row.get(x..x + real));
                     old.is_none_or(|old| {
                         differs(&window[i * lines..i * lines + real], old.iter().copied())
                     })
@@ -1073,7 +984,6 @@ impl LoneRun<'_> {
         if PASS == 0 {
             for (lane, samples) in window.chunks_exact(line).take(real).enumerate() {
                 let row = ctx
-                    .rows
                     .row_mut(y + lane - ctx.y_origin)
                     .ok_or(DeblockError::Workspace)?;
                 let start = base + first - GATHER_HALF;
@@ -1084,7 +994,6 @@ impl LoneRun<'_> {
         } else {
             for (i, samples) in window.chunks_exact(lines).enumerate().take(end).skip(first) {
                 let row = ctx
-                    .rows
                     .row_mut(base + i - GATHER_HALF - ctx.y_origin)
                     .ok_or(DeblockError::Workspace)?;
                 row.get_mut(x..x + real)
@@ -1223,6 +1132,7 @@ fn measure_decisions<S: Simd, const PLANE: usize, const PASS: usize>(
     );
 }
 
+#[cfg(test)]
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_edge_decisions() {

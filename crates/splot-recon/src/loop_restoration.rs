@@ -60,6 +60,7 @@ pub struct LoopRestorationPlaneBounds {
 impl LoopRestorationPlaneBounds {
     /// Resolves `bounds` for `plane`.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+    #[inline]
     pub fn new(plane: PlaneId, bounds: &LoopRestorationSourceBounds) -> Result<Self> {
         if bounds.subsampling_x > 1 || bounds.subsampling_y > 1 {
             return Err(ReconError::InvalidParameter {
@@ -126,6 +127,7 @@ impl LoopRestorationPlaneBounds {
 
     /// Inclusive range of plane rows `y` that map to `CdefFrame`.
     #[must_use]
+    #[inline]
     pub fn cdef_rows(&self) -> (isize, isize) {
         (
             self.min_y.max(self.stripe_start),

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_recon::{
-    DpcmDirection, InterIntraMode, InterpolationFilter, IntraCardinalDirection, PlaneRect,
-};
+use splot_recon::{DpcmDirection, InterIntraMode, InterpolationFilter, PlaneRect};
 
 pub use crate::bitstream::tile_payload::SupportedChromaMode as ChromaIntraMode;
 use crate::bitstream::tile_payload::{CflMultiDirection, CflParams, GeneralIntraBlockModes};
@@ -331,45 +329,10 @@ impl BlockLumaPrediction {
             } => {
                 return Self::Dip { mode, transpose };
             }
-            RectLumaPlan::Cardinal { direction, .. } => {
-                Some((cardinal_angle(direction), 0, 0, false))
-            }
-            RectLumaPlan::Middle { p_angle, .. }
-            | RectLumaPlan::OneSidedAbove { p_angle, .. }
-            | RectLumaPlan::OneSidedLeft { p_angle, .. } => Some((p_angle, 0, 0, false)),
-            RectLumaPlan::CardinalMrl {
-                direction,
-                mrl_index,
-                above_mrl_index,
-                secondary_mrl,
-                ..
-            } => Some((
-                cardinal_angle(direction),
-                mrl_index,
-                above_mrl_index,
-                secondary_mrl,
-            )),
-            RectLumaPlan::MiddleMrl {
-                p_angle,
-                mrl_index,
-                above_mrl_index,
-                secondary_mrl,
-                ..
-            }
-            | RectLumaPlan::OneSidedAboveMrl {
-                p_angle,
-                mrl_index,
-                above_mrl_index,
-                secondary_mrl,
-                ..
-            }
-            | RectLumaPlan::OneSidedLeftMrl {
-                p_angle,
-                mrl_index,
-                above_mrl_index,
-                secondary_mrl,
-                ..
-            } => Some((p_angle, mrl_index, above_mrl_index, secondary_mrl)),
+            RectLumaPlan::Directional { p_angle, mrl, .. } => Some(match mrl {
+                Some(m) => (p_angle, m.mrl_index, m.above_mrl_index, m.secondary_mrl),
+                None => (p_angle, 0, 0, false),
+            }),
             RectLumaPlan::Dc { .. } | RectLumaPlan::Paeth { .. } | RectLumaPlan::Smooth { .. } => {
                 None
             }
@@ -394,13 +357,6 @@ impl BlockLumaPrediction {
             ),
             dpcm: modes.luma_dpcm_direction(),
         }
-    }
-}
-
-const fn cardinal_angle(direction: IntraCardinalDirection) -> u16 {
-    match direction {
-        IntraCardinalDirection::Vertical => 90,
-        IntraCardinalDirection::Horizontal => 180,
     }
 }
 

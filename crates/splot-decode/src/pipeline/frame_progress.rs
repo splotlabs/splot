@@ -94,6 +94,7 @@ struct DirectPlaneRegion<T> {
     stride: usize,
     frame_height: usize,
     origin_y: usize,
+    end_y: usize,
 }
 
 unsafe impl<T: Send> Send for DirectPlaneRegion<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
@@ -118,13 +119,18 @@ impl<T: ReconSample> DirectPlaneTarget<T> {
     pub(crate) const fn origin_y(&self) -> usize {
         self.region.origin_y
     }
-    pub(crate) fn end_y(&self) -> Option<usize> {
-        self.region
-            .origin_y
-            .checked_add(self.region.len.checked_div(self.region.stride)?)
+    #[inline]
+    pub(crate) const fn end_y(&self) -> usize {
+        self.region.end_y
     }
     pub(crate) const fn holds_deblocked(&self) -> bool {
         self.deblocked
+    }
+
+    #[inline]
+    pub(crate) fn samples(&self) -> &[T] {
+        // SAFETY: leased to this target alone; `&self` excludes `samples_mut`.
+        unsafe { slice::from_raw_parts(self.region.samples.as_ptr(), self.region.len) }
     }
 
     #[inline]
@@ -132,19 +138,14 @@ impl<T: ReconSample> DirectPlaneTarget<T> {
         // SAFETY: disjoint checked stripes are lent once each; the whole workspace only with none leased.
         unsafe { slice::from_raw_parts_mut(self.region.samples.as_ptr(), self.region.len) }
     }
-    pub(crate) fn rows(&self) -> Option<crate::filters::source::FramePlane<'_, T>> {
-        let (start, len) = (self.region.samples.as_ptr(), self.region.len);
-        let span = unsafe { slice::from_raw_parts(start, len) }; // SAFETY: leased to this target alone; `&self` excludes `samples_mut`.
-        let region = &self.region;
-        let size = (region.width, region.frame_height);
-        let rows = region.len.checked_div(region.stride)?;
-        crate::filters::source::FramePlane::strided(
-            span,
-            size,
-            region.stride,
-            region.origin_y,
-            rows,
-        )
+
+    #[cfg(any(test, feature = "block-evidence"))]
+    #[inline]
+    pub(crate) fn row(&self, y: usize) -> Option<&[T]> {
+        let local = y.checked_sub(self.region.origin_y)?;
+        let start = local.checked_mul(self.region.stride)?;
+        self.samples()
+            .get(start..start.checked_add(self.region.width)?)
     }
 }
 
@@ -185,35 +186,15 @@ impl<T: ReconSample> DirectStripeTarget<T> {
     pub(crate) fn get(&self, plane: PlaneId) -> Option<&DirectPlaneTarget<T>> {
         self.planes[plane.index()].as_ref()
     }
+    pub(crate) fn get_mut(&mut self, plane: PlaneId) -> Option<&mut DirectPlaneTarget<T>> {
+        self.planes[plane.index()].as_mut()
+    }
     pub(crate) fn take(&mut self, plane: PlaneId) -> Option<DirectPlaneTarget<T>> {
         self.planes[plane.index()].take()
     }
-
-    #[cfg(test)]
-    pub(crate) fn shorten_for_test(&mut self, plane: PlaneId) {
-        if let Some(target) = self.planes[plane.index()].as_mut() {
-            target.region.len = target.region.len.saturating_sub(1);
-        }
-    }
-    pub(crate) fn split(mut self, second: [bool; 3]) -> (Self, Self) {
-        let mut first_planes = [None, None, None];
-        let mut second_planes = [None, None, None];
-        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-            let target = self.take(plane);
-            if second[plane.index()] {
-                second_planes[plane.index()] = target;
-            } else {
-                first_planes[plane.index()] = target;
-            }
-        }
-        (
-            Self {
-                planes: first_planes,
-            },
-            Self {
-                planes: second_planes,
-            },
-        )
+    pub(crate) fn planes_mut(&mut self) -> [&mut Option<DirectPlaneTarget<T>>; 3] {
+        let [y, u, v] = &mut self.planes;
+        [y, u, v]
     }
 }
 
@@ -498,6 +479,7 @@ impl<T: ReconSample> FrameProgress<T> {
             stride: storage.stride,
             frame_height: storage.height,
             origin_y: start,
+            end_y: end,
         })
     }
 
@@ -889,12 +871,11 @@ impl<T: ReconSample> FrontierRows<T> {
         true
     }
 
-    pub(crate) fn append_rows_with_stride(
+    pub(crate) fn append_rows(
         &self,
         plane: PlaneId,
         start: usize,
         end: usize,
-        keep_stride: bool,
         out: &mut splot_recon::PlaneBuf<T>,
     ) -> Option<()> {
         let scale = 1 << self.shift(plane);
@@ -903,28 +884,11 @@ impl<T: ReconSample> FrontierRows<T> {
         {
             return None;
         }
-        let (samples, len) = self.span(plane, start, end)?; // SAFETY: final rows at or past `released_luma_rows` are, as in `with_plane_rows_mut`, viewed by no stripe or reader, and no deblock pass writes below `final_luma_rows`.
+        let (samples, len) = self.span(plane, start, end)?;
+        // SAFETY: final rows at or past `released_luma_rows` are, as in `with_plane_rows_mut`, viewed by no stripe or reader, and no deblock pass writes below `final_luma_rows`.
         let rows = unsafe { slice::from_raw_parts(samples, len) };
-        if keep_stride {
-            out.append_samples(rows);
-        } else {
-            let (width, stride) = (
-                self.plane_size(plane)?.0,
-                self.progress.planes[plane.index()]?.stride,
-            );
-            out.append_strided_rows(rows, stride, width);
-        }
+        out.append_samples(rows);
         Some(())
-    }
-
-    pub(crate) fn append_rows(
-        &self,
-        plane: PlaneId,
-        start: usize,
-        end: usize,
-        out: &mut splot_recon::PlaneBuf<T>,
-    ) -> Option<()> {
-        self.append_rows_with_stride(plane, start, end, false, out)
     }
 
     pub(crate) fn release_rows(&mut self, luma_end: usize) -> bool {

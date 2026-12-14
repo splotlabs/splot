@@ -15,7 +15,7 @@ use super::super::selectable_symbol_read_error;
 use super::UnitWindow;
 use crate::bitstream::tile_payload::BlockSymbolTraceReadError;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GdfState {
     active: bool,
     block_size: usize,
@@ -37,7 +37,7 @@ impl GdfState {
             values.clear();
             return Ok(Self {
                 values,
-                ..Self::inactive()
+                ..Self::default()
             });
         }
         let window = self.window.tile(&mi_rows, &mi_cols, self.block_size / 4);
@@ -48,14 +48,8 @@ impl GdfState {
         })
     }
 
-    fn grid_values(window: UnitWindow, mut values: Vec<u8>) -> Result<Vec<u8>> {
-        let len = window.len().ok_or_else(gdf_state_error)?;
-        values.clear();
-        values
-            .try_reserve_exact(len)
-            .map_err(|_| gdf_allocation_error())?;
-        values.resize(len, 2);
-        Ok(values)
+    fn grid_values(window: UnitWindow, values: Vec<u8>) -> Result<Vec<u8>> {
+        window.alloc_values(values, 2, gdf_state_error, gdf_allocation_error)
     }
 
     pub fn new(
@@ -79,7 +73,7 @@ impl GdfState {
             .as_ref()
             .is_some_and(|g| g.gdf_frame_enable && g.gdf_per_block == Some(true))
         {
-            return Ok(Self::inactive());
+            return Ok(Self::default());
         }
         let filter = sequence.filter.as_ref().ok_or_else(gdf_state_error)?;
         let partition = sequence.partition.as_ref().ok_or_else(gdf_state_error)?;
@@ -111,17 +105,6 @@ impl GdfState {
             window,
             values: Self::grid_values(window, core::mem::take(spare))?,
         })
-    }
-
-    fn inactive() -> Self {
-        Self {
-            active: false,
-            block_size: 0,
-            gdf_size4_mask: 0,
-            gdf_size4_shift: 0,
-            window: UnitWindow::default(),
-            values: Vec::new(),
-        }
     }
 
     #[expect(clippy::inline_always, reason = "measured: a per-leaf guard")]

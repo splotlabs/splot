@@ -5,12 +5,7 @@
 
 use fearless_simd::{Simd, prelude::*, u16x16};
 
-use super::{
-    LUMA_WINDOW_ROWS, LumaSimdOutput, LumaSimdSource, LumaSubclassLayout, PreparedLumaClass,
-    WIENER_NS_LUMA_TAP_RADIUS, WienerNsLumaFilter, filter_luma_segment_simd, for_each_luma_segment,
-    luma_segment_error,
-};
-use crate::Result;
+use super::LumaSimdSource;
 use splot_core::simd::SimdBackend;
 
 const CHUNK: usize = 32;
@@ -43,6 +38,7 @@ impl<const R: usize> FlatChunks<R> {
         (self.mask & bit != 0).then(|| self.values.get(chunk).copied())?
     }
 
+    #[cfg(test)]
     pub(crate) const fn any(&self) -> bool {
         self.mask != 0
     }
@@ -124,68 +120,6 @@ impl<const R: usize> FlatChunks<R> {
     }
 }
 
-pub(super) struct LumaFlatGroup<'f, 's, 'a, T> {
-    pub(super) window: &'s [&'a [T]],
-    pub(super) rows: (usize, usize),
-    pub(super) output_stride: usize,
-    pub(super) max_sample: u16,
-    pub(super) flat: &'f FlatChunks<WIENER_NS_LUMA_TAP_RADIUS>,
-}
-
-impl<T: LumaSimdSource> LumaFlatGroup<'_, '_, '_, T> {
-    #[inline(never)]
-    pub(super) fn filter<O: LumaSimdOutput>(
-        &self,
-        backend: SimdBackend,
-        output: &mut [O],
-        params: &WienerNsLumaFilter<'_>,
-        prepared_classes: &[PreparedLumaClass],
-        subclasses: LumaSubclassLayout<'_>,
-    ) -> Result<()> {
-        let error = || luma_segment_error(params.width);
-        let group_rows = self.window.len() - 2 * WIENER_NS_LUMA_TAP_RADIUS;
-        for_each_luma_segment(
-            self.rows.0,
-            params.width,
-            subclasses,
-            |start, len, subclass| {
-                let class = prepared_classes.get(subclass).ok_or_else(error)?;
-                let mut col = start;
-                while col < start + len {
-                    let (filter_end, run) = self.flat.split(col, start + len);
-                    for row in 0..group_rows {
-                        let row_start = (self.rows.1 + row) * self.output_stride;
-                        if filter_end > col {
-                            let (Some(window), Some(filtered)) = (
-                                self.window[row..].first_chunk::<LUMA_WINDOW_ROWS>(),
-                                output.get_mut(row_start + col..row_start + filter_end),
-                            ) else {
-                                return Err(error());
-                            };
-                            filter_luma_segment_simd(
-                                backend,
-                                filtered,
-                                window,
-                                col,
-                                class,
-                                self.max_sample,
-                            );
-                        }
-                        if let Some((value, run_end)) = run {
-                            output
-                                .get_mut(row_start + filter_end..row_start + run_end)
-                                .ok_or_else(error)?
-                                .fill(O::from_u16(value.min(self.max_sample)));
-                        }
-                    }
-                    col = run.map_or(start + len, |(_, run_end)| run_end);
-                }
-                Ok(())
-            },
-        )
-    }
-}
-
 #[expect(
     clippy::inline_always,
     reason = "a constant width unrolls the row check"
@@ -229,8 +163,9 @@ fn flat_value_lanes<S: Simd, T: LumaSimdSource>(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        WIENER_NS_LUMA_COEFFS, WienerNsLumaScratch, wiener_ns_filter_luma_block,
-        wiener_ns_filter_luma_block_padded_cells_into, wiener_ns_filter_luma_block_padded_u8_into,
+        WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS, WienerNsLumaFilter, WienerNsLumaScratch,
+        wiener_ns_filter_luma_block, wiener_ns_filter_luma_block_padded_cells_into,
+        wiener_ns_filter_luma_block_padded_u8_into,
     };
     use super::*;
     use crate::BitDepth;
@@ -270,9 +205,6 @@ mod tests {
             let cells: Vec<u8> = (0..width.div_ceil(4) * height.div_ceil(4))
                 .map(|cell| (cell / 3 % 2) as u8)
                 .collect();
-            let samples: Vec<usize> = (0..width * height)
-                .map(|i| usize::from(cells[(i / width / 4) * width.div_ceil(4) + i % width / 4]))
-                .collect();
             let mut scratch = WienerNsLumaScratch::default();
             for bit_depth in [BitDepth::Ten, BitDepth::Eight] {
                 let max = bit_depth.max_sample();
@@ -288,14 +220,9 @@ mod tests {
                     output_stride: width,
                     bit_depth,
                     coeffs_by_class: &coeffs,
-                    subclasses: Some(&samples),
                 };
                 let mut reference = vec![0u16; width * height];
-                wiener_ns_filter_luma_block(&mut reference, &params, at).unwrap();
-                let params = WienerNsLumaFilter {
-                    subclasses: None,
-                    ..params
-                };
+                wiener_ns_filter_luma_block(&mut reference, &params, Some(&cells), at).unwrap();
                 let mut actual = vec![0u16; width * height];
                 wiener_ns_filter_luma_block_padded_cells_into(
                     &mut actual,
@@ -311,7 +238,7 @@ mod tests {
                         coeffs_by_class: &coeffs[..1],
                         ..params
                     };
-                    wiener_ns_filter_luma_block(&mut reference, &params, at).unwrap();
+                    wiener_ns_filter_luma_block(&mut reference, &params, None, at).unwrap();
                     let mut narrow = vec![0u8; width * height];
                     wiener_ns_filter_luma_block_padded_u8_into(
                         &mut narrow,

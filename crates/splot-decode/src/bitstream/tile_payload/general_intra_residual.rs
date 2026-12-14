@@ -14,8 +14,8 @@ use splot_core::tables::conversion::{
 };
 use splot_recon::{
     BitDepth, DequantBlockParams, DpcmDirection, InverseTransform2dOuter, PlaneId, QM_OFFSET,
-    QmDequant, QmFrameLevels, QmUserPlane, QuantizerDeltas, ReconError, ReconSample,
-    SecondaryInverseTransform, ac_quantizer, dc_quantizer, tx_size_index,
+    QmDequant, QmFrameLevels, QmUserPlane, QuantizerDeltas, ReconError, ac_quantizer, dc_quantizer,
+    tx_size_index,
 };
 
 use super::cdf::BlockCdfRows;
@@ -63,10 +63,7 @@ pub mod reconstruct;
 pub(crate) use cctx::add_cctx_pair_residual_in_place_with;
 #[cfg(test)]
 pub(crate) use cctx::reconstruct_general_intra_chroma_cctx_pair_with_predictions;
-#[cfg(test)]
-use luma_transform_partition::MAX_LUMA_TRANSFORM_PARTITION_UNITS;
 pub use luma_transform_partition::{LumaTransformPartitionContext, LumaTransformPartitionUnits};
-use reconstruct::reconstruct_block_setup;
 #[cfg(test)]
 pub(crate) use reconstruct::reconstruct_general_intra_coeff_block_rect_with_prediction_into;
 pub(crate) use reconstruct::{
@@ -359,7 +356,7 @@ pub fn evidence_dequant_params(
     use_tcq: bool,
     bit_depth: BitDepth,
 ) -> Result<DequantBlockParams, GeneralIntraResidualError> {
-    reconstruct_block_setup(
+    reconstruct::reconstruct_block_setup(
         width * height,
         qindex,
         plane,
@@ -1251,7 +1248,13 @@ fn decode_nonzero_plane_coeffs(
     let tx_set = if lossless {
         0
     } else {
-        transform_set(frame_facts, plane, tx_size, block.is_inter)?
+        transform_set_from_flags(
+            frame_facts.reduced_tx_set,
+            frame_facts.enable_chroma_dctonly,
+            plane,
+            tx_size,
+            block.is_inter,
+        )?
     };
     let metadata = ensure_transform_tool_residual_handoff(
         cdfs,
@@ -1595,7 +1598,8 @@ fn read_intra_ist_sec_tx(
     tx_size: usize,
     luma_tx_type: usize,
 ) -> Result<Option<IntraIstSyntax>, GeneralIntraResidualError> {
-    let luma_context = require_luma_context(luma_context, "intra IST luma context")?;
+    let luma_context =
+        luma_context.ok_or_else(|| invalid_reconstruction_state_error("intra IST luma context"))?;
     if luma_context.y_mode.is_paeth() {
         return Ok(None);
     }
@@ -1672,7 +1676,8 @@ fn read_active_luma_transform_type(
     tx_size: usize,
     tx_set: usize,
 ) -> Result<usize, GeneralIntraResidualError> {
-    let luma_context = require_luma_context(luma_context, "active luma transform context")?;
+    let luma_context = luma_context
+        .ok_or_else(|| invalid_reconstruction_state_error("active luma transform context"))?;
     let tx_size_sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
     let rows = cdfs.block_rows_mut();
     let intra_tx_type = match tx_set {
@@ -1756,7 +1761,7 @@ fn read_active_inter_transform_type(
     inversion
         .get(index)
         .copied()
-        .ok_or_else(invalid_inter_tx_type)
+        .ok_or_else(|| invalid_reconstruction_state_error("inter transform type"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1799,26 +1804,8 @@ pub const fn long_tx_type_from_index(
     is_long_side_dct: usize,
     tx_type: usize,
 ) -> usize {
-    let long_side = if is_long_side_dct == 0 {
-        TX_TYPE_INV_LONG[0]
-    } else {
-        TX_TYPE_INV_LONG[1]
-    };
-    let row = if shape.wide_or_high == 0 {
-        long_side[0]
-    } else {
-        long_side[1]
-    };
-    match tx_type {
-        0 => row[0],
-        1 => row[1],
-        2 => row[2],
-        _ => row[3],
-    }
-}
-
-const fn invalid_inter_tx_type() -> GeneralIntraResidualError {
-    invalid_reconstruction_state_error("inter transform type")
+    TX_TYPE_INV_LONG[(is_long_side_dct != 0) as usize][(shape.wide_or_high != 0) as usize]
+        [if tx_type < 3 { tx_type } else { 3 }]
 }
 
 /// § 8.3.2 `InterTxTypeLong` context from the last coefficient position.
@@ -1853,7 +1840,11 @@ pub fn md_idx_luma_tx_type(
     intra_tx_type: usize,
 ) -> Result<usize, GeneralIntraResidualError> {
     let size_info = tx_size_table_usize(&SIZE_CLASS, "Size_Class", tx_size)?;
-    let intra_dir = luma_transform_intra_dir(tx_size, luma_context)?;
+    let intra_dir = directional_intra_dir(
+        luma_context,
+        tx_size_dimensions(tx_size)?,
+        "intra transform",
+    )?;
     let mode_row = MD_IDX_TO_TYPE
         .get(size_info)
         .and_then(|size| size.get(intra_dir))
@@ -1865,25 +1856,25 @@ pub fn md_idx_luma_tx_type(
     Ok(tx_type.unsigned_abs() as usize)
 }
 
-fn luma_transform_intra_dir(
-    tx_size: usize,
+pub(super) fn directional_intra_dir(
     luma_context: LumaTransformTypeContext,
+    (tx_width, tx_height): (usize, usize),
+    err_ctx: &'static str,
 ) -> Result<usize, GeneralIntraResidualError> {
-    let intra_dir = luma_context.y_mode.value();
+    let mode = luma_context.y_mode.value();
     if !luma_context.y_mode.is_directional() {
-        return Ok(intra_dir);
+        return Ok(mode);
     }
     let mode_to_angle = MODE_TO_ANGLE
-        .get(intra_dir)
+        .get(mode)
         .copied()
-        .ok_or_else(|| invalid_reconstruction_state_error("directional intra transform mode"))?;
+        .ok_or_else(|| invalid_reconstruction_state_error(err_ctx))?;
     let mrl_delta = MRL_INDEX_TO_DELTA
         .get(usize::from(luma_context.mrl_index))
         .copied()
-        .ok_or_else(|| invalid_reconstruction_state_error("intra transform MRL index"))?;
+        .ok_or_else(|| invalid_reconstruction_state_error(err_ctx))?;
     let p_angle = mode_to_angle + i32::from(luma_context.angle_delta_y) * ANGLE_STEP + mrl_delta;
-    let (tx_width, tx_height) = tx_size_dimensions(tx_size)?;
-    Ok(wide_angle_mapping(intra_dir, tx_width, tx_height, p_angle))
+    Ok(wide_angle_mapping(mode, tx_width, tx_height, p_angle))
 }
 
 pub(crate) fn wide_angle_mapping(mode: usize, width: usize, height: usize, p_angle: i32) -> usize {
@@ -1906,21 +1897,6 @@ const fn is_scaled(value: usize, base: usize, factor: usize) -> bool {
     matches!(base.checked_mul(factor), Some(scaled) if scaled == value)
 }
 
-fn transform_set(
-    frame_facts: &TileCoeffFrameFacts,
-    plane: usize,
-    tx_size: usize,
-    is_inter: bool,
-) -> Result<usize, GeneralIntraResidualError> {
-    transform_set_from_flags(
-        frame_facts.reduced_tx_set,
-        frame_facts.enable_chroma_dctonly,
-        plane,
-        tx_size,
-        is_inter,
-    )
-}
-
 pub fn transform_set_from_flags(
     reduced_tx_set: usize,
     enable_chroma_dctonly: bool,
@@ -1935,51 +1911,36 @@ pub fn transform_set_from_flags(
             return Ok(TX_SET_DCTONLY);
         }
         let (tx_width, tx_height) = tx_size_dimensions(tx_size)?;
-        return if tx_width > tx_height {
-            Ok(TX_SET_WIDE_64)
+        return Ok(if tx_width > tx_height {
+            TX_SET_WIDE_64
         } else {
-            Ok(TX_SET_HIGH_64)
-        };
+            TX_SET_HIGH_64
+        });
     }
     if tx_size_sqr_up == TX_32X32 && tx_size_sqr != TX_32X32 {
         let (tx_width, tx_height) = tx_size_dimensions(tx_size)?;
-        return if tx_width > tx_height {
-            Ok(TX_SET_WIDE_32)
+        return Ok(if tx_width > tx_height {
+            TX_SET_WIDE_32
         } else {
-            Ok(TX_SET_HIGH_32)
-        };
+            TX_SET_HIGH_32
+        });
     }
     if !is_inter && tx_size_sqr_up == TX_32X32 {
         return Ok(TX_SET_DCTONLY);
     }
-    let reduced_tx_set = if plane == 0 {
+    let reduced = if plane == 0 {
         reduced_tx_set
     } else {
         usize::from(enable_chroma_dctonly)
     };
-    if tx_size_sqr_up == TX_32X32 || reduced_tx_set == 1 {
-        return if is_inter {
-            Ok(TX_SET_DCT_IDTX)
-        } else {
-            Ok(TX_SET_INTRA_2)
-        };
-    } else if reduced_tx_set == 2 {
-        return Ok(TX_SET_DCT_IDTX);
-    } else if reduced_tx_set == 3 {
-        return if is_inter {
-            Ok(TX_SET_DCT_IDTX_IDDCT)
-        } else {
-            Ok(TX_SET_INTRA_2)
-        };
-    }
-    if is_inter {
-        return if tx_size_sqr == 2 {
-            Ok(TX_SET_INTER_2)
-        } else {
-            Ok(TX_SET_INTER_1)
-        };
-    }
-    Ok(TX_SET_INTRA_1)
+    Ok(match (tx_size_sqr_up == TX_32X32, reduced, is_inter) {
+        (true, _, true) | (_, 1 | 2, true) | (_, 2, false) => TX_SET_DCT_IDTX,
+        (true, _, false) | (_, 1 | 3, false) => TX_SET_INTRA_2,
+        (_, 3, true) => TX_SET_DCT_IDTX_IDDCT,
+        (_, _, true) if tx_size_sqr == 2 => TX_SET_INTER_2,
+        (_, _, true) => TX_SET_INTER_1,
+        (_, _, false) => TX_SET_INTRA_1,
+    })
 }
 
 fn tx_size_table_usize(
@@ -2009,70 +1970,8 @@ pub fn tx_size_from_dimensions(width: usize, height: usize) -> Option<usize> {
     splot_recon::tx_size_index(width.trailing_zeros(), height.trailing_zeros()).ok()
 }
 
-fn require_luma_context(
-    luma_context: Option<LumaTransformTypeContext>,
-    context: &'static str,
-) -> Result<LumaTransformTypeContext, GeneralIntraResidualError> {
-    luma_context.ok_or_else(|| invalid_reconstruction_state_error(context))
-}
-
 const fn invalid_reconstruction_state_error(context: &'static str) -> GeneralIntraResidualError {
     GeneralIntraResidualError::InvalidReconstructionState { context }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn reconstruct_general_intra_block_rect_with_prediction_core<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    kernels: splot_recon::KernelSelection,
-    block: CoeffBlock<'_>,
-    prediction: &[T],
-    out: &mut Vec<T>,
-    qindex: u32,
-    plane_id: PlaneId,
-    log2_width: u32,
-    log2_height: u32,
-    plane_tx_type: usize,
-    use_tcq: bool,
-    use_ddt: bool,
-    lossless: bool,
-    secondary: Option<&SecondaryInverseTransform>,
-    dpcm: Option<DpcmDirection>,
-    bit_depth: BitDepth,
-    #[cfg(feature = "block-evidence")] capture_origin: Option<(usize, usize)>,
-) -> Result<(), GeneralIntraResidualError> {
-    let setup = reconstruct_block_setup(
-        prediction.len(),
-        qindex,
-        plane_id,
-        log2_width,
-        log2_height,
-        plane_tx_type,
-        use_tcq,
-        use_ddt,
-        lossless,
-        dpcm,
-        bit_depth,
-    )?;
-    if block.dense_len() != setup.adjusted {
-        return Err(GeneralIntraResidualError::QuantLength {
-            expected: setup.adjusted,
-            actual: block.dense_len(),
-        });
-    }
-    out.resize(setup.samples, T::default());
-    with_residual_scratch(|scratch| {
-        let residual = reconstruct::intra_residual(
-            backend, kernels, block, &setup, secondary, scratch, false,
-        )?;
-        #[cfg(feature = "block-evidence")]
-        if let Some((x, y)) = capture_origin {
-            let size = splot_recon::IntraRectBlockSize::new(log2_width as u8, log2_height as u8)?;
-            reconstruct::record_residual(plane_id, x, y, size, residual, false);
-        }
-        splot_recon::reconstruct_add_residual_with(backend, prediction, residual, bit_depth, out)
-    })
-    .map_err(|source| GeneralIntraResidualError::Reconstruct { source })?;
-    Ok(())
 }
 
 const MAX_ADJUSTED_COEFFS: usize = 32 * 32;
@@ -2105,27 +2004,6 @@ pub(crate) fn with_residual_scratch<R>(f: impl FnOnce(&mut ResidualScratch) -> R
         cell.set(Some(scratch));
         result
     })
-}
-
-fn intra_secondary_transform_mode(
-    luma_context: LumaTransformTypeContext,
-    tx_width: usize,
-    tx_height: usize,
-) -> Result<usize, GeneralIntraResidualError> {
-    let mode = luma_context.y_mode.value();
-    if !luma_context.y_mode.is_directional() {
-        return Ok(mode);
-    }
-    let mode_to_angle = MODE_TO_ANGLE
-        .get(mode)
-        .copied()
-        .ok_or_else(|| invalid_reconstruction_state_error("intra IST mode"))?;
-    let mrl_delta = MRL_INDEX_TO_DELTA
-        .get(usize::from(luma_context.mrl_index))
-        .copied()
-        .ok_or_else(|| invalid_reconstruction_state_error("intra IST MRL index"))?;
-    let p_angle = mode_to_angle + i32::from(luma_context.angle_delta_y) * ANGLE_STEP + mrl_delta;
-    Ok(wide_angle_mapping(mode, tx_width, tx_height, p_angle))
 }
 
 fn intra_secondary_transform_kernel(
@@ -2186,6 +2064,32 @@ pub fn block_recon_params(
     Ok((setup.params, transform))
 }
 
+fn chroma_plane_tx_type(
+    plane: usize,
+    tx_size: usize,
+    is_inter: bool,
+    uv_mode: usize,
+    angle_delta_uv: i32,
+    chroma_inter_tx_type: usize,
+    enable_chroma_dctonly: bool,
+) -> Result<usize, GeneralIntraResidualError> {
+    staged_transform_tool_plane_tx_type(
+        CoeffOrdinaryTxSizeGeometryConfig { plane, tx_size },
+        is_inter,
+        false,
+        transform_set_from_flags(0, enable_chroma_dctonly, plane, tx_size, is_inter)?,
+        CoeffOrdinaryBranchTxSetBaseConfig {
+            enable_chroma_dctonly,
+            uv_mode,
+            angle_delta_uv,
+            luma_tx_type: DCT_DCT,
+            chroma_inter_tx_type,
+            parity_hiding: false,
+            use_tcq: false,
+        },
+    )
+}
+
 /// The § 5.20.7.29 transform type of a lossy intra chroma block, which codes no
 /// transform-type symbol: `Mode_To_Txfm` of `uv_mode`, or `DCT_DCT` outside the set.
 pub fn intra_chroma_plane_tx_type(
@@ -2195,20 +2099,14 @@ pub fn intra_chroma_plane_tx_type(
     angle_delta_uv: i32,
     enable_chroma_dctonly: bool,
 ) -> Result<usize, GeneralIntraResidualError> {
-    staged_transform_tool_plane_tx_type(
-        CoeffOrdinaryTxSizeGeometryConfig { plane, tx_size },
+    chroma_plane_tx_type(
+        plane,
+        tx_size,
         false,
-        false,
-        transform_set_from_flags(0, enable_chroma_dctonly, plane, tx_size, false)?,
-        CoeffOrdinaryBranchTxSetBaseConfig {
-            enable_chroma_dctonly,
-            uv_mode,
-            angle_delta_uv,
-            luma_tx_type: DCT_DCT,
-            chroma_inter_tx_type: DCT_DCT,
-            parity_hiding: false,
-            use_tcq: false,
-        },
+        uv_mode,
+        angle_delta_uv,
+        DCT_DCT,
+        enable_chroma_dctonly,
     )
 }
 
@@ -2220,20 +2118,14 @@ pub fn inter_chroma_plane_tx_type(
     chroma_inter_tx_type: usize,
     enable_chroma_dctonly: bool,
 ) -> Result<usize, GeneralIntraResidualError> {
-    staged_transform_tool_plane_tx_type(
-        CoeffOrdinaryTxSizeGeometryConfig { plane, tx_size },
+    chroma_plane_tx_type(
+        plane,
+        tx_size,
         true,
-        false,
-        transform_set_from_flags(0, enable_chroma_dctonly, plane, tx_size, true)?,
-        CoeffOrdinaryBranchTxSetBaseConfig {
-            enable_chroma_dctonly,
-            uv_mode: 0,
-            angle_delta_uv: 0,
-            luma_tx_type: DCT_DCT,
-            chroma_inter_tx_type,
-            parity_hiding: false,
-            use_tcq: false,
-        },
+        0,
+        0,
+        chroma_inter_tx_type,
+        enable_chroma_dctonly,
     )
 }
 

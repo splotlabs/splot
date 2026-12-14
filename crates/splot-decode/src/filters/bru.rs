@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The § 5.20.2.1 `BruModes` of a `use_bru == 1` frame, written by the tile
-//! parse and read by the § 7.17 / § 7.19 / § 7.20 superblock gates.
-
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::TryReserveError;
 
@@ -82,8 +79,6 @@ impl BruModeMap {
         }
     }
 
-    /// Returns the published `bru_mode` of the superblock holding
-    /// `(mi_row, mi_col)`, or `None` if out of bounds or not yet published.
     pub(crate) fn mode(&self, mi_row: usize, mi_col: usize) -> Option<u8> {
         let mode = self
             .modes
@@ -92,10 +87,6 @@ impl BruModeMap {
         (mode != BRU_UNSET).then_some(mode)
     }
 
-    /// Evaluates the AV2 § 7.20.1 loop-restoration BRU activity gate at global
-    /// 4x4 coordinates `(mi_row, mi_col)` within a tile ending at
-    /// `tile_mi_row_end`, returning `None` if the governing superblock mode was
-    /// not published.
     pub(crate) fn lr_stripe_active(
         &self,
         mi_row: usize,
@@ -108,8 +99,6 @@ impl BruModeMap {
         self.mode(stripe_row, mi_col).map(|mode| mode == BRU_ACTIVE)
     }
 
-    /// Whether the superblock holding luma `(mi_row, mi_col)` is `BRU_ACTIVE`
-    /// or not yet explicitly marked non-active.
     pub(crate) fn active(&self, mi_row: usize, mi_col: usize) -> bool {
         self.modes
             .get(self.index(mi_row, mi_col))
@@ -148,10 +137,12 @@ impl BruModeMap {
             for (col, mode) in modes.iter().enumerate() {
                 match mode.load(Ordering::Acquire) {
                     BRU_ACTIVE => {
-                        bounds.top = bounds.top.min(row);
-                        bounds.bottom = row + 1;
-                        bounds.left = bounds.left.min(col);
-                        bounds.right = bounds.right.max(col + 1);
+                        bounds = Region {
+                            top: bounds.top.min(row),
+                            bottom: row + 1,
+                            left: bounds.left.min(col),
+                            right: bounds.right.max(col + 1),
+                        };
                     }
                     BRU_INACTIVE => has_inactive = true,
                     BRU_SUPPORT => {}
@@ -182,7 +173,6 @@ impl BruModeMap {
         }
     }
 
-    /// Checks exact region boundaries when inactive cells separate active areas.
     #[cold]
     fn inactive_in_merged_regions(
         &self,
@@ -195,13 +185,11 @@ impl BruModeMap {
         owners.resize(len, usize::MAX);
         let mut regions: Vec<RegionEntry> = Vec::new();
         let mut pending = Vec::new();
-
         for (index, mode) in self.modes.iter().enumerate() {
             if mode.load(Ordering::Acquire) != BRU_ACTIVE {
                 continue;
             }
-            let row = index / stride;
-            let col = index % stride;
+            let (row, col) = (index / stride, index % stride);
             let anchor = Region {
                 top: row,
                 bottom: row + 1,
@@ -209,14 +197,14 @@ impl BruModeMap {
                 right: col + 1,
             }
             .with_margin(rows, stride);
-            let owner = if owners[index] == usize::MAX {
-                (anchor.top..anchor.bottom)
-                    .flat_map(|row| row * stride + anchor.left..row * stride + anchor.right)
-                    .map(|index| owners[index])
-                    .find(|&owner| owner != usize::MAX)
-                    .unwrap_or(usize::MAX)
-            } else {
+            let owner = if owners[index] != usize::MAX {
                 owners[index]
+            } else {
+                (anchor.top..anchor.bottom)
+                    .flat_map(|r| r * stride + anchor.left..r * stride + anchor.right)
+                    .map(|i| owners[i])
+                    .find(|&o| o != usize::MAX)
+                    .unwrap_or(usize::MAX)
             };
             let id = if owner == usize::MAX {
                 let id = regions.len();
@@ -236,30 +224,28 @@ impl BruModeMap {
             while let Some(strip) = pending.pop() {
                 for y in strip.top..strip.bottom {
                     for x in strip.left..strip.right {
-                        let index = y * stride + x;
-                        let owner = &mut owners[index];
-                        if *owner == usize::MAX {
-                            if self.modes[index].load(Ordering::Acquire) == BRU_INACTIVE {
-                                return Ok(Some(index));
+                        let i = y * stride + x;
+                        let cell = &mut owners[i];
+                        if *cell == usize::MAX {
+                            if self.modes[i].load(Ordering::Acquire) == BRU_INACTIVE {
+                                return Ok(Some(i));
                             }
                         } else {
-                            let other = region_root(&mut regions, *owner);
+                            let other = region_root(&mut regions, *cell);
                             if other != id {
                                 let incoming = regions[other].bounds;
                                 regions[other].parent = id;
                                 extend_region(&mut regions[id].bounds, incoming, &mut pending)?;
                             }
                         }
-                        *owner = id;
+                        *cell = id;
                     }
                 }
             }
         }
-
         Ok(None)
     }
 
-    /// Luma samples per superblock side.
     pub(crate) const fn sb_samples(&self) -> usize {
         4 << self.sb_shift
     }

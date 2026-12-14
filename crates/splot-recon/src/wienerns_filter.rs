@@ -26,7 +26,6 @@ pub(crate) mod eight_bit;
 #[path = "wienerns_flat.rs"]
 mod flat;
 pub(crate) use flat::FlatChunks;
-use flat::LumaFlatGroup;
 
 const WIENER_NS_PREC_BITS: u32 = 7;
 /// Number of luma Wiener NS coefficient slots.
@@ -95,8 +94,6 @@ pub struct WienerNsLumaFilter<'a> {
     pub bit_depth: BitDepth,
     /// Per-class luma coefficient sets.
     pub coeffs_by_class: &'a [[i16; WIENER_NS_LUMA_COEFFS]],
-    /// Row-major per-sample subclass ids; `None` selects the uniform layout.
-    pub subclasses: Option<&'a [usize]>,
 }
 
 /// Reusable working storage for padded luma Wiener NS filtering.
@@ -136,7 +133,6 @@ const LUMA_WINDOW_ROWS: usize = 2 * WIENER_NS_LUMA_TAP_RADIUS + 1;
 #[derive(Clone, Copy)]
 enum LumaSubclassLayout<'a> {
     Uniform,
-    Samples(&'a [usize]),
     Cells { values: &'a [u8], cols: usize },
 }
 
@@ -149,6 +145,7 @@ struct PreparedLumaFilter {
 pub(crate) fn wiener_ns_filter_luma_block<T, F>(
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
+    cells: Option<&[u8]>,
     mut source_sample: F,
 ) -> Result<()>
 where
@@ -157,14 +154,23 @@ where
 {
     validate_sample_type::<T>(params.bit_depth)?;
     let sample_count = validate_luma_params(output.len(), params)?;
-    validate_subclasses(params, sample_count)?;
+    let cell_cols = params.width.div_ceil(4);
+    if let Some(values) = cells {
+        validate_subclass_layout(
+            params,
+            LumaSubclassLayout::Cells {
+                values,
+                cols: cell_cols,
+            },
+        )?;
+    }
 
     let max_sample = params.bit_depth.max_sample();
     let mut filtered = Vec::with_capacity(sample_count);
     for r in 0..params.height {
         for c in 0..params.width {
-            let sample_index = r * params.width + c;
-            let coeffs = coeffs_for_sample(params, sample_index);
+            let class = cells.map_or(0, |v| usize::from(v[(r / 4) * cell_cols + c / 4]));
+            let coeffs = &params.coeffs_by_class[class];
             filtered.push(filter_sample(coeffs, c, r, max_sample, &mut source_sample)?);
         }
     }
@@ -209,15 +215,12 @@ pub fn wiener_ns_filter_luma_block_padded_into_with<T: ReconSample>(
     (rows, col): (CheckedRows<'_, T>, usize),
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
-    let subclasses = params
-        .subclasses
-        .map_or(LumaSubclassLayout::Uniform, LumaSubclassLayout::Samples);
     wiener_ns_filter_luma_block_padded_layout_into(
         backend,
         output,
         params,
         (rows.for_depth(params.bit_depth)?, col),
-        subclasses,
+        LumaSubclassLayout::Uniform,
         scratch,
     )
 }
@@ -274,15 +277,12 @@ fn wiener_ns_filter_luma_block_padded_u8_into<T: ReconSample>(
     source: (&[&[T]], usize),
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
-    let subclasses = params
-        .subclasses
-        .map_or(LumaSubclassLayout::Uniform, LumaSubclassLayout::Samples);
     wiener_ns_filter_luma_block_padded_layout_u8_into(
         crate::test_backend(),
         output,
         params,
         source,
-        subclasses,
+        LumaSubclassLayout::Uniform,
         scratch,
     )
 }
@@ -340,8 +340,8 @@ fn prepare_luma_padded<T: ReconSample>(
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<PreparedLumaFilter> {
     validate_sample_type::<T>(params.bit_depth)?;
-    let sample_count = validate_luma_params(output_len, params)?;
-    validate_subclass_layout(params, sample_count, subclasses)?;
+    let _ = validate_luma_params(output_len, params)?;
+    validate_subclass_layout(params, subclasses)?;
     let padded_width = params
         .width
         .checked_add(2 * WIENER_NS_LUMA_TAP_RADIUS)
@@ -389,7 +389,7 @@ fn prepare_luma_padded<T: ReconSample>(
     let eight_bit = params.bit_depth == BitDepth::Eight
         && scratch
             .eight_bit
-            .prepare(backend, params.width, params.coeffs_by_class, subclasses)
+            .prepare(backend, params.width, params.coeffs_by_class)
         && scratch.eight_bit.stage(
             backend,
             |index| padded_row(source, index, padded_width).ok(),
@@ -509,26 +509,8 @@ fn for_each_luma_segment(
     subclasses: LumaSubclassLayout<'_>,
     mut filter: impl FnMut(usize, usize, usize) -> Result<()>,
 ) -> Result<()> {
-    let row_start = r.checked_mul(width).ok_or(ReconError::ArithmeticOverflow {
-        context: "Wiener NS luma filter row start",
-    })?;
     match subclasses {
         LumaSubclassLayout::Uniform => filter(0, width, 0)?,
-        LumaSubclassLayout::Samples(subclasses) => {
-            let row_subclasses = subclasses
-                .get(row_start..row_start + width)
-                .ok_or_else(|| luma_segment_error(width))?;
-            let mut segment_start = 0usize;
-            while segment_start < width {
-                let subclass = row_subclasses[segment_start];
-                let mut segment_end = segment_start + 1;
-                while segment_end < width && row_subclasses[segment_end] == subclass {
-                    segment_end += 1;
-                }
-                filter(segment_start, segment_end - segment_start, subclass)?;
-                segment_start = segment_end;
-            }
-        }
         LumaSubclassLayout::Cells { values, cols } => {
             let cell_row = (r / 4) * cols;
             let mut cell_start = 0;
@@ -570,10 +552,7 @@ fn filter_padded_luma_rows_simd<'a, S, T: LumaSimdSource + 'a, O: LumaSimdOutput
     let mut flat = FlatChunks::new();
     let mut first = rows.start;
     while first < rows.end {
-        let end = match subclasses {
-            LumaSubclassLayout::Samples(_) => first + 1,
-            _ => ((first / 4 + 1) * 4).min(rows.end),
-        };
+        let end = ((first / 4 + 1) * 4).min(rows.end);
         let mut source: [&[T]; LUMA_WINDOW_ROWS + 3] = [&[]; LUMA_WINDOW_ROWS + 3];
         for (dy, row) in source
             .iter_mut()
@@ -585,18 +564,6 @@ fn filter_padded_luma_rows_simd<'a, S, T: LumaSimdSource + 'a, O: LumaSimdOutput
         }
         let window = &source[..end - first + 2 * WIENER_NS_LUMA_TAP_RADIUS];
         flat.update(backend, window, first, params.width);
-        if flat.any() && matches!(subclasses, LumaSubclassLayout::Samples(_)) {
-            let group = LumaFlatGroup {
-                window,
-                rows: (first, first - rows.start),
-                output_stride,
-                max_sample,
-                flat: &flat,
-            };
-            group.filter(backend, output, params, prepared_classes, subclasses)?;
-            first = end;
-            continue;
-        }
         let lanes_done = eight_bit.map_or(0, |eight_bit| {
             eight_bit.filter_cell_rows(
                 backend,
@@ -680,7 +647,6 @@ fn filter_luma_cell_groups<T: LumaSimdSource, O: LumaSimdOutput>(
         LumaSubclassLayout::Cells { values, cols } => {
             Some(values.get((first / 4) * cols..).unwrap_or_default())
         }
-        LumaSubclassLayout::Samples(_) => return Ok(x),
     };
     while x + 16 <= width {
         if let Some(value) = flat.chunk_value(x / 32) {
@@ -1072,34 +1038,12 @@ fn validate_luma_params(output_len: usize, params: &WienerNsLumaFilter<'_>) -> R
     Ok(sample_count)
 }
 
-fn validate_subclasses(params: &WienerNsLumaFilter<'_>, sample_count: usize) -> Result<()> {
-    let Some(subclasses) = params.subclasses else {
-        return Ok(());
-    };
-    if subclasses.len() < sample_count {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
-    }
-    if subclasses[..sample_count]
-        .iter()
-        .any(|&s| s >= params.coeffs_by_class.len())
-    {
-        return Err(ReconError::InvalidBounds {
-            context: "WienerNsFilterSubclassOutOfRange",
-        });
-    }
-    Ok(())
-}
-
 fn validate_subclass_layout(
     params: &WienerNsLumaFilter<'_>,
-    sample_count: usize,
     subclasses: LumaSubclassLayout<'_>,
 ) -> Result<()> {
     let LumaSubclassLayout::Cells { values, cols } = subclasses else {
-        return validate_subclasses(params, sample_count);
+        return Ok(());
     };
     let expected =
         cols.checked_mul(params.height.div_ceil(4))
@@ -1120,18 +1064,6 @@ fn validate_subclass_layout(
         });
     }
     Ok(())
-}
-
-#[cfg(test)]
-fn coeffs_for_sample<'a>(
-    params: &'a WienerNsLumaFilter<'_>,
-    sample_index: usize,
-) -> &'a [i16; WIENER_NS_LUMA_COEFFS] {
-    let subclass = match params.subclasses {
-        Some(subclasses) => subclasses[sample_index],
-        None => 0,
-    };
-    &params.coeffs_by_class[subclass]
 }
 
 #[cfg(test)]

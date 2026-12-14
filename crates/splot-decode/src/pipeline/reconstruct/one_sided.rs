@@ -1,27 +1,27 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! One-sided directional, MRL, and cardinal-MRL intra entries with idif edge builders.
+//! One-sided directional, MRL, IBP, and cardinal-MRL intra entries with idif edge builders.
 
 use core::ops::{Deref, DerefMut};
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DpcmDirection, IntraCardinalDirection, IntraDirectionalAngle,
-    IntraDirectionalAngleEdges, IntraDirectionalAngleIdifEdges, IntraRectBlockSize, PlaneId,
-    PlaneRect, ReconError, ReconSample, apply_intra_edge_filter_with, filter_intra_edge_corner,
+    BitDepth, CurrentFrameWorkspace, IntraCardinalDirection, IntraDirectionalAngle,
+    IntraDirectionalAngleEdges, IntraDirectionalAngleIdifEdges, IntraPredictionScratchBuffer,
+    IntraRectBlockSize, PlaneId, PlaneRect, ReconError, ReconSample, apply_ibp_dr_blend_rect_with,
+    apply_intra_edge_filter_with, filter_intra_edge_corner,
     predict_intra_directional_angle_rect_into_with,
+    predict_intra_directional_angle_rect_one_sided_idif_into_with,
     predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with,
 };
 
 use super::sink::{
-    IntraEdgeAvailability, build_mrl_luma_prediction, invalid_directional_edge_state,
+    IntraEdgeAvailability, IntraTarget, build_mrl_luma_prediction, invalid_directional_edge_state,
     noneighbour_above, noneighbour_corner, noneighbour_left, predict_intra_block,
     write_intra_prediction_block,
 };
-use crate::bitstream::tile_payload::{
-    CoeffBlock, GeneralIntraResidualError, LumaTransformTypeContext,
-};
+use crate::bitstream::tile_payload::{CoeffBlock, GeneralIntraResidualError};
 
 const ONE_SIDED_IDIF_EDGE_CAPACITY: usize = 138;
 
@@ -46,7 +46,6 @@ impl<T: ReconSample, const N: usize> IdifEdge<T, N> {
 
 impl<T: ReconSample, const N: usize> Deref for IdifEdge<T, N> {
     type Target = [T];
-
     fn deref(&self) -> &Self::Target {
         &self.samples[..self.len]
     }
@@ -66,301 +65,248 @@ pub(crate) struct OneSidedEdgeFilter {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct OneSidedAboveMrl {
+pub(crate) struct OneSidedMrl {
     pub(crate) mrl_index: usize,
     pub(crate) above_mrl_index: usize,
+    pub(crate) secondary_mrl: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IbpSecondary {
+    pub second_angle: u16,
+    pub edge_filter: OneSidedEdgeFilter,
+    pub num4_far: usize,
+}
+
+fn idif_edges<T: ReconSample>(
+    above: bool,
+    idif: &OneSidedIdifEdge<T>,
+) -> IntraDirectionalAngleIdifEdges<'_, T> {
+    if above {
+        IntraDirectionalAngleIdifEdges::above(idif)
+    } else {
+        IntraDirectionalAngleIdifEdges::left(idif)
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_one_sided_neighbour_block_into<T: ReconSample>(
+pub(crate) fn reconstruct_one_sided_block<T: ReconSample>(
     backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
+    t: IntraTarget,
     p_angle: u16,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    log2_width: u32,
-    log2_height: u32,
-    qindex: u32,
-    num4_above_right: usize,
-    mrl: OneSidedAboveMrl,
-    use_tcq: bool,
-    luma_context: Option<LumaTransformTypeContext>,
-    dpcm: Option<DpcmDirection>,
+    above: bool,
+    num4_far: usize,
+    mrl: OneSidedMrl,
     availability: IntraEdgeAvailability,
     edge_filter: OneSidedEdgeFilter,
 ) -> core::result::Result<(), GeneralIntraResidualError> {
-    let bit_depth = workspace.info().bit_depth();
-    let log2_w = u8::try_from(log2_width).unwrap_or(u8::MAX);
-    let log2_h = u8::try_from(log2_height).unwrap_or(u8::MAX);
-    let block_size = IntraRectBlockSize::new(log2_w, log2_h)?;
-    let width = block_size.width();
-    let height = block_size.height();
-    if !matches!(plane_id, PlaneId::Y) && mrl.mrl_index != 0 {
+    let is_luma = matches!(t.plane_id, PlaneId::Y);
+    if !is_luma && mrl.mrl_index != 0 {
         return Err(GeneralIntraResidualError::InvalidDirectionalEdgeState);
     }
-    let idif = build_one_sided_above_idif_edge(
-        backend,
-        workspace,
-        plane_id,
-        x,
-        y,
-        width,
-        height,
-        num4_above_right,
-        mrl.mrl_index,
-        mrl.above_mrl_index,
-        availability,
-        bit_depth,
-        edge_filter,
-    )?;
     let angle = IntraDirectionalAngle::try_from_p_angle(p_angle)?;
-    let predict = |output: &mut [T], stride: usize| {
-        if matches!(plane_id, PlaneId::Y) {
+    let (width, height) = (t.size.width(), t.size.height());
+    let build_edge = |ws: &CurrentFrameWorkspace<T>, m: OneSidedMrl, filter: OneSidedEdgeFilter| {
+        build_one_sided_idif_edge_for_side(
+            backend,
+            ws,
+            t.plane_id,
+            (t.x, t.y),
+            (width, height),
+            above,
+            num4_far,
+            (m.mrl_index, if is_luma { m.above_mrl_index } else { 0 }),
+            availability,
+            t.bit_depth,
+            filter,
+        )
+    };
+    if is_luma && mrl.secondary_mrl {
+        let prediction = build_mrl_luma_prediction(
+            backend,
+            workspace,
+            t.size,
+            true,
+            |ws, secondary, output| {
+                let m = if secondary {
+                    OneSidedMrl::default()
+                } else {
+                    mrl
+                };
+                let idif = build_edge(ws, m, OneSidedEdgeFilter::default())?;
+                predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with(
+                    backend,
+                    t.bit_depth,
+                    t.size,
+                    angle,
+                    idif_edges(above, &idif),
+                    m.mrl_index,
+                    output,
+                    width,
+                )?;
+                Ok(())
+            },
+        )?;
+        return write_intra_prediction_block(backend, workspace, block, prediction, t);
+    }
+    let idif = build_edge(workspace, mrl, edge_filter)?;
+    predict_intra_block(backend, workspace, block, t, |output, stride| {
+        if is_luma {
             predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with(
                 backend,
-                bit_depth,
-                block_size,
+                t.bit_depth,
+                t.size,
                 angle,
-                IntraDirectionalAngleIdifEdges::above(&idif),
+                idif_edges(above, &idif),
                 mrl.mrl_index,
                 output,
                 stride,
             )?;
         } else {
+            let run = &idif[2..2 + width + height];
+            let edges = if above {
+                IntraDirectionalAngleEdges::above(run)
+            } else {
+                IntraDirectionalAngleEdges::left(run)
+            };
             predict_intra_directional_angle_rect_into_with(
                 backend,
-                bit_depth,
-                block_size,
+                t.bit_depth,
+                t.size,
                 angle,
-                IntraDirectionalAngleEdges::above(&idif[2..2 + width + height]),
+                edges,
                 output,
                 stride,
             )?;
         }
         Ok(())
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn reconstruct_one_sided_ibp_luma_block<T: ReconSample>(
+    backend: SimdBackend,
+    workspace: &mut CurrentFrameWorkspace<T>,
+    block: CoeffBlock<'_>,
+    t: IntraTarget,
+    p_angle: u16,
+    primary_far: usize,
+    primary_filter: OneSidedEdgeFilter,
+    secondary: IbpSecondary,
+    availability: IntraEdgeAvailability,
+) -> core::result::Result<(), GeneralIntraResidualError> {
+    let (width, height) = (t.size.width(), t.size.height());
+    let zone1 = p_angle < 90;
+    let ((above_far, above_filter), (left_far, left_filter)) = if zone1 {
+        (
+            (primary_far, primary_filter),
+            (secondary.num4_far, secondary.edge_filter),
+        )
+    } else {
+        (
+            (secondary.num4_far, secondary.edge_filter),
+            (primary_far, primary_filter),
+        )
     };
-    predict_intra_block(
-        backend,
-        workspace,
-        block,
-        plane_id,
-        x,
-        y,
-        block_size,
-        qindex,
-        use_tcq,
-        luma_context,
-        dpcm,
-        bit_depth,
-        predict,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn predict_general_intra_luma_one_sided_above_mrl_into<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &CurrentFrameWorkspace<T>,
-    p_angle: u16,
-    x: usize,
-    y: usize,
-    block_size: IntraRectBlockSize,
-    num4_above_right: usize,
-    mrl: OneSidedAboveMrl,
-    availability: IntraEdgeAvailability,
-    bit_depth: BitDepth,
-    edge_filter: OneSidedEdgeFilter,
-    prediction: &mut [T],
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let width = block_size.width();
-    let height = block_size.height();
-    let above_idif = build_one_sided_above_idif_edge(
-        backend,
-        workspace,
-        PlaneId::Y,
-        x,
-        y,
-        width,
-        height,
-        num4_above_right,
-        mrl.mrl_index,
-        mrl.above_mrl_index,
-        availability,
-        bit_depth,
-        edge_filter,
-    )?;
-    predict_general_intra_luma_one_sided_idif_mrl_into(
-        backend,
-        bit_depth,
-        p_angle,
-        block_size,
+    let build_side = |above: bool, far: usize, filter: OneSidedEdgeFilter| {
+        build_one_sided_idif_edge_for_side(
+            backend,
+            workspace,
+            PlaneId::Y,
+            (t.x, t.y),
+            (width, height),
+            above,
+            far,
+            (0, 0),
+            availability,
+            t.bit_depth,
+            filter,
+        )
+    };
+    let above_idif = build_side(true, above_far, above_filter)?;
+    let left_idif = build_side(false, left_far, left_filter)?;
+    let (above, left) = (
         IntraDirectionalAngleIdifEdges::above(&above_idif),
-        mrl.mrl_index,
-        prediction,
-    )
-}
-
-fn predict_general_intra_luma_one_sided_idif_mrl_into<T: ReconSample>(
-    backend: SimdBackend,
-    bit_depth: BitDepth,
-    p_angle: u16,
-    block_size: IntraRectBlockSize,
-    edges: IntraDirectionalAngleIdifEdges<'_, T>,
-    mrl_index: usize,
-    prediction: &mut [T],
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let width = block_size.width();
-    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with(
+        IntraDirectionalAngleIdifEdges::left(&left_idif),
+    );
+    let (primary_edges, second_edges) = if zone1 { (above, left) } else { (left, above) };
+    let mut primary = workspace.take_intra_prediction_buffer(
+        IntraPredictionScratchBuffer::Primary,
+        PlaneId::Y,
+        width * height,
+    )?;
+    predict_intra_directional_angle_rect_one_sided_idif_into_with(
         backend,
-        bit_depth,
-        block_size,
+        t.bit_depth,
+        t.size,
         IntraDirectionalAngle::try_from_p_angle(p_angle)?,
-        edges,
-        mrl_index,
-        prediction,
+        primary_edges,
+        &mut primary,
         width,
     )?;
-    Ok(())
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_mrl_secondary_above_block_into<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    block: CoeffBlock<'_>,
-    p_angle: u16,
-    x: usize,
-    y: usize,
-    log2_width: u32,
-    log2_height: u32,
-    qindex: u32,
-    num4_above_right: usize,
-    primary_mrl: OneSidedAboveMrl,
-    use_tcq: bool,
-    luma_context: LumaTransformTypeContext,
-    availability: IntraEdgeAvailability,
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let bit_depth = workspace.info().bit_depth();
-    let log2_w = u8::try_from(log2_width).unwrap_or(u8::MAX);
-    let log2_h = u8::try_from(log2_height).unwrap_or(u8::MAX);
-    let block_size = IntraRectBlockSize::new(log2_w, log2_h)?;
-    let prediction = build_mrl_luma_prediction(
-        backend,
-        workspace,
-        block_size,
-        true,
-        |workspace, secondary, prediction| {
-            predict_general_intra_luma_one_sided_above_mrl_into(
-                backend,
-                workspace,
-                p_angle,
-                x,
-                y,
-                block_size,
-                num4_above_right,
-                if secondary {
-                    OneSidedAboveMrl::default()
-                } else {
-                    primary_mrl
-                },
-                availability,
-                bit_depth,
-                OneSidedEdgeFilter::default(),
-                prediction,
-            )
-        },
-    )?;
-    write_intra_prediction_block(
-        backend,
-        workspace,
-        block,
-        prediction,
+    let mut second = workspace.take_intra_prediction_buffer(
+        IntraPredictionScratchBuffer::Secondary,
         PlaneId::Y,
-        x,
-        y,
-        block_size,
-        qindex,
-        use_tcq,
-        Some(luma_context),
-        None,
-        bit_depth,
-    )
+        width * height,
+    )?;
+    predict_intra_directional_angle_rect_one_sided_idif_into_with(
+        backend,
+        t.bit_depth,
+        t.size,
+        IntraDirectionalAngle::try_from_p_angle(secondary.second_angle)?,
+        second_edges,
+        &mut second,
+        width,
+    )?;
+    apply_ibp_dr_blend_rect_with(backend, t.size, p_angle, &mut primary, &second)?;
+    workspace.recycle_intra_prediction_buffer(IntraPredictionScratchBuffer::Secondary, second);
+    write_intra_prediction_block(backend, workspace, block, primary, t)
 }
 
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_cardinal_mrl_luma_block_into<T: ReconSample>(
+pub(crate) fn reconstruct_cardinal_mrl_luma_block<T: ReconSample>(
     backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
     block: CoeffBlock<'_>,
+    t: IntraTarget,
     direction: IntraCardinalDirection,
-    x: usize,
-    y: usize,
-    log2_width: u32,
-    log2_height: u32,
-    qindex: u32,
-    mrl_index: usize,
-    above_mrl_index: usize,
-    secondary_mrl: bool,
-    use_tcq: bool,
-    luma_context: LumaTransformTypeContext,
+    mrl: OneSidedMrl,
     availability: IntraEdgeAvailability,
 ) -> core::result::Result<(), GeneralIntraResidualError> {
-    let bit_depth = workspace.info().bit_depth();
-    let log2_w = u8::try_from(log2_width).unwrap_or(u8::MAX);
-    let log2_h = u8::try_from(log2_height).unwrap_or(u8::MAX);
-    let block_size = IntraRectBlockSize::new(log2_w, log2_h)?;
     let prediction = build_mrl_luma_prediction(
         backend,
         workspace,
-        block_size,
-        secondary_mrl,
-        |workspace, secondary, prediction| {
-            let (mrl_index, above_mrl_index) = if secondary {
+        t.size,
+        mrl.secondary_mrl,
+        |ws, secondary, prediction| {
+            let (mrl_idx, above_idx) = if secondary {
                 (0, 0)
             } else {
-                (mrl_index, above_mrl_index)
+                (mrl.mrl_index, mrl.above_mrl_index)
             };
             cardinal_mrl_luma_prediction_into(
-                workspace,
+                ws,
                 direction,
-                x,
-                y,
-                block_size,
-                mrl_index,
-                above_mrl_index,
+                (t.x, t.y),
+                t.size,
+                (mrl_idx, above_idx),
                 availability,
-                bit_depth,
+                t.bit_depth,
                 prediction,
             )
         },
     )?;
-    write_intra_prediction_block(
-        backend,
-        workspace,
-        block,
-        prediction,
-        PlaneId::Y,
-        x,
-        y,
-        block_size,
-        qindex,
-        use_tcq,
-        Some(luma_context),
-        None,
-        bit_depth,
-    )
+    write_intra_prediction_block(backend, workspace, block, prediction, t)
 }
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn cardinal_mrl_luma_prediction_into<T: ReconSample>(
     workspace: &CurrentFrameWorkspace<T>,
     direction: IntraCardinalDirection,
-    x: usize,
-    y: usize,
+    (x, y): (usize, usize),
     block_size: IntraRectBlockSize,
-    mrl_index: usize,
-    above_mrl_index: usize,
+    (mrl_index, above_mrl_index): (usize, usize),
     availability: IntraEdgeAvailability,
     bit_depth: BitDepth,
     prediction: &mut [T],
@@ -381,14 +327,20 @@ pub(super) fn cardinal_mrl_luma_prediction_into<T: ReconSample>(
     let row = || above_row.ok_or_else(invalid_directional_edge_state);
     let col = || left_col.ok_or_else(invalid_directional_edge_state);
     match (vertical, availability.above, availability.left) {
-        (true, true, _) => {
-            let limit = storage.width().saturating_sub(1);
-            gather_row_clamped(workspace, PlaneId::Y, (x, row()?), limit, edge)?;
-        }
-        (false, _, true) => {
-            let limit = storage.height().saturating_sub(1);
-            gather_column_clamped(workspace, PlaneId::Y, (col()?, y), limit, edge)?;
-        }
+        (true, true, _) => gather_row_clamped(
+            workspace,
+            PlaneId::Y,
+            (x, row()?),
+            storage.width().saturating_sub(1),
+            edge,
+        )?,
+        (false, _, true) => gather_column_clamped(
+            workspace,
+            PlaneId::Y,
+            (col()?, y),
+            storage.height().saturating_sub(1),
+            edge,
+        )?,
         (true, false, true) => edge.fill(workspace.reconstructed_sample(PlaneId::Y, col()?, y)?),
         (false, true, false) => edge.fill(workspace.reconstructed_sample(PlaneId::Y, x, row()?)?),
         (true, false, false) => edge.fill(noneighbour_above::<T>(bit_depth)),
@@ -411,83 +363,130 @@ pub(super) fn cardinal_mrl_luma_prediction_into<T: ReconSample>(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn build_one_sided_above_idif_edge<T: ReconSample>(
+pub(crate) fn build_one_sided_idif_edge_for_side<T: ReconSample>(
     backend: SimdBackend,
     workspace: &CurrentFrameWorkspace<T>,
     plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-    num4_above_right: usize,
-    mrl_index: usize,
-    above_mrl_index: usize,
+    (x, y): (usize, usize),
+    (width, height): (usize, usize),
+    above: bool,
+    num4_far: usize,
+    (mrl_index, above_mrl_index): (usize, usize),
     availability: IntraEdgeAvailability,
     bit_depth: BitDepth,
     edge_filter: OneSidedEdgeFilter,
 ) -> core::result::Result<OneSidedIdifEdge<T>, GeneralIntraResidualError> {
-    if !availability.above {
-        if !availability.left {
-            return build_one_sided_idif_edge(
-                backend,
-                width,
-                height,
-                mrl_index,
-                edge_filter,
-                || Ok(noneighbour_corner::<T>(bit_depth)),
-                |edge| {
-                    edge.fill(noneighbour_above::<T>(bit_depth));
-                    Ok(())
+    let (has_primary, has_opposite) = if above {
+        (availability.above, availability.left)
+    } else {
+        (availability.left, availability.above)
+    };
+    if !has_primary {
+        let (corner_val, fill_val) = if !has_opposite {
+            (
+                noneighbour_corner::<T>(bit_depth),
+                if above {
+                    noneighbour_above::<T>(bit_depth)
+                } else {
+                    noneighbour_left::<T>(bit_depth)
                 },
-            );
-        }
-        let fallback_col = x
-            .checked_sub(mrl_index + 1)
-            .ok_or_else(invalid_directional_edge_state)?;
-        let fallback = workspace.reconstructed_sample(plane_id, fallback_col, y)?;
+            )
+        } else {
+            let (fx, fy) = if above {
+                (
+                    x.checked_sub(mrl_index + 1)
+                        .ok_or_else(invalid_directional_edge_state)?,
+                    y,
+                )
+            } else {
+                (
+                    x,
+                    y.checked_sub(1)
+                        .and_then(|r| r.checked_sub(above_mrl_index))
+                        .ok_or_else(invalid_directional_edge_state)?,
+                )
+            };
+            let fallback = workspace.reconstructed_sample(plane_id, fx, fy)?;
+            (fallback, fallback)
+        };
         return build_one_sided_idif_edge(
             backend,
             width,
             height,
             mrl_index,
             edge_filter,
-            || Ok(fallback),
+            || Ok(corner_val),
             |edge| {
-                edge.fill(fallback);
+                edge.fill(fill_val);
                 Ok(())
             },
         );
     }
-    let above_row = y
-        .checked_sub(1)
-        .and_then(|row| row.checked_sub(above_mrl_index))
-        .ok_or_else(invalid_directional_edge_state)?;
-    let max_x = workspace
-        .plane(plane_id)?
-        .storage_size()
-        .width()
-        .checked_sub(1)
-        .ok_or_else(invalid_directional_edge_state)?;
-    let above_limit = width
-        .checked_add(num4_above_right.saturating_mul(4))
-        .and_then(|v| v.checked_sub(1))
-        .and_then(|v| x.checked_add(v))
-        .map_or(max_x, |limit| limit.min(max_x));
-    let corner_col = if availability.left {
-        x.checked_sub(1).unwrap_or(x)
+    let storage = workspace.plane(plane_id)?.storage_size();
+    let (max_axis, start, primary_len) = if above {
+        (
+            storage
+                .width()
+                .checked_sub(1)
+                .ok_or_else(invalid_directional_edge_state)?,
+            x,
+            width,
+        )
     } else {
-        x
+        (
+            storage
+                .height()
+                .checked_sub(1)
+                .ok_or_else(invalid_directional_edge_state)?,
+            y,
+            height,
+        )
     };
-    let edge = build_one_sided_idif_edge(
-        backend,
-        width,
-        height,
-        mrl_index,
-        edge_filter,
-        || workspace.reconstructed_sample(plane_id, corner_col, above_row),
-        |edge| gather_row_clamped(workspace, plane_id, (x, above_row), above_limit, edge),
-    )?;
-    Ok(edge)
+    let limit = primary_len
+        .checked_add(num4_far.saturating_mul(4))
+        .and_then(|v| v.checked_sub(1))
+        .and_then(|v| start.checked_add(v))
+        .map_or(max_axis, |l| l.min(max_axis));
+    if above {
+        let above_row = y
+            .checked_sub(1)
+            .and_then(|r| r.checked_sub(above_mrl_index))
+            .ok_or_else(invalid_directional_edge_state)?;
+        let corner_col = if has_opposite {
+            x.checked_sub(1).unwrap_or(x)
+        } else {
+            x
+        };
+        build_one_sided_idif_edge(
+            backend,
+            width,
+            height,
+            mrl_index,
+            edge_filter,
+            || workspace.reconstructed_sample(plane_id, corner_col, above_row),
+            |edge| gather_row_clamped(workspace, plane_id, (x, above_row), limit, edge),
+        )
+    } else {
+        let left_col = x
+            .checked_sub(1)
+            .and_then(|c| c.checked_sub(mrl_index))
+            .ok_or_else(invalid_directional_edge_state)?;
+        let corner_row = if has_opposite {
+            y.checked_sub(1)
+                .ok_or_else(invalid_directional_edge_state)?
+        } else {
+            y
+        };
+        build_one_sided_idif_edge(
+            backend,
+            width,
+            height,
+            mrl_index,
+            edge_filter,
+            || workspace.reconstructed_sample(plane_id, left_col, corner_row),
+            |edge| gather_column_clamped(workspace, plane_id, (left_col, y), limit, edge),
+        )
+    }
 }
 
 fn build_one_sided_idif_edge<T: ReconSample>(
@@ -532,8 +531,7 @@ pub(super) fn finalize_one_sided_idif_edge<T: ReconSample>(
             .get(2)
             .ok_or_else(invalid_directional_edge_state)?
             .to_u16();
-        let filtered = filter_intra_edge_corner(opposite, corner, own0);
-        edge[1] = T::try_from_u16(filtered)?;
+        edge[1] = T::try_from_u16(filter_intra_edge_corner(opposite, corner, own0))?;
     }
     if filter.num_px > 0
         && let Some(window) = edge.get_mut(1..)
@@ -551,292 +549,6 @@ pub(super) fn finalize_one_sided_idif_edge<T: ReconSample>(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_one_sided_left_neighbour_block_into<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    block: CoeffBlock<'_>,
-    p_angle: u16,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    log2_width: u32,
-    log2_height: u32,
-    qindex: u32,
-    num4_below_left: usize,
-    have_above: bool,
-    mrl_index: usize,
-    above_mrl_index: usize,
-    use_tcq: bool,
-    luma_context: Option<LumaTransformTypeContext>,
-    dpcm: Option<DpcmDirection>,
-    availability: IntraEdgeAvailability,
-    edge_filter: OneSidedEdgeFilter,
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let bit_depth = workspace.info().bit_depth();
-    let log2_w = u8::try_from(log2_width).unwrap_or(u8::MAX);
-    let log2_h = u8::try_from(log2_height).unwrap_or(u8::MAX);
-    let block_size = IntraRectBlockSize::new(log2_w, log2_h)?;
-    let width = block_size.width();
-    let height = block_size.height();
-    if !matches!(plane_id, PlaneId::Y) && mrl_index != 0 {
-        return Err(GeneralIntraResidualError::InvalidDirectionalEdgeState);
-    }
-    let idif = build_one_sided_left_idif_edge(
-        backend,
-        workspace,
-        plane_id,
-        x,
-        y,
-        width,
-        height,
-        num4_below_left,
-        have_above,
-        mrl_index,
-        if matches!(plane_id, PlaneId::Y) {
-            above_mrl_index
-        } else {
-            0
-        },
-        availability.left,
-        bit_depth,
-        edge_filter,
-    )?;
-    let angle = IntraDirectionalAngle::try_from_p_angle(p_angle)?;
-    let predict = |output: &mut [T], stride: usize| {
-        if matches!(plane_id, PlaneId::Y) {
-            predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with(
-                backend,
-                bit_depth,
-                block_size,
-                angle,
-                IntraDirectionalAngleIdifEdges::left(&idif),
-                mrl_index,
-                output,
-                stride,
-            )?;
-        } else {
-            predict_intra_directional_angle_rect_into_with(
-                backend,
-                bit_depth,
-                block_size,
-                angle,
-                IntraDirectionalAngleEdges::left(&idif[2..2 + width + height]),
-                output,
-                stride,
-            )?;
-        }
-        Ok(())
-    };
-    predict_intra_block(
-        backend,
-        workspace,
-        block,
-        plane_id,
-        x,
-        y,
-        block_size,
-        qindex,
-        use_tcq,
-        luma_context,
-        dpcm,
-        bit_depth,
-        predict,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn predict_general_intra_luma_one_sided_left_mrl_into<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &CurrentFrameWorkspace<T>,
-    p_angle: u16,
-    x: usize,
-    y: usize,
-    block_size: IntraRectBlockSize,
-    num4_below_left: usize,
-    have_above: bool,
-    mrl_index: usize,
-    above_mrl_index: usize,
-    have_left: bool,
-    bit_depth: BitDepth,
-    edge_filter: OneSidedEdgeFilter,
-    prediction: &mut [T],
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let width = block_size.width();
-    let height = block_size.height();
-    let left_idif = build_one_sided_left_idif_edge(
-        backend,
-        workspace,
-        PlaneId::Y,
-        x,
-        y,
-        width,
-        height,
-        num4_below_left,
-        have_above,
-        mrl_index,
-        above_mrl_index,
-        have_left,
-        bit_depth,
-        edge_filter,
-    )?;
-    predict_general_intra_luma_one_sided_idif_mrl_into(
-        backend,
-        bit_depth,
-        p_angle,
-        block_size,
-        IntraDirectionalAngleIdifEdges::left(&left_idif),
-        mrl_index,
-        prediction,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_mrl_secondary_left_block_into<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    block: CoeffBlock<'_>,
-    p_angle: u16,
-    x: usize,
-    y: usize,
-    log2_width: u32,
-    log2_height: u32,
-    qindex: u32,
-    num4_below_left: usize,
-    have_above: bool,
-    mrl_index: usize,
-    above_mrl_index: usize,
-    use_tcq: bool,
-    luma_context: LumaTransformTypeContext,
-    have_left: bool,
-) -> core::result::Result<(), GeneralIntraResidualError> {
-    let bit_depth = workspace.info().bit_depth();
-    let log2_w = u8::try_from(log2_width).unwrap_or(u8::MAX);
-    let log2_h = u8::try_from(log2_height).unwrap_or(u8::MAX);
-    let block_size = IntraRectBlockSize::new(log2_w, log2_h)?;
-    let prediction = build_mrl_luma_prediction(
-        backend,
-        workspace,
-        block_size,
-        true,
-        |workspace, secondary, prediction| {
-            predict_general_intra_luma_one_sided_left_mrl_into(
-                backend,
-                workspace,
-                p_angle,
-                x,
-                y,
-                block_size,
-                num4_below_left,
-                have_above,
-                if secondary { 0 } else { mrl_index },
-                if secondary { 0 } else { above_mrl_index },
-                have_left,
-                bit_depth,
-                OneSidedEdgeFilter::default(),
-                prediction,
-            )
-        },
-    )?;
-    write_intra_prediction_block(
-        backend,
-        workspace,
-        block,
-        prediction,
-        PlaneId::Y,
-        x,
-        y,
-        block_size,
-        qindex,
-        use_tcq,
-        Some(luma_context),
-        None,
-        bit_depth,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(super) fn build_one_sided_left_idif_edge<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &CurrentFrameWorkspace<T>,
-    plane_id: PlaneId,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-    num4_below_left: usize,
-    have_above: bool,
-    mrl_index: usize,
-    above_mrl_index: usize,
-    have_left: bool,
-    bit_depth: BitDepth,
-    edge_filter: OneSidedEdgeFilter,
-) -> core::result::Result<OneSidedIdifEdge<T>, GeneralIntraResidualError> {
-    if !have_left {
-        if !have_above {
-            return build_one_sided_idif_edge(
-                backend,
-                width,
-                height,
-                mrl_index,
-                edge_filter,
-                || Ok(noneighbour_corner::<T>(bit_depth)),
-                |edge| {
-                    edge.fill(noneighbour_left::<T>(bit_depth));
-                    Ok(())
-                },
-            );
-        }
-        let fallback_row = y
-            .checked_sub(1)
-            .and_then(|row| row.checked_sub(above_mrl_index))
-            .ok_or_else(invalid_directional_edge_state)?;
-        let fallback = workspace.reconstructed_sample(plane_id, x, fallback_row)?;
-        return build_one_sided_idif_edge(
-            backend,
-            width,
-            height,
-            mrl_index,
-            edge_filter,
-            || Ok(fallback),
-            |edge| {
-                edge.fill(fallback);
-                Ok(())
-            },
-        );
-    }
-    let left_col = x
-        .checked_sub(1)
-        .and_then(|col| col.checked_sub(mrl_index))
-        .ok_or_else(invalid_directional_edge_state)?;
-    let max_y = workspace
-        .plane(plane_id)?
-        .storage_size()
-        .height()
-        .checked_sub(1)
-        .ok_or_else(invalid_directional_edge_state)?;
-    let left_limit = height
-        .checked_add(num4_below_left.saturating_mul(4))
-        .and_then(|v| v.checked_sub(1))
-        .and_then(|v| y.checked_add(v))
-        .map_or(max_y, |limit| limit.min(max_y));
-    let corner_row = if have_above {
-        y.checked_sub(1)
-            .ok_or_else(invalid_directional_edge_state)?
-    } else {
-        y
-    };
-    build_one_sided_idif_edge(
-        backend,
-        width,
-        height,
-        mrl_index,
-        edge_filter,
-        || workspace.reconstructed_sample(plane_id, left_col, corner_row),
-        |edge| gather_column_clamped(workspace, plane_id, (left_col, y), left_limit, edge),
-    )
-}
-
 pub(super) fn gather_row_clamped<T: ReconSample>(
     workspace: &CurrentFrameWorkspace<T>,
     plane_id: PlaneId,
@@ -849,20 +561,19 @@ pub(super) fn gather_row_clamped<T: ReconSample>(
     };
     let first = x.min(limit);
     let width = x.saturating_add(last).min(limit) - first + 1;
-    if let Some(row) = stored_run(workspace, plane_id, (first, y), (width, 1)) {
+    let fill_row = |row: &[T], out: &mut [T]| {
         let (copied, filled) = out.split_at_mut(width.min(out.len()));
         copied.copy_from_slice(&row[..copied.len()]); // splot-copy-ok: gather a bounded intra edge run
         if let Some(&fill) = row.get(width - 1) {
             filled.fill(fill);
         }
+    };
+    if let Some(row) = stored_run(workspace, plane_id, (first, y), (width, 1)) {
+        fill_row(row, out);
         return Ok(());
     }
     for row in workspace.rect_rows(plane_id, PlaneRect::new(first, y, width, 1)?)? {
-        let (copied, filled) = out.split_at_mut(width.min(out.len()));
-        copied.copy_from_slice(&row[..copied.len()]); // splot-copy-ok: gather a bounded intra edge run
-        if let Some(&fill) = row.last() {
-            filled.fill(fill);
-        }
+        fill_row(row, out);
     }
     Ok(())
 }

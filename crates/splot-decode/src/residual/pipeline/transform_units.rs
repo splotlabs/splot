@@ -14,6 +14,7 @@ use crate::bitstream::tile_payload::{
 };
 use crate::tile::block_context::{BlockRect, FrameTileCtx, TxShape};
 
+use super::reconstruct_dispatch::ReconStep;
 use super::{
     GeneralIntraResidualPlan, RectLumaPlan, ResidualPlanePlan, ResidualReconstructionPlan, TX_4X4,
 };
@@ -44,17 +45,20 @@ impl GeneralIntraResidualPlan {
                 ..LumaCoeffBlock::empty(plane_tx_type, lossless)
             },
         )?;
-        plane.reconstruct(
+        let mut ctx = ReconStep {
             backend,
-            self.frame,
+            frame: self.frame,
             scratch,
             workspace,
-            CoeffBlock::new(&coeffs, quant)?,
-            block_decoded,
-            palette_map,
             qindex,
             intra_edge,
             luma_context,
+        };
+        plane.reconstruct(
+            &mut ctx,
+            block_decoded,
+            CoeffBlock::new(&coeffs, quant)?,
+            palette_map,
         )
     }
 
@@ -83,17 +87,20 @@ impl GeneralIntraResidualPlan {
         };
         let (u_plane, u_coeffs) = block(u, Some(cctx_type as u8))?;
         let (v_plane, v_coeffs) = block(v, None)?;
-        super::chroma_pair::reconstruct_chroma_pair_or_planes(
+        let mut ctx = ReconStep {
             backend,
-            self.frame,
+            frame: self.frame,
             scratch,
             workspace,
-            block_decoded,
-            (&u_plane, CoeffBlock::new(&u_coeffs, u.1)?),
-            Some((&v_plane, CoeffBlock::new(&v_coeffs, v.1)?)),
             qindex,
             intra_edge,
             luma_context,
+        };
+        super::chroma_pair::reconstruct_chroma_pair_or_planes(
+            &mut ctx,
+            block_decoded,
+            (&u_plane, CoeffBlock::new(&u_coeffs, u.1)?),
+            Some((&v_plane, CoeffBlock::new(&v_coeffs, v.1)?)),
         )
     }
 
@@ -252,40 +259,11 @@ impl GeneralIntraResidualPlan {
 
 impl ResidualReconstructionPlan {
     pub(super) fn for_luma_transform_row(mut self, is_parent_row: bool) -> Self {
-        if is_parent_row {
-            return self;
-        }
-        match &mut self {
-            Self::Luma(
-                RectLumaPlan::OneSidedLeftMrl {
-                    mrl_index,
-                    above_mrl_index,
-                    is_sb_boundary,
-                    ..
-                }
-                | RectLumaPlan::MiddleMrl {
-                    mrl_index,
-                    above_mrl_index,
-                    is_sb_boundary,
-                    ..
-                },
-            ) => {
-                *above_mrl_index = *mrl_index;
-                *is_sb_boundary = false;
-            }
-            Self::Luma(
-                RectLumaPlan::OneSidedAboveMrl {
-                    mrl_index,
-                    above_mrl_index,
-                    ..
-                }
-                | RectLumaPlan::CardinalMrl {
-                    mrl_index,
-                    above_mrl_index,
-                    ..
-                },
-            ) => *above_mrl_index = *mrl_index,
-            _ => {}
+        if !is_parent_row
+            && let Self::Luma(RectLumaPlan::Directional { mrl: Some(mrl), .. }) = &mut self
+        {
+            mrl.above_mrl_index = mrl.mrl_index;
+            mrl.is_sb_boundary = false;
         }
         self
     }
@@ -330,7 +308,12 @@ impl ResidualPlanePlan {
         let reconstruction = self
             .reconstruction
             .for_luma_transform_row(block.y == self.y);
-        let tx = transform_shape(usize::from(block.tx_size))?;
+        let tx = TxShape::from_tx_size(usize::from(block.tx_size)).ok_or(
+            GeneralIntraResidualError::TransformPartitionGeometry {
+                table: "Tx_Width_Log2",
+                index: usize::from(block.tx_size),
+            },
+        )?;
         let (width4, height4) = (tx.width4(), tx.height4());
         let (sub_x, sub_y) =
             crate::tile::block_context::plane_subsampling(frame.chroma(), self.plane_id);
@@ -364,13 +347,10 @@ impl ResidualPlanePlan {
 pub(crate) fn tx_size_log2(
     tx_size: usize,
 ) -> core::result::Result<(u32, u32), GeneralIntraResidualError> {
-    let shape = transform_shape(tx_size)?;
-    Ok((shape.width_log2(), shape.height_log2()))
-}
-
-fn transform_shape(tx_size: usize) -> core::result::Result<TxShape, GeneralIntraResidualError> {
-    TxShape::from_tx_size(tx_size).ok_or(GeneralIntraResidualError::TransformPartitionGeometry {
-        table: "Tx_Width_Log2",
-        index: tx_size,
-    })
+    TxShape::from_tx_size(tx_size)
+        .map(|s| (s.width_log2(), s.height_log2()))
+        .ok_or(GeneralIntraResidualError::TransformPartitionGeometry {
+            table: "Tx_Width_Log2",
+            index: tx_size,
+        })
 }

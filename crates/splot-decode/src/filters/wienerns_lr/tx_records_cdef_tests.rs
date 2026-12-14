@@ -17,13 +17,13 @@ fn cdef_index0_context_uses_zero_strength_neighbours_in_same_superblock() {
 
     assert_eq!(state.cdef_index0_ctx_at(0, 0, 0, 0).unwrap(), 0);
 
-    let left = state.index(0, 0).unwrap();
+    let left = state.window.index(0, 0).unwrap();
     state.values[left] = 0;
     assert_eq!(state.cdef_index0_ctx_at(0, 16, 0, 0).unwrap(), 2);
 
-    let above = state.index(0, 1).unwrap();
+    let above = state.window.index(0, 1).unwrap();
     state.values[above] = 0;
-    let left = state.index(1, 0).unwrap();
+    let left = state.window.index(1, 0).unwrap();
     state.values[left] = 0;
     assert_eq!(state.cdef_index0_ctx_at(16, 16, 0, 0).unwrap(), 3);
 
@@ -31,7 +31,7 @@ fn cdef_index0_context_uses_zero_strength_neighbours_in_same_superblock() {
     assert_eq!(state.cdef_index0_ctx_at(16, 16, 0, 0).unwrap(), 1);
 
     let mut state = cdef_state(4, 4, 32);
-    let above = state.index(1, 1).unwrap();
+    let above = state.window.index(1, 1).unwrap();
     state.values[above] = 0;
     assert_eq!(state.cdef_index0_ctx_at(32, 16, 0, 0).unwrap(), 0);
 }
@@ -45,7 +45,7 @@ fn cdef_index0_context_uses_the_frame_superblock_size() {
     for (frame_is_intra, expected) in [(true, 0), (false, 1)] {
         let mut state =
             CdefState::new_reusing(64, 64, &sequence, frame_is_intra, Vec::new()).unwrap();
-        let above = state.index(1, 2).unwrap();
+        let above = state.window.index(1, 2).unwrap();
         state.values[above] = 0;
         assert_eq!(state.cdef_index0_ctx_at(32, 32, 0, 0).unwrap(), expected);
     }
@@ -54,13 +54,13 @@ fn cdef_index0_context_uses_the_frame_superblock_size() {
 #[test]
 fn cdef_index0_context_stops_at_tile_start() {
     let mut state = cdef_state(4, 4, 32);
-    let left = state.index(0, 0).unwrap();
+    let left = state.window.index(0, 0).unwrap();
     state.values[left] = 0;
-    let above = state.index(0, 1).unwrap();
+    let above = state.window.index(0, 1).unwrap();
     state.values[above] = 0;
 
     assert_eq!(state.cdef_index0_ctx_at(0, 16, 0, 16).unwrap(), 0);
-    let left = state.index(1, 0).unwrap();
+    let left = state.window.index(1, 0).unwrap();
     state.values[left] = 0;
     assert_eq!(state.cdef_index0_ctx_at(16, 16, 16, 0).unwrap(), 2);
 }
