@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+## [0.6.0](https://github.com/splotlabs/splot/compare/v0.5.0...v0.6.0) - 2026-12-14
+
+### Added
+
+- *(decode)* capture selected DC and horizontal prediction operands ([#2415](https://github.com/splotlabs/splot/pull/2415))
+
+### Breaking changes in the Rust API
+
+- `splot-core` removed `SequenceHeader::minimal_intra_single_picture`. For test streams, start with `SequenceHeader::minimal_intra` and set the single-picture flags and tool defaults explicitly. See the [0.5.0 helper](https://github.com/splotlabs/splot/blob/v0.5.0/crates/splot-core/src/headers/sequence.rs#L829-L852) for the previous settings. Replace `layer_config_record::LcrAggregateInfo` with `headers::AggregateInfo`.
+- `splot-decode` removed `hash_report`, the `DecodeHash*` types, `DecodeOutputVariant` and the `DECODE_HASH_REPORT_*` constants. Replace `DecodeContext::decode_hash_report_bytes` and `decode_hash_report_reader` with `decode_frame_report_bytes` and `decode_frame_report_reader`. Pass a callback that returns one value per picture. The result is a `DecodeFrameReport<T>` with `DecodeFrameSummary<T>` entries.
+- `splot-recon` removed `DecodedFrameHashInput` and `DecodedFrameHash`. Feed `for_each_visible_byte_chunk` to your digest or use `DecodedFrame::write_raw`. The CLI still supports `decode --output-format hash` with the same SHA-256 report format ([#2395](https://github.com/splotlabs/splot/pull/2395)).
+- `splot-recon` replaced the geometry and sampling fields of `WienerNsChromaFilter` and its `luma_window` method with the `window` field of type `WienerNsChromaLumaWindow`. Replace `wiener_ns_filter_chroma_block_padded_into_with` with `wiener_ns_chroma_luma_window_with` and `wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with`. Replace `WienerNsLumaFilter::subclasses` with one `u8` subclass per 4 × 4 cell. Pass the slice to `wiener_ns_filter_luma_block_padded_cells_into_with`. Replace `loop_restoration_source_sample` with `LoopRestorationPlaneBounds::new` and `sample`.
+- In `splot-recon`, replace `OwnedFrameRect::retarget` with `reshape`. Replace `PlaneBuf::append_strided_rows` with `append_samples` for each active row. Replace `CurrentFrameIntraEdges::as_dc_edges` with `IntraDcEdges::new` using `left_samples()` and `above_samples()`. The rounding and clipping helpers remain available through `splot_recon::math` as re-exports from `splot_core::math`.
+- `splot-encode` removed `FrameStats::ssim_y` and `stats::ssim`. Remove the field from struct literals. For output-picture SSIM, decode the stream without film grain and match each picture to its source by presentation time. Compare the luma planes at the same bit depth. The 0.5.0 metric used non-overlapping 8 × 8 windows with smaller windows at the edges. This procedure cannot recover every per-coded-frame value. The encoder does not expose reconstructed planes, and hidden frames may have no corresponding output picture.
+
+The C header and ABI are unchanged. The C decoder shares picture storage when `splot_apply_grain` has no pending grain to apply. Release each returned picture reference as before.
+
+### Other
+
+- simplify AV2 frame state, reconstruction and header handling ([#2381](https://github.com/splotlabs/splot/pull/2381))
+- *(decode)* overlap display grain and reduce temporal projection work ([#2376](https://github.com/splotlabs/splot/pull/2376))
+- reuse parsed headers and remove redundant mux and validation work ([#2380](https://github.com/splotlabs/splot/pull/2380))
+- simplify codec data flow, test fixtures and policy checks ([#2377](https://github.com/splotlabs/splot/pull/2377))
+- *(decode)* reuse sequence, input and digest storage across decoder calls ([#2390](https://github.com/splotlabs/splot/pull/2390))
+- *(decode)* reuse grain models and display storage ([#2388](https://github.com/splotlabs/splot/pull/2388))
+- *(decode)* reuse parsed records, tile spans and frame scratch ([#2384](https://github.com/splotlabs/splot/pull/2384))
+- *(recon)* maximize ARM and x86 SIMD kernel speed, deduplicate multi-version kernels ([#2368](https://github.com/splotlabs/splot/pull/2368))
+- deep slop, duplication, and wasted-work cleanup ([#2369](https://github.com/splotlabs/splot/pull/2369))
+- *(decode)* move pixel filter kernels to splot-recon and adopt rolling loop-filter pipeline (Pass 3 Phase 4) ([#2412](https://github.com/splotlabs/splot/pull/2412))
+- *(decode)* simplify reconstruction rows and ordered filter publication ([#2410](https://github.com/splotlabs/splot/pull/2410))
+- *(decode)* finish ready reconstruction batches in place and simplify packed rectangles ([#2409](https://github.com/splotlabs/splot/pull/2409))
+- *(decode)* reuse the output batch across layers and sequences ([#2408](https://github.com/splotlabs/splot/pull/2408))
+- *(decode)* share inter prediction and skip completed replay ranges ([#2406](https://github.com/splotlabs/splot/pull/2406))
+- *(decode)* publish motion bands at ordered row boundaries ([#2405](https://github.com/splotlabs/splot/pull/2405))
+- *(decode)* reconstruct the next ordered batch directly in the frame ([#2403](https://github.com/splotlabs/splot/pull/2403))
+- *(decode)* simplify frame task ownership and reuse TIP band storage ([#2401](https://github.com/splotlabs/splot/pull/2401))
+- *(decode)* simplify residual replay and reconstruction row storage ([#2400](https://github.com/splotlabs/splot/pull/2400))
+- *(decode)* store record positions in each deferred filter leaf ([#2397](https://github.com/splotlabs/splot/pull/2397))
+- *(decode)* keep scheduled rows in reusable batches ([#2396](https://github.com/splotlabs/splot/pull/2396))
+- *(decode)* borrow direct tile storage during reconstruction ([#2394](https://github.com/splotlabs/splot/pull/2394))
+- *(decode)* transfer filter records without frame capacity hints ([#2393](https://github.com/splotlabs/splot/pull/2393))
+- *(decode)* grow spare storage with decoder demand ([#2391](https://github.com/splotlabs/splot/pull/2391))
+- *(decode)* reuse reconstruction rows, tile results and scheduler storage ([#2389](https://github.com/splotlabs/splot/pull/2389))
+- *(decode)* reduce trajectory scans and motion plane copies ([#2385](https://github.com/splotlabs/splot/pull/2385))
+- *(decode)* skip zero GDF corrections and unify CCSO row filtering ([#2383](https://github.com/splotlabs/splot/pull/2383))
+- share test builds and parallelize checks and instruction counts ([#2379](https://github.com/splotlabs/splot/pull/2379))
+- *(decode)* simplify frame admission and retained byte accounting ([#2378](https://github.com/splotlabs/splot/pull/2378))
+- *(recon)* finish missing-docs cleanup; per-file audit ledger ([#2371](https://github.com/splotlabs/splot/pull/2371))
+- *(encode)* reuse identical streams and reduce encoder CI work ([#2373](https://github.com/splotlabs/splot/pull/2373))
+- *(recon)* keep ext-warp intermediate in SIMD and dedup GDF zero-reach loads ([#2414](https://github.com/splotlabs/splot/pull/2414))
+- *(recon)* select the row copy width once per rectangle ([#2402](https://github.com/splotlabs/splot/pull/2402))
+- *(recon)* simplify optical flow precision and quotient rounding ([#2387](https://github.com/splotlabs/splot/pull/2387))
+- *(recon)* share AVX2 filter setup across paired chroma cells ([#2386](https://github.com/splotlabs/splot/pull/2386))
+- *(recon)* share AVX2 motion dispatch and check search windows once ([#2382](https://github.com/splotlabs/splot/pull/2382))
+
 ## [0.5.0](https://github.com/splotlabs/splot/compare/v0.4.0...v0.5.0) - 2026-12-10
 
 ### Added
