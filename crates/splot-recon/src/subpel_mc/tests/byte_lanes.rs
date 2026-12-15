@@ -39,7 +39,7 @@ fn check_area_sad(planes: [&[u8]; 2], stride: usize, [x, y]: [usize; 2], size: [
     let portable =
         baseline_simd!(s => search_window::generic::area_sad(s, planes, starts, [stride; 2], size));
     assert_eq!(got, Some(sad), "selected backend {size:?}");
-    assert_eq!(portable, sad, "portable {size:?}");
+    assert_eq!(portable, u64::from(sad), "portable {size:?}");
     sad
 }
 
@@ -56,6 +56,24 @@ fn area_sad_handles_tails_and_accumulator_boundaries() {
     }
     let extremes: [&[u8]; 2] = [&[0; LEN], &[255; LEN]];
     assert_eq!(check_area_sad(extremes, 24, [0; 2], [20, 172]), 438_600);
+}
+
+#[test]
+fn area_sad_rejects_wrapped_corners_and_unrepresentable_sums() {
+    let backend = crate::test_backend();
+    let height = 2 * (u32::MAX as usize / (20 * 255) + 1);
+    let mut samples = vec![0u8; 20 * height];
+    for pair in samples.chunks_exact_mut(40) {
+        pair[20..].fill(255);
+    }
+    let view = PlaneSlice::from_contiguous(&samples, 20, height).unwrap();
+    let sad = |corner, size| refinemv_area_sad_u8_with(backend, [&view; 2], [[0; 2], corner], size);
+    for corner in [[usize::MAX, 1], [0, usize::MAX]] {
+        assert_eq!(sad(corner, [12, 4]), None);
+    }
+    assert_eq!(sad([0, 1], [20, height - 2]), Some(4_294_965_000));
+    assert_eq!(sad([0, 1], [20, height]), None);
+    assert_eq!(sad([0, 0], [20, height]), Some(0));
 }
 
 #[test]
