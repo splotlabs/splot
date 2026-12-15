@@ -59,9 +59,14 @@ read that file in addition to this one:
 - **No cosmetic line-packing macros**: use macros or tables only to remove real
   AST duplication across types/lanes, never wrapper macros that obscure control
   flow just to compress line counts.
-- **Reuse before adding**: `cargo xtask check-duplication` and
+- **Ratchet budgets autonomously**: `cargo xtask check-duplication` and
   `cargo xtask check-source-lines` enforce duplication, per-crate LOC, and
-  structural budgets in CI.
+  structural budgets in CI. Lower `tools/*/budget.toml` ceilings whenever code
+  shrinks, never raise `max_deletable_lines = 0`, and never raise a LOC ceiling
+  for refactors, bug fixes, or scaffolding — simplify the touched crate first,
+  and only update `tools/loc/budget.toml` when genuine net-new capability or
+  required regression coverage still needs lines (explain the delta in the PR
+  summary; no human sign-off pause).
 
 ## Before Editing
 
@@ -144,10 +149,9 @@ reserved space without changing sizes or existing offsets.
 Project code, docs, tests, fixtures, and automation are PolyForm Noncommercial
 1.0.0 except the quarantined AV2 spec mirror (`docs/references/THIRD-PARTY-NOTICES.md`).
 
-Ask before: raising any ceiling in `tools/*/budget.toml`, adding a third-party
-dependency, changing the crate dependency graph, adding an `unsafe` block,
-algorithmic encoder choices, ambiguous AV2 spec interpretation, or changing
-legal/licensing terms.
+Ask before: adding a third-party dependency, changing the crate dependency
+graph, adding an `unsafe` block, algorithmic encoder choices, ambiguous AV2
+spec interpretation, or changing legal/licensing terms.
 
 ## Comments and Docs
 
