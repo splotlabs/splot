@@ -92,7 +92,10 @@ jobs:
             cargo xtask check-conventional-commits "$PUSH_COMMIT_RANGE"
           fi
 
-      - run: cargo xtask ci --only checks
+      - name: Run repository checks
+        env:
+          SPLOT_LOC_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: cargo xtask ci --only checks
 
   workspace-tests:
     runs-on: ubuntu-latest

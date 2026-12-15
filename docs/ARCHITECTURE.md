@@ -1,102 +1,72 @@
 # Architecture
 
-`splot` is split so AV2 syntax, validation, reconstruction, runtime orchestration,
-and CLI presentation stay independently reviewable.
+`splot` splits AV2 syntax, validation, reconstruction, runtime orchestration,
+and CLI presentation into independently reviewable crates.
 
 ## Dependency Direction
 
 ```text
-splot-cli ───────┬──> splot-validate ───> splot-core
+splot-cli ───────┬──> splot-validate ───> splot-core ──> splot-tables
                  ├──> splot-decode   ───> splot-core, splot-parallel, splot-recon
                  ├──> splot-encode   ───> splot-core, splot-parallel, splot-recon, splot-decode
                  ├──> splot-parallel
                  └──> splot-core
 ```
 
-Rules:
-
 - `splot-core` depends only on `splot-tables`; `splot-parallel` and
-  `splot-tables` depend on no other `splot-*` crate.
-- `splot-tables` has no external dependencies.
+  `splot-tables` have no `splot-*` dependencies (`splot-tables` has zero
+  external dependencies).
 - `splot-recon` depends only on `splot-core` and `splot-tables`.
-- `splot-decode` depends only on `splot-core`, `splot-parallel`, and
-  `splot-recon`.
+- `splot-decode` depends only on `splot-core`, `splot-parallel`, and `splot-recon`.
 - `splot-validate` depends only on `splot-core`.
 - `splot-encode` depends only on `splot-core`, `splot-parallel`, `splot-recon`,
-  and `splot-decode` (its `encoder_syntax` facade).
-- `splot-cli` has normal edges to core, parallel, decode, validate, and encode.
-- Nothing depends on `splot-cli`; the out-of-workspace fuzz crate has a normal
-  encoder dependency.
-- `xtask` is standalone.
-
-Gate: `cargo xtask check-dependency-direction`.
+  and `splot-decode` (shared CDF/context/MV helpers and differential checks).
+- Nothing depends on `splot-cli` or `splot-capi`; out-of-workspace `fuzz` tests
+  library APIs; `xtask` is standalone. Gate: `cargo xtask check-dependency-direction`.
 
 ## Crate Roles
 
-- `splot-core`: AV2 syntax model, bit readers/writers, Annex B, IVF, OBU header,
-  payload parsers, and typed parse errors.
-- `splot-validate`: parser output to structured conformance diagnostics.
-- `splot-parallel`: the only approved concurrency runtime surface.
-- `splot-tables`: generated AV2 § 9 table crate, dependency-free.
-- `splot-recon` stores frames and references, reconstructs samples and writes raw bytes and Y4M.
-- `splot-decode` plans input, runs the pipeline and emits diagnostics, frame reports, raw bytes or Y4M.
-- `splot-encode`: encoder API, Y4M input, IVF output; backs `splot encode`.
-- `splot-cli` handles arguments, logs, file I/O, SHA-256 frame hashes and output formatting.
-- `xtask`: repository automation and gates.
+- `splot-core`: AV2 syntax model, `BitReader`, Annex B/IVF/OBU parsers, canonical
+  HLS/DPB/layer state machine, and typed parse errors.
+- `splot-validate`: thin multi-diagnostic lint layer over `splot-core`.
+- `splot-parallel`: sole approved concurrency runtime (`WorkerPool`, `RowScheduler`).
+- `splot-tables`: generated AV2 § 9 tables, dependency-free.
+- `splot-recon`: 64-sample border-padded frame/reference storage, `PlaneSlice` /
+  `PlaneMut`, SIMD reconstruction and loop-filter kernels, raw/Y4M writers.
+- `splot-decode`: stream/OPS planning, entropy/tile decoding, sentinel-padded
+  `MiGrid`, rolling SB-row loop-filter orchestration, and streaming `Decoder`.
+- `splot-encode`: encoder API, tile/header writers, Y4M input, IVF output.
+- `splot-cli`: thin CLI, SHA-256 frame hashing, and output formatting.
+- `splot-capi`: streaming decoder C ABI (`splot.h`).
+- `xtask`: repository automation and CI gates.
 
 ## Encoder
 
-`splot-encode` is a staged pipeline; each stage is a module with its own tests:
-source input (`SourceFrame`, `u16` samples at every bit depth, or `y4m`) ->
-GOP and reference structure -> rate control (`RateController`) -> frame
-coding (partition choice, mode decision, transform and quantization, tile
-writer) -> temporal unit and IVF output.
+`splot-encode` is a staged pipeline (`SourceFrame`/Y4M -> GOP/reference plan ->
+`RateController` -> frame coding: partition, mode decision, transform/quant,
+tile writer -> temporal unit/IVF):
 
-- The tile writer takes CDF rows, contexts, neighbour state and partition rules
-  from `splot_decode::encoder_syntax`. The encoder never copies decoder syntax.
-- Reconstruction calls `splot-recon` kernels. Tests compare every coded frame
-  with `splot-decode` output sample for sample, and an env-gated test
-  (`SPLOT_AVM_DECODER`) does the same with AVM.
-- Decisions are RD searches: a trial codes a leaf through the tile writer's own
-  syntax walk into a rate sink and rolls back with a facade snapshot, so the
-  rate is exact and no second syntax walk exists.
-- An inter leaf (single, compound or skip mode) predicts and resolves its
-  motion vectors through the decoder's own MV stacks, resolution and motion
-  compensation; publication fails when the decoder would resolve others.
-- Speed presets are rows of one data table; code reads fields, never preset
-  numbers. Hot kernels implement one trait twice (scalar and `std::simd`), and
-  property tests compare the two bit for bit.
-- Tiles of a frame, and frames of a wave (frames that read the same
-  references), code in parallel on the encoder's `WorkerPool`; references
-  update in coding order. Tile layouts and waves come from the configuration
-  and the GOP plan, so the thread count never changes the output.
-- A trial must leave the facade exactly as the final write sees it: a
-  snapshot restores all facade state, including append-only records.
+- Tile and header syntax writers live in `splot-encode`, reusing shared pure
+  CDF/context/MV-resolution helpers from `splot-core` and `splot-decode` and
+  calling `splot-recon` kernels. Tests compare coded frames sample-for-sample
+  against `splot-decode` (and AVM under `SPLOT_AVM_DECODER`).
+- RD trial coding runs the tile writer into a rate sink and rolls back via an
+  exact snapshot (including append-only records) so no second syntax walk exists.
+- Speed presets are rows of one data table. Hot encoder kernels pair scalar and
+  SIMD paths verified bit-for-bit by property tests.
+- Tiles and frame waves code in parallel on `WorkerPool` with coding-order
+  reference updates, keeping output invariant to thread count.
 
-## Concurrency
+## Concurrency, Zero-Copy, and Unsafe
 
-Only `splot-parallel` may spawn threads. External thread-pool and async-runtime
-crates are banned. The decoder runs frames on `RowScheduler`. The encoder runs
-data-parallel loops and wavefront graphs on the owned `WorkerPool`.
-
-Gate: `cargo xtask check-concurrency-policy`.
-
-## Zero-Copy
-
-Media storage is view-first. Algorithms borrow `PlaneRef`, `PlaneMut`,
-`FrameRef`, or `FrameMut`; immutable frames are shared explicitly through
-`SharedFrame`; frame/plane/workspace storage does not use implicit `Clone`.
-Intentional materialization must carry a `splot-copy-ok:` marker.
-Plane storage is `PlaneBuf`: the first sample is 64-byte aligned and the row
-stride (`plane_stride`) is a multiple of 64 bytes, so hosts can wrap decoded
-planes without a copy.
-
-Gate: `cargo xtask check-zero-copy-policy`.
-
-## Unsafe and Errors
-
-`unsafe_code = "forbid"` applies across the workspace, except reviewed blocks
-in `splot-decode`, `splot-parallel` scoped task dispatch, the `splot-recon`
-plane allocator and the `splot-capi` C ABI. Libraries return typed
-errors and do not panic on malformed input. `anyhow` is limited to `splot-cli`
-and `xtask`.
+- **Concurrency**: only `splot-parallel` may spawn threads; external thread-pool
+  and async crates are banned (`cargo xtask check-concurrency-policy`).
+- **Zero-copy**: algorithms borrow `PlaneSlice`, `PlaneMut`, `FrameRef`, or
+  `FrameMut`; immutable frames share explicitly via `SharedFrame` without
+  implicit `Clone` on storage. Intentional copies carry `splot-copy-ok: <reason>`.
+  `PlaneBuf` is 64-byte aligned with 64-byte stride alignment and 64-sample
+  padded borders (`cargo xtask check-zero-copy-policy`).
+- **Unsafe and errors**: `unsafe_code = "forbid"` workspace-wide except reviewed
+  blocks in `splot-decode`, `splot-parallel`, `splot-recon`, and `splot-capi`.
+  Libraries return typed errors without panicking on malformed input; `anyhow`
+  is restricted to `splot-cli` and `xtask`.
