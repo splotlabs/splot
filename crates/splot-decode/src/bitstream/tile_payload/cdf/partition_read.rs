@@ -52,11 +52,7 @@ impl TileCdfSubset {
         Ok(self.read_partition_entry_symbol(selector, symbols)?.get() != 0)
     }
 
-    #[expect(
-        clippy::inline_always,
-        reason = "constant selectors fold into a direct row read"
-    )]
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always), inline(always))]
     pub(crate) fn read_partition_entry_symbol(
         &mut self,
         selector: TileCdfSelector,
