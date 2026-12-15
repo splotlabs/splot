@@ -1173,7 +1173,10 @@ fn row_pass_4<S: Simd>(simd: S, kernel: &[[i32; 4]; 4], rows: Rows<'_>, out: &mu
         let k = kernel.map(|k| i32x4::from_slice(simd, &k));
         let transform = {
             #[inline(always)]
-            |x: i32x4<S>| k[0] * x[0] + k[1] * x[1] + k[2] * x[2] + k[3] * x[3]
+            |x: i32x4<S>| {
+                let term = |i: usize| i32x4::splat(simd, x[i]).mul_weight(k[i]);
+                term(0) + term(1) + term(2) + term(3)
+            }
         };
         for q in 0..rows.coded.div_ceil(2) {
             let (a, b) = simd.split_i32x8(rows.inputs(simd, rows.input, q, q == 0));
@@ -1244,12 +1247,9 @@ impl<S: Simd> Lanes<S> for i32x4<S> {
         v: [Self; 4],
         (out, bound): (&mut [i32], i32),
     ) {
-        let (low, high) = (
-            simd.combine_i32x4(v[0], v[1]),
-            simd.combine_i32x4(v[2], v[3]),
-        );
-        put_out::<_, RESIDUAL>(simd, out, start / 2, low, bound);
-        put_out::<_, RESIDUAL>(simd, out, start / 2 + 1, high, bound);
+        let [r0, r1, r2, r3] = v;
+        put_out::<_, RESIDUAL>(simd, out, start / 2, simd.combine_i32x4(r0, r1), bound);
+        put_out::<_, RESIDUAL>(simd, out, start / 2 + 1, simd.combine_i32x4(r2, r3), bound);
     }
 }
 
