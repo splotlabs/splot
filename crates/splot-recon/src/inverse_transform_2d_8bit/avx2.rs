@@ -197,7 +197,22 @@ fn stage<const DQ: bool, const RS: bool>(
     count: usize,
     staged: &mut [i32],
 ) {
-    Input::<DQ, RS>::new(coeffs, dq).stage(t, count, staged);
+    let input = Input::<DQ, false>::new(coeffs, dq);
+    let load = |offset| {
+        let v = input.finish(input.coeffs8(t, offset), offset == 0);
+        if RS && !DQ { rescale(v) } else { v }
+    };
+    for (j, out) in staged
+        .chunks_exact_mut(8)
+        .take(count.div_ceil(16))
+        .enumerate()
+    {
+        let mut packed = _mm256_packs_epi32(load(16 * j), load(16 * j + 8));
+        if RS && DQ {
+            packed = _mm256_mulhrs_epi16(packed, _mm256_set1_epi16(2896 * 8));
+        }
+        store8(t, out, 0, _mm256_permute4x64_epi64::<0xD8>(packed));
+    }
 }
 
 impl<'a, const DQ: bool, const RS: bool> Input<'a, DQ, RS> {
@@ -275,21 +290,6 @@ impl<'a, const DQ: bool, const RS: bool> Input<'a, DQ, RS> {
             v = rescale(v);
         }
         v
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn stage(self, t: Avx2, count: usize, staged: &mut [i32]) {
-        for (j, out) in staged
-            .chunks_exact_mut(8)
-            .take(count.div_ceil(16))
-            .enumerate()
-        {
-            let low = self.finish(self.coeffs8(t, 16 * j), j == 0);
-            let high = self.finish(self.coeffs8(t, 16 * j + 8), false);
-            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(low, high));
-            store8(t, out, 0, packed);
-        }
     }
 }
 
