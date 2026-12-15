@@ -15,6 +15,15 @@ use splot_decode::codec_shared::tile_payload::general_intra_residual::{
     CoeffBlock, LumaCoeffBlock, is_cctx_geometry_allowed,
 };
 
+pub(super) fn check_cctx_pair(u: &TransformBlock, v: &TransformBlock) -> Result<()> {
+    if (u.plane, v.plane) != (1, 2)
+        || (u.x, u.y, u.tx_size, u.tx_type) != (v.x, v.y, v.tx_size, v.tx_type)
+    {
+        return Err(EncoderSyntaxError::Unsupported("CCTX chroma pair"));
+    }
+    Ok(())
+}
+
 impl IntraTileSyntax {
     /// Whether U block `tx` with `eob` codes `cctx_type` (§ 5.20.7.27).
     #[must_use]
@@ -64,6 +73,7 @@ impl IntraTileSyntax {
         predictions: [&[u16]; 2],
         levels: [&[i32]; 2],
     ) -> Result<[Vec<u16>; 2]> {
+        check_cctx_pair(u, v)?;
         let block = |tx: &TransformBlock, levels: &[i32], cctx_type| -> Result<LumaCoeffBlock> {
             let nonzero = levels
                 .iter()

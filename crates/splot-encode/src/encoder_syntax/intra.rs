@@ -911,6 +911,7 @@ impl IntraTileSyntax {
             tx_type: u_coded.tx_type,
             ..self.unit(v_index)?
         };
+        super::cctx::check_cctx_pair(&u, &v)?;
         let (u_eob, v_eob) = (
             super::cctx::block_eob(&u, u_levels)?,
             super::cctx::block_eob(&v, v_levels)?,
