@@ -137,9 +137,9 @@ pub(crate) use general_intra_residual::{CoefficientCoding, evidence_dequant_para
 pub(crate) use general_intra_residual::{
     FrameQmScope, FrameQmSegmentScope, FrameQuantizerDeltasScope, FrameQuantizerSnapshot,
     FrameUserQmLevel, FrameUserQmLevels, FrameUserQmScope, LumaTransformPartitionContext,
-    PlaneCoeffBlock, ResidualScratch, TransformToolResidualPolicy,
-    add_cctx_pair_residual_in_place_with, add_general_intra_coeff_block_residual_in_place_with,
-    is_cctx_geometry_allowed, read_intra_luma_tx_partition, read_luma_tx_partition_type,
+    PlaneCoeffBlock, TransformToolResidualPolicy, add_cctx_pair_residual_in_place_with,
+    add_general_intra_coeff_block_residual_in_place_with, is_cctx_geometry_allowed,
+    read_intra_luma_tx_partition, read_luma_tx_partition_type,
     reconstruct_general_intra_coeff_block_rect_into_frame_with,
     reconstruct_general_intra_coeff_block_rect_with_prediction_into_with,
     reconstruct_inter_coeff_block_residual_rect_into_with, with_residual_scratch,

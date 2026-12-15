@@ -181,7 +181,7 @@ impl<T: ReconSample> TileRecon<T> {
                         super::reset_tile_block_decoded(&mut commit.block_decoded, self.sequence.general.chroma_format_idc, &self.params, tile.mi_cols.end, tile.mi_rows.end)?;
                         commit.block_decoded_tile = Some(ready.row.tile);
                     }
-                    let motion_owed = ready.surface.is_none();
+                    let motion_owed = self.params.record_motion && ready.surface.is_none();
                     if let Some(surface) = ready.surface.take() {
                         if ready.surface_written {
                             let ws = commit.workspace.as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?;
@@ -273,7 +273,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 let (Some(grid), Some(state), Some(tile)) = (grids.get_mut(row.tile), states.get_mut(row.tile), self.recon.geometry.tiles.get(row.tile)) else {
                     return Err(invalid_inter_tile_scheduling_state());
                 };
-                row.replay_flags(grid, self.recon.params.frame_mv_precision)?;
+                row.replay_flags(grid, self.recon.params.frame_mv_precision())?;
                 state.resolve_unit(grid, &context, &temporal_view, row.superblocks.len(), row, tile.tile_offset)?;
                 resolve.pending_bounds.merge(row_gate.bounds_for_row(row));
                 resolve.next += 1;

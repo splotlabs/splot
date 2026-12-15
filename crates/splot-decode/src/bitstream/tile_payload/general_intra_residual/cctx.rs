@@ -15,25 +15,22 @@ use super::{CoeffBlock, GeneralIntraResidualError, with_residual_scratch};
 
 #[inline]
 fn setup_cctx_pair(
-    sc: &mut super::ResidualScratch,
     [u_blk, v_blk]: [CoeffBlock<'_>; 2],
     [u_len, v_len]: [usize; 2],
     (lw, lh): (u32, u32),
     (qindex, use_ddt, bit_depth): (u32, bool, BitDepth),
 ) -> Result<[ReconstructBlockSetup; 2], GeneralIntraResidualError> {
-    let u = reconstruct_block_setup(
-        Some(sc),
-        (u_len, qindex, PlaneId::U, bit_depth),
-        (lw, lh, u_blk.plane_tx_type()),
-        (u_blk.use_tcq, use_ddt, u_blk.lossless, None),
-    )?;
-    let v = reconstruct_block_setup(
-        Some(sc),
-        (v_len, qindex, PlaneId::V, bit_depth),
-        (lw, lh, u_blk.plane_tx_type()),
-        (v_blk.use_tcq, use_ddt, v_blk.lossless, None),
-    )?;
-    let setups = [u, v];
+    let make = |plane, blk: CoeffBlock<'_>, len| {
+        reconstruct_block_setup(
+            (len, qindex, plane, bit_depth),
+            (lw, lh, u_blk.plane_tx_type()),
+            (blk.use_tcq, use_ddt, blk.lossless, None),
+        )
+    };
+    let setups = [
+        make(PlaneId::U, u_blk, u_len)?,
+        make(PlaneId::V, v_blk, v_len)?,
+    ];
     if setups[0].adjusted != setups[1].adjusted || setups[0].samples != setups[1].samples {
         return Err(super::invalid_reconstruction_state_error(
             "CCTX paired transform geometry",
@@ -104,16 +101,15 @@ fn reconstruct_cctx_pair_vec<T: ReconSample>(
     bd: BitDepth,
     [u_out, v_out]: [&mut Vec<T>; 2],
 ) -> Result<(), GeneralIntraResidualError> {
+    let setups = setup_cctx_pair(
+        blocks,
+        [preds[0].len(), preds[1].len()],
+        log2_size,
+        (qindex, use_ddt, bd),
+    )?;
+    u_out.resize(setups[0].samples, T::default());
+    v_out.resize(setups[1].samples, T::default());
     with_residual_scratch(|sc| {
-        let setups = setup_cctx_pair(
-            sc,
-            blocks,
-            [preds[0].len(), preds[1].len()],
-            log2_size,
-            (qindex, use_ddt, bd),
-        )?;
-        u_out.resize(setups[0].samples, T::default());
-        v_out.resize(setups[1].samples, T::default());
         let dequants = dequantize_cctx_pair(
             backend,
             blocks,
@@ -166,7 +162,6 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     bd: BitDepth,
 ) -> Result<(), GeneralIntraResidualError> {
     let setups = setup_cctx_pair(
-        sc,
         blocks,
         [size.sample_count(); 2],
         (size.log2_width().into(), size.log2_height().into()),
@@ -262,7 +257,6 @@ mod tests {
         let quant = [3, -7, 5, 2, -2, 5, 11, 9, 1];
         let setups = [PlaneId::U, PlaneId::V].map(|plane| {
             reconstruct_block_setup(
-                None,
                 (64, 99, plane, BitDepth::Eight),
                 (3, 3, DCT_DCT),
                 (false, false, false, None),

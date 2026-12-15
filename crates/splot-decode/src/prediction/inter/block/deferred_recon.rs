@@ -77,7 +77,6 @@ inter_structs! {
         pub(super) core: &'a FrameHeaderCore, pub(super) luma_use_tcq: bool,
         pub(super) residual_use_ddt: bool, pub(super) bit_depth: BitDepth,
         pub(super) mi_rows: usize, pub(super) mi_cols: usize, pub(super) current_order_hint: u32,
-        pub(super) using_qmatrix: bool, pub(super) record_motion: bool,
         pub(super) tip: core::cell::OnceCell<tip::TipFramePlan>,
     }
 }
@@ -94,10 +93,7 @@ impl<'a, T: ReconSample> ReconShared<'a, T> {
             tile_offset, reference, ref_frame_idx, ref_facts,
             held: super::super::hold_row_references(reference, (ref_frame_idx, ref_facts)),
             temporal_context, sequence, core, luma_use_tcq, residual_use_ddt, bit_depth,
-            mi_rows, mi_cols, current_order_hint,
-            using_qmatrix: core.setup_qm_params.is_some_and(|qm| qm.using_qmatrix),
-            record_motion: super::frame_records_motion(core),
-            tip: core::cell::OnceCell::new(),
+            mi_rows, mi_cols, current_order_hint, tip: core::cell::OnceCell::new(),
         };
         fn tip(&self, info: DecodedFrameInfo) -> Result<&tip::TipFramePlan> => {
             if let Some(plan) = self.tip.get() { return Ok(plan); }
@@ -230,7 +226,6 @@ impl InterReconCommand {
 impl<T: ReconSample> InterReconScratch<T> {
     inter_fns! {
         pub(super) fn with_installed[R](&mut self, f: impl FnOnce(&mut InterReconScratch<T>) -> R) -> R => {
-            self.general_intra.residual.sync_from_tls();
             let mut mc = core::mem::take(&mut self.mc);
             let result = mc.with_installed(|| f(self));
             self.mc = mc;
@@ -278,15 +273,8 @@ impl<T: ReconSample> InterReconScratch<T> {
             #[cfg(feature = "block-evidence")]
             if !command.is_tip() { super::prediction::capture_inter_prediction(sink, &command.placed); }
             let Some(residual) = command.placed.block.residual.as_ref() else { return Ok(()); };
-            let _segment_scope = if !shared.using_qmatrix {
-                None
-            } else if self.general_intra.residual.quantizer_cache_active() {
-                self.general_intra.residual.set_segment_id(usize::from(command.segment_id));
-                None
-            } else {
-                Some(FrameQmSegmentScope::install(usize::from(command.segment_id)))
-            };
-            super::super::add_inter_residual_to_workspace_with_scratch(backend, sink, &mut self.general_intra.residual, residual, residual_blocks, residual_coeffs, command.qindex, shared.luma_use_tcq, shared.residual_use_ddt, shared.bit_depth)
+            let _segment_scope = FrameQmSegmentScope::install(usize::from(command.segment_id));
+            super::super::add_inter_residual_to_workspace(backend, sink, residual, residual_blocks, residual_coeffs, command.qindex, shared.luma_use_tcq, shared.residual_use_ddt, shared.bit_depth)
         };
     }
 }

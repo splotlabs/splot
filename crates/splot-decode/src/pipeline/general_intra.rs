@@ -36,7 +36,6 @@ gen_structs! {
     pub struct GeneralIntraReconScratch[T: ReconSample] {
         intra_prediction: IntraPredictionScratch<T>, pub(crate) cfl_luma_ac: Vec<i16>,
         pub(crate) cfl_prediction: Vec<T>, pub(crate) mhccp_chroma: [Vec<u16>; 2],
-        pub(crate) residual: Box<tp::ResidualScratch>,
     }
 }
 
@@ -47,7 +46,6 @@ impl<T: ReconSample> Default for GeneralIntraReconScratch<T> {
             cfl_luma_ac: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
             cfl_prediction: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
             mhccp_chroma: core::array::from_fn(|_| Vec::with_capacity(MAX_INTRA_EDGE_SAMPLES)),
-            residual: tp::ResidualScratch::boxed(),
         };
     }
 }
@@ -74,7 +72,7 @@ pub_structs! {
         pub(crate) policy: TransformToolResidualPolicy, pub(crate) tile_offset: ByteOffset,
     }
     struct LeafResidualFacts<'a> {
-        block_ctx: &'a BlockCtx, intra_edge: IntraEdgeCtx, lossless: bool, uv_mode: usize,
+        block_ctx: &'a BlockCtx, intra_edge: IntraEdgeCtx, segment_lossless: Option<bool>, uv_mode: usize,
         luma_tx_type: LumaTransformTypeContext, luma_tx_part: Option<LumaTransformPartitionContext>,
         luma_palette_map: Option<core::num::NonZeroU32>,
     }
@@ -86,15 +84,8 @@ impl GeneralIntraReconCommand {
         #[cfg(feature = "block-evidence")] pub(crate) const fn qindex(&self) -> u32 => self.qindex;
 
         #[expect(clippy::too_many_arguments)]
-        pub(crate) fn reconstruct[T: ReconSample](&self, be: splot_core::simd::SimdBackend, arena: &mut ResidualPlaneArena, coeffs_arena: &[i32], scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>, block_decoded: &mut tp::TileBlockDecodedState, using_qmatrix: bool, tile_offset: ByteOffset) -> Result<()> => {
-            let _qm_seg = if !using_qmatrix {
-                None
-            } else if scratch.residual.quantizer_cache_active() {
-                scratch.residual.set_segment_id(usize::from(self.segment_id));
-                None
-            } else {
-                Some(tp::FrameQmSegmentScope::install(usize::from(self.segment_id)))
-            };
+        pub(crate) fn reconstruct[T: ReconSample](&self, be: splot_core::simd::SimdBackend, arena: &mut ResidualPlaneArena, coeffs_arena: &[i32], scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>, block_decoded: &mut tp::TileBlockDecodedState, tile_offset: ByteOffset) -> Result<()> => {
+            let _qm_seg = tp::FrameQmSegmentScope::install(usize::from(self.segment_id));
             self.residual.reconstruct(be, arena, coeffs_arena, scratch, ws, block_decoded, self.qindex, self.intra_edge, self.luma_transform_type_context)
                 .map_err(|err| general_intra_residual_error(err, tile_offset))
         };
@@ -164,7 +155,8 @@ def_fns! {
             enable_ibp: tools.enable_ibp, enable_intra_edge_filter: tools.enable_intra_edge_filter,
             above_smooth, left_smooth, chroma_above_smooth, chroma_left_smooth,
         };
-        let lossless = leaf.work_unit.coeff_frame_facts().lossless_for_segment(usize::from(leaf.segment_id)).unwrap_or(false);
+        let segment_lossless = leaf.work_unit.coeff_frame_facts().lossless_for_segment(usize::from(leaf.segment_id));
+        let lossless = segment_lossless.unwrap_or(false);
         let chroma_tools = tools.chroma_tools.with_lossless(lossless);
         let off = leaf.tile_offset;
 
@@ -180,7 +172,7 @@ def_fns! {
                 leaf,
                 ResidualPlanInput::Chroma { chroma_plan, lossless_luma_fsc },
                 &LeafResidualFacts {
-                    block_ctx: &block_ctx, intra_edge, lossless, uv_mode: chroma.coeff_uv_mode(),
+                    block_ctx: &block_ctx, intra_edge, segment_lossless, uv_mode: chroma.coeff_uv_mode(),
                     luma_tx_type: LumaTransformTypeContext::new(y_mode, angle_delta_y),
                     luma_tx_part: None, luma_palette_map: None,
                 },
@@ -207,7 +199,7 @@ def_fns! {
             leaf,
             ResidualPlanInput::Rect { luma_plan, chroma_plan, luma_fsc_mode: modes.uses_active_fsc(), luma_lossless_tx_size, lossless },
             &LeafResidualFacts {
-                block_ctx: &block_ctx, intra_edge, lossless, uv_mode: modes.coeff_uv_mode(),
+                block_ctx: &block_ctx, intra_edge, segment_lossless, uv_mode: modes.coeff_uv_mode(),
                 luma_tx_type: luma_transform_type_context(&modes),
                 luma_tx_part: luma_tx_partition_context(tools.tx_mode, frontier.b_size, lossless),
                 luma_palette_map,
@@ -296,13 +288,12 @@ def_fns! {
             needs: leaf.filter_record_needs, blocks: leaf.deblock_blocks, chroma_blocks: leaf.chroma_deblock_blocks,
             tx_skip_records: leaf.tx_skip_records, block_r: blk.row4(), block_c: blk.col4(),
             chroma_subsampling: plane_subsampling(facts.block_ctx.chroma(), PlaneId::U),
-            qindex: leaf.qindex as u16, lossless: facts.lossless,
+            qindex: leaf.qindex as u16, lossless: facts.segment_lossless.unwrap_or(false),
         };
-        let segment_lossless = leaf.work_unit.coeff_frame_facts().lossless_for_segment(usize::from(leaf.segment_id));
         let residual = leaf.arena.parse(
             *facts.block_ctx, plan, leaf.work_unit, leaf.symbols, leaf.coeff_ctx,
             facts.uv_mode, facts.luma_tx_type, facts.luma_tx_part, facts.luma_palette_map,
-            leaf.policy, segment_lossless, &mut deblock, leaf.coeffs_arena,
+            leaf.policy, facts.segment_lossless, &mut deblock, leaf.coeffs_arena,
         ).map_err(|err| match err {
             ResidualParseError::Plan(err) => general_intra_residual_plan_error(err),
             ResidualParseError::Plane(err) => general_intra_residual_error(err, leaf.tile_offset),

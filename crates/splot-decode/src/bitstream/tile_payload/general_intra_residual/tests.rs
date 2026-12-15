@@ -637,48 +637,6 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
         let _f = FrameQmScope::install(Some(qm));
         assert!(qm_y(DCT_DCT, 32, 5).is_none());
     }
-    {
-        let mut sc = ResidualScratch::boxed();
-        let (d1, d2) = (
-            QuantizerDeltas {
-                y_dc: 5,
-                u_dc: -3,
-                u_ac: 2,
-                v_dc: 4,
-                v_ac: -1,
-            },
-            QuantizerDeltas {
-                y_dc: -7,
-                u_dc: 9,
-                u_ac: -4,
-                v_dc: -2,
-                v_ac: 6,
-            },
-        );
-        let mut le8 = [[0u8; 3]; 16];
-        (le8[0], le8[3]) = ([5, 2, 6], [9, 10, 11]);
-        let qm = Some(QmFrameLevels {
-            levels_gt8: [8, 3, 4],
-            levels_le8: le8,
-        });
-        for (d, q, segs) in [
-            (d1, qm, [(0, Some(5)), (3, Some(9))]),
-            (d2, None, [(0, None), (3, None)]),
-        ] {
-            let (_ds, _qs) = (
-                FrameQuantizerDeltasScope::install(d),
-                FrameQmScope::install(q),
-            );
-            sc.sync_from_tls();
-            for p in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-                eqs! { sc.quantizers(p, 120, BD8) => (dc_quantizer(p, 120, d, BD8), ac_quantizer(p, 120, d, BD8)); }
-            }
-            for (seg, want) in segs {
-                sc.set_segment_id(seg);
-                eqs! { sc.resolve_block_qm(PlaneId::Y, DCT_DCT, 8, 8, 3, 3).map(|m| m.seg_level) => want; }
-            }
-        }
-    }
     let mut arena = Vec::new();
     for side in [4, 8, 16, 32] {
         let len = side * side;

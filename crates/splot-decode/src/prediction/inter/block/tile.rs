@@ -84,7 +84,7 @@ inter_structs! {
         pub(super) segment_skip: u16, pub(super) segment_globalmv: u16,
         pub(super) skip_segment_ref: i8, pub(super) seg_pre_skip: bool,
         pub(super) skip_mode_present: bool, pub(super) tip_frame_mode: TipFrameMode,
-        pub(super) force_integer_mv: bool, pub(super) frame_mv_precision: u8,
+        pub(super) force_integer_mv: bool, pub(super) record_motion: bool,
         pub(super) mv_config: Option<super::super::read_mv::MvReadConfig>,
         pub(super) mvd_sign_derive: bool, pub(super) per_block_mv_precision: bool,
         pub(super) ref_facts: super::compound_path::FrameRefFacts,
@@ -195,6 +195,7 @@ pub(crate) struct ReconRow {
 
 impl TileWalkParams {
     inter_fns! {
+        pub(super) fn frame_mv_precision(&self) -> u8 => self.mv_config.map_or(0, super::super::read_mv::MvReadConfig::precision);
         pub(super) fn mv_config(&self, core: &FrameHeaderCore) -> Result<super::super::read_mv::MvReadConfig> =>
             self.mv_config.map_or_else(|| super::inter_mv_read_config(core), Ok);
         pub(super) fn parse_context['a](&'a self, sequence: &'a SequenceHeader, core: &'a FrameHeaderCore, previous_segment_ids: Option<&'a SegmentIdMapHandle>) -> TileParseContext<'a> => TileParseContext {
@@ -519,7 +520,7 @@ impl TileResolveState {
                 order_hints: temporal_context.order_hint_mv_context(),
                 drl_reorder: sequence_drl_reorder(context.sequence),
                 max_drl_bits_minus_1: context.params.max_drl_bits_minus_1,
-                frame_precision: context.params.mv_config.map_or(0, super::super::read_mv::MvReadConfig::precision),
+                frame_precision: context.params.frame_mv_precision(),
                 tile_offset, sb_h4: context.params.sb_h4, mi_rows: context.params.mi_rows, mi_cols: context.params.mi_cols,
             })?;
             if grid.window_violated() { return Err(invalid_inter_tile_scheduling_state()); }
@@ -826,14 +827,14 @@ inter_fns! {
         let surface = &mut CurrentFrameSurface::OwnedRect(rect);
         let info = surface.info();
         let shared = context.recon(tile_offset, temporal);
-        let TileWalkParams { mi_rows, mi_cols, sb_h4, current_order_hint, .. } = *context.params;
+        let TileWalkParams { mi_rows, mi_cols, sb_h4, current_order_hint, record_motion, .. } = *context.params;
         'superblocks: for superblock in &mut row.superblocks {
             let entry_start = superblock.entries.start;
             let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else { break; };
             let mut skipped_any = false;
             for (offset, entry) in entries.iter_mut().enumerate() {
                 let Some(LeafSlot::Inter(command)) = entry.slot(&row.slots) else {
-                    if shared.record_motion
+                    if record_motion
                         && let Some(clear) = entry.temporal_clear_record(superblock.origin, &row.slots, mi_rows, mi_cols, current_order_hint)
                     {
                         row.temporal.push(clear);
@@ -851,14 +852,11 @@ inter_fns! {
                 let result = if safe {
                     ready.surface_written = true;
                     entry.state = EntryState::Spent;
-                    scratch.reconstruct(backend, command, surface, block_decoded, shared.record_motion.then_some(&mut row.temporal), &row.residual_blocks, &row.residual_coeffs, &shared)
+                    scratch.reconstruct(backend, command, surface, block_decoded, record_motion.then_some(&mut row.temporal), &row.residual_blocks, &row.residual_coeffs, &shared)
                 } else {
                     skipped_any = true;
-                    if shared.record_motion {
-                        scratch.predict(backend, command, surface, None, Some(&mut row.temporal), &shared)
-                    } else {
-                        Ok(())
-                    }
+                    if !record_motion { continue; }
+                    scratch.predict(backend, command, surface, None, Some(&mut row.temporal), &shared)
                 };
                 if let Err(error) = result {
                     row.temporal.truncate(start);
@@ -983,8 +981,8 @@ inter_fns! {
                         crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid);
                     }
                     row.filter_records.publish_into(frame_filter_records);
-                    pixel_commit::replay_recon_row::<T, true>(backend, row, &mut parsed, &mut decoded_any, shared.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
-                    if shared.record_motion {
+                    pixel_commit::replay_recon_row::<T, true>(backend, row, &mut parsed, &mut decoded_any, params.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
+                    if params.record_motion {
                         motion_field.record_blocks(&row.temporal);
                         row.temporal.clear();
                     }

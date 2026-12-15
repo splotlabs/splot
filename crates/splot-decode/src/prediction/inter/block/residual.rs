@@ -117,9 +117,13 @@ inter_fns! {
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, coeff_ctx: &mut TileCoeffContextState,
         luma_tx_types: &mut InterLumaTxTypeMap, blocks: &mut Vec<InterResidualBlock>, arena: &mut Vec<i32>,
         sequence: &SequenceHeader, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier,
-        n4w: usize, n4h: usize, mi_rows: usize, mi_cols: usize, segment_lossless: Option<bool>,
+        n4w: usize, n4h: usize, mi_rows: usize, mi_cols: usize, skip: bool, segment_lossless: Option<bool>,
         residual_tool_policy: TransformToolResidualPolicy, tile_offset: ByteOffset,
-    ) -> Result<InterResidual> => {
+    ) -> Result<Option<InterResidual>> => {
+        if skip {
+            reset_inter_skip_coeff_contexts(coeff_ctx, frontier, n4w, n4h, block_chroma_subsampling(sequence.general.chroma_format_idc))?;
+            return Ok(None);
+        }
         let lossless = segment_lossless.unwrap_or(false);
         let (block_start, arena_start) = (blocks.len(), arena.len());
         let result = (|| -> Result<()> {
@@ -154,7 +158,7 @@ inter_fns! {
             Ok(())
         })();
         if let Err(error) = result { blocks.truncate(block_start); arena.truncate(arena_start); return Err(error); }
-        Ok(InterResidual::new(block_start..blocks.len()))
+        Ok(Some(InterResidual::new(block_start..blocks.len())))
     };
     fn chroma_parse_group_start(cx: usize, cy: usize, wc: usize, hc: usize, sx: bool, sy: bool, lossless: bool) -> Option<(usize, usize)> =>
         ((!(sx && wc > 1 && !lossless) || cx.is_multiple_of(2)) && (!(sy && hc > 1 && !lossless) || cy.is_multiple_of(2))).then_some((cx, cy));

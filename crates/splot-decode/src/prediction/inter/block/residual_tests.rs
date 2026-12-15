@@ -128,9 +128,24 @@ test_fns! {
         let (mut wu, mut sym) = (make_test_work_unit(&bad, CdfUpdateMode::Disabled), sym_dec(&bad));
         let mut coeff_ctx = TileCoeffContextState::new_for_tile_chroma(0..16, 0..16, ChromaFormatIdc::Yuv420).unwrap();
         let (mut blocks, mut arena) = (Vec::new(), vec![7; 3]);
+        let mut skip_ctx = coeff_ctx.clone();
+        for plane in 0..3 {
+            let lines = skip_ctx.block_lines(plane, [0, 0, 5, 5]).unwrap();
+            skip_ctx.commit_block(&lines, 4, 2);
+        }
+        assert!(read_inter_residual(
+            &mut wu, &mut sym, &mut skip_ctx, &mut InterLumaTxTypeMap::default(), &mut blocks, &mut arena,
+            &sequence, &core, &frontier, 4, 4, 16, 16, true, Some(false), TransformToolResidualPolicy::default(), offset,
+        ).unwrap().is_none());
+        assert_eq!(sym.symbol_count(), 0);
+        assert!(blocks.is_empty() && arena == [7; 3]);
+        for (plane, expected) in [(0, [0, 0, 0, 0, 4]), (1, [0, 0, 4, 4, 4]), (2, [0, 0, 4, 4, 4])] {
+            assert_eq!(skip_ctx.above_level(plane).unwrap()[..5], expected);
+            assert_eq!(skip_ctx.left_level(plane).unwrap()[..5], expected);
+        }
         assert!(read_inter_residual(
             &mut wu, &mut sym, &mut coeff_ctx, &mut InterLumaTxTypeMap::default(), &mut blocks, &mut arena,
-            &sequence, &core, &frontier, 4, 4, 16, 16, Some(false), TransformToolResidualPolicy::default(), offset,
+            &sequence, &core, &frontier, 4, 4, 16, 16, false, Some(false), TransformToolResidualPolicy::default(), offset,
         ).is_err());
         assert!(blocks.is_empty() && arena == [7; 3]);
     }
