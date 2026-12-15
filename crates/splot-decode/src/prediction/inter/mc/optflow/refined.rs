@@ -152,6 +152,7 @@ mc_fns! {
         if block.warp_params.iter().any(Option::is_some) { return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into()); }
         let (info, program) = (sink.info(), units.program.get_or_insert_default());
         let pass = MotionGridPass {
+            changes: &[],
             backend, info, block, cells: &units.cells, candidates: &[], columns: units.columns,
             fullpel_runs: units.fullpel_runs, check_uniform: implicit_mask && cwp_weight == CWP_EQUAL, cwp_weight, offset,
         };

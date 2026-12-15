@@ -472,7 +472,7 @@ inter_fns! {
         let grid = (plan.columns, plan.unit_size);
         let Some(block) = prediction.block_params(&plan.batch_unit(first)).into_compound() else {
             let cands = &scratch.unit_mvs;
-            if let Some(records) = records { push_batch_records(records, &plan, frame, |i| cands.get(i).copied())?; }
+            if let Some(records) = records { push_batch_records(records, &plan, frame, &[], |i| cands.get(i).copied())?; }
             if predict {
                 for (i, mvs) in cands.iter().enumerate() {
                     mc::motion_compensate_single_block_into(backend, sink, prediction.reference0, plan.unit_rect(i), mvs[0], plan.plan.interpolation_filter, plan.batch_has_chroma, tile_offset)?;
@@ -482,16 +482,20 @@ inter_fns! {
         };
         let units = &mut scratch.tip_units;
         mc::refine_tip_units(backend, sink, &block, &scratch.unit_mvs, units, grid, tile_offset)?;
-        if let Some(records) = records { push_batch_records(records, &plan, frame, |i| units.stored_mvs(i))?; }
+        if let Some(records) = records { push_batch_records(records, &plan, frame, units.row_changes(), |i| units.stored_mvs(i))?; }
         if predict { mc::predict_tip_units(backend, sink, &block, &mut scratch.unit_mvs, units, grid, tile_offset)?; }
         Ok(())
     };
-    fn push_batch_records(records: &mut Vec<TemporalMotionBlock>, plan: &TipBlockPlan, frame: &TipFramePlan, stored_mvs: impl Fn(usize) -> Option<[MotionVector; 2]>) -> Result<()> => {
+    fn push_batch_records(records: &mut Vec<TemporalMotionBlock>, plan: &TipBlockPlan, frame: &TipFramePlan, changes: &[u32], stored_mvs: impl Fn(usize) -> Option<[MotionVector; 2]>) -> Result<()> => {
         let stored = |i| stored_mvs(i).ok_or(ReconError::ArithmeticOverflow { context: "compound motion-grid lookup" });
         let (cols, size, x, y) = (plan.columns, plan.unit_size / 4, plan.batch_rect.luma_x / 4, plan.batch_rect.luma_y / 4);
         for (row, row_start) in (0..plan.unit_count).step_by(cols.max(1)).enumerate() {
             let mut run = (row_start, stored(row_start)?);
-            for index in row_start + 1..=row_start + cols {
+            let mut index = row_start;
+            while index < row_start + cols {
+                let col = index - row_start;
+                let step = changes.get(row).map_or(1, |mask| ((mask >> col).trailing_zeros() as usize).max(1));
+                index += step.min(cols - col);
                 let next = if index < row_start + cols { Some(stored(index)?) } else { None };
                 if next == Some(run.1) { continue; }
                 records.push(TemporalMotionBlock::new(
@@ -737,6 +741,27 @@ mod tests {
             let sink = CurrentFrameSurface::Frame(&mut ws);
             crate::test_support::with_auto_backend!(b => mc::refine_tip_units(b, &sink, &block, &[zero], &mut units, (1, 8), splot_core::span::ByteOffset::new(0)))?;
             assert_eq!(units.stored_mvs(0), Some(zero));
+            let frame = super::TipFramePlan {
+                plan: plan1, output: false, enable_tip_refinemv: true, optflow_allowed: true,
+                frame_size: info.coded_luma_size(), current_order_hint: 2, ref_order_hints: [Some(1), Some(3)], scalings,
+            };
+            let plan = super::TipBlockPlan {
+                plan: plan1, columns: 8, unit_size: 8, unit_count: 16, block_h: 16,
+                batch_rect: mc::McBlockRect::from_luma_rect(0, 0, 64, 16), batch_has_chroma: false,
+                frame_mi_rows: 4, frame_mi_cols: 16,
+            };
+            for mask in 0..=255u32 {
+                let masks = [mask, mask ^ 255];
+                let stored = |i: usize| {
+                    let mut pair = zero;
+                    if masks[i / 8] >> (i % 8) & 1 != 0 { pair[0].row = 8; }
+                    Some(pair)
+                };
+                let (mut dense, mut indexed) = (Vec::new(), Vec::new());
+                super::push_batch_records(&mut dense, &plan, &frame, &[], stored)?;
+                super::push_batch_records(&mut indexed, &plan, &frame, &masks, stored)?;
+                assert_eq!(dense, indexed);
+            }
             Ok(())
         }
     }

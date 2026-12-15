@@ -13,6 +13,7 @@ mc_structs! {
     pub struct TipUnits {
         pub(super) cells: Vec<MotionCell>,
         pub(super) fullpel_runs: bool,
+        changes: Vec<u32>,
         search: super::super::TipSearchScratch,
         program: Option<Box<GridProgram>>,
     }
@@ -25,6 +26,43 @@ impl core::fmt::Debug for GridProgram {
 }
 
 impl TipUnits {
+    pub(crate) fn row_changes(&self) -> &[u32] {
+        &self.changes
+    }
+
+    #[inline(never)]
+    fn index_changes(&mut self, candidates: &[[MotionVector; 2]], columns: usize) {
+        let Some((&cell, &mv)) = self.cells.first().zip(candidates.first()) else {
+            return;
+        };
+        if columns > u32::BITS as usize
+            || !fullpel_candidates(mv)
+            || cell != MotionCell::from_refinemv(mv)
+        {
+            return;
+        }
+        if self
+            .changes
+            .try_reserve(candidates.len().div_ceil(columns))
+            .is_err()
+        {
+            return;
+        }
+        let mut count = 0usize;
+        for (row, keys) in self.cells.chunks(columns).zip(candidates.chunks(columns)) {
+            let mut mask = 0u32;
+            for (col, (&item, &key)) in row.iter().zip(keys).enumerate() {
+                mask |= u32::from(item != cell || key != mv) << col;
+            }
+            count += mask.count_ones() as usize;
+            if count > candidates.len() / 2 {
+                self.changes.clear();
+                return;
+            }
+            self.changes.push(mask);
+        }
+    }
+
     pub(crate) fn stored_mvs(&self, index: usize) -> Option<[MotionVector; 2]> {
         self.cells.get(index).copied().map(stored_mvs)
     }
@@ -37,6 +75,7 @@ mc_fns! {
     ) -> Result<()> => {
         if candidates.is_empty() || columns == 0 { return Err(ReconError::ZeroDimension { field: "TIP compound motion grid" }.into()); }
         let TipUnits { cells, fullpel_runs, search, .. } = units;
+        units.changes.clear();
         cells.clear();
         cells.try_reserve(candidates.len()).map_err(|_| ReconError::ArithmeticOverflow { context: "TIP compound motion grid" })?;
         if block.optflow_distances.is_none() {
@@ -67,6 +106,9 @@ mc_fns! {
             }
         }
         *fullpel_runs = fullpel && fullpel_run_pairs(cells, columns);
+        if *fullpel_runs && unit_size == 8 {
+            units.index_changes(candidates, columns);
+        }
         Ok(())
     };
 
@@ -99,6 +141,7 @@ mc_fns! {
         debug_assert!(block.warp_params.iter().all(Option::is_none));
         let info = sink.info();
         let pass = MotionGridPass {
+            changes: &units.changes,
             backend, info, block, cells: &units.cells, candidates, columns,
             fullpel_runs: units.fullpel_runs, check_uniform: implicit_mask && cwp_weight == CWP_EQUAL, cwp_weight, offset,
         };
