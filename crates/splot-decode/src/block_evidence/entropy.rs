@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use splot_core::symbol::{EntropyCaptureStop, EntropyObserver};
-pub use splot_core::symbol::{EntropyCdf, EntropyCoding, EntropySymbol, EntropySyntax};
+pub use splot_core::symbol::{
+    EntropyCdf, EntropyCoding, EntropyState, EntropySymbol, EntropySyntax,
+};
 use splot_core::tables::conversion::{TX_HEIGHT, TX_WIDTH};
 use splot_recon::{PlaneId, PlaneRect};
 
@@ -14,7 +16,7 @@ use crate::bitstream::tile_payload::DecodeBlockFrontier;
 /// The AV2 revision for captured entropy operations.
 pub const ENTROPY_SPEC_VERSION: &str = "1.0.0";
 /// The version of the symbol observation schema and its syntax keys.
-pub const ENTROPY_SCHEMA_VERSION: u16 = 1;
+pub const ENTROPY_SCHEMA_VERSION: u16 = 2;
 
 pub_enums! {
     /// An entropy observation scope within the selected coded frame.

@@ -20,8 +20,8 @@ use splot_decode::block_evidence::{
     BlockEvidenceStatus, BlockEvidenceStatus as St, BlockEvidenceTree as Tree, BlockInterMode,
     BlockInterPrediction, BlockIntraPrediction, BlockLumaPrediction, BlockMotion,
     BlockMotionPrecision, BlockPartition, BlockPrediction as Pred, BlockReference,
-    BlockTransformId, CompoundMode, DecodeStage as Stage, EntropyCoding, EntropySymbol, InterMode,
-    IntraMode, MotionVector, StageEvidenceStatus as StEv,
+    BlockTransformId, CompoundMode, DecodeStage as Stage, EntropyCoding, EntropyState,
+    EntropySymbol, InterMode, IntraMode, MotionVector, StageEvidenceStatus as StEv,
 };
 use splot_decode::{
     DataProps, DecodeError, Decoder, DecoderSettings, FrameDelay, Picture, PictureSamples,
@@ -286,15 +286,32 @@ test_fns! {
     }
 
     fn entropy_prefix_attribution_budgets_paging_range_and_cctx() {
-        let chk_ent = |fx: &[u8], tile, coded, skip_ctx, cdfs: &[(usize, u32, &[u16])], byp: &[(usize, u32, u8)]| {
+        let chk_ent = |fx: &[u8], tile, coded, skip_ctx, cdfs: &[(usize, u32, &[u16])], byp: &[(usize, u32, u8)], states: &[(u16, u16, i64)]| {
             let tx = sel_tx(fx, tile, PlaneId::Y, coded);
             let sc = EntScope::Transform(tx);
             let (rep, pics) = capture(fx, 4, Req::new(|_| true, None, 100_000, usize::MAX).with_entropy(sc));
             assert!(rep.status == St::Complete && rep.records.is_empty() && pic_hashes(&pics) == base_hashes(fx));
             let ev = rep.entropy.unwrap();
             assert!(ev.scope == sc && ev.tile_payload_bytes > 0);
+            let regs = |s: EntropyState| {
+                assert_eq!(s.consumed_bits, 8 * ev.tile_payload_bytes - s.max_bits.max(0) as u64);
+                (s.range, s.value, s.max_bits)
+            };
+            for (i, pair) in states.windows(2).enumerate() {
+                assert_eq!((regs(ev.symbols[i].before), regs(ev.symbols[i].after)), (pair[0], pair[1]));
+            }
+            if fx == TILES && tile == 0 {
+                for (i, val, bits) in [(5, 5, 5), (6, 2, 3)] {
+                    assert_eq!((ev.symbols[i].coding, ev.symbols[i].value, ev.symbols[i].bypass_bits), (EntropyCoding::Unary, val, bits));
+                }
+            }
             let mut ord = 0;
             for (i, s) in ev.symbols.iter().enumerate() {
+                if i != 0 { assert_eq!(ev.symbols[i - 1].after, s.before); }
+                if s.coding == EntropyCoding::Cdf {
+                    assert_eq!((s.range, s.interval << s.normalization_bits, s.before.max_bits - s.after.max_bits), (s.before.range, s.after.range, i64::from(s.normalization_bits)));
+                    assert!(s.cdf_after.is_some());
+                }
                 assert!(ev.transform_for(i) == Some(tx) && s.ordinal == ord && s.estimated_bits().unwrap().is_finite());
                 ord += u64::from(s.bypass_bits.max(1));
             }
@@ -313,9 +330,9 @@ test_fns! {
             }
         };
         let c1: &[u16] = &[26930, 23847, 18314, 11606, 4880, 493, 344];
-        chk_ent(TILES, 0, rect(0, 0, 64, 64), 0, &[(0, 0, &[85]), (1, 0, c1), (2, 4, &[4545, 1120, 457, 241]), (3, 3, &[18803, 11789, 6250]), (4, 0, &[12660])], &[]);
-        chk_ent(TILES, 1, rect(64, 0, 64, 32), 0, &[(0, 0, &[85]), (1, 4, c1), (2, 0, &[12404]), (4, 0, &[584, 73, 24, 20])], &[(3, 1, 2)]);
-        chk_ent(FILTERS, 0, rect(0, 0, 32, 32), 1, &[(0, 0, &[32164]), (1, 7, &[32134, 30991, 28895, 26475, 20115, 8943, 8056]), (3, 1, &[14442]), (5, 0, &[477, 20]), (9, 1, &[4677, 126, 20])], &[(2, 3, 2), (4, 255, 8)]);
+        chk_ent(TILES, 0, rect(0, 0, 64, 64), 0, &[(0, 0, &[85]), (1, 0, c1), (2, 4, &[4545, 1120, 457, 241]), (3, 3, &[18803, 11789, 6250]), (4, 0, &[12660])], &[], &[(59488, 48833, 18), (59376, 48721, 18), (42656, 36, 16), (49152, 9229, 8), (37056, 36917, 6), (45744, 45467, 5), (45744, 36911, 0), (45744, 20831, -3), (45744, 13103, -7)]);
+        chk_ent(TILES, 1, rect(64, 0, 64, 32), 0, &[(0, 0, &[85]), (1, 4, c1), (2, 0, &[12404]), (4, 0, &[584, 73, 24, 20])], &[(3, 1, 2)], &[(52432, 16693, 56), (52336, 16597, 56), (42528, 35094, 54), (53024, 38156, 53), (53024, 46576, 51), (52048, 45600, 51)]);
+        chk_ent(FILTERS, 0, rect(0, 0, 32, 32), 1, &[(0, 0, &[32164]), (1, 7, &[32134, 30991, 28895, 26475, 20115, 8943, 8056]), (3, 1, &[14442]), (5, 0, &[477, 20]), (9, 1, &[4677, 126, 20])], &[(2, 3, 2), (4, 255, 8)], &[(45888, 45016, 61102), (55808, 2, 61096), (54144, 9, 61094), (54144, 36, 61092), (47472, 73, 61091), (47472, 18798, 61083)]);
 
         let blk = BlkId::new(1, Tree::Shared, rect(64, 0, 64, 32));
         let (rep, _) = capture(TILES, 4, Req::new(|_| true, None, 1000, usize::MAX).with_entropy(EntScope::Block(blk)));

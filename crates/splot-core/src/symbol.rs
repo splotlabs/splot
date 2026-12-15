@@ -927,51 +927,6 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
-    #[cfg(feature = "entropy-observation")]
-    #[cold]
-    fn observe_cdf<T: CdfStorage, const N: usize>(
-        &self,
-        cdf: &[T],
-        value: u32,
-        cur: u32,
-        prev: u32,
-        updates: bool,
-    ) {
-        if let Some(observer) = self.observer {
-            observer.push(EntropySymbol {
-                ordinal: 0,
-                syntax: None,
-                scope_tag: None,
-                value,
-                coding: EntropyCoding::Cdf,
-                bypass_bits: 0,
-                cdf: Some(EntropyCdf::new(cdf, N, updates)),
-                range: self.range() as u16,
-                interval: (prev.saturating_sub(cur) >> 16) as u16,
-            });
-        }
-    }
-
-    #[cfg(feature = "entropy-observation")]
-    #[cold]
-    fn observe_bypass(&self, value: u32, bits: u32, coding: EntropyCoding) {
-        if bits != 0
-            && let Some(observer) = self.observer
-        {
-            observer.push(EntropySymbol {
-                ordinal: 0,
-                syntax: None,
-                scope_tag: None,
-                value,
-                coding,
-                bypass_bits: bits as u8,
-                cdf: None,
-                range: 0,
-                interval: 0,
-            });
-        }
-    }
-
     /// Tops the buffered window back up to [`DIF_BUFFER_BITS`] future bits, reading payload bits past the end as ones (inverted zero padding).
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
@@ -1109,6 +1064,8 @@ impl<'a> SymbolDecoder<'a> {
         if max_bits > MAX_LITERAL_BITS {
             return Err(self.literal_width_error(max_bits));
         }
+        #[cfg(feature = "entropy-observation")]
+        let before = self.observe_entropy.then(|| self.entropy_state());
         self.ensure_buffered(max_bits);
         let top = u64::from(self.range_hi) << 32;
         if self.dif >= top {
@@ -1123,8 +1080,8 @@ impl<'a> SymbolDecoder<'a> {
         self.buffered -= consumed as i32;
         self.count_symbols(u64::from(consumed));
         #[cfg(feature = "entropy-observation")]
-        if self.observe_entropy {
-            self.observe_bypass(value, consumed, EntropyCoding::Unary);
+        if let Some(before) = before {
+            self.observe_bypass(before, value, consumed, EntropyCoding::Unary);
         }
         Ok(value)
     }
@@ -1176,21 +1133,21 @@ impl<'a> SymbolDecoder<'a> {
         if prev.saturating_sub(cur) == 0 {
             return Err(self.state_error(SymbolDecoderErrorKind::InvalidArithmeticRange));
         }
+        let update = self.config.cdf_update == CdfUpdateMode::Enabled;
+        let finish = |decoder: &mut Self, row: &mut [T]| {
+            decoder.consume(cur, prev);
+            if update {
+                T::adapt_probabilities(row, N, rate & RATE_BITS, symbol);
+                row[N - 1] = T::from_i32(i32::from(counted(state, rate)));
+            }
+            (symbol as u32, ())
+        };
         #[cfg(feature = "entropy-observation")]
         if self.observe_entropy {
-            self.observe_cdf::<T, N>(
-                cdf,
-                symbol as u32,
-                cur,
-                prev,
-                self.config.cdf_update == CdfUpdateMode::Enabled,
-            );
+            self.observe_cdf(cdf, N, update, finish);
+            return Ok(Symbol::new(symbol as u8));
         }
-        self.consume(cur, prev);
-        if self.config.cdf_update == CdfUpdateMode::Enabled {
-            T::adapt_probabilities(cdf, N, rate & RATE_BITS, symbol);
-            cdf[N - 1] = T::from_i32(i32::from(counted(state, rate)));
-        }
+        finish(self, cdf);
         Ok(Symbol::new(symbol as u8))
     }
 
@@ -1232,10 +1189,15 @@ impl<'a> SymbolDecoder<'a> {
         }
         debug_assert!(carried.is_none_or(|word| word == row_word::<N>(cdf)));
         self.ensure_buffered(15);
-        match carried {
-            Some(word) => self.read_trusted_word::<N>(cdf, word, update),
-            None => self.read_trusted_word::<N>(cdf, row_word::<N>(cdf), update),
+        let read = |decoder: &mut Self, row: &mut [u16]| match carried {
+            Some(word) => decoder.read_trusted_word::<N>(row, word, update),
+            None => decoder.read_trusted_word::<N>(row, row_word::<N>(row), update),
+        };
+        #[cfg(feature = "entropy-observation")]
+        if self.observe_entropy {
+            return self.observe_cdf(cdf, N, update, read);
         }
+        read(self, cdf)
     }
 
     /// [`Self::read_trusted`] of a slice row in the configured update mode.
@@ -1267,6 +1229,8 @@ impl<'a> SymbolDecoder<'a> {
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     pub fn read_bool_trusted(&mut self) -> bool {
+        #[cfg(feature = "entropy-observation")]
+        let before = self.observe_entropy.then(|| self.entropy_state());
         let scaled = self.scaled_bypass_value(1);
         let split = u64::from(self.range());
         let one = scaled < split;
@@ -1274,8 +1238,8 @@ impl<'a> SymbolDecoder<'a> {
         self.advance_bypass(1, rest as u32);
         self.count_symbols(1);
         #[cfg(feature = "entropy-observation")]
-        if self.observe_entropy {
-            self.observe_bypass(u32::from(one), 1, EntropyCoding::Bypass);
+        if let Some(before) = before {
+            self.observe_bypass(before, u32::from(one), 1, EntropyCoding::Bypass);
         }
         one
     }
@@ -1322,7 +1286,7 @@ impl<'a> SymbolDecoder<'a> {
         let one = (run.quotient >> run.left) & 1 == 0;
         #[cfg(feature = "entropy-observation")]
         if self.observe_entropy {
-            self.observe_bypass(u32::from(one), 1, EntropyCoding::Bypass);
+            self.observe_run_bit(*run, one);
         }
         one
     }
@@ -1347,7 +1311,16 @@ impl<'a> SymbolDecoder<'a> {
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     fn read_trusted_arity<const N: usize>(&mut self, cdf: &mut [u16], update: bool) -> u32 {
-        self.read_selected::<N>(cdf, update, ReadPath::select::<N>())
+        let path = ReadPath::select::<N>();
+        #[cfg(feature = "entropy-observation")]
+        if self.observe_entropy {
+            return self
+                .observe_cdf(cdf, N, update, |decoder, row| {
+                    (decoder.read_selected::<N>(row, update, path), ())
+                })
+                .0;
+        }
+        self.read_selected::<N>(cdf, update, path)
     }
 
     #[inline(always)]
@@ -1375,10 +1348,6 @@ impl<'a> SymbolDecoder<'a> {
             ReadPath::EarlyExit => {}
         }
         let (symbol, cur, prev) = early_exit_search::<u16, N>(cdf, self.dif, self.range_hi);
-        #[cfg(feature = "entropy-observation")]
-        if self.observe_entropy {
-            self.observe_cdf::<u16, N>(cdf, symbol as u32, cur, prev, update);
-        }
         self.consume(cur, prev);
         if update {
             let state = cdf[N - 1];
@@ -1425,10 +1394,6 @@ impl<'a> SymbolDecoder<'a> {
             cur = if above { boundaries[i + 1] } else { cur };
             prev = if above { boundaries[i] } else { prev };
             symbol += u32::from(above);
-        }
-        #[cfg(feature = "entropy-observation")]
-        if self.observe_entropy {
-            self.observe_cdf::<u16, N>(cdf, symbol, cur, prev, update);
         }
         self.consume(cur, prev);
         if update {
@@ -1482,10 +1447,6 @@ impl<'a> SymbolDecoder<'a> {
     ) -> u32 {
         let (symbol, cur, prev, value, below) =
             row_search_lanes::<N>(token, cdf, symbol_value, self.range());
-        #[cfg(feature = "entropy-observation")]
-        if self.observe_entropy {
-            self.observe_cdf::<u16, N>(cdf, symbol, cur << 16, prev << 16, update);
-        }
         self.consume(cur << 16, prev << 16);
         if update {
             let state = cdf[N - 1];
@@ -1592,14 +1553,16 @@ impl<'a> SymbolDecoder<'a> {
     /// Reads `bits` (at most [`MAX_LITERAL_BITS`]) bypass bits in one division, see [`BypassRun`].
     #[inline]
     fn read_bypass_bits(&mut self, bits: u32) -> u32 {
+        #[cfg(feature = "entropy-observation")]
+        let before = self.observe_entropy.then(|| self.entropy_state());
         let dividend = self.scaled_bypass_value(bits);
         let range = u64::from(self.range().max(1));
         let quotient = dividend / range;
         self.advance_bypass(bits, (dividend - quotient * range) as u32);
         let value = (!quotient & ((1 << bits) - 1)) as u32;
         #[cfg(feature = "entropy-observation")]
-        if self.observe_entropy {
-            self.observe_bypass(value, bits, EntropyCoding::Bypass);
+        if let Some(before) = before {
+            self.observe_bypass(before, value, bits, EntropyCoding::Bypass);
         }
         value
     }

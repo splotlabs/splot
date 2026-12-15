@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.8.0](https://github.com/splotlabs/splot/compare/v0.7.0...v0.8.0) - 2026-12-15
+
+### Added
+
+- *(decode)* observe entropy state across each selected read ([#2423](https://github.com/splotlabs/splot/pull/2423))
+
 ## [0.7.0](https://github.com/splotlabs/splot/compare/v0.6.0...v0.7.0) - 2026-12-14
 
 ### Added
