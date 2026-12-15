@@ -87,6 +87,21 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
                 Some(sad)
             );
         }
+        if pat == 0 {
+            let (z, f) = (vec![0u8; 24 * 172], vec![255u8; 24 * 172]);
+            let (zv, fv) = (
+                PlaneSlice::from_contiguous(&z, 24, 172).unwrap(),
+                PlaneSlice::from_contiguous(&f, 24, 172).unwrap(),
+            );
+            assert_eq!(
+                refinemv_area_sad_u8_with(be, [&zv, &fv], [[0, 0]; 2], [20, 172]),
+                Some(438_600)
+            );
+            assert_eq!(
+                baseline_simd!(s => search_window::generic::area_sad(s, [&z[..], &f[..]], [0; 2], [24; 2], [20, 172])),
+                438_600
+            );
+        }
         for sz in [[8, 8], [16, 8], [8, 16], [32, 16], [24, 6]] {
             let (st, prm) = (sz[0] + 8, bp(9, 4, (pat * 37) as i32 % 256, sz, 4));
             let (mut exp, mut act) = (vec![0x5a5au16; st * sz[1]], vec![0x5a5au16; st * sz[1]]);

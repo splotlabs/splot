@@ -567,15 +567,17 @@ fn words_avx2<const VERTICAL: bool>(
     runs: (&[DeblockEdge], usize, usize),
     max_sample: i16,
 ) {
-    run_chunks::<u16, VERTICAL>(
-        samples,
-        stride,
-        first,
-        runs,
-        |samples, stride, at, chunk| {
-            words_chunk_avx2::<VERTICAL>(token, samples, stride, at, chunk, max_sample);
-        },
-    );
+    splot_core::in_scope!(token, {
+        run_chunks::<u16, VERTICAL>(
+            samples,
+            stride,
+            first,
+            runs,
+            |samples, stride, at, chunk| {
+                words_chunk_avx2::<VERTICAL>(token, samples, stride, at, chunk, max_sample);
+            },
+        );
+    });
 }
 
 #[cfg(target_arch = "x86_64")]

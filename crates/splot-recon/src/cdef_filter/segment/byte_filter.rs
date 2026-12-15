@@ -77,128 +77,109 @@ pub(super) fn cdef_filter_rows_u8_quad<
     (pad, plan, base, starts): (&[u16; AREA], &CdefFilterPlan, u16, &CdefTapStarts),
     (out, out_stride): (&mut [T], usize),
 ) -> Option<()> {
-    simd.vectorize(
-        #[inline(always)]
-        || {
-            let filter = &plan.filter;
-            let (center_view, pri_views, sec_views) =
-                cdef_tap_views::<_, STRIDE, CENTER, SPAN, AREA, PRI, SEC>(pad, filter.dir, starts)?;
-            let pri_taps =
-                cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
-            let pri = CdefConstrainWide::new(simd, filter.pri_str, plan.adj[0]);
-            let sec = CdefConstrainWide::new(simd, filter.sec_str, plan.adj[1]);
-            let base = u16x16::splat(simd, base);
-            for_each_row_pair!([0, 4], ROWS, ROWS, |first| {
-                let rebased = {
-                    #[inline(always)]
-                    |view: &[u16; SPAN]| -> Option<[u16x16<S>; 2]> {
-                        Some([
-                            cdef_row_pair::<S, STRIDE, SPAN>(simd, view, first)? - base,
-                            cdef_row_pair::<S, STRIDE, SPAN>(simd, view, first + 2)? - base,
-                        ])
-                    }
-                };
-                let quad = {
-                    #[inline(always)]
-                    |view: &[u16; SPAN]| -> Option<u8x32<S>> {
-                        Some(quads.pack(simd, rebased(view)?))
-                    }
-                };
-                let centers = [
-                    cdef_row_pair::<S, STRIDE, SPAN>(simd, center_view, first)?,
-                    cdef_row_pair::<S, STRIDE, SPAN>(simd, center_view, first + 2)?,
-                ];
-                let center = quads.pack(simd, [centers[0] - base, centers[1] - base]);
-                let (mut min, mut max) = (center, center);
-                let mut reach = [i8x32::splat(simd, 0); 2];
-                macro_rules! tap {
-                    ($view:expr, $constrain:expr) => {{
-                        if MODE == QUAD_DIFFS {
-                            let diff = |half: usize| {
-                                let tap = cdef_row_pair::<S, STRIDE, SPAN>(
-                                    simd,
-                                    $view,
-                                    first + 2 * half,
-                                )?;
-                                Some((tap - centers[half]).bitcast::<i16x16<S>>())
-                            };
-                            let diffs = [diff(0)?, diff(1)?];
-                            let diff = quads.narrow(simd, diffs);
-                            let magnitude =
-                                quads.pack(simd, diffs.map(|diff| diff.abs().bitcast()));
-                            if PRI && SEC {
-                                reach = [reach[0].min(diff), reach[1].max(diff)];
-                            }
-                            $constrain.apply_magnitude(simd, quads, diff, magnitude)
-                        } else {
-                            let tap = quad($view)?;
-                            if PRI && SEC {
-                                min = min.min(tap);
-                                max = max.max(tap);
-                            }
-                            if MODE == QUAD_SIGNED {
-                                $constrain.apply_diff(simd, quads, (tap - center).bitcast())
-                            } else {
-                                $constrain.apply(tap, center)
-                            }
+    splot_core::in_scope!(simd, {
+        let filter = &plan.filter;
+        let (center_view, pri_views, sec_views) =
+            cdef_tap_views::<_, STRIDE, CENTER, SPAN, AREA, PRI, SEC>(pad, filter.dir, starts)?;
+        let pri_taps = cdef_primary_taps(filter.pri_str, filter.coeff_shift).map(|tap| tap as i16);
+        let pri = CdefConstrainWide::new(simd, filter.pri_str, plan.adj[0]);
+        let sec = CdefConstrainWide::new(simd, filter.sec_str, plan.adj[1]);
+        let base = u16x16::splat(simd, base);
+        for_each_row_pair!([0, 4], ROWS, ROWS, |first| {
+            let rebased = {
+                #[inline(always)]
+                |view: &[u16; SPAN]| -> Option<[u16x16<S>; 2]> {
+                    Some([
+                        cdef_row_pair::<S, STRIDE, SPAN>(simd, view, first)? - base,
+                        cdef_row_pair::<S, STRIDE, SPAN>(simd, view, first + 2)? - base,
+                    ])
+                }
+            };
+            let quad = {
+                #[inline(always)]
+                |view: &[u16; SPAN]| -> Option<u8x32<S>> { Some(quads.pack(simd, rebased(view)?)) }
+            };
+            let centers = [
+                cdef_row_pair::<S, STRIDE, SPAN>(simd, center_view, first)?,
+                cdef_row_pair::<S, STRIDE, SPAN>(simd, center_view, first + 2)?,
+            ];
+            let center = quads.pack(simd, [centers[0] - base, centers[1] - base]);
+            let (mut min, mut max) = (center, center);
+            let mut reach = [i8x32::splat(simd, 0); 2];
+            macro_rules! tap {
+                ($view:expr, $constrain:expr) => {{
+                    if MODE == QUAD_DIFFS {
+                        let diff = |half: usize| {
+                            let tap =
+                                cdef_row_pair::<S, STRIDE, SPAN>(simd, $view, first + 2 * half)?;
+                            Some((tap - centers[half]).bitcast::<i16x16<S>>())
+                        };
+                        let diffs = [diff(0)?, diff(1)?];
+                        let diff = quads.narrow(simd, diffs);
+                        let magnitude = quads.pack(simd, diffs.map(|diff| diff.abs().bitcast()));
+                        if PRI && SEC {
+                            reach = [reach[0].min(diff), reach[1].max(diff)];
                         }
-                    }};
-                }
-                let mut sum = [i16x16::splat(simd, 0); 2];
-                if PRI {
-                    let pair0 =
-                        quads.widen(simd, tap!(pri_views[0], pri) + tap!(pri_views[1], pri));
-                    let pair1 =
-                        quads.widen(simd, tap!(pri_views[2], pri) + tap!(pri_views[3], pri));
-                    let half = {
-                        #[inline(always)]
-                        |half: usize| pair0[half] * pri_taps[0] + pair1[half] * pri_taps[1]
-                    };
-                    sum = [half(0), half(1)];
-                }
-                if SEC {
-                    let family0 = tap!(sec_views[0], sec)
-                        + tap!(sec_views[1], sec)
-                        + tap!(sec_views[2], sec)
-                        + tap!(sec_views[3], sec);
-                    let family1 = tap!(sec_views[4], sec)
-                        + tap!(sec_views[5], sec)
-                        + tap!(sec_views[6], sec)
-                        + tap!(sec_views[7], sec);
-                    let (family0, family1) =
-                        (quads.widen(simd, family0), quads.widen(simd, family1));
-                    let half = {
-                        #[inline(always)]
-                        |half: usize| sum[half] + family0[half] + family0[half] + family1[half]
-                    };
-                    sum = [half(0), half(1)];
-                }
-                let mut offset = [cdef_round(sum[0]), cdef_round(sum[1])];
-                if PRI && SEC {
-                    let [below, above] = if MODE == QUAD_DIFFS {
-                        reach
+                        $constrain.apply_magnitude(simd, quads, diff, magnitude)
                     } else {
-                        let limit = u8x32::splat(simd, 127);
-                        let below = (center - min).min(limit).bitcast::<i8x32<S>>();
-                        [-below, (max - center).min(limit).bitcast()]
-                    };
-                    offset = quads.widen(simd, quads.narrow(simd, offset).max(below).min(above));
-                }
-                for half in 0..2 {
-                    let filtered = (centers[half].bitcast::<i16x16<S>>() + offset[half]).bitcast();
-                    cdef_store_row_pair::<S, 8, _>(
-                        filtered,
-                        out,
-                        out_stride,
-                        first + 2 * half,
-                        ROWS,
-                    )?;
-                }
-                Some(())
-            });
+                        let tap = quad($view)?;
+                        if PRI && SEC {
+                            min = min.min(tap);
+                            max = max.max(tap);
+                        }
+                        if MODE == QUAD_SIGNED {
+                            $constrain.apply_diff(simd, quads, (tap - center).bitcast())
+                        } else {
+                            $constrain.apply(tap, center)
+                        }
+                    }
+                }};
+            }
+            let mut sum = [i16x16::splat(simd, 0); 2];
+            if PRI {
+                let pair0 = quads.widen(simd, tap!(pri_views[0], pri) + tap!(pri_views[1], pri));
+                let pair1 = quads.widen(simd, tap!(pri_views[2], pri) + tap!(pri_views[3], pri));
+                let half = {
+                    #[inline(always)]
+                    |half: usize| pair0[half] * pri_taps[0] + pair1[half] * pri_taps[1]
+                };
+                sum = [half(0), half(1)];
+            }
+            if SEC {
+                let family0 = tap!(sec_views[0], sec)
+                    + tap!(sec_views[1], sec)
+                    + tap!(sec_views[2], sec)
+                    + tap!(sec_views[3], sec);
+                let family1 = tap!(sec_views[4], sec)
+                    + tap!(sec_views[5], sec)
+                    + tap!(sec_views[6], sec)
+                    + tap!(sec_views[7], sec);
+                let (family0, family1) = (quads.widen(simd, family0), quads.widen(simd, family1));
+                let half = {
+                    #[inline(always)]
+                    |half: usize| sum[half] + family0[half] + family0[half] + family1[half]
+                };
+                sum = [half(0), half(1)];
+            }
+            let mut offset = [cdef_round(sum[0]), cdef_round(sum[1])];
+            if PRI && SEC {
+                let [below, above] = if MODE == QUAD_DIFFS {
+                    reach
+                } else {
+                    let limit = u8x32::splat(simd, 127);
+                    let below = (center - min).min(limit).bitcast::<i8x32<S>>();
+                    [-below, (max - center).min(limit).bitcast()]
+                };
+                offset = quads.widen(simd, quads.narrow(simd, offset).max(below).min(above));
+            }
+            for half in 0..2 {
+                let filtered = (centers[half].bitcast::<i16x16<S>>() + offset[half]).bitcast();
+                cdef_store_row_pair::<S, 8, _>(filtered, out, out_stride, first + 2 * half, ROWS)?;
+            }
             Some(())
-        },
-    )
+        });
+        Some(())
+    })
 }
 
 #[inline(never)]
@@ -220,140 +201,137 @@ pub(super) fn cdef_filter_rows_wide8<
     (bytes, plan, starts): (&[u8; AREA8], &CdefFilterPlan, &CdefTapStarts),
     (out, out_stride): (&mut [T], usize),
 ) -> Option<()> {
-    simd.vectorize(
-        #[inline(always)]
-        || {
-            const {
-                assert!(u8::MAX as usize + SPAN8 <= AREA8 && 2 * STRIDE + CENTER + SPAN8 <= AREA8);
-            }
-            let filter = &plan.filter;
-            let starts = &starts[filter.dir & 7];
-            let center_bytes = bytes.get(2 * STRIDE + CENTER..)?.first_chunk()?;
-            let packed_pair = STRIDE == LUMA_BYTE_STRIDE && ROWS == 4;
-            if !packed_pair && !(8..=(1 << 24)).contains(&out_stride) {
-                return None;
-            }
-            let len = if packed_pair {
-                CDEF_PAIR_OUTPUT
-            } else {
-                out_stride * (ROWS - 1) + 8
-            };
-            let out = out.get_mut(..len)?;
-            let heavy_first = (filter.pri_str >> filter.coeff_shift) & 1 == 0;
-            let pri_double = i8x32::splat(simd, if heavy_first { -1 } else { 0 });
-            let pri_weight: i16 = if heavy_first { 2 } else { 3 };
-            let pri = CdefConstrainWide::new(simd, filter.pri_str, plan.adj[0]);
-            let sec = CdefConstrainWide::new(simd, filter.sec_str, plan.adj[1]);
-            for_each_row_pair!([0, 4], ROWS, ROWS, |first| {
-                let byte_quad = {
-                    #[inline(always)]
-                    |view: &[u8; SPAN8]| -> Option<i8x32<S>> {
-                        if STRIDE == LUMA_BYTE_STRIDE {
-                            let pair = {
-                                #[inline(always)]
-                                |row: usize| {
-                                    let at = row * STRIDE;
-                                    Some(u8x32::from_slice(simd, view.get(at..at + 32)?).bitcast())
-                                }
-                            };
-                            return Some(quads.padded_rows(simd, pair(first)?, pair(first + 2)?));
-                        }
-                        let row = {
+    splot_core::in_scope!(simd, {
+        const {
+            assert!(u8::MAX as usize + SPAN8 <= AREA8 && 2 * STRIDE + CENTER + SPAN8 <= AREA8);
+        }
+        let filter = &plan.filter;
+        let starts = &starts[filter.dir & 7];
+        let center_bytes = bytes.get(2 * STRIDE + CENTER..)?.first_chunk()?;
+        let packed_pair = STRIDE == LUMA_BYTE_STRIDE && ROWS == 4;
+        if !packed_pair && !(8..=(1 << 24)).contains(&out_stride) {
+            return None;
+        }
+        let len = if packed_pair {
+            CDEF_PAIR_OUTPUT
+        } else {
+            out_stride * (ROWS - 1) + 8
+        };
+        let out = out.get_mut(..len)?;
+        let heavy_first = (filter.pri_str >> filter.coeff_shift) & 1 == 0;
+        let pri_double = i8x32::splat(simd, if heavy_first { -1 } else { 0 });
+        let pri_weight: i16 = if heavy_first { 2 } else { 3 };
+        let pri = CdefConstrainWide::new(simd, filter.pri_str, plan.adj[0]);
+        let sec = CdefConstrainWide::new(simd, filter.sec_str, plan.adj[1]);
+        for_each_row_pair!([0, 4], ROWS, ROWS, |first| {
+            let byte_quad = {
+                #[inline(always)]
+                |view: &[u8; SPAN8]| -> Option<i8x32<S>> {
+                    if STRIDE == LUMA_BYTE_STRIDE {
+                        let pair = {
                             #[inline(always)]
-                            |index: usize| -> Option<u64x2<S>> {
-                                let at = (first + Q::ROWS[index]) * STRIDE;
-                                Some(u8x16::from_slice(simd, view.get(at..at + 16)?).bitcast())
+                            |row: usize| {
+                                let at = row * STRIDE;
+                                Some(u8x32::from_slice(simd, view.get(at..at + 32)?).bitcast())
                             }
                         };
-                        let low = simd.zip_low_u64x2(row(0)?, row(1)?);
-                        let high = simd.zip_low_u64x2(row(2)?, row(3)?);
-                        Some(simd.combine_u64x2(low, high).bitcast())
+                        return Some(quads.padded_rows(simd, pair(first)?, pair(first + 2)?));
                     }
-                };
-                let tap_quad = {
-                    #[inline(always)]
-                    |tap: usize| -> Option<i8x32<S>> {
-                        byte_quad(bytes.get(usize::from(starts[tap])..)?.first_chunk()?)
-                    }
-                };
-                let center_signed = byte_quad(center_bytes)?;
-                let (mut min, mut max) = (i8x32::splat(simd, 0), i8x32::splat(simd, 0));
-                macro_rules! tap {
-                    ($tap:literal, $constrain:expr) => {{
-                        let diff = tap_quad($tap)?.saturating_sub(center_signed);
-                        if PRI && SEC {
-                            min = min.min(diff);
-                            max = max.max(diff);
-                        }
-                        match MODE {
-                            CDEF_LINEAR => diff,
-                            CDEF_CLAMPED => {
-                                let strength = $constrain.threshold.bitcast::<i8x32<S>>();
-                                diff.min(strength).max(-strength)
-                            }
-                            _ => $constrain.apply_diff(simd, quads, diff),
-                        }
-                    }};
-                }
-                let primary = if PRI {
-                    let pair0 = tap!(0, pri) + tap!(1, pri);
-                    let pair1 = tap!(2, pri) + tap!(3, pri);
-                    pair0 + pair1 + (pair0 & pri_double)
-                } else {
-                    i8x32::splat(simd, 0)
-                };
-                let secondary = if SEC {
-                    let family0 = tap!(4, sec) + tap!(5, sec) + tap!(6, sec) + tap!(7, sec);
-                    let family1 = tap!(8, sec) + tap!(9, sec) + tap!(10, sec) + tap!(11, sec);
-                    family0 + family0 + family1
-                } else {
-                    i8x32::splat(simd, 0)
-                };
-                let offset = if PRI && SEC {
-                    let p = quads.widen(simd, primary);
-                    let s = quads.widen(simd, secondary);
-                    let half = {
+                    let row = {
                         #[inline(always)]
-                        |half: usize| cdef_round(p[half] * pri_weight + s[half])
+                        |index: usize| -> Option<u64x2<S>> {
+                            let at = (first + Q::ROWS[index]) * STRIDE;
+                            Some(u8x16::from_slice(simd, view.get(at..at + 16)?).bitcast())
+                        }
                     };
-                    let offset = [half(0), half(1)];
-                    quads.narrow(simd, offset).max(min).min(max)
-                } else if PRI {
-                    quads.round_single(simd, primary, pri_weight)
-                } else {
-                    quads.round_single(simd, secondary, 1)
-                };
-                if let Some(out) = T::u8_slice_mut(&mut *out) {
-                    let bias = u8x32::splat(simd, 0x80);
-                    let bytes = (center_signed + offset).bitcast::<u8x32<S>>() ^ bias;
-                    if packed_pair {
-                        bytes.store_slice(out);
-                    } else {
-                        for (lanes, &row) in bytes.to_array().chunks_exact(8).zip(&Q::ROWS) {
-                            let at = (first + row) * out_stride;
-                            out.get_mut(at..at + 8)?.copy_from_slice(lanes); // splot-copy-ok: publish the filtered byte rows into output
-                        }
+                    let low = simd.zip_low_u64x2(row(0)?, row(1)?);
+                    let high = simd.zip_low_u64x2(row(2)?, row(3)?);
+                    Some(simd.combine_u64x2(low, high).bitcast())
+                }
+            };
+            let tap_quad = {
+                #[inline(always)]
+                |tap: usize| -> Option<i8x32<S>> {
+                    byte_quad(bytes.get(usize::from(starts[tap])..)?.first_chunk()?)
+                }
+            };
+            let center_signed = byte_quad(center_bytes)?;
+            let (mut min, mut max) = (i8x32::splat(simd, 0), i8x32::splat(simd, 0));
+            macro_rules! tap {
+                ($tap:literal, $constrain:expr) => {{
+                    let diff = tap_quad($tap)?.saturating_sub(center_signed);
+                    if PRI && SEC {
+                        min = min.min(diff);
+                        max = max.max(diff);
                     }
-                } else {
-                    let [low, high] = quads.widen(simd, center_signed);
-                    let center = [low + 128, high + 128];
-                    let offset = quads.widen(simd, offset);
-                    let out = T::u16_slice_mut(&mut *out)?;
-                    for half in 0..2 {
-                        let filtered = (center[half] + offset[half])
-                            .bitcast::<u16x16<S>>()
-                            .to_array();
-                        for (lanes, row) in filtered.chunks_exact(8).zip(first + 2 * half..) {
-                            let at = row * out_stride;
-                            out.get_mut(at..at + 8)?.copy_from_slice(lanes); // splot-copy-ok: publish the filtered rows into output
+                    match MODE {
+                        CDEF_LINEAR => diff,
+                        CDEF_CLAMPED => {
+                            let strength = $constrain.threshold.bitcast::<i8x32<S>>();
+                            diff.min(strength).max(-strength)
                         }
+                        _ => $constrain.apply_diff(simd, quads, diff),
+                    }
+                }};
+            }
+            let primary = if PRI {
+                let pair0 = tap!(0, pri) + tap!(1, pri);
+                let pair1 = tap!(2, pri) + tap!(3, pri);
+                pair0 + pair1 + (pair0 & pri_double)
+            } else {
+                i8x32::splat(simd, 0)
+            };
+            let secondary = if SEC {
+                let family0 = tap!(4, sec) + tap!(5, sec) + tap!(6, sec) + tap!(7, sec);
+                let family1 = tap!(8, sec) + tap!(9, sec) + tap!(10, sec) + tap!(11, sec);
+                family0 + family0 + family1
+            } else {
+                i8x32::splat(simd, 0)
+            };
+            let offset = if PRI && SEC {
+                let p = quads.widen(simd, primary);
+                let s = quads.widen(simd, secondary);
+                let half = {
+                    #[inline(always)]
+                    |half: usize| cdef_round(p[half] * pri_weight + s[half])
+                };
+                let offset = [half(0), half(1)];
+                quads.narrow(simd, offset).max(min).min(max)
+            } else if PRI {
+                quads.round_single(simd, primary, pri_weight)
+            } else {
+                quads.round_single(simd, secondary, 1)
+            };
+            if let Some(out) = T::u8_slice_mut(&mut *out) {
+                let bias = u8x32::splat(simd, 0x80);
+                let bytes = (center_signed + offset).bitcast::<u8x32<S>>() ^ bias;
+                if packed_pair {
+                    bytes.store_slice(out);
+                } else {
+                    for (lanes, &row) in bytes.to_array().chunks_exact(8).zip(&Q::ROWS) {
+                        let at = (first + row) * out_stride;
+                        out.get_mut(at..at + 8)?.copy_from_slice(lanes); // splot-copy-ok: publish the filtered byte rows into output
                     }
                 }
-                Some(())
-            });
+            } else {
+                let [low, high] = quads.widen(simd, center_signed);
+                let center = [low + 128, high + 128];
+                let offset = quads.widen(simd, offset);
+                let out = T::u16_slice_mut(&mut *out)?;
+                for half in 0..2 {
+                    let filtered = (center[half] + offset[half])
+                        .bitcast::<u16x16<S>>()
+                        .to_array();
+                    for (lanes, row) in filtered.chunks_exact(8).zip(first + 2 * half..) {
+                        let at = row * out_stride;
+                        out.get_mut(at..at + 8)?.copy_from_slice(lanes); // splot-copy-ok: publish the filtered rows into output
+                    }
+                }
+            }
             Some(())
-        },
-    )
+        });
+        Some(())
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
