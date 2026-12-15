@@ -792,7 +792,7 @@ fn selected_transform(
 
 #[test]
 fn entropy_transform_prefix_matches_avm_cdf_rows_and_bypass_values() {
-    use splot_decode::block_evidence::{BlockEntropyScope, EntropyCoding};
+    use splot_decode::block_evidence::{BlockEntropyScope, EntropyCoding, EntropyState};
     struct Case {
         fixture: &'static [u8],
         tile: usize,
@@ -800,6 +800,7 @@ fn entropy_transform_prefix_matches_avm_cdf_rows_and_bypass_values() {
         skip_context: u16,
         cdf: &'static [(usize, u32, &'static [u16])],
         bypass: &'static [(usize, u32, u8)],
+        states: &'static [(u16, u16, i64)],
     }
     let cases = [
         Case {
@@ -815,6 +816,17 @@ fn entropy_transform_prefix_matches_avm_cdf_rows_and_bypass_values() {
                 (4, 0, &[12660]),
             ],
             bypass: &[],
+            states: &[
+                (59488, 48833, 18),
+                (59376, 48721, 18),
+                (42656, 36, 16),
+                (49152, 9229, 8),
+                (37056, 36917, 6),
+                (45744, 45467, 5),
+                (45744, 36911, 0),
+                (45744, 20831, -3),
+                (45744, 13103, -7),
+            ],
         },
         Case {
             fixture: TILES,
@@ -828,6 +840,14 @@ fn entropy_transform_prefix_matches_avm_cdf_rows_and_bypass_values() {
                 (4, 0, &[584, 73, 24, 20]),
             ],
             bypass: &[(3, 1, 2)],
+            states: &[
+                (52432, 16693, 56),
+                (52336, 16597, 56),
+                (42528, 35094, 54),
+                (53024, 38156, 53),
+                (53024, 46576, 51),
+                (52048, 45600, 51),
+            ],
         },
         Case {
             fixture: FILTERS,
@@ -842,6 +862,14 @@ fn entropy_transform_prefix_matches_avm_cdf_rows_and_bypass_values() {
                 (9, 1, &[4677, 126, 20]),
             ],
             bypass: &[(2, 3, 2), (4, 255, 8)],
+            states: &[
+                (45888, 45016, 61102),
+                (55808, 2, 61096),
+                (54144, 9, 61094),
+                (54144, 36, 61092),
+                (47472, 73, 61091),
+                (47472, 18798, 61083),
+            ],
         },
     ];
     for case in cases {
@@ -862,8 +890,42 @@ fn entropy_transform_prefix_matches_avm_cdf_rows_and_bypass_values() {
         let evidence = report.entropy.unwrap();
         assert_eq!(evidence.scope, scope);
         assert!(evidence.tile_payload_bytes > 0);
+        let registers = |s: EntropyState| {
+            assert_eq!(
+                s.consumed_bits,
+                8 * evidence.tile_payload_bytes - s.max_bits.max(0) as u64
+            );
+            (s.range, s.value, s.max_bits)
+        };
+        for (index, pair) in case.states.windows(2).enumerate() {
+            let event = evidence.symbols[index];
+            assert_eq!(registers(event.before), pair[0]);
+            assert_eq!(registers(event.after), pair[1]);
+        }
+        if case.fixture == TILES && case.tile == 0 {
+            for (index, value, bits) in [(5, 5, 5), (6, 2, 3)] {
+                let event = evidence.symbols[index];
+                assert_eq!(event.coding, EntropyCoding::Unary);
+                assert_eq!((event.value, event.bypass_bits), (value, bits));
+            }
+        }
         let mut ordinal = 0;
         for (index, symbol) in evidence.symbols.iter().enumerate() {
+            if index != 0 {
+                assert_eq!(evidence.symbols[index - 1].after, symbol.before);
+            }
+            if symbol.coding == EntropyCoding::Cdf {
+                assert_eq!(symbol.range, symbol.before.range);
+                assert_eq!(
+                    symbol.interval << symbol.normalization_bits,
+                    symbol.after.range
+                );
+                assert_eq!(
+                    symbol.before.max_bits - symbol.after.max_bits,
+                    i64::from(symbol.normalization_bits)
+                );
+                assert!(symbol.cdf_after.is_some());
+            }
             assert_eq!(evidence.transform_for(index), Some(transform));
             assert_eq!(symbol.ordinal, ordinal);
             assert!(symbol.estimated_bits().unwrap().is_finite());
