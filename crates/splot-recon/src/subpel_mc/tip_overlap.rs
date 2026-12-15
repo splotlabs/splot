@@ -3,9 +3,13 @@
 
 use super::*;
 use crate::error::{len_err, ovf};
-use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
+#[cfg(target_arch = "x86_64")]
+use fearless_simd::Avx2;
 #[cfg(target_arch = "aarch64")]
-use fearless_simd::{Neon, SimdFrom};
+use fearless_simd::Neon;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use fearless_simd::SimdFrom;
+use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
 
 /// Output columns 4..12 of the last block that `subpel_predict_12x12_bilinear_overlap_into_with` predicted, with the reference and geometry it read them at.
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {
@@ -120,22 +124,62 @@ pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
     let lanes = |line: &[T], col: usize| sample_lanes(simd, line, col);
     let (left_weight, right_weight) = (16 - h_phase as u16, h_phase as u16);
     let horizontal = |line: &[T], col: usize| {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx2) = simd.level().as_avx2()
+            && let Some(src) =
+                T::u8_slice(line).and_then(|bytes| bytes.get(col..)?.first_chunk::<9>())
+        {
+            return u16x8::load_array(
+                simd,
+                byte_pair(avx2, src, (left_weight | (right_weight << 8)) as i16),
+            );
+        }
         lanes(line, col) * left_weight + lanes(line, col + 1) * right_weight
     };
     let (top_weight, bottom_weight) = (16 - v_phase as u16, v_phase as u16);
+    let round = |sum: u16x8<S>| {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx2) = simd.level().as_avx2() {
+            return u16x8::load_array(simd, round_q4(avx2, sum.to_array()));
+        }
+        (sum + 8) >> 4
+    };
     match (h_phase, v_phase) {
         (0, 0) => bilinear_12x12_rows::<S, T, REUSE>(block, lanes, |top, _| top),
-        (_, 0) => {
-            bilinear_12x12_rows::<S, T, REUSE>(block, horizontal, |top, _| (top + 8) >> 4);
-        }
+        (_, 0) => bilinear_12x12_rows::<S, T, REUSE>(block, horizontal, |top, _| round(top)),
         (0, _) => bilinear_12x12_rows::<S, T, REUSE>(block, lanes, |top, bottom| {
-            (top * top_weight + bottom * bottom_weight + 8) >> 4
+            round(top * top_weight + bottom * bottom_weight)
         }),
         _ => bilinear_12x12_rows::<S, T, REUSE>(block, horizontal, |top, bottom| {
             bilinear_blend_rows::<S, T>(top, bottom, v_phase as u16)
         }),
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn byte_pair(avx2: Avx2, src: &[u8; 9], weights: i16) -> [u16; 8] {
+        use core::arch::x86_64::{
+            _mm_cvtsi64_si128, _mm_maddubs_epi16, _mm_set1_epi16, _mm_unpacklo_epi8,
+        };
+        let load = |bytes| _mm_cvtsi64_si128(i64::from_le_bytes(bytes));
+        let left = load(src.as_chunks::<8>().0[0]);
+        let right = load(src.as_rchunks::<8>().1[0]);
+        let pairs = _mm_unpacklo_epi8(left, right);
+        u16x8::<Avx2>::simd_from(avx2, _mm_maddubs_epi16(pairs, _mm_set1_epi16(weights))).to_array()
+    }
+);
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn round_q4(avx2: Avx2, sum: [u16; 8]) -> [u16; 8] {
+        use core::arch::x86_64::{_mm_mulhrs_epi16, _mm_set1_epi16};
+        let x = u16x8::load_array(avx2, sum).into();
+        u16x8::<Avx2>::simd_from(avx2, _mm_mulhrs_epi16(x, _mm_set1_epi16(1 << 11))).to_array()
+    }
+);
 
 /// `Round2(top * (16 - v) + bottom * v, 8)` of two horizontal bilinear rows of `T` samples, in 16-bit lanes.
 #[doc(hidden)]
