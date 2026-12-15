@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 #
-# Production duplicate-line ceiling checked by `cargo xtask ci`.
-# Test bodies and *_tests.rs / */tests.rs files are excluded.
+# Duplicate-line ceilings checked by `cargo xtask ci`:
+# - `max_deletable_lines`: production code only (excludes tests, *_tests.rs, */tests.rs).
+# - `max_total_deletable_lines`: whole repository including tests.
 # Calibrated against dupehound 0.1.2, pinned in CI; scores vary by version.
-# Never raise this ceiling to accommodate new duplication.
+# Never raise max_deletable_lines above 0; ratchet max_total_deletable_lines down as tests consolidate.
 
 max_deletable_lines = 0
+max_total_deletable_lines = 421
