@@ -8,7 +8,7 @@
 # explain the delta in the PR summary.
 
 max_non_encode_prod_lines = 151284
-max_non_encode_test_lines = 87431
+max_non_encode_test_lines = 87428
 
 [crates.splot-core]
 max_prod_lines = 21414
@@ -16,7 +16,7 @@ max_test_lines = 14307
 
 [crates.splot-recon]
 max_prod_lines = 51239
-max_test_lines = 21167
+max_test_lines = 21164
 
 [crates.splot-decode]
 max_prod_lines = 55577
