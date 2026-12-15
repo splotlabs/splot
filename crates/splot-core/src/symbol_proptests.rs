@@ -147,6 +147,7 @@ proptest! {
             SymbolDecoder::with_config(&data, rcfg).unwrap(),
         );
         let (mut cr, mut tr, mut sr) = (row, row, row);
+        let (mut carried, mut cached, mut prev) = (trd.clone(), row, None);
         prop_assert_eq!(chk.read_trusted_row(&mut sr[..=n]), None);
         for _ in 0..12 {
             let exp = chk.read_symbol_u16(&mut cr[..=n]).unwrap();
@@ -158,6 +159,12 @@ proptest! {
             };
             prop_assert_eq!((u32::from(exp.get()), cr, chk.checkpoint()), (got, tr, trd.checkpoint()));
             prop_assert_eq!((rr.read_trusted_row(&mut sr[..=n]), sr, rr.checkpoint()), (Some(got), tr, trd.checkpoint()));
+            if n == 4 {
+                let (symbol, word) = carried.read_trusted_carried(cached.first_chunk_mut::<5>().unwrap(), prev);
+                prop_assert_eq!((symbol, cached, carried.checkpoint()), (got, cr, chk.checkpoint()));
+                prop_assert!(cr[..4].iter().flat_map(|v| v.to_le_bytes()).eq(word.to_le_bytes()));
+                prev = Some(word);
+            }
         }
     }
     #[test]

@@ -293,7 +293,7 @@ fn adapt_row_lanes(
     if lanes.len() >= 8 {
         adapted.store_slice(&mut lanes[..8]);
     } else {
-        store_row_word::<4>(lanes, adapted.bitcast::<u64x2<LaneToken>>().as_array()[0]);
+        store_row_word(lanes, adapted.bitcast::<u64x2<LaneToken>>().as_array()[0]);
     }
 }
 
@@ -507,7 +507,7 @@ fn adapt_lanes<const N: usize>(
     if N > 6 {
         return used.store_slice(&mut cdf[..8]);
     }
-    store_row_word::<4>(cdf, used.bitcast::<u64x2<LaneToken>>().as_array()[0]);
+    store_row_word(cdf, used.bitcast::<u64x2<LaneToken>>().as_array()[0]);
     if N == 6 {
         cdf[4] = used.as_array()[4];
     }
@@ -575,11 +575,6 @@ impl ReadPath {
     }
 }
 
-/// The entries of an `N`-ary row that its word holds, entry `i` in lane `i`: the whole row up to four entries.
-const fn word_entries<const N: usize>() -> usize {
-    if N < 4 { N + 1 } else { 4 }
-}
-
 /// The lanes of a row word that hold probabilities.
 const fn probability_lanes<const N: usize>() -> u64 {
     if N > 4 {
@@ -589,12 +584,12 @@ const fn probability_lanes<const N: usize>() -> u64 {
     }
 }
 
-/// The [`word_entries`] of a row in one word.
+/// The first four entries of a row, with entry zero in the low bits.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-fn row_word<const N: usize>(cdf: &[u16]) -> u64 {
+fn row_word(cdf: &[u16]) -> u64 {
     cdf.iter()
-        .take(word_entries::<N>())
+        .take(4)
         .enumerate()
         .fold(0, |word, (i, &entry)| word | u64::from(entry) << (16 * i))
 }
@@ -602,8 +597,8 @@ fn row_word<const N: usize>(cdf: &[u16]) -> u64 {
 /// Writes a row word back to the row.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-fn store_row_word<const N: usize>(cdf: &mut [u16], word: u64) {
-    for (i, entry) in cdf.iter_mut().take(word_entries::<N>()).enumerate() {
+fn store_row_word(cdf: &mut [u16], word: u64) {
+    for (i, entry) in cdf.iter_mut().take(4).enumerate() {
         *entry = (word >> (16 * i)) as u16;
     }
 }
@@ -1152,7 +1147,7 @@ impl<'a> SymbolDecoder<'a> {
             .unwrap_or(0)
     }
 
-    /// [`Self::read_trusted`] of a row of three to five symbols, from its first entries as `carried`, the word the previous read of the same row returned, or from memory when `None`.
+    /// [`Self::read_trusted`] of a row of three to five symbols, returning its updated first word for reuse on the next read of the same row.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     pub fn read_trusted_carried<const L: usize>(
@@ -1180,11 +1175,15 @@ impl<'a> SymbolDecoder<'a> {
         if cdf.len() <= N {
             return (0, 0);
         }
-        debug_assert!(carried.is_none_or(|word| word == row_word::<N>(cdf)));
+        debug_assert!(carried.is_none_or(|word| word == row_word(cdf)));
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if N == 4 && update && fearless_simd::Level::baseline().as_avx2().is_some() {
+            return (self.read_trusted_arity::<N>(cdf, true), row_word(cdf));
+        }
         self.ensure_buffered(15);
         let read = |decoder: &mut Self, row: &mut [u16]| match carried {
             Some(word) => decoder.read_trusted_word::<N>(row, word, update),
-            None => decoder.read_trusted_word::<N>(row, row_word::<N>(row), update),
+            None => decoder.read_trusted_word::<N>(row, row_word(row), update),
         };
         #[cfg(feature = "entropy-observation")]
         if self.observe_entropy {
@@ -1330,9 +1329,7 @@ impl<'a> SymbolDecoder<'a> {
         self.ensure_buffered(15);
         match path {
             ReadPath::Word => {
-                return self
-                    .read_trusted_word::<N>(cdf, row_word::<N>(cdf), update)
-                    .0;
+                return self.read_trusted_word::<N>(cdf, row_word(cdf), update).0;
             }
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             ReadPath::Lanes(token) => {
@@ -1408,10 +1405,10 @@ impl<'a> SymbolDecoder<'a> {
             if N <= 4 {
                 let step = u64::from(counted(0, rate)) << (16 * (N - 1));
                 let adapted = adapted.wrapping_add(step);
-                store_row_word::<N>(cdf, adapted);
+                store_row_word(cdf, adapted);
                 return (symbol, adapted);
             }
-            store_row_word::<N>(cdf, adapted);
+            store_row_word(cdf, adapted);
             if N == 6 {
                 let shrinks = symbol > 4;
                 let step = (if shrinks { fifth } else { fifth_gap }).wrapping_shr(rate);

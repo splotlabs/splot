@@ -342,12 +342,17 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
             }
         }
         if (3..=5).contains(&N) {
+            let entry = if N == 4 && update && cdf_floor() == "avx2" {
+                path.identity::<N>(update)
+            } else {
+                ("cdf.packed-word.carry".into(), KernelSource::Packed)
+            };
             for (name, ctxs) in [("repeated", &repeated), ("changing", &changing)] {
                 input.case(
                     &format!("cdf/carried-32/{N}/{name}/update={update}"),
                     name,
                     ctxs,
-                    &("cdf.packed-word.carry".into(), KernelSource::Packed),
+                    &entry,
                     false,
                     SymbolDecoder::read_trusted_carried,
                 );
