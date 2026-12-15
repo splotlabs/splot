@@ -43,15 +43,15 @@ impl MiGrid<'_> {
         pub(super) const fn new['a](base: &'a MiGridStorage, chroma: Option<&'a MiGridStorage>, base_blocks: &'a [DeblockBlock], overlay_blocks: &'a [DeblockBlock]) -> MiGrid<'a> =>
             MiGrid { base, chroma, base_blocks, overlay_blocks, facts: None };
         #[inline]
-        pub(super) fn row_cells[const PLANE: usize](&self, row: usize, cols: usize) -> Result<&[MiCell], DeblockError> => {
+        pub(super) fn row_cells[const CHROMA: bool](&self, row: usize, cols: usize) -> Result<&[MiCell], DeblockError> => {
             let uncovered = || DeblockError::UncoveredMi { row, col: 0 };
-            let (grid, cell_row) = if PLANE == 0 { (self.base, row) } else { let g = self.chroma.ok_or_else(uncovered)?; (g, row >> g.sub_y) };
+            let (grid, cell_row) = if CHROMA { let g = self.chroma.ok_or_else(uncovered)?; (g, row >> g.sub_y) } else { (self.base, row) };
             let start = cell_row.saturating_mul(grid.cell_cols);
             grid.cells.get(start..start.saturating_add(cols)).ok_or_else(uncovered)
         };
         #[inline(always)]
-        pub(super) fn record[const PLANE: usize](&self, cell: MiCell, row: usize, col: usize) -> Result<&DeblockBlock, DeblockError> =>
-            (if PLANE == 0 { self.base_blocks } else { self.overlay_blocks }).get((cell.base as usize).wrapping_sub(1)).ok_or(DeblockError::UncoveredMi { row, col });
+        pub(super) fn record[const CHROMA: bool](&self, cell: MiCell, row: usize, col: usize) -> Result<&DeblockBlock, DeblockError> =>
+            (if CHROMA { self.overlay_blocks } else { self.base_blocks }).get((cell.base as usize).wrapping_sub(1)).ok_or(DeblockError::UncoveredMi { row, col });
     }
 }
 
