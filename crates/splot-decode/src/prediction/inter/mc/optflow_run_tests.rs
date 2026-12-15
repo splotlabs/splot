@@ -211,3 +211,65 @@ test_fns! {
         }
     }
 }
+
+fn check_mixed_tip<T: ReconSample + Eq + core::fmt::Debug>(bd: BitDepth, format: PixelFormat) {
+    let refs = [13, 29].map(|s| reference::<T>(bd, format, (WIDTH, HEIGHT), s));
+    let rect = McBlockRect::from_luma_rect(0, 0, WIDTH, HEIGHT);
+    let zero = [MotionVector::ZERO; 2];
+    let block = comp_block(
+        &refs,
+        rect,
+        zero,
+        InterpolationFilter::EightTapSharp,
+        CompoundBlend::average_with_implicit_mask(true),
+    )
+    .with_optflow_distances(Some([1, -1]))
+    .with_optflow_sad_threshold(Some(16_384))
+    .with_refinemv(true)
+    .with_refinemv_search(false)
+    .into_compound()
+    .unwrap();
+    let mut units = TipUnits::default();
+    let mut candidates = vec![zero; WIDTH * HEIGHT / 64];
+    candidates[9] = [mv(0, -16), mv(0, 16)];
+    candidates[14] = [mv(3, -1), mv(-3, 1)];
+    for border in [false, true] {
+        if border {
+            candidates[7] = [mv(0, -64), mv(0, 64)];
+            candidates[16] = [mv(3, -1), mv(-3, 1)];
+            candidates[31] = [mv(-7, 1), mv(7, -1)];
+        }
+        let grid = (WIDTH / 8, 8);
+        let offset = ByteOffset::new(0);
+        let mut dense = workspace_for::<T>(bd, format, WIDTH, HEIGHT);
+        let mut sparse = workspace_for::<T>(bd, format, WIDTH, HEIGHT);
+        crate::test_support::with_auto_backend!(b => {
+            let sink = CurrentFrameSurface::Frame(&mut sparse);
+            refine_tip_units(b, &sink, &block, &candidates, &mut units, grid, offset).unwrap();
+            assert!(units.fullpel_runs && !units.row_changes().is_empty());
+            for (merge, ws) in [(true, &mut sparse), (false, &mut dense)] {
+                units.fullpel_runs = merge;
+                let mut sink = CurrentFrameSurface::Frame(ws);
+                predict_tip_units(b, &mut sink, &block, &mut candidates, &mut units, grid, offset).unwrap();
+            }
+        });
+        for (plane, ..) in super::super::mc_planes(format) {
+            assert_eq!(
+                sparse.samples(plane).unwrap(),
+                dense.samples(plane).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_tip_blocks_match_individual_cells_on_every_plane() {
+    for format in [
+        PixelFormat::Yuv420,
+        PixelFormat::Yuv422,
+        PixelFormat::Yuv444,
+    ] {
+        check_mixed_tip::<u8>(BitDepth::Eight, format);
+        check_mixed_tip::<u16>(BitDepth::Ten, format);
+    }
+}

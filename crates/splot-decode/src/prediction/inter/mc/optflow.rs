@@ -360,6 +360,7 @@ pub(super) struct MotionGridPass<'a, 'b, T: ReconSample> {
     pub(super) info: DecodedFrameInfo,
     pub(super) block: &'a CompoundMcBlock<'b, T>,
     pub(super) cells: &'a [MotionCell],
+    changes: &'a [u32],
     pub(super) candidates: &'a [[MotionVector; 2]],
     pub(super) columns: usize,
     pub(super) fullpel_runs: bool,
@@ -577,9 +578,16 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let weights = (self.check_uniform, self.cwp_weight, frame);
         let fullpel = (bit_depth, self.block.interp, subblock_area);
         let views = [Some(&prediction.views), second.as_ref()];
+        let sparse = TIP && !RUNS && W == H && W <= 8 && !self.changes.is_empty();
+        let base = if sparse {
+            self.cells.first().map_or(&[][..], core::slice::from_ref)
+        } else {
+            self.cells
+        };
+        let mut filled = false;
         if self.fullpel_runs
             && let Some([params0, params1]) =
-                uniform_fullpel_params(&prediction, self.cells, refine, sub, fullpel, weights)
+                uniform_fullpel_params(&prediction, base, refine, sub, fullpel, weights)
         {
             let whole = |v: Option<&[PlaneSlice<'_, T>; 2]>, (out, s): &mut (&mut [T], usize)| {
                 v.map_or(Ok(true), |v| {
@@ -597,7 +605,10 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             };
             let [first, second] = &mut outputs;
             if whole(views[0], first)? && whole(views[1], second)? {
-                return Ok(());
+                if !sparse {
+                    return Ok(());
+                }
+                filled = true;
             }
         }
         let GridProgram {
@@ -626,6 +637,34 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             program.clear();
             Ok(())
         };
+        if TIP && !RUNS && W == H && W <= 8 && filled {
+            let accepted = self.changes.iter().enumerate().all(|(y, &mask)| {
+                let mut pending = mask;
+                while pending != 0 {
+                    let x = pending.trailing_zeros() as usize;
+                    pending &= pending - 1;
+                    let index = y * self.columns + x;
+                    let (row, col) = (y * H, x * W);
+                    let (placements, uniform) = unscaled_cell_placements(
+                        &prediction,
+                        self.cells[index],
+                        self.candidates[index],
+                        [col, row, W, H],
+                        sub,
+                        self.check_uniform,
+                        frame,
+                    );
+                    if !uniform || !program.push([row, col], placements) {
+                        return false;
+                    }
+                }
+                true
+            });
+            if accepted {
+                return run(program, &mut outputs, pred, intermediate);
+            }
+            program.clear();
+        }
         let origin = [prediction.plane_x, prediction.plane_y].map(|v| (v as i32) << 4);
         let mut bounds = prediction.scalings.map(|s| [0, 0, s.last_x, s.last_y]);
         let (runs, luma, columns) = (RUNS && self.fullpel_runs, views[1].is_none(), self.columns);
