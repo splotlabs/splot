@@ -8869,7 +8869,7 @@ module = "xtask/src/source_lines.rs"
 change_id = "validator-source-line-budget"
 owner = "automation"
 risk = "low"
-notes = "`check-source-lines` warns above 1000 physical Rust source lines and fails above 2500. It runs in local and GitHub CI."
+notes = "`check-source-lines` warns above 1000 physical Rust source lines, fails above 2500, enforces per-crate Prod/Test LOC budgets (`tools/loc/budget.toml`) and structural anti-slop lints, and emits an optional `--base` PR LOC delta summary. It runs in local and GitHub CI."
 
 [feature.status]
 mapped = "done"

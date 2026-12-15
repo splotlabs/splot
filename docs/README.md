@@ -53,21 +53,8 @@ baseline x86-64.
 
 ## Crates
 
-```text
-crates/splot-core      AV2 bitstream model and parsers
-crates/splot-parallel  approved concurrency primitives
-crates/splot-tables    generated AV2 § 9 tables
-crates/splot-recon     reconstruction primitives and frame storage
-crates/splot-decode    decode planning, streaming decoder, runtime output
-crates/splot-validate  parser-driven conformance diagnostics
-crates/splot-encode    encoder API, Y4M reader, IVF writer
-crates/splot-cli       thin `splot` binary
-crates/splot-capi      C ABI of the streaming decoder
-xtask                  repository automation
-fuzz                   cargo-fuzz targets outside the workspace
-```
-
-`cargo xtask check-dependency-direction` enforces the dependency direction.
+See [AGENTS.md](../AGENTS.md#project-and-crate-boundaries) for the crate map,
+crate-level `AGENTS.md` guides, and dependency rules (`cargo xtask check-dependency-direction`).
 
 ## Gate
 
@@ -75,11 +62,12 @@ fuzz                   cargo-fuzz targets outside the workspace
 cargo xtask ci
 ```
 
-It runs formatting, clippy, tests, doctests, rustdoc, optional external tool
-checks, dependency and concurrency policy, spec mirror integrity, diagnostic
-registry drift, the duplicate-code budget and the documentation budget.
-`cargo xtask ci --fast` keeps formatting, clippy and the repo checks and skips
-tests, rustdoc, external tools and the C ABI example, which GitHub CI runs.
+It runs formatting, clippy, tests, doctests, rustdoc, external checks, crate
+dependency/concurrency/zero-copy/SIMD policies, spec mirror integrity,
+diagnostic registry drift, per-crate LOC and structural budgets, duplicate-code
+budgets, and the documentation budget. `cargo xtask ci --fast` runs formatting,
+clippy, and all repo checks while skipping full tests, rustdoc, external tools,
+and the C ABI example.
 
 ## Release Splot
 
@@ -184,6 +172,5 @@ Generated markdown status reports are not committed. Render them on demand:
 cargo xtask feature-status
 cargo xtask spec-coverage
 cargo xtask decoder-support
-cargo xtask decoder-conformance-coverage
 cargo xtask decoder-fixtures coverage
 ```

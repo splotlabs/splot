@@ -3,8 +3,8 @@
 
 # Ratchet down when durable docs shrink. Deleted process/assistant markdown must
 # stay deleted; git history is the archive.
-max_manual_markdown_files = 14
-max_manual_markdown_lines = 1800
+max_manual_markdown_files = 15
+max_manual_markdown_lines = 1722
 
 exclude = [
   "docs/spec/av2/1.0.0/**",
@@ -20,6 +20,10 @@ exclude = [
 allowed_manual_docs = [
   "readme.md",
   "agents.md",
+  "crates/splot-core/agents.md",
+  "crates/splot-recon/agents.md",
+  "crates/splot-decode/agents.md",
+  "crates/splot-validate/agents.md",
   "claude.md",
   ".github/PULL_REQUEST_TEMPLATE.md",
   ".github/copilot-instructions.md",

@@ -118,8 +118,11 @@ enum Task {
     },
     /// Verify every tracked `.rs` file starts with the SPDX license header.
     CheckLicenseHeaders,
-    /// Verify Rust source files stay within the repository source-line budget.
-    CheckSourceLines,
+    /// Verify Rust source files stay within file, per-crate LOC, and structural anti-slop budgets.
+    CheckSourceLines {
+        #[arg(long, value_name = "REV")]
+        base: Option<String>,
+    },
     /// Verify implementation comments stay within the repository comment budget.
     CheckCommentDensity,
     /// Verify tracked source comments carry no banned AI-slop phrase.
@@ -248,7 +251,7 @@ fn main() -> Result<()> {
         }
         Task::ReleaseInputs { check } => release_inputs::run(&r()?, check),
         Task::CheckLicenseHeaders => check_license_headers(&r()?),
-        Task::CheckSourceLines => source_lines::check_source_lines(&r()?),
+        Task::CheckSourceLines { base } => source_lines::check_source_lines(&r()?, base.as_deref()),
         Task::CheckCommentDensity => comment_density::check_comment_density(&r()?),
         Task::CheckAiSlop => ai_slop::check_ai_slop(&r()?),
         Task::CheckDependencyDirection => check_dependency_direction(&r()?),
@@ -374,7 +377,7 @@ fn run_checks(fast: bool, exclude_tests: &[String]) -> Result<()> {
     let checks: &[fn(&Path) -> Result<()>] = &[
         |r| release_inputs::run(r, true),
         check_license_headers,
-        source_lines::check_source_lines,
+        |r| source_lines::check_source_lines(r, None),
         comment_density::check_comment_density,
         ai_slop::check_ai_slop,
         check_dependency_direction,
