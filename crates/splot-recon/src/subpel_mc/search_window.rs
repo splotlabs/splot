@@ -730,7 +730,8 @@ pub(super) mod avx2 {
 }
 
 pub(super) mod generic {
-    use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u16x16, u64x2};
+    use crate::BitDepth;
+    use fearless_simd::{Simd, i16x8, i16x16, prelude::*, u8x16, u16x8, u16x16, u64x2};
 
     const fn taps(first: usize, base: usize, m: usize, right: bool) -> [u8; 16] {
         let mut out = [0u8; 16];
@@ -899,7 +900,7 @@ pub(super) mod generic {
                 super::neon::add_abs_diff_u16(neon, acc.to_array(), x.to_array(), y.to_array());
             return u16x8::load_array(acc.simd, sum);
         }
-        acc + (x.max(y) - x.min(y))
+        acc + (x - y).bitcast::<i16x8<S>>().abs().bitcast::<u16x8<S>>()
     }
 
     #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
@@ -910,7 +911,51 @@ pub(super) mod generic {
             let ((acc0, acc1), (x0, x1), (y0, y1)) = (acc.split(), x.split(), y.split());
             return add_abs_diff_u16x8(acc0, x0, y0).combine(add_abs_diff_u16x8(acc1, x1, y1));
         }
-        acc + (x.max(y) - x.min(y))
+        acc + (x - y).bitcast::<i16x16<S>>().abs().bitcast::<u16x16<S>>()
+    }
+
+    #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
+    #[inline(always)]
+    fn sad_u16<S: Simd, const STRIDE: usize, const SAD_H: usize, const AREA: usize>(
+        simd: S,
+        [first, second]: [&[u16; AREA]; 2],
+        (dy, dx): (i32, i32),
+    ) -> u32 {
+        let span = const {
+            assert!(
+                3 * SAD_H.div_ceil(2) * BitDepth::Ten.max_sample() as usize <= i16::MAX as usize
+            );
+            let last_load_end = if STRIDE == 16 { 16 } else { 20 };
+            let span = (SAD_H - 2) * STRIDE + last_load_end;
+
+            assert!(4 * STRIDE + 4 + span <= AREA);
+            span
+        };
+        let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
+        let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
+        let (a, b) = (start(dy, dx), start(-dy, -dx));
+        let (a, b) = (&first[a..a + span], &second[b..b + span]);
+        let mut head = u16x16::splat(simd, 0);
+        let mut tail = u16x8::splat(simd, 0);
+        for row in (0..SAD_H).step_by(2) {
+            let at = row * STRIDE;
+            let x = u16x16::from_slice(simd, &a[at..at + 16]);
+            let y = u16x16::from_slice(simd, &b[at..at + 16]);
+            head = add_abs_diff_u16x16(head, x, y);
+            if STRIDE == 24 {
+                let x = u16x8::from_slice(simd, &a[at + 12..at + 20]);
+                let y = u16x8::from_slice(simd, &b[at + 12..at + 20]);
+                tail = add_abs_diff_u16x8(tail, x, y);
+            }
+        }
+
+        let (lo, mut hi) = head.split();
+        if STRIDE == 16 {
+            hi &= !high;
+        }
+
+        let sum = (lo + hi + (tail & high)).bitcast::<i16x8<S>>();
+        sum.pairwise_dot_product(i16x8::splat(simd, 1)).reduce_sum() as u32
     }
 
     #[inline]
@@ -931,45 +976,9 @@ pub(super) mod generic {
             return (0, 0);
         };
         let width = STRIDE - 4;
-        let span = const {
-            let last_load_end = if STRIDE == 16 { 16 } else { 20 };
-            let span = (SAD_H - 2) * STRIDE + last_load_end;
-
-            assert!(4 * STRIDE + 4 + span <= AREA);
-            span
-        };
-        let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
         let sad = {
             #[inline(always)]
-            |(dy, dx): (i32, i32)| -> u32 {
-                let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
-                let (a, b) = (start(dy, dx), start(-dy, -dx));
-                let (a, b) = (&first[a..a + span], &second[b..b + span]);
-                let mut head = u16x16::splat(simd, 0);
-                let mut tail = u16x8::splat(simd, 0);
-                for row in (0..SAD_H).step_by(2) {
-                    let at = row * STRIDE;
-                    let x = u16x16::from_slice(simd, &a[at..at + 16]);
-                    let y = u16x16::from_slice(simd, &b[at..at + 16]);
-                    head = add_abs_diff_u16x16(head, x, y);
-                    if STRIDE == 24 {
-                        let x = u16x8::from_slice(simd, &a[at + 12..at + 20]);
-                        let y = u16x8::from_slice(simd, &b[at + 12..at + 20]);
-                        tail = add_abs_diff_u16x8(tail, x, y);
-                    }
-                }
-
-                let (lo, mut hi) = head.split();
-                if STRIDE == 16 {
-                    hi &= !high;
-                }
-                let mut total = fearless_simd::u32x4::splat(simd, 0);
-                for lanes in [lo, hi, tail & high] {
-                    let (lo, hi) = lanes.widen();
-                    total = total + lo + hi;
-                }
-                total.reduce_sum() >> shift
-            }
+            |offset| sad_u16::<S, STRIDE, SAD_H, AREA>(simd, [first, second], offset) >> shift
         };
         super::best_offset(
             #[inline(always)]
@@ -996,6 +1005,28 @@ pub(super) mod generic {
             u64x2::simd_from(t, _mm_sad_epu8(a.into(), b.into())).to_array()
         }
     );
+
+    #[expect(
+        clippy::inline_always,
+        reason = "keep the centre SAD in the caller's SIMD scope"
+    )]
+    #[inline(always)]
+    pub(in crate::subpel_mc) fn centre_sad<
+        S: Simd,
+        const STRIDE: usize,
+        const SAD_H: usize,
+        const AREA: usize,
+    >(
+        simd: S,
+        [first, second]: [&[u16]; 2],
+    ) -> Option<u32> {
+        let (first, second) = (first.first_chunk::<AREA>()?, second.first_chunk::<AREA>()?);
+        Some(sad_u16::<S, STRIDE, SAD_H, AREA>(
+            simd,
+            [first, second],
+            (0, 0),
+        ))
+    }
 
     #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
     #[inline(always)]
