@@ -1056,6 +1056,36 @@ fn every_mrl_line_round_trips() {
     }
 }
 
+#[test]
+fn cctx_rejects_repeated_or_reversed_indices_before_reconstruction() {
+    let mut case = Case::new(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    case.tools.cctx = true;
+    let (seq, core) = headers(case.tools);
+    let mut syntax = IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let leaf = syntax.leaf(root).unwrap();
+    let blocks = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap();
+    let u = blocks.iter().position(|tx| tx.plane == 1).unwrap();
+    let v = chroma_partner(&blocks, &blocks[u]).unwrap();
+    let coded = TransformBlock {
+        cctx: 1,
+        ..blocks[u]
+    };
+    let mut levels = vec![0; coefficient_scan(&coded).unwrap().len()];
+    levels[..2].fill(1);
+    for indices in [[u, u], [v, u], [v, v]] {
+        assert!(
+            syntax
+                .reconstruct_cctx_pair(indices, &coded, [&levels; 2])
+                .is_err()
+        );
+    }
+    syntax
+        .reconstruct_cctx_pair([u, v], &coded, [&levels; 2])
+        .unwrap();
+}
+
 /// Random CCTX rotations of chroma pairs decode to the encoder recon in every
 /// chroma format: the facade writes `cctx_type` and reconstructs each pair
 /// with the decoder's cross-chroma transform.
