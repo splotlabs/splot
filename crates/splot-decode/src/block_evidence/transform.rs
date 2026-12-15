@@ -154,8 +154,7 @@ impl DecodedTransformUnit<'_> {
                 tx_type,
                 block.use_tcq,
                 ctx.bit_depth,
-            )
-            .map_err(unavail)?;
+            );
             let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
                 .map_err(unavail)?
                 .backend();

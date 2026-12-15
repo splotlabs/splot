@@ -35,31 +35,6 @@ fn check_fused<T: ReconSample + PartialEq + core::fmt::Debug>(
         assert!(tbl.add_with(be, coeffs, (fl, bd), &mut dst, st, &mut scr) && dst == *exp);
         let mut dst = copy_slice(&pred[..exact]);
         assert!(tbl.add_with(be, coeffs, (fl, bd), &mut dst, st, &mut scr) && dst == exp[..exact]);
-        let mut dst = vec![T::default(); pred.len()];
-        assert!(tbl.add_onto_with(be, blk, coeffs, (fl, bd), &mut dst, st, &mut scr));
-        assert!(
-            dst.chunks(st)
-                .zip(exp.chunks(st))
-                .all(|(got, wv)| got[..bw] == wv[..bw])
-        );
-    }
-    if bd == BitDepth::Ten {
-        let mut hi = copy_slice(blk);
-        if let Some(last) = hi.last_mut() {
-            *last = T::try_from_u16(1024).unwrap();
-        }
-        let mut dst = copy_slice(pred);
-        assert!(
-            !tbl.add_onto_with(
-                be,
-                &hi,
-                inputs[0].0,
-                (inputs[0].1, bd),
-                &mut dst,
-                st,
-                &mut scr
-            ) && dst == *pred
-        );
     }
 }
 

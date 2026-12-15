@@ -65,16 +65,9 @@ pub mod reconstruct;
 
 pub(crate) use cctx::add_cctx_pair_residual_in_place_with;
 #[cfg(test)]
-pub(crate) use cctx::reconstruct_general_intra_chroma_cctx_pair_with_predictions;
+pub(crate) use cctx::reconstruct_cctx_pair_with;
 pub use luma_transform_partition::{LumaTransformPartitionContext, LumaTransformPartitionUnits};
-#[cfg(test)]
-pub(crate) use reconstruct::reconstruct_general_intra_coeff_block_rect_with_prediction_into;
-pub(crate) use reconstruct::{
-    add_general_intra_coeff_block_residual_in_place_with,
-    reconstruct_general_intra_coeff_block_rect_into_frame_with,
-    reconstruct_general_intra_coeff_block_rect_with_prediction_into_with,
-    reconstruct_inter_coeff_block_residual_rect_into_with,
-};
+pub(crate) use reconstruct::{BlockTarget, add_coeff_block_residual_with};
 
 type Res<T> = Result<T, GeneralIntraResidualError>;
 use GeneralIntraResidualError as E;
@@ -275,7 +268,7 @@ impl Drop for FrameUserQmScope {
 crate_getters! {
     const fn plane_index(plane: PlaneId) -> usize => match plane { PlaneId::Y => 0, PlaneId::U => 1, PlaneId::V => 2 };
     #[cfg(feature = "block-evidence")]
-    pub fn evidence_dequant_params(qindex: u32, plane: PlaneId, (w, h): (usize, usize), tx: usize, use_tcq: bool, bd: BitDepth) -> Res<DequantBlockParams> => reconstruct::reconstruct_block_setup((w * h, qindex, plane, bd), (w.ilog2(), h.ilog2(), tx), (use_tcq, false, false, None)).map(|s| s.params);
+    pub fn evidence_dequant_params(qindex: u32, plane: PlaneId, (w, h): (usize, usize), tx: usize, use_tcq: bool, bd: BitDepth) -> DequantBlockParams => reconstruct::reconstruct_block_setup((qindex, plane, bd), (w.ilog2(), h.ilog2(), tx), (use_tcq, false, false, None)).params;
     pub fn luma_partition_record_fills_block(fills: bool, count: usize, rec: LumaTransformPartitionRecord, sx: usize, sy: usize) -> bool => fills && count == 1 && rec.x == sx && rec.y == sy;
     pub fn luma_transform_record_starts_in_frame(rec: &LumaTransformPartitionRecord, fw: usize, fh: usize) -> bool => rec.x < fw && rec.y < fh;
     pub fn luma_transform_records_for_partition(sx: usize, sy: usize, tx: usize, part: LumaTxPartition) -> Res<LumaTransformPartitionUnits> => LumaTransformPartitionUnits::new(sx & !(MI_SIZE - 1), sy & !(MI_SIZE - 1), tx, part);
@@ -1420,10 +1413,10 @@ pub fn block_recon_params(
         FrameQmSegmentScope::install(seg_id),
     );
     let setup = reconstruct::reconstruct_block_setup(
-        ((1usize << lw) << lh, qindex, plane_id, bit_depth),
+        (qindex, plane_id, bit_depth),
         (lw, lh, tx),
         (use_tcq, use_ddt, false, None),
-    )?;
+    );
     let transform = setup.transform()?;
     Ok((setup.params, transform))
 }

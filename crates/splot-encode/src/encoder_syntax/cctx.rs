@@ -10,7 +10,7 @@ use super::{
     tx_log2,
 };
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
-use splot_decode::codec_shared::tile_payload::general_intra_residual::cctx::reconstruct_general_intra_chroma_cctx_pair_into_with;
+use splot_decode::codec_shared::tile_payload::general_intra_residual::cctx::reconstruct_cctx_pair_with;
 use splot_decode::codec_shared::tile_payload::general_intra_residual::{
     CoeffBlock, LumaCoeffBlock, is_cctx_geometry_allowed,
 };
@@ -80,26 +80,21 @@ impl IntraTileSyntax {
         };
         let u_block = block(u, levels[0], Some(u.cctx))?;
         let v_block = block(v, levels[1], None)?;
-        let (log2_w, log2_h) = tx_log2(u.tx_size)?;
-        let (mut u_out, mut v_out) = (Vec::new(), Vec::new());
         let _quant = self.tools.quant_scopes(usize::from(self.leaf_segment()));
-        reconstruct_general_intra_chroma_cctx_pair_into_with(
+        reconstruct_cctx_pair_with(
             self.backend,
-            CoeffBlock::new(&u_block, levels[0]).map_err(rule("CCTX block"))?,
-            predictions[0],
-            CoeffBlock::new(&v_block, levels[1]).map_err(rule("CCTX block"))?,
-            predictions[1],
+            [
+                CoeffBlock::new(&u_block, levels[0]).map_err(rule("CCTX block"))?,
+                CoeffBlock::new(&v_block, levels[1]).map_err(rule("CCTX block"))?,
+            ],
+            predictions,
             self.tools.qindex,
-            log2_w,
-            log2_h,
+            tx_log2(u.tx_size)?,
             u.cctx.into(),
             false,
             self.tools.bit_depth,
-            &mut u_out,
-            &mut v_out,
         )
-        .map_err(rule("CCTX reconstruction"))?;
-        Ok([u_out, v_out])
+        .map_err(rule("CCTX reconstruction"))
     }
 
     /// Records whether the chroma of `leaf` may code CCTX (§ 5.20.7.27

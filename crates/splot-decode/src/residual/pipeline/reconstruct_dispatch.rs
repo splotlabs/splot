@@ -7,11 +7,12 @@ use splot_core::simd::SimdBackend;
 use splot_recon::{CurrentFrameWorkspace, IntraCardinalDirection, PlaneId, ReconSample};
 
 use crate::bitstream::tile_payload::{
-    CoeffBlock, GeneralIntraResidualError, LumaTransformTypeContext, TileBlockDecodedState,
+    BlockTarget, CoeffBlock, GeneralIntraResidualError, LumaTransformTypeContext,
+    TileBlockDecodedState,
 };
 use crate::pipeline::general_intra::{MRL_INDEX_TO_DELTA, wide_angle_mapped_p_angle};
 use crate::pipeline::reconstruct::{
-    IbpSecondary, IntraEdgeAvailability as EdgeAvail, IntraTarget, OneSidedEdgeFilter, OneSidedMrl,
+    IbpSecondary, IntraEdgeAvailability as EdgeAvail, OneSidedEdgeFilter, OneSidedMrl,
     reconstruct_cardinal_block, reconstruct_cardinal_mrl_luma_block, reconstruct_dc_block,
     reconstruct_general_intra_chroma_block_into, reconstruct_general_intra_chroma_cfl_into,
     reconstruct_luma_dip_block, reconstruct_luma_palette_block, reconstruct_middle_block,
@@ -84,7 +85,7 @@ impl ResidualPlanePlan {
             let (width, height) = (1u32 << lw, 1u32 << lh);
             let apply_ibp = ctx.intra_edge.enable_ibp && !(width == 4 && height == 4);
             let bit_depth = ctx.workspace.info().bit_depth();
-            let mk_tgt = |pid| IntraTarget::from_log2(pid, (px, py), (lw, lh), ctx.qindex, bit_depth);
+            let mk_tgt = |pid| BlockTarget::from_log2(pid, (px, py), (lw, lh), ctx.qindex, bit_depth);
             let luma_tgt = |tcq, lctx| mk_tgt(PlaneId::Y).map(|t| t.with_luma(tcq, lctx));
             let mrl_of = |mp: LumaMrlPlan| OneSidedMrl { mrl_index: usize::from(mp.mrl_index), above_mrl_index: usize::from(mp.above_mrl_index), secondary_mrl: mp.secondary_mrl };
             let avail = |nb: NeighbourAvailability| EdgeAvail::new(nb.has_above(), nb.has_left());

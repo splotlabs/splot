@@ -248,7 +248,6 @@ impl<'a, T: ReconSample> IntraBlockFrame<'a, T> {
 mod tests {
     use super::*;
     use crate::intra_ibp_dc_oracle::spec_dc;
-    use crate::reconstruct::reconstruct_add_residual_with;
     use crate::{DecodedFrameInfo, OutputIndex, PixelFormat, PlaneSize};
 
     fn ws<T: ReconSample>(bd: BitDepth, w: usize, h: usize, fill: T) -> CurrentFrameWorkspace<T> {
@@ -270,34 +269,24 @@ mod tests {
     fn rejected_inputs_leave_the_plane_unchanged() {
         let (be, sz) = (crate::test_backend(), blk(2, 2));
         let mut w = ws::<u16>(BitDepth::Ten, 16, 16, 5);
-        let add = |w: &mut CurrentFrameWorkspace<u16>, x, y, s, p: &[u16], r: &[i32]| {
-            w.with_rect_block_rows_mut(PlaneId::Y, x, y, s, |rows| {
-                rows.add_block_residual_with(be, BitDepth::Ten, p, r)
-            })
+        for (x, y, samples) in [(20, 20, &[0; 16][..]), (4, 4, &[0; 8]), (4, 4, &[2000; 16])] {
+            assert!(
+                w.write_rect_block_with(be, PlaneId::Y, x, y, sz, samples)
+                    .is_err()
+            );
+        }
+        let write = |r: &mut PlaneMut<'_, u16>| {
+            r.samples_mut().fill(9);
+            Ok::<_, ReconError>(())
         };
         assert!(matches!(
-            add(&mut w, 20, 20, sz, &[0; 16], &[1; 16]),
+            w.with_rect_block_rows_mut(PlaneId::Y, 20, 20, sz, write),
             Err(ReconError::WorkspaceRectOutOfBounds { .. })
         ));
-        assert!(matches!(
-            add(&mut w, 4, 4, sz, &[0; 8], &[1; 8]),
-            Err(ReconError::BufferLengthMismatch {
-                expected: 16,
-                actual: 8
-            })
-        ));
-        assert!(matches!(
-            add(&mut w, 4, 4, sz, &[2000; 16], &[1; 16]),
-            Err(ReconError::SampleValueUnsupportedStorage {
-                sample_type: "prediction",
-                value: 2000,
-                max: 1023
-            })
-        ));
-        assert!(
-            add(&mut w, 12, 12, blk(3, 3), &[0; 64], &[100; 64])
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            w.with_rect_block_rows_mut(PlaneId::Y, 12, 12, blk(3, 3), write)
+                .unwrap(),
+            None
         );
         assert!(
             w.plane(PlaneId::Y)
@@ -316,29 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn write_through_and_intra_block_frame_match_spec() {
-        fn check_wt<T: ReconSample + core::fmt::Debug + PartialEq>(
-            bd: BitDepth,
-            sz: IntraRectBlockSize,
-            pred: &[T],
-            res: &[i32],
-        ) {
-            let (be, fw, fh) = (crate::test_backend(), 64 + sz.width(), 128 + sz.height());
-            let mut exp = vec![T::default(); pred.len()];
-            reconstruct_add_residual_with(be, pred, res, bd, &mut exp).unwrap();
-            let (mut want, mut got) = (ws(bd, fw, fh, T::default()), ws(bd, fw, fh, T::default()));
-            want.write_rect_block_with(be, PlaneId::Y, 64, 128, sz, &exp)
-                .unwrap();
-            got.with_rect_block_rows_mut(PlaneId::Y, 64, 128, sz, |r| {
-                r.add_block_residual_with(be, bd, pred, res)
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                got.plane(PlaneId::Y).unwrap().samples(),
-                want.plane(PlaneId::Y).unwrap().samples()
-            );
-        }
+    fn intra_block_frame_matches_spec() {
         fn check_dc<T: ReconSample>(bd: BitDepth, st: &mut u64) {
             let (span, mut w) = (u64::from(bd.max_sample()) + 1, ws(bd, 72, 72, T::default()));
             for i in 0..72 * 72 {
@@ -388,32 +355,6 @@ mod tests {
             }
         }
         let mut st = 0x2f6e_2b1c_9d4a_1357u64;
-        for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 5), (5, 5), (6, 4), (6, 6)] {
-            let (sz, n) = (blk(lw, lh), blk(lw, lh).sample_count());
-            let res: Vec<i32> = (0..n)
-                .map(|i| {
-                    [i32::MAX, i32::MIN]
-                        .get(i % 8)
-                        .copied()
-                        .unwrap_or((crate::lcg_next(&mut st) as i32) - (1 << 20))
-                })
-                .collect();
-            let wide: Vec<u16> = (0..n)
-                .map(|i| match i % 4 {
-                    0 => 0,
-                    1 => 1023,
-                    2 => 1023 * u16::from(i & 4 != 0),
-                    _ => (crate::lcg_next(&mut st) % 1024) as u16,
-                })
-                .collect();
-            check_wt(BitDepth::Ten, sz, &wide, &res);
-            check_wt(
-                BitDepth::Eight,
-                sz,
-                &wide.iter().map(|&s| s as u8).collect::<Vec<_>>(),
-                &res,
-            );
-        }
         check_dc::<u8>(BitDepth::Eight, &mut st);
         check_dc::<u16>(BitDepth::Ten, &mut st);
     }
