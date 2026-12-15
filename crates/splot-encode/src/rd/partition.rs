@@ -267,6 +267,40 @@ pub(crate) struct Levels {
 }
 
 impl Levels {
+    /// Allocates empty level and optional depth-floor grids for `(left, top, side)`.
+    fn new((left, top, side): (usize, usize, usize), window: u8, has_floor: bool) -> Self {
+        let stride = side / 8;
+        Self {
+            origin: (left, top),
+            stride,
+            cells: vec![0; stride * stride],
+            floors: if has_floor {
+                vec![0; stride * stride]
+            } else {
+                Vec::new()
+            },
+            window,
+        }
+    }
+
+    /// Writes the square `(x, y, s)` into its covered 8x8 cells and optional floor.
+    fn fill_square(&mut self, (x, y, s): (usize, usize, usize), floored: bool) {
+        let level = 2 * s.ilog2() as u8;
+        for row in (y - self.origin.1) / 8..(y - self.origin.1 + s) / 8 {
+            for col in (x - self.origin.0) / 8..(x - self.origin.0 + s) / 8 {
+                let idx = row * self.stride + col;
+                self.cells[idx] = level;
+                if floored {
+                    self.floors[idx] = level;
+                }
+            }
+        }
+        #[cfg(test)]
+        if floored {
+            DEPTH_FLOORS.set(DEPTH_FLOORS.get() + 1);
+        }
+    }
+
     /// Cell column and row ranges covered by a block at `(x, y)` of log2 size
     /// `(w, h)`; `None` when the block starts before the grid origin.
     fn cell_range(
@@ -283,13 +317,9 @@ impl Levels {
         ))
     }
 
-    /// Whether a block at `origin` of luma log2 size `(w, h)` may code
-    /// `NONE` (`children` is `None`), or a split whose largest child has
-    /// level `children`; a block over no cell may code any.
-    fn allows(&self, origin: (usize, usize), (w, h): (u32, u32), children: Option<u8>) -> bool {
-        let Some((cols, rows)) = self.cell_range(origin, (w, h)) else {
-            return true;
-        };
+    /// Minimum and maximum cell levels covered by a block at `origin` of log2 size `size`.
+    fn cell_bounds(&self, origin: (usize, usize), size: (u32, u32)) -> Option<(u8, u8)> {
+        let (cols, rows) = self.cell_range(origin, size)?;
         let mut range: Option<(u8, u8)> = None;
         for row in rows {
             for col in cols.clone() {
@@ -298,7 +328,14 @@ impl Levels {
                     Some(range.map_or((level, level), |(lo, hi)| (lo.min(level), hi.max(level))));
             }
         }
-        let Some((lo, hi)) = range else {
+        range
+    }
+
+    /// Whether a block at `origin` of luma log2 size `(w, h)` may code
+    /// `NONE` (`children` is `None`), or a split whose largest child has
+    /// level `children`; a block over no cell may code any.
+    fn allows(&self, origin: (usize, usize), (w, h): (u32, u32), children: Option<u8>) -> bool {
+        let Some((lo, hi)) = self.cell_bounds(origin, (w, h)) else {
             return true;
         };
         let level = (w + h) as u8;
@@ -463,40 +500,45 @@ fn search<S: PartitionSearch>(
         return Ok(Some((tree, luma_cost + chroma_cost)));
     }
     let mut candidates = candidates(coder, node, preset, extended)?;
+    let fast_part = preset.fast_partition.at(coder.context());
     if let Some(levels) = levels {
-        let (origin, size) = (coder.origin(node), coder.block_log2(node)?);
-        let mut allowed_mask = 0u32;
-        for (i, (partition, children)) in candidates.iter().enumerate() {
-            let mut largest = None;
-            let mut fits_floor = true;
-            for &child in children {
-                let child_size = coder.block_log2(child)?;
-                largest = largest.max(Some((child_size.0 + child_size.1) as u8));
-                if fits_floor && coder.in_frame(child) {
-                    fits_floor = levels.allows_floor(coder.origin(child), child_size);
+        let direct = fast_part >= 2
+            && filter_fast_candidates(coder, node, levels, fast_part, &mut candidates)?;
+        if !direct {
+            let (origin, size) = (coder.origin(node), coder.block_log2(node)?);
+            let mut allowed_mask = 0u32;
+            for (i, (partition, children)) in candidates.iter().enumerate() {
+                let mut largest = None;
+                let mut fits_floor = true;
+                for &child in children {
+                    let child_size = coder.block_log2(child)?;
+                    largest = largest.max(Some((child_size.0 + child_size.1) as u8));
+                    if fits_floor && coder.in_frame(child) {
+                        fits_floor = levels.allows_floor(coder.origin(child), child_size);
+                    }
+                }
+                if fits_floor
+                    && levels.allows(
+                        origin,
+                        size,
+                        largest.filter(|_| *partition != Partition::None),
+                    )
+                {
+                    allowed_mask |= 1u32 << i;
                 }
             }
-            if fits_floor
-                && levels.allows(
-                    origin,
-                    size,
-                    largest.filter(|_| *partition != Partition::None),
-                )
-            {
-                allowed_mask |= 1u32 << i;
+            if allowed_mask == 0 {
+                if candidates.iter().any(|&(p, _)| p == Partition::None) {
+                    candidates.retain(|&(p, _)| p == Partition::None);
+                }
+            } else if allowed_mask != (1u32 << candidates.len()) - 1 {
+                let mut idx = 0usize;
+                candidates.retain(|_| {
+                    let keep = (allowed_mask & (1u32 << idx)) != 0;
+                    idx += 1;
+                    keep
+                });
             }
-        }
-        if allowed_mask == 0 {
-            if candidates.iter().any(|&(p, _)| p == Partition::None) {
-                candidates.retain(|&(p, _)| p == Partition::None);
-            }
-        } else if allowed_mask != (1u32 << candidates.len()) - 1 {
-            let mut idx = 0usize;
-            candidates.retain(|_| {
-                let keep = (allowed_mask & (1u32 << idx)) != 0;
-                idx += 1;
-                keep
-            });
         }
     }
     let start = if candidates.len() > 1 || preset.extended_sdp > 0 {
@@ -511,7 +553,7 @@ fn search<S: PartitionSearch>(
     let mut best_split = None;
     let mut three_way = [None; 2];
     let mut exited = false;
-    let early_exit = preset.partition_early_exit.at(coder.context());
+    let early_exit = preset.partition_early_exit.at(coder.context()) || fast_part >= 1;
     let breakout = preset.none_breakout.at(coder.context());
     let area = preset.breakout_area.at(coder.context());
     for (index, (partition, children)) in candidates.iter().enumerate() {
@@ -822,6 +864,21 @@ struct DepthFloor {
 }
 
 impl DepthFloor {
+    /// Builds the adaptive depth floor parameters when `hme_depth_floor` is active.
+    fn new(
+        preset: &PresetParams,
+        context: PresetContext,
+        lambda: Lambda,
+        depth: u32,
+    ) -> Option<Self> {
+        let level = preset.hme_depth_floor.at(context);
+        (level > 0).then(|| Self {
+            level,
+            sad_scale: lambda.qp_scaled(u64::from(level)),
+            depth,
+        })
+    }
+
     /// Whether a square of side `side` with open-loop SAD `sad` and quadrant
     /// SAD bounds `(min_child_sad, max_child_sad)` satisfies both the
     /// QP-scaled normalized SAD threshold and the quadrant uniformity guard.
@@ -833,6 +890,212 @@ impl DepthFloor {
             && u128::from(max_child_sad) * 4 <= thresh
             && spread * 16 <= u128::from(min_child_sad) * u128::from(self.level) + thresh
     }
+}
+
+/// Returns the canonical quadtree split partition in `candidates` for a node of
+/// log2 size `(w, h)`: `Split` when offered, else `Horz` (falling back to
+/// `Vert`) on squares, and the longer-side binary split on rectangles.
+fn quadtree_split<N>(candidates: &Candidates<N>, (w, h): (u32, u32)) -> Option<Partition> {
+    let has = |target| candidates.iter().any(|&(p, _)| p == target);
+    if w == h {
+        [Partition::Split, Partition::Horz, Partition::Vert]
+            .into_iter()
+            .find(|&p| has(p))
+    } else {
+        let halves_long = if w > h {
+            Partition::Vert
+        } else {
+            Partition::Horz
+        };
+        has(halves_long).then_some(halves_long)
+    }
+}
+
+/// Applies `fast_partition` level 2 (quadtree-only NSQ pruning) and level 3
+/// (direct single-pass open-loop quadtree) filtering to `candidates`. Returns
+/// `true` when `candidates` is already finalized without normal window checks.
+#[cold]
+#[inline(never)]
+fn filter_fast_candidates<S: PartitionSearch>(
+    coder: &S,
+    node: S::Node,
+    levels: &Levels,
+    fast_part: u8,
+    candidates: &mut Candidates<S::Node>,
+) -> Result<bool, S::Error> {
+    let (w, h) = coder.block_log2(node)?;
+    let split = quadtree_split(candidates, (w, h));
+    if w != h {
+        if let Some(split_kind) = split {
+            candidates.retain(|&(p, _)| p == split_kind);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    let has_none = candidates.iter().any(|&(p, _)| p == Partition::None);
+    if has_none || split.is_some() {
+        candidates.retain(|&(p, _)| p == Partition::None || Some(p) == split);
+    }
+    if fast_part < 3 {
+        return Ok(false);
+    }
+    let Some((lo, _)) = levels.cell_bounds(coder.origin(node), (w, h)) else {
+        return Ok(false);
+    };
+    let level = (w + h) as u8;
+    let mut split_allowed = false;
+    if lo < level
+        && let Some(split_kind) = split
+        && let Some((_, children)) = candidates.iter().find(|&&(p, _)| p == split_kind)
+    {
+        split_allowed = true;
+        for &child in children.iter().filter(|&&c| coder.in_frame(c)) {
+            let child_size = coder.block_log2(child)?;
+            if !levels.allows_floor(coder.origin(child), child_size) {
+                split_allowed = false;
+                break;
+            }
+        }
+    }
+    if split_allowed && let Some(split_kind) = split {
+        candidates.retain(|&(p, _)| p == split_kind);
+    } else if has_none {
+        candidates.retain(|&(p, _)| p == Partition::None);
+    }
+    Ok(true)
+}
+
+/// Rate-cost scale applied to `pd0_leaf_bits` in [`first_pass_intra_levels`],
+/// accounting for directional/smooth intra prediction and transform compaction
+/// absorbing most raw DC variance.
+const INTRA_PD0_RATE_SCALE: u128 = 4;
+
+/// Open-loop spatial-variance first-pass (PD0) partition levels of the square
+/// superblock `(left, top, side)` from the padded luma plane `(luma, stride)`:
+/// precomputes 8x8 `(sum, sum_sq)` cells and folds squares of side 8 up to 64
+/// bottom-up in `O(1)` per square, splitting when the DC-residual energy drop
+/// exceeds the QP-scaled `pd0_leaf_bits` threshold and applying
+/// `hme_depth_floor` uniformity clamping to low-variance squares. `None` when
+/// `luma` does not cover the superblock.
+#[cold]
+#[inline(never)]
+pub(crate) fn first_pass_intra_levels(
+    (luma, luma_stride): (&[u16], usize),
+    (left, top, side): (usize, usize, usize),
+    (lambda, depth): (Lambda, u32),
+    (preset, context): (&PresetParams, PresetContext),
+) -> Option<Levels> {
+    let quarter = side.min(64);
+    if side < 8
+        || !side.is_multiple_of(8)
+        || !quarter.is_power_of_two()
+        || luma_stride == 0
+        || left.checked_add(side)? > luma_stride
+    {
+        return None;
+    }
+    let leaf_cost = u64::try_from(
+        (u128::from(lambda.sse_per_bit_q16())
+            * u128::from(preset.pd0_leaf_bits)
+            * INTRA_PD0_RATE_SCALE)
+            >> 16,
+    )
+    .unwrap_or(u64::MAX);
+    let floor = DepthFloor::new(preset, context, lambda, depth);
+    let mut levels = Levels::new(
+        (left, top, side),
+        preset.pd_window.at(context),
+        floor.is_some(),
+    );
+    let q_cells = quarter / 8;
+    let mut sums = [(0u64, 0u64); 64];
+    for y in (top..top + side).step_by(quarter) {
+        for x in (left..left + side).step_by(quarter) {
+            for cy in 0..q_cells {
+                for cx in 0..q_cells {
+                    let mut sum = 0u64;
+                    let mut sum_sq = 0u64;
+                    let base = (y + cy * 8) * luma_stride + x + cx * 8;
+                    for dy in 0..8 {
+                        let start = base + dy * luma_stride;
+                        let row = luma.get(start..start + 8)?;
+                        for &sample in row {
+                            let value = u64::from(sample);
+                            sum += value;
+                            sum_sq += value * value;
+                        }
+                    }
+                    sums[cy * q_cells + cx] = (sum, sum_sq);
+                }
+            }
+            first_pass_intra_square(
+                (&sums, q_cells),
+                (x, y),
+                (0, 0, quarter),
+                (leaf_cost, depth, floor),
+                &mut levels,
+            );
+        }
+    }
+    Some(levels)
+}
+
+/// Bottom-up spatial-variance PD0 cost, `(sum, sum_sq)`, 8-bit SAD-equivalent
+/// spread, and uniformity flag for the square `(ox + dx, oy + dy, s)`.
+fn first_pass_intra_square(
+    (sums, q_cells): (&[(u64, u64); 64], usize),
+    (ox, oy): (usize, usize),
+    (dx, dy, s): (usize, usize, usize),
+    (leaf_cost, depth, floor): (u64, u32, Option<DepthFloor>),
+    levels: &mut Levels,
+) -> (u64, u64, u64, u64, bool) {
+    let (sum, sum_sq, split, min_child_sad, max_child_sad, all_uniform) = if s == 8 {
+        let (sum, sum_sq) = sums[(dy / 8) * q_cells + (dx / 8)];
+        (sum, sum_sq, u64::MAX, 0, 0, true)
+    } else {
+        let half = s / 2;
+        let mut sum = 0u64;
+        let mut sum_sq = 0u64;
+        let mut split = 0u64;
+        let mut min_child_sad = u64::MAX;
+        let mut max_child_sad = 0u64;
+        let mut all_uniform = true;
+        for (qx, qy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+            let (csum, csq, ccost, csad, cuni) = first_pass_intra_square(
+                (sums, q_cells),
+                (ox, oy),
+                (dx + qx, dy + qy, half),
+                (leaf_cost, depth, floor),
+                levels,
+            );
+            sum += csum;
+            sum_sq += csq;
+            split = split.saturating_add(ccost);
+            min_child_sad = min_child_sad.min(csad);
+            max_child_sad = max_child_sad.max(csad);
+            all_uniform &= cuni;
+        }
+        (
+            sum,
+            sum_sq,
+            split,
+            min_child_sad,
+            max_child_sad,
+            all_uniform,
+        )
+    };
+    let shift = 2 * s.ilog2();
+    let energy = sum_sq.saturating_sub((sum * sum) >> shift);
+    let sad_equiv = ((u128::from(energy) * u128::from((s * s) as u64)).isqrt() >> depth) as u64;
+    let leaf = energy.saturating_add(leaf_cost);
+    let floored = s > 8
+        && all_uniform
+        && floor.is_some_and(|floor| floor.accepts(sad_equiv, min_child_sad, max_child_sad, s));
+    if s > 8 && !floored && split < leaf {
+        return (sum, sum_sq, split, sad_equiv, false);
+    }
+    levels.fill_square((ox + dx, oy + dy, s), floored);
+    (sum, sum_sq, leaf, sad_equiv, s == 8 || floored)
 }
 
 /// The first-pass (PD0) partition levels of the square superblock `(left,
@@ -853,24 +1116,12 @@ pub(crate) fn first_pass_levels(
         return None;
     }
     let leaf_cost = lambda.qp_scaled(u64::from(preset.pd0_leaf_bits)) >> (8 + depth);
-    let floor_level = preset.hme_depth_floor.at(context);
-    let floor = (floor_level > 0).then(|| DepthFloor {
-        level: floor_level,
-        sad_scale: lambda.qp_scaled(u64::from(floor_level)),
-        depth,
-    });
-    let stride = side / 8;
-    let mut levels = Levels {
-        origin: (left, top),
-        stride,
-        cells: vec![0; stride * stride],
-        floors: if floor.is_some() {
-            vec![0; stride * stride]
-        } else {
-            Vec::new()
-        },
-        window: preset.pd_window.at(context),
-    };
+    let floor = DepthFloor::new(preset, context, lambda, depth);
+    let mut levels = Levels::new(
+        (left, top, side),
+        preset.pd_window.at(context),
+        floor.is_some(),
+    );
     let quarter = side.min(64);
     for y in (top..top + side).step_by(quarter) {
         for x in (left..left + side).step_by(quarter) {
@@ -925,21 +1176,7 @@ fn first_pass_square(
         }
     }
     let leaf = leaf?;
-    let (origin, stride) = (levels.origin, levels.stride);
-    let level = 2 * s.ilog2() as u8;
-    for row in (y - origin.1) / 8..(y - origin.1 + s) / 8 {
-        for col in (x - origin.0) / 8..(x - origin.0 + s) / 8 {
-            let idx = row * stride + col;
-            levels.cells[idx] = level;
-            if floored {
-                levels.floors[idx] = level;
-            }
-        }
-    }
-    #[cfg(test)]
-    if floored {
-        DEPTH_FLOORS.set(DEPTH_FLOORS.get() + 1);
-    }
+    levels.fill_square((x, y, s), floored);
     Some((leaf, sad, s == 8 || floored))
 }
 
