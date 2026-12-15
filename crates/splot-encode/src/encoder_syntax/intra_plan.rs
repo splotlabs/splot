@@ -142,7 +142,14 @@ impl GeneralIntraResidualPlan {
             )
         };
         let (u_plane, u_coeffs) = block(u, Some(cctx_type as u8))?;
-        let (_, v_coeffs) = block(v, None)?;
+        let (v_plane, v_coeffs) = block(v, None)?;
+        if (u_plane.plane_id, v_plane.plane_id) != (PlaneId::U, PlaneId::V)
+            || (u_plane.x, u_plane.y, u_plane.tx) != (v_plane.x, v_plane.y, v_plane.tx)
+        {
+            return Err(GeneralIntraResidualError::InvalidReconstructionState {
+                context: "CCTX paired plane geometry",
+            });
+        }
         let mut ctx = ReconStep {
             backend,
             frame: self.frame,
