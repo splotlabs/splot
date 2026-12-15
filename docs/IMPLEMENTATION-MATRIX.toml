@@ -4324,28 +4324,28 @@ kind = "bitstream-semantics"
 spec_sections = ["Annex E"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
 crate = "splot-validate"
-module = "crates/splot-validate/src/checks/mod.rs"
-change_id = "validator-coverage-roadmap"
+module = "crates/splot-validate/src/buffer/mod.rs"
+change_id = "annex-e-smoothing-buffer"
 owner = "validator"
 risk = "high"
-notes = "Decoder-model checks depend on timing, buffer-removal, and stream-level state."
+notes = "Opt-in decoding schedule simulation for a whole extended layer with one embedded layer, one immediate output per temporal unit and constant picture intervals. CodedBits includes Annex B length fields and excludes IVF framing. Covers arrivals, strict or deferred removal, presentation and E.7.3–4 occupancy. No resource availability mode, external or OPS timing, decoded frame pool or complete conformance verdict."
 
 [feature.status]
 mapped = "done"
-types = "todo"
+types = "partial"
 parse = "not-applicable"
-validate = "todo"
+validate = "partial"
 write = "not-applicable"
 encode = "not-applicable"
 decode_check = "todo"
-tests = "todo"
+tests = "partial"
 avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = []
-commands = []
-fixtures = []
+tests = ["crates/splot-validate/src/buffer/tests.rs"]
+commands = ["cargo test -p splot-validate buffer::tests"]
+fixtures = ["tests/fixtures/schedule-420-8bit.av2", "tests/fixtures/schedule-420-10bit.av2"]
 diagnostics = []
 
 # ---------------------------------------------------------------------------

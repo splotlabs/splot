@@ -6,7 +6,9 @@
 use std::fmt;
 use std::io::Read;
 
-use splot_core::annexb::AnnexBObuCursor;
+use crate::checks::{ParsedObuPayload, run_obu_checks};
+use splot_core::annexb::{AnnexBObuCursor, ObuEnvelope};
+use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::span::ByteOffset;
 use splot_core::stream_reader::{ReaderError, StreamUnit, TemporalUnitReader};
 
@@ -16,7 +18,7 @@ use crate::options::ValidationOptions;
 
 use super::{
     ValidationCompletion as Comp, ValidationExecution, ValidationLimits, ivf_error_diagnostic,
-    ivf_warning_diagnostic, parse_error_diagnostic, process_obu,
+    ivf_warning_diagnostic, parse_error_diagnostic,
 };
 
 /// A streaming-validation failure that is **not** a bitstream conformance finding.
@@ -109,10 +111,26 @@ fn retain_findings(ex: &mut ValidationExecution, rep: &mut ValidationReport, cap
 }
 
 fn run_stream<R: Read>(
+    reader: TemporalUnitReader<R>,
+    opt: &ValidationOptions,
+    limits: Option<ValidationLimits>,
+    cancel: impl FnMut() -> bool,
+) -> ValidationExecution {
+    run_observed(reader, opt, limits, cancel, |_, _, _, _, _| {})
+}
+
+pub(crate) fn run_observed<R: Read>(
     mut reader: TemporalUnitReader<R>,
     opt: &ValidationOptions,
     limits: Option<ValidationLimits>,
     mut cancel: impl FnMut() -> bool,
+    mut observe: impl FnMut(
+        &ValidatorContext,
+        &ObuEnvelope<'_>,
+        ByteOffset,
+        &ParsedObuPayload,
+        Option<&FrameHeaderCore>,
+    ),
 ) -> ValidationExecution {
     let (mut ex, mut rep, mut ctx, mut term) = (
         ValidationExecution::default(),
@@ -162,6 +180,7 @@ fn run_stream<R: Read>(
             }
         };
         let mut cursor = AnnexBObuCursor::new(bytes, offset);
+        let mut start = offset;
         while cursor.has_remaining() {
             if cancel() {
                 break 'stream Comp::Cancelled;
@@ -175,10 +194,13 @@ fn run_stream<R: Read>(
             }
             match cursor.next_obu() {
                 Ok(Some(obu)) => {
-                    process_obu(&mut ctx, &obu, opt, &mut rep);
+                    let mut parsed = ParsedObuPayload::parse(&obu);
+                    let frame = ctx.observe_obu(&obu, &mut parsed, opt, &mut rep);
+                    run_obu_checks(&obu, &parsed, &mut rep);
+                    observe(&ctx, &obu, start, &parsed, frame.as_ref());
                     ex.coverage.checked_obus += 1;
-                    ex.coverage.last_checked_obu_end =
-                        Some(obu.offset.saturating_add(u64::from(obu.size)));
+                    start = obu.offset.saturating_add(u64::from(obu.size));
+                    ex.coverage.last_checked_obu_end = Some(start);
                     if let Some(lim) = limits {
                         retain_findings(&mut ex, &mut rep, lim.max_diagnostics);
                     }

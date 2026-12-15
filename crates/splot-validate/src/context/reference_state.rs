@@ -138,7 +138,7 @@ impl ValidatorContext {
         }
     }
 
-    fn active_seq_for(&self, x: XId) -> Option<&SequenceHeader> {
+    pub(crate) fn active_seq_for(&self, x: XId) -> Option<&SequenceHeader> {
         self.hls
             .sequence_header(x, self.active_seq[usize::from(x.get())]?)
     }
