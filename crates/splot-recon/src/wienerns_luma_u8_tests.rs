@@ -236,6 +236,16 @@ fn narrow_row_and_kernel_vectors_match_scalar_oracle() {
             width,
             height
         ));
+        let bytes: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|r| r.iter().map(|&v| v as u8).collect())
+            .collect();
+        let byte_row = |i| bytes.get(i).map(Vec::as_slice);
+        let mut byte_luma = EightBitLuma::default();
+        assert!(byte_luma.stage(test_backend(), byte_row, width, height));
+        for (src, staged) in bytes.iter().zip(&byte_luma.staged) {
+            assert_eq!(src, &staged[..src.len()]);
+        }
         let prepared = luma.prepare(test_backend(), width, &coeffs);
         if case == 1 && packed_token(test_backend()).is_some() {
             assert!(prepared);
