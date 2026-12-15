@@ -997,7 +997,7 @@ pub(super) mod generic {
 
     #[cfg(target_arch = "x86_64")]
     fearless_simd::kernel!(
-        #[inline(always)]
+        #[inline]
         fn sad_bytes(t: Sse2, x: [u8; 16], y: [u8; 16]) -> [u64; 2] {
             use core::arch::x86_64::_mm_sad_epu8;
             let a = u8x16::load_array(t, x);
