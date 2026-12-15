@@ -10,8 +10,8 @@ use splot_recon::{
 
 use super::super::{EncoderKernels, Quantizer, ScalarKernels, SimdKernels};
 use super::{
-    EXTRA_BITS, ForwardTransform2d, KINDS, MATRICES, forward_lossless_4x4, matrix_index,
-    pair_sum_scalar, pair_sum_simd,
+    EXTRA_BITS, ForwardTransform2d, KINDS, MATRICES, MatrixPlan, forward_lossless_4x4,
+    matrix_index, pair_sum_scalar, pair_sum_simd,
 };
 
 /// The 25 AV2 `TX_SIZES_ALL` shapes as `(log2W, log2H)`.
@@ -183,7 +183,7 @@ fn column_norms_bound_the_intermediate_range() {
         for log2n in 2..=5u32 {
             for rescaled in [false, true] {
                 let n = 1usize << log2n;
-                let m = &MATRICES[matrix_index(kind, log2n, rescaled)];
+                let m = &MATRICES[matrix_index(kind, log2n, rescaled)].raw;
                 let limit = 1.25
                     * f64::from(1u32 << (6 + EXTRA_BITS + log2n))
                     * if rescaled { 4096.0 / 2896.0 } else { 1.0 };
@@ -193,6 +193,55 @@ fn column_norms_bound_the_intermediate_range() {
                         (l1 as f64) <= limit,
                         "{kind:?} n={n} column {k} L1 {l1} > {limit}"
                     );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn matrix_classification_detects_diagonal_and_recursive_symmetry() {
+    for kind in KINDS {
+        for log2n in 2..=5u32 {
+            for rescaled in [false, true] {
+                let plan = &MATRICES[matrix_index(kind, log2n, rescaled)].plan;
+                let expect_diag = kind == InverseTransform2dDim::Identity;
+                let expect_sym = kind == InverseTransform2dDim::Kernel(InverseTransform1dType::Dct)
+                    || (!expect_diag && log2n == 5);
+                match plan {
+                    MatrixPlan::Diagonal(_) => assert!(expect_diag, "{kind:?} {log2n} {rescaled}"),
+                    MatrixPlan::Symmetric { levels, .. } => {
+                        assert!(expect_sym, "{kind:?} {log2n} {rescaled}");
+                        assert_eq!(*levels, log2n, "{kind:?} {log2n} {rescaled}");
+                    }
+                    MatrixPlan::Dense { .. } => {
+                        assert!(!expect_diag && !expect_sym, "{kind:?} {log2n} {rescaled}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn simd_matches_scalar_all_shapes_kinds_and_depths() {
+    let mut rng = Residuals(0xCAFE_BABE_1234_5678);
+    for &(log2w, log2h) in &SHAPES {
+        for row in KINDS {
+            for col in KINDS {
+                for ten in [false, true] {
+                    let bd = bit_depth(ten);
+                    let tx = ForwardTransform2d::new(log2w, log2h, row, col, bd).unwrap();
+                    let residual = rng.block(tx.residual_len(), u32::from(bd.bits()));
+                    let mut scalar = vec![0i32; tx.coeff_width() * tx.coeff_height()];
+                    let mut simd = scalar.clone();
+                    ScalarKernels
+                        .forward_transform_2d(&tx, &residual, &mut scalar)
+                        .unwrap();
+                    SimdKernels
+                        .forward_transform_2d(&tx, &residual, &mut simd)
+                        .unwrap();
+                    assert_eq!(scalar, simd, "{log2w}x{log2h} {row:?}/{col:?} {bd:?}");
                 }
             }
         }
