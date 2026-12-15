@@ -1057,7 +1057,7 @@ fn every_mrl_line_round_trips() {
 }
 
 #[test]
-fn cctx_rejects_repeated_or_reversed_indices_before_reconstruction() {
+fn cctx_rejects_mismatched_pairs_before_reconstruction() {
     let mut case = Case::new(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     case.tools.cctx = true;
     let (seq, core) = headers(case.tools);
@@ -1075,12 +1075,41 @@ fn cctx_rejects_repeated_or_reversed_indices_before_reconstruction() {
     let mut levels = vec![0; coefficient_scan(&coded).unwrap().len()];
     levels[..2].fill(1);
     for indices in [[u, u], [v, u], [v, v]] {
-        assert!(
-            syntax
-                .reconstruct_cctx_pair(indices, &coded, [&levels; 2])
-                .is_err()
-        );
+        assert!(matches!(
+            syntax.reconstruct_cctx_pair(indices, &coded, [&levels; 2]),
+            Err(EncoderSyntaxError::Unsupported("CCTX chroma pair"))
+        ));
     }
+    let partner = blocks[v];
+    let (lw, lh) = crate::encoder_syntax::tx_log2(coded.tx_size).unwrap();
+    let pred = vec![128; 1 << (lw + lh)];
+    let reconstruct =
+        |v: &TransformBlock| syntax.cctx_reconstruction([&coded, v], [&pred; 2], [&levels; 2]);
+    for bad in [
+        coded,
+        TransformBlock {
+            x: partner.x + 1,
+            ..partner
+        },
+        TransformBlock {
+            y: partner.y + 1,
+            ..partner
+        },
+        TransformBlock {
+            tx_size: partner.tx_size + 1,
+            ..partner
+        },
+        TransformBlock {
+            tx_type: TxType::Idtx,
+            ..partner
+        },
+    ] {
+        assert!(matches!(
+            reconstruct(&bad),
+            Err(EncoderSyntaxError::Unsupported("CCTX chroma pair"))
+        ));
+    }
+    reconstruct(&partner).unwrap();
     syntax
         .reconstruct_cctx_pair([u, v], &coded, [&levels; 2])
         .unwrap();
