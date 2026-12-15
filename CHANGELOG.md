@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## [0.9.0](https://github.com/splotlabs/splot/compare/v0.8.0...v0.9.0) - 2026-12-15
+
+### Added
+
+- `splot_validate::buffer::simulate` reports AV2 coded-data arrival, removal, output times and buffer fullness for one extended layer with in-band timing and immediate output. Group sizes include Annex B length prefixes and exclude IVF headers. The schedule covers part of Annex E ([#2427](https://github.com/splotlabs/splot/pull/2427)).
+
+### Breaking changes in the Rust API
+
+- The AV2 payload writers and OBU round-trip functions moved from `splot_core::write` to `splot_encode::write`. Use `splot_encode::symbol_encoder` for symbol encoding. The bit writer, write errors, OBU header writers and Annex B framing remain in `splot_core::write`.
+- Replace `TileGroupStructure::single_tile_first_group()` with `TileGroupStructure::whole_frame(1)`. The type `OpsDecoderModelInfo` now implements `Copy`. Check closures that rely on moving this value.
+- `splot-validate` removed `ValidationReport::render_text`. Use `report.write_text(&mut output, &options)` and handle the I/O result. Use a `Vec<u8>` for in-memory output.
+
+These changes come from [#2420](https://github.com/splotlabs/splot/pull/2420). The C header and ABI are unchanged.
+
+### Other
+
+- Consolidate decoder tests and shared code across crates ([#2420](https://github.com/splotlabs/splot/pull/2420)).
+- Add crate guides and CI checks for source size and duplication ([#2426](https://github.com/splotlabs/splot/pull/2426)).
+- Reuse TIP row masks for prediction and temporal motion ([#2428](https://github.com/splotlabs/splot/pull/2428)).
+
 ## [0.8.0](https://github.com/splotlabs/splot/compare/v0.7.0...v0.8.0) - 2026-12-15
 
 ### Added
