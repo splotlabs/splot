@@ -7,13 +7,14 @@ use splot_core::simd::SimdBackend;
 use splot_recon::{CurrentFrameWorkspace, IntraCardinalDirection, PlaneId, ReconSample};
 
 use crate::bitstream::tile_payload::{
-    CoeffBlock, GeneralIntraResidualError, LumaTransformTypeContext, TileBlockDecodedState,
+    BlockTarget, CoeffBlock, GeneralIntraResidualError, LumaTransformTypeContext,
+    TileBlockDecodedState,
 };
 use crate::pipeline::general_intra::{MRL_INDEX_TO_DELTA, wide_angle_mapped_p_angle};
 use crate::pipeline::reconstruct::{
-    IbpSecondary, IntraEdgeAvailability as EdgeAvail, IntraTarget, OneSidedEdgeFilter, OneSidedMrl,
+    IbpSecondary, IntraEdgeAvailability as EdgeAvail, OneSidedEdgeFilter, OneSidedMrl,
     reconstruct_cardinal_block, reconstruct_cardinal_mrl_luma_block, reconstruct_dc_block,
-    reconstruct_general_intra_chroma_block_into, reconstruct_general_intra_chroma_cfl_block_into,
+    reconstruct_general_intra_chroma_block_into, reconstruct_general_intra_chroma_cfl_into,
     reconstruct_luma_dip_block, reconstruct_luma_palette_block, reconstruct_middle_block,
     reconstruct_middle_luma_mrl_block, reconstruct_one_sided_block,
     reconstruct_one_sided_ibp_luma_block, reconstruct_paeth_block, reconstruct_smooth_block,
@@ -77,12 +78,14 @@ impl ResidualPlanePlan {
         #[inline] pub(super) fn plane_neighbours(&self, frame: FrameTileCtx, block_decoded: &TileBlockDecodedState) -> NeighbourAvailability => {
             frame.neighbours_from_block_decoded(self.rect, self.tx, self.plane_id, block_decoded)
         };
-        pub fn reconstruct[T: ReconSample](&self, ctx: &mut ReconStep<'_, T>, block_decoded: &TileBlockDecodedState, coeffs: CoeffBlock<'_>, palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => {
+        /// Reconstructs `blocks`: the luma block, or the chroma blocks that share this plan.
+        pub fn reconstruct[T: ReconSample](&self, ctx: &mut ReconStep<'_, T>, block_decoded: &TileBlockDecodedState, blocks: &[(PlaneId, CoeffBlock<'_>)], palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => {
+            let Some(&(_, coeffs)) = blocks.first() else { return Ok(()); };
             let ((px, py), (lw, lh)) = ((self.x as usize, self.y as usize), (self.tx.width_log2(), self.tx.height_log2()));
             let (width, height) = (1u32 << lw, 1u32 << lh);
             let apply_ibp = ctx.intra_edge.enable_ibp && !(width == 4 && height == 4);
             let bit_depth = ctx.workspace.info().bit_depth();
-            let mk_tgt = |pid| IntraTarget::from_log2(pid, (px, py), (lw, lh), ctx.qindex, bit_depth);
+            let mk_tgt = |pid| BlockTarget::from_log2(pid, (px, py), (lw, lh), ctx.qindex, bit_depth);
             let luma_tgt = |tcq, lctx| mk_tgt(PlaneId::Y).map(|t| t.with_luma(tcq, lctx));
             let mrl_of = |mp: LumaMrlPlan| OneSidedMrl { mrl_index: usize::from(mp.mrl_index), above_mrl_index: usize::from(mp.above_mrl_index), secondary_mrl: mp.secondary_mrl };
             let avail = |nb: NeighbourAvailability| EdgeAvail::new(nb.has_above(), nb.has_left());
@@ -139,27 +142,40 @@ impl ResidualPlanePlan {
                 Plan::ChromaOneSided(p_angle, dpcm) => {
                     let nb = self.plane_neighbours(ctx.frame, block_decoded);
                     let (edges, above) = (avail(nb), p_angle < 90);
-                    let ef = edge_f(ctx.intra_edge.chroma(), self.plane_id, p_angle, UnitEdgeRole::Primary { apply_ibp }, edges, ws)?;
                     let far = if above { nb.num_above_right() } else { nb.num_below_left() };
-                    reconstruct_one_sided_block(be, ws, coeffs, mk_tgt(self.plane_id)?.with_dpcm(dpcm), p_angle, above, far, OneSidedMrl::default(), edges, ef)
+                    for &(pid, coeffs) in blocks {
+                        let ef = edge_f(ctx.intra_edge.chroma(), pid, p_angle, UnitEdgeRole::Primary { apply_ibp }, edges, ws)?;
+                        reconstruct_one_sided_block(be, ws, coeffs, mk_tgt(pid)?.with_dpcm(dpcm), p_angle, above, far, OneSidedMrl::default(), edges, ef)?;
+                    }
+                    Ok(())
                 }
                 Plan::ChromaMiddle(p_angle, dpcm) => {
                     let edges = avail(self.tile_edges(ctx.frame));
-                    let filters = mid_f(ctx.intra_edge.chroma(), self.plane_id, p_angle, edges, ws)?;
-                    reconstruct_middle_block(be, ws, coeffs, mk_tgt(self.plane_id)?.with_dpcm(dpcm), p_angle, edges, filters)
+                    for &(pid, coeffs) in blocks {
+                        let filters = mid_f(ctx.intra_edge.chroma(), pid, p_angle, edges, ws)?;
+                        reconstruct_middle_block(be, ws, coeffs, mk_tgt(pid)?.with_dpcm(dpcm), p_angle, edges, filters)?;
+                    }
+                    Ok(())
                 }
                 Plan::Chroma { mode, dpcm } => {
                     let nb = self.plane_neighbours(ctx.frame, block_decoded);
-                    reconstruct_general_intra_chroma_block_into(be, ws, coeffs, mk_tgt(self.plane_id)?.with_dpcm(dpcm), mode, (nb.num_above_right(), nb.num_below_left()), apply_ibp, avail(nb))
+                    for &(pid, coeffs) in blocks {
+                        reconstruct_general_intra_chroma_block_into(be, ws, coeffs, mk_tgt(pid)?.with_dpcm(dpcm), mode, (nb.num_above_right(), nb.num_below_left()), apply_ibp, avail(nb))?;
+                    }
+                    Ok(())
                 }
                 Plan::ChromaDirectional { .. } => Err(GeneralIntraResidualError::InvalidReconstructionState { context: "directional chroma dispatch" }),
                 Plan::ChromaCfl { params, cfl_ds_filter_index, sb_mib } => {
                     let nb = self.plane_neighbours(ctx.frame, block_decoded);
-                    reconstruct_general_intra_chroma_cfl_block_into(be, ctx.scratch, ws, coeffs, self.plane_id, px, py, lw, lh, ctx.qindex, params, cfl_ds_filter_index, usize::from(sb_mib), nb, ctx.frame.bit_depth())
+                    reconstruct_general_intra_chroma_cfl_into(be, ctx.scratch, ws, blocks, px, py, lw, lh, ctx.qindex, params, cfl_ds_filter_index, usize::from(sb_mib), nb, ctx.frame.bit_depth())
                 }
                 Plan::Rect { use_tcq } | Plan::Luma(Luma::Dc { use_tcq }) => {
-                    let tgt = mk_tgt(self.plane_id)?.with_luma(use_tcq, (self.plane_id == PlaneId::Y).then_some(ctx.luma_context));
-                    reconstruct_dc_block(be, ws, coeffs, tgt, apply_ibp, avail(self.tile_edges(ctx.frame)))
+                    let edges = avail(self.tile_edges(ctx.frame));
+                    for &(pid, coeffs) in blocks {
+                        let tgt = mk_tgt(pid)?.with_luma(use_tcq, (pid == PlaneId::Y).then_some(ctx.luma_context));
+                        reconstruct_dc_block(be, ws, coeffs, tgt, apply_ibp, edges)?;
+                    }
+                    Ok(())
                 }
             }
         };

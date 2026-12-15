@@ -16,13 +16,13 @@ use splot_recon::{
 };
 
 use super::{
-    IntraEdgeAvailability, IntraTarget, Res, build_mrl_luma_prediction, fill_edge_from_neighbour,
+    IntraEdgeAvailability, Res, build_mrl_luma_prediction, fill_edge_from_neighbour,
     gather_column_clamped, gather_row_clamped, invalid_directional_edge_state as inv_edge,
     load_edges, noneighbour_above, noneighbour_corner, noneighbour_left, predict_intra_block,
     reconstruct_dc_block, reconstruct_paeth_block, reconstruct_smooth_block, synth_edge,
     write_intra_prediction_block,
 };
-use crate::bitstream::tile_payload::{CoeffBlock, SupportedChromaMode as Cm};
+use crate::bitstream::tile_payload::{BlockTarget, CoeffBlock, SupportedChromaMode as Cm};
 
 const ONE_SIDED_IDIF_EDGE_CAPACITY: usize = 138;
 const TWO_SIDED_MIDDLE_IDIF_EDGE_CAPACITY: usize = 135;
@@ -66,7 +66,7 @@ def_fns! {
         if above { IntraDirectionalAngleIdifEdges::above(idif) } else { IntraDirectionalAngleIdifEdges::left(idif) };
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn reconstruct_one_sided_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: IntraTarget, p_angle: u16, above: bool, num4_far: usize, mrl: OneSidedMrl, av: IntraEdgeAvailability, edge_filter: OneSidedEdgeFilter) -> Res => {
+    pub(crate) fn reconstruct_one_sided_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, p_angle: u16, above: bool, num4_far: usize, mrl: OneSidedMrl, av: IntraEdgeAvailability, edge_filter: OneSidedEdgeFilter) -> Res => {
         let is_luma = matches!(tg.plane_id, PlaneId::Y);
         if !is_luma && mrl.mrl_index != 0 { return Err(inv_edge()); }
         let angle = IntraDirectionalAngle::try_from_p_angle(p_angle)?;
@@ -97,7 +97,7 @@ def_fns! {
     };
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn reconstruct_one_sided_ibp_luma_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: IntraTarget, p_angle: u16, primary_far: usize, primary_filter: OneSidedEdgeFilter, secondary: IbpSecondary, av: IntraEdgeAvailability) -> Res => {
+    pub(crate) fn reconstruct_one_sided_ibp_luma_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, p_angle: u16, primary_far: usize, primary_filter: OneSidedEdgeFilter, secondary: IbpSecondary, av: IntraEdgeAvailability) -> Res => {
         let (wid, hgt) = (tg.size.width(), tg.size.height());
         let zone1 = p_angle < 90;
         let ((above_far, above_flt), (left_far, left_flt)) = if zone1 { ((primary_far, primary_filter), (secondary.num4_far, secondary.edge_filter)) } else { ((secondary.num4_far, secondary.edge_filter), (primary_far, primary_filter)) };
@@ -114,7 +114,7 @@ def_fns! {
         write_intra_prediction_block(be, ws, block, prim, tg)
     };
 
-    pub(crate) fn reconstruct_cardinal_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: IntraTarget, dir: IntraCardinalDirection, av: IntraEdgeAvailability) -> Res => {
+    pub(crate) fn reconstruct_cardinal_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, dir: IntraCardinalDirection, av: IntraEdgeAvailability) -> Res => {
         let mut edges = sr::CurrentFrameIntraEdges::default();
         let (left, above) = load_edges(ws, tg, av, &mut edges)?;
         let mut synth = [T::default(); 128];
@@ -125,7 +125,7 @@ def_fns! {
         predict_intra_block(be, ws, block, tg, |out, stride| sr::predict_intra_cardinal_directional_rect_into(tg.bit_depth, tg.size, dir, card_edges, out, stride).map_err(Into::into))
     };
 
-    pub(crate) fn reconstruct_cardinal_mrl_luma_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: IntraTarget, dir: IntraCardinalDirection, mrl: OneSidedMrl, av: IntraEdgeAvailability) -> Res => {
+    pub(crate) fn reconstruct_cardinal_mrl_luma_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, dir: IntraCardinalDirection, mrl: OneSidedMrl, av: IntraEdgeAvailability) -> Res => {
         let pred = build_mrl_luma_prediction(be, ws, tg.size, mrl.secondary_mrl, |cur, sec, out| {
             let (mrl_idx, above_idx) = if sec { (0, 0) } else { (mrl.mrl_index, mrl.above_mrl_index) };
             let mut edge = [T::default(); 64];
@@ -198,7 +198,7 @@ def_fns! {
         Ok(())
     };
 
-    pub(crate) fn reconstruct_middle_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: IntraTarget, p_angle: u16, av: IntraEdgeAvailability, flts: TwoSidedMiddleEdgeFilters) -> Res => {
+    pub(crate) fn reconstruct_middle_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, p_angle: u16, av: IntraEdgeAvailability, flts: TwoSidedMiddleEdgeFilters) -> Res => {
         let (wid, hgt) = (tg.size.width(), tg.size.height());
         let angle = IntraMiddleDirectionalAngle::try_from_p_angle(p_angle)?;
         let (left_idif, above_idif) = if av.left && av.above && tg.x > 0 && tg.y > 0 {
@@ -235,7 +235,7 @@ def_fns! {
     };
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn reconstruct_middle_luma_mrl_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: IntraTarget, p_angle: u16, mrl: OneSidedMrl, is_sb_boundary: bool, av: IntraEdgeAvailability) -> Res => {
+    pub(crate) fn reconstruct_middle_luma_mrl_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, p_angle: u16, mrl: OneSidedMrl, is_sb_boundary: bool, av: IntraEdgeAvailability) -> Res => {
         let pred = build_mrl_luma_prediction(be, ws, tg.size, mrl.secondary_mrl, |cur, sec, out| {
             let (mrl_idx, above_idx, sb_edge) = if sec { (0, 0, false) } else { (mrl.mrl_index, mrl.above_mrl_index, is_sb_boundary) };
             predict_two_sided_middle_luma_mrl_into(be, cur, p_angle, (tg.x, tg.y), tg.size, (mrl_idx, above_idx), sb_edge, av, tg.bit_depth, out)
@@ -337,7 +337,7 @@ def_fns! {
     };
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn reconstruct_general_intra_chroma_block_into[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: IntraTarget, mode: Cm, (num4_ar, num4_bl): (usize, usize), ibp_dc: bool, av: IntraEdgeAvailability) -> Res => {
+    pub(crate) fn reconstruct_general_intra_chroma_block_into[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, mode: Cm, (num4_ar, num4_bl): (usize, usize), ibp_dc: bool, av: IntraEdgeAvailability) -> Res => {
         let base = tg.with_dpcm(None);
         match mode {
             Cm::Dc => reconstruct_dc_block(be, ws, block, base, ibp_dc, av),
@@ -349,7 +349,7 @@ def_fns! {
             Cm::Paeth => reconstruct_paeth_block(be, ws, block, base, av),
             Cm::D135Follow | Cm::D135 | Cm::D113Follow | Cm::D113 | Cm::D157Follow | Cm::D157 => {
                 let side = tg.size.log2_width();
-                let sq = IntraTarget { size: IntraRectBlockSize::new(side, side)?, ..base };
+                let sq = BlockTarget { size: IntraRectBlockSize::new(side, side)?, ..base };
                 let angle = match mode { Cm::D113Follow | Cm::D113 => 113, Cm::D157Follow | Cm::D157 => 157, _ => 135 };
                 reconstruct_middle_block(be, ws, block, sq, angle, av, TwoSidedMiddleEdgeFilters::default())
             }

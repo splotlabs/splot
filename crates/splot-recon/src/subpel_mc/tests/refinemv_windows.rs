@@ -146,6 +146,20 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
 }
 
 #[test]
+fn centre_sad_handles_maximum_contrast_and_ignores_unpredicted_lanes() {
+    use search_window::generic::centre_sad;
+    let mut inset = [u16::MAX; 256];
+    for row in inset.chunks_exact_mut(16).skip(2).take(12) {
+        row[2..14].fill(0);
+    }
+    splot_core::with_simd!(crate::test_backend(), simd => {
+        let max = BitDepth::Ten.max_sample();
+        assert_eq!(centre_sad::<_,24,20,576>(simd,[&[0;576],&[max;576]]),Some(20*10*u32::from(max)));
+        assert_eq!(centre_sad::<_,16,12,256>(simd,[&inset,&[0;256]]),Some(0));
+    });
+}
+
+#[test]
 fn refinemv_windows_match_oracle_extremes_and_rejections() {
     let (be, geom) = (crate::test_backend(), [37, 29, 48]);
     for (bd, max) in [(BitDepth::Eight, 255u16), (BitDepth::Ten, 1023)] {

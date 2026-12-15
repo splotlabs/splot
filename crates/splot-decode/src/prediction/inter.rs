@@ -23,9 +23,9 @@ use splot_recon::{
 
 use crate::bitstream::byte_stream::SourceBytes;
 use crate::bitstream::tile_payload::{
-    CoeffBlock, FrameCdfSubset, FrameQuantizerDeltasScope, FrameSegmentIdMap,
-    GeneralIntraResidualError, add_cctx_pair_residual_in_place_with,
-    reconstruct_inter_coeff_block_residual_rect_into_with, with_residual_scratch,
+    BlockTarget, CoeffBlock, FrameCdfSubset, FrameQuantizerDeltasScope, FrameSegmentIdMap,
+    GeneralIntraResidualError, add_cctx_pair_residual_in_place_with, add_coeff_block_residual_with,
+    with_residual_scratch,
 };
 use crate::error::{DecodeError, DecodeHeaderStateError, DecodeReferenceStateError};
 use crate::pipeline::frame_engine::finish::{FilterSinkSetup, FrameWalk, WalkStage};
@@ -755,10 +755,10 @@ inter_fns! {
                         .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
                     add_cctx_pair_residual_in_place_with(backend, sink, scratch, [coeffs, v], (x, y, size), qindex, kind, use_ddt, bit_depth)
                 } else {
-                    reconstruct_inter_coeff_block_residual_rect_into_with(
-                        backend, sink, scratch, coeffs, block.plane, x, y, size, qindex,
-                        block.plane == ReconPlaneId::Y && luma_use_tcq, use_ddt, sample_depth,
-                    )
+                    add_coeff_block_residual_with(backend, sink, scratch, coeffs, &BlockTarget {
+                        plane_id: block.plane, x, y, size, qindex, use_tcq: block.plane == ReconPlaneId::Y && luma_use_tcq,
+                        use_ddt, luma_context: None, dpcm: None, bit_depth: sample_depth,
+                    })
                 }.map_err(|error| inter_residual_reconstruction_error(&error))?;
             }
             Ok(())

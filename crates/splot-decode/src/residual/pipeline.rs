@@ -9,7 +9,7 @@ use crate::bitstream::tile_payload::{CflParams, LumaPalette, SupportedChromaMode
 use crate::tile::block_context::{BlockRect, TxShape};
 
 mod chroma_pair;
-pub use chroma_pair::reconstruct_chroma_pair_or_planes;
+pub use chroma_pair::reconstruct_chroma_pair;
 mod palette;
 pub use palette::palette_color_index_context;
 mod plan;
@@ -22,7 +22,8 @@ use crate::bitstream::tile_payload::{
 };
 pub use plan::{MAX_RESIDUAL_PLANES, ResidualPlanInput};
 pub(crate) use plane_execution::{
-    ParsedGeneralIntraResidual, ResidualParseError, ResidualPlaneArena, tx_size_log2,
+    LeafResidualFacts, ParsedGeneralIntraResidual, ResidualParseError, ResidualPlaneArena,
+    tx_size_log2,
 };
 #[cfg(test)]
 use plane_execution::{ParsedResidualPlane, ParsedResidualPlaneKind, ParsedTransformUnit};

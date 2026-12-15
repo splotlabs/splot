@@ -82,43 +82,43 @@ impl EightBitLuma {
         let padded_width = width + 2 * WIENER_NS_LUMA_TAP_RADIUS;
         let padded_rows = height + 2 * WIENER_NS_LUMA_TAP_RADIUS;
         let len = padded_rows + GROUP_ROWS;
-        if padded_width > STAGE_STRIDE
-            || self
-                .staged
-                .try_reserve(len.saturating_sub(self.staged.len()))
-                .is_err()
-        {
+        let additional = len.saturating_sub(self.staged.len());
+        if padded_width > STAGE_STRIDE || self.staged.try_reserve(additional).is_err() {
             return false;
         }
-        if self.staged.len() < len {
+        if additional != 0 {
             self.staged.resize(len, [0; STAGE_STRIDE]);
         }
+        let dst = &mut self.staged[..padded_rows];
         if T::u8_slice(&[]).is_some() {
-            return self
-                .staged
-                .iter_mut()
-                .take(padded_rows)
-                .enumerate()
-                .all(|(index, staged)| {
-                    rows(index)
-                        .and_then(|row| row.get(..padded_width))
-                        .and_then(T::u8_slice)
-                        .is_some_and(|row| {
-                            staged[..padded_width].copy_from_slice(row); // splot-copy-ok: fixed-stride byte-lane kernel rows
-                            true
-                        })
-                });
+            fn copy_rows<'r, T: crate::ReconSample, const N: usize>(
+                dst: &mut [[u8; STAGE_STRIDE]],
+                rows: impl Fn(usize) -> Option<&'r [T]>,
+                width: usize,
+            ) -> bool {
+                let len = if N == 0 { width } else { N };
+                for (i, out) in dst.iter_mut().enumerate() {
+                    let Some(row) = rows(i).and_then(T::u8_slice).and_then(|r| r.get(..len)) else {
+                        return false;
+                    };
+                    out[..len].copy_from_slice(row); // splot-copy-ok: padded row into byte-lane scratch
+                }
+                true
+            }
+            return match padded_width {
+                40 => copy_rows::<T, 40>(dst, rows, padded_width),
+                72 => copy_rows::<T, 72>(dst, rows, padded_width),
+                136 => copy_rows::<T, 136>(dst, rows, padded_width),
+                _ => copy_rows::<T, 0>(dst, rows, padded_width),
+            };
         }
         splot_core::with_simd!(backend, simd => {
-            self.staged[..padded_rows]
-                .iter_mut()
-                .enumerate()
-                .all(|(index, staged)| {
-                    rows(index)
-                        .and_then(|row| row.get(..padded_width))
-                        .and_then(T::u16_slice)
-                        .is_some_and(|row| narrow_row_lanes(simd, &mut staged[..padded_width], row))
-                })
+            dst.iter_mut().enumerate().all(|(index, staged)| {
+                rows(index)
+                    .and_then(|row| row.get(..padded_width))
+                    .and_then(T::u16_slice)
+                    .is_some_and(|row| narrow_row_lanes(simd, &mut staged[..padded_width], row))
+            })
         })
     }
 

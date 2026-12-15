@@ -509,10 +509,8 @@ fn row_index<W: WindowRows, const ROW: usize, const TIER: u8, const SWAP_TRANSPO
             *gradient,
         ];
         let mut add = |linear: bool, slot: usize, a: i16x16<Avx2>, b: i16x16<Avx2>| {
-            splot_core::in_scope!(simd, {
-                let pair = unpack_pairs(simd, a, b);
-                accumulate(simd, &mut sums, (slot, pair, !linear), params);
-            });
+            let pair = unpack_pairs(simd, a, b);
+            accumulate(simd, &mut sums, (slot, pair, !linear), params);
         };
         unit!(0, |linear| {
             let [tap4, tap6, tap7, tap11] = if linear {

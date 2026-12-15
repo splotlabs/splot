@@ -1474,31 +1474,29 @@ fn build_output<S: Simd>(
     round1: u32,
     mut store: impl FnMut(usize, i32x8<S>) -> Result<()>,
 ) -> Result<()> {
-    let invariant = (shear.gamma != 0 && shear.delta == 0).then(|| {
-        column_weights(
-            simd,
-            core::array::from_fn(|col| {
-                warp_taps(simd, projected.sy4 + shear.gamma * (col as i32 - 4))
-            }),
-        )
-    });
-    for row in 0..WARPED_BLOCK_SIZE {
-        let i1 = row as i32 - 4;
-        let sum = if let Some(ref weights) = invariant {
-            rows_sum(simd, intermediate, row, weights)
+    let weights = |offset| {
+        if shear.gamma == 0 {
+            uniform_weights(simd, projected.sy4 + offset)
         } else {
-            let weights = if shear.gamma == 0 {
-                uniform_weights(simd, projected.sy4 + shear.delta * i1)
-            } else {
-                column_weights(
-                    simd,
-                    core::array::from_fn(|col| {
-                        let i2 = col as i32 - 4;
-                        warp_taps(simd, projected.sy4 + shear.gamma * i2 + shear.delta * i1)
-                    }),
-                )
-            };
-            rows_sum(simd, intermediate, row, &weights)
+            column_weights(
+                simd,
+                core::array::from_fn(|col| {
+                    let phase = projected.sy4 + shear.gamma * (col as i32 - 4);
+                    warp_taps(simd, phase + offset)
+                }),
+            )
+        }
+    };
+    let invariant = (shear.delta == 0).then(|| weights(0));
+    for row in 0..WARPED_BLOCK_SIZE {
+        let sum = match &invariant {
+            Some(fixed) => rows_sum(simd, intermediate, row, fixed),
+            None => rows_sum(
+                simd,
+                intermediate,
+                row,
+                &weights(shear.delta * (row as i32 - 4)),
+            ),
         };
         store(row, (sum + (1i32 << (round1 - 1))) >> round1)?;
     }

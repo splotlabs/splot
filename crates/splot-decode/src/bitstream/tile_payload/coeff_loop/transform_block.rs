@@ -839,14 +839,14 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         levels[grid] = 0;
         let pos = entry_pos(scan_entry);
         let (level, tcq_q0) = ((word >> 16) & 0xff, word >> Q0_BIT != 0);
-        let entry = CoeffScanEntry::new(scan_index, pos, pos >> wl, pos & col_mask);
         let axis_cdf = LUMA
             && match CLASS {
-                1 => entry.col() == 0,
-                2 => entry.row() == 0,
+                1 => (pos & col_mask) == 0,
+                2 => (pos >> wl) == 0,
                 _ => false,
             };
         let sign = if axis_cdf {
+            let entry = CoeffScanEntry::new(scan_index, pos, pos >> wl, pos & col_mask);
             let source = derive_coeff_sign_source(entry, level, sign_config);
             symbols.end_bypass_run(run);
             let sign = read_preflighted_nonzero_coeff_sign(cdfs, symbols, source)?;

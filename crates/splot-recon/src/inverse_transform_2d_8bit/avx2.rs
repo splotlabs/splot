@@ -197,7 +197,22 @@ fn stage<const DQ: bool, const RS: bool>(
     count: usize,
     staged: &mut [i32],
 ) {
-    Input::<DQ, RS>::new(coeffs, dq).stage(t, count, staged);
+    let input = Input::<DQ, false>::new(coeffs, dq);
+    let load = |offset| {
+        let v = input.finish(input.coeffs8(t, offset), offset == 0);
+        if RS && !DQ { rescale(v) } else { v }
+    };
+    for (j, out) in staged
+        .chunks_exact_mut(8)
+        .take(count.div_ceil(16))
+        .enumerate()
+    {
+        let mut packed = _mm256_packs_epi32(load(16 * j), load(16 * j + 8));
+        if RS && DQ {
+            packed = _mm256_mulhrs_epi16(packed, _mm256_set1_epi16(2896 * 8));
+        }
+        store8(t, out, 0, _mm256_permute4x64_epi64::<0xD8>(packed));
+    }
 }
 
 impl<'a, const DQ: bool, const RS: bool> Input<'a, DQ, RS> {
@@ -275,21 +290,6 @@ impl<'a, const DQ: bool, const RS: bool> Input<'a, DQ, RS> {
             v = rescale(v);
         }
         v
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn stage(self, t: Avx2, count: usize, staged: &mut [i32]) {
-        for (j, out) in staged
-            .chunks_exact_mut(8)
-            .take(count.div_ceil(16))
-            .enumerate()
-        {
-            let low = self.finish(self.coeffs8(t, 16 * j), j == 0);
-            let high = self.finish(self.coeffs8(t, 16 * j + 8), false);
-            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(low, high));
-            store8(t, out, 0, packed);
-        }
     }
 }
 
@@ -1162,17 +1162,20 @@ fn inputs_fit(t: Avx2, coeffs: &[i32], dequant: Option<&FlatDequant>) -> bool {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn rows_saturated(t: Avx2, pairs: &[i32; 16 * PAIR], mask: u32, w: usize) -> bool {
-    let (low, high) = (_mm256_set1_epi16(i16::MIN), _mm256_set1_epi16(i16::MAX));
-    let mut limits = _mm256_setzero_si256();
-    for q in (0..16).filter(|q| mask & (1 << q) != 0) {
+fn rows_saturated(t: Avx2, pairs: &[i32; 16 * PAIR], mut mask: u32, w: usize) -> bool {
+    let (mut low, mut high) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+    while mask != 0 {
+        let q = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
         for c in 0..(w / 8).max(1) {
             let v = load8(t, pairs, q * PAIR + 8 * c);
-            let at_limit = _mm256_or_si256(_mm256_cmpeq_epi16(v, low), _mm256_cmpeq_epi16(v, high));
-            limits = _mm256_or_si256(limits, at_limit);
+            low = _mm256_min_epi16(low, v);
+            high = _mm256_max_epi16(high, v);
         }
     }
-    !is_zero(limits)
+    let at_min = _mm256_cmpeq_epi16(low, _mm256_set1_epi16(i16::MIN));
+    let at_max = _mm256_cmpeq_epi16(high, _mm256_set1_epi16(i16::MAX));
+    !is_zero(_mm256_or_si256(at_min, at_max))
 }
 
 #[inline]
@@ -1225,6 +1228,76 @@ fn add_block_words(
     }
 }
 
+#[inline]
+#[target_feature(enable = "avx2")]
+fn add_16_pixels(t: Avx2, out: &mut [u8; 16], res: __m256i) {
+    let pred: __m128i = fearless_simd::u8x16::load_array_ref(t, out).into();
+    let sum = _mm256_adds_epi16(_mm256_cvtepu8_epi16(pred), res);
+    let sum = _mm256_permute4x64_epi64::<0x08>(_mm256_packus_epi16(sum, sum));
+    let sum: fearless_simd::u8x16<Avx2> = _mm256_castsi256_si128(sum).simd_into(t);
+    sum.store_array(out);
+}
+
+#[inline]
+fn low_dct(shape: &InverseTransformAdd, mask: u32) -> bool {
+    const fn active(h: usize) -> u32 {
+        let [base, odd, even] = tables::low_indices(h);
+        (1 << base) | (1 << odd) | (1 << even)
+    }
+    let allowed = match shape.passes.1 {
+        Pass::Dct8 => active(8),
+        Pass::Dct16 => active(16),
+        Pass::Dct32 => active(32),
+        _ => return false,
+    };
+    shape.w() >= 16 && mask & !allowed == 0
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn add_low_dct<T>(
+    t: Avx2,
+    shape: &InverseTransformAdd,
+    pairs: &[i32; 16 * PAIR],
+    mask: u32,
+    (dst, stride): (&mut [T], usize),
+    add: impl Fn(&mut [T; 16], __m256i),
+) {
+    let h = shape.h();
+    let weights: &[[u32; 3]] = match h {
+        8 => &tables::LOW8,
+        16 => &tables::LOW16,
+        _ => &tables::LOW32,
+    };
+    let round = Round::new(u32::from(shape.col_shift));
+    for col in (0..shape.w()).step_by(16) {
+        let [base, odd, even] = tables::low_indices(h).map(|q| {
+            if mask & (1 << q) == 0 {
+                return [_mm256_setzero_si256(); 2];
+            }
+            let at = q * PAIR + col;
+            let (a, b) = (load8(t, pairs, at), load8(t, pairs, at + 8));
+            [
+                _mm256_permute2x128_si256::<0x20>(a, b),
+                _mm256_permute2x128_si256::<0x31>(a, b),
+            ]
+        });
+        for (r, &[k0, k1, k2]) in weights.iter().enumerate() {
+            let at = r * stride + col;
+            let Some(out) = dst.get_mut(at..).and_then(<[_]>::first_chunk_mut::<16>) else {
+                return;
+            };
+            let dot = |i: usize| {
+                let x = madd_splat(round.rnd, base[i], k0);
+                let x = madd_splat(x, odd[i], k1);
+                _mm256_sra_epi32(madd_splat(x, even[i], k2), round.shift)
+            };
+            let res = _mm256_packs_epi32(dot(0), dot(1));
+            add(out, res);
+        }
+    }
+}
+
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn add_tile<const W: usize>(t: Avx2, tile: &[i32; 512], h: usize, dst: &mut [u8], stride: usize) {
@@ -1234,12 +1307,7 @@ fn add_tile<const W: usize>(t: Avx2, tile: &[i32; 512], h: usize, dst: &mut [u8]
             return;
         };
         for (half, out) in row.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let pred: __m128i = fearless_simd::u8x16::load_array_ref(t, out).into();
-            let res = load8(t, tile, r * TILE_ROW + 8 * half);
-            let sum = _mm256_adds_epi16(_mm256_cvtepu8_epi16(pred), res);
-            let sum = _mm256_permute4x64_epi64::<0x08>(_mm256_packus_epi16(sum, sum));
-            let sum: fearless_simd::u8x16<Avx2> = _mm256_castsi256_si128(sum).simd_into(t);
-            sum.store_array(out);
+            add_16_pixels(t, out, load8(t, tile, r * TILE_ROW + 8 * half));
         }
     }
 }
@@ -1576,12 +1644,17 @@ fearless_simd::kernel!(
             if w <= 8 {
                 sinks.dst = (dst, stride);
                 cols::<DIRECT>(t, shape, pairs, mask, sinks);
-            } else if w == 16 {
-                cols::<TILE>(t, shape, pairs, mask, sinks);
-                add_tile::<16>(t, tile, h, dst, stride);
+            } else if low_dct(shape, mask) {
+                add_low_dct(t, shape, pairs, mask, (dst, stride), |out, res| {
+                    add_16_pixels(t, out, res);
+                });
             } else {
                 cols::<TILE>(t, shape, pairs, mask, sinks);
-                add_tile::<32>(t, tile, h, dst, stride);
+                if w == 16 {
+                    add_tile::<16>(t, tile, h, dst, stride);
+                } else {
+                    add_tile::<32>(t, tile, h, dst, stride);
+                }
             }
             return;
         };
@@ -1627,6 +1700,13 @@ fearless_simd::kernel!(
         };
         if rows_saturated(t, pairs, mask, w) {
             return false;
+        }
+        if low_dct(shape, mask) {
+            let limit = _mm256_set1_epi16(max);
+            add_low_dct(t, shape, pairs, mask, (dst, stride), |out, res| {
+                add_words(t, out, res, limit);
+            });
+            return true;
         }
         let sinks = Sinks {
             tile,

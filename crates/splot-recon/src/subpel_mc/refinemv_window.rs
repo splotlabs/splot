@@ -97,10 +97,10 @@ fn centre_ends_search(
     shift: u32,
 ) -> Option<bool> {
     let sad = splot_core::with_simd!(backend, simd => match geometry {
-        [16, 12] => generic::centre_sad::<_, 16, 12, 256>(simd, windows),
-        [16, _] => generic::centre_sad::<_, 16, 20, 384>(simd, windows),
-        [_, 12] => generic::centre_sad::<_, 24, 12, 384>(simd, windows),
-        _ => generic::centre_sad::<_, 24, 20, 576>(simd, windows),
+        [16, 12] => search_window::generic::centre_sad::<_, 16, 12, 256>(simd, windows),
+        [16, _] => search_window::generic::centre_sad::<_, 16, 20, 384>(simd, windows),
+        [_, 12] => search_window::generic::centre_sad::<_, 24, 12, 384>(simd, windows),
+        _ => search_window::generic::centre_sad::<_, 24, 20, 576>(simd, windows),
     })? >> shift;
     Some(sad - (sad >> 3) < (2 * (geometry[0] - 4) * geometry[1]) as u32)
 }
@@ -285,51 +285,6 @@ pub(super) mod generic {
         (i8x16::load_array(simd, pattern) + a)
             .max(i8x16::splat(simd, lo))
             .min(i8x16::splat(simd, hi))
-    }
-
-    #[expect(
-        clippy::inline_always,
-        reason = "keep the centre SAD in the caller's SIMD scope"
-    )]
-    #[inline(always)]
-    pub(super) fn centre_sad<
-        S: Simd,
-        const STRIDE: usize,
-        const SAD_H: usize,
-        const AREA: usize,
-    >(
-        simd: S,
-        [first, second]: [&[u16]; 2],
-    ) -> Option<u32> {
-        let (first, second) = (first.first_chunk::<AREA>()?, second.first_chunk::<AREA>()?);
-        let zero = u16x8::splat(simd, 0);
-        let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
-        let lanes = |window: &[u16; AREA], at: usize| {
-            window
-                .get(at..)
-                .and_then(<[u16]>::first_chunk::<8>)
-                .map_or(zero, |lanes| u16x8::load_array_ref(simd, lanes))
-        };
-        let width = STRIDE - 4;
-        let mut sums = [zero; 3];
-        for row in (0..SAD_H).step_by(2) {
-            let diff = |at: usize| {
-                let at = (2 + row) * STRIDE + 2 + at;
-                let (x, y) = (lanes(first, at), lanes(second, at));
-                x.max(y) - x.min(y)
-            };
-            for (column, sum) in sums.iter_mut().enumerate().take(width / 8) {
-                *sum += diff(8 * column);
-            }
-            sums[2] += diff(width - 8) & high;
-        }
-        let total = sums
-            .iter()
-            .fold(fearless_simd::u32x4::splat(simd, 0), |total, sum| {
-                let (low, high) = sum.widen();
-                total + low + high
-            });
-        Some(total.reduce_sum())
     }
 
     #[inline(never)]

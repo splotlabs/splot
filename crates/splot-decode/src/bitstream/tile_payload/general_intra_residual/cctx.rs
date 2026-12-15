@@ -13,84 +13,23 @@ use splot_recon::{
 use super::reconstruct::{ReconstructBlockSetup, check_dense_len, reconstruct_block_setup};
 use super::{CoeffBlock, GeneralIntraResidualError, with_residual_scratch};
 
-#[inline]
 fn setup_cctx_pair(
     [u_blk, v_blk]: [CoeffBlock<'_>; 2],
-    [u_len, v_len]: [usize; 2],
     (lw, lh): (u32, u32),
     (qindex, use_ddt, bit_depth): (u32, bool, BitDepth),
-) -> Result<[ReconstructBlockSetup; 2], GeneralIntraResidualError> {
-    let make = |plane, blk: CoeffBlock<'_>, len| {
+) -> [ReconstructBlockSetup; 2] {
+    [(PlaneId::U, u_blk), (PlaneId::V, v_blk)].map(|(plane, blk)| {
         reconstruct_block_setup(
-            (len, qindex, plane, bit_depth),
+            (qindex, plane, bit_depth),
             (lw, lh, u_blk.plane_tx_type()),
             (blk.use_tcq, use_ddt, blk.lossless, None),
         )
-    };
-    let setups = [
-        make(PlaneId::U, u_blk, u_len)?,
-        make(PlaneId::V, v_blk, v_len)?,
-    ];
-    if setups[0].adjusted != setups[1].adjusted || setups[0].samples != setups[1].samples {
-        return Err(super::invalid_reconstruction_state_error(
-            "CCTX paired transform geometry",
-        ));
-    }
-    Ok(setups)
+    })
 }
 
-#[cfg(test)]
+/// Reconstructs the U and V blocks of one CCTX pair over their row-major `preds`.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_general_intra_chroma_cctx_pair_with_predictions<T: ReconSample>(
-    u_blk: CoeffBlock<'_>,
-    u_pred: &[T],
-    v_blk: CoeffBlock<'_>,
-    v_pred: &[T],
-    qindex: u32,
-    lw: u32,
-    lh: u32,
-    cctx_type: usize,
-    use_ddt: bool,
-    bit_depth: BitDepth,
-) -> Result<(Vec<T>, Vec<T>), GeneralIntraResidualError> {
-    let (mut u_out, mut v_out) = (Vec::new(), Vec::new());
-    crate::test_support::with_auto_backend!(b => {
-        reconstruct_cctx_pair_vec(b, [u_blk, v_blk], [u_pred, v_pred], qindex, (lw, lh), cctx_type, use_ddt, bit_depth, [&mut u_out, &mut v_out])
-    })?;
-    Ok((u_out, v_out))
-}
-
-#[expect(clippy::too_many_arguments)]
-pub fn reconstruct_general_intra_chroma_cctx_pair_into_with(
-    backend: SimdBackend,
-    u_blk: CoeffBlock<'_>,
-    u_pred: &[u16],
-    v_blk: CoeffBlock<'_>,
-    v_pred: &[u16],
-    qindex: u32,
-    lw: u32,
-    lh: u32,
-    cctx_type: usize,
-    use_ddt: bool,
-    bit_depth: BitDepth,
-    u_out: &mut Vec<u16>,
-    v_out: &mut Vec<u16>,
-) -> Result<(), GeneralIntraResidualError> {
-    reconstruct_cctx_pair_vec(
-        backend,
-        [u_blk, v_blk],
-        [u_pred, v_pred],
-        qindex,
-        (lw, lh),
-        cctx_type,
-        use_ddt,
-        bit_depth,
-        [u_out, v_out],
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn reconstruct_cctx_pair_vec<T: ReconSample>(
+pub fn reconstruct_cctx_pair_with<T: ReconSample>(
     backend: SimdBackend,
     blocks: [CoeffBlock<'_>; 2],
     preds: [&[T]; 2],
@@ -99,16 +38,9 @@ fn reconstruct_cctx_pair_vec<T: ReconSample>(
     cctx_type: usize,
     use_ddt: bool,
     bd: BitDepth,
-    [u_out, v_out]: [&mut Vec<T>; 2],
-) -> Result<(), GeneralIntraResidualError> {
-    let setups = setup_cctx_pair(
-        blocks,
-        [preds[0].len(), preds[1].len()],
-        log2_size,
-        (qindex, use_ddt, bd),
-    )?;
-    u_out.resize(setups[0].samples, T::default());
-    v_out.resize(setups[1].samples, T::default());
+) -> Result<[Vec<T>; 2], GeneralIntraResidualError> {
+    let setups = setup_cctx_pair(blocks, log2_size, (qindex, use_ddt, bd));
+    let mut outs = preds.map(|pred| vec![T::default(); pred.len()]);
     with_residual_scratch(|sc| {
         let dequants = dequantize_cctx_pair(
             backend,
@@ -120,21 +52,8 @@ fn reconstruct_cctx_pair_vec<T: ReconSample>(
         for ((setup, dequant), (pred, out)) in setups
             .iter()
             .zip(dequants)
-            .zip(preds.into_iter().zip([&mut *u_out, &mut *v_out]))
+            .zip(preds.into_iter().zip(&mut outs))
         {
-            if let Some(fused) = setup.fused_pre_dequant()
-                && fused.add_onto_with(
-                    backend,
-                    pred,
-                    dequant,
-                    (None, bd),
-                    out,
-                    1 << log2_size.0,
-                    &mut sc.transform,
-                )
-            {
-                continue;
-            }
             let res = &mut sc.residual[..setup.samples];
             inverse_transform_2d_outer_with_scratch_and_backend(
                 backend,
@@ -145,8 +64,9 @@ fn reconstruct_cctx_pair_vec<T: ReconSample>(
             )?;
             reconstruct_add_residual_with(backend, pred, res, bd, out)?;
         }
-        Ok(())
-    })
+        Ok::<_, GeneralIntraResidualError>(())
+    })?;
+    Ok(outs)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -163,10 +83,9 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
 ) -> Result<(), GeneralIntraResidualError> {
     let setups = setup_cctx_pair(
         blocks,
-        [size.sample_count(); 2],
         (size.log2_width().into(), size.log2_height().into()),
         (qindex, use_ddt, bd),
-    )?;
+    );
     let dequants = dequantize_cctx_pair(
         backend,
         blocks,
@@ -199,7 +118,7 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
         )?;
         #[cfg(feature = "block-evidence")]
         if capture {
-            super::reconstruct::record_residual(plane, x, y, size, res, true);
+            super::reconstruct::record_residual(plane, x, y, size, res);
         }
         surface.add_adjusted_residual_rect_block_with(backend, plane, x, y, size, res)?;
     }
@@ -257,11 +176,10 @@ mod tests {
         let quant = [3, -7, 5, 2, -2, 5, 11, 9, 1];
         let setups = [PlaneId::U, PlaneId::V].map(|plane| {
             reconstruct_block_setup(
-                (64, 99, plane, BitDepth::Eight),
+                (99, plane, BitDepth::Eight),
                 (3, 3, DCT_DCT),
                 (false, false, false, None),
             )
-            .unwrap()
         });
         let (ps, ss) = (
             [&setups[0].params, &setups[1].params],

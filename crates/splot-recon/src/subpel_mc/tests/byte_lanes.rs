@@ -24,6 +24,58 @@ fn pat_u8(len: usize, width: usize, kind: usize) -> Vec<u8> {
     }
 }
 
+fn check_area_sad(planes: [&[u8]; 2], stride: usize, [x, y]: [usize; 2], size: [usize; 2]) -> u32 {
+    let [a, b] = planes.map(|p| PlaneSlice::from_contiguous(p, stride, p.len() / stride).unwrap());
+    let offset = y * stride + x;
+    let [width, height] = size;
+    let mut sad = 0;
+    for row in (0..height).step_by(2) {
+        for i in row * stride..row * stride + width {
+            sad += u32::from(planes[0][i].abs_diff(planes[1][offset + i]));
+        }
+    }
+    let got = refinemv_area_sad_u8_with(crate::test_backend(), [&a, &b], [[0, 0], [x, y]], size);
+    let starts = [0, offset];
+    let portable =
+        baseline_simd!(s => search_window::generic::area_sad(s, planes, starts, [stride; 2], size));
+    assert_eq!(got, Some(sad), "selected backend {size:?}");
+    assert_eq!(portable, u64::from(sad), "portable {size:?}");
+    sad
+}
+
+#[test]
+fn area_sad_handles_tails_and_accumulator_boundaries() {
+    const LEN: usize = 24 * 172;
+    let mut seed = 0x00a2_2429;
+    let mut random = || std::array::from_fn::<_, LEN, _>(|_| crate::lcg_next(&mut seed) as u8);
+    let (a, b) = (random(), random());
+    let edges = pat_u8(LEN, 24, 2);
+    for size in [[12, 6], [20, 6], [12, 66], [20, 130]] {
+        check_area_sad([&a, &b], 24, [3, 1], size);
+        check_area_sad([&edges; 2], 24, [1, 0], size);
+    }
+    let extremes: [&[u8]; 2] = [&[0; LEN], &[255; LEN]];
+    assert_eq!(check_area_sad(extremes, 24, [0; 2], [20, 172]), 438_600);
+}
+
+#[test]
+fn area_sad_rejects_wrapped_corners_and_unrepresentable_sums() {
+    let backend = crate::test_backend();
+    let height = 2 * (u32::MAX as usize / (20 * 255) + 1);
+    let mut samples = vec![0u8; 20 * height];
+    for pair in samples.chunks_exact_mut(40) {
+        pair[20..].fill(255);
+    }
+    let view = PlaneSlice::from_contiguous(&samples, 20, height).unwrap();
+    let sad = |corner, size| refinemv_area_sad_u8_with(backend, [&view; 2], [[0; 2], corner], size);
+    for corner in [[usize::MAX, 1], [0, usize::MAX]] {
+        assert_eq!(sad(corner, [12, 4]), None);
+    }
+    assert_eq!(sad([0, 1], [20, height - 2]), Some(4_294_965_000));
+    assert_eq!(sad([0, 1], [20, height]), None);
+    assert_eq!(sad([0, 0], [20, height]), Some(0));
+}
+
 #[test]
 fn search_windows_sads_and_bilinear_u8_match_scalar() {
     let (be, rw, rh) = (crate::test_backend(), 72usize, 64usize);
@@ -59,33 +111,14 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
                     .map(|&v| u16::from(v))
                     .eq(exp[..bw * (bh - 1)].iter().copied())
             );
+            let search_size = [bw, bh - 4];
             for allow in [false, true] {
                 let best = super::refinemv_windows::scalar_search(pair, [bw, bh], allow, 0).0;
-                assert_eq!(
-                    refinemv_window::search_bytes(be, pair, [bw, bh - 4], allow),
-                    best
-                );
-                assert_eq!(
-                    baseline_simd!(s => search_window::generic::search(s, pair, [bw, bh - 4], allow)),
-                    best
-                );
+                let native = refinemv_window::search_bytes(be, pair, search_size, allow);
+                let portable = baseline_simd!(s => search_window::generic::search(s, pair, search_size, allow));
+                assert_eq!((native, portable), (best, best));
             }
-            let (sw, sh) = (bw - 4, bh - 4);
-            let tex_ref = tex.as_slice();
-            let sad: u32 = (0..sh)
-                .step_by(2)
-                .flat_map(|row| {
-                    (0..sw).map(move |col| {
-                        u32::from(
-                            tex_ref[row * rw + col].abs_diff(tex_ref[(7 + row) * rw + 3 + col]),
-                        )
-                    })
-                })
-                .sum();
-            assert_eq!(
-                refinemv_area_sad_u8_with(be, [&view; 2], [[0, 0], [3, 7]], [sw, sh]),
-                Some(sad)
-            );
+            check_area_sad([&tex; 2], rw, [3, 7], [bw - 4, bh - 4]);
         }
         for sz in [[8, 8], [16, 8], [8, 16], [32, 16], [24, 6]] {
             let (st, prm) = (sz[0] + 8, bp(9, 4, (pat * 37) as i32 % 256, sz, 4));

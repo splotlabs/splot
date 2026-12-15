@@ -3,9 +3,13 @@
 
 use super::*;
 use crate::error::{len_err, ovf};
-use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
+#[cfg(target_arch = "x86_64")]
+use fearless_simd::Avx2;
 #[cfg(target_arch = "aarch64")]
-use fearless_simd::{Neon, SimdFrom};
+use fearless_simd::Neon;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use fearless_simd::SimdFrom;
+use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
 
 /// Output columns 4..12 of the last block that `subpel_predict_12x12_bilinear_overlap_into_with` predicted, with the reference and geometry it read them at.
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {
@@ -120,22 +124,62 @@ pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
     let lanes = |line: &[T], col: usize| sample_lanes(simd, line, col);
     let (left_weight, right_weight) = (16 - h_phase as u16, h_phase as u16);
     let horizontal = |line: &[T], col: usize| {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx2) = simd.level().as_avx2()
+            && let Some(src) =
+                T::u8_slice(line).and_then(|bytes| bytes.get(col..)?.first_chunk::<9>())
+        {
+            return u16x8::load_array(
+                simd,
+                byte_pair(avx2, src, (left_weight | (right_weight << 8)) as i16),
+            );
+        }
         lanes(line, col) * left_weight + lanes(line, col + 1) * right_weight
     };
     let (top_weight, bottom_weight) = (16 - v_phase as u16, v_phase as u16);
+    let round = |sum: u16x8<S>| {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx2) = simd.level().as_avx2() {
+            return u16x8::load_array(simd, round_q4(avx2, sum.to_array()));
+        }
+        (sum + 8) >> 4
+    };
     match (h_phase, v_phase) {
         (0, 0) => bilinear_12x12_rows::<S, T, REUSE>(block, lanes, |top, _| top),
-        (_, 0) => {
-            bilinear_12x12_rows::<S, T, REUSE>(block, horizontal, |top, _| (top + 8) >> 4);
-        }
+        (_, 0) => bilinear_12x12_rows::<S, T, REUSE>(block, horizontal, |top, _| round(top)),
         (0, _) => bilinear_12x12_rows::<S, T, REUSE>(block, lanes, |top, bottom| {
-            (top * top_weight + bottom * bottom_weight + 8) >> 4
+            round(top * top_weight + bottom * bottom_weight)
         }),
         _ => bilinear_12x12_rows::<S, T, REUSE>(block, horizontal, |top, bottom| {
             bilinear_blend_rows::<S, T>(top, bottom, v_phase as u16)
         }),
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn byte_pair(avx2: Avx2, src: &[u8; 9], weights: i16) -> [u16; 8] {
+        use core::arch::x86_64::{
+            _mm_cvtsi64_si128, _mm_maddubs_epi16, _mm_set1_epi16, _mm_unpacklo_epi8,
+        };
+        let load = |bytes| _mm_cvtsi64_si128(i64::from_le_bytes(bytes));
+        let left = load(src.as_chunks::<8>().0[0]);
+        let right = load(src.as_rchunks::<8>().1[0]);
+        let pairs = _mm_unpacklo_epi8(left, right);
+        u16x8::<Avx2>::simd_from(avx2, _mm_maddubs_epi16(pairs, _mm_set1_epi16(weights))).to_array()
+    }
+);
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn round_q4(avx2: Avx2, sum: [u16; 8]) -> [u16; 8] {
+        use core::arch::x86_64::{_mm_mulhrs_epi16, _mm_set1_epi16};
+        let x = u16x8::load_array(avx2, sum).into();
+        u16x8::<Avx2>::simd_from(avx2, _mm_mulhrs_epi16(x, _mm_set1_epi16(1 << 11))).to_array()
+    }
+);
 
 /// `Round2(top * (16 - v) + bottom * v, 8)` of two horizontal bilinear rows of `T` samples, in 16-bit lanes.
 #[doc(hidden)]
@@ -161,14 +205,21 @@ pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn word_blend_rows<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S> {
-    let (top, bottom, v) = (
-        top.bitcast::<i16x8<S>>(),
-        bottom.bitcast::<i16x8<S>>(),
-        v as i16,
+    let simd = top.simd;
+    #[cfg(target_arch = "x86_64")]
+    if simd.level().as_avx2().is_some() {
+        let delta = (bottom - top).bitcast::<i16x8<S>>();
+        let (lo, hi) = simd.widening_mul_i16x8(delta + delta, i16x8::splat(simd, (v << 11) as i16));
+        let scaled = simd.narrow_i32x4(lo >> 16, hi >> 16).bitcast::<u16x8<S>>();
+        return (top + scaled + 8) >> 4;
+    }
+    let weights = simd.zip_low_i16x8(
+        i16x8::splat(simd, 16 - v as i16),
+        i16x8::splat(simd, v as i16),
     );
-    let delta = bottom - top;
-    let scaled = (delta >> 4) * v + (((delta & 15) * v) >> 4);
-    ((top + scaled + 8) >> 4).bitcast()
+    let (a, b) = simd.interleave_i16x8(top.bitcast(), bottom.bitcast());
+    let blend = |pair| (simd.pairwise_dot_product_i16x8(pair, weights) + 128) >> 8;
+    simd.saturating_narrow_i32x4(blend(a), blend(b)).bitcast()
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -268,8 +319,14 @@ mod tests {
             check_blend::<_, u16>(simd, 16 * 1023);
         });
         let be = crate::test_backend();
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
         let wide: Vec<u16> = (0..1920)
-            .map(|i| ((i * 37 + i / 48 * 19) % 1024) as u16)
+            .map(|i| match (i + 5 * (i / 48)) % 16 {
+                0..=3 => 0,
+                4..=7 => 1023,
+                8..=11 => 1023 * (i % 2) as u16,
+                _ => (crate::lcg_next(&mut seed) % 1024) as u16,
+            })
             .collect();
         let narrow: Vec<u8> = wide.iter().map(|&sv| (sv >> 2) as u8).collect();
         check_12x12(be, &wide, BitDepth::Ten);
@@ -302,6 +359,23 @@ mod tests {
                 .flat_map(|row| buf[row * 16..][..12].iter().copied())
                 .collect()
         };
+        for h in 0..16 {
+            for v in 0..16 {
+                for x in [7, 15] {
+                    let p = at(x, 8, h, v);
+                    assert!(overlap(be, &view, &p, &mut out, 16, &mut carry).unwrap());
+                    for (i, &actual) in flat(&out).iter().enumerate() {
+                        let j = (6 + i / 12) * 48 + x as usize - 2 + i % 12;
+                        let row = |k: usize| {
+                            i32::from(samples[k].to_u16()) * (16 - h)
+                                + i32::from(samples[k + 1].to_u16()) * h
+                        };
+                        let expected = (row(j) * (16 - v) + row(j + 48) * v + 128) >> 8;
+                        assert_eq!(i32::from(actual), expected, "x={x} h={h} v={v} sample={i}");
+                    }
+                }
+            }
+        }
         assert!(overlap(be, &view, &at(7, 8, 5, 9), &mut out, 16, &mut carry).unwrap());
         assert!(
             overlap(

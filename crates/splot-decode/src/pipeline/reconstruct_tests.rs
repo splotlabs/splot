@@ -9,7 +9,7 @@ use crate::bitstream::tile_payload::{
     SupportedChromaMode,
 };
 use crate::test_support::test_backend;
-use splot_recon::{CurrentFrameSurface, IntraCardinalDirection, PixelFormat};
+use splot_recon::{IntraCardinalDirection, PixelFormat};
 
 macro_rules! t_items {
     ($($i:item)*) => { $($i)* };
@@ -17,8 +17,8 @@ macro_rules! t_items {
 
 t_items! {
 fn zero_block() -> LumaCoeffBlock { LumaCoeffBlock::empty(0, false) }
-fn target_8(plane: PlaneId, pos: (usize, usize), log2: (u32, u32)) -> IntraTarget {
-    IntraTarget::from_log2(plane, pos, log2, 0, BitDepth::Eight).unwrap()
+fn target_8(plane: PlaneId, pos: (usize, usize), log2: (u32, u32)) -> BlockTarget {
+    BlockTarget::from_log2(plane, pos, log2, 0, BitDepth::Eight).unwrap()
 }
 fn make_ws(w: usize, h: usize, sample: impl Fn(usize, usize) -> u8) -> CurrentFrameWorkspace<u8> {
     let mut ws = new_general_intra_workspace::<u8>(w, h, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
@@ -40,7 +40,8 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
     };
     let run = |b: CoeffBlock<'_>| {
         let mut ws = make_ws(64, 16, |_, _| 42);
-        reconstruct_inter_block_residual_rect_into(&mut CurrentFrameSurface::Frame(&mut ws), b, PlaneId::Y, 0, 0, 6, 4, 215, true, true)
+        let target = BlockTarget { qindex: 215, use_tcq: true, use_ddt: true, ..target_8(PlaneId::Y, (0, 0), (6, 4)) };
+        crate::test_support::with_auto_backend!(be => add_residual_if_nonzero(be, &mut ws, b, target))
             .map(|()| ws.reconstructed_sample(PlaneId::Y, 0, 0).unwrap())
     };
     assert_eq!(run(block.view(&quant)).unwrap(), 40);

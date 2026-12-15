@@ -7,10 +7,8 @@
 use crate::error::{len_err, ovf, sat_u32};
 use crate::frame::validate_frame_planes;
 use crate::{
-    BitDepth, DecodedFrameInfo, Plane, PlaneId, PlaneRect, PlaneSize, ReconError, ReconSample,
-    Result,
+    DecodedFrameInfo, Plane, PlaneId, PlaneRect, PlaneSize, ReconError, ReconSample, Result,
 };
-use splot_core::simd::SimdBackend;
 
 const ORIGIN_MASK: u32 = 0x00ff_ffff;
 
@@ -341,13 +339,6 @@ impl<'a, T: ReconSample> PlaneMut<'a, T> {
         "Returns the mutable sample buffer starting at coded `(0, 0)`." #[allow(clippy::inline_always)] #[inline(always)] fn samples_mut(&mut self) -> &mut [T] => self.samples;
         "Returns `(samples, stride)` for an in-place block predictor." #[allow(clippy::inline_always)] #[inline(always)] fn prediction_target(&mut self) -> (&mut [T], usize) => (self.samples, self.layout.stride_samples as usize);
         "Borrows this plane immutably as a `PlaneSlice`." fn as_plane_ref(&self) -> PlaneSlice<'_, T> => PlaneSlice::from_parts(self.samples, self.stride_samples(), self.storage_size(), self.visible_rect());
-        "Adds `residual` to `prediction` and writes `Clip1`-clamped samples into this block target."
-        fn add_block_residual_with(&mut self, be: SimdBackend, bd: BitDepth, pred: &[T], res: &[i32]) -> Result<()> => {
-            let st = self.stride_samples();
-            let start = (self.layout.visible_y as usize) * st + (self.layout.visible_x as usize);
-            let dst = if start == 0 { &mut *self.samples } else { self.samples.get_mut(start..).unwrap_or(&mut []) };
-            crate::reconstruct::add_block_residual_into_rows_with(be, pred, res, bd, dst, st, self.layout.visible_width as usize, self.layout.visible_height as usize)
-        };
     }
 }
 
@@ -383,6 +374,7 @@ impl<'a, T: ReconSample> FrameRef<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BitDepth;
     use crate::{DecodedFrame, FramePlanes, OutputIndex, PixelFormat};
 
     #[test]
@@ -422,18 +414,10 @@ mod tests {
         raw[st + 1..st + 3].copy_from_slice(&[0, 1]); // splot-copy-ok: test PlaneMut row write
         raw[2 * st + 1..2 * st + 3].copy_from_slice(&[10, 11]); // splot-copy-ok: test PlaneMut row write
         assert_eq!(rows(mv.as_plane_ref()), [&[0, 1][..], &[10, 11][..]]);
-        mv.add_block_residual_with(
-            crate::test_backend(),
-            BitDepth::Eight,
-            &[5, 6, 7, 8],
-            &[1, 2, -2, 10],
-        )
-        .unwrap();
-        assert_eq!(rows(mv.as_plane_ref()), [&[6, 8][..], &[5, 18][..]]);
         assert_eq!([buf[0], buf[1], buf[4], buf[8]], [0, 1, 10, 20]);
         assert_eq!(
             rows(PlaneSlice::from_published_strided(&buf[..8], 4, 4, 3, 2).unwrap()),
-            [&[0, 1, 2, 3][..], &[10, 6, 8, 13][..]]
+            [&[0, 1, 2, 3][..], &[10, 0, 1, 13][..]]
         );
         assert_eq!(
             PlaneSlice::from_published_padded(&[7u8, 8], 1, usize::MAX, 1, 1, 1, 0)
