@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::error::{len_err, ovf};
-use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
+use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, i16x16, u8x16, u16x8, u16x16};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{Neon, SimdFrom};
 
@@ -117,23 +117,60 @@ pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
     block: Block12x12<'_, T>,
     (h_phase, v_phase): (i32, i32),
 ) {
-    let lanes = |line: &[T], col: usize| sample_lanes(simd, line, col);
+    let lanes = |line: &[T]| [0, 4].map(|col| sample_lanes(simd, line, col));
     let (left_weight, right_weight) = (16 - h_phase as u16, h_phase as u16);
-    let horizontal = |line: &[T], col: usize| {
-        lanes(line, col) * left_weight + lanes(line, col + 1) * right_weight
+    let horizontal = |line: &[T]| {
+        [0, 4].map(|col| {
+            sample_lanes(simd, line, col) * left_weight
+                + sample_lanes(simd, line, col + 1) * right_weight
+        })
     };
     let (top_weight, bottom_weight) = (16 - v_phase as u16, v_phase as u16);
+    let pair = |line: &[T], i| {
+        simd.combine_u16x8(sample_lanes(simd, line, i), sample_lanes(simd, line, i + 4))
+    };
+    let split = |mixed| {
+        let (left, right) = simd.split_u16x16(mixed);
+        [left, right]
+    };
     match (h_phase, v_phase) {
-        (0, 0) => bilinear_12x12_rows::<S, T, REUSE>(block, lanes, |top, _| top),
-        (_, 0) => {
-            bilinear_12x12_rows::<S, T, REUSE>(block, horizontal, |top, _| (top + 8) >> 4);
+        (0, 0) => bilinear_12x12_rows::<S, T, _, REUSE, false>(block, lanes, |top, _| top),
+        (_, 0) => bilinear_12x12_rows::<S, T, _, REUSE, false>(block, horizontal, |top, _| {
+            top.map(|x| (x + 8) >> 4)
+        }),
+        (0, _) if !REUSE => bilinear_12x12_rows::<S, T, _, REUSE, true>(
+            block,
+            |line| pair(line, 0),
+            |top, bottom| split((top * top_weight + bottom * bottom_weight + 8) >> 4),
+        ),
+        (0, _) => bilinear_12x12_rows::<S, T, _, REUSE, true>(block, lanes, |top, bottom| {
+            core::array::from_fn(|i| (top[i] * top_weight + bottom[i] * bottom_weight + 8) >> 4)
+        }),
+        _ if REUSE || cfg!(target_arch = "aarch64") => {
+            bilinear_12x12_rows::<S, T, _, REUSE, true>(block, horizontal, |top, bottom| {
+                core::array::from_fn(|i| {
+                    bilinear_blend_rows::<S, T>(top[i], bottom[i], bottom_weight)
+                })
+            });
         }
-        (0, _) => bilinear_12x12_rows::<S, T, REUSE>(block, lanes, |top, bottom| {
-            (top * top_weight + bottom * bottom_weight + 8) >> 4
-        }),
-        _ => bilinear_12x12_rows::<S, T, REUSE>(block, horizontal, |top, bottom| {
-            bilinear_blend_rows::<S, T>(top, bottom, v_phase as u16)
-        }),
+        _ => bilinear_12x12_rows::<S, T, _, REUSE, true>(
+            block,
+            |line| pair(line, 0) * left_weight + pair(line, 1) * right_weight,
+            |top, bottom| {
+                let mixed = if u8::try_from(T::MAX_VALUE).is_ok() {
+                    (top * top_weight + bottom * bottom_weight + 128) >> 8
+                } else {
+                    let delta = (bottom - top).bitcast::<i16x16<S>>();
+                    let (lo, hi) = simd.widening_mul_i16x16(
+                        delta + delta,
+                        i16x16::splat(simd, (bottom_weight << 11) as i16),
+                    );
+                    let part = simd.narrow_i32x8(lo >> 16, hi >> 16).bitcast::<u16x16<S>>();
+                    (top + part + 8) >> 4
+                };
+                split(mixed)
+            },
+        ),
     }
 }
 
@@ -161,14 +198,11 @@ pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn word_blend_rows<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S> {
-    let (top, bottom, v) = (
-        top.bitcast::<i16x8<S>>(),
-        bottom.bitcast::<i16x8<S>>(),
-        v as i16,
-    );
-    let delta = bottom - top;
-    let scaled = (delta >> 4) * v + (((delta & 15) * v) >> 4);
-    ((top + scaled + 8) >> 4).bitcast()
+    let delta = (bottom - top).bitcast::<i16x8<S>>();
+    let simd = top.simd;
+    let (lo, hi) = simd.widening_mul_i16x8(delta + delta, i16x8::splat(simd, (v << 11) as i16));
+    let scaled = simd.narrow_i32x4(lo >> 16, hi >> 16).bitcast::<u16x8<S>>();
+    (top + scaled + 8) >> 4
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -202,27 +236,30 @@ fn sample_lanes<S: Simd, T: ReconSample>(simd: S, line: &[T], col: usize) -> u16
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn bilinear_12x12_rows<S: Simd, T: ReconSample, const REUSE: bool>(
+fn bilinear_12x12_rows<
+    S: Simd,
+    T: ReconSample,
+    R: Copy,
+    const REUSE: bool,
+    const VERTICAL: bool,
+>(
     (window, ref_stride, output, stride, columns): Block12x12<'_, T>,
-    horizontal: impl Fn(&[T], usize) -> u16x8<S>,
-    vertical: impl Fn(u16x8<S>, u16x8<S>) -> u16x8<S>,
+    horizontal: impl Fn(&[T]) -> R,
+    vertical: impl Fn(R, R) -> [u16x8<S>; 2],
 ) {
-    let line = |row: usize| &window[row * ref_stride..row * ref_stride + 13];
-    let mut top = [horizontal(line(0), 0), horizontal(line(0), 4)];
+    let load = |row: usize| horizontal(&window[row * ref_stride..row * ref_stride + 13]);
+    let mut top = load(0);
     for (row, carried) in columns.iter_mut().enumerate() {
-        let source = line(row + 1);
-        let bottom = [horizontal(source, 0), horizontal(source, 4)];
+        let bottom = load(row + usize::from(VERTICAL));
         let output = &mut output[row * stride..row * stride + 12];
+        let [left, right] = vertical(if VERTICAL { top } else { bottom }, bottom);
         if REUSE {
             output[..4].copy_from_slice(&carried[4..]); // splot-copy-ok: the left neighbour's last four filtered columns
-        } else if let Some(left) = output.first_chunk_mut::<8>() {
-            vertical(top[0], bottom[0]).store_array(left);
+        } else {
+            left.store_slice(&mut output[..8]);
         }
-        let right = vertical(top[1], bottom[1]).to_array();
-        if let Some(slot) = output.last_chunk_mut::<8>() {
-            *slot = right;
-        }
-        *carried = right;
+        right.store_slice(&mut output[4..]);
+        *carried = right.to_array();
         top = bottom;
     }
 }
@@ -268,8 +305,14 @@ mod tests {
             check_blend::<_, u16>(simd, 16 * 1023);
         });
         let be = crate::test_backend();
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
         let wide: Vec<u16> = (0..1920)
-            .map(|i| ((i * 37 + i / 48 * 19) % 1024) as u16)
+            .map(|i| match i % 16 {
+                0..=3 => 0,
+                4..=7 => 1023,
+                8..=11 => 1023 * (i % 2) as u16,
+                _ => (crate::lcg_next(&mut seed) % 1024) as u16,
+            })
             .collect();
         let narrow: Vec<u8> = wide.iter().map(|&sv| (sv >> 2) as u8).collect();
         check_12x12(be, &wide, BitDepth::Ten);
@@ -302,6 +345,23 @@ mod tests {
                 .flat_map(|row| buf[row * 16..][..12].iter().copied())
                 .collect()
         };
+        for h in 0..16 {
+            for v in 0..16 {
+                for x in [7, 15] {
+                    let p = at(x, 8, h, v);
+                    assert!(overlap(be, &view, &p, &mut out, 16, &mut carry).unwrap());
+                    for (i, &actual) in flat(&out).iter().enumerate() {
+                        let j = (6 + i / 12) * 48 + x as usize - 2 + i % 12;
+                        let row = |k: usize| {
+                            i32::from(samples[k].to_u16()) * (16 - h)
+                                + i32::from(samples[k + 1].to_u16()) * h
+                        };
+                        let expected = (row(j) * (16 - v) + row(j + 48) * v + 128) >> 8;
+                        assert_eq!(i32::from(actual), expected, "x={x} h={h} v={v} sample={i}");
+                    }
+                }
+            }
+        }
         assert!(overlap(be, &view, &at(7, 8, 5, 9), &mut out, 16, &mut carry).unwrap());
         assert!(
             overlap(
