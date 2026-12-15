@@ -293,10 +293,7 @@ fn adapt_row_lanes(
     if lanes.len() >= 8 {
         adapted.store_slice(&mut lanes[..8]);
     } else {
-        let word = adapted.bitcast::<u64x2<LaneToken>>().as_array()[0];
-        for (lane, entry) in lanes.iter_mut().take(4).enumerate() {
-            *entry = (word >> (16 * lane)) as u16;
-        }
+        store_row_word::<4>(lanes, adapted.bitcast::<u64x2<LaneToken>>().as_array()[0]);
     }
 }
 
@@ -407,24 +404,29 @@ const fn low_word_interval(n: usize) -> bool {
     n <= 4
 }
 
+/// A searched row: its entries, `32768 - entry` in the probability lanes (zero in the others), and the lanes below the symbol.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+type RowLanes = (u16x8<LaneToken>, u16x8<LaneToken>, mask16x8<LaneToken>);
+
 /// The lane search of [`early_exit_search`] in one register: the signed high-half multiply and the compare.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn search_lanes<const N: usize>(
     token: LaneToken,
-    row: u16x8<LaneToken>,
+    value: u16x8<LaneToken>,
     increments: [u16; 8],
     range7: u16,
     threshold: i16,
     range: u16,
-) -> (u32, u16, u16, mask16x8<LaneToken>) {
+) -> (u32, u16, u16, RowLanes) {
     let scale = u16x8::load_array(token, const { row_scale_lanes::<N>() });
-    let f = scale.saturating_sub(row);
-    let pp4 = ((f >> EC_PROB_SHIFT) << 6) + u16x8::load_array(token, increments);
+    let gap = scale.saturating_sub(value);
+    let pp4 = ((gap >> EC_PROB_SHIFT) << 6) + u16x8::load_array(token, increments);
     let scaled = mul_high(token, range7, pp4.bitcast());
     let boundaries: u16x8<LaneToken> = (scaled << 3).bitcast();
     let below = scaled.simd_gt(i16x8::splat(token, threshold));
+    let row = (value, gap, below);
     if low_word_interval(N) {
         let word = |lanes: i16x8<LaneToken>| lanes.bitcast::<u64x2<LaneToken>>().as_array()[0];
         #[cfg(any(not(target_arch = "x86_64"), target_feature = "popcnt"))]
@@ -434,7 +436,7 @@ fn search_lanes<const N: usize>(
         let low = word(boundaries.bitcast());
         let cur = low.wrapping_shr(shift) as u16;
         let prev = ((low << 16) | u64::from(range)).wrapping_shr(shift) as u16;
-        return (shift >> 4, cur, prev, below);
+        return (shift >> 4, cur, prev, row);
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "popcnt"))]
     let above = below.to_bitmask().count_ones();
@@ -450,7 +452,7 @@ fn search_lanes<const N: usize>(
     let mut lanes = [range; 9];
     boundaries.store_slice(&mut lanes[1..]);
     let symbol = above as usize & 7;
-    (above, lanes[symbol + 1], lanes[symbol], below)
+    (above, lanes[symbol + 1], lanes[symbol], row)
 }
 
 /// `count_ones` of a lane bitmask of at most eight lanes on an x86-64 floor without `popcnt`: each nibble's count from one constant.
@@ -473,7 +475,7 @@ const fn row_lanes(n: usize) -> usize {
     }
 }
 
-/// The search of an `N`-ary row (`N > 2`) in vector lanes: the symbol, its boundaries, the loaded row and the lanes above the value.
+/// The search of an `N`-ary row (`N > 2`) in vector lanes: the symbol, its boundaries and the searched row.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
@@ -482,9 +484,9 @@ fn row_search_lanes<const N: usize>(
     cdf: &[u16],
     symbol_value: u32,
     range: u32,
-) -> (u32, u32, u32, u16x8<LaneToken>, mask16x8<LaneToken>) {
+) -> (u32, u32, u32, RowLanes) {
     let value = load_row_lanes(token, cdf, row_lanes(N));
-    let (above, cur, prev, below) = search_lanes::<N>(
+    let (above, cur, prev, row) = search_lanes::<N>(
         token,
         value,
         const { prob_inc_lanes::<N>() },
@@ -492,34 +494,34 @@ fn row_search_lanes<const N: usize>(
         (symbol_value >> 3) as i16,
         range as u16,
     );
-    (above & 7, u32::from(cur), u32::from(prev), value, below)
+    (above & 7, u32::from(cur), u32::from(prev), row)
 }
 
-/// The § 8.2.6 step on the `N - 1` probabilities of the row `value` was loaded from, shrinking the lanes `below` the symbol.
+/// The § 8.2.6 use of a row whose adaptation state is `state`: the step on the lanes of `row`, shrinking the lanes below the symbol, and the count. One store writes all the lanes that the next read of the row loads, because a load that spans several recent stores waits for them.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn adapt_lanes<const N: usize>(
     token: LaneToken,
     cdf: &mut [u16],
-    value: u16x8<LaneToken>,
-    below: mask16x8<LaneToken>,
-    rate: u32,
+    (value, gap, below): RowLanes,
+    state: u16,
 ) {
-    let shrunk = value - (value >> rate);
-    let grown = value + ((u16x8::splat(token, CDF_PROB_SCALE as u16) - value) >> rate);
-    let adapted = below.select(shrunk, grown);
-    if N == 8 {
-        adapted.store_slice(&mut cdf[..8]);
-    } else {
-        let words = *adapted.bitcast::<u64x2<LaneToken>>().as_array();
-        let low = if N == 3 { 2 } else { 4 };
-        for (lane, entry) in cdf[..low].iter_mut().enumerate() {
-            *entry = (words[0] >> (16 * lane)) as u16;
-        }
-        for (lane, entry) in cdf[4..].iter_mut().take(N.saturating_sub(5)).enumerate() {
-            *entry = (words[1] >> (16 * lane)) as u16;
-        }
+    let entry = trusted_rate::<N>(state);
+    let rate = entry & RATE_BITS;
+    let adapted = below.select(value - (value >> rate), value + (gap >> rate));
+    let mut count = [0u64; 2];
+    count[(N - 1) / 4] = u64::from(counted(0, entry)) << (16 * ((N - 1) % 4));
+    let used = adapted + u64x2::load_array(token, count).bitcast::<u16x8<LaneToken>>();
+    if N > 6 {
+        return used.store_slice(&mut cdf[..8]);
+    }
+    store_row_word::<4>(cdf, used.bitcast::<u64x2<LaneToken>>().as_array()[0]);
+    if N == 6 {
+        cdf[4] = used.as_array()[4];
+    }
+    if N > 4 {
+        cdf[N - 1] = counted(state, entry);
     }
 }
 
@@ -1445,14 +1447,12 @@ impl<'a> SymbolDecoder<'a> {
         symbol_value: u32,
         update: bool,
     ) -> u32 {
-        let (symbol, cur, prev, value, below) =
+        let (symbol, cur, prev, row) =
             row_search_lanes::<N>(token, cdf, symbol_value, self.range());
         self.consume(cur << 16, prev << 16);
         if update {
             let state = cdf[N - 1];
-            let rate = trusted_rate::<N>(state);
-            adapt_lanes::<N>(token, cdf, value, below, rate & RATE_BITS);
-            cdf[N - 1] = counted(state, rate);
+            adapt_lanes::<N>(token, cdf, row, state);
         }
         symbol
     }
