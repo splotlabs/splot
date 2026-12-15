@@ -588,7 +588,7 @@ fn portable<S: Simd, F: TapPairs, T: LumaSimdSource, const ROWS: usize, const RE
     };
     let pairs = F::TAPS.len() / 2;
     macro_rules! pair_step {
-        ($pair:literal) => {
+        ($($pair:literal),*) => {$(
             if $pair < pairs
                 && let Some(weights) = weights.get($pair)
             {
@@ -600,16 +600,9 @@ fn portable<S: Simd, F: TapPairs, T: LumaSimdSource, const ROWS: usize, const RE
                 #[cfg(target_arch = "x86_64")]
                 add(term(2 * $pair).interleave(term(2 * $pair + 1)), weights);
             }
-        };
+        )*};
     }
-    pair_step!(0);
-    pair_step!(1);
-    pair_step!(2);
-    pair_step!(3);
-    pair_step!(4);
-    pair_step!(5);
-    pair_step!(6);
-    pair_step!(7);
+    pair_step!(0, 1, 2, 3, 4, 5, 6, 7);
     if let Some(weights) = weights.get(pairs) {
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -721,16 +714,11 @@ macro_rules! madd_row_kernel {
                     )
                 };
                 let halves = |weights: &MaddWeights| -> [__m256i; 2] {
-                    debug_assert!(
-                        !SAME || weights[0] == weights[1],
-                        "SAME needs uniform weights"
-                    );
+                    if SAME {
+                        debug_assert_eq!(weights[0], weights[1]);
+                    }
                     let low = i16x16::load_array_ref($t, &weights[0]).into();
-                    let high = if SAME {
-                        low
-                    } else {
-                        i16x16::load_array_ref($t, &weights[1]).into()
-                    };
+                    let high = i16x16::load_array_ref($t, &weights[usize::from(!SAME)]).into();
                     [low, high]
                 };
                 let mut sums = [[_mm256_setzero_si256(); 2]; N];
@@ -742,7 +730,8 @@ macro_rules! madd_row_kernel {
                     sums[1] = _mm256_add_epi32(sums[1], high);
                 };
                 let pairs = taps.len() / 2;
-                for (pair, weights) in weights.iter().enumerate().take(pairs) {
+                let body = if N == 2 && pairs == 8 { 7 } else { pairs };
+                for (pair, weights) in weights.iter().enumerate().take(body) {
                     let weights = halves(weights);
                     for n in 0..N {
                         add(n, term(n, 2 * pair), term(n, 2 * pair + 1), weights);
@@ -752,6 +741,17 @@ macro_rules! madd_row_kernel {
                     let weights = halves(weights);
                     for n in 0..N {
                         add(n, load(n + r, r), _mm256_set1_epi16(1), weights);
+                    }
+                }
+                if body < pairs
+                    && let Some(weights) = weights.get(body)
+                {
+                    let weights = halves(weights);
+                    let lanes = _mm256_or_si256(weights[0], weights[1]);
+                    if _mm256_testz_si256(lanes, lanes) == 0 {
+                        for n in 0..N {
+                            add(n, term(n, 2 * body), term(n, 2 * body + 1), weights);
+                        }
                     }
                 }
                 sums.map(|[low, high]| {
