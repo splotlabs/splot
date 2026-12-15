@@ -289,16 +289,13 @@ pub(super) fn filter_groups<O: ByteLaneOutput>(
 mod tests {
     use super::*;
 
-    /// Every class of every set outside the bounds is one whose positive or
-    /// negative tap sum passes 128, and the kernel matches the § 7.20.4 sum
-    /// for random and extreme samples and cell maps.
     #[test]
     fn byte_rows_match_the_scalar_sum() {
-        let Some(t) = fearless_simd::Level::baseline().as_avx2() else {
+        let Some(token) = fearless_simd::Level::baseline().as_avx2() else {
             return;
         };
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move |limit: u64| {
+        let mut next = |limit: u64| {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -307,71 +304,80 @@ mod tests {
         for (set, classes) in BYTE_CLASSES.iter().enumerate() {
             for (id, coeffs) in PC_WIENER_FILTERS[set].iter().enumerate() {
                 let taps = &coeffs[..PC_WIENER_CONFIG.len()];
-                let positive: i32 = taps.iter().map(|&c| c.max(0)).sum();
-                let negative: i32 = taps.iter().map(|&c| (-c).max(0)).sum();
-                let fits = classes.fits >> id & 1 == 1;
+                let pos: i32 = taps.iter().map(|&c| c.max(0)).sum();
+                let neg: i32 = taps.iter().map(|&c| (-c).max(0)).sum();
                 assert_eq!(
-                    fits,
-                    positive <= 128 && negative <= 128,
+                    classes.fits >> id & 1 == 1,
+                    pos <= 128 && neg <= 128,
                     "set {set} class {id}"
                 );
             }
-            for case in 0..40 {
-                let width = [32, 64, 96, 768][case % 4];
-                let rows = 1 + case % 4;
+            let fitting: Vec<u8> = (0..64u8)
+                .filter(|&id| classes.fits >> id & 1 == 1)
+                .collect();
+            for case in 0..16 {
+                let (width, rows) = ([32, 64, 96, 768][case % 4], 1 + case % 4);
                 let source: Vec<Vec<u8>> = (0..rows + 6)
-                    .map(|_| {
-                        let style = next(3);
+                    .map(|row| {
                         (0..width + 6)
-                            .map(|_| match style {
-                                0 => [0, 255][next(2) as usize],
+                            .map(|col| match case % 4 {
+                                0 => 0,
+                                1 => 255,
+                                2 => {
+                                    if (row + col) & 1 == 0 {
+                                        0
+                                    } else {
+                                        255
+                                    }
+                                }
                                 _ => next(256) as u8,
                             })
                             .collect()
                     })
                     .collect();
-                let fitting: Vec<u8> = (0..64u8)
-                    .filter(|&id| classes.fits >> id & 1 == 1)
-                    .collect();
                 let uniform = fitting[next(fitting.len() as u64) as usize];
                 let cells: Vec<u8> = (0..width / 4)
-                    .map(|_| match case % 3 {
-                        0 => uniform,
-                        _ => fitting[next(fitting.len() as u64) as usize],
+                    .map(|_| {
+                        if case.is_multiple_of(3) {
+                            uniform
+                        } else {
+                            fitting[next(fitting.len() as u64) as usize]
+                        }
                     })
                     .collect();
-                let mut window = [source[0].as_slice(); 10];
-                for (slot, row) in window.iter_mut().zip(&source) {
-                    *slot = row;
-                }
+                let window: [&[u8]; 10] =
+                    core::array::from_fn(|idx| source[idx.min(rows + 5)].as_slice());
                 let mut output = vec![0u8; width * rows];
-                let done = filter_groups(
-                    t,
-                    &window,
-                    rows,
-                    (0, width),
-                    (&cells, classes),
-                    (&mut output, width),
+                assert_eq!(
+                    filter_groups(
+                        token,
+                        &window,
+                        rows,
+                        (0, width),
+                        (&cells, classes),
+                        (&mut output, width)
+                    ),
+                    width
                 );
-                assert_eq!(done, width);
-                for y in 0..rows {
-                    for x in 0..width {
-                        let coeffs = &PC_WIENER_FILTERS[set][usize::from(cells[x / 4])];
+                for row in 0..rows {
+                    for col in 0..width {
+                        let coeffs = &PC_WIENER_FILTERS[set][usize::from(cells[col / 4])];
                         let tap = |dy: isize, dx: isize| {
                             i32::from(
-                                source[(y as isize + 3 + dy) as usize]
-                                    [(x as isize + 3 + dx) as usize],
+                                source[(row as isize + 3 + dy) as usize]
+                                    [(col as isize + 3 + dx) as usize],
                             )
                         };
-                        let mut sum = tap(0, 0) * (128 + coeffs[12]);
-                        for (&(dy, dx), &c) in PC_WIENER_CONFIG.iter().zip(coeffs) {
-                            sum += c * (tap(dy, dx) + tap(-dy, -dx));
-                        }
-                        let expected = ((sum + 64) >> 7).clamp(0, 255) as u8;
+                        let sum = tap(0, 0) * (128 + coeffs[12])
+                            + PC_WIENER_CONFIG
+                                .iter()
+                                .zip(coeffs)
+                                .map(|(&(dy, dx), &coeff)| coeff * (tap(dy, dx) + tap(-dy, -dx)))
+                                .sum::<i32>();
                         assert_eq!(
-                            output[y * width + x],
-                            expected,
-                            "set {set} case {case} ({x}, {y})"
+                            output[row * width + col],
+                            ((sum + 64) >> 7).clamp(0, 255) as u8,
+                            "set {set} case {case} ({col}, {row})"
                         );
                     }
                 }

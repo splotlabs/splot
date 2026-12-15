@@ -7,7 +7,7 @@
 
 use core::ops::Range;
 
-use splot_core::symbol_encoder::SymbolSink;
+use crate::symbol_encoder::SymbolSink;
 
 use super::encoder_leaf::MvdCoding;
 use super::{

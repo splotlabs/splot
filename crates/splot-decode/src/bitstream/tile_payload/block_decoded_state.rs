@@ -2,46 +2,32 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 5.20.2.3 per-block `BlockDecoded` flag state.
-//!
-//! Feature tracking: `DECODE-GENERAL-INTRA-BLOCK-DECODED`.
-//!
-//! `BlockDecoded[plane][y][x]` stores one boolean per 4x4 sample block per plane,
-//! where a `1` means the corresponding 4x4 block has already been decoded
-//! (`docs/spec/av2/1.0.0/06-syntax-structures-semantics.md` line 6405). The array
-//! is **superblock-relative**: every index is measured from the current
-//! superblock origin, so `y == -1` / `x == -1` are the top / left edge and the
-//! array is re-initialized by § 5.20.2.3 `clear_block_decoded_flags` at the start
-//! of every superblock (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-20-2-3`).
-//!
-//! The general intra § 7.13.2.1 edge derivation reads the above-right
-//! (`num4AboveRight`) and below-left (`num4BelowLeft`) availability via § 5.20.7.25
-//! `count_top_right_avail` / `count_bottom_left_avail`
-//! (`docs/spec/av2/1.0.0/05-syntax-structures.md`, lines 15173 / 15185) over this
-//! state; the per-block update (`BlockDecoded[plane][(subBlockMiRow >> subY) + i]
-//! [(subBlockMiCol >> subX) + j] = 1`, line 15113) is applied after each
-//! transform block reconstructs so a later sub-block reads the correct sentinel.
 
 const MAX_PLANES: usize = 3;
-/// A superblock is at most 64 4x4 cells on each side, so one word holds a row.
 const MAX_CELLS: usize = 64;
 
-/// `BlockDecoded` for one superblock: bit `x` of `rows[plane][y]` is cell
-/// `(x, y)`. The `y == -1` row and `x == -1` column are not stored: § 5.20.2.3
-/// sets them to the leading `above_len` / `left_len` cells, and no block
-/// writes them. Cells right of the superblock (`x >= sbSize4`) stay 0 for
-/// `y >= 0`, so they need no storage either.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TileBlockDecodedState {
-    subsampling_x: usize,
-    subsampling_y: usize,
-    num_planes: usize,
-    sb_size4: usize,
-    mi_col_end: usize,
-    mi_row_end: usize,
-    above_len: [usize; MAX_PLANES],
-    left_len: [usize; MAX_PLANES],
-    plane_rows: [usize; MAX_PLANES],
-    rows: [[u64; MAX_CELLS]; MAX_PLANES],
+pub_structs! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct TileBlockDecodedState {
+        subsampling_x: usize, subsampling_y: usize, num_planes: usize, sb_size4: usize,
+        mi_col_end: usize, mi_row_end: usize, above_len: [usize; MAX_PLANES],
+        left_len: [usize; MAX_PLANES], plane_rows: [usize; MAX_PLANES],
+        rows: [[u64; MAX_CELLS]; MAX_PLANES],
+    }
+}
+
+pub_enums! {
+    #[derive(Debug, thiserror::Error)]
+    pub enum TileBlockDecodedStateError {
+        #[error("BlockDecoded state requires 1..=3 planes, got {num_planes}")]
+        InvalidPlanes { num_planes: usize },
+        #[error("BlockDecoded state requires a non-empty superblock")]
+        EmptySuperblock,
+        #[error("BlockDecoded state has invalid {axis} subsampling shift {value}")]
+        InvalidSubsampling { axis: &'static str, value: usize },
+        #[error("BlockDecoded state dimension overflow")]
+        Overflow,
+    }
 }
 
 impl Default for TileBlockDecodedState {
@@ -62,62 +48,49 @@ impl Default for TileBlockDecodedState {
 }
 
 impl TileBlockDecodedState {
-    #[cfg(test)]
-    pub(crate) fn new(
-        num_planes: usize,
-        subsampling_x: usize,
-        subsampling_y: usize,
-        sb_size4: usize,
-        mi_col_end: usize,
-        mi_row_end: usize,
-    ) -> Result<Self, TileBlockDecodedStateError> {
-        let mut state = Self::default();
-        state.reset(
-            num_planes,
-            subsampling_x,
-            subsampling_y,
-            sb_size4,
-            mi_col_end,
-            mi_row_end,
-        )?;
-        Ok(state)
+    crate_getters! {
+        #[cfg(test)] pub(crate) fn new(np: usize, sx: usize, sy: usize, sb: usize, ce: usize, re: usize) -> Result<Self, TileBlockDecodedStateError> {
+            let mut s = Self::default(); s.reset(np, sx, sy, sb, ce, re)?; Ok(s)
+        }
+        pub(crate) const fn subsampling(&self, plane: usize) -> (usize, usize) => crate::tile::block_context::plane_subsampling_idx(plane, self.subsampling_x, self.subsampling_y);
+        pub(crate) fn set_luma_transform(&mut self, x: usize, y: usize, w4: usize, h4: usize) => self.set_block(0, (y >> 2) & self.sb_size4.saturating_sub(1), (x >> 2) & self.sb_size4.saturating_sub(1), w4, h4);
     }
 
-    /// Lays this state out for another tile.
     #[inline]
     pub fn reset(
         &mut self,
         num_planes: usize,
-        subsampling_x: usize,
-        subsampling_y: usize,
+        sx: usize,
+        sy: usize,
         sb_size4: usize,
         mi_col_end: usize,
         mi_row_end: usize,
     ) -> Result<(), TileBlockDecodedStateError> {
+        use TileBlockDecodedStateError as E;
         if num_planes == 0 || num_planes > MAX_PLANES {
-            return Err(TileBlockDecodedStateError::InvalidPlanes { num_planes });
+            return Err(E::InvalidPlanes { num_planes });
         }
         if sb_size4 == 0 {
-            return Err(TileBlockDecodedStateError::EmptySuperblock);
+            return Err(E::EmptySuperblock);
         }
         if sb_size4 > MAX_CELLS {
-            return Err(TileBlockDecodedStateError::Overflow);
+            return Err(E::Overflow);
         }
-        if subsampling_x > 1 {
-            return Err(TileBlockDecodedStateError::InvalidSubsampling {
+        if sx > 1 {
+            return Err(E::InvalidSubsampling {
                 axis: "horizontal",
-                value: subsampling_x,
+                value: sx,
             });
         }
-        if subsampling_y > 1 {
-            return Err(TileBlockDecodedStateError::InvalidSubsampling {
+        if sy > 1 {
+            return Err(E::InvalidSubsampling {
                 axis: "vertical",
-                value: subsampling_y,
+                value: sy,
             });
         }
         *self = Self {
-            subsampling_x,
-            subsampling_y,
+            subsampling_x: sx,
+            subsampling_y: sy,
             num_planes,
             sb_size4,
             mi_col_end,
@@ -130,27 +103,42 @@ impl TileBlockDecodedState {
         Ok(())
     }
 
-    pub const fn num_planes(&self) -> usize {
-        self.num_planes
-    }
-
-    pub(crate) const fn subsampling(&self, plane: usize) -> (usize, usize) {
-        crate::tile::block_context::plane_subsampling_idx(
-            plane,
-            self.subsampling_x,
-            self.subsampling_y,
-        )
-    }
-
     #[inline]
     pub fn clear_superblock(&mut self, r: usize, c: usize) {
         for plane in 0..self.num_planes {
-            let (sub_x, sub_y) = self.subsampling(plane);
+            let (sx, sy) = self.subsampling(plane);
             let rows = self.plane_rows[plane];
-            self.above_len[plane] = (self.mi_col_end.saturating_sub(c) >> sub_x)
-                .min(((2 * self.sb_size4) >> sub_x) + 1);
-            self.left_len[plane] = (self.mi_row_end.saturating_sub(r) >> sub_y).min(rows);
+            self.above_len[plane] =
+                (self.mi_col_end.saturating_sub(c) >> sx).min(((2 * self.sb_size4) >> sx) + 1);
+            self.left_len[plane] = (self.mi_row_end.saturating_sub(r) >> sy).min(rows);
             self.rows[plane][..rows].fill(0);
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "shared hot body of set_block and set_leaf"
+    )]
+    #[inline(always)]
+    fn mark_planes(
+        &mut self,
+        planes: core::ops::Range<usize>,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        max_rows: usize,
+    ) {
+        let width = w.max(1).min(MAX_CELLS.saturating_sub(x));
+        let end_y = (y + h.max(1)).min(max_rows);
+        if width == 0 || y >= end_y {
+            return;
+        }
+        let mask = (u64::MAX >> (MAX_CELLS - width)) << x;
+        for plane in planes {
+            for row in &mut self.rows[plane][y..end_y] {
+                *row |= mask;
+            }
         }
     }
 
@@ -158,69 +146,50 @@ impl TileBlockDecodedState {
     pub fn set_block(
         &mut self,
         plane: usize,
-        sub_block_mi_row: usize,
-        sub_block_mi_col: usize,
+        mi_row: usize,
+        mi_col: usize,
         step_x4: usize,
         step_y4: usize,
     ) {
         if plane >= self.num_planes {
             return;
         }
-        let (sub_x, sub_y) = self.subsampling(plane);
-        let x = sub_block_mi_col >> sub_x;
-        let y = sub_block_mi_row >> sub_y;
-        let width = step_x4.max(1).min(MAX_CELLS.saturating_sub(x));
-        let end_y = (y + step_y4.max(1)).min(self.plane_rows[plane]);
-        if width == 0 || y >= end_y {
-            return;
-        }
-        let mask = (u64::MAX >> (MAX_CELLS - width)) << x;
-        for row in &mut self.rows[plane][y..end_y] {
-            *row |= mask;
-        }
+        let (sx, sy) = self.subsampling(plane);
+        self.mark_planes(
+            plane..plane + 1,
+            mi_col >> sx,
+            mi_row >> sy,
+            step_x4,
+            step_y4,
+            self.plane_rows[plane],
+        );
     }
 
-    /// [`Self::set_block`] of a whole leaf over `planes`, with the chroma
-    /// planes, which share their geometry, written in one pass.
     #[inline]
     pub(crate) fn set_leaf(
         &mut self,
         planes: core::ops::Range<usize>,
-        sub_block_mi_row: usize,
-        sub_block_mi_col: usize,
-        width4: usize,
-        height4: usize,
+        mi_row: usize,
+        mi_col: usize,
+        w4: usize,
+        h4: usize,
     ) {
         if planes.start == 0 {
-            self.set_block(0, sub_block_mi_row, sub_block_mi_col, width4, height4);
+            self.set_block(0, mi_row, mi_col, w4, h4);
         }
         let chroma = planes.start.max(1)..planes.end.min(self.num_planes);
-        if chroma.is_empty() {
-            return;
-        }
-        let x = sub_block_mi_col >> self.subsampling_x;
-        let y = sub_block_mi_row >> self.subsampling_y;
-        let width = (width4 >> self.subsampling_x)
-            .max(1)
-            .min(MAX_CELLS.saturating_sub(x));
-        let end_y = (y + (height4 >> self.subsampling_y).max(1)).min(self.plane_rows[1]);
-        if width == 0 || y >= end_y {
-            return;
-        }
-        let mask = (u64::MAX >> (MAX_CELLS - width)) << x;
-        for plane in chroma {
-            for row in &mut self.rows[plane][y..end_y] {
-                *row |= mask;
-            }
+        if !chroma.is_empty() {
+            self.mark_planes(
+                chroma,
+                mi_col >> self.subsampling_x,
+                mi_row >> self.subsampling_y,
+                w4 >> self.subsampling_x,
+                h4 >> self.subsampling_y,
+                self.plane_rows[1],
+            );
         }
     }
 
-    pub(crate) fn set_luma_transform(&mut self, x: usize, y: usize, width4: usize, height4: usize) {
-        let sb_mask = self.sb_size4.saturating_sub(1);
-        self.set_block(0, (y >> 2) & sb_mask, (x >> 2) & sb_mask, width4, height4);
-    }
-
-    /// § 5.20.7.24 `count_top_right_avail` at superblock cell `(x4, y4)`.
     #[inline]
     pub(crate) fn count_top_right_avail(
         &self,
@@ -243,7 +212,6 @@ impl TileBlockDecodedState {
         decoded.min(w4)
     }
 
-    /// § 5.20.7.24 `count_bottom_left_avail` at superblock cell `(x4, y4)`.
     #[inline]
     pub(crate) fn count_bottom_left_avail(
         &self,
@@ -269,42 +237,14 @@ impl TileBlockDecodedState {
             .count()
     }
 
-    #[inline]
-    pub const fn sb_size4(&self) -> usize {
-        self.sb_size4
+    pub_getters! {
+        "Number of active planes." const fn num_planes(&self) -> usize => self.num_planes;
+        "Superblock size in 4x4 units." const fn sb_size4(&self) -> usize => self.sb_size4;
+        "Vertical subsampling shift for `plane`." const fn sub_y(&self, plane: usize) -> usize => self.subsampling(plane).1;
+        "Superblock row count for `plane`." const fn plane_rows(&self, plane: usize) -> usize => self.plane_rows[plane];
+        "Bitset rows for `plane`." fn raw_rows(&self, plane: usize) -> &[u64] => &self.rows[plane];
+        "Mutable bitset rows for `plane`." fn raw_rows_mut(&mut self, plane: usize) -> &mut [u64] => &mut self.rows[plane];
     }
-
-    #[inline]
-    pub const fn sub_y(&self, plane: usize) -> usize {
-        self.subsampling(plane).1
-    }
-
-    #[inline]
-    pub const fn plane_rows(&self, plane: usize) -> usize {
-        self.plane_rows[plane]
-    }
-
-    #[inline]
-    pub fn raw_rows(&self, plane: usize) -> &[u64] {
-        &self.rows[plane]
-    }
-
-    #[inline]
-    pub fn raw_rows_mut(&mut self, plane: usize) -> &mut [u64] {
-        &mut self.rows[plane]
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum TileBlockDecodedStateError {
-    #[error("BlockDecoded state requires 1..=3 planes, got {num_planes}")]
-    InvalidPlanes { num_planes: usize },
-    #[error("BlockDecoded state requires a non-empty superblock")]
-    EmptySuperblock,
-    #[error("BlockDecoded state has invalid {axis} subsampling shift {value}")]
-    InvalidSubsampling { axis: &'static str, value: usize },
-    #[error("BlockDecoded state dimension overflow")]
-    Overflow,
 }
 
 #[cfg(test)]

@@ -6,10 +6,10 @@
 
 use std::sync::Arc;
 
+use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolSink;
 use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 use splot_recon::SharedFrame;
 

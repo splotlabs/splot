@@ -10,150 +10,86 @@ use splot_parallel::CompletionCell;
 use crate::bitstream::tile_payload::{FrameCdfSubset, FrameSegmentIdMap};
 use crate::filters::ccso::CcsoUnitGrid;
 
+macro_rules! fp {
+    () => {};
+    ($(#[$m:meta])* $vis:vis fn $n:ident ($($a:tt)*) $(-> $t:ty)? => $b:block; $($r:tt)*) => { $(#[$m])* $vis fn $n ($($a)*) $(-> $t)? $b fp! { $($r)* } };
+    ($(#[$m:meta])* $vis:vis fn $n:ident ($($a:tt)*) $(-> $t:ty)? => $b:expr; $($r:tt)*) => { $(#[$m])* $vis fn $n ($($a)*) $(-> $t)? { $b } fp! { $($r)* } };
+}
+
+/// Shared publication handle for an entropy-phase frame product.
 #[derive(Clone, Debug)]
 pub struct EntropyProductHandle<T>(Arc<CompletionCell<Option<Arc<T>>>>);
+/// Frame CDF handle.
+pub type FrameCdfHandle = EntropyProductHandle<FrameCdfSubset>;
+/// Segment ID map handle.
+pub type SegmentIdMapHandle = EntropyProductHandle<FrameSegmentIdMap>;
+/// Shared publication handle for a frame's CCSO grid.
+#[derive(Clone, Debug)]
+pub struct CcsoGridHandle(Arc<CompletionCell<Option<PublishedCcso>>>);
+
+pub_structs! {
+    #[derive(Debug)]
+    struct PublishedCcso { visible: Option<Arc<CcsoUnitGrid>>, spare: Option<Arc<CcsoUnitGrid>> }
+    /// Collection of publication handles for one frame's entropy products.
+    #[derive(Clone)]
+    pub struct FrameProducts { pub(crate) frame_cdfs: FrameCdfHandle, pub(crate) ccso_grid: CcsoGridHandle, pub(crate) segment_ids: SegmentIdMapHandle }
+    /// Slot-owned writer handle for producing one frame's entropy products.
+    pub struct FrameProductWriters {
+        #[cfg(feature = "block-evidence")]
+        pub(crate) block_evidence: Option<Arc<crate::block_evidence::BlockEvidenceState>>,
+        handles: FrameProducts, frame_cdfs: Option<Arc<FrameCdfSubset>>,
+        ccso_grid: Option<Arc<CcsoUnitGrid>>, segment_ids: Option<Arc<FrameSegmentIdMap>>,
+        segment_id_pool: Option<Arc<crate::support::decode_buffers::SegmentIdCellPool>>, settled: bool,
+    }
+}
 
 impl<T> EntropyProductHandle<T> {
-    pub fn settled(product: Arc<T>) -> Self {
-        Self(Arc::new(CompletionCell::completed(Some(product))))
-    }
-
-    pub(crate) fn pending() -> Self {
-        Self(Arc::new(CompletionCell::new()))
-    }
-
-    pub(crate) fn fail(&self) {
-        let _ = self.0.set(None);
-    }
-
-    pub fn product(&self) -> Option<&Arc<T>> {
-        self.0.get().and_then(Option::as_ref)
-    }
-
-    pub(crate) fn is_settled(&self) -> bool {
-        self.0.is_set()
-    }
-
-    fn can_reuse(&self) -> bool {
-        Arc::strong_count(&self.0) == 1
-            && self
-                .0
-                .get()
-                .and_then(Option::as_ref)
-                .is_none_or(|value| Arc::strong_count(value) == 1)
-    }
-
     #[cfg(test)]
     fn identity(&self) -> *const CompletionCell<Option<Arc<T>>> {
         Arc::as_ptr(&self.0)
     }
+    fp! {
+        /// Handle for an already settled product.
+        pub fn settled(product: Arc<T>) -> Self => Self(Arc::new(CompletionCell::completed(Some(product))));
+        pub(crate) fn pending() -> Self => Self(Arc::new(CompletionCell::new()));
+        pub(crate) fn fail(&self) => { let _ = self.0.set(None); };
+        /// Returns the settled product, if available.
+        pub fn product(&self) -> Option<&Arc<T>> => self.0.get().and_then(Option::as_ref);
+        pub(crate) fn is_settled(&self) -> bool => self.0.is_set();
+        fn can_reuse(&self) -> bool => Arc::strong_count(&self.0) == 1 && self.0.get().and_then(Option::as_ref).is_none_or(|v| Arc::strong_count(v) == 1);
+    }
 }
-
-pub type FrameCdfHandle = EntropyProductHandle<FrameCdfSubset>;
-pub type SegmentIdMapHandle = EntropyProductHandle<FrameSegmentIdMap>;
-
-#[derive(Debug)]
-struct PublishedCcso {
-    visible: Option<Arc<CcsoUnitGrid>>,
-    spare: Option<Arc<CcsoUnitGrid>>,
-}
-
-#[derive(Clone, Debug)]
-pub struct CcsoGridHandle(Arc<CompletionCell<Option<PublishedCcso>>>);
 
 impl CcsoGridHandle {
-    pub fn settled(product: Option<Arc<CcsoUnitGrid>>) -> Self {
-        let spare = product.is_none().then(|| Arc::new(CcsoUnitGrid::spare()));
-        Self(Arc::new(CompletionCell::completed(Some(PublishedCcso {
-            visible: product,
-            spare,
-        }))))
+    fp! {
+        /// Handle for an already settled CCSO grid.
+        pub fn settled(product: Option<Arc<CcsoUnitGrid>>) -> Self => {
+            let spare = product.is_none().then(|| Arc::new(CcsoUnitGrid::spare()));
+            Self(Arc::new(CompletionCell::completed(Some(PublishedCcso { visible: product, spare }))))
+        };
+        fn pending() -> Self => Self(Arc::new(CompletionCell::new()));
+        pub(crate) fn fail(&self) => { let _ = self.0.set(None); };
+        pub(crate) fn is_settled(&self) -> bool => self.0.is_set();
+        /// Returns the settled CCSO grid option, if available.
+        pub fn product(&self) -> Option<&Option<Arc<CcsoUnitGrid>>> => self.0.get().and_then(Option::as_ref).map(|v| &v.visible);
+        fn can_reuse(&self) -> bool => Arc::strong_count(&self.0) == 1 && self.0.get().and_then(Option::as_ref).is_none_or(|v| v.spare.as_ref().or(v.visible.as_ref()).is_none_or(|o| Arc::strong_count(o) == 1));
     }
-
-    fn pending() -> Self {
-        Self(Arc::new(CompletionCell::new()))
-    }
-
-    pub(crate) fn fail(&self) {
-        let _ = self.0.set(None);
-    }
-
-    pub(crate) fn is_settled(&self) -> bool {
-        self.0.is_set()
-    }
-
-    pub fn product(&self) -> Option<&Option<Arc<CcsoUnitGrid>>> {
-        self.0
-            .get()
-            .and_then(Option::as_ref)
-            .map(|value| &value.visible)
-    }
-
-    fn can_reuse(&self) -> bool {
-        Arc::strong_count(&self.0) == 1
-            && self.0.get().and_then(Option::as_ref).is_none_or(|value| {
-                value
-                    .spare
-                    .as_ref()
-                    .or(value.visible.as_ref())
-                    .is_none_or(|owned| Arc::strong_count(owned) == 1)
-            })
-    }
-}
-
-#[derive(Clone)]
-pub struct FrameProducts {
-    pub(crate) frame_cdfs: FrameCdfHandle,
-    pub(crate) ccso_grid: CcsoGridHandle,
-    pub(crate) segment_ids: SegmentIdMapHandle,
-}
-
-pub struct FrameProductWriters {
-    #[cfg(feature = "block-evidence")]
-    pub(crate) block_evidence: Option<Arc<crate::block_evidence::BlockEvidenceState>>,
-    handles: FrameProducts,
-    frame_cdfs: Option<Arc<FrameCdfSubset>>,
-    ccso_grid: Option<Arc<CcsoUnitGrid>>,
-    segment_ids: Option<Arc<FrameSegmentIdMap>>,
-    segment_id_pool: Option<Arc<crate::support::decode_buffers::SegmentIdCellPool>>,
-    settled: bool,
 }
 
 impl FrameProducts {
-    pub(crate) fn can_reuse(&self) -> bool {
-        self.frame_cdfs.can_reuse() && self.ccso_grid.can_reuse() && self.segment_ids.can_reuse()
-    }
-
-    pub(crate) fn claim(&mut self) -> Option<FrameProductWriters> {
-        if !self.can_reuse() {
-            return None;
-        }
-        let (Some(cdf_cell), Some(ccso_cell), Some(segment_cell)) = (
-            Arc::get_mut(&mut self.frame_cdfs.0),
-            Arc::get_mut(&mut self.ccso_grid.0),
-            Arc::get_mut(&mut self.segment_ids.0),
-        ) else {
-            return None;
+    fp! {
+        pub(crate) fn can_reuse(&self) -> bool => self.frame_cdfs.can_reuse() && self.ccso_grid.can_reuse() && self.segment_ids.can_reuse();
+        pub(crate) fn claim(&mut self) -> Option<FrameProductWriters> => {
+            if !self.can_reuse() { return None; }
+            let (Some(cdf), Some(ccso), Some(seg)) = (Arc::get_mut(&mut self.frame_cdfs.0), Arc::get_mut(&mut self.ccso_grid.0), Arc::get_mut(&mut self.segment_ids.0)) else { return None; };
+            let (frame_cdfs, ccso_grid, segment_ids) = (cdf.get_mut().and_then(Option::take), ccso.get_mut().and_then(Option::take).and_then(|s| s.spare.or(s.visible)), seg.get_mut().and_then(Option::take));
+            cdf.reset(); ccso.reset(); seg.reset();
+            Some(FrameProductWriters {
+                #[cfg(feature = "block-evidence")]
+                block_evidence: None,
+                handles: self.clone(), frame_cdfs, ccso_grid, segment_ids, segment_id_pool: None, settled: false,
+            })
         };
-        let frame_cdfs = cdf_cell.get_mut().and_then(Option::take);
-        let ccso_grid = ccso_cell
-            .get_mut()
-            .and_then(Option::take)
-            .and_then(|state| state.spare.or(state.visible));
-        let segment_ids = segment_cell.get_mut().and_then(Option::take);
-        cdf_cell.reset();
-        ccso_cell.reset();
-        segment_cell.reset();
-        Some(FrameProductWriters {
-            #[cfg(feature = "block-evidence")]
-            block_evidence: None,
-            handles: self.clone(),
-            frame_cdfs,
-            ccso_grid,
-            segment_ids,
-            segment_id_pool: None,
-            settled: false,
-        })
     }
 }
 
@@ -162,152 +98,67 @@ impl FrameProductWriters {
     pub(crate) fn fresh() -> Option<Self> {
         FrameProducts::default().claim()
     }
-    pub(crate) fn set_segment_id_pool(
-        &mut self,
-        pool: Arc<crate::support::decode_buffers::SegmentIdCellPool>,
-    ) {
-        if let Some(map) = self.segment_ids.as_mut().and_then(Arc::get_mut) {
-            map.set_cell_pool(pool.clone());
-        }
-        self.segment_id_pool = Some(pool);
-    }
 
-    pub(crate) fn handles(&self) -> FrameProducts {
-        self.handles.clone()
-    }
-
-    pub(crate) fn frame_cdfs(&mut self) -> crate::Result<&mut FrameCdfSubset> {
-        let output = self
-            .frame_cdfs
-            .get_or_insert_with(|| Arc::new(FrameCdfSubset::from_defaults()));
-        Arc::get_mut(output)
-            .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
-    }
-
-    pub(crate) fn segment_ids(
-        &mut self,
-        mi_rows: usize,
-        mi_cols: usize,
-        enabled: bool,
-    ) -> crate::Result<Option<&mut FrameSegmentIdMap>> {
-        if !enabled {
-            match self.segment_ids.as_mut().and_then(Arc::get_mut) {
-                Some(map) => map.clear_empty(),
-                None => {
-                    self.segment_ids = Some(Arc::new(FrameSegmentIdMap::empty_pooled(
-                        self.segment_id_pool.clone(),
-                    )));
+    fp! {
+        pub(crate) fn set_segment_id_pool(&mut self, pool: Arc<crate::support::decode_buffers::SegmentIdCellPool>) => {
+            if let Some(m) = self.segment_ids.as_mut().and_then(Arc::get_mut) { m.set_cell_pool(pool.clone()); }
+            self.segment_id_pool = Some(pool);
+        };
+        pub(crate) fn handles(&self) -> FrameProducts => self.handles.clone();
+        pub(crate) fn frame_cdfs(&mut self) -> crate::Result<&mut FrameCdfSubset> => {
+            Arc::get_mut(self.frame_cdfs.get_or_insert_with(|| Arc::new(FrameCdfSubset::from_defaults())))
+                .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
+        };
+        fn segment_ids_mut(&mut self) -> crate::Result<&mut FrameSegmentIdMap> => {
+            let pool = &self.segment_id_pool;
+            Arc::get_mut(self.segment_ids.get_or_insert_with(|| Arc::new(FrameSegmentIdMap::empty_pooled(pool.clone()))))
+                .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
+        };
+        pub(crate) fn segment_ids(&mut self, mi_rows: usize, mi_cols: usize, enabled: bool) -> crate::Result<Option<&mut FrameSegmentIdMap>> => {
+            if !enabled {
+                match self.segment_ids.as_mut().and_then(Arc::get_mut) {
+                    Some(m) => m.clear_empty(),
+                    None => self.segment_ids = Some(Arc::new(FrameSegmentIdMap::empty_pooled(self.segment_id_pool.clone()))),
                 }
+                return Ok(None);
             }
-            return Ok(None);
-        }
-        let output = Arc::get_mut(self.segment_ids.get_or_insert_with(|| {
-            Arc::new(FrameSegmentIdMap::empty_pooled(
-                self.segment_id_pool.clone(),
-            ))
-        }))
-        .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        output
-            .reset(mi_rows, mi_cols)
-            .map_err(|error| super::block::segment_map_error(&error))?;
-        Ok(Some(output))
-    }
-
-    pub(crate) fn inherit_segment_ids(
-        &mut self,
-        previous: &FrameSegmentIdMap,
-    ) -> crate::Result<()> {
-        let output = Arc::get_mut(self.segment_ids.get_or_insert_with(|| {
-            Arc::new(FrameSegmentIdMap::empty_pooled(
-                self.segment_id_pool.clone(),
-            ))
-        }))
-        .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        output
-            .copy_from(previous)
-            .map_err(|error| super::block::segment_map_error(&error))?;
-        Ok(())
-    }
-
-    pub(crate) fn ccso_grid(&mut self) -> &mut Arc<CcsoUnitGrid> {
-        self.ccso_grid
-            .get_or_insert_with(|| Arc::new(CcsoUnitGrid::spare()))
-    }
-
-    pub(crate) fn take_ccso_blocks(&mut self, active: bool) -> crate::Result<[Vec<u8>; 3]> {
-        if !active && self.ccso_grid.is_none() {
-            return Ok(std::array::from_fn(|_| Vec::new()));
-        }
-        let grid = self.ccso_grid();
-        Arc::get_mut(grid)
-            .map(CcsoUnitGrid::take_blocks)
-            .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
-    }
-
-    pub(crate) fn finish_ccso(
-        &mut self,
-        state: crate::filters::wienerns_lr::tx_records::ccso::CcsoState,
-    ) -> crate::Result<Option<Arc<CcsoUnitGrid>>> {
-        if !state.active && self.ccso_grid.is_none() {
-            return Ok(None);
-        }
-        let output = self
-            .ccso_grid
-            .take()
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        let (output, active) = state.finish_into(output)?;
-        self.ccso_grid = Some(Arc::clone(&output));
-        Ok(active.then_some(output))
-    }
-
-    pub(crate) fn cdf_output(&self) -> crate::Result<Arc<FrameCdfSubset>> {
-        self.frame_cdfs
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
-    }
-
-    pub(crate) fn finish_segment_ids(&self) -> crate::Result<Arc<FrameSegmentIdMap>> {
-        self.segment_ids
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
-    }
-
-    pub(crate) fn settle(
-        mut self,
-        frame_cdfs: Arc<FrameCdfSubset>,
-        ccso_grid: Option<Arc<CcsoUnitGrid>>,
-        segment_ids: Arc<FrameSegmentIdMap>,
-    ) -> FrameProducts {
-        self.settle_entropy(frame_cdfs, segment_ids);
-        self.settle_ccso(ccso_grid)
-    }
-
-    pub(crate) fn settle_entropy(
-        &mut self,
-        frame_cdfs: Arc<FrameCdfSubset>,
-        segment_ids: Arc<FrameSegmentIdMap>,
-    ) {
-        self.frame_cdfs.take();
-        self.segment_ids.take();
-        let _ = self.handles.frame_cdfs.0.set(Some(frame_cdfs));
-        let _ = self.handles.segment_ids.0.set(Some(segment_ids));
-    }
-
-    pub(crate) fn settle_ccso(mut self, ccso_grid: Option<Arc<CcsoUnitGrid>>) -> FrameProducts {
-        let owned_ccso = self.ccso_grid.take();
-        let ccso_spare = owned_ccso.filter(|owned| {
-            ccso_grid
-                .as_ref()
-                .is_none_or(|visible| !Arc::ptr_eq(owned, visible))
-        });
-        let _ = self.handles.ccso_grid.0.set(Some(PublishedCcso {
-            visible: ccso_grid,
-            spare: ccso_spare,
-        }));
-        self.settled = true;
-        self.handles.clone()
+            let out = self.segment_ids_mut()?;
+            out.reset(mi_rows, mi_cols).map_err(|e| super::block::segment_map_error(&e))?;
+            Ok(Some(out))
+        };
+        pub(crate) fn inherit_segment_ids(&mut self, previous: &FrameSegmentIdMap) -> crate::Result<()> => {
+            self.segment_ids_mut()?.copy_from(previous).map_err(|e| super::block::segment_map_error(&e))
+        };
+        pub(crate) fn ccso_grid(&mut self) -> &mut Arc<CcsoUnitGrid> => self.ccso_grid.get_or_insert_with(|| Arc::new(CcsoUnitGrid::spare()));
+        pub(crate) fn take_ccso_blocks(&mut self, active: bool) -> crate::Result<[Vec<u8>; 3]> => {
+            if !active && self.ccso_grid.is_none() { return Ok(std::array::from_fn(|_| Vec::new())); }
+            Arc::get_mut(self.ccso_grid()).map(CcsoUnitGrid::take_blocks)
+                .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
+        };
+        pub(crate) fn finish_ccso(&mut self, state: crate::filters::wienerns_lr::tx_records::ccso::CcsoState) -> crate::Result<Option<Arc<CcsoUnitGrid>>> => {
+            if !state.active && self.ccso_grid.is_none() { return Ok(None); }
+            let out = self.ccso_grid.take().ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+            let (out, active) = state.finish_into(out)?;
+            self.ccso_grid = Some(Arc::clone(&out));
+            Ok(active.then_some(out))
+        };
+        pub(crate) fn cdf_output(&self) -> crate::Result<Arc<FrameCdfSubset>> => self.frame_cdfs.as_ref().map(Arc::clone).ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
+        pub(crate) fn finish_segment_ids(&self) -> crate::Result<Arc<FrameSegmentIdMap>> => self.segment_ids.as_ref().map(Arc::clone).ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
+        pub(crate) fn settle(mut self, frame_cdfs: Arc<FrameCdfSubset>, ccso_grid: Option<Arc<CcsoUnitGrid>>, segment_ids: Arc<FrameSegmentIdMap>) -> FrameProducts => {
+            self.settle_entropy(frame_cdfs, segment_ids);
+            self.settle_ccso(ccso_grid)
+        };
+        pub(crate) fn settle_entropy(&mut self, frame_cdfs: Arc<FrameCdfSubset>, segment_ids: Arc<FrameSegmentIdMap>) => {
+            self.frame_cdfs.take(); self.segment_ids.take();
+            let _ = self.handles.frame_cdfs.0.set(Some(frame_cdfs));
+            let _ = self.handles.segment_ids.0.set(Some(segment_ids));
+        };
+        pub(crate) fn settle_ccso(mut self, ccso_grid: Option<Arc<CcsoUnitGrid>>) -> FrameProducts => {
+            let spare = self.ccso_grid.take().filter(|o| ccso_grid.as_ref().is_none_or(|v| !Arc::ptr_eq(o, v)));
+            let _ = self.handles.ccso_grid.0.set(Some(PublishedCcso { visible: ccso_grid, spare }));
+            self.settled = true;
+            self.handles.clone()
+        };
     }
 }
 
@@ -320,7 +171,6 @@ impl Drop for FrameProductWriters {
         }
     }
 }
-
 impl Default for FrameProducts {
     fn default() -> Self {
         Self {

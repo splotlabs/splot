@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use proptest::prelude::*;
-
 use crate::headers::frame::{GdfGeometry, SegmentationParams};
 use crate::headers::sequence::{
     BitDepthIdc, ChromaFormatIdc, LevelIdx, SequenceHeader, SuperblockSize,
 };
 use crate::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature};
-
+use proptest::prelude::*;
 pub(crate) fn arbitrary_quant_seq() -> impl Strategy<Value = SequenceHeader> {
     (
         prop_oneof![Just(BitDepthIdc::Eight), Just(BitDepthIdc::Ten)],
@@ -40,14 +38,12 @@ pub(crate) fn arbitrary_quant_seq() -> impl Strategy<Value = SequenceHeader> {
             seq
         })
 }
-
 pub(crate) fn base_seq() -> SequenceHeader {
     let mut seq = SequenceHeader::minimal_intra(128, 128).unwrap();
     seq.general.seq_level_idx = LevelIdx::from_bits(0);
     seq.partition.as_mut().unwrap().use_128x128_superblock = false;
     seq
 }
-
 pub(crate) fn seg_params(enabled: bool) -> SegmentationParams {
     SegmentationParams {
         segmentation_enabled: enabled,
@@ -59,7 +55,6 @@ pub(crate) fn seg_params(enabled: bool) -> SegmentationParams {
         last_active_seg_id: 0,
     }
 }
-
 pub(crate) fn base_geometry() -> GdfGeometry<'static> {
     GdfGeometry {
         sb_size: SuperblockSize::Block128x128,
@@ -71,7 +66,6 @@ pub(crate) fn base_geometry() -> GdfGeometry<'static> {
         mi_row_starts: &[0],
     }
 }
-
 pub(crate) fn ivf_with_frame(payload: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
     write_ivf_header(&mut bytes, &IvfHeader::new(*b"AV02", 16, 16, 24, 1, 1)).unwrap();

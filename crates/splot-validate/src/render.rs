@@ -16,7 +16,7 @@ pub struct RenderOptions {
     pub max_diagnostics: Option<usize>,
     /// Show only the summary counts and the conformance line, no per-diagnostic lines.
     pub summary_only: bool,
-    /// The authoritative pass/fail decision (e.g.
+    /// The authoritative pass/fail decision.
     pub acceptable: Option<bool>,
 }
 
@@ -29,7 +29,7 @@ pub struct ReportSummary {
     pub warnings: usize,
     /// Number of [`crate::Severity::Info`] diagnostics.
     pub info: usize,
-    /// The pass/fail decision: [`RenderOptions::acceptable`] when set (so it tracks the exit code under `--strict`), otherwise whether the report has no errors.
+    /// Whether the report passes under [`RenderOptions::acceptable`] or error-free status.
     pub conformant: bool,
 }
 
@@ -65,11 +65,10 @@ impl ValidationReport {
     }
 
     fn build_summary(&self, acceptable: Option<bool>) -> ReportSummary {
-        let mut errors = 0;
-        let mut warnings = 0;
-        for diagnostic in &self.diagnostics {
-            errors += usize::from(diagnostic.severity == Severity::Error);
-            warnings += usize::from(diagnostic.severity == Severity::Warning);
+        let (mut errors, mut warnings) = (0, 0);
+        for d in &self.diagnostics {
+            errors += usize::from(d.severity == Severity::Error);
+            warnings += usize::from(d.severity == Severity::Warning);
         }
         ReportSummary {
             errors,
@@ -77,14 +76,6 @@ impl ValidationReport {
             info: self.diagnostics.len() - errors - warnings,
             conformant: acceptable.unwrap_or(errors == 0),
         }
-    }
-
-    /// Renders the report as text under `options`.
-    #[must_use]
-    pub fn render_text(&self, options: &RenderOptions) -> String {
-        let mut out = String::with_capacity(64);
-        let _ = self.fmt_text(&mut out, options);
-        out
     }
 
     /// Streams the rendered text report directly to `out` under `options`.
@@ -108,8 +99,8 @@ impl ValidationReport {
     fn fmt_text(&self, out: &mut impl fmt::Write, options: &RenderOptions) -> fmt::Result {
         if !options.summary_only {
             let cap = options.max_diagnostics.unwrap_or(self.diagnostics.len());
-            for diagnostic in self.diagnostics.iter().take(cap) {
-                writeln!(out, "{diagnostic}")?;
+            for d in self.diagnostics.iter().take(cap) {
+                writeln!(out, "{d}")?;
             }
             let omitted = self.diagnostics.len().saturating_sub(cap);
             if omitted > 0 {
@@ -119,22 +110,21 @@ impl ValidationReport {
                 )?;
             }
         }
-        self.write_summary(out, options.acceptable)
-    }
-
-    fn write_summary(&self, out: &mut impl fmt::Write, acceptable: Option<bool>) -> fmt::Result {
-        let ReportSummary {
-            errors,
-            warnings,
-            info,
-            conformant,
-        } = self.build_summary(acceptable);
-        writeln!(out, "{errors} error(s), {warnings} warning(s), {info} info")?;
-        if conformant {
-            writeln!(out, "conformant: no errors found")
-        } else {
-            writeln!(out, "NOT conformant")
-        }
+        let s = self.build_summary(options.acceptable);
+        writeln!(
+            out,
+            "{} error(s), {} warning(s), {} info",
+            s.errors, s.warnings, s.info
+        )?;
+        writeln!(
+            out,
+            "{}",
+            if s.conformant {
+                "conformant: no errors found"
+            } else {
+                "NOT conformant"
+            }
+        )
     }
 
     /// Builds the machine-readable view of the report under `options`.
@@ -156,11 +146,10 @@ impl ValidationReport {
             total,
             omitted: total - shown,
         });
-        let summary = truncation
-            .is_some()
-            .then(|| self.build_summary(options.acceptable));
         RenderedReport {
-            summary,
+            summary: truncation
+                .is_some()
+                .then(|| self.build_summary(options.acceptable)),
             diagnostics,
             truncation,
         }
@@ -169,10 +158,7 @@ impl ValidationReport {
 
 impl fmt::Display for ValidationReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for diagnostic in &self.diagnostics {
-            writeln!(f, "{diagnostic}")?;
-        }
-        self.write_summary(f, None)
+        self.fmt_text(f, &RenderOptions::default())
     }
 }
 
@@ -181,155 +167,84 @@ mod tests {
     use super::*;
     use crate::diagnostic::Diagnostic;
     use splot_core::span::ByteOffset;
-    fn report() -> ValidationReport {
-        let mut report = ValidationReport::new();
-        report.push(Diagnostic::warning(
+
+    #[test]
+    fn text_and_json_render_modes() {
+        let mut rep = ValidationReport::new();
+        rep.push(Diagnostic::warning(
             "obu-header/test-warning",
             "first warning",
         ));
-        report.push(
+        rep.push(
             Diagnostic::error("obu-header/test-error-1", "first error")
                 .with_byte_offset(ByteOffset::new(3)),
         );
-        report.push(Diagnostic::error("obu-header/test-error-2", "second error"));
-        report
-    }
-    #[test]
-    fn default_render_text_equals_display() {
-        let report = report();
+        rep.push(Diagnostic::error("obu-header/test-error-2", "second error"));
+        let text = |r: &ValidationReport, o: &RenderOptions| {
+            let mut b = Vec::new();
+            r.write_text(&mut b, o).unwrap();
+            String::from_utf8(b).unwrap()
+        };
+        let opts = |max_diagnostics, summary_only, acceptable| RenderOptions {
+            max_diagnostics,
+            summary_only,
+            acceptable,
+        };
+        assert_eq!(text(&rep, &RenderOptions::default()), format!("{rep}"));
+        let t1 = text(&rep, &opts(Some(1), false, None));
+        assert!(
+            t1.contains("obu-header/test-warning")
+                && !t1.contains("obu-header/test-error-2")
+                && t1.contains("... 2 more diagnostic(s) not shown (--max-diagnostics 1)")
+                && t1.contains("2 error(s), 1 warning(s), 0 info")
+                && t1.contains("NOT conformant")
+        );
+        let ts = text(&rep, &opts(None, true, None));
+        assert!(
+            !ts.contains("obu-header/test-error-1")
+                && !ts.contains("not shown")
+                && ts.contains("NOT conformant")
+        );
+        let r0 = rep.rendered(&RenderOptions::default());
+        assert!(r0.diagnostics.len() == 3 && r0.summary.is_none() && r0.truncation.is_none());
+        let r2 = rep.rendered(&opts(Some(2), false, None));
+        let tr = r2.truncation.unwrap();
         assert_eq!(
-            report.render_text(&RenderOptions::default()),
-            format!("{report}")
+            (r2.diagnostics.len(), tr.shown, tr.total, tr.omitted),
+            (2, 2, 3, 1)
         );
-    }
-    #[test]
-    fn max_diagnostics_caps_and_notes_omitted() {
-        let report = report();
-        let opts = RenderOptions {
-            max_diagnostics: Some(1),
-            summary_only: false,
-            acceptable: None,
-        };
-        let text = report.render_text(&opts);
-        assert!(text.contains("obu-header/test-warning"), "{text}");
-        assert!(!text.contains("obu-header/test-error-2"), "{text}");
+        let rs = rep.rendered(&opts(Some(1), true, None));
+        let s = rs.summary.unwrap();
         assert!(
-            text.contains("... 2 more diagnostic(s) not shown (--max-diagnostics 1)"),
-            "{text}"
+            rs.diagnostics.is_empty()
+                && rs.truncation.is_none()
+                && (s.errors, s.warnings, s.conformant) == (2, 1, false)
         );
-        assert!(text.contains("2 error(s), 1 warning(s), 0 info"), "{text}");
-        assert!(text.contains("NOT conformant"), "{text}");
-    }
-    #[test]
-    fn summary_only_omits_diagnostic_lines() {
-        let report = report();
-        let opts = RenderOptions {
-            max_diagnostics: None,
-            summary_only: true,
-            acceptable: None,
-        };
-        let text = report.render_text(&opts);
-        assert!(!text.contains("obu-header/test-error-1"), "{text}");
-        assert!(!text.contains("not shown"), "{text}");
-        assert!(text.contains("2 error(s), 1 warning(s), 0 info"), "{text}");
-        assert!(text.contains("NOT conformant"), "{text}");
-    }
-    #[test]
-    fn rendered_default_has_all_diagnostics_no_extras() {
-        let report = report();
-        let rendered = report.rendered(&RenderOptions::default());
-        assert_eq!(rendered.diagnostics.len(), 3);
-        assert!(rendered.summary.is_none());
-        assert!(rendered.truncation.is_none());
-    }
-    #[test]
-    fn rendered_cap_sets_truncation_from_full_report() {
-        let report = report();
-        let opts = RenderOptions {
-            max_diagnostics: Some(2),
-            summary_only: false,
-            acceptable: None,
-        };
-        let rendered = report.rendered(&opts);
-        assert_eq!(rendered.diagnostics.len(), 2);
-        let truncation = rendered.truncation.expect("capped report has truncation");
-        assert_eq!(truncation.shown, 2);
-        assert_eq!(truncation.total, 3);
-        assert_eq!(truncation.omitted, 1);
-    }
-    #[test]
-    fn rendered_summary_only_omits_diagnostics_keeps_key() {
-        let report = report();
-        let opts = RenderOptions {
-            max_diagnostics: Some(1),
-            summary_only: true,
-            acceptable: None,
-        };
-        let rendered = report.rendered(&opts);
-        assert!(rendered.diagnostics.is_empty());
-        assert!(rendered.truncation.is_none());
-        let summary = rendered.summary.expect("summary-only sets summary");
-        assert_eq!(summary.errors, 2);
-        assert_eq!(summary.warnings, 1);
-        assert!(!summary.conformant);
-    }
-    #[test]
-    fn max_zero_omits_all_without_panicking() {
-        let report = report();
-        let opts = RenderOptions {
-            max_diagnostics: Some(0),
-            summary_only: false,
-            acceptable: None,
-        };
-        let text = report.render_text(&opts);
+        let o0 = opts(Some(0), false, None);
+        let rz = rep.rendered(&o0);
         assert!(
-            text.contains("... 3 more diagnostic(s) not shown (--max-diagnostics 0)"),
-            "{text}"
+            text(&rep, &o0).contains("... 3 more diagnostic(s) not shown (--max-diagnostics 0)")
+                && rz.diagnostics.is_empty()
+                && rz.truncation.map(|t| t.omitted) == Some(3)
         );
-        let rendered = report.rendered(&opts);
-        assert!(rendered.diagnostics.is_empty());
-        assert_eq!(rendered.truncation.map(|t| t.omitted), Some(3));
-    }
-    #[test]
-    fn acceptable_override_drives_conformance() {
-        let mut report = ValidationReport::new();
-        report.push(Diagnostic::warning("obu-header/test-warning", "a warning"));
-        assert!(report.is_conformant());
-        let strict = RenderOptions {
-            max_diagnostics: None,
-            summary_only: true,
-            acceptable: Some(false),
-        };
-        let text = report.render_text(&strict);
-        assert!(text.contains("NOT conformant"), "{text}");
-        assert!(!report.rendered(&strict).summary.unwrap().conformant);
-        let default = RenderOptions {
-            summary_only: true,
-            ..RenderOptions::default()
-        };
+        let rc = rep.rendered(&opts(Some(1), false, Some(false)));
+        let sc = rc.summary.unwrap();
         assert!(
-            report
-                .render_text(&default)
-                .contains("conformant: no errors found")
+            rc.diagnostics.len() == 1
+                && rc.truncation.is_some()
+                && (sc.errors, sc.warnings, sc.conformant) == (2, 1, false)
         );
-        assert!(report.rendered(&default).summary.unwrap().conformant);
-    }
-    #[test]
-    fn capped_json_includes_full_summary() {
-        let report = report();
-        let opts = RenderOptions {
-            max_diagnostics: Some(1),
-            summary_only: false,
-            acceptable: Some(false),
-        };
-        let rendered = report.rendered(&opts);
-        assert_eq!(rendered.diagnostics.len(), 1);
-        assert!(rendered.truncation.is_some());
-        let summary = rendered
-            .summary
-            .expect("capped output carries the full summary");
-        assert_eq!(summary.errors, 2);
-        assert_eq!(summary.warnings, 1);
-        assert!(!summary.conformant);
+        let mut w = ValidationReport::new();
+        w.push(Diagnostic::warning("obu-header/test-warning", "a warning"));
+        assert!(w.is_conformant() && w.summary().warnings == 1);
+        let (strict, def) = (opts(None, true, Some(false)), opts(None, true, None));
+        assert!(
+            text(&w, &strict).contains("NOT conformant")
+                && !w.rendered(&strict).summary.unwrap().conformant
+        );
+        assert!(
+            text(&w, &def).contains("conformant: no errors found")
+                && w.rendered(&def).summary.unwrap().conformant
+        );
     }
 }

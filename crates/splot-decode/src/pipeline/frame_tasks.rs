@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! In-flight frames as row-scheduled stages: a `SplitFrame` per single-tile inter frame, a `TipFrame` per TIP output frame, and a `FinishFrame` for the filter phase of a frame the driver walked itself.
+//! In-flight frames as row-scheduled stages: `SplitFrame`, `TipFrame`, and `FinishFrame`.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -10,21 +10,30 @@ use parking_lot::Mutex;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::simd::SimdBackend;
+use splot_core::span::ByteOffset;
 use splot_parallel::{Claim, FrameWork, ParallelStage, RowScheduler, RowWake, Stage, StripeStage};
 use splot_recon::BitDepth;
 
 use super::PipelineFrame;
+use super::frame_engine::finish::WalkedFrame;
 use super::inflight::{PendingFinish, PipelineFrameSlot, RefFrameSlot, SpareFramePlanes};
 use crate::bitstream::byte_stream::UnitBytes;
 use crate::bitstream::tile_payload::FrameQuantizerSnapshot;
 use crate::error::DecodeError;
 use crate::filters::wienerns_lr::FrameFilterRecords;
-use crate::filters::wienerns_lr::recon::OwnedFilterFrontier;
-use crate::prediction::inter::{self, ScheduledTileRecon, ScheduledTileWorkspace};
+use crate::filters::wienerns_lr::recon::{
+    OwnedFilterFinish, OwnedFilterFrontier, OwnedFilterJob, OwnedFilterShell,
+};
+use crate::prediction::inter::{
+    self, ScheduledTileRecon, ScheduledTileWorkspace,
+    invalid_inter_tile_scheduling_state as inv_sched,
+};
 use crate::reference::buffer::RefSlots;
 use crate::support::decode_buffers::DecodeBuffers;
 use crate::{DecodeOptions, DecodePlannedObu, Result};
-use splot_core::span::ByteOffset;
+
+type FilterJobs<T> = Mutex<Vec<Option<OwnedFilterJob<T>>>>;
+type MotionDeps = RefSlots<Option<inter::MotionFieldHandle>>;
 
 const PARSE: usize = 0;
 const PREPARE: usize = 1;
@@ -37,6 +46,24 @@ const PRECOMPUTE: usize = 7;
 const FILTER: usize = 8;
 const TILE: usize = 9;
 const PROJECT: usize = 10;
+const TIP_INIT: usize = 0;
+const TIP_FINISH: usize = 1;
+const TIP_PROJECT: usize = 2;
+const TIP_BAND: usize = 3;
+const FINISH_INIT: usize = 0;
+const FINISH_ADVANCE: usize = 1;
+const FINISH_OUTPUT: usize = 2;
+const FINISH_FILTER: usize = 3;
+
+#[inline]
+const fn mk_claim(stage: usize, row: usize) -> Claim {
+    Claim { stage, row }
+}
+
+#[inline]
+fn take_opt<V>(slot: &Mutex<Option<V>>) -> Result<V> {
+    slot.lock().take().ok_or_else(inv_sched)
+}
 
 pub(crate) trait SplitSample: SpareFramePlanes + Send + 'static {
     const BIT_DEPTH: BitDepth;
@@ -76,23 +103,19 @@ macro_rules! impl_split_sample {
         }
     };
 }
-
 impl_split_sample!(u8, Eight, slot_eight, eight, Split8, Tip8, Finish8);
 impl_split_sample!(u16, Ten, slot_ten, ten, Split16, Tip16, Finish16);
 
-#[derive(Clone)]
-pub(crate) enum DecoderWork {
-    Split8(Arc<SplitFrame<u8>>),
-    Split16(Arc<SplitFrame<u16>>),
-    Tip8(Arc<TipFrame<u8>>),
-    Tip16(Arc<TipFrame<u16>>),
-    Finish8(Arc<FinishFrame<u8>>),
-    Finish16(Arc<FinishFrame<u16>>),
-    Grain(Arc<GrainTask>),
+pub_enums! {
+    #[derive(Clone)]
+    pub(crate) enum DecoderWork {
+        Split8(Arc<SplitFrame<u8>>), Split16(Arc<SplitFrame<u16>>),
+        Tip8(Arc<TipFrame<u8>>), Tip16(Arc<TipFrame<u16>>),
+        Finish8(Arc<FinishFrame<u8>>), Finish16(Arc<FinishFrame<u16>>),
+        Grain(Arc<GrainTask>),
+    }
 }
-
 const _: () = assert!(core::mem::size_of::<DecoderWork>() <= 2 * core::mem::size_of::<usize>());
-
 pub(crate) type DecoderRowScheduler = RowScheduler<DecoderWork>;
 
 macro_rules! delegate_work {
@@ -110,29 +133,19 @@ macro_rules! delegate_work {
 }
 
 impl FrameWork for DecoderWork {
-    fn claim(&self) -> Option<Claim> {
-        delegate_work!(self, frame => frame.claim())
-    }
-
-    fn claim_critical(&self) -> Option<Claim> {
-        match self {
-            Self::Split8(frame) => frame.claim_critical(),
-            Self::Split16(frame) => frame.claim_critical(),
-            Self::Tip8(frame) => frame.claim_critical(),
-            Self::Tip16(frame) => frame.claim_critical(),
+    def_fns! {
+        fn claim(&self) -> Option<Claim> => delegate_work!(self, frame => frame.claim());
+        fn claim_critical(&self) -> Option<Claim> => match self {
+            Self::Split8(f) => f.claim_critical(), Self::Split16(f) => f.claim_critical(),
+            Self::Tip8(f) => f.claim_critical(), Self::Tip16(f) => f.claim_critical(),
             Self::Finish8(_) | Self::Finish16(_) | Self::Grain(_) => None,
-        }
-    }
-
-    fn run(&self, claim: Claim, worker: usize) {
-        if let Ok(resolved) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        {
-            self.run_with_backend(resolved.backend(), claim, worker);
-        }
-    }
-
-    fn done(&self) -> bool {
-        delegate_work!(self, frame => frame.done())
+        };
+        fn run(&self, claim: Claim, worker: usize) => {
+            if let Ok(res) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto) {
+                self.run_with_backend(res.backend(), claim, worker);
+            }
+        };
+        fn done(&self) -> bool => delegate_work!(self, frame => frame.done());
     }
 }
 
@@ -143,1378 +156,624 @@ impl DecoderWork {
     }
 }
 
-struct GrainInput {
-    source: PipelineFrameSlot,
-    grain: super::ActiveFilmGrain,
-    spare: Option<super::PipelineDecodedFrame>,
-}
-
-pub(crate) struct GrainTask {
-    stage: Stage,
-    input: Mutex<Option<GrainInput>>,
-    pool: Arc<splot_recon::PlanePool>,
-    output: Mutex<Option<Result<super::PipelineDecodedFrame>>>,
+pub_structs! {
+    struct GrainInput { source: PipelineFrameSlot, grain: super::ActiveFilmGrain, spare: Option<super::PipelineDecodedFrame> }
+    pub(crate) struct GrainTask {
+        stage: Stage, input: Mutex<Option<GrainInput>>, pool: Arc<splot_recon::PlanePool>,
+        output: Mutex<Option<Result<super::PipelineDecodedFrame>>>,
+    }
 }
 
 impl GrainTask {
-    pub(super) fn schedule(
-        rows: &DecoderRowScheduler,
-        frame: &PipelineFrame,
-        grain: &super::ActiveFilmGrain,
-        tasks: &mut Vec<Arc<Self>>,
-        display: &mut crate::output::film_grain::DisplayStorage,
-    ) -> Arc<Self> {
-        let input = GrainInput {
-            source: frame.frame.alias(),
-            grain: grain.clone(),
-            spare: display.spares.pop(),
-        };
-        let task = if let Some(slot) = tasks.iter_mut().find(|t| Arc::strong_count(t) == 1)
-            && let Some(task) = Arc::get_mut(slot)
-        {
-            task.stage.reset(1);
-            *task.input.get_mut() = Some(input);
-            Arc::clone(slot)
-        } else {
-            let task = Arc::new(Self {
-                stage: Stage::new(1),
-                input: Mutex::new(Some(input)),
-                pool: Arc::clone(&display.pool),
-                output: Mutex::new(None),
-            });
-            tasks.push(Arc::clone(&task));
+    def_fns! {
+        pub(super) fn schedule(
+            rows: &DecoderRowScheduler, frame: &PipelineFrame, grain: &super::ActiveFilmGrain,
+            tasks: &mut Vec<Arc<Self>>, display: &mut crate::output::film_grain::DisplayStorage,
+        ) -> Arc<Self> => {
+            let input = GrainInput { source: frame.frame.alias(), grain: grain.clone(), spare: display.spares.pop() };
+            let task = if let Some(slot) = tasks.iter_mut().find(|t| Arc::strong_count(t) == 1) && let Some(task) = Arc::get_mut(slot) {
+                task.stage.reset(1);
+                *task.input.get_mut() = Some(input);
+                Arc::clone(slot)
+            } else {
+                let task = Arc::new(Self { stage: Stage::new(1), input: Mutex::new(Some(input)), pool: Arc::clone(&display.pool), output: Mutex::new(None) });
+                tasks.push(Arc::clone(&task));
+                task
+            };
+            rows.push(DecoderWork::Grain(Arc::clone(&task)));
             task
         };
-        rows.push(DecoderWork::Grain(Arc::clone(&task)));
-        task
-    }
-
-    fn claim(&self) -> Option<Claim> {
-        self.stage
-            .claim(|_| {
-                self.input
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|input| input.source.is_terminal())
-            })
-            .map(|row| Claim { stage: OUTPUT, row })
-    }
-
-    fn run_with_backend(&self, backend: SimdBackend, claim: Claim, _: usize) {
-        let input = self.input.lock().take();
-        let result = input
-            .ok_or_else(super::missing_display_frame)
-            .and_then(|input| {
-                input.source.ready()?.apply_grain(
-                    backend,
-                    Some(&input.grain),
-                    &self.pool,
-                    input.spare,
-                )
-            });
-        *self.output.lock() = Some(result);
-        self.stage.finish(claim.row);
-    }
-
-    pub(super) fn done(&self) -> bool {
-        self.stage.is_finished()
-    }
-
-    pub(super) fn cancel_pending(&self) {
-        if let Some(row) = self.stage.claim(|_| true) {
-            self.input.lock().take();
-            self.stage.finish(row);
-        }
-    }
-
-    pub(super) fn take(&self) -> Option<Result<super::PipelineDecodedFrame>> {
-        self.output.lock().take()
+        fn claim(&self) -> Option<Claim> => self.stage.claim(|_| self.input.lock().as_ref().is_some_and(|i| i.source.is_terminal())).map(|r| mk_claim(OUTPUT, r));
+        fn run_with_backend(&self, backend: SimdBackend, claim: Claim, _: usize) => {
+            let res = self.input.lock().take().ok_or_else(super::missing_display_frame)
+                .and_then(|i| i.source.ready()?.apply_grain(backend, Some(&i.grain), &self.pool, i.spare));
+            *self.output.lock() = Some(res);
+            self.stage.finish(claim.row);
+        };
+        pub(super) fn done(&self) -> bool => self.stage.is_finished();
+        pub(super) fn cancel_pending(&self) => {
+            if let Some(row) = self.stage.claim(|_| true) { self.input.lock().take(); self.stage.finish(row); }
+        };
+        pub(super) fn take(&self) -> Option<Result<super::PipelineDecodedFrame>> => self.output.lock().take();
     }
 }
 
-pub(crate) struct SplitFrameInputs<T: SplitSample> {
-    pub(crate) records: FrameFilterRecords,
-    pub(crate) candidate: DecodePlannedObu,
-    pub(crate) core: Arc<FrameHeaderCore>,
-    pub(crate) sequence: Arc<SequenceHeader>,
-    pub(crate) reference: Arc<inter::InterReferenceState<T>>,
-    pub(crate) bit_depth: BitDepth,
-    pub(crate) geometry: inter::FrameDecodeGeometry,
-    pub(crate) motion: inter::MotionFieldHandle,
-    pub(crate) parse_progress: Arc<inter::ParseProgress>,
-    pub(crate) quantizer: FrameQuantizerSnapshot,
-    pub(crate) products: inter::FrameProductWriters,
-    pub(crate) unit: UnitBytes,
-    pub(crate) entropy: inter::EntropyDependencies,
-    pub(crate) motion_deps: RefSlots<Option<inter::MotionFieldHandle>>,
-    pub(crate) finish: PendingFinish<T>,
+gen_structs! {
+    pub(crate) struct SplitFrameInputs[T: SplitSample] {
+        pub(crate) records: FrameFilterRecords, pub(crate) candidate: DecodePlannedObu,
+        pub(crate) core: Arc<FrameHeaderCore>, pub(crate) sequence: Arc<SequenceHeader>,
+        pub(crate) reference: Arc<inter::InterReferenceState<T>>, pub(crate) bit_depth: BitDepth,
+        pub(crate) geometry: inter::FrameDecodeGeometry, pub(crate) motion: inter::MotionFieldHandle,
+        pub(crate) parse_progress: Arc<inter::ParseProgress>, pub(crate) quantizer: FrameQuantizerSnapshot,
+        pub(crate) products: inter::FrameProductWriters, pub(crate) unit: UnitBytes,
+        pub(crate) entropy: inter::EntropyDependencies, pub(crate) motion_deps: MotionDeps,
+        pub(crate) finish: PendingFinish<T>,
+    }
+    pub(crate) struct SplitFrame[T: SplitSample] {
+        wake: RowWake, options: DecodeOptions, stages: [Stage; 7], precompute: ParallelStage,
+        filter: StripeStage, tiles: ParallelStage, project: Stage, tile_jobs: OnceLock<inter::TileParseJobs>,
+        filter_jobs: FilterJobs<T>, filter_error: Mutex<Option<DecodeError>>,
+        early_ready: AtomicBool, parse_done: AtomicBool, prepared: AtomicBool, attached: AtomicBool,
+        resolved_batches: AtomicUsize, awaiting_units: AtomicUsize, closed_rows: AtomicUsize,
+        output_ready: AtomicBool, failed: AtomicBool, inputs: Mutex<Option<SplitFrameInputs<T>>>,
+        motion: Mutex<Option<inter::MotionFieldHandle>>, entropy: inter::EntropyDependencies,
+        motion_deps: MotionDeps, parse_progress: Option<Arc<inter::ParseProgress>>,
+        early: Mutex<Option<inter::InterWalkEarly<T>>>, deferred: Mutex<Option<inter::DeferredInterWalk>>,
+        pending_filters: Mutex<Option<inter::PendingFilterAttach<T>>>, finish: Mutex<Option<PendingFinish<T>>>,
+        output_filter: Mutex<Option<OwnedFilterFinish<T>>>, recon: OnceLock<ScheduledTileRecon<T>>,
+        workspace: Mutex<ScheduledTileWorkspace<T>>, temporal: Mutex<Arc<inter::TemporalMvContext>>,
+        workers: Arc<inter::InterReconScratchPool<T>>, filter_shell: Mutex<Option<OwnedFilterShell<T>>>,
+    }
+    pub(crate) struct SplitFrames[T: SplitSample] {
+        slots: Vec<Arc<SplitFrame<T>>>, parse: Vec<Arc<inter::ParseProgress>>, next: usize,
+        depth: usize, workers: Arc<inter::InterReconScratchPool<T>>, buffers: Arc<DecodeBuffers>,
+    }
+    pub(crate) struct TipFrameInputs[T: SplitSample] {
+        pub(crate) candidate: DecodePlannedObu, pub(crate) core: Arc<FrameHeaderCore>,
+        pub(crate) sequence: Arc<SequenceHeader>, pub(crate) reference: inter::InterReferenceState<T>,
+        pub(crate) geometry: inter::FrameDecodeGeometry, pub(crate) products: inter::FrameProductWriters,
+        pub(crate) motion: inter::MotionFieldHandle, pub(crate) finish: PendingFinish<T>,
+        pub(crate) entropy: inter::EntropyDependencies, pub(crate) motion_deps: MotionDeps,
+        pub(crate) offset: ByteOffset,
+    }
+    struct TipWork[T: SplitSample] {
+        core: Arc<FrameHeaderCore>, sequence: Arc<SequenceHeader>,
+        reference: inter::InterReferenceState<T>, stages: inter::TipOutputStages<T>,
+    }
+    pub(crate) struct TipFrame[T: SplitSample] {
+        wake: RowWake, options: DecodeOptions, inline: bool, spares: Arc<inter::TipSpares>,
+        stages: [Stage; 3], bands: ParallelStage, failed: AtomicBool, inputs: Mutex<Option<TipFrameInputs<T>>>,
+        entropy: inter::EntropyDependencies, motion_deps: MotionDeps, work: OnceLock<TipWork<T>>,
+        motion: Mutex<Option<inter::MotionFieldHandle>>, finish: Mutex<Option<PendingFinish<T>>>,
+    }
+    pub(crate) struct FinishFrame[T: SplitSample] {
+        wake: RowWake, stages: [Stage; 3], filter: StripeStage, started: AtomicBool, failed: AtomicBool,
+        job: Mutex<Option<(PendingFinish<T>, WalkedFrame<T>)>>, finish: Mutex<Option<PendingFinish<T>>>,
+        frontier: Mutex<Option<OwnedFilterFrontier<T>>>, filter_jobs: FilterJobs<T>,
+        filter_error: Mutex<Option<DecodeError>>, filter_shell: Mutex<Option<OwnedFilterShell<T>>>,
+    }
+    pub(crate) struct WorkPool[W] { slots: Vec<Arc<W>> }
+    pub(crate) struct SamplePools[T: SplitSample] {
+        pub(super) scratch: inter::InterDecodeScratch<T>, pub(super) split: SplitFrames<T>,
+        tip: WorkPool<TipFrame<T>>, tip_spares: Arc<inter::TipSpares>, finish: WorkPool<FinishFrame<T>>,
+        inline_filter_shell: Option<OwnedFilterShell<T>>,
+    }
 }
 
-pub(crate) struct SplitFrame<T: SplitSample> {
-    wake: RowWake,
-    options: DecodeOptions,
-    stages: [Stage; 7],
-    precompute: ParallelStage,
-    filter: StripeStage,
-    tiles: ParallelStage,
-    project: Stage,
-    tile_jobs: OnceLock<inter::TileParseJobs>,
-    filter_jobs: Mutex<Vec<Option<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>>>,
-    filter_error: Mutex<Option<DecodeError>>,
-    early_ready: AtomicBool,
-    parse_done: AtomicBool,
-    prepared: AtomicBool,
-    attached: AtomicBool,
-    resolved_batches: AtomicUsize,
-    awaiting_units: AtomicUsize,
-    closed_rows: AtomicUsize,
-    output_ready: AtomicBool,
-    failed: AtomicBool,
-    inputs: Mutex<Option<SplitFrameInputs<T>>>,
-    motion: Mutex<Option<inter::MotionFieldHandle>>,
-    entropy: inter::EntropyDependencies,
-    motion_deps: RefSlots<Option<inter::MotionFieldHandle>>,
-    parse_progress: Option<Arc<inter::ParseProgress>>,
-    early: Mutex<Option<inter::InterWalkEarly<T>>>,
-    deferred: Mutex<Option<inter::DeferredInterWalk>>,
-    pending_filters: Mutex<Option<inter::PendingFilterAttach<T>>>,
-    finish: Mutex<Option<PendingFinish<T>>>,
-    output_filter: Mutex<Option<crate::filters::wienerns_lr::recon::OwnedFilterFinish<T>>>,
-    recon: OnceLock<ScheduledTileRecon<T>>,
-    workspace: Mutex<ScheduledTileWorkspace<T>>,
-    temporal: Mutex<Arc<inter::TemporalMvContext>>,
-    workers: Arc<inter::InterReconScratchPool<T>>,
-    filter_shell: Mutex<Option<crate::filters::wienerns_lr::recon::OwnedFilterShell<T>>>,
+pub_structs! {
+    pub(crate) struct RowPools {
+        depth: usize, threads: usize, buffers: Arc<DecodeBuffers>,
+        eight: Option<SamplePools<u8>>, ten: Option<SamplePools<u16>>,
+    }
 }
 
 impl<T: SplitSample> SplitFrame<T> {
-    fn new(
-        wake: RowWake,
-        options: &DecodeOptions,
-        workers: Arc<inter::InterReconScratchPool<T>>,
-    ) -> Self {
-        Self {
-            wake,
-            options: *options,
-            stages: core::array::from_fn(|_| Stage::new(0)),
-            precompute: ParallelStage::new(),
-            filter: StripeStage::new(),
-            tiles: ParallelStage::new(),
-            project: Stage::new(0),
-            tile_jobs: OnceLock::new(),
-            filter_jobs: Mutex::new(Vec::new()),
-            filter_error: Mutex::new(None),
-            early_ready: AtomicBool::new(false),
-            parse_done: AtomicBool::new(false),
-            prepared: AtomicBool::new(false),
-            attached: AtomicBool::new(false),
-            resolved_batches: AtomicUsize::new(0),
-            awaiting_units: AtomicUsize::new(0),
-            closed_rows: AtomicUsize::new(0),
-            output_ready: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            inputs: Mutex::new(None),
-            motion: Mutex::new(None),
-            entropy: inter::EntropyDependencies::default(),
-            motion_deps: RefSlots::default(),
-            parse_progress: None,
-            early: Mutex::new(None),
-            deferred: Mutex::new(None),
-            pending_filters: Mutex::new(None),
-            finish: Mutex::new(None),
-            output_filter: Mutex::new(None),
-            recon: OnceLock::new(),
-            workspace: Mutex::new(ScheduledTileWorkspace::default()),
-            temporal: Mutex::new(Arc::new(inter::TemporalMvContext::empty())),
-            workers,
-            filter_shell: Mutex::new(None),
-        }
-    }
-
-    fn reset(&mut self) -> bool {
-        self.tile_jobs.take();
-        self.inputs.get_mut().take();
-        self.motion.get_mut().take();
-        self.entropy = inter::EntropyDependencies::default();
-        self.motion_deps = RefSlots::default();
-        self.parse_progress.take();
-        self.early.get_mut().take();
-        self.deferred.get_mut().take();
-        self.pending_filters.get_mut().take();
-        self.finish.get_mut().take();
-        self.output_filter.get_mut().take();
-        if let Some(recon) = self.recon.take() {
-            recon.retire_into(self.workspace.get_mut());
-        }
-        if Arc::get_mut(self.temporal.get_mut()).is_none() {
-            return false;
-        }
-        let workspace = self.workspace.get_mut();
-        if !workspace.producer_storage_reusable() || !workspace.retire_reference_handles() {
-            return false;
-        }
-        for stage in &mut self.stages {
-            stage.reset(0);
-        }
-        self.precompute.reset();
-        self.filter.reset();
-        self.tiles.reset();
-        self.project.reset(0);
-        self.filter_jobs.get_mut().clear();
-        self.filter_error.get_mut().take();
-        *self.early_ready.get_mut() = false;
-        *self.parse_done.get_mut() = false;
-        *self.prepared.get_mut() = false;
-        *self.attached.get_mut() = false;
-        *self.resolved_batches.get_mut() = 0;
-        *self.awaiting_units.get_mut() = 0;
-        *self.closed_rows.get_mut() = 0;
-        *self.output_ready.get_mut() = false;
-        *self.failed.get_mut() = false;
-        true
-    }
-
-    fn arm(&mut self, mut inputs: SplitFrameInputs<T>) {
-        *self.motion.get_mut() = Some(inputs.motion.clone());
-        self.entropy = core::mem::take(&mut inputs.entropy);
-        self.motion_deps = core::mem::take(&mut inputs.motion_deps);
-        self.parse_progress = Some(Arc::clone(&inputs.parse_progress));
-        self.stages[PARSE].reset(1);
-        self.stages[PREPARE].reset(1);
-        self.stages[ATTACH].reset(1);
-        self.stages[OUTPUT].reset(1);
-        *self.inputs.get_mut() = Some(inputs);
-    }
-
-    fn notify(&self) {
-        self.wake.notify();
-    }
-
-    fn recon_state(&self) -> Result<&ScheduledTileRecon<T>> {
-        self.recon
-            .get()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)
-    }
-
-    fn parse(&self) -> Result<()> {
-        if self.failed.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let SplitFrameInputs {
-            records,
-            candidate,
-            core,
-            sequence,
-            reference,
-            bit_depth,
-            geometry,
-            motion,
-            parse_progress,
-            quantizer,
-            products,
-            unit,
-            entropy: _,
-            motion_deps: _,
-            finish,
-        } = self
-            .inputs
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        *self.finish.lock() = Some(finish);
-        let start = inter::InterFrameStart {
-            records,
-            candidate,
-            core,
-            sequence,
-            options: &self.options,
-            reference,
-            bit_depth,
-            geometry,
-            motion,
-            parse_progress,
-            quantizer,
-            products,
+    def_fns! {
+        fn new(wake: RowWake, options: &DecodeOptions, workers: Arc<inter::InterReconScratchPool<T>>) -> Self => Self {
+            wake, options: *options, stages: core::array::from_fn(|_| Stage::new(0)), precompute: ParallelStage::new(),
+            filter: StripeStage::new(), tiles: ParallelStage::new(), project: Stage::new(0), tile_jobs: OnceLock::new(),
+            filter_jobs: Mutex::new(Vec::new()), filter_error: Mutex::new(None),
+            early_ready: AtomicBool::new(false), parse_done: AtomicBool::new(false), prepared: AtomicBool::new(false),
+            attached: AtomicBool::new(false), resolved_batches: AtomicUsize::new(0), awaiting_units: AtomicUsize::new(0),
+            closed_rows: AtomicUsize::new(0), output_ready: AtomicBool::new(false), failed: AtomicBool::new(false),
+            inputs: Mutex::new(None), motion: Mutex::new(None), entropy: inter::EntropyDependencies::default(),
+            motion_deps: RefSlots::default(), parse_progress: None, early: Mutex::new(None), deferred: Mutex::new(None),
+            pending_filters: Mutex::new(None), finish: Mutex::new(None), output_filter: Mutex::new(None),
+            recon: OnceLock::new(), workspace: Mutex::new(ScheduledTileWorkspace::default()),
+            temporal: Mutex::new(Arc::new(inter::TemporalMvContext::empty())), workers, filter_shell: Mutex::new(None),
         };
-        let (early, mut pending) = {
-            let mut workspace = self.workspace.lock();
-            start.run(unit, &mut workspace)?
+        fn reset(&mut self) -> bool => {
+            self.tile_jobs.take(); self.inputs.get_mut().take(); self.motion.get_mut().take();
+            self.entropy = inter::EntropyDependencies::default(); self.motion_deps = RefSlots::default();
+            self.parse_progress.take(); self.early.get_mut().take(); self.deferred.get_mut().take();
+            self.pending_filters.get_mut().take(); self.finish.get_mut().take(); self.output_filter.get_mut().take();
+            if let Some(recon) = self.recon.take() { recon.retire_into(self.workspace.get_mut()); }
+            if Arc::get_mut(self.temporal.get_mut()).is_none() { return false; }
+            let ws = self.workspace.get_mut();
+            if !ws.producer_storage_reusable() || !ws.retire_reference_handles() { return false; }
+            for stage in &mut self.stages { stage.reset(0); }
+            self.precompute.reset(); self.filter.reset(); self.tiles.reset(); self.project.reset(0);
+            self.filter_jobs.get_mut().clear(); self.filter_error.get_mut().take();
+            for b in [&mut self.early_ready, &mut self.parse_done, &mut self.prepared, &mut self.attached, &mut self.output_ready, &mut self.failed] { *b.get_mut() = false; }
+            for n in [&mut self.resolved_batches, &mut self.awaiting_units, &mut self.closed_rows] { *n.get_mut() = 0; }
+            true
         };
-        *self.early.lock() = Some(early);
-        self.early_ready.store(true, Ordering::Release);
-        if pending.tiles() > 1 {
-            let jobs = pending.into_tile_jobs()?;
-            let tiles = jobs.len();
-            {
-                let _guard = self.deferred.lock();
-                if self.failed.load(Ordering::Acquire) {
-                    jobs.fail();
-                    return Ok(());
+        fn arm(&mut self, mut inputs: SplitFrameInputs<T>) => {
+            *self.motion.get_mut() = Some(inputs.motion.clone());
+            self.entropy = core::mem::take(&mut inputs.entropy);
+            self.motion_deps = core::mem::take(&mut inputs.motion_deps);
+            self.parse_progress = Some(Arc::clone(&inputs.parse_progress));
+            for st in [PARSE, PREPARE, ATTACH, OUTPUT] { self.stages[st].reset(1); }
+            *self.inputs.get_mut() = Some(inputs);
+        };
+        fn recon_state(&self) -> Result<&ScheduledTileRecon<T>> => self.recon.get().ok_or_else(inv_sched);
+        fn parse(&self) -> Result<()> => {
+            if self.failed.load(Ordering::Acquire) { return Ok(()); }
+            let SplitFrameInputs { records, candidate, core, sequence, reference, bit_depth, geometry, motion, parse_progress, quantizer, products, unit, finish, .. } = take_opt(&self.inputs)?;
+            *self.finish.lock() = Some(finish);
+            let start = inter::InterFrameStart { records, candidate, core, sequence, options: &self.options, reference, bit_depth, geometry, motion, parse_progress, quantizer, products };
+            let (early, mut pending) = { let mut ws = self.workspace.lock(); start.run(unit, &mut ws)? };
+            *self.early.lock() = Some(early);
+            self.early_ready.store(true, Ordering::Release);
+            if pending.tiles() > 1 {
+                let jobs = pending.into_tile_jobs()?;
+                let tiles = jobs.len();
+                {
+                    let _g = self.deferred.lock();
+                    if self.failed.load(Ordering::Acquire) { jobs.fail(); return Ok(()); }
+                    if self.tile_jobs.set(jobs).is_err() { return Err(inv_sched()); }
                 }
-                if self.tile_jobs.set(jobs).is_err() {
-                    return Err(inter::invalid_inter_tile_scheduling_state());
-                }
+                self.tiles.set_rows(tiles);
+                self.wake.notify_many(tiles.saturating_add(1));
+                return Ok(());
             }
-            self.tiles.set_rows(tiles);
-            self.wake.notify_many(tiles.saturating_add(1));
-            return Ok(());
-        }
-        self.wake.notify_many(1);
-        let (_, mi_cols) = geometry.mi_dimensions();
-        let units_per_row = core::num::NonZeroUsize::new(mi_cols.div_ceil(geometry.sb_h4().max(1)))
-            .unwrap_or(core::num::NonZeroUsize::MIN);
-        if pending.parse_units_while(units_per_row, || !self.failed.load(Ordering::Acquire))? {
-            self.parse_finished(pending.finish()?)?;
-        }
-        Ok(())
-    }
-
-    fn parse_tile(&self, tile: usize) -> Result<()> {
-        if self.failed.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let jobs = self
-            .tile_jobs
-            .get()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        if let inter::TileParseOutcome::FrameDone(deferred) =
-            jobs.parse_tile(tile, || !self.failed.load(Ordering::Acquire))?
-        {
-            self.parse_finished(deferred)?;
-        }
-        Ok(())
-    }
-
-    fn parse_finished(&self, mut deferred: inter::DeferredInterWalk) -> Result<()> {
-        let mut slot = self.deferred.lock();
-        if self.failed.load(Ordering::Acquire) {
+            self.wake.notify_many(1);
+            let (_, mi_cols) = geometry.mi_dimensions();
+            let upr = core::num::NonZeroUsize::new(mi_cols.div_ceil(geometry.sb_h4().max(1))).unwrap_or(core::num::NonZeroUsize::MIN);
+            if pending.parse_units_while(upr, || !self.failed.load(Ordering::Acquire))? { self.parse_finished(pending.finish()?)?; }
+            Ok(())
+        };
+        fn parse_tile(&self, tile: usize) -> Result<()> => {
+            if self.failed.load(Ordering::Acquire) { return Ok(()); }
+            let jobs = self.tile_jobs.get().ok_or_else(inv_sched)?;
+            if let inter::TileParseOutcome::FrameDone(def) = jobs.parse_tile(tile, || !self.failed.load(Ordering::Acquire))? {
+                self.parse_finished(def)?;
+            }
+            Ok(())
+        };
+        fn parse_finished(&self, mut def: inter::DeferredInterWalk) -> Result<()> => {
+            let mut slot = self.deferred.lock();
+            if self.failed.load(Ordering::Acquire) { drop((slot, def)); return Ok(()); }
+            def.publish_products()?;
+            *slot = Some(def);
+            self.parse_done.store(true, Ordering::SeqCst);
             drop(slot);
-            drop(deferred);
-            return Ok(());
-        }
-        deferred.publish_products()?;
-        *slot = Some(deferred);
-        self.parse_done.store(true, Ordering::SeqCst);
-        drop(slot);
-        if self.prepared.load(Ordering::SeqCst) && self.entropy.ccso_settled() {
-            self.wake.notify_many(1);
-        }
-        Ok(())
-    }
-
-    fn prepare(&self) -> Result<usize> {
-        let early = self
-            .early
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let finish = self.finish.lock();
-        let progress = finish
-            .as_ref()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?
-            .progress_handle();
-        drop(finish);
-        let (scheduled, pending_filters) = early.prepare_scheduled(
-            &mut self.workspace.lock(),
-            &mut self.temporal.lock(),
-            Arc::clone(&self.workers),
-            progress,
-        )?;
-        let resolve_len = scheduled.resolve_len();
-        let batch_len = scheduled.len();
-        self.stages[RESOLVE].set_rows(resolve_len);
-        self.project.set_rows(resolve_len);
-        self.precompute.set_rows(batch_len);
-        self.stages[COMMIT].set_rows(batch_len);
-        self.stages[FRONTIER].set_rows(scheduled.frontier_len());
-        self.filter.set_total(scheduled.filter_count());
-        self.filter_jobs
-            .lock()
-            .resize_with(scheduled.filter_count(), || None);
-        *self.pending_filters.lock() = Some(pending_filters);
-        if self.recon.set(scheduled).is_err() {
-            return Err(inter::invalid_inter_tile_scheduling_state());
-        }
-        self.prepared.store(true, Ordering::SeqCst);
-        let recon = self.recon_state()?;
-        let project_ready = recon.resolve_ready(0);
-        let attach_ready = self.parse_done.load(Ordering::SeqCst) && self.entropy.ccso_settled();
-        let unlocked = usize::from(project_ready) + usize::from(attach_ready);
-        Ok(unlocked)
-    }
-
-    fn attach(&self) -> Result<()> {
-        let deferred = self
-            .deferred
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let pending = self
-            .pending_filters
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let shell = self
-            .filter_shell
-            .lock()
-            .take()
-            .unwrap_or_else(|| Arc::new(None));
-        let reused_ccso = self.entropy.reused_ccso();
-        deferred.attach_filters(pending, self.recon_state()?, shell, reused_ccso)?;
-        self.attached.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn frontier_ready(&self, row: usize) -> bool {
-        row < self.closed_rows.load(Ordering::SeqCst)
-            && (row + 1 < self.stages[FRONTIER].rows() || self.attached.load(Ordering::SeqCst))
-    }
-
-    fn resolve_ready(&self, band: usize) -> bool {
-        let awaiting = self.awaiting_units.load(Ordering::SeqCst);
-        (awaiting == 0
-            || self
-                .parse_progress
-                .as_ref()
-                .is_some_and(|parse| parse.cell().current() >= awaiting))
-            && band < self.project.next()
-    }
-
-    fn claim_precompute(&self, recon: &ScheduledTileRecon<T>) -> Option<usize> {
-        self.precompute.claim(|batch| {
-            batch < self.resolved_batches.load(Ordering::Acquire) && recon.batch_ready(batch)
-        })
-    }
-
-    fn wake_ready_batch(&self, batch: usize) {
-        if batch < self.resolved_batches.load(Ordering::Acquire)
-            && !self.precompute.is_done(batch)
-            && self.recon.get().is_some_and(|r| r.batch_ready(batch))
-        {
-            self.wake.notify_many(1);
-        }
-    }
-
-    fn resolve(&self, band: usize) -> Result<(usize, bool)> {
-        let recon = self.recon_state()?;
-        let (batches, awaiting) = recon.resolve(band)?;
-        self.resolved_batches
-            .fetch_max(batches.end, Ordering::SeqCst);
-        let ready_batches = batches.filter(|&b| recon.batch_ready(b)).count();
-        self.awaiting_units
-            .store(awaiting.unwrap_or(0), Ordering::SeqCst);
-        Ok((ready_batches, awaiting.is_none()))
-    }
-
-    fn precompute(&self, backend: SimdBackend, batch: usize, worker: usize) -> Result<()> {
-        self.recon_state()?
-            .precompute(backend, batch, worker, &self.stages[COMMIT])
-    }
-
-    fn commit(&self, backend: SimdBackend, batch: usize, worker: usize) -> Result<()> {
-        let recon = self.recon_state()?;
-        let handed_rows = recon.commit(backend, batch, worker)?;
-        self.closed_rows.fetch_max(handed_rows, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn frontier(&self, backend: SimdBackend, row: usize) -> Result<usize> {
-        let recon = self.recon_state()?;
-        let mut progress = recon.frontier(backend, row)?;
-        self.closed_rows
-            .fetch_max(progress.handed_rows, Ordering::AcqRel);
-        let mut published = 0usize;
-        let mut outcome = Ok(());
-        {
-            let mut jobs = self.filter_jobs.lock();
-            for filter in progress.filters.drain(..) {
-                let stripe = filter.stripe();
-                let Some(slot) = jobs.get_mut(stripe) else {
-                    outcome = Err(super::unsupported(
-                        "inter_admission_filter_index",
-                        None,
-                        "scheduled filter stripe index is out of range",
-                    ));
-                    break;
-                };
-                *slot = Some(filter);
-                self.filter.publish(stripe);
-                published += 1;
+            if self.prepared.load(Ordering::SeqCst) && self.entropy.ccso_settled() { self.wake.notify_many(1); }
+            Ok(())
+        };
+        fn prepare(&self) -> Result<usize> => {
+            let early = take_opt(&self.early)?;
+            let progress = self.finish.lock().as_ref().ok_or_else(inv_sched)?.progress_handle();
+            let (sched, pf) = early.prepare_scheduled(&mut self.workspace.lock(), &mut self.temporal.lock(), Arc::clone(&self.workers), progress)?;
+            let (rlen, blen) = (sched.resolve_len(), sched.len());
+            self.stages[RESOLVE].set_rows(rlen);
+            self.project.set_rows(rlen);
+            self.precompute.set_rows(blen);
+            self.stages[COMMIT].set_rows(blen);
+            self.stages[FRONTIER].set_rows(sched.frontier_len());
+            self.filter.set_total(sched.filter_count());
+            self.filter_jobs.lock().resize_with(sched.filter_count(), || None);
+            *self.pending_filters.lock() = Some(pf);
+            if self.recon.set(sched).is_err() { return Err(inv_sched()); }
+            self.prepared.store(true, Ordering::SeqCst);
+            let pr = self.recon_state()?.resolve_ready(0);
+            let ar = self.parse_done.load(Ordering::SeqCst) && self.entropy.ccso_settled();
+            Ok(usize::from(pr) + usize::from(ar))
+        };
+        fn attach(&self) -> Result<()> => {
+            let (def, pf) = (take_opt(&self.deferred)?, take_opt(&self.pending_filters)?);
+            let shell = self.filter_shell.lock().take().unwrap_or_else(|| Arc::new(None));
+            def.attach_filters(pf, self.recon_state()?, shell, self.entropy.reused_ccso())?;
+            self.attached.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        fn frontier_ready(&self, row: usize) -> bool =>
+            row < self.closed_rows.load(Ordering::SeqCst) && (row + 1 < self.stages[FRONTIER].rows() || self.attached.load(Ordering::SeqCst));
+        fn resolve_ready(&self, band: usize) -> bool => {
+            let aw = self.awaiting_units.load(Ordering::SeqCst);
+            (aw == 0 || self.parse_progress.as_ref().is_some_and(|p| p.cell().current() >= aw)) && band < self.project.next()
+        };
+        fn claim_precompute(&self, recon: &ScheduledTileRecon<T>) -> Option<usize> =>
+            self.precompute.claim(|b| b < self.resolved_batches.load(Ordering::Acquire) && recon.batch_ready(b));
+        fn wake_ready_batch(&self, batch: usize) => {
+            if batch < self.resolved_batches.load(Ordering::Acquire) && !self.precompute.is_done(batch) && self.recon.get().is_some_and(|r| r.batch_ready(batch)) {
+                self.wake.notify_many(1);
             }
-        }
-        recon.recycle_filter_jobs(core::mem::take(&mut progress.filters));
-        outcome?;
-        if let Some(filter) = progress.output {
-            *self.output_filter.lock() = Some(filter);
-            self.output_ready.store(true, Ordering::Release);
-            published = published.max(1);
-        }
-        Ok(published)
-    }
-
-    fn output(&self) -> Result<()> {
-        if let Some(error) = self.filter_error.lock().take() {
-            return Err(error);
-        }
-        let finish = self
-            .finish
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let filter = self
-            .output_filter
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        *self.filter_shell.lock() = Some(finish.run_owned_finish(filter));
-        Ok(())
-    }
-
-    fn fail(&self, error: DecodeError) {
-        if self.failed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let inputs = self.inputs.lock().take();
-        let early = self.early.lock().take();
-        let deferred = self.deferred.lock().take();
-        let pending_filters = self.pending_filters.lock().take();
-        let output_filter = self.output_filter.lock().take();
-        let filter_jobs = core::mem::take(&mut *self.filter_jobs.lock());
-        drop((
-            inputs,
-            early,
-            deferred,
-            pending_filters,
-            output_filter,
-            filter_jobs,
-        ));
-        if let Some(jobs) = self.tile_jobs.get() {
-            jobs.fail();
-        }
-        if let Some(parse) = self.parse_progress.as_ref() {
-            parse.fail();
-        }
-        if let Some(recon) = self.recon.get() {
-            recon.fail_temporal();
-        }
-        if let Some(motion) = self.motion.lock().as_ref() {
-            motion.fail();
-        }
-        if let Some(finish) = self.finish.lock().take() {
-            finish.fail(error);
-        }
-        self.notify();
-    }
-
-    fn claim_critical(&self) -> Option<Claim> {
-        if self.failed.load(Ordering::Acquire) {
-            return None;
-        }
-        let early = self.early_ready.load(Ordering::Acquire);
-        if !early && !self.entropy.is_settled() {
-            return None;
-        }
-        if let Some(row) = self.stages[PARSE].claim(|_| true) {
-            return Some(Claim { stage: PARSE, row });
-        }
-        let row = self.tiles.claim(|_| true)?;
-        Some(Claim { stage: TILE, row })
-    }
-
-    fn claim(&self) -> Option<Claim> {
-        if self.failed.load(Ordering::Acquire) || !self.early_ready.load(Ordering::Acquire) {
-            return None;
-        }
-        let claim = |stage: usize, row: usize| Claim { stage, row };
-        if let Some(row) = self.stages[PREPARE].claim(|_| {
-            self.early_ready.load(Ordering::Acquire)
-                && self
-                    .motion_deps
-                    .iter()
-                    .flatten()
-                    .all(inter::MotionFieldHandle::metadata_settled)
-        }) {
-            return Some(claim(PREPARE, row));
-        }
-        if let Some(row) = self.stages[ATTACH].claim(|_| {
-            self.parse_done.load(Ordering::SeqCst)
-                && self.prepared.load(Ordering::SeqCst)
-                && self.entropy.ccso_settled()
-        }) {
-            return Some(claim(ATTACH, row));
-        }
-        let recon = self.recon.get()?;
-        if let Some(row) = self
-            .project
-            .claim(|band| band <= self.stages[RESOLVE].next() + 1 && recon.resolve_ready(band))
-        {
-            return Some(claim(PROJECT, row));
-        }
-        if let Some(row) = self.stages[RESOLVE].claim(|band| self.resolve_ready(band)) {
-            return Some(claim(RESOLVE, row));
-        }
-        if let Some(row) = self.stages[COMMIT].claim(|batch| self.precompute.is_done(batch)) {
-            return Some(claim(COMMIT, row));
-        }
-        if let Some(row) = self.stages[FRONTIER].claim(|row| self.frontier_ready(row)) {
-            return Some(claim(FRONTIER, row));
-        }
-        if let Some(stripe) = self.filter.claim() {
-            return Some(claim(FILTER, stripe));
-        }
-        if let Some(row) = self.claim_precompute(recon) {
-            return Some(claim(PRECOMPUTE, row));
-        }
-        self.stages[OUTPUT]
-            .claim(|_| {
-                self.output_ready.load(Ordering::Acquire)
-                    && self.stages[FRONTIER].is_finished()
-                    && self.filter.is_finished()
-            })
-            .map(|row| claim(OUTPUT, row))
-    }
-
-    fn done(&self) -> bool {
-        self.failed.load(Ordering::Acquire) || self.stages[OUTPUT].is_finished()
-    }
-
-    fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, worker: usize) {
-        loop {
-            if claim.stage == PRECOMPUTE
-                && self.stages[COMMIT]
-                    .claim(|batch| batch == claim.row)
-                    .is_some()
+        };
+        fn resolve(&self, band: usize) -> Result<(usize, bool)> => {
+            let recon = self.recon_state()?;
+            let (batches, awaiting) = recon.resolve(band)?;
+            self.resolved_batches.fetch_max(batches.end, Ordering::SeqCst);
+            let ready = batches.filter(|&b| recon.batch_ready(b)).count();
+            self.awaiting_units.store(awaiting.unwrap_or(0), Ordering::SeqCst);
+            Ok((ready, awaiting.is_none()))
+        };
+        fn precompute(&self, be: SimdBackend, batch: usize, worker: usize) -> Result<()> =>
+            self.recon_state()?.precompute(be, batch, worker, &self.stages[COMMIT]);
+        fn commit(&self, be: SimdBackend, batch: usize, worker: usize) -> Result<()> => {
+            let handed = self.recon_state()?.commit(be, batch, worker)?;
+            self.closed_rows.fetch_max(handed, Ordering::SeqCst);
+            Ok(())
+        };
+        fn frontier(&self, be: SimdBackend, row: usize) -> Result<usize> => {
+            let recon = self.recon_state()?;
+            let mut prog = recon.frontier(be, row)?;
+            self.closed_rows.fetch_max(prog.handed_rows, Ordering::AcqRel);
+            let (mut published, mut out) = (0usize, Ok(()));
             {
-                self.precompute.finish(claim.row);
-                claim.stage = COMMIT;
-                self.wake_ready_batch(claim.row + 1);
-            }
-            let mut unlocked = 0usize;
-            let outcome = match claim.stage {
-                PARSE => self.parse().map(|()| true),
-                PREPARE => self.prepare().map(|count| {
-                    unlocked = count;
-                    true
-                }),
-                ATTACH => self.attach().map(|()| true),
-                RESOLVE => self.resolve(claim.row).map(|(ready_batches, done)| {
-                    let next_band_ready =
-                        done && self.stages[RESOLVE].next() + 1 < self.project.next();
-                    let project_unlocked = done && {
-                        let cand = claim.row + 2;
-                        cand < self.project.rows()
-                            && self.project.next() == cand
-                            && self.recon.get().is_some_and(|r| r.resolve_ready(cand))
+                let mut jobs = self.filter_jobs.lock();
+                for flt in prog.filters.drain(..) {
+                    let st = flt.stripe();
+                    let Some(slot) = jobs.get_mut(st) else {
+                        out = Err(super::unsupported("inter_admission_filter_index", None, "scheduled filter stripe index is out of range"));
+                        break;
                     };
-                    unlocked = ready_batches
-                        + usize::from(next_band_ready)
-                        + usize::from(project_unlocked);
-                    done
-                }),
-                COMMIT => self.commit(backend, claim.row, worker).map(|()| true),
-                FRONTIER => self.frontier(backend, claim.row).map(|published| {
-                    unlocked = published;
-                    true
-                }),
-                PRECOMPUTE => self.precompute(backend, claim.row, worker).map(|()| true),
-                TILE => self.parse_tile(claim.row).map(|()| true),
-                PROJECT => self
-                    .recon_state()
-                    .and_then(|recon| recon.project(backend, claim.row))
-                    .map(|()| true),
-                FILTER => {
-                    run_filter_stripe(backend, &self.filter_jobs, &self.filter_error, claim.row)
-                        .map(|()| true)
+                    *slot = Some(flt);
+                    self.filter.publish(st);
+                    published += 1;
                 }
-                _ => self.output().map(|()| true),
-            };
-            let retry = matches!(outcome, Ok(false));
-            match claim.stage {
-                PRECOMPUTE => self.precompute.finish(claim.row),
-                TILE => self.tiles.finish(claim.row),
-                PROJECT => self.project.finish(claim.row),
-                FILTER => self.filter.finish(),
-                RESOLVE if retry => self.stages[RESOLVE].retry(claim.row),
-                stage => self.stages[stage].finish(claim.row),
             }
-            if let Err(error) = outcome {
-                self.fail(error);
-                break;
+            recon.recycle_filter_jobs(core::mem::take(&mut prog.filters));
+            out?;
+            if let Some(flt) = prog.output {
+                *self.output_filter.lock() = Some(flt);
+                self.output_ready.store(true, Ordering::Release);
+                published = published.max(1);
             }
-            if retry {
-                let to_wake = unlocked + usize::from(self.resolve_ready(claim.row));
-                if to_wake > 0 {
-                    self.wake.notify_many(to_wake);
+            Ok(published)
+        };
+        fn output(&self) -> Result<()> => {
+            if let Some(err) = self.filter_error.lock().take() { return Err(err); }
+            let (finish, flt) = (take_opt(&self.finish)?, take_opt(&self.output_filter)?);
+            let shell = finish.run_owned_finish(flt);
+            *self.filter_shell.lock() = Some(shell);
+            Ok(())
+        };
+        fn fail(&self, err: DecodeError) => {
+            if self.failed.swap(true, Ordering::AcqRel) { return; }
+            drop((
+                self.inputs.lock().take(), self.early.lock().take(), self.deferred.lock().take(),
+                self.pending_filters.lock().take(), self.output_filter.lock().take(),
+                core::mem::take(&mut *self.filter_jobs.lock()),
+            ));
+            if let Some(jobs) = self.tile_jobs.get() { jobs.fail(); }
+            if let Some(parse) = self.parse_progress.as_ref() { parse.fail(); }
+            if let Some(recon) = self.recon.get() { recon.fail_temporal(); }
+            if let Some(motion) = self.motion.lock().as_ref() { motion.fail(); }
+            if let Some(finish) = self.finish.lock().take() { finish.fail(err); }
+            self.wake.notify();
+        };
+        fn claim_critical(&self) -> Option<Claim> => {
+            if self.failed.load(Ordering::Acquire) || (!self.early_ready.load(Ordering::Acquire) && !self.entropy.is_settled()) { return None; }
+            self.stages[PARSE].claim(|_| true).map(|r| mk_claim(PARSE, r)).or_else(|| self.tiles.claim(|_| true).map(|r| mk_claim(TILE, r)))
+        };
+        fn claim(&self) -> Option<Claim> => {
+            if self.failed.load(Ordering::Acquire) || !self.early_ready.load(Ordering::Acquire) { return None; }
+            if let Some(r) = self.stages[PREPARE].claim(|_| self.early_ready.load(Ordering::Acquire) && self.motion_deps.iter().flatten().all(inter::MotionFieldHandle::metadata_settled)) {
+                return Some(mk_claim(PREPARE, r));
+            }
+            if let Some(r) = self.stages[ATTACH].claim(|_| self.parse_done.load(Ordering::SeqCst) && self.prepared.load(Ordering::SeqCst) && self.entropy.ccso_settled()) {
+                return Some(mk_claim(ATTACH, r));
+            }
+            let recon = self.recon.get()?;
+            if let Some(r) = self.project.claim(|b| b <= self.stages[RESOLVE].next() + 1 && recon.resolve_ready(b)) { return Some(mk_claim(PROJECT, r)); }
+            if let Some(r) = self.stages[RESOLVE].claim(|b| self.resolve_ready(b)) { return Some(mk_claim(RESOLVE, r)); }
+            if let Some(r) = self.stages[COMMIT].claim(|b| self.precompute.is_done(b)) { return Some(mk_claim(COMMIT, r)); }
+            if let Some(r) = self.stages[FRONTIER].claim(|r| self.frontier_ready(r)) { return Some(mk_claim(FRONTIER, r)); }
+            if let Some(st) = self.filter.claim() { return Some(mk_claim(FILTER, st)); }
+            if let Some(r) = self.claim_precompute(recon) { return Some(mk_claim(PRECOMPUTE, r)); }
+            self.stages[OUTPUT].claim(|_| self.output_ready.load(Ordering::Acquire) && self.stages[FRONTIER].is_finished() && self.filter.is_finished()).map(|r| mk_claim(OUTPUT, r))
+        };
+        fn done(&self) -> bool => self.failed.load(Ordering::Acquire) || self.stages[OUTPUT].is_finished();
+        fn run_with_backend(&self, be: SimdBackend, mut claim: Claim, worker: usize) => {
+            loop {
+                if claim.stage == PRECOMPUTE && self.stages[COMMIT].claim(|b| b == claim.row).is_some() {
+                    self.precompute.finish(claim.row);
+                    claim.stage = COMMIT;
+                    self.wake_ready_batch(claim.row + 1);
                 }
-                break;
-            }
-            if claim.stage == ATTACH {
-                unlocked = usize::from(self.frontier_ready(self.stages[FRONTIER].next()));
-            } else if claim.stage == PROJECT {
-                let next_proj = claim.row + 1;
-                let proj_ready = next_proj < self.project.rows()
-                    && next_proj <= self.stages[RESOLVE].next() + 1
-                    && self.recon.get().is_some_and(|r| r.resolve_ready(next_proj));
-                unlocked = usize::from(self.resolve_ready(self.stages[RESOLVE].next()))
-                    + usize::from(proj_ready);
-            } else if claim.stage == PRECOMPUTE {
-                self.wake_ready_batch(claim.row + 1);
-            } else if claim.stage == FILTER && self.filter.is_finished() {
-                unlocked = usize::from(
-                    self.output_ready.load(Ordering::Acquire)
-                        && self.stages[FRONTIER].is_finished(),
-                );
-            }
-            let next = match claim.stage {
-                PROJECT => self.stages[RESOLVE]
-                    .claim(|band| self.resolve_ready(band))
-                    .map(|row| Claim {
-                        stage: RESOLVE,
-                        row,
+                let mut unlocked = 0usize;
+                let out = match claim.stage {
+                    PARSE => self.parse().map(|()| true),
+                    PREPARE => self.prepare().map(|n| { unlocked = n; true }),
+                    ATTACH => self.attach().map(|()| true),
+                    RESOLVE => self.resolve(claim.row).map(|(ready, done)| {
+                        let next_ok = done && self.stages[RESOLVE].next() + 1 < self.project.next();
+                        let proj_ok = done && {
+                            let cand = claim.row + 2;
+                            cand < self.project.rows() && self.project.next() == cand && self.recon.get().is_some_and(|r| r.resolve_ready(cand))
+                        };
+                        unlocked = ready + usize::from(next_ok) + usize::from(proj_ok);
+                        done
                     }),
-                RESOLVE => self
-                    .recon
-                    .get()
-                    .and_then(|recon| self.claim_precompute(recon))
-                    .map(|row| Claim {
-                        stage: PRECOMPUTE,
-                        row,
-                    }),
-                PRECOMPUTE => self.stages[COMMIT]
-                    .claim(|batch| batch == claim.row)
-                    .map(|row| Claim { stage: COMMIT, row }),
-                COMMIT | FRONTIER => self.stages[FRONTIER]
-                    .claim(|row| self.frontier_ready(row))
-                    .map(|row| Claim {
-                        stage: FRONTIER,
-                        row,
-                    }),
-                _ => None,
-            };
-            let wake_others = match (claim.stage, next.is_some()) {
-                (PROJECT | RESOLVE, true) => unlocked.saturating_sub(1),
-                (COMMIT, _) => usize::from(self.precompute.is_done(claim.row + 1)),
-                _ => unlocked,
-            };
-            if wake_others > 0 {
-                self.wake.notify_many(wake_others);
+                    COMMIT => self.commit(be, claim.row, worker).map(|()| true),
+                    FRONTIER => self.frontier(be, claim.row).map(|n| { unlocked = n; true }),
+                    PRECOMPUTE => self.precompute(be, claim.row, worker).map(|()| true),
+                    TILE => self.parse_tile(claim.row).map(|()| true),
+                    PROJECT => self.recon_state().and_then(|r| r.project(be, claim.row)).map(|()| true),
+                    FILTER => run_filter_stripe(be, &self.filter_jobs, &self.filter_error, claim.row).map(|()| true),
+                    _ => self.output().map(|()| true),
+                };
+                let retry = matches!(out, Ok(false));
+                match claim.stage {
+                    PRECOMPUTE => self.precompute.finish(claim.row),
+                    TILE => self.tiles.finish(claim.row),
+                    PROJECT => self.project.finish(claim.row),
+                    FILTER => self.filter.finish(),
+                    RESOLVE if retry => self.stages[RESOLVE].retry(claim.row),
+                    st => self.stages[st].finish(claim.row),
+                }
+                if let Err(err) = out { self.fail(err); break; }
+                if retry {
+                    let wake = unlocked + usize::from(self.resolve_ready(claim.row));
+                    if wake > 0 { self.wake.notify_many(wake); }
+                    break;
+                }
+                if claim.stage == ATTACH { unlocked = usize::from(self.frontier_ready(self.stages[FRONTIER].next())); }
+                else if claim.stage == PROJECT {
+                    let np = claim.row + 1;
+                    let pr = np < self.project.rows() && np <= self.stages[RESOLVE].next() + 1 && self.recon.get().is_some_and(|r| r.resolve_ready(np));
+                    unlocked = usize::from(self.resolve_ready(self.stages[RESOLVE].next())) + usize::from(pr);
+                } else if claim.stage == PRECOMPUTE { self.wake_ready_batch(claim.row + 1); }
+                else if claim.stage == FILTER && self.filter.is_finished() {
+                    unlocked = usize::from(self.output_ready.load(Ordering::Acquire) && self.stages[FRONTIER].is_finished());
+                }
+                let next = match claim.stage {
+                    PROJECT => self.stages[RESOLVE].claim(|b| self.resolve_ready(b)).map(|r| mk_claim(RESOLVE, r)),
+                    RESOLVE => self.recon.get().and_then(|r| self.claim_precompute(r)).map(|r| mk_claim(PRECOMPUTE, r)),
+                    PRECOMPUTE => self.stages[COMMIT].claim(|b| b == claim.row).map(|r| mk_claim(COMMIT, r)),
+                    COMMIT | FRONTIER => self.stages[FRONTIER].claim(|r| self.frontier_ready(r)).map(|r| mk_claim(FRONTIER, r)),
+                    _ => None,
+                };
+                let wake_others = match (claim.stage, next.is_some()) {
+                    (PROJECT | RESOLVE, true) => unlocked.saturating_sub(1),
+                    (COMMIT, _) => usize::from(self.precompute.is_done(claim.row + 1)),
+                    _ => unlocked,
+                };
+                if wake_others > 0 { self.wake.notify_many(wake_others); }
+                match next { Some(n) => claim = n, None => break }
             }
-            match next {
-                Some(next) => claim = next,
-                None => break,
-            }
-        }
+        };
     }
-}
-
-pub(crate) struct SplitFrames<T: SplitSample> {
-    slots: Vec<Arc<SplitFrame<T>>>,
-    parse: Vec<Arc<inter::ParseProgress>>,
-    next: usize,
-    depth: usize,
-    workers: Arc<inter::InterReconScratchPool<T>>,
-    buffers: Arc<DecodeBuffers>,
 }
 
 impl<T: SplitSample> SplitFrames<T> {
-    pub fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
-        let threads = threads.max(1);
-        let workers = Arc::new(inter::InterReconScratchPool::new(threads));
-        Self {
-            slots: Vec::new(),
-            parse: Vec::new(),
-            next: 0,
-            depth: depth.max(1),
-            workers,
-            buffers: Arc::clone(buffers),
-        }
-    }
-
-    pub(crate) fn reserve(
-        &mut self,
-        rows: &DecoderRowScheduler,
-        options: &DecodeOptions,
-    ) -> (usize, Arc<inter::ParseProgress>) {
-        let index = self.next;
-        self.next = (index + 1) % self.depth;
-        if index == self.slots.len() {
-            self.slots.push(Arc::new(SplitFrame::new(
-                rows.wake(),
-                options,
-                Arc::clone(&self.workers),
-            )));
-            self.parse.push(Arc::default());
-        }
-        let slot = &mut self.slots[index];
-        rows.wait(|| {
-            Arc::get_mut(slot).is_some_and(|frame| {
-                frame.options = *options;
-                frame.reset()
-            })
-        });
-        let (parse, buffers) = (&mut self.parse[index], &self.buffers);
-        rows.wait(|| Arc::get_mut(parse).is_some_and(|parse| parse.reset(buffers)));
-        (index, Arc::clone(parse))
-    }
-
-    pub(crate) fn push(
-        &mut self,
-        rows: &DecoderRowScheduler,
-        index: usize,
-        reference: inter::InterReferenceState<T>,
-        inputs: impl FnOnce(Arc<inter::InterReferenceState<T>>) -> SplitFrameInputs<T>,
-    ) -> Result<()> {
-        let slot = self
-            .slots
-            .get_mut(index)
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let frame = Arc::get_mut(slot).ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let reference = frame.workspace.get_mut().install_reference(reference)?;
-        frame.arm(inputs(reference));
-        rows.push(T::split_work(Arc::clone(slot)));
-        Ok(())
-    }
-
-    pub(crate) fn drain(&mut self, rows: &DecoderRowScheduler) {
-        for slot in &mut self.slots {
-            rows.wait(|| Arc::strong_count(slot) == 1);
-        }
-    }
-
-    fn retire_idle(&mut self) {
-        let mut idle = 0;
-        loop {
-            let now = self
-                .slots
-                .iter_mut()
-                .map(|slot| Arc::get_mut(slot).is_some_and(SplitFrame::reset))
-                .filter(|reset| *reset)
-                .count();
-            if now == idle {
-                return;
+    def_fns! {
+        pub(crate) fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self => Self {
+            slots: Vec::new(), parse: Vec::new(), next: 0, depth: depth.max(1),
+            workers: Arc::new(inter::InterReconScratchPool::new(threads.max(1))), buffers: Arc::clone(buffers),
+        };
+        pub(crate) fn reserve(&mut self, rows: &DecoderRowScheduler, options: &DecodeOptions) -> (usize, Arc<inter::ParseProgress>) => {
+            let idx = self.next;
+            self.next = (idx + 1) % self.depth;
+            if idx == self.slots.len() {
+                self.slots.push(Arc::new(SplitFrame::new(rows.wake(), options, Arc::clone(&self.workers))));
+                self.parse.push(Arc::default());
             }
-            idle = now;
-        }
+            let slot = &mut self.slots[idx];
+            rows.wait(|| Arc::get_mut(slot).is_some_and(|f| { f.options = *options; f.reset() }));
+            let (parse, bufs) = (&mut self.parse[idx], &self.buffers);
+            rows.wait(|| Arc::get_mut(parse).is_some_and(|p| p.reset(bufs)));
+            (idx, Arc::clone(parse))
+        };
+        pub(crate) fn push(
+            &mut self, rows: &DecoderRowScheduler, idx: usize, reference: inter::InterReferenceState<T>,
+            inputs: impl FnOnce(Arc<inter::InterReferenceState<T>>) -> SplitFrameInputs<T>,
+        ) -> Result<()> => {
+            let slot = self.slots.get_mut(idx).ok_or_else(inv_sched)?;
+            let frame = Arc::get_mut(slot).ok_or_else(inv_sched)?;
+            let reference = frame.workspace.get_mut().install_reference(reference)?;
+            frame.arm(inputs(reference));
+            rows.push(T::split_work(Arc::clone(slot)));
+            Ok(())
+        };
+        pub(crate) fn drain(&mut self, rows: &DecoderRowScheduler) => {
+            for slot in &mut self.slots { rows.wait(|| Arc::strong_count(slot) == 1); }
+        };
+        fn retire_idle(&mut self) => {
+            let mut idle = 0;
+            loop {
+                let now: usize = self.slots.iter_mut().filter_map(Arc::get_mut).map(|f| usize::from(f.reset())).sum();
+                if now == idle { return; }
+                idle = now;
+            }
+        };
     }
-}
-
-pub(crate) struct TipFrameInputs<T: SplitSample> {
-    pub(crate) candidate: DecodePlannedObu,
-    pub(crate) core: Arc<FrameHeaderCore>,
-    pub(crate) sequence: Arc<SequenceHeader>,
-    pub(crate) reference: inter::InterReferenceState<T>,
-    pub(crate) geometry: inter::FrameDecodeGeometry,
-    pub(crate) products: inter::FrameProductWriters,
-    pub(crate) motion: inter::MotionFieldHandle,
-    pub(crate) finish: PendingFinish<T>,
-    pub(crate) entropy: inter::EntropyDependencies,
-    pub(crate) motion_deps: RefSlots<Option<inter::MotionFieldHandle>>,
-    pub(crate) offset: ByteOffset,
-}
-
-const TIP_INIT: usize = 0;
-const TIP_FINISH: usize = 1;
-const TIP_PROJECT: usize = 2;
-const TIP_BAND: usize = 3;
-
-struct TipWork<T: SplitSample> {
-    core: Arc<FrameHeaderCore>,
-    sequence: Arc<SequenceHeader>,
-    reference: inter::InterReferenceState<T>,
-    stages: inter::TipOutputStages<T>,
-}
-
-pub(crate) struct TipFrame<T: SplitSample> {
-    wake: RowWake,
-    options: DecodeOptions,
-    inline: bool,
-    spares: Arc<inter::TipSpares>,
-    stages: [Stage; 3],
-    bands: ParallelStage,
-    failed: AtomicBool,
-    inputs: Mutex<Option<TipFrameInputs<T>>>,
-    entropy: inter::EntropyDependencies,
-    motion_deps: RefSlots<Option<inter::MotionFieldHandle>>,
-    work: OnceLock<TipWork<T>>,
-    motion: Mutex<Option<inter::MotionFieldHandle>>,
-    finish: Mutex<Option<PendingFinish<T>>>,
 }
 
 impl<T: SplitSample> TipFrame<T> {
-    fn new(wake: RowWake, options: &DecodeOptions, spares: Arc<inter::TipSpares>) -> Self {
-        Self {
-            wake,
-            options: *options,
-            inline: false,
-            spares,
-            stages: core::array::from_fn(|_| Stage::new(0)),
-            bands: ParallelStage::new(),
-            failed: AtomicBool::new(false),
-            inputs: Mutex::new(None),
-            entropy: inter::EntropyDependencies::default(),
-            motion_deps: RefSlots::default(),
-            work: OnceLock::new(),
-            motion: Mutex::new(None),
-            finish: Mutex::new(None),
-        }
-    }
-
-    fn reset(&mut self) {
-        for stage in &mut self.stages {
-            stage.reset(0);
-        }
-        self.bands.reset();
-        *self.failed.get_mut() = false;
-        self.inputs.get_mut().take();
-        self.entropy = inter::EntropyDependencies::default();
-        self.motion_deps = RefSlots::default();
-        if let Some(work) = self.work.take() {
-            let spares = work.stages.into_spares();
-            self.spares.lock().push(spares);
-        }
-        self.motion.get_mut().take();
-        self.finish.get_mut().take();
-    }
-
-    fn arm(&mut self, mut inputs: TipFrameInputs<T>) {
-        self.entropy = core::mem::take(&mut inputs.entropy);
-        self.motion_deps = core::mem::take(&mut inputs.motion_deps);
-        *self.motion.get_mut() = Some(inputs.motion.clone());
-        self.stages[TIP_INIT].reset(1);
-        self.stages[TIP_FINISH].reset(1);
-        self.stages[TIP_PROJECT].reset(0);
-        *self.inputs.get_mut() = Some(inputs);
-    }
-
-    fn init(&self, backend: SimdBackend) -> Result<()> {
-        let TipFrameInputs {
-            candidate,
-            core,
-            sequence,
-            reference,
-            geometry,
-            mut products,
-            motion,
-            finish,
-            entropy: _,
-            motion_deps: _,
-            offset,
-        } = self
-            .inputs
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let progress = finish.progress_handle();
-        *self.finish.lock() = Some(finish);
-        let (cdfs, segments) = inter::tip_output_products(
-            &core,
-            &candidate,
-            offset,
-            &sequence,
-            &self.options,
-            &reference,
-            &geometry,
-            &mut products,
-        )?;
-        let _ = products.settle(cdfs, None, segments);
-        let spares = self.spares.lock().pop();
-        let work = inter::TipOutputStages::init(
-            backend,
-            spares,
-            progress,
-            &sequence,
-            &core,
-            &reference,
-            geometry,
-            offset,
-            (!self.inline).then_some(motion),
-        )?;
-        self.bands.set_rows(work.band_count());
-        self.stages[TIP_PROJECT].set_rows(work.projected_bands());
-        let unlocked = if work.projected_bands() == 0 {
-            work.band_count()
-        } else {
-            1
+    def_fns! {
+        fn new(wake: RowWake, options: &DecodeOptions, spares: Arc<inter::TipSpares>) -> Self => Self {
+            wake, options: *options, inline: false, spares, stages: core::array::from_fn(|_| Stage::new(0)),
+            bands: ParallelStage::new(), failed: AtomicBool::new(false), inputs: Mutex::new(None),
+            entropy: inter::EntropyDependencies::default(), motion_deps: RefSlots::default(),
+            work: OnceLock::new(), motion: Mutex::new(None), finish: Mutex::new(None),
         };
-        let _ = self.work.set(TipWork {
-            core,
-            sequence,
-            reference,
-            stages: work,
-        });
-        if !self.inline && unlocked > 0 {
-            self.wake.notify_many(unlocked);
-        }
-        Ok(())
-    }
-
-    fn work(&self) -> Result<&TipWork<T>> {
-        self.work
-            .get()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)
-    }
-
-    fn band(&self, backend: SimdBackend, index: usize) -> Result<()> {
-        let w = self.work()?;
-        if let Some(field) = w
-            .stages
-            .band(backend, index, &w.sequence, &w.core, &w.reference)?
-            && let Some(motion) = self.motion.lock().take()
-        {
-            motion.publish(field);
-        }
-        Ok(())
-    }
-
-    fn project(&self, backend: SimdBackend, index: usize) -> Result<()> {
-        let w = self.work()?;
-        w.stages.project(backend, index, &w.core, &w.reference)
-    }
-
-    fn finish_frame(&self, backend: SimdBackend) -> Result<()> {
-        let w = self.work()?;
-        let finish = self
-            .finish
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        w.stages.check_complete()?;
-        if let Some(motion) = self.motion.lock().take() {
-            motion.fail();
-        }
-        finish.freeze_written(|workspace| {
-            inter::deblock_tip_output(backend, workspace, &w.sequence, &w.core)
-        })
-    }
-
-    fn claim_band(&self) -> Option<Claim> {
-        let w = self.work.get()?;
-        let row = self
-            .bands
-            .claim(|band| w.stages.band_admitted(band, &w.core, &w.reference))?;
-        Some(Claim {
-            stage: TIP_BAND,
-            row,
-        })
-    }
-
-    fn claim_finish(&self) -> Option<Claim> {
-        let row = self.stages[TIP_FINISH].claim(|_| self.bands.is_finished())?;
-        Some(Claim {
-            stage: TIP_FINISH,
-            row,
-        })
-    }
-
-    fn fail(&self, error: DecodeError) {
-        if self.failed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.inputs.lock().take();
-        if let Some(motion) = self.motion.lock().take() {
-            motion.fail();
-        }
-        if let Some(finish) = self.finish.lock().take() {
-            finish.fail(error);
-        }
-        self.wake.notify();
-    }
-
-    fn claim_critical(&self) -> Option<Claim> {
-        if self.failed.load(Ordering::Acquire) || self.stages[TIP_INIT].is_finished() {
-            return None;
-        }
-        let row = self.stages[TIP_INIT].claim(|_| {
-            self.entropy.is_settled()
-                && self
-                    .motion_deps
-                    .iter()
-                    .flatten()
-                    .all(inter::MotionFieldHandle::metadata_settled)
-        })?;
-        Some(Claim {
-            stage: TIP_INIT,
-            row,
-        })
-    }
-
-    fn claim(&self) -> Option<Claim> {
-        if self.failed.load(Ordering::Acquire) {
-            return None;
-        }
-        let w = self.work.get()?;
-        if let Some(row) =
-            self.stages[TIP_PROJECT].claim(|band| w.stages.projection_ready(band, &w.reference))
-        {
-            return Some(Claim {
-                stage: TIP_PROJECT,
-                row,
-            });
-        }
-        self.claim_band().or_else(|| self.claim_finish())
-    }
-
-    fn done(&self) -> bool {
-        self.failed.load(Ordering::Acquire) || self.stages[TIP_FINISH].is_finished()
-    }
-
-    fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, _worker: usize) {
-        loop {
-            let outcome = match claim.stage {
-                TIP_INIT => self.init(backend),
-                TIP_PROJECT => self.project(backend, claim.row),
-                TIP_BAND => self.band(backend, claim.row),
-                _ => self.finish_frame(backend),
-            };
-            match claim.stage {
-                TIP_BAND => self.bands.finish(claim.row),
-                stage => self.stages[stage].finish(claim.row),
+        fn reset(&mut self) => {
+            for st in &mut self.stages { st.reset(0); }
+            self.bands.reset(); *self.failed.get_mut() = false; self.inputs.get_mut().take();
+            self.entropy = inter::EntropyDependencies::default(); self.motion_deps = RefSlots::default();
+            if let Some(w) = self.work.take() { self.spares.lock().push(w.stages.into_spares()); }
+            self.motion.get_mut().take(); self.finish.get_mut().take();
+        };
+        fn arm(&mut self, mut inputs: TipFrameInputs<T>) => {
+            self.entropy = core::mem::take(&mut inputs.entropy);
+            self.motion_deps = core::mem::take(&mut inputs.motion_deps);
+            *self.motion.get_mut() = Some(inputs.motion.clone());
+            self.stages[TIP_INIT].reset(1); self.stages[TIP_FINISH].reset(1); self.stages[TIP_PROJECT].reset(0);
+            *self.inputs.get_mut() = Some(inputs);
+        };
+        fn init(&self, be: SimdBackend) -> Result<()> => {
+            let TipFrameInputs { candidate, core, sequence, reference, geometry, mut products, motion, finish, offset, .. } = take_opt(&self.inputs)?;
+            let progress = finish.progress_handle();
+            *self.finish.lock() = Some(finish);
+            let (cdfs, segs) = inter::tip_output_products(&core, &candidate, offset, &sequence, &self.options, &reference, &geometry, &mut products)?;
+            let _ = products.settle(cdfs, None, segs);
+            let spares = self.spares.lock().pop();
+            let work = inter::TipOutputStages::init(be, spares, progress, &sequence, &core, &reference, geometry, offset, (!self.inline).then_some(motion))?;
+            self.bands.set_rows(work.band_count());
+            self.stages[TIP_PROJECT].set_rows(work.projected_bands());
+            let unlocked = if work.projected_bands() == 0 { work.band_count() } else { 1 };
+            let _ = self.work.set(TipWork { core, sequence, reference, stages: work });
+            if !self.inline && unlocked > 0 { self.wake.notify_many(unlocked); }
+            Ok(())
+        };
+        fn work(&self) -> Result<&TipWork<T>> => self.work.get().ok_or_else(inv_sched);
+        fn band(&self, be: SimdBackend, idx: usize) -> Result<()> => {
+            let w = self.work()?;
+            if let Some(field) = w.stages.band(be, idx, &w.sequence, &w.core, &w.reference)? && let Some(m) = self.motion.lock().take() {
+                m.publish(field);
             }
-            if let Err(error) = outcome {
-                self.fail(error);
-                break;
+            Ok(())
+        };
+        fn project(&self, be: SimdBackend, idx: usize) -> Result<()> => {
+            let w = self.work()?;
+            w.stages.project(be, idx, &w.core, &w.reference)
+        };
+        fn finish_frame(&self, be: SimdBackend) -> Result<()> => {
+            let (w, finish) = (self.work()?, take_opt(&self.finish)?);
+            w.stages.check_complete()?;
+            if let Some(m) = self.motion.lock().take() { m.fail(); }
+            finish.freeze_written(|ws| inter::deblock_tip_output(be, ws, &w.sequence, &w.core))
+        };
+        fn claim_band(&self) -> Option<Claim> => {
+            let w = self.work.get()?;
+            self.bands.claim(|b| w.stages.band_admitted(b, &w.core, &w.reference)).map(|r| mk_claim(TIP_BAND, r))
+        };
+        fn claim_finish(&self) -> Option<Claim> => self.stages[TIP_FINISH].claim(|_| self.bands.is_finished()).map(|r| mk_claim(TIP_FINISH, r));
+        fn fail(&self, err: DecodeError) => {
+            if self.failed.swap(true, Ordering::AcqRel) { return; }
+            self.inputs.lock().take();
+            if let Some(m) = self.motion.lock().take() { m.fail(); }
+            if let Some(f) = self.finish.lock().take() { f.fail(err); }
+            self.wake.notify();
+        };
+        fn claim_critical(&self) -> Option<Claim> => {
+            if self.failed.load(Ordering::Acquire) || self.stages[TIP_INIT].is_finished() { return None; }
+            self.stages[TIP_INIT].claim(|_| self.entropy.is_settled() && self.motion_deps.iter().flatten().all(inter::MotionFieldHandle::metadata_settled)).map(|r| mk_claim(TIP_INIT, r))
+        };
+        fn claim(&self) -> Option<Claim> => {
+            if self.failed.load(Ordering::Acquire) { return None; }
+            let w = self.work.get()?;
+            if let Some(r) = self.stages[TIP_PROJECT].claim(|b| w.stages.projection_ready(b, &w.reference)) { return Some(mk_claim(TIP_PROJECT, r)); }
+            self.claim_band().or_else(|| self.claim_finish())
+        };
+        fn done(&self) -> bool => self.failed.load(Ordering::Acquire) || self.stages[TIP_FINISH].is_finished();
+        fn run_with_backend(&self, be: SimdBackend, mut claim: Claim, _: usize) => {
+            loop {
+                let out = match claim.stage {
+                    TIP_INIT => self.init(be), TIP_PROJECT => self.project(be, claim.row),
+                    TIP_BAND => self.band(be, claim.row), _ => self.finish_frame(be),
+                };
+                match claim.stage { TIP_BAND => self.bands.finish(claim.row), st => self.stages[st].finish(claim.row) }
+                if let Err(err) = out { self.fail(err); break; }
+                let next = match claim.stage { TIP_PROJECT => self.claim_band(), TIP_BAND => self.claim_finish(), _ => None };
+                if claim.stage == TIP_PROJECT { self.wake.notify_many(1 + usize::from(next.is_some())); }
+                else if claim.stage == TIP_BAND && next.is_none() && !self.bands.is_finished() { self.wake.notify_many(1); }
+                match next { Some(n) => claim = n, None => break }
             }
-            let next = match claim.stage {
-                TIP_PROJECT => self.claim_band(),
-                TIP_BAND => self.claim_finish(),
-                _ => None,
-            };
-            if claim.stage == TIP_PROJECT {
-                self.wake.notify_many(1 + usize::from(next.is_some()));
-            } else if claim.stage == TIP_BAND && next.is_none() && !self.bands.is_finished() {
-                self.wake.notify_many(1);
-            }
-            match next {
-                Some(next) => claim = next,
-                None => break,
-            }
-        }
+        };
     }
 }
 
-pub(crate) fn reserve_tip_output<T: SpareFramePlanes>(
-    core: &FrameHeaderCore,
-    sequence: &SequenceHeader,
-    bit_depth: BitDepth,
-    erase: fn(RefFrameSlot<T>) -> PipelineFrameSlot,
-    frames: &mut super::FrameStore,
-    ring: &mut super::inflight::InflightRing,
-    frame_index: usize,
-) -> Result<(
-    PipelineFrameSlot,
-    PendingFinish<T>,
-    inter::FrameDecodeGeometry,
-    inter::FrameProductWriters,
-    inter::MotionFieldHandle,
-)> {
-    let geometry = inter::FrameDecodeGeometry::new(core, sequence, bit_depth, false)?;
-    let motion = frames.reserve_motion(geometry.motion_layout())?;
-    let (slot, finish) = super::inflight::reserve_pending_slot(
-        geometry.info(),
-        core.refresh_frame_flags != Some(0),
-        erase,
-        ring,
-        frames,
-        frame_index,
-    )?;
-    let products = frames.reserve_products()?;
-    Ok((slot, finish, geometry, products, motion))
-}
-
-const FINISH_INIT: usize = 0;
-const FINISH_ADVANCE: usize = 1;
-const FINISH_OUTPUT: usize = 2;
-const FINISH_FILTER: usize = 3;
-
-pub(crate) struct FinishFrame<T: SplitSample> {
-    wake: RowWake,
-    stages: [Stage; 3],
-    filter: StripeStage,
-    started: AtomicBool,
-    failed: AtomicBool,
-    job: Mutex<
-        Option<(
-            PendingFinish<T>,
-            super::frame_engine::finish::WalkedFrame<T>,
-        )>,
-    >,
-    finish: Mutex<Option<PendingFinish<T>>>,
-    frontier: Mutex<Option<OwnedFilterFrontier<T>>>,
-    filter_jobs: Mutex<Vec<Option<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>>>,
-    filter_error: Mutex<Option<DecodeError>>,
-    filter_shell: Mutex<Option<crate::filters::wienerns_lr::recon::OwnedFilterShell<T>>>,
+def_fns! {
+    pub(crate) fn reserve_tip_output[T: SpareFramePlanes](
+        core: &FrameHeaderCore, seq: &SequenceHeader, bd: BitDepth, erase: fn(RefFrameSlot<T>) -> PipelineFrameSlot,
+        frames: &mut super::FrameStore, ring: &mut super::inflight::InflightRing, fidx: usize,
+    ) -> Result<(PipelineFrameSlot, PendingFinish<T>, inter::FrameDecodeGeometry, inter::FrameProductWriters, inter::MotionFieldHandle)> => {
+        let geometry = inter::FrameDecodeGeometry::new(core, seq, bd, false)?;
+        let motion = frames.reserve_motion(geometry.motion_layout())?;
+        let (slot, finish) = super::inflight::reserve_pending_slot(geometry.info(), core.refresh_frame_flags != Some(0), erase, ring, frames, fidx)?;
+        Ok((slot, finish, geometry, frames.reserve_products()?, motion))
+    };
 }
 
 impl<T: SplitSample> FinishFrame<T> {
-    fn new(wake: RowWake) -> Self {
-        Self {
-            wake,
-            stages: core::array::from_fn(|_| Stage::new(0)),
-            filter: StripeStage::new(),
-            started: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            job: Mutex::new(None),
-            finish: Mutex::new(None),
-            frontier: Mutex::new(None),
-            filter_jobs: Mutex::new(Vec::new()),
-            filter_error: Mutex::new(None),
-            filter_shell: Mutex::new(None),
-        }
-    }
-
-    fn reset(&mut self) {
-        for stage in &mut self.stages {
-            stage.reset(0);
-        }
-        self.filter.reset();
-        *self.started.get_mut() = false;
-        *self.failed.get_mut() = false;
-        self.job.get_mut().take();
-        self.finish.get_mut().take();
-        self.frontier.get_mut().take();
-        self.filter_jobs.get_mut().clear();
-        self.filter_error.get_mut().take();
-    }
-
-    fn arm(
-        &mut self,
-        finish: PendingFinish<T>,
-        walked: super::frame_engine::finish::WalkedFrame<T>,
-    ) {
-        *self.job.get_mut() = Some((finish, walked));
-        self.stages[FINISH_INIT].reset(1);
-        self.stages[FINISH_OUTPUT].reset(1);
-    }
-
-    fn init(&self) -> Result<()> {
-        let (finish, walked) = self
-            .job
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let progress = finish.progress_handle();
-        *self.finish.lock() = Some(finish);
-        let frontier = walked.into_frontier(progress, self.filter_shell.lock().take())?;
-        let stripes = frontier.stripes();
-        self.filter_jobs.lock().resize_with(stripes, || None);
-        self.filter.set_total(stripes);
-        self.stages[FINISH_ADVANCE].set_rows(stripes);
-        *self.frontier.lock() = Some(frontier);
-        self.started.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    fn advance(&self, backend: SimdBackend, stripe: usize) -> Result<()> {
-        let job = self
-            .frontier
-            .lock()
-            .as_mut()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?
-            .advance(backend)?
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        *self
-            .filter_jobs
-            .lock()
-            .get_mut(stripe)
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)? = Some(job);
-        self.filter.publish(stripe);
-        Ok(())
-    }
-
-    fn output(&self) -> Result<()> {
-        if let Some(error) = self.filter_error.lock().take() {
-            return Err(error);
-        }
-        let finish = self
-            .finish
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let frontier = self
-            .frontier
-            .lock()
-            .take()
-            .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-        let filter = frontier.finish()?;
-        *self.filter_shell.lock() = Some(finish.run_owned_finish(filter));
-        Ok(())
-    }
-
-    fn fail(&self, error: DecodeError) {
-        if self.failed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.job.lock().take();
-        self.frontier.lock().take();
-        if let Some(finish) = self.finish.lock().take() {
-            finish.fail(error);
-        }
-        self.wake.notify();
-    }
-    fn run_with_backend(&self, backend: SimdBackend, claim: Claim, _worker: usize) {
-        let outcome = match claim.stage {
-            FINISH_INIT => self.init(),
-            FINISH_ADVANCE => self.advance(backend, claim.row),
-            FINISH_FILTER => {
-                run_filter_stripe(backend, &self.filter_jobs, &self.filter_error, claim.row)
-            }
-            _ => self.output(),
+    def_fns! {
+        fn new(wake: RowWake) -> Self => Self {
+            wake, stages: core::array::from_fn(|_| Stage::new(0)), filter: StripeStage::new(),
+            started: AtomicBool::new(false), failed: AtomicBool::new(false), job: Mutex::new(None),
+            finish: Mutex::new(None), frontier: Mutex::new(None), filter_jobs: Mutex::new(Vec::new()),
+            filter_error: Mutex::new(None), filter_shell: Mutex::new(None),
         };
-        if claim.stage == FINISH_FILTER {
-            self.filter.finish();
-        } else {
-            self.stages[claim.stage].finish(claim.row);
-        }
-        if let Err(error) = outcome {
-            self.fail(error);
-            return;
-        }
-        let notify = match claim.stage {
-            FINISH_INIT => 1,
-            FINISH_ADVANCE => 1 + usize::from(!self.stages[FINISH_ADVANCE].is_finished()),
-            FINISH_FILTER => {
-                usize::from(self.filter.is_finished() && self.stages[FINISH_ADVANCE].is_finished())
-            }
-            _ => 0,
+        fn reset(&mut self) => {
+            for st in &mut self.stages { st.reset(0); }
+            self.filter.reset(); *self.started.get_mut() = false; *self.failed.get_mut() = false;
+            self.job.get_mut().take(); self.finish.get_mut().take(); self.frontier.get_mut().take();
+            self.filter_jobs.get_mut().clear(); self.filter_error.get_mut().take();
         };
-        if notify > 0 {
-            self.wake.notify_many(notify);
-        }
+        fn arm(&mut self, finish: PendingFinish<T>, walked: WalkedFrame<T>) => {
+            *self.job.get_mut() = Some((finish, walked));
+            self.stages[FINISH_INIT].reset(1); self.stages[FINISH_OUTPUT].reset(1);
+        };
+        fn init(&self) -> Result<()> => {
+            let (finish, walked) = take_opt(&self.job)?;
+            let progress = finish.progress_handle();
+            *self.finish.lock() = Some(finish);
+            let frontier = walked.into_frontier(progress, self.filter_shell.lock().take())?;
+            let stripes = frontier.stripes();
+            self.filter_jobs.lock().resize_with(stripes, || None);
+            self.filter.set_total(stripes);
+            self.stages[FINISH_ADVANCE].set_rows(stripes);
+            *self.frontier.lock() = Some(frontier);
+            self.started.store(true, Ordering::Release);
+            Ok(())
+        };
+        fn advance(&self, be: SimdBackend, stripe: usize) -> Result<()> => {
+            let job = self.frontier.lock().as_mut().ok_or_else(inv_sched)?.advance(be)?.ok_or_else(inv_sched)?;
+            *self.filter_jobs.lock().get_mut(stripe).ok_or_else(inv_sched)? = Some(job);
+            self.filter.publish(stripe);
+            Ok(())
+        };
+        fn output(&self) -> Result<()> => {
+            if let Some(err) = self.filter_error.lock().take() { return Err(err); }
+            let (finish, frontier) = (take_opt(&self.finish)?, take_opt(&self.frontier)?);
+            let shell = finish.run_owned_finish(frontier.finish()?);
+            *self.filter_shell.lock() = Some(shell);
+            Ok(())
+        };
+        fn fail(&self, err: DecodeError) => {
+            if self.failed.swap(true, Ordering::AcqRel) { return; }
+            self.job.lock().take(); self.frontier.lock().take();
+            if let Some(f) = self.finish.lock().take() { f.fail(err); }
+            self.wake.notify();
+        };
+        fn run_with_backend(&self, be: SimdBackend, claim: Claim, _: usize) => {
+            let out = match claim.stage {
+                FINISH_INIT => self.init(),
+                FINISH_ADVANCE => self.advance(be, claim.row),
+                FINISH_FILTER => run_filter_stripe(be, &self.filter_jobs, &self.filter_error, claim.row),
+                _ => self.output(),
+            };
+            if claim.stage == FINISH_FILTER { self.filter.finish(); } else { self.stages[claim.stage].finish(claim.row); }
+            if let Err(err) = out { self.fail(err); return; }
+            let notify = match claim.stage {
+                FINISH_INIT => 1,
+                FINISH_ADVANCE => 1 + usize::from(!self.stages[FINISH_ADVANCE].is_finished()),
+                FINISH_FILTER => usize::from(self.filter.is_finished() && self.stages[FINISH_ADVANCE].is_finished()),
+                _ => 0,
+            };
+            if notify > 0 { self.wake.notify_many(notify); }
+        };
+        fn claim(&self) -> Option<Claim> => {
+            if self.failed.load(Ordering::Acquire) { return None; }
+            if let Some(r) = self.stages[FINISH_INIT].claim(|_| true) { return Some(mk_claim(FINISH_INIT, r)); }
+            if let Some(r) = self.stages[FINISH_ADVANCE].claim(|_| self.started.load(Ordering::Acquire)) { return Some(mk_claim(FINISH_ADVANCE, r)); }
+            if let Some(st) = self.filter.claim() { return Some(mk_claim(FINISH_FILTER, st)); }
+            self.stages[FINISH_OUTPUT].claim(|_| self.started.load(Ordering::Acquire) && self.stages[FINISH_ADVANCE].is_finished() && self.filter.is_finished()).map(|r| mk_claim(FINISH_OUTPUT, r))
+        };
+        fn done(&self) -> bool => self.failed.load(Ordering::Acquire) || self.stages[FINISH_OUTPUT].is_finished();
     }
-
-    fn claim(&self) -> Option<Claim> {
-        if self.failed.load(Ordering::Acquire) {
-            return None;
-        }
-        let claim = |stage: usize, row: usize| Claim { stage, row };
-        if let Some(row) = self.stages[FINISH_INIT].claim(|_| true) {
-            return Some(claim(FINISH_INIT, row));
-        }
-        if let Some(row) =
-            self.stages[FINISH_ADVANCE].claim(|_| self.started.load(Ordering::Acquire))
-        {
-            return Some(claim(FINISH_ADVANCE, row));
-        }
-        if let Some(stripe) = self.filter.claim() {
-            return Some(claim(FINISH_FILTER, stripe));
-        }
-        if let Some(row) = self.stages[FINISH_OUTPUT].claim(|_| {
-            self.started.load(Ordering::Acquire)
-                && self.stages[FINISH_ADVANCE].is_finished()
-                && self.filter.is_finished()
-        }) {
-            return Some(claim(FINISH_OUTPUT, row));
-        }
-        None
-    }
-
-    fn done(&self) -> bool {
-        self.failed.load(Ordering::Acquire) || self.stages[FINISH_OUTPUT].is_finished()
-    }
-}
-
-pub(crate) struct WorkPool<W> {
-    slots: Vec<Arc<W>>,
 }
 
 impl<W> Default for WorkPool<W> {
@@ -1524,193 +783,80 @@ impl<W> Default for WorkPool<W> {
 }
 
 impl<W> WorkPool<W> {
-    fn arm(
-        &mut self,
-        make: impl FnOnce() -> W,
-        reset: fn(&mut W),
-        arm: impl FnOnce(&mut W),
-    ) -> Arc<W> {
-        for slot in &mut self.slots {
-            if let Some(work) = Arc::get_mut(slot) {
-                reset(work);
-                arm(work);
-                return Arc::clone(slot);
+    def_fns! {
+        fn arm(&mut self, make: impl FnOnce() -> W, reset: fn(&mut W), arm: impl FnOnce(&mut W)) -> Arc<W> => {
+            for slot in &mut self.slots {
+                if let Some(work) = Arc::get_mut(slot) { reset(work); arm(work); return Arc::clone(slot); }
             }
-        }
-        let mut work = make();
-        arm(&mut work);
-        let slot = Arc::new(work);
-        self.slots.push(Arc::clone(&slot));
-        slot
+            let mut work = make();
+            arm(&mut work);
+            let slot = Arc::new(work);
+            self.slots.push(Arc::clone(&slot));
+            slot
+        };
+        fn drain(&mut self, rows: &DecoderRowScheduler) => {
+            for slot in &mut self.slots { rows.wait(|| Arc::strong_count(slot) == 1); }
+        };
     }
-
-    fn drain(&mut self, rows: &DecoderRowScheduler) {
-        for slot in &mut self.slots {
-            rows.wait(|| Arc::strong_count(slot) == 1);
-        }
-    }
-}
-
-pub(crate) struct SamplePools<T: SplitSample> {
-    pub(super) scratch: inter::InterDecodeScratch<T>,
-    pub(super) split: SplitFrames<T>,
-    tip: WorkPool<TipFrame<T>>,
-    tip_spares: Arc<inter::TipSpares>,
-    finish: WorkPool<FinishFrame<T>>,
-    inline_filter_shell: Option<crate::filters::wienerns_lr::recon::OwnedFilterShell<T>>,
 }
 
 impl<T: SplitSample> SamplePools<T> {
-    pub fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
-        let mut scratch = inter::InterDecodeScratch::default();
-        scratch.set_decode_buffers(buffers);
-        Self {
-            scratch,
-            split: SplitFrames::new(depth, threads, buffers),
-            tip: WorkPool::default(),
-            tip_spares: Arc::default(),
-            finish: WorkPool::default(),
-            inline_filter_shell: None,
-        }
+    def_fns! {
+        pub(crate) fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self => {
+            let mut scratch = inter::InterDecodeScratch::default();
+            scratch.set_decode_buffers(buffers);
+            Self { scratch, split: SplitFrames::new(depth, threads, buffers), tip: WorkPool::default(), tip_spares: Arc::default(), finish: WorkPool::default(), inline_filter_shell: None }
+        };
+        fn drain(&mut self, rows: &DecoderRowScheduler) => { self.split.drain(rows); self.tip.drain(rows); self.finish.drain(rows); };
+        fn release_idle(&mut self) => {
+            self.split.retire_idle();
+            for work in self.tip.slots.iter_mut().filter_map(Arc::get_mut) { work.reset(); }
+            for work in self.finish.slots.iter_mut().filter_map(Arc::get_mut) { work.reset(); }
+        };
     }
-
-    fn drain(&mut self, rows: &DecoderRowScheduler) {
-        self.split.drain(rows);
-        self.tip.drain(rows);
-        self.finish.drain(rows);
-    }
-
-    fn release_idle(&mut self) {
-        self.split.retire_idle();
-        release_idle(&mut self.tip.slots, TipFrame::reset);
-        release_idle(&mut self.finish.slots, FinishFrame::reset);
-    }
-}
-
-fn release_idle<W>(slots: &mut [Arc<W>], reset: fn(&mut W)) {
-    for work in slots.iter_mut().filter_map(Arc::get_mut) {
-        reset(work);
-    }
-}
-
-pub(crate) struct RowPools {
-    depth: usize,
-    threads: usize,
-    buffers: Arc<DecodeBuffers>,
-    eight: Option<SamplePools<u8>>,
-    ten: Option<SamplePools<u16>>,
 }
 
 impl RowPools {
-    pub fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
-        Self {
-            depth,
-            threads,
-            buffers: Arc::clone(buffers),
-            eight: None,
-            ten: None,
-        }
-    }
-
-    pub(crate) fn recycle_frame_filter_records(
-        &mut self,
-        slot: &PipelineFrameSlot,
-        records: FrameFilterRecords,
-    ) {
-        match slot {
-            PipelineFrameSlot::Eight(_) => {
-                if let Some(eight) = &mut self.eight {
-                    eight.scratch.recycle_frame_filter_records(records);
-                }
+    def_fns! {
+        pub(crate) fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self =>
+            Self { depth, threads, buffers: Arc::clone(buffers), eight: None, ten: None };
+        pub(crate) fn recycle_frame_filter_records(&mut self, slot: &PipelineFrameSlot, records: FrameFilterRecords) => {
+            match slot {
+                PipelineFrameSlot::Eight(_) => if let Some(p) = &mut self.eight { p.scratch.recycle_frame_filter_records(records); },
+                PipelineFrameSlot::Ten(_) => if let Some(p) = &mut self.ten { p.scratch.recycle_frame_filter_records(records); },
             }
-            PipelineFrameSlot::Ten(_) => {
-                if let Some(ten) = &mut self.ten {
-                    ten.scratch.recycle_frame_filter_records(records);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn retire_idle(&mut self) {
-        if let Some(eight) = &mut self.eight {
-            eight.release_idle();
-        }
-        if let Some(ten) = &mut self.ten {
-            ten.release_idle();
-        }
-    }
-
-    pub(crate) fn push_tip<T: SplitSample>(
-        &mut self,
-        backend: SimdBackend,
-        rows: Option<&DecoderRowScheduler>,
-        options: &DecodeOptions,
-        inputs: TipFrameInputs<T>,
-    ) -> Result<()> {
-        let SamplePools {
-            tip, tip_spares, ..
-        } = T::pools(self);
-        let slot = tip.arm(
-            || {
-                TipFrame::new(
-                    rows.map_or_else(RowWake::detached, DecoderRowScheduler::wake),
-                    options,
-                    Arc::clone(tip_spares),
-                )
-            },
-            TipFrame::reset,
-            |work| {
-                work.options = *options;
-                work.inline = rows.is_none();
-                work.arm(inputs);
-            },
-        );
-        if let Some(rows) = rows {
-            rows.push(T::tip_work(slot));
-            return Ok(());
-        }
-        while let Some(claim) = slot.claim_critical().or_else(|| slot.claim()) {
-            slot.run_with_backend(backend, claim, 0);
-        }
-        if slot.done() {
-            Ok(())
-        } else {
-            Err(inter::invalid_inter_tile_scheduling_state())
-        }
-    }
-
-    pub(crate) fn push_finish<T: SplitSample>(
-        &mut self,
-        backend: SimdBackend,
-        rows: Option<&DecoderRowScheduler>,
-        finish: PendingFinish<T>,
-        walked: super::frame_engine::finish::WalkedFrame<T>,
-    ) {
-        let pools = T::pools(self);
-        let Some(rows) = rows else {
-            let frontier =
-                walked.into_frontier(finish.progress_handle(), pools.inline_filter_shell.take());
-            match frontier.and_then(|frontier| frontier.run_inline(backend)) {
-                Ok(filter) => pools.inline_filter_shell = Some(finish.run_owned_finish(filter)),
-                Err(error) => finish.fail(error),
-            }
-            return;
         };
-        let slot = pools.finish.arm(
-            || FinishFrame::new(rows.wake()),
-            FinishFrame::reset,
-            |work| work.arm(finish, walked),
-        );
-        rows.push(T::finish_work(slot));
-    }
-
-    pub(crate) fn drain(&mut self, rows: &DecoderRowScheduler) {
-        if let Some(eight) = &mut self.eight {
-            eight.drain(rows);
-        }
-        if let Some(ten) = &mut self.ten {
-            ten.drain(rows);
-        }
+        pub(crate) fn retire_idle(&mut self) => {
+            if let Some(p) = &mut self.eight { p.release_idle(); }
+            if let Some(p) = &mut self.ten { p.release_idle(); }
+        };
+        pub(crate) fn push_tip[T: SplitSample](&mut self, be: SimdBackend, rows: Option<&DecoderRowScheduler>, options: &DecodeOptions, inputs: TipFrameInputs<T>) -> Result<()> => {
+            let SamplePools { tip, tip_spares, .. } = T::pools(self);
+            let slot = tip.arm(
+                || TipFrame::new(rows.map_or_else(RowWake::detached, DecoderRowScheduler::wake), options, Arc::clone(tip_spares)),
+                TipFrame::reset,
+                |work| { work.options = *options; work.inline = rows.is_none(); work.arm(inputs); },
+            );
+            if let Some(rows) = rows { rows.push(T::tip_work(slot)); return Ok(()); }
+            while let Some(claim) = slot.claim_critical().or_else(|| slot.claim()) { slot.run_with_backend(be, claim, 0); }
+            if slot.done() { Ok(()) } else { Err(inv_sched()) }
+        };
+        pub(crate) fn push_finish[T: SplitSample](&mut self, be: SimdBackend, rows: Option<&DecoderRowScheduler>, finish: PendingFinish<T>, walked: WalkedFrame<T>) => {
+            let pools = T::pools(self);
+            let Some(rows) = rows else {
+                match walked.into_frontier(finish.progress_handle(), pools.inline_filter_shell.take()).and_then(|f| f.run_inline(be)) {
+                    Ok(flt) => pools.inline_filter_shell = Some(finish.run_owned_finish(flt)),
+                    Err(err) => finish.fail(err),
+                }
+                return;
+            };
+            let slot = pools.finish.arm(|| FinishFrame::new(rows.wake()), FinishFrame::reset, |w| w.arm(finish, walked));
+            rows.push(T::finish_work(slot));
+        };
+        pub(crate) fn drain(&mut self, rows: &DecoderRowScheduler) => {
+            if let Some(p) = &mut self.eight { p.drain(rows); }
+            if let Some(p) = &mut self.ten { p.drain(rows); }
+        };
     }
 
     #[cfg(test)]
@@ -1719,21 +865,12 @@ impl RowPools {
     }
 }
 
-fn run_filter_stripe<T: SplitSample>(
-    backend: SimdBackend,
-    jobs: &Mutex<Vec<Option<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>>>,
-    error: &Mutex<Option<DecodeError>>,
-    stripe: usize,
-) -> Result<()> {
-    let job = jobs
-        .lock()
-        .get_mut(stripe)
-        .and_then(Option::take)
-        .ok_or_else(inter::invalid_inter_tile_scheduling_state)?;
-    if let Err(failure) = job.run(backend) {
-        error.lock().get_or_insert(failure);
-    }
-    Ok(())
+def_fns! {
+    fn run_filter_stripe[T: SplitSample](be: SimdBackend, jobs: &FilterJobs<T>, error: &Mutex<Option<DecodeError>>, stripe: usize) -> Result<()> => {
+        let job = jobs.lock().get_mut(stripe).and_then(Option::take).ok_or_else(inv_sched)?;
+        if let Err(failure) = job.run(be) { error.lock().get_or_insert(failure); }
+        Ok(())
+    };
 }
 
 #[cfg(test)]
@@ -1743,33 +880,24 @@ mod tests {
     use crate::test_support::sha256::picture_digest;
     use splot_recon::{ReferenceSlot, SharedFrame};
 
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     #[test]
-    fn release_idle_frees_the_references_a_finished_split_frame_pins() {
+    fn split_pools_finish_claims_and_scheduler_invariants() {
         let pinned = RefFrameSlot::<u8>::completed(SharedFrame::new(decoded_frame(8, 8)));
         let mut state = inter::InterReferenceState::<u8>::empty().expect("reference state");
-        let slot = ReferenceSlot::new(0).expect("slot");
-        state.put(slot, pinned.share()).expect("store reference");
+        state.put(ReferenceSlot::new(0).expect("slot"), pinned.share()).expect("store reference");
         let mut pools = RowPools::new(1, 1, &DecodeBuffers::new());
         let split = &mut u8::pools(&mut pools).split;
-        let workers = Arc::clone(&split.workers);
-        let mut frame = SplitFrame::new(RowWake::detached(), &DecodeOptions::default(), workers);
-        let workspace = frame.workspace.get_mut();
-        let _ = workspace
-            .install_reference(state)
-            .expect("install reference");
+        let mut frame = SplitFrame::new(RowWake::detached(), &DecodeOptions::default(), Arc::clone(&split.workers));
+        let _ = frame.workspace.get_mut().install_reference(state).expect("install reference");
         split.slots.push(Arc::new(frame));
         assert!(!pinned.is_sole_handle());
-
         pools.retire_idle();
-
         assert!(pinned.is_sole_handle());
-    }
 
-    #[test]
-    fn each_sample_type_resets_its_own_parse_progress_after_readers_release() {
         let rows = DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows");
-        let mut pools = RowPools::new(2, 1, &DecodeBuffers::new());
-        let options = DecodeOptions::default();
+        let (mut pools, options) = (RowPools::new(2, 1, &DecodeBuffers::new()), DecodeOptions::default());
         let (index, first) = u8::pools(&mut pools).split.reserve(&rows, &options);
         assert_eq!(index, 0);
         first.cell().publish(1);
@@ -1779,210 +907,96 @@ mod tests {
         drop(ten);
         let (pointer, wake) = (Arc::as_ptr(&first) as usize, rows.wake());
         let reader = splot_parallel::spawn_thread("reader", move || {
-            for _ in 0..1024 {
-                assert_eq!(first.cell().current(), 1);
-                std::thread::yield_now();
-            }
+            for _ in 0..1024 { assert_eq!(first.cell().current(), 1); std::thread::yield_now(); }
             drop(first);
             wake.notify();
-        })
-        .expect("reader thread");
+        }).expect("reader thread");
         let (index, reused) = u8::pools(&mut pools).split.reserve(&rows, &options);
-        assert_eq!((index, Arc::as_ptr(&reused) as usize), (0, pointer));
-        assert_eq!(reused.cell().current(), 0);
+        assert_eq!((index, Arc::as_ptr(&reused) as usize, reused.cell().current()), (0, pointer, 0));
         reader.join().expect("reader joins");
         drop((reused, second));
-        for _ in 0..128 {
-            drop(u8::pools(&mut pools).split.reserve(&rows, &options));
-        }
+        for _ in 0..128 { drop(u8::pools(&mut pools).split.reserve(&rows, &options)); }
         assert_eq!(u8::pools(&mut pools).split.parse.len(), 2);
-    }
 
-    #[test]
-    fn finish_advance_is_not_claimable_until_init_publishes_the_frontier() {
         let frame = FinishFrame::<u8>::new(RowWake::detached());
         frame.stages[FINISH_ADVANCE].set_rows(1);
         assert!(frame.claim().is_none());
         frame.started.store(true, Ordering::Release);
-        assert!(
-            frame
-                .claim()
-                .is_some_and(|claim| claim.stage == FINISH_ADVANCE)
-        );
-    }
+        assert!(frame.claim().is_some_and(|c| c.stage == FINISH_ADVANCE));
 
-    #[test]
-    fn decoder_work_size_and_typed_row_scheduler() {
         assert!(core::mem::size_of::<DecoderWork>() <= 2 * core::mem::size_of::<usize>());
-        let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .expect("auto backend");
-        assert!(
-            crate::pipeline::row_scheduler(core::num::NonZeroUsize::MIN, backend)
-                .expect("single-thread scheduler")
-                .is_none()
-        );
-        let rows = crate::pipeline::row_scheduler(
-            core::num::NonZeroUsize::new(3).expect("non-zero worker count"),
-            backend,
-        )
-        .expect("typed scheduler")
-        .expect("multi-thread scheduler");
+        let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).expect("auto backend");
+        assert!(crate::pipeline::row_scheduler(core::num::NonZeroUsize::MIN, backend).expect("single-thread scheduler").is_none());
+        let rows = crate::pipeline::row_scheduler(core::num::NonZeroUsize::new(3).expect("non-zero worker count"), backend).expect("typed scheduler").expect("multi-thread scheduler");
         let frame = Arc::new(FinishFrame::<u8>::new(rows.wake()));
         frame.stages[FINISH_ADVANCE].set_rows(1);
         frame.started.store(true, Ordering::Release);
         rows.push(DecoderWork::Finish8(Arc::clone(&frame)));
         rows.wait(|| Arc::strong_count(&frame) == 1);
-        assert!(frame.done());
-        assert!(frame.failed.load(Ordering::Acquire));
-    }
+        assert!(frame.done() && frame.failed.load(Ordering::Acquire));
 
-    #[test]
-    fn row_pools_initialize_each_bit_depth_lazily() {
-        let rows = DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows");
-        let mut pools = RowPools::new(2, 2, &DecodeBuffers::new());
-        assert!(pools.eight.is_none());
-        assert!(pools.ten.is_none());
-
+        let (rows, mut pools) = (DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows"), RowPools::new(2, 2, &DecodeBuffers::new()));
+        assert!(pools.eight.is_none() && pools.ten.is_none());
         pools.retire_idle();
         pools.drain(&rows);
-        let eight_slot = PipelineFrameSlot::Eight(RefFrameSlot::<u8>::completed(SharedFrame::new(
-            decoded_frame(8, 8),
-        )));
-        let ten_slot = PipelineFrameSlot::Ten(RefFrameSlot::<u16>::completed(SharedFrame::new(
-            crate::test_support::yuv420_workspace_with(BitDepth::Ten, 8, 8, 0)
-                .freeze()
-                .expect("ten frame"),
-        )));
+        let eight_slot = PipelineFrameSlot::Eight(RefFrameSlot::<u8>::completed(SharedFrame::new(decoded_frame(8, 8))));
+        let ten_slot = PipelineFrameSlot::Ten(RefFrameSlot::<u16>::completed(SharedFrame::new(crate::test_support::yuv420_workspace_with(BitDepth::Ten, 8, 8, 0).freeze().expect("ten frame"))));
         pools.recycle_frame_filter_records(&eight_slot, FrameFilterRecords::default());
         pools.recycle_frame_filter_records(&ten_slot, FrameFilterRecords::default());
-        assert!(pools.eight.is_none());
-        assert!(pools.ten.is_none());
-
+        assert!(pools.eight.is_none() && pools.ten.is_none());
         let _ = u8::pools(&mut pools);
-        assert!(pools.eight.is_some());
-        assert!(pools.ten.is_none());
-
+        assert!(pools.eight.is_some() && pools.ten.is_none());
         let _ = u16::pools(&mut pools);
         assert!(pools.ten.is_some());
-    }
 
-    #[test]
-    fn independent_frames_can_parse_until_their_own_jobs_finish() {
         let workers = Arc::new(inter::InterReconScratchPool::<u8>::new(4));
-        let mut first = SplitFrame::new(
-            RowWake::detached(),
-            &DecodeOptions::default(),
-            Arc::clone(&workers),
-        );
-        let mut later = SplitFrame::new(RowWake::detached(), &DecodeOptions::default(), workers);
-        for frame in [&mut first, &mut later] {
-            frame.stages[PARSE].reset(1);
-            assert_eq!(
-                frame.claim_critical(),
-                Some(Claim {
-                    stage: PARSE,
-                    row: 0
-                })
-            );
-        }
+        let (mut first, mut later) = (SplitFrame::new(RowWake::detached(), &options, Arc::clone(&workers)), SplitFrame::new(RowWake::detached(), &options, workers));
+        for f in [&mut first, &mut later] { f.stages[PARSE].reset(1); assert_eq!(f.claim_critical(), Some(Claim { stage: PARSE, row: 0 })); }
         later.stages[PARSE].finish(0);
         later.tiles.set_rows(3);
-        assert_eq!(
-            later.claim_critical(),
-            Some(Claim {
-                stage: TILE,
-                row: 0
-            })
-        );
+        assert_eq!(later.claim_critical(), Some(Claim { stage: TILE, row: 0 }));
         first.fail(inter::invalid_inter_tile_scheduling_state());
         assert!(first.claim_critical().is_none());
-        for row in 1..3 {
-            assert_eq!(later.claim_critical(), Some(Claim { stage: TILE, row }));
-        }
+        for row in 1..3 { assert_eq!(later.claim_critical(), Some(Claim { stage: TILE, row })); }
         assert!(later.claim_critical().is_none());
     }
 
     #[test]
-    fn scheduled_decode_returns_live_units_to_zero_on_normal_and_failed_streams()
-    -> core::result::Result<(), Box<dyn std::error::Error>> {
-        const EIGHT_BIT_FIXTURE: &[u8] = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/\
-             syn-3frame-derived-smvp-96x64-q100.ivf"
-        );
-        const TEN_BIT_FIXTURE: &[u8] = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/\
-             syn-2frame-multirow-inter-64x256-10bit-q100.ivf"
-        );
-        const TWO_TILE_FIXTURE: &[u8] = include_bytes!(
-            "../../../../tests/conformance/vectors/valid/\
-             syn-4frame-bawp-tile-column-256x128.ivf"
-        );
-
-        let serial = crate::DecodeContext::new(crate::DecodeRuntimeConfig::new(
-            splot_parallel::ThreadCount::from(1usize),
-        ))?;
-        let context = crate::DecodeContext::new(crate::DecodeRuntimeConfig::new(
-            splot_parallel::ThreadCount::from(8usize),
-        ))?;
-        let live_units = |ctx: &crate::DecodeContext| {
-            ctx.decode_buffers()
-                .map_or(0, |buffers| buffers.live_units())
-        };
-        for fixture in [EIGHT_BIT_FIXTURE, TEN_BIT_FIXTURE, TWO_TILE_FIXTURE] {
-            let expected = serial.decode_frame_report_bytes(
-                fixture,
-                DecodeOptions::default(),
-                picture_digest,
-            )?;
-            let actual = context.decode_frame_report_bytes(
-                fixture,
-                DecodeOptions::default(),
-                picture_digest,
-            )?;
-            assert_eq!(actual.frames.len(), expected.frames.len());
-            for (got, want) in actual.frames.iter().zip(&expected.frames) {
-                assert_eq!(got.value, want.value);
+    fn scheduled_decode_returns_live_units_to_zero_on_normal_and_failed_streams() -> core::result::Result<(), Box<dyn std::error::Error>> {
+        const FIXTURES: [&[u8]; 3] = [
+            include_bytes!("../../../../tests/conformance/vectors/valid/syn-3frame-derived-smvp-96x64-q100.ivf"),
+            include_bytes!("../../../../tests/conformance/vectors/valid/syn-2frame-multirow-inter-64x256-10bit-q100.ivf"),
+            include_bytes!("../../../../tests/conformance/vectors/valid/syn-4frame-bawp-tile-column-256x128.ivf"),
+        ];
+        let serial = crate::DecodeContext::new(crate::DecodeRuntimeConfig::new(splot_parallel::ThreadCount::from(1usize)))?;
+        let context = crate::DecodeContext::new(crate::DecodeRuntimeConfig::new(splot_parallel::ThreadCount::from(8usize)))?;
+        let live_units = |ctx: &crate::DecodeContext| ctx.decode_buffers().map_or(0, |b| b.live_units());
+        let check_all = |exp_live: usize| -> core::result::Result<(), Box<dyn std::error::Error>> {
+            for fixture in FIXTURES {
+                let expected = serial.decode_frame_report_bytes(fixture, DecodeOptions::default(), picture_digest)?;
+                let actual = context.decode_frame_report_bytes(fixture, DecodeOptions::default(), picture_digest)?;
+                assert_eq!(actual.frames.len(), expected.frames.len());
+                for (got, want) in actual.frames.iter().zip(&expected.frames) { assert_eq!(got.value, want.value); }
+                assert_eq!(live_units(&context), exp_live);
             }
-            assert_eq!(live_units(&context), 0);
-        }
-
+            Ok(())
+        };
+        check_all(0)?;
         let buffers = context.decode_buffers().expect("retained decode buffers");
         let held: Vec<_> = (0..64).map(|_| buffers.checkout_unit_buffers()).collect();
         assert_eq!(buffers.live_units(), 64);
-        for fixture in [EIGHT_BIT_FIXTURE, TEN_BIT_FIXTURE, TWO_TILE_FIXTURE] {
-            let expected = serial.decode_frame_report_bytes(
-                fixture,
-                DecodeOptions::default(),
-                picture_digest,
-            )?;
-            let actual = context.decode_frame_report_bytes(
-                fixture,
-                DecodeOptions::default(),
-                picture_digest,
-            )?;
-            for (got, want) in actual.frames.iter().zip(&expected.frames) {
-                assert_eq!(got.value, want.value);
-            }
-            assert_eq!(live_units(&context), 64);
-        }
+        check_all(64)?;
         drop(held);
         assert_eq!(live_units(&context), 0);
 
-        let mut corrupted = TWO_TILE_FIXTURE.to_vec();
+        let mut corrupted = FIXTURES[2].to_vec();
         let last = corrupted.len().saturating_sub(1);
         corrupted[last] ^= 0xff;
-        assert!(
-            context
-                .decode_frame_report_bytes(&corrupted, DecodeOptions::default(), picture_digest)
-                .is_err()
-        );
+        assert!(context.decode_frame_report_bytes(&corrupted, DecodeOptions::default(), picture_digest).is_err());
         assert_eq!(live_units(&context), 0);
-        context.decode_frame_report_bytes(
-            TWO_TILE_FIXTURE,
-            DecodeOptions::default(),
-            picture_digest,
-        )?;
+        context.decode_frame_report_bytes(FIXTURES[2], DecodeOptions::default(), picture_digest)?;
         assert_eq!(live_units(&context), 0);
         Ok(())
+    }
     }
 }

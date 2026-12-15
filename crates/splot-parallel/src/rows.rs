@@ -610,14 +610,26 @@ mod tests {
         barrier: Arc<Barrier>,
         ran: AtomicUsize,
     }
-
+    impl BarrierBurst {
+        fn new(n: usize, rows: usize) -> Arc<Self> {
+            let b = Arc::new(Self {
+                stage: ParallelStage::new(),
+                barrier: Arc::new(Barrier::new(n)),
+                ran: AtomicUsize::new(0),
+            });
+            if rows > 0 {
+                b.stage.set_rows(rows);
+            }
+            b
+        }
+    }
     impl FrameWork for BarrierBurst {
         fn claim(&self) -> Option<Claim> {
             self.stage
                 .claim(|_| true)
                 .map(|row| Claim { stage: 0, row })
         }
-        fn run(&self, claim: Claim, _worker: usize) {
+        fn run(&self, claim: Claim, _: usize) {
             self.barrier.wait();
             self.ran.fetch_add(1, Ordering::AcqRel);
             self.stage.finish(claim.row);
@@ -627,104 +639,12 @@ mod tests {
         }
     }
 
-    fn wait_until_parked<W: FrameWork + Clone + 'static>(sched: &RowScheduler<W>, target: usize) {
+    fn wait_parked<W: FrameWork + Clone + 'static>(sched: &RowScheduler<W>, target: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while sched.parked_workers() < target && Instant::now() < deadline {
             std::thread::yield_now();
         }
         assert_eq!(sched.parked_workers(), target);
-    }
-
-    #[test]
-    fn tracker_reuse_waits_for_the_last_reader() {
-        let held = Arc::new(FrameTracker::default());
-        held.done.store(true, Ordering::Relaxed);
-        let free = Arc::new(FrameTracker::default());
-        let free_ptr = Arc::as_ptr(&free);
-        let held_ptr = Arc::as_ptr(&held);
-        let mut spares = vec![free, Arc::clone(&held)];
-        let first = Core::<Arc<BarrierBurst>>::take_tracker(&mut spares);
-        assert_eq!(Arc::as_ptr(&first), free_ptr);
-        assert!(held.done.load(Ordering::Relaxed));
-        drop(held);
-        let second = Core::<Arc<BarrierBurst>>::take_tracker(&mut spares);
-        assert_eq!(Arc::as_ptr(&second), held_ptr);
-        assert!(!second.done.load(Ordering::Relaxed));
-        assert!(spares.is_empty());
-    }
-
-    #[test]
-    fn ready_handoff_stops_at_the_last_claim_across_batches() {
-        let core = Core::new(1);
-        let work = Arc::new(BarrierBurst {
-            stage: ParallelStage::new(),
-            barrier: Arc::new(Barrier::new(1)),
-            ran: AtomicUsize::new(0),
-        });
-        work.stage.set_rows(19);
-        core.push_frame(work);
-        core.dispatch_ready(23, 0, &mut 0, &mut None);
-        assert_eq!(core.handoff_len.0.load(Ordering::Acquire), 19);
-        for row in 0..19 {
-            assert_eq!(core.take_handoff().unwrap().1.row, row);
-        }
-        assert!(core.take_handoff().is_none());
-    }
-
-    #[test]
-    fn notify_many_wakes_all_parked_workers_concurrently() {
-        let sched = RowScheduler::<Arc<BarrierBurst>>::new(threads(4)).unwrap();
-        wait_until_parked(&sched, 4);
-        let burst = Arc::new(BarrierBurst {
-            stage: ParallelStage::new(),
-            barrier: Arc::new(Barrier::new(4)),
-            ran: AtomicUsize::new(0),
-        });
-        burst.stage.set_rows(4);
-        sched.push(Arc::clone(&burst));
-        sched.wake().notify_many(4);
-        sched.wait(|| Arc::strong_count(&burst) == 1);
-        assert_eq!(burst.ran.load(Ordering::Acquire), 4);
-    }
-
-    #[test]
-    fn push_alone_fans_out_independent_rows_across_parked_workers() {
-        let sched = RowScheduler::<Arc<BarrierBurst>>::new(threads(4)).unwrap();
-        wait_until_parked(&sched, 4);
-        let burst = Arc::new(BarrierBurst {
-            stage: ParallelStage::new(),
-            barrier: Arc::new(Barrier::new(4)),
-            ran: AtomicUsize::new(0),
-        });
-        burst.stage.set_rows(4);
-        sched.push(Arc::clone(&burst));
-        sched.wait(|| Arc::strong_count(&burst) == 1);
-        assert_eq!(burst.ran.load(Ordering::Acquire), 4);
-    }
-
-    #[test]
-    fn overlapping_notify_many_wakes_all_four_workers() {
-        let sched = RowScheduler::<Arc<BarrierBurst>>::new(threads(4)).unwrap();
-        wait_until_parked(&sched, 4);
-        let burst = Arc::new(BarrierBurst {
-            stage: ParallelStage::new(),
-            barrier: Arc::new(Barrier::new(4)),
-            ran: AtomicUsize::new(0),
-        });
-        sched.push(Arc::clone(&burst));
-        wait_until_parked(&sched, 4);
-        burst.stage.set_rows(4);
-        let wake = sched.wake();
-        let hold = sched.core.transit_hold.lock();
-        wake.notify_many(2);
-        assert_eq!(sched.core.idle.in_transit_workers(), 2);
-        assert_eq!(sched.parked_workers(), 2);
-        wake.notify_many(4);
-        assert_eq!(sched.core.idle.in_transit_workers(), 4);
-        assert_eq!(sched.parked_workers(), 0);
-        drop(hold);
-        sched.wait(|| Arc::strong_count(&burst) == 1);
-        assert_eq!(burst.ran.load(Ordering::Acquire), 4);
     }
 
     struct Chain {
@@ -736,37 +656,36 @@ mod tests {
         log: Arc<Mutex<Vec<(usize, usize)>>>,
         fail_at: Option<usize>,
     }
-
     impl FrameWork for Chain {
         fn claim(&self) -> Option<Claim> {
             self.stage
-                .claim(|row| {
+                .claim(|r| {
                     self.gate
                         .as_ref()
-                        .is_none_or(|gate| gate.current() >= (self.need)(row))
+                        .is_none_or(|g| g.current() >= (self.need)(r))
                 })
                 .map(|row| Claim { stage: 0, row })
         }
-        fn run(&self, claim: Claim, _worker: usize) {
+        fn run(&self, claim: Claim, _: usize) {
             self.log.lock().push((self.id, claim.row));
-            if self.fail_at == Some(claim.row) {
-                self.done_rows.publish(WatermarkCell::FAILED);
+            self.done_rows.publish(if self.fail_at == Some(claim.row) {
+                WatermarkCell::FAILED
             } else {
-                self.done_rows.publish(claim.row + 1);
-            }
+                claim.row + 1
+            });
             self.stage.finish(claim.row);
         }
         fn done(&self) -> bool {
             self.stage.is_finished()
         }
     }
-
     fn chain(
         id: usize,
         rows: usize,
         gate: Option<Arc<WatermarkCell>>,
         need: fn(usize) -> usize,
         log: &Arc<Mutex<Vec<(usize, usize)>>>,
+        fail_at: Option<usize>,
     ) -> Arc<Chain> {
         Arc::new(Chain {
             id,
@@ -775,143 +694,190 @@ mod tests {
             need,
             done_rows: Arc::new(WatermarkCell::new()),
             log: Arc::clone(log),
-            fail_at: None,
+            fail_at,
         })
     }
 
     #[test]
-    fn wavefront_of_dependent_frames_retires_handles_and_propagates_failure() {
-        let scheduler = RowScheduler::new(threads(4)).unwrap();
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut frames: Vec<Arc<Chain>> = Vec::new();
-        for id in 0..8 {
-            let gate = frames.last().map(|p| Arc::clone(&p.done_rows));
-            let frame = chain(id, 24, gate, |row| (row + 2).min(24), &log);
-            scheduler.push(Arc::clone(&frame) as Arc<dyn FrameWork>);
-            frames.push(frame);
-        }
-        scheduler.wait(|| frames.iter().all(|f| Arc::strong_count(f) == 1));
-        assert_eq!(log.lock().len(), 8 * 24);
-        assert_eq!(scheduler.in_flight(), 0);
-
-        let fail_log = Arc::new(Mutex::new(Vec::new()));
-        let first = Arc::new(Chain {
-            id: 0,
-            stage: Stage::new(3),
-            gate: None,
-            need: |_| 0,
-            done_rows: Arc::new(WatermarkCell::new()),
-            log: Arc::clone(&fail_log),
-            fail_at: Some(1),
-        });
-        let second = chain(
-            1,
-            3,
-            Some(Arc::clone(&first.done_rows)),
-            |row| row + 2,
-            &fail_log,
+    fn tracker_reuse_and_handoff_batches() {
+        let (held, free) = (
+            Arc::new(FrameTracker::default()),
+            Arc::new(FrameTracker::default()),
         );
-        scheduler.push(Arc::clone(&first) as Arc<dyn FrameWork>);
-        scheduler.push(Arc::clone(&second) as Arc<dyn FrameWork>);
-        scheduler.wait(|| Arc::strong_count(&first) == 1 && Arc::strong_count(&second) == 1);
-        assert_eq!(first.done_rows.current(), WatermarkCell::FAILED);
+        held.done.store(true, Ordering::Relaxed);
+        let (free_ptr, held_ptr) = (Arc::as_ptr(&free), Arc::as_ptr(&held));
+        let mut spares = vec![free, Arc::clone(&held)];
+        assert!(
+            Arc::as_ptr(&Core::<Arc<BarrierBurst>>::take_tracker(&mut spares)) == free_ptr
+                && held.done.load(Ordering::Relaxed)
+        );
+        drop(held);
+        let second = Core::<Arc<BarrierBurst>>::take_tracker(&mut spares);
+        assert!(
+            Arc::as_ptr(&second) == held_ptr
+                && !second.done.load(Ordering::Relaxed)
+                && spares.is_empty()
+        );
+
+        let core = Core::new(1);
+        core.push_frame(BarrierBurst::new(1, 19));
+        core.dispatch_ready(23, 0, &mut 0, &mut None);
+        assert_eq!(core.handoff_len.0.load(Ordering::Acquire), 19);
+        for row in 0..19 {
+            assert_eq!(core.take_handoff().unwrap().1.row, row);
+        }
+        assert!(core.take_handoff().is_none());
     }
 
     #[test]
-    fn external_and_worker_cell_publications_wake_isolated_schedulers() {
-        let sched_a = RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap();
-        let sched_b = RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap();
-        let log_a = Arc::new(Mutex::new(Vec::new()));
-        let log_b = Arc::new(Mutex::new(Vec::new()));
-        let gate_a = Arc::new(WatermarkCell::new());
-        let gate_b = Arc::new(WatermarkCell::new());
-        let frame_a = chain(0, 4, Some(Arc::clone(&gate_a)), |r| r + 1, &log_a);
-        let frame_b = chain(1, 4, Some(Arc::clone(&gate_b)), |r| r + 1, &log_b);
-        sched_a.push(Arc::clone(&frame_a));
-        sched_b.push(Arc::clone(&frame_b));
+    fn wake_fanout_and_overlapping_notify_many() {
+        let sched = RowScheduler::<Arc<BarrierBurst>>::new(threads(4)).unwrap();
+        for use_notify in [true, false] {
+            wait_parked(&sched, 4);
+            let burst = BarrierBurst::new(4, 4);
+            sched.push(Arc::clone(&burst));
+            if use_notify {
+                sched.wake().notify_many(4);
+            }
+            sched.wait(|| Arc::strong_count(&burst) == 1);
+            assert_eq!(burst.ran.load(Ordering::Acquire), 4);
+        }
+        wait_parked(&sched, 4);
+        let burst = BarrierBurst::new(4, 0);
+        sched.push(Arc::clone(&burst));
+        wait_parked(&sched, 4);
+        burst.stage.set_rows(4);
+        let (wake, hold) = (sched.wake(), sched.core.transit_hold.lock());
+        wake.notify_many(2);
+        assert!(sched.core.idle.in_transit_workers() == 2 && sched.parked_workers() == 2);
+        wake.notify_many(4);
+        assert!(sched.core.idle.in_transit_workers() == 4 && sched.parked_workers() == 0);
+        drop(hold);
+        sched.wait(|| Arc::strong_count(&burst) == 1);
+        assert_eq!(burst.ran.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn wavefront_retires_propagates_failure_and_isolates_schedulers() {
+        let (sched, log, mut frames) = (
+            RowScheduler::new(threads(4)).unwrap(),
+            Arc::new(Mutex::new(Vec::new())),
+            Vec::<Arc<Chain>>::new(),
+        );
+        for id in 0..8 {
+            let f = chain(
+                id,
+                24,
+                frames.last().map(|p| Arc::clone(&p.done_rows)),
+                |r| (r + 2).min(24),
+                &log,
+                None,
+            );
+            sched.push(Arc::clone(&f) as Arc<dyn FrameWork>);
+            frames.push(f);
+        }
+        sched.wait(|| frames.iter().all(|f| Arc::strong_count(f) == 1));
+        assert!(log.lock().len() == 8 * 24 && sched.in_flight() == 0);
+
+        let fl = Arc::new(Mutex::new(Vec::new()));
+        let f0 = chain(0, 3, None, |_| 0, &fl, Some(1));
+        let f1 = chain(1, 3, Some(Arc::clone(&f0.done_rows)), |r| r + 2, &fl, None);
+        sched.push(Arc::clone(&f0) as Arc<dyn FrameWork>);
+        sched.push(Arc::clone(&f1) as Arc<dyn FrameWork>);
+        sched.wait(|| Arc::strong_count(&f0) == 1 && Arc::strong_count(&f1) == 1);
+        assert_eq!(f0.done_rows.current(), WatermarkCell::FAILED);
+
+        let (sa, sb) = (
+            RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap(),
+            RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap(),
+        );
+        let (la, lb) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let (ga, gb) = (
+            Arc::new(WatermarkCell::new()),
+            Arc::new(WatermarkCell::new()),
+        );
+        let (fa, fb) = (
+            chain(0, 4, Some(Arc::clone(&ga)), |r| r + 1, &la, None),
+            chain(1, 4, Some(Arc::clone(&gb)), |r| r + 1, &lb, None),
+        );
+        sa.push(Arc::clone(&fa));
+        sb.push(Arc::clone(&fb));
         std::thread::sleep(Duration::from_millis(10));
         for v in 1..=4 {
-            sched_a.wait(|| true);
-            gate_a.publish(v);
-            sched_b.wait(|| true);
-            gate_b.publish(v);
+            sa.wait(|| true);
+            ga.publish(v);
+            sb.wait(|| true);
+            gb.publish(v);
         }
-        sched_a.wait(|| Arc::strong_count(&frame_a) == 1);
-        sched_b.wait(|| Arc::strong_count(&frame_b) == 1);
-        assert_eq!(log_a.lock().len(), 4);
-        assert_eq!(log_b.lock().len(), 4);
-        assert!(sched_a.parked_workers() <= 2);
+        sa.wait(|| Arc::strong_count(&fa) == 1);
+        sb.wait(|| Arc::strong_count(&fb) == 1);
+        assert!(la.lock().len() == 4 && lb.lock().len() == 4);
     }
 
     #[test]
-    fn interrupted_startup_stops_already_spawned_workers() {
+    fn startup_cleanup_retirement_and_completion_wake() {
         use std::cell::Cell;
         struct StartOnce(Cell<Option<Arc<Mutex<()>>>>);
         impl Clone for StartOnce {
             fn clone(&self) -> Self {
-                Self(Cell::new(Some(self.0.take().expect("second worker start"))))
+                Self(Cell::new(Some(self.0.take().expect("second start"))))
             }
         }
-        impl StartOnce {
-            fn enter(self, worker: WorkerLoop<Arc<dyn FrameWork>>, done: &AtomicBool) {
-                let g = self.0.into_inner().unwrap();
-                if let Some(_released) = g.try_lock_for(Duration::from_secs(5)) {
-                    worker.run(FrameWork::run);
-                    done.store(true, Ordering::Release);
-                }
-            }
-        }
-        let gate = Arc::new(Mutex::new(()));
-        let hold = gate.lock();
-        let first = StartOnce(Cell::new(Some(Arc::clone(&gate))));
-        let finished = Arc::new(AtomicBool::new(false));
-        let done = Arc::clone(&finished);
-        let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            RowScheduler::<Arc<dyn FrameWork>>::new_with(threads(2), move |worker| {
-                first.enter(worker, &done);
-            })
-        }));
-        assert!(startup.is_err());
+        let (gate, finished) = (Arc::new(Mutex::new(())), Arc::new(AtomicBool::new(false)));
+        let (hold, first, done) = (
+            gate.lock(),
+            StartOnce(Cell::new(Some(Arc::clone(&gate)))),
+            Arc::clone(&finished),
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                RowScheduler::<Arc<dyn FrameWork>>::new_with(threads(2), move |w| {
+                    let slot = &first;
+                    if let Some(_g) = slot.0.take().unwrap().try_lock_for(Duration::from_secs(5)) {
+                        w.run(FrameWork::run);
+                        done.store(true, Ordering::Release);
+                    }
+                })
+            }))
+            .is_err()
+        );
         drop(hold);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !finished.load(Ordering::Acquire) && Instant::now() < dl {
             std::thread::yield_now();
         }
         assert!(finished.load(Ordering::Acquire));
-    }
 
-    #[test]
-    fn parking_workers_never_retain_stale_retired_frame_handles() {
-        let scheduler = RowScheduler::<Arc<Chain>>::new(threads(4)).unwrap();
-        let wake = scheduler.wake();
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut ring: Vec<Arc<Chain>> = (0..2).map(|id| chain(id, 2, None, |_| 0, &log)).collect();
+        let sched = RowScheduler::<Arc<Chain>>::new(threads(4)).unwrap();
+        let (wake, log) = (sched.wake(), Arc::new(Mutex::new(Vec::new())));
+        let mut ring: Vec<Arc<Chain>> = (0..2)
+            .map(|id| chain(id, 2, None, |_| 0, &log, None))
+            .collect();
         for step in 0..256usize {
             let slot = &mut ring[step % 2];
-            scheduler.wait(|| Arc::strong_count(slot) == 1);
-            *slot = chain(step, 2, None, |_| 0, &log);
-            scheduler.push(Arc::clone(slot));
+            sched.wait(|| Arc::strong_count(slot) == 1);
+            *slot = chain(step, 2, None, |_| 0, &log, None);
+            sched.push(Arc::clone(slot));
             wake.notify_many(4);
         }
         for slot in &ring {
-            scheduler.wait(|| Arc::strong_count(slot) == 1);
+            sched.wait(|| Arc::strong_count(slot) == 1);
         }
-        assert_eq!(scheduler.in_flight(), 0);
-    }
+        assert_eq!(sched.in_flight(), 0);
 
-    #[test]
-    fn driver_wait_wakes_on_completion_cell_with_empty_live_list() {
-        let scheduler = Arc::new(RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap());
-        wait_until_parked(&scheduler, 2);
+        let sched2 = Arc::new(RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap());
+        wait_parked(&sched2, 2);
         let cell = Arc::new(crate::CompletionCell::<usize>::new());
-        let sched_bg = Arc::clone(&scheduler);
-        let cell_bg = Arc::clone(&cell);
+        let (sbg, cbg) = (Arc::clone(&sched2), Arc::clone(&cell));
         let setter = std::thread::spawn(move || {
-            sched_bg.wait(|| true);
+            sbg.wait(|| true);
             std::thread::sleep(Duration::from_millis(10));
-            assert!(cell_bg.set(7).is_ok());
+            assert!(cbg.set(7).is_ok());
         });
-        scheduler.wait(|| cell.is_set());
+        sched2.wait(|| cell.is_set());
         setter.join().unwrap();
         assert_eq!(cell.get().copied(), Some(7));
     }

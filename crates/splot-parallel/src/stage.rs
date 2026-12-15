@@ -389,87 +389,71 @@ mod tests {
     use std::sync::Barrier;
 
     #[test]
-    fn stage_claims_one_row_at_a_time_in_order() {
-        let mut stage = Stage::new(0);
-        assert_eq!(stage.claim(|_| true), None);
-        stage.set_rows(2);
-        assert_eq!(stage.claim(|_| true), Some(0));
-        assert_eq!(stage.claim(|_| true), None);
-        stage.retry(0);
-        assert_eq!(stage.claim(|_| true), Some(0));
-        stage.finish(0);
-        assert_eq!(stage.claim(|_| false), None);
-        assert_eq!(stage.claim(|_| true), Some(1));
-        stage.finish(1);
-        assert!(stage.is_finished());
-        stage.reset(0);
-        assert!(stage.is_finished());
-    }
+    fn stage_stripe_and_parallel_cursors() {
+        let mut s = Stage::new(0);
+        assert_eq!(s.claim(|_| true), None);
+        s.set_rows(2);
+        assert!(s.claim(|_| true) == Some(0) && s.claim(|_| true).is_none());
+        s.retry(0);
+        assert_eq!(s.claim(|_| true), Some(0));
+        s.finish(0);
+        assert!(s.claim(|_| false).is_none() && s.claim(|_| true) == Some(1));
+        s.finish(1);
+        assert!(s.is_finished());
+        s.reset(0);
+        assert!(s.is_finished());
 
-    #[test]
-    fn stripe_stage_claims_published_stripes_exactly_once() {
-        let mut stage = StripeStage::new();
-        stage.set_total(4);
-        assert!(!stage.is_finished());
-        assert_eq!(stage.claim(), None);
-        stage.publish(1);
-        assert_eq!(stage.claim(), Some(0));
-        assert_eq!(stage.claim(), Some(1));
-        assert_eq!(stage.claim(), None);
-        stage.finish();
-        stage.finish();
-        stage.publish(3);
-        assert_eq!(stage.claim(), Some(2));
-        assert_eq!(stage.claim(), Some(3));
-        stage.finish();
-        assert!(!stage.is_finished());
-        stage.finish();
-        assert!(stage.is_finished());
-        stage.reset();
-        assert!(stage.is_finished());
-    }
+        let mut st = StripeStage::new();
+        st.set_total(4);
+        assert!(!st.is_finished() && st.claim().is_none());
+        st.publish(1);
+        assert!(st.claim() == Some(0) && st.claim() == Some(1) && st.claim().is_none());
+        st.finish();
+        st.finish();
+        st.publish(3);
+        assert!(st.claim() == Some(2) && st.claim() == Some(3));
+        st.finish();
+        assert!(!st.is_finished());
+        st.finish();
+        assert!(st.is_finished());
+        st.reset();
+        assert!(st.is_finished());
 
-    #[test]
-    fn bitmask_parallel_stage_handles_large_row_counts_and_retries() {
-        let mut stage = ParallelStage::new();
+        let mut ps = ParallelStage::new();
         for count in [3usize, 64, 65, 256, 0, 1, 257, 65, 300] {
-            assert!(stage.is_finished());
-            assert!(!stage.is_done(0));
-            stage.set_rows(count);
+            assert!(ps.is_finished() && !ps.is_done(0));
+            ps.set_rows(count);
             if count == 0 {
-                assert!(stage.is_finished());
-                assert_eq!(stage.claim(|_| true), None);
-                stage.reset();
+                assert!(ps.is_finished() && ps.claim(|_| true).is_none());
+                ps.reset();
                 continue;
             }
-            assert!(!stage.is_finished());
-            assert_eq!(stage.claim(|r| r != 0), None);
-            assert_eq!(stage.claim(|_| true), Some(0));
-            stage.retry(0);
-            assert!(!stage.is_done(0));
-            for expected in 0..count {
-                assert!(!stage.is_done(expected));
-                assert_eq!(stage.claim(|_| true), Some(expected));
-                stage.finish(expected);
-                assert!(stage.is_done(expected));
+            assert!(
+                !ps.is_finished()
+                    && ps.claim(|r| r != 0).is_none()
+                    && ps.claim(|_| true) == Some(0)
+            );
+            ps.retry(0);
+            assert!(!ps.is_done(0));
+            for i in 0..count {
+                assert!(!ps.is_done(i) && ps.claim(|_| true) == Some(i));
+                ps.finish(i);
+                assert!(ps.is_done(i));
             }
-            assert!(stage.is_finished());
-            assert_eq!(stage.claim(|_| true), None);
-            stage.reset();
-            assert!(stage.is_finished());
+            assert!(ps.is_finished() && ps.claim(|_| true).is_none());
+            ps.reset();
+            assert!(ps.is_finished());
         }
     }
 
     #[test]
     fn concurrent_claims_of_a_parallel_stage_hand_out_each_row_once() {
-        const ROWS: usize = 300;
-        let stage = ParallelStage::new();
-        stage.set_rows(ROWS);
-        let start = Barrier::new(4);
-        let mut claimed: Vec<usize> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..4)
+        let (stage, start) = (ParallelStage::new(), Barrier::new(4));
+        stage.set_rows(300);
+        let mut claimed: Vec<usize> = std::thread::scope(|sc| {
+            let ws: Vec<_> = (0..4)
                 .map(|_| {
-                    scope.spawn(|| {
+                    sc.spawn(|| {
                         start.wait();
                         let mut mine = Vec::new();
                         while let Some(row) = stage.claim(|_| true) {
@@ -480,13 +464,9 @@ mod tests {
                     })
                 })
                 .collect();
-            workers
-                .into_iter()
-                .flat_map(|w| w.join().unwrap())
-                .collect()
+            ws.into_iter().flat_map(|w| w.join().unwrap()).collect()
         });
         claimed.sort_unstable();
-        assert_eq!(claimed, (0..ROWS).collect::<Vec<_>>());
-        assert!(stage.is_finished());
+        assert!(claimed == (0..300).collect::<Vec<_>>() && stage.is_finished());
     }
 }

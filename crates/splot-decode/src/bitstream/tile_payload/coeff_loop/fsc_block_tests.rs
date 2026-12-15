@@ -2,239 +2,122 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use crate::bitstream::tile_payload::{symbol_decoder, write_symbol};
+use crate::test_support::symbol_encoder::SymbolEncoder;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, SymbolDecoder};
-use splot_core::symbol_encoder::SymbolEncoder;
 
-use super::super::super::cdf::{CoeffCdfSelector, FrameCdfSubset, TileCdfSelector, TileCdfSubset};
+use super::super::super::cdf::{
+    CoeffCdfSelector as C, FrameCdfSubset, TileCdfSelector as S, TileCdfSubset,
+};
 use super::super::super::coeff_state::TileCoeffContextState;
-use super::super::NonZeroCoeffBlockStart;
 use super::super::read_quant::CoeffReadQuantError;
-use super::super::{TX_GEOMETRY, read_nonzero_coeff_block_start};
+use super::super::{EobPtSize, TX_GEOMETRY, read_nonzero_coeff_block_start};
 use super::*;
 
-const TX_4X4: usize = 0;
+#[rustfmt::skip]
+const EOB16: S = S::EobPt { size: EobPtSize::Pt16, eob_ctx: 0 };
+#[rustfmt::skip]
+const SIGN4: S = S::Coeff(C::IdtxSign { tx_size_ctx: 0, ctx: 4 });
 
-fn read_start(tile: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>) -> NonZeroCoeffBlockStart {
-    read_nonzero_coeff_block_start(tile, symbols, &TX_GEOMETRY[TX_4X4], 0, false).unwrap()
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
+
+fn new_tile() -> TileCdfSubset {
+    FrameCdfSubset::from_defaults().tile_copy()
 }
-
-fn context() -> TileCoeffContextState {
+fn ctx() -> TileCoeffContextState {
     TileCoeffContextState::new_for_tile_chroma(0..4, 0..4, ChromaFormatIdc::Yuv444).unwrap()
 }
-
-/// Decodes one 4x4 FSC block at `(1, 1)` into a zeroed 16-entry `quant`.
 fn decode(
-    state: &mut TileCoeffContextState,
-    tile: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    quant: &mut [i32; 16],
+    st: &mut TileCoeffContextState,
+    t: &mut TileCdfSubset,
+    syms: &mut SymbolDecoder<'_>,
+    q: &mut [i32; 16],
 ) -> Result<usize, CoeffFscBranchError> {
-    let start = read_start(tile, symbols);
-    let lines = state.block_lines(0, [1, 1, 1, 1]).unwrap();
-    decode_fsc_transform_block(state, tile, symbols, &start, &lines, quant)
+    let start = read_nonzero_coeff_block_start(t, syms, &TX_GEOMETRY[0], 0, false).unwrap();
+    decode_fsc_transform_block(
+        st,
+        t,
+        syms,
+        &start,
+        &st.block_lines(0, [1, 1, 1, 1]).unwrap(),
+        q,
+    )
 }
-
-fn levels_are_zero(state: &mut TileCoeffContextState) -> bool {
-    state
-        .dc_lines_and_levels(0)
-        .unwrap()
-        .2
-        .iter()
-        .all(|&word| word == 0)
+fn clear(st: &mut TileCoeffContextState) -> bool {
+    st.dc_lines_and_levels(0).unwrap().2.iter().all(|&w| w == 0)
 }
-
-fn encode_fsc_two_coefficients() -> (Vec<u8>, TileCdfSubset) {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut encoder = SymbolEncoder::new();
-    let selectors = [
-        (
-            TileCdfSelector::EobPt {
-                size: super::super::EobPtSize::Pt16,
-                eob_ctx: 0,
-            },
-            1,
-        ),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::BaseBob {
-                tx_size_ctx: 0,
-                ctx: 2,
-            }),
-            2,
-        ),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::BrIdtx {
-                tx_size_ctx: 0,
-                ctx: 0,
-            }),
-            3,
-        ),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::BaseIdtx {
-                tx_size_ctx: 0,
-                ctx: 3,
-            }),
-            3,
-        ),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::BrIdtx {
-                tx_size_ctx: 0,
-                ctx: 5,
-            }),
-            3,
-        ),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::IdtxSign {
-                tx_size_ctx: 0,
-                ctx: 0,
-            }),
-            1,
-        ),
-    ];
-    for (selector, symbol) in selectors {
-        write_symbol(&mut tile, &mut encoder, selector, symbol);
+fn enc(
+    syms: &[(S, u8)],
+    tail: impl FnOnce(&mut TileCdfSubset, &mut SymbolEncoder),
+) -> (Vec<u8>, TileCdfSubset) {
+    let (mut t, mut e) = (new_tile(), SymbolEncoder::new());
+    for &(sel, sym) in syms {
+        write_symbol(&mut t, &mut e, sel, sym);
     }
-    encoder.write_unary(1, 5).unwrap();
-    encoder.write_literal(1, 1).unwrap();
-    write_symbol(
-        &mut tile,
-        &mut encoder,
-        TileCdfSelector::Coeff(CoeffCdfSelector::IdtxSign {
-            tx_size_ctx: 0,
-            ctx: 4,
-        }),
-        0,
-    );
-    encoder.write_unary(1, 5).unwrap();
-    encoder.write_literal(1, 1).unwrap();
-    (encoder.finish().unwrap().into_bytes(), tile)
+    tail(&mut t, &mut e);
+    (e.finish().unwrap().into_bytes(), t)
 }
-
-fn encode_start_only() -> Vec<u8> {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut encoder = SymbolEncoder::new();
-    write_symbol(
-        &mut tile,
-        &mut encoder,
-        TileCdfSelector::EobPt {
-            size: super::super::EobPtSize::Pt16,
-            eob_ctx: 0,
-        },
-        1,
-    );
-    encoder.finish().unwrap().into_bytes()
-}
-
-/// An `eob` of 1 whose level 6 coefficient has an overlong Golomb prefix.
-fn encode_overlong_remainder() -> Vec<u8> {
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut encoder = SymbolEncoder::new();
-    let selectors = [
-        (
-            TileCdfSelector::EobPt {
-                size: super::super::EobPtSize::Pt16,
-                eob_ctx: 0,
-            },
-            0,
-        ),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::BaseBob {
-                tx_size_ctx: 0,
-                ctx: 2,
-            }),
-            2,
-        ),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::BrIdtx {
-                tx_size_ctx: 0,
-                ctx: 0,
-            }),
-            3,
-        ),
-        (
-            TileCdfSelector::Coeff(CoeffCdfSelector::IdtxSign {
-                tx_size_ctx: 0,
-                ctx: 0,
-            }),
-            0,
-        ),
+fn assert_decodes_fsc_pair(st: &mut TileCoeffContextState) {
+    #[rustfmt::skip]
+    const SEQ: [(S, u8); 6] = [
+        (EOB16, 1), (S::Coeff(C::BaseBob { tx_size_ctx: 0, ctx: 2 }), 2),
+        (S::Coeff(C::BrIdtx { tx_size_ctx: 0, ctx: 0 }), 3),
+        (S::Coeff(C::BaseIdtx { tx_size_ctx: 0, ctx: 3 }), 3),
+        (S::Coeff(C::BrIdtx { tx_size_ctx: 0, ctx: 5 }), 3),
+        (S::Coeff(C::IdtxSign { tx_size_ctx: 0, ctx: 0 }), 1),
     ];
-    for (selector, symbol) in selectors {
-        write_symbol(&mut tile, &mut encoder, selector, symbol);
+    let (pay, exp_t) = enc(&SEQ, |t, e| {
+        e.write_unary(1, 5).unwrap();
+        e.write_literal(1, 1).unwrap();
+        write_symbol(t, e, SIGN4, 0);
+        e.write_unary(1, 5).unwrap();
+        e.write_literal(1, 1).unwrap();
+    });
+    let (mut t, mut quant, mut exp) = (new_tile(), [0; 16], [0; 16]);
+    (exp[11], exp[15]) = (-9, 9);
+    let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
+    let end = decode(st, &mut t, &mut syms, &mut quant).unwrap();
+    eqs! {
+        (end, quant, syms.symbol_count()) => (16, exp, 13);
+        (st.above_level(0).unwrap()[1], st.left_level(0).unwrap()[1], st.above_dc(0).unwrap()[1]) => (4, 4, 0);
     }
-    encoder.write_unary(5, 5).unwrap();
-    encoder.write_unary(21, 21).unwrap();
-    encoder.finish().unwrap().into_bytes()
+    ok! { t == exp_t; syms.finish().is_ok(); clear(st); }
 }
 
 #[test]
 fn fsc_block_reads_bob_idtx_br_sign_quant_and_commits() {
-    assert_decodes_fsc_pair(&mut context());
+    assert_decodes_fsc_pair(&mut ctx());
 }
-
-fn assert_decodes_fsc_pair(state: &mut TileCoeffContextState) {
-    let (payload, expected_tile) = encode_fsc_two_coefficients();
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
-    let mut quant = [0; 16];
-
-    let end = decode(state, &mut tile, &mut symbols, &mut quant).unwrap();
-
-    assert_eq!(end, 16);
-    let mut expected = [0; 16];
-    (expected[11], expected[15]) = (-9, 9);
-    assert_eq!(quant, expected);
-    assert_eq!(tile, expected_tile);
-    assert_eq!(symbols.symbol_count(), 13);
-    let finish = symbols.finish();
-    assert!(finish.is_ok(), "{finish:?}");
-    assert_eq!(state.above_level(0).unwrap()[1], 4);
-    assert_eq!(state.left_level(0).unwrap()[1], 4);
-    assert_eq!(state.above_dc(0).unwrap()[1], 0);
-    assert!(levels_are_zero(state));
-}
-
 #[test]
 fn fsc_block_overlong_remainder_fails_and_leaves_the_grid_and_context_clean() {
-    let payload = encode_overlong_remainder();
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
-    let mut state = context();
-    let before = state.clone();
-    let mut quant = [0; 16];
-
-    let result = decode(&mut state, &mut tile, &mut symbols, &mut quant);
-
-    assert!(matches!(
-        result,
-        Err(CoeffFscBranchError::ReadQuant(
-            CoeffReadQuantError::OverlongGolombPrefix { index: 0 }
-        ))
-    ));
-    for plane in 0..3 {
-        assert_eq!(
-            state.above_line(plane).unwrap(),
-            before.above_line(plane).unwrap()
-        );
-        assert_eq!(
-            state.left_line(plane).unwrap(),
-            before.left_line(plane).unwrap()
-        );
+    #[rustfmt::skip]
+    const SEQ: [(S, u8); 4] = [
+        (EOB16, 0), (S::Coeff(C::BaseBob { tx_size_ctx: 0, ctx: 2 }), 2),
+        (S::Coeff(C::BrIdtx { tx_size_ctx: 0, ctx: 0 }), 3),
+        (S::Coeff(C::IdtxSign { tx_size_ctx: 0, ctx: 0 }), 0),
+    ];
+    let (pay, _) = enc(&SEQ, |_, e| {
+        e.write_unary(5, 5).unwrap();
+        e.write_unary(21, 21).unwrap();
+    });
+    let (mut t, mut st, mut quant) = (new_tile(), ctx(), [0; 16]);
+    let before = st.clone();
+    let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
+    let res = decode(&mut st, &mut t, &mut syms, &mut quant);
+    ok! { matches!(res, Err(CoeffFscBranchError::ReadQuant(CoeffReadQuantError::OverlongGolombPrefix { index: 0 }))); }
+    for p in 0..3 {
+        eqs! { st.above_line(p).unwrap() => before.above_line(p).unwrap(); st.left_line(p).unwrap() => before.left_line(p).unwrap(); }
     }
-    assert!(levels_are_zero(&mut state));
-    assert_decodes_fsc_pair(&mut state);
+    assert!(clear(&mut st));
+    assert_decodes_fsc_pair(&mut st);
 }
-
 #[test]
 fn fsc_block_at_payload_end_decodes_without_panicking_and_cleans_the_grid() {
-    let payload = encode_start_only();
-    let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
-    let mut state = context();
-    let mut quant = [0; 16];
-
-    let _ = decode(&mut state, &mut tile, &mut symbols, &mut quant);
-
-    assert!(levels_are_zero(&mut state));
+    let (pay, _) = enc(&[(EOB16, 1)], |_, _| {});
+    let (mut t, mut st, mut quant) = (new_tile(), ctx(), [0; 16]);
+    let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
+    let _ = decode(&mut st, &mut t, &mut syms, &mut quant);
+    assert!(clear(&mut st));
 }

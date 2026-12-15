@@ -1165,6 +1165,10 @@ mod backend_tests {
     };
     use crate::math::round2_i32;
 
+    const WIDTH: usize = 32;
+    const ROWS: usize = 3;
+    const STRIDE: usize = 34;
+
     struct SmallTaps;
 
     impl TapPairs for SmallTaps {
@@ -1174,121 +1178,6 @@ mod backend_tests {
         super::by_lane_kernel!(SmallTaps, 3, 18);
         const RADIUS: usize = 1;
         const TAPS: &'static [(isize, isize)] = &[(0, 1), (1, 0), (1, 1), (-1, 1)];
-    }
-
-    #[test]
-    fn cell_order_and_lane_layout_match_scalar_across_backends() {
-        let backend = crate::test_backend();
-        let classes: [LaneClass; 4] = [
-            ([3, -2, 5, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 118),
-            ([-4, 7, -3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 124),
-            ([6, 1, -5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 116),
-            ([-2, -3, 8, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 124),
-        ];
-        let mut state = 0x1357_9bdf_2468_ace0u64;
-        let mut next = |limit: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % limit) as u16
-        };
-        for &(max_sample, use_u8) in &[(255u16, true), (255u16, false), (1023u16, false)] {
-            let (width, rows, stride) = (32usize, 3usize, 34usize);
-            let padded: Vec<Vec<u16>> = (0..rows + 2)
-                .map(|_| {
-                    (0..width + 2)
-                        .map(|_| next(u64::from(max_sample) + 1))
-                        .collect()
-                })
-                .collect();
-            let win16: Vec<&[u16]> = padded.iter().map(Vec::as_slice).collect();
-            let cell_map: [u8; 8] = [0, 1, 2, 3, 3, 0, 2, 1];
-            let cls = Classes::Cells {
-                cells: &cell_map,
-                table: &classes,
-            };
-            let mut out16 = vec![0u16; rows * stride];
-            assert!(filter_run::<SmallTaps, u16, u16, 3, 18>(
-                backend,
-                &win16,
-                rows,
-                (0, width),
-                cls,
-                (&mut out16, stride),
-                max_sample,
-            ));
-            let mut grp_out16 = vec![0u16; rows * stride];
-            assert!(filter_run_groups::<SmallTaps, u16, u16, 3, 18>(
-                backend,
-                &win16,
-                rows,
-                (0, width),
-                cls,
-                (&mut grp_out16, stride),
-                max_sample,
-            ));
-            assert_eq!(out16, grp_out16);
-            let group_w = run_weights::<SmallTaps>(
-                backend,
-                [&classes[3], &classes[0], &classes[2], &classes[1]],
-            );
-            let group_rows: [&[u16; 18]; 3] = [
-                padded[0][16..34].first_chunk::<18>().unwrap(),
-                padded[1][16..34].first_chunk::<18>().unwrap(),
-                padded[2][16..34].first_chunk::<18>().unwrap(),
-            ];
-            let mut direct16 = [0u16; 16];
-            filter16_store::<SmallTaps, u16, u16, 3, 18>(
-                backend,
-                &group_rows,
-                &group_w[..=SmallTaps::TAPS.len() / 2],
-                max_sample,
-                &mut direct16,
-            );
-            assert_eq!(&out16[16..32], &direct16);
-            let portable_w = pattern_weights::<SmallTaps>(
-                false,
-                [&classes[3], &classes[0], &classes[2], &classes[1]],
-            );
-            let port_vals = fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-                portable::<_, SmallTaps, u16, 3, 18>(
-                    simd,
-                    &group_rows,
-                    &portable_w[..=SmallTaps::TAPS.len() / 2],
-                    max_sample,
-                )
-            });
-            assert_eq!(&port_vals, &direct16);
-            if use_u8 {
-                let bytes: Vec<Vec<u8>> = padded
-                    .iter()
-                    .map(|row| row.iter().map(|&v| v as u8).collect())
-                    .collect();
-                let bwin: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
-                let mut bout = vec![0u8; rows * stride];
-                assert!(filter_run::<SmallTaps, u8, u8, 3, 18>(
-                    backend,
-                    &bwin,
-                    rows,
-                    (0, width),
-                    cls,
-                    (&mut bout, stride),
-                    max_sample,
-                ));
-                for r in 0..rows {
-                    for c in 0..width {
-                        assert_eq!(u16::from(bout[r * stride + c]), out16[r * stride + c]);
-                    }
-                }
-            }
-            for r in 0..rows {
-                for c in 0..width {
-                    let cl = &classes[usize::from(cell_map[c / 4])];
-                    let want = scalar(&padded, (r, c), cl, max_sample);
-                    assert_eq!(out16[r * stride + c], want, "({c}, {r})");
-                }
-            }
-        }
     }
 
     fn scalar(padded: &[Vec<u16>], (r, c): (usize, usize), cl: &LaneClass, max_sample: u16) -> u16 {
@@ -1302,90 +1191,184 @@ mod backend_tests {
         round2_i32(sum, 7).clamp(0, i32::from(max_sample)) as u16
     }
 
+    fn make_class(taps: [i16; 4], center: i16) -> LaneClass {
+        (
+            core::array::from_fn(|j| taps.get(j).copied().unwrap_or(0)),
+            center,
+        )
+    }
+
+    fn assert_matches_scalar<O: crate::ReconSample>(
+        out: &[O],
+        padded: &[Vec<u16>],
+        classes: &[LaneClass],
+        cell_map: Option<&[u8]>,
+        max_sample: u16,
+    ) {
+        for r in 0..ROWS {
+            for c in 0..WIDTH {
+                let cl = &classes[cell_map.map_or(0, |m| usize::from(m[c / 4]))];
+                assert_eq!(
+                    out[r * STRIDE + c].to_u16(),
+                    scalar(padded, (r, c), cl, max_sample)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cell_order_and_lane_layout_match_scalar_across_backends() {
+        let (backend, mut state) = (crate::test_backend(), 0x1357_9bdf_2468_ace0u64);
+        let classes: [LaneClass; 4] = [
+            make_class([3, -2, 5, -1], 118),
+            make_class([-4, 7, -3, 2], 124),
+            make_class([6, 1, -5, 4], 116),
+            make_class([-2, -3, 8, -1], 124),
+        ];
+        let cell_map: [u8; 8] = [0, 1, 2, 3, 3, 0, 2, 1];
+        for (max_sample, use_u8) in [(255u16, true), (255, false), (1023, false)] {
+            let padded: Vec<Vec<u16>> = (0..ROWS + 2)
+                .map(|_| {
+                    (0..WIDTH + 2)
+                        .map(|_| (crate::lcg_next(&mut state) % (u64::from(max_sample) + 1)) as u16)
+                        .collect()
+                })
+                .collect();
+            let win16: Vec<&[u16]> = padded.iter().map(Vec::as_slice).collect();
+            let cls = Classes::Cells {
+                cells: &cell_map,
+                table: &classes,
+            };
+            let (mut out16, mut grp_out16) = (vec![0u16; ROWS * STRIDE], vec![0u16; ROWS * STRIDE]);
+            assert!(filter_run::<SmallTaps, u16, u16, 3, 18>(
+                backend,
+                &win16,
+                ROWS,
+                (0, WIDTH),
+                cls,
+                (&mut out16, STRIDE),
+                max_sample
+            ));
+            assert!(filter_run_groups::<SmallTaps, u16, u16, 3, 18>(
+                backend,
+                &win16,
+                ROWS,
+                (0, WIDTH),
+                cls,
+                (&mut grp_out16, STRIDE),
+                max_sample
+            ));
+            assert_eq!(out16, grp_out16);
+            let group_cls = [&classes[3], &classes[0], &classes[2], &classes[1]];
+            let group_w = run_weights::<SmallTaps>(backend, group_cls);
+            let group_rows: [&[u16; 18]; 3] =
+                core::array::from_fn(|r| padded[r][16..34].first_chunk::<18>().unwrap());
+            let mut direct16 = [0u16; 16];
+            filter16_store::<SmallTaps, u16, u16, 3, 18>(
+                backend,
+                &group_rows,
+                &group_w[..=SmallTaps::TAPS.len() / 2],
+                max_sample,
+                &mut direct16,
+            );
+            assert_eq!(&out16[16..32], &direct16);
+            let portable_w = pattern_weights::<SmallTaps>(false, group_cls);
+            let port_vals = fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                portable::<_, SmallTaps, u16, 3, 18>(simd, &group_rows, &portable_w[..=SmallTaps::TAPS.len() / 2], max_sample)
+            });
+            assert_eq!(&port_vals, &direct16);
+            if use_u8 {
+                let bytes: Vec<Vec<u8>> = padded
+                    .iter()
+                    .map(|r| r.iter().map(|&v| v as u8).collect())
+                    .collect();
+                let bwin: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+                let mut bout = vec![0u8; ROWS * STRIDE];
+                assert!(filter_run::<SmallTaps, u8, u8, 3, 18>(
+                    backend,
+                    &bwin,
+                    ROWS,
+                    (0, WIDTH),
+                    cls,
+                    (&mut bout, STRIDE),
+                    max_sample
+                ));
+                assert_matches_scalar(&bout, &padded, &classes, Some(&cell_map), max_sample);
+            }
+            assert_matches_scalar(&out16, &padded, &classes, Some(&cell_map), max_sample);
+        }
+    }
+
     #[test]
     fn uniform_row_pairs_match_scalar_on_extreme_inputs() {
-        let backend = crate::test_backend();
-        let (width, rows, stride, max_sample) = (32usize, 3usize, 34usize, 1023u16);
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % 1024) as u16
-        };
+        let (backend, mut state, max_sample) =
+            (crate::test_backend(), 0x9e37_79b9_7f4a_7c15u64, 1023u16);
         let (max, min) = (i16::MAX, i16::MIN);
-        let taps = [[3, -2, 5, -1], [max; 4], [min; 4], [max, min, min, max]];
-        for (case, taps) in taps.into_iter().enumerate() {
-            let lanes = core::array::from_fn(|j| taps.get(j).copied().unwrap_or(0));
-            let class: LaneClass = (lanes, [118, max, min, 0][case]);
+        for (taps, center) in [
+            ([3, -2, 5, -1], 118),
+            ([max; 4], max),
+            ([min; 4], min),
+            ([max, min, min, max], 0),
+        ] {
+            let class = make_class(taps, center);
             for fill in [None, Some(0), Some(max_sample)] {
-                let padded: Vec<Vec<u16>> = (0..rows + 2)
+                let padded: Vec<Vec<u16>> = (0..ROWS + 2)
                     .map(|_| {
-                        (0..width + 2)
-                            .map(|_| fill.unwrap_or_else(&mut next))
+                        (0..WIDTH + 2)
+                            .map(|_| {
+                                fill.unwrap_or_else(|| (crate::lcg_next(&mut state) % 1024) as u16)
+                            })
                             .collect()
                     })
                     .collect();
                 let window: Vec<&[u16]> = padded.iter().map(Vec::as_slice).collect();
-                let mut out = vec![0u16; rows * stride];
+                let mut out = vec![0u16; ROWS * STRIDE];
                 assert!(filter_run::<SmallTaps, u16, u16, 3, 18>(
                     backend,
                     &window,
-                    rows,
-                    (0, width),
+                    ROWS,
+                    (0, WIDTH),
                     Classes::Uniform(&class),
-                    (&mut out, stride),
+                    (&mut out, STRIDE),
                     max_sample,
                 ));
-                for r in 0..rows {
-                    for c in 0..width {
-                        let want = scalar(&padded, (r, c), &class, max_sample);
-                        assert_eq!(out[r * stride + c], want, "case {case} {fill:?} ({c}, {r})");
-                    }
-                }
+                assert_matches_scalar(&out, &padded, &[class], None, max_sample);
             }
         }
     }
 
     #[test]
     fn byte_rows_match_scalar_at_the_narrow_sum_bound() {
-        let backend = crate::test_backend();
-        let (width, rows, stride) = (32usize, 3usize, 34usize);
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            [0, 255, (state >> 8) as u8][(state % 3) as usize]
-        };
+        let (backend, mut state) = (crate::test_backend(), 0x2545_f491_4f6c_dd1du64);
         for taps in [[64, -64, 64, -64], [-64, 64, -64, 64], [65, -65, 64, 64]] {
             for center in [i16::MAX, i16::MIN, 128] {
-                let lanes = core::array::from_fn(|j| taps.get(j).copied().unwrap_or(0));
-                let class: LaneClass = (lanes, center);
-                let bytes: Vec<Vec<u8>> = (0..rows + 2)
-                    .map(|_| (0..width + 2).map(|_| next()).collect())
+                let class = make_class(taps, center);
+                let bytes: Vec<Vec<u8>> = (0..ROWS + 2)
+                    .map(|_| {
+                        (0..WIDTH + 2)
+                            .map(|_| {
+                                let v = crate::lcg_next(&mut state);
+                                [0, 255, (v >> 8) as u8][(v % 3) as usize]
+                            })
+                            .collect()
+                    })
                     .collect();
                 let window: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
-                let mut out = vec![0u8; rows * stride];
+                let mut out = vec![0u8; ROWS * STRIDE];
                 assert!(filter_run::<SmallTaps, u8, u8, 3, 18>(
                     backend,
                     &window,
-                    rows,
-                    (0, width),
+                    ROWS,
+                    (0, WIDTH),
                     Classes::Uniform(&class),
-                    (&mut out, stride),
+                    (&mut out, STRIDE),
                     255,
                 ));
                 let padded: Vec<Vec<u16>> = bytes
                     .iter()
-                    .map(|row| row.iter().map(|&v| u16::from(v)).collect())
+                    .map(|r| r.iter().map(|&v| u16::from(v)).collect())
                     .collect();
-                for r in 0..rows {
-                    for c in 0..width {
-                        let want = scalar(&padded, (r, c), &class, 255);
-                        assert_eq!(u16::from(out[r * stride + c]), want, "{taps:?} ({c}, {r})");
-                    }
-                }
+                assert_matches_scalar(&out, &padded, &[class], None, 255);
             }
         }
     }

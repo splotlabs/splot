@@ -31,14 +31,6 @@ pub(crate) struct ValidateArgs {
     summary_only: bool,
 }
 
-/// Runs `splot validate`.
-///
-/// The input is streamed one temporal unit at a time (forward-only), so peak memory is bounded by the largest unit rather than the whole file; `-` reads from standard input.
-///
-/// Exit codes: `0` if conformant, `1` if validation errors exist (or, with `--strict`, any warnings), and `2` (via an `Err`) for I/O failures. The `--max-diagnostics` / `--summary-only` flags affect only presentation; the exit code always derives from the full report.
-///
-/// # Errors
-/// Returns an error if the input cannot be opened or read (including a temporal unit exceeding the reader's per-unit cap) or the report cannot be serialized.
 pub(crate) fn run(args: &ValidateArgs) -> Result<ExitCode> {
     let validator = Validator::new(args.strict);
     let report = if args.input.as_os_str() == "-" {
@@ -46,10 +38,10 @@ pub(crate) fn run(args: &ValidateArgs) -> Result<ExitCode> {
             .validate_reader(BufReader::new(io::stdin().lock()))
             .context("failed to validate standard input")?
     } else {
-        let file = File::open(&args.input)
+        let f = File::open(&args.input)
             .with_context(|| format!("failed to open input file: {}", args.input.display()))?;
         validator
-            .validate_reader(BufReader::new(file))
+            .validate_reader(BufReader::new(f))
             .with_context(|| format!("failed to validate input file: {}", args.input.display()))?
     };
     let acceptable = validator.is_acceptable(&report);
@@ -67,9 +59,5 @@ pub(crate) fn run(args: &ValidateArgs) -> Result<ExitCode> {
         report.write_text(&mut out, &render)?;
     }
     out.flush()?;
-    Ok(if acceptable {
-        ExitCode::from(0)
-    } else {
-        ExitCode::from(1)
-    })
+    Ok(ExitCode::from(u8::from(!acceptable)))
 }

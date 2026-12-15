@@ -4,100 +4,77 @@
 //! Edge helpers for current-frame workspaces.
 
 use super::CurrentFramePlane;
-use crate::{PlaneRect, ReconError, ReconSample, Result};
+use crate::{PlaneRect, ReconSample, Result, error::ovf};
 
-const CURRENT_FRAME_INTRA_EDGE_CAPACITY: usize = 64;
+const EDGE_CAP: usize = 64;
 
 /// Owned edge samples read from a current-frame workspace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CurrentFrameIntraEdges<T: ReconSample> {
-    left: [T; CURRENT_FRAME_INTRA_EDGE_CAPACITY],
+    left: [T; EDGE_CAP],
     left_len: usize,
-    above: [T; CURRENT_FRAME_INTRA_EDGE_CAPACITY],
+    above: [T; EDGE_CAP],
     above_len: usize,
 }
-
 impl<T: ReconSample> Default for CurrentFrameIntraEdges<T> {
     fn default() -> Self {
         Self {
-            left: [T::default(); CURRENT_FRAME_INTRA_EDGE_CAPACITY],
+            left: [T::default(); EDGE_CAP],
             left_len: 0,
-            above: [T::default(); CURRENT_FRAME_INTRA_EDGE_CAPACITY],
+            above: [T::default(); EDGE_CAP],
             above_len: 0,
         }
     }
 }
-
 impl<T: ReconSample> CurrentFrameIntraEdges<T> {
-    /// Returns left edge samples when they were inside workspace storage.
-    pub fn left_samples(&self) -> Option<&[T]> {
-        (self.left_len != 0).then(|| &self.left[..self.left_len])
-    }
-
-    /// Returns above edge samples when they were inside workspace storage.
-    pub fn above_samples(&self) -> Option<&[T]> {
-        (self.above_len != 0).then(|| &self.above[..self.above_len])
+    crate::pub_getters! {
+        "Returns left edge samples when they were inside workspace storage." fn left_samples(&self) -> Option<&[T]> => (self.left_len != 0).then(|| &self.left[..self.left_len]);
+        "Returns above edge samples when they were inside workspace storage." fn above_samples(&self) -> Option<&[T]> => (self.above_len != 0).then(|| &self.above[..self.above_len]);
     }
 }
 
 impl<T: ReconSample> CurrentFramePlane<T> {
     pub(super) fn dc_edges_for_rect_into(
         &self,
-        nominal: PlaneRect,
+        nom: PlaneRect,
         edges: &mut CurrentFrameIntraEdges<T>,
     ) -> Result<()> {
-        edges.left_len = 0;
-        edges.above_len = 0;
-        let rect = self.clamp_rect_to_storage(nominal)?;
-        self.dc_edge_samples(nominal, rect, false, &mut edges.left, &mut edges.left_len)?;
-        self.dc_edge_samples(nominal, rect, true, &mut edges.above, &mut edges.above_len)
-    }
-
-    fn dc_edge_samples(
-        &self,
-        nominal: PlaneRect,
-        rect: PlaneRect,
-        is_above: bool,
-        samples: &mut [T; CURRENT_FRAME_INTRA_EDGE_CAPACITY],
-        out_len: &mut usize,
-    ) -> Result<()> {
-        let available = if is_above {
-            nominal.y() > 0
-        } else {
-            nominal.x() > 0
-        };
-        if !available {
-            return Ok(());
-        }
-        let nominal_len = if is_above {
-            nominal.width()
-        } else {
-            nominal.height()
-        };
-        if nominal_len > CURRENT_FRAME_INTRA_EDGE_CAPACITY {
-            return Err(ReconError::ArithmeticOverflow {
-                context: "workspace intra edge inline capacity",
-            });
-        }
-        let actual_len = if is_above {
-            let range = self.row_range(rect.y() - 1, rect.x(), rect.width())?;
-            // splot-copy-ok: materialize bounded above-edge scratch for intra prediction
-            samples[..rect.width()].copy_from_slice(&self.samples[range]);
-            rect.width()
-        } else {
-            let row = self.band_row(rect.y(), rect.height())?;
-            let column = row * self.stride_samples() + rect.x() - 1;
-            let stride = self.stride_samples();
-            for (index, slot) in samples[..rect.height()].iter_mut().enumerate() {
-                *slot = self.samples[column + index * stride];
+        (edges.left_len, edges.above_len) = (0, 0);
+        let rc = self.clamp_rect_to_storage(nom)?;
+        for (above, out, out_len) in [
+            (false, &mut edges.left, &mut edges.left_len),
+            (true, &mut edges.above, &mut edges.above_len),
+        ] {
+            let (avail, nom_len) = if above {
+                (nom.y() > 0, nom.width())
+            } else {
+                (nom.x() > 0, nom.height())
+            };
+            if !avail {
+                continue;
             }
-            rect.height()
-        };
-        if actual_len < nominal_len {
-            let last = samples[actual_len - 1];
-            samples[actual_len..nominal_len].fill(last);
+            if nom_len > EDGE_CAP {
+                return Err(ovf("workspace intra edge inline capacity"));
+            }
+            let actual = if above {
+                let range = self.row_range(rc.y() - 1, rc.x(), rc.width())?;
+                // splot-copy-ok: materialize bounded above-edge scratch for intra prediction
+                out[..rc.width()].copy_from_slice(&self.samples[range]);
+                rc.width()
+            } else {
+                let st = self.stride_samples();
+                let col = self.band_row(rc.y(), rc.height())? * st + rc.x() - 1;
+                for (idx, slot) in out[..rc.height()].iter_mut().enumerate() {
+                    *slot = self.samples[col + idx * st];
+                }
+                rc.height()
+            };
+            if actual < nom_len {
+                let fill = out[actual - 1];
+                out[actual..nom_len].fill(fill);
+            }
+            *out_len = nom_len;
         }
-        *out_len = nominal_len;
         Ok(())
     }
 }

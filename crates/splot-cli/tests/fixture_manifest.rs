@@ -3,117 +3,67 @@
 
 //! Checks fixture manifest outcomes against the validator (XTASK-CHECK-FIXTURES).
 
-#![expect(clippy::expect_used)]
-
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use serde::Deserialize;
 use splot_validate::Validator;
-
-#[derive(Debug, Deserialize)]
-struct Manifest {
-    #[serde(default)]
-    fixture: Vec<FixtureEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct FixtureEntry {
-    name: String,
-    path: String,
-    expect: Expect,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum Expect {
-    Clean(CleanTag),
-    Diagnostics { diagnostics: Vec<String> },
-}
-
-#[derive(Debug, Deserialize)]
-enum CleanTag {
-    #[serde(rename = "clean")]
-    Clean,
-}
-
-fn fixtures_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .canonicalize()
-        .expect("tests/fixtures/ exists")
-}
 
 #[test]
 fn fixture_manifest_outcomes_match_validator() {
-    let root = fixtures_root();
-    let manifest_path = root.join("MANIFEST.toml");
-    let manifest_text = std::fs::read_to_string(&manifest_path).expect("read MANIFEST.toml");
-    let manifest: Manifest = toml::from_str(&manifest_text).expect("parse MANIFEST.toml");
-    assert!(
-        !manifest.fixture.is_empty(),
-        "MANIFEST.toml has no [[fixture]] entries"
-    );
-    let mut saw_clean = false;
-    let mut saw_diagnostics = false;
-    let validator = Validator::new(false);
-    let mut manifest_paths: BTreeSet<String> = BTreeSet::new();
-    for entry in &manifest.fixture {
-        manifest_paths.insert(entry.path.clone());
-        let file_path = root.join(&entry.path);
-        let read_msg = format!("read fixture {}", file_path.display());
-        let bytes = std::fs::read(&file_path).expect(&read_msg);
-        let report = validator.validate_bytes(&bytes);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .canonicalize()
+        .expect("fixtures dir");
+    let m: toml::Table =
+        toml::from_str(&std::fs::read_to_string(root.join("MANIFEST.toml")).expect("read"))
+            .expect("parse");
+    let fixtures = m["fixture"].as_array().expect("fixture array");
+    assert!(!fixtures.is_empty());
+    let (mut saw_clean, mut saw_diag, v, mut paths) =
+        (false, false, Validator::new(false), BTreeSet::new());
+    for entry in fixtures {
+        let (name, rel) = (
+            entry["name"].as_str().expect("name"),
+            entry["path"].as_str().expect("path"),
+        );
+        paths.insert(rel.to_owned());
+        let fp = root.join(rel);
+        let bytes = std::fs::read(&fp).unwrap_or_else(|e| panic!("read {}: {e}", fp.display()));
+        let report = v.validate_bytes(&bytes);
         let got: BTreeSet<&str> = report.errors().map(|d| d.rule_id.as_str()).collect();
-        match &entry.expect {
-            Expect::Clean(CleanTag::Clean) => {
-                saw_clean = true;
-                assert!(
-                    got.is_empty(),
-                    "fixture `{}` expected `clean` but the validator emitted error(s): {got:?}",
-                    entry.name
-                );
-            }
-            Expect::Diagnostics { diagnostics } => {
-                saw_diagnostics = true;
-                let want: BTreeSet<&str> = diagnostics.iter().map(String::as_str).collect();
-                assert!(
-                    !want.is_empty(),
-                    "fixture `{}` has an empty `diagnostics` set; use `expect = \"clean\"`",
-                    entry.name
-                );
-                assert_eq!(
-                    got, want,
-                    "fixture `{}` error rule ids mismatch: expected {want:?}, got {got:?}",
-                    entry.name
-                );
-            }
+        if entry["expect"].as_str() == Some("clean") {
+            saw_clean = true;
+            assert!(got.is_empty(), "`{name}` expected clean, got {got:?}");
+        } else {
+            saw_diag = true;
+            let want: BTreeSet<&str> = entry["expect"]["diagnostics"]
+                .as_array()
+                .expect("diagnostics")
+                .iter()
+                .map(|x| x.as_str().expect("id"))
+                .collect();
+            assert!(
+                !want.is_empty() && got == want,
+                "`{name}` want {want:?}, got {got:?}"
+            );
         }
     }
-    assert!(saw_clean, "manifest exercises no `clean` fixture");
-    assert!(
-        saw_diagnostics,
-        "manifest exercises no `diagnostics` fixture; the diagnostics arm would be vacuous"
-    );
-    let mut orphans = Vec::new();
-    for entry in std::fs::read_dir(&root)
-        .expect("read tests/fixtures/")
+    assert!(saw_clean && saw_diag);
+    let orphans: Vec<_> = std::fs::read_dir(&root)
+        .expect("read fixtures")
         .flatten()
-    {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("av2") {
-            let name = path
-                .file_name()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("av2"))
+        .map(|p| {
+            p.file_name()
                 .and_then(|n| n.to_str())
-                .expect("fixture file name is UTF-8")
-                .to_owned();
-            if !manifest_paths.contains(&name) {
-                orphans.push(name);
-            }
-        }
-    }
+                .expect("utf8")
+                .to_owned()
+        })
+        .filter(|n| !paths.contains(n))
+        .collect();
     assert!(
         orphans.is_empty(),
-        "committed fixture(s) missing from MANIFEST.toml: {orphans:?}"
+        "fixtures missing from MANIFEST.toml: {orphans:?}"
     );
 }

@@ -7,1162 +7,408 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_decode::block_evidence::{
-    BlockEvidenceData, BlockEvidenceKind, BlockEvidenceRecord, BlockEvidenceReport,
-    BlockEvidenceRequest, BlockEvidenceStatus, BlockEvidenceTree, BlockInterMode,
-    BlockLumaPrediction, BlockMotion, BlockMotionPrecision, BlockPartition, BlockPrediction,
-    BlockReference, BlockTransformId, CompoundMode, InterMode, IntraMode, MotionVector,
+    BlockEntropyEvidence, BlockEntropyScope as EntScope, BlockEvidenceData as Data,
+    BlockEvidenceFacts as BlockFacts, BlockEvidenceId as BlkId, BlockEvidenceKind as Kind,
+    BlockEvidenceRecord, BlockEvidenceReport, BlockEvidenceRequest, BlockEvidenceRequest as Req,
+    BlockEvidenceStatus, BlockEvidenceStatus as St, BlockEvidenceTree as Tree, BlockInterMode,
+    BlockInterPrediction, BlockIntraPrediction, BlockLumaPrediction, BlockMotion,
+    BlockMotionPrecision, BlockPartition, BlockPrediction as Pred, BlockReference,
+    BlockTransformId, CompoundMode, DecodeStage as Stage, EntropyCoding, EntropyState,
+    EntropySymbol, InterMode, IntraMode, MotionVector, StageEvidenceStatus as StEv,
 };
 use splot_decode::{
-    DataProps, DecodeError, Decoder, DecoderSettings, FrameDelay, Picture, SendStatus, ThreadCount,
+    DataProps, DecodeError, Decoder, DecoderSettings, FrameDelay, Picture, PictureSamples,
+    SendStatus, ThreadCount,
 };
 use splot_recon::{PixelFormat, PlaneId, PlaneRect};
 
-const TILES: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-2tile-zone1-edge-128x64-q192.ivf");
-const MRL: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/valid/syn-mrl-padded-444-67x67-10bit-q120.ivf"
-);
-const SDP: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/valid/syn-lossless-sdp-nondc-luma-d67-chroma-follow-intra-64x64.ivf"
-);
-const SUBPEL: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-2frame-subpel-inter-64x64.ivf");
-const SAME_REFERENCE: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/valid/syn-2frame-sameref-compound-64x32-10bit-q150.ivf"
-);
-const COPY: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/valid/syn-intrabc-bottom-edge-320x180-q180.ivf"
-);
-const BRIDGE: &[u8] =
-    include_bytes!("../../../tests/conformance/vectors/valid/syn-bridge-celu-64x64.ivf");
-const FILTERS: &[u8] = include_bytes!(
-    "../../../tests/conformance/vectors/valid/syn-3frame-padded-filters-422-134x69-10bit-q150.ivf"
-);
-
-fn rect(x: usize, y: usize, width: usize, height: usize) -> PlaneRect {
-    PlaneRect::new(x, y, width, height).unwrap()
-}
-
-fn settings(threads: usize) -> DecoderSettings {
-    DecoderSettings::default()
-        .with_threads(ThreadCount::from(threads))
-        .with_frame_delay(FrameDelay::from(threads))
-}
-
-fn decode(decoder: &mut Decoder, fixture: &[u8]) -> Result<Vec<Picture>, DecodeError> {
-    let mut reader = TemporalUnitReader::new(fixture);
-    let mut pictures = Vec::new();
-    while let Some(unit) = reader.next_temporal_unit().unwrap() {
-        let props = DataProps::default().with_user_data(17 + unit.index as u64);
-        while decoder.send_data(unit.bytes, props)? == SendStatus::Full {
-            if let Some(picture) = decoder.get_picture()? {
-                pictures.push(picture);
-            }
-        }
-    }
-    decoder.drain();
-    while let Some(picture) = decoder.get_picture()? {
-        pictures.push(picture);
-    }
-    Ok(pictures)
-}
-
-fn capture(
-    fixture: &[u8],
-    threads: usize,
-    request: BlockEvidenceRequest,
-) -> (BlockEvidenceReport, Vec<Picture>) {
-    let (mut decoder, capture) =
-        Decoder::new_with_block_evidence(settings(threads), request).unwrap();
-    assert!(!capture.is_finished());
-    assert!(capture.take().is_none());
-    let pictures = decode(&mut decoder, fixture).unwrap();
-    assert!(capture.is_finished());
-    let report = capture.take().unwrap();
-    assert!(capture.take().is_none());
-    (report, pictures)
-}
-
-fn picture_hashes(pictures: &[Picture]) -> Vec<String> {
-    pictures
-        .iter()
-        .map(|picture| common::picture_digest(picture.decoded_frame().unwrap()))
-        .collect()
-}
-
-#[test]
-fn partition_evidence_preserves_tile_indices_and_parent_rectangles() {
-    for threads in [1, 4] {
-        let (report, _) = capture(
-            TILES,
-            threads,
-            BlockEvidenceRequest::new(|_| true, None, 4, usize::MAX)
-                .with_kind(BlockEvidenceKind::Partitions),
-        );
-        assert_eq!(report.status, BlockEvidenceStatus::Complete);
-        let mut records = report.records;
-        records.sort_by_key(|record| {
-            let coded = record.id.coded;
-            (
-                record.id.tile,
-                coded.y(),
-                core::cmp::Reverse(coded.height()),
-            )
-        });
-        assert_eq!(records.len(), 4);
-        for (record, (tile, coded, parent, partition)) in records.iter().zip([
-            (0, rect(0, 0, 64, 64), None, BlockPartition::None),
-            (1, rect(64, 0, 64, 64), None, BlockPartition::Horz),
-            (
-                1,
-                rect(64, 0, 64, 32),
-                Some(records[1].id),
-                BlockPartition::None,
-            ),
-            (
-                1,
-                rect(64, 32, 64, 32),
-                Some(records[1].id),
-                BlockPartition::None,
-            ),
-        ]) {
-            assert_eq!(record.id.tile, tile);
-            assert_eq!(record.id.tree, BlockEvidenceTree::Shared);
-            assert_eq!(record.id.coded, coded);
-            assert_eq!(record.visible, Some(coded));
-            assert_eq!(record.parent, parent);
-            assert_eq!(record.data, BlockEvidenceData::Partition(partition));
-        }
-    }
-}
-
-#[test]
-fn region_and_budgets_limit_records_without_changing_output() {
-    let mut ordinary = Decoder::new(settings(1)).unwrap();
-    let expected = picture_hashes(&decode(&mut ordinary, TILES).unwrap());
-    let record_size = size_of::<BlockEvidenceRecord>();
-    for (region, events, bytes, status, count) in [
-        (
-            rect(64, 31, 1, 2),
-            2,
-            2 * record_size,
-            BlockEvidenceStatus::Complete,
-            2,
-        ),
-        (
-            rect(64, 31, 1, 2),
-            1,
-            2 * record_size,
-            BlockEvidenceStatus::Truncated,
-            1,
-        ),
-        (
-            rect(64, 31, 1, 2),
-            2,
-            2 * record_size - 1,
-            BlockEvidenceStatus::Truncated,
-            1,
-        ),
-        (rect(64, 31, 1, 2), 2, 0, BlockEvidenceStatus::Truncated, 0),
-        (
-            rect(64, 31, 1, 2),
-            0,
-            2 * record_size,
-            BlockEvidenceStatus::Truncated,
-            0,
-        ),
-        (rect(128, 0, 1, 1), 0, 0, BlockEvidenceStatus::Complete, 0),
-    ] {
-        let (report, pictures) = capture(
-            TILES,
-            1,
-            BlockEvidenceRequest::new(|_| true, Some(region), events, bytes)
-                .with_kind(BlockEvidenceKind::Blocks),
-        );
-        assert_eq!(report.status, status);
-        assert_eq!(report.records.len(), count);
-        assert!(report.records.capacity() <= bytes / record_size);
-        for (record, y) in report.records.iter().zip([0, 32]) {
-            assert_eq!(record.id.tile, 1);
-            assert_eq!(record.id.coded, rect(64, y, 64, 32));
-            assert_eq!(record.visible, Some(record.id.coded));
-            assert_eq!(record.parent.unwrap().coded, rect(64, 0, 64, 64));
-            assert!(matches!(
-                record.data,
-                BlockEvidenceData::Block(facts) if facts.qindex == 192 && facts.segment_id == 0
-            ));
-        }
-        assert_eq!(picture_hashes(&pictures), expected);
-    }
-}
-
-#[test]
-fn separate_plane_trees_keep_distinct_block_identities() {
-    let (report, _) = capture(
-        SDP,
-        1,
-        BlockEvidenceRequest::new(|_| true, None, 2, usize::MAX)
-            .with_kind(BlockEvidenceKind::Blocks),
-    );
-    assert_eq!(report.status, BlockEvidenceStatus::Complete);
-    assert_eq!(report.records.len(), 2);
-    let luma = &report.records[0];
-    let chroma = &report.records[1];
-    assert_eq!(luma.id.coded, rect(0, 0, 64, 64));
-    assert_eq!(chroma.id.coded, luma.id.coded);
-    assert_eq!(luma.id.tree, BlockEvidenceTree::Luma);
-    assert_eq!(chroma.id.tree, BlockEvidenceTree::Chroma);
-    assert_ne!(chroma.id, luma.id);
-    assert!(matches!(
-        luma.data,
-        BlockEvidenceData::Block(facts) if facts.qindex == 0
-            && matches!(facts.prediction, BlockPrediction::Intra(pred)
-                if pred.chroma.is_none()
-                    && matches!(pred.luma, Some(BlockLumaPrediction::Mode { mode: IntraMode::D67, .. })))
-    ));
-    assert!(matches!(
-        chroma.data,
-        BlockEvidenceData::Block(facts) if facts.qindex == 0
-            && matches!(facts.prediction, BlockPrediction::Intra(pred)
-                if pred.chroma.is_some() && pred.luma.is_none())
-    ));
-}
-
-#[test]
-fn padded_444_block_preserves_visible_geometry_and_reference_line() {
-    let (report, pictures) = capture(
-        MRL,
-        1,
-        BlockEvidenceRequest::new(|_| true, Some(rect(32, 66, 1, 1)), 1, usize::MAX)
-            .with_kind(BlockEvidenceKind::Blocks),
-    );
-    assert_eq!(report.status, BlockEvidenceStatus::Complete);
-    assert_eq!(pictures[0].pixel_format(), PixelFormat::Yuv444);
-    assert_eq!((pictures[0].width(), pictures[0].height()), (67, 67));
-    assert_eq!(report.records.len(), 1);
-    let record = report.records[0];
-    assert_eq!(record.id.coded, rect(32, 64, 16, 8));
-    assert_eq!(record.visible, Some(rect(32, 64, 16, 3)));
-    assert_eq!(record.parent.unwrap().coded, rect(32, 64, 16, 16));
-    assert!(matches!(
-        record.data,
-        BlockEvidenceData::Block(facts) if facts.qindex == 168
-            && facts.segment_id == 0 && facts.has_chroma
-            && matches!(facts.prediction, BlockPrediction::Intra(pred)
-                if matches!(pred.luma, Some(BlockLumaPrediction::Mode {
-                    mode: IntraMode::D203, direction: Some(direction), dpcm: None, ..
-                }) if direction.angle_delta == 2 && direction.reference_line == 1))
-    ));
-}
-
-#[test]
-fn capture_selects_the_coded_obu_and_reports_resolved_subpel_motion() {
-    for threads in [1, 4] {
-        let (report, pictures) = capture(
-            SUBPEL,
-            threads,
-            BlockEvidenceRequest::new(
-                |coded| coded.user_data == 18 && coded.offset.get() == 3,
-                None,
-                2,
-                usize::MAX,
-            )
-            .with_kind(BlockEvidenceKind::Blocks),
-        );
-        assert_eq!(report.status, BlockEvidenceStatus::Complete);
-        assert_eq!(pictures.len(), 2);
-        let frame = report.frame.unwrap();
-        let picture = &pictures[1];
-        assert_eq!(frame.provenance, picture.provenance());
-        assert_eq!(frame.provenance.sequence_header.user_data, 17);
-        assert_eq!(frame.provenance.sequence_header.offset.get(), 3);
-        assert_eq!(frame.extended_layer_id, picture.extended_layer_id());
-        assert_eq!(frame.embedded_layer_id, picture.embedded_layer_id());
-        assert_eq!(frame.temporal_layer_id, picture.temporal_layer_id());
-        assert_eq!(report.records.len(), 2);
-        let block = report.records[0];
-        let motion = report.records[1];
-        assert_eq!(block.id.coded, rect(0, 0, 64, 64));
-        assert_eq!(motion.id, block.id);
-        assert!(matches!(
-            block.data,
-            BlockEvidenceData::Block(facts) if facts.qindex == 119
-                && matches!(facts.prediction, BlockPrediction::Inter(pred)
-                    if pred.mode == BlockInterMode::Single(InterMode::New)
-                        && pred.precision == Some(BlockMotionPrecision::EighthPel)
-                        && matches!(pred.references, [
-                            Some(BlockReference::Frame { list_index: 0, slot: 0, scaled: Some(false), .. }), None,
-                        ]))
-        ));
-        assert!(matches!(
-            motion.data,
-            BlockEvidenceData::Motion(BlockMotion::Inter(motion))
-                if motion.vectors == [Some(MotionVector { row: 0, col: -4 }), None]
-        ));
-    }
-}
-
-#[test]
-fn frame_range_preserves_coded_order_and_shares_budgets() {
-    let record_size = size_of::<BlockEvidenceRecord>();
-    for (events, bytes, final_count, final_status) in [
-        (3, 3 * record_size, 2, BlockEvidenceStatus::Complete),
-        (2, 3 * record_size, 1, BlockEvidenceStatus::Truncated),
-        (3, 3 * record_size - 1, 1, BlockEvidenceStatus::Truncated),
-    ] {
-        let request = BlockEvidenceRequest::new(|_| true, None, events, bytes)
-            .with_kind(BlockEvidenceKind::Blocks)
-            .with_frame_limit(NonZeroUsize::new(2).unwrap());
-        let (mut decoder, capture) =
-            Decoder::new_with_block_evidence(settings(4), request).unwrap();
-        let pictures = decode(&mut decoder, SUBPEL).unwrap();
-        assert!(capture.is_finished());
-        let first = capture.take().unwrap();
-        let second = capture.take().unwrap();
-        assert!(capture.take().is_none());
-        assert_eq!(pictures.len(), 2);
-        assert_eq!(first.status, BlockEvidenceStatus::Complete);
-        assert_eq!(second.status, final_status);
-        assert_eq!(first.records.len(), 1);
-        assert_eq!(second.records.len(), final_count);
-        let first_frame = first.frame.unwrap().provenance;
-        let second_frame = second.frame.unwrap().provenance;
-        assert_eq!(first_frame, pictures[0].provenance());
-        assert_eq!(second_frame, pictures[1].provenance());
-        assert_eq!(
-            (first_frame.coded.user_data, first_frame.coded.offset.get()),
-            (17, 26)
-        );
-        assert_eq!(
-            (
-                second_frame.coded.user_data,
-                second_frame.coded.offset.get()
-            ),
-            (18, 3)
-        );
-        assert!(first.records.capacity() + second.records.capacity() <= bytes / record_size);
-    }
-}
-
-#[test]
-fn compound_motion_preserves_both_vectors_for_one_reference() {
-    let (report, _) = capture(
-        SAME_REFERENCE,
-        1,
-        BlockEvidenceRequest::new(
-            |coded| coded.user_data == 18,
-            Some(rect(0, 0, 1, 1)),
-            2,
-            usize::MAX,
-        )
-        .with_kind(BlockEvidenceKind::Blocks),
-    );
-    assert_eq!(report.status, BlockEvidenceStatus::Complete);
-    assert_eq!(report.records.len(), 2);
-    let block = report.records[0];
-    let motion = report.records[1];
-    assert_eq!(block.id.coded, rect(0, 0, 64, 16));
-    assert_eq!(motion.id, block.id);
-    assert!(matches!(
-        block.data,
-        BlockEvidenceData::Block(facts) if facts.qindex == 198
-            && matches!(facts.prediction, BlockPrediction::Inter(pred)
-                if pred.mode == BlockInterMode::Compound(CompoundMode::NewNew)
-                    && pred.precision == Some(BlockMotionPrecision::QuarterPel)
-                    && pred.references.iter().all(|reference| matches!(reference,
-                        Some(BlockReference::Frame { list_index: 0, slot: 0, .. }))))
-    ));
-    assert!(matches!(
-        motion.data,
-        BlockEvidenceData::Motion(BlockMotion::Inter(motion))
-            if motion.vectors == [
-                Some(MotionVector { row: 0, col: 32 }),
-                Some(MotionVector { row: 0, col: -128 }),
-            ]
-    ));
-}
-
-#[test]
-fn intrabc_motion_reports_the_source_for_a_padded_block() {
-    let (report, _) = capture(
-        COPY,
-        1,
-        BlockEvidenceRequest::new(|_| true, Some(rect(0, 179, 1, 1)), 8, usize::MAX)
-            .with_kind(BlockEvidenceKind::Blocks),
-    );
-    assert_eq!(report.status, BlockEvidenceStatus::Complete);
-    let record = report
-        .records
-        .iter()
-        .find(|record| {
-            record.id.coded == rect(0, 160, 32, 32)
-                && matches!(
-                    record.data,
-                    BlockEvidenceData::Motion(BlockMotion::IntraBlockCopy(_))
-                )
-        })
-        .unwrap();
-    assert_eq!(record.visible, Some(rect(0, 160, 32, 20)));
-    let coded_luma_height = 184;
-    assert!(
-        matches!(
-            record.data,
-            BlockEvidenceData::Motion(BlockMotion::IntraBlockCopy(copy))
-                if copy.vector == (MotionVector { row: -512, col: 0 })
-                    && copy.source == Some(rect(0, 96, 32, coded_luma_height - 160))
-        ),
-        "{:?}",
-        record.data
-    );
-    assert!(report.records.iter().any(|block| block.id == record.id
-        && matches!(block.data, BlockEvidenceData::Block(facts)
-            if facts.qindex == 51 && facts.prediction == BlockPrediction::IntraBlockCopy)));
-}
-
-#[test]
-fn cancellation_between_frames_preserves_the_first_report_and_the_output() {
-    let mut ordinary = Decoder::new(settings(1)).unwrap();
-    let expected = picture_hashes(&decode(&mut ordinary, SUBPEL).unwrap());
-    let stop = Arc::new(AtomicBool::new(false));
-    let cancelled = Arc::clone(&stop);
-    let request = BlockEvidenceRequest::new(|_| true, None, 3, usize::MAX)
-        .with_kind(BlockEvidenceKind::Blocks)
-        .with_frame_limit(NonZeroUsize::new(2).unwrap())
-        .with_cancellation(move || cancelled.load(Ordering::Relaxed));
-    let (mut decoder, capture) = Decoder::new_with_block_evidence(settings(1), request).unwrap();
-    let mut reader = TemporalUnitReader::new(SUBPEL);
-    let key = reader.next_temporal_unit().unwrap().unwrap();
-    let key_props = DataProps::default().with_user_data(17);
-    assert_eq!(
-        decoder.send_data(key.bytes, key_props).unwrap(),
-        SendStatus::Accepted
-    );
-    let first = decoder.wait_picture().unwrap().unwrap();
-    assert!(decoder.wait_picture().unwrap().is_none());
-    assert!(!capture.is_finished());
-    stop.store(true, Ordering::Relaxed);
-    let inter = reader.next_temporal_unit().unwrap().unwrap();
-    let inter_props = DataProps::default().with_user_data(18);
-    assert_eq!(
-        decoder.send_data(inter.bytes, inter_props).unwrap(),
-        SendStatus::Accepted
-    );
-    decoder.drain();
-    let second = decoder.get_picture().unwrap().unwrap();
-    assert!(decoder.get_picture().unwrap().is_none());
-    assert_eq!(picture_hashes(&[first, second]), expected);
-    assert!(capture.is_finished());
-    let first = capture.take().unwrap();
-    assert_eq!(first.status, BlockEvidenceStatus::Complete);
-    assert_eq!(first.records.len(), 1);
-    let second = capture.take().unwrap();
-    assert_eq!(second.status, BlockEvidenceStatus::Cancelled);
-    assert!(second.records.is_empty());
-    assert!(capture.take().is_none());
-}
-
-#[test]
-fn a_flush_ends_capture_before_the_next_session() {
-    let (mut decoder, capture) = Decoder::new_with_block_evidence(
-        settings(4),
-        BlockEvidenceRequest::new(|coded| coded.user_data == 18, None, 8, usize::MAX),
-    )
-    .unwrap();
-    let mut reader = TemporalUnitReader::new(SUBPEL);
-    let unit = reader.next_temporal_unit().unwrap().unwrap();
-    assert_eq!(
-        decoder
-            .send_data(unit.bytes, DataProps::default().with_user_data(17))
-            .unwrap(),
-        SendStatus::Accepted
-    );
-    assert!(!capture.is_finished());
-    decoder.flush();
-    assert!(capture.is_finished());
-    let report = capture.take().unwrap();
-    assert_eq!(report.status, BlockEvidenceStatus::FrameNotFound);
-    assert!(report.frame.is_none());
-    assert!(report.records.is_empty());
-    assert_eq!(decode(&mut decoder, SUBPEL).unwrap().len(), 2);
-    assert!(capture.take().is_none());
-}
-
-#[test]
-fn capture_distinguishes_absent_frames_and_frames_without_a_block_walk() {
-    for (offset, status) in [
-        (40, BlockEvidenceStatus::FrameNotFound),
-        (41, BlockEvidenceStatus::Unavailable),
-    ] {
-        let (report, pictures) = capture(
-            BRIDGE,
-            4,
-            BlockEvidenceRequest::new(
-                move |coded| coded.offset.get() == offset,
-                None,
-                8,
-                usize::MAX,
-            ),
-        );
-        assert_eq!(pictures.len(), 2);
-        assert_eq!(report.status, status);
-        assert_eq!(
-            report
-                .frame
-                .map(|frame| frame.provenance.coded.offset.get()),
-            (status == BlockEvidenceStatus::Unavailable).then_some(41)
-        );
-        assert!(report.records.is_empty());
-    }
-}
-
-#[test]
-fn capture_uses_coded_locations_for_hidden_and_show_existing_frames() {
-    let hidden = include_bytes!(
-        "../../../tests/conformance/vectors/valid/syn-hidden-clk-ras-initial-tu-64x64.ivf"
-    );
-    let (report, pictures) = capture(
-        hidden,
-        4,
-        BlockEvidenceRequest::new(|coded| coded.offset.get() == 27, None, 32, usize::MAX),
-    );
-    assert_eq!(report.status, BlockEvidenceStatus::Complete);
-    assert!(!report.records.is_empty());
-    let coded = report.frame.unwrap().provenance.coded;
-    assert_eq!((coded.user_data, coded.offset.get()), (17, 27));
-    assert_eq!(pictures.len(), 1);
-    assert_ne!(pictures[0].provenance().coded, coded);
-    let repeated =
-        include_bytes!("../../../tests/conformance/vectors/valid/syn-frame-sef-families-64x64.ivf");
-    let (report, _) = capture(
-        repeated,
-        4,
-        BlockEvidenceRequest::new(
-            |coded| coded.user_data == 18 && coded.offset.get() == 54,
-            None,
-            32,
-            usize::MAX,
-        ),
-    );
-    assert_eq!(report.status, BlockEvidenceStatus::FrameNotFound);
-    assert!(report.records.is_empty());
-}
-
-#[test]
-fn failed_decode_finishes_a_pending_capture() {
-    let (mut decoder, capture) = Decoder::new_with_block_evidence(
-        settings(1),
-        BlockEvidenceRequest::new(|_| true, None, 8, usize::MAX),
-    )
-    .unwrap();
-    assert_eq!(
-        decoder
-            .send_data(&[0x01, 0x08, 0x05, 0x10], DataProps::default())
-            .unwrap(),
-        SendStatus::Accepted
-    );
-    decoder.drain();
-    assert!(decoder.get_picture().is_err());
-    assert!(capture.is_finished());
-    let report = capture.take().unwrap();
-    assert_eq!(report.status, BlockEvidenceStatus::DecodeFailed);
-    assert!(report.frame.is_none());
-    assert!(report.records.is_empty());
-}
-
-#[test]
-fn tile_decode_failure_preserves_the_selected_identity() {
-    let mut reader = TemporalUnitReader::new(TILES);
-    let unit = reader.next_temporal_unit().unwrap().unwrap();
-    let obu_header_offset = 16;
-    let first_tile_end = 28;
-    let mut damaged = unit.bytes[..first_tile_end].to_vec();
-    damaged[obu_header_offset - 1] = u8::try_from(first_tile_end - obu_header_offset).unwrap();
-    let (mut decoder, capture) = Decoder::new_with_block_evidence(
-        settings(1),
-        BlockEvidenceRequest::new(|coded| coded.offset.get() == 16, None, 8, usize::MAX),
-    )
-    .unwrap();
-    assert_eq!(
-        decoder
-            .send_data(&damaged, DataProps::default().with_user_data(17))
-            .unwrap(),
-        SendStatus::Accepted
-    );
-    decoder.drain();
-    assert!(matches!(
-        decoder.get_picture(),
-        Err(DecodeError::MalformedSource { .. })
-    ));
-    let report = capture.take().unwrap();
-    assert_eq!(report.status, BlockEvidenceStatus::DecodeFailed);
-    let coded = report.frame.unwrap().provenance.coded;
-    assert_eq!((coded.user_data, coded.offset.get()), (17, 16));
-}
-
-#[test]
-fn stage_samples_match_avm_and_preserve_output() {
-    use splot_decode::block_evidence::{DecodeStage, StageEvidenceStatus};
-    use splot_recon::PlaneId;
-    const EIGHT: &[u8] = include_bytes!(
-        "../../../tests/conformance/vectors/valid/syn-2sb-deblock-intra-128x64-q100.ivf"
-    );
-    const TEN: &[u8] = include_bytes!(
-        "../../../tests/conformance/vectors/valid/syn-3frame-padded-filters-422-134x69-10bit-q150.ivf"
-    );
-    const GDF: &[u8] = include_bytes!(
-        "../../../tests/conformance/vectors/valid/syn-gdf-xtile-lr-512x256-q190.ivf"
-    );
-    use DecodeStage::{
-        Ccso, Cdef, Deblock, Gdf, Prediction, Reconstruction, Reference, Residual, Restoration,
+macro_rules! fx {
+    ($n:literal) => {
+        include_bytes!(concat!("../../../tests/conformance/vectors/valid/", $n))
     };
-    let eight: &[(DecodeStage, i32)] = &[
-        (Prediction, 128),
-        (Residual, -54),
-        (Reconstruction, 74),
-        (Deblock, 73),
-        (Reference, 73),
-    ];
-    let ten: &[(DecodeStage, i32)] = &[
-        (Prediction, 375),
-        (Residual, 622),
-        (Reconstruction, 997),
-        (Deblock, 935),
-        (Cdef, 916),
-        (Ccso, 895),
-        (Restoration, 901),
-        (Reference, 901),
-    ];
-    let eight_clip: &[(DecodeStage, i32)] =
-        &[(Prediction, 225), (Residual, 33), (Reconstruction, 255)];
-    let ten_clip: &[(DecodeStage, i32)] =
-        &[(Prediction, 882), (Residual, 156), (Reconstruction, 1023)];
-    let gdf: &[(DecodeStage, i32)] = &[
-        (Deblock, 248),
-        (Cdef, 248),
-        (Ccso, 248),
-        (Restoration, 248),
-        (Gdf, 249),
-        (Reference, 249),
-    ];
-    let gdf_skipped: &[DecodeStage] = &[Ccso, Restoration];
-    for (fixture, index, region, golden, skipped) in [
-        (EIGHT, 0, rect(4, 31, 1, 1), eight, &[][..]),
-        (TEN, 1, rect(127, 50, 1, 1), ten, &[][..]),
-        (GDF, 0, rect(145, 42, 1, 1), eight_clip, &[][..]),
-        (GDF, 0, rect(503, 42, 1, 1), gdf, gdf_skipped),
-        (TEN, 1, rect(31, 20, 1, 1), ten_clip, &[][..]),
-    ] {
-        for threads in [1, 4] {
-            let mut normal = Decoder::new(settings(threads)).unwrap();
-            let original = decode(&mut normal, fixture).unwrap();
-            let coded = original[index].provenance().coded;
-            let (report, inspected) = capture(
-                fixture,
-                threads,
-                BlockEvidenceRequest::new(move |location| location == coded, None, 0, 4096)
-                    .with_stage_samples(PlaneId::Y, region),
-            );
-            assert_eq!(picture_hashes(&original), picture_hashes(&inspected));
-            assert_eq!(report.status, BlockEvidenceStatus::Complete);
-            for &(stage, sample) in golden {
-                let actual = report
-                    .stages
-                    .iter()
-                    .find(|record| record.stage == stage)
-                    .unwrap();
-                let expected = if skipped.contains(&stage) {
-                    StageEvidenceStatus::Skipped
-                } else {
-                    StageEvidenceStatus::Applied
-                };
-                assert_eq!(actual.status, expected, "{stage:?} at {region:?}");
-                assert_eq!(actual.region, Some(region), "{stage:?}");
-                assert_eq!(actual.samples, [sample], "{stage:?}");
+}
+macro_rules! helpers { ($($item:item)*) => { $($item)* }; }
+macro_rules! test_fns { ($(fn $n:ident() $b:block)*) => { $(#[test] fn $n() $b)* }; }
+
+const TILES: &[u8] = fx!("syn-2tile-zone1-edge-128x64-q192.ivf");
+const MRL: &[u8] = fx!("syn-mrl-padded-444-67x67-10bit-q120.ivf");
+const SDP: &[u8] = fx!("syn-lossless-sdp-nondc-luma-d67-chroma-follow-intra-64x64.ivf");
+const SUBPEL: &[u8] = fx!("syn-2frame-subpel-inter-64x64.ivf");
+const SAME_REF: &[u8] = fx!("syn-2frame-sameref-compound-64x32-10bit-q150.ivf");
+const COPY: &[u8] = fx!("syn-intrabc-bottom-edge-320x180-q180.ivf");
+const BRIDGE: &[u8] = fx!("syn-bridge-celu-64x64.ivf");
+const FILTERS: &[u8] = fx!("syn-3frame-padded-filters-422-134x69-10bit-q150.ivf");
+
+helpers! {
+    fn rect(x: usize, y: usize, w: usize, h: usize) -> PlaneRect { PlaneRect::new(x, y, w, h).unwrap() }
+    fn settings(t: usize) -> DecoderSettings { DecoderSettings::default().with_threads(ThreadCount::from(t)).with_frame_delay(FrameDelay::from(t)) }
+    fn decode(dec: &mut Decoder, fixture: &[u8]) -> Result<Vec<Picture>, DecodeError> {
+        let (mut rd, mut pics) = (TemporalUnitReader::new(fixture), Vec::new());
+        while let Some(u) = rd.next_temporal_unit().unwrap() {
+            let props = DataProps::default().with_user_data(17 + u.index as u64);
+            while dec.send_data(u.bytes, props)? == SendStatus::Full { pics.extend(dec.get_picture()?); }
+        }
+        dec.drain();
+        while let Some(p) = dec.get_picture()? { pics.push(p); }
+        Ok(pics)
+    }
+    fn capture(fx: &[u8], t: usize, req: Req) -> (BlockEvidenceReport, Vec<Picture>) {
+        let (mut dec, cap) = Decoder::new_with_block_evidence(settings(t), req).unwrap();
+        assert!(!cap.is_finished() && cap.take().is_none());
+        let pics = decode(&mut dec, fx).unwrap();
+        assert!(cap.is_finished());
+        let rep = cap.take().unwrap();
+        assert!(cap.take().is_none());
+        (rep, pics)
+    }
+    fn pic_hashes(pics: &[Picture]) -> Vec<String> { pics.iter().map(|p| common::picture_digest(p.decoded_frame().unwrap())).collect() }
+    use pic_hashes as picture_hashes;
+    fn base_hashes(fx: &[u8]) -> Vec<String> { pic_hashes(&decode(&mut Decoder::new(settings(1)).unwrap(), fx).unwrap()) }
+    fn req_all(roi: Option<PlaneRect>, n: usize, b: usize, k: Kind) -> Req { Req::new(|_| true, roi, n, b).with_kind(k) }
+    fn as_blk(d: Data) -> BlockFacts { let Data::Block(f) = d else { unreachable!() }; f }
+    fn as_intra(d: Data) -> (BlockFacts, BlockIntraPrediction) { let f = as_blk(d); let Pred::Intra(p) = f.prediction else { unreachable!() }; (f, p) }
+    fn as_inter(d: Data) -> (BlockFacts, BlockInterPrediction) { let f = as_blk(d); let Pred::Inter(p) = f.prediction else { unreachable!() }; (f, p) }
+    fn sel_tx(fx: &[u8], tile: usize, pl: PlaneId, coded: PlaneRect) -> BlockTransformId {
+        let (rep, _) = capture(fx, 1, req_all(None, 100_000, usize::MAX, Kind::Transforms));
+        rep.records.iter().find_map(|r| match r.data {
+            Data::Transform(t) if t.id.block.tile == tile && t.id.plane == pl && t.id.coded == coded => Some(t.id),
+            _ => None,
+        }).unwrap()
+    }
+    fn is_ref0(r: Option<BlockReference>, scaled: Option<bool>) -> bool {
+        matches!(r, Some(BlockReference::Frame { list_index: 0, slot: 0, scaled: s, .. }) if scaled.is_none() || s == scaled)
+    }
+}
+
+test_fns! {
+    fn partition_region_budgets_and_geometry_evidence() {
+        for t in [1, 4] {
+            let (rep, _) = capture(TILES, t, req_all(None, 4, usize::MAX, Kind::Partitions));
+            assert_eq!(rep.status, St::Complete);
+            let mut recs = rep.records;
+            recs.sort_by_key(|r| (r.id.tile, r.id.coded.y(), core::cmp::Reverse(r.id.coded.height())));
+            assert_eq!(recs.len(), 4);
+            let p1 = Some(recs[1].id);
+            let exp = [
+                (0, rect(0, 0, 64, 64), None, BlockPartition::None), (1, rect(64, 0, 64, 64), None, BlockPartition::Horz),
+                (1, rect(64, 0, 64, 32), p1, BlockPartition::None), (1, rect(64, 32, 64, 32), p1, BlockPartition::None),
+            ];
+            for (r, (tile, coded, par, part)) in recs.iter().zip(exp) {
+                assert_eq!((r.id.tile, r.id.tree, r.id.coded, r.visible, r.parent, r.data), (tile, Tree::Shared, coded, Some(coded), par, Data::Partition(part)));
             }
         }
-    }
-}
 
-#[test]
-fn stage_budget_and_cancellation_preserve_normal_output() {
-    use splot_decode::block_evidence::StageEvidenceStatus;
-    use splot_recon::PlaneId;
-    let mut normal = Decoder::new(settings(4)).unwrap();
-    let base = picture_hashes(&decode(&mut normal, TILES).unwrap());
-    for status in [
-        BlockEvidenceStatus::Truncated,
-        BlockEvidenceStatus::Cancelled,
-    ] {
-        let request = BlockEvidenceRequest::new(|_| true, None, 0, 0)
-            .with_stage_samples(PlaneId::Y, rect(0, 0, 12, 12))
-            .with_cancellation(move || status == BlockEvidenceStatus::Cancelled);
-        let (report, pictures) = capture(TILES, 4, request);
-        assert_eq!(report.status, status);
-        assert_eq!(base, picture_hashes(&pictures));
-        assert!(report.stages.iter().all(|stage| {
-            stage.status == StageEvidenceStatus::Uncaptured
-                && stage.samples.is_empty()
-                && stage.region.is_none()
-        }));
-    }
-}
-
-#[test]
-fn film_grain_presentation_keeps_the_reference_values() {
-    use splot_decode::PictureSamples;
-    use splot_decode::block_evidence::DecodeStage;
-    use splot_recon::PlaneId;
-    const GRAIN: &[u8] = include_bytes!(
-        "../../../tests/conformance/vectors/valid/syn-3frame-filmgrain-inter-64x64-10bit.ivf"
-    );
-    let request = BlockEvidenceRequest::new(|_| true, None, 0, 4096)
-        .with_stage_samples(PlaneId::U, rect(17, 0, 1, 1));
-    let (mut decoder, capture) =
-        Decoder::new_with_block_evidence(settings(4).with_skip_film_grain(true), request).unwrap();
-    let decoded = decode(&mut decoder, GRAIN).unwrap();
-    let reference = &decoded[0];
-    assert!(reference.has_film_grain());
-    let report = capture.take().unwrap();
-    assert_eq!(report.frame.unwrap().provenance, reference.provenance());
-    let actual = report
-        .stages
-        .iter()
-        .find(|stage| stage.stage == DecodeStage::Reference)
-        .unwrap();
-    assert_eq!(actual.samples, [961]);
-    let sample = |picture: &Picture| match picture.plane(PlaneId::U).unwrap() {
-        PictureSamples::Ten(plane) => plane.visible_rows().next().unwrap()[17],
-        PictureSamples::Eight(_) => panic!("expected 10-bit film-grain fixture"),
-    };
-    let presentation = reference.apply_film_grain().unwrap();
-    assert_eq!(reference.provenance(), presentation.provenance());
-    assert_eq!(sample(&presentation), 940);
-    assert_eq!(sample(reference), 961);
-}
-
-#[test]
-fn monochrome_frame_cannot_supply_chroma_stages() {
-    use splot_recon::PlaneId;
-    const MONO: &[u8] = include_bytes!(
-        "../../../tests/conformance/vectors/valid/syn-4frame-mono-inter-256x128.ivf"
-    );
-    let (report, _) = capture(
-        MONO,
-        1,
-        BlockEvidenceRequest::new(|_| true, None, 0, 4096)
-            .with_stage_samples(PlaneId::V, rect(0, 0, 1, 1)),
-    );
-    assert_eq!(report.status, BlockEvidenceStatus::Unavailable);
-    assert!(report.frame.is_some());
-    assert!(report.stages.is_empty());
-}
-
-fn selected_transform(
-    fixture: &[u8],
-    tile: usize,
-    plane: PlaneId,
-    coded: PlaneRect,
-) -> BlockTransformId {
-    let (geometry, _) = capture(
-        fixture,
-        1,
-        BlockEvidenceRequest::new(|_| true, None, 100_000, usize::MAX)
-            .with_kind(BlockEvidenceKind::Transforms),
-    );
-    geometry
-        .records
-        .iter()
-        .find_map(|record| {
-            let BlockEvidenceData::Transform(transform) = record.data else {
-                return None;
-            };
-            (transform.id.block.tile == tile
-                && transform.id.plane == plane
-                && transform.id.coded == coded)
-                .then_some(transform.id)
-        })
-        .unwrap()
-}
-
-#[test]
-fn entropy_transform_prefix_matches_avm_cdf_rows_and_bypass_values() {
-    use splot_decode::block_evidence::{BlockEntropyScope, EntropyCoding, EntropyState};
-    struct Case {
-        fixture: &'static [u8],
-        tile: usize,
-        coded: PlaneRect,
-        skip_context: u16,
-        cdf: &'static [(usize, u32, &'static [u16])],
-        bypass: &'static [(usize, u32, u8)],
-        states: &'static [(u16, u16, i64)],
-    }
-    let cases = [
-        Case {
-            fixture: TILES,
-            tile: 0,
-            coded: rect(0, 0, 64, 64),
-            skip_context: 0,
-            cdf: &[
-                (0, 0, &[85]),
-                (1, 0, &[26930, 23847, 18314, 11606, 4880, 493, 344]),
-                (2, 4, &[4545, 1120, 457, 241]),
-                (3, 3, &[18803, 11789, 6250]),
-                (4, 0, &[12660]),
-            ],
-            bypass: &[],
-            states: &[
-                (59488, 48833, 18),
-                (59376, 48721, 18),
-                (42656, 36, 16),
-                (49152, 9229, 8),
-                (37056, 36917, 6),
-                (45744, 45467, 5),
-                (45744, 36911, 0),
-                (45744, 20831, -3),
-                (45744, 13103, -7),
-            ],
-        },
-        Case {
-            fixture: TILES,
-            tile: 1,
-            coded: rect(64, 0, 64, 32),
-            skip_context: 0,
-            cdf: &[
-                (0, 0, &[85]),
-                (1, 4, &[26930, 23847, 18314, 11606, 4880, 493, 344]),
-                (2, 0, &[12404]),
-                (4, 0, &[584, 73, 24, 20]),
-            ],
-            bypass: &[(3, 1, 2)],
-            states: &[
-                (52432, 16693, 56),
-                (52336, 16597, 56),
-                (42528, 35094, 54),
-                (53024, 38156, 53),
-                (53024, 46576, 51),
-                (52048, 45600, 51),
-            ],
-        },
-        Case {
-            fixture: FILTERS,
-            tile: 0,
-            coded: rect(0, 0, 32, 32),
-            skip_context: 1,
-            cdf: &[
-                (0, 0, &[32164]),
-                (1, 7, &[32134, 30991, 28895, 26475, 20115, 8943, 8056]),
-                (3, 1, &[14442]),
-                (5, 0, &[477, 20]),
-                (9, 1, &[4677, 126, 20]),
-            ],
-            bypass: &[(2, 3, 2), (4, 255, 8)],
-            states: &[
-                (45888, 45016, 61102),
-                (55808, 2, 61096),
-                (54144, 9, 61094),
-                (54144, 36, 61092),
-                (47472, 73, 61091),
-                (47472, 18798, 61083),
-            ],
-        },
-    ];
-    for case in cases {
-        let transform = selected_transform(case.fixture, case.tile, PlaneId::Y, case.coded);
-        let scope = BlockEntropyScope::Transform(transform);
-        let (report, pictures) = capture(
-            case.fixture,
-            4,
-            BlockEvidenceRequest::new(|_| true, None, 100_000, usize::MAX).with_entropy(scope),
-        );
-        let mut ordinary = Decoder::new(settings(1)).unwrap();
-        assert_eq!(
-            picture_hashes(&pictures),
-            picture_hashes(&decode(&mut ordinary, case.fixture).unwrap())
-        );
-        assert_eq!(report.status, BlockEvidenceStatus::Complete, "{scope:?}");
-        assert!(report.records.is_empty());
-        let evidence = report.entropy.unwrap();
-        assert_eq!(evidence.scope, scope);
-        assert!(evidence.tile_payload_bytes > 0);
-        let registers = |s: EntropyState| {
-            assert_eq!(
-                s.consumed_bits,
-                8 * evidence.tile_payload_bytes - s.max_bits.max(0) as u64
-            );
-            (s.range, s.value, s.max_bits)
-        };
-        for (index, pair) in case.states.windows(2).enumerate() {
-            let event = evidence.symbols[index];
-            assert_eq!(registers(event.before), pair[0]);
-            assert_eq!(registers(event.after), pair[1]);
-        }
-        if case.fixture == TILES && case.tile == 0 {
-            for (index, value, bits) in [(5, 5, 5), (6, 2, 3)] {
-                let event = evidence.symbols[index];
-                assert_eq!(event.coding, EntropyCoding::Unary);
-                assert_eq!((event.value, event.bypass_bits), (value, bits));
-            }
-        }
-        let mut ordinal = 0;
-        for (index, symbol) in evidence.symbols.iter().enumerate() {
-            if index != 0 {
-                assert_eq!(evidence.symbols[index - 1].after, symbol.before);
-            }
-            if symbol.coding == EntropyCoding::Cdf {
-                assert_eq!(symbol.range, symbol.before.range);
-                assert_eq!(
-                    symbol.interval << symbol.normalization_bits,
-                    symbol.after.range
-                );
-                assert_eq!(
-                    symbol.before.max_bits - symbol.after.max_bits,
-                    i64::from(symbol.normalization_bits)
-                );
-                assert!(symbol.cdf_after.is_some());
-            }
-            assert_eq!(evidence.transform_for(index), Some(transform));
-            assert_eq!(symbol.ordinal, ordinal);
-            assert!(symbol.estimated_bits().unwrap().is_finite());
-            ordinal += u64::from(symbol.bypass_bits.max(1));
-        }
-        assert_eq!(ordinal, evidence.end_ordinal);
-        let skip = evidence.symbols[0].syntax.unwrap();
-        assert_eq!(skip.key, "all_zero");
-        assert_eq!(skip.context, "plane_type,tx_size_ctx,txb_skip_ctx");
-        assert_eq!(skip.values[2], case.skip_context);
-        let eob = evidence.symbols[1].syntax.unwrap();
-        assert_eq!(eob.key, "eob_pt");
-        assert_eq!(eob.context, "eob_multi_size,eob_ctx");
-        assert_eq!(eob.values[..2], [6, 0]);
-        for &(index, value, cutoffs) in case.cdf {
-            let symbol = evidence.symbols[index];
-            assert_eq!(symbol.coding, EntropyCoding::Cdf);
-            assert_eq!(symbol.value, value);
-            let cdf = symbol.cdf.unwrap();
-            assert_eq!(usize::from(cdf.arity), cutoffs.len() + 1);
-            assert_eq!(cdf.adaptation_count, 0);
-            for (&actual, &expected) in cdf.cutoffs.iter().zip(cutoffs) {
-                assert_eq!(actual, 32768 - expected);
-            }
-        }
-        for &(index, value, bits) in case.bypass {
-            let symbol = evidence.symbols[index];
-            assert_eq!(symbol.coding, EntropyCoding::Bypass);
-            assert_eq!(symbol.value, value);
-            assert_eq!(symbol.bypass_bits, bits);
-            assert_eq!(symbol.estimated_bits(), Some(f64::from(bits)));
-        }
-    }
-}
-
-#[test]
-fn block_entropy_attributes_only_transform_reads_to_the_native_plane() {
-    use splot_decode::block_evidence::{BlockEntropyScope, BlockEvidenceId};
-    let block = BlockEvidenceId::new(1, BlockEvidenceTree::Shared, rect(64, 0, 64, 32));
-    let (report, _) = capture(
-        TILES,
-        4,
-        BlockEvidenceRequest::new(|_| true, None, 1000, usize::MAX)
-            .with_entropy(BlockEntropyScope::Block(block)),
-    );
-    assert_eq!(report.status, BlockEvidenceStatus::Complete);
-    let entropy = report.entropy.unwrap();
-    assert_eq!(entropy.transform_for(0), None);
-    assert_eq!(entropy.transform_for(entropy.symbols.len()), None);
-    let owners: std::collections::HashSet<_> = (0..entropy.symbols.len())
-        .filter_map(|index| entropy.transform_for(index))
-        .collect();
-    assert_eq!(
-        owners,
-        std::collections::HashSet::from([
-            BlockTransformId::new(block, PlaneId::Y, rect(64, 0, 64, 32)),
-            BlockTransformId::new(block, PlaneId::U, rect(32, 0, 32, 16)),
-            BlockTransformId::new(block, PlaneId::V, rect(32, 0, 32, 16)),
-        ])
-    );
-    for (index, symbol) in entropy.symbols.iter().enumerate() {
-        if symbol.syntax.is_some_and(|syntax| syntax.key == "all_zero") {
-            assert!(entropy.transform_for(index).is_some());
-        }
-    }
-}
-
-#[test]
-fn entropy_capture_respects_record_byte_and_cancellation_limits() {
-    use splot_decode::block_evidence::{BlockEntropyScope, BlockEvidenceId, EntropySymbol};
-    let block = BlockEvidenceId::new(0, BlockEvidenceTree::Shared, rect(0, 0, 64, 64));
-    let scope = BlockEntropyScope::Block(block);
-    let mut ordinary = Decoder::new(settings(1)).unwrap();
-    let expected = picture_hashes(&decode(&mut ordinary, TILES).unwrap());
-    for (max_events, max_bytes) in [
-        (2, usize::MAX),
-        (usize::MAX, 3 * size_of::<EntropySymbol>() - 1),
-    ] {
-        let (report, pictures) = capture(
-            TILES,
-            1,
-            BlockEvidenceRequest::new(|_| true, None, max_events, max_bytes).with_entropy(scope),
-        );
-        assert_eq!(report.status, BlockEvidenceStatus::Truncated);
-        let evidence = report.entropy.unwrap();
-        assert_eq!(evidence.symbols.len(), 2);
-        assert!(evidence.symbols.capacity() <= 2);
-        assert!(evidence.end_ordinal > evidence.symbols[1].ordinal);
-        assert_eq!(picture_hashes(&pictures), expected);
-    }
-    let polls = AtomicUsize::new(0);
-    let (report, pictures) = capture(
-        TILES,
-        1,
-        BlockEvidenceRequest::new(|_| true, None, 100, usize::MAX)
-            .with_entropy(scope)
-            .with_cancellation(move || polls.fetch_add(1, Ordering::Relaxed) >= 2),
-    );
-    assert_eq!(report.status, BlockEvidenceStatus::Cancelled);
-    let evidence = report.entropy.unwrap();
-    assert_eq!(evidence.symbols.len(), 2);
-    assert!(evidence.end_ordinal > evidence.symbols[1].ordinal);
-    assert_eq!(picture_hashes(&pictures), expected);
-}
-
-#[test]
-fn entropy_start_ordinal_pages_a_scope_without_changing_records_or_output() {
-    use splot_decode::block_evidence::{BlockEntropyEvidence, BlockEntropyScope};
-    let owners = |evidence: &BlockEntropyEvidence| -> Vec<_> {
-        (0..evidence.symbols.len())
-            .map(|index| evidence.transform_for(index))
-            .collect()
-    };
-    let mut split_reads = 0;
-    for (fixture, coded) in [(TILES, rect(0, 0, 64, 64)), (FILTERS, rect(0, 0, 32, 32))] {
-        let transform = selected_transform(fixture, 0, PlaneId::Y, coded);
-        let mut ordinary = Decoder::new(settings(1)).unwrap();
-        let expected = picture_hashes(&decode(&mut ordinary, fixture).unwrap());
-        for scope in [
-            BlockEntropyScope::Block(transform.block),
-            BlockEntropyScope::Transform(transform),
+        let (expected, sz, roi) = (base_hashes(TILES), size_of::<BlockEvidenceRecord>(), rect(64, 31, 1, 2));
+        for (region, evs, bytes, st, cnt) in [
+            (roi, 2, 2 * sz, St::Complete, 2), (roi, 1, 2 * sz, St::Truncated, 1), (roi, 2, 2 * sz - 1, St::Truncated, 1),
+            (roi, 2, 0, St::Truncated, 0), (roi, 0, 2 * sz, St::Truncated, 0), (rect(128, 0, 1, 1), 0, 0, St::Complete, 0),
         ] {
-            let part = |start: u64, max_events: usize| {
-                let (report, pictures) = capture(
-                    fixture,
-                    4,
-                    BlockEvidenceRequest::new(|_| true, None, max_events, usize::MAX)
-                        .with_entropy(scope)
-                        .with_entropy_start(start),
-                );
-                assert_eq!(picture_hashes(&pictures), expected);
-                (report.status, report.entropy.unwrap())
-            };
-            let (status, full) = part(0, 100_000);
-            assert_eq!(status, BlockEvidenceStatus::Complete);
-            let page_len = full.symbols.len().div_ceil(3);
-            assert!(page_len > 1, "{scope:?}");
-            let full_owners = owners(&full);
-            let middle = full.symbols.len() / 2;
-            let split = full.symbols.iter().position(|read| read.bypass_bits > 1);
-            split_reads += usize::from(split.is_some());
-            for (start, first) in [(full.symbols[middle].ordinal, middle)]
-                .into_iter()
-                .chain(split.map(|index| (full.symbols[index].ordinal + 1, index + 1)))
-            {
-                let (status, tail) = part(start, 100_000);
-                assert_eq!(status, BlockEvidenceStatus::Complete);
-                assert_eq!(tail.symbols, full.symbols[first..]);
-                assert_eq!(owners(&tail), full_owners[first..]);
-                assert_eq!(tail.end_ordinal, full.end_ordinal);
-            }
-            let (mut start, mut index, mut truncated_middle) = (0, 0, false);
-            loop {
-                let (status, page) = part(start, page_len);
-                let end = index + page.symbols.len();
-                assert_eq!(page.symbols, full.symbols[index..end]);
-                assert_eq!(owners(&page), full_owners[index..end]);
-                assert_eq!(page.end_ordinal, full.end_ordinal);
-                index = end;
-                if status == BlockEvidenceStatus::Complete {
-                    break;
-                }
-                assert_eq!(status, BlockEvidenceStatus::Truncated);
-                truncated_middle |= start > 0;
-                let last = page.symbols[page_len - 1];
-                start = last.ordinal + u64::from(last.bypass_bits.max(1));
-            }
-            assert_eq!(index, full.symbols.len());
-            assert!(truncated_middle, "{scope:?}");
-            for start in [full.end_ordinal, u64::MAX] {
-                let (status, empty) = part(start, page_len);
-                assert_eq!(status, BlockEvidenceStatus::Complete);
-                assert!(empty.symbols.is_empty());
-                assert_eq!(empty.end_ordinal, full.end_ordinal);
+            let (rep, pics) = capture(TILES, 1, req_all(Some(region), evs, bytes, Kind::Blocks));
+            assert_eq!((rep.status, rep.records.len()), (st, cnt));
+            assert!(rep.records.capacity() <= bytes / sz && pic_hashes(&pics) == expected);
+            for (r, y) in rep.records.iter().zip([0, 32]) {
+                assert_eq!((r.id.tile, r.id.coded, r.visible, r.parent.unwrap().coded), (1, rect(64, y, 64, 32), Some(r.id.coded), rect(64, 0, 64, 64)));
+                assert!(matches!(r.data, Data::Block(f) if f.qindex == 192 && f.segment_id == 0));
             }
         }
+
+        let (rep, _) = capture(SDP, 1, req_all(None, 2, usize::MAX, Kind::Blocks));
+        assert_eq!((rep.status, rep.records.len()), (St::Complete, 2));
+        let (luma, ch) = (&rep.records[0], &rep.records[1]);
+        assert_eq!((luma.id.coded, ch.id.coded, luma.id.tree, ch.id.tree), (rect(0, 0, 64, 64), rect(0, 0, 64, 64), Tree::Luma, Tree::Chroma));
+        assert_ne!(ch.id, luma.id);
+        let ((lf, lp), (cf, cp)) = (as_intra(luma.data), as_intra(ch.data));
+        assert!(lf.qindex == 0 && lp.chroma.is_none() && matches!(lp.luma, Some(BlockLumaPrediction::Mode { mode: IntraMode::D67, .. })));
+        assert!(cf.qindex == 0 && cp.chroma.is_some() && cp.luma.is_none());
+
+        let (rep, pics) = capture(MRL, 1, req_all(Some(rect(32, 66, 1, 1)), 1, usize::MAX, Kind::Blocks));
+        assert_eq!((rep.status, rep.records.len(), pics[0].pixel_format(), pics[0].width(), pics[0].height()), (St::Complete, 1, PixelFormat::Yuv444, 67, 67));
+        let r = rep.records[0];
+        assert_eq!((r.id.coded, r.visible, r.parent.unwrap().coded), (rect(32, 64, 16, 8), Some(rect(32, 64, 16, 3)), rect(32, 64, 16, 16)));
+        let (f, p) = as_intra(r.data);
+        assert!(f.qindex == 168 && f.segment_id == 0 && f.has_chroma);
+        assert!(matches!(p.luma, Some(BlockLumaPrediction::Mode { mode: IntraMode::D203, direction: Some(d), dpcm: None, .. }) if d.angle_delta == 2 && d.reference_line == 1));
     }
-    assert!(split_reads > 0);
-}
 
-#[test]
-fn entropy_range_keeps_reports_bound_to_their_coded_frames() {
-    use splot_decode::block_evidence::{BlockEntropyScope, BlockEvidenceId};
-    let scope = BlockEntropyScope::Block(BlockEvidenceId::new(
-        0,
-        BlockEvidenceTree::Shared,
-        rect(0, 0, 64, 64),
-    ));
-    let request = BlockEvidenceRequest::new(|_| true, None, 100_000, usize::MAX)
-        .with_entropy(scope)
-        .with_frame_limit(NonZeroUsize::new(2).unwrap());
-    let (mut decoder, capture) = Decoder::new_with_block_evidence(settings(4), request).unwrap();
-    let pictures = decode(&mut decoder, SUBPEL).unwrap();
-    let first = capture.take().unwrap();
-    assert_eq!(first.frame.unwrap().provenance, pictures[0].provenance());
-    assert_eq!(first.status, BlockEvidenceStatus::Complete);
-    let first_entropy = first.entropy.unwrap();
-    assert_eq!(first_entropy.scope, scope);
-    let second = capture.take().unwrap();
-    assert_eq!(second.frame.unwrap().provenance, pictures[1].provenance());
-    assert_eq!(second.status, BlockEvidenceStatus::Complete);
-    let second_entropy = second.entropy.unwrap();
-    assert_eq!(second_entropy.scope, scope);
-    assert_eq!(first_entropy.symbols[0].ordinal, 0);
-    assert_eq!(second_entropy.symbols[0].ordinal, 0);
-    assert_ne!(first_entropy.symbols, second_entropy.symbols);
-    assert!(capture.is_finished());
-}
+    fn motion_ranges_cancellation_flush_and_failure_evidence() {
+        for t in [1, 4] {
+            let (rep, pics) = capture(SUBPEL, t, Req::new(|c| c.user_data == 18 && c.offset.get() == 3, None, 2, usize::MAX).with_kind(Kind::Blocks));
+            assert_eq!((rep.status, pics.len(), rep.records.len()), (St::Complete, 2, 2));
+            let (fr, pic) = (rep.frame.unwrap(), &pics[1]);
+            assert_eq!((fr.provenance, fr.extended_layer_id, fr.embedded_layer_id, fr.temporal_layer_id), (pic.provenance(), pic.extended_layer_id(), pic.embedded_layer_id(), pic.temporal_layer_id()));
+            assert_eq!((fr.provenance.sequence_header.user_data, fr.provenance.sequence_header.offset.get()), (17, 3));
+            let (blk, mot) = (rep.records[0], rep.records[1]);
+            assert_eq!((blk.id.coded, mot.id), (rect(0, 0, 64, 64), blk.id));
+            let (f, p) = as_inter(blk.data);
+            assert_eq!((f.qindex, p.mode, p.precision), (119, BlockInterMode::Single(InterMode::New), Some(BlockMotionPrecision::EighthPel)));
+            assert!(is_ref0(p.references[0], Some(false)) && p.references[1].is_none());
+            let Data::Motion(BlockMotion::Inter(m)) = mot.data else { unreachable!() };
+            assert_eq!(m.vectors, [Some(MotionVector { row: 0, col: -4 }), None]);
+        }
 
-#[test]
-fn entropy_keeps_the_chroma_pair_type_unassigned_to_either_transform() {
-    use splot_decode::block_evidence::BlockEntropyScope;
-    const CCTX: &[u8] =
-        include_bytes!("../../../tests/conformance/vectors/valid/syn-cctx-444-intra-128x128.ivf");
-    let transform = selected_transform(CCTX, 0, PlaneId::U, rect(12, 4, 4, 4));
-    for scope in [
-        BlockEntropyScope::Block(transform.block),
-        BlockEntropyScope::Transform(transform),
-    ] {
-        let (report, _) = capture(
-            CCTX,
-            1,
-            BlockEvidenceRequest::new(|_| true, None, 100_000, usize::MAX).with_entropy(scope),
-        );
-        assert_eq!(report.status, BlockEvidenceStatus::Complete);
-        let evidence = report.entropy.unwrap();
-        assert!(evidence.symbols.iter().enumerate().any(|(index, symbol)| {
-            symbol.value == 5
-                && symbol
-                    .syntax
-                    .is_some_and(|syntax| syntax.key == "cctx_type")
-                && evidence.transform_for(index).is_none()
-        }));
-        assert!(
-            (0..evidence.symbols.len())
-                .any(|index| evidence.transform_for(index) == Some(transform))
-        );
+        let sz = size_of::<BlockEvidenceRecord>();
+        for (evs, bytes, fcnt, fst) in [(3, 3 * sz, 2, St::Complete), (2, 3 * sz, 1, St::Truncated), (3, 3 * sz - 1, 1, St::Truncated)] {
+            let req = req_all(None, evs, bytes, Kind::Blocks).with_frame_limit(NonZeroUsize::new(2).unwrap());
+            let (mut dec, cap) = Decoder::new_with_block_evidence(settings(4), req).unwrap();
+            let pics = decode(&mut dec, SUBPEL).unwrap();
+            assert!(cap.is_finished() && pics.len() == 2);
+            let (r0, r1) = (cap.take().unwrap(), cap.take().unwrap());
+            assert!(cap.take().is_none() && (r0.status, r1.status, r0.records.len(), r1.records.len()) == (St::Complete, fst, 1, fcnt));
+            let (p0, p1) = (r0.frame.unwrap().provenance, r1.frame.unwrap().provenance);
+            assert_eq!((p0, p1, p0.coded.user_data, p0.coded.offset.get(), p1.coded.user_data, p1.coded.offset.get()), (pics[0].provenance(), pics[1].provenance(), 17, 26, 18, 3));
+            assert!(r0.records.capacity() + r1.records.capacity() <= bytes / sz);
+        }
+
+        let (rep, _) = capture(SAME_REF, 1, Req::new(|c| c.user_data == 18, Some(rect(0, 0, 1, 1)), 2, usize::MAX).with_kind(Kind::Blocks));
+        assert_eq!((rep.status, rep.records.len()), (St::Complete, 2));
+        let (blk, mot) = (rep.records[0], rep.records[1]);
+        assert_eq!((blk.id.coded, mot.id), (rect(0, 0, 64, 16), blk.id));
+        let (facts, pred) = as_inter(blk.data);
+        assert_eq!((facts.qindex, pred.mode, pred.precision), (198, BlockInterMode::Compound(CompoundMode::NewNew), Some(BlockMotionPrecision::QuarterPel)));
+        assert!(pred.references.iter().all(|&r| is_ref0(r, None)));
+        let Data::Motion(BlockMotion::Inter(mot_inter)) = mot.data else { unreachable!() };
+        assert_eq!(mot_inter.vectors, [Some(MotionVector { row: 0, col: 32 }), Some(MotionVector { row: 0, col: -128 })]);
+
+        let (rep, _) = capture(COPY, 1, req_all(Some(rect(0, 179, 1, 1)), 8, usize::MAX, Kind::Blocks));
+        assert_eq!(rep.status, St::Complete);
+        let rec = rep.records.iter().find(|r| r.id.coded == rect(0, 160, 32, 32) && matches!(r.data, Data::Motion(BlockMotion::IntraBlockCopy(_)))).unwrap();
+        let Data::Motion(BlockMotion::IntraBlockCopy(ibc)) = rec.data else { unreachable!() };
+        assert_eq!((rec.visible, ibc.vector, ibc.source), (Some(rect(0, 160, 32, 20)), MotionVector { row: -512, col: 0 }, Some(rect(0, 96, 32, 24))));
+        assert!(rep.records.iter().any(|b| b.id == rec.id && matches!(b.data, Data::Block(f) if f.qindex == 51 && f.prediction == Pred::IntraBlockCopy)));
+
+        let (sub_exp, stop) = (base_hashes(SUBPEL), Arc::new(AtomicBool::new(false)));
+        let cf = Arc::clone(&stop);
+        let req = req_all(None, 3, usize::MAX, Kind::Blocks).with_frame_limit(NonZeroUsize::new(2).unwrap()).with_cancellation(move || cf.load(Ordering::Relaxed));
+        let (mut dec, cap) = Decoder::new_with_block_evidence(settings(1), req).unwrap();
+        let mut rd = TemporalUnitReader::new(SUBPEL);
+        let key_bytes = rd.next_temporal_unit().unwrap().unwrap().bytes.to_vec();
+        let inter_bytes = rd.next_temporal_unit().unwrap().unwrap().bytes.to_vec();
+        assert_eq!(dec.send_data(&key_bytes, DataProps::default().with_user_data(17)).unwrap(), SendStatus::Accepted);
+        let f0 = dec.wait_picture().unwrap().unwrap();
+        assert!(dec.wait_picture().unwrap().is_none() && !cap.is_finished());
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(dec.send_data(&inter_bytes, DataProps::default().with_user_data(18)).unwrap(), SendStatus::Accepted);
+        dec.drain();
+        let f1 = dec.get_picture().unwrap().unwrap();
+        assert!(dec.get_picture().unwrap().is_none() && cap.is_finished() && pic_hashes(&[f0, f1]) == sub_exp);
+        let (r0, r1) = (cap.take().unwrap(), cap.take().unwrap());
+        assert!(r0.status == St::Complete && r0.records.len() == 1 && r1.status == St::Cancelled && r1.records.is_empty() && cap.take().is_none());
+
+        let (mut dec, cap) = Decoder::new_with_block_evidence(settings(4), Req::new(|c| c.user_data == 18, None, 8, usize::MAX)).unwrap();
+        assert_eq!(dec.send_data(&key_bytes, DataProps::default().with_user_data(17)).unwrap(), SendStatus::Accepted);
+        assert!(!cap.is_finished());
+        dec.flush();
+        assert!(cap.is_finished());
+        let rep = cap.take().unwrap();
+        assert!(rep.status == St::FrameNotFound && rep.frame.is_none() && rep.records.is_empty() && decode(&mut dec, SUBPEL).unwrap().len() == 2 && cap.take().is_none());
+
+        for (off, st) in [(40, St::FrameNotFound), (41, St::Unavailable)] {
+            let (rep, pics) = capture(BRIDGE, 4, Req::new(move |c| c.offset.get() == off, None, 8, usize::MAX));
+            assert_eq!((pics.len(), rep.status, rep.records.is_empty()), (2, st, true));
+            assert_eq!(rep.frame.map(|f| f.provenance.coded.offset.get()), (st == St::Unavailable).then_some(41));
+        }
+
+        let (rep, pics) = capture(fx!("syn-hidden-clk-ras-initial-tu-64x64.ivf"), 4, Req::new(|c| c.offset.get() == 27, None, 32, usize::MAX));
+        let coded = rep.frame.unwrap().provenance.coded;
+        assert!((rep.status, coded.user_data, coded.offset.get(), pics.len()) == (St::Complete, 17, 27, 1) && !rep.records.is_empty() && pics[0].provenance().coded != coded);
+        let (rep, _) = capture(fx!("syn-frame-sef-families-64x64.ivf"), 4, Req::new(|c| c.user_data == 18 && c.offset.get() == 54, None, 32, usize::MAX));
+        assert!(rep.status == St::FrameNotFound && rep.records.is_empty());
+
+        let (mut dec, cap) = Decoder::new_with_block_evidence(settings(1), Req::new(|_| true, None, 8, usize::MAX)).unwrap();
+        assert_eq!(dec.send_data(&[1, 8, 5, 0x10], DataProps::default()).unwrap(), SendStatus::Accepted);
+        dec.drain();
+        assert!(dec.get_picture().is_err() && cap.is_finished());
+        let rep = cap.take().unwrap();
+        assert!(rep.status == St::DecodeFailed && rep.frame.is_none() && rep.records.is_empty());
+
+        let mut tile_rd = TemporalUnitReader::new(TILES);
+        let tile_tu = tile_rd.next_temporal_unit().unwrap().unwrap();
+        let mut dmg = tile_tu.bytes[..28].to_vec();
+        dmg[15] = 12;
+        let (mut dec, cap) = Decoder::new_with_block_evidence(settings(1), Req::new(|c| c.offset.get() == 16, None, 8, usize::MAX)).unwrap();
+        assert_eq!(dec.send_data(&dmg, DataProps::default().with_user_data(17)).unwrap(), SendStatus::Accepted);
+        dec.drain();
+        assert!(matches!(dec.get_picture(), Err(DecodeError::MalformedSource { .. })));
+        let r = cap.take().unwrap();
+        let c = r.frame.unwrap().provenance.coded;
+        assert_eq!((r.status, c.user_data, c.offset.get()), (St::DecodeFailed, 17, 16));
+    }
+
+    fn stage_samples_budgets_film_grain_and_monochrome() {
+        use Stage::{Ccso, Cdef, Deblock, Gdf, Prediction, Reconstruction, Reference, Residual, Restoration};
+        const EIGHT: &[u8] = fx!("syn-2sb-deblock-intra-128x64-q100.ivf");
+        const GDF: &[u8] = fx!("syn-gdf-xtile-lr-512x256-q190.ivf");
+        let chk = |fx: &[u8], idx: usize, reg: PlaneRect, golden: &[(Stage, i32)], skip: &[Stage]| {
+            for t in [1, 4] {
+                let orig = decode(&mut Decoder::new(settings(t)).unwrap(), fx).unwrap();
+                let coded = orig[idx].provenance().coded;
+                let (rep, insp) = capture(fx, t, Req::new(move |l| l == coded, None, 0, 4096).with_stage_samples(PlaneId::Y, reg));
+                assert!(rep.status == St::Complete && pic_hashes(&orig) == pic_hashes(&insp));
+                for &(st, sample) in golden {
+                    let a = rep.stages.iter().find(|r| r.stage == st).unwrap();
+                    let exp = if skip.contains(&st) { StEv::Skipped } else { StEv::Applied };
+                    assert_eq!((a.status, a.region, a.samples.as_slice()), (exp, Some(reg), &[sample][..]));
+                }
+            }
+        };
+        macro_rules! st { ($fx:expr, $i:expr, $x:expr, $y:expr => [$($s:ident:$v:expr),+], [$($sk:ident),*]) => { chk($fx, $i, rect($x, $y, 1, 1), &[$(($s, $v)),+], &[$($sk),*]); }; }
+        st!(EIGHT, 0, 4, 31 => [Prediction:128, Residual:-54, Reconstruction:74, Deblock:73, Reference:73], []);
+        st!(FILTERS, 1, 127, 50 => [Prediction:375, Residual:622, Reconstruction:997, Deblock:935, Cdef:916, Ccso:895, Restoration:901, Reference:901], []);
+        st!(GDF, 0, 145, 42 => [Prediction:225, Residual:33, Reconstruction:255], []);
+        st!(GDF, 0, 503, 42 => [Deblock:248, Cdef:248, Ccso:248, Restoration:248, Gdf:249, Reference:249], [Ccso, Restoration]);
+        st!(FILTERS, 1, 31, 20 => [Prediction:882, Residual:156, Reconstruction:1023], []);
+
+        let base = base_hashes(TILES);
+        for st in [St::Truncated, St::Cancelled] {
+            let req = Req::new(|_| true, None, 0, 0).with_stage_samples(PlaneId::Y, rect(0, 0, 12, 12)).with_cancellation(move || st == St::Cancelled);
+            let (rep, pics) = capture(TILES, 4, req);
+            assert!(rep.status == st && pic_hashes(&pics) == base && rep.stages.iter().all(|s| s.status == StEv::Uncaptured && s.samples.is_empty() && s.region.is_none()));
+        }
+
+        let req = Req::new(|_| true, None, 0, 4096).with_stage_samples(PlaneId::U, rect(17, 0, 1, 1));
+        let (mut dec, cap) = Decoder::new_with_block_evidence(settings(4).with_skip_film_grain(true), req).unwrap();
+        let decoded = decode(&mut dec, fx!("syn-3frame-filmgrain-inter-64x64-10bit.ivf")).unwrap();
+        let (r, rep) = (&decoded[0], cap.take().unwrap());
+        assert!(r.has_film_grain() && rep.frame.unwrap().provenance == r.provenance() && rep.stages.iter().find(|s| s.stage == Reference).unwrap().samples == [961]);
+        let u17 = |p: &Picture| match p.plane(PlaneId::U).unwrap() { PictureSamples::Ten(pl) => pl.visible_rows().next().unwrap()[17], PictureSamples::Eight(_) => unreachable!() };
+        let pres = r.apply_film_grain().unwrap();
+        assert_eq!((r.provenance(), u17(&pres), u17(r)), (pres.provenance(), 940, 961));
+
+        let (rep, _) = capture(fx!("syn-4frame-mono-inter-256x128.ivf"), 1, Req::new(|_| true, None, 0, 4096).with_stage_samples(PlaneId::V, rect(0, 0, 1, 1)));
+        assert!(rep.status == St::Unavailable && rep.frame.is_some() && rep.stages.is_empty());
+    }
+
+    fn entropy_prefix_attribution_budgets_paging_range_and_cctx() {
+        let chk_ent = |fx: &[u8], tile, coded, skip_ctx, cdfs: &[(usize, u32, &[u16])], byp: &[(usize, u32, u8)], states: &[(u16, u16, i64)]| {
+            let tx = sel_tx(fx, tile, PlaneId::Y, coded);
+            let sc = EntScope::Transform(tx);
+            let (rep, pics) = capture(fx, 4, Req::new(|_| true, None, 100_000, usize::MAX).with_entropy(sc));
+            assert!(rep.status == St::Complete && rep.records.is_empty() && pic_hashes(&pics) == base_hashes(fx));
+            let ev = rep.entropy.unwrap();
+            assert!(ev.scope == sc && ev.tile_payload_bytes > 0);
+            let regs = |s: EntropyState| {
+                assert_eq!(s.consumed_bits, 8 * ev.tile_payload_bytes - s.max_bits.max(0) as u64);
+                (s.range, s.value, s.max_bits)
+            };
+            for (i, pair) in states.windows(2).enumerate() {
+                assert_eq!((regs(ev.symbols[i].before), regs(ev.symbols[i].after)), (pair[0], pair[1]));
+            }
+            if fx == TILES && tile == 0 {
+                for (i, val, bits) in [(5, 5, 5), (6, 2, 3)] {
+                    assert_eq!((ev.symbols[i].coding, ev.symbols[i].value, ev.symbols[i].bypass_bits), (EntropyCoding::Unary, val, bits));
+                }
+            }
+            let mut ord = 0;
+            for (i, s) in ev.symbols.iter().enumerate() {
+                if i != 0 { assert_eq!(ev.symbols[i - 1].after, s.before); }
+                if s.coding == EntropyCoding::Cdf {
+                    assert_eq!((s.range, s.interval << s.normalization_bits, s.before.max_bits - s.after.max_bits), (s.before.range, s.after.range, i64::from(s.normalization_bits)));
+                    assert!(s.cdf_after.is_some());
+                }
+                assert!(ev.transform_for(i) == Some(tx) && s.ordinal == ord && s.estimated_bits().unwrap().is_finite());
+                ord += u64::from(s.bypass_bits.max(1));
+            }
+            assert_eq!(ord, ev.end_ordinal);
+            let (sk, eob) = (ev.symbols[0].syntax.unwrap(), ev.symbols[1].syntax.unwrap());
+            assert_eq!((sk.key, sk.values[2], sk.context), ("all_zero", skip_ctx, "plane_type,tx_size_ctx,txb_skip_ctx"));
+            assert_eq!((eob.key, eob.context, &eob.values[..2]), ("eob_pt", "eob_multi_size,eob_ctx", &[6, 0][..]));
+            for &(i, val, cut) in cdfs {
+                let (s, cdf) = (ev.symbols[i], ev.symbols[i].cdf.unwrap());
+                assert_eq!((s.coding, s.value, usize::from(cdf.arity)), (EntropyCoding::Cdf, val, cut.len() + 1));
+                assert!(cdf.adaptation_count == 0 && cdf.cutoffs.iter().zip(cut).all(|(&a, &e)| a == 32768 - e));
+            }
+            for &(i, val, bits) in byp {
+                let s = ev.symbols[i];
+                assert_eq!((s.coding, s.value, s.bypass_bits, s.estimated_bits()), (EntropyCoding::Bypass, val, bits, Some(f64::from(bits))));
+            }
+        };
+        let c1: &[u16] = &[26930, 23847, 18314, 11606, 4880, 493, 344];
+        chk_ent(TILES, 0, rect(0, 0, 64, 64), 0, &[(0, 0, &[85]), (1, 0, c1), (2, 4, &[4545, 1120, 457, 241]), (3, 3, &[18803, 11789, 6250]), (4, 0, &[12660])], &[], &[(59488, 48833, 18), (59376, 48721, 18), (42656, 36, 16), (49152, 9229, 8), (37056, 36917, 6), (45744, 45467, 5), (45744, 36911, 0), (45744, 20831, -3), (45744, 13103, -7)]);
+        chk_ent(TILES, 1, rect(64, 0, 64, 32), 0, &[(0, 0, &[85]), (1, 4, c1), (2, 0, &[12404]), (4, 0, &[584, 73, 24, 20])], &[(3, 1, 2)], &[(52432, 16693, 56), (52336, 16597, 56), (42528, 35094, 54), (53024, 38156, 53), (53024, 46576, 51), (52048, 45600, 51)]);
+        chk_ent(FILTERS, 0, rect(0, 0, 32, 32), 1, &[(0, 0, &[32164]), (1, 7, &[32134, 30991, 28895, 26475, 20115, 8943, 8056]), (3, 1, &[14442]), (5, 0, &[477, 20]), (9, 1, &[4677, 126, 20])], &[(2, 3, 2), (4, 255, 8)], &[(45888, 45016, 61102), (55808, 2, 61096), (54144, 9, 61094), (54144, 36, 61092), (47472, 73, 61091), (47472, 18798, 61083)]);
+
+        let blk = BlkId::new(1, Tree::Shared, rect(64, 0, 64, 32));
+        let (rep, _) = capture(TILES, 4, Req::new(|_| true, None, 1000, usize::MAX).with_entropy(EntScope::Block(blk)));
+        let ent = rep.entropy.unwrap();
+        assert_eq!((rep.status, ent.transform_for(0), ent.transform_for(ent.symbols.len())), (St::Complete, None, None));
+        let owners: HashSet<_> = (0..ent.symbols.len()).filter_map(|i| ent.transform_for(i)).collect();
+        assert_eq!(owners, HashSet::from([BlockTransformId::new(blk, PlaneId::Y, rect(64, 0, 64, 32)), BlockTransformId::new(blk, PlaneId::U, rect(32, 0, 32, 16)), BlockTransformId::new(blk, PlaneId::V, rect(32, 0, 32, 16))]));
+        assert!(ent.symbols.iter().enumerate().all(|(i, s)| s.syntax.is_none_or(|x| x.key != "all_zero") || ent.transform_for(i).is_some()));
+
+        let (sc0, tiles_exp) = (EntScope::Block(BlkId::new(0, Tree::Shared, rect(0, 0, 64, 64))), base_hashes(TILES));
+        for (evs, bytes) in [(2, usize::MAX), (usize::MAX, 3 * size_of::<EntropySymbol>() - 1)] {
+            let (rep, pics) = capture(TILES, 1, Req::new(|_| true, None, evs, bytes).with_entropy(sc0));
+            let ev = rep.entropy.unwrap();
+            assert!(rep.status == St::Truncated && ev.symbols.len() == 2 && ev.symbols.capacity() <= 2 && ev.end_ordinal > ev.symbols[1].ordinal && pic_hashes(&pics) == tiles_exp);
+        }
+        let polls = AtomicUsize::new(0);
+        let (rep, pics) = capture(TILES, 1, Req::new(|_| true, None, 100, usize::MAX).with_entropy(sc0).with_cancellation(move || polls.fetch_add(1, Ordering::Relaxed) >= 2));
+        let ev = rep.entropy.unwrap();
+        assert!(rep.status == St::Cancelled && ev.symbols.len() == 2 && ev.end_ordinal > ev.symbols[1].ordinal && pic_hashes(&pics) == tiles_exp);
+
+        let owners_of = |e: &BlockEntropyEvidence| -> Vec<_> { (0..e.symbols.len()).map(|i| e.transform_for(i)).collect() };
+        let mut split_reads = 0;
+        for (fx, coded) in [(TILES, rect(0, 0, 64, 64)), (FILTERS, rect(0, 0, 32, 32))] {
+            let (tx, exp) = (sel_tx(fx, 0, PlaneId::Y, coded), base_hashes(fx));
+            for sc in [EntScope::Block(tx.block), EntScope::Transform(tx)] {
+                let part = |start: u64, evs: usize| {
+                    let (rep, pics) = capture(fx, 4, Req::new(|_| true, None, evs, usize::MAX).with_entropy(sc).with_entropy_start(start));
+                    assert_eq!(pic_hashes(&pics), exp);
+                    (rep.status, rep.entropy.unwrap())
+                };
+                let (st, full) = part(0, 100_000);
+                let page_len = full.symbols.len().div_ceil(3);
+                assert!(st == St::Complete && page_len > 1);
+                let (full_o, mid, split) = (owners_of(&full), full.symbols.len() / 2, full.symbols.iter().position(|r| r.bypass_bits > 1));
+                split_reads += usize::from(split.is_some());
+                for (start, first) in [(full.symbols[mid].ordinal, mid)].into_iter().chain(split.map(|i| (full.symbols[i].ordinal + 1, i + 1))) {
+                    let (s, tail) = part(start, 100_000);
+                    assert!(s == St::Complete && tail.end_ordinal == full.end_ordinal && tail.symbols == full.symbols[first..] && owners_of(&tail) == full_o[first..]);
+                }
+                let (mut start, mut idx, mut trunc_mid) = (0, 0, false);
+                loop {
+                    let (s, page) = part(start, page_len);
+                    let end = idx + page.symbols.len();
+                    assert!(page.symbols == full.symbols[idx..end] && owners_of(&page) == full_o[idx..end] && page.end_ordinal == full.end_ordinal);
+                    idx = end;
+                    if s == St::Complete { break; }
+                    assert_eq!(s, St::Truncated);
+                    trunc_mid |= start > 0;
+                    let last = page.symbols[page_len - 1];
+                    start = last.ordinal + u64::from(last.bypass_bits.max(1));
+                }
+                assert!(idx == full.symbols.len() && trunc_mid);
+                for start in [full.end_ordinal, u64::MAX] {
+                    let (s, empty) = part(start, page_len);
+                    assert!(s == St::Complete && empty.symbols.is_empty() && empty.end_ordinal == full.end_ordinal);
+                }
+            }
+        }
+        assert!(split_reads > 0);
+
+        let req = Req::new(|_| true, None, 100_000, usize::MAX).with_entropy(sc0).with_frame_limit(NonZeroUsize::new(2).unwrap());
+        let (mut dec, cap) = Decoder::new_with_block_evidence(settings(4), req).unwrap();
+        let pics = decode(&mut dec, SUBPEL).unwrap();
+        let (r0, r1) = (cap.take().unwrap(), cap.take().unwrap());
+        let (e0, e1) = (r0.entropy.unwrap(), r1.entropy.unwrap());
+        assert_eq!((r0.status, r1.status, r0.frame.unwrap().provenance, r1.frame.unwrap().provenance), (St::Complete, St::Complete, pics[0].provenance(), pics[1].provenance()));
+        assert!(e0.scope == sc0 && e1.scope == sc0 && e0.symbols[0].ordinal == 0 && e1.symbols[0].ordinal == 0 && e0.symbols != e1.symbols && cap.is_finished());
+
+        let cctx = fx!("syn-cctx-444-intra-128x128.ivf");
+        let tx = sel_tx(cctx, 0, PlaneId::U, rect(12, 4, 4, 4));
+        for sc in [EntScope::Block(tx.block), EntScope::Transform(tx)] {
+            let (rep, _) = capture(cctx, 1, Req::new(|_| true, None, 100_000, usize::MAX).with_entropy(sc));
+            let ev = rep.entropy.unwrap();
+            assert!(rep.status == St::Complete && ev.symbols.iter().enumerate().any(|(i, s)| s.value == 5 && s.syntax.is_some_and(|x| x.key == "cctx_type") && ev.transform_for(i).is_none()));
+            assert!((0..ev.symbols.len()).any(|i| ev.transform_for(i) == Some(tx)));
+        }
     }
 }
 

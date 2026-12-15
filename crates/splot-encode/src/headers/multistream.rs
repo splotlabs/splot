@@ -7,6 +7,7 @@
 
 use crate::headers::inter_stream::annexb_obu;
 use crate::headers::stream::EncoderHeaderError;
+use crate::write::WriteError;
 use splot_core::headers::AggregateInfo;
 use splot_core::headers::atlas_segment::{
     AtlasLabelSegmentInfo, AtlasModeInfo, AtlasMultistreamInfo, AtlasMultistreamSegment,
@@ -25,7 +26,6 @@ use splot_core::obu::ParsedObu;
 use splot_core::types::{
     EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
 };
-use splot_core::write::WriteError;
 
 /// Per-substream summary used to assemble multistream global OBUs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

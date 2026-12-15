@@ -82,7 +82,7 @@ bench = false
 [[bin]]
 name = "symbol_encoder_bytes"
 path = "fuzz_targets/symbol_encoder_bytes.rs"
-required-features = ["core"]
+required-features = ["encode"]
 test = false
 doc = false
 bench = false
@@ -186,7 +186,7 @@ bench = false
 [[bin]]
 name = "roundtrip_obu_bytes"
 path = "fuzz_targets/roundtrip_obu_bytes.rs"
-required-features = ["core"]
+required-features = ["encode"]
 test = false
 doc = false
 bench = false

@@ -16,9 +16,9 @@ use crate::encoder_syntax::{
     gdf_errors_with_recorder, tile_count,
 };
 use crate::headers::{FrameFilterParams, FrameGdf};
+use crate::symbol_encoder::adapt_cdf_u16;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::adapt_cdf_u16;
 use splot_recon::{DecodedFrame, PlaneId};
 
 use super::ccso::rd;

@@ -2,327 +2,145 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 #![no_main]
 
-#[path = "../support/recon.rs"]
-mod recon_support;
-use recon_support::FuzzInput;
-
 use libfuzzer_sys::fuzz_target;
+use splot_fuzz::FuzzInput;
 use splot_recon::{ReconError, ReferenceFrameStore, ReferenceSlot};
 
-const MAX_RAW_CAPACITY: usize = 32;
-const MAX_RAW_SLOT: usize = 20;
-const MAX_OPERATIONS: usize = 64;
-const PAYLOAD_BYTES: usize = 4;
+type Meta = (u16, u8, [u8; 4]);
 
 fuzz_target!(|data: &[u8]| {
     let mut input = FuzzInput::new(data);
     assert_eq!(ReferenceSlot::MAX_SLOTS, 16);
-    assert_slot_construction();
-    assert_capacity_construction(input.byte());
-    let initial_capacity = capacity_from_seed(input.byte());
-    let operation_count = 1 + usize::from(input.byte()) % MAX_OPERATIONS;
-    let mut case = StoreCase::new(initial_capacity);
-    for _ in 0..operation_count {
-        match input.byte() % 9 {
+    for s in 0..=20 {
+        assert_slot(s);
+    }
+    let cap = input.bounded(32);
+    match ReferenceFrameStore::<Meta>::with_capacity(cap) {
+        Ok(st) => assert!(
+            (1..=16).contains(&cap)
+                && st.capacity() == cap
+                && st.is_empty()
+                && st.entries().count() == 0
+        ),
+        Err(ReconError::InvalidReferenceStoreCapacity {
+            capacity,
+            max_slots,
+        }) => assert!((cap == 0 || cap > 16) && capacity == cap && max_slots == 16),
+        Err(e) => panic!("unexpected capacity error: {e:?}"),
+    }
+    let mut store = ReferenceFrameStore::<Meta>::with_capacity(cap).ok();
+    let mut oracle: Vec<Option<Meta>> = store
+        .as_ref()
+        .map_or_else(Vec::new, |s| vec![None; s.capacity()]);
+    let read_meta =
+        |i: &mut FuzzInput<'_>| (i.word(), i.byte(), [i.byte(), i.byte(), i.byte(), i.byte()]);
+    for _ in 0..input.range1(64) {
+        match input.byte() % 8 {
             0 => {
-                let capacity = capacity_from_seed(input.byte());
-                case.reset(capacity);
+                store = ReferenceFrameStore::with_capacity(input.bounded(32)).ok();
+                oracle = store
+                    .as_ref()
+                    .map_or_else(Vec::new, |s| vec![None; s.capacity()]);
             }
-            1 => {
-                let raw_slot = raw_slot_from_seed(input.byte());
-                assert_slot(raw_slot);
-            }
-            2 => {
-                let raw_slot = raw_slot_from_seed(input.byte());
-                case.assert_contains(raw_slot);
-            }
+            1 => assert_slot(input.bounded(20)),
+            2 => check_get(store.as_ref(), &oracle, input.bounded(20)),
             3 => {
-                let raw_slot = raw_slot_from_seed(input.byte());
-                case.assert_get(raw_slot);
-            }
-            4 => {
-                let raw_slot = raw_slot_from_seed(input.byte());
-                let payload = payload_from_input(&mut input);
-                case.assert_put(raw_slot, payload);
-            }
-            5 => {
-                let raw_slot = raw_slot_from_seed(input.byte());
-                case.assert_take(raw_slot);
-            }
-            6 => {
-                case.clear();
-            }
-            7 => {
-                case.assert_entries();
-            }
-            _ => {
-                let raw_mask = mask_from_input(&mut input);
-                let payload = payload_from_input(&mut input).into_meta();
-                for raw_slot in
-                    (0..ReferenceSlot::MAX_SLOTS).filter(|slot| raw_mask & (1 << slot) != 0)
-                {
-                    let meta = refresh_payload_meta(payload, slot_from_valid_index(raw_slot));
-                    case.assert_put(raw_slot, Payload::new(meta));
+                let (raw, m) = (input.bounded(20), read_meta(&mut input));
+                if let (Ok(slot), Some(st)) = (ReferenceSlot::new(raw), store.as_mut()) {
+                    match st.put(slot, m) {
+                        Ok(prev) => {
+                            assert!(raw < oracle.len() && prev == oracle[raw]);
+                            oracle[raw] = Some(m);
+                        }
+                        Err(ReconError::ReferenceSlotOutOfBounds { slot: s, capacity }) => {
+                            assert!(raw >= oracle.len() && s == slot && capacity == oracle.len())
+                        }
+                        Err(e) => panic!("put error: {e:?}"),
+                    }
                 }
             }
+            4 => {
+                let raw = input.bounded(20);
+                if let (Ok(slot), Some(st)) = (ReferenceSlot::new(raw), store.as_mut()) {
+                    match st.take(slot) {
+                        Ok(prev) => assert!(raw < oracle.len() && prev == oracle[raw].take()),
+                        Err(ReconError::ReferenceSlotOutOfBounds { slot: s, capacity }) => {
+                            assert!(raw >= oracle.len() && s == slot && capacity == oracle.len())
+                        }
+                        Err(e) => panic!("take error: {e:?}"),
+                    }
+                }
+            }
+            5 => {
+                if let Some(st) = store.as_mut() {
+                    st.clear();
+                    oracle.fill(None);
+                }
+            }
+            6 => {
+                let (mask, base) = (input.u32_le(), read_meta(&mut input));
+                if let Some(st) = store.as_mut() {
+                    for s in (0..16).filter(|s| mask & (1 << s) != 0) {
+                        if let Ok(slot) = ReferenceSlot::new(s) {
+                            let m = (
+                                base.0.wrapping_add(s as u16),
+                                base.1.wrapping_add(s as u8),
+                                base.2.map(|b| b.wrapping_add(s as u8)),
+                            );
+                            if let Ok(prev) = st.put(slot, m) {
+                                assert_eq!(prev, oracle[s]);
+                                oracle[s] = Some(m);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        case.assert_invariants();
+        if let Some(st) = store.as_ref() {
+            let occ = oracle.iter().filter(|x| x.is_some()).count();
+            assert!(
+                st.capacity() == oracle.len()
+                    && st.occupied() == occ
+                    && st.is_empty() == (occ == 0)
+            );
+            let got: Vec<_> = st
+                .entries()
+                .map(|e| (e.slot().index(), *e.frame()))
+                .collect();
+            let want: Vec<_> = oracle
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| m.map(|m| (i, m)))
+                .collect();
+            assert_eq!(got, want);
+            for s in 0..=16 {
+                check_get(Some(st), &oracle, s);
+            }
+        }
     }
 });
 
-fn assert_slot_construction() {
-    for raw_slot in 0..=MAX_RAW_SLOT {
-        assert_slot(raw_slot);
-    }
-}
-
-fn assert_slot(raw_slot: usize) {
-    match ReferenceSlot::new(raw_slot) {
-        Ok(slot) => {
-            assert!(raw_slot < ReferenceSlot::MAX_SLOTS);
-            assert_eq!(slot.index(), raw_slot);
-        }
+fn assert_slot(raw: usize) {
+    match ReferenceSlot::new(raw) {
+        Ok(slot) => assert!(raw < 16 && slot.index() == raw),
         Err(ReconError::InvalidReferenceSlotIndex { index, max_slots }) => {
-            assert!(raw_slot >= ReferenceSlot::MAX_SLOTS);
-            assert_eq!(index, raw_slot);
-            assert_eq!(max_slots, ReferenceSlot::MAX_SLOTS);
+            assert!(raw >= 16 && index == raw && max_slots == 16)
         }
-        Err(other) => panic!("unexpected reference slot error: {other:?}"),
+        Err(e) => panic!("slot error: {e:?}"),
     }
 }
 
-fn assert_capacity_construction(seed: u8) {
-    let capacity = capacity_from_seed(seed);
-    match ReferenceFrameStore::<Payload>::with_capacity(capacity) {
-        Ok(store) => {
-            assert!((1..=ReferenceSlot::MAX_SLOTS).contains(&capacity));
-            assert_eq!(store.capacity(), capacity);
-            assert_eq!(store.occupied(), 0);
-            assert!(store.is_empty());
-            assert_eq!(store.entries().count(), 0);
+fn check_get(store: Option<&ReferenceFrameStore<Meta>>, oracle: &[Option<Meta>], raw: usize) {
+    let (Ok(slot), Some(st)) = (ReferenceSlot::new(raw), store) else {
+        return;
+    };
+    assert_eq!(st.contains_slot(slot), raw < oracle.len());
+    match st.get(slot) {
+        Ok(f) => assert!(raw < oracle.len() && f.copied() == oracle[raw]),
+        Err(ReconError::ReferenceSlotOutOfBounds { slot: s, capacity }) => {
+            assert!(raw >= oracle.len() && s == slot && capacity == oracle.len())
         }
-        Err(ReconError::InvalidReferenceStoreCapacity {
-            capacity: observed,
-            max_slots,
-        }) => {
-            assert!(capacity == 0 || capacity > ReferenceSlot::MAX_SLOTS);
-            assert_eq!(observed, capacity);
-            assert_eq!(max_slots, ReferenceSlot::MAX_SLOTS);
-        }
-        Err(other) => panic!("unexpected reference store capacity error: {other:?}"),
-    }
-}
-
-fn capacity_from_seed(seed: u8) -> usize {
-    usize::from(seed) % (MAX_RAW_CAPACITY + 1)
-}
-
-fn raw_slot_from_seed(seed: u8) -> usize {
-    usize::from(seed) % (MAX_RAW_SLOT + 1)
-}
-
-fn mask_from_input(input: &mut FuzzInput<'_>) -> u32 {
-    u32::from_le_bytes([input.byte(), input.byte(), input.byte(), input.byte()])
-}
-
-fn payload_from_input(input: &mut FuzzInput<'_>) -> Payload {
-    let id = u16::from_le_bytes([input.byte(), input.byte()]);
-    let tag = input.byte();
-    let bytes = [input.byte(), input.byte(), input.byte(), input.byte()];
-    Payload::new(PayloadMeta { id, tag, bytes })
-}
-
-#[derive(Debug)]
-struct StoreCase {
-    store: Option<ReferenceFrameStore<Payload>>,
-    oracle: Vec<Option<PayloadMeta>>,
-}
-
-impl StoreCase {
-    fn new(capacity: usize) -> Self {
-        let store = ReferenceFrameStore::with_capacity(capacity).ok();
-        let oracle = match store.as_ref() {
-            Some(store) => vec![None; store.capacity()],
-            None => Vec::new(),
-        };
-        Self { store, oracle }
-    }
-
-    fn reset(&mut self, capacity: usize) {
-        *self = Self::new(capacity);
-    }
-
-    fn clear(&mut self) {
-        if let Some(store) = self.store.as_mut() {
-            store.clear();
-            self.oracle.fill(None);
-        }
-    }
-
-    fn assert_contains(&self, raw_slot: usize) {
-        let Some(slot) = ReferenceSlot::new(raw_slot).ok() else {
-            return;
-        };
-        if let Some(store) = self.store.as_ref() {
-            assert_eq!(store.contains_slot(slot), raw_slot < self.oracle.len());
-        }
-    }
-
-    fn assert_get(&self, raw_slot: usize) {
-        let Some(slot) = ReferenceSlot::new(raw_slot).ok() else {
-            return;
-        };
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
-        match store.get(slot) {
-            Ok(frame) => {
-                assert!(raw_slot < self.oracle.len());
-                assert_eq!(frame.map(Payload::meta), self.oracle[raw_slot].as_ref());
-            }
-            Err(ReconError::ReferenceSlotOutOfBounds {
-                slot: observed,
-                capacity,
-            }) => {
-                assert!(raw_slot >= self.oracle.len());
-                assert_eq!(observed, slot);
-                assert_eq!(capacity, self.oracle.len());
-            }
-            Err(other) => panic!("unexpected get error: {other:?}"),
-        }
-    }
-
-    fn assert_put(&mut self, raw_slot: usize, payload: Payload) {
-        let Some(slot) = ReferenceSlot::new(raw_slot).ok() else {
-            return;
-        };
-        let Some(store) = self.store.as_mut() else {
-            return;
-        };
-        let meta = payload.meta;
-        match store.put(slot, payload) {
-            Ok(previous) => {
-                assert!(raw_slot < self.oracle.len());
-                let expected_previous = self.oracle[raw_slot];
-                assert_eq!(
-                    previous.map(|payload| payload.into_meta()),
-                    expected_previous
-                );
-                self.oracle[raw_slot] = Some(meta);
-            }
-            Err(ReconError::ReferenceSlotOutOfBounds {
-                slot: observed,
-                capacity,
-            }) => {
-                assert!(raw_slot >= self.oracle.len());
-                assert_eq!(observed, slot);
-                assert_eq!(capacity, self.oracle.len());
-            }
-            Err(other) => panic!("unexpected put error: {other:?}"),
-        }
-    }
-
-    fn assert_take(&mut self, raw_slot: usize) {
-        let Some(slot) = ReferenceSlot::new(raw_slot).ok() else {
-            return;
-        };
-        let Some(store) = self.store.as_mut() else {
-            return;
-        };
-        match store.take(slot) {
-            Ok(previous) => {
-                assert!(raw_slot < self.oracle.len());
-                let expected_previous = self.oracle[raw_slot].take();
-                assert_eq!(
-                    previous.map(|payload| payload.into_meta()),
-                    expected_previous
-                );
-            }
-            Err(ReconError::ReferenceSlotOutOfBounds {
-                slot: observed,
-                capacity,
-            }) => {
-                assert!(raw_slot >= self.oracle.len());
-                assert_eq!(observed, slot);
-                assert_eq!(capacity, self.oracle.len());
-            }
-            Err(other) => panic!("unexpected take error: {other:?}"),
-        }
-    }
-
-    fn assert_entries(&self) {
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
-        let entries: Vec<(usize, PayloadMeta)> = store
-            .entries()
-            .map(|entry| (entry.slot().index(), *entry.frame().meta()))
-            .collect();
-        let expected: Vec<(usize, PayloadMeta)> = self
-            .oracle
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, payload)| payload.map(|payload| (slot, payload)))
-            .collect();
-        assert_eq!(entries, expected);
-        assert!(entries.windows(2).all(|pair| pair[0].0 < pair[1].0));
-    }
-
-    fn assert_invariants(&self) {
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
-        let expected_occupied = self.oracle.iter().filter(|slot| slot.is_some()).count();
-        assert_eq!(store.capacity(), self.oracle.len());
-        assert_eq!(store.occupied(), expected_occupied);
-        assert_eq!(store.is_empty(), expected_occupied == 0);
-        assert!(store.occupied() <= store.capacity());
-        self.assert_entries();
-        for raw_slot in 0..=ReferenceSlot::MAX_SLOTS {
-            self.assert_contains(raw_slot);
-            self.assert_get(raw_slot);
-        }
-    }
-}
-
-fn slot_from_valid_index(index: usize) -> ReferenceSlot {
-    match ReferenceSlot::new(index) {
-        Ok(slot) => slot,
-        Err(other) => panic!("valid refresh slot unexpectedly failed: {other:?}"),
-    }
-}
-
-fn refresh_payload_meta(base: PayloadMeta, slot: ReferenceSlot) -> PayloadMeta {
-    let delta = slot.index() as u8;
-    PayloadMeta {
-        id: base.id.wrapping_add(slot.index() as u16),
-        tag: base.tag.wrapping_add(delta),
-        bytes: base.bytes.map(|byte| byte.wrapping_add(delta)),
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PayloadMeta {
-    id: u16,
-    tag: u8,
-    bytes: [u8; PAYLOAD_BYTES],
-}
-
-#[derive(Debug)]
-struct Payload {
-    meta: PayloadMeta,
-}
-
-impl Payload {
-    const fn new(meta: PayloadMeta) -> Self {
-        Self { meta }
-    }
-
-    const fn meta(&self) -> &PayloadMeta {
-        &self.meta
-    }
-
-    fn into_meta(self) -> PayloadMeta {
-        self.meta
+        Err(e) => panic!("get error: {e:?}"),
     }
 }

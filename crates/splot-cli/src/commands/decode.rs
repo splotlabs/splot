@@ -93,114 +93,43 @@ pub(crate) struct DecodeArgs {
     #[arg(long)]
     skip_film_grain: bool,
     /// Temporal enhancement layers to decode and emit: `all` (default) or `0..=3` (layers `0..=LAYER`).
-    #[arg(
-        long,
-        value_name = "LAYER",
-        value_parser = parse_temporal_layer,
-        conflicts_with = "temporal_output_mask"
-    )]
+    #[arg(long, value_name = "LAYER", value_parser = parse_temporal_layer, conflicts_with = "temporal_output_mask")]
     temporal_layer: Option<TemporalLayerSelection>,
     /// Bitmask (`1..=15` or `0x1..=0xf`) of temporal layers to emit; transitive dependencies still decode.
-    #[arg(
-        long,
-        value_name = "MASK",
-        value_parser = parse_temporal_output_mask,
-        conflicts_with = "temporal_layer"
-    )]
+    #[arg(long, value_name = "MASK", value_parser = parse_temporal_output_mask, conflicts_with = "temporal_layer")]
     temporal_output_mask: Option<TemporalLayerSelection>,
     /// Embedded layer to decode and emit: `all` (default) or `0..=7`.
-    #[arg(
-        long,
-        value_name = "LAYER",
-        value_parser = parse_embedded_layer,
-        conflicts_with = "embedded_output_mask"
-    )]
+    #[arg(long, value_name = "LAYER", value_parser = parse_embedded_layer, conflicts_with = "embedded_output_mask")]
     embedded_layer: Option<EmbeddedLayerSelection>,
     /// Bitmask (`1..=255` or `0x1..=0xff`) of embedded layers to emit; transitive dependencies still decode.
-    #[arg(
-        long,
-        value_name = "MASK",
-        value_parser = parse_embedded_output_mask,
-        conflicts_with = "embedded_layer"
-    )]
+    #[arg(long, value_name = "MASK", value_parser = parse_embedded_output_mask, conflicts_with = "embedded_layer")]
     embedded_output_mask: Option<EmbeddedLayerSelection>,
     /// Extended layer to decode and emit: `all` (default) or `0..=30`.
-    #[arg(
-        long,
-        value_name = "LAYER",
-        value_parser = parse_extended_layer,
-        conflicts_with = "extended_output_mask"
-    )]
+    #[arg(long, value_name = "LAYER", value_parser = parse_extended_layer, conflicts_with = "extended_output_mask")]
     extended_layer: Option<ExtendedLayerSelection>,
     /// Bitmask (`1..=2147483647` or `0x1..=0x7fffffff`) of extended layers to emit.
-    #[arg(
-        long,
-        value_name = "MASK",
-        value_parser = parse_extended_output_mask,
-        conflicts_with = "extended_layer"
-    )]
+    #[arg(long, value_name = "MASK", value_parser = parse_extended_output_mask, conflicts_with = "extended_layer")]
     extended_output_mask: Option<ExtendedLayerSelection>,
     /// Operating point to decode: `global:OPS_ID:OP_INDEX` or `local:XLAYER:OPS_ID:OP_INDEX`.
-    #[arg(
-        long,
-        value_name = "SPEC",
-        value_parser = parse_operating_point,
-        conflicts_with_all = [
-            "temporal_layer",
-            "temporal_output_mask",
-            "embedded_layer",
-            "embedded_output_mask",
-            "extended_layer",
-            "extended_output_mask",
-        ]
-    )]
+    #[arg(long, value_name = "SPEC", value_parser = parse_operating_point, conflicts_with_all = ["temporal_layer", "temporal_output_mask", "embedded_layer", "embedded_output_mask", "extended_layer", "extended_output_mask"])]
     operating_point: Option<OperatingPointSelection>,
 }
 
-fn parse_layer_arg(value: &str, max: u8, name: &str) -> core::result::Result<Option<u8>, String> {
-    if value.eq_ignore_ascii_case("all") {
+fn parse_layer_arg(v: &str, max: u8, name: &str) -> core::result::Result<Option<u8>, String> {
+    if v.eq_ignore_ascii_case("all") {
         return Ok(None);
     }
-    match value.parse::<u8>() {
+    match v.parse::<u8>() {
         Ok(id) if id <= max => Ok(Some(id)),
         _ => Err(format!(
             "{name} layer must be 'all' or an integer in 0..={max}"
         )),
     }
 }
-
-fn parse_temporal_layer(value: &str) -> core::result::Result<TemporalLayerSelection, String> {
-    Ok(
-        parse_layer_arg(value, 3, "temporal")?.map_or(TemporalLayerSelection::All, |id| {
-            TemporalLayerSelection::Target(TemporalLayerId::from_bits(id))
-        }),
-    )
-}
-
-fn parse_embedded_layer(value: &str) -> core::result::Result<EmbeddedLayerSelection, String> {
-    Ok(
-        parse_layer_arg(value, 7, "embedded")?.map_or(EmbeddedLayerSelection::All, |id| {
-            EmbeddedLayerSelection::Target(EmbeddedLayerId::from_bits(id))
-        }),
-    )
-}
-
-fn parse_extended_layer(value: &str) -> core::result::Result<ExtendedLayerSelection, String> {
-    Ok(
-        parse_layer_arg(value, 30, "extended")?.map_or(ExtendedLayerSelection::All, |id| {
-            ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(id))
-        }),
-    )
-}
-
-fn parse_output_mask(value: &str, max: u32, name: &str) -> core::result::Result<u32, String> {
-    let mask = if let Some(hex) = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-    {
-        u32::from_str_radix(hex, 16)
-    } else {
-        value.parse::<u32>()
+fn parse_output_mask(v: &str, max: u32, name: &str) -> core::result::Result<u32, String> {
+    let mask = match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => v.parse::<u32>(),
     }
     .map_err(|_| format!("{name} output mask must be an integer in 1..={max}"))?;
     if mask == 0 || mask > max {
@@ -210,59 +139,69 @@ fn parse_output_mask(value: &str, max: u32, name: &str) -> core::result::Result<
     }
     Ok(mask)
 }
-
-fn parse_temporal_output_mask(value: &str) -> core::result::Result<TemporalLayerSelection, String> {
-    Ok(TemporalLayerSelection::OutputMask(
-        parse_output_mask(value, 0x0F, "temporal")? as u8,
-    ))
+macro_rules! layer_parsers {
+    ($(($lf:ident, $mf:ident, $sel:ident, $id:ident, $lmax:literal, $mmax:literal, $mty:ty, $name:literal)),* $(,)?) => {$(
+        fn $lf(v: &str) -> core::result::Result<$sel, String> {
+            Ok(parse_layer_arg(v, $lmax, $name)?.map_or($sel::All, |id| $sel::Target($id::from_bits(id))))
+        }
+        fn $mf(v: &str) -> core::result::Result<$sel, String> {
+            Ok($sel::OutputMask(parse_output_mask(v, $mmax, $name)? as $mty))
+        }
+    )*};
 }
-
-fn parse_embedded_output_mask(value: &str) -> core::result::Result<EmbeddedLayerSelection, String> {
-    Ok(EmbeddedLayerSelection::OutputMask(
-        parse_output_mask(value, u32::from(u8::MAX), "embedded")? as u8,
-    ))
-}
-
-fn parse_extended_output_mask(value: &str) -> core::result::Result<ExtendedLayerSelection, String> {
-    Ok(ExtendedLayerSelection::OutputMask(parse_output_mask(
-        value,
+layer_parsers!(
+    (
+        parse_temporal_layer,
+        parse_temporal_output_mask,
+        TemporalLayerSelection,
+        TemporalLayerId,
+        3,
+        0x0F,
+        u8,
+        "temporal"
+    ),
+    (
+        parse_embedded_layer,
+        parse_embedded_output_mask,
+        EmbeddedLayerSelection,
+        EmbeddedLayerId,
+        7,
+        0xFF,
+        u8,
+        "embedded"
+    ),
+    (
+        parse_extended_layer,
+        parse_extended_output_mask,
+        ExtendedLayerSelection,
+        ExtendedLayerId,
+        30,
         0x7FFF_FFFF,
-        "extended",
-    )?))
-}
+        u32,
+        "extended"
+    ),
+);
 
-fn parse_u8_bounded(value: &str, max: u8, name: &str) -> core::result::Result<u8, String> {
-    match value.parse::<u8>() {
-        Ok(parsed) if parsed <= max => Ok(parsed),
-        _ => Err(format!("{name} must be an integer in 0..={max}")),
-    }
+fn parse_u8_bounded(v: &str, max: u8, name: &str) -> core::result::Result<u8, String> {
+    v.parse::<u8>()
+        .ok()
+        .filter(|&p| p <= max)
+        .ok_or_else(|| format!("{name} must be an integer in 0..={max}"))
 }
-
-fn parse_operating_point(value: &str) -> core::result::Result<OperatingPointSelection, String> {
-    let mut parts = value.split(':');
-    match (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) {
-        (Some(scope), Some(ops_id), Some(op_index), None, None)
-            if scope.eq_ignore_ascii_case("global") =>
-        {
+fn parse_operating_point(v: &str) -> core::result::Result<OperatingPointSelection, String> {
+    let mut p = v.split(':');
+    match (p.next(), p.next(), p.next(), p.next(), p.next()) {
+        (Some(s), Some(id), Some(idx), None, None) if s.eq_ignore_ascii_case("global") => {
             Ok(OperatingPointSelection::Global {
-                ops_id: parse_u8_bounded(ops_id, MAX_OPS_ID, "ops_id")?,
-                op_index: parse_u8_bounded(op_index, MAX_OP_INDEX, "op_index")?,
+                ops_id: parse_u8_bounded(id, MAX_OPS_ID, "ops_id")?,
+                op_index: parse_u8_bounded(idx, MAX_OP_INDEX, "op_index")?,
             })
         }
-        (Some(scope), Some(xlayer), Some(ops_id), Some(op_index), None)
-            if scope.eq_ignore_ascii_case("local") =>
-        {
-            let xlayer_id = parse_u8_bounded(xlayer, 30, "extended layer")?;
+        (Some(s), Some(xl), Some(id), Some(idx), None) if s.eq_ignore_ascii_case("local") => {
             Ok(OperatingPointSelection::Local {
-                xlayer_id: ExtendedLayerId::from_bits(xlayer_id),
-                ops_id: parse_u8_bounded(ops_id, MAX_OPS_ID, "ops_id")?,
-                op_index: parse_u8_bounded(op_index, MAX_OP_INDEX, "op_index")?,
+                xlayer_id: ExtendedLayerId::from_bits(parse_u8_bounded(xl, 30, "extended layer")?),
+                ops_id: parse_u8_bounded(id, MAX_OPS_ID, "ops_id")?,
+                op_index: parse_u8_bounded(idx, MAX_OP_INDEX, "op_index")?,
             })
         }
         _ => Err(
@@ -271,207 +210,157 @@ fn parse_operating_point(value: &str) -> core::result::Result<OperatingPointSele
         ),
     }
 }
-
-fn parse_y4m_frame_rate(value: &str) -> core::result::Result<Y4mFrameRate, String> {
-    let (numerator, denominator) = value
+fn parse_y4m_frame_rate(v: &str) -> core::result::Result<Y4mFrameRate, String> {
+    let (n, d) = v
         .split_once(':')
         .ok_or_else(|| "frame rate must use NUM:DEN syntax".to_owned())?;
-    let numerator = numerator
-        .parse::<u32>()
+    let n = n
+        .parse()
         .map_err(|_| "frame-rate numerator must be a 32-bit unsigned integer".to_owned())?;
-    let denominator = denominator
-        .parse::<u32>()
+    let d = d
+        .parse()
         .map_err(|_| "frame-rate denominator must be a 32-bit unsigned integer".to_owned())?;
-    Y4mFrameRate::new(numerator, denominator).map_err(|error| error.to_string())
+    Y4mFrameRate::new(n, d).map_err(|e| e.to_string())
+}
+
+struct OptD<T>(Option<T>);
+impl<T: core::fmt::Display> core::fmt::Display for OptD<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.as_ref().map_or(Ok(()), |v| v.fmt(f))
+    }
 }
 
 fn render_text_diagnostic(
     report: &DecodeDiagnosticReport,
-    output_format: DecodeOutputFormat,
+    fmt: DecodeOutputFormat,
 ) -> io::Result<()> {
-    let mut err = BufWriter::new(io::stderr().lock());
-    let diagnostic = &report.diagnostic;
-    writeln!(err, "rule_id: {}", diagnostic.rule_id)?;
-    writeln!(err, "severity: {}", diagnostic.severity)?;
+    let (mut err, d) = (BufWriter::new(io::stderr().lock()), &report.diagnostic);
     writeln!(
         err,
-        "spec_section: {}",
-        diagnostic.spec_section.unwrap_or_default()
+        "rule_id: {}\nseverity: {}\nspec_section: {}\nmessage: {}\noutput_format: {}",
+        d.rule_id,
+        d.severity,
+        d.spec_section.unwrap_or_default(),
+        d.message,
+        fmt.as_str()
     )?;
-    writeln!(err, "message: {}", diagnostic.message)?;
-    writeln!(err, "output_format: {}", output_format.as_str())?;
     match &report.details {
-        DecodeDiagnosticDetails::MalformedSource(details) => {
-            writeln!(err, "detail_kind: malformed_source")?;
-            writeln!(err, "source_issue_kind: {}", details.source_issue_kind)?;
-            writeln!(
-                err,
-                "parser_rule_id: {}",
-                details.parser_rule_id.unwrap_or_default()
-            )?;
-            writeln!(err, "byte_offset: {}", OptDisplay(details.byte_offset))?;
-            writeln!(err, "ivf_frame_index: {}", OptDisplay(details.frame_index))?;
-            writeln!(err, "parser_message: {}", details.parser_message)?;
-        }
-        DecodeDiagnosticDetails::ResourceLimit(details) => {
-            writeln!(err, "detail_kind: resource_limit")?;
-            writeln!(err, "limit_name: {}", details.limit_name)?;
-            writeln!(err, "limit: {}", OptDisplay(details.limit))?;
-            writeln!(err, "actual: {}", OptDisplay(details.actual))?;
-            writeln!(err, "unit: {}", details.unit)?;
-            writeln!(err, "byte_offset: {}", OptDisplay(details.byte_offset))?;
-            writeln!(err, "bit_offset: {}", OptDisplay(details.bit_offset))?;
-        }
-        DecodeDiagnosticDetails::UnsupportedStructure(details) => {
-            writeln!(err, "detail_kind: unsupported_structure")?;
-            writeln!(err, "unsupported_reason: {}", details.unsupported_reason)?;
-            writeln!(err, "obu_type: {}", details.obu_type)?;
-            writeln!(err, "byte_offset: {}", details.byte_offset)?;
-        }
-        DecodeDiagnosticDetails::UnsupportedFeature(details) => {
-            writeln!(err, "detail_kind: unsupported_feature")?;
-            writeln!(err, "unsupported_reason: {}", details.unsupported_reason)?;
-            writeln!(err, "byte_offset: {}", OptDisplay(details.byte_offset))?;
-        }
-        DecodeDiagnosticDetails::OutputError(details) => {
-            writeln!(err, "detail_kind: output_error")?;
-            writeln!(err, "output_operation: {}", details.operation)?;
-            writeln!(err, "output_source_kind: {}", details.source_kind)?;
-            writeln!(err, "output_source_message: {}", details.source_message)?;
-        }
-        _ => {
-            writeln!(err, "detail_kind: unknown")?;
-        }
+        DecodeDiagnosticDetails::MalformedSource(x) => writeln!(
+            err,
+            "detail_kind: malformed_source\nsource_issue_kind: {}\nparser_rule_id: {}\nbyte_offset: {}\nivf_frame_index: {}\nparser_message: {}",
+            x.source_issue_kind,
+            x.parser_rule_id.unwrap_or_default(),
+            OptD(x.byte_offset),
+            OptD(x.frame_index),
+            x.parser_message
+        )?,
+        DecodeDiagnosticDetails::ResourceLimit(x) => writeln!(
+            err,
+            "detail_kind: resource_limit\nlimit_name: {}\nlimit: {}\nactual: {}\nunit: {}\nbyte_offset: {}\nbit_offset: {}",
+            x.limit_name,
+            OptD(x.limit),
+            OptD(x.actual),
+            x.unit,
+            OptD(x.byte_offset),
+            OptD(x.bit_offset)
+        )?,
+        DecodeDiagnosticDetails::UnsupportedStructure(x) => writeln!(
+            err,
+            "detail_kind: unsupported_structure\nunsupported_reason: {}\nobu_type: {}\nbyte_offset: {}",
+            x.unsupported_reason, x.obu_type, x.byte_offset
+        )?,
+        DecodeDiagnosticDetails::UnsupportedFeature(x) => writeln!(
+            err,
+            "detail_kind: unsupported_feature\nunsupported_reason: {}\nbyte_offset: {}",
+            x.unsupported_reason,
+            OptD(x.byte_offset)
+        )?,
+        DecodeDiagnosticDetails::OutputError(x) => writeln!(
+            err,
+            "detail_kind: output_error\noutput_operation: {}\noutput_source_kind: {}\noutput_source_message: {}",
+            x.operation, x.source_kind, x.source_message
+        )?,
+        _ => writeln!(err, "detail_kind: unknown")?,
     }
     err.flush()
 }
 
-struct OptDisplay<T>(Option<T>);
-
-impl<T: core::fmt::Display> core::fmt::Display for OptDisplay<T> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match &self.0 {
-            Some(value) => value.fmt(f),
-            None => Ok(()),
-        }
-    }
-}
+macro_rules! ser_kv { ($m:ident; $($k:literal => $v:expr),* $(,)?) => { $($m.serialize_entry($k, &$v)?;)* }; }
+macro_rules! ser_opt { ($m:ident; $($k:literal => $v:expr),* $(,)?) => { $(if let Some(ref v) = $v { $m.serialize_entry($k, v)?; })* }; }
 
 struct DecodeDiagnosticJson<'a>(&'a DecodeDiagnosticReport, DecodeOutputFormat);
-
 impl Serialize for DecodeDiagnosticJson<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let diagnostic = &self.0.diagnostic;
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("rule_id", diagnostic.rule_id)?;
-        map.serialize_entry("severity", diagnostic.severity.as_str())?;
-        map.serialize_entry("spec_section", diagnostic.spec_section.unwrap_or_default())?;
-        map.serialize_entry("message", diagnostic.message)?;
-        map.serialize_entry("output_format", self.1.as_str())?;
+    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let (d, mut m) = (&self.0.diagnostic, ser.serialize_map(None)?);
+        ser_kv!(m; "rule_id" => d.rule_id, "severity" => d.severity.as_str(), "spec_section" => d.spec_section.unwrap_or_default(), "message" => d.message, "output_format" => self.1.as_str());
         match &self.0.details {
-            DecodeDiagnosticDetails::MalformedSource(details) => {
-                map.serialize_entry("detail_kind", "malformed_source")?;
-                map.serialize_entry("source_issue_kind", details.source_issue_kind)?;
-                if let Some(id) = details.parser_rule_id {
-                    map.serialize_entry("parser_rule_id", id)?;
-                }
-                map.serialize_entry("parser_message", &details.parser_message)?;
-                if let Some(offset) = details.byte_offset {
-                    map.serialize_entry("byte_offset", &offset)?;
-                }
-                if let Some(index) = details.frame_index {
-                    map.serialize_entry("ivf_frame_index", &index)?;
-                }
+            DecodeDiagnosticDetails::MalformedSource(x) => {
+                ser_kv!(m; "detail_kind" => "malformed_source", "source_issue_kind" => x.source_issue_kind);
+                ser_opt!(m; "parser_rule_id" => x.parser_rule_id);
+                ser_kv!(m; "parser_message" => &x.parser_message);
+                ser_opt!(m; "byte_offset" => x.byte_offset, "ivf_frame_index" => x.frame_index);
             }
-            DecodeDiagnosticDetails::ResourceLimit(details) => {
-                map.serialize_entry("detail_kind", "resource_limit")?;
-                map.serialize_entry("limit_name", details.limit_name)?;
-                if let Some(limit) = details.limit {
-                    map.serialize_entry("limit", &limit)?;
-                }
-                if let Some(actual) = details.actual {
-                    map.serialize_entry("actual", &actual)?;
-                }
-                map.serialize_entry("unit", details.unit)?;
-                if let Some(offset) = details.byte_offset {
-                    map.serialize_entry("byte_offset", &offset)?;
-                }
-                if let Some(offset) = details.bit_offset {
-                    map.serialize_entry("bit_offset", &offset)?;
-                }
+            DecodeDiagnosticDetails::ResourceLimit(x) => {
+                ser_kv!(m; "detail_kind" => "resource_limit", "limit_name" => x.limit_name);
+                ser_opt!(m; "limit" => x.limit, "actual" => x.actual);
+                ser_kv!(m; "unit" => x.unit);
+                ser_opt!(m; "byte_offset" => x.byte_offset, "bit_offset" => x.bit_offset);
             }
-            DecodeDiagnosticDetails::UnsupportedStructure(details) => {
-                map.serialize_entry("detail_kind", "unsupported_structure")?;
-                map.serialize_entry("unsupported_reason", details.unsupported_reason)?;
-                map.serialize_entry("obu_type", details.obu_type)?;
-                map.serialize_entry("byte_offset", &details.byte_offset)?;
+            DecodeDiagnosticDetails::UnsupportedStructure(x) => {
+                ser_kv!(m; "detail_kind" => "unsupported_structure", "unsupported_reason" => x.unsupported_reason, "obu_type" => x.obu_type, "byte_offset" => x.byte_offset);
             }
-            DecodeDiagnosticDetails::UnsupportedFeature(details) => {
-                map.serialize_entry("detail_kind", "unsupported_feature")?;
-                map.serialize_entry("unsupported_reason", details.unsupported_reason)?;
-                if let Some(offset) = details.byte_offset {
-                    map.serialize_entry("byte_offset", &offset)?;
-                }
+            DecodeDiagnosticDetails::UnsupportedFeature(x) => {
+                ser_kv!(m; "detail_kind" => "unsupported_feature", "unsupported_reason" => x.unsupported_reason);
+                ser_opt!(m; "byte_offset" => x.byte_offset);
             }
-            DecodeDiagnosticDetails::OutputError(details) => {
-                map.serialize_entry("detail_kind", "output_error")?;
-                map.serialize_entry("output_operation", details.operation)?;
-                map.serialize_entry("output_source_kind", details.source_kind)?;
-                map.serialize_entry("output_source_message", &details.source_message)?;
+            DecodeDiagnosticDetails::OutputError(x) => {
+                ser_kv!(m; "detail_kind" => "output_error", "output_operation" => x.operation, "output_source_kind" => x.source_kind, "output_source_message" => &x.source_message);
             }
-            _ => map.serialize_entry("detail_kind", "unknown")?,
+            _ => m.serialize_entry("detail_kind", "unknown")?,
         }
-        map.end()
+        m.end()
     }
 }
 
-/// Runs `splot decode` through the byte-stream decode handoff.
-///
-/// Null, hash, raw, and Y4M modes decode streams the runtime supports; unsupported streams surface structured diagnostics instead of output.
-///
-/// # Errors
-/// Returns an error if input cannot be read, the decode context cannot be constructed, the worker pool fails, or JSON serialization fails.
 pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
-    let output_format = args.output_format.unwrap_or(DecodeOutputFormat::Y4m);
-    if args.frame_rate.is_some() && output_format != DecodeOutputFormat::Y4m {
+    let fmt = args.output_format.unwrap_or(DecodeOutputFormat::Y4m);
+    if args.frame_rate.is_some() && fmt != DecodeOutputFormat::Y4m {
         anyhow::bail!("--frame-rate is only valid with Y4M output");
     }
-    let temporal_layer_selection = args
-        .temporal_layer
-        .or(args.temporal_output_mask)
-        .unwrap_or_default();
-    let embedded_layer_selection = args
-        .embedded_layer
-        .or(args.embedded_output_mask)
-        .unwrap_or_default();
-    let extended_layer_selection = args
-        .extended_layer
-        .or(args.extended_output_mask)
-        .unwrap_or_default();
     let options = DecodeOptions::default()
         .with_output_frame_limit(args.limit)
         .with_y4m_frame_rate_override(args.frame_rate)
         .with_skip_film_grain(args.skip_film_grain)
-        .with_temporal_layer_selection(temporal_layer_selection)
-        .with_embedded_layer_selection(embedded_layer_selection)
-        .with_extended_layer_selection(extended_layer_selection)
+        .with_temporal_layer_selection(
+            args.temporal_layer
+                .or(args.temporal_output_mask)
+                .unwrap_or_default(),
+        )
+        .with_embedded_layer_selection(
+            args.embedded_layer
+                .or(args.embedded_output_mask)
+                .unwrap_or_default(),
+        )
+        .with_extended_layer_selection(
+            args.extended_layer
+                .or(args.extended_output_mask)
+                .unwrap_or_default(),
+        )
         .with_operating_point_selection(args.operating_point.unwrap_or_default());
     let input = File::open(&args.input)
         .map(BufReader::new)
         .with_context(|| format!("failed to read input file: {}", args.input.display()))?;
-    let context = DecodeContext::new(
+    let mut ctx = DecodeContext::new(
         DecodeRuntimeConfig::new(args.threads).with_frame_delay(args.frame_delay),
     )?;
-    let context = if args.external_atlas.is_empty() {
-        context
-    } else {
-        context.with_external_atlases(read_external_atlases(&args.external_atlas)?)
-    };
+    if !args.external_atlas.is_empty() {
+        ctx = ctx.with_external_atlases(read_external_atlases(&args.external_atlas)?);
+    }
     let output = args.output.as_deref();
-    let result = match (output_format, output) {
-        (DecodeOutputFormat::Null, _) => context.decode_discard_reader(input, options),
+    let result = match (fmt, output) {
+        (DecodeOutputFormat::Null, _) => ctx.decode_discard_reader(input, options),
         (DecodeOutputFormat::Hash, _) => {
-            match context.decode_frame_report_reader(input, options, hash::digest) {
+            match ctx.decode_frame_report_reader(input, options, hash::digest) {
                 Ok(report) => {
                     hash::render(&report, args.json)?;
                     return Ok(ExitCode::SUCCESS);
@@ -479,143 +368,142 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
                 Err(error) => Err(error),
             }
         }
-        (DecodeOutputFormat::Raw, Some(path)) if cfg!(unix) && path == Path::new("/dev/null") => {
-            context.decode_discard_reader(input, options)
+        (DecodeOutputFormat::Raw, Some(p)) if cfg!(unix) && p == Path::new("/dev/null") => {
+            ctx.decode_discard_reader(input, options)
         }
-        (DecodeOutputFormat::Raw, Some(path)) => {
-            publish_output(path, RAW_OUTPUT, &options, |writer, options| {
-                context.decode_raw_reader(input, options, writer)
-            })
+        (DecodeOutputFormat::Raw, Some(p)) => {
+            publish_output(p, 1, &options, |w, o| ctx.decode_raw_reader(input, o, w))
         }
-        (DecodeOutputFormat::Y4m, Some(path)) => {
-            publish_output(path, Y4M_OUTPUT, &options, |writer, options| {
-                context.decode_y4m_reader(input, options, writer)
-            })
+        (DecodeOutputFormat::Y4m, Some(p)) => {
+            publish_output(p, 0, &options, |w, o| ctx.decode_y4m_reader(input, o, w))
         }
         (DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw, None) => {
-            anyhow::bail!("decode output target was not resolved");
+            anyhow::bail!("decode output target was not resolved")
         }
     };
     let Err(error) = result else {
         return Ok(ExitCode::SUCCESS);
     };
-    let report = decode_report_from_error(&error, &args.input)?;
+    let report = match &error {
+        DecodeError::Input { source } => anyhow::bail!(
+            "failed to read input file: {}: {source}",
+            args.input.display()
+        ),
+        _ => DecodeDiagnosticReport::from_decode_error(&error)
+            .ok_or_else(|| anyhow::anyhow!("failed to plan decode input: {error}"))?,
+    };
     if args.json {
-        let view = DecodeDiagnosticJson(&report, output_format);
-        if matches!(
-            output_format,
-            DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw
-        ) && output.is_some_and(is_stdout_path)
-        {
-            write_json_diagnostic(io::stderr().lock(), &view)?;
+        let view = DecodeDiagnosticJson(&report, fmt);
+        let to_err = matches!(fmt, DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw)
+            && output.is_some_and(is_stdout_path);
+        let write_json = |w: &mut dyn io::Write| -> Result<()> {
+            let mut out = BufWriter::new(w);
+            serde_json::to_writer_pretty(&mut out, &view)
+                .context("failed to serialize decode diagnostic")?;
+            writeln!(out)?;
+            Ok(out.flush()?)
+        };
+        if to_err {
+            write_json(&mut io::stderr().lock())?;
         } else {
-            write_json_diagnostic(io::stdout().lock(), &view)?;
+            write_json(&mut io::stdout().lock())?;
         }
     } else {
-        render_text_diagnostic(&report, output_format)?;
+        render_text_diagnostic(&report, fmt)?;
     }
     Ok(ExitCode::from(1))
 }
 
-fn write_json_diagnostic(writer: impl io::Write, view: &DecodeDiagnosticJson<'_>) -> Result<()> {
-    let mut out = BufWriter::new(writer);
-    serde_json::to_writer_pretty(&mut out, view)
-        .context("failed to serialize decode diagnostic")?;
-    writeln!(out)?;
-    out.flush()?;
-    Ok(())
+fn artifact_op(a: usize, op: usize) -> DecodeOutputOperation {
+    use DecodeOutputOperation as D;
+    [
+        [
+            D::WriteY4mStream,
+            D::ResolveY4mOutputPath,
+            D::CreateY4mTempFile,
+            D::WriteY4mTempFile,
+            D::FlushY4mTempFile,
+            D::SyncY4mTempFile,
+            D::RenameY4mOutput,
+            D::CleanupY4mTempFile,
+        ],
+        [
+            D::WriteRawStream,
+            D::ResolveRawOutputPath,
+            D::CreateRawTempFile,
+            D::WriteRawTempFile,
+            D::FlushRawTempFile,
+            D::SyncRawTempFile,
+            D::RenameRawOutput,
+            D::CleanupRawTempFile,
+        ],
+    ][a][op]
 }
-
-#[derive(Clone, Copy)]
-struct OutputArtifact {
-    write_stream_operation: DecodeOutputOperation,
-    resolve_operation: DecodeOutputOperation,
-    create_temp_operation: DecodeOutputOperation,
-    write_temp_operation: DecodeOutputOperation,
-    flush_temp_operation: DecodeOutputOperation,
-    sync_temp_operation: DecodeOutputOperation,
-    rename_operation: DecodeOutputOperation,
-    cleanup_temp_operation: DecodeOutputOperation,
-    temp_label: &'static str,
-    path_name: &'static str,
-}
-
-const Y4M_OUTPUT: OutputArtifact = OutputArtifact {
-    write_stream_operation: DecodeOutputOperation::WriteY4mStream,
-    resolve_operation: DecodeOutputOperation::ResolveY4mOutputPath,
-    create_temp_operation: DecodeOutputOperation::CreateY4mTempFile,
-    write_temp_operation: DecodeOutputOperation::WriteY4mTempFile,
-    flush_temp_operation: DecodeOutputOperation::FlushY4mTempFile,
-    sync_temp_operation: DecodeOutputOperation::SyncY4mTempFile,
-    rename_operation: DecodeOutputOperation::RenameY4mOutput,
-    cleanup_temp_operation: DecodeOutputOperation::CleanupY4mTempFile,
-    temp_label: "y4m",
-    path_name: "Y4M",
-};
-
-const RAW_OUTPUT: OutputArtifact = OutputArtifact {
-    write_stream_operation: DecodeOutputOperation::WriteRawStream,
-    resolve_operation: DecodeOutputOperation::ResolveRawOutputPath,
-    create_temp_operation: DecodeOutputOperation::CreateRawTempFile,
-    write_temp_operation: DecodeOutputOperation::WriteRawTempFile,
-    flush_temp_operation: DecodeOutputOperation::FlushRawTempFile,
-    sync_temp_operation: DecodeOutputOperation::SyncRawTempFile,
-    rename_operation: DecodeOutputOperation::RenameRawOutput,
-    cleanup_temp_operation: DecodeOutputOperation::CleanupRawTempFile,
-    temp_label: "raw",
-    path_name: "raw",
-};
 
 fn publish_output(
     path: &Path,
-    artifact: OutputArtifact,
+    artifact: usize,
     options: &DecodeOptions,
     write: impl FnOnce(
         &mut (dyn io::Write + Send),
         DecodeOptions,
     ) -> core::result::Result<(), DecodeError>,
 ) -> core::result::Result<(), DecodeError> {
-    let decode = |writer: &mut (dyn io::Write + Send), published_on_success| {
-        write(writer, options.with_independent_input(published_on_success))
-    };
-    publish_output_with(path, artifact, decode, |error| {
-        matches!(error, DecodeError::Output {
-            source: DecodeOutputError::Io { source, .. },
-        } if source.kind() == io::ErrorKind::BrokenPipe)
-    })
+    publish_output_with(
+        path,
+        artifact,
+        |w, indep| write(w, options.with_independent_input(indep)),
+        |e| matches!(e, DecodeError::Output { source: DecodeOutputError::Io { source, .. } } if source.kind() == io::ErrorKind::BrokenPipe),
+    )
 }
 
 pub(super) fn publish_composite(
     path: &Path,
     write: impl FnOnce(&mut (dyn io::Write + Send)) -> Result<()>,
 ) -> Result<()> {
-    let composite = |writer: &mut (dyn io::Write + Send), _| write(writer);
-    publish_output_with(path, RAW_OUTPUT, composite, |error| {
-        error.chain().any(|cause| {
-            cause
-                .downcast_ref::<io::Error>()
-                .is_some_and(|io| io.kind() == io::ErrorKind::BrokenPipe)
-        })
-    })
+    publish_output_with(
+        path,
+        1,
+        |w, _| write(w),
+        |e| {
+            e.chain().any(|c| {
+                c.downcast_ref::<io::Error>()
+                    .is_some_and(|io| io.kind() == io::ErrorKind::BrokenPipe)
+            })
+        },
+    )
 }
 
 fn publish_output_with<E: From<DecodeError>>(
     path: &Path,
-    artifact: OutputArtifact,
+    artifact: usize,
     write: impl FnOnce(&mut (dyn io::Write + Send), bool) -> Result<(), E>,
-    ignore_stream_error: impl FnOnce(&E) -> bool,
+    ignore_err: impl FnOnce(&E) -> bool,
 ) -> Result<(), E> {
     if is_stdout_path(path) {
-        return write_stream_output(io::stdout(), artifact, write, ignore_stream_error);
+        return write_stream_output(io::stdout(), artifact, write, ignore_err);
     }
-    if fs::metadata(path).is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir()) {
-        let file = OpenOptions::new()
+    if fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        let f = OpenOptions::new()
             .write(true)
             .open(path)
-            .map_err(|source| output_io(artifact.write_stream_operation, source))?;
-        return write_stream_output(file, artifact, write, ignore_stream_error);
+            .map_err(|s| output_io(artifact_op(artifact, 0), s))?;
+        return write_stream_output(f, artifact, write, ignore_err);
     }
-    let (parent, final_name) = output_parent_and_name(path, artifact)?;
+    let final_name = path.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
+        let label = if artifact == 0 { "Y4M" } else { "raw" };
+        output_io(
+            artifact_op(artifact, 1),
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} output path must include a file name"),
+            ),
+        )
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut output = AtomicOutput {
         parent,
         final_name,
@@ -623,13 +511,13 @@ fn publish_output_with<E: From<DecodeError>>(
         temp: None,
         write_error: None,
     };
-    if let Err(error) = write(&mut output, true) {
-        let error = output.write_error.map_or(error, E::from);
-        if let Some((file, path)) = output.temp {
-            drop(file);
-            return Err(cleanup_temp_file(&path, artifact, error));
+    if let Err(err) = write(&mut output, true) {
+        let err = output.write_error.map_or(err, E::from);
+        if let Some((f, p)) = output.temp {
+            drop(f);
+            return Err(cleanup_temp_file(&p, artifact, err));
         }
-        return Err(error);
+        return Err(err);
     }
     output.finish().map_err(E::from)
 }
@@ -637,15 +525,15 @@ fn publish_output_with<E: From<DecodeError>>(
 struct AtomicOutput<'a> {
     parent: &'a Path,
     final_name: &'a OsStr,
-    artifact: OutputArtifact,
+    artifact: usize,
     temp: Option<(BufWriter<File>, PathBuf)>,
     write_error: Option<DecodeError>,
 }
 
 impl AtomicOutput<'_> {
-    fn open_on_first_write(&mut self) -> Result<&mut BufWriter<File>, DecodeError> {
+    fn open(&mut self) -> Result<&mut BufWriter<File>, DecodeError> {
         let (file, _) = match self.temp {
-            Some(ref mut temp) => temp,
+            Some(ref mut t) => t,
             None => self.temp.insert(create_temp_file(
                 self.parent,
                 self.final_name,
@@ -654,72 +542,65 @@ impl AtomicOutput<'_> {
         };
         Ok(file)
     }
-
-    fn remember_write_error(&mut self, error: DecodeError) -> io::Error {
-        let message = error.to_string();
-        self.write_error = Some(error);
-        io::Error::other(message)
+    fn remember(&mut self, err: DecodeError) -> io::Error {
+        let msg = err.to_string();
+        self.write_error = Some(err);
+        io::Error::other(msg)
     }
-
     fn finish(self) -> Result<(), DecodeError> {
         let (mut file, path) = match self.temp {
-            Some(temp) => temp,
+            Some(t) => t,
             None => create_temp_file(self.parent, self.final_name, self.artifact)?,
         };
-        let result = file
+        let res = file
             .flush()
-            .map_err(|source| output_io(self.artifact.flush_temp_operation, source))
+            .map_err(|s| output_io(artifact_op(self.artifact, 4), s))
             .and_then(|()| {
                 file.get_ref()
                     .sync_all()
-                    .map_err(|source| output_io(self.artifact.sync_temp_operation, source))
+                    .map_err(|s| output_io(artifact_op(self.artifact, 5), s))
             });
         drop(file);
-        result
-            .and_then(|()| {
-                fs::rename(&path, self.parent.join(self.final_name))
-                    .map_err(|source| output_io(self.artifact.rename_operation, source))
-            })
-            .map_err(|error| cleanup_temp_file(&path, self.artifact, error))?;
-        sync_parent_directory_best_effort(self.parent);
+        res.and_then(|()| {
+            fs::rename(&path, self.parent.join(self.final_name))
+                .map_err(|s| output_io(artifact_op(self.artifact, 6), s))
+        })
+        .map_err(|e| cleanup_temp_file(&path, self.artifact, e))?;
+        if let Ok(dir) = File::open(self.parent) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }
 
 impl io::Write for AtomicOutput<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let operation = self.artifact.write_temp_operation;
-        self.open_on_first_write()
-            .and_then(|file| {
-                file.write(bytes)
-                    .map_err(|source| output_io(operation, source))
-            })
-            .map_err(|error| self.remember_write_error(error))
+        let op = artifact_op(self.artifact, 3);
+        self.open()
+            .and_then(|f| f.write(bytes).map_err(|s| output_io(op, s)))
+            .map_err(|e| self.remember(e))
     }
-
     fn flush(&mut self) -> io::Result<()> {
-        let operation = self.artifact.flush_temp_operation;
-        self.open_on_first_write()
-            .and_then(|file| file.flush().map_err(|source| output_io(operation, source)))
-            .map_err(|error| self.remember_write_error(error))
+        let op = artifact_op(self.artifact, 4);
+        self.open()
+            .and_then(|f| f.flush().map_err(|s| output_io(op, s)))
+            .map_err(|e| self.remember(e))
     }
 }
 
 fn write_stream_output<E: From<DecodeError>>(
     output: impl io::Write + Send,
-    artifact: OutputArtifact,
+    artifact: usize,
     write: impl FnOnce(&mut (dyn io::Write + Send), bool) -> Result<(), E>,
-    ignore_error: impl FnOnce(&E) -> bool,
+    ignore_err: impl FnOnce(&E) -> bool,
 ) -> Result<(), E> {
-    let mut output = BufWriter::new(output);
-    let result = write(&mut output, false).and_then(|()| {
-        output
-            .flush()
-            .map_err(|source| E::from(output_io(artifact.write_stream_operation, source)))
-    });
-    match result {
-        Err(error) if ignore_error(&error) => Ok(()),
-        result => result,
+    let mut out = BufWriter::new(output);
+    match write(&mut out, false).and_then(|()| {
+        out.flush()
+            .map_err(|s| E::from(output_io(artifact_op(artifact, 0), s)))
+    }) {
+        Err(e) if ignore_err(&e) => Ok(()),
+        r => r,
     }
 }
 
@@ -727,128 +608,77 @@ fn is_stdout_path(path: &Path) -> bool {
     matches!(path.to_str(), Some("-" | "/dev/stdout"))
 }
 
-fn output_parent_and_name(
-    path: &Path,
-    artifact: OutputArtifact,
-) -> core::result::Result<(&Path, &OsStr), DecodeError> {
-    let file_name = path
-        .file_name()
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| {
-            output_io(
-                artifact.resolve_operation,
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "{} output path must include a file name",
-                        artifact.path_name
-                    ),
-                ),
-            )
-        })?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    Ok((parent, file_name))
-}
-
 fn create_temp_file(
     parent: &Path,
     final_name: &OsStr,
-    artifact: OutputArtifact,
+    a: usize,
 ) -> Result<(BufWriter<File>, PathBuf), DecodeError> {
-    let nonce = OUTPUT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let (nonce, (temp_label, path_name)) = (
+        OUTPUT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        if a == 0 {
+            ("y4m", "Y4M")
+        } else {
+            ("raw", "raw")
+        },
+    );
     let mut last_collision = None;
     for attempt in 0..64 {
-        let temp_name = temp_file_name(artifact, nonce, attempt);
-        if temp_name == final_name {
+        let name: OsString = format!(
+            ".splot-decode-{temp_label}-{}-{nonce}-{attempt}.tmp",
+            std::process::id()
+        )
+        .into();
+        if name == final_name {
             continue;
         }
-        let temp_path = parent.join(temp_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(file) => return Ok((BufWriter::new(file), temp_path)),
-            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-                last_collision = Some(source);
-            }
-            Err(source) => {
-                return Err(output_io(artifact.create_temp_operation, source));
-            }
+        let path = parent.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => return Ok((BufWriter::new(f), path)),
+            Err(s) if s.kind() == io::ErrorKind::AlreadyExists => last_collision = Some(s),
+            Err(s) => return Err(output_io(artifact_op(a, 2), s)),
         }
     }
     Err(output_io(
-        artifact.create_temp_operation,
+        artifact_op(a, 2),
         last_collision.unwrap_or_else(|| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!(
-                    "could not allocate a unique {} temporary output name",
-                    artifact.path_name
-                ),
+                format!("could not allocate a unique {path_name} temporary output name"),
             )
         }),
     ))
 }
 
-fn temp_file_name(artifact: OutputArtifact, nonce: usize, attempt: usize) -> OsString {
-    format!(
-        ".splot-decode-{}-{}-{nonce}-{attempt}.tmp",
-        artifact.temp_label,
-        std::process::id()
-    )
-    .into()
-}
-
-fn cleanup_temp_file<E: From<DecodeError>>(path: &Path, artifact: OutputArtifact, error: E) -> E {
+fn cleanup_temp_file<E: From<DecodeError>>(path: &Path, a: usize, err: E) -> E {
     match fs::remove_file(path) {
-        Ok(()) => error,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => error,
-        Err(source) => output_io(artifact.cleanup_temp_operation, source).into(),
+        Ok(()) => err,
+        Err(s) if s.kind() == io::ErrorKind::NotFound => err,
+        Err(s) => output_io(artifact_op(a, 7), s).into(),
     }
 }
 
-fn sync_parent_directory_best_effort(parent: &Path) {
-    let Ok(directory) = File::open(parent) else {
-        return;
-    };
-    let _ = directory.sync_all();
-}
-
-fn output_io(operation: DecodeOutputOperation, source: io::Error) -> DecodeError {
-    DecodeOutputError::io(operation, source).into()
+fn output_io(op: DecodeOutputOperation, source: io::Error) -> DecodeError {
+    DecodeOutputError::io(op, source).into()
 }
 
 pub(super) fn read_external_atlases(paths: &[PathBuf]) -> Result<ExternalAtlases> {
-    let mut atlases = ExternalAtlases::default();
-    let mut bytes = Vec::new();
+    let (mut atlases, mut bytes) = (ExternalAtlases::default(), Vec::new());
     for path in paths {
         bytes.clear();
         File::open(path)
-            .and_then(|file| {
-                file.take(DEFAULT_MAX_UNIT_BYTES as u64 + 1)
+            .and_then(|f| {
+                f.take(DEFAULT_MAX_UNIT_BYTES as u64 + 1)
                     .read_to_end(&mut bytes)
             })
             .with_context(|| format!("Cannot read external atlas {}.", path.display()))?;
         anyhow::ensure!(
             bytes.len() <= DEFAULT_MAX_UNIT_BYTES,
             "External atlas {} exceeds the unit size limit of {DEFAULT_MAX_UNIT_BYTES} bytes.",
-            path.display(),
+            path.display()
         );
         atlases
             .insert(&bytes, ByteOffset::new(0))
             .with_context(|| format!("Invalid external atlas {}.", path.display()))?;
     }
     Ok(atlases)
-}
-
-fn decode_report_from_error(error: &DecodeError, input: &Path) -> Result<DecodeDiagnosticReport> {
-    if let DecodeError::Input { source } = error {
-        anyhow::bail!("failed to read input file: {}: {source}", input.display());
-    }
-    DecodeDiagnosticReport::from_decode_error(error)
-        .ok_or_else(|| anyhow::anyhow!("failed to plan decode input: {error}"))
 }

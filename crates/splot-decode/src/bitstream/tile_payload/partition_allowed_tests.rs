@@ -2,25 +2,30 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use PartitionTreeType as T;
+use PartitionType as P;
+use RectPartitionType as R;
 
-const BLOCK_16X16: usize = 6;
-const BLOCK_32X32: usize = 9;
+const B16: usize = 6;
+const B32: usize = 9;
 
-fn features() -> PartitionFeatureFlags {
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
+
+fn feats() -> PartitionFeatureFlags {
     PartitionFeatureFlags::new(true, true)
 }
-
-fn input(b_size: usize) -> PartitionAllowedInput {
-    PartitionAllowedInput::new(
+fn inp(b: usize, f: impl FnOnce(&mut PartitionAllowedInput)) -> PartitionAllowedInput {
+    let mut x = PartitionAllowedInput::new(
         0,
         0,
         128,
         128,
-        b_size,
-        PartitionTreeType::Shared,
+        b,
+        T::Shared,
         false,
         false,
-        features(),
+        feats(),
         true,
         false,
         8,
@@ -29,297 +34,129 @@ fn input(b_size: usize) -> PartitionAllowedInput {
         1,
         None,
     )
-    .unwrap()
+    .unwrap();
+    f(&mut x);
+    x
 }
-
-fn valid_index(result: Option<BlockSize>) -> Option<usize> {
-    result.map(BlockSize::index)
-}
-
-#[test]
-fn get_plane_residual_size_matches_spec_sentinel_cases() {
-    assert_eq!(
-        valid_index(get_plane_residual_size(
-            BlockSize::new(BLOCK_4X4).unwrap(),
-            1,
-            true,
-            false
-        )),
-        Some(BLOCK_4X4)
-    );
-    assert_eq!(
-        get_plane_residual_size(BlockSize::new(BLOCK_4X8).unwrap(), 1, true, false),
-        None
-    );
-    assert_eq!(
-        valid_index(get_plane_residual_size(
-            BlockSize::new(BLOCK_4X16).unwrap(),
-            1,
-            true,
-            true
-        )),
-        Some(BLOCK_4X8)
-    );
-    assert_eq!(
-        get_plane_residual_size(BlockSize::new(BLOCK_64X128).unwrap(), 1, true, false),
-        None
-    );
-    assert_eq!(
-        valid_index(get_plane_residual_size(
-            BlockSize::new(BLOCK_64X128).unwrap(),
-            1,
-            true,
-            true,
-        )),
-        Some(10)
-    );
+fn edge(
+    b: usize,
+    (r, c, mi): (usize, usize, usize),
+    hc: bool,
+    intra: bool,
+    mix: bool,
+) -> PartitionAllowedInput {
+    inp(b, |x| {
+        (
+            x.r,
+            x.c,
+            x.mi_rows,
+            x.mi_cols,
+            x.num_planes,
+            x.has_chroma,
+            x.chroma_offset,
+        ) = (r, c, mi, mi, 3, hc, true);
+        (
+            x.subsampling_x,
+            x.subsampling_y,
+            x.frame_is_intra,
+            x.mixed_region,
+        ) = (true, true, intra, mix);
+    })
 }
 
 #[test]
-fn boundary_and_direct_implied_partitions_are_derived() {
-    assert_eq!(
-        partition_implied(input(BLOCK_4X4)).unwrap(),
-        Some(PartitionType::None)
-    );
-
-    let right_edge = PartitionAllowedInput {
-        c: 2,
-        mi_cols: 4,
-        ..input(BLOCK_16X16)
-    };
-    assert_eq!(
-        partition_implied_at_boundary(right_edge).unwrap(),
-        Some(PartitionType::Vert)
-    );
-
-    let bottom_edge = PartitionAllowedInput {
-        r: 2,
-        mi_rows: 4,
-        ..input(BLOCK_16X16)
-    };
-    assert_eq!(
-        partition_implied_at_boundary(bottom_edge).unwrap(),
-        Some(PartitionType::Horz)
-    );
-}
-
-#[test]
-fn chroma_direct_implied_rules_are_derived() {
-    let chroma_8x8 = PartitionAllowedInput {
-        tree_type: PartitionTreeType::ChromaPart,
-        ..input(BLOCK_8X8)
-    };
-    assert_eq!(
-        partition_implied(chroma_8x8).unwrap(),
-        Some(PartitionType::None)
-    );
-
-    let chroma_64x64 = PartitionAllowedInput {
-        tree_type: PartitionTreeType::ChromaPart,
-        known_chroma_luma_partition: Some(PartitionType::Vert3),
-        ..input(BLOCK_64X64)
-    };
-    assert_eq!(
-        partition_implied(chroma_64x64).unwrap(),
-        Some(PartitionType::Vert3)
-    );
-}
-
-#[test]
-fn rect_type_implication_includes_chroma_part_special_cases() {
-    assert_eq!(
-        rect_type_implied_by_bsize(
-            BlockSize::new(BLOCK_4X8).unwrap(),
-            PartitionTreeType::Shared
-        ),
-        Some(RectPartitionType::Horz)
-    );
-    assert_eq!(
-        rect_type_implied_by_bsize(
-            BlockSize::new(BLOCK_8X16).unwrap(),
-            PartitionTreeType::ChromaPart,
-        ),
-        Some(RectPartitionType::Horz)
-    );
-    assert_eq!(
-        rect_type_implied_by_bsize(
-            BlockSize::new(BLOCK_16X8).unwrap(),
-            PartitionTreeType::ChromaPart,
-        ),
-        Some(RectPartitionType::Vert)
-    );
-    assert_eq!(
-        rect_type_implied_by_bsize(
-            BlockSize::new(BLOCK_16X16).unwrap(),
-            PartitionTreeType::Shared
-        ),
-        None
-    );
-}
-
-#[test]
-fn partition_subsize_sentinels_and_mixed_4x4_are_rejected() {
-    assert!(!is_partition_allowed(input(BLOCK_4X4), PartitionType::Horz).unwrap());
-
-    let mixed = PartitionAllowedInput {
-        frame_is_intra: false,
-        mixed_region: true,
-        ..input(BLOCK_4X8)
-    };
-    assert!(!is_partition_allowed(mixed, PartitionType::Horz).unwrap());
-    let allowed = init_allowed_partitions(mixed).unwrap();
-    assert!(allowed.contains(PartitionType::None));
-}
-
-#[test]
-fn residual_invalid_and_aspect_ratio_cases_are_rejected() {
-    let residual_invalid = PartitionAllowedInput {
-        has_chroma: true,
-        num_planes: 3,
-        subsampling_x: true,
-        ..input(BLOCK_64X128)
-    };
-    assert!(!is_partition_allowed(residual_invalid, PartitionType::None).unwrap());
-
-    let aspect = PartitionAllowedInput {
-        max_pb_aspect_ratio: 2,
-        ..input(BLOCK_4X16)
-    };
-    assert!(!is_partition_allowed(aspect, PartitionType::None).unwrap());
-}
-
-#[test]
-fn frame_edge_none_rejection_and_empty_fallback_are_derived() {
-    let frame_edge = PartitionAllowedInput {
-        r: 2,
-        mi_rows: 4,
-        ..input(BLOCK_16X16)
-    };
-    assert!(!is_partition_allowed(frame_edge, PartitionType::None).unwrap());
-
-    let fallback = PartitionAllowedInput {
-        max_pb_aspect_ratio: 0,
-        ..input(BLOCK_4X4)
-    };
-    let allowed = init_allowed_partitions(fallback).unwrap();
-    assert!(allowed.contains(PartitionType::None));
-}
-
-#[test]
-fn extended_and_uneven_four_way_gates_are_derived() {
-    let disabled_ext = PartitionAllowedInput {
-        features: PartitionFeatureFlags::new(false, true),
-        ..input(BLOCK_32X32)
-    };
-    assert!(!is_partition_allowed(disabled_ext, PartitionType::Horz3).unwrap());
-
-    let disabled_uneven = PartitionAllowedInput {
-        features: PartitionFeatureFlags::new(true, false),
-        ..input(BLOCK_32X32)
-    };
-    assert!(is_partition_allowed(disabled_uneven, PartitionType::Horz3).unwrap());
-    assert!(!is_partition_allowed(disabled_uneven, PartitionType::Horz4A).unwrap());
-}
-
-#[test]
-fn chroma_part_rect_type_and_chroma_offset_block_coded_are_checked() {
-    let chroma_rect = PartitionAllowedInput {
-        tree_type: PartitionTreeType::ChromaPart,
-        ..input(BLOCK_8X16)
-    };
-    assert!(!is_partition_allowed(chroma_rect, PartitionType::Vert).unwrap());
-
-    let outside = PartitionAllowedInput {
-        r: 2,
-        mi_rows: 4,
-        has_chroma: true,
-        chroma_offset: true,
-        num_planes: 3,
-        ..input(BLOCK_16X16)
-    };
-    assert!(!is_partition_allowed(outside, PartitionType::Horz).unwrap());
-}
-
-#[test]
-fn luma_part_large_blocks_use_check_chroma_path() {
-    let luma = PartitionAllowedInput {
-        tree_type: PartitionTreeType::LumaPart,
-        has_chroma: true,
-        num_planes: 3,
-        ..input(BLOCK_64X64)
-    };
-
-    assert!(is_partition_allowed(luma, PartitionType::None).unwrap());
-}
-
-#[test]
-fn coordinate_arithmetic_overflow_is_typed() {
-    let overflow = PartitionAllowedInput {
-        r: usize::MAX,
-        ..input(BLOCK_16X16)
-    };
-    assert!(matches!(
-        partition_implied_at_boundary(overflow).unwrap_err(),
-        PartitionAllowedError::CoordinateOverflow {
-            coordinate: "r",
-            ..
-        }
-    ));
-}
-
-#[test]
-fn bounded_caller_fact_space_never_panics() {
-    let tree_types = [
-        PartitionTreeType::Shared,
-        PartitionTreeType::LumaPart,
-        PartitionTreeType::ChromaPart,
+fn residual_size_implications_edge_fallbacks_and_bounds() {
+    #[rustfmt::skip]
+    const RES: [(usize, bool, bool, Option<usize>); 5] = [
+        (BLOCK_4X4, true, false, Some(BLOCK_4X4)), (BLOCK_4X8, true, false, None),
+        (BLOCK_4X16, true, true, Some(BLOCK_4X8)), (BLOCK_64X128, true, false, None),
+        (BLOCK_64X128, true, true, Some(10)),
     ];
-    let feature_sets = [
+    #[rustfmt::skip]
+    const RECT: [(usize, T, Option<R>); 4] = [
+        (BLOCK_4X8, T::Shared, Some(R::Horz)), (BLOCK_8X16, T::ChromaPart, Some(R::Horz)),
+        (BLOCK_16X8, T::ChromaPart, Some(R::Vert)), (B16, T::Shared, None),
+    ];
+    for (bs, sx, sy, exp) in RES {
+        let b = BlockSize::new(bs).unwrap();
+        eqs! { get_plane_residual_size(b, 1, sx, sy).map(BlockSize::index) => exp; }
+    }
+    for (bs, tt, exp) in RECT {
+        eqs! { rect_type_implied_by_bsize(BlockSize::new(bs).unwrap(), tt) => exp; }
+    }
+    let imp = |b, f: fn(&mut PartitionAllowedInput)| partition_implied(inp(b, f)).unwrap();
+    let imp_b =
+        |b, f: fn(&mut PartitionAllowedInput)| partition_implied_at_boundary(inp(b, f)).unwrap();
+    let allow =
+        |b, p, f: fn(&mut PartitionAllowedInput)| is_partition_allowed(inp(b, f), p).unwrap();
+    let mixed = inp(BLOCK_4X8, |x| {
+        (x.frame_is_intra, x.mixed_region) = (false, true)
+    });
+    let no_u4 = inp(B32, |x| {
+        x.features = PartitionFeatureFlags::new(true, false)
+    });
+    eqs! {
+        imp(BLOCK_4X4, |_| {}) => Some(P::None);
+        imp_b(B16, |x| { (x.c, x.mi_cols) = (2, 4); }) => Some(P::Vert);
+        imp_b(B16, |x| { (x.r, x.mi_rows) = (2, 4); }) => Some(P::Horz);
+        imp(BLOCK_8X8, |x| x.tree_type = T::ChromaPart) => Some(P::None);
+        imp(BLOCK_64X64, |x| { (x.tree_type, x.known_chroma_luma_partition) = (T::ChromaPart, Some(P::Vert3)); }) => Some(P::Vert3);
+    }
+    ok! {
+        !allow(BLOCK_4X4, P::Horz, |_| {});
+        !is_partition_allowed(mixed, P::Horz).unwrap(); init_allowed_partitions(mixed).unwrap().contains(P::None);
+        !allow(BLOCK_64X128, P::None, |x| { (x.has_chroma, x.num_planes, x.subsampling_x) = (true, 3, true); });
+        !allow(BLOCK_4X16, P::None, |x| x.max_pb_aspect_ratio = 2);
+        !allow(B16, P::None, |x| { (x.r, x.mi_rows) = (2, 4); });
+        init_allowed_partitions(inp(BLOCK_4X4, |x| x.max_pb_aspect_ratio = 0)).unwrap().contains(P::None);
+        !allow(B32, P::Horz3, |x| x.features = PartitionFeatureFlags::new(false, true));
+        is_partition_allowed(no_u4, P::Horz3).unwrap(); !is_partition_allowed(no_u4, P::Horz4A).unwrap();
+        !allow(BLOCK_8X16, P::Vert, |x| x.tree_type = T::ChromaPart);
+        !allow(B16, P::Horz, |x| { (x.r, x.mi_rows, x.has_chroma, x.chroma_offset, x.num_planes) = (2, 4, true, true, 3); });
+        allow(BLOCK_64X64, P::None, |x| { (x.tree_type, x.has_chroma, x.num_planes) = (T::LumaPart, true, 3); });
+        matches!(partition_implied_at_boundary(inp(B16, |x| x.r = usize::MAX)).unwrap_err(), PartitionAllowedError::CoordinateOverflow { coordinate: "r", .. });
+    }
+    let none_bits = AllowedPartitions::from_bits(1 << P::None.index()).bits();
+    for (bs, r, c, part) in [(BLOCK_16X4, 89, 88, P::Vert), (BLOCK_4X16, 88, 89, P::Horz)] {
+        for bits in 0..4u8 {
+            let x = edge(bs, (r, c, 90), true, bits & 1 != 0, bits & 2 != 0);
+            let (facts, implied) = partition_decision_facts(x).unwrap();
+            eqs! {
+                partition_implied_at_boundary(x).unwrap() => Some(part);
+                init_allowed_partitions(x).unwrap().bits() => none_bits;
+                (implied, facts.unread_partition()) => (Some(part), Some(P::None));
+                PartitionDecisionMemo::default().facts(x).unwrap() => facts;
+            }
+            ok! { !is_partition_allowed(x, part).unwrap(); !is_partition_allowed(x, P::None).unwrap(); }
+        }
+        let half = edge(bs, (88, 88, 90), false, true, false);
+        eqs! { partition_decision_facts(half).unwrap().0.unread_partition() => Some(part); }
+    }
+    let inside = edge(BLOCK_16X4, (89, 88, 92), true, true, false);
+    eqs! { partition_implied_at_boundary(inside).unwrap() => None; }
+    let fs = [
         PartitionFeatureFlags::new(false, false),
         PartitionFeatureFlags::new(true, false),
-        PartitionFeatureFlags::new(true, true),
+        feats(),
     ];
-    let coordinates = [0, 2, usize::MAX - 1];
-    let limits = [(0, 0), (4, 4)];
-
     for b_size in 0..29 {
-        for tree_type in tree_types {
-            for features in feature_sets {
-                for subsampling_x in [false, true] {
-                    for subsampling_y in [false, true] {
-                        for has_chroma in [false, true] {
-                            for chroma_offset in [false, true] {
-                                for max_pb_aspect_ratio in [0, 8] {
-                                    for (mi_rows, mi_cols) in limits {
-                                        for r in coordinates {
-                                            for c in coordinates {
-                                                let input = PartitionAllowedInput::new(
-                                                    r,
-                                                    c,
-                                                    mi_rows,
-                                                    mi_cols,
-                                                    b_size,
-                                                    tree_type,
-                                                    subsampling_x,
-                                                    subsampling_y,
-                                                    features,
-                                                    true,
-                                                    false,
-                                                    max_pb_aspect_ratio,
-                                                    has_chroma,
-                                                    chroma_offset,
-                                                    if has_chroma { 3 } else { 1 },
-                                                    Some(PartitionType::Split),
-                                                )
-                                                .unwrap();
-
-                                                let _ = partition_decision_facts(input);
-                                                for partition in PartitionType::ALL {
-                                                    let _ = is_partition_allowed(input, partition);
-                                                }
-                                            }
-                                        }
-                                    }
+        let mut inp_x = inp(b_size, |x| x.known_chroma_luma_partition = Some(P::Split));
+        for tt in [T::Shared, T::LumaPart, T::ChromaPart] {
+            for feat in fs {
+                for bits in 0..32u8 {
+                    (inp_x.tree_type, inp_x.features) = (tt, feat);
+                    (inp_x.subsampling_x, inp_x.subsampling_y) = (bits & 1 != 0, bits & 2 != 0);
+                    (inp_x.has_chroma, inp_x.chroma_offset) = (bits & 4 != 0, bits & 8 != 0);
+                    inp_x.max_pb_aspect_ratio = if bits & 16 != 0 { 8 } else { 0 };
+                    inp_x.num_planes = if inp_x.has_chroma { 3 } else { 1 };
+                    for (mr, mc) in [(0, 0), (4, 4)] {
+                        (inp_x.mi_rows, inp_x.mi_cols) = (mr, mc);
+                        for row in [0, 2, usize::MAX - 1] {
+                            for col in [0, 2, usize::MAX - 1] {
+                                (inp_x.r, inp_x.c) = (row, col);
+                                let _ = partition_decision_facts(inp_x);
+                                for part in P::ALL {
+                                    let _ = is_partition_allowed(inp_x, part);
                                 }
                             }
                         }
@@ -328,91 +165,4 @@ fn bounded_caller_fact_space_never_panics() {
             }
         }
     }
-}
-
-fn edge_block(
-    b_size: usize,
-    r: usize,
-    c: usize,
-    mi: usize,
-    has_chroma: bool,
-    frame_is_intra: bool,
-    mixed_region: bool,
-) -> PartitionAllowedInput {
-    PartitionAllowedInput::new(
-        r,
-        c,
-        mi,
-        mi,
-        b_size,
-        PartitionTreeType::Shared,
-        true,
-        true,
-        features(),
-        frame_is_intra,
-        mixed_region,
-        8,
-        has_chroma,
-        true,
-        3,
-        None,
-    )
-    .unwrap()
-}
-
-#[test]
-fn chroma_carrying_16x4_at_the_right_edge_falls_back_to_none() {
-    for frame_is_intra in [true, false] {
-        for mixed_region in [false, true] {
-            let input = edge_block(BLOCK_16X4, 89, 88, 90, true, frame_is_intra, mixed_region);
-            assert_eq!(
-                partition_implied_at_boundary(input).unwrap(),
-                Some(PartitionType::Vert)
-            );
-            assert!(!is_partition_allowed(input, PartitionType::Vert).unwrap());
-            assert!(!is_partition_allowed(input, PartitionType::None).unwrap());
-            let allowed = init_allowed_partitions(input).unwrap();
-            assert_eq!(
-                allowed.bits(),
-                AllowedPartitions::from_bits(1 << PartitionType::None.index()).bits()
-            );
-            let (facts, implied) = partition_decision_facts(input).unwrap();
-            assert_eq!(implied, Some(PartitionType::Vert));
-            assert_eq!(facts.unread_partition(), Some(PartitionType::None));
-            assert_eq!(
-                PartitionDecisionMemo::default().facts(input).unwrap(),
-                facts
-            );
-        }
-    }
-    let top_half = edge_block(BLOCK_16X4, 88, 88, 90, false, true, false);
-    let (facts, _) = partition_decision_facts(top_half).unwrap();
-    assert_eq!(facts.unread_partition(), Some(PartitionType::Vert));
-    let inside = edge_block(BLOCK_16X4, 89, 88, 92, true, true, false);
-    assert_eq!(partition_implied_at_boundary(inside).unwrap(), None);
-}
-
-#[test]
-fn chroma_carrying_4x16_at_the_bottom_edge_falls_back_to_none() {
-    for frame_is_intra in [true, false] {
-        for mixed_region in [false, true] {
-            let input = edge_block(BLOCK_4X16, 88, 89, 90, true, frame_is_intra, mixed_region);
-            assert_eq!(
-                partition_implied_at_boundary(input).unwrap(),
-                Some(PartitionType::Horz)
-            );
-            assert!(!is_partition_allowed(input, PartitionType::Horz).unwrap());
-            assert!(!is_partition_allowed(input, PartitionType::None).unwrap());
-            let (facts, implied) = partition_decision_facts(input).unwrap();
-            assert_eq!(implied, Some(PartitionType::Horz));
-            assert_eq!(facts.unread_partition(), Some(PartitionType::None));
-            assert_eq!(
-                PartitionDecisionMemo::default().facts(input).unwrap(),
-                facts
-            );
-        }
-    }
-    let left_half = edge_block(BLOCK_4X16, 88, 88, 90, false, true, false);
-    let (facts, _) = partition_decision_facts(left_half).unwrap();
-    assert_eq!(facts.unread_partition(), Some(PartitionType::Horz));
 }

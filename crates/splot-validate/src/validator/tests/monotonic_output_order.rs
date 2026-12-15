@@ -5,198 +5,63 @@
 
 use super::*;
 
-#[test]
-fn monotonic_output_order_disagreement_inside_cmvs_is_flagged() {
-    let data = cmvs_two_layer_stream(true, false);
-    assert_err_sec(
-        &validate(&data),
-        "sequence-state/monotonic-output-order-mismatch",
-        "6.4.1",
-    );
-}
+const MONO_RULE: &str = "sequence-state/monotonic-output-order-mismatch";
 
-pub(in crate::validator::tests) fn cmvs_two_layer_single_tu_stream(
-    monotonic_x0: bool,
-    monotonic_x1: bool,
-) -> Vec<u8> {
+fn cmvs_single(m0: bool, m1: bool) -> Vec<u8> {
     obus![
-        temporal_delimiter_obu(),
+        td(),
         annex_b_obu(0x50, &msdo_payload(0)),
-        seq_header_obu_monotonic(0, 0, monotonic_x0),
-        seq_header_obu_monotonic(1, 1, monotonic_x1),
+        seq_header_obu_monotonic(0, 0, m0),
+        seq_header_obu_monotonic(1, 1, m1),
         frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
         frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1)
     ]
 }
 
 #[test]
-fn monotonic_output_order_cases_1() {
-    {
-        let data = cmvs_two_layer_single_tu_stream(true, false);
-        assert_err_sec(
-            &validate(&data),
-            "sequence-state/monotonic-output-order-mismatch",
-            "6.4.1",
-        );
-    }
-    {
-        let data = cmvs_two_layer_single_tu_stream(true, true);
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/monotonic-output-order-mismatch",
-        );
-    }
-    {
-        let data = cmvs_two_layer_stream(true, true);
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/monotonic-output-order-mismatch",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            seq_header_obu_monotonic(0, 0, true),
-            seq_header_obu_monotonic(1, 1, false),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 1, 1)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/monotonic-output-order-mismatch",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            global_lcr_obu(0, 0b11, None),
-            seq_header_obu_monotonic(0, 0, true),
-            seq_header_obu_monotonic(1, 1, false),
-            annex_b_obu(0x10, &[]),
-            temporal_delimiter_obu(),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/monotonic-output-order-mismatch",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x50, &msdo_payload(0)),
-            seq_header_obu_monotonic(0, 0, true),
-            annex_b_obu(0x04, &seq_header_payload_monotonic(1, false)),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/monotonic-output-order-mismatch",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x50, &msdo_payload(0)),
-            seq_header_obu_monotonic(0, 0, true),
-            seq_header_obu_monotonic(1, 2, false),
-            seq_header_obu_monotonic(1, 1, true),
-            annex_b_obu(0x10, &[]),
-            temporal_delimiter_obu(),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 1, 1)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/monotonic-output-order-mismatch",
-        );
-    }
-    {
-        let data = cmvs_two_layer_stream(true, false);
-        let options = ext_hls_seq(0);
-        assert_no_err(
-            &validate_opts(&data, &options),
-            "sequence-state/monotonic-output-order-mismatch",
-        );
-    }
+fn monotonic_output_order_disagreement_inside_cmvs_is_flagged() {
+    check_sec(&cmvs_two_layer_stream(true, false), MONO_RULE, "6.4.1");
 }
 
 #[test]
-fn monotonic_output_order_disagreement_under_empty_external_hls_is_flagged() {
-    let data = cmvs_two_layer_stream(true, false);
-    let options = ext_hls_empty();
+fn monotonic_output_order_cases_1() {
+    let f = |ty, x, id| frame_obu_direct_seq_ref_layer(ty, 0, 0, x, id);
+    check_sec(&cmvs_single(true, false), MONO_RULE, "6.4.1");
+    chk_cases! {
+        MONO_RULE =>
+            [cmvs_single(true, true)] => false,
+            [cmvs_two_layer_stream(true, true)] => false,
+            [td(), seq_header_obu_monotonic(0, 0, true), seq_header_obu_monotonic(1, 1, false), f(7, 0, 0), f(7, 1, 1)] => false,
+            [td(), global_lcr_obu(0, 0b11, None), seq_header_obu_monotonic(0, 0, true), seq_header_obu_monotonic(1, 1, false), annex_b_obu(0x10, &[]), td(), f(7, 0, 0)] => false,
+            [td(), annex_b_obu(0x50, &msdo_payload(0)), seq_header_obu_monotonic(0, 0, true), annex_b_obu(0x04, &seq_header_payload_monotonic(1, false)), f(4, 0, 0), td(), f(4, 1, 1)] => false,
+            [td(), annex_b_obu(0x50, &msdo_payload(0)), seq_header_obu_monotonic(0, 0, true), seq_header_obu_monotonic(1, 2, false), seq_header_obu_monotonic(1, 1, true), annex_b_obu(0x10, &[]), td(), f(7, 0, 0), f(7, 1, 1)] => false;
+    }
+    assert_no_err(
+        &validate_opts(&cmvs_two_layer_stream(true, false), &ext_hls_seq(0)),
+        MONO_RULE,
+    );
     assert_err_sec(
-        &validate_opts(&data, &options),
-        "sequence-state/monotonic-output-order-mismatch",
+        &validate_opts(&cmvs_two_layer_stream(true, false), &ext_hls_empty()),
+        MONO_RULE,
         "6.4.1",
     );
 }
 
-pub(in crate::validator::tests) fn cmvs_provisional_inside_prefix() -> Vec<u8> {
-    obus![
-        temporal_delimiter_obu(),
-        annex_b_obu(0x50, &msdo_payload(0)),
-        seq_header_obu_monotonic(0, 0, true),
-        frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
-        seq_header_obu_monotonic(1, 1, true),
-        temporal_delimiter_obu(),
-        frame_obu_direct_seq_ref_layer(7, 0, 0, 1, 1)
-    ]
-}
-
 #[test]
 fn monotonic_output_order_cases_2() {
-    {
-        let data = obus![
-            cmvs_provisional_inside_prefix(),
-            temporal_delimiter_obu(),
-            seq_header_obu_monotonic(0, 0, false),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/monotonic-output-order-mismatch",
-        );
-    }
-    {
-        let data = obus![
-            cmvs_provisional_inside_prefix(),
-            temporal_delimiter_obu(),
-            seq_header_obu_monotonic(0, 0, false),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0)
-        ];
-        let report = validate(&data);
-        assert_err_sec(
-            &report,
-            "sequence-state/monotonic-output-order-mismatch",
-            "6.4.1",
-        );
-    }
-    {
-        let data = obus![
-            cmvs_provisional_inside_prefix(),
-            temporal_delimiter_obu(),
-            seq_header_obu_monotonic(0, 0, false)
-        ];
-        assert_err_sec(
-            &validate(&data),
-            "sequence-state/monotonic-output-order-mismatch",
-            "6.4.1",
-        );
-    }
-    {
-        let data = obus![
-            cmvs_provisional_inside_prefix(),
-            temporal_delimiter_obu(),
-            global_lcr_obu(0, 0b11, None),
-            seq_header_obu_monotonic(0, 0, false),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/monotonic-output-order-mismatch",
-        );
-    }
+    let f = |ty, x, id| frame_obu_direct_seq_ref_layer(ty, 0, 0, x, id);
+    let pre = obus![
+        td(),
+        annex_b_obu(0x50, &msdo_payload(0)),
+        seq_header_obu_monotonic(0, 0, true),
+        f(4, 0, 0),
+        seq_header_obu_monotonic(1, 1, true),
+        td(),
+        f(7, 1, 1)
+    ];
+    let s0_f = seq_header_obu_monotonic(0, 0, false);
+    chk!(ok MONO_RULE; &pre, td(), &s0_f, f(4, 0, 0));
+    chk!(sec MONO_RULE, "6.4.1"; &pre, td(), &s0_f, f(7, 0, 0));
+    chk!(sec MONO_RULE, "6.4.1"; &pre, td(), &s0_f);
+    chk!(ok MONO_RULE; &pre, td(), global_lcr_obu(0, 0b11, None), &s0_f, f(4, 0, 0));
 }

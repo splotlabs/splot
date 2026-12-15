@@ -5,452 +5,208 @@ use super::super::cdf::block_context::{IntraJointMode, IntraYMode, MrlSelection}
 use super::*;
 use splot_core::symbol::Symbol;
 
-const BLOCK_4X4: usize = 0;
-const BLOCK_8X8: usize = 3;
-const BLOCK_16X8: usize = 5;
-const BLOCK_64X64: usize = 12;
-const BLOCK_256X256: usize = 18;
+const B4: usize = 0;
+const B8: usize = 3;
+const B16X8: usize = 5;
+const B64: usize = 12;
+const B256: usize = 18;
+const CLR: u8 = CLEAR_PARTITION_CONTEXT;
 
-fn block(index: usize) -> BlockSize {
-    BlockSize::new(index).unwrap()
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
+
+fn blk(i: usize) -> BlockSize {
+    BlockSize::new(i).unwrap()
 }
-
-fn new_state(mi_rows: usize, mi_cols: usize) -> TileMiSizeState {
-    let mut state =
-        TileMiSizeState::new_for_tile(0..mi_rows, 0..mi_cols, block(BLOCK_64X64)).unwrap();
-    state.enter_sb_row();
-    state
+fn st(r: usize, c: usize) -> TileMiSizeState {
+    let mut s = TileMiSizeState::new_for_tile(0..r, 0..c, blk(B64)).unwrap();
+    s.enter_sb_row();
+    s
 }
-
-impl TileMiSizeState {
-    fn left_mi_size_at(&self, plane: usize, row: usize) -> usize {
-        usize::from(self.left_at(plane, row))
-    }
-
-    fn above_mi_size_at(&self, plane: usize, col: usize) -> usize {
-        usize::from(self.above_plane(plane)[col])
-    }
+fn sq(n4: usize) -> BlockSize {
+    blk(match n4 {
+        1 => B4,
+        2 => B8,
+        4 => 6,
+        8 => 9,
+        16 => B64,
+        _ => B256,
+    })
+}
+fn jnt(v: usize) -> IntraJointMode {
+    IntraJointMode::try_new(v).unwrap()
+}
+fn fcs(j: IntraJointMode, fsc: u8, dip: bool, mrl: MrlSelection) -> IntraFacts {
+    IntraFacts::luma(j, IntraYMode::Dc, 0, fsc, mrl).with_dip(dip)
+}
+fn rec(s: &mut TileMiSizeState, (r, c): (usize, usize), n4: usize, leaf: Option<IntraFacts>) {
+    s.update_luma_block(r, c, sq(n4), leaf, None).unwrap();
+}
+fn rec_j(s: &mut TileMiSizeState, pos: (usize, usize), n4: usize, v: usize) {
+    rec(
+        s,
+        pos,
+        n4,
+        Some(fcs(jnt(v), 0, false, MrlSelection::Disabled)),
+    );
+}
+fn mrl(sec: u8) -> MrlSelection {
+    MrlSelection::from_symbols(1, Some(sec)).unwrap()
 }
 
 #[test]
-fn snapshots_reuse_retired_neighbour_lines() {
-    let mut state = new_state(16, 16);
-    state.palettes.push(LumaPalette::from_size_symbol(
-        Symbol::new(0),
-        [11, 17, 0, 0, 0, 0, 0, 0],
-    ));
-    let buffers = |s: &TileMiSizeState| {
+fn layout_allocation_updates_neighbours_palettes_and_uv_edges() {
+    let mut snap = st(16, 16);
+    let pal = LumaPalette::from_size_symbol(Symbol::new(0), [11, 17, 0, 0, 0, 0, 0, 0]);
+    snap.palettes.push(pal);
+    let ptrs = |s: &TileMiSizeState| {
         (
             s.above.as_ptr(),
             s.above_facts.as_ptr(),
             s.palettes.as_ptr(),
         )
     };
-    let retired = buffers(&state.clone());
-    let mut next = state.clone();
-    assert_eq!(buffers(&next), retired);
-    assert_eq!(next, state);
+    let retired = ptrs(&snap.clone());
+    let mut next = snap.clone();
+    ok! { ptrs(&next) == retired; next == snap; }
     next.palettes.clear();
-    assert_eq!(state.palettes.len(), 1);
-}
-
-#[test]
-fn initializes_both_planes_with_clear_context_sentinel() {
-    let state = new_state(2, 3);
-
-    for plane in 0..2 {
-        for row in 0..2 {
-            assert_eq!(
-                state.left_mi_size_at(plane, row),
-                usize::from(CLEAR_PARTITION_CONTEXT)
-            );
-        }
-        for col in 0..3 {
-            assert_eq!(
-                state.above_mi_size_at(plane, col),
-                usize::from(CLEAR_PARTITION_CONTEXT)
-            );
-        }
+    assert_eq!(snap.palettes.len(), 1);
+    let init = st(2, 3);
+    for p in 0..2 {
+        ok! { (0..2).all(|r| init.left_at(p, r) == CLR); (0..3).all(|c| init.above_plane(p)[c] == CLR); }
     }
-    assert_eq!(state.above_plane(0).len(), 16);
-}
-
-#[test]
-fn allocation_accounting_includes_superblock_padding_and_neighbor_lines() {
-    let allocation = TileMiSizeState::allocation(18, 18, block(BLOCK_64X64)).unwrap();
-
-    assert_eq!(allocation.padded_rows(), 32);
-    assert_eq!(allocation.padded_cols(), 32);
-    assert_eq!(allocation.entry_count(), 2 * 64);
-}
-
-#[test]
-fn rejects_empty_dimensions() {
-    assert!(matches!(
-        TileMiSizeState::new_for_tile(0..0, 0..1, block(BLOCK_64X64)).unwrap_err(),
-        TileMiSizeStateError::EmptyDimensions {
-            mi_rows: 0,
-            mi_cols: 1
-        }
-    ));
-    assert!(matches!(
-        TileMiSizeState::new_for_tile(0..1, 0..0, block(BLOCK_64X64)).unwrap_err(),
-        TileMiSizeStateError::EmptyDimensions {
-            mi_rows: 1,
-            mi_cols: 0
-        }
-    ));
-}
-
-#[test]
-fn updates_luma_footprint_and_neighbor_lines() {
-    let mut state = new_state(6, 6);
-
-    state
-        .update_luma_block(1, 2, block(BLOCK_16X8), None, None)
+    let al = TileMiSizeState::allocation(18, 18, blk(B64)).unwrap();
+    eqs! { init.above_plane(0).len() => 16; (al.padded_rows(), al.padded_cols(), al.entry_count()) => (32, 32, 128); }
+    for (rs, cs) in [(0, 1), (1, 0)] {
+        let e = TileMiSizeState::new_for_tile(0..rs, 0..cs, blk(B64)).unwrap_err();
+        ok! { matches!(e, TileMiSizeStateError::EmptyDimensions { mi_rows, mi_cols } if (mi_rows, mi_cols) == (rs, cs)); }
+    }
+    let mut luma = st(6, 6);
+    luma.update_luma_block(1, 2, blk(B16X8), None, None)
         .unwrap();
-
-    for row in 1..3 {
-        assert_eq!(
-            state.left_mi_size_at(0, row),
-            usize::from(partition_context_left(BLOCK_16X8).unwrap())
-        );
-    }
-    for col in 2..6 {
-        assert_eq!(
-            state.above_mi_size_at(0, col),
-            usize::from(partition_context_above(BLOCK_16X8).unwrap())
-        );
-    }
-    assert_eq!(
-        state.left_mi_size_at(0, 0),
-        usize::from(CLEAR_PARTITION_CONTEXT)
+    let ll = partition_context_left(B16X8).unwrap();
+    let la = partition_context_above(B16X8).unwrap();
+    ok! { (1..3).all(|r| luma.left_at(0, r) == ll); (2..6).all(|c| luma.above_plane(0)[c] == la); luma.left_at(0, 0) == CLR; luma.above_plane(0)[1] == CLR; }
+    let mut chr = st(4, 4);
+    chr.update_chroma_block(1, 1, blk(B8), 0).unwrap();
+    let (cl, ca) = (
+        partition_context_left(B8).unwrap(),
+        partition_context_above(B8).unwrap(),
     );
-    assert_eq!(
-        state.above_mi_size_at(0, 1),
-        usize::from(CLEAR_PARTITION_CONTEXT)
-    );
-}
-
-#[test]
-fn updates_chroma_footprint_without_touching_luma() {
-    let mut state = new_state(4, 4);
-
-    state
-        .update_chroma_block(1, 1, block(BLOCK_8X8), 0)
+    for i in 1..3 {
+        eqs! { (chr.left_at(1, i), chr.left_at(0, i)) => (cl, CLR); (chr.above_plane(1)[i], chr.above_plane(0)[i]) => (ca, CLR); }
+    }
+    let mut edge = st(18, 18);
+    edge.enter_sb_row();
+    edge.update_luma_block(16, 16, blk(B64), None, None)
         .unwrap();
-
-    for row in 1..3 {
-        assert_eq!(
-            state.left_mi_size_at(1, row),
-            usize::from(partition_context_left(BLOCK_8X8).unwrap())
-        );
-        assert_eq!(
-            state.left_mi_size_at(0, row),
-            usize::from(CLEAR_PARTITION_CONTEXT)
+    let (el, ea) = (
+        partition_context_left(B64).unwrap(),
+        partition_context_above(B64).unwrap(),
+    );
+    ok! { (16..32).all(|i| edge.left_at(0, i) == el && edge.above_plane(0)[i] == ea); }
+    let mut origin = TileMiSizeState::new_for_tile(16..32, 16..32, blk(B64)).unwrap();
+    let (mut big, mut ovf) = (st(16, 16), st(2, 2));
+    let (b_o, b_b, b_v) = (origin.clone(), big.clone(), ovf.clone());
+    ok! {
+        matches!(origin.update_luma_block(0, 16, blk(B4), None, None).unwrap_err(), TileMiSizeStateError::BlockOutOfBounds { plane: 0, r: 0, c: 16 });
+        matches!(big.update_luma_block(0, 0, blk(B256), None, None).unwrap_err(), TileMiSizeStateError::BlockOutOfBounds { plane: 0, r: 0, c: 0 });
+        matches!(ovf.update_chroma_block(usize::MAX, 0, blk(B4), 0).unwrap_err(), TileMiSizeStateError::BlockOutOfBounds { plane: 1, r: usize::MAX, c: 0 });
+        origin == b_o; big == b_b; ovf == b_v;
+    }
+    let mut nb = st(16, 16);
+    nb.update_luma_block(0, 0, blk(B64), None, None).unwrap();
+    nb.update_chroma_block(4, 4, blk(B8), 0).unwrap();
+    let ln = nb.partition_neighbours(0, 0, 0, 8, 8).unwrap();
+    let cn = nb.partition_neighbours(1, 4, 4, 1, 1).unwrap();
+    eqs! {
+        ln.left => [nb.left_at(0, 0), nb.left_at(0, 8)]; ln.above => [nb.above_plane(0)[0], nb.above_plane(0)[8]];
+        cn.left => [nb.left_at(1, 4), nb.left_at(1, 5)]; cn.above => [nb.above_plane(1)[4], nb.above_plane(1)[5]];
+        (cn.luma_left, cn.luma_above) => (nb.left_at(0, 4), nb.above_plane(0)[4]);
+    }
+    ok! { nb.check_extent(0, 0, 16, 16).is_ok(); nb.check_extent(0, 0, 17, 16).is_err(); nb.check_extent(0, 1, 16, 16).is_err(); }
+    let mut s = TileMiSizeState::new_for_tile(0..32, 0..32, blk(B256)).unwrap();
+    eqs! { s.intra_neighbours(0, 0, 16, 16).y_mode_index_ctx() => 0; }
+    rec_j(&mut s, (0, 16), 16, 36);
+    rec_j(&mut s, (16, 0), 16, 36);
+    let both = s.intra_neighbours(16, 16, 16, 16);
+    let mut sm = TileMiSizeState::new_for_tile(0..8, 0..8, blk(B256)).unwrap();
+    rec_j(&mut sm, (3, 1), 1, 36);
+    rec_j(&mut sm, (1, 3), 1, 4);
+    eqs! { (both.joint_modes(), both.y_mode_index_ctx()) => ([jnt(36); 2], 2); sm.intra_neighbours(2, 2, 2, 2).joint_modes() => [jnt(36), jnt(4)]; }
+    let mut row = st(64, 64);
+    rec_j(&mut row, (0, 0), 16, 36);
+    eqs! { row.intra_neighbours(0, 16, 16, 16).joint_modes()[0] => jnt(36); }
+    rec(&mut row, (16, 0), 16, None);
+    eqs! { row.intra_neighbours(32, 0, 16, 16).joint_modes() => [IntraJointMode::DC; 2]; }
+    row.enter_sb_row();
+    eqs! { row.intra_neighbours(16, 16, 16, 16).joint_modes()[0] => IntraJointMode::DC; }
+    let (mut tile, plain) = (
+        st(6, 6),
+        fcs(IntraJointMode::DC, 0, false, MrlSelection::Disabled),
+    );
+    let fsc = fcs(IntraJointMode::DC, 1, false, MrlSelection::Disabled);
+    eqs! { tile.intra_neighbours(0, 0, 4, 4).fsc_mode_ctx() => 0; }
+    rec(&mut tile, (0, 4), 4, Some(plain));
+    rec(&mut tile, (4, 0), 4, Some(plain));
+    rec(&mut tile, (7, 3), 1, Some(fsc));
+    rec(&mut tile, (3, 7), 1, Some(fsc));
+    eqs! { tile.intra_neighbours(4, 4, 4, 4).fsc_mode_ctx() => 0; }
+    rec(&mut tile, (4, 3), 1, Some(fsc));
+    eqs! { tile.intra_neighbours(4, 4, 4, 4).fsc_mode_ctx() => 1; }
+    let mut npos = st(32, 32);
+    for (pos, sec) in [((15, 16), 1), ((15, 31), 1), ((31, 15), 0)] {
+        rec(
+            &mut npos,
+            pos,
+            1,
+            Some(fcs(IntraJointMode::DC, 1, true, mrl(sec))),
         );
     }
-    for col in 1..3 {
-        assert_eq!(
-            state.above_mi_size_at(1, col),
-            usize::from(partition_context_above(BLOCK_8X8).unwrap())
-        );
-        assert_eq!(
-            state.above_mi_size_at(0, col),
-            usize::from(CLEAR_PARTITION_CONTEXT)
-        );
-    }
-}
-
-#[test]
-fn accepts_edge_block_footprint_inside_padded_superblock_extent() {
-    let mut state = new_state(18, 18);
-
-    state.enter_sb_row();
-    state
-        .update_luma_block(16, 16, block(BLOCK_64X64), None, None)
-        .unwrap();
-
-    for row in 16..32 {
-        assert_eq!(
-            state.left_mi_size_at(0, row),
-            usize::from(partition_context_left(BLOCK_64X64).unwrap())
+    let a = npos.intra_neighbours(16, 16, 16, 16);
+    let mut fbs = st(16, 16);
+    for (pos, sec) in [((7, 3), 0), ((7, 0), 1)] {
+        rec(
+            &mut fbs,
+            pos,
+            1,
+            Some(fcs(IntraJointMode::DC, 0, false, mrl(sec))),
         );
     }
-    for col in 16..32 {
-        assert_eq!(
-            state.above_mi_size_at(0, col),
-            usize::from(partition_context_above(BLOCK_64X64).unwrap())
-        );
+    let fb = fbs.intra_neighbours(8, 0, 4, 4);
+    eqs! {
+        (a.mrl_index_ctx(), a.mrl_sec_index_ctx(), a.fsc_mode_ctx(), a.use_dip_ctx()) => (1, 0, 1, 1);
+        (fb.mrl_index_ctx(), fb.mrl_sec_index_ctx()) => (2, 1);
     }
-}
-
-#[test]
-fn rejects_start_before_tile_origin_without_mutating_state() {
-    let mut state = TileMiSizeState::new_for_tile(16..32, 16..32, block(BLOCK_64X64)).unwrap();
-    let before = state.clone();
-
-    let err = state
-        .update_luma_block(0, 16, block(BLOCK_4X4), None, None)
-        .unwrap_err();
-
-    assert!(matches!(
-        err,
-        TileMiSizeStateError::BlockOutOfBounds {
-            plane: 0,
-            r: 0,
-            c: 16
-        }
-    ));
-    assert_eq!(state, before);
-}
-
-#[test]
-fn rejects_footprint_outside_padded_extent_without_mutating_state() {
-    let mut state = new_state(16, 16);
-    let before = state.clone();
-
-    let err = state
-        .update_luma_block(0, 0, block(BLOCK_256X256), None, None)
-        .unwrap_err();
-
-    assert!(matches!(
-        err,
-        TileMiSizeStateError::BlockOutOfBounds {
-            plane: 0,
-            r: 0,
-            c: 0
-        }
-    ));
-    assert_eq!(state, before);
-}
-
-#[test]
-fn rejects_coordinate_overflow_without_mutating_state() {
-    let mut state = new_state(2, 2);
-    let before = state.clone();
-
-    let err = state
-        .update_chroma_block(usize::MAX, 0, block(BLOCK_4X4), 0)
-        .unwrap_err();
-
-    assert!(matches!(
-        err,
-        TileMiSizeStateError::BlockOutOfBounds {
-            plane: 1,
-            r: usize::MAX,
-            c: 0
-        }
-    ));
-    assert_eq!(state, before);
-}
-
-#[test]
-fn partition_neighbours_read_both_planes_after_mutation() {
-    let mut state = new_state(16, 16);
-    state
-        .update_luma_block(0, 0, block(BLOCK_64X64), None, None)
-        .unwrap();
-    state
-        .update_chroma_block(4, 4, block(BLOCK_8X8), 0)
-        .unwrap();
-
-    let luma = state.partition_neighbours(0, 0, 0, 8, 8).unwrap();
-    assert_eq!(luma.left, [state.left_at(0, 0), state.left_at(0, 8)]);
-    assert_eq!(
-        luma.above,
-        [state.above_plane(0)[0], state.above_plane(0)[8]]
-    );
-    let chroma = state.partition_neighbours(1, 4, 4, 1, 1).unwrap();
-    assert_eq!(chroma.left, [state.left_at(1, 4), state.left_at(1, 5)]);
-    assert_eq!(
-        chroma.above,
-        [state.above_plane(1)[4], state.above_plane(1)[5]]
-    );
-    assert_eq!(chroma.luma_left, state.left_at(0, 4));
-    assert_eq!(chroma.luma_above, state.above_plane(0)[4]);
-    assert!(state.check_extent(0, 0, 16, 16).is_ok());
-    assert!(state.check_extent(0, 0, 17, 16).is_err());
-    assert!(state.check_extent(0, 1, 16, 16).is_err());
-}
-
-fn square(n4: usize) -> BlockSize {
-    block(match n4 {
-        1 => BLOCK_4X4,
-        2 => BLOCK_8X8,
-        4 => 6,
-        8 => 9,
-        16 => BLOCK_64X64,
-        _ => BLOCK_256X256,
-    })
-}
-
-fn joint(value: usize) -> IntraJointMode {
-    IntraJointMode::try_new(value).unwrap()
-}
-
-fn facts(joint: IntraJointMode, fsc: u8, use_dip: bool, mrl: MrlSelection) -> IntraFacts {
-    IntraFacts::luma(joint, IntraYMode::Dc, 0, fsc, mrl).with_dip(use_dip)
-}
-
-fn record(
-    state: &mut TileMiSizeState,
-    (r, c): (usize, usize),
-    n4: usize,
-    leaf: Option<IntraFacts>,
-) {
-    state
-        .update_luma_block(r, c, square(n4), leaf, None)
-        .unwrap();
-}
-
-fn record_joint(state: &mut TileMiSizeState, pos: (usize, usize), n4: usize, value: usize) {
-    record(
-        state,
-        pos,
-        n4,
-        Some(facts(joint(value), 0, false, MrlSelection::Disabled)),
-    );
-}
-
-fn mrl(secondary: u8) -> MrlSelection {
-    MrlSelection::from_symbols(1, Some(secondary)).unwrap()
-}
-
-#[test]
-fn joint_modes_read_the_left_bottom_and_above_right_probes() {
-    let mut state = TileMiSizeState::new_for_tile(0..32, 0..32, block(BLOCK_256X256)).unwrap();
-    assert_eq!(state.intra_neighbours(0, 0, 16, 16).y_mode_index_ctx(), 0);
-    record_joint(&mut state, (0, 16), 16, 36);
-    record_joint(&mut state, (16, 0), 16, 36);
-    let both = state.intra_neighbours(16, 16, 16, 16);
-    assert_eq!(both.joint_modes(), [joint(36); 2]);
-    assert_eq!(both.y_mode_index_ctx(), 2);
-    let mut small = TileMiSizeState::new_for_tile(0..8, 0..8, block(BLOCK_256X256)).unwrap();
-    record_joint(&mut small, (3, 1), 1, 36);
-    record_joint(&mut small, (1, 3), 1, 4);
-    assert_eq!(
-        small.intra_neighbours(2, 2, 2, 2).joint_modes(),
-        [joint(36), joint(4)]
-    );
-}
-
-#[test]
-fn an_inter_leaf_reads_as_dc_and_a_new_row_clears_the_left_line() {
-    let mut state = new_state(64, 64);
-    record_joint(&mut state, (0, 0), 16, 36);
-    assert_eq!(
-        state.intra_neighbours(0, 16, 16, 16).joint_modes()[0],
-        joint(36)
-    );
-    record(&mut state, (16, 0), 16, None);
-    let below_inter = state.intra_neighbours(32, 0, 16, 16);
-    assert_eq!(below_inter.joint_modes(), [IntraJointMode::DC; 2]);
-    state.enter_sb_row();
-    assert_eq!(
-        state.intra_neighbours(16, 16, 16, 16).joint_modes()[0],
-        IntraJointMode::DC
-    );
-}
-
-#[test]
-fn probes_past_the_tile_read_as_absent() {
-    let mut state = new_state(6, 6);
-    let plain = facts(IntraJointMode::DC, 0, false, MrlSelection::Disabled);
-    let fsc = facts(IntraJointMode::DC, 1, false, MrlSelection::Disabled);
-    assert_eq!(state.intra_neighbours(0, 0, 4, 4).fsc_mode_ctx(), 0);
-    record(&mut state, (0, 4), 4, Some(plain));
-    record(&mut state, (4, 0), 4, Some(plain));
-    record(&mut state, (7, 3), 1, Some(fsc));
-    record(&mut state, (3, 7), 1, Some(fsc));
-    assert_eq!(state.intra_neighbours(4, 4, 4, 4).fsc_mode_ctx(), 0);
-    record(&mut state, (4, 3), 1, Some(fsc));
-    assert_eq!(state.intra_neighbours(4, 4, 4, 4).fsc_mode_ctx(), 1);
-}
-
-#[test]
-fn npos_takes_the_first_two_probes_of_the_superblock_row() {
-    let mut state = new_state(32, 32);
-    for (pos, secondary) in [((15, 16), 1), ((15, 31), 1), ((31, 15), 0)] {
-        let leaf = facts(IntraJointMode::DC, 1, true, mrl(secondary));
-        record(&mut state, pos, 1, Some(leaf));
-    }
-    let across = state.intra_neighbours(16, 16, 16, 16);
-    assert_eq!((across.mrl_index_ctx(), across.mrl_sec_index_ctx()), (1, 0));
-    assert_eq!((across.fsc_mode_ctx(), across.use_dip_ctx()), (1, 1));
-    let mut state = new_state(16, 16);
-    for (pos, secondary) in [((7, 3), 0), ((7, 0), 1)] {
-        let leaf = facts(IntraJointMode::DC, 0, false, mrl(secondary));
-        record(&mut state, pos, 1, Some(leaf));
-    }
-    let fallback = state.intra_neighbours(8, 0, 4, 4);
-    assert_eq!(
-        (fallback.mrl_index_ctx(), fallback.mrl_sec_index_ctx()),
-        (2, 1)
-    );
-}
-
-#[test]
-fn smoothness_reads_the_above_and_left_luma_modes() {
-    let mut state = new_state(8, 8);
-    assert_eq!(
-        state.intra_neighbours(0, 0, 4, 4).smoothness(),
-        (false, false)
-    );
-    let smooth = IntraFacts::luma(
-        IntraJointMode::DC,
-        IntraYMode::Smooth,
-        0,
-        0,
-        MrlSelection::Disabled,
-    );
-    record(&mut state, (0, 4), 4, Some(smooth));
-    record(&mut state, (4, 0), 4, Some(IntraFacts::intrabc()));
-    assert_eq!(
-        state.intra_neighbours(4, 4, 4, 4).smoothness(),
-        (true, false)
-    );
-}
-
-#[test]
-fn palette_cache_interleaves_neighbours_and_skips_a_64_row_boundary() {
-    let mut state = new_state(32, 32);
+    let mut smo = st(8, 8);
+    let dis = MrlSelection::Disabled;
+    let sm_f = IntraFacts::luma(IntraJointMode::DC, IntraYMode::Smooth, 0, 0, dis);
+    eqs! { smo.intra_neighbours(0, 0, 4, 4).smoothness() => (false, false); }
+    rec(&mut smo, (0, 4), 4, Some(sm_f));
+    rec(&mut smo, (4, 0), 4, Some(IntraFacts::intrabc()));
+    eqs! { smo.intra_neighbours(4, 4, 4, 4).smoothness() => (true, false); }
+    let mut pal = st(32, 32);
     let above = LumaPalette::from_size_symbol(Symbol::new(2), [7, 11, 19, 23, 0, 0, 0, 0]);
     let left = LumaPalette::from_size_symbol(Symbol::new(0), [11, 17, 0, 0, 0, 0, 0, 0]);
-    let leaf = Some(facts(IntraJointMode::DC, 0, false, MrlSelection::Disabled));
-    state
-        .update_luma_block(0, 1, square(1), leaf, Some(above))
+    for (r, c, p) in [(0, 1, above), (1, 0, left)] {
+        pal.update_luma_block(r, c, sq(1), Some(plain), Some(p))
+            .unwrap();
+    }
+    let (cache, len) = pal.palette_cache(1, 1);
+    pal.update_luma_block(15, 4, sq(1), Some(plain), Some(above))
         .unwrap();
-    state
-        .update_luma_block(1, 0, square(1), leaf, Some(left))
+    eqs! { &cache[..len] => &[7, 11, 11, 17, 19, 23]; pal.palette_cache(16, 4).1 => 0; pal.palettes => [above, left, above]; }
+    let mut uv = st(32, 32);
+    eqs! { uv.uv_edges(0, 0).cfl_ctx() => 0; }
+    uv.update_chroma_block(0, 0, sq(4), UV_CFL).unwrap();
+    eqs! { uv.uv_edges(0, 4).cfl_ctx() => 1; }
+    uv.update_chroma_block(0, 4, sq(4), UV_SMOOTH).unwrap();
+    uv.update_chroma_block(4, 0, sq(4), UV_CFL | UV_SMOOTH)
         .unwrap();
-    let (cache, len) = state.palette_cache(1, 1);
-    assert_eq!(&cache[..len], &[7, 11, 11, 17, 19, 23]);
-    state
-        .update_luma_block(15, 4, square(1), leaf, Some(above))
-        .unwrap();
-    assert_eq!(state.palette_cache(16, 4).1, 0);
-    assert_eq!(state.palettes, [above, left, above]);
-}
-
-#[test]
-fn uv_bits_ride_on_the_chroma_entries() {
-    let mut state = new_state(32, 32);
-    assert_eq!(state.uv_edges(0, 0).cfl_ctx(), 0);
-    state.update_chroma_block(0, 0, square(4), UV_CFL).unwrap();
-    assert_eq!(state.uv_edges(0, 4).cfl_ctx(), 1);
-    state
-        .update_chroma_block(0, 4, square(4), UV_SMOOTH)
-        .unwrap();
-    state
-        .update_chroma_block(4, 0, square(4), UV_CFL | UV_SMOOTH)
-        .unwrap();
-    assert_eq!(state.uv_edges(4, 4).cfl_ctx(), 1);
-    assert_eq!(state.uv_edges(4, 4).smoothness(), (true, true));
-    assert_eq!(
-        state.left_at(1, 4) & !(UV_CFL | UV_SMOOTH),
-        PARTITION_CONTEXT_LEFT[6]
-    );
-    state.enter_sb_row();
-    assert_eq!(state.uv_edges(4, 4).cfl_ctx(), 0);
+    eqs! {
+        (uv.uv_edges(4, 4).cfl_ctx(), uv.uv_edges(4, 4).smoothness()) => (1, (true, true));
+        uv.left_at(1, 4) & !(UV_CFL | UV_SMOOTH) => PARTITION_CONTEXT_LEFT[6];
+    }
+    uv.enter_sb_row();
+    assert_eq!(uv.uv_edges(4, 4).cfl_ctx(), 0);
 }

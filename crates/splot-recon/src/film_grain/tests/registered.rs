@@ -72,7 +72,7 @@ fn model_fingerprint(model: &FilmGrainModel) -> u64 {
                         (coeffs.len() as u64)
                             .to_le_bytes()
                             .into_iter()
-                            .chain(coeffs.iter().flat_map(|x| x.to_le_bytes()))
+                            .chain(coeffs.iter().flat_map(|val| val.to_le_bytes()))
                     }),
             ),
     )
@@ -95,24 +95,27 @@ fn templates<S: Simd>(simd: S, selection: Selection, depth: u8) {
             grain_seed: SEED,
         };
         for cold in [false, true] {
-            let allocation = if cold { "cold" } else { "warm" };
-            let planes = if mask[1] { "yuv" } else { "y" };
+            let (allocation, planes) = (
+                if cold { "cold" } else { "warm" },
+                if mask[1] { "yuv" } else { "y" },
+            );
             let label =
                 format!("film-grain/template/{depth}bit/lag{lag}/sub{sub}/{planes}/{allocation}");
             if !selected_case(&label) {
                 continue;
             }
-            let cw = if sub == 1 { 44 } else { 82 };
-            let ch = if sub == 1 { 38 } else { 73 };
+            let (cw, ch) = if sub == 1 { (44, 38) } else { (82, 73) };
             let layout = format!(
                 r#""luma_shape":[82,73],"chroma_shape":[{cw},{ch}],"strides_samples":[82,{cw},{cw}],"subsampling":[{sub},{sub}],"lag":{lag},"planes":"{planes}","scratch":"{allocation}","mutable_state":"replace three complete planes","pixels_per_call":{}"#,
                 82 * 73 + 2 * cw * ch
             );
             let mut out = GrainTemplates::default();
             if !cold {
-                out.y = vec![i16::MIN; 82 * 73];
-                out.cb = vec![i16::MIN; cw * ch];
-                out.cr = vec![i16::MIN; cw * ch];
+                (out.y, out.cb, out.cr) = (
+                    vec![i16::MIN; 82 * 73],
+                    vec![i16::MIN; cw * ch],
+                    vec![i16::MIN; cw * ch],
+                );
             }
             let input = fingerprint(
                 model_fingerprint(&model).to_le_bytes().into_iter().chain(
@@ -120,7 +123,7 @@ fn templates<S: Simd>(simd: S, selection: Selection, depth: u8) {
                         .iter()
                         .chain(&out.cb)
                         .chain(&out.cr)
-                        .flat_map(|x| x.to_le_bytes()),
+                        .flat_map(|val| val.to_le_bytes()),
                 ),
             );
             let work = Work::new(label.clone(), depth, &layout, input);
@@ -176,8 +179,7 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
             continue;
         }
         let mut model = film_grain_model();
-        model.film_grain_block_size = width == 32;
-        model.overlap_flag = overlap;
+        (model.film_grain_block_size, model.overlap_flag) = (width == 32, overlap);
         let grain = ActiveFilmGrain {
             model: &model,
             grain_seed: SEED,
@@ -198,7 +200,7 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
                     .chain(&src.cb)
                     .chain(&src.cr)
                     .chain(&out.samples)
-                    .flat_map(|x| x.to_le_bytes()),
+                    .flat_map(|val| val.to_le_bytes()),
             ),
         );
         let work = Work::new(label.clone(), depth, &layout, input);
@@ -253,7 +255,7 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
                     .clamp(range(depth).0, range(depth).1) as i16
             })
             .collect();
-        let input = fingerprint(old.iter().chain(&new).flat_map(|x| x.to_le_bytes()));
+        let input = fingerprint(old.iter().chain(&new).flat_map(|val| val.to_le_bytes()));
         let work = Work::new(
             label.clone(),
             depth,
@@ -291,9 +293,9 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
 fn kernel_timing_film_grain() {
     let selection = policy_and_backend();
     splot_core::with_simd!(selection.1.backend(), simd => {
-        for depth in [8,10] {
-            templates(simd,selection,depth);
-            stripes(simd,selection,depth);
+        for depth in [8, 10] {
+            templates(simd, selection, depth);
+            stripes(simd, selection, depth);
         }
         for len in [7, 65] {
             rows::scaling::<_, u8>(true, simd, selection, 8, len);

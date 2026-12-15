@@ -3,13 +3,11 @@
 
 //! Multistream AV2 Annex B muxing (`splot mux`).
 
-use std::borrow::Cow;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use clap::Args;
-use splot_encode::{MuxOptions, MuxStream, mux_streams};
 
 /// Arguments for multistream Annex B muxing.
 #[derive(Args, Debug)]
@@ -37,39 +35,14 @@ pub(crate) struct MuxArgs {
 #[cold]
 #[inline(never)]
 pub(crate) fn run(args: &MuxArgs) -> Result<ExitCode> {
-    let xlayers: Cow<'_, [u8]> = if let Some(list) = &args.xlayers {
-        if list.len() != args.inputs.len() {
-            bail!(
-                "--xlayers count ({}) must match input count ({}).",
-                list.len(),
-                args.inputs.len()
-            );
-        }
-        Cow::Borrowed(list)
-    } else {
-        if args.inputs.len() > 31 {
-            bail!("Too many inputs for default extended layer IDs (max 8).");
-        }
-        Cow::Owned((0..args.inputs.len() as u8).collect())
-    };
-    let mut buffers = Vec::with_capacity(args.inputs.len());
-    for path in &args.inputs {
-        buffers.push(super::read_input(path)?);
-    }
-    let streams: Vec<MuxStream<'_>> = xlayers
-        .iter()
-        .zip(&buffers)
-        .map(|(&xlayer, data)| MuxStream {
-            xlayer,
-            data: data.as_slice(),
-        })
-        .collect();
-    let options = MuxOptions {
-        layer_records: args.layer_records,
-        atlas: args.atlas,
-        doh_constraint: args.doh_constraint,
-    };
-    let muxed = mux_streams(&streams, &options).context("failed to mux multistream bitstream")?;
+    let muxed = splot_encode::cli_driver::mux_files(
+        &args.inputs,
+        args.xlayers.as_deref(),
+        args.layer_records,
+        args.atlas,
+        args.doh_constraint,
+    )
+    .map_err(anyhow::Error::msg)?;
     super::decode::publish_composite(&args.output, |writer| {
         writer
             .write_all(&muxed)

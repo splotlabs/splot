@@ -3,7 +3,6 @@
 
 use super::*;
 use proptest::prelude::*;
-
 proptest! {
     #[test]
     fn parse_sequence_header_general_never_panics(

@@ -6,12 +6,12 @@
 //! error, priced with the exact bank bits.
 
 use crate::encoder_syntax::{pc_wiener_filter_set_index, pc_wiener_subclass_table};
+use crate::write::BitWriter;
 use splot_core::headers::frame::{
     WienerNsCoeffs, WienerNsFrameFilterBank, WienerNsFrameFilterClass, wiener_ns_coeff_range,
     wiener_ns_tap_present, write_frame_wiener_ns_filter,
 };
 use splot_core::headers::sequence::SequenceFilterConfig;
-use splot_core::write::BitWriter;
 
 use super::super::ccso::rd;
 use super::super::{Search, coding};

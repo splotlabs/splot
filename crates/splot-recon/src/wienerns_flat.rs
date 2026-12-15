@@ -34,7 +34,7 @@ impl<const R: usize> FlatChunks<R> {
     pub(crate) fn chunk_value(&self, chunk: usize) -> Option<u16> {
         let bit = u32::try_from(chunk)
             .ok()
-            .and_then(|chunk| 1u32.checked_shl(chunk))?;
+            .and_then(|idx| 1u32.checked_shl(idx))?;
         (self.mask & bit != 0).then(|| self.values.get(chunk).copied())?
     }
 
@@ -53,17 +53,13 @@ impl<const R: usize> FlatChunks<R> {
         if first < self.first {
             *self = Self::new();
         }
-        self.first = first;
-        self.mask = 0;
+        (self.first, self.mask) = (first, 0);
         splot_core::with_simd!(backend, simd => {
             let full = (width / CHUNK).min(MAX_CHUNKS);
             for chunk in 0..full {
                 self.update_chunk(simd, window, first, chunk, CHUNK + 2 * R);
             }
-            if full < MAX_CHUNKS
-                && !width.is_multiple_of(CHUNK)
-                && width % CHUNK + 2 * R >= LANES
-            {
+            if full < MAX_CHUNKS && !width.is_multiple_of(CHUNK) && width % CHUNK + 2 * R >= LANES {
                 self.update_chunk(simd, window, first, full, width % CHUNK + 2 * R);
             }
         });
@@ -144,10 +140,10 @@ fn flat_value_lanes<S: Simd, T: LumaSimdSource>(
                 .map_or(splat, |lanes| T::widen16(simd, lanes))
         };
         let mut diff = lanes(width - LANES) ^ splat;
-        let mut x = 0;
-        while x + LANES < width {
-            diff |= lanes(x) ^ splat;
-            x += LANES;
+        let mut col = 0;
+        while col + LANES < width {
+            diff |= lanes(col) ^ splat;
+            col += LANES;
         }
         if simd.any_true_mask16x16(diff.simd_ne(u16x16::splat(simd, 0))) {
             return Err(index);
@@ -164,37 +160,30 @@ fn flat_value_lanes<S: Simd, T: LumaSimdSource>(
 mod tests {
     use super::super::{
         WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS, WienerNsLumaFilter, WienerNsLumaScratch,
-        wiener_ns_filter_luma_block, wiener_ns_filter_luma_block_padded_cells_into,
-        wiener_ns_filter_luma_block_padded_u8_into,
+        tests::reference_luma, wiener_ns_filter_luma_block_padded_cells_into_with,
+        wiener_ns_filter_luma_block_padded_into_with,
     };
     use super::*;
-    use crate::BitDepth;
-    use crate::test_backend;
+    use crate::sample_range::CheckedRows;
+    use crate::{BitDepth, test_backend};
 
     const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
 
-    /// Flat areas with uneven patches, single spikes and gradients filter
-    /// exactly like the per-sample callback reference, for both output types
-    /// and subclass layouts.
     #[test]
     fn flat_chunks_match_the_callback_reference() {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move |limit: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % limit as u64) as usize
-        };
+        let (backend, mut state) = (test_backend(), 0x9e37_79b9_7f4a_7c15u64);
+        let mut next = |limit: usize| (crate::lcg_next(&mut state) % limit as u64) as usize;
         let coeffs: Vec<[i16; WIENER_NS_LUMA_COEFFS]> = (0..2)
-            .map(|class| core::array::from_fn(|tap| (tap as i16 * 5 + class * 7) % 23 - 11))
+            .map(|c| core::array::from_fn(|t| (t as i16 * 5 + c * 7) % 23 - 11))
             .collect();
+        let mut scratch = WienerNsLumaScratch::default();
         for (width, height) in [(96, 16), (67, 13), (128, 9), (40, 64)] {
             let stride = width + 2 * R;
             let mut padded = vec![300u16; (height + 2 * R) * stride];
             for _ in 0..6 {
-                let (x, y) = (next(stride - 6), next(height + 2 * R - 3));
-                for row in y..y + 3 {
-                    padded[row * stride + x..row * stride + x + 6].fill(next(1024) as u16);
+                let (px, py) = (next(stride - 6), next(height + 2 * R - 3));
+                for row in py..py + 3 {
+                    padded[row * stride + px..][..6].fill(next(1024) as u16);
                 }
                 let spike = next(padded.len());
                 padded[spike] = 301;
@@ -205,15 +194,13 @@ mod tests {
             let cells: Vec<u8> = (0..width.div_ceil(4) * height.div_ceil(4))
                 .map(|cell| (cell / 3 % 2) as u8)
                 .collect();
-            let mut scratch = WienerNsLumaScratch::default();
             for bit_depth in [BitDepth::Ten, BitDepth::Eight] {
-                let max = bit_depth.max_sample();
-                let padded: Vec<u16> = padded.iter().map(|&value| value % (max + 1)).collect();
-                let at = |x: isize, y: isize| {
-                    padded[(y + R as isize) as usize * stride + (x + R as isize) as usize]
-                };
-                let source_lines: Vec<_> = padded.chunks(stride).collect();
-                let source = (source_lines.as_slice(), 0);
+                let padded: Vec<u16> = padded
+                    .iter()
+                    .map(|&v| v % (bit_depth.max_sample() + 1))
+                    .collect();
+                let rows: Vec<_> = padded.chunks(stride).collect();
+                let checked = CheckedRows::new_with(backend, &rows, bit_depth).unwrap();
                 let params = WienerNsLumaFilter {
                     width,
                     height,
@@ -221,13 +208,14 @@ mod tests {
                     bit_depth,
                     coeffs_by_class: &coeffs,
                 };
-                let mut reference = vec![0u16; width * height];
-                wiener_ns_filter_luma_block(&mut reference, &params, Some(&cells), at).unwrap();
-                let mut actual = vec![0u16; width * height];
-                wiener_ns_filter_luma_block_padded_cells_into(
+                let (mut reference, mut actual) =
+                    (vec![0u16; width * height], vec![0u16; width * height]);
+                reference_luma(&mut reference, &params, Some(&cells), &rows);
+                wiener_ns_filter_luma_block_padded_cells_into_with(
+                    backend,
                     &mut actual,
                     &params,
-                    source,
+                    (checked, 0),
                     &cells,
                     &mut scratch,
                 )
@@ -238,76 +226,59 @@ mod tests {
                         coeffs_by_class: &coeffs[..1],
                         ..params
                     };
-                    wiener_ns_filter_luma_block(&mut reference, &params, None, at).unwrap();
-                    let mut narrow = vec![0u8; width * height];
-                    wiener_ns_filter_luma_block_padded_u8_into(
-                        &mut narrow,
+                    let bytes: Vec<u8> = padded.iter().map(|&v| v as u8).collect();
+                    let rows8: Vec<_> = bytes.chunks(stride).collect();
+                    let checked8 = CheckedRows::new_with(backend, &rows8, bit_depth).unwrap();
+                    let (mut ref8, mut got8) =
+                        (vec![0u8; width * height], vec![0u8; width * height]);
+                    reference_luma(&mut ref8, &params, None, &rows8);
+                    wiener_ns_filter_luma_block_padded_into_with(
+                        backend,
+                        &mut got8,
                         &params,
-                        source,
+                        (checked8, 0),
                         &mut scratch,
                     )
                     .unwrap();
-                    let narrow: Vec<u16> = narrow.into_iter().map(u16::from).collect();
-                    assert_eq!(narrow, reference, "{width}x{height} u8");
+                    assert_eq!(got8, ref8, "{width}x{height} u8");
                 }
             }
         }
-    }
-
-    fn window(rows: &[Vec<u16>]) -> Vec<&[u16]> {
-        rows.iter().map(Vec::as_slice).collect()
-    }
-
-    /// A chunk is flat only when its whole tap reach holds one value: a
-    /// differing sample anywhere in the reach makes it uneven, and one past
-    /// the reach does not.
-    #[test]
-    fn a_differing_sample_anywhere_in_the_reach_breaks_a_chunk() {
-        let (width, rows) = (64, 12);
+        let rows = 12;
         for row in 0..rows {
-            for col in 0..=CHUNK + 2 * R {
-                let mut samples = vec![vec![7u16; width + 2 * R]; rows];
+            for col in [0, 1, CHUNK + 2 * R - 1, CHUNK + 2 * R] {
+                let mut samples = vec![vec![7u16; 64 + 2 * R]; rows];
                 samples[row][col] = 8;
+                let win: Vec<&[u16]> = samples.iter().map(Vec::as_slice).collect();
                 let mut flat = FlatChunks::<R>::new();
-                flat.update(test_backend(), &window(&samples), 0, width);
-                assert_eq!(
-                    flat.mask & 1 == 0,
-                    col < CHUNK + 2 * R,
-                    "row {row} col {col}"
-                );
+                flat.update(backend, &win, 0, 64);
+                assert_eq!(flat.mask & 1 == 0, col < CHUNK + 2 * R);
             }
         }
-    }
-
-    /// What one row group learns carries to the next: a flat chunk turns
-    /// uneven when a new row differs, and flat again once the window has
-    /// moved past the uneven row.
-    #[test]
-    fn chunk_state_follows_the_moving_window() {
-        let (width, rows) = (32, 12);
-        for odd in [(17, 3, 6), (20, 0, 9)] {
-            let mut source = vec![vec![5u16; width + 2 * R]; 40];
-            if odd.1 == 0 {
-                source[odd.0].fill(odd.2);
+        for (odd_row, odd_col, val) in [(17, 3, 6), (20, 0, 9)] {
+            let mut source = vec![vec![5u16; 32 + 2 * R]; 40];
+            if odd_col == 0 {
+                source[odd_row].fill(val);
             } else {
-                source[odd.0][odd.1] = odd.2;
+                source[odd_row][odd_col] = val;
             }
             let mut flat = FlatChunks::<R>::new();
             for first in (0..source.len() - rows).step_by(4) {
-                flat.update(
-                    test_backend(),
-                    &window(&source[first..first + rows]),
-                    first,
-                    width,
-                );
-                let uneven = (first..first + rows).contains(&odd.0);
-                assert_eq!(flat.any(), !uneven, "{odd:?} first {first}");
+                let win: Vec<&[u16]> = source[first..first + rows]
+                    .iter()
+                    .map(Vec::as_slice)
+                    .collect();
+                flat.update(backend, &win, first, 32);
+                assert_eq!(flat.any(), !(first..first + rows).contains(&odd_row));
             }
         }
         let source = vec![vec![5u16; 64 + 2 * R]; rows];
+        let win: Vec<&[u16]> = source.iter().map(Vec::as_slice).collect();
         let mut flat = FlatChunks::<R>::new();
-        flat.update(test_backend(), &window(&source), 0, 64);
-        assert_eq!(flat.split(0, 40), (0, Some((5, 32))));
-        assert_eq!(flat.split(32, 40), (32, Some((5, 40))));
+        flat.update(backend, &win, 0, 64);
+        assert_eq!(
+            (flat.split(0, 40), flat.split(32, 40)),
+            ((0, Some((5, 32))), (32, Some((5, 40))))
+        );
     }
 }

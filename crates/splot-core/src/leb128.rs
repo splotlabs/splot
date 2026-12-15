@@ -1,32 +1,26 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 LEB128 unsigned-integer parsing (AV2 v1.0.0 § 4.11.6).
+//! AV2 LEB128 unsigned-integer parsing (AV2 § 4.11.6).
 
 use crate::error::{Error, Leb128ErrorKind, Result};
 use crate::span::ByteOffset;
-
-/// A decoded LEB128 value together with the number of bytes it occupied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Leb128 {
-    /// The decoded unsigned value (AV2 requires `<= (1 << 32) - 1`).
-    pub value: u32,
-    /// Number of bytes consumed (`1..=8`).
-    pub bytes_read: u8,
+pub_structs! {
+    /// Decoded LEB128 value and byte count.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Leb128 { pub value: u32, pub bytes_read: u8 }
 }
-
-/// Reads a LEB128 value from `input` starting at absolute offset `start` (AV2 v1.0.0 § 4.11.6).
+/// Reads a LEB128 value from `input` starting at `start` (AV2 § 4.11.6).
 ///
 /// # Errors
-/// - [`Error::UnexpectedEof`] if the input ends before a terminating byte.
+/// Returns [`Error::UnexpectedEof`] or [`Error::InvalidLeb128`].
 pub fn read_leb128(input: &[u8], start: ByteOffset) -> Result<Leb128> {
-    let start_idx = usize::try_from(start.get()).map_err(|_| Error::InvalidLeb128 {
+    let idx = usize::try_from(start.get()).map_err(|_| Error::InvalidLeb128 {
         offset: start,
         kind: Leb128ErrorKind::StartOffsetOverflow,
     })?;
-    read_leb128_slice(input.get(start_idx..).unwrap_or_default(), start)
+    read_leb128_slice(input.get(idx..).unwrap_or_default(), start)
 }
-
 pub(crate) fn read_leb128_slice(slice: &[u8], base_offset: ByteOffset) -> Result<Leb128> {
     let mut value: u64 = 0;
     for i in 0..8u8 {
@@ -53,77 +47,34 @@ pub(crate) fn read_leb128_slice(slice: &[u8], base_offset: ByteOffset) -> Result
         kind: Leb128ErrorKind::TooManyBytes,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn at_start(bytes: &[u8]) -> Result<Leb128> {
-        read_leb128(bytes, ByteOffset::new(0))
-    }
     #[test]
-    fn single_byte() {
-        assert_eq!(
-            at_start(&[0x00]).unwrap(),
-            Leb128 {
-                value: 0,
-                bytes_read: 1
-            }
-        );
-        assert_eq!(
-            at_start(&[0x7f]).unwrap(),
-            Leb128 {
-                value: 127,
-                bytes_read: 1
-            }
-        );
-    }
-    #[test]
-    fn multi_byte() {
-        assert_eq!(
-            at_start(&[0x80, 0x01]).unwrap(),
-            Leb128 {
-                value: 128,
-                bytes_read: 2
-            }
-        );
-        assert_eq!(at_start(&[0xe5, 0x8e, 0x26]).unwrap().value, 624_485);
-    }
-    #[test]
-    fn non_minimal_encoding_is_allowed() {
-        assert_eq!(
-            at_start(&[0x80, 0x00]).unwrap(),
-            Leb128 {
-                value: 0,
-                bytes_read: 2
-            }
-        );
-    }
-    #[test]
-    fn more_than_eight_bytes_is_error() {
-        let nine = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
-        assert!(matches!(at_start(&nine), Err(Error::InvalidLeb128 { .. })));
-    }
-    #[test]
-    fn value_overflow_is_error() {
-        let overflow = [0x80, 0x80, 0x80, 0x80, 0x10];
+    fn leb128_decoding_and_error_cases() {
+        let at0 = |b| read_leb128(b, ByteOffset::new(0));
+        for (bytes, value, bytes_read) in [
+            (&[0x00u8][..], 0u32, 1u8),
+            (&[0x7f], 127, 1),
+            (&[0x80, 0x01], 128, 2),
+            (&[0xe5, 0x8e, 0x26], 624_485, 3),
+            (&[0x80, 0x00], 0, 2),
+        ] {
+            assert_eq!(at0(bytes).unwrap(), Leb128 { value, bytes_read });
+        }
         assert!(matches!(
-            at_start(&overflow),
+            at0(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]),
             Err(Error::InvalidLeb128 { .. })
         ));
-    }
-    #[test]
-    fn eof_is_error() {
         assert!(matches!(
-            at_start(&[0x80]),
-            Err(Error::UnexpectedEof { .. })
+            at0(&[0x80, 0x80, 0x80, 0x80, 0x10]),
+            Err(Error::InvalidLeb128 { .. })
         ));
-        assert!(matches!(at_start(&[]), Err(Error::UnexpectedEof { .. })));
-    }
-    #[test]
-    fn respects_start_offset() {
-        let buf = [0xff, 0x05];
+        for eof in [&[0x80u8][..], &[]] {
+            assert!(matches!(at0(eof), Err(Error::UnexpectedEof { .. })));
+        }
         assert_eq!(
-            read_leb128(&buf, ByteOffset::new(1)).unwrap(),
+            read_leb128(&[0xff, 0x05], ByteOffset::new(1)).unwrap(),
             Leb128 {
                 value: 5,
                 bytes_read: 1

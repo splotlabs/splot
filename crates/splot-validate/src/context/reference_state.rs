@@ -10,37 +10,115 @@ use splot_core::headers::sequence::MAX_REF_FRAMES;
 
 use super::*;
 
-fn core_output_class(core: Option<&FrameHeaderCore>) -> Option<bool> {
-    let core = core?;
-    match (core.immediate_output_frame, core.implicit_output_frame) {
-        (Some(immediate), Some(implicit)) => Some(immediate || implicit),
+fn core_out(core: Option<&FrameHeaderCore>) -> Option<bool> {
+    let c = core?;
+    match (c.immediate_output_frame, c.implicit_output_frame) {
+        (Some(a), Some(b)) => Some(a || b),
         (Some(true), _) | (_, Some(true)) => Some(true),
         _ => None,
     }
 }
 
-pub(super) fn frame_seg_role(
-    obu_type: ObuType,
-    is_first_tile_group: Option<bool>,
-    output: Option<bool>,
-) -> SegRole {
-    match obu_type {
+pub(super) fn frame_seg_role(ty: ObuType, first_tg: Option<bool>, out: Option<bool>) -> SegRole {
+    match ty {
         ObuType::LeadingSef | ObuType::RegularSef => SegRole::SefFrame,
-        ObuType::BridgeFrame => SegRole::BridgeFrame { output },
-        ObuType::LeadingTip | ObuType::RegularTip => SegRole::TipFrame { output },
-        _ if obu_type.is_tile_group() => SegRole::TileFrame {
-            is_first_tile_group,
-            output,
-        },
+        ObuType::BridgeFrame => SegRole::BridgeFrame(out),
+        ObuType::LeadingTip | ObuType::RegularTip => SegRole::TipFrame(out),
+        _ if ty.is_tile_group() => SegRole::TileFrame(first_tg, out),
         _ => SegRole::Padding,
     }
+}
+
+pub(super) fn tile_group_structure_checks(
+    obu: &Env<'_>,
+    reader: &mut BitReader<'_>,
+    layout: TileGroupLayout,
+    tsb: Option<u32>,
+    is_first: bool,
+    rep: &mut Rep,
+) {
+    use TileFramingDefect as D;
+    let (off, num_tiles) = (obu.offset, layout.num_tiles);
+    let Ok(st) = parse_tile_group_structure(reader, layout, obu.payload.len() as u64) else {
+        emit_err!(rep, off, "tile-group/byte-alignment-zero-bit", "6.2.4"; "the §5.19 tile_group_obu() byte_alignment() padding contains a non-zero zero_bit (§6.2.4 requires every alignment bit to be 0)");
+        return;
+    };
+    if st.outcome == TileGroupStructureOutcome::Truncated {
+        emit_err!(rep, off, "tile-group/truncated-structure", "6.2.1"; "the OBU payload ends inside the §5.19 tile_group_obu() structure (tile_start_and_end_present_flag / tg_start / tg_end / byte_alignment) before it could be read; the §6.2.1 OBU payload must contain every mandatory tile-group syntax element");
+        return;
+    }
+    let (tg_start, tg_end) = (st.tg_start, st.tg_end);
+    check_err!(is_first && st.tile_start_and_end_present_flag && tg_start != 0 => rep, off, "tile-group/first-tg-start-not-zero", "6.18"; "the first tile group codes tg_start={tg_start}, but §6.18 requires tg_start to equal TileNum at tile_group_payload, which is 0 for the first tile group of the coded frame (§5.19 mirror :3956)");
+    check_err!(tg_end < tg_start => rep, off, "tile-group/tg-end-before-tg-start", "6.18"; "the tile group codes tg_end={tg_end} < tg_start={tg_start}, but §6.18 requires tg_end to be greater than or equal to tg_start");
+    check_err!(st.tile_start_and_end_present_flag && num_tiles > 0 && tg_end >= num_tiles => rep, off, "tile-group/tg-end-out-of-range", "6.18"; "the tile group codes tg_end={tg_end}, which exceeds NumTiles-1={} (§6.18: tg_end is a zero-based tile index and the last tile group's tg_end is NumTiles-1)", num_tiles - 1);
+    if tg_end < tg_start || (num_tiles > 0 && tg_end >= num_tiles) {
+        return;
+    }
+    let (hb, ps) = opt_or!(st.header_bytes.zip(st.payload_size));
+    let tsb = match tsb {
+        Some(v) if (1..=4).contains(&v) => v,
+        None if tg_end == tg_start => 1,
+        _ => return,
+    };
+    let (start_off, end_off) = (
+        usize::try_from(hb).unwrap_or(usize::MAX),
+        usize::try_from(hb.saturating_add(ps)).unwrap_or(usize::MAX),
+    );
+    let def = opt_or!(
+        obu.payload
+            .get(start_off..end_off.min(obu.payload.len()))
+            .and_then(|reg| check_tile_group_framing(reg, tg_start, tg_end, tsb, false))
+    );
+    let anchor = Off::new(
+        obu.payload_offset()
+            .get()
+            .saturating_add(hb)
+            .saturating_add(def.size_field_offset()),
+    );
+    match_err! { def => rep, anchor;
+        D::SizeFieldTruncated { tile_num, available, .. } => "tile-payload/size-field-truncated", "5.20.1", ("the §5.20.1 tile_group_payload() size field for TileNum={tile_num} is truncated: tile_size_minus_1 le(TileSizeBytes={tsb}) needs {tsb} bytes but only {available} remain in the payload region (§4.11.5 reads exactly TileSizeBytes bytes; §6.2.1 the OBU payload must contain every mandatory tile syntax element)");
+        D::TileSizeOverflowsPayload { tile_num, tile_size, tile_size_bytes, remaining, .. } => "tile-payload/tile-size-overflows-payload", "5.20.1", ("the §5.20.1 tile_group_payload() framing for TileNum={tile_num} overflows the payload region: tileSize={tile_size} + TileSizeBytes={tile_size_bytes} exceeds the {remaining} bytes still available, so the bookkeeping sz -= tileSize + TileSizeBytes (mirror :8571) would go negative");
+        D::ZeroSizeTile { tile_num, .. } => "tile-payload/zero-size-tile", "8.2.4", ("the §5.20.1 tile_group_payload() framing gives TileNum={tile_num} a zero-size coded tile: init_symbol(0) starts SymbolMaxBits at -15 (§8.2.2, mirror 08:87) and the counter only decreases, so the §8.2.4 exit_symbol() requirement SymbolMaxBits >= -14 (mirror 08:342) can never be satisfied");
+        _;
+    }
+}
+
+pub(super) fn frame_tile_info_checks(t: &TileInfo, obu: &Env<'_>, rep: &mut Rep) {
+    let off = obu.offset;
+    check_err!(t.tile_cols > MAX_TILE_COLS => rep, off, "frame-header/tile-cols-out-of-range", "6.17.7.2"; "tile_info() derives TileCols {}, which must be less than or equal to MAX_TILE_COLS ({MAX_TILE_COLS})", t.tile_cols);
+    check_err!(t.tile_rows > MAX_TILE_ROWS => rep, off, "frame-header/tile-rows-out-of-range", "6.17.7.2"; "tile_info() derives TileRows {}, which must be less than or equal to MAX_TILE_ROWS ({MAX_TILE_ROWS})", t.tile_rows);
+    check_err!(u64::from(t.context_update_tile_id) >= u64::from(t.tile_cols) * u64::from(t.tile_rows) => rep, off, "frame-header/context-update-tile-id-out-of-range", "6.17.7.2"; "context_update_tile_id {} must be less than TileCols * TileRows ({} * {})", t.context_update_tile_id, t.tile_cols, t.tile_rows);
+}
+
+pub(super) fn frame_ccso_params_checks(ccso: &CcsoParams, obu: &Env<'_>, rep: &mut Rep) {
+    let off = obu.offset;
+    for (plane, p) in ccso.planes.iter().enumerate() {
+        check_err!(p.ccso_ext_filter == Some(7) => rep, off, "frame-header/ccso-ext-filter-reserved", "6.17.7.8"; "ccso_ext_filter for plane {plane} is 7, which is the reserved value §6.17.7.8 forbids");
+        if let Some(mb) = p.ccso_max_band_log2 {
+            check_err!((1u32 << u32::from(mb)) > CCSO_BAND_NUM => rep, off, "frame-header/ccso-max-band-out-of-range", "6.17.7.8"; "ccso_max_band_log2 for plane {plane} is {mb}, so 1 << ccso_max_band_log2 == {} exceeds CCSO_BAND_NUM ({CCSO_BAND_NUM})", 1u32 << u32::from(mb));
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FrameRefUpdate {
+    Refresh(
+        Option<usize>,
+        Option<(MId, MLayerPresenceMap)>,
+        u32,
+        bool,
+        RefSlotFacts,
+        Box<(SavedGlobalMotionOrderHints, SavedGlobalMotionParams)>,
+    ),
+    SefNoUpdate,
+    PoisonAll,
 }
 
 impl ValidatorContext {
     pub(super) fn seg_role_for(
         &self,
-        obu: &ObuEnvelope<'_>,
-        is_first_tile_group: Option<bool>,
+        obu: &Env<'_>,
+        first_tg: Option<bool>,
         core: Option<&FrameHeaderCore>,
     ) -> SegRole {
         match obu.header.obu_type {
@@ -49,38 +127,23 @@ impl ValidatorContext {
             ObuType::BufferRemovalTiming => SegRole::BufferRemovalTiming,
             ObuType::QuantizationMatrix => SegRole::QuantizationMatrix,
             ObuType::FilmGrain => SegRole::FilmGrain,
-            ObuType::MetadataShort | ObuType::MetadataGroup => SegRole::Metadata {
-                is_suffix: metadata_is_suffix(obu),
-            },
-            ObuType::BridgeFrame => SegRole::BridgeFrame {
-                output: self.bridge_output_class(obu),
-            },
-            t => frame_seg_role(t, is_first_tile_group, core_output_class(core)),
+            ObuType::MetadataShort | ObuType::MetadataGroup => {
+                SegRole::Metadata(metadata_is_suffix(obu))
+            }
+            ObuType::BridgeFrame => SegRole::BridgeFrame(
+                self.active_seq_for(obu.header.extended_layer_id)
+                    .map(|s| s.general.single_picture_header_flag),
+            ),
+            t => frame_seg_role(t, first_tg, core_out(core)),
         }
     }
 
-    fn active_sequence_for(&self, xlayer: ExtendedLayerId) -> Option<&SequenceHeader> {
-        let seq_id = self.active_sequence_by_xlayer[usize::from(xlayer.get())]?;
-        self.hls.sequence_header(xlayer, seq_id)
+    fn active_seq_for(&self, x: XId) -> Option<&SequenceHeader> {
+        self.hls
+            .sequence_header(x, self.active_seq[usize::from(x.get())]?)
     }
 
-    fn bridge_output_class(&self, obu: &ObuEnvelope<'_>) -> Option<bool> {
-        Some(
-            self.active_sequence_for(obu.header.extended_layer_id)?
-                .general
-                .single_picture_header_flag,
-        )
-    }
-
-    pub(super) fn frame_is_first_tile_group(obu: &ObuEnvelope<'_>) -> Option<bool> {
-        obu.header
-            .obu_type
-            .is_tile_group()
-            .then(|| obu.payload.first().map(|&byte| (byte & 0x80) != 0))
-            .flatten()
-    }
-
-    pub(super) fn celu_role_for(obu: &ObuEnvelope<'_>) -> CeluRole {
+    pub(super) fn celu_role_for(obu: &Env<'_>) -> CeluRole {
         match obu.header.obu_type {
             ObuType::LayerConfigurationRecord => CeluRole::LayerConfigurationRecord,
             ObuType::OperatingPointSet => CeluRole::OperatingPointSet,
@@ -99,426 +162,124 @@ impl ValidatorContext {
 
     pub(super) fn frame_celu_facts(
         &self,
-        obu: &ObuEnvelope<'_>,
+        obu: &Env<'_>,
         core: Option<&FrameHeaderCore>,
         role: SegRole,
         boundary: Option<FrameBoundary>,
     ) -> FrameFacts {
-        let order_hint_bits = core
-            .and_then(|_| self.active_sequence_for(obu.header.extended_layer_id))
-            .and_then(|seq| seq.inter.as_ref())
-            .map(|inter| u32::from(inter.order_hint_bits));
         FrameFacts {
             boundary: boundary.unwrap_or(FrameBoundary::OpensNewUnit),
             output: match role {
-                SegRole::BridgeFrame { output: None } => core_output_class(core),
+                SegRole::BridgeFrame(None) => core_out(core),
                 _ => role.output(),
             },
-            order_hint: core.and_then(|core| core.order_hint_lsb),
-            order_hint_bits,
+            order_hint: core.and_then(|c| c.order_hint_lsb),
+            order_hint_bits: core
+                .and_then(|_| self.active_seq_for(obu.header.extended_layer_id))
+                .and_then(|s| s.inter.as_ref())
+                .map(|i| u32::from(i.order_hint_bits)),
         }
     }
-}
 
-pub(super) fn tile_group_structure_checks(
-    obu: &ObuEnvelope<'_>,
-    reader: &mut BitReader<'_>,
-    layout: TileGroupLayout,
-    tile_size_bytes_field: Option<u32>,
-    is_first: bool,
-    report: &mut ValidationReport,
-) {
-    let mut err = |rule, sec, msg| report.err(rule, sec, obu.offset, msg);
-    let num_tiles = layout.num_tiles;
-    let Ok(structure) = parse_tile_group_structure(reader, layout, obu.payload.len() as u64) else {
-        err(
-            "tile-group/byte-alignment-zero-bit",
-            "6.2.4",
-            "the §5.19 tile_group_obu() byte_alignment() padding contains a non-zero zero_bit (§6.2.4 requires every alignment bit to be 0)".to_owned(),
-        );
-        return;
-    };
-    if structure.outcome == TileGroupStructureOutcome::Truncated {
-        err(
-            "tile-group/truncated-structure",
-            "6.2.1",
-            "the OBU payload ends inside the §5.19 tile_group_obu() structure (tile_start_and_end_present_flag / tg_start / tg_end / byte_alignment) before it could be read; the §6.2.1 OBU payload must contain every mandatory tile-group syntax element".to_owned(),
-        );
-        return;
+    pub(super) fn ref_layer(&self, x: XId) -> Option<&ReferenceHeaderState> {
+        self.refs[usize::from(x.get())].as_deref()
     }
-    let (s, e) = (structure.tg_start, structure.tg_end);
-    if is_first && structure.tile_start_and_end_present_flag && s != 0 {
-        err(
-            "tile-group/first-tg-start-not-zero",
-            "6.18",
-            format!(
-                "the first tile group codes tg_start={s}, but §6.18 requires tg_start to equal TileNum at tile_group_payload, which is 0 for the first tile group of the coded frame (§5.19 mirror :3956)"
-            ),
-        );
-    }
-    if e < s {
-        err(
-            "tile-group/tg-end-before-tg-start",
-            "6.18",
-            format!(
-                "the tile group codes tg_end={e} < tg_start={s}, but §6.18 requires tg_end to be greater than or equal to tg_start"
-            ),
-        );
-    }
-    if structure.tile_start_and_end_present_flag && num_tiles > 0 && e >= num_tiles {
-        err(
-            "tile-group/tg-end-out-of-range",
-            "6.18",
-            format!(
-                "the tile group codes tg_end={e}, which exceeds NumTiles-1={} (§6.18: tg_end is a zero-based tile index and the last tile group's tg_end is NumTiles-1)",
-                num_tiles - 1
-            ),
-        );
-    }
-    if e >= s && (num_tiles == 0 || e < num_tiles) {
-        tile_group_framing_checks(obu, &structure, tile_size_bytes_field, report);
-    }
-}
-
-pub(super) fn tile_group_framing_checks(
-    obu: &ObuEnvelope<'_>,
-    structure: &splot_core::headers::tile_group::TileGroupStructure,
-    tile_size_bytes_field: Option<u32>,
-    report: &mut ValidationReport,
-) {
-    let (Some(header_bytes), Some(payload_size)) = (structure.header_bytes, structure.payload_size)
-    else {
-        return;
-    };
-    let tile_size_bytes = match tile_size_bytes_field {
-        Some(tsb) if (1..=4).contains(&tsb) => tsb,
-        None if structure.tg_end == structure.tg_start => 1,
-        _ => return,
-    };
-    let start = usize::try_from(header_bytes).unwrap_or(usize::MAX);
-    let end = usize::try_from(header_bytes.saturating_add(payload_size)).unwrap_or(usize::MAX);
-    let Some(defect) = obu
-        .payload
-        .get(start..end.min(obu.payload.len()))
-        .and_then(|region| {
-            check_tile_group_framing(
-                region,
-                structure.tg_start,
-                structure.tg_end,
-                tile_size_bytes,
-                false,
-            )
-        })
-    else {
-        return;
-    };
-    let anchor = ByteOffset::new(
-        obu.payload_offset()
-            .get()
-            .saturating_add(header_bytes)
-            .saturating_add(defect.size_field_offset()),
-    );
-    let (rule, sec, msg) = match defect {
-        TileFramingDefect::SizeFieldTruncated {
-            tile_num,
-            available,
-            ..
-        } => (
-            "tile-payload/size-field-truncated",
-            "5.20.1",
-            format!(
-                "the §5.20.1 tile_group_payload() size field for TileNum={tile_num} is truncated: tile_size_minus_1 le(TileSizeBytes={tile_size_bytes}) needs {tile_size_bytes} bytes but only {available} remain in the payload region (§4.11.5 reads exactly TileSizeBytes bytes; §6.2.1 the OBU payload must contain every mandatory tile syntax element)"
-            ),
-        ),
-        TileFramingDefect::TileSizeOverflowsPayload {
-            tile_num,
-            tile_size,
-            tile_size_bytes: tsb,
-            remaining,
-            ..
-        } => (
-            "tile-payload/tile-size-overflows-payload",
-            "5.20.1",
-            format!(
-                "the §5.20.1 tile_group_payload() framing for TileNum={tile_num} overflows the payload region: tileSize={tile_size} + TileSizeBytes={tsb} exceeds the {remaining} bytes still available, so the bookkeeping sz -= tileSize + TileSizeBytes (mirror :8571) would go negative"
-            ),
-        ),
-        TileFramingDefect::ZeroSizeTile { tile_num, .. } => (
-            "tile-payload/zero-size-tile",
-            "8.2.4",
-            format!(
-                "the §5.20.1 tile_group_payload() framing gives TileNum={tile_num} a zero-size coded tile: init_symbol(0) starts SymbolMaxBits at -15 (§8.2.2, mirror 08:87) and the counter only decreases, so the §8.2.4 exit_symbol() requirement SymbolMaxBits >= -14 (mirror 08:342) can never be satisfied"
-            ),
-        ),
-        _ => return,
-    };
-    report.err(rule, sec, anchor, msg);
-}
-
-pub(super) fn frame_tile_info_checks(
-    t: &TileInfo,
-    obu: &ObuEnvelope<'_>,
-    report: &mut ValidationReport,
-) {
-    let mut err = |rule, msg| report.err(rule, "6.17.7.2", obu.offset, msg);
-    for (val, max, name, max_name, rule) in [
-        (
-            t.tile_cols,
-            MAX_TILE_COLS,
-            "TileCols",
-            "MAX_TILE_COLS",
-            "frame-header/tile-cols-out-of-range",
-        ),
-        (
-            t.tile_rows,
-            MAX_TILE_ROWS,
-            "TileRows",
-            "MAX_TILE_ROWS",
-            "frame-header/tile-rows-out-of-range",
-        ),
-    ] {
-        if val > max {
-            err(
-                rule,
-                format!(
-                    "tile_info() derives {name} {val}, which must be less than or equal to {max_name} ({max})"
-                ),
-            );
+    pub(super) fn prepare_ref_for_frame(&mut self, x: XId, ty: ObuType, first: bool) {
+        if let Some(l) = self.refs[usize::from(x.get())].as_deref_mut() {
+            l.prepare_for_frame(ty, first);
         }
     }
-    if u64::from(t.context_update_tile_id) >= u64::from(t.tile_cols) * u64::from(t.tile_rows) {
-        err(
-            "frame-header/context-update-tile-id-out-of-range",
-            format!(
-                "context_update_tile_id {} must be less than TileCols * TileRows ({} * {})",
-                t.context_update_tile_id, t.tile_cols, t.tile_rows
-            ),
-        );
+    fn ref_slot(&self, x: XId, i: usize) -> RefSlotState {
+        self.ref_layer(x)
+            .map_or(RefSlotState::Unknown, |l| l.slot(i))
     }
-}
 
-pub(super) fn frame_ccso_params_checks(
-    ccso: &CcsoParams,
-    obu: &ObuEnvelope<'_>,
-    report: &mut ValidationReport,
-) {
-    for (plane, params) in ccso.planes.iter().enumerate() {
-        if params.ccso_ext_filter == Some(7) {
-            report.err("frame-header/ccso-ext-filter-reserved", "6.17.7.8", obu.offset, format!(
-                "ccso_ext_filter for plane {plane} is 7, which is the reserved value §6.17.7.8 forbids"
-            ));
-        }
-        if let Some(max_band_log2) = params.ccso_max_band_log2
-            && (1u32 << u32::from(max_band_log2)) > CCSO_BAND_NUM
-        {
-            report.err("frame-header/ccso-max-band-out-of-range", "6.17.7.8", obu.offset, format!(
-                "ccso_max_band_log2 for plane {plane} is {max_band_log2}, so 1 << ccso_max_band_log2 == {} exceeds CCSO_BAND_NUM ({CCSO_BAND_NUM})",
-                1u32 << u32::from(max_band_log2)
-            ));
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct ReferenceStateTracker {
-    layers: [Option<Box<ReferenceHeaderState>>; 32],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum FrameRefUpdate {
-    Refresh {
-        clk_reset: Option<usize>,
-        restrict_switch: Option<(EmbeddedLayerId, MLayerPresenceMap)>,
-        refresh_frame_flags: u32,
-        is_key_or_switch: bool,
-        facts: RefSlotFacts,
-        saved_gm: Box<(SavedGlobalMotionOrderHints, SavedGlobalMotionParams)>,
-    },
-    SefNoUpdate,
-    PoisonAll,
-}
-
-impl ReferenceStateTracker {
-    pub(super) fn apply(
+    pub(super) fn observe_reference_state(
         &mut self,
-        header: ObuHeader,
-        first_picture_in_tu: bool,
-        update: &FrameRefUpdate,
+        obu: &Env<'_>,
+        first_pic: bool,
+        core: Option<&FrameHeaderCore>,
+        b: Option<FrameBoundary>,
+        rep: &mut Rep,
     ) {
-        let layer =
-            self.layers[usize::from(header.extended_layer_id.get())].get_or_insert_default();
-        match update {
-            FrameRefUpdate::Refresh {
-                clk_reset,
-                restrict_switch,
-                refresh_frame_flags,
-                is_key_or_switch,
-                facts,
-                saved_gm,
-            } => {
-                if let Some(n) = *clk_reset {
-                    layer.clk_reset(n);
-                }
-                if let Some((mlayer, presence)) = *restrict_switch {
-                    layer.restrict_for_switch(mlayer, presence);
-                }
-                layer.apply_refresh(*refresh_frame_flags, *is_key_or_switch, *facts);
-                layer.set_saved_gm(
-                    *refresh_frame_flags,
-                    *is_key_or_switch,
-                    saved_gm.0,
-                    saved_gm.1,
+        match b {
+            None | Some(FrameBoundary::ContinuesUnit) => {}
+            Some(FrameBoundary::OpensNewUnit) => {
+                self.commit_pending_ref();
+                self.prepare_ref_for_frame(
+                    obu.header.extended_layer_id,
+                    obu.header.obu_type,
+                    first_pic,
                 );
-                if clk_reset.is_none() {
-                    layer.note_open_loop_frame(
-                        header.embedded_layer_id,
-                        header.obu_type,
-                        first_picture_in_tu,
-                        *refresh_frame_flags,
-                    );
+                self.ref_state_checks(obu, core, rep);
+                self.pending_ref = Some((obu.header, first_pic, self.derive_ref_update(obu, core)));
+            }
+            Some(FrameBoundary::Ambiguous) => {
+                self.commit_pending_ref();
+                self.pending_ref = Some((obu.header, first_pic, FrameRefUpdate::PoisonAll));
+            }
+        }
+    }
+
+    pub(super) fn commit_pending_ref(&mut self) {
+        let (h, first, upd) = opt_or!(self.pending_ref.take());
+        let l = self.refs[usize::from(h.extended_layer_id.get())].get_or_insert_default();
+        match upd {
+            FrameRefUpdate::Refresh(clk, sw, rff, kos, facts, gm) => {
+                if let Some(n) = clk {
+                    l.clk_reset(n);
+                }
+                if let Some((m, p)) = sw {
+                    l.restrict_for_switch(m, p);
+                }
+                l.apply_refresh(rff, kos, facts);
+                l.set_saved_gm(rff, kos, gm.0, gm.1);
+                if clk.is_none() {
+                    l.note_open_loop_frame(h.embedded_layer_id, h.obu_type, first, rff);
                 }
             }
             FrameRefUpdate::SefNoUpdate => {}
-            FrameRefUpdate::PoisonAll => layer.poison_all(),
-        }
-    }
-
-    pub(super) fn layer(&self, xlayer: ExtendedLayerId) -> Option<&ReferenceHeaderState> {
-        self.layers[usize::from(xlayer.get())].as_deref()
-    }
-
-    pub(super) fn prepare_for_frame(
-        &mut self,
-        xlayer: ExtendedLayerId,
-        obu_type: ObuType,
-        first_picture_in_tu: bool,
-    ) {
-        if let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() {
-            layer.prepare_for_frame(obu_type, first_picture_in_tu);
-        }
-    }
-
-    pub(super) fn slot(&self, xlayer: ExtendedLayerId, idx: usize) -> RefSlotState {
-        self.layer(xlayer)
-            .map_or(RefSlotState::Unknown, |l| l.slot(idx))
-    }
-
-    pub(super) fn known_for(&self, xlayer: ExtendedLayerId) -> Option<&ReferenceHeaderState> {
-        self.layer(xlayer).filter(|l| !l.has_unknown_active_slots())
-    }
-}
-
-impl ValidatorContext {
-    pub(super) fn observe_reference_state(
-        &mut self,
-        obu: &ObuEnvelope<'_>,
-        first_picture_in_tu: bool,
-        core: Option<&FrameHeaderCore>,
-        boundary: Option<FrameBoundary>,
-        report: &mut ValidationReport,
-    ) {
-        match boundary {
-            None | Some(FrameBoundary::ContinuesUnit) => {}
-            Some(FrameBoundary::OpensNewUnit) => {
-                self.commit_pending_ref_update();
-                self.reference_state.prepare_for_frame(
-                    obu.header.extended_layer_id,
-                    obu.header.obu_type,
-                    first_picture_in_tu,
-                );
-                self.reference_state_checks(obu, core, report);
-                let update = self.derive_ref_update(obu, core);
-                self.pending_ref_update = Some((obu.header, first_picture_in_tu, update));
-            }
-            Some(FrameBoundary::Ambiguous) => {
-                self.commit_pending_ref_update();
-                self.pending_ref_update =
-                    Some((obu.header, first_picture_in_tu, FrameRefUpdate::PoisonAll));
-            }
-        }
-    }
-
-    pub(super) fn commit_pending_ref_update(&mut self) {
-        if let Some((header, first_picture_in_tu, update)) = self.pending_ref_update.take() {
-            self.reference_state
-                .apply(header, first_picture_in_tu, &update);
+            FrameRefUpdate::PoisonAll => l.poison_all(),
         }
     }
 
     fn effective_ref_state<'a>(
         &'a self,
-        obu: &ObuEnvelope<'_>,
+        obu: &Env<'_>,
         core: &FrameHeaderCore,
     ) -> Option<Cow<'a, ReferenceHeaderState>> {
-        let xlayer = obu.header.extended_layer_id;
-        let layer = self.reference_state.layer(xlayer)?;
-        Some(
-            self.active_sequence_for(xlayer)
-                .map_or(Cow::Borrowed(layer), |seq| {
-                    layer.with_switch_restriction(
-                        core,
-                        obu.header.embedded_layer_id,
-                        seq.general.mlayer_dependency_map.presence_map(),
-                    )
-                }),
-        )
+        let x = obu.header.extended_layer_id;
+        let l = self.ref_layer(x)?;
+        Some(self.active_seq_for(x).map_or(Cow::Borrowed(l), |s| {
+            l.with_switch_restriction(
+                core,
+                obu.header.embedded_layer_id,
+                s.general.mlayer_dependency_map.presence_map(),
+            )
+        }))
     }
 
-    pub(super) fn derive_ref_update(
-        &self,
-        obu: &ObuEnvelope<'_>,
-        core: Option<&FrameHeaderCore>,
-    ) -> FrameRefUpdate {
-        let Some(core) = core.filter(|c| {
-            matches!(
-                c.status,
-                FrameHeaderParseStatus::IntraHeaderComplete
-                    | FrameHeaderParseStatus::InterHeaderComplete
-                    | FrameHeaderParseStatus::ShowExistingFrameComplete
-            )
-        }) else {
-            return FrameRefUpdate::PoisonAll;
-        };
-        if core.show_existing_frame == Some(true) {
+    fn derive_ref_update(&self, obu: &Env<'_>, core: Option<&FrameHeaderCore>) -> FrameRefUpdate {
+        let c = opt_or!(core.filter(|c| matches!(c.status, FrameHeaderParseStatus::IntraHeaderComplete | FrameHeaderParseStatus::InterHeaderComplete | FrameHeaderParseStatus::ShowExistingFrameComplete)) => FrameRefUpdate::PoisonAll);
+        if c.show_existing_frame == Some(true) {
             return FrameRefUpdate::SefNoUpdate;
         }
-        let xlayer = obu.header.extended_layer_id;
         (|| -> Option<FrameRefUpdate> {
             let (base_q_idx, delta_q_u_ac, delta_q_v_ac) =
                 ReferenceHeaderState::effective_quantizer(
-                    self.effective_ref_state(obu, core).as_deref(),
-                    core,
+                    self.effective_ref_state(obu, c).as_deref(),
+                    c,
                 )?;
-            let (frame_type, size) = (core.frame_type?, core.frame_size?);
-            let (num_total_refs, saved_order_hints, saved_gm_params) =
-                core.saved_global_motion_state();
-            let facts = RefSlotFacts {
-                order_hint: core.order_hint?,
-                order_hint_lsb: core.order_hint_lsb?,
-                width: size.width,
-                height: size.height,
-                base_q_idx,
-                delta_q_u_ac,
-                delta_q_v_ac,
-                implicit_output_frame: core.implicit_output_frame?,
-                immediate_output_frame: core.immediate_output_frame?,
-                frame_type,
-                long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
-                lr_frame_filter_class_counts: RefSlotFacts::lr_class_counts(
-                    core.lr_params.as_ref(),
-                ),
-                mlayer_id: obu.header.embedded_layer_id.get(),
-                tlayer_id: obu.header.temporal_layer_id.get(),
-                num_total_refs,
-            };
-            let seq = self.active_sequence_for(xlayer);
-            let clk_reset = (core.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey)
-                .then(|| {
+            let (frame_type, sz) = (c.frame_type?, c.frame_size?);
+            let (num_total_refs, oh, gm) = c.saved_global_motion_state();
+            let seq = self.active_seq_for(obu.header.extended_layer_id);
+            let clk_reset =
+                (c.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey).then(|| {
                     seq.and_then(|s| s.inter.as_ref())
-                        .map_or(MAX_REF_FRAMES, |inter| usize::from(inter.num_ref_frames))
+                        .map_or(MAX_REF_FRAMES, |i| usize::from(i.num_ref_frames))
                 });
             let restrict_switch = (frame_type == FrameType::Switch
-                && core.restricted_prediction_switch == Some(true))
+                && c.restricted_prediction_switch == Some(true))
             .then_some(seq)
             .flatten()
             .map(|s| {
@@ -527,148 +288,93 @@ impl ValidatorContext {
                     s.general.mlayer_dependency_map.presence_map(),
                 )
             });
-            Some(FrameRefUpdate::Refresh {
+            let facts = RefSlotFacts {
+                order_hint: c.order_hint?,
+                order_hint_lsb: c.order_hint_lsb?,
+                width: sz.width,
+                height: sz.height,
+                base_q_idx,
+                delta_q_u_ac,
+                delta_q_v_ac,
+                implicit_output_frame: c.implicit_output_frame?,
+                immediate_output_frame: c.immediate_output_frame?,
+                frame_type,
+                long_term_id: c.long_term_id.and_then(|id| u32::try_from(id).ok()),
+                lr_frame_filter_class_counts: RefSlotFacts::lr_class_counts(c.lr_params.as_ref()),
+                mlayer_id: obu.header.embedded_layer_id.get(),
+                tlayer_id: obu.header.temporal_layer_id.get(),
+                num_total_refs,
+            };
+            Some(FrameRefUpdate::Refresh(
                 clk_reset,
                 restrict_switch,
-                refresh_frame_flags: core.refresh_frame_flags?,
-                is_key_or_switch: clk_reset.is_some() || is_key_or_switch(frame_type),
+                c.refresh_frame_flags?,
+                clk_reset.is_some() || is_key_or_switch(frame_type),
                 facts,
-                saved_gm: Box::new((saved_order_hints, saved_gm_params)),
-            })
+                Box::new((oh, gm)),
+            ))
         })()
         .unwrap_or(FrameRefUpdate::PoisonAll)
     }
 
-    pub(super) fn reference_state_checks(
-        &self,
-        obu: &ObuEnvelope<'_>,
-        core: Option<&FrameHeaderCore>,
-        report: &mut ValidationReport,
-    ) {
-        let Some(core) = core else {
-            return;
-        };
-        let xlayer = obu.header.extended_layer_id;
-        let mut err = |rule, sec, msg| report.err(rule, sec, obu.offset, msg);
-        if core.show_existing_frame == Some(true)
-            && let Some(idx) = core.frame_to_show_map_idx
-            && self.reference_state.slot(xlayer, idx as usize) == RefSlotState::Invalid
+    fn ref_state_checks(&self, obu: &Env<'_>, core: Option<&FrameHeaderCore>, rep: &mut Rep) {
+        let c = opt_or!(core);
+        let (x, off) = (obu.header.extended_layer_id, obu.offset);
+        if c.show_existing_frame == Some(true)
+            && let Some(i) = c.frame_to_show_map_idx
         {
-            err(
-                "frame-header/show-existing-frame-invalid-slot",
-                "6.17.2",
-                format!(
-                    "show-existing-frame references reference slot frame_to_show_map_idx {idx}, but the §7.23 reference-frame buffer state proves RefValid[{idx}] == 0 (the slot was invalidated by a CLK reset and not refreshed since)"
-                ),
-            );
+            check_err!(self.ref_slot(x, i as usize) == RefSlotState::Invalid => rep, off, "frame-header/show-existing-frame-invalid-slot", "6.17.2"; "show-existing-frame references reference slot frame_to_show_map_idx {i}, but the §7.23 reference-frame buffer state proves RefValid[{i}] == 0 (the slot was invalidated by a CLK reset and not refreshed since)");
         }
-        let Some(inter) = core.inter.as_ref() else {
-            return;
-        };
-        if let Some(&idx) = inter
+        let inter = opt_or!(c.inter.as_ref());
+        if let Some(&i) = inter
             .ref_frame_idx
             .iter()
-            .find(|&&idx| self.reference_state.slot(xlayer, idx as usize) == RefSlotState::Invalid)
+            .find(|&&i| self.ref_slot(x, i as usize) == RefSlotState::Invalid)
         {
-            err(
-                "frame-header/ref-frame-idx-invalid-slot",
-                "6.17.2",
-                format!("inter frame ref_frame_idx names invalid reference slot {idx}"),
-            );
+            emit_err!(rep, off, "frame-header/ref-frame-idx-invalid-slot", "6.17.2"; "inter frame ref_frame_idx names invalid reference slot {i}");
         }
-        if let Some(size) = core.frame_size
-            && let Some(detail) = inter.ref_frame_idx.iter().find_map(|&idx| {
-                let RefSlotState::Valid(f) = self.reference_state.slot(xlayer, idx as usize) else {
-                    return None;
-                };
-                let axes = [
-                    ("Width", "width", size.width, f.width),
-                    ("Height", "height", size.height, f.height),
-                ];
-                axes.iter()
-                    .find_map(|&(u, l, c, r)| {
-                        let two = c.saturating_mul(2);
-                        (two < r).then(|| format!("2*Frame{u} ({two}) < RefFrame{u}[{idx}] ({r}) — an inter frame may upscale a reference by at most 2x in {l}"))
-                    })
-                    .or_else(|| {
-                        axes.iter().find_map(|&(u, l, c, r)| {
-                            let max = r.saturating_mul(16);
-                            (c > max).then(|| format!("Frame{u} ({c}) > 16*RefFrame{u}[{idx}] ({max}) — an inter frame may downscale a reference by at most 16x in {l}"))
-                        })
-                    })
-            })
-        {
-            err("frame-header/ref-frame-scale-ratio", "6.17.2", format!("inter frame reference scaling is out of range: {detail} (§6.17.2 requires every ref_frame_idx[i] reference to satisfy FrameWidth/16 <= RefFrameWidth <= 2*FrameWidth and likewise for height, once the frame size is determined)"));
+        if let Some(sz) = c.frame_size && let Some(detail) = inter.ref_frame_idx.iter().find_map(|&idx| {
+            let RefSlotState::Valid(f) = self.ref_slot(x, idx as usize) else { return None };
+            let axes = [("Width", "width", sz.width, f.width), ("Height", "height", sz.height, f.height)];
+            axes.iter().find_map(|&(u, l, cur, r)| (cur.saturating_mul(2) < r).then(|| format!("2*Frame{u} ({}) < RefFrame{u}[{idx}] ({r}) — an inter frame may upscale a reference by at most 2x in {l}", cur.saturating_mul(2))))
+                .or_else(|| axes.iter().find_map(|&(u, l, cur, r)| (cur > r.saturating_mul(16)).then(|| format!("Frame{u} ({cur}) > 16*RefFrame{u}[{idx}] ({}) — an inter frame may downscale a reference by at most 16x in {l}", r.saturating_mul(16)))))
+        }) {
+            emit_err!(rep, off, "frame-header/ref-frame-scale-ratio", "6.17.2"; "inter frame reference scaling is out of range: {detail} (§6.17.2 requires every ref_frame_idx[i] reference to satisfy FrameWidth/16 <= RefFrameWidth <= 2*FrameWidth and likewise for height, once the frame size is determined)");
         }
         if inter.use_bru == Some(true)
-            && let Some(bru_ref) = inter.bru_ref
-            && let Some(&idx) = inter.ref_frame_idx.get(bru_ref as usize)
+            && let Some(br) = inter.bru_ref
+            && let Some(&idx) = inter.ref_frame_idx.get(br as usize)
         {
-            if let Some(size) = core.frame_size
-                && let RefSlotState::Valid(facts) = self.reference_state.slot(xlayer, idx as usize)
-                && (facts.width != size.width || facts.height != size.height)
+            if let Some(sz) = c.frame_size
+                && let RefSlotState::Valid(f) = self.ref_slot(x, idx as usize)
             {
-                err(
-                    "frame-header/bru-ref-frame-size-mismatch",
-                    "6.17.2",
-                    format!(
-                        "BRU frame {}x{} does not match bru_ref={bru_ref} slot {idx} dimensions {}x{}",
-                        size.width, size.height, facts.width, facts.height
-                    ),
-                );
+                check_err!(f.width != sz.width || f.height != sz.height => rep, off, "frame-header/bru-ref-frame-size-mismatch", "6.17.2"; "BRU frame {}x{} does not match bru_ref={br} slot {idx} dimensions {}x{}", sz.width, sz.height, f.width, f.height);
             }
-            if let Some(refresh_frame_flags) = inter.refresh_frame_flags
-                && idx < u32::BITS
-                && (refresh_frame_flags & (1u32 << idx)) == 0
-            {
-                err(
-                    "frame-header/bru-ref-refresh-flag-unset",
-                    "6.17.2",
-                    format!(
-                        "BRU frame refresh_frame_flags {refresh_frame_flags:#x} does not set bru_ref={bru_ref} slot {idx}"
-                    ),
-                );
+            if let Some(rff) = inter.refresh_frame_flags {
+                check_err!(idx < u32::BITS && (rff & (1u32 << idx)) == 0 => rep, off, "frame-header/bru-ref-refresh-flag-unset", "6.17.2"; "BRU frame refresh_frame_flags {rff:#x} does not set bru_ref={br} slot {idx}");
             }
         }
         if obu.header.obu_type == ObuType::RasFrame
-            && let Some(layer) = self.reference_state.layer(xlayer)
-            && let Some((idx, slot_lt)) = inter.ref_frame_idx.iter().find_map(|&idx| {
-                let lt = layer.slot_long_term_id(idx as usize)?;
-                (!lt.is_some_and(|id| core.ref_long_term_ids.contains(&id))).then_some((idx, lt))
+            && let Some(l) = self.ref_layer(x)
+            && let Some((idx, slt)) = inter.ref_frame_idx.iter().find_map(|&idx| {
+                let lt = l.slot_long_term_id(idx as usize)?;
+                (!lt.is_some_and(|id| c.ref_long_term_ids.contains(&id))).then_some((idx, lt))
             })
         {
-            let desc = slot_lt.map_or_else(
+            let desc = slt.map_or_else(
                 || "RefLongTermId -1 (not a long-term reference frame)".to_owned(),
                 |id| format!("RefLongTermId {id}"),
             );
-            err(
-                "frame-header/ras-ref-long-term-id-not-in-use",
-                "6.17.2",
-                format!(
-                    "OBU_RAS_FRAME ref_frame_idx selects reference slot {idx} whose modeled {desc} is not in the frame's ref_long_term_id list {:?} (§6.17.2: long_term_id_in_use(RefLongTermId[ref_frame_idx[i]]) must equal 1 — a RAS frame may reference only long-term frames it lists)",
-                    core.ref_long_term_ids
-                ),
-            );
+            emit_err!(rep, off, "frame-header/ras-ref-long-term-id-not-in-use", "6.17.2"; "OBU_RAS_FRAME ref_frame_idx selects reference slot {idx} whose modeled {desc} is not in the frame's ref_long_term_id list {:?} (§6.17.2: long_term_id_in_use(RefLongTermId[ref_frame_idx[i]]) must equal 1 — a RAS frame may reference only long-term frames it lists)", c.ref_long_term_ids);
         }
         if inter
             .tip_frame_mode
-            .is_some_and(|mode| mode != TipFrameMode::Disabled)
-            && let Some(order_hint) = core.order_hint
-            && let Some(state) = self.effective_ref_state(obu, core)
-            && let Some([(past_slot, past), (future_slot, future)]) =
-                state.tip_reference_pair(order_hint, &inter.ref_frame_idx)
-            && !past.is_motion_field_eligible_by_frame_type()
-            && !future.is_motion_field_eligible_by_frame_type()
+            .is_some_and(|m| m != TipFrameMode::Disabled)
+            && let Some(oh) = c.order_hint
+            && let Some(st) = self.effective_ref_state(obu, c)
+            && let Some([(ps, past), (fs, fut)]) = st.tip_reference_pair(oh, &inter.ref_frame_idx)
         {
-            err(
-                "frame-header/tip-ref-pair-ineligible-frame-type",
-                "7.9",
-                format!(
-                    "TIP frame has no inter-eligible reference in its ClosestPast (slot {past_slot}, {}) / ClosestFuture (slot {future_slot}, {}) pair (§7.9 / §7.10.1 requires is_ref_motion_field_eligible_by_frame_type for at least one of the two — neither KEY_FRAME nor INTRA_ONLY_FRAME)",
-                    past.frame_type.label(),
-                    future.frame_type.label(),
-                ),
-            );
+            check_err!(!past.is_motion_field_eligible_by_frame_type() && !fut.is_motion_field_eligible_by_frame_type() => rep, off, "frame-header/tip-ref-pair-ineligible-frame-type", "7.9"; "TIP frame has no inter-eligible reference in its ClosestPast (slot {ps}, {}) / ClosestFuture (slot {fs}, {}) pair (§7.9 / §7.10.1 requires is_ref_motion_field_eligible_by_frame_type for at least one of the two — neither KEY_FRAME nor INTRA_ONLY_FRAME)", past.frame_type.label(), fut.frame_type.label());
         }
     }
 }

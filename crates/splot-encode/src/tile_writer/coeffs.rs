@@ -9,9 +9,9 @@ use crate::encoder_syntax::{
     CoeffLevels, FSC_MAX_LEVEL, IntraTileSyntax, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE,
     TransformBlock, coefficient_scan, tx_log2,
 };
+use crate::symbol_encoder::SymbolSink;
 use splot_core::coefficient::NUM_BASE_LEVELS;
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolSink;
 
 use super::{Result, TileWriterError};
 

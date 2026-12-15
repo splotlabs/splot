@@ -1,82 +1,60 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `splot explain` end-to-end tests (CLI-VALIDATE-EXPLAIN): golden snapshots of a
+//! `splot explain` end-to-end tests (CLI-VALIDATE-EXPLAIN).
 
 #![expect(clippy::expect_used)]
 
-use std::process::{Command, Output};
+mod common;
+use common::splot;
 
 const KNOWN_ID: &str = "obu-header/global-xlayer-required";
 
-fn explain(args: &[&str]) -> Output {
-    let mut full = vec!["explain"];
-    full.extend_from_slice(args);
-    Command::new(env!("CARGO_BIN_EXE_splot"))
-        .args(&full)
-        .output()
-        .expect("failed to run the splot binary")
-}
-
 #[test]
 fn explain_describe_text() {
-    let out = explain(&[KNOWN_ID]);
+    let out = splot(&["explain", KNOWN_ID]);
     assert_eq!(out.status.code(), Some(0));
-    let stdout = String::from_utf8(out.stdout).expect("utf-8");
-    insta::assert_snapshot!("explain_describe_text", stdout);
-}
-
-#[test]
-fn explain_describe_json() {
-    let out = explain(&[KNOWN_ID, "--json"]);
-    assert_eq!(out.status.code(), Some(0));
-    let stdout = String::from_utf8(out.stdout).expect("utf-8");
-    insta::assert_snapshot!("explain_describe_json", stdout);
-}
-
-#[test]
-fn explain_unknown_id_exits_two_with_hint() {
-    let out = explain(&["obu-header/does-not-exist"]);
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unknown rule id"), "stderr: {stderr}");
-    assert!(stderr.contains("did you mean"), "stderr: {stderr}");
-    assert!(stderr.contains("obu-header/"), "stderr: {stderr}");
-}
-
-#[test]
-fn explain_missing_argument_exits_two() {
-    let out = explain(&[]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("--list"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    insta::assert_snapshot!(
+        "explain_describe_text",
+        String::from_utf8(out.stdout).expect("utf-8")
     );
 }
 
 #[test]
-fn explain_list_is_sorted_and_substantial() {
-    let out = explain(&["--list"]);
+fn explain_describe_json() {
+    let out = splot(&["explain", KNOWN_ID, "--json"]);
     assert_eq!(out.status.code(), Some(0));
-    let stdout = String::from_utf8(out.stdout).expect("utf-8");
-    let ids: Vec<&str> = stdout.lines().collect();
-    assert!(ids.len() >= 200, "expected >= 200 ids, got {}", ids.len());
-    assert!(ids.contains(&KNOWN_ID), "list should contain {KNOWN_ID}");
-    let mut sorted = ids.clone();
-    sorted.sort_unstable();
-    assert_eq!(ids, sorted, "--list output must be sorted");
+    insta::assert_snapshot!(
+        "explain_describe_json",
+        String::from_utf8(out.stdout).expect("utf-8")
+    );
 }
 
 #[test]
-fn explain_list_json_is_an_array_of_entries() {
-    let out = explain(&["--list", "--json"]);
-    assert_eq!(out.status.code(), Some(0));
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-    let array = value.as_array().expect("list --json is an array");
-    assert!(array.len() >= 200);
-    let first = &array[0];
-    assert!(first.get("rule_id").is_some());
-    assert!(first.get("severity").is_some());
-    assert!(first.get("summary").is_some());
+fn explain_errors_and_list_outputs() {
+    let unk = splot(&["explain", "obu-header/does-not-exist"]);
+    assert_eq!(unk.status.code(), Some(2));
+    common::assert_contains_all(
+        &String::from_utf8_lossy(&unk.stderr),
+        &["unknown rule id", "did you mean", "obu-header/"],
+    );
+    let miss = splot(&["explain"]);
+    assert!(
+        miss.status.code() == Some(2) && String::from_utf8_lossy(&miss.stderr).contains("--list")
+    );
+    let list = splot(&["explain", "--list"]);
+    assert_eq!(list.status.code(), Some(0));
+    let txt = String::from_utf8(list.stdout).expect("utf-8");
+    let ids: Vec<&str> = txt.lines().collect();
+    assert!(ids.len() >= 200 && ids.contains(&KNOWN_ID) && ids.is_sorted());
+    let json = splot(&["explain", "--list", "--json"]);
+    assert_eq!(json.status.code(), Some(0));
+    let val: serde_json::Value = serde_json::from_slice(&json.stdout).expect("json");
+    let arr = val.as_array().expect("array");
+    assert!(
+        arr.len() >= 200
+            && ["rule_id", "severity", "summary"]
+                .iter()
+                .all(|k| arr[0].get(k).is_some())
+    );
 }

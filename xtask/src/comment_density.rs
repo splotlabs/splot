@@ -3,229 +3,135 @@
 
 //! Implementation-comment budget gate (`cargo xtask check-comment-density`).
 
-use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::Result;
 use serde::Deserialize;
 
-use crate::feature_status::display_path;
-use crate::util::run_git;
+use crate::util::{enforce_budget as check_budget, load_toml, read_text, tracked_files};
 
 const BUDGET_PATH: &str = "tools/comments/budget.toml";
+pub(crate) const GATED_SOURCE_PATHSPECS: &[&str] = &["crates", "xtask", "fuzz/fuzz_targets"];
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Budget {
     max_implementation_comment_lines: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct CommentCounts {
-    pub(crate) files: usize,
-    pub(crate) generated_files: usize,
-    pub(crate) implementation_comment_lines: usize,
-    pub(crate) doc_comment_lines: usize,
-    pub(crate) spdx_lines: usize,
-}
-
-/// Checks Rust source files against the implementation-comment budget.
 pub(crate) fn check_comment_density(root: &Path) -> Result<()> {
-    let budget_path = root.join(BUDGET_PATH);
-    let budget: Budget = crate::util::load_toml(&budget_path)?;
-    let files = rust_source_files(root, GATED_SOURCE_PATHSPECS)?;
-    let mut counts = CommentCounts::default();
-    for path in files {
-        let displayed = display_path(root, &path);
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {displayed}"))?;
-        counts.add_file(&text);
+    let budget: Budget = load_toml(&root.join(BUDGET_PATH))?;
+    let mut c = [0usize; 5];
+    for path in tracked_files(root, GATED_SOURCE_PATHSPECS, Some("rs"))? {
+        add_file(&mut c, &read_text(&path)?);
     }
-    let message = enforce_budget(
-        counts.implementation_comment_lines,
-        budget.max_implementation_comment_lines,
-    )?;
+    let msg = enforce_budget(c[2], budget.max_implementation_comment_lines)?;
     eprintln!(
-        "{message}; files={}, generated_files={}, doc_comment_lines={}, spdx_lines={}",
-        counts.files, counts.generated_files, counts.doc_comment_lines, counts.spdx_lines
+        "{msg}; files={}, generated_files={}, doc_comment_lines={}, spdx_lines={}",
+        c[0], c[1], c[3], c[4]
     );
     Ok(())
 }
 
-/// The trees whose Rust sources the comment gates scan.
-pub(crate) const GATED_SOURCE_PATHSPECS: &[&str] = &["crates", "xtask", "fuzz/fuzz_targets"];
-
-/// Existing tracked or unignored `.rs` files matching `pathspecs`, sorted.
-pub(crate) fn rust_source_files(root: &Path, pathspecs: &[&str]) -> Result<Vec<PathBuf>> {
-    let mut args = vec![
-        "ls-files",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "--",
-    ];
-    args.extend_from_slice(pathspecs);
-    let output = run_git(root, &args)?;
-    let mut files = output
-        .lines()
-        .filter(|line| {
-            Path::new(line)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-        })
-        .map(|line| root.join(line))
-        .filter(|path| path.exists())
-        .collect::<Vec<_>>();
-    files.sort();
-    files.dedup();
-    Ok(files)
-}
-
 fn enforce_budget(actual: usize, ceiling: usize) -> Result<String> {
-    match actual.cmp(&ceiling) {
-        Ordering::Greater => {
-            let over = actual - ceiling;
-            bail!(
-                "check-comment-density: {actual} implementation comment line(s) exceed the budget of {ceiling} (+{over} over)"
-            );
-        }
-        Ordering::Less => {
-            let under = ceiling - actual;
-            Ok(format!(
-                "check-comment-density: ok ({actual} implementation comment line(s), {under} under the {ceiling} budget). Ratchet down {BUDGET_PATH} to {actual}"
-            ))
-        }
-        Ordering::Equal => Ok(format!(
-            "check-comment-density: ok ({actual} implementation comment line(s), at budget)"
-        )),
-    }
+    check_budget(
+        "check-comment-density",
+        "implementation comment line(s)",
+        actual as u64,
+        ceiling as u64,
+        "",
+        &format!(". Ratchet down {BUDGET_PATH} to {actual}"),
+    )
 }
 
-impl CommentCounts {
-    fn add_file(&mut self, text: &str) {
-        self.files += 1;
-        if is_generated_source(text) {
-            self.generated_files += 1;
-            return;
-        }
-        let file_counts = count_comment_lines(text);
-        self.implementation_comment_lines += file_counts.implementation_comment_lines;
-        self.doc_comment_lines += file_counts.doc_comment_lines;
-        self.spdx_lines += file_counts.spdx_lines;
+fn add_file(c: &mut [usize; 5], text: &str) {
+    c[0] += 1;
+    if is_generated_source(text) {
+        c[1] += 1;
+        return;
     }
+    scan_comment_lines(text, |kind, _, _| match kind {
+        CommentKind::Spdx => c[4] += 1,
+        CommentKind::Doc => c[3] += 1,
+        CommentKind::Implementation => c[2] += 1,
+        CommentKind::TrailingImplementation => {}
+    });
 }
 
 pub(crate) fn is_generated_source(text: &str) -> bool {
     text.lines()
         .take(12)
-        .any(|line| line.contains("@generated by `cargo xtask"))
+        .any(|l| l.contains("@generated by `cargo xtask"))
 }
 
-pub(crate) fn count_comment_lines(text: &str) -> CommentCounts {
-    let mut counts = CommentCounts::default();
-    scan_comment_lines(text, |kind, _line_no, _line| match kind {
-        CommentKind::Spdx => counts.spdx_lines += 1,
-        CommentKind::Doc => counts.doc_comment_lines += 1,
-        CommentKind::Implementation => counts.implementation_comment_lines += 1,
-        CommentKind::TrailingImplementation => {}
-    });
-    counts
-}
-
-/// Classification of a single tracked-source comment line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommentKind {
-    /// An SPDX license-header line.
     Spdx,
-    /// A Rustdoc line (`///`, `//!`, `/**`, `/*!`).
     Doc,
-    /// A non-doc implementation comment line (`//`, `/*`).
     Implementation,
-    /// A `//` comment trailing code on the same line. Excluded from the comment-density budget; still scanned for banned slop phrases.
     TrailingImplementation,
 }
 
-/// Visits every comment line in `text`, calling `on_comment` with the comment kind, the 1-based source line number, and the trimmed line text.
-///
-/// String and raw-string contents are skipped, so a comment marker inside a literal is not mistaken for a comment.
+#[derive(Clone, Copy)]
+enum StringState {
+    None,
+    Normal,
+    Raw(usize),
+}
+
 pub(crate) fn scan_comment_lines<'a>(
     text: &'a str,
     mut on_comment: impl FnMut(CommentKind, usize, &'a str),
 ) {
-    let mut string = StringState::None;
-    let mut block: Option<BlockState> = None;
-    for (idx, line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        let stripped = line.trim();
-        if stripped.is_empty() {
+    let (mut string, mut block) = (StringState::None, None::<(CommentKind, usize)>);
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
             continue;
         }
-        scan_line(stripped, line_no, &mut string, &mut block, &mut on_comment);
+        let (line_no, mut cursor, mut leading) = (idx + 1, 0, true);
+        if let Some((kind, open_depth)) = block {
+            let (end, depth) = consume_block(line, open_depth);
+            on_comment(kind, line_no, &line[..end]);
+            if depth > 0 {
+                block = Some((kind, depth));
+                continue;
+            }
+            (block, cursor, leading) = (None, end, false);
+        }
+        while let Some((at, is_block)) = first_comment(line, cursor, &mut string) {
+            let kind = if !(leading && at == 0) {
+                CommentKind::TrailingImplementation
+            } else if line.starts_with("// SPDX-") {
+                CommentKind::Spdx
+            } else if ["///", "//!", "/**", "/*!"]
+                .iter()
+                .any(|p| line.starts_with(p))
+            {
+                CommentKind::Doc
+            } else {
+                CommentKind::Implementation
+            };
+            leading = false;
+            if !is_block {
+                on_comment(kind, line_no, &line[at..]);
+                break;
+            }
+            let (consumed, depth) = consume_block(&line[at + 2..], 1);
+            let end = at + 2 + consumed;
+            on_comment(kind, line_no, &line[at..end]);
+            if depth > 0 {
+                block = Some((kind, depth));
+                break;
+            }
+            cursor = end;
+        }
     }
 }
 
-/// Emits every comment span on one trimmed `line`, carrying string- and block-comment state across lines. Only comment text reaches `on_comment`; code and string literals between or after comments are skipped, so a banned phrase outside a comment cannot reach the slop gate.
-fn scan_line<'a>(
-    line: &'a str,
-    line_no: usize,
-    string: &mut StringState,
-    block: &mut Option<BlockState>,
-    on_comment: &mut impl FnMut(CommentKind, usize, &'a str),
-) {
-    let mut cursor = 0;
-    let mut leading = true;
-    if let Some(open) = *block {
-        let (end, depth) = consume_block(line, open.depth);
-        on_comment(open.kind, line_no, &line[..end]);
-        if depth > 0 {
-            return;
-        }
-        *block = None;
-        cursor = end;
-        leading = false;
-    }
-    while let Some((at, is_block)) = first_comment(line, cursor, string) {
-        let kind = span_kind(line, at, leading);
-        leading = false;
-        if !is_block {
-            on_comment(kind, line_no, &line[at..]);
-            return;
-        }
-        let (consumed, depth) = consume_block(&line[at + 2..], 1);
-        let end = at + 2 + consumed;
-        on_comment(kind, line_no, &line[at..end]);
-        if depth > 0 {
-            *block = Some(BlockState { kind, depth });
-            return;
-        }
-        cursor = end;
-    }
-}
-
-/// Classifies a comment span by its opening marker, or `TrailingImplementation` when it is not the line's leading token (preceded by code or an earlier span).
-fn span_kind(line: &str, at: usize, leading: bool) -> CommentKind {
-    if !(leading && at == 0) {
-        return CommentKind::TrailingImplementation;
-    }
-    let span = &line[at..];
-    if span.starts_with("// SPDX-") {
-        CommentKind::Spdx
-    } else if span.starts_with("///")
-        || span.starts_with("//!")
-        || span.starts_with("/**")
-        || span.starts_with("/*!")
-    {
-        CommentKind::Doc
-    } else {
-        CommentKind::Implementation
-    }
-}
-
-/// Scans a block-comment body for nested `/*` / `*/`, returning the byte length consumed within `tail` (up to and including the closing `*/`, or all of `tail` when the block stays open) and the nesting depth afterwards (`0` once the outermost block closes). `depth` is the depth on entry (at least `1`).
 fn consume_block(tail: &str, mut depth: usize) -> (usize, usize) {
-    let bytes = tail.as_bytes();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        match (bytes[i], bytes[i + 1]) {
+    let (b, mut i) = (tail.as_bytes(), 0);
+    while i + 1 < b.len() {
+        match (b[i], b[i + 1]) {
             (b'/', b'*') => {
                 depth += 1;
                 i += 2;
@@ -244,94 +150,58 @@ fn consume_block(tail: &str, mut depth: usize) -> (usize, usize) {
 }
 
 fn first_comment(line: &str, start: usize, state: &mut StringState) -> Option<(usize, bool)> {
-    let bytes = line.as_bytes();
-    let mut escaped = false;
-    let mut chars = line[start..]
-        .char_indices()
-        .map(|(rel, ch)| (start + rel, ch))
-        .peekable();
-    while let Some((idx, ch)) = chars.next() {
+    let (b, mut i, mut esc) = (line.as_bytes(), start, false);
+    while i < b.len() {
         match *state {
-            StringState::None => {
-                if ch == '/' {
-                    match bytes.get(idx + 1) {
-                        Some(&b'/') => return Some((idx, false)),
-                        Some(&b'*') => return Some((idx, true)),
-                        _ => {}
+            StringState::None => match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => return Some((i, false)),
+                b'/' if b.get(i + 1) == Some(&b'*') => return Some((i, true)),
+                b'"' => *state = StringState::Normal,
+                b'\'' => {
+                    if let Some(end) = char_literal_end(line, i) {
+                        i = end + 1;
+                        continue;
                     }
                 }
-                if let Some((end, hashes)) = raw_string_start(line, idx) {
-                    *state = StringState::Raw { hashes };
-                    while chars.peek().is_some_and(|(next_idx, _)| *next_idx <= end) {
-                        chars.next();
-                    }
-                } else if ch == '"' {
-                    *state = StringState::Normal;
-                } else if ch == '\''
-                    && let Some(end) = char_literal_end(line, idx)
-                {
-                    while chars.peek().is_some_and(|(next_idx, _)| *next_idx <= end) {
-                        chars.next();
+                _ => {
+                    if let Some((end, h)) = raw_string_start(b, i) {
+                        *state = StringState::Raw(h);
+                        i = end + 1;
+                        continue;
                     }
                 }
+            },
+            StringState::Normal if esc => esc = false,
+            StringState::Normal if b[i] == b'\\' => esc = true,
+            StringState::Normal if b[i] == b'"' => *state = StringState::None,
+            StringState::Raw(h)
+                if b[i] == b'"'
+                    && b.get(i + 1..i + 1 + h)
+                        .is_some_and(|t| t.iter().all(|&x| x == b'#')) =>
+            {
+                *state = StringState::None;
             }
-            StringState::Normal => {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if ch == '\\' {
-                    escaped = true;
-                    continue;
-                }
-                if ch == '"' {
-                    *state = StringState::None;
-                }
-            }
-            StringState::Raw { hashes } => {
-                if ch == '"' && raw_string_closes(line, idx, hashes) {
-                    *state = StringState::None;
-                }
-            }
+            StringState::Normal | StringState::Raw(_) => {}
         }
+        i += 1;
     }
     None
 }
 
-fn raw_string_start(line: &str, start: usize) -> Option<(usize, usize)> {
-    let bytes = line.as_bytes();
-    if start > 0 {
-        let prev = bytes[start - 1];
-        if prev.is_ascii_alphanumeric() || prev == b'_' {
-            return None;
-        }
+fn raw_string_start(b: &[u8], start: usize) -> Option<(usize, usize)> {
+    if start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
+        return None;
     }
-    let mut idx = start;
-    match bytes.get(idx).copied()? {
-        b'r' => idx += 1,
-        b'b' | b'c' => {
-            idx += 1;
-            if bytes.get(idx).copied()? != b'r' {
-                return None;
-            }
-            idx += 1;
-        }
+    let mut i = match b.get(start)? {
+        b'r' => start + 1,
+        b'b' | b'c' if b.get(start + 1) == Some(&b'r') => start + 2,
         _ => return None,
-    }
-    let mut hashes = 0usize;
-    while bytes.get(idx).is_some_and(|byte| *byte == b'#') {
-        hashes += 1;
-        idx += 1;
-    }
-    (bytes.get(idx).is_some_and(|byte| *byte == b'"')).then_some((idx, hashes))
-}
-
-fn raw_string_closes(line: &str, quote: usize, hashes: usize) -> bool {
-    let bytes = line.as_bytes();
-    let Some(tail) = bytes.get(quote + 1..quote + 1 + hashes) else {
-        return false;
     };
-    tail.iter().all(|byte| *byte == b'#')
+    let h0 = i;
+    while b.get(i) == Some(&b'#') {
+        i += 1;
+    }
+    (b.get(i) == Some(&b'"')).then_some((i, i - h0))
 }
 
 fn char_literal_end(line: &str, start: usize) -> Option<usize> {
@@ -340,154 +210,65 @@ fn char_literal_end(line: &str, start: usize) -> Option<usize> {
     if first == '\'' {
         return None;
     }
-    let content_end = if first == '\\' {
-        let (escape_idx, escaped) = chars.next()?;
-        match escaped {
-            'x' => {
-                let mut after_escape = start + 1 + escape_idx + escaped.len_utf8();
-                for _ in 0..2 {
-                    let hex = line.get(after_escape..)?.chars().next()?;
-                    if !hex.is_ascii_hexdigit() {
-                        return None;
-                    }
-                    after_escape += hex.len_utf8();
-                }
-                after_escape
-            }
-            'u' => {
-                let mut after_escape = start + 1 + escape_idx + escaped.len_utf8();
-                if !line.get(after_escape..)?.starts_with('{') {
-                    return None;
-                }
-                after_escape += 1;
-                after_escape += line.get(after_escape..)?.find('}')? + 1;
-                after_escape
-            }
-            _ => start + 1 + escape_idx + escaped.len_utf8(),
+    let end = if first == '\\' {
+        let (esc_idx, esc) = chars.next()?;
+        let after = start + 1 + esc_idx + esc.len_utf8();
+        match esc {
+            'x' => line
+                .get(after..after + 2)?
+                .bytes()
+                .all(|x| x.is_ascii_hexdigit())
+                .then_some(after + 2)?,
+            'u' => after + 2 + line.get(after..)?.strip_prefix('{')?.find('}')?,
+            _ => after,
         }
     } else {
         start + 1 + first.len_utf8()
     };
-    line.get(content_end..)?
-        .starts_with('\'')
-        .then_some(content_end)
-}
-
-/// An open block comment: its classification and current nesting depth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BlockState {
-    kind: CommentKind,
-    depth: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StringState {
-    None,
-    Normal,
-    Raw { hashes: usize },
+    line.get(end..)?.starts_with('\'').then_some(end)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn enforce_ok(actual: usize, ceiling: usize) -> String {
-        let result = enforce_budget(actual, ceiling);
-        assert!(result.is_ok(), "expected budget check to pass: {result:?}");
-        result.unwrap_or_default()
+
+    fn count(text: &str) -> [usize; 5] {
+        let mut c = [0; 5];
+        add_file(&mut c, text);
+        c
     }
+
     #[test]
-    fn counts_implementation_comments_separately() {
-        let counts = count_comment_lines(concat!(
-            "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n",
-            "//! crate docs\n",
-            "/// item docs\n",
-            "// implementation\n",
-            "/*\n",
-            " * block implementation\n",
-            " */\n",
-            "const GENERATED_HEADER: &str = \"\\\n",
-            "// string contents are not source comments\n",
-            "\";\n",
-            "fn main() {} // inline implementation comments are not part of the line budget\n",
-        ));
-        assert_eq!(counts.spdx_lines, 1);
-        assert_eq!(counts.doc_comment_lines, 2);
-        assert_eq!(counts.implementation_comment_lines, 4);
-    }
-    #[test]
-    fn double_quote_char_literal_does_not_hide_following_comments() {
-        let counts = count_comment_lines(concat!(
-            "fn main() { let quote = '\"'; }\n",
-            "// counted after the char literal\n",
-        ));
-        assert_eq!(counts.implementation_comment_lines, 1);
-    }
-    #[test]
-    fn raw_string_quotes_do_not_hide_following_comments() {
-        let counts = count_comment_lines(concat!(
-            "const INLINE: &str = r#\"d(\"x\")\"#;\n",
-            "const MULTI: &str = r##\"\n",
-            "// raw string content is not a source comment\n",
-            "\"##;\n",
-            "// counted after raw strings\n",
-        ));
-        assert_eq!(counts.implementation_comment_lines, 1);
-    }
-    #[test]
-    fn nested_block_comment_tracks_depth_until_outer_close() {
-        let counts = count_comment_lines(concat!(
-            "/* outer /* inner */\n",
-            "still in the outer block\n",
-            "*/\n",
-            "fn f() {}\n",
-        ));
-        assert_eq!(counts.implementation_comment_lines, 3);
-    }
-    #[test]
-    fn trailing_block_comment_is_not_counted() {
-        let counts = count_comment_lines(concat!(
-            "let x = 0; /* trailing one-liner */\n",
-            "let y = 0; /* trailing\n",
-            "spanning two lines */\n",
-        ));
-        assert_eq!(counts.implementation_comment_lines, 0);
-    }
-    #[test]
-    fn inline_block_close_then_trailing_comment_not_counted() {
-        let counts = count_comment_lines("let _ = /* a */ x; // b\n");
-        assert_eq!(counts.implementation_comment_lines, 0);
-    }
-    #[test]
-    fn generated_sources_are_excluded() {
-        let mut counts = CommentCounts::default();
-        counts.add_file(concat!(
-            "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n",
-            "// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>\n",
-            "// @generated by `cargo xtask gen-tables` - DO NOT EDIT.\n",
-            "// generated implementation marker\n",
-        ));
-        assert_eq!(counts.files, 1);
-        assert_eq!(counts.generated_files, 1);
-        assert_eq!(counts.implementation_comment_lines, 0);
-        assert_eq!(counts.spdx_lines, 0);
-    }
-    #[test]
-    fn over_budget_is_rejected() {
-        let result = enforce_budget(11, 10);
-        assert!(result.is_err());
-        let msg = result.err().map(|err| err.to_string()).unwrap_or_default();
-        assert!(msg.contains("exceed the budget of 10"), "{msg}");
-        assert!(msg.contains("+1 over"), "{msg}");
-    }
-    #[test]
-    fn at_budget_passes() {
-        let msg = enforce_ok(10, 10);
-        assert!(msg.contains("at budget"), "{msg}");
-    }
-    #[test]
-    fn under_budget_passes_and_nudges_ratchet() {
-        let msg = enforce_ok(7, 10);
-        assert!(msg.contains("3 under"), "{msg}");
-        assert!(msg.contains("Ratchet down"), "{msg}");
+    fn comment_counting_and_budget_messages() {
+        let m = count(
+            "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n//! crate docs\n/// item docs\n// implementation\n/*\n * block\n */\nconst S: &str = \"\\\n// inside string\n\";\nfn main() {} // inline\n",
+        );
+        assert_eq!([m[4], m[3], m[2]], [1, 2, 4]);
+        for (src, n) in [
+            ("fn main() { let q = '\"'; }\n// after char\n", 1),
+            (
+                "const I: &str = r#\"d(\"x\")\"#;\nconst M: &str = r##\"\n// raw\n\"##;\n// after\n",
+                1,
+            ),
+            ("/* outer /* inner */\nstill outer\n*/\nfn f() {}\n", 3),
+            (
+                "let x = 0; /* trailing */\nlet y = 0; /* trailing\ntwo lines */\n",
+                0,
+            ),
+            ("let _ = /* a */ x; // b\n", 0),
+        ] {
+            assert_eq!(count(src)[2], n, "{src}");
+        }
+        assert_eq!(
+            count(
+                "// SPDX-License-Identifier: x\n// @generated by `cargo xtask gen-tables`\n// impl\n"
+            ),
+            [1, 1, 0, 0, 0]
+        );
+        let err = enforce_budget(11, 10).unwrap_err().to_string();
+        assert!(err.contains("exceed the budget of 10") && err.contains("+1 over"));
+        assert!(enforce_budget(10, 10).unwrap().contains("at budget"));
+        let under = enforce_budget(7, 10).unwrap();
+        assert!(under.contains("3 under") && under.contains("Ratchet down"));
     }
 }

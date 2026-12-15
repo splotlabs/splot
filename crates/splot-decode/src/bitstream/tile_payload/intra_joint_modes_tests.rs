@@ -5,145 +5,83 @@ use super::*;
 
 const WHOLE_TILE: usize = crate::tile::SbRowWindow::WHOLE_TILE_SB_H4;
 
-const SB_N4: usize = 16;
-
-fn state(rows: usize, cols: usize, sb_size4: usize) -> TileIntraFactsState {
-    TileIntraFactsState::new_for_tile(0..rows, 0..cols, sb_size4).unwrap()
-}
-
-fn record(state: &mut TileIntraFactsState, (r, c): (usize, usize), n4: usize, facts: IntraFacts) {
-    state.grid_mut().record_block((r, c), (n4, n4), facts);
-}
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
 
 #[test]
-fn empty_dimensions_and_superblock_are_rejected() {
-    for (rows, cols, sb_size4) in [(0, 4, SB_N4), (4, 0, SB_N4)] {
-        assert!(matches!(
-            TileIntraFactsState::new_for_tile(0..rows, 0..cols, sb_size4),
-            Err(TileIntraFactsStateError::EmptyDimensions { .. })
-        ));
+fn intra_facts_and_segment_id_state() {
+    #[rustfmt::skip]
+    const NEG: [(i32, i32, i32); 8] = [
+        (3, 0, 3), (2, 7, 5), (2, 1, 0), (1, 1, 2), (5, 1, 5), (1, 6, 7), (2, 6, 5), (3, 6, 4),
+    ];
+    for (r, c) in [(0, 4), (4, 0)] {
+        ok! { matches!(TileIntraFactsState::new_for_tile(0..r, 0..c, 16), Err(TileIntraFactsStateError::EmptyDimensions { .. })); }
     }
-    assert!(matches!(
-        TileIntraFactsState::new_for_tile(0..4, 0..4, 0),
-        Err(TileIntraFactsStateError::EmptySuperblockSize)
-    ));
-}
+    ok! { matches!(TileIntraFactsState::new_for_tile(0..4, 0..4, 0), Err(TileIntraFactsStateError::EmptySuperblockSize)); }
 
-#[test]
-fn grid_origin_keeps_only_tile_cells() {
-    let mut state = TileSegmentIdState::new_for_tile(16..20, 32..37).unwrap();
-    assert_eq!(state.grid.cells.len(), 20);
+    let mut seg = TileSegmentIdState::new_for_tile(16..20, 32..37).unwrap();
+    seg.record_block(17, 34, 2, 2, 7);
+    eqs! { seg.grid.cells.len() => 20; }
+    for (r, c, e) in [
+        (17, 34, Some(7)),
+        (18, 35, Some(7)),
+        (15, 34, None),
+        (17, 37, None),
+    ] {
+        assert_eq!(seg.cell(r, c), e);
+    }
 
-    state.record_block(17, 34, 2, 2, 7);
-
-    assert_eq!(state.cell(17, 34), Some(7));
-    assert_eq!(state.cell(18, 35), Some(7));
-    assert_eq!(state.cell(15, 34), None);
-    assert_eq!(state.cell(17, 37), None);
-}
-
-#[test]
-fn y_mode_facts_record_clip_and_read_back_intrabc_as_dc() {
-    let mut state = state(4, 4, WHOLE_TILE);
-    let facts = IntraFacts::luma(
-        IntraJointMode::DC,
-        IntraYMode::Dc,
-        -3,
-        0,
-        MrlSelection::Disabled,
-    );
-    record(&mut state, (2, 2), 16, facts);
-    record(&mut state, (0, 2), 1, IntraFacts::intrabc());
-
-    let expected = Some(TileIntraYModeFacts {
-        y_mode: IntraYMode::Dc,
-        angle_delta_y: -3,
-    });
-    assert_eq!(state.y_mode_facts_at(2, 2), expected);
-    assert_eq!(state.y_mode_facts_at(3, 3), expected);
-    assert_eq!(state.y_mode_facts_at(0, 0), None);
-    assert_eq!(state.y_mode_facts_at(4, 4), None);
-    assert!(!state.uses_fsc_at(2, 2));
-    record(
-        &mut state,
-        (0, 0),
-        1,
+    let mut st = TileIntraFactsState::new_for_tile(0..4, 0..4, WHOLE_TILE).unwrap();
+    let mk = |d, fsc| {
         IntraFacts::luma(
             IntraJointMode::DC,
             IntraYMode::Dc,
-            0,
-            1,
+            d,
+            fsc,
             MrlSelection::Disabled,
-        ),
-    );
-    assert!(state.uses_fsc_at(0, 0));
-    assert_eq!(
-        state.y_mode_facts_at(0, 2),
-        Some(TileIntraYModeFacts {
-            y_mode: IntraYMode::Dc,
-            angle_delta_y: 0,
-        })
-    );
-}
+        )
+    };
+    st.grid_mut().record_block((2, 2), (16, 16), mk(-3, 0));
+    st.grid_mut()
+        .record_block((0, 2), (1, 1), IntraFacts::intrabc());
+    let exp = Some(TileIntraYModeFacts {
+        y_mode: IntraYMode::Dc,
+        angle_delta_y: -3,
+    });
+    eqs! { (st.y_mode_facts_at(2, 2), st.y_mode_facts_at(3, 3)) => (exp, exp); }
+    ok! { st.y_mode_facts_at(0, 0).is_none() && st.y_mode_facts_at(4, 4).is_none() && !st.uses_fsc_at(2, 2); }
+    st.grid_mut().record_block((0, 0), (1, 1), mk(0, 1));
+    ok! { st.uses_fsc_at(0, 0); }
+    eqs! { st.y_mode_facts_at(0, 2) => Some(TileIntraYModeFacts { y_mode: IntraYMode::Dc, angle_delta_y: 0 }); }
 
-/// AV2 § 5.20.5.8 `neg_deinterleave` across its four branches, with asymmetric
-/// `(diff, ref, max)` triples so a swapped branch cannot pass by coincidence.
-#[test]
-fn neg_deinterleave_matches_spec_branches() {
-    assert_eq!(neg_deinterleave(3, 0, 8), 3);
-    assert_eq!(neg_deinterleave(2, 7, 8), 5);
-    assert_eq!(neg_deinterleave(2, 1, 8), 0);
-    assert_eq!(neg_deinterleave(1, 1, 8), 2);
-    assert_eq!(neg_deinterleave(5, 1, 8), 5);
-    assert_eq!(neg_deinterleave(1, 6, 8), 7);
-    assert_eq!(neg_deinterleave(2, 6, 8), 5);
-    assert_eq!(neg_deinterleave(3, 6, 8), 4);
-}
+    for (diff, r, e) in NEG {
+        assert_eq!(neg_deinterleave(diff, r, 8), e);
+    }
 
-/// AV2 § 5.20.5.8 predictor + § 8.3.2 context: no neighbour => pred 0 / ctx 0;
-/// equal up/up-left/left => ctx 2; a differing left is selected as the predictor.
-#[test]
-fn segment_id_predictor_and_context() {
-    let mut state = TileSegmentIdState::new_for_tile(0..4, 0..4).unwrap();
-    assert_eq!(state.predictor_and_ctx(0, 0, false, false), (0, 0));
-    state.record_block(0, 0, 2, 1, 5);
-    state.record_block(0, 1, 1, 1, 5);
-    state.record_block(1, 0, 1, 1, 5);
-    assert_eq!(state.predictor_and_ctx(1, 1, true, true), (5, 2));
-    state.record_block(1, 0, 1, 1, 3);
-    assert_eq!(state.predictor_and_ctx(1, 1, true, true), (5, 1));
-}
+    let mut seg2 = TileSegmentIdState::new_for_tile(0..4, 0..4).unwrap();
+    eqs! { (seg2.predictor_and_ctx(0, 0, false, false), seg2.predicted_context(0, 0)) => ((0, 0), 0); }
+    for (row, col, wd, ht, val) in [(0, 0, 2, 1, 5), (0, 1, 1, 1, 5), (1, 0, 1, 1, 5)] {
+        seg2.record_block(row, col, wd, ht, val);
+    }
+    eqs! { seg2.predictor_and_ctx(1, 1, true, true) => (5, 2); }
+    seg2.record_block(1, 0, 1, 1, 3);
+    seg2.record_predicted(0, 0, 2, 1, true);
+    seg2.record_predicted(1, 0, 1, 2, true);
+    eqs! { seg2.predictor_and_ctx(1, 1, true, true) => (5, 1); seg2.predicted_context(1, 1) => 2; }
+    seg2.record_predicted(1, 0, 1, 1, false);
+    eqs! { seg2.predicted_context(1, 1) => 1; }
 
-#[test]
-fn segment_id_state_translates_tile_coordinates() {
-    let mut state = TileSegmentIdState::new_for_tile(4..8, 8..12).unwrap();
-    state.record_block(4, 8, 2, 2, 3);
-    assert_eq!(state.cell(4, 8), Some(3));
-    assert_eq!(state.cell(5, 9), Some(3));
-    assert_eq!(state.cell(3, 8), None);
-    assert_eq!(state.cell(4, 7), None);
-    assert_eq!(state.predictor_and_ctx(5, 9, true, true), (3, 2));
-}
+    let mut tr = TileSegmentIdState::new_for_tile(4..8, 8..12).unwrap();
+    tr.record_block(4, 8, 2, 2, 3);
+    for (r, c, e) in [(4, 8, Some(3)), (5, 9, Some(3)), (3, 8, None), (4, 7, None)] {
+        assert_eq!(tr.cell(r, c), e);
+    }
+    eqs! { tr.predictor_and_ctx(5, 9, true, true) => (3, 2); }
 
-#[test]
-fn temporal_segment_prediction_context_uses_above_and_left_flags() {
-    let mut state = TileSegmentIdState::new_for_tile(0..4, 0..4).unwrap();
-    assert_eq!(state.predicted_context(0, 0), 0);
-    state.record_predicted(0, 0, 2, 1, true);
-    state.record_predicted(1, 0, 1, 2, true);
-    assert_eq!(state.predicted_context(1, 1), 2);
-    state.record_predicted(1, 0, 1, 1, false);
-    assert_eq!(state.predicted_context(1, 1), 1);
-}
-
-#[test]
-fn frame_segment_map_merges_tiles_and_finds_covered_minimum() {
     let mut frame = FrameSegmentIdMap::new(4, 6).unwrap();
     let mut tile = TileSegmentIdState::new_for_tile(1..4, 2..6).unwrap();
     tile.record_block(1, 2, 2, 2, 5);
     tile.record_block(2, 3, 3, 2, 3);
     frame.merge_tile(&tile);
-    assert_eq!(frame.block_min(1, 2, 1, 1), 5);
-    assert_eq!(frame.block_min(2, 2, 4, 1), 3);
-    assert_eq!(frame.block_min(0, 0, 2, 2), 0);
+    eqs! { (frame.block_min(1, 2, 1, 1), frame.block_min(2, 2, 4, 1), frame.block_min(0, 0, 2, 2)) => (5, 3, 0); }
 }

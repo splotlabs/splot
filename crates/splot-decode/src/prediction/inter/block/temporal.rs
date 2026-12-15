@@ -4,107 +4,46 @@
 use super::super::find_mv_stack::{TemporalMotionBlock, TemporalMotionField};
 use super::super::{MotionFieldHandle, MotionVector, ReferenceMetadata};
 
-#[inline]
-pub(super) fn temporal_ref_order_hint(
-    reference: &ReferenceMetadata,
-    ref_frame_idx: &[u32],
-    ref_frame: i8,
-) -> Option<u32> {
-    usize::try_from(ref_frame)
-        .ok()
-        .and_then(|list_ref| ref_frame_idx.get(list_ref))
-        .and_then(|&slot| reference.header_state.slot_facts_or_default(slot as usize))
-        .map(|f| f.order_hint)
-}
-
-#[expect(clippy::too_many_arguments)]
-pub fn temporal_motion_block(
-    reference: &ReferenceMetadata,
-    ref_frame_idx: &[u32],
-    mi_row: usize,
-    mi_col: usize,
-    n4w: usize,
-    n4h: usize,
-    mi_rows: usize,
-    mi_cols: usize,
-    current_order_hint: u32,
-    ref_frame0: i8,
-    ref_frame1: Option<i8>,
-    mv0: MotionVector,
-    mv1: MotionVector,
-    warp_params: [Option<[i32; 6]>; 2],
-) -> TemporalMotionBlock {
-    TemporalMotionBlock::new(
-        mi_row,
-        mi_col,
-        n4w,
-        n4h,
-        mi_rows,
-        mi_cols,
-        current_order_hint,
-        [
-            temporal_ref_order_hint(reference, ref_frame_idx, ref_frame0),
-            ref_frame1.and_then(|ref_frame1| {
-                temporal_ref_order_hint(reference, ref_frame_idx, ref_frame1)
-            }),
-        ],
-        [mv0, mv1],
-        warp_params,
-    )
+inter_fns! {
+    #[inline]
+    pub(super) fn temporal_ref_order_hint(reference: &ReferenceMetadata, ref_frame_idx: &[u32], ref_frame: i8) -> Option<u32> => {
+        usize::try_from(ref_frame).ok().and_then(|i| ref_frame_idx.get(i))
+            .and_then(|&slot| reference.header_state.slot_facts_or_default(slot as usize)).map(|f| f.order_hint)
+    };
+    #[expect(clippy::too_many_arguments)]
+    pub fn temporal_motion_block(
+        reference: &ReferenceMetadata, ref_frame_idx: &[u32], mi_row: usize, mi_col: usize, n4w: usize, n4h: usize,
+        mi_rows: usize, mi_cols: usize, current_order_hint: u32, ref_frame0: i8, ref_frame1: Option<i8>,
+        mv0: MotionVector, mv1: MotionVector, warp_params: [Option<[i32; 6]>; 2],
+    ) -> TemporalMotionBlock => TemporalMotionBlock::new(
+        mi_row, mi_col, n4w, n4h, mi_rows, mi_cols, current_order_hint,
+        [temporal_ref_order_hint(reference, ref_frame_idx, ref_frame0), ref_frame1.and_then(|r| temporal_ref_order_hint(reference, ref_frame_idx, r))],
+        [mv0, mv1], warp_params,
+    );
 }
 
 impl MotionFieldHandle {
-    pub(super) fn begin_units(
-        &self,
-        field: TemporalMotionField,
-        units: usize,
-        units_per_row: usize,
-    ) -> crate::Result<()> {
-        if field.layout() != self.layout() {
-            return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
-        }
-        let metadata = field.metadata();
-        drop(field);
-        self.begin_bands(&metadata)?;
-        let active = if units_per_row == 0 {
-            0
-        } else {
-            units.div_ceil(units_per_row)
+    inter_fns! {
+        pub(super) fn begin_units(&self, field: TemporalMotionField, units: usize, units_per_row: usize) -> crate::Result<()> => {
+            if field.layout() != self.layout() { return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into()); }
+            let metadata = field.metadata();
+            drop(field);
+            self.begin_bands(&metadata)?;
+            let active = if units_per_row == 0 { 0 } else { units.div_ceil(units_per_row) };
+            for index in active..self.layout().band_count() { self.publish_builder_band(index); }
+            if units == 0 { self.publish_whole_from_bands(); }
+            Ok(())
         };
-        for index in active..self.layout().band_count() {
-            self.publish_builder_band(index);
-        }
-        if units == 0 {
-            self.publish_whole_from_bands();
-        }
-        Ok(())
-    }
-
-    pub(super) fn commit_ordered_unit(
-        &self,
-        ordinal: usize,
-        units: usize,
-        units_per_row: usize,
-        records: &[TemporalMotionBlock],
-    ) -> crate::Result<()> {
-        let Some(band) = ordinal
-            .checked_div(units_per_row)
-            .filter(|&band| ordinal < units && band < self.layout().band_count())
-        else {
-            self.fail();
-            return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
+        pub(super) fn commit_ordered_unit(&self, ordinal: usize, units: usize, units_per_row: usize, records: &[TemporalMotionBlock]) -> crate::Result<()> => {
+            let Some(band) = ordinal.checked_div(units_per_row).filter(|&b| ordinal < units && b < self.layout().band_count()) else {
+                self.fail(); return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
+            };
+            if !records.is_empty() { self.fold_band(band, records)?; }
+            let end = ordinal + 1;
+            if end == units || end.is_multiple_of(units_per_row) { self.publish_builder_band(band); }
+            if end == units { self.publish_whole_from_bands(); }
+            Ok(())
         };
-        if !records.is_empty() {
-            self.fold_band(band, records)?;
-        }
-        let end = ordinal + 1;
-        if end == units || end.is_multiple_of(units_per_row) {
-            self.publish_builder_band(band);
-        }
-        if end == units {
-            self.publish_whole_from_bands();
-        }
-        Ok(())
     }
 }
 

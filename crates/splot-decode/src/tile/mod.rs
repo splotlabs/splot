@@ -8,32 +8,32 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 pub mod block_context;
 
+/// Mode-info rows above the current superblock row that [`SbRowWindow`] keeps.
+pub const SB_ROW_WINDOW_ABOVE_ROWS: usize = 4;
+
 /// The frame `SbSize` in 4x4 units (§ 5.18.2): intra frames cap 256x256 at 128x128.
+#[inline]
 pub const fn frame_superblock_h4(
     seq_sb_size: splot_core::headers::sequence::SuperblockSize,
     frame_is_intra: bool,
 ) -> usize {
-    use splot_core::headers::sequence::SuperblockSize;
+    use splot_core::headers::sequence::SuperblockSize as S;
     match (seq_sb_size, frame_is_intra) {
-        (SuperblockSize::Block64x64, _) => 16,
-        (SuperblockSize::Block128x128, _) | (SuperblockSize::Block256x256, true) => 32,
-        (SuperblockSize::Block256x256, false) => 64,
+        (S::Block64x64, _) => 16,
+        (S::Block128x128, _) | (S::Block256x256, true) => 32,
+        (S::Block256x256, false) => 64,
     }
 }
-
-/// The superblock `(row, col)` of a mode-info position; superblock sizes are
-/// powers of two, which turns the per-leaf divisions into shifts.
+#[inline]
 pub(crate) const fn superblock_of(mi_row: usize, mi_col: usize, sb_size4: usize) -> (usize, usize) {
     let shift = sb_size4.trailing_zeros();
     (mi_row.wrapping_shr(shift), mi_col.wrapping_shr(shift))
 }
-
-/// Whether mode-info rows `a` and `b` lie in one superblock row of `sb_h4`
-/// rows, which § 5.4 makes a power of two: a shift, not a division.
+#[inline]
 pub(crate) const fn same_superblock_row(a: usize, b: usize, sb_h4: usize) -> bool {
     (a ^ b).wrapping_shr(sb_h4.trailing_zeros()) == 0
 }
-
+#[inline]
 pub(crate) fn local_grid_index(
     row: usize,
     col: usize,
@@ -42,55 +42,30 @@ pub(crate) fn local_grid_index(
     rows: usize,
     cols: usize,
 ) -> Option<usize> {
-    let row = row.checked_sub(origin_row)?;
-    let col = col.checked_sub(origin_col)?;
-    if row >= rows || col >= cols {
-        return None;
+    let (row, col) = (row.checked_sub(origin_row)?, col.checked_sub(origin_col)?);
+    (row < rows && col < cols)
+        .then(|| row.checked_mul(cols)?.checked_add(col))
+        .flatten()
+}
+pub_structs! {
+    /// Window of one superblock row and the [`SB_ROW_WINDOW_ABOVE_ROWS`] mode-info rows above it.
+    #[derive(Debug, Default)]
+    pub struct SbRowWindow {
+        rows: usize, sb_h4_log2: u32, windowed: bool, current: Option<usize>, violated: AtomicBool,
     }
-    row.checked_mul(cols)?.checked_add(col)
+    /// The plane rows one [`SbRowWindow::enter`] keeps and clears.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct SbRowSlide { keep: Range<usize>, clear: Range<usize> }
 }
-
-/// Window of one superblock row and the mode-info rows above it.
-///
-/// Neighbour state read only by the superblock row being decoded and the
-/// [`SB_ROW_WINDOW_ABOVE_ROWS`] rows above it stores `SbRowWindow::plane_rows`
-/// rows, and moves those rows up as the window moves down. That is enough
-/// because the § 7.12.2.6 scan points, § 7.12.2.4 warp corners and § 5.20.5.3
-/// contexts read one MI row above the block, and the § 7.12.2.15 TIP candidate
-/// aligns that row down to its TIP block, at most 4 MI rows above. A row of a
-/// later superblock row reads as unpublished. A row older than the window is a
-/// decoder defect: the access fails and `SbRowWindow::violated` stays set.
-#[derive(Debug, Default)]
-pub struct SbRowWindow {
-    rows: usize,
-    sb_h4_log2: u32,
-    windowed: bool,
-    current: Option<usize>,
-    violated: AtomicBool,
-}
-
-/// Mode-info rows above the current superblock row that [`SbRowWindow`] keeps.
-pub const SB_ROW_WINDOW_ABOVE_ROWS: usize = 4;
-
 /// An access to a row the window has already reused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutsideSbRowWindow;
 
-/// The plane rows one [`SbRowWindow::enter`] keeps and clears.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SbRowSlide {
-    keep: Range<usize>,
-    clear: Range<usize>,
-}
-
 impl SbRowSlide {
-    /// Number of plane rows retained from the preceding superblock row.
+    #[inline]
     pub(crate) const fn keep_rows(&self) -> usize {
         self.keep.end.saturating_sub(self.keep.start)
     }
-
-    /// Moves the kept rows of a `cols`-wide plane to its top, then clears the
-    /// current superblock row's rows. An unsized plane is left alone.
     pub(crate) fn apply<T: Copy>(&self, plane: &mut [T], cols: usize, default: T) {
         let keep = self.keep.start * cols..self.keep.end * cols;
         if plane.get(keep.clone()).is_some() {
@@ -101,7 +76,6 @@ impl SbRowSlide {
         }
     }
 }
-
 impl Clone for SbRowWindow {
     fn clone(&self) -> Self {
         Self {
@@ -110,7 +84,6 @@ impl Clone for SbRowWindow {
         }
     }
 }
-
 impl PartialEq for SbRowWindow {
     fn eq(&self, other: &Self) -> bool {
         (
@@ -128,13 +101,10 @@ impl PartialEq for SbRowWindow {
         )
     }
 }
-
 impl Eq for SbRowWindow {}
-
 impl SbRowWindow {
     /// A superblock height that spans any tile, so no row is ever reused.
     pub const WHOLE_TILE_SB_H4: usize = 1 << (usize::BITS - 2);
-
     pub(crate) fn new(rows: usize, sb_h4: usize) -> Self {
         let sb_h4 = sb_h4.max(1).next_power_of_two();
         Self {
@@ -145,16 +115,15 @@ impl SbRowWindow {
             violated: AtomicBool::new(false),
         }
     }
-
-    /// The superblock height in mode-info rows, a power of two.
+    #[inline]
     pub(crate) const fn sb_h4(&self) -> usize {
         1 << self.sb_h4_log2
     }
-
+    #[inline]
     pub(crate) const fn is_windowed(&self) -> bool {
         self.windowed
     }
-
+    #[inline]
     pub(crate) const fn plane_rows(&self) -> usize {
         if self.windowed {
             (1 << self.sb_h4_log2) + SB_ROW_WINDOW_ABOVE_ROWS
@@ -162,9 +131,6 @@ impl SbRowWindow {
             self.rows
         }
     }
-
-    /// Moves the window down to the superblock row holding tile row `row` and
-    /// returns the plane rows to keep and to clear.
     pub(crate) fn enter(&mut self, row: usize) -> Option<SbRowSlide> {
         let sb_row = row >> self.sb_h4_log2;
         let previous = self.current;
@@ -186,18 +152,15 @@ impl SbRowWindow {
             None => None,
         }
     }
-
-    /// Plane row of tile row `row`: `None` for a row past the tile or not yet
-    /// published, an error for a row the window has reused.
+    #[inline]
     pub(crate) fn checked_plane_row(
         &self,
         row: usize,
     ) -> Result<Option<usize>, OutsideSbRowWindow> {
-        let sb_row = row >> self.sb_h4_log2;
         let Some(current) = self.current else {
             return Ok(None);
         };
-        if row >= self.rows || sb_row > current {
+        if row >= self.rows || (row >> self.sb_h4_log2) > current {
             return Ok(None);
         }
         if !self.windowed {
@@ -208,9 +171,7 @@ impl SbRowWindow {
             .map(Some)
             .ok_or(OutsideSbRowWindow)
     }
-
-    /// The tile rows `lo..hi` that [`Self::checked_plane_row`] maps to
-    /// `Ok(Some(row.wrapping_add(bias)))`, as `(lo, hi, bias)`.
+    #[inline]
     pub(crate) fn readable_rows(&self) -> (usize, usize, usize) {
         let Some(current) = self.current else {
             return (0, 0, 0);
@@ -226,9 +187,7 @@ impl SbRowWindow {
             SB_ROW_WINDOW_ABOVE_ROWS.wrapping_sub(top),
         )
     }
-
-    /// [`SbRowWindow::checked_plane_row`] for a caller with no error path:
-    /// a reused row reads as `None` and sets [`SbRowWindow::violated`].
+    #[inline]
     pub(crate) fn plane_row(&self, row: usize) -> Option<usize> {
         self.checked_plane_row(row)
             .unwrap_or_else(|OutsideSbRowWindow| {
@@ -236,8 +195,7 @@ impl SbRowWindow {
                 None
             })
     }
-
-    /// Whether any access since the last reset touched a reused row.
+    #[inline]
     pub(crate) fn violated(&self) -> bool {
         self.violated.load(Ordering::Relaxed)
     }

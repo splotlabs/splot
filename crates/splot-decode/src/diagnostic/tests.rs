@@ -1,144 +1,101 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use crate::bitstream::byte_stream::plan_byte_stream;
+use crate::bitstream::byte_stream::plan_byte_stream as plan;
 use crate::{
-    DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeError, DecodeLimitName,
-    DecodeLimitThreshold, DecodeLimits, DecodeOptions, DecodeOutputError, DecodeOutputOperation,
-    DecodeSeverity, DecodeSourceIssueKind, DecodeUnsupportedReason, MALFORMED_SOURCE_RULE_ID,
-    OUTPUT_ERROR_RULE_ID, RESOURCE_LIMIT_RULE_ID, UNSUPPORTED_FEATURE_RULE_ID,
+    DecodeDiagnosticDetails as Det, DecodeDiagnosticReport, DecodeError as E,
+    DecodeLimitName as Lim, DecodeLimitThreshold as LimT, DecodeLimits, DecodeOptions as Opt,
+    DecodeOutputError as OutE, DecodeOutputOperation as OutOp, DecodeSeverity,
+    DecodeSourceIssueKind, DecodeUnsupportedReason, MALFORMED_SOURCE_RULE_ID, OUTPUT_ERROR_RULE_ID,
+    RESOURCE_LIMIT_RULE_ID, UNSUPPORTED_FEATURE_RULE_ID,
 };
-#[test]
-fn malformed_source_report_has_stable_fields() {
-    let error = plan_byte_stream(&[0x05, 0x10], &DecodeOptions::default()).unwrap_err();
-    let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-    assert_eq!(report.diagnostic.rule_id, MALFORMED_SOURCE_RULE_ID);
-    assert_eq!(report.diagnostic.severity, DecodeSeverity::Error);
-    assert_eq!(report.diagnostic.spec_section, None);
-    let DecodeDiagnosticDetails::MalformedSource(details) = report.details else {
-        panic!("expected malformed-source details");
-    };
-    assert_eq!(
-        details.source_issue_kind,
-        DecodeSourceIssueKind::AnnexBParseError.as_str()
-    );
-    assert!(details.byte_offset.is_some());
-    assert!(!details.parser_message.is_empty());
+
+fn diag(err: &E, rule: &str, sec: Option<&str>) -> Det {
+    let r = DecodeDiagnosticReport::from_decode_error(err).unwrap();
+    assert_eq!(r.diagnostic.rule_id, rule);
+    assert_eq!(r.diagnostic.severity, DecodeSeverity::Error);
+    assert_eq!(r.diagnostic.spec_section, sec);
+    r.details
 }
 
 #[test]
 fn resource_limit_report_has_measured_values() {
-    let options =
-        DecodeOptions::new(DecodeLimits::unlimited().with_max_obus(DecodeLimitThreshold::Max(0)));
-    let error = plan_byte_stream(&[0x01, 0x08], &options).unwrap_err();
-    let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-    assert_eq!(report.diagnostic.rule_id, RESOURCE_LIMIT_RULE_ID);
-    assert_eq!(report.diagnostic.severity, DecodeSeverity::Error);
-    assert_eq!(report.diagnostic.spec_section, Some("5.2.1"));
-    let DecodeDiagnosticDetails::ResourceLimit(details) = report.details else {
-        panic!("expected resource-limit details");
+    let opts = Opt::new(DecodeLimits::unlimited().with_max_obus(LimT::Max(0)));
+    let err = plan(&[1, 8], &opts).unwrap_err();
+    let Det::ResourceLimit(d) = diag(&err, RESOURCE_LIMIT_RULE_ID, Some("5.2.1")) else {
+        unreachable!()
     };
-    assert_eq!(details.limit_name, DecodeLimitName::MaxObus.as_str());
-    assert_eq!(details.limit, Some(0));
-    assert_eq!(details.actual, Some(1));
-    assert_eq!(details.unit, "count");
-    assert_eq!(details.byte_offset, None);
-    assert_eq!(details.bit_offset, None);
-}
-
-#[test]
-fn lr_source_read_resource_limit_cites_source_read_process() {
-    let source = DecodeLimits::zero()
-        .ensure(DecodeLimitName::MaxLoopRestorationSourceReads, 1)
-        .unwrap_err();
-    let error = DecodeError::Limit { source };
-    let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-    assert_eq!(report.diagnostic.rule_id, RESOURCE_LIMIT_RULE_ID);
-    assert_eq!(report.diagnostic.spec_section, Some("7.20.2"));
-    let DecodeDiagnosticDetails::ResourceLimit(details) = report.details else {
-        panic!("expected resource-limit details");
-    };
-    assert_eq!(
-        details.limit_name,
-        DecodeLimitName::MaxLoopRestorationSourceReads.as_str()
-    );
+    assert_eq!(d.limit_name, Lim::MaxObus.as_str());
+    assert_eq!((d.limit, d.actual, d.unit), (Some(0), Some(1), "count"));
+    assert_eq!((d.byte_offset, d.bit_offset), (None, None));
 }
 
 #[test]
 fn unsupported_structure_report_uses_planner_metadata() {
-    let error = plan_byte_stream(&[0x02, 0xD0, 0x03], &DecodeOptions::default()).unwrap_err();
-    let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-    assert_eq!(report.diagnostic.rule_id, UNSUPPORTED_FEATURE_RULE_ID);
-    assert_eq!(report.diagnostic.severity, DecodeSeverity::Error);
-    assert_eq!(report.diagnostic.spec_section, Some("6.2.2"));
-    let DecodeDiagnosticDetails::UnsupportedStructure(details) = report.details else {
-        panic!("expected unsupported-structure details");
+    let err = plan(&[2, 0xD0, 3], &Opt::DEFAULT).unwrap_err();
+    let Det::UnsupportedStructure(d) = diag(&err, UNSUPPORTED_FEATURE_RULE_ID, Some("6.2.2"))
+    else {
+        unreachable!()
     };
     assert_eq!(
-        details.unsupported_reason,
+        d.unsupported_reason,
         DecodeUnsupportedReason::InvalidLayerScope.as_str()
     );
-    assert_eq!(details.obu_type, "OBU_MSDO");
-    assert_eq!(details.byte_offset, 1);
+    assert_eq!((d.obu_type, d.byte_offset), ("OBU_MSDO", 1));
 }
 
 #[test]
-fn output_error_report_has_stable_operation_details() {
-    let error = DecodeError::Output {
-        source: DecodeOutputError::io(
-            DecodeOutputOperation::WriteY4mStream,
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed writer"),
-        ),
+fn malformed_lr_limit_and_output_error_reports_are_stable() {
+    let err = plan(&[5, 0x10], &Opt::DEFAULT).unwrap_err();
+    let Det::MalformedSource(d) = diag(&err, MALFORMED_SOURCE_RULE_ID, None) else {
+        unreachable!()
     };
-    let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-    assert_eq!(report.diagnostic.rule_id, OUTPUT_ERROR_RULE_ID);
-    assert_eq!(report.diagnostic.severity, DecodeSeverity::Error);
-    assert_eq!(report.diagnostic.spec_section, None);
-    let DecodeDiagnosticDetails::OutputError(details) = report.details else {
-        panic!("expected output-error details");
-    };
-    assert_eq!(details.operation, "write_y4m_stream");
-    assert_eq!(details.source_kind, "io");
-    assert_eq!(details.source_message, "closed writer");
-}
-
-#[test]
-fn raw_output_error_report_uses_raw_support_row() {
-    let error = DecodeError::Output {
-        source: DecodeOutputError::io(
-            DecodeOutputOperation::WriteRawStream,
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed writer"),
-        ),
-    };
-    let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-    assert_eq!(report.diagnostic.rule_id, OUTPUT_ERROR_RULE_ID);
-    assert_eq!(report.diagnostic.severity, DecodeSeverity::Error);
-    assert_eq!(report.diagnostic.spec_section, None);
-    let DecodeDiagnosticDetails::OutputError(details) = report.details else {
-        panic!("expected output-error details");
-    };
-    assert_eq!(details.operation, "write_raw_stream");
-    assert_eq!(details.source_kind, "io");
-    assert_eq!(details.source_message, "closed writer");
-}
-
-#[test]
-fn frame_set_output_error_report_uses_stable_source_kind() {
-    let error = DecodeError::Output {
-        source: DecodeOutputError::invalid_frame_set(
-            DecodeOutputOperation::SerializeY4m,
-            "runtime Y4M output requires at least one decoded frame",
-        ),
-    };
-    let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-    assert_eq!(report.diagnostic.rule_id, OUTPUT_ERROR_RULE_ID);
-    let DecodeDiagnosticDetails::OutputError(details) = report.details else {
-        panic!("expected output-error details");
-    };
-    assert_eq!(details.operation, "serialize_y4m");
-    assert_eq!(details.source_kind, "frame_set");
     assert_eq!(
-        details.source_message,
-        "runtime Y4M output requires at least one decoded frame"
+        d.source_issue_kind,
+        DecodeSourceIssueKind::AnnexBParseError.as_str()
     );
+    assert!(d.byte_offset.is_some() && !d.parser_message.is_empty());
+
+    let src = DecodeLimits::zero()
+        .ensure(Lim::MaxLoopRestorationSourceReads, 1)
+        .unwrap_err();
+    let Det::ResourceLimit(d) = diag(
+        &E::Limit { source: src },
+        RESOURCE_LIMIT_RULE_ID,
+        Some("7.20.2"),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(d.limit_name, Lim::MaxLoopRestorationSourceReads.as_str());
+
+    let io_e = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed writer");
+    let fs_msg = "runtime Y4M output requires at least one decoded frame";
+    for (source, op, kind, msg) in [
+        (
+            OutE::io(OutOp::WriteY4mStream, io_e()),
+            "write_y4m_stream",
+            "io",
+            "closed writer",
+        ),
+        (
+            OutE::io(OutOp::WriteRawStream, io_e()),
+            "write_raw_stream",
+            "io",
+            "closed writer",
+        ),
+        (
+            OutE::invalid_frame_set(OutOp::SerializeY4m, fs_msg),
+            "serialize_y4m",
+            "frame_set",
+            fs_msg,
+        ),
+    ] {
+        let Det::OutputError(d) = diag(&E::Output { source }, OUTPUT_ERROR_RULE_ID, None) else {
+            unreachable!()
+        };
+        assert_eq!(
+            (d.operation, d.source_kind, d.source_message.as_str()),
+            (op, kind, msg)
+        );
+    }
 }

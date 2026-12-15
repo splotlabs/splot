@@ -14,351 +14,186 @@ const REP_16X8: SeqRep = SeqRep {
     bit_depth_idc: 0,
     cropping: None,
 };
+const REP_RULE: &str = "lcr/rep-info-mismatch";
 
 #[test]
 fn lcr_rep_info_batch_1() {
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None),
-            seq_header_rep_obu(0, REP_16X8),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        let report = validate(&data);
-        assert_err_count(&report, "lcr/rep-info-mismatch", 1);
-        assert_err(&report, "lcr/rep-info-mismatch");
-        assert_err_msg(&report, "lcr/rep-info-mismatch", "lcr_max_pic_width");
+    let (clk0, seq_base) = (
+        frame_obu_direct_seq_ref(CLK_HEADER, 0),
+        seq_header_rep_obu(0, REP_16X8),
+    );
+    let seq_crop = seq_header_rep_obu(
+        0,
+        SeqRep {
+            cropping: Some((1, 2, 3, 4)),
+            ..REP_16X8
+        },
+    );
+    let r = validate(&obus![
+        td(),
+        local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None),
+        &seq_base,
+        &clk0
+    ]);
+    assert_err_count(&r, REP_RULE, 1);
+    assert_err_msg(&r, REP_RULE, "lcr_max_pic_width");
+    let r = validate(&obus![
+        td(),
+        local_lcr_obu_with_rep_info(0, 5, 16, 999, Some((1, 2)), None),
+        &seq_base,
+        &clk0
+    ]);
+    for n in [
+        "lcr_max_pic_height",
+        "lcr_bit_depth_idc",
+        "lcr_chroma_format_idc",
+    ] {
+        assert_err_msg(&r, REP_RULE, n);
     }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            local_lcr_obu_with_rep_info(0, 5, 16, 999, Some((1, 2)), None,),
-            seq_header_rep_obu(0, REP_16X8),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        let report = validate(&data);
-        assert_err_msg(&report, "lcr/rep-info-mismatch", "lcr_max_pic_height");
-        assert_err_msg(&report, "lcr/rep-info-mismatch", "lcr_bit_depth_idc");
-        assert_err_msg(&report, "lcr/rep-info-mismatch", "lcr_chroma_format_idc");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            local_lcr_obu_with_rep_info(0, 5, 16, 8, None, Some((0, 0, 0, 0)),),
-            seq_header_rep_obu(0, REP_16X8),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        assert_err_msg(
-            &validate(&data),
-            "lcr/rep-info-mismatch",
-            "lcr_cropping_window_present_flag",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            local_lcr_obu_with_rep_info(0, 5, 16, 8, None, Some((1, 0, 0, 0)),),
-            seq_header_rep_obu(0, REP_16X8),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        let report = validate(&data);
-        assert_err_msg(
-            &report,
-            "lcr/rep-info-mismatch",
-            "lcr_cropping_window_present_flag",
-        );
-        assert_err_msg(
-            &report,
-            "lcr/rep-info-mismatch",
-            "lcr_cropping_win_left_offset",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            local_lcr_obu_with_rep_info(0, 5, 16, 8, None, Some((1, 2, 9, 4)),),
-            seq_header_rep_obu(
-                0,
-                SeqRep {
-                    cropping: Some((1, 2, 3, 4)),
-                    ..REP_16X8
-                }
-            ),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        assert_err_msg(
-            &validate(&data),
-            "lcr/rep-info-mismatch",
-            "lcr_cropping_win_top_offset",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            local_lcr_obu_with_rep_info(0, 5, 16, 8, Some((0, 0)), Some((1, 2, 3, 4)),),
-            seq_header_rep_obu(
-                0,
-                SeqRep {
-                    cropping: Some((1, 2, 3, 4)),
-                    ..REP_16X8
-                }
-            ),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        assert_no_err(&validate(&data), "lcr/rep-info-mismatch");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            local_lcr_obu_with_rep_info(0, 5, 16, 8, None, None),
-            seq_header_rep_obu(
-                0,
-                SeqRep {
-                    chroma_format_idc: 2,
-                    bit_depth_idc: 1,
-                    ..REP_16X8
-                }
-            ),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        assert_no_err(&validate(&data), "lcr/rep-info-mismatch");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            local_lcr_obu(0, 0, 5, None),
-            seq_header_rep_obu(0, REP_16X8),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        assert_no_err(&validate(&data), "lcr/rep-info-mismatch");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            global_lcr_obu_with_rep_info(5, 0, 1920, 8, None, None),
-            seq_header_rep_obu(0, REP_16X8),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        assert_err_msg(
-            &validate(&data),
-            "lcr/rep-info-mismatch",
-            "lcr_max_pic_width",
-        );
+    chk!(msg REP_RULE, "lcr_cropping_window_present_flag"; td(), local_lcr_obu_with_rep_info(0, 5, 16, 8, None, Some((0, 0, 0, 0))), &seq_base, &clk0);
+    let r = validate(&obus![
+        td(),
+        local_lcr_obu_with_rep_info(0, 5, 16, 8, None, Some((1, 0, 0, 0))),
+        &seq_base,
+        &clk0
+    ]);
+    assert_err_msg(&r, REP_RULE, "lcr_cropping_window_present_flag");
+    assert_err_msg(&r, REP_RULE, "lcr_cropping_win_left_offset");
+    chk!(msg REP_RULE, "lcr_cropping_win_top_offset"; td(), local_lcr_obu_with_rep_info(0, 5, 16, 8, None, Some((1, 2, 9, 4))), &seq_crop, &clk0);
+    chk!(msg REP_RULE, "lcr_max_pic_width"; td(), global_lcr_obu_with_rep_info(5, 0, 1920, 8, None, None), &seq_base, &clk0);
+    chk_cases! {
+        REP_RULE =>
+            [td(), local_lcr_obu_with_rep_info(0, 5, 16, 8, Some((0, 0)), Some((1, 2, 3, 4))), &seq_crop, &clk0] => false,
+            [td(), local_lcr_obu_with_rep_info(0, 5, 16, 8, None, None), seq_header_rep_obu(0, SeqRep { chroma_format_idc: 2, bit_depth_idc: 1, ..REP_16X8 }), &clk0] => false,
+            [td(), local_lcr_obu(0, 0, 5, None), &seq_base, &clk0] => false;
     }
 }
 
 #[test]
 fn lcr_rep_info_diagnostic_points_at_lcr_obu() {
-    let td = temporal_delimiter_obu();
-    let lcr = local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None);
-    let seq_start = (td.len() + lcr.len()) as u64;
-    let mut data = td;
-    data.extend(lcr);
-    data.extend(seq_header_rep_obu(0, REP_16X8));
-    data.extend(frame_obu_direct_seq_ref(CLK_HEADER, 0));
-    let report = validate(&data);
-    let offsets: Vec<_> = report
+    let prefix = obus![td(), local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None)];
+    let seq_start = prefix.len() as u64;
+    let r = validate(&obus![
+        prefix,
+        seq_header_rep_obu(0, REP_16X8),
+        frame_obu_direct_seq_ref(CLK_HEADER, 0)
+    ]);
+    let offs: Vec<_> = r
         .errors()
-        .filter(|d| d.rule_id == "lcr/rep-info-mismatch")
+        .filter(|d| d.rule_id == REP_RULE)
         .map(|d| d.byte_offset)
         .collect();
     assert!(
-        matches!(offsets.as_slice(), [Some(offset)] if offset.get() < seq_start),
-        "the diagnostic must point at the LCR OBU (before byte {seq_start}); report: {report}"
+        matches!(offs.as_slice(), [Some(o)] if o.get() < seq_start),
+        "{r}"
     );
 }
 
 #[test]
 fn lcr_rep_info_unconfirmed_activation_is_silent_then_fires_on_frame() {
-    let mut data = temporal_delimiter_obu();
-    data.extend(local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None));
-    data.extend(seq_header_rep_obu(
-        0,
-        SeqRep {
-            seq_lcr_id: 0,
-            ..REP_16X8
-        },
-    ));
-    data.extend(seq_header_rep_obu(
-        0,
-        SeqRep {
-            seq_header_id: 1,
-            ..REP_16X8
-        },
-    ));
-    assert_no_err(&validate(&data), "lcr/rep-info-mismatch");
+    let mut data = obus![
+        td(),
+        local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None),
+        seq_header_rep_obu(
+            0,
+            SeqRep {
+                seq_lcr_id: 0,
+                ..REP_16X8
+            }
+        ),
+        seq_header_rep_obu(
+            0,
+            SeqRep {
+                seq_header_id: 1,
+                ..REP_16X8
+            }
+        )
+    ];
+    check_ok(&data, REP_RULE);
     data.extend(frame_obu_direct_seq_ref(CLK_HEADER, 1));
-    assert_err(&validate(&data), "lcr/rep-info-mismatch");
+    check_err(&data, REP_RULE);
 }
 
 #[test]
 fn lcr_rep_info_redefinition_rechecks_affected_layer() {
-    let data = obus![
-        temporal_delimiter_obu(),
+    use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
+    let s = seq_header_rep_obu(0, REP_16X8);
+    chk!(cnt REP_RULE, 1; td(), local_lcr_obu_with_rep_info(0, 5, 16, 8, None, None), &s, local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None), &s, frame_obu_direct_seq_ref(CLK_HEADER, 0));
+    let r = validate(&obus![
+        td(),
         local_lcr_obu_with_rep_info(0, 5, 16, 8, None, None),
-        seq_header_rep_obu(0, REP_16X8),
-        local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None),
-        seq_header_rep_obu(0, REP_16X8),
-        frame_obu_direct_seq_ref(CLK_HEADER, 0)
-    ];
-    assert_err_count(&validate(&data), "lcr/rep-info-mismatch", 1);
-}
-
-#[test]
-fn lcr_rep_info_redefinition_changes_only_its_extended_layer() {
-    let data = obus![
-        temporal_delimiter_obu(),
-        local_lcr_obu_with_rep_info(0, 5, 16, 8, None, None),
-        seq_header_rep_obu(0, REP_16X8),
+        &s,
         local_lcr_obu_with_rep_info(1, 5, 16, 8, None, None),
         seq_header_rep_obu(1, REP_16X8),
-        temporal_delimiter_obu(),
+        td(),
         frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0),
         frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 0),
-        temporal_delimiter_obu(),
+        td(),
         seq_header_rep_obu(
             0,
             SeqRep {
                 width_minus_1: 7,
                 ..REP_16X8
-            },
+            }
         ),
         frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0)
+    ]);
+    assert_err_sec(&r, REP_RULE, "6.8.8");
+    assert_err_count(&r, REP_RULE, 1);
+    assert_err_msg(&r, REP_RULE, "extended layer 0");
+    let bad = obus![
+        td(),
+        local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None),
+        &s,
+        frame_obu_direct_seq_ref(CLK_HEADER, 0)
     ];
-    let report = validate(&data);
-    let mismatches: Vec<_> = report
-        .errors()
-        .filter(|d| {
-            d.rule_id == "lcr/rep-info-mismatch" && d.spec_section.as_deref() == Some("6.8.8")
-        })
-        .collect();
-    assert_eq!(mismatches.len(), 1, "{report}");
-    assert!(
-        mismatches[0].message.contains("extended layer 0"),
-        "{report}"
-    );
-}
-
-#[test]
-fn lcr_rep_info_batch_2() {
-    use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None),
-            seq_header_rep_obu(0, REP_16X8),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        assert!(
-            has_error(&validate(&data), "lcr/rep-info-mismatch"),
-            "the in-band rep-info mismatch must fire under Disabled"
-        );
-        let options = ext_hls_empty();
-        assert_no_err(&validate_opts(&data, &options), "lcr/rep-info-mismatch");
-
-        let options = ValidationOptions {
+    check_err(&bad, REP_RULE);
+    for opts in [
+        ext_hls_empty(),
+        ValidationOptions {
             external_hls: ExternalHlsMode::Provided(
                 ExternalHlsSet::new().with_operating_point_set(0, 3),
             ),
-        };
-        assert_no_err(&validate_opts(&data, &options), "lcr/rep-info-mismatch");
+        },
+    ] {
+        assert_no_err(&validate_opts(&bad, &opts), REP_RULE);
     }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(1, 1)),
-            annex_b_obu(0x04, &sequence_header_payload_mlayer_dep_cleared(1),),
-            local_ops_mlayer_obu(0, 0, 0b10, &[0b1]),
-            frame_obu_direct_seq_ref(CLK_HEADER, 1)
-        ];
-        assert_no_err(&validate(&data), "ops/mlayer-dependency-missing");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(1, 1)),
-            annex_b_obu(0x04, &sequence_header_payload_mlayer_dep_cleared(1),),
-            local_ops_mlayer_obu(0, 0, 0b10, &[0b1]),
-            frame_obu_direct_seq_ref(CLK_HEADER, 0)
-        ];
-        assert_err_count(&validate(&data), "ops/mlayer-dependency-missing", 1);
-    }
+    let ops_base = obus![
+        td(),
+        annex_b_obu(0x04, &sequence_header_payload(1, 1)),
+        annex_b_obu(0x04, &sequence_header_payload_mlayer_dep_cleared(1)),
+        local_ops_mlayer_obu(0, 0, 0b10, &[0b1])
+    ];
+    chk!(ok "ops/mlayer-dependency-missing"; &ops_base, frame_obu_direct_seq_ref(CLK_HEADER, 1));
+    chk!(cnt "ops/mlayer-dependency-missing", 1; &ops_base, frame_obu_direct_seq_ref(CLK_HEADER, 0));
 }
 
-pub(in crate::validator::tests) fn td_and_seq_header_mlayer_dependent() -> Vec<u8> {
+pub(crate) fn td_and_seq_header_mlayer_dependent() -> Vec<u8> {
     td_and_seq_header(0, 0, 1)
 }
 
 #[test]
 fn lcr_rep_info_cases_1() {
-    {
-        let data = obus![
-            td_and_seq_header_mlayer_dependent(),
-            frame_obu_direct_seq_ref_layer(10, 0, 1, 0, 0)
-        ];
-        let report = validate(&data);
-        assert_err_sec(
-            &report,
-            "frame-header/switch-or-ras-mlayer-dependency-not-self-contained",
-            "6.4.1",
-        );
-    }
-    {
-        let data = obus![
-            td_and_seq_header_mlayer_dependent(),
-            frame_obu_direct_seq_ref_layer(21, 0, 1, 0, 0)
-        ];
-        assert_err_sec(
-            &validate(&data),
-            "frame-header/switch-or-ras-mlayer-dependency-not-self-contained",
-            "6.4.1",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload_mlayer_dep_cleared(0),),
-            frame_obu_direct_seq_ref_layer(21, 0, 1, 0, 0)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "frame-header/switch-or-ras-mlayer-dependency-not-self-contained",
-        );
-    }
-    {
-        let data = obus![
-            td_and_seq_header_mlayer_dependent(),
-            frame_obu_direct_seq_ref_layer(10, 0, 0, 0, 0)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "frame-header/switch-or-ras-mlayer-dependency-not-self-contained",
-        );
-    }
+    let dep = td_and_seq_header_mlayer_dependent();
+    let rule = "frame-header/switch-or-ras-mlayer-dependency-not-self-contained";
+    chk!(sec rule, "6.4.1"; &dep, frame_obu_direct_seq_ref_layer(10, 0, 1, 0, 0));
+    chk!(sec rule, "6.4.1"; &dep, frame_obu_direct_seq_ref_layer(21, 0, 1, 0, 0));
+    chk!(ok rule; td(), annex_b_obu(0x04, &sequence_header_payload_mlayer_dep_cleared(0)), frame_obu_direct_seq_ref_layer(21, 0, 1, 0, 0));
+    chk!(ok rule; &dep, frame_obu_direct_seq_ref_layer(10, 0, 0, 0, 0));
 }
 
-pub(in crate::validator::tests) fn seq_header_payload_seqmaxcnt_one() -> Vec<u8> {
+pub(crate) fn seq_header_payload_seqmaxcnt_one() -> Vec<u8> {
     seq_header_payload_seqmaxcnt_one_id(0)
 }
-
-pub(in crate::validator::tests) fn seq_header_payload_seqmaxcnt_one_id(
-    seq_header_id: u32,
-) -> Vec<u8> {
-    let mut bits = Bits::default();
-    crate::validator::tests::fixtures::tbits! { bits; uvlc(seq_header_id), zeros(11), uvlc(0) }
-    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), zeros(6), f(1, 3), f(0, 1) }
-    crate::validator::tests::fixtures::tbits! { bits; bit(1), f(3, 4), f(3, 4), f(15, 4) }
-    crate::validator::tests::fixtures::tbits! { bits; f(7, 4), zeros(4) }
-    append_non_single_child_configs(&mut bits);
-    bits.into_bytes()
+pub(crate) fn seq_header_payload_seqmaxcnt_one_id(id: u32) -> Vec<u8> {
+    let mut b = Bits::default();
+    tbits! { b; uvlc(id), zeros(11), uvlc(0), uvlc(0), zeros(6), f(1, 3), f(0, 1), bit(1), f(3, 4), f(3, 4), f(15, 4), f(7, 4), zeros(4) }
+    append_non_single_child_configs(&mut b);
+    b.into_bytes()
 }
-
-pub(in crate::validator::tests) fn seq_header_payload_seqmaxcnt_two() -> Vec<u8> {
-    let mut bits = Bits::default();
-    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), zeros(11), uvlc(0), uvlc(0) }
-    crate::validator::tests::fixtures::tbits! { bits; zeros(6), f(2, 3) }
-    crate::validator::tests::fixtures::tbits! { bits; f(1, ceil_log2_u32(3)), bit(1), f(3, 4) }
-    crate::validator::tests::fixtures::tbits! { bits; f(3, 4), f(15, 4), f(7, 4), zeros(4) }
-    append_non_single_child_configs(&mut bits);
-    bits.into_bytes()
+pub(crate) fn seq_header_payload_seqmaxcnt_two() -> Vec<u8> {
+    let mut b = Bits::default();
+    tbits! { b; uvlc(0), zeros(11), uvlc(0), uvlc(0), zeros(6), f(2, 3), f(1, ceil_log2_u32(3)), bit(1), f(3, 4), f(3, 4), f(15, 4), f(7, 4), zeros(4) }
+    append_non_single_child_configs(&mut b);
+    b.into_bytes()
 }

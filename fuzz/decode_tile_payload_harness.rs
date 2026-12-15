@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Fuzzing-only harnesses for crate-private decoder frontiers.
-//!
-//! This module is compiled only with the `fuzzing` feature. It exposes compact primitive outcome data for the external `fuzz/` crate without making crate-private tile-payload implementation types part of the production API.
-//!
-//! Feature tracking: `CONF-TILE-PAYLOAD-DECODE-FUZZ`.
+//! Fuzzing-only harnesses for crate-private decoder frontiers (`CONF-TILE-PAYLOAD-DECODE-FUZZ`).
 
-use splot_core::headers::tile_group::{TileFraming, parse_tile_group_framing};
+use splot_core::headers::tile_group::parse_tile_group_framing;
 use splot_core::span::ByteOffset;
 use splot_core::types::ObuType;
 
@@ -16,12 +12,8 @@ use crate::bitstream::tile_payload::{
 };
 use crate::{DecodeLimitThreshold, DecodeLimits};
 
-const MI_COL_STARTS: [u32; 2] = [0, 16];
-const MI_ROW_STARTS: [u32; 2] = [0, 16];
-const GOOD_PAYLOAD_FLAG: u8 = 0b0000_0100;
-const MAX_TILE_PAYLOAD_BYTES: usize = 128;
-const MAX_GOOD_TILE_MUTATIONS: usize = 8;
-const GOOD_TILE_PAYLOAD: [u8; 2] = [0x12, 0xFB];
+const MI_STARTS: [u32; 2] = [0, 16];
+
 /// Outcome from one tile-payload fuzzing harness call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TilePayloadFuzzOutcome {
@@ -45,114 +37,57 @@ pub struct TilePayloadBoundaryFuzzOutcome {
 /// Runs one bounded tile-payload fuzzing case.
 #[must_use]
 pub fn run_tile_payload_decode_fuzz_case(data: &[u8]) -> TilePayloadFuzzOutcome {
-    let &[
-        flags,
-        payload_len_seed,
-        limit_seed,
-        detail_seed,
-        ref rest @ ..,
-    ] = data
-    else {
-        return typed_error();
+    let err = TilePayloadFuzzOutcome {
+        boundary: None,
+        typed_error: true,
     };
-    let payload_storage;
-    let payload = if flags & GOOD_PAYLOAD_FLAG == 0 {
-        let len = usize::from(payload_len_seed)
-            .min(MAX_TILE_PAYLOAD_BYTES)
-            .min(rest.len());
-        &rest[..len]
+    let &[flags, len_seed, lim_seed, det_seed, ref rest @ ..] = data else {
+        return err;
+    };
+    let mut good = [0x12u8, 0xFB];
+    let payload: &[u8] = if flags & 4 == 0 {
+        &rest[..usize::from(len_seed).min(128).min(rest.len())]
     } else {
-        payload_storage = mutated_good_tile_payload(detail_seed, rest);
-        payload_storage.as_slice()
+        for c in rest.chunks_exact(2).take(usize::from(det_seed).min(8)) {
+            good[usize::from(c[0]) % 2] = c[1];
+        }
+        &good
     };
-    let limits = fuzz_limits(limit_seed);
-    let tile_size_bytes = 1 + u32::from((flags >> 5) & 0b0000_0011);
-    let mode = (flags >> 3) & 0b0000_0011;
-    let (tg_start, tg_end, framing_is_bridge) = match mode {
-        0 => (0, 0, false),
-        1 => (0, 1, false),
-        2 => (1, 0, false),
-        _ => (0, 1, true),
-    };
-    let framing = parse_tile_group_framing(
-        payload,
-        tg_start,
-        tg_end,
-        tile_size_bytes,
-        framing_is_bridge,
+    let max = DecodeLimitThreshold::Max;
+    let limits = DecodeLimits::DEFAULT
+        .with_max_tile_payload_bytes(max(1 + u64::from(lim_seed & 0x7f)))
+        .with_max_tile_count(max(1 + u64::from((lim_seed >> 6) & 3)))
+        .with_max_tile_partition_steps(max(1 + u64::from(lim_seed & 0x3f)))
+        .with_max_luma_samples_per_frame(max(256));
+    let (s, e, br) =
+        [(0, 0, false), (0, 1, false), (1, 0, false), (0, 1, true)][usize::from((flags >> 3) & 3)];
+    let framing = parse_tile_group_framing(payload, s, e, 1 + u32::from((flags >> 5) & 3), br);
+    let obu_type = [ObuType::ClosedLoopKey, ObuType::RasFrame][usize::from(det_seed >> 7)];
+    let frame = TileFrameFacts::new(
+        obu_type,
+        det_seed & 0x40 == 0,
+        det_seed & 0x10 == 0,
+        255,
+        flags & 1 != 0,
     );
-    let frame = frame_facts(flags, detail_seed);
-    let grid = TileGridFacts::new(1, 1, &MI_COL_STARTS, &MI_ROW_STARTS);
+    let grid = TileGridFacts::new(1, 1, &MI_STARTS, &MI_STARTS);
     let input =
         TilePayloadBoundaryInput::new(payload, ByteOffset::new(128), &framing, grid, frame, limits);
-    let plan = match plan_tile_payload_boundary(&input) {
-        Ok(plan) => plan,
-        Err(error) => {
-            let _ = error.to_string();
-            return typed_error();
-        }
+    let Ok(plan) = plan_tile_payload_boundary(&input) else {
+        return err;
     };
-    let boundary = boundary_outcome(&plan, &framing.tiles);
+    let boundary = match (plan.work_units(), framing.tiles.as_slice()) {
+        ([u], [d]) => plan
+            .resolved_tile_bytes(u)
+            .map(|b| TilePayloadBoundaryFuzzOutcome {
+                tile_num: u.tile_num(),
+                tile_bytes_len: b.len(),
+                tile_size: d.tile_size,
+            }),
+        _ => None,
+    };
     TilePayloadFuzzOutcome {
         boundary,
         typed_error: false,
     }
-}
-
-fn typed_error() -> TilePayloadFuzzOutcome {
-    TilePayloadFuzzOutcome {
-        boundary: None,
-        typed_error: true,
-    }
-}
-
-fn mutated_good_tile_payload(detail_seed: u8, bytes: &[u8]) -> [u8; 2] {
-    let mut payload = GOOD_TILE_PAYLOAD;
-    let mutation_count = usize::from(detail_seed).min(MAX_GOOD_TILE_MUTATIONS);
-    for chunk in bytes.chunks_exact(2).take(mutation_count) {
-        let index = usize::from(chunk[0]) % payload.len();
-        payload[index] = chunk[1];
-    }
-    payload
-}
-
-fn fuzz_limits(seed: u8) -> DecodeLimits {
-    let max = DecodeLimitThreshold::Max;
-    let tile_payload_bytes = 1 + u64::from(seed & 0b0111_1111);
-    let tile_count = 1 + u64::from((seed >> 6) & 0b0000_0011);
-    let partition_steps = 1 + u64::from(seed & 0b0011_1111);
-    DecodeLimits::DEFAULT
-        .with_max_tile_payload_bytes(max(tile_payload_bytes))
-        .with_max_tile_count(max(tile_count))
-        .with_max_tile_partition_steps(max(partition_steps))
-        .with_max_luma_samples_per_frame(max(256))
-}
-
-fn frame_facts(flags: u8, detail_seed: u8) -> TileFrameFacts {
-    let obu_type = if detail_seed & 0b1000_0000 == 0 {
-        ObuType::ClosedLoopKey
-    } else {
-        ObuType::RasFrame
-    };
-    TileFrameFacts::new(
-        obu_type,
-        detail_seed & 0b0100_0000 == 0,
-        detail_seed & 0b0001_0000 == 0,
-        255,
-        flags & 0b0000_0001 != 0,
-    )
-}
-
-fn boundary_outcome(
-    plan: &crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>,
-    tiles: &[TileFraming],
-) -> Option<TilePayloadBoundaryFuzzOutcome> {
-    let ([unit], [declared]) = (plan.work_units(), tiles) else {
-        return None;
-    };
-    Some(TilePayloadBoundaryFuzzOutcome {
-        tile_num: unit.tile_num(),
-        tile_bytes_len: plan.resolved_tile_bytes(unit)?.len(),
-        tile_size: declared.tile_size,
-    })
 }

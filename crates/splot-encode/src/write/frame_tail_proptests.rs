@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+use super::*;
+use crate::write::test_bits::reader_at_zero;
+
+use splot_core::headers::frame::{parse_film_grain_config, parse_intra_tail, read_tx_mode};
+
+use proptest::prelude::*;
+fn pack(bits: &[bool]) -> Vec<u8> {
+    crate::write::test_bits::Bits::pack_padded(bits, 8)
+}
+prop_compose! {
+    fn arbitrary_input()(
+        coded_lossless in any::<bool>(),
+        film_grain_params_present in any::<bool>(),
+        single_picture_header_flag in any::<bool>(),
+        immediate_output_frame in any::<bool>(),
+        implicit_output_frame in any::<bool>(),
+    ) -> FrameTailInput {
+        FrameTailInput {
+            coded_lossless,
+            film_grain_params_present,
+            single_picture_header_flag,
+            immediate_output_frame,
+            implicit_output_frame,
+        }
+    }
+}
+fn arbitrary_film_grain() -> impl Strategy<Value = FilmGrainConfig> {
+    (any::<bool>(), 0u8..16, any::<u16>()).prop_map(|(apply_grain, fgm_id, grain_seed)| {
+        FilmGrainConfig {
+            apply_grain,
+            fgm_id: if apply_grain { Some(fgm_id) } else { None },
+            grain_seed: if apply_grain { Some(grain_seed) } else { None },
+        }
+    })
+}
+proptest! {
+    #[test]
+    fn tx_mode_round_trips(coded_lossless in any::<bool>(), bit in any::<bool>()) {
+        let packed = pack(&[bit]);
+        if let Ok(mode) = read_tx_mode(&mut reader_at_zero(&packed), coded_lossless) {
+            let mut writer = BitWriter::new();
+            write_tx_mode(&mut writer, mode, coded_lossless).unwrap();
+            let written = writer.into_bytes();
+            let reparsed = read_tx_mode(&mut reader_at_zero(&written), coded_lossless).unwrap();
+            prop_assert_eq!(reparsed, mode);
+        }
+    }
+    #[test]
+    fn film_grain_round_trips(
+        input in arbitrary_input(),
+        bits in proptest::collection::vec(any::<bool>(), 0..32),
+    ) {
+        let packed = pack(&bits);
+        if let Ok(fg) = parse_film_grain_config(&mut reader_at_zero(&packed), &input) {
+            let mut writer = BitWriter::new();
+            write_film_grain_config(&mut writer, &fg, &input).unwrap();
+            let written = writer.into_bytes();
+            let reparsed = parse_film_grain_config(&mut reader_at_zero(&written), &input).unwrap();
+            prop_assert_eq!(reparsed, fg);
+        }
+    }
+    #[test]
+    fn intra_tail_round_trips(
+        input in arbitrary_input(),
+        bits in proptest::collection::vec(any::<bool>(), 0..32),
+    ) {
+        let packed = pack(&bits);
+        if let Ok(tail) = parse_intra_tail(&mut reader_at_zero(&packed), &input) {
+            let mut writer = BitWriter::new();
+            write_intra_tail(&mut writer, &tail, &input).unwrap();
+            let written = writer.into_bytes();
+            let reparsed = parse_intra_tail(&mut reader_at_zero(&written), &input).unwrap();
+            prop_assert_eq!(reparsed, tail);
+        }
+    }
+    #[test]
+    fn film_grain_writer_never_panics_on_constructed_models(
+        input in arbitrary_input(),
+        fg in arbitrary_film_grain(),
+    ) {
+        let mut writer = BitWriter::new();
+        if write_film_grain_config(&mut writer, &fg, &input).is_err() {
+            prop_assert_eq!(writer.bit_len(), 0);
+        }
+    }
+}

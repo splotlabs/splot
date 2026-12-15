@@ -4,11 +4,11 @@
 //! Encoder-owned AV2 sequence, frame, multi-frame, and multistream header
 //! builders.
 
+use crate::write::{BitWriter, WriteError, write_annexb_obu};
 use splot_core::obu::ObuHeader;
 use splot_core::types::{
     EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
 };
-use splot_core::write::{BitWriter, WriteError, write_annexb_obu};
 
 mod bridge;
 mod inter_stream;

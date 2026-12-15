@@ -3,17 +3,20 @@
 
 //! Loop-restoration unit symbol reads for the partition walk.
 
-use super::lr_records::{
-    LrSourceBlockDerivation, LrUnitRestorationType, WienerNsLrUnitActivity, WienerNsLrUnitFilter,
-    ceil_unit_index, count_units_in_frame, record_active_wiener_ns_source_blocks_for_unit,
-};
 use core::ops::Range;
 
+use super::cdf::{TileCdfSelector as S, TileCdfSubset};
+use super::lr_records::{
+    LrSourceBlockDerivation, LrUnitRestorationType as R, WienerNsLrUnitActivity,
+    WienerNsLrUnitFilter, ceil_unit_index, count_units_in_frame,
+    record_active_wiener_ns_source_blocks_for_unit,
+};
 use super::{
     DecodeLimits, SymbolDecoder, TilePartitionBounds, TilePartitionCall, TilePartitionFrameFacts,
-    TilePartitionLoopRestorationPlaneTool, TilePartitionLoopRestorationState,
-    TilePartitionTraversalError, checked_add, checked_mul, checked_mul_shifted, checked_shl,
-    checked_sub, plane_range_for_tree_type,
+    TilePartitionLoopRestorationPlaneTool as LrTool, TilePartitionLoopRestorationState,
+    TilePartitionTraversalError as ErrKind, checked_add as cadd, checked_mul as cmul,
+    checked_mul_shifted as cmul_sh, checked_shl as cshl, checked_sub as csub,
+    plane_range_for_tree_type,
 };
 use crate::tile::block_context::plane_subsampling_idx;
 
@@ -24,69 +27,60 @@ pub(super) const WIENER_NS_CHROMA_COEFFS: usize = 18;
 const WIENER_NS_SHORT_COEFFS: usize = 6;
 const WIENER_NS_LUMA_SUBSETS: usize = 4;
 const WIENER_NS_CHROMA_SUBSETS: usize = 3;
+type Res<T> = Result<T, ErrKind>;
+type LrUnitSlot = (usize, usize, usize, LrTool);
+
+#[rustfmt::skip]
 const WIENER_NS_TAPS_K: [[u8; WIENER_NS_CHROMA_COEFFS]; 2] = [
     [6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
     [6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4],
 ];
+#[rustfmt::skip]
 const WIENER_NS_TAPS_MIN: [[i16; WIENER_NS_CHROMA_COEFFS]; 2] = [
-    [
-        -24, -24, -14, -14, -16, -16, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8,
-    ],
-    [
-        -24, -24, -14, -14, -16, -16, -16, -16, -16, -16, -8, -8, -8, -8, -8, -8, -8, -8,
-    ],
+    [-24, -24, -14, -14, -16, -16, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8],
+    [-24, -24, -14, -14, -16, -16, -16, -16, -16, -16, -8, -8, -8, -8, -8, -8, -8, -8],
 ];
-const WIENER_NS_TAPS_PRESENT: [[[bool; WIENER_NS_CHROMA_COEFFS]; WIENER_NS_LUMA_SUBSETS]; 2] = [
-    [
-        [
-            true, true, true, true, true, true, false, false, false, false, false, false, false,
-            false, false, false, false, false,
-        ],
-        [
-            true, true, false, false, false, false, true, true, true, true, true, true, false,
-            false, false, false, false, false,
-        ],
-        [
-            true, true, true, true, true, true, true, true, true, true, true, true, false, false,
-            false, false, false, false,
-        ],
-        [
-            true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, false, false,
-        ],
-    ],
-    [
-        [
-            true, true, true, true, true, true, false, false, false, false, false, false, false,
-            false, false, false, false, false,
-        ],
-        [
-            true, true, true, true, true, true, true, true, true, true, false, false, false, false,
-            false, false, false, false,
-        ],
-        [
-            true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true, true,
-        ],
-        [false; WIENER_NS_CHROMA_COEFFS],
-    ],
+const WIENER_NS_TAPS_MASK: [[u32; WIENER_NS_LUMA_SUBSETS]; 2] = [
+    [0x0003F, 0x00FC3, 0x00FFF, 0x0FFFF],
+    [0x0003F, 0x003FF, 0x3FFFF, 0],
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct WienerNsUnitFilterState {
-    pub(super) bank_size: [usize; 3],
-    bank_ptr: [usize; 3],
-    bank: [[[i16; WIENER_NS_CHROMA_COEFFS]; LR_BANK_SIZE]; 3],
+crate_getters! {
+    const fn ovf(coordinate: &'static str, base: usize, offset: usize) -> ErrKind => ErrKind::CoordinateOverflow { coordinate, base, offset };
+    const fn coeff_count(plane: usize) -> usize => if plane > 0 { WIENER_NS_CHROMA_COEFFS } else { WIENER_NS_LUMA_COEFFS };
+    fn read_lr_sym(cdfs: &mut TileCdfSubset, sel: S, symbols: &mut SymbolDecoder<'_>) -> Res<u8> => symbols.read_symbol_u16(cdfs.row_mut(sel)?).map(splot_core::symbol::Symbol::get).map_err(ErrKind::LoopRestorationSymbol);
+    fn read_switchable_lr_unit(plane: usize, cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>) -> Res<R> {
+        for (tool, rtype) in [R::None, R::PcWiener].into_iter().enumerate() {
+            if read_lr_sym(cdfs, S::FlexRestorationType { tool, plane }, symbols)? != 0 { return Ok(rtype); }
+        }
+        Ok(R::WienerNonsep)
+    }
+    fn inverse_recenter_finite_nonneg(n: usize, r: usize, v: usize) -> Res<usize> {
+        if n == 0 || r >= n || v >= n { return Err(ovf("wiener_ns_recenter", r, v)); }
+        if cmul("wiener_ns_recenter", r, 2)? <= n {
+            inverse_recenter_nonneg(r, v)
+        } else {
+            csub("wiener_ns_recenter", n - 1, inverse_recenter_nonneg(csub("wiener_ns_recenter", n - 1, r)?, v)?)
+        }
+    }
+    fn inverse_recenter_nonneg(r: usize, v: usize) -> Res<usize> => if v > cmul("wiener_ns_recenter", r, 2)? { Ok(v) } else if v & 1 == 0 { cadd("wiener_ns_recenter", v >> 1, r) } else { csub("wiener_ns_recenter", r, cadd("wiener_ns_recenter", v, 1)? >> 1) };
 }
 
+pub_structs! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(super) struct WienerNsUnitFilterState {
+        pub(super) bank_size: [usize; 3], bank_ptr: [usize; 3],
+        bank: [[[i16; WIENER_NS_CHROMA_COEFFS]; LR_BANK_SIZE]; 3],
+    }
+}
 impl Default for WienerNsUnitFilterState {
     fn default() -> Self {
         let mut bank = [[[0i16; WIENER_NS_CHROMA_COEFFS]; LR_BANK_SIZE]; 3];
         for (plane, plane_bank) in bank.iter_mut().enumerate() {
-            let plane_index = usize::from(plane > 0);
+            let pi = usize::from(plane > 0);
             for slot in plane_bank {
-                for (j, coeff) in slot.iter_mut().enumerate() {
-                    *coeff = wiener_ns_initial_tap_value(plane_index, j);
+                for (j, tap) in slot.iter_mut().enumerate() {
+                    *tap = WIENER_NS_TAPS_MIN[pi][j] + ((1i16 << WIENER_NS_TAPS_K[pi][j]) >> 1);
                 }
             }
         }
@@ -98,265 +92,209 @@ impl Default for WienerNsUnitFilterState {
     }
 }
 
-pub(super) fn read_loop_restoration_for_call(
+fn for_each_sb_lr_plane(
     frame: TilePartitionFrameFacts,
     call: TilePartitionCall,
-    tile_bounds: TilePartitionBounds,
-    cdfs: &mut super::cdf::TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    lr_activity: &mut WienerNsLrUnitActivity,
-    limits: DecodeLimits,
-) -> Result<(), TilePartitionTraversalError> {
-    if call.b_size != frame.sb_size {
-        return Ok(());
-    }
+    tb: TilePartitionBounds,
+    mut visit: impl FnMut(usize, LrTool, usize, bool, Range<usize>, Range<usize>) -> Res<()>,
+) -> Res<()> {
     let TilePartitionLoopRestorationState::Frame(lr) = frame.loop_restoration else {
         return Ok(());
     };
-    let w = call.b_size.num_4x4_wide();
-    let h = call.b_size.num_4x4_high();
-    let (plane_start, plane_end) = plane_range_for_tree_type(call.tree_type, frame.num_planes);
-    for plane in plane_start..plane_end.min(3) {
+    if call.b_size != frame.sb_size {
+        return Ok(());
+    }
+    let (w, h) = (call.b_size.num_4x4_wide(), call.b_size.num_4x4_high());
+    let (ps, pe) = plane_range_for_tree_type(call.tree_type, frame.num_planes);
+    for plane in ps..pe.min(3) {
         let tool = lr.plane_tool[plane];
-        if tool == TilePartitionLoopRestorationPlaneTool::None {
+        if tool == LrTool::None {
             continue;
         }
-        read_lr_units_for_plane(
+        let unit_size = lr.unit_size[plane];
+        let (rows, cols) = lr_unit_ranges(plane, unit_size, frame, call, tb, w, h)?;
+        visit(
             plane,
             tool,
-            lr.unit_size[plane],
+            unit_size,
             lr.frame_filters_on[plane],
-            frame,
-            call,
-            tile_bounds,
-            w,
-            h,
-            cdfs,
-            symbols,
-            lr_activity,
-            limits,
-        )
-        .map_err(|error| match error {
-            TilePartitionTraversalError::Symbol(source) => {
-                TilePartitionTraversalError::LoopRestorationSymbol(source)
-            }
-            error => error,
-        })?;
+            rows,
+            cols,
+        )?;
     }
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
-fn read_lr_units_for_plane(
-    plane: usize,
-    tool: TilePartitionLoopRestorationPlaneTool,
-    unit_size: usize,
-    frame_filters_on: bool,
+pub(super) fn read_loop_restoration_for_call(
     frame: TilePartitionFrameFacts,
     call: TilePartitionCall,
-    tile_bounds: TilePartitionBounds,
-    w: usize,
-    h: usize,
-    cdfs: &mut super::cdf::TileCdfSubset,
+    tb: TilePartitionBounds,
+    cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-    lr_activity: &mut WienerNsLrUnitActivity,
+    act: &mut WienerNsLrUnitActivity,
     limits: DecodeLimits,
-) -> Result<(), TilePartitionTraversalError> {
-    let (sub_x, sub_y) = plane_subsampling_idx(
-        plane,
-        usize::from(frame.subsampling_x),
-        usize::from(frame.subsampling_y),
-    );
-    let (rows, cols) = lr_unit_ranges(plane, unit_size, frame, call, tile_bounds, w, h)?;
-    for unit_row in rows {
-        for unit_col in cols.clone() {
-            let restoration_type = match tool {
-                TilePartitionLoopRestorationPlaneTool::None => LrUnitRestorationType::None,
-                TilePartitionLoopRestorationPlaneTool::WienerNs => read_wiener_ns_lr_unit(
-                    plane,
-                    frame_filters_on,
-                    unit_row,
-                    unit_col,
-                    cdfs,
-                    symbols,
-                    lr_activity,
-                    limits,
-                )?,
-                TilePartitionLoopRestorationPlaneTool::PcWiener => {
-                    read_pc_wiener_lr_unit(cdfs, symbols)?
+) -> Res<()> {
+    for_each_sb_lr_plane(
+        frame,
+        call,
+        tb,
+        |plane, tool, unit_size, filters_on, rows, cols| {
+            let (sub_x, sub_y) = plane_subsampling_idx(
+                plane,
+                frame.subsampling_x.into(),
+                frame.subsampling_y.into(),
+            );
+            for unit_row in rows {
+                for unit_col in cols.clone() {
+                    let rtype = match tool {
+                        LrTool::None => R::None,
+                        LrTool::WienerNs => {
+                            if read_lr_sym(cdfs, S::UseWienerNs, symbols)? != 0 {
+                                R::WienerNonsep
+                            } else {
+                                R::None
+                            }
+                        }
+                        LrTool::PcWiener => {
+                            if read_lr_sym(cdfs, S::UsePcWiener, symbols)? != 0 {
+                                R::PcWiener
+                            } else {
+                                R::None
+                            }
+                        }
+                        LrTool::Switchable => read_switchable_lr_unit(plane, cdfs, symbols)?,
+                    };
+                    if matches!(tool, LrTool::WienerNs | LrTool::Switchable)
+                        && rtype == R::WienerNonsep
+                        && !filters_on
+                    {
+                        let coeffs = read_wiener_ns_unit_filter(
+                            plane,
+                            cdfs,
+                            symbols,
+                            &mut act.unit_filter_state,
+                        )?;
+                        act.record_unit_filter(
+                            WienerNsLrUnitFilter {
+                                plane,
+                                unit_row,
+                                unit_col,
+                                coeff_count: coeff_count(plane),
+                                coeffs,
+                            },
+                            limits,
+                        )?;
+                    }
+                    if rtype.is_active() {
+                        let unit_filter_index = act
+                            .unit_filters
+                            .last()
+                            .filter(|f| {
+                                f.plane == plane && f.unit_row == unit_row && f.unit_col == unit_col
+                            })
+                            .map(|_| act.unit_filters.len() - 1);
+                        record_active_wiener_ns_source_blocks_for_unit(
+                            LrSourceBlockDerivation {
+                                restoration_type: rtype,
+                                plane,
+                                unit_size,
+                                unit_row,
+                                unit_col,
+                                unit_filter_index,
+                                frame,
+                                tile_bounds: tb,
+                                sub_x,
+                                sub_y,
+                            },
+                            limits,
+                            act,
+                        )?;
+                    }
                 }
-                TilePartitionLoopRestorationPlaneTool::Switchable => {
-                    read_switchable_lr_unit(plane, cdfs, symbols)?
-                }
-            };
-            if tool == TilePartitionLoopRestorationPlaneTool::Switchable
-                && restoration_type == LrUnitRestorationType::WienerNonsep
-                && !frame_filters_on
-            {
-                read_wiener_ns_unit_filter_for_unit(
-                    plane,
-                    unit_row,
-                    unit_col,
-                    cdfs,
-                    symbols,
-                    lr_activity,
-                    limits,
-                )?;
             }
-            if restoration_type.is_active() {
-                let unit_filter_index = lr_activity
-                    .unit_filters
-                    .last()
-                    .filter(|filter| {
-                        filter.plane == plane
-                            && filter.unit_row == unit_row
-                            && filter.unit_col == unit_col
-                    })
-                    .map(|_| lr_activity.unit_filters.len() - 1);
-                record_active_wiener_ns_source_blocks_for_unit(
-                    LrSourceBlockDerivation {
-                        restoration_type,
-                        plane,
-                        unit_size,
-                        unit_row,
-                        unit_col,
-                        unit_filter_index,
-                        frame,
-                        tile_bounds,
-                        sub_x,
-                        sub_y,
-                    },
-                    limits,
-                    lr_activity,
-                )?;
-            }
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
+    .map_err(|e| match e {
+        ErrKind::Symbol(s) => ErrKind::LoopRestorationSymbol(s),
+        e => e,
+    })
 }
 
-/// The frame unit rows and columns of `plane` that `read_lr` codes at superblock
-/// `call` of `w x h` 4x4 units (§ 5.20.10.4).
 #[inline]
 fn lr_unit_ranges(
     plane: usize,
     unit_size: usize,
     frame: TilePartitionFrameFacts,
     call: TilePartitionCall,
-    tile_bounds: TilePartitionBounds,
+    tb: TilePartitionBounds,
     w: usize,
     h: usize,
-) -> Result<(Range<usize>, Range<usize>), TilePartitionTraversalError> {
+) -> Res<(Range<usize>, Range<usize>)> {
     if unit_size == 0 {
-        return Err(
-            TilePartitionTraversalError::InvalidLoopRestorationUnitSize { plane, unit_size },
-        );
+        return Err(ErrKind::InvalidLoopRestorationUnitSize { plane, unit_size });
     }
-    let (sub_x, sub_y) = plane_subsampling_idx(
+    let (sx, sy) = plane_subsampling_idx(
         plane,
-        usize::from(frame.subsampling_x),
-        usize::from(frame.subsampling_y),
+        frame.subsampling_x.into(),
+        frame.subsampling_y.into(),
     );
-    let sample_step_x = MI_SIZE >> sub_x;
-    let sample_step_y = MI_SIZE >> sub_y;
-
-    let mi_cols = checked_sub(
-        "lr_mi_cols",
-        tile_bounds.mi_col_end,
-        tile_bounds.mi_col_start,
+    let (step_x, step_y) = (MI_SIZE >> sx, MI_SIZE >> sy);
+    let fcols = cmul_sh(
+        "lr_frame_cols",
+        csub("lr_mi_cols", tb.mi_col_end, tb.mi_col_start)?,
+        MI_SIZE,
+        sx,
     )?;
-    let mi_rows = checked_sub(
-        "lr_mi_rows",
-        tile_bounds.mi_row_end,
-        tile_bounds.mi_row_start,
+    let frows = cmul_sh(
+        "lr_frame_rows",
+        csub("lr_mi_rows", tb.mi_row_end, tb.mi_row_start)?,
+        MI_SIZE,
+        sy,
     )?;
-    let frame_cols = checked_mul_shifted("lr_frame_cols", mi_cols, MI_SIZE, sub_x)?;
-    let frame_rows = checked_mul_shifted("lr_frame_rows", mi_rows, MI_SIZE, sub_y)?;
-    let lr_row_offset =
-        checked_mul_shifted("lr_row_offset", tile_bounds.mi_row_start, MI_SIZE, sub_y)? / unit_size;
-    let lr_col_offset =
-        checked_mul_shifted("lr_col_offset", tile_bounds.mi_col_start, MI_SIZE, sub_x)? / unit_size;
-    let c = checked_sub("lr_c", call.c(), tile_bounds.mi_col_start)?;
-    let r = checked_sub("lr_r", call.r(), tile_bounds.mi_row_start)?;
-
-    let unit_rows = count_units_in_frame(unit_size, frame_rows)?;
-    let unit_cols = count_units_in_frame(unit_size, frame_cols)?;
-    let unit_row_start = ceil_unit_index(
-        checked_mul("lr_unit_row_start", r, sample_step_y)?,
-        unit_size,
-    )?;
-    let unit_col_start = ceil_unit_index(
-        checked_mul("lr_unit_col_start", c, sample_step_x)?,
-        unit_size,
-    )?;
-    let unit_row_end = unit_rows.min(ceil_unit_index(
-        checked_mul(
-            "lr_unit_row_end",
-            checked_add("lr_r_end", r, h)?,
-            sample_step_y,
-        )?,
+    let row_off = cmul_sh("lr_row_offset", tb.mi_row_start, MI_SIZE, sy)? / unit_size;
+    let col_off = cmul_sh("lr_col_offset", tb.mi_col_start, MI_SIZE, sx)? / unit_size;
+    let (col, row) = (
+        csub("lr_c", call.c(), tb.mi_col_start)?,
+        csub("lr_r", call.r(), tb.mi_row_start)?,
+    );
+    let (urows, ucols) = (
+        count_units_in_frame(unit_size, frows)?,
+        count_units_in_frame(unit_size, fcols)?,
+    );
+    let r0 = ceil_unit_index(cmul("lr_unit_row_start", row, step_y)?, unit_size)?;
+    let c0 = ceil_unit_index(cmul("lr_unit_col_start", col, step_x)?, unit_size)?;
+    let r1 = urows.min(ceil_unit_index(
+        cmul("lr_unit_row_end", cadd("lr_r_end", row, h)?, step_y)?,
         unit_size,
     )?);
-    let unit_col_end = unit_cols.min(ceil_unit_index(
-        checked_mul(
-            "lr_unit_col_end",
-            checked_add("lr_c_end", c, w)?,
-            sample_step_x,
-        )?,
+    let c1 = ucols.min(ceil_unit_index(
+        cmul("lr_unit_col_end", cadd("lr_c_end", col, w)?, step_x)?,
         unit_size,
     )?);
-
     Ok((
-        checked_add("lr_unit_row", unit_row_start, lr_row_offset)?
-            ..checked_add(
-                "lr_unit_row",
-                unit_row_end.max(unit_row_start),
-                lr_row_offset,
-            )?,
-        checked_add("lr_unit_col", unit_col_start, lr_col_offset)?
-            ..checked_add(
-                "lr_unit_col",
-                unit_col_end.max(unit_col_start),
-                lr_col_offset,
-            )?,
+        cadd("lr_unit_row", r0, row_off)?..cadd("lr_unit_row", r1.max(r0), row_off)?,
+        cadd("lr_unit_col", c0, col_off)?..cadd("lr_unit_col", c1.max(c0), col_off)?,
     ))
 }
 
-/// The restoration units `read_lr` codes at superblock root `call`, in syntax
-/// order, as `(plane, unit_row, unit_col, tool)` (§ 5.20.10.4).
+/// The restoration units `read_lr` codes at superblock root `call` (§ 5.20.10.4).
 pub fn superblock_lr_units(
     frame: TilePartitionFrameFacts,
     call: TilePartitionCall,
-    tile_bounds: TilePartitionBounds,
-) -> Result<Vec<LrUnitSlot>, TilePartitionTraversalError> {
+    tb: TilePartitionBounds,
+) -> Res<Vec<LrUnitSlot>> {
     let mut units = Vec::new();
-    let TilePartitionLoopRestorationState::Frame(lr) = frame.loop_restoration else {
-        return Ok(units);
-    };
-    if call.b_size != frame.sb_size {
-        return Ok(units);
-    }
-    let w = call.b_size.num_4x4_wide();
-    let h = call.b_size.num_4x4_high();
-    let (plane_start, plane_end) = plane_range_for_tree_type(call.tree_type, frame.num_planes);
-    for plane in plane_start..plane_end.min(3) {
-        let tool = lr.plane_tool[plane];
-        if tool == TilePartitionLoopRestorationPlaneTool::None {
-            continue;
-        }
-        let (rows, cols) =
-            lr_unit_ranges(plane, lr.unit_size[plane], frame, call, tile_bounds, w, h)?;
+    for_each_sb_lr_plane(frame, call, tb, |plane, tool, _, _, rows, cols| {
         for row in rows {
             units.extend(cols.clone().map(|col| (plane, row, col, tool)));
         }
-    }
+        Ok(())
+    })?;
     Ok(units)
 }
 
-/// One `read_lr_unit` call: `(plane, unit_row, unit_col, FrameRestorationType tool)`.
-type LrUnitSlot = (usize, usize, usize, TilePartitionLoopRestorationPlaneTool);
-
-/// The source blocks the walk records for an active `RESTORE_PC_WIENER` unit.
+/// Source blocks recorded for an active `RESTORE_PC_WIENER` unit.
 #[inline]
 pub fn pc_wiener_unit_source_blocks(
     frame: TilePartitionFrameFacts,
@@ -364,19 +302,19 @@ pub fn pc_wiener_unit_source_blocks(
     plane: usize,
     unit_row: usize,
     unit_col: usize,
-) -> Result<Vec<super::WienerNsLrSourceBlock>, TilePartitionTraversalError> {
+) -> Res<Vec<super::WienerNsLrSourceBlock>> {
     let TilePartitionLoopRestorationState::Frame(lr) = frame.loop_restoration else {
         return Ok(Vec::new());
     };
     let (sub_x, sub_y) = plane_subsampling_idx(
         plane,
-        usize::from(frame.subsampling_x),
-        usize::from(frame.subsampling_y),
+        frame.subsampling_x.into(),
+        frame.subsampling_y.into(),
     );
-    let mut activity = WienerNsLrUnitActivity::default();
+    let mut act = WienerNsLrUnitActivity::default();
     record_active_wiener_ns_source_blocks_for_unit(
         LrSourceBlockDerivation {
-            restoration_type: LrUnitRestorationType::PcWiener,
+            restoration_type: R::PcWiener,
             plane,
             unit_size: lr.unit_size[plane.min(2)],
             unit_row,
@@ -388,278 +326,113 @@ pub fn pc_wiener_unit_source_blocks(
             sub_y,
         },
         DecodeLimits::default(),
-        &mut activity,
+        &mut act,
     )?;
-    Ok(activity.active_source_blocks)
-}
-
-fn read_lr_symbol(
-    cdfs: &mut super::cdf::TileCdfSubset,
-    selector: super::cdf::TileCdfSelector,
-    symbols: &mut SymbolDecoder<'_>,
-) -> Result<u8, TilePartitionTraversalError> {
-    let row = cdfs.row_mut(selector)?;
-    symbols
-        .read_symbol_u16(row)
-        .map(splot_core::symbol::Symbol::get)
-        .map_err(TilePartitionTraversalError::LoopRestorationSymbol)
-}
-
-fn read_pc_wiener_lr_unit(
-    cdfs: &mut super::cdf::TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-) -> Result<LrUnitRestorationType, TilePartitionTraversalError> {
-    let use_pc_wiener =
-        read_lr_symbol(cdfs, super::cdf::TileCdfSelector::UsePcWiener, symbols)? != 0;
-    let restoration_type = if use_pc_wiener {
-        LrUnitRestorationType::PcWiener
-    } else {
-        LrUnitRestorationType::None
-    };
-    Ok(restoration_type)
-}
-
-fn read_switchable_lr_unit(
-    plane: usize,
-    cdfs: &mut super::cdf::TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-) -> Result<LrUnitRestorationType, TilePartitionTraversalError> {
-    for (tool, restoration_type) in [LrUnitRestorationType::None, LrUnitRestorationType::PcWiener]
-        .into_iter()
-        .enumerate()
-    {
-        let found = read_lr_symbol(
-            cdfs,
-            super::cdf::TileCdfSelector::FlexRestorationType { tool, plane },
-            symbols,
-        )? != 0;
-        if found {
-            return Ok(restoration_type);
-        }
-    }
-    Ok(LrUnitRestorationType::WienerNonsep)
-}
-
-#[expect(clippy::too_many_arguments)]
-fn read_wiener_ns_lr_unit(
-    plane: usize,
-    frame_filters_on: bool,
-    unit_row: usize,
-    unit_col: usize,
-    cdfs: &mut super::cdf::TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    lr_activity: &mut WienerNsLrUnitActivity,
-    limits: DecodeLimits,
-) -> Result<LrUnitRestorationType, TilePartitionTraversalError> {
-    let use_wiener_ns =
-        read_lr_symbol(cdfs, super::cdf::TileCdfSelector::UseWienerNs, symbols)? != 0;
-    let restoration_type = if use_wiener_ns {
-        LrUnitRestorationType::WienerNonsep
-    } else {
-        LrUnitRestorationType::None
-    };
-    if use_wiener_ns && !frame_filters_on {
-        read_wiener_ns_unit_filter_for_unit(
-            plane,
-            unit_row,
-            unit_col,
-            cdfs,
-            symbols,
-            lr_activity,
-            limits,
-        )?;
-    }
-    Ok(restoration_type)
-}
-
-fn read_wiener_ns_unit_filter_for_unit(
-    plane: usize,
-    unit_row: usize,
-    unit_col: usize,
-    cdfs: &mut super::cdf::TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    lr_activity: &mut WienerNsLrUnitActivity,
-    limits: DecodeLimits,
-) -> Result<(), TilePartitionTraversalError> {
-    let filter =
-        read_wiener_ns_unit_filter(plane, cdfs, symbols, &mut lr_activity.unit_filter_state)?;
-    lr_activity.record_unit_filter(
-        WienerNsLrUnitFilter {
-            plane,
-            unit_row,
-            unit_col,
-            coeff_count: wiener_ns_coeff_count(plane),
-            coeffs: filter,
-        },
-        limits,
-    )
+    Ok(act.active_source_blocks)
 }
 
 pub(super) fn read_wiener_ns_unit_filter(
     plane: usize,
-    cdfs: &mut super::cdf::TileCdfSubset,
+    cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     state: &mut WienerNsUnitFilterState,
-) -> Result<[i16; WIENER_NS_CHROMA_COEFFS], TilePartitionTraversalError> {
-    let merged = symbols.read_literal(1)? != 0;
-    let previous_bank_size = state.bank_size[plane];
-    let mut ref_from_last = 0usize;
-    while ref_from_last < previous_bank_size.saturating_sub(1) {
-        let use_bank = symbols.read_literal(1)? != 0;
-        if use_bank {
-            break;
-        }
-        ref_from_last = checked_add("wiener_ns_bank_ref", ref_from_last, 1)?;
+) -> Res<[i16; WIENER_NS_CHROMA_COEFFS]> {
+    let (merged, mut ref_last) = (symbols.read_literal(1)? != 0, 0usize);
+    while ref_last < state.bank_size[plane].saturating_sub(1) && symbols.read_literal(1)? == 0 {
+        ref_last = cadd("wiener_ns_bank_ref", ref_last, 1)?;
     }
     if merged {
         if state.bank_size[plane] == 0 {
             let coeffs = state.bank[plane][0];
-            add_wiener_ns_unit_filter_to_bank(state, plane, coeffs)?;
+            add_filter_to_bank(state, plane, coeffs)?;
             return Ok(coeffs);
         }
-        let ref_index = wiener_ns_bank_ref_index(state, plane, ref_from_last)?;
-        return Ok(state.bank[plane][ref_index]);
+        return Ok(state.bank[plane][bank_ref_index(state, plane, ref_last)?]);
     }
-
-    let ref_index = wiener_ns_bank_ref_index(state, plane, ref_from_last)?;
-    let ref_coeffs = state.bank[plane][ref_index];
-    let subset = read_wiener_ns_subset_symbol(plane, cdfs, symbols)?;
-    let wiener_ns_uv_sym = if plane > 0 && subset > 0 {
-        read_lr_symbol(cdfs, super::cdf::TileCdfSelector::WienerNsUvSym, symbols)? != 0
-    } else {
-        false
-    };
-
-    let plane_index = usize::from(plane > 0);
-    let n_coeffs = wiener_ns_coeff_count(plane);
-    let mut coeffs = [0i16; WIENER_NS_CHROMA_COEFFS];
-    let mut j = 0usize;
-    while j < n_coeffs {
-        if WIENER_NS_TAPS_PRESENT[plane_index][subset][j] {
-            let min = WIENER_NS_TAPS_MIN[plane_index][j];
-            let Some(ref_symb) = ref_coeffs[j].checked_sub(min) else {
-                return Err(TilePartitionTraversalError::CoordinateUnderflow {
-                    coordinate: "wiener_ns_ref_symb",
-                    base: ref_coeffs[j] as usize,
-                    offset: min.unsigned_abs() as usize,
-                });
-            };
-            let decoded = read_wiener_ns_4part_wref(
-                WIENER_NS_TAPS_K[plane_index][j],
-                usize::try_from(ref_symb).map_err(|_| {
-                    TilePartitionTraversalError::CoordinateOverflow {
-                        coordinate: "wiener_ns_ref_symb",
-                        base: ref_symb as usize,
-                        offset: 0,
-                    }
-                })?,
-                cdfs,
-                symbols,
-            )?;
-            let value = i32::try_from(decoded).map_err(|_| {
-                TilePartitionTraversalError::CoordinateOverflow {
-                    coordinate: "wiener_ns_coeff",
-                    base: decoded,
-                    offset: 0,
-                }
-            })? + i32::from(min);
-            coeffs[j] = i16::try_from(value).map_err(|_| {
-                TilePartitionTraversalError::CoordinateOverflow {
-                    coordinate: "wiener_ns_coeff",
-                    base: decoded,
-                    offset: min.unsigned_abs() as usize,
-                }
-            })?;
-        }
-        if plane > 0 && j >= WIENER_NS_SHORT_COEFFS && wiener_ns_uv_sym {
-            let next_j = checked_add("wiener_ns_coeff_index", j, 1)?;
-            if next_j < n_coeffs {
-                coeffs[next_j] = coeffs[j];
-            }
-            j = checked_add("wiener_ns_coeff_index", j, 2)?;
-        } else {
-            j = checked_add("wiener_ns_coeff_index", j, 1)?;
-        }
-    }
-    add_wiener_ns_unit_filter_to_bank(state, plane, coeffs)?;
-    Ok(coeffs)
-}
-
-fn read_wiener_ns_subset_symbol(
-    plane: usize,
-    cdfs: &mut super::cdf::TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-) -> Result<usize, TilePartitionTraversalError> {
-    let num_subsets = if plane > 0 {
+    let ref_coeffs = state.bank[plane][bank_ref_index(state, plane, ref_last)?];
+    let limit = if plane > 0 {
         WIENER_NS_CHROMA_SUBSETS
     } else {
         WIENER_NS_LUMA_SUBSETS
-    };
+    } - 1;
     let mut subset = 0usize;
-    while subset < num_subsets.saturating_sub(1) {
-        let wiener_ns_length = read_lr_symbol(
+    while subset < limit
+        && read_lr_sym(
             cdfs,
-            super::cdf::TileCdfSelector::WienerNsLength {
+            S::WienerNsLength {
                 plane_ctx: plane.min(1),
             },
             symbols,
-        )?;
-        if wiener_ns_length == 0 {
-            break;
+        )? != 0
+    {
+        subset = cadd("wiener_ns_subset", subset, 1)?;
+    }
+    let uv_sym = plane > 0 && subset > 0 && read_lr_sym(cdfs, S::WienerNsUvSym, symbols)? != 0;
+    let (pi, n_coeffs) = (usize::from(plane > 0), coeff_count(plane));
+    let (mut coeffs, mut j) = ([0i16; WIENER_NS_CHROMA_COEFFS], 0usize);
+    while j < n_coeffs {
+        if (WIENER_NS_TAPS_MASK[pi][subset] >> j) & 1 != 0 {
+            let min = WIENER_NS_TAPS_MIN[pi][j];
+            let ref_s = ref_coeffs[j]
+                .checked_sub(min)
+                .ok_or(ErrKind::CoordinateUnderflow {
+                    coordinate: "wiener_ns_ref_symb",
+                    base: ref_coeffs[j] as usize,
+                    offset: min.unsigned_abs() as usize,
+                })?;
+            let ref_u =
+                usize::try_from(ref_s).map_err(|_| ovf("wiener_ns_ref_symb", ref_s as usize, 0))?;
+            let dec = read_wiener_ns_4part_wref(WIENER_NS_TAPS_K[pi][j], ref_u, cdfs, symbols)?;
+            let val =
+                i32::try_from(dec).map_err(|_| ovf("wiener_ns_coeff", dec, 0))? + i32::from(min);
+            coeffs[j] = i16::try_from(val)
+                .map_err(|_| ovf("wiener_ns_coeff", dec, min.unsigned_abs() as usize))?;
         }
-        subset = checked_add("wiener_ns_subset", subset, 1)?;
+        if plane > 0 && j >= WIENER_NS_SHORT_COEFFS && uv_sym {
+            let nj = cadd("wiener_ns_coeff_index", j, 1)?;
+            if nj < n_coeffs {
+                coeffs[nj] = coeffs[j];
+            }
+            j = cadd("wiener_ns_coeff_index", j, 2)?;
+        } else {
+            j = cadd("wiener_ns_coeff_index", j, 1)?;
+        }
     }
-    Ok(subset)
+    add_filter_to_bank(state, plane, coeffs)?;
+    Ok(coeffs)
 }
 
-const fn wiener_ns_coeff_count(plane: usize) -> usize {
-    if plane > 0 {
-        WIENER_NS_CHROMA_COEFFS
-    } else {
-        WIENER_NS_LUMA_COEFFS
-    }
-}
-
-const fn wiener_ns_initial_tap_value(plane_index: usize, j: usize) -> i16 {
-    WIENER_NS_TAPS_MIN[plane_index][j] + ((1i16 << WIENER_NS_TAPS_K[plane_index][j]) >> 1)
-}
-
-fn wiener_ns_bank_ref_index(
-    state: &WienerNsUnitFilterState,
-    plane: usize,
-    ref_from_last: usize,
-) -> Result<usize, TilePartitionTraversalError> {
-    let bank_size = state.bank_size[plane];
-    if bank_size == 0 {
+fn bank_ref_index(state: &WienerNsUnitFilterState, plane: usize, ref_last: usize) -> Res<usize> {
+    let sz = state.bank_size[plane];
+    if sz == 0 {
         return Ok(0);
     }
-    if ref_from_last >= bank_size {
-        return Err(TilePartitionTraversalError::CoordinateOverflow {
-            coordinate: "wiener_ns_bank_ref",
-            base: ref_from_last,
-            offset: bank_size,
-        });
+    if ref_last >= sz {
+        return Err(ovf("wiener_ns_bank_ref", ref_last, sz));
     }
     let ptr = state.bank_ptr[plane];
-    if ptr < ref_from_last {
-        checked_add("wiener_ns_bank_ref_index", ptr, LR_BANK_SIZE)
-            .and_then(|base| checked_sub("wiener_ns_bank_ref_index", base, ref_from_last))
+    if ptr < ref_last {
+        csub(
+            "wiener_ns_bank_ref_index",
+            cadd("wiener_ns_bank_ref_index", ptr, LR_BANK_SIZE)?,
+            ref_last,
+        )
     } else {
-        checked_sub("wiener_ns_bank_ref_index", ptr, ref_from_last)
+        csub("wiener_ns_bank_ref_index", ptr, ref_last)
     }
 }
 
-fn add_wiener_ns_unit_filter_to_bank(
+fn add_filter_to_bank(
     state: &mut WienerNsUnitFilterState,
     plane: usize,
     coeffs: [i16; WIENER_NS_CHROMA_COEFFS],
-) -> Result<(), TilePartitionTraversalError> {
+) -> Res<()> {
     if state.bank_size[plane] < LR_BANK_SIZE {
         state.bank_ptr[plane] = state.bank_size[plane];
-        state.bank_size[plane] = checked_add("wiener_ns_bank_size", state.bank_size[plane], 1)?;
+        state.bank_size[plane] = cadd("wiener_ns_bank_size", state.bank_size[plane], 1)?;
     } else {
         state.bank_ptr[plane] =
-            checked_add("wiener_ns_bank_ptr", state.bank_ptr[plane], 1)? % LR_BANK_SIZE;
+            cadd("wiener_ns_bank_ptr", state.bank_ptr[plane], 1)? % LR_BANK_SIZE;
     }
     state.bank[plane][state.bank_ptr[plane]] = coeffs;
     Ok(())
@@ -668,87 +441,27 @@ fn add_wiener_ns_unit_filter_to_bank(
 fn read_wiener_ns_4part_wref(
     k: u8,
     ref_symb: usize,
-    cdfs: &mut super::cdf::TileCdfSubset,
+    cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-) -> Result<usize, TilePartitionTraversalError> {
-    let wiener_ns_base = usize::from(read_lr_symbol(
-        cdfs,
-        super::cdf::TileCdfSelector::WienerNsBase,
-        symbols,
-    )?);
-    let nsymb_bits = usize::from(k);
-    let part_bits = [
-        checked_sub("wiener_ns_4part_bits", nsymb_bits, 3)?,
-        checked_sub("wiener_ns_4part_bits", nsymb_bits, 3)?,
-        checked_sub("wiener_ns_4part_bits", nsymb_bits, 2)?,
-        checked_sub("wiener_ns_4part_bits", nsymb_bits, 1)?,
-    ];
-    let part_offsets = [
-        0usize,
-        checked_shl("wiener_ns_4part_offset", 1, part_bits[0])?,
-        checked_shl("wiener_ns_4part_offset", 1, part_bits[2])?,
-        checked_shl("wiener_ns_4part_offset", 1, part_bits[3])?,
-    ];
-    let (Some(&bits), Some(&offset)) = (
-        part_bits.get(wiener_ns_base),
-        part_offsets.get(wiener_ns_base),
-    ) else {
-        return Err(TilePartitionTraversalError::CoordinateOverflow {
-            coordinate: "wiener_ns_4part_part",
-            base: wiener_ns_base,
-            offset: 0,
-        });
+) -> Res<usize> {
+    let (base, nbits) = (
+        usize::from(read_lr_sym(cdfs, S::WienerNsBase, symbols)?),
+        usize::from(k),
+    );
+    let b0 = csub("wiener_ns_4part_bits", nbits, 3)?;
+    let (bits, off) = match base {
+        0 => (b0, 0),
+        1 => (b0, cshl("wiener_ns_4part_offset", 1, b0)?),
+        2 => (nbits - 2, cshl("wiener_ns_4part_offset", 1, nbits - 2)?),
+        3 => (nbits - 1, cshl("wiener_ns_4part_offset", 1, nbits - 1)?),
+        _ => return Err(ovf("wiener_ns_4part_part", base, 0)),
     };
-    let bits =
-        u32::try_from(bits).map_err(|_| TilePartitionTraversalError::CoordinateOverflow {
-            coordinate: "wiener_ns_4part_bits",
-            base: usize::from(k),
-            offset: 0,
-        })?;
-    let literal = usize::try_from(symbols.read_literal(bits)?).map_err(|_| {
-        TilePartitionTraversalError::CoordinateOverflow {
-            coordinate: "wiener_ns_4part_literal",
-            base: usize::from(k),
-            offset: 0,
-        }
-    })?;
-    let symbol = checked_add("wiener_ns_4part_symbol", literal, offset)?;
-    let n = checked_shl("wiener_ns_4part_range", 1, nsymb_bits)?;
-    inverse_recenter_finite_nonneg(n, ref_symb, symbol)
-}
-
-fn inverse_recenter_finite_nonneg(
-    n: usize,
-    r: usize,
-    v: usize,
-) -> Result<usize, TilePartitionTraversalError> {
-    if n == 0 || r >= n || v >= n {
-        return Err(TilePartitionTraversalError::CoordinateOverflow {
-            coordinate: "wiener_ns_recenter",
-            base: r,
-            offset: v,
-        });
-    }
-    if checked_mul("wiener_ns_recenter", r, 2)? <= n {
-        inverse_recenter_nonneg(r, v)
-    } else {
-        let mirrored_r = checked_sub("wiener_ns_recenter", n - 1, r)?;
-        let mirrored = inverse_recenter_nonneg(mirrored_r, v)?;
-        checked_sub("wiener_ns_recenter", n - 1, mirrored)
-    }
-}
-
-fn inverse_recenter_nonneg(r: usize, v: usize) -> Result<usize, TilePartitionTraversalError> {
-    if v > checked_mul("wiener_ns_recenter", r, 2)? {
-        return Ok(v);
-    }
-    if v & 1 == 0 {
-        checked_add("wiener_ns_recenter", v >> 1, r)
-    } else {
-        checked_sub(
-            "wiener_ns_recenter",
-            r,
-            checked_add("wiener_ns_recenter", v, 1)? >> 1,
-        )
-    }
+    let bits = u32::try_from(bits).map_err(|_| ovf("wiener_ns_4part_bits", nbits, 0))?;
+    let lit = usize::try_from(symbols.read_literal(bits)?)
+        .map_err(|_| ovf("wiener_ns_4part_literal", nbits, 0))?;
+    inverse_recenter_finite_nonneg(
+        cshl("wiener_ns_4part_range", 1, nbits)?,
+        ref_symb,
+        cadd("wiener_ns_4part_symbol", lit, off)?,
+    )
 }

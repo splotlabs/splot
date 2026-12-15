@@ -11,11 +11,11 @@ use splot_recon::{DpcmDirection, dpcm_direction};
 
 use super::cdf::block_context::{
     IntraJointMode, IntraModeStateError, IntraYMode, MODE_INDEX_COUNT, ModeIndex, MrlSelection,
-    SupportedChromaMode, YModeEscapeResult, reconstruct_y_mode_top_left,
-    reconstruct_y_mode_with_neighbours, resolve_chroma_mode, uv_mode_ctx,
+    SupportedChromaMode, reconstruct_y_mode_top_left, reconstruct_y_mode_with_neighbours,
+    resolve_chroma_mode, uv_mode_ctx,
 };
 use super::cdf::block_read::BlockSymbolTraceReadError;
-use super::cdf::{TileCdfSelector, TileCdfSubset};
+use super::cdf::{TileCdfSelector as S, TileCdfSubset};
 use super::intra_joint_modes::{IntraNeighbours, LumaPalette, PALETTE_MAX_SIZE};
 use super::mi_size_state::TileMiSizeState;
 use super::{DecodeTileWorkUnit, partition_size::BlockSize};
@@ -27,41 +27,10 @@ pub const UV_MODE_IDX_BITS: u32 = 3;
 pub const Y_SECOND_MODE_BITS: u32 = 4;
 pub const FIRST_MODE_COUNT: usize = 13;
 pub const SECOND_MODE_COUNT: usize = 16;
-
-const Y_MODE_SET_REASON: &str = "intra_y_mode_set";
-const USE_DPCM_Y_REASON: &str = "intra_use_dpcm_y";
-const DPCM_MODE_Y_REASON: &str = "intra_dpcm_mode_y";
-const USE_DPCM_UV_REASON: &str = "intra_use_dpcm_uv";
-const DPCM_MODE_UV_REASON: &str = "intra_dpcm_mode_uv";
 const DPCM_VERTICAL_UV_MODE: u8 = 1;
 const DPCM_HORIZONTAL_UV_MODE: u8 = 2;
 pub const DPCM_VERTICAL_JOINT_MODE: usize = 22;
 pub const DPCM_HORIZONTAL_JOINT_MODE: usize = 50;
-const Y_MODE_INDEX_REASON: &str = "intra_y_mode_index";
-const Y_MODE_OFFSET_REASON: &str = "intra_y_mode_offset";
-const Y_SECOND_MODE_REASON: &str = "intra_y_second_mode";
-const UV_MODE_REASON: &str = "intra_uv_mode";
-const UV_MODE_IDX_REASON: &str = "intra_uv_mode_idx";
-const IS_CFL_REASON: &str = "intra_is_cfl";
-const CFL_INDEX_REASON: &str = "intra_cfl_index";
-const CFL_SIGN_REASON: &str = "intra_cfl_alpha_signs";
-const CFL_ALPHA_U_REASON: &str = "intra_cfl_alpha_u";
-const CFL_ALPHA_V_REASON: &str = "intra_cfl_alpha_v";
-const CFL_MHCCP_REASON: &str = "intra_cfl_mhccp";
-const CFL_MH_DIR_REASON: &str = "intra_cfl_mh_dir";
-const FSC_MODE_REASON: &str = "intra_fsc_mode";
-const MRL_INDEX_REASON: &str = "intra_mrl_index";
-const MRL_SEC_INDEX_REASON: &str = "intra_mrl_sec_index";
-const USE_DIP_REASON: &str = "intra_use_dip";
-const DIP_TRANSPOSE_REASON: &str = "intra_dip_transpose";
-const DIP_MODE_REASON: &str = "intra_dip_mode";
-const PALETTE_Y_MODE_REASON: &str = "intra_palette_y_mode";
-const PALETTE_Y_SIZE_REASON: &str = "intra_palette_y_size";
-const PALETTE_CACHE_REASON: &str = "intra_palette_color_cache";
-const PALETTE_COLOR_REASON: &str = "intra_palette_color";
-const PALETTE_EXTRA_BITS_REASON: &str = "intra_palette_extra_bits";
-const PALETTE_DELTA_REASON: &str = "intra_palette_delta";
-const LOSSLESS_TX_SIZE_REASON: &str = "lossless_tx_size";
 const FSC_MAX_SAMPLES: usize = 32;
 const PALETTE_MIN_BLOCK_SIZE_INDEX: usize = 3;
 const PALETTE_MAX_SAMPLES: usize = 64;
@@ -77,528 +46,288 @@ const CFL_SIGN_ZERO: u8 = 0;
 const BLOCK_4X4: usize = 0;
 const TX_4X4: usize = 0;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct GeneralIntraChromaToolConfig {
-    enable_cfl_intra: bool,
-    enable_mhccp: bool,
-    chroma_subsampling_x: u32,
-    chroma_subsampling_y: u32,
-    enable_idtx_intra: bool,
-    enable_mrls: bool,
-    enable_dip: bool,
-    allow_screen_content_tools: bool,
-    lossless: bool,
+type Res<T> = Result<T, GeneralIntraBlockModeError>;
+use GeneralIntraBlockModeError as E;
+
+pub_structs! {
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct GeneralIntraChromaToolConfig {
+        enable_cfl_intra: bool, enable_mhccp: bool, chroma_subsampling_x: u32,
+        chroma_subsampling_y: u32, enable_idtx_intra: bool, enable_mrls: bool,
+        enable_dip: bool, allow_screen_content_tools: bool, lossless: bool,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct GeneralIntraChromaModeContext { cfl_allowed_in_sdp: bool, is_cfl_ctx: usize }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct GeneralIntraBlockModes {
+        pub(crate) y_mode: IntraYMode, pub(crate) angle_delta_y: i8,
+        pub chroma: Option<GeneralIntraChromaBlockMode>, pub intra_joint_mode: IntraJointMode,
+        pub(crate) mrl: MrlSelection, pub(crate) fsc_mode: u8, pub(crate) use_dip: u8,
+        pub(crate) dip_transpose: u8, pub(crate) dip_mode: u8, pub use_dpcm_y: u8,
+        pub dpcm_mode_y: u8, pub(crate) palette_y: Option<LumaPalette>,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct GeneralIntraLumaBlockMode {
+        pub y_mode: IntraYMode, pub angle_delta_y: i8, pub intra_joint_mode: IntraJointMode,
+        pub mrl: MrlSelection, pub fsc_mode: u8, pub use_dip: u8, pub dip_transpose: u8,
+        pub dip_mode: u8, pub use_dpcm_y: u8, pub dpcm_mode_y: u8,
+    }
+}
+
+pub_enums! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum GeneralIntraChromaBlockMode {
+        Prediction { mode: SupportedChromaMode, coeff_uv_mode: u8, dpcm: Option<DpcmDirection> },
+        Cfl(CflParams),
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[repr(u8)]
+    pub enum CflMultiDirection { Direct = 0, Above = 1, Left = 2 }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum CflParams {
+        Explicit { alpha_u: i8, alpha_v: i8 },
+        DerivedAlpha,
+        Multi { direction: CflMultiDirection },
+    }
+}
+
+error_enums! {
+    #[derive(Debug, thiserror::Error)]
+    pub(crate) enum GeneralIntraBlockModeError {
+        #[error("general intra mode-info symbol read failed for {reason}: {source}")]
+        SymbolRead { reason: &'static str, source: BlockSymbolTraceReadError },
+        #[error("general intra mode-info literal read failed for {reason}: {source}")]
+        Literal { reason: &'static str, source: CoreError },
+        #[error(transparent)]
+        InvalidModeState(#[from] IntraModeStateError),
+        #[error("general intra mode-info decoded out-of-range uv_mode {uv_mode}")]
+        InvalidUvMode { uv_mode: u8 },
+        #[error("general intra mode-info decoded out-of-range cfl_mh_dir {direction}")]
+        InvalidCflMhDirection { direction: u8 },
+    }
 }
 
 impl GeneralIntraChromaToolConfig {
-    #[must_use]
-    pub(crate) const fn new(enable_cfl_intra: bool, enable_mhccp: bool) -> Self {
-        Self {
-            enable_cfl_intra,
-            enable_mhccp,
-            chroma_subsampling_x: 1,
-            chroma_subsampling_y: 1,
-            enable_idtx_intra: false,
-            enable_mrls: false,
-            enable_dip: false,
-            allow_screen_content_tools: false,
-            lossless: false,
-        }
+    crate_getters! {
+        #[must_use] pub(crate) const fn new(enable_cfl_intra: bool, enable_mhccp: bool) -> Self => Self {
+            enable_cfl_intra, enable_mhccp, chroma_subsampling_x: 1, chroma_subsampling_y: 1,
+            enable_idtx_intra: false, enable_mrls: false, enable_dip: false,
+            allow_screen_content_tools: false, lossless: false,
+        };
+        #[must_use] pub(crate) const fn with_chroma_subsampling(self, sx: u32, sy: u32) -> Self =>
+            Self { chroma_subsampling_x: if sx > 1 { 1 } else { sx }, chroma_subsampling_y: if sy > 1 { 1 } else { sy }, ..self };
+        #[must_use] pub(crate) const fn with_enable_idtx_intra(self, v: bool) -> Self => Self { enable_idtx_intra: v, ..self };
+        #[must_use] pub(crate) const fn with_enable_mrls(self, v: bool) -> Self => Self { enable_mrls: v, ..self };
+        #[must_use] pub(crate) const fn with_enable_dip(self, v: bool) -> Self => Self { enable_dip: v, ..self };
+        #[must_use] pub(crate) const fn with_allow_screen_content_tools(self, v: bool) -> Self => Self { allow_screen_content_tools: v, ..self };
+        #[must_use] pub(crate) const fn disabled() -> Self => Self::new(false, false);
     }
-
-    #[must_use]
-    pub(crate) const fn with_chroma_subsampling(
-        mut self,
-        subsampling_x: u32,
-        subsampling_y: u32,
-    ) -> Self {
-        self.chroma_subsampling_x = if subsampling_x > 1 { 1 } else { subsampling_x };
-        self.chroma_subsampling_y = if subsampling_y > 1 { 1 } else { subsampling_y };
-        self
-    }
-
-    #[must_use]
-    pub(crate) const fn with_enable_idtx_intra(mut self, enable_idtx_intra: bool) -> Self {
-        self.enable_idtx_intra = enable_idtx_intra;
-        self
-    }
-
-    #[must_use]
-    pub(crate) const fn with_enable_mrls(mut self, enable_mrls: bool) -> Self {
-        self.enable_mrls = enable_mrls;
-        self
-    }
-
-    #[must_use]
-    pub(crate) const fn with_enable_dip(mut self, enable_dip: bool) -> Self {
-        self.enable_dip = enable_dip;
-        self
-    }
-
-    #[must_use]
-    pub(crate) const fn with_allow_screen_content_tools(
-        mut self,
-        allow_screen_content_tools: bool,
-    ) -> Self {
-        self.allow_screen_content_tools = allow_screen_content_tools;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_lossless(mut self, lossless: bool) -> Self {
-        self.lossless = lossless;
-        self
-    }
-
-    #[must_use]
-    pub(crate) const fn disabled() -> Self {
-        Self::new(false, false)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct GeneralIntraChromaModeContext {
-    cfl_allowed_in_sdp: bool,
-    is_cfl_ctx: usize,
+    pub_getters! { "Sets lossless flag." #[must_use] const fn with_lossless(self, lossless: bool) -> Self => Self { lossless, ..self }; }
 }
 
 impl GeneralIntraChromaModeContext {
-    #[must_use]
-    pub(crate) const fn shared_or_non_sdp(is_cfl_ctx: usize) -> Self {
-        Self {
-            cfl_allowed_in_sdp: true,
-            is_cfl_ctx,
-        }
+    crate_getters! {
+        #[must_use] pub(crate) const fn shared_or_non_sdp(is_cfl_ctx: usize) -> Self => Self { cfl_allowed_in_sdp: true, is_cfl_ctx };
+        #[must_use] pub(crate) const fn sdp_chroma_part(cfl_allowed_in_sdp: bool, is_cfl_ctx: usize) -> Self => Self { cfl_allowed_in_sdp, is_cfl_ctx };
     }
-
-    #[must_use]
-    pub(crate) const fn sdp_chroma_part(cfl_allowed_in_sdp: bool, is_cfl_ctx: usize) -> Self {
-        Self {
-            cfl_allowed_in_sdp,
-            is_cfl_ctx,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct GeneralIntraBlockModes {
-    pub(crate) y_mode: IntraYMode,
-    pub(crate) angle_delta_y: i8,
-    pub chroma: Option<GeneralIntraChromaBlockMode>,
-    pub intra_joint_mode: IntraJointMode,
-    pub(crate) mrl: MrlSelection,
-    pub(crate) fsc_mode: u8,
-    pub(crate) use_dip: u8,
-    pub(crate) dip_transpose: u8,
-    pub(crate) dip_mode: u8,
-    pub use_dpcm_y: u8,
-    pub dpcm_mode_y: u8,
-    pub(crate) palette_y: Option<LumaPalette>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GeneralIntraChromaBlockMode {
-    Prediction {
-        mode: SupportedChromaMode,
-        coeff_uv_mode: u8,
-        dpcm: Option<DpcmDirection>,
-    },
-    Cfl(CflParams),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum CflMultiDirection {
-    Direct = 0,
-    Above = 1,
-    Left = 2,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CflParams {
-    Explicit { alpha_u: i8, alpha_v: i8 },
-    DerivedAlpha,
-    Multi { direction: CflMultiDirection },
 }
 
 impl GeneralIntraChromaBlockMode {
-    const fn prediction(
-        mode: SupportedChromaMode,
-        coeff_uv_mode: u8,
-        dpcm: Option<DpcmDirection>,
-    ) -> Self {
-        Self::Prediction {
-            mode,
-            coeff_uv_mode,
-            dpcm,
-        }
+    crate_getters! {
+        const fn prediction(mode: SupportedChromaMode, coeff_uv_mode: u8, dpcm: Option<DpcmDirection>) -> Self => Self::Prediction { mode, coeff_uv_mode, dpcm };
+        pub(crate) const fn coeff_uv_mode(self) -> usize => match self { Self::Prediction { coeff_uv_mode, .. } => coeff_uv_mode as usize, Self::Cfl(_) => UV_CFL_PRED_MODE as usize };
+        pub(crate) const fn supported_chroma_mode(self) -> Option<SupportedChromaMode> => match self { Self::Prediction { mode, .. } => Some(mode), Self::Cfl(_) => None };
+        pub(crate) fn uv_bits(self) -> u8 => match self.supported_chroma_mode() { Some(m) if m.is_smooth() => super::mi_size_state::UV_SMOOTH, Some(_) => 0, None => super::mi_size_state::UV_CFL };
     }
-
-    pub const fn dpcm(dpcm_mode_uv: u8) -> Self {
-        if dpcm_mode_uv == 0 {
-            Self::prediction(
-                SupportedChromaMode::Vertical,
-                DPCM_VERTICAL_UV_MODE,
-                Some(DpcmDirection::Vertical),
-            )
+    pub_getters! {
+        "Builds a DPCM chroma mode." const fn dpcm(dpcm_mode_uv: u8) -> Self => if dpcm_mode_uv == 0 {
+            Self::prediction(SupportedChromaMode::Vertical, DPCM_VERTICAL_UV_MODE, Some(DpcmDirection::Vertical))
         } else {
-            Self::prediction(
-                SupportedChromaMode::Horizontal,
-                DPCM_HORIZONTAL_UV_MODE,
-                Some(DpcmDirection::Horizontal),
-            )
-        }
-    }
-
-    pub(crate) const fn coeff_uv_mode(self) -> usize {
-        match self {
-            Self::Prediction { coeff_uv_mode, .. } => coeff_uv_mode as usize,
-            Self::Cfl(_) => UV_CFL_PRED_MODE as usize,
-        }
-    }
-
-    pub(crate) const fn supported_chroma_mode(self) -> Option<SupportedChromaMode> {
-        match self {
-            Self::Prediction { mode, .. } => Some(mode),
-            Self::Cfl(_) => None,
-        }
-    }
-
-    /// The § 5.20.5.3 `UVCfls` / `UVSmooth` bits of this mode.
-    pub(crate) fn uv_bits(self) -> u8 {
-        match self.supported_chroma_mode() {
-            Some(mode) if mode.is_smooth() => super::mi_size_state::UV_SMOOTH,
-            Some(_) => 0,
-            None => super::mi_size_state::UV_CFL,
-        }
+            Self::prediction(SupportedChromaMode::Horizontal, DPCM_HORIZONTAL_UV_MODE, Some(DpcmDirection::Horizontal))
+        };
     }
 }
 
 impl CflMultiDirection {
-    pub const fn from_symbol(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::Direct),
-            1 => Some(Self::Above),
-            2 => Some(Self::Left),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn value(self) -> u8 {
-        self as u8
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct GeneralIntraLumaBlockMode {
-    pub y_mode: IntraYMode,
-    pub angle_delta_y: i8,
-    pub intra_joint_mode: IntraJointMode,
-    pub mrl: MrlSelection,
-    pub fsc_mode: u8,
-    pub use_dip: u8,
-    pub dip_transpose: u8,
-    pub dip_mode: u8,
-    pub use_dpcm_y: u8,
-    pub dpcm_mode_y: u8,
+    pub_getters! { "Maps symbol to CfL multi direction." const fn from_symbol(v: u8) -> Option<Self> => match v { 0 => Some(Self::Direct), 1 => Some(Self::Above), 2 => Some(Self::Left), _ => None }; }
+    crate_getters! { pub(crate) const fn value(self) -> u8 => self as u8; }
 }
 
 impl GeneralIntraLumaBlockMode {
-    #[must_use]
-    pub(crate) const fn with_dip(mut self, use_dip: u8, dip_transpose: u8, dip_mode: u8) -> Self {
-        self.use_dip = use_dip;
-        self.dip_transpose = dip_transpose;
-        self.dip_mode = dip_mode;
-        self
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct DecodedLumaYMode {
-    y_mode: IntraYMode,
-    angle_delta_y: i8,
-    intra_joint_mode: IntraJointMode,
-    use_dpcm_y: u8,
-    dpcm_mode_y: u8,
-}
-
-impl DecodedLumaYMode {
-    const fn from_y_mode(result: YModeEscapeResult) -> Self {
-        Self {
-            y_mode: result.y_mode,
-            angle_delta_y: result.angle_delta_y,
-            intra_joint_mode: result.intra_joint_mode,
-            use_dpcm_y: 0,
-            dpcm_mode_y: 0,
-        }
-    }
-
-    fn dpcm(dpcm_mode_y: u8) -> Result<Self, IntraModeStateError> {
-        let (y_mode, joint_mode) = if dpcm_mode_y == 0 {
-            (IntraYMode::Vertical, DPCM_VERTICAL_JOINT_MODE)
-        } else {
-            (IntraYMode::Horizontal, DPCM_HORIZONTAL_JOINT_MODE)
-        };
-        Ok(Self {
-            y_mode,
-            angle_delta_y: 0,
-            intra_joint_mode: IntraJointMode::try_new(joint_mode)?,
-            use_dpcm_y: 1,
-            dpcm_mode_y,
-        })
-    }
+    crate_getters! { #[must_use] pub(crate) const fn with_dip(self, use_dip: u8, dip_transpose: u8, dip_mode: u8) -> Self => Self { use_dip, dip_transpose, dip_mode, ..self }; }
 }
 
 impl GeneralIntraBlockModes {
-    pub const fn luma_only(luma: GeneralIntraLumaBlockMode) -> Self {
-        Self {
-            y_mode: luma.y_mode,
-            angle_delta_y: luma.angle_delta_y,
-            chroma: None,
-            intra_joint_mode: luma.intra_joint_mode,
-            mrl: luma.mrl,
-            fsc_mode: luma.fsc_mode,
-            use_dip: luma.use_dip,
-            dip_transpose: luma.dip_transpose,
-            dip_mode: luma.dip_mode,
-            use_dpcm_y: luma.use_dpcm_y,
-            dpcm_mode_y: luma.dpcm_mode_y,
-            palette_y: None,
-        }
+    pub_getters! {
+        "Luma-only block modes." const fn luma_only(l: GeneralIntraLumaBlockMode) -> Self => Self {
+            y_mode: l.y_mode, angle_delta_y: l.angle_delta_y, chroma: None, intra_joint_mode: l.intra_joint_mode,
+            mrl: l.mrl, fsc_mode: l.fsc_mode, use_dip: l.use_dip, dip_transpose: l.dip_transpose,
+            dip_mode: l.dip_mode, use_dpcm_y: l.use_dpcm_y, dpcm_mode_y: l.dpcm_mode_y, palette_y: None,
+        };
+        "Combines luma, chroma, and optional palette."
+        const fn from_luma_chroma_palette(l: GeneralIntraLumaBlockMode, c: GeneralIntraChromaBlockMode, palette_y: Option<LumaPalette>) -> Self =>
+            Self { chroma: Some(c), palette_y, ..Self::luma_only(l) };
+        "Sets luma palette." #[must_use] const fn with_palette_y(self, palette_y: Option<LumaPalette>) -> Self => Self { palette_y, ..self };
+        "The `UVCfls` / `UVSmooth` bits of the chroma mode, 0 without one."
+        fn uv_bits(&self) -> u8 => self.chroma.map_or(0, GeneralIntraChromaBlockMode::uv_bits);
+        "Chroma coefficient mode index."
+        const fn coeff_uv_mode(&self) -> usize => match self.chroma { Some(c) => c.coeff_uv_mode(), None => 0 };
     }
-
-    pub const fn from_luma_chroma_palette(
-        luma: GeneralIntraLumaBlockMode,
-        chroma: GeneralIntraChromaBlockMode,
-        palette_y: Option<LumaPalette>,
-    ) -> Self {
-        Self {
-            chroma: Some(chroma),
-            palette_y,
-            ..Self::luma_only(luma)
-        }
+    crate_getters! {
+        pub(crate) const fn chroma(&self) -> Option<GeneralIntraChromaBlockMode> => self.chroma;
+        #[cfg(test)] pub(crate) fn supported_chroma_mode(&self) -> Option<SupportedChromaMode> => self.chroma.and_then(GeneralIntraChromaBlockMode::supported_chroma_mode);
+        pub(crate) const fn uses_active_mrl(&self) -> bool => self.mrl.is_active();
+        pub(crate) const fn uses_active_fsc(&self) -> bool => self.fsc_mode != 0;
+        pub(crate) const fn uses_active_dip(&self) -> bool => self.use_dip != 0;
+        pub(crate) const fn luma_dpcm_direction(&self) -> Option<DpcmDirection> => dpcm_direction(self.use_dpcm_y != 0, self.dpcm_mode_y == 0);
+        pub(crate) const fn palette_y(&self) -> Option<LumaPalette> => self.palette_y;
     }
-
-    #[must_use]
-    pub const fn with_palette_y(mut self, palette_y: Option<LumaPalette>) -> Self {
-        self.palette_y = palette_y;
-        self
-    }
-
-    pub(crate) const fn chroma(&self) -> Option<GeneralIntraChromaBlockMode> {
-        self.chroma
-    }
-
-    #[cfg(test)]
-    pub(crate) fn supported_chroma_mode(&self) -> Option<SupportedChromaMode> {
-        self.chroma
-            .and_then(GeneralIntraChromaBlockMode::supported_chroma_mode)
-    }
-
-    /// The `UVCfls` / `UVSmooth` bits of the chroma mode, 0 without one.
-    pub fn uv_bits(&self) -> u8 {
-        self.chroma.map_or(0, GeneralIntraChromaBlockMode::uv_bits)
-    }
-
-    pub const fn coeff_uv_mode(&self) -> usize {
-        match self.chroma {
-            Some(chroma) => chroma.coeff_uv_mode(),
-            None => 0,
-        }
-    }
-
-    pub(crate) const fn uses_active_mrl(&self) -> bool {
-        self.mrl.is_active()
-    }
-
-    pub(crate) const fn uses_active_fsc(&self) -> bool {
-        self.fsc_mode != 0
-    }
-
-    pub(crate) const fn uses_active_dip(&self) -> bool {
-        self.use_dip != 0
-    }
-
-    pub(crate) const fn luma_dpcm_direction(&self) -> Option<DpcmDirection> {
-        dpcm_direction(self.use_dpcm_y != 0, self.dpcm_mode_y == 0)
-    }
-
-    pub(crate) const fn palette_y(&self) -> Option<LumaPalette> {
-        self.palette_y
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum GeneralIntraBlockModeError {
-    #[error("general intra mode-info symbol read failed for {reason}: {source}")]
-    SymbolRead {
-        reason: &'static str,
-        source: BlockSymbolTraceReadError,
-    },
-    #[error("general intra mode-info literal read failed for {reason}: {source}")]
-    Literal {
-        reason: &'static str,
-        source: CoreError,
-    },
-    #[error(transparent)]
-    InvalidModeState(#[from] IntraModeStateError),
-    #[error("general intra mode-info decoded out-of-range uv_mode {uv_mode}")]
-    InvalidUvMode { uv_mode: u8 },
-    #[error("general intra mode-info decoded out-of-range cfl_mh_dir {direction}")]
-    InvalidCflMhDirection { direction: u8 },
 }
 
 #[expect(clippy::too_many_arguments)]
 fn decode_general_intra_luma_block_mode_with_fsc_context(
-    work_unit: &mut DecodeTileWorkUnit,
+    wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
-    chroma_tools: GeneralIntraChromaToolConfig,
-    neighbours: IntraNeighbours,
-    use_neighbor_fsc_context: bool,
-    block_size: BlockSize,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> Result<GeneralIntraLumaBlockMode, GeneralIntraBlockModeError> {
-    let mode_ctx = neighbours.y_mode_index_ctx();
-    let neighbour_joint_modes = neighbours.joint_modes();
-    let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
-
-    let y_mode_result = decode_luma_y_mode(
+    tools: GeneralIntraChromaToolConfig,
+    nbrs: IntraNeighbours,
+    use_nbr_fsc: bool,
+    bs: BlockSize,
+    n4w: usize,
+    n4h: usize,
+) -> Res<GeneralIntraLumaBlockMode> {
+    let cdfs = wu.cdf_mut().tile_cdfs_mut();
+    let mut luma = decode_luma_y_mode(
         cdfs,
         symbols,
-        chroma_tools.lossless,
-        mode_ctx,
-        neighbour_joint_modes,
-        block_n4w,
-        block_n4h,
+        tools.lossless,
+        nbrs.y_mode_index_ctx(),
+        nbrs.joint_modes(),
+        n4w,
+        n4h,
     )?;
-
-    let fsc_mode = if allow_fsc_intra(chroma_tools, block_n4w, block_n4h) {
-        let bsize_group = fsc_bsize_group(block_size);
-        let ctx = if use_neighbor_fsc_context {
-            neighbours.fsc_mode_ctx()
+    if allow_fsc_intra(tools, n4w, n4h) {
+        let ctx = if use_nbr_fsc {
+            nbrs.fsc_mode_ctx()
         } else {
             INTER_FSC_MODE_CONTEXT
         };
-        read_symbol(
+        luma.fsc_mode = read_symbol(
             cdfs,
             symbols,
-            TileCdfSelector::FscMode { ctx, bsize_group },
-            FSC_MODE_REASON,
-        )?
-    } else {
-        0
-    };
-
-    let mrl = if chroma_tools.enable_mrls
-        && y_mode_result.use_dpcm_y == 0
-        && y_mode_result.y_mode.is_directional()
-    {
-        let mrl_index = read_symbol(
-            cdfs,
-            symbols,
-            TileCdfSelector::MrlIndex {
-                ctx: neighbours.mrl_index_ctx(),
+            S::FscMode {
+                ctx,
+                bsize_group: fsc_bsize_group(bs),
             },
-            MRL_INDEX_REASON,
+            "intra_fsc_mode",
         )?;
-        if mrl_index == 0 {
-            MrlSelection::Disabled
-        } else {
-            let mrl_secondary = read_symbol(
+    }
+    if tools.enable_mrls && luma.use_dpcm_y == 0 && luma.y_mode.is_directional() {
+        let idx = read_symbol(
+            cdfs,
+            symbols,
+            S::MrlIndex {
+                ctx: nbrs.mrl_index_ctx(),
+            },
+            "intra_mrl_index",
+        )?;
+        if idx != 0 {
+            let sec = read_symbol(
                 cdfs,
                 symbols,
-                TileCdfSelector::MrlSecIndex {
-                    ctx: neighbours.mrl_sec_index_ctx(),
+                S::MrlSecIndex {
+                    ctx: nbrs.mrl_sec_index_ctx(),
                 },
-                MRL_SEC_INDEX_REASON,
+                "intra_mrl_sec_index",
             )?;
-            MrlSelection::from_symbols(mrl_index, Some(mrl_secondary))?
+            luma.mrl = MrlSelection::from_symbols(idx, Some(sec))?;
         }
-    } else {
-        MrlSelection::Disabled
-    };
-
-    Ok(GeneralIntraLumaBlockMode {
-        y_mode: y_mode_result.y_mode,
-        angle_delta_y: y_mode_result.angle_delta_y,
-        intra_joint_mode: y_mode_result.intra_joint_mode,
-        mrl,
-        fsc_mode,
-        use_dip: 0,
-        dip_transpose: 0,
-        dip_mode: 0,
-        use_dpcm_y: y_mode_result.use_dpcm_y,
-        dpcm_mode_y: y_mode_result.dpcm_mode_y,
-    })
+    }
+    Ok(luma)
 }
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn decode_general_intra_block_modes_with_fsc_context(
-    work_unit: &mut DecodeTileWorkUnit,
+    wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
-    chroma_tools: GeneralIntraChromaToolConfig,
+    tools: GeneralIntraChromaToolConfig,
     edges: &TileMiSizeState,
-    neighbours: IntraNeighbours,
-    use_neighbor_fsc_context: bool,
+    nbrs: IntraNeighbours,
+    use_nbr_fsc: bool,
     is_cfl_ctx: usize,
-    luma_block_size: BlockSize,
-    block_r: usize,
-    block_c: usize,
-    block_n4w: usize,
-    block_n4h: usize,
-    chroma_mode_geometry: Option<(usize, usize)>,
-    bit_depth_bits: u32,
-) -> Result<GeneralIntraBlockModes, GeneralIntraBlockModeError> {
+    luma_bs: BlockSize,
+    br: usize,
+    bc: usize,
+    n4w: usize,
+    n4h: usize,
+    chroma_geom: Option<(usize, usize)>,
+    bit_depth: u32,
+) -> Res<GeneralIntraBlockModes> {
     let luma = decode_general_intra_luma_block_mode_with_fsc_context(
-        work_unit,
+        wu,
         symbols,
-        chroma_tools,
-        neighbours,
-        use_neighbor_fsc_context,
-        luma_block_size,
-        block_n4w,
-        block_n4h,
+        tools,
+        nbrs,
+        use_nbr_fsc,
+        luma_bs,
+        n4w,
+        n4h,
     )?;
-    let chroma = if let Some((n4w, n4h)) = chroma_mode_geometry {
-        Some(decode_general_intra_chroma_block_mode(
-            work_unit,
+    let chroma = match chroma_geom {
+        Some((cw, ch)) => Some(decode_general_intra_chroma_block_mode(
+            wu,
             symbols,
-            chroma_tools,
+            tools,
             GeneralIntraChromaModeContext::shared_or_non_sdp(is_cfl_ctx),
             luma.y_mode,
-            luma_block_size,
-            n4w,
-            n4h,
-        )?)
+            luma_bs,
+            cw,
+            ch,
+        )?),
+        None => None,
+    };
+    let palette_y = if palette_y_mode_allowed(tools, luma.y_mode, luma_bs.index(), n4w, n4h)
+        && read_symbol(
+            wu.cdf_mut().tile_cdfs_mut(),
+            symbols,
+            S::PaletteYMode,
+            "intra_palette_y_mode",
+        )? != 0
+    {
+        let raw = read_symbol(
+            wu.cdf_mut().tile_cdfs_mut(),
+            symbols,
+            S::PaletteYSize,
+            "intra_palette_y_size",
+        )?;
+        let colors =
+            read_palette_colors_y(symbols, edges, br, bc, usize::from(raw) + 2, bit_depth)?;
+        Some(LumaPalette::from_size_symbol(
+            splot_core::symbol::Symbol::new(raw),
+            colors,
+        ))
     } else {
         None
     };
-    let palette_y = read_general_intra_palette_y_mode(
-        work_unit,
-        symbols,
-        chroma_tools,
-        edges,
-        luma.y_mode,
-        luma_block_size.index(),
-        block_r,
-        block_c,
-        block_n4w,
-        block_n4h,
-        bit_depth_bits,
-    )?;
-    let (use_dip_value, dip_transpose, dip_mode) = read_general_intra_dip_mode_info(
-        work_unit,
-        symbols,
-        chroma_tools,
-        neighbours,
-        luma.y_mode,
-        palette_y,
-        block_n4w,
-        block_n4h,
-    )?;
-    let luma = luma.with_dip(use_dip_value, dip_transpose, dip_mode);
-
+    let luma = if dip_mode_info_allowed(tools, luma.y_mode, palette_y, n4w, n4h) {
+        let cdfs = wu.cdf_mut().tile_cdfs_mut();
+        let use_dip = read_symbol(
+            cdfs,
+            symbols,
+            S::UseDip {
+                ctx: nbrs.use_dip_ctx(),
+            },
+            "intra_use_dip",
+        )?;
+        if use_dip != 0 {
+            let dip_t = read_lit(symbols, 1, "intra_dip_transpose")? as u8;
+            let dip_m = read_symbol(cdfs, symbols, S::DipMode, "intra_dip_mode")?;
+            luma.with_dip(use_dip, dip_t, dip_m)
+        } else {
+            luma
+        }
+    } else {
+        luma
+    };
     Ok(GeneralIntraBlockModes {
         chroma,
         palette_y,
@@ -606,343 +335,200 @@ pub(crate) fn decode_general_intra_block_modes_with_fsc_context(
     })
 }
 
-#[expect(clippy::too_many_arguments)]
-fn read_general_intra_palette_y_mode(
-    work_unit: &mut DecodeTileWorkUnit,
-    symbols: &mut SymbolDecoder<'_>,
-    chroma_tools: GeneralIntraChromaToolConfig,
-    edges: &TileMiSizeState,
-    y_mode: IntraYMode,
-    block_size_index: usize,
-    block_r: usize,
-    block_c: usize,
-    block_n4w: usize,
-    block_n4h: usize,
-    bit_depth_bits: u32,
-) -> Result<Option<LumaPalette>, GeneralIntraBlockModeError> {
-    if !palette_y_mode_allowed(chroma_tools, y_mode, block_size_index, block_n4w, block_n4h) {
-        return Ok(None);
-    }
-
-    let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
-    let has_palette_y = read_symbol(
-        cdfs,
-        symbols,
-        TileCdfSelector::PaletteYMode,
-        PALETTE_Y_MODE_REASON,
-    )?;
-    if has_palette_y != 0 {
-        let palette_size_raw = read_symbol(
-            cdfs,
-            symbols,
-            TileCdfSelector::PaletteYSize,
-            PALETTE_Y_SIZE_REASON,
-        )?;
-        let palette_size_symbol = splot_core::symbol::Symbol::new(palette_size_raw);
-        let palette_size = usize::from(palette_size_raw) + 2;
-        let colors = read_palette_colors_y(
-            symbols,
-            edges,
-            block_r,
-            block_c,
-            palette_size,
-            bit_depth_bits,
-        )?;
-        return Ok(Some(LumaPalette::from_size_symbol(
-            palette_size_symbol,
-            colors,
-        )));
-    }
-    Ok(None)
-}
-
-#[expect(clippy::too_many_arguments)]
-fn read_general_intra_dip_mode_info(
-    work_unit: &mut DecodeTileWorkUnit,
-    symbols: &mut SymbolDecoder<'_>,
-    chroma_tools: GeneralIntraChromaToolConfig,
-    neighbours: IntraNeighbours,
-    y_mode: IntraYMode,
-    palette_y: Option<LumaPalette>,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> Result<(u8, u8, u8), GeneralIntraBlockModeError> {
-    if !dip_mode_info_allowed(chroma_tools, y_mode, palette_y, block_n4w, block_n4h) {
-        return Ok((0, 0, 0));
-    }
-
-    let ctx = neighbours.use_dip_ctx();
-    let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
-    let use_dip_value = read_symbol(
-        cdfs,
-        symbols,
-        TileCdfSelector::UseDip { ctx },
-        USE_DIP_REASON,
-    )?;
-    if use_dip_value == 0 {
-        return Ok((0, 0, 0));
-    }
-
-    let dip_transpose = read_literal_u8(symbols, 1, DIP_TRANSPOSE_REASON)?;
-    let dip_mode = read_symbol(cdfs, symbols, TileCdfSelector::DipMode, DIP_MODE_REASON)?;
-    Ok((use_dip_value, dip_transpose, dip_mode))
-}
-
-pub(crate) fn read_lossless_luma_tx_size(
-    work_unit: &mut DecodeTileWorkUnit,
-    symbols: &mut SymbolDecoder<'_>,
-    block_size: BlockSize,
-    fsc_mode: bool,
-    allow_select: bool,
-) -> Result<usize, GeneralIntraBlockModeError> {
-    read_lossless_tx_size(
-        work_unit,
-        symbols,
-        block_size,
-        fsc_mode,
-        allow_select,
-        false,
-    )
-}
-
 pub(crate) fn read_lossless_tx_size(
-    work_unit: &mut DecodeTileWorkUnit,
+    wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
-    block_size: BlockSize,
-    fsc_mode: bool,
-    allow_select: bool,
+    bs: BlockSize,
+    fsc: bool,
+    allow: bool,
     is_inter: bool,
-) -> Result<usize, GeneralIntraBlockModeError> {
-    if block_size.index() == BLOCK_4X4 || (!is_inter && !fsc_mode) || !allow_select {
+) -> Res<usize> {
+    if bs.index() == BLOCK_4X4 || (!is_inter && !fsc) || !allow {
         return Ok(TX_4X4);
     }
-    let size_group = lossless_tx_size_group(block_size);
-    let large = read_symbol(
-        work_unit.cdf_mut().tile_cdfs_mut(),
-        symbols,
-        TileCdfSelector::LosslessTxSize {
-            size_group,
-            is_inter: usize::from(is_inter),
+    let sel = S::LosslessTxSize {
+        size_group: lossless_tx_size_group(bs),
+        is_inter: usize::from(is_inter),
+    };
+    Ok(
+        if read_symbol(
+            wu.cdf_mut().tile_cdfs_mut(),
+            symbols,
+            sel,
+            "lossless_tx_size",
+        )? != 0
+        {
+            lossless_max_tx_size(bs)
+        } else {
+            TX_4X4
         },
-        LOSSLESS_TX_SIZE_REASON,
-    )?;
-    if large != 0 {
-        return Ok(lossless_max_tx_size(block_size));
-    }
-    Ok(TX_4X4)
+    )
 }
 
 fn read_palette_colors_y(
     symbols: &mut SymbolDecoder<'_>,
     edges: &TileMiSizeState,
-    block_r: usize,
-    block_c: usize,
-    palette_size: usize,
-    bit_depth_bits: u32,
-) -> Result<[u16; PALETTE_MAX_SIZE], GeneralIntraBlockModeError> {
-    let (cache, cache_len) = edges.palette_cache(block_r, block_c);
-    let mut colors = [0u16; PALETTE_MAX_SIZE];
-    let mut idx = 0usize;
+    br: usize,
+    bc: usize,
+    size: usize,
+    bd: u32,
+) -> Res<[u16; PALETTE_MAX_SIZE]> {
+    let ((cache, cache_len), mut colors, mut idx) = (
+        edges.palette_cache(br, bc),
+        [0u16; PALETTE_MAX_SIZE],
+        0usize,
+    );
     for &cached in cache.iter().take(cache_len) {
-        if idx >= palette_size {
+        if idx >= size {
             break;
         }
-        if read_literal_u8(symbols, 1, PALETTE_CACHE_REASON)? != 0 {
+        if read_lit(symbols, 1, "intra_palette_color_cache")? != 0 {
             colors[idx] = cached;
             idx += 1;
         }
     }
-    if idx < palette_size {
-        colors[idx] = read_literal_u16(symbols, bit_depth_bits, PALETTE_COLOR_REASON)?;
+    if idx < size {
+        colors[idx] = read_lit(symbols, bd, "intra_palette_color")? as u16;
         idx += 1;
-        if idx < palette_size {
-            let min_bits = bit_depth_bits.saturating_sub(3);
-            let mut bits =
-                min_bits + u32::from(read_literal_u8(symbols, 2, PALETTE_EXTRA_BITS_REASON)?);
-            let max_sample = (1u32 << bit_depth_bits) - 1;
-            let mut range = max_sample.saturating_sub(u32::from(colors[idx - 1]));
-            while idx < palette_size {
-                let delta = read_literal_u16(symbols, bits, PALETTE_DELTA_REASON)? + 1;
-                let value = u32::from(colors[idx - 1])
-                    .saturating_add(u32::from(delta))
-                    .min(max_sample);
-                colors[idx] = value as u16;
-                range = range.saturating_sub(value.saturating_sub(u32::from(colors[idx - 1])));
+        if idx < size {
+            let mut bits = bd.saturating_sub(3) + read_lit(symbols, 2, "intra_palette_extra_bits")?;
+            let max_s = (1u32 << bd) - 1;
+            let mut range = max_s.saturating_sub(u32::from(colors[idx - 1]));
+            while idx < size {
+                let (delta, prev) = (
+                    read_lit(symbols, bits, "intra_palette_delta")? + 1,
+                    u32::from(colors[idx - 1]),
+                );
+                let val = prev.saturating_add(delta).min(max_s);
+                colors[idx] = val as u16;
+                range = range.saturating_sub(val.saturating_sub(prev));
                 bits = bits.min(ceil_log2(range));
                 idx += 1;
             }
         }
     }
-    colors[..palette_size].sort_unstable();
+    colors[..size].sort_unstable();
     Ok(colors)
 }
 
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn decode_general_intra_chroma_block_mode(
-    work_unit: &mut DecodeTileWorkUnit,
+    wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
-    chroma_tools: GeneralIntraChromaToolConfig,
-    mode_context: GeneralIntraChromaModeContext,
+    tools: GeneralIntraChromaToolConfig,
+    ctx: GeneralIntraChromaModeContext,
     y_mode: IntraYMode,
-    block_size: BlockSize,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> Result<GeneralIntraChromaBlockMode, GeneralIntraBlockModeError> {
-    let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
-
-    if chroma_tools.lossless {
-        let use_dpcm_uv = read_symbol(
+    bs: BlockSize,
+    n4w: usize,
+    n4h: usize,
+) -> Res<GeneralIntraChromaBlockMode> {
+    let cdfs = wu.cdf_mut().tile_cdfs_mut();
+    if tools.lossless && read_symbol(cdfs, symbols, S::UseDpcmUv, "intra_use_dpcm_uv")? != 0 {
+        return Ok(GeneralIntraChromaBlockMode::dpcm(read_symbol(
             cdfs,
             symbols,
-            TileCdfSelector::UseDpcmUv,
-            USE_DPCM_UV_REASON,
-        )?;
-        if use_dpcm_uv != 0 {
-            let dpcm_mode_uv = read_symbol(
-                cdfs,
-                symbols,
-                TileCdfSelector::DpcmModeUv,
-                DPCM_MODE_UV_REASON,
-            )?;
-            return Ok(GeneralIntraChromaBlockMode::dpcm(dpcm_mode_uv));
-        }
+            S::DpcmModeUv,
+            "intra_dpcm_mode_uv",
+        )?));
     }
-
-    let cfl_allowed = mode_context.cfl_allowed_in_sdp
-        && cfl_allowed_for_chroma_mode(chroma_tools, block_n4w, block_n4h);
-    let mhccp_allowed = mode_context.cfl_allowed_in_sdp
-        && mhccp_allowed_for_chroma_mode(chroma_tools, block_n4w, block_n4h);
-    if cfl_allowed || mhccp_allowed {
-        let is_cfl = read_symbol(
+    if ctx.cfl_allowed_in_sdp
+        && (cfl_allowed_for_chroma_mode(tools, n4w, n4h)
+            || mhccp_allowed_for_chroma_mode(tools, n4w, n4h))
+        && read_symbol(
             cdfs,
             symbols,
-            TileCdfSelector::IsCfl {
-                ctx: mode_context.is_cfl_ctx,
+            S::IsCfl {
+                ctx: ctx.is_cfl_ctx,
             },
-            IS_CFL_REASON,
-        )?;
-        if is_cfl != 0 {
-            let cfl_params = read_cfl_alphas(
-                work_unit,
-                symbols,
-                chroma_tools,
-                block_size,
-                block_n4w,
-                block_n4h,
-            )?;
-            return Ok(GeneralIntraChromaBlockMode::Cfl(cfl_params));
-        }
+            "intra_is_cfl",
+        )? != 0
+    {
+        return Ok(GeneralIntraChromaBlockMode::Cfl(read_cfl_alphas(
+            wu, symbols, tools, bs, n4w, n4h,
+        )?));
     }
-
-    let uv_mode_base = read_symbol(
+    let base = read_symbol(
         cdfs,
         symbols,
-        TileCdfSelector::UvModeCflNotAllowed {
+        S::UvModeCflNotAllowed {
             ctx: uv_mode_ctx(y_mode),
         },
-        UV_MODE_REASON,
+        "intra_uv_mode",
     )?;
-
-    let uv_mode = if uv_mode_base == CHROMA_MODE_COUNT - 1 {
-        let idx = read_literal_u8(symbols, UV_MODE_IDX_BITS, UV_MODE_IDX_REASON)?;
-        uv_mode_base.saturating_add(idx)
+    let uv_mode = if base == CHROMA_MODE_COUNT - 1 {
+        base.saturating_add(read_lit(symbols, UV_MODE_IDX_BITS, "intra_uv_mode_idx")? as u8)
     } else {
-        uv_mode_base
+        base
     };
     if uv_mode >= UV_INTRA_MODES_CFL_NOT_ALLOWED {
-        return Err(GeneralIntraBlockModeError::InvalidUvMode { uv_mode });
+        return Err(E::InvalidUvMode { uv_mode });
     }
-
-    let Some((coeff_uv_mode, mode)) = resolve_chroma_mode(y_mode, uv_mode) else {
-        return Err(GeneralIntraBlockModeError::InvalidUvMode { uv_mode });
+    let Some((coeff_uv, mode)) = resolve_chroma_mode(y_mode, uv_mode) else {
+        return Err(E::InvalidUvMode { uv_mode });
     };
-
     Ok(GeneralIntraChromaBlockMode::prediction(
-        mode,
-        coeff_uv_mode,
-        None,
+        mode, coeff_uv, None,
     ))
 }
 
 fn read_cfl_alphas(
-    work_unit: &mut DecodeTileWorkUnit,
+    wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
-    chroma_tools: GeneralIntraChromaToolConfig,
-    block_size: BlockSize,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> Result<CflParams, GeneralIntraBlockModeError> {
-    let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
-    let mhccp_allowed = mhccp_allowed_for_chroma_mode(chroma_tools, block_n4w, block_n4h);
-    let cfl_mhccp = if !chroma_tools.enable_cfl_intra {
+    tools: GeneralIntraChromaToolConfig,
+    bs: BlockSize,
+    n4w: usize,
+    n4h: usize,
+) -> Res<CflParams> {
+    let cdfs = wu.cdf_mut().tile_cdfs_mut();
+    let mhccp = if !tools.enable_cfl_intra {
         1
-    } else if mhccp_allowed {
-        read_symbol(cdfs, symbols, TileCdfSelector::CflMhccp, CFL_MHCCP_REASON)?
+    } else if mhccp_allowed_for_chroma_mode(tools, n4w, n4h) {
+        read_symbol(cdfs, symbols, S::CflMhccp, "intra_cfl_mhccp")?
     } else {
         0
     };
-
-    let cfl_index = if cfl_mhccp != 0 {
+    let cfl_idx = if mhccp != 0 {
         CFL_MULTI
     } else {
-        read_symbol(cdfs, symbols, TileCdfSelector::CflIndex, CFL_INDEX_REASON)?
+        read_symbol(cdfs, symbols, S::CflIndex, "intra_cfl_index")?
     };
-
-    if cfl_index == CFL_MULTI {
-        let size_group = cfl_mh_dir_size_group(block_size);
+    if cfl_idx == CFL_MULTI {
         let mh_dir = read_symbol(
             cdfs,
             symbols,
-            TileCdfSelector::CflMhDir { size_group },
-            CFL_MH_DIR_REASON,
+            S::CflMhDir {
+                size_group: cfl_mh_dir_size_group(bs),
+            },
+            "intra_cfl_mh_dir",
         )?;
-        let Some(direction) = CflMultiDirection::from_symbol(mh_dir) else {
-            return Err(GeneralIntraBlockModeError::InvalidCflMhDirection { direction: mh_dir });
-        };
-        return Ok(CflParams::Multi { direction });
+        return Ok(CflParams::Multi {
+            direction: CflMultiDirection::from_symbol(mh_dir)
+                .ok_or(E::InvalidCflMhDirection { direction: mh_dir })?,
+        });
     }
-
-    if cfl_index != CFL_EXPLICIT {
+    if cfl_idx != CFL_EXPLICIT {
         return Ok(CflParams::DerivedAlpha);
     }
-
-    let cfl_alpha_signs = read_symbol(cdfs, symbols, TileCdfSelector::CflSign, CFL_SIGN_REASON)?;
-    let sign_u = (cfl_alpha_signs + 1) / 3;
-    let sign_v = (cfl_alpha_signs + 1) % 3;
-    let alpha_u = if sign_u != CFL_SIGN_ZERO {
-        let ctx = cfl_alpha_u_ctx(sign_u, sign_v);
-        signed_cfl_alpha(
-            sign_u,
-            read_symbol(
-                cdfs,
-                symbols,
-                TileCdfSelector::CflAlpha { ctx },
-                CFL_ALPHA_U_REASON,
-            )?,
-        )
-    } else {
-        0
+    let signs = read_symbol(cdfs, symbols, S::CflSign, "intra_cfl_alpha_signs")?;
+    let (su, sv) = ((signs + 1) / 3, (signs + 1) % 3);
+    let mut read_a = |sign, ctx, reason| -> Res<i8> {
+        if sign == CFL_SIGN_ZERO {
+            return Ok(0);
+        }
+        let mag = read_symbol(cdfs, symbols, S::CflAlpha { ctx }, reason)?.saturating_add(1) as i8;
+        Ok(if sign == 1 { -mag } else { mag })
     };
-    let alpha_v = if sign_v != CFL_SIGN_ZERO {
-        let ctx = cfl_alpha_v_ctx(sign_u, sign_v);
-        signed_cfl_alpha(
-            sign_v,
-            read_symbol(
-                cdfs,
-                symbols,
-                TileCdfSelector::CflAlpha { ctx },
-                CFL_ALPHA_V_REASON,
-            )?,
-        )
-    } else {
-        0
-    };
+    let alpha_u = read_a(
+        su,
+        if su != 0 { cfl_alpha_u_ctx(su, sv) } else { 0 },
+        "intra_cfl_alpha_u",
+    )?;
+    let alpha_v = read_a(
+        sv,
+        if sv != 0 { cfl_alpha_v_ctx(su, sv) } else { 0 },
+        "intra_cfl_alpha_v",
+    )?;
     Ok(CflParams::Explicit { alpha_u, alpha_v })
-}
-
-fn signed_cfl_alpha(sign: u8, alpha_minus_one: u8) -> i8 {
-    let magnitude = alpha_minus_one.saturating_add(1) as i8;
-    if sign == 1 { -magnitude } else { magnitude }
 }
 
 fn decode_luma_y_mode(
@@ -950,192 +536,93 @@ fn decode_luma_y_mode(
     symbols: &mut SymbolDecoder<'_>,
     lossless: bool,
     mode_ctx: usize,
-    neighbour_joint_modes: [IntraJointMode; 2],
-    block_n4w: usize,
-    block_n4h: usize,
-) -> Result<DecodedLumaYMode, GeneralIntraBlockModeError> {
-    if lossless {
-        let use_dpcm_y = read_symbol(cdfs, symbols, TileCdfSelector::UseDpcmY, USE_DPCM_Y_REASON)?;
-        if use_dpcm_y != 0 {
-            let dpcm_mode_y = read_symbol(
-                cdfs,
-                symbols,
-                TileCdfSelector::DpcmModeY,
-                DPCM_MODE_Y_REASON,
-            )?;
-            return DecodedLumaYMode::dpcm(dpcm_mode_y).map_err(Into::into);
-        }
-    }
-
-    let y_mode_set = read_symbol(cdfs, symbols, TileCdfSelector::YModeSet, Y_MODE_SET_REASON)?;
-    let mode_idx = if y_mode_set != 0 {
-        let y_second_mode = read_literal_u8(symbols, Y_SECOND_MODE_BITS, Y_SECOND_MODE_REASON)?;
-        FIRST_MODE_COUNT
-            .saturating_add(
-                usize::from(y_mode_set.saturating_sub(1)).saturating_mul(SECOND_MODE_COUNT),
-            )
-            .saturating_add(usize::from(y_second_mode))
-    } else {
-        let y_mode_index = read_symbol(
-            cdfs,
-            symbols,
-            TileCdfSelector::YModeIndex { ctx: mode_ctx },
-            Y_MODE_INDEX_REASON,
-        )?;
-        if y_mode_index == MODE_INDEX_COUNT - 1 {
-            let y_mode_offset = read_symbol(
-                cdfs,
-                symbols,
-                TileCdfSelector::YModeOffset { ctx: mode_ctx },
-                Y_MODE_OFFSET_REASON,
-            )?;
-            usize::from(MODE_INDEX_COUNT - 1) + usize::from(y_mode_offset)
-        } else {
-            usize::from(y_mode_index)
+    nbr_joints: [IntraJointMode; 2],
+    n4w: usize,
+    n4h: usize,
+) -> Res<GeneralIntraLumaBlockMode> {
+    let base = |y_mode, angle_delta_y, intra_joint_mode, use_dpcm_y, dpcm_mode_y| {
+        GeneralIntraLumaBlockMode {
+            y_mode,
+            angle_delta_y,
+            intra_joint_mode,
+            mrl: MrlSelection::Disabled,
+            fsc_mode: 0,
+            use_dip: 0,
+            dip_transpose: 0,
+            dip_mode: 0,
+            use_dpcm_y,
+            dpcm_mode_y,
         }
     };
-    let mode_idx = ModeIndex::try_new(mode_idx)?;
-    let result = if mode_ctx == 0 {
-        reconstruct_y_mode_top_left(mode_idx)
+    if lossless && read_symbol(cdfs, symbols, S::UseDpcmY, "intra_use_dpcm_y")? != 0 {
+        let dpcm_y = read_symbol(cdfs, symbols, S::DpcmModeY, "intra_dpcm_mode_y")?;
+        let (ym, jm) = if dpcm_y == 0 {
+            (IntraYMode::Vertical, DPCM_VERTICAL_JOINT_MODE)
+        } else {
+            (IntraYMode::Horizontal, DPCM_HORIZONTAL_JOINT_MODE)
+        };
+        return Ok(base(ym, 0, IntraJointMode::try_new(jm)?, 1, dpcm_y));
+    }
+    let y_set = read_symbol(cdfs, symbols, S::YModeSet, "intra_y_mode_set")?;
+    let mode_idx = if y_set != 0 {
+        let sec = read_lit(symbols, Y_SECOND_MODE_BITS, "intra_y_second_mode")? as usize;
+        FIRST_MODE_COUNT
+            .saturating_add(usize::from(y_set.saturating_sub(1)).saturating_mul(SECOND_MODE_COUNT))
+            .saturating_add(sec)
     } else {
-        reconstruct_y_mode_with_neighbours(mode_idx, neighbour_joint_modes, block_n4w, block_n4h)
+        let idx = read_symbol(
+            cdfs,
+            symbols,
+            S::YModeIndex { ctx: mode_ctx },
+            "intra_y_mode_index",
+        )?;
+        if idx == MODE_INDEX_COUNT - 1 {
+            usize::from(MODE_INDEX_COUNT - 1)
+                + usize::from(read_symbol(
+                    cdfs,
+                    symbols,
+                    S::YModeOffset { ctx: mode_ctx },
+                    "intra_y_mode_offset",
+                )?)
+        } else {
+            usize::from(idx)
+        }
+    };
+    let mi = ModeIndex::try_new(mode_idx)?;
+    let res = if mode_ctx == 0 {
+        reconstruct_y_mode_top_left(mi)
+    } else {
+        reconstruct_y_mode_with_neighbours(mi, nbr_joints, n4w, n4h)
     }?;
-    Ok(DecodedLumaYMode::from_y_mode(result))
+    Ok(base(
+        res.y_mode,
+        res.angle_delta_y,
+        res.intra_joint_mode,
+        0,
+        0,
+    ))
 }
 
-/// § 5.20.5.6 `cflAllowed`, whose non-lossless arm bounds the chroma plane
-/// residual size at 64 samples per side.
-fn cfl_allowed_for_non_lossless(
-    chroma_tools: GeneralIntraChromaToolConfig,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> bool {
-    let (width, height) = chroma_plane_dimensions(chroma_tools, block_n4w, block_n4h);
-    chroma_tools.enable_cfl_intra && width <= 64 && height <= 64
+crate_getters! {
+    pub(crate) fn read_lossless_luma_tx_size(wu: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, bs: BlockSize, fsc: bool, allow: bool) -> Res<usize> => read_lossless_tx_size(wu, symbols, bs, fsc, allow, false);
+    fn chroma_plane_dims(t: GeneralIntraChromaToolConfig, w: usize, h: usize) -> (usize, usize) => (((w * 4) >> t.chroma_subsampling_x).max(4), ((h * 4) >> t.chroma_subsampling_y).max(4));
+    fn cfl_allowed_for_non_lossless(t: GeneralIntraChromaToolConfig, w: usize, h: usize) -> bool { let (cw, ch) = chroma_plane_dims(t, w, h); t.enable_cfl_intra && cw <= 64 && ch <= 64 }
+    fn lossless_chroma_plane_is_4x4(t: GeneralIntraChromaToolConfig, w: usize, h: usize) -> bool => w != 0 && h != 0 && (w >> t.chroma_subsampling_x).max(1) == 1 && (h >> t.chroma_subsampling_y).max(1) == 1;
+    fn read_lit(symbols: &mut SymbolDecoder<'_>, bits: u32, reason: &'static str) -> Res<u32> => symbols.read_literal(bits).map_err(|source| E::Literal { reason, source });
 }
 
-/// § 5.20.5.6 `is_mhccp_allowed`, whose non-lossless arm tests the chroma
-/// plane residual size: `(w > 4 || h > 4) && w <= 32 && h <= 32`.
-fn mhccp_allowed_for_non_lossless(
-    chroma_tools: GeneralIntraChromaToolConfig,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> bool {
-    let (w, h) = chroma_plane_dimensions(chroma_tools, block_n4w, block_n4h);
-    chroma_tools.enable_mhccp && (w > 4 || h > 4) && w <= 32 && h <= 32
-}
-
-/// `get_plane_residual_size( size, 1 )` in samples: the luma block subsampled
-/// per plane, with § 5.20.4's four-sample floor.
-fn chroma_plane_dimensions(
-    chroma_tools: GeneralIntraChromaToolConfig,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> (usize, usize) {
-    let width = (block_n4w * 4) >> chroma_tools.chroma_subsampling_x;
-    let height = (block_n4h * 4) >> chroma_tools.chroma_subsampling_y;
-    (width.max(4), height.max(4))
-}
-
-pub fn cfl_allowed_for_chroma_mode(
-    chroma_tools: GeneralIntraChromaToolConfig,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> bool {
-    if chroma_tools.lossless {
-        return chroma_tools.enable_cfl_intra
-            && lossless_chroma_plane_is_4x4(chroma_tools, block_n4w, block_n4h);
-    }
-    cfl_allowed_for_non_lossless(chroma_tools, block_n4w, block_n4h)
-}
-
-pub fn mhccp_allowed_for_chroma_mode(
-    chroma_tools: GeneralIntraChromaToolConfig,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> bool {
-    if chroma_tools.lossless {
-        return chroma_tools.enable_mhccp
-            && lossless_chroma_plane_is_4x4(chroma_tools, block_n4w, block_n4h);
-    }
-    mhccp_allowed_for_non_lossless(chroma_tools, block_n4w, block_n4h)
-}
-
-fn lossless_chroma_plane_is_4x4(
-    chroma_tools: GeneralIntraChromaToolConfig,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> bool {
-    if block_n4w == 0 || block_n4h == 0 {
-        return false;
-    }
-    let chroma_n4w = (block_n4w >> chroma_tools.chroma_subsampling_x).max(1);
-    let chroma_n4h = (block_n4h >> chroma_tools.chroma_subsampling_y).max(1);
-    chroma_n4w == 1 && chroma_n4h == 1
-}
-
-pub fn allow_fsc_intra(
-    chroma_tools: GeneralIntraChromaToolConfig,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> bool {
-    chroma_tools.enable_idtx_intra
-        && block_n4w.saturating_mul(4) <= FSC_MAX_SAMPLES
-        && block_n4h.saturating_mul(4) <= FSC_MAX_SAMPLES
-}
-
-pub fn palette_y_mode_allowed(
-    chroma_tools: GeneralIntraChromaToolConfig,
-    y_mode: IntraYMode,
-    block_size_index: usize,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> bool {
-    chroma_tools.allow_screen_content_tools
-        && y_mode == IntraYMode::Dc
-        && block_size_index >= PALETTE_MIN_BLOCK_SIZE_INDEX
-        && block_n4w.saturating_mul(4) <= PALETTE_MAX_SAMPLES
-        && block_n4h.saturating_mul(4) <= PALETTE_MAX_SAMPLES
-}
-
-pub fn dip_mode_info_allowed(
-    chroma_tools: GeneralIntraChromaToolConfig,
-    y_mode: IntraYMode,
-    palette_y: Option<LumaPalette>,
-    block_n4w: usize,
-    block_n4h: usize,
-) -> bool {
-    chroma_tools.enable_dip
-        && y_mode == IntraYMode::Dc
-        && palette_y.is_none()
-        && block_n4w > 1
-        && block_n4h > 1
-        && block_n4w.saturating_mul(block_n4h) >= 8
-}
-
-pub fn fsc_bsize_group(block_size: BlockSize) -> usize {
-    FSC_BSIZE_GROUPS[block_size.index()]
-}
-
-pub fn lossless_tx_size_group(block_size: BlockSize) -> usize {
-    SIZE_GROUP[block_size.index()] as usize
-}
-
-pub fn lossless_max_tx_size(block_size: BlockSize) -> usize {
-    let max_tx_size = MAX_TX_SIZE_RECT[block_size.index()] as usize;
-    ADJUSTED_TX_SIZE[max_tx_size] as usize
-}
-
-pub fn cfl_mh_dir_size_group(block_size: BlockSize) -> usize {
-    SIZE_GROUP[block_size.index()] as usize
-}
-
-pub const fn cfl_alpha_u_ctx(sign_u: u8, sign_v: u8) -> usize {
-    ((sign_u - 1) * 3 + sign_v) as usize
-}
-
-pub const fn cfl_alpha_v_ctx(sign_u: u8, sign_v: u8) -> usize {
-    ((sign_v - 1) * 3 + sign_u) as usize
+pub_getters! {
+    "Whether CfL is allowed for this chroma block." fn cfl_allowed_for_chroma_mode(t: GeneralIntraChromaToolConfig, w: usize, h: usize) -> bool => if t.lossless { t.enable_cfl_intra && lossless_chroma_plane_is_4x4(t, w, h) } else { cfl_allowed_for_non_lossless(t, w, h) };
+    "Whether MHCCP is allowed for this chroma block." fn mhccp_allowed_for_chroma_mode(t: GeneralIntraChromaToolConfig, w: usize, h: usize) -> bool => if t.lossless { t.enable_mhccp && lossless_chroma_plane_is_4x4(t, w, h) } else { let (cw, ch) = chroma_plane_dims(t, w, h); t.enable_mhccp && (cw > 4 || ch > 4) && cw <= 32 && ch <= 32 };
+    "Whether intra FSC is allowed." fn allow_fsc_intra(t: GeneralIntraChromaToolConfig, w: usize, h: usize) -> bool => t.enable_idtx_intra && w.saturating_mul(4) <= FSC_MAX_SAMPLES && h.saturating_mul(4) <= FSC_MAX_SAMPLES;
+    "Whether luma palette mode is allowed." fn palette_y_mode_allowed(t: GeneralIntraChromaToolConfig, ym: IntraYMode, bs: usize, w: usize, h: usize) -> bool => t.allow_screen_content_tools && ym == IntraYMode::Dc && bs >= PALETTE_MIN_BLOCK_SIZE_INDEX && w.saturating_mul(4) <= PALETTE_MAX_SAMPLES && h.saturating_mul(4) <= PALETTE_MAX_SAMPLES;
+    "Whether DIP mode info is allowed." fn dip_mode_info_allowed(t: GeneralIntraChromaToolConfig, ym: IntraYMode, pal: Option<LumaPalette>, w: usize, h: usize) -> bool => t.enable_dip && ym == IntraYMode::Dc && pal.is_none() && w > 1 && h > 1 && w.saturating_mul(h) >= 8;
+    "FSC block-size group." fn fsc_bsize_group(bs: BlockSize) -> usize => FSC_BSIZE_GROUPS[bs.index()];
+    "Lossless tx-size group." fn lossless_tx_size_group(bs: BlockSize) -> usize => SIZE_GROUP[bs.index()] as usize;
+    "Maximum lossless tx size." fn lossless_max_tx_size(bs: BlockSize) -> usize => ADJUSTED_TX_SIZE[MAX_TX_SIZE_RECT[bs.index()] as usize] as usize;
+    "CfL MH direction size group." fn cfl_mh_dir_size_group(bs: BlockSize) -> usize => SIZE_GROUP[bs.index()] as usize;
+    "CfL alpha U context." const fn cfl_alpha_u_ctx(su: u8, sv: u8) -> usize => ((su - 1) * 3 + sv) as usize;
+    "CfL alpha V context." const fn cfl_alpha_v_ctx(su: u8, sv: u8) -> usize => ((sv - 1) * 3 + su) as usize;
 }
 
 #[expect(
@@ -1146,37 +633,11 @@ pub const fn cfl_alpha_v_ctx(sign_u: u8, sign_v: u8) -> usize {
 fn read_symbol(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
-    selector: TileCdfSelector,
+    sel: S,
     reason: &'static str,
-) -> Result<u8, GeneralIntraBlockModeError> {
-    cdfs.read_block_symbol(selector, symbols)
-        .map_err(|source| GeneralIntraBlockModeError::SymbolRead { reason, source })
-}
-
-fn read_literal_u8(
-    symbols: &mut SymbolDecoder<'_>,
-    bits: u32,
-    reason: &'static str,
-) -> Result<u8, GeneralIntraBlockModeError> {
-    read_literal_u32(symbols, bits, reason).map(|value| value as u8)
-}
-
-fn read_literal_u16(
-    symbols: &mut SymbolDecoder<'_>,
-    bits: u32,
-    reason: &'static str,
-) -> Result<u16, GeneralIntraBlockModeError> {
-    read_literal_u32(symbols, bits, reason).map(|value| value as u16)
-}
-
-fn read_literal_u32(
-    symbols: &mut SymbolDecoder<'_>,
-    bits: u32,
-    reason: &'static str,
-) -> Result<u32, GeneralIntraBlockModeError> {
-    symbols
-        .read_literal(bits)
-        .map_err(|source| GeneralIntraBlockModeError::Literal { reason, source })
+) -> Res<u8> {
+    cdfs.read_block_symbol(sel, symbols)
+        .map_err(|source| E::SymbolRead { reason, source })
 }
 
 #[cfg(test)]

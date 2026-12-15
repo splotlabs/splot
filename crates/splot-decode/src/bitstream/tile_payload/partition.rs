@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 5.20.3.2 partition decision boundary.
-//!
-//! Feature tracking: `DECODE-TILE-PARTITION-DECISION-BOUNDARY`.
 
 use splot_core::Error as CoreError;
 use splot_core::symbol::SymbolDecoder;
@@ -15,92 +13,64 @@ use super::partition_allowed::PartitionDecisionFacts;
 
 const EXT_PARTITION_TYPES: usize = 10;
 
-/// § 5.20.3.2 partition type.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum PartitionType {
-    /// `PARTITION_NONE`.
-    None = 0,
-    /// `PARTITION_HORZ`.
-    Horz = 1,
-    /// `PARTITION_VERT`.
-    Vert = 2,
-    /// `PARTITION_HORZ_3`.
-    Horz3 = 3,
-    /// `PARTITION_VERT_3`.
-    Vert3 = 4,
-    /// `PARTITION_HORZ_4A`.
-    Horz4A = 5,
-    /// `PARTITION_HORZ_4B`.
-    Horz4B = 6,
-    /// `PARTITION_VERT_4A`.
-    Vert4A = 7,
-    /// `PARTITION_VERT_4B`.
-    Vert4B = 8,
-    /// `PARTITION_SPLIT`.
-    Split = 9,
+pub_enums! {
+    /// § 5.20.3.2 partition type.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[repr(u8)]
+    pub enum PartitionType {
+        None = 0, Horz = 1, Vert = 2, Horz3 = 3, Vert3 = 4,
+        Horz4A = 5, Horz4B = 6, Vert4A = 7, Vert4B = 8, Split = 9,
+    }
+}
+error_enums! {
+    #[derive(Debug, thiserror::Error)]
+    pub enum PartitionDecisionError {
+        #[error("partition decision has no allowed partitions")] EmptyAllowedSet,
+        #[error("partition decision CDF selection failed: {0}")] Cdf(#[from] TileCdfError),
+        #[error("partition decision symbol read failed: {0}")] Symbol(#[from] PartitionEntrySymbolReadError),
+        #[error("partition decision literal read failed: {0}")] Literal(#[source] CoreError),
+        #[error("partition decision selected disallowed partition {partition:?}")] FinalPartitionDisallowed { partition: PartitionType },
+    }
+}
+pub_structs! {
+    /// A set of partition types, bit `PartitionType::index` per member.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct AllowedPartitions { bits: u16 }
+    /// Inputs for [`read_partition_decision`].
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct ReadPartitionDecisionInput {
+        pub(super) facts: PartitionDecisionFacts,
+        pub(super) partition_context: PartitionContextInput,
+        pub(super) square_split_context: SquareSplitContextInput,
+    }
 }
 
 impl PartitionType {
+    #[rustfmt::skip]
     pub(crate) const ALL: [Self; EXT_PARTITION_TYPES] = [
-        Self::None,
-        Self::Horz,
-        Self::Vert,
-        Self::Horz3,
-        Self::Vert3,
-        Self::Horz4A,
-        Self::Horz4B,
-        Self::Vert4A,
-        Self::Vert4B,
-        Self::Split,
+        Self::None, Self::Horz, Self::Vert, Self::Horz3, Self::Vert3,
+        Self::Horz4A, Self::Horz4B, Self::Vert4A, Self::Vert4B, Self::Split,
     ];
-
-    pub(crate) const fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// A set of partition types, bit `PartitionType::index` per member.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AllowedPartitions {
-    bits: u16,
+    crate_getters! { pub(crate) const fn index(self) -> usize => self as usize; }
 }
 
 impl AllowedPartitions {
-    #[must_use]
-    pub(crate) fn new(flags: [bool; EXT_PARTITION_TYPES]) -> Self {
-        Self::from_bits(flags.iter().enumerate().fold(0, |bits, (index, &allowed)| {
-            bits | u16::from(allowed) << index
-        }))
-    }
-
-    pub(crate) const fn from_bits(bits: u16) -> Self {
-        Self {
-            bits: bits & ((1 << EXT_PARTITION_TYPES) - 1),
-        }
-    }
-
-    pub(crate) const fn bits(self) -> u16 {
-        self.bits
-    }
-
-    pub const fn contains(self, partition: PartitionType) -> bool {
-        self.bits >> partition.index() & 1 != 0
-    }
-
-    pub(crate) const fn count(self) -> usize {
-        self.bits.count_ones() as usize
+    crate_getters! {
+        #[must_use] pub(crate) fn new(flags: [bool; EXT_PARTITION_TYPES]) -> Self => Self::from_bits(flags.iter().enumerate().fold(0, |b, (i, &ok)| b | u16::from(ok) << i));
+        pub(crate) const fn from_bits(bits: u16) -> Self => Self { bits: bits & ((1 << EXT_PARTITION_TYPES) - 1) };
+        pub(crate) const fn bits(self) -> u16 => self.bits;
+        pub const fn contains(self, partition: PartitionType) -> bool => self.bits >> partition.index() & 1 != 0;
+        pub(crate) const fn count(self) -> usize => self.bits.count_ones() as usize;
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RectPartitionFamily {
-    non_ext: PartitionType,
-    three_way: PartitionType,
-    four_way_a: PartitionType,
-    four_way_b: PartitionType,
+pub_structs! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct RectPartitionFamily {
+        non_ext: PartitionType, three_way: PartitionType,
+        four_way_a: PartitionType, four_way_b: PartitionType,
+    }
 }
-
 impl RectPartitionFamily {
     const HORZ: Self = Self {
         non_ext: PartitionType::Horz,
@@ -114,71 +84,17 @@ impl RectPartitionFamily {
         four_way_a: PartitionType::Vert4A,
         four_way_b: PartitionType::Vert4B,
     };
-
-    const fn for_rect_type(rect_type: RectPartitionType) -> Self {
-        match rect_type {
-            RectPartitionType::Horz => Self::HORZ,
-            RectPartitionType::Vert => Self::VERT,
-        }
-    }
-
-    const fn final_partition(
-        self,
-        do_ext_partition: bool,
-        do_uneven_4way_partition: bool,
-        uneven_4way_partition_type: bool,
-    ) -> PartitionType {
-        if !do_ext_partition {
-            return self.non_ext;
-        }
-        if !do_uneven_4way_partition {
-            return self.three_way;
-        }
-        if uneven_4way_partition_type {
-            self.four_way_b
-        } else {
-            self.four_way_a
-        }
-    }
-
-    const fn has_any_allowed(self, allowed: AllowedPartitions) -> bool {
-        allowed.contains(self.non_ext)
-            || allowed.contains(self.three_way)
-            || allowed.contains(self.four_way_a)
-            || allowed.contains(self.four_way_b)
+    crate_getters! {
+        const fn for_rect_type(rt: RectPartitionType) -> Self => match rt { RectPartitionType::Horz => Self::HORZ, RectPartitionType::Vert => Self::VERT };
+        const fn final_partition(self, do_ext: bool, do_4way: bool, ptype: bool) -> PartitionType => if !do_ext { self.non_ext } else if !do_4way { self.three_way } else if ptype { self.four_way_b } else { self.four_way_a };
+        const fn has_any_allowed(self, a: AllowedPartitions) -> bool => a.contains(self.non_ext) || a.contains(self.three_way) || a.contains(self.four_way_a) || a.contains(self.four_way_b);
     }
 }
 
-/// Everything `read_partition_decision` reads, small enough to pass in
-/// registers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReadPartitionDecisionInput {
-    pub(super) facts: PartitionDecisionFacts,
-    pub(super) partition_context: PartitionContextInput,
-    pub(super) square_split_context: SquareSplitContextInput,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum PartitionDecisionError {
-    #[error("partition decision has no allowed partitions")]
-    EmptyAllowedSet,
-    #[error("partition decision CDF selection failed: {0}")]
-    Cdf(#[from] TileCdfError),
-    #[error("partition decision symbol read failed: {0}")]
-    Symbol(#[from] PartitionEntrySymbolReadError),
-    #[error("partition decision literal read failed: {0}")]
-    Literal(#[source] CoreError),
-    #[error("partition decision selected disallowed partition {partition:?}")]
-    FinalPartitionDisallowed { partition: PartitionType },
-}
-
-/// The source of the § 5.20.3.2 partition symbols: the decoder reads them,
-/// and the encoder answers and writes them for a chosen partition, so
-/// both run the one `read_partition` branching.
+/// Source of the § 5.20.3.2 partition symbols shared by decoder and encoder.
 pub trait PartitionSymbols {
     /// Error type returned by symbol operations.
     type Error: From<PartitionDecisionError>;
-
     /// A boolean `S()` symbol coded with the row of `selector`.
     fn flag(
         &mut self,
@@ -186,14 +102,12 @@ pub trait PartitionSymbols {
         selector: TileCdfSelector,
         cdfs: &mut TileCdfSubset,
     ) -> Result<bool, Self::Error>;
-
     /// The `uneven_4way_partition_type` `L(1)` literal.
     fn bit(&mut self) -> Result<bool, Self::Error>;
 }
 
 impl PartitionSymbols for SymbolDecoder<'_> {
     type Error = PartitionDecisionError;
-
     #[expect(
         clippy::inline_always,
         reason = "constant selectors fold into a direct row read"
@@ -207,7 +121,6 @@ impl PartitionSymbols for SymbolDecoder<'_> {
     ) -> Result<bool, Self::Error> {
         Ok(cdfs.read_partition_flag(selector, self)?)
     }
-
     #[inline]
     fn bit(&mut self) -> Result<bool, Self::Error> {
         Ok(self
@@ -218,14 +131,8 @@ impl PartitionSymbols for SymbolDecoder<'_> {
 }
 
 impl PartitionDecisionError {
-    pub(crate) fn is_source_read_failure(&self) -> bool {
-        match self {
-            Self::Literal(_) => true,
-            Self::Symbol(PartitionEntrySymbolReadError::Symbol(error)) => {
-                !matches!(error, CoreError::InvalidSymbolCdf { .. })
-            }
-            _ => false,
-        }
+    crate_getters! {
+        pub(crate) fn is_source_read_failure(&self) -> bool => matches!(self, Self::Literal(_)) || matches!(self, Self::Symbol(PartitionEntrySymbolReadError::Symbol(e)) if !matches!(e, CoreError::InvalidSymbolCdf { .. }));
     }
 }
 
@@ -236,20 +143,15 @@ pub fn read_partition_decision<S: PartitionSymbols + ?Sized>(
     cdfs: &mut TileCdfSubset,
     symbols: &mut S,
 ) -> Result<PartitionType, S::Error> {
-    let allowed = input.facts.allowed();
-    if allowed.count() == 0 {
+    if input.facts.allowed().count() == 0 {
         return Err(PartitionDecisionError::EmptyAllowedSet.into());
     }
-
     if let Some(partition) = input.facts.unread_partition() {
         return Ok(partition);
     }
-
     read_partition_symbols(input, cdfs, symbols)
 }
 
-/// The symbol reads of [`read_partition_decision`] for a block whose facts
-/// give no unread partition.
 #[expect(clippy::inline_always, reason = "measured: once per partition node")]
 #[inline(always)]
 pub(crate) fn read_partition_symbols<S: PartitionSymbols + ?Sized>(
@@ -257,36 +159,26 @@ pub(crate) fn read_partition_symbols<S: PartitionSymbols + ?Sized>(
     cdfs: &mut TileCdfSubset,
     symbols: &mut S,
 ) -> Result<PartitionType, S::Error> {
-    let allowed = input.facts.allowed();
-    if allowed.contains(PartitionType::None) {
-        let do_split = symbols.flag(
-            "do_split",
-            input.partition_context.do_split_selector(),
-            cdfs,
-        )?;
-        if !do_split {
-            return Ok(PartitionType::None);
-        }
+    let (facts, ctx, allowed) = (input.facts, input.partition_context, input.facts.allowed());
+    if allowed.contains(PartitionType::None)
+        && !symbols.flag("do_split", ctx.do_split_selector(), cdfs)?
+    {
+        return Ok(PartitionType::None);
     }
-
-    if allowed.contains(PartitionType::Split) {
-        let do_square_split = symbols.flag(
+    if allowed.contains(PartitionType::Split)
+        && symbols.flag(
             "do_square_split",
             input.square_split_context.do_square_split_selector(),
             cdfs,
-        )?;
-        if do_square_split {
-            return Ok(PartitionType::Split);
-        }
+        )?
+    {
+        return Ok(PartitionType::Split);
     }
-
-    let (facts, context) = (input.facts, input.partition_context);
-    let rect_type = resolve_rect_type(facts, &context, cdfs, symbols)?;
-    let partition = read_rect_partition(facts, &context, rect_type, cdfs, symbols)?;
+    let rect_type = resolve_rect_type(facts, &ctx, cdfs, symbols)?;
+    let partition = read_rect_partition(facts, &ctx, rect_type, cdfs, symbols)?;
     if !allowed.contains(partition) {
         return Err(PartitionDecisionError::FinalPartitionDisallowed { partition }.into());
     }
-
     Ok(partition)
 }
 
@@ -297,51 +189,36 @@ pub(crate) fn read_partition_symbols<S: PartitionSymbols + ?Sized>(
 #[inline(always)]
 fn read_rect_partition<S: PartitionSymbols + ?Sized>(
     facts: PartitionDecisionFacts,
-    context: &PartitionContextInput,
-    rect_type: RectPartitionType,
+    ctx: &PartitionContextInput,
+    rt: RectPartitionType,
     cdfs: &mut TileCdfSubset,
-    symbols: &mut S,
+    sym: &mut S,
 ) -> Result<PartitionType, S::Error> {
-    let family = RectPartitionFamily::for_rect_type(rect_type);
-    let allowed = facts.allowed();
-    let non_ext_allowed = allowed.contains(family.non_ext);
-    let ext_allowed3 = allowed.contains(family.three_way);
-    let ext_allowed4 = allowed.contains(family.four_way_a) || allowed.contains(family.four_way_b);
-    let ext_allowed = ext_allowed3 || ext_allowed4;
-
-    let do_ext_partition = if non_ext_allowed && ext_allowed {
-        symbols.flag(
-            "do_ext_partition",
-            context.do_ext_partition_selector(rect_type),
-            cdfs,
-        )?
+    let (fam, allowed) = (RectPartitionFamily::for_rect_type(rt), facts.allowed());
+    let (non_ext, ext3) = (
+        allowed.contains(fam.non_ext),
+        allowed.contains(fam.three_way),
+    );
+    let ext4 = allowed.contains(fam.four_way_a) || allowed.contains(fam.four_way_b);
+    let ext = ext3 || ext4;
+    let do_ext = if non_ext && ext {
+        sym.flag("do_ext_partition", ctx.do_ext_partition_selector(rt), cdfs)?
     } else {
-        ext_allowed
+        ext
     };
-
-    let do_uneven_4way_partition = if !do_ext_partition {
+    let do_4way = if !do_ext {
         false
-    } else if ext_allowed3 && ext_allowed4 {
-        symbols.flag(
+    } else if ext3 && ext4 {
+        sym.flag(
             "do_uneven_4way_partition",
-            context.do_uneven_4way_partition_selector(rect_type),
+            ctx.do_uneven_4way_partition_selector(rt),
             cdfs,
         )?
     } else {
-        ext_allowed4
+        ext4
     };
-
-    let uneven_4way_partition_type = if do_uneven_4way_partition {
-        symbols.bit()?
-    } else {
-        false
-    };
-
-    Ok(family.final_partition(
-        do_ext_partition,
-        do_uneven_4way_partition,
-        uneven_4way_partition_type,
-    ))
+    let ptype = if do_4way { sym.bit()? } else { false };
+    Ok(fam.final_partition(do_ext, do_4way, ptype))
 }
 
 #[expect(
@@ -351,25 +228,20 @@ fn read_rect_partition<S: PartitionSymbols + ?Sized>(
 #[inline(always)]
 fn resolve_rect_type<S: PartitionSymbols + ?Sized>(
     facts: PartitionDecisionFacts,
-    context: &PartitionContextInput,
+    ctx: &PartitionContextInput,
     cdfs: &mut TileCdfSubset,
-    symbols: &mut S,
+    sym: &mut S,
 ) -> Result<RectPartitionType, S::Error> {
-    if let Some(rect_type) = facts.rect_type() {
-        return Ok(rect_type);
+    if let Some(rt) = facts.rect_type() {
+        return Ok(rt);
     }
-
-    let allow_horz = RectPartitionFamily::HORZ.has_any_allowed(facts.allowed());
-    let allow_vert = RectPartitionFamily::VERT.has_any_allowed(facts.allowed());
-    if !allow_horz {
+    if !RectPartitionFamily::HORZ.has_any_allowed(facts.allowed()) {
         return Ok(RectPartitionType::Vert);
     }
-    if !allow_vert {
+    if !RectPartitionFamily::VERT.has_any_allowed(facts.allowed()) {
         return Ok(RectPartitionType::Horz);
     }
-
-    let rect_type = symbols.flag("rect_type", context.rect_type_selector(), cdfs)?;
-    Ok(if rect_type {
+    Ok(if sym.flag("rect_type", ctx.rect_type_selector(), cdfs)? {
         RectPartitionType::Vert
     } else {
         RectPartitionType::Horz

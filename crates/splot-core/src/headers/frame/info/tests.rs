@@ -8,1325 +8,1379 @@ use crate::headers::frame::inter::{InterStop, MvPrecision, NUM_REF_FRAMES};
 use crate::headers::frame::ref_state::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
 use crate::headers::frame::restoration::FrameRestorationType;
 use crate::headers::frame::tail::TxMode;
+use crate::hls::MfhFrameSize;
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo};
 use crate::span::ByteOffset;
-
-use crate::test_bits::Bits;
-
+use crate::test_bits::{Bits, bits_bytes, tbits};
 fn base_seq() -> SequenceHeader {
-    let mut seq = SequenceHeader::minimal_intra(4096, 2304).expect("4096x2304 is a valid maximum");
-    seq.inter.as_mut().unwrap().order_hint_bits = 4;
-    seq.inter.as_mut().unwrap().num_ref_frames = 8;
+    let mut seq = SequenceHeader::minimal_intra(4096, 2304).unwrap();
+    let ic = seq.inter.as_mut().unwrap();
+    (ic.order_hint_bits, ic.num_ref_frames) = (4, 8);
     seq
 }
-
-fn parse_body(
-    data: &[u8],
-    obu_type: ObuType,
-    first_picture_in_tu: bool,
-    seq: &SequenceHeader,
-) -> Result<(FrameHeaderCore, u64)> {
-    parse_body_with_mfh(data, obu_type, first_picture_in_tu, seq, None)
+fn single_pic_seq() -> SequenceHeader {
+    let mut seq = base_seq();
+    seq.general.single_picture_header_flag = true;
+    seq
 }
-
-fn parse_body_with_mfh(
-    data: &[u8],
-    obu_type: ObuType,
-    first_picture_in_tu: bool,
-    seq: &SequenceHeader,
-    mfh_view: Option<&MultiFrameHeaderRecord>,
-) -> Result<(FrameHeaderCore, u64)> {
-    parse_body_with_ref(data, obu_type, first_picture_in_tu, seq, mfh_view, None)
+fn ref_with_slot(slot: usize, w: u32, h: u32, oh: u32, q: u32) -> ReferenceHeaderState {
+    let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    let mut f = RefSlotFacts::minimal(w, h, oh);
+    f.base_q_idx = q;
+    rs.slots[slot] = RefSlotState::Valid(f);
+    rs
 }
-
 fn parse_body_with_ref(
     data: &[u8],
-    obu_type: ObuType,
-    first_picture_in_tu: bool,
+    obu: ObuType,
+    first: bool,
     seq: &SequenceHeader,
-    mfh_view: Option<&MultiFrameHeaderRecord>,
-    reference_state: Option<&ReferenceHeaderState>,
+    mfh: Option<&MultiFrameHeaderRecord>,
+    rs: Option<&ReferenceHeaderState>,
 ) -> Result<(FrameHeaderCore, u64)> {
-    let mut reader = BitReader::new(data, ByteOffset::new(0));
-    let prefix = parse_frame_header_prefix(&mut reader, obu_type, Some(first_picture_in_tu))?;
-    let mut core = init_core_from_prefix(&prefix, obu_type, first_picture_in_tu);
-    parse_core_body(&mut reader, &mut core, seq, mfh_view, reference_state)?;
-    let consumed = reader.consumed_bits();
-    Ok((core, consumed))
+    let mut r = BitReader::new(data, ByteOffset::new(0));
+    let prefix = parse_frame_header_prefix(&mut r, obu, Some(first))?;
+    let mut core = init_core_from_prefix(&prefix, obu, first);
+    parse_core_body(&mut r, &mut core, seq, mfh, rs)?;
+    Ok((core, r.consumed_bits()))
 }
-
-#[test]
-fn frame_header_core_reads_direct_sequence_reference() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(1), raw("001"), f(5, 4), f(1920 - 1, 12) }
-    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("00100"), f(90, 8), raw("000000") }
-    bits.f(0, 2);
-    let data = bits.into_bytes();
-    let (core, consumed) = parse_body(&data, ObuType::ClosedLoopKey, true, &base_seq()).unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    assert!(core.cur_mfh_id.is_zero());
-    assert_eq!(core.seq_header_id_in_frame_header, Some(1));
-    assert_eq!(core.frame_type, Some(FrameType::Key));
-    assert_eq!(core.frame_is_intra, Some(true));
-    assert_eq!(core.immediate_output_frame, Some(false));
-    assert_eq!(core.implicit_output_frame, Some(false));
-    assert_eq!(core.order_hint_lsb, Some(5));
-    assert_eq!(core.refresh_frame_flags, Some((1 << 8) - 1));
-    assert_eq!(core.frame_size, Some(FrameSize::new(1920, 1080)));
-    assert_eq!(core.allow_screen_content_tools, Some(false));
-    assert_eq!(core.allow_intrabc, Some(false));
-    assert_eq!(core.disable_cdf_update, Some(false));
-    let tile_info = core.tile_info.as_ref().unwrap();
-    assert_eq!(tile_info.tile_cols, 1);
-    assert_eq!(tile_info.tile_rows, 1);
-    assert_eq!(tile_info.context_update_tile_id, 0);
-    assert_eq!(tile_info.tile_size_bytes, None);
-    assert_eq!(core.quantization_params.unwrap().base_q_idx, 90);
-    assert!(!core.segmentation_params.unwrap().segmentation_enabled);
-    assert!(!core.setup_qm_params.unwrap().using_qmatrix);
-    assert!(!core.delta_q_params.unwrap().delta_q_present);
-    let lossless = core.lossless_info.unwrap();
-    assert!(!lossless.coded_lossless);
-    assert!(!lossless.has_lossless_segment);
-    assert!(!lossless.allow_tcq);
-    assert!(!lossless.allow_parity_hiding);
-    let deblocking = core.deblocking_filter_params.unwrap();
-    assert_eq!(deblocking.apply_deblocking_filter, [false; 4]);
-    assert!(!core.gdf_params.unwrap().gdf_frame_enable);
-    assert!(!core.cdef_params.unwrap().cdef_frame_enable);
-    let tail = core.intra_tail.as_ref().unwrap();
-    assert_eq!(tail.tx_mode, TxMode::Largest);
-    assert_eq!(tail.reduced_tx_set, 0);
-    assert!(!tail.film_grain.apply_grain);
-    assert_eq!(consumed, 4 + 33 + 14 + 2 + 3);
+fn parse_body(
+    data: &[u8],
+    obu: ObuType,
+    first: bool,
+    seq: &SequenceHeader,
+) -> Result<(FrameHeaderCore, u64)> {
+    parse_body_with_ref(data, obu, first, seq, None, None)
 }
-
-fn mfh_record(
-    mfh_frame_size: Option<crate::hls::MfhFrameSize>,
-    seg: Option<&(bool, bool, SegmentInfo)>,
-) -> MultiFrameHeaderRecord {
-    let (present, ext, allow, info) = match seg {
-        Some(&(ext, allow, info)) => (true, Some(ext), Some(allow), Some(info)),
-        None => (false, None, None, None),
-    };
-    MultiFrameHeaderRecord {
-        mfh_id: MfhId::from_raw(1),
-        mfh_seq_header_id: SequenceHeaderId::try_new(0).unwrap(),
-        mfh_tlayer_id: crate::types::TemporalLayerId::from_bits(0),
-        mfh_mlayer_id: crate::types::EmbeddedLayerId::from_bits(0),
-        mfh_frame_size,
-        mfh_seg_info_present_flag: present,
-        mfh_ext_seg_flag: ext,
-        mfh_allow_seg_info_change: allow,
-        mfh_segment_info: info,
-        mfh_deblocking_filter_update: false,
-        mfh_apply_deblocking_filter: [false; 4],
-        offset: ByteOffset::new(0),
-    }
+fn run_clk(seq: &SequenceHeader, build: impl FnOnce(&mut Bits)) -> (FrameHeaderCore, u64) {
+    parse_body(&bits_bytes(build), ObuType::ClosedLoopKey, true, seq).unwrap()
 }
-
-fn mfh_record_with_deblocking(
-    mfh_frame_size: Option<crate::hls::MfhFrameSize>,
-    update: bool,
-    apply: [bool; 4],
-) -> MultiFrameHeaderRecord {
-    let mut record = mfh_record(mfh_frame_size, None);
-    record.mfh_deblocking_filter_update = update;
-    record.mfh_apply_deblocking_filter = apply;
-    record
-}
-
-#[test]
-fn frame_header_core_mfh_deblocking_update_copies_apply_no_apply_bits() {
-    let mfh_size = Some(crate::hls::MfhFrameSize {
+fn mfh_size_1080p() -> MfhFrameSize {
+    MfhFrameSize {
         width_bits: 12,
         height_bits: 12,
-        width_minus_1: 1920 - 1,
-        height_minus_1: 1080 - 1,
-    });
-    let record = mfh_record_with_deblocking(mfh_size, true, [true, false, true, true]);
-    let view = record;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(1), raw("000"), f(7, 4), raw("00100"), f(70, 8) }
-    crate::test_bits::tbits! { bits; raw("0000000"), f(0, 2) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body_with_mfh(
-        &data,
-        ObuType::ClosedLoopKey,
-        true,
-        &base_seq(),
-        Some(&view),
-    )
-    .unwrap();
-    let deblocking = core.deblocking_filter_params.unwrap();
-    assert_eq!(
-        deblocking.apply_deblocking_filter,
-        [true, false, true, true],
-        "the MFH update arm copies apply_deblocking_filter from the record"
-    );
-    assert_eq!(deblocking.df_delta_q, [0; 4]);
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    assert!(core.intra_tail.is_some());
+        width_minus_1: 1919,
+        height_minus_1: 1079,
+    }
 }
-
+fn mfh_record(mfh_frame_size: Option<MfhFrameSize>, with_seg: bool) -> MultiFrameHeaderRecord {
+    let mut rec = MultiFrameHeaderRecord::minimal(MfhId::from_raw(1), SequenceHeaderId::ZERO);
+    rec.mfh_frame_size = mfh_frame_size;
+    if with_seg {
+        let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
+        features[3][0] = SegmentFeature {
+            enabled: true,
+            data: 7,
+        };
+        (
+            rec.mfh_seg_info_present_flag,
+            rec.mfh_ext_seg_flag,
+            rec.mfh_allow_seg_info_change,
+        ) = (true, Some(false), Some(false));
+        rec.mfh_segment_info = Some(SegmentInfo {
+            num_segments: 8,
+            features,
+        });
+    }
+    rec
+}
 fn byte_aligned_filter_seq() -> SequenceHeader {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().order_hint_bits = 5;
     seq
 }
-
 fn intra_body_up_to_filter_cluster() -> Bits {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("001"), f(5, 5), f(16 - 1, 12) }
-    crate::test_bits::tbits! { bits; f(16 - 1, 12), raw("001"), f(90, 8), raw("000") }
-    bits
+    let mut b = Bits::default();
+    tbits! { b; uvlc(0), uvlc(0), raw("001"), f(5, 5), f(15, 12), f(15, 12), raw("001"), f(90, 8), raw("000") }
+    b
 }
-
-fn assert_truncated_filter_cluster_preserves_facts(core: &FrameHeaderCore) {
+fn check_filter_eof(
+    seq: &SequenceHeader,
+    extra: &str,
+    trunc: usize,
+    exp_df: bool,
+    exp_gdf_false: bool,
+    exp_lr: bool,
+) -> FrameHeaderCore {
+    let mut b = intra_body_up_to_filter_cluster();
+    assert_eq!(b.bit_len(), 48);
+    b.raw(extra);
+    let mut data = b.into_bytes();
+    data.truncate(trunc);
+    let (c, _) = parse_body(&data, ObuType::ClosedLoopKey, true, seq).unwrap();
+    assert_eq!(c.status, FrameHeaderParseStatus::StoppedInsideFilterParams);
     assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::StoppedInsideFilterParams,
-        "a mid-cluster truncation reports StoppedInsideFilterParams"
+        (
+            c.frame_size,
+            c.immediate_output_frame,
+            c.implicit_output_frame
+        ),
+        (Some(FrameSize::new(16, 16)), Some(false), Some(false))
+    );
+    assert!(c.quantization_params.is_some() && c.tile_info.is_some());
+    assert_eq!(
+        (c.deblocking_filter_params.is_some(), c.lr_params.is_some()),
+        (exp_df, exp_lr)
     );
     assert_eq!(
-        core.frame_size,
-        Some(FrameSize::new(16, 16)),
-        "frame_size parsed before the cluster must survive the truncation"
+        c.gdf_params.as_ref().map(|g| g.gdf_frame_enable),
+        exp_gdf_false.then_some(false)
     );
-    assert_eq!(core.immediate_output_frame, Some(false));
-    assert_eq!(core.implicit_output_frame, Some(false));
-    assert!(
-        core.quantization_params.is_some(),
-        "quantization_params parsed before the cluster must survive"
-    );
-    assert!(
-        core.tile_info.is_some(),
-        "tile_info parsed before the cluster must survive"
-    );
+    c
 }
-
 #[test]
-fn frame_header_core_eof_inside_deblocking_filter_params_preserves_facts() {
-    let mut bits = intra_body_up_to_filter_cluster();
-    let cluster_start = bits.bit_len();
+fn frame_header_core_reads_direct_sequence_reference() {
+    let (c, n) = run_clk(&base_seq(), |b| {
+        tbits! { b; uvlc(0), uvlc(1), raw("001"), f(5, 4), f(1919, 12), f(1079, 12), raw("00100"), f(90, 8), raw("000000"), f(0, 2) }
+    });
+    assert_eq!(c.status, FrameHeaderParseStatus::IntraHeaderComplete);
+    assert!(c.cur_mfh_id.is_zero());
     assert_eq!(
-        cluster_start, 48,
-        "with order_hint_bits == 5 the loop-filter cluster starts on byte 6"
+        (
+            c.seq_header_id_in_frame_header,
+            c.frame_type,
+            c.frame_is_intra,
+            c.immediate_output_frame,
+            c.implicit_output_frame,
+            c.order_hint_lsb
+        ),
+        (
+            Some(1),
+            Some(FrameType::Key),
+            Some(true),
+            Some(false),
+            Some(false),
+            Some(5)
+        )
     );
-    bits.bit(0);
-    let mut data = bits.into_bytes();
-    data.truncate(6); // 48 bits: the deblocking apply reads overrun
-    let (core, _) = parse_body(
-        &data,
+    assert_eq!(
+        (
+            c.refresh_frame_flags,
+            c.frame_size,
+            c.allow_screen_content_tools,
+            c.allow_intrabc,
+            c.disable_cdf_update
+        ),
+        (
+            Some(0xff),
+            Some(FrameSize::new(1920, 1080)),
+            Some(false),
+            Some(false),
+            Some(false)
+        )
+    );
+    let t = c.tile_info.as_ref().unwrap();
+    assert_eq!(
+        (
+            t.tile_cols,
+            t.tile_rows,
+            t.context_update_tile_id,
+            t.tile_size_bytes
+        ),
+        (1, 1, 0, None)
+    );
+    assert_eq!(c.quantization_params.unwrap().base_q_idx, 90);
+    assert!(
+        !c.segmentation_params.unwrap().segmentation_enabled
+            && !c.setup_qm_params.unwrap().using_qmatrix
+            && !c.delta_q_params.unwrap().delta_q_present
+    );
+    let ll = c.lossless_info.unwrap();
+    assert!(
+        !ll.coded_lossless && !ll.has_lossless_segment && !ll.allow_tcq && !ll.allow_parity_hiding
+    );
+    assert_eq!(
+        c.deblocking_filter_params.unwrap().apply_deblocking_filter,
+        [false; 4]
+    );
+    assert!(!c.gdf_params.unwrap().gdf_frame_enable && !c.cdef_params.unwrap().cdef_frame_enable);
+    let tail = c.intra_tail.as_ref().unwrap();
+    assert_eq!(
+        (
+            tail.tx_mode,
+            tail.reduced_tx_set,
+            tail.film_grain.apply_grain,
+            n
+        ),
+        (TxMode::Largest, 0, false, 56)
+    );
+}
+#[test]
+fn frame_header_core_mfh_deblocking_update_copies_apply_no_apply_bits() {
+    let mut rec = mfh_record(Some(mfh_size_1080p()), false);
+    rec.mfh_deblocking_filter_update = true;
+    rec.mfh_apply_deblocking_filter = [true, false, true, true];
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(1), raw("000"), f(7, 4), raw("00100"), f(70, 8), raw("0000000"), f(0, 2) },
+    );
+    let (c, _) = parse_body_with_ref(
+        &d,
         ObuType::ClosedLoopKey,
         true,
-        &byte_aligned_filter_seq(),
+        &base_seq(),
+        Some(&rec),
+        None,
     )
     .unwrap();
-    assert_truncated_filter_cluster_preserves_facts(&core);
+    let df = c.deblocking_filter_params.unwrap();
     assert_eq!(
-        core.deblocking_filter_params, None,
-        "the truncated deblocking structure leaves its field None"
+        (
+            df.apply_deblocking_filter,
+            df.df_delta_q,
+            c.status,
+            c.intra_tail.is_some()
+        ),
+        (
+            [true, false, true, true],
+            [0; 4],
+            FrameHeaderParseStatus::IntraHeaderComplete,
+            true
+        )
     );
-    assert_eq!(core.gdf_params, None);
-    assert_eq!(core.cdef_params, None);
 }
-
+#[test]
+fn frame_header_core_eof_inside_deblocking_filter_params_preserves_facts() {
+    assert_eq!(
+        check_filter_eof(&byte_aligned_filter_seq(), "0", 6, false, false, false).cdef_params,
+        None
+    );
+}
 #[test]
 fn frame_header_core_eof_inside_gdf_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
-    seq.filter.as_mut().unwrap().enable_gdf = true; // gdf_params() reads bits instead of short-circuiting
-    let mut bits = intra_body_up_to_filter_cluster();
-    bits.raw("11110000");
+    seq.filter.as_mut().unwrap().enable_gdf = true;
     assert_eq!(
-        bits.bit_len(),
-        56,
-        "deblocking consumes exactly byte 6 so gdf starts on byte 7"
+        check_filter_eof(&seq, "111100001", 7, true, false, false).cdef_params,
+        None
     );
-    bits.bit(1);
-    let mut data = bits.into_bytes();
-    data.truncate(7); // 56 bits: the gdf_frame_enable read overruns
-    let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-    assert_truncated_filter_cluster_preserves_facts(&core);
-    assert!(
-        core.deblocking_filter_params.is_some(),
-        "deblocking parsed before the gdf truncation must survive"
-    );
-    assert_eq!(
-        core.gdf_params, None,
-        "the truncated gdf structure stays None"
-    );
-    assert_eq!(core.cdef_params, None);
 }
-
 #[test]
 fn frame_header_core_eof_inside_cdef_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
-    seq.filter.as_mut().unwrap().enable_cdef = true; // cdef_params() reads bits instead of short-circuiting
-    let mut bits = intra_body_up_to_filter_cluster();
-    bits.raw("111100001");
-    let mut data = bits.into_bytes();
-    data.truncate(7); // 56 bits: the cdef_frame_enable read overruns
-    let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-    assert_truncated_filter_cluster_preserves_facts(&core);
-    assert!(
-        core.deblocking_filter_params.is_some(),
-        "deblocking parsed before the cdef truncation must survive"
-    );
+    seq.filter.as_mut().unwrap().enable_cdef = true;
     assert_eq!(
-        core.gdf_params.as_ref().map(|g| g.gdf_frame_enable),
-        Some(false),
-        "the frame-disabled gdf structure parsed (no bits) before the cdef truncation"
-    );
-    assert_eq!(
-        core.cdef_params, None,
-        "the truncated cdef structure stays None"
+        check_filter_eof(&seq, "111100001", 7, true, true, false).cdef_params,
+        None
     );
 }
-
 #[test]
 fn frame_header_core_intra_tail_parses_lr_ccso_and_tail_to_completion() {
     let mut seq = byte_aligned_filter_seq();
-    seq.filter.as_mut().unwrap().enable_restoration = true;
-    seq.filter.as_mut().unwrap().lr_uv_pc_wiener_disabled = true;
-    seq.filter.as_mut().unwrap().enable_ccso = true;
-    let mut bits = intra_body_up_to_filter_cluster();
-    crate::test_bits::tbits! { bits; raw("00"), ns(0, 4), ns(0, 2), ns(0, 2), raw("10001") }
-    bits.f(3, 2);
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    let lr = core.lr_params.as_ref().unwrap();
-    assert!(!lr.uses_lr);
-    assert_eq!(lr.planes.len(), 3);
+    let flt = seq.filter.as_mut().unwrap();
+    (
+        flt.enable_restoration,
+        flt.lr_uv_pc_wiener_disabled,
+        flt.enable_ccso,
+    ) = (true, true, true);
+    let mut b = intra_body_up_to_filter_cluster();
+    tbits! { b; raw("00"), ns(0, 4), ns(0, 2), ns(0, 2), raw("10001"), f(3, 2) }
+    let (c, _) = parse_body(&b.into_bytes(), ObuType::ClosedLoopKey, true, &seq).unwrap();
+    assert_eq!(c.status, FrameHeaderParseStatus::IntraHeaderComplete);
+    let lr = c.lr_params.as_ref().unwrap();
     assert!(
-        lr.planes
-            .iter()
-            .all(|p| p.restoration_type == FrameRestorationType::None)
+        !lr.uses_lr
+            && lr.planes.len() == 3
+            && lr
+                .planes
+                .iter()
+                .all(|p| p.restoration_type == FrameRestorationType::None)
     );
-    let ccso = core.ccso_params.as_ref().unwrap();
-    assert_eq!(ccso.ccso_frame_flag, Some(true));
-    assert_eq!(ccso.planes.len(), 3);
+    let ccso = c.ccso_params.as_ref().unwrap();
+    assert_eq!((ccso.ccso_frame_flag, ccso.planes.len()), (Some(true), 3));
     assert!(ccso.planes.iter().all(|p| !p.ccso_planes));
-    let tail = core.intra_tail.as_ref().expect("intra tail parsed");
-    assert_eq!(tail.tx_mode, TxMode::Select);
-    assert_eq!(tail.reduced_tx_set, 3);
-    assert!(!tail.reference_select);
-    assert!(!tail.skip_mode_present);
-    assert!(!tail.allow_bawp);
-    assert!(!tail.use_global_motion);
-    assert!(!tail.film_grain.apply_grain);
+    let tail = c.intra_tail.as_ref().unwrap();
+    assert_eq!(
+        (
+            tail.tx_mode,
+            tail.reduced_tx_set,
+            tail.reference_select,
+            tail.skip_mode_present,
+            tail.allow_bawp,
+            tail.use_global_motion,
+            tail.film_grain.apply_grain
+        ),
+        (TxMode::Select, 3, false, false, false, false, false)
+    );
 }
-
 #[test]
 fn frame_header_core_frame_filters_on_parses_wienerns_bank() {
     let mut seq = byte_aligned_filter_seq();
-    seq.filter.as_mut().unwrap().enable_restoration = true;
-    seq.filter.as_mut().unwrap().lr_pc_wiener_disabled = true;
-    seq.filter.as_mut().unwrap().lr_uv_pc_wiener_disabled = true;
-    seq.filter.as_mut().unwrap().enable_ccso = true;
-    let mut bits = intra_body_up_to_filter_cluster();
-    crate::test_bits::tbits! { bits; raw("00"), ns(1, 2), bit(1), f(1, 3), ns(0, 2), ns(0, 2) }
-    crate::test_bits::tbits! { bits; raw("101110001"), f(3, 2) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    assert_eq!(core.frame_size, Some(FrameSize::new(16, 16)));
-    assert!(core.deblocking_filter_params.is_some());
-    let lr = core.lr_params.as_ref().expect("lr_params parsed fully");
-    assert!(lr.uses_lr, "luma RESTORE_WIENER_NONSEP uses LR");
-    assert_eq!(lr.planes.len(), 3);
+    let flt = seq.filter.as_mut().unwrap();
+    (
+        flt.enable_restoration,
+        flt.lr_pc_wiener_disabled,
+        flt.lr_uv_pc_wiener_disabled,
+        flt.enable_ccso,
+    ) = (true, true, true, true);
+    let mut b = intra_body_up_to_filter_cluster();
+    tbits! { b; raw("00"), ns(1, 2), bit(1), f(1, 3), ns(0, 2), ns(0, 2), raw("101110001"), f(3, 2) }
+    let (c, _) = parse_body(&b.into_bytes(), ObuType::ClosedLoopKey, true, &seq).unwrap();
     assert_eq!(
-        lr.planes[0].restoration_type,
-        FrameRestorationType::WienerNonsep
+        (c.status, c.frame_size),
+        (
+            FrameHeaderParseStatus::IntraHeaderComplete,
+            Some(FrameSize::new(16, 16))
+        )
     );
-    assert!(lr.planes[0].frame_filters_on);
-    assert_eq!(lr.planes[0].num_filter_classes, Some(2));
-    let bank = lr.planes[0]
-        .frame_filter_bank
-        .as_ref()
-        .expect("frame_filters_on carries the parsed bank");
-    assert_eq!(bank.classes.len(), 2);
-    assert_eq!(bank.classes[1].match_index, 1);
-    assert!(bank.classes.iter().all(|class| class.merged));
-    assert_eq!(lr.planes[1].restoration_type, FrameRestorationType::None);
-    assert!(!lr.planes[1].frame_filters_on);
-    assert_eq!(lr.loop_restoration_size[0], 256);
-    assert!(core.ccso_params.is_some());
-    assert!(core.intra_tail.is_some());
+    let lr = c.lr_params.as_ref().unwrap();
+    assert!(lr.uses_lr && lr.planes.len() == 3 && lr.loop_restoration_size[0] == 256);
+    assert_eq!(
+        (
+            lr.planes[0].restoration_type,
+            lr.planes[0].frame_filters_on,
+            lr.planes[0].num_filter_classes
+        ),
+        (FrameRestorationType::WienerNonsep, true, Some(2))
+    );
+    let bank = lr.planes[0].frame_filter_bank.as_ref().unwrap();
+    assert_eq!((bank.classes.len(), bank.classes[1].match_index), (2, 1));
+    assert!(bank.classes.iter().all(|cl| cl.merged));
+    assert_eq!(
+        (lr.planes[1].restoration_type, lr.planes[1].frame_filters_on),
+        (FrameRestorationType::None, false)
+    );
+    assert!(
+        c.deblocking_filter_params.is_some() && c.ccso_params.is_some() && c.intra_tail.is_some()
+    );
 }
-
 #[test]
 fn frame_header_core_eof_inside_ccso_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
     seq.filter.as_mut().unwrap().enable_ccso = true;
-    let mut bits = intra_body_up_to_filter_cluster();
-    bits.raw("111100001");
-    let mut data = bits.into_bytes();
-    data.truncate(7); // 56 bits: the ccso_frame_flag read overruns
-    let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-    assert_truncated_filter_cluster_preserves_facts(&core);
-    assert!(
-        core.deblocking_filter_params.is_some(),
-        "deblocking parsed before the ccso truncation must survive"
-    );
-    assert!(
-        core.lr_params.is_some(),
-        "the restoration-disabled lr structure parsed (no bits) before the ccso truncation"
-    );
     assert_eq!(
-        core.ccso_params, None,
-        "the truncated ccso structure stays None"
+        check_filter_eof(&seq, "111100001", 7, true, true, true).ccso_params,
+        None
     );
 }
-
 #[test]
 fn frame_header_core_eof_inside_intra_tail_preserves_cluster_facts() {
     let mut seq = byte_aligned_filter_seq();
     seq.filter.as_mut().unwrap().enable_ccso = true;
-    let mut bits = intra_body_up_to_filter_cluster();
-    bits.raw("00100000");
-    let total_bits = bits.bit_len();
-    let mut data = bits.into_bytes();
-    let keep_bytes = total_bits / 8; // drop the partial trailing byte -> reduced_tx_set overruns
-    data.truncate(keep_bytes);
-    let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::StoppedInsideIntraTail);
-    assert_eq!(core.frame_size, Some(FrameSize::new(16, 16)));
-    assert!(core.deblocking_filter_params.is_some());
-    assert!(core.lr_params.is_some());
-    assert!(core.ccso_params.is_some());
-    assert_eq!(core.intra_tail, None, "the truncated tail stays None");
+    let mut b = intra_body_up_to_filter_cluster();
+    b.raw("00100000");
+    let keep = b.bit_len() / 8;
+    let mut data = b.into_bytes();
+    data.truncate(keep);
+    let (c, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
+    assert_eq!(
+        (c.status, c.frame_size, c.intra_tail),
+        (
+            FrameHeaderParseStatus::StoppedInsideIntraTail,
+            Some(FrameSize::new(16, 16)),
+            None
+        )
+    );
+    assert!(
+        c.deblocking_filter_params.is_some() && c.lr_params.is_some() && c.ccso_params.is_some()
+    );
 }
-
 #[test]
 fn frame_header_core_intra_tail_with_grain_present_reads_id_and_seed() {
     let mut seq = base_seq();
     seq.film_grain_params_present = Some(true);
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("10"), f(3, 4), raw("00100") }
-    crate::test_bits::tbits! { bits; f(90, 8), raw("000001"), f(1, 2), bit(1), f(4, 3) }
-    bits.f(0xC0DE, 16);
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-    assert_eq!(core.immediate_output_frame, Some(true));
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    let tail = core.intra_tail.as_ref().unwrap();
-    assert_eq!(tail.tx_mode, TxMode::Select);
-    assert_eq!(tail.reduced_tx_set, 1);
-    assert!(tail.film_grain.apply_grain);
-    assert_eq!(tail.film_grain.fgm_id, Some(4));
-    assert_eq!(tail.film_grain.grain_seed, Some(0xC0DE));
+    let (c, _) = run_clk(&seq, |b| {
+        tbits! { b; uvlc(0), uvlc(0), raw("10"), f(3, 4), raw("00100"), f(90, 8), raw("000001"), f(1, 2), bit(1), f(4, 3), f(0xC0DE, 16) }
+    });
+    let t = c.intra_tail.as_ref().unwrap();
+    assert_eq!(
+        (
+            c.immediate_output_frame,
+            c.status,
+            t.tx_mode,
+            t.reduced_tx_set,
+            t.film_grain.apply_grain,
+            t.film_grain.fgm_id,
+            t.film_grain.grain_seed
+        ),
+        (
+            Some(true),
+            FrameHeaderParseStatus::IntraHeaderComplete,
+            TxMode::Select,
+            1,
+            true,
+            Some(4),
+            Some(0xC0DE)
+        )
+    );
 }
-
 #[test]
 fn frame_header_core_intra_unknown_grain_flag_parses_control_region_then_stops() {
     let mut seq = base_seq();
     seq.film_grain_params_present = None;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("10"), f(3, 4), raw("00100") }
-    crate::test_bits::tbits! { bits; f(90, 8), raw("00000") }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-    assert_eq!(core.immediate_output_frame, Some(true));
-    assert_eq!(core.order_hint_lsb, Some(3));
-    assert_eq!(core.frame_size, Some(FrameSize::new(4096, 2304)));
-    assert!(core.quantization_params.is_some());
-    assert!(core.deblocking_filter_params.is_some());
-    assert!(matches!(
-        core.status,
-        FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
-    ));
-    assert_ne!(core.status, FrameHeaderParseStatus::ActivationFieldsOnly);
-    assert_eq!(
-        core.intra_tail, None,
-        "the grain-gated tail was not reached"
+    let (c, _) = run_clk(
+        &seq,
+        |b| tbits! { b; uvlc(0), uvlc(0), raw("10"), f(3, 4), raw("00100"), f(90, 8), raw("00000") },
     );
+    assert_eq!(
+        (
+            c.immediate_output_frame,
+            c.order_hint_lsb,
+            c.frame_size,
+            c.intra_tail
+        ),
+        (Some(true), Some(3), Some(FrameSize::new(4096, 2304)), None)
+    );
+    assert!(c.quantization_params.is_some() && c.deblocking_filter_params.is_some());
     assert!(
-        !core.status.is_truncated_in_modeled_region(),
-        "an unknown-flag stop is a coverage stop, not a truncation defect"
+        matches!(
+            c.status,
+            FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
+        ) && !c.status.is_truncated_in_modeled_region()
     );
 }
-
+fn parse_sef(grain_flag: Option<bool>, build: impl FnOnce(&mut Bits)) -> FrameHeaderCore {
+    let mut seq = base_seq();
+    seq.film_grain_params_present = grain_flag;
+    parse_body(&bits_bytes(build), ObuType::RegularSef, true, &seq)
+        .unwrap()
+        .0
+}
 #[test]
 fn frame_header_core_sef_unknown_grain_flag_preserves_facts_then_stops() {
-    let mut seq = base_seq();
-    seq.film_grain_params_present = None;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), bit(0), f(11, 4) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RegularSef, true, &seq).unwrap();
-    assert_eq!(core.show_existing_frame, Some(true));
-    assert_eq!(core.frame_to_show_map_idx, Some(6));
-    assert_eq!(core.derive_sef_order_hint, Some(false));
-    assert_eq!(core.order_hint_lsb, Some(11));
-    assert_eq!(core.refresh_frame_flags, Some(0));
+    let c = parse_sef(
+        None,
+        |b| tbits! { b; uvlc(0), uvlc(0), f(6, 3), bit(0), f(11, 4) },
+    );
+    assert_eq!(
+        (
+            c.show_existing_frame,
+            c.frame_to_show_map_idx,
+            c.derive_sef_order_hint,
+            c.order_hint_lsb,
+            c.refresh_frame_flags,
+            c.sef_film_grain,
+            c.sef_trailing_bits
+        ),
+        (
+            Some(true),
+            Some(6),
+            Some(false),
+            Some(11),
+            Some(0),
+            None,
+            None
+        )
+    );
     assert!(matches!(
-        core.status,
+        c.status,
         FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
     ));
-    assert_ne!(core.status, FrameHeaderParseStatus::ActivationFieldsOnly);
-    assert_eq!(
-        core.sef_film_grain, None,
-        "grain not decided without the flag"
-    );
-    assert_eq!(
-        core.sef_trailing_bits, None,
-        "no completed SEF tail to classify"
-    );
 }
-
 #[test]
 fn frame_header_core_sef_with_grain_reads_apply_grain_then_completes() {
-    let mut seq = base_seq();
-    seq.film_grain_params_present = Some(true);
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3) }
-    crate::test_bits::tbits! { bits; f(0x1357, 16), bit(1) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RegularSef, true, &seq).unwrap();
-    assert_eq!(core.show_existing_frame, Some(true));
-    assert_eq!(core.derive_sef_order_hint, Some(true));
-    assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::ShowExistingFrameComplete
+    let c = parse_sef(
+        Some(true),
+        |b| tbits! { b; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3), f(0x1357, 16), bit(1) },
     );
-    let fg = core.sef_film_grain.expect("SEF film_grain_config parsed");
-    assert!(fg.apply_grain);
-    assert_eq!(fg.fgm_id, Some(2));
-    assert_eq!(fg.grain_seed, Some(0x1357));
-    assert_eq!(core.sef_trailing_bits, Some(SefTrailingBits::Valid));
+    let fg = c.sef_film_grain.unwrap();
+    assert_eq!(
+        (
+            c.show_existing_frame,
+            c.derive_sef_order_hint,
+            c.status,
+            c.sef_trailing_bits,
+            fg.apply_grain,
+            fg.fgm_id,
+            fg.grain_seed
+        ),
+        (
+            Some(true),
+            Some(true),
+            FrameHeaderParseStatus::ShowExistingFrameComplete,
+            Some(SefTrailingBits::Valid),
+            true,
+            Some(2),
+            Some(0x1357)
+        )
+    );
 }
-
 #[test]
 fn frame_header_core_sef_eof_inside_film_grain_preserves_facts() {
-    let mut seq = base_seq();
-    seq.film_grain_params_present = Some(true);
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3), f(0, 8) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RegularSef, true, &seq).unwrap();
-    assert_eq!(core.show_existing_frame, Some(true));
-    assert_eq!(core.frame_to_show_map_idx, Some(6));
-    assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::StoppedInsideShowExistingFrame
-    );
-    assert!(
-        core.status.is_truncated_in_modeled_region(),
-        "an EOF in the SEF film_grain_config() tail is a truncation in a modeled region"
+    let c = parse_sef(
+        Some(true),
+        |b| tbits! { b; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3), f(0, 8) },
     );
     assert_eq!(
-        core.sef_film_grain, None,
-        "the truncated SEF grain stays None"
+        (
+            c.show_existing_frame,
+            c.frame_to_show_map_idx,
+            c.status,
+            c.sef_film_grain,
+            c.sef_trailing_bits
+        ),
+        (
+            Some(true),
+            Some(6),
+            FrameHeaderParseStatus::StoppedInsideShowExistingFrame,
+            None,
+            None
+        )
     );
-    assert_eq!(core.sef_trailing_bits, None);
+    assert!(c.status.is_truncated_in_modeled_region());
 }
-
 #[test]
 fn frame_header_core_sef_nonzero_bits_after_fields_flag_trailing_bits() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), raw("10"), f(0b1011, 4) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RegularSef, true, &base_seq()).unwrap();
-    assert_eq!(core.show_existing_frame, Some(true));
-    assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::ShowExistingFrameComplete,
-        "the SEF fields still parse to completion; the defect is in the tail"
+    let c = parse_sef(
+        Some(false),
+        |b| tbits! { b; uvlc(0), uvlc(0), f(6, 3), raw("10"), f(0b1011, 4) },
     );
     assert_eq!(
-        core.sef_trailing_bits,
-        Some(SefTrailingBits::MissingOneBit),
-        "the first post-field bit was not the required trailing_one_bit"
+        (c.show_existing_frame, c.status, c.sef_trailing_bits),
+        (
+            Some(true),
+            FrameHeaderParseStatus::ShowExistingFrameComplete,
+            Some(SefTrailingBits::MissingOneBit)
+        )
     );
 }
-
 #[test]
 fn frame_header_core_sef_grain_seed_short_one_bit_eats_trailing_marker() {
-    let mut seq = base_seq();
-    seq.film_grain_params_present = Some(true);
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3) }
-    crate::test_bits::tbits! { bits; f(0x0000, 15), bit(1) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RegularSef, true, &seq).unwrap();
-    assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::ShowExistingFrameComplete
+    let c = parse_sef(
+        Some(true),
+        |b| tbits! { b; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3), f(0, 15), bit(1) },
     );
-    let fg = core.sef_film_grain.expect("SEF film_grain_config parsed");
-    assert_eq!(fg.grain_seed, Some(1));
-    assert_ne!(
-        core.sef_trailing_bits,
-        Some(SefTrailingBits::Valid),
-        "the eaten trailing_one_bit makes the SEF tail non-conformant"
+    assert_eq!(
+        (c.status, c.sef_film_grain.unwrap().grain_seed),
+        (FrameHeaderParseStatus::ShowExistingFrameComplete, Some(1))
     );
     assert!(matches!(
-        core.sef_trailing_bits,
+        c.sef_trailing_bits,
         Some(SefTrailingBits::MissingOneBit | SefTrailingBits::Empty)
     ));
 }
-
 #[test]
 fn frame_header_core_unresolvable_mfh_default_size_stays_unsupported() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(2), raw("000"), f(7, 4), raw("00") }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &base_seq()).unwrap();
-    assert_eq!(core.cur_mfh_id.get(), 2);
-    assert_eq!(core.seq_header_id_in_frame_header, None);
-    assert_eq!(core.order_hint_lsb, Some(7));
-    assert_eq!(
-        core.frame_size, None,
-        "unresolvable cur_mfh_id > 0 default dims stay unknown"
+    let (c, _) = run_clk(
+        &base_seq(),
+        |b| tbits! { b; uvlc(2), raw("000"), f(7, 4), raw("00") },
     );
     assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::UnsupportedUntilFeature {
-            feature_id: "AV2-5.18.2-FRAME-HEADER-INFO"
-        }
+        (
+            c.cur_mfh_id.get(),
+            c.seq_header_id_in_frame_header,
+            c.order_hint_lsb,
+            c.frame_size,
+            c.status,
+            c.tile_info,
+            c.quantization_params
+        ),
+        (
+            2,
+            None,
+            Some(7),
+            None,
+            FrameHeaderParseStatus::UnsupportedUntilFeature {
+                feature_id: "AV2-5.18.2-FRAME-HEADER-INFO"
+            },
+            None,
+            None
+        )
     );
-    assert_eq!(core.tile_info, None);
-    assert_eq!(core.quantization_params, None);
 }
-
 #[test]
 fn frame_header_core_unresolvable_mfh_with_explicit_size_stops_before_segmentation() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(1), raw("001"), f(7, 4), f(1920 - 1, 12) }
-    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("00100"), f(70, 8) }
-    let data = bits.into_bytes();
-    let (core, consumed) = parse_body(&data, ObuType::ClosedLoopKey, true, &base_seq()).unwrap();
-    assert_eq!(core.cur_mfh_id.get(), 1);
-    assert_eq!(core.frame_size, Some(FrameSize::new(1920, 1080)));
-    assert_eq!(
-        core.frame_size_override_flag,
-        Some(true),
-        "the override path records frame_size_override_flag == 1 (explicit dims provenance)"
+    let (c, n) = run_clk(
+        &base_seq(),
+        |b| tbits! { b; uvlc(1), raw("001"), f(7, 4), f(1919, 12), f(1079, 12), raw("00100"), f(70, 8) },
     );
-    assert_eq!(core.tile_info.as_ref().unwrap().tile_cols, 1);
-    assert_eq!(core.quantization_params.unwrap().base_q_idx, 70);
-    assert_eq!(core.segmentation_params, None);
-    assert_eq!(core.setup_qm_params, None);
     assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::UnsupportedUntilFeature {
-            feature_id: "AV2-5.18.2-FRAME-HEADER-INFO"
-        }
+        (
+            c.cur_mfh_id.get(),
+            c.frame_size,
+            c.frame_size_override_flag,
+            c.tile_info.as_ref().unwrap().tile_cols,
+            c.quantization_params.unwrap().base_q_idx
+        ),
+        (1, Some(FrameSize::new(1920, 1080)), Some(true), 1, 70)
     );
-    assert_eq!(consumed, 3 + 33 + 3 + 8);
+    assert_eq!(
+        (c.segmentation_params, c.setup_qm_params, c.status, n),
+        (
+            None,
+            None,
+            FrameHeaderParseStatus::UnsupportedUntilFeature {
+                feature_id: "AV2-5.18.2-FRAME-HEADER-INFO"
+            },
+            47
+        )
+    );
 }
-
 #[test]
 fn frame_header_core_mfh_default_dims_parse_through_tile_info() {
-    let mfh_size = Some(crate::hls::MfhFrameSize {
-        width_bits: 12,
-        height_bits: 12,
-        width_minus_1: 1920 - 1,
-        height_minus_1: 1080 - 1,
-    });
-    let record = mfh_record(mfh_size, None); // mfh_seg_info_present_flag == 0
-    let view = record;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(1), raw("000"), f(7, 4), raw("00100"), f(70, 8) }
-    crate::test_bits::tbits! { bits; raw("000000"), f(0, 2) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body_with_mfh(
-        &data,
+    let rec = mfh_record(Some(mfh_size_1080p()), false);
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(1), raw("000"), f(7, 4), raw("00100"), f(70, 8), raw("000000"), f(0, 2) },
+    );
+    let (c, _) = parse_body_with_ref(
+        &d,
         ObuType::ClosedLoopKey,
         true,
         &base_seq(),
-        Some(&view),
+        Some(&rec),
+        None,
     )
     .unwrap();
-    assert_eq!(core.cur_mfh_id.get(), 1);
     assert_eq!(
-        core.frame_size,
-        Some(FrameSize::new(1920, 1080)),
-        "MFH default dims drive frame_size on the non-override path"
+        (
+            c.cur_mfh_id.get(),
+            c.frame_size,
+            c.frame_size_override_flag,
+            c.tile_info.as_ref().unwrap().tile_cols,
+            c.quantization_params.unwrap().base_q_idx,
+            c.segmentation_params.unwrap().segmentation_enabled,
+            c.status
+        ),
+        (
+            1,
+            Some(FrameSize::new(1920, 1080)),
+            Some(false),
+            1,
+            70,
+            false,
+            FrameHeaderParseStatus::IntraHeaderComplete
+        )
     );
-    assert_eq!(
-        core.frame_size_override_flag,
-        Some(false),
-        "the non-override default path records frame_size_override_flag == 0 (MFH-default provenance)"
-    );
-    assert_eq!(core.tile_info.as_ref().unwrap().tile_cols, 1);
-    assert_eq!(core.quantization_params.unwrap().base_q_idx, 70);
-    assert!(!core.segmentation_params.unwrap().segmentation_enabled);
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
 }
-
 #[test]
 fn frame_header_core_mfh_omitted_size_infers_sequence_maxima() {
-    let record = mfh_record(None, None); // no mfh_frame_size, no seg info
-    let view = record;
-    assert_eq!(view.default_dims(&base_seq()), (4096, 2304));
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(1), raw("000"), f(7, 4), raw("00100"), f(0, 8) }
-    crate::test_bits::tbits! { bits; raw("00"), f(0, 2) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body_with_mfh(
-        &data,
+    let rec = mfh_record(None, false);
+    assert_eq!(rec.default_dims(&base_seq()), (4096, 2304));
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(1), raw("000"), f(7, 4), raw("00100"), f(0, 8), raw("00"), f(0, 2) },
+    );
+    let (c, _) = parse_body_with_ref(
+        &d,
         ObuType::ClosedLoopKey,
         true,
         &base_seq(),
-        Some(&view),
+        Some(&rec),
+        None,
     )
     .unwrap();
+    let t = c.intra_tail.as_ref().unwrap();
     assert_eq!(
-        core.frame_size,
-        Some(FrameSize::new(4096, 2304)),
-        "omitted MFH size infers the sequence maxima (:4101)"
+        (
+            c.frame_size,
+            c.lossless_info.as_ref().unwrap().coded_lossless,
+            c.deblocking_filter_params.unwrap().apply_deblocking_filter,
+            c.status,
+            t.tx_mode,
+            t.reduced_tx_set
+        ),
+        (
+            Some(FrameSize::new(4096, 2304)),
+            true,
+            [false; 4],
+            FrameHeaderParseStatus::IntraHeaderComplete,
+            TxMode::Only4x4,
+            0
+        )
     );
-    assert!(core.lossless_info.as_ref().unwrap().coded_lossless);
-    assert_eq!(
-        core.deblocking_filter_params
-            .unwrap()
-            .apply_deblocking_filter,
-        [false; 4]
-    );
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    let tail = core.intra_tail.as_ref().unwrap();
-    assert_eq!(tail.tx_mode, TxMode::Only4x4);
-    assert_eq!(tail.reduced_tx_set, 0);
 }
-
 #[test]
 fn frame_header_core_mfh_segmentation_arm_reuses_mfh_feature_data() {
-    let mut mfh_features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
-    mfh_features[3][0] = SegmentFeature {
-        enabled: true,
-        data: 7,
-    };
-    let record = mfh_record(
-        None,
-        Some(&(
-            false, // mfh_ext_seg_flag == enable_ext_seg (base_seq enable_ext_seg = false)
-            false, // mfh_allow_seg_info_change
-            SegmentInfo {
-                num_segments: 8,
-                features: mfh_features,
-            },
-        )),
+    let rec = mfh_record(None, true);
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(1), raw("001"), f(7, 4), f(1919, 12), f(1079, 12), raw("00100"), f(70, 8), raw("100000"), f(0, 2) },
     );
-    let view = record;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(1), raw("001"), f(7, 4), f(1920 - 1, 12) }
-    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("00100"), f(70, 8), raw("100000") }
-    bits.f(0, 2);
-    let data = bits.into_bytes();
-    let (core, _) = parse_body_with_mfh(
-        &data,
+    let (c, _) = parse_body_with_ref(
+        &d,
         ObuType::ClosedLoopKey,
         true,
         &base_seq(),
-        Some(&view),
+        Some(&rec),
+        None,
     )
     .unwrap();
-    let seg = core
-        .segmentation_params
-        .expect("segmentation parsed on MFH arm");
-    assert!(seg.segmentation_enabled);
-    assert!(
-        seg.reuse_seg_info,
-        "MFH arm with allowChange==0 infers reuse"
+    let seg = c.segmentation_params.unwrap();
+    assert_eq!(
+        (
+            seg.segmentation_enabled,
+            seg.reuse_seg_info,
+            seg.features[3][0].enabled,
+            seg.features[3][0].data,
+            seg.last_active_seg_id,
+            c.status,
+            c.intra_tail.is_some()
+        ),
+        (
+            true,
+            true,
+            true,
+            7,
+            3,
+            FrameHeaderParseStatus::IntraHeaderComplete,
+            true
+        )
     );
-    assert!(
-        seg.features[3][0].enabled,
-        "reuse copies MfhFeatureEnabled/MfhFeatureData, not sequence data"
-    );
-    assert_eq!(seg.features[3][0].data, 7);
-    assert_eq!(seg.last_active_seg_id, 3);
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    assert!(core.intra_tail.is_some());
 }
-
 #[test]
 fn frame_header_core_intra_tail_parses_full_structure_cluster() {
     let mut seq = base_seq();
-    seq.transform_quant_entropy
-        .as_mut()
-        .unwrap()
-        .choose_tcq_per_frame = true;
-    seq.transform_quant_entropy
-        .as_mut()
-        .unwrap()
-        .enable_parity_hiding = true;
-    seq.filter.as_mut().unwrap().enable_gdf = true;
-    seq.filter.as_mut().unwrap().enable_cdef = true;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("001"), f(5, 4), f(1920 - 1, 12) }
-    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("001100"), f(1, 1), f(3, 2) }
-    crate::test_bits::tbits! { bits; f(40, 8), bit(1) }
-    for _ in 0..8 {
-        bits.f(0, 3);
-    }
-    crate::test_bits::tbits! { bits; bit(1), f(1, 2), f(3, 4), bit(1), f(5, 4), raw("10") }
-    for _ in 0..8 {
-        bits.bit(1);
-    }
-    crate::test_bits::tbits! { bits; raw("0110001"), f(3, 2), raw("10"), f(2, 2), f(3, 2) }
-    crate::test_bits::tbits! { bits; bit(1), f(1, 2), f(0, 3), raw("10"), f(9, 4), f(1, 2) }
-    crate::test_bits::tbits! { bits; bit(1), f(3, 2), bit(1), f(2, 2) }
-    let data = bits.into_bytes();
-    let (core, consumed) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    let tile_info = core.tile_info.as_ref().unwrap();
-    assert_eq!(tile_info.tile_cols, 2);
-    assert_eq!(tile_info.tile_rows, 1);
-    assert_eq!(tile_info.tile_cols_log2, 1);
-    assert_eq!(tile_info.mi_col_starts.as_ref(), [0, 256, 480].as_slice());
-    assert_eq!(tile_info.mi_row_starts.as_ref(), [0, 270].as_slice());
-    assert_eq!(tile_info.context_update_tile_id, 1);
-    assert_eq!(tile_info.tile_size_bytes, Some(4));
-    assert_eq!(core.quantization_params.unwrap().base_q_idx, 40);
-    let segmentation = core.segmentation_params.unwrap();
-    assert!(segmentation.segmentation_enabled);
-    assert!(segmentation.segmentation_update_map);
-    assert!(!segmentation.segmentation_temporal_update);
-    let qm = core.setup_qm_params.unwrap();
-    assert!(qm.using_qmatrix);
-    assert_eq!(qm.pic_qm_num_minus_1, 1);
-    assert_eq!(qm.levels[0].qm_y, 3);
-    assert_eq!(qm.levels[1].qm_y, 5);
-    assert!(!core.delta_q_params.unwrap().delta_q_present);
-    let lossless = core.lossless_info.unwrap();
-    assert!(!lossless.coded_lossless);
-    assert!(!lossless.has_lossless_segment);
-    assert!(lossless.seg_qm_levels[..8].iter().all(|l| *l == [5, 5, 5]));
-    assert!(!lossless.allow_tcq);
-    assert!(lossless.allow_parity_hiding);
-    let deblocking = core.deblocking_filter_params.unwrap();
+    let tq = seq.transform_quant_entropy.as_mut().unwrap();
+    (tq.choose_tcq_per_frame, tq.enable_parity_hiding) = (true, true);
+    let flt = seq.filter.as_mut().unwrap();
+    (flt.enable_gdf, flt.enable_cdef) = (true, true);
+    let (c, n) = run_clk(&seq, |b| {
+        tbits! { b; uvlc(0), uvlc(0), raw("001"), f(5, 4), f(1919, 12), f(1079, 12), raw("001100"), f(1, 1), f(3, 2), f(40, 8), bit(1) }
+        for _ in 0..8 {
+            b.f(0, 3);
+        }
+        tbits! { b; bit(1), f(1, 2), f(3, 4), bit(1), f(5, 4), raw("10") }
+        for _ in 0..8 {
+            b.bit(1);
+        }
+        tbits! { b; raw("0110001"), f(3, 2), raw("10"), f(2, 2), f(3, 2), bit(1), f(1, 2), f(0, 3), raw("10"), f(9, 4), f(1, 2), bit(1), f(3, 2), bit(1), f(2, 2) }
+    });
     assert_eq!(
-        deblocking.apply_deblocking_filter,
-        [true, false, false, false]
+        (c.status, n),
+        (FrameHeaderParseStatus::IntraHeaderComplete, 132)
     );
-    assert_eq!(deblocking.df_delta_q_present, [true, false, false, false]);
-    assert_eq!(deblocking.df_delta_q, [1, 0, 0, 0]);
-    let gdf = core.gdf_params.unwrap();
-    assert!(gdf.gdf_frame_enable);
-    assert_eq!(gdf.gdf_per_block, Some(false));
-    assert_eq!(gdf.gdf_pic_qc_idx, Some(2));
-    assert_eq!(gdf.gdf_pic_scale_idx, Some(3));
-    let cdef = core.cdef_params.unwrap();
-    assert!(cdef.cdef_frame_enable);
-    assert_eq!(cdef.cdef_damping, Some(4));
-    assert_eq!((cdef.cdef_strengths, cdef.strengths.len()), (Some(1), 1));
-    assert_eq!(cdef.cdef_on_skip_txfm_frame_enable, Some(true));
-    let strength = &cdef.strengths.as_slice()[0];
-    assert_eq!(strength.y_pri_strength, 9);
-    assert_eq!(strength.y_sec_strength, 1);
-    assert_eq!(strength.uv_pri_strength, 0);
-    assert_eq!(strength.uv_sec_strength, 4);
-    let lr = core.lr_params.as_ref().unwrap();
-    assert!(!lr.uses_lr);
-    assert!(lr.planes.is_empty());
-    let ccso = core.ccso_params.as_ref().unwrap();
-    assert_eq!(ccso.ccso_frame_flag, None);
-    assert!(ccso.planes.is_empty());
-    let tail = core.intra_tail.as_ref().unwrap();
-    assert_eq!(tail.tx_mode, TxMode::Select);
-    assert_eq!(tail.reduced_tx_set, 2);
-    assert!(!tail.film_grain.apply_grain);
-    assert_eq!(consumed, 2 + 33 + 64 + 30 + 3);
-}
-
-#[test]
-fn frame_header_core_eof_inside_intra_structures() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("001"), f(5, 4), f(1920 - 1, 12) }
-    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("00") }
-    let data = bits.into_bytes();
-    let err = parse_body(&data, ObuType::ClosedLoopKey, true, &base_seq()).unwrap_err();
-    assert!(matches!(err, Error::UnexpectedEof { .. }));
-}
-
-#[test]
-fn frame_header_core_intra_only_reads_refresh_frame_flags() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("0000"), f(3, 4), f(0b0000_0101, 8) }
-    crate::test_bits::tbits! { bits; raw("00100"), f(45, 8), raw("000000"), f(0, 2) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RegularTileGroup, true, &base_seq()).unwrap();
-    assert_eq!(core.frame_type, Some(FrameType::IntraOnly));
-    assert_eq!(core.frame_is_intra, Some(true));
-    assert_eq!(core.refresh_frame_flags, Some(0b0000_0101));
-    assert_eq!(core.frame_size, Some(FrameSize::new(4096, 2304)));
-    assert_eq!(core.quantization_params.unwrap().base_q_idx, 45);
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    assert!(core.intra_tail.is_some());
-}
-
-#[test]
-fn frame_header_core_single_picture_path() {
-    let mut seq = base_seq();
-    seq.general.single_picture_header_flag = true;
-    seq.general.single_picture_header_flag = true;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(9, 4), raw("00100"), f(45, 8) }
-    crate::test_bits::tbits! { bits; raw("000000"), f(1, 2) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-    assert_eq!(core.show_existing_frame, Some(false));
-    assert_eq!(core.frame_type, Some(FrameType::Key));
-    assert_eq!(core.immediate_output_frame, Some(true));
-    assert_eq!(core.implicit_output_frame, Some(false));
-    assert_eq!(core.order_hint_lsb, Some(9));
-    assert_eq!(core.frame_size, Some(FrameSize::new(4096, 2304)));
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    let tail = core.intra_tail.as_ref().expect("intra tail parsed");
-    assert_eq!(tail.tx_mode, TxMode::Largest);
-    assert_eq!(tail.reduced_tx_set, 1);
-    assert!(!tail.film_grain.apply_grain);
-}
-
-#[test]
-fn frame_header_core_single_picture_bridge_reads_prefix_then_bridge_return() {
-    let mut seq = base_seq();
-    seq.general.single_picture_header_flag = true;
-    seq.general.single_picture_header_flag = true;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), bit(0), f(32 - 1, 12), f(48 - 1, 12) }
-    bits.bit(0);
-    let data = bits.into_bytes();
-    let mut reference_state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
-    let mut facts = RefSlotFacts::minimal(64, 64, 9);
-    facts.base_q_idx = 21;
-    reference_state.slots[5] = RefSlotState::Valid(facts);
-    let (core, _) = parse_body_with_ref(
-        &data,
-        ObuType::BridgeFrame,
-        true,
-        &seq,
-        None,
-        Some(&reference_state),
-    )
-    .unwrap();
-    assert!(core.is_bridge, "the OBU is still an OBU_BRIDGE_FRAME");
+    let t = c.tile_info.as_ref().unwrap();
     assert_eq!(
-        core.bridge_frame_ref_idx,
-        Some(5),
-        "bridge_frame_ref_idx is read before the single-picture branch (mirror :4117)"
-    );
-    assert_eq!(core.show_existing_frame, Some(false));
-    assert_eq!(core.frame_type, Some(FrameType::Key));
-    assert_eq!(core.frame_is_intra, Some(true));
-    assert_eq!(
-        core.immediate_output_frame,
-        Some(true),
-        "single_picture forces immediate_output_frame = 1"
-    );
-    assert_eq!(core.implicit_output_frame, Some(false));
-    let inter = core
-        .inter
-        .as_ref()
-        .expect("a single-picture bridge records its IsBridge facts on core.inter");
-    assert_eq!(
-        inter.bridge_frame_overwrite_flag,
-        Some(false),
-        "bridge_frame_overwrite_flag f(1) IS read (mirror :4423) — the pre-fix intra path did not"
+        (
+            t.tile_cols,
+            t.tile_rows,
+            t.tile_cols_log2,
+            t.context_update_tile_id,
+            t.tile_size_bytes
+        ),
+        (2, 1, 1, 1, Some(4))
     );
     assert_eq!(
-        inter.refresh_frame_flags,
-        Some(1 << 5),
-        "overwrite == 0 -> refresh inferred 1 << bridge_frame_ref_idx (§ 6.17.2 + AVM, no bits)"
+        (t.mi_col_starts.as_ref(), t.mi_row_starts.as_ref()),
+        ([0, 256, 480].as_slice(), [0, 270].as_slice())
     );
+    assert_eq!(c.quantization_params.unwrap().base_q_idx, 40);
+    let seg = c.segmentation_params.unwrap();
     assert_eq!(
-        inter.num_total_refs,
-        Some(0),
-        "the FrameIsIntra arm sets NumTotalRefs = 0 (mirror :4573)"
+        (
+            seg.segmentation_enabled,
+            seg.segmentation_update_map,
+            seg.segmentation_temporal_update
+        ),
+        (true, true, false)
     );
+    let qm = c.setup_qm_params.unwrap();
     assert_eq!(
-        inter.primary_ref_frame,
-        Some(7),
-        "PRIMARY_REF_NONE (mirror :4345)"
+        (
+            qm.using_qmatrix,
+            qm.pic_qm_num_minus_1,
+            qm.levels[0].qm_y,
+            qm.levels[1].qm_y
+        ),
+        (true, 1, 3, 5)
     );
-    assert_eq!(core.refresh_frame_flags, Some(1 << 5));
-    assert_eq!(core.frame_size, Some(FrameSize::new(32, 48)));
-    assert_eq!(core.allow_screen_content_tools, Some(false));
-    assert_eq!(core.allow_intrabc, Some(false));
-    assert_eq!(core.disable_cdf_update, Some(true));
-    assert!(core.tile_info.is_some());
+    assert!(!c.delta_q_params.unwrap().delta_q_present);
+    let ll = c.lossless_info.unwrap();
     assert_eq!(
-        core.quantization_params.map(|quant| quant.base_q_idx),
-        Some(21)
+        (
+            ll.coded_lossless,
+            ll.has_lossless_segment,
+            ll.allow_tcq,
+            ll.allow_parity_hiding
+        ),
+        (false, false, false, true)
+    );
+    assert!(ll.seg_qm_levels[..8].iter().all(|l| *l == [5, 5, 5]));
+    let df = c.deblocking_filter_params.unwrap();
+    assert_eq!(
+        (
+            df.apply_deblocking_filter,
+            df.df_delta_q_present,
+            df.df_delta_q
+        ),
+        (
+            [true, false, false, false],
+            [true, false, false, false],
+            [1, 0, 0, 0]
+        )
+    );
+    let gdf = c.gdf_params.unwrap();
+    assert_eq!(
+        (
+            gdf.gdf_frame_enable,
+            gdf.gdf_per_block,
+            gdf.gdf_pic_qc_idx,
+            gdf.gdf_pic_scale_idx
+        ),
+        (true, Some(false), Some(2), Some(3))
+    );
+    let cdef = c.cdef_params.unwrap();
+    assert_eq!(
+        (
+            cdef.cdef_frame_enable,
+            cdef.cdef_damping,
+            cdef.cdef_strengths,
+            cdef.strengths.len(),
+            cdef.cdef_on_skip_txfm_frame_enable
+        ),
+        (true, Some(4), Some(1), 1, Some(true))
+    );
+    let s = &cdef.strengths.as_slice()[0];
+    assert_eq!(
+        (
+            s.y_pri_strength,
+            s.y_sec_strength,
+            s.uv_pri_strength,
+            s.uv_sec_strength
+        ),
+        (9, 1, 0, 4)
+    );
+    let (lr, ccso, tail) = (
+        c.lr_params.as_ref().unwrap(),
+        c.ccso_params.as_ref().unwrap(),
+        c.intra_tail.as_ref().unwrap(),
     );
     assert!(
-        core.intra_tail.is_none(),
-        "the full intra tail is NOT taken for a single-picture bridge"
+        !lr.uses_lr
+            && lr.planes.is_empty()
+            && ccso.ccso_frame_flag.is_none()
+            && ccso.planes.is_empty()
     );
     assert_eq!(
-        inter.stop,
-        Some(InterStop::BruInactiveOrBridgeReturn),
-        "stops at the § 5.18.2 IsBridge early-return arm (mirror :4971), not IntraHeaderComplete"
+        (
+            tail.tx_mode,
+            tail.reduced_tx_set,
+            tail.film_grain.apply_grain
+        ),
+        (TxMode::Select, 2, false)
     );
-    assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
 }
-
+#[test]
+fn frame_header_core_intra_only_single_picture_and_eof_cases() {
+    let eof = bits_bytes(
+        |b| tbits! { b; uvlc(0), uvlc(0), raw("001"), f(5, 4), f(1919, 12), f(1079, 12), raw("00") },
+    );
+    assert!(matches!(
+        parse_body(&eof, ObuType::ClosedLoopKey, true, &base_seq()),
+        Err(Error::UnexpectedEof { .. })
+    ));
+    let io = bits_bytes(
+        |b| tbits! { b; uvlc(0), uvlc(0), raw("0000"), f(3, 4), f(5, 8), raw("00100"), f(45, 8), raw("000000"), f(0, 2) },
+    );
+    let (c, _) = parse_body(&io, ObuType::RegularTileGroup, true, &base_seq()).unwrap();
+    assert_eq!(
+        (
+            c.frame_type,
+            c.frame_is_intra,
+            c.refresh_frame_flags,
+            c.frame_size,
+            c.quantization_params.unwrap().base_q_idx,
+            c.status,
+            c.intra_tail.is_some()
+        ),
+        (
+            Some(FrameType::IntraOnly),
+            Some(true),
+            Some(5),
+            Some(FrameSize::new(4096, 2304)),
+            45,
+            FrameHeaderParseStatus::IntraHeaderComplete,
+            true
+        )
+    );
+    let (sp, _) = run_clk(
+        &single_pic_seq(),
+        |b| tbits! { b; uvlc(0), uvlc(0), f(9, 4), raw("00100"), f(45, 8), raw("000000"), f(1, 2) },
+    );
+    let t = sp.intra_tail.as_ref().unwrap();
+    assert_eq!(
+        (
+            sp.show_existing_frame,
+            sp.frame_type,
+            sp.immediate_output_frame,
+            sp.implicit_output_frame,
+            sp.order_hint_lsb,
+            sp.frame_size,
+            sp.status,
+            t.tx_mode,
+            t.reduced_tx_set,
+            t.film_grain.apply_grain
+        ),
+        (
+            Some(false),
+            Some(FrameType::Key),
+            Some(true),
+            Some(false),
+            Some(9),
+            Some(FrameSize::new(4096, 2304)),
+            FrameHeaderParseStatus::IntraHeaderComplete,
+            TxMode::Largest,
+            1,
+            false
+        )
+    );
+}
+#[test]
+fn frame_header_core_single_picture_bridge_reads_prefix_then_bridge_return() {
+    let d = bits_bytes(|b| tbits! { b; uvlc(0), f(5, 3), bit(0), f(31, 12), f(47, 12), bit(0) });
+    let rs = ref_with_slot(5, 64, 64, 9, 21);
+    let (c, _) = parse_body_with_ref(
+        &d,
+        ObuType::BridgeFrame,
+        true,
+        &single_pic_seq(),
+        None,
+        Some(&rs),
+    )
+    .unwrap();
+    let i = c.inter.as_ref().unwrap();
+    assert_eq!(
+        (
+            c.is_bridge,
+            c.bridge_frame_ref_idx,
+            c.show_existing_frame,
+            c.frame_type,
+            c.frame_is_intra,
+            c.immediate_output_frame,
+            c.implicit_output_frame
+        ),
+        (
+            true,
+            Some(5),
+            Some(false),
+            Some(FrameType::Key),
+            Some(true),
+            Some(true),
+            Some(false)
+        )
+    );
+    assert_eq!(
+        (
+            i.bridge_frame_overwrite_flag,
+            i.refresh_frame_flags,
+            i.num_total_refs,
+            i.primary_ref_frame,
+            c.refresh_frame_flags,
+            c.frame_size
+        ),
+        (
+            Some(false),
+            Some(1 << 5),
+            Some(0),
+            Some(7),
+            Some(1 << 5),
+            Some(FrameSize::new(32, 48))
+        )
+    );
+    assert_eq!(
+        (
+            c.allow_screen_content_tools,
+            c.allow_intrabc,
+            c.disable_cdf_update,
+            c.quantization_params.map(|q| q.base_q_idx),
+            i.stop,
+            c.status
+        ),
+        (
+            Some(false),
+            Some(false),
+            Some(true),
+            Some(21),
+            Some(InterStop::BruInactiveOrBridgeReturn),
+            FrameHeaderParseStatus::InterHeaderComplete
+        )
+    );
+    assert!(c.tile_info.is_some() && c.intra_tail.is_none());
+}
 #[test]
 fn frame_header_core_single_picture_bridge_reads_scc_and_intrabc_conditionals() {
-    let mut seq = base_seq();
-    seq.general.single_picture_header_flag = true;
-    seq.general.single_picture_header_flag = true;
-    seq.inter.as_mut().unwrap().enable_short_refresh_frame_flags = true; // overwrite==1 -> has_refresh + frame_to_refresh
-    seq.screen_content
-        .as_mut()
-        .unwrap()
-        .seq_force_screen_content_tools = 2; // SELECT_SCREEN_CONTENT_TOOLS -> read the bit
-    seq.screen_content.as_mut().unwrap().seq_force_integer_mv = 2; // SELECT_INTEGER_MV -> read force_integer_mv when SCC on
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), raw("11"), f(5, 3), f(64 - 1, 12) }
-    crate::test_bits::tbits! { bits; f(64 - 1, 12), raw("11110") }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::BridgeFrame, true, &seq).unwrap();
-    let inter = core.inter.as_ref().expect("bridge facts recorded");
-    assert_eq!(inter.bridge_frame_overwrite_flag, Some(true));
-    assert_eq!(
-        inter.refresh_frame_flags,
-        Some(1 << 5),
-        "overwrite == 1 + enable_short -> has_refresh_frame_flags + frame_to_refresh (1 << 5)"
+    let mut seq = single_pic_seq();
+    seq.inter.as_mut().unwrap().enable_short_refresh_frame_flags = true;
+    let scc = seq.screen_content.as_mut().unwrap();
+    (scc.seq_force_screen_content_tools, scc.seq_force_integer_mv) = (2, 2);
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(0), f(5, 3), raw("11"), f(5, 3), f(63, 12), f(63, 12), raw("11110") },
     );
-    assert_eq!(core.allow_screen_content_tools, Some(true));
-    assert_eq!(core.force_integer_mv, Some(true));
-    assert_eq!(core.allow_intrabc, Some(true));
-    let intrabc = core.intrabc.as_ref().expect("intrabc params recorded");
-    assert_eq!(intrabc.allow_global_intrabc, Some(true));
-    assert_eq!(intrabc.allow_local_intrabc, Some(false));
-    assert_eq!(inter.stop, Some(InterStop::BruInactiveOrBridgeReturn));
+    let (c, _) = parse_body(&d, ObuType::BridgeFrame, true, &seq).unwrap();
+    let (i, ibc) = (c.inter.as_ref().unwrap(), c.intrabc.as_ref().unwrap());
+    assert_eq!(
+        (
+            i.bridge_frame_overwrite_flag,
+            i.refresh_frame_flags,
+            c.allow_screen_content_tools,
+            c.force_integer_mv,
+            c.allow_intrabc,
+            ibc.allow_global_intrabc,
+            ibc.allow_local_intrabc,
+            i.stop
+        ),
+        (
+            Some(true),
+            Some(1 << 5),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(InterStop::BruInactiveOrBridgeReturn)
+        )
+    );
     assert!(matches!(
-        core.status,
+        c.status,
         FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
     ));
 }
-
 #[test]
 fn frame_header_core_single_picture_bridge_eof_in_prefix_is_truncation() {
-    let mut seq = base_seq();
-    seq.general.single_picture_header_flag = true;
-    seq.general.single_picture_header_flag = true;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), bit(1) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::BridgeFrame, true, &seq).unwrap();
+    let d = bits_bytes(|b| tbits! { b; uvlc(0), f(5, 3), bit(1) });
+    let (c, _) = parse_body(&d, ObuType::BridgeFrame, true, &single_pic_seq()).unwrap();
+    let i = c.inter.as_ref().unwrap();
     assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::StoppedInsideInterControl,
-        "EOF inside the modeled bridge prefix is a facts-preserving truncation"
+        (
+            c.status,
+            i.bridge_frame_overwrite_flag,
+            i.refresh_frame_flags,
+            i.stop,
+            c.frame_size
+        ),
+        (
+            FrameHeaderParseStatus::StoppedInsideInterControl,
+            Some(true),
+            None,
+            None,
+            None
+        )
     );
-    let inter = core
-        .inter
-        .as_ref()
-        .expect("the pre-EOF facts are preserved on core.inter");
-    assert_eq!(
-        inter.bridge_frame_overwrite_flag,
-        Some(true),
-        "bridge_frame_overwrite_flag parsed before the EOF is preserved"
-    );
-    assert_eq!(
-        inter.refresh_frame_flags, None,
-        "refresh_frame_flags hit the EOF"
-    );
-    assert_eq!(inter.stop, None, "the bridge-return stop was never reached");
-    assert_eq!(core.frame_size, None);
 }
-
 #[test]
 fn frame_header_core_single_picture_bridge_reads_film_grain_tail() {
-    let mut seq = base_seq();
-    seq.general.single_picture_header_flag = true;
-    seq.general.single_picture_header_flag = true;
+    let mut seq = single_pic_seq();
     seq.film_grain_params_present = Some(true);
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), bit(0), f(64 - 1, 12), f(64 - 1, 12) }
-    crate::test_bits::tbits! { bits; bit(0), f(5, 3), f(0xBEEF, 16) }
-    let data = bits.into_bytes();
-    let mut reference_state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
-    let mut facts = RefSlotFacts::minimal(64, 64, 0);
-    facts.base_q_idx = 21;
-    reference_state.slots[5] = RefSlotState::Valid(facts);
-    let (core, consumed) = parse_body_with_ref(
-        &data,
-        ObuType::BridgeFrame,
-        true,
-        &seq,
-        None,
-        Some(&reference_state),
-    )
-    .unwrap();
-    assert!(core.is_bridge);
-    let inter = core.inter.as_ref().expect("bridge facts recorded");
-    assert_eq!(
-        inter.refresh_frame_flags,
-        Some(1 << 5),
-        "overwrite == 0 -> refresh inferred (no bits)"
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(0), f(5, 3), bit(0), f(63, 12), f(63, 12), bit(0), f(5, 3), f(0xBEEF, 16) },
     );
-    assert_eq!(inter.stop, Some(InterStop::BruInactiveOrBridgeReturn));
-    assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
+    let rs = ref_with_slot(5, 64, 64, 0, 21);
+    let (c, n) =
+        parse_body_with_ref(&d, ObuType::BridgeFrame, true, &seq, None, Some(&rs)).unwrap();
+    let i = c.inter.as_ref().unwrap();
     assert_eq!(
-        consumed, 49,
-        "consumed_bits covers bridge sizing and film grain"
-    );
-    assert_eq!(
-        core.bridge_film_grain,
-        Some(FilmGrainConfig {
-            apply_grain: true,
-            fgm_id: Some(5),
-            grain_seed: Some(0xBEEF),
-        })
+        (
+            c.is_bridge,
+            i.refresh_frame_flags,
+            i.stop,
+            c.status,
+            n,
+            c.bridge_film_grain
+        ),
+        (
+            true,
+            Some(1 << 5),
+            Some(InterStop::BruInactiveOrBridgeReturn),
+            FrameHeaderParseStatus::InterHeaderComplete,
+            49,
+            Some(FilmGrainConfig {
+                apply_grain: true,
+                fgm_id: Some(5),
+                grain_seed: Some(0xBEEF)
+            })
+        )
     );
 }
-
 #[test]
-fn frame_header_core_single_picture_bridge_waits_for_tile_state_before_film_grain() {
-    let mut seq = base_seq();
-    seq.general.single_picture_header_flag = true;
-    seq.general.single_picture_header_flag = true;
-    seq.film_grain_params_present = Some(true);
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), bit(0), f(64 - 1, 12), f(64 - 1, 12) }
-    crate::test_bits::tbits! { bits; bit(0), f(5, 3) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::BridgeFrame, true, &seq).unwrap();
+fn frame_header_core_bridge_and_sef_basic_cases() {
+    let mut sp_fg = single_pic_seq();
+    sp_fg.film_grain_params_present = Some(true);
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(0), f(5, 3), bit(0), f(63, 12), f(63, 12), bit(0), f(5, 3) },
+    );
+    let (c, _) = parse_body(&d, ObuType::BridgeFrame, true, &sp_fg).unwrap();
+    let i = c.inter.as_ref().unwrap();
     assert!(matches!(
-        core.status,
+        c.status,
         FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
     ));
-    let inter = core.inter.as_ref().expect("pre-stop facts preserved");
-    assert_eq!(inter.bridge_frame_overwrite_flag, Some(false));
     assert_eq!(
-        inter.refresh_frame_flags,
-        Some(1 << 5),
-        "the inferred refresh is preserved before reference-derived tile state"
+        (
+            i.bridge_frame_overwrite_flag,
+            i.refresh_frame_flags,
+            c.frame_size,
+            c.bridge_film_grain
+        ),
+        (Some(false), Some(1 << 5), None, None)
     );
-    assert_eq!(
-        core.frame_size, None,
-        "unknown reference state prevents deriving the clamped bridge size"
+    let rs1280 = ref_with_slot(5, 1280, 720, 0, 0);
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(4), f(5, 3), bit(0), f(1919, 12), f(1079, 12), raw("100") },
     );
-    assert_eq!(
-        core.bridge_film_grain, None,
-        "film grain follows tile_info and is not read without reference-derived tile state"
-    );
-}
-
-#[test]
-fn frame_header_core_bridge_parses_overwrite_refresh_and_size_arms() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(4), f(5, 3), bit(0), f(1920 - 1, 12) }
-    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("100") }
-    let data = bits.into_bytes();
-    let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
-    rs.slots[5] = RefSlotState::Valid(RefSlotFacts::minimal(1280, 720, 0));
-    let (core, _) = parse_body_with_ref(
-        &data,
+    let (c, _) = parse_body_with_ref(
+        &d,
         ObuType::BridgeFrame,
         true,
         &base_seq(),
         None,
-        Some(&rs),
+        Some(&rs1280),
     )
     .unwrap();
-    assert!(core.is_bridge);
-    assert_eq!(core.bridge_frame_ref_idx, Some(5));
-    assert_eq!(core.frame_type, Some(FrameType::Inter));
-    assert_eq!(core.frame_is_intra, Some(false));
-    assert_eq!(core.immediate_output_frame, Some(false));
-    assert_eq!(core.implicit_output_frame, Some(false));
-    let inter = core.inter.as_ref().expect("bridge inter control parsed");
-    assert_eq!(inter.bridge_frame_overwrite_flag, Some(false));
-    assert_eq!(inter.refresh_frame_flags, Some(1 << 5));
-    assert_eq!(inter.primary_ref_frame, Some(7)); // PRIMARY_REF_NONE
-    assert_eq!(inter.explicit_ref_frame_map, Some(true));
-    assert_eq!(inter.num_total_refs, Some(1));
-    assert_eq!(inter.ref_frame_idx, vec![5]);
-    assert_eq!(core.frame_size, Some(FrameSize::new(1280, 720)));
-    assert_eq!(inter.stop, Some(InterStop::BruInactiveOrBridgeReturn));
-    assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
-}
-
-#[test]
-fn frame_header_core_bridge_overwrite_reads_refresh_frame_flags() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(4), f(5, 3), bit(1), f(0b1010_0101, 8) }
-    crate::test_bits::tbits! { bits; f(1920 - 1, 12), f(1080 - 1, 12), raw("100") }
-    let data = bits.into_bytes();
-    let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
-    rs.slots[5] = RefSlotState::Valid(RefSlotFacts::minimal(1280, 720, 0));
-    let (core, _) = parse_body_with_ref(
-        &data,
+    let i = c.inter.as_ref().unwrap();
+    assert_eq!(
+        (
+            c.is_bridge,
+            c.bridge_frame_ref_idx,
+            c.frame_type,
+            c.frame_is_intra,
+            c.immediate_output_frame,
+            c.implicit_output_frame,
+            c.frame_size,
+            c.status
+        ),
+        (
+            true,
+            Some(5),
+            Some(FrameType::Inter),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(FrameSize::new(1280, 720)),
+            FrameHeaderParseStatus::InterHeaderComplete
+        )
+    );
+    assert_eq!(
+        (
+            i.bridge_frame_overwrite_flag,
+            i.refresh_frame_flags,
+            i.primary_ref_frame,
+            i.explicit_ref_frame_map,
+            i.num_total_refs,
+            i.ref_frame_idx.as_slice(),
+            i.stop
+        ),
+        (
+            Some(false),
+            Some(1 << 5),
+            Some(7),
+            Some(true),
+            Some(1),
+            &[5u32][..],
+            Some(InterStop::BruInactiveOrBridgeReturn)
+        )
+    );
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(4), f(5, 3), bit(1), f(0b1010_0101, 8), f(1919, 12), f(1079, 12), raw("100") },
+    );
+    let (c, _) = parse_body_with_ref(
+        &d,
         ObuType::BridgeFrame,
         true,
         &base_seq(),
         None,
-        Some(&rs),
+        Some(&rs1280),
     )
     .unwrap();
-    let inter = core.inter.as_ref().expect("bridge inter control parsed");
-    assert_eq!(inter.bridge_frame_overwrite_flag, Some(true));
-    assert_eq!(inter.refresh_frame_flags, Some(0b1010_0101));
-    assert_eq!(core.frame_size, Some(FrameSize::new(1280, 720)));
-    assert_eq!(inter.stop, Some(InterStop::BruInactiveOrBridgeReturn));
-}
-
-#[test]
-fn frame_header_core_bridge_completes_with_reference_quantizer_state() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(4), f(5, 3), bit(0), f(1920 - 1, 12) }
-    bits.f(1080 - 1, 12);
-    let data = bits.into_bytes();
-    let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
-    let mut facts = RefSlotFacts::minimal(1280, 720, 0);
-    facts.base_q_idx = 91;
-    facts.delta_q_u_ac = -3;
-    facts.delta_q_v_ac = 4;
-    rs.slots[5] = RefSlotState::Valid(facts);
-    let (core, _) = parse_body_with_ref(
-        &data,
+    let i = c.inter.as_ref().unwrap();
+    assert_eq!(
+        (
+            i.bridge_frame_overwrite_flag,
+            i.refresh_frame_flags,
+            c.frame_size,
+            i.stop
+        ),
+        (
+            Some(true),
+            Some(0b1010_0101),
+            Some(FrameSize::new(1280, 720)),
+            Some(InterStop::BruInactiveOrBridgeReturn)
+        )
+    );
+    let mut rs_q = ref_with_slot(5, 1280, 720, 0, 91);
+    let fq = rs_q.slots[5].facts_mut().unwrap();
+    (fq.delta_q_u_ac, fq.delta_q_v_ac) = (-3, 4);
+    let d = bits_bytes(|b| tbits! { b; uvlc(4), f(5, 3), bit(0), f(1919, 12), f(1079, 12) });
+    let (c, _) = parse_body_with_ref(
+        &d,
         ObuType::BridgeFrame,
         true,
         &base_seq(),
         None,
-        Some(&rs),
+        Some(&rs_q),
     )
     .unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
-    assert_eq!(core.frame_size, Some(FrameSize::new(1280, 720)));
-    assert!(core.tile_info.is_some());
     assert_eq!(
-        core.quantization_params,
-        Some(QuantizationParams::inferred_tip(91, -3, 4))
+        (
+            c.status,
+            c.frame_size,
+            c.tile_info.is_some(),
+            c.quantization_params,
+            c.bridge_film_grain
+        ),
+        (
+            FrameHeaderParseStatus::InterHeaderComplete,
+            Some(FrameSize::new(1280, 720)),
+            true,
+            Some(QuantizationParams::inferred_tip(91, -3, 4)),
+            Some(FilmGrainConfig {
+                apply_grain: false,
+                fgm_id: None,
+                grain_seed: None
+            })
+        )
+    );
+    let d = bits_bytes(|b| tbits! { b; uvlc(0), f(5, 3), bit(0), f(0b1111, 4) });
+    let (c, _) = parse_body(&d, ObuType::BridgeFrame, true, &base_seq()).unwrap();
+    let i = c.inter.as_ref().unwrap();
+    assert!(
+        c.status == FrameHeaderParseStatus::StoppedInsideInterControl
+            && c.status.is_truncated_in_modeled_region()
     );
     assert_eq!(
-        core.bridge_film_grain,
-        Some(FilmGrainConfig {
-            apply_grain: false,
-            fgm_id: None,
-            grain_seed: None,
-        })
+        (
+            c.is_bridge,
+            c.bridge_frame_ref_idx,
+            i.bridge_frame_overwrite_flag,
+            i.refresh_frame_flags
+        ),
+        (true, Some(5), Some(false), Some(1 << 5))
     );
-}
-
-#[test]
-fn frame_header_core_show_existing_frame_reads_map_idx_and_order_hint() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), bit(0), f(11, 4), bit(1) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RegularSef, true, &base_seq()).unwrap();
-    assert_eq!(core.show_existing_frame, Some(true));
-    assert_eq!(core.frame_to_show_map_idx, Some(6));
-    assert_eq!(core.order_hint_lsb, Some(11));
-    assert_eq!(core.refresh_frame_flags, Some(0));
-    assert_eq!(
-        core.frame_type, None,
-        "FrameType comes from reference state"
+    let c = parse_sef(
+        Some(false),
+        |b| tbits! { b; uvlc(0), uvlc(0), f(6, 3), bit(0), f(11, 4), bit(1) },
     );
     assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::ShowExistingFrameComplete
+        (
+            c.show_existing_frame,
+            c.frame_to_show_map_idx,
+            c.order_hint_lsb,
+            c.refresh_frame_flags,
+            c.frame_type,
+            c.status,
+            c.sef_trailing_bits
+        ),
+        (
+            Some(true),
+            Some(6),
+            Some(11),
+            Some(0),
+            None,
+            FrameHeaderParseStatus::ShowExistingFrameComplete,
+            Some(SefTrailingBits::Valid)
+        )
     );
-    let fg = core.sef_film_grain.expect("SEF film_grain_config parsed");
-    assert!(!fg.apply_grain);
-    assert_eq!(fg.fgm_id, None);
-    assert_eq!(core.sef_trailing_bits, Some(SefTrailingBits::Valid));
-}
-
-#[test]
-fn frame_header_core_show_existing_frame_derives_order_hint() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(2, 3), raw("11") }
-    let data = bits.into_bytes();
-    let mut rs = ReferenceHeaderState::empty(8);
-    rs.slots[2] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 7));
-    let (core, _) = parse_body_with_ref(
-        &data,
+    assert_eq!(
+        (
+            c.sef_film_grain.unwrap().apply_grain,
+            c.sef_film_grain.unwrap().fgm_id
+        ),
+        (false, None)
+    );
+    let rs_sef = ref_with_slot(2, 64, 64, 7, 0);
+    let d = bits_bytes(|b| tbits! { b; uvlc(0), uvlc(0), f(2, 3), raw("11") });
+    let (c, _) = parse_body_with_ref(
+        &d,
         ObuType::RegularSef,
         true,
         &base_seq(),
         None,
-        Some(&rs),
+        Some(&rs_sef),
     )
     .unwrap();
-    assert_eq!(core.show_existing_frame, Some(true));
-    assert_eq!(core.frame_to_show_map_idx, Some(2));
-    assert_eq!(core.order_hint, Some(7));
     assert_eq!(
-        core.order_hint_lsb, None,
-        "order hint is derived from the slot, not signaled"
+        (
+            c.show_existing_frame,
+            c.frame_to_show_map_idx,
+            c.order_hint,
+            c.order_hint_lsb,
+            c.status,
+            c.sef_film_grain.is_some(),
+            c.sef_trailing_bits
+        ),
+        (
+            Some(true),
+            Some(2),
+            Some(7),
+            None,
+            FrameHeaderParseStatus::ShowExistingFrameComplete,
+            true,
+            Some(SefTrailingBits::Valid)
+        )
     );
-    assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::ShowExistingFrameComplete
-    );
-    assert!(core.sef_film_grain.is_some());
-    assert_eq!(core.sef_trailing_bits, Some(SefTrailingBits::Valid));
 }
-
 #[test]
 fn frame_header_core_inter_implicit_map_stops_unmodeled() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("1000"), f(5, 4), raw("00") }
-    bits.f(0, 8);
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RegularTileGroup, true, &base_seq()).unwrap();
-    assert_eq!(core.frame_type, Some(FrameType::Inter));
-    assert_eq!(core.frame_is_intra, Some(false));
-    assert_eq!(core.immediate_output_frame, Some(false));
-    assert_eq!(core.order_hint_lsb, Some(5));
+    let d =
+        bits_bytes(|b| tbits! { b; uvlc(0), uvlc(0), raw("1000"), f(5, 4), raw("00"), f(0, 8) });
+    let (c, _) = parse_body(&d, ObuType::RegularTileGroup, true, &base_seq()).unwrap();
+    let i = c.inter.as_ref().unwrap();
+    assert_eq!(
+        (
+            c.frame_type,
+            c.frame_is_intra,
+            c.immediate_output_frame,
+            c.order_hint_lsb,
+            i.explicit_ref_frame_map,
+            i.stop
+        ),
+        (
+            Some(FrameType::Inter),
+            Some(false),
+            Some(false),
+            Some(5),
+            Some(false),
+            Some(InterStop::UnmodeledDerivation)
+        )
+    );
     assert!(matches!(
-        core.status,
+        c.status,
         FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
     ));
-    let inter = core.inter.as_ref().unwrap();
-    assert_eq!(inter.explicit_ref_frame_map, Some(false));
-    assert_eq!(
-        inter.stop,
-        Some(crate::headers::frame::inter::InterStop::UnmodeledDerivation)
-    );
 }
-
 #[test]
 fn frame_header_core_inter_explicit_map_reaches_shared_tail() {
     let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
-    seq.inter.as_mut().unwrap().enable_ref_frame_mvs = true;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("1000"), f(7, 4), raw("00") }
-    crate::test_bits::tbits! { bits; f(0, 8), bit(1), f(1, 3), f(2, 3), raw("000010") }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RegularTileGroup, true, &seq).unwrap();
-    assert_eq!(core.frame_type, Some(FrameType::Inter));
-    let inter = core.inter.as_ref().unwrap();
-    assert_eq!(inter.explicit_ref_frame_map, Some(true));
-    assert_eq!(inter.num_total_refs, Some(1));
-    assert_eq!(inter.ref_frame_idx, vec![2]);
-    assert_eq!(inter.frame_size, Some(FrameSize::new(4096, 2304)));
-    assert_eq!(inter.mv_precision, Some(MvPrecision::HalfPel));
-    assert_eq!(
-        inter.interpolation_filter,
-        Some(InterpolationFilter::Switchable)
+    let ic = seq.inter.as_mut().unwrap();
+    (ic.explicit_ref_frame_map, ic.enable_ref_frame_mvs) = (true, true);
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(0), uvlc(0), raw("1000"), f(7, 4), raw("00"), f(0, 8), bit(1), f(1, 3), f(2, 3), raw("000010") },
     );
-    assert_eq!(inter.disable_cdf_update, Some(false));
-    assert_eq!(core.disable_cdf_update, Some(false));
+    let (c, _) = parse_body(&d, ObuType::RegularTileGroup, true, &seq).unwrap();
+    let i = c.inter.as_ref().unwrap();
     assert_eq!(
-        inter.stop,
-        Some(crate::headers::frame::inter::InterStop::ReachedSharedTail)
+        (
+            c.frame_type,
+            i.explicit_ref_frame_map,
+            i.num_total_refs,
+            i.ref_frame_idx.as_slice(),
+            i.frame_size,
+            i.mv_precision
+        ),
+        (
+            Some(FrameType::Inter),
+            Some(true),
+            Some(1),
+            &[2u32][..],
+            Some(FrameSize::new(4096, 2304)),
+            Some(MvPrecision::HalfPel)
+        )
     );
     assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::StoppedInsideInterControl
+        (
+            i.interpolation_filter,
+            i.disable_cdf_update,
+            c.disable_cdf_update,
+            i.stop,
+            c.status
+        ),
+        (
+            Some(InterpolationFilter::Switchable),
+            Some(false),
+            Some(false),
+            Some(InterStop::ReachedSharedTail),
+            FrameHeaderParseStatus::StoppedInsideInterControl
+        )
     );
-    assert!(core.status.is_truncated_in_modeled_region());
+    assert!(c.status.is_truncated_in_modeled_region());
 }
-
 fn minimal_inter_seq_64() -> SequenceHeader {
-    use crate::tile::TileParams;
-    let mut seq = SequenceHeader::minimal_intra(64, 64).expect("64x64 is valid");
-    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
-    seq.inter.as_mut().unwrap().enable_ref_frame_mvs = true;
-    seq.inter.as_mut().unwrap().enable_df_sub_pu = true;
-    seq.tile.as_mut().unwrap().seq_tile_info_present_flag = true;
-    seq.tile.as_mut().unwrap().allow_tile_info_change = Some(false);
-    seq.tile.as_mut().unwrap().params = Some(TileParams {
+    let mut seq = SequenceHeader::minimal_intra(64, 64).unwrap();
+    let ic = seq.inter.as_mut().unwrap();
+    (
+        ic.explicit_ref_frame_map,
+        ic.enable_ref_frame_mvs,
+        ic.enable_df_sub_pu,
+    ) = (false, true, true);
+    let tile = seq.tile.as_mut().unwrap();
+    (tile.seq_tile_info_present_flag, tile.allow_tile_info_change) = (true, Some(false));
+    tile.params = Some(crate::tile::TileParams {
         tile_cols: 1,
         tile_rows: 1,
         tile_cols_log2: 0,
@@ -1339,197 +1393,190 @@ fn minimal_inter_seq_64() -> SequenceHeader {
     });
     seq
 }
-
-fn minimal_inter_control_prefix(bits: &mut Bits) {
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("110"), f(1, 4), raw("00"), f(0, 8) }
-    bits.raw("000010");
+fn minimal_inter_control_prefix(b: &mut Bits) {
+    tbits! { b; uvlc(0), uvlc(0), raw("110"), f(1, 4), raw("00"), f(0, 8), raw("000010") }
 }
-
-fn minimal_inter_shared_tail_before_lr(bits: &mut Bits) {
-    bits.f(90, 8);
-    for _ in 0..6 {
-        bits.bit(0);
-    }
+fn minimal_inter_shared_tail_before_lr(b: &mut Bits) {
+    tbits! { b; f(90, 8), f(0, 6) }
 }
-
 fn one_valid_ref_64() -> ReferenceHeaderState {
-    let mut state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
-    state.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 0));
-    state
+    ref_with_slot(0, 64, 64, 0, 0)
 }
-
 #[test]
 fn wrapped_display_order_hint_drives_implicit_reference_ranking() {
-    let mut bits = Bits::default();
-    minimal_inter_control_prefix(&mut bits);
-    let data = bits.into_bytes();
-    let seq = minimal_inter_seq_64();
-    let mut reference_state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    let d = bits_bytes(minimal_inter_control_prefix);
+    let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
     for (slot, hint) in [(0, 127), (1, 126)] {
         let mut f = RefSlotFacts::minimal(64, 64, hint);
         f.base_q_idx = 40;
-        reference_state.slots[slot] = RefSlotState::Valid(f);
-        reference_state.counters[slot] = slot as u32;
+        (rs.slots[slot], rs.counters[slot]) = (RefSlotState::Valid(f), slot as u32);
     }
-    let (core, _) = parse_body_with_ref(
-        &data,
+    let (c, _) = parse_body_with_ref(
+        &d,
         ObuType::RegularTileGroup,
         false,
-        &seq,
-        None,
-        Some(&reference_state),
-    )
-    .unwrap();
-    assert_eq!(core.order_hint_lsb, Some(1));
-    assert_eq!(core.order_hint, Some(129));
-    assert_eq!(core.inter.unwrap().ref_frame_idx, vec![0, 1]);
-}
-
-fn tip_output_seq_64() -> SequenceHeader {
-    let mut seq = SequenceHeader::minimal_intra(64, 64).expect("64x64 is valid");
-    seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
-    seq.inter.as_mut().unwrap().enable_ref_frame_mvs = true;
-    seq.inter.as_mut().unwrap().enable_tip = true;
-    seq.inter.as_mut().unwrap().enable_tip_output = true;
-    seq.inter.as_mut().unwrap().enable_tip_hole_fill = true;
-    seq.inter.as_mut().unwrap().enable_tip_explicit_qp = true;
-    seq.inter.as_mut().unwrap().enable_tip_refinemv = true;
-    seq.inter.as_mut().unwrap().enable_opfl_refine = 1;
-    seq.inter.as_mut().unwrap().enable_df_sub_pu = true;
-    seq.film_grain_params_present = Some(true);
-    seq
-}
-
-fn tip_output_control_prefix(bits: &mut Bits) {
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("10"), f(4, 4), bit(0), f(0, 8) }
-    crate::test_bits::tbits! { bits; bit(1), f(2, 3), f(0, 3), f(1, 3), raw("10011") }
-}
-
-fn two_tip_refs_64() -> ReferenceHeaderState {
-    let mut state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
-    state.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 2));
-    state.slots[1] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 6));
-    state
-}
-
-#[test]
-fn frame_header_core_tip_output_parses_terminal_tail() {
-    let seq = tip_output_seq_64();
-    let mut bits = Bits::default();
-    tip_output_control_prefix(&mut bits);
-    crate::test_bits::tbits! { bits; f(77, 8), raw("1110") }
-    let data = bits.into_bytes();
-    let rs = two_tip_refs_64();
-    let (core, consumed) =
-        parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
-    assert_eq!(core.quantization_params.as_ref().unwrap().base_q_idx, 77);
-    let tile = core.tile_info.as_ref().unwrap();
-    assert_eq!((tile.tile_cols, tile.tile_rows), (1, 1));
-    let inter = core.inter.as_ref().unwrap();
-    assert_eq!(inter.stop, Some(InterStop::TipAsOutputReturn));
-    assert_eq!(inter.allow_df_sub_pu, Some(true));
-    assert_eq!(inter.apply_deblocking_filter_tip, Some(true));
-    assert!(!inter.tip_film_grain.as_ref().unwrap().apply_grain);
-    assert_eq!(consumed, 44);
-}
-
-#[test]
-fn frame_header_core_tip_output_infers_disabled_tail_gates() {
-    let mut seq = tip_output_seq_64();
-    seq.inter.as_mut().unwrap().enable_tip_explicit_qp = false;
-    seq.inter.as_mut().unwrap().enable_df_sub_pu = false;
-    seq.film_grain_params_present = Some(false);
-    let mut bits = Bits::default();
-    tip_output_control_prefix(&mut bits);
-    let data = bits.into_bytes();
-    let rs = two_tip_refs_64();
-    let (core, consumed) =
-        parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
-    assert!(core.quantization_params.is_none());
-    assert!(core.tile_info.is_none());
-    let inter = core.inter.as_ref().unwrap();
-    assert_eq!(inter.allow_df_sub_pu, Some(false));
-    assert_eq!(inter.apply_deblocking_filter_tip, Some(false));
-    assert!(!inter.tip_film_grain.as_ref().unwrap().apply_grain);
-    assert_eq!(consumed, 32);
-}
-
-#[test]
-fn frame_header_core_tip_output_eof_in_tail_is_truncation() {
-    let seq = tip_output_seq_64();
-    let mut bits = Bits::default();
-    tip_output_control_prefix(&mut bits);
-    let data = bits.into_bytes();
-    let rs = two_tip_refs_64();
-    let (core, consumed) =
-        parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
-    assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::StoppedInsideInterControl
-    );
-    assert!(core.status.is_truncated_in_modeled_region());
-    let inter = core.inter.as_ref().unwrap();
-    assert_eq!(inter.stop, Some(InterStop::TipAsOutputReturn));
-    assert_eq!(inter.allow_df_sub_pu, None);
-    assert_eq!(inter.tip_film_grain, None);
-    assert_eq!(consumed, 32);
-}
-
-#[test]
-fn frame_header_core_inter_shared_tail_reads_inter_arms_with_asymmetric_values() {
-    let mut seq = minimal_inter_seq_64();
-    seq.film_grain_params_present = Some(true);
-    let mut bits = Bits::default();
-    minimal_inter_control_prefix(&mut bits);
-    minimal_inter_shared_tail_before_lr(&mut bits);
-    crate::test_bits::tbits! { bits; raw("111"), f(2, 2), bit(1), f(5, 3), f(0x1234, 16) }
-    let data = bits.into_bytes();
-    let rs = one_valid_ref_64();
-    let (core, _) = parse_body_with_ref(
-        &data,
-        ObuType::RegularTileGroup,
-        false,
-        &seq,
+        &minimal_inter_seq_64(),
         None,
         Some(&rs),
     )
     .unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
-    let quant = core.quantization_params.as_ref().unwrap();
-    assert_eq!(quant.base_q_idx, 90);
-    let tail = core.inter_tail.as_ref().expect("inter tail parsed");
-    assert_eq!(tail.tx_mode, TxMode::Select);
-    assert!(
-        tail.reference_select,
-        "reference_select f(1) == 1 read distinctly"
-    );
-    assert!(
-        tail.skip_mode_present,
-        "skip_mode_present f(1) == 1 read distinctly"
-    );
-    assert!(!tail.allow_bawp);
-    assert!(!tail.allow_warpmv_mode);
-    assert_eq!(tail.reduced_tx_set, 2);
-    assert!(!tail.global_motion.use_global_motion);
-    assert!(tail.film_grain.apply_grain);
-    assert_eq!(tail.film_grain.fgm_id, Some(5));
-    assert_eq!(tail.film_grain.grain_seed, Some(0x1234));
+    assert_eq!((c.order_hint_lsb, c.order_hint), (Some(1), Some(129)));
+    assert_eq!(c.inter.unwrap().ref_frame_idx, vec![0, 1]);
 }
-
+#[test]
+fn frame_header_core_tip_output_cases() {
+    let mut seq = SequenceHeader::minimal_intra(64, 64).unwrap();
+    let ic = seq.inter.as_mut().unwrap();
+    (
+        ic.explicit_ref_frame_map,
+        ic.enable_ref_frame_mvs,
+        ic.enable_tip,
+        ic.enable_tip_output,
+    ) = (true, true, true, true);
+    (
+        ic.enable_tip_hole_fill,
+        ic.enable_tip_explicit_qp,
+        ic.enable_tip_refinemv,
+        ic.enable_opfl_refine,
+        ic.enable_df_sub_pu,
+    ) = (true, true, true, 1, true);
+    seq.film_grain_params_present = Some(true);
+    let mut rs = ref_with_slot(0, 64, 64, 2, 0);
+    rs.slots[1] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 6));
+    let tip_prefix = |b: &mut Bits| tbits! { b; uvlc(0), uvlc(0), raw("10"), f(4, 4), bit(0), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3), raw("10011") };
+    let d1 = bits_bytes(|b| {
+        tip_prefix(b);
+        tbits! { b; f(77, 8), raw("1110") }
+    });
+    let (c, n) =
+        parse_body_with_ref(&d1, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
+    let (i, t) = (c.inter.as_ref().unwrap(), c.tile_info.as_ref().unwrap());
+    assert_eq!(
+        (
+            c.status,
+            c.quantization_params.unwrap().base_q_idx,
+            t.tile_cols,
+            t.tile_rows,
+            n
+        ),
+        (FrameHeaderParseStatus::InterHeaderComplete, 77, 1, 1, 44)
+    );
+    assert_eq!(
+        (
+            i.stop,
+            i.allow_df_sub_pu,
+            i.apply_deblocking_filter_tip,
+            i.tip_film_grain.unwrap().apply_grain
+        ),
+        (
+            Some(InterStop::TipAsOutputReturn),
+            Some(true),
+            Some(true),
+            false
+        )
+    );
+    let d_trunc = bits_bytes(tip_prefix);
+    let (c, n) =
+        parse_body_with_ref(&d_trunc, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
+    let i = c.inter.as_ref().unwrap();
+    assert!(
+        c.status == FrameHeaderParseStatus::StoppedInsideInterControl
+            && c.status.is_truncated_in_modeled_region()
+    );
+    assert_eq!(
+        (i.stop, i.allow_df_sub_pu, i.tip_film_grain, n),
+        (Some(InterStop::TipAsOutputReturn), None, None, 32)
+    );
+    let ic2 = seq.inter.as_mut().unwrap();
+    (ic2.enable_tip_explicit_qp, ic2.enable_df_sub_pu) = (false, false);
+    seq.film_grain_params_present = Some(false);
+    let (c, n) =
+        parse_body_with_ref(&d_trunc, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
+    let i = c.inter.as_ref().unwrap();
+    assert_eq!(
+        (
+            c.status,
+            c.quantization_params,
+            c.tile_info,
+            i.allow_df_sub_pu,
+            i.apply_deblocking_filter_tip,
+            i.tip_film_grain.unwrap().apply_grain,
+            n
+        ),
+        (
+            FrameHeaderParseStatus::InterHeaderComplete,
+            None,
+            None,
+            Some(false),
+            Some(false),
+            false,
+            32
+        )
+    );
+}
+#[test]
+fn frame_header_core_inter_shared_tail_reads_inter_arms_with_asymmetric_values() {
+    let mut seq = minimal_inter_seq_64();
+    seq.film_grain_params_present = Some(true);
+    let d = bits_bytes(|b| {
+        minimal_inter_control_prefix(b);
+        minimal_inter_shared_tail_before_lr(b);
+        tbits! { b; raw("111"), f(2, 2), bit(1), f(5, 3), f(0x1234, 16) }
+    });
+    let (c, _) = parse_body_with_ref(
+        &d,
+        ObuType::RegularTileGroup,
+        false,
+        &seq,
+        None,
+        Some(&one_valid_ref_64()),
+    )
+    .unwrap();
+    let t = c.inter_tail.as_ref().unwrap();
+    assert_eq!(
+        (
+            c.status,
+            c.quantization_params.unwrap().base_q_idx,
+            t.tx_mode,
+            t.reference_select,
+            t.skip_mode_present,
+            t.allow_bawp
+        ),
+        (
+            FrameHeaderParseStatus::InterHeaderComplete,
+            90,
+            TxMode::Select,
+            true,
+            true,
+            false
+        )
+    );
+    assert_eq!(
+        (
+            t.allow_warpmv_mode,
+            t.reduced_tx_set,
+            t.global_motion.use_global_motion,
+            t.film_grain.apply_grain,
+            t.film_grain.fgm_id,
+            t.film_grain.grain_seed
+        ),
+        (false, 2, false, true, Some(5), Some(0x1234))
+    );
+}
 #[test]
 fn frame_header_core_inter_missing_lr_reference_taps_is_a_coverage_stop() {
     let mut seq = minimal_inter_seq_64();
-    seq.filter.as_mut().unwrap().enable_restoration = true;
-    seq.filter.as_mut().unwrap().lr_pc_wiener_disabled = true;
-    seq.filter.as_mut().unwrap().lr_uv_pc_wiener_disabled = true;
-    let mut bits = Bits::default();
-    minimal_inter_control_prefix(&mut bits);
-    minimal_inter_shared_tail_before_lr(&mut bits);
-    crate::test_bits::tbits! { bits; ns(1, 2), raw("10"), f(0, 3), ns(0, 2), ns(0, 2) }
-    bits.raw("11");
-    let data = bits.into_bytes();
+    let flt = seq.filter.as_mut().unwrap();
+    (
+        flt.enable_restoration,
+        flt.lr_pc_wiener_disabled,
+        flt.lr_uv_pc_wiener_disabled,
+    ) = (true, true, true);
+    let d = bits_bytes(|b| {
+        minimal_inter_control_prefix(b);
+        minimal_inter_shared_tail_before_lr(b);
+        tbits! { b; ns(1, 2), raw("10"), f(0, 3), ns(0, 2), ns(0, 2), raw("11") }
+    });
     let mut rs = one_valid_ref_64();
     rs.slots[0]
         .facts_mut()
@@ -1539,330 +1586,262 @@ fn frame_header_core_inter_missing_lr_reference_taps_is_a_coverage_stop() {
         crate::headers::frame::restoration::SlotFrameFilterTaps::default();
         NUM_REF_FRAMES
     ]));
-    let (core, _) = parse_body_with_ref(
-        &data,
-        ObuType::RegularTileGroup,
-        false,
-        &seq,
-        None,
-        Some(&rs),
-    )
-    .unwrap();
+    let (c, _) =
+        parse_body_with_ref(&d, ObuType::RegularTileGroup, false, &seq, None, Some(&rs)).unwrap();
     assert_eq!(
-        core.status,
+        c.status,
         FrameHeaderParseStatus::UnsupportedUntilFeature {
-            feature_id: "lr_temporal_reference_filter_match",
+            feature_id: "lr_temporal_reference_filter_match"
         }
     );
-    assert!(!core.status.is_truncated_in_modeled_region());
-    assert!(core.quantization_params.is_some());
-    assert!(core.deblocking_filter_params.is_some());
-    assert!(core.lr_params.is_none());
-}
-
-#[test]
-fn frame_header_core_inter_mfh_segmentation_reuses_mfh_feature_data() {
-    let seq = minimal_inter_seq_64();
-    let mut mfh_features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
-    mfh_features[3][0] = SegmentFeature {
-        enabled: true,
-        data: 7,
-    };
-    let mut record = mfh_record(
-        None,
-        Some(&(
-            false,
-            false,
-            SegmentInfo {
-                num_segments: 8,
-                features: mfh_features,
-            },
-        )),
+    assert!(!c.status.is_truncated_in_modeled_region());
+    assert!(
+        c.quantization_params.is_some()
+            && c.deblocking_filter_params.is_some()
+            && c.lr_params.is_none()
     );
-    record.mfh_deblocking_filter_update = true;
-    record.mfh_apply_deblocking_filter = [true, false, true, true];
-    let view = record;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(1), raw("111"), f(1, 4), raw("00"), f(0, 8) }
-    crate::test_bits::tbits! { bits; raw("1000010"), f(90, 8), raw("1000000111"), f(2, 2) }
-    bits.bit(0);
-    let data = bits.into_bytes();
-    let mut rs = one_valid_ref_64();
-    rs.slots[0].facts_mut().unwrap().base_q_idx = 90;
-    let (core, _) = parse_body_with_ref(
-        &data,
-        ObuType::RegularTileGroup,
-        false,
-        &seq,
-        Some(&view),
-        Some(&rs),
-    )
-    .unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
-    let seg = core.segmentation_params.expect("inter segmentation parsed");
-    assert!(seg.segmentation_enabled);
-    assert!(seg.segmentation_update_map);
-    assert!(!seg.segmentation_temporal_update);
-    assert!(seg.features[3][0].enabled);
-    assert_eq!(seg.features[3][0].data, 7);
-    let deblocking = core
-        .deblocking_filter_params
-        .expect("inter deblocking parsed");
-    assert_eq!(
-        deblocking.apply_deblocking_filter,
-        [true, false, true, true]
-    );
-    assert!(core.inter_tail.is_some());
 }
-
-#[test]
-fn frame_header_core_inter_missing_mfh_stops_before_mfh_gated_tail() {
-    let seq = minimal_inter_seq_64();
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(1), raw("111"), f(1, 4), raw("00"), f(0, 8) }
-    crate::test_bits::tbits! { bits; raw("1000010"), f(90, 8), bit(1) }
-    let data = bits.into_bytes();
-    let rs = one_valid_ref_64();
-    let (core, _) = parse_body_with_ref(
-        &data,
-        ObuType::RegularTileGroup,
-        false,
-        &seq,
-        None,
-        Some(&rs),
-    )
-    .unwrap();
-    assert!(matches!(
-        core.status,
-        FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
-    ));
-    assert_eq!(
-        core.inter.as_ref().unwrap().stop,
-        Some(crate::headers::frame::inter::InterStop::ReachedSharedTail)
-    );
-    assert!(core.segmentation_params.is_none());
-    assert!(core.deblocking_filter_params.is_none());
-    assert!(core.inter_tail.is_none());
-}
-
 #[test]
 fn frame_header_core_inter_shared_tail_segmentation_on_stops_unmodeled() {
     let mut seq = minimal_inter_seq_64();
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("110"), f(1, 4), raw("00"), f(0, 8) }
-    crate::test_bits::tbits! { bits; bit(1), f(1, 3), f(0, 3), raw("000010"), f(90, 8), bit(1) }
-    bits.f(0, 8);
-    let data = bits.into_bytes();
-    let (core, _) =
-        parse_body_with_ref(&data, ObuType::RegularTileGroup, false, &seq, None, None).unwrap();
-    assert!(matches!(
-        core.status,
-        FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
-    ));
-    assert!(!core.status.is_truncated_in_modeled_region());
-    assert_eq!(
-        core.inter.as_ref().unwrap().stop,
-        Some(crate::headers::frame::inter::InterStop::ReachedSharedTail)
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(0), uvlc(0), raw("110"), f(1, 4), raw("00"), f(0, 8), bit(1), f(1, 3), f(0, 3), raw("000010"), f(90, 8), bit(1), f(0, 8) },
     );
-    assert!(core.inter_tail.is_none());
+    let (c, _) = parse_body(&d, ObuType::RegularTileGroup, false, &seq).unwrap();
+    assert!(
+        matches!(
+            c.status,
+            FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
+        ) && !c.status.is_truncated_in_modeled_region()
+    );
+    assert_eq!(
+        (c.inter.as_ref().unwrap().stop, c.inter_tail.is_none()),
+        (Some(InterStop::ReachedSharedTail), true)
+    );
 }
-
 #[test]
-fn frame_header_core_inter_shared_tail_ccso_on_reaches_complete_tail() {
-    let mut seq = minimal_inter_seq_64();
-    seq.filter.as_mut().unwrap().enable_ccso = true;
-    let mut bits = Bits::default();
-    minimal_inter_control_prefix(&mut bits);
-    bits.f(0, 16);
-    let data = bits.into_bytes();
-    let rs = one_valid_ref_64();
-    let (core, _) = parse_body_with_ref(
-        &data,
+fn frame_header_core_inter_mfh_ccso_and_eof_cases() {
+    let seq = minimal_inter_seq_64();
+    let mut rec = mfh_record(None, true);
+    rec.mfh_deblocking_filter_update = true;
+    rec.mfh_apply_deblocking_filter = [true, false, true, true];
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(1), raw("111"), f(1, 4), raw("00"), f(0, 8), raw("1000010"), f(90, 8), raw("1000000111"), f(2, 2), bit(0) },
+    );
+    let (c, _) = parse_body_with_ref(
+        &d,
         ObuType::RegularTileGroup,
         false,
         &seq,
+        Some(&rec),
+        Some(&ref_with_slot(0, 64, 64, 0, 90)),
+    )
+    .unwrap();
+    let seg = c.segmentation_params.unwrap();
+    assert_eq!(
+        (
+            c.status,
+            seg.segmentation_enabled,
+            seg.segmentation_update_map,
+            seg.segmentation_temporal_update,
+            seg.features[3][0].enabled,
+            seg.features[3][0].data
+        ),
+        (
+            FrameHeaderParseStatus::InterHeaderComplete,
+            true,
+            true,
+            false,
+            true,
+            7
+        )
+    );
+    assert_eq!(
+        c.deblocking_filter_params.unwrap().apply_deblocking_filter,
+        [true, false, true, true]
+    );
+    assert!(c.inter_tail.is_some());
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(1), raw("111"), f(1, 4), raw("00"), f(0, 8), raw("1000010"), f(90, 8), bit(1) },
+    );
+    let rs = one_valid_ref_64();
+    let (c, _) =
+        parse_body_with_ref(&d, ObuType::RegularTileGroup, false, &seq, None, Some(&rs)).unwrap();
+    assert!(matches!(
+        c.status,
+        FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
+    ));
+    assert_eq!(
+        (
+            c.inter.as_ref().unwrap().stop,
+            c.segmentation_params,
+            c.deblocking_filter_params,
+            c.inter_tail.is_none()
+        ),
+        (Some(InterStop::ReachedSharedTail), None, None, true)
+    );
+    let mut seq_ccso = minimal_inter_seq_64();
+    seq_ccso.filter.as_mut().unwrap().enable_ccso = true;
+    let d = bits_bytes(|b| {
+        minimal_inter_control_prefix(b);
+        b.f(0, 16);
+    });
+    let (c, _) = parse_body_with_ref(
+        &d,
+        ObuType::RegularTileGroup,
+        false,
+        &seq_ccso,
         None,
         Some(&rs),
     )
     .unwrap();
-    assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
-    assert!(core.quantization_params.is_some());
-    assert!(core.setup_qm_params.is_some());
-    assert!(core.ccso_params.is_some());
-    assert!(core.inter_tail.is_some());
     assert_eq!(
-        core.inter.as_ref().unwrap().stop,
-        Some(crate::headers::frame::inter::InterStop::ReachedSharedTail)
-    );
-}
-
-#[test]
-fn frame_header_core_inter_eof_inside_control_region_is_truncation() {
-    let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("1000"), f(7, 4), raw("00") }
-    crate::test_bits::tbits! { bits; f(0, 8), bit(1), f(2, 3) }
-    let data = bits.into_bytes();
-    assert_eq!(
-        data.len(),
-        3,
-        "the test relies on an exact 3-byte truncation"
-    );
-    let (core, _) = parse_body(&data, ObuType::RegularTileGroup, true, &seq).unwrap();
-    assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::StoppedInsideInterControl,
-        "an EOF inside the modeled inter control region is a truncation status"
+        (c.status, c.inter.as_ref().unwrap().stop),
+        (
+            FrameHeaderParseStatus::InterHeaderComplete,
+            Some(InterStop::ReachedSharedTail)
+        )
     );
     assert!(
-        core.status.is_truncated_in_modeled_region(),
-        "StoppedInsideInterControl is on the truncated-in-modeled-region side"
+        c.quantization_params.is_some()
+            && c.setup_qm_params.is_some()
+            && c.ccso_params.is_some()
+            && c.inter_tail.is_some()
     );
-    assert_eq!(core.frame_type, Some(FrameType::Inter));
-    assert_eq!(core.immediate_output_frame, Some(false));
-    assert_eq!(core.order_hint_lsb, Some(7));
-    let inter = core.inter.as_ref().expect("partial inter facts preserved");
-    assert_eq!(inter.explicit_ref_frame_map, Some(true));
-    assert_eq!(
-        inter.num_total_refs,
-        Some(2),
-        "num_total_refs (the last field read before the EOF) is preserved"
+    let mut seq_exp = base_seq();
+    seq_exp.inter.as_mut().unwrap().explicit_ref_frame_map = true;
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(0), uvlc(0), raw("1000"), f(7, 4), raw("00"), f(0, 8), bit(1), f(2, 3) },
     );
+    assert_eq!(d.len(), 3);
+    let (c, _) = parse_body(&d, ObuType::RegularTileGroup, true, &seq_exp).unwrap();
+    let i = c.inter.as_ref().unwrap();
     assert!(
-        inter.ref_frame_idx.is_empty(),
-        "ref_frame_idx was being read when the payload ran out"
+        c.status == FrameHeaderParseStatus::StoppedInsideInterControl
+            && c.status.is_truncated_in_modeled_region()
+    );
+    assert_eq!(
+        (
+            c.frame_type,
+            c.immediate_output_frame,
+            c.order_hint_lsb,
+            i.explicit_ref_frame_map,
+            i.num_total_refs,
+            i.ref_frame_idx.is_empty()
+        ),
+        (
+            Some(FrameType::Inter),
+            Some(false),
+            Some(7),
+            Some(true),
+            Some(2),
+            true
+        )
     );
 }
-
-#[test]
-fn frame_header_core_bridge_eof_inside_control_region_is_truncation() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), bit(0), f(0b1111, 4) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::BridgeFrame, true, &base_seq()).unwrap();
-    assert_eq!(
-        core.status,
-        FrameHeaderParseStatus::StoppedInsideInterControl,
-        "an EOF inside the modeled bridge control region is a truncation status"
-    );
-    assert!(core.status.is_truncated_in_modeled_region());
-    assert!(core.is_bridge);
-    assert_eq!(core.bridge_frame_ref_idx, Some(5));
-    let inter = core.inter.as_ref().expect("partial bridge facts preserved");
-    assert_eq!(
-        inter.bridge_frame_overwrite_flag,
-        Some(false),
-        "the bridge_frame_overwrite_flag read before the EOF is preserved"
-    );
-    assert_eq!(inter.refresh_frame_flags, Some(1 << 5));
-}
-
 #[test]
 fn frame_header_core_ras_with_unknown_reference_state_stops_after_long_term_ids() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), bit(0), f(2, 3), f(5, 4), f(9, 4) }
-    crate::test_bits::tbits! { bits; raw("00"), f(3, 4) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RasFrame, true, &seq).unwrap();
-    assert_eq!(core.frame_type, Some(FrameType::Switch));
-    assert_eq!(core.frame_is_intra, Some(false));
-    assert_eq!(core.order_hint_lsb, Some(3));
-    assert_eq!(core.frame_size_override_flag, Some(true));
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(0), uvlc(0), bit(0), f(2, 3), f(5, 4), f(9, 4), raw("00"), f(3, 4) },
+    );
+    let (c, _) = parse_body(&d, ObuType::RasFrame, true, &seq).unwrap();
+    assert_eq!(
+        (
+            c.frame_type,
+            c.frame_is_intra,
+            c.order_hint_lsb,
+            c.frame_size_override_flag,
+            c.forbidden_ref_long_term_id,
+            c.inter.as_ref().unwrap().stop
+        ),
+        (
+            Some(FrameType::Switch),
+            Some(false),
+            Some(3),
+            Some(true),
+            false,
+            Some(InterStop::UnmodeledDerivation)
+        )
+    );
     assert!(matches!(
-        core.status,
+        c.status,
         FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
     ));
-    let inter = core.inter.as_ref().unwrap();
-    assert_eq!(
-        inter.stop,
-        Some(crate::headers::frame::inter::InterStop::UnmodeledDerivation)
-    );
-    assert!(!core.forbidden_ref_long_term_id);
 }
-
-#[test]
-fn frame_header_core_flags_reserved_ref_long_term_id() {
-    let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), bit(0), f(1, 3), f(15, 4) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RasFrame, true, &seq).unwrap();
-    assert!(core.forbidden_ref_long_term_id);
-}
-
 #[test]
 fn frame_header_core_eof_in_ref_long_term_id_loop() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), bit(0), f(7, 3) }
-    let data = bits.into_bytes();
-    let err = parse_body(&data, ObuType::RasFrame, true, &seq).unwrap_err();
-    assert!(matches!(err, Error::UnexpectedEof { .. }));
+    let d = bits_bytes(|b| tbits! { b; uvlc(0), uvlc(0), bit(0), f(7, 3) });
+    assert!(matches!(
+        parse_body(&d, ObuType::RasFrame, true, &seq),
+        Err(Error::UnexpectedEof { .. })
+    ));
 }
-
 #[test]
-fn frame_header_core_olk_reads_long_term_ids_then_intra_tail() {
+fn frame_header_core_long_term_id_and_olk_cases() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(1, 4), f(1, 3), f(3, 4), raw("00") }
-    crate::test_bits::tbits! { bits; f(2, 4), f(0b0000_0101, 8), raw("00100"), f(45, 8) }
-    crate::test_bits::tbits! { bits; raw("000000"), f(0, 2) }
-    let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::OpenLoopKey, true, &seq).unwrap();
-    assert_eq!(core.frame_type, Some(FrameType::Key));
-    assert_eq!(core.frame_is_intra, Some(true));
-    assert_eq!(core.immediate_output_frame, Some(false));
-    assert_eq!(core.implicit_output_frame, Some(false));
-    assert_eq!(core.order_hint_lsb, Some(2));
-    assert_eq!(core.refresh_frame_flags, Some(0b0000_0101));
-    assert_eq!(core.frame_size, Some(FrameSize::new(4096, 2304)));
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    assert!(core.intra_tail.is_some());
+    let d = bits_bytes(|b| tbits! { b; uvlc(0), uvlc(0), bit(0), f(1, 3), f(15, 4) });
+    assert!(
+        parse_body(&d, ObuType::RasFrame, true, &seq)
+            .unwrap()
+            .0
+            .forbidden_ref_long_term_id
+    );
+    let d = bits_bytes(
+        |b| tbits! { b; uvlc(0), uvlc(0), f(1, 4), f(1, 3), f(3, 4), raw("00"), f(2, 4), f(5, 8), raw("00100"), f(45, 8), raw("000000"), f(0, 2) },
+    );
+    let (c, _) = parse_body(&d, ObuType::OpenLoopKey, true, &seq).unwrap();
+    assert_eq!(
+        (
+            c.frame_type,
+            c.frame_is_intra,
+            c.immediate_output_frame,
+            c.implicit_output_frame,
+            c.order_hint_lsb,
+            c.refresh_frame_flags,
+            c.frame_size,
+            c.status,
+            c.intra_tail.is_some()
+        ),
+        (
+            Some(FrameType::Key),
+            Some(true),
+            Some(false),
+            Some(false),
+            Some(2),
+            Some(5),
+            Some(FrameSize::new(4096, 2304)),
+            FrameHeaderParseStatus::IntraHeaderComplete,
+            true
+        )
+    );
 }
-
 #[test]
 fn display_order_hint_extends_past_the_coded_lsb_window() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().order_hint_bits = 7;
-    let mut rs = ReferenceHeaderState::empty(1);
-    rs.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 118));
-    let oh = get_disp_order_hint(
-        ObuType::RegularTileGroup,
-        Some(FrameType::Inter),
-        None,
-        8,
-        &seq,
-        Some(&rs),
-        FrameLayerIds::BASE,
-    );
-    assert_eq!(oh, Some(136));
+    for (immediate, expected) in [(true, 136), (false, 8)] {
+        let mut rs = ReferenceHeaderState::empty(1);
+        let mut f = RefSlotFacts::minimal(64, 64, 118);
+        f.immediate_output_frame = immediate;
+        rs.slots[0] = RefSlotState::Valid(f);
+        assert_eq!(
+            get_disp_order_hint(
+                ObuType::RegularTileGroup,
+                Some(FrameType::Inter),
+                None,
+                8,
+                &seq,
+                Some(&rs),
+                FrameLayerIds::BASE
+            ),
+            Some(expected)
+        );
+    }
 }
-
-#[test]
-fn display_order_hint_ignores_non_showable_references() {
-    let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().order_hint_bits = 7;
-    let mut rs = ReferenceHeaderState::empty(1);
-    let mut f = RefSlotFacts::minimal(64, 64, 118);
-    f.immediate_output_frame = false;
-    rs.slots[0] = RefSlotState::Valid(f);
-    let oh = get_disp_order_hint(
-        ObuType::RegularTileGroup,
-        Some(FrameType::Inter),
-        None,
-        8,
-        &seq,
-        Some(&rs),
-        FrameLayerIds::BASE,
-    );
-    assert_eq!(oh, Some(8));
-}
-
 mod tail;

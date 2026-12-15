@@ -1,87 +1,48 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Implicit reference-map ranking: AV2 v1.0.0 § 7.7 `get_ref_frames()` (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-7`).
+//! Implicit reference-map ranking (AV2 § 7.7 `get_ref_frames()`).
 
 use super::size::floor_log2;
 use crate::headers::sequence::{MLayerDependencyMap, TLayerDependencyMap};
 use crate::types::{EmbeddedLayerId, TemporalLayerId};
-
 pub(crate) const NUM_REF_FRAMES: usize = 16;
-
 pub(crate) const REFS_PER_FRAME: u32 = 7;
-
-/// `RESTRICTED_OH` (AV2 v1.0.0 § 3): the sentinel order hint marking a restricted reference frame. § 7.7 excludes a slot whose `RefOrderHint` equals this from the scored set, then (when `checkRes && !IsBridge`) appends any remaining restricted slots at the end.
+/// Sentinel order hint marking a restricted reference frame (`RESTRICTED_OH`, AV2 § 3).
 pub const RESTRICTED_OH: i32 = -1;
-
-/// [`RESTRICTED_OH`] as stored in the unsigned `RefOrderHint` and `OrderHints` tables of the reference-state API.
+/// Unsigned representation of [`RESTRICTED_OH`] in reference-state tables.
 pub const RESTRICTED_ORDER_HINT: u32 = u32::MAX;
-
 const DIST_WEIGHT_BITS: u32 = 6;
-
 const DECAY_DIST_CAP: i32 = 6;
-
 const DIST_SCORE_LOOKUP: [i32; (DECAY_DIST_CAP as usize) + 1] = [0, 64, 96, 112, 120, 124, 126];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RefSlot {
-    /// `RefValid[ i ]` (§ 7.23): whether the slot holds a usable reference frame.
-    pub valid: bool,
-    /// `RefOrderHint[ i ]` (§ 7.23), or [`RESTRICTED_OH`] for a restricted reference.
-    pub order_hint: i32,
-    /// `RefBaseQIdx[ i ]` (§ 7.23): the slot's base quantizer index, used in the score.
-    pub base_q_idx: u32,
-    /// `RefCounter[ i ]` (§ 7.23): equal across slots that store the same decoded frame, so `first_slot_with_ref` keeps only the lowest-indexed slot of each distinct frame.
-    pub counter: u32,
-    /// `RefMLayerId[ i ]` (§ 7.23): the slot's modeling-layer id, used in `tDist` and the dependency-map gate.
-    pub mlayer_id: u8,
-    /// `RefTLayerId[ i ]` (§ 7.23): the slot's temporal-layer id, used in the dependency-map gate.
-    pub tlayer_id: u8,
-    /// `RefFrameWidth[ i ]` (§ 7.23): the slot's stored frame width, used in `refRatio` and `valid_ref_frame_size`.
-    pub width: u32,
-    /// `RefFrameHeight[ i ]` (§ 7.23): the slot's stored frame height.
-    pub height: u32,
+pub_structs! {
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct RefSlot {
+        pub valid: bool, pub order_hint: i32, pub base_q_idx: u32, pub counter: u32,
+        pub mlayer_id: u8, pub tlayer_id: u8, pub width: u32, pub height: u32,
+    }
+    #[derive(Debug, Clone)]
+    pub(crate) struct GetRefFramesInput<'a> {
+        pub num_ref_frames: u32, pub slots: [RefSlot; NUM_REF_FRAMES], pub order_hint: i32,
+        pub obu_mlayer_id: u8, pub obu_tlayer_id: u8, pub allowed_frames: i32,
+        pub is_bridge: bool, pub bridge_frame_ref_idx: u32, pub frame_width: u32,
+        pub frame_height: u32, pub mlayer_dependency_map: Option<&'a MLayerDependencyMap>,
+        pub tlayer_dependency_map: Option<&'a TLayerDependencyMap>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct GetRefFrames { pub num_total_refs: u32, pub ref_frame_idx: RefIdxBuf }
+    #[derive(Debug, Clone, Copy, Default)]
+    struct Ranked { index: u32, score: i32, order_hint: i32, distance: i32, base_q_idx: u32, layer: u8 }
 }
-
-#[derive(Debug, Clone)]
-pub(crate) struct GetRefFramesInput<'a> {
-    /// `NumRefFrames` (§ 5.4.6): the active reference-slot count; bounds the § 7.7 loops.
-    pub num_ref_frames: u32,
-    /// The per-slot saved reference state, one entry per `0..NUM_REF_FRAMES`.
-    pub slots: [RefSlot; NUM_REF_FRAMES],
-    /// `OrderHint` (§ 5.18.2): the current frame's display order hint.
-    pub order_hint: i32,
-    /// `obu_mlayer_id` (§ 5.2.2): the current frame's modeling-layer id, used in `tDist` and the dependency-map gates.
-    pub obu_mlayer_id: u8,
-    /// `obu_tlayer_id` (§ 5.2.2): the current frame's temporal-layer id, used in the dependency-map gate.
-    pub obu_tlayer_id: u8,
-    /// `AllowedFrames` (§ 5.18.2 :4539): the bitmask of slots eligible for selection (`-1` when every slot is allowed). Modeled as a signed value so the spec's `-1` all-ones default is representable; only the low `NUM_REF_FRAMES` bits are tested.
-    pub allowed_frames: i32,
-    /// `IsBridge` (§ 5.18.2): a bridge frame restricts the distinct-reference loop to its `bridge_frame_ref_idx` slot and skips the trailing restricted-frame append.
-    pub is_bridge: bool,
-    /// `bridge_frame_ref_idx` (§ 5.18.2), only meaningful when `is_bridge`.
-    pub bridge_frame_ref_idx: u32,
-    /// `FrameWidth` (§ 5.18.4): the current frame width, used by `valid_ref_frame_size` when `checkRes`.
-    pub frame_width: u32,
-    /// `FrameHeight` (§ 5.18.4): the current frame height, used by `valid_ref_frame_size`.
-    pub frame_height: u32,
-    /// `MLayerDependencyMap` (§ 5.4.1), or `None` to allow any embedded layer in synthetic unit tests.
-    pub mlayer_dependency_map: Option<&'a MLayerDependencyMap>,
-    /// `TLayerDependencyMap` (§ 5.4.1), or `None` to allow any temporal layer in synthetic unit tests.
-    pub tlayer_dependency_map: Option<&'a TLayerDependencyMap>,
-}
-
 impl GetRefFramesInput<'_> {
     fn layer_depends_on(&self, slot: &RefSlot) -> bool {
-        let mlayer_ok = self.mlayer_dependency_map.is_none_or(|map| {
-            map.depends_on(
-                EmbeddedLayerId::from_bits(self.obu_mlayer_id),
-                EmbeddedLayerId::from_bits(slot.mlayer_id),
-            )
-        });
+        let m = EmbeddedLayerId::from_bits(self.obu_mlayer_id);
+        let mlayer_ok = self
+            .mlayer_dependency_map
+            .is_none_or(|map| map.depends_on(m, EmbeddedLayerId::from_bits(slot.mlayer_id)));
         let tlayer_ok = self.tlayer_dependency_map.is_none_or(|map| {
             map.depends_on(
-                EmbeddedLayerId::from_bits(self.obu_mlayer_id),
+                m,
                 TemporalLayerId::from_bits(self.obu_tlayer_id),
                 TemporalLayerId::from_bits(slot.tlayer_id),
             )
@@ -89,14 +50,12 @@ impl GetRefFramesInput<'_> {
         mlayer_ok && tlayer_ok
     }
 }
-
-/// A stack-resident list of at most `REFS_PER_FRAME` `u32` values, replacing the per-inter-frame `Vec<u32>` that backed the reference map. It holds both `ref_frame_idx[0..NumTotalRefs]` (slot indices, § 7.7) and the parallel `OrderHints[0..NumTotalRefs]` (§ 5.18.2 mirror :4711); each is indexed `0..NumTotalRefs`. `NumTotalRefs <= ActiveNumRefFrames <= REFS_PER_FRAME` always (the explicit path reads `num_total_refs` as `f(3)`, `<= 7`; the implicit § 7.7 path caps at `ActiveNumRefFrames`), so the fixed backing never overflows.
+/// Stack-resident list of at most `REFS_PER_FRAME` reference slot indices or order hints.
 #[derive(Clone, Default)]
 pub struct RefIdxBuf {
     entries: [u32; REFS_PER_FRAME as usize],
     len: u8,
 }
-
 impl RefIdxBuf {
     /// Returns the active entries.
     #[must_use]
@@ -110,44 +69,35 @@ impl RefIdxBuf {
         }
     }
 }
-
 impl core::ops::Deref for RefIdxBuf {
     type Target = [u32];
-
     fn deref(&self) -> &[u32] {
         self.as_slice()
     }
 }
-
 impl core::fmt::Debug for RefIdxBuf {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
 }
-
 impl PartialEq for RefIdxBuf {
     fn eq(&self, other: &Self) -> bool {
         self[..] == other[..]
     }
 }
-
 impl Eq for RefIdxBuf {}
-
 impl PartialEq<Vec<u32>> for RefIdxBuf {
     fn eq(&self, other: &Vec<u32>) -> bool {
         self[..] == other[..]
     }
 }
-
 impl<'a> IntoIterator for &'a RefIdxBuf {
     type Item = &'a u32;
     type IntoIter = core::slice::Iter<'a, u32>;
-
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
-
 impl FromIterator<u32> for RefIdxBuf {
     fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {
         let mut buf = Self::default();
@@ -157,45 +107,16 @@ impl FromIterator<u32> for RefIdxBuf {
         buf
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GetRefFrames {
-    /// `NumTotalRefs` (§ 7.7 :1636 / :1684): `Min(NRanked, ActiveNumRefFrames)` plus any appended restricted frames.
-    pub num_total_refs: u32,
-    /// `ref_frame_idx[i]` for `i in 0..num_total_refs` (§ 7.7 :1637 / :1685): the ranked slot indices.
-    pub ref_frame_idx: RefIdxBuf,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Ranked {
-    /// `ScoresIndex[]`: the reference slot index.
-    index: u32,
-    /// `ScoresScore[]`: the score (lower is better after the sort).
-    score: i32,
-    /// `ScoresOrderHint[]`: the mapped display order hint `d`.
-    order_hint: i32,
-    /// `ScoresDistance[]`: `get_relative_dist(OrderHint, d)`.
-    distance: i32,
-    /// `ScoresBaseQIdx[]`: the mapped base quantizer index `q`.
-    base_q_idx: u32,
-    /// `ScoresLayer[]`: `RefMLayerId[i]`.
-    layer: u8,
-}
-
-/// `get_relative_dist( a, b )` (AV2 v1.0.0 § 5.18.3.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-1`): the signed distance between two order hints, with the `RESTRICTED_OH` sentinel arms.
+/// Signed distance between two order hints with `RESTRICTED_OH` sentinels (AV2 § 5.18.3.1).
 #[inline]
 pub fn get_relative_dist(a: i32, b: i32) -> i32 {
-    if a == RESTRICTED_OH && b == RESTRICTED_OH {
-        0
-    } else if a == RESTRICTED_OH {
-        127
-    } else if b == RESTRICTED_OH {
-        -127
-    } else {
-        (a - b).clamp(-127, 127)
+    match (a == RESTRICTED_OH, b == RESTRICTED_OH) {
+        (true, true) => 0,
+        (true, false) => 127,
+        (false, true) => -127,
+        (false, false) => (a - b).clamp(-127, 127),
     }
 }
-
 /// A list or slot index and its non-restricted display order hint for AV2 § 7.9.1.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReferenceOrderEntry {
@@ -203,7 +124,6 @@ pub struct ReferenceOrderEntry {
     pub index: usize,
     order_hint: i32,
 }
-
 impl ReferenceOrderEntry {
     /// Returns an entry for a non-negative signed display order hint.
     #[must_use]
@@ -213,26 +133,23 @@ impl ReferenceOrderEntry {
             order_hint: i32::try_from(order_hint).ok()?,
         })
     }
-
     /// The display order hint used for temporal distances.
     #[must_use]
     pub const fn order_hint(self) -> i32 {
         self.order_hint
     }
 }
-
-/// Reference indices and order hints in the AV2 § 7.9.1 `sortRef` order.
+/// Reference indices and order hints in AV2 § 7.9.1 `sortRef` order.
 #[derive(Debug)]
 pub struct ReferenceOrder<'a> {
     /// Each reference retains its caller's index.
     pub sorted: &'a [ReferenceOrderEntry],
-    /// The position of the final past reference in `sorted` (`curIdx`).
+    /// Position of the final past reference in `sorted` (`curIdx`).
     pub past_index: Option<usize>,
     current: i32,
 }
-
 impl<'a> ReferenceOrder<'a> {
-    /// Orders the available references using the specified swaps, including their tie order.
+    /// Orders available references using the specified swap order, including ties.
     pub fn new(refs: &'a mut [ReferenceOrderEntry], current: i32) -> Self {
         for i in 0..refs.len() {
             for j in i + 1..refs.len() {
@@ -241,20 +158,18 @@ impl<'a> ReferenceOrder<'a> {
                 }
             }
         }
-        let past_index = refs.iter().rposition(|entry| entry.order_hint < current);
+        let past_index = refs.iter().rposition(|e| e.order_hint < current);
         Self {
             sorted: refs,
             past_index,
             current,
         }
     }
-
     /// The closest past reference and its TIP partner from § 7.9.1.
     #[must_use]
     pub fn tip_pair(&self) -> Option<[ReferenceOrderEntry; 2]> {
         let past = self.past_index?;
-        let last = self.sorted.last()?.order_hint;
-        let partner = if last > self.current {
+        let partner = if self.sorted.last()?.order_hint > self.current {
             past.checked_add(1)?
         } else {
             past.checked_sub(1)?
@@ -262,54 +177,42 @@ impl<'a> ReferenceOrder<'a> {
         Some([*self.sorted.get(past)?, *self.sorted.get(partner)?])
     }
 }
-
 fn first_slot_with_ref(slots: &[RefSlot], i: usize) -> bool {
     slots[i].valid
         && !slots[..i]
             .iter()
-            .any(|slot| slot.valid && slot.counter == slots[i].counter)
+            .any(|s| s.valid && s.counter == slots[i].counter)
 }
-
 fn valid_ref_frame_size(check_res: bool, frame_w: u32, frame_h: u32, slot: &RefSlot) -> bool {
-    if !check_res {
-        return true;
-    }
-    frame_w >= slot.width.div_ceil(2)
-        && frame_h >= slot.height.div_ceil(2)
-        && frame_w <= slot.width.saturating_mul(16)
-        && frame_h <= slot.height.saturating_mul(16)
+    !check_res
+        || (frame_w >= slot.width.div_ceil(2)
+            && frame_h >= slot.height.div_ceil(2)
+            && frame_w <= slot.width.saturating_mul(16)
+            && frame_h <= slot.height.saturating_mul(16))
 }
-
 pub(crate) fn get_ref_frames(input: &GetRefFramesInput<'_>, check_res: bool) -> GetRefFrames {
     let num_ref_frames = (input.num_ref_frames as usize).min(NUM_REF_FRAMES);
     let active_num_ref_frames = REFS_PER_FRAME.min(input.num_ref_frames);
-    let mut map_order_hint: [Option<i32>; NUM_REF_FRAMES] = [None; NUM_REF_FRAMES];
-    let mut max_disp: i32 = 0;
-    for (i, mapped_order_hint) in map_order_hint.iter_mut().enumerate().take(num_ref_frames) {
+    let mut map_order_hint = [None; NUM_REF_FRAMES];
+    let mut max_disp = 0i32;
+    for (i, mapped) in map_order_hint.iter_mut().enumerate().take(num_ref_frames) {
         let slot = &input.slots[i];
-        let allowed = (input.allowed_frames & (1i32 << i)) != 0;
-        let bridge_ok = !input.is_bridge || i as u32 == input.bridge_frame_ref_idx;
-        let layer_ok = input.layer_depends_on(slot);
         if first_slot_with_ref(&input.slots, i)
             && slot.order_hint != RESTRICTED_OH
-            && bridge_ok
-            && allowed
-            && layer_ok
+            && (!input.is_bridge || i as u32 == input.bridge_frame_ref_idx)
+            && (input.allowed_frames & (1i32 << i)) != 0
+            && input.layer_depends_on(slot)
         {
             if valid_ref_frame_size(check_res, input.frame_width, input.frame_height, slot) {
-                *mapped_order_hint = Some(slot.order_hint);
+                *mapped = Some(slot.order_hint);
             }
             max_disp = max_disp.max(slot.order_hint);
         }
     }
     let mut ranked = [Ranked::default(); NUM_REF_FRAMES];
-    let mut ranked_len = 0usize;
-    let mut min_q: u32 = 0;
-    let mut max_q: u32 = 0;
-    for (i, mapped_order_hint) in map_order_hint.iter().enumerate().take(num_ref_frames) {
-        let Some(d) = *mapped_order_hint else {
-            continue;
-        };
+    let (mut ranked_len, mut min_q, mut max_q) = (0usize, 0u32, 0u32);
+    for (i, &mapped) in map_order_hint.iter().enumerate().take(num_ref_frames) {
+        let Some(d) = mapped else { continue };
         let slot = &input.slots[i];
         let q = slot.base_q_idx;
         let disp_diff = get_relative_dist(input.order_hint, d);
@@ -317,22 +220,21 @@ pub(crate) fn get_ref_frames(input: &GetRefFramesInput<'_>, check_res: bool) -> 
         let mut score = if max_disp > input.order_hint {
             (t_dist << DIST_WEIGHT_BITS) + q as i32
         } else {
-            // TODO(spec: AV2-7.7-GET-REF-FRAMES): oracle-check tDist < 0 for multi-layer refs.
-            let cap = DECAY_DIST_CAP;
-            let lookup_idx = t_dist.clamp(0, cap) as usize;
-            DIST_SCORE_LOOKUP[lookup_idx] + (t_dist - cap).max(0) + q as i32
+            DIST_SCORE_LOOKUP[t_dist.clamp(0, DECAY_DIST_CAP) as usize]
+                + (t_dist - DECAY_DIST_CAP).max(0)
+                + q as i32
         };
         let area = u64::from(slot.width).saturating_mul(u64::from(slot.height));
-        let ref_ratio = floor_log2(area) as i32;
-        score -= ref_ratio << 5;
-        if new_score_or_dist(&ranked[..ranked_len], d, score, slot.mlayer_id) {
-            if ranked_len == 0 {
-                min_q = q;
-                max_q = q;
+        score -= (floor_log2(area) as i32) << 5;
+        if !ranked[..ranked_len]
+            .iter()
+            .any(|r| r.order_hint == d && r.score == score && r.layer == slot.mlayer_id)
+        {
+            (min_q, max_q) = if ranked_len == 0 {
+                (q, q)
             } else {
-                min_q = min_q.min(q);
-                max_q = max_q.max(q);
-            }
+                (min_q.min(q), max_q.max(q))
+            };
             ranked[ranked_len] = Ranked {
                 index: i as u32,
                 score,
@@ -344,15 +246,13 @@ pub(crate) fn get_ref_frames(input: &GetRefFramesInput<'_>, check_res: bool) -> 
             ranked_len += 1;
         }
     }
-    if ranked_len as u32 > REFS_PER_FRAME {
-        let q_thresh = (max_q + min_q).div_ceil(2);
-        if let Some(unmapped) = get_unmapped_ref(&ranked[..ranked_len], q_thresh) {
-            ranked[unmapped].score = 0x7fff_ffff;
-        }
+    if ranked_len as u32 > REFS_PER_FRAME
+        && let Some(unmapped) = get_unmapped_ref(&ranked[..ranked_len], (max_q + min_q).div_ceil(2))
+    {
+        ranked[unmapped].score = 0x7fff_ffff;
     }
-    ranked[..ranked_len].sort_by_key(|reference| reference.score);
-    let n_ranked = ranked_len as u32;
-    let mut num_total_refs = n_ranked.min(active_num_ref_frames);
+    ranked[..ranked_len].sort_by_key(|r| r.score);
+    let mut num_total_refs = (ranked_len as u32).min(active_num_ref_frames);
     let mut ref_frame_idx: RefIdxBuf = ranked[..ranked_len]
         .iter()
         .take(num_total_refs as usize)
@@ -361,12 +261,10 @@ pub(crate) fn get_ref_frames(input: &GetRefFramesInput<'_>, check_res: bool) -> 
     if check_res && !input.is_bridge {
         for i in 0..num_ref_frames {
             let slot = &input.slots[i];
-            let allowed = (input.allowed_frames & (1i32 << i)) != 0;
-            let layer_ok = input.layer_depends_on(slot);
             if slot.valid
                 && slot.order_hint == RESTRICTED_OH
-                && layer_ok
-                && allowed
+                && input.layer_depends_on(slot)
+                && (input.allowed_frames & (1i32 << i)) != 0
                 && num_total_refs < active_num_ref_frames
             {
                 ref_frame_idx.push(i as u32);
@@ -379,73 +277,49 @@ pub(crate) fn get_ref_frames(input: &GetRefFramesInput<'_>, check_res: bool) -> 
         ref_frame_idx,
     }
 }
-
-fn new_score_or_dist(ranked: &[Ranked], d: i32, score: i32, m_layer: u8) -> bool {
-    !ranked
-        .iter()
-        .any(|r| r.order_hint == d && r.score == score && r.layer == m_layer)
-}
-
 fn get_unmapped_ref(ranked: &[Ranked], q_thresh: u32) -> Option<usize> {
-    let mut n_past = 0u32;
-    let mut n_future = 0u32;
-    let mut max_past_distance = 0i32;
-    let mut max_future_distance = 0i32;
-    let mut past_idx = 0usize;
-    let mut future_idx = 0usize;
+    let mut sides = [(0u32, 0i32, 0usize); 2];
     for (i, r) in ranked.iter().enumerate() {
-        if r.base_q_idx >= q_thresh {
-            let d = r.distance;
-            if d > 0 {
-                if d > max_past_distance {
-                    max_past_distance = d;
-                    past_idx = i;
-                }
-                n_past += 1;
-            } else if d < 0 {
-                if -d > max_future_distance {
-                    max_future_distance = -d;
-                    future_idx = i;
-                }
-                n_future += 1;
+        if r.base_q_idx >= q_thresh && r.distance != 0 {
+            let (count, max_dist, idx) = &mut sides[usize::from(r.distance < 0)];
+            let dist = r.distance.abs();
+            if dist > *max_dist {
+                (*max_dist, *idx) = (dist, i);
             }
+            *count += 1;
         }
     }
-    if n_past > n_future {
-        return Some(past_idx);
+    let [
+        (n_past, max_past, past_idx),
+        (n_future, max_future, future_idx),
+    ] = sides;
+    if n_past > n_future || (n_past == n_future && n_past > 0 && max_past >= max_future) {
+        Some(past_idx)
+    } else if n_future > 0 {
+        Some(future_idx)
+    } else {
+        None
     }
-    if n_past < n_future {
-        return Some(future_idx);
-    }
-    if n_past > 0 {
-        return Some(if max_past_distance >= max_future_distance {
-            past_idx
-        } else {
-            future_idx
-        });
-    }
-    None
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn empty_slot() -> RefSlot {
+    fn slot(order_hint: i32, base_q_idx: u32, counter: u32) -> RefSlot {
         RefSlot {
-            valid: false,
-            order_hint: 0,
-            base_q_idx: 0,
-            counter: 0,
+            valid: true,
+            order_hint,
+            base_q_idx,
+            counter,
             mlayer_id: 0,
             tlayer_id: 0,
-            width: 0,
-            height: 0,
+            width: 64,
+            height: 64,
         }
     }
     fn base_input() -> GetRefFramesInput<'static> {
         GetRefFramesInput {
             num_ref_frames: 8,
-            slots: [empty_slot(); NUM_REF_FRAMES],
+            slots: [RefSlot::default(); NUM_REF_FRAMES],
             order_hint: 0,
             obu_mlayer_id: 0,
             obu_tlayer_id: 0,
@@ -458,242 +332,118 @@ mod tests {
             tlayer_dependency_map: None,
         }
     }
+    fn assert_refs(res: &GetRefFrames, exp: &[u32]) {
+        assert_eq!(res.num_total_refs, exp.len() as u32);
+        assert_eq!(res.ref_frame_idx.as_slice(), exp);
+    }
     #[test]
     fn minimal_single_valid_slot_after_key_yields_one_ref() {
-        let mut input = base_input();
-        input.slots[0] = RefSlot {
-            valid: true,
-            order_hint: 0,
-            base_q_idx: 70,
-            counter: 0,
-            mlayer_id: 0,
-            tlayer_id: 0,
-            width: 64,
-            height: 64,
-        };
-        input.order_hint = 1;
-        let res0 = get_ref_frames(&input, false);
-        assert_eq!(res0.num_total_refs, 1);
-        assert_eq!(res0.ref_frame_idx, vec![0]);
-        let res1 = get_ref_frames(&input, true);
-        assert_eq!(res1.num_total_refs, 1);
-        assert_eq!(res1.ref_frame_idx, vec![0]);
+        let mut inp = base_input();
+        inp.slots[0] = slot(0, 70, 0);
+        inp.order_hint = 1;
+        assert_refs(&get_ref_frames(&inp, false), &[0]);
+        assert_refs(&get_ref_frames(&inp, true), &[0]);
     }
     #[test]
     fn no_valid_slot_yields_zero_refs() {
-        let input = base_input();
-        let res = get_ref_frames(&input, false);
-        assert_eq!(res.num_total_refs, 0);
-        assert!(res.ref_frame_idx.is_empty());
+        assert_refs(&get_ref_frames(&base_input(), false), &[]);
     }
     #[test]
     fn equal_ref_counter_collapses_to_first_slot() {
-        let mut input = base_input();
-        let s = RefSlot {
-            valid: true,
-            order_hint: 4,
-            base_q_idx: 100,
-            counter: 5,
-            mlayer_id: 0,
-            tlayer_id: 0,
-            width: 64,
-            height: 64,
-        };
-        input.slots[0] = s;
-        input.slots[3] = s;
-        input.order_hint = 8;
-        let res = get_ref_frames(&input, false);
-        assert_eq!(res.num_total_refs, 1);
-        assert_eq!(res.ref_frame_idx, vec![0]);
+        let mut inp = base_input();
+        inp.slots[0] = slot(4, 100, 5);
+        inp.slots[3] = inp.slots[0];
+        inp.order_hint = 8;
+        assert_refs(&get_ref_frames(&inp, false), &[0]);
     }
     #[test]
     fn two_distinct_refs_rank_by_score() {
-        let mut input = base_input();
-        input.order_hint = 10;
-        input.slots[0] = RefSlot {
-            valid: true,
-            order_hint: 8,
-            base_q_idx: 40,
-            counter: 1,
-            mlayer_id: 0,
-            tlayer_id: 0,
-            width: 64,
-            height: 64,
-        };
-        input.slots[1] = RefSlot {
-            valid: true,
-            order_hint: 5,
-            base_q_idx: 40,
-            counter: 2,
-            mlayer_id: 0,
-            tlayer_id: 0,
-            width: 64,
-            height: 64,
-        };
-        let res = get_ref_frames(&input, false);
-        assert_eq!(res.num_total_refs, 2);
-        assert_eq!(res.ref_frame_idx, vec![0, 1]);
+        let mut inp = base_input();
+        inp.order_hint = 10;
+        inp.slots[0] = slot(8, 40, 1);
+        inp.slots[1] = slot(5, 40, 2);
+        assert_refs(&get_ref_frames(&inp, false), &[0, 1]);
     }
     #[test]
     fn active_num_ref_frames_caps_the_result() {
-        let mut input = base_input();
-        input.order_hint = 100;
+        let mut inp = base_input();
+        inp.order_hint = 100;
         for i in 0..8u32 {
-            input.slots[i as usize] = RefSlot {
-                valid: true,
-                order_hint: (90 - i * 3) as i32,
-                base_q_idx: 50 + i,
-                counter: i,
-                mlayer_id: 0,
-                tlayer_id: 0,
-                width: 64,
-                height: 64,
-            };
+            inp.slots[i as usize] = slot((90 - i * 3) as i32, 50 + i, i);
         }
-        let res = get_ref_frames(&input, false);
-        assert_eq!(res.num_total_refs, 7);
-        assert_eq!(res.ref_frame_idx.len(), 7);
-        for idx in &res.ref_frame_idx {
-            assert!(*idx < 8);
-        }
+        let res = get_ref_frames(&inp, false);
+        assert_eq!((res.num_total_refs, res.ref_frame_idx.len()), (7, 7));
+        assert!(res.ref_frame_idx.iter().all(|&idx| idx < 8));
     }
     #[test]
     fn restricted_frame_appended_only_with_check_res() {
-        let mut input = base_input();
-        input.order_hint = 10;
-        input.slots[0] = RefSlot {
-            valid: true,
-            order_hint: 8,
-            base_q_idx: 40,
-            counter: 1,
-            mlayer_id: 0,
-            tlayer_id: 0,
-            width: 64,
-            height: 64,
-        };
-        input.slots[1] = RefSlot {
-            valid: true,
-            order_hint: RESTRICTED_OH,
-            base_q_idx: 40,
-            counter: 2,
-            mlayer_id: 0,
-            tlayer_id: 0,
-            width: 64,
-            height: 64,
-        };
-        let res0 = get_ref_frames(&input, false);
-        assert_eq!(res0.num_total_refs, 1);
-        assert_eq!(res0.ref_frame_idx, vec![0]);
-        let res1 = get_ref_frames(&input, true);
-        assert_eq!(res1.num_total_refs, 2);
-        assert_eq!(res1.ref_frame_idx, vec![0, 1]);
+        let mut inp = base_input();
+        inp.order_hint = 10;
+        inp.slots[0] = slot(8, 40, 1);
+        inp.slots[1] = slot(RESTRICTED_OH, 40, 2);
+        assert_refs(&get_ref_frames(&inp, false), &[0]);
+        assert_refs(&get_ref_frames(&inp, true), &[0, 1]);
     }
     #[test]
     fn check_res_drops_resolution_incompatible_reference() {
-        let mut input = base_input();
-        input.frame_width = 1280;
-        input.frame_height = 720;
-        input.order_hint = 5;
-        input.slots[0] = RefSlot {
-            valid: true,
-            order_hint: 4,
-            base_q_idx: 40,
-            counter: 1,
-            mlayer_id: 0,
-            tlayer_id: 0,
-            width: 64,
-            height: 64,
-        };
-        let res0 = get_ref_frames(&input, false);
-        assert_eq!(res0.num_total_refs, 1);
-        assert_eq!(res0.ref_frame_idx, vec![0]);
-        let res1 = get_ref_frames(&input, true);
-        assert_eq!(res1.num_total_refs, 0);
-        assert!(res1.ref_frame_idx.is_empty());
+        let mut inp = base_input();
+        (inp.frame_width, inp.frame_height, inp.order_hint) = (1280, 720, 5);
+        inp.slots[0] = slot(4, 40, 1);
+        assert_refs(&get_ref_frames(&inp, false), &[0]);
+        assert_refs(&get_ref_frames(&inp, true), &[]);
     }
     #[test]
     fn allowed_frames_mask_excludes_slot() {
-        let mut input = base_input();
-        input.order_hint = 10;
-        input.slots[0] = RefSlot {
-            valid: true,
-            order_hint: 8,
-            base_q_idx: 40,
-            counter: 1,
-            mlayer_id: 0,
-            tlayer_id: 0,
-            width: 64,
-            height: 64,
-        };
-        input.allowed_frames = !1;
-        let res = get_ref_frames(&input, false);
-        assert_eq!(res.num_total_refs, 0);
-        assert!(res.ref_frame_idx.is_empty());
+        let mut inp = base_input();
+        inp.order_hint = 10;
+        inp.slots[0] = slot(8, 40, 1);
+        inp.allowed_frames = !1;
+        assert_refs(&get_ref_frames(&inp, false), &[]);
     }
     #[test]
     fn tip_partner_at_the_current_hint_depends_on_a_later_reference() {
-        let entry = |(index, hint)| ReferenceOrderEntry::new(index, hint).unwrap();
+        let entry = |(i, h)| ReferenceOrderEntry::new(i, h).unwrap();
         assert!(ReferenceOrderEntry::new(2, RESTRICTED_ORDER_HINT).is_none());
         let mut refs = [(1, 10), (4, 9), (0, 7), (3, 12)].map(entry);
-        let order = ReferenceOrder::new(&mut refs, 10);
-        assert_eq!(order.tip_pair(), Some([(4, 9), (1, 10)].map(entry)));
-        let order = ReferenceOrder::new(&mut refs[..3], 10);
-        assert_eq!(order.tip_pair(), Some([(4, 9), (0, 7)].map(entry)));
+        assert_eq!(
+            ReferenceOrder::new(&mut refs, 10).tip_pair(),
+            Some([(4, 9), (1, 10)].map(entry))
+        );
+        assert_eq!(
+            ReferenceOrder::new(&mut refs[..3], 10).tip_pair(),
+            Some([(4, 9), (0, 7)].map(entry))
+        );
     }
     #[test]
     fn get_relative_dist_clamps_and_handles_sentinels() {
-        assert_eq!(get_relative_dist(10, 8), 2);
-        assert_eq!(get_relative_dist(8, 10), -2);
-        assert_eq!(get_relative_dist(200, 0), 127);
-        assert_eq!(get_relative_dist(0, 200), -127);
-        assert_eq!(get_relative_dist(RESTRICTED_OH, RESTRICTED_OH), 0);
-        assert_eq!(get_relative_dist(RESTRICTED_OH, 5), 127);
-        assert_eq!(get_relative_dist(5, RESTRICTED_OH), -127);
+        for (a, b, exp) in [
+            (10, 8, 2),
+            (8, 10, -2),
+            (200, 0, 127),
+            (0, 200, -127),
+            (RESTRICTED_OH, RESTRICTED_OH, 0),
+            (RESTRICTED_OH, 5, 127),
+            (5, RESTRICTED_OH, -127),
+        ] {
+            assert_eq!(get_relative_dist(a, b), exp);
+        }
     }
     #[test]
     fn tlayer_dependency_map_filters_scored_and_restricted_slots() {
-        let tlayer_map = TLayerDependencyMap::default_for(
+        let tmap = TLayerDependencyMap::default_for(
             TemporalLayerId::from_bits(3),
             EmbeddedLayerId::from_bits(0),
         );
-        let mlayer_map = MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(0));
-        let mut input = base_input();
-        input.obu_tlayer_id = 1;
-        input.order_hint = 10;
-        input.mlayer_dependency_map = Some(&mlayer_map);
-        input.tlayer_dependency_map = Some(&tlayer_map);
-        input.slots[0] = RefSlot {
-            valid: true,
-            order_hint: 8,
-            base_q_idx: 40,
-            counter: 1,
-            mlayer_id: 0,
-            tlayer_id: 0,
-            width: 64,
-            height: 64,
-        };
-        input.slots[1] = RefSlot {
-            valid: true,
-            order_hint: 9,
-            base_q_idx: 40,
-            counter: 2,
-            mlayer_id: 0,
-            tlayer_id: 2,
-            width: 64,
-            height: 64,
-        };
-        input.slots[2] = RefSlot {
-            valid: true,
-            order_hint: RESTRICTED_OH,
-            base_q_idx: 40,
-            counter: 3,
-            mlayer_id: 0,
-            tlayer_id: 3,
-            width: 64,
-            height: 64,
-        };
-        let res = get_ref_frames(&input, true);
-        assert_eq!(res.num_total_refs, 1);
-        assert_eq!(res.ref_frame_idx, vec![0]);
+        let mmap = MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(0));
+        let mut inp = base_input();
+        (inp.obu_tlayer_id, inp.order_hint) = (1, 10);
+        (inp.mlayer_dependency_map, inp.tlayer_dependency_map) = (Some(&mmap), Some(&tmap));
+        for (i, (oh, tl)) in [(8, 0), (9, 2), (RESTRICTED_OH, 3)].into_iter().enumerate() {
+            inp.slots[i] = RefSlot {
+                tlayer_id: tl,
+                ..slot(oh, 40, i as u32 + 1)
+            };
+        }
+        assert_refs(&get_ref_frames(&inp, true), &[0]);
     }
 }

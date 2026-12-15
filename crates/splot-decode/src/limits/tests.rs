@@ -6,129 +6,19 @@ use super::*;
 const MAX: fn(u64) -> DecodeLimitThreshold = DecodeLimitThreshold::Max;
 
 #[test]
-fn default_options_and_limits_are_unlimited() {
-    let limits = DecodeLimits::default();
-    let getters = [
-        (DecodeLimitName::MaxInputBytes, limits.max_input_bytes()),
-        (DecodeLimitName::MaxObus, limits.max_obus()),
-        (
-            DecodeLimitName::MaxIvfFrameRecords,
-            limits.max_ivf_frame_records(),
-        ),
-        (
-            DecodeLimitName::MaxFramesToDecode,
-            limits.max_frames_to_decode(),
-        ),
-        (DecodeLimitName::MaxOutputFrames, limits.max_output_frames()),
-        (DecodeLimitName::MaxFrameWidth, limits.max_frame_width()),
-        (DecodeLimitName::MaxFrameHeight, limits.max_frame_height()),
-        (
-            DecodeLimitName::MaxLumaSamplesPerFrame,
-            limits.max_luma_samples_per_frame(),
-        ),
-        (
-            DecodeLimitName::MaxDecodedFrameBytes,
-            limits.max_decoded_frame_bytes(),
-        ),
-        (
-            DecodeLimitName::MaxReferenceSlots,
-            limits.max_reference_slots(),
-        ),
-        (
-            DecodeLimitName::MaxReferenceStoreBytes,
-            limits.max_reference_store_bytes(),
-        ),
-        (DecodeLimitName::MaxTileCount, limits.max_tile_count()),
-        (
-            DecodeLimitName::MaxTilePartitionSteps,
-            limits.max_tile_partition_steps(),
-        ),
-        (
-            DecodeLimitName::MaxTilePayloadBytes,
-            limits.max_tile_payload_bytes(),
-        ),
-        (
-            DecodeLimitName::MaxLoopRestorationSourceReads,
-            limits.max_loop_restoration_source_reads(),
-        ),
-    ];
+fn limits_policies_names_getters_checks_and_errors() {
+    use DecodeLimitError as Err;
+    use DecodeLimitName as N;
+    use DecodeLimitUnit as U;
+
+    let unl = DecodeLimits::default();
     assert_eq!(DecodeOptions::default(), DecodeOptions::DEFAULT);
     assert_eq!(DecodeOptions::default().limits(), DecodeLimits::DEFAULT);
-    assert_eq!(limits, DecodeLimits::unlimited());
+    assert_eq!(unl, DecodeLimits::unlimited());
     assert_eq!(DecodeOptions::default().y4m_frame_rate_override(), None);
-    assert_eq!(DecodeOptions::new(limits).limits(), limits);
-    for (name, getter) in getters {
-        assert_eq!(getter, DecodeLimitThreshold::Unlimited);
-        assert_eq!(limits.threshold(name), DecodeLimitThreshold::Unlimited);
-    }
-}
+    assert_eq!(DecodeOptions::new(unl).limits(), unl);
 
-#[test]
-fn zero_and_unlimited_policies_are_explicit() {
-    for name in DecodeLimitName::ALL {
-        assert_eq!(DecodeLimits::zero().threshold(name), MAX(0));
-        assert_eq!(
-            DecodeLimits::unlimited().threshold(name),
-            DecodeLimitThreshold::Unlimited
-        );
-    }
-}
-
-#[test]
-fn limit_names_and_units_are_stable() {
-    assert_eq!(
-        DecodeLimitName::ALL.map(DecodeLimitName::as_str),
-        [
-            "max_input_bytes",
-            "max_obus",
-            "max_ivf_frame_records",
-            "max_frames_to_decode",
-            "max_output_frames",
-            "max_frame_width",
-            "max_frame_height",
-            "max_luma_samples_per_frame",
-            "max_decoded_frame_bytes",
-            "max_reference_slots",
-            "max_reference_store_bytes",
-            "max_tile_count",
-            "max_tile_partition_steps",
-            "max_tile_payload_bytes",
-            "max_loop_restoration_source_reads",
-        ]
-    );
-    assert_eq!(
-        DecodeLimitName::ALL.map(DecodeLimitName::unit),
-        [
-            DecodeLimitUnit::Bytes,
-            DecodeLimitUnit::Count,
-            DecodeLimitUnit::Count,
-            DecodeLimitUnit::Count,
-            DecodeLimitUnit::Count,
-            DecodeLimitUnit::LumaSamples,
-            DecodeLimitUnit::LumaSamples,
-            DecodeLimitUnit::LumaSamples,
-            DecodeLimitUnit::Bytes,
-            DecodeLimitUnit::Count,
-            DecodeLimitUnit::Bytes,
-            DecodeLimitUnit::Count,
-            DecodeLimitUnit::Count,
-            DecodeLimitUnit::Bytes,
-            DecodeLimitUnit::Count,
-        ]
-    );
-    assert_eq!(DecodeLimitUnit::Bytes.as_str(), "bytes");
-    assert_eq!(DecodeLimitUnit::Count.as_str(), "count");
-    assert_eq!(DecodeLimitUnit::LumaSamples.as_str(), "luma_samples");
-    assert_eq!(
-        DecodeLimitName::MaxTilePayloadBytes.to_string(),
-        "max_tile_payload_bytes"
-    );
-    assert_eq!(DecodeLimitOp::Mul.to_string(), "mul");
-}
-
-#[test]
-fn threshold_lookup_and_field_helpers_route_to_typed_names() {
-    let limits = DecodeLimits::unlimited()
+    let custom = DecodeLimits::unlimited()
         .with_max_input_bytes(MAX(1))
         .with_max_obus(MAX(2))
         .with_max_ivf_frame_records(MAX(3))
@@ -144,205 +34,124 @@ fn threshold_lookup_and_field_helpers_route_to_typed_names() {
         .with_max_tile_partition_steps(MAX(13))
         .with_max_tile_payload_bytes(MAX(14))
         .with_max_loop_restoration_source_reads(MAX(15));
-    let cases = [
-        (DecodeLimitName::MaxInputBytes, limits.max_input_bytes(), 1),
-        (DecodeLimitName::MaxObus, limits.max_obus(), 2),
-        (
-            DecodeLimitName::MaxIvfFrameRecords,
-            limits.max_ivf_frame_records(),
-            3,
-        ),
-        (
-            DecodeLimitName::MaxFramesToDecode,
-            limits.max_frames_to_decode(),
-            4,
-        ),
-        (
-            DecodeLimitName::MaxOutputFrames,
-            limits.max_output_frames(),
-            5,
-        ),
-        (DecodeLimitName::MaxFrameWidth, limits.max_frame_width(), 6),
-        (
-            DecodeLimitName::MaxFrameHeight,
-            limits.max_frame_height(),
-            7,
-        ),
-        (
-            DecodeLimitName::MaxLumaSamplesPerFrame,
-            limits.max_luma_samples_per_frame(),
-            8,
-        ),
-        (
-            DecodeLimitName::MaxDecodedFrameBytes,
-            limits.max_decoded_frame_bytes(),
-            9,
-        ),
-        (
-            DecodeLimitName::MaxReferenceSlots,
-            limits.max_reference_slots(),
-            10,
-        ),
-        (
-            DecodeLimitName::MaxReferenceStoreBytes,
-            limits.max_reference_store_bytes(),
-            11,
-        ),
-        (DecodeLimitName::MaxTileCount, limits.max_tile_count(), 12),
-        (
-            DecodeLimitName::MaxTilePartitionSteps,
-            limits.max_tile_partition_steps(),
-            13,
-        ),
-        (
-            DecodeLimitName::MaxTilePayloadBytes,
-            limits.max_tile_payload_bytes(),
-            14,
-        ),
-        (
-            DecodeLimitName::MaxLoopRestorationSourceReads,
-            limits.max_loop_restoration_source_reads(),
-            15,
-        ),
+    let getters: [fn(DecodeLimits) -> DecodeLimitThreshold; 15] = [
+        DecodeLimits::max_input_bytes,
+        DecodeLimits::max_obus,
+        DecodeLimits::max_ivf_frame_records,
+        DecodeLimits::max_frames_to_decode,
+        DecodeLimits::max_output_frames,
+        DecodeLimits::max_frame_width,
+        DecodeLimits::max_frame_height,
+        DecodeLimits::max_luma_samples_per_frame,
+        DecodeLimits::max_decoded_frame_bytes,
+        DecodeLimits::max_reference_slots,
+        DecodeLimits::max_reference_store_bytes,
+        DecodeLimits::max_tile_count,
+        DecodeLimits::max_tile_partition_steps,
+        DecodeLimits::max_tile_payload_bytes,
+        DecodeLimits::max_loop_restoration_source_reads,
     ];
-    for (name, getter, expected) in cases {
-        assert_eq!(limits.threshold(name), getter);
-        assert_eq!(getter, MAX(expected));
+    let labels = [
+        ("max_input_bytes", U::Bytes),
+        ("max_obus", U::Count),
+        ("max_ivf_frame_records", U::Count),
+        ("max_frames_to_decode", U::Count),
+        ("max_output_frames", U::Count),
+        ("max_frame_width", U::LumaSamples),
+        ("max_frame_height", U::LumaSamples),
+        ("max_luma_samples_per_frame", U::LumaSamples),
+        ("max_decoded_frame_bytes", U::Bytes),
+        ("max_reference_slots", U::Count),
+        ("max_reference_store_bytes", U::Bytes),
+        ("max_tile_count", U::Count),
+        ("max_tile_partition_steps", U::Count),
+        ("max_tile_payload_bytes", U::Bytes),
+        ("max_loop_restoration_source_reads", U::Count),
+    ];
+    for (i, ((name, get), (lbl, u))) in N::ALL.into_iter().zip(getters).zip(labels).enumerate() {
+        assert_eq!((name.as_str(), name.unit()), (lbl, u));
+        assert_eq!(get(unl), DecodeLimitThreshold::Unlimited);
+        assert_eq!(unl.threshold(name), DecodeLimitThreshold::Unlimited);
+        assert_eq!(DecodeLimits::zero().threshold(name), MAX(0));
+        let exp = MAX(i as u64 + 1);
+        assert_eq!((get(custom), custom.threshold(name)), (exp, exp));
     }
-}
+    assert_eq!((U::Bytes.as_str(), U::Count.as_str()), ("bytes", "count"));
+    assert_eq!(U::LumaSamples.as_str(), "luma_samples");
+    assert_eq!(N::MaxTilePayloadBytes.to_string(), "max_tile_payload_bytes");
+    assert_eq!(DecodeLimitOp::Mul.to_string(), "mul");
 
-#[test]
-fn limit_checks_are_inclusive() {
-    let width_limited =
-        DecodeLimits::unlimited().with_max_frame_width(DecodeLimitThreshold::Max(10));
-    let zero_limited = DecodeLimits::unlimited().with_max_obus(DecodeLimitThreshold::Max(0));
-    assert!(
-        width_limited
-            .check(DecodeLimitName::MaxFrameWidth, 9)
-            .is_allowed()
-    );
-    assert_eq!(
-        width_limited.ensure(DecodeLimitName::MaxFrameWidth, 10),
-        Ok(DecodeLimitCheck::new(
-            DecodeLimitName::MaxFrameWidth,
-            MAX(10),
-            10,
-        ))
-    );
-    assert!(
-        !width_limited
-            .check(DecodeLimitName::MaxFrameWidth, 11)
-            .is_allowed()
-    );
-    assert!(zero_limited.check(DecodeLimitName::MaxObus, 0).is_allowed());
-    assert!(!zero_limited.check(DecodeLimitName::MaxObus, 1).is_allowed());
-    assert!(
-        DecodeLimits::unlimited()
-            .check(DecodeLimitName::MaxInputBytes, u64::MAX)
-            .is_allowed()
-    );
-    assert_eq!(
-        width_limited.ensure(DecodeLimitName::MaxFrameWidth, 11),
-        Err(DecodeLimitError::LimitExceeded {
-            check: DecodeLimitCheck::new(DecodeLimitName::MaxFrameWidth, MAX(10), 11,),
-        })
-    );
-}
-
-#[test]
-fn checked_arithmetic_helpers_preserve_metadata() {
-    let limits = DecodeLimits::unlimited().with_max_input_bytes(MAX(100));
-    assert_eq!(
-        limits.ensure_mul(DecodeLimitName::MaxInputBytes, 6, 7),
-        Ok(DecodeLimitCheck::new(
-            DecodeLimitName::MaxInputBytes,
-            MAX(100),
-            42,
-        ))
-    );
-    assert_eq!(
-        limits.ensure_mul(DecodeLimitName::MaxInputBytes, u64::MAX, 2),
-        Err(DecodeLimitError::ArithmeticOverflow {
-            name: DecodeLimitName::MaxInputBytes,
-            op: DecodeLimitOp::Mul,
-            left: u64::MAX,
-            right: 2,
-        })
-    );
-    assert_eq!(
-        limits.ensure_mul(DecodeLimitName::MaxInputBytes, 11, 10),
-        Err(DecodeLimitError::LimitExceeded {
-            check: DecodeLimitCheck::new(DecodeLimitName::MaxInputBytes, MAX(100), 110,),
-        })
-    );
-}
-
-#[test]
-fn allocation_handoff_checks_limit_then_host_size() {
-    let limits = DecodeLimits::unlimited().with_max_input_bytes(MAX(42));
-    assert_eq!(
-        limits.ensure_allocation_len(DecodeLimitName::MaxInputBytes, 42),
-        Ok(42usize)
-    );
-    assert_eq!(
-        limits.ensure_allocation_len(DecodeLimitName::MaxInputBytes, 43),
-        Err(DecodeLimitError::LimitExceeded {
-            check: DecodeLimitCheck::new(DecodeLimitName::MaxInputBytes, MAX(42), 43,),
-        })
-    );
-}
-
-#[test]
-fn allocation_handoff_reports_platform_size_error() {
-    let too_large = isize::MAX as u64 + 1;
-    let err =
-        DecodeLimits::unlimited().ensure_allocation_len(DecodeLimitName::MaxInputBytes, too_large);
-    assert_eq!(
-        err,
-        Err(DecodeLimitError::HostAllocationTooLarge {
-            name: DecodeLimitName::MaxInputBytes,
-            actual: too_large,
-        })
-    );
-}
-
-#[test]
-fn limit_errors_are_local_and_not_decoder_diagnostics() {
-    let error = DecodeLimits::unlimited()
-        .with_max_input_bytes(MAX(3))
-        .ensure(DecodeLimitName::MaxInputBytes, 4);
-    let expected = DecodeLimitError::LimitExceeded {
-        check: DecodeLimitCheck::new(DecodeLimitName::MaxInputBytes, MAX(3), 4),
+    let chk = DecodeLimitCheck::new;
+    let exc = |n, m, a| Err::LimitExceeded {
+        check: chk(n, MAX(m), a),
     };
-    let local_errors = [
-        expected,
-        DecodeLimitError::ArithmeticOverflow {
-            name: DecodeLimitName::MaxInputBytes,
-            op: DecodeLimitOp::Mul,
-            left: u64::MAX,
-            right: 2,
-        },
-        DecodeLimitError::HostAllocationTooLarge {
-            name: DecodeLimitName::MaxInputBytes,
-            actual: isize::MAX as u64 + 1,
-        },
-    ];
-    assert_eq!(error, Err(expected));
-    assert_eq!(expected.name(), DecodeLimitName::MaxInputBytes);
-    assert_eq!(expected.check().map(DecodeLimitCheck::actual), Some(4));
-    assert_eq!(expected.actual(), Some(4));
-    assert_eq!(expected.op(), None);
-    assert_eq!(expected.left(), None);
-    assert_eq!(expected.right(), None);
-    for local_error in local_errors {
-        assert!(
-            !local_error
-                .to_string()
-                .contains(concat!("decode/", "resource-limit"))
-        );
+    let (wl, zl) = (unl.with_max_frame_width(MAX(10)), unl.with_max_obus(MAX(0)));
+    assert!(
+        wl.check(N::MaxFrameWidth, 9).is_allowed() && !wl.check(N::MaxFrameWidth, 11).is_allowed()
+    );
+    assert!(zl.check(N::MaxObus, 0).is_allowed() && !zl.check(N::MaxObus, 1).is_allowed());
+    assert!(unl.check(N::MaxInputBytes, u64::MAX).is_allowed());
+    assert_eq!(
+        wl.ensure(N::MaxFrameWidth, 10),
+        Ok(chk(N::MaxFrameWidth, MAX(10), 10))
+    );
+    assert_eq!(
+        wl.ensure(N::MaxFrameWidth, 11),
+        Err(exc(N::MaxFrameWidth, 10, 11))
+    );
+
+    let bl = unl.with_max_input_bytes(MAX(100));
+    assert_eq!(
+        bl.ensure_mul(N::MaxInputBytes, 6, 7),
+        Ok(chk(N::MaxInputBytes, MAX(100), 42))
+    );
+    let ovf = Err::ArithmeticOverflow {
+        name: N::MaxInputBytes,
+        op: DecodeLimitOp::Mul,
+        left: u64::MAX,
+        right: 2,
+    };
+    assert_eq!(bl.ensure_mul(N::MaxInputBytes, u64::MAX, 2), Err(ovf));
+    assert_eq!(
+        bl.ensure_mul(N::MaxInputBytes, 11, 10),
+        Err(exc(N::MaxInputBytes, 100, 110))
+    );
+
+    let al = unl.with_max_input_bytes(MAX(42));
+    assert_eq!(al.ensure_allocation_len(N::MaxInputBytes, 42), Ok(42));
+    assert_eq!(
+        al.ensure_allocation_len(N::MaxInputBytes, 43),
+        Err(exc(N::MaxInputBytes, 42, 43))
+    );
+    let big = isize::MAX as u64 + 1;
+    let host = Err::HostAllocationTooLarge {
+        name: N::MaxInputBytes,
+        actual: big,
+    };
+    assert_eq!(unl.ensure_allocation_len(N::MaxInputBytes, big), Err(host));
+
+    let exp = exc(N::MaxInputBytes, 3, 4);
+    assert_eq!(
+        unl.with_max_input_bytes(MAX(3)).ensure(N::MaxInputBytes, 4),
+        Err(exp)
+    );
+    assert_eq!(
+        (exp.name(), exp.actual(), exp.op()),
+        (N::MaxInputBytes, Some(4), None)
+    );
+    assert_eq!(
+        (
+            exp.check().map(DecodeLimitCheck::actual),
+            exp.left(),
+            exp.right()
+        ),
+        (Some(4), None, None)
+    );
+    for e in [exp, ovf, host] {
+        assert!(!e.to_string().contains(concat!("decode/", "resource-limit")));
     }
     assert_ne!(
-        core::any::type_name::<DecodeLimitError>(),
+        core::any::type_name::<Err>(),
         core::any::type_name::<crate::DecodeDiagnostic>()
     );
 }

@@ -11,73 +11,17 @@ use super::{
     TileCdfArray, TileCdfError,
 };
 
-pub(crate) fn checked_plane(
-    array: TileCdfArray,
-    plane_start: usize,
-) -> Result<usize, TileCdfError> {
-    checked_context(
-        array,
-        CdfSelectorAxis::PlaneStart,
-        plane_start,
-        DO_SPLIT_PLANE_CONTEXTS,
-    )
-}
-
-pub(crate) fn checked_square_split_plane(plane_start: usize) -> Result<usize, TileCdfError> {
-    checked_context(
-        TileCdfArray::DoSquareSplit,
-        CdfSelectorAxis::PlaneStart,
-        plane_start,
-        DO_SQUARE_SPLIT_VALID_PLANE_CONTEXTS,
-    )
-}
-
-pub(crate) fn checked_context(
-    array: TileCdfArray,
-    index_name: CdfSelectorAxis,
-    actual: usize,
-    max_exclusive: usize,
-) -> Result<usize, TileCdfError> {
-    if actual >= max_exclusive {
-        return Err(TileCdfError::selector_out_of_range(
-            array,
-            index_name,
-            actual,
-            max_exclusive,
-        ));
-    }
-    Ok(actual)
-}
-
-pub(crate) const fn tx_partition_type_array(reduced: bool) -> TileCdfArray {
-    if reduced {
-        TileCdfArray::TxPartitionTypeReduced
-    } else {
-        TileCdfArray::TxPartitionType
-    }
-}
-
 const COUNT_STEP: u16 = 1 << CDF_COUNT_SHIFT;
 
-/// Sets the use count of a row's adaptation state.
+crate_getters! {
+    pub(crate) fn checked_plane(arr: TileCdfArray, ps: usize) -> Result<usize, TileCdfError> => checked_context(arr, CdfSelectorAxis::PlaneStart, ps, DO_SPLIT_PLANE_CONTEXTS);
+    pub(crate) fn checked_square_split_plane(ps: usize) -> Result<usize, TileCdfError> => checked_context(TileCdfArray::DoSquareSplit, CdfSelectorAxis::PlaneStart, ps, DO_SQUARE_SPLIT_VALID_PLANE_CONTEXTS);
+    pub(crate) fn checked_context(arr: TileCdfArray, ax: CdfSelectorAxis, act: usize, max_ex: usize) -> Result<usize, TileCdfError> => if act >= max_ex { Err(TileCdfError::selector_out_of_range(arr, ax, act, max_ex)) } else { Ok(act) };
+    pub(crate) const fn tx_partition_type_array(reduced: bool) -> TileCdfArray => if reduced { TileCdfArray::TxPartitionTypeReduced } else { TileCdfArray::TxPartitionType };
+}
+
 fn set_count<const N: usize>(cdf: &mut [u16; N], count: u16) {
     cdf[N - 2] = cdf[N - 2] % COUNT_STEP + count * COUNT_STEP;
-}
-
-fn blend_cdf_row<const N: usize>(cdf: &mut [u16; N], saved_cdf: &[u16; N]) {
-    for i in 0..N - 2 {
-        let saved = u32::from(saved_cdf[i]);
-        let current = u32::from(cdf[i]);
-        cdf[i] = (CDF_PROB_SCALE
-            - (((CDF_PROB_SCALE - saved) + 7 * (CDF_PROB_SCALE - current) + 4) >> 3))
-            as u16;
-    }
-    let count = |row: &[u16; N]| u32::from(row[N - 2] >> CDF_COUNT_SHIFT);
-    set_count(cdf, ((count(saved_cdf) + 7 * count(cdf) + 4) >> 3) as u16);
-}
-
-fn scale_cdf_count<const N: usize>(cdf: &mut [u16; N]) {
-    set_count(cdf, ((cdf[N - 2] >> CDF_COUNT_SHIFT) * 3) >> 2);
 }
 
 fn avg_cdf_rows<const N: usize>(
@@ -87,38 +31,41 @@ fn avg_cdf_rows<const N: usize>(
     num_log2: u8,
 ) {
     let shift = u32::from(num_log2);
-    if tile_num == 0 {
-        for (cdf, tile_cdf) in frame.iter_mut().zip(tile) {
+    for (cdf, tc) in frame.iter_mut().zip(tile) {
+        if tile_num == 0 {
             for i in 0..N - 2 {
-                cdf[i] =
-                    (CDF_PROB_SCALE - ((CDF_PROB_SCALE - u32::from(tile_cdf[i])) >> shift)) as u16;
+                cdf[i] = (CDF_PROB_SCALE - ((CDF_PROB_SCALE - u32::from(tc[i])) >> shift)) as u16;
             }
-            cdf[N - 2] = tile_cdf[N - 2] % COUNT_STEP
-                + (tile_cdf[N - 2] >> CDF_COUNT_SHIFT >> shift) * COUNT_STEP;
+            cdf[N - 2] =
+                tc[N - 2] % COUNT_STEP + (tc[N - 2] >> CDF_COUNT_SHIFT >> shift) * COUNT_STEP;
+        } else {
+            for i in 0..N - 2 {
+                cdf[i] -= ((CDF_PROB_SCALE - u32::from(tc[i])) >> shift) as u16;
+            }
+            cdf[N - 2] += (tc[N - 2] >> CDF_COUNT_SHIFT >> shift) * COUNT_STEP;
         }
-        return;
-    }
-    for (cdf, tile_cdf) in frame.iter_mut().zip(tile) {
-        for i in 0..N - 2 {
-            cdf[i] -= ((CDF_PROB_SCALE - u32::from(tile_cdf[i])) >> shift) as u16;
-        }
-        cdf[N - 2] += (tile_cdf[N - 2] >> CDF_COUNT_SHIFT >> shift) * COUNT_STEP;
     }
 }
 
 fn blend_cdf_rows<const N: usize>(rows: &mut [[u16; N]], saved: &[[u16; N]]) {
-    for (row, saved_row) in rows.iter_mut().zip(saved) {
-        blend_cdf_row(row, saved_row);
+    for (cdf, sc) in rows.iter_mut().zip(saved) {
+        for i in 0..N - 2 {
+            let (s_val, c_val) = (u32::from(sc[i]), u32::from(cdf[i]));
+            cdf[i] = (CDF_PROB_SCALE
+                - (((CDF_PROB_SCALE - s_val) + 7 * (CDF_PROB_SCALE - c_val) + 4) >> 3))
+                as u16;
+        }
+        let cnt = |r: &[u16; N]| u32::from(r[N - 2] >> CDF_COUNT_SHIFT);
+        set_count(cdf, ((cnt(sc) + 7 * cnt(cdf) + 4) >> 3) as u16);
     }
 }
 
 fn scale_cdf_rows<const N: usize>(rows: &mut [[u16; N]]) {
-    for row in rows {
-        scale_cdf_count(row);
+    for cdf in rows {
+        set_count(cdf, ((cdf[N - 2] >> CDF_COUNT_SHIFT) * 3) >> 2);
     }
 }
 
-/// [`avg_cdf_rows`] over every row of two stores of one layout.
 pub(in crate::bitstream::tile_payload::cdf) fn avg_cdf_store(
     frame: &mut [u16],
     tile: &[u16],
@@ -126,9 +73,9 @@ pub(in crate::bitstream::tile_payload::cdf) fn avg_cdf_store(
     tile_num: u32,
     num_log2: u8,
 ) {
-    macro_rules! avg {
-        ($len:literal) => {
-            avg_cdf_rows::<$len>(
+    macro_rules! go {
+        ($n:literal) => {
+            avg_cdf_rows::<$n>(
                 rows_of_len_mut(frame, bounds),
                 rows_of_len(tile, bounds),
                 tile_num,
@@ -136,63 +83,50 @@ pub(in crate::bitstream::tile_payload::cdf) fn avg_cdf_store(
             );
         };
     }
-    for_each_cdf_row_len!(avg);
+    for_each_cdf_row_len!(go);
 }
 
-/// [`blend_cdf_rows`] over every row of two stores of one layout.
 pub(in crate::bitstream::tile_payload::cdf) fn blend_cdf_store(
     store: &mut [u16],
     saved: &[u16],
     bounds: &RowLenBounds,
 ) {
-    macro_rules! blend {
-        ($len:literal) => {
-            blend_cdf_rows::<$len>(rows_of_len_mut(store, bounds), rows_of_len(saved, bounds));
+    macro_rules! go {
+        ($n:literal) => {
+            blend_cdf_rows::<$n>(rows_of_len_mut(store, bounds), rows_of_len(saved, bounds));
         };
     }
-    for_each_cdf_row_len!(blend);
+    for_each_cdf_row_len!(go);
 }
 
-/// [`scale_cdf_rows`] over every row of a store.
 pub(in crate::bitstream::tile_payload::cdf) fn scale_cdf_store(
     store: &mut [u16],
     bounds: &RowLenBounds,
 ) {
-    macro_rules! scale {
-        ($len:literal) => {
-            scale_cdf_rows::<$len>(rows_of_len_mut(store, bounds));
+    macro_rules! go {
+        ($n:literal) => {
+            scale_cdf_rows::<$n>(rows_of_len_mut(store, bounds));
         };
     }
-    for_each_cdf_row_len!(scale);
+    for_each_cdf_row_len!(go);
 }
 
-/// [`cdf_rows_valid`] over every row of a store.
 #[cfg(any(debug_assertions, fuzzing, test))]
 pub(in crate::bitstream::tile_payload::cdf) fn cdf_store_valid(
     store: &[u16],
     bounds: &RowLenBounds,
 ) -> bool {
     let mut valid = true;
-    macro_rules! check {
-        ($len:literal) => {
-            valid &= cdf_rows_valid::<$len>(rows_of_len(store, bounds));
+    macro_rules! go {
+        ($n:literal) => {
+            valid &= rows_of_len::<$n>(store, bounds).iter().all(|row| {
+                let p = &row[..$n - 2];
+                p.is_sorted()
+                    && p.last().is_none_or(|&l| u32::from(l) <= CDF_PROB_SCALE)
+                    && row[$n - 2] >> CDF_COUNT_SHIFT <= 32
+            });
         };
     }
-    for_each_cdf_row_len!(check);
+    for_each_cdf_row_len!(go);
     valid
-}
-
-/// Whether every row holds non-decreasing probabilities up to
-/// `CDF_PROB_SCALE` and a use count up to 32: the § 8.2.6 invariants the
-/// trusted symbol reads rely on.
-#[cfg(any(debug_assertions, fuzzing, test))]
-fn cdf_rows_valid<const N: usize>(rows: &[[u16; N]]) -> bool {
-    rows.iter().all(|row| {
-        let probabilities = &row[..N - 2];
-        probabilities.is_sorted()
-            && probabilities
-                .last()
-                .is_none_or(|&last| u32::from(last) <= CDF_PROB_SCALE)
-            && row[N - 2] >> CDF_COUNT_SHIFT <= 32
-    })
 }

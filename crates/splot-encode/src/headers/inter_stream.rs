@@ -16,6 +16,11 @@ use crate::headers::stream::{
     write_quant_and_filters,
 };
 use crate::headers::{EncoderHeaderError, FrameFilterParams, KeyFrameTxParams};
+use crate::write::write_quantization_params;
+use crate::write::{
+    BitWriter, LrReferenceFilters, WriteError, global_motion::write_global_param, write_annexb_obu,
+    write_intrabc_params, write_tile_group_payload, write_tile_group_structure_with_bru,
+};
 use splot_core::bitio::BitReader;
 use splot_core::headers::atlas_segment::{
     AtlasLabelSegmentInfo, AtlasModeInfo, AtlasSegment, AtlasSegmentMode, AtlasSingleInfo,
@@ -65,11 +70,6 @@ use splot_core::obu::ObuHeader;
 use splot_core::span::ByteOffset;
 use splot_core::types::{
     EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
-};
-use splot_core::write::write_quantization_params;
-use splot_core::write::{
-    BitWriter, LrReferenceFilters, WriteError, global_motion::write_global_param, write_annexb_obu,
-    write_intrabc_params, write_tile_group_payload, write_tile_group_structure_with_bru,
 };
 
 /// `PRIMARY_REF_NONE` (§ 3).
@@ -1754,7 +1754,7 @@ pub fn encode_quantizer_matrix_obu(
         .into());
     }
     let mut payload = BitWriter::new();
-    splot_core::write::write_quantizer_matrix_compact(&mut payload, qm)?;
+    crate::write::write_quantizer_matrix_compact(&mut payload, qm)?;
     let nb_bits = 8 - (payload.bit_len() % 8);
     payload.write_trailing_bits(nb_bits)?;
     let mut w = BitWriter::new();
@@ -2089,7 +2089,7 @@ pub fn encode_metadata_obu(
         return Err(unsupported("extended layer id outside 0..=30"));
     }
     let mut sized = BitWriter::new();
-    splot_core::write::write_metadata_payload(&mut sized, &payload, passthrough)?;
+    crate::write::write_metadata_payload(&mut sized, &payload, passthrough)?;
     let obu = MetadataShortObu {
         metadata_is_suffix,
         muh_layer_idc: if mlayer.get() > 0 { 2 } else { 1 },
@@ -2124,7 +2124,7 @@ pub(super) fn annexb_obu(
 ) -> Result<Vec<u8>, EncoderHeaderError> {
     let header = obu_header_in_layers(obu_type, xlayer, mlayer, tlayer);
     let mut full = BitWriter::new();
-    splot_core::write::write_complete_obu(&mut full, &header, obu, passthrough)?;
+    crate::write::write_complete_obu(&mut full, &header, obu, passthrough)?;
     let bytes = full.into_bytes();
     let total = u32::try_from(bytes.len()).map_err(|_| WriteError::ObuTooLarge {
         total: bytes.len() as u64,

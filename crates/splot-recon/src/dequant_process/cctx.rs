@@ -124,154 +124,22 @@ mod tests {
     use super::*;
     use crate::BitDepth;
     use crate::math::round2_signed_i32;
-    use splot_core::simd::{SimdPolicy, resolve_backend};
 
-    /// The scalar § 7.14.6 rotation of one dequantized pair: the oracle of
-    /// [`pair_groups`].
-    fn rotate_pair(u: i32, v: i32, [cos, sin]: [i32; 2], bit_depth: BitDepth) -> [i32; 2] {
-        let bound = 1i32 << (u32::from(bit_depth.bits()) + 7);
+    fn rotate_pair(u: i32, v: i32, [cos, sin]: [i32; 2], bd: BitDepth) -> [i32; 2] {
+        let bound = 1i32 << (u32::from(bd.bits()) + 7);
         [u * cos - v * sin, u * sin + v * cos]
             .map(|sum| round2_signed_i32(sum, CCTX_PREC_BITS).clamp(-bound, bound - 1))
     }
 
-    fn pair<'a>(
-        params: [&'a DequantBlockParams; 2],
-        quant: [&'a [i32]; 2],
-        rotation: [i32; 2],
-        out: [&'a mut [i32]; 2],
+    fn pair(
+        params: [&DequantBlockParams; 2],
+        quant: [&[i32]; 2],
+        rot: [i32; 2],
+        out: [&mut [i32]; 2],
     ) -> Result<usize> {
-        let backend = resolve_backend(SimdPolicy::Auto).unwrap().backend();
-        dequantize_cctx_pair_with(backend, params, quant, rotation, out)
+        dequantize_cctx_pair_with(crate::test_backend(), params, quant, rot, out)
     }
 
-    /// The lane groups must reproduce the per-coefficient oracle exactly for
-    /// every `Cctx_Mtx` row, block shape and bit depth, flat and under a
-    /// quantization matrix, over randomized coefficients including the `i32`
-    /// extremes and quantizers that drive both planes to the clamp bounds, for
-    /// equal and unequal coded lengths; the rows past the pair stay untouched.
-    #[test]
-    fn pair_groups_match_the_per_coefficient_reference() {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            for (tx_width, tx_height) in [(4, 4), (4, 16), (8, 4), (8, 8), (16, 8), (32, 32)] {
-                let samples = tx_width * tx_height;
-                for (case, &rotation) in CCTX_MTX.iter().cycle().take(24).enumerate() {
-                    let mut plane = |chroma_matrix: bool| {
-                        let mut quantizer = || {
-                            if case % 4 == 3 {
-                                u32::MAX - (next() % 9) as u32
-                            } else {
-                                (next() % 8192) as u32 + 1
-                            }
-                        };
-                        let params = DequantBlockParams {
-                            dc_quant: quantizer(),
-                            ac_quant: quantizer(),
-                            tx_width,
-                            tx_height,
-                            dq_denom: 1 << (case % 3),
-                            bit_depth,
-                            qm: (case % 2 == 1).then_some(QmDequant {
-                                seg_level: case % 15,
-                                plane_is_chroma: chroma_matrix,
-                                qm_offset: 0,
-                                user: (tx_width == tx_height && case % 4 == 3).then(|| {
-                                    QmUserPlane {
-                                        width: 8,
-                                        height: 8,
-                                        values: (1..=64).collect(),
-                                    }
-                                }),
-                            }),
-                        };
-                        let quant: Vec<i32> = (0..samples)
-                            .map(|index| match index % 16 {
-                                0 => i32::MIN,
-                                1 => i32::MAX,
-                                2 => 0,
-                                _ => (next() as i32) >> (next() % 24),
-                            })
-                            .collect();
-                        (params, quant)
-                    };
-                    let ((u_params, u_quant), (v_params, v_quant)) = (plane(false), plane(true));
-                    let lengths = [0, 1, 3, 4, 7, 9, samples - 5, samples];
-                    for (u_len, v_len) in lengths.iter().flat_map(|&u| lengths.map(|v| (u, v))) {
-                        let coded = u_len.max(v_len).next_multiple_of(tx_width);
-                        let dequant = |params, quant: &[i32]| {
-                            let mut dequant = reference_dequantize(params, quant).unwrap();
-                            dequant.resize(coded, 0);
-                            dequant
-                        };
-                        let u_dequant = dequant(&u_params, &u_quant[..u_len]);
-                        let v_dequant = dequant(&v_params, &v_quant[..v_len]);
-                        let (mut want_u, mut want_v) =
-                            (vec![i32::MAX; samples], vec![i32::MIN; samples]);
-                        for (index, (&u, &v)) in u_dequant.iter().zip(&v_dequant).enumerate() {
-                            [want_u[index], want_v[index]] = rotate_pair(u, v, rotation, bit_depth);
-                        }
-
-                        let (mut u_out, mut v_out) =
-                            (vec![i32::MAX; samples], vec![i32::MIN; samples]);
-                        let written = pair(
-                            [&u_params, &v_params],
-                            [&u_quant[..u_len], &v_quant[..v_len]],
-                            rotation,
-                            [&mut u_out, &mut v_out],
-                        )
-                        .unwrap();
-                        let label = format!(
-                            "{tx_width}x{tx_height} {bit_depth:?} case {case} lengths {u_len}/{v_len}"
-                        );
-                        assert_eq!(written, coded, "{label}");
-                        assert_eq!((u_out, v_out), (want_u, want_v), "{label}");
-                    }
-                }
-            }
-        }
-    }
-
-    /// A plane at a clamp bound rotates to the clipped § 7.14.6 value.
-    #[test]
-    fn pair_at_the_clamp_bounds_is_clipped() {
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let bound = 1i32 << (u32::from(bit_depth.bits()) + 7);
-            let params = DequantBlockParams {
-                bit_depth,
-                ..identity_params()
-            };
-            let (low, high) = ([-bound - 5; 16], [bound + 5; 16]);
-            for &rotation in &CCTX_MTX {
-                for (u_quant, v_quant) in [(low, low), (low, high), (high, low), (high, high)] {
-                    let [u, v] =
-                        [u_quant[0], v_quant[0]].map(|quant| quant.clamp(-bound, bound - 1));
-                    let (mut u_out, mut v_out) = ([0; 16], [0; 16]);
-                    pair(
-                        [&params, &params],
-                        [&u_quant, &v_quant],
-                        rotation,
-                        [&mut u_out, &mut v_out],
-                    )
-                    .unwrap();
-                    let [want_u, want_v] = rotate_pair(u, v, rotation, bit_depth);
-                    assert_eq!((u_out, v_out), ([want_u; 16], [want_v; 16]));
-                    assert!(
-                        [want_u, want_v]
-                            .iter()
-                            .any(|&c| c == -bound || c == bound - 1)
-                    );
-                }
-            }
-        }
-    }
-
-    /// Quantizer 8 dequantizes a coefficient to itself.
     fn identity_params() -> DequantBlockParams {
         DequantBlockParams {
             dc_quant: 8,
@@ -285,49 +153,120 @@ mod tests {
     }
 
     #[test]
-    fn minus_30_degrees_rotates_a_u_only_pair() {
-        let u_quant = [-108, -54, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 54];
-        let (mut u, mut v) = ([7; 16], [7; 16]);
-        let params = identity_params();
-        let written = pair(
-            [&params, &params],
-            [&u_quant, &[]],
-            CCTX_MTX[4],
-            [&mut u, &mut v],
-        )
-        .unwrap();
-
-        assert_eq!(written, 16);
-        assert_eq!(u, [-94, -47, 0, 0, 0, 0, 0, 0, 47, 0, 0, 0, 47, 0, 0, 0]);
-        assert_eq!(v, [54, 27, 0, 0, 0, 0, 0, 0, -27, 0, 0, 0, -27, 0, 0, 0]);
-    }
-
-    #[test]
-    fn mismatched_pair_blocks_are_rejected() {
-        let u = identity_params();
-        let (mut u_out, mut v_out) = ([0; 16], [0; 32]);
+    fn cctx_pair_matches_oracle_clipping_rotation_and_validation() {
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            for (tw, th) in [(4, 4), (4, 16), (8, 4), (8, 8), (16, 8), (32, 32)] {
+                let samples = tw * th;
+                for (case, &rot) in CCTX_MTX.iter().cycle().take(24).enumerate() {
+                    let mut plane = |is_ch: bool| {
+                        let mut qf = || {
+                            let val = crate::lcg_next(&mut st);
+                            if case % 4 == 3 {
+                                u32::MAX - (val % 9) as u32
+                            } else {
+                                (val % 8192) as u32 + 1
+                            }
+                        };
+                        let prm = DequantBlockParams {
+                            dc_quant: qf(),
+                            ac_quant: qf(),
+                            tx_width: tw,
+                            tx_height: th,
+                            dq_denom: 1 << (case % 3),
+                            bit_depth: bd,
+                            qm: (case % 2 == 1).then_some(QmDequant {
+                                seg_level: case % 15,
+                                plane_is_chroma: is_ch,
+                                qm_offset: 0,
+                                user: (tw == th && case % 4 == 3).then(|| QmUserPlane {
+                                    width: 8,
+                                    height: 8,
+                                    values: (1..=64).collect(),
+                                }),
+                            }),
+                        };
+                        let quant: Vec<i32> = (0..samples)
+                            .map(|idx| match idx % 16 {
+                                0 => i32::MIN,
+                                1 => i32::MAX,
+                                2 => 0,
+                                _ => {
+                                    (crate::lcg_next(&mut st) as i32)
+                                        >> (crate::lcg_next(&mut st) % 24)
+                                }
+                            })
+                            .collect();
+                        (prm, quant)
+                    };
+                    let ((up, uq), (vp, vq)) = (plane(false), plane(true));
+                    let lens = [0, 1, 3, 4, 7, 9, samples - 5, samples];
+                    for (ul, vl) in lens.iter().flat_map(|&u| lens.map(|v| (u, v))) {
+                        let coded = ul.max(vl).next_multiple_of(tw);
+                        let dq = |prm, q: &[i32]| {
+                            let mut out = reference_dequantize(prm, q).unwrap();
+                            out.resize(coded, 0);
+                            out
+                        };
+                        let (mut wu, mut wv) = (vec![i32::MAX; samples], vec![i32::MIN; samples]);
+                        for (idx, (&u, &v)) in dq(&up, &uq[..ul])
+                            .iter()
+                            .zip(&dq(&vp, &vq[..vl]))
+                            .enumerate()
+                        {
+                            [wu[idx], wv[idx]] = rotate_pair(u, v, rot, bd);
+                        }
+                        let (mut uo, mut vo) = (vec![i32::MAX; samples], vec![i32::MIN; samples]);
+                        let written =
+                            pair([&up, &vp], [&uq[..ul], &vq[..vl]], rot, [&mut uo, &mut vo])
+                                .unwrap();
+                        assert_eq!((written, uo, vo), (coded, wu, wv));
+                    }
+                }
+            }
+            let bnd = 1i32 << (u32::from(bd.bits()) + 7);
+            let prm = DequantBlockParams {
+                bit_depth: bd,
+                ..identity_params()
+            };
+            let (lo, hi) = ([-bnd - 5; 16], [bnd + 5; 16]);
+            for &rot in &CCTX_MTX {
+                for (uq, vq) in [(lo, lo), (lo, hi), (hi, lo), (hi, hi)] {
+                    let [uc, vc] = [uq[0], vq[0]].map(|v| v.clamp(-bnd, bnd - 1));
+                    let (mut uo, mut vo) = ([0; 16], [0; 16]);
+                    pair([&prm, &prm], [&uq, &vq], rot, [&mut uo, &mut vo]).unwrap();
+                    let [wu, wv] = rotate_pair(uc, vc, rot, bd);
+                    assert_eq!((uo, vo), ([wu; 16], [wv; 16]));
+                    assert!([wu, wv].iter().any(|&c| c == -bnd || c == bnd - 1));
+                }
+            }
+        }
+        let uq = [-108, -54, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 54];
+        let (mut uo, mut vo, id) = ([7; 16], [7; 16], identity_params());
+        assert_eq!(
+            pair([&id, &id], [&uq, &[]], CCTX_MTX[4], [&mut uo, &mut vo]).unwrap(),
+            16
+        );
+        assert_eq!(uo, [-94, -47, 0, 0, 0, 0, 0, 0, 47, 0, 0, 0, 47, 0, 0, 0]);
+        assert_eq!(vo, [54, 27, 0, 0, 0, 0, 0, 0, -27, 0, 0, 0, -27, 0, 0, 0]);
+        let (mut u0, mut v0) = ([0; 16], [0; 32]);
         let tall = DequantBlockParams {
             tx_height: 8,
-            ..identity_params()
+            ..id.clone()
         };
         assert!(matches!(
-            pair(
-                [&u, &tall],
-                [&[1], &[1]],
-                CCTX_MTX[0],
-                [&mut u_out, &mut v_out]
-            ),
+            pair([&id, &tall], [&[1], &[1]], CCTX_MTX[0], [&mut u0, &mut v0]),
             Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
             pair(
-                [&u, &u],
+                [&id, &id],
                 [&[1], &[1; 17]],
                 CCTX_MTX[0],
-                [&mut u_out, &mut v_out[..16]]
+                [&mut u0, &mut v0[..16]]
             ),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
-        assert_eq!((u_out, v_out), ([0; 16], [0; 32]));
+        assert_eq!((u0, v0), ([0; 16], [0; 32]));
     }
 }

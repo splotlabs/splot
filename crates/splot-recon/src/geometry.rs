@@ -2,24 +2,23 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Geometry primitives for decoded output planes.
+#![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use crate::{ReconError, Result};
 
-const fn check_dimensions(
-    width: usize,
-    height: usize,
-    width_field: &'static str,
-    height_field: &'static str,
+const fn check_dims(
+    w: usize,
+    h: usize,
+    wf: &'static str,
+    hf: &'static str,
 ) -> Result<(usize, usize)> {
-    if width == 0 {
-        return Err(ReconError::ZeroDimension { field: width_field });
+    if w == 0 {
+        Err(ReconError::ZeroDimension { field: wf })
+    } else if h == 0 {
+        Err(ReconError::ZeroDimension { field: hf })
+    } else {
+        Ok((w, h))
     }
-    if height == 0 {
-        return Err(ReconError::ZeroDimension {
-            field: height_field,
-        });
-    }
-    Ok((width, height))
 }
 
 /// Positive two-dimensional plane size in samples.
@@ -28,34 +27,16 @@ pub struct PlaneSize {
     width: usize,
     height: usize,
 }
-
 impl PlaneSize {
-    pub(crate) const EMPTY: Self = Self {
-        width: 0,
-        height: 0,
-    };
-
-    /// Creates a positive plane size.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-    pub const fn new(width: usize, height: usize) -> Result<Self> {
-        match check_dimensions(width, height, "plane width", "plane height") {
-            Ok((width, height)) => Ok(Self { width, height }),
-            Err(e) => Err(e),
-        }
-    }
-
+    pub(crate) const EMPTY: Self = Self::new_unchecked(0, 0);
+    #[inline]
     pub(crate) const fn new_unchecked(width: usize, height: usize) -> Self {
         Self { width, height }
     }
-
-    /// Returns width in samples.
-    pub const fn width(self) -> usize {
-        self.width
-    }
-
-    /// Returns height in samples.
-    pub const fn height(self) -> usize {
-        self.height
+    crate::pub_getters! {
+        "Creates a positive plane size." const fn new(w: usize, h: usize) -> Result<Self> => match check_dims(w, h, "plane width", "plane height") { Ok((width, height)) => Ok(Self { width, height }), Err(e) => Err(e) };
+        "Returns width in samples." const fn width(self) -> usize => self.width;
+        "Returns height in samples." const fn height(self) -> usize => self.height;
     }
 }
 
@@ -67,29 +48,9 @@ pub struct PlaneRect {
     width: usize,
     height: usize,
 }
-
 impl PlaneRect {
-    pub(crate) const EMPTY: Self = Self {
-        x: 0,
-        y: 0,
-        width: 0,
-        height: 0,
-    };
-
-    /// Creates a positive visible rectangle.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-    pub const fn new(x: usize, y: usize, width: usize, height: usize) -> Result<Self> {
-        match check_dimensions(width, height, "visible width", "visible height") {
-            Ok((width, height)) => Ok(Self {
-                x,
-                y,
-                width,
-                height,
-            }),
-            Err(e) => Err(e),
-        }
-    }
-
+    pub(crate) const EMPTY: Self = Self::new_unchecked(0, 0, 0, 0);
+    #[inline]
     pub(crate) const fn new_unchecked(x: usize, y: usize, width: usize, height: usize) -> Self {
         Self {
             x,
@@ -98,71 +59,25 @@ impl PlaneRect {
             height,
         }
     }
-
-    /// Returns the x origin in samples.
-    pub const fn x(self) -> usize {
-        self.x
-    }
-
-    /// Returns the y origin in samples.
-    pub const fn y(self) -> usize {
-        self.y
-    }
-
-    /// Returns the visible width in samples.
-    pub const fn width(self) -> usize {
-        self.width
-    }
-
-    /// Returns the visible height in samples.
-    pub const fn height(self) -> usize {
-        self.height
-    }
-
-    /// Returns the visible rectangle size.
-    pub const fn size(self) -> PlaneSize {
-        PlaneSize::new_unchecked(self.width, self.height)
-    }
-
-    /// Returns whether this rectangle is fully inside `storage`.
-    pub fn is_within(self, storage: PlaneSize) -> bool {
-        let Some(right) = self.x.checked_add(self.width) else {
-            return false;
-        };
-        let Some(bottom) = self.y.checked_add(self.height) else {
-            return false;
-        };
-
-        right <= storage.width() && bottom <= storage.height()
-    }
-
-    /// Validates that this rectangle is fully inside `storage`.
-    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-    pub fn ensure_within(self, storage: PlaneSize) -> Result<()> {
-        if self.is_within(storage) {
-            Ok(())
-        } else {
-            Err(ReconError::VisibleRectOutOfBounds {
-                storage: storage.into(),
-                rect: self.into(),
-            })
-        }
+    crate::pub_getters! {
+        "Creates a positive visible rectangle." const fn new(x: usize, y: usize, wid: usize, hgt: usize) -> Result<Self> => match check_dims(wid, hgt, "visible width", "visible height") { Ok((width, height)) => Ok(Self { x, y, width, height }), Err(err) => Err(err) };
+        "Returns the x origin in samples." const fn x(self) -> usize => self.x;
+        "Returns the y origin in samples." const fn y(self) -> usize => self.y;
+        "Returns the visible width in samples." const fn width(self) -> usize => self.width;
+        "Returns the visible height in samples." const fn height(self) -> usize => self.height;
+        "Returns the visible rectangle size." const fn size(self) -> PlaneSize => PlaneSize::new_unchecked(self.width, self.height);
+        "Returns whether this rectangle is fully inside `storage`." fn is_within(self, s: PlaneSize) -> bool => self.x.checked_add(self.width).is_some_and(|r| r <= s.width()) && self.y.checked_add(self.height).is_some_and(|b| b <= s.height());
+        "Validates that this rectangle is fully inside `storage`." fn ensure_within(self, s: PlaneSize) -> Result<()> => if self.is_within(s) { Ok(()) } else { Err(ReconError::VisibleRectOutOfBounds { storage: s.into(), rect: self.into() }) };
     }
 }
 
 /// Repository-owned zero-based decoded output emission index.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OutputIndex(u64);
-
 impl OutputIndex {
-    /// Creates an output emission index.
-    pub const fn new(index: u64) -> Self {
-        Self(index)
-    }
-
-    /// Returns the zero-based output emission index.
-    pub const fn get(self) -> u64 {
-        self.0
+    crate::pub_getters! {
+        "Creates an output emission index." const fn new(index: u64) -> Self => Self(index);
+        "Returns the zero-based output emission index." const fn get(self) -> u64 => self.0;
     }
 }
 
@@ -170,16 +85,8 @@ impl OutputIndex {
 mod tests {
     use super::*;
 
-    fn size(width: usize, height: usize) -> PlaneSize {
-        PlaneSize::new(width, height).unwrap()
-    }
-
-    fn rect(x: usize, y: usize, width: usize, height: usize) -> PlaneRect {
-        PlaneRect::new(x, y, width, height).unwrap()
-    }
-
     #[test]
-    fn sizes_and_rectangles_reject_zero_visible_dimensions() {
+    fn sizes_rects_and_output_index_validate() {
         assert!(matches!(
             PlaneSize::new(0, 1),
             Err(ReconError::ZeroDimension {
@@ -204,25 +111,21 @@ mod tests {
                 field: "visible height"
             })
         ));
-    }
-
-    #[test]
-    fn visible_rect_must_fit_storage() {
-        let storage = size(4, 3);
-        assert!(rect(1, 1, 3, 2).is_within(storage));
+        let st = PlaneSize::new(4, 3).unwrap();
+        assert!(PlaneRect::new(1, 1, 3, 2).unwrap().is_within(st));
         assert!(matches!(
-            rect(2, 1, 3, 2).ensure_within(storage),
+            PlaneRect::new(2, 1, 3, 2).unwrap().ensure_within(st),
             Err(ReconError::VisibleRectOutOfBounds { .. })
         ));
         assert!(matches!(
-            rect(usize::MAX, 0, 1, 1).ensure_within(storage),
+            PlaneRect::new(usize::MAX, 0, 1, 1)
+                .unwrap()
+                .ensure_within(st),
             Err(ReconError::VisibleRectOutOfBounds { .. })
         ));
-    }
-
-    #[test]
-    fn output_index_is_zero_based_counter() {
-        assert_eq!(OutputIndex::new(0).get(), 0);
-        assert_eq!(OutputIndex::new(17).get(), 17);
+        assert_eq!(
+            (OutputIndex::new(0).get(), OutputIndex::new(17).get()),
+            (0, 17)
+        );
     }
 }

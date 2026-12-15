@@ -2,601 +2,249 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 #![no_main]
 
-#[path = "../support/recon.rs"]
-mod recon_support;
-use recon_support::{FuzzInput, sample_from_input};
-
 use libfuzzer_sys::fuzz_target;
 use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
-use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, IntraCardinalDirection, IntraDcEdges,
-    IntraDirectionalAngle, IntraDirectionalAngleEdges, IntraMiddleDirectionalAngle,
-    IntraMiddleDirectionalAngleEdges, IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges,
-    IntraSmoothMode, OutputIndex, PixelFormat, PlaneId, PlaneRect, PlaneSize, ReconSample,
-    predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_into,
-    predict_intra_dc_rect_value, predict_intra_dc_subsampled_rect_into,
-    predict_intra_dc_subsampled_rect_value, predict_intra_directional_angle_rect_into_with,
-    predict_intra_ibp_dc_rect_into_with, predict_intra_middle_directional_angle_rect_into_with,
-    predict_intra_paeth_rect_into_with, predict_intra_smooth_rect_into_with,
-};
-
-const MIN_BLOCK_LOG2: u8 = 2;
-const BLOCK_LOG2_SPAN: u8 = 5;
-const MAX_STRIDE_PADDING: usize = 8;
-const MAX_WORKSPACE_SIDE: usize = 80;
-const MAX_OPERATIONS: usize = 8;
+use splot_fuzz::FuzzInput;
+use splot_fuzz::recon::{bit_depth, pixel_format, sample, samples};
+use splot_recon::*;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(resolved) = resolve_backend(SimdPolicy::Auto) else {
         return;
     };
-    let backend = resolved.backend();
-    let mut input = FuzzInput::new(data);
-    let selector = input.byte();
-    let bit_depth = if selector & 0b0000_0001 == 0 {
-        BitDepth::Eight
+    let (backend, mut input) = (resolved.backend(), FuzzInput::new(data));
+    let sel = input.byte();
+    let bd = bit_depth(sel);
+    if bd == BitDepth::Eight && sel & 2 == 0 {
+        run_case::<u8>(backend, &mut input, bd);
     } else {
-        BitDepth::Ten
-    };
-    match (bit_depth, selector & 0b0000_0010 != 0) {
-        (BitDepth::Eight, true) => run_case::<u16>(backend, &mut input, bit_depth),
-        (BitDepth::Eight, false) => run_case::<u8>(backend, &mut input, bit_depth),
-        (BitDepth::Ten, _) => run_case::<u16>(backend, &mut input, bit_depth),
+        run_case::<u16>(backend, &mut input, bd);
     }
 });
 
-fn run_case<T: ReconSample>(backend: SimdBackend, input: &mut FuzzInput<'_>, bit_depth: BitDepth) {
-    let operations = 1 + usize::from(input.byte()) % MAX_OPERATIONS;
-    for _ in 0..operations {
-        match input.byte() % 9 {
-            0 => run_direct_dc_case::<T>(input, bit_depth),
-            1 => run_direct_paeth_case::<T>(backend, input, bit_depth),
-            2 => run_direct_smooth_case::<T>(backend, input, bit_depth),
-            3 => run_direct_cardinal_case::<T>(input, bit_depth),
-            4 => run_direct_ibp_dc_case::<T>(backend, input, bit_depth),
-            5 => run_direct_directional_angle_case::<T>(backend, input, bit_depth),
-            6 => run_direct_middle_directional_angle_case::<T>(backend, input, bit_depth),
-            7 => run_interior_workspace_case::<T>(backend, input, bit_depth),
-            _ => run_random_workspace_case::<T>(backend, input, bit_depth),
-        }
-    }
+fn rect_size(input: &mut FuzzInput<'_>) -> Option<IntraRectBlockSize> {
+    IntraRectBlockSize::new(2 + input.byte() % 5, 2 + input.byte() % 5).ok()
 }
-
-fn run_direct_dc_case<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitDepth) {
-    let Some(rect_size) = rect_size_from_input(input) else {
-        return;
-    };
-    let Some(square_size) = square_size_from_input(input) else {
-        return;
-    };
-    let edge_selector = input.byte();
-    let Some(left) = samples_from_input::<T>(input, rect_size.height(), bit_depth) else {
-        return;
-    };
-    let Some(above) = samples_from_input::<T>(input, rect_size.width(), bit_depth) else {
-        return;
-    };
-    let left_len = maybe_short_len(rect_size.height(), edge_selector & 0b0001_0000 != 0);
-    let above_len = maybe_short_len(rect_size.width(), edge_selector & 0b0010_0000 != 0);
-    let edges = dc_edges(edge_selector, &left[..left_len], &above[..above_len]);
-    let _ = predict_intra_dc_rect_value(bit_depth, rect_size, edges);
-    let Some(mut rect_output) = output_buffer::<T>(input, rect_size, bit_depth) else {
-        return;
-    };
-    let rect_stride = output_stride(input, rect_size.width());
-    let _ = predict_intra_dc_rect_into(bit_depth, rect_size, edges, &mut rect_output, rect_stride);
-    let _ = predict_intra_dc_subsampled_rect_value(bit_depth, rect_size, edges);
-    let Some(mut subsampled_output) = output_buffer::<T>(input, rect_size, bit_depth) else {
-        return;
-    };
-    let subsampled_stride = output_stride(input, rect_size.width());
-    let _ = predict_intra_dc_subsampled_rect_into(
-        bit_depth,
-        rect_size,
-        edges,
-        &mut subsampled_output,
-        subsampled_stride,
-    );
-    let Some(square_left) = samples_from_input::<T>(input, square_size.width(), bit_depth) else {
-        return;
-    };
-    let Some(square_above) = samples_from_input::<T>(input, square_size.width(), bit_depth) else {
-        return;
-    };
-    let square_edges = dc_edges(edge_selector, &square_left, &square_above);
-    let _ = predict_intra_dc_rect_value(bit_depth, square_size, square_edges);
-    let Some(mut square_output) = output_buffer::<T>(input, square_size, bit_depth) else {
-        return;
-    };
-    let square_stride = output_stride(input, square_size.width());
-    let _ = predict_intra_dc_rect_into(
-        bit_depth,
-        square_size,
-        square_edges,
-        &mut square_output,
-        square_stride,
-    );
-}
-
-fn run_direct_paeth_case<T: ReconSample>(
-    backend: SimdBackend,
+fn out_buf<T: ReconSample>(
     input: &mut FuzzInput<'_>,
-    bit_depth: BitDepth,
-) {
-    let Some(size) = rect_size_from_input(input) else {
-        return;
-    };
-    let selector = input.byte();
-    let Some(left) = samples_from_input::<T>(input, size.height(), bit_depth) else {
-        return;
-    };
-    let Some(above) = samples_from_input::<T>(input, size.width(), bit_depth) else {
-        return;
-    };
-    let Some(top_left) = sample_from_input::<T>(input, bit_depth) else {
-        return;
-    };
-    let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
-        return;
-    };
-    let left_len = maybe_short_len(size.height(), selector & 0b0000_0001 != 0);
-    let above_len = maybe_short_len(size.width(), selector & 0b0000_0010 != 0);
-    let stride = output_stride(input, size.width());
-    let edges = IntraPaethEdges::new(&left[..left_len], &above[..above_len], top_left);
-    let _ = predict_intra_paeth_rect_into_with(
-        backend,
-        splot_recon::KernelSelection::default(),
-        bit_depth,
-        size,
-        edges,
-        &mut output,
-        stride,
-    );
-}
-
-fn run_direct_smooth_case<T: ReconSample>(
-    backend: SimdBackend,
-    input: &mut FuzzInput<'_>,
-    bit_depth: BitDepth,
-) {
-    let Some(size) = rect_size_from_input(input) else {
-        return;
-    };
-    let selector = input.byte();
-    let Some(left) = samples_from_input::<T>(input, size.height() + 1, bit_depth) else {
-        return;
-    };
-    let Some(above) = samples_from_input::<T>(input, size.width() + 1, bit_depth) else {
-        return;
-    };
-    let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
-        return;
-    };
-    let left_len = maybe_short_len(size.height() + 1, selector & 0b0000_0001 != 0);
-    let above_len = maybe_short_len(size.width() + 1, selector & 0b0000_0010 != 0);
-    let stride = output_stride(input, size.width());
-    let mode = smooth_mode(selector);
-    let edges = IntraSmoothEdges::new(&left[..left_len], &above[..above_len]);
-    let _ = predict_intra_smooth_rect_into_with(
-        backend,
-        bit_depth,
-        size,
-        mode,
-        edges,
-        &mut output,
-        stride,
-    );
-}
-
-fn run_direct_cardinal_case<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitDepth) {
-    let Some(size) = rect_size_from_input(input) else {
-        return;
-    };
-    let selector = input.byte();
-    let Some(left) = samples_from_input::<T>(input, size.height(), bit_depth) else {
-        return;
-    };
-    let Some(above) = samples_from_input::<T>(input, size.width(), bit_depth) else {
-        return;
-    };
-    let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
-        return;
-    };
-    let left_len = maybe_short_len(size.height(), selector & 0b0000_0001 != 0);
-    let above_len = maybe_short_len(size.width(), selector & 0b0000_0010 != 0);
-    let direction = cardinal_direction(selector);
-    let edges = directional_edges(selector, 2, &left[..left_len], &above[..above_len]);
-    let stride = output_stride(input, size.width());
-    let _ = predict_intra_cardinal_directional_rect_into(
-        bit_depth,
-        size,
-        direction,
-        edges,
-        &mut output,
-        stride,
-    );
-}
-
-fn run_direct_ibp_dc_case<T: ReconSample>(
-    backend: SimdBackend,
-    input: &mut FuzzInput<'_>,
-    bit_depth: BitDepth,
-) {
-    let Some(size) = rect_size_from_input(input) else {
-        return;
-    };
-    let selector = input.byte();
-    let Some(left) = samples_from_input::<T>(input, size.height(), bit_depth) else {
-        return;
-    };
-    let Some(above) = samples_from_input::<T>(input, size.width(), bit_depth) else {
-        return;
-    };
-    let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
-        return;
-    };
-    let left_len = maybe_short_len(size.height(), selector & 0b0000_0001 != 0);
-    let above_len = maybe_short_len(size.width(), selector & 0b0000_0010 != 0);
-    let edges = dc_edges(selector, &left[..left_len], &above[..above_len]);
-    let stride = output_stride(input, size.width());
-    let _ =
-        predict_intra_ibp_dc_rect_into_with(backend, bit_depth, size, edges, &mut output, stride);
-}
-
-fn run_direct_directional_angle_case<T: ReconSample>(
-    backend: SimdBackend,
-    input: &mut FuzzInput<'_>,
-    bit_depth: BitDepth,
-) {
-    let Some(size) = rect_size_from_input(input) else {
-        return;
-    };
-    let selector = input.byte();
-    let edge_len = size.width() + size.height();
-    let Some(mut left) = samples_from_input::<T>(input, edge_len, bit_depth) else {
-        return;
-    };
-    let Some(mut above) = samples_from_input::<T>(input, edge_len, bit_depth) else {
-        return;
-    };
-    let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
-        return;
-    };
-    if selector & 0b0100_0000 != 0 {
-        if let Some(invalid) = invalid_sample::<T>(bit_depth) {
-            if selector & 0b0000_0001 == 0 {
-                left[edge_len - 1] = invalid;
-            } else {
-                above[edge_len - 1] = invalid;
-            }
-        }
-    }
-    let left_len = maybe_short_len(edge_len, selector & 0b0000_0010 != 0);
-    let above_len = maybe_short_len(edge_len, selector & 0b0000_0100 != 0);
-    let edges = directional_edges(selector, 3, &left[..left_len], &above[..above_len]);
-    let stride = output_stride(input, size.width());
-    let angle = directional_angle(selector);
-    let _ = predict_intra_directional_angle_rect_into_with(
-        backend,
-        bit_depth,
-        size,
-        angle,
-        edges,
-        &mut output,
-        stride,
-    );
-}
-
-fn run_direct_middle_directional_angle_case<T: ReconSample>(
-    backend: SimdBackend,
-    input: &mut FuzzInput<'_>,
-    bit_depth: BitDepth,
-) {
-    let Some(size) = rect_size_from_input(input) else {
-        return;
-    };
-    let selector = input.byte();
-    let p_angle_selector = input.byte();
-    let left_edge_len = size.height() + 1;
-    let above_edge_len = size.width() + 1;
-    let Some(mut left) = samples_from_input::<T>(input, left_edge_len, bit_depth) else {
-        return;
-    };
-    let Some(mut above) = samples_from_input::<T>(input, above_edge_len, bit_depth) else {
-        return;
-    };
-    let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
-        return;
-    };
-    if selector & 0b0100_0000 != 0 {
-        if let Some(invalid) = invalid_sample::<T>(bit_depth) {
-            if selector & 0b0000_0001 == 0 {
-                left[0] = invalid;
-            } else {
-                above[0] = invalid;
-            }
-        }
-    }
-    let left_len = maybe_short_len(left_edge_len, selector & 0b0000_0010 != 0);
-    let above_len = maybe_short_len(above_edge_len, selector & 0b0000_0100 != 0);
-    let edges = middle_directional_angle_edges(selector, &left[..left_len], &above[..above_len]);
-    let stride = output_stride(input, size.width());
-    let angle = middle_directional_angle(p_angle_selector);
-    let _ = predict_intra_middle_directional_angle_rect_into_with(
-        backend,
-        bit_depth,
-        size,
-        angle,
-        edges,
-        &mut output,
-        stride,
-    );
-}
-
-fn run_interior_workspace_case<T: ReconSample>(
-    backend: SimdBackend,
-    input: &mut FuzzInput<'_>,
-    bit_depth: BitDepth,
-) {
-    let Some(size) = rect_size_from_input(input) else {
-        return;
-    };
-    let edge_len = size.width() + size.height();
-    let width = edge_len + 2;
-    let height = edge_len + 2;
-    let Some(mut workspace) =
-        workspace_from_dimensions::<T>(input, bit_depth, PixelFormat::Yuv444, width, height)
-    else {
-        return;
-    };
-    let Some(rect) = PlaneRect::new(0, 0, width, height).ok() else {
-        return;
-    };
-    let Some(samples) = samples_from_input::<T>(input, width * height, bit_depth) else {
-        return;
-    };
-    let _ = workspace.write_rect_with(backend, PlaneId::Y, rect, &samples, width);
-    if let Ok(edges) = workspace.intra_dc_edges_for_rect(PlaneId::Y, 1, 1, size) {
-        let dc = IntraDcEdges::new(edges.left_samples(), edges.above_samples());
-        let _ = predict_intra_dc_rect_value(bit_depth, size, dc);
-    }
-    predict_workspace_dc(backend, &mut workspace, PlaneId::Y, (1, 1), size, bit_depth);
-    predict_workspace_dc(backend, &mut workspace, PlaneId::U, (1, 1), size, bit_depth);
-    let _ = workspace.freeze();
-}
-
-fn run_random_workspace_case<T: ReconSample>(
-    backend: SimdBackend,
-    input: &mut FuzzInput<'_>,
-    bit_depth: BitDepth,
-) {
-    let pixel_format = pixel_format_from_input(input);
-    let width = 1 + usize::from(input.byte()) % MAX_WORKSPACE_SIDE;
-    let height = 1 + usize::from(input.byte()) % MAX_WORKSPACE_SIDE;
-    let Some(mut workspace) =
-        workspace_from_dimensions::<T>(input, bit_depth, pixel_format, width, height)
-    else {
-        return;
-    };
-    let Some(size) = rect_size_from_input(input) else {
-        return;
-    };
-    let plane = plane_from_input(input);
-    let x = usize::from(input.byte()) % (width + 4);
-    let y = usize::from(input.byte()) % (height + 4);
-    let Some(rect) = PlaneRect::new(x, y, size.width(), size.height()).ok() else {
-        return;
-    };
-    let Some(fill) = sample_from_input::<T>(input, bit_depth) else {
-        return;
-    };
-    let _ = workspace.fill_rect(plane, rect, fill);
-    let source_stride = output_stride(input, size.width());
-    let source_len = row_strided_len(size, source_stride);
-    let Some(source) = samples_from_input::<T>(input, source_len, bit_depth) else {
-        return;
-    };
-    let _ = workspace.write_rect_with(backend, plane, rect, &source, source_stride);
-    predict_workspace_dc(backend, &mut workspace, plane, (x, y), size, bit_depth);
-    let _ = workspace.rect_rows(plane, rect).map(|rows| {
-        let _: usize = rows.map(<[T]>::len).sum();
-    });
-    let _ = workspace.samples(plane).map(<[T]>::len);
-    let _ = workspace.freeze();
-}
-
-/// The decoder's DC-family path: the workspace edges of the block, each DC kernel into scratch, then the block write.
-fn predict_workspace_dc<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    plane: PlaneId,
-    (x, y): (usize, usize),
-    size: IntraRectBlockSize,
-    bit_depth: BitDepth,
-) {
-    let Ok(edges) = workspace.intra_dc_edges_for_rect(plane, x, y, size) else {
-        return;
-    };
-    let mut out = vec![T::default(); size.sample_count()];
-    let dc_edges = IntraDcEdges::new(edges.left_samples(), edges.above_samples());
-    let stride = size.width();
-    let mut run = |predict: &dyn Fn(&mut [T]) -> splot_recon::Result<()>| {
-        if predict(&mut out).is_ok() {
-            let _ = workspace.write_rect_block_with(backend, plane, x, y, size, &out);
-        }
-    };
-    run(&|o| predict_intra_dc_rect_into(bit_depth, size, dc_edges, o, stride));
-    run(&|o| predict_intra_dc_subsampled_rect_into(bit_depth, size, dc_edges, o, stride));
-    run(&|o| predict_intra_ibp_dc_rect_into_with(backend, bit_depth, size, dc_edges, o, stride));
-}
-
-fn workspace_from_dimensions<T: ReconSample>(
-    input: &mut FuzzInput<'_>,
-    bit_depth: BitDepth,
-    pixel_format: PixelFormat,
-    width: usize,
-    height: usize,
-) -> Option<CurrentFrameWorkspace<T>> {
-    let coded = PlaneSize::new(width, height).ok()?;
-    let visible = PlaneRect::new(0, 0, width, height).ok()?;
-    let info = DecodedFrameInfo::new(
-        OutputIndex::new(u64::from(input.byte())),
-        bit_depth,
-        pixel_format,
-        coded,
-        visible,
-    )
-    .ok()?;
-    let fill = sample_from_input::<T>(input, bit_depth)?;
-    CurrentFrameWorkspace::new(info, fill).ok()
-}
-
-fn rect_size_from_input(input: &mut FuzzInput<'_>) -> Option<IntraRectBlockSize> {
-    let log2_width = MIN_BLOCK_LOG2 + input.byte() % BLOCK_LOG2_SPAN;
-    let log2_height = MIN_BLOCK_LOG2 + input.byte() % BLOCK_LOG2_SPAN;
-    IntraRectBlockSize::new(log2_width, log2_height).ok()
-}
-
-fn square_size_from_input(input: &mut FuzzInput<'_>) -> Option<IntraRectBlockSize> {
-    let log2_size = MIN_BLOCK_LOG2 + input.byte() % BLOCK_LOG2_SPAN;
-    IntraRectBlockSize::new(log2_size, log2_size).ok()
-}
-
-fn dc_edges<'a, T: ReconSample>(
-    selector: u8,
-    left: &'a [T],
-    above: &'a [T],
-) -> IntraDcEdges<'a, T> {
-    match selector & 0b0000_0011 {
-        0 => IntraDcEdges::none(),
-        1 => IntraDcEdges::left(left),
-        2 => IntraDcEdges::above(above),
-        _ => IntraDcEdges::both(left, above),
-    }
-}
-
-fn directional_edges<'a, T: ReconSample>(
-    selector: u8,
-    shift: u8,
-    left: &'a [T],
-    above: &'a [T],
-) -> IntraDirectionalAngleEdges<'a, T> {
-    match (selector >> shift) & 0b0000_0011 {
-        0 => IntraDirectionalAngleEdges::new(None, None),
-        1 => IntraDirectionalAngleEdges::left(left),
-        2 => IntraDirectionalAngleEdges::above(above),
-        _ => IntraDirectionalAngleEdges::both(left, above),
-    }
-}
-
-fn middle_directional_angle_edges<'a, T: ReconSample>(
-    selector: u8,
-    left: &'a [T],
-    above: &'a [T],
-) -> IntraMiddleDirectionalAngleEdges<'a, T> {
-    match (selector >> 3) & 0b0000_0011 {
-        0 => IntraMiddleDirectionalAngleEdges::new(None, None),
-        1 => IntraMiddleDirectionalAngleEdges::new(Some(left), None),
-        2 => IntraMiddleDirectionalAngleEdges::new(None, Some(above)),
-        _ => IntraMiddleDirectionalAngleEdges::both(left, above),
-    }
-}
-
-fn output_buffer<T: ReconSample>(
-    input: &mut FuzzInput<'_>,
-    size: IntraRectBlockSize,
-    bit_depth: BitDepth,
-) -> Option<Vec<T>> {
-    let stride = size.width() + usize::from(input.byte()) % (MAX_STRIDE_PADDING + 1);
-    let required = row_strided_len(size, stride);
-    samples_from_input(input, required, bit_depth)
-}
-
-fn row_strided_len(size: IntraRectBlockSize, stride: usize) -> usize {
-    (size.height() - 1) * stride + size.width()
-}
-
-fn output_stride(input: &mut FuzzInput<'_>, width: usize) -> usize {
-    if input.byte() & 0b0000_0001 == 0 {
-        width + usize::from(input.byte()) % (MAX_STRIDE_PADDING + 1)
+    sz: IntraRectBlockSize,
+    bd: BitDepth,
+) -> Option<(Vec<T>, usize)> {
+    let stride = sz.width() + input.bounded(8);
+    let buf = samples::<T>(input, (sz.height() - 1) * stride + sz.width(), bd)?;
+    let cs = if input.byte() & 1 == 0 {
+        sz.width() + input.bounded(8)
     } else {
-        width.saturating_sub(1)
-    }
+        sz.width().saturating_sub(1)
+    };
+    Some((buf, cs))
 }
-
-fn samples_from_input<T: ReconSample>(
-    input: &mut FuzzInput<'_>,
-    len: usize,
-    bit_depth: BitDepth,
-) -> Option<Vec<T>> {
-    let mut samples = Vec::new();
-    samples.try_reserve_exact(len).ok()?;
-    for _ in 0..len {
-        samples.push(sample_from_input::<T>(input, bit_depth)?);
-    }
-    Some(samples)
-}
-
-fn invalid_sample<T: ReconSample>(bit_depth: BitDepth) -> Option<T> {
-    bit_depth
-        .max_sample()
-        .checked_add(1)
-        .and_then(|value| T::try_from_u16(value).ok())
-}
-
-fn maybe_short_len(expected: usize, shorten: bool) -> usize {
+fn trim<T>(s: &[T], shorten: bool) -> &[T] {
     if shorten {
-        expected.saturating_sub(1)
+        &s[..s.len().saturating_sub(1)]
     } else {
-        expected
+        s
     }
 }
 
-const fn smooth_mode(selector: u8) -> IntraSmoothMode {
-    match selector % 3 {
-        0 => IntraSmoothMode::Smooth,
-        1 => IntraSmoothMode::SmoothVertical,
-        _ => IntraSmoothMode::SmoothHorizontal,
+fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitDepth) {
+    for _ in 0..input.range1(8) {
+        let op = input.byte() % 9;
+        if op >= 7 {
+            run_workspace::<T>(be, input, bd, op == 7);
+            continue;
+        }
+        let Some(sz) = rect_size(input) else { continue };
+        let sel = input.byte();
+        let (ll, al) = match op {
+            2 | 6 => (sz.height() + 1, sz.width() + 1),
+            5 => (sz.width() + sz.height(), sz.width() + sz.height()),
+            _ => (sz.height(), sz.width()),
+        };
+        let (Some(mut l), Some(mut a), Some((mut out, s))) = (
+            samples::<T>(input, ll, bd),
+            samples::<T>(input, al, bd),
+            out_buf::<T>(input, sz, bd),
+        ) else {
+            continue;
+        };
+        if op >= 5
+            && sel & 0x40 != 0
+            && let Some(bad) = bd
+                .max_sample()
+                .checked_add(1)
+                .and_then(|v| T::try_from_u16(v).ok())
+        {
+            let idx = if op == 5 { ll - 1 } else { 0 };
+            if sel & 1 == 0 {
+                l[idx] = bad;
+            } else {
+                a[idx] = bad;
+            }
+        }
+        let (ls, as_) = (trim(&l, sel & 2 != 0), trim(&a, sel & 4 != 0));
+        let dc = IntraDcEdges::new((sel & 1 != 0).then_some(ls), (sel & 2 != 0).then_some(as_));
+        let dir = IntraDirectionalAngleEdges::new(
+            (sel & 8 != 0).then_some(ls),
+            (sel & 16 != 0).then_some(as_),
+        );
+        match op {
+            0 => {
+                let _ = predict_intra_dc_rect_value(bd, sz, dc);
+                let _ = predict_intra_dc_rect_into(bd, sz, dc, &mut out, s);
+                let _ = predict_intra_dc_subsampled_rect_value(bd, sz, dc);
+                let _ = predict_intra_dc_subsampled_rect_into(bd, sz, dc, &mut out, s);
+            }
+            1 => {
+                if let Some(tl) = sample::<T>(input, bd) {
+                    let _ = predict_intra_paeth_rect_into_with(
+                        be,
+                        KernelSelection::default(),
+                        bd,
+                        sz,
+                        IntraPaethEdges::new(ls, as_, tl),
+                        &mut out,
+                        s,
+                    );
+                }
+            }
+            2 => {
+                let m = [
+                    IntraSmoothMode::Smooth,
+                    IntraSmoothMode::SmoothVertical,
+                    IntraSmoothMode::SmoothHorizontal,
+                ][usize::from(sel % 3)];
+                let _ = predict_intra_smooth_rect_into_with(
+                    be,
+                    bd,
+                    sz,
+                    m,
+                    IntraSmoothEdges::new(ls, as_),
+                    &mut out,
+                    s,
+                );
+            }
+            3 => {
+                let d = if sel & 0x80 == 0 {
+                    IntraCardinalDirection::Vertical
+                } else {
+                    IntraCardinalDirection::Horizontal
+                };
+                let _ = predict_intra_cardinal_directional_rect_into(bd, sz, d, dir, &mut out, s);
+            }
+            4 => {
+                let _ = predict_intra_ibp_dc_rect_into_with(be, bd, sz, dc, &mut out, s);
+            }
+            5 => {
+                let ang = [
+                    IntraDirectionalAngle::D45,
+                    IntraDirectionalAngle::D67,
+                    IntraDirectionalAngle::D203,
+                ][usize::from(sel % 3)];
+                let _ = predict_intra_directional_angle_rect_into_with(
+                    be, bd, sz, ang, dir, &mut out, s,
+                );
+            }
+            _ => {
+                let ang = [
+                    IntraMiddleDirectionalAngle::D113,
+                    IntraMiddleDirectionalAngle::D135,
+                    IntraMiddleDirectionalAngle::D157,
+                ][usize::from(input.byte() % 3)];
+                let e = IntraMiddleDirectionalAngleEdges::new(
+                    (sel & 8 != 0).then_some(ls),
+                    (sel & 16 != 0).then_some(as_),
+                );
+                let _ = predict_intra_middle_directional_angle_rect_into_with(
+                    be, bd, sz, ang, e, &mut out, s,
+                );
+            }
+        }
     }
 }
 
-const fn cardinal_direction(selector: u8) -> IntraCardinalDirection {
-    if selector & 0b1000_0000 == 0 {
-        IntraCardinalDirection::Vertical
+fn predict_ws_dc<T: ReconSample>(
+    be: SimdBackend,
+    ws: &mut CurrentFrameWorkspace<T>,
+    p: PlaneId,
+    (x, y): (usize, usize),
+    sz: IntraRectBlockSize,
+    bd: BitDepth,
+) {
+    let Ok(edges) = ws.intra_dc_edges_for_rect(p, x, y, sz) else {
+        return;
+    };
+    let (mut out, dc, w) = (
+        vec![T::default(); sz.sample_count()],
+        IntraDcEdges::new(edges.left_samples(), edges.above_samples()),
+        sz.width(),
+    );
+    let _ = predict_intra_dc_rect_value(bd, sz, dc);
+    for k in 0..3 {
+        let res = match k {
+            0 => predict_intra_dc_rect_into(bd, sz, dc, &mut out, w),
+            1 => predict_intra_dc_subsampled_rect_into(bd, sz, dc, &mut out, w),
+            _ => predict_intra_ibp_dc_rect_into_with(be, bd, sz, dc, &mut out, w),
+        };
+        if res.is_ok() {
+            let _ = ws.write_rect_block_with(be, p, x, y, sz, &out);
+        }
+    }
+}
+
+fn run_workspace<T: ReconSample>(
+    be: SimdBackend,
+    input: &mut FuzzInput<'_>,
+    bd: BitDepth,
+    interior: bool,
+) {
+    let Some(sz) = rect_size(input) else { return };
+    let (pf, w, h) = if interior {
+        let s = sz.width() + sz.height() + 2;
+        (PixelFormat::Yuv444, s, s)
     } else {
-        IntraCardinalDirection::Horizontal
+        (
+            pixel_format(input.byte()),
+            input.range1(80),
+            input.range1(80),
+        )
+    };
+    let Ok(info) = PlaneSize::new(w, h).and_then(|ps| {
+        PlaneRect::new(0, 0, w, h).and_then(|pr| {
+            DecodedFrameInfo::new(OutputIndex::new(u64::from(input.byte())), bd, pf, ps, pr)
+        })
+    }) else {
+        return;
+    };
+    let Some(fill) = sample::<T>(input, bd) else {
+        return;
+    };
+    let Ok(mut ws) = CurrentFrameWorkspace::new(info, fill) else {
+        return;
+    };
+    if interior {
+        if let (Ok(r), Some(src)) = (PlaneRect::new(0, 0, w, h), samples::<T>(input, w * h, bd)) {
+            let _ = ws.write_rect_with(be, PlaneId::Y, r, &src, w);
+        }
+        predict_ws_dc(be, &mut ws, PlaneId::Y, (1, 1), sz, bd);
+        predict_ws_dc(be, &mut ws, PlaneId::U, (1, 1), sz, bd);
+    } else {
+        let p = [PlaneId::Y, PlaneId::U, PlaneId::V][usize::from(input.byte() % 3)];
+        let (x, y) = (
+            usize::from(input.byte()) % (w + 4),
+            usize::from(input.byte()) % (h + 4),
+        );
+        if let Ok(rect) = PlaneRect::new(x, y, sz.width(), sz.height()) {
+            let _ = ws.fill_rect(p, rect, fill);
+            if let Some((src, stride)) = out_buf::<T>(input, sz, bd) {
+                let _ = ws.write_rect_with(be, p, rect, &src, stride);
+            }
+            predict_ws_dc(be, &mut ws, p, (x, y), sz, bd);
+            let _ = ws
+                .rect_rows(p, rect)
+                .map(|r| r.map(<[T]>::len).sum::<usize>());
+            let _ = ws.samples(p).map(<[T]>::len);
+        }
     }
-}
-
-const fn directional_angle(selector: u8) -> IntraDirectionalAngle {
-    match selector % 3 {
-        0 => IntraDirectionalAngle::D45,
-        1 => IntraDirectionalAngle::D67,
-        _ => IntraDirectionalAngle::D203,
-    }
-}
-
-const fn middle_directional_angle(selector: u8) -> IntraMiddleDirectionalAngle {
-    match selector % 3 {
-        0 => IntraMiddleDirectionalAngle::D113,
-        1 => IntraMiddleDirectionalAngle::D135,
-        _ => IntraMiddleDirectionalAngle::D157,
-    }
-}
-
-fn pixel_format_from_input(input: &mut FuzzInput<'_>) -> PixelFormat {
-    match input.byte() % 4 {
-        0 => PixelFormat::Monochrome,
-        1 => PixelFormat::Yuv420,
-        2 => PixelFormat::Yuv422,
-        _ => PixelFormat::Yuv444,
-    }
-}
-
-fn plane_from_input(input: &mut FuzzInput<'_>) -> PlaneId {
-    match input.byte() % 3 {
-        0 => PlaneId::Y,
-        1 => PlaneId::U,
-        _ => PlaneId::V,
-    }
+    let _ = ws.freeze();
 }

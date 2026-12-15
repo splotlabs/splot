@@ -115,13 +115,19 @@ use crate::error::{Error, Result, SymbolCdfErrorKind, SymbolDecoderErrorKind};
 use crate::span::{BitOffset, ByteOffset};
 use crate::tables::conversion::PARA_ADJUSTMENT_LIST;
 
-pub(crate) const CDF_PROB_SCALE: u32 = 1 << 15;
-pub(crate) const CDF_PROB_MAX: i32 = (1 << 15) - 1;
-pub(crate) const EC_PROB_SHIFT: u32 = 7;
-pub(crate) const SYMBOL_RANGE_INIT: u32 = 1 << 15;
+#[doc(hidden)]
+pub const CDF_PROB_SCALE: u32 = 1 << 15;
+#[doc(hidden)]
+pub const CDF_PROB_MAX: i32 = (1 << 15) - 1;
+#[doc(hidden)]
+pub const EC_PROB_SHIFT: u32 = 7;
+#[doc(hidden)]
+pub const SYMBOL_RANGE_INIT: u32 = 1 << 15;
 pub(crate) const MIN_SYMBOLS: usize = 2;
-pub(crate) const MAX_SYMBOLS: usize = 8;
-pub(crate) const MAX_LITERAL_BITS: u32 = 32;
+#[doc(hidden)]
+pub const MAX_SYMBOLS: usize = 8;
+#[doc(hidden)]
+pub const MAX_LITERAL_BITS: u32 = 32;
 pub(crate) const MAX_CDF_COUNT: i32 = 32;
 /// A const copy of the static table, so per-arity reads fold to immediates in the crates that instantiate the generic decode.
 const PROB_INC_U32: [[u32; 8]; 7] = [
@@ -134,7 +140,8 @@ const PROB_INC_U32: [[u32; 8]; 7] = [
     [14, 12, 10, 8, 6, 4, 2, 0],
 ];
 
-pub(crate) trait CdfStorage: Copy {
+#[doc(hidden)]
+pub trait CdfStorage: Copy {
     fn to_i32(self) -> i32;
     fn to_u32(self) -> u32 {
         self.to_i32() as u32
@@ -326,12 +333,14 @@ const fn adaptation_rates(n_term: i32) -> [u8; RATE_STATES] {
 }
 
 /// The rate bits of an [`adaptation_rates`] entry; a 64-bit shift by the whole entry shifts by its rate.
-pub(crate) const RATE_BITS: u32 = 63;
+#[doc(hidden)]
+pub const RATE_BITS: u32 = 63;
 
 /// The state after a § 8.2.6 use of a row with rate entry `rate`.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-pub(crate) const fn counted(state: u16, rate: u32) -> u16 {
+#[doc(hidden)]
+pub const fn counted(state: u16, rate: u32) -> u16 {
     state.wrapping_add((rate & !RATE_BITS) as u16)
 }
 
@@ -517,7 +526,8 @@ fn adapt_lanes<const N: usize>(
 /// The [`adaptation_rates`] entry of a trusted `N`-ary row's state (§ 8.2.6), masked into the table.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-pub(crate) fn trusted_rate<const N: usize>(state: u16) -> u32 {
+#[doc(hidden)]
+pub fn trusted_rate<const N: usize>(state: u16) -> u32 {
     u32::from(arity_rates::<N>()[usize::from(state) & (RATE_STATES - 1)])
 }
 
@@ -1630,16 +1640,18 @@ fn offset_for_bit(base: ByteOffset, bit_position: u64) -> (ByteOffset, BitOffset
 
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(any(test, feature = "bitstream-writer")), allow(dead_code))]
-pub(crate) struct CdfShape {
-    pub(crate) n: usize,
-    pub(crate) rate_index: usize,
-    pub(crate) count: i32,
+#[doc(hidden)]
+pub struct CdfShape {
+    pub n: usize,
+    pub rate_index: usize,
+    pub count: i32,
 }
 
 /// Extracts the row shape with only the checks indexing safety requires (see [`CdfValidationMode::Trusted`]): the length bound that keeps every row and `PROB_INC` access in range, and the adaptation-rate bound that keeps the `PARA_ADJUSTMENT_LIST` lookup in range.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-pub(crate) fn trusted_cdf_shape<T: CdfStorage>(
+#[doc(hidden)]
+pub fn trusted_cdf_shape<T: CdfStorage>(
     cdf: &[T],
 ) -> core::result::Result<CdfShape, SymbolCdfErrorKind> {
     let len = cdf.len();
@@ -1666,7 +1678,8 @@ pub(crate) fn trusted_cdf_shape<T: CdfStorage>(
     })
 }
 
-pub(crate) fn validate_cdf_shape<T: CdfStorage>(
+#[doc(hidden)]
+pub fn validate_cdf_shape<T: CdfStorage>(
     cdf: &[T],
 ) -> core::result::Result<CdfShape, SymbolCdfErrorKind> {
     let len = cdf.len();
@@ -1745,7 +1758,8 @@ fn mask_for_bits(bits: u32) -> u64 {
 #[cfg(any(test, feature = "bitstream-writer"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-pub(crate) fn update_cdf<T: CdfStorage>(cdf: &mut [T], shape: CdfShape, symbol: usize) {
+#[doc(hidden)]
+pub fn update_cdf<T: CdfStorage>(cdf: &mut [T], shape: CdfShape, symbol: usize) {
     let CdfShape {
         n,
         rate_index,

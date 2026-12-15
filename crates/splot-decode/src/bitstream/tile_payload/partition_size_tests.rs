@@ -2,163 +2,55 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use PartitionType as P;
 
-const BLOCK_4X4: usize = 0;
-const BLOCK_4X8: usize = 1;
-const BLOCK_8X4: usize = 2;
-const BLOCK_8X16: usize = 4;
-const BLOCK_16X8: usize = 5;
-const BLOCK_16X16: usize = 6;
-const BLOCK_16X32: usize = 7;
-const BLOCK_32X16: usize = 8;
-const BLOCK_32X32: usize = 9;
-const BLOCK_64X64: usize = 12;
-const BLOCK_128X128: usize = 15;
-const BLOCK_256X256: usize = 18;
-const BLOCK_4X16: usize = 19;
-const BLOCK_16X4: usize = 20;
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
 
-fn block(index: usize) -> BlockSize {
-    BlockSize::new(index).unwrap()
-}
-
-fn valid_index(result: Option<BlockSize>) -> Option<usize> {
-    result.map(BlockSize::index)
-}
-
-#[test]
-fn partition_none_is_identity_for_valid_block_sizes() {
-    for index in 0..BLOCK_SIZES {
-        let result = partition_subsize(PartitionType::None, block(index));
-        assert_eq!(valid_index(result), Some(index));
-    }
-}
-
-#[test]
-fn partition_subsize_preserves_valid_and_invalid_entries() {
-    assert_eq!(
-        valid_index(partition_subsize(PartitionType::Horz, block(BLOCK_4X8))),
-        Some(BLOCK_4X4)
-    );
-    assert_eq!(
-        valid_index(partition_subsize(PartitionType::Vert, block(BLOCK_8X4))),
-        Some(BLOCK_4X4)
-    );
-    assert_eq!(
-        valid_index(partition_subsize(
-            PartitionType::Split,
-            block(BLOCK_128X128)
-        )),
-        Some(BLOCK_64X64)
-    );
-    assert_eq!(
-        valid_index(partition_subsize(
-            PartitionType::Split,
-            block(BLOCK_256X256)
-        )),
-        Some(BLOCK_128X128)
-    );
-    assert_eq!(
-        partition_subsize(PartitionType::Horz, block(BLOCK_4X4)),
-        None
-    );
-    assert_eq!(
-        partition_subsize(PartitionType::Vert, block(BLOCK_4X8)),
-        None
-    );
-}
-
-#[test]
-fn extended_partition_subsizes_match_table_entries() {
-    assert_eq!(
-        valid_index(partition_subsize(PartitionType::Horz3, block(BLOCK_8X16))),
-        Some(BLOCK_8X4)
-    );
-    assert_eq!(
-        valid_index(partition_subsize(PartitionType::Vert3, block(BLOCK_16X8))),
-        Some(BLOCK_4X8)
-    );
-    assert_eq!(
-        valid_index(partition_subsize(PartitionType::Horz4A, block(BLOCK_16X32))),
-        Some(BLOCK_16X4)
-    );
-    assert_eq!(
-        valid_index(partition_subsize(PartitionType::Horz4B, block(BLOCK_16X32))),
-        Some(BLOCK_16X4)
-    );
-    assert_eq!(
-        valid_index(partition_subsize(PartitionType::Vert4A, block(BLOCK_32X16))),
-        Some(BLOCK_4X16)
-    );
-    assert_eq!(
-        valid_index(partition_subsize(PartitionType::Vert4B, block(BLOCK_32X16))),
-        Some(BLOCK_4X16)
-    );
-}
-
-#[test]
-fn horizontal_partition_midsize_preserves_valid_and_invalid_entries() {
-    assert_eq!(
-        valid_index(h_partition_midsize(block(BLOCK_8X16))),
-        Some(BLOCK_4X8)
-    );
-    assert_eq!(
-        valid_index(h_partition_midsize(block(BLOCK_64X64))),
-        Some(BLOCK_32X32)
-    );
-    assert_eq!(h_partition_midsize(block(BLOCK_4X4)), None);
-}
-
-#[test]
-fn block_size_constructor_rejects_invalid_sentinel_and_large_values() {
-    assert_eq!(
-        BlockSize::new(BLOCK_SIZES).unwrap_err(),
-        PartitionSizeError::BlockSizeOutOfRange {
-            table: "bSize",
-            b_size: BLOCK_SIZES,
-            max_exclusive: BLOCK_SIZES,
-        }
-    );
-    assert_eq!(
-        BlockSize::new(usize::MAX).unwrap_err(),
-        PartitionSizeError::BlockSizeOutOfRange {
-            table: "bSize",
-            b_size: usize::MAX,
-            max_exclusive: BLOCK_SIZES,
-        }
-    );
+fn blk(i: usize) -> BlockSize {
+    BlockSize::new(i).unwrap()
 }
 
 #[test]
 fn block_geometry_helpers_use_generated_tables() {
-    assert_eq!(block(BLOCK_4X4).num_4x4_wide(), 1);
-    assert_eq!(block(BLOCK_4X4).num_4x4_high(), 1);
-    assert_eq!(block(BLOCK_32X32).width_samples(), 32);
-    assert_eq!(block(BLOCK_32X32).height_samples(), 32);
-    assert_eq!(block(BLOCK_16X32).mi_width_log2(), 2);
-    assert_eq!(block(BLOCK_16X32).mi_height_log2(), 3);
-    assert_eq!(
-        BlockSize::from_4x4_dimensions(8, 8),
-        Some(block(BLOCK_32X32))
-    );
-    assert_eq!(BlockSize::from_4x4_dimensions(32, 8), None);
-}
-
-#[test]
-fn from_4x4_dimensions_matches_a_table_search() {
-    for width in 0..=130 {
-        for height in 0..=130 {
-            let searched = (0..29)
-                .map(block)
-                .find(|size| size.num_4x4_wide() == width && size.num_4x4_high() == height);
-            assert_eq!(BlockSize::from_4x4_dimensions(width, height), searched);
-        }
+    eqs! {
+        (blk(0).num_4x4_wide(), blk(0).num_4x4_high()) => (1, 1);
+        (blk(9).width_samples(), blk(9).height_samples()) => (32, 32);
+        (blk(7).mi_width_log2(), blk(7).mi_height_log2()) => (2, 3);
+        BlockSize::from_4x4_dimensions(8, 8) => Some(blk(9));
+        BlockSize::from_4x4_dimensions(32, 8) => None;
     }
 }
-
 #[test]
-fn every_partition_type_has_a_generated_table_row() {
-    for partition in PartitionType::ALL {
-        let _ = partition_subsize(partition, block(BLOCK_16X16));
+fn partition_subsize_midsize_bounds_and_dimension_lookup() {
+    #[rustfmt::skip]
+    const SUBS: [(P, usize, Option<usize>); 12] = [
+        (P::Horz, 1, Some(0)), (P::Vert, 2, Some(0)), (P::Split, 15, Some(12)),
+        (P::Split, 18, Some(15)), (P::Horz, 0, None), (P::Vert, 1, None),
+        (P::Horz3, 4, Some(2)), (P::Vert3, 5, Some(1)), (P::Horz4A, 7, Some(20)),
+        (P::Horz4B, 7, Some(20)), (P::Vert4A, 8, Some(19)), (P::Vert4B, 8, Some(19)),
+    ];
+    let idx = |r: Option<BlockSize>| r.map(BlockSize::index);
+    for i in 0..BLOCK_SIZES {
+        eqs! { idx(partition_subsize(P::None, blk(i))) => Some(i); }
+    }
+    for (p, b, exp) in SUBS {
+        eqs! { idx(partition_subsize(p, blk(b))) => exp; }
+    }
+    for (b, exp) in [(4, Some(1)), (12, Some(9)), (0, None)] {
+        eqs! { idx(h_partition_midsize(blk(b))) => exp; }
+    }
+    for b_size in [BLOCK_SIZES, usize::MAX] {
+        eqs! { BlockSize::new(b_size).unwrap_err() => PartitionSizeError::BlockSizeOutOfRange { table: "bSize", b_size, max_exclusive: BLOCK_SIZES }; }
+    }
+    for p in P::ALL {
+        let _ = partition_subsize(p, blk(6));
+    }
+    for w in 0..=130 {
+        for h in 0..=130 {
+            let exp = (0..29)
+                .map(blk)
+                .find(|s| s.num_4x4_wide() == w && s.num_4x4_high() == h);
+            assert_eq!(BlockSize::from_4x4_dimensions(w, h), exp);
+        }
     }
 }

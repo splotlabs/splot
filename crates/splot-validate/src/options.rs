@@ -12,11 +12,10 @@ use splot_core::types::ExtendedLayerId;
 
 use crate::Diagnostic;
 
-/// Caller-declared external HLS objects (AV2 § 7.3.8): objects provided "through external means" rather than in-band in the bitstream.
+/// Caller-declared external HLS objects (AV2 § 7.3.8).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExternalHlsSet {
     sequence_header_ids: u16,
-    /// Bitmask of `ops_id` (`0..16`) per `obu_xlayer_id` (`0..32`) declared available externally (AV2 § 7.3.8.5).
     operating_point_sets: [u16; 32],
 }
 
@@ -26,7 +25,6 @@ impl ExternalHlsSet {
     pub fn new() -> Self {
         Self::default()
     }
-
     /// Declares that a sequence header with `seq_header_id` is available externally (AV2 § 7.3.8.6).
     #[must_use]
     pub fn with_sequence_header_id(mut self, seq_header_id: u32) -> Self {
@@ -35,17 +33,14 @@ impl ExternalHlsSet {
         }
         self
     }
-
     #[must_use]
     pub(crate) fn has_sequence_header(&self, seq_header_id: u32) -> bool {
         seq_header_id < MAX_SEQ_NUM && (self.sequence_header_ids & (1u16 << seq_header_id)) != 0
     }
-
     #[must_use]
     pub(crate) fn declares_any_sequence_header(&self) -> bool {
         self.sequence_header_ids != 0
     }
-
     /// Declares that an operating point set with `ops_id` for `obu_xlayer_id` is available externally (AV2 § 7.3.8.5).
     #[must_use]
     pub fn with_operating_point_set(mut self, obu_xlayer_id: u8, ops_id: u8) -> Self {
@@ -54,7 +49,6 @@ impl ExternalHlsSet {
         }
         self
     }
-
     #[must_use]
     pub(crate) fn has_operating_point_set(&self, obu_xlayer_id: u8, ops_id: u8) -> bool {
         obu_xlayer_id <= 31
@@ -84,14 +78,12 @@ impl ExternalHlsObjects {
     pub fn from_annex_b(bytes: &[u8]) -> Result<Self, ExternalHlsError> {
         crate::context::parse_external_hls(bytes)
     }
-
     /// Returns the sequence header keys in extended-layer and sequence-ID order.
     pub fn sequence_headers(
         &self,
     ) -> impl Iterator<Item = (ExtendedLayerId, SequenceHeaderId)> + '_ {
         self.sequences.keys().copied()
     }
-
     /// Returns the OPS keys in extended-layer and OPS-ID order.
     pub fn operating_point_sets(&self) -> impl Iterator<Item = (ExtendedLayerId, u8)> + '_ {
         self.operating_points.keys().copied()
@@ -157,35 +149,28 @@ impl ValidationOptions {
 mod tests {
     use super::*;
     #[test]
-    fn default_does_not_assume_external_hls() {
-        let options = ValidationOptions::default();
-        assert_eq!(options.external_hls, ExternalHlsMode::Disabled);
-    }
-    #[test]
-    fn external_hls_set_records_declared_ids() {
+    fn external_hls_set_and_default_options() {
+        assert_eq!(
+            ValidationOptions::default().external_hls,
+            ExternalHlsMode::Disabled
+        );
         let set = ExternalHlsSet::new()
             .with_sequence_header_id(3)
             .with_sequence_header_id(7);
-        assert!(set.has_sequence_header(3));
-        assert!(set.has_sequence_header(7));
-        assert!(!set.has_sequence_header(5));
-    }
-    #[test]
-    fn external_hls_set_ignores_out_of_range_ids() {
-        let set = ExternalHlsSet::new().with_sequence_header_id(MAX_SEQ_NUM);
-        assert!(!set.has_sequence_header(MAX_SEQ_NUM));
-        assert!(!set.declares_any_sequence_header());
-    }
-    #[test]
-    fn external_hls_set_records_operating_point_sets() {
-        let set = ExternalHlsSet::new()
+        assert!(
+            set.has_sequence_header(3) && set.has_sequence_header(7) && !set.has_sequence_header(5)
+        );
+        let oob = ExternalHlsSet::new().with_sequence_header_id(MAX_SEQ_NUM);
+        assert!(!oob.has_sequence_header(MAX_SEQ_NUM) && !oob.declares_any_sequence_header());
+        let ops = ExternalHlsSet::new()
             .with_operating_point_set(31, 5)
             .with_operating_point_set(2, 0);
-        assert!(set.has_operating_point_set(31, 5));
-        assert!(set.has_operating_point_set(2, 0));
-        assert!(!set.has_operating_point_set(31, 4));
-        assert!(!set.has_operating_point_set(3, 5));
-        let out_of_range = ExternalHlsSet::new().with_operating_point_set(32, 16);
-        assert!(!out_of_range.has_operating_point_set(32, 16));
+        assert!(ops.has_operating_point_set(31, 5) && ops.has_operating_point_set(2, 0));
+        assert!(!ops.has_operating_point_set(31, 4) && !ops.has_operating_point_set(3, 5));
+        assert!(
+            !ExternalHlsSet::new()
+                .with_operating_point_set(32, 16)
+                .has_operating_point_set(32, 16)
+        );
     }
 }

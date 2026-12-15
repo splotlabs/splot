@@ -3,84 +3,33 @@
 
 //! Operating-point-set (OPS) availability, semantics, and layer-dependency closure (§ 6.10).
 
-use std::collections::BTreeMap;
-
 use crate::headers::operating_point_set::{OperatingPointSet, OpsMlayerInfo, OpsMlayerSource};
 use crate::headers::sequence::{MLayerDependencyMap, TLayerDependencyMap};
 use crate::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
-
+use std::collections::BTreeMap;
 /// Maximum valid `ops_id` (`0..=15`).
 pub const MAX_OPS_ID: u8 = 15;
 /// Maximum valid operating point index (`0..=6`).
 pub const MAX_OP_INDEX: u8 = 6;
 /// Maximum inheritance hop count while resolving inherited operating-point masks.
 pub const MAX_INHERITANCE_DEPTH: usize = 16;
-
-/// Typed § 6.10 operating-point-set conformance violation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpsViolation {
-    /// Local OPS has non-zero `ops_reserved_2bits` (§ 6.10.2).
-    LocalReservedBits {
-        /// Extended layer carrying the local OPS.
-        xlayer_id: u8,
-        /// Non-zero reserved bits value.
-        bits: u8,
-    },
-    /// Global OPS signals reserved `ops_mlayer_info_idc == 3` (§ 6.10.2).
-    ReservedMlayerInfoIdc {
-        /// Identifier of the offending OPS.
-        ops_id: u8,
-    },
-    /// Declared `ops_data_size` disagrees with parsed payload bytes (§ 6.10.2).
-    PayloadSizeMismatch {
-        /// Identifier of the offending OPS.
-        ops_id: u8,
-        /// Operating-point payload index.
-        payload_index: u8,
-        /// Declared byte length.
-        declared: u32,
-        /// Parsed byte length.
-        computed: u32,
-    },
-    /// Non-zero `ops_ptl_reserved_2bits` (§ 6.10.4).
-    PtlReservedBits {
-        /// Identifier of the offending OPS.
-        ops_id: u8,
-        /// Operating-point payload index.
-        payload_index: u8,
-        /// Extended layer index within the payload.
-        xlayer_id: u8,
-        /// Non-zero reserved bits value.
-        bits: u8,
-    },
-    /// Inherited `ops_embedded_op_index` is out of range (§ 6.10.2).
-    InheritedOpIndexOutOfRange {
-        /// Identifier of the defining OPS.
-        ops_id: u8,
-        /// Operating-point payload index.
-        payload_index: u8,
-        /// Included extended layer id.
-        xlayer_id: u8,
-        /// Referenced `ops_embedded_ops_id`.
-        ref_ops_id: u8,
-        /// Referenced `ops_embedded_op_index`.
-        ref_op_index: u8,
-    },
+pub_enums! {
+    /// Typed § 6.10 operating-point-set conformance violation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OpsViolation {
+        LocalReservedBits { xlayer_id: u8, bits: u8 },
+        ReservedMlayerInfoIdc { ops_id: u8 },
+        PayloadSizeMismatch { ops_id: u8, payload_index: u8, declared: u32, computed: u32 },
+        PtlReservedBits { ops_id: u8, payload_index: u8, xlayer_id: u8, bits: u8 },
+        InheritedOpIndexOutOfRange { ops_id: u8, payload_index: u8, xlayer_id: u8, ref_ops_id: u8, ref_op_index: u8 },
+    }
 }
-
-/// One explicitly signalled `ops_mlayer_info()` entry of an active OPS (§ 5.11.5).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpsExplicitEntry {
-    /// Operating-point payload index (`opIndex`).
-    pub payload_index: u8,
-    /// Included extended layer (`xLId`).
-    pub xlayer_id: ExtendedLayerId,
-    /// `ops_mlayer_map` and per-layer `ops_tlayer_map`s.
-    pub info: OpsMlayerInfo,
+pub_structs! {
+    /// One explicitly signalled `ops_mlayer_info()` entry of an active OPS (§ 5.11.5).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct OpsExplicitEntry { pub payload_index: u8, pub xlayer_id: ExtendedLayerId, pub info: OpsMlayerInfo }
 }
-
 /// Collects all explicitly signalled `ops_mlayer_info()` entries of `ops`.
-#[must_use]
 pub fn ops_explicit_entries(ops: &OperatingPointSet) -> Vec<OpsExplicitEntry> {
     let mut entries = Vec::new();
     for payload in &ops.payloads {
@@ -96,8 +45,7 @@ pub fn ops_explicit_entries(ops: &OperatingPointSet) -> Vec<OpsExplicitEntry> {
     }
     entries
 }
-
-/// Validates locally checkable § 6.10 OPS semantics, invoking `on_violation` for each violation.
+/// Validates locally checkable § 6.10 OPS semantics.
 pub fn validate_ops_semantics(
     ops: &OperatingPointSet,
     self_limit_is_xlayer: bool,
@@ -138,7 +86,7 @@ pub fn validate_ops_semantics(
                 embedded_op_index,
             } = entry.mlayer
             {
-                let out_of_range = if embedded_ops_id == ops.ops_id {
+                let bad = if embedded_ops_id == ops.ops_id {
                     let limit = if self_limit_is_xlayer {
                         entry.xlayer_id.get()
                     } else {
@@ -148,7 +96,7 @@ pub fn validate_ops_semantics(
                 } else {
                     prior_ops_cnt(embedded_ops_id).is_some_and(|cnt| embedded_op_index >= cnt)
                 };
-                if out_of_range {
+                if bad {
                     on_violation(OpsViolation::InheritedOpIndexOutOfRange {
                         ops_id: ops.ops_id,
                         payload_index: payload.index,
@@ -161,7 +109,6 @@ pub fn validate_ops_semantics(
         }
     }
 }
-
 /// Active operating point set store implementing § 6.10.1 reset/update and generation tracking.
 #[derive(Debug, Clone)]
 pub struct OpsStore<T> {
@@ -170,7 +117,6 @@ pub struct OpsStore<T> {
     local_reset_generation: BTreeMap<ExtendedLayerId, u64>,
     targeted_reset_generation: BTreeMap<(ExtendedLayerId, u8), u64>,
 }
-
 impl<T> Default for OpsStore<T> {
     fn default() -> Self {
         Self {
@@ -181,7 +127,6 @@ impl<T> Default for OpsStore<T> {
         }
     }
 }
-
 impl<T> OpsStore<T> {
     /// Applies one § 6.10.1 reset/define operation for `(xlayer, ops_id)`.
     pub fn apply(
@@ -199,43 +144,33 @@ impl<T> OpsStore<T> {
                 *self.local_reset_generation.entry(xlayer).or_default() += 1;
                 self.by_xlayer.remove(&xlayer);
             }
-            if let Some(record) = record {
-                self.by_xlayer
-                    .entry(xlayer)
-                    .or_default()
-                    .insert(ops_id, record);
-            }
-        } else if let Some(record) = record {
+        }
+        if let Some(rec) = record {
             self.by_xlayer
                 .entry(xlayer)
                 .or_default()
-                .insert(ops_id, record);
-        } else {
+                .insert(ops_id, rec);
+        } else if !reset_flag {
             *self
                 .targeted_reset_generation
                 .entry((xlayer, ops_id))
                 .or_default() += 1;
-            let now_empty = self.by_xlayer.get_mut(&xlayer).is_some_and(|map| {
-                map.remove(&ops_id);
-                map.is_empty()
-            });
-            if now_empty {
+            if self.by_xlayer.get_mut(&xlayer).is_some_and(|m| {
+                m.remove(&ops_id);
+                m.is_empty()
+            }) {
                 self.by_xlayer.remove(&xlayer);
             }
         }
     }
-
     /// Clears all stored sets without advancing reset generations.
     pub fn clear(&mut self) {
         self.by_xlayer.clear();
     }
-
     /// Looks up the active record for `(xlayer, ops_id)`.
-    #[must_use]
     pub fn get(&self, xlayer: ExtendedLayerId, ops_id: u8) -> Option<&T> {
-        self.by_xlayer.get(&xlayer).and_then(|map| map.get(&ops_id))
+        self.by_xlayer.get(&xlayer).and_then(|m| m.get(&ops_id))
     }
-
     /// Iterates active records in `xlayer`.
     pub fn records_for(&self, xlayer: ExtendedLayerId) -> impl Iterator<Item = &T> {
         self.by_xlayer
@@ -243,9 +178,7 @@ impl<T> OpsStore<T> {
             .into_iter()
             .flat_map(BTreeMap::values)
     }
-
     /// Effective § 6.10.1 reset generation (global + layer local) for `xlayer`.
-    #[must_use]
     pub fn effective_reset_generation(&self, xlayer: ExtendedLayerId) -> u64 {
         self.global_reset_generation
             + self
@@ -254,9 +187,7 @@ impl<T> OpsStore<T> {
                 .copied()
                 .unwrap_or(0)
     }
-
     /// Current § 6.10.1 targeted-reset generation for `(xlayer, ops_id)`.
-    #[must_use]
     pub fn targeted_reset_generation(&self, xlayer: ExtendedLayerId, ops_id: u8) -> u64 {
         self.targeted_reset_generation
             .get(&(xlayer, ops_id))
@@ -264,21 +195,17 @@ impl<T> OpsStore<T> {
             .unwrap_or(0)
     }
 }
-
 /// Converts an explicit [`OpsMlayerInfo`] into per-embedded-layer 4-bit temporal masks.
-#[must_use]
 pub fn masks_from_ops_mlayer(info: &OpsMlayerInfo) -> [u8; 8] {
     let mut masks = [0u8; 8];
-    for &(mlayer, tlayer_mask) in &info.tlayer_maps {
-        if mlayer < 8 && (info.mlayer_map & (1u8 << mlayer)) != 0 {
-            masks[usize::from(mlayer)] = tlayer_mask & 0x0F;
+    for &(ml, tl_mask) in &info.tlayer_maps {
+        if ml < 8 && (info.mlayer_map & (1u8 << ml)) != 0 {
+            masks[usize::from(ml)] = tl_mask & 0x0F;
         }
     }
     masks
 }
-
-/// Resolves per-embedded-layer temporal masks for `(key_xlayer, ops_id, op_index, target_xlayer)` following OPS inheritance chains up to [`MAX_INHERITANCE_DEPTH`].
-#[must_use]
+/// Resolves per-embedded-layer temporal masks following OPS inheritance chains.
 pub fn resolve_entry_masks(
     sets: &OpsStore<OperatingPointSet>,
     key_xlayer: ExtendedLayerId,
@@ -287,12 +214,13 @@ pub fn resolve_entry_masks(
     target_xlayer: ExtendedLayerId,
 ) -> Option<[u8; 8]> {
     for _ in 0..MAX_INHERITANCE_DEPTH {
-        let ops = sets.get(key_xlayer, cur_ops_id)?;
-        let payload = ops.payloads.get(usize::from(cur_op_index))?;
-        let entry = payload
+        let entry = sets
+            .get(key_xlayer, cur_ops_id)?
+            .payloads
+            .get(usize::from(cur_op_index))?
             .xlayer_entries
             .iter()
-            .find(|entry| entry.xlayer_id == target_xlayer)?;
+            .find(|e| e.xlayer_id == target_xlayer)?;
         match &entry.mlayer {
             OpsMlayerSource::Absent => return Some([0x0F; 8]),
             OpsMlayerSource::Explicit(info) => return Some(masks_from_ops_mlayer(info)),
@@ -303,58 +231,47 @@ pub fn resolve_entry_masks(
                 if *embedded_ops_id == cur_ops_id && *embedded_op_index >= cur_op_index {
                     return None;
                 }
-                cur_ops_id = *embedded_ops_id;
-                cur_op_index = *embedded_op_index;
+                (cur_ops_id, cur_op_index) = (*embedded_ops_id, *embedded_op_index);
             }
         }
     }
     None
 }
-
 fn closure_violation(limit: u8, mask: u8, depends_on: impl Fn(u8, u8) -> bool) -> Option<(u8, u8)> {
     for curr in 0u8..limit {
         if mask & (1u8 << curr) == 0 {
             continue;
         }
-        for reference in 0..curr {
-            if depends_on(curr, reference) && mask & (1u8 << reference) == 0 {
-                return Some((curr, reference));
+        for r in 0..curr {
+            if depends_on(curr, r) && mask & (1u8 << r) == 0 {
+                return Some((curr, r));
             }
         }
     }
     None
 }
-
-/// Returns the first `(curr, ref)` § 6.10.7 / § 6.8.9 embedded-layer closure violation.
-#[must_use]
+/// First `(curr, ref)` § 6.10.7 / § 6.8.9 embedded-layer closure violation.
 pub fn mlayer_closure_violation(mask: u8, m_map: MLayerDependencyMap) -> Option<(u8, u8)> {
-    closure_violation(8, mask, |curr, reference| {
-        m_map.depends_on(
-            EmbeddedLayerId::from_bits(curr),
-            EmbeddedLayerId::from_bits(reference),
-        )
+    closure_violation(8, mask, |c, r| {
+        m_map.depends_on(EmbeddedLayerId::from_bits(c), EmbeddedLayerId::from_bits(r))
     })
 }
-
-/// Returns the first `(curr, ref)` § 6.10.7 / § 6.8.9 temporal-layer closure violation for `mlayer`.
-#[must_use]
+/// First `(curr, ref)` § 6.10.7 / § 6.8.9 temporal-layer closure violation for `mlayer`.
 pub fn tlayer_closure_violation(
     mlayer: u8,
     mask: u8,
     t_map: &TLayerDependencyMap,
 ) -> Option<(u8, u8)> {
-    let mlayer = EmbeddedLayerId::from_bits(mlayer);
-    closure_violation(4, mask, |curr, reference| {
+    let ml = EmbeddedLayerId::from_bits(mlayer);
+    closure_violation(4, mask, |c, r| {
         t_map.depends_on(
-            mlayer,
-            TemporalLayerId::from_bits(curr),
-            TemporalLayerId::from_bits(reference),
+            ml,
+            TemporalLayerId::from_bits(c),
+            TemporalLayerId::from_bits(r),
         )
     })
 }
-
 /// Computes the transitive decode temporal-layer masks required to output `output_tlayer_masks`.
-#[must_use]
 pub fn compute_decode_tlayer_masks(
     output_tlayer_masks: [u8; 8],
     max_mlayer_id: EmbeddedLayerId,
@@ -362,36 +279,34 @@ pub fn compute_decode_tlayer_masks(
     m_map: MLayerDependencyMap,
     t_map: &TLayerDependencyMap,
 ) -> [u8; 8] {
-    let mut decode_masks = output_tlayer_masks;
-    let max_m = max_mlayer_id.get().min(7);
-    let max_t = max_tlayer_id.get().min(3);
+    let (mut masks, max_m, max_t) = (
+        output_tlayer_masks,
+        max_mlayer_id.get().min(7),
+        max_tlayer_id.get().min(3),
+    );
     loop {
         let mut changed = false;
-        for curr_m in 0..=max_m {
-            let m_mask = decode_masks[usize::from(curr_m)];
-            if m_mask == 0 {
+        for cm in 0..=max_m {
+            let mm = masks[usize::from(cm)];
+            if mm == 0 {
                 continue;
             }
-            let curr_m_id = EmbeddedLayerId::from_bits(curr_m);
-            for curr_t in 0..=max_t {
-                if (m_mask & (1u8 << curr_t)) == 0 {
+            let cm_id = EmbeddedLayerId::from_bits(cm);
+            for ct in 0..=max_t {
+                if (mm & (1u8 << ct)) == 0 {
                     continue;
                 }
-                let curr_t_id = TemporalLayerId::from_bits(curr_t);
-                for ref_m in 0..=curr_m {
-                    if !m_map.depends_on(curr_m_id, EmbeddedLayerId::from_bits(ref_m)) {
+                let ct_id = TemporalLayerId::from_bits(ct);
+                for rm in 0..=cm {
+                    if !m_map.depends_on(cm_id, EmbeddedLayerId::from_bits(rm)) {
                         continue;
                     }
-                    for ref_t in 0..=max_t {
-                        let ref_bit = 1u8 << ref_t;
-                        if (decode_masks[usize::from(ref_m)] & ref_bit) == 0
-                            && t_map.depends_on(
-                                curr_m_id,
-                                curr_t_id,
-                                TemporalLayerId::from_bits(ref_t),
-                            )
+                    for rt in 0..=max_t {
+                        let bit = 1u8 << rt;
+                        if (masks[usize::from(rm)] & bit) == 0
+                            && t_map.depends_on(cm_id, ct_id, TemporalLayerId::from_bits(rt))
                         {
-                            decode_masks[usize::from(ref_m)] |= ref_bit;
+                            masks[usize::from(rm)] |= bit;
                             changed = true;
                         }
                     }
@@ -402,5 +317,5 @@ pub fn compute_decode_tlayer_masks(
             break;
         }
     }
-    decode_masks
+    masks
 }

@@ -568,8 +568,8 @@ mod tests {
 
     fn scalar_row(
         dst: &mut [u16],
-        center_row: &[u16],
-        offset_rows: Option<(&[u16], &[u16])>,
+        center: &[u16],
+        taps: Option<(&[u16], &[u16])>,
         (x_start, x_end): (usize, usize),
         (min_x, max_x): (usize, usize),
         cfg: &CcsoRowConfig,
@@ -581,20 +581,18 @@ mod tests {
                 usize::from(diff >= -cfg.quant_step)
             }
         };
-        let clamp = |x: isize| x.clamp(min_x as isize, max_x as isize) as usize;
-        for (x, out) in dst.iter_mut().enumerate().take(x_end).skip(x_start) {
-            let xl = (x << cfg.sub_x) as isize;
-            let c = i32::from(center_row[clamp(xl)]);
-            let band = (c as usize) >> cfg.band_shift;
-            let idx = if let Some((r0, r1)) = offset_rows {
-                let s0 = score(i32::from(r0[clamp(xl + cfg.sample_offsets[0].0)]) - c);
-                let s1 = score(i32::from(r1[clamp(xl + cfg.sample_offsets[1].0)]) - c);
+        let clamp = |pos: isize| pos.clamp(min_x as isize, max_x as isize) as usize;
+        for (col, out) in dst.iter_mut().enumerate().take(x_end).skip(x_start) {
+            let xl = (col << cfg.sub_x) as isize;
+            let ctr = i32::from(center[clamp(xl)]);
+            let band = (ctr as usize) >> cfg.band_shift;
+            let idx = taps.map_or(band, |(r0, r1)| {
+                let s0 = score(i32::from(r0[clamp(xl + cfg.sample_offsets[0].0)]) - ctr);
+                let s1 = score(i32::from(r1[clamp(xl + cfg.sample_offsets[1].0)]) - ctr);
                 (s0 * cfg.max_edge_interval + s1) * cfg.max_band + band
-            } else {
-                band
-            };
-            let delta = i32::from(cfg.offset_lut[idx] as i8);
-            *out = (i32::from(*out) + delta).clamp(0, cfg.max_sample) as u16;
+            });
+            *out = (i32::from(*out) + i32::from(cfg.offset_lut[idx] as i8)).clamp(0, cfg.max_sample)
+                as u16;
         }
     }
 
@@ -682,11 +680,7 @@ mod tests {
 
     #[test]
     fn ccso_simd_matches_scalar_oracle_across_lane_boundaries() {
-        let mut seed = 0x51a7_c0de_u32;
-        let mut next = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            seed >> 16
-        };
+        let (backend, mut seed) = (crate::test_backend(), 0x51a7_c0de_u64);
         let offsets = [
             [(0, -1), (0, 1)],
             [(-1, 0), (1, 0)],
@@ -695,24 +689,19 @@ mod tests {
         ];
         for (bits, max_s) in [(8u8, 255u16), (10, 1023)] {
             for sub_x in [0usize, 1] {
-                for (bo_only, edge_clf, band_log2) in
-                    [(true, false, 4u8), (false, true, 3), (false, false, 3)]
-                {
-                    let max_edge = if bo_only {
-                        1
-                    } else if edge_clf {
-                        2
-                    } else {
-                        3
-                    };
+                for (bo_only, edge_clf, band_log2, max_edge) in [
+                    (true, false, 4u8, 1usize),
+                    (false, true, 3, 2),
+                    (false, false, 3, 3),
+                ] {
                     let max_band = 1usize << band_log2;
                     let total = max_edge * max_edge * max_band;
                     let mut lut = [0u8; CCSO_LUT_LEN];
                     for entry in &mut lut[..total] {
-                        let base = CCSO_OFFSET[(next() as usize) % CCSO_OFFSET.len()];
-                        *entry = (base * 3) as i8 as u8;
+                        let pick = crate::lcg_next(&mut seed) as usize % CCSO_OFFSET.len();
+                        *entry = (CCSO_OFFSET[pick] * 3) as i8 as u8;
                     }
-                    if lut[..total].iter().all(|&b| b == 0) {
+                    if lut[..total].iter().all(|&byte| byte == 0) {
                         lut[0] = 3;
                     }
                     for &sample_offsets in &offsets {
@@ -729,135 +718,107 @@ mod tests {
                             lut_blocks: total.div_ceil(16),
                         };
                         for width in [1usize, 3, 15, 16, 17, 31, 32, 33, 49, 65] {
-                            let luma_w = (width << sub_x) + 4;
-                            let rows = 2usize;
-                            let luma_rows = rows + 2;
+                            let (luma_w, rows, luma_rows) = ((width << sub_x) + 4, 2usize, 4usize);
+                            let (clamp, y_clamp) = ((0, luma_w - 1), (0, luma_rows - 1));
+                            let spans: &[(usize, usize)] = if width > 1 {
+                                &[(0, width), (1, width)]
+                            } else {
+                                &[(0, 1)]
+                            };
                             for pat in 0..4u32 {
-                                let make = |n: usize, next: &mut dyn FnMut() -> u32| -> Vec<u16> {
-                                    (0..n)
-                                        .map(|i| match pat {
+                                let mut make = |len: usize| -> Vec<u16> {
+                                    (0..len)
+                                        .map(|idx| match pat {
                                             0 => 0,
                                             1 => max_s,
-                                            2 => {
-                                                if i & 1 == 0 {
-                                                    0
-                                                } else {
-                                                    max_s
-                                                }
+                                            2 => [0, max_s][idx & 1],
+                                            _ => {
+                                                (crate::lcg_next(&mut seed)
+                                                    % (u64::from(max_s) + 1))
+                                                    as u16
                                             }
-                                            _ => (next() % (u32::from(max_s) + 1)) as u16,
                                         })
                                         .collect()
                                 };
-                                let luma_plane = make(luma_rows * luma_w, &mut next);
-                                let mut base = make(rows * width, &mut next);
+                                let (luma, mut base) =
+                                    (make(luma_rows * luma_w), make(rows * width));
                                 if width == 1 && pat == 3 {
                                     base[0] = max_s / 2;
                                 }
-                                let clamp = (0, luma_w - 1);
-                                let y_clamp = (0, luma_rows - 1);
-                                let spans: &[(usize, usize)] = if width > 1 {
-                                    &[(0, width), (1, width)]
-                                } else {
-                                    &[(0, 1)]
-                                };
                                 for &span in spans {
                                     let mut want = base.clone();
-                                    for y in 0..rows {
-                                        let yl = (y + 1) as isize;
-                                        let row_at = |ry: isize| {
-                                            let r = ry.clamp(y_clamp.0 as isize, y_clamp.1 as isize)
-                                                as usize;
-                                            &luma_plane[r * luma_w..(r + 1) * luma_w]
+                                    for row_idx in 0..rows {
+                                        let yl = (row_idx + 1) as isize;
+                                        let row = |ry: isize| {
+                                            let clamped = ry.clamp(0, y_clamp.1 as isize) as usize;
+                                            &luma[clamped * luma_w..(clamped + 1) * luma_w]
                                         };
+                                        let taps = (!bo_only).then(|| {
+                                            (
+                                                row(yl + sample_offsets[0].1),
+                                                row(yl + sample_offsets[1].1),
+                                            )
+                                        });
                                         scalar_row(
-                                            &mut want[y * width..(y + 1) * width],
-                                            row_at(yl),
-                                            (!bo_only).then(|| {
-                                                (
-                                                    row_at(yl + sample_offsets[0].1),
-                                                    row_at(yl + sample_offsets[1].1),
-                                                )
-                                            }),
+                                            &mut want[row_idx * width..(row_idx + 1) * width],
+                                            row(yl),
+                                            taps,
                                             span,
                                             clamp,
                                             &cfg,
                                         );
                                     }
+                                    macro_rules! call {
+                                        ($dst:expr, $luma:expr, $lw:expr, $tc:expr, $bo:expr) => {
+                                            ccso_filter_unit_with(
+                                                backend,
+                                                &mut CcsoUnitPlanes {
+                                                    dst: $dst,
+                                                    dst_geom: (width, width, 1),
+                                                    luma: $luma,
+                                                    luma_geom: ($lw, $lw, 0, luma_rows),
+                                                },
+                                                (1, 1 + rows),
+                                                span,
+                                                y_clamp,
+                                                $tc,
+                                                0,
+                                                $bo,
+                                                &cfg,
+                                            )
+                                        };
+                                    }
                                     let mut got16 = base.clone();
-                                    assert!(ccso_filter_unit_with(
-                                        crate::test_backend(),
-                                        &mut CcsoUnitPlanes {
-                                            dst: &mut got16,
-                                            dst_geom: (width, width, 1),
-                                            luma: &luma_plane,
-                                            luma_geom: (luma_w, luma_w, 0, luma_rows),
-                                        },
-                                        (1, 1 + rows),
-                                        span,
-                                        y_clamp,
-                                        clamp,
-                                        0,
-                                        bo_only,
-                                        &cfg,
-                                    ));
-                                    assert_eq!(
-                                        got16, want,
-                                        "u16 bits={bits} sub_x={sub_x} w={width} span={span:?}"
-                                    );
+                                    assert!(call!(&mut got16, &luma, luma_w, clamp, bo_only));
+                                    assert_eq!(got16, want);
                                     if (width == 1
                                         || (width == 32 && sub_x == 0 && span == (0, 32)))
                                         && bo_only
                                         && pat == 0
                                     {
                                         let lw = if width == 32 { 32 } else { luma_w };
-                                        for (bad_clamp, ok) in
+                                        for (bad, ok) in
                                             [((1, 0), false), ((0, lw), false), ((0, lw - 1), true)]
                                         {
-                                            let mut probe = base.clone();
                                             assert_eq!(
-                                                ccso_filter_unit_with(
-                                                    crate::test_backend(),
-                                                    &mut CcsoUnitPlanes {
-                                                        dst: &mut probe,
-                                                        dst_geom: (width, width, 1),
-                                                        luma: &luma_plane[..luma_rows * lw],
-                                                        luma_geom: (lw, lw, 0, luma_rows),
-                                                    },
-                                                    (1, 1 + rows),
-                                                    span,
-                                                    y_clamp,
-                                                    bad_clamp,
-                                                    0,
-                                                    true,
-                                                    &cfg,
+                                                call!(
+                                                    &mut base.clone(),
+                                                    &luma[..luma_rows * lw],
+                                                    lw,
+                                                    bad,
+                                                    true
                                                 ),
-                                                ok,
+                                                ok
                                             );
                                         }
                                     }
                                     if bits == 8 {
                                         let l8: Vec<u8> =
-                                            luma_plane.iter().map(|&v| v as u8).collect();
+                                            luma.iter().map(|&val| val as u8).collect();
                                         let mut got8: Vec<u8> =
-                                            base.iter().map(|&v| v as u8).collect();
-                                        assert!(ccso_filter_unit_with(
-                                            crate::test_backend(),
-                                            &mut CcsoUnitPlanes {
-                                                dst: &mut got8,
-                                                dst_geom: (width, width, 1),
-                                                luma: &l8,
-                                                luma_geom: (luma_w, luma_w, 0, luma_rows),
-                                            },
-                                            (1, 1 + rows),
-                                            span,
-                                            y_clamp,
-                                            clamp,
-                                            0,
-                                            bo_only,
-                                            &cfg,
-                                        ));
-                                        assert!(got8.iter().map(|&v| u16::from(v)).eq(want));
+                                            base.iter().map(|&val| val as u8).collect();
+                                        assert!(call!(&mut got8, &l8, luma_w, clamp, bo_only));
+                                        assert!(got8.iter().map(|&val| u16::from(val)).eq(want));
                                     }
                                 }
                             }

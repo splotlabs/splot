@@ -11,133 +11,59 @@ use super::tile::{EntryState, LeafSlot, ReconRow};
 use crate::Result;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
 
-#[expect(clippy::too_many_arguments)]
-pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
-    backend: SimdBackend,
-    row: &mut ReconRow,
-    expected_ordinal: &mut usize,
-    decoded_any: &mut bool,
-    motion_owed: bool,
-    scratch: &mut deferred_recon::InterReconScratch<T>,
-    mut workspace: Option<&mut CurrentFrameWorkspace<T>>,
-    block_decoded: &mut TileBlockDecodedState,
-    shared: &deferred_recon::ReconShared<'_, T>,
-) -> Result<()> {
-    if row.ordinal != *expected_ordinal {
-        return Err(super::tile::invalid_inter_tile_scheduling_state());
-    }
-    let mut has_intra = false;
-    let result = (|| {
-        *expected_ordinal = expected_ordinal.saturating_add(1);
-        let mut precompute_error = row.take_precompute_error();
-        let ReconRow {
-            superblocks,
-            residual_coeffs,
-            entries,
-            slots,
-            residual_blocks,
-            temporal,
-            residual_planes,
-            ..
-        } = row;
-        if !superblocks.is_empty() {
-            let workspace = workspace
-                .as_deref_mut()
-                .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-            for superblock in superblocks.iter() {
-                let superblock_entries = entries
-                    .get(superblock.entries.clone())
-                    .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-                let last_decoded_reader = superblock_entries.iter().rposition(|entry| {
-                    matches!(entry.state, EntryState::Intra(_))
-                        || matches!(entry.slot(slots), Some(LeafSlot::Inter(c)) if c.reads_current_frame())
-                });
-                if last_decoded_reader.is_some() {
-                    let [r, c] = superblock.origin;
-                    block_decoded.clear_superblock(r, c);
-                }
-                for (offset, entry) in superblock_entries.iter().enumerate() {
-                    if precompute_error
-                        .as_ref()
-                        .is_some_and(|(index, _)| *index == superblock.entries.start + offset)
-                        && let Some((_, error)) = precompute_error.take()
-                    {
-                        return Err(error);
-                    }
-                    if motion_owed
-                        && let Some(clear) = entry.temporal_clear_record(
-                            superblock.origin,
-                            slots,
-                            shared.mi_rows,
-                            shared.mi_cols,
-                            shared.current_order_hint,
-                        )
-                    {
-                        temporal.push(clear);
-                    }
-                    match (&entry.state, entry.slot(slots)) {
-                        (EntryState::Intra(command), _) => {
-                            if !INTRA_INSTALLED && !has_intra {
-                                crate::pipeline::general_intra::swap_general_intra_scratch(
-                                    scratch.general_intra_mut(),
-                                    workspace,
-                                );
-                                has_intra = true;
+inter_fns! {
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn replay_recon_row[T: ReconSample, const INTRA_INSTALLED: bool](
+        backend: SimdBackend, row: &mut ReconRow, expected_ordinal: &mut usize, decoded_any: &mut bool,
+        motion_owed: bool, scratch: &mut deferred_recon::InterReconScratch<T>,
+        mut workspace: Option<&mut CurrentFrameWorkspace<T>>, block_decoded: &mut TileBlockDecodedState,
+        shared: &deferred_recon::ReconShared<'_, T>,
+    ) -> Result<()> => {
+        if row.ordinal != *expected_ordinal { return Err(super::tile::invalid_inter_tile_scheduling_state()); }
+        let mut has_intra = false;
+        let result = (|| {
+            *expected_ordinal = expected_ordinal.saturating_add(1);
+            let mut precompute_error = row.take_precompute_error();
+            let ReconRow { superblocks, residual_coeffs, entries, slots, residual_blocks, temporal, residual_planes, .. } = row;
+            if !superblocks.is_empty() {
+                let workspace = workspace.as_deref_mut().ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+                for superblock in superblocks.iter() {
+                    let sb_entries = entries.get(superblock.entries.clone()).ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+                    let last_reader = sb_entries.iter().rposition(|e| {
+                        matches!(e.state, EntryState::Intra(_)) || matches!(e.slot(slots), Some(LeafSlot::Inter(c)) if c.reads_current_frame())
+                    });
+                    if last_reader.is_some() { let [r, c] = superblock.origin; block_decoded.clear_superblock(r, c); }
+                    for (offset, entry) in sb_entries.iter().enumerate() {
+                        if precompute_error.as_ref().is_some_and(|(i, _)| *i == superblock.entries.start + offset)
+                            && let Some((_, err)) = precompute_error.take()
+                        { return Err(err); }
+                        if motion_owed
+                            && let Some(clear) = entry.temporal_clear_record(superblock.origin, slots, shared.mi_rows, shared.mi_cols, shared.current_order_hint)
+                        { temporal.push(clear); }
+                        match (&entry.state, entry.slot(slots)) {
+                            (EntryState::Intra(cmd), _) => {
+                                if !INTRA_INSTALLED && !has_intra {
+                                    crate::pipeline::general_intra::swap_general_intra_scratch(scratch.general_intra_mut(), workspace);
+                                    has_intra = true;
+                                }
+                                cmd.reconstruct(backend, residual_planes, residual_coeffs, scratch.general_intra_mut(), workspace, block_decoded, shared.tile_offset)
                             }
-                            command.reconstruct(
-                                backend,
-                                residual_planes,
-                                residual_coeffs,
-                                scratch.general_intra_mut(),
-                                workspace,
-                                block_decoded,
-                                shared.tile_offset,
-                            )
-                        }
-                        (_, Some(LeafSlot::Intrabc(command))) => command.reconstruct(
-                            backend,
-                            residual_blocks,
-                            residual_coeffs,
-                            workspace,
-                        ),
-                        (_, Some(LeafSlot::Inter(command))) => scratch.reconstruct(
-                            backend,
-                            command,
-                            &mut CurrentFrameSurface::Frame(workspace),
-                            block_decoded,
-                            motion_owed.then_some(&mut *temporal),
-                            residual_blocks,
-                            residual_coeffs,
-                            shared,
-                        ),
-                        _ => Ok(()),
-                    }?;
-                    if offset < last_decoded_reader.unwrap_or(0) {
-                        entry.publication.publish_block_decoded(block_decoded);
+                            (_, Some(LeafSlot::Intrabc(cmd))) => cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace),
+                            (_, Some(LeafSlot::Inter(cmd))) => scratch.reconstruct(backend, cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared),
+                            _ => Ok(()),
+                        }?;
+                        if offset < last_reader.unwrap_or(0) { entry.publication.publish_block_decoded(block_decoded); }
                     }
                 }
             }
+            if let Some((_, err)) = precompute_error { return Err(err); }
+            *decoded_any |= !superblocks.is_empty();
+            residual_planes.clear(); superblocks.clear(); entries.clear(); slots.clear(); residual_blocks.clear(); residual_coeffs.clear();
+            Ok(())
+        })();
+        if !INTRA_INSTALLED && has_intra && let Some(workspace) = workspace {
+            crate::pipeline::general_intra::swap_general_intra_scratch(scratch.general_intra_mut(), workspace);
         }
-        if let Some((_, error)) = precompute_error {
-            return Err(error);
-        }
-        *decoded_any |= !superblocks.is_empty();
-        residual_planes.clear();
-        superblocks.clear();
-        entries.clear();
-        slots.clear();
-        residual_blocks.clear();
-        residual_coeffs.clear();
-        Ok(())
-    })();
-    if !INTRA_INSTALLED
-        && has_intra
-        && let Some(workspace) = workspace
-    {
-        crate::pipeline::general_intra::swap_general_intra_scratch(
-            scratch.general_intra_mut(),
-            workspace,
-        );
-    }
-    result
+        result
+    };
 }

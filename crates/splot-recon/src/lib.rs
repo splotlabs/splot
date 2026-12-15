@@ -1,14 +1,41 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `splot-recon` owns AV2 reconstruction primitives and frame/workspace storage.
-//!
-//! The crate exposes checked media buffers, view-first frame access, intra/inter
-//! prediction kernels, inverse-transform/dequant helpers, and loop-filter
-//! primitives. Byte parsing and runtime scheduling stay outside this crate.
-//!
-//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a
-//! separate written license from Bartosz Tomczyk.
+//! AV2 reconstruction primitives and frame/workspace storage.
+//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a separate written license.
+
+macro_rules! pub_getters {
+    () => {};
+    ($doc:literal #[allow(clippy::inline_always)] #[inline(always)] const fn $n:ident($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
+        #[doc = $doc] #[allow(clippy::inline_always)] #[inline(always)] pub const fn $n($($a)*) -> $t { $b }
+        crate::pub_getters! { $($r)* }
+    };
+    ($doc:literal #[allow(clippy::inline_always)] #[inline(always)] fn $n:ident($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
+        #[doc = $doc] #[allow(clippy::inline_always)] #[inline(always)] pub fn $n($($a)*) -> $t { $b }
+        crate::pub_getters! { $($r)* }
+    };
+    ($doc:literal $(#[$m:meta])* const fn $n:ident($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
+        #[doc = $doc] #[inline] $(#[$m])* pub const fn $n($($a)*) -> $t { $b }
+        crate::pub_getters! { $($r)* }
+    };
+    ($doc:literal $(#[$m:meta])* const fn $n:ident($($a:tt)*) => $b:expr; $($r:tt)*) => {
+        #[doc = $doc] #[inline] $(#[$m])* pub const fn $n($($a)*) { $b; }
+        crate::pub_getters! { $($r)* }
+    };
+    ($doc:literal $(#[$m:meta])* fn $n:ident($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
+        #[doc = $doc] #[inline] $(#[$m])* pub fn $n($($a)*) -> $t { $b }
+        crate::pub_getters! { $($r)* }
+    };
+    ($doc:literal $(#[$m:meta])* fn $n:ident($($a:tt)*) => $b:block; $($r:tt)*) => {
+        #[doc = $doc] #[inline] $(#[$m])* pub fn $n($($a)*) $b
+        crate::pub_getters! { $($r)* }
+    };
+    ($doc:literal $(#[$m:meta])* fn $n:ident($($a:tt)*) => $b:expr; $($r:tt)*) => {
+        #[doc = $doc] #[inline] $(#[$m])* pub fn $n($($a)*) { $b; }
+        crate::pub_getters! { $($r)* }
+    };
+}
+pub(crate) use pub_getters;
 
 /// Resolves the active host SIMD backend for callers that do not pass one explicitly.
 #[inline]
@@ -236,9 +263,7 @@ pub use secondary_transform::{
     secondary_inverse_transform_scan_with, secondary_inverse_transform_with,
     secondary_transform_layout,
 };
-/// Re-export of the § 9.4 `Qm_Offset[txSz]` table so decode crates can resolve a
-/// transform block's built-in quantizer-matrix region without depending on
-/// `splot-tables` directly.
+/// Re-export of the § 9.4 `Qm_Offset[txSz]` table for decode crates.
 pub use splot_tables::tables::quantizer::QM_OFFSET;
 pub use subpel_mc::{
     BilinearOverlapCarry, CellPlacement, CompoundCells, CompoundPredictor, HorizontalFilter,

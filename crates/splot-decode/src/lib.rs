@@ -43,6 +43,9 @@ macro_rules! baseline_simd {
 #[cfg(test)]
 pub(crate) use baseline_simd;
 
+#[macro_use]
+mod macros;
+
 mod bitstream;
 #[cfg(feature = "block-evidence")]
 pub mod block_evidence;

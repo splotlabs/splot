@@ -692,62 +692,76 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
 
-    #[test]
-    fn map_and_sum_preserve_order_across_thread_counts() {
-        for t in [1usize, 2, 4, 8] {
-            let pool = WorkerPool::new(ThreadCount::from(t)).unwrap();
-            assert_eq!(pool.threads().get(), t);
-            let mapped = pool.map((0..257usize).collect(), |x| x * 3 + 1);
-            let expected: Vec<usize> = (0..257).map(|x| x * 3 + 1).collect();
-            assert_eq!(mapped, expected);
-            let ranged = pool.map_range(129, |i| i * i);
-            assert_eq!(ranged, (0..129).map(|i| i * i).collect::<Vec<_>>());
-            let total = pool.sum_u64((0..1000u64).collect(), |x| x);
-            assert_eq!(total, 499_500);
-            let installed = pool.install(|| 42usize);
-            assert_eq!(installed, 42);
-        }
-    }
-
-    #[test]
-    fn try_map_returns_lowest_index_error_regardless_of_completion_order() {
-        let pool = WorkerPool::new(ThreadCount::from(4usize)).unwrap();
-        let res: Result<Vec<usize>, usize> = pool.try_map((0..16usize).collect(), |i| {
-            if i == 3 {
-                std::thread::sleep(std::time::Duration::from_millis(15));
-                return Err(3);
-            }
-            if i == 7 {
-                return Err(7);
-            }
-            Ok(i)
-        });
-        assert_eq!(res, Err(3));
+    fn pool(t: usize) -> WorkerPool {
+        WorkerPool::new(ThreadCount::from(t)).unwrap()
     }
 
     #[test]
     fn scope_waits_for_nested_spawns() {
-        let pool = WorkerPool::new(ThreadCount::from(3usize)).unwrap();
+        let p = pool(3);
         let count = AtomicUsize::new(0);
-        let outer = pool.map_range(4, |_| {
+        let outer = p.map_range(4, |_| {
             count.fetch_add(1, Ordering::Relaxed);
-            pool.map_range(5, |j| {
+            p.map_range(5, |j| {
                 count.fetch_add(1, Ordering::Relaxed);
                 j * 2
             })
         });
-        assert_eq!(outer.len(), 4);
-        assert_eq!(outer[0], vec![0, 2, 4, 6, 8]);
-        assert_eq!(count.into_inner(), 24);
+        assert!(outer.len() == 4 && outer[0] == [0, 2, 4, 6, 8] && count.into_inner() == 24);
     }
 
     #[test]
-    fn run_dag_respects_predecessors_and_stops_on_error() {
-        let pool = WorkerPool::new(ThreadCount::from(4usize)).unwrap();
+    fn multi_worker_wake_runs_barrier_concurrently() {
+        let barrier = Barrier::new(4);
+        assert_eq!(
+            pool(4).map_range(4, |i| {
+                barrier.wait();
+                i + 10
+            }),
+            [10, 11, 12, 13]
+        );
+    }
+
+    #[test]
+    fn map_sum_try_map_and_cross_pool() {
+        for t in [1usize, 2, 4, 8] {
+            let p = pool(t);
+            assert!(p.threads().get() == t && p.install(|| 42usize) == 42);
+            assert_eq!(
+                p.map((0..257usize).collect(), |x| x * 3 + 1),
+                (0..257).map(|x| x * 3 + 1).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                p.map_range(129, |i| i * i),
+                (0..129).map(|i| i * i).collect::<Vec<_>>()
+            );
+            assert_eq!(p.sum_u64((0..1000u64).collect(), |x| x), 499_500);
+        }
+        let res: Result<Vec<usize>, usize> = pool(4).try_map((0..16usize).collect(), |i| match i {
+            3 => {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                Err(3)
+            }
+            7 => Err(7),
+            _ => Ok(i),
+        });
+        assert_eq!(res, Err(3));
+        let (pa, pb, gate) = (pool(2), pool(2), Barrier::new(2));
+        assert_eq!(
+            pa.map_range(2, |i| {
+                gate.wait();
+                pb.install(|| pa.install(|| i * 10 + 1))
+            }),
+            [1, 11]
+        );
+    }
+
+    #[test]
+    fn run_dag_ordering_errors_and_cycles() {
+        let p = pool(4);
         let (rows, cols) = (4usize, 6usize);
         let n = rows * cols;
-        let mut in_deg = vec![0usize; n];
-        let mut succs = vec![Vec::new(); n];
+        let (mut in_deg, mut succs) = (vec![0usize; n], vec![Vec::new(); n]);
         for i in 0..n {
             let (r, c) = (i / cols, i % cols);
             if c > 0 {
@@ -755,113 +769,75 @@ mod tests {
                 succs[i - 1].push(i);
             }
             if r > 0 {
-                let up = (r - 1) * cols + (c + 1).min(cols - 1);
                 in_deg[i] += 1;
-                succs[up].push(i);
+                succs[(r - 1) * cols + (c + 1).min(cols - 1)].push(i);
             }
         }
         let done: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
-        let order = AtomicUsize::new(1);
-        let after_calls = AtomicUsize::new(0);
-        pool.run_dag(
+        let (order, after) = (AtomicUsize::new(1), AtomicUsize::new(0));
+        p.run_dag(
             &in_deg,
             |i| succs[i].iter().copied(),
             |i| -> Result<(), &'static str> {
                 let (r, c) = (i / cols, i % cols);
-                if c > 0 {
-                    assert_ne!(done[i - 1].load(Ordering::Acquire), 0);
-                }
-                if r > 0 {
-                    let up = (r - 1) * cols + (c + 1).min(cols - 1);
-                    assert_ne!(done[up].load(Ordering::Acquire), 0);
-                }
+                assert!(c == 0 || done[i - 1].load(Ordering::Acquire) != 0);
+                assert!(
+                    r == 0
+                        || done[(r - 1) * cols + (c + 1).min(cols - 1)].load(Ordering::Acquire)
+                            != 0
+                );
                 done[i].store(order.fetch_add(1, Ordering::AcqRel), Ordering::Release);
                 Ok(())
             },
             || {
-                after_calls.fetch_add(1, Ordering::Relaxed);
+                after.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             },
             || "cycle",
         )
         .unwrap();
-        assert!(done.iter().all(|d| d.load(Ordering::Acquire) > 0));
-        assert!(after_calls.load(Ordering::Relaxed) > 0);
-
-        let err = pool.run_dag(
-            &in_deg,
-            |i| succs[i].iter().copied(),
-            |i| if i == 2 { Err("boom") } else { Ok(()) },
-            || Ok(()),
-            || "cycle",
+        assert!(
+            done.iter().all(|d| d.load(Ordering::Acquire) > 0) && after.load(Ordering::Relaxed) > 0
         );
-        assert_eq!(err, Err("boom"));
-    }
-
-    #[test]
-    fn run_dag_rejects_rootless_and_partial_cycles_on_all_paths() {
+        assert_eq!(
+            p.run_dag(
+                &in_deg,
+                |i| succs[i].iter().copied(),
+                |i| if i == 2 { Err("boom") } else { Ok(()) },
+                || Ok(()),
+                || "cycle"
+            ),
+            Err("boom")
+        );
         for t in [1usize, 4] {
-            let pool = WorkerPool::new(ThreadCount::from(t)).unwrap();
-            pool.install(|| {
-                let rootless = pool.run_dag(
-                    &[1, 1],
-                    |i| [1 - i],
-                    |_| Ok::<(), &'static str>(()),
-                    || Ok(()),
-                    || "cycle",
+            let q = pool(t);
+            q.install(|| {
+                assert_eq!(
+                    q.run_dag(
+                        &[1, 1],
+                        |i| [1 - i],
+                        |_| Ok::<(), &'static str>(()),
+                        || Ok(()),
+                        || "cycle"
+                    ),
+                    Err("cycle")
                 );
-                assert_eq!(rootless, Err("cycle"));
-
-                let partial = pool.run_dag(
-                    &[0, 2, 1],
-                    |i| if i == 1 { [2] } else { [1] },
-                    |_| Ok::<(), &'static str>(()),
-                    || Ok(()),
-                    || "cycle",
+                assert_eq!(
+                    q.run_dag(
+                        &[0, 2, 1],
+                        |i| if i == 1 { [2] } else { [1] },
+                        |_| Ok::<(), &'static str>(()),
+                        || Ok(()),
+                        || "cycle"
+                    ),
+                    Err("cycle")
                 );
-                assert_eq!(partial, Err("cycle"));
             });
         }
     }
 
     #[test]
-    fn multi_worker_wake_runs_barrier_concurrently() {
-        let pool = WorkerPool::new(ThreadCount::from(4usize)).unwrap();
-        let barrier = Barrier::new(4);
-        let out = pool.map_range(4, |i| {
-            barrier.wait();
-            i + 10
-        });
-        assert_eq!(out, vec![10, 11, 12, 13]);
-    }
-
-    #[test]
-    fn worker_panic_propagates_cleanly_and_pool_remains_usable() {
-        let pool = WorkerPool::new(ThreadCount::from(3usize)).unwrap();
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.map_range(8, |i| {
-                assert!(i != 5, "worker panic at 5");
-                i
-            })
-        }));
-        assert!(caught.is_err());
-        assert_eq!(pool.map_range(4, |i| i + 1), vec![1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn cross_pool_install_does_not_deadlock() {
-        let pool_a = WorkerPool::new(ThreadCount::from(2usize)).unwrap();
-        let pool_b = WorkerPool::new(ThreadCount::from(2usize)).unwrap();
-        let gate = Barrier::new(2);
-        let out = pool_a.map_range(2, |i| {
-            gate.wait();
-            pool_b.install(|| pool_a.install(|| i * 10 + 1))
-        });
-        assert_eq!(out, vec![1, 11]);
-    }
-
-    #[test]
-    fn secondary_panic_payload_drop_panic_does_not_hang_pool() {
+    fn panics_propagate_and_leave_pool_usable() {
         struct PanicOnDrop(u8);
         impl Drop for PanicOnDrop {
             fn drop(&mut self) {
@@ -870,20 +846,28 @@ mod tests {
                 }
             }
         }
-        let pool = WorkerPool::new(ThreadCount::from(2usize)).unwrap();
-        let gate = Barrier::new(2);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.map_range(2, |_| {
+        let p = pool(3);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.map_range(8, |i| {
+                assert_ne!(i, 5);
+                i
+            })))
+            .is_err()
+        );
+        assert_eq!(p.map_range(4, |i| i + 1), [1, 2, 3, 4]);
+        let (p2, gate) = (pool(2), Barrier::new(2));
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            p2.map_range(2, |_| {
                 gate.wait();
                 std::panic::panic_any(PanicOnDrop(2));
             })
-        }));
-        let payload = caught.expect_err("panic must propagate");
-        if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            drop(payload);
-        })) {
+        }))
+        .expect_err("panic");
+        if let Err(nested) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)))
+        {
             core::mem::forget(nested);
         }
-        assert_eq!(pool.map_range(2, |i| i + 1), vec![1, 2]);
+        assert_eq!(p2.map_range(2, |i| i + 1), [1, 2]);
     }
 }

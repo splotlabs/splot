@@ -3,7 +3,8 @@
 
 //! Atlas metadata in inspect and decode reports.
 
-use serde::Serialize;
+use serde::ser::SerializeMap as _;
+use serde::{Serialize, Serializer};
 use splot_core::headers::atlas_segment::AtlasSegment;
 use splot_decode::{AtlasAssociation, DecodeFrameSummary};
 
@@ -16,77 +17,70 @@ pub(super) struct AtlasSegmentView {
 }
 
 impl AtlasSegmentView {
-    pub(super) fn new(atlas: AtlasSegment) -> Self {
+    pub(super) fn new(a: AtlasSegment) -> Self {
         Self {
-            atlas_id: atlas.atlas_segment_id,
-            mode: atlas.mode.idc(),
-            explicit_segment_ids: atlas.label.signaled_atlas_segment_ids,
-            segment_ids: atlas.label.segment_ids,
+            atlas_id: a.atlas_segment_id,
+            mode: a.mode.idc(),
+            explicit_segment_ids: a.label.signaled_atlas_segment_ids,
+            segment_ids: a.label.segment_ids,
         }
     }
 }
 
-#[derive(Serialize)]
-pub(super) struct PictureAtlasView<'a> {
-    extended_layer_id: u8,
-    embedded_layer_id: u8,
-    associations: Vec<AssociationView<'a>>,
-}
-
+pub(super) struct PictureAtlasView<'a>(&'a [AtlasAssociation], u8, u8);
 impl<'a> PictureAtlasView<'a> {
-    pub(super) fn of<T>(frame: &'a DecodeFrameSummary<T>) -> Option<Self> {
-        (!frame.atlas_associations.is_empty()).then(|| Self {
-            extended_layer_id: frame.extended_layer_id.get(),
-            embedded_layer_id: frame.embedded_layer_id.get(),
-            associations: frame
-                .atlas_associations
-                .iter()
-                .map(AssociationView::new)
-                .collect(),
+    pub(super) fn of<T>(f: &'a DecodeFrameSummary<T>) -> Option<Self> {
+        (!f.atlas_associations.is_empty()).then(|| {
+            Self(
+                &f.atlas_associations,
+                f.extended_layer_id.get(),
+                f.embedded_layer_id.get(),
+            )
         })
     }
 }
-
-#[derive(Serialize)]
-struct AssociationView<'a> {
-    scope_xlayer_id: u8,
-    atlas_id: u8,
-    lcr_offset: Option<u64>,
-    segment_id: Option<u8>,
-    segment_index: Option<usize>,
-    priority_order: Option<u8>,
-    rendering_method: Option<u8>,
-    layout: Option<LayoutView<'a>>,
+impl Serialize for PictureAtlasView<'_> {
+    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let mut m = ser.serialize_map(Some(3))?;
+        m.serialize_entry("extended_layer_id", &self.1)?;
+        m.serialize_entry("embedded_layer_id", &self.2)?;
+        let assocs: Vec<_> = self.0.iter().map(AssocView).collect();
+        m.serialize_entry("associations", &assocs)?;
+        m.end()
+    }
 }
 
-#[derive(Serialize)]
-struct LayoutView<'a> {
-    byte_offset: u64,
-    external: bool,
-    mode: u32,
-    explicit_segment_ids: bool,
-    segment_ids: &'a [u8],
+struct AssocView<'a>(&'a AtlasAssociation);
+impl Serialize for AssocView<'_> {
+    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let (a, mut m) = (self.0, ser.serialize_map(Some(8))?);
+        m.serialize_entry("scope_xlayer_id", &a.scope.get())?;
+        m.serialize_entry("atlas_id", &a.atlas_id)?;
+        m.serialize_entry(
+            "lcr_offset",
+            &a.lcr_offset.map(splot_core::span::ByteOffset::get),
+        )?;
+        m.serialize_entry("segment_id", &a.segment_id)?;
+        m.serialize_entry("segment_index", &a.segment_index())?;
+        m.serialize_entry("priority_order", &a.priority_order)?;
+        m.serialize_entry("rendering_method", &a.rendering_method)?;
+        m.serialize_entry("layout", &a.layout.as_deref().map(LayoutView))?;
+        m.end()
+    }
 }
 
-impl<'a> AssociationView<'a> {
-    fn new(association: &'a AtlasAssociation) -> Self {
-        Self {
-            scope_xlayer_id: association.scope.get(),
-            atlas_id: association.atlas_id,
-            lcr_offset: association
-                .lcr_offset
-                .map(splot_core::span::ByteOffset::get),
-            segment_id: association.segment_id,
-            segment_index: association.segment_index(),
-            priority_order: association.priority_order,
-            rendering_method: association.rendering_method,
-            layout: association.layout.as_ref().map(|layout| LayoutView {
-                byte_offset: layout.offset.get(),
-                external: layout.external,
-                mode: layout.atlas.mode.idc(),
-                explicit_segment_ids: layout.atlas.label.signaled_atlas_segment_ids,
-                segment_ids: &layout.atlas.label.segment_ids,
-            }),
-        }
+struct LayoutView<'a>(&'a splot_decode::AtlasLayout);
+impl Serialize for LayoutView<'_> {
+    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let (l, mut m) = (self.0, ser.serialize_map(Some(5))?);
+        m.serialize_entry("byte_offset", &l.offset.get())?;
+        m.serialize_entry("external", &l.external)?;
+        m.serialize_entry("mode", &l.atlas.mode.idc())?;
+        m.serialize_entry(
+            "explicit_segment_ids",
+            &l.atlas.label.signaled_atlas_segment_ids,
+        )?;
+        m.serialize_entry("segment_ids", &l.atlas.label.segment_ids)?;
+        m.end()
     }
 }

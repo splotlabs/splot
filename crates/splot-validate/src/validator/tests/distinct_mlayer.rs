@@ -5,438 +5,98 @@
 
 use super::*;
 
-#[test]
-fn distinct_mlayer_cases_1() {
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-            frame_obu_direct_seq_ref_layer(7, 0, 1, 0, 0)
-        ];
-        assert_err_sec(
-            &validate(&data),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-            "6.4.1",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 1)),
-            frame_obu_direct_seq_ref_layer(7, 0, 1, 0, 0)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
-            frame_obu_direct_seq_ref_layer(4, 0, 1, 0, 0)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[])
-        ];
-        assert_err(
-            &validate(&data),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-            frame_obu_direct_seq_ref_layer(7, 0, 1, 0, 0),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[]),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[])
-        ];
-        assert_err_count(
-            &validate(&data),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-            1,
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[]),
-            frame_obu_direct_seq_ref_layer(4, 0, 1, 0, 0)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-        );
-    }
-}
+const MAX_RULE: &str = "sequence-state/distinct-mlayer-count-exceeds-seq-max";
+const MULTI_RULE: &str = "hls/multiple-active-sequence-headers";
 
 #[test]
 fn distinct_mlayer_batch_1() {
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-            frame_obu_direct_seq_ref_layer(4, 0, 1, 0, 0)
-        ];
-        let report = validate(&data);
-        assert_eq!(
-            report
-                .errors()
-                .filter(|d| {
-                    d.rule_id == "sequence-state/distinct-mlayer-count-exceeds-seq-max"
-                        && d.spec_section.as_deref() == Some("6.4.1")
-                })
-                .count(),
-            1,
-            "the pre-CLK header is re-attributed to the new CVS; {{0, 1}} = 2 > 1 must fire \
-         exactly once; report was: {report}"
-        );
+    use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
+    let (s1, s2, s01) = (
+        annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
+        annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_two()),
+        annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 1)),
+    );
+    let (s_id0, s_id1) = (
+        annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)),
+        annex_b_obu(0x04, &sequence_header_payload_with_id(1, 0, 0)),
+    );
+    let f7 = |m, x| annex_b_obu_with_header(&layer_obu_header(7, 0, m, x), &[]);
+    let fr = |ty, m, x, id| frame_obu_direct_seq_ref_layer(ty, 0, m, x, id);
+    let (x1_s3, x1_s1) = (
+        sequence_obu(1, &sequence_header_payload_with_id(3, 0, 1)),
+        sequence_obu(1, &seq_header_payload_seqmaxcnt_one()),
+    );
+    let (pre_x0, pre_x1) = (
+        obus![td(), f7(0, 0), f7(1, 0), &s1],
+        obus![td(), &x1_s3, &x1_s1, f7(0, 1), f7(1, 1), fr(7, 0, 1, 0)],
+    );
+    macro_rules! max_once { ($([$($p:expr),+]);+ $(;)?) => { $({ let r = validate(&obus![$($p),+]); assert_err_sec(&r, MAX_RULE, "6.4.1"); assert_err_count(&r, MAX_RULE, 1); })+ }; }
+    max_once! {
+        [td(), &s1, fr(7, 1, 0, 0)]; [td(), &s1, fr(4, 1, 0, 0)];
+        [td(), &s01, annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one_id(1)), fr(7, 0, 0, 0), td(), &s01, f7(1, 0), fr(4, 0, 0, 1)];
+        [td(), &s1, fr(7, 0, 0, 0), td(), &s1, f7(1, 0), fr(4, 1, 0, 0)];
+        [&pre_x0]; [&pre_x1];
     }
-    {
-        {
-            let data = obus![
-                temporal_delimiter_obu(),
-                annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_two()),
-                frame_obu_direct_seq_ref_layer(7, 0, 2, 0, 0),
-                temporal_delimiter_obu(),
-                annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_two()),
-                frame_obu_direct_seq_ref_layer(4, 0, 1, 0, 0)
-            ];
-            assert_no_err(
-                &validate(&data),
-                "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-            );
-        }
-        {
-            let data = obus![
-                temporal_delimiter_obu(),
-                annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-                annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[]),
-                frame_obu_direct_seq_ref_layer(4, 0, 1, 0, 0),
-                annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[])
-            ];
-            assert_err_count(
-                &validate(&data),
-                "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-                1,
-            );
-        }
-        {
-            let data = obus![
-                temporal_delimiter_obu(),
-                annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-                annex_b_obu(0x04, &sequence_header_payload_with_id(1, 0, 1)),
-                frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
-                temporal_delimiter_obu(),
-                annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-                annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[]),
-                frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 1)
-            ];
-            assert_no_err(
-                &validate(&data),
-                "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-            );
-        }
+    chk!(cnt MAX_RULE, 1; td(), &s1, fr(7, 1, 0, 0), f7(1, 0), f7(1, 0));
+    chk!(cnt MAX_RULE, 1; td(), &s1, f7(1, 0), fr(4, 1, 0, 0), f7(1, 0));
+    chk_cases! {
+        MAX_RULE =>
+            [td(), annex_b_obu(0x04, &sequence_header_payload(0, 1)), fr(7, 1, 0, 0)] => false,
+            [td(), &s1, fr(7, 0, 0, 0), td(), fr(4, 1, 0, 0)] => false,
+            [td(), &s1, f7(1, 0)] => true,
+            [td(), &s1, fr(7, 0, 0, 0), td(), f7(1, 0), fr(4, 1, 0, 0)] => false,
+            [td(), &s2, fr(7, 2, 0, 0), td(), &s2, fr(4, 1, 0, 0)] => false,
+            [td(), &s1, annex_b_obu(0x04, &sequence_header_payload_with_id(1, 0, 1)), fr(7, 0, 0, 0), td(), &s1, f7(1, 0), fr(4, 0, 0, 1)] => false,
+            [td(), f7(0, 0), f7(1, 0), annex_b_obu(0x04, &sequence_header_payload(0, 1))] => false,
+            [td(), &x1_s3, sequence_obu(1, &sequence_header_payload(0, 1)), f7(0, 1), f7(1, 1), fr(7, 0, 1, 0)] => false;
+        MULTI_RULE =>
+            [td(), &s_id0, &s_id1, fr(7, 0, 0, 0), td(), fr(4, 0, 0, 1)] => false,
+            [td(), &s_id0, &s_id1, fr(7, 0, 0, 1)] => false,
+            [td(), &s_id0, fr(7, 0, 0, 0), &s_id1] => false;
     }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 1)),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one_id(1)),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 1)),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[]),
-            frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 1)
-        ];
-        let report = validate(&data);
-        assert_eq!(
-            report
-                .errors()
-                .filter(|d| {
-                    d.rule_id == "sequence-state/distinct-mlayer-count-exceeds-seq-max"
-                        && d.spec_section.as_deref() == Some("6.4.1")
-                })
-                .count(),
-            1,
-            "the re-seeded {{0, 1}} = 2 set exceeds the CLK-activated header's max 1 and must \
-         fire exactly once; report was: {report}"
-        );
+    let ext0 = ext_hls_seq(0);
+    for data in [obus![td(), &s1, fr(7, 1, 0, 0)], pre_x0, pre_x1] {
+        assert_no_err(&validate_opts(&data, &ext0), MAX_RULE);
     }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[]),
-            frame_obu_direct_seq_ref_layer(4, 0, 1, 0, 0)
-        ];
-        let report = validate(&data);
-        assert_eq!(
-            report
-                .errors()
-                .filter(|d| {
-                    d.rule_id == "sequence-state/distinct-mlayer-count-exceeds-seq-max"
-                        && d.spec_section.as_deref() == Some("6.4.1")
-                })
-                .count(),
-            1,
-            "the re-seeded {{0, 1}} = 2 set exceeds the re-referenced header's max 1 and must \
-         fire exactly once even though the CLK's own mlayer is already in the set; report \
-         was: {report}"
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
-            frame_obu_direct_seq_ref_layer(7, 0, 1, 0, 0)
-        ];
-        let options = ext_hls_seq(0);
-        assert_no_err(
-            &validate_opts(&data, &options),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 0, 0), &[]),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[]),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one())
-        ];
-        let report = validate(&data);
-        assert_eq!(
-            report
-                .errors()
-                .filter(|d| {
-                    d.rule_id == "sequence-state/distinct-mlayer-count-exceeds-seq-max"
-                        && d.spec_section.as_deref() == Some("6.4.1")
-                })
-                .count(),
-            1,
-            "a pre-header distinct-mlayer count must fire once on activation; report was: {report}"
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 0, 0), &[]),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[]),
-            annex_b_obu(0x04, &sequence_header_payload(0, 1))
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 0, 0), &[]),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 0), &[]),
-            annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one())
-        ];
-        let options = ext_hls_seq(0);
-        assert_no_err(
-            &validate_opts(&data, &options),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu_with_header(
-                &layer_obu_header(1, 0, 0, 1),
-                &sequence_header_payload_with_id(3, 0, 1),
+    let two = two_activation_stream();
+    check_sec(&two, MULTI_RULE, "7.3.6");
+    assert_no_err(&validate_opts(&two, &ext0), MULTI_RULE);
+    for opts in [
+        ext_hls_empty(),
+        ValidationOptions {
+            external_hls: ExternalHlsMode::Provided(
+                ExternalHlsSet::new().with_operating_point_set(0, 0),
             ),
-            annex_b_obu_with_header(
-                &layer_obu_header(1, 0, 0, 1),
-                &seq_header_payload_seqmaxcnt_one(),
-            ),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 0, 1), &[]),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 1), &[]),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 1, 0)
-        ];
-        let report = validate(&data);
-        assert_eq!(
-            report
-                .errors()
-                .filter(|d| {
-                    d.rule_id == "sequence-state/distinct-mlayer-count-exceeds-seq-max"
-                        && d.spec_section.as_deref() == Some("6.4.1")
-                })
-                .count(),
-            1,
-            "a pre-header count must fire once on frame-header activation; report was: {report}"
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu_with_header(
-                &layer_obu_header(1, 0, 0, 1),
-                &sequence_header_payload_with_id(3, 0, 1),
-            ),
-            annex_b_obu_with_header(
-                &layer_obu_header(1, 0, 0, 1),
-                &sequence_header_payload(0, 1),
-            ),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 0, 1), &[]),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 1), &[]),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 1, 0)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu_with_header(
-                &layer_obu_header(1, 0, 0, 1),
-                &sequence_header_payload_with_id(3, 0, 1),
-            ),
-            annex_b_obu_with_header(
-                &layer_obu_header(1, 0, 0, 1),
-                &seq_header_payload_seqmaxcnt_one(),
-            ),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 0, 1), &[]),
-            annex_b_obu_with_header(&layer_obu_header(7, 0, 1, 1), &[]),
-            frame_obu_direct_seq_ref_layer(7, 0, 0, 1, 0)
-        ];
-        let options = ext_hls_seq(0);
-        assert_no_err(
-            &validate_opts(&data, &options),
-            "sequence-state/distinct-mlayer-count-exceeds-seq-max",
-        );
-    }
-    {
-        {
-            let data = two_activation_stream();
-            assert_err_sec(
-                &validate(&data),
-                "hls/multiple-active-sequence-headers",
-                "7.3.6",
-            );
-        }
-        {
-            let data = obus![
-                temporal_delimiter_obu(),
-                annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)),
-                annex_b_obu(0x04, &sequence_header_payload_with_id(1, 0, 0)),
-                frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
-                temporal_delimiter_obu(),
-                frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 1)
-            ];
-            assert_no_err(&validate(&data), "hls/multiple-active-sequence-headers");
-        }
-        {
-            let data = obus![
-                temporal_delimiter_obu(),
-                annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)),
-                annex_b_obu(0x04, &sequence_header_payload_with_id(1, 0, 0)),
-                frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 1)
-            ];
-            assert_no_err(&validate(&data), "hls/multiple-active-sequence-headers");
-        }
-        {
-            let data = obus![
-                temporal_delimiter_obu(),
-                annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)),
-                frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
-                annex_b_obu(0x04, &sequence_header_payload_with_id(1, 0, 0))
-            ];
-            assert_no_err(&validate(&data), "hls/multiple-active-sequence-headers");
-        }
-        {
-            let data = two_activation_stream();
-            let options = ext_hls_seq(0);
-            assert_no_err(
-                &validate_opts(&data, &options),
-                "hls/multiple-active-sequence-headers",
-            );
-        }
+        },
+        ext_hls_seq(16),
+    ] {
+        assert_err_sec(&validate_opts(&two, &opts), MULTI_RULE, "7.3.6");
     }
 }
 
-pub(in crate::validator::tests) fn two_activation_stream() -> Vec<u8> {
+pub(crate) fn two_activation_stream() -> Vec<u8> {
     obus![
-        temporal_delimiter_obu(),
+        td(),
         annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)),
         annex_b_obu(0x04, &sequence_header_payload_with_id(1, 0, 0)),
         frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
         frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 1)
     ]
 }
-
-#[test]
-fn distinct_mlayer_batch_2() {
-    {
-        let options = ext_hls_empty();
-        let report = validate_opts(&two_activation_stream(), &options);
-        assert_err_sec(&report, "hls/multiple-active-sequence-headers", "7.3.6");
-    }
-    {
-        use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
-        let options = ValidationOptions {
-            external_hls: ExternalHlsMode::Provided(
-                ExternalHlsSet::new().with_operating_point_set(0, 0),
-            ),
-        };
-        let report = validate_opts(&two_activation_stream(), &options);
-        assert_err_sec(&report, "hls/multiple-active-sequence-headers", "7.3.6");
-    }
-    {
-        let options = ext_hls_seq(16);
-        let report = validate_opts(&two_activation_stream(), &options);
-        assert_err_sec(&report, "hls/multiple-active-sequence-headers", "7.3.6");
-    }
+pub(crate) fn seq_header_payload_monotonic(id: u32, mono: bool) -> Vec<u8> {
+    seq_header_payload_ptl(id, 0, 0, false, mono)
 }
-
-pub(in crate::validator::tests) fn seq_header_payload_monotonic(
-    seq_header_id: u32,
-    monotonic: bool,
-) -> Vec<u8> {
-    seq_header_payload_ptl(seq_header_id, 0, 0, false, monotonic)
+pub(crate) fn seq_header_obu_monotonic(x: u8, id: u32, mono: bool) -> Vec<u8> {
+    seq_header_obu_ptl(x, id, 0, 0, false, mono)
 }
-
-pub(in crate::validator::tests) fn seq_header_obu_monotonic(
-    xlayer: u8,
-    seq_header_id: u32,
-    monotonic: bool,
-) -> Vec<u8> {
-    seq_header_obu_ptl(xlayer, seq_header_id, 0, 0, false, monotonic)
-}
-
-pub(in crate::validator::tests) fn cmvs_two_layer_stream(
-    monotonic_x0: bool,
-    monotonic_x1: bool,
-) -> Vec<u8> {
+pub(crate) fn cmvs_two_layer_stream(m0: bool, m1: bool) -> Vec<u8> {
     obus![
-        temporal_delimiter_obu(),
+        td(),
         annex_b_obu(0x50, &msdo_payload(0)),
-        seq_header_obu_monotonic(0, 0, monotonic_x0),
-        seq_header_obu_monotonic(1, 1, monotonic_x1),
+        seq_header_obu_monotonic(0, 0, m0),
+        seq_header_obu_monotonic(1, 1, m1),
         annex_b_obu(0x10, &[]),
-        temporal_delimiter_obu(),
+        td(),
         frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
         frame_obu_direct_seq_ref_layer(7, 0, 0, 1, 1)
     ]

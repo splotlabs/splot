@@ -9,139 +9,15 @@ const PRIMARY_REF_NONE: u8 = 7;
 const PRIMARY_REF_CHOOSE: u8 = 8;
 const INITIAL_QP_DIFF: u32 = 512;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ResolvedCdfLoad {
-    Default,
-    LoadSlot { primary: u32, blend: Option<u32> },
-    OutOfRangePrimary { index: u8, reference_count: usize },
+macro_rules! cf_fn {
+    ($( $(#[$a:meta])* $v:vis fn $n:ident($($p:tt)*) -> $r:ty $b:block )*) => { $($( #[$a] )* $v fn $n($($p)*) -> $r $b)* };
 }
 
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn resolve_cdf_load(
-    signal_primary_ref_frame: Option<bool>,
-    primary_ref_frame: Option<u8>,
-    disable_cross_frame_cdf_init: Option<bool>,
-    ref_frame_idx: &[u32],
-    ref_state: &ReferenceHeaderState,
-    current_base_q_idx: u32,
-    current_order_hint: i32,
-    enable_avg_cdf: bool,
-    avg_cdf_type: u8,
-) -> ResolvedCdfLoad {
-    if let (Some(true), Some(primary)) = (signal_primary_ref_frame, primary_ref_frame)
-        && primary != PRIMARY_REF_NONE
-        && usize::from(primary) >= ref_frame_idx.len()
-    {
-        return ResolvedCdfLoad::OutOfRangePrimary {
-            index: primary,
-            reference_count: ref_frame_idx.len(),
-        };
-    }
-    let (derived, derived_secondary) = choose_primary_secondary_ref_frame(
-        signal_primary_ref_frame,
-        primary_ref_frame,
-        ref_frame_idx,
-        ref_state,
-        current_base_q_idx,
-        current_order_hint,
-    );
-    let mut primary = match primary_ref_frame {
-        Some(PRIMARY_REF_CHOOSE) => derived,
-        Some(p) => p,
-        None => PRIMARY_REF_NONE,
-    };
-    let mut cross_frame_init_disabled = disable_cross_frame_cdf_init == Some(true);
-    if derived == PRIMARY_REF_NONE || primary == PRIMARY_REF_NONE {
-        primary = PRIMARY_REF_NONE;
-        cross_frame_init_disabled = true;
-    }
-    if primary == PRIMARY_REF_NONE || cross_frame_init_disabled {
-        return ResolvedCdfLoad::Default;
-    }
-    let Some(&primary_slot) = ref_frame_idx.get(primary as usize) else {
-        return ResolvedCdfLoad::OutOfRangePrimary {
-            index: primary,
-            reference_count: ref_frame_idx.len(),
-        };
-    };
-    let blend = if enable_avg_cdf && avg_cdf_type == 0 {
-        let blend_frame = if primary == derived {
-            derived_secondary
-        } else {
-            derived
-        };
-        if blend_frame == PRIMARY_REF_NONE {
-            None
-        } else {
-            ref_frame_idx.get(blend_frame as usize).copied()
-        }
-    } else {
-        None
-    };
-    ResolvedCdfLoad::LoadSlot {
-        primary: primary_slot,
-        blend,
-    }
+pub_enums! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum ResolvedCdfLoad { Default, LoadSlot { primary: u32, blend: Option<u32> }, OutOfRangePrimary { index: u8, reference_count: usize }, }
 }
-
-pub fn choose_primary_secondary_ref_frame(
-    signal_primary_ref_frame: Option<bool>,
-    primary_ref_frame: Option<u8>,
-    ref_frame_idx: &[u32],
-    ref_state: &ReferenceHeaderState,
-    current_base_q_idx: u32,
-    current_order_hint: i32,
-) -> (u8, u8) {
-    let mut primary = RankedRef::NONE;
-    let mut secondary = RankedRef::NONE;
-    for (i, &slot) in ref_frame_idx.iter().enumerate() {
-        let slot = slot as usize;
-        if slot >= ref_state.active_len() {
-            continue;
-        }
-        let Some(facts) = ref_state.valid_facts(slot) else {
-            continue;
-        };
-        let counter = ref_state.counters[slot];
-        let duplicate_inter = (0..slot).any(|prior_slot| {
-            ref_state
-                .valid_facts(prior_slot)
-                .is_some_and(RefSlotFacts::is_inter)
-                && ref_state.counters[prior_slot] == counter
-        });
-        if !facts.is_inter() || facts.order_hint == RESTRICTED_ORDER_HINT || duplicate_inter {
-            continue;
-        }
-        let candidate = RankedRef::from_facts(i, facts, current_base_q_idx);
-        if candidate.beats(primary, current_order_hint) {
-            secondary = primary;
-            primary = candidate;
-        } else if candidate.beats(secondary, current_order_hint) {
-            secondary = candidate;
-        }
-    }
-    if signal_primary_ref_frame == Some(true) {
-        let signalled = primary_ref_frame.unwrap_or(PRIMARY_REF_NONE);
-        if signalled == PRIMARY_REF_NONE {
-            primary = RankedRef::NONE;
-            secondary = RankedRef::NONE;
-        } else if signalled != primary.index {
-            if secondary.index == PRIMARY_REF_NONE || secondary.index == signalled {
-                secondary = primary;
-            }
-            primary.index = signalled;
-        }
-    }
-    (primary.index, secondary.index)
-}
-
-#[derive(Clone, Copy)]
-struct RankedRef {
-    index: u8,
-    qp_diff: u32,
-    order_hint: i32,
-    ratio: i32,
-}
+pub_structs! { #[derive(Clone, Copy)] struct RankedRef { index: u8, qp_diff: u32, order_hint: i32, ratio: i32, } }
 
 impl RankedRef {
     const NONE: Self = Self {
@@ -150,42 +26,58 @@ impl RankedRef {
         order_hint: 0,
         ratio: 0,
     };
-
-    fn from_facts(index: usize, facts: &RefSlotFacts, current_base_q_idx: u32) -> Self {
-        Self {
-            index: u8::try_from(index).unwrap_or(PRIMARY_REF_NONE),
-            qp_diff: facts.base_q_idx.abs_diff(current_base_q_idx),
-            order_hint: i32::try_from(facts.order_hint).unwrap_or(i32::MAX),
-            ratio: floor_log2(u64::from(facts.width) * u64::from(facts.height)) as i32,
+    cf_fn! {
+        fn from_facts(i: usize, f: &RefSlotFacts, qp: u32) -> Self {
+            Self { index: u8::try_from(i).unwrap_or(PRIMARY_REF_NONE), qp_diff: f.base_q_idx.abs_diff(qp), order_hint: i32::try_from(f.order_hint).unwrap_or(i32::MAX), ratio: floor_log2(u64::from(f.width) * u64::from(f.height)) as i32 }
         }
-    }
-
-    fn beats(self, other: Self, current_order_hint: i32) -> bool {
-        self.qp_diff < other.qp_diff
-            || (self.qp_diff == other.qp_diff
-                && is_ref_better(
-                    current_order_hint,
-                    self.order_hint,
-                    other.order_hint,
-                    self.ratio,
-                    other.ratio,
-                ))
+        fn beats(self, o: Self, oh: i32) -> bool {
+            self.qp_diff < o.qp_diff || (self.qp_diff == o.qp_diff && is_ref_better(oh, self.order_hint, o.order_hint, self.ratio, o.ratio))
+        }
     }
 }
 
-fn is_ref_better(
-    order_hint: i32,
-    ref_disp: i32,
-    best_disp: i32,
-    ref_ratio: i32,
-    best_ratio: i32,
-) -> bool {
-    let d0 = get_relative_dist(order_hint, ref_disp).abs() - (ref_ratio << 1);
-    let d1 = get_relative_dist(order_hint, best_disp).abs() - (best_ratio << 1);
-    if d0 < d1 {
-        return true;
+cf_fn! {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn resolve_cdf_load(
+        sig: Option<bool>, pref: Option<u8>, disable: Option<bool>, ridx: &[u32], rs: &ReferenceHeaderState,
+        qp: u32, oh: i32, avg: bool, avg_ty: u8,
+    ) -> ResolvedCdfLoad {
+        if let (Some(true), Some(p)) = (sig, pref) && p != PRIMARY_REF_NONE && usize::from(p) >= ridx.len() {
+            return ResolvedCdfLoad::OutOfRangePrimary { index: p, reference_count: ridx.len() };
+        }
+        let (der, der2) = choose_primary_secondary_ref_frame(sig, pref, ridx, rs, qp, oh);
+        let mut p = match pref { Some(PRIMARY_REF_CHOOSE) => der, Some(x) => x, None => PRIMARY_REF_NONE };
+        let mut dis = disable == Some(true);
+        if der == PRIMARY_REF_NONE || p == PRIMARY_REF_NONE { p = PRIMARY_REF_NONE; dis = true; }
+        if p == PRIMARY_REF_NONE || dis { return ResolvedCdfLoad::Default; }
+        let Some(&primary) = ridx.get(p as usize) else { return ResolvedCdfLoad::OutOfRangePrimary { index: p, reference_count: ridx.len() }; };
+        let bf = if p == der { der2 } else { der };
+        let blend = (avg && avg_ty == 0 && bf != PRIMARY_REF_NONE).then(|| ridx.get(bf as usize).copied()).flatten();
+        ResolvedCdfLoad::LoadSlot { primary, blend }
     }
-    d0 == d1 && get_relative_dist(ref_disp, best_disp) > 0
+    pub fn choose_primary_secondary_ref_frame(sig: Option<bool>, pref: Option<u8>, ridx: &[u32], rs: &ReferenceHeaderState, qp: u32, oh: i32) -> (u8, u8) {
+        let (mut pri, mut sec) = (RankedRef::NONE, RankedRef::NONE);
+        for (i, &slot) in ridx.iter().enumerate() {
+            let s = slot as usize;
+            if s >= rs.active_len() { continue; }
+            let Some(f) = rs.valid_facts(s) else { continue };
+            let c = rs.counters[s];
+            let dup = (0..s).any(|p| rs.valid_facts(p).is_some_and(RefSlotFacts::is_inter) && rs.counters[p] == c);
+            if !f.is_inter() || f.order_hint == RESTRICTED_ORDER_HINT || dup { continue; }
+            let cand = RankedRef::from_facts(i, f, qp);
+            if cand.beats(pri, oh) { sec = pri; pri = cand; } else if cand.beats(sec, oh) { sec = cand; }
+        }
+        if sig == Some(true) {
+            let s = pref.unwrap_or(PRIMARY_REF_NONE);
+            if s == PRIMARY_REF_NONE { pri = RankedRef::NONE; sec = RankedRef::NONE; }
+            else if s != pri.index { if sec.index == PRIMARY_REF_NONE || sec.index == s { sec = pri; } pri.index = s; }
+        }
+        (pri.index, sec.index)
+    }
+    fn is_ref_better(oh: i32, rd: i32, bd: i32, rr: i32, br: i32) -> bool {
+        let (d0, d1) = (get_relative_dist(oh, rd).abs() - (rr << 1), get_relative_dist(oh, bd).abs() - (br << 1));
+        d0 < d1 || (d0 == d1 && get_relative_dist(rd, bd) > 0)
+    }
 }
 
 #[cfg(test)]

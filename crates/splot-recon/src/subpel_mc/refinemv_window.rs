@@ -174,11 +174,7 @@ impl Plan {
 #[expect(clippy::inline_always, reason = "per window row")]
 #[inline(always)]
 pub(super) fn lanes_at<T, const N: usize>(source: &[T], at: u32) -> Option<&[T; N]> {
-    let at = at as usize;
-    if at + N > source.len() {
-        return None;
-    }
-    source.get(at..)?.first_chunk::<N>()
+    source.get(at as usize..)?.first_chunk::<N>()
 }
 
 #[inline]

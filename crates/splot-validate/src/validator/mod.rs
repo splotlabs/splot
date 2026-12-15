@@ -18,9 +18,7 @@ use crate::diagnostic::{Diagnostic, Severity, ValidationReport};
 use crate::options::ValidationOptions;
 
 mod streaming;
-
 pub use streaming::StreamValidateError;
-
 #[cfg(test)]
 mod tests;
 
@@ -67,13 +65,11 @@ pub enum ValidationCompletion {
 }
 
 /// Observed execution of the existing OBU checks and stream finalization.
-///
-/// This coverage does not identify which conditional rules ran on each OBU. Some AV2 requirements are outside the validator's implemented check set.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ValidationCoverage {
     /// Number of parsed envelopes passed through the validator's OBU checks.
     pub checked_obus: u64,
-    /// End of the last checked OBU in absolute file bytes. Earlier IVF records may contain gaps.
+    /// End of the last checked OBU in absolute file bytes.
     pub last_checked_obu_end: Option<ByteOffset>,
     /// Number of framing failures, including malformed Annex B in IVF records.
     pub malformed_units: u64,
@@ -81,12 +77,10 @@ pub struct ValidationCoverage {
     pub finalized: bool,
 }
 
-/// Streaming findings and execution evidence. A report can represent partial input.
-///
-/// Apply severity policy to [`Self::counts`], which includes findings omitted from [`Self::report`]. Use [`Self::completion`] and [`Self::coverage`] to describe scope.
+/// Streaming findings and execution evidence.
 #[derive(Debug, Default)]
 pub struct ValidationExecution {
-    /// The first findings in the validator's emission order, within the requested cap.
+    /// The first findings in emission order, within the requested cap.
     pub report: ValidationReport,
     /// Counts of every finding emitted before the run stopped.
     pub counts: DiagnosticCounts,
@@ -99,7 +93,7 @@ pub struct ValidationExecution {
 /// Validates AV2 length-delimited bitstreams and produces a [`ValidationReport`].
 #[derive(Debug, Clone, Copy)]
 pub struct Validator {
-    /// When `true`, [`Validator::is_acceptable`] treats a report with warnings (not just errors) as a conformance failure. The set of diagnostics produced by [`Validator::validate_bytes`] is unaffected.
+    /// When `true`, [`Validator::is_acceptable`] treats warnings as conformance failures.
     pub strict: bool,
 }
 
@@ -109,26 +103,17 @@ impl Validator {
     pub fn new(strict: bool) -> Self {
         Self { strict }
     }
-
     /// Returns `true` if `report` passes under this validator's strictness.
-    ///
-    /// A report always fails if it contains any [`crate::Severity::Error`]; in [`Validator::strict`] mode it additionally fails if it contains any warning. This is the single source of truth for pass/fail (the CLI's exit status uses it).
     #[must_use]
     pub fn is_acceptable(&self, report: &ValidationReport) -> bool {
         report.is_conformant() && !(self.strict && report.warnings().next().is_some())
     }
-
-    /// Validates `data` as a raw AV2 Annex B bitstream or an IVF-wrapped Annex B bitstream with the default [`ValidationOptions`] (no external HLS).
-    ///
-    /// A malformed bitstream is reported as one or more [`crate::Severity::Error`] diagnostics, never as a panic or an `Err`.
+    /// Validates `data` as raw or IVF-wrapped Annex B with default [`ValidationOptions`].
     #[must_use]
     pub fn validate_bytes(&self, data: &[u8]) -> ValidationReport {
         self.validate_bytes_with_options(data, &ValidationOptions::default())
     }
-
-    /// Validates `data` as a raw AV2 Annex B bitstream or an IVF-wrapped Annex B bitstream using `options`.
-    ///
-    /// `options` supplies caller-provided external HLS availability (AV2 § 7.3.8); the default ([`Validator::validate_bytes`]) assumes none. A malformed bitstream is reported as one or more [`crate::Severity::Error`] diagnostics, never as a panic or an `Err`.
+    /// Validates `data` as raw or IVF-wrapped Annex B using `options`.
     #[must_use]
     pub fn validate_bytes_with_options(
         &self,
@@ -137,21 +122,17 @@ impl Validator {
     ) -> ValidationReport {
         streaming::validate_slice_with_options(data, options)
     }
-
-    /// Validates a forward-only `Read` stream (raw Annex B or IVF-wrapped Annex B), bounding peak input memory to a single temporal unit instead of the whole file.
-    ///
-    /// The report is byte-identical to [`Validator::validate_bytes`] on the same bitstream. Truncated or malformed input is reported as diagnostics, never an `Err`; the `Err` path is reserved for genuine reader I/O failures and over-cap units (see [`StreamValidateError`]).
+    /// Validates a forward-only `Read` stream with default [`ValidationOptions`].
     ///
     /// # Errors
-    /// Returns [`StreamValidateError`] for a reader I/O failure or a temporal unit exceeding the per-unit byte cap.
+    /// Returns [`StreamValidateError`] for a reader I/O failure or an over-cap temporal unit.
     pub fn validate_reader<R: Read>(
         &self,
         reader: R,
     ) -> Result<ValidationReport, StreamValidateError> {
         self.validate_reader_with_options(reader, &ValidationOptions::default())
     }
-
-    /// Validates a forward-only `Read` stream using `options` (external HLS availability, AV2 § 7.3.8).
+    /// Validates a forward-only `Read` stream using `options`.
     ///
     /// # Errors
     /// Returns [`StreamValidateError`] for a reader I/O failure or an over-cap temporal unit.
@@ -162,12 +143,7 @@ impl Validator {
     ) -> Result<ValidationReport, StreamValidateError> {
         streaming::validate_reader_with_options(reader, options)
     }
-
-    /// Runs the existing OBU checks on Annex B or IVF and reports their execution.
-    ///
-    /// The callback runs before each unit read, OBU parse and stream finalization. A read or check in progress runs until it returns. On cancellation, terminal malformation, or input failure, this retains emitted findings without running end-of-stream checks on the incomplete input.
-    ///
-    /// The diagnostic cap limits the retained report. Temporary memory during individual checks and validator state follow the existing check logic. The OBU cap bounds how much input can contribute to deferred state.
+    /// Runs streaming OBU checks and reports execution evidence under `limits`.
     pub fn validate_reader_with_evidence<R: Read>(
         &self,
         reader: R,
@@ -179,62 +155,58 @@ impl Validator {
     }
 }
 
-const IVF_DIAGNOSTIC_RULE_IDS: [&str; 5] = [
+const IVF_ERR_IDS: [&str; 5] = [
     "ivf/truncated-header",
     "ivf/invalid-signature",
     "ivf/invalid-header-length",
     "ivf/truncated-frame-header",
     "ivf/truncated-frame-payload",
 ];
-
-const IVF_WARNING_DIAGNOSTIC_RULE_IDS: [&str; 1] = ["ivf/trailing-partial-frame-header"];
+const IVF_WARN_IDS: [&str; 1] = ["ivf/trailing-partial-frame-header"];
 
 pub(super) fn parse_error_diagnostic(error: &Error) -> Diagnostic {
     syntax_error_diagnostic(error)
         .unwrap_or_else(|| payload_parse_error_diagnostic(error, "Annex B"))
 }
 
-fn ivf_diagnostic(
-    severity: Severity,
+fn ivf_diag(
+    sev: Severity,
     allowed: &[&str],
-    rule_id: &'static str,
-    message: String,
-    offset: ByteOffset,
+    id: &'static str,
+    msg: String,
+    off: ByteOffset,
 ) -> Diagnostic {
-    debug_assert!(allowed.contains(&rule_id));
-    Diagnostic::new(severity, rule_id, message)
+    debug_assert!(allowed.contains(&id));
+    Diagnostic::new(sev, id, msg)
         .with_spec_section("IVF")
-        .with_byte_offset(offset)
+        .with_byte_offset(off)
 }
-
-pub(super) fn ivf_error_diagnostic(error: &IvfError) -> Diagnostic {
-    ivf_diagnostic(
+pub(super) fn ivf_error_diagnostic(e: &IvfError) -> Diagnostic {
+    ivf_diag(
         Severity::Error,
-        &IVF_DIAGNOSTIC_RULE_IDS,
-        error.rule_id(),
-        error.to_string(),
-        error.offset(),
+        &IVF_ERR_IDS,
+        e.rule_id(),
+        e.to_string(),
+        e.offset(),
     )
 }
-
-pub(super) fn ivf_warning_diagnostic(warning: &IvfWarning) -> Diagnostic {
-    ivf_diagnostic(
+pub(super) fn ivf_warning_diagnostic(w: &IvfWarning) -> Diagnostic {
+    ivf_diag(
         Severity::Warning,
-        &IVF_WARNING_DIAGNOSTIC_RULE_IDS,
-        warning.rule_id(),
-        warning.to_string(),
-        warning.offset(),
+        &IVF_WARN_IDS,
+        w.rule_id(),
+        w.to_string(),
+        w.offset(),
     )
 }
 
-/// Parse the payload once for both stateful and stateless checks.
 pub(super) fn process_obu(
-    context: &mut ValidatorContext,
+    ctx: &mut ValidatorContext,
     obu: &ObuEnvelope<'_>,
-    options: &ValidationOptions,
-    report: &mut ValidationReport,
+    opt: &ValidationOptions,
+    rep: &mut ValidationReport,
 ) {
     let mut parsed = ParsedObuPayload::parse(obu);
-    context.observe_obu(obu, &mut parsed, options, report);
-    run_obu_checks(obu, &parsed, report);
+    ctx.observe_obu(obu, &mut parsed, opt, rep);
+    run_obu_checks(obu, &parsed, rep);
 }

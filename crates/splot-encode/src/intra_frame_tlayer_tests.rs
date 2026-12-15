@@ -61,10 +61,9 @@ fn sub_bitstream(packets: &[Packet], n: u8) -> Vec<Vec<u8>> {
             kept.iter()
                 .any(|obu| codes_frame(obu.header.obu_type))
                 .then(|| {
-                    let mut w = splot_core::write::BitWriter::new();
+                    let mut w = crate::write::BitWriter::new();
                     for obu in kept {
-                        splot_core::write::write_annexb_obu(&mut w, &obu.header, obu.payload)
-                            .unwrap();
+                        crate::write::write_annexb_obu(&mut w, &obu.header, obu.payload).unwrap();
                     }
                     w.into_bytes()
                 })

@@ -14,23 +14,19 @@ use super::{
 };
 
 const MAX_RESIDUAL_BLOCK_AXIS_N4: usize = 64;
-const MAX_RESIDUAL_CHUNKS_PER_AXIS: usize = MAX_RESIDUAL_BLOCK_AXIS_N4 / CHUNK_64_N4;
-const MAX_RESIDUAL_CHUNKS: usize = MAX_RESIDUAL_CHUNKS_PER_AXIS * MAX_RESIDUAL_CHUNKS_PER_AXIS;
+const MAX_RESIDUAL_CHUNKS: usize =
+    (MAX_RESIDUAL_BLOCK_AXIS_N4 / CHUNK_64_N4) * (MAX_RESIDUAL_BLOCK_AXIS_N4 / CHUNK_64_N4);
 pub(super) const MAX_DEFERRED_CHROMA_PLANES: usize = MAX_RESIDUAL_CHUNKS * CHROMA_PLANES.len();
 pub const MAX_RESIDUAL_PLANES: usize = MAX_RESIDUAL_CHUNKS + MAX_DEFERRED_CHROMA_PLANES;
 
-pub enum ResidualPlanInput {
-    Rect {
-        luma_plan: RectLumaPlan,
-        chroma_plan: Option<RectChromaPlan>,
-        luma_fsc_mode: bool,
-        luma_lossless_tx_size: Option<usize>,
-        lossless: bool,
-    },
-    Chroma {
-        chroma_plan: RectChromaPlan,
-        lossless_luma_fsc: bool,
-    },
+pub_enums! {
+    pub enum ResidualPlanInput {
+        Rect {
+            luma_plan: RectLumaPlan, chroma_plan: Option<RectChromaPlan>,
+            luma_fsc_mode: bool, luma_lossless_tx_size: Option<usize>, lossless: bool,
+        },
+        Chroma { chroma_plan: RectChromaPlan, lossless_luma_fsc: bool },
+    }
 }
 
 impl ResidualPlanInput {
@@ -58,272 +54,128 @@ impl ResidualPlanInput {
             Self::Chroma {
                 chroma_plan,
                 lossless_luma_fsc,
-            } => plan_chroma(sink, block_ctx, chroma_plan, lossless_luma_fsc),
+            } => {
+                let cb = block_ctx.plane_block(PlaneId::U);
+                let mut wrapped = |mut plane: ResidualPlanePlan| {
+                    if lossless_luma_fsc {
+                        plane.reconstruction_tx_type = Some(IDTX as u8);
+                    }
+                    sink(plane)
+                };
+                push_chroma_plans(
+                    &mut wrapped,
+                    block_ctx,
+                    chroma_reconstruction(chroma_plan)?,
+                    (cb.width4(), cb.height4()),
+                    false,
+                    false,
+                )
+            }
         }
     }
 }
 
-fn plan_chroma<E: From<ResidualPlanError>>(
-    sink: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>,
-    block_ctx: BlockCtx,
-    chroma_plan: RectChromaPlan,
-    lossless_luma_fsc: bool,
-) -> Result<(), E> {
-    let chroma_block = block_ctx.plane_block(PlaneId::U);
-    let mut sink = |mut plane: ResidualPlanePlan| {
-        if lossless_luma_fsc {
-            plane.reconstruction_tx_type = Some(IDTX as u8);
-        }
-        sink(plane)
+macro_rules! plan_fns {
+    () => {};
+    ($vis:vis fn $n:ident $([$($g:tt)*])? ($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
+        $vis fn $n $(<$($g)*>)? ($($a)*) -> $t { $b }
+        plan_fns! { $($r)* }
     };
-    push_chroma_plans(
-        &mut sink,
-        block_ctx,
-        chroma_reconstruction(chroma_plan)?,
-        chroma_block.width4(),
-        chroma_block.height4(),
-        false,
-        false,
-    )
-}
-
-fn chroma_reconstruction(
-    plan: RectChromaPlan,
-) -> Result<ResidualReconstructionPlan, ResidualPlanError> {
-    Ok(match plan {
-        RectChromaPlan::Mode(SupportedChromaMode::Dc, None) => {
-            ResidualReconstructionPlan::Rect { use_tcq: false }
-        }
-        RectChromaPlan::Mode(mode, dpcm) => ResidualReconstructionPlan::Chroma { mode, dpcm },
-        RectChromaPlan::Directional {
-            mode,
-            angle_delta_uv,
-            dpcm,
-        } => ResidualReconstructionPlan::ChromaDirectional {
-            mode,
-            angle_delta_uv,
-            dpcm,
-        },
-        RectChromaPlan::Cfl {
-            params,
-            cfl_ds_filter_index,
-            sb_mib,
-        } => ResidualReconstructionPlan::ChromaCfl {
-            params,
-            cfl_ds_filter_index,
-            sb_mib: u8::try_from(sb_mib).map_err(|_| ResidualPlanError::InvalidGeometry)?,
-        },
-    })
 }
 
 impl ResidualPlanePlan {
-    #[expect(clippy::too_many_arguments)]
-    fn new(
-        block_ctx: BlockCtx,
-        plane_id: PlaneId,
-        reconstruction: ResidualReconstructionPlan,
-        residual_width4: usize,
-        residual_height4: usize,
-        fsc_mode: bool,
-        txb_skip_fsc_mode: bool,
-        tx_size_override: Option<usize>,
-        defer_reconstruction: bool,
-    ) -> core::result::Result<Self, ResidualPlanError> {
-        let (rect, rect_tx) = block_ctx.plane_geometry(plane_id);
-        let block = block_ctx.frame().plane_block(rect, rect_tx, plane_id);
-        let tx = block.tx();
-        let tx_size = match tx_size_override {
-            Some(tx_size) => tx_size,
-            None => tx_size_index(tx.width_log2(), tx.height_log2())
-                .map_err(|_| ResidualPlanError::InvalidGeometry)?,
+    plan_fns! {
+        fn new(
+            block_ctx: BlockCtx, plane_id: PlaneId, reconstruction: ResidualReconstructionPlan,
+            (rw4, rh4): (usize, usize), (fsc_mode, txb_skip_fsc_mode, defer_reconstruction): (bool, bool, bool),
+            tx_size_override: Option<usize>,
+        ) -> core::result::Result<Self, ResidualPlanError> => {
+            let (rect, rect_tx) = block_ctx.plane_geometry(plane_id);
+            let block = block_ctx.frame().plane_block(rect, rect_tx, plane_id);
+            let tx = block.tx();
+            let tx_size = match tx_size_override {
+                Some(ts) => ts,
+                None => tx_size_index(tx.width_log2(), tx.height_log2()).map_err(|_| ResidualPlanError::InvalidGeometry)?,
+            };
+            Ok(Self {
+                plane_id, rect, tx_size: u8::try_from(tx_size).map_err(|_| ResidualPlanError::InvalidGeometry)?,
+                x: block.x() as u32, y: block.y() as u32, tx, residual_width4: rw4 as u16, residual_height4: rh4 as u16,
+                fsc_mode, txb_skip_fsc_mode, zero_corners: false, defer_reconstruction,
+                tx_partitioned: tx.width4() != rw4 || tx.height4() != rh4, reconstruction_tx_type: None, reconstruction,
+            })
         };
-        Ok(Self {
-            plane_id,
-            rect,
-            tx_size: u8::try_from(tx_size).map_err(|_| ResidualPlanError::InvalidGeometry)?,
-            x: block.x() as u32,
-            y: block.y() as u32,
-            tx,
-            residual_width4: residual_width4 as u16,
-            residual_height4: residual_height4 as u16,
-            fsc_mode,
-            txb_skip_fsc_mode,
-            zero_corners: false,
-            defer_reconstruction,
-            tx_partitioned: tx.width4() != residual_width4 || tx.height4() != residual_height4,
-            reconstruction_tx_type: None,
-            reconstruction,
-        })
     }
 }
 
-fn plan_rect<E: From<ResidualPlanError>>(
-    planes: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>,
-    block_ctx: BlockCtx,
-    luma_plan: RectLumaPlan,
-    chroma_plan: Option<RectChromaPlan>,
-    luma_fsc_mode: bool,
-    luma_lossless_tx_size: Option<usize>,
-    lossless: bool,
-) -> Result<(), E> {
-    let luma_reconstruction = ResidualReconstructionPlan::Luma(luma_plan);
-    let chroma_reconstruction = chroma_plan.map(chroma_reconstruction).transpose()?;
-    let block = block_ctx.block();
-    let width_chunks = (block.width4() >> 4).max(1);
-    let height_chunks = (block.height4() >> 4).max(1);
-    if block.width4() > MAX_RESIDUAL_BLOCK_AXIS_N4 || block.height4() > MAX_RESIDUAL_BLOCK_AXIS_N4 {
-        return Err(ResidualPlanError::InvalidGeometry.into());
-    }
-    let (sub_x, sub_y) =
-        crate::tile::block_context::plane_subsampling(block_ctx.chroma(), PlaneId::U);
-    let double_chroma_w = sub_x != 0 && width_chunks > 1 && !lossless;
-    let double_chroma_h = sub_y != 0 && height_chunks > 1 && !lossless;
-    let defer_chroma_reconstruction = matches!(
-        chroma_reconstruction,
-        Some(ResidualReconstructionPlan::ChromaCfl { .. })
-    ) && (width_chunks > 1 || height_chunks > 1);
-    let chroma_block = block_ctx.plane_block(PlaneId::U);
-    let single_chunk = width_chunks == 1 && height_chunks == 1;
-    for start_chunk_y in (0..height_chunks).step_by(2) {
-        for start_chunk_x in (0..width_chunks).step_by(2) {
-            for chunk_y in start_chunk_y..(start_chunk_y + 2).min(height_chunks) {
-                for chunk_x in start_chunk_x..(start_chunk_x + 2).min(width_chunks) {
-                    if block.row4() + chunk_y * CHUNK_64_N4 >= block_ctx.frame_mi_rows()
-                        || block.col4() + chunk_x * CHUNK_64_N4 >= block_ctx.frame_mi_cols()
-                    {
-                        continue;
-                    }
-                    let y_ctx = if single_chunk {
-                        block_ctx
-                    } else {
-                        residual_chunk_ctx(block_ctx, chunk_x, chunk_y, 1, 1)?
-                    };
-                    planes(ResidualPlanePlan::new(
-                        y_ctx,
-                        PlaneId::Y,
-                        luma_reconstruction.for_luma_transform_row(chunk_y == 0),
-                        block.width4(),
-                        block.height4(),
-                        luma_fsc_mode,
-                        luma_fsc_mode,
-                        luma_lossless_tx_size,
-                        false,
-                    )?)?;
-                    if let Some(reconstruction) = chroma_reconstruction
-                        && (!double_chroma_w || chunk_x.is_multiple_of(2))
-                        && (!double_chroma_h || chunk_y.is_multiple_of(2))
-                    {
-                        let chroma_ctx = if single_chunk {
-                            block_ctx
-                        } else {
-                            residual_chunk_ctx(
-                                block_ctx,
-                                chunk_x,
-                                chunk_y,
-                                if double_chroma_w { 2 } else { 1 },
-                                if double_chroma_h { 2 } else { 1 },
-                            )?
-                        };
-                        push_chroma_plans(
-                            planes,
-                            chroma_ctx,
-                            reconstruction,
-                            chroma_block.width4(),
-                            chroma_block.height4(),
-                            luma_fsc_mode,
-                            defer_chroma_reconstruction,
-                        )?;
+plan_fns! {
+    fn chroma_reconstruction(plan: RectChromaPlan) -> Result<ResidualReconstructionPlan, ResidualPlanError> => Ok(match plan {
+        RectChromaPlan::Mode(SupportedChromaMode::Dc, None) => ResidualReconstructionPlan::Rect { use_tcq: false },
+        RectChromaPlan::Mode(mode, dpcm) => ResidualReconstructionPlan::Chroma { mode, dpcm },
+        RectChromaPlan::Directional { mode, angle_delta_uv, dpcm } => ResidualReconstructionPlan::ChromaDirectional { mode, angle_delta_uv, dpcm },
+        RectChromaPlan::Cfl { params, cfl_ds_filter_index, sb_mib } => ResidualReconstructionPlan::ChromaCfl {
+            params, cfl_ds_filter_index, sb_mib: u8::try_from(sb_mib).map_err(|_| ResidualPlanError::InvalidGeometry)?,
+        },
+    });
+    fn plan_rect[E: From<ResidualPlanError>](
+        planes: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>, block_ctx: BlockCtx,
+        luma_plan: RectLumaPlan, chroma_plan: Option<RectChromaPlan>,
+        luma_fsc_mode: bool, luma_lossless_tx_size: Option<usize>, lossless: bool,
+    ) -> Result<(), E> => {
+        let (luma_recon, chroma_recon) = (ResidualReconstructionPlan::Luma(luma_plan), chroma_plan.map(chroma_reconstruction).transpose()?);
+        let block = block_ctx.block();
+        if block.width4() > MAX_RESIDUAL_BLOCK_AXIS_N4 || block.height4() > MAX_RESIDUAL_BLOCK_AXIS_N4 {
+            return Err(ResidualPlanError::InvalidGeometry.into());
+        }
+        let (w_chunks, h_chunks) = ((block.width4() >> 4).max(1), (block.height4() >> 4).max(1));
+        let (sub_x, sub_y) = crate::tile::block_context::plane_subsampling(block_ctx.chroma(), PlaneId::U);
+        let (dbl_w, dbl_h) = (sub_x != 0 && w_chunks > 1 && !lossless, sub_y != 0 && h_chunks > 1 && !lossless);
+        let defer = matches!(chroma_recon, Some(ResidualReconstructionPlan::ChromaCfl { .. })) && (w_chunks > 1 || h_chunks > 1);
+        let (cb, single) = (block_ctx.plane_block(PlaneId::U), w_chunks == 1 && h_chunks == 1);
+        for sy in (0..h_chunks).step_by(2) {
+            for sx in (0..w_chunks).step_by(2) {
+                for cy in sy..(sy + 2).min(h_chunks) {
+                    for cx in sx..(sx + 2).min(w_chunks) {
+                        if block.row4() + cy * CHUNK_64_N4 >= block_ctx.frame_mi_rows() || block.col4() + cx * CHUNK_64_N4 >= block_ctx.frame_mi_cols() { continue; }
+                        let y_ctx = if single { block_ctx } else { residual_chunk_ctx(block_ctx, cx, cy, 1, 1)? };
+                        planes(ResidualPlanePlan::new(y_ctx, PlaneId::Y, luma_recon.for_luma_transform_row(cy == 0), (block.width4(), block.height4()), (luma_fsc_mode, luma_fsc_mode, false), luma_lossless_tx_size)?)?;
+                        if let Some(recon) = chroma_recon && (!dbl_w || cx.is_multiple_of(2)) && (!dbl_h || cy.is_multiple_of(2)) {
+                            let c_ctx = if single { block_ctx } else { residual_chunk_ctx(block_ctx, cx, cy, 1 + usize::from(dbl_w), 1 + usize::from(dbl_h))? };
+                            push_chroma_plans(planes, c_ctx, recon, (cb.width4(), cb.height4()), luma_fsc_mode, defer)?;
+                        }
                     }
                 }
             }
         }
-    }
-    Ok(())
-}
-
-fn residual_chunk_ctx(
-    block_ctx: BlockCtx,
-    chunk_x: usize,
-    chunk_y: usize,
-    chunk_width: usize,
-    chunk_height: usize,
-) -> core::result::Result<BlockCtx, ResidualPlanError> {
-    let block = block_ctx.block();
-    let (block, tx) = residual_chunk_geometry(block, chunk_x, chunk_y, chunk_width, chunk_height)?;
-    let mut chunk_ctx = BlockCtx::from_frame(block, tx, block_ctx.frame());
-    if let Some((chroma_ref, chroma_tx)) = block_ctx.chroma_ref() {
-        let (chroma_ref, chroma_tx) = if chroma_ref.width4() == block_ctx.block().width4()
-            && chroma_ref.height4() == block_ctx.block().height4()
-        {
-            residual_chunk_geometry(chroma_ref, chunk_x, chunk_y, chunk_width, chunk_height)?
-        } else {
-            (chroma_ref, chroma_tx)
-        };
-        chunk_ctx = chunk_ctx.with_chroma_ref(chroma_ref, chroma_tx);
-    }
-    Ok(chunk_ctx)
-}
-
-fn residual_chunk_geometry(
-    block: BlockRect,
-    chunk_x: usize,
-    chunk_y: usize,
-    chunk_width: usize,
-    chunk_height: usize,
-) -> core::result::Result<(BlockRect, TxShape), ResidualPlanError> {
-    let offset_x4 = chunk_x
-        .checked_mul(CHUNK_64_N4)
-        .ok_or(ResidualPlanError::InvalidGeometry)?;
-    let offset_y4 = chunk_y
-        .checked_mul(CHUNK_64_N4)
-        .ok_or(ResidualPlanError::InvalidGeometry)?;
-    let width4 = block
-        .width4()
-        .checked_sub(offset_x4)
-        .ok_or(ResidualPlanError::InvalidGeometry)?
-        .min(CHUNK_64_N4.saturating_mul(chunk_width));
-    let height4 = block
-        .height4()
-        .checked_sub(offset_y4)
-        .ok_or(ResidualPlanError::InvalidGeometry)?
-        .min(CHUNK_64_N4.saturating_mul(chunk_height));
-    let row4 = block
-        .row4()
-        .checked_add(offset_y4)
-        .ok_or(ResidualPlanError::InvalidGeometry)?;
-    let col4 = block
-        .col4()
-        .checked_add(offset_x4)
-        .ok_or(ResidualPlanError::InvalidGeometry)?;
-    let tx = TxShape::from_luma_4x4(width4, height4).ok_or(ResidualPlanError::InvalidGeometry)?;
-    Ok((BlockRect::new(row4, col4, width4, height4), tx))
-}
-
-fn push_chroma_plans<E: From<ResidualPlanError>>(
-    planes: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>,
-    block_ctx: BlockCtx,
-    reconstruction: ResidualReconstructionPlan,
-    residual_width4: usize,
-    residual_height4: usize,
-    txb_skip_fsc_mode: bool,
-    defer_reconstruction: bool,
-) -> Result<(), E> {
-    let u = ResidualPlanePlan::new(
-        block_ctx,
-        PlaneId::U,
-        reconstruction,
-        residual_width4,
-        residual_height4,
-        false,
-        txb_skip_fsc_mode,
-        None,
-        defer_reconstruction,
-    )?;
-    planes(u)?;
-    planes(ResidualPlanePlan {
-        plane_id: PlaneId::V,
-        ..u
-    })
+        Ok(())
+    };
+    fn residual_chunk_ctx(block_ctx: BlockCtx, cx: usize, cy: usize, cw: usize, ch: usize) -> core::result::Result<BlockCtx, ResidualPlanError> => {
+        let (block, tx) = residual_chunk_geometry(block_ctx.block(), cx, cy, cw, ch)?;
+        let mut ctx = BlockCtx::from_frame(block, tx, block_ctx.frame());
+        if let Some((cref, ctx_tx)) = block_ctx.chroma_ref() {
+            let (cref, ctx_tx) = if cref.width4() == block_ctx.block().width4() && cref.height4() == block_ctx.block().height4() {
+                residual_chunk_geometry(cref, cx, cy, cw, ch)?
+            } else { (cref, ctx_tx) };
+            ctx = ctx.with_chroma_ref(cref, ctx_tx);
+        }
+        Ok(ctx)
+    };
+    fn residual_chunk_geometry(block: BlockRect, cx: usize, cy: usize, cw: usize, ch: usize) -> core::result::Result<(BlockRect, TxShape), ResidualPlanError> => {
+        let geo = |v: Option<usize>| v.ok_or(ResidualPlanError::InvalidGeometry);
+        let (ox, oy) = (geo(cx.checked_mul(CHUNK_64_N4))?, geo(cy.checked_mul(CHUNK_64_N4))?);
+        let w4 = geo(block.width4().checked_sub(ox))?.min(CHUNK_64_N4.saturating_mul(cw));
+        let h4 = geo(block.height4().checked_sub(oy))?.min(CHUNK_64_N4.saturating_mul(ch));
+        let (r4, c4) = (geo(block.row4().checked_add(oy))?, geo(block.col4().checked_add(ox))?);
+        let tx = TxShape::from_luma_4x4(w4, h4).ok_or(ResidualPlanError::InvalidGeometry)?;
+        Ok((BlockRect::new(r4, c4, w4, h4), tx))
+    };
+    fn push_chroma_plans[E: From<ResidualPlanError>](
+        planes: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>, block_ctx: BlockCtx,
+        recon: ResidualReconstructionPlan, res4: (usize, usize), txb_skip_fsc: bool, defer: bool,
+    ) -> Result<(), E> => {
+        let u = ResidualPlanePlan::new(block_ctx, PlaneId::U, recon, res4, (false, txb_skip_fsc, defer), None)?;
+        planes(u)?;
+        planes(ResidualPlanePlan { plane_id: PlaneId::V, ..u })
+    };
 }
 
 #[cfg(test)]

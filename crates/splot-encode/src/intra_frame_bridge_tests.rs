@@ -296,9 +296,9 @@ fn bridge_frames_preserves_deferred_pending_sef_and_uses_unwritten_anchor_slot()
             "TL0 sub-bitstream must not keep a bridge in a TU without an output frame"
         );
         if has_frame {
-            let mut w = splot_core::write::BitWriter::new();
+            let mut w = crate::write::BitWriter::new();
             for obu in kept {
-                splot_core::write::write_annexb_obu(&mut w, &obu.header, obu.payload).unwrap();
+                crate::write::write_annexb_obu(&mut w, &obu.header, obu.payload).unwrap();
             }
             tl0_sub.extend_from_slice(&w.into_bytes());
         }

@@ -613,6 +613,7 @@ fn monochrome_obu(level: u8) -> splot_core::headers::quantizer_matrix::Quantizer
 #[test]
 fn encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome() {
     use crate::headers::{ObuLayerScope, encode_quantizer_matrix_obu};
+    use crate::write::{BitWriter, write_quantizer_matrix};
     use splot_core::annexb::parse_annex_b_obus_partial;
     use splot_core::bitio::BitReader;
     use splot_core::headers::quantizer_matrix::parse_quantizer_matrix;
@@ -623,7 +624,6 @@ fn encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome() {
     use splot_core::span::ByteOffset;
     use splot_core::syntax::{SyntaxLimits, SyntaxRecorder, SyntaxValue};
     use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
-    use splot_core::write::{BitWriter, write_quantizer_matrix};
 
     let model = symmetric_3plane_obu(8);
     let obu =

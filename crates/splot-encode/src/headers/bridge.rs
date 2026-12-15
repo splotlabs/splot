@@ -10,12 +10,12 @@ use crate::headers::inter_stream::{
     ref_scale_valid, write_refresh_frame_flags,
 };
 use crate::headers::stream::{FrameFilmGrain, write_film_grain_config};
+use crate::write::{BitWriter, WriteError};
 use splot_core::headers::frame::inter::ref_dims;
 use splot_core::headers::frame::size::ceil_log2;
 use splot_core::headers::frame::{FrameHeaderParseStatus, FrameSize, ReferenceHeaderState};
 use splot_core::headers::sequence::{MAX_REF_FRAMES, SequenceHeader};
 use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
-use splot_core::write::{BitWriter, WriteError};
 
 /// Frame-level parameters of [`build_bridge_frame_header`] (AV2 § 5.18.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -25,20 +25,20 @@ const GEOMETRY: [usize; 4] = [SOURCE, SOURCE, SOURCE, SOURCE * SOURCE];
 const SECOND_X: i32 = 128;
 
 fn guarded<T: Copy>(
-    w: usize,
-    h: usize,
+    bw: usize,
+    bh: usize,
     stride: usize,
     guard: T,
     samples: impl Iterator<Item = T>,
 ) -> Vec<T> {
-    let mut output = vec![guard; 2 + h * stride];
-    output[1..]
+    let mut out = vec![guard; 2 + bh * stride];
+    out[1..]
         .chunks_mut(stride)
-        .take(h)
-        .flat_map(|row| &mut row[..w])
+        .take(bh)
+        .flat_map(|row| &mut row[..bw])
         .zip(samples)
-        .for_each(|(out, sample)| *out = sample);
-    output
+        .for_each(|(dst, val)| *dst = val);
+    out
 }
 
 struct MotionCase<'a> {
@@ -57,138 +57,119 @@ struct MotionCase<'a> {
 
 impl MotionCase<'_> {
     fn pixels(&self, pixels: &[u16]) -> Vec<u8> {
-        let [w, h] = self.dimensions;
+        let [bw, bh] = self.dimensions;
         guarded(
-            w,
-            h,
+            bw,
+            bh,
             self.stride,
             BYTE_GUARD,
             pixels.iter().map(|&v| u8::try_from(v).unwrap()),
         )
     }
 
-    fn compound_pixels(&self, predictions: [&[i32]; 2]) -> Vec<u8> {
-        let [w, h] = self.dimensions;
-        let stride = self.stride;
-        guarded(
-            w,
-            h,
-            stride,
-            BYTE_GUARD,
-            predictions[0]
-                .iter()
-                .zip(predictions[1])
-                .map(|(&left, &right)| {
-                    u8::try_from(blend_compound_average_weighted_sample(
-                        left,
-                        right,
-                        BitDepth::Eight,
-                        self.forward as i16,
-                    ))
-                    .unwrap()
-                }),
-        )
+    fn compound_pixels(&self, preds: [&[i32]; 2]) -> Vec<u8> {
+        let ([bw, bh], fwd) = (self.dimensions, self.forward as i16);
+        let iter = preds[0].iter().zip(preds[1]).map(|(&lhs, &rhs)| {
+            u8::try_from(blend_compound_average_weighted_sample(
+                lhs,
+                rhs,
+                BitDepth::Eight,
+                fwd,
+            ))
+            .unwrap()
+        });
+        guarded(bw, bh, self.stride, BYTE_GUARD, iter)
     }
 
     #[cfg(target_arch = "aarch64")]
     fn check<T: Copy + Debug + Eq + From<u8> + BitXor<Output = T>, R: Debug + Eq>(
         &self,
-        operation: &str,
-        (variant, info, dispatch): (&str, FamilyInfo, bool),
-        (expected, result): (&[T], R),
+        op: &str,
+        (var, info, dispatch): (&str, FamilyInfo, bool),
+        expected: (&[T], R),
         call: impl FnMut(&mut [T]) -> R,
     ) {
         self.measure(
-            operation,
-            (variant, &info.implementation(), dispatch),
+            op,
+            (var, &info.implementation(), dispatch),
             KernelSource::NativeSimd(info.isa),
-            (expected, result),
+            expected,
             call,
         );
     }
 
     fn measure<T: Copy + Debug + Eq + From<u8> + BitXor<Output = T>, R: Debug + Eq>(
         &self,
-        operation: &str,
-        (variant, implementation, dispatch): (&str, &str, bool),
+        op: &str,
+        (var, imp, dispatch): (&str, &str, bool),
         source: KernelSource<'_>,
         (expected, result): (&[T], R),
         mut call: impl FnMut(&mut [T]) -> R,
     ) {
-        let workload = format!("{}/{operation}", self.label);
-        let label = format!("{workload}/{variant}");
+        let (wl, label) = (
+            format!("{}/{op}", self.label),
+            format!("{}/{op}/{var}", self.label),
+        );
         if !crate::kernel_timing::selected_case(&label) {
             return;
         }
-        let [w, h] = self.dimensions;
-        let [x, y] = self.phase;
-        let stride = self.stride;
-        let filter = self.filter;
-        let direction = self.direction;
-        let guard = expected[0];
-        let pair = operation == "paired-put";
-        let second = pair || operation.starts_with("compound-") || operation.starts_with("cell-");
-        let second_start = if second {
-            format!(r#", "reference1_start_q10":[{},{y}]"#, x + self.second_x)
+        let ([bw, bh], [px, py], st, guard) =
+            (self.dimensions, self.phase, self.stride, expected[0]);
+        let pair = op == "paired-put";
+        let sec = pair || op.starts_with("compound-") || op.starts_with("cell-");
+        let sec_s = if sec {
+            format!(r#", "reference1_start_q10":[{},{py}]"#, px + self.second_x)
         } else {
             String::new()
         };
-        let descriptor = format!(
-            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{w},{h}],"direction":"{direction}","filter":"{filter}","source_shape":[{SOURCE},{SOURCE}],"source_stride":{SOURCE},"start_q10":[{x},{y}],"destination_stride":{stride},"destination_offset":1,"seed":193,"guard":{guard:?},"pixels_per_call":{}{}}}"#,
-            w * h * (1 + usize::from(pair)),
-            if operation == "byte-put" {
-                String::new()
-            } else if operation.ends_with("-average") {
-                format!(
-                    r#", "operation":"{operation}","forward":{FORWARD},"pred0_order":"reverse-raster""#
-                )
-            } else if operation == "bilinear-u8-u16" {
-                format!(
-                    r#", "operation":"{operation}","source_type":"u8","destination_type":"u16""#
-                )
-            } else {
-                format!(
-                    r#", "operation":"{operation}","forward":{}{second_start}"#,
-                    self.forward
-                )
-            },
+        let extra = match op {
+            "byte-put" => String::new(),
+            "bilinear-u8-u16" => {
+                format!(r#", "operation":"{op}","source_type":"u8","destination_type":"u16""#)
+            }
+            _ if op.ends_with("-average") => format!(
+                r#", "operation":"{op}","forward":{FORWARD},"pred0_order":"reverse-raster""#
+            ),
+            _ => format!(r#", "operation":"{op}","forward":{}{sec_s}"#, self.forward),
+        };
+        let desc = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{bw},{bh}],"direction":"{}","filter":"{}","source_shape":[{SOURCE},{SOURCE}],"source_stride":{SOURCE},"start_q10":[{px},{py}],"destination_stride":{st},"destination_offset":1,"seed":193,"guard":{guard:?},"pixels_per_call":{}{extra}}}"#,
+            self.direction,
+            self.filter,
+            bw * bh * (1 + usize::from(pair))
         );
-        let fixture = Fixture {
-            workload_id: &workload,
-            descriptor: &descriptor,
+        let fix = Fixture {
+            workload_id: &wl,
+            descriptor: &desc,
             input_fingerprint: self.signature,
             requested_policy: self.policy,
             resolved_backend: self.backend,
-            implementation,
+            implementation: imp,
             source,
             production_dispatch: dispatch,
         };
-        let mut output = vec![guard; expected.len()];
+        let mut out = vec![guard; expected.len()];
         if std::env::var_os("SPLOT_KERNEL_VERIFY").is_some() {
-            let area = h * stride;
-            let plane = area + 2;
-            for (dst, want) in output
-                .chunks_exact_mut(plane)
-                .zip(expected.chunks_exact(plane))
-            {
-                for (dst, want) in dst[1..=area]
-                    .chunks_exact_mut(stride)
-                    .zip(want[1..=area].chunks_exact(stride))
+            let (area, pl) = (bh * st, bh * st + 2);
+            for (dst, want) in out.chunks_exact_mut(pl).zip(expected.chunks_exact(pl)) {
+                for (dr, wr) in dst[1..=area]
+                    .chunks_exact_mut(st)
+                    .zip(want[1..=area].chunks_exact(st))
                 {
-                    for (dst, &sample) in dst[..w].iter_mut().zip(&want[..w]) {
-                        *dst = sample ^ T::from(1);
+                    for (dv, &wv) in dr[..bw].iter_mut().zip(&wr[..bw]) {
+                        *dv = wv ^ T::from(1);
                     }
                 }
             }
         }
         checked_case(
             &label,
-            &fixture,
-            output.as_mut_slice(),
-            |out| call(&mut out[1..]),
-            |out, actual| {
-                assert_eq!(actual, result, "{label}");
-                assert_eq!(out, expected, "{label}");
+            &fix,
+            &mut out[..],
+            |buf| call(&mut buf[1..]),
+            |buf, act| {
+                assert_eq!(act, result, "{label}");
+                assert_eq!(buf, expected, "{label}");
             },
         );
     }
@@ -197,52 +178,50 @@ impl MotionCase<'_> {
 #[cfg(target_arch = "aarch64")]
 fn exercise_strips(
     case: &MotionCase<'_>,
-    t: Neon,
+    tok: Neon,
     block: &Block<'_, u8>,
     pixels: &[u16],
-    predictions: &[i32],
+    preds: &[i32],
     extra: bool,
 ) {
-    let block = black_box(block);
-    let stride = case.stride;
-    let bytes = case.pixels(pixels);
+    let (blk, st, bytes) = (black_box(block), case.stride, case.pixels(pixels));
     let job = &neon::Strip(
-        block,
+        blk,
         &mut Put::<u8> {
             output: &mut [],
-            stride,
+            stride: st,
         },
     );
-    let vertical = block.horizontal.is_none();
-    let dispatch = if vertical {
-        "fallback-control"
-    } else {
-        "dispatch"
-    };
+    let vert = blk.horizontal.is_none();
+    let disp = if vert { "fallback-control" } else { "dispatch" };
     case.check(
         "byte-put",
-        (dispatch, family_info(job), true),
+        (disp, family_info(job), true),
         (&bytes, true),
-        |output| neon::put(t, black_box(block), output, stride),
+        |out| neon::put(tok, black_box(blk), out, st),
     );
-    if vertical {
+    if vert {
         return;
     }
-    for_each_registered!(job, |info, family| {
-        let variant = (info.variant, info, false);
-        case.check("byte-put", variant, (&bytes, ()), |output| {
-            family.run(t, neon::Strip(block, &mut Put { output, stride }));
-        });
+    for_each_registered!(job, |info, fam| {
+        case.check(
+            "byte-put",
+            (info.variant, info, false),
+            (&bytes, ()),
+            |output| {
+                fam.run(tok, neon::Strip(blk, &mut Put { output, stride: st }));
+            },
+        );
         if extra {
             exercise_sinks(
                 case,
                 pixels,
-                predictions,
+                preds,
                 (info.variant, info.isa),
-                |operation| format!("subpel.{operation}.strips.neon.{}", info.variant),
+                |op| format!("subpel.{op}.strips.neon.{}", info.variant),
                 |sink| {
-                    super::eight_bit::with_byte_sink!(sink, block.w, |out| family
-                        .run(t, neon::Strip(block, out)));
+                    super::eight_bit::with_byte_sink!(sink, blk.w, |out| fam
+                        .run(tok, neon::Strip(blk, out)));
                 },
             );
         }
@@ -252,44 +231,17 @@ fn exercise_strips(
 fn exercise_sinks(
     case: &MotionCase<'_>,
     pixels: &[u16],
-    predictions: &[i32],
-    (variant, isa): (&str, &str),
-    implementation: impl Fn(&str) -> String,
+    preds: &[i32],
+    (var, isa): (&str, &str),
+    imp: impl Fn(&str) -> String,
     mut run: impl FnMut(&mut Sink<'_>),
 ) {
-    let [w, h] = case.dimensions;
-    let stride = case.stride;
-    macro_rules! sink_case {
-        ($fixture:expr, $name:literal, $expected:expr, |$output:ident| $sink:expr) => {
-            $fixture.measure(
-                $name,
-                (variant, &implementation($name), false),
-                KernelSource::NativeSimd(isa),
-                (&$expected, ()),
-                |$output| run(&mut $sink),
-            );
-        };
-    }
-    let words = guarded(w, h, stride, u16::MAX, pixels.iter().copied());
-    let prep = guarded(w, h, stride, i32::MIN, predictions.iter().copied());
-    let narrow = |&v: &i32| i16::try_from(v).unwrap();
-    let prep_narrow = guarded(w, h, stride, i16::MIN, predictions.iter().map(narrow));
-    let pred0: Vec<_> = predictions.iter().rev().copied().collect();
-    let pred0_narrow: Vec<_> = pred0.iter().map(narrow).collect();
-    let average = case.compound_pixels([&pred0, predictions]);
-    sink_case!(case, "word-put", words, |output| Sink::PutWide {
-        output,
-        stride,
-        max: 255
-    });
-    sink_case!(case, "wide-prep", prep, |output| Sink::Prep {
-        output,
-        stride
-    });
-    sink_case!(case, "narrow-prep", prep_narrow, |output| {
-        Sink::PrepNarrow { output, stride }
-    });
-    let with_pred0 = |hash: u64| MotionCase {
+    let ([bw, bh], stride) = (case.dimensions, case.stride);
+    let narrow = |&val: &i32| i16::try_from(val).unwrap();
+    let pred0: Vec<_> = preds.iter().rev().copied().collect();
+    let pred0_n: Vec<_> = pred0.iter().map(narrow).collect();
+    let avg = case.compound_pixels([&pred0, preds]);
+    let with_p0 = |hash: u64| MotionCase {
         signature: fingerprint(
             case.signature
                 .to_le_bytes()
@@ -298,170 +250,191 @@ fn exercise_sinks(
         ),
         ..*case
     };
-    let wide = with_pred0(fingerprint(pred0.iter().flat_map(|x| x.to_le_bytes())));
-    let narrow = with_pred0(fingerprint(
-        pred0_narrow.iter().flat_map(|x| x.to_le_bytes()),
-    ));
-    sink_case!(wide, "wide-average", average, |output| Sink::Average {
+    let wide = with_p0(fingerprint(pred0.iter().flat_map(|v| v.to_le_bytes())));
+    let nar = with_p0(fingerprint(pred0_n.iter().flat_map(|v| v.to_le_bytes())));
+    macro_rules! sc {
+        ($fx:expr, $nm:literal, $exp:expr, |$out:ident| $sk:expr) => {
+            $fx.measure(
+                $nm,
+                (var, &imp($nm), false),
+                KernelSource::NativeSimd(isa),
+                (&$exp, ()),
+                |$out| run(&mut $sk),
+            );
+        };
+    }
+    sc!(
+        case,
+        "word-put",
+        guarded(bw, bh, stride, u16::MAX, pixels.iter().copied()),
+        |output| Sink::PutWide {
+            output,
+            stride,
+            max: 255
+        }
+    );
+    sc!(
+        case,
+        "wide-prep",
+        guarded(bw, bh, stride, i32::MIN, preds.iter().copied()),
+        |output| Sink::Prep { output, stride }
+    );
+    sc!(
+        case,
+        "narrow-prep",
+        guarded(bw, bh, stride, i16::MIN, preds.iter().map(narrow)),
+        |output| Sink::PrepNarrow { output, stride }
+    );
+    sc!(wide, "wide-average", avg, |output| Sink::Average {
         pred0: &pred0,
         forward: FORWARD,
         output,
         stride
     });
-    sink_case!(narrow, "narrow-average", average, |output| {
-        Sink::AverageNarrow {
-            pred0: &pred0_narrow,
-            forward: FORWARD,
-            output,
-            stride,
-        }
+    sc!(nar, "narrow-average", avg, |output| Sink::AverageNarrow {
+        pred0: &pred0_n,
+        forward: FORWARD,
+        output,
+        stride
     });
 }
 
 #[cfg(target_arch = "aarch64")]
 fn exercise_compound<const CELL: bool>(
     case: &MotionCase<'_>,
-    t: Neon,
+    tok: Neon,
     blocks: [&Block<'_, u8>; 2],
-    predictions: [&[i32]; 2],
+    preds: [&[i32]; 2],
     windows: [Window; 2],
 ) {
-    let blocks = black_box(blocks);
-    let stride = case.stride;
-    let expected = case.compound_pixels(predictions);
-    let job = &neon::Compound::<CELL, 1>([blocks], FORWARD, [(&mut [], stride)]);
-    let operation = if CELL {
+    let (blks, st, exp) = (black_box(blocks), case.stride, case.compound_pixels(preds));
+    let job = &neon::Compound::<CELL, 1>([blks], FORWARD, [(&mut [], st)]);
+    let op = if CELL {
         "compound-cell"
     } else {
         "compound-strips"
     };
-    let dispatch = |output: &mut [u8]| {
-        if CELL {
-            neon::compound_cell(t, [blocks], FORWARD, [(output, stride)])
-        } else {
-            neon::compound_strips(t, [blocks], FORWARD, [(output, stride)])
-        }
-    };
     case.check(
-        operation,
+        op,
         ("dispatch", family_info(job), true),
-        (&expected, true),
-        dispatch,
+        (&exp, true),
+        |out| {
+            if CELL {
+                neon::compound_cell(tok, [blks], FORWARD, [(out, st)])
+            } else {
+                neon::compound_strips(tok, [blks], FORWARD, [(out, st)])
+            }
+        },
     );
-    for_each_registered!(job, |info, family| {
-        let variant = (info.variant, info, false);
-        case.check(operation, variant, (&expected, ()), |output| {
-            family.run(
-                t,
-                neon::Compound::<CELL, 1>([blocks], FORWARD, [(output, stride)]),
-            );
+    for_each_registered!(job, |info, fam| {
+        case.check(op, (info.variant, info, false), (&exp, ()), |out| {
+            fam.run(tok, neon::Compound::<CELL, 1>([blks], FORWARD, [(out, st)]));
         });
     });
-    if CELL {
-        exercise_cells(case, t, blocks[0].source, &windows, &expected);
+    if !CELL {
+        return;
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn exercise_cells(
-    case: &MotionCase<'_>,
-    t: Neon,
-    source: &[u8],
-    windows: &[Window; 2],
-    expected: &[u8],
-) {
-    let [width, _] = case.dimensions;
-    let stride = case.stride;
-    let windows = [&windows[0], &windows[1]];
-    let refs = [(source, GEOMETRY); 2];
-    let job = &neon::Windows(refs, windows, [BOUNDS; 2], FORWARD, &mut [], stride);
-    for_each_registered!(job, |info, family| {
-        let variant = (info.variant, info, false);
-        case.check("cell-windows", variant, (expected, true), |output| {
-            family.run(
-                t,
-                neon::Windows(refs, windows, [BOUNDS; 2], FORWARD, output, stride),
-            )
-        });
+    let ([bw, _], src, [px, py]) = (case.dimensions, blks[0].source, case.phase);
+    let (wins, refs) = ([&windows[0], &windows[1]], [(src, GEOMETRY); 2]);
+    let wjob = &neon::Windows(refs, wins, [BOUNDS; 2], FORWARD, &mut [], st);
+    for_each_registered!(wjob, |info, fam| {
+        case.check(
+            "cell-windows",
+            (info.variant, info, false),
+            (&exp, true),
+            |out| {
+                fam.run(
+                    tok,
+                    neon::Windows(refs, wins, [BOUNDS; 2], FORWARD, out, st),
+                )
+            },
+        );
     });
-
-    let [x, y] = case.phase;
-    let cells = [([0, 0], [([x, y], BOUNDS), ([x + case.second_x, y], BOUNDS)])];
-    let program = neon::Program {
+    let cells = [(
+        [0, 0],
+        [([px, py], BOUNDS), ([px + case.second_x, py], BOUNDS)],
+    )];
+    let prog = neon::Program {
         planes: [None, None],
         geometry: [GEOMETRY; 2],
-        filter: usize::from(InterpolationFilter::EightTap.pass_index(width as u32)),
+        filter: usize::from(InterpolationFilter::EightTap.pass_index(bw as u32)),
         cells: &cells,
         forward: FORWARD,
     };
-    let mut admission_written = [[0; 4]; 2];
-    let job = &neon::Programs(neon::Program { ..program }, width, &mut admission_written);
-    for_each_registered!(job, |info, family| {
-        let variant = (info.variant, info, false);
+    let mut adm = [[0; 4]; 2];
+    let pjob = &neon::Programs(neon::Program { ..prog }, bw, &mut adm);
+    for_each_registered!(pjob, |info, fam| {
         case.check(
             "cell-program",
-            variant,
-            (expected, [[1, 0, 0, 0], [0; 4]]),
-            |output| {
-                let mut written = [[0; 4]; 2];
-                let program = neon::Program {
-                    planes: [Some(([source; 2], output, stride)), None],
-                    ..program
+            (info.variant, info, false),
+            (&exp, [[1, 0, 0, 0], [0; 4]]),
+            |out| {
+                let mut wr = [[0; 4]; 2];
+                let pr = neon::Program {
+                    planes: [Some(([src; 2], out, st)), None],
+                    ..prog
                 };
-                family.run(t, neon::Programs(program, width, &mut written));
-                written
+                fam.run(tok, neon::Programs(pr, bw, &mut wr));
+                wr
             },
         );
     });
 }
 
 #[cfg(target_arch = "aarch64")]
-fn exercise_pair(case: &MotionCase<'_>, t: Neon, blocks: [&Block<'_, u8>; 2], pixels: [&[u16]; 2]) {
-    let stride = case.stride;
-    let [first, second] = pixels.map(|plane| case.pixels(plane));
-    let split = first.len() - 1;
-    let expected = [first, second].concat();
-    let [left, right] = black_box(blocks);
+fn exercise_pair(
+    case: &MotionCase<'_>,
+    tok: Neon,
+    blocks: [&Block<'_, u8>; 2],
+    pixels: [&[u16]; 2],
+) {
+    let (st, [first, second]) = (case.stride, pixels.map(|pl| case.pixels(pl)));
+    let (split, exp, [lhs, rhs]) = (first.len() - 1, [first, second].concat(), black_box(blocks));
+    let (mut e0, mut e1): ([u8; 0], [u8; 0]) = ([], []);
     let job = &neon::Strips([
         neon::Strip(
-            left,
-            &mut Put::<u8> {
-                output: &mut [],
-                stride,
+            lhs,
+            &mut Put {
+                output: &mut e0,
+                stride: st,
             },
         ),
         neon::Strip(
-            right,
-            &mut Put::<u8> {
-                output: &mut [],
-                stride,
+            rhs,
+            &mut Put {
+                output: &mut e1,
+                stride: st,
             },
         ),
     ]);
-    for_each_registered!(job, |info, family| {
-        let variant = (info.variant, info, false);
-        case.check("paired-put", variant, (&expected, ()), |out| {
-            let (first, second) = out.split_at_mut(split);
-            family.run(
-                t,
-                neon::Strips([
-                    neon::Strip(
-                        left,
-                        &mut Put {
-                            output: first,
-                            stride,
-                        },
-                    ),
-                    neon::Strip(
-                        right,
-                        &mut Put {
-                            output: &mut second[1..],
-                            stride,
-                        },
-                    ),
-                ]),
-            );
-        });
+    for_each_registered!(job, |info, fam| {
+        case.check(
+            "paired-put",
+            (info.variant, info, false),
+            (&exp, ()),
+            |out| {
+                let (p0, p1) = out.split_at_mut(split);
+                fam.run(
+                    tok,
+                    neon::Strips([
+                        neon::Strip(
+                            lhs,
+                            &mut Put {
+                                output: p0,
+                                stride: st,
+                            },
+                        ),
+                        neon::Strip(
+                            rhs,
+                            &mut Put {
+                                output: &mut p1[1..],
+                                stride: st,
+                            },
+                        ),
+                    ]),
+                );
+            },
+        );
     });
 }
 
@@ -470,151 +443,144 @@ fn exercise_pair(case: &MotionCase<'_>, t: Neon, blocks: [&Block<'_, u8>; 2], pi
 fn kernel_timing_byte_put() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     #[cfg(target_arch = "aarch64")]
-    let t = resolved.backend().neon_token().unwrap();
+    let tok = resolved.backend().neon_token().unwrap();
     let mut seed = 193;
     let input: [u8; SOURCE * SOURCE] = std::array::from_fn(|i| match i % 16 {
         0 => 0,
         1 => 255,
         _ => lcg(&mut seed) as u8,
     });
-    let words = input.map(u16::from);
-    let signature = fingerprint(input.iter().copied());
-    let dimensions = |w, h, filter, start| {
-        let window = Window::new(filter, w, h, start);
-        let origin = window.origin(GEOMETRY, BOUNDS).unwrap();
-        window.block(&input, SOURCE, origin)
+    let (words, signature) = (input.map(u16::from), fingerprint(input.iter().copied()));
+    let mk_blk = |bw, bh, flt, start| {
+        let win = Window::new(flt, bw, bh, start);
+        win.block(&input, SOURCE, win.origin(GEOMETRY, BOUNDS).unwrap())
     };
-    for (w, h) in [(4, 4), (8, 8), (16, 16), (32, 16)] {
-        for (dir, filter, filter_name, [x, y]) in [
-            (
-                "horizontal",
-                InterpolationFilter::EightTap,
-                "EightTap",
-                [320, 0],
-            ),
-            ("2d", InterpolationFilter::EightTap, "EightTap", [320, 640]),
-            (
-                "horizontal-sharp",
-                InterpolationFilter::EightTapSharp,
-                "EightTapSharp",
-                [320, 0],
-            ),
-            (
-                "2d-bilinear",
-                InterpolationFilter::Bilinear,
-                "Bilinear",
-                [320, 640],
-            ),
-            (
-                "vertical",
-                InterpolationFilter::EightTap,
-                "EightTap",
-                [0, 640],
-            ),
-            #[cfg(target_arch = "aarch64")]
-            ("fullpel", InterpolationFilter::EightTap, "EightTap", [0, 0]),
-        ] {
-            if (x == 0 && w != 16) || (filter != InterpolationFilter::EightTap && w < 8) {
+    let cases = [
+        (
+            "horizontal",
+            InterpolationFilter::EightTap,
+            "EightTap",
+            [320, 0],
+        ),
+        ("2d", InterpolationFilter::EightTap, "EightTap", [320, 640]),
+        (
+            "horizontal-sharp",
+            InterpolationFilter::EightTapSharp,
+            "EightTapSharp",
+            [320, 0],
+        ),
+        (
+            "2d-bilinear",
+            InterpolationFilter::Bilinear,
+            "Bilinear",
+            [320, 640],
+        ),
+        (
+            "vertical",
+            InterpolationFilter::EightTap,
+            "EightTap",
+            [0, 640],
+        ),
+        #[cfg(target_arch = "aarch64")]
+        ("fullpel", InterpolationFilter::EightTap, "EightTap", [0, 0]),
+    ];
+    for (bw, bh) in [(4, 4), (8, 8), (16, 16), (32, 16)] {
+        for (dir, flt, fname, [dx, dy]) in cases {
+            if (dx == 0 && bw != 16) || (flt != InterpolationFilter::EightTap && bw < 8) {
                 continue;
             }
             #[cfg(target_arch = "x86_64")]
-            if !(w == 8 && dir == "2d" || (w == 8 || w == 16) && dir == "2d-bilinear") {
+            if !(bw == 8 && dir == "2d" || (bw == 8 || bw == 16) && dir == "2d-bilinear") {
                 continue;
             }
-            let mut p = full_pel_params(filter, w, h, 12, 12, SOURCE as i32, SOURCE as i32);
-            p.start_x += x;
-            p.start_y += y;
-            let block = dimensions(w, h, filter, [p.start_x, p.start_y]);
+            let mut params = full_pel_params(flt, bw, bh, 12, 12, SOURCE as i32, SOURCE as i32);
+            (params.start_x, params.start_y) = (params.start_x + dx, params.start_y + dy);
+            let blk = mk_blk(bw, bh, flt, [params.start_x, params.start_y]);
             let case = MotionCase {
-                label: &format!("subpel/8/{w}x{h}/{dir}"),
+                label: &format!("subpel/8/{bw}x{bh}/{dir}"),
                 direction: dir,
-                filter: filter_name,
-                phase: [p.start_x, p.start_y],
+                filter: fname,
+                phase: [params.start_x, params.start_y],
                 second_x: if dir == "fullpel" { 1024 } else { SECOND_X },
                 forward: FORWARD,
-                dimensions: [w, h],
-                stride: w + 3,
+                dimensions: [bw, bh],
+                stride: bw + 3,
                 signature,
                 policy: policy.as_str(),
                 backend: resolved.name(),
             };
             #[cfg(target_arch = "aarch64")]
             if dir == "fullpel" {
-                let first = reference_subpel_compound(&words, SOURCE, SOURCE, &p);
-                p.start_x += case.second_x;
-                let other = dimensions(w, h, filter, [p.start_x, p.start_y]);
-                let second = reference_subpel_compound(&words, SOURCE, SOURCE, &p);
-                let blocks = black_box([&block, &other]);
+                let first = reference_subpel_compound(&words, SOURCE, SOURCE, &params);
+                params.start_x += case.second_x;
+                let oth = mk_blk(bw, bh, flt, [params.start_x, params.start_y]);
+                let second = reference_subpel_compound(&words, SOURCE, SOURCE, &params);
+                let blks = black_box([&blk, &oth]);
                 assert!(
-                    blocks
-                        .iter()
+                    blks.iter()
                         .all(|b| b.horizontal.is_none() && b.vertical.is_none())
                 );
                 for forward in [8, 12, 20] {
-                    let label = format!("{}/weight-{forward}", case.label);
-                    let case = MotionCase {
-                        label: &label,
+                    let lbl = format!("{}/weight-{forward}", case.label);
+                    let sub = MotionCase {
+                        label: &lbl,
                         forward,
                         ..case
                     };
-                    let expected = case.compound_pixels([&first, &second]);
-                    case.measure(
+                    let exp = sub.compound_pixels([&first, &second]);
+                    sub.measure(
                         "compound-fullpel",
                         ("neon", "subpel.compound.fullpel.neon", false),
                         KernelSource::NativeSimd("neon"),
-                        (&expected, true),
-                        |output| neon::compound_fullpel(t, blocks, forward, output, case.stride),
+                        (&exp, true),
+                        |out| neon::compound_fullpel(tok, blks, forward, out, sub.stride),
                     );
                 }
                 continue;
             }
-            let pixels = reference_subpel(&words, SOURCE, SOURCE, &p);
+            let pixels = reference_subpel(&words, SOURCE, SOURCE, &params);
             #[cfg(target_arch = "x86_64")]
-            if filter == InterpolationFilter::Bilinear {
-                x86::bilinear(&case, resolved.backend(), &input, &p, &pixels);
+            if flt == InterpolationFilter::Bilinear {
+                x86::bilinear(&case, resolved.backend(), &input, &params, &pixels);
                 continue;
             }
-            let preds = reference_subpel_compound(&words, SOURCE, SOURCE, &p);
+            let preds = reference_subpel_compound(&words, SOURCE, SOURCE, &params);
             #[cfg(target_arch = "aarch64")]
-            {
-                let extra = (w, filter, y) == (16, InterpolationFilter::EightTap, 0)
-                    || (w, filter, y) == (8, InterpolationFilter::EightTap, 640);
-                exercise_strips(&case, t, &block, &pixels, &preds, extra);
-            }
-            if x != 0 && filter == InterpolationFilter::EightTap {
-                p.start_x += SECOND_X;
-                let other = dimensions(w, h, filter, [p.start_x, p.start_y]);
-                let other_preds = reference_subpel_compound(&words, SOURCE, SOURCE, &p);
-                let blocks = [&block, &other];
-                let predictions = [preds.as_slice(), other_preds.as_slice()];
+            exercise_strips(
+                &case,
+                tok,
+                &blk,
+                &pixels,
+                &preds,
+                (bw, flt, dy) == (16, InterpolationFilter::EightTap, 0)
+                    || (bw, flt, dy) == (8, InterpolationFilter::EightTap, 640),
+            );
+            if dx != 0 && flt == InterpolationFilter::EightTap {
+                params.start_x += SECOND_X;
+                let oth = mk_blk(bw, bh, flt, [params.start_x, params.start_y]);
+                let opreds = reference_subpel_compound(&words, SOURCE, SOURCE, &params);
+                let (blks, pair) = ([&blk, &oth], [preds.as_slice(), opreds.as_slice()]);
                 #[cfg(target_arch = "x86_64")]
-                x86::cells(
-                    &case,
-                    resolved.backend(),
-                    blocks,
-                    &pixels,
-                    predictions,
-                    &words,
-                );
+                x86::cells(&case, resolved.backend(), blks, &pixels, pair, &words);
                 #[cfg(target_arch = "aarch64")]
                 {
-                    let windows = [case.phase, [p.start_x, p.start_y]]
-                        .map(|start| Window::new(filter, w, h, start));
-                    let cell = blocks.iter().all(|block| {
-                        super::block::is_cell(block.w, block.h, block.horizontal, block.vertical)
-                    });
+                    let wins = [case.phase, [params.start_x, params.start_y]]
+                        .map(|st| Window::new(flt, bw, bh, st));
+                    let cell = blks
+                        .iter()
+                        .all(|b| super::block::is_cell(b.w, b.h, b.horizontal, b.vertical));
                     assert!(
-                        w != 4 || cell,
+                        bw != 4 || cell,
                         "The 4x4 fixture must admit both cell inputs."
                     );
                     if cell {
-                        exercise_compound::<true>(&case, t, blocks, predictions, windows);
+                        exercise_compound::<true>(&case, tok, blks, pair, wins);
                     } else {
-                        exercise_compound::<false>(&case, t, blocks, predictions, windows);
+                        exercise_compound::<false>(&case, tok, blks, pair, wins);
                     }
-                    if w == 16 {
-                        let other_pixels = reference_subpel(&words, SOURCE, SOURCE, &p);
-                        exercise_pair(&case, t, blocks, [&pixels, &other_pixels]);
+                    if bw == 16 {
+                        let opx = reference_subpel(&words, SOURCE, SOURCE, &params);
+                        exercise_pair(&case, tok, blks, [&pixels, &opx]);
                     }
                 }
             }

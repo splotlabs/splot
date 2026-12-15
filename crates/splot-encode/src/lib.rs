@@ -32,6 +32,8 @@ mod bridge;
 mod bru;
 pub mod cancel;
 mod cfl_filter;
+#[doc(hidden)]
+pub mod cli_driver;
 pub mod config;
 pub mod content;
 pub mod encoder;
@@ -65,6 +67,8 @@ mod resize;
 mod screen;
 mod segmentation;
 pub mod stats;
+#[doc(hidden)]
+pub mod symbol_encoder;
 mod temporal_filter;
 #[cfg(test)]
 mod test_support;
@@ -76,6 +80,8 @@ mod tx_choice;
 mod user_qm;
 mod warp;
 mod wavefront;
+#[doc(hidden)]
+pub mod write;
 pub mod y4m;
 
 pub use cancel::CancelToken;

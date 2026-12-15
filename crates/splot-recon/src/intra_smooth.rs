@@ -38,19 +38,13 @@ pub struct IntraSmoothEdges<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> IntraSmoothEdges<'a, T> {
-    /// Creates a prepared smooth edge set.
-    pub const fn new(left: &'a [T], above: &'a [T]) -> Self {
-        Self { left, above }
-    }
-
-    /// Returns prepared left edge samples, including `LeftCol`h`.
-    pub const fn left_samples(self) -> &'a [T] {
-        self.left
-    }
-
-    /// Returns prepared above edge samples, including `AboveRow`w`.
-    pub const fn above_samples(self) -> &'a [T] {
-        self.above
+    crate::pub_getters! {
+        "Creates a prepared smooth edge set."
+        const fn new(left: &'a [T], above: &'a [T]) -> Self => Self { left, above };
+        "Returns prepared left edge samples, including `LeftCol[h]`."
+        const fn left_samples(self) -> &'a [T] => self.left;
+        "Returns prepared above edge samples, including `AboveRow[w]`."
+        const fn above_samples(self) -> &'a [T] => self.above;
     }
 }
 
@@ -121,44 +115,33 @@ static MULHRS_BLEND: [[[u16; LANE_LEN]; 5]; 3] = blend_table(9);
 
 const fn blend_table(fractional_bits: u32) -> [[[u16; LANE_LEN]; 5]; 3] {
     let mut table = [[[0u16; LANE_LEN]; 5]; 3];
-    let mut scale = 0;
-    while scale < 3 {
-        let mut k = 0;
-        while k < 5 {
-            let mut j = 0;
-            while j < LANE_LEN {
-                let shift = ((j % (4 << k)) << 1) >> scale;
-                let weight = (BLEND_WEIGHT_MAX >> if shift < 6 { shift } else { 6 }) as u16;
-                table[scale][k][j] = weight << fractional_bits;
-                j += 1;
-            }
-            k += 1;
-        }
-        scale += 1;
+    let mut idx = 0;
+    while idx < 3 * 5 * LANE_LEN {
+        let (scale, rem) = (idx / (5 * LANE_LEN), idx % (5 * LANE_LEN));
+        let (k, j) = (rem / LANE_LEN, rem % LANE_LEN);
+        let shift = ((j % (4 << k)) << 1) >> scale;
+        let weight = (BLEND_WEIGHT_MAX >> if shift < 6 { shift } else { 6 }) as u16;
+        table[scale][k][j] = weight << fractional_bits;
+        idx += 1;
     }
     table
 }
 
 const fn side_table(far: bool, fractional_bits: usize) -> [[u16; LANE_LEN]; 5] {
     let mut table = [[0u16; LANE_LEN]; 5];
-    let mut k = 0;
-    while k < 5 {
-        let mut j = 0;
-        while j < LANE_LEN {
-            let n = 4 << k;
-            let weight = (if far { n - 1 - j % n } else { j % n + 1 }) as u16;
-            table[k][j] = weight << fractional_bits.saturating_sub(k);
-            j += 1;
-        }
-        k += 1;
+    let mut idx = 0;
+    while idx < 5 * LANE_LEN {
+        let (k, j) = (idx / LANE_LEN, idx % LANE_LEN);
+        let n = 4 << k;
+        let weight = (if far { n - 1 - j % n } else { j % n + 1 }) as u16;
+        table[k][j] = weight << fractional_bits.saturating_sub(k);
+        idx += 1;
     }
     table
 }
 
 type SmoothTables = [[&'static [u16; LANE_LEN]; 3]; 2];
-
 static SMOOTH_TABLES: [[SmoothTables; 5]; 5] = shape_tables(&FAR, &BLEND);
-
 #[cfg(target_arch = "x86_64")]
 static MULHRS_TABLES: [[SmoothTables; 5]; 5] = shape_tables(&MULHRS_FAR, &MULHRS_BLEND);
 
@@ -167,18 +150,15 @@ const fn shape_tables(
     blend: &'static [[[u16; LANE_LEN]; 5]; 3],
 ) -> [[SmoothTables; 5]; 5] {
     let mut tables = [[[[&far[0]; 3]; 2]; 5]; 5];
-    let mut kw = 0;
-    while kw < 5 {
-        let mut kh = 0;
-        while kh < 5 {
-            let scale = (kw + kh + 2) >> 2;
-            tables[kw][kh] = [
-                [&far[kw], &NEAR[kw], &blend[scale][kw]],
-                [&far[kh], &NEAR[kh], &blend[scale][kh]],
-            ];
-            kh += 1;
-        }
-        kw += 1;
+    let mut idx = 0;
+    while idx < 25 {
+        let (kw, kh) = (idx / 5, idx % 5);
+        let scale = (kw + kh + 2) >> 2;
+        tables[kw][kh] = [
+            [&far[kw], &NEAR[kw], &blend[scale][kw]],
+            [&far[kh], &NEAR[kh], &blend[scale][kh]],
+        ];
+        idx += 1;
     }
     tables
 }
@@ -232,11 +212,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             let width = request.size.width();
             if above.len() >= width {
                 let height = request.size.height();
-                let have_left = left_len >= height;
-                if have_left && (left_len == height || !request.below_left) {
-                    left[height] = left[height - 1];
-                }
-                if !have_left {
+                if !prepare_left(&mut left, left_len, height, request.below_left) {
                     left[..=height].fill(above[0]);
                 }
                 let right = if request.above_right && above.len() > width {
@@ -263,6 +239,19 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 }
 
+fn prepare_left<T: Copy>(
+    left: &mut [T; LANE_LEN],
+    left_len: usize,
+    height: usize,
+    below_left: bool,
+) -> bool {
+    let have_left = left_len >= height;
+    if have_left && (left_len == height || !below_left) {
+        left[height] = left[height - 1];
+    }
+    have_left
+}
+
 #[cold]
 #[inline(never)]
 fn predict_smooth_fallback<T: ReconSample>(
@@ -276,16 +265,10 @@ fn predict_smooth_fallback<T: ReconSample>(
     let height = request.size.height();
     let half = 1u16 << (request.bit_depth.bits() - 1);
     let fallback = |value: u16| T::try_from_u16(value).unwrap_or_default();
-    let have_left = left_len >= height;
-    if have_left && (left_len == height || !request.below_left) {
-        left[height] = left[height - 1];
-    }
-    if !have_left {
-        left[..=height].fill(fallback(half + 1));
-    }
-    let sample = if have_left {
+    let sample = if prepare_left(left, left_len, height, request.below_left) {
         left[0]
     } else {
+        left[..=height].fill(fallback(half + 1));
         fallback(half - 1)
     };
     let fill = [sample; MAX_SMOOTH_SIDE];
@@ -772,6 +755,10 @@ pub(crate) fn predict_smooth_sample<T: ReconSample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use BitDepth::{Eight as B8, Ten as B10};
+    use IntraSmoothEdges as SmE;
+    use IntraSmoothMode as SmM;
+    use predict_intra_smooth_rect_into_with as smooth;
 
     fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
         IntraRectBlockSize::new(lw, lh).unwrap()
@@ -779,71 +766,53 @@ mod tests {
 
     #[test]
     fn smooth_golden_vectors_stride_validation_and_lane_oracle() {
-        let b = crate::test_backend();
+        let be = crate::test_backend();
         let (left, above) = ([20u8, 40, 60, 80, 100], [10u8, 30, 50, 70, 90]);
         for (mode, want) in [
             (
-                IntraSmoothMode::SmoothHorizontal,
+                SmM::SmoothHorizontal,
                 [
                     29u8, 51, 71, 90, 47, 62, 77, 90, 64, 73, 82, 90, 82, 84, 88, 90,
                 ],
             ),
             (
-                IntraSmoothMode::SmoothVertical,
+                SmM::SmoothVertical,
                 [
                     22, 39, 57, 74, 49, 61, 72, 83, 76, 81, 87, 92, 100, 100, 100, 100,
                 ],
             ),
             (
-                IntraSmoothMode::Smooth,
+                SmM::Smooth,
                 [
                     26, 45, 64, 82, 48, 62, 75, 87, 70, 77, 85, 91, 91, 92, 94, 95,
                 ],
             ),
         ] {
             let mut out = [99u8; 24];
-            predict_intra_smooth_rect_into_with(
-                b,
-                BitDepth::Eight,
-                rs(2, 2),
-                mode,
-                IntraSmoothEdges::new(&left, &above),
-                &mut out,
-                6,
-            )
-            .unwrap();
-            for r in 0..4 {
+            smooth(be, B8, rs(2, 2), mode, SmE::new(&left, &above), &mut out, 6).unwrap();
+            for row in 0..4 {
                 assert_eq!(
-                    (&out[r * 6..r * 6 + 4], &out[r * 6 + 4..r * 6 + 6]),
-                    (&want[r * 4..r * 4 + 4], &[99, 99][..])
+                    (&out[row * 6..row * 6 + 4], &out[row * 6 + 4..row * 6 + 6]),
+                    (&want[row * 4..row * 4 + 4], &[99, 99][..])
                 );
             }
         }
-        let mut o8 = [9u8; 16];
-        for (l, a) in [(&[1u8; 4][..], &[1u8; 5][..]), (&[1; 5], &[1; 4])] {
+        let (mut o8, mut o16) = ([9u8; 16], [0u16; 16]);
+        for (lt, ab) in [(&[1u8; 4][..], &[1u8; 5][..]), (&[1; 5], &[1; 4])] {
             assert!(matches!(
-                predict_intra_smooth_rect_into_with(
-                    b,
-                    BitDepth::Eight,
-                    rs(2, 2),
-                    IntraSmoothMode::Smooth,
-                    IntraSmoothEdges::new(l, a),
-                    &mut o8,
-                    4
-                ),
+                smooth(be, B8, rs(2, 2), SmM::Smooth, SmE::new(lt, ab), &mut o8, 4),
                 Err(ReconError::BufferLengthMismatch { .. })
             ));
         }
         assert_eq!(o8, [9u8; 16]);
-        let mut o16 = [0u16; 16];
-        for (l, a) in [([1, 300, 1, 1, 1], [1; 5]), ([1; 5], [1, 1, 1, 1, 300])] {
+        for (lt, ab) in [([1, 300, 1, 1, 1], [1; 5]), ([1; 5], [1, 1, 1, 1, 300])] {
             assert!(matches!(
-                predict_intra_smooth_rect_into_with(
-                    b,
-                    BitDepth::Eight,
+                smooth(
+                    be,
+                    B8,
                     rs(2, 2),
-                    IntraSmoothMode::Smooth,
-                    IntraSmoothEdges::new(&l, &a),
+                    SmM::Smooth,
+                    SmE::new(&lt, &ab),
                     &mut o16,
                     4
                 ),
@@ -852,143 +821,112 @@ mod tests {
         }
         assert!(matches!(
             predict_smooth_sample(
-                BitDepth::Eight,
+                B8,
                 rs(2, 2),
-                IntraSmoothMode::SmoothHorizontal,
-                IntraSmoothEdges::new(&[65535u16, 0, 0, 0, 0], &[0, 0, 0, 0, 65535]),
+                SmM::SmoothHorizontal,
+                SmE::new(&[65535u16, 0, 0, 0, 0], &[0, 0, 0, 0, 65535]),
                 0,
                 0
             ),
             Err(ReconError::InvalidBounds { .. })
         ));
         assert!(matches!(
-            predict_intra_smooth_rect_into_with(
-                b,
-                BitDepth::Ten,
+            smooth(
+                be,
+                B10,
                 rs(2, 2),
-                IntraSmoothMode::Smooth,
-                IntraSmoothEdges::new(&[1u8; 5], &[1; 5]),
+                SmM::Smooth,
+                SmE::new(&[1u8; 5], &[1; 5]),
                 &mut o8,
                 4
             ),
             Err(ReconError::SampleTypeUnsupportedBitDepth {
                 sample_type: "u8",
-                bit_depth: BitDepth::Ten
+                bit_depth: B10
             })
         ));
         assert!(matches!(
-            predict_intra_smooth_rect_into_with(
-                b,
-                BitDepth::Eight,
+            smooth(
+                be,
+                B8,
                 rs(2, 2),
-                IntraSmoothMode::Smooth,
-                IntraSmoothEdges::new(&left, &above),
+                SmM::Smooth,
+                SmE::new(&left, &above),
                 &mut o8[..15],
                 3
             ),
             Err(ReconError::StrideTooSmall { .. })
         ));
         assert!(matches!(
-            predict_intra_smooth_rect_into_with(
-                b,
-                BitDepth::Eight,
+            smooth(
+                be,
+                B8,
                 rs(2, 2),
-                IntraSmoothMode::Smooth,
-                IntraSmoothEdges::new(&left, &above),
+                SmM::Smooth,
+                SmE::new(&left, &above),
                 &mut o8[..15],
                 4
             ),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert!(matches!(
-            predict_intra_smooth_rect_into_with(
-                b,
-                BitDepth::Eight,
+            smooth(
+                be,
+                B8,
                 rs(6, 6),
-                IntraSmoothMode::Smooth,
-                IntraSmoothEdges::new(&[1u8; 65], &[1; 65]),
+                SmM::Smooth,
+                SmE::new(&[1u8; 65], &[1; 65]),
                 &mut [],
                 usize::MAX
             ),
-            Err(ReconError::ArithmeticOverflow {
-                context: "smooth intra prediction output buffer length"
-            })
+            Err(ReconError::ArithmeticOverflow { .. })
         ));
-
         let mut st = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            st ^= st << 13;
-            st ^= st >> 7;
-            st ^= st << 17;
-            st
-        };
-        for bd in [BitDepth::Eight, BitDepth::Ten] {
+        for bd in [B8, B10] {
             let (max, span) = (bd.max_sample(), u64::from(bd.max_sample()) + 1);
             for lw in 2..=6u8 {
                 for lh in 2..=6u8 {
                     let sz = rs(lw, lh);
-                    let mut mk = |n: usize, pat: u8| -> Vec<u16> {
-                        (0..=n)
-                            .map(|i| match pat {
+                    let mut mk = |len: usize, pat: u8| -> Vec<u16> {
+                        (0..=len)
+                            .map(|idx| match pat {
                                 0 => 0,
                                 1 => max,
-                                2 => max * u16::from(i & 1 != 0),
-                                _ => (next() % span) as u16,
+                                2 => max * u16::from(idx & 1 != 0),
+                                _ => (crate::lcg_next(&mut st) % span) as u16,
                             })
                             .collect()
                     };
                     let pat = (lw + lh) % 4;
-                    let (left, above) = (mk(sz.height(), pat), mk(sz.width(), (pat + 1) % 4));
-                    for mode in [
-                        IntraSmoothMode::Smooth,
-                        IntraSmoothMode::SmoothVertical,
-                        IntraSmoothMode::SmoothHorizontal,
-                    ] {
+                    let (lt, ab) = (mk(sz.height(), pat), mk(sz.width(), (pat + 1) % 4));
+                    for mode in [SmM::Smooth, SmM::SmoothVertical, SmM::SmoothHorizontal] {
                         let stride = sz.width() + 3;
                         let mut act = vec![0u16; stride * sz.height()];
-                        predict_intra_smooth_rect_into_with(
-                            b,
-                            bd,
-                            sz,
-                            mode,
-                            IntraSmoothEdges::new(&left, &above),
-                            &mut act,
-                            stride,
-                        )
-                        .unwrap();
-                        for r in 0..sz.height() {
-                            for c in 0..sz.width() {
+                        smooth(be, bd, sz, mode, SmE::new(&lt, &ab), &mut act, stride).unwrap();
+                        for row in 0..sz.height() {
+                            for col in 0..sz.width() {
                                 assert_eq!(
-                                    act[r * stride + c],
+                                    act[row * stride + col],
                                     predict_smooth_sample(
                                         bd,
                                         sz,
                                         mode,
-                                        IntraSmoothEdges::new(&left, &above),
-                                        r,
-                                        c
+                                        SmE::new(&lt, &ab),
+                                        row,
+                                        col
                                     )
                                     .unwrap()
                                 );
                             }
                         }
-                        if bd == BitDepth::Eight {
+                        if bd == B8 {
                             let (l8, a8): (Vec<u8>, Vec<u8>) = (
-                                left.iter().map(|&v| v as u8).collect(),
-                                above.iter().map(|&v| v as u8).collect(),
+                                lt.iter().map(|&v| v as u8).collect(),
+                                ab.iter().map(|&v| v as u8).collect(),
                             );
-                            let mut n = vec![0u8; act.len()];
-                            predict_intra_smooth_rect_into_with(
-                                b,
-                                bd,
-                                sz,
-                                mode,
-                                IntraSmoothEdges::new(&l8, &a8),
-                                &mut n,
-                                stride,
-                            )
-                            .unwrap();
-                            assert!(n.iter().map(|&v| u16::from(v)).eq(act.iter().copied()));
+                            let mut nar = vec![0u8; act.len()];
+                            smooth(be, bd, sz, mode, SmE::new(&l8, &a8), &mut nar, stride).unwrap();
+                            assert!(nar.iter().map(|&v| u16::from(v)).eq(act.iter().copied()));
                         }
                     }
                 }

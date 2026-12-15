@@ -18,11 +18,11 @@ use crate::encoder_syntax::{
     AMVD_STEPS, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock,
     PartitionNode, TileEnd, TransformBlock, TxPartition, WarpModel,
 };
+use crate::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
+use crate::write::WriteError;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::CdfUpdateMode;
-use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
-use splot_core::write::WriteError;
 use splot_recon::{DecodedFrame, ReconError};
 
 pub(crate) use decision::{

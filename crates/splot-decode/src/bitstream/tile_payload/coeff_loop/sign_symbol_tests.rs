@@ -1,27 +1,26 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::super::super::cdf::FrameCdfSubset;
+use super::super::super::coeff_state::DC_CATEGORY_SHIFT;
+use super::*;
 use crate::bitstream::tile_payload::symbol_decoder;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::CdfUpdateMode;
 
-use super::super::super::cdf::FrameCdfSubset;
-use super::super::super::coeff_state::DC_CATEGORY_SHIFT;
-use super::*;
-
-/// Context-line bytes with dcCategory 2 (and culLevel 1) in the first two.
 static ABOVE_DC: [u8; 4] = [1 | 2 << DC_CATEGORY_SHIFT, 1 | 2 << DC_CATEGORY_SHIFT, 0, 0];
 static LEFT_DC: [u8; 4] = [0; 4];
 
-fn source_config(
-    plane: usize,
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+
+fn cfg(
     tx_class: TransformClass,
     is_hidden: bool,
     sum_abs1: u32,
 ) -> CoeffSignSourceDeriveConfig<'static> {
     CoeffSignSourceDeriveConfig {
-        plane,
-        plane_type: usize::from(plane > 0),
+        plane: 0,
+        plane_type: 0,
         tx_class,
         is_hidden,
         sum_abs1,
@@ -34,82 +33,41 @@ fn source_config(
     }
 }
 
-fn entry(scan_index: usize, row: usize, col: usize) -> CoeffScanEntry {
-    CoeffScanEntry::new(scan_index, row * 8 + col, row, col)
-}
-
 #[test]
 fn derives_dc_axis_hidden_and_zero_sources() {
-    let dc = derive_coeff_sign_source(
-        entry(0, 0, 0),
-        0,
-        source_config(0, TransformClass::TwoD, true, 3),
-    );
-    assert_eq!(
-        dc,
-        CoeffSignReadSource::Cdf(CoeffDcSignSelector {
+    use CoeffSignReadSource as R;
+    use TransformClass as TC;
+    let cdf = |group, ctx| {
+        R::Cdf(CoeffDcSignSelector {
             plane_type: 0,
-            group: 1,
-            ctx: 2,
+            group,
+            ctx,
         })
-    );
-
-    let horizontal_axis = derive_coeff_sign_source(
-        entry(2, 5, 0),
-        1,
-        source_config(0, TransformClass::Horizontal, false, 0),
-    );
-    assert_eq!(
-        horizontal_axis,
-        CoeffSignReadSource::Cdf(CoeffDcSignSelector {
-            plane_type: 0,
-            group: 0,
-            ctx: 0,
-        })
-    );
-
-    let vertical_axis = derive_coeff_sign_source(
-        entry(2, 0, 5),
-        1,
-        source_config(0, TransformClass::Vertical, false, 0),
-    );
-    assert_eq!(
-        vertical_axis,
-        CoeffSignReadSource::Cdf(CoeffDcSignSelector {
-            plane_type: 0,
-            group: 0,
-            ctx: 0,
-        })
-    );
-
-    let zero = derive_coeff_sign_source(
-        entry(3, 1, 1),
-        0,
-        source_config(0, TransformClass::TwoD, false, 0),
-    );
-    assert_eq!(zero, CoeffSignReadSource::None);
+    };
+    let run = |si, r, c, lvl, conf| {
+        derive_coeff_sign_source(CoeffScanEntry::new(si, r * 8 + c, r, c), lvl, conf)
+    };
+    eqs! {
+        run(0, 0, 0, 0, cfg(TC::TwoD, true, 3)) => cdf(1, 2);
+        run(2, 5, 0, 1, cfg(TC::Horizontal, false, 0)) => cdf(0, 0);
+        run(2, 0, 5, 1, cfg(TC::Vertical, false, 0)) => cdf(0, 0);
+        run(3, 1, 1, 0, cfg(TC::TwoD, false, 0)) => R::None;
+    }
 }
-
 #[test]
 fn reads_none_and_literal_sources_in_syntax_order() {
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&[0xff, 0x80], ByteOffset::new(0), CdfUpdateMode::Enabled);
-    let before = symbols.consumed_bits();
-    let none =
-        read_preflighted_nonzero_coeff_sign(&mut tile, &mut symbols, CoeffSignReadSource::None)
+    let mut syms = symbol_decoder(&[0xff, 0x80], ByteOffset::new(0), CdfUpdateMode::Enabled);
+    let before = syms.consumed_bits();
+    let none = read_preflighted_nonzero_coeff_sign(&mut tile, &mut syms, CoeffSignReadSource::None)
+        .unwrap();
+    assert!(!none && syms.consumed_bits() == before);
+    let lit =
+        read_preflighted_nonzero_coeff_sign(&mut tile, &mut syms, CoeffSignReadSource::SignBit)
             .unwrap();
-    assert!(!none);
-    assert_eq!(symbols.consumed_bits(), before);
-
-    let literal =
-        read_preflighted_nonzero_coeff_sign(&mut tile, &mut symbols, CoeffSignReadSource::SignBit)
-            .unwrap();
-    assert_eq!(
-        literal,
-        symbol_decoder(&[0xff, 0x80], ByteOffset::new(0), CdfUpdateMode::Enabled)
-            .read_literal(1)
-            .unwrap()
-            != 0
-    );
-    assert!(symbols.consumed_bits() > before);
+    let exp = symbol_decoder(&[0xff, 0x80], ByteOffset::new(0), CdfUpdateMode::Enabled)
+        .read_literal(1)
+        .unwrap()
+        != 0;
+    assert!(lit == exp && syms.consumed_bits() > before);
 }

@@ -12,13 +12,12 @@ use crate::{
 use std::hint::black_box;
 
 fn compose(
-    compositor: &mut AtlasCompositor,
-    groups: &[(&AtlasLayout, [&Picture; 2])],
-    mut read: impl for<'a> FnMut(AtlasComposite<'a>),
+    c: &mut AtlasCompositor,
+    gs: &[(&AtlasLayout, [&Picture; 2])],
+    mut r: impl for<'a> FnMut(AtlasComposite<'a>),
 ) {
-    for &(layout, pictures) in groups {
-        let pts = pictures[0].props().pts;
-        read(compositor.compose(layout, pts, &pictures).unwrap());
+    for &(l, ps) in gs {
+        r(c.compose(l, ps[0].props().pts, &ps).unwrap());
     }
 }
 
@@ -45,58 +44,50 @@ fn kernel_timing_atlas_compositor() {
         if !selected_case(id) {
             continue;
         }
-        let pictures = decode_atlas_fixture(stream, policy);
-        assert_eq!(pictures.len(), 2 * frames);
+        let pics = decode_atlas_fixture(stream, policy);
+        assert_eq!(pics.len(), 2 * frames);
         let mut by_pts: Vec<(i64, Vec<&Picture>)> = Vec::new();
-        for picture in &pictures {
-            let pts = picture.props().pts;
-            if let Some((_, pair)) = by_pts.iter_mut().find(|(group_pts, _)| *group_pts == pts) {
-                pair.push(picture);
+        for p in &pics {
+            let pts = p.props().pts;
+            if let Some((_, pair)) = by_pts.iter_mut().find(|(g, _)| *g == pts) {
+                pair.push(p);
             } else {
-                by_pts.push((pts, vec![picture]));
+                by_pts.push((pts, vec![p]));
             }
         }
         let groups: Vec<_> = by_pts
             .into_iter()
             .map(|(_, pair)| {
                 let mut pair: [&Picture; 2] = pair.try_into().unwrap();
-                pair.sort_unstable_by_key(|picture| picture.extended_layer_id().get());
-                let layout = pair[0]
-                    .atlas_associations()
-                    .iter()
-                    .find(|a| a.scope.is_global())
-                    .and_then(|a| a.layout.as_deref())
-                    .unwrap();
-                (layout, pair)
+                pair.sort_unstable_by_key(|p| p.extended_layer_id().get());
+                (super::global_layout(pair[0]), pair)
             })
             .collect();
         assert_eq!(groups.len(), frames);
-
         let mut input = stream.to_vec();
-        for picture in groups.iter().flat_map(|(_, pair)| pair) {
-            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V]
+        for p in groups.iter().flat_map(|(_, pair)| pair) {
+            for pl in [PlaneId::Y, PlaneId::U, PlaneId::V]
                 .into_iter()
-                .filter_map(|plane| picture.plane(plane))
+                .filter_map(|pl| p.plane(pl))
             {
-                match plane {
-                    PictureSamples::Eight(view) => {
-                        splot_recon::write_visible_plane(BitDepth::Eight, view, &mut input)
-                            .unwrap();
+                match pl {
+                    PictureSamples::Eight(v) => {
+                        splot_recon::write_visible_plane(BitDepth::Eight, v, &mut input).unwrap();
                     }
-                    PictureSamples::Ten(view) => {
-                        splot_recon::write_visible_plane(BitDepth::Ten, view, &mut input).unwrap();
+                    PictureSamples::Ten(v) => {
+                        splot_recon::write_visible_plane(BitDepth::Ten, v, &mut input).unwrap();
                     }
                 }
             }
         }
-        let descriptor = format!(
+        let desc = format!(
             r#"{{"version":1,"parity":true,"bit_depth":{},"shape":[144,64],"pixel_format":"420","pictures_per_call":{frames},"pixels_per_call":{},"filter":"nearest","storage":"warm"}}"#,
             depth.bits(),
             frames * 144 * 64,
         );
-        let fixture = Fixture {
+        let fx = Fixture {
             workload_id: id,
-            descriptor: &descriptor,
+            descriptor: &desc,
             input_fingerprint: fingerprint(input),
             requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
@@ -104,16 +95,13 @@ fn kernel_timing_atlas_compositor() {
             source: KernelSource::Composite,
             production_dispatch: true,
         };
-        let mut compositor = AtlasCompositor::new(DecodeLimits::default());
-        compose(&mut compositor, &groups, |_| {});
-        if verify_case(id, &fixture, || {
+        let mut comp = AtlasCompositor::new(DecodeLimits::default());
+        compose(&mut comp, &groups, |_| {});
+        if verify_case(id, &fx, || {
             let mut raw = Vec::new();
-            compose(&mut compositor, &groups, |output| {
-                assert_eq!(
-                    (output.width(), output.height(), output.bit_depth()),
-                    (144, 64, depth)
-                );
-                output.write_raw(&mut raw).unwrap();
+            compose(&mut comp, &groups, |o| {
+                assert_eq!((o.width(), o.height(), o.bit_depth()), (144, 64, depth));
+                o.write_raw(&mut raw).unwrap();
             });
             assert_eq!(
                 raw.len(),
@@ -123,9 +111,9 @@ fn kernel_timing_atlas_compositor() {
         }) {
             continue;
         }
-        measure_case(id, &fixture, || {
-            compose(black_box(&mut compositor), black_box(&groups), |output| {
-                black_box(output);
+        measure_case(id, &fx, || {
+            compose(black_box(&mut comp), black_box(&groups), |o| {
+                black_box(o);
             });
         });
     }

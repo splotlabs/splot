@@ -893,17 +893,6 @@ fn prepare_pc_wiener_padded_filter<T: ReconSample>(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn pc_wiener_filter_block_padded<T: ReconSample>(
-    output: &mut [T],
-    params: &PcWienerFilter<'_>,
-    source: (&[&[T]], usize),
-) -> Result<()> {
-    let backend = crate::test_backend();
-    let rows = CheckedRows::new_with(backend, source.0, params.bit_depth)?;
-    pc_wiener_filter_block_padded_with(backend, output, params, (rows, source.1))
-}
-
 /// Applies the fixed AV2 § 7.20.4 PC-Wiener filter from padded range-checked rows `(rows, col)`.
 /// # Errors
 /// Returns an error on invalid parameters, geometry, or storage, or when `rows` were checked against another bit depth.

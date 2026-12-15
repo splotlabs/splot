@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::write::write_frame_header_core;
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::headers::frame::{
     CdefStrengthSet, CdefStrengthSets, FrameRestorationType, FrameSize, FrameType, TxMode,
 };
 use splot_core::headers::sequence::{CdefOnSkipTxfm, DrlReorder};
-use splot_core::write::write_frame_header_core;
 
 const SIZES: [(u32, u32); 9] = [
     (200, 136),

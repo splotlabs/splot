@@ -127,10 +127,10 @@ fn install_scope_cold(user_qm: &EncoderUserQm) -> FrameUserQmScope {
 
 #[cfg(test)]
 mod tests {
+    use crate::write::BitWriter;
     use splot_core::bitio::BitReader;
     use splot_core::headers::quantizer_matrix::parse_quantizer_matrix;
     use splot_core::span::ByteOffset;
-    use splot_core::write::BitWriter;
     use splot_recon::{BitDepth, PlaneId, QmFrameLevels, QuantizerDeltas};
 
     use super::*;

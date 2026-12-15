@@ -7,7 +7,7 @@
 //! that only a lossless frame reads, and the bodies stay out of line, so the
 //! lossy plan and mode writers keep their code and [`IntraModes`] its size.
 
-use splot_core::symbol_encoder::SymbolSink;
+use crate::symbol_encoder::SymbolSink;
 use splot_recon::DpcmDirection;
 
 use super::intra::{ChromaMode, IntraModes, Mrl};

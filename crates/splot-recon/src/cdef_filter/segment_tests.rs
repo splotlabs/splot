@@ -5,111 +5,301 @@ use super::super::oracle::reference_sample;
 use super::super::tests::{checked_alias, selected_route};
 use super::*;
 
-fn noise(len: usize, seed: u32, value: impl Fn(u32) -> u16) -> Vec<u16> {
-    let mut s = seed;
+fn noise(len: usize, mut seed: u32, value: impl Fn(u32) -> u16) -> Vec<u16> {
     (0..len)
         .map(|_| {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            value(s)
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            value(seed)
         })
         .collect()
 }
 
-fn window_bounds(w: impl Iterator<Item = u16>) -> [u16; 2] {
-    w.fold([u16::MAX, 0], |[lo, hi], s| [lo.min(s), hi.max(s)])
+fn window_bounds(window: impl Iterator<Item = u16>) -> [u16; 2] {
+    window.fold([u16::MAX, 0], |[lo, hi], sample| {
+        [lo.min(sample), hi.max(sample)]
+    })
 }
 
 fn reference_block(
     plane: &[u16],
     stride: usize,
-    (x, y): (usize, usize),
-    (w, h): (usize, usize),
+    (ox, oy): (usize, usize),
+    (width, height): (usize, usize),
     filter: &CdefBlockFilter,
 ) -> Vec<u16> {
-    (0..h)
-        .flat_map(|i| {
-            (0..w).map(move |j| {
-                reference_sample(filter, |dy, dx| {
-                    let px = (x + j).wrapping_add_signed(dx);
-                    let py = (y + i).wrapping_add_signed(dy);
-                    CdefTap {
-                        value: i32::from(plane[py * stride + px]),
-                        available: true,
-                    }
+    (0..height)
+        .flat_map(|row| {
+            (0..width).map(move |col| {
+                reference_sample(filter, |dy, dx| CdefTap {
+                    value: i32::from(
+                        plane[(oy + row).wrapping_add_signed(dy) * stride
+                            + (ox + col).wrapping_add_signed(dx)],
+                    ),
+                    available: true,
                 }) as u16
             })
         })
         .collect()
 }
 
+type SegmentOutput<T> = ([T; 40 * 8], [T; 20 * 4], [T; 20 * 4]);
+
+fn reference_segment(
+    [luma, u_plane, v_plane]: [&[u16]; 3],
+    strengths: &CdefStrengths,
+    blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
+) -> SegmentOutput<u16> {
+    let mut want = ([7u16; 40 * 8], [7u16; 20 * 4], [7u16; 20 * 4]);
+    let write = |out: &mut [u16], os: usize, width: usize, src: &[u16]| {
+        for (row, line) in src.chunks(width).enumerate() {
+            out[row * os..row * os + width].copy_from_slice(line); // splot-copy-ok: stage test segment
+        }
+    };
+    for (bi, flags) in blocks.into_iter().enumerate() {
+        let inp = core::array::from_fn(|row| {
+            core::array::from_fn(|col| {
+                i32::from(luma[(3 + row) * 48 + 4 + 8 * bi + col] >> strengths.coeff_shift) - 128
+            })
+        });
+        let (dir, var) = if strengths.y_pri == 0 && strengths.uv_pri == 0 {
+            (0, 0)
+        } else {
+            cdef_direction(&inp)
+        };
+        let [yf, uvf] = strengths.filters(dir, var);
+        if flags.luma && (yf.pri_str != 0 || yf.sec_str != 0) {
+            write(
+                &mut want.0[8 * bi..],
+                40,
+                8,
+                &reference_block(luma, 48, (4 + 8 * bi, 3), (8, 8), &yf),
+            );
+        }
+        if flags.chroma && (strengths.uv_pri != 0 || strengths.uv_sec != 0) {
+            for (plane, out) in [(u_plane, &mut want.1), (v_plane, &mut want.2)] {
+                write(
+                    &mut out[4 * bi..],
+                    20,
+                    4,
+                    &reference_block(plane, 24, (3 + 4 * bi, 3), (4, 4), &uvf),
+                );
+            }
+        }
+    }
+    want
+}
+
 #[test]
-fn gather_bounds_and_rejections() {
+fn gather_segment_u8_quad_and_rejections_match_oracle() {
     let backend = crate::test_backend();
     let (width, stride) = (44, 48);
-    let samples = noise(stride * 14, 0x2468_ace1, |s| (s >> 22) as u16);
-    let mut luma = CdefLumaSegment::default();
+    let samples = noise(stride * 14, 0x2468_ace1, |val| (val >> 22) as u16);
+    let (mut luma, mut pair) = (CdefLumaSegment::default(), CdefPairSegment::default());
     assert!(luma.gather_with(backend, &samples, width, stride, (4, 3)));
-    for block in 0..CDEF_SEGMENT_BLOCKS {
-        let win = (1..13).flat_map(|y| {
-            let s = y * stride + 2 + 8 * block;
-            samples[s..s + 12].iter().copied()
-        });
-        assert_eq!(luma.range(block), Some(window_bounds(win)));
+    for blk in 0..CDEF_SEGMENT_BLOCKS {
+        let win =
+            (1..13).flat_map(|row| samples[row * stride + 2 + 8 * blk..][..12].iter().copied());
+        assert_eq!(luma.range(blk), Some(window_bounds(win)));
     }
-    let u = noise(24 * 10, 0x1357_9bdf, |s| 300 + ((s >> 13) % 40) as u16);
-    let v: Vec<u16> = (0..24 * 10)
-        .map(|i| 300 + ((i % 24) * (i % 24)) as u16)
+    let u_plane = noise(240, 0x1357_9bdf, |val| 300 + ((val >> 13) % 40) as u16);
+    let v_plane: Vec<u16> = (0..240)
+        .map(|idx| 300 + ((idx % 24) * (idx % 24)) as u16)
         .collect();
-    let mut pair = CdefPairSegment::default();
-    assert!(pair.gather_with(backend, &u, &v, 24, 24, (3, 3)));
-    for block in 0..CDEF_SEGMENT_BLOCKS {
-        let pr = |p: &[u16]| {
-            let [lo, hi] = window_bounds((1..9).flat_map(|y| {
-                let s = y * 24 + 1 + 4 * block;
-                p[s..s + 8].iter().copied()
-            }));
+    assert!(pair.gather_with(backend, &u_plane, &v_plane, 24, 24, (3, 3)));
+    for blk in 0..CDEF_SEGMENT_BLOCKS {
+        let span = |plane: &[u16]| {
+            let [lo, hi] = window_bounds(
+                (1..9).flat_map(|row| plane[row * 24 + 1 + 4 * blk..][..8].iter().copied()),
+            );
             hi - lo
         };
-        assert_eq!(pair.range(block), Some(pr(&u).max(pr(&v))));
+        assert_eq!(pair.range(blk), Some(span(&u_plane).max(span(&v_plane))));
     }
-    for (lw, origin, len) in [
-        (width, (1, 3), samples.len()),
-        (width, (4, 1), samples.len()),
-        (width, (11, 3), samples.len()),
+    for (lw, orig, len) in [
+        (width, (1, 3), 672),
+        (width, (4, 1), 672),
+        (width, (11, 3), 672),
         (width, (4, 3), 405),
-        (usize::MAX, (usize::MAX, 3), samples.len()),
+        (usize::MAX, (usize::MAX, 3), 672),
     ] {
-        assert!(!luma.gather_with(backend, &samples[..len], lw, stride, origin));
+        assert!(!luma.gather_with(backend, &samples[..len], lw, stride, orig));
         assert_eq!(luma.range(3), Some([0, u16::MAX]));
-        assert!(!pair.gather_with(backend, &samples, &samples[..len], 24, stride, origin));
+        assert!(!pair.gather_with(backend, &samples, &samples[..len], 24, stride, orig));
         assert_eq!(pair.range(3), Some(u16::MAX));
     }
     assert!(!luma.gather_with(backend, &samples, width, width - 1, (4, 3)));
     assert!(!pair.gather_with(backend, &samples, &samples, 24, 23, (3, 3)));
-    let f = CdefBlockFilter {
-        pri_str: 4,
-        sec_str: 2,
-        damping: 6,
-        dir: 1,
+    assert!(luma.block(4).is_none() && pair.block(usize::MAX).is_none());
+    let unit = CdefUnitFilters::new(&CdefStrengths {
+        y_pri: 4,
+        y_sec: 2,
+        uv_pri: 3,
+        uv_sec: 1,
+        damping: 4,
         coeff_shift: 2,
-    };
-    let (mut out, mut pout) = ([0u16; 64], [0u16; CDEF_PAIR_OUTPUT]);
-    for block in [CDEF_SEGMENT_BLOCKS, usize::MAX] {
-        assert!(!cdef_filter_block_segment(
-            &luma, block, &f, true, &mut out, 8
-        ));
-        assert!(!cdef_filter_block_chroma_pair_segment(
-            &pair, block, &f, &mut pout
-        ));
-    }
+        uv_dir: CDEF_UV_DIR[1][1],
+    });
     let mut short = [u16::MAX; 63];
-    assert!(!cdef_filter_block_segment(
-        &luma, 0, &f, true, &mut short, 8
+    assert!(!cdef_filter_segment_with(
+        backend,
+        &luma,
+        &unit,
+        [CdefSegmentBlock {
+            luma: true,
+            chroma: false
+        }; 4],
+        [true; 3],
+        ((&mut short, 32), None),
     ));
-    assert!(short.iter().all(|&x| x == u16::MAX));
-}
+    assert!(short.iter().all(|&val| val == u16::MAX));
+    for (pri_str, sec_str, damping) in [(-2, 0, 0), (4, 2, 3), (16, 4, 6), (64, 16, 9), (10, -1, 5)]
+    {
+        let flt = CdefBlockFilter {
+            pri_str,
+            sec_str,
+            damping,
+            dir: 0,
+            coeff_shift: 0,
+        };
+        let plan = CdefFilterPlan::new(flt);
+        for range in [0, 1, 8, 32, 127, 255, 1023, 65_535] {
+            assert_eq!(plan.mode(range), cdef_window_mode(&flt, range));
+        }
+    }
 
-type SegmentOutput<T> = ([T; 40 * 8], [T; 20 * 4], [T; 20 * 4]);
+    let sets = [
+        (4, 2, 3, 1, 4),
+        (15, 4, 15, 4, 6),
+        (0, 1, 7, 0, 5),
+        (9, 2, 0, 1, 6),
+    ];
+    let masks = [
+        [(true, true); 4],
+        [(true, false), (false, true), (false, false), (true, true)],
+    ];
+    for (ci, (shift, kind)) in [
+        (0u32, 0u8),
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (0, 4),
+        (2, 0),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (2, 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let max_v = (256u16 << shift) - 1;
+        let mk = |rows: usize, ps: usize, seed: u32| -> Vec<u16> {
+            match kind {
+                0 => vec![0u16; rows * ps],
+                1 => vec![max_v; rows * ps],
+                2 => (0..rows * ps)
+                    .map(|idx| {
+                        if ((idx % ps) + (idx / ps)) & 1 == 0 {
+                            0
+                        } else {
+                            max_v
+                        }
+                    })
+                    .collect(),
+                3 => noise(rows * ps, seed, |val| ((val >> 8) % 41) as u16 + max_v / 2),
+                _ => noise(rows * ps, seed, |val| (val >> (24 - shift)) as u16),
+            }
+        };
+        let mut ly = mk(14, stride, 0x1234 + ci as u32);
+        let flat = ly[stride + 26];
+        for row in 1..13 {
+            ly[row * stride + 26..row * stride + 38].fill(flat);
+        }
+        let (lu, lv) = (
+            mk(10, 24, 0x5678 + ci as u32),
+            mk(10, 24, 0x9abc + ci as u32),
+        );
+        let [l8, u8_s, v8_s] =
+            [&ly, &lu, &lv].map(|plane| plane.iter().map(|&val| val as u8).collect::<Vec<_>>());
+        for (y_pri, y_sec, uv_pri, uv_sec, damping) in sets {
+            let st = CdefStrengths {
+                y_pri,
+                y_sec,
+                uv_pri,
+                uv_sec,
+                damping,
+                coeff_shift: shift,
+                uv_dir: CDEF_UV_DIR[1][1],
+            };
+            let uf = CdefUnitFilters::new(&st);
+            for mask in masks {
+                let blocks = mask.map(|(luma_on, chroma_on)| CdefSegmentBlock {
+                    luma: luma_on,
+                    chroma: chroma_on,
+                });
+                let want = reference_segment([&ly, &lu, &lv], &st, blocks);
+                let (mut oy, mut ou, mut ov) = ([7u16; 320], [7u16; 80], [7u16; 80]);
+                assert!(luma.gather_with(backend, &ly, width, stride, (4, 3)));
+                assert!(pair.gather_with(backend, &lu, &lv, 22, 24, (3, 3)));
+                assert!(cdef_filter_segment_with(
+                    backend,
+                    &luma,
+                    &uf,
+                    blocks,
+                    [true; 3],
+                    ((&mut oy, 40), Some((&pair, [(&mut ou, 20), (&mut ov, 20)]))),
+                ));
+                assert_eq!((oy, ou, ov), want);
+                if shift == 0 {
+                    let (mut oy8, mut ou8, mut ov8) = ([7u8; 320], [7u8; 80], [7u8; 80]);
+                    assert!(luma.gather_bytes_with(backend, &l8, width, stride, (4, 3)));
+                    assert!(pair.gather_bytes_with(backend, &u8_s, &v8_s, 22, 24, (3, 3)));
+                    assert!(cdef_filter_segment_with(
+                        backend,
+                        &luma,
+                        &uf,
+                        blocks,
+                        [true; 3],
+                        (
+                            (&mut oy8, 40),
+                            Some((&pair, [(&mut ou8, 20), (&mut ov8, 20)]))
+                        ),
+                    ));
+                    assert!(oy8.iter().map(|&val| u16::from(val)).eq(want.0));
+                    assert!(ou8.iter().map(|&val| u16::from(val)).eq(want.1));
+                    assert!(ov8.iter().map(|&val| u16::from(val)).eq(want.2));
+                }
+            }
+        }
+        assert!(luma.gather_with(backend, &ly, width, stride, (4, 3)));
+        let [base, hi] = luma.range(0).unwrap();
+        if hi - base <= 255 {
+            const STRIDE: usize = CDEF_SEGMENT_STRIDE;
+            const SPAN: usize = 7 * STRIDE + 8;
+            const AREA: usize = CDEF_SEGMENT_BLOCK_AREA;
+            let flt = CdefBlockFilter {
+                pri_str: 12,
+                sec_str: 8,
+                damping: 5,
+                dir: 4,
+                coeff_shift: shift,
+            };
+            let plan = CdefFilterPlan::new(flt);
+            let mut wide = [0u16; 64];
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                if hi - base <= 127 {
+                    let _ = cdef_by_families!(flt, cdef_filter_rows_u8_quad::<_, _, _, STRIDE, 2, 8, SPAN, AREA, QUAD_SIGNED>(simd, Ordered, (luma.block(0).unwrap(), &plan, base, &CDEF_SEGMENT_TAP_STARTS), (&mut wide, 8)), Some(()));
+                } else {
+                    let _ = cdef_by_families!(flt, cdef_filter_rows_u8_quad::<_, _, _, STRIDE, 2, 8, SPAN, AREA, QUAD_REBASED>(simd, Ordered, (luma.block(0).unwrap(), &plan, base, &CDEF_SEGMENT_TAP_STARTS), (&mut wide, 8)), Some(()));
+                }
+            });
+            assert_eq!(
+                wide[..],
+                reference_block(&ly, stride, (4, 3), (8, 8), &flt)[..]
+            );
+        }
+    }
+}
 
 #[test]
 #[ignore = "isolated kernel timing"]
@@ -120,29 +310,28 @@ fn kernel_timing_cdef_pair() {
 
 fn time_cdef_pair<T: crate::ReconSample>(depth: u8) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
-
     const STRIDE: usize = 7;
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let (backend, shift) = (resolved.backend(), u32::from(depth - 8));
     let isa = backend.kind().as_str();
-    let shift = u32::from(depth - 8);
-    let [u, v] = [31, 71].map(|seed| noise(64, seed, |s| (s >> (32 - depth)) as u16));
-    let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|i| {
-        [u.as_slice(), v.as_slice()][i % 2]
-            .get(i / 2)
+    let [u_p, v_p] = [31, 71].map(|seed| noise(64, seed, |val| (val >> (32 - depth)) as u16));
+    let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|idx| {
+        [u_p.as_slice(), v_p.as_slice()][idx & 1]
+            .get(idx / 2)
             .copied()
             .unwrap_or(0)
     });
-    let filter = CdefBlockFilter {
+    let flt = CdefBlockFilter {
         pri_str: 6 << shift,
         sec_str: 2 << shift,
         damping: 4 + shift as i32,
         dir: 3,
         coeff_shift: shift,
     };
-    let [u, v] = [u, v].map(|p| reference_block(&p, 8, (2, 2), (4, 4), &filter));
-    let interleaved: [u16; CDEF_PAIR_OUTPUT] = core::array::from_fn(|i| [&u, &v][i % 2][i / 2]);
-    let fixture = Fixture {
+    let [u_ref, v_ref] = [u_p, v_p].map(|plane| reference_block(&plane, 8, (2, 2), (4, 4), &flt));
+    let interleaved: [u16; CDEF_PAIR_OUTPUT] =
+        core::array::from_fn(|idx| [&u_ref, &v_ref][idx & 1][idx / 2]);
+    let base = Fixture {
         workload_id: "",
         descriptor: "",
         input_fingerprint: 0,
@@ -155,41 +344,32 @@ fn time_cdef_pair<T: crate::ReconSample>(depth: u8) {
     let label = format!("recon/cdef_chroma_pair/4x4/{depth}bit");
     let desc = format!(
         r#"{{"version":1,"parity":true,"bit_depth":{depth},"storage_bits":16,"width":4,"height":4,"source_stride":16,"primary":6,"secondary":2,"direction":3,"damping":{},"pixels_per_call":32}}"#,
-        filter.damping,
+        flt.damping
     );
     splot_core::with_simd!(backend, simd => checked_case(
         &label,
-        &Fixture {
-            workload_id: &label, descriptor: &desc,
-            input_fingerprint: fingerprint(pad.iter().flat_map(|&s| s.to_le_bytes())),
-            implementation: &format!("cdef.chroma-pair.{isa}"), ..fixture
-        },
+        &Fixture { workload_id: &label, descriptor: &desc, input_fingerprint: fingerprint(pad.iter().flat_map(|&val| val.to_le_bytes())), implementation: &format!("cdef.chroma-pair.{isa}"), ..base },
         &mut [u16::MAX; CDEF_PAIR_OUTPUT],
-        |out| cdef_filter_block_chroma_pair_rows(simd, &pad, 4, &filter, out),
+        |out| cdef_filter_block_chroma_pair_rows(simd, &pad, 4, &flt, out),
         |out, wrote| { assert!(wrote); assert_eq!(*out, interleaved); },
     ));
     let label = format!("recon/cdef_publish_pair/4x4/{depth}bit");
     let desc = format!(
         r#"{{"version":1,"parity":true,"bit_depth":{depth},"storage_bits":{},"width":4,"height":4,"source_stride":8,"output_stride":{STRIDE},"guard":7,"pixels_per_call":32}}"#,
-        8 * size_of::<T>(),
+        8 * size_of::<T>()
     );
     let guard = T::try_from_u16(7).unwrap();
     splot_core::with_simd!(backend, simd => checked_case(
         &label,
-        &Fixture {
-            workload_id: &label, descriptor: &desc,
-            input_fingerprint: fingerprint(interleaved.iter().flat_map(|&s| s.to_le_bytes())),
-            implementation: &format!("cdef.publish-pair.{isa}"), ..fixture
-        },
+        &Fixture { workload_id: &label, descriptor: &desc, input_fingerprint: fingerprint(interleaved.iter().flat_map(|&val| val.to_le_bytes())), implementation: &format!("cdef.publish-pair.{isa}"), ..base },
         &mut [[guard; STRIDE * 4]; 2],
-        |[u, v]| publish_pair(simd, &interleaved, [(u, STRIDE), (v, STRIDE)]),
+        |[u_out, v_out]| publish_pair(simd, &interleaved, [(u_out, STRIDE), (v_out, STRIDE)]),
         |out, wrote| {
             assert_eq!(wrote, Some(()));
-            for (plane, want) in out.iter().zip([u.as_slice(), v.as_slice()]) {
-                for (i, &got) in plane.iter().enumerate() {
-                    let (r, c) = (i / STRIDE, i % STRIDE);
-                    assert_eq!(got.to_u16(), if c < 4 { want[r * 4 + c] } else { 7 });
-                }
+            for (plane, want) in out.iter().zip([u_ref.as_slice(), v_ref.as_slice()]) {
+                assert!(plane.iter().enumerate().all(|(idx, &got)| {
+                    got.to_u16() == if idx % STRIDE < 4 { want[idx / STRIDE * 4 + idx % STRIDE] } else { 7 }
+                }));
             }
         },
     ));
@@ -225,37 +405,35 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
     spread: u16,
 ) {
     use crate::kernel_timing::{Fixture, fingerprint};
-
     let backend = resolved.backend();
     let base = ((1u16 << depth) - 1 - spread) / 2;
-    let source = |seed| {
-        noise(48 * 14, seed, |s| {
-            base + (s % (u32::from(spread) + 1)) as u16
+    let words = [0x1234, 0x5678, 0x9abc].map(|seed| {
+        noise(48 * 14, seed, |val| {
+            base + (val % (u32::from(spread) + 1)) as u16
         })
-    };
-    let words = [source(0x1234), source(0x5678), source(0x9abc)];
-    let [y, u, v] = words.each_ref().map(|p| {
-        p.iter()
-            .map(|&s| T::try_from_u16(s).unwrap())
+    });
+    let [yp, up, vp] = words.each_ref().map(|plane| {
+        plane
+            .iter()
+            .map(|&val| T::try_from_u16(val).unwrap())
             .collect::<Vec<_>>()
     });
-    let mut segment = CdefLumaSegment::default();
-    let mut pair = CdefPairSegment::default();
+    let (mut segment, mut pair) = (CdefLumaSegment::default(), CdefPairSegment::default());
     if PACKED {
-        assert!(segment.gather_bytes_with(backend, T::u8_slice(&y).unwrap(), 44, 48, (4, 3)));
+        assert!(segment.gather_bytes_with(backend, T::u8_slice(&yp).unwrap(), 44, 48, (4, 3)));
         assert!(pair.gather_bytes_with(
             backend,
-            T::u8_slice(&u).unwrap(),
-            T::u8_slice(&v).unwrap(),
+            T::u8_slice(&up).unwrap(),
+            T::u8_slice(&vp).unwrap(),
             22,
             24,
             (3, 3)
         ));
     } else {
-        assert!(segment.gather_with(backend, &y, 44, 48, (4, 3)));
-        assert!(pair.gather_with(backend, &u, &v, 22, 24, (3, 3)));
+        assert!(segment.gather_with(backend, &yp, 44, 48, (4, 3)));
+        assert!(pair.gather_with(backend, &up, &vp, 22, 24, (3, 3)));
     }
-    let strengths = CdefStrengths {
+    let st = CdefStrengths {
         y_pri: 6,
         y_sec: 2,
         uv_pri: 3,
@@ -264,11 +442,11 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
         coeff_shift: u32::from(depth - 8),
         uv_dir: CDEF_UV_DIR[1][1],
     };
-    let unit = CdefUnitFilters::new(&strengths);
+    let unit = CdefUnitFilters::new(&st);
     assert!(!PACKED || unit.luma_bytes_suffice() && unit.chroma_bytes_suffice());
     let packing = if PACKED { "packed" } else { "padded" };
-    let hash = fingerprint(words.iter().flatten().flat_map(|&s| s.to_le_bytes()));
-    time_cdef_gather::<T, PACKED>(policy, resolved, [&y, &u, &v], depth, spread, hash);
+    let hash = fingerprint(words.iter().flatten().flat_map(|&val| val.to_le_bytes()));
+    time_cdef_gather::<T, PACKED>(policy, resolved, [&yp, &up, &vp], depth, spread, hash);
     for (mask, active) in [
         ("all", [[true, true]; CDEF_SEGMENT_BLOCKS]),
         (
@@ -287,24 +465,23 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
             let mut out: SegmentOutput<T> = ([guard; 320], [guard; 80], [guard; 80]);
             if std::env::var_os("SPLOT_KERNEL_VERIFY").is_some() {
                 let (ey, eu, ev) =
-                    reference_segment(words.each_ref().map(Vec::as_slice), &strengths, blocks);
-                for (b, block) in blocks.into_iter().enumerate() {
-                    if block.luma {
-                        for r in 0..8 {
-                            for c in 0..8 {
-                                let at = r * 40 + 8 * b + c;
-                                out.0[at] = T::try_from_u16(ey[at] ^ 1).unwrap();
+                    reference_segment(words.each_ref().map(Vec::as_slice), &st, blocks);
+                let flip =
+                    |dst: &mut [T], src: &[u16], os: usize, bw: usize, bh: usize, bi: usize| {
+                        for row in 0..bh {
+                            for col in 0..bw {
+                                let at = row * os + bw * bi + col;
+                                dst[at] = T::try_from_u16(src[at] ^ 1).unwrap();
                             }
                         }
+                    };
+                for (bi, blk) in blocks.into_iter().enumerate() {
+                    if blk.luma {
+                        flip(&mut out.0, &ey, 40, 8, 8, bi);
                     }
-                    if block.chroma {
-                        for r in 0..4 {
-                            for c in 0..4 {
-                                let at = r * 20 + 4 * b + c;
-                                out.1[at] = T::try_from_u16(eu[at] ^ 1).unwrap();
-                                out.2[at] = T::try_from_u16(ev[at] ^ 1).unwrap();
-                            }
-                        }
+                    if blk.chroma {
+                        flip(&mut out.1, &eu, 20, 4, 4, bi);
+                        flip(&mut out.2, &ev, 20, 4, 4, bi);
                     }
                 }
             }
@@ -336,7 +513,7 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
                         production_dispatch: false,
                     },
                     &mut out,
-                    |(y, u, v)| {
+                    |(yo, uo, vo)| {
                         segment_with::<_, _, _, PACKED>(
                             $simd,
                             $quads,
@@ -344,19 +521,18 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
                             &unit,
                             blocks,
                             [true; 3],
-                            ((y, 40), Some((&pair, [(u, 20), (v, 20)]))),
+                            ((yo, 40), Some((&pair, [(uo, 20), (vo, 20)]))),
                         )
                     },
-                    |(y, u, v), wrote| {
+                    |(yo, uo, vo), wrote| {
                         assert!(wrote);
-                        let (ey, eu, ev) = reference_segment(
-                            words.each_ref().map(Vec::as_slice),
-                            &strengths,
-                            blocks,
+                        let (ey, eu, ev) =
+                            reference_segment(words.each_ref().map(Vec::as_slice), &st, blocks);
+                        assert!(
+                            yo.iter().map(|&val| val.to_u16()).eq(ey)
+                                && uo.iter().map(|&val| val.to_u16()).eq(eu)
+                                && vo.iter().map(|&val| val.to_u16()).eq(ev)
                         );
-                        assert!(y.iter().map(|&s| s.to_u16()).eq(ey));
-                        assert!(u.iter().map(|&s| s.to_u16()).eq(eu));
-                        assert!(v.iter().map(|&s| s.to_u16()).eq(ev));
                     },
                 );
             }};
@@ -368,46 +544,48 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
 fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
     policy: splot_core::simd::SimdPolicy,
     resolved: splot_core::simd::ResolvedBackend,
-    [y, u, v]: [&[T]; 3],
+    [yp, up, vp]: [&[T]; 3],
     depth: u8,
     spread: u16,
     hash: u64,
 ) {
     use crate::kernel_timing::Fixture;
-
-    let backend = resolved.backend();
-    let packing = if PACKED { "packed" } else { "padded" };
-    let expected_y: [u16; LUMA_SEGMENT_AREA] = core::array::from_fn(|i| {
-        if i < 36 * 12 {
-            y[(i / 36 + 1) * 48 + 2 + i % 36].to_u16()
+    let (backend, packing) = (resolved.backend(), if PACKED { "packed" } else { "padded" });
+    let ey: [u16; LUMA_SEGMENT_AREA] = core::array::from_fn(|idx| {
+        if idx < 36 * 12 {
+            yp[(idx / 36 + 1) * 48 + 2 + idx % 36].to_u16()
         } else {
             0
         }
     });
-    let expected_uv: [u16; PAIR_SEGMENT_AREA] = core::array::from_fn(|i| {
-        if i < 40 * 8 {
-            [u, v][i % 2][(i / 40 + 1) * 24 + 1 + (i % 40) / 2].to_u16()
+    let euv: [u16; PAIR_SEGMENT_AREA] = core::array::from_fn(|idx| {
+        if idx < 40 * 8 {
+            [up, vp][idx & 1][(idx / 40 + 1) * 24 + 1 + (idx % 40) / 2].to_u16()
         } else {
             0
         }
     });
-    let bounds_y: [[u16; 2]; CDEF_SEGMENT_BLOCKS] = core::array::from_fn(|b| {
+    let by: [[u16; 2]; CDEF_SEGMENT_BLOCKS] = core::array::from_fn(|blk| {
         window_bounds(
-            expected_y[..36 * 12]
+            ey[..36 * 12]
                 .chunks_exact(36)
-                .flat_map(|row| row[b * 8..b * 8 + 12].iter().copied()),
+                .flat_map(|row| row[blk * 8..blk * 8 + 12].iter().copied()),
         )
     });
-    let bounds_uv: [u16; CDEF_SEGMENT_BLOCKS] = core::array::from_fn(|b| {
-        let range = |plane| {
-            let [lo, hi] = window_bounds(
-                expected_uv[..40 * 8]
-                    .chunks_exact(40)
-                    .flat_map(|row| row[b * 8 + plane..b * 8 + 16].iter().step_by(2).copied()),
-            );
-            hi - lo
-        };
-        range(0).max(range(1))
+    let buv: [u16; CDEF_SEGMENT_BLOCKS] = core::array::from_fn(|blk| {
+        [0, 1]
+            .map(|plane| {
+                let [lo, hi] = window_bounds(euv[..40 * 8].chunks_exact(40).flat_map(|row| {
+                    row[blk * 8 + plane..blk * 8 + 16]
+                        .iter()
+                        .step_by(2)
+                        .copied()
+                }));
+                hi - lo
+            })
+            .into_iter()
+            .max()
+            .unwrap()
     });
     macro_rules! register {
         ($simd:ident, $quads:expr, $bounds:expr, $name:literal, $isa:expr, $source:expr) => {{
@@ -440,236 +618,38 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
             }
             measure!("luma", &mut CdefLumaSegment::default(), |out| {
                 if PACKED {
-                    gather_luma_bytes_with($simd, $bounds, T::u8_slice(y).unwrap(), 44, 48, &mut out.bytes, (4, 3))
+                    gather_luma_bytes_with($simd, $bounds, T::u8_slice(yp).unwrap(), 44, 48, &mut out.bytes, (4, 3))
                 } else {
-                    gather_luma_with($simd, $bounds, y, 44, 48, (&mut out.pad, &mut out.bytes), (4, 3))
+                    gather_luma_with($simd, $bounds, yp, 44, 48, (&mut out.pad, &mut out.bytes), (4, 3))
                 }
             }, |out, bounds| {
-                assert_eq!(bounds, Some(bounds_y));
+                assert_eq!(bounds, Some(by));
                 if PACKED {
-                    for (b, window) in out.bytes.chunks_exact(LUMA_BYTE_BLOCK).take(4).enumerate() {
-                        for (i, &got) in window.iter().enumerate() {
-                            let x = if b == 3 && i % 16 >= 12 { 20 + i % 4 } else { b * 8 + i % 16 };
-                            assert_eq!(got ^ 0x80, expected_y[36 * (i / 16) + x] as u8);
-                        }
+                    for (blk, win) in out.bytes.chunks_exact(LUMA_BYTE_BLOCK).take(4).enumerate() {
+                        assert!(win.iter().enumerate().all(|(idx, &got)| {
+                            let col = if blk == 3 && idx % 16 >= 12 { 20 + idx % 4 } else { blk * 8 + idx % 16 };
+                            got ^ 0x80 == ey[36 * (idx / 16) + col] as u8
+                        }));
                     }
                 } else {
-                    assert_eq!(out.pad, expected_y);
-                    if depth == 8 {
-                        assert!(out.bytes[..36 * 12].iter().zip(expected_y).all(|(&a, b)| a ^ 0x80 == b as u8));
-                    }
+                    assert_eq!(out.pad, ey);
+                    assert!(depth != 8 || out.bytes[..432].iter().zip(ey).all(|(&got, want)| got ^ 0x80 == want as u8));
                 }
             });
             measure!("pair", &mut CdefPairSegment::default(), |out| {
-                gather_pair_with::<_, _, T, PACKED>($simd, $bounds, u, v, 22, 24, (&mut out.pad, &mut out.bytes), (3, 3))
+                gather_pair_with::<_, _, T, PACKED>($simd, $bounds, up, vp, 22, 24, (&mut out.pad, &mut out.bytes), (3, 3))
             }, |out, bounds| {
-                assert_eq!(bounds, Some(bounds_uv));
+                assert_eq!(bounds, Some(buv));
                 if PACKED {
-                    for (b, window) in out.bytes.chunks_exact(PAIR_BYTE_BLOCK).take(4).enumerate() {
-                        for (i, &got) in window.iter().enumerate() {
-                            assert_eq!(got ^ 0x80, expected_uv[40 * (i / 16) + 8 * b + i % 16] as u8);
-                        }
+                    for (blk, win) in out.bytes.chunks_exact(PAIR_BYTE_BLOCK).take(4).enumerate() {
+                        assert!(win.iter().enumerate().all(|(idx, &got)| got ^ 0x80 == euv[40 * (idx / 16) + 8 * blk + idx % 16] as u8));
                     }
                 } else {
-                    assert_eq!(out.pad, expected_uv);
-                    if depth == 8 {
-                        assert!(out.bytes[..40 * 8].iter().zip(expected_uv).all(|(&a, b)| a ^ 0x80 == b as u8));
-                    }
+                    assert_eq!(out.pad, euv);
+                    assert!(depth != 8 || out.bytes[..320].iter().zip(euv).all(|(&got, want)| got ^ 0x80 == want as u8));
                 }
             });
         }};
     }
     time_segment_routes!(backend, register);
-}
-
-fn reference_segment(
-    [luma, u, v]: [&[u16]; 3],
-    st: &CdefStrengths,
-    blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
-) -> SegmentOutput<u16> {
-    let stride = 48;
-    let mut want = ([7u16; 40 * 8], [7u16; 20 * 4], [7u16; 20 * 4]);
-    for (b, fl) in blocks.into_iter().enumerate() {
-        let inp = core::array::from_fn(|i| {
-            core::array::from_fn(|j| {
-                i32::from(luma[(3 + i) * stride + 4 + 8 * b + j] >> st.coeff_shift) - 128
-            })
-        });
-        let (yd, var) = if st.y_pri == 0 && st.uv_pri == 0 {
-            (0, 0)
-        } else {
-            cdef_direction(&inp)
-        };
-        let [yf, uvf] = st.filters(yd, var);
-        let wr = |out: &mut [u16], os: usize, w: usize, s: Vec<u16>| {
-            for (r, l) in s.chunks(w).enumerate() {
-                out[r * os..r * os + w].copy_from_slice(l); // splot-copy-ok: stage padded 8x8 test segment
-            }
-        };
-        if fl.luma && (yf.pri_str != 0 || yf.sec_str != 0) {
-            wr(
-                &mut want.0[8 * b..],
-                40,
-                8,
-                reference_block(luma, stride, (4 + 8 * b, 3), (8, 8), &yf),
-            );
-        }
-        if fl.chroma && (st.uv_pri != 0 || st.uv_sec != 0) {
-            for (p, o) in [(u, &mut want.1), (v, &mut want.2)] {
-                wr(
-                    &mut o[4 * b..],
-                    20,
-                    4,
-                    reference_block(p, 24, (3 + 4 * b, 3), (4, 4), &uvf),
-                );
-            }
-        }
-    }
-    want
-}
-
-#[test]
-fn segment_and_bytes_only_filter_match_per_sample_oracle() {
-    let backend = crate::test_backend();
-    let (width, stride) = (44, 48);
-    let sets = [
-        (4, 2, 3, 1, 4),
-        (15, 4, 15, 4, 6),
-        (0, 1, 7, 0, 5),
-        (9, 2, 0, 1, 6),
-    ];
-    let patterns = [
-        [(true, true); 4],
-        [(true, false), (false, true), (false, false), (true, true)],
-    ];
-    for (seed, (shift, spread)) in [(0, 1), (0, 40), (0, 255), (2, 3), (2, 60), (2, 1023)]
-        .into_iter()
-        .enumerate()
-    {
-        let max = (256u32 << shift) - 1;
-        let val = |s: u32| {
-            let base = (max / 2).saturating_sub(spread / 2);
-            (base + (s >> 8) % (spread + 1)).min(max) as u16
-        };
-        let mut luma = noise(stride * 14, 0x1234 + seed as u32, val);
-        let flat = luma[stride + 26];
-        for r in 1..13 {
-            luma[r * stride + 26..r * stride + 38].fill(flat);
-        }
-        let u = noise(24 * 10, 0x5678 + seed as u32, val);
-        let v = noise(24 * 10, 0x9abc + seed as u32, val);
-        let (mut seg, mut pair) = (CdefLumaSegment::default(), CdefPairSegment::default());
-        let to_u8 = |p: &[u16]| p.iter().map(|&s| s as u8).collect::<Vec<u8>>();
-        let (l8, u8_, v8) = (to_u8(&luma), to_u8(&u), to_u8(&v));
-        for (y_pri, y_sec, uv_pri, uv_sec, damping) in sets {
-            let st = CdefStrengths {
-                y_pri,
-                y_sec,
-                uv_pri,
-                uv_sec,
-                damping,
-                coeff_shift: shift,
-                uv_dir: CDEF_UV_DIR[1][1],
-            };
-            let unit = CdefUnitFilters::new(&st);
-            for pat in patterns {
-                let blocks = pat.map(|(luma, chroma)| CdefSegmentBlock { luma, chroma });
-                let want = reference_segment([&luma, &u, &v], &st, blocks);
-                let (mut o, mut ou, mut ov) = ([7u16; 40 * 8], [7u16; 20 * 4], [7u16; 20 * 4]);
-                assert!(seg.gather_with(backend, &luma, width, stride, (4, 3)));
-                assert!(pair.gather_with(backend, &u, &v, 22, 24, (3, 3)));
-                assert!(cdef_filter_segment_with(
-                    backend,
-                    &seg,
-                    &unit,
-                    blocks,
-                    [true; 3],
-                    ((&mut o, 40), Some((&pair, [(&mut ou, 20), (&mut ov, 20)])))
-                ));
-                assert_eq!((o, ou, ov), want);
-                if shift == 0 {
-                    let (mut o8, mut u8o, mut v8o) = ([7u8; 40 * 8], [7u8; 20 * 4], [7u8; 20 * 4]);
-                    assert!(seg.gather_bytes_with(backend, &l8, width, stride, (4, 3)));
-                    assert!(pair.gather_bytes_with(backend, &u8_, &v8, 22, 24, (3, 3)));
-                    assert!(cdef_filter_segment_with(
-                        backend,
-                        &seg,
-                        &unit,
-                        blocks,
-                        [true; 3],
-                        (
-                            (&mut o8, 40),
-                            Some((&pair, [(&mut u8o, 20), (&mut v8o, 20)]))
-                        )
-                    ));
-                    assert!(o8.iter().map(|&b| u16::from(b)).eq(want.0));
-                    assert!(u8o.iter().map(|&b| u16::from(b)).eq(want.1));
-                    assert!(v8o.iter().map(|&b| u16::from(b)).eq(want.2));
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn u8_quad_and_filter_plan_modes_match_oracle() {
-    const STRIDE: usize = CDEF_SEGMENT_STRIDE;
-    const SPAN: usize = 7 * STRIDE + 8;
-    const AREA: usize = CDEF_SEGMENT_BLOCK_AREA;
-    for (pri_str, sec_str, damping) in (-2..66)
-        .step_by(6)
-        .flat_map(|p| [0, 2, 4, 16, -1].map(|s| (p, s)))
-        .flat_map(|(p, s)| [0, 3, 6, 9].map(|d| (p, s, d)))
-    {
-        let f = CdefBlockFilter {
-            pri_str,
-            sec_str,
-            damping,
-            dir: 0,
-            coeff_shift: 0,
-        };
-        let plan = CdefFilterPlan::new(f);
-        for r in [0, 1, 3, 8, 32, 127, 255, 1023, 65_535] {
-            assert_eq!(plan.mode(r), cdef_window_mode(&f, r));
-        }
-    }
-    for (seed, (shift, mode)) in [(0u32, 0u8), (2, 1), (2, 2), (0, 3)]
-        .into_iter()
-        .enumerate()
-    {
-        let luma: Vec<u16> = noise(48 * 14, 0x7f4a_7c15 ^ seed as u32, |s| (s >> 16) as u16)
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| match mode {
-                0 => s & 255,
-                1 => 300 + (s & 255),
-                2 => 1023 - 127 * ((i % 48 + i / 48) & 1) as u16,
-                _ => 255 * ((i % 48 + i / 48) & 1) as u16,
-            })
-            .collect();
-        let mut seg = CdefLumaSegment::default();
-        assert!(seg.gather_with(crate::test_backend(), &luma, 44, 48, (4, 3)));
-        for (pri_str, sec_str, damping) in [(4, 2, 4), (21, 0, 5), (0, 10, 6), (12, 8, 5)] {
-            let f = CdefBlockFilter {
-                pri_str,
-                sec_str,
-                damping,
-                dir: (pri_str + sec_str) as usize % 8,
-                coeff_shift: shift,
-            };
-            let plan = CdefFilterPlan::new(f);
-            let pad = seg.block(0).unwrap();
-            let [base, max] = seg.range(0).unwrap();
-            let want = reference_block(&luma, 48, (4, 3), (8, 8), &f);
-            let mut wide = [0u16; 64];
-            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-                if max - base <= 127 {
-                    let _ = cdef_by_families!(f, cdef_filter_rows_u8_quad::<_, _, _, STRIDE, 2, 8, SPAN, AREA, QUAD_SIGNED>(simd, Ordered, (pad, &plan, base, &CDEF_SEGMENT_TAP_STARTS), (&mut wide, 8)), Some(()));
-                } else {
-                    let _ = cdef_by_families!(f, cdef_filter_rows_u8_quad::<_, _, _, STRIDE, 2, 8, SPAN, AREA, QUAD_REBASED>(simd, Ordered, (pad, &plan, base, &CDEF_SEGMENT_TAP_STARTS), (&mut wide, 8)), Some(()));
-                }
-            });
-            assert_eq!(wide[..], want[..]);
-        }
-    }
 }

@@ -43,6 +43,54 @@ macro_rules! inter_allocation {
     };
 }
 
+macro_rules! inter_structs {
+    ($(
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident $([$($g:tt)*])? {
+            $( $(#[$fmeta:meta])* $fvis:vis $field:ident : $ty:ty ),* $(,)?
+        }
+    )*) => {
+        $(
+            $(#[$meta])*
+            $vis struct $name $(<$($g)*>)? {
+                $( $(#[$fmeta])* $fvis $field: $ty, )*
+            }
+        )*
+    };
+}
+
+macro_rules! inter_fns {
+    () => {};
+    ($(#[$m:meta])* $vis:vis const fn $n:ident $([$($g:tt)*])? ($($a:tt)*) -> $t:ty => $b:block; $($r:tt)*) => {
+        $(#[$m])* $vis const fn $n $(<$($g)*>)? ($($a)*) -> $t $b
+        inter_fns! { $($r)* }
+    };
+    ($(#[$m:meta])* $vis:vis const fn $n:ident $([$($g:tt)*])? ($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
+        $(#[$m])* $vis const fn $n $(<$($g)*>)? ($($a)*) -> $t { $b }
+        inter_fns! { $($r)* }
+    };
+    ($(#[$m:meta])* $vis:vis const fn $n:ident $([$($g:tt)*])? ($($a:tt)*) => $b:block; $($r:tt)*) => {
+        $(#[$m])* $vis const fn $n $(<$($g)*>)? ($($a)*) $b
+        inter_fns! { $($r)* }
+    };
+    ($(#[$m:meta])* $vis:vis fn $n:ident $([$($g:tt)*])? ($($a:tt)*) -> $t:ty => $b:block; $($r:tt)*) => {
+        $(#[$m])* $vis fn $n $(<$($g)*>)? ($($a)*) -> $t $b
+        inter_fns! { $($r)* }
+    };
+    ($(#[$m:meta])* $vis:vis fn $n:ident $([$($g:tt)*])? ($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
+        $(#[$m])* $vis fn $n $(<$($g)*>)? ($($a)*) -> $t { $b }
+        inter_fns! { $($r)* }
+    };
+    ($(#[$m:meta])* $vis:vis fn $n:ident $([$($g:tt)*])? ($($a:tt)*) => $b:block; $($r:tt)*) => {
+        $(#[$m])* $vis fn $n $(<$($g)*>)? ($($a)*) $b
+        inter_fns! { $($r)* }
+    };
+    ($(#[$m:meta])* $vis:vis fn $n:ident $([$($g:tt)*])? ($($a:tt)*) => $b:expr; $($r:tt)*) => {
+        $(#[$m])* $vis fn $n $(<$($g)*>)? ($($a)*) { $b; }
+        inter_fns! { $($r)* }
+    };
+}
+
 const SPEC_HEADER: &str = "5.18.2";
 const SPEC_HEADER_SEMANTICS: &str = "6.17";
 const SPEC_FRAME_HEADER_INFO_SEMANTICS: &str = "6.17.2";
@@ -50,12 +98,14 @@ const SPEC_TILE_GROUP: &str = "5.19";
 const SPEC_MODE_INFO: &str = "5.20.7.6";
 const SPEC_MV: &str = "7.11";
 const SPEC_MC: &str = "7.13.3.18";
-
-const _: () = assert!(ReferenceSlot::MAX_SLOTS <= u16::BITS as usize);
 const SPEC_TIP_TEMPORAL_SCALE: &str = "7.10.1";
+const ROW_LISTS: usize = 8;
+const _: () = assert!(ReferenceSlot::MAX_SLOTS <= u16::BITS as usize);
+
 pub const SINGLE_MODE_NEARMV: u8 = 0;
 pub const SINGLE_MODE_GLOBALMV: u8 = 1;
 pub const SINGLE_MODE_NEWMV: u8 = 2;
+
 /// A motion vector in `1/8` luma samples (§ 7.12).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct MotionVector {
@@ -68,820 +118,37 @@ pub struct MotionVector {
 impl MotionVector {
     pub const ZERO: Self = Self { row: 0, col: 0 };
 }
-fn completed_walk<T: ReconSample>(output: InterDecodeOutput<T>) -> FrameWalk<T> {
-    let (frame, core, frame_cdfs, ccso_grid, motion_field, segment_ids) = output;
-    FrameWalk {
-        stage: WalkStage::complete(frame),
-        core,
-        frame_cdfs,
-        ccso_grid,
-        segment_ids,
-        motion_field,
-    }
-}
 
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn walk_inter_frame<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    scratch: &mut InterDecodeScratch<T>,
-    candidate: &DecodePlannedObu,
-    bytes: SourceBytes<'_>,
-    frame_envelope: ObuEnvelope<'_>,
-    core: Arc<FrameHeaderCore>,
-    sequence: &SequenceHeader,
-    options: &DecodeOptions,
-    reference: &InterReferenceState<T>,
-    bit_depth: BitDepth,
-    products: &mut FrameProductWriters,
-) -> Result<FrameWalk<T>> {
-    if frame_envelope.header.obu_type == ObuType::BridgeFrame || bru_inactive_frame(&core) {
-        reference
-            .pixel_reference_gate(named_pixel_reference_slots(&core))
-            .wait()?;
-        return decode_bridge_frame(
-            backend,
-            candidate,
-            frame_envelope,
-            core,
-            sequence,
-            options,
-            reference,
-            bit_depth,
-            products,
-        )
-        .map(completed_walk);
-    }
-    let frame_is_intra = core
-        .frame_is_intra
-        .ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
-    let geometry =
-        frame_walk::FrameDecodeGeometry::new(&core, sequence, bit_depth, frame_is_intra)?;
-    if frame_envelope.header.obu_type.is_tip_frame() {
-        reference
-            .pixel_reference_gate(named_pixel_reference_slots(&core))
-            .wait()?;
-        let planes = scratch.pooled_planes();
-        return decode_tip_output_frame(
-            backend,
-            scratch,
-            planes,
-            candidate,
-            frame_envelope.offset,
-            core,
-            sequence,
-            options,
-            reference,
-            geometry,
-            products,
-        )
-        .map(completed_walk);
-    }
-    if let Some(inter) = core.inter.as_ref() {
-        for dependency in reference
-            .motion_dependencies(&inter.ref_frame_idx)
-            .iter()
-            .flatten()
-        {
-            dependency.wait_field();
-        }
-    }
-    let mut payload_scratch = core::mem::take(&mut scratch.payload);
-    let frame_walk::InterWalkPrologue {
-        tile_plan,
-        setup,
-        facts,
-        ref_frame_idx,
-        quantizer_deltas,
-    } = frame_walk::derive_inter_walk_prologue(
-        candidate,
-        bytes,
-        &core,
-        sequence,
-        options,
-        reference,
-        bit_depth,
-        geometry,
-        Some(&mut scratch.initial_cdfs),
-        &mut payload_scratch,
-    )?;
-    scratch.payload = payload_scratch;
-    let mut recycled = scratch.pooled_planes();
-    let workspace = splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(
-        geometry.info(),
-        scratch.kernels(),
-        &mut recycled,
-        core.refresh_frame_flags != Some(0),
-    )?; // the last frame's buffers keep its samples: restore the fill if § 7.11/§ 7.13 ever leave a coded sample unwritten
-    let _quantizer_delta_scope = FrameQuantizerDeltasScope::install(quantizer_deltas);
-    let InterBlockDecodeOutput {
-        workspace,
-        frame_cdfs,
-        filter_inputs,
-        segment_ids,
-    } = decode_inter_blocks(
-        backend,
-        scratch,
-        tile_plan,
-        sequence,
-        &core,
-        options,
-        facts,
-        ref_frame_idx.as_slice(),
-        reference,
-        workspace,
-        products,
-    )?;
-    Ok(setup.frame_walk(
-        workspace,
-        filter_inputs,
-        core,
-        frame_cdfs,
-        segment_ids,
-        true,
-    ))
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn decode_tip_output_frame<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    scratch: &mut InterDecodeScratch<T>,
-    planes: splot_recon::FramePlaneSamples<T>,
-    candidate: &DecodePlannedObu,
-    offset: ByteOffset,
-    core: Arc<FrameHeaderCore>,
-    sequence: &SequenceHeader,
-    options: &DecodeOptions,
-    reference: &InterReferenceState<T>,
-    geometry: FrameDecodeGeometry,
-    products: &mut FrameProductWriters,
-) -> Result<InterDecodeOutput<T>> {
-    let (frame_cdfs, segment_ids) = tip_output_products(
-        &core, candidate, offset, sequence, options, reference, &geometry, products,
-    )?;
-    let (frame, motion_field) = reconstruct_tip_output(
-        backend, scratch, planes, &core, sequence, reference, geometry, offset,
-    )?;
-    Ok((frame, core, frame_cdfs, None, motion_field, segment_ids))
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn tip_output_products(
-    core: &FrameHeaderCore,
-    candidate: &DecodePlannedObu,
-    offset: ByteOffset,
-    sequence: &SequenceHeader,
-    options: &DecodeOptions,
-    reference: &ReferenceMetadata,
-    geometry: &FrameDecodeGeometry,
-    products: &mut FrameProductWriters,
-) -> Result<(Arc<FrameCdfSubset>, Arc<FrameSegmentIdMap>)> {
-    let frame_size = geometry.frame_size();
-    ensure_runtime_limits(
-        options.limits(),
-        frame_size.width,
-        frame_size.height,
-        0,
-        geometry.info().bit_depth(),
-        sequence.general.chroma_format_idc,
-    )?;
-    let frame_cdfs =
-        resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), offset)?;
-    products.frame_cdfs()?.reset_output_from(&frame_cdfs);
-    let frame_cdfs = products.cdf_output()?;
-    let (mi_rows, mi_cols) = geometry.mi_dimensions();
-    products.segment_ids(mi_rows, mi_cols, false)?;
-    let segment_ids = products.finish_segment_ids()?;
-    Ok((frame_cdfs, segment_ids))
-}
-
-#[expect(clippy::too_many_arguments)]
-pub fn reconstruct_tip_output<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    scratch: &mut InterDecodeScratch<T>,
-    planes: splot_recon::FramePlaneSamples<T>,
-    core: &FrameHeaderCore,
-    sequence: &SequenceHeader,
-    reference: &InterReferenceState<T>,
-    geometry: FrameDecodeGeometry,
-    offset: ByteOffset,
-) -> Result<(DecodedFrame<T>, TemporalMotionField)> {
-    block::tip::reconstruct_output(
-        backend, scratch, planes, sequence, core, reference, geometry, offset,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn decode_bridge_frame<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    candidate: &DecodePlannedObu,
-    frame_envelope: ObuEnvelope<'_>,
-    core: Arc<FrameHeaderCore>,
-    sequence: &SequenceHeader,
-    options: &DecodeOptions,
-    reference: &InterReferenceState<T>,
-    bit_depth: BitDepth,
-    products: &mut FrameProductWriters,
-) -> Result<InterDecodeOutput<T>> {
-    let offset = frame_envelope.offset;
-    let frame_size = core
-        .frame_size
-        .ok_or(DecodeHeaderStateError::MissingFrameSize)?;
-    ensure_runtime_limits(
-        options.limits(),
-        frame_size.width,
-        frame_size.height,
-        0,
-        bit_depth,
-        sequence.general.chroma_format_idc,
-    )?;
-    let ref_slot = core
-        .bridge_frame_ref_idx
-        .or_else(|| bru_ref_slot(&core))
-        .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-    let source = hold_reference_slot(reference, ref_slot)?;
-    let ref_slot_index = usize::try_from(ref_slot).unwrap_or(usize::MAX);
-    let ref_order_hint_count = reference.header_state.active_len();
-    let reference_order_hint = reference
-        .header_state
-        .slot_facts_or_default(ref_slot_index)
-        .map(|f| f.order_hint)
-        .ok_or(DecodeReferenceStateError::SlotOutOfRange {
-            slot: ref_slot_index,
-            slot_count: ref_order_hint_count,
-        })?;
-    let current_order_hint = core
-        .display_order_hint()
-        .ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
-    let bru_ref_hints = bru_inactive_frame(&core)
-        .then(|| {
-            core.inter.as_ref().map(|inter| {
-                find_mv_stack::reference_order_hints(&inter.ref_frame_idx, &reference.header_state)
-            })
-        })
-        .flatten();
-    let partition = sequence
-        .partition
-        .ok_or(DecodeHeaderStateError::InvalidInterPartitionState)?;
-    let frame_is_intra = core
-        .frame_is_intra
-        .ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
-    let sb_h4 = block::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
-    let single_hint = [Some(reference_order_hint)];
-    let ref_order_hints = bru_ref_hints.as_deref().unwrap_or(&single_hint);
-    let motion_field = bridge::motion_field(
-        frame_size,
-        sb_h4,
-        current_order_hint,
-        reference_order_hint,
-        ref_order_hints,
-    )
-    .ok_or(inter_allocation!("bridge temporal motion field"))?;
-    let frame_cdfs =
-        resolve_initial_frame_cdfs(&core, sequence, reference, Some(candidate), offset)?;
-    let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
-    let frame = bridge::reconstruct(
-        backend,
-        &source,
-        partition,
-        frame_is_intra,
-        frame_size,
-        visible,
-        0,
-        offset,
-    )?;
-    products.frame_cdfs()?.reset_output_from(&frame_cdfs);
-    let frame_cdfs = products.cdf_output()?;
-    let (mi_rows, mi_cols) = segment_id_map_dimensions(&core)?;
-    products.segment_ids(mi_rows, mi_cols, false)?;
-    let segment_ids = products.finish_segment_ids()?;
-    Ok((frame, core, frame_cdfs, None, motion_field, segment_ids))
-}
-
-#[cfg(test)]
-fn empty_segment_id_map(core: &FrameHeaderCore) -> Result<FrameSegmentIdMap> {
-    let (mi_rows, mi_cols) = segment_id_map_dimensions(core)?;
-    FrameSegmentIdMap::new(mi_rows, mi_cols)
-        .map_err(|_| DecodeHeaderStateError::MissingSegmentIdMap.into())
-}
-
-fn segment_id_map_dimensions(core: &FrameHeaderCore) -> Result<(usize, usize)> {
-    let size = core
-        .frame_size
-        .ok_or(DecodeHeaderStateError::MissingFrameSize)?;
-    let mi_dimension = |samples| {
-        usize::try_from(samples)
-            .ok()
-            .and_then(|samples: usize| samples.div_ceil(8).checked_mul(2))
-            .ok_or(DecodeHeaderStateError::MissingSegmentIdMap)
-    };
-    let mi_rows = mi_dimension(size.height)?;
-    let mi_cols = mi_dimension(size.width)?;
-    Ok((mi_rows, mi_cols))
-}
-
-fn frame_cdf_load(
-    core: &FrameHeaderCore,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-) -> ResolvedCdfLoad {
-    let current_base_q_idx = core.quantization_params.map_or(0, |q| q.base_q_idx);
-    let current_order_hint =
-        i32::try_from(core.display_order_hint().unwrap_or(0)).unwrap_or(i32::MAX);
-    let Some(inter_ctrl) = core.inter.as_ref() else {
-        return ResolvedCdfLoad::Default;
-    };
-    let (enable_avg_cdf, avg_cdf_type) = sequence
-        .transform_quant_entropy
-        .as_ref()
-        .map_or((false, 1u8), |tq| (tq.enable_avg_cdf, tq.avg_cdf_type));
-    resolve_cdf_load(
-        inter_ctrl.signal_primary_ref_frame,
-        inter_ctrl.primary_ref_frame,
-        inter_ctrl.disable_cross_frame_cdf_init,
-        &inter_ctrl.ref_frame_idx,
-        &reference.header_state,
-        current_base_q_idx,
-        current_order_hint,
-        cdf_blending_enabled(
-            enable_avg_cdf,
-            inter_ctrl.tip_frame_mode,
-            inter_ctrl.bru_inactive == Some(true),
-        ),
-        avg_cdf_type,
-    )
-}
-
-/// The CDFs frame `core` starts from (§ 5.18.2 `set_primary_ref_frame_and_ctx`): the defaults, or the saved CDFs of the primary reference blended with the secondary one.
-pub fn resolve_initial_frame_cdfs(
-    core: &FrameHeaderCore,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    candidate: Option<&DecodePlannedObu>,
-    offset: ByteOffset,
-) -> Result<Arc<FrameCdfSubset>> {
-    match frame_cdf_load(core, sequence, reference) {
-        ResolvedCdfLoad::Default => Ok(Arc::new(FrameCdfSubset::default_for_base_q(
-            core.quantization_params.map_or(0, |q| q.base_q_idx),
-        ))),
-        ResolvedCdfLoad::OutOfRangePrimary {
-            index,
-            reference_count,
-        } => Err(primary_out_of_range(
-            candidate,
-            offset,
-            index,
-            reference_count,
-        )),
-        ResolvedCdfLoad::LoadSlot {
-            primary,
-            blend: None,
-        } => reference.cdfs_for_slot(primary),
-        ResolvedCdfLoad::LoadSlot {
-            primary,
-            blend: Some(blend),
-        } => {
-            let mut cdfs = (*reference.cdfs_for_slot(primary)?).clone();
-            let blend_cdfs = reference.cdfs_for_slot(blend)?;
-            cdfs.blend_from_saved(&blend_cdfs);
-            Ok(Arc::new(cdfs))
-        }
-    }
-}
-
-fn primary_out_of_range(
-    candidate: Option<&DecodePlannedObu>,
-    offset: ByteOffset,
-    index: u8,
-    reference_count: usize,
-) -> DecodeError {
-    DecodeError::MalformedSource {
-        issue: DecodeSourceIssue::frame_header_conformance(
-            offset,
-            candidate
-                .and_then(DecodePlannedObu::ivf_frame)
-                .map(DecodeIvfFrameContext::frame_index),
-            SPEC_HEADER_SEMANTICS,
-            format!(
-                "primary reference index {index} is outside the active \
-                 {reference_count}-entry map"
-            ),
-        ),
-    }
-}
-
-fn resolve_initial_frame_cdfs_reusing(
-    core: &FrameHeaderCore,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    candidate: &DecodePlannedObu,
-    offset: ByteOffset,
-    storage: &mut Option<Arc<FrameCdfSubset>>,
-) -> Result<Arc<FrameCdfSubset>> {
-    let cdf_load = frame_cdf_load(core, sequence, reference);
-    let primary = match cdf_load {
-        ResolvedCdfLoad::OutOfRangePrimary {
-            index,
-            reference_count,
-        } => {
-            return Err(primary_out_of_range(
-                Some(candidate),
-                offset,
-                index,
-                reference_count,
-            ));
-        }
-        ResolvedCdfLoad::Default => None,
-        ResolvedCdfLoad::LoadSlot {
-            primary,
-            blend: None,
-        } => return reference.cdfs_for_slot(primary),
-        ResolvedCdfLoad::LoadSlot {
-            primary,
-            blend: Some(_),
-        } => Some(reference.cdfs_for_slot(primary)?),
-    };
-    if storage.is_none() {
-        *storage = Some(Arc::new(FrameCdfSubset::from_defaults()));
-    }
-    let output = storage
-        .as_mut()
-        .and_then(Arc::get_mut)
-        .ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-    if let Some(primary) = primary.as_deref() {
-        output.reset_from(primary);
-    } else {
-        output.reset_to_defaults(core.quantization_params.map_or(0, |q| q.base_q_idx));
-    }
-    if let ResolvedCdfLoad::LoadSlot {
-        blend: Some(blend), ..
-    } = cdf_load
-    {
-        output.blend_from_saved(reference.cdfs_for_slot(blend)?.as_ref());
-    }
-    storage
-        .as_ref()
-        .map(Arc::clone)
-        .ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
-}
-
-#[derive(Default)]
-pub(crate) struct EntropyDependencies {
-    cdfs: [Option<FrameCdfHandle>; 2],
-    ccso_grids: [Option<CcsoGridHandle>; 3],
-    segment_ids: Option<SegmentIdMapHandle>,
-}
-
-impl EntropyDependencies {
-    pub(crate) fn is_settled(&self) -> bool {
-        self.cdfs.iter().flatten().all(FrameCdfHandle::is_settled)
-            && self.segment_ids.iter().all(SegmentIdMapHandle::is_settled)
-    }
-
-    pub(crate) fn ccso_settled(&self) -> bool {
-        self.ccso_grids
-            .iter()
-            .flatten()
-            .all(CcsoGridHandle::is_settled)
-    }
-
-    pub(crate) fn reused_ccso(&self) -> [Option<&crate::filters::ccso::CcsoUnitGrid>; 3] {
-        reused_ccso_sources(&self.ccso_grids)
-    }
-}
-
-pub(crate) fn reused_ccso_sources(
-    grids: &[Option<CcsoGridHandle>; 3],
-) -> [Option<&crate::filters::ccso::CcsoUnitGrid>; 3] {
-    grids.each_ref().map(|handle| {
-        handle
-            .as_ref()
-            .and_then(CcsoGridHandle::product)
-            .and_then(Option::as_deref)
-    })
-}
-
-pub(crate) fn entropy_dependencies(
-    core: &FrameHeaderCore,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-) -> EntropyDependencies {
-    let mut cdfs = [None, None];
-    if let ResolvedCdfLoad::LoadSlot { primary, blend } = frame_cdf_load(core, sequence, reference)
-    {
-        for (held, slot) in cdfs.iter_mut().zip([Some(primary), blend]) {
-            *held = slot
-                .and_then(|slot| reference.ref_frame_cdfs.get(slot as usize))
-                .and_then(Option::as_ref)
-                .cloned();
-        }
-    }
-
-    let ccso_grids = reused_ccso_grids(core, sequence, reference);
-    let needs_previous_segment_ids = core.segmentation_params.as_ref().is_some_and(|seg| {
-        seg.segmentation_enabled
-            && (!seg.segmentation_update_map || seg.segmentation_temporal_update)
-    });
-    let segment_ids = needs_previous_segment_ids
-        .then(|| previous_segment_slot(core, reference))
-        .flatten()
-        .and_then(|slot| reference.ref_segment_ids.get(slot))
-        .and_then(Option::as_ref)
-        .cloned();
-    EntropyDependencies {
-        cdfs,
-        ccso_grids,
-        segment_ids,
-    }
-}
-
-pub(crate) fn reused_ccso_grids(
-    core: &FrameHeaderCore,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-) -> [Option<CcsoGridHandle>; 3] {
-    let mut ccso_grids = [None, None, None];
-    if sequence
-        .filter
-        .as_ref()
-        .is_some_and(|filter| filter.enable_ccso)
-        && core
-            .ccso_params
-            .as_ref()
-            .and_then(|ccso| ccso.ccso_frame_flag)
-            == Some(true)
-        && let (Some(inter), Some(ccso)) = (core.inter.as_ref(), core.ccso_params.as_ref())
-    {
-        for (held, plane) in ccso_grids.iter_mut().zip(&ccso.planes) {
-            if !plane.sb_reuse_ccso {
-                continue;
-            }
-            let ref_index = plane.ccso_ref_idx.unwrap_or(0) as usize;
-            let Some(slot) = inter.ref_frame_idx.get(ref_index) else {
-                continue;
-            };
-            if let Some(handle) = reference
-                .ref_ccso_unit_grids
-                .get(*slot as usize)
-                .and_then(Option::as_ref)
-            {
-                *held = Some(handle.clone());
-            }
-        }
-    }
-    ccso_grids
-}
-
-fn previous_segment_slot(core: &FrameHeaderCore, reference: &ReferenceMetadata) -> Option<usize> {
-    if core.frame_is_intra == Some(true) || core.frame_type == Some(FrameType::Switch) {
-        return None;
-    }
-    let inter = core.inter.as_ref()?;
-    let current_base_q_idx = core.quantization_params.map_or(0, |q| q.base_q_idx);
-    let current_order_hint =
-        i32::try_from(core.display_order_hint().unwrap_or(0)).unwrap_or(i32::MAX);
-    let (derived, _) = cross_frame::choose_primary_secondary_ref_frame(
-        inter.signal_primary_ref_frame,
-        inter.primary_ref_frame,
-        &inter.ref_frame_idx,
-        &reference.header_state,
-        current_base_q_idx,
-        current_order_hint,
-    );
-    inter
-        .ref_frame_idx
-        .get(usize::from(derived))
-        .and_then(|&slot| usize::try_from(slot).ok())
-}
-
-fn previous_segment_handle<'a>(
-    core: &FrameHeaderCore,
-    reference: &'a ReferenceMetadata,
-) -> Option<&'a SegmentIdMapHandle> {
-    if !core
-        .segmentation_params
-        .as_ref()
-        .is_some_and(|seg| seg.segmentation_enabled)
-    {
-        return None;
-    }
-    let slot = previous_segment_slot(core, reference)?;
-    reference.ref_segment_ids.get(slot)?.as_ref()
-}
-
-fn previous_segment_ids(
-    previous: Option<&SegmentIdMapHandle>,
-    mi_rows: usize,
-    mi_cols: usize,
-) -> Option<&Arc<FrameSegmentIdMap>> {
-    previous?
-        .product()
-        .filter(|map| map.dimensions() == (mi_rows, mi_cols))
-}
-
-const fn cdf_blending_enabled(
-    enable_avg_cdf: bool,
-    tip_frame_mode: Option<TipFrameMode>,
-    bru_inactive: bool,
-) -> bool {
-    enable_avg_cdf && !matches!(tip_frame_mode, Some(TipFrameMode::AsOutput)) && !bru_inactive
-}
-
-const ROW_LISTS: usize = 8;
-
+pub(crate) type InterDecodeOutput<T> = (
+    DecodedFrame<T>,
+    Arc<FrameHeaderCore>,
+    Arc<FrameCdfSubset>,
+    Option<Arc<crate::filters::ccso::CcsoUnitGrid>>,
+    TemporalMotionField,
+    Arc<FrameSegmentIdMap>,
+);
 pub(in crate::prediction::inter) type RowReferences<'a, T> =
     [Option<reference::ReferenceSamples<'a, T>>; ROW_LISTS];
-
 pub(in crate::prediction::inter) type BlockLists<'a, T> = (
     &'a [u32],
     &'a block::FrameRefFacts,
     &'a RowReferences<'a, T>,
 );
 
-pub(in crate::prediction::inter) fn hold_row_references<'a, T: ReconSample>(
-    reference: &'a InterReferenceState<T>,
-    (ref_frame_idx, facts): (&[u32], &'a block::FrameRefFacts),
-) -> RowReferences<'a, T> {
-    core::array::from_fn(|list| {
-        let scalings = facts.scalings(i8::try_from(list).ok()?)?;
-        let held = reference.slot(*ref_frame_idx.get(list)?)?.hold_samples()?;
-        Some(held.samples(scalings))
-    })
+pub_enums! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum InterIntraPrediction {
+        SmoothMask { mode: splot_recon::InterIntraMode },
+        WedgeMask { mode: splot_recon::InterIntraMode, wedge_index: u8 },
+    }
 }
 
-#[inline]
-fn row_reference<'a, T: ReconSample>(
-    row: &RowReferences<'a, T>,
-    ref_frame: i8,
-) -> Option<reference::ReferenceSamples<'a, T>> {
-    *row.get(usize::try_from(ref_frame).ok()?)?
-}
-
-pub(in crate::prediction::inter) struct HeldInterBlockReferences<'a, T: ReconSample> {
-    reference0: reference::ReferenceSamples<'a, T>,
-    reference1: reference::ReferenceSamples<'a, T>,
-    compound: bool,
-}
-
-#[inline]
-pub(in crate::prediction::inter) fn hold_inter_block_references<'a, T: ReconSample>(
-    (ref_frame_idx, facts, row): BlockLists<'a, T>,
-    reference: &'a InterReferenceState<T>,
-    placed: &PlacedInterBlock,
-) -> Result<HeldInterBlockReferences<'a, T>> {
-    let (ref_frame0, ref_frame1) = (placed.block.ref_frame0, placed.block.ref_frame1);
-    if let Some(reference0) = row_reference(row, ref_frame0) {
-        let reference1 = match ref_frame1 {
-            None => Some(reference0),
-            Some(ref_frame1) => row_reference(row, ref_frame1),
+impl InterIntraPrediction {
+    inter_fns! {
+        pub const fn mode(self) -> splot_recon::InterIntraMode => match self {
+            Self::SmoothMask { mode } | Self::WedgeMask { mode, .. } => mode,
         };
-        if let Some(reference1) = reference1 {
-            return Ok(HeldInterBlockReferences {
-                reference0,
-                reference1,
-                compound: ref_frame1.is_some(),
-            });
-        }
     }
-    let slot0 = block_reference_slot(ref_frame_idx, ref_frame0)?;
-    let slot1 = ref_frame1
-        .map(|ref_frame1| block_reference_slot(ref_frame_idx, ref_frame1))
-        .transpose()?;
-    let (held0, held1) = hold_reference_pair(reference, slot0, slot1)?;
-    let scalings = |ref_frame: i8, slot: u32| {
-        facts
-            .scalings(ref_frame)
-            .ok_or(DecodeReferenceStateError::ReferenceSamplesUnavailable {
-                slot: slot as usize,
-            })
-    };
-    let scaling0 = scalings(ref_frame0, slot0)?;
-    let scaling1 = match (ref_frame1, slot1) {
-        (Some(ref_frame1), Some(slot1)) => scalings(ref_frame1, slot1)?,
-        _ => scaling0,
-    };
-    Ok(HeldInterBlockReferences {
-        reference0: held0.samples(scaling0),
-        reference1: held1.unwrap_or(held0).samples(scaling1),
-        compound: slot1.is_some(),
-    })
-}
-
-impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
-    pub(in crate::prediction::inter) const fn reference0_samples(
-        &self,
-    ) -> reference::ReferenceSamples<'a, T> {
-        self.reference0
-    }
-
-    pub(in crate::prediction::inter) fn predict_into(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        sink: &mut CurrentFrameSurface<'_, '_, T>,
-        placed: &PlacedInterBlock,
-        rect: mc::McBlockRect,
-        offset: ByteOffset,
-    ) -> Result<()> {
-        if !self.compound && placed.block.warp_params[0].is_none() {
-            return mc::motion_compensate_single_block_into(
-                backend,
-                sink,
-                self.reference0,
-                rect,
-                placed.block.mv,
-                placed.block.interp,
-                placed.predict_chroma,
-                offset,
-            );
-        }
-        mc::predict_inter_block(backend, sink, &self.block_params(placed, rect), offset)
-    }
-
-    pub(in crate::prediction::inter) fn block_params(
-        &self,
-        placed: &PlacedInterBlock,
-        rect: mc::McBlockRect,
-    ) -> mc::InterBlockParams<'a, T> {
-        let ref_frame0 = self.reference0;
-        if self.compound {
-            mc::InterBlockParams::compound_average(
-                ref_frame0,
-                self.reference1,
-                rect,
-                placed.block.mv,
-                placed.block.mv1,
-                placed.block.interp,
-                placed.block.compound_blend,
-            )
-            .with_optflow_distances(placed.block.optflow_distances)
-            .with_compound_warp(placed.block.warp_params)
-            .with_sub8x8_chroma(placed.sub8x8_chroma)
-            .with_chroma(placed.predict_chroma)
-        } else if let Some(warp_params) = placed.block.warp_params[0] {
-            mc::InterBlockParams::single_warp(
-                ref_frame0,
-                rect,
-                placed.block.mv,
-                placed.block.interp,
-                warp_params,
-            )
-            .with_sub8x8_chroma(placed.sub8x8_chroma)
-            .with_chroma(placed.predict_chroma)
-        } else {
-            mc::InterBlockParams::single(ref_frame0, rect, placed.block.mv, placed.block.interp)
-                .with_chroma(placed.predict_chroma)
-        }
-    }
-}
-
-fn block_reference_slot(ref_frame_idx: &[u32], ref_frame: i8) -> Result<u32> {
-    let list_len = ref_frame_idx.len();
-    usize::try_from(ref_frame)
-        .ok()
-        .and_then(|index| ref_frame_idx.get(index))
-        .copied()
-        .ok_or_else(|| block_reference_out_of_range(ref_frame, list_len))
-}
-
-fn block_reference_out_of_range(index: i8, list_len: usize) -> DecodeError {
-    DecodeReferenceStateError::ReferenceListIndexOutOfRange { index, list_len }.into()
-}
-
-pub fn hold_reference_slot<T: ReconSample>(
-    reference: &InterReferenceState<T>,
-    slot: u32,
-) -> Result<reference::HeldFrameSamples<'_, T>> {
-    let slot_index = usize::try_from(slot).unwrap_or(usize::MAX);
-    let slot_count = reference.store.capacity();
-    let frame = reference.slot(slot).ok_or({
-        if slot_index < slot_count {
-            DecodeReferenceStateError::MissingFrame { slot: slot_index }
-        } else {
-            DecodeReferenceStateError::SlotOutOfRange {
-                slot: slot_index,
-                slot_count,
-            }
-        }
-    })?;
-    frame
-        .hold_samples()
-        .ok_or(DecodeReferenceStateError::ReferenceSamplesUnavailable { slot: slot_index })
-        .map_err(Into::into)
-}
-
-pub(in crate::prediction::inter) fn hold_reference_pair<T: ReconSample>(
-    reference: &InterReferenceState<T>,
-    first: u32,
-    second: Option<u32>,
-) -> Result<(
-    reference::HeldFrameSamples<'_, T>,
-    Option<reference::HeldFrameSamples<'_, T>>,
-)> {
-    let first_held = hold_reference_slot(reference, first)?;
-    let second = second
-        .filter(|second| *second != first)
-        .map(|second| hold_reference_slot(reference, second))
-        .transpose()?;
-    Ok((first_held, second))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -891,143 +158,616 @@ enum CompoundOrderHint {
 }
 
 impl CompoundOrderHint {
-    const fn current(value: u32) -> Self {
-        Self::Value(value as i64)
-    }
-
-    pub const fn reference(value: u32) -> Self {
-        if value == RESTRICTED_ORDER_HINT {
-            Self::Restricted
-        } else {
-            Self::Value(value as i64)
-        }
-    }
-
-    const fn is_restricted(self) -> bool {
-        matches!(self, Self::Restricted)
-    }
-
-    fn relative_dist(self, other: Self) -> i32 {
-        match (self, other) {
+    inter_fns! {
+        const fn current(value: u32) -> Self => Self::Value(value as i64);
+        pub const fn reference(value: u32) -> Self => if value == RESTRICTED_ORDER_HINT { Self::Restricted } else { Self::Value(value as i64) };
+        const fn is_restricted(self) -> bool => matches!(self, Self::Restricted);
+        fn relative_dist(self, other: Self) -> i32 => match (self, other) {
             (Self::Restricted, Self::Restricted) => 0,
             (Self::Restricted, _) => 127,
             (_, Self::Restricted) => -127,
-            (Self::Value(first), Self::Value(second)) => (first - second).clamp(-127, 127) as i32,
-        }
-    }
-
-    fn frame_distance_from(self, current: Self) -> i32 {
-        let distance = current.relative_dist(self);
-        if self.is_restricted() {
-            -distance
-        } else {
-            distance
-        }
+            (Self::Value(a), Self::Value(b)) => (a - b).clamp(-127, 127) as i32,
+        };
+        fn frame_distance_from(self, current: Self) -> i32 => {
+            let d = current.relative_dist(self);
+            if self.is_restricted() { -d } else { d }
+        };
     }
 }
 
-fn compound_is_joint_context_from_order_hints(
-    first_order_hint: CompoundOrderHint,
-    second_order_hint: CompoundOrderHint,
-    current_order_hint: CompoundOrderHint,
-) -> usize {
-    let first_side = first_order_hint.relative_dist(current_order_hint);
-    let second_side = second_order_hint.relative_dist(current_order_hint);
-    let first_dist = first_side.abs();
-    let second_dist = second_side.abs();
-    let same_side = (first_side < 0 && second_side < 0) || (first_side > 0 && second_side > 0);
-    let one_restricted = first_order_hint.is_restricted() != second_order_hint.is_restricted();
-    usize::from(same_side || first_dist != second_dist || one_restricted)
-}
-#[expect(clippy::too_many_arguments)]
-pub fn add_inter_residual_to_workspace<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
-    residual: &InterResidual,
-    residual_blocks: &[InterResidualBlock],
-    residual_coeffs: &[i32],
-    qindex: u32,
-    luma_use_tcq: bool,
-    use_ddt: bool,
-    bit_depth: BitDepth,
-) -> Result<()> {
-    let blocks = residual
-        .blocks(residual_blocks)
-        .ok_or(DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-    if blocks.is_empty() {
-        return Ok(());
+inter_structs! {
+    #[derive(Default)]
+    pub(crate) struct EntropyDependencies {
+        cdfs: [Option<FrameCdfHandle>; 2],
+        ccso_grids: [Option<CcsoGridHandle>; 3],
+        segment_ids: Option<SegmentIdMapHandle>,
     }
-    let sample_depth = sink.info().bit_depth();
-    with_residual_scratch(|scratch| {
-        for (index, block) in blocks.iter().enumerate() {
-            if block.cctx_pair_delta < 0 {
-                continue;
-            }
-            let pair = if block.plane == ReconPlaneId::U
-                && let Some(kind) = block.coeffs.cctx_type().filter(|&kind| kind != 0)
-            {
-                let v = inter_residual_chroma_pair(blocks, index, block)
-                    .ok_or(DecodeHeaderStateError::MissingInterResidualCctxPair)?;
-                Some((v, kind))
-            } else {
-                None
-            };
-            let (log2_width, log2_height) =
-                crate::residual::pipeline::tx_size_log2(usize::from(block.tx_size))
-                    .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-            if block.coeffs.eob == 0 && pair.is_none() {
-                #[cfg(feature = "block-evidence")]
-                crate::block_evidence::stages::skip_inter_residual(
-                    block,
-                    (log2_width, log2_height),
+    pub(in crate::prediction::inter) struct HeldInterBlockReferences['a, T: ReconSample] {
+        reference0: reference::ReferenceSamples<'a, T>,
+        reference1: reference::ReferenceSamples<'a, T>,
+        compound: bool,
+    }
+    #[derive(Clone, Debug)]
+    pub struct InterBlock {
+        pub ref_frame0: i8, pub ref_frame1: Option<i8>,
+        pub mv: MotionVector, pub mv1: MotionVector,
+        pub interp: ReconInterpolationFilter,
+        /// Per-list § 7.13.3.23 warp models; slot 1 is only compound LOCALWARP and a `None` slot uses translational motion compensation.
+        pub warp_params: [Option<[i32; 6]>; 2],
+        pub bawp: BawpSyntax, pub interintra: Option<InterIntraPrediction>,
+        pub compound_blend: mc::CompoundBlend, pub optflow_distances: Option<[i32; 2]>,
+        pub residual: Option<InterResidual>,
+    }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct BawpSyntax {
+        pub enabled: bool, pub explicit: bool, pub explicit_scale_positive: bool,
+        pub list_index: u8, pub ref_dist_gt4: bool, pub chroma: bool,
+        /// § 7.13.3.25 `AvailU`, which `is_inside` scopes to the current tile.
+        pub avail_up: bool,
+        /// § 7.13.3.25 `AvailL`, which `is_inside` scopes to the current tile.
+        pub avail_left: bool,
+    }
+    #[derive(Clone, Debug)]
+    pub struct PlacedInterBlock[B = InterBlock] {
+        pub(crate) luma: [u32; 4], pub(crate) chroma_luma: [u32; 4],
+        pub(crate) predict_chroma: bool, pub(crate) sub8x8_chroma: bool,
+        pub interintra_chroma: bool,
+        pub(crate) interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability; 2],
+        pub block: B,
+    }
+    #[derive(Clone, Debug)]
+    pub struct InterResidual { pub(crate) block_range: core::ops::Range<u32> }
+    #[derive(Clone, Debug)]
+    pub struct InterResidualBlock {
+        pub(crate) plane: ReconPlaneId, pub(crate) x: u16, pub(crate) y: u16,
+        pub(crate) tx_size: u8, pub(crate) cctx_pair_delta: i16,
+        pub(crate) coeffs: crate::bitstream::tile_payload::LumaCoeffBlock,
+    }
+    /// The reference frames one frame's decode reads: their samples in `store`, and everything else in `ReferenceMetadata`, which it dereferences to.
+    pub struct InterReferenceState[T: ReconSample] {
+        store: ReferenceFrameStore<RefFrameSlot<T>>,
+        pub metadata: ReferenceMetadata,
+    }
+    /// What a frame's decode reads of its reference frames apart from their samples.
+    #[derive(Default)]
+    pub struct ReferenceMetadata {
+        pub header_state: ReferenceHeaderState,
+        pub ref_frame_cdfs: RefSlots<Option<FrameCdfHandle>>,
+        pub ref_ccso_headers: RefSlots<Option<Arc<FrameHeaderCore>>>,
+        pub ref_ccso_unit_grids: RefSlots<Option<CcsoGridHandle>>,
+        pub ref_segment_ids: RefSlots<Option<SegmentIdMapHandle>>,
+        pub ref_motion_fields: RefSlots<Option<MotionFieldHandle>>,
+        ref_frame_info: [Option<DecodedFrameInfo>; ReferenceSlot::MAX_SLOTS],
+    }
+    pub(crate) struct PixelReferenceGate['a, T: ReconSample] {
+        slots: RefSlots<Option<&'a RefFrameSlot<T>>>,
+    }
+}
+
+impl<T: ReconSample> core::ops::Deref for InterReferenceState<T> {
+    type Target = ReferenceMetadata;
+    fn deref(&self) -> &ReferenceMetadata {
+        &self.metadata
+    }
+}
+
+impl<T: ReconSample> core::ops::DerefMut for InterReferenceState<T> {
+    fn deref_mut(&mut self) -> &mut ReferenceMetadata {
+        &mut self.metadata
+    }
+}
+
+impl EntropyDependencies {
+    inter_fns! {
+        pub(crate) fn is_settled(&self) -> bool =>
+            self.cdfs.iter().flatten().all(FrameCdfHandle::is_settled)
+                && self.segment_ids.iter().all(SegmentIdMapHandle::is_settled);
+        pub(crate) fn ccso_settled(&self) -> bool =>
+            self.ccso_grids.iter().flatten().all(CcsoGridHandle::is_settled);
+        pub(crate) fn reused_ccso(&self) -> [Option<&crate::filters::ccso::CcsoUnitGrid>; 3] =>
+            reused_ccso_sources(&self.ccso_grids);
+    }
+}
+
+impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
+    inter_fns! {
+        pub(in crate::prediction::inter) const fn reference0_samples(&self) -> reference::ReferenceSamples<'a, T> => self.reference0;
+        pub(in crate::prediction::inter) fn predict_into(
+            &self, backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
+            placed: &PlacedInterBlock, rect: mc::McBlockRect, offset: ByteOffset,
+        ) -> Result<()> => {
+            if !self.compound && placed.block.warp_params[0].is_none() {
+                return mc::motion_compensate_single_block_into(
+                    backend, sink, self.reference0, rect, placed.block.mv, placed.block.interp,
+                    placed.predict_chroma, offset,
                 );
-                continue;
             }
-            let coeffs = CoeffBlock::new(&block.coeffs, residual_coeffs)
-                .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-            let size = IntraRectBlockSize::new(log2_width as u8, log2_height as u8)?;
-            let (x, y) = (usize::from(block.x), usize::from(block.y));
-            if let Some((v, kind)) = pair {
-                let v = CoeffBlock::new(&v.coeffs, residual_coeffs)
-                    .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-                add_cctx_pair_residual_in_place_with(
-                    backend,
-                    sink,
-                    scratch,
-                    [coeffs, v],
-                    (x, y, size),
-                    qindex,
-                    kind,
-                    use_ddt,
-                    bit_depth,
+            mc::predict_inter_block(backend, sink, &self.block_params(placed, rect), offset)
+        };
+        pub(in crate::prediction::inter) fn block_params(&self, placed: &PlacedInterBlock, rect: mc::McBlockRect) -> mc::InterBlockParams<'a, T> => {
+            let ref_frame0 = self.reference0;
+            if self.compound {
+                mc::InterBlockParams::compound_average(
+                    ref_frame0, self.reference1, rect, placed.block.mv, placed.block.mv1,
+                    placed.block.interp, placed.block.compound_blend,
                 )
+                .with_optflow_distances(placed.block.optflow_distances)
+                .with_compound_warp(placed.block.warp_params)
+                .with_sub8x8_chroma(placed.sub8x8_chroma)
+                .with_chroma(placed.predict_chroma)
+            } else if let Some(warp_params) = placed.block.warp_params[0] {
+                mc::InterBlockParams::single_warp(ref_frame0, rect, placed.block.mv, placed.block.interp, warp_params)
+                    .with_sub8x8_chroma(placed.sub8x8_chroma)
+                    .with_chroma(placed.predict_chroma)
             } else {
-                reconstruct_inter_coeff_block_residual_rect_into_with(
-                    backend,
-                    sink,
-                    scratch,
-                    coeffs,
-                    block.plane,
-                    x,
-                    y,
-                    size,
-                    qindex,
-                    block.plane == ReconPlaneId::Y && luma_use_tcq,
-                    use_ddt,
-                    sample_depth,
-                )
+                mc::InterBlockParams::single(ref_frame0, rect, placed.block.mv, placed.block.interp)
+                    .with_chroma(placed.predict_chroma)
             }
-            .map_err(|error| inter_residual_reconstruction_error(&error))?;
-        }
-        Ok(())
-    })
+        };
+    }
 }
 
-fn inter_residual_reconstruction_error(error: &GeneralIntraResidualError) -> DecodeError {
-    match error {
+impl<B> PlacedInterBlock<B> {
+    inter_fns! {
+        pub(in crate::prediction::inter) fn with_block[U](&self, block: U) -> PlacedInterBlock<U> => PlacedInterBlock {
+            luma: self.luma, chroma_luma: self.chroma_luma, predict_chroma: self.predict_chroma,
+            sub8x8_chroma: self.sub8x8_chroma, interintra_chroma: self.interintra_chroma,
+            interintra_edges: self.interintra_edges, block,
+        };
+        pub(crate) const fn luma_x(&self) -> usize => self.luma[0] as usize;
+        pub(crate) const fn luma_y(&self) -> usize => self.luma[1] as usize;
+        pub(crate) const fn luma_w(&self) -> usize => self.luma[2] as usize;
+        pub(crate) const fn luma_h(&self) -> usize => self.luma[3] as usize;
+        pub(crate) const fn chroma_luma_x(&self) -> usize => self.chroma_luma[0] as usize;
+        pub(crate) const fn chroma_luma_y(&self) -> usize => self.chroma_luma[1] as usize;
+        pub(crate) const fn chroma_luma_w(&self) -> usize => self.chroma_luma[2] as usize;
+        pub(crate) const fn chroma_luma_h(&self) -> usize => self.chroma_luma[3] as usize;
+        pub(in crate::prediction::inter) const fn motion_compensation_rect(&self) -> mc::McBlockRect =>
+            mc::McBlockRect::from_luma_rect(self.luma_x(), self.luma_y(), self.luma_w(), self.luma_h());
+    }
+}
+
+impl InterResidual {
+    inter_fns! {
+        /// The arena blocks `range`; a row holds far fewer than `u32::MAX`.
+        pub fn new(range: core::ops::Range<usize>) -> Self => Self { block_range: range.start as u32..range.end as u32 };
+        pub(crate) fn blocks['a](&self, arena: &'a [InterResidualBlock]) -> Option<&'a [InterResidualBlock]> =>
+            arena.get(self.block_range.start as usize..self.block_range.end as usize);
+    }
+}
+
+impl<T: ReconSample> InterReferenceState<T> {
+    inter_fns! {
+        pub(crate) fn retire_handles(&mut self) => { self.store.clear(); self.metadata.retire_handles(); };
+        pub(crate) fn empty() -> splot_recon::Result<Self> => Ok(Self {
+            store: ReferenceFrameStore::with_capacity(1)?,
+            metadata: ReferenceMetadata { header_state: ReferenceHeaderState::empty(0), ..ReferenceMetadata::default() },
+        });
+        pub(crate) fn with_slot_count(num: usize) -> splot_recon::Result<Self> => Ok(Self {
+            store: ReferenceFrameStore::with_capacity(num)?,
+            metadata: ReferenceMetadata { header_state: ReferenceHeaderState::empty(num), ..ReferenceMetadata::default() },
+        });
+        pub(crate) fn put(&mut self, slot: ReferenceSlot, frame: RefFrameSlot<T>) -> splot_recon::Result<()> => {
+            let info = frame.info();
+            self.store.put(slot, frame)?;
+            if let Some(stored) = self.metadata.ref_frame_info.get_mut(slot.index()) { *stored = Some(info); }
+            Ok(())
+        };
+        pub(crate) fn frame(&self, slot: ReferenceSlot) -> Option<&RefFrameSlot<T>> => self.store.get(slot).ok().flatten();
+        pub(crate) fn pixel_reference_gate(&self, named: impl IntoIterator<Item = u32>) -> PixelReferenceGate<'_, T> => {
+            let mut slots = RefSlots::default();
+            slots.extend_within(distinct_reference_slots(named).filter_map(|slot| self.frame(slot)).map(Some));
+            PixelReferenceGate { slots }
+        };
+        fn slot(&self, slot: u32) -> Option<&RefFrameSlot<T>> => self.frame(ReferenceSlot::new(slot as usize).ok()?);
+    }
+}
+
+impl ReferenceMetadata {
+    inter_fns! {
+        pub(crate) fn frame_info(&self, slot: u32) -> Option<DecodedFrameInfo> => *self.ref_frame_info.get(slot as usize)?;
+        fn retire_handles(&mut self) => {
+            self.ref_frame_info = Default::default();
+            self.ref_frame_cdfs = RefSlots::default();
+            self.ref_ccso_headers = RefSlots::default();
+            self.ref_ccso_unit_grids = RefSlots::default();
+            self.ref_segment_ids = RefSlots::default();
+            self.ref_motion_fields = RefSlots::default();
+        };
+        pub(crate) fn resolve_motion_fields(&self, ref_frame_idx: &[u32]) -> Result<RefSlots<Option<Arc<TemporalMotionField>>>> => {
+            let mut resolved = RefSlots::default();
+            for (index, slot) in self.ref_motion_fields.iter().enumerate() {
+                let selected = ref_frame_idx.iter().any(|&selected| selected as usize == index);
+                let field = match slot {
+                    Some(handle) if selected => Some(Arc::clone(handle.field().ok_or(DecodeReferenceStateError::MissingMotionFieldPublication)?)),
+                    None if selected => return Err(DecodeReferenceStateError::MissingMotionFieldPublication.into()),
+                    None | Some(_) => None,
+                };
+                resolved.push(field).ok_or(DecodeReferenceStateError::MissingMotionFieldPublication)?;
+            }
+            if ref_frame_idx.iter().any(|&selected| selected as usize >= self.ref_motion_fields.len()) {
+                return Err(DecodeReferenceStateError::MissingMotionFieldPublication.into());
+            }
+            Ok(resolved)
+        };
+        pub(crate) fn motion_dependencies(&self, ref_frame_idx: &[u32]) -> RefSlots<Option<MotionFieldHandle>> => {
+            let mut dependencies = RefSlots::default();
+            dependencies.extend_within(
+                distinct_reference_slots(ref_frame_idx.iter().copied())
+                    .filter_map(|slot| self.ref_motion_fields.get(slot.index())?.as_ref())
+                    .cloned()
+                    .map(Some),
+            );
+            dependencies
+        };
+        fn cdfs_for_slot(&self, slot: u32) -> Result<Arc<FrameCdfSubset>> => {
+            let slot = usize::try_from(slot).unwrap_or(usize::MAX);
+            self.ref_frame_cdfs.get(slot).and_then(Option::as_ref).and_then(FrameCdfHandle::product)
+                .cloned().ok_or(DecodeReferenceStateError::MissingCdfContext { slot }.into())
+        };
+        fn ccso_params_for_slot(&self, slot: u32) -> Result<&splot_core::headers::frame::CcsoParams> => {
+            let slot = usize::try_from(slot).unwrap_or(usize::MAX);
+            self.ref_ccso_headers.get(slot).and_then(Option::as_deref)
+                .and_then(|header| header.ccso_params.as_ref())
+                .ok_or(DecodeReferenceStateError::MissingCcsoParams { slot }.into())
+        };
+    }
+}
+
+impl<T: ReconSample> PixelReferenceGate<'_, T> {
+    inter_fns! {
+        pub(crate) fn is_ready(&self) -> bool => self.slots.iter().flatten().all(|slot| slot.is_settled());
+        pub(crate) fn wait(&self) -> Result<()> => {
+            let mut first_error = None;
+            for slot in self.slots.iter().flatten() {
+                if let Err(error) = slot.wait_settled() && first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            if let Some(error) = first_error { return Err(error); }
+            Ok(())
+        };
+    }
+}
+
+inter_fns! {
+    fn completed_walk[T: ReconSample](output: InterDecodeOutput<T>) -> FrameWalk<T> => {
+        let (frame, core, frame_cdfs, ccso_grid, motion_field, segment_ids) = output;
+        FrameWalk { stage: WalkStage::complete(frame), core, frame_cdfs, ccso_grid, segment_ids, motion_field }
+    };
+    fn publish_empty_products(
+        products: &mut FrameProductWriters, cdfs: &FrameCdfSubset, (mi_rows, mi_cols): (usize, usize),
+    ) -> Result<(Arc<FrameCdfSubset>, Arc<FrameSegmentIdMap>)> => {
+        products.frame_cdfs()?.reset_output_from(cdfs);
+        let frame_cdfs = products.cdf_output()?;
+        products.segment_ids(mi_rows, mi_cols, false)?;
+        Ok((frame_cdfs, products.finish_segment_ids()?))
+    };
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn walk_inter_frame[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>,
+        candidate: &DecodePlannedObu, bytes: SourceBytes<'_>, frame_envelope: ObuEnvelope<'_>,
+        core: Arc<FrameHeaderCore>, sequence: &SequenceHeader, options: &DecodeOptions,
+        reference: &InterReferenceState<T>, bit_depth: BitDepth, products: &mut FrameProductWriters,
+    ) -> Result<FrameWalk<T>> => {
+        if frame_envelope.header.obu_type == ObuType::BridgeFrame || bru_inactive_frame(&core) {
+            reference.pixel_reference_gate(named_pixel_reference_slots(&core)).wait()?;
+            return decode_bridge_frame(backend, candidate, frame_envelope, core, sequence, options, reference, bit_depth, products)
+                .map(completed_walk);
+        }
+        let frame_is_intra = core.frame_is_intra.ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
+        let geometry = frame_walk::FrameDecodeGeometry::new(&core, sequence, bit_depth, frame_is_intra)?;
+        if frame_envelope.header.obu_type.is_tip_frame() {
+            reference.pixel_reference_gate(named_pixel_reference_slots(&core)).wait()?;
+            let planes = scratch.pooled_planes();
+            return decode_tip_output_frame(backend, scratch, planes, candidate, frame_envelope.offset, core, sequence, options, reference, geometry, products)
+                .map(completed_walk);
+        }
+        if let Some(inter) = core.inter.as_ref() {
+            for dependency in reference.motion_dependencies(&inter.ref_frame_idx).iter().flatten() {
+                dependency.wait_field();
+            }
+        }
+        let mut payload_scratch = core::mem::take(&mut scratch.payload);
+        let frame_walk::InterWalkPrologue { tile_plan, setup, facts, ref_frame_idx, quantizer_deltas } =
+            frame_walk::derive_inter_walk_prologue(
+                candidate, bytes, &core, sequence, options, reference, bit_depth, geometry,
+                Some(&mut scratch.initial_cdfs), &mut payload_scratch,
+            )?;
+        scratch.payload = payload_scratch;
+        let mut recycled = scratch.pooled_planes();
+        let workspace = splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(
+            geometry.info(), scratch.kernels(), &mut recycled, core.refresh_frame_flags != Some(0),
+        )?; // the last frame's buffers keep its samples: restore the fill if § 7.11/§ 7.13 ever leave a coded sample unwritten
+        let _quantizer_delta_scope = FrameQuantizerDeltasScope::install(quantizer_deltas);
+        let InterBlockDecodeOutput { workspace, frame_cdfs, filter_inputs, segment_ids } =
+            decode_inter_blocks(
+                backend, scratch, tile_plan, sequence, &core, options, facts,
+                ref_frame_idx.as_slice(), reference, workspace, products,
+            )?;
+        Ok(setup.frame_walk(workspace, filter_inputs, core, frame_cdfs, segment_ids, true))
+    };
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn decode_tip_output_frame[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>,
+        planes: splot_recon::FramePlaneSamples<T>, candidate: &DecodePlannedObu, offset: ByteOffset,
+        core: Arc<FrameHeaderCore>, sequence: &SequenceHeader, options: &DecodeOptions,
+        reference: &InterReferenceState<T>, geometry: FrameDecodeGeometry, products: &mut FrameProductWriters,
+    ) -> Result<InterDecodeOutput<T>> => {
+        let (frame_cdfs, segment_ids) = tip_output_products(&core, candidate, offset, sequence, options, reference, &geometry, products)?;
+        let (frame, motion_field) = reconstruct_tip_output(backend, scratch, planes, &core, sequence, reference, geometry, offset)?;
+        Ok((frame, core, frame_cdfs, None, motion_field, segment_ids))
+    };
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn tip_output_products(
+        core: &FrameHeaderCore, candidate: &DecodePlannedObu, offset: ByteOffset,
+        sequence: &SequenceHeader, options: &DecodeOptions, reference: &ReferenceMetadata,
+        geometry: &FrameDecodeGeometry, products: &mut FrameProductWriters,
+    ) -> Result<(Arc<FrameCdfSubset>, Arc<FrameSegmentIdMap>)> => {
+        let frame_size = geometry.frame_size();
+        ensure_runtime_limits(options.limits(), frame_size.width, frame_size.height, 0, geometry.info().bit_depth(), sequence.general.chroma_format_idc)?;
+        let frame_cdfs = resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), offset)?;
+        publish_empty_products(products, &frame_cdfs, geometry.mi_dimensions())
+    };
+    #[expect(clippy::too_many_arguments)]
+    pub fn reconstruct_tip_output[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>,
+        planes: splot_recon::FramePlaneSamples<T>, core: &FrameHeaderCore, sequence: &SequenceHeader,
+        reference: &InterReferenceState<T>, geometry: FrameDecodeGeometry, offset: ByteOffset,
+    ) -> Result<(DecodedFrame<T>, TemporalMotionField)> =>
+        block::tip::reconstruct_output(backend, scratch, planes, sequence, core, reference, geometry, offset);
+    #[expect(clippy::too_many_arguments)]
+    fn decode_bridge_frame[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, candidate: &DecodePlannedObu,
+        frame_envelope: ObuEnvelope<'_>, core: Arc<FrameHeaderCore>, sequence: &SequenceHeader,
+        options: &DecodeOptions, reference: &InterReferenceState<T>, bit_depth: BitDepth,
+        products: &mut FrameProductWriters,
+    ) -> Result<InterDecodeOutput<T>> => {
+        let offset = frame_envelope.offset;
+        let frame_size = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
+        ensure_runtime_limits(options.limits(), frame_size.width, frame_size.height, 0, bit_depth, sequence.general.chroma_format_idc)?;
+        let ref_slot = core.bridge_frame_ref_idx.or_else(|| bru_ref_slot(&core)).ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
+        let source = hold_reference_slot(reference, ref_slot)?;
+        let ref_slot_index = usize::try_from(ref_slot).unwrap_or(usize::MAX);
+        let reference_order_hint = reference.header_state.slot_facts_or_default(ref_slot_index).map(|f| f.order_hint)
+            .ok_or(DecodeReferenceStateError::SlotOutOfRange { slot: ref_slot_index, slot_count: reference.header_state.active_len() })?;
+        let current_order_hint = core.display_order_hint().ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
+        let bru_ref_hints = bru_inactive_frame(&core)
+            .then(|| core.inter.as_ref().map(|inter| find_mv_stack::reference_order_hints(&inter.ref_frame_idx, &reference.header_state)))
+            .flatten();
+        let partition = sequence.partition.ok_or(DecodeHeaderStateError::InvalidInterPartitionState)?;
+        let frame_is_intra = core.frame_is_intra.ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
+        let sb_h4 = block::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
+        let single_hint = [Some(reference_order_hint)];
+        let motion_field = bridge::motion_field(
+            frame_size, sb_h4, current_order_hint, reference_order_hint,
+            bru_ref_hints.as_deref().unwrap_or(&single_hint),
+        ).ok_or(inter_allocation!("bridge temporal motion field"))?;
+        let frame_cdfs = resolve_initial_frame_cdfs(&core, sequence, reference, Some(candidate), offset)?;
+        let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
+        let frame = bridge::reconstruct(backend, &source, partition, frame_is_intra, frame_size, visible, 0, offset)?;
+        let (frame_cdfs, segment_ids) = publish_empty_products(products, &frame_cdfs, segment_id_map_dimensions(&core)?)?;
+        Ok((frame, core, frame_cdfs, None, motion_field, segment_ids))
+    };
+}
+
+#[cfg(test)]
+fn empty_segment_id_map(core: &FrameHeaderCore) -> Result<FrameSegmentIdMap> {
+    let (mi_rows, mi_cols) = segment_id_map_dimensions(core)?;
+    FrameSegmentIdMap::new(mi_rows, mi_cols)
+        .map_err(|_| DecodeHeaderStateError::MissingSegmentIdMap.into())
+}
+
+inter_fns! {
+    fn segment_id_map_dimensions(core: &FrameHeaderCore) -> Result<(usize, usize)> => {
+        let size = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
+        let mi = |samples| usize::try_from(samples).ok()
+            .and_then(|s: usize| s.div_ceil(8).checked_mul(2))
+            .ok_or(DecodeHeaderStateError::MissingSegmentIdMap);
+        Ok((mi(size.height)?, mi(size.width)?))
+    };
+    fn frame_cdf_load(core: &FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata) -> ResolvedCdfLoad => {
+        let current_base_q_idx = core.quantization_params.map_or(0, |q| q.base_q_idx);
+        let current_order_hint = i32::try_from(core.display_order_hint().unwrap_or(0)).unwrap_or(i32::MAX);
+        let Some(inter_ctrl) = core.inter.as_ref() else { return ResolvedCdfLoad::Default; };
+        let (enable_avg_cdf, avg_cdf_type) = sequence.transform_quant_entropy.as_ref()
+            .map_or((false, 1u8), |tq| (tq.enable_avg_cdf, tq.avg_cdf_type));
+        resolve_cdf_load(
+            inter_ctrl.signal_primary_ref_frame, inter_ctrl.primary_ref_frame,
+            inter_ctrl.disable_cross_frame_cdf_init, &inter_ctrl.ref_frame_idx,
+            &reference.header_state, current_base_q_idx, current_order_hint,
+            cdf_blending_enabled(enable_avg_cdf, inter_ctrl.tip_frame_mode, inter_ctrl.bru_inactive == Some(true)),
+            avg_cdf_type,
+        )
+    };
+    /// The CDFs frame `core` starts from (§ 5.18.2 `set_primary_ref_frame_and_ctx`): the defaults, or the saved CDFs of the primary reference blended with the secondary one.
+    pub fn resolve_initial_frame_cdfs(
+        core: &FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        candidate: Option<&DecodePlannedObu>, offset: ByteOffset,
+    ) -> Result<Arc<FrameCdfSubset>> => match frame_cdf_load(core, sequence, reference) {
+        ResolvedCdfLoad::Default => Ok(Arc::new(FrameCdfSubset::default_for_base_q(core.quantization_params.map_or(0, |q| q.base_q_idx)))),
+        ResolvedCdfLoad::OutOfRangePrimary { index, reference_count } => Err(primary_out_of_range(candidate, offset, index, reference_count)),
+        ResolvedCdfLoad::LoadSlot { primary, blend: None } => reference.cdfs_for_slot(primary),
+        ResolvedCdfLoad::LoadSlot { primary, blend: Some(blend) } => {
+            let mut cdfs = (*reference.cdfs_for_slot(primary)?).clone();
+            let saved = reference.cdfs_for_slot(blend)?;
+            cdfs.blend_from_saved(saved.as_ref());
+            Ok(Arc::new(cdfs))
+        }
+    };
+    fn primary_out_of_range(candidate: Option<&DecodePlannedObu>, offset: ByteOffset, index: u8, reference_count: usize) -> DecodeError =>
+        malformed_frame_header(
+            offset, candidate.and_then(DecodePlannedObu::ivf_frame).map(DecodeIvfFrameContext::frame_index),
+            SPEC_HEADER_SEMANTICS,
+            format!("primary reference index {index} is outside the active {reference_count}-entry map"),
+        );
+    fn resolve_initial_frame_cdfs_reusing(
+        core: &FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        candidate: &DecodePlannedObu, offset: ByteOffset, storage: &mut Option<Arc<FrameCdfSubset>>,
+    ) -> Result<Arc<FrameCdfSubset>> => {
+        let cdf_load = frame_cdf_load(core, sequence, reference);
+        let primary = match cdf_load {
+            ResolvedCdfLoad::OutOfRangePrimary { index, reference_count } => return Err(primary_out_of_range(Some(candidate), offset, index, reference_count)),
+            ResolvedCdfLoad::Default => None,
+            ResolvedCdfLoad::LoadSlot { primary, blend: None } => return reference.cdfs_for_slot(primary),
+            ResolvedCdfLoad::LoadSlot { primary, blend: Some(_) } => Some(reference.cdfs_for_slot(primary)?),
+        };
+        if storage.is_none() { *storage = Some(Arc::new(FrameCdfSubset::from_defaults())); }
+        let output = storage.as_mut().and_then(Arc::get_mut).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+        if let Some(primary) = primary.as_deref() { output.reset_from(primary); }
+        else { output.reset_to_defaults(core.quantization_params.map_or(0, |q| q.base_q_idx)); }
+        if let ResolvedCdfLoad::LoadSlot { blend: Some(blend), .. } = cdf_load {
+            output.blend_from_saved(reference.cdfs_for_slot(blend)?.as_ref());
+        }
+        storage.as_ref().map(Arc::clone).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
+    };
+    pub(crate) fn reused_ccso_sources(grids: &[Option<CcsoGridHandle>; 3]) -> [Option<&crate::filters::ccso::CcsoUnitGrid>; 3] =>
+        grids.each_ref().map(|h| h.as_ref().and_then(CcsoGridHandle::product).and_then(Option::as_deref));
+    pub(crate) fn entropy_dependencies(core: &FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata) -> EntropyDependencies => {
+        let mut cdfs = [None, None];
+        if let ResolvedCdfLoad::LoadSlot { primary, blend } = frame_cdf_load(core, sequence, reference) {
+            for (held, slot) in cdfs.iter_mut().zip([Some(primary), blend]) {
+                *held = slot.and_then(|s| reference.ref_frame_cdfs.get(s as usize)).and_then(Option::as_ref).cloned();
+            }
+        }
+        let ccso_grids = reused_ccso_grids(core, sequence, reference);
+        let needs_prev = core.segmentation_params.as_ref()
+            .is_some_and(|s| s.segmentation_enabled && (!s.segmentation_update_map || s.segmentation_temporal_update));
+        let segment_ids = needs_prev.then(|| previous_segment_slot(core, reference)).flatten()
+            .and_then(|s| reference.ref_segment_ids.get(s)).and_then(Option::as_ref).cloned();
+        EntropyDependencies { cdfs, ccso_grids, segment_ids }
+    };
+    pub(crate) fn reused_ccso_grids(core: &FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata) -> [Option<CcsoGridHandle>; 3] => {
+        let mut ccso_grids = [None, None, None];
+        if sequence.filter.as_ref().is_some_and(|f| f.enable_ccso)
+            && core.ccso_params.as_ref().and_then(|c| c.ccso_frame_flag) == Some(true)
+            && let (Some(inter), Some(ccso)) = (core.inter.as_ref(), core.ccso_params.as_ref())
+        {
+            for (held, plane) in ccso_grids.iter_mut().zip(&ccso.planes) {
+                if !plane.sb_reuse_ccso { continue; }
+                let Some(slot) = inter.ref_frame_idx.get(plane.ccso_ref_idx.unwrap_or(0) as usize) else { continue; };
+                if let Some(handle) = reference.ref_ccso_unit_grids.get(*slot as usize).and_then(Option::as_ref) {
+                    *held = Some(handle.clone());
+                }
+            }
+        }
+        ccso_grids
+    };
+    fn previous_segment_slot(core: &FrameHeaderCore, reference: &ReferenceMetadata) -> Option<usize> => {
+        if core.frame_is_intra == Some(true) || core.frame_type == Some(FrameType::Switch) { return None; }
+        let inter = core.inter.as_ref()?;
+        let (derived, _) = cross_frame::choose_primary_secondary_ref_frame(
+            inter.signal_primary_ref_frame, inter.primary_ref_frame, &inter.ref_frame_idx, &reference.header_state,
+            core.quantization_params.map_or(0, |q| q.base_q_idx),
+            i32::try_from(core.display_order_hint().unwrap_or(0)).unwrap_or(i32::MAX),
+        );
+        inter.ref_frame_idx.get(usize::from(derived)).and_then(|&slot| usize::try_from(slot).ok())
+    };
+    fn previous_segment_handle['a](core: &FrameHeaderCore, reference: &'a ReferenceMetadata) -> Option<&'a SegmentIdMapHandle> => {
+        if !core.segmentation_params.as_ref().is_some_and(|s| s.segmentation_enabled) { return None; }
+        reference.ref_segment_ids.get(previous_segment_slot(core, reference)?)?.as_ref()
+    };
+    fn previous_segment_ids(previous: Option<&SegmentIdMapHandle>, mi_rows: usize, mi_cols: usize) -> Option<&Arc<FrameSegmentIdMap>> =>
+        previous?.product().filter(|map| map.dimensions() == (mi_rows, mi_cols));
+    const fn cdf_blending_enabled(enable_avg_cdf: bool, tip_frame_mode: Option<TipFrameMode>, bru_inactive: bool) -> bool =>
+        enable_avg_cdf && !matches!(tip_frame_mode, Some(TipFrameMode::AsOutput)) && !bru_inactive;
+    pub(in crate::prediction::inter) fn hold_row_references['a, T: ReconSample](
+        reference: &'a InterReferenceState<T>, (ref_frame_idx, facts): (&[u32], &'a block::FrameRefFacts),
+    ) -> RowReferences<'a, T> => core::array::from_fn(|list| {
+        let scalings = facts.scalings(i8::try_from(list).ok()?)?;
+        Some(reference.slot(*ref_frame_idx.get(list)?)?.hold_samples()?.samples(scalings))
+    });
+    #[inline]
+    fn row_reference['a, T: ReconSample](row: &RowReferences<'a, T>, ref_frame: i8) -> Option<reference::ReferenceSamples<'a, T>> =>
+        *row.get(usize::try_from(ref_frame).ok()?)?;
+    #[inline]
+    pub(in crate::prediction::inter) fn hold_inter_block_references['a, T: ReconSample](
+        (ref_frame_idx, facts, row): BlockLists<'a, T>, reference: &'a InterReferenceState<T>, placed: &PlacedInterBlock,
+    ) -> Result<HeldInterBlockReferences<'a, T>> => {
+        let (ref_frame0, ref_frame1) = (placed.block.ref_frame0, placed.block.ref_frame1);
+        if let Some(reference0) = row_reference(row, ref_frame0) {
+            let reference1 = match ref_frame1 { None => Some(reference0), Some(r1) => row_reference(row, r1) };
+            if let Some(reference1) = reference1 {
+                return Ok(HeldInterBlockReferences { reference0, reference1, compound: ref_frame1.is_some() });
+            }
+        }
+        let slot0 = block_reference_slot(ref_frame_idx, ref_frame0)?;
+        let slot1 = ref_frame1.map(|r1| block_reference_slot(ref_frame_idx, r1)).transpose()?;
+        let (held0, held1) = hold_reference_pair(reference, slot0, slot1)?;
+        let scalings = |rf: i8, slot: u32| facts.scalings(rf).ok_or(DecodeReferenceStateError::ReferenceSamplesUnavailable { slot: slot as usize });
+        let scaling0 = scalings(ref_frame0, slot0)?;
+        let scaling1 = match (ref_frame1, slot1) { (Some(r1), Some(s1)) => scalings(r1, s1)?, _ => scaling0 };
+        Ok(HeldInterBlockReferences { reference0: held0.samples(scaling0), reference1: held1.unwrap_or(held0).samples(scaling1), compound: slot1.is_some() })
+    };
+    fn block_reference_slot(ref_frame_idx: &[u32], ref_frame: i8) -> Result<u32> =>
+        usize::try_from(ref_frame).ok().and_then(|i| ref_frame_idx.get(i)).copied()
+            .ok_or_else(|| DecodeReferenceStateError::ReferenceListIndexOutOfRange { index: ref_frame, list_len: ref_frame_idx.len() }.into());
+    pub fn hold_reference_slot[T: ReconSample](reference: &InterReferenceState<T>, slot: u32) -> Result<reference::HeldFrameSamples<'_, T>> => {
+        let slot_index = usize::try_from(slot).unwrap_or(usize::MAX);
+        let slot_count = reference.store.capacity();
+        let frame = reference.slot(slot).ok_or({
+            if slot_index < slot_count { DecodeReferenceStateError::MissingFrame { slot: slot_index } }
+            else { DecodeReferenceStateError::SlotOutOfRange { slot: slot_index, slot_count } }
+        })?;
+        frame.hold_samples().ok_or(DecodeReferenceStateError::ReferenceSamplesUnavailable { slot: slot_index }).map_err(Into::into)
+    };
+    pub(in crate::prediction::inter) fn hold_reference_pair[T: ReconSample](
+        reference: &InterReferenceState<T>, first: u32, second: Option<u32>,
+    ) -> Result<(reference::HeldFrameSamples<'_, T>, Option<reference::HeldFrameSamples<'_, T>>)> => {
+        let first_held = hold_reference_slot(reference, first)?;
+        let second = second.filter(|s| *s != first).map(|s| hold_reference_slot(reference, s)).transpose()?;
+        Ok((first_held, second))
+    };
+    fn compound_is_joint_context_from_order_hints(a: CompoundOrderHint, b: CompoundOrderHint, cur: CompoundOrderHint) -> usize => {
+        let (sa, sb) = (a.relative_dist(cur), b.relative_dist(cur));
+        usize::from((sa < 0 && sb < 0) || (sa > 0 && sb > 0) || sa.abs() != sb.abs() || a.is_restricted() != b.is_restricted())
+    };
+    #[expect(clippy::too_many_arguments)]
+    pub fn add_inter_residual_to_workspace[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
+        residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32],
+        qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth,
+    ) -> Result<()> => {
+        let blocks = residual.blocks(residual_blocks).ok_or(DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+        if blocks.is_empty() { return Ok(()); }
+        let sample_depth = sink.info().bit_depth();
+        with_residual_scratch(|scratch| {
+            for (index, block) in blocks.iter().enumerate() {
+                if block.cctx_pair_delta < 0 { continue; }
+                let pair = if block.plane == ReconPlaneId::U
+                    && let Some(kind) = block.coeffs.cctx_type().filter(|&k| k != 0)
+                {
+                    Some((inter_residual_chroma_pair(blocks, index, block).ok_or(DecodeHeaderStateError::MissingInterResidualCctxPair)?, kind))
+                } else { None };
+                let (log2_w, log2_h) = crate::residual::pipeline::tx_size_log2(usize::from(block.tx_size))
+                    .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+                if block.coeffs.eob == 0 && pair.is_none() {
+                    #[cfg(feature = "block-evidence")]
+                    crate::block_evidence::stages::skip_inter_residual(block, (log2_w, log2_h));
+                    continue;
+                }
+                let coeffs = CoeffBlock::new(&block.coeffs, residual_coeffs)
+                    .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+                let size = IntraRectBlockSize::new(log2_w as u8, log2_h as u8)?;
+                let (x, y) = (usize::from(block.x), usize::from(block.y));
+                if let Some((v, kind)) = pair {
+                    let v = CoeffBlock::new(&v.coeffs, residual_coeffs)
+                        .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+                    add_cctx_pair_residual_in_place_with(backend, sink, scratch, [coeffs, v], (x, y, size), qindex, kind, use_ddt, bit_depth)
+                } else {
+                    reconstruct_inter_coeff_block_residual_rect_into_with(
+                        backend, sink, scratch, coeffs, block.plane, x, y, size, qindex,
+                        block.plane == ReconPlaneId::Y && luma_use_tcq, use_ddt, sample_depth,
+                    )
+                }.map_err(|error| inter_residual_reconstruction_error(&error))?;
+            }
+            Ok(())
+        })
+    };
+    fn inter_residual_reconstruction_error(error: &GeneralIntraResidualError) -> DecodeError => match error {
         GeneralIntraResidualError::Reconstruct { source } => (*source).into(),
         _ => DecodeHeaderStateError::InvalidInterResidualReconstruction.into(),
-    }
+    };
 }
 
 #[cfg(test)]
@@ -1057,1219 +797,392 @@ fn inter_residual_reconstruction_failures_keep_their_public_error_category() {
     ));
 }
 
-fn inter_residual_chroma_pair<'a>(
-    blocks: &'a [InterResidualBlock],
-    u_index: usize,
-    u: &InterResidualBlock,
-) -> Option<&'a InterResidualBlock> {
-    let delta = usize::try_from(u.cctx_pair_delta).ok()?;
-    let v = blocks.get(u_index.checked_add(delta)?)?;
-    is_matching_inter_residual_v_block(u, v).then_some(v)
-}
-
-fn is_matching_inter_residual_v_block(u: &InterResidualBlock, v: &InterResidualBlock) -> bool {
-    v.plane == ReconPlaneId::V && u.x == v.x && u.y == v.y && u.tx_size == v.tx_size
-}
-
-#[derive(Clone, Debug)]
-pub struct InterBlock {
-    pub ref_frame0: i8,
-    pub ref_frame1: Option<i8>,
-    pub mv: MotionVector,
-    pub mv1: MotionVector,
-    pub interp: ReconInterpolationFilter,
-    /// Per-list § 7.13.3.23 warp models; slot 1 is only compound LOCALWARP and a `None` slot uses translational motion compensation.
-    pub warp_params: [Option<[i32; 6]>; 2],
-    pub bawp: BawpSyntax,
-    pub interintra: Option<InterIntraPrediction>,
-    pub compound_blend: mc::CompoundBlend,
-    pub optflow_distances: Option<[i32; 2]>,
-    pub residual: Option<InterResidual>,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InterIntraPrediction {
-    SmoothMask {
-        mode: splot_recon::InterIntraMode,
-    },
-    WedgeMask {
-        mode: splot_recon::InterIntraMode,
-        wedge_index: u8,
-    },
-}
-
-impl InterIntraPrediction {
-    pub const fn mode(self) -> splot_recon::InterIntraMode {
-        match self {
-            Self::SmoothMask { mode } | Self::WedgeMask { mode, .. } => mode,
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct BawpSyntax {
-    pub enabled: bool,
-    pub explicit: bool,
-    pub explicit_scale_positive: bool,
-    pub list_index: u8,
-    pub ref_dist_gt4: bool,
-    pub chroma: bool,
-    /// § 7.13.3.25 `AvailU`, which `is_inside` scopes to the current tile.
-    pub avail_up: bool,
-    /// § 7.13.3.25 `AvailL`, which `is_inside` scopes to the current tile.
-    pub avail_left: bool,
-}
-
-pub(crate) type InterDecodeOutput<T> = (
-    DecodedFrame<T>,
-    Arc<FrameHeaderCore>,
-    Arc<FrameCdfSubset>,
-    Option<Arc<crate::filters::ccso::CcsoUnitGrid>>,
-    TemporalMotionField,
-    Arc<FrameSegmentIdMap>,
-);
-
-#[derive(Clone, Debug)]
-pub struct PlacedInterBlock<B = InterBlock> {
-    pub(crate) luma: [u32; 4],
-    pub(crate) chroma_luma: [u32; 4],
-    pub(crate) predict_chroma: bool,
-    pub(crate) sub8x8_chroma: bool,
-    pub interintra_chroma: bool,
-    pub(crate) interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability; 2],
-    pub block: B,
-}
-
-impl<B> PlacedInterBlock<B> {
-    pub(in crate::prediction::inter) fn with_block<U>(&self, block: U) -> PlacedInterBlock<U> {
-        PlacedInterBlock {
-            luma: self.luma,
-            chroma_luma: self.chroma_luma,
-            predict_chroma: self.predict_chroma,
-            sub8x8_chroma: self.sub8x8_chroma,
-            interintra_chroma: self.interintra_chroma,
-            interintra_edges: self.interintra_edges,
-            block,
-        }
-    }
-
-    pub(crate) const fn luma_x(&self) -> usize {
-        self.luma[0] as usize
-    }
-
-    pub(crate) const fn luma_y(&self) -> usize {
-        self.luma[1] as usize
-    }
-
-    pub(crate) const fn luma_w(&self) -> usize {
-        self.luma[2] as usize
-    }
-
-    pub(crate) const fn luma_h(&self) -> usize {
-        self.luma[3] as usize
-    }
-
-    pub(crate) const fn chroma_luma_x(&self) -> usize {
-        self.chroma_luma[0] as usize
-    }
-
-    pub(crate) const fn chroma_luma_y(&self) -> usize {
-        self.chroma_luma[1] as usize
-    }
-
-    pub(crate) const fn chroma_luma_w(&self) -> usize {
-        self.chroma_luma[2] as usize
-    }
-
-    pub(crate) const fn chroma_luma_h(&self) -> usize {
-        self.chroma_luma[3] as usize
-    }
-
-    pub(in crate::prediction::inter) const fn motion_compensation_rect(&self) -> mc::McBlockRect {
-        mc::McBlockRect::from_luma_rect(self.luma_x(), self.luma_y(), self.luma_w(), self.luma_h())
-    }
-}
-#[derive(Clone, Debug)]
-pub struct InterResidual {
-    pub(crate) block_range: core::ops::Range<u32>,
-}
-
-impl InterResidual {
-    /// The arena blocks `range`; a row holds far fewer than `u32::MAX`.
-    pub fn new(range: core::ops::Range<usize>) -> Self {
-        Self {
-            block_range: range.start as u32..range.end as u32,
-        }
-    }
-
-    pub(crate) fn blocks<'a>(
-        &self,
-        arena: &'a [InterResidualBlock],
-    ) -> Option<&'a [InterResidualBlock]> {
-        arena.get(self.block_range.start as usize..self.block_range.end as usize)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct InterResidualBlock {
-    pub(crate) plane: ReconPlaneId,
-    pub(crate) x: u16,
-    pub(crate) y: u16,
-    pub(crate) tx_size: u8,
-    pub(crate) cctx_pair_delta: i16,
-    pub(crate) coeffs: crate::bitstream::tile_payload::LumaCoeffBlock,
-}
-/// The reference frames one frame's decode reads: their samples in `store`, and everything else in `ReferenceMetadata`, which it dereferences to.
-pub struct InterReferenceState<T: ReconSample> {
-    store: ReferenceFrameStore<RefFrameSlot<T>>,
-    pub metadata: ReferenceMetadata,
-}
-
-impl<T: ReconSample> core::ops::Deref for InterReferenceState<T> {
-    type Target = ReferenceMetadata;
-
-    fn deref(&self) -> &ReferenceMetadata {
-        &self.metadata
-    }
-}
-
-impl<T: ReconSample> core::ops::DerefMut for InterReferenceState<T> {
-    fn deref_mut(&mut self) -> &mut ReferenceMetadata {
-        &mut self.metadata
-    }
-}
-
-/// What a frame's decode reads of its reference frames apart from their samples.
-#[derive(Default)]
-pub struct ReferenceMetadata {
-    pub header_state: ReferenceHeaderState,
-    pub ref_frame_cdfs: RefSlots<Option<FrameCdfHandle>>,
-    pub ref_ccso_headers: RefSlots<Option<Arc<FrameHeaderCore>>>,
-    pub ref_ccso_unit_grids: RefSlots<Option<CcsoGridHandle>>,
-    pub ref_segment_ids: RefSlots<Option<SegmentIdMapHandle>>,
-    pub ref_motion_fields: RefSlots<Option<MotionFieldHandle>>,
-    ref_frame_info: [Option<DecodedFrameInfo>; ReferenceSlot::MAX_SLOTS],
-}
-
-impl<T: ReconSample> InterReferenceState<T> {
-    pub(crate) fn retire_handles(&mut self) {
-        self.store.clear();
-        self.metadata.retire_handles();
-    }
-
-    pub(crate) fn empty() -> splot_recon::Result<Self> {
-        Ok(Self {
-            store: ReferenceFrameStore::with_capacity(1)?,
-            metadata: ReferenceMetadata {
-                header_state: ReferenceHeaderState::empty(0),
-                ..ReferenceMetadata::default()
-            },
+inter_fns! {
+    fn inter_residual_chroma_pair['a](blocks: &'a [InterResidualBlock], u_index: usize, u: &InterResidualBlock) -> Option<&'a InterResidualBlock> => {
+        let delta = usize::try_from(u.cctx_pair_delta).ok()?;
+        let v = blocks.get(u_index.checked_add(delta)?)?;
+        (v.plane == ReconPlaneId::V && u.x == v.x && u.y == v.y && u.tx_size == v.tx_size).then_some(v)
+    };
+    pub(crate) fn bru_inactive_frame(core: &FrameHeaderCore) -> bool =>
+        core.inter.as_ref().is_some_and(|inter| inter.bru_inactive == Some(true));
+    /// The reference slot `ref_frame_idx` bru_ref ` of a `use_bru == 1` frame.
+    pub fn bru_ref_slot(core: &FrameHeaderCore) -> Option<u32> => {
+        let inter = core.inter.as_ref()?;
+        inter.ref_frame_idx.get(usize::try_from(inter.bru_ref?).ok()?).copied()
+    };
+    pub(crate) fn named_pixel_reference_slots(core: &FrameHeaderCore) -> impl Iterator<Item = u32> =>
+        core.inter.as_ref().map_or(&[][..], |inter| &inter.ref_frame_idx[..]).iter().copied().chain(core.bridge_frame_ref_idx);
+    fn distinct_reference_slots(named: impl IntoIterator<Item = u32>) -> impl Iterator<Item = ReferenceSlot> => {
+        let mut seen = 0u16;
+        named.into_iter().filter_map(move |slot| {
+            let bit = 1u16.checked_shl(slot)?;
+            if seen & bit != 0 { return None; }
+            seen |= bit;
+            ReferenceSlot::new(slot as usize).ok()
         })
-    }
-
-    pub(crate) fn with_slot_count(num: usize) -> splot_recon::Result<Self> {
-        Ok(Self {
-            store: ReferenceFrameStore::with_capacity(num)?,
-            metadata: ReferenceMetadata {
-                header_state: ReferenceHeaderState::empty(num),
-                ..ReferenceMetadata::default()
-            },
-        })
-    }
-
-    pub(crate) fn put(
-        &mut self,
-        slot: ReferenceSlot,
-        frame: RefFrameSlot<T>,
-    ) -> splot_recon::Result<()> {
-        let info = frame.info();
-        self.store.put(slot, frame)?;
-        if let Some(stored) = self.metadata.ref_frame_info.get_mut(slot.index()) {
-            *stored = Some(info);
+    };
+    fn parse_frame_core_with(
+        envelope: ObuEnvelope<'_>, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        first_picture_in_tu: bool, mfh_record: Option<&MultiFrameHeaderRecord>,
+        frame_index: Option<usize>, read_first_tile_group_bit: bool,
+    ) -> Result<FrameHeaderCore> => {
+        let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
+        if read_first_tile_group_bit && envelope.header.obu_type != ObuType::BridgeFrame {
+            reader.read_bit().map_err(|_| malformed_frame_header(
+                envelope.offset, frame_index, SPEC_TILE_GROUP,
+                "tile group payload ends before is_first_tile_group".to_owned(),
+            ))?;
         }
-        Ok(())
-    }
-
-    pub(crate) fn frame(&self, slot: ReferenceSlot) -> Option<&RefFrameSlot<T>> {
-        self.store.get(slot).ok().flatten()
-    }
-}
-
-impl ReferenceMetadata {
-    pub(crate) fn frame_info(&self, slot: u32) -> Option<DecodedFrameInfo> {
-        *self.ref_frame_info.get(slot as usize)?
-    }
-
-    fn retire_handles(&mut self) {
-        self.ref_frame_info = Default::default();
-        self.ref_frame_cdfs = RefSlots::default();
-        self.ref_ccso_headers = RefSlots::default();
-        self.ref_ccso_unit_grids = RefSlots::default();
-        self.ref_segment_ids = RefSlots::default();
-        self.ref_motion_fields = RefSlots::default();
-    }
-
-    pub(crate) fn resolve_motion_fields(
-        &self,
-        ref_frame_idx: &[u32],
-    ) -> Result<RefSlots<Option<Arc<TemporalMotionField>>>> {
-        let mut resolved = RefSlots::default();
-        for (index, slot) in self.ref_motion_fields.iter().enumerate() {
-            let selected = ref_frame_idx
-                .iter()
-                .any(|&selected| selected as usize == index);
-            let field = match slot {
-                Some(handle) if selected => {
-                    Some(Arc::clone(handle.field().ok_or(
-                        DecodeReferenceStateError::MissingMotionFieldPublication,
-                    )?))
-                }
-                None if selected => {
-                    return Err(DecodeReferenceStateError::MissingMotionFieldPublication.into());
-                }
-                None | Some(_) => None,
-            };
-            resolved
-                .push(field)
-                .ok_or(DecodeReferenceStateError::MissingMotionFieldPublication)?;
+        let input = FrameHeaderParseInput {
+            obu_type: envelope.header.obu_type, obu_mlayer_id: envelope.header.embedded_layer_id,
+            obu_tlayer_id: envelope.header.temporal_layer_id, first_picture_in_tu,
+            active_sequence: Some(sequence), mfh_record, reference_state: Some(&reference.header_state),
+        };
+        let core = parse_frame_header_core(&mut reader, &input)
+            .map_err(|e| malformed_frame_header(envelope.offset, frame_index, SPEC_HEADER, e.to_string()))?;
+        if !read_first_tile_group_bit {
+            if envelope.header.obu_type.is_sef() && core.status == FrameHeaderParseStatus::StoppedInsideShowExistingFrame {
+                return Err(malformed_frame_header(envelope.offset, frame_index, SPEC_HEADER, "show-existing frame header ends inside film_grain_config()".to_owned()));
+            }
+        } else if bru_inactive_frame(&core) && core.status == FrameHeaderParseStatus::InterHeaderComplete {
+            let rem = reader.remaining_bits();
+            splot_core::obu::parse_trailing_bits(&mut reader, rem).map_err(|e| malformed_frame_header(
+                envelope.offset, frame_index, SPEC_TILE_GROUP,
+                format!("bru_inactive tile group trailing_bits() are malformed: {e}"),
+            ))?;
         }
-        if ref_frame_idx
-            .iter()
-            .any(|&selected| selected as usize >= self.ref_motion_fields.len())
-        {
-            return Err(DecodeReferenceStateError::MissingMotionFieldPublication.into());
+        Ok(core)
+    };
+    fn parse_inter_or_sef_core(
+        envelope: ObuEnvelope<'_>, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        first_picture_in_tu: bool, mfh_record: Option<&MultiFrameHeaderRecord>, frame_index: Option<usize>,
+    ) -> Result<FrameHeaderCore> => parse_frame_core_with(
+        envelope, sequence, reference, first_picture_in_tu, mfh_record, frame_index,
+        !(envelope.header.obu_type.is_sef() || envelope.header.obu_type.is_tip_frame()),
+    );
+    #[cfg(test)]
+    fn parse_inter_frame_core(
+        envelope: ObuEnvelope<'_>, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        first_picture_in_tu: bool, mfh_record: Option<&MultiFrameHeaderRecord>, frame_index: Option<usize>,
+    ) -> Result<FrameHeaderCore> => parse_frame_core_with(envelope, sequence, reference, first_picture_in_tu, mfh_record, frame_index, true);
+    pub(crate) fn parse_inter_frame_activation(
+        envelope: ObuEnvelope<'_>, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        first_picture_in_tu: bool, frame_index: Option<usize>,
+    ) -> Result<FrameHeaderCore> => {
+        validate_obu_layer_ids(envelope, sequence, frame_index)?;
+        parse_inter_or_sef_core(envelope, sequence, reference, first_picture_in_tu, None, frame_index)
+    };
+    pub(crate) fn parse_validated_inter_frame_core['a](
+        envelope: ObuEnvelope<'_>, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        first_picture_in_tu: bool, resolve_mfh: impl FnOnce(MfhId) -> Result<&'a MultiFrameHeaderRecord>,
+        frame_index: Option<usize>,
+    ) -> Result<FrameHeaderCore> => {
+        let core = parse_inter_frame_activation(envelope, sequence, reference, first_picture_in_tu, frame_index)?;
+        resolve_inter_frame_core(core, envelope, sequence, reference, first_picture_in_tu, resolve_mfh, frame_index)
+    };
+    pub(crate) fn resolve_inter_frame_core['a](
+        mut core: FrameHeaderCore, envelope: ObuEnvelope<'_>, sequence: &SequenceHeader,
+        reference: &ReferenceMetadata, first_picture_in_tu: bool,
+        resolve_mfh: impl FnOnce(MfhId) -> Result<&'a MultiFrameHeaderRecord>, frame_index: Option<usize>,
+    ) -> Result<FrameHeaderCore> => {
+        if !core.cur_mfh_id.is_zero() {
+            let record = resolve_mfh(core.cur_mfh_id)?;
+            core = parse_inter_or_sef_core(envelope, sequence, reference, first_picture_in_tu, Some(record), frame_index)?;
         }
-        Ok(resolved)
-    }
-}
-
-pub(crate) struct PixelReferenceGate<'a, T: ReconSample> {
-    slots: RefSlots<Option<&'a RefFrameSlot<T>>>,
-}
-
-pub(crate) fn bru_inactive_frame(core: &FrameHeaderCore) -> bool {
-    core.inter
-        .as_ref()
-        .is_some_and(|inter| inter.bru_inactive == Some(true))
-}
-
-/// The reference slot `ref_frame_idx` bru_ref ` of a `use_bru == 1` frame.
-pub fn bru_ref_slot(core: &FrameHeaderCore) -> Option<u32> {
-    let inter = core.inter.as_ref()?;
-    let bru_ref = usize::try_from(inter.bru_ref?).ok()?;
-    inter.ref_frame_idx.get(bru_ref).copied()
-}
-
-pub(crate) fn named_pixel_reference_slots(core: &FrameHeaderCore) -> impl Iterator<Item = u32> {
-    core.inter
-        .as_ref()
-        .map_or(&[][..], |inter| &inter.ref_frame_idx[..])
-        .iter()
-        .copied()
-        .chain(core.bridge_frame_ref_idx)
-}
-
-impl<T: ReconSample> PixelReferenceGate<'_, T> {
-    pub(crate) fn is_ready(&self) -> bool {
-        self.slots.iter().flatten().all(|slot| slot.is_settled())
-    }
-
-    pub(crate) fn wait(&self) -> Result<()> {
-        let mut first_error = None;
-        for slot in self.slots.iter().flatten() {
-            if let Err(error) = slot.wait_settled()
-                && first_error.is_none()
-            {
-                first_error = Some(error);
+        if envelope.header.obu_type.is_sef() {
+            validate_sef_frame_core(&core, reference, envelope.offset, frame_index)?;
+            validate_sef_layer_dependency(envelope.header, &core, sequence, reference, envelope.offset, frame_index)?;
+        } else {
+            validate_inter_layer_dependencies(envelope.header, &core, sequence, reference, envelope.offset, frame_index)?;
+            if envelope.header.obu_type.is_tip_frame() {
+                resolve_tip_output_core(&mut core, sequence, reference, envelope.offset, frame_index)?;
+            } else {
+                validate_and_resolve_inter_frame_core(&mut core, sequence, reference, envelope.offset, frame_index)?;
             }
         }
-        if let Some(error) = first_error {
-            return Err(error);
+        Ok(core)
+    };
+    fn validate_and_resolve_inter_frame_core(
+        core: &mut FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        offset: ByteOffset, frame_index: Option<usize>,
+    ) -> Result<()> => {
+        validate_inter_frame_parse(core, offset, frame_index)?;
+        if core.status == FrameHeaderParseStatus::IntraHeaderComplete { return Ok(()); }
+        validate_ras_reference_ids(core, reference, offset, frame_index)?;
+        resolve_ccso_reference_reuse(core, reference, offset, frame_index)?;
+        validate_inter_frame_core(core, sequence)?;
+        if bru_inactive_frame(core) { validate_bru_inactive_reference(core, reference, offset, frame_index)?; }
+        if core.inter.as_ref().is_some_and(|i| matches!(i.tip_frame_mode, Some(TipFrameMode::AsRef | TipFrameMode::AsOutput))) {
+            required_tip_reference_pair(core, reference, offset, frame_index)?;
         }
         Ok(())
-    }
-}
-
-fn distinct_reference_slots(
-    named: impl IntoIterator<Item = u32>,
-) -> impl Iterator<Item = ReferenceSlot> {
-    let mut seen = 0u16;
-    named.into_iter().filter_map(move |slot| {
-        let bit = 1u16.checked_shl(slot)?;
-        if seen & bit != 0 {
-            return None;
+    };
+    pub(super) fn malformed_frame_header(offset: ByteOffset, frame_index: Option<usize>, spec_section: &'static str, message: String) -> DecodeError =>
+        DecodeError::MalformedSource { issue: DecodeSourceIssue::frame_header_conformance(offset, frame_index, spec_section, message) };
+    fn validate_sef_frame_core(core: &FrameHeaderCore, reference: &ReferenceMetadata, offset: ByteOffset, frame_index: Option<usize>) -> Result<()> => {
+        if let Some(trailing) = core.sef_trailing_bits && let Some(msg) = trailing.violation_message() {
+            let spec = if trailing == SefTrailingBits::Empty { "6.2.1" } else { "6.2.3" };
+            return Err(malformed_frame_header(offset, frame_index, spec, format!("show-existing-frame trailing_bits() are malformed: {msg}")));
         }
-        seen |= bit;
-        ReferenceSlot::new(slot as usize).ok()
-    })
-}
-
-impl ReferenceMetadata {
-    pub(crate) fn motion_dependencies(
-        &self,
-        ref_frame_idx: &[u32],
-    ) -> RefSlots<Option<MotionFieldHandle>> {
-        let mut dependencies = RefSlots::default();
-        dependencies.extend_within(
-            distinct_reference_slots(ref_frame_idx.iter().copied())
-                .filter_map(|slot| self.ref_motion_fields.get(slot.index())?.as_ref())
-                .cloned()
-                .map(Some),
-        );
-        dependencies
-    }
-}
-
-impl<T: ReconSample> InterReferenceState<T> {
-    pub(crate) fn pixel_reference_gate(
-        &self,
-        named: impl IntoIterator<Item = u32>,
-    ) -> PixelReferenceGate<'_, T> {
-        let mut slots = RefSlots::default();
-        slots.extend_within(
-            distinct_reference_slots(named)
-                .filter_map(|slot| self.frame(slot))
-                .map(Some),
-        );
-        PixelReferenceGate { slots }
-    }
-
-    fn slot(&self, slot: u32) -> Option<&RefFrameSlot<T>> {
-        self.frame(ReferenceSlot::new(slot as usize).ok()?)
-    }
-}
-
-impl ReferenceMetadata {
-    fn cdfs_for_slot(&self, slot: u32) -> Result<Arc<FrameCdfSubset>> {
-        let slot = usize::try_from(slot).unwrap_or(usize::MAX);
-        self.ref_frame_cdfs
-            .get(slot)
-            .and_then(Option::as_ref)
-            .and_then(FrameCdfHandle::product)
-            .cloned()
-            .ok_or(DecodeReferenceStateError::MissingCdfContext { slot }.into())
-    }
-
-    fn ccso_params_for_slot(&self, slot: u32) -> Result<&splot_core::headers::frame::CcsoParams> {
-        let slot = usize::try_from(slot).unwrap_or(usize::MAX);
-        self.ref_ccso_headers
-            .get(slot)
-            .and_then(Option::as_deref)
-            .and_then(|header| header.ccso_params.as_ref())
-            .ok_or(DecodeReferenceStateError::MissingCcsoParams { slot }.into())
-    }
-}
-
-fn parse_inter_or_sef_core(
-    envelope: ObuEnvelope<'_>,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    first_picture_in_tu: bool,
-    mfh_record: Option<&MultiFrameHeaderRecord>,
-    frame_index: Option<usize>,
-) -> Result<FrameHeaderCore> {
-    if envelope.header.obu_type.is_sef() || envelope.header.obu_type.is_tip_frame() {
-        parse_sef_or_tip_frame_core(
-            envelope,
-            sequence,
-            reference,
-            first_picture_in_tu,
-            mfh_record,
-            frame_index,
-        )
-    } else {
-        parse_inter_frame_core(
-            envelope,
-            sequence,
-            reference,
-            first_picture_in_tu,
-            mfh_record,
-            frame_index,
-        )
-    }
-}
-
-pub(crate) fn parse_inter_frame_activation(
-    envelope: ObuEnvelope<'_>,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    first_picture_in_tu: bool,
-    frame_index: Option<usize>,
-) -> Result<FrameHeaderCore> {
-    validate_obu_layer_ids(envelope, sequence, frame_index)?;
-    parse_inter_or_sef_core(
-        envelope,
-        sequence,
-        reference,
-        first_picture_in_tu,
-        None,
-        frame_index,
-    )
-}
-
-pub(crate) fn parse_validated_inter_frame_core<'a>(
-    envelope: ObuEnvelope<'_>,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    first_picture_in_tu: bool,
-    resolve_mfh: impl FnOnce(MfhId) -> Result<&'a MultiFrameHeaderRecord>,
-    frame_index: Option<usize>,
-) -> Result<FrameHeaderCore> {
-    let core = parse_inter_frame_activation(
-        envelope,
-        sequence,
-        reference,
-        first_picture_in_tu,
-        frame_index,
-    )?;
-    resolve_inter_frame_core(
-        core,
-        envelope,
-        sequence,
-        reference,
-        first_picture_in_tu,
-        resolve_mfh,
-        frame_index,
-    )
-}
-
-pub(crate) fn resolve_inter_frame_core<'a>(
-    mut core: FrameHeaderCore,
-    envelope: ObuEnvelope<'_>,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    first_picture_in_tu: bool,
-    resolve_mfh: impl FnOnce(MfhId) -> Result<&'a MultiFrameHeaderRecord>,
-    frame_index: Option<usize>,
-) -> Result<FrameHeaderCore> {
-    if !core.cur_mfh_id.is_zero() {
-        let record = resolve_mfh(core.cur_mfh_id)?;
-        core = parse_inter_or_sef_core(
-            envelope,
-            sequence,
-            reference,
-            first_picture_in_tu,
-            Some(record),
-            frame_index,
-        )?;
-    }
-    if envelope.header.obu_type.is_sef() {
-        validate_sef_frame_core(&core, reference, envelope.offset, frame_index)?;
-        validate_sef_layer_dependency(
-            envelope.header,
-            &core,
-            sequence,
-            reference,
-            envelope.offset,
-            frame_index,
-        )?;
-    } else {
-        validate_inter_layer_dependencies(
-            envelope.header,
-            &core,
-            sequence,
-            reference,
-            envelope.offset,
-            frame_index,
-        )?;
-        if envelope.header.obu_type.is_tip_frame() {
-            resolve_tip_output_core(&mut core, sequence, reference, envelope.offset, frame_index)?;
-        } else {
-            validate_and_resolve_inter_frame_core(
-                &mut core,
-                sequence,
-                reference,
-                envelope.offset,
-                frame_index,
-            )?;
-        }
-    }
-    Ok(core)
-}
-
-fn validate_and_resolve_inter_frame_core(
-    core: &mut FrameHeaderCore,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<()> {
-    validate_inter_frame_parse(core, offset, frame_index)?;
-    if core.status == FrameHeaderParseStatus::IntraHeaderComplete {
-        return Ok(());
-    }
-    validate_ras_reference_ids(core, reference, offset, frame_index)?;
-    resolve_ccso_reference_reuse(core, reference, offset, frame_index)?;
-    validate_inter_frame_core(core, sequence)?;
-    if bru_inactive_frame(core) {
-        validate_bru_inactive_reference(core, reference, offset, frame_index)?;
-    }
-    if core.inter.as_ref().is_some_and(|inter| {
-        matches!(
-            inter.tip_frame_mode,
-            Some(TipFrameMode::AsRef | TipFrameMode::AsOutput)
-        )
-    }) {
-        required_tip_reference_pair(core, reference, offset, frame_index)?;
-    }
-    Ok(())
-}
-
-fn parse_sef_or_tip_frame_core(
-    envelope: ObuEnvelope<'_>,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    first_picture_in_tu: bool,
-    mfh_record: Option<&MultiFrameHeaderRecord>,
-    frame_index: Option<usize>,
-) -> Result<FrameHeaderCore> {
-    let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-    let input = FrameHeaderParseInput {
-        obu_type: envelope.header.obu_type,
-        obu_mlayer_id: envelope.header.embedded_layer_id,
-        obu_tlayer_id: envelope.header.temporal_layer_id,
-        first_picture_in_tu,
-        active_sequence: Some(sequence),
-        mfh_record,
-        reference_state: Some(&reference.header_state),
-    };
-    let core = parse_frame_header_core(&mut reader, &input).map_err(|error| {
-        malformed_frame_header(envelope.offset, frame_index, SPEC_HEADER, error.to_string())
-    })?;
-    if envelope.header.obu_type.is_sef()
-        && core.status == FrameHeaderParseStatus::StoppedInsideShowExistingFrame
-    {
-        return Err(malformed_frame_header(
-            envelope.offset,
-            frame_index,
-            SPEC_HEADER,
-            "show-existing frame header ends inside film_grain_config()".to_owned(),
-        ));
-    }
-    Ok(core)
-}
-
-pub(super) fn malformed_frame_header(
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-    spec_section: &'static str,
-    message: String,
-) -> DecodeError {
-    DecodeError::MalformedSource {
-        issue: DecodeSourceIssue::frame_header_conformance(
-            offset,
-            frame_index,
-            spec_section,
-            message,
-        ),
-    }
-}
-
-fn validate_sef_frame_core(
-    core: &FrameHeaderCore,
-    reference: &ReferenceMetadata,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<()> {
-    if let Some(trailing_bits) = core.sef_trailing_bits
-        && let Some(message) = trailing_bits.violation_message()
-    {
-        let spec_section = if trailing_bits == SefTrailingBits::Empty {
-            "6.2.1"
-        } else {
-            "6.2.3"
-        };
-        return Err(malformed_frame_header(
-            offset,
-            frame_index,
-            spec_section,
-            format!("show-existing-frame trailing_bits() are malformed: {message}"),
-        ));
-    }
-    if let Some(slot) = core.frame_to_show_map_idx
-        && usize::try_from(slot)
-            .ok()
-            .is_none_or(|s| s >= reference.header_state.active_len())
-    {
-        return Err(malformed_frame_header(
-            offset,
-            frame_index,
-            "6.17.2",
-            format!(
-                "show-existing-frame reference slot {slot} is outside the active {}-slot buffer",
-                reference.header_state.active_len()
-            ),
-        ));
-    }
-    let complete = core.status == FrameHeaderParseStatus::ShowExistingFrameComplete
-        && core.show_existing_frame == Some(true)
-        && core.frame_to_show_map_idx.is_some()
-        && core.order_hint.is_some()
-        && core.refresh_frame_flags == Some(0)
-        && core.immediate_output_frame == Some(true)
-        && core.implicit_output_frame == Some(false)
-        && core.sef_film_grain.is_some()
-        && core.sef_trailing_bits == Some(SefTrailingBits::Valid);
-    if !complete {
-        return Err(DecodeHeaderStateError::IncompleteShowExistingFrame.into());
-    }
-    Ok(())
-}
-
-/// Whether frame `core` over `reference` has the past/future reference pair TIP needs (§ 7.12.2) with an inter frame on at least one side (§ 7.9): the rule the decoder checks.
-pub fn tip_pair_available(core: &FrameHeaderCore, reference: &ReferenceMetadata) -> bool {
-    required_tip_reference_pair(core, reference, ByteOffset::new(0), None).is_ok()
-}
-
-fn required_tip_reference_pair(
-    core: &FrameHeaderCore,
-    reference: &ReferenceMetadata,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<find_mv_stack::TipReferencePair> {
-    let inter = core
-        .inter
-        .as_ref()
-        .ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
-    let hints = find_mv_stack::reference_order_hints(&inter.ref_frame_idx, &reference.header_state);
-    let current_order_hint = core
-        .display_order_hint()
-        .ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
-    let pair = find_mv_stack::tip_reference_pair_from_hints(current_order_hint, &hints)
-        .ok_or_else(|| DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::frame_header_conformance(
-                offset,
-                frame_index,
-                SPEC_TIP_TEMPORAL_SCALE,
-                "TIP has no usable past/future reference pair".to_owned(),
-            ),
-        })?;
-    let intra = |ref_frame| {
-        block_reference_slot(&inter.ref_frame_idx, ref_frame).map(|slot| {
-            reference
-                .header_state
-                .valid_facts(slot as usize)
-                .is_some_and(splot_core::headers::frame::RefSlotFacts::is_intra_frame)
-        })
-    };
-    if intra(pair.past_ref)? && intra(pair.future_ref)? {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::frame_header_conformance(
-                offset,
-                frame_index,
-                SPEC_TIP_TEMPORAL_SCALE,
-                "TIP has no inter frame as ClosestPast or ClosestFuture".to_owned(),
-            ),
-        });
-    }
-    Ok(pair)
-}
-
-/// Validates the parsed TIP output frame `core` and infers its quantizer.
-pub fn resolve_tip_output_core(
-    core: &mut FrameHeaderCore,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<()> {
-    validate_tip_output_frame_parse(core, offset, frame_index)?;
-    infer_tip_output_quantization(core, sequence, reference, offset, frame_index)?;
-    validate_tip_output_frame_core(core)
-}
-
-fn infer_tip_output_quantization(
-    core: &mut FrameHeaderCore,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<()> {
-    let pair = required_tip_reference_pair(core, reference, offset, frame_index)?;
-    if core.quantization_params.is_some()
-        || sequence
-            .inter
-            .as_ref()
-            .is_some_and(|inter| inter.enable_tip_explicit_qp)
-    {
-        return Ok(());
-    }
-    let inter = core
-        .inter
-        .as_ref()
-        .ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
-    let past = block_reference_slot(&inter.ref_frame_idx, pair.past_ref)? as usize;
-    let future = block_reference_slot(&inter.ref_frame_idx, pair.future_ref)? as usize;
-    let quantizer = |slot| -> Result<(u32, i32, i32)> {
-        let Some(facts) = reference.header_state.slot_facts_or_default(slot) else {
-            return Err(DecodeReferenceStateError::MissingQuantizerMetadata { slot }.into());
-        };
-        Ok((facts.base_q_idx, facts.delta_q_u_ac, facts.delta_q_v_ac))
-    };
-    let (past_q, past_u, past_v) = quantizer(past)?;
-    let (future_q, future_u, future_v) = quantizer(future)?;
-    let average_delta = |a: i32, b: i32| a / 2 + b / 2 + ((a % 2 + b % 2 + 1) >> 1);
-    core.quantization_params = Some(QuantizationParams::inferred_tip(
-        (past_q + future_q + 1) >> 1,
-        average_delta(past_u, future_u),
-        average_delta(past_v, future_v),
-    ));
-    Ok(())
-}
-
-fn validate_tip_output_frame_core(core: &FrameHeaderCore) -> Result<()> {
-    let complete = core.status == FrameHeaderParseStatus::InterHeaderComplete
-        && core.obu_type.is_tip_frame()
-        && core.frame_is_intra == Some(false)
-        && core
-            .inter
-            .as_ref()
-            .is_some_and(|inter| inter.tip_frame_mode == Some(TipFrameMode::AsOutput))
-        && core
-            .frame_size
-            .is_some_and(|size| size.width != 0 && size.height != 0)
-        && core.quantization_params.is_some();
-    if !complete {
-        return Err(DecodeHeaderStateError::IncompleteTipOutput.into());
-    }
-    Ok(())
-}
-
-fn validate_tip_output_frame_parse(
-    core: &FrameHeaderCore,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<()> {
-    validate_frame_header_parse_status(
-        core,
-        offset,
-        frame_index,
-        "TIP-output OBU payload ends inside mandatory frame_header_info() syntax",
-        "TIP-output frame header requires unsupported parser coverage",
-    )?;
-    if core.obu_type.is_tip_frame()
-        && core.inter.as_ref().and_then(|inter| inter.tip_frame_mode)
-            != Some(TipFrameMode::AsOutput)
-    {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::frame_header_conformance(
-                offset,
-                frame_index,
-                SPEC_FRAME_HEADER_INFO_SEMANTICS,
-                "TIP-frame OBU did not compute TipFrameMode == TIP_FRAME_AS_OUTPUT".to_owned(),
-            ),
-        });
-    }
-    Ok(())
-}
-
-pub fn resolve_ccso_reference_reuse(
-    core: &mut FrameHeaderCore,
-    reference: &ReferenceMetadata,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<()> {
-    let Some(inter) = core.inter.as_ref() else {
-        return Ok(());
-    };
-    let ref_frame_idx = &inter.ref_frame_idx;
-    let Some(ccso) = core.ccso_params.as_mut() else {
-        return Ok(());
-    };
-    for plane_index in 0..ccso.planes.len() {
-        let plane = &ccso.planes[plane_index];
-        let reuse_ccso = plane.reuse_ccso;
-        let Some(slot) = ccso_reference_slot(
-            ref_frame_idx,
-            reuse_ccso,
-            plane.sb_reuse_ccso,
-            plane.ccso_ref_idx.unwrap_or(0),
-            offset,
-            frame_index,
-        )?
-        else {
-            continue;
-        };
-        let ref_ccso = reference.ccso_params_for_slot(slot)?;
-        let Some(ref_plane) = ref_ccso
-            .planes
-            .get(plane_index)
-            .filter(|plane| plane.ccso_planes)
-        else {
+        if let Some(slot) = core.frame_to_show_map_idx
+            && usize::try_from(slot).ok().is_none_or(|s| s >= reference.header_state.active_len())
+        {
             return Err(malformed_frame_header(
-                offset,
-                frame_index,
-                "6.17.7.8",
-                format!(
-                    "CCSO reference slot {slot} has no saved enabled plane {plane_index}; \
-                     SavedCcsoPlanes must equal 1 when ccso_ref_idx is present"
-                ),
+                offset, frame_index, "6.17.2",
+                format!("show-existing-frame reference slot {slot} is outside the active {}-slot buffer", reference.header_state.active_len()),
+            ));
+        }
+        let complete = core.status == FrameHeaderParseStatus::ShowExistingFrameComplete
+            && core.show_existing_frame == Some(true) && core.frame_to_show_map_idx.is_some()
+            && core.order_hint.is_some() && core.refresh_frame_flags == Some(0)
+            && core.immediate_output_frame == Some(true) && core.implicit_output_frame == Some(false)
+            && core.sef_film_grain.is_some() && core.sef_trailing_bits == Some(SefTrailingBits::Valid);
+        if !complete { return Err(DecodeHeaderStateError::IncompleteShowExistingFrame.into()); }
+        Ok(())
+    };
+    /// Whether frame `core` over `reference` has the past/future reference pair TIP needs (§ 7.12.2) with an inter frame on at least one side (§ 7.9): the rule the decoder checks.
+    pub fn tip_pair_available(core: &FrameHeaderCore, reference: &ReferenceMetadata) -> bool =>
+        required_tip_reference_pair(core, reference, ByteOffset::new(0), None).is_ok();
+    fn required_tip_reference_pair(
+        core: &FrameHeaderCore, reference: &ReferenceMetadata, offset: ByteOffset, frame_index: Option<usize>,
+    ) -> Result<find_mv_stack::TipReferencePair> => {
+        let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
+        let hints = find_mv_stack::reference_order_hints(&inter.ref_frame_idx, &reference.header_state);
+        let current = core.display_order_hint().ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
+        let pair = find_mv_stack::tip_reference_pair_from_hints(current, &hints).ok_or_else(|| malformed_frame_header(
+            offset, frame_index, SPEC_TIP_TEMPORAL_SCALE, "TIP has no usable past/future reference pair".to_owned(),
+        ))?;
+        let intra = |rf| block_reference_slot(&inter.ref_frame_idx, rf).map(|slot| {
+            reference.header_state.valid_facts(slot as usize).is_some_and(splot_core::headers::frame::RefSlotFacts::is_intra_frame)
+        });
+        if intra(pair.past_ref)? && intra(pair.future_ref)? {
+            return Err(malformed_frame_header(
+                offset, frame_index, SPEC_TIP_TEMPORAL_SCALE,
+                "TIP has no inter frame as ClosestPast or ClosestFuture".to_owned(),
+            ));
+        }
+        Ok(pair)
+    };
+    /// Validates the parsed TIP output frame `core` and infers its quantizer.
+    pub fn resolve_tip_output_core(
+        core: &mut FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        offset: ByteOffset, frame_index: Option<usize>,
+    ) -> Result<()> => {
+        validate_tip_output_frame_parse(core, offset, frame_index)?;
+        infer_tip_output_quantization(core, sequence, reference, offset, frame_index)?;
+        validate_tip_output_frame_core(core)
+    };
+    fn infer_tip_output_quantization(
+        core: &mut FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        offset: ByteOffset, frame_index: Option<usize>,
+    ) -> Result<()> => {
+        let pair = required_tip_reference_pair(core, reference, offset, frame_index)?;
+        if core.quantization_params.is_some() || sequence.inter.as_ref().is_some_and(|i| i.enable_tip_explicit_qp) {
+            return Ok(());
+        }
+        let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
+        let quantizer = |rf| -> Result<(u32, i32, i32)> {
+            let slot = block_reference_slot(&inter.ref_frame_idx, rf)? as usize;
+            let f = reference.header_state.slot_facts_or_default(slot)
+                .ok_or(DecodeReferenceStateError::MissingQuantizerMetadata { slot })?;
+            Ok((f.base_q_idx, f.delta_q_u_ac, f.delta_q_v_ac))
+        };
+        let ((pq, pu, pv), (fq, fu, fv)) = (quantizer(pair.past_ref)?, quantizer(pair.future_ref)?);
+        let avg = |a: i32, b: i32| a / 2 + b / 2 + ((a % 2 + b % 2 + 1) >> 1);
+        core.quantization_params = Some(QuantizationParams::inferred_tip((pq + fq + 1) >> 1, avg(pu, fu), avg(pv, fv)));
+        Ok(())
+    };
+    fn validate_tip_output_frame_core(core: &FrameHeaderCore) -> Result<()> => {
+        let complete = core.status == FrameHeaderParseStatus::InterHeaderComplete
+            && core.obu_type.is_tip_frame() && core.frame_is_intra == Some(false)
+            && core.inter.as_ref().is_some_and(|i| i.tip_frame_mode == Some(TipFrameMode::AsOutput))
+            && core.frame_size.is_some_and(|s| s.width != 0 && s.height != 0)
+            && core.quantization_params.is_some();
+        if !complete { return Err(DecodeHeaderStateError::IncompleteTipOutput.into()); }
+        Ok(())
+    };
+    fn validate_tip_output_frame_parse(core: &FrameHeaderCore, offset: ByteOffset, frame_index: Option<usize>) -> Result<()> => {
+        validate_frame_header_parse_status(
+            core, offset, frame_index,
+            "TIP-output OBU payload ends inside mandatory frame_header_info() syntax",
+            "TIP-output frame header requires unsupported parser coverage",
+        )?;
+        if core.obu_type.is_tip_frame() && core.inter.as_ref().and_then(|i| i.tip_frame_mode) != Some(TipFrameMode::AsOutput) {
+            return Err(malformed_frame_header(
+                offset, frame_index, SPEC_FRAME_HEADER_INFO_SEMANTICS,
+                "TIP-frame OBU did not compute TipFrameMode == TIP_FRAME_AS_OUTPUT".to_owned(),
+            ));
+        }
+        Ok(())
+    };
+    pub fn resolve_ccso_reference_reuse(
+        core: &mut FrameHeaderCore, reference: &ReferenceMetadata, offset: ByteOffset, frame_index: Option<usize>,
+    ) -> Result<()> => {
+        let (Some(inter), Some(ccso)) = (core.inter.as_ref(), core.ccso_params.as_mut()) else { return Ok(()); };
+        let ref_frame_idx = &inter.ref_frame_idx;
+        for plane_index in 0..ccso.planes.len() {
+            let p = &ccso.planes[plane_index];
+            let reuse_ccso = p.reuse_ccso;
+            let Some(slot) = ccso_reference_slot(ref_frame_idx, reuse_ccso, p.sb_reuse_ccso, p.ccso_ref_idx.unwrap_or(0), offset, frame_index)? else {
+                continue;
+            };
+            let Some(ref_plane) = reference.ccso_params_for_slot(slot)?.planes.get(plane_index).filter(|p| p.ccso_planes) else {
+                return Err(malformed_frame_header(
+                    offset, frame_index, "6.17.7.8",
+                    format!("CCSO reference slot {slot} has no saved enabled plane {plane_index}; SavedCcsoPlanes must equal 1 when ccso_ref_idx is present"),
+                ));
+            };
+            if !reuse_ccso { continue; }
+            let plane = &mut ccso.planes[plane_index];
+            plane.ccso_bo_only = ref_plane.ccso_bo_only;
+            plane.ccso_scale_idx = ref_plane.ccso_scale_idx;
+            plane.ccso_quant_idx = ref_plane.ccso_quant_idx;
+            plane.ccso_ext_filter = ref_plane.ccso_ext_filter;
+            plane.ccso_edge_clf = ref_plane.ccso_edge_clf;
+            plane.ccso_max_band_log2 = ref_plane.ccso_max_band_log2;
+            plane.ccso_offset_idx = ref_plane.ccso_offset_idx;
+        }
+        Ok(())
+    };
+    fn ccso_reference_slot(
+        ref_frame_idx: &[u32], reuse_ccso: bool, sb_reuse_ccso: bool, ref_index: u32,
+        offset: ByteOffset, frame_index: Option<usize>,
+    ) -> Result<Option<u32>> => {
+        if !reuse_ccso && !sb_reuse_ccso { return Ok(None); }
+        let Some(slot) = ref_frame_idx.get(ref_index as usize).copied() else {
+            return Err(malformed_frame_header(
+                offset, frame_index, "6.17.7.8",
+                format!("ccso_ref_idx {ref_index} must be less than NumTotalRefs {}", ref_frame_idx.len()),
             ));
         };
-        if !reuse_ccso {
-            continue;
-        }
-        let plane = &mut ccso.planes[plane_index];
-        plane.ccso_bo_only = ref_plane.ccso_bo_only;
-        plane.ccso_scale_idx = ref_plane.ccso_scale_idx;
-        plane.ccso_quant_idx = ref_plane.ccso_quant_idx;
-        plane.ccso_ext_filter = ref_plane.ccso_ext_filter;
-        plane.ccso_edge_clf = ref_plane.ccso_edge_clf;
-        plane.ccso_max_band_log2 = ref_plane.ccso_max_band_log2;
-        plane.ccso_offset_idx = ref_plane.ccso_offset_idx;
-    }
-    Ok(())
-}
-
-fn ccso_reference_slot(
-    ref_frame_idx: &[u32],
-    reuse_ccso: bool,
-    sb_reuse_ccso: bool,
-    ref_index: u32,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<Option<u32>> {
-    if !reuse_ccso && !sb_reuse_ccso {
-        return Ok(None);
-    }
-    let Some(slot) = ref_frame_idx.get(ref_index as usize).copied() else {
-        return Err(malformed_frame_header(
-            offset,
-            frame_index,
-            "6.17.7.8",
-            format!(
-                "ccso_ref_idx {ref_index} must be less than NumTotalRefs {}",
-                ref_frame_idx.len()
-            ),
-        ));
+        Ok(Some(slot))
     };
-    Ok(Some(slot))
-}
-
-fn parse_inter_frame_core(
-    envelope: ObuEnvelope<'_>,
-    sequence: &SequenceHeader,
-    reference: &ReferenceMetadata,
-    first_picture_in_tu: bool,
-    mfh_record: Option<&MultiFrameHeaderRecord>,
-    frame_index: Option<usize>,
-) -> Result<FrameHeaderCore> {
-    let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-    if envelope.header.obu_type != ObuType::BridgeFrame {
-        reader
-            .read_bit()
-            .map_err(|_| DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::frame_header_conformance(
-                    envelope.offset,
-                    frame_index,
-                    SPEC_TILE_GROUP,
-                    "tile group payload ends before is_first_tile_group".to_owned(),
-                ),
-            })?;
-    }
-    let input = FrameHeaderParseInput {
-        obu_type: envelope.header.obu_type,
-        obu_mlayer_id: envelope.header.embedded_layer_id,
-        obu_tlayer_id: envelope.header.temporal_layer_id,
-        first_picture_in_tu,
-        active_sequence: Some(sequence),
-        mfh_record,
-        reference_state: Some(&reference.header_state),
-    };
-    let core = parse_frame_header_core(&mut reader, &input).map_err(|error| {
-        malformed_frame_header(envelope.offset, frame_index, SPEC_HEADER, error.to_string())
-    })?;
-    if bru_inactive_frame(&core) && core.status == FrameHeaderParseStatus::InterHeaderComplete {
-        let remaining_bits = reader.remaining_bits();
-        splot_core::obu::parse_trailing_bits(&mut reader, remaining_bits).map_err(|error| {
-            malformed_frame_header(
-                envelope.offset,
-                frame_index,
-                SPEC_TILE_GROUP,
-                format!("bru_inactive tile group trailing_bits() are malformed: {error}"),
-            )
-        })?;
-    }
-    Ok(core)
-}
-
-fn validate_inter_frame_parse(
-    core: &FrameHeaderCore,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<()> {
-    validate_frame_header_parse_status(
-        core,
-        offset,
-        frame_index,
-        "inter-frame OBU payload ends inside mandatory frame_header_info() syntax",
-        "inter-frame header requires unsupported parser coverage",
-    )?;
-    if core.status == FrameHeaderParseStatus::IntraHeaderComplete {
-        let valid_intra_only = matches!(
-            core.obu_type,
-            ObuType::LeadingTileGroup | ObuType::RegularTileGroup
-        ) && core.frame_type == Some(FrameType::IntraOnly)
-            && core.frame_is_intra == Some(true);
-        if !valid_intra_only {
+    fn validate_inter_frame_parse(core: &FrameHeaderCore, offset: ByteOffset, frame_index: Option<usize>) -> Result<()> => {
+        validate_frame_header_parse_status(
+            core, offset, frame_index,
+            "inter-frame OBU payload ends inside mandatory frame_header_info() syntax",
+            "inter-frame header requires unsupported parser coverage",
+        )?;
+        if core.status == FrameHeaderParseStatus::IntraHeaderComplete
+            && !(matches!(core.obu_type, ObuType::LeadingTileGroup | ObuType::RegularTileGroup)
+                && core.frame_type == Some(FrameType::IntraOnly) && core.frame_is_intra == Some(true))
+        {
             return Err(DecodeHeaderStateError::InvalidIntraOnlyTileGroupState.into());
         }
-    }
-    Ok(())
-}
-
-fn validate_frame_header_parse_status(
-    core: &FrameHeaderCore,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-    truncated_message: &'static str,
-    unsupported_message: &'static str,
-) -> Result<()> {
-    if core.status.is_truncated_in_modeled_region() {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::frame_header_conformance(
-                offset,
-                frame_index,
-                "6.2.1",
-                truncated_message.to_owned(),
-            ),
-        });
-    }
-    match core.status {
-        FrameHeaderParseStatus::UnsupportedUntilFeature { feature_id } => Err(unsupported_at(
-            feature_id,
-            offset,
-            unsupported_message,
-            SPEC_HEADER,
-        )),
-        _ => Ok(()),
-    }
-}
-
-fn validate_inter_frame_core(core: &FrameHeaderCore, sequence: &SequenceHeader) -> Result<()> {
-    if core.obu_type == ObuType::BridgeFrame {
-        return validate_bridge_frame_core(core);
-    }
-    if bru_inactive_frame(core) {
-        if core.status != FrameHeaderParseStatus::InterHeaderComplete
-            || core.order_hint.is_none()
-            || core.quantization_params.is_none()
-            || core.bridge_film_grain.is_none()
-            || core
-                .frame_size
-                .is_none_or(|size| size.width == 0 || size.height == 0)
-            || bru_ref_slot(core).is_none()
+        Ok(())
+    };
+    fn validate_frame_header_parse_status(
+        core: &FrameHeaderCore, offset: ByteOffset, frame_index: Option<usize>,
+        truncated_message: &'static str, unsupported_message: &'static str,
+    ) -> Result<()> => {
+        if core.status.is_truncated_in_modeled_region() {
+            return Err(malformed_frame_header(offset, frame_index, "6.2.1", truncated_message.to_owned()));
+        }
+        match core.status {
+            FrameHeaderParseStatus::UnsupportedUntilFeature { feature_id } => Err(unsupported_at(feature_id, offset, unsupported_message, SPEC_HEADER)),
+            _ => Ok(()),
+        }
+    };
+    fn validate_inter_frame_core(core: &FrameHeaderCore, sequence: &SequenceHeader) -> Result<()> => {
+        if core.obu_type == ObuType::BridgeFrame { return validate_bridge_frame_core(core); }
+        if bru_inactive_frame(core) {
+            if core.status != FrameHeaderParseStatus::InterHeaderComplete || core.order_hint.is_none()
+                || core.quantization_params.is_none() || core.bridge_film_grain.is_none()
+                || core.frame_size.is_none_or(|s| s.width == 0 || s.height == 0) || bru_ref_slot(core).is_none()
+            {
+                return Err(DecodeHeaderStateError::IncompleteInterFrame.into());
+            }
+            return Ok(());
+        }
+        if core.status != FrameHeaderParseStatus::InterHeaderComplete { return Err(DecodeHeaderStateError::IncompleteInterFrame.into()); }
+        let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
+        if inter.mv_precision.is_none() { return Err(DecodeHeaderStateError::MissingInterMotionVectorPrecision.into()); }
+        if core.order_hint.is_none() { return Err(DecodeHeaderStateError::MissingDisplayOrderHint.into()); }
+        let frame_size = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
+        if frame_size.width == 0 || frame_size.height == 0 { return Err(DecodeHeaderStateError::ZeroFrameSize.into()); }
+        if core.quantization_params.is_none() || core.segmentation_params.is_none() || core.setup_qm_params.is_none()
+            || core.delta_q_params.is_none() || core.lossless_info.is_none() || inter.opfl_refine_type.is_none()
+            || sequence.inter.is_none() || core.deblocking_filter_params.is_none() || core.gdf_params.is_none()
+            || core.cdef_params.is_none() || core.lr_params.is_none() || core.ccso_params.is_none()
         {
+            return Err(DecodeHeaderStateError::IncompleteInterFrameTools.into());
+        }
+        Ok(())
+    };
+    fn validate_bru_inactive_reference(
+        core: &FrameHeaderCore, reference: &ReferenceMetadata, offset: ByteOffset, frame_index: Option<usize>,
+    ) -> Result<()> => {
+        let slot = bru_ref_slot(core).ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
+        let slot_index = usize::try_from(slot).unwrap_or(usize::MAX);
+        if core.immediate_output_frame != Some(true) {
+            return Err(malformed_frame_header(offset, frame_index, SPEC_FRAME_HEADER_INFO_SEMANTICS, "use_bru == 1 frame must set immediate_output_frame == 1".to_owned()));
+        }
+        if core.refresh_frame_flags.is_none_or(|f| f & 1u32.checked_shl(slot).unwrap_or(0) == 0) {
+            return Err(malformed_frame_header(offset, frame_index, SPEC_FRAME_HEADER_INFO_SEMANTICS, format!("use_bru == 1 frame must refresh its bru_ref reference slot {slot}")));
+        }
+        if let Some(f) = reference.header_state.valid_facts(slot_index) && let Some(s) = core.frame_size
+            && (f.width != s.width || f.height != s.height)
+        {
+            return Err(malformed_frame_header(
+                offset, frame_index, SPEC_FRAME_HEADER_INFO_SEMANTICS,
+                format!("bru_inactive reference slot {slot} size {}x{} does not match frame size {}x{}", f.width, f.height, s.width, s.height),
+            ));
+        }
+        Ok(())
+    };
+    fn validate_ras_reference_ids(
+        core: &FrameHeaderCore, reference: &ReferenceMetadata, offset: ByteOffset, frame_index: Option<usize>,
+    ) -> Result<()> => {
+        if core.obu_type != ObuType::RasFrame { return Ok(()); }
+        let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
+        let count = usize::try_from(inter.num_total_refs.unwrap_or(0)).unwrap_or(usize::MAX);
+        for &slot in inter.ref_frame_idx.iter().take(count) {
+            let slot = slot as usize;
+            let Some(facts) = reference.header_state.slot_facts_or_default(slot) else {
+                return Err(malformed_frame_header(
+                    offset, frame_index, SPEC_FRAME_HEADER_INFO_SEMANTICS,
+                    format!("RAS reference slot {slot} is outside the active reference map of {} slots", reference.header_state.active_len()),
+                ));
+            };
+            if facts.long_term_id.is_none_or(|id| !core.ref_long_term_ids.contains(&id)) {
+                let desc = facts.long_term_id.map_or_else(|| "no long-term ID".to_owned(), |id| format!("RefLongTermId {id}"));
+                return Err(malformed_frame_header(
+                    offset, frame_index, SPEC_FRAME_HEADER_INFO_SEMANTICS,
+                    format!("RAS reference slot {slot} has {desc}, which is absent from the frame's listed long-term IDs {:?}", core.ref_long_term_ids),
+                ));
+            }
+        }
+        Ok(())
+    };
+    pub fn validate_bridge_frame_core(core: &FrameHeaderCore) -> Result<()> => {
+        if core.status != FrameHeaderParseStatus::InterHeaderComplete || core.frame_is_intra.is_none() || core.show_existing_frame != Some(false) {
             return Err(DecodeHeaderStateError::IncompleteInterFrame.into());
         }
-        return Ok(());
-    }
-    if core.status != FrameHeaderParseStatus::InterHeaderComplete {
-        return Err(DecodeHeaderStateError::IncompleteInterFrame.into());
-    }
-    let inter = core
-        .inter
-        .as_ref()
-        .ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
-    if inter.mv_precision.is_none() {
-        return Err(DecodeHeaderStateError::MissingInterMotionVectorPrecision.into());
-    }
-    if core.order_hint.is_none() {
-        return Err(DecodeHeaderStateError::MissingDisplayOrderHint.into());
-    }
-    let frame_size = core
-        .frame_size
-        .ok_or(DecodeHeaderStateError::MissingFrameSize)?;
-    let width = frame_size.width;
-    let height = frame_size.height;
-    if width == 0 || height == 0 {
-        return Err(DecodeHeaderStateError::ZeroFrameSize.into());
-    }
-    let incomplete_tools = core.quantization_params.is_none()
-        || core.segmentation_params.is_none()
-        || core.setup_qm_params.is_none()
-        || core.delta_q_params.is_none()
-        || core.lossless_info.is_none()
-        || inter.opfl_refine_type.is_none()
-        || sequence.inter.is_none()
-        || core.deblocking_filter_params.is_none()
-        || core.gdf_params.is_none()
-        || core.cdef_params.is_none()
-        || core.lr_params.is_none()
-        || core.ccso_params.is_none();
-    if incomplete_tools {
-        return Err(DecodeHeaderStateError::IncompleteInterFrameTools.into());
-    }
-    Ok(())
-}
-
-fn validate_bru_inactive_reference(
-    core: &FrameHeaderCore,
-    reference: &ReferenceMetadata,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<()> {
-    let slot = bru_ref_slot(core).ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-    let slot_index = usize::try_from(slot).unwrap_or(usize::MAX);
-    if core.immediate_output_frame != Some(true) {
-        return Err(malformed_frame_header(
-            offset,
-            frame_index,
-            SPEC_FRAME_HEADER_INFO_SEMANTICS,
-            "use_bru == 1 frame must set immediate_output_frame == 1".to_owned(),
-        ));
-    }
-    let refresh_mask = 1u32.checked_shl(slot).unwrap_or(0);
-    if core
-        .refresh_frame_flags
-        .is_none_or(|flags| flags & refresh_mask == 0)
-    {
-        return Err(malformed_frame_header(
-            offset,
-            frame_index,
-            SPEC_FRAME_HEADER_INFO_SEMANTICS,
-            format!("use_bru == 1 frame must refresh its bru_ref reference slot {slot}"),
-        ));
-    }
-    if let Some(facts) = reference.header_state.valid_facts(slot_index)
-        && let Some(frame_size) = core.frame_size
-        && (facts.width != frame_size.width || facts.height != frame_size.height)
-    {
-        return Err(malformed_frame_header(
-            offset,
-            frame_index,
-            SPEC_FRAME_HEADER_INFO_SEMANTICS,
-            format!(
-                "bru_inactive reference slot {slot} size {}x{} does not match frame size {}x{}",
-                facts.width, facts.height, frame_size.width, frame_size.height
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_ras_reference_ids(
-    core: &FrameHeaderCore,
-    reference: &ReferenceMetadata,
-    offset: ByteOffset,
-    frame_index: Option<usize>,
-) -> Result<()> {
-    if core.obu_type != ObuType::RasFrame {
-        return Ok(());
-    }
-    let inter = core
-        .inter
-        .as_ref()
-        .ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
-    let count = usize::try_from(inter.num_total_refs.unwrap_or(0)).unwrap_or(usize::MAX);
-    for &slot in inter.ref_frame_idx.iter().take(count) {
-        let slot = slot as usize;
-        let Some(facts) = reference.header_state.slot_facts_or_default(slot) else {
-            return Err(DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::frame_header_conformance(
-                    offset,
-                    frame_index,
-                    SPEC_FRAME_HEADER_INFO_SEMANTICS,
-                    format!(
-                        "RAS reference slot {slot} is outside the active reference map of {} slots",
-                        reference.header_state.active_len()
-                    ),
-                ),
-            });
-        };
-        let id = facts.long_term_id;
-        if id.is_none_or(|id| !core.ref_long_term_ids.contains(&id)) {
-            let description = id.map_or_else(
-                || "no long-term ID".to_owned(),
-                |id| format!("RefLongTermId {id}"),
-            );
-            return Err(DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::frame_header_conformance(
-                    offset,
-                    frame_index,
-                    SPEC_FRAME_HEADER_INFO_SEMANTICS,
-                    format!(
-                        "RAS reference slot {slot} has {description}, which is absent from the \
-                         frame's listed long-term IDs {:?}",
-                        core.ref_long_term_ids
-                    ),
-                ),
-            });
+        if core.order_hint.is_none() { return Err(DecodeHeaderStateError::MissingDisplayOrderHint.into()); }
+        let s = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
+        if s.width == 0 || s.height == 0 { return Err(DecodeHeaderStateError::ZeroFrameSize.into()); }
+        if core.tile_info.is_none() || core.quantization_params.is_none() || core.bridge_film_grain.is_none() {
+            return Err(DecodeHeaderStateError::IncompleteInterFrameTools.into());
         }
-    }
-    Ok(())
-}
-
-pub fn validate_bridge_frame_core(core: &FrameHeaderCore) -> Result<()> {
-    if core.status != FrameHeaderParseStatus::InterHeaderComplete
-        || core.frame_is_intra.is_none()
-        || core.show_existing_frame != Some(false)
-    {
-        return Err(DecodeHeaderStateError::IncompleteInterFrame.into());
-    }
-    if core.order_hint.is_none() {
-        return Err(DecodeHeaderStateError::MissingDisplayOrderHint.into());
-    }
-    let frame_size = core
-        .frame_size
-        .ok_or(DecodeHeaderStateError::MissingFrameSize)?;
-    if frame_size.width == 0 || frame_size.height == 0 {
-        return Err(DecodeHeaderStateError::ZeroFrameSize.into());
-    }
-    if core.tile_info.is_none()
-        || core.quantization_params.is_none()
-        || core.bridge_film_grain.is_none()
-    {
-        return Err(DecodeHeaderStateError::IncompleteInterFrameTools.into());
-    }
-    let inter = core
-        .inter
-        .as_ref()
-        .ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
-    let bridge_frame_ref_idx = core
-        .bridge_frame_ref_idx
-        .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-    let reference_map_complete = if core.frame_is_intra == Some(true) {
-        inter.num_total_refs == Some(0)
-    } else {
-        inter.num_total_refs == Some(1)
-            && inter.ref_frame_idx.first() == Some(&bridge_frame_ref_idx)
+        let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
+        let bridge_idx = core.bridge_frame_ref_idx.ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
+        let ok = if core.frame_is_intra == Some(true) { inter.num_total_refs == Some(0) }
+            else { inter.num_total_refs == Some(1) && inter.ref_frame_idx.first() == Some(&bridge_idx) };
+        if !ok { return Err(DecodeHeaderStateError::InvalidInterReferenceMap.into()); }
+        Ok(())
     };
-    if !reference_map_complete {
-        return Err(DecodeHeaderStateError::InvalidInterReferenceMap.into());
-    }
-    Ok(())
-}
-
-pub fn effective_quantizer_deltas(
-    sequence: &SequenceHeader,
-    quantization: &QuantizationParams,
-) -> Option<QuantizerDeltas> {
-    sequence.transform_quant_entropy.as_ref()?;
-    let chroma = sequence.num_planes() != 1;
-    let base_uv_dc = sequence.base_uv_dc_delta_q();
-    let base_uv_ac = sequence.base_uv_ac_delta_q();
-    Some(QuantizerDeltas {
-        y_dc: quantization.delta_q_y_dc + sequence.base_y_dc_delta_q(),
-        u_dc: if chroma {
-            quantization.delta_q_u_dc + base_uv_dc
-        } else {
-            0
-        },
-        v_dc: if chroma {
-            quantization.delta_q_v_dc + base_uv_dc
-        } else {
-            0
-        },
-        u_ac: if chroma {
-            quantization.delta_q_u_ac + base_uv_ac
-        } else {
-            0
-        },
-        v_ac: if chroma {
-            quantization.delta_q_v_ac + base_uv_ac
-        } else {
-            0
-        },
-    })
+    pub fn effective_quantizer_deltas(sequence: &SequenceHeader, q: &QuantizationParams) -> Option<QuantizerDeltas> => {
+        sequence.transform_quant_entropy.as_ref()?;
+        let c = |d| if sequence.num_planes() != 1 { d } else { 0 };
+        let (uv_dc, uv_ac) = (sequence.base_uv_dc_delta_q(), sequence.base_uv_ac_delta_q());
+        Some(QuantizerDeltas {
+            y_dc: q.delta_q_y_dc + sequence.base_y_dc_delta_q(),
+            u_dc: c(q.delta_q_u_dc + uv_dc), v_dc: c(q.delta_q_v_dc + uv_dc),
+            u_ac: c(q.delta_q_u_ac + uv_ac), v_ac: c(q.delta_q_v_ac + uv_ac),
+        })
+    };
+    fn unsupported_at(reason: &'static str, byte_offset: ByteOffset, message: &'static str, spec_section: &'static str) -> DecodeError =>
+        crate::pipeline::unsupported_with_spec(reason, Some(byte_offset), message, spec_section);
 }
 
 pub mod bawp;
@@ -2327,12 +1240,3 @@ mod global_motion_tests;
 
 #[cfg(test)]
 mod tests;
-
-fn unsupported_at(
-    reason: &'static str,
-    byte_offset: ByteOffset,
-    message: &'static str,
-    spec_section: &'static str,
-) -> DecodeError {
-    crate::pipeline::unsupported_with_spec(reason, Some(byte_offset), message, spec_section)
-}

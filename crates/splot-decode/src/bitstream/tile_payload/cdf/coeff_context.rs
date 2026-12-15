@@ -9,91 +9,53 @@ use splot_core::tables::conversion::SIG_REF_DIFF_OFFSET;
 use super::super::coeff_state::{DC_CATEGORY_SHIFT, LEVEL_INDEX_MASK, LevelGrid};
 
 const SIG_COEF_CONTEXTS_EOB: usize = 4;
-
 pub(crate) const LF_SIG_COEF_CONTEXTS_2D_UV: usize = 8;
-
 pub(crate) const SIG_OFFSETS: [[[i32; 2]; SIG_REF_DIFF_OFFSET_NUM]; 3] = SIG_REF_DIFF_OFFSET;
-
 pub(crate) const MAX_BASE_BR_RANGE: u32 = 6;
-
 pub(crate) const CHROMA_2D_PLANE_CONTEXT_OFFSET: [usize; 3] = [4, 0, 4];
 pub(crate) const LF_2D_CONTEXT_CAP_AND_OFFSET: [(usize, usize); 3] = [(8, 0), (6, 9), (4, 16)];
 pub(crate) const HF_2D_CONTEXT_OFFSET: [usize; 3] = [0, 5, 10];
+const DC_POSITIVE: u64 = 0x0202_0202_0202_0202 << DC_CATEGORY_SHIFT;
+const DC_NEGATIVE: u64 = 0x0101_0101_0101_0101 << DC_CATEGORY_SHIFT;
 
-/// Every neighbour offset `[row, col]` the `coeff_base` and `coeff_br`
-/// contexts of class index `tx_class` read.
-#[inline]
-pub fn context_offsets(tx_class: usize) -> [[usize; 2]; SIG_REF_DIFF_OFFSET_NUM] {
-    SIG_OFFSETS[tx_class_idx(tx_class)].map(|[r, c]| [r as usize, c as usize])
-}
-
-const fn tx_class_idx(tx_class: usize) -> usize {
-    if tx_class < 3 { tx_class } else { 0 }
-}
-
-/// Reads one level from the stride-padded grid kept by
-/// `TransformCoeffBlockState`; the `LEVEL_GRID_PAD` zero rows and columns
-/// below and right of the block absorb every § 8.3.2 neighbor offset, so no
-/// per-axis boundary handling is needed.
-#[inline]
-fn clamped_level_at(level: &[u8], stride: usize, row: usize, col: usize, limit: u32) -> u32 {
-    level
-        .get(row.wrapping_mul(stride).wrapping_add(col))
-        .map_or(0, |&value| u32::from(value).min(limit))
-}
-
-/// The clamped level of the neighbour `(dr, dc)` of the flat position
-/// `base`. Block positions and neighbour offsets are below the index
-/// mask, so masking never changes a valid index.
-#[inline]
-fn level_near(
-    level: &LevelGrid,
-    base: usize,
-    stride: usize,
-    dr: usize,
-    dc: usize,
-    limit: u32,
-) -> u32 {
-    let offset = dr.wrapping_mul(stride).wrapping_add(dc);
-    u32::from(level[(base & LEVEL_INDEX_MASK) + (offset & LEVEL_INDEX_MASK)]).min(limit)
-}
-
-#[inline]
-pub const fn coeff_base_eob_ctx(c: usize, bwl: u32, height: usize) -> usize {
-    let num_coeffs = match height.checked_shl(bwl) {
-        Some(v) => v,
-        None => usize::MAX,
-    };
-    if c == 0 {
-        SIG_COEF_CONTEXTS_EOB - 4
-    } else if c <= num_coeffs / 8 {
-        SIG_COEF_CONTEXTS_EOB - 3
-    } else if c <= num_coeffs / 4 {
-        SIG_COEF_CONTEXTS_EOB - 2
-    } else {
-        SIG_COEF_CONTEXTS_EOB - 1
+crate_getters! {
+    /// Neighbour offsets `[row, col]` for `coeff_base` and `coeff_br` contexts of `tx_class`.
+    pub fn context_offsets(tx_class: usize) -> [[usize; 2]; SIG_REF_DIFF_OFFSET_NUM] => SIG_OFFSETS[tx_class_idx(tx_class)].map(|[r, c]| [r as usize, c as usize]);
+    const fn tx_class_idx(tx_class: usize) -> usize => if tx_class < 3 { tx_class } else { 0 };
+    fn clamped_level_at(level: &[u8], stride: usize, row: usize, col: usize, limit: u32) -> u32 => level.get(row.wrapping_mul(stride).wrapping_add(col)).map_or(0, |&v| u32::from(v).min(limit));
+    fn level_near(level: &LevelGrid, base: usize, stride: usize, dr: usize, dc: usize, limit: u32) -> u32 => u32::from(level[(base & LEVEL_INDEX_MASK) + (dr.wrapping_mul(stride).wrapping_add(dc) & LEVEL_INDEX_MASK)]).min(limit);
+    pub const fn coeff_base_eob_ctx(c: usize, bwl: u32, height: usize) -> usize {
+        let num = match height.checked_shl(bwl) { Some(v) => v, None => usize::MAX };
+        if c == 0 { SIG_COEF_CONTEXTS_EOB - 4 } else if c <= num / 8 { SIG_COEF_CONTEXTS_EOB - 3 } else if c <= num / 4 { SIG_COEF_CONTEXTS_EOB - 2 } else { SIG_COEF_CONTEXTS_EOB - 1 }
+    }
+    pub const fn coeff_base_bob_ctx(bob: usize, seg_eob: usize) -> usize => if bob <= seg_eob >> 3 { 0 } else if bob <= seg_eob >> 2 { 1 } else { 2 };
+    fn idtx_neighbour_mag(level: &[u8], row: usize, col: usize, stride: usize, clamp: u32) -> u32 => (if col > 0 { clamped_level_at(level, stride, row, col - 1, clamp) } else { 0 }) + if row > 0 { clamped_level_at(level, stride, row - 1, col, clamp) } else { 0 };
+    pub fn coeff_base_idtx_ctx(level: &[u8], row: usize, col: usize, stride: usize) -> usize => idtx_neighbour_mag(level, row, col, stride, 3) as usize;
+    pub fn coeff_br_idtx_ctx(level: &[u8], row: usize, col: usize, stride: usize) -> usize => idtx_neighbour_mag(level, row, col, stride, MAX_BASE_BR_RANGE - 1).min(6) as usize;
+    const fn dc_votes(word: u64) -> i32 => (word & DC_POSITIVE).count_ones() as i32 - (word & DC_NEGATIVE).count_ones() as i32;
+    const fn qsign_at(qs: &[i8], row: usize, col: usize, stride: usize) -> i32 {
+        let idx = row.saturating_mul(stride).saturating_add(col);
+        if idx < qs.len() { qs[idx] as i32 } else { 0 }
     }
 }
 
-#[inline]
-pub const fn coeff_base_bob_ctx(bob: usize, seg_eob: usize) -> usize {
-    if bob <= seg_eob >> 3 {
-        0
-    } else if bob <= seg_eob >> 2 {
-        1
-    } else {
-        2
+pub_structs! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct CoeffBrContext {
+        pub row: usize, pub col: usize, pub stride: usize,
+        pub plane: usize, pub is_lf: bool, pub tx_class: usize,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct CoeffBaseContext {
+        pub row: usize, pub col: usize, pub stride: usize, pub plane: usize,
+        pub is_lf: bool, pub is_hidden: bool, pub c: usize, pub tx_class: usize,
     }
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CoeffBrContext {
-    pub row: usize,
-    pub col: usize,
-    pub stride: usize,
-    pub plane: usize,
-    pub is_lf: bool,
-    pub tx_class: usize,
+pub_enums! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum CoeffBaseSelection {
+        Ph { ctx: usize }, LfUv { ctx: usize }, Uv { ctx: usize }, Lf { ctx: usize }, Hf { ctx: usize },
+    }
 }
 
 impl CoeffBrContext {
@@ -103,8 +65,7 @@ impl CoeffBrContext {
     )]
     #[inline(always)]
     pub fn ctx(self, level: &LevelGrid) -> usize {
-        let is_dc = self.row == 0 && self.col == 0;
-        let class_idx = tx_class_idx(self.tx_class);
+        let (is_dc, class_idx) = (self.row == 0 && self.col == 0, tx_class_idx(self.tx_class));
         let mag = match class_idx {
             1 => self.neighbour_mag::<1>(level),
             2 => self.neighbour_mag::<2>(level),
@@ -119,9 +80,6 @@ impl CoeffBrContext {
             mag
         }
     }
-
-    /// Clamped neighbour sum for one class; a constant class makes every
-    /// offset a constant.
     #[expect(clippy::inline_always, reason = "measured: per-coefficient context")]
     #[inline(always)]
     fn neighbour_mag<const CLASS: usize>(self, level: &LevelGrid) -> u32 {
@@ -136,58 +94,14 @@ impl CoeffBrContext {
                 MAX_BASE_BR_RANGE - 1,
             )
         };
-        let offsets = SIG_OFFSETS[CLASS];
-        let mag = at(offsets[0]) + at(offsets[1]);
+        let off = SIG_OFFSETS[CLASS];
+        let mag = at(off[0]) + at(off[1]);
         if CLASS != 0 && self.plane > 0 {
             mag
         } else {
-            mag + at(offsets[2])
+            mag + at(off[2])
         }
     }
-}
-
-#[inline]
-fn idtx_neighbour_mag(level: &[u8], row: usize, col: usize, stride: usize, clamp: u32) -> u32 {
-    let mut mag = 0u32;
-    if col > 0 {
-        mag += clamped_level_at(level, stride, row, col - 1, clamp);
-    }
-    if row > 0 {
-        mag += clamped_level_at(level, stride, row - 1, col, clamp);
-    }
-    mag
-}
-
-#[inline]
-pub fn coeff_base_idtx_ctx(level: &[u8], row: usize, col: usize, stride: usize) -> usize {
-    idtx_neighbour_mag(level, row, col, stride, 3) as usize
-}
-
-#[inline]
-pub fn coeff_br_idtx_ctx(level: &[u8], row: usize, col: usize, stride: usize) -> usize {
-    let mag = idtx_neighbour_mag(level, row, col, stride, MAX_BASE_BR_RANGE - 1);
-    mag.min(6) as usize
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CoeffBaseSelection {
-    Ph { ctx: usize },
-    LfUv { ctx: usize },
-    Uv { ctx: usize },
-    Lf { ctx: usize },
-    Hf { ctx: usize },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CoeffBaseContext {
-    pub row: usize,
-    pub col: usize,
-    pub stride: usize,
-    pub plane: usize,
-    pub is_lf: bool,
-    pub is_hidden: bool,
-    pub c: usize,
-    pub tx_class: usize,
 }
 
 impl CoeffBaseContext {
@@ -204,7 +118,6 @@ impl CoeffBaseContext {
             _ => self.neighbour_mag::<0>(level),
         };
         let ctx = ((mag + 1) >> 1) as usize;
-
         if self.is_hidden && self.c == 0 {
             return CoeffBaseSelection::Ph { ctx: ctx.min(4) };
         }
@@ -213,8 +126,7 @@ impl CoeffBaseContext {
             let uv_ctx = if class_idx != 0 {
                 ctx2 + LF_SIG_COEF_CONTEXTS_2D_UV
             } else {
-                let plane = self.plane.min(2);
-                ctx2 + CHROMA_2D_PLANE_CONTEXT_OFFSET[plane]
+                ctx2 + CHROMA_2D_PLANE_CONTEXT_OFFSET[self.plane.min(2)]
             };
             return if self.is_lf {
                 CoeffBaseSelection::LfUv { ctx: uv_ctx }
@@ -233,29 +145,22 @@ impl CoeffBaseContext {
                 };
                 let (cap, offset) = LF_2D_CONTEXT_CAP_AND_OFFSET[bucket];
                 ctx.min(cap) + offset
+            } else if [self.row, self.col, self.row][class_idx] == 0 {
+                LF_SIG_COEF_CONTEXTS_2D + ctx.min(6)
             } else {
-                let lidx = [self.row, self.col, self.row][class_idx];
-                if lidx == 0 {
-                    LF_SIG_COEF_CONTEXTS_2D + ctx.min(6)
-                } else {
-                    LF_SIG_COEF_CONTEXTS_2D + 7 + ctx.min(4)
-                }
+                LF_SIG_COEF_CONTEXTS_2D + 7 + ctx.min(4)
             };
             return CoeffBaseSelection::Lf { ctx: lf_ctx };
         }
         let ctx2 = ctx.min(4);
         let hf_ctx = if class_idx == 0 {
-            let diagonal = self.row + self.col;
-            let bucket = usize::from(diagonal >= 6) + usize::from(diagonal >= 8);
-            ctx2 + HF_2D_CONTEXT_OFFSET[bucket]
+            let diag = self.row + self.col;
+            ctx2 + HF_2D_CONTEXT_OFFSET[usize::from(diag >= 6) + usize::from(diag >= 8)]
         } else {
             ctx2 + 15
         };
         CoeffBaseSelection::Hf { ctx: hf_ctx }
     }
-
-    /// Clamped neighbour sum for one class; a constant class makes every
-    /// offset a constant.
     #[expect(clippy::inline_always, reason = "measured: per-coefficient context")]
     #[inline(always)]
     fn neighbour_mag<const CLASS: usize>(&self, level: &LevelGrid) -> u32 {
@@ -266,20 +171,19 @@ impl CoeffBaseContext {
         let at = |[dr, dc]: [i32; 2], limit| {
             level_near(level, base, self.stride, dr as usize, dc as usize, limit)
         };
-        let offsets = SIG_OFFSETS[CLASS];
-        let mag = at(offsets[0], near_limit) + at(offsets[1], near_limit);
+        let off = SIG_OFFSETS[CLASS];
+        let mag = at(off[0], near_limit) + at(off[1], near_limit);
         if self.plane == 0 {
-            mag + at(offsets[2], far_limit) + at(offsets[3], far_limit) + at(offsets[4], far_limit)
+            mag + at(off[2], far_limit) + at(off[3], far_limit) + at(off[4], far_limit)
         } else if CLASS == 0 {
-            mag + at(offsets[2], far_limit)
+            mag + at(off[2], far_limit)
         } else {
             mag
         }
     }
 }
 
-/// The `dc_sign` context (§ 8.3.2) from the above and left context lines
-/// (see `coeff_state::DC_CATEGORY_SHIFT`) of a block at `x4, y4` of `w4` by `h4`.
+/// The `dc_sign` context (§ 8.3.2) from above and left context lines.
 #[expect(clippy::inline_always, reason = "measured: once per coded DC")]
 #[inline(always)]
 pub(crate) fn dc_sign_ctx(
@@ -290,25 +194,13 @@ pub(crate) fn dc_sign_ctx(
     w4: usize,
     h4: usize,
 ) -> usize {
-    let dc_sign = dc_sign_votes(above, x4, w4) + dc_sign_votes(left, y4, h4);
-    match dc_sign.cmp(&0) {
+    match (dc_sign_votes(above, x4, w4) + dc_sign_votes(left, y4, h4)).cmp(&0) {
         core::cmp::Ordering::Less => 1,
         core::cmp::Ordering::Greater => 2,
         core::cmp::Ordering::Equal => 0,
     }
 }
 
-/// `dcCategory` 2 and 1 of a context-line byte are its high and low
-/// category bit, so a run's net sign is the difference of two popcounts.
-const DC_POSITIVE: u64 = 0x0202_0202_0202_0202 << DC_CATEGORY_SHIFT;
-const DC_NEGATIVE: u64 = 0x0101_0101_0101_0101 << DC_CATEGORY_SHIFT;
-
-const fn dc_votes(word: u64) -> i32 {
-    (word & DC_POSITIVE).count_ones() as i32 - (word & DC_NEGATIVE).count_ones() as i32
-}
-
-/// Net sign of the DC categories of the `len` context-line bytes from
-/// `start`, clamped to the line.
 #[expect(clippy::inline_always, reason = "measured: twice per coded DC")]
 #[inline(always)]
 fn dc_sign_votes(line: &[u8], start: usize, len: usize) -> i32 {
@@ -319,10 +211,7 @@ fn dc_sign_votes(line: &[u8], start: usize, len: usize) -> i32 {
     {
         return dc_votes(u64::from_le_bytes(*bytes) & (u64::MAX >> (64 - 8 * len)));
     }
-    run.iter()
-        .take(len)
-        .map(|&byte| dc_votes(u64::from(byte)))
-        .sum()
+    run.iter().take(len).map(|&b| dc_votes(u64::from(b))).sum()
 }
 
 #[inline]
@@ -333,25 +222,19 @@ pub const fn idtx_sign_ctx(
     col: usize,
     stride: usize,
 ) -> usize {
-    let mut signc: i32 = 0;
-    if col > 0 {
-        let idx = row.saturating_mul(stride).saturating_add(col - 1);
-        if idx < quant_sign.len() {
-            signc += quant_sign[idx] as i32;
-        }
-    }
-    if row > 0 {
-        let idx = (row - 1).saturating_mul(stride).saturating_add(col);
-        if idx < quant_sign.len() {
-            signc += quant_sign[idx] as i32;
-        }
-    }
-    if col > 0 && row > 0 {
-        let idx = (row - 1).saturating_mul(stride).saturating_add(col - 1);
-        if idx < quant_sign.len() {
-            signc += quant_sign[idx] as i32;
-        }
-    }
+    let signc = (if col > 0 {
+        qsign_at(quant_sign, row, col - 1, stride)
+    } else {
+        0
+    }) + (if row > 0 {
+        qsign_at(quant_sign, row - 1, col, stride)
+    } else {
+        0
+    }) + if col > 0 && row > 0 {
+        qsign_at(quant_sign, row - 1, col - 1, stride)
+    } else {
+        0
+    };
     let mut ctx: usize = if signc > 2 {
         5
     } else if signc < -2 {
@@ -364,8 +247,7 @@ pub const fn idtx_sign_ctx(
         0
     };
     let lidx = row.saturating_mul(stride).saturating_add(col);
-    let level_val = if lidx < level.len() { level[lidx] } else { 0 };
-    if level_val > COEFF_BASE_RANGE as u8 && ctx != 0 {
+    if lidx < level.len() && level[lidx] > COEFF_BASE_RANGE as u8 && ctx != 0 {
         ctx += 2;
     }
     ctx

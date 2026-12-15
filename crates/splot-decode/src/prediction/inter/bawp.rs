@@ -15,129 +15,21 @@ use super::{BawpSyntax, MotionVector, PlacedInterBlock};
 use crate::Result;
 
 const SHIFT: u32 = 8;
-
 const MAX_TEMPLATE_EXTENT: usize = 16;
 
-pub const fn to_fullmv(mv: i32) -> i32 {
-    (mv + 3 + if mv >= 0 { 1 } else { 0 }) >> 3
+macro_rules! bw {
+    () => {};
+    ($(#[$m:meta])* $vis:vis const fn $n:ident ($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => { $(#[$m])* $vis const fn $n ($($a)*) -> $t { $b } bw! { $($r)* } };
+    ($(#[$m:meta])* $vis:vis fn $n:ident $([$($g:tt)*])? ($($a:tt)*) -> $t:ty => $b:block; $($r:tt)*) => { $(#[$m])* $vis fn $n $(<$($g)*>)? ($($a)*) -> $t $b bw! { $($r)* } };
+    ($(#[$m:meta])* $vis:vis fn $n:ident $([$($g:tt)*])? ($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => { $(#[$m])* $vis fn $n $(<$($g)*>)? ($($a)*) -> $t { $b } bw! { $($r)* } };
 }
 
-pub(super) fn bawp_reference_luma_rows(luma_y: usize, luma_h: usize, mv_row: i32) -> u32 {
-    let top = (luma_y as i64) + i64::from(to_fullmv(mv_row));
-    let extent = luma_h.min(MAX_TEMPLATE_EXTENT) as i64;
-    top.saturating_add(extent).clamp(0, i64::from(u32::MAX)) as u32
-}
-
-#[derive(Default)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
-struct TemplateStats {
-    sum_x: i32,
-    sum_y: i32,
-    sum_xx: i32,
-    sum_xy: i32,
-    count: i32,
-}
-
-impl TemplateStats {
-    fn implicit_alpha(&self) -> i16 {
-        let mut alpha = 1i16 << SHIFT;
-        if self.count > 0 {
-            let nor = self.sum_xy - self.sum_x * self.sum_y / self.count;
-            let der = self.sum_xx - self.sum_x * self.sum_x / self.count;
-            if der != 0 && nor != 0 {
-                alpha = splot_recon::math::resolve_division(nor, der, SHIFT as u8);
-                if alpha == 0 {
-                    alpha = 1 << SHIFT;
-                }
-            }
-        }
-        alpha
-    }
-
-    fn beta(&self, alpha: i16) -> i32 {
-        if self.count > 0 {
-            ((self.sum_y << SHIFT) - self.sum_x * i32::from(alpha)) / self.count
-        } else {
-            -(1 << (SHIFT - 1))
-        }
-    }
-}
-
-#[derive(Default)]
-struct TemplatePairs {
-    above: [[u16; 16]; 2],
-    left: [[u16; 16]; 2],
-    up: (usize, usize),
-    count: i32,
-}
-
-impl TemplatePairs {
-    #[inline]
-    fn add_above<T: ReconSample>(
-        &mut self,
-        (len, num): (usize, usize),
-        [reference, current]: [&[T]; 2],
-    ) -> Option<()> {
-        let step = len.checked_div(num).filter(|&step| step > 0 && len <= 16)?;
-        for (lanes, row) in self.above.iter_mut().zip([reference, current]) {
-            if let Some(row) = T::u8_slice(row).and_then(<[u8]>::first_chunk::<16>) {
-                *lanes = row.map(u16::from);
-            } else if let Some(row) = T::u16_slice(row).and_then(<[u16]>::first_chunk::<16>) {
-                *lanes = *row;
-            } else {
-                let row = row.get(..len)?;
-                lanes
-                    .iter_mut()
-                    .zip(row)
-                    .for_each(|(lane, sample)| *lane = sample.to_u16());
-            }
-        }
-        self.up = (len, step);
-        self.count = self.count.checked_add(i32::try_from(num).ok()?)?;
-        Some(())
-    }
-
-    fn add_left(
-        &mut self,
-        (len, num): (usize, usize),
-        mut pair: impl FnMut(usize) -> Option<(u16, u16)>,
-    ) -> Option<()> {
-        let step = len.checked_div(num).filter(|&step| step > 0)?;
-        let [reference, current] = &mut self.left;
-        for k in 0..num.min(16) {
-            (reference[k], current[k]) = pair((step >> 1) + k * step)?;
-        }
-        self.count = self.count.checked_add(i32::try_from(num).ok()?)?;
-        Some(())
-    }
-
-    #[inline]
-    fn stats(&self, backend: SimdBackend) -> TemplateStats {
-        const LANE: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let (len, step) = self.up;
-        splot_core::with_simd!(backend, simd => {
-            let lane = u16x16::load_array(simd, LANE);
-            let keep = lane.simd_lt(u16x16::splat(simd, len as u16))
-                & (lane & u16x16::splat(simd, step.wrapping_sub(1) as u16))
-                    .simd_eq(u16x16::splat(simd, (step >> 1) as u16));
-            let zero = u16x16::splat(simd, 0);
-            let above = self.above.map(|lanes| keep.select(u16x16::load_array(simd, lanes), zero));
-            let left = self.left.map(|lanes| u16x16::load_array(simd, lanes));
-            let (x, y) = ([above[0], left[0]], [above[1], left[1]]);
-            let products = |a: [u16x16<_>; 2], b: [u16x16<_>; 2]| {
-                let upper = simd.pairwise_dot_product_i16x16(a[0].bitcast(), b[0].bitcast());
-                let left = simd.pairwise_dot_product_i16x16(a[1].bitcast(), b[1].bitcast());
-                (upper + left).reduce_sum()
-            };
-            TemplateStats {
-                sum_x: i32::from((x[0] + x[1]).reduce_sum()),
-                sum_y: i32::from((y[0] + y[1]).reduce_sum()),
-                sum_xx: products(x, x),
-                sum_xy: products(x, y),
-                count: self.count,
-            }
-        })
-    }
+pub_structs! {
+    #[derive(Default)]
+    #[cfg_attr(test, derive(Debug, PartialEq))]
+    struct TemplateStats { sum_x: i32, sum_y: i32, sum_xx: i32, sum_xy: i32, count: i32 }
+    #[derive(Default)]
+    struct TemplatePairs { above: [[u16; 16]; 2], left: [[u16; 16]; 2], up: (usize, usize), count: i32 }
 }
 
 struct CurrentTemplate<'a, T> {
@@ -148,370 +40,182 @@ struct CurrentTemplate<'a, T> {
     last_row: usize,
 }
 
-impl<'a, T: ReconSample> CurrentTemplate<'a, T> {
-    fn new(
-        plane: &'a CurrentFramePlane<T>,
-        (x, y): (usize, usize),
-        (width, height, num_up, num_left): (usize, usize, usize, usize),
-    ) -> Result<Option<Self>> {
-        let storage = plane.storage_size();
-        let up = usize::from(num_up > 0);
-        let (Some(top), Some(stored_cols), Some(stored_rows)) = (
-            y.checked_sub(up),
-            storage.width().checked_sub(x),
-            storage.height().checked_sub(y),
-        ) else {
-            return Ok(None);
+impl TemplateStats {
+    bw! {
+        fn implicit_alpha(&self) -> i16 => {
+            let mut alpha = 1i16 << SHIFT;
+            if self.count > 0 {
+                let (nor, der) = (self.sum_xy - self.sum_x * self.sum_y / self.count, self.sum_xx - self.sum_x * self.sum_x / self.count);
+                if der != 0 && nor != 0 {
+                    alpha = splot_recon::math::resolve_division(nor, der, SHIFT as u8);
+                    if alpha == 0 { alpha = 1 << SHIFT; }
+                }
+            }
+            alpha
         };
-        let (Some(last_col), Some(last_row)) = (
-            width.min(stored_cols).checked_sub(1),
-            height.min(stored_rows).checked_sub(1),
-        ) else {
-            return Ok(None);
-        };
-        if num_left > 0 && x == 0 {
-            return Ok(None);
-        }
-        let (stride, rows) = (plane.stride_samples(), plane.rows(top, y + last_row + 1)?);
-        Ok(Some(Self {
-            above: rows.get(x..).unwrap_or_default(),
-            left: rows
-                .get((up * stride + x).saturating_sub(1)..)
-                .unwrap_or_default(),
-            stride,
-            last_col,
-            last_row,
-        }))
+        fn beta(&self, alpha: i16) -> i32 => if self.count > 0 { ((self.sum_y << SHIFT) - self.sum_x * i32::from(alpha)) / self.count } else { -(1 << (SHIFT - 1)) };
     }
+}
 
-    fn above_row<'b>(&'b self, len: usize, padded: &'b mut [T; 16]) -> Option<&'b [T]> {
-        if self.last_col + 1 >= len {
-            return self.above.get(..len).map(|_| self.above);
-        }
-        let stored = self.above.get(..=self.last_col)?;
-        let (head, tail) = padded.get_mut(..len)?.split_at_mut(stored.len());
-        head.copy_from_slice(stored); // splot-copy-ok: template row padded past the frame edge
-        tail.fill(*stored.last()?);
-        Some(padded)
+impl TemplatePairs {
+    bw! {
+        #[inline]
+        fn add_above[T: ReconSample](&mut self, (len, num): (usize, usize), [reference, current]: [&[T]; 2]) -> Option<()> => {
+            let step = len.checked_div(num).filter(|&s| s > 0 && len <= 16)?;
+            for (lanes, row) in self.above.iter_mut().zip([reference, current]) {
+                if let Some(r) = T::u8_slice(row).and_then(<[u8]>::first_chunk::<16>) { *lanes = r.map(u16::from); }
+                else if let Some(r) = T::u16_slice(row).and_then(<[u16]>::first_chunk::<16>) { *lanes = *r; }
+                else { lanes.iter_mut().zip(row.get(..len)?).for_each(|(l, s)| *l = s.to_u16()); }
+            }
+            self.up = (len, step);
+            self.count = self.count.checked_add(i32::try_from(num).ok()?)?;
+            Some(())
+        };
+        fn add_left(&mut self, (len, num): (usize, usize), mut pair: impl FnMut(usize) -> Option<(u16, u16)>) -> Option<()> => {
+            let step = len.checked_div(num).filter(|&s| s > 0)?;
+            let [r, c] = &mut self.left;
+            for k in 0..num.min(16) { (r[k], c[k]) = pair((step >> 1) + k * step)?; }
+            self.count = self.count.checked_add(i32::try_from(num).ok()?)?;
+            Some(())
+        };
+        #[inline]
+        fn stats(&self, backend: SimdBackend) -> TemplateStats => {
+            const LANE: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+            let (len, step) = self.up;
+            splot_core::with_simd!(backend, simd => {
+                let lane = u16x16::load_array(simd, LANE);
+                let keep = lane.simd_lt(u16x16::splat(simd, len as u16))
+                    & (lane & u16x16::splat(simd, step.wrapping_sub(1) as u16)).simd_eq(u16x16::splat(simd, (step >> 1) as u16));
+                let zero = u16x16::splat(simd, 0);
+                let above = self.above.map(|l| keep.select(u16x16::load_array(simd, l), zero));
+                let left = self.left.map(|l| u16x16::load_array(simd, l));
+                let (x, y) = ([above[0], left[0]], [above[1], left[1]]);
+                let prod = |a: [u16x16<_>; 2], b: [u16x16<_>; 2]| {
+                    (simd.pairwise_dot_product_i16x16(a[0].bitcast(), b[0].bitcast()) + simd.pairwise_dot_product_i16x16(a[1].bitcast(), b[1].bitcast())).reduce_sum()
+                };
+                TemplateStats { sum_x: i32::from((x[0] + x[1]).reduce_sum()), sum_y: i32::from((y[0] + y[1]).reduce_sum()), sum_xx: prod(x, x), sum_xy: prod(x, y), count: self.count }
+            })
+        };
     }
+}
+
+impl<'a, T: ReconSample> CurrentTemplate<'a, T> {
+    bw! {
+        fn new(plane: &'a CurrentFramePlane<T>, (x, y): (usize, usize), (w, h, num_up, num_left): (usize, usize, usize, usize)) -> Result<Option<Self>> => {
+            let (st, up) = (plane.storage_size(), usize::from(num_up > 0));
+            let (Some(top), Some(sc), Some(sr)) = (y.checked_sub(up), st.width().checked_sub(x), st.height().checked_sub(y)) else { return Ok(None); };
+            let (Some(last_col), Some(last_row)) = (w.min(sc).checked_sub(1), h.min(sr).checked_sub(1)) else { return Ok(None); };
+            if num_left > 0 && x == 0 { return Ok(None); }
+            let (stride, rows) = (plane.stride_samples(), plane.rows(top, y + last_row + 1)?);
+            Ok(Some(Self { above: rows.get(x..).unwrap_or_default(), left: rows.get((up * stride + x).saturating_sub(1)..).unwrap_or_default(), stride, last_col, last_row }))
+        };
+        fn above_row['b](&'b self, len: usize, padded: &'b mut [T; 16]) -> Option<&'b [T]> => {
+            if self.last_col + 1 >= len { return self.above.get(..len).map(|_| self.above); }
+            let stored = self.above.get(..=self.last_col)?;
+            let (head, tail) = padded.get_mut(..len)?.split_at_mut(stored.len());
+            head.copy_from_slice(stored); // splot-copy-ok: template row padded past the frame edge
+            tail.fill(*stored.last()?);
+            Some(padded)
+        };
+        #[inline]
+        fn left(&self, i: usize) -> Option<u16> => Some(self.left.get(i.min(self.last_row) * self.stride)?.to_u16());
+    }
+}
+
+bw! {
+    /// Rounds a 1/8-pel MV component to full-pel.
+    pub const fn to_fullmv(mv: i32) -> i32 => (mv + 3 + if mv >= 0 { 1 } else { 0 }) >> 3;
+    pub(super) fn bawp_reference_luma_rows(luma_y: usize, luma_h: usize, mv_row: i32) -> u32 => {
+        ((luma_y as i64) + i64::from(to_fullmv(mv_row))).saturating_add(luma_h.min(MAX_TEMPLATE_EXTENT) as i64).clamp(0, i64::from(u32::MAX)) as u32
+    };
 
     #[inline]
-    fn left(&self, i: usize) -> Option<u16> {
-        Some(self.left.get(i.min(self.last_row) * self.stride)?.to_u16())
-    }
-}
+    fn collect_template_stats[T: ReconSample](backend: SimdBackend, current: &CurrentTemplate<'_, T>, (w, h, num_up, num_left): (usize, usize, usize, usize), above_ref: &[T], mut left_ref: impl FnMut(usize) -> Option<u16>) -> Option<TemplateStats> => {
+        let mut pairs = TemplatePairs::default();
+        if num_up > 0 {
+            let mut padded = [T::default(); 16];
+            let above = current.above_row(w, &mut padded)?;
+            above_ref.get(..w)?;
+            pairs.add_above((w, num_up), [above_ref, above])?;
+        }
+        if num_left > 0 { pairs.add_left((h, num_left), |i| Some((left_ref(i)?, current.left(i)?)))?; }
+        Some(pairs.stats(backend))
+    };
 
-#[inline]
-fn collect_template_stats<T: ReconSample>(
-    backend: SimdBackend,
-    current: &CurrentTemplate<'_, T>,
-    (width, height, num_up, num_left): (usize, usize, usize, usize),
-    above_ref: &[T],
-    mut left_ref: impl FnMut(usize) -> Option<u16>,
-) -> Option<TemplateStats> {
-    let mut pairs = TemplatePairs::default();
-    if num_up > 0 {
+    pub(crate) fn apply_bawp[T: ReconSample](backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, reference: ReferenceSamples<'_, T>, placed: &PlacedInterBlock, bawp: BawpSyntax, mv: MotionVector, tile_offset: ByteOffset) -> Result<()> => {
+        let mut luma_alpha = 1i16 << SHIFT;
+        for (plane, sx, sy) in super::mc::mc_planes(workspace.info().pixel_format()) {
+            if plane != PlaneId::Y && !bawp.chroma { break; }
+            luma_alpha = apply_bawp_plane(backend, workspace, reference, placed, (bawp, mv, luma_alpha), (plane, sx, sy), tile_offset)?;
+        }
+        Ok(())
+    };
+
+    pub(crate) fn apply_intrabc_morph_pred[T: ReconSample](backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, target: PlaneRect, (avail_up, avail_left): (bool, bool), mv: MotionVector) -> Result<()> => {
+        let (Some(ry), Some(rx)) = (fullpel_ref_pos(target.y(), to_fullmv(mv.row)), fullpel_ref_pos(target.x(), to_fullmv(mv.col))) else { return Ok(()); };
+        if rx < 1 || ry < 1 { return Ok(()); }
+        let plane = workspace.plane(PlaneId::Y)?;
+        let [Ok(pw), Ok(ph), Ok(bw), Ok(bh)] = [plane.storage_size().width(), plane.storage_size().height(), target.width(), target.height()].map(i32::try_from) else { return Ok(()); };
+        let (Some(rr), Some(rb)) = (rx.checked_add(bw), ry.checked_add(bh)) else { return Ok(()); };
+        if rr > pw || rb > ph { return Ok(()); }
+        let dims @ (w, h, _, _) = bawp_template_counts(target.width(), target.height(), true, avail_up, avail_left);
+        if morph_dimensions_size(w, h).is_none() { return Ok(()); }
+        let Some(current) = CurrentTemplate::new(plane, (target.x(), target.y()), dims)? else { return Ok(()); };
+        let (Ok(rx), Ok(ry)) = (usize::try_from(rx), usize::try_from(ry)) else { return Ok(()); };
+        let Some(reference) = CurrentTemplate::new(plane, (rx, ry), dims).ok().flatten() else { return Ok(()); };
         let mut padded = [T::default(); 16];
-        let above = current.above_row(width, &mut padded)?;
-        above_ref.get(..width)?;
-        pairs.add_above((width, num_up), [above_ref, above])?;
-    }
-    if num_left > 0 {
-        pairs.add_left((height, num_left), |i| {
-            Some((left_ref(i)?, current.left(i)?))
-        })?;
-    }
-    Some(pairs.stats(backend))
-}
-
-pub(crate) fn apply_bawp<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    reference: ReferenceSamples<'_, T>,
-    placed: &PlacedInterBlock,
-    bawp: BawpSyntax,
-    mv: MotionVector,
-    tile_offset: ByteOffset,
-) -> Result<()> {
-    let mut luma_alpha = 1i16 << SHIFT;
-    for (plane, sub_x, sub_y) in super::mc::mc_planes(workspace.info().pixel_format()) {
-        if plane != PlaneId::Y && !bawp.chroma {
-            break;
-        }
-        luma_alpha = apply_bawp_plane(
-            backend,
-            workspace,
-            reference,
-            placed,
-            bawp,
-            mv,
-            plane,
-            sub_x,
-            sub_y,
-            luma_alpha,
-            tile_offset,
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn apply_intrabc_morph_pred<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    target: PlaneRect,
-    (avail_up, avail_left): (bool, bool),
-    mv: MotionVector,
-) -> Result<()> {
-    let dy = to_fullmv(mv.row);
-    let dx = to_fullmv(mv.col);
-    let Some(ref_y) = fullpel_ref_pos(target.y(), dy) else {
-        return Ok(());
-    };
-    let Some(ref_x) = fullpel_ref_pos(target.x(), dx) else {
-        return Ok(());
-    };
-    if ref_x < 1 || ref_y < 1 {
-        return Ok(());
-    }
-
-    let plane = workspace.plane(PlaneId::Y)?;
-    let Some(plane_width) = i32::try_from(plane.storage_size().width()).ok() else {
-        return Ok(());
-    };
-    let Some(plane_height) = i32::try_from(plane.storage_size().height()).ok() else {
-        return Ok(());
-    };
-    let Some(bw) = i32::try_from(target.width()).ok() else {
-        return Ok(());
-    };
-    let Some(bh) = i32::try_from(target.height()).ok() else {
-        return Ok(());
-    };
-    let Some(ref_right) = ref_x.checked_add(bw) else {
-        return Ok(());
-    };
-    let Some(ref_bottom) = ref_y.checked_add(bh) else {
-        return Ok(());
-    };
-    if ref_right > plane_width || ref_bottom > plane_height {
-        return Ok(());
-    }
-
-    let (width, height, num_up, num_left) =
-        bawp_template_counts(target.width(), target.height(), true, avail_up, avail_left);
-    let dims = (width, height, num_up, num_left);
-    if morph_dimensions_size(width, height).is_none() {
-        return Ok(());
-    }
-    let plane = workspace.plane(PlaneId::Y)?;
-    let Some(current) = CurrentTemplate::new(plane, (target.x(), target.y()), dims)? else {
-        return Ok(());
-    };
-    let (Ok(ref_x), Ok(ref_y)) = (usize::try_from(ref_x), usize::try_from(ref_y)) else {
-        return Ok(());
-    };
-    let Some(reference) = CurrentTemplate::new(plane, (ref_x, ref_y), dims)
-        .ok()
-        .flatten()
-    else {
-        return Ok(());
-    };
-    let mut padded = [T::default(); 16];
-    let above = reference.above_row(width, &mut padded).unwrap_or_default();
-    let Some(stats) = collect_template_stats(backend, &current, dims, above, |i| reference.left(i))
-    else {
-        return Ok(());
+        let above = reference.above_row(w, &mut padded).unwrap_or_default();
+        let Some(stats) = collect_template_stats(backend, &current, dims, above, |i| reference.left(i)) else { return Ok(()); };
+        let alpha = stats.implicit_alpha();
+        workspace.apply_bawp_rect_with(backend, PlaneId::Y, target, alpha, stats.beta(alpha))?;
+        Ok(())
     };
 
-    let alpha = stats.implicit_alpha();
-    let beta = stats.beta(alpha);
-
-    workspace.apply_bawp_rect_with(backend, PlaneId::Y, target, alpha, beta)?;
-    Ok(())
-}
-
-#[expect(clippy::too_many_arguments)]
-fn apply_bawp_plane<T: ReconSample>(
-    backend: SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<T>,
-    reference: ReferenceSamples<'_, T>,
-    placed: &PlacedInterBlock,
-    bawp: BawpSyntax,
-    mv: MotionVector,
-    plane: PlaneId,
-    sub_x: u32,
-    sub_y: u32,
-    luma_alpha: i16,
-    tile_offset: ByteOffset,
-) -> Result<i16> {
-    let plane_x = placed.luma_x() >> sub_x;
-    let plane_y = placed.luma_y() >> sub_y;
-    let plane_w = placed.luma_w() >> sub_x;
-    let plane_h = placed.luma_h() >> sub_y;
-    let last_row = (bawp_reference_luma_rows(placed.luma_y(), placed.luma_h(), mv.row) >> sub_y)
-        .saturating_sub(1) as i32;
-    let ref_samples = reference.plane_view(plane, last_row, tile_offset)?;
-    let (ref_width, ref_height) = (ref_samples.width(), ref_samples.height());
-    let dy = to_fullmv(mv.row);
-    let dx = to_fullmv(mv.col);
-    let Some(ref_y) = fullpel_ref_pos(placed.luma_y(), dy).map(|y| y >> sub_y) else {
-        return Ok(luma_alpha);
-    };
-    let Some(ref_x) = fullpel_ref_pos(placed.luma_x(), dx).map(|x| x >> sub_x) else {
-        return Ok(luma_alpha);
-    };
-    let Some(plane_width) = i32::try_from(ref_width).ok() else {
-        return Ok(luma_alpha);
-    };
-    let Some(plane_height) = i32::try_from(ref_height).ok() else {
-        return Ok(luma_alpha);
-    };
-    let Some(plane_x_i32) = i32::try_from(plane_x).ok() else {
-        return Ok(luma_alpha);
-    };
-    let Some(plane_y_i32) = i32::try_from(plane_y).ok() else {
-        return Ok(luma_alpha);
-    };
-    let Some(plane_w_i32) = i32::try_from(plane_w).ok() else {
-        return Ok(luma_alpha);
-    };
-    let Some(plane_h_i32) = i32::try_from(plane_h).ok() else {
-        return Ok(luma_alpha);
-    };
-    let (bw, bh) = (
-        plane_w_i32.min(plane_width - plane_x_i32),
-        plane_h_i32.min(plane_height - plane_y_i32),
-    );
-    if bw <= 0 || bh <= 0 {
-        return Ok(luma_alpha);
-    }
-    let Some(ref_right) = ref_x.checked_add(bw) else {
-        return Ok(luma_alpha);
-    };
-    let Some(ref_bottom) = ref_y.checked_add(bh) else {
-        return Ok(luma_alpha);
-    };
-    if ref_x < 1 || ref_y < 1 || ref_right > plane_width || ref_bottom > plane_height {
-        return Ok(luma_alpha);
-    }
-
-    if !plane_w.is_power_of_two() || !plane_h.is_power_of_two() {
-        return Ok(luma_alpha);
-    }
-    let Some(width_for_counts) = usize::try_from(bw).ok() else {
-        return Ok(luma_alpha);
-    };
-    let Some(height_for_counts) = usize::try_from(bh).ok() else {
-        return Ok(luma_alpha);
-    };
-    let (width, height, num_up, num_left) = bawp_template_counts(
-        width_for_counts,
-        height_for_counts,
-        plane == PlaneId::Y,
-        bawp.avail_up,
-        bawp.avail_left,
-    );
-    let dims = (width, height, num_up, num_left);
-    if morph_dimensions_size(width, height).is_none() {
-        return Ok(luma_alpha);
-    }
-    let Some(current) = CurrentTemplate::new(workspace.plane(plane)?, (plane_x, plane_y), dims)?
-    else {
-        return Ok(luma_alpha);
-    };
-    let (Ok(ref_x), Ok(ref_y)) = (usize::try_from(ref_x), usize::try_from(ref_y)) else {
-        return Ok(luma_alpha);
-    };
-    let above_row = ref_samples.row(ref_y - 1).get(ref_x..).unwrap_or_default();
-    let Some(stats) = collect_template_stats(backend, &current, dims, above_row, |i| {
-        Some(ref_samples.sample(ref_y + i, ref_x - 1) as u16)
-    }) else {
-        return Ok(luma_alpha);
+    fn apply_bawp_plane[T: ReconSample](backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, reference: ReferenceSamples<'_, T>, placed: &PlacedInterBlock, (bawp, mv, luma_alpha): (BawpSyntax, MotionVector, i16), (plane, sx, sy): (PlaneId, u32, u32), tile_offset: ByteOffset) -> Result<i16> => {
+        let (px, py, pw, ph) = (placed.luma_x() >> sx, placed.luma_y() >> sy, placed.luma_w() >> sx, placed.luma_h() >> sy);
+        let last_row = (bawp_reference_luma_rows(placed.luma_y(), placed.luma_h(), mv.row) >> sy).saturating_sub(1) as i32;
+        let ref_samples = reference.plane_view(plane, last_row, tile_offset)?;
+        let (Some(ry), Some(rx)) = (fullpel_ref_pos(placed.luma_y(), to_fullmv(mv.row)).map(|y| y >> sy), fullpel_ref_pos(placed.luma_x(), to_fullmv(mv.col)).map(|x| x >> sx)) else { return Ok(luma_alpha); };
+        let [Ok(rw), Ok(rh), Ok(pxi), Ok(pyi), Ok(pwi), Ok(phi)] = [ref_samples.width(), ref_samples.height(), px, py, pw, ph].map(i32::try_from) else { return Ok(luma_alpha); };
+        let (bw, bh) = (pwi.min(rw - pxi), phi.min(rh - pyi));
+        if bw <= 0 || bh <= 0 || !pw.is_power_of_two() || !ph.is_power_of_two() { return Ok(luma_alpha); }
+        let (Some(rr), Some(rb)) = (rx.checked_add(bw), ry.checked_add(bh)) else { return Ok(luma_alpha); };
+        if rx < 1 || ry < 1 || rr > rw || rb > rh { return Ok(luma_alpha); }
+        let (Ok(wfc), Ok(hfc), Ok(rx), Ok(ry)) = (usize::try_from(bw), usize::try_from(bh), usize::try_from(rx), usize::try_from(ry)) else { return Ok(luma_alpha); };
+        let dims @ (w, h, _, _) = bawp_template_counts(wfc, hfc, plane == PlaneId::Y, bawp.avail_up, bawp.avail_left);
+        if morph_dimensions_size(w, h).is_none() { return Ok(luma_alpha); }
+        let Some(current) = CurrentTemplate::new(workspace.plane(plane)?, (px, py), dims)? else { return Ok(luma_alpha); };
+        let above = ref_samples.row(ry - 1).get(rx..).unwrap_or_default();
+        let Some(stats) = collect_template_stats(backend, &current, dims, above, |i| Some(ref_samples.sample(ry + i, rx - 1) as u16)) else { return Ok(luma_alpha); };
+        let alpha = if plane != PlaneId::Y {
+            if stats.count == 0 { 1 << SHIFT } else { luma_alpha }
+        } else if bawp.explicit {
+            let s = i16::from(bawp.list_index) + 1 + i16::from(bawp.ref_dist_gt4);
+            256 + 16 * if bawp.explicit_scale_positive { s } else { -s }
+        } else { stats.implicit_alpha() };
+        workspace.apply_bawp_rect_with(backend, plane, PlaneRect::new(px, py, pw, ph)?, alpha, stats.beta(alpha))?;
+        Ok(if plane == PlaneId::Y { alpha } else { luma_alpha })
     };
 
-    let alpha = if plane != PlaneId::Y {
-        if stats.count == 0 {
-            1 << SHIFT
-        } else {
-            luma_alpha
-        }
-    } else if bawp.explicit {
-        let mut scale = i16::from(bawp.list_index) + 1;
-        if bawp.ref_dist_gt4 {
-            scale += 1;
-        }
-        if !bawp.explicit_scale_positive {
-            scale = -scale;
-        }
-        256 + 16 * scale
-    } else {
-        stats.implicit_alpha()
+    fn morph_dimensions_size(w: usize, h: usize) -> Option<IntraRectBlockSize> => {
+        (w.is_power_of_two() && h.is_power_of_two()).then(|| IntraRectBlockSize::new(u8::try_from(w.trailing_zeros()).ok()?, u8::try_from(h.trailing_zeros()).ok()?).ok()).flatten()
     };
-    let beta = stats.beta(alpha);
-
-    workspace.apply_bawp_rect_with(
-        backend,
-        plane,
-        PlaneRect::new(plane_x, plane_y, plane_w, plane_h)?,
-        alpha,
-        beta,
-    )?;
-    Ok(if plane == PlaneId::Y {
-        alpha
-    } else {
-        luma_alpha
-    })
-}
-
-fn morph_dimensions_size(width: usize, height: usize) -> Option<IntraRectBlockSize> {
-    if !width.is_power_of_two() || !height.is_power_of_two() {
-        return None;
-    }
-    IntraRectBlockSize::new(
-        u8::try_from(width.trailing_zeros()).ok()?,
-        u8::try_from(height.trailing_zeros()).ok()?,
-    )
-    .ok()
-}
-
-fn fullpel_ref_pos(origin: usize, delta: i32) -> Option<i32> {
-    i32::try_from(origin)
-        .ok()
-        .and_then(|origin| origin.checked_add(delta))
-}
-
-fn bawp_template_counts(
-    bw: usize,
-    bh: usize,
-    luma: bool,
-    avail_up: bool,
-    avail_left: bool,
-) -> (usize, usize, usize, usize) {
-    let cap = if luma { 16 } else { 8 };
-    let bw2 = cap.min(bw);
-    let bh2 = cap.min(bh);
-    let width = if bw2 == 12 { 8 } else { bw2 };
-    let height = if bh2 == 12 { 8 } else { bh2 };
-    let (num_up, num_left) = if avail_up && avail_left {
-        if width == 16 && height == 16 {
-            (16, 16)
-        } else if width > 4 && height > 4 {
-            (8, 8)
-        } else if width < 16 && height < 16 {
-            (4, 4)
-        } else if width == 16 {
-            (16, 0)
-        } else {
-            (0, 16)
-        }
-    } else if avail_up {
-        (width, 0)
-    } else if avail_left {
-        (0, height)
-    } else {
-        (0, 0)
+    fn fullpel_ref_pos(origin: usize, delta: i32) -> Option<i32> => i32::try_from(origin).ok()?.checked_add(delta);
+    fn bawp_template_counts(bw: usize, bh: usize, luma: bool, avail_up: bool, avail_left: bool) -> (usize, usize, usize, usize) => {
+        let cap = if luma { 16 } else { 8 };
+        let (w, h) = (match cap.min(bw) { 12 => 8, v => v }, match cap.min(bh) { 12 => 8, v => v });
+        let (nu, nl) = match (avail_up, avail_left) {
+            (true, true) if w == 16 && h == 16 => (16, 16),
+            (true, true) if w > 4 && h > 4 => (8, 8),
+            (true, true) if w < 16 && h < 16 => (4, 4),
+            (true, true) if w == 16 => (16, 0),
+            (true, true) => (0, 16),
+            (true, false) => (w, 0),
+            (false, true) => (0, h),
+            (false, false) => (0, 0),
+        };
+        (w, h, nu, nl)
     };
-    (width, height, num_up, num_left)
 }
 
 #[cfg(test)]

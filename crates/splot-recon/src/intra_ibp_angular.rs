@@ -3,13 +3,14 @@
 
 //! AV2 §7.13.2.9 Intra Bilateral Prediction (IBP) angular blend.
 
+use crate::error::ovf;
 use crate::intra::IntraRectBlockSize;
 use crate::intra_dc_math::{DIV_LUT_BITS, IntraLaneSample, resolve_divisor_32, round2_u32};
 use crate::intra_directional_angle::{
     DR_INTRA_DERIVATIVE, ZONE_1_MAX, ZONE_3_INDEX_BASE, ZONE_3_MIN,
 };
 use crate::intra_ibp_dc::blend_ibp_lanes;
-use crate::{ReconError, ReconSample, Result};
+use crate::{ReconSample, Result};
 use fearless_simd::{Simd, SimdBase, u16x16};
 use splot_core::simd::SimdBackend;
 use std::sync::OnceLock;
@@ -63,9 +64,7 @@ static IBP_WEIGHT_TABLES: [OnceLock<[IbpWeights; 2]>; ZONE_1_MAX as usize + 1] =
 fn ibp_weight_table(p_angle: u16) -> Result<&'static [IbpWeights; 2]> {
     let slot = IBP_WEIGHT_TABLES
         .get(usize::from(p_angle.max(IBP_WEIGHT_MIN_ANGLE)))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "IBP angular weight angle index",
-        })?;
+        .ok_or(ovf("IBP angular weight angle index"))?;
     if let Some(weights) = slot.get() {
         return Ok(weights);
     }
@@ -75,44 +74,34 @@ fn ibp_weight_table(p_angle: u16) -> Result<&'static [IbpWeights; 2]> {
 }
 
 fn ibp_weights(p_angle: u16) -> Result<IbpWeights> {
-    let p_angle = p_angle.max(IBP_WEIGHT_MIN_ANGLE);
-    let index = usize::from(ZONE_1_MAX.checked_sub(p_angle).ok_or(
-        ReconError::ArithmeticOverflow {
-            context: "IBP angular weight angle index",
-        },
-    )?);
+    let index = usize::from(
+        ZONE_1_MAX
+            .checked_sub(p_angle.max(IBP_WEIGHT_MIN_ANGLE))
+            .ok_or(ovf("IBP angular weight angle index"))?,
+    );
     let dy = i32::from(
         *DR_INTRA_DERIVATIVE
             .get(index)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "IBP angular weight derivative lookup",
-            })?,
+            .ok_or(ovf("IBP angular weight derivative lookup"))?,
     );
     let mut weights: IbpWeights = [[0; IBP_WEIGHT_SIZE]; IBP_WEIGHT_SIZE];
-    for (r, row) in weights.iter_mut().enumerate() {
+    for (row_idx, row) in weights.iter_mut().enumerate() {
         let mut y = dy;
         for slot in row.iter_mut() {
-            let dist = ((i32::try_from(r).map_err(|_| ReconError::ArithmeticOverflow {
-                context: "IBP angular weight row index",
-            })? + 1)
-                << 6)
-                + y;
-            let dist_u32 = u32::try_from(dist).map_err(|_| ReconError::ArithmeticOverflow {
-                context: "IBP angular weight distance range",
-            })?;
+            let dist =
+                ((i32::try_from(row_idx).map_err(|_| ovf("IBP angular weight row index"))? + 1)
+                    << 6)
+                    + y;
+            let dist_u32 =
+                u32::try_from(dist).map_err(|_| ovf("IBP angular weight distance range"))?;
             let (shift_raw, div) = resolve_divisor_32(dist_u32)?;
-            let shift =
-                shift_raw
-                    .checked_sub(DIV_LUT_BITS)
-                    .ok_or(ReconError::ArithmeticOverflow {
-                        context: "IBP angular weight shift",
-                    })?;
+            let shift = shift_raw
+                .checked_sub(DIV_LUT_BITS)
+                .ok_or(ovf("IBP angular weight shift"))?;
             let product = y
                 .checked_mul(i32::from(div))
-                .and_then(|p| u32::try_from(p).ok())
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "IBP angular weight product",
-                })?;
+                .and_then(|prod| u32::try_from(prod).ok())
+                .ok_or(ovf("IBP angular weight product"))?;
             *slot = round2_u32(product, shift) as u16;
             y += dy;
         }
@@ -153,25 +142,17 @@ pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
     let Some(weight_angle) = enabled_weight_angle(p_angle) else {
         return Ok(());
     };
-    let width = size.width();
-    let height = size.height();
+    let (width, height) = (size.width(), size.height());
     let needed = width
         .checked_mul(height)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "IBP angular blend buffer size",
-        })?;
+        .ok_or(ovf("IBP angular blend buffer size"))?;
     if primary.len() < needed || second.len() < needed {
-        return Err(ReconError::ArithmeticOverflow {
-            context: "IBP angular blend buffer too small",
-        });
+        return Err(ovf("IBP angular blend buffer too small"));
     }
-    let zone1 = p_angle < ZONE_1_MAX;
-    let weights = &ibp_weight_table(weight_angle)?[usize::from(!zone1)];
+    let weights = &ibp_weight_table(weight_angle)?[usize::from(p_angle >= ZONE_1_MAX)];
     let shift = IBP_WEIGHT_SIZE_LOG2 + 1;
-    let c_shift = (width as u32) >> shift;
-    let r_shift = (height as u32) >> shift;
+    let shifts = ((width as u32) >> shift, (height as u32) >> shift);
     let (primary, second) = (&mut primary[..needed], &second[..needed]);
-    let shifts = (c_shift, r_shift);
     if let (Some(primary), Some(second)) = (T::u16_slice_mut(primary), T::u16_slice(second)) {
         blend_with_backend(backend, weights, shifts, width, true, primary, second);
         return Ok(());
@@ -180,9 +161,7 @@ pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
         blend_with_backend(backend, weights, shifts, width, false, primary, second);
         return Ok(());
     }
-    Err(ReconError::ArithmeticOverflow {
-        context: "IBP angular blend sample type",
-    })
+    Err(ovf("IBP angular blend sample type"))
 }
 
 #[cfg(test)]
@@ -220,26 +199,23 @@ fn blend_rows<S: Simd, O: IntraLaneSample, const W: usize>(
         let row = first >> width_log2;
         let weight = match width {
             4 | 8 => {
-                fn expand<const N: usize>(group: &mut [u16; 16], row: impl Fn(usize) -> [u16; N]) {
+                fn expand<'w, const N: usize>(
+                    group: &mut [u16; 16],
+                    row: usize,
+                    row_weights: impl Fn(usize) -> &'w [u16; IBP_WEIGHT_SIZE],
+                ) {
                     for (r, lanes) in group.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-                        *lanes = row(r);
+                        *lanes = row_weights(row + r)
+                            .first_chunk()
+                            .copied()
+                            .unwrap_or([0; N]);
                     }
                 }
                 let mut group = [0u16; 16];
                 if width == 4 {
-                    expand::<4>(&mut group, |r| {
-                        row_weights(row + r)
-                            .first_chunk()
-                            .copied()
-                            .unwrap_or_default()
-                    });
+                    expand::<4>(&mut group, row, row_weights);
                 } else {
-                    expand::<8>(&mut group, |r| {
-                        row_weights(row + r)
-                            .first_chunk()
-                            .copied()
-                            .unwrap_or_default()
-                    });
+                    expand::<8>(&mut group, row, row_weights);
                 }
                 u16x16::from_slice(simd, &group)
             }

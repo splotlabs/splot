@@ -17,10 +17,6 @@ pub(crate) mod inspect;
 pub(crate) mod mux;
 pub(crate) mod validate;
 
-/// Reads an input file into memory, attaching context on failure.
-///
-/// # Errors
-/// Returns an error if the file cannot be read.
 fn read_input(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("failed to read input file: {}", path.display()))
 }

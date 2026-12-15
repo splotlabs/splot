@@ -12,68 +12,50 @@ use crate::prediction::inter::{mv_scaling::reference_is_scaled, named_pixel_refe
 use crate::reference::buffer::{FrameRefUpdate, RuntimeReferenceBuffer};
 use crate::{EmbeddedLayerId, ExtendedLayerId, PictureProvenance, TemporalLayerId};
 
-/// A reference picture available in a decoder buffer slot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct ReferencePicture {
-    /// The in-band OBU that coded the picture and its active sequence header.
-    pub provenance: PictureProvenance,
-    /// The picture's embedded layer.
-    pub embedded_layer_id: EmbeddedLayerId,
-    /// The picture's temporal layer.
-    pub temporal_layer_id: TemporalLayerId,
-    /// The luma size used by the reference buffer.
-    pub frame_size: FrameSize,
-    /// The stored long-term reference identifier, when present.
-    pub long_term_id: Option<u32>,
-    /// The decoder has restricted the slot's order hint during a layer switch.
-    pub restricted_order_hint: bool,
+pub_structs! {
+    /// A reference picture available in a decoder buffer slot.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub struct ReferencePicture {
+        pub provenance: PictureProvenance, pub embedded_layer_id: EmbeddedLayerId,
+        pub temporal_layer_id: TemporalLayerId, pub frame_size: FrameSize,
+        pub long_term_id: Option<u32>, pub restricted_order_hint: bool,
+    }
+    /// Reference buffer state at one point in decoder order.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub struct ReferenceSnapshot { pub slots: Vec<ReferenceSlotState> }
+    /// The frame-level list of candidate prediction references.
+    #[derive(Clone, Debug)]
+    #[non_exhaustive]
+    pub struct ReferenceMapping { pub origin: ReferenceMappingOrigin, pub slots: RefIdxBuf }
+    /// Reference state observed when the decoder admits a coded frame.
+    #[derive(Clone, Debug)]
+    #[non_exhaustive]
+    pub struct ReferenceFrameEvent {
+        pub frame: PictureProvenance, pub obu_type: ObuType,
+        pub extended_layer_id: ExtendedLayerId, pub embedded_layer_id: EmbeddedLayerId,
+        pub temporal_layer_id: TemporalLayerId, pub frame_size: FrameSize,
+        pub before: ReferenceSnapshot, pub after: ReferenceSnapshot,
+        pub refresh_frame_flags: u32, pub resets_sequence: bool,
+        pub allowed_input_slots: Option<u32>, pub mapping: Option<ReferenceMapping>,
+        pub bridge_slot: Option<u32>, pub scaled_slots: u32, pub required_long_term_ids: Vec<u32>,
+    }
+    pub(crate) struct CaptureReferences {
+        publish: Box<dyn Fn(ReferenceFrameEvent) + Send + Sync>,
+        before: Mutex<Option<ReferenceSnapshot>>,
+    }
 }
-
-/// A slot's state in the active extended layer's decoder reference buffer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum ReferenceSlotState {
-    /// The decoder has never stored a frame in this slot since the buffer was created.
-    Empty,
-    /// The slot has been written, but its valid flag is clear.
-    Invalid,
-    /// The slot is valid, but the decoder has no retained picture identity.
-    Unavailable,
-    /// The slot holds a retained reference picture.
-    Retained(ReferencePicture),
+pub_enums! {
+    /// A slot's state in the active extended layer's decoder reference buffer.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum ReferenceSlotState { Empty, Invalid, Unavailable, Retained(ReferencePicture) }
+    /// Where the frame's reference list gets its slot indices.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum ReferenceMappingOrigin { Signaled, Derived, Bridge }
 }
-
-/// Reference buffer state at one point in decoder order.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct ReferenceSnapshot {
-    /// Slots in buffer order. Their indices are local to the extended layer.
-    pub slots: Vec<ReferenceSlotState>,
-}
-
-/// Where the frame's reference list gets its slot indices.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum ReferenceMappingOrigin {
-    /// The frame signals its `ref_frame_idx` entries.
-    Signaled,
-    /// The decoder derives the list from the frame and reference context.
-    Derived,
-    /// The first list entry follows the signaled `bridge_frame_ref_idx`.
-    Bridge,
-}
-
-/// The frame-level list of candidate prediction references.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct ReferenceMapping {
-    /// How the frame obtains the slot indices.
-    pub origin: ReferenceMappingOrigin,
-    /// Each list index maps to a slot in the frame's input reference snapshot.
-    pub slots: RefIdxBuf,
-}
-
 impl ReferenceMapping {
     pub(crate) fn from_core(core: &FrameHeaderCore) -> Option<Self> {
         let inter = core.inter.as_ref()?;
@@ -93,48 +75,6 @@ impl ReferenceMapping {
         })
     }
 }
-
-/// Reference state observed when the decoder admits a coded frame.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct ReferenceFrameEvent {
-    /// The admitted frame's coded OBU and active sequence header.
-    pub frame: PictureProvenance,
-    /// The kind of coded OBU that starts the frame.
-    pub obu_type: ObuType,
-    /// The extended layer that owns the buffer.
-    pub extended_layer_id: ExtendedLayerId,
-    /// The admitted frame's embedded layer.
-    pub embedded_layer_id: EmbeddedLayerId,
-    /// The admitted frame's temporal layer.
-    pub temporal_layer_id: TemporalLayerId,
-    /// The admitted frame's luma size used by reference scaling.
-    pub frame_size: FrameSize,
-    /// The input slots after per-frame preparation.
-    pub before: ReferenceSnapshot,
-    /// The slots after the decoder refresh and open-loop key update.
-    pub after: ReferenceSnapshot,
-    /// The effective slot-refresh mask that the decoder applies.
-    pub refresh_frame_flags: u32,
-    /// A closed-loop key frame starts a new coded video sequence in this extended layer.
-    pub resets_sequence: bool,
-    /// The open-loop key slot mask for this frame, when that state limits references.
-    pub allowed_input_slots: Option<u32>,
-    /// The frame-level prediction map, when the frame header defines a non-empty list.
-    pub mapping: Option<ReferenceMapping>,
-    /// The signaled bridge source slot, including cases with no prediction list.
-    pub bridge_slot: Option<u32>,
-    /// Named input slots whose frame-dimension scale is non-unit.
-    pub scaled_slots: u32,
-    /// Long-term reference identifiers required by the parsed frame header.
-    pub required_long_term_ids: Vec<u32>,
-}
-
-pub(crate) struct CaptureReferences {
-    publish: Box<dyn Fn(ReferenceFrameEvent) + Send + Sync>,
-    before: Mutex<Option<ReferenceSnapshot>>,
-}
-
 impl CaptureReferences {
     pub(crate) fn new(publish: impl Fn(ReferenceFrameEvent) + Send + Sync + 'static) -> Self {
         Self {
@@ -143,12 +83,10 @@ impl CaptureReferences {
         }
     }
 }
-
 impl DecodeObserver for CaptureReferences {
     fn capture_input(&self, reference: &RuntimeReferenceBuffer, frames: &FrameStore) {
         *self.before.lock() = Some(reference.snapshot(frames));
     }
-
     fn publish_update(
         &self,
         frames: &FrameStore,
@@ -157,8 +95,8 @@ impl DecodeObserver for CaptureReferences {
         core: &FrameHeaderCore,
         update: &FrameRefUpdate<'_>,
     ) {
-        let before = self.before.lock().take();
-        let (Some(frame), Some(before)) = (frames.get(frame_index), before) else {
+        let (Some(frame), Some(before)) = (frames.get(frame_index), self.before.lock().take())
+        else {
             return;
         };
         let mut scaled_slots = 0;

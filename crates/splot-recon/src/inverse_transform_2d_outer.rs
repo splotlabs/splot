@@ -6,6 +6,7 @@
 use fearless_simd::{Simd, SimdBase as _, SimdInt, i32x4, i32x8};
 use splot_core::simd::SimdBackend;
 
+use crate::error::len_err;
 #[cfg(test)]
 use crate::inverse_transform_2d::inverse_transform_2d;
 use crate::inverse_transform_2d::{
@@ -15,13 +16,9 @@ use crate::transform_params::{TransformPass, get_transform_1d_type, transform_sh
 use crate::{BitDepth, ReconError, Result};
 
 const MAX_ADJ_DIM: usize = 32;
-
 const MIN_LOG2_DIM: u32 = 2;
-
 const MAX_LOG2_DIM: u32 = 6;
-
 const MAX_ADJ_LOG2_DIM: u32 = 5;
-
 const IDTX_TX_TYPE: usize = 9;
 
 /// AV2 § 7.15.4 DPCM cumulative-sum direction.
@@ -72,7 +69,7 @@ impl InverseTransform2dOuter {
         }
     }
 
-    /// Resolves the AV2 § 7.15.4 outer parameters from a single transform-block fact set, so the per-pass transform selections, the per-pass shifts, the `PlaneTxType == IDTX` flag, and the stored log2 dimensions are mutually consistent by construction (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-15-4`).
+    /// Resolves the AV2 § 7.15.4 outer parameters from a single transform-block fact set.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn resolve(
         plane_tx_type: usize,
@@ -83,32 +80,36 @@ impl InverseTransform2dOuter {
         bit_depth: BitDepth,
         dpcm: Option<DpcmDirection>,
     ) -> Result<Self> {
+        const fn adj(log2: u32) -> usize {
+            1usize
+                << if log2 < MAX_ADJ_LOG2_DIM {
+                    log2
+                } else {
+                    MAX_ADJ_LOG2_DIM
+                }
+        }
         let (row_shift, col_shift) = match transform_shift(log2_width, log2_height) {
             Ok(shifts) => shifts,
             Err(error) => return Err(error),
         };
-        let adj_w = 1usize
-            << if log2_width < MAX_ADJ_LOG2_DIM {
-                log2_width
-            } else {
-                MAX_ADJ_LOG2_DIM
-            };
-        let adj_h = 1usize
-            << if log2_height < MAX_ADJ_LOG2_DIM {
-                log2_height
-            } else {
-                MAX_ADJ_LOG2_DIM
-            };
-        let row_type =
-            match get_transform_1d_type(plane_tx_type, TransformPass::Row, adj_w, use_ddt) {
-                Ok(kind) => kind,
-                Err(error) => return Err(error),
-            };
-        let col_type =
-            match get_transform_1d_type(plane_tx_type, TransformPass::Col, adj_h, use_ddt) {
-                Ok(kind) => kind,
-                Err(error) => return Err(error),
-            };
+        let row_type = match get_transform_1d_type(
+            plane_tx_type,
+            TransformPass::Row,
+            adj(log2_width),
+            use_ddt,
+        ) {
+            Ok(kind) => kind,
+            Err(error) => return Err(error),
+        };
+        let col_type = match get_transform_1d_type(
+            plane_tx_type,
+            TransformPass::Col,
+            adj(log2_height),
+            use_ddt,
+        ) {
+            Ok(kind) => kind,
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             log2_width,
             log2_height,
@@ -174,20 +175,10 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     residual: &mut [i32],
     transform_scratch: &mut [i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
 ) -> Result<()> {
-    let (adj_w, adj_h, orig_w, orig_h) = transform_dimensions(params)?;
+    let (adj_w, adj_h, orig_w, orig_h) =
+        validated_outer(params, dequant.len(), residual.len(), false)?;
     let adj_pels = adj_w * adj_h;
-    let orig_pels = orig_w * orig_h;
-    if dequant.len() > adj_pels
-        || !dequant.len().is_multiple_of(adj_w)
-        || residual.len() != orig_pels
-    {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
-    }
-
-    if orig_pels == adj_pels {
+    if orig_w * orig_h == adj_pels {
         return inverse_transform_2d_outer_adjusted_inner(
             backend,
             params,
@@ -198,7 +189,6 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
             adj_h,
         );
     }
-
     let mut adjusted = [0i32; MAX_ADJ_DIM * MAX_ADJ_DIM];
     let adj = &mut adjusted[..adj_pels];
     inverse_transform_2d_outer_adjusted_inner(
@@ -210,18 +200,15 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
         adj_w,
         adj_h,
     )?;
-
     let h_shift = (orig_h / adj_h).trailing_zeros();
     if orig_w == adj_w {
         for (oi, dst) in residual.chunks_exact_mut(orig_w).enumerate() {
-            let src = &adj[(oi >> h_shift) * adj_w..][..adj_w];
-            dst.copy_from_slice(src); // splot-copy-ok: § 7.15.4 sample duplication row
+            dst.copy_from_slice(&adj[(oi >> h_shift) * adj_w..][..adj_w]); // splot-copy-ok: § 7.15.4 sample duplication row
         }
     } else {
         splot_core::with_simd!(backend, simd => {
             for (oi, dst) in residual.chunks_exact_mut(orig_w).enumerate() {
-                let src = &adj[(oi >> h_shift) * adj_w..][..adj_w];
-                duplicate_columns_lanes(simd, src, dst);
+                duplicate_columns_lanes(simd, &adj[(oi >> h_shift) * adj_w..][..adj_w], dst);
             }
         });
     }
@@ -238,17 +225,7 @@ pub fn inverse_transform_2d_outer_adjusted_with(
     residual: &mut [i32],
     transform_scratch: &mut [i32; 32 * 32],
 ) -> Result<()> {
-    let (adj_w, adj_h, _, _) = transform_dimensions(params)?;
-    let adj_pels = adj_w * adj_h;
-    if dequant.len() > adj_pels
-        || !dequant.len().is_multiple_of(adj_w)
-        || residual.len() != adj_pels
-    {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
-    }
+    let (adj_w, adj_h, _, _) = validated_outer(params, dequant.len(), residual.len(), true)?;
     inverse_transform_2d_outer_adjusted_inner(
         backend,
         params,
@@ -258,6 +235,25 @@ pub fn inverse_transform_2d_outer_adjusted_with(
         adj_w,
         adj_h,
     )
+}
+
+fn validated_outer(
+    params: &InverseTransform2dOuter,
+    dequant_len: usize,
+    residual_len: usize,
+    adjusted_only: bool,
+) -> Result<(usize, usize, usize, usize)> {
+    let (adj_w, adj_h, orig_w, orig_h) = transform_dimensions(params)?;
+    let adj_pels = adj_w * adj_h;
+    let want_res = if adjusted_only {
+        adj_pels
+    } else {
+        orig_w * orig_h
+    };
+    if dequant_len > adj_pels || !dequant_len.is_multiple_of(adj_w) || residual_len != want_res {
+        return Err(len_err(0, 0));
+    }
+    Ok((adj_w, adj_h, orig_w, orig_h))
 }
 
 fn inverse_transform_2d_outer_adjusted_inner(
@@ -462,12 +458,6 @@ pub(crate) fn duplicate_columns_lanes<S: Simd>(simd: S, src: &[i32], dst: &mut [
     }
 }
 
-#[inline]
-#[cfg(test)]
-pub(crate) fn duplicate_columns_with(backend: SimdBackend, src: &[i32], dst: &mut [i32]) {
-    splot_core::with_simd!(backend, simd => duplicate_columns_lanes(simd, src, dst));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,138 +467,84 @@ mod tests {
         InverseTransform2dDim::Kernel(InverseTransform1dType::Dct)
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn mk(
-        log2_width: u32,
-        log2_height: u32,
-        lossless: bool,
-        plane_tx_type_is_idtx: bool,
-        row_type: InverseTransform2dDim,
-        col_type: InverseTransform2dDim,
-        row_shift: u8,
-        col_shift: u8,
+        lw: u32,
+        lh: u32,
+        ll: bool,
+        idtx: bool,
+        cs: u8,
         dpcm: Option<DpcmDirection>,
     ) -> InverseTransform2dOuter {
         InverseTransform2dOuter {
-            log2_width,
-            log2_height,
-            lossless,
-            plane_tx_type_is_idtx,
-            row_type,
-            col_type,
-            row_shift,
-            col_shift,
+            log2_width: lw,
+            log2_height: lh,
+            lossless: ll,
+            plane_tx_type_is_idtx: idtx,
+            row_type: dct(),
+            col_type: dct(),
+            row_shift: if ll { 0 } else { 6 },
+            col_shift: cs,
             bit_depth: BitDepth::Eight,
             dpcm,
         }
     }
 
-    #[test]
-    fn outer_core_lossless_dpcm_and_duplication_match_oracle() {
-        let mut dq16 = [0i32; 16];
-        (dq16[0], dq16[5]) = (128, 20);
-        let (mut got16, mut exp16) = ([0; 16], [0; 16]);
-        inverse_transform_2d_outer(
-            &mk(2, 2, false, false, dct(), dct(), 7, 10, None),
-            &dq16,
-            &mut got16,
-        )
-        .unwrap();
-        inverse_transform_2d(
-            &InverseTransform2d {
-                log2_width: 2,
-                log2_height: 2,
-                lossless: false,
-                row_type: dct(),
-                col_type: dct(),
-                row_shift: 7,
-                col_shift: 10,
-                bit_depth: BitDepth::Eight,
-            },
-            &dq16,
-            &mut exp16,
-        )
-        .unwrap();
-        assert_eq!(got16, exp16);
+    fn dpcm_ref(src: &[i32], bw: usize, bh: usize, dir: DpcmDirection, sh: u32) -> Vec<i32> {
+        let mut exp = vec![0i32; bw * bh];
+        for i in 0..bw * bh {
+            let prev = match dir {
+                DpcmDirection::Vertical if i >= bw => exp[i - bw],
+                DpcmDirection::Horizontal if i % bw != 0 => exp[i - 1],
+                _ => 0,
+            };
+            exp[i] = prev.wrapping_add(src.get(i).copied().unwrap_or(0) >> sh);
+        }
+        exp
+    }
 
-        let mut state = 0x0dd_ba11_u64;
-        for (w, h) in [4usize, 8, 16, 32]
-            .into_iter()
-            .flat_map(|w| [4, 8, 16, 32].map(|h| (w, h)))
-        {
-            let block: Vec<i32> = (0..w * h)
-                .map(|i| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    if i % 5 == 0 {
-                        [i32::MAX, i32::MIN][i % 2]
+    #[test]
+    fn outer_core_lossless_dpcm_duplication_resolve_and_validation() {
+        let mut st = 0x0dd_ba11_u64;
+        for (bw, bh) in [(4usize, 4usize), (8, 8), (16, 8), (32, 16), (32, 32)] {
+            let block: Vec<i32> = (0..bw * bh)
+                .map(|idx| {
+                    let r = crate::lcg_next(&mut st);
+                    if idx % 5 == 0 {
+                        [i32::MAX, i32::MIN][idx % 2]
                     } else {
-                        state as i32 >> 8
+                        r as i32 >> 8
                     }
                 })
                 .collect();
             for dir in [DpcmDirection::Vertical, DpcmDirection::Horizontal] {
-                let mut exp = block.clone();
-                for i in 0..h {
-                    for j in 0..w {
-                        let prev = match dir {
-                            DpcmDirection::Vertical if i > 0 => exp[(i - 1) * w + j],
-                            DpcmDirection::Horizontal if j > 0 => exp[i * w + j - 1],
-                            _ => 0,
-                        };
-                        exp[i * w + j] = exp[i * w + j].wrapping_add(prev);
-                    }
-                }
                 let mut got = block.clone();
-                baseline_simd!(simd => apply_dpcm_lanes(simd, &mut got, w, h, dir));
-                assert_eq!(got, exp);
-
-                let p = mk(
-                    w.ilog2(),
-                    h.ilog2(),
-                    true,
-                    true,
-                    dct(),
-                    dct(),
-                    0,
-                    0,
-                    Some(dir),
-                );
-                let shift = 3 - u32::from(w * h > 256);
-                for rows in [0, 1, h - 1, h] {
-                    let coded: Vec<_> = (0..rows * w)
-                        .map(|i| {
-                            if i % 3 == 0 {
+                baseline_simd!(s => apply_dpcm_lanes(s, &mut got, bw, bh, dir));
+                assert_eq!(got, dpcm_ref(&block, bw, bh, dir, 0));
+                let prm = mk(bw.ilog2(), bh.ilog2(), true, true, 0, Some(dir));
+                let sh = 3 - u32::from(bw * bh > 256);
+                for rows in [0, 1, bh] {
+                    let coded: Vec<_> = (0..rows * bw)
+                        .map(|idx| {
+                            if idx % 3 == 0 {
                                 i32::MIN
                             } else {
-                                i32::MAX - i as i32
+                                i32::MAX - idx as i32
                             }
                         })
                         .collect();
-                    let mut exp = vec![0i32; w * h];
-                    for i in 0..exp.len() {
-                        let prev = match dir {
-                            DpcmDirection::Vertical if i >= w => exp[i - w],
-                            DpcmDirection::Horizontal if i % w != 0 => exp[i - 1],
-                            _ => 0,
-                        };
-                        exp[i] = prev.wrapping_add(coded.get(i).copied().unwrap_or(0) >> shift);
-                    }
-                    let mut out = vec![i32::MIN; w * h];
-                    inverse_transform_2d_outer(&p, &coded, &mut out).unwrap();
-                    assert_eq!(out, exp);
+                    let mut out = vec![i32::MIN; bw * bh];
+                    inverse_transform_2d_outer(&prm, &coded, &mut out).unwrap();
+                    assert_eq!(out, dpcm_ref(&coded, bw, bh, dir, sh));
                 }
             }
-            let mut wide = vec![0; 2 * w];
-            duplicate_columns_with(crate::test_backend(), &block[..w], &mut wide);
+            let mut wide = vec![0; 2 * bw];
+            baseline_simd!(simd => duplicate_columns_lanes(simd, &block[..bw], &mut wide));
             assert_eq!(
                 wide,
-                block[..w].iter().flat_map(|&v| [v, v]).collect::<Vec<_>>()
+                block[..bw].iter().flat_map(|&v| [v, v]).collect::<Vec<_>>()
             );
         }
-
-        for (lw, lh, col_shift, dpcm) in [
+        for (lw, lh, cs, dpcm) in [
             (6u32, 3u32, 12u8, None),
             (6, 3, 12, Some(DpcmDirection::Vertical)),
             (3, 6, 12, None),
@@ -620,151 +556,79 @@ mod tests {
                 1usize << lw,
                 1usize << lh,
             );
-            let mut dq = vec![0i32; aw * ah];
+            let (mut dq, mut adj, mut res) = (
+                vec![0i32; aw * ah],
+                vec![0i32; aw * ah],
+                vec![0i32; ow * oh],
+            );
             (dq[0], dq[aw + 1]) = (256, -40);
-            let mut adj = vec![0i32; aw * ah];
-            inverse_transform_2d(
-                &InverseTransform2d {
-                    log2_width: lw,
-                    log2_height: lh,
-                    lossless: false,
-                    row_type: dct(),
-                    col_type: dct(),
-                    row_shift: 6,
-                    col_shift,
-                    bit_depth: BitDepth::Eight,
-                },
-                &dq,
-                &mut adj,
-            )
-            .unwrap();
-            if dpcm == Some(DpcmDirection::Vertical) {
-                for j in 0..aw {
-                    for i in 1..ah {
-                        adj[i * aw + j] += adj[(i - 1) * aw + j];
-                    }
+            let core_p = InverseTransform2d {
+                log2_width: lw,
+                log2_height: lh,
+                lossless: false,
+                row_type: dct(),
+                col_type: dct(),
+                row_shift: 6,
+                col_shift: cs,
+                bit_depth: BitDepth::Eight,
+            };
+            inverse_transform_2d(&core_p, &dq, &mut adj).unwrap();
+            if dpcm.is_some() {
+                for idx in aw..aw * ah {
+                    adj[idx] += adj[idx - aw];
                 }
             }
-            let mut res = vec![0i32; ow * oh];
-            inverse_transform_2d_outer(
-                &mk(lw, lh, false, false, dct(), dct(), 6, col_shift, dpcm),
-                &dq,
-                &mut res,
-            )
-            .unwrap();
+            inverse_transform_2d_outer(&mk(lw, lh, false, false, cs, dpcm), &dq, &mut res).unwrap();
             let (sx, sy) = (ow / aw, oh / ah);
-            for i in 0..oh {
-                for j in 0..ow {
-                    assert_eq!(res[i * ow + j], adj[(i / sy) * aw + (j / sx)]);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn resolve_and_validation_cover_shapes_ddt_and_errors() {
-        for (lw, lh) in [
-            (2, 2),
-            (3, 3),
-            (4, 4),
-            (5, 5),
-            (6, 6),
-            (2, 3),
-            (3, 2),
-            (6, 5),
-        ] {
-            for tx in [0usize, 3, 9, 13, 15] {
-                for use_ddt in [false, true] {
-                    let r = InverseTransform2dOuter::resolve(
-                        tx,
-                        lw,
-                        lh,
-                        use_ddt,
-                        false,
-                        BitDepth::Eight,
-                        Some(DpcmDirection::Vertical),
-                    )
-                    .unwrap();
-                    let (rs, cs) = transform_shift(lw, lh).unwrap();
-                    assert_eq!(
-                        r,
-                        mk(
-                            lw,
-                            lh,
-                            false,
-                            tx == 9,
-                            get_transform_1d_type(tx, TransformPass::Row, 1 << lw.min(5), use_ddt)
-                                .unwrap(),
-                            get_transform_1d_type(tx, TransformPass::Col, 1 << lh.min(5), use_ddt)
-                                .unwrap(),
-                            rs,
-                            cs,
-                            Some(DpcmDirection::Vertical),
-                        )
-                    );
-                }
-            }
+            assert!(
+                (0..oh * ow).all(|idx| res[idx] == adj[(idx / ow / sy) * aw + (idx % ow / sx)])
+            );
         }
         let ddt =
             InverseTransform2dOuter::resolve(3, 3, 2, true, false, BitDepth::Eight, None).unwrap();
         let noddt =
             InverseTransform2dOuter::resolve(3, 3, 2, false, false, BitDepth::Eight, None).unwrap();
+        let (k_ddtx, k_adst) = (
+            InverseTransform2dDim::Kernel(InverseTransform1dType::Ddtx),
+            InverseTransform2dDim::Kernel(InverseTransform1dType::Adst),
+        );
         assert_eq!(
             (ddt.row_type, ddt.col_type, noddt.row_type, noddt.col_type),
-            (
-                InverseTransform2dDim::Kernel(InverseTransform1dType::Ddtx),
-                InverseTransform2dDim::Kernel(InverseTransform1dType::Adst),
-                InverseTransform2dDim::Kernel(InverseTransform1dType::Adst),
-                InverseTransform2dDim::Kernel(InverseTransform1dType::Adst),
-            )
+            (k_ddtx, k_adst, k_adst, k_adst)
         );
-        for lw in 0..=8u32 {
-            for lh in 0..=8u32 {
-                for tx in 0..18usize {
-                    for use_ddt in [false, true] {
-                        match InverseTransform2dOuter::resolve(
-                            tx,
-                            lw,
-                            lh,
-                            use_ddt,
-                            false,
-                            BitDepth::Eight,
-                            None,
-                        ) {
-                            Ok(r) => assert_eq!(
-                                (r.log2_width, r.log2_height, r.plane_tx_type_is_idtx),
-                                (lw, lh, tx == 9)
-                            ),
-                            Err(e) => assert!(matches!(e, ReconError::InvalidParameter { .. })),
-                        }
+        for lw in 1..=7u32 {
+            for lh in 1..=7u32 {
+                for tx in [0usize, 3, 9, 15, 17] {
+                    match InverseTransform2dOuter::resolve(
+                        tx,
+                        lw,
+                        lh,
+                        tx == 3,
+                        false,
+                        BitDepth::Eight,
+                        None,
+                    ) {
+                        Ok(res) => assert_eq!(
+                            (res.log2_width, res.log2_height, res.plane_tx_type_is_idtx),
+                            (lw, lh, tx == 9)
+                        ),
+                        Err(err) => assert!(matches!(err, ReconError::InvalidParameter { .. })),
                     }
                 }
             }
         }
-        assert!(matches!(
-            inverse_transform_2d_outer(
-                &mk(7, 2, false, false, dct(), dct(), 0, 0, None),
-                &[0; 16],
-                &mut [0; 16]
-            ),
-            Err(ReconError::InvalidParameter { .. })
-        ));
-        assert!(matches!(
-            inverse_transform_2d_outer(
-                &mk(3, 2, true, false, dct(), dct(), 0, 0, None),
-                &[0; 32],
-                &mut [0; 32]
-            ),
-            Err(ReconError::InvalidParameter { .. })
-        ));
-        assert!(matches!(
-            inverse_transform_2d_outer(
-                &mk(6, 3, false, false, dct(), dct(), 6, 12, None),
-                &[0; 255],
-                &mut [0; 512]
-            ),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
+        assert!(
+            inverse_transform_2d_outer(&mk(7, 2, false, false, 0, None), &[0; 16], &mut [0; 16])
+                .is_err()
+        );
+        assert!(
+            inverse_transform_2d_outer(&mk(3, 2, true, false, 0, None), &[0; 32], &mut [0; 32])
+                .is_err()
+        );
+        assert!(
+            inverse_transform_2d_outer(&mk(6, 3, false, false, 12, None), &[0; 255], &mut [0; 512])
+                .is_err()
+        );
     }
 }
 

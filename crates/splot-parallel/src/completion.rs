@@ -81,52 +81,42 @@ impl<V> Default for CompletionCell<V> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
     #[test]
-    fn set_then_get_and_double_set_is_rejected() {
-        let cell = CompletionCell::new();
-        assert!(!cell.is_set());
-        assert_eq!(cell.set(7), Ok(()));
-        assert_eq!(cell.get(), Some(&7));
-        assert_eq!(cell.set(8), Err(8));
-        assert_eq!(*cell.wait(), 7);
-    }
-    #[test]
-    fn wait_parks_until_another_thread_publishes() {
-        let cell = Arc::new(CompletionCell::new());
-        let publisher = Arc::clone(&cell);
-        let thread = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            publisher.set(3).unwrap();
-        });
-        assert_eq!(*cell.wait(), 3);
-        thread.join().unwrap();
-    }
-    #[test]
-    fn all_waiters_observe_the_same_publication_after_reuse() {
+    fn set_wait_and_reset_semantics() {
         let mut cell = CompletionCell::new();
+        assert!(!cell.is_set());
+        assert_eq!(
+            (cell.set(7), cell.get(), cell.set(8), *cell.wait()),
+            (Ok(()), Some(&7), Err(8), 7)
+        );
+        cell.reset();
+        assert!(!cell.is_set() && cell.get_mut().is_none() && cell.get().is_none());
+
+        let shared = Arc::new(CompletionCell::new());
+        let pub_cell = Arc::clone(&shared);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            pub_cell.set(3).unwrap();
+        });
+        assert_eq!(*shared.wait(), 3);
+        t.join().unwrap();
+
+        let mut reuse = CompletionCell::completed(1);
+        reuse.reset();
         for value in 1..=4 {
             let ready = std::sync::Barrier::new(5);
-            std::thread::scope(|waiters| {
+            std::thread::scope(|s| {
                 for _ in 0..4 {
-                    waiters.spawn(|| {
+                    s.spawn(|| {
                         ready.wait();
-                        assert_eq!(*cell.wait(), value);
+                        assert_eq!(*reuse.wait(), value);
                     });
                 }
                 ready.wait();
-                cell.set(value).unwrap();
+                reuse.set(value).unwrap();
             });
-            cell.reset();
+            reuse.reset();
         }
-    }
-
-    #[test]
-    fn reset_clears_a_retired_value() {
-        let mut cell = CompletionCell::completed(1);
-        assert!(cell.is_set());
-        cell.reset();
-        assert!(!cell.is_set());
-        assert_eq!(cell.get_mut(), None);
-        assert_eq!(cell.get(), None);
     }
 }

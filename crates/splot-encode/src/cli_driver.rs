@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! CLI driver and flag parsers for `splot encode`, kept inside `splot-encode` so `splot-cli` remains a thin argument-parsing shell.
+
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::PathBuf;
+
+use crate::ivf::IvfWriter;
+use crate::y4m::{Y4mHeader, Y4mReader};
+use crate::{
+    BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder,
+    FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION, MasteringDisplay,
+    Packet, Preset, ProfileIdc, RateControlMode, SourceFrame, ThreadCount, Tier, TileLayout, Tune,
+};
+
+/// The preset overrides of `--low-delay`.
+const LOW_DELAY: [(&str, &str); 3] = [
+    ("mini_gop_size", "1"),
+    ("bitrate_mini_gop_size", "1"),
+    ("lookahead_frames", "1"),
+];
+
+/// Default decoder buffer of `--rc cbr` and `--max-bitrate`, in milliseconds.
+const CBR_BUFFER_MS: u32 = 1000;
+
+/// The level names of Annex A.4 Table A.7, by `seq_level_idx`.
+const LEVEL_NAMES: [&str; 22] = [
+    "2.0", "2.1", "3.0", "3.1", "4.0", "4.1", "5.0", "5.1", "5.2", "5.3", "6.0", "6.1", "6.2",
+    "6.3", "7.0", "7.1", "7.2", "7.3", "8.0", "8.1", "8.2", "8.3",
+];
+
+/// Flat request passed from `splot-cli` `EncodeArgs` to [`run`].
+#[derive(Debug)]
+pub struct CliEncodeRequest {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub ivf: bool,
+    pub qp: Option<u16>,
+    pub lossless: bool,
+    pub crf: Option<u8>,
+    pub max_bitrate: Option<u32>,
+    pub bitrate: Option<u32>,
+    pub cbr: bool,
+    pub buffer: Option<u32>,
+    pub initial_buffer: Option<u32>,
+    pub two_pass: bool,
+    pub preset: u8,
+    pub preset_set: Vec<(String, String)>,
+    pub low_delay: bool,
+    pub bru: bool,
+    pub tune: Tune,
+    pub fast_decode: bool,
+    pub multi_frame_header: bool,
+    pub still: bool,
+    pub decoder_model: bool,
+    pub embedded_layers: u8,
+    pub extended_layer: u8,
+    pub atlas: bool,
+    pub threads: ThreadCount,
+    pub tiles: TileLayout,
+    pub tile_widths: Vec<u32>,
+    pub tile_heights: Vec<u32>,
+    pub tile_groups: NonZeroU32,
+    pub disable_loopfilters_across_tiles: bool,
+    pub limit: Option<NonZeroU64>,
+    pub resize_denominator: Option<u8>,
+    pub resize_schedule: Vec<u8>,
+    pub bridge_frames: bool,
+    pub crop: Option<CroppingWindow>,
+    pub profile: Option<u8>,
+    pub level: Option<LevelIdx>,
+    pub tier: Option<Tier>,
+    pub film_grain: bool,
+    pub denoise_noise_level: Option<u8>,
+    pub film_grain_block_size: Option<FilmGrainBlockSize>,
+    pub film_grain_overlap: bool,
+    pub film_grain_update: bool,
+    pub cbr_padding: bool,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: Option<bool>,
+    pub chroma_sample_position: Option<ChromaSamplePosition>,
+    pub sar: Option<(u32, u32)>,
+    pub timing_info: bool,
+    pub mastering_display: Option<MasteringDisplay>,
+    pub content_light: Option<ContentLightLevel>,
+    pub icc: Option<PathBuf>,
+    pub itut_t35: Option<PathBuf>,
+    pub user_data_unregistered: Option<PathBuf>,
+    pub timecode: bool,
+    pub temporal_point_info: bool,
+    pub scan_type_info: bool,
+    pub banding_hints: Option<PathBuf>,
+    pub frame_hash: Option<FrameHash>,
+    pub keyint: NonZeroU32,
+    pub sequence_change: Vec<(u64, u32, u32)>,
+    pub stats: bool,
+}
+
+/// Parses `--sequence-change FRAME:WxH`.
+///
+/// # Errors
+/// Returns an error message when the value does not match `FRAME:WxH` or has out-of-range dimensions.
+#[cold]
+#[inline(never)]
+pub fn parse_sequence_change(value: &str) -> Result<(u64, u32, u32), String> {
+    let invalid = || format!("`{value}` is not FRAME:WxH");
+    let (frame, dims) = value.split_once(':').ok_or_else(invalid)?;
+    let (width, height) = dims.split_once('x').ok_or_else(invalid)?;
+    let frame: u64 = frame.parse().map_err(|_| invalid())?;
+    if frame == 0 {
+        return Err("`--sequence-change` frame index must be > 0".to_owned());
+    }
+    let width: u32 = width.parse().map_err(|_| invalid())?;
+    let height: u32 = height.parse().map_err(|_| invalid())?;
+    if !(1..=MAX_FRAME_DIMENSION).contains(&width) || !(1..=MAX_FRAME_DIMENSION).contains(&height) {
+        return Err(format!(
+            "`--sequence-change` size {width}x{height} is outside 1..={MAX_FRAME_DIMENSION}"
+        ));
+    }
+    Ok((frame, width, height))
+}
+
+/// Parses `--tiles COLSxROWS`.
+///
+/// # Errors
+/// Returns an error message when the value is not a valid `COLSxROWS` power-of-two tile grid.
+pub fn parse_tiles(value: &str) -> Result<TileLayout, String> {
+    let log2 = |count: &str| match count.parse::<u32>() {
+        Ok(count)
+            if count.is_power_of_two() && count.ilog2() <= u32::from(TileLayout::MAX_LOG2) =>
+        {
+            Ok(count.ilog2() as u8)
+        }
+        _ => Err(format!(
+            "tile count `{count}` is not a power of two in 1..=64"
+        )),
+    };
+    let (cols, rows) = value
+        .split_once('x')
+        .ok_or_else(|| format!("`{value}` is not COLSxROWS"))?;
+    Ok(TileLayout::Uniform {
+        cols_log2: log2(cols)?,
+        rows_log2: log2(rows)?,
+    })
+}
+
+/// Parses `--sar W:H`.
+///
+/// # Errors
+/// Returns an error message when the value is not `W:H`.
+pub fn parse_sar(value: &str) -> Result<(u32, u32), String> {
+    value
+        .split_once(':')
+        .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)))
+        .ok_or_else(|| format!("`{value}` is not W:H"))
+}
+
+/// Parses `--crop L,R,T,B`.
+///
+/// # Errors
+/// Returns an error message when the value is not `L,R,T,B`.
+pub fn parse_crop(value: &str) -> Result<CroppingWindow, String> {
+    let invalid = || format!("`{value}` is not L,R,T,B");
+    let mut parts = value.split(',');
+    let (Some(l), Some(r), Some(t), Some(b), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(invalid());
+    };
+    Ok(CroppingWindow {
+        left: l.parse().map_err(|_| invalid())?,
+        right: r.parse().map_err(|_| invalid())?,
+        top: t.parse().map_err(|_| invalid())?,
+        bottom: b.parse().map_err(|_| invalid())?,
+    })
+}
+
+/// Parses `--mastering-display G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)`.
+///
+/// # Errors
+/// Returns an error message when the value does not match SMPTE ST 2086 integer notation.
+pub fn parse_mastering_display(value: &str) -> Result<MasteringDisplay, String> {
+    let invalid = || {
+        format!("`{value}` is not G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min), in that order, in integers")
+    };
+    let mut rest = value;
+    let mut pair = |name: &str| {
+        let (x, y) = rest
+            .strip_prefix(name)?
+            .strip_prefix('(')?
+            .split_once(')')
+            .and_then(|(pair, tail)| {
+                rest = tail;
+                pair.split_once(',')
+            })?;
+        Some((x.parse::<u32>().ok()?, y.parse::<u32>().ok()?))
+    };
+    let mut chromaticity = |name: &str| {
+        let (x, y) = pair(name)?;
+        Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?))
+    };
+    let primaries = [chromaticity("G"), chromaticity("B"), chromaticity("R")];
+    let white_point = chromaticity("WP");
+    let luminance = pair("L");
+    match (primaries, white_point, luminance, rest) {
+        ([Some(green), Some(blue), Some(red)], Some(white_point), Some((max, min)), "") => {
+            Ok(MasteringDisplay {
+                primaries: [green, blue, red],
+                white_point,
+                luminance_max: max,
+                luminance_min: min,
+            })
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses `--content-light CLL,FALL`.
+///
+/// # Errors
+/// Returns an error message when the value is not `CLL,FALL`.
+pub fn parse_content_light(value: &str) -> Result<ContentLightLevel, String> {
+    value
+        .split_once(',')
+        .and_then(|(cll, fall)| {
+            Some(ContentLightLevel {
+                max_cll: cll.parse().ok()?,
+                max_fall: fall.parse().ok()?,
+            })
+        })
+        .ok_or_else(|| format!("`{value}` is not CLL,FALL"))
+}
+
+/// Parses `--preset-set FIELD=VALUE`.
+///
+/// # Errors
+/// Returns an error message when the value is not `FIELD=VALUE`.
+pub fn parse_preset_set(value: &str) -> Result<(String, String), String> {
+    let (field, value) = value
+        .split_once('=')
+        .ok_or_else(|| format!("`{value}` is not FIELD=VALUE"))?;
+    Ok((field.to_owned(), value.to_owned()))
+}
+
+/// Parses `--level auto|max|2.0..8.3`.
+///
+/// # Errors
+/// Returns an error message when the value is not a valid Annex A.4 level token.
+pub fn parse_level(value: &str) -> Result<Option<LevelIdx>, String> {
+    let index = match value {
+        "auto" => return Ok(None),
+        "max" => 31,
+        _ => LEVEL_NAMES
+            .iter()
+            .position(|&name| name == value)
+            .ok_or_else(|| format!("`{value}` is not auto, max or a level from 2.0 to 8.3"))?
+            as u8,
+    };
+    Ok(Some(LevelIdx::from_bits(index)))
+}
+
+enum Output {
+    Ivf(IvfWriter<BufWriter<File>>),
+    AnnexB(BufWriter<File>),
+}
+
+impl CliEncodeRequest {
+    fn buffer_ms(&self) -> (u32, u32) {
+        let buffer_ms = self.buffer.unwrap_or(CBR_BUFFER_MS);
+        (buffer_ms, self.initial_buffer.unwrap_or(buffer_ms / 2))
+    }
+
+    fn rate_control(&self) -> RateControlMode {
+        let (buffer_ms, initial_ms) = self.buffer_ms();
+        let qp = self.lossless.then_some(0).or(self.qp);
+        match (qp, self.crf, self.bitrate) {
+            (_, _, Some(bitrate_kbps)) if self.cbr => RateControlMode::Cbr {
+                bitrate_kbps,
+                buffer_ms,
+                initial_ms,
+            },
+            (_, _, Some(bitrate_kbps)) => RateControlMode::Vbr { bitrate_kbps },
+            (Some(qp), None, None) => RateControlMode::ConstantQp { qp },
+            (_, crf, None) => {
+                let crf = crf.unwrap_or(Config::DEFAULT_CRF);
+                match self.max_bitrate {
+                    Some(max_bitrate_kbps) => RateControlMode::CappedCrf {
+                        crf,
+                        max_bitrate_kbps,
+                        buffer_ms,
+                        initial_ms,
+                    },
+                    None => RateControlMode::Crf { crf },
+                }
+            }
+        }
+    }
+}
+
+fn ctx<T, E: std::fmt::Display>(
+    res: Result<T, E>,
+    msg: impl FnOnce() -> String,
+) -> Result<T, String> {
+    res.map_err(|e| format!("{}: {e}", msg()))
+}
+
+#[cold]
+#[inline(never)]
+fn validate_sequence_changes(
+    req: &CliEncodeRequest,
+    base_config: &Config,
+    header: &Y4mHeader,
+) -> Result<(), String> {
+    if req.still {
+        return Err("--sequence-change cannot be used with --still".to_owned());
+    }
+    if req.two_pass {
+        return Err("--sequence-change cannot be used with --two-pass".to_owned());
+    }
+    let mut prev = 0u64;
+    for &(frame, width, height) in &req.sequence_change {
+        if frame <= prev {
+            return Err("--sequence-change frame indices must be strictly increasing".to_owned());
+        }
+        prev = frame;
+        if let Some(limit) = req.limit
+            && frame >= limit.get()
+        {
+            return Err(format!(
+                "--sequence-change frame {frame} is not reached before --limit {}",
+                limit.get()
+            ));
+        }
+        if req.ivf && (width != header.width || height != header.height) {
+            return Err(format!(
+                "--sequence-change with changed dimensions ({width}x{height} != {}x{}) requires --output-format annexb",
+                header.width, header.height
+            ));
+        }
+        let mut next_config = base_config.clone();
+        next_config.width = width;
+        next_config.height = height;
+        ctx(next_config.validate(), || {
+            format!("invalid --sequence-change {frame}:{width}x{height}")
+        })?;
+    }
+    Ok(())
+}
+
+/// Runs the `splot encode` CLI driver.
+///
+/// # Errors
+/// Returns a formatted diagnostic string on invalid arguments, I/O errors, or encoder failures.
+pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
+    if let Some(level) = req.denoise_noise_level
+        && level > Config::MAX_DENOISE_NOISE_LEVEL
+    {
+        return Err(format!(
+            "denoise_noise_level {level} is outside 0..={}",
+            Config::MAX_DENOISE_NOISE_LEVEL
+        ));
+    }
+    let denoise_active = req.denoise_noise_level.is_some_and(|level| level > 0);
+    if req.lossless && denoise_active {
+        return Err("--lossless cannot be used with --denoise-noise-level > 0".to_owned());
+    }
+    if !(req.film_grain || denoise_active)
+        && (req.film_grain_block_size.is_some() || req.film_grain_overlap || req.film_grain_update)
+    {
+        return Err(
+            "--film-grain-block-size, --film-grain-overlap and --film-grain-update require --film-grain or --denoise-noise-level > 0"
+                .to_owned(),
+        );
+    }
+    if !req.cbr
+        && req.max_bitrate.is_none()
+        && (req.buffer.is_some() || req.initial_buffer.is_some())
+    {
+        return Err("--buffer and --initial-buffer need --rc cbr or --max-bitrate".to_owned());
+    }
+    let input: Box<dyn Read> = if req.input.as_os_str() == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(ctx(File::open(&req.input), || {
+            format!("failed to open input file: {}", req.input.display())
+        })?)
+    };
+    let mut reader = ctx(Y4mReader::new(BufReader::new(input)), || {
+        "failed to read Y4M input".to_owned()
+    })?;
+    let header = *reader.header();
+    let mut config = Config::new(header.width, header.height);
+    config.bit_depth = match header.bit_depth {
+        8 => BitDepth::Eight,
+        10 => BitDepth::Ten,
+        bits => {
+            return Err(format!(
+                "{bits}-bit input is not supported; use 8-bit or 10-bit input"
+            ));
+        }
+    };
+    config.chroma = header.format;
+    config.frame_rate = header.frame_rate;
+    config.content = header.content_description();
+    let content = &mut config.content;
+    if let Some(code_point) = req.color_primaries {
+        content.color_primaries = code_point;
+    }
+    if let Some(code_point) = req.transfer_characteristics {
+        content.transfer_characteristics = code_point;
+    }
+    if let Some(code_point) = req.matrix_coefficients {
+        content.matrix_coefficients = code_point;
+    }
+    if let Some(full) = req.full_range {
+        content.full_range = full;
+    }
+    if let Some(position) = req.chroma_sample_position {
+        content.chroma_sample_position = Some(position);
+    }
+    content.sample_aspect_ratio = req.sar.or(content.sample_aspect_ratio);
+    content.timing_info = req.timing_info;
+    content.mastering_display = req.mastering_display;
+    content.content_light_level = req.content_light;
+    let read = |path: &Option<PathBuf>| -> Result<Option<Vec<u8>>, String> {
+        path.as_ref()
+            .map(|p| ctx(std::fs::read(p), || format!("read {}", p.display())))
+            .transpose()
+    };
+    let metadata = &mut config.key_frame_metadata;
+    metadata.icc_profile = read(&req.icc)?;
+    metadata.itut_t35 = read(&req.itut_t35)?;
+    metadata.user_data_unregistered = read(&req.user_data_unregistered)?;
+    let frame_metadata = &mut config.frame_metadata;
+    frame_metadata.timecode = req.timecode;
+    frame_metadata.temporal_point_info = req.temporal_point_info;
+    frame_metadata.scan_type = req.scan_type_info;
+    frame_metadata.banding_hints = read(&req.banding_hints)?;
+    frame_metadata.decoded_frame_hash = req.frame_hash;
+    config.rate_control = req.rate_control();
+    config.preset = Preset::new(req.preset).map_err(|e| e.to_string())?;
+    if req.low_delay {
+        config.preset_overrides = LOW_DELAY
+            .iter()
+            .map(|&(field, value)| (field.to_owned(), value.to_owned()))
+            .collect();
+    }
+    config
+        .preset_overrides
+        .extend(req.preset_set.iter().cloned());
+    config.threads = req.threads;
+    config.tiles = if req.tile_widths.is_empty() && req.tile_heights.is_empty() {
+        req.tiles.clone()
+    } else if req.tiles == TileLayout::default() {
+        TileLayout::Explicit {
+            widths: req.tile_widths.clone(),
+            heights: req.tile_heights.clone(),
+        }
+    } else {
+        return Err("--tile-widths and --tile-heights need --tiles 1x1".to_owned());
+    };
+    config.tile_groups = req.tile_groups;
+    config.disable_loopfilters_across_tiles = req.disable_loopfilters_across_tiles;
+    config.keyint = req.keyint;
+    config.resize_denominator = req.resize_denominator;
+    config.resize_schedule.clone_from(&req.resize_schedule);
+    config.bridge_frames = req.bridge_frames;
+    config.crop = req.crop;
+    config.profile = req.profile.map(ProfileIdc::from_bits);
+    config.embedded_layers = req.embedded_layers;
+    config.extended_layer = req.extended_layer;
+    config.atlas = req.atlas;
+    config.bru = req.bru;
+    config.level = req.level;
+    config.tier = req.tier;
+    config.film_grain = req.film_grain;
+    config.denoise_noise_level = req.denoise_noise_level.unwrap_or(0);
+    config.film_grain_block_size = req
+        .film_grain_block_size
+        .unwrap_or(FilmGrainBlockSize::Size16);
+    config.film_grain_overlap = req.film_grain_overlap;
+    config.film_grain_update = req.film_grain_update;
+    config.cbr_padding = req.cbr_padding;
+    config.tune = req.tune;
+    config.fast_decode = req.fast_decode;
+    config.multi_frame_header = req.multi_frame_header;
+    config.single_picture = req.still;
+    config.decoder_model = req.decoder_model;
+    if req.ivf && (u16::try_from(header.width).is_err() || u16::try_from(header.height).is_err()) {
+        return Err("IVF output supports at most 65535 samples per side".to_owned());
+    }
+    if !req.sequence_change.is_empty() {
+        validate_sequence_changes(req, &config, &header)?;
+    }
+    if req.two_pass {
+        ctx(config.validate(), || {
+            "failed to create the encoder".to_owned()
+        })?;
+        config.first_pass = first_pass(req, &config)?;
+    }
+    let mut encoder = ctx(Encoder::new(config.clone()), || {
+        "failed to create the encoder".to_owned()
+    })?;
+    let mut writer = None;
+    let mut stdout = io::stdout().lock();
+    if req.stats {
+        writeln!(stdout, "frame,pts,qp,bits,psnr_y,psnr_u,psnr_v").map_err(|e| e.to_string())?;
+    }
+    let mut emit_packet = |packet: &Packet| -> Result<(), String> {
+        if writer.is_none() {
+            let output = ctx(File::create(&req.output), || {
+                format!("failed to create output file: {}", req.output.display())
+            })?;
+            let output = BufWriter::new(output);
+            writer = Some(if req.ivf {
+                Output::Ivf(IvfWriter::new(output, &config).map_err(|e| e.to_string())?)
+            } else {
+                Output::AnnexB(output)
+            });
+        }
+        match &mut writer {
+            Some(Output::Ivf(writer)) => writer.write_packet(packet).map_err(|e| e.to_string())?,
+            Some(Output::AnnexB(writer)) => {
+                writer.write_all(&packet.data).map_err(|e| e.to_string())?;
+            }
+            None => {}
+        }
+        if req.stats {
+            for s in &packet.stats {
+                writeln!(
+                    stdout,
+                    "{},{},{},{},{:.4},{:.4},{:.4}",
+                    s.frame_index, s.pts, s.qp, s.bits, s.psnr_y, s.psnr_u, s.psnr_v
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    };
+    let limit = if req.still {
+        1
+    } else {
+        req.limit.map_or(u64::MAX, NonZeroU64::get)
+    };
+    let mut next_change = 0usize;
+    let mut frames_read = 0u64;
+    for pts in 0..limit {
+        let Some(planes) = ctx(reader.read_frame(), || {
+            "failed to read Y4M input".to_owned()
+        })?
+        else {
+            break;
+        };
+        frames_read += 1;
+        if let Some(&(_, width, height)) = req
+            .sequence_change
+            .get(next_change)
+            .filter(|&&(at, _, _)| at == pts)
+        {
+            let mut next = config.clone();
+            next.width = width;
+            next.height = height;
+            let packets = ctx(encoder.reconfigure(next), || {
+                "failed to reconfigure the encoder for --sequence-change".to_owned()
+            })?;
+            for packet in packets {
+                emit_packet(&packet)?;
+            }
+            next_change += 1;
+        }
+        let frame = SourceFrame::new(&config, pts, planes).map_err(|e| e.to_string())?;
+        let active = encoder.config();
+        let frame = if active.width == header.width && active.height == header.height {
+            frame
+        } else {
+            frame.resized(active).map_err(|e| e.to_string())?
+        };
+        encoder.send_frame(frame).map_err(|e| e.to_string())?;
+        while let Some(packet) = encoder.receive_packet().map_err(|e| e.to_string())? {
+            emit_packet(&packet)?;
+        }
+    }
+    if let Some(&(frame, _, _)) = req.sequence_change.get(next_change) {
+        if writer.take().is_some() {
+            let _ = std::fs::remove_file(&req.output);
+        }
+        return Err(format!(
+            "--sequence-change at frame {frame} was not reached (input ended after {frames_read} frames)"
+        ));
+    }
+    encoder.flush().map_err(|e| e.to_string())?;
+    while let Some(packet) = encoder.receive_packet().map_err(|e| e.to_string())? {
+        emit_packet(&packet)?;
+    }
+    match writer {
+        Some(Output::Ivf(writer)) => {
+            writer.finish().map_err(|e| e.to_string())?;
+        }
+        Some(Output::AnnexB(mut writer)) => writer.flush().map_err(|e| e.to_string())?,
+        None => return Err("the input has no frames".to_owned()),
+    }
+    Ok(())
+}
+
+fn first_pass(req: &CliEncodeRequest, config: &Config) -> Result<Vec<u64>, String> {
+    if req.cbr {
+        return Err("--two-pass needs VBR, not --rc cbr".to_owned());
+    }
+    if req.input.as_os_str() == "-" {
+        return Err("--two-pass reads the input twice and needs a file, not stdin".to_owned());
+    }
+    let input = ctx(File::open(&req.input), || {
+        format!("failed to open input file: {}", req.input.display())
+    })?;
+    let mut reader = ctx(Y4mReader::new(BufReader::new(input)), || {
+        "failed to read Y4M input".to_owned()
+    })?;
+    let mut first = ctx(FirstPass::new(config), || {
+        "failed to create the first pass".to_owned()
+    })?;
+    for pts in 0..req.limit.map_or(u64::MAX, NonZeroU64::get) {
+        let Some(planes) = ctx(reader.read_frame(), || {
+            "failed to read Y4M input".to_owned()
+        })?
+        else {
+            break;
+        };
+        first
+            .send_frame(SourceFrame::new(config, pts, planes).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    }
+    first.finish().map_err(|e| e.to_string())
+}
+
+/// Validates and muxes independent Annex B streams for `splot mux`.
+///
+/// # Errors
+/// Returns an error message on mismatched `--xlayers`, unreadable inputs, or muxer failure.
+#[cold]
+#[inline(never)]
+pub fn mux_files(
+    inputs: &[PathBuf],
+    xlayers: Option<&[u8]>,
+    layer_records: u8,
+    atlas: bool,
+    doh_constraint: bool,
+) -> Result<Vec<u8>, String> {
+    let xlayers: std::borrow::Cow<'_, [u8]> = if let Some(list) = xlayers {
+        if list.len() != inputs.len() {
+            return Err(format!(
+                "--xlayers count ({}) must match input count ({}).",
+                list.len(),
+                inputs.len()
+            ));
+        }
+        std::borrow::Cow::Borrowed(list)
+    } else {
+        if inputs.len() > 31 {
+            return Err("Too many inputs for default extended layer IDs (max 8).".to_owned());
+        }
+        std::borrow::Cow::Owned((0..inputs.len() as u8).collect())
+    };
+    let mut buffers = Vec::with_capacity(inputs.len());
+    for path in inputs {
+        buffers.push(ctx(std::fs::read(path), || {
+            format!("failed to read input file: {}", path.display())
+        })?);
+    }
+    let streams: Vec<crate::MuxStream<'_>> = xlayers
+        .iter()
+        .zip(&buffers)
+        .map(|(&xlayer, data)| crate::MuxStream { xlayer, data })
+        .collect();
+    let options = crate::MuxOptions {
+        layer_records,
+        atlas,
+        doh_constraint,
+    };
+    ctx(crate::mux_streams(&streams, &options), || {
+        "failed to mux multistream bitstream".to_owned()
+    })
+}

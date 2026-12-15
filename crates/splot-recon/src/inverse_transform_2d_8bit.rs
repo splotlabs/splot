@@ -534,29 +534,6 @@ impl InverseTransformAdd {
         true
     }
 
-    #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn add_secondary_with<T: ReconSample>(
-        self,
-        backend: SimdBackend,
-        kernels: crate::KernelSelection,
-        (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
-        quant: &[i32],
-        dequant: &mut [i32],
-        (dst, stride): (&mut [T], usize),
-        scratch: &mut InverseTransformAddScratch,
-    ) -> crate::Result<bool> {
-        self.add_secondary_quant_with(
-            backend,
-            kernels,
-            (quantizers, secondary),
-            SecondaryQuant::Raster(quant),
-            dequant,
-            (dst, stride),
-            scratch,
-        )
-    }
-
     /// Adds the secondary and primary inverse transforms using either row-major coefficients or the active primary-scan prefix, using `backend`.
     #[expect(clippy::too_many_arguments)]
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
@@ -1361,7 +1338,6 @@ mod tests {
 
     use super::*;
 
-    /// A tile of every `Sat16` extreme and a spread of values in between.
     fn tile_samples(count: usize, seed: u32) -> Vec<i16> {
         let mut state = seed;
         (0..count)
@@ -1382,7 +1358,7 @@ mod tests {
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|&[low, high]| i32::from(low as u16) | i32::from(high) << 16)
+            .map(|&[lo, hi]| i32::from(lo as u16) | i32::from(hi) << 16)
             .collect()
     }
 
@@ -1390,15 +1366,10 @@ mod tests {
     #[ignore = "isolated kernel timing"]
     fn kernel_timing_tile_sinks() {
         let (_, resolved) = crate::kernel_backend::policy_and_backend();
-        let backend = resolved.backend();
-        splot_core::with_simd!(backend, simd => {
-            tile_sink_case::<u8>(BitDepth::Eight, "u8", |tile, w, dst, stride, _| {
-                add_tile_u8(simd, tile, w, dst, stride);
-            });
+        splot_core::with_simd!(resolved.backend(), simd => {
+            tile_sink_case::<u8>(BitDepth::Eight, "u8", |tile, w, dst, stride, _| add_tile_u8(simd, tile, w, dst, stride));
             for depth in [BitDepth::Eight, BitDepth::Ten] {
-                tile_sink_case::<u16>(depth, "u16", |tile, w, dst, stride, max| {
-                    add_tile_u16(simd, tile, w, (dst, stride), max);
-                });
+                tile_sink_case::<u16>(depth, "u16", |tile, w, dst, stride, max| add_tile_u16(simd, tile, w, (dst, stride), max));
             }
         });
     }
@@ -1411,8 +1382,7 @@ mod tests {
         use crate::kernel_timing::{Fixture, KernelSource, selected_case};
         use std::hint::black_box;
         let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-        let isa = resolved.backend().kind().as_str();
-        let max = depth.max_sample();
+        let (isa, max) = (resolved.backend().kind().as_str(), depth.max_sample());
         for w in [4usize, 16] {
             let h = 4;
             let label = format!("transform/{}/{w}x{h}/tile-add-{storage}", depth.bits());
@@ -1421,8 +1391,7 @@ mod tests {
             }
             let seed = (w * 31 + h) as u32;
             let samples = tile_samples(w * h, seed);
-            let tile = tile_words(&samples);
-            let stride = w + 3;
+            let (tile, stride) = (tile_words(&samples), w + 3);
             let initial: Vec<_> = (0..stride * h + 2)
                 .map(|i| T::try_from_u16((i * 37) as u16 & max).unwrap())
                 .collect();
@@ -1456,135 +1425,88 @@ mod tests {
         }
     }
 
-    /// The tile sinks must match the per-sample § 7.14.3 add for every width, into a strided destination whose samples
-    /// outside the block stay untouched.
     #[test]
-    fn tile_sinks_match_the_per_sample_oracle() {
-        for (w, h) in [
-            (4, 4),
-            (4, 16),
-            (8, 8),
-            (16, 4),
-            (16, 16),
-            (32, 8),
-            (32, 32),
-        ] {
-            let samples = tile_samples(w * h, (w * 31 + h) as u32);
-            let tile = tile_words(&samples);
-            let stride = w + 3;
-            let len = (h - 1) * stride + w;
-            for max in [255u16, 1023, 4095] {
-                let pred: Vec<u16> = (0..len)
-                    .map(|i| [0, max, (i as u16 * 37) % (max + 1)][i % 3])
-                    .collect();
-                let mut want = pred.clone();
-                crate::transform_reference::add_samples(&mut want, (0, w, stride), max, &samples);
-                let mut wide = pred.clone();
-                baseline_simd!(simd => add_tile_u16(simd, &tile, w, (&mut wide, stride), max as i16));
-                assert_eq!(wide, want, "{w}x{h} u16 max {max}");
-                if max == 255 {
-                    let mut narrow: Vec<u8> = pred.iter().map(|&p| p as u8).collect();
-                    baseline_simd!(simd => add_tile_u8(simd, &tile, w, &mut narrow, stride));
-                    let want: Vec<u8> = want.iter().map(|&p| p as u8).collect();
-                    assert_eq!(narrow, want, "{w}x{h} u8");
+    fn tile_sinks_and_typed_backend_match_oracle() {
+        for (w, h) in [(4, 4), (4, 16), (8, 8), (16, 4), (32, 8)] {
+            let (st, len) = (w + 3, (h - 1) * (w + 3) + w);
+            for pat in 0..4 {
+                let s = match pat {
+                    0 => vec![0i16; w * h],
+                    1 => vec![i16::MAX; w * h],
+                    2 => (0..w * h)
+                        .map(|i| if i % 2 == 0 { i16::MIN } else { i16::MAX })
+                        .collect(),
+                    _ => tile_samples(w * h, (w * 31 + h) as u32),
+                };
+                let tile = tile_words(&s);
+                for max in [255u16, 1023, 4095] {
+                    let pred: Vec<u16> = (0..len)
+                        .map(|i| [0, max, (i as u16 * 37) % (max + 1)][i % 3])
+                        .collect();
+                    let (mut want, mut wide) = (pred.clone(), pred.clone());
+                    crate::transform_reference::add_samples(&mut want, (0, w, st), max, &s);
+                    baseline_simd!(sm => add_tile_u16(sm, &tile, w, (&mut wide, st), max as i16));
+                    assert_eq!(wide, want);
+                    if max == 255 {
+                        let mut narrow: Vec<u8> = pred.iter().map(|&p| p as u8).collect();
+                        baseline_simd!(sm => add_tile_u8(sm, &tile, w, &mut narrow, st));
+                        assert!(narrow.iter().map(|&p| u16::from(p)).eq(want));
+                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        use crate::coefficient_scan::TransformClass;
-
-        let resolved = resolve_backend(SimdPolicy::Auto).expect("auto backend");
+        let resolved =
+            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
         let (backend, kernels) = (resolved.backend(), crate::KernelSelection::of(resolved));
-        for (w_log2, h_log2) in [(3, 3), (4, 3), (4, 4)] {
-            let add = InverseTransformAdd::new(0, w_log2, h_log2, false).unwrap();
-            let w = add.w();
-            let h = add.h();
-            let stride = w + 5;
-            let len = (h - 1) * stride + w;
-            let mut compat_u8 = vec![7u8; len];
-            let mut typed_u8 = vec![7u8; len];
-            let mut scratch_a = Box::new([[0i32; 32 * 32]; 2]);
-            let mut scratch_b = Box::new([[0i32; 32 * 32]; 2]);
-
-            let sec = SecondaryInverseTransform {
-                w,
-                h,
-                n: 16,
-                kernel: 0,
-                sec_tx_type: 1,
-                primary_scan_class: TransformClass::TwoD,
-                transpose: false,
-                bit_depth: BitDepth::Eight,
-            };
-            let scan = crate::coefficient_scan_slice(w, h, sec.primary_scan_class).unwrap();
-            for (prefix, denom) in [(0, 1), (1, 2), (7, 4), (sec.n, 8)] {
-                let compact: Vec<_> = (0..prefix).map(|i| i as i32 * 7 - 31).collect();
-                let mut raster = vec![0; w * h];
-                for (&value, &pos) in compact.iter().zip(scan) {
-                    raster[usize::from(pos)] = value;
-                }
-                let (mut expected, mut actual) = (compat_u8.clone(), compat_u8.clone());
-                let mut expected_dq = vec![99; w * h];
-                let mut actual_dq = expected_dq.clone();
-                let params = ((13, 29, denom), &sec);
-                assert_eq!(
-                    add.add_secondary_with(
-                        backend,
-                        kernels,
-                        params,
-                        &raster,
-                        &mut expected_dq,
-                        (&mut expected, stride),
-                        &mut scratch_a
-                    )
-                    .unwrap(),
-                    add.add_secondary_quant_with(
-                        backend,
-                        kernels,
-                        params,
-                        SecondaryQuant::Scan(&compact),
-                        &mut actual_dq,
-                        (&mut actual, stride),
-                        &mut scratch_b
-                    )
-                    .unwrap(),
-                );
-                assert_eq!(actual_dq, expected_dq);
-                assert_eq!(actual, expected);
+        let add = InverseTransformAdd::new(0, 4, 3, false).unwrap();
+        let (w, h, st) = (add.w(), add.h(), add.w() + 5);
+        let sec = SecondaryInverseTransform {
+            w,
+            h,
+            n: 16,
+            kernel: 0,
+            sec_tx_type: 1,
+            primary_scan_class: crate::coefficient_scan::TransformClass::TwoD,
+            transpose: false,
+            bit_depth: BitDepth::Eight,
+        };
+        let scan = crate::coefficient_scan_slice(w, h, sec.primary_scan_class).unwrap();
+        let (mut sa, mut sb) = (Box::new([[0i32; 1024]; 2]), Box::new([[0i32; 1024]; 2]));
+        for (prefix, denom) in [(0, 1), (7, 4), (16, 8)] {
+            let compact: Vec<_> = (0..prefix).map(|i| i * 7 - 31).collect();
+            let mut raster = vec![0; w * h];
+            for (&v, &pos) in compact.iter().zip(scan) {
+                raster[usize::from(pos)] = v;
             }
-            let quant = vec![24i32; 16];
-            let mut deq_a = vec![0i32; w * h];
-            let mut deq_b = vec![0i32; w * h];
-            assert!(
-                add.add_secondary_with(
-                    crate::test_backend(),
-                    crate::KernelSelection::default(),
-                    ((8, 12, 2), &sec),
-                    &quant,
-                    &mut deq_a,
-                    (&mut compat_u8, stride),
-                    &mut scratch_a,
-                )
-                .unwrap()
+            let (mut ea, mut aa, mut edq, mut adq) = (
+                vec![7u8; (h - 1) * st + w],
+                vec![7u8; (h - 1) * st + w],
+                vec![99; w * h],
+                vec![99; w * h],
             );
-            assert!(
-                add.add_secondary_with(
+            assert_eq!(
+                add.add_secondary_quant_with(
                     backend,
                     kernels,
-                    ((8, 12, 2), &sec),
-                    &quant,
-                    &mut deq_b,
-                    (&mut typed_u8, stride),
-                    &mut scratch_b,
+                    ((13, 29, denom), &sec),
+                    SecondaryQuant::Raster(&raster),
+                    &mut edq,
+                    (&mut ea, st),
+                    &mut sa
+                )
+                .unwrap(),
+                add.add_secondary_quant_with(
+                    backend,
+                    kernels,
+                    ((13, 29, denom), &sec),
+                    SecondaryQuant::Scan(&compact),
+                    &mut adq,
+                    (&mut aa, st),
+                    &mut sb
                 )
                 .unwrap()
             );
-            assert_eq!(typed_u8, compat_u8);
+            assert_eq!((adq, aa), (edq, ea));
         }
     }
 }

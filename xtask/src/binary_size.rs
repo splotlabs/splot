@@ -2,26 +2,21 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Release size budgets (`cargo xtask check-binary-size`).
-//!
-//! Builds the production `splot` CLI binary and `libsplot_capi` shared library and fails when either artifact exceeds the host target budget in `tests/perf/binary-size.toml`. When `readelf` is available, also prints `.text` and `.rodata` section sizes for quick size-growth attribution.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-/// Budget file, relative to the workspace root.
+use crate::util::{cargo_bin, load_toml, run_cmd, target_profile_dir};
+
 const BUDGET_REL: &str = "tests/perf/binary-size.toml";
-/// An artifact this far below its budget asks for a lower budget.
 const SLACK_BYTES: u64 = 100_000;
 
 #[derive(Deserialize)]
 struct Budgets {
-    /// Largest allowed size in bytes of the `splot` CLI binary, by `<arch>-<os>`.
     budget: BTreeMap<String, u64>,
-    /// Largest allowed size in bytes of the `libsplot_capi` shared library, by `<arch>-<os>`.
     capi_budget: BTreeMap<String, u64>,
 }
 
@@ -32,17 +27,27 @@ pub(crate) enum Artifact {
 }
 
 pub(crate) fn check_binary_size(root: &Path, artifact: Option<Artifact>) -> Result<()> {
-    let text = std::fs::read_to_string(root.join(BUDGET_REL))
-        .with_context(|| format!("failed to read {BUDGET_REL}"))?;
-    let budgets: Budgets =
-        toml::from_str(&text).with_context(|| format!("failed to parse {BUDGET_REL}"))?;
+    let budgets: Budgets = load_toml(&root.join(BUDGET_REL))?;
     let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     if artifact != Some(Artifact::Capi) {
         let cli = crate::conformance::build_splot_binary(root, true)?;
         check_artifact("splot", &cli, budgets.budget.get(&target).copied(), &target)?;
     }
     if artifact != Some(Artifact::Cli) {
-        let capi = build_capi(root)?;
+        let out = run_cmd(
+            &cargo_bin(),
+            Some(root),
+            &[],
+            &["build", "--release", "-p", "splot-capi", "--locked"],
+        )?;
+        if !out.status.success() {
+            bail!("cargo build --release -p splot-capi failed");
+        }
+        let capi = target_profile_dir(root, "release").join(format!(
+            "{}splot_capi{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ));
         check_artifact(
             "libsplot_capi",
             &capi,
@@ -53,33 +58,17 @@ pub(crate) fn check_binary_size(root: &Path, artifact: Option<Artifact>) -> Resu
     Ok(())
 }
 
-fn build_capi(root: &Path) -> Result<PathBuf> {
-    let status = Command::new(env!("CARGO"))
-        .current_dir(root)
-        .args(["build", "--release", "-p", "splot-capi", "--locked"])
-        .status()
-        .context("failed to run cargo build")?;
-    if !status.success() {
-        bail!("cargo build --release -p splot-capi failed");
-    }
-    let release_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(|| root.join("target"), PathBuf::from)
-        .join("release");
-    let capi_filename = format!(
-        "{}splot_capi{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    Ok(release_dir.join(capi_filename))
-}
-
 fn check_artifact(artifact: &str, path: &Path, budget: Option<u64>, target: &str) -> Result<()> {
     let size = std::fs::metadata(path)
-        .with_context(|| format!("failed to read {}", path.display()))?
+        .with_context(|| format!("stat {}", path.display()))?
         .len();
     let mut line = verdict(artifact, size, budget, target)?;
-    if let Some(sections) = section_summary(path) {
-        line.push_str(&sections);
+    if let Ok(out) = run_cmd("readelf", None, &[], &["-SW", &path.to_string_lossy()])
+        && out.status.success()
+        && let Ok(s) = String::from_utf8(out.stdout)
+        && let Some(secs) = parse_elf_sections(&s)
+    {
+        line.push_str(&secs);
     }
     println!("{line}");
     Ok(())
@@ -93,8 +82,7 @@ fn verdict(artifact: &str, size: u64, budget: Option<u64>, target: &str) -> Resu
     };
     if size > budget {
         bail!(
-            "{target}: {artifact} is {size} bytes, {} over the budget of {budget}; \
-             remove the growth, or raise the budget in {BUDGET_REL} and give the reason in the PR",
+            "{target}: {artifact} is {size} bytes, {} over budget {budget}",
             size - budget
         );
     }
@@ -105,49 +93,29 @@ fn verdict(artifact: &str, size: u64, budget: Option<u64>, target: &str) -> Resu
     Ok(line)
 }
 
-fn section_summary(path: &Path) -> Option<String> {
-    let output = Command::new("readelf")
-        .args(["-SW"])
-        .arg(path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    parse_elf_sections(&stdout)
-}
-
-fn parse_elf_sections(readelf_output: &str) -> Option<String> {
-    let mut text_bytes = None;
-    let mut rodata_bytes = None;
-    for line in readelf_output.lines() {
-        let Some((_, after_nr)) = line.split_once(']') else {
+fn parse_elf_sections(output: &str) -> Option<String> {
+    let (mut text, mut rodata) = (None, None);
+    for line in output.lines() {
+        let Some((_, after)) = line.split_once(']') else {
             continue;
         };
-        let mut cols = after_nr.split_whitespace();
-        let Some(name) = cols.next() else {
+        let mut cols = after.split_whitespace();
+        let Some(name @ (".text" | ".rodata")) = cols.next() else {
             continue;
         };
-        if !matches!(name, ".text" | ".rodata") {
-            continue;
-        }
-        let Some(size_hex) = cols.nth(3) else {
+        let Some(sz) = cols.nth(3).and_then(|h| u64::from_str_radix(h, 16).ok()) else {
             continue;
         };
-        let Ok(size) = u64::from_str_radix(size_hex, 16) else {
-            continue;
-        };
-        match name {
-            ".text" => text_bytes = Some(size),
-            ".rodata" => rodata_bytes = Some(size),
-            _ => {}
+        if name == ".text" {
+            text = Some(sz);
+        } else {
+            rodata = Some(sz);
         }
     }
-    match (text_bytes, rodata_bytes) {
-        (Some(text), Some(rodata)) => Some(format!(" (.text {text}, .rodata {rodata})")),
-        (Some(text), None) => Some(format!(" (.text {text})")),
-        (None, Some(rodata)) => Some(format!(" (.rodata {rodata})")),
+    match (text, rodata) {
+        (Some(t), Some(r)) => Some(format!(" (.text {t}, .rodata {r})")),
+        (Some(t), None) => Some(format!(" (.text {t})")),
+        (None, Some(r)) => Some(format!(" (.rodata {r})")),
         (None, None) => None,
     }
 }
@@ -155,30 +123,17 @@ fn parse_elf_sections(readelf_output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{parse_elf_sections, verdict};
+
     #[test]
-    fn size_over_budget_or_without_budget_fails() {
+    fn verdicts_and_readelf_parsing() {
         assert!(verdict("splot", 101, Some(100), "x86_64-linux").is_err());
         assert!(verdict("libsplot_capi", 101, Some(100), "x86_64-linux").is_err());
         assert!(verdict("splot", 100, None, "riscv64-linux").is_err());
-    }
-    #[test]
-    fn size_within_budget_passes_and_reports_slack() {
-        let exact = verdict("splot", 100, Some(100), "x86_64-linux").unwrap_or_default();
+        let exact = verdict("splot", 100, Some(100), "x86_64-linux").unwrap();
         assert!(exact.contains("splot is 100 bytes") && !exact.contains("lower"));
-        let capi_slack =
-            verdict("libsplot_capi", 100, Some(200_000), "x86_64-linux").unwrap_or_default();
-        assert!(
-            capi_slack.contains("libsplot_capi is 100 bytes")
-                && capi_slack.contains("lower the budget")
-        );
-    }
-    #[test]
-    fn parses_text_and_rodata_from_readelf_output() {
-        let sample = "\
-  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al\n\
-  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0\n\
-  [10] .rodata           PROGBITS        0000000000001e40 001e40 1378cc 00 AMS  0   0 32\n\
-  [16] .text             PROGBITS        000000000018bc50 18ac50 64f863 00  AX  0   0 16\n";
+        let slack = verdict("libsplot_capi", 100, Some(200_000), "x86_64-linux").unwrap();
+        assert!(slack.contains("libsplot_capi is 100 bytes") && slack.contains("lower the budget"));
+        let sample = "  [ 0] NULL 0 0 0 0 0 0 0\n  [10] .rodata PROGBITS 00001e40 001e40 1378cc 00 AMS 0 0 32\n  [16] .text PROGBITS 0018bc50 18ac50 64f863 00 AX 0 0 16\n";
         assert_eq!(
             parse_elf_sections(sample).as_deref(),
             Some(" (.text 6617187, .rodata 1276108)")

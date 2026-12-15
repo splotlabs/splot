@@ -6,10 +6,12 @@
 use std::collections::TryReserveError;
 use std::num::NonZeroU32;
 use std::ops::Range;
+use std::sync::Arc;
 
 use splot_core::symbol::Symbol;
 
 use super::cdf::block_context::{IntraJointMode, IntraYMode, MrlSelection};
+use crate::support::decode_buffers::SegmentIdCellPool;
 use crate::support::reusable_scratch::{recycle_pooled_vec, take_pooled_vec};
 use crate::tile::SbRowWindow;
 
@@ -22,49 +24,35 @@ pub struct MiGrid<T> {
     rows: usize,
     cols: usize,
     window: SbRowWindow,
-    /// [`SbRowWindow::readable_rows`] of `window`.
     readable: (usize, usize, usize),
     default: T,
     cells: Vec<T>,
 }
 
 impl<T: Copy> MiGrid<T> {
-    fn empty(default: T) -> Self {
-        Self {
-            origin_row: 0,
-            origin_col: 0,
-            rows: 0,
-            cols: 0,
-            window: SbRowWindow::new(0, SbRowWindow::WHOLE_TILE_SB_H4),
-            readable: (0, 0, 0),
-            default,
-            cells: Vec::new(),
-        }
+    crate_getters! {
+        fn empty(default: T) -> Self => Self { origin_row: 0, origin_col: 0, rows: 0, cols: 0, window: SbRowWindow::new(0, SbRowWindow::WHOLE_TILE_SB_H4), readable: (0, 0, 0), default, cells: Vec::new() };
+        pub(crate) fn into_cells(self) -> Vec<T> => self.cells;
+        pub(crate) fn window_violated(&self) -> bool => self.window.violated();
     }
+    pub_getters! { "Moves the window down to the superblock row holding tile row `row`." fn enter_row(&mut self, row: usize) => { self.enter_block((row, self.origin_col)); }; }
 
-    pub(crate) fn into_cells(self) -> Vec<T> {
-        self.cells
-    }
-
-    pub(crate) fn window_violated(&self) -> bool {
-        self.window.violated()
-    }
-
-    /// A tile cell outside the window reads as the default value.
     #[expect(clippy::inline_always, reason = "measured: per-block neighbour reads")]
     #[inline(always)]
     pub(crate) fn cell(&self, row: usize, col: usize) -> Option<T> {
-        let row = row.wrapping_sub(self.origin_row);
-        let col = col.wrapping_sub(self.origin_col);
+        let (row, col) = (
+            row.wrapping_sub(self.origin_row),
+            col.wrapping_sub(self.origin_col),
+        );
         if row >= self.rows || col >= self.cols {
             return None;
         }
-        Some(self.plane_row(row).map_or(self.default, |plane_row| {
-            self.cells[plane_row * self.cols + col]
-        }))
+        Some(
+            self.plane_row(row)
+                .map_or(self.default, |pr| self.cells[pr * self.cols + col]),
+        )
     }
 
-    /// [`SbRowWindow::plane_row`] of tile row `row`, the readable rows inline.
     #[expect(clippy::inline_always, reason = "measured: per-block neighbour reads")]
     #[inline(always)]
     fn plane_row(&self, row: usize) -> Option<usize> {
@@ -82,29 +70,27 @@ impl<T: Copy> MiGrid<T> {
     }
 
     #[inline(never)]
-    pub(crate) fn record_block(&mut self, pos: (usize, usize), extent: (usize, usize), value: T) {
-        let (n4w, n4h) = extent;
+    pub(crate) fn record_block(
+        &mut self,
+        pos: (usize, usize),
+        (n4w, n4h): (usize, usize),
+        value: T,
+    ) {
         let Some((r, c)) = self.enter_block(pos) else {
             return;
         };
-        let row_end = r.saturating_add(n4h).min(self.rows);
-        let col_end = c.saturating_add(n4w).min(self.cols);
-        for row in r..row_end {
-            if let Some(plane_row) = self.plane_row(row) {
-                let start = plane_row * self.cols;
-                crate::support::fill_mi_run(&mut self.cells[start + c..start + col_end], value);
+        let (re, ce) = (
+            r.saturating_add(n4h).min(self.rows),
+            c.saturating_add(n4w).min(self.cols),
+        );
+        for row in r..re {
+            if let Some(pr) = self.plane_row(row) {
+                let s = pr * self.cols;
+                crate::support::fill_mi_run(&mut self.cells[s + c..s + ce], value);
             }
         }
     }
 
-    /// Moves the window down to the superblock row holding tile row `row`.
-    #[inline]
-    pub fn enter_row(&mut self, row: usize) {
-        self.enter_block((row, self.origin_col));
-    }
-
-    /// Calls `visit` with the cells of each tile row in `rows` the window
-    /// holds, over the tile columns `cols`.
     #[inline]
     pub fn visit_cells(
         &mut self,
@@ -112,29 +98,31 @@ impl<T: Copy> MiGrid<T> {
         cols: &Range<usize>,
         mut visit: impl FnMut(&mut [T]),
     ) {
-        let start = cols.start.saturating_sub(self.origin_col).min(self.cols);
-        let end = cols.end.saturating_sub(self.origin_col).min(self.cols);
+        let (start, end) = (
+            cols.start.saturating_sub(self.origin_col).min(self.cols),
+            cols.end.saturating_sub(self.origin_col).min(self.cols),
+        );
         for row in rows {
-            let Some(plane_row) = row
+            let Some(pr) = row
                 .checked_sub(self.origin_row)
-                .and_then(|row| self.window.plane_row(row))
+                .and_then(|r| self.window.plane_row(r))
             else {
                 continue;
             };
-            let base = plane_row * self.cols;
+            let base = pr * self.cols;
             if let Some(cells) = self.cells.get_mut(base + start..base + end) {
                 visit(cells);
             }
         }
     }
 
-    /// Moves the window to a block at tile position `pos` and returns it
-    /// tile-relative, or `None` outside the tile.
     #[expect(clippy::inline_always, reason = "measured: once per recorded block")]
     #[inline(always)]
     fn enter_block(&mut self, (r, c): (usize, usize)) -> Option<(usize, usize)> {
-        let r = r.checked_sub(self.origin_row)?;
-        let c = c.checked_sub(self.origin_col)?;
+        let (r, c) = (
+            r.checked_sub(self.origin_row)?,
+            c.checked_sub(self.origin_col)?,
+        );
         if r >= self.rows || c >= self.cols {
             return None;
         }
@@ -157,33 +145,35 @@ impl<T: Copy> MiGrid<T> {
 impl<T: Copy + Send + 'static> MiGrid<T> {
     #[expect(clippy::too_many_arguments)]
     fn new_for_tile<E>(
-        row_range: Range<usize>,
-        col_range: Range<usize>,
+        rr: Range<usize>,
+        cr: Range<usize>,
         sb_h4: usize,
         default: T,
-        empty_dimensions: impl FnOnce(usize, usize) -> E,
-        arithmetic_overflow: impl FnOnce(&'static str, usize, usize) -> E,
-        allocation: impl FnOnce(TryReserveError) -> E,
-        preallocate_check: Result<(), E>,
+        empty: impl FnOnce(usize, usize) -> E,
+        overflow: impl FnOnce(&'static str, usize, usize) -> E,
+        alloc: impl FnOnce(TryReserveError) -> E,
+        precheck: Result<(), E>,
     ) -> Result<Self, E> {
-        let rows = row_range.end.saturating_sub(row_range.start);
-        let cols = col_range.end.saturating_sub(col_range.start);
+        let (rows, cols) = (
+            rr.end.saturating_sub(rr.start),
+            cr.end.saturating_sub(cr.start),
+        );
         if rows == 0 || cols == 0 {
-            return Err(empty_dimensions(rows, cols));
+            return Err(empty(rows, cols));
         }
-        preallocate_check?;
+        precheck?;
         let window = SbRowWindow::new(rows, sb_h4);
         let len = window
             .plane_rows()
             .checked_mul(cols)
-            .ok_or_else(|| arithmetic_overflow("mi_rows * mi_cols", rows, cols))?;
+            .ok_or_else(|| overflow("mi_rows * mi_cols", rows, cols))?;
         let mut cells = take_pooled_vec::<T>(len);
         cells.clear();
-        cells.try_reserve_exact(len).map_err(allocation)?;
+        cells.try_reserve_exact(len).map_err(alloc)?;
         cells.resize(len, default);
         Ok(Self {
-            origin_row: row_range.start,
-            origin_col: col_range.start,
+            origin_row: rr.start,
+            origin_col: cr.start,
             rows,
             cols,
             window,
@@ -194,15 +184,11 @@ impl<T: Copy + Send + 'static> MiGrid<T> {
     }
 }
 
-fn require_nonzero<E>(value: usize, error: E) -> Result<(), E> {
-    if value == 0 { Err(error) } else { Ok(()) }
-}
-
 macro_rules! mi_grid_new_for_tile {
-    ($err:ident, $default:expr, $row_range:expr, $col_range:expr, $sb_h4:expr, $precheck:expr $(,)?) => {
+    ($err:ident, $default:expr, $rows:expr, $cols:expr, $sb_h4:expr, $precheck:expr $(,)?) => {
         MiGrid::new_for_tile(
-            $row_range,
-            $col_range,
+            $rows,
+            $cols,
             $sb_h4,
             $default,
             |mi_rows, mi_cols| $err::EmptyDimensions { mi_rows, mi_cols },
@@ -217,43 +203,41 @@ macro_rules! mi_grid_new_for_tile {
     };
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LumaPalette {
-    size: u8,
-    colors: [u16; PALETTE_MAX_SIZE],
-}
-
-impl LumaPalette {
-    /// Builds a 2 through 8 color palette from a `TilePaletteYSizeCdf` symbol.
-    pub fn from_size_symbol(size_symbol: Symbol, colors: [u16; PALETTE_MAX_SIZE]) -> Self {
-        Self {
-            size: size_symbol.get() + 2,
-            colors,
-        }
+pub_structs! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct LumaPalette { size: u8, colors: [u16; PALETTE_MAX_SIZE] }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct IntraFacts {
+        pub(super) palette: Option<NonZeroU32>, joint_mode: IntraJointMode,
+        y_mode: IntraYMode, angle_delta_y: i8, bits: u8,
     }
-
-    pub const fn size(self) -> usize {
-        self.size as usize
+    #[derive(Clone, Copy)]
+    pub struct IntraNeighbours {
+        joint: [IntraJointMode; 2], npos_any: u8, npos_both: u8, above_left_bits: [u8; 2],
     }
-
-    pub(crate) fn colors(self) -> [u16; PALETTE_MAX_SIZE] {
-        self.colors
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct TileIntraFactsState { grid: MiGrid<IntraFacts> }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct TileSegmentIdState { grid: MiGrid<u8>, predicted: MiGrid<u8> }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct TileIntraYModeFacts { pub(crate) y_mode: IntraYMode, pub(crate) angle_delta_y: i8 }
+    #[derive(Clone, Debug, Default)]
+    pub struct FrameSegmentIdMap {
+        mi_rows: usize, mi_cols: usize, cells: Vec<u8>, cell_pool: Option<Arc<SegmentIdCellPool>>,
     }
-}
-
-/// The § 5.20.4.1 intra arrays of one mode-info position (`YModes` with its
-/// angle, the joint mode, `FscModes`, `UseDip`, `UsesMrls`, the luma palette
-/// and the § 7.11.2 smoothness of `YModes`), so a leaf writes one cell.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IntraFacts {
-    pub(super) palette: Option<NonZeroU32>,
-    joint_mode: IntraJointMode,
-    y_mode: IntraYMode,
-    angle_delta_y: i8,
-    bits: u8,
 }
 
 const _: () = assert!(size_of::<IntraFacts>() == 8);
+
+impl LumaPalette {
+    pub_getters! {
+        "Builds a 2 through 8 color palette from a `TilePaletteYSizeCdf` symbol."
+        fn from_size_symbol(size_symbol: Symbol, colors: [u16; PALETTE_MAX_SIZE]) -> Self => Self { size: size_symbol.get() + 2, colors };
+        "Number of active palette colors."
+        const fn size(self) -> usize => self.size as usize;
+    }
+    crate_getters! { pub(crate) fn colors(self) -> [u16; PALETTE_MAX_SIZE] => self.colors; }
+}
 
 impl IntraFacts {
     const HAS_Y_MODE: u8 = 1;
@@ -262,10 +246,7 @@ impl IntraFacts {
     const DIP: u8 = 1 << 3;
     const MRL: u8 = 1 << 4;
     const MRL_SECONDARY: u8 = 1 << 5;
-    /// Marks [`Self::ABSENT`], which no flag test reads as set.
     const ABSENT_BIT: u8 = 1 << 7;
-
-    /// A position no intra leaf has published.
     pub(crate) const NONE: Self = Self {
         palette: None,
         joint_mode: IntraJointMode::DC,
@@ -273,8 +254,6 @@ impl IntraFacts {
         angle_delta_y: 0,
         bits: 0,
     };
-
-    /// A position outside the tile.
     pub(super) const ABSENT: Self = Self {
         bits: Self::ABSENT_BIT,
         ..Self::NONE
@@ -287,72 +266,37 @@ impl IntraFacts {
         fsc_mode: u8,
         mrl: MrlSelection,
     ) -> Self {
-        let flag = |set: bool, bit: u8| if set { bit } else { 0 };
+        let f = |set: bool, bit: u8| if set { bit } else { 0 };
         Self {
             palette: None,
             joint_mode,
             y_mode,
             angle_delta_y,
             bits: Self::HAS_Y_MODE
-                | flag(y_mode.is_smooth(), Self::SMOOTH)
-                | flag(fsc_mode != 0, Self::FSC)
-                | flag(mrl.is_active(), Self::MRL)
-                | flag(mrl.is_secondary(), Self::MRL_SECONDARY),
+                | f(y_mode.is_smooth(), Self::SMOOTH)
+                | f(fsc_mode != 0, Self::FSC)
+                | f(mrl.is_active(), Self::MRL)
+                | f(mrl.is_secondary(), Self::MRL_SECONDARY),
         }
     }
-
-    #[must_use]
-    pub(crate) const fn with_dip(mut self, use_dip: bool) -> Self {
-        self.bits = self.bits & !Self::DIP | if use_dip { Self::DIP } else { 0 };
-        self
+    crate_getters! {
+        #[must_use] pub(crate) const fn with_dip(self, use_dip: bool) -> Self => Self { bits: self.bits & !Self::DIP | if use_dip { Self::DIP } else { 0 }, ..self };
+        pub(crate) const fn intrabc() -> Self => Self { bits: Self::HAS_Y_MODE, ..Self::NONE };
+        pub(crate) const fn y_mode_facts(self) -> Option<TileIntraYModeFacts> => if self.bits & Self::HAS_Y_MODE == 0 { None } else { Some(TileIntraYModeFacts { y_mode: self.y_mode, angle_delta_y: self.angle_delta_y }) };
     }
-
-    /// An intra block copy leaf: § 5.20.5.3 `DC_PRED`, which an SDP
-    /// chroma-part leaf reads as its collocated luma mode.
-    pub(crate) const fn intrabc() -> Self {
-        Self {
-            bits: Self::HAS_Y_MODE,
-            ..Self::NONE
-        }
-    }
-
-    pub(crate) const fn y_mode_facts(self) -> Option<TileIntraYModeFacts> {
-        if self.bits & Self::HAS_Y_MODE == 0 {
-            return None;
-        }
-        Some(TileIntraYModeFacts {
-            y_mode: self.y_mode,
-            angle_delta_y: self.angle_delta_y,
-        })
-    }
-}
-
-/// The neighbour facts one luma leaf's mode syntax reads: the § 8.3.2
-/// `get_joint_mode` probes, the first two `NPos` positions, and the above
-/// and left positions of the § 7.11.2 smoothness.
-#[derive(Clone, Copy)]
-pub struct IntraNeighbours {
-    joint: [IntraJointMode; 2],
-    /// The OR and the AND of the flag bits at the first two `NPos` positions.
-    npos_any: u8,
-    npos_both: u8,
-    above_left_bits: [u8; 2],
 }
 
 impl IntraNeighbours {
-    /// The facts at the left-bottom, above-right, left-top and above-left
-    /// probes; `above_in_row` is whether the row above is in the block's
-    /// superblock row, as the `NPos` selection requires (the left column is).
     #[expect(clippy::inline_always, reason = "measured: once per intra luma leaf")]
     #[inline(always)]
     pub(super) fn from_probes(probes: [IntraFacts; 4], above_in_row: bool) -> Self {
-        let [left_bottom, above_right, left_top, above_left] = probes;
+        let [lb, ar, lt, al] = probes;
         let (mut npos_any, mut npos_both, mut len) = (0, 0, 0);
         for (facts, in_row) in [
-            (left_bottom, true),
-            (above_right, above_in_row),
-            (left_top, true),
-            (above_left, above_in_row),
+            (lb, true),
+            (ar, above_in_row),
+            (lt, true),
+            (al, above_in_row),
         ] {
             if in_row && facts.bits & IntraFacts::ABSENT_BIT == 0 && len < 2 {
                 npos_both = npos_any & facts.bits;
@@ -361,118 +305,58 @@ impl IntraNeighbours {
             }
         }
         Self {
-            joint: [left_bottom.joint_mode, above_right.joint_mode],
+            joint: [lb.joint_mode, ar.joint_mode],
             npos_any,
             npos_both,
-            above_left_bits: [above_left.bits, left_top.bits],
+            above_left_bits: [al.bits, lt.bits],
         }
     }
-
-    #[inline]
-    pub const fn joint_modes(self) -> [IntraJointMode; 2] {
-        self.joint
+    crate_getters! { const fn npos_sum(self, bit: u8) -> usize => (self.npos_any & bit != 0) as usize + (self.npos_both & bit != 0) as usize; }
+    pub_getters! {
+        "Left-bottom and above-right joint modes." const fn joint_modes(self) -> [IntraJointMode; 2] => self.joint;
+        "Context for `y_mode_index`." const fn y_mode_index_ctx(self) -> usize => self.joint[0].is_directional() as usize + self.joint[1].is_directional() as usize;
+        "Context for `fsc_mode`." const fn fsc_mode_ctx(self) -> usize => self.npos_sum(IntraFacts::FSC);
+        "Context for `use_dip`." const fn use_dip_ctx(self) -> usize => self.npos_sum(IntraFacts::DIP);
+        "Context for `mrl_index`." const fn mrl_index_ctx(self) -> usize => self.npos_sum(IntraFacts::MRL);
+        "Context for `mrl_sec_index`." const fn mrl_sec_index_ctx(self) -> usize => self.npos_sum(IntraFacts::MRL_SECONDARY);
+        "`(above, left)` smoothness of the luma neighbours." const fn smoothness(self) -> (bool, bool) => (self.above_left_bits[0] & IntraFacts::SMOOTH != 0, self.above_left_bits[1] & IntraFacts::SMOOTH != 0);
     }
-
-    pub const fn y_mode_index_ctx(self) -> usize {
-        self.joint[0].is_directional() as usize + self.joint[1].is_directional() as usize
-    }
-
-    const fn npos_sum(self, bit: u8) -> usize {
-        (self.npos_any & bit != 0) as usize + (self.npos_both & bit != 0) as usize
-    }
-
-    #[inline]
-    pub const fn fsc_mode_ctx(self) -> usize {
-        self.npos_sum(IntraFacts::FSC)
-    }
-
-    pub const fn use_dip_ctx(self) -> usize {
-        self.npos_sum(IntraFacts::DIP)
-    }
-
-    #[inline]
-    pub const fn mrl_index_ctx(self) -> usize {
-        self.npos_sum(IntraFacts::MRL)
-    }
-
-    pub const fn mrl_sec_index_ctx(self) -> usize {
-        self.npos_sum(IntraFacts::MRL_SECONDARY)
-    }
-
-    /// `(above, left)` smoothness of the luma neighbours.
-    pub const fn smoothness(self) -> (bool, bool) {
-        (
-            self.above_left_bits[0] & IntraFacts::SMOOTH != 0,
-            self.above_left_bits[1] & IntraFacts::SMOOTH != 0,
-        )
-    }
-}
-
-/// The luma facts of the tile's SDP luma-part leaves, which the chroma part
-/// of the same region reads at its own position (§ 5.20.5.3). Every other
-/// intra neighbour fact rides on the edge lines of `TileMiSizeState`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TileIntraFactsState {
-    grid: MiGrid<IntraFacts>,
 }
 
 impl TileIntraFactsState {
     pub fn new_for_tile(
-        row_range: Range<usize>,
-        col_range: Range<usize>,
+        rows: Range<usize>,
+        cols: Range<usize>,
         sb_size4: usize,
     ) -> Result<Self, TileIntraFactsStateError> {
-        let grid = mi_grid_new_for_tile!(
-            TileIntraFactsStateError,
-            IntraFacts::NONE,
-            row_range,
-            col_range,
-            sb_size4,
-            require_nonzero(sb_size4, TileIntraFactsStateError::EmptySuperblockSize),
-        )?;
-        Ok(Self { grid })
+        let pre = if sb_size4 == 0 {
+            Err(TileIntraFactsStateError::EmptySuperblockSize)
+        } else {
+            Ok(())
+        };
+        Ok(Self {
+            grid: mi_grid_new_for_tile!(
+                TileIntraFactsStateError,
+                IntraFacts::NONE,
+                rows,
+                cols,
+                sb_size4,
+                pre
+            )?,
+        })
     }
-
-    /// The tile cannot publish collocated SDP luma facts.
-    pub(crate) fn disabled() -> Self {
-        Self {
-            grid: MiGrid::empty(IntraFacts::NONE),
-        }
+    pub_getters! {
+        "Whether the leaf at `(r, c)` uses FSC." fn uses_fsc_at(&self, r: usize, c: usize) -> bool => self.grid.cell(r, c).is_some_and(|f| f.bits & IntraFacts::FSC != 0);
+        "Mutable backing MI grid." fn grid_mut(&mut self) -> &mut MiGrid<IntraFacts> => &mut self.grid;
     }
-
-    pub(crate) fn y_mode_facts_at(&self, r: usize, c: usize) -> Option<TileIntraYModeFacts> {
-        self.grid.cell(r, c).and_then(IntraFacts::y_mode_facts)
-    }
-
-    pub fn uses_fsc_at(&self, r: usize, c: usize) -> bool {
-        self.grid
-            .cell(r, c)
-            .is_some_and(|facts| facts.bits & IntraFacts::FSC != 0)
-    }
-
-    /// Whether an access touched a row the window had already reused.
-    pub(crate) fn window_violated(&self) -> bool {
-        self.grid.window_violated()
-    }
-
-    pub fn grid_mut(&mut self) -> &mut MiGrid<IntraFacts> {
-        &mut self.grid
-    }
-
-    pub(crate) fn recycle(self) {
-        recycle_pooled_vec(self.grid.into_cells());
+    crate_getters! {
+        pub(crate) fn disabled() -> Self => Self { grid: MiGrid::empty(IntraFacts::NONE) };
+        pub(crate) fn y_mode_facts_at(&self, r: usize, c: usize) -> Option<TileIntraYModeFacts> => self.grid.cell(r, c).and_then(IntraFacts::y_mode_facts);
+        pub(crate) fn window_violated(&self) -> bool => self.grid.window_violated();
+        pub(crate) fn recycle(self) => recycle_pooled_vec(self.grid.into_cells());
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TileSegmentIdState {
-    grid: MiGrid<u8>,
-    predicted: MiGrid<u8>,
-}
-
-/// Returns both grids to the per-thread MI-grid pool. Unlike its frontier
-/// siblings this state is merged into the frame map rather than handed back at
-/// a single call site, so the buffers come home on drop.
 impl Drop for TileSegmentIdState {
     fn drop(&mut self) {
         recycle_pooled_vec(core::mem::take(&mut self.grid.cells));
@@ -482,49 +366,37 @@ impl Drop for TileSegmentIdState {
 
 impl TileSegmentIdState {
     pub fn new_for_tile(
-        mi_rows: core::ops::Range<usize>,
-        mi_cols: core::ops::Range<usize>,
+        mi_rows: Range<usize>,
+        mi_cols: Range<usize>,
     ) -> Result<Self, TileSegmentIdStateError> {
+        let w = SbRowWindow::WHOLE_TILE_SB_H4;
         let grid = mi_grid_new_for_tile!(
             TileSegmentIdStateError,
             0u8,
             mi_rows.clone(),
             mi_cols.clone(),
-            SbRowWindow::WHOLE_TILE_SB_H4,
+            w,
             Ok(())
         )?;
-        let predicted = mi_grid_new_for_tile!(
-            TileSegmentIdStateError,
-            0u8,
-            mi_rows,
-            mi_cols,
-            SbRowWindow::WHOLE_TILE_SB_H4,
-            Ok(())
-        )?;
+        let predicted =
+            mi_grid_new_for_tile!(TileSegmentIdStateError, 0u8, mi_rows, mi_cols, w, Ok(()))?;
         Ok(Self { grid, predicted })
     }
-
-    /// With segmentation off every segment id is zero, so the grids hold no
-    /// cells: reads fall outside them and records are dropped.
-    pub(crate) fn disabled() -> Self {
-        Self {
-            grid: MiGrid::empty(0),
-            predicted: MiGrid::empty(0),
-        }
+    crate_getters! { pub(crate) fn disabled() -> Self => Self { grid: MiGrid::empty(0), predicted: MiGrid::empty(0) }; }
+    pub_getters! {
+        "Segment id at `(r, c)`." fn cell(&self, r: usize, c: usize) -> Option<u8> => self.grid.cell(r, c);
+        "Records a block's segment id." fn record_block(&mut self, r: usize, c: usize, w: usize, h: usize, id: u8) => { if self.grid.rows != 0 { self.grid.record_block((r, c), (w, h), id); } };
+        "Records a block's predicted flag." fn record_predicted(&mut self, row: usize, col: usize, w: usize, h: usize, pred: bool) => self.predicted.record_block((row, col), (w, h), u8::from(pred));
+        "Temporal prediction context at `(r, c)`." fn predicted_context(&self, r: usize, c: usize) -> usize =>
+            usize::from(r.checked_sub(1).and_then(|r| self.predicted.cell(r, c)).unwrap_or(0))
+                + usize::from(c.checked_sub(1).and_then(|c| self.predicted.cell(r, c)).unwrap_or(0));
     }
 
-    pub fn cell(&self, r: usize, c: usize) -> Option<u8> {
-        self.grid.cell(r, c)
-    }
-
-    /// [`MiGrid::visit_cells`] of the segment ids and temporal prediction
-    /// flags, entered first so that a tile that has recorded no block yet
-    /// visits the same cells, for the encoder facade.
     #[inline]
     pub fn visit_cells(
         &mut self,
-        rows: core::ops::Range<usize>,
-        cols: &core::ops::Range<usize>,
+        rows: Range<usize>,
+        cols: &Range<usize>,
         mut visit: impl FnMut(&mut [u8]),
     ) {
         self.grid.enter_row(rows.start);
@@ -533,89 +405,39 @@ impl TileSegmentIdState {
         self.predicted.visit_cells(rows, cols, visit);
     }
 
-    pub fn record_block(&mut self, r: usize, c: usize, n4w: usize, n4h: usize, segment_id: u8) {
-        if self.grid.rows != 0 {
-            self.grid.record_block((r, c), (n4w, n4h), segment_id);
-        }
-    }
-
-    pub fn predicted_context(&self, r: usize, c: usize) -> usize {
-        let above = r
-            .checked_sub(1)
-            .and_then(|r| self.predicted.cell(r, c))
-            .unwrap_or(0);
-        let left = c
-            .checked_sub(1)
-            .and_then(|c| self.predicted.cell(r, c))
-            .unwrap_or(0);
-        usize::from(above) + usize::from(left)
-    }
-
-    pub fn record_predicted(
-        &mut self,
-        r: usize,
-        c: usize,
-        n4w: usize,
-        n4h: usize,
-        predicted: bool,
-    ) {
-        self.predicted
-            .record_block((r, c), (n4w, n4h), u8::from(predicted));
-    }
-
     pub fn predictor_and_ctx(
         &self,
-        r: usize,
-        c: usize,
+        row: usize,
+        col: usize,
         avail_u: bool,
         avail_l: bool,
     ) -> (u8, usize) {
-        let cell = |rr: usize, cc: usize| self.cell(rr, cc).map_or(-1i16, i16::from);
-        let prev_ul = if avail_u && avail_l {
-            match (r.checked_sub(1), c.checked_sub(1)) {
-                (Some(ru), Some(cl)) => cell(ru, cl),
-                _ => -1,
-            }
+        let cell = |rr, cc| self.cell(rr, cc).map_or(-1i16, i16::from);
+        let (ru, cl) = (
+            avail_u.then(|| row.checked_sub(1)).flatten(),
+            avail_l.then(|| col.checked_sub(1)).flatten(),
+        );
+        let (ul, up, lt) = (
+            ru.zip(cl).map_or(-1, |(r0, c0)| cell(r0, c0)),
+            ru.map_or(-1, |r0| cell(r0, col)),
+            cl.map_or(-1, |c0| cell(row, c0)),
+        );
+        let pred = if up == -1 {
+            if lt == -1 { 0 } else { lt }
+        } else if lt == -1 || ul == up {
+            up
         } else {
-            -1
+            lt
         };
-        let prev_u = if avail_u {
-            r.checked_sub(1).map_or(-1, |ru| cell(ru, c))
-        } else {
-            -1
-        };
-        let prev_l = if avail_l {
-            c.checked_sub(1).map_or(-1, |cl| cell(r, cl))
-        } else {
-            -1
-        };
-        let pred = if prev_u == -1 {
-            if prev_l == -1 { 0 } else { prev_l }
-        } else if prev_l == -1 || prev_ul == prev_u {
-            prev_u
-        } else {
-            prev_l
-        };
-        let ctx = if prev_ul < 0 {
+        let ctx = if ul < 0 {
             0
-        } else if prev_ul == prev_u && prev_ul == prev_l {
+        } else if ul == up && ul == lt {
             2
         } else {
-            usize::from(prev_ul == prev_u || prev_ul == prev_l || prev_u == prev_l)
+            usize::from(ul == up || ul == lt || up == lt)
         };
         (u8::try_from(pred.max(0)).unwrap_or(0), ctx)
     }
-}
-
-/// The default map is empty: a frame with segmentation off saves only zero
-/// segment ids, and an empty map loads as zeros (§ 6.17.2
-/// `load_previous_segment_ids`).
-#[derive(Clone, Debug, Default)]
-pub struct FrameSegmentIdMap {
-    mi_rows: usize,
-    mi_cols: usize,
-    cells: Vec<u8>,
-    cell_pool: Option<std::sync::Arc<crate::support::decode_buffers::SegmentIdCellPool>>,
 }
 
 impl PartialEq for FrameSegmentIdMap {
@@ -623,12 +445,7 @@ impl PartialEq for FrameSegmentIdMap {
         self.mi_rows == other.mi_rows && self.mi_cols == other.mi_cols && self.cells == other.cells
     }
 }
-
 impl Eq for FrameSegmentIdMap {}
-
-/// Returns the frame map to the decode's shared pool (or the per-thread
-/// MI-grid pool outside a decode); the map outlives its frame as a published
-/// entropy product, so it comes home on drop across threads.
 impl Drop for FrameSegmentIdMap {
     fn drop(&mut self) {
         self.clear_empty();
@@ -636,44 +453,26 @@ impl Drop for FrameSegmentIdMap {
 }
 
 impl FrameSegmentIdMap {
-    #[cfg(test)]
-    pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Result<Self, TileSegmentIdStateError> {
-        let mut map = Self::default();
-        map.reset(mi_rows, mi_cols)?;
-        Ok(map)
+    crate_getters! {
+        #[cfg(test)] pub(crate) fn new(mi_rows: usize, mi_cols: usize) -> Result<Self, TileSegmentIdStateError> { let mut m = Self::default(); m.reset(mi_rows, mi_cols)?; Ok(m) }
+        pub(crate) fn empty_pooled(cell_pool: Option<Arc<SegmentIdCellPool>>) -> Self => Self { mi_rows: 0, mi_cols: 0, cells: Vec::new(), cell_pool };
+        pub(crate) fn set_cell_pool(&mut self, pool: Arc<SegmentIdCellPool>) => self.cell_pool = Some(pool);
+        #[cfg(test)] pub(crate) fn fill(&mut self, value: u8) => self.cells.fill(value);
     }
-
-    pub(crate) fn empty_pooled(
-        cell_pool: Option<std::sync::Arc<crate::support::decode_buffers::SegmentIdCellPool>>,
-    ) -> Self {
-        Self {
-            mi_rows: 0,
-            mi_cols: 0,
-            cells: Vec::new(),
-            cell_pool,
-        }
-    }
-
-    pub(crate) fn set_cell_pool(
-        &mut self,
-        pool: std::sync::Arc<crate::support::decode_buffers::SegmentIdCellPool>,
-    ) {
-        self.cell_pool = Some(pool);
-    }
+    pub_getters! { "Frame MI dimensions." fn dimensions(&self) -> (usize, usize) => (self.mi_rows, self.mi_cols); }
 
     fn ensure_pooled_cells(&mut self, count: usize) {
         if self.cells.capacity() == 0 && count > 0 {
             self.cells = self
                 .cell_pool
                 .as_deref()
-                .and_then(|pool| pool.lock().pop())
-                .unwrap_or_else(|| crate::support::reusable_scratch::take_pooled_vec(count));
+                .and_then(|p| p.lock().pop())
+                .unwrap_or_else(|| take_pooled_vec(count));
         }
     }
 
     pub(crate) fn clear_empty(&mut self) {
-        self.mi_rows = 0;
-        self.mi_cols = 0;
+        (self.mi_rows, self.mi_cols) = (0, 0);
         let mut cells = core::mem::take(&mut self.cells);
         if cells.capacity() == 0 {
             return;
@@ -704,8 +503,7 @@ impl FrameSegmentIdMap {
             .map_err(|source| TileSegmentIdStateError::Allocation { source })?;
         self.cells.clear();
         self.cells.resize(cells, 0);
-        self.mi_rows = mi_rows;
-        self.mi_cols = mi_cols;
+        (self.mi_rows, self.mi_cols) = (mi_rows, mi_cols);
         Ok(())
     }
 
@@ -714,30 +512,22 @@ impl FrameSegmentIdMap {
         self.cells
             .try_reserve(source.cells.len().saturating_sub(self.cells.len()))
             .map_err(|source| TileSegmentIdStateError::Allocation { source })?;
-        self.mi_rows = source.mi_rows;
-        self.mi_cols = source.mi_cols;
+        (self.mi_rows, self.mi_cols) = (source.mi_rows, source.mi_cols);
         self.cells.clone_from(&source.cells);
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fill(&mut self, value: u8) {
-        self.cells.fill(value);
-    }
-
-    pub fn dimensions(&self) -> (usize, usize) {
-        (self.mi_rows, self.mi_cols)
     }
 
     pub fn block_min(&self, r: usize, c: usize, n4w: usize, n4h: usize) -> u8 {
         if r >= self.mi_rows || c >= self.mi_cols {
             return 0;
         }
-        let row_end = r.saturating_add(n4h).min(self.mi_rows);
-        let col_end = c.saturating_add(n4w).min(self.mi_cols);
-        (r..row_end)
+        let (re, ce) = (
+            r.saturating_add(n4h).min(self.mi_rows),
+            c.saturating_add(n4w).min(self.mi_cols),
+        );
+        (r..re)
             .flat_map(|row| {
-                self.cells[row * self.mi_cols + c.min(self.mi_cols)..row * self.mi_cols + col_end]
+                self.cells[row * self.mi_cols + c.min(self.mi_cols)..row * self.mi_cols + ce]
                     .iter()
                     .copied()
             })
@@ -754,22 +544,22 @@ impl FrameSegmentIdMap {
             .grid
             .cols
             .min(self.mi_cols.saturating_sub(tile.grid.origin_col));
-        for local_row in 0..rows {
-            let source = local_row.saturating_mul(tile.grid.cols);
-            let target = tile
+        for lr in 0..rows {
+            let src = lr.saturating_mul(tile.grid.cols);
+            let dst = tile
                 .grid
                 .origin_row
-                .saturating_add(local_row)
+                .saturating_add(lr)
                 .saturating_mul(self.mi_cols)
                 .saturating_add(tile.grid.origin_col);
-            let (Some(source), Some(target)) = (
-                tile.grid.cells.get(source..source.saturating_add(cols)),
-                self.cells.get_mut(target..target.saturating_add(cols)),
+            let (Some(src), Some(dst)) = (
+                tile.grid.cells.get(src..src.saturating_add(cols)),
+                self.cells.get_mut(dst..dst.saturating_add(cols)),
             ) else {
                 continue;
             };
             // splot-copy-ok: publish one tile's segment-id rows into the frame map
-            target.copy_from_slice(source);
+            dst.copy_from_slice(src);
         }
     }
 }
@@ -781,61 +571,42 @@ pub fn neg_deinterleave(diff: i32, reference: i32, max: i32) -> i32 {
     if reference >= max - 1 {
         return max - diff - 1;
     }
-    if 2 * reference < max {
-        if diff <= 2 * reference {
-            if diff & 1 != 0 {
-                reference + ((diff + 1) >> 1)
-            } else {
-                reference - (diff >> 1)
-            }
-        } else {
-            diff
-        }
-    } else if diff <= 2 * (max - reference - 1) {
-        if diff & 1 != 0 {
-            reference + ((diff + 1) >> 1)
-        } else {
-            reference - (diff >> 1)
-        }
+    let (limit, fallback) = if 2 * reference < max {
+        (2 * reference, diff)
     } else {
-        max - (diff + 1)
+        (2 * (max - reference - 1), max - (diff + 1))
+    };
+    if diff > limit {
+        return fallback;
+    }
+    if diff & 1 != 0 {
+        reference + ((diff + 1) >> 1)
+    } else {
+        reference - (diff >> 1)
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum TileSegmentIdStateError {
-    #[error("intra SegmentIds state requires non-empty MI dimensions, got {mi_rows}x{mi_cols}")]
-    EmptyDimensions { mi_rows: usize, mi_cols: usize },
-    #[error("intra SegmentIds state arithmetic overflow in {operation}: {left} * {right}")]
-    ArithmeticOverflow {
-        operation: &'static str,
-        left: usize,
-        right: usize,
-    },
-    #[error("intra SegmentIds state allocation failed: {source}")]
-    Allocation { source: TryReserveError },
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum TileIntraFactsStateError {
-    #[error("intra mode facts state requires non-empty MI dimensions, got {mi_rows}x{mi_cols}")]
-    EmptyDimensions { mi_rows: usize, mi_cols: usize },
-    #[error("intra mode facts state requires non-empty superblock size")]
-    EmptySuperblockSize,
-    #[error("intra mode facts state arithmetic overflow in {operation}: {left} * {right}")]
-    ArithmeticOverflow {
-        operation: &'static str,
-        left: usize,
-        right: usize,
-    },
-    #[error("intra mode facts state allocation failed: {source}")]
-    Allocation { source: TryReserveError },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TileIntraYModeFacts {
-    pub(crate) y_mode: IntraYMode,
-    pub(crate) angle_delta_y: i8,
+pub_enums! {
+    #[derive(Debug, thiserror::Error)]
+    pub enum TileSegmentIdStateError {
+        #[error("intra SegmentIds state requires non-empty MI dimensions, got {mi_rows}x{mi_cols}")]
+        EmptyDimensions { mi_rows: usize, mi_cols: usize },
+        #[error("intra SegmentIds state arithmetic overflow in {operation}: {left} * {right}")]
+        ArithmeticOverflow { operation: &'static str, left: usize, right: usize },
+        #[error("intra SegmentIds state allocation failed: {source}")]
+        Allocation { source: TryReserveError },
+    }
+    #[derive(Debug, thiserror::Error)]
+    pub enum TileIntraFactsStateError {
+        #[error("intra mode facts state requires non-empty MI dimensions, got {mi_rows}x{mi_cols}")]
+        EmptyDimensions { mi_rows: usize, mi_cols: usize },
+        #[error("intra mode facts state requires non-empty superblock size")]
+        EmptySuperblockSize,
+        #[error("intra mode facts state arithmetic overflow in {operation}: {left} * {right}")]
+        ArithmeticOverflow { operation: &'static str, left: usize, right: usize },
+        #[error("intra mode facts state allocation failed: {source}")]
+        Allocation { source: TryReserveError },
+    }
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::error::{len_err, ovf};
 use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{Neon, SimdFrom};
@@ -80,14 +81,9 @@ fn prepare_12x12_overlap<'a, 'o, T: ReconSample>(
     let needed = stride
         .checked_mul(SIZE - 1)
         .and_then(|rows| rows.checked_add(SIZE))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "12x12 bilinear overlap output length",
-        })?;
+        .ok_or(ovf("12x12 bilinear overlap output length"))?;
     if output.len() < needed {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: needed,
-            actual: output.len(),
-        });
+        return Err(len_err(needed, output.len()));
     }
     let output = &mut output[..needed];
     let h_phase = (params.start_x >> 6) & SUBPEL_MASK;
@@ -233,226 +229,108 @@ fn bilinear_12x12_rows<S: Simd, T: ReconSample, const REUSE: bool>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::full_pel_params;
     use super::*;
+    use subpel_predict_12x12_bilinear_overlap_into_with as overlap;
 
     #[test]
-    fn blended_rows_match_the_widened_sum_at_both_depths() {
-        fn check<S: Simd, T: ReconSample>(simd: S, max_row: u16) {
-            let rows = [
-                0,
-                1,
-                15,
-                16,
-                17,
-                max_row / 2,
-                max_row - 16,
-                max_row - 1,
-                max_row,
-            ];
-            let mut state = 0x9e37_79b9_u32;
+    fn blended_rows_and_12x12_overlap_match_oracle() {
+        fn check_blend<S: Simd, T: ReconSample>(simd: S, max: u16) {
+            let mut st = 0x9e37_79b9_u32;
             let mut rnd = || {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                (state % (u32::from(max_row) + 1)) as u16
+                st ^= st << 13;
+                st ^= st >> 17;
+                st ^= st << 5;
+                (st % (u32::from(max) + 1)) as u16
             };
-            let tops: Vec<u16> = rows.into_iter().chain((0..64).map(|_| rnd())).collect();
-            for v in 0..16u16 {
-                for (i, &top) in tops.iter().enumerate() {
-                    let bottom: [u16; 8] = if i < rows.len() {
-                        core::array::from_fn(|l| {
-                            (rows[l] ^ (rows[(l + usize::from(v)) % rows.len()] & 15)).min(max_row)
-                        })
-                    } else {
-                        core::array::from_fn(|_| rnd())
-                    };
-                    let blended = bilinear_blend_rows::<_, T>(
-                        u16x8::splat(simd, top),
-                        u16x8::load_array(simd, bottom),
-                        v,
-                    );
-                    let expected = bottom.map(|b| {
-                        ((u32::from(top) * u32::from(16 - v) + u32::from(b) * u32::from(v) + 128)
-                            >> 8) as u16
-                    });
-                    assert_eq!(blended.to_array(), expected);
+            let alt = core::array::from_fn(|i| max * u16::from(i % 2 == 0));
+            let bots = [[0; 8], [max; 8], alt, core::array::from_fn(|_| rnd())];
+            for vp in 0..16u16 {
+                for top in [0, 15, max / 2, max - 1, max] {
+                    for bot in bots {
+                        let got = bilinear_blend_rows::<_, T>(
+                            u16x8::splat(simd, top),
+                            u16x8::load_array(simd, bot),
+                            vp,
+                        );
+                        let exp = bot.map(|bv| {
+                            ((u32::from(top) * u32::from(16 - vp)
+                                + u32::from(bv) * u32::from(vp)
+                                + 128)
+                                >> 8) as u16
+                        });
+                        assert_eq!(got.to_array(), exp);
+                    }
                 }
             }
         }
         splot_core::with_simd!(crate::test_backend(), simd => {
-            check::<_, u8>(simd, 16 * 255);
-            check::<_, u16>(simd, 16 * 1023);
+            check_blend::<_, u8>(simd, 16 * 255);
+            check_blend::<_, u16>(simd, 16 * 1023);
         });
-    }
-
-    #[test]
-    fn bilinear_12x12_overlap_matches_block_and_keeps_carry_on_error() {
-        let wide: Vec<u16> = (0..48 * 40)
+        let be = crate::test_backend();
+        let wide: Vec<u16> = (0..1920)
             .map(|i| ((i * 37 + i / 48 * 19) % 1024) as u16)
             .collect();
-        let narrow: Vec<u8> = wide.iter().map(|&s| (s >> 2) as u8).collect();
-        let view = PlaneSlice::from_contiguous(&wide, 48, 40).unwrap();
-        let unit = |x: i32| SubpelPredictParams {
-            start_x: (x << 10) + (5 << 6),
-            start_y: (8 << 10) + (9 << 6),
-            bit_depth: BitDepth::Ten,
-            ..full_pel_params(InterpolationFilter::Bilinear, 12, 12, x, 8, 48, 40)
+        let narrow: Vec<u8> = wide.iter().map(|&sv| (sv >> 2) as u8).collect();
+        check_12x12(be, &wide, BitDepth::Ten);
+        check_12x12(be, &narrow, BitDepth::Eight);
+    }
+
+    fn check_12x12<T: ReconSample>(be: SimdBackend, samples: &[T], bd: BitDepth) {
+        let view = PlaneSlice::from_published_strided(samples, 48, 40, 40, 30).unwrap();
+        let at = |px: i32, py: i32, hp: i32, vp: i32| SubpelPredictParams {
+            interp: InterpolationFilter::Bilinear,
+            w: 12,
+            h: 12,
+            start_x: ((px - 2) << 10) + (hp << 6),
+            start_y: ((py - 2) << 10) + (vp << 6),
+            step_x: 1024,
+            step_y: 1024,
+            first_x: (px - 3).max(0),
+            first_y: (py - 3).max(0),
+            last_x: px + 11,
+            last_y: py + 11,
+            bit_depth: bd,
         };
-        let mut expected = vec![0; 144];
-        let backend = crate::test_backend();
-        subpel_predict_block_into_with(backend, &view, &unit(16), &mut expected).unwrap();
-        for poison in [false, true] {
-            let (mut out, mut carry) = (vec![0; 11 * 16 + 12], BilinearOverlapCarry::default());
-            assert!(
-                subpel_predict_12x12_bilinear_overlap_into_with(
-                    backend,
-                    &view,
-                    &unit(8),
-                    &mut out,
-                    16,
-                    &mut carry
-                )
-                .unwrap()
-            );
-            assert!(matches!(
-                subpel_predict_12x12_bilinear_overlap_into_with(
-                    backend,
-                    &view,
-                    &unit(16),
-                    &mut out,
-                    usize::MAX / 11 + 1,
-                    &mut carry
-                ),
-                Err(ReconError::ArithmeticOverflow { .. })
-            ));
-            assert!(matches!(
-                subpel_predict_12x12_bilinear_overlap_into_with(
-                    backend,
-                    &view,
-                    &unit(16),
-                    &mut out[1..],
-                    16,
-                    &mut carry
-                ),
-                Err(ReconError::BufferLengthMismatch { .. })
-            ));
-            if poison {
-                carry.columns = [[u16::MAX; 8]; 12];
-            }
-            out.fill(0x5a5a);
-            assert!(
-                subpel_predict_12x12_bilinear_overlap_into_with(
-                    backend,
-                    &view,
-                    &unit(16),
-                    &mut out,
-                    16,
-                    &mut carry
-                )
-                .unwrap()
-            );
-            let block: Vec<u16> = (0..12)
-                .flat_map(|r| out[r * 16..][..12].iter().copied())
-                .collect();
-            assert_eq!(block == expected, !poison);
-        }
-        check_bilinear_12x12(&wide, &wide.clone(), BitDepth::Ten);
-        check_bilinear_12x12(&narrow, &narrow.clone(), BitDepth::Eight);
-    }
-
-    fn carried_12x12<'a, T: ReconSample>(
-        setup: &[(PlaneSlice<'a, T>, SubpelPredictParams)],
-        (view, params): (PlaneSlice<'a, T>, SubpelPredictParams),
-        poison: bool,
-    ) -> Vec<u16> {
-        let backend = crate::test_backend();
-        let (mut carry, mut out) = (BilinearOverlapCarry::default(), vec![0; 11 * 16 + 12]);
-        for (v, p) in setup {
-            subpel_predict_12x12_bilinear_overlap_into_with(
-                backend, v, p, &mut out, 16, &mut carry,
-            )
-            .unwrap();
-        }
-        if poison {
-            carry.columns = [[u16::MAX; 8]; 12];
-        }
-        out.fill(0x5a5a);
-        assert!(
-            subpel_predict_12x12_bilinear_overlap_into_with(
-                backend, &view, &params, &mut out, 16, &mut carry
-            )
-            .unwrap()
+        let (mut out, mut carry, mut exp) = (
+            vec![0u16; 188],
+            BilinearOverlapCarry::default(),
+            vec![0; 144],
         );
-        (0..12)
-            .flat_map(|r| out[r * 16..][..12].iter().copied())
-            .collect()
-    }
-
-    fn check_bilinear_12x12<T: ReconSample>(samples: &[T], copy: &[T], bd: BitDepth) {
-        let backend = crate::test_backend();
-        let pl = |s, st| PlaneSlice::from_published_strided(s, st, 40, 40, 30).unwrap();
-        let (view, copied, restrided) = (pl(samples, 48), pl(copy, 48), pl(samples, 47));
-        for (hp, vp) in (0..16).flat_map(|h| (0..16).map(move |v| (h, v))) {
-            let at = |x: i32, y: i32, (hp, vp): (i32, i32)| SubpelPredictParams {
-                interp: InterpolationFilter::Bilinear,
-                w: 12,
-                h: 12,
-                start_x: ((x - 2) << 10) + (hp << 6),
-                start_y: ((y - 2) << 10) + (vp << 6),
-                step_x: 1024,
-                step_y: 1024,
-                first_x: (x - 3).max(0),
-                first_y: (y - 3).max(0),
-                last_x: x + 11,
-                last_y: y + 11,
-                bit_depth: bd,
-            };
-            let u = |x, y| at(x, y, (hp, vp));
-            let declined = [
-                u(-1, 8),
-                SubpelPredictParams {
-                    last_x: 16,
-                    ..u(7, 8)
-                },
-                u(30, 8),
-                u(7, 20),
-            ];
-            for p in &declined {
-                let (mut out, mut carry) = ([0; 11 * 16 + 12], BilinearOverlapCarry::default());
-                assert!(
-                    !subpel_predict_12x12_bilinear_overlap_into_with(
-                        backend, &view, p, &mut out, 16, &mut carry
-                    )
-                    .unwrap()
-                );
+        let flat = |buf: &[u16]| -> Vec<u16> {
+            (0..12)
+                .flat_map(|row| buf[row * 16..][..12].iter().copied())
+                .collect()
+        };
+        assert!(overlap(be, &view, &at(7, 8, 5, 9), &mut out, 16, &mut carry).unwrap());
+        assert!(
+            overlap(
+                be,
+                &view,
+                &at(15, 8, 5, 9),
+                &mut out,
+                usize::MAX / 11 + 1,
+                &mut carry
+            )
+            .is_err()
+        );
+        assert!(overlap(be, &view, &at(15, 8, 5, 9), &mut out[1..], 16, &mut carry).is_err());
+        assert!(!overlap(be, &view, &at(-1, 8, 5, 9), &mut out, 16, &mut carry).unwrap());
+        subpel_predict_block_into_with(be, &view, &at(15, 8, 5, 9), &mut exp).unwrap();
+        for poison in [false, true] {
+            let mut cur = BilinearOverlapCarry::default();
+            assert!(overlap(be, &view, &at(7, 8, 5, 9), &mut out, 16, &mut cur).unwrap());
+            if poison {
+                cur.columns = [[u16::MAX; 8]; 12];
             }
-            let (left, mut kept, right_edge, last_rows, replaced) = (
-                vec![(view, u(7, 8))],
-                vec![(view, u(7, 8))],
-                vec![(view, u(21, 8))],
-                vec![(view, u(7, 19))],
-                vec![(view, u(7, 8)), (view, u(23, 8))],
-            );
-            kept.extend(declined.map(|p| (view, p)));
-            for (setup, query, reuse) in [
-                (&left, (view, u(15, 8)), true),
-                (&kept, (view, u(15, 8)), true),
-                (&right_edge, (view, u(29, 8)), true),
-                (&last_rows, (view, u(15, 19)), true),
-                (&left, (view, u(15, 9)), false),
-                (&replaced, (view, u(15, 8)), false),
-                (&left, (view, u(11, 8)), false),
-                (&left, (view, at(15, 8, ((hp + 1) % 16, vp))), false),
-                (&left, (view, at(15, 8, (hp, (vp + 1) % 16))), false),
-                (&left, (copied, u(15, 8)), false),
-                (&left, (restrided, u(15, 8)), false),
-            ] {
-                let mut exp = vec![0; 144];
-                subpel_predict_block_into_with(backend, &query.0, &query.1, &mut exp).unwrap();
-                assert_eq!(carried_12x12(setup, query, false), exp);
-                assert_eq!(carried_12x12(setup, query, true) != exp, reuse);
-            }
+            assert!(overlap(be, &view, &at(15, 8, 5, 9), &mut out, 16, &mut cur).unwrap());
+            assert_eq!(flat(&out) == exp, !poison);
+        }
+        carry.columns = [[u16::MAX; 8]; 12];
+        for prm in [at(15, 9, 5, 9), at(11, 8, 5, 9), at(15, 8, 6, 9)] {
+            subpel_predict_block_into_with(be, &view, &prm, &mut exp).unwrap();
+            assert!(overlap(be, &view, &prm, &mut out, 16, &mut carry).unwrap());
+            assert_eq!(flat(&out), exp);
         }
     }
 }

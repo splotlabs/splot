@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Y4M output adapter.
-//!
-//! Feature tracking: `DECODE-Y4M-RUNTIME-OUTPUT`.
 
 use std::io::Write;
 
@@ -15,35 +13,40 @@ use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
 use crate::pipeline::PipelineDecodedFrame;
 
+fn invalid_y4m(reason: &'static str) -> crate::DecodeError {
+    DecodeOutputError::invalid_frame_set(DecodeOutputOperation::SerializeY4m, reason).into()
+}
 pub(crate) fn write_y4m_stream_to_writer(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
     session: &crate::pipeline::DecodeSession,
     output: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let mut target = Some(output);
-    let mut writer = None;
-    let mut sample_bit_depth = None;
-    let mut seen_xlayer = None;
-    let frame_rate_override = options.y4m_frame_rate_override();
+    let (mut target, mut writer, mut sample_bit_depth, mut seen_xlayer) =
+        (Some(output), None, None, None);
+    let rate_override = options.y4m_frame_rate_override();
     crate::pipeline::emit_frames(
         source,
         options,
         session,
         crate::pipeline::OutputProgress::writer(options),
-        |header| preflight_y4m_source(header, frame_rate_override),
+        |header| preflight_y4m_source(header, rate_override),
         |output, frame, pool| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
             let rate = output.frame_rate;
             let frame_rate = || {
-                frame_rate_override
+                rate_override
                     .map_or_else(|| Y4mFrameRate::new(rate.numerator, rate.denominator), Ok)
             };
-            let bit_depth = match &frame {
+            let depth = match &frame {
                 PipelineDecodedFrame::Eight(_) => BitDepth::Eight,
                 PipelineDecodedFrame::Ten(_) => BitDepth::Ten,
             };
-            ensure_y4m_sample_bit_depth(&mut sample_bit_depth, bit_depth)?;
+            if *sample_bit_depth.get_or_insert(depth) != depth {
+                return Err(invalid_y4m(
+                    "runtime Y4M output requires every displayed frame to share the first frame's sample bit depth",
+                ));
+            }
             match &frame {
                 PipelineDecodedFrame::Eight(f) => {
                     write_y4m_frame(&mut writer, &mut target, f.get(), frame_rate)?;
@@ -56,31 +59,11 @@ pub(crate) fn write_y4m_stream_to_writer(
             Ok(())
         },
     )?;
-    let mut writer = writer.ok_or_else(|| {
-        DecodeOutputError::invalid_frame_set(
-            DecodeOutputOperation::SerializeY4m,
-            "runtime Y4M output requires at least one decoded frame",
-        )
-    })?;
+    let mut writer = writer
+        .ok_or_else(|| invalid_y4m("runtime Y4M output requires at least one decoded frame"))?;
     writer.flush().map_err(map_y4m_writer_error)?;
     Ok(())
 }
-
-fn ensure_y4m_sample_bit_depth(expected: &mut Option<BitDepth>, actual: BitDepth) -> Result<()> {
-    match *expected {
-        Some(expected) if expected != actual => Err(DecodeOutputError::invalid_frame_set(
-            DecodeOutputOperation::SerializeY4m,
-            "runtime Y4M output requires every displayed frame to share the first frame's sample bit depth",
-        )
-        .into()),
-        Some(_) => Ok(()),
-        None => {
-            *expected = Some(actual);
-            Ok(())
-        }
-    }
-}
-
 fn write_y4m_frame<'w, T: ReconSample>(
     writer: &mut Option<Y4mWriter<&'w mut (dyn Write + Send)>>,
     output: &mut Option<&'w mut (dyn Write + Send)>,
@@ -90,20 +73,15 @@ fn write_y4m_frame<'w, T: ReconSample>(
     let active = if let Some(active) = writer.as_mut() {
         active
     } else {
-        let output = output.take().ok_or_else(|| {
-            DecodeOutputError::invalid_frame_set(
-                DecodeOutputOperation::SerializeY4m,
-                "runtime Y4M output writer is unavailable",
-            )
-        })?;
-        let frame_rate = frame_rate().map_err(map_y4m_writer_error)?;
-        writer
-            .insert(Y4mWriter::from_frame(output, frame, frame_rate).map_err(map_y4m_writer_error)?)
+        let output = output
+            .take()
+            .ok_or_else(|| invalid_y4m("runtime Y4M output writer is unavailable"))?;
+        let rate = frame_rate().map_err(map_y4m_writer_error)?;
+        writer.insert(Y4mWriter::from_frame(output, frame, rate).map_err(map_y4m_writer_error)?)
     };
     active.write_frame(frame).map_err(map_y4m_writer_error)?;
     Ok(())
 }
-
 fn map_y4m_writer_error(source: Y4mError) -> DecodeOutputError {
     match source {
         Y4mError::Io { source } => {
@@ -112,7 +90,6 @@ fn map_y4m_writer_error(source: Y4mError) -> DecodeOutputError {
         source => DecodeOutputError::y4m(DecodeOutputOperation::SerializeY4m, source),
     }
 }
-
 fn preflight_y4m_source(
     header: Option<IvfHeader>,
     frame_rate_override: Option<Y4mFrameRate>,
@@ -121,16 +98,12 @@ fn preflight_y4m_source(
         return Ok(());
     }
     let header = header.ok_or_else(|| {
-        DecodeOutputError::invalid_frame_set(
-            DecodeOutputOperation::SerializeY4m,
-            "Y4M output for raw Annex B requires a caller-provided frame rate",
-        )
+        invalid_y4m("Y4M output for raw Annex B requires a caller-provided frame rate")
     })?;
     Y4mFrameRate::new(header.timebase_denominator, header.timebase_numerator)
         .map_err(map_y4m_writer_error)?;
     Ok(())
 }
-
 #[cfg(test)]
 #[path = "y4m_tests.rs"]
 mod tests;

@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::symbol_encoder::SymbolEncoder;
 use splot_core::symbol::{CdfUpdateMode, SymbolDecoder, SymbolDecoderConfig};
-use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::*;
 use splot_decode::codec_shared::prediction::inter::read_mv::{

@@ -3,9 +3,9 @@
 
 //! Per-superblock quantizer index deltas (§ 5.20.5.11, § 5.18.7.8).
 
+use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::SymbolSink;
 use splot_recon::{BitDepth, max_quantizer_index};
 
 use super::{EncoderSyntaxError, IntraTileSyntax, LeafBlock, Result, rule};

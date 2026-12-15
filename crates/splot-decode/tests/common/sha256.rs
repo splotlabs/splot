@@ -11,7 +11,7 @@ pub(crate) fn picture_digest(frame: super::PictureFrame<'_>) -> String {
 
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     #[rustfmt::skip]
-    const ROUND_K: [u32; 64] = [
+    const K: [u32; 64] = [
         0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
         0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
         0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
@@ -21,71 +21,62 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
         0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
     ];
-    let mut state: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
+    #[rustfmt::skip]
+    let mut state = [
+        0x6a09_e667u32, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
     ];
     let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
     msg.push(0x80);
-    while !(msg.len() + 8).is_multiple_of(64) {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
+    msg.resize((msg.len() + 8).next_multiple_of(64) - 8, 0);
+    msg.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
     for chunk in msg.chunks_exact(64) {
-        let mut sched = [0u32; 64];
-        for i in 0..16 {
-            sched[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        let mut words = [0u32; 64];
+        for idx in 0..16 {
+            words[idx] = u32::from_be_bytes(chunk[idx * 4..idx * 4 + 4].try_into().unwrap());
         }
-        for i in 16..64 {
-            let s0 = sched[i - 15].rotate_right(7)
-                ^ sched[i - 15].rotate_right(18)
-                ^ (sched[i - 15] >> 3);
-            let s1 = sched[i - 2].rotate_right(17)
-                ^ sched[i - 2].rotate_right(19)
-                ^ (sched[i - 2] >> 10);
-            sched[i] = sched[i - 16]
+        for idx in 16..64 {
+            let s0 = words[idx - 15].rotate_right(7)
+                ^ words[idx - 15].rotate_right(18)
+                ^ (words[idx - 15] >> 3);
+            let s1 = words[idx - 2].rotate_right(17)
+                ^ words[idx - 2].rotate_right(19)
+                ^ (words[idx - 2] >> 10);
+            words[idx] = words[idx - 16]
                 .wrapping_add(s0)
-                .wrapping_add(sched[i - 7])
+                .wrapping_add(words[idx - 7])
                 .wrapping_add(s1);
         }
         let [
-            mut va,
-            mut vb,
-            mut vc,
-            mut vd,
-            mut ve,
-            mut vf,
-            mut vg,
-            mut vh,
+            mut r0,
+            mut r1,
+            mut r2,
+            mut r3,
+            mut r4,
+            mut r5,
+            mut r6,
+            mut r7,
         ] = state;
-        for i in 0..64 {
-            let s1 = ve.rotate_right(6) ^ ve.rotate_right(11) ^ ve.rotate_right(25);
-            let ch = (ve & vf) ^ ((!ve) & vg);
-            let t1 = vh
+        for idx in 0..64 {
+            let s1 = r4.rotate_right(6) ^ r4.rotate_right(11) ^ r4.rotate_right(25);
+            let t1 = r7
                 .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(ROUND_K[i])
-                .wrapping_add(sched[i]);
-            let s0 = va.rotate_right(2) ^ va.rotate_right(13) ^ va.rotate_right(22);
-            let maj = (va & vb) ^ (va & vc) ^ (vb & vc);
-            let t2 = s0.wrapping_add(maj);
-            vh = vg;
-            vg = vf;
-            vf = ve;
-            ve = vd.wrapping_add(t1);
-            vd = vc;
-            vc = vb;
-            vb = va;
-            va = t1.wrapping_add(t2);
+                .wrapping_add((r4 & r5) ^ ((!r4) & r6))
+                .wrapping_add(K[idx])
+                .wrapping_add(words[idx]);
+            let s0 = r0.rotate_right(2) ^ r0.rotate_right(13) ^ r0.rotate_right(22);
+            let t2 = s0.wrapping_add((r0 & r1) ^ (r0 & r2) ^ (r1 & r2));
+            (r7, r6, r5, r4, r3, r2, r1, r0) = (
+                r6,
+                r5,
+                r4,
+                r3.wrapping_add(t1),
+                r2,
+                r1,
+                r0,
+                t1.wrapping_add(t2),
+            );
         }
-        for (slot, delta) in state.iter_mut().zip([va, vb, vc, vd, ve, vf, vg, vh]) {
+        for (slot, delta) in state.iter_mut().zip([r0, r1, r2, r3, r4, r5, r6, r7]) {
             *slot = slot.wrapping_add(delta);
         }
     }

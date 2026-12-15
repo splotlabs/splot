@@ -23,253 +23,72 @@ use super::{
 };
 use crate::Result;
 
-pub(super) fn resolve_interp_filter(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    frame_interpolation_filter: FrameInterpolationFilter,
-    needs_interp_filter: bool,
-    ctx: usize,
-) -> Result<ReconInterpolationFilter> {
-    match frame_interpolation_filter {
+inter_fns! {
+    pub(super) fn resolve_interp_filter(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, filter: FrameInterpolationFilter, needs_interp_filter: bool, ctx: usize) -> Result<ReconInterpolationFilter> => match filter {
         FrameInterpolationFilter::Eighttap => Ok(ReconInterpolationFilter::EightTap),
         FrameInterpolationFilter::EighttapSmooth => Ok(ReconInterpolationFilter::EightTapSmooth),
         FrameInterpolationFilter::EighttapSharp => Ok(ReconInterpolationFilter::EightTapSharp),
         FrameInterpolationFilter::Bilinear => Ok(ReconInterpolationFilter::Bilinear),
-        FrameInterpolationFilter::Switchable => {
-            if !needs_interp_filter {
-                return Ok(ReconInterpolationFilter::EightTap);
-            }
-            let symbol = read_row(symbols, row_at(cdfs.block_rows_mut().interp_filter(), ctx));
-            Ok(interp_filter_from_symbol(symbol as u8))
-        }
+        FrameInterpolationFilter::Switchable if !needs_interp_filter => Ok(ReconInterpolationFilter::EightTap),
+        FrameInterpolationFilter::Switchable => Ok(match read_row(symbols, row_at(cdfs.block_rows_mut().interp_filter(), ctx)) as u8 {
+            0 => ReconInterpolationFilter::EightTap, 1 => ReconInterpolationFilter::EightTapSmooth, _ => ReconInterpolationFilter::EightTapSharp,
+        }),
         _ => Err(crate::error::DecodeHeaderStateError::InvalidInterpolationFilter.into()),
-    }
-}
-
-pub fn interp_filter_no_neighbour_ctx(ref_frame1_is_inter: bool) -> usize {
-    INTERP_FILTER_CTX_NO_NEIGHBOUR_BASE
-        + usize::from(ref_frame1_is_inter) * INTERP_FILTER_CTX_SECOND_REF_INTER_OFFSET
-}
-
-pub fn interp_filter_symbol(filter: ReconInterpolationFilter) -> u8 {
-    match filter {
-        ReconInterpolationFilter::EightTap => 0,
-        ReconInterpolationFilter::EightTapSmooth => 1,
-        ReconInterpolationFilter::EightTapSharp => 2,
-        ReconInterpolationFilter::Bilinear => 3,
-    }
-}
-
-fn interp_filter_from_symbol(symbol: u8) -> ReconInterpolationFilter {
-    match symbol {
-        0 => ReconInterpolationFilter::EightTap,
-        1 => ReconInterpolationFilter::EightTapSmooth,
-        _ => ReconInterpolationFilter::EightTapSharp,
-    }
-}
-
-pub(super) fn read_drl_idx(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    new_mv_context: usize,
-    max_drl_bits_minus_1: u32,
-) -> usize {
-    read_drl_idx_from(cdfs, symbols, new_mv_context, max_drl_bits_minus_1, 0)
-}
-
-pub(super) fn read_drl_idx_from(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    new_mv_context: usize,
-    max_drl_bits_minus_1: u32,
-    min_idx: usize,
-) -> usize {
-    let m = max_drl_bits_minus_1.saturating_add(1) as usize;
-    for idx in min_idx.min(m)..m {
-        let bank = row_at(cdfs.block_rows_mut().drl_mode(), idx.min(2));
-        if read_row(symbols, row_at(bank, new_mv_context)) == 0 {
-            return idx;
-        }
-    }
-    m
-}
-
-pub(super) fn read_skip_drl_idx(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    max_drl_bits_minus_1: u32,
-    tile_offset: ByteOffset,
-) -> Result<usize> {
-    read_indexed_drl_idx(cdfs, symbols, max_drl_bits_minus_1, tile_offset, |idx| {
-        TileCdfSelector::SkipDrlMode { idx }
-    })
-}
-
-fn read_indexed_drl_idx(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    max_drl_bits_minus_1: u32,
-    tile_offset: ByteOffset,
-    selector: impl Fn(usize) -> TileCdfSelector,
-) -> Result<usize> {
-    let max_drl_bits = max_drl_bits_minus_1.saturating_add(1) as usize;
-    for idx in 0..max_drl_bits {
-        let drl_mode = cdfs
-            .read_block_symbol(selector(idx.min(2)), symbols)
-            .map_err(|error| symbol_read_error(error, tile_offset))?;
-        if drl_mode == 0 {
-            return Ok(idx);
-        }
-    }
-    Ok(max_drl_bits)
-}
-
-pub(super) fn read_tip_drl_idx(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    max_drl_bits_minus_1: u32,
-    tile_offset: ByteOffset,
-) -> Result<usize> {
-    read_indexed_drl_idx(cdfs, symbols, max_drl_bits_minus_1, tile_offset, |idx| {
-        TileCdfSelector::TipDrlMode { idx }
-    })
-}
-
-pub(super) fn read_use_amvd_syntax(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    enable_adaptive_mvd: bool,
-    single_mode: u8,
-    ctx: usize,
-) -> bool {
-    single_use_amvd_selector(enable_adaptive_mvd, single_mode, ctx).is_some()
-        && read_row(
-            symbols,
-            row_at(&mut cdfs.block_rows_mut().use_amvd()[4], ctx),
-        ) != 0
-}
-
-/// The `use_amvd` selector of a single-reference block coding `single_mode` (§ 5.20.7.6); `None` where the decoder reads no `use_amvd`.
-pub fn single_use_amvd_selector(
-    enable_adaptive_mvd: bool,
-    single_mode: u8,
-    ctx: usize,
-) -> Option<TileCdfSelector> {
-    (enable_adaptive_mvd && single_mode == SINGLE_MODE_NEWMV)
-        .then_some(TileCdfSelector::UseAmvd { index: 4, ctx })
-}
-
-pub(super) fn read_skip_mode_syntax(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    skip_mode_present: bool,
-    frontier: &DecodeBlockFrontier,
-    comp_ref_allowed: bool,
-    ctx: usize,
-) -> u8 {
-    if !skip_mode_present
-        || frontier.is_luma_part()
-        || frontier.is_chroma_part()
-        || !comp_ref_allowed
-    {
-        return 0;
-    }
-    read_row(symbols, row_at(cdfs.block_rows_mut().skip_mode(), ctx)) as u8
-}
-
-pub fn effective_force_integer_mv(core: &FrameHeaderCore) -> bool {
-    core.force_integer_mv
-        .or_else(|| core.inter.as_ref().and_then(|inter| inter.force_integer_mv))
-        .unwrap_or(false)
-}
-
-pub fn frame_mv_precision(core: &FrameHeaderCore) -> Result<u8> {
-    if core.frame_is_intra == Some(true) {
-        return Ok(0);
-    }
-    Ok(inter_mv_read_config(core)?.precision())
-}
-
-/// Whether the frame codes a per-block MV precision (§ 5.20.7.6).
-pub fn use_per_block_mv_precision(sequence: &SequenceHeader, core: &FrameHeaderCore) -> bool {
-    sequence
-        .inter
-        .as_ref()
-        .is_some_and(|inter| inter.enable_flex_mvres)
-        && !effective_force_integer_mv(core)
-}
-
-pub(super) fn read_block_mv_precision_syntax(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    per_block_precision: bool,
-    neighbour_ctx: &BlockNeighbourContext,
-    frame_precision: u8,
-    block_has_newmv: bool,
-    is_adaptive_mvd: bool,
-) -> Result<BlockPrecisionRecord> {
-    block_mv_precision_with(
-        per_block_precision,
-        neighbour_ctx,
-        frame_precision,
-        (block_has_newmv, is_adaptive_mvd),
-        &mut TileModeSymbols { cdfs, symbols },
-    )
-}
-
-/// The § 5.20.7.6 block motion vector precision of a block that codes `NEWMV` and adaptive MVD as `(block_has_newmv, is_adaptive_mvd)` in a frame whose `use_per_block_mv_precision` is `per_block_precision`; `symbols` gives each `use_most_probable_precision` and `pb_mv_precision` value, and the encoder facade answers it for a target.
-pub fn block_mv_precision_with(
-    per_block_precision: bool,
-    neighbour_ctx: &BlockNeighbourContext,
-    frame_precision: u8,
-    (block_has_newmv, is_adaptive_mvd): (bool, bool),
-    symbols: &mut impl InterModeSymbols,
-) -> Result<BlockPrecisionRecord> {
-    if is_adaptive_mvd
-        || !block_has_newmv
-        || !per_block_precision
-        || frame_precision < MV_PRECISION_HALF_PEL
-    {
-        return Ok(BlockPrecisionRecord::most_probable(frame_precision));
-    }
-    let use_most_probable =
-        symbols.use_most_probable_precision(neighbour_ctx.most_probable_precision_ctx());
-    if use_most_probable != 0 {
-        return Ok(BlockPrecisionRecord::most_probable(frame_precision));
-    }
-    let pb_mv_precision = symbols.pb_mv_precision(
-        neighbour_ctx.pb_mv_precision_ctx(frame_precision),
-        usize::from(frame_precision - MV_PRECISION_HALF_PEL),
-    );
-    let adjusted = MV_PRECISION_ONE_PEL
-        .max(frame_precision - 2)
-        .checked_sub(pb_mv_precision)
-        .filter(|&adjusted| adjusted > 0)
-        .ok_or(crate::DecodeHeaderStateError::InvalidInterBlockModeState)?;
-    let mv_precision = if adjusted <= MV_PRECISION_TWO_PEL {
-        adjusted - 1
-    } else {
-        adjusted
     };
-    Ok(BlockPrecisionRecord::explicit(mv_precision))
-}
-
-pub(super) fn lowered_pred_mv(
-    precision: BlockPrecisionRecord,
-    pred_mv: MotionVector,
-) -> MotionVector {
-    if precision.mv_precision < MV_PRECISION_HALF_PEL {
-        lower_mv_precision(precision.mv_precision, pred_mv)
-    } else {
-        pred_mv
-    }
+    pub fn interp_filter_no_neighbour_ctx(ref_frame1_is_inter: bool) -> usize => INTERP_FILTER_CTX_NO_NEIGHBOUR_BASE + usize::from(ref_frame1_is_inter) * INTERP_FILTER_CTX_SECOND_REF_INTER_OFFSET;
+    pub fn interp_filter_symbol(filter: ReconInterpolationFilter) -> u8 => match filter {
+        ReconInterpolationFilter::EightTap => 0, ReconInterpolationFilter::EightTapSmooth => 1, ReconInterpolationFilter::EightTapSharp => 2, ReconInterpolationFilter::Bilinear => 3,
+    };
+    pub(super) fn read_drl_idx(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, new_mv_context: usize, max_drl_bits_minus_1: u32) -> usize => read_drl_idx_from(cdfs, symbols, new_mv_context, max_drl_bits_minus_1, 0);
+    pub(super) fn read_drl_idx_from(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, new_mv_context: usize, max_drl_bits_minus_1: u32, min_idx: usize) -> usize => {
+        let m = max_drl_bits_minus_1.saturating_add(1) as usize;
+        for idx in min_idx.min(m)..m {
+            let bank = row_at(cdfs.block_rows_mut().drl_mode(), idx.min(2));
+            if read_row(symbols, row_at(bank, new_mv_context)) == 0 { return idx; }
+        }
+        m
+    };
+    pub(super) fn read_skip_drl_idx(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, max_drl_bits_minus_1: u32, tile_offset: ByteOffset) -> Result<usize> => read_indexed_drl_idx(cdfs, symbols, max_drl_bits_minus_1, tile_offset, |idx| TileCdfSelector::SkipDrlMode { idx });
+    fn read_indexed_drl_idx(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, max_drl_bits_minus_1: u32, tile_offset: ByteOffset, selector: impl Fn(usize) -> TileCdfSelector) -> Result<usize> => {
+        let max_drl_bits = max_drl_bits_minus_1.saturating_add(1) as usize;
+        for idx in 0..max_drl_bits {
+            if cdfs.read_block_symbol(selector(idx.min(2)), symbols).map_err(|e| symbol_read_error(e, tile_offset))? == 0 { return Ok(idx); }
+        }
+        Ok(max_drl_bits)
+    };
+    pub(super) fn read_tip_drl_idx(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, max_drl_bits_minus_1: u32, tile_offset: ByteOffset) -> Result<usize> => read_indexed_drl_idx(cdfs, symbols, max_drl_bits_minus_1, tile_offset, |idx| TileCdfSelector::TipDrlMode { idx });
+    pub(super) fn read_use_amvd_syntax(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, enable_adaptive_mvd: bool, single_mode: u8, ctx: usize) -> bool => single_use_amvd_selector(enable_adaptive_mvd, single_mode, ctx).is_some() && read_row(symbols, row_at(&mut cdfs.block_rows_mut().use_amvd()[4], ctx)) != 0;
+    /// The `use_amvd` selector of a single-reference block coding `single_mode` (§ 5.20.7.6); `None` where the decoder reads no `use_amvd`.
+    pub fn single_use_amvd_selector(enable_adaptive_mvd: bool, single_mode: u8, ctx: usize) -> Option<TileCdfSelector> => (enable_adaptive_mvd && single_mode == SINGLE_MODE_NEWMV).then_some(TileCdfSelector::UseAmvd { index: 4, ctx });
+    pub(super) fn read_skip_mode_syntax(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, skip_mode_present: bool, frontier: &DecodeBlockFrontier, comp_ref_allowed: bool, ctx: usize) -> u8 => {
+        if !skip_mode_present || frontier.is_luma_part() || frontier.is_chroma_part() || !comp_ref_allowed { return 0; }
+        read_row(symbols, row_at(cdfs.block_rows_mut().skip_mode(), ctx)) as u8
+    };
+    pub fn effective_force_integer_mv(core: &FrameHeaderCore) -> bool => core.force_integer_mv.or_else(|| core.inter.as_ref().and_then(|i| i.force_integer_mv)).unwrap_or(false);
+    pub fn frame_mv_precision(core: &FrameHeaderCore) -> Result<u8> => if core.frame_is_intra == Some(true) { Ok(0) } else { Ok(inter_mv_read_config(core)?.precision()) };
+    /// Whether the frame codes a per-block MV precision (§ 5.20.7.6).
+    pub fn use_per_block_mv_precision(sequence: &SequenceHeader, core: &FrameHeaderCore) -> bool => sequence.inter.as_ref().is_some_and(|i| i.enable_flex_mvres) && !effective_force_integer_mv(core);
+    pub(super) fn read_block_mv_precision_syntax(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, per_block_precision: bool, neighbour_ctx: &BlockNeighbourContext, frame_precision: u8, block_has_newmv: bool, is_adaptive_mvd: bool) -> Result<BlockPrecisionRecord> => block_mv_precision_with(per_block_precision, neighbour_ctx, frame_precision, (block_has_newmv, is_adaptive_mvd), &mut TileModeSymbols { cdfs, symbols });
+    /// The § 5.20.7.6 block motion vector precision for a block coding `(block_has_newmv, is_adaptive_mvd)`.
+    pub fn block_mv_precision_with(per_block_precision: bool, neighbour_ctx: &BlockNeighbourContext, frame_precision: u8, (block_has_newmv, is_adaptive_mvd): (bool, bool), symbols: &mut impl InterModeSymbols) -> Result<BlockPrecisionRecord> => {
+        if is_adaptive_mvd || !block_has_newmv || !per_block_precision || frame_precision < MV_PRECISION_HALF_PEL {
+            return Ok(BlockPrecisionRecord::most_probable(frame_precision));
+        }
+        if symbols.use_most_probable_precision(neighbour_ctx.most_probable_precision_ctx()) != 0 {
+            return Ok(BlockPrecisionRecord::most_probable(frame_precision));
+        }
+        let pb = symbols.pb_mv_precision(neighbour_ctx.pb_mv_precision_ctx(frame_precision), usize::from(frame_precision - MV_PRECISION_HALF_PEL));
+        let adjusted = MV_PRECISION_ONE_PEL.max(frame_precision - 2).checked_sub(pb).filter(|&a| a > 0).ok_or(crate::DecodeHeaderStateError::InvalidInterBlockModeState)?;
+        Ok(BlockPrecisionRecord::explicit(if adjusted <= MV_PRECISION_TWO_PEL { adjusted - 1 } else { adjusted }))
+    };
+    pub(super) fn lowered_pred_mv(precision: BlockPrecisionRecord, pred_mv: MotionVector) -> MotionVector => if precision.mv_precision < MV_PRECISION_HALF_PEL { lower_mv_precision(precision.mv_precision, pred_mv) } else { pred_mv };
 }
 
 #[cfg(test)]
 mod tests {
 
+    use crate::test_support::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
     use splot_core::symbol::{CdfUpdateMode, Symbol};
-    use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 
     use super::*;
     use crate::bitstream::tile_payload::{FrameCdfSubset, symbol_decoder};

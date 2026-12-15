@@ -2,150 +2,66 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 #![no_main]
 
-use std::sync::OnceLock;
-
-#[path = "../support/output.rs"]
-mod output;
-use output::FailAfterBytes;
-#[path = "../support/capture.rs"]
-mod capture;
-use capture::BoundedCaptureWriter;
-
 use libfuzzer_sys::fuzz_target;
-use splot_decode::{
-    DecodeContext, DecodeError, DecodeOptions, DecodeOutputOperation, DecodeRuntimeConfig,
+use splot_decode::{DecodeError, DecodeOutputOperation};
+use splot_fuzz::decode_runtime::{
+    FAILING_WRITER_FLAG, MINIMAL_EXPECTED_RAW, MINIMAL_FIXTURE, MINIMAL_LUMA_BYTES,
+    MINIMAL_LUMA_SAMPLE, MINIMAL_PAYLOAD_BYTES, prepare,
 };
-use splot_parallel::ThreadCount;
+use splot_fuzz::{BoundedCaptureWriter, FailAfterBytes};
 
-#[path = "../support/decode_runtime.rs"]
-mod decode_runtime;
-
-const FIXTURE_MODE_FLAG: u8 = 0b1000_0000;
-const FAILING_WRITER_FLAG: u8 = 0b0100_0000;
-const MAX_RAW_INPUT_BYTES: usize = 4096;
-const MAX_CAPTURE_BYTES: usize = 16 * 1024;
-const Y4M_MAGIC: &[u8] = b"YUV4MPEG2 ";
 const FRAME_MARKER: &[u8] = b"\nFRAME\n";
-const MINIMAL_LUMA_BYTES: usize = 64 * 64;
-const MINIMAL_CHROMA_BYTES: usize = 32 * 32;
-const MINIMAL_PAYLOAD_BYTES: usize = MINIMAL_LUMA_BYTES + MINIMAL_CHROMA_BYTES * 2;
-const MINIMAL_LUMA_SAMPLE: u8 = 128;
-const MINIMAL_EXPECTED_RAW: &[u8] =
-    include_bytes!("../../tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.raw");
-
-static CONTEXT: OnceLock<Option<DecodeContext>> = OnceLock::new();
 
 fuzz_target!(|data: &[u8]| {
-    let (flags, payload) = match data.split_first() {
-        Some((flags, payload)) => (*flags, payload),
-        None => (0, &[][..]),
-    };
-    let Some(context) = CONTEXT
-        .get_or_init(|| {
-            DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).ok()
-        })
-        .as_ref()
-    else {
+    let mut owned = Vec::new();
+    let Some((ctx, flags, payload, bitstream, options)) = prepare(data, &mut owned) else {
         return;
     };
-    let fixture_bytes;
-    let bitstream = if flags & FIXTURE_MODE_FLAG == 0 {
-        let len = payload.len().min(MAX_RAW_INPUT_BYTES);
-        &payload[..len]
-    } else {
-        fixture_bytes = decode_runtime::mutated_minimal_fixture(payload);
-        fixture_bytes.as_slice()
-    };
-    let options = DecodeOptions::new(decode_runtime::limits(flags, bitstream.len()));
     if flags & FAILING_WRITER_FLAG == 0 {
-        let mut writer = BoundedCaptureWriter::new(MAX_CAPTURE_BYTES);
-        if context
-            .decode_y4m_bytes(bitstream, options, &mut writer)
-            .is_ok()
+        let mut wr = BoundedCaptureWriter::new(16 * 1024);
+        if ctx.decode_y4m_bytes(bitstream, options, &mut wr).is_ok() && bitstream == MINIMAL_FIXTURE
         {
-            if bitstream == decode_runtime::MINIMAL_FIXTURE {
-                assert_minimal_y4m_shape(writer.bytes());
-            }
+            assert_minimal_y4m(wr.bytes());
         }
     } else {
-        let mut writer = FailAfterBytes::new(usize::from(payload.first().copied().unwrap_or(0)));
+        let mut wr = FailAfterBytes::new(usize::from(payload.first().copied().unwrap_or(0)));
         if let Err(DecodeError::Output { source }) =
-            context.decode_y4m_bytes(bitstream, options, &mut writer)
+            ctx.decode_y4m_bytes(bitstream, options, &mut wr)
         {
-            assert_failing_writer_output_error(&source);
+            match source.source_kind() {
+                "io" => assert_eq!(source.operation(), DecodeOutputOperation::WriteY4mStream),
+                "y4m" | "frame_set" => {
+                    assert_eq!(source.operation(), DecodeOutputOperation::SerializeY4m)
+                }
+                kind => panic!("unexpected runtime Y4M output source kind {kind}"),
+            }
         }
     }
 });
 
-fn assert_failing_writer_output_error(source: &splot_decode::DecodeOutputError) {
-    match source.source_kind() {
-        "io" => assert_eq!(source.operation(), DecodeOutputOperation::WriteY4mStream),
-        "y4m" | "frame_set" => assert_eq!(source.operation(), DecodeOutputOperation::SerializeY4m),
-        kind => panic!("unexpected runtime Y4M output source kind {kind}"),
+fn assert_minimal_y4m(bytes: &[u8]) {
+    assert!(bytes.starts_with(b"YUV4MPEG2 "));
+    let off = bytes
+        .windows(FRAME_MARKER.len())
+        .position(|w| w == FRAME_MARKER)
+        .expect("missing FRAME");
+    let (hdr, body) = (&bytes[..off], &bytes[off + FRAME_MARKER.len()..]);
+    for tok in [b"W64".as_slice(), b"H64", b"Ip", b"A0:0", b"C420"] {
+        assert!(hdr.split(|&b| b == b' ').any(|c| c == tok));
     }
-}
-
-fn assert_minimal_y4m_shape(bytes: &[u8]) {
-    assert!(bytes.starts_with(Y4M_MAGIC));
-    let Some(frame_marker_offset) = find_subslice(bytes, FRAME_MARKER) else {
-        panic!("runtime Y4M output is missing FRAME header");
-    };
-    let header = &bytes[..frame_marker_offset];
-    let payload_start = frame_marker_offset + FRAME_MARKER.len();
-    let payload = &bytes[payload_start..];
-    assert_header_token(header, b"W64");
-    assert_header_token(header, b"H64");
-    assert_header_token(header, b"Ip");
-    assert_header_token(header, b"A0:0");
-    assert_header_token(header, b"C420");
-    assert_nonzero_frame_rate(header);
-    assert_eq!(payload.len(), MINIMAL_PAYLOAD_BYTES);
-    let (luma, _) = payload.split_at(MINIMAL_LUMA_BYTES);
-    assert!(luma.iter().all(|sample| *sample == MINIMAL_LUMA_SAMPLE));
-    assert_eq!(payload, MINIMAL_EXPECTED_RAW);
-    assert!(find_subslice(payload, FRAME_MARKER).is_none());
-}
-
-fn assert_header_token(header: &[u8], token: &[u8]) {
+    let fps = hdr
+        .split(|&b| b == b' ')
+        .find(|c| c.starts_with(b"F"))
+        .expect("missing F");
+    let fps_str = core::str::from_utf8(&fps[1..]).expect("utf8 fps");
+    let (n, d) = fps_str.split_once(':').expect("fps colon");
+    assert!(n.parse::<u32>().unwrap_or(0) != 0 && d.parse::<u32>().unwrap_or(0) != 0);
+    assert_eq!(body.len(), MINIMAL_PAYLOAD_BYTES);
     assert!(
-        header
-            .split(|byte| *byte == b' ')
-            .any(|candidate| candidate == token),
-        "runtime Y4M header is missing token {}",
-        core::str::from_utf8(token).unwrap_or("<non-utf8>")
+        body[..MINIMAL_LUMA_BYTES]
+            .iter()
+            .all(|&s| s == MINIMAL_LUMA_SAMPLE)
     );
-}
-
-fn assert_nonzero_frame_rate(header: &[u8]) {
-    let Some(token) = header
-        .split(|byte| *byte == b' ')
-        .find(|candidate| candidate.starts_with(b"F"))
-    else {
-        panic!("runtime Y4M header is missing frame-rate token");
-    };
-    let Some((numerator, denominator)) = split_once_byte(&token[1..], b':') else {
-        panic!("runtime Y4M frame-rate token is malformed");
-    };
-    let numerator = parse_ascii_u32(numerator).unwrap_or(0);
-    let denominator = parse_ascii_u32(denominator).unwrap_or(0);
-    assert_ne!(numerator, 0);
-    assert_ne!(denominator, 0);
-}
-
-fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
-    if !bytes.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    core::str::from_utf8(bytes).ok()?.parse().ok()
-}
-
-fn split_once_byte(bytes: &[u8], needle: u8) -> Option<(&[u8], &[u8])> {
-    let index = bytes.iter().position(|byte| *byte == needle)?;
-    Some((&bytes[..index], &bytes[index + 1..]))
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|candidate| candidate == needle)
+    assert_eq!(body, MINIMAL_EXPECTED_RAW);
+    assert!(body.windows(FRAME_MARKER.len()).all(|w| w != FRAME_MARKER));
 }

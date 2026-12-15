@@ -10,289 +10,147 @@ use crate::error::Result;
 const BRU_SUPPORT: u8 = 1;
 const BRU_UNSET: u8 = u8::MAX;
 
-/// One `bru_mode` per superblock, in raster order.
-pub struct BruModeMap {
-    sb_shift: u32,
-    sb_cols: usize,
-    modes: Box<[AtomicU8]>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Region {
-    top: usize,
-    bottom: usize,
-    left: usize,
-    right: usize,
+gen_structs! {
+    /// One `bru_mode` per superblock, in raster order.
+    pub struct BruModeMap { sb_shift: u32, sb_cols: usize, modes: Box<[AtomicU8]> }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Region { top: usize, bottom: usize, left: usize, right: usize }
+    struct RegionEntry { bounds: Region, parent: usize }
 }
 
 impl Region {
-    fn with_margin(self, rows: usize, cols: usize) -> Self {
-        Self {
-            top: self.top.saturating_sub(1),
-            bottom: (self.bottom + 1).min(rows),
-            left: self.left.saturating_sub(1),
-            right: (self.right + 1).min(cols),
-        }
+    def_fns! {
+        fn with_margin(self, rows: usize, cols: usize) -> Self => Self {
+            top: self.top.saturating_sub(1), bottom: (self.bottom + 1).min(rows),
+            left: self.left.saturating_sub(1), right: (self.right + 1).min(cols),
+        };
     }
-}
-
-struct RegionEntry {
-    bounds: Region,
-    parent: usize,
-}
-
-fn region_root(regions: &mut [RegionEntry], mut id: usize) -> usize {
-    while regions[id].parent != id {
-        let parent = regions[id].parent;
-        regions[id].parent = regions[parent].parent;
-        id = parent;
-    }
-    id
 }
 
 impl BruModeMap {
-    /// The map of a frame of `mi_rows` x `mi_cols` 4x4 units and `sb_size4`
-    /// units per superblock side, every superblock initialized to `BRU_UNSET`
-    /// until tile parsing publishes its decoded `bru_mode`.
-    pub fn new(mi_rows: usize, mi_cols: usize, sb_size4: usize) -> Option<Self> {
-        let sb_shift = sb_size4.checked_ilog2()?;
-        let sb_cols = mi_cols.div_ceil(sb_size4);
-        let sb_rows = mi_rows.div_ceil(sb_size4);
-        let modes = (0..sb_rows.checked_mul(sb_cols)?)
-            .map(|_| AtomicU8::new(BRU_UNSET))
-            .collect();
-        Some(Self {
-            sb_shift,
-            sb_cols,
-            modes,
-        })
-    }
-
-    fn index(&self, mi_row: usize, mi_col: usize) -> usize {
-        (mi_row >> self.sb_shift) * self.sb_cols + (mi_col >> self.sb_shift)
-    }
-
-    /// Records the `bru_mode` of the superblock holding `(mi_row, mi_col)`.
-    pub fn set(&self, mi_row: usize, mi_col: usize, mode: u8) {
-        if let Some(cell) = self.modes.get(self.index(mi_row, mi_col)) {
-            cell.store(mode, Ordering::Release);
-        }
-    }
-
-    pub(crate) fn mode(&self, mi_row: usize, mi_col: usize) -> Option<u8> {
-        let mode = self
-            .modes
-            .get(self.index(mi_row, mi_col))?
-            .load(Ordering::Acquire);
-        (mode != BRU_UNSET).then_some(mode)
-    }
-
-    pub(crate) fn lr_stripe_active(
-        &self,
-        mi_row: usize,
-        mi_col: usize,
-        tile_mi_row_end: usize,
-    ) -> Option<bool> {
-        let stripe_row = tile_mi_row_end
-            .saturating_sub(1)
-            .min(((mi_row + 2) >> 4) << 4);
-        self.mode(stripe_row, mi_col).map(|mode| mode == BRU_ACTIVE)
-    }
-
-    pub(crate) fn active(&self, mi_row: usize, mi_col: usize) -> bool {
-        self.modes
-            .get(self.index(mi_row, mi_col))
-            .is_none_or(|cell| matches!(cell.load(Ordering::Acquire), BRU_ACTIVE | BRU_UNSET))
-    }
-
-    /// Checks the complete § 7.2 BRU map before the frame becomes a reference.
-    ///
-    /// Each active cell lies inside its original one-cell margin. The final
-    /// unclipped rectangle edges therefore cannot contain active cells. The
-    /// check can clip rectangles to the frame and reject inactive cells as
-    /// soon as a rectangle covers them. Clipping preserves rectangle overlap.
-    /// When one enclosing rectangle contains no inactive cells, the check
-    /// can accept every region inside it without merging their rectangles.
-    pub fn validate_regions(
-        &self,
-        invalid: impl Fn(usize, usize) -> crate::error::DecodeError,
-    ) -> Result<()> {
-        let stride = self.sb_cols;
-        let len = self.modes.len();
-        let rows = len.checked_div(stride).ok_or_else(|| invalid(0, 0))?;
-        let invalid_at = |index| {
-            invalid(
-                (index / stride) << self.sb_shift,
-                (index % stride) << self.sb_shift,
-            )
+    def_fns! {
+        /// Allocates a `BRU_UNSET` superblock map for `(mi_rows, mi_cols)` and `sb_size4`.
+        pub fn new(mi_rows: usize, mi_cols: usize, sb_size4: usize) -> Option<Self> => {
+            let (sb_shift, sb_cols, sb_rows) = (sb_size4.checked_ilog2()?, mi_cols.div_ceil(sb_size4), mi_rows.div_ceil(sb_size4));
+            let modes = (0..sb_rows.checked_mul(sb_cols)?).map(|_| AtomicU8::new(BRU_UNSET)).collect();
+            Some(Self { sb_shift, sb_cols, modes })
         };
-        let mut bounds = Region {
-            top: rows,
-            bottom: 0,
-            left: stride,
-            right: 0,
+        fn index(&self, mi_row: usize, mi_col: usize) -> usize => (mi_row >> self.sb_shift) * self.sb_cols + (mi_col >> self.sb_shift);
+        /// Records the `bru_mode` of the superblock holding `(mi_row, mi_col)`.
+        pub fn set(&self, mi_row: usize, mi_col: usize, mode: u8) => {
+            if let Some(cell) = self.modes.get(self.index(mi_row, mi_col)) { cell.store(mode, Ordering::Release); }
         };
-        let mut has_inactive = false;
-        for (row, modes) in self.modes.chunks_exact(stride).enumerate() {
-            for (col, mode) in modes.iter().enumerate() {
-                match mode.load(Ordering::Acquire) {
-                    BRU_ACTIVE => {
-                        bounds = Region {
-                            top: bounds.top.min(row),
-                            bottom: row + 1,
-                            left: bounds.left.min(col),
-                            right: bounds.right.max(col + 1),
-                        };
+        pub(crate) fn mode(&self, mi_row: usize, mi_col: usize) -> Option<u8> => {
+            let mode = self.modes.get(self.index(mi_row, mi_col))?.load(Ordering::Acquire);
+            (mode != BRU_UNSET).then_some(mode)
+        };
+        pub(crate) fn lr_stripe_active(&self, mi_row: usize, mi_col: usize, tile_mi_row_end: usize) -> Option<bool> =>
+            self.mode(tile_mi_row_end.saturating_sub(1).min(((mi_row + 2) >> 4) << 4), mi_col).map(|m| m == BRU_ACTIVE);
+        pub(crate) fn active(&self, mi_row: usize, mi_col: usize) -> bool =>
+            self.modes.get(self.index(mi_row, mi_col)).is_none_or(|c| matches!(c.load(Ordering::Acquire), BRU_ACTIVE | BRU_UNSET));
+        /// Validates the complete § 7.2 BRU map before the frame becomes a reference.
+        pub fn validate_regions(&self, invalid: impl Fn(usize, usize) -> crate::error::DecodeError) -> Result<()> => {
+            let (stride, len) = (self.sb_cols, self.modes.len());
+            let rows = len.checked_div(stride).ok_or_else(|| invalid(0, 0))?;
+            let invalid_at = |index| invalid((index / stride) << self.sb_shift, (index % stride) << self.sb_shift);
+            let (mut bounds, mut has_inactive) = (Region { top: rows, bottom: 0, left: stride, right: 0 }, false);
+            for (row, modes) in self.modes.chunks_exact(stride).enumerate() {
+                for (col, mode) in modes.iter().enumerate() {
+                    match mode.load(Ordering::Acquire) {
+                        BRU_ACTIVE => bounds = Region { top: bounds.top.min(row), bottom: row + 1, left: bounds.left.min(col), right: bounds.right.max(col + 1) },
+                        BRU_INACTIVE => has_inactive = true,
+                        BRU_SUPPORT => {}
+                        _ => return Err(invalid_at(row * stride + col)),
                     }
-                    BRU_INACTIVE => has_inactive = true,
-                    BRU_SUPPORT => {}
-                    _ => return Err(invalid_at(row * stride + col)),
                 }
             }
-        }
-        if !has_inactive || bounds.top == rows {
-            return Ok(());
-        }
-
-        let bounds = bounds.with_margin(rows, stride);
-        if (bounds.top..bounds.bottom).all(|row| {
-            self.modes[row * stride + bounds.left..row * stride + bounds.right]
-                .iter()
-                .all(|mode| mode.load(Ordering::Acquire) != BRU_INACTIVE)
-        }) {
-            return Ok(());
-        }
-        match self.inactive_in_merged_regions(rows) {
-            Ok(None) => Ok(()),
-            Ok(Some(index)) => Err(invalid_at(index)),
-            Err(_) => Err(splot_recon::ReconError::WorkspaceAllocationFailed {
-                plane: splot_recon::PlaneId::Y,
-                context: "BRU region validation",
+            if !has_inactive || bounds.top == rows { return Ok(()); }
+            let b = bounds.with_margin(rows, stride);
+            if (b.top..b.bottom).all(|r| self.modes[r * stride + b.left..r * stride + b.right].iter().all(|m| m.load(Ordering::Acquire) != BRU_INACTIVE)) {
+                return Ok(());
             }
-            .into()),
-        }
-    }
-
-    #[cold]
-    fn inactive_in_merged_regions(
-        &self,
-        rows: usize,
-    ) -> core::result::Result<Option<usize>, TryReserveError> {
-        let stride = self.sb_cols;
-        let len = self.modes.len();
-        let mut owners = Vec::new();
-        owners.try_reserve_exact(len)?;
-        owners.resize(len, usize::MAX);
-        let mut regions: Vec<RegionEntry> = Vec::new();
-        let mut pending = Vec::new();
-        for (index, mode) in self.modes.iter().enumerate() {
-            if mode.load(Ordering::Acquire) != BRU_ACTIVE {
-                continue;
+            match self.inactive_in_merged_regions(rows) {
+                Ok(None) => Ok(()),
+                Ok(Some(index)) => Err(invalid_at(index)),
+                Err(_) => Err(splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "BRU region validation" }.into()),
             }
-            let (row, col) = (index / stride, index % stride);
-            let anchor = Region {
-                top: row,
-                bottom: row + 1,
-                left: col,
-                right: col + 1,
-            }
-            .with_margin(rows, stride);
-            let owner = if owners[index] != usize::MAX {
-                owners[index]
-            } else {
-                (anchor.top..anchor.bottom)
-                    .flat_map(|r| r * stride + anchor.left..r * stride + anchor.right)
-                    .map(|i| owners[i])
-                    .find(|&o| o != usize::MAX)
-                    .unwrap_or(usize::MAX)
-            };
-            let id = if owner == usize::MAX {
-                let id = regions.len();
-                regions.try_reserve(1)?;
-                regions.push(RegionEntry {
-                    bounds: anchor,
-                    parent: id,
-                });
-                pending.try_reserve(1)?;
-                pending.push(anchor);
-                id
-            } else {
-                let id = region_root(&mut regions, owner);
-                extend_region(&mut regions[id].bounds, anchor, &mut pending)?;
-                id
-            };
-            while let Some(strip) = pending.pop() {
-                for y in strip.top..strip.bottom {
-                    for x in strip.left..strip.right {
-                        let i = y * stride + x;
-                        let cell = &mut owners[i];
-                        if *cell == usize::MAX {
-                            if self.modes[i].load(Ordering::Acquire) == BRU_INACTIVE {
-                                return Ok(Some(i));
+        };
+        #[cold]
+        fn inactive_in_merged_regions(&self, rows: usize) -> core::result::Result<Option<usize>, TryReserveError> => {
+            let (stride, len) = (self.sb_cols, self.modes.len());
+            let (mut owners, mut regions, mut pending) = (Vec::new(), Vec::<RegionEntry>::new(), Vec::new());
+            owners.try_reserve_exact(len)?;
+            owners.resize(len, usize::MAX);
+            for (index, mode) in self.modes.iter().enumerate() {
+                if mode.load(Ordering::Acquire) != BRU_ACTIVE { continue; }
+                let (row, col) = (index / stride, index % stride);
+                let anchor = Region { top: row, bottom: row + 1, left: col, right: col + 1 }.with_margin(rows, stride);
+                let owner = if owners[index] != usize::MAX {
+                    owners[index]
+                } else {
+                    (anchor.top..anchor.bottom).flat_map(|r| r * stride + anchor.left..r * stride + anchor.right).map(|i| owners[i]).find(|&o| o != usize::MAX).unwrap_or(usize::MAX)
+                };
+                let id = if owner == usize::MAX {
+                    let id = regions.len();
+                    regions.try_reserve(1)?;
+                    regions.push(RegionEntry { bounds: anchor, parent: id });
+                    pending.try_reserve(1)?;
+                    pending.push(anchor);
+                    id
+                } else {
+                    let id = region_root(&mut regions, owner);
+                    extend_region(&mut regions[id].bounds, anchor, &mut pending)?;
+                    id
+                };
+                while let Some(strip) = pending.pop() {
+                    for y in strip.top..strip.bottom {
+                        for x in strip.left..strip.right {
+                            let i = y * stride + x;
+                            let cell = &mut owners[i];
+                            if *cell == usize::MAX {
+                                if self.modes[i].load(Ordering::Acquire) == BRU_INACTIVE { return Ok(Some(i)); }
+                            } else {
+                                let other = region_root(&mut regions, *cell);
+                                if other != id {
+                                    let incoming = regions[other].bounds;
+                                    regions[other].parent = id;
+                                    extend_region(&mut regions[id].bounds, incoming, &mut pending)?;
+                                }
                             }
-                        } else {
-                            let other = region_root(&mut regions, *cell);
-                            if other != id {
-                                let incoming = regions[other].bounds;
-                                regions[other].parent = id;
-                                extend_region(&mut regions[id].bounds, incoming, &mut pending)?;
-                            }
+                            *cell = id;
                         }
-                        *cell = id;
                     }
                 }
             }
-        }
-        Ok(None)
-    }
-
-    pub(crate) const fn sb_samples(&self) -> usize {
-        4 << self.sb_shift
+            Ok(None)
+        };
+        pub(crate) const fn sb_samples(&self) -> usize => 4 << self.sb_shift;
     }
 }
 
-fn extend_region(
-    bounds: &mut Region,
-    other: Region,
-    pending: &mut Vec<Region>,
-) -> core::result::Result<(), TryReserveError> {
-    let old = *bounds;
-    let union = Region {
-        top: old.top.min(other.top),
-        bottom: old.bottom.max(other.bottom),
-        left: old.left.min(other.left),
-        right: old.right.max(other.right),
-    };
-    if old == union {
-        return Ok(());
-    }
-    pending.try_reserve(4)?;
-    *bounds = union;
-    for strip in [
-        Region {
-            bottom: old.top,
-            ..union
-        },
-        Region {
-            top: old.bottom,
-            ..union
-        },
-        Region {
-            left: union.left,
-            right: old.left,
-            ..old
-        },
-        Region {
-            left: old.right,
-            right: union.right,
-            ..old
-        },
-    ] {
-        if strip.top < strip.bottom && strip.left < strip.right {
-            pending.push(strip);
+def_fns! {
+    fn region_root(regions: &mut [RegionEntry], mut id: usize) -> usize => {
+        while regions[id].parent != id {
+            let parent = regions[id].parent;
+            regions[id].parent = regions[parent].parent;
+            id = parent;
         }
-    }
-    Ok(())
+        id
+    };
+    fn extend_region(bounds: &mut Region, other: Region, pending: &mut Vec<Region>) -> core::result::Result<(), TryReserveError> => {
+        let old = *bounds;
+        let union = Region { top: old.top.min(other.top), bottom: old.bottom.max(other.bottom), left: old.left.min(other.left), right: old.right.max(other.right) };
+        if old == union { return Ok(()); }
+        pending.try_reserve(4)?;
+        *bounds = union;
+        for strip in [
+            Region { bottom: old.top, ..union }, Region { top: old.bottom, ..union },
+            Region { left: union.left, right: old.left, ..old }, Region { left: old.right, right: union.right, ..old },
+        ] {
+            if strip.top < strip.bottom && strip.left < strip.right { pending.push(strip); }
+        }
+        Ok(())
+    };
 }
 
 #[cfg(test)]
@@ -300,97 +158,45 @@ mod tests {
     use super::*;
     use splot_core::span::ByteOffset;
 
+    macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
+    t_items! {
     fn validate_at_col(map: &BruModeMap) -> Result<()> {
-        map.validate_regions(|_, col| {
-            crate::pipeline::malformed_tile_payload(
-                ByteOffset::new(col as u64),
-                "7.2",
-                "Invalid BRU superblock.",
-            )
-        })
+        map.validate_regions(|_, col| crate::pipeline::malformed_tile_payload(ByteOffset::new(col as u64), "7.2", "Invalid BRU superblock."))
     }
 
     #[test]
     fn validate_regions_expansion_merge_separation_and_edges() {
         let map = BruModeMap::new(7 * 16, 10 * 16, 16).unwrap();
-        for r in 0..7 {
-            for c in 0..10 {
-                map.set(r * 16, c * 16, BRU_SUPPORT);
-            }
-        }
-        for (r, c) in [(1, 1), (1, 3), (1, 5), (3, 1), (5, 1), (5, 7)] {
-            map.set(r * 16, c * 16, BRU_ACTIVE);
-        }
+        for r in 0..7 { for c in 0..10 { map.set(r * 16, c * 16, BRU_SUPPORT); } }
+        for (r, c) in [(1, 1), (1, 3), (1, 5), (3, 1), (5, 1), (5, 7)] { map.set(r * 16, c * 16, BRU_ACTIVE); }
         map.set(0, 9 * 16, BRU_INACTIVE);
         validate_at_col(&map).unwrap();
         map.set(0, 8 * 16, BRU_INACTIVE);
-        let Err(crate::error::DecodeError::MalformedSource { issue }) = validate_at_col(&map)
-        else {
-            panic!("Expected a malformed BRU region.");
-        };
-        assert_eq!(
-            (issue.spec_section(), issue.offset()),
-            (Some("7.2"), Some(ByteOffset::new(8 * 16)))
-        );
+        let Err(crate::error::DecodeError::MalformedSource { issue }) = validate_at_col(&map) else { panic!("Expected a malformed BRU region."); };
+        assert_eq!((issue.spec_section(), issue.offset()), (Some("7.2"), Some(ByteOffset::new(8 * 16))));
 
         let m2 = BruModeMap::new(4 * 16, 8 * 16, 16).unwrap();
-        for r in 0..4 {
-            for c in 0..8 {
-                m2.set(r * 16, c * 16, BRU_SUPPORT);
-            }
-        }
-        for (r, c) in [(0, 1), (0, 6), (2, 2), (2, 4)] {
-            m2.set(r * 16, c * 16, BRU_ACTIVE);
-        }
+        for r in 0..4 { for c in 0..8 { m2.set(r * 16, c * 16, BRU_SUPPORT); } }
+        for (r, c) in [(0, 1), (0, 6), (2, 2), (2, 4)] { m2.set(r * 16, c * 16, BRU_ACTIVE); }
         validate_at_col(&m2).unwrap();
         m2.set(3 * 16, 7 * 16, BRU_INACTIVE);
         assert!(validate_at_col(&m2).is_err());
 
-        let (m3, m4) = (
-            BruModeMap::new(16, 5 * 16, 16).unwrap(),
-            BruModeMap::new(16, 32, 16).unwrap(),
-        );
-        for (c, mode) in [
-            BRU_ACTIVE,
-            BRU_SUPPORT,
-            BRU_INACTIVE,
-            BRU_SUPPORT,
-            BRU_ACTIVE,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            m3.set(0, c * 16, mode);
-        }
+        let (m3, m4) = (BruModeMap::new(16, 5 * 16, 16).unwrap(), BruModeMap::new(16, 32, 16).unwrap());
+        for (c, mode) in [BRU_ACTIVE, BRU_SUPPORT, BRU_INACTIVE, BRU_SUPPORT, BRU_ACTIVE].into_iter().enumerate() { m3.set(0, c * 16, mode); }
         validate_at_col(&m3).unwrap();
         m4.set(0, 0, BRU_ACTIVE);
         m4.set(0, 16, BRU_ACTIVE);
         validate_at_col(&m4).unwrap();
-        for bad in [BRU_INACTIVE, BRU_UNSET] {
-            m4.set(0, 16, bad);
-            assert!(validate_at_col(&m4).is_err());
-        }
+        for bad in [BRU_INACTIVE, BRU_UNSET] { m4.set(0, 16, bad); assert!(validate_at_col(&m4).is_err()); }
     }
 
     #[test]
     fn superblock_modes_and_lr_stripe_active_invariants() {
         let map = BruModeMap::new(40, 70, 16).unwrap();
-        assert!(
-            map.active(39, 69)
-                && map.mode(39, 69).is_none()
-                && map.lr_stripe_active(39, 69, 40).is_none()
-        );
+        assert!(map.active(39, 69) && map.mode(39, 69).is_none() && map.lr_stripe_active(39, 69, 40).is_none());
         map.set(16, 48, 1);
-        assert_eq!(
-            (
-                map.mode(16, 48),
-                map.active(31, 63),
-                map.active(32, 63),
-                map.active(31, 64),
-                map.sb_samples()
-            ),
-            (Some(1), false, true, true, 64)
-        );
+        assert_eq!((map.mode(16, 48), map.active(31, 63), map.active(32, 63), map.active(31, 64), map.sb_samples()), (Some(1), false, true, true, 64));
         assert!(BruModeMap::new(8, 8, 0).is_none());
 
         let s = BruModeMap::new(48, 32, 16).unwrap();
@@ -399,21 +205,12 @@ mod tests {
             s.set(0, 0, if first_active { BRU_ACTIVE } else { other });
             s.set(16, 0, if first_active { other } else { BRU_ACTIVE });
             assert_eq!(s.lr_stripe_active(13, 0, 32), Some(first_active));
-            for row in [14, 15, 16, 30] {
-                assert_eq!(s.lr_stripe_active(row, 0, 32), Some(!first_active));
-            }
+            for row in [14, 15, 16, 30] { assert_eq!(s.lr_stripe_active(row, 0, 32), Some(!first_active)); }
         }
         let t = BruModeMap::new(48, 32, 16).unwrap();
         t.set(16, 16, BRU_ACTIVE);
         t.set(32, 16, 1);
-        assert_eq!(
-            (
-                t.lr_stripe_active(29, 16, 48),
-                t.lr_stripe_active(30, 16, 48),
-                t.lr_stripe_active(46, 16, 48),
-                t.lr_stripe_active(29, 0, 48)
-            ),
-            (Some(true), Some(false), Some(false), None)
-        );
+        assert_eq!((t.lr_stripe_active(29, 16, 48), t.lr_stripe_active(30, 16, 48), t.lr_stripe_active(46, 16, 48), t.lr_stripe_active(29, 0, 48)), (Some(true), Some(false), Some(false), None));
+    }
     }
 }

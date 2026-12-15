@@ -5,291 +5,95 @@
 
 use super::*;
 
-pub(in crate::validator::tests) fn multi_frame_header_obu(seq_header_id: u32) -> Vec<u8> {
-    let mut bits = Bits::default();
-    crate::validator::tests::fixtures::tbits! { bits; uvlc(seq_header_id), uvlc(0), zeros(4) }
-    crate::validator::tests::fixtures::tbits! { bits; bit(1) }
-    annex_b_obu(0x0C, &bits.into_bytes())
+pub(crate) fn multi_frame_header_obu(seq_id: u32) -> Vec<u8> {
+    bits_obu!(0x0C; uvlc(seq_id), uvlc(0), zeros(4), bit(1))
 }
-
-pub(in crate::validator::tests) fn stream_with_mfh_reference(
-    seq_header_id: u32,
-    mfh_seq_header_id: u32,
-) -> Vec<u8> {
+pub(crate) fn stream_with_mfh_reference(seq_id: u32, mfh_seq_id: u32) -> Vec<u8> {
     obus![
-        td_and_seq_header(seq_header_id, 1, 1),
-        multi_frame_header_obu(mfh_seq_header_id)
+        td_and_seq_header(seq_id, 1, 1),
+        multi_frame_header_obu(mfh_seq_id)
     ]
+}
+pub(crate) fn content_interpretation_extended_sar_obu(w: u32, h: u32) -> Vec<u8> {
+    bits_obu!(layer 24, 0, 0, 0; zeros(4), bit(1), zeros(3), f(255, 8), uvlc(w), uvlc(h), raw("01"))
+}
+pub(crate) fn content_interpretation_color_custom_obu(
+    idc: u32,
+    triple: Option<(u8, u8, u8)>,
+    full: bool,
+) -> Vec<u8> {
+    let mut b = Bits::default();
+    tbits! { b; f(0, 2), bit(1), zeros(5) }
+    for _ in 0..(idc >> 2) {
+        b.bit(1);
+    }
+    tbits! { b; bit(0), f(idc & 0b11, 2) }
+    if idc == 0 {
+        let (cp, tc, mc) = triple.unwrap_or((1, 1, 1));
+        tbits! { b; f(u32::from(cp), 8), f(u32::from(tc), 8), f(u32::from(mc), 8) }
+    }
+    tbits! { b; bit(u8::from(full)), raw("01") }
+    annex_b_obu_with_header(&layer_obu_header(24, 0, 0, 0), &b.into_bytes())
 }
 
 #[test]
 fn mfh_external_hls_cases_1() {
-    {
-        let data = stream_with_mfh_reference(0, 0);
-        assert_no_err(&validate(&data), "mfh/sequence-header-unavailable");
-    }
-    {
-        let data = stream_with_mfh_reference(0, 5);
-        assert_err(&validate(&data), "mfh/sequence-header-unavailable");
-    }
-    {
-        let data = stream_with_mfh_reference(0, 5);
-        assert_warn(&validate(&data), "hls/external-hls-disabled");
-    }
-    {
-        let data = stream_with_mfh_reference(0, 5);
-        let options = ext_hls_seq(5);
-        let report = validate_opts(&data, &options);
-        assert_no_err(&report, "mfh/sequence-header-unavailable");
-        assert_no_warn(&report, "hls/external-hls-disabled");
-    }
-    {
-        let data = stream_with_mfh_reference(0, 5);
-        let options = ext_hls_seq(99);
-        let report = validate_opts(&data, &options);
-        assert_err(&report, "mfh/sequence-header-unavailable");
-        assert_no_warn(&report, "hls/external-hls-disabled");
-    }
-    {
-        let data = obus![temporal_delimiter_obu(), multi_frame_header_obu(5)];
-        assert_err(&validate(&data), "sequence-state/no-active-sequence-header");
-        let options = ext_hls_seq(5);
-        let report = validate_opts(&data, &options);
-        assert_no_err(&report, "sequence-state/no-active-sequence-header");
-        assert_no_err(&report, "mfh/sequence-header-unavailable");
-    }
-    {
-        let data = obus![temporal_delimiter_obu(), multi_frame_header_obu(5)];
-        let options = ext_hls_empty();
-        assert_err(
-            &validate_opts(&data, &options),
-            "sequence-state/no-active-sequence-header",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)),
-            annex_b_obu_with_header(&layer_obu_header(6, 0, 1, 0), &[])
-        ];
-        assert_err(&validate(&data), "sequence-state/mlayer-exceeds-max");
-        let options = ext_hls_seq(0);
-        assert_no_err(
-            &validate_opts(&data, &options),
-            "sequence-state/mlayer-exceeds-max",
-        );
-    }
-    {
-        let mut data = temporal_delimiter_obu();
-        data.extend(annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)));
-        let mut malformed = sequence_header_payload_with_id(7, 0, 0);
-        malformed.push(0xFF);
-        data.extend(annex_b_obu(0x04, &malformed));
-        data.extend(multi_frame_header_obu(7));
-        assert_err(&validate(&data), "mfh/sequence-header-unavailable");
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x05, &sequence_header_payload_with_id(4, 1, 1)),
-            annex_b_obu(0x04, &sequence_header_payload_with_id(0, 1, 1)),
-            multi_frame_header_obu(4)
-        ];
-        assert_err(&validate(&data), "mfh/sequence-header-unavailable");
-    }
-    {
-        let data = obus![temporal_delimiter_obu(), multi_frame_header_obu(5)];
-        let options = ext_hls_seq(16);
-        assert_err(
-            &validate_opts(&data, &options),
-            "sequence-state/no-active-sequence-header",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-            content_interpretation_color_obu(1),
-            content_interpretation_color_obu(2)
-        ];
-        assert_err(
-            &validate(&data),
-            "content-interpretation/repeated-ci-not-identical",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-            content_interpretation_aspect_obu(1),
-            content_interpretation_aspect_obu(2)
-        ];
-        assert_err(
-            &validate(&data),
-            "content-interpretation/repeated-ci-not-identical",
-        );
-    }
-}
-
-pub(in crate::validator::tests) fn content_interpretation_extended_sar_obu(
-    sar_width: u32,
-    sar_height: u32,
-) -> Vec<u8> {
-    let mut bits = Bits::default();
-    crate::validator::tests::fixtures::tbits! { bits; zeros(4), bit(1), zeros(3), f(255, 8) }
-    crate::validator::tests::fixtures::tbits! { bits; uvlc(sar_width), uvlc(sar_height) }
-    crate::validator::tests::fixtures::tbits! { bits; raw("01") }
-    annex_b_obu_with_header(&layer_obu_header(24, 0, 0, 0), &bits.into_bytes())
-}
-
-#[test]
-fn mfh_external_hls_cases_2() {
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-            content_interpretation_aspect_obu(1),
-            content_interpretation_extended_sar_obu(1, 1)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "content-interpretation/repeated-ci-not-identical",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-            content_interpretation_aspect_obu(1),
-            content_interpretation_extended_sar_obu(2, 2)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "content-interpretation/repeated-ci-not-identical",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-            content_interpretation_obu(0, 0, None),
-            content_interpretation_color_obu(1),
-            content_interpretation_color_obu(2)
-        ];
-        assert_err(
-            &validate(&data),
-            "content-interpretation/repeated-ci-not-identical",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-            content_interpretation_obu(0, 0, None),
-            content_interpretation_aspect_obu(1),
-            content_interpretation_aspect_obu(2)
-        ];
-        assert_err(
-            &validate(&data),
-            "content-interpretation/repeated-ci-not-identical",
-        );
-    }
-}
-
-pub(in crate::validator::tests) fn content_interpretation_color_custom_obu(
-    color_idc: u32,
-    triple: Option<(u8, u8, u8)>,
-    full_range: bool,
-) -> Vec<u8> {
-    let mut bits = Bits::default();
-    crate::validator::tests::fixtures::tbits! { bits; f(0, 2), bit(1), zeros(5) }
-    for _ in 0..(color_idc >> 2) {
-        bits.bit(1);
-    }
-    crate::validator::tests::fixtures::tbits! { bits; bit(0), f(color_idc & 0b11, 2) }
-    if color_idc == 0 {
-        let (cp, tc, mc) = triple.unwrap_or((1, 1, 1));
-        crate::validator::tests::fixtures::tbits! { bits; f(u32::from(cp), 8) }
-        crate::validator::tests::fixtures::tbits! { bits; f(u32::from(tc), 8) }
-        crate::validator::tests::fixtures::tbits! { bits; f(u32::from(mc), 8) }
-    }
-    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(full_range)), raw("01") }
-    annex_b_obu_with_header(&layer_obu_header(24, 0, 0, 0), &bits.into_bytes())
-}
-
-#[test]
-fn ci_repeat_reserved_color_vs_explicit_unspecified_is_not_flagged() {
-    let data = obus![
-        temporal_delimiter_obu(),
-        annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-        content_interpretation_color_custom_obu(6, None, false),
-        content_interpretation_color_custom_obu(0, Some((2, 2, 2)), false,)
-    ];
-    assert_no_err(
-        &validate(&data),
+    let (mfh_miss, no_seq, rep) = (
+        "mfh/sequence-header-unavailable",
+        "sequence-state/no-active-sequence-header",
         "content-interpretation/repeated-ci-not-identical",
     );
-}
-
-#[test]
-fn mfh_external_hls_cases_3() {
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-            content_interpretation_obu(0, 0, None),
-            content_interpretation_color_obu(1)
-        ];
-        assert_err(
-            &validate(&data),
-            "content-interpretation/repeated-ci-not-identical",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-            content_interpretation_obu(0, 0, None),
-            content_interpretation_aspect_obu(1)
-        ];
-        assert_err(
-            &validate(&data),
-            "content-interpretation/repeated-ci-not-identical",
-        );
-    }
-    {
-        let data = obus![
-            temporal_delimiter_obu(),
-            annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-            content_interpretation_obu(0, 0, None),
-            content_interpretation_obu(0, 0, None)
-        ];
-        assert_no_err(
-            &validate(&data),
-            "content-interpretation/repeated-ci-not-identical",
-        );
-    }
-}
-
-#[test]
-fn ci_zero_display_tick_is_reported_under_timing_namespace() {
-    let data = obus![
-        temporal_delimiter_obu(),
-        annex_b_obu(0x04, &sequence_header_payload(0, 0)),
-        content_interpretation_obu(
-            0,
-            0,
-            Some(CiTiming {
-                display_tick: 0,
-                time_scale: 30000,
-                equal_picture_interval: false,
-                num_ticks_minus_1: 0,
-            }),
-        )
+    let s05 = stream_with_mfh_reference(0, 5);
+    let r5 = validate(&s05);
+    assert_err(&r5, mfh_miss);
+    assert_warn(&r5, "hls/external-hls-disabled");
+    let r = validate_opts(&s05, &ext_hls_seq(5));
+    assert_no_err(&r, mfh_miss);
+    assert_no_warn(&r, "hls/external-hls-disabled");
+    let r = validate_opts(&s05, &ext_hls_seq(99));
+    assert_err(&r, mfh_miss);
+    assert_no_warn(&r, "hls/external-hls-disabled");
+    let bare = obus![td(), multi_frame_header_obu(5)];
+    check_err(&bare, no_seq);
+    assert_no_errs(&validate_opts(&bare, &ext_hls_seq(5)), &[no_seq, mfh_miss]);
+    assert_err(&validate_opts(&bare, &ext_hls_empty()), no_seq);
+    assert_err(&validate_opts(&bare, &ext_hls_seq(16)), no_seq);
+    let mbad = obus![
+        td(),
+        annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)),
+        annex_b_obu_with_header(&layer_obu_header(6, 0, 1, 0), &[])
     ];
-    assert_err_sec(
-        &validate(&data),
-        "sequence-header/timing-display-tick-zero",
-        "6.4.12",
+    check_err(&mbad, "sequence-state/mlayer-exceeds-max");
+    assert_no_err(
+        &validate_opts(&mbad, &ext_hls_seq(0)),
+        "sequence-state/mlayer-exceeds-max",
     );
+    let mut bad_seq = sequence_header_payload_with_id(7, 0, 0);
+    bad_seq.push(0xFF);
+    let base = obus![td(), annex_b_obu(0x04, &sequence_header_payload(0, 0))];
+    let (ci, c1, c2, a1, a2) = (
+        content_interpretation_obu(0, 0, None),
+        content_interpretation_color_obu(1),
+        content_interpretation_color_obu(2),
+        content_interpretation_aspect_obu(1),
+        content_interpretation_aspect_obu(2),
+    );
+    chk_cases! {
+        mfh_miss =>
+            [stream_with_mfh_reference(0, 0)] => false,
+            [td(), annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)), annex_b_obu(0x04, &bad_seq), multi_frame_header_obu(7)] => true,
+            [td(), annex_b_obu(0x05, &sequence_header_payload_with_id(4, 1, 1)), annex_b_obu(0x04, &sequence_header_payload_with_id(0, 1, 1)), multi_frame_header_obu(4)] => true;
+        rep =>
+            [&base, &c1, &c2] => true, [&base, &a1, &a2] => true, [&base, &a1, content_interpretation_extended_sar_obu(1, 1)] => false,
+            [&base, &a1, content_interpretation_extended_sar_obu(2, 2)] => false, [&base, &ci, &c1, &c2] => true, [&base, &ci, &a1, &a2] => true,
+            [&base, content_interpretation_color_custom_obu(6, None, false), content_interpretation_color_custom_obu(0, Some((2, 2, 2)), false)] => false,
+            [&base, &ci, &c1] => true, [&base, &ci, &a1] => true, [&base, &ci, &ci] => false;
+    }
+    let t = CiTiming {
+        display_tick: 0,
+        time_scale: 30000,
+        equal_picture_interval: false,
+        num_ticks_minus_1: 0,
+    };
+    chk!(sec "sequence-header/timing-display-tick-zero", "6.4.12"; &base, content_interpretation_obu(0, 0, Some(t)));
 }

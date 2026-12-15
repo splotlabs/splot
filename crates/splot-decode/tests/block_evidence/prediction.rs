@@ -6,242 +6,90 @@
 
 use super::*;
 use splot_decode::block_evidence::{
-    DecodeStage, PredictionOperand, PredictionOperation, StageEvidenceStatus,
+    PredictionEvidence, PredictionOperand, PredictionOperation as Op,
 };
-use splot_recon::{BitDepth, InterpolationFilter};
+use splot_recon::{BitDepth, HorizontalFilter, InterpolationFilter};
 
-const LEFT: &[u8] =
-    include_bytes!("../../../../tests/conformance/vectors/valid/syn-2sb-intra-128x64-q80.ivf");
-const ABOVE: &[u8] =
-    include_bytes!("../../../../tests/conformance/vectors/valid/syn-2sbcol-intra-64x128-q80.ivf");
-const LEFT_TEN: &[u8] = include_bytes!(
-    "../../../../tests/conformance/vectors/valid/syn-2sb-intra-128x64-10bit-q80.ivf"
-);
-
-fn sample(unit: u64, plane: PlaneId, x: usize, y: usize) -> BlockEvidenceRequest {
-    BlockEvidenceRequest::new(move |coded| coded.user_data == unit, None, 1, 2048)
-        .with_prediction_sample(plane, x, y)
-        .unwrap()
-}
-
-fn observe(
-    data: &[u8],
-    unit: u64,
-    plane: PlaneId,
-    x: usize,
-    y: usize,
-    depth: BitDepth,
-    expected: i32,
-) -> splot_decode::block_evidence::PredictionEvidence {
-    let base = picture_hashes(&decode(&mut Decoder::new(settings(1)).unwrap(), data).unwrap());
-    let mut observation = None;
-    for threads in [1, 4] {
-        let (report, pictures) = capture(data, threads, sample(unit, plane, x, y));
-        assert_eq!(picture_hashes(&pictures), base);
-        assert_eq!(report.status, BlockEvidenceStatus::Complete);
-        assert_eq!(report.frame.unwrap().provenance.coded.user_data, unit);
-        let stage = report
-            .stages
-            .iter()
-            .find(|s| s.stage == DecodeStage::Prediction)
-            .unwrap();
-        assert_eq!(stage.status, StageEvidenceStatus::Applied);
-        assert_eq!(
-            (stage.bit_depth, stage.plane, stage.region),
-            (depth, plane, Some(rect(x, y, 1, 1)))
-        );
-        assert_eq!(stage.samples, [expected]);
-        let p = report.prediction.unwrap();
-        if let Some(first) = &observation {
-            assert_eq!(first, &p);
-        }
-        observation = Some(p);
-    }
-    observation.unwrap()
-}
-
-#[test]
-fn single_edge_dc_preserves_native_coordinates_and_precision() {
-    for (data, plane, depth, shift, value) in [
-        (LEFT, PlaneId::Y, BitDepth::Eight, 6, 80),
-        (LEFT_TEN, PlaneId::Y, BitDepth::Ten, 6, 400),
-        (LEFT_TEN, PlaneId::U, BitDepth::Ten, 5, 472),
-    ] {
-        let size = 1 << shift;
-        let p = observe(data, 17, plane, size, 0, depth, value);
-        assert_eq!(p.block, rect(size, 0, size, size));
-        assert!(matches!(p.operation, PredictionOperation::DcLeft { shift: log } if log == shift));
-        assert_eq!(p.operands.len(), size);
-        for (y, input) in p.operands.iter().enumerate() {
-            assert_eq!(
-                (input.x, input.y, i32::from(input.value)),
-                (size - 1, y, value)
-            );
-        }
-    }
-    let p = observe(ABOVE, 17, PlaneId::Y, 9, 67, BitDepth::Eight, 80);
-    assert!(matches!(
-        p.operation,
-        PredictionOperation::DcAbove { shift: 6 }
-    ));
-    assert_eq!(p.operands.len(), 64);
-    for (x, input) in p.operands.iter().enumerate() {
-        assert_eq!((input.x, input.y, input.value), (x, 63, 80));
-    }
-}
-
-fn check_taps(
-    p: &splot_decode::block_evidence::PredictionEvidence,
-    row: usize,
-    columns: &[usize],
-    values: &[u16],
-    weights: &[i32],
-    arithmetic: [i32; 3],
-) -> Option<splot_recon::HorizontalFilter> {
-    let PredictionOperation::Horizontal {
-        reference, filter, ..
-    } = p.operation
-    else {
-        return None;
+macro_rules! pfx {
+    ($n:literal) => {
+        include_bytes!(concat!("../../../../tests/conformance/vectors/valid/", $n))
     };
-    assert!(matches!(
-        reference,
-        BlockReference::Frame {
-            list_index: 0,
-            slot: 0,
-            scaled: Some(false)
-        }
-    ));
-    assert_eq!((filter.phase, filter.shifts), (8, [3, 11]));
-    assert_eq!(filter.weights, weights);
-    assert_eq!(p.operands.len(), values.len());
-    let mut dot = 0;
-    for (i, input) in p.operands.iter().enumerate() {
-        assert_eq!(
-            (input.x, input.y, input.value),
-            (columns[i], row, values[i])
-        );
-        dot += i32::from(input.value) * weights[i];
+}
+
+helpers! {
+    fn sample(unit: u64, pl: PlaneId, x: usize, y: usize) -> Req {
+        Req::new(move |c| c.user_data == unit, None, 1, 2048).with_prediction_sample(pl, x, y).unwrap()
     }
-    let rounded = (dot + 4) >> 3;
-    assert_eq!([dot, rounded, (128 * rounded + 1024) >> 11], arithmetic);
-    Some(filter)
-}
-
-#[test]
-fn horizontal_translation_extends_the_left_edge_before_rounding() {
-    let p = observe(SUBPEL, 18, PlaneId::Y, 1, 1, BitDepth::Eight, 167);
-    assert!(matches!(
-        p.operation,
-        PredictionOperation::Horizontal {
-            vector: MotionVector { row: 0, col: -4 },
-            interpolation: InterpolationFilter::EightTapSharp,
-            ..
+    fn observe(data: &[u8], unit: u64, pl: PlaneId, (x, y): (usize, usize), depth: BitDepth, exp: i32) -> PredictionEvidence {
+        let (base, mut obs) = (base_hashes(data), None);
+        for threads in [1, 4] {
+            let (rep, pics) = capture(data, threads, sample(unit, pl, x, y));
+            assert!((rep.status, rep.frame.unwrap().provenance.coded.user_data) == (St::Complete, unit) && pic_hashes(&pics) == base);
+            let st = rep.stages.iter().find(|s| s.stage == Stage::Prediction).unwrap();
+            assert_eq!((st.status, st.bit_depth, st.plane, st.region, st.samples.as_slice()), (StEv::Applied, depth, pl, Some(rect(x, y, 1, 1)), &[exp][..]));
+            let pred = rep.prediction.unwrap();
+            if let Some(first) = &obs { assert_eq!(first, &pred); }
+            obs = Some(pred);
         }
-    ));
-    let weights = [-4, 12, -24, 80, 80, -24, 12, -4];
-    let filter = check_taps(
-        &p,
-        1,
-        &[0, 0, 0, 0, 1, 2, 3, 4],
-        &[167, 167, 167, 167, 167, 167, 167, 166],
-        &weights,
-        [21380, 2673, 167],
-    );
-    assert_eq!(filter.unwrap().origin, [-4, 0]);
-    let interior = observe(SUBPEL, 18, PlaneId::Y, 16, 0, BitDepth::Eight, 155);
-    assert_eq!(
-        filter,
-        check_taps(
-            &interior,
-            0,
-            &[12, 13, 14, 15, 16, 17, 18, 19],
-            &[159, 159, 157, 157, 154, 154, 151, 151],
-            &weights,
-            [19896, 2487, 155]
-        )
-    );
-}
-
-#[test]
-fn horizontal_translation_uses_the_native_422_chroma_grid() {
-    let p = observe(FILTERS, 18, PlaneId::U, 0, 64, BitDepth::Ten, 455);
-    assert!(matches!(
-        p.operation,
-        PredictionOperation::Horizontal {
-            vector: MotionVector { row: 0, col: 40 },
-            interpolation: InterpolationFilter::EightTapSmooth,
-            ..
+        obs.unwrap()
+    }
+    fn check_horiz(p: &PredictionEvidence, mv: Option<(i32, InterpolationFilter)>, row: usize, cols: &[usize], vals: &[u16], wts: &[i32], ar: [i32; 3]) -> HorizontalFilter {
+        let Op::Horizontal { reference, vector, interpolation, filter } = p.operation else { unreachable!() };
+        assert!(is_ref0(Some(reference), Some(false)));
+        if let Some((col, interp)) = mv { assert_eq!((vector, interpolation), (MotionVector { row: 0, col }, interp)); }
+        assert_eq!((filter.phase, filter.shifts, p.operands.len(), filter.weights), (8, [3, 11], vals.len(), wts));
+        let mut dot = 0;
+        for (i, inp) in p.operands.iter().enumerate() {
+            assert_eq!((inp.x, inp.y, inp.value), (cols[i], row, vals[i]));
+            dot += i32::from(inp.value) * wts[i];
         }
-    ));
-    let filter = check_taps(
-        &p,
-        64,
-        &[0, 1, 2, 3, 4, 5],
-        &[425, 438, 439, 465, 484, 399],
-        &[-2, 14, 52, 52, 14, -2],
-        [58268, 7284, 455],
-    );
-    assert_eq!(filter.unwrap().origin, [0, 64]);
-}
-
-#[test]
-fn interrupted_and_unsupported_predictions_never_supply_operands() {
-    let base = picture_hashes(&decode(&mut Decoder::new(settings(1)).unwrap(), SUBPEL).unwrap());
-    let limited = |n, bytes| {
-        BlockEvidenceRequest::new(|c| c.user_data == 18, None, n, bytes)
-            .with_prediction_sample(PlaneId::Y, 16, 0)
-            .unwrap()
-    };
-    let bytes = 8 * size_of::<PredictionOperand>();
-    for (request, status) in [
-        (limited(0, 2048), BlockEvidenceStatus::Truncated),
-        (limited(1, bytes - 1), BlockEvidenceStatus::Truncated),
-        (limited(1, bytes + 4), BlockEvidenceStatus::Truncated),
-        (
-            limited(1, 2048).with_cancellation(|| true),
-            BlockEvidenceStatus::Cancelled,
-        ),
-        (
-            sample(18, PlaneId::U, usize::MAX, 0),
-            BlockEvidenceStatus::Unavailable,
-        ),
-        (
-            sample(17, PlaneId::Y, 0, 0),
-            BlockEvidenceStatus::Unavailable,
-        ),
-        (
-            limited(0, 2048).with_stage_samples(PlaneId::Y, rect(16, 0, 1, 1)),
-            BlockEvidenceStatus::Complete,
-        ),
-    ] {
-        let (report, pictures) = capture(SUBPEL, 4, request);
-        assert_eq!(report.status, status);
-        assert!(report.prediction.is_none());
-        assert_eq!(picture_hashes(&pictures), base);
+        let rnd = (dot + 4) >> 3;
+        assert_eq!([dot, rnd, (128 * rnd + 1024) >> 11], ar);
+        filter
     }
 }
 
-#[test]
-fn inter_without_reference_has_no_derivation() {
-    let (mut decoder, capture) =
-        Decoder::new_with_block_evidence(settings(1), sample(18, PlaneId::Y, 16, 0)).unwrap();
-    let units = common::temporal_units(SUBPEL);
-    let (delimiter, sequence_header) = (2, 23);
-    let mut missing = units[0][..delimiter + sequence_header].to_vec();
-    missing.extend_from_slice(&units[1][delimiter..]);
-    assert_eq!(
-        decoder
-            .send_data(&missing, DataProps::default().with_user_data(18))
-            .unwrap(),
-        SendStatus::Accepted
-    );
-    decoder.drain();
-    assert!(
-        matches!(decoder.get_picture(),Err(DecodeError::UnsupportedFeature { unsupported })
-        if unsupported.reason() == "missing_random_access_frame")
-    );
-    let report = capture.take().unwrap();
-    assert_eq!(report.status, BlockEvidenceStatus::DecodeFailed);
-    assert!(report.prediction.is_none());
+test_fns! {
+    fn prediction_derivation_dc_horizontal_interrupted_and_missing_ref() {
+        let (left, left10): (&[u8], &[u8]) = (pfx!("syn-2sb-intra-128x64-q80.ivf"), pfx!("syn-2sb-intra-128x64-10bit-q80.ivf"));
+        for (data, pl, d, sh, val) in [(left, PlaneId::Y, BitDepth::Eight, 6, 80), (left10, PlaneId::Y, BitDepth::Ten, 6, 400), (left10, PlaneId::U, BitDepth::Ten, 5, 472)] {
+            let sz = 1 << sh;
+            let p = observe(data, 17, pl, (sz, 0), d, val);
+            assert!((p.block, p.operands.len()) == (rect(sz, 0, sz, sz), sz) && matches!(p.operation, Op::DcLeft { shift } if shift == sh));
+            assert!(p.operands.iter().enumerate().all(|(y, o)| (o.x, o.y, i32::from(o.value)) == (sz - 1, y, val)));
+        }
+        let p = observe(pfx!("syn-2sbcol-intra-64x128-q80.ivf"), 17, PlaneId::Y, (9, 67), BitDepth::Eight, 80);
+        assert!(matches!(p.operation, Op::DcAbove { shift: 6 }) && p.operands.len() == 64 && p.operands.iter().enumerate().all(|(x, o)| (o.x, o.y, o.value) == (x, 63, 80)));
+
+        let w8 = [-4, 12, -24, 80, 80, -24, 12, -4];
+        let p = observe(SUBPEL, 18, PlaneId::Y, (1, 1), BitDepth::Eight, 167);
+        let f = check_horiz(&p, Some((-4, InterpolationFilter::EightTapSharp)), 1, &[0, 0, 0, 0, 1, 2, 3, 4], &[167, 167, 167, 167, 167, 167, 167, 166], &w8, [21380, 2673, 167]);
+        assert_eq!(f.origin, [-4, 0]);
+        let intr = observe(SUBPEL, 18, PlaneId::Y, (16, 0), BitDepth::Eight, 155);
+        assert_eq!(f, check_horiz(&intr, None, 0, &[12, 13, 14, 15, 16, 17, 18, 19], &[159, 159, 157, 157, 154, 154, 151, 151], &w8, [19896, 2487, 155]));
+
+        let pc = observe(FILTERS, 18, PlaneId::U, (0, 64), BitDepth::Ten, 455);
+        let fc = check_horiz(&pc, Some((40, InterpolationFilter::EightTapSmooth)), 64, &[0, 1, 2, 3, 4, 5], &[425, 438, 439, 465, 484, 399], &[-2, 14, 52, 52, 14, -2], [58268, 7284, 455]);
+        assert_eq!(fc.origin, [0, 64]);
+
+        let base = base_hashes(SUBPEL);
+        let lim = |n, b| Req::new(|c| c.user_data == 18, None, n, b).with_prediction_sample(PlaneId::Y, 16, 0).unwrap();
+        let b8 = 8 * size_of::<PredictionOperand>();
+        for (req, st) in [
+            (lim(0, 2048), St::Truncated), (lim(1, b8 - 1), St::Truncated), (lim(1, b8 + 4), St::Truncated),
+            (lim(1, 2048).with_cancellation(|| true), St::Cancelled), (sample(18, PlaneId::U, usize::MAX, 0), St::Unavailable),
+            (sample(17, PlaneId::Y, 0, 0), St::Unavailable), (lim(0, 2048).with_stage_samples(PlaneId::Y, rect(16, 0, 1, 1)), St::Complete),
+        ] {
+            let (rep, pics) = capture(SUBPEL, 4, req);
+            assert!(rep.status == st && rep.prediction.is_none() && pic_hashes(&pics) == base);
+        }
+
+        let (mut dec, cap) = Decoder::new_with_block_evidence(settings(1), sample(18, PlaneId::Y, 16, 0)).unwrap();
+        let u = common::temporal_units(SUBPEL);
+        assert_eq!(dec.send_data(&[&u[0][..25], &u[1][2..]].concat(), DataProps::default().with_user_data(18)).unwrap(), SendStatus::Accepted);
+        dec.drain();
+        assert!(matches!(dec.get_picture(), Err(DecodeError::UnsupportedFeature { unsupported: u }) if u.reason() == "missing_random_access_frame"));
+        let r = cap.take().unwrap();
+        assert!(r.status == St::DecodeFailed && r.prediction.is_none());
+    }
 }

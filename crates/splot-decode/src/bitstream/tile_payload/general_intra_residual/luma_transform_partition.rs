@@ -12,36 +12,24 @@ use super::{
 
 pub(super) const MAX_LUMA_TRANSFORM_PARTITION_UNITS: usize = 5;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LumaTransformPartitionContext {
-    block_size: BlockSize,
+pub_structs! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct LumaTransformPartitionContext { block_size: BlockSize }
+    #[derive(Clone, Copy, Debug)]
+    struct Unit { x: u8, y: u8, tx_size: u8, middle: bool }
+    #[derive(Clone, Debug)]
+    pub struct LumaTransformPartitionUnits { x: usize, y: usize, units: &'static [Unit] }
 }
-
 impl LumaTransformPartitionContext {
-    #[must_use]
-    pub(crate) const fn new(block_size: BlockSize) -> Self {
-        Self { block_size }
-    }
-
-    pub const fn block_size(self) -> BlockSize {
-        self.block_size
-    }
-
-    pub fn max_tx_size(self) -> usize {
-        MAX_TX_SIZE_RECT[self.block_size.index()] as usize
+    crate_getters! {
+        #[must_use] pub(crate) const fn new(block_size: BlockSize) -> Self => Self { block_size };
+        pub const fn block_size(self) -> BlockSize => self.block_size;
+        pub fn max_tx_size(self) -> usize => MAX_TX_SIZE_RECT[self.block_size.index()] as usize;
     }
 }
-
-#[derive(Clone, Copy, Debug)]
-struct Unit {
-    x: u8,
-    y: u8,
-    tx_size: u8,
-    middle: bool,
-}
-
 type Layout = Result<([Unit; MAX_LUMA_TRANSFORM_PARTITION_UNITS], u8), [u8; 2]>;
 
+#[rustfmt::skip]
 const PARTITIONS: [&[[u8; 4]]; 8] = [
     &[[0, 0, 4, 4]],
     &[[0, 0, 2, 2], [2, 0, 2, 2], [0, 2, 2, 2], [2, 2, 2, 2]],
@@ -49,20 +37,8 @@ const PARTITIONS: [&[[u8; 4]]; 8] = [
     &[[0, 0, 2, 4], [2, 0, 2, 4]],
     &[[0, 0, 4, 1], [0, 1, 4, 1], [0, 2, 4, 1], [0, 3, 4, 1]],
     &[[0, 0, 1, 4], [1, 0, 1, 4], [2, 0, 1, 4], [3, 0, 1, 4]],
-    &[
-        [0, 0, 2, 1],
-        [2, 0, 2, 1],
-        [0, 1, 4, 2],
-        [0, 3, 2, 1],
-        [2, 3, 2, 1],
-    ],
-    &[
-        [0, 0, 1, 2],
-        [0, 2, 1, 2],
-        [1, 0, 2, 4],
-        [3, 0, 1, 2],
-        [3, 2, 1, 2],
-    ],
+    &[[0, 0, 2, 1], [2, 0, 2, 1], [0, 1, 4, 2], [0, 3, 2, 1], [2, 3, 2, 1]],
+    &[[0, 0, 1, 2], [0, 2, 1, 2], [1, 0, 2, 4], [3, 0, 1, 2], [3, 2, 1, 2]],
 ];
 
 const fn layout(tx: usize, partition: usize) -> Layout {
@@ -73,52 +49,40 @@ const fn layout(tx: usize, partition: usize) -> Layout {
         tx_size: 0,
         middle: false,
     }; MAX_LUMA_TRANSFORM_PARTITION_UNITS];
-    let w4 = TX_WIDTH[tx] as u8 / 4;
-    let h4 = TX_HEIGHT[tx] as u8 / 4;
-    let mut i = 0;
-    while i < shapes.len() {
-        let [x, y, width_quarters, height_quarters] = shapes[i];
-        let width = (w4 * width_quarters) & !3;
-        let height = (h4 * height_quarters) & !3;
-        if width == 0 || height == 0 {
-            return Err([width, height]);
+    let (w4, h4, mut idx) = (TX_WIDTH[tx] as u8 / 4, TX_HEIGHT[tx] as u8 / 4, 0);
+    while idx < shapes.len() {
+        let [px, py, wq, hq] = shapes[idx];
+        let (pw, ph) = ((w4 * wq) & !3, (h4 * hq) & !3);
+        if pw == 0 || ph == 0 {
+            return Err([pw, ph]);
         }
-        let Ok(tx_size) =
-            splot_recon::tx_size_index(width.trailing_zeros(), height.trailing_zeros())
+        let Ok(tx_size) = splot_recon::tx_size_index(pw.trailing_zeros(), ph.trailing_zeros())
         else {
-            return Err([width, height]);
+            return Err([pw, ph]);
         };
-        units[i] = Unit {
-            x: w4 * x,
-            y: h4 * y,
+        units[idx] = Unit {
+            x: w4 * px,
+            y: h4 * py,
             tx_size: tx_size as u8,
-            middle: shapes.len() == 5 && i > 0,
+            middle: shapes.len() == 5 && idx > 0,
         };
-        i += 1;
+        idx += 1;
     }
     Ok((units, shapes.len() as u8))
 }
 
 static LAYOUTS: [[Layout; PARTITIONS.len()]; TX_WIDTH.len()] = {
-    let mut table = [[Err([0, 0]); PARTITIONS.len()]; TX_WIDTH.len()];
-    let mut tx = 0;
+    let (mut table, mut tx) = ([[Err([0, 0]); PARTITIONS.len()]; TX_WIDTH.len()], 0);
     while tx < table.len() {
-        let mut partition = 0;
-        while partition < PARTITIONS.len() {
-            table[tx][partition] = layout(tx, partition);
-            partition += 1;
+        let mut part = 0;
+        while part < PARTITIONS.len() {
+            table[tx][part] = layout(tx, part);
+            part += 1;
         }
         tx += 1;
     }
     table
 };
-
-#[derive(Clone, Debug)]
-pub struct LumaTransformPartitionUnits {
-    x: usize,
-    y: usize,
-    units: &'static [Unit],
-}
 
 impl LumaTransformPartitionUnits {
     #[inline]
@@ -126,30 +90,28 @@ impl LumaTransformPartitionUnits {
         x: usize,
         y: usize,
         tx: usize,
-        partition: LumaTxPartition,
+        part: LumaTxPartition,
     ) -> Result<Self, GeneralIntraResidualError> {
         let layouts = LAYOUTS
             .get(tx)
             .ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
-        match &layouts[partition as usize] {
+        match &layouts[part as usize] {
             Ok((units, len)) => Ok(Self {
                 x,
                 y,
                 units: &units[..usize::from(*len)],
             }),
-            Err([width, height]) => Err(
+            Err([w, h]) => Err(
                 GeneralIntraResidualError::InvalidTransformPartitionDimensions {
-                    width: usize::from(*width),
-                    height: usize::from(*height),
+                    width: usize::from(*w),
+                    height: usize::from(*h),
                 },
             ),
         }
     }
 }
-
 impl Iterator for LumaTransformPartitionUnits {
     type Item = LumaTransformPartitionRecord;
-
     fn next(&mut self) -> Option<Self::Item> {
         let (unit, rest) = self.units.split_first()?;
         self.units = rest;
@@ -160,10 +122,8 @@ impl Iterator for LumaTransformPartitionUnits {
             middle: unit.middle,
         })
     }
-
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.units.iter().size_hint()
     }
 }
-
 impl ExactSizeIterator for LumaTransformPartitionUnits {}

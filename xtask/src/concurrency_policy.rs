@@ -1,63 +1,30 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Concurrency-policy check.
-//!
-//! `splot-parallel` is the sole concurrency crate in the workspace. External
-//! thread pools, async runtimes, and channel crates (`rayon`, `crossbeam*`,
-//! `tokio`, `futures*`, `smol`, `async-*`, `flume`, `threadpool`) are banned in
-//! every crate. `splot-core` and `splot-validate` must not depend on
-//! `splot-parallel`. Outside tests, only `crates/splot-parallel/src/` may spawn
-//! OS threads, and `std::sync::mpsc` is banned everywhere.
+//! Concurrency-policy check: `splot-parallel` is the sole concurrency crate and thread spawner.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
 
-const BANNED_RUNTIME_CRATES: &[&str] = &[
-    "rayon",
-    "tokio",
-    "yastl",
-    "rusty_pool",
-    "chili",
-    "forte",
-    "flume",
-    "kanal",
-    "loole",
-    "thingbuf",
-];
+use crate::util::{
+    load_toml, report_policy_violations, resolved_dep_name, visit_crate_sources,
+    workspace_dep_names,
+};
 
-fn is_banned_runtime_crate(name: &str) -> bool {
-    BANNED_RUNTIME_CRATES.contains(&name)
-        || name.starts_with("rayon-")
-        || name.starts_with("tokio-")
-        || name == "futures"
-        || name.starts_with("futures-")
-        || name == "smol"
-        || name.starts_with("smol-")
-        || name.starts_with("async-")
-        || name == "crossbeam"
-        || name.starts_with("crossbeam-")
-        || name.contains("threadpool")
-        || name.contains("thread-pool")
-        || name.contains("thread_pool")
-}
-
-const PARALLEL_CRATE: &str = "splot-parallel";
-const CORE_CRATE: &str = "splot-core";
-const VALIDATE_CRATE: &str = "splot-validate";
-const PARALLEL_SRC_PREFIX: &str = "crates/splot-parallel/src/";
-
-const STD_MPSC_NEEDLES: &[&str] = &[
+const BANNED_EXACT: &str =
+    "rayon tokio yastl rusty_pool chili forte flume kanal loole thingbuf futures smol crossbeam";
+const BANNED_PREFIX: &str = "rayon- tokio- futures- smol- async- crossbeam-";
+const PARALLEL: &str = "splot-parallel";
+const STD_MPSC: &[&str] = &[
     "std::sync::mpsc",
     "std::sync::{mpsc",
     "mpsc::channel",
     "mpsc::sync_channel",
     "mpsc as ",
 ];
-
-const THREAD_SPAWN_NEEDLES: &[&str] = &[
+const THREAD_SPAWN: &[&str] = &[
     "thread::spawn",
     "thread::Builder",
     "thread::scope",
@@ -66,34 +33,33 @@ const THREAD_SPAWN_NEEDLES: &[&str] = &[
     "std::thread::{spawn",
 ];
 
-fn thread_spawn_needle(text: &str) -> Option<&'static str> {
-    THREAD_SPAWN_NEEDLES
-        .iter()
-        .copied()
-        .find(|needle| text.contains(*needle))
-        .or_else(|| {
-            ["spawn", "scope"]
-                .into_iter()
-                .any(|item| contains_braced_use_item(text, "std::thread::{", item))
-                .then_some("std::thread::{spawn/scope}")
-        })
+fn is_banned_runtime_crate(name: &str) -> bool {
+    BANNED_EXACT.split(' ').any(|x| x == name)
+        || BANNED_PREFIX.split(' ').any(|p| name.starts_with(p))
+        || ["threadpool", "thread-pool", "thread_pool"]
+            .iter()
+            .any(|s| name.contains(s))
 }
 
-fn contains_braced_use_item(text: &str, prefix: &str, item: &str) -> bool {
-    let Some(start) = text.find(prefix) else {
-        return false;
-    };
-    let after_prefix = &text[start + prefix.len()..];
-    let Some(close) = after_prefix.find('}') else {
-        return false;
-    };
-    after_prefix[..close].split(',').any(|part| {
-        let part = part.trim();
-        part == item
-            || part
-                .strip_prefix(item)
-                .is_some_and(|suffix| suffix.starts_with(" as ") || suffix.starts_with("::"))
-    })
+fn thread_spawn_needle(text: &str) -> Option<&'static str> {
+    THREAD_SPAWN
+        .iter()
+        .copied()
+        .find(|n| text.contains(*n))
+        .or_else(|| {
+            let inside = text.split_once("std::thread::{")?.1.split_once('}')?.0;
+            inside
+                .split(',')
+                .map(str::trim)
+                .any(|p| {
+                    ["spawn", "scope"].iter().any(|&i| {
+                        p == i
+                            || p.strip_prefix(i)
+                                .is_some_and(|s| s.starts_with(" as ") || s.starts_with("::"))
+                    })
+                })
+                .then_some("std::thread::{spawn/scope}")
+        })
 }
 
 pub(crate) struct CrateManifestInfo {
@@ -109,113 +75,111 @@ pub(crate) struct SourceLine<'a> {
 }
 
 fn check_dependencies(crates: &[CrateManifestInfo]) -> Vec<String> {
-    let mut violations: Vec<String> = Vec::new();
-    for krate in crates {
-        for dep in &krate.direct_deps {
+    let mut v = Vec::new();
+    for k in crates {
+        for dep in &k.direct_deps {
             let banned = is_banned_runtime_crate(dep);
             if banned {
-                violations.push(format!(
+                v.push(format!(
                     "{}: must not depend on banned runtime crate `{dep}`",
-                    krate.name
+                    k.name
                 ));
             }
-            if krate.name == CORE_CRATE && (dep == PARALLEL_CRATE || banned) {
-                violations.push(format!(
+            if k.name == "splot-core" && (dep == PARALLEL || banned) {
+                v.push(format!(
                     "{}: must remain runtime-free but depends on `{dep}`",
-                    krate.name
+                    k.name
                 ));
             }
-            if krate.name == VALIDATE_CRATE && dep == PARALLEL_CRATE {
-                violations.push(format!(
+            if k.name == "splot-validate" && dep == PARALLEL {
+                v.push(format!(
                     "{}: must stay single-threaded but depends on `{dep}`",
-                    krate.name
+                    k.name
                 ));
             }
         }
     }
-    violations
+    v
 }
 
-fn check_source(sources: &[SourceLine]) -> Vec<String> {
-    let mut violations = Vec::new();
-    for line in sources {
-        let path = line.path;
-        let number = line.line_no;
-        if let Some(needle) = STD_MPSC_NEEDLES.iter().find(|n| line.text.contains(**n)) {
-            violations.push(format!(
-                "{path}:{number}: `std::sync::mpsc` (`{needle}`) is banned"
+fn check_source(sources: &[SourceLine<'_>]) -> Vec<String> {
+    let mut v = Vec::new();
+    for l in sources {
+        if let Some(n) = STD_MPSC.iter().find(|n| l.text.contains(**n)) {
+            v.push(format!(
+                "{}:{}: `std::sync::mpsc` (`{n}`) is banned",
+                l.path, l.line_no
             ));
         }
-        if !line.in_test
-            && !line.path.starts_with(PARALLEL_SRC_PREFIX)
-            && let Some(needle) = thread_spawn_needle(line.text)
+        if !l.in_test
+            && !l.path.starts_with("crates/splot-parallel/src/")
+            && let Some(n) = thread_spawn_needle(l.text)
         {
-            violations.push(format!(
-                "{path}:{number}: OS-thread spawning (`{needle}`) is banned outside `{PARALLEL_CRATE}` and tests"
+            v.push(format!(
+                "{}:{}: OS-thread spawning (`{n}`) is banned outside `{PARALLEL}` and tests",
+                l.path, l.line_no
             ));
         }
     }
-    violations
+    v
 }
 
 pub(crate) fn check_concurrency_policy(root: &Path) -> Result<()> {
-    let mut violations = check_dependencies(&collect_crate_manifest_info(root)?);
-    crate::util::visit_crate_sources(
+    let mut v = check_dependencies(&collect_crate_manifest_info(root)?);
+    visit_crate_sources(
         root,
         |_| true,
-        |path, text| {
-            violations.extend(check_source(&scan_source_lines(path, text)));
-        },
+        |p, t| v.extend(check_source(&scan_source_lines(p, t))),
     )?;
-    crate::util::report_policy_violations("check-concurrency-policy", violations)
+    report_policy_violations("check-concurrency-policy", v)
 }
 
 pub(crate) fn collect_crate_manifest_info(root: &Path) -> Result<Vec<CrateManifestInfo>> {
-    let root_manifest: toml::Table = crate::util::load_toml(&root.join("Cargo.toml"))?;
-    let workspace_deps = crate::workspace_dep_names(&root_manifest);
-    let members = root_manifest
+    let root_m: toml::Table = load_toml(&root.join("Cargo.toml"))?;
+    let ws_deps = workspace_dep_names(&root_m);
+    let members = root_m
         .get("workspace")
-        .and_then(|workspace| workspace.get("members"))
+        .and_then(|w| w.get("members"))
         .and_then(toml::Value::as_array)
-        .context("workspace manifest has no members array")?
+        .context("workspace manifest has no members array")?;
+    members
         .iter()
-        .map(|value| value.as_str().context("workspace member is not a string"))
-        .collect::<Result<Vec<_>>>()?;
-    let mut crates = Vec::new();
-    for member in members {
-        let manifest_path = root.join(member).join("Cargo.toml");
-        let manifest: toml::Table = crate::util::load_toml(&manifest_path)?;
-        let name = manifest
-            .get("package")
-            .and_then(|package| package.get("name"))
-            .and_then(toml::Value::as_str)
-            .map(str::to_owned)
-            .with_context(|| format!("{} has no [package].name", manifest_path.display()))?;
-        let direct_deps = direct_dependency_names(&manifest, &workspace_deps);
-        crates.push(CrateManifestInfo { name, direct_deps });
-    }
-    Ok(crates)
+        .map(|val| {
+            let member = val.as_str().context("workspace member is not a string")?;
+            let mp = root.join(member).join("Cargo.toml");
+            let m: toml::Table = load_toml(&mp)?;
+            let name = m
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+                .with_context(|| format!("{} has no [package].name", mp.display()))?;
+            Ok(CrateManifestInfo {
+                name,
+                direct_deps: direct_dependency_names(&m, &ws_deps),
+            })
+        })
+        .collect()
 }
 
 fn direct_dependency_names(
     manifest: &toml::Table,
-    workspace_deps: &HashMap<String, String>,
+    ws_deps: &HashMap<String, String>,
 ) -> Vec<String> {
     let mut names = Vec::new();
     let mut collect = |parent: &toml::Table| {
-        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(table) = parent.get(section).and_then(toml::Value::as_table) {
-                for (key, value) in table {
-                    names.push(crate::resolved_dep_name(key, value, workspace_deps));
-                }
+        for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(t) = parent.get(sec).and_then(toml::Value::as_table) {
+                names.extend(t.iter().map(|(k, v)| resolved_dep_name(k, v, ws_deps)));
             }
         }
     };
     collect(manifest);
     if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
-        for target in targets.values().filter_map(toml::Value::as_table) {
-            collect(target);
-        }
+        targets
+            .values()
+            .filter_map(toml::Value::as_table)
+            .for_each(collect);
     }
     names.sort();
     names.dedup();
@@ -225,14 +189,13 @@ fn direct_dependency_names(
 pub(crate) fn scan_source_lines<'a>(path: &'a str, contents: &'a str) -> Vec<SourceLine<'a>> {
     let test_file =
         path.contains("/tests/") || path.ends_with("/tests.rs") || path.ends_with("_tests.rs");
-    let mut out = Vec::new();
-    let mut pending = false;
-    let mut depth = 0;
-    for (index, text) in contents.lines().enumerate() {
+    let (mut out, mut pending, mut depth) = (Vec::new(), false, 0i32);
+    for (idx, text) in contents.lines().enumerate() {
         let trimmed = text.trim();
+        let delta = text.matches('{').count() as i32 - text.matches('}').count() as i32;
         let mut in_test = test_file || depth > 0;
         if depth > 0 {
-            depth += brace_delta(text);
+            depth += delta;
         } else {
             let item = if trimmed.starts_with("#[cfg(test)]")
                 || (trimmed.starts_with("#[cfg(all(test,") && trimmed.contains("))]"))
@@ -240,14 +203,12 @@ pub(crate) fn scan_source_lines<'a>(path: &'a str, contents: &'a str) -> Vec<Sou
                 pending = true;
                 trimmed
                     .split_once(']')
-                    .map_or(trimmed, |(_, rest)| rest.trim_start())
+                    .map_or(trimmed, |(_, r)| r.trim_start())
             } else {
                 trimmed
             };
             if pending && item.contains('{') {
-                pending = false;
-                depth = brace_delta(text);
-                in_test = true;
+                (pending, depth, in_test) = (false, delta, true);
             } else if item.ends_with(';') {
                 pending = false;
             }
@@ -255,7 +216,7 @@ pub(crate) fn scan_source_lines<'a>(path: &'a str, contents: &'a str) -> Vec<Sou
         if !trimmed.starts_with("//") {
             out.push(SourceLine {
                 path,
-                line_no: index + 1,
+                line_no: idx + 1,
                 text,
                 in_test,
             });
@@ -264,24 +225,17 @@ pub(crate) fn scan_source_lines<'a>(path: &'a str, contents: &'a str) -> Vec<Sou
     out
 }
 
-fn brace_delta(line: &str) -> i32 {
-    let opens = line.matches('{').count() as i32;
-    let closes = line.matches('}').count() as i32;
-    opens - closes
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn krate(name: &str, deps: &[&str]) -> CrateManifestInfo {
+    fn kr(name: &str, deps: &[&str]) -> CrateManifestInfo {
         CrateManifestInfo {
-            name: name.to_owned(),
-            direct_deps: deps.iter().map(|d| (*d).to_owned()).collect(),
+            name: name.into(),
+            direct_deps: deps.iter().map(|&d| d.into()).collect(),
         }
     }
-
-    fn line(text: &str, in_test: bool) -> SourceLine<'_> {
+    fn ln(text: &str, in_test: bool) -> SourceLine<'_> {
         SourceLine {
             path: "crates/x/src/lib.rs",
             line_no: 1,
@@ -291,146 +245,98 @@ mod tests {
     }
 
     #[test]
-    fn rayon_and_crossbeam_are_banned_even_in_splot_parallel() {
-        for banned in [
-            "rayon",
-            "rayon-core",
-            "crossbeam-channel",
-            "crossbeam-utils",
-            "crossbeam",
-        ] {
-            assert!(is_banned_runtime_crate(banned));
-            let crates = [krate(PARALLEL_CRATE, &[banned, "thiserror"])];
-            let violations = check_dependencies(&crates);
-            assert!(violations.iter().any(|v| v.contains(banned)));
+    fn dependency_rules_reject_banned_and_misplaced_crates() {
+        for b in "rayon rayon-core crossbeam-channel crossbeam-utils crossbeam tokio tokio-uring threadpool scoped_threadpool scoped-threadpool fast_thread_pool yastl chili kanal smol smol-macros async-executor futures futures-channel".split(' ') {
+            assert!(is_banned_runtime_crate(b));
+            assert!(check_dependencies(&[kr(PARALLEL, &[b, "thiserror"])]).iter().any(|v| v.contains(b)));
         }
-    }
-
-    #[test]
-    fn async_and_pool_crates_are_banned() {
-        for banned in [
-            "tokio",
-            "tokio-uring",
-            "threadpool",
-            "scoped_threadpool",
-            "scoped-threadpool",
-            "fast_thread_pool",
-            "yastl",
-            "chili",
-            "kanal",
-            "smol",
-            "smol-macros",
-            "async-executor",
-            "futures",
-            "futures-channel",
-        ] {
-            assert!(is_banned_runtime_crate(banned));
-            let crates = [krate("splot-decode", &[banned])];
-            assert!(
-                check_dependencies(&crates)
-                    .iter()
-                    .any(|v| v.contains(banned))
-            );
-        }
-        assert!(!is_banned_runtime_crate("futuristic"));
-        assert!(!is_banned_runtime_crate("asynchronous-codec"));
-    }
-
-    #[test]
-    fn core_and_validate_reject_splot_parallel() {
-        let core_v = check_dependencies(&[krate(CORE_CRATE, &[PARALLEL_CRATE])]);
-        assert!(core_v.iter().any(|v| v.contains("runtime-free")));
-        let val_v = check_dependencies(&[krate(VALIDATE_CRATE, &[PARALLEL_CRATE])]);
-        assert!(val_v.iter().any(|v| v.contains("single-threaded")));
-    }
-
-    #[test]
-    fn clean_manifest_set_has_no_violations() {
-        let crates = [
-            krate(CORE_CRATE, &["thiserror", "serde"]),
-            krate(PARALLEL_CRATE, &["parking_lot", "thiserror"]),
-            krate(
-                "splot-encode",
-                &["splot-core", "splot-parallel", "thiserror"],
-            ),
-        ];
-        assert!(check_dependencies(&crates).is_empty());
-    }
-
-    #[test]
-    fn std_mpsc_is_banned() {
-        for code in [
-            "    use std::sync::mpsc::channel;",
-            "    use std::sync::{mpsc};",
-            "    let (tx, rx) = mpsc::sync_channel(4);",
-        ] {
-            let violations = check_source(&[line(code, false)]);
-            assert!(violations.iter().any(|v| v.contains("mpsc")));
-        }
-    }
-
-    #[test]
-    fn thread_spawning_is_allowed_only_in_splot_parallel_and_tests() {
-        for code in [
-            "    thread::spawn(|| do_work());",
-            "    std::thread::Builder::new().spawn(work)?;",
-            "    std::thread::scope(|s| { s.spawn(|| work()); });",
-            "    use std::thread as t;",
-            "    use std::thread::{self, spawn};",
-        ] {
-            assert!(!check_source(&[line(code, false)]).is_empty());
-            assert!(check_source(&[line(code, true)]).is_empty());
-            let in_parallel = SourceLine {
-                path: "crates/splot-parallel/src/pool.rs",
-                line_no: 1,
-                text: code,
-                in_test: false,
-            };
-            assert!(check_source(&[in_parallel]).is_empty());
-        }
-    }
-
-    #[test]
-    fn workspace_aliased_banned_dependency_is_resolved() {
-        let manifest: toml::Table = toml::from_str(
+        assert!(
+            !is_banned_runtime_crate("futuristic")
+                && !is_banned_runtime_crate("asynchronous-codec")
+        );
+        assert!(
+            check_dependencies(&[kr("splot-core", &[PARALLEL])])
+                .iter()
+                .any(|v| v.contains("runtime-free"))
+        );
+        assert!(
+            check_dependencies(&[kr("splot-validate", &[PARALLEL])])
+                .iter()
+                .any(|v| v.contains("single-threaded"))
+        );
+        assert!(
+            check_dependencies(&[
+                kr("splot-core", &["thiserror", "serde"]),
+                kr(PARALLEL, &["parking_lot", "thiserror"]),
+                kr("splot-encode", &["splot-core", PARALLEL, "thiserror"]),
+            ])
+            .is_empty()
+        );
+        let m: toml::Table = toml::from_str(
             "[package]\nname = \"splot-decode\"\n[dependencies]\nrt.workspace = true\n",
         )
         .unwrap();
-        let mut workspace_deps = HashMap::new();
-        workspace_deps.insert("rt".to_owned(), "tokio".to_owned());
-        let deps = direct_dependency_names(&manifest, &workspace_deps);
-        let crates = [CrateManifestInfo {
-            name: "splot-decode".to_owned(),
-            direct_deps: deps,
-        }];
+        let deps = direct_dependency_names(&m, &HashMap::from([("rt".into(), "tokio".into())]));
         assert!(
-            check_dependencies(&crates)
-                .iter()
-                .any(|v| v.contains("tokio"))
+            check_dependencies(&[CrateManifestInfo {
+                name: "splot-decode".into(),
+                direct_deps: deps
+            }])
+            .iter()
+            .any(|v| v.contains("tokio"))
         );
     }
 
     #[test]
-    fn cfg_test_regions_and_test_files_are_exempt() {
-        let contents = "fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn h() { thread::spawn(|| ()); }\n}\n#[cfg(test)]\nfn h2() { thread::spawn(|| ()); }\n";
-        let scanned = scan_source_lines("crates/x/src/lib.rs", contents);
+    fn source_rules_and_real_repo_pass() {
+        for c in [
+            "use std::sync::mpsc::channel;",
+            "use std::sync::{mpsc};",
+            "let (tx, rx) = mpsc::sync_channel(4);",
+        ] {
+            assert!(
+                check_source(&[ln(c, false)])
+                    .iter()
+                    .any(|v| v.contains("mpsc"))
+            );
+        }
+        for c in [
+            "thread::spawn(|| do_work());",
+            "std::thread::Builder::new().spawn(work)?;",
+            "std::thread::scope(|s| { s.spawn(|| work()); });",
+            "use std::thread as t;",
+            "use std::thread::{self, spawn};",
+        ] {
+            assert!(
+                !check_source(&[ln(c, false)]).is_empty()
+                    && check_source(&[ln(c, true)]).is_empty()
+            );
+            assert!(
+                check_source(&[SourceLine {
+                    path: "crates/splot-parallel/src/pool.rs",
+                    line_no: 1,
+                    text: c,
+                    in_test: false
+                }])
+                .is_empty()
+            );
+        }
+        let s = scan_source_lines(
+            "crates/x/src/lib.rs",
+            "fn prod() {}\n#[cfg(test)]\nmod tests {\n  fn h() { thread::spawn(|| ()); }\n}\n#[cfg(test)]\nfn h2() { thread::spawn(|| ()); }\n",
+        );
         assert!(
-            scanned
-                .iter()
+            s.iter()
                 .filter(|l| l.text.contains("thread::spawn"))
                 .all(|l| l.in_test)
         );
-        let sources = scan_source_lines(
-            "crates/x/src/tests.rs",
-            "fn h() { std::thread::spawn(|| ()); }\n",
+        assert!(
+            check_source(&scan_source_lines(
+                "crates/x/src/tests.rs",
+                "fn h() { std::thread::spawn(|| ()); }\n"
+            ))
+            .is_empty()
         );
-        assert!(check_source(&sources).is_empty());
-    }
-
-    #[test]
-    fn real_repo_passes_concurrency_policy() {
-        let root = crate::workspace_root().unwrap();
-        check_concurrency_policy(&root)
-            .expect("the current repo must satisfy the concurrency policy");
+        check_concurrency_policy(&crate::workspace_root().unwrap()).unwrap();
     }
 }

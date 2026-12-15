@@ -1,258 +1,93 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::super::{
+    CdfSelectorAxis as Ax, FrameCdfSubset, TileCdfArray as A, TileCdfSelector as S,
+};
+use super::*;
+use PartitionEntrySymbolReadError as E;
 use splot_core::error::SymbolCdfErrorKind;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, SymbolDecoderConfig};
 
-use super::super::{FrameCdfSubset, TileCdfArray};
-use super::*;
-
 const PAYLOAD: [u8; 2] = [0x80, 0x00];
+const EN: CdfUpdateMode = CdfUpdateMode::Enabled;
 
-fn decoder(payload: &'static [u8], mode: CdfUpdateMode) -> SymbolDecoder<'static> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        ByteOffset::new(0),
-        SymbolDecoderConfig::new().with_cdf_update_mode(mode),
-    )
-    .unwrap()
+macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
+macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
+
+fn dec(payload: &'static [u8], mode: CdfUpdateMode) -> SymbolDecoder<'static> {
+    let cfg = SymbolDecoderConfig::new().with_cdf_update_mode(mode);
+    SymbolDecoder::with_base_and_config(payload, ByteOffset::new(0), cfg).unwrap()
+}
+fn row(tile: &mut TileCdfSubset, sel: S) -> Vec<u16> {
+    tile.with_row_mut(sel, |r| r.to_vec()).unwrap()
+}
+fn ds(plane_start: usize, ctx: usize) -> S {
+    S::DoSplit { plane_start, ctx }
+}
+fn dsq(plane_start: usize, ctx: usize) -> S {
+    S::DoSquareSplit { plane_start, ctx }
 }
 
 #[test]
-fn reads_supported_partition_entry_symbols() {
-    let selectors = [
-        TileCdfSelector::DoSplit {
-            plane_start: 0,
-            ctx: 0,
-        },
-        TileCdfSelector::DoSquareSplit {
-            plane_start: 0,
-            ctx: 0,
-        },
-        TileCdfSelector::RectType {
-            plane_start: 0,
-            ctx: 4,
-        },
-        TileCdfSelector::DoExtPartition {
-            plane_start: 0,
-            ctx: 4,
-        },
-        TileCdfSelector::DoUneven4WayPartition {
-            plane_start: 0,
-            ctx: 8,
-        },
+fn partition_entry_reads_update_modes_and_errors() {
+    #[rustfmt::skip]
+    const SELS: [S; 5] = [
+        S::DoSplit { plane_start: 0, ctx: 0 }, S::DoSquareSplit { plane_start: 0, ctx: 0 },
+        S::RectType { plane_start: 0, ctx: 4 }, S::DoExtPartition { plane_start: 0, ctx: 4 },
+        S::DoUneven4WayPartition { plane_start: 0, ctx: 8 },
     ];
     let frame = FrameCdfSubset::from_defaults();
-
-    for selector in selectors {
-        let mut direct_tile = frame.tile_copy();
-        let mut helper_tile = frame.tile_copy();
-        let mut direct = decoder(&PAYLOAD, CdfUpdateMode::Enabled);
-        let mut helper = decoder(&PAYLOAD, CdfUpdateMode::Enabled);
-
-        let expected = direct_tile
-            .with_row_mut(selector, |row| direct.read_symbol_u16(row))
+    let rt = SELS[2];
+    for (sel, pay) in SELS
+        .into_iter()
+        .map(|s| (s, &PAYLOAD[..]))
+        .chain([(ds(0, 0), &[][..])])
+    {
+        let (mut dt, mut ht) = (frame.tile_copy(), frame.tile_copy());
+        let (mut d, mut h) = (dec(pay, EN), dec(pay, EN));
+        let exp = dt
+            .with_row_mut(sel, |r| d.read_symbol_u16(r))
             .unwrap()
             .unwrap();
-        let actual = helper_tile
-            .read_partition_entry_symbol(selector, &mut helper)
-            .unwrap();
-
-        assert_eq!(actual, expected);
-        assert_eq!(helper.consumed_bits(), direct.consumed_bits());
-        assert_eq!(
-            helper_tile
-                .with_row_mut(selector, |row| row.to_vec())
-                .unwrap(),
-            direct_tile
-                .with_row_mut(selector, |row| row.to_vec())
-                .unwrap()
-        );
+        let got = ht.read_partition_entry_symbol(sel, &mut h).unwrap();
+        eqs! { (got, h.consumed_bits(), row(&mut ht, sel)) => (exp, d.consumed_bits(), row(&mut dt, sel)); }
     }
-}
 
-#[test]
-fn enabled_updates_only_selected_partition_entry_row() {
-    let frame = FrameCdfSubset::from_defaults();
-    let selector = TileCdfSelector::DoSplit {
-        plane_start: 0,
-        ctx: 0,
-    };
-    let untouched = TileCdfSelector::RectType {
-        plane_start: 0,
-        ctx: 4,
-    };
-    let mut tile = frame.tile_copy();
-    let selected_before = tile.with_row_mut(selector, |row| row.to_vec()).unwrap();
-    let untouched_before = tile.with_row_mut(untouched, |row| row.to_vec()).unwrap();
-    let mut symbol = decoder(&PAYLOAD, CdfUpdateMode::Enabled);
-
-    let _ = tile
-        .read_partition_entry_symbol(selector, &mut symbol)
+    let mut t = frame.tile_copy();
+    let (b_sel, b_unt) = (row(&mut t, ds(0, 0)), row(&mut t, rt));
+    t.read_partition_entry_symbol(ds(0, 0), &mut dec(&PAYLOAD, EN))
         .unwrap();
+    ok! { row(&mut t, ds(0, 0)) != b_sel && row(&mut t, rt) == b_unt; }
 
-    assert_ne!(
-        tile.with_row_mut(selector, |row| row.to_vec()).unwrap(),
-        selected_before.as_slice()
-    );
-    assert_eq!(
-        tile.with_row_mut(untouched, |row| row.to_vec()).unwrap(),
-        untouched_before.as_slice()
-    );
-}
-
-#[test]
-fn disabled_update_mode_leaves_selected_row_unchanged() {
-    let frame = FrameCdfSubset::from_defaults();
-    let selector = TileCdfSelector::DoSquareSplit {
-        plane_start: 0,
-        ctx: 0,
-    };
-    let mut tile = frame.tile_copy();
-    let before = tile.with_row_mut(selector, |row| row.to_vec()).unwrap();
-    let mut symbol = decoder(&PAYLOAD, CdfUpdateMode::Disabled);
-
-    let _ = tile
-        .read_partition_entry_symbol(selector, &mut symbol)
+    let mut t_dis = frame.tile_copy();
+    let b_dis = row(&mut t_dis, dsq(0, 0));
+    t_dis
+        .read_partition_entry_symbol(dsq(0, 0), &mut dec(&PAYLOAD, CdfUpdateMode::Disabled))
         .unwrap();
+    eqs! { row(&mut t_dis, dsq(0, 0)) => b_dis; }
 
-    assert_eq!(
-        tile.with_row_mut(selector, |row| row.to_vec()).unwrap(),
-        before.as_slice()
-    );
-}
+    for (valid, inv, arr, ax, bound) in [
+        (ds(0, 0), ds(0, 64), A::DoSplit, Ax::Ctx, 64),
+        (dsq(0, 0), dsq(1, 0), A::DoSquareSplit, Ax::PlaneStart, 1),
+    ] {
+        let mut ti = frame.tile_copy();
+        let (before, mut sym) = (row(&mut ti, valid), dec(&PAYLOAD, EN));
+        let bits = sym.consumed_bits();
+        let err = ti.read_partition_entry_symbol(inv, &mut sym).unwrap_err();
+        ok! {
+            matches!(err, E::Cdf(TileCdfError::SelectorOutOfRange { array, index_name, actual, max_exclusive }) if (array, index_name, actual, max_exclusive) == (arr, ax, bound, bound));
+            sym.consumed_bits() == bits && row(&mut ti, valid) == before;
+        }
+    }
 
-fn assert_selector_error_is_inert(
-    valid: TileCdfSelector,
-    invalid: TileCdfSelector,
-    expected: impl FnOnce(&PartitionEntrySymbolReadError) -> bool,
-) {
-    let frame = FrameCdfSubset::from_defaults();
-    let mut tile = frame.tile_copy();
-    let before = tile.with_row_mut(valid, |row| row.to_vec()).unwrap();
-    let mut symbol = decoder(&PAYLOAD, CdfUpdateMode::Enabled);
-    let consumed_before = symbol.consumed_bits();
-
-    let err = tile
-        .read_partition_entry_symbol(invalid, &mut symbol)
+    let mut bad = frame.tile_copy();
+    bad.rows.do_split()[0][0] = [0, 0, 0];
+    let b_bad = row(&mut bad, ds(0, 0));
+    let err = bad
+        .read_partition_entry_symbol(ds(0, 0), &mut dec(&PAYLOAD, EN))
         .unwrap_err();
-
-    assert!(expected(&err), "unexpected error: {err:?}");
-    assert_eq!(symbol.consumed_bits(), consumed_before);
-    assert_eq!(
-        tile.with_row_mut(valid, |row| row.to_vec()).unwrap(),
-        before.as_slice()
-    );
-}
-
-#[test]
-fn selector_error_does_not_advance_symbol_or_mutate_rows() {
-    assert_selector_error_is_inert(
-        TileCdfSelector::DoSplit {
-            plane_start: 0,
-            ctx: 0,
-        },
-        TileCdfSelector::DoSplit {
-            plane_start: 0,
-            ctx: 64,
-        },
-        |err| {
-            matches!(
-                err,
-                PartitionEntrySymbolReadError::Cdf(TileCdfError::SelectorOutOfRange {
-                    array: TileCdfArray::DoSplit,
-                    index_name: super::super::CdfSelectorAxis::Ctx,
-                    actual: 64,
-                    max_exclusive: 64,
-                })
-            )
-        },
-    );
-}
-
-#[test]
-fn square_split_invalid_plane_fails_before_symbol_read() {
-    assert_selector_error_is_inert(
-        TileCdfSelector::DoSquareSplit {
-            plane_start: 0,
-            ctx: 0,
-        },
-        TileCdfSelector::DoSquareSplit {
-            plane_start: 1,
-            ctx: 0,
-        },
-        |err| {
-            matches!(
-                err,
-                PartitionEntrySymbolReadError::Cdf(TileCdfError::SelectorOutOfRange {
-                    array: TileCdfArray::DoSquareSplit,
-                    index_name: super::super::CdfSelectorAxis::PlaneStart,
-                    actual: 1,
-                    max_exclusive: 1,
-                })
-            )
-        },
-    );
-}
-
-#[test]
-fn symbol_cdf_error_preserves_core_error_and_row() {
-    let frame = FrameCdfSubset::from_defaults();
-    let selector = TileCdfSelector::DoSplit {
-        plane_start: 0,
-        ctx: 0,
-    };
-    let mut tile = frame.tile_copy();
-    tile.rows.do_split()[0][0] = [0, 0, 0];
-    let before = tile.with_row_mut(selector, |row| row.to_vec()).unwrap();
-    let mut symbol = decoder(&PAYLOAD, CdfUpdateMode::Enabled);
-
-    let err = tile
-        .read_partition_entry_symbol(selector, &mut symbol)
-        .unwrap_err();
-
-    assert!(matches!(
-        err,
-        PartitionEntrySymbolReadError::Symbol(CoreError::InvalidSymbolCdf {
-            kind: SymbolCdfErrorKind::ProbabilityOutOfRange { index: 0, value: 0 },
-            ..
-        })
-    ));
-    assert_eq!(
-        tile.with_row_mut(selector, |row| row.to_vec()).unwrap(),
-        before.as_slice()
-    );
-}
-
-#[test]
-fn zero_length_payload_read_matches_direct_symbol_handoff() {
-    let frame = FrameCdfSubset::from_defaults();
-    let selector = TileCdfSelector::DoSplit {
-        plane_start: 0,
-        ctx: 0,
-    };
-    let mut direct_tile = frame.tile_copy();
-    let mut helper_tile = frame.tile_copy();
-    let mut direct = decoder(&[], CdfUpdateMode::Enabled);
-    let mut helper = decoder(&[], CdfUpdateMode::Enabled);
-
-    let expected = direct_tile
-        .with_row_mut(selector, |row| direct.read_symbol_u16(row))
-        .unwrap()
-        .unwrap();
-    let actual = helper_tile
-        .read_partition_entry_symbol(selector, &mut helper)
-        .unwrap();
-
-    assert_eq!(actual, expected);
-    assert_eq!(helper.consumed_bits(), direct.consumed_bits());
-    assert_eq!(
-        helper_tile
-            .with_row_mut(selector, |row| row.to_vec())
-            .unwrap(),
-        direct_tile
-            .with_row_mut(selector, |row| row.to_vec())
-            .unwrap()
-    );
+    ok! { matches!(err, E::Symbol(CoreError::InvalidSymbolCdf { kind: SymbolCdfErrorKind::ProbabilityOutOfRange { index: 0, value: 0 }, .. })); }
+    eqs! { row(&mut bad, ds(0, 0)) => b_bad; }
 }

@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use crate::bitstream::tile_payload::symbol_decoder;
+use crate::test_support::symbol_encoder::SymbolEncoder;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, Symbol};
-use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::read_single_ref;
 use crate::bitstream::tile_payload::{FrameCdfSubset, TileCdfSelector, TileCdfSubset};

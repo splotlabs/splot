@@ -15,7 +15,6 @@ pub mod padding;
 pub mod quantizer_matrix;
 pub mod sequence;
 pub mod tile_group;
-
 pub use atlas_segment::{AtlasSegment, parse_atlas_segment};
 pub use buffer_removal_timing::{
     BufferRemovalOpTiming, BufferRemovalTiming, parse_buffer_removal_timing,
@@ -49,20 +48,19 @@ pub use quantizer_matrix::{
 };
 pub use sequence::{SequenceHeader, SequenceHeaderGeneral};
 pub use tile_group::{TileGroupHeaderPrefix, parse_tile_group_prefix};
-
-/// Aggregate profile/level/tier/interop metadata shared by LCR (§ 5.8.3) and OPS (§ 5.11.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AggregateInfo {
-    /// `*_config_idc` (`f(6)`).
-    pub config_idc: u8,
-    /// `*_aggregate_level_idx` (`f(5)`).
-    pub aggregate_level_idx: u8,
-    /// `*_max_tier_flag` (`f(1)`).
-    pub max_tier_flag: bool,
-    /// `*_max_interop` (`f(4)`).
-    pub max_interop: u8,
+pub_structs! {
+    /// Aggregate profile/level/tier/interop metadata shared by LCR (§ 5.8.3) and OPS (§ 5.11.1).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AggregateInfo {
+        pub config_idc: u8, pub aggregate_level_idx: u8,
+        pub max_tier_flag: bool, pub max_interop: u8,
+    }
+    /// Decoder-model buffer delay metadata shared by sequence header (§ 5.4.13) and OPS (§ 5.11.3).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DecoderModelInfo {
+        pub decoder_buffer_delay: u32, pub encoder_buffer_delay: u32, pub low_delay_mode_flag: bool,
+    }
 }
-
 pub(crate) struct RawSeqPtl {
     pub(crate) seq_profile_idc: sequence::ProfileIdc,
     pub(crate) level_idx: u8,
@@ -70,36 +68,48 @@ pub(crate) struct RawSeqPtl {
     pub(crate) mlayer_count: u8,
     pub(crate) reserved_2bits: u8,
 }
-
 pub(crate) fn parse_aggregate_info_fields<O: crate::syntax::SyntaxObserver>(
     sr: &mut crate::syntax::SyntaxReader<'_, '_, O>,
-    struct_name: &'static str,
-    section: &'static str,
-    fields: [&'static str; 4],
+    name: &'static str,
+    sec: &'static str,
+    f: [&'static str; 4],
 ) -> crate::error::Result<AggregateInfo> {
-    sr.in_struct(struct_name, Some(section), |sr| {
+    sr.in_struct(name, Some(sec), |sr| {
         Ok(AggregateInfo {
-            config_idc: sr.read_bits_u8(fields[0], 6)?,
-            aggregate_level_idx: sr.read_bits_u8(fields[1], 5)?,
-            max_tier_flag: sr.read_flag(fields[2])?,
-            max_interop: sr.read_bits_u8(fields[3], 4)?,
+            config_idc: sr.read_bits_u8(f[0], 6)?,
+            aggregate_level_idx: sr.read_bits_u8(f[1], 5)?,
+            max_tier_flag: sr.read_flag(f[2])?,
+            max_interop: sr.read_bits_u8(f[3], 4)?,
         })
     })
 }
-
 pub(crate) fn parse_seq_ptl_fields<O: crate::syntax::SyntaxObserver>(
     sr: &mut crate::syntax::SyntaxReader<'_, '_, O>,
-    struct_name: &'static str,
-    section: &'static str,
-    fields: [&'static str; 5],
+    name: &'static str,
+    sec: &'static str,
+    f: [&'static str; 5],
 ) -> crate::error::Result<RawSeqPtl> {
-    sr.in_struct(struct_name, Some(section), |sr| {
+    sr.in_struct(name, Some(sec), |sr| {
         Ok(RawSeqPtl {
-            seq_profile_idc: sequence::ProfileIdc::from_bits(sr.read_bits_u8(fields[0], 5)?),
-            level_idx: sr.read_bits_u8(fields[1], 5)?,
-            tier_flag: sr.read_flag(fields[2])?,
-            mlayer_count: sr.read_bits_u8(fields[3], 3)?,
-            reserved_2bits: sr.read_bits_u8(fields[4], 2)?,
+            seq_profile_idc: sequence::ProfileIdc::from_bits(sr.read_bits_u8(f[0], 5)?),
+            level_idx: sr.read_bits_u8(f[1], 5)?,
+            tier_flag: sr.read_flag(f[2])?,
+            mlayer_count: sr.read_bits_u8(f[3], 3)?,
+            reserved_2bits: sr.read_bits_u8(f[4], 2)?,
+        })
+    })
+}
+pub(crate) fn parse_decoder_model_info<O: crate::syntax::SyntaxObserver>(
+    sr: &mut crate::syntax::SyntaxReader<'_, '_, O>,
+    name: &'static str,
+    sec: &'static str,
+    f: [&'static str; 3],
+) -> crate::error::Result<DecoderModelInfo> {
+    sr.in_struct(name, Some(sec), |sr| {
+        Ok(DecoderModelInfo {
+            decoder_buffer_delay: sr.read_uvlc(f[0])?,
+            encoder_buffer_delay: sr.read_uvlc(f[1])?,
+            low_delay_mode_flag: sr.read_flag(f[2])?,
         })
     })
 }

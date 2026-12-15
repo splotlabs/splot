@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+use proptest::prelude::*;
+
+use splot_core::headers::frame::{GdfGeometry, SegmentationParams};
+use splot_core::headers::sequence::{
+    BitDepthIdc, ChromaFormatIdc, LevelIdx, SequenceHeader, SuperblockSize,
+};
+use splot_core::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature};
+
+pub(crate) fn arbitrary_quant_seq() -> impl Strategy<Value = SequenceHeader> {
+    (
+        prop_oneof![Just(BitDepthIdc::Eight), Just(BitDepthIdc::Ten)],
+        prop_oneof![
+            Just(ChromaFormatIdc::Monochrome),
+            Just(ChromaFormatIdc::Yuv420)
+        ],
+        any::<[bool; 5]>(),
+        prop::array::uniform3(0u8..=46u8),
+        any::<[bool; 3]>(),
+    )
+        .prop_map(|(bit_depth_idc, chroma, flags, bases, tcq)| {
+            let mut seq = base_seq();
+            seq.general.bit_depth_idc = bit_depth_idc;
+            seq.general.chroma_format_idc = chroma;
+            let tq = seq.transform_quant_entropy.as_mut().unwrap();
+            tq.separate_uv_delta_q = flags[0];
+            tq.equal_ac_dc_q = flags[1];
+            tq.y_dc_delta_q_enabled = flags[2];
+            tq.uv_dc_delta_q_enabled = flags[3];
+            tq.uv_ac_delta_q_enabled = flags[4];
+            tq.base_y_dc_delta_q = bases[0];
+            tq.base_uv_dc_delta_q = bases[1];
+            tq.base_uv_ac_delta_q = bases[2];
+            tq.enable_tcq = tcq[0];
+            tq.choose_tcq_per_frame = tcq[1];
+            tq.enable_parity_hiding = tcq[2];
+            seq
+        })
+}
+
+pub(crate) fn base_seq() -> SequenceHeader {
+    let mut seq = SequenceHeader::minimal_intra(128, 128).unwrap();
+    seq.general.seq_level_idx = LevelIdx::from_bits(0);
+    seq.partition.as_mut().unwrap().use_128x128_superblock = false;
+    seq
+}
+
+pub(crate) fn seg_params(enabled: bool) -> SegmentationParams {
+    SegmentationParams {
+        segmentation_enabled: enabled,
+        reuse_seg_info: false,
+        features: [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS],
+        segmentation_update_map: enabled,
+        segmentation_temporal_update: false,
+        seg_id_pre_skip: false,
+        last_active_seg_id: 0,
+    }
+}
+
+pub(crate) fn base_geometry() -> GdfGeometry<'static> {
+    GdfGeometry {
+        sb_size: SuperblockSize::Block128x128,
+        mi_cols: 256,
+        mi_rows: 256,
+        tile_cols: 1,
+        tile_rows: 1,
+        mi_col_starts: &[0],
+        mi_row_starts: &[0],
+    }
+}

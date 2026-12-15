@@ -22,12 +22,12 @@ use crate::encoder_syntax::{
     WIENER_NS_CONFIG_Y_PAIRS, apply_loop_filters, apply_loop_restoration, pc_wiener_cell_classes,
 };
 use crate::headers::{FrameFilterParams, FrameWienerNs};
+use crate::symbol_encoder::adapt_cdf_u16;
 use splot_core::headers::frame::DECODE_NUM_FILTER_CLASSES;
 use splot_core::headers::frame::{FrameHeaderCore, FrameRestorationType, WienerNsFrameFilterBank};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::simd::SimdBackend;
 use splot_core::symbol::Symbol;
-use splot_core::symbol_encoder::adapt_cdf_u16;
 use splot_parallel::WorkerPool;
 use splot_recon::{
     DecodedFrame, DecodedFrameInfo, LoopRestorationPlaneBounds, LoopRestorationSource,

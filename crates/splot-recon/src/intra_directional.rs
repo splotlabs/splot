@@ -19,12 +19,9 @@ pub enum IntraCardinalDirection {
 }
 
 impl IntraCardinalDirection {
-    /// Returns the AV2 pAngle value.
-    pub const fn p_angle(self) -> u16 {
-        match self {
-            Self::Vertical => 90,
-            Self::Horizontal => 180,
-        }
+    crate::pub_getters! {
+        "Returns the AV2 pAngle value."
+        const fn p_angle(self) -> u16 => match self { Self::Vertical => 90, Self::Horizontal => 180 };
     }
 }
 
@@ -45,13 +42,12 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
         stride_samples,
         "cardinal directional intra prediction output buffer length",
     )?;
-
     let vertical = matches!(direction, IntraCardinalDirection::Vertical);
-    let edge = (if vertical {
+    let edge = if vertical {
         edges.above_samples()
     } else {
         edges.left_samples()
-    })
+    }
     .ok_or(ReconError::InvalidParameter {
         context: "missing cardinal directional intra edge",
     })?;
@@ -61,7 +57,6 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
         size.height()
     };
     validate_intra_edge_samples(edge, edge_len, bit_depth)?;
-
     let height = size.height();
     match size.width() {
         4 => write_cardinal_rows::<T, 4>(vertical, edge, output, stride_samples, height),
@@ -83,9 +78,8 @@ fn write_cardinal_rows<T: Copy, const N: usize>(
     let rows = output.chunks_mut(stride).take(height);
     if vertical {
         if let Some(above) = edge.first_chunk::<N>() {
-            for row in rows.filter_map(<[T]>::first_chunk_mut::<N>) {
-                *row = *above;
-            }
+            rows.filter_map(<[T]>::first_chunk_mut::<N>)
+                .for_each(|row| *row = *above);
         }
     } else {
         for (row, &left) in rows.zip(edge) {
@@ -99,226 +93,79 @@ fn write_cardinal_rows<T: Copy, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use BitDepth::{Eight as B8, Ten as B10};
+    use IntraCardinalDirection::{Horizontal as H, Vertical as V};
+    use IntraDirectionalAngleEdges as E;
+    use predict_intra_cardinal_directional_rect_into as run;
 
-    fn rect_size(log2_width: u8, log2_height: u8) -> IntraRectBlockSize {
-        IntraRectBlockSize::new(log2_width, log2_height).unwrap()
-    }
-
-    fn assert_cardinal_prediction(
-        direction: IntraCardinalDirection,
-        edges: IntraDirectionalAngleEdges<'_, u8>,
-        expected_sample: impl Fn(usize, usize) -> u8,
-    ) {
-        let mut output = [0u8; 32];
-        predict_intra_cardinal_directional_rect_into(
-            BitDepth::Eight,
-            rect_size(2, 3),
-            direction,
-            edges,
-            &mut output,
-            4,
-        )
-        .unwrap();
-        for row in 0..8 {
-            for column in 0..4 {
-                assert_eq!(output[row * 4 + column], expected_sample(row, column));
-            }
-        }
+    fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
+        IntraRectBlockSize::new(lw, lh).unwrap()
     }
 
     #[test]
-    fn vertical_cardinal_prediction_copies_above_edge() {
-        let above = [10, 20, 30, 40];
-        assert_cardinal_prediction(
-            IntraCardinalDirection::Vertical,
-            IntraDirectionalAngleEdges::above(&above),
-            |_, column| above[column],
+    fn cardinal_prediction_copies_edges_with_stride_and_validates() {
+        let (ab, lt) = ([10u8, 20, 30, 40], [1u8, 3, 5, 7, 9, 11, 13, 15]);
+        let mut out = [0u8; 32];
+        run(B8, rs(2, 3), V, E::above(&ab), &mut out, 4).unwrap();
+        assert!(out.chunks_exact(4).all(|row| row == ab));
+        run(B8, rs(2, 3), H, E::left(&lt), &mut out, 4).unwrap();
+        assert!(out.chunks_exact(4).zip(lt).all(|(r, v)| r == [v; 4]));
+        let mut strided = [99u8; 48];
+        run(B8, rs(2, 3), V, E::above(&ab), &mut strided, 6).unwrap();
+        assert!(
+            strided
+                .chunks_exact(6)
+                .all(|r| r == [10, 20, 30, 40, 99, 99])
         );
-    }
-
-    #[test]
-    fn horizontal_cardinal_prediction_copies_left_edge() {
-        let left = [1, 3, 5, 7, 9, 11, 13, 15];
-        assert_cardinal_prediction(
-            IntraCardinalDirection::Horizontal,
-            IntraDirectionalAngleEdges::left(&left),
-            |row, _| left[row],
-        );
-    }
-
-    #[test]
-    fn cardinal_prediction_fills_rectangle_with_stride() {
-        let above = [10, 20, 30, 40];
-        let mut output = [99u8; 48];
-
-        predict_intra_cardinal_directional_rect_into(
-            BitDepth::Eight,
-            rect_size(2, 3),
-            IntraCardinalDirection::Vertical,
-            IntraDirectionalAngleEdges::above(&above),
-            &mut output,
-            6,
-        )
-        .unwrap();
-
-        for row in 0..8 {
-            let start = row * 6;
-            assert_eq!(&output[start..start + 6], &[10, 20, 30, 40, 99, 99]);
-        }
-    }
-
-    #[test]
-    fn cardinal_prediction_validates_required_edge_presence() {
-        let mut output = [0u8; 16];
-
         assert!(matches!(
-            predict_intra_cardinal_directional_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 2),
-                IntraCardinalDirection::Vertical,
-                IntraDirectionalAngleEdges::<u8>::left(&[1; 4]),
-                &mut output,
-                4
-            ),
+            run(B8, rs(2, 2), V, E::left(&[1; 4]), &mut out[..16], 4),
             Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
-            predict_intra_cardinal_directional_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 2),
-                IntraCardinalDirection::Horizontal,
-                IntraDirectionalAngleEdges::<u8>::above(&[1; 4]),
-                &mut output,
-                4
-            ),
+            run(B8, rs(2, 2), H, E::above(&[1; 4]), &mut out[..16], 4),
             Err(ReconError::InvalidParameter { .. })
         ));
-    }
-
-    #[test]
-    fn cardinal_prediction_validates_edge_lengths_by_direction() {
-        let mut output = [0u8; 32];
-
         assert!(matches!(
-            predict_intra_cardinal_directional_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraCardinalDirection::Vertical,
-                IntraDirectionalAngleEdges::above(&[1; 3]),
-                &mut output,
-                4
-            ),
+            run(B8, rs(2, 3), V, E::above(&[1; 3]), &mut out, 4),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert!(matches!(
-            predict_intra_cardinal_directional_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraCardinalDirection::Horizontal,
-                IntraDirectionalAngleEdges::left(&[1; 7]),
-                &mut output,
-                4
-            ),
+            run(B8, rs(2, 3), H, E::left(&[1; 7]), &mut out, 4),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
-    }
-
-    #[test]
-    fn cardinal_prediction_validates_edge_samples_against_bit_depth() {
-        let mut output = [7u16; 32];
-
+        let mut o16 = [7u16; 32];
+        assert!(
+            matches!(
+                run(B8, rs(2, 3), V, E::above(&[1, 2, 256, 4]), &mut o16, 4),
+                Err(ReconError::SampleOutOfRange { .. })
+            ) && o16 == [7; 32]
+        );
         assert!(matches!(
-            predict_intra_cardinal_directional_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraCardinalDirection::Vertical,
-                IntraDirectionalAngleEdges::above(&[1, 2, 256, 4]),
-                &mut output,
+            run(
+                B8,
+                rs(2, 3),
+                H,
+                E::left(&[1, 2, 256, 4, 5, 6, 7, 8]),
+                &mut o16,
                 4
             ),
             Err(ReconError::SampleOutOfRange { .. })
         ));
-        assert_eq!(output, [7u16; 32]);
-
         assert!(matches!(
-            predict_intra_cardinal_directional_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraCardinalDirection::Horizontal,
-                IntraDirectionalAngleEdges::left(&[1, 2, 256, 4, 5, 6, 7, 8]),
-                &mut output,
-                4
-            ),
-            Err(ReconError::SampleOutOfRange { .. })
+            run(B10, rs(2, 3), H, E::left(&[1u8; 8]), &mut out, 4),
+            Err(ReconError::SampleTypeUnsupportedBitDepth { .. })
         ));
-    }
-
-    #[test]
-    fn cardinal_prediction_validates_sample_type_against_bit_depth() {
-        let mut output = [0u8; 32];
-
         assert!(matches!(
-            predict_intra_cardinal_directional_rect_into(
-                BitDepth::Ten,
-                rect_size(2, 3),
-                IntraCardinalDirection::Horizontal,
-                IntraDirectionalAngleEdges::left(&[1u8; 8]),
-                &mut output,
-                4
-            ),
-            Err(ReconError::SampleTypeUnsupportedBitDepth {
-                sample_type: "u8",
-                bit_depth: BitDepth::Ten
-            })
-        ));
-    }
-
-    #[test]
-    fn cardinal_prediction_validates_output_stride_and_length() {
-        let above = [1u8; 4];
-        let mut output = [0u8; 31];
-
-        assert!(matches!(
-            predict_intra_cardinal_directional_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraCardinalDirection::Vertical,
-                IntraDirectionalAngleEdges::above(&above),
-                &mut output,
-                3
-            ),
+            run(B8, rs(2, 3), V, E::above(&[1; 4]), &mut out[..31], 3),
             Err(ReconError::StrideTooSmall { .. })
         ));
-
         assert!(matches!(
-            predict_intra_cardinal_directional_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraCardinalDirection::Vertical,
-                IntraDirectionalAngleEdges::above(&above),
-                &mut output,
-                4
-            ),
+            run(B8, rs(2, 3), V, E::above(&[1; 4]), &mut out[..31], 4),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
-    }
-
-    #[test]
-    fn cardinal_prediction_rejects_overflowing_output_shape() {
-        let mut output = [];
-
         assert!(matches!(
-            predict_intra_cardinal_directional_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 3),
-                IntraCardinalDirection::Vertical,
-                IntraDirectionalAngleEdges::above(&[1u8; 4]),
-                &mut output,
-                usize::MAX
-            ),
-            Err(ReconError::ArithmeticOverflow {
-                context: "cardinal directional intra prediction output buffer length"
-            })
+            run(B8, rs(2, 3), V, E::above(&[1u8; 4]), &mut [], usize::MAX),
+            Err(ReconError::ArithmeticOverflow { .. })
         ));
     }
 }

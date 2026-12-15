@@ -5,14 +5,12 @@
 
 use fearless_simd::{Bytes, Simd, SimdBase, u16x16};
 
+use crate::error::ovf;
 use crate::intra_dc_math::IntraLaneSample;
-use crate::{ReconError, ReconSample, Result};
+use crate::{ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
-const INTRA_EDGE_KERNELS: usize = 3;
-const INTRA_EDGE_TAPS: usize = 5;
-
-pub(crate) const INTRA_EDGE_KERNEL: [[i32; INTRA_EDGE_TAPS]; INTRA_EDGE_KERNELS] =
+pub(crate) const INTRA_EDGE_KERNEL: [[i32; 5]; 3] =
     [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
 
 /// AV2 §7.13.2.18 Intra edge filter process using caller-selected `backend`.
@@ -27,15 +25,11 @@ pub fn apply_intra_edge_filter_with<T: ReconSample>(
         return Ok(());
     }
     if sz > edge.len() {
-        return Err(ReconError::ArithmeticOverflow {
-            context: "intra edge filter size exceeds edge length",
-        });
+        return Err(ovf("intra edge filter size exceeds edge length"));
     }
-    let Some(kernel) = INTRA_EDGE_KERNEL.get(usize::from(strength - 1)) else {
-        return Err(ReconError::ArithmeticOverflow {
-            context: "intra edge filter strength out of range",
-        });
-    };
+    let kernel = INTRA_EDGE_KERNEL
+        .get(usize::from(strength - 1))
+        .ok_or(ovf("intra edge filter strength out of range"))?;
     if sz < 2 {
         return Ok(());
     }
@@ -62,11 +56,7 @@ fn load_clamped<S: Simd, P: IntraLaneSample>(simd: S, samples: &[P], last: P) ->
 }
 
 #[inline]
-fn filter_rolling<S: Simd, P: IntraLaneSample>(
-    simd: S,
-    samples: &mut [P],
-    kernel: &[i32; INTRA_EDGE_TAPS],
-) {
+fn filter_rolling<S: Simd, P: IntraLaneSample>(simd: S, samples: &mut [P], kernel: &[i32; 5]) {
     let (Some(&first), Some(&last)) = (samples.first(), samples.last()) else {
         return;
     };

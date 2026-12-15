@@ -16,130 +16,88 @@ pub struct CheckedRows<'a, T> {
 }
 
 impl<'a, T: ReconSample> CheckedRows<'a, T> {
-    /// Checks every sample of every row against `bit_depth` using `backend`.
-    /// # Errors
-    /// Returns an error when `T` cannot hold `bit_depth` samples or a sample exceeds its maximum.
-    #[inline]
-    pub fn new_with(
-        backend: SimdBackend,
-        rows: &'a [&'a [T]],
-        bit_depth: BitDepth,
-    ) -> Result<Self> {
-        crate::intra_dc_math::validate_sample_type::<T>(bit_depth)?;
-        let max = bit_depth.max_sample();
-        if T::MAX_VALUE > max {
-            let mut offset = 0;
-            let mut prev: Option<(*const T, usize)> = None;
-            for row in rows {
-                let key = (row.as_ptr(), row.len());
-                if prev != Some(key) {
-                    if samples_exceed_with(backend, row, max)
-                        && let Some((index, value)) = row
-                            .iter()
-                            .map(|sample| sample.to_u16())
-                            .enumerate()
-                            .find(|&(_, value)| value > max)
-                    {
-                        return Err(ReconError::SampleOutOfRange {
-                            plane: PlaneId::Y,
-                            sample_index: offset + index,
-                            value,
-                            max,
-                        });
+    crate::pub_getters! {
+        "Checks every sample of every row against `bit_depth` using `backend`.\n# Errors\nReturns an error when `T` cannot hold `bit_depth` samples or a sample exceeds its maximum."
+        fn new_with(backend: SimdBackend, rows: &'a [&'a [T]], bit_depth: BitDepth) -> Result<Self> => {
+            crate::intra_dc_math::validate_sample_type::<T>(bit_depth)?;
+            let max = bit_depth.max_sample();
+            if T::MAX_VALUE > max {
+                let (mut offset, mut prev) = (0, None);
+                for row in rows {
+                    let key = (row.as_ptr(), row.len());
+                    if prev != Some(key) {
+                        if samples_exceed_with(backend, row, max) && let Some((idx, s)) = row.iter().copied().enumerate().find(|&(_, s)| s.to_u16() > max) {
+                            return Err(ReconError::SampleOutOfRange { plane: PlaneId::Y, sample_index: offset + idx, value: s.to_u16(), max });
+                        }
+                        prev = Some(key);
                     }
-                    prev = Some(key);
+                    offset += row.len();
                 }
-                offset += row.len();
             }
-        }
-        Ok(Self { rows, bit_depth })
+            Ok(Self { rows, bit_depth })
+        };
+        "The checked rows." #[must_use] const fn rows(self) -> &'a [&'a [T]] => self.rows;
+        "Rows `start..end`, still checked; `None` when out of bounds."
+        #[must_use] fn sub_rows(self, start: usize, end: usize) -> Option<Self> => Some(Self { rows: self.rows.get(start..end)?, bit_depth: self.bit_depth });
     }
-
-    /// The checked rows.
-    #[must_use]
-    #[inline]
-    pub const fn rows(self) -> &'a [&'a [T]] {
-        self.rows
-    }
-
-    /// Rows `start..end`, still checked; `None` when the range is out of bounds.
-    #[must_use]
-    #[inline]
-    pub fn sub_rows(self, start: usize, end: usize) -> Option<Self> {
-        Some(Self {
-            rows: self.rows.get(start..end)?,
-            bit_depth: self.bit_depth,
-        })
-    }
-
     pub(crate) fn for_depth(self, bit_depth: BitDepth) -> Result<&'a [&'a [T]]> {
-        if self.bit_depth == bit_depth {
-            Ok(self.rows)
-        } else {
-            Err(ReconError::InvalidParameter {
+        (self.bit_depth == bit_depth)
+            .then_some(self.rows)
+            .ok_or(ReconError::InvalidParameter {
                 context: "checked rows bit depth differs from the filter bit depth",
             })
-        }
     }
 }
 
 #[inline]
-pub(crate) fn samples_exceed<T: ReconSample>(samples: &[T], max_sample: u16) -> bool {
-    max_sample < T::MAX_VALUE
-        && T::u16_slice(samples).is_some_and(|samples| u16_samples_exceed(samples, max_sample))
+pub(crate) fn samples_exceed<T: ReconSample>(samples: &[T], max: u16) -> bool {
+    max < T::MAX_VALUE && T::u16_slice(samples).is_some_and(|s| u16_samples_exceed(s, max))
 }
-
 #[inline]
 pub(crate) fn samples_exceed_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &[T],
-    max_sample: u16,
+    max: u16,
 ) -> bool {
-    max_sample < T::MAX_VALUE
-        && T::u16_slice(samples)
-            .is_some_and(|samples| u16_samples_exceed_with(backend, samples, max_sample))
+    max < T::MAX_VALUE
+        && T::u16_slice(samples).is_some_and(|s| u16_samples_exceed_with(backend, s, max))
 }
-
 #[inline]
-pub(crate) fn u16_samples_exceed(samples: &[u16], max_sample: u16) -> bool {
+pub(crate) fn u16_samples_exceed(samples: &[u16], max: u16) -> bool {
     match crate::auto_backend() {
-        Some(backend) => u16_samples_exceed_with(backend, samples, max_sample),
-        None => samples.iter().any(|&sample| sample > max_sample),
+        Some(backend) => u16_samples_exceed_with(backend, samples, max),
+        None => samples.iter().any(|&s| s > max),
     }
 }
-
 #[inline]
-pub(crate) fn u16_samples_exceed_with(
-    backend: SimdBackend,
-    samples: &[u16],
-    max_sample: u16,
-) -> bool {
-    splot_core::with_simd!(backend, simd => u16_peak_exceeds(simd, samples, max_sample))
+pub(crate) fn u16_samples_exceed_with(backend: SimdBackend, samples: &[u16], max: u16) -> bool {
+    splot_core::with_simd!(backend, simd => u16_peak_exceeds(simd, samples, max))
 }
 
 #[inline]
-fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max_sample: u16) -> bool {
-    let (chunks, _) = samples.as_chunks::<16>();
+fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max: u16) -> bool {
     let tail = samples
         .last_chunk::<16>()
         .copied()
         .unwrap_or_else(|| overlapped(samples));
-    let peak = chunks
+    let peak = samples
+        .as_chunks::<16>()
+        .0
         .iter()
-        .fold(u16x16::from_slice(simd, &tail), |peak, chunk| {
-            peak.max(u16x16::from_slice(simd, chunk))
+        .fold(u16x16::from_slice(simd, &tail), |p, c| {
+            p.max(u16x16::from_slice(simd, c))
         });
-    simd.any_true_mask16x16(peak.simd_gt(u16x16::splat(simd, max_sample)))
+    simd.any_true_mask16x16(peak.simd_gt(u16x16::splat(simd, max)))
 }
 
 pub(crate) fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
     fn pair<T: Copy + Default, const W: usize>(samples: &[T]) -> [T; 16] {
-        let mut group = [T::default(); 16];
+        let mut grp = [T::default(); 16];
         if let (Some(head), Some(tail)) = (samples.first_chunk::<W>(), samples.last_chunk::<W>()) {
-            group[..W].copy_from_slice(head); // splot-copy-ok: gather a short sample run
-            group[W..2 * W].copy_from_slice(tail); // splot-copy-ok: gather a short sample run
+            grp[..W].copy_from_slice(head); // splot-copy-ok: gather a short sample run
+            grp[W..2 * W].copy_from_slice(tail); // splot-copy-ok: gather a short sample run
         }
-        group
+        grp
     }
     match samples.len() {
         0 => [T::default(); 16],
@@ -150,6 +108,7 @@ pub(crate) fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
     }
 }
 
+#[allow(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn zero_padded_group<T: Copy + Default, const N: usize>(tail: &[T]) -> [T; N] {
     #[inline]
@@ -160,8 +119,7 @@ pub(crate) fn zero_padded_group<T: Copy + Default, const N: usize>(tail: &[T]) -
             lanes[..W].copy_from_slice(head); // splot-copy-ok: the start of the padded group
         }
     }
-    debug_assert!(N <= 64);
-    debug_assert!(tail.len() < N);
+    debug_assert!(N <= 64 && tail.len() < N);
     let mut lanes = [T::default(); N];
     match tail.len() {
         1 => cover::<T, 1, N>(&mut lanes, tail),
@@ -175,7 +133,7 @@ pub(crate) fn zero_padded_group<T: Copy + Default, const N: usize>(tail: &[T]) -
     lanes
 }
 
-/// Samples `sum_samples_with` adds: `u8`, `u16` and non-negative `i16`, each widened to `u16` lanes.
+/// Samples `sum_samples_with` adds: `u8`, `u16` and non-negative `i16`, widened to `u16` lanes.
 pub trait SummedSample: Copy + Default {
     #[doc(hidden)]
     fn lanes<S: Simd>(simd: S, group: &[Self; 16]) -> u16x16<S>;
@@ -184,18 +142,16 @@ pub trait SummedSample: Copy + Default {
 impl SummedSample for u8 {
     #[inline]
     fn lanes<S: Simd>(simd: S, group: &[u8; 16]) -> u16x16<S> {
-        let (low, high) = simd.widen_u8x16(fearless_simd::u8x16::from_slice(simd, group));
-        simd.combine_u16x8(low, high)
+        let (lo, hi) = simd.widen_u8x16(fearless_simd::u8x16::from_slice(simd, group));
+        simd.combine_u16x8(lo, hi)
     }
 }
-
 impl SummedSample for u16 {
     #[inline]
     fn lanes<S: Simd>(simd: S, group: &[u16; 16]) -> u16x16<S> {
         u16x16::from_slice(simd, group)
     }
 }
-
 impl SummedSample for i16 {
     #[inline]
     fn lanes<S: Simd>(simd: S, group: &[i16; 16]) -> u16x16<S> {
@@ -203,7 +159,7 @@ impl SummedSample for i16 {
     }
 }
 
-/// The sum of `samples`, or of every second one from the first when `every_second`, in 16-lane groups using caller-selected `backend`.
+/// The sum of `samples`, or of every second one when `every_second`, in 16-lane groups using `backend`.
 pub fn sum_samples_with<T: SummedSample>(
     backend: SimdBackend,
     samples: &[T],
@@ -229,17 +185,17 @@ pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
             #[inline(always)]
             |group: &[T; 16]| {
                 let lanes = match mask {
-                    Some(mask) => T::lanes(simd, group) & mask,
+                    Some(m) => T::lanes(simd, group) & m,
                     None => T::lanes(simd, group),
                 };
-                let (low, high) = simd.widen_u16x16(lanes);
-                low + high
+                let (lo, hi) = simd.widen_u16x16(lanes);
+                lo + hi
             }
         };
         let mut sum = chunks
             .iter()
-            .fold(fearless_simd::u32x8::splat(simd, 0), |acc, group| {
-                acc + pair_sum(group)
+            .fold(fearless_simd::u32x8::splat(simd, 0), |acc, g| {
+                acc + pair_sum(g)
             });
         if !rest.is_empty() {
             let tail = pair_sum(&zero_padded_group::<T, 16>(rest));
@@ -459,41 +415,8 @@ mod tests {
     }
 
     #[test]
-    fn sums_and_peaks_match_the_scalar_walk_at_every_length() {
-        for len in 0..=80usize {
-            let wide: Vec<u16> = (0..len).map(|i| ((i * 7919 + 13) % 1024) as u16).collect();
-            let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
-            let signed: Vec<i16> = wide.iter().map(|&v| (v * 8) as i16).collect();
-            let as_u32 = |v: &[u16]| v.iter().map(|&x| u32::from(x)).collect::<Vec<_>>();
-            for every_second in [false, true] {
-                let step = if every_second { 2 } else { 1 };
-                let want = |values: &[u32]| values.iter().step_by(step).sum::<u32>();
-                assert_eq!(
-                    sum_samples_with(crate::test_backend(), &wide, every_second),
-                    want(&as_u32(&wide))
-                );
-                let n: Vec<u16> = narrow.iter().map(|&v| u16::from(v)).collect();
-                assert_eq!(
-                    sum_samples_with(crate::test_backend(), &narrow, every_second),
-                    want(&as_u32(&n))
-                );
-                let q: Vec<u16> = signed.iter().map(|&v| v as u16).collect();
-                assert_eq!(
-                    sum_samples_with(crate::test_backend(), &signed, every_second),
-                    want(&as_u32(&q))
-                );
-            }
-            for hot in 0..len {
-                let mut samples = wide.iter().map(|&v| v.min(1000)).collect::<Vec<_>>();
-                assert!(!u16_samples_exceed(&samples, 1000));
-                samples[hot] = 1001;
-                assert!(u16_samples_exceed(&samples, 1000), "len {len} hot {hot}");
-            }
-        }
-    }
-
-    #[test]
-    fn sums_match_scalar_oracle_on_random_and_extreme_inputs() {
+    fn sums_and_peaks_match_scalar_oracle_across_lengths_and_extremes() {
+        let backend = crate::test_backend();
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut next_u16 = || {
             state ^= state << 13;
@@ -501,10 +424,9 @@ mod tests {
             state ^= state << 17;
             state as u16
         };
-        let backend = crate::test_backend();
-        for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65] {
-            let cases: [Vec<u16>; 5] = [
-                vec![0; len],
+        for len in 0..=65usize {
+            let cases = [
+                vec![0u16; len],
                 vec![u16::MAX; len],
                 (0..len)
                     .map(|i| if i & 1 == 0 { 0 } else { u16::MAX })
@@ -514,22 +436,31 @@ mod tests {
                     .collect(),
                 (0..len).map(|_| next_u16()).collect(),
             ];
-            for wide in cases {
+            for wide in &cases {
                 let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 8) as u8).collect();
                 let signed: Vec<i16> = wide.iter().map(|&v| (v >> 1) as i16).collect();
                 for every_second in [false, true] {
-                    let step = if every_second { 2 } else { 1 };
-                    let want_u16: u32 = wide.iter().step_by(step).map(|&v| u32::from(v)).sum();
-                    let want_u8: u32 = narrow.iter().step_by(step).map(|&v| u32::from(v)).sum();
-                    let want_i16: u32 = signed
-                        .iter()
-                        .step_by(step)
-                        .map(|&v| u32::from(v as u16))
-                        .sum();
-                    assert_eq!(sum_samples_with(backend, &wide, every_second), want_u16);
-                    assert_eq!(sum_samples_with(backend, &narrow, every_second), want_u8);
-                    assert_eq!(sum_samples_with(backend, &signed, every_second), want_i16);
+                    let step = 1 + usize::from(every_second);
+                    let sum = |it: Vec<u32>| it.into_iter().step_by(step).sum::<u32>();
+                    assert_eq!(
+                        sum_samples_with(backend, wide, every_second),
+                        sum(wide.iter().map(|&v| u32::from(v)).collect())
+                    );
+                    assert_eq!(
+                        sum_samples_with(backend, &narrow, every_second),
+                        sum(narrow.iter().map(|&v| u32::from(v)).collect())
+                    );
+                    assert_eq!(
+                        sum_samples_with(backend, &signed, every_second),
+                        sum(signed.iter().map(|&v| u32::from(v as u16)).collect())
+                    );
                 }
+            }
+            for hot in 0..len {
+                let mut samples: Vec<u16> = cases[4].iter().map(|&v| v % 1001).collect();
+                assert!(!u16_samples_exceed(&samples, 1000));
+                samples[hot] = 1001;
+                assert!(u16_samples_exceed(&samples, 1000), "len {len} hot {hot}");
             }
         }
     }
