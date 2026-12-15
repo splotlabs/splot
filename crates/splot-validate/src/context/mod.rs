@@ -161,7 +161,7 @@ impl ValidatorContext {
         parsed: &mut ParsedObuPayload,
         opt: &Opt,
         rep: &mut Rep,
-    ) {
+    ) -> Option<FrameHeaderCore> {
         use ParsedObuPayload as P;
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
         let first_pic = !self.frames_in_tu.contains(x);
@@ -246,7 +246,8 @@ impl ValidatorContext {
             st.qm.reset_coded_frame_window();
             st.fg_updated = 0;
         }
-        let core = core.as_ref();
+        let frame = core;
+        let core = frame.as_ref();
         let role = self.seg_role_for(obu, first_tg, core);
         let boundary = self.frame_unit.observe(obu, role, rep);
         self.observe_frame_header_copy(obu, core, boundary, rep);
@@ -269,6 +270,7 @@ impl ValidatorContext {
                 .get_or_insert(self.cvs.tu_index);
             }
         }
+        frame
     }
 
     pub(crate) fn finish(&mut self, opt: &Opt, rep: &mut Rep) {

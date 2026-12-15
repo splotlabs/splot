@@ -6,18 +6,14 @@
 use std::io::Read;
 
 use splot_core::Error;
-use splot_core::annexb::ObuEnvelope;
 use splot_core::ivf::{IvfError, IvfWarning};
 use splot_core::span::ByteOffset;
 
-use crate::checks::{
-    ParsedObuPayload, payload_parse_error_diagnostic, run_obu_checks, syntax_error_diagnostic,
-};
-use crate::context::ValidatorContext;
+use crate::checks::{payload_parse_error_diagnostic, syntax_error_diagnostic};
 use crate::diagnostic::{Diagnostic, Severity, ValidationReport};
 use crate::options::ValidationOptions;
 
-mod streaming;
+pub(crate) mod streaming;
 pub use streaming::StreamValidateError;
 #[cfg(test)]
 mod tests;
@@ -198,15 +194,4 @@ pub(super) fn ivf_warning_diagnostic(w: &IvfWarning) -> Diagnostic {
         w.to_string(),
         w.offset(),
     )
-}
-
-pub(super) fn process_obu(
-    ctx: &mut ValidatorContext,
-    obu: &ObuEnvelope<'_>,
-    opt: &ValidationOptions,
-    rep: &mut ValidationReport,
-) {
-    let mut parsed = ParsedObuPayload::parse(obu);
-    ctx.observe_obu(obu, &mut parsed, opt, rep);
-    run_obu_checks(obu, &parsed, rep);
 }

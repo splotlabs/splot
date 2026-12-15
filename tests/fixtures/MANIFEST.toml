@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-# Machine-checkable manifest for the hand-crafted `tests/fixtures/*.av2` corpus.
+# Machine-checkable manifest for the curated `tests/fixtures/*.av2` corpus.
 #
 # `cargo xtask check-fixtures` (hermetic; no decoder, no network) verifies that
 # every committed `.av2` fixture is listed here exactly once, exists, and matches
@@ -147,3 +147,19 @@ sha256 = "9032d40149677b6f6f83d329c307384b15084ca550eca5261982253e9a61feb6"
 description = "TemporalDelimiter + a global metadata_group_obu with one non-cancelled METADATA_TYPE_HDR_CLL unit; no coded extended layer unit."
 category = "validation-error"
 expect = { diagnostics = ["obu-order/temporal-unit-without-coded-layer"] }
+
+[[fixture]]
+name = "schedule-420-8bit"
+path = "schedule-420-8bit.av2"
+sha256 = "1d7574234de1a77cf6c8d08b59405797778aad7b5949718dca2b304bec6fe3d5"
+description = "Splot v0.8.0, 64x64 8-bit 4:2:0, three frames at 25 Hz, level 2.0, decoding schedule mode. See splot-validate buffer tests."
+category = "valid"
+expect = "clean"
+
+[[fixture]]
+name = "schedule-420-10bit"
+path = "schedule-420-10bit.av2"
+sha256 = "298078d79fda933cd3141477487e15ca2a9d54c15eb5fd8724f2d47fd2abe0cc"
+description = "Splot v0.8.0, 64x64 10-bit 4:2:0, three frames at 25 Hz, level 2.0, decoding schedule mode. See splot-validate buffer tests."
+category = "valid"
+expect = "clean"
