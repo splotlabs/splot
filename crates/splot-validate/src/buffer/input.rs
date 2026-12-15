@@ -139,7 +139,7 @@ struct Collector {
     layer: Option<ExtendedLayerId>,
     frame: Option<Pending>,
     removal: Option<(u64, u32)>,
-    obu_bits: u64,
+    coded_bits: u64,
     prefix_bits: u64,
     observations: Vec<Observation>,
 }
@@ -163,18 +163,20 @@ impl Collector {
         if self.metadata.observe(obu).is_some() {
             self.complete()?;
         }
-        self.obu_bits = self
-            .obu_bits
-            .checked_add(u64::from(obu.size) * 8)
-            .ok_or(ModelError::Arithmetic)?;
         let prefix = obu
             .offset
             .get()
             .checked_sub(start.get())
             .ok_or(ModelError::Malformed)?;
+        let prefix = prefix.checked_mul(8).ok_or(ModelError::Arithmetic)?;
+        self.coded_bits = self
+            .coded_bits
+            .checked_add(u64::from(obu.size) * 8)
+            .and_then(|v| v.checked_add(prefix))
+            .ok_or(ModelError::Arithmetic)?;
         self.prefix_bits = self
             .prefix_bits
-            .checked_add(prefix.checked_mul(8).ok_or(ModelError::Arithmetic)?)
+            .checked_add(prefix)
             .ok_or(ModelError::Arithmetic)?;
         let kind = obu.header.obu_type;
         if matches!(
@@ -241,9 +243,7 @@ impl Collector {
                 content: origin.get(),
                 temporal: frame.temporal,
                 embedded: 0,
-                coded_bits: std::mem::take(&mut self.obu_bits)
-                    .checked_add(self.prefix_bits)
-                    .ok_or(ModelError::Arithmetic)?,
+                coded_bits: std::mem::take(&mut self.coded_bits),
                 prefix_bits: std::mem::take(&mut self.prefix_bits),
                 removal_time,
                 random_access: frame.random_access,
@@ -265,7 +265,7 @@ pub(super) fn collect(
         layer: None,
         frame: None,
         removal: None,
-        obu_bits: 0,
+        coded_bits: 0,
         prefix_bits: 0,
         observations: Vec::new(),
     };

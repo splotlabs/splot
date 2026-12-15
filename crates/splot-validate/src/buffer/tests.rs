@@ -17,30 +17,6 @@ use EventKind::{Deferred, FirstBit, LastBit, Output, Removal, Underflow};
 const EIGHT: &[u8] = include_bytes!("../../../../tests/fixtures/schedule-420-8bit.av2");
 const TEN: &[u8] = include_bytes!("../../../../tests/fixtures/schedule-420-10bit.av2");
 
-const LIMITS: crate::ValidationLimits = crate::ValidationLimits {
-    max_unit_bytes: 4096,
-    max_obus: 64,
-    max_diagnostics: 0,
-};
-
-#[test]
-fn timing_and_byte_boundaries_come_from_the_stream() {
-    for (bytes, sizes, prefixes) in [
-        (EIGHT, [151, 29, 20], [5, 3, 3]),
-        (TEN, [263, 18, 18], [6, 3, 3]),
-    ] {
-        let rows = input::collect(bytes, LIMITS, || false).unwrap();
-        assert_eq!(rows.len(), 3);
-        for (i, row) in rows.iter().enumerate() {
-            assert_eq!(row.parameters, LEVEL);
-            assert_eq!(row.group.coded_bits, (sizes[i] + prefixes[i]) * 8);
-            assert_eq!(row.group.prefix_bits, prefixes[i] * 8);
-            assert_eq!(row.group.removal_time, i as u32);
-            assert_eq!(row.group.luma_samples, 4096);
-        }
-    }
-}
-
 const LEVEL: Parameters = Parameters {
     layer: 0,
     bit_rate: 1_500_000,
@@ -181,46 +157,42 @@ fn container_headers_and_timestamps_do_not_supply_model_bits_or_time() {
     {
         write_ivf_frame(&mut wrapped, i as u64 * 70, frame).unwrap();
     }
-    let rows = input::collect(wrapped.as_slice(), LIMITS, || false).unwrap();
-    assert_eq!(rows.len(), 3);
+    let runs = simulate(wrapped.as_slice(), 4096, 64, || false).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].parameters, LEVEL);
+    assert_eq!(runs[0].groups.len(), 3);
     for (i, (frame, brt, bytes)) in [(97, 94, 156), (218, 215, 32), (262, 259, 23)]
         .into_iter()
         .enumerate()
     {
-        let row = &rows[i];
-        assert_eq!(row.parameters, LEVEL);
-        assert_eq!((row.group.frame, row.group.timing), (frame, brt));
-        assert_eq!(row.group.coded_bits, bytes * 8);
+        let group = &runs[0].groups[i];
+        assert_eq!((group.frame, group.timing), (frame, brt));
+        assert_eq!(group.coded_bits, bytes * 8);
     }
 }
 
 #[test]
 fn timing_is_not_fabricated_on_early_exit() {
-    let bad = input::collect(&EIGHT[..210], LIMITS, || false);
-    assert_eq!(bad.err(), Some(ModelError::Malformed));
-    let limits = crate::ValidationLimits {
-        max_obus: 6,
-        ..LIMITS
-    };
-    assert_eq!(
-        input::collect(EIGHT, limits, || false).err(),
-        Some(ModelError::Limit)
-    );
-    let mut polls = 0;
-    assert_eq!(
-        input::collect(TEN, LIMITS, || {
-            polls += 1;
-            polls > 5
-        })
-        .err(),
-        Some(ModelError::Cancelled)
-    );
     let mut no_timing = EIGHT.to_vec();
     no_timing.drain(49..52);
-    assert_eq!(
-        input::collect(no_timing.as_slice(), LIMITS, || false).err(),
-        Some(ModelError::MissingTiming)
-    );
+    for (input, cap, error) in [
+        (&EIGHT[..210], 64, ModelError::Malformed),
+        (EIGHT, 6, ModelError::Limit),
+        (no_timing.as_slice(), 64, ModelError::MissingTiming),
+        (
+            first_unit_with_delay(0, false).as_slice(),
+            64,
+            ModelError::InvalidDelay,
+        ),
+    ] {
+        assert_eq!(simulate(input, 4096, cap, || false), Err(error));
+    }
+    let mut polls = 0;
+    let run = simulate(TEN, 4096, 64, || {
+        polls += 1;
+        polls > 5
+    });
+    assert_eq!(run, Err(ModelError::Cancelled));
 }
 
 /// Replace seq_decoder_model_info (bits 118..181) of the first 8-bit sequence.
@@ -249,25 +221,23 @@ fn first_unit_with_delay(delay: u32, low_delay: bool) -> Vec<u8> {
 }
 
 #[test]
-fn changed_model_at_a_closed_loop_key_uses_new_parameters() {
-    assert_eq!(first_unit_with_delay(45_000, false), &EIGHT[..156]);
-    let mut bytes = EIGHT.to_vec();
-    bytes.extend(first_unit_with_delay(30_000, false));
-    let rows = input::collect(bytes.as_slice(), LIMITS, || false).unwrap();
-    assert_eq!(rows.len(), 4);
-    assert_eq!(rows[2].parameters.decoder_delay, 45_000);
-    assert_eq!(rows[3].parameters.decoder_delay, 30_000);
-    assert_eq!(rows[3].group.sequence, 214);
-    assert!(rows[3].group.random_access);
-}
-
-#[test]
 fn three_group_schedule_matches_the_hand_calculation() {
-    for (bytes, sizes) in [(EIGHT, [1248_u128, 256, 184]), (TEN, [2152, 168, 168])] {
+    for (bytes, sizes, prefixes) in [
+        (EIGHT, [1248_u128, 256, 184], [5, 3, 3]),
+        (TEN, [2152, 168, 168], [6, 3, 3]),
+    ] {
         let runs = simulate(bytes, 4096, 64, || false).unwrap();
         assert_eq!(runs.len(), 1);
         let s = &runs[0];
         assert_eq!(s.events.len(), 12);
+        assert_eq!(s.parameters, LEVEL);
+        assert_eq!(s.groups.len(), 3);
+        for (i, group) in s.groups.iter().enumerate() {
+            assert_eq!(u128::from(group.coded_bits), sizes[i]);
+            assert_eq!(group.prefix_bits, prefixes[i] * 8);
+            assert_eq!(group.removal_time, i as u32);
+            assert_eq!(group.luma_samples, 4096);
+        }
         let [a, b, c] = sizes;
         let expected = [
             (0, FirstBit, 0, 0, 0),
@@ -300,19 +270,21 @@ fn three_group_schedule_matches_the_hand_calculation() {
 }
 
 #[test]
-fn reset_starts_a_new_clock_and_incomplete_context_is_explicit() {
+fn changed_model_at_a_closed_loop_key_starts_a_new_clock() {
+    assert_eq!(first_unit_with_delay(45_000, false), &EIGHT[..156]);
     let second = first_unit_with_delay(30_000, false);
     let joined = [EIGHT, second.as_slice()].concat();
     let runs = simulate(joined.as_slice(), 4096, 64, || false).unwrap();
     assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].groups.len(), 3);
+    assert_eq!(runs[0].parameters, LEVEL);
+    assert_eq!(runs[1].groups.len(), 1);
+    assert_eq!(runs[1].parameters.decoder_delay, 30_000);
+    assert_eq!(runs[1].groups[0].sequence, 214);
+    assert!(runs[1].groups[0].random_access);
     assert_eq!(runs[1].events[0].before, 0);
     assert_eq!(runs[1].events[0].time, 0);
     assert_eq!(runs[1].events[2].time, 1_152_000_000);
-    let invalid = first_unit_with_delay(0, false);
-    assert_eq!(
-        simulate(invalid.as_slice(), 4096, 64, || false),
-        Err(ModelError::InvalidDelay)
-    );
 }
 
 #[test]
