@@ -220,6 +220,30 @@ pub(super) const fn dct_pairs(m: usize) -> [(u8, u8); 16] {
     out
 }
 
+pub(super) const fn low_indices(h: usize) -> [usize; 3] {
+    [0, h / 4, h / 8]
+}
+
+const fn low_pairs<const N: usize>(kernel: &[[i32; N]; N]) -> [[u32; 3]; N] {
+    let pairs = dct_pairs(N);
+    let mut weights = [[0; 3]; N];
+    let mut r = 0;
+    while r < N {
+        let mut i = 0;
+        while i < 3 {
+            let (a, b) = pairs[low_indices(N)[i]];
+            weights[r][i] = pack(kernel[a as usize][r], kernel[b as usize][r]);
+            i += 1;
+        }
+        r += 1;
+    }
+    weights
+}
+
+pub(super) static LOW8: [[u32; 3]; 8] = low_pairs(&DCT_KERNEL8);
+pub(super) static LOW16: [[u32; 3]; 16] = low_pairs(&DCT_KERNEL16);
+pub(super) static LOW32: [[u32; 3]; 32] = low_pairs(&DCT_KERNEL32);
+
 pub(super) static DCT_PAIRS: [[(u8, u8); 16]; 4] =
     [dct_pairs(4), dct_pairs(8), dct_pairs(16), dct_pairs(32)];
 

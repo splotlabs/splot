@@ -8,7 +8,7 @@ use fearless_simd::{
     u32x8, u64x2,
 };
 use splot_core::simd::SimdBackend;
-use splot_tables::tables::transform_1d::{DCT_KERNEL8, DCT_KERNEL16, DCT_KERNEL32};
+use splot_tables::tables::transform_1d::{DCT_KERNEL4, DCT_KERNEL8, DCT_KERNEL16, DCT_KERNEL32};
 
 use crate::dequant_process::{dequant_coefficient, dequant_lanes};
 use crate::inverse_transform::{InverseTransform1dType, Kernel1d, select_kernel};
@@ -811,7 +811,7 @@ const fn dct_symmetric<const N: usize>(kernel: &[[i32; N]; N]) -> bool {
         let mut i = 0;
         while i < N {
             let sign = if j % 2 == 0 { 1 } else { -1 };
-            if kernel[j][N - 1 - i] != sign * kernel[j][i] {
+            if kernel[0][i] != kernel[0][0] || kernel[j][N - 1 - i] != sign * kernel[j][i] {
                 return false;
             }
             i += 1;
@@ -822,7 +822,10 @@ const fn dct_symmetric<const N: usize>(kernel: &[[i32; N]; N]) -> bool {
 }
 
 const _: () = assert!(
-    dct_symmetric(&DCT_KERNEL8) && dct_symmetric(&DCT_KERNEL16) && dct_symmetric(&DCT_KERNEL32)
+    dct_symmetric(&DCT_KERNEL4)
+        && dct_symmetric(&DCT_KERNEL8)
+        && dct_symmetric(&DCT_KERNEL16)
+        && dct_symmetric(&DCT_KERNEL32)
 );
 
 pub(super) fn run<const RESIDUAL: bool>(
@@ -900,6 +903,40 @@ fn transform<S: Simd, const RESIDUAL: bool>(
         let written = coded * if RESIDUAL { 2 } else { 1 };
         for words in out.as_chunks_mut::<4>().0.iter_mut().skip(written) {
             *words = [0; 4];
+        }
+        return;
+    }
+    if pass.w >= 8
+        && (1..=2).contains(&rows.coded)
+        && let Some((kernel, true)) = col
+    {
+        let (dc, ac): (i32, &[i32]) = match kernel {
+            Kernel1d::N4(k) => (k[0][0], &k[1]),
+            Kernel1d::N8(k, _) => (k[0][0], &k[1]),
+            Kernel1d::N16(k, _) => (k[0][0], &k[1]),
+            Kernel1d::N32(k) => (k[0][0], &k[1]),
+        };
+        let chunks = pass.w / 8;
+        let input = scratch.as_chunks::<8>().0;
+        for c in 0..chunks {
+            let even = i32x8::load_array_ref(simd, &input[c]) * dc;
+            let odd = if rows.coded == 2 {
+                i32x8::load_array_ref(simd, &input[chunks + c])
+            } else {
+                i32x8::splat(simd, 0)
+            };
+            for (r, &weight) in ac.iter().take(pass.h / 2).enumerate() {
+                let v = odd * weight;
+                for (y, sum) in [(r, even + v), (pass.h - 1 - r, even - v)] {
+                    put_out::<_, RESIDUAL>(
+                        simd,
+                        out,
+                        y * chunks + c,
+                        round_lanes(sum, pass.shift),
+                        pass.bound,
+                    );
+                }
+            }
         }
         return;
     }
