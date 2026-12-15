@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.9.0](https://github.com/splotlabs/splot/compare/v0.8.0...v0.9.0) - 2026-12-15
+
+### Added
+
+- *(validate)* simulate bounded AV2 smoothing buffer schedules ([#2427](https://github.com/splotlabs/splot/pull/2427))
+
+### Other
+
+- *(decode)* consolidate test pyramid and cross-crate de-bloat (Pass 3 Phase 6) ([#2420](https://github.com/splotlabs/splot/pull/2420))
+- *(ci)* add nested AGENTS.md guides and mechanical anti-slop gates ([#2426](https://github.com/splotlabs/splot/pull/2426))
+- *(decode)* reuse TIP row masks for prediction and temporal motion ([#2428](https://github.com/splotlabs/splot/pull/2428))
+
 ## [0.8.0](https://github.com/splotlabs/splot/compare/v0.7.0...v0.8.0) - 2026-12-15
 
 ### Added
