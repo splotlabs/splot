@@ -962,21 +962,25 @@ fn row_dispatch<S: Simd>(simd: S, row: Pass1d, w: usize, rows: Rows<'_>, out: &m
     match row {
         None => row_pass_identity(simd, w, rows, out),
         Some((Kernel1d::N4(k), _)) => row_pass_4(simd, k, rows, out),
-        Some((Kernel1d::N8(k, true), _)) => row_pass::<_, 8, false, true>(simd, k, rows, out),
+        Some((Kernel1d::N8(k, true), _)) => {
+            row_pass::<_, i32x4<S>, 8, false, true>(simd, k, rows, out);
+        }
         Some((Kernel1d::N8(k, false), true)) => {
-            row_pass::<_, 8, true, false>(simd, k, rows, out);
+            row_pass::<_, i32x4<S>, 8, true, false>(simd, k, rows, out);
         }
         Some((Kernel1d::N8(k, false), false)) => {
-            row_pass::<_, 8, false, false>(simd, k, rows, out);
+            row_pass::<_, i32x4<S>, 8, false, false>(simd, k, rows, out);
         }
-        Some((Kernel1d::N16(k, true), _)) => row_pass::<_, 16, false, true>(simd, k, rows, out),
+        Some((Kernel1d::N16(k, true), _)) => {
+            row_pass::<_, i32x4<S>, 16, false, true>(simd, k, rows, out);
+        }
         Some((Kernel1d::N16(k, false), true)) => {
-            row_pass::<_, 16, true, false>(simd, k, rows, out);
+            row_pass::<_, i32x4<S>, 16, true, false>(simd, k, rows, out);
         }
         Some((Kernel1d::N16(k, false), false)) => {
-            row_pass::<_, 16, false, false>(simd, k, rows, out);
+            row_pass::<_, i32x4<S>, 16, false, false>(simd, k, rows, out);
         }
-        Some((Kernel1d::N32(k), _)) => row_pass::<_, 32, true, false>(simd, k, rows, out),
+        Some((Kernel1d::N32(k), _)) => row_pass::<_, i32x8<S>, 32, true, false>(simd, k, rows, out),
     }
 }
 
@@ -1077,10 +1081,10 @@ fn row_input<S: Simd>(v: i32x8<S>, rescale: bool, bound: i32) -> i32x8<S> {
 }
 
 #[inline]
-fn clip_round<S: Simd>(sum: i32x8<S>, shift: u32, bound: i32) -> i32x8<S> {
+fn clip_round<S: Simd, V: Lanes<S>>(sum: V, shift: u32, bound: i32) -> V {
     round_lanes(sum, shift)
-        .max(i32x8::splat(sum.simd, -bound))
-        .min(i32x8::splat(sum.simd, bound - 1))
+        .max(V::splat(sum.token(), -bound))
+        .min(V::splat(sum.token(), bound - 1))
 }
 
 #[inline]
@@ -1109,21 +1113,16 @@ impl Rows<'_> {
     }
 }
 
-#[inline]
-fn any<S: Simd>(simd: S, v: i32x4<S>) -> bool {
-    simd.any_true_mask32x4(v.simd_ne(i32x4::splat(simd, 0)))
-}
-
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn row_pass<S: Simd, const N: usize, const SPLIT: bool, const REV: bool>(
+fn row_pass<S: Simd, V: Lanes<S>, const N: usize, const SPLIT: bool, const REV: bool>(
     simd: S,
     kernel: &[[i32; N]; N],
     rows: Rows<'_>,
     out: &mut [i32],
 ) {
     let zero = i32x4::splat(simd, 0);
-    let step = if N >= 32 { 1 } else { 32 / N };
+    let step = 32 / N;
     for r0 in (0..rows.coded).step_by(step) {
         let mut x = [[zero; 8]; 4];
         for (r, x) in (r0..).zip(&mut x).take(step) {
@@ -1133,15 +1132,17 @@ fn row_pass<S: Simd, const N: usize, const SPLIT: bool, const REV: bool>(
                 (pair[0], pair[1]) = simd.split_i32x8(v);
             }
         }
-        let mut sums = [[[zero; 8]; 2]; 4];
+        let chunks = N / V::LEN;
+        let mut sums = [[[V::splat(simd, 0); 4]; 2]; 4];
         for (g, k) in kernel.as_chunks::<4>().0.iter().enumerate() {
-            if 4 * g >= rows.in_w || (N >= 32 && !any(simd, x[0][g])) {
+            if 4 * g >= rows.in_w || (N >= 32 && !simd.any_true_mask32x4(x[0][g].simd_ne(zero))) {
                 continue;
             }
             for (lane, k) in k.iter().enumerate() {
-                let (parity, len) = if SPLIT { (lane % 2, N / 8) } else { (0, N / 4) };
-                for (v, k) in k.as_chunks::<4>().0.iter().take(len).enumerate() {
-                    let k = i32x4::from_slice(simd, k);
+                let parity = if SPLIT { lane % 2 } else { 0 };
+                let len = if SPLIT { chunks / 2 } else { chunks };
+                for (v, k) in k.chunks_exact(V::LEN).take(len).enumerate() {
+                    let k = V::from_slice(simd, k);
                     for (sums, x) in sums.iter_mut().zip(&x).take(step) {
                         sums[parity][v] += k * x[g][lane];
                     }
@@ -1149,22 +1150,19 @@ fn row_pass<S: Simd, const N: usize, const SPLIT: bool, const REV: bool>(
             }
         }
         for (r, [first, second]) in (r0..rows.coded).zip(sums).take(step) {
-            let mut y = [zero; 8];
-            for (i, y) in y.iter_mut().enumerate().take(N / 4) {
-                *y = if SPLIT && i < N / 8 {
+            for i in 0..chunks {
+                let v = if SPLIT && i < chunks / 2 {
                     first[i] + second[i]
                 } else if SPLIT {
-                    let i = N / 4 - 1 - i;
+                    let i = chunks - 1 - i;
                     (first[i] - second[i]).reverse()
                 } else if REV {
-                    first[N / 4 - 1 - i].reverse()
+                    first[chunks - 1 - i].reverse()
                 } else {
                     first[i]
                 };
-            }
-            for (j, y) in y.as_chunks::<2>().0.iter().take(N / 8).enumerate() {
-                let v = clip_round(simd.combine_i32x4(y[0], y[1]), rows.shift, rows.bound);
-                put(out, r * N / 8 + j, v);
+                let start = r * N + i * V::LEN;
+                clip_round(v, rows.shift, rows.bound).store_slice(&mut out[start..start + V::LEN]);
             }
         }
     }
