@@ -668,7 +668,10 @@ inter_fns! {
             let block_qindex = segment_block_qindex(sequence, core, usize::from(segment_id), delta_q_state.qindex_u32());
             if let Some(info) = pending_intrabc {
                 let segment_lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id));
-                let residual = read_inter_residual(work_unit, symbols, coeff_ctx, luma_tx_types, residual_blocks, residual_arena, sequence, core, frontier, n4w, n4h, params.mi_rows, params.mi_cols, intrabc_skip, segment_lossless, tile_offset)?;
+                let residual = InterResidualReader {
+                    work_unit, symbols, coeff_ctx, luma_tx_types, blocks: residual_blocks, arena: residual_arena, core, frontier,
+                    frame_mi: (params.mi_rows, params.mi_cols), chroma: sequence.general.chroma_format_idc, segment_lossless, tile_offset,
+                }.read(intrabc_skip)?;
                 filter_records.record_inter_leaf(frontier, residual.as_ref(), None, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
                 mv_grid.record_flags(mi_row, mi_col, n4w, n4h, non_inter_flag_syntax(Some((intrabc_skip, info.morph_pred())), params.frame_mv_precision()));
                 *sb_has_intrabc = true;
@@ -831,7 +834,10 @@ inter_fns! {
     ) -> Result<u32> => {
         let InterLeafSink { sequence, core, params, tile_offset, ref mut coeff_ctx, ref mut luma_tx_types, ref mut residual_blocks, ref mut residual_arena, ref mut mv_grid, ref mut filter_records, ref mut slots, sb_has_intrabc: _ } = *sink;
         let segment_lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id));
-        let residual = read_inter_residual(work_unit, symbols, coeff_ctx, luma_tx_types, residual_blocks, residual_arena, sequence, core, frontier, n4w, n4h, params.mi_rows, params.mi_cols, skip != 0, segment_lossless, tile_offset)?;
+        let residual = InterResidualReader {
+            work_unit, symbols, coeff_ctx, luma_tx_types, blocks: residual_blocks, arena: residual_arena, core, frontier,
+            frame_mi: (params.mi_rows, params.mi_cols), chroma: sequence.general.chroma_format_idc, segment_lossless, tile_offset,
+        }.read(skip != 0)?;
         filter_records.record_inter_leaf(frontier, residual.as_ref(), sub_pu_size, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
         let flags = syntax.flag_syntax(block.ref_frame0);
         block.residual = residual;
@@ -963,7 +969,7 @@ pub(crate) use tip::{TipOutputStages, TipSpares, deblock_output as deblock_tip_o
 
 use self::interintra::predict_interintra_planes;
 use self::prediction::placed_inter_block_at;
-use self::residual::{InterLumaTxTypeMap, read_inter_residual};
+use self::residual::{InterLumaTxTypeMap, InterResidualReader};
 use self::resolve::{
     CompoundJointMvProjection, CompoundMotionSyntax, InterBlockSyntax, InterMotionSyntax,
     MvResolutionState, PendingIntrabcBlock, SingleMotionSyntax, WarpDeltaSyntax, WarpModelSource,

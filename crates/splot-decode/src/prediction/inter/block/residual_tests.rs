@@ -105,48 +105,48 @@ test_fns! {
         let size_group = usize::try_from(splot_core::tables::conversion::SIZE_GROUP[BLOCK_16X8]).unwrap();
         let payload = encode_symbol_sequence(&[(TileCdfSelector::LosslessTxSize { size_group, is_inter: 1 }, 1)]);
         let (mut wu, mut sym) = (make_test_work_unit(&payload, CdfUpdateMode::Disabled), sym_dec(&payload));
-        assert_eq!(inter_residual_tx_size(&mut wu, &mut sym, BlockSize::new(BLOCK_16X8).unwrap(), true, offset).unwrap(), tx_size_for(16, 8));
+        let (sequence, core, _) = super::super::super::tests::parse_inter_core_for_validation(FIXTURE).unwrap();
+        macro_rules! reader {
+            ($wu:ident, $sym:ident, $ctx:ident, $map:expr, $blocks:ident, $arena:ident, $frontier:ident, $mi:expr, $lossless:expr) => {
+                InterResidualReader {
+                    work_unit: &mut $wu, symbols: &mut $sym, coeff_ctx: &mut $ctx, luma_tx_types: &mut $map, blocks: &mut $blocks, arena: &mut $arena,
+                    core: &core, frontier: &$frontier, frame_mi: $mi, chroma: sequence.general.chroma_format_idc, segment_lossless: Some($lossless), tile_offset: offset,
+                }
+            };
+        }
+        let mut coeff_ctx = TileCoeffContextState::new_for_tile_chroma(0..16, 0..16, ChromaFormatIdc::Yuv420).unwrap();
+        let (mut blocks, mut arena) = (Vec::new(), vec![7; 3]);
+        let frontier = DecodeBlockFrontier::shared_leaf(0, 0, BlockSize::new(BLOCK_16X8).unwrap());
+        assert_eq!(reader!(wu, sym, coeff_ctx, InterLumaTxTypeMap::default(), blocks, arena, frontier, (16, 16), true).read_tx_size(true).unwrap(), tx_size_for(16, 8));
         assert_eq!(sym.symbol_count(), 1);
 
         for (edge_payload, expect_eob_zero) in [(&[0xffu8; 16][..], true), (&[][..], false)] {
             let frontier = DecodeBlockFrontier::shared_leaf(12, 16, BlockSize::new(BLOCK_16X16).unwrap());
             let (mut wu, mut sym) = (make_test_work_unit(edge_payload, CdfUpdateMode::Disabled), sym_dec(edge_payload));
             let mut coeff_ctx = TileCoeffContextState::new_for_tile_chroma(0..14, 0..18, ChromaFormatIdc::Yuv420).unwrap();
-            let mut blocks = Vec::new();
-            read_inter_residual_chroma_group(
-                &mut wu, &mut sym, &mut coeff_ctx, &mut blocks, &mut Vec::new(),
-                &InterLumaTxTypeMap::new(12, 16, 4, 4).unwrap(), &frontier, frontier.b_size,
-                true, true, 0, 0, Some((14, 18)), Some(TX_4X4), Some(true), false, offset,
-            ).unwrap();
+            let (mut blocks, mut arena) = (Vec::new(), Vec::new());
+            reader!(wu, sym, coeff_ctx, InterLumaTxTypeMap::new(12, 16, 4, 4).unwrap(), blocks, arena, frontier, (14, 18), true)
+                .read_chroma_group(frontier.b_size, (0, 0), Some(TX_4X4)).unwrap();
             assert_eq!(blocks.iter().map(|b| (b.plane, b.x, b.y)).collect::<Vec<_>>(), [(ReconPlaneId::U, 32, 24), (ReconPlaneId::V, 32, 24)]);
             if expect_eob_zero { assert!(blocks.iter().all(|b| b.coeffs.eob == 0)); }
         }
 
         let bad = [0x12, 0x02, 0x00, 0x00, 0x52, 0xb1, 0xc4, 0x0c];
-        let (sequence, core, _) = super::super::super::tests::parse_inter_core_for_validation(FIXTURE).unwrap();
         let frontier = DecodeBlockFrontier::shared_leaf(0, 0, BlockSize::new(BLOCK_16X16).unwrap());
         let (mut wu, mut sym) = (make_test_work_unit(&bad, CdfUpdateMode::Disabled), sym_dec(&bad));
-        let mut coeff_ctx = TileCoeffContextState::new_for_tile_chroma(0..16, 0..16, ChromaFormatIdc::Yuv420).unwrap();
-        let (mut blocks, mut arena) = (Vec::new(), vec![7; 3]);
         let mut skip_ctx = coeff_ctx.clone();
         for plane in 0..3 {
             let lines = skip_ctx.block_lines(plane, [0, 0, 5, 5]).unwrap();
             skip_ctx.commit_block(&lines, 4, 2);
         }
-        assert!(read_inter_residual(
-            &mut wu, &mut sym, &mut skip_ctx, &mut InterLumaTxTypeMap::default(), &mut blocks, &mut arena,
-            &sequence, &core, &frontier, 4, 4, 16, 16, true, Some(false), offset,
-        ).unwrap().is_none());
+        assert!(reader!(wu, sym, skip_ctx, InterLumaTxTypeMap::default(), blocks, arena, frontier, (16, 16), false).read(true).unwrap().is_none());
         assert_eq!(sym.symbol_count(), 0);
         assert!(blocks.is_empty() && arena == [7; 3]);
         for (plane, expected) in [(0, [0, 0, 0, 0, 4]), (1, [0, 0, 4, 4, 4]), (2, [0, 0, 4, 4, 4])] {
             assert_eq!(skip_ctx.above_level(plane).unwrap()[..5], expected);
             assert_eq!(skip_ctx.left_level(plane).unwrap()[..5], expected);
         }
-        assert!(read_inter_residual(
-            &mut wu, &mut sym, &mut coeff_ctx, &mut InterLumaTxTypeMap::default(), &mut blocks, &mut arena,
-            &sequence, &core, &frontier, 4, 4, 16, 16, false, Some(false), offset,
-        ).is_err());
+        assert!(reader!(wu, sym, coeff_ctx, InterLumaTxTypeMap::default(), blocks, arena, frontier, (16, 16), false).read(false).is_err());
         assert!(blocks.is_empty() && arena == [7; 3]);
     }
 }
