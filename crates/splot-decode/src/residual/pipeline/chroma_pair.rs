@@ -7,7 +7,7 @@ use splot_recon::{CurrentFrameSurface, IntraRectBlockSize, PlaneId, ReconSample}
 
 use crate::bitstream::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, LumaCoeffBlock, TileBlockDecodedState,
-    add_cctx_pair_residual_in_place_with, is_cctx_geometry_allowed, with_residual_scratch,
+    add_cctx_pair_residual_in_place_with, is_cctx_geometry_allowed,
 };
 use crate::prediction::chroma::cfl::reconstruct_general_intra_chroma_cfl_pair_into;
 use crate::tile::block_context::FrameTileCtx;
@@ -60,6 +60,6 @@ cp_fns! {
             plane.reconstruct(ctx, block_decoded, CoeffBlock::new(&empty, &[])?, None)?;
         }
         let size = IntraRectBlockSize::new(u8::try_from(u_plane.tx.width_log2()).unwrap_or(u8::MAX), u8::try_from(u_plane.tx.height_log2()).unwrap_or(u8::MAX))?;
-        with_residual_scratch(|scratch| add_cctx_pair_residual_in_place_with(ctx.backend, &mut CurrentFrameSurface::Frame(ctx.workspace), scratch, [u_coeffs, v_coeffs], (u_plane.x as usize, u_plane.y as usize, size), ctx.qindex, cctx_type, false, ctx.frame.bit_depth()))
+        add_cctx_pair_residual_in_place_with(ctx.backend, &mut CurrentFrameSurface::Frame(ctx.workspace), &mut ctx.scratch.residual, [u_coeffs, v_coeffs], (u_plane.x as usize, u_plane.y as usize, size), ctx.qindex, cctx_type, false, ctx.frame.bit_depth())
     };
 }

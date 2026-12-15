@@ -13,7 +13,7 @@ use crate::bitstream::tile_payload::{
     CoeffBlock, DecodeTileWorkUnit, GeneralIntraResidualError, LumaCoeffBlock,
     LumaTransformPartitionContext, LumaTransformTypeContext, LumaTxPartition, PlaneCoeffBlock,
     PositionedLumaCoeffBlock, TileBlockDecodedState, TileCoeffContextState,
-    TransformToolResidualPolicy, current_segment_lossless, decode_general_intra_plane_coeffs,
+    TransformToolResidualPolicy, decode_general_intra_plane_coeffs,
     luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
     luma_transform_records_for_partition, read_intra_luma_tx_partition,
 };
@@ -82,10 +82,11 @@ impl ResidualPlaneArena {
             symbols: &mut SymbolDecoder<'_>, coeff_ctx: &mut TileCoeffContextState, uv_mode: usize,
             luma_tx_type_ctx: LumaTransformTypeContext, luma_tx_part_ctx: Option<LumaTransformPartitionContext>,
             luma_palette_map: Option<NonZeroU32>, policy: TransformToolResidualPolicy,
+            segment_lossless: Option<bool>,
             deblock: &mut DeblockRecorder<'_>, coeffs_arena: &mut Vec<i32>,
         ) -> Result<ParsedGeneralIntraResidual, ResidualParseError> => {
             let start = u32::try_from(self.planes.len()).map_err(|_| ResidualPlanError::InvalidGeometry)?;
-            let (mut u_nonzero, segment_lossless) = (false, current_segment_lossless(work_unit));
+            let mut u_nonzero = false;
             let Self { planes, units, palette_maps, frame } = self;
             let mut env = ParseEnv { frame: *frame, work_unit, symbols, coeff_ctx, deblock, coeffs_arena, units, palette_maps };
             let mut parse = |plane: ResidualPlanePlan| -> Result<(), ResidualParseError> {

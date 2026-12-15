@@ -36,6 +36,7 @@ gen_structs! {
     pub struct GeneralIntraReconScratch[T: ReconSample] {
         intra_prediction: IntraPredictionScratch<T>, pub(crate) cfl_luma_ac: Vec<i16>,
         pub(crate) cfl_prediction: Vec<T>, pub(crate) mhccp_chroma: [Vec<u16>; 2],
+        pub(crate) residual: Box<tp::ResidualScratch>,
     }
 }
 
@@ -46,6 +47,7 @@ impl<T: ReconSample> Default for GeneralIntraReconScratch<T> {
             cfl_luma_ac: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
             cfl_prediction: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
             mhccp_chroma: core::array::from_fn(|_| Vec::with_capacity(MAX_INTRA_EDGE_SAMPLES)),
+            residual: tp::ResidualScratch::boxed(),
         };
     }
 }
@@ -84,8 +86,15 @@ impl GeneralIntraReconCommand {
         #[cfg(feature = "block-evidence")] pub(crate) const fn qindex(&self) -> u32 => self.qindex;
 
         #[expect(clippy::too_many_arguments)]
-        pub(crate) fn reconstruct[T: ReconSample](&self, be: splot_core::simd::SimdBackend, arena: &mut ResidualPlaneArena, coeffs_arena: &[i32], scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>, block_decoded: &mut tp::TileBlockDecodedState, tile_offset: ByteOffset) -> Result<()> => {
-            let _qm_seg = tp::FrameQmSegmentScope::install(usize::from(self.segment_id));
+        pub(crate) fn reconstruct[T: ReconSample](&self, be: splot_core::simd::SimdBackend, arena: &mut ResidualPlaneArena, coeffs_arena: &[i32], scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>, block_decoded: &mut tp::TileBlockDecodedState, using_qmatrix: bool, tile_offset: ByteOffset) -> Result<()> => {
+            let _qm_seg = if !using_qmatrix {
+                None
+            } else if scratch.residual.quantizer_cache_active() {
+                scratch.residual.set_segment_id(usize::from(self.segment_id));
+                None
+            } else {
+                Some(tp::FrameQmSegmentScope::install(usize::from(self.segment_id)))
+            };
             self.residual.reconstruct(be, arena, coeffs_arena, scratch, ws, block_decoded, self.qindex, self.intra_edge, self.luma_transform_type_context)
                 .map_err(|err| general_intra_residual_error(err, tile_offset))
         };
@@ -144,7 +153,6 @@ def_fns! {
         #[cfg(feature = "block-evidence")] evidence: Option<&BlockIntraEvidence<'_>>,
     ) -> Result<(GeneralIntraLeafMode, GeneralIntraReconCommand)> => {
         let edges = neighbours.edges;
-        let _qm_seg = tp::FrameQmSegmentScope::install(usize::from(leaf.segment_id));
         let (block_ctx, chroma_geom) = general_intra_block_ctx(frontier, leaf.arena.frame);
         let (n4w, n4h) = (block_ctx.block().width4(), block_ctx.block().height4());
         let intra_nb = edges.intra_neighbours(frontier.r, frontier.c, n4w, n4h);
@@ -290,10 +298,11 @@ def_fns! {
             chroma_subsampling: plane_subsampling(facts.block_ctx.chroma(), PlaneId::U),
             qindex: leaf.qindex as u16, lossless: facts.lossless,
         };
+        let segment_lossless = leaf.work_unit.coeff_frame_facts().lossless_for_segment(usize::from(leaf.segment_id));
         let residual = leaf.arena.parse(
             *facts.block_ctx, plan, leaf.work_unit, leaf.symbols, leaf.coeff_ctx,
             facts.uv_mode, facts.luma_tx_type, facts.luma_tx_part, facts.luma_palette_map,
-            leaf.policy, &mut deblock, leaf.coeffs_arena,
+            leaf.policy, segment_lossless, &mut deblock, leaf.coeffs_arena,
         ).map_err(|err| match err {
             ResidualParseError::Plan(err) => general_intra_residual_plan_error(err),
             ResidualParseError::Plane(err) => general_intra_residual_error(err, leaf.tile_offset),

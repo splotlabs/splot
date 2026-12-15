@@ -273,7 +273,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 let (Some(grid), Some(state), Some(tile)) = (grids.get_mut(row.tile), states.get_mut(row.tile), self.recon.geometry.tiles.get(row.tile)) else {
                     return Err(invalid_inter_tile_scheduling_state());
                 };
-                row.replay_flags(grid, frame_mv_precision(context.core)?)?;
+                row.replay_flags(grid, self.recon.params.frame_mv_precision)?;
                 state.resolve_unit(grid, &context, &temporal_view, row.superblocks.len(), row, tile.tile_offset)?;
                 resolve.pending_bounds.merge(row_gate.bounds_for_row(row));
                 resolve.next += 1;

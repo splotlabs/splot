@@ -164,9 +164,15 @@ pub_structs! {
         is_inter: bool, lossless: bool, fsc_mode: bool, eob: usize, cctx_allowed: bool,
         luma_transform_type_context: Option<LumaTransformTypeContext>,
     }
+    #[derive(Clone, Debug, Default)]
+    struct FrameQuantizerCache {
+        active: bool, deltas: QuantizerDeltas, qm: Option<QmFrameLevels>,
+        segment_id: usize, user_qm: Option<FrameUserQmLevels>, cache: [[u32; 3]; 3],
+    }
     pub struct ResidualScratch {
         dequant: [i32; MAX_ADJUSTED_COEFFS], dequant_pair: [i32; MAX_ADJUSTED_COEFFS],
         residual: [i32; MAX_ORIGINAL_SAMPLES], transform: splot_recon::InverseTransformAddScratch,
+        quantizers: FrameQuantizerCache,
     }
 }
 
@@ -276,10 +282,8 @@ impl Drop for FrameUserQmScope {
 
 crate_getters! {
     const fn plane_index(plane: PlaneId) -> usize => match plane { PlaneId::Y => 0, PlaneId::U => 1, PlaneId::V => 2 };
-    pub(crate) fn current_frame_qm_segment_id() -> usize => FRAME_QUANTIZER_TLS.with(|tls| tls.segment_id.get());
-    pub(crate) fn current_segment_lossless(wu: &DecodeTileWorkUnit) -> Option<bool> => wu.coeff_frame_facts().lossless_for_segment(current_frame_qm_segment_id());
     #[cfg(feature = "block-evidence")]
-    pub fn evidence_dequant_params(qindex: u32, plane: PlaneId, (w, h): (usize, usize), tx: usize, use_tcq: bool, bd: BitDepth) -> Res<DequantBlockParams> => reconstruct::reconstruct_block_setup((w * h, qindex, plane, bd), (w.ilog2(), h.ilog2(), tx), (use_tcq, false, false, None)).map(|s| s.params);
+    pub fn evidence_dequant_params(qindex: u32, plane: PlaneId, (w, h): (usize, usize), tx: usize, use_tcq: bool, bd: BitDepth) -> Res<DequantBlockParams> => reconstruct::reconstruct_block_setup(None, (w * h, qindex, plane, bd), (w.ilog2(), h.ilog2(), tx), (use_tcq, false, false, None)).map(|s| s.params);
     pub fn luma_partition_record_fills_block(fills: bool, count: usize, rec: LumaTransformPartitionRecord, sx: usize, sy: usize) -> bool => fills && count == 1 && rec.x == sx && rec.y == sy;
     pub fn luma_transform_record_starts_in_frame(rec: &LumaTransformPartitionRecord, fw: usize, fh: usize) -> bool => rec.x < fw && rec.y < fh;
     pub fn luma_transform_records_for_partition(sx: usize, sy: usize, tx: usize, part: LumaTxPartition) -> Res<LumaTransformPartitionUnits> => LumaTransformPartitionUnits::new(sx & !(MI_SIZE - 1), sy & !(MI_SIZE - 1), tx, part);
@@ -309,24 +313,34 @@ crate_getters! {
 }
 
 #[inline]
-pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDepth) -> (u32, u32) {
-    let (key, index) = (
-        qindex.wrapping_add(1) & 0xFF_FFFF | u32::from(bit_depth.bits()) << 24,
-        plane_index(plane),
+fn cached_quantizer_lookup(
+    slot: &mut [u32; 3],
+    plane: PlaneId,
+    qindex: u32,
+    bit_depth: BitDepth,
+    deltas: impl FnOnce() -> QuantizerDeltas,
+) -> (u32, u32) {
+    let key = qindex.wrapping_add(1) & 0xFF_FFFF | u32::from(bit_depth.bits()) << 24;
+    if slot[0] == key && qindex < 0xFF_FFFF {
+        return (slot[1], slot[2]);
+    }
+    let deltas = deltas();
+    let (dc, ac) = (
+        dc_quantizer(plane, qindex, deltas, bit_depth),
+        ac_quantizer(plane, qindex, deltas, bit_depth),
     );
+    *slot = [key, dc, ac];
+    (dc, ac)
+}
+
+#[inline]
+pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDepth) -> (u32, u32) {
     FRAME_QUANTIZER_TLS.with(|tls| {
-        let slot = &tls.cache[index];
-        let [cached, dc, ac] = slot.get();
-        if cached == key && qindex < 0xFF_FFFF {
-            return (dc, ac);
-        }
-        let deltas = tls.deltas.get();
-        let (dc, ac) = (
-            dc_quantizer(plane, qindex, deltas, bit_depth),
-            ac_quantizer(plane, qindex, deltas, bit_depth),
-        );
-        slot.set([key, dc, ac]);
-        (dc, ac)
+        let cell = &tls.cache[plane_index(plane)];
+        let mut slot = cell.get();
+        let res = cached_quantizer_lookup(&mut slot, plane, qindex, bit_depth, || tls.deltas.get());
+        cell.set(slot);
+        res
     })
 }
 
@@ -343,23 +357,60 @@ impl FrameQuantizerSnapshot {
 }
 
 #[inline]
-fn block_qm_level(plane_id: PlaneId, tx: usize, tw: usize, th: usize) -> Option<(usize, usize)> {
-    FRAME_QUANTIZER_TLS.with(|tls| {
-        let levels = tls.qm.get()?;
-        if tx >= IDTX {
-            return None;
-        }
-        let pi = plane_index(plane_id);
-        let lvl = usize::from(if tw > 8 || th > 8 {
-            levels.levels_gt8[pi]
-        } else {
-            levels
-                .levels_le8
-                .get(tls.segment_id.get())
-                .map_or(NUM_CUSTOM_QMS as u8, |l| l[pi])
-        });
-        (lvl < NUM_CUSTOM_QMS).then_some((lvl, pi))
+fn select_qm_level(
+    levels: QmFrameLevels,
+    segment_id: usize,
+    plane_id: PlaneId,
+    tx: usize,
+    tw: usize,
+    th: usize,
+) -> Option<(usize, usize)> {
+    if tx >= IDTX {
+        return None;
+    }
+    let pi = plane_index(plane_id);
+    let lvl = usize::from(if tw > 8 || th > 8 {
+        levels.levels_gt8[pi]
+    } else {
+        levels
+            .levels_le8
+            .get(segment_id)
+            .map_or(NUM_CUSTOM_QMS as u8, |l| l[pi])
+    });
+    (lvl < NUM_CUSTOM_QMS).then_some((lvl, pi))
+}
+
+#[inline]
+fn build_qm_dequant(
+    seg_level: usize,
+    pi: usize,
+    tw: usize,
+    th: usize,
+    lw: u32,
+    lh: u32,
+    user_qm: Option<&FrameUserQmLevels>,
+) -> Option<QmDequant> {
+    let qm_offset = usize::try_from(*QM_OFFSET.get(tx_size_index(lw, lh).ok()?)?).ok()?;
+    let transform = match tw.cmp(&th) {
+        Ordering::Less => 2,
+        Ordering::Greater => 1,
+        Ordering::Equal => 0,
+    };
+    let user = (tw <= 8 && th <= 8)
+        .then(|| user_qm?[seg_level].as_ref()?.transforms[transform][pi].clone())
+        .flatten();
+    Some(QmDequant {
+        seg_level,
+        plane_is_chroma: pi != 0,
+        qm_offset,
+        user,
     })
+}
+
+#[inline]
+fn block_qm_level(plane_id: PlaneId, tx: usize, tw: usize, th: usize) -> Option<(usize, usize)> {
+    FRAME_QUANTIZER_TLS
+        .with(|tls| select_qm_level(tls.qm.get()?, tls.segment_id.get(), plane_id, tx, tw, th))
 }
 
 #[inline]
@@ -372,25 +423,41 @@ fn resolve_block_qm(
     lh: u32,
 ) -> Option<QmDequant> {
     let (seg_level, pi) = block_qm_level(plane_id, tx, tw, th)?;
-    let qm_offset = usize::try_from(*QM_OFFSET.get(tx_size_index(lw, lh).ok()?)?).ok()?;
-    let transform = match tw.cmp(&th) {
-        Ordering::Less => 2,
-        Ordering::Greater => 1,
-        Ordering::Equal => 0,
-    };
-    let user = (tw <= 8 && th <= 8)
-        .then(|| {
-            FRAME_USER_QM.with(|c| {
-                c.borrow().as_ref()?[seg_level].as_ref()?.transforms[transform][pi].clone()
-            })
-        })
-        .flatten();
-    Some(QmDequant {
-        seg_level,
-        plane_is_chroma: pi != 0,
-        qm_offset,
-        user,
-    })
+    if tw <= 8 && th <= 8 {
+        FRAME_USER_QM.with(|c| build_qm_dequant(seg_level, pi, tw, th, lw, lh, c.borrow().as_ref()))
+    } else {
+        build_qm_dequant(seg_level, pi, tw, th, lw, lh, None)
+    }
+}
+
+impl ResidualScratch {
+    crate_getters! {
+        pub(crate) fn boxed() -> Box<Self> => Box::new(Self {
+            dequant: [0; MAX_ADJUSTED_COEFFS], dequant_pair: [0; MAX_ADJUSTED_COEFFS],
+            residual: [0; MAX_ORIGINAL_SAMPLES], transform: [[0; MAX_ADJUSTED_COEFFS]; 2],
+            quantizers: FrameQuantizerCache::default(),
+        });
+        pub(crate) fn quantizer_cache_active(&self) -> bool => self.quantizers.active;
+        pub(crate) fn set_segment_id(&mut self, segment_id: usize) { self.quantizers.segment_id = segment_id; }
+        pub(crate) fn sync_from_tls(&mut self) {
+            let (deltas, qm) = FRAME_QUANTIZER_TLS.with(|t| (t.deltas.get(), t.qm.get()));
+            let user_qm = qm.is_some().then(|| FRAME_USER_QM.with(|c| c.borrow().clone())).flatten();
+            self.quantizers = FrameQuantizerCache { active: true, deltas, qm, segment_id: 0, user_qm, cache: [[0; 3]; 3] };
+        }
+        pub(super) fn quantizers(&mut self, plane: PlaneId, qindex: u32, bit_depth: BitDepth) -> (u32, u32) {
+            if !self.quantizers.active { return current_quantizers(plane, qindex, bit_depth); }
+            let deltas = self.quantizers.deltas;
+            cached_quantizer_lookup(&mut self.quantizers.cache[plane_index(plane)], plane, qindex, bit_depth, || deltas)
+        }
+        pub(super) fn block_qm_level(&self, plane_id: PlaneId, tx: usize, tw: usize, th: usize) -> Option<(usize, usize)> =>
+            if !self.quantizers.active { block_qm_level(plane_id, tx, tw, th) }
+            else { select_qm_level(self.quantizers.qm?, self.quantizers.segment_id, plane_id, tx, tw, th) };
+        pub(super) fn resolve_block_qm(&self, plane_id: PlaneId, tx: usize, tw: usize, th: usize, lw: u32, lh: u32) -> Option<QmDequant> {
+            if !self.quantizers.active { return resolve_block_qm(plane_id, tx, tw, th, lw, lh); }
+            let (seg_level, pi) = self.block_qm_level(plane_id, tx, tw, th)?;
+            build_qm_dequant(seg_level, pi, tw, th, lw, lh, self.quantizers.user_qm.as_ref())
+        }
+    }
 }
 
 impl LumaTxPartition {
@@ -1374,14 +1441,7 @@ pub fn transform_set_from_flags(
 
 pub(crate) fn with_residual_scratch<R>(f: impl FnOnce(&mut ResidualScratch) -> R) -> R {
     RESIDUAL_SCRATCH.with(|cell| {
-        let mut sc = cell.take().unwrap_or_else(|| {
-            Box::new(ResidualScratch {
-                dequant: [0; MAX_ADJUSTED_COEFFS],
-                dequant_pair: [0; MAX_ADJUSTED_COEFFS],
-                residual: [0; MAX_ORIGINAL_SAMPLES],
-                transform: [[0; MAX_ADJUSTED_COEFFS]; 2],
-            })
-        });
+        let mut sc = cell.take().unwrap_or_else(ResidualScratch::boxed);
         let res = f(&mut sc);
         cell.set(Some(sc));
         res
@@ -1424,6 +1484,7 @@ pub fn block_recon_params(
         FrameQmSegmentScope::install(seg_id),
     );
     let setup = reconstruct::reconstruct_block_setup(
+        None,
         ((1usize << lw) << lh, qindex, plane_id, bit_depth),
         (lw, lh, tx),
         (use_tcq, use_ddt, false, None),

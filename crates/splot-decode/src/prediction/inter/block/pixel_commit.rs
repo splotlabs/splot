@@ -20,6 +20,7 @@ inter_fns! {
         shared: &deferred_recon::ReconShared<'_, T>,
     ) -> Result<()> => {
         if row.ordinal != *expected_ordinal { return Err(super::tile::invalid_inter_tile_scheduling_state()); }
+        let motion_owed = motion_owed && shared.record_motion;
         let mut has_intra = false;
         let result = (|| {
             *expected_ordinal = expected_ordinal.saturating_add(1);
@@ -46,9 +47,9 @@ inter_fns! {
                                     crate::pipeline::general_intra::swap_general_intra_scratch(scratch.general_intra_mut(), workspace);
                                     has_intra = true;
                                 }
-                                cmd.reconstruct(backend, residual_planes, residual_coeffs, scratch.general_intra_mut(), workspace, block_decoded, shared.tile_offset)
+                                cmd.reconstruct(backend, residual_planes, residual_coeffs, scratch.general_intra_mut(), workspace, block_decoded, shared.using_qmatrix, shared.tile_offset)
                             }
-                            (_, Some(LeafSlot::Intrabc(cmd))) => cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace),
+                            (_, Some(LeafSlot::Intrabc(cmd))) => cmd.reconstruct_with(backend, &mut scratch.general_intra_mut().residual, residual_blocks, residual_coeffs, workspace, shared.using_qmatrix),
                             (_, Some(LeafSlot::Inter(cmd))) => scratch.reconstruct(backend, cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared),
                             _ => Ok(()),
                         }?;
