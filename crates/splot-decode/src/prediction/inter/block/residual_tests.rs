@@ -116,7 +116,7 @@ test_fns! {
             read_inter_residual_chroma_group(
                 &mut wu, &mut sym, &mut coeff_ctx, &mut blocks, &mut Vec::new(),
                 &InterLumaTxTypeMap::new(12, 16, 4, 4).unwrap(), &frontier, frontier.b_size,
-                true, true, 0, 0, Some((14, 18)), Some(TX_4X4), Some(true), false, TransformToolResidualPolicy::default(), offset,
+                true, true, 0, 0, Some((14, 18)), Some(TX_4X4), Some(true), false, offset,
             ).unwrap();
             assert_eq!(blocks.iter().map(|b| (b.plane, b.x, b.y)).collect::<Vec<_>>(), [(ReconPlaneId::U, 32, 24), (ReconPlaneId::V, 32, 24)]);
             if expect_eob_zero { assert!(blocks.iter().all(|b| b.coeffs.eob == 0)); }
@@ -135,7 +135,7 @@ test_fns! {
         }
         assert!(read_inter_residual(
             &mut wu, &mut sym, &mut skip_ctx, &mut InterLumaTxTypeMap::default(), &mut blocks, &mut arena,
-            &sequence, &core, &frontier, 4, 4, 16, 16, true, Some(false), TransformToolResidualPolicy::default(), offset,
+            &sequence, &core, &frontier, 4, 4, 16, 16, true, Some(false), offset,
         ).unwrap().is_none());
         assert_eq!(sym.symbol_count(), 0);
         assert!(blocks.is_empty() && arena == [7; 3]);
@@ -145,7 +145,7 @@ test_fns! {
         }
         assert!(read_inter_residual(
             &mut wu, &mut sym, &mut coeff_ctx, &mut InterLumaTxTypeMap::default(), &mut blocks, &mut arena,
-            &sequence, &core, &frontier, 4, 4, 16, 16, false, Some(false), TransformToolResidualPolicy::default(), offset,
+            &sequence, &core, &frontier, 4, 4, 16, 16, false, Some(false), offset,
         ).is_err());
         assert!(blocks.is_empty() && arena == [7; 3]);
     }

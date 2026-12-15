@@ -125,6 +125,10 @@ impl TxShape {
         pub fn height4(self) -> usize => 1usize << (self.height_log2 - 2);
     }
     #[inline]
+    pub(crate) fn rect_size(self) -> splot_recon::Result<splot_recon::IntraRectBlockSize> {
+        splot_recon::IntraRectBlockSize::new(self.width_log2, self.height_log2)
+    }
+    #[inline]
     pub(crate) const fn subsampled(self, sub_x: u32, sub_y: u32) -> Self {
         let w = self.width_log2.saturating_sub(sub_x as u8);
         let h = self.height_log2.saturating_sub(sub_y as u8);

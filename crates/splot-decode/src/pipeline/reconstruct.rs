@@ -26,7 +26,7 @@ use crate::bitstream::tile_payload::{
     reconstruct_general_intra_coeff_block_rect_into_frame_with as recon_into_frame_with,
     reconstruct_general_intra_coeff_block_rect_with_prediction_into_with as recon_with_pred_with,
 };
-pub(crate) use crate::prediction::chroma::cfl::reconstruct_general_intra_chroma_cfl_block_into;
+pub(crate) use crate::prediction::chroma::cfl::reconstruct_general_intra_chroma_cfl_into;
 pub(crate) use directional::*;
 
 pub(super) type Res<T = ()> = core::result::Result<T, GeneralIntraResidualError>;

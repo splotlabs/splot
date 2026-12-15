@@ -71,7 +71,6 @@ inter_structs! {
         pub(super) mi_rows: usize, pub(super) mi_cols: usize, pub(super) sb_h4: usize,
         pub(super) max_drl_bits_minus_1: u32,
         pub(super) frame_interpolation_filter: FrameInterpolationFilter,
-        pub(super) residual_tool_policy: TransformToolResidualPolicy,
         pub(super) num_total_refs: usize, pub(super) reference_select: bool,
         pub(super) num_same_ref_compound: u8, pub(super) luma_use_tcq: bool,
         pub(super) residual_use_ddt: bool, pub(super) bit_depth: BitDepth,

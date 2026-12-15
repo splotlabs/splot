@@ -38,7 +38,7 @@ fn empty_coeffs() -> LumaCoeffBlock { LumaCoeffBlock::empty(0, false) }
 fn dc_uv() -> Rcp { Rcp::Mode(Scm::Dc, None) }
 fn collect_planes(block_ctx: BlockCtx, input: ResidualPlanInput) -> Result<Vec<ResidualPlanePlan>, ResidualPlanError> {
     let mut planes = Vec::new();
-    input.for_each_plane(block_ctx, &mut |p| { planes.push(p); Ok(()) })?;
+    input.for_each_plan(block_ctx, &mut |p| { planes.push(p); Ok(()) })?;
     Ok(planes)
 }
 fn plane_of(planes: &[ResidualPlanePlan], id: Pl) -> Option<ResidualPlanePlan> { planes.iter().find(|p| p.plane_id == id).copied() }
@@ -67,8 +67,8 @@ fn write_y(ws: &mut CurrentFrameWorkspace<u8>, x: usize, y: usize, lw: u8, lh: u
 #[test]
 fn plans_shapes_bounds_and_invariants() {
     for (w4, h4, bd, plane, exp) in [
-        (16, 16, B8, Pl::Y, (6, 6)), (16, 16, B10, Pl::U, (5, 5)), (16, 16, B8, Pl::V, (5, 5)),
-        (16, 8, B8, Pl::Y, (6, 5)), (16, 8, B10, Pl::U, (5, 4)), (16, 8, B8, Pl::V, (5, 4)),
+        (16, 16, B8, Pl::Y, (6, 6)), (16, 16, B10, Pl::U, (5, 5)),
+        (16, 8, B8, Pl::Y, (6, 5)), (16, 8, B10, Pl::U, (5, 4)),
     ] {
         let p = plane_of(&dc_planes(bctx(0, 0, w4, h4, bd), Some(dc_uv()), false, false), plane).unwrap();
         assert_eq!((p.tx.width_log2(), p.tx.height_log2()), exp);
@@ -76,25 +76,19 @@ fn plans_shapes_bounds_and_invariants() {
 
     let dc_uv_p = dc_planes(bctx(0, 0, 16, 16, B10), Some(dc_uv()), true, false);
     assert!(plane_of(&dc_uv_p, Pl::Y).unwrap().fsc_mode);
-    for id in [Pl::U, Pl::V] {
-        let p = plane_of(&dc_uv_p, id).unwrap();
-        assert_eq!(p.reconstruction, Rrp::Rect { use_tcq: false });
-        assert!(!p.fsc_mode && p.txb_skip_fsc_mode);
-    }
+    let p = plane_of(&dc_uv_p, Pl::U).unwrap();
+    assert_eq!(p.reconstruction, Rrp::Rect { use_tcq: false });
+    assert!(!p.fsc_mode && p.txb_skip_fsc_mode);
 
     let dpcm_uv = dc_planes(bctx(0, 0, 16, 16, B8), Some(Rcp::Mode(Scm::Vertical, Some(DpcmDirection::Vertical))), false, false);
-    for id in [Pl::U, Pl::V] {
-        assert_eq!(plane_of(&dpcm_uv, id).unwrap().reconstruction, Rrp::Chroma { mode: Scm::Vertical, dpcm: Some(DpcmDirection::Vertical) });
-    }
+    assert_eq!(plane_of(&dpcm_uv, Pl::U).unwrap().reconstruction, Rrp::Chroma { mode: Scm::Vertical, dpcm: Some(DpcmDirection::Vertical) });
 
     let cp = collect_planes(bctx(0, 6, 2, 2, B8), ResidualPlanInput::Chroma { chroma_plan: Rcp::Mode(Scm::Dc, None), lossless_luma_fsc: true }).unwrap();
-    for id in [Pl::U, Pl::V] {
-        let p = plane_of(&cp, id).unwrap();
-        assert!(!p.fsc_mode && !p.txb_skip_fsc_mode && p.reconstruction_tx_type == Some(IDTX as u8));
-        let mut coeffs = empty_coeffs();
-        p.apply_reconstruction_tx_type(&mut coeffs);
-        assert_eq!(coeffs.plane_tx_type(), IDTX);
-    }
+    let p = plane_of(&cp, Pl::U).unwrap();
+    assert!(cp.len() == 1 && !p.fsc_mode && !p.txb_skip_fsc_mode && p.reconstruction_tx_type == Some(IDTX as u8));
+    let mut coeffs = empty_coeffs();
+    p.apply_reconstruction_tx_type(&mut coeffs);
+    assert_eq!(coeffs.plane_tx_type(), IDTX);
 
     let large = dc_planes(bctx(0, 0, 32, 16, B10), None, false, false);
     assert_eq!(large.len(), 2);
@@ -115,13 +109,13 @@ fn plans_shapes_bounds_and_invariants() {
     }
     let dc_rect = || ResidualPlanInput::Rect { luma_plan: Rlp::Dc { use_tcq: false }, chroma_plan: Some(dc_uv()), luma_fsc_mode: false, luma_lossless_tx_size: None, lossless: false };
     let make = |w4, h4| collect_planes(ctx_full((0, 0, w4, h4), (w4, h4), B8, ChromaFormatIdc::Yuv444), dc_rect());
-    assert_eq!(make(64, 64).unwrap().len(), MAX_RESIDUAL_PLANES);
+    assert_eq!(make(64, 64).unwrap().len(), MAX_RESIDUAL_PLANES / 3 * 2);
     assert_eq!(make(65, 64), Err(ResidualPlanError::InvalidGeometry));
 
     let partial = collect_planes(BlockCtx::new(BlockRect::new(0, 0, 64, 64), TxShape::from_luma_4x4(64, 64).unwrap(), 66, 34, B8, ChromaFormatIdc::Yuv420), dc_rect()).unwrap();
     let luma: Vec<_> = partial.iter().filter(|p| p.plane_id == Pl::Y).collect();
     assert!(luma.len() == 12 && luma.iter().all(|p| p.y < 34 * 4));
-    assert_eq!(partial.iter().filter(|p| p.plane_id != Pl::Y).count(), 8);
+    assert_eq!(partial.iter().filter(|p| p.plane_id != Pl::Y).count(), 4);
 
     for (tx, (&wl, &hl)) in TX_WIDTH_LOG2.iter().zip(&TX_HEIGHT_LOG2).enumerate() {
         assert_eq!(splot_recon::tx_size_index(wl as u32, hl as u32), Ok(tx));
@@ -150,7 +144,7 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
     let coords = |ps: &[ResidualPlanePlan]| ps.iter().map(|p| (p.plane_id, p.x, p.y)).collect::<Vec<_>>();
     for (chroma, defer) in [(cfl, true), (dc_uv(), false)] {
         let planes = dc_planes(bc, Some(chroma), false, false);
-        assert_eq!(coords(&planes), [(Pl::Y, 0, 0), (Pl::U, 0, 0), (Pl::V, 0, 0), (Pl::Y, 64, 0)]);
+        assert_eq!(coords(&planes), [(Pl::Y, 0, 0), (Pl::U, 0, 0), (Pl::Y, 64, 0)]);
         assert!(planes.iter().filter(|p| p.plane_id != Pl::Y).all(|p| p.defer_reconstruction == defer));
         if defer {
             let u = plane_of(&planes, Pl::U).unwrap();
@@ -159,7 +153,7 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
     }
 
     let c444 = ctx_full((0, 0, 64, 64), (64, 64), B10, ChromaFormatIdc::Yuv444);
-    assert_eq!(dc_planes(c444, Some(cfl), false, false).iter().filter(|p| p.defer_reconstruction).count(), plan::MAX_DEFERRED_CHROMA_PLANES);
+    assert_eq!(dc_planes(c444, Some(cfl), false, false).iter().filter(|p| p.defer_reconstruction).count(), MAX_RESIDUAL_PLANES / 3);
 
     let cref1 = bctx(1, 11, 1, 1, B8).with_chroma_ref(BlockRect::new(0, 10, 2, 2), TxShape::from_luma_4x4(2, 2).unwrap());
     let u1 = plane_of(&dc_planes(cref1, Some(Rcp::Mode(Scm::Paeth, None)), false, false), Pl::U).unwrap();
@@ -170,10 +164,10 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
     assert_eq!((u2.x, u2.y, u2.tx.width4(), u2.tx.height4(), u2.txb_skip_fsc_mode), (32, 44, 2, 1, true));
 
     let p444 = dc_planes(ctx_full((0, 0, 32, 16), (32, 32), B8, ChromaFormatIdc::Yuv444), Some(dc_uv()), false, false);
-    assert_eq!(coords(&p444), [(Pl::Y, 0, 0), (Pl::U, 0, 0), (Pl::V, 0, 0), (Pl::Y, 64, 0), (Pl::U, 64, 0), (Pl::V, 64, 0)]);
+    assert_eq!(coords(&p444), [(Pl::Y, 0, 0), (Pl::U, 0, 0), (Pl::Y, 64, 0), (Pl::U, 64, 0)]);
 
     let p_ll = dc_planes(bctx(0, 0, 32, 16, B8), Some(Rcp::Mode(Scm::D45, None)), false, true);
-    assert_eq!(coords(&p_ll), [(Pl::Y, 0, 0), (Pl::U, 0, 0), (Pl::V, 0, 0), (Pl::Y, 64, 0), (Pl::U, 32, 0), (Pl::V, 32, 0)]);
+    assert_eq!(coords(&p_ll), [(Pl::Y, 0, 0), (Pl::U, 0, 0), (Pl::Y, 64, 0), (Pl::U, 32, 0)]);
 }
 
 #[test]
@@ -237,19 +231,18 @@ fn mrl_directional_and_palette_unit_replanning() {
 }
 
 #[test]
-fn lossless_u_handoff_publication_clipped_partition_and_tile_top_masking() {
+fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     let u_plane = plane_of(&dc_planes(bctx(0, 0, 4, 4, B8), Some(dc_uv()), false, true), Pl::U).unwrap();
-    let unit = |zero: bool| {
-        let mut coeffs = empty_coeffs();
-        if !zero { (coeffs.eob, coeffs.quant_len) = (1, 16); }
-        let block = PositionedLumaCoeffBlock { x: u_plane.x, y: u_plane.y, tx_size: u_plane.tx_size, middle: false, coeffs };
-        ParsedTransformUnit { block, palette_color_map: None }
-    };
-    let parsed_u = |r| ParsedResidualPlane { plane: u_plane, kind: ParsedResidualPlaneKind::Lossless(r) };
-    assert!(!parsed_u(1..3).u_nonzero(&[unit(true), unit(false), unit(true)]));
-    assert!(parsed_u(1..3).u_nonzero(&[unit(false), unit(true), unit(false)]));
-
     let y_plane = y_plane_of(bctx(0, 0, 16, 16, B8), Rlp::Dc { use_tcq: false });
+    let unit = |x| ParsedTransformUnit { block: pos_blk(x, 0, 0), palette_color_map: None };
+    let split = |plan: ResidualPlanePlan, count: u32| {
+        let units: Vec<_> = (0..count).map(unit).collect();
+        plan.units_by_plane(&units).map(|(id, units)| (id, units.iter().map(|u| u.block.x).collect::<Vec<_>>())).collect::<Vec<_>>()
+    };
+    assert_eq!(split(u_plane, 4), [(Pl::U, vec![0, 1]), (Pl::V, vec![2, 3])]);
+    assert_eq!(split(y_plane, 3), [(Pl::Y, vec![0, 1, 2])]);
+    assert!(split(u_plane, 0).is_empty());
+
     let mut bd = TileBlockDecodedState::new(3, 1, 1, 32, 32, 32).unwrap();
     bd.clear_superblock(0, 0);
     let later = bctx(16, 0, 16, 16, B8);
@@ -307,7 +300,7 @@ fn lossless_u_handoff_publication_clipped_partition_and_tile_top_masking() {
                 backend, frame: tc.frame(), scratch: &mut tscratch, workspace: &mut tws, qindex: 0,
                 intra_edge: plain_intra_edge(), luma_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0),
             };
-            pl.reconstruct(&mut step, &tbd, empty_coeffs().view(&[]), None)
+            pl.reconstruct(&mut step, &tbd, &[(Pl::Y, empty_coeffs().view(&[]))], None)
         }).unwrap();
         (0..8).flat_map(|r| (0..8).map(move |c| (r, c))).map(|(r, c)| tws.reconstructed_sample(Pl::Y, 8 + c, 8 + r).unwrap()).collect()
     };

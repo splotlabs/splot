@@ -112,8 +112,6 @@ pub type FrameUserQmLevels = Arc<[Option<FrameUserQmLevel>; NUM_CUSTOM_QMS]>;
 pub_structs! {
     #[derive(Clone, Debug)]
     pub struct FrameUserQmLevel { pub transforms: [[Option<QmUserPlane>; 3]; 3] }
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub struct TransformToolResidualPolicy { pub(crate) luma: Option<LumaTransformTypeContext> }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct IntraIstSyntax { pub sec_tx_type: u8, pub most_probable_stx_set: Option<u8> }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,7 +138,7 @@ pub_structs! {
         pub(crate) tx_fills_block: bool, pub(crate) eob_u_nonzero: bool, pub(crate) uv_mode: usize,
         pub(crate) angle_delta_uv: i32, pub(crate) chroma_inter_tx_type: usize,
         pub(crate) is_inter: bool, pub(crate) fsc_mode: bool, pub(crate) txb_skip_fsc_mode: bool,
-        pub(crate) cctx_allowed: bool, pub(crate) policy: TransformToolResidualPolicy,
+        pub(crate) cctx_allowed: bool, pub(crate) luma_context: Option<LumaTransformTypeContext>,
         pub(crate) segment_lossless: Option<bool>,
     }
     #[derive(Clone, Debug)]
@@ -865,7 +863,7 @@ fn decode_nonzero_plane_coeffs(
             fsc_mode: block.fsc_mode || (plane > 0 && block.txb_skip_fsc_mode),
             eob,
             cctx_allowed: block.cctx_allowed,
-            luma_transform_type_context: block.policy.luma,
+            luma_transform_type_context: block.luma_context,
         },
     )?;
     let use_fsc = facts.enable_fsc

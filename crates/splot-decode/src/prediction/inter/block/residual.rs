@@ -118,7 +118,7 @@ inter_fns! {
         luma_tx_types: &mut InterLumaTxTypeMap, blocks: &mut Vec<InterResidualBlock>, arena: &mut Vec<i32>,
         sequence: &SequenceHeader, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier,
         n4w: usize, n4h: usize, mi_rows: usize, mi_cols: usize, skip: bool, segment_lossless: Option<bool>,
-        residual_tool_policy: TransformToolResidualPolicy, tile_offset: ByteOffset,
+        tile_offset: ByteOffset,
     ) -> Result<Option<InterResidual>> => {
         if skip {
             reset_inter_skip_coeff_contexts(coeff_ctx, frontier, n4w, n4h, block_chroma_subsampling(sequence.general.chroma_format_idc))?;
@@ -147,9 +147,9 @@ inter_fns! {
                         for cx in sx0..(sx0 + 2).min(wc) {
                             let (lx, ly) = (frontier.c + (cx << 4), frontier.r + (cy << 4));
                             if ly >= mi_rows || lx >= mi_cols { continue; }
-                            read_inter_residual_luma_chunk(work_unit, symbols, coeff_ctx, blocks, arena, luma_tx_types, partition, luma_tx_size, frontier, lx, ly, n4w, n4h, (mi_rows, mi_cols), segment_lossless, residual_tool_policy, tile_offset)?;
+                            read_inter_residual_luma_chunk(work_unit, symbols, coeff_ctx, blocks, arena, luma_tx_types, partition, luma_tx_size, frontier, lx, ly, n4w, n4h, (mi_rows, mi_cols), segment_lossless, tile_offset)?;
                             if let (true, Some((ccx, ccy))) = (frontier.has_chroma, chroma_parse_group_start(cx, cy, wc, hc, sx, sy, lossless)) {
-                                read_inter_residual_chroma_group(work_unit, symbols, coeff_ctx, blocks, arena, luma_tx_types, frontier, mi_size_chunk, sx, sy, ccx, ccy, frame_edge, lossless.then_some(luma_tx_size), segment_lossless, core.frame_is_intra == Some(true), residual_tool_policy, tile_offset)?;
+                                read_inter_residual_chroma_group(work_unit, symbols, coeff_ctx, blocks, arena, luma_tx_types, frontier, mi_size_chunk, sx, sy, ccx, ccy, frame_edge, lossless.then_some(luma_tx_size), segment_lossless, core.frame_is_intra == Some(true), tile_offset)?;
                             }
                         }
                     }
@@ -177,11 +177,11 @@ inter_fns! {
         partition: LumaTxPartition, tx_size: usize, frontier: &DecodeBlockFrontier,
         luma_chunk_x4: usize, luma_chunk_y4: usize, block_n4w: usize, block_n4h: usize,
         (mi_rows, mi_cols): (usize, usize), segment_lossless: Option<bool>,
-        residual_tool_policy: TransformToolResidualPolicy, tile_offset: ByteOffset,
+        tile_offset: ByteOffset,
     ) -> Result<()> => {
         let (end_x4, end_y4) = (luma_chunk_end(frontier.c + block_n4w, luma_chunk_x4, mi_cols), luma_chunk_end(frontier.r + block_n4h, luma_chunk_y4, mi_rows));
         let mut read = |row: usize, col: usize, tx_size: usize, fills_block: bool| -> Result<()> {
-            let coeffs = read_inter_residual_plane(work_unit, symbols, coeff_ctx, arena, 0, tx_size, col * MI_SIZE, row * MI_SIZE, fills_block, DCT_DCT, false, false, residual_tool_policy, segment_lossless, tile_offset)?;
+            let coeffs = read_inter_residual_plane(work_unit, symbols, coeff_ctx, arena, 0, tx_size, col * MI_SIZE, row * MI_SIZE, fills_block, DCT_DCT, false, false, segment_lossless, tile_offset)?;
             if frontier.has_chroma { luma_tx_types.update(row, col, tx_size, coeffs.plane_tx_type())?; }
             push_inter_residual_block(blocks, ReconPlaneId::Y, col, row, tx_size, coeffs).map(drop)
         };
@@ -211,7 +211,7 @@ inter_fns! {
         blocks: &mut Vec<InterResidualBlock>, arena: &mut Vec<i32>, luma_tx_types: &InterLumaTxTypeMap,
         frontier: &DecodeBlockFrontier, mi_size_chunk: BlockSize, sx: bool, sy: bool, cx: usize, cy: usize,
         frame_edge: Option<(usize, usize)>, lossless_luma_tx_size: Option<usize>, segment_lossless: Option<bool>,
-        frame_is_intra: bool, residual_tool_policy: TransformToolResidualPolicy, tile_offset: ByteOffset,
+        frame_is_intra: bool, tile_offset: ByteOffset,
     ) -> Result<()> => {
         let lossless = lossless_luma_tx_size.is_some();
         let mut group = InterChromaGroup::new(frontier, mi_size_chunk, (sx, sy), (cx, cy), lossless)?;
@@ -226,7 +226,7 @@ inter_fns! {
             for (index, (x4, y4)) in group.units().enumerate() {
                 let (x, y) = (bx + x4, by + y4);
                 let tx_type = if lossless_luma_idtx { IDTX } else { luma_tx_types.chroma_inter_tx_type(frontier.r, frontier.c, y, x, (sx, sy), lossless_cur) };
-                let coeffs = read_inter_residual_plane(work_unit, symbols, coeff_ctx, arena, plane.index(), tx_size, x * MI_SIZE, y * MI_SIZE, group.tx_fills_block, tx_type, last_u_nonzero, cctx_allowed, residual_tool_policy, segment_lossless, tile_offset)?;
+                let coeffs = read_inter_residual_plane(work_unit, symbols, coeff_ctx, arena, plane.index(), tx_size, x * MI_SIZE, y * MI_SIZE, group.tx_fills_block, tx_type, last_u_nonzero, cctx_allowed, segment_lossless, tile_offset)?;
                 let block_index = push_inter_residual_block(blocks, plane, x, y, tx_size, coeffs)?;
                 let u_index = u_start + index;
                 if is_v && blocks[u_index].coeffs.cctx_type.unwrap_or(0) != 0 {
@@ -295,11 +295,11 @@ inter_fns! {
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, coeff_ctx: &mut TileCoeffContextState,
         arena: &mut Vec<i32>, plane: usize, tx_size: usize, start_x: usize, start_y: usize, tx_fills_block: bool,
         chroma_inter_tx_type: usize, chroma_eob_ctx: bool, cctx_allowed: bool,
-        residual_tool_policy: TransformToolResidualPolicy, segment_lossless: Option<bool>, tile_offset: ByteOffset,
+        segment_lossless: Option<bool>, tile_offset: ByteOffset,
     ) -> Result<LumaCoeffBlock> => decode_general_intra_plane_coeffs(work_unit, symbols, coeff_ctx, arena, &PlaneCoeffBlock {
         plane, tx_size, x: start_x, y: start_y, tx_fills_block, eob_u_nonzero: chroma_eob_ctx,
         uv_mode: INTER_UV_MODE_DC, angle_delta_uv: 0, chroma_inter_tx_type, is_inter: true,
-        fsc_mode: false, txb_skip_fsc_mode: false, cctx_allowed, policy: residual_tool_policy, segment_lossless,
+        fsc_mode: false, txb_skip_fsc_mode: false, cctx_allowed, luma_context: None, segment_lossless,
     }).map_err(|e| residual_plane_read_error(&e, tile_offset));
     pub(crate) fn max_tx_size(block_size: usize) -> Result<usize> => table_value_usize(&MAX_TX_SIZE_RECT, block_size);
     fn inter_residual_tx_size(work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, block_size: BlockSize, lossless: bool, tile_offset: ByteOffset) -> Result<usize> =>

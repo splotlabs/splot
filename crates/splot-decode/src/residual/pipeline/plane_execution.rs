@@ -13,9 +13,9 @@ use crate::bitstream::tile_payload::{
     CoeffBlock, DecodeTileWorkUnit, GeneralIntraResidualError, LumaCoeffBlock,
     LumaTransformPartitionContext, LumaTransformTypeContext, LumaTxPartition, PlaneCoeffBlock,
     PositionedLumaCoeffBlock, TileBlockDecodedState, TileCoeffContextState,
-    TransformToolResidualPolicy, decode_general_intra_plane_coeffs,
-    luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
-    luma_transform_records_for_partition, read_intra_luma_tx_partition,
+    decode_general_intra_plane_coeffs, luma_partition_record_fills_block,
+    luma_transform_record_starts_in_frame, luma_transform_records_for_partition,
+    read_intra_luma_tx_partition,
 };
 #[cfg(feature = "block-evidence")]
 use crate::block_evidence::DecodedTransformUnit;
@@ -24,18 +24,23 @@ use crate::tile::block_context::{BlockCtx, BlockRect, FrameTileCtx, TxShape};
 
 use super::reconstruct_dispatch::ReconStep;
 use super::{
-    DCT_DCT, DeblockRecorder, RectLumaPlan, ResidualPlanError, ResidualPlanInput,
+    CHROMA_PLANES, DCT_DCT, DeblockRecorder, RectLumaPlan, ResidualPlanError, ResidualPlanInput,
     ResidualPlanePlan, ResidualReconstructionPlan, TX_4X4, chroma_pair,
 };
 
 pub_structs! {
-    pub(crate) struct ParsedGeneralIntraResidual { start: u32, count: u8, pair_chroma: bool }
+    pub(crate) struct ParsedGeneralIntraResidual { start: u32, count: u8 }
     pub(crate) struct ResidualPlaneArena {
         planes: Vec<ParsedResidualPlane>, units: Vec<ParsedTransformUnit>,
         pub(super) palette_maps: Vec<u8>, pub(crate) frame: FrameTileCtx,
     }
     pub(crate) struct ParsedResidualPlane { pub(super) plane: ResidualPlanePlan, pub(super) kind: ParsedResidualPlaneKind }
     pub(super) struct ParsedTransformUnit { pub(super) block: PositionedLumaCoeffBlock, pub(super) palette_color_map: Option<NonZeroU32> }
+    pub(crate) struct LeafResidualFacts {
+        pub(crate) block_ctx: BlockCtx, pub(crate) segment_lossless: Option<bool>, pub(crate) uv_mode: usize,
+        pub(crate) luma_tx_type: LumaTransformTypeContext, pub(crate) luma_tx_part: Option<LumaTransformPartitionContext>,
+        pub(crate) luma_palette_map: Option<NonZeroU32>,
+    }
     struct ParseEnv<'a, 'b, 'c> {
         frame: FrameTileCtx, work_unit: &'a mut DecodeTileWorkUnit, symbols: &'a mut SymbolDecoder<'b>,
         coeff_ctx: &'a mut TileCoeffContextState, deblock: &'a mut DeblockRecorder<'c>,
@@ -45,7 +50,10 @@ pub_structs! {
 
 pub_enums! {
     pub(super) enum ParsedResidualPlaneKind {
-        Single { coeffs: LumaCoeffBlock, palette_color_map: Option<NonZeroU32> },
+        Luma { coeffs: LumaCoeffBlock, palette_color_map: Option<NonZeroU32> },
+        /// The U and V blocks of one chroma plan.
+        ChromaPair([LumaCoeffBlock; 2]),
+        /// Lossless units of a luma plan, or of a chroma plan with all U units before the V units.
         Lossless(Range<u32>),
         PartitionedLuma(Range<u32>),
     }
@@ -78,31 +86,19 @@ impl ResidualPlaneArena {
         pub(crate) fn clear(&mut self) => { self.planes.clear(); self.units.clear(); self.palette_maps.clear(); };
         #[expect(clippy::too_many_arguments)]
         pub(crate) fn parse(
-            &mut self, block_ctx: BlockCtx, input: ResidualPlanInput, work_unit: &mut DecodeTileWorkUnit,
-            symbols: &mut SymbolDecoder<'_>, coeff_ctx: &mut TileCoeffContextState, uv_mode: usize,
-            luma_tx_type_ctx: LumaTransformTypeContext, luma_tx_part_ctx: Option<LumaTransformPartitionContext>,
-            luma_palette_map: Option<NonZeroU32>, policy: TransformToolResidualPolicy,
-            segment_lossless: Option<bool>,
+            &mut self, leaf: &LeafResidualFacts, input: ResidualPlanInput, work_unit: &mut DecodeTileWorkUnit,
+            symbols: &mut SymbolDecoder<'_>, coeff_ctx: &mut TileCoeffContextState,
             deblock: &mut DeblockRecorder<'_>, coeffs_arena: &mut Vec<i32>,
         ) -> Result<ParsedGeneralIntraResidual, ResidualParseError> => {
             let start = u32::try_from(self.planes.len()).map_err(|_| ResidualPlanError::InvalidGeometry)?;
-            let mut u_nonzero = false;
             let Self { planes, units, palette_maps, frame } = self;
             let mut env = ParseEnv { frame: *frame, work_unit, symbols, coeff_ctx, deblock, coeffs_arena, units, palette_maps };
-            let mut parse = |plane: ResidualPlanePlan| -> Result<(), ResidualParseError> {
-                let eob_u_nonzero = plane.plane_id == PlaneId::V && u_nonzero;
-                let pal = (plane.plane_id == PlaneId::Y).then_some(luma_palette_map).flatten();
-                let kind = plane.parse(&mut env, uv_mode, luma_tx_type_ctx, luma_tx_part_ctx, pal, policy, segment_lossless, eob_u_nonzero)?;
-                let parsed = ParsedResidualPlane { plane, kind };
-                if plane.plane_id == PlaneId::U { u_nonzero = parsed.u_nonzero(env.units); }
-                planes.push(parsed);
+            input.for_each_plan(leaf.block_ctx, &mut |plane| -> Result<(), ResidualParseError> {
+                let kind = if plane.plane_id == PlaneId::Y { plane.parse_luma(&mut env, leaf)? } else { plane.parse_chroma(&mut env, leaf)? };
+                planes.push(ParsedResidualPlane { plane, kind });
                 Ok(())
-            };
-            input.for_each_plane(block_ctx, &mut parse)?;
-            Ok(ParsedGeneralIntraResidual {
-                start, count: u8::try_from(self.planes.len() - start as usize).map_err(|_| ResidualPlanError::InvalidGeometry)?,
-                pair_chroma: segment_lossless == Some(false),
-            })
+            })?;
+            Ok(ParsedGeneralIntraResidual { start, count: u8::try_from(self.planes.len() - start as usize).map_err(|_| ResidualPlanError::InvalidGeometry)? })
         };
     }
 }
@@ -156,27 +152,27 @@ impl ResidualPlanePlan {
     }
 
     pe_fns! {
-        #[expect(clippy::too_many_arguments)] #[inline]
-        fn parse(
-            &self, env: &mut ParseEnv<'_, '_, '_>, uv_mode: usize,
-            luma_tx_type_ctx: LumaTransformTypeContext, luma_tx_part_ctx: Option<LumaTransformPartitionContext>,
-            palette_color_map: Option<NonZeroU32>, chroma_policy: TransformToolResidualPolicy,
-            segment_lossless: Option<bool>, eob_u_nonzero: bool,
-        ) -> core::result::Result<ParsedResidualPlaneKind, GeneralIntraResidualError> => {
-            let is_y = self.plane_id == PlaneId::Y;
-            let coeff_block = PlaneCoeffBlock {
-                plane: self.plane_id.index(), tx_size: usize::from(self.tx_size), x: self.x as usize, y: self.y as usize,
-                tx_fills_block: self.tx_fills_residual_block(), eob_u_nonzero, uv_mode,
-                angle_delta_uv: if is_y { 0 } else { i32::from(inherited_chroma_angle_delta(uv_mode, luma_tx_type_ctx.y_mode(), luma_tx_type_ctx.angle_delta_y())) },
-                chroma_inter_tx_type: DCT_DCT, is_inter: false, fsc_mode: self.fsc_mode, txb_skip_fsc_mode: self.txb_skip_fsc_mode,
-                cctx_allowed: chroma_pair::cctx_allowed(self, env.frame),
-                policy: if is_y { TransformToolResidualPolicy { luma: Some(luma_tx_type_ctx) } } else { chroma_policy },
-                segment_lossless,
-            };
-            if let Some(unit_tx_size) = self.lossless_transform_unit_tx_size(segment_lossless) {
-                return self.parse_lossless_transform_units(env, unit_tx_size, &coeff_block, palette_color_map);
+        /// The transform units of each plane of this plan: luma, or the U half and then the V half.
+        pub(super) fn units_by_plane['a](&self, units: &'a [ParsedTransformUnit]) -> impl Iterator<Item = (PlaneId, &'a [ParsedTransformUnit])> => {
+            let planes: &[PlaneId] = if self.plane_id == PlaneId::Y { &[PlaneId::Y] } else { &CHROMA_PLANES };
+            planes.iter().copied().zip(units.chunks((units.len() / planes.len()).max(1)))
+        };
+        #[inline]
+        fn coeff_block(&self, leaf: &LeafResidualFacts, plane: PlaneId) -> PlaneCoeffBlock => PlaneCoeffBlock {
+            plane: plane.index(), tx_size: usize::from(self.tx_size), x: self.x as usize, y: self.y as usize,
+            tx_fills_block: self.tx_fills_residual_block(), eob_u_nonzero: false, uv_mode: leaf.uv_mode, angle_delta_uv: 0,
+            chroma_inter_tx_type: DCT_DCT, is_inter: false, fsc_mode: self.fsc_mode, txb_skip_fsc_mode: self.txb_skip_fsc_mode,
+            cctx_allowed: false, luma_context: None, segment_lossless: leaf.segment_lossless,
+        };
+        fn parse_luma(&self, env: &mut ParseEnv<'_, '_, '_>, leaf: &LeafResidualFacts) -> core::result::Result<ParsedResidualPlaneKind, GeneralIntraResidualError> => {
+            let coeff_block = PlaneCoeffBlock { luma_context: Some(leaf.luma_tx_type), ..self.coeff_block(leaf, PlaneId::Y) };
+            let palette_color_map = leaf.luma_palette_map;
+            if let Some(unit_tx_size) = self.lossless_transform_unit_tx_size(leaf.segment_lossless) {
+                let start = env.units.len();
+                self.parse_lossless_transform_units(env, unit_tx_size, &coeff_block, palette_color_map)?;
+                return Ok(ParsedResidualPlaneKind::Lossless(unit_range(start, env.units.len())?));
             }
-            if let Some(ctx) = is_y.then_some(luma_tx_part_ctx).flatten() {
+            if let Some(ctx) = leaf.luma_tx_part {
                 let part = read_intra_luma_tx_partition(env.work_unit, env.symbols, ctx, self.fsc_mode)?;
                 let max_tx = ctx.max_tx_size();
                 if part != LumaTxPartition::None || max_tx != coeff_block.tx_size {
@@ -185,13 +181,39 @@ impl ResidualPlanePlan {
             }
             let mut coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, &coeff_block)?;
             self.apply_reconstruction_tx_type(&mut coeffs);
-            record_plane_unit_deblock(env.deblock, self.plane_id, (self.x as usize, self.y as usize), (self.tx.width4(), self.tx.height4()), usize::from(self.tx_size), coeffs.eob());
-            Ok(ParsedResidualPlaneKind::Single { coeffs, palette_color_map })
+            env.deblock.record_luma_unit(coeff_block.y / 4, coeff_block.x / 4, self.tx.width4(), self.tx.height4(), coeff_block.tx_size, coeffs.eob());
+            Ok(ParsedResidualPlaneKind::Luma { coeffs, palette_color_map })
+        };
+        fn parse_chroma(&self, env: &mut ParseEnv<'_, '_, '_>, leaf: &LeafResidualFacts) -> core::result::Result<ParsedResidualPlaneKind, GeneralIntraResidualError> => {
+            let mut block = PlaneCoeffBlock {
+                angle_delta_uv: i32::from(inherited_chroma_angle_delta(leaf.uv_mode, leaf.luma_tx_type.y_mode(), leaf.luma_tx_type.angle_delta_y())),
+                cctx_allowed: chroma_pair::cctx_allowed(env.frame, self.tx), ..self.coeff_block(leaf, PlaneId::U)
+            };
+            if let Some(unit_tx_size) = self.lossless_transform_unit_tx_size(leaf.segment_lossless) {
+                let start = env.units.len();
+                for plane_id in CHROMA_PLANES {
+                    let first = env.units.len();
+                    block.plane = plane_id.index();
+                    ResidualPlanePlan { plane_id, ..*self }.parse_lossless_transform_units(env, unit_tx_size, &block, None)?;
+                    block.eob_u_nonzero = env.units[first..].last().is_some_and(|unit| unit.block.coeffs.eob != 0);
+                }
+                return Ok(ParsedResidualPlaneKind::Lossless(unit_range(start, env.units.len())?));
+            }
+            let mut read = |block: &PlaneCoeffBlock| -> core::result::Result<LumaCoeffBlock, GeneralIntraResidualError> {
+                let mut coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, block)?;
+                self.apply_reconstruction_tx_type(&mut coeffs);
+                Ok(coeffs)
+            };
+            let u = read(&block)?;
+            (block.plane, block.eob_u_nonzero) = (PlaneId::V.index(), u.eob != 0);
+            let v = read(&block)?;
+            env.deblock.record_chroma_unit(PlaneId::U, block.x, block.y, block.tx_size);
+            Ok(ParsedResidualPlaneKind::ChromaPair([u, v]))
         };
         #[inline(never)]
-        fn parse_lossless_transform_units(&self, env: &mut ParseEnv<'_, '_, '_>, unit_tx_size: usize, coeff_block: &PlaneCoeffBlock, palette_color_map: Option<NonZeroU32>) -> core::result::Result<ParsedResidualPlaneKind, GeneralIntraResidualError> => {
+        fn parse_lossless_transform_units(&self, env: &mut ParseEnv<'_, '_, '_>, unit_tx_size: usize, coeff_block: &PlaneCoeffBlock, palette_color_map: Option<NonZeroU32>) -> core::result::Result<(), GeneralIntraResidualError> => {
             let (lw, lh) = tx_size_log2(unit_tx_size)?;
-            let ((uw4, uh4), start) = (((1usize << lw) >> 2, (1usize << lh) >> 2), env.units.len());
+            let (uw4, uh4) = ((1usize << lw) >> 2, (1usize << lh) >> 2);
             for y4 in (0..self.tx.height4()).step_by(uh4) {
                 for x4 in (0..self.tx.width4()).step_by(uw4) {
                     let (x, y) = (self.x as usize + x4 * 4, self.y as usize + y4 * 4);
@@ -205,7 +227,7 @@ impl ResidualPlanePlan {
                     env.units.push(ParsedTransformUnit { block, palette_color_map: unit_pal });
                 }
             }
-            Ok(ParsedResidualPlaneKind::Lossless(unit_range(start, env.units.len())?))
+            Ok(())
         };
         #[inline(never)]
         fn parse_partitioned_luma(&self, env: &mut ParseEnv<'_, '_, '_>, max_tx_size: usize, partition: LumaTxPartition, coeff_block: &PlaneCoeffBlock, palette_color_map: Option<NonZeroU32>) -> core::result::Result<ParsedResidualPlaneKind, GeneralIntraResidualError> => {
@@ -216,7 +238,7 @@ impl ResidualPlanePlan {
                 let coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, &PlaneCoeffBlock {
                     tx_size: rec.tx_size, x: rec.x, y: rec.y,
                     tx_fills_block: luma_partition_record_fills_block(coeff_block.tx_fills_block, count, rec, coeff_block.x, coeff_block.y),
-                    txb_skip_fsc_mode: self.fsc_mode, eob_u_nonzero: false, cctx_allowed: false, ..*coeff_block
+                    txb_skip_fsc_mode: self.fsc_mode, ..*coeff_block
                 })?;
                 let block = PositionedLumaCoeffBlock::new(rec.x, rec.y, rec.tx_size, rec.middle, coeffs)?;
                 self.retain_luma_unit(block, palette_color_map, env.deblock, env.units, env.palette_maps)?;
@@ -238,17 +260,16 @@ impl ParsedGeneralIntraResidual {
         fn range(&self) -> Range<usize> => { let s = self.start as usize; s..s + usize::from(self.count) };
         #[cfg(feature = "block-evidence")]
         pub(crate) fn visit_transform_units(&self, arena: &ResidualPlaneArena, mut visit: impl FnMut(DecodedTransformUnit<'_>)) => {
-            let mut cctx_u = None;
-            for plane in &arena.planes[self.range()] {
-                let pid = plane.plane.plane_id;
-                match &plane.kind {
-                    ParsedResidualPlaneKind::Single { coeffs, .. } => {
-                        if pid == PlaneId::U { cctx_u = Some(coeffs); }
-                        visit(DecodedTransformUnit { plane: pid, x: plane.plane.x as usize, y: plane.plane.y as usize, tx_size: plane.plane.tx_size, coeffs, cctx_u: if pid == PlaneId::Y { None } else { cctx_u } });
-                    }
+            for ParsedResidualPlane { plane, kind } in &arena.planes[self.range()] {
+                let mut block = |plane_id, coeffs, cctx_u| visit(DecodedTransformUnit { plane: plane_id, x: plane.x as usize, y: plane.y as usize, tx_size: plane.tx_size, coeffs, cctx_u });
+                match kind {
+                    ParsedResidualPlaneKind::Luma { coeffs, .. } => block(PlaneId::Y, coeffs, None),
+                    ParsedResidualPlaneKind::ChromaPair([u, v]) => { block(PlaneId::U, u, Some(u)); block(PlaneId::V, v, Some(u)); }
                     ParsedResidualPlaneKind::Lossless(units) | ParsedResidualPlaneKind::PartitionedLuma(units) => {
-                        for unit in &arena.units[units.start as usize..units.end as usize] {
-                            visit(DecodedTransformUnit { plane: pid, x: unit.block.x as usize, y: unit.block.y as usize, tx_size: unit.block.tx_size, coeffs: &unit.block.coeffs, cctx_u: None });
+                        for (plane_id, units) in plane.units_by_plane(&arena.units[units.start as usize..units.end as usize]) {
+                            for unit in units {
+                                visit(DecodedTransformUnit { plane: plane_id, x: unit.block.x as usize, y: unit.block.y as usize, tx_size: unit.block.tx_size, coeffs: &unit.block.coeffs, cctx_u: None });
+                            }
                         }
                     }
                 }
@@ -266,20 +287,9 @@ impl ParsedGeneralIntraResidual {
             let mut ctx = ReconStep { backend, frame: *frame, scratch, workspace, qindex, intra_edge, luma_context };
             let mut deferred = false;
             for after_luma in [false, true] {
-                let mut pending = planes.iter().peekable();
-                while let Some(plane) = pending.next() {
+                for plane in planes {
                     if plane.plane.defer_reconstruction != after_luma { deferred = true; continue; }
-                    if (self.pair_chroma || after_luma) && plane.plane.plane_id != PlaneId::Y {
-                        if plane.plane.plane_id != PlaneId::U { return Err(GeneralIntraResidualError::InvalidReconstructionState { context: "CCTX pending U plane" }); }
-                        let v = pending
-                            .next_if(|n| n.plane.plane_id == PlaneId::V && n.plane.defer_reconstruction == after_luma)
-                            .map(|v| -> core::result::Result<_, GeneralIntraResidualError> { let (vp, vc) = v.chroma_pair_parts()?; Ok((vp, CoeffBlock::new(vc, coeffs_arena)?)) })
-                            .transpose()?;
-                        let (up, uc) = plane.chroma_pair_parts()?;
-                        chroma_pair::reconstruct_chroma_pair_or_planes(&mut ctx, block_decoded, (up, CoeffBlock::new(uc, coeffs_arena)?), v)?;
-                    } else {
-                        plane.reconstruct(&mut ctx, block_decoded, coeffs_arena, units, palette_maps)?;
-                    }
+                    plane.reconstruct(&mut ctx, block_decoded, coeffs_arena, units, palette_maps)?;
                 }
                 if !deferred { break; }
             }
@@ -290,38 +300,33 @@ impl ParsedGeneralIntraResidual {
 
 impl ParsedResidualPlane {
     pe_fns! {
-        pub(super) fn u_nonzero(&self, arena: &[ParsedTransformUnit]) -> bool => match &self.kind {
-            ParsedResidualPlaneKind::Single { coeffs, .. } => coeffs.eob != 0,
-            ParsedResidualPlaneKind::Lossless(u) => arena.get(u.start as usize..u.end as usize).and_then(<[_]>::last).is_some_and(|u| u.block.coeffs.eob != 0),
-            ParsedResidualPlaneKind::PartitionedLuma(u) => arena.get(u.start as usize..u.end as usize).unwrap_or_default().iter().any(|u| u.block.coeffs.eob != 0),
-        };
         pub(super) fn reconstruct[T: ReconSample](&self, ctx: &mut ReconStep<'_, T>, block_decoded: &mut TileBlockDecodedState, coeffs_arena: &[i32], arena: &[ParsedTransformUnit], palette_maps: &[u8]) -> core::result::Result<(), GeneralIntraResidualError> => {
             let Self { plane, kind } = self;
             match kind {
-                ParsedResidualPlaneKind::Single { coeffs, palette_color_map } => {
+                ParsedResidualPlaneKind::Luma { coeffs, palette_color_map } => {
                     let pal = plane.palette_color_map(palette_maps, *palette_color_map)?;
-                    plane.reconstruct(ctx, block_decoded, CoeffBlock::new(coeffs, coeffs_arena)?, pal)?;
+                    plane.reconstruct(ctx, block_decoded, &[(PlaneId::Y, CoeffBlock::new(coeffs, coeffs_arena)?)], pal)?;
                     plane.publish_luma_transform(block_decoded);
                     Ok(())
                 }
+                ParsedResidualPlaneKind::ChromaPair([u, v]) =>
+                    chroma_pair::reconstruct_chroma_pair(ctx, block_decoded, plane, [CoeffBlock::new(u, coeffs_arena)?, CoeffBlock::new(v, coeffs_arena)?]),
                 ParsedResidualPlaneKind::Lossless(u) | ParsedResidualPlaneKind::PartitionedLuma(u) => {
                     let Some(units) = arena.get(u.start as usize..u.end as usize) else {
                         return Err(GeneralIntraResidualError::InvalidReconstructionState { context: "residual transform unit range" });
                     };
                     let sb_mask = block_decoded.sb_size4().saturating_sub(1);
-                    for unit in units {
-                        let plan = plane.transform_unit_plan(ctx.frame, &unit.block)?;
-                        let pal = plan.palette_color_map(palette_maps, unit.palette_color_map)?;
-                        plan.reconstruct(ctx, block_decoded, CoeffBlock::new(&unit.block.coeffs, coeffs_arena)?, pal)?;
-                        block_decoded.set_block(plan.plane_id.index(), plan.rect.row4() & sb_mask, plan.rect.col4() & sb_mask, plan.tx.width4(), plan.tx.height4());
+                    for (plane_id, units) in plane.units_by_plane(units) {
+                        for unit in units {
+                            let plan = ResidualPlanePlan { plane_id, ..plane.transform_unit_plan(ctx.frame, &unit.block)? };
+                            let pal = plan.palette_color_map(palette_maps, unit.palette_color_map)?;
+                            plan.reconstruct(ctx, block_decoded, &[(plane_id, CoeffBlock::new(&unit.block.coeffs, coeffs_arena)?)], pal)?;
+                            block_decoded.set_block(plane_id.index(), plan.rect.row4() & sb_mask, plan.rect.col4() & sb_mask, plan.tx.width4(), plan.tx.height4());
+                        }
                     }
                     Ok(())
                 }
             }
-        };
-        fn chroma_pair_parts(&self) -> core::result::Result<(&ResidualPlanePlan, &LumaCoeffBlock), GeneralIntraResidualError> => match &self.kind {
-            ParsedResidualPlaneKind::Single { coeffs, palette_color_map: None } => Ok((&self.plane, coeffs)),
-            _ => Err(GeneralIntraResidualError::InvalidReconstructionState { context: "CCTX chroma plane kind" }),
         };
     }
 }

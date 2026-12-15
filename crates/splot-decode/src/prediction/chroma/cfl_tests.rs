@@ -80,7 +80,7 @@ helpers! {
     }
     fn recon_cfl<T: ReconSample>(frame: &mut CurrentFrameWorkspace<T>, scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>, params: CflParams, filter: u8, bd: BitDepth) {
         let blk = zero_block();
-        reconstruct_general_intra_chroma_cfl_pair_into(crate::test_support::test_backend(), scratch, frame, blk.view(&[]), blk.view(&[]), 8, 8, 3, 3, 0, params, filter, 16, interior(), interior(), bd).unwrap();
+        reconstruct_general_intra_chroma_cfl_into(crate::test_support::test_backend(), scratch, frame, &[(PlaneId::U, blk.view(&[])), (PlaneId::V, blk.view(&[]))], 8, 8, 3, 3, 0, params, filter, 16, interior(), bd).unwrap();
     }
 }
 

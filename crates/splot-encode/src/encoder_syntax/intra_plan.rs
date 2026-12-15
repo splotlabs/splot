@@ -10,7 +10,7 @@ use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratc
 use splot_decode::codec_shared::prediction::intra_edge::IntraEdgeCtx;
 use splot_decode::codec_shared::residual::pipeline::{
     MAX_RESIDUAL_PLANES, ReconStep, ResidualPlanError, ResidualPlanInput, ResidualPlanePlan,
-    reconstruct_chroma_pair_or_planes,
+    reconstruct_chroma_pair,
 };
 use splot_decode::codec_shared::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_decode::codec_shared::tile_payload::{
@@ -53,8 +53,12 @@ impl GeneralIntraResidualPlan {
                 },
             }
         })?;
-        input.for_each_plane(block_ctx, &mut |plane| {
+        input.for_each_plan(block_ctx, &mut |mut plane| {
             plan.planes.push(plane);
+            if plane.plane_id == PlaneId::U {
+                plane.plane_id = PlaneId::V;
+                plan.planes.push(plane);
+            }
             Ok::<(), ResidualPlanError>(())
         })?;
         Ok(plan)
@@ -110,7 +114,7 @@ impl GeneralIntraResidualPlan {
         plane.reconstruct(
             &mut ctx,
             block_decoded,
-            CoeffBlock::new(&coeffs, quant)?,
+            &[(plane.plane_id, CoeffBlock::new(&coeffs, quant)?)],
             palette_map,
         )
     }
@@ -138,7 +142,7 @@ impl GeneralIntraResidualPlan {
             )
         };
         let (u_plane, u_coeffs) = block(u, Some(cctx_type as u8))?;
-        let (v_plane, v_coeffs) = block(v, None)?;
+        let (_, v_coeffs) = block(v, None)?;
         let mut ctx = ReconStep {
             backend,
             frame: self.frame,
@@ -148,11 +152,14 @@ impl GeneralIntraResidualPlan {
             intra_edge,
             luma_context,
         };
-        reconstruct_chroma_pair_or_planes(
+        reconstruct_chroma_pair(
             &mut ctx,
             block_decoded,
-            (&u_plane, CoeffBlock::new(&u_coeffs, u.1)?),
-            Some((&v_plane, CoeffBlock::new(&v_coeffs, v.1)?)),
+            &u_plane,
+            [
+                CoeffBlock::new(&u_coeffs, u.1)?,
+                CoeffBlock::new(&v_coeffs, v.1)?,
+            ],
         )
     }
 

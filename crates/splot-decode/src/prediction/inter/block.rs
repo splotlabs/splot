@@ -50,9 +50,8 @@ use crate::bitstream::tile_payload::{
     TileBlockDecodedState, TileBlockDecodedStateError, TileCdfSelector, TileCdfSubset,
     TileCoeffContextState, TileCoeffStateError, TilePartitionFrontierError,
     TilePartitionTraversalError, TilePartitionTraversalUnsupported, TileSegmentIdState,
-    TileSegmentIdStateError, TransformToolResidualPolicy, decode_general_intra_plane_coeffs,
-    get_plane_residual_size, is_cctx_geometry_allowed, neg_deinterleave, read_lossless_tx_size,
-    read_row, row_at,
+    TileSegmentIdStateError, decode_general_intra_plane_coeffs, get_plane_residual_size,
+    is_cctx_geometry_allowed, neg_deinterleave, read_lossless_tx_size, read_row, row_at,
 };
 use crate::filters::wienerns_lr::intrabc_records::{
     IntrabcBlockGeometry, IntrabcUseSkip, read_intrabc_use_and_skip, read_pending_intrabc_info,
@@ -325,7 +324,7 @@ inter_fns! {
             block_evidence: products.block_evidence.as_ref().map(|ev| ev.start_walk(geometry.info().visible_luma_rect(), sequence.general.chroma_format_idc.subsampling())),
             filter_record_needs: crate::filters::wienerns_lr::FilterRecordNeeds::from_frame(core),
             limits: options.limits(), mi_rows, mi_cols, sb_h4, max_drl_bits_minus_1,
-            frame_interpolation_filter, residual_tool_policy: TransformToolResidualPolicy::default(),
+            frame_interpolation_filter,
             num_total_refs, reference_select, num_same_ref_compound, luma_use_tcq, residual_use_ddt, bit_depth,
             enable_adaptive_mvd: sequence.inter.as_ref().is_some_and(|i| i.enable_adaptive_mvd),
             allow_bawp: core.inter_tail.as_ref().is_some_and(|t| t.allow_bawp),
@@ -669,7 +668,7 @@ inter_fns! {
             let block_qindex = segment_block_qindex(sequence, core, usize::from(segment_id), delta_q_state.qindex_u32());
             if let Some(info) = pending_intrabc {
                 let segment_lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id));
-                let residual = read_inter_residual(work_unit, symbols, coeff_ctx, luma_tx_types, residual_blocks, residual_arena, sequence, core, frontier, n4w, n4h, params.mi_rows, params.mi_cols, intrabc_skip, segment_lossless, params.residual_tool_policy, tile_offset)?;
+                let residual = read_inter_residual(work_unit, symbols, coeff_ctx, luma_tx_types, residual_blocks, residual_arena, sequence, core, frontier, n4w, n4h, params.mi_rows, params.mi_cols, intrabc_skip, segment_lossless, tile_offset)?;
                 filter_records.record_inter_leaf(frontier, residual.as_ref(), None, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
                 mv_grid.record_flags(mi_row, mi_col, n4w, n4h, non_inter_flag_syntax(Some((intrabc_skip, info.morph_pred())), params.frame_mv_precision()));
                 *sb_has_intrabc = true;
@@ -692,7 +691,7 @@ inter_fns! {
                     work_unit, symbols, coeff_ctx, filter_record_needs: filter_records.needs,
                     deblock_blocks: &mut filter_records.deblock_blocks, chroma_deblock_blocks: &mut filter_records.chroma_deblock_blocks,
                     tx_skip_records: &mut filter_records.tx_skip_records, arena, coeffs_arena: residual_arena,
-                    qindex: block_qindex, segment_id, luma_use_tcq: params.luma_use_tcq, policy: params.residual_tool_policy, tile_offset,
+                    qindex: block_qindex, segment_id, luma_use_tcq: params.luma_use_tcq, tile_offset,
                 },
                 frontier, &params.intra_tools, neighbours,
                 #[cfg(feature = "block-evidence")] evidence.as_ref(),
@@ -832,7 +831,7 @@ inter_fns! {
     ) -> Result<u32> => {
         let InterLeafSink { sequence, core, params, tile_offset, ref mut coeff_ctx, ref mut luma_tx_types, ref mut residual_blocks, ref mut residual_arena, ref mut mv_grid, ref mut filter_records, ref mut slots, sb_has_intrabc: _ } = *sink;
         let segment_lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id));
-        let residual = read_inter_residual(work_unit, symbols, coeff_ctx, luma_tx_types, residual_blocks, residual_arena, sequence, core, frontier, n4w, n4h, params.mi_rows, params.mi_cols, skip != 0, segment_lossless, params.residual_tool_policy, tile_offset)?;
+        let residual = read_inter_residual(work_unit, symbols, coeff_ctx, luma_tx_types, residual_blocks, residual_arena, sequence, core, frontier, n4w, n4h, params.mi_rows, params.mi_cols, skip != 0, segment_lossless, tile_offset)?;
         filter_records.record_inter_leaf(frontier, residual.as_ref(), sub_pu_size, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
         let flags = syntax.flag_syntax(block.ref_frame0);
         block.residual = residual;
