@@ -161,14 +161,21 @@ pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn word_blend_rows<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S> {
-    let (top, bottom, v) = (
-        top.bitcast::<i16x8<S>>(),
-        bottom.bitcast::<i16x8<S>>(),
-        v as i16,
+    let simd = top.simd;
+    #[cfg(target_arch = "x86_64")]
+    if simd.level().as_avx2().is_some() {
+        let delta = (bottom - top).bitcast::<i16x8<S>>();
+        let (lo, hi) = simd.widening_mul_i16x8(delta + delta, i16x8::splat(simd, (v << 11) as i16));
+        let scaled = simd.narrow_i32x4(lo >> 16, hi >> 16).bitcast::<u16x8<S>>();
+        return (top + scaled + 8) >> 4;
+    }
+    let weights = simd.zip_low_i16x8(
+        i16x8::splat(simd, 16 - v as i16),
+        i16x8::splat(simd, v as i16),
     );
-    let delta = bottom - top;
-    let scaled = (delta >> 4) * v + (((delta & 15) * v) >> 4);
-    ((top + scaled + 8) >> 4).bitcast()
+    let (a, b) = simd.interleave_i16x8(top.bitcast(), bottom.bitcast());
+    let blend = |pair| (simd.pairwise_dot_product_i16x8(pair, weights) + 128) >> 8;
+    simd.saturating_narrow_i32x4(blend(a), blend(b)).bitcast()
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -268,8 +275,14 @@ mod tests {
             check_blend::<_, u16>(simd, 16 * 1023);
         });
         let be = crate::test_backend();
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
         let wide: Vec<u16> = (0..1920)
-            .map(|i| ((i * 37 + i / 48 * 19) % 1024) as u16)
+            .map(|i| match (i + 5 * (i / 48)) % 16 {
+                0..=3 => 0,
+                4..=7 => 1023,
+                8..=11 => 1023 * (i % 2) as u16,
+                _ => (crate::lcg_next(&mut seed) % 1024) as u16,
+            })
             .collect();
         let narrow: Vec<u8> = wide.iter().map(|&sv| (sv >> 2) as u8).collect();
         check_12x12(be, &wide, BitDepth::Ten);
@@ -302,6 +315,23 @@ mod tests {
                 .flat_map(|row| buf[row * 16..][..12].iter().copied())
                 .collect()
         };
+        for h in 0..16 {
+            for v in 0..16 {
+                for x in [7, 15] {
+                    let p = at(x, 8, h, v);
+                    assert!(overlap(be, &view, &p, &mut out, 16, &mut carry).unwrap());
+                    for (i, &actual) in flat(&out).iter().enumerate() {
+                        let j = (6 + i / 12) * 48 + x as usize - 2 + i % 12;
+                        let row = |k: usize| {
+                            i32::from(samples[k].to_u16()) * (16 - h)
+                                + i32::from(samples[k + 1].to_u16()) * h
+                        };
+                        let expected = (row(j) * (16 - v) + row(j + 48) * v + 128) >> 8;
+                        assert_eq!(i32::from(actual), expected, "x={x} h={h} v={v} sample={i}");
+                    }
+                }
+            }
+        }
         assert!(overlap(be, &view, &at(7, 8, 5, 9), &mut out, 16, &mut carry).unwrap());
         assert!(
             overlap(
