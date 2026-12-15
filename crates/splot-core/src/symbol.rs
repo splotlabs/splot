@@ -110,7 +110,7 @@ mod lanes {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use lanes::{Token as LaneToken, mul_high, token as lane_token};
 
-use crate::bitio::be_window;
+use crate::bitio::{be_window, try_be_u64};
 use crate::error::{Error, Result, SymbolCdfErrorKind, SymbolDecoderErrorKind};
 use crate::span::{BitOffset, ByteOffset};
 use crate::tables::conversion::PARA_ADJUSTMENT_LIST;
@@ -788,6 +788,7 @@ impl SymbolDecoderState {
         }
         Ok(SymbolDecoder {
             data: tile_payload,
+            tail: be_window(tile_payload, tile_payload.len().saturating_sub(8)),
             base: self.base,
             dif: self.dif,
             buffered: self.buffered,
@@ -809,6 +810,8 @@ impl SymbolDecoderState {
 #[derive(Clone, Debug)]
 pub struct SymbolDecoder<'a> {
     data: &'a [u8],
+    /// The window of the last eight payload bytes: a refill at the payload end is a shift of it, not a byte loop, at every inlined read.
+    tail: u64,
     base: ByteOffset,
     dif: u64,
     buffered: i32,
@@ -855,6 +858,7 @@ impl<'a> SymbolDecoder<'a> {
         let dif = !be_window(tile_payload, 0) >> 1;
         Ok(Self {
             data: tile_payload,
+            tail: be_window(tile_payload, tile_payload.len().saturating_sub(8)),
             base,
             dif,
             buffered: DIF_BUFFER_BITS,
@@ -933,14 +937,10 @@ impl<'a> SymbolDecoder<'a> {
     fn refill(&mut self) {
         let byte_index = usize::try_from(self.fed_bits / 8).unwrap_or(usize::MAX);
         let bit_offset = (self.fed_bits & 7) as u32;
-        let bytes = byte_index
-            .checked_add(8)
-            .and_then(|end| self.data.get(byte_index..end))
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok());
-        let raw = match bytes {
-            Some(bytes) => u64::from_be_bytes(bytes),
-            None => be_window(self.data, byte_index),
-        };
+        let raw = try_be_u64(self.data, byte_index).unwrap_or_else(|| {
+            let past = (self.fed_bits & !7) - (self.payload_bits as u64).saturating_sub(64);
+            self.tail.checked_shl(past.min(64) as u32).unwrap_or(0)
+        });
         let window = !(raw << bit_offset);
         let buffered = self.buffered.max(0) as u32;
         self.dif |= window >> (16 + buffered);
