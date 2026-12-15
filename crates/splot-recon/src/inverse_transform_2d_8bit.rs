@@ -919,14 +919,14 @@ fn transform<S: Simd, const RESIDUAL: bool>(
         let chunks = pass.w / 8;
         let input = scratch.as_chunks::<8>().0;
         for c in 0..chunks {
-            let even = i32x8::load_array_ref(simd, &input[c]) * dc;
+            let even = i32x8::load_array_ref(simd, &input[c]).mul_weight(i32x8::splat(simd, dc));
             let odd = if rows.coded == 2 {
                 i32x8::load_array_ref(simd, &input[chunks + c])
             } else {
                 i32x8::splat(simd, 0)
             };
             for (r, &weight) in ac.iter().take(pass.h / 2).enumerate() {
-                let v = odd * weight;
+                let v = odd.mul_weight(i32x8::splat(simd, weight));
                 for (y, sum) in [(r, even + v), (pass.h - 1 - r, even - v)] {
                     put_out::<_, RESIDUAL>(
                         simd,
@@ -1144,7 +1144,7 @@ fn row_pass<S: Simd, V: Lanes<S>, const N: usize, const SPLIT: bool, const REV: 
                 for (v, k) in k.chunks_exact(V::LEN).take(len).enumerate() {
                     let k = V::from_slice(simd, k);
                     for (sums, x) in sums.iter_mut().zip(&x).take(step) {
-                        sums[parity][v] += k * x[g][lane];
+                        sums[parity][v] += V::splat(simd, x[g][lane]).mul_weight(k);
                     }
                 }
             }
@@ -1215,6 +1215,8 @@ struct ColPass {
 }
 
 trait Lanes<S: Simd>: SimdInt<S, Element = i32> {
+    fn mul_weight(self, k: Self) -> Self;
+
     fn put<const RESIDUAL: bool>(
         simd: S,
         at: (usize, usize, usize),
@@ -1224,6 +1226,16 @@ trait Lanes<S: Simd>: SimdInt<S, Element = i32> {
 }
 
 impl<S: Simd> Lanes<S> for i32x4<S> {
+    #[inline]
+    fn mul_weight(self, k: Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if matches!(self.simd.level(), fearless_simd::Level::Sse2(_)) {
+            let wide = |x| self.simd.combine_i32x4(x, x);
+            return self.simd.split_i32x8(wide(self).mul_weight(wide(k))).0;
+        }
+        self * k
+    }
+
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn put<const RESIDUAL: bool>(
@@ -1242,6 +1254,19 @@ impl<S: Simd> Lanes<S> for i32x4<S> {
 }
 
 impl<S: Simd> Lanes<S> for i32x8<S> {
+    #[inline]
+    fn mul_weight(self, k: Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if matches!(self.simd.level(), fearless_simd::Level::Sse2(_)) {
+            let lo = self
+                .simd
+                .pairwise_dot_product_i16x16(self.bitcast(), (k & 0xffff).bitcast());
+            let high = (self + 0x8000).bitcast::<i16x16<S>>() * (k << 16).bitcast::<i16x16<S>>();
+            return lo + high.bitcast::<Self>();
+        }
+        self * k
+    }
+
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn put<const RESIDUAL: bool>(
@@ -1347,7 +1372,7 @@ fn col_pass<
                         break;
                     };
                     for (sum, &k) in sum.iter_mut().zip(k) {
-                        *sum += y * k;
+                        *sum += y.mul_weight(V::splat(simd, k));
                     }
                 }
             }
@@ -1372,6 +1397,28 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_transform_weights_preserve_wide_signed_samples() {
+        let simd = baseline_simd!(t => t.level().as_sse2().unwrap());
+        let mut seed = 0x3322_1155;
+        let edge = [0, -1, 32_767, 32_768, -32_769, -32_768, -40_211, 37_441];
+        for i in 0..96 {
+            let input = match i {
+                0 => edge,
+                1 => core::array::from_fn(|j| [-524_288, 524_287][j % 2]),
+                _ => core::array::from_fn(|_| (crate::lcg_next(&mut seed) as i32) >> 12),
+            };
+            let weights = DCT_KERNEL32[i % 32].first_chunk::<8>().unwrap();
+            let got =
+                i32x8::load_array(simd, input).mul_weight(i32x8::load_array_ref(simd, weights));
+            assert_eq!(
+                got.to_array(),
+                core::array::from_fn(|j| input[j] * weights[j])
+            );
+        }
+    }
 
     fn tile_samples(count: usize, seed: u32) -> Vec<i16> {
         let mut state = seed;
