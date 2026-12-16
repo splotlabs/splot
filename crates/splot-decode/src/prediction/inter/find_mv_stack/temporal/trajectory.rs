@@ -9,8 +9,9 @@ use super::{allocate_temporal_grid, temporal_grid_index};
 
 type Position = (usize, usize);
 const MAX_TRAJECTORY_REFERENCES: usize = 7;
-/// Values kept per cell, one for each reference, rounded up so that a remainder bounds a reference.
-const REFERENCE_SLOTS: usize = (MAX_TRAJECTORY_REFERENCES + 1).next_power_of_two();
+/// Takes the motion of a trajectory whose end is no reference of this frame.
+pub(super) const SPARE_REFERENCE: usize = MAX_TRAJECTORY_REFERENCES;
+const REFERENCE_SLOTS: usize = SPARE_REFERENCE + 1;
 type PerReference<T> = [T; REFERENCE_SLOTS];
 
 pub_structs! {
@@ -62,6 +63,7 @@ impl PackedTrajectoryMv {
     fms_fns! {
         #[inline]
         fn pack_mv(mv: MotionVector) -> Self => Self { row: mv.row.clamp(-REFMVS_LIMIT, REFMVS_LIMIT) as i16, col: mv.col.clamp(-REFMVS_LIMIT, REFMVS_LIMIT) as i16 };
+        pub(super) fn from_lane(lane: i32) -> Self => Self { row: lane as i16, col: (lane >> 16) as i16 };
         fn unpack(self) -> Option<MotionVector> => (self.row != Self::INVALID.row).then_some(MotionVector { row: i32::from(self.row), col: i32::from(self.col) });
     }
 }
@@ -71,12 +73,13 @@ impl PackedTrajectoryMv {
 pub(super) struct TrajectorySlot(u32);
 
 impl TrajectorySlot {
-    const PHASE_SHIFT: u32 = 22;
+    pub(super) const PHASE_SHIFT: u32 = 22;
     /// The phase of a slot that several trajectories share; its cell indexes their own slots.
     const CROWDED: usize = 3;
     const STALE: Self = Self(u32::MAX);
 
     fms_fns! {
+        pub(super) fn from_lane(lane: i32) -> Self => Self(lane as u32);
         fn new(phase: usize, cell: usize) -> Self => Self((phase << Self::PHASE_SHIFT | cell) as u32);
         /// Adds or removes the epoch. Without its own epoch a slot has a phase above `CROWDED`.
         fn in_epoch(self, epoch: u8) -> Self => Self(self.0 ^ u32::from(epoch) << (Self::PHASE_SHIFT + 2));
@@ -287,7 +290,7 @@ impl BandGeometry {
             })
         };
         fn stored(&self, cells: &[PerReference<PackedTrajectoryMv>], reference: usize, y8: usize, x8: usize) -> Option<MotionVector> => {
-            cells.get(self.index(y8, x8)?)?.get(reference)?.unpack()
+            cells.get(self.index(y8, x8)?)?.get(..self.reference_count)?.get(reference)?.unpack()
         };
         fn sample(&self, cells: &[PerReference<PackedTrajectoryMv>], reference: usize, y8: usize, x8: usize) -> Option<MotionVector> => {
             let (dy, dx) = (y8.checked_sub(self.row_base)? & 1, x8 & 1);
@@ -400,23 +403,24 @@ impl TrajectoryBand<'_> {
             if column.is_some_and(|x8| !self.geometry.near(x8, origin.1)) { return; }
             let delta = delta();
             let mv = MotionVector { row: mv.row + delta.row, col: mv.col + delta.col };
-            let packed = PackedTrajectoryMv::pack_mv(mv);
-            fields[to % REFERENCE_SLOTS] = packed;
-            let reached = if mv.row.unsigned_abs() < 64 && mv.col.unsigned_abs() < 64 { Some(at.cell()) } else {
-                packed.unpack().and_then(|mv| self.geometry.reached(origin, mv))
+            let (packed, reached) = if mv.row.unsigned_abs() < 64 && mv.col.unsigned_abs() < 64 {
+                (PackedTrajectoryMv { row: mv.row as i16, col: mv.col as i16 }, Some(at.cell()))
+            } else {
+                let packed = PackedTrajectoryMv::pack_mv(mv);
+                (packed, packed.unpack().and_then(|mv| self.geometry.reached(origin, mv)))
             };
+            fields[to % REFERENCE_SLOTS] = packed;
             if let Some(position) = reached { self.record(to, position, at); }
         };
 
-        #[expect(clippy::too_many_arguments)]
+        /// Starts the trajectory `at` at `position` in `source`, and at `end_position` in `end`.
         #[inline(always)]
-        pub(super) fn observe_projection_at(&mut self, source: usize, end: Option<usize>, position: usize, index: usize, projected: MotionVector, end_mv: impl FnOnce() -> MotionVector, column: usize, end_position: Option<usize>) => {
-            let Some(fields) = self.fields.get_mut(index) else { return; };
-            let at = TrajectorySlot::new((column >> self.geometry.unit_size8.trailing_zeros()) % 3, index);
-            fields[source % REFERENCE_SLOTS] = PackedTrajectoryMv::pack_mv(MotionVector { row: -projected.row, col: -projected.col });
-            if let Some(end) = end { fields[end % REFERENCE_SLOTS] = PackedTrajectoryMv::pack_mv(end_mv()); }
+        pub(super) fn observe_projection_at(&mut self, source: usize, end: usize, position: usize, at: TrajectorySlot, [source_mv, end_mv]: [PackedTrajectoryMv; 2], end_position: Option<usize>) => {
+            let Some(fields) = self.fields.get_mut(at.cell()) else { return; };
+            fields[source % REFERENCE_SLOTS] = source_mv;
+            fields[end % REFERENCE_SLOTS] = end_mv;
             self.record(source, position, at);
-            if let Some((end, position)) = end.zip(end_position) { self.record(end, position, at); }
+            if let Some(position) = end_position { self.record(end, position, at); }
         };
     }
 
@@ -442,7 +446,9 @@ impl TrajectoryBand<'_> {
             let allowed = |(py, px): Position| (py ^ pos.0) & !(geometry.unit_size8 - 1) == 0 && geometry.near(px, pos.1);
             if !allowed((y8, x8)) { return; }
             let reached = geometry.sampled_position((y8, x8), mv).filter(|&at| allowed(at)).and_then(|at| geometry.index(at.0, at.1));
-            self.observe_projection_at(source, end, self.row_cell(y8, x8), geometry.index(pos.0, pos.1).unwrap_or(usize::MAX), proj, || super::project_tmvp_mv(mv, ro - num, ro), pos.1, reached);
+            let at = geometry.index(pos.0, pos.1).map_or(TrajectorySlot::STALE, |cell| TrajectorySlot::new(pos.1 / geometry.unit_size8 % 3, cell));
+            let mvs = [MotionVector { row: -proj.row, col: -proj.col }, super::project_tmvp_mv(mv, ro - num, ro)].map(PackedTrajectoryMv::pack_mv);
+            self.observe_projection_at(source, end.unwrap_or(SPARE_REFERENCE), self.row_cell(y8, x8), at, mvs, reached);
         };
     }
 }
@@ -489,7 +495,7 @@ mod tests {
             let mut s5 = TrajectoryState::new((2, 2), 1, 1, 8).unwrap();
             let mut b5 = s5.whole_band().unwrap();
             let cells = b5.geometry.cells;
-            b5.observe_projection_at(0, None, 0, cells, MotionVector::ZERO, || MotionVector::ZERO, 0, None);
+            b5.observe_projection_at(0, SPARE_REFERENCE, 0, TrajectorySlot::new(0, cells), [PackedTrajectoryMv::INVALID; 2], None);
             assert_eq!(s5.scratch.trajectories_at(0, 0, 1), [None; 3]);
 
             let mut s6 = TrajectoryState::new((2, 2), 1, 1, 8).unwrap();

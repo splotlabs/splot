@@ -113,7 +113,7 @@ helpers! {
             |lanes| simd.vectorize(#[inline(always)] || chunk_lanes::<_, TRACKED>(lanes, black_box(&stored), 0, &tables, 8, 32, geometry).unwrap()),
             |lanes, walk| {
                 tests::check_chunk::<TRACKED>((lanes, walk), stored.iter().copied().map(TemporalMotionCell::load), 0, [8, 32], step, (band, 0), |reference, mv| {
-                    let projected = match reference { 0 => Some(project_tmvp_mv(mv, 2, 6)), 1 => Some(project_tmvp_mv(mv, 2, 3)), _ => None };
+                    let projected = match reference { 0 => Some([2, 4].map(|n| project_tmvp_mv(mv, n, 6))), 1 => Some([2, 1].map(|n| project_tmvp_mv(mv, n, 3))), _ => None };
                     (projected, reference <= 2)
                 });
             },

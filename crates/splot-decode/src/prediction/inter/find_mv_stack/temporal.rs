@@ -18,12 +18,14 @@ pub use band_plan::{BandTrajectoriesGuard, TemporalBandPlan, TemporalMvView};
 use band_plan::{
     BandedTemporalContext, ScheduledTemporalProjection, TemporalBandSlot, TrajectoryView,
 };
-use scan::{ChunkLanes, ProjectionTarget, project_component, project_temporal_motion_field};
+use scan::{
+    ChunkLanes, ProjectionTarget, TARGETS, project_component, project_temporal_motion_field,
+};
 use selection::projection_queue;
 use tip_field::prepare_tip_field;
 #[cfg(test)]
 use trajectory::TrajectoryMotionField;
-use trajectory::{OwnedTrajectoryBand, TrajectoryBand, TrajectoryState};
+use trajectory::{OwnedTrajectoryBand, SPARE_REFERENCE, TrajectoryBand, TrajectoryState};
 pub use trajectory::{OwnedTrajectoryFields, OwnedTrajectoryScratch};
 
 mod band;
@@ -118,7 +120,7 @@ fms_structs! {
     struct PreparedTemporalProjection['a] { source: TemporalProjectionSource, field: &'a TemporalMotionField }
     struct TemporalProjectionSource {
         source_width8: usize, source_height8: usize, source_ref: usize, side: usize,
-        source_to_current: i32, targets: [ProjectionTarget; MAX_SORTED_REFS + 1],
+        source_to_current: i32, targets: [ProjectionTarget; TARGETS],
     }
 }
 
@@ -869,25 +871,25 @@ impl TemporalProjectionSource {
             debug_assert!(source.ref_order_hints.len() <= MAX_SORTED_REFS);
             let (sh, ch) = (i32::try_from(source_order_hint).unwrap_or(i32::MAX), i32::try_from(current_order_hint).unwrap_or(i32::MAX));
             let s2c = super::super::get_relative_dist(sh, ch);
-            let negate_mv = side & 1 != 0;
-            let num = if negate_mv { -s2c } else { s2c };
-            let mut targets = [ProjectionTarget::default(); MAX_SORTED_REFS + 1];
+            let num = if side & 1 != 0 { -s2c } else { s2c };
+            let mut targets = [ProjectionTarget::default(); TARGETS];
             for (target, &hint) in targets.iter_mut().take(MAX_SORTED_REFS).zip(source.ref_order_hints.iter()) {
                 let Some(hint) = hint else { continue; };
                 let end_ref = mapped_reference(source_order_hint, hint, ref_order_hints);
                 let roff = super::super::get_relative_dist(sh, i32::try_from(hint).unwrap_or(i32::MAX));
                 let rdist = roff.abs();
                 let factor = tmvp_projection_factor(s2c, roff, side);
+                let end_numerator = (rdist - num).clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE) as i8;
                 *target = ProjectionTarget {
-                    end_ref, ref_distance: rdist, negate_mv,
+                    end_ref: end_ref.unwrap_or(SPARE_REFERENCE), ref_distance: rdist,
                     divisor: factor.and(DIV_MULT.get(rdist as usize)).map_or(0, |&s| (if roff < 0 { -s } else { s }) as i16),
-                    end_factor: DIV_MULT.get(rdist as usize).map_or(0, |&s| i32::from(s as i16)) * (rdist - num).clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE),
+                    end_numerator: if roff < 0 { -end_numerator } else { end_numerator },
                     end_is_target: target_ref.is_some() && end_ref == target_ref,
                     flags: if factor.is_some() { scan::PROJECTS } else { 0 } | if end_ref.is_some() { scan::INTERSECTS } else { 0 },
                 };
             }
             targets[MAX_SORTED_REFS] = ProjectionTarget {
-                negate_mv,
+                end_ref: SPARE_REFERENCE,
                 flags: if tmvp_projection_factor(s2c, 0, side).is_some() { scan::PROJECTS } else { 0 },
                 ..ProjectionTarget::default()
             };
