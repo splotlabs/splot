@@ -25,6 +25,7 @@ changelog_include = [
     "splot-decode",
     "splot-encode",
     "splot-parallel",
+    "splot-parser",
     "splot-recon",
     "splot-tables",
     "splot-validate",

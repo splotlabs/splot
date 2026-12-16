@@ -13,21 +13,20 @@ splot-cli ───────┬──> splot-validate ───> splot-core �
                  └──> splot-core
 ```
 
-- `splot-core` depends only on `splot-tables`; `splot-parallel` and
-  `splot-tables` have no `splot-*` dependencies (`splot-tables` has zero
-  external dependencies).
-- `splot-recon` depends only on `splot-core` and `splot-tables`.
+- `splot-core` depends only on `splot-tables`, which has no dependencies;
+  `splot-recon` depends only on both. `splot-parallel` has no `splot-*` dependencies.
 - `splot-decode` depends only on `splot-core`, `splot-parallel`, and `splot-recon`.
-- `splot-validate` depends only on `splot-core`.
+- `splot-parser` and `splot-validate` depend only on `splot-core`.
 - `splot-encode` depends only on `splot-core`, `splot-parallel`, `splot-recon`,
   and `splot-decode` (shared CDF/context/MV helpers and differential checks).
-- Nothing depends on `splot-cli` or `splot-capi`; out-of-workspace `fuzz` tests
+- Nothing depends on `splot-parser`, `splot-cli` or `splot-capi`; out-of-workspace `fuzz` tests
   library APIs; `xtask` is standalone. Gate: `cargo xtask check-dependency-direction`.
 
 ## Crate Roles
 
 - `splot-core`: AV2 syntax model, `BitReader`, Annex B/IVF/OBU parsers, canonical
   HLS/DPB/layer state machine, and typed parse errors.
+- `splot-parser`: stream parser for external consumers, without conformance rules or decoding.
 - `splot-validate`: thin multi-diagnostic lint layer over `splot-core`.
 - `splot-parallel`: sole approved concurrency runtime (`WorkerPool`, `RowScheduler`).
 - `splot-tables`: generated AV2 § 9 tables, dependency-free.
