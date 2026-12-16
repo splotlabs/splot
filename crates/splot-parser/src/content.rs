@@ -54,12 +54,20 @@ pub(crate) struct ContentReset {
     pub(crate) presence: MLayerPresenceMap,
 }
 
+/// What the last CLK or OLK in the current temporal unit does.
+#[derive(Debug, Default)]
+enum PendingReset {
+    #[default]
+    Absent,
+    WithoutHeader,
+    Usable(ContentReset),
+}
+
 /// The state of one extended layer.
 #[derive(Debug, Default)]
 pub(crate) struct ContentState {
     declared: [Option<LayerContent>; MAX_NUM_MLAYERS],
-    /// `Some(None)` for a CLK or OLK without a usable header.
-    reset: Option<Option<ContentReset>>,
+    reset: PendingReset,
     active: Option<(ContentReset, Vec<LayerContent>)>,
 }
 
@@ -84,17 +92,19 @@ impl ContentState {
     }
 
     pub(crate) fn reset(&mut self, reset: Option<ContentReset>) {
-        self.reset = Some(reset);
+        self.reset = reset.map_or(PendingReset::WithoutHeader, PendingReset::Usable);
     }
 
     /// Applies the resets and the OBUs of a complete temporal unit.
     pub(crate) fn end_temporal_unit(&mut self, external: bool) {
         let declared = core::mem::take(&mut self.declared);
-        if let Some(reset) = self.reset.take() {
-            self.active = reset.map(|reset| {
+        match core::mem::take(&mut self.reset) {
+            PendingReset::Absent => {}
+            PendingReset::WithoutHeader => self.active = None,
+            PendingReset::Usable(reset) => {
                 let layers = resolve(&reset, declared, external);
-                (reset, layers)
-            });
+                self.active = Some((reset, layers));
+            }
         }
     }
 

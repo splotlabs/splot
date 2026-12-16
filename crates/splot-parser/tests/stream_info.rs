@@ -30,7 +30,13 @@ fn observe(parser: &mut Parser, unit: &[Vec<u8>]) -> (Vec<RandomAccess>, Vec<u8>
         .filter_map(|item| item.unwrap().1.frame?.random_access)
         .collect();
     let end = parser.end_temporal_unit();
-    (access, end.changed_layers.iter().map(|x| x.get()).collect())
+    (
+        access,
+        end.changed_layers
+            .iter()
+            .map(ExtendedLayerId::get)
+            .collect(),
+    )
 }
 
 fn without(unit: &Unit, ty: ObuType) -> Unit {
@@ -153,7 +159,7 @@ fn random_access_names_the_process_and_the_missing_objects() {
     );
     assert_eq!(
         access("syn-hidden-clk-ras-initial-tu-64x64.ivf"),
-        [closed.clone()]
+        std::slice::from_ref(&closed)
     );
     let ras = access("syn-frame-ras-64x64.ivf");
     assert_eq!(ras[0], closed);

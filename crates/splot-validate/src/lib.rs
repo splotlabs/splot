@@ -25,10 +25,11 @@ pub use options::{
     ExternalHlsError, ExternalHlsMode, ExternalHlsObjects, ExternalHlsSet, ValidationOptions,
 };
 pub use render::{RenderOptions, RenderedReport, ReportSummary, Truncation};
+pub use splot_parser;
 pub use splot_parser::EffectiveContentInterpretation;
 pub use validator::{
-    DiagnosticCounts, StreamValidateError, ValidationCompletion, ValidationCoverage,
-    ValidationExecution, ValidationLimits, Validator,
+    DiagnosticCounts, SessionError, StreamValidateError, ValidationCompletion, ValidationCoverage,
+    ValidationExecution, ValidationLimits, ValidationSession, Validator,
 };
 
 pub(crate) use splot_core::types::{MLayerSet, XLayerSet};

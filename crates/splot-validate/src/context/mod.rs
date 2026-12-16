@@ -103,7 +103,7 @@ type OpsDelayEntry = (u64, (u64, u64, u64), u64);
 
 #[derive(Debug, Default)]
 pub(crate) struct ValidatorContext {
-    parser: Parser,
+    pub(crate) parser: Parser,
     seq_fps: BTreeMap<(XId, SeqId), (u64, u64)>,
     cis: BTreeMap<(XId, MId), CiRec>,
     hls: HlsAvailabilityStore,

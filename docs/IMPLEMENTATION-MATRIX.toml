@@ -21189,7 +21189,7 @@ module = "crates/splot-parser/src/lib.rs"
 change_id = "reusable-stream-parser"
 owner = "core"
 risk = "low"
-notes = "Obus iterates borrowed OBUs of one caller-supplied unit at an absolute offset, with prefix, header and payload spans and the valid prefix before an error. TuFramer finds temporal units in caller-owned input that arrives in arbitrary pieces: it keeps the scan position, never the bytes, and reports a complete length, the smallest useful input length, the end, or a typed malformed, truncated or oversized outcome. UnitReader applies the same framing to a Read source and separates IVF records from the units in them. Parser adds the payload syntax and the stream state that later OBUs refer to: sequence and multi-frame header activation, frame unit boundaries, output flags and reference slots. A caller can supply sequence headers that the stream does not carry, and can get an event for each syntax element. A malformed payload end keeps the parsed syntax, and unknown state stays explicit. splot-validate takes its facts from Parser and owns the rules. All parse rules come from splot-core."
+notes = "Obus iterates borrowed OBUs of one caller-supplied unit at an absolute offset, with prefix, header and payload spans and the valid prefix before an error. TuFramer finds temporal units in caller-owned input that arrives in arbitrary pieces: it keeps the scan position, never the bytes, and reports a complete length, the smallest useful input length, the end, or a typed malformed, truncated or oversized outcome. UnitReader applies the same framing to a Read source and separates IVF records from the units in them. Parser adds the payload syntax and the stream state that later OBUs refer to: sequence and multi-frame header activation, frame unit boundaries, output flags and reference slots. A caller can supply sequence headers that the stream does not carry, and can get an event for each syntax element. A malformed payload end keeps the parsed syntax, and unknown state stays explicit. StreamInfo gives the profile, level, format, size, color and timing of each embedded layer after a temporal unit, and UnitFacts names the layers where it changed. A header that no frame uses is not a change. RandomAccess names the process that a layer can start with and the objects that its temporal unit does not contain. splot-validate takes its facts from Parser and owns the rules. All parse rules come from splot-core."
 
 [feature.status]
 mapped = "done"
@@ -21204,7 +21204,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-parser/tests/framing.rs", "crates/splot-parser/tests/parser.rs"]
+tests = ["crates/splot-parser/tests/framing.rs", "crates/splot-parser/tests/parser.rs", "crates/splot-parser/tests/stream_info.rs"]
 commands = ["cargo test -p splot-parser"]
 fixtures = []
 diagnostics = []
@@ -21221,7 +21221,7 @@ module = "crates/splot-validate/src/validator/streaming.rs"
 change_id = "streaming-validator-input"
 owner = "cli"
 risk = "low"
-notes = "Validator::validate_reader uses TemporalUnitReader and the same per-OBU validation engine as validate_bytes, preserving deferred-diagnostic order. Properties compare arbitrary raw/IVF-prefixed input and fragmented reads. Malformed input produces reports; I/O failure or an over-cap unit produces StreamValidateError. The CLI streams files and stdin; inspect still reads an in-memory bitstream."
+notes = "ValidationSession checks units or OBUs as the application receives them, with a limit for the findings it keeps, an explicit finish and a reset. Validator::validate_reader and validate_bytes read units from TemporalUnitReader into the same session, preserving deferred-diagnostic order. Properties compare arbitrary raw/IVF-prefixed input and fragmented reads. Malformed input produces reports; I/O failure or an over-cap unit produces StreamValidateError. The CLI streams files and stdin; inspect still reads an in-memory bitstream."
 
 [feature.status]
 mapped = "done"
@@ -21239,10 +21239,12 @@ perf = "not-applicable"
 tests = [
     "crates/splot-validate/src/validator/streaming.rs::tests",
     "crates/splot-validate/src/validator/streaming.rs::tests::streamed_matches_in_memory",
+    "crates/splot-validate/tests/session.rs",
     "crates/splot-cli/tests/cli.rs",
 ]
 commands = [
     "cargo test -p splot-validate --lib streaming",
+    "cargo test -p splot-validate --test session",
     "cargo test -p splot-cli --test cli",
     "cargo test -p splot-cli --test help_snapshots",
 ]
