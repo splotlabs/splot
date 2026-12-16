@@ -7,8 +7,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::{
-    MotionFieldLayout, StoredTemporalCell, TemporalMotionBlock, TemporalMotionCell,
-    TemporalMotionField, TemporalMotionFieldMetadata, TemporalMotionRows, record_motion_cells,
+    MotionFieldLayout, STORED_EMPTY, StoredTemporalCell, TemporalMotionBlock, TemporalMotionField,
+    TemporalMotionFieldMetadata, TemporalMotionRows, record_motion_cells,
 };
 
 pub_structs! {
@@ -70,7 +70,7 @@ impl TemporalMotionBand {
             let count = layout.width8().checked_mul(layout.rows8(index).len()).ok_or_else(err)?;
             cells.clear();
             cells.try_reserve_exact(count).map_err(|_| splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter reference motion band" })?;
-            cells.resize(count, TemporalMotionCell::STORED_EMPTY);
+            cells.resize(count, STORED_EMPTY);
             (self.layout, self.metadata, self.row_base8) = (layout, metadata.clone(), layout.rows8(index).start);
             Ok(())
         };
@@ -97,7 +97,7 @@ impl TemporalMotionBand {
             if blocks.is_empty() { return Ok(()); }
             let (rb, re, w8) = (self.row_base8, self.row_end8(), self.layout.width8);
             let cells = self.cells.owned_mut().ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-            record_motion_cells(cells, w8, rb..re, &self.metadata.ref_order_hints, blocks);
+            record_motion_cells(cells, w8, rb..re, blocks);
             Ok(())
         };
     }

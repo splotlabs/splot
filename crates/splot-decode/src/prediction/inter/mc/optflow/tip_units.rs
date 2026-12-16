@@ -63,6 +63,7 @@ impl TipUnits {
         }
     }
 
+    #[inline]
     pub(crate) fn stored_mvs(&self, index: usize) -> Option<[MotionVector; 2]> {
         self.cells.get(index).copied().map(stored_mvs)
     }

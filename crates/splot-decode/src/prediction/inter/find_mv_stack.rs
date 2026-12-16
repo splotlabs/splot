@@ -124,9 +124,9 @@ pub use neighbour_grid::{
 pub use temporal::reference_order_hints;
 pub use temporal::{
     MotionFieldLayout, OrderHintMvContext, OwnedTrajectoryFields, OwnedTrajectoryScratch,
-    StoredTemporalCell, TemporalBandPlan, TemporalMotionBand, TemporalMotionBlock,
+    StoredRef, StoredTemporalCell, TemporalBandPlan, TemporalMotionBand, TemporalMotionBlock,
     TemporalMotionField, TemporalMotionFieldMetadata, TemporalMvContext, TemporalMvView,
-    TemporalProjectionConfig, TipReferencePair, restricted_reference_mask,
+    TemporalProjectionConfig, TemporalRefs, TipReferencePair, restricted_reference_mask,
     tip_reference_pair_from_hints,
 };
 pub use warp_bank::{WarpParamBank, WarpParamStack};

@@ -332,7 +332,6 @@ inter_fns! {
             allow_intrabc: crate::filters::wienerns_lr::intrabc_records::frame_allows_intrabc(core),
             allow_local_intrabc: crate::filters::wienerns_lr::intrabc_records::frame_allows_local_intrabc(core),
             frame_is_switch: core.frame_type == Some(FrameType::Switch),
-            current_order_hint,
             temporal_first_frame: frame_temporal_first(sequence, core, ref_frame_idx, reference, current_order_hint, num_total_refs),
             tip_ref_pair: expected_tip_pair.map(|p| (p.past_ref, p.future_ref)),
             intra_tools: crate::pipeline::general_intra::GeneralIntraFrameTools::new(sequence, core),

@@ -5,7 +5,6 @@ use super::*;
 use crate::bitstream::tile_payload::{FrameCdfSubset, symbol_decoder};
 use crate::error::DecodeError as DE;
 use crate::filters::deblock::DeblockSubPuSize;
-use crate::prediction::inter::block::temporal::temporal_motion_block;
 use crate::prediction::inter::compound::CompoundBlockSyntax;
 use crate::prediction::inter::find_mv_stack::{
     CompoundMvCandidate, CompoundMvStack, find_mode_ctx,
@@ -272,7 +271,7 @@ test_fns! {
             s.exit_symbol().unwrap();
         }
 
-        let (reference, mv0, mv1) = (InterReferenceState::<u8>::empty().unwrap(), mv(8, -16), mv(-24, 40));
+        let (facts, mv0, mv1) = (facts(&order_hints(&[8, 10]), &[0, 1], 9, 2), mv(8, -16), mv(-24, 40));
         let records = |w, h, compound_blend, warp_params| {
             let placed = PlacedInterBlock {
                 luma: [16, 24, w, h].map(|v| v as u32), chroma_luma: [16, 24, w, h].map(|v| v as u32),
@@ -281,10 +280,10 @@ test_fns! {
                 block: InterBlock { ref_frame0: 0, ref_frame1: Some(1), mv: mv0, mv1, interp: ReconInterpolationFilter::EightTap, warp_params, bawp: BawpSyntax::default(), interintra: None, compound_blend, optflow_distances: None, residual: None },
             };
             let mut recs = Vec::new();
-            crate::test_support::with_auto_backend!(b => append_compound_temporal_motion(b, &mut recs, &reference, &[0, 1], &placed, None, 64, 64, 9)).unwrap();
+            crate::test_support::with_auto_backend!(b => append_temporal_motion(b, &mut recs, &facts, &placed, None, (64, 64))).unwrap();
             recs
         };
-        let whole = temporal_motion_block(&reference, &[0, 1], 6, 4, 4, 6, 64, 64, 9, 0, Some(1), mv0, mv1, [None, None]);
+        let whole = TemporalMotionBlock::new([6, 4, 4, 6], (64, 64), facts.temporal_refs([Some(0), Some(1)]), [mv0, mv1]);
         assert_eq!(records(16, 24, Blend::default(), [None, None]), [whole]);
         let warp = Some([1 << 16, 0, 2 << 16, 0, 1 << 16, -(1 << 16)]);
         for (w, h, blend, wp, len) in [(16, 24, Blend::default(), [warp, None], 6), (16, 24, Blend::default(), [None, warp], 6), (16, 16, Blend::Wedge { index: 0, sign: false }, [None, None], 4)] {

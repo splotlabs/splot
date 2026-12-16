@@ -77,7 +77,7 @@ inter_structs! {
         pub(super) enable_adaptive_mvd: bool, pub(super) allow_bawp: bool,
         pub(super) allow_warpmv_mode: bool, pub(super) allow_intrabc: bool,
         pub(super) allow_local_intrabc: bool, pub(super) frame_is_switch: bool,
-        pub(super) current_order_hint: u32, pub(super) temporal_first_frame: bool,
+        pub(super) temporal_first_frame: bool,
         pub(super) tip_ref_pair: Option<(i8, i8)>,
         pub(super) intra_tools: crate::pipeline::general_intra::GeneralIntraFrameTools,
         pub(super) segment_skip: u16, pub(super) segment_globalmv: u16,
@@ -210,8 +210,7 @@ impl<'a, T: ReconSample> TileDecodeContext<'a, T> {
     inter_fns! {
         fn recon(&self, tile_offset: ByteOffset, temporal: &'a TemporalMvContext) -> deferred_recon::ReconShared<'a, T> => deferred_recon::ReconShared::new(
             tile_offset, temporal, self.reference, (self.ref_frame_idx, &self.params.ref_facts),
-            self.sequence, self.core, self.params.mi_rows, self.params.mi_cols,
-            self.params.current_order_hint, self.params.luma_use_tcq, self.params.residual_use_ddt, self.params.bit_depth,
+            self.sequence, self.core, (self.params.mi_rows, self.params.mi_cols), self.params.luma_use_tcq, self.params.residual_use_ddt, self.params.bit_depth,
         );
         fn parse(&self) -> TileParseContext<'a> =>
             self.params.parse_context(self.sequence, self.core, super::super::previous_segment_handle(self.core, self.reference));
@@ -538,12 +537,12 @@ impl ReconRowEntry {
         pub(super) fn slot['a](&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> => slots.get(self.slot_index()?);
         pub(super) fn slot_mut['a](&self, slots: &'a mut [LeafSlot]) -> Option<&'a mut LeafSlot> => slots.get_mut(self.slot_index()?);
         pub(super) fn temporal_clear_record(
-            &self, origin: [usize; 2], slots: &[LeafSlot], mi_rows: usize, mi_cols: usize, current_order_hint: u32,
+            &self, origin: [usize; 2], slots: &[LeafSlot], mi_dims: (usize, usize),
         ) -> Option<TemporalMotionBlock> => {
             if !matches!(self.state, EntryState::Intra(_)) && !matches!(self.slot(slots), Some(LeafSlot::Intrabc(_))) { return None; }
             let (mi_row, mi_col, n4w, n4h) = self.publication.luma_tree_block(origin)?;
             if (mi_row | mi_col | n4w | n4h) & 1 == 0 { return None; }
-            Some(TemporalMotionBlock::new(mi_row, mi_col, n4w, n4h, mi_rows, mi_cols, current_order_hint, [None, None], [MotionVector::ZERO; 2], [None, None]))
+            Some(TemporalMotionBlock::clear([mi_row, mi_col, n4w, n4h], mi_dims))
         };
     }
 }
@@ -826,7 +825,7 @@ inter_fns! {
         let surface = &mut CurrentFrameSurface::OwnedRect(rect);
         let info = surface.info();
         let shared = context.recon(tile_offset, temporal);
-        let TileWalkParams { mi_rows, mi_cols, sb_h4, current_order_hint, record_motion, .. } = *context.params;
+        let TileWalkParams { mi_rows, mi_cols, sb_h4, record_motion, .. } = *context.params;
         'superblocks: for superblock in &mut row.superblocks {
             let entry_start = superblock.entries.start;
             let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else { break; };
@@ -834,7 +833,7 @@ inter_fns! {
             for (offset, entry) in entries.iter_mut().enumerate() {
                 let Some(LeafSlot::Inter(command)) = entry.slot(&row.slots) else {
                     if record_motion
-                        && let Some(clear) = entry.temporal_clear_record(superblock.origin, &row.slots, mi_rows, mi_cols, current_order_hint)
+                        && let Some(clear) = entry.temporal_clear_record(superblock.origin, &row.slots, (mi_rows, mi_cols))
                     {
                         row.temporal.push(clear);
                     }

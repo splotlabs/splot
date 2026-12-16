@@ -20,7 +20,7 @@ use super::super::{
 use super::super::{
     SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, block_reference_slot,
 };
-use super::compound_path::{FrameRefFacts, append_compound_temporal_motion};
+use super::compound_path::{FrameRefFacts, append_temporal_motion};
 #[cfg(feature = "block-evidence")]
 use super::resolve::WarpModelSource;
 use super::resolve::{
@@ -76,7 +76,7 @@ inter_structs! {
         pub(super) temporal_context: &'a TemporalMvContext, pub(super) sequence: &'a SequenceHeader,
         pub(super) core: &'a FrameHeaderCore, pub(super) luma_use_tcq: bool,
         pub(super) residual_use_ddt: bool, pub(super) bit_depth: BitDepth,
-        pub(super) mi_rows: usize, pub(super) mi_cols: usize, pub(super) current_order_hint: u32,
+        pub(super) mi_dims: (usize, usize),
         pub(super) tip: core::cell::OnceCell<tip::TipFramePlan>,
     }
 }
@@ -87,13 +87,13 @@ impl<'a, T: ReconSample> ReconShared<'a, T> {
         pub(super) fn new(
             tile_offset: ByteOffset, temporal_context: &'a TemporalMvContext,
             reference: &'a InterReferenceState<T>, (ref_frame_idx, ref_facts): (&'a [u32], &'a FrameRefFacts),
-            sequence: &'a SequenceHeader, core: &'a FrameHeaderCore, mi_rows: usize, mi_cols: usize,
-            current_order_hint: u32, luma_use_tcq: bool, residual_use_ddt: bool, bit_depth: BitDepth,
+            sequence: &'a SequenceHeader, core: &'a FrameHeaderCore, mi_dims: (usize, usize),
+            luma_use_tcq: bool, residual_use_ddt: bool, bit_depth: BitDepth,
         ) -> Self => Self {
             tile_offset, reference, ref_frame_idx, ref_facts,
             held: super::super::hold_row_references(reference, (ref_frame_idx, ref_facts), |_| true),
             temporal_context, sequence, core, luma_use_tcq, residual_use_ddt, bit_depth,
-            mi_rows, mi_cols, current_order_hint, tip: core::cell::OnceCell::new(),
+            mi_dims, tip: core::cell::OnceCell::new(),
         };
         fn tip(&self, info: DecodedFrameInfo) -> Result<&tip::TipFramePlan> => {
             if let Some(plan) = self.tip.get() { return Ok(plan); }
@@ -205,21 +205,12 @@ impl InterReconCommand {
                 clipped_rect_is_inside_band(usize::from(b.x), usize::from(b.y), w, h, ox >> sx, oy >> sy, side >> sx, side >> sy, storage.width(), storage.height())
             })))
         };
-        fn single_temporal_record[T: ReconSample](&self, shared: &ReconShared<'_, T>) -> TemporalMotionBlock => {
-            let b = &self.placed.block;
-            TemporalMotionBlock::new(
-                self.placed.luma_y() / 4, self.placed.luma_x() / 4, self.placed.luma_w() / 4, self.placed.luma_h() / 4,
-                shared.mi_rows, shared.mi_cols, shared.current_order_hint,
-                [shared.ref_facts.raw_order_hint(b.ref_frame0), b.ref_frame1.and_then(|r| shared.ref_facts.raw_order_hint(r))],
-                [b.mv, b.mv1], b.warp_params,
-            )
-        };
         fn refined(&self) -> Option<(bool, bool)> => match self.kind {
             InterReconKind::Compound { use_refinemv, refinemv_switchable } if use_refinemv || self.placed.block.optflow_distances.is_some() => Some((use_refinemv, refinemv_switchable)),
             _ => None,
         };
-        fn compound_records[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, shared: &ReconShared<'_, T>, motion: Option<&mc::RefinedUnits>) -> Result<()> =>
-            append_compound_temporal_motion(backend, records, shared.reference, shared.ref_frame_idx, &self.placed, motion, shared.mi_rows, shared.mi_cols, shared.current_order_hint);
+        fn append_records[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, shared: &ReconShared<'_, T>, motion: Option<&mc::RefinedUnits>) -> Result<()> =>
+            append_temporal_motion(backend, records, shared.ref_facts, &self.placed, motion, shared.mi_dims);
     }
 }
 
@@ -247,13 +238,10 @@ impl<T: ReconSample> InterReconScratch<T> {
                     backend, sink, &mut self.refined, &command.placed, flags,
                     ((shared.ref_frame_idx, &shared.held), shared.reference),
                     block_decoded.is_some(), shared.tile_offset,
-                    |units| records.map_or(Ok(()), |r| command.compound_records(backend, r, shared, Some(units))),
+                    |units| records.map_or(Ok(()), |r| command.append_records(backend, r, shared, Some(units))),
                 );
             }
-            if let Some(records) = records {
-                if let InterReconKind::Compound { .. } = command.kind { command.compound_records(backend, records, shared, None)?; }
-                else { records.push(command.single_temporal_record(shared)); }
-            }
+            if let Some(records) = records { command.append_records(backend, records, shared, None)?; }
             let Some(block_decoded) = block_decoded else { return Ok(()); };
             let lists = (shared.ref_frame_idx, &shared.held);
             match &mut *sink {

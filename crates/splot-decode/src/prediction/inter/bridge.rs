@@ -15,7 +15,9 @@ use crate::bitstream::tile_payload::{bridge_partition_frame_facts, visit_bridge_
 use crate::error::{DecodeHeaderStateError, Result};
 
 use super::MotionVector;
-use super::find_mv_stack::{MotionFieldLayout, TemporalMotionBlock, TemporalMotionField};
+use super::find_mv_stack::{
+    MotionFieldLayout, StoredRef, TemporalMotionBlock, TemporalMotionField, TemporalRefs,
+};
 use super::mc::{McBlockRect, motion_compensate_single_block_into};
 use super::mv_scaling::PlaneScaling;
 use super::reference::HeldFrameSamples;
@@ -75,7 +77,8 @@ br_fn! {
         let layout = MotionFieldLayout::new(mr, mc, sb_h4)?;
         let mut field = TemporalMotionField::new_with_metadata(mr, mc, true, (w, h), ref_ohs)?;
         field.set_band_rows8(layout.band_rows8());
-        field.record_block(TemporalMotionBlock::new(0, 0, mc, mr, mr, mc, cur_oh, [Some(ref_oh), None], [MotionVector::ZERO; 2], [None; 2]));
+        let refs = TemporalRefs::new(cur_oh, [Some(StoredRef::new(ref_oh, ref_ohs)), None]);
+        field.record_block(TemporalMotionBlock::new([0, 0, mc, mr], (mr, mc), refs, [MotionVector::ZERO; 2]));
         Some(field)
     }
 }

@@ -22,8 +22,11 @@ helpers! {
     fn tmv_field(mr: usize, mc: usize, hints: &[Option<u32>]) -> TemporalMotionField {
         TemporalMotionField::new_with_metadata(mr, mc, true, (mc * 4, mr * 4), hints).unwrap()
     }
-    fn tmv_block((r, c, w, h): (usize, usize, usize, usize), (mr, mc): (usize, usize), oh: u32, hints: [Option<u32>; 2], mvs: [MotionVector; 2], warp: [Option<[i32; 6]>; 2]) -> TemporalMotionBlock {
-        TemporalMotionBlock::new(r, c, w, h, mr, mc, oh, hints, mvs, warp)
+    fn tmv_refs(oh: u32, hints: [Option<u32>; 2], lists: &[Option<u32>]) -> TemporalRefs {
+        TemporalRefs::new(oh, hints.map(|h| h.map(|h| StoredRef::new(h, lists))))
+    }
+    fn tmv_block((r, c, w, h): (usize, usize, usize, usize), mi_dims: (usize, usize), refs: TemporalRefs, mvs: [MotionVector; 2]) -> TemporalMotionBlock {
+        TemporalMotionBlock::new([r, c, w, h], mi_dims, refs, mvs)
     }
     fn set_cell(field: &mut TemporalMotionField, y: usize, x: usize, ref_indices: [u8; 2], mvs: [CompressedTemporalMv; 2]) {
         field.set_cell(y, x, TemporalMotionCell { ref_indices, mvs });
@@ -171,7 +174,7 @@ helpers! {
 
 test_fns! {
     fn layout_allocation_compression_and_warp_storage() {
-        assert_eq!((size_of::<TemporalMotionBlock>(), size_of::<ProjectedTemporalMotionCell>()), (104, 8));
+        assert_eq!((size_of::<TemporalMotionBlock>(), size_of::<ProjectedTemporalMotionCell>()), (14, 8));
         let max_mi = 2 * (((1_usize << 16) + 7) >> 3);
         let (w8, h8, cells) = allocate_temporal_grid(max_mi, max_mi, (), None).unwrap();
         assert_eq!((w8, h8, cells.len()), (8192, 8192, 8192 * 8192));
@@ -190,15 +193,25 @@ test_fns! {
         let first = [1 << 16, 0, 2 << 16, 0, 1 << 16, -(1 << 16)];
         let second = [1 << 16, 0, -(3 << 16), 0, 1 << 16, 2 << 16];
         for wp in [[None, None], [Some(first), None], [None, Some(second)], [Some(first), Some(second)]] {
-            let mut walks = TemporalBlockMotion::new(mvs, wp).cell_walks(4, 6, 2);
-            for col in [6, 8, 10] {
-                let walked = walks.each_mut().map(CellMvWalk::next);
-                for list in 0..2 { assert_eq!(walked[list], wp[list].map_or(mvs[list], |p| warp_sub_mv_at(p, 4, 6, 8, col))); }
+            let refs = tmv_refs(4, [Some(2), Some(6)], &[Some(6), Some(2)]);
+            let (mut field, mut records) = (tmv_field(12, 11, &[]), Vec::new());
+            TemporalMotionBlock::append(&mut records, [4, 6, 6, 4], (12, 11), refs, mvs, wp);
+            field.record_blocks(&records);
+            assert_eq!(records.len() == 1, wp == [None, None]);
+            for (y8, x8) in (0..6).flat_map(|y| (0..6).map(move |x| (y, x))) {
+                let unit = [0, 1].map(|list| wp[list].map_or(mvs[list], |p| warp_sub_mv_at(p, 4, 6, y8 * 2, x8 * 2)));
+                let expected = if (2..4).contains(&y8) && x8 >= 3 { refs.cell(unit) } else { STORED_EMPTY };
+                assert_eq!(field.stored_cell(y8, x8), Some(expected));
             }
         }
         let params = [1 << 16, 0, 2 << 16, 3 << 10, 5 << 10, (1 << 16) - (7 << 10)];
         let mut field = tmv_field(32, 32, &[Some(2)]);
-        field.record_block(tmv_block((3, 5, 4, 4), (32, 32), 4, [Some(2), None], [MotionVector::ZERO; 2], [Some(params), None]));
+        let warped = |row| {
+            let mut records = Vec::new();
+            TemporalMotionBlock::append(&mut records, [row, 5, 4, 4], (32, 32), tmv_refs(4, [Some(2), None], &[Some(2)]), [MotionVector::ZERO; 2], [Some(params), None]);
+            records
+        };
+        field.record_blocks(&warped(3));
         let mut found = Vec::new();
         for y in 0..16 {
             for x in 0..16 {
@@ -213,7 +226,7 @@ test_fns! {
 
         let layout = MotionFieldLayout::new(32, 32, 16).unwrap();
         let mut band = ready_band(layout, &field.metadata(), 1);
-        band.record_blocks(&[tmv_block((15, 5, 4, 4), (32, 32), 4, [Some(2), None], [MotionVector::ZERO; 2], [Some(params), None])]).unwrap();
+        band.record_blocks(&warped(15)).unwrap();
         for (x8, col) in [(2, 5), (3, 7)] {
             assert_eq!(TemporalMotionCell::load(band.row(8).unwrap()[x8]).mvs[0], compress_tmvp_mv(warp_sub_mv_at(params, 15, 5, 17, col)));
         }
@@ -227,8 +240,8 @@ test_fns! {
         let mut first = bands[0].clone();
         let rebuilt = TemporalMotionField::from_bands(layout, &meta, bands).unwrap();
         assert_eq!((rebuilt.row(0).unwrap().as_ptr(), rebuilt.cell(0, 0)), (first.row(0).unwrap().as_ptr(), expected));
-        let clear = tmv_block((0, 0, 2, 2), (4, 4), 1, [None; 2], [MotionVector::ZERO; 2], [None; 2]);
-        let marked = tmv_block((0, 0, 2, 2), (4, 4), 1, [Some(0), None], [mv(8, -12), MotionVector::ZERO], [None; 2]);
+        let clear = TemporalMotionBlock::clear([0, 0, 2, 2], (4, 4));
+        let marked = tmv_block((0, 0, 2, 2), (4, 4), tmv_refs(1, [Some(0), None], &[Some(0)]), [mv(8, -12), MotionVector::ZERO]);
         first.record_blocks(&[]).unwrap();
         assert!(first.record_blocks(&[clear, clear]).is_err());
         drop(rebuilt);
@@ -251,29 +264,29 @@ test_fns! {
 
         let (l16, m16) = (MotionFieldLayout::new(16, 16, 16).unwrap(), tmv_field(16, 16, &[Some(2)]).metadata());
         let mut b16 = ready_band(l16, &m16, 0);
-        b16.record_blocks(&[tmv_block((0, 0, 16, 16), (16, 16), 4, [Some(2), None], [mv(8, -12), MotionVector::ZERO], [None; 2])]).unwrap();
-        assert!(b16.cells.cells().iter().all(|&c| c != TemporalMotionCell::STORED_EMPTY));
+        b16.record_blocks(&[tmv_block((0, 0, 16, 16), (16, 16), tmv_refs(4, [Some(2), None], &[Some(2)]), [mv(8, -12), MotionVector::ZERO])]).unwrap();
+        assert!(b16.cells.cells().iter().all(|&c| c != STORED_EMPTY));
         b16 = b16.into_shared();
         b16.reset(l16, &m16, 0).unwrap();
-        assert!(b16.cells.cells().len() == 64 && b16.cells.cells().iter().all(|&c| c == TemporalMotionCell::STORED_EMPTY));
+        assert!(b16.cells.cells().len() == 64 && b16.cells.cells().iter().all(|&c| c == STORED_EMPTY));
 
         assert_eq!(*reference_order_hints(&[0, 1, 2, 3], &ref_state(&[true, false, true, true], &[8, 9, 12, u32::MAX])), [Some(8), None, Some(12), None]);
         for (block_hints, exp) in [([Some(3), Some(1)], [2, 0]), ([Some(u32::MAX), Some(1)], [0, RESTRICTED_TEMPORAL_REF])] {
             let mut f = tmv_field(2, 2, &[Some(1), None, Some(3)]);
-            f.record_block(tmv_block((0, 0, 2, 2), (2, 2), 4, block_hints, [mv(8, 16), mv(24, 32)], [None; 2]));
+            f.record_block(tmv_block((0, 0, 2, 2), (2, 2), tmv_refs(4, block_hints, &f.ref_order_hints), [mv(8, 16), mv(24, 32)]));
             assert_eq!(f.cell(0, 0).unwrap().ref_indices, exp);
         }
         for src_list in 0..2 {
             let mut f = tmv_field(2, 2, &[Some(7)]);
             let (mut hints, mut mvs) = ([None; 2], [MotionVector::ZERO; 2]);
             (hints[src_list], mvs[src_list]) = (Some(7), mv(8, -12));
-            f.record_block(tmv_block((0, 0, 2, 2), (2, 2), 8, hints, mvs, [None; 2]));
+            f.record_block(tmv_block((0, 0, 2, 2), (2, 2), tmv_refs(8, hints, &f.ref_order_hints), mvs));
             let c = f.cell(0, 0).unwrap();
             assert_eq!((c.ref_indices, c.mvs.map(uncompress_tmvp_mv)), ([0; 2], [mv(8, -12); 2]));
         }
         for (input, exp) in [([Some(1), Some(3)], [Some(3), Some(1)]), ([Some(5), Some(6)], [Some(6), Some(5)]), ([Some(6), Some(3)], [Some(3), Some(6)]), ([Some(3), Some(6)], [Some(3), Some(6)])] {
             let mut f = tmv_field(2, 2, &[Some(1), Some(3), Some(5), Some(6)]);
-            f.record_block(tmv_block((0, 0, 2, 2), (2, 2), 4, input, [mv(8, 16), mv(24, 32)], [None; 2]));
+            f.record_block(tmv_block((0, 0, 2, 2), (2, 2), tmv_refs(4, input, &f.ref_order_hints), [mv(8, 16), mv(24, 32)]));
             let c = f.cell(0, 0).unwrap();
             assert_eq!(c.ref_indices.map(|i| f.ref_order_hints[usize::from(i)]), exp);
             assert_eq!((uncompress_tmvp_mv(c.mvs[0]).row, uncompress_tmvp_mv(c.mvs[1]).row), if input != exp { (24, 8) } else { (8, 24) });
@@ -289,14 +302,14 @@ test_fns! {
             }
         }
         let mi_cols = specs.len() * 2;
-        let blocks: Vec<_> = specs.into_iter().enumerate().map(|(i, (h0, h1, mvs))| tmv_block((0, i * 2, 2, 2), (2, mi_cols), 4, [h0, h1], mvs, [None; 2])).collect();
+        let blocks: Vec<_> = specs.into_iter().enumerate().map(|(i, (h0, h1, mvs))| tmv_block((0, i * 2, 2, 2), (2, mi_cols), tmv_refs(4, [h0, h1], &f_hints), mvs)).collect();
         let (mut per, mut carried) = (tmv_field(2, mi_cols, &f_hints), tmv_field(2, mi_cols, &f_hints));
         for &b in &blocks { per.record_block(b); }
         carried.record_blocks(&blocks);
         assert_eq!(carried, per);
 
         let hints = [Some(2), Some(6)];
-        let rec = |c, w, mvs| tmv_block((0, c, w, 2), (4, 11), 4, hints, mvs, [None; 2]);
+        let rec = |c, w, mvs| tmv_block((0, c, w, 2), (4, 11), tmv_refs(4, hints, &hints), mvs);
         let (m_a, m_b) = ([mv(8, -12), MotionVector::ZERO], [MotionVector::ZERO, mv(8, -12)]);
         let seq = [rec(0, 2, m_a), rec(2, 2, m_a), rec(4, 2, m_b), rec(6, 2, m_b), rec(8, 2, m_b), rec(10, 1, m_b)];
         let mut merged = Vec::new();
@@ -308,7 +321,7 @@ test_fns! {
         let mk_m = |recs: &[TemporalMotionBlock]| { let mut f = tmv_field(4, 11, &hints); f.record_blocks(recs); f };
         assert_eq!(mk_m(&merged), mk_m(&seq));
 
-        let wb = |r, c, w, h| tmv_block((r, c, w, h), (11, 13), 4, [Some(1), Some(6)], [mv(8, -16), mv(-24, 40)], [None; 2]);
+        let wb = |r, c, w, h| tmv_block((r, c, w, h), (11, 13), tmv_refs(4, [Some(1), Some(6)], &[Some(1), Some(6)]), [mv(8, -16), mv(-24, 40)]);
         for (r, c, w, h) in [(1, 3, 4, 6), (5, 7, 8, 8), (8, 10, 6, 4), (0, 0, 2, 2)] {
             let (mut whole, mut split) = (tmv_field(11, 13, &[Some(1), Some(6)]), tmv_field(11, 13, &[Some(1), Some(6)]));
             whole.record_block(wb(r, c, w, h));
@@ -331,7 +344,7 @@ test_fns! {
                     let sec = next(2) == 0;
                     ([hints[0], hints[1].filter(|_| sec)], [rmv(&mut next), rmv(&mut next)])
                 } else { ([None; 2], [MotionVector::ZERO; 2]) };
-                (tmv_block((r, c, w, h), (mr, mc), 4, bh, mvs, [None; 2]), inter || (r | c | w | h) & 1 != 0)
+                (tmv_block((r, c, w, h), (mr, mc), tmv_refs(4, bh, &hints), mvs), inter || (r | c | w | h) & 1 != 0)
             }).collect();
             if seed.is_multiple_of(2) { for i in (1..recs.len()).rev() { recs.swap(i, next(i as u32 + 1)); } }
             let every: Vec<_> = recs.iter().map(|&(b, _)| b).collect();
@@ -417,7 +430,7 @@ test_fns! {
 
         let r_hints = reference_order_hints(&[0, 1], &ref_state(&[true, true], &[2, u32::MAX]));
         let mut s_r = tmv_field(4, 4, &r_hints);
-        s_r.record_block(tmv_block((0, 0, 4, 4), (4, 4), 8, [Some(u32::MAX), None], [mv(8, -16), MotionVector::ZERO], [None; 2]));
+        s_r.record_block(tmv_block((0, 0, 4, 4), (4, 4), tmv_refs(8, [Some(u32::MAX), None], &r_hints), [mv(8, -16), MotionVector::ZERO]));
         let mut o_r = ProjectedTemporalMotionField::new(4, 4).unwrap();
         project_field(&s_r, (8, 6), (0, 0, None), &[Some(2), Some(8)], None, &mut o_r);
         for (y8, x8) in [(0, 0), (0, 1), (1, 0), (1, 1)] { assert_eq!(o_r.cell(y8, x8), Some(pcell(mv(8, -16), 0))); }
@@ -434,7 +447,7 @@ test_fns! {
         let mut tr = TrajectoryState::new((112, 252), 6, 1, 8).unwrap();
         tr.whole_band().unwrap().observe_projection(0, Some(1), 54, 125, mv(64, -256), 1, 2, false);
         let mut s_rej = tmv_field(112, 252, &[Some(0)]);
-        s_rej.record_block(tmv_block((110, 242, 2, 2), (112, 252), 4, [Some(0), None], [mv(36, -160), MotionVector::ZERO], [None; 2]));
+        s_rej.record_block(tmv_block((110, 242, 2, 2), (112, 252), tmv_refs(4, [Some(0), None], &[Some(0)]), [mv(36, -160), MotionVector::ZERO]));
         let mut o_rej = ProjectedTemporalMotionField::new(112, 252).unwrap();
         project_field(&s_rej, (4, 5), (1, 1, None), &[Some(6), Some(4), None, None, None, Some(0)], Some(&mut tr), &mut o_rej);
         assert_eq!(tr.into_fields()[5].cell(54, 123), Some(mv(68, -288)));

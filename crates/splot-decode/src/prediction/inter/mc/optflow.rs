@@ -66,13 +66,15 @@ impl Default for GridProgram {
     }
 }
 
+/// The refined motion at the precision of its base, with halves rounded away from the base.
+#[inline]
 fn stored_mvs(cell: MotionCell) -> [MotionVector; 2] {
+    let round = |refined: i32, base: i32| (refined + i32::from(refined >= base * 2)) >> 1;
     core::array::from_fn(|r| {
-        let b = cell.base_mvs[r];
-        let [dr, dc] = [cell.mvs[r][0] - b.row * 2, cell.mvs[r][1] - b.col * 2];
+        let ([row, col], base) = (cell.mvs[r], cell.base_mvs[r]);
         MotionVector {
-            row: b.row + round2_signed_i32(dr, 1),
-            col: b.col + round2_signed_i32(dc, 1),
+            row: round(row, base.row),
+            col: round(col, base.col),
         }
     })
 }
@@ -1193,6 +1195,22 @@ mod tests {
     use super::super::blend::blend_nonuniform_implicit_mask;
     use super::*;
     use crate::prediction::inter::mv_scaling::derive_plane_scaling;
+
+    #[test]
+    fn stored_motion_rounds_halves_away_from_its_base() {
+        for (base, refined) in (-40..=40).flat_map(|b| (-200..=200).map(move |r| (b, r))) {
+            let mv = MotionVector {
+                row: base,
+                col: -base,
+            };
+            let cell = MotionCell {
+                base_mvs: [mv; 2],
+                mvs: [[refined, -refined]; 2],
+            };
+            let row = base + round2_signed_i32(refined - base * 2, 1);
+            assert_eq!(stored_mvs(cell), [MotionVector { row, col: -row }; 2]);
+        }
+    }
 
     #[test]
     fn subsampling_rounding_matches_round2_signed() {
