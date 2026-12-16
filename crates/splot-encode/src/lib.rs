@@ -93,7 +93,7 @@ pub use content::{
     ChromaSamplePosition, ContentDescription, ContentLightLevel, FrameHash, FrameMetadata,
     KeyFrameMetadata, MasteringDisplay,
 };
-pub use encoder::{Encoder, Packet, StatsSink};
+pub use encoder::{Encoder, Packet, PacketDelay, StatsSink};
 pub use error::{Error, Result};
 pub use frame::SourceFrame;
 pub use mux::{MuxOptions, MuxStream, mux_streams};

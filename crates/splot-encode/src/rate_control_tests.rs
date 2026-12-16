@@ -406,6 +406,7 @@ fn avm_decodes_rate_controlled_streams_like_splot() {
 fn stats(frame_index: u64, qp: u16, bits: u64) -> FrameStats {
     FrameStats {
         frame_index,
+        display_index: frame_index,
         pts: frame_index,
         qp,
         bits,

@@ -670,8 +670,6 @@ impl DecoderBuffer {
 /// [`crate::Config::first_pass`].
 pub struct FirstPass {
     encoder: crate::Encoder,
-    /// The input index of each sent frame, by `pts`.
-    index: std::collections::BTreeMap<u64, usize>,
     bits: Vec<u64>,
 }
 
@@ -685,18 +683,18 @@ impl FirstPass {
         config.validate()?;
         Ok(Self {
             encoder: crate::Encoder::new(config.first_pass_config()?)?,
-            index: std::collections::BTreeMap::new(),
             bits: Vec::new(),
         })
     }
 
     /// Codes `frame`, the next input frame, built for the second pass's
-    /// configuration.
+    /// configuration. Request the same key frames in the second pass
+    /// ([`crate::SourceFrame::with_key_frame`]): if not, a key frame gets the
+    /// bits of a different frame type.
     ///
     /// # Errors
     /// Returns the encoder's error.
     pub fn send_frame(&mut self, frame: crate::SourceFrame) -> Result<()> {
-        self.index.insert(frame.pts(), self.bits.len());
         self.bits.push(0);
         self.encoder.send_frame(frame)?;
         self.drain()
@@ -715,10 +713,9 @@ impl FirstPass {
     fn drain(&mut self) -> Result<()> {
         while let Some(packet) = self.encoder.receive_packet()? {
             for stats in packet.stats {
-                if let Some(bits) = self
-                    .index
-                    .get(&stats.pts)
-                    .and_then(|&at| self.bits.get_mut(at))
+                if let Some(bits) = usize::try_from(stats.display_index)
+                    .ok()
+                    .and_then(|at| self.bits.get_mut(at))
                 {
                     *bits = bits.saturating_add(stats.bits);
                 }
