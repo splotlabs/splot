@@ -1352,82 +1352,56 @@ pub fn cdef_gather_chroma_pair_with<T: ReconSample>(
     }))
 }
 
-/// Widens an interior `(w + 4) x (h + 4)` CDEF tap window from `samples` into `pad`.
-#[expect(clippy::too_many_arguments)]
+/// Widens `rows` rows of `span` samples (1 to 12), `stride` apart from `samples[first]` on, into
+/// `pad` from lane `at` on; `false` when either side cannot hold them.
 #[inline]
-pub fn cdef_gather_interior_rows<T: ReconSample>(
+pub fn cdef_gather_rows_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &[T],
-    width: usize,
     stride: usize,
     pad: &mut [u16; CDEF_PADDED_AREA],
-    x0: usize,
-    y0: usize,
-    w: usize,
-    h: usize,
-) -> Option<bool> {
-    fn copy_rows<const SPAN: usize, const ROWS: usize, T: ReconSample>(
+    (first, at): (usize, usize),
+    (span, rows): (usize, usize),
+) -> bool {
+    fn copy<const HALF: usize, T: ReconSample>(
         backend: SimdBackend,
-        samples: &[T],
-        width: usize,
-        stride: usize,
-        pad: &mut [u16; CDEF_PADDED_AREA],
-        x0: usize,
-        y0: usize,
-    ) -> bool {
-        const { assert!(SPAN >= 8 && SPAN <= 16) };
-        let Some(left) = x0.checked_sub(2) else {
-            return false;
-        };
-        if left + SPAN > width {
-            return false;
-        }
-        let Some(mut base) = y0
-            .checked_sub(2)
-            .and_then(|top| top.checked_mul(stride))
-            .and_then(|row| row.checked_add(left))
-        else {
-            return false;
-        };
+        (samples, stride): (&[T], usize),
+        pad: &mut [u16],
+        (span, rows): (usize, usize),
+    ) -> Option<()> {
         splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
-            for r in 0..ROWS {
-                let (Some(src), Some(dst)) = (
-                    samples.get(base..).and_then(<[T]>::first_chunk::<SPAN>),
-                    pad.get_mut(r * CDEF_PADDED_SIDE..)
-                        .and_then(<[u16]>::first_chunk_mut::<SPAN>),
-                ) else {
-                    return false;
-                };
+            for row in 0..rows {
+                let src = samples.get(row * stride..)?.get(..span)?;
+                let dst = pad.get_mut(row * CDEF_PADDED_SIDE..)?.get_mut(..span)?;
                 if let Some(words) = T::u16_slice(src) {
-                    u16x8::from_slice(simd, &words[..8]).store_slice(&mut dst[..8]);
-                    if SPAN > 8 {
-                        u16x8::from_slice(simd, &words[SPAN - 8..])
-                            .store_slice(&mut dst[SPAN - 8..]);
-                    }
-                } else if let Some(bytes) = T::u8_slice(src) {
-                    let lo64 = bytes.first_chunk::<8>().map_or(0, |r| u64::from_le_bytes(*r));
-                    let hi64 = bytes.last_chunk::<8>().map_or(0, |r| u64::from_le_bytes(*r));
-                    let (lo, hi) = simd.widen_u8x16(
-                        u64x2::load_array(simd, [lo64, hi64]).bitcast::<u8x16<_>>(),
-                    );
-                    lo.store_slice(&mut dst[..8]);
-                    if SPAN > 8 {
-                        hi.store_slice(&mut dst[SPAN - 8..]);
-                    }
+                    *dst.first_chunk_mut::<HALF>()? = *words.first_chunk()?;
+                    *dst.last_chunk_mut::<HALF>()? = *words.last_chunk()?;
                 } else {
-                    return false;
+                    let bytes = T::u8_slice(src)?;
+                    let mut ends = [[0u8; 8]; 2];
+                    *ends[0].first_chunk_mut::<HALF>()? = *bytes.first_chunk()?;
+                    *ends[1].first_chunk_mut::<HALF>()? = *bytes.last_chunk()?;
+                    let ends = u64x2::load_array(simd, ends.map(u64::from_le_bytes));
+                    let (head, tail) = simd.widen_u8x16(ends.bitcast::<u8x16<_>>());
+                    *dst.first_chunk_mut::<HALF>()? = *head.as_slice().first_chunk()?;
+                    *dst.last_chunk_mut::<HALF>()? = *tail.as_slice().first_chunk()?;
                 }
-                base += stride;
             }
-            true
+            Some(())
         }))
     }
-    Some(match (w, h) {
-        (8, 8) => copy_rows::<12, 12, T>(backend, samples, width, stride, pad, x0, y0),
-        (4, 4) => copy_rows::<8, 8, T>(backend, samples, width, stride, pad, x0, y0),
-        (4, 8) => copy_rows::<8, 12, T>(backend, samples, width, stride, pad, x0, y0),
-        _ => return None,
-    })
+    let (Some(samples), Some(pad)) = (samples.get(first..), pad.get_mut(at..)) else {
+        return false;
+    };
+    let (source, size) = ((samples, stride), (span, rows));
+    match span {
+        8..=12 => copy::<8, T>(backend, source, pad, size),
+        4..=7 => copy::<4, T>(backend, source, pad, size),
+        2..=3 => copy::<2, T>(backend, source, pad, size),
+        1 => copy::<1, T>(backend, source, pad, size),
+        _ => None,
+    }
+    .is_some()
 }
 
 const fn constrain_damping_adj(threshold: i32, damping: i32) -> i32 {
@@ -1694,8 +1668,37 @@ mod tests {
         }
     }
 
+    fn gathered_rows_match_plain_copy<T: ReconSample>() {
+        const STRIDE: usize = 15;
+        let backend = crate::test_backend();
+        let samples: Vec<T> = (0..STRIDE * 13)
+            .map(|idx| T::try_from_u16((idx * 37) as u16 & T::MAX_VALUE).unwrap())
+            .collect();
+        for (span, rows) in (0..=13).flat_map(|span| (1..=12).map(move |rows| (span, rows))) {
+            for at in [0, 1, 2, 2 * CDEF_PADDED_SIDE + 1] {
+                let (mut pad, valid) = ([7; CDEF_PADDED_AREA], (1..=12).contains(&span));
+                let mut want = pad;
+                for (row, col) in (0..rows).flat_map(|row| (0..span).map(move |col| (row, col))) {
+                    if valid {
+                        want[at + row * CDEF_PADDED_SIDE + col] =
+                            samples[3 + row * STRIDE + col].to_u16();
+                    }
+                }
+                let size = (span, rows);
+                let mut gather = |samples: &[T]| {
+                    cdef_gather_rows_with(backend, samples, STRIDE, &mut pad, (3, at), size)
+                };
+                assert_eq!(gather(&samples), valid);
+                assert!(!gather(&samples[..2 + (rows - 1) * STRIDE + span]));
+                assert_eq!(pad, want);
+            }
+        }
+    }
+
     #[test]
     fn block_boundary_pair_and_flat_match_oracle() {
+        gathered_rows_match_plain_copy::<u8>();
+        gathered_rows_match_plain_copy::<u16>();
         let (backend, mut state) = (crate::test_backend(), 0x1234_5678u32);
         for (shift, max_s) in [(0u32, 255u32), (2, 1023), (4, 4095)] {
             for pat in 0..4u32 {

@@ -581,7 +581,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             (rec.stripes.ranges, rec.stripes.lifecycles, rec.filter_windows) = (core::mem::take(&mut self.ranges), core::mem::take(self.stripe_state.get_mut()), core::mem::take(self.windows.get_mut()));
             if let Some(r) = self.deblock_records.into_inner() {
                 if !rec.deblock_blocks.is_empty() || !rec.chroma_deblock_blocks.is_empty() { return Err(lr_pipeline_state_error()); }
-                (rec.deblock_grids, rec.deblock_blocks, rec.chroma_deblock_blocks, rec.has_deblock_sub_pu) = (r.grids, r.blocks, r.chroma, r.has_sub_pu);
+                (rec.deblock_grids, rec.deblock_blocks, rec.chroma_deblock_blocks) = (r.grids, r.blocks, r.chroma);
             }
             if let Some(g) = self.cdef_grid.take() { rec.cdef_grid_values = g.into_values(); }
             if let Some(g) = self.gdf_grid.take() { rec.gdf_grid_values = g.into_values(); }
@@ -675,7 +675,7 @@ def_fns! {
         let (r, c) = ((y / MI_SIZE).saturating_mul(scale_y), (x / MI_SIZE).saturating_mul(scale_x));
         Some(DeblockBlock {
             r: r as u16, c: c as u16, n4w: shape.width4().saturating_mul(scale_x) as u8, n4h: shape.height4().saturating_mul(scale_y) as u8,
-            tx: chroma_tx as u8, skip: false, lossless, qindex, prediction: DeblockPredictionUnit::new(r, c, chroma_tx), sub_pu_size: None,
+            tx: chroma_tx as u8, skip: false, lossless, qindex, prediction: DeblockPredictionUnit::new(r, c), sub_pu_size: None,
         })
     };
 }

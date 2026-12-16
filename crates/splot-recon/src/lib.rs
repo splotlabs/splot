@@ -159,7 +159,7 @@ pub use cdef_filter::{
     CdefSegmentBlock, CdefSegmentOutput, CdefStrengths, CdefUnitFilters,
     cdef_direction_padded_with, cdef_filter_block_boundary_to_valid_stride_with,
     cdef_filter_block_chroma_pair_with, cdef_filter_block_interior_to_valid_stride_with,
-    cdef_filter_segment_with, cdef_gather_chroma_pair_with, cdef_gather_interior_rows,
+    cdef_filter_segment_with, cdef_gather_chroma_pair_with, cdef_gather_rows_with,
     cdef_publish_chroma_pair_with, cdef_row_holds_value_with, cdef_window_flat_with,
 };
 #[cfg(any(test, feature = "test-oracle"))]

@@ -894,16 +894,6 @@ fn prepare_filter_sink(
         None
     };
     let mut records = FrameFilterRecords::default();
-    records.has_deblock_sub_pu = [
-        recorder
-            .deblock_blocks
-            .iter()
-            .any(|block| block.sub_pu_size.is_some()),
-        recorder
-            .chroma_blocks
-            .iter()
-            .any(|block| block.sub_pu_size.is_some()),
-    ];
     records.deblock_blocks.clone_from(&recorder.deblock_blocks);
     records
         .chroma_deblock_blocks

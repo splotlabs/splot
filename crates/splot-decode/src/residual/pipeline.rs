@@ -111,7 +111,7 @@ impl DeblockRecorder<'_> {
             let luma = crate::filters::deblock::DeblockBlock {
                 r: r as u16, c: c as u16, n4w: n4w as u8, n4h: n4h as u8, tx: luma_tx as u8,
                 skip: false, lossless: self.lossless, qindex: self.qindex,
-                prediction: crate::filters::deblock::DeblockPredictionUnit::new(self.block_r, self.block_c, luma_tx),
+                prediction: crate::filters::deblock::DeblockPredictionUnit::new(self.block_r, self.block_c),
                 sub_pu_size: None,
             };
             self.needs.record_luma(self.blocks, self.tx_skip_records, luma, eob);

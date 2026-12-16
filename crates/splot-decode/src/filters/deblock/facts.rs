@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use core::ops::Range;
+
 use splot_core::tables::conversion::{TX_HEIGHT_LOG2, TX_WIDTH_LOG2};
 
 use super::grid::{block_cells, reset, resize};
-use super::{DeblockBlock, DeblockError, MI_SIZE};
+use super::{DeblockBlock, DeblockError, DeblockSubPuSize, MI_SIZE};
 use crate::support::fill_mi_run;
 
 pub(super) const SKIP: u16 = 1 << 6;
@@ -12,6 +14,8 @@ pub(super) const LOSSLESS: u16 = 1 << 7;
 pub(super) const EDGE_V: u16 = 1 << 8;
 pub(super) const EDGE_H: u16 = 1 << 9;
 pub(super) const COVERED: u16 = 1 << 10;
+pub(super) const SUB_V: u16 = 1 << 11;
+pub(super) const SUB_H: u16 = 1 << 12;
 const NO_EDGE: u8 = u8::MAX;
 
 const SIZE_CODES_BY_TX: [u16; TX_WIDTH_LOG2.len()] = {
@@ -54,17 +58,17 @@ impl PlaneFacts {
             let cells = start..start.checked_add(len)?;
             Some([self.keys.get(cells.clone())?, self.info.get(cells.clone())?, self.qindex.get(cells)?])
         };
-        pub(super) fn paint_records(&mut self, records: &[DeblockBlock], extent: (usize, usize), sub: (usize, usize)) => {
+        pub(super) fn paint_records(&mut self, records: &[DeblockBlock], extent: (usize, usize), sub: (usize, usize), sub_pu: bool) => {
             if records.is_empty() { return; }
             match sub {
-                (0, 0) => self.paint_subsampled(records, extent, (0, 0)),
-                (1, 1) => self.paint_subsampled(records, extent, (1, 1)),
-                (1, 0) => self.paint_subsampled(records, extent, (1, 0)),
-                sub => self.paint_subsampled(records, extent, sub),
+                (0, 0) => self.paint_subsampled(records, extent, (0, 0), sub_pu),
+                (1, 1) => self.paint_subsampled(records, extent, (1, 1), sub_pu),
+                (1, 0) => self.paint_subsampled(records, extent, (1, 0), sub_pu),
+                sub => self.paint_subsampled(records, extent, sub, sub_pu),
             }
         };
         #[inline(always)]
-        fn paint_subsampled(&mut self, records: &[DeblockBlock], extent: (usize, usize), (sub_x, sub_y): (usize, usize)) => {
+        fn paint_subsampled(&mut self, records: &[DeblockBlock], extent: (usize, usize), (sub_x, sub_y): (usize, usize), sub_pu: bool) => {
             let stride = self.stride;
             for block in records {
                 let [rows, cols] = block_cells(block, extent, (sub_x, sub_y));
@@ -78,6 +82,26 @@ impl PlaneFacts {
                     edges: [edge(x, cols.start), edge(y, rows.start)],
                 };
                 self.paint(rect, cols.len());
+                if sub_pu && let Some(size) = block.sub_pu_size { self.mark_sub_pus(size_code, size, [&rows, &cols], (x, y), (sub_x, sub_y)); }
+            }
+        };
+        /// Marks the sub-prediction-unit edges inside one painted record and lowers its size codes to the unit.
+        fn mark_sub_pus(&mut self, codes: u16, size: DeblockSubPuSize, [rows, cols]: [&Range<usize>; 2], (x, y): (usize, usize), (sub_x, sub_y): (usize, usize)) => {
+            let axis = |code: u16, unit: usize, base: usize, first: usize, bit: u16| {
+                let tx = 2usize << code;
+                let reach = if (first * MI_SIZE).saturating_sub(base) & (tx - 1) == 0 { tx } else { tx / 2 };
+                let mark = move |cell: usize| if tx >= unit && cell * MI_SIZE > base && (cell * MI_SIZE - base) & (unit - 1) == 0 { bit } else { 0 };
+                (reach.min(unit.max(MI_SIZE)).ilog2() as u16 - 1, mark)
+            };
+            let (width, mark_col) = axis(codes & 7, (usize::from(size.width) >> sub_x).max(1), x, cols.start, SUB_V);
+            let (height, mark_row) = axis(codes >> 3, (usize::from(size.height) >> sub_y).max(1), y, rows.start, SUB_H);
+            let mut set = [0u16; 16];
+            for (set, col) in set.iter_mut().zip(cols.clone()) { *set = width | height << 3 | mark_col(col); }
+            for row in rows.clone() {
+                let at = row * self.stride + cols.start;
+                let Some(cells) = self.info.get_mut(at..at + cols.len()) else { return; };
+                let edge = mark_row(row);
+                for (cell, set) in cells.iter_mut().zip(&set) { *cell = *cell & !0x3f | set | edge; }
             }
         };
         #[inline(always)]

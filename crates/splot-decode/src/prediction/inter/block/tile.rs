@@ -60,7 +60,6 @@ inter_structs! {
         pub(super) deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
         pub(super) chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
         pub(super) tx_skip_records: Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
-        pub(super) has_sub_pu: [bool; 2],
     }
     #[derive(Clone)]
     pub(crate) struct TileWalkParams {
@@ -691,7 +690,6 @@ impl ParseProgress {
             if !records.deblock_blocks.is_empty() || !records.chroma_deblock_blocks.is_empty() {
                 core::mem::swap(&mut target.deblock_blocks, &mut records.deblock_blocks);
                 core::mem::swap(&mut target.chroma_deblock_blocks, &mut records.chroma_deblock_blocks);
-                target.has_deblock_sub_pu = core::mem::take(&mut records.has_deblock_sub_pu);
             }
         };
         pub(super) fn reserve(&self, capacity: usize) -> Result<()> => {

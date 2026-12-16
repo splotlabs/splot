@@ -19,13 +19,7 @@ impl TileFilterRecords {
         #[expect(clippy::too_many_arguments)]
         pub(super) fn record_inter_leaf(&mut self, frontier: &DecodeBlockFrontier, residual: Option<&InterResidual>, sub_pu_size: Option<DeblockSubPuSize>, qindex: u32, lossless: bool, chroma_format: ChromaFormatIdc, residual_blocks: &[InterResidualBlock]) -> Result<()> => {
             if !self.needs.any() { return Ok(()); }
-            let before = [self.deblock_blocks.len(), self.chroma_deblock_blocks.len()];
-            record_inter_deblock_leaf(frontier, residual, sub_pu_size, qindex, lossless, (&mut self.deblock_blocks, &mut self.chroma_deblock_blocks, &mut self.tx_skip_records), self.needs, chroma_format, residual_blocks)?;
-            if sub_pu_size.is_some() {
-                self.has_sub_pu[0] |= self.deblock_blocks.len() > before[0];
-                self.has_sub_pu[1] |= self.chroma_deblock_blocks.len() > before[1];
-            }
-            Ok(())
+            record_inter_deblock_leaf(frontier, residual, sub_pu_size, qindex, lossless, (&mut self.deblock_blocks, &mut self.chroma_deblock_blocks, &mut self.tx_skip_records), self.needs, chroma_format, residual_blocks)
         };
         pub(super) fn publish_into(&mut self, frame: &mut FrameFilterRecords) => {
             if let Some(d) = frame.direct_deblock_facts {
@@ -33,14 +27,11 @@ impl TileFilterRecords {
             } else {
                 frame.deblock_blocks.extend_from_slice(&self.deblock_blocks);
                 frame.chroma_deblock_blocks.extend_from_slice(&self.chroma_deblock_blocks);
-                frame.has_deblock_sub_pu[0] |= self.has_sub_pu[0];
-                frame.has_deblock_sub_pu[1] |= self.has_sub_pu[1];
             }
             frame.tx_skip_records.extend_from_slice(&self.tx_skip_records);
             self.deblock_blocks.clear();
             self.chroma_deblock_blocks.clear();
             self.tx_skip_records.clear();
-            self.has_sub_pu = [false; 2];
         };
     }
 }
@@ -61,8 +52,8 @@ inter_fns! {
         }
         let (sub_x, sub_y) = chroma_format.subsampling();
         let chroma_ref = frontier.chroma_ref_geometry();
-        let luma_prediction = DeblockPredictionUnit::new(row, col, super::residual::max_tx_size(size.index())?);
-        let chroma_prediction = DeblockPredictionUnit::new(chroma_ref.row(), chroma_ref.col(), super::residual::max_tx_size(chroma_ref.size().index())?);
+        let luma_prediction = DeblockPredictionUnit::new(row, col);
+        let chroma_prediction = DeblockPredictionUnit::new(chroma_ref.row(), chroma_ref.col());
         let chroma_size = || get_plane_residual_size(chroma_ref.size(), 1, sub_x, sub_y).ok_or_else(super::residual::residual_geometry_error);
         let Some(residual) = residual else {
             if needs.tx_skip { tx_skip_records.push(WienerNsLrTxSkipTransformRecord::skipped_block(row as u16, col as u16, size)); }
@@ -207,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn sub_pu_flags_and_skip_only_ordering() {
+    fn sub_pu_records_and_skip_only_ordering() {
         let mut unit = TileFilterRecords::default();
         let size = BlockSize::new(BLOCK_8X8).unwrap();
         let mut leaf = DecodeBlockFrontier::shared_leaf(0, 0, size);
@@ -221,12 +212,11 @@ mod tests {
             unit.publish_into(&mut frame);
             assert_eq!(
                 (
-                    frame.has_deblock_sub_pu,
                     frame.deblock_blocks.len(),
                     frame.deblock_blocks[0].sub_pu_size,
-                    frame.chroma_deblock_blocks.is_empty()
+                    frame.chroma_deblock_blocks.first().map(|b| b.sub_pu_size)
                 ),
-                ([true, chroma], 1, sub_pu, !chroma)
+                (1, sub_pu, chroma.then_some(sub_pu))
             );
         }
         frame.clear();
@@ -241,7 +231,7 @@ mod tests {
         )
         .unwrap();
         unit.publish_into(&mut frame);
-        assert!(frame.deblock_blocks.is_empty() && frame.has_deblock_sub_pu == [false; 2]);
+        assert!(frame.deblock_blocks.is_empty() && frame.chroma_deblock_blocks.is_empty());
 
         let mut skip_unit = TileFilterRecords::default();
         skip_unit.needs.deblock = false;

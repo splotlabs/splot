@@ -36,8 +36,7 @@ gen_structs! {
     pub struct FrameFilterRecords {
         pub deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
         pub chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
-        /// Whether any luma / chroma deblock block carries `sub_pu_size.is_some()`.
-        pub has_deblock_sub_pu: [bool; 2], pub(crate) direct_deblock_facts: Option<DirectDeblockFacts>,
+        pub(crate) direct_deblock_facts: Option<DirectDeblockFacts>,
         pub tx_skip_records: Vec<WienerNsLrTxSkipTransformRecord>,
         pub lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
         pub lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
@@ -84,7 +83,7 @@ impl FrameFilterRecords {
     def_fns! {
         pub(crate) fn clear(&mut self) => {
             self.deblock_blocks.clear(); self.chroma_deblock_blocks.clear();
-            self.has_deblock_sub_pu = [false; 2]; self.direct_deblock_facts = None;
+            self.direct_deblock_facts = None;
             self.tx_skip_records.clear(); self.lr_source_blocks.clear(); self.lr_unit_filters.clear();
         };
         pub(crate) fn arm_direct_deblock_facts(&mut self, mi_rows: usize, mi_cols: usize, filter: splot_core::headers::frame::DeblockingFilterParams, chroma: splot_core::headers::sequence::ChromaFormatIdc) -> Result<()> => {

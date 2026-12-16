@@ -43,7 +43,7 @@ fn ccso_tile_clamp_and_lossless_preservation() {
     let mut dst = PlaneStripMut { samples: &mut dst_buf, width: 16, stride: 16, frame_height: 16, origin_y: 0, rows: 16 };
     let fp = PlaneStrip { samples: &luma, width: 16, stride: 16, frame_height: 16, origin_y: 0, rows: 16 };
     let lossless = crate::filters::lossless::LosslessBlockGrid::from_deblock_blocks(
-        4, 4, &[crate::filters::deblock::DeblockBlock { r: 0, c: 0, n4w: 1, n4h: 1, tx: 0, skip: false, lossless: true, qindex: 0, prediction: crate::filters::deblock::DeblockPredictionUnit::new(0, 0, 0), sub_pu_size: None }], &[],
+        4, 4, &[crate::filters::deblock::DeblockBlock { r: 0, c: 0, n4w: 1, n4h: 1, tx: 0, skip: false, lossless: true, qindex: 0, prediction: crate::filters::deblock::DeblockPredictionUnit::new(0, 0), sub_pu_size: None }], &[],
     ).unwrap();
     let mut saved = Vec::new();
     crate::test_support::with_auto_backend!(backend => {
