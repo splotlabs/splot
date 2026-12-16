@@ -1065,6 +1065,11 @@ fn cdef_filter_block_rows<
     )
 }
 
+enum CdefOutMut<'a> {
+    U8(&'a mut [u8]),
+    U16(&'a mut [u16]),
+}
+
 /// SIMD CDEF filtering for an interior block written to an already-validated output view.
 #[doc(hidden)]
 #[inline]
@@ -1077,11 +1082,7 @@ pub fn cdef_filter_block_interior_to_valid_stride_with<T: ReconSample>(
     out: &mut [T],
     out_stride: usize,
 ) -> bool {
-    splot_core::with_simd!(backend, simd => {
-        cdef_filter_block_to_valid_stride_simd::<_, T, false>(
-            simd, pad, w, h, filter, out, out_stride,
-        )
-    })
+    cdef_filter_block_with::<T, false>(backend, pad, (w, h), filter, (out, out_stride))
 }
 
 /// SIMD CDEF filtering for a padded boundary block using `backend`.
@@ -1096,77 +1097,76 @@ pub fn cdef_filter_block_boundary_to_valid_stride_with<T: ReconSample>(
     out: &mut [T],
     out_stride: usize,
 ) -> bool {
-    splot_core::with_simd!(backend, simd => {
-        cdef_filter_block_to_valid_stride_simd::<_, T, true>(
-            simd, pad, w, h, filter, out, out_stride,
-        )
+    cdef_filter_block_with::<T, true>(backend, pad, (w, h), filter, (out, out_stride))
+}
+
+#[inline]
+fn cdef_filter_block_with<T: ReconSample, const HAS_UNAVAILABLE: bool>(
+    backend: SimdBackend,
+    pad: &[u16; CDEF_PADDED_AREA],
+    size: (usize, usize),
+    filter: &CdefBlockFilter,
+    (out, out_stride): (&mut [T], usize),
+) -> bool {
+    let out = if size_of::<T>() == 1 {
+        T::u8_slice_mut(out).map(CdefOutMut::U8)
+    } else {
+        T::u16_slice_mut(out).map(CdefOutMut::U16)
+    };
+    out.is_some_and(|out| {
+        splot_core::with_simd!(backend, simd => {
+            cdef_filter_block_to_valid_stride_simd::<_, HAS_UNAVAILABLE>(
+                simd, pad, size, filter, (out, out_stride),
+            )
+        })
+        .is_some()
     })
 }
 
-fn cdef_filter_block_to_valid_stride_simd<
-    S: SimdToken,
-    T: ReconSample,
-    const HAS_UNAVAILABLE: bool,
->(
+fn cdef_filter_block_to_valid_stride_simd<S: SimdToken, const HAS_UNAVAILABLE: bool>(
     simd: S,
     pad: &[u16; CDEF_PADDED_AREA],
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     filter: &CdefBlockFilter,
-    out: &mut [T],
-    out_stride: usize,
-) -> bool {
-    splot_core::in_scope!(simd, {
-        const SPAN: usize = 7 * CDEF_PADDED_SIDE + 8;
-        let (w, h) = (w.min(8), h.min(8));
-        let mut block = [0u16; 64];
-        let args = (pad, h, filter, &CDEF_TAP_STARTS, &mut block[..], 8);
-        if w == 0
-            || cdef_filter_block_rows::<
-                _,
-                _,
-                8,
-                HAS_UNAVAILABLE,
-                CDEF_PADDED_SIDE,
-                2,
-                8,
-                SPAN,
-                CDEF_PADDED_AREA,
-            >(simd, args, cdef_i8_diffs_fit(filter))
-            .is_none()
-        {
-            return false;
-        }
-        let unfiltered = filter.pri_str == 0 && filter.sec_str == 0;
-        let size = (w, h, unfiltered);
-        cdef_publish_block(simd, &block, size, out, out_stride).is_some()
-    })
-}
-
-fn cdef_publish_block<S: SimdToken, T: ReconSample>(
-    simd: S,
-    block: &[u16; 64],
-    (w, h, unfiltered): (usize, usize, bool),
-    out: &mut [T],
-    out_stride: usize,
+    (out, out_stride): (CdefOutMut<'_>, usize),
 ) -> Option<()> {
     splot_core::in_scope!(simd, {
-        for (row, lanes) in block.as_chunks::<8>().0.iter().enumerate().take(h) {
-            let start = row.checked_mul(out_stride)?;
-            if let Some(out) = T::u8_slice_mut(&mut *out) {
-                let mut lanes = u16x8::load_array(simd, *lanes);
-                if unfiltered {
-                    let group = u16x8::splat(simd, w as u16);
-                    let lane = u16x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]);
-                    lanes = lane.simd_lt(group).select(lanes, u16x8::splat(simd, 0));
-                    if simd.any_true_mask16x8(lanes.simd_gt(u16x8::splat(simd, 255))) {
-                        return None;
+        const SIDE: usize = CDEF_PADDED_SIDE;
+        const AREA: usize = CDEF_PADDED_AREA;
+        let (w, h) = (w.min(8), h.min(8));
+        if w == 0 {
+            return None;
+        }
+        let mut block = [0u16; 64];
+        let args = (pad, h, filter, &CDEF_TAP_STARTS, &mut block[..], 8);
+        cdef_filter_block_rows::<_, _, 8, HAS_UNAVAILABLE, SIDE, 2, 8, { 7 * SIDE + 8 }, AREA>(
+            simd,
+            args,
+            cdef_i8_diffs_fit(filter),
+        )?;
+        let unfiltered = filter.pri_str == 0 && filter.sec_str == 0;
+        let rows = block.as_chunks::<8>().0.iter().enumerate().take(h);
+        match out {
+            CdefOutMut::U8(out) => {
+                for (row, lanes) in rows {
+                    let mut lanes = u16x8::load_array(simd, *lanes);
+                    if unfiltered {
+                        let group = u16x8::splat(simd, w as u16);
+                        let lane = u16x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]);
+                        lanes = lane.simd_lt(group).select(lanes, u16x8::splat(simd, 0));
+                        if simd.any_true_mask16x8(lanes.simd_gt(u16x8::splat(simd, 255))) {
+                            return None;
+                        }
                     }
+                    let bytes = simd.saturating_narrow_u16x8(lanes, lanes);
+                    let row_out = out.get_mut(row.checked_mul(out_stride)?..)?;
+                    cdef_publish_row(bytes.as_slice().first_chunk()?, w, row_out)?;
                 }
-                let bytes = simd.saturating_narrow_u16x8(lanes, lanes);
-                cdef_publish_row(bytes.as_slice().first_chunk()?, w, out.get_mut(start..)?)?;
-            } else {
-                cdef_publish_row(lanes, w, T::u16_slice_mut(&mut *out)?.get_mut(start..)?)?;
+            }
+            CdefOutMut::U16(out) => {
+                for (row, lanes) in rows {
+                    cdef_publish_row(lanes, w, out.get_mut(row.checked_mul(out_stride)?..)?)?;
+                }
             }
         }
         Some(())
@@ -1583,9 +1583,9 @@ mod tests {
                     },
                     &mut [guard; STRIDE * 8],
                     |out| if boundary {
-                        cdef_filter_block_to_valid_stride_simd::<_, _, true>(simd, &pad, width, height, &filter, out, STRIDE)
+                        cdef_filter_block_with::<_, true>(backend, &pad, (width, height), &filter, (out, STRIDE))
                     } else {
-                        cdef_filter_block_to_valid_stride_simd::<_, _, false>(simd, &pad, width, height, &filter, out, STRIDE)
+                        cdef_filter_block_with::<_, false>(backend, &pad, (width, height), &filter, (out, STRIDE))
                     },
                     |out, wrote| {
                         assert!(wrote);
@@ -1697,68 +1697,68 @@ mod tests {
     #[test]
     fn block_boundary_pair_and_flat_match_oracle() {
         let (backend, mut state) = (crate::test_backend(), 0x1234_5678u32);
+        let mk_flt = |pri_str, sec_str, damping, dir, coeff_shift| CdefBlockFilter {
+            pri_str,
+            sec_str,
+            damping,
+            dir,
+            coeff_shift,
+        };
         for (shift, max_s) in [(0u32, 255u32), (2, 1023), (4, 4095)] {
-            for pat in 0..4u32 {
-                let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|idx| match pat {
-                    0 => 0,
-                    1 => max_s as u16,
-                    2 => [0, max_s as u16][idx & 1],
-                    _ => ((lcg(&mut state) >> 16) % (max_s + 1)) as u16,
+            for pat in 0..4usize {
+                let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|idx| {
+                    let rnd = ((lcg(&mut state) >> 16) % (max_s + 1)) as u16;
+                    [0, max_s as u16, [0, max_s as u16][idx & 1], rnd][pat]
                 });
                 for dir in 0..8 {
                     for (pri, sec) in [(0, 0), (1, 0), (0, 2), (4, 2), (63, 63)] {
-                        let flt = CdefBlockFilter {
-                            pri_str: pri << shift,
-                            sec_str: sec << shift,
-                            damping: 4 + shift as i32,
-                            dir,
-                            coeff_shift: shift,
-                        };
-                        for (width, height) in [(8, 8), (4, 4)] {
-                            let mut out = [u16::MAX; 104];
-                            assert!(cdef_filter_block_interior_to_valid_stride_with(
-                                backend, &pad, width, height, &flt, &mut out, 13
-                            ));
-                            assert!((0..height).all(|r| {
-                                (0..width).all(|c| {
-                                    i32::from(out[r * 13 + c])
-                                        == per_sample_reference(&pad, r, c, &flt)
-                                })
+                        let flt = mk_flt(pri << shift, sec << shift, 4 + shift as i32, dir, shift);
+                        for (w, h) in [(8, 8), (4, 4)] {
+                            let (mut out, mut out8) = ([u16::MAX; 104], [7u8; 104]);
+                            let ok16 = cdef_filter_block_interior_to_valid_stride_with(
+                                backend, &pad, w, h, &flt, &mut out, 13,
+                            );
+                            let ok8 = shift != 0
+                                || cdef_filter_block_interior_to_valid_stride_with(
+                                    backend, &pad, w, h, &flt, &mut out8, 13,
+                                );
+                            assert!(ok16 && ok8);
+                            assert!((0..h * w).all(|i| {
+                                let want = per_sample_reference(&pad, i / w, i % w, &flt);
+                                let at = (i / w) * 13 + i % w;
+                                i32::from(out[at]) == want
+                                    && (shift != 0 || i32::from(out8[at]) == want)
                             }));
                         }
                     }
                 }
             }
         }
-        for (width, height) in [(8, 8), (1, 8), (5, 6), (7, 1)] {
-            let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|idx| {
-                let (row, col) = (idx / CDEF_PADDED_SIDE, idx % CDEF_PADDED_SIDE);
-                if row < 2 || col < 2 || row >= height + 2 || col >= width + 2 {
-                    CDEF_UNAVAILABLE
-                } else {
-                    ((idx * 97 + row * 31) % 256) as u16
-                }
-            });
-            for (pri_str, sec_str) in [(0, 0), (8, 0), (0, 4), (12, 4)] {
-                let flt = CdefBlockFilter {
-                    pri_str,
-                    sec_str,
-                    damping: 5,
-                    dir: (width + height) & 7,
-                    coeff_shift: 0,
-                };
-                let mut out8 = [7u8; 80];
-                assert!(cdef_filter_block_boundary_to_valid_stride_with(
-                    backend, &pad, width, height, &flt, &mut out8, 10
-                ));
-                assert!(out8.iter().enumerate().all(|(idx, &val)| {
-                    i32::from(val)
-                        == if idx / 10 < height && idx % 10 < width {
-                            per_sample_reference(&pad, idx / 10, idx % 10, &flt)
+        for (w, h) in [(8, 8), (1, 8), (5, 6), (7, 1)] {
+            for pat in 0..4usize {
+                let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|i| {
+                    let (r, c) = (i / CDEF_PADDED_SIDE, i % CDEF_PADDED_SIDE);
+                    let rnd = (lcg(&mut state) >> 16) as u16 & 255;
+                    let v = [0, 255, [0, 255][i & 1], rnd][pat];
+                    if r < 2 || c < 2 || r >= h + 2 || c >= w + 2 {
+                        CDEF_UNAVAILABLE
+                    } else {
+                        v
+                    }
+                });
+                for (pri, sec) in [(0, 0), (8, 0), (0, 4), (12, 4)] {
+                    let flt = mk_flt(pri, sec, 5, (w + h) & 7, 0);
+                    let mut out8 = [7u8; 80];
+                    assert!(cdef_filter_block_boundary_to_valid_stride_with(
+                        backend, &pad, w, h, &flt, &mut out8, 10
+                    ));
+                    assert!(out8.iter().enumerate().all(|(i, &v)| i32::from(v)
+                        == if i / 10 < h && i % 10 < w {
+                            per_sample_reference(&pad, i / 10, i % 10, &flt)
                         } else {
                             7
-                        }
-                }));
+                        }));
+                }
             }
         }
         let mut luma_pad = [333u16; CDEF_PADDED_AREA];
