@@ -10,6 +10,8 @@ use splot_recon::BitDepth;
 pub struct FrameStats {
     /// Zero-based coding-order index.
     pub frame_index: u64,
+    /// [`crate::Packet::display_index`] of the source frame.
+    pub display_index: u64,
     /// Presentation timestamp of the source frame.
     pub pts: u64,
     /// The frame's `base_q_idx`.
