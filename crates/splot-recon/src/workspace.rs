@@ -557,6 +557,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         Ok(())
     }
 
+    #[inline(never)]
     fn freeze_planes(&mut self, scan: bool, preextended: bool) -> Result<DecodedFrame<T>> {
         for pl in [Some(&mut self.y), self.u.as_mut(), self.v.as_mut()]
             .into_iter()

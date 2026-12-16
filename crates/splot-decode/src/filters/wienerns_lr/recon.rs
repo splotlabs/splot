@@ -250,6 +250,7 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             OwnedFilterSetup::window_job(&self.setup, stripe, &mut self.rows, &mut self.carry)?.ok_or_else(lr_pipeline_state_error).map(Some)
         };
         pub(crate) fn run_inline(self, backend: SimdBackend) -> Result<OwnedFilterFinish<T>> => self.run_inline_with(backend, None);
+        #[inline(never)]
         fn run_inline_with(mut self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>) -> Result<OwnedFilterFinish<T>> => {
             let mut fringes = setup_ref(&self.setup).ok().filter(|s| !s.ranges.is_empty()).and_then(OwnedFilterSetup::take_spare_planes).map(StripeFringes::from_samples).unwrap_or_default();
             while let Some(stripe) = self.deblock_next_stripe(backend)? {
