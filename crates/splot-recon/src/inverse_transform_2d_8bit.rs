@@ -139,14 +139,15 @@ fn tile_group<S: Simd>(simd: S, words: &[i32; 4]) -> i16x8<S> {
 }
 
 #[inline]
-fn put_out<S: Simd, const RESIDUAL: bool>(
+fn put_out<S: Simd>(
     simd: S,
     out: &mut [i32],
     index: usize,
     v: i32x8<S>,
     bound: i32,
+    residual: bool,
 ) {
-    if RESIDUAL {
+    if residual {
         let v = v
             .max(i32x8::splat(simd, -bound))
             .min(i32x8::splat(simd, bound - 1));
@@ -578,7 +579,7 @@ impl InverseTransformAdd {
         let w = self.w();
         let tile = &mut tile[..w * self.h() / 2];
         if let Some(dst) = T::u8_slice_mut(&mut *dst) {
-            if t.bit_depth != BitDepth::Eight || !run::<false>(backend, t, input, tile, rows) {
+            if t.bit_depth != BitDepth::Eight || !run(backend, t, input, tile, rows, false) {
                 return false;
             }
             splot_core::with_simd!(backend, simd => add_tile_u8(simd, tile, w, dst, stride));
@@ -601,7 +602,7 @@ impl InverseTransformAdd {
             );
             return true;
         }
-        if !run::<false>(backend, t, input, tile, rows) {
+        if !run(backend, t, input, tile, rows, false) {
             return false;
         }
         splot_core::with_simd!(backend, simd => add_tile_u16(simd, tile, w, (dst, stride), max));
@@ -688,29 +689,7 @@ pub(crate) fn inverse_transform_2d_8bit_with(
         avx2::transform(token, &shape, t.dequant, dequant, false, sink, scratch);
         return true;
     }
-    #[cfg(target_arch = "aarch64")]
-    if let Some(token) = backend.neon_token()
-        && matches!(t.bit_depth, crate::BitDepth::Eight | crate::BitDepth::Ten)
-        && let Some(shape) = InverseTransformAdd::of(
-            t.row,
-            t.col,
-            (t.w.trailing_zeros(), t.h.trailing_zeros()),
-            (t.row_shift, t.col_shift),
-            t.rescale,
-        )
-        .filter(|s| s.w() == t.w && s.h() == t.h)
-        && neon::residual(
-            token,
-            shape,
-            (dequant, t.dequant),
-            residual,
-            t.bit_depth,
-            scratch,
-        )
-    {
-        return true;
-    }
-    run::<true>(backend, t, (dequant, t.w, false), residual, scratch)
+    run(backend, t, (dequant, t.w, false), residual, scratch, true)
 }
 
 fn valid(t: &Transform8, dequant: &[i32]) -> bool {
@@ -756,15 +735,16 @@ const _: () = assert!(
         && dct_symmetric(&DCT_KERNEL32)
 );
 
-pub(super) fn run<const RESIDUAL: bool>(
+pub(super) fn run(
     backend: SimdBackend,
     t: Transform8,
     (dequant, in_w, rows_done): (&[i32], usize, bool),
     out: &mut [i32],
     scratch: &mut [i32; 32 * 32],
+    residual: bool,
 ) -> bool {
     if !valid(&t, dequant)
-        || out.len() != t.w * t.h / if RESIDUAL { 1 } else { 2 }
+        || out.len() != t.w * t.h / if residual { 1 } else { 2 }
         || !(in_w == t.w || (in_w == 8 && t.w >= 16))
     {
         return false;
@@ -779,7 +759,7 @@ pub(super) fn run<const RESIDUAL: bool>(
     };
     if let Some(dc) = dc_only(&t, dequant, in_w) {
         splot_core::with_simd!(backend, simd => {
-            dc_only_transform::<_, RESIDUAL>(simd, t, dc, (row, col), out);
+            dc_only_transform(simd, t, dc, (row, col), out, residual);
         });
         return true;
     }
@@ -799,16 +779,17 @@ pub(super) fn run<const RESIDUAL: bool>(
         h: t.h,
         shift: u32::from(t.col_shift).min(31),
         bound: bounds(t.bit_depth).1,
+        residual,
     };
     splot_core::with_simd!(backend, simd => {
-        transform::<_, RESIDUAL>(simd, (row, col), (rows, rows_done), pass, out, scratch);
+        transform(simd, (row, col), (rows, rows_done), pass, out, scratch);
     });
     true
 }
 
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn transform<S: Simd, const RESIDUAL: bool>(
+fn transform<S: Simd>(
     simd: S,
     (row, col): (Pass1d, Pass1d),
     (rows, rows_done): (Rows<'_>, bool),
@@ -816,7 +797,7 @@ fn transform<S: Simd, const RESIDUAL: bool>(
     out: &mut [i32],
     scratch: &mut [i32; 32 * 32],
 ) {
-    if RESIDUAL || !rows_done {
+    if pass.residual || !rows_done {
         row_dispatch(simd, row, pass.w, rows, &mut scratch[..]);
     }
     if col.is_none() {
@@ -826,9 +807,9 @@ fn transform<S: Simd, const RESIDUAL: bool>(
         for (index, chunk) in row_outputs.iter().enumerate().take(coded) {
             let v = i32x8::from_slice(simd, chunk) * scale;
             let v = round_lanes(v, pass.shift);
-            put_out::<_, RESIDUAL>(simd, out, index, v, pass.bound);
+            put_out(simd, out, index, v, pass.bound, pass.residual);
         }
-        let written = coded * if RESIDUAL { 2 } else { 1 };
+        let written = coded * if pass.residual { 2 } else { 1 };
         for words in out.as_chunks_mut::<4>().0.iter_mut().skip(written) {
             *words = [0; 4];
         }
@@ -856,12 +837,13 @@ fn transform<S: Simd, const RESIDUAL: bool>(
             for (r, &weight) in ac.iter().take(pass.h / 2).enumerate() {
                 let v = odd.mul_weight(i32x8::splat(simd, weight));
                 for (y, sum) in [(r, even + v), (pass.h - 1 - r, even - v)] {
-                    put_out::<_, RESIDUAL>(
+                    put_out(
                         simd,
                         out,
                         y * chunks + c,
                         round_lanes(sum, pass.shift),
                         pass.bound,
+                        pass.residual,
                     );
                 }
             }
@@ -878,9 +860,9 @@ fn transform<S: Simd, const RESIDUAL: bool>(
     }
     let pass = (pass, rows.coded);
     if pass.0.w == 4 {
-        col_dispatch::<_, i32x4<S>, RESIDUAL>(simd, col, scratch, pass, out);
+        col_dispatch::<_, i32x4<S>>(simd, col, scratch, pass, out);
     } else {
-        col_dispatch::<_, i32x8<S>, RESIDUAL>(simd, col, scratch, pass, out);
+        col_dispatch::<_, i32x8<S>>(simd, col, scratch, pass, out);
     }
 }
 
@@ -940,12 +922,13 @@ fn first_kernel_row(pass: Pass1d, len: usize) -> [i32; 32] {
     row
 }
 
-fn dc_only_transform<S: Simd, const RESIDUAL: bool>(
+fn dc_only_transform<S: Simd>(
     simd: S,
     t: Transform8,
     dc: i32,
     (row, col): (Pass1d, Pass1d),
     out: &mut [i32],
+    residual: bool,
 ) {
     let (row_bound, col_bound) = bounds(t.bit_depth);
     let dc = row_input(i32x8::splat(simd, dc), t.rescale, row_bound);
@@ -964,7 +947,7 @@ fn dc_only_transform<S: Simd, const RESIDUAL: bool>(
         let value: [i32; 8] = round_lanes(row0(0) * kc[0], col_shift).into();
         let value = i32x8::splat(simd, value[0]);
         for index in 0..t.w * t.h / 8 {
-            put_out::<_, RESIDUAL>(simd, out, index, value, col_bound);
+            put_out(simd, out, index, value, col_bound, residual);
         }
         return;
     }
@@ -974,7 +957,7 @@ fn dc_only_transform<S: Simd, const RESIDUAL: bool>(
         for (index, &[a, b]) in kc.as_chunks::<2>().0.iter().take(t.h / 2).enumerate() {
             let k = i32x8::from_slice(simd, &[a, a, a, a, b, b, b, b]);
             let v = round_lanes(row0 * k, col_shift);
-            put_out::<_, RESIDUAL>(simd, out, index, v, col_bound);
+            put_out(simd, out, index, v, col_bound, residual);
         }
         return;
     }
@@ -986,7 +969,7 @@ fn dc_only_transform<S: Simd, const RESIDUAL: bool>(
     for (r, &k) in kc.iter().take(t.h).enumerate() {
         for (c, &row0) in row0s.iter().take(chunks).enumerate() {
             let v = round_lanes(row0 * k, col_shift);
-            put_out::<_, RESIDUAL>(simd, out, r * chunks + c, v, col_bound);
+            put_out(simd, out, r * chunks + c, v, col_bound, residual);
         }
     }
 }
@@ -1143,17 +1126,13 @@ struct ColPass {
     h: usize,
     shift: u32,
     bound: i32,
+    residual: bool,
 }
 
 trait Lanes<S: Simd>: SimdInt<S, Element = i32> {
     fn mul_weight(self, k: Self) -> Self;
 
-    fn put<const RESIDUAL: bool>(
-        simd: S,
-        at: (usize, usize, usize),
-        v: [Self; 4],
-        out: (&mut [i32], i32),
-    );
+    fn put(simd: S, at: (usize, usize, usize), v: [Self; 4], out: (&mut [i32], i32, bool));
 }
 
 impl<S: Simd> Lanes<S> for i32x4<S> {
@@ -1169,15 +1148,29 @@ impl<S: Simd> Lanes<S> for i32x4<S> {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn put<const RESIDUAL: bool>(
+    fn put(
         simd: S,
         (_, _, start): (usize, usize, usize),
         v: [Self; 4],
-        (out, bound): (&mut [i32], i32),
+        (out, bound, residual): (&mut [i32], i32, bool),
     ) {
         let [r0, r1, r2, r3] = v;
-        put_out::<_, RESIDUAL>(simd, out, start / 2, simd.combine_i32x4(r0, r1), bound);
-        put_out::<_, RESIDUAL>(simd, out, start / 2 + 1, simd.combine_i32x4(r2, r3), bound);
+        put_out(
+            simd,
+            out,
+            start / 2,
+            simd.combine_i32x4(r0, r1),
+            bound,
+            residual,
+        );
+        put_out(
+            simd,
+            out,
+            start / 2 + 1,
+            simd.combine_i32x4(r2, r3),
+            bound,
+            residual,
+        );
     }
 }
 
@@ -1197,15 +1190,15 @@ impl<S: Simd> Lanes<S> for i32x8<S> {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn put<const RESIDUAL: bool>(
+    fn put(
         simd: S,
         (w, c, start): (usize, usize, usize),
         v: [Self; 4],
-        (out, bound): (&mut [i32], i32),
+        (out, bound, residual): (&mut [i32], i32, bool),
     ) {
         let chunks = w / 8;
         for (row, v) in (start..).zip(v) {
-            put_out::<_, RESIDUAL>(simd, out, row * chunks + c, v, bound);
+            put_out(simd, out, row * chunks + c, v, bound, residual);
         }
     }
 }
@@ -1222,7 +1215,7 @@ fn col_input_rows(height: usize, coded: usize) -> usize {
 
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn col_dispatch<S: Simd, V: Lanes<S>, const RESIDUAL: bool>(
+fn col_dispatch<S: Simd, V: Lanes<S>>(
     simd: S,
     col: Pass1d,
     scratch: &[i32; 32 * 32],
@@ -1232,48 +1225,45 @@ fn col_dispatch<S: Simd, V: Lanes<S>, const RESIDUAL: bool>(
     match col {
         None => {}
         Some((Kernel1d::N4(k), _)) => {
-            col_pass::<_, V, 4, false, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 4, false, false>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N8(k, true), _)) => {
-            col_pass::<_, V, 8, false, true, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 8, false, true>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N8(k, false), true)) => {
-            col_pass::<_, V, 8, true, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 8, true, false>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N8(k, false), false)) => {
-            col_pass::<_, V, 8, false, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 8, false, false>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N16(k, true), _)) => {
-            col_pass::<_, V, 16, false, true, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 16, false, true>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N16(k, false), true)) => {
-            col_pass::<_, V, 16, true, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 16, true, false>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N16(k, false), false)) => {
-            col_pass::<_, V, 16, false, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 16, false, false>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N32(k), _)) => {
-            col_pass::<_, V, 32, true, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 32, true, false>(simd, k, scratch, pass, out);
         }
     }
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn col_pass<
-    S: Simd,
-    V: Lanes<S>,
-    const M: usize,
-    const SPLIT: bool,
-    const REV: bool,
-    const RESIDUAL: bool,
->(
+fn col_pass<S: Simd, V: Lanes<S>, const M: usize, const SPLIT: bool, const REV: bool>(
     simd: S,
     kernel: &[[i32; M]; M],
     scratch: &[i32; 32 * 32],
     (
         ColPass {
-            w, shift, bound, ..
+            w,
+            shift,
+            bound,
+            residual,
+            ..
         },
         coded,
     ): (ColPass, usize),
@@ -1307,14 +1297,29 @@ fn col_pass<
             let [first, second] = sums;
             if SPLIT {
                 let low = core::array::from_fn(|o| round(first[o] + second[o]));
-                V::put::<RESIDUAL>(simd, (w, c, base), low, (&mut *out, bound));
+                V::put(simd, (w, c, base), low, (&mut *out, bound, residual));
                 let high = core::array::from_fn(|o| round(first[3 - o] - second[3 - o]));
-                V::put::<RESIDUAL>(simd, (w, c, M - 4 - base), high, (&mut *out, bound));
+                V::put(
+                    simd,
+                    (w, c, M - 4 - base),
+                    high,
+                    (&mut *out, bound, residual),
+                );
             } else if REV {
                 let high = core::array::from_fn(|o| round(first[3 - o]));
-                V::put::<RESIDUAL>(simd, (w, c, M - 4 - base), high, (&mut *out, bound));
+                V::put(
+                    simd,
+                    (w, c, M - 4 - base),
+                    high,
+                    (&mut *out, bound, residual),
+                );
             } else {
-                V::put::<RESIDUAL>(simd, (w, c, base), first.map(round), (&mut *out, bound));
+                V::put(
+                    simd,
+                    (w, c, base),
+                    first.map(round),
+                    (&mut *out, bound, residual),
+                );
             }
         }
     }
