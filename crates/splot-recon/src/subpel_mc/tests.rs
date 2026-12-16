@@ -130,6 +130,7 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
         [64i32, 512, 896, 1024, 1536, 2048],
     );
     let base = full_pel_params(FILTERS[0], 1, 1, 0, 0, 32, 32);
+    let mut negative = false;
     for pat in 0..4usize {
         let s16: Vec<u16> = match pat {
             0 => vec![0; 1024],
@@ -172,6 +173,10 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
                     pred_block(&v8, &prm).unwrap(),
                     reference_subpel(&w8, 32, 32, &prm)
                 );
+                assert_eq!(
+                    pred_comp(&v8, &prm).unwrap(),
+                    reference_subpel_compound(&w8, 32, 32, &prm)
+                );
             } else {
                 assert_eq!(
                     pred_block(&v16, &prm).unwrap(),
@@ -183,7 +188,21 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
                 );
             }
         }
+        for (w, h) in [(9, 1), (20, 3), (21, 5)] {
+            let prm = SubpelPredictParams {
+                interp: InterpolationFilter::EightTapSharp,
+                w,
+                h,
+                start_x: (5 << 10) + 512,
+                start_y: (6 << 10) + 512,
+                ..base
+            };
+            let preds = reference_subpel_compound(&w8, 32, 32, &prm);
+            assert_eq!(pred_comp(&v8, &prm).unwrap(), preds);
+            negative |= preds.iter().any(|&pred| pred < 0);
+        }
     }
+    assert!(negative);
 }
 
 #[test]

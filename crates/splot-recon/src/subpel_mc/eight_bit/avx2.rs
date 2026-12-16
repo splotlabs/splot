@@ -9,7 +9,7 @@ use super::super::rows::{self, Average, Out, Prep, Put};
 use super::pairs;
 use crate::PlaneSlice;
 use core::arch::x86_64::*;
-use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, i32x4, i32x8, u8x16, u8x32, u16x16};
+use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, u8x16, u8x32};
 
 pub(in crate::subpel_mc) fn fits<T>(block: &Block<'_, T>) -> bool {
     block.w >= 16 || (block.h.is_multiple_of(2) && (block.w == 4 || block.w >= 8))
@@ -547,29 +547,12 @@ macro_rules! store_pair {
                     }
                 }
             } else {
-                copy_pair::<4, _>(a, b, &i16x8::<Avx2>::simd_from(t, low).to_array());
+                rows::store_pair(a, b, i16x8::<Avx2>::simd_from(t, low).to_array());
             }
         };
         match ($a, $b) {
             (Row::Bytes(a), Row::Bytes(b)) => bytes_pair::<$c>(a, b, values),
-            (Row::Words(a), Row::Words(b)) => {
-                let lanes = u16x16::<Avx2>::simd_from(t, clip_words(values)).to_array();
-                copy_pair::<$c, _>(a, b, &lanes);
-            }
             (Row::Narrow(a), Row::Narrow(b)) => halves(a, b, (low, high)),
-            (Row::Wide(a), Row::Wide(b)) => {
-                let low = _mm256_cvtepi16_epi32(low);
-                if $c == 8 {
-                    let high = _mm256_cvtepi16_epi32(high);
-                    for (row, lanes) in [(a, low), (b, high)] {
-                        if let Some(slot) = row.first_chunk_mut::<8>() {
-                            i32x8::<Avx2>::simd_from(t, lanes).store_array(slot);
-                        }
-                    }
-                } else {
-                    copy_pair::<4, _>(a, b, &i32x8::<Avx2>::simd_from(t, low).to_array());
-                }
-            }
             (Row::AverageNarrow(first_a, a), Row::AverageNarrow(first_b, b)) => {
                 let first = if $c == 8 {
                     let lanes = |row: &[i16]| -> __m128i {
@@ -588,20 +571,6 @@ macro_rules! store_pair {
                         })
                     };
                     _mm256_castsi128_si256(_mm_set_epi64x(word(first_b), word(first_a)))
-                };
-                bytes_pair::<$c>(a, b, average(first, values, $forward));
-            }
-            (Row::AverageWide(first_a, a), Row::AverageWide(first_b, b)) => {
-                let first = if $c == 8 {
-                    let packed = _mm256_packs_epi32(wide8(t, first_a), wide8(t, first_b));
-                    _mm256_permute4x64_epi64::<0b11_01_10_00>(packed)
-                } else {
-                    let lanes = |row: &[i32]| -> __m128i {
-                        row.first_chunk::<4>().map_or(_mm_setzero_si128(), |lanes| {
-                            i32x4::load_array_ref(t, lanes).into()
-                        })
-                    };
-                    _mm256_castsi128_si256(_mm_packs_epi32(lanes(first_a), lanes(first_b)))
                 };
                 bytes_pair::<$c>(a, b, average(first, values, $forward));
             }
@@ -671,11 +640,8 @@ fn pair_block<const H: usize, const V: usize, const C: usize, O: LaneOut>(
 
 enum Row<'r> {
     Bytes(&'r mut [u8]),
-    Words(&'r mut [u16]),
     Narrow(&'r mut [i16]),
-    Wide(&'r mut [i32]),
     AverageNarrow(&'r [i16], &'r mut [u8]),
-    AverageWide(&'r [i32], &'r mut [u8]),
 }
 
 trait LaneOut: Out {
@@ -702,35 +668,18 @@ macro_rules! lane_outs {
 
 lane_outs! {
     Put<'_, u8> => |row| Row::Bytes(row);
-    Put<'_, u16> => |row| Row::Words(row);
     Prep<'_, i16> => |row| Row::Narrow(row);
-    Prep<'_, i32> => |row| Row::Wide(row);
     Average<'_, i16, u8> => |(first, row)| Row::AverageNarrow(first, row);
-    Average<'_, i32, u8> => |(first, row)| Row::AverageWide(first, row);
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn store16(t: Avx2, row: Row<'_>, values: __m256i, forward: i32) {
-    let halves = [
-        _mm256_castsi256_si128(values),
-        _mm256_extracti128_si256::<1>(values),
-    ];
     match row {
         Row::Bytes(row) => bytes16(t, row, values),
-        Row::Words(row) => {
-            if let Some(slot) = row.first_chunk_mut::<16>() {
-                u16x16::<Avx2>::simd_from(t, clip_words(values)).store_array(slot);
-            }
-        }
         Row::Narrow(row) => {
             if let Some(slot) = row.first_chunk_mut::<16>() {
                 i16x16::<Avx2>::simd_from(t, values).store_array(slot);
-            }
-        }
-        Row::Wide(row) => {
-            for (slot, half) in row.as_chunks_mut::<8>().0.iter_mut().zip(halves) {
-                i32x8::<Avx2>::simd_from(t, _mm256_cvtepi16_epi32(half)).store_array(slot);
             }
         }
         Row::AverageNarrow(first, row) => {
@@ -740,33 +689,6 @@ fn store16(t: Avx2, row: Row<'_>, values: __m256i, forward: i32) {
                     i16x16::load_array_ref(t, lanes).into()
                 });
             bytes16(t, row, average(first, values, forward));
-        }
-        Row::AverageWide(first, row) => {
-            let packed =
-                _mm256_packs_epi32(wide8(t, first), wide8(t, first.get(8..).unwrap_or(&[])));
-            let first = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
-            bytes16(t, row, average(first, values, forward));
-        }
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn wide8(t: Avx2, row: &[i32]) -> __m256i {
-    row.first_chunk::<8>()
-        .map_or(_mm256_setzero_si256(), |lanes| {
-            i32x8::load_array_ref(t, lanes).into()
-        })
-}
-
-#[expect(clippy::inline_always, reason = "measured strip-kernel row helper")]
-#[inline(always)]
-fn copy_pair<const C: usize, T: Copy>(a: &mut [T], b: &mut [T], lanes: &[T]) {
-    let offset = if C == 8 { 8 } else { 4 };
-    for (row, at) in [(a, 0), (b, offset)] {
-        let lanes = lanes.get(at..).and_then(<[T]>::first_chunk::<C>);
-        if let (Some(slot), Some(lanes)) = (row.first_chunk_mut::<C>(), lanes) {
-            *slot = *lanes;
         }
     }
 }
@@ -800,15 +722,6 @@ fn bytes_pair<const C: usize>(a: &mut [u8], b: &mut [u8], values: __m256i) {
             *b = _mm_extract_epi32::<1>(packed).to_le_bytes();
         }
     }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn clip_words(values: __m256i) -> __m256i {
-    _mm256_min_epi16(
-        _mm256_max_epi16(values, _mm256_setzero_si256()),
-        _mm256_set1_epi16(255),
-    )
 }
 
 #[inline]
