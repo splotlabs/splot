@@ -182,12 +182,13 @@ impl crate::InverseTransform2dOuter {
             vertical: dct_weights(t.h, y)?,
             rescale: t.rescale,
         };
-        crate::inverse_transform_2d_8bit::run::<true>(
+        crate::inverse_transform_2d_8bit::run(
             backend,
             t,
             (dequant, t.w, false),
             residual,
             rows,
+            true,
         )
         .then_some(weights)
     }

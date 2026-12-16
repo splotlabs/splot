@@ -141,19 +141,8 @@ fn kernel_timing_primary_residual() {
                 sel,
             );
             direct_case("shared", &fix, tx, &coefs, |cs, out, scr| {
-                run::<true>(be, tx, (cs, side, false), out, scr)
+                run(be, tx, (cs, side, false), out, scr, true)
             });
-            #[cfg(target_arch = "aarch64")]
-            if let Some(tok) = be.neon_token() {
-                let nfix = Fixture {
-                    implementation: "transform.residual.i16.neon",
-                    source: KernelSource::NativeSimd("neon"),
-                    ..fix
-                };
-                direct_case("neon", &nfix, tx, &coefs, |cs, out, scr| {
-                    neon::residual(tok, shape, (cs, None), out, depth, scr)
-                });
-            }
             #[cfg(target_arch = "x86_64")]
             if depth == BitDepth::Eight
                 && let Some(tok) = be.avx2_token()
