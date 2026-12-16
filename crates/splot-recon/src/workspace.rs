@@ -252,11 +252,10 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         "Adds a contiguous signed residual block directly to reconstructed samples using `backend`."
         fn add_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: &[i32]) -> Result<()> => self.add_residual_rows(be, pl, checked_sample_block_rect(x, y, sz, res.len())?, res, (sz.width(), 0, 0));
         "Mutable residual block slice and stride after the same checks as `add_residual_rect_block_with`, or `None` on overhang."
-        fn residual_rect_mut(&mut self, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize) -> Result<Option<(&mut [T], usize)>> => {
+        #[allow(clippy::inline_always)] #[inline(always)] fn residual_rect_mut(&mut self, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize) -> Result<Option<(&mut [T], usize)>> => {
             let rc = block_rect(x, y, sz)?;
             if let Self::Frame(w) = self { return Ok(w.plane_mut(pl)?.rect_mut(rc)); }
-            let (buf, st, clipped, _) = self.residual_target(pl, rc)?;
-            Ok((clipped == rc).then_some((buf, st)))
+            self.contiguous_rect(pl, rc)
         };
         "Adds one constant signed residual directly to a rectangular block using `backend`."
         fn add_constant_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: i32) -> Result<()> => {

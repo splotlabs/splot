@@ -227,7 +227,8 @@ impl InterResidualReader<'_, '_> {
             fsc_mode: false, txb_skip_fsc_mode: false, cctx_allowed: false, luma_context: None, segment_lossless: self.segment_lossless,
         };
         fn read_plane(&mut self, block: &PlaneCoeffBlock) -> Result<LumaCoeffBlock> =>
-            decode_general_intra_plane_coeffs(self.work_unit, self.symbols, self.coeff_ctx, self.arena, block)
+            coeff_block_site(block, self.coeff_ctx)
+                .and_then(|site| decode_general_intra_plane_coeffs(self.work_unit, self.symbols, self.coeff_ctx, self.arena, block, &site))
                 .map_err(|e| residual_plane_read_error(&e, self.tile_offset));
     }
 }

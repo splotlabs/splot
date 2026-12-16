@@ -160,27 +160,29 @@ def_fns! {
                 let fb = ws.reconstructed_sample(plane_id, fx, fy)?;
                 (fb, fb)
             };
-            return build_one_sided_idif_edge(be, wid, hgt, mrl_idx, flt, || Ok(corner_val), |buf| { buf.fill(fill_val); Ok(()) });
+            return build_one_sided_idif_edge(be, wid, hgt, mrl_idx, flt, 1, |buf| { buf.fill(fill_val); buf[0] = corner_val; Ok(()) });
         }
         let st = ws.plane(plane_id)?.storage_size();
         let (max_axis, start, prim_len) = if above { (sub_or_inv(st.width(), 1)?, px, wid) } else { (sub_or_inv(st.height(), 1)?, py, hgt) };
         let lim = prim_len.checked_add(num4_far.saturating_mul(4)).and_then(|val| val.checked_sub(1)).and_then(|val| start.checked_add(val)).map_or(max_axis, |val| val.min(max_axis));
         if above {
             let ar = sub_or_inv(py, 1).and_then(|row| sub_or_inv(row, above_mrl_idx))?;
-            let corner_col = if has_opp { px.saturating_sub(1) } else { px };
-            build_one_sided_idif_edge(be, wid, hgt, mrl_idx, flt, || ws.reconstructed_sample(plane_id, corner_col, ar), |buf| gather_row_clamped(ws, plane_id, (px, ar), lim, buf))
+            let lead = usize::from(has_opp && px > 0);
+            build_one_sided_idif_edge(be, wid, hgt, mrl_idx, flt, lead, |buf| gather_row_clamped(ws, plane_id, (px - lead, ar), lim, buf))
         } else {
             let lc = sub_or_inv(px, 1).and_then(|col| sub_or_inv(col, mrl_idx))?;
-            let corner_row = if has_opp { sub_or_inv(py, 1)? } else { py };
-            build_one_sided_idif_edge(be, wid, hgt, mrl_idx, flt, || ws.reconstructed_sample(plane_id, lc, corner_row), |buf| gather_column_clamped(ws, plane_id, (lc, py), lim, buf))
+            let lead = usize::from(has_opp);
+            let top = sub_or_inv(py, lead)?;
+            build_one_sided_idif_edge(be, wid, hgt, mrl_idx, flt, lead, |buf| gather_column_clamped(ws, plane_id, (lc, top), lim, buf))
         }
     };
 
-    fn build_one_sided_idif_edge[T: ReconSample](be: SimdBackend, wid: usize, hgt: usize, mrl_idx: usize, flt: OneSidedEdgeFilter, corner: impl FnOnce() -> core::result::Result<T, ReconError>, in_edge: impl FnOnce(&mut [T]) -> core::result::Result<(), ReconError>) -> Res<OneSidedIdifEdge<T>> => {
+    /// Builds the edge from `in_edge`, which also fills `lead` (0 or 1) corner samples before it.
+    fn build_one_sided_idif_edge[T: ReconSample](be: SimdBackend, wid: usize, hgt: usize, mrl_idx: usize, flt: OneSidedEdgeFilter, lead: usize, in_edge: impl FnOnce(&mut [T]) -> core::result::Result<(), ReconError>) -> Res<OneSidedIdifEdge<T>> => {
         let (max_base, edge_len) = wid.checked_add(hgt).and_then(|val| val.checked_sub(1)).and_then(|val| val.checked_add(mrl_idx.checked_mul(2)?)).and_then(|mb| Some((mb, mb.checked_add(5)?))).ok_or_else(inv_edge)?;
         let mut edge = OneSidedIdifEdge::new(edge_len)?;
-        edge.samples[1] = corner()?;
-        in_edge(&mut edge.samples[2..max_base + 3])?;
+        in_edge(&mut edge.samples[2 - lead..max_base + 3])?;
+        if lead == 0 { edge.samples[1] = edge.samples[2]; }
         finalize_idif_edge(be, &mut edge.samples[..edge.len], max_base, flt)?;
         Ok(edge)
     };

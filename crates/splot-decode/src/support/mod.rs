@@ -62,8 +62,8 @@ pub(crate) fn or_mi_run(run: &[u8]) -> u8 {
     }
     let len = run.len();
     let word = match len {
-        0 => 0,
-        1..=3 => u64::from(run[0] | run[len / 2] | run[len - 1]),
+        0 => return 0,
+        1..=3 => return run[0] | run[len / 2] | run[len - 1],
         4..=7 => word::<4>(run.first_chunk()) | word::<4>(run.last_chunk()),
         8..=15 => word::<8>(run.first_chunk()) | word::<8>(run.last_chunk()),
         16..=32 => {
@@ -74,7 +74,7 @@ pub(crate) fn or_mi_run(run: &[u8]) -> u8 {
                 | word::<8>(tail.last_chunk())
                 | word::<8>(run.last_chunk())
         }
-        _ => u64::from(run.iter().fold(0, |acc, &v| acc | v)),
+        _ => return run.iter().fold(0, |acc, &v| acc | v),
     };
     let word = word | (word >> 32);
     let word = word | (word >> 16);

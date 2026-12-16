@@ -138,16 +138,11 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     let mut column = [P::default(); 64];
     let left_slice = if left {
         let rows = samples.get(origin.checked_sub(1)?..)?;
-        let mut count = 0usize;
-        for (slot, row) in column
-            .get_mut(..height)?
-            .iter_mut()
-            .zip(rows.chunks(stride))
-        {
-            *slot = *row.first()?;
-            count += 1;
+        let column = column.get_mut(..height)?;
+        for (row, slot) in column.iter_mut().enumerate() {
+            *slot = *rows.get(row * stride)?;
         }
-        (count == height).then_some(column.get(..height)?)
+        Some(&*column)
     } else {
         None
     };

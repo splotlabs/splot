@@ -106,7 +106,7 @@ fn kernel_timing_primary_residual() {
     ];
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         for (name, ty, ddt, log) in cases {
-            let shape = InverseTransformAdd::new(ty, log, log, ddt).unwrap();
+            let shape = *InverseTransformAdd::new(ty, log, log, ddt).unwrap();
             let tx = shape.transform8(None, depth);
             let side = tx.w;
             let (wl, gen_id) = (
@@ -210,7 +210,7 @@ fn kernel_timing_word_recovery() {
     let (pol, res) = crate::kernel_backend::policy_and_backend();
     let (be, depth) = (res.backend(), BitDepth::Ten);
     let (shape, qz) = (
-        InverseTransformAdd::new(0, 5, 5, false).unwrap(),
+        *InverseTransformAdd::new(0, 5, 5, false).unwrap(),
         FlatDequant::new(192, 224, 4),
     );
     let tx = shape.transform8(qz, depth);
@@ -316,7 +316,7 @@ fn kernel_timing_direct_add() {
     let (_, res) = crate::kernel_backend::policy_and_backend();
     let (be, shape) = (
         res.backend(),
-        InverseTransformAdd::new(0, 4, 4, false).unwrap(),
+        *InverseTransformAdd::new(0, 4, 4, false).unwrap(),
     );
     let coefs: [i32; ADD_SIDE * ADD_SIDE] = std::array::from_fn(|i| (i * 43 % 251) as i32 - 125);
     let isa = be.kind().as_str();
@@ -480,7 +480,7 @@ fn kernel_timing_neon_small_flat_add() {
         (2, "direct-small-add", small.as_slice()),
         (3, "direct-flat-add", dc.as_slice()),
     ] {
-        let shape = InverseTransformAdd::new(0, lw, 3, false).unwrap();
+        let shape = *InverseTransformAdd::new(0, lw, 3, false).unwrap();
         let (bd, st) = (BitDepth::Eight, shape.w() + 3);
         let (work, tx) = (
             (shape, bd, var, coefs, None, st),
@@ -502,7 +502,7 @@ fn kernel_timing_neon_small_flat_add() {
         }
     }
     for lw in [2, 3] {
-        let shape = InverseTransformAdd::new(0, lw, 3, false).unwrap();
+        let shape = *InverseTransformAdd::new(0, lw, 3, false).unwrap();
         let (bd, st) = (BitDepth::Ten, shape.w() + 3);
         let val = shape.flat_residual(&dc, None, bd).unwrap();
         let work = (shape, bd, "direct-flat-words", dc.as_slice(), Some(val), st);

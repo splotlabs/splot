@@ -19,7 +19,7 @@ fn copy_slice<T: Copy>(src: &[T]) -> Vec<T> {
 }
 
 fn check_fused<T: ReconSample + PartialEq + core::fmt::Debug>(
-    tbl: InverseTransformAdd,
+    tbl: &InverseTransformAdd,
     inputs: [(&[i32], Option<FlatDequant>); 2],
     (bd, st): (BitDepth, usize),
     (pred, blk, exp): (&[T], &[T], &[T]),

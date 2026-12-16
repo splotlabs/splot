@@ -103,6 +103,8 @@ pub const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
 pub type FrameUserQmLevels = Arc<[Option<FrameUserQmLevel>; NUM_CUSTOM_QMS]>;
 
 pub_structs! {
+    /// Where a `PlaneCoeffBlock` lies in the coefficient contexts of its plane.
+    pub(crate) struct CoeffBlockSite { tx: &'static TxGeometry, tx_size: usize, pub(crate) lines: CoeffBlockLines }
     #[derive(Clone, Debug)]
     pub struct FrameUserQmLevel { pub transforms: [[Option<QmUserPlane>; 3]; 3] }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -274,6 +276,13 @@ crate_getters! {
     pub fn luma_transform_records_for_partition(sx: usize, sy: usize, tx: usize, part: LumaTxPartition) -> Res<LumaTransformPartitionUnits> => LumaTransformPartitionUnits::new(sx & !(MI_SIZE - 1), sy & !(MI_SIZE - 1), tx, part);
     pub fn block_size_table_usize(table: &[i32], name: &'static str, index: usize) -> Res<usize> => table.get(index).and_then(|&v| usize::try_from(v).ok()).ok_or(E::TransformPartitionGeometry { table: name, index });
     fn plane_coeff_tx_size(block: &PlaneCoeffBlock, lossless: bool) -> usize => if lossless && !block.is_inter && !block.fsc_mode { TX_4X4 } else { block.tx_size };
+    /// Locates `block` in `context`.
+    pub(crate) fn coeff_block_site(block: &PlaneCoeffBlock, context: &TileCoeffContextState) -> Res<CoeffBlockSite> {
+        let tx_size = plane_coeff_tx_size(block, block.segment_lossless.unwrap_or(false));
+        let tx = TX_GEOMETRY.get(tx_size).ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
+        let lines = context.block_lines(block.plane, [block.x >> 2, block.y >> 2, tx.w4.into(), tx.h4.into()]).map_err(|source| E::CoeffContextState { source })?;
+        Ok(CoeffBlockSite { tx, tx_size, lines })
+    }
     pub const fn is_cctx_geometry_allowed(is_420: bool, w: usize, h: usize) -> bool => is_420 || w < 32 || h < 32;
     fn inter_ist_can_read_sec_tx(tx_size: usize, eob: usize) -> Res<bool> {
         let tx = TX_GEOMETRY.get(tx_size).ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
@@ -651,8 +660,9 @@ pub(crate) fn decode_general_intra_plane_coeffs_observed(
     ctx: &mut TileCoeffContextState,
     arena: &mut Vec<i32>,
     block: &PlaneCoeffBlock,
+    site: &CoeffBlockSite,
 ) -> Res<LumaCoeffBlock> {
-    let tx_size = plane_coeff_tx_size(block, block.segment_lossless.unwrap_or(false));
+    let tx_size = site.tx_size;
     let scoped = wu.entropy_transform.is_some_and(|t| {
         t.plane.index() == block.plane
             && t.coded.x() == block.x
@@ -672,7 +682,7 @@ pub(crate) fn decode_general_intra_plane_coeffs_observed(
             tx_size as u32,
         ]));
     }
-    let result = decode_general_intra_plane_coeffs(wu, symbols, ctx, arena, block);
+    let result = decode_general_intra_plane_coeffs(wu, symbols, ctx, arena, block, site);
     if rec {
         let _ = symbols.replace_entropy_scope_tag(None);
     }
@@ -693,21 +703,13 @@ pub(crate) fn decode_general_intra_plane_coeffs(
     context: &mut TileCoeffContextState,
     arena: &mut Vec<i32>,
     block: &PlaneCoeffBlock,
+    site: &CoeffBlockSite,
 ) -> Res<LumaCoeffBlock> {
     let lossless = block.segment_lossless.unwrap_or(false);
-    let tx_size = plane_coeff_tx_size(block, lossless);
-    let Some(tx) = TX_GEOMETRY.get(tx_size) else {
-        return Err(invalid_reconstruction_state_error("transform size"));
-    };
-    let lines = context
-        .block_lines(
-            block.plane,
-            [block.x >> 2, block.y >> 2, tx.w4.into(), tx.h4.into()],
-        )
-        .map_err(|source| E::CoeffContextState { source })?;
+    let CoeffBlockSite { tx, tx_size, lines } = site;
     let ctx = txb_skip_ctx(
         context,
-        &lines,
+        lines,
         [
             block.tx_fills_block,
             block.eob_u_nonzero,
@@ -738,7 +740,7 @@ pub(crate) fn decode_general_intra_plane_coeffs(
         row_at(row_at(row_at(rows.txb_skip(), pt), tx.size_ctx.into()), ctx)
     };
     if read_row(symbols, row) != 0 {
-        context.commit_block(&lines, 0, 0);
+        context.commit_block(lines, 0, 0);
         return Ok(if lossless {
             const { LumaCoeffBlock::empty(DCT_DCT, true) }
         } else {
@@ -752,7 +754,7 @@ pub(crate) fn decode_general_intra_plane_coeffs(
         context,
         arena,
         block,
-        (tx, tx_size, block.segment_lossless, &lines),
+        (tx, *tx_size, block.segment_lossless, lines),
     )
 }
 

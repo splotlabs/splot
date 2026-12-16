@@ -130,8 +130,8 @@ pub(crate) use general_intra_residual::{
     BlockTarget, FrameQmScope, FrameQmSegmentScope, FrameQuantizerDeltasScope,
     FrameQuantizerSnapshot, FrameUserQmLevel, FrameUserQmLevels, FrameUserQmScope,
     LumaTransformPartitionContext, PlaneCoeffBlock, add_cctx_pair_residual_in_place_with,
-    add_coeff_block_residual_with, is_cctx_geometry_allowed, read_intra_luma_tx_partition,
-    read_luma_tx_partition_type, with_residual_scratch,
+    add_coeff_block_residual_with, coeff_block_site, is_cctx_geometry_allowed,
+    read_intra_luma_tx_partition, read_luma_tx_partition_type, with_residual_scratch,
 };
 pub use general_intra_residual::{
     CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock,
