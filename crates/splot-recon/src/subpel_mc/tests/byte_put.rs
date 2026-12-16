@@ -350,10 +350,8 @@ fn exercise_compound<const CELL: bool>(
             },
         );
     });
-    let cells = [(
-        [0, 0],
-        [([px, py], BOUNDS), ([px + case.second_x, py], BOUNDS)],
-    )];
+    let placements = [px, px + case.second_x].map(|x| ([x, py], BOUNDS));
+    let cells = [([0, 0], placements, [0; 2])];
     let prog = neon::Program {
         planes: [None, None],
         geometry: [GEOMETRY; 2],

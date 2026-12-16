@@ -485,7 +485,7 @@ impl Job for Programs<'_, '_> {
         let filter = self.0.filter;
         rank(
             w,
-            self.0.cells.iter().any(|(_, placements)| {
+            self.0.cells.iter().any(|(_, placements, _)| {
                 placements.iter().any(|&(start, _)| {
                     super::Window::of_filters([filter; 2], w, w, start)
                         .horizontal

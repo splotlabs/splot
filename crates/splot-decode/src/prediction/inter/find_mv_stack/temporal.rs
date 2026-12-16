@@ -407,8 +407,8 @@ impl TemporalRefs {
             let size = lanes.abs();
             let beyond = size.simd_gt(REFMVS_LIMIT).to_bitmask();
             let refs = if beyond == 0 { self } else { [0, 1].into_iter().filter(|list| beyond >> (2 * list) & 3 != 0).fold(self, |refs, list| refs.only(1 - list)) };
-            // From 16 up, a float holds the shift and the four bits below the leading one side by side.
-            let size = ((size.to_float::<f32x4<S>>().bitcast::<i32x4<S>>() >> 19) - ((127 + 3) << 4)).max(size.min(15));
+            let exponent_and_four_bits = size.to_float::<f32x4<S>>().bitcast::<i32x4<S>>() >> (f32::MANTISSA_DIGITS - 5);
+            let size = (exponent_and_four_bits - ((f32::MAX_EXP + 2) << 4)).max(size.min(15));
             let sign = lanes >> 31;
             let bytes = ((size ^ sign) - sign).bitcast::<u8x16<S>>().swizzle_dyn(u8x16::from_fn(simd, |lane| lane as u8 * 4 % 16));
             let [bytes, ..] = <[u32; 4]>::from(bytes.bitcast::<u32x4<S>>());
