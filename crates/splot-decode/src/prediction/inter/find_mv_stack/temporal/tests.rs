@@ -654,15 +654,14 @@ test_fns! {
         assert!(matches!(ng.view().trajectories, TrajectoryView::None) && ng.view().band_trajectories().is_none() && ng.view().trajectory_cell(0, 0, 0).is_none());
 
         let mut scratch = OwnedTrajectoryScratch::default();
-        scratch.reset(32, 2).unwrap();
+        scratch.reset(32).unwrap();
         let (fl, fc) = (scratch.positions.len(), scratch.positions.capacity());
-        assert_eq!(fl, 64);
+        assert_eq!(fl, 32);
         for len in [8, 32] {
-            scratch.reset(len, 2).unwrap();
+            scratch.reset(len).unwrap();
             assert_eq!((scratch.positions.len(), scratch.positions.capacity()), (fl, fc));
         }
         let mut ob = OwnedTrajectoryBand::new(8, 2, 1, 1, 1, 1, 8, None, &mut scratch).unwrap();
-        let bv = ob.as_band();
-        assert!(bv.position_slots_len() == 8 && bv.slot(1, 0) >= bv.position_slots_len());
+        assert_eq!((ob.as_band().row_cell(1, 0), ob.as_band().row_cell(2, 0)), (0, usize::MAX / 2));
     }
 }

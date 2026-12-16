@@ -1084,7 +1084,7 @@ fms_fns! {
         hints.iter().position(|h| h.is_some_and(|h| { let h = i32::try_from(h).unwrap_or(i32::MAX); super::super::get_relative_dist(h, t) == 0 && super::super::get_relative_dist(h, s) != 0 }))
     };
 
-    fn project_no_constraint(v8: usize, delta: i32, max8: usize) -> Option<usize> => usize::try_from(i32::try_from(v8).ok()?.checked_add(delta / 64)?).ok().filter(|&p| p < max8);
+    fn project_no_constraint(v8: usize, delta: i32, max8: usize) -> Option<usize> => v8.checked_add_signed((delta / 64) as isize).filter(|&p| p < max8);
     fn project_mv(mv: MotionVector, num: i32, den: i32) -> MotionVector => project_scaled(mv, i64::from(clamped_tmvp_factor(num, den)));
     fn project_scaled(mv: MotionVector, scale: i64) -> MotionVector => {
         let b = (1 << 16) - 1;

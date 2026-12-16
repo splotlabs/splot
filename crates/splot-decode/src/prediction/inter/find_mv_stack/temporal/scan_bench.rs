@@ -49,7 +49,7 @@ helpers! {
                     output.reset(DIMENSIONS.0, DIMENSIONS.1).unwrap();
                     if tracked {
                         history.reset(DIMENSIONS, 4, 1, 8).unwrap();
-                        history.scratch.reset(WIDTH * HEIGHT, 4).unwrap();
+                        history.scratch.reset(WIDTH * HEIGHT).unwrap();
                     }
                     if !reset {
                         let mut band = tracked.then(|| history.whole_band().unwrap());
@@ -77,16 +77,15 @@ helpers! {
                     }
                     assert_eq!(got, &output, "{label} published field");
                     assert_eq!(history.scratch.epoch, u8::from(tracked), "{label} epoch");
-                    assert_eq!(history.scratch.positions.len(), if tracked { WIDTH * HEIGHT * 4 } else { 0 }, "{label} scratch extent");
+                    assert_eq!(history.scratch.positions.len(), if tracked { WIDTH * HEIGHT } else { 0 }, "{label} scratch extent");
                     for (i, refs) in expected.iter().enumerate() {
                         let (y, x) = (i / WIDTH, i % WIDTH);
                         for (reference, &mv) in refs.iter().enumerate() {
                             assert_eq!(history.trajectory_cell(reference, y, x), mv, "{label} motion ({reference},{y},{x})");
                             if tracked {
-                                let slot = history.scratch.positions[reference * WIDTH * HEIGHT + i];
                                 let phase = x / 8 % 3;
                                 let positions = core::array::from_fn(|j| (mv.is_some() && j == phase).then_some((y, x)));
-                                assert_eq!(slot.phase_positions(history.scratch.epoch, WIDTH), positions, "{label} phase ({reference},{y},{x})");
+                                assert_eq!(history.scratch.trajectories_at(i, reference, WIDTH), positions, "{label} phase ({reference},{y},{x})");
                             }
                         }
                     }
@@ -98,7 +97,7 @@ helpers! {
     fn chunk_case<S: Simd, const TRACKED: bool>(simd: S, prepared: &TemporalProjectionSource, step: usize, count: usize, policy: &str, resolved: splot_core::simd::ResolvedBackend) {
         let tracked = TRACKED;
         let label = format!("temporal/chunk/step{step}/tracked={tracked}{}", if count == CHUNK { "" } else { "/partial" });
-        let band = BandGeometry { row_base: 0, width8: WIDTH, height8: HEIGHT, cells: WIDTH * HEIGHT, unit_size8: 8, col_offset8: if step == 1 { 4 } else { 8 }, reference_count: 4 };
+        let band = BandGeometry::new((WIDTH, HEIGHT), 0..HEIGHT, 4, step, 8).unwrap();
         let geometry = LaneGeometry::new(step, 8, &ProjectedFieldBand { cells: &mut [], width8: WIDTH, height8: HEIGHT, row_base: 0 }, tracked.then_some(band), tracked).unwrap();
         let tables = TargetTables::new(simd, prepared, if tracked { 4 } else { 0 });
         let mut stored: Vec<_> = (0..count * step).map(|i| cell(i).store()).collect();

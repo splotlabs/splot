@@ -240,7 +240,7 @@ pub(super) fn project_temporal_motion_field(
     );
     let (trajectories, track_history) =
         trajectories.map_or((None, false), |(band, history)| (Some(band), history));
-    let band = trajectories.as_deref().map(TrajectoryBand::geometry);
+    let band = trajectories.as_deref().map(|band| band.geometry);
     let Some(geometry) = LaneGeometry::new(
         projection_step,
         tmvp_unit_size8,
@@ -344,7 +344,7 @@ impl<'a> ChunkWalk<'a> {
         output: &mut ProjectedFieldBand<'_>,
     ) {
         let source = prepared.source_ref;
-        let scanned_slot = trajectories.row_slot(source, self.y8, self.x_base);
+        let scanned = trajectories.row_cell(self.y8, self.x_base);
         let mut walk = self.walk;
         while walk != 0 {
             let lane = (walk.trailing_zeros() as usize) & (CHUNK - 1);
@@ -355,44 +355,49 @@ impl<'a> ChunkWalk<'a> {
                 continue;
             };
             let bits = self.lanes.bits.as_flattened()[lane];
-            let source_slot = scanned_slot + lane * self.step;
-            let mv = ints.mv();
-            let end_slot = match target.end_ref {
-                Some(end) if bits & INTERSECT != 0 => {
-                    let end_slot = trajectories.slot(end, ints.cell(END_CELL));
-                    if EXTEND {
-                        trajectories.extend_trajectories(source, end, source_slot, None, mv);
-                    }
-                    if EXTEND && bits & REVERSE != 0 {
-                        let back = MotionVector {
+            let position = scanned + lane * self.step;
+            if EXTEND
+                && bits & INTERSECT != 0
+                && let Some(end) = target.end_ref
+            {
+                trajectories.extend_trajectories(source, end, position, None, || ints.mv());
+                if bits & REVERSE != 0 {
+                    let back = || {
+                        let mv = ints.mv();
+                        MotionVector {
                             row: -mv.row,
                             col: -mv.col,
-                        };
-                        let x8 = self.x_base + lane * self.step;
-                        trajectories.extend_trajectories(end, source, end_slot, Some(x8), back);
-                    }
-                    (bits & END_WRITE != 0).then_some(end_slot)
+                        }
+                    };
+                    let x8 = self.x_base + lane * self.step;
+                    trajectories.extend_trajectories(
+                        end,
+                        source,
+                        ints.cell(END_CELL),
+                        Some(x8),
+                        back,
+                    );
                 }
-                _ => None,
-            };
+            }
             if bits & PROJECT != 0
-                && write_projection(output, target, mv, ints.cell(OUTPUT_CELL))
+                && write_projection(output, target, ints, ints.cell(OUTPUT_CELL))
                 && bits & OBSERVE != 0
             {
                 let (row, col) = ints.pair(PROJECTED);
-                let (y8, x8) = ints.pair(POSITION);
+                let mv = ints.mv();
                 trajectories.observe_projection_at(
                     source,
                     target.end_ref,
-                    source_slot,
+                    position,
                     ints.cell(TRAJECTORY_CELL),
                     MotionVector { row, col },
                     || MotionVector {
                         row: project_component(mv.row, target.end_factor),
                         col: project_component(mv.col, target.end_factor),
                     },
-                    (y8 as usize, x8 as usize),
-                    end_slot,
+                    ints.cell(POSITION + 1),
+                    (bits & (INTERSECT | END_WRITE) == INTERSECT | END_WRITE)
+                        .then(|| ints.cell(END_CELL)),
                 );
             }
         }
@@ -407,7 +412,7 @@ impl<'a> ChunkWalk<'a> {
             if let (Some(target), Some(ints)) =
                 (self.target(&prepared.targets, lane), self.ints(lane))
             {
-                write_projection(output, target, ints.mv(), ints.cell(OUTPUT_CELL));
+                write_projection(output, target, ints, ints.cell(OUTPUT_CELL));
             }
         }
     }
@@ -417,7 +422,7 @@ impl<'a> ChunkWalk<'a> {
 fn write_projection(
     output: &mut ProjectedFieldBand<'_>,
     target: &ProjectionTarget,
-    mv: MotionVector,
+    ints: LaneInts<'_>,
     index: usize,
 ) -> bool {
     let Some(output_cell) = output.cells.get_mut(index) else {
@@ -428,6 +433,7 @@ fn write_projection(
     {
         return false;
     }
+    let mv = ints.mv();
     let mv = if target.negate_mv {
         MotionVector {
             row: -mv.row,
@@ -886,7 +892,7 @@ mod tests {
                     super::super::TemporalMotionCell { ref_indices: [reference; 2], mvs }
                 }).collect();
                 let (band_base, output_base) = (next(h8 + 1), next(h8 + 1));
-                let band = BandGeometry { row_base: band_base, width8: w8, height8: h8, cells: next(h8 - band_base + 1) * w8, unit_size8: unit, col_offset8: if step == 1 { unit / 2 } else { unit }, reference_count: hints.len() };
+                let band = BandGeometry::new((w8, h8), band_base..band_base + next(h8 - band_base + 1), hints.len(), step, unit).unwrap();
                 let output = ProjectedFieldBand { cells: &mut [], width8: w8, height8: h8, row_base: output_base };
                 let geometry = LaneGeometry::new(step, unit, &output, Some(band), true).unwrap();
                 let stored: Vec<StoredTemporalCell> = cells.iter().map(|cell| cell.store()).collect();
