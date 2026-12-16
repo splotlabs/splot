@@ -78,6 +78,8 @@ def extract_source(root, source, commit):
     with subprocess.Popen(["git", "archive", commit], cwd=root, stdout=subprocess.PIPE) as git:
         with git.stdout, tarfile.open(fileobj=git.stdout, mode="r|") as archive:
             archive.extractall(source, filter="data")
+            # `tarfile` can stop before the last padding block. Without a reader, Git fails.
+            git.stdout.read()
         require(git.wait() == 0, "Read the exact source tree from Git.")
 
 

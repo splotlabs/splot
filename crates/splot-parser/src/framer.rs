@@ -143,7 +143,9 @@ fn classify(rest: &[u8], error: &Error) -> Next {
 /// The framer keeps numbers only. The caller keeps the bytes of the current unit, appends new
 /// input, and calls [`Self::frame`] with the bytes from the start of the unit. After
 /// [`Framing::Unit`] the caller removes the unit and calls again, because the input can hold more
-/// units. A temporal delimiter starts the next unit and stays in the input.
+/// units. A temporal delimiter starts the next unit and stays in the input. Reserved OBUs at the
+/// start of the input belong to the unit of the delimiter after them, because a decoder ignores
+/// them (AV2 § 6.3).
 ///
 /// The scan position survives between calls, so each OBU is examined once and the caller can move
 /// the bytes to another allocation. An error does not move the scan position: the same input gives
@@ -152,6 +154,8 @@ fn classify(rest: &[u8], error: &Error) -> Next {
 pub struct TuFramer {
     offset: ByteOffset,
     scanned: usize,
+    /// The scanned bytes contain an OBU that is not reserved.
+    started: bool,
     cap: usize,
 }
 
@@ -167,6 +171,7 @@ impl TuFramer {
         Self {
             offset: ByteOffset::new(0),
             scanned: 0,
+            started: false,
             cap,
         }
     }
@@ -176,7 +181,7 @@ impl TuFramer {
     }
     /// Forgets the current unit. The next input starts a unit at `offset`.
     pub const fn reset(&mut self, offset: ByteOffset) {
-        (self.offset, self.scanned) = (offset, 0);
+        (self.offset, self.scanned, self.started) = (offset, 0, false);
     }
     /// Examines `data`, which starts at [`Self::offset`].
     ///
@@ -210,7 +215,7 @@ impl TuFramer {
             };
             let needed = match next {
                 Next::Obu { obu_type, .. }
-                    if obu_type == ObuType::TemporalDelimiter && valid_len > 0 =>
+                    if obu_type == ObuType::TemporalDelimiter && self.started =>
                 {
                     return Ok(self.take_unit());
                 }
@@ -230,7 +235,10 @@ impl TuFramer {
                 Next::Malformed => data.len(),
             };
             match (next, error) {
-                (_, None) => self.scanned = needed,
+                (Next::Obu { obu_type, .. }, None) => {
+                    self.scanned = needed;
+                    self.started |= !obu_type.is_reserved();
+                }
                 (Next::Malformed, Some(source)) => {
                     return Err(FramingError::Malformed { source, valid_len });
                 }
@@ -244,6 +252,7 @@ impl TuFramer {
 
     fn take_unit(&mut self) -> Framing {
         let len = core::mem::take(&mut self.scanned);
+        self.started = false;
         self.offset = self.offset.saturating_add(len as u64);
         Framing::Unit { len }
     }

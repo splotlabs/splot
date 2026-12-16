@@ -587,6 +587,7 @@ dependencies = [
  "splot-decode",
  "splot-encode",
  "splot-parallel",
+ "splot-parser",
  "splot-validate",
  "toml 1.2.3+spec-1.1.0",
 ]
