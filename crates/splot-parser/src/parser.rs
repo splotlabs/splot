@@ -3,7 +3,10 @@
 
 //! OBU parsing with the stream state that later OBUs refer to (AV2 § 7.3).
 
+use crate::access::{AccessDependency, RandomAccess, RandomAccessKind, UnitAccess};
+use crate::content::{ContentReset, ContentState, EffectiveContentInterpretation};
 use crate::frame_unit::{FrameBoundary, FrameUnitSegmenter, SegRole, StructureFact, frame_output};
+use crate::info::StreamInfo;
 use crate::obus::{Obu, Obus};
 use crate::references::PendingRefresh;
 use splot_core::annexb::ObuEnvelope;
@@ -16,7 +19,7 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::{MAX_SEQ_NUM, SequenceHeader, SequenceHeaderId};
 use splot_core::hls::MfhId;
 use splot_core::hls_state::ancillary::MfhSlotTable;
-use splot_core::obu::{ObuPayload, ParsedObu, PayloadStatus};
+use splot_core::obu::{FramePayloadPrefix, ObuPayload, ParsedObu, PayloadStatus};
 use splot_core::span::ByteOffset;
 use splot_core::syntax::{NoopObserver, SyntaxObserver};
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, XLayerSet};
@@ -95,14 +98,40 @@ pub struct ObuFacts<'a> {
     pub replaced: Option<Box<StoredSequenceHeader>>,
     /// The facts of a frame OBU.
     pub frame: Option<FrameFacts>,
-    /// Departures from the frame unit structure. A delimiter has those of the unit before it.
+    /// Departures from the frame unit structure that this OBU shows.
     pub structure: Vec<StructureFact>,
+    /// The facts of the temporal unit that this global temporal delimiter ends.
+    pub previous_unit: Option<UnitFacts>,
+}
+
+/// The facts that only the end of a temporal unit shows.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct UnitFacts {
+    /// Departures of incomplete frame units.
+    pub structure: Vec<StructureFact>,
+    /// The extended layers whose [`StreamInfo`] changed in the unit.
+    pub changed_layers: XLayerSet,
+    /// The extended layers for which the unit is a random access point, in order.
+    pub random_access: Vec<RandomAccess>,
 }
 
 impl ObuFacts<'_> {
     /// The frame header fields that the parser reads without a sequence header.
     pub fn frame_header_prefix(&self) -> Option<&FrameHeaderPrefix> {
         Some(self.frame_header_prefix_and_bits()?.0)
+    }
+    fn is_later_tile_group(&self) -> bool {
+        matches!(
+            &self.payload,
+            Ok(ObuPayload {
+                syntax: PayloadStatus::PrefixParsed {
+                    prefix: FramePayloadPrefix::TileGroup(group),
+                    ..
+                },
+                ..
+            }) if !group.is_first_tile_group
+        )
     }
     fn frame_header_prefix_and_bits(&self) -> Option<(&FrameHeaderPrefix, u64)> {
         match &self.payload {
@@ -121,6 +150,12 @@ struct LayerState {
     active: Option<SequenceHeaderId>,
     multi_frame_headers: MfhSlotTable,
     references: Option<ReferenceHeaderState>,
+    content: ContentState,
+    /// The sequence header configuration of the last frame in the current temporal unit, and
+    /// the highest embedded layer.
+    configured: Option<(StreamInfo, u8)>,
+    /// The configuration of each embedded layer after the last complete temporal unit.
+    info: Vec<StreamInfo>,
 }
 
 impl LayerState {
@@ -133,6 +168,19 @@ impl LayerState {
             Some(sid) if self.sequence(sid).is_some() => SequenceReference::Available(sid),
             Some(_) => SequenceReference::Unavailable(id),
         }
+    }
+    /// Applies the configuration of a complete temporal unit. Returns whether it changed.
+    fn end_temporal_unit(&mut self, external: bool) -> bool {
+        self.content.end_temporal_unit(external);
+        let Some((info, max_mlayer)) = self.configured.take() else {
+            return false;
+        };
+        let info: Vec<_> = (0..=max_mlayer)
+            .map(|m| info.with_content(&self.content.effective(EmbeddedLayerId::from_bits(m))))
+            .collect();
+        let changed = info != self.info;
+        self.info = info;
+        changed
     }
     fn frame_reference(&self, prefix: &FrameHeaderPrefix) -> Option<SequenceReference> {
         let id = prefix.cur_mfh_id;
@@ -165,7 +213,10 @@ pub struct Parser {
     units: FrameUnitSegmenter,
     pending_refresh: Option<PendingRefresh>,
     temporal_unit: u64,
-    unit_has_obus: bool,
+    /// Offset of the first OBU of the current temporal unit.
+    unit_offset: Option<ByteOffset>,
+    access: UnitAccess,
+    external: bool,
 }
 
 impl Parser {
@@ -185,6 +236,13 @@ impl Parser {
     /// A sequence header OBU with the same ID replaces it.
     pub fn provide_sequence_header(&mut self, xlayer: ExtendedLayerId, header: SequenceHeader) {
         self.store_sequence(xlayer, header, None);
+    }
+
+    /// States that a container or application can have configuration that the parser does not
+    /// know. A layer without a content interpretation OBU then has an unavailable content
+    /// interpretation and not the default one. [`Self::reset`] also forgets this.
+    pub const fn expect_external_configuration(&mut self) {
+        self.external = true;
     }
 
     /// Parses the OBUs of `bytes`, whose first byte is at the absolute position `offset`.
@@ -226,12 +284,10 @@ impl Parser {
         observer: &mut O,
     ) -> ObuFacts<'a> {
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
-        let structure = if ty == ObuType::TemporalDelimiter && x.is_global() {
-            self.end_temporal_unit()
-        } else {
-            Vec::new()
-        };
-        self.unit_has_obus = true;
+        let ends_unit = ty == ObuType::TemporalDelimiter && x.is_global();
+        let previous_unit =
+            (ends_unit && self.unit_offset.is_some()).then(|| self.end_temporal_unit());
+        self.unit_offset.get_or_insert(obu.offset);
         let first_picture_in_tu = !self.pictures_in_tu.contains(x);
         let mut facts = ObuFacts {
             temporal_unit: self.temporal_unit,
@@ -239,7 +295,8 @@ impl Parser {
             sequence: None,
             replaced: None,
             frame: None,
-            structure,
+            structure: Vec::new(),
+            previous_unit,
         };
         if ty.is_frame_bearing() {
             self.observe_frame(obu, first_picture_in_tu, observer, &mut facts);
@@ -253,6 +310,8 @@ impl Parser {
                 let id = header.general.seq_header_id;
                 facts.sequence = Some(SequenceReference::Available(id));
                 facts.replaced = self.store_sequence(x, header.as_ref().clone(), Some(obu.offset));
+                let sent = AccessDependency::SequenceHeader(u32::from(id.get()));
+                self.access.note_sent(x, sent);
             }
             Ok(ObuPayload {
                 syntax: PayloadStatus::Parsed(ParsedObu::MultiFrameHeader(header)),
@@ -260,27 +319,88 @@ impl Parser {
             }) => {
                 let layer = self.layers[usize::from(x.get())].get_or_insert_default();
                 facts.sequence = Some(layer.reference(header.mfh_seq_header_id));
-                if matches!(tail, Some(Ok(()))) {
-                    layer.multi_frame_headers.save_from_obu(obu, header);
+                if matches!(tail, Some(Ok(())))
+                    && let Some(id) = layer.multi_frame_headers.save_from_obu(obu, header)
+                {
+                    let sent = AccessDependency::MultiFrameHeader(id.get());
+                    self.access.note_sent(x, sent);
+                }
+            }
+            Ok(ObuPayload {
+                syntax: PayloadStatus::Parsed(ParsedObu::LayerConfigurationRecord(record)),
+                tail: Some(Ok(())),
+            }) => self.access.note_record(x, record),
+            Ok(ObuPayload {
+                syntax: PayloadStatus::Parsed(ParsedObu::AtlasSegment(atlas)),
+                tail: Some(Ok(())),
+            }) => {
+                let sent = AccessDependency::AtlasSegment(atlas.atlas_segment_id);
+                self.access.note_sent(x, sent);
+            }
+            Ok(ObuPayload {
+                syntax: PayloadStatus::Parsed(ParsedObu::FilmGrain(grain)),
+                tail: Some(Ok(())),
+            }) => {
+                for model in &grain.models {
+                    let sent = AccessDependency::FilmGrainModel(model.slot);
+                    self.access.note_sent(x, sent);
                 }
             }
             _ => {}
+        }
+        if ty == ObuType::ContentInterpretation {
+            let layer = self.layers[usize::from(x.get())].get_or_insert_default();
+            layer.content.declare(obu, facts.payload.as_ref().ok());
         }
         self.units
             .observe(obu, SegRole::of_ancillary(obu), &mut facts.structure);
         facts
     }
 
-    /// Ends the current temporal unit and returns the departures of its incomplete frame units.
+    /// Ends the current temporal unit.
     ///
     /// Call it at the end of the stream, and at the end of each unit that has no delimiter after
     /// it. A second call has no effect.
-    pub fn end_temporal_unit(&mut self) -> Vec<StructureFact> {
-        let mut facts = Vec::new();
-        self.units.flush(&mut facts);
+    pub fn end_temporal_unit(&mut self) -> UnitFacts {
+        let mut facts = UnitFacts::default();
+        self.units.flush(&mut facts.structure);
+        for (x, layer) in (0..).zip(&mut self.layers) {
+            if layer
+                .as_mut()
+                .is_some_and(|l| l.end_temporal_unit(self.external))
+            {
+                facts.changed_layers.insert(ExtendedLayerId::from_bits(x));
+            }
+        }
         self.pictures_in_tu.clear();
-        self.temporal_unit += u64::from(core::mem::take(&mut self.unit_has_obus));
+        if let Some(offset) = self.unit_offset.take() {
+            facts.random_access = self.access.take(offset);
+            self.temporal_unit += 1;
+        }
         facts
+    }
+
+    /// The configuration of an embedded layer after the last complete temporal unit.
+    ///
+    /// `None` until a frame of the extended layer uses an available sequence header. A header
+    /// that no frame uses has no effect. [`UnitFacts::changed_layers`] shows when this changes.
+    pub fn stream_info(
+        &self,
+        xlayer: ExtendedLayerId,
+        mlayer: EmbeddedLayerId,
+    ) -> Option<&StreamInfo> {
+        self.layer(xlayer)?.info.get(usize::from(mlayer.get()))
+    }
+    /// The content interpretation of an embedded layer after the last complete temporal unit.
+    pub fn content_interpretation(
+        &self,
+        xlayer: ExtendedLayerId,
+        mlayer: EmbeddedLayerId,
+    ) -> EffectiveContentInterpretation<'_> {
+        self.layer(xlayer)
+            .map_or(EffectiveContentInterpretation::Unavailable, |layer| {
+                layer.content.effective(mlayer)
+            })
     }
 
     /// The ID of the sequence header that is active in a layer.
@@ -360,6 +480,10 @@ impl Parser {
             let reference = layer.frame_reference(prefix);
             if let Some(id) = reference.and_then(SequenceReference::id) {
                 previous_sequence = layer.active.replace(id);
+                layer.configured = layer.sequence(id).map(|stored| {
+                    let max_mlayer = stored.header.general.max_mlayer_id.get();
+                    (StreamInfo::new(&stored.header), max_mlayer)
+                });
                 let role = SegRole::of_frame(obu, None, None);
                 if self.units.commits_pending_ref_update(obu, role) {
                     self.commit_refresh();
@@ -377,6 +501,8 @@ impl Parser {
         let role = SegRole::of_frame(obu, core, single_picture);
         let boundary = self.units.observe(obu, role, &mut facts.structure);
         self.update_references(obu, first_picture_in_tu, core, boundary);
+        self.note_access(obu, first_picture_in_tu, core, facts);
+        self.reset_content(obu, facts);
         facts.frame = Some(FrameFacts {
             first_picture_in_tu,
             boundary,
@@ -384,6 +510,85 @@ impl Parser {
             previous_sequence,
             header,
         });
+    }
+
+    /// Records what a decoder that starts at this temporal unit needs for the frame.
+    fn note_access(
+        &mut self,
+        obu: &ObuEnvelope<'_>,
+        first_picture_in_tu: bool,
+        core: Option<&FrameHeaderCore>,
+        facts: &ObuFacts<'_>,
+    ) {
+        let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
+        if x.is_global() || ty.is_leading_frame() || facts.is_later_tile_group() {
+            return;
+        }
+        let kind = match ty {
+            ObuType::ClosedLoopKey if first_picture_in_tu => Some(RandomAccessKind::ClosedLoopKey),
+            ObuType::OpenLoopKey if first_picture_in_tu => Some(RandomAccessKind::OpenLoopKey),
+            ObuType::RasFrame => Some(RandomAccessKind::RasFrame),
+            _ => None,
+        };
+        let mut used = Vec::new();
+        if let Some(prefix) = facts
+            .frame_header_prefix()
+            .filter(|p| !p.cur_mfh_id.is_zero())
+        {
+            used.push(AccessDependency::MultiFrameHeader(prefix.cur_mfh_id.get()));
+        }
+        match facts.sequence {
+            Some(SequenceReference::Available(id)) => {
+                if let Some(stored) = self.sequence(x, id) {
+                    if stored.offset.is_some() {
+                        used.push(AccessDependency::SequenceHeader(u32::from(id.get())));
+                    }
+                    let record = Some(stored.header.general.seq_lcr_id.get());
+                    let record = record.filter(|&id| id != 0);
+                    used.extend(record.map(AccessDependency::LayerConfigurationRecord));
+                }
+            }
+            Some(SequenceReference::Unavailable(id)) => {
+                used.push(AccessDependency::SequenceHeader(id));
+            }
+            _ => {}
+        }
+        self.access.note_frame(x, kind, used, core);
+    }
+
+    /// Records the frame that initializes the content interpretation (AV2 § 7.3.8.11): a CLK, an
+    /// OLK or, when no earlier frame initialized it, the RAS frame at which decoding starts.
+    fn reset_content(&mut self, obu: &ObuEnvelope<'_>, facts: &ObuFacts<'_>) {
+        let header = &obu.header;
+        let layer =
+            self.layers[usize::from(header.extended_layer_id.get())].get_or_insert_default();
+        let initializes = match header.obu_type {
+            ObuType::ClosedLoopKey | ObuType::OpenLoopKey => true,
+            ObuType::RasFrame => layer.content.is_uninitialized(),
+            _ => false,
+        };
+        if !initializes || facts.is_later_tile_group() {
+            return;
+        }
+        let id = facts.sequence.and_then(SequenceReference::id);
+        let reset = id.and_then(|id| layer.sequence(id)).and_then(|stored| {
+            let general = &stored.header.general;
+            let (m, t) = (header.embedded_layer_id, header.temporal_layer_id);
+            let mfh = facts.frame_header_prefix()?.cur_mfh_id;
+            let usable = stored.header.is_fully_parsed()
+                && (mfh.is_zero()
+                    || layer
+                        .multi_frame_headers
+                        .resolve_for_frame(mfh, &stored.header, m, t)
+                        .is_ok());
+            usable.then(|| ContentReset {
+                offset: obu.offset,
+                sequence_header: stored.offset,
+                max_mlayer: general.max_mlayer_id,
+                presence: general.mlayer_dependency_map.presence_map(),
+            })
+        });
+        layer.content.reset(reset);
     }
 
     fn frame_header<O: SyntaxObserver>(

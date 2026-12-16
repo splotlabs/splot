@@ -7,42 +7,16 @@
 use splot_parser::splot_core::obu::{ObuPayload, ParsedObu, PayloadStatus};
 use splot_parser::splot_core::span::ByteOffset;
 use splot_parser::splot_core::syntax::{SyntaxLimits, SyntaxRecorder};
-use splot_parser::splot_core::types::{ExtendedLayerId, ObuType};
+use splot_parser::splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
+mod common;
+
+use common::{obu_type, units, vectors};
 use splot_parser::{
     FrameBoundary, Obu, ObuFacts, Parser, SequenceReference, StructureFact, StructureKind,
     UnitReader,
 };
-use std::path::{Path, PathBuf};
 
 const TD: [u8; 2] = [0x01, 0x08];
-
-fn vectors() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/vectors")
-}
-
-/// The units of a valid vector, each as a list of complete OBUs with their length prefixes.
-fn units(name: &str) -> Vec<Vec<Vec<u8>>> {
-    let file = std::fs::File::open(vectors().join("valid").join(name)).unwrap();
-    let (mut reader, mut units) = (UnitReader::new(file), Vec::new());
-    while let Some(unit) = reader.next_unit().unwrap() {
-        let mut obus = unit.obus();
-        let mut start = obus.offset();
-        let mut list = Vec::new();
-        while let Some(obu) = obus.next() {
-            obu.unwrap();
-            let at = |o: ByteOffset| usize::try_from(o.get() - unit.offset.get()).unwrap();
-            list.push(unit.bytes[at(start)..at(obus.offset())].to_vec());
-            start = obus.offset();
-        }
-        units.push(list);
-    }
-    units
-}
-
-fn obu_type(obu: &[u8]) -> ObuType {
-    let mut obus = splot_parser::Obus::new(obu, ByteOffset::new(0));
-    obus.next().unwrap().unwrap().header.obu_type
-}
 
 /// One line for each OBU that changes frame state: `unit layer type boundary output`.
 fn frame_line(obu: &Obu<'_>, facts: &ObuFacts<'_>) -> Option<String> {
@@ -123,7 +97,7 @@ fn frame_units_follow_the_coded_frames_and_not_the_obus() {
         let mut parser = Parser::new();
         let stream = units(name).concat().concat();
         assert_eq!(frame_lines(&mut parser, &stream), expected, "{name}");
-        assert_eq!(parser.end_temporal_unit(), [], "{name}");
+        assert_eq!(parser.end_temporal_unit().structure, [], "{name}");
     }
 }
 
@@ -289,15 +263,15 @@ fn structure_departures_keep_every_obu_and_its_offset() {
         .collect();
     let repeated = fact(second, StructureKind::RepeatedContentInterpretation);
     assert_eq!(found, [vec![], vec![repeated]]);
-    assert_eq!(parser.end_temporal_unit(), []);
+    assert_eq!(parser.end_temporal_unit().structure, []);
 
     let incomplete = unit[..=ci].concat();
     let start = second - unit[ci].len() as u64;
     let last = parser.obus(&incomplete, ByteOffset::new(1000)).count();
     assert_eq!(last, ci + 1);
     let missing = fact(start, StructureKind::MissingCodedFrame);
-    assert_eq!(parser.end_temporal_unit(), [missing]);
-    assert_eq!(parser.end_temporal_unit(), []);
+    assert_eq!(parser.end_temporal_unit().structure, [missing]);
+    assert_eq!(parser.end_temporal_unit().structure, []);
 }
 
 #[test]
@@ -381,7 +355,7 @@ fn delimiters_and_sequence_headers_can_come_from_outside_the_stream() {
         let mut lines = Vec::new();
         for unit in &bare {
             lines.extend(frame_lines(parser, unit));
-            assert_eq!(parser.end_temporal_unit(), []);
+            assert_eq!(parser.end_temporal_unit().structure, []);
         }
         lines
     };
@@ -400,7 +374,7 @@ fn delimiters_and_sequence_headers_can_come_from_outside_the_stream() {
 
 #[test]
 fn syntax_observation_does_not_change_the_facts() {
-    let mut traced_frames = 0;
+    let (mut traced_frames, mut changes) = (0, 0);
     for folder in ["valid", "invalid"] {
         let mut files: Vec<_> = std::fs::read_dir(vectors().join(folder))
             .unwrap()
@@ -429,8 +403,15 @@ fn syntax_observation_does_not_change_the_facts() {
                         traced_frames += 1;
                     }
                 }
+                let [end, traced_end] = [&mut plain, &mut traced].map(Parser::end_temporal_unit);
+                assert_eq!(format!("{traced_end:?}"), format!("{end:?}"));
+                for x in end.changed_layers.iter() {
+                    let info = plain.stream_info(x, EmbeddedLayerId::BASE);
+                    assert_eq!(traced.stream_info(x, EmbeddedLayerId::BASE), info);
+                    changes += 1;
+                }
             }
         }
     }
-    assert!(traced_frames > 100);
+    assert!(traced_frames > 100 && changes > 100);
 }

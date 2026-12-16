@@ -243,8 +243,8 @@ impl ValidatorContext {
                 || o.tlayer_dependency_map != ng.tlayer_dependency_map
                 || o.seq_lcr_id != ng.seq_lcr_id
         }) {
-            self.dep_once
-                .remove(&(u64::from(x.get()) | (u64::from(sid.get()) << 8)));
+            let changed = seq_tag(x, sid);
+            self.dep_once.retain(|key| key.0 != changed);
         }
         if self.parser.active_sequence_id(x) == Some(sid) {
             self.on_seq_activation(x, off, opt, rep);

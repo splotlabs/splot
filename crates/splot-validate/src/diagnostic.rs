@@ -30,7 +30,7 @@ impl fmt::Display for Severity {
 }
 
 /// A single validator finding with a stable rule id and location.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Diagnostic {
     /// Stable, machine-readable rule identifier (e.g. `"obu-header/global-xlayer-required"`).
     pub rule_id: String,
