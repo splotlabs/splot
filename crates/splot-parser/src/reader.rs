@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! Forward-only temporal unit reader over raw streams and IVF files.
+
+use crate::framer::{Framing, FramingError, TuFramer};
+use crate::obus::Obus;
+use splot_core::ivf::{IvfHeader, IvfWarning};
+use splot_core::span::ByteOffset;
+use splot_core::stream_reader::{DEFAULT_MAX_UNIT_BYTES, TemporalUnitReader};
+use std::io::Read;
+use std::ops::Range;
+
+/// The IVF record that contains a unit. One record can contain several units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IvfRecord {
+    /// Zero-based index of the record in the file.
+    pub index: usize,
+    /// Presentation timestamp of the record, in IVF timebase units. It belongs to the record and
+    /// not to each unit in it.
+    pub pts: u64,
+    /// Absolute offset of the record payload.
+    pub offset: ByteOffset,
+    /// Length of the record payload in bytes.
+    pub len: usize,
+}
+
+/// One temporal unit borrowed from a [`UnitReader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unit<'a> {
+    /// Zero-based index of the unit in the input.
+    pub index: usize,
+    /// Absolute offset of the unit in the input.
+    pub offset: ByteOffset,
+    /// The length-delimited OBUs of the unit.
+    pub bytes: &'a [u8],
+    /// The container record, or `None` for a raw stream.
+    pub record: Option<IvfRecord>,
+}
+
+impl<'a> Unit<'a> {
+    /// Iterates the OBUs of the unit.
+    pub const fn obus(&self) -> Obus<'a> {
+        Obus::new(self.bytes, self.offset)
+    }
+}
+
+/// Reads temporal units from a raw Annex B stream or an IVF file.
+///
+/// An IVF record also ends the unit in it. An error in one IVF record does not stop the reader:
+/// the next call continues with the next record. All other errors end the stream.
+#[derive(Debug)]
+pub struct UnitReader<R: Read> {
+    source: TemporalUnitReader<R>,
+    framer: TuFramer,
+    chunk: Vec<u8>,
+    chunk_offset: ByteOffset,
+    consumed: usize,
+    record: Option<IvfRecord>,
+    index: usize,
+    valid_prefix: Range<usize>,
+    done: bool,
+}
+
+impl<R: Read> UnitReader<R> {
+    /// Creates a reader that accepts units and IVF records up to
+    /// [`DEFAULT_MAX_UNIT_BYTES`](splot_core::stream_reader::DEFAULT_MAX_UNIT_BYTES).
+    pub fn new(source: R) -> Self {
+        Self::with_max_unit_bytes(source, DEFAULT_MAX_UNIT_BYTES)
+    }
+    /// Creates a reader that accepts units and IVF records up to `cap` bytes.
+    pub fn with_max_unit_bytes(source: R, cap: usize) -> Self {
+        Self {
+            source: TemporalUnitReader::with_max_unit_bytes(source, cap),
+            framer: TuFramer::with_max_unit_bytes(cap),
+            chunk: Vec::new(),
+            chunk_offset: ByteOffset::new(0),
+            consumed: 0,
+            record: None,
+            index: 0,
+            valid_prefix: 0..0,
+            done: false,
+        }
+    }
+    /// The IVF file header, available after the first unit.
+    pub const fn ivf_header(&self) -> Option<IvfHeader> {
+        self.source.ivf_header()
+    }
+    /// The incomplete IVF record header that ended the input, if any.
+    pub const fn ivf_warning(&self) -> Option<&IvfWarning> {
+        self.source.ivf_warning()
+    }
+    /// The complete OBUs at the start of the unit that the last [`Self::next_unit`] call rejected.
+    pub fn valid_prefix(&self) -> Option<Unit<'_>> {
+        (!self.valid_prefix.is_empty()).then(|| self.unit(self.valid_prefix.clone()))
+    }
+    /// Reads the next unit, or `None` at the end of the input.
+    ///
+    /// # Errors
+    /// Returns [`FramingError`] for a read failure, a malformed container, or a unit that
+    /// [`TuFramer`] rejects. Every unit has an index, also a rejected one.
+    pub fn next_unit(&mut self) -> Result<Option<Unit<'_>>, FramingError> {
+        self.valid_prefix = 0..0;
+        loop {
+            let start = self.consumed;
+            let rest = self.chunk.get(start..).unwrap_or_default();
+            match self.framer.frame(rest, true) {
+                Ok(Framing::Unit { len }) => {
+                    self.consumed += len;
+                    self.index += 1;
+                    return Ok(Some(self.unit(start..self.consumed)));
+                }
+                Ok(Framing::End | Framing::NeedMore { .. }) => {
+                    if self.done || !self.fill()? {
+                        return Ok(None);
+                    }
+                }
+                Err(error) => {
+                    self.done = self.record.is_none();
+                    self.valid_prefix = start..start + error.valid_len();
+                    self.consumed = self.chunk.len();
+                    self.framer.reset(ByteOffset::new(0));
+                    self.index += 1;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn unit(&self, range: Range<usize>) -> Unit<'_> {
+        Unit {
+            index: self.index - 1,
+            offset: self.chunk_offset.saturating_add(range.start as u64),
+            bytes: self.chunk.get(range).unwrap_or_default(),
+            record: self.record,
+        }
+    }
+
+    fn fill(&mut self) -> Result<bool, FramingError> {
+        self.done = true;
+        let Some(chunk) = self.source.next_temporal_unit_into(&mut self.chunk)? else {
+            return Ok(false);
+        };
+        (self.done, self.consumed, self.chunk_offset) = (false, 0, chunk.offset);
+        self.record = chunk.pts.map(|pts| IvfRecord {
+            index: chunk.index,
+            pts,
+            offset: chunk.offset,
+            len: chunk.bytes.len(),
+        });
+        self.framer.reset(chunk.offset);
+        Ok(true)
+    }
+}

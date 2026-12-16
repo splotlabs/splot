@@ -64,6 +64,7 @@ const INTERNAL_DEP_RULES: &[(&str, &str)] = &[
     ("splot-tables", ""),
     ("splot-recon", "splot-core splot-tables"),
     ("splot-decode", "splot-core splot-recon splot-parallel"),
+    ("splot-parser", "splot-core"),
     ("splot-validate", "splot-core"),
     (
         "splot-encode",

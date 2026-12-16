@@ -47,6 +47,10 @@ impl<'a> AnnexBObuCursor<'a> {
             cursor: 0,
         }
     }
+    /// Absolute offset of the next unread byte, which is also the end of the parsed OBUs.
+    pub const fn offset(&self) -> ByteOffset {
+        self.base_offset.saturating_add(self.cursor as u64)
+    }
     /// Returns whether unread bytes remain.
     pub fn has_remaining(&self) -> bool {
         self.cursor < self.input.len()
@@ -71,19 +75,14 @@ pub fn parse_annex_b_obus_partial(input: &[u8]) -> PartialParse<'_> {
 /// Parses an AV2 Annex B bitstream at `base_offset`, retaining OBUs parsed before the first error.
 pub fn parse_annex_b_obus_partial_at(input: &[u8], base_offset: ByteOffset) -> PartialParse<'_> {
     let (mut obus, mut cursor) = (Vec::new(), AnnexBObuCursor::new(input, base_offset));
-    while cursor.has_remaining() {
+    let error = loop {
         match cursor.next_obu() {
             Ok(Some(e)) => obus.push(e),
-            Ok(None) => break,
-            Err(e) => {
-                return PartialParse {
-                    obus,
-                    error: Some(e),
-                };
-            }
+            Ok(None) => break None,
+            Err(e) => break Some(e),
         }
-    }
-    PartialParse { obus, error: None }
+    };
+    PartialParse { obus, error }
 }
 /// Parses a complete AV2 Annex B length-delimited bitstream into OBU envelopes (§ B.2).
 ///

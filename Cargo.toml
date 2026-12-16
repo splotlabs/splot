@@ -8,6 +8,7 @@ members = [
     "crates/splot-tables",
     "crates/splot-recon",
     "crates/splot-decode",
+    "crates/splot-parser",
     "crates/splot-validate",
     "crates/splot-encode",
     "crates/splot-cli",
