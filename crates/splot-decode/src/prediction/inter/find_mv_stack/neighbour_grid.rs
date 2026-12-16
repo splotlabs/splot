@@ -343,101 +343,6 @@ pub(super) struct NeighbourCell {
     pub(super) motion: NeighbourMotion,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ProbedLeaf<'g> {
-    leaf: &'g LeafRecord,
-    models: &'g [[i32; 6]],
-    r: i32,
-    c: i32,
-}
-
-impl ProbedLeaf<'_> {
-    pub(super) const fn flags(&self) -> NeighbourFlags {
-        self.leaf.flags
-    }
-
-    pub(super) const fn base_c(&self) -> u32 {
-        self.leaf.base_c as u32
-    }
-
-    pub(super) const fn cwp_weight(&self) -> i16 {
-        self.leaf.cwp_weight()
-    }
-
-    fn model(&self, offset: usize) -> Option<[i32; 6]> {
-        self.models.get(self.leaf.models_index() + offset).copied()
-    }
-
-    fn splat(&self, list: usize) -> Option<[i32; 6]> {
-        let bits = self.leaf.model_bits();
-        match list {
-            0 if bits & LeafRecord::SPLAT0 != 0 => self.model(0),
-            1 if bits & LeafRecord::SPLAT1 != 0 => {
-                self.model(usize::from(bits & LeafRecord::SPLAT0 != 0))
-            }
-            _ => None,
-        }
-    }
-
-    pub(super) fn stored_warp(&self) -> Option<[i32; 6]> {
-        let bits = self.leaf.model_bits();
-        if bits & LeafRecord::STORED_IS_SPLAT0 != 0 {
-            self.splat(0)
-        } else if bits & LeafRecord::STORED_OWN != 0 {
-            self.model(
-                usize::from(bits & LeafRecord::SPLAT0 != 0)
-                    + usize::from(bits & LeafRecord::SPLAT1 != 0),
-            )
-        } else {
-            None
-        }
-    }
-
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    pub(super) fn sub_mv(self, list: usize) -> MotionVector {
-        if self.leaf.model_bits() & (LeafRecord::SPLAT0 << list) == 0 {
-            return if list == 0 {
-                self.leaf.mv
-            } else {
-                self.leaf.mv1
-            };
-        }
-        self.splat_sub_mv(list)
-    }
-
-    #[inline(never)]
-    fn splat_sub_mv(self, list: usize) -> MotionVector {
-        let mv = if list == 0 {
-            self.leaf.mv
-        } else {
-            self.leaf.mv1
-        };
-        self.splat(list).map_or(mv, |params| {
-            warp_sub_mv_at(
-                params,
-                self.leaf.base_r as usize,
-                self.leaf.base_c as usize,
-                self.r as usize,
-                self.c as usize,
-            )
-        })
-    }
-
-    #[inline]
-    pub(super) fn sub_mvs(self) -> [MotionVector; 2] {
-        [self.sub_mv(0), self.sub_mv(1)]
-    }
-
-    #[inline]
-    pub(super) fn is_global_mv(&self, list: usize) -> bool {
-        self.leaf.global_mv_lists() & (1 << list) != 0
-            && (self.leaf.model_bits() & (LeafRecord::STORED_IS_SPLAT0 | LeafRecord::STORED_OWN)
-                == 0
-                || self.stored_warp().is_none())
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockPrecisionRecord {
     pub use_most_probable_precision: bool,
@@ -1519,22 +1424,16 @@ impl NeighbourMvGrid {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    pub(super) fn probe(&self, r: i32, c: i32) -> Option<ProbedLeaf<'_>> {
-        let slot = self.cell_slot(r as isize as usize, c as isize as usize);
-        self.resolved(slot, r, c)
+    pub(super) fn probe(&self, r: i32, c: i32) -> Option<&LeafRecord> {
+        self.resolved(self.cell_slot(r as isize as usize, c as isize as usize))
     }
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn resolved(&self, slot: u32, r: i32, c: i32) -> Option<ProbedLeaf<'_>> {
+    fn resolved(&self, slot: u32) -> Option<&LeafRecord> {
         let leaves = &self.planes.leaves;
         let leaf = leaves.get(slot as usize).unwrap_or(&LeafRecord::SENTINEL);
-        leaf.is_resolved().then_some(ProbedLeaf {
-            leaf,
-            models: &self.planes.models,
-            r,
-            c,
-        })
+        leaf.is_resolved().then_some(leaf)
     }
 
     /// Plane index of the block's first cell, when every cell its § 7.12.2 probes can name lies inside the plane.
@@ -1561,18 +1460,77 @@ impl NeighbourMvGrid {
         origin: Option<usize>,
         (r, c): (i32, i32),
         (dr, dc): (i32, i32),
-    ) -> Option<ProbedLeaf<'_>> {
+    ) -> Option<&LeafRecord> {
         let Some(origin) = origin else {
             return self.probe_outside(r, c);
         };
         let cell = origin.wrapping_add_signed(dr as isize * self.stride as isize + dc as isize);
-        self.resolved(self.planes.cells[cell], r, c)
+        self.resolved(self.planes.cells[cell])
     }
 
     #[cold]
     #[inline(never)]
-    fn probe_outside(&self, r: i32, c: i32) -> Option<ProbedLeaf<'_>> {
+    fn probe_outside(&self, r: i32, c: i32) -> Option<&LeafRecord> {
         self.probe(r, c)
+    }
+
+    fn model(&self, leaf: &LeafRecord, offset: usize) -> Option<[i32; 6]> {
+        let models = &self.planes.models;
+        models.get(leaf.models_index() + offset).copied()
+    }
+
+    fn splat(&self, leaf: &LeafRecord, list: usize) -> Option<[i32; 6]> {
+        let bits = leaf.model_bits();
+        match list {
+            0 if bits & LeafRecord::SPLAT0 != 0 => self.model(leaf, 0),
+            1 if bits & LeafRecord::SPLAT1 != 0 => {
+                self.model(leaf, usize::from(bits & LeafRecord::SPLAT0 != 0))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn stored_warp(&self, leaf: &LeafRecord) -> Option<[i32; 6]> {
+        let bits = leaf.model_bits();
+        if bits & LeafRecord::STORED_IS_SPLAT0 != 0 {
+            self.splat(leaf, 0)
+        } else if bits & LeafRecord::STORED_OWN != 0 {
+            let splats = (bits & (LeafRecord::SPLAT0 | LeafRecord::SPLAT1)).count_ones();
+            self.model(leaf, splats as usize)
+        } else {
+            None
+        }
+    }
+
+    /// The list motion vector of `leaf` at the probed position `at`, warped when the list has a splat model.
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn sub_mv(&self, leaf: &LeafRecord, list: usize, at: (i32, i32)) -> MotionVector {
+        if leaf.model_bits() & (LeafRecord::SPLAT0 << list) == 0 {
+            return if list == 0 { leaf.mv } else { leaf.mv1 };
+        }
+        self.splat_sub_mv(leaf, list, at)
+    }
+
+    #[inline(never)]
+    fn splat_sub_mv(&self, leaf: &LeafRecord, list: usize, (r, c): (i32, i32)) -> MotionVector {
+        let mv = if list == 0 { leaf.mv } else { leaf.mv1 };
+        let (base_r, base_c) = (leaf.base_r as usize, leaf.base_c as usize);
+        self.splat(leaf, list).map_or(mv, |params| {
+            warp_sub_mv_at(params, base_r, base_c, r as usize, c as usize)
+        })
+    }
+
+    #[inline]
+    pub(super) fn sub_mvs(&self, leaf: &LeafRecord, at: (i32, i32)) -> [MotionVector; 2] {
+        [self.sub_mv(leaf, 0, at), self.sub_mv(leaf, 1, at)]
+    }
+
+    #[inline]
+    pub(super) fn is_global_mv(&self, leaf: &LeafRecord, list: usize) -> bool {
+        leaf.global_mv_lists() & (1 << list) != 0
+            && (leaf.model_bits() & (LeafRecord::STORED_IS_SPLAT0 | LeafRecord::STORED_OWN) == 0
+                || self.stored_warp(leaf).is_none())
     }
 
     #[inline(never)]

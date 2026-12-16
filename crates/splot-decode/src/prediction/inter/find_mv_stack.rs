@@ -115,7 +115,7 @@ mod temporal;
 mod warp_bank;
 use derived::{CompoundScanState, DerivedMvState};
 use extra_search::{compound_extra_search, extra_search};
-use neighbour_grid::{ABSENT_NEIGHBOUR_FLAGS, NeighbourCell, NeighbourFlags, ProbedLeaf};
+use neighbour_grid::{ABSENT_NEIGHBOUR_FLAGS, NeighbourCell, NeighbourFlags};
 pub use neighbour_grid::{
     BlockPrecisionRecord, GridPlanes, LeafRecord, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax,
     NeighbourGridMode, NeighbourMotionValues, NeighbourMvGrid, ZERO_NEIGHBOUR_MOTION_VALUES,
@@ -185,60 +185,25 @@ impl RelativeProbe {
     }
 }
 
-fn mv_stack_spatial_probes(block: &MvBlockContext) -> [Option<RelativeProbe>; 9] {
-    let bw4 = block.bw4 as i32;
-    let bh4 = block.bh4 as i32;
-    let is_sb_border_adj = i32::from(block.is_sb_border());
-    let odd_col = block.mi_col as i32 & is_sb_border_adj;
-    let above = |probe: Option<RelativeProbe>| {
-        probe.map(|probe| {
-            RelativeProbe::new(
-                -1,
-                ((odd_col + probe.delta_col) & !is_sb_border_adj) - odd_col,
-            )
-        })
-    };
-    let [
-        left_bottom,
-        above_right,
-        left_top,
-        above_left,
-        bottom_left,
-        top_right,
-        top_left,
-    ] = [
-        Some(RelativeProbe::new(bh4 - 1, -1)),
-        Some(RelativeProbe::new(-1, (bw4 - 1 - is_sb_border_adj).max(0))),
-        optional_probe(bh4 >= 2, 0, -1),
-        optional_probe(bw4 >= if is_sb_border_adj == 1 { 4 } else { 2 }, -1, 0),
-        optional_probe(bh4 <= 16, bh4, -1),
-        optional_probe(
-            bw4 <= 16,
-            -1,
-            if is_sb_border_adj == 1 {
-                bw4.max(2)
-            } else {
-                bw4
-            },
-        ),
-        Some(RelativeProbe::new(-1, -1 - is_sb_border_adj)),
-    ];
+/// Row deltas, column deltas and enable bits of the § 7.12.2 probes, in scan order.
+fn mv_stack_spatial_probes(block: &MvBlockContext) -> ([i32; 9], [i32; 9], u16) {
+    let (bw4, bh4) = (block.bw4 as i32, block.bh4 as i32);
+    let border = i32::from(block.is_sb_border());
+    let odd_col = block.mi_col as i32 & border;
+    let above = |col: i32| ((odd_col + col) & !border) - odd_col;
+    let above_right = above((bw4 - 1 - border).max(0));
+    let top_right = above(if border == 1 { bw4.max(2) } else { bw4 });
+    let (top, top_left) = (above(0), above(-1 - border));
     let far = -3 + i32::from(bw4 == 1 && block.mi_col & 1 == 1);
-    [
-        left_bottom,
-        above(above_right),
-        left_top,
-        above(above_left),
-        bottom_left,
-        above(top_right),
-        above(top_left),
-        Some(RelativeProbe::new(bh4 - 1, far)),
-        optional_probe(bh4 > 1, 0, far),
-    ]
-}
-
-fn optional_probe(enabled: bool, delta_row: i32, delta_col: i32) -> Option<RelativeProbe> {
-    enabled.then_some(RelativeProbe::new(delta_row, delta_col))
+    let rows = [bh4 - 1, -1, 0, -1, bh4, -1, -1, bh4 - 1, 0];
+    let cols = [-1, above_right, -1, top, -1, top_right, top_left, far, far];
+    let enabled = 0b0_1100_0011
+        | u16::from(bh4 >= 2) << 2
+        | u16::from(bw4 >= if border == 1 { 4 } else { 2 }) << 3
+        | u16::from(bh4 <= 16) << 4
+        | u16::from(bw4 <= 16) << 5
+        | u16::from(bh4 > 1) << 8;
+    (rows, cols, enabled)
 }
 
 /// The leaf under `probe`. A far-column probe gives none when its leaf also covers the column next to the block.
@@ -250,12 +215,12 @@ fn probed_leaf<'g>(
     origin: Option<usize>,
     probe: RelativeProbe,
     far: bool,
-) -> Option<ProbedLeaf<'g>> {
+) -> Option<&'g LeafRecord> {
     let (row, col, _) = probe.adjusted_target(block);
     let leaf = grid.probe_at(origin, (row, col), (probe.delta_row, probe.delta_col))?;
     let left = (row, block.mi_col as i32 - 1);
     let beside = || grid.probe_at(origin, left, (probe.delta_row, -1));
-    (!far || beside().is_some_and(|near| near.base_c() != leaf.base_c())).then_some(leaf)
+    (!far || beside().is_some_and(|near| near.base_c != leaf.base_c)).then_some(leaf)
 }
 
 fn matches_block_ref(cell: NeighbourFlags, block: &MvBlockContext) -> bool {
@@ -1412,10 +1377,10 @@ pub(crate) fn find_mv_stack_upto(
         scan_temporal_mv_stack(grid, block, temporal, &mut entries, &mut prune_count);
     }
 
-    let (probes, origin) = (mv_stack_spatial_probes(block), grid.probe_origin(block));
-    let stages = [&probes[..6], &probes[6..7], &probes[7..]];
+    let (rows, cols, enabled) = mv_stack_spatial_probes(block);
+    let origin = grid.probe_origin(block);
     let mut num_nearest = usize::MAX;
-    for (stage, probes) in stages.into_iter().enumerate() {
+    for (stage, span) in [0..6, 6..7, 7..9].into_iter().enumerate() {
         if stage == 1 && !use_temporal_first {
             scan_temporal_mv_stack(grid, block, temporal, &mut entries, &mut prune_count);
         }
@@ -1427,8 +1392,11 @@ pub(crate) fn find_mv_stack_upto(
         if stage != 0 && !wanted && !constrained {
             break;
         }
-        for &probe in probes.iter().flatten() {
-            if let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2) {
+        for (i, (&row, &col)) in span.clone().zip(rows[span.clone()].iter().zip(&cols[span])) {
+            let probe = RelativeProbe::new(row, col);
+            if enabled >> i & 1 != 0
+                && let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2)
+            {
                 scan_mv_stack_probe(
                     grid,
                     block,
@@ -1511,10 +1479,10 @@ pub(crate) fn find_compound_mv_stack_upto(
     need: usize,
 ) -> CompoundMvStack {
     let mut state = CompoundScanState::new(global_mvs);
-    let (probes, origin) = (mv_stack_spatial_probes(block), grid.probe_origin(block));
-    let stages = [&probes[..6], &probes[6..7], &probes[7..]];
+    let (rows, cols, enabled) = mv_stack_spatial_probes(block);
+    let origin = grid.probe_origin(block);
     let mut num_nearest = usize::MAX;
-    for (stage, probes) in stages.into_iter().enumerate() {
+    for (stage, span) in [0..6, 6..7, 7..9].into_iter().enumerate() {
         if stage == 1 {
             scan_compound_temporal_mv_stack(grid, block, temporal, &mut state);
         }
@@ -1525,8 +1493,11 @@ pub(crate) fn find_compound_mv_stack_upto(
         if stage != 0 && state.entries.len() > need && !constrained {
             break;
         }
-        for &probe in probes.iter().flatten() {
-            if let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2) {
+        for (i, (&row, &col)) in span.clone().zip(rows[span.clone()].iter().zip(&cols[span])) {
+            let probe = RelativeProbe::new(row, col);
+            if enabled >> i & 1 != 0
+                && let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2)
+            {
                 scan_compound_mv_stack_probe(grid, block, probe, leaf, temporal, &mut state);
             }
         }
@@ -1614,7 +1585,7 @@ fn scan_compound_mv_stack_probe(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     probe: RelativeProbe,
-    leaf: ProbedLeaf<'_>,
+    leaf: &LeafRecord,
     temporal: Option<&TemporalMvView<'_>>,
     state: &mut CompoundScanState,
 ) {
@@ -1622,7 +1593,7 @@ fn scan_compound_mv_stack_probe(
         return;
     };
     let (row, col, delta_col) = probe.adjusted_target(block);
-    let flags = leaf.flags();
+    let flags = leaf.flags;
     if !flags.is_inter() {
         return;
     }
@@ -1632,10 +1603,10 @@ fn scan_compound_mv_stack_probe(
     let candidate = if ref0 == block.ref_frame0 && ref1 == Some(ref_frame1) {
         CompoundMvCandidate {
             mvs: core::array::from_fn(|list| {
-                if leaf.is_global_mv(list) {
+                if grid.is_global_mv(leaf, list) {
                     state.global_mvs[list]
                 } else {
-                    leaf.sub_mv(list)
+                    grid.sub_mv(leaf, list, (row, col))
                 }
             }),
             cwp_weight: leaf.cwp_weight(),
@@ -1663,11 +1634,11 @@ fn scan_compound_mv_stack_probe(
             cwp_weight: CWP_EQUAL,
         }
     } else {
-        let sub_mvs = leaf.sub_mvs();
+        let sub_mvs = grid.sub_mvs(leaf, (row, col));
         state.derived.add_spatial(
             block,
             [Some((ref0, sub_mvs[0])), ref1.map(|r| (r, sub_mvs[1]))],
-            [leaf.is_global_mv(0), leaf.is_global_mv(1)],
+            [grid.is_global_mv(leaf, 0), grid.is_global_mv(leaf, 1)],
             state.global_mvs,
             temporal,
         );
@@ -1763,16 +1734,16 @@ fn scan_mv_stack_probe(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     probe: RelativeProbe,
-    leaf: ProbedLeaf<'_>,
+    leaf: &LeafRecord,
     entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
     prune_count: &mut usize,
     derived: &mut DerivedMvState<'_>,
     warp: Option<&mut WarpParamStack>,
 ) {
-    let adjusted_delta_col = probe.delta_col;
-    let flags = leaf.flags();
+    let (row, col, adjusted_delta_col) = probe.adjusted_target(block);
+    let flags = leaf.flags;
     if let Some(warp) = warp {
-        warp.insert_neighbour(block.ref_frame0, leaf);
+        warp.insert_neighbour(block.ref_frame0, grid, leaf);
     }
 
     if entries.len() >= MAX_REF_MV_STACK_SIZE {
@@ -1793,15 +1764,16 @@ fn scan_mv_stack_probe(
     for list in 0..lists {
         let candidate_ref = flags.list_ref_frame(list);
         if candidate_ref == block.ref_frame0 {
-            let candidate_mv = if leaf.is_global_mv(list) {
+            let candidate_mv = if grid.is_global_mv(leaf, list) {
                 derived.global_mv()
             } else {
-                leaf.sub_mv(list)
+                grid.sub_mv(leaf, list, (row, col))
             };
             insert_mv_stack_entry(entries, prune_count, candidate_mv, weight, offsets);
         } else if candidate_ref >= 0 && candidate_ref != TIP_REF_FRAME {
-            derived.add_spatial(block, candidate_ref, leaf.sub_mv(list), flags, || {
-                leaf.sub_mvs()
+            let sub_mv = grid.sub_mv(leaf, list, (row, col));
+            derived.add_spatial(block, candidate_ref, sub_mv, flags, || {
+                grid.sub_mvs(leaf, (row, col))
             });
         }
     }
@@ -2029,18 +2001,18 @@ fn warp_corner(
         return None;
     }
     let leaf = grid.probe(mv_row, mv_col2)?;
-    let flags = leaf.flags();
+    let flags = leaf.flags;
     if !flags.is_inter() {
         return None;
     }
     let corner_mv = if flags.ref_frame0() == block.ref_frame0 {
         if flags.is_warp() {
-            warp_motion_vector_at(leaf.stored_warp()?, block, mv_row + 1, mv_col + 1)
+            warp_motion_vector_at(grid.stored_warp(leaf)?, block, mv_row + 1, mv_col + 1)
         } else {
-            leaf.sub_mv(0)
+            grid.sub_mv(leaf, 0, (mv_row, mv_col2))
         }
     } else if flags.ref_frame1() == Some(block.ref_frame0) && !flags.is_warp() {
-        leaf.sub_mv(1)
+        grid.sub_mv(leaf, 1, (mv_row, mv_col2))
     } else {
         return None;
     };

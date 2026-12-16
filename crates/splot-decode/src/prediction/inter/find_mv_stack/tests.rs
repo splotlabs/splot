@@ -502,9 +502,10 @@ test_fns! {
             let pair = MvBlockContext { ref_frame1: Some(1), ..block };
             for values in [[0; 7], [1, 2, 2, 3, 0, 0, 4], [1, 2, 2, 1, 3, 4, 2]] {
                 let mut grid = NeighbourMvGrid::new(48, 48).unwrap();
-                for (probe, n) in mv_stack_spatial_probes(&block).into_iter().zip(values) {
-                    if let Some(probe) = probe && n != 0 {
-                        let (r, c, _) = probe.adjusted_target(&block);
+                let (rows, cols, enabled) = mv_stack_spatial_probes(&block);
+                for (i, n) in values.into_iter().enumerate() {
+                    if enabled >> i & 1 != 0 && n != 0 {
+                        let (r, c, _) = RelativeProbe::new(rows[i], cols[i]).adjusted_target(&block);
                         CompRec { rect: (r as usize, c as usize, 1, 1), mvs: [mk(n); 2], ..CompRec::default() }.record(&mut grid);
                     }
                 }

@@ -9,8 +9,9 @@ use fearless_simd::{
 
 use super::trajectory::{BandGeometry, PackedTrajectoryMv, TrajectorySlot};
 use super::{
-    MotionVector, PROJECTED_VALID, ProjectedFieldBand, REFMVS_LIMIT, StoredTemporalCell,
-    TemporalMotionRows, TemporalProjectionSource, TrajectoryBand, unpack_projected,
+    MotionVector, PROJECTED_VALID, ProjectedFieldBand, ProjectedTemporalMotionCell, REFMVS_LIMIT,
+    StoredTemporalCell, TemporalMotionRows, TemporalProjectionSource, TrajectoryBand,
+    unpack_projected,
 };
 
 const LANES: usize = 16;
@@ -98,11 +99,7 @@ impl<S: Simd> TargetTables<S> {
         };
         let allow = |index: usize| {
             let target = entry(index);
-            let projects = if target.flags & PROJECTS != 0 {
-                PROJECT | OBSERVE
-            } else {
-                0
-            };
+            let projects = u8::from(target.flags & PROJECTS != 0) * (PROJECT | OBSERVE);
             let intersects = target.flags & INTERSECTS != 0 && tracked(target);
             projects | if intersects { INTERSECT } else { 0 }
         };
@@ -116,11 +113,8 @@ impl<S: Simd> TargetTables<S> {
         }
     }
 
-    fn folded(&self, [low, high]: [u8x16<S>; 2], refs: u8x16<S>) -> Lanes<S> {
-        let (low, high) = (
-            low.swizzle_dyn_precise(refs),
-            high.swizzle_dyn_precise(refs),
-        );
+    fn folded(&self, halves: [u8x16<S>; 2], refs: u8x16<S>) -> Lanes<S> {
+        let [low, high] = halves.map(|half| half.swizzle_dyn_precise(refs));
         widen_i16(
             self.simd,
             low.zip_low(high).bitcast(),
@@ -233,7 +227,7 @@ pub(super) fn project_temporal_motion_field(
     prepared: &TemporalProjectionSource,
     source: &impl TemporalMotionRows,
     rows: Range<usize>,
-    (projection_step, tmvp_unit_size8): (usize, usize),
+    (step, unit_size8): (usize, usize),
     trajectories: Option<(&mut TrajectoryBand<'_>, bool)>,
     output: &mut ProjectedFieldBand<'_>,
 ) {
@@ -244,13 +238,7 @@ pub(super) fn project_temporal_motion_field(
     let (trajectories, track_history) =
         trajectories.map_or((None, false), |(band, history)| (Some(band), history));
     let band = trajectories.as_deref().map(|band| band.geometry);
-    let Some(geometry) = LaneGeometry::new(
-        projection_step,
-        tmvp_unit_size8,
-        output,
-        band,
-        track_history,
-    ) else {
+    let Some(geometry) = LaneGeometry::new(step, unit_size8, output, band, track_history) else {
         return;
     };
     let refs = band.map_or(0, |band| band.reference_count);
@@ -272,12 +260,18 @@ fn project_rows<S: Simd>(
 ) {
     let step = geometry.step;
     let side = prepared.side & 1;
+    let skips_held = geometry.track_history
+        && step == 1
+        && prepared.targets.iter().all(|target| !target.end_is_target);
     for y8 in rows.step_by(step) {
         let Some(row) = source.row(y8) else {
             continue;
         };
         for (chunk_index, chunk) in row.chunks(CHUNK * step).enumerate() {
             let x_base = chunk_index * CHUNK * step;
+            let held: &[ProjectedTemporalMotionCell] =
+                if skips_held { &*output.cells } else { &[] };
+            let chunk = (chunk, held);
             if let Some(trajectories) = trajectories.as_deref_mut() {
                 let Some(walk) = tables.simd.vectorize(
                     #[inline(always)]
@@ -355,10 +349,15 @@ impl<'a> ChunkWalk<'a> {
             let position = scanned + lane * self.step;
             let end = target.end_ref;
             if EXTEND && bits & INTERSECT != 0 {
-                trajectories.extend_trajectories(source, end, position, None, || ints.mv(1));
+                let held = trajectories.slot(source, position);
+                trajectories.extend_trajectories(source, end, held, None, || ints.mv(1));
                 if bits & REVERSE != 0 {
-                    let (from, x8) = (ints.cell(END_CELL), self.x_base + lane * self.step);
-                    trajectories.extend_trajectories(end, source, from, Some(x8), || ints.mv(-1));
+                    let from = ints.cell(END_CELL);
+                    let reached = trajectories.slot(end, from);
+                    if reached != held {
+                        let x8 = (from != position).then_some(self.x_base + lane * self.step);
+                        trajectories.extend_trajectories(end, source, reached, x8, || ints.mv(-1));
+                    }
                 }
             }
             if bits & PROJECT != 0 && write_projection(output, target, ints) && bits & OBSERVE != 0
@@ -411,7 +410,7 @@ fn write_projection(
 #[inline(always)]
 fn chunk_lanes<S: Simd, const TRACKED: bool>(
     lanes: &mut ChunkLanes,
-    chunk: &[StoredTemporalCell],
+    (chunk, held): (&[StoredTemporalCell], &[ProjectedTemporalMotionCell]),
     side: usize,
     tables: &TargetTables<S>,
     y8: usize,
@@ -446,11 +445,7 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
     let y_unit = y & !geometry.unit_mask;
     let y_track_unit = y & !track.unit_mask;
     let row_inside = simd.splat_mask32x16(u32::try_from(y8).is_ok_and(|y8| y8 < track.height8));
-    let walk_flags = if geometry.track_history {
-        PROJECT | INTERSECT
-    } else {
-        PROJECT
-    };
+    let walk_flags = PROJECT | if geometry.track_history { INTERSECT } else { 0 };
     let mut walk = 0;
     for group in 0..count.div_ceil(LANES) {
         let first = i32::try_from(x_base + group * LANES * geometry.step).ok()?;
@@ -495,18 +490,23 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
 
             let source_x = x.bitcast::<u32x16<S>>();
             let within = frame_row & source_x.simd_lt(geometry.width8);
+            let mut projecting = within;
+            let start = first.wrapping_add(out_base) as u32 as usize;
+            if let Some(cells) = held.get(start..).and_then(<[_]>::first_chunk::<LANES>) {
+                let (low, high) = cells.as_flattened().split_at(LANES);
+                let heads = Lanes::from_slice(simd, low).unzip_high(Lanes::from_slice(simd, high));
+                projecting &= (heads & PROJECTED_VALID).simd_eq(0);
+            }
             let in_band = within & end.bitcast::<u32x16<S>>().simd_lt(track.cells);
             let track_source = row_inside & source_x.simd_lt(track.width8);
-            let bits = bit(within, PROJECT)
+            let bits = bit(projecting, PROJECT)
                 | bit(track_source, INTERSECT)
-                | bit(in_band & track_source, OBSERVE)
+                | bit(in_band & track_source & projecting, OBSERVE)
                 | bit(in_band, REVERSE | END_WRITE);
             (bits, x, end)
         } else {
             let (mut sampled, mut ended) = (simd.splat_mask32x16(true), simd.splat_mask32x16(true));
-            let mut base = [Lanes::splat(simd, 0); 2];
-            let mut position = [Lanes::splat(simd, 0); 2];
-            let mut end = [Lanes::splat(simd, 0); 2];
+            let [mut base, mut position, mut end] = [[zero; 2]; 3];
             for (component, (mv, projected)) in motion.into_iter().zip(projection).enumerate() {
                 let (origin, limit) = if component == 0 {
                     (y, geometry.height8)
@@ -542,10 +542,7 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
                 lanes.ints[END_CELL][group] = end_index.into();
                 let in_band = ended & end_index.bitcast::<u32x16<S>>().simd_lt(track.cells);
                 let reverse = (end[0] & !track.unit_mask).simd_eq(y_track_unit);
-                let unit = [
-                    position[0] & !track.unit_mask,
-                    position[1] & !track.unit_mask,
-                ];
+                let unit = position.map(|at| at & !track.unit_mask);
                 let window = (end[0] - unit[0])
                     .bitcast::<u32x16<S>>()
                     .simd_lt(track.unit8)
@@ -746,30 +743,61 @@ mod tests {
             baseline_simd!(simd => chunk_lanes_match_scalar(simd));
         }
 
-        fn fresh_band_skips_only_redundant_trajectory_extensions() {
-            use super::super::{ProjectedTemporalMotionField, TemporalMotionCell, TemporalMotionField, TrajectoryState};
+        fn tracked_projection_matches_the_scalar_walk_over_fresh_and_held_cells() {
+            use super::super::{ProjectedTemporalMotionField, TemporalMotionCell, TemporalMotionField, TrajectoryState, mapped_reference, pack_projected};
             let mut rng = 0x34ee_7854_734a_35b1u64;
-            let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
-            for case in 0..160 {
-                let (h8, w8) = ((next() % 16 + 2) as usize, (next() % 132 + 2) as usize);
-                let (mi_rows, mi_cols, step, unit) = (h8 * 2, w8 * 2, 1 + case % 2, 1 << ((case / 2) % 4 + 1));
-                let mut source = TemporalMotionField::new(mi_rows, mi_cols).unwrap();
-                source.set_reference_metadata(true, (w8 * 8, h8 * 8), &[Some(3), Some(6), Some(12), Some(9)]);
-                for y in 0..h8 {
-                    for x in 0..w8 {
-                        let ref_indices = [(); 2].map(|()| (next() % 6) as u8);
-                        let mvs = [(); 2].map(|()| CompressedTemporalMv { row: (next() % 175) as i16 as i8, col: (next() % 180) as i16 as i8 });
-                        source.set_cell(y, x, TemporalMotionCell { ref_indices, mvs });
+            let mut next = |bound: u64| { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng % bound) as usize };
+            let (hints, source_hints) = ([Some(9), Some(3), Some(12), Some(6)], [Some(3), Some(6), Some(12), Some(9)]);
+            let mut writes = [0; 2];
+            for case in 0..240 {
+                let (h8, w8, step, unit) = (1 + next(17), 1 + next(150), 1 + case % 2, 2 << next(4));
+                let dims = (h8 * 2, w8 * 2);
+                let mut got = (ProjectedTemporalMotionField::new(dims.0, dims.1).unwrap(), TrajectoryState::new(dims, 4, step, unit).unwrap());
+                for cell in got.0.cells.iter_mut().filter(|_| case % 8 > 1 && next(2) == 0) { *cell = pack_projected(MotionVector { row: 9, col: -5 }, 3); }
+                let mut expected = got.clone();
+                for (source_ref, source_hint) in [(0, 9), (1, 3), (3, 6)] {
+                    let (side, target_ref) = (usize::from((source_hint < 7) ^ (next(4) == 0)), (next(2) == 0).then_some(1));
+                    let mut source = TemporalMotionField::new(dims.0, dims.1).unwrap();
+                    source.set_reference_metadata(true, (w8 * 8, h8 * 8), &source_hints);
+                    let mut span = 1;
+                    for (y, x) in (0..h8).flat_map(|y| (0..w8).map(move |x| (y, x))) {
+                        if x % (LANES * step) == 0 { span = [7, 41, 90, 256][next(4)]; }
+                        let mvs = [(); 2].map(|()| { let [row, col] = [(); 2].map(|()| (next(span) as i32 - span as i32 / 2) as i8); CompressedTemporalMv { row, col } });
+                        source.set_cell(y, x, TemporalMotionCell { ref_indices: [(); 2].map(|()| next(6) as u8), mvs });
+                    }
+                    let prepared = TemporalProjectionSource::new(&source.metadata(), source.layout(), source_hint, 7, source_ref, side, target_ref, &hints).unwrap();
+                    let project = |(mut out, mut traj): (ProjectedTemporalMotionField, TrajectoryState), history| {
+                        crate::test_support::with_auto_backend!(b => project_temporal_motion_field(b, &mut ChunkLanes::default(), &prepared, &source, 0..h8, (step, unit), Some((&mut traj.whole_band().unwrap(), history)), &mut out.bands(h8).next().unwrap()));
+                        (out, traj)
+                    };
+                    let fresh = (source_ref == 0).then(|| project(got.clone(), false));
+                    got = project(got, true);
+                    assert!(fresh.is_none_or(|fresh| fresh == got), "case {case} without history");
+                    let (mut band, distance) = (expected.1.whole_band().unwrap(), |hint: u32| get_relative_dist(source_hint as i32, hint as i32));
+                    for (y, x) in (0..h8).step_by(step).flat_map(|y| (0..w8).step_by(step).map(move |x| (y, x))) {
+                        let TemporalMotionCell { ref_indices, mvs } = source.cell(y, x).unwrap();
+                        let Some(hint) = source_hints.get(usize::from(ref_indices[side])).copied().flatten() else { continue; };
+                        let (mv, end, offset) = (uncompress_tmvp_mv(mvs[side]), mapped_reference(source_hint, hint, &hints), distance(hint));
+                        band.check_intersection(source_ref, end, y, x, mv);
+                        if tmvp_projection_factor(distance(7), offset, side).is_none() { continue; }
+                        let sign = if side == 1 { -1 } else { 1 };
+                        let projected = project_tmvp_mv(mv, sign * distance(7), offset.abs());
+                        let Some(at) = sampled_temporal_position(y, x, projected, step, unit, (w8, h8)) else { continue; };
+                        let cell = &mut expected.0.cells[at.0 * w8 + at.1];
+                        let replaces = unpack_projected(*cell).is_none_or(|(_, held)| target_ref.is_some() && end == target_ref && held != offset.abs());
+                        writes[usize::from(replaces)] += 1;
+                        if !replaces { continue; }
+                        *cell = pack_projected(MotionVector { row: sign * mv.row, col: sign * mv.col }, offset.abs());
+                        band.observe_projection(source_ref, end, y, x, mv, distance(7), offset, side == 1);
+                    }
+                    assert_eq!((&got.0, &got.1.cells), (&expected.0, &expected.1.cells), "case {case} source {source_ref}");
+                    for (cell, reference) in (0..h8 * w8).flat_map(|cell| (0..4).map(move |reference| (cell, reference))) {
+                        let [lanes, scalar] = [&got, &expected].map(|(_, state)| state.scratch.trajectories_at(cell, reference, w8));
+                        assert_eq!(lanes, scalar, "case {case} source {source_ref} cell {cell} reference {reference}");
                     }
                 }
-                let prepared = TemporalProjectionSource::new(&source.metadata(), source.layout(), 9, 7, 0, (case / 8) % 2, Some(1), &[Some(9), Some(3), Some(12), Some(6)]).unwrap();
-                let project = |history| {
-                    let (mut out, mut traj) = (ProjectedTemporalMotionField::new(mi_rows, mi_cols).unwrap(), TrajectoryState::new((mi_rows, mi_cols), 4, step, unit).unwrap());
-                    crate::test_support::with_auto_backend!(b => project_temporal_motion_field(b, &mut ChunkLanes::default(), &prepared, &source, 0..h8, (step, unit), Some((&mut traj.whole_band().unwrap(), history)), &mut out.bands(h8).next().unwrap()));
-                    (out, traj)
-                };
-                assert_eq!(project(false), project(true), "case {case}");
             }
+            assert!(writes.iter().all(|&count| count > 10_000), "{writes:?}");
         }
     }
 
@@ -867,7 +895,7 @@ mod tests {
                 let output = ProjectedFieldBand { cells: &mut [], width8: w8, height8: h8, row_base: output_base };
                 let geometry = LaneGeometry::new(step, unit, &output, Some(band), true).unwrap();
                 let stored: Vec<StoredTemporalCell> = cells.iter().map(|cell| cell.store()).collect();
-                let walk = chunk_lanes::<S, true>(&mut lanes, &stored, side, &TargetTables::new(simd, &source, hints.len()), y8, x_base, geometry).unwrap();
+                let walk = chunk_lanes::<S, true>(&mut lanes, (&stored, &[]), side, &TargetTables::new(simd, &source, hints.len()), y8, x_base, geometry).unwrap();
                 check_chunk::<true>((&lanes, walk), cells.iter().copied(), side, [y8, x_base], step, (band, output_base), |raw, mv| {
                     let reference = raw.min(MAX_SORTED_REFS);
                     let offset = source_hints.get(reference).filter(|_| reference < MAX_SORTED_REFS).copied().flatten()

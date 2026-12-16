@@ -376,10 +376,13 @@ impl TrajectoryBand<'_> {
             if let Some(slots) = crowded.get_mut(held.cell()) { slots[at.phase()] = at; }
         };
 
-        /// Continues the trajectories that reach `position` in `from` along `delta` into `to`.
+        /// What `reference` holds at `position`.
         #[inline(always)]
-        pub(super) fn extend_trajectories(&mut self, from: usize, to: usize, position: usize, column: Option<usize>, delta: impl Fn() -> MotionVector) => {
-            let held = self.positions.get(position).map_or(TrajectorySlot::STALE, |slots| slots[from % REFERENCE_SLOTS].in_epoch(self.epoch));
+        pub(super) fn slot(&self, reference: usize, position: usize) -> TrajectorySlot => self.positions.get(position).map_or(TrajectorySlot::STALE, |slots| slots[reference % REFERENCE_SLOTS].in_epoch(self.epoch));
+
+        /// Continues the trajectories in `held`, which reach one position in `from`, along `delta` into `to`.
+        #[inline(always)]
+        pub(super) fn extend_trajectories(&mut self, from: usize, to: usize, held: TrajectorySlot, column: Option<usize>, delta: impl Fn() -> MotionVector) => {
             if held.phase() < TrajectorySlot::CROWDED {
                 self.extend(from, to, held, column, delta);
             } else if held.phase() == TrajectorySlot::CROWDED {
@@ -399,15 +402,14 @@ impl TrajectoryBand<'_> {
             let Some(fields) = self.fields.get_mut(at.cell()) else { return; };
             if fields[to % REFERENCE_SLOTS].unpack().is_some() { return; }
             let Some(mv) = fields[from % REFERENCE_SLOTS].unpack() else { return; };
-            let origin = self.geometry.position(at.cell());
-            if column.is_some_and(|x8| !self.geometry.near(x8, origin.1)) { return; }
+            if column.is_some_and(|x8| !self.geometry.near(x8, self.geometry.position(at.cell()).1)) { return; }
             let delta = delta();
             let mv = MotionVector { row: mv.row + delta.row, col: mv.col + delta.col };
-            let (packed, reached) = if mv.row.unsigned_abs() < 64 && mv.col.unsigned_abs() < 64 {
+            let (packed, reached) = if (mv.row + 63).cast_unsigned() < 127 && (mv.col + 63).cast_unsigned() < 127 {
                 (PackedTrajectoryMv { row: mv.row as i16, col: mv.col as i16 }, Some(at.cell()))
             } else {
                 let packed = PackedTrajectoryMv::pack_mv(mv);
-                (packed, packed.unpack().and_then(|mv| self.geometry.reached(origin, mv)))
+                (packed, packed.unpack().and_then(|mv| self.geometry.reached(self.geometry.position(at.cell()), mv)))
             };
             fields[to % REFERENCE_SLOTS] = packed;
             if let Some(position) = reached { self.record(to, position, at); }
@@ -429,10 +431,12 @@ impl TrajectoryBand<'_> {
         pub(super) fn check_intersection(&mut self, source: usize, end: Option<usize>, y8: usize, x8: usize, mv: MotionVector) -> Option<Position> => {
             let geometry = self.geometry;
             let end = end.filter(|&e| e.max(source) < geometry.reference_count)?;
-            self.extend_trajectories(source, end, geometry.index(y8, x8)?, None, || mv);
+            let held = self.slot(source, geometry.index(y8, x8)?);
+            self.extend_trajectories(source, end, held, None, || mv);
             let reached = geometry.sampled_position((y8, x8), mv)?;
             if (reached.0 ^ y8) & !(geometry.unit_size8 - 1) == 0 && let Some(position) = geometry.index(reached.0, reached.1) {
-                self.extend_trajectories(end, source, position, Some(x8), || MotionVector { row: -mv.row, col: -mv.col });
+                let held = self.slot(end, position);
+                self.extend_trajectories(end, source, held, Some(x8), || MotionVector { row: -mv.row, col: -mv.col });
             }
             Some(reached)
         };

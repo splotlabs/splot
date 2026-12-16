@@ -172,7 +172,7 @@ test_fns! {
         let plain_leaf = grid.record_flags(0, 2, 2, 2, inter);
         grid.record_leaf_motion(plain_leaf, 0, 2, 2, 2, NeighbourMotionValues { mv: [MotionVector { row: -12, col: 16 }, MotionVector::ZERO], ..ZERO_NEIGHBOUR_MOTION_VALUES });
         let stored_warp_leaf = grid.planes.leaves[warp_leaf as usize];
-        assert_eq!((stored_warp_leaf.models_index(), grid.splat_models(&stored_warp_leaf), grid.probe(0, 0).and_then(|p| p.stored_warp())), (65_540, [Some(warp), None], Some(warp)));
+        assert_eq!((stored_warp_leaf.models_index(), grid.splat_models(&stored_warp_leaf), grid.probe(0, 0).and_then(|p| grid.stored_warp(p))), (65_540, [Some(warp), None], Some(warp)));
         let plain = grid.get(0, 2).expect("non-warp leaf must resolve");
         assert_eq!((plain.motion.mv, grid.planes.leaves[plain_leaf as usize].models_index()), (MotionVector { row: -12, col: 16 }, 0));
     }
@@ -205,11 +205,11 @@ test_fns! {
                 for rr in pb + 4..pb + 8 {
                     for cc in [0i32, 3, 7] {
                         let (p, c) = (grid.probe(rr as i32, cc).unwrap(), grid.get(rr as i32, cc).unwrap());
-                        assert_eq!((p.stored_warp(), p.sub_mv(0), c.motion.mv, c.motion.warp_params()), (Some(exp_sm), warp_sub_mv_at(exp_sm, pb + 2, 0, rr, cc as usize), exp_smv, Some(exp_sm)));
+                        assert_eq!((grid.stored_warp(p), grid.sub_mv(p, 0, (rr as i32, cc)), c.motion.mv, c.motion.warp_params()), (Some(exp_sm), warp_sub_mv_at(exp_sm, pb + 2, 0, rr, cc as usize), exp_smv, Some(exp_sm)));
                     }
                     for cc in [8i32, 11, 15] {
                         let (p, c) = (grid.probe(rr as i32, cc).unwrap(), grid.get(rr as i32, cc).unwrap());
-                        assert_eq!((p.stored_warp(), p.sub_mv(0), p.sub_mv(1), c.motion.cwp_weight, c.motion.warp_params()), (Some(exp_cs), warp_sub_mv_at(exp_c0, pb + 4, 8, rr, cc as usize), warp_sub_mv_at(exp_c1, pb + 4, 8, rr, cc as usize), 24, Some(exp_cs)));
+                        assert_eq!((grid.stored_warp(p), grid.sub_mvs(p, (rr as i32, cc)), c.motion.cwp_weight, c.motion.warp_params()), (Some(exp_cs), [exp_c0, exp_c1].map(|m| warp_sub_mv_at(m, pb + 4, 8, rr, cc as usize)), 24, Some(exp_cs)));
                     }
                 }
             }
