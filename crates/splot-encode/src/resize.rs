@@ -60,7 +60,12 @@ impl SourceFrame {
             }
             Ok(planes)
         })??;
-        Self::new(config, self.pts(), planes)
+        let resized = Self::new(config, self.pts(), planes)?;
+        Ok(if self.wants_key_frame() {
+            resized.with_key_frame()
+        } else {
+            resized
+        })
     }
 
     /// Resamples the frame to coded luma size `(width, height)` for per-frame

@@ -83,10 +83,13 @@ mod tests {
         let mut writer = IvfWriter::new(Vec::new(), &config)?;
         writer.write_packet(&Packet {
             data: vec![1, 2, 3],
+            display_index: 0,
             pts: 4,
             frame_type: FrameType::Key,
+            random_access: true,
             stats: vec![FrameStats {
                 frame_index: 0,
+                display_index: 0,
                 pts: 4,
                 qp: 1,
                 bits: 24,
