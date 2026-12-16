@@ -237,10 +237,7 @@ pub use loop_restoration::{
     LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,
     LoopRestorationSourceSample,
 };
-pub use optflow::{
-    OptflowScratch, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_u8_with,
-    optflow_unit_8x8_u16_with,
-};
+pub use optflow::{OptflowScratch, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_with};
 pub use pc_wiener::{
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
     PC_WIENER_LUT_CLASSES, PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter,
@@ -268,7 +265,7 @@ pub use splot_tables::tables::quantizer::QM_OFFSET;
 pub use subpel_mc::{
     BilinearOverlapCarry, CellPlacement, CompoundCells, CompoundPredictor, HorizontalFilter,
     InterpolationFilter, REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SearchPlane,
-    SubpelPredictParams, UnscaledPut, bilinear_blend_rows, cells_inside, refinemv_area_sad_u8_with,
+    SubpelPredictParams, UnscaledPut, bilinear_area_with, cells_inside, refinemv_area_sad_with,
     refinemv_search_windows_with, refinemv_window_centre_with, subpel_compound_block_with,
     subpel_compound_cells_with, subpel_predict_bilinear_u8_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,

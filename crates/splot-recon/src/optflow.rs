@@ -13,8 +13,6 @@ use crate::{BitDepth, ReconError, ReconSample, Result};
 
 #[cfg(target_arch = "x86_64")]
 mod x86_sums;
-#[cfg(target_arch = "x86_64")]
-use x86_sums::{rows_8x8_sums, unit_8x8};
 
 const GRADIENT_UNIT: usize = 16;
 const MAX_LS_BITS: u32 = 26;
@@ -278,15 +276,8 @@ fn tile_8x8<S: Simd, P: ReconSample>(
         });
         weighted_difference_row(first, second, weights.distances, weights.downshift)
     });
-    let rows = |pairs: [i16x16<S>; 4]| -> [i16x8<S>; 8] {
-        let halves = pairs.map(SimdSplit::split);
-        core::array::from_fn(|row| {
-            let (low, high) = halves[row / 2];
-            if row % 2 == 0 { low } else { high }
-        })
-    };
     let (weighted, difference) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
-    let halves = rows_8x8_sums(simd, &rows(weighted), &rows(difference));
+    let halves = pair_sums(simd, weighted, difference);
     if !quarters {
         return [whole_8x8(halves), [0; 5], [0; 5], [0; 5]];
     }
@@ -323,158 +314,100 @@ fn sample_pair<S: Simd, P: ReconSample>(
     max: u16,
 ) -> u16x16<S> {
     let last = pred.len().saturating_sub(8);
-    let rows = at.map(|at| {
-        let row = pred.get(at.min(last)..).and_then(<[P]>::first_chunk::<8>);
-        row.map_or(&[][..], |row| &row[..])
-    });
-    if let [Some(first), Some(second)] = rows.map(P::u8_slice) {
+    let [first, second] = at.map(|at| pred.get(at.min(last)..).and_then(<[P]>::first_chunk));
+    let (Some(first), Some(second)) = (first, second) else {
+        return u16x16::splat(simd, 0);
+    };
+    row_pair(simd, [first, second]).min(u16x16::splat(simd, max))
+}
+
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn row_pair<S: Simd, P: ReconSample>(simd: S, [first, second]: [&[P; 8]; 2]) -> u16x16<S> {
+    if let (Some(first), Some(second)) = (P::u8_slice(first), P::u8_slice(second)) {
         let row =
             |bytes: &[u8]| u64::from_le_bytes(bytes.first_chunk().copied().unwrap_or_default());
         let rows = u64x2::load_array(simd, [row(first), row(second)]).bitcast::<u8x16<S>>();
         return rows.combine(rows).widen().0;
     }
-    let [first, second] = rows.map(|row| {
+    let [first, second] = [first, second].map(|row| {
         let row = P::u16_slice(row).and_then(<[u16]>::first_chunk).copied();
         u16x8::load_array(simd, row.unwrap_or_default())
     });
-    first.combine(second).min(u16x16::splat(simd, max))
+    first.combine(second)
 }
 
-/// Derives the § 7.13.3.9 optical-flow delta for an 8x8 eight-bit unit using caller-selected `backend`, returning `None` when its SAD falls below `sad_threshold`.
+/// Derives the § 7.13.3.9 optical-flow delta of an 8x8 unit from its first sample and stride in both references using caller-selected `backend`, returning `None` when its SAD falls below `sad_threshold` or a sample is missing.
 #[doc(hidden)]
-#[inline]
-pub fn optflow_unit_8x8_u8_with(
+#[expect(
+    clippy::inline_always,
+    reason = "a constant stride needs no row checks"
+)]
+#[inline(always)]
+pub fn optflow_unit_8x8_with<P: ReconSample>(
     backend: SimdBackend,
-    rows: [[u64; 8]; 2],
-    distances: [i32; 2],
-    sad_threshold: Option<u32>,
-) -> Option<[[i32; 2]; 2]> {
-    let reduced = if distances.contains(&0) {
-        [0; 2]
-    } else {
-        reduce_distances(distances)
-    };
-    splot_core::with_simd!(backend, simd => unit_8x8(simd, &rows, reduced, sad_threshold.unwrap_or(0)))
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline]
-fn unit_8x8<S: Simd>(
-    simd: S,
-    rows: &[[u64; 8]; 2],
-    distances: [i32; 2],
-    sad_threshold: u32,
-) -> Option<[[i32; 2]; 2]> {
-    let widen = |rows: &[u64; 8]| -> [i16x8<S>; 8] {
-        let mut lanes = [i16x8::splat(simd, 0); 8];
-        for (pair, lanes) in rows
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(lanes.as_chunks_mut::<2>().0)
-        {
-            let (low, high) =
-                simd.widen_u8x16(fearless_simd::u64x2::load_array_ref(simd, pair).bitcast());
-            *lanes = [low.bitcast(), high.bitcast()];
-        }
-        lanes
-    };
-    let (first, second) = (widen(&rows[0]), widen(&rows[1]));
-    let difference: [i16x8<S>; 8] = core::array::from_fn(|row| first[row] - second[row]);
-    let sad = difference
-        .iter()
-        .fold(i16x8::splat(simd, 0), |sum, row| sum + row.abs());
-    if u32::from(sad.reduce_sum().unsigned_abs()) < sad_threshold {
-        return None;
-    }
-    if distances == [0; 2] {
-        return Some([[0; 2]; 2]);
-    }
-    let [near, far] = distances.map(|distance| distance as i16);
-    let weighted = core::array::from_fn(|row| first[row] * near - second[row] * far);
-    Some(solve_sums(
-        whole_8x8(rows_8x8_sums(simd, &weighted, &difference)),
-        distances,
-    ))
-}
-
-/// Derives the § 7.13.3.9 optical-flow delta for an 8x8 `u16` unit using caller-selected `backend`, returning `None` when its SAD falls below `sad_threshold`.
-#[doc(hidden)]
-#[inline]
-pub fn optflow_unit_8x8_u16_with(
-    backend: SimdBackend,
-    rows: [[[u16; 8]; 8]; 2],
+    [first, second]: [(&[P], usize); 2],
     bit_depth: BitDepth,
     distances: [i32; 2],
     sad_threshold: Option<u32>,
 ) -> Option<[[i32; 2]; 2]> {
-    let threshold = sad_threshold.unwrap_or(0);
-    let downshift = u32::from(bit_depth.bits().saturating_sub(8));
-    let max = bit_depth.max_sample();
     splot_core::with_simd!(backend, simd => {
-        unit_8x8_u16_simd(simd, &rows, downshift, max, distances, threshold)
+        let units = [unit_rows(simd, first)?, unit_rows(simd, second)?];
+        unit_8x8(simd, &units, bit_depth, distances, sad_threshold.unwrap_or(0))
     })
 }
 
-#[inline]
-fn unit_8x8_u16_simd<S: Simd>(
+#[expect(
+    clippy::inline_always,
+    reason = "a constant stride needs no row checks"
+)]
+#[inline(always)]
+fn unit_rows<S: Simd, P: ReconSample>(
     simd: S,
-    rows: &[[[u16; 8]; 8]; 2],
-    downshift: u32,
-    max: u16,
+    (samples, stride): (&[P], usize),
+) -> Option<[i16x16<S>; 4]> {
+    let (mut rest, mut pairs) = (samples, [i16x16::splat(simd, 0); 4]);
+    for (pair, lanes) in pairs.iter_mut().enumerate() {
+        let (first, below) = rest.split_at_checked(stride)?;
+        *lanes = row_pair(simd, [first.first_chunk()?, below.first_chunk()?]).bitcast();
+        if pair < 3 {
+            rest = below.get(stride..)?;
+        }
+    }
+    Some(pairs)
+}
+
+#[inline(never)]
+fn unit_8x8<S: Simd>(
+    simd: S,
+    [first, second]: &[[i16x16<S>; 4]; 2],
+    bit_depth: BitDepth,
     distances: [i32; 2],
     threshold: u32,
 ) -> Option<[[i32; 2]; 2]> {
-    let load = |rows: &[[u16; 8]; 8]| -> [u16x16<S>; 4] {
-        let pairs = rows.as_flattened().as_chunks::<16>().0;
-        core::array::from_fn(|pair| {
-            pairs.get(pair).map_or(u16x16::splat(simd, 0), |pair| {
-                u16x16::load_array_ref(simd, pair).min(u16x16::splat(simd, max))
+    splot_core::in_scope!(simd, {
+        let downshift = u32::from(bit_depth.bits().saturating_sub(8));
+        let sad = first
+            .iter()
+            .zip(second)
+            .fold(u16x16::splat(simd, 0), |sum, (&a, &b)| {
+                sum + (a - b).unsigned_abs()
             })
-        })
-    };
-    let (first, second) = (load(&rows[0]), load(&rows[1]));
-    let sad = first
-        .iter()
-        .zip(&second)
-        .fold(u16x16::splat(simd, 0), |sum, (&a, &b)| {
-            sum + (a.cast_signed() - b.cast_signed()).unsigned_abs()
-        })
-        .reduce_sum();
-    if u32::from(sad) >> downshift < threshold {
-        return None;
-    }
-    if distances.contains(&0) {
-        return Some([[0; 2]; 2]);
-    }
-    let distances = reduce_distances(distances);
-    let pairs: [(i16x16<_>, i16x16<_>); 4] = core::array::from_fn(|pair| {
-        weighted_difference_row(
-            first[pair].bitcast(),
-            second[pair].bitcast(),
-            distances,
-            downshift,
-        )
-    });
-    let (weighted, difference) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
-    if unchanged(simd, &difference) {
-        return Some([[0; 2]; 2]);
-    }
-    Some(solve_sums(
-        whole_8x8(pair_sums(simd, weighted, difference)),
-        distances,
-    ))
-}
-
-#[inline]
-fn unchanged<S: Simd>(simd: S, difference: &[i16x16<S>; 4]) -> bool {
-    difference
-        .iter()
-        .fold(u16x16::splat(simd, 0), |changed, pair| {
-            changed | pair.bitcast::<u16x16<S>>()
-        })
-        .reduce_max()
-        == 0
+            .reduce_sum();
+        if u32::from(sad) >> downshift < threshold {
+            return None;
+        }
+        if sad == 0 || distances.contains(&0) {
+            return Some([[0; 2]; 2]);
+        }
+        let distances = reduce_distances(distances);
+        let pairs: [(i16x16<S>, i16x16<S>); 4] = core::array::from_fn(|pair| {
+            weighted_difference_row(first[pair], second[pair], distances, downshift)
+        });
+        let (weighted, difference) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
+        let sums = whole_8x8(pair_sums(simd, weighted, difference));
+        Some(solve_sums(sums, distances))
+    })
 }
 
 #[expect(clippy::inline_always)]
@@ -875,17 +808,12 @@ mod tests {
                     for thr in [None, Some(sad >> sh), Some((sad >> sh) + 1)] {
                         let want = thr.is_none_or(|t| (sad >> sh) >= t).then_some(delta);
                         let got = if bd == BitDepth::Eight {
-                            let rows = [&a, &bb].map(|p| {
-                                core::array::from_fn(|r| {
-                                    u64::from_le_bytes(core::array::from_fn(|c| p[r * 8 + c] as u8))
-                                })
-                            });
-                            optflow_unit_8x8_u8_with(b, rows, dist, thr)
+                            let bytes =
+                                [&a, &bb].map(|p| p.iter().map(|&v| v as u8).collect::<Vec<_>>());
+                            let units = bytes.each_ref().map(|p| (&p[..], 8));
+                            optflow_unit_8x8_with(b, units, bd, dist, thr)
                         } else {
-                            let rows = [&a, &bb].map(|p| {
-                                core::array::from_fn(|r| core::array::from_fn(|c| p[r * 8 + c]))
-                            });
-                            optflow_unit_8x8_u16_with(b, rows, bd, dist, thr)
+                            optflow_unit_8x8_with(b, [(&a[..], 8), (&bb[..], 8)], bd, dist, thr)
                         };
                         assert_eq!(got, want);
                     }

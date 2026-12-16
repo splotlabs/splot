@@ -24,9 +24,7 @@ fn pat_u8(len: usize, width: usize, kind: usize) -> Vec<u8> {
     }
 }
 
-fn check_area_sad(planes: [&[u8]; 2], stride: usize, [x, y]: [usize; 2], size: [usize; 2]) -> u32 {
-    let [a, b] = planes.map(|p| PlaneSlice::from_contiguous(p, stride, p.len() / stride).unwrap());
-    let offset = y * stride + x;
+fn check_area_sad(planes: [&[u8]; 2], stride: usize, offset: usize, size: [usize; 2]) {
     let [width, height] = size;
     let mut sad = 0;
     for row in (0..height).step_by(2) {
@@ -34,46 +32,45 @@ fn check_area_sad(planes: [&[u8]; 2], stride: usize, [x, y]: [usize; 2], size: [
             sad += u32::from(planes[0][i].abs_diff(planes[1][offset + i]));
         }
     }
-    let got = refinemv_area_sad_u8_with(crate::test_backend(), [&a, &b], [[0, 0], [x, y]], size);
-    let starts = [0, offset];
+    let areas = [(planes[0], stride), (&planes[1][offset..], stride)];
+    let got = refinemv_area_sad_with(crate::test_backend(), areas, size);
+    let portable = baseline_simd!(s => search_window::generic::area_sad(s, planes, [0, offset], [stride; 2], size));
+    assert_eq!((got, portable), (Some(sad), sad), "{size:?}");
+    let [first, second] = planes.map(|plane| {
+        let wide = plane.iter().map(|&sample| 4 * u16::from(sample) + 3);
+        wide.collect::<Vec<_>>()
+    });
+    let wide = [&first[..], &second[offset..]];
+    let got = refinemv_area_sad_with(crate::test_backend(), wide.map(|area| (area, stride)), size);
     let portable =
-        baseline_simd!(s => search_window::generic::area_sad(s, planes, starts, [stride; 2], size));
-    assert_eq!(got, Some(sad), "selected backend {size:?}");
-    assert_eq!(portable, u64::from(sad), "portable {size:?}");
-    sad
+        baseline_simd!(s => search_window::generic::area_sad_u16(s, wide, [stride; 2], size));
+    assert_eq!((got, portable), (Some(4 * sad), 4 * sad), "wide {size:?}");
 }
 
 #[test]
-fn area_sad_handles_tails_and_accumulator_boundaries() {
-    const LEN: usize = 24 * 172;
+fn area_sad_matches_scalar_and_rejects_missing_samples() {
+    const LEN: usize = 24 * 22;
     let mut seed = 0x00a2_2429;
     let mut random = || std::array::from_fn::<_, LEN, _>(|_| crate::lcg_next(&mut seed) as u8);
     let (a, b) = (random(), random());
     let edges = pat_u8(LEN, 24, 2);
-    for size in [[12, 6], [20, 6], [12, 66], [20, 130]] {
-        check_area_sad([&a, &b], 24, [3, 1], size);
-        check_area_sad([&edges; 2], 24, [1, 0], size);
+    for size in [[12, 12], [20, 12], [12, 20], [20, 20]] {
+        check_area_sad([&a, &b], 24, 27, size);
+        check_area_sad([&edges; 2], 24, 1, size);
+        check_area_sad([&[0; LEN], &[255; LEN]], 24, 0, size);
+        let end = (size[1] - 2) * 24 + size[0].max(16);
+        let sad = |end: usize| {
+            refinemv_area_sad_with(crate::test_backend(), [(&a[..end], 24), (&b, 24)], size)
+        };
+        assert!(sad(end).is_some() && sad(end - 1).is_none());
     }
-    let extremes: [&[u8]; 2] = [&[0; LEN], &[255; LEN]];
-    assert_eq!(check_area_sad(extremes, 24, [0; 2], [20, 172]), 438_600);
-}
-
-#[test]
-fn area_sad_rejects_wrapped_corners_and_unrepresentable_sums() {
-    let backend = crate::test_backend();
-    let height = 2 * (u32::MAX as usize / (20 * 255) + 1);
-    let mut samples = vec![0u8; 20 * height];
-    for pair in samples.chunks_exact_mut(40) {
-        pair[20..].fill(255);
+    for size in [[16, 12], [12, 6], [20, 22]] {
+        let areas = [(&a[..], 24), (&b[..], 24)];
+        assert_eq!(
+            refinemv_area_sad_with(crate::test_backend(), areas, size),
+            None
+        );
     }
-    let view = PlaneSlice::from_contiguous(&samples, 20, height).unwrap();
-    let sad = |corner, size| refinemv_area_sad_u8_with(backend, [&view; 2], [[0; 2], corner], size);
-    for corner in [[usize::MAX, 1], [0, usize::MAX]] {
-        assert_eq!(sad(corner, [12, 4]), None);
-    }
-    assert_eq!(sad([0, 1], [20, height - 2]), Some(4_294_965_000));
-    assert_eq!(sad([0, 1], [20, height]), None);
-    assert_eq!(sad([0, 0], [20, height]), Some(0));
 }
 
 #[test]
@@ -118,7 +115,7 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
                 let portable = baseline_simd!(s => search_window::generic::search(s, pair, search_size, allow));
                 assert_eq!((native, portable), (best, best));
             }
-            check_area_sad([&tex; 2], rw, [3, 7], [bw - 4, bh - 4]);
+            check_area_sad([&tex; 2], rw, 7 * rw + 3, [bw - 4, bh - 4]);
         }
         for sz in [[8, 8], [16, 8], [8, 16], [32, 16], [24, 6]] {
             let (st, prm) = (sz[0] + 8, bp(9, 4, (pat * 37) as i32 % 256, sz, 4));
@@ -127,6 +124,37 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             assert!(subpel_predict_bilinear_u8_with(
                 be, &view, &prm, &mut act, st
             ));
+            assert_eq!(act, exp);
+            let phases = search_window::phases(&prm);
+            act.fill(0x5a5a);
+            assert!(bilinear_area_with(
+                be,
+                (&tex[4 * rw + 9..], rw),
+                sz,
+                phases,
+                &mut act,
+                st
+            ));
+            assert_eq!(act, exp);
+            let wide: Vec<u16> = tex.iter().map(|&v| 4 * u16::from(v) + 3).collect();
+            let wide_view = PlaneSlice::from_contiguous(&wide, rw, rh).unwrap();
+            let prm = SubpelPredictParams {
+                bit_depth: BitDepth::Ten,
+                ..prm
+            };
+            put_strided(be, &wide_view, &prm, &mut exp, st).unwrap();
+            let area = &wide[4 * rw + 9..][..=sz[1] * rw + sz[0]];
+            act.fill(0x5a5a);
+            assert!(!bilinear_area_with(
+                be,
+                (&area[1..], rw),
+                sz,
+                phases,
+                &mut act,
+                st
+            ));
+            assert!(act.iter().all(|&v| v == 0x5a5a));
+            assert!(bilinear_area_with(be, (area, rw), sz, phases, &mut act, st));
             assert_eq!(act, exp);
         }
         let bad = SubpelPredictParams {

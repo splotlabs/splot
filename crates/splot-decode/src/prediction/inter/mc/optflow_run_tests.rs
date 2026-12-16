@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::super::refinemv::{CENTRE_MARGIN, centre_ends_search, fullpel_areas};
 use super::super::tests::{frame_for, workspace_for};
 use super::*;
 use crate::prediction::inter::reference::ReferencePlanes;
@@ -129,9 +130,11 @@ test_fns! {
             for (unit, x, y) in [(16, 24, 8), (8, 16, 8), (16, 0, 0)] {
                 for cands in [[mv(0, 0); 2], [mv(8, -16), mv(-8, 16)], [mv(3, 0), mv(0, 0)], [mv(-64, 0), mv(64, 0)]] {
                     let block = comp_block(&refs, McBlockRect::from_luma_rect(x, y, unit, unit), cands, InterpolationFilter::EightTap, CompoundBlend::default());
-                    let area = ([x as i32, y as i32], [unit + 8; 2]);
+                    let (at, size) = ([x as i32, y as i32], [unit; 2]);
+                    let area = (at, [unit + 8; 2]);
                     let luma = LumaReference::pair(info, &block, ByteOffset::new(0));
-                    let ends = crate::test_support::with_auto_backend!(b => fullpel_center_ends_search(b, &luma, area, cands)).unwrap();
+                    let ends = fullpel_areas(&luma, at, size, cands, CENTRE_MARGIN)
+                        .map(|areas| crate::test_support::with_auto_backend!(b => centre_ends_search(b, areas, size, BitDepth::Eight)));
                     let mut windows = [[0u8; 24 * 24]; 2];
                     crate::test_support::with_auto_backend!(b => search_windows(b, &luma, area, cands, true, windows.each_mut())).unwrap();
                     if cands.iter().any(|v| (v.row | v.col) & 7 != 0) { assert_eq!(ends, None); continue; }

@@ -32,6 +32,22 @@ impl<'a, T: ReconSample> SearchPlane<'a, T> {
         }
     }
 
+    /// The samples from the full-sample column and row `[x, y]` on and their stride, unless the plane lacks a sample of the `[w, h]` area there.
+    #[must_use]
+    #[inline]
+    pub fn area(&self, [x, y]: [i32; 2], [w, h]: [usize; 2]) -> Option<(&'a [T], usize)> {
+        let [columns, rows] = self.end;
+        if x < 0 || y < 0 || x + w as i32 > columns || y + h as i32 > rows {
+            return None;
+        }
+        let stride = self.view.stride_samples();
+        let samples = self
+            .view
+            .samples()
+            .get(y as usize * stride + x as usize..)?;
+        Some((samples, stride))
+    }
+
     /// The parameters of the `size` window at `start`, unless the plane lacks its samples.
     pub(super) fn params(
         &self,

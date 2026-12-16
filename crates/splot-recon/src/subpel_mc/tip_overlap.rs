@@ -132,10 +132,9 @@ fearless_simd::kernel!(
 );
 
 /// `Round2(top * (16 - v) + bottom * v, 8)` of two horizontal bilinear rows of `T` samples, in 16-bit lanes.
-#[doc(hidden)]
 #[expect(clippy::inline_always)]
 #[inline(always)]
-pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
+pub(super) fn bilinear_blend_rows<S: Simd, T: ReconSample>(
     top: u16x8<S>,
     bottom: u16x8<S>,
     v: u16,

@@ -28,7 +28,6 @@ macro_rules! ref_fn {
 #[derive(Debug)]
 pub struct ReferencePlanes<'a, T: ReconSample> {
     views: [Option<PlaneSlice<'a, T>>; 3],
-    info: DecodedFrameInfo,
     scalings: &'a [PlaneScaling; 2],
 }
 
@@ -50,7 +49,6 @@ impl<'a, T: ReconSample> ReferencePlanes<'a, T> {
     ref_fn! {
         #[inline]
         pub(crate) fn scaling(&self, plane: PlaneId) -> &'a PlaneScaling { &self.scalings[usize::from(plane != PlaneId::Y)] }
-        pub(crate) fn info(&self) -> DecodedFrameInfo { self.info }
         /// Borrows `plane` once its rows through `last_row` are published.
         #[inline]
         pub(crate) fn plane_view(&self, plane: PlaneId, last_row: i32, offset: ByteOffset) -> Result<&PlaneSlice<'a, T>> {
@@ -91,7 +89,7 @@ impl<'a, T: ReconSample> HeldFrameSamples<'a, T> {
                     PlaneSlice::from_published_padded(b.backing, b.coded_origin, b.stride, b.size.width(), b.size.height(), b.rows, b.border).ok()
                 }
             });
-            ReferencePlanes { views, info: self.info(), scalings }
+            ReferencePlanes { views, scalings }
         }
         /// The held frame's decoded geometry.
         pub fn info(&self) -> DecodedFrameInfo {

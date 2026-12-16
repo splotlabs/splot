@@ -92,7 +92,7 @@ pub(super) fn tip_unit_motion_cell<T: ReconSample>(
     let Some(distances) = block.optflow_distances else {
         return Err(crate::DecodeHeaderStateError::InvalidInterTipPredictionState.into());
     };
-    let mut predictions = [[[0u16; 8]; 8]; 2];
+    let mut predictions = [[0u16; 64]; 2];
     for ((luma, mv), prediction) in luma.iter().zip(mvs).zip(&mut predictions) {
         initial_luma_prediction::<_, 0>(
             backend,
@@ -100,12 +100,14 @@ pub(super) fn tip_unit_motion_cell<T: ReconSample>(
             (at, [8, 8]),
             mv,
             block.use_refinemv.then_some((mv, [8, 8])),
-            prediction.as_flattened_mut(),
+            prediction,
         )?;
     }
-    let delta = splot_recon::optflow_unit_8x8_u16_with(
+    let delta = splot_recon::optflow_unit_8x8_with(
         backend,
-        predictions,
+        predictions
+            .each_ref()
+            .map(|prediction| (&prediction[..], 8)),
         luma[0].bit_depth,
         distances,
         block.optflow_sad_threshold,
@@ -185,6 +187,37 @@ pub(super) fn initial_luma_prediction<T: ReconSample, const INSET: usize>(
     refinemv_area: Option<(MotionVector, [usize; 2])>,
     output: &mut [u16],
 ) -> Result<()> {
+    let (first, block) = (
+        INSET * w + INSET,
+        [w, h].map(|size| size.saturating_sub(2 * INSET)),
+    );
+    if let Some(plane) = &luma.search {
+        let start = [(x << 4) + 2 * mv.col, (y << 4) + 2 * mv.row].map(|at| at + 16 * INSET as i32);
+        let [x0, y0] = start.map(|start| start >> 4);
+        let unclamped = refinemv_area.is_none_or(|(candidate, size)| {
+            let at = [x << 4, y << 4];
+            let bounds =
+                super::refinemv::unscaled_area_bounds(at, size, candidate, [0, 0], luma.scaling());
+            x0 >= bounds.first_x
+                && y0 >= bounds.first_y
+                && x0 + block[0] as i32 <= bounds.last_x
+                && y0 + block[1] as i32 <= bounds.last_y
+        });
+        if unclamped
+            && let Some(area) = plane.area([x0, y0], block.map(|size| size + 1))
+            && let Some(output) = output.get_mut(first..)
+            && splot_recon::bilinear_area_with(
+                backend,
+                area,
+                block,
+                start.map(|start| (start & 15) as u8),
+                output,
+                w,
+            )
+        {
+            return Ok(());
+        }
+    }
     let scaling = luma.scaling().with_mv(x, y, mv.row, mv.col, 0, 0);
     let bounds = refinemv_area.map(|(candidate, size)| {
         if scaling.is_scaled() {
@@ -194,8 +227,8 @@ pub(super) fn initial_luma_prediction<T: ReconSample, const INSET: usize>(
     });
     let params = SubpelPredictParams {
         interp: InterpolationFilter::Bilinear,
-        w: w.saturating_sub(2 * INSET),
-        h: h.saturating_sub(2 * INSET),
+        w: block[0],
+        h: block[1],
         start_x: scaling.start_x + INSET as i32 * scaling.step_x,
         start_y: scaling.start_y + INSET as i32 * scaling.step_y,
         step_x: scaling.step_x,
@@ -207,58 +240,17 @@ pub(super) fn initial_luma_prediction<T: ReconSample, const INSET: usize>(
         bit_depth: luma.bit_depth,
     };
     let view = luma.view(subpel_last_reference_row(&params))?;
-    let (first, available) = (INSET * w + INSET, output.len());
+    let available = output.len();
     let output = output
         .get_mut(first..)
         .ok_or(ReconError::BufferLengthMismatch {
             expected: first,
             actual: available,
         })?;
-    if INSET == 0 && super::refinemv::predict_bilinear(backend, view, &params, output) {
+    if splot_recon::subpel_predict_bilinear_u8_with(backend, view, &params, output, w) {
         return Ok(());
     }
     subpel_predict_block_strided_into_with(backend, view, &params, output, w).map_err(Into::into)
-}
-
-pub(super) fn fullpel_center_ends_search<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    luma: &[LumaReference<'_, T>; 2],
-    (at, [width, height]): ([i32; 2], [usize; 2]),
-    candidates: [MotionVector; 2],
-) -> Result<Option<bool>> {
-    if !super::refinemv::fullpel_candidates(candidates)
-        || !matches!([width, height], [16 | 24, 16 | 24])
-    {
-        return Ok(None);
-    }
-    let padding = super::refinemv::SEARCH_PADDING / 8;
-    let window = |r: usize| {
-        let scaling = luma[r].scaling();
-        let x = at[0] + (candidates[r].col >> 3) - padding;
-        let y = at[1] + (candidates[r].row >> 3) - padding;
-        let (last_x, last_y) = (x + width as i32 - 1, y + height as i32 - 1);
-        if scaling.is_scaled()
-            || x + 1 < 0
-            || y + 1 < 0
-            || last_x > scaling.last_x
-            || last_y > scaling.last_y
-        {
-            return Ok(None);
-        }
-        let corner = [(x + 2) as usize, (y + 2) as usize];
-        luma[r].view(last_y).map(|view| Some((view, corner)))
-    };
-    let (Some((first, corner0)), Some((second, corner1))) = (window(0)?, window(1)?) else {
-        return Ok(None);
-    };
-    let (sad_w, sad_h) = (width - 4, height - 4);
-    let sad = splot_recon::refinemv_area_sad_u8_with(
-        backend,
-        [first, second],
-        [corner0, corner1],
-        [sad_w, sad_h],
-    );
-    Ok(sad.map(|sad| sad - (sad >> 3) < (2 * sad_w * sad_h) as u32))
 }
 
 /// The first column and row, in 1/16 samples, of the search window of the unit at `at`.

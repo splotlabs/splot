@@ -71,7 +71,7 @@ inter_fns! {
         held.predict_into(backend, sink, placed, tile_offset)?;
         #[cfg(feature = "block-evidence")]
         crate::block_evidence::stages::prediction(|selection| {
-            observe_translation(selection, held.reference0_samples(), placed, lists.0, tile_offset);
+            observe_translation(selection, held.reference0_samples(), sink.info().pixel_format(), placed, lists.0, tile_offset);
         });
         Ok(())
     };
@@ -79,7 +79,7 @@ inter_fns! {
     #[cfg(feature = "block-evidence")]
     fn observe_translation[T: ReconSample](
         selection: crate::block_evidence::Selection<'_>, samples: super::super::reference::ReferenceSamples<'_, T>,
-        placed: &PlacedInterBlock, slots: &[u32], offset: ByteOffset,
+        format: splot_recon::PixelFormat, placed: &PlacedInterBlock, slots: &[u32], offset: ByteOffset,
     ) => {
         use crate::block_evidence::{BlockReference, PredictionOperand, PredictionOperation};
         let plane = selection.plane;
@@ -88,7 +88,7 @@ inter_fns! {
         { return; }
         let Ok(list_index) = u8::try_from(placed.block.ref_frame0) else { return; };
         let Some(&slot) = slots.get(usize::from(list_index)) else { return; };
-        let Some((_, sub_x, sub_y)) = mc::mc_planes(samples.info().pixel_format()).into_iter().find(|&(id, ..)| id == plane) else { return; };
+        let Some((_, sub_x, sub_y)) = mc::mc_planes(format).into_iter().find(|&(id, ..)| id == plane) else { return; };
         let Some(put) = mc::unscaled_put(placed.motion_compensation_rect(), plane, (sub_x, sub_y), placed.block.mv, samples) else { return; };
         if !selection.inside(put.rect) { return; }
         let Some(filter) = put.horizontal_filter(placed.block.interp) else { return; };

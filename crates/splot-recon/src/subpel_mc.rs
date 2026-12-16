@@ -48,9 +48,9 @@ pub use fullpel_u8::{
 };
 pub use refinemv_window::{REFINEMV_SEARCH_AREA, SearchPlane, refinemv_search_windows_with};
 pub use search_window::{
-    REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,
+    REFINEMV_NEIGHBORS, bilinear_area_with, refinemv_area_sad_with, subpel_predict_bilinear_u8_with,
 };
-pub use tip_overlap::{BilinearOverlapCarry, bilinear_blend_rows, refinemv_window_centre_with};
+pub use tip_overlap::{BilinearOverlapCarry, refinemv_window_centre_with};
 
 const SCALE_SUBPEL_BITS: u32 = 10;
 const MIN_SCALE_STEP: i32 = 1 << (SCALE_SUBPEL_BITS - 4);

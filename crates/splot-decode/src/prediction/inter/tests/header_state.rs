@@ -409,7 +409,7 @@ test_fns! {
         progress.begin(&[(0, 4)]).unwrap();
         progress.publish(0);
         reference.put(slot0, slot2).unwrap();
-        let held = inter::reference::ReferencePlanes::leaked(inter::hold_reference_slot(&reference, 0).unwrap());
+        let held = inter::hold_reference_slot(&reference, 0).unwrap();
         drop((writer, writer2));
         assert!(reference.slot(0).and_then(RefFrameSlot::hold_samples).is_none());
         assert_eq!(held.info(), frame.info());

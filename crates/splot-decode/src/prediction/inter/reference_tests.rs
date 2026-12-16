@@ -131,7 +131,7 @@ test_fns! {
         let cropped = ws.freeze().unwrap();
         let r_crop = ReferencePlanes::settled(&cropped);
         let v_crop = r_crop.plane_view(PlaneId::Y, ALL_ROWS, OFFSET).unwrap();
-        assert_eq!(((v_crop.width(), v_crop.height()), v_crop.sample(0, 0), v_crop.sample(271, 271), r_crop.info().coded_luma_size()), ((272, 272), 31, 201, PlaneSize::new(270, 270).unwrap()));
+        assert_eq!(((v_crop.width(), v_crop.height()), v_crop.sample(0, 0), v_crop.sample(271, 271)), ((272, 272), 31, 201));
 
         let settled = settled_frame();
         let (slot, _writer) = published_progress(64);

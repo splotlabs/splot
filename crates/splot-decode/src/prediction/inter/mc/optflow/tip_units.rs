@@ -3,7 +3,7 @@
 
 //! The 8x8 or 16x16 units of a § 7.13.3.2 TIP block: refinement and cell-by-cell prediction.
 
-use super::super::refinemv::{TipFullpelViews, fullpel_candidates};
+use super::super::refinemv::{fullpel_candidates, tip_fullpel_motion_cell};
 use super::*;
 use crate::DecodeHeaderStateError;
 
@@ -84,29 +84,18 @@ mc_fns! {
             *fullpel_runs = candidates.iter().copied().any(fullpel_candidates) && fullpel_run_pairs(cells, columns);
             return Ok(());
         }
-        let (mut fullpel, mut fullpel_views) = (false, None);
         let luma = LumaReference::pair(sink.info(), block, offset);
         let mut carries: [BilinearOverlapCarry<'_, T>; 2] = Default::default();
         for (row, row_cands) in candidates.chunks(columns).enumerate() {
             for (col, &mvs) in row_cands.iter().enumerate() {
                 let at = [block.rect.luma_x + col * 8, block.rect.luma_y + row * 8].map(|v| v as i32);
-                if fullpel_candidates(mvs) {
-                    fullpel = true;
-                    if let Some(views) = fullpel_views.get_or_insert_with(|| TipFullpelViews::new(sink, block, (at, mvs), offset))
-                        && let Some(cell) = views.motion_cell(backend, sink, block, (at, mvs))
-                    {
-                        cells.push(cell);
-                        continue;
-                    }
-                }
-                let cell = match super::super::refinemv::tip_refinemv_optflow_motion_cell(backend, block, (at, mvs), search, &luma, &mut carries)? {
-                    Some(c) => c,
-                    None => tip_unit_motion_cell(backend, block, (at, mvs), &luma)?,
-                };
+                let cell = if let Some(cell) = tip_fullpel_motion_cell(backend, block, (at, mvs), &luma) { cell }
+                    else if let Some(cell) = super::super::refinemv::tip_refinemv_optflow_motion_cell(backend, block, (at, mvs), search, &luma, &mut carries)? { cell }
+                    else { tip_unit_motion_cell(backend, block, (at, mvs), &luma)? };
                 cells.push(cell);
             }
         }
-        *fullpel_runs = fullpel && fullpel_run_pairs(cells, columns);
+        *fullpel_runs = candidates.iter().copied().any(fullpel_candidates) && fullpel_run_pairs(cells, columns);
         if *fullpel_runs && unit_size == 8 {
             units.index_changes(candidates, columns);
         }
